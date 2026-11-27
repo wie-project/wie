@@ -5,8 +5,6 @@
 
 /// The zero register (or SP, depending on the instruction form).
 pub(super) const ZR: u32 = 31;
-/// Link register.
-const LR: u32 = 30;
 
 /// Condition codes, in their architectural encoding.
 #[derive(Clone, Copy, Debug)]
@@ -157,15 +155,125 @@ pub(super) fn mem_indexed(size: Size, load: bool, rt: u32, rn: u32, rm: u32, sca
     load_store(0x3820_6800, size, load, rt, rn) | (rm << 16) | (u32::from(scaled) << 12)
 }
 
-/// `stp x30, rt2, [sp, #-16]!`
-pub(super) fn push_link_pair(rt2: u32) -> u32 {
-    0xA9BF_0000 | (rt2 << 10) | (ZR << 5) | LR
+/// `eor rd, rn, rn, lsr #shift`
+pub(super) fn eor_shifted_right(rd: u32, rn: u32, shift: u32) -> u32 {
+    0xCA40_0000 | (rn << 16) | (shift << 10) | (rn << 5) | rd
 }
 
-/// `ldp x30, rt2, [sp], #16`
-pub(super) fn pop_link_pair(rt2: u32) -> u32 {
-    0xA8C1_0000 | (rt2 << 10) | (ZR << 5) | LR
+/// `orn rd, xzr, rm`
+pub(super) fn mvn(wide: bool, rd: u32, rm: u32) -> u32 {
+    0x2A20_0000 | sf(wide) | (rm << 16) | (ZR << 5) | rd
 }
+
+/// `ubfm`/`sbfm`/`bfm`, the base of the shift-by-immediate and bit-field forms.
+#[derive(Clone, Copy)]
+pub(super) enum Bitfield {
+    Signed = 0x1300_0000,
+    Insert = 0x3300_0000,
+    Unsigned = 0x5300_0000,
+}
+
+pub(super) fn bitfield(wide: bool, kind: Bitfield, rd: u32, rn: u32, immr: u32, imms: u32) -> u32 {
+    let n = u32::from(wide) << 22;
+    kind as u32 | sf(wide) | n | (immr << 16) | (imms << 10) | (rn << 5) | rd
+}
+
+/// `rmif xn, #rotate, #mask`: copy bits of `rn >> rotate` into NZCV
+/// (`FEAT_FlagM`). `mask` bit 3..0 selects N, Z, C, V.
+pub(super) fn rmif(rn: u32, rotate: u32, mask: u32) -> u32 {
+    0xBA00_0400 | (rotate << 15) | (rn << 5) | mask
+}
+
+/// `csel rd, rn, rm, cond`
+pub(super) fn csel(wide: bool, rd: u32, rn: u32, rm: u32, cond: Cond) -> u32 {
+    0x1A80_0000 | sf(wide) | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | rd
+}
+
+/// `cset wd, cond`
+pub(super) fn cset(rd: u32, cond: Cond) -> u32 {
+    // `csinc wd, wzr, wzr, !cond`; conditions invert by flipping bit 0.
+    0x1A9F_07E0 | ((cond as u32 ^ 1) << 12) | rd
+}
+
+/// `stp rt, rt2, [sp, #-16]!`
+pub(super) fn push_pair(rt: u32, rt2: u32) -> u32 {
+    0xA9BF_0000 | (rt2 << 10) | (ZR << 5) | rt
+}
+
+/// `ldp rt, rt2, [sp], #16`
+pub(super) fn pop_pair(rt: u32, rt2: u32) -> u32 {
+    0xA8C1_0000 | (rt2 << 10) | (ZR << 5) | rt
+}
+
+/// `ldp rt, rt2, [rn]`
+pub(super) fn load_pair(rt: u32, rt2: u32, rn: u32) -> u32 {
+    0xA940_0000 | (rt2 << 10) | (rn << 5) | rt
+}
+
+/// `adr rd, #offset` for a small non-negative multiple of 4.
+pub(super) fn adr(rd: u32, offset: u32) -> u32 {
+    0x1000_0000 | ((offset >> 2) << 5) | rd
+}
+
+pub(super) fn br(rn: u32) -> u32 {
+    0xD61F_0000 | (rn << 5)
+}
+
+pub(super) fn blr(rn: u32) -> u32 {
+    0xD63F_0000 | (rn << 5)
+}
+
+// ── scalar double and 128-bit vector (`FEAT_AFP`: upper bits are kept) ───
+
+#[derive(Clone, Copy)]
+pub(super) enum Float {
+    Mul = 0x1E60_0800,
+    Div = 0x1E60_1800,
+    Add = 0x1E60_2800,
+    Sub = 0x1E60_3800,
+}
+
+pub(super) fn float(op: Float, rd: u32, rn: u32, rm: u32) -> u32 {
+    op as u32 | (rm << 16) | (rn << 5) | rd
+}
+
+pub(super) fn fcmp(rn: u32, rm: u32) -> u32 {
+    0x1E60_2000 | (rm << 16) | (rn << 5)
+}
+
+/// `frint32z`/`frint64z`: round toward zero, out of range gives the x86
+/// "integer indefinite" value (`FEAT_FRINTTS`).
+pub(super) fn frint_to_int_range(wide: bool, rd: u32, rn: u32) -> u32 {
+    (if wide { 0x1E69_4000 } else { 0x1E68_4000 }) | (rn << 5) | rd
+}
+
+/// `fcvtzs xd|wd, dn`
+pub(super) fn fcvtzs(wide: bool, rd: u32, rn: u32) -> u32 {
+    0x1E78_0000 | sf(wide) | (rn << 5) | rd
+}
+
+/// `mov vd.d[0], vn.d[0]`
+pub(super) fn move_low_double(rd: u32, rn: u32) -> u32 {
+    0x6E08_0400 | (rn << 5) | rd
+}
+
+pub(super) fn vector_eor(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E20_1C00 | (rm << 16) | (rn << 5) | rd
+}
+
+pub(super) fn vector_mov(rd: u32, rn: u32) -> u32 {
+    0x4EA0_1C00 | (rn << 16) | (rn << 5) | rd
+}
+
+/// `ldr`/`str` of a D (8 bytes) or Q (16 bytes) register at `[rn, #index * size]`.
+pub(super) fn vector_mem(quad: bool, load: bool, rt: u32, rn: u32, index: u32) -> u32 {
+    let base = if quad { 0x3D80_0000 } else { 0xFD00_0000 };
+    base | (u32::from(load) << 22) | (index << 10) | (rn << 5) | rt
+}
+
+/// Turn `fcmp` flags into `comisd` flags in this translator's convention
+/// (`FEAT_FlagM2`).
+pub(super) const AXFLAG: u32 = 0xD500_405F;
 
 /// Branches are emitted with a zero offset and patched by [`patch`].
 pub(super) const B: u32 = 0x1400_0000;
