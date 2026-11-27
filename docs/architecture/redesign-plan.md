@@ -298,12 +298,12 @@ VM. The register map does not use it yet.
 - `./scripts/vm.sh check`: 182 instruction cases against iced, 300 random states
   each, and 28 written-out results (control flow across units, shadow stack
   limits, NaN and conversion corners). No differences.
-- **Two bugs found in today's emulator**, not fixed here. A guest program shows
-  both under the default JIT and under `WIE_CPU=iced`; Rosetta 2 does the x86
-  thing. A 32-bit `cmov` that is not taken keeps the upper half (`exec_cmov`,
-  JIT `lower_cmov`). `movsd xmm, m64` keeps the upper half of the register
-  (`exec/mod.rs` `Mnemonic::Movsd`, JIT `lower_sse_mov`). An interpreter
-  fallback for the VM would carry them over.
+- **Two bugs found in today's emulator, since fixed.** A 32-bit `cmov` that was
+  not taken kept the upper half, and a `movsd`/`movss` load kept the upper XMM
+  bits, in both the interpreter and the JIT. The interpreter also skipped the
+  memory read of a `cmov` not taken. Tests: `jit/tests/upper_bits_tests.rs`.
+  The three VM cases returned to the differential run, now 185 cases and 24
+  written-out results.
 
 Not built, in the order they block progress:
 
