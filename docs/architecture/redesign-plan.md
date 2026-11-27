@@ -1,6 +1,7 @@
 # Redesign for speed: plan
 
-Date: 2026-11-27. Status: **phase 1 gate passed** (§10). Probes in
+Date: 2026-11-27. Status: **phase 1 gate passed** (§10), phase 2 started
+(§11). Probes in
 `tools/hv-probe/`, translator in `crates/wie-cpu/src/a64/`.
 
 ## 1. Goal, as numbers
@@ -267,3 +268,54 @@ the VM.
 
 `x18` keeps its value across a VM run, so the §4 limit does not apply inside the
 VM. The register map does not use it yet.
+
+## 11. Phase 2, first part: all kernels, translated on demand (2026-11-27)
+
+§10 describes the ahead-of-time version. Now:
+
+| design point | what is built |
+| --- | --- |
+| Translation | one unit per missed address: what it reaches directly and is not translated yet, up to 2048 instructions. Flags are canonical at unit boundaries; far conditional branches go through a veneer |
+| Indirect branches | inline probe of a 64 K-slot table; only a miss exits |
+| `call`/`ret` | the call site pushes (host, guest) on the shadow stack; a mismatched `ret` looks the address up |
+| Shadow stack | 64 K entries between guard pages; over- or underflow empties it |
+| Translator memory | upper half of the address space (`TTBR1`); code and table read-only to the guest |
+| Unsupported instruction | an exit naming it, raised only if reached |
+| Floating point | scalar double on `v0`..`v15`, `FPCR.{AH,NEP}`, `AXFLAG`, `FRINT64Z` |
+
+`./scripts/vm.sh compare 15`, medians, first and second pass alike:
+
+| kernel | `alu` | `sib` | `fib` | `indirect` | `branch` | `fp` | `bytes` | `chase` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| VM / Rosetta | 1.01× | 0.97–1.00× | 1.11× | 0.88× | 1.06× | 1.00× | 0.98–1.00× | 1.09–1.15× |
+| previous JIT (§2) | 2.3× | 3.7× | 18× | 9.1× | 2.1× | 3.2× | 6.0× | ≈1× |
+
+- All results equal Rosetta's.
+- `chase` is uneven: 4 of 30 passes were above 1.2× in that run, and 4 of 14
+  in a later 7-round run (worst 260 ms against 167 ms). The
+  `alu` slow passes of §10 did not appear in two rounds (48 passes); nothing
+  was done that is known to fix them.
+- `./scripts/vm.sh check`: 182 instruction cases against iced, 300 random states
+  each, and 28 written-out results (control flow across units, shadow stack
+  limits, NaN and conversion corners). No differences.
+- **Two bugs found in today's emulator**, not fixed here. A guest program shows
+  both under the default JIT and under `WIE_CPU=iced`; Rosetta 2 does the x86
+  thing. A 32-bit `cmov` that is not taken keeps the upper half (`exec_cmov`,
+  JIT `lower_cmov`). `movsd xmm, m64` keeps the upper half of the register
+  (`exec/mod.rs` `Mnemonic::Movsd`, JIT `lower_sse_mov`). An interpreter
+  fallback for the VM would carry them over.
+
+Not built, in the order they block progress:
+
+1. Loading a PE into the VM, with its page protections (§3 gates 2 and 4).
+2. A fallback to the interpreter for unsupported instructions, and a
+   `CpuEngine` over the VM, so that `gpr_check.py`, `sse_check.py`, `run.py`
+   (still **not run**), the micro suite and `instr_bench` can run.
+3. Most instructions: 8/16-bit arithmetic, `inc`/`dec`/`neg`/`not`,
+   `adc`/`sbb`, `imul`/`div`, `movsx`, shifts by `cl`, rotates, string
+   operations, most of SSE, PF/AF, `fs`/`gs`.
+4. Faults as Windows exceptions, self-modifying code, code cache flush (it
+   stops with an error when the 16 MiB are full), threads.
+5. Refusing guest accesses to upper-half addresses: code at EL1 can read them,
+   and can write the shadow stack.
+
