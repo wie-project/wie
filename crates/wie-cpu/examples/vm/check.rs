@@ -1,15 +1,20 @@
 //! Differential test: each case runs translated in the VM and interpreted by
-//! iced from the same random state. Registers, CF ZF SF OF and the data
-//! buffer must match.
+//! iced from the same random state. Registers, XMM registers, the flags the
+//! instruction defines and the data buffer must match. Cases where iced is not
+//! an authority, and control flow across units, have written-out results.
 
-use wie_cpu::a64::{EXIT_DONE, translate};
 use wie_cpu::{CpuEngine, IcedCpu, Rflags, RwxPerms};
 
-use crate::cases::CASES;
+use crate::cases::{ALL, CASES};
+use crate::engine::{EXIT_ADDRESS, Engine};
 use crate::hv::{DATA, GUEST_STACK_TOP, Registers, Vm};
 
+mod scenarios;
+
 const X86_BASE: u64 = 0x40_0000;
-const SENTINEL: u64 = 0x1234_5000;
+const X86_LEN: usize = 0x1_0000;
+/// Space for one case.
+const SLOT: u64 = 0x40;
 const BUF_LEN: usize = 0x1000;
 /// `rsi` points here, inside the buffer, so negative displacements stay in it.
 const RSI: u64 = DATA + 0x100;
@@ -43,11 +48,25 @@ impl Random {
             self.next()
         }
     }
+
+    /// A finite, non-zero double: no NaN can arise from one operation on two.
+    fn double(&mut self) -> u64 {
+        let pick = self.next();
+        let exponent = 1023 - 40 + pick % 120;
+        (pick & (1 << 63)) | (exponent << 52) | (self.next() >> 12)
+    }
+}
+
+struct Case {
+    name: String,
+    code: Vec<u8>,
+    /// The `NZCV` bits to compare.
+    defined: u64,
 }
 
 /// `<producer> rax,rcx; jcc +5; mov edx,1` for every producer and every
 /// condition except parity.
-fn conditional_cases() -> Vec<(String, Vec<u8>)> {
+fn conditional_cases() -> Vec<Case> {
     let producers: [(&str, &[u8]); 6] = [
         ("cmp", &[0x48, 0x39, 0xc8]),
         ("sub", &[0x48, 0x29, 0xc8]),
@@ -61,22 +80,23 @@ fn conditional_cases() -> Vec<(String, Vec<u8>)> {
         for cc in (0..16_u8).filter(|cc| !matches!(cc, 0xa | 0xb)) {
             let mut code = bytes.to_vec();
             code.extend([0x70 + cc, 0x05, 0xba, 0x01, 0x00, 0x00, 0x00]);
-            out.push((format!("{name}; j{cc:x}"), code));
+            out.push(Case {
+                name: format!("{name}; j{cc:x}"),
+                code,
+                defined: ALL,
+            });
         }
     }
     out
 }
 
-pub(crate) fn run(vm: &mut Vm) -> Result<(), String> {
-    let mut all: Vec<(String, Vec<u8>)> = CASES
-        .iter()
-        .map(|&(name, bytes)| (name.to_owned(), bytes.to_vec()))
-        .collect();
-    all.extend(conditional_cases());
+fn err(e: wie_cpu::CpuError) -> String {
+    e.to_string()
+}
 
+fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
     let mut iced = IcedCpu::open_x86_64();
-    let err = |e: wie_cpu::CpuError| e.to_string();
-    iced.mem_map(X86_BASE, 0x1_0000, RwxPerms::ALL)
+    iced.mem_map(X86_BASE, X86_LEN, RwxPerms::ALL)
         .map_err(err)?;
     iced.mem_map(DATA, BUF_LEN, RwxPerms::READ_WRITE)
         .map_err(err)?;
@@ -85,14 +105,15 @@ pub(crate) fn run(vm: &mut Vm) -> Result<(), String> {
 
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let mut failures = 0_u32;
-    // A fresh address per case: iced keeps decoded instructions by address.
-    for (at, (name, bytes)) in (X86_BASE..).step_by(0x40).zip(&all) {
-        let mut code = bytes.clone();
+    // A fresh address per case: both sides cache by address.
+    for (at, case) in (X86_BASE..).step_by(SLOT as usize).zip(cases) {
+        let name = &case.name;
+        let mut code = case.code.clone();
         // The `call` case ends in its own `ret`.
         code.push(0xc3);
-        let translation = translate(&code, at, at).map_err(|e| format!("{name}: {e}"))?;
-        vm.load_code(&translation.code)?;
+        engine.vm.bytes(at, code.len()).copy_from_slice(&code);
         iced.mem_write(at, &code).map_err(err)?;
+        let floating = name.contains("xmm");
 
         for round in 0..ROUNDS {
             let mut gpr = [0_u64; 16];
@@ -101,53 +122,68 @@ pub(crate) fn run(vm: &mut Vm) -> Result<(), String> {
             if round % 4 == 0 {
                 gpr[0] %= 4;
                 gpr[1] %= 4;
+                gpr[2] %= 4;
             }
             gpr[3] = random.next() % 16;
             gpr[4] = GUEST_STACK_TOP - 8;
             gpr[6] = RSI;
+            let mut xmm = [0_u128; 16];
+            for value in &mut xmm {
+                *value = u128::from(random.double()) | u128::from(random.double()) << 64;
+            }
+            if round % 4 == 0 {
+                xmm[1] = xmm[0];
+            }
             let mut buffer = vec![0_u8; BUF_LEN];
             for chunk in buffer.as_chunks_mut::<8>().0 {
-                *chunk = random.value().to_le_bytes();
+                let value = if floating {
+                    random.double()
+                } else {
+                    random.value()
+                };
+                *chunk = value.to_le_bytes();
             }
             let flags = random.next();
             let (cf, zf, sf, of) = (flags & 1, flags >> 1 & 1, flags >> 2 & 1, flags >> 3 & 1);
-
-            vm.bytes(DATA, BUF_LEN).copy_from_slice(&buffer);
-            vm.write_u64(GUEST_STACK_TOP - 8, SENTINEL);
             // Carry is stored inverted.
             let nzcv = sf << 31 | zf << 30 | (cf ^ 1) << 29 | of << 28;
-            let (exit, out) = vm
-                .run(&Registers { gpr, nzcv })
+
+            engine.vm.bytes(DATA, BUF_LEN).copy_from_slice(&buffer);
+            engine.vm.write_u64(GUEST_STACK_TOP - 8, EXIT_ADDRESS);
+            let out = engine
+                .run(at, &Registers { gpr, xmm, nzcv })
                 .map_err(|e| format!("{name}: {e}"))?;
-            if exit != EXIT_DONE {
-                return Err(format!("{name}: exit {exit}"));
-            }
 
             iced.mem_write(DATA, &buffer).map_err(err)?;
-            iced.mem_write(GUEST_STACK_TOP - 8, &SENTINEL.to_le_bytes())
+            iced.mem_write(GUEST_STACK_TOP - 8, &EXIT_ADDRESS.to_le_bytes())
                 .map_err(err)?;
             let regs = iced.regs_mut();
             for (i, &value) in gpr.iter().enumerate() {
                 regs.set_gpr_public(i, value);
             }
+            for (i, &value) in xmm.iter().enumerate() {
+                regs.set_xmm_at(i, value);
+            }
             regs.rip = at;
             regs.rflags =
                 Rflags::from(u64::from(Rflags::DEFAULT) | cf | zf << 6 | sf << 7 | of << 11);
-            while iced.regs().rip != SENTINEL {
+            while iced.regs().rip != EXIT_ADDRESS {
                 iced.step_once().map_err(|e| format!("{name}: iced: {e}"))?;
             }
 
             let want = iced.regs();
             let want_gpr: [u64; 16] = std::array::from_fn(|i| want.gpr(i));
+            let want_xmm: [u128; 16] = std::array::from_fn(|i| want.xmm_at(i));
             let want_nzcv = u64::from(want.flag(Rflags::SF)) << 31
                 | u64::from(want.flag(Rflags::ZF)) << 30
                 | u64::from(!want.flag(Rflags::CF)) << 29
                 | u64::from(want.flag(Rflags::OF)) << 28;
             let mut want_buf = vec![0_u8; BUF_LEN];
             iced.mem_read(DATA, &mut want_buf).map_err(err)?;
-            let memory_same = vm.bytes(DATA, BUF_LEN) == want_buf.as_slice();
+            let memory_same = engine.vm.bytes(DATA, BUF_LEN) == want_buf.as_slice();
+            let flags_same = (out.nzcv ^ want_nzcv) & case.defined == 0;
 
-            if out.gpr != want_gpr || out.nzcv != want_nzcv || !memory_same {
+            if out.gpr != want_gpr || out.xmm != want_xmm || !flags_same || !memory_same {
                 failures += 1;
                 println!("FAIL {name} (round {round}), flags in {nzcv:#010x}");
                 for i in 0..16 {
@@ -155,6 +191,12 @@ pub(crate) fn run(vm: &mut Vm) -> Result<(), String> {
                         println!(
                             "  r{i}: vm {:#x} iced {:#x} (in {:#x})",
                             out.gpr[i], want_gpr[i], gpr[i]
+                        );
+                    }
+                    if out.xmm[i] != want_xmm[i] {
+                        println!(
+                            "  xmm{i}: vm {:#x} iced {:#x} (in {:#x})",
+                            out.xmm[i], want_xmm[i], xmm[i]
                         );
                     }
                 }
@@ -166,7 +208,30 @@ pub(crate) fn run(vm: &mut Vm) -> Result<(), String> {
             }
         }
     }
-    println!("{} cases x {ROUNDS} rounds, {failures} failing", all.len());
+    Ok(failures)
+}
+
+pub(crate) fn run(vm: Vm) -> Result<(), String> {
+    let mut cases: Vec<Case> = CASES
+        .iter()
+        .map(|&(name, code, defined)| Case {
+            name: name.to_owned(),
+            code: code.to_vec(),
+            defined,
+        })
+        .collect();
+    cases.extend(conditional_cases());
+
+    let mut engine = Engine::new(vm, X86_BASE, X86_LEN);
+    let mut failures = differential(&mut engine, &cases)?;
+    println!(
+        "{} cases x {ROUNDS} rounds, {failures} failing",
+        cases.len()
+    );
+
+    // Behind the differential cases.
+    let free = X86_BASE + cases.len() as u64 * SLOT;
+    failures += scenarios::run(&mut engine, free)?;
     if failures == 0 {
         Ok(())
     } else {
