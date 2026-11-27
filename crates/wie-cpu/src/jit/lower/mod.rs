@@ -2303,12 +2303,15 @@ pub(super) fn lower_cmov(
     let src = read_op_mem(bcx, instr, 1, gpr, rflags, mem)?;
     let reg = instr.op_register(0);
     let idx = reg_index(reg)?;
-    let old = gpr[idx];
-    // Simulate taken write into a temp slot.
+    // Simulate both outcomes in temp slots. Not taken still writes the
+    // destination to itself, which clears the upper half of a 32-bit register.
+    let kept = gpr::read_gpr(gpr, reg)?;
     let mut gpr_t = *gpr;
+    let mut gpr_f = *gpr;
     let mut dirty_t = [false; 16];
     write_gpr(bcx, &mut gpr_t, &mut dirty_t, reg, src)?;
-    gpr[idx] = bcx.ins().select(cond, gpr_t[idx], old);
+    write_gpr(bcx, &mut gpr_f, &mut dirty_t, reg, kept)?;
+    gpr[idx] = bcx.ins().select(cond, gpr_t[idx], gpr_f[idx]);
     mark_dirty(dirty, idx);
     Ok(())
 }
