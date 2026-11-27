@@ -437,11 +437,15 @@ pub(super) fn exec_cmov(
     instr: &Instruction,
     taken: bool,
 ) -> Result<(), StepExecError> {
-    if taken {
-        let src = read_op(mem, regs, instr, 1)?;
-        write_op(mem, regs, instr, 0, src)?;
-    }
-    Ok(())
+    // The source is read and the destination written either way: a bad address
+    // faults, and a 32-bit destination loses its upper half.
+    let src = read_op(mem, regs, instr, 1)?;
+    let value = if taken {
+        src
+    } else {
+        read_op(mem, regs, instr, 0)?
+    };
+    write_op(mem, regs, instr, 0, value)
 }
 
 pub(super) fn exec_setcc(

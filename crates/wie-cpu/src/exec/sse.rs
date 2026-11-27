@@ -52,6 +52,8 @@ pub(super) fn exec_sse_mov(
     scalar_merge: bool,
 ) -> Result<(), StepExecError> {
     let val = read_sse_op(mem, regs, instr, 1, nbytes)?;
+    // `movss`/`movsd` merge only between registers: a load clears the rest.
+    let scalar_merge = scalar_merge && instr.op_kind(1) == OpKind::Register;
     write_sse_op(mem, regs, instr, 0, val, nbytes, scalar_merge)
 }
 
