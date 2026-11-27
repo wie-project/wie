@@ -1,8 +1,8 @@
 //! Run the `a64` translator inside a Hypervisor.framework VM.
 //! The binary needs the hypervisor entitlement: use `./scripts/vm.sh`.
 //!
-//! - `check`: every supported instruction form against the iced interpreter.
-//! - `bench <text.bin> <kernel> <offset>`: time one `rosetta_bench` kernel.
+//! - `check`: translated code against the iced interpreter and known results.
+//! - `bench <image> <symbols> <kernel>`: time one `rosetta_bench` kernel.
 
 #![allow(
     unsafe_code,
@@ -17,21 +17,23 @@ mod cases;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod check;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod engine;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hv;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut vm = hv::Vm::new()?;
+    let vm = hv::Vm::new()?;
     match args
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["check"] => check::run(&mut vm),
-        ["bench", text, kernel, offset] => bench::run(&mut vm, text, kernel, offset),
-        _ => Err("usage: vm check | vm bench <text.bin> <kernel> <offset>".into()),
+        ["check"] => check::run(vm),
+        ["bench", image, symbols, kernel] => bench::run(vm, image, symbols, kernel),
+        _ => Err("usage: vm check | vm bench <image> <symbols> <kernel>".into()),
     }
 }
 
