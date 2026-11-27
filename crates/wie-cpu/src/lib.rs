@@ -9,6 +9,7 @@
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
+pub mod a64;
 mod consts;
 mod exec;
 pub mod guest_layout;
