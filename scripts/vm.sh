@@ -23,14 +23,16 @@ compare)
         -fno-asynchronous-unwind-tables -fno-stack-protector -S "$src/kernels.c" -o "$out/kernels.s"
     python3 -I "$src/macho_asm.py" "$out/kernels.s" "$out/kernels_mac.s"
     x86_64-w64-mingw32-gcc -c "$out/kernels.s" -o "$out/k_win.o"
-    x86_64-w64-mingw32-objcopy -O binary -j .text "$out/k_win.o" "$out/text.bin"
+    # Linked so that `.text` lands at 0x400000, with its constants behind it.
+    x86_64-w64-mingw32-ld --image-base 0x3ff000 -e 0 -o "$out/k.exe" "$out/k_win.o"
+    x86_64-w64-mingw32-objcopy -O binary -j .text -j .rdata "$out/k.exe" "$out/image.bin"
+    x86_64-w64-mingw32-nm "$out/k.exe" >"$out/symbols.txt"
     clang -arch x86_64 -c "$out/kernels_mac.s" -o "$out/k_mac.o"
     clang -arch x86_64 -O2 "$src/main.c" "$out/k_mac.o" -o "$out/bench_mac"
-    for kernel in alu sib fib; do
-        offset="$(x86_64-w64-mingw32-nm "$out/k_win.o" | awk -v s="k_$kernel" '$3 == s { print $1 }')"
+    for kernel in alu sib fib indirect branch fp bytes chase; do
         for _ in $(seq 1 "$rounds"); do
             arch -x86_64 "$out/bench_mac" "$kernel" >>"$out/rosetta.txt"
-            "$out/vm" bench "$out/text.bin" "$kernel" "$offset" >>"$out/vm.txt" 2>"$out/vm.err"
+            "$out/vm" bench "$out/image.bin" "$out/symbols.txt" "$kernel" >>"$out/vm.txt" 2>"$out/vm.err"
         done
         cat "$out/vm.err"
     done
@@ -45,14 +47,15 @@ def load(path):
     return rows
 
 rosetta, vm = map(load, sys.argv[1:3])
-print(f"{'kernel':7}{'pass':6}{'rosetta ms':>11}{'vm ms':>9}{'vm/ros':>8}{'vm min..max':>18} result")
+print(f"{'kernel':9}{'pass':6}{'rosetta ms':>11}{'vm ms':>9}{'vm/ros':>8}{'vm min..max':>18}{'>1.2x':>7} result")
 for key, a in rosetta.items():
     b = vm[key]
     x, y = (statistics.median(ms for ms, _ in rows) for rows in (a, b))
     times = [ms for ms, _ in b]
     same = {r for _, r in a} == {r for _, r in b} and len({r for _, r in a}) == 1
-    print(f"{key[0]:7}{key[1]:6}{x:11.2f}{y:9.2f}{y / x:7.2f}x{min(times):9.1f}..{max(times):<7.1f} "
-          f"{'same' if same else 'DIFF'}")
+    slow = sum(t > 1.2 * x for t in times)
+    print(f"{key[0]:9}{key[1]:6}{x:11.2f}{y:9.2f}{y / x:7.2f}x{min(times):9.1f}..{max(times):<7.1f}"
+          f"{slow:4}/{len(times):<3}{'same' if same else 'DIFF'}")
 PY
     ;;
 *)
