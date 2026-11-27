@@ -5,7 +5,8 @@ use super::emit::MemEnv;
 use super::err::LowerError;
 use super::flags::{
     FlagState, clear_flags, flag_bit, flags_add, flags_logic, flags_sub, flags_zs_pf, iconst_u64,
-    lower_inc_dec_lazy, lower_neg_lazy, lower_not, pack_state, replace_flag, select_flag,
+    lower_inc_dec_lazy, lower_neg_lazy, lower_not, pack_state, packed_word, replace_flag,
+    select_flag,
 };
 use super::gpr::{
     Arith, flags_adc, flags_sbb, lower_arith_carry_lazy, lower_arith_lazy, lower_bit_test_op,
@@ -33,7 +34,7 @@ use super::{SseBit, lower_cmov, lower_setcc, lower_shift_lazy};
 use crate::exec::{self};
 use crate::regs::Rflags;
 use cranelift::prelude::*;
-use iced_x86::{Instruction, Mnemonic};
+use iced_x86::{Instruction, Mnemonic, OpKind};
 
 #[derive(Clone, Copy)]
 pub(super) enum ShiftKind {
@@ -144,6 +145,11 @@ pub(super) fn flush_pending(
     flag_state: &mut Option<FlagState>,
 ) {
     flush_pending_impl(bcx, rflags, pending, flag_state, true);
+    // Callers read `*rflags`. After a deferred flush nothing is pending but the
+    // word can still be behind the state, so pack it from the state.
+    if let Some(state) = flag_state.as_ref() {
+        *rflags = packed_word(bcx, Some(state), *rflags);
+    }
 }
 
 pub(super) fn flush_pending_impl(
@@ -687,8 +693,15 @@ pub(super) fn lower_insn(
         | Mnemonic::Cmovns
         | Mnemonic::Cmovp
         | Mnemonic::Cmovnp) => {
-            flush_pending(bcx, rflags, pending, flag_state);
-            lower_cmov(bcx, instr, gpr, dirty, *rflags, flag_state.as_ref(), mem, m)
+            // Reads individual flag bits, so the word is not packed here. A
+            // memory operand needs it for its fault edge.
+            flush_pending_deferred(bcx, rflags, pending, flag_state);
+            let word = if instr.op_kinds().any(|k| k == OpKind::Memory) {
+                packed_word(bcx, flag_state.as_ref(), *rflags)
+            } else {
+                *rflags
+            };
+            lower_cmov(bcx, instr, gpr, dirty, word, flag_state.as_ref(), mem, m)
         }
         m @ (Mnemonic::Sete
         | Mnemonic::Setne
@@ -706,8 +719,15 @@ pub(super) fn lower_insn(
         | Mnemonic::Setns
         | Mnemonic::Setp
         | Mnemonic::Setnp) => {
-            flush_pending(bcx, rflags, pending, flag_state);
-            lower_setcc(bcx, instr, gpr, dirty, *rflags, flag_state.as_ref(), mem, m)
+            // Reads individual flag bits, so the word is not packed here. A
+            // memory operand needs it for its fault edge.
+            flush_pending_deferred(bcx, rflags, pending, flag_state);
+            let word = if instr.op_kinds().any(|k| k == OpKind::Memory) {
+                packed_word(bcx, flag_state.as_ref(), *rflags)
+            } else {
+                *rflags
+            };
+            lower_setcc(bcx, instr, gpr, dirty, word, flag_state.as_ref(), mem, m)
         }
         Mnemonic::Movaps
         | Mnemonic::Movups

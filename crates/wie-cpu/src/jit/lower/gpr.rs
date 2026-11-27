@@ -7,8 +7,8 @@
 use super::OFF_GS_BASE;
 use super::emit::MemEnv;
 use super::flags::{
-    FlagState, clear_flags, flags_add, flags_sub, iconst_u64, mask_width, pending_cf, replace_flag,
-    select_flag,
+    FlagState, PredSource, add_sub_preds, clear_flags, flags_add, flags_sub, iconst_u64,
+    mask_width, pack_add_sub, pending_cf, replace_flag, select_flag,
 };
 use super::insn::PendingFlags;
 use super::mem::{call_load, call_store};
@@ -934,8 +934,10 @@ pub(super) fn flags_adc(
     result: Value,
     bits: u32,
 ) -> Value {
-    let s_m = mask_width(bcx, s, bits);
-    let mut f = flags_add(bcx, old, d, s_m, result, bits);
+    // `CarryIn`: OF must be read from `result`, which includes the carry.
+    let (carry, overflow, aux) =
+        add_sub_preds(bcx, d, s, result, bits, false, PredSource::CarryIn, false);
+    let mut f = pack_add_sub(bcx, old, carry, overflow, aux, result, bits);
     if bits >= 64 {
         let sum_ds = bcx.ins().iadd(d, s);
         let c1 = bcx.ins().icmp(IntCC::UnsignedLessThan, sum_ds, d);
