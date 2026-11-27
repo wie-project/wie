@@ -193,3 +193,45 @@ into loop regions.
 
 Open: region loops are 5–8× Rosetta on stack loads (`load_stack_rgn`), since
 regions have no block-wide stack guard.
+
+## 10. Call/return pairing: tried and removed
+
+A guest `call` emitted as a host call that resumes after the callee returns, and
+a matching `ret` as a host return. Correct under `gpr_check`, unit tests,
+`cpp_exes` and 7-Zip, but off → on: `fib` 726 → 632 ms, `indirect` 572 → 554 ms,
+`call_ret` 7.4 → 10.0 ns, `call_ind` 9.1 → 11.4, `call_leaf2` 5.1 → 6.6. Depth
+caps 12/64/256 did not help. Probable cause (not measured): resuming after the
+return is still a full chain hop.
+
+## 11. Flag consumers (loop iteration 1)
+
+`set`/`cmov` packed the whole x86 flags word before reading one bit. They now use
+the deferred flush: `set` 1.12 → 0.23 ns, `cmov` 1.17 → 0.48 ns, `branch`
+395 → 337 ms. Two correctness bugs surfaced and are fixed: a reader after a
+deferred flush (`set` or a shift, then `pushfq`) saw a stale flags word; and the
+packed `adc` path (`WIE_JIT_SSA_FLAGS=0`) reported a false overflow.
+
+Remaining, widest first: `call`/`ret` (call microbenchmarks ~25×, `fib` 18×,
+`indirect` 9×); stack loads in region loops (8×); `bytes` (6×); loads, stores
+and 128-bit moves in loops (2.6–5×); `sib`, `fp` (3–4×); `adc`, shifts, `movzx`,
+`div`, `branch`, `alu` (2–2.6×).
+
+## 12. Where incremental work stopped (loop iteration 2)
+
+Tried and not kept: a relaxed load instead of `ldar` in the back-edge
+invalidation guard (no measurable difference on any kernel). Not tried, by
+choice: a block-wide stack guard for region loops (needs a second copy of each
+region); loop-carried XMM registers (probably helps `fp`, moderate change).
+
+Kernels against Rosetta, median of 5: `fib` 17.8×, `indirect` 9.1×, `bytes` 6.0×,
+`sib` 3.7×, `fp` 3.2×, `alu` 2.3×, `branch` 2.1×, `chase` ≈1×.
+
+The gap that is left comes from the design: one Cranelift function per block or
+loop, guest registers kept in `JitCtx` between them, flags rebuilt at exits, and a
+checked soft translation per memory access. Parity needs guest registers resident
+in host registers across blocks (a hand-written emitter for hot code, ADR 0010
+rules it out through Cranelift), native `call`/`ret`, and a one-instruction guest
+to host address path, which conflicts with the soft-translate invariant.
+
+`run.py` rows that read near zero (and `movzx`/`xor` at times) are the JIT
+removing idempotent copies; do not quote them.
