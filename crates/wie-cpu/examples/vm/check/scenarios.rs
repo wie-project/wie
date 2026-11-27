@@ -2,7 +2,7 @@
 //! stack's limits, and floating-point corners where x86 differs from AArch64.
 
 use crate::engine::{EXIT_ADDRESS, Engine};
-use crate::hv::{DATA, GUEST_STACK_TOP, Registers};
+use crate::hv::{GUEST_STACK_TOP, Registers};
 
 const RAX: usize = 0;
 const RCX: usize = 1;
@@ -97,31 +97,6 @@ impl Scenarios<'_> {
         Ok(())
     }
 
-    /// Upper bits that x86 clears and the iced interpreter keeps (confirmed
-    /// under Rosetta 2).
-    fn upper_bits(&mut self) -> Result<(), String> {
-        let high = 0x1111_2222_0000_0000_u64;
-        // `cmovl eax,ecx` clears the upper half whether or not it moves.
-        // `cmp rdx,0` first, with `rdx` choosing the outcome.
-        let cmov = self.place(&[0x48, 0x83, 0xfa, 0x00, 0x0f, 0x4c, 0xc1, 0xc3]);
-        for (name, rdx, want) in [("cmovl taken", u64::MAX, 9), ("cmovl not taken", 1, 7)] {
-            let mut regs = Registers::default();
-            (regs.gpr[RAX], regs.gpr[RCX], regs.gpr[RDX]) = (high | 7, high | 9, rdx);
-            let out = self.call(cmov, regs)?;
-            self.expect(name, out.gpr[RAX], want);
-        }
-        // `movsd xmm0,[rdx]` clears the upper half of `xmm0`.
-        let load = self.place(&[0xf2, 0x0f, 0x10, 0x02, 0xc3]);
-        self.engine.vm.write_u64(DATA, QNAN_A);
-        let mut regs = Registers::default();
-        regs.gpr[RDX] = DATA;
-        regs.xmm[0] = u128::MAX;
-        let out = self.call(load, regs)?;
-        self.expect("movsd load, low", out.xmm[0] as u64, QNAN_A);
-        self.expect("movsd load, high", (out.xmm[0] >> 64) as u64, 0);
-        Ok(())
-    }
-
     /// `op xmm0,xmm1` on two bit patterns.
     fn float(&mut self, entry: u64, a: u64, b: u64) -> Result<Registers, String> {
         let mut regs = Registers::default();
@@ -184,7 +159,6 @@ pub(super) fn run(engine: &mut Engine, free: u64) -> Result<u32, String> {
     };
     scenarios.control_flow()?;
     scenarios.floating_point()?;
-    scenarios.upper_bits()?;
     println!(
         "{} scenario results, {} failing",
         scenarios.count, scenarios.failures

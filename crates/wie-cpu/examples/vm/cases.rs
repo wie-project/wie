@@ -1,9 +1,6 @@
 //! One x86 snippet per supported instruction form (assembled with GNU `as`).
 //! `rsi` points at the data buffer and `rbx` is a small index. The third field
 //! is the set of `NZCV` bits the instruction defines.
-//!
-//! A 32-bit `cmov` and a `movsd` load are in `check/scenarios.rs` instead: the
-//! interpreter keeps upper bits that the processor clears.
 
 pub(crate) const ALL: u64 = 0xF000_0000;
 /// Shifts by more than one leave OF undefined.
@@ -171,4 +168,11 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("ucomisd xmm2,QWORD [rsi]", &[0x66, 0x0f, 0x2e, 0x16], ALL),
     ("cvttsd2si rax,xmm0", &[0xf2, 0x48, 0x0f, 0x2c, 0xc0], ALL),
     ("cvttsd2si eax,xmm1", &[0xf2, 0x0f, 0x2c, 0xc1], ALL),
+    ("cmovl eax,ecx", &[0x0f, 0x4c, 0xc1], ALL),
+    ("cmovo eax,ecx", &[0x0f, 0x40, 0xc1], ALL),
+    (
+        "movsd xmm0,QWORD [rsi+0x8]",
+        &[0xf2, 0x0f, 0x10, 0x46, 0x08],
+        ALL,
+    ),
 ];
