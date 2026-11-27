@@ -32,6 +32,7 @@ mod testb_high_byte;
 mod tier0_diff_tests;
 mod tier_tests;
 mod trip_tests;
+mod upper_bits_tests;
 use super::*;
 use crate::exec::StepResult;
 use crate::mem::protect;
