@@ -182,6 +182,10 @@ const MAGIC: [u8; 8] = *b"WIECODE\x01";
 
 /// On-disk format version.
 ///
+/// **v4** — a lowering fix: `cmov` that is not taken clears the upper half of a
+/// 32-bit register, and a `movss`/`movsd` load clears the upper XMM bits. The
+/// layout did not move; v3 blobs would replay the old behaviour.
+///
 /// **v3** — direct chain edges are persisted. A block whose emitted code calls
 /// another compiled block (a `bl` to that block's `FuncId`) is no longer
 /// refused: the edge is stored as the successor's **guest VA**
@@ -208,7 +212,7 @@ const MAGIC: [u8; 8] = *b"WIECODE\x01";
 ///
 /// Bumping this invalidates every `.code` file, which is the correct behaviour:
 /// the blobs are only meaningful under the exact layout that produced them.
-const CODE_FORMAT_VERSION: u32 = 3;
+const CODE_FORMAT_VERSION: u32 = 4;
 
 /// Relocation kinds that may appear in a persisted blob, and their on-disk
 /// codes.

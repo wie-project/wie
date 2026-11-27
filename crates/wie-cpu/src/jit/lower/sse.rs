@@ -135,7 +135,9 @@ pub(super) fn lower_sse_mov(
         OpKind::Register if instr.op_register(0).is_xmm() => {
             let dst = instr.op_register(0);
             let di = xmm_index(dst)?;
-            let (lo, hi) = if scalar_merge && nbytes < 16 {
+            // `movss`/`movsd` merge only between registers: a load clears the rest.
+            let from_register = instr.op1_kind() == OpKind::Register;
+            let (lo, hi) = if scalar_merge && from_register && nbytes < 16 {
                 let (old_lo, old_hi) = read_xmm_pair(xmm, dst)?;
                 match nbytes {
                     4 => {
