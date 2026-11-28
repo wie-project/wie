@@ -2,7 +2,7 @@
 //! stack's limits, and floating-point corners where x86 differs from AArch64.
 
 use crate::engine::{EXIT_ADDRESS, Engine};
-use crate::hv::{GUEST_STACK_TOP, Registers, Vm};
+use crate::hv::{GUEST_STACK_TOP, Registers};
 
 const RAX: usize = 0;
 const RCX: usize = 1;
@@ -49,7 +49,7 @@ impl Scenarios<'_> {
     /// is resolved properly; without it, the guest jumps to `0xdead_beef...`.
     fn forged_return_pair(&mut self) -> Result<(), String> {
         let pad = self.place(&[0x48, 0xc7, 0xc0, 0x34, 0x12, 0x00, 0x00, 0xc3]);
-        let (low, high) = Vm::shadow_stack_range();
+        let (low, high) = self.engine.vm.shadow_stack_range();
         let count = u32::try_from((high - low) / 16).unwrap_or(0);
         let mut code = vec![0x48, 0xb8];
         code.extend_from_slice(&0xdead_beef_0000_0000_u64.to_le_bytes()); // mov rax, forged target
@@ -131,6 +131,51 @@ impl Scenarios<'_> {
         Ok(())
     }
 
+    /// What a peer thread's `VirtualProtect` looks like from here: the
+    /// descriptor is rewritten and the machine's stage-1 generation moves, but
+    /// only the peer's own TLB is flushed. The guest cached a writable
+    /// translation for the page, so unless this vCPU flushes at its next resume
+    /// the store goes through where the guest expects a fault.
+    ///
+    /// It also covers the recursion guard: the flush resumes the vCPU, so a
+    /// resume that had not recorded the generation first would flush forever.
+    fn stage1_invalidation(&mut self) -> Result<(), String> {
+        const PAGE: u64 = 0x200_0000;
+        let store = self.place(&[
+            0x48, 0xba, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, // mov rdx,PAGE
+            0x48, 0x89, 0x02, // mov [rdx],rax
+            0x48, 0x8b, 0x02, // mov rax,[rdx]
+            0xc3, // ret
+        ]);
+        let mut regs = Registers::default();
+        regs.gpr[RAX] = 0x1234_5678;
+        let out = self.call(store, regs)?;
+        self.expect("store before a peer's change", out.gpr[RAX], 0x1234_5678);
+
+        self.engine.vm.set_page_pa(PAGE, Some(PAGE), true);
+        self.engine.vm.publish_stage1();
+        let after = self.call(store, regs);
+        self.count += 1;
+        match &after {
+            Err(e) if e.contains("guest fault") => {}
+            Err(e) => {
+                self.failures += 1;
+                println!("store to a page a peer made read-only: {e}");
+            }
+            Ok(_) => {
+                self.failures += 1;
+                println!("store to a page a peer made read-only went through");
+            }
+        }
+
+        // Put the page back so the scenarios after this one see a clean map.
+        self.engine.vm.set_page_pa(PAGE, Some(PAGE), false);
+        self.engine.vm.publish_stage1();
+        let out = self.call(store, regs)?;
+        self.expect("store after the page is writable again", out.gpr[RAX], 0x1234_5678);
+        Ok(())
+    }
+
     /// `op xmm0,xmm1` on two bit patterns.
     fn float(&mut self, entry: u64, a: u64, b: u64) -> Result<Registers, String> {
         let mut regs = Registers::default();
@@ -193,6 +238,7 @@ pub(super) fn run(engine: &mut Engine, free: u64) -> Result<u32, String> {
     };
     scenarios.forged_return_pair()?;
     scenarios.control_flow()?;
+    scenarios.stage1_invalidation()?;
     scenarios.floating_point()?;
     println!(
         "{} scenario results, {} failing",

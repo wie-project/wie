@@ -29,12 +29,13 @@ use std::time::Instant;
 use wie_cpu::vm::{Exit, Mirror, Registers, Vm};
 use wie_cpu::{CpuEngine, GuestMemory, IcedCpu, RwxPerms};
 
-use crate::hv::CODE;
 
 const PAGE: u64 = 0x1000;
 /// Where the probe's own AArch64 code goes. `pe` translates nothing, so the
 /// code cache is free.
-const LOOP: u64 = CODE + 0x1000;
+/// The probe code goes into the vCPU's own code cache, past word 0 (which the
+/// assemble/copy test uses), so it cannot collide with the vector areas.
+const LOOP_WORD: usize = 0x400;
 /// The synchronous vector entry taken from EL1h.
 const VECTOR_SYNC: u64 = 0x200;
 /// The handler logs `FAR_EL1` and `ESR_EL1` here. A `GuestMemory` page, like
@@ -364,13 +365,13 @@ fn adjacent_pair(
 /// Run one store to each page from EL1. The writable one lands; the read-only
 /// one takes a data abort, which the default vector entry hands to the host.
 fn take_fault(vm: &mut Vm, cpu: &mut IcedCpu, writable: u64, read_only: u64) -> Result<(), String> {
-    vm.write_code(LOOP, &LOOP_WORDS);
+    vm.write_code(vm.code_offset(LOOP_WORD), &LOOP_WORDS);
     for (page, faulting) in [(writable, false), (read_only, true)] {
         let regs = Registers {
             gpr: [page, 0x5a5a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             ..Registers::default()
         };
-        vm.enter(Vm::upper_address(LOOP), &regs)?;
+        vm.enter(vm.code_address(LOOP_WORD), &regs)?;
         match (vm.resume()?, faulting) {
             (Exit::Call(0, _), false) => {
                 // The store went through stage 1; the interpreter reads the
@@ -425,7 +426,7 @@ fn time_fault(vm: &mut Vm, cpu: &mut IcedCpu, writable: u64, read_only: u64) -> 
             ..Registers::default()
         };
         let started = Instant::now();
-        vm.enter(Vm::upper_address(LOOP), &regs)?;
+        vm.enter(vm.code_address(LOOP_WORD), &regs)?;
         match vm.resume()? {
             Exit::Call(0, _) => {}
             other => return Err(format!("fault loop on {page:#x}: {}", describe(&other))),

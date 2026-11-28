@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use wie_cpu::a64::{EXIT_LOOKUP, EXIT_UNSUPPORTED, table_slot, translate};
 
 use crate::cases::{SEGMENT_BASE, SEGMENT_REGISTER, SHADOW_FLAGS};
-use crate::hv::{CODE, CODE_END, Exit, Registers, TABLE, Vm};
+use crate::hv::{Exit, Registers, Vm};
 
 /// A `ret` to this address ends the run. No user-mode code can live there.
 pub(crate) const EXIT_ADDRESS: u64 = 0xFFFF_FFFF_FFFF_0000;
@@ -44,21 +44,22 @@ impl Engine {
             Some(&at) => at,
             None => {
                 let (base, len) = self.code;
+                let table = self.vm.table();
                 let translated = &self.translated;
                 let unit = translate(
                     self.vm.bytes(base, len),
                     base,
                     guest,
                     self.words,
-                    Vm::upper_address(TABLE),
+                    table,
                     &|ip| translated.get(&ip).copied(),
                 )
                 .map_err(|e| e.to_string())?;
                 let at = self.words;
-                if CODE + (at + unit.code.len()) as u64 * 4 > CODE_END {
+                if at + unit.code.len() > self.vm.code_capacity() {
                     return Err("code cache is full".into());
                 }
-                self.vm.write_code(CODE + at as u64 * 4, &unit.code);
+                self.vm.write_code(self.vm.code_offset(at), &unit.code);
                 self.words += unit.code.len();
                 self.units += 1;
                 self.translated.extend(unit.entries);
@@ -68,7 +69,7 @@ impl Engine {
                     .ok_or_else(|| format!("no translation for {guest:#x}"))?
             }
         };
-        Ok(Vm::upper_address(CODE + at as u64 * 4))
+        Ok(self.vm.code_address(at))
     }
 
     /// Run from `entry` until a `ret` or `jmp` reaches [`EXIT_ADDRESS`].
