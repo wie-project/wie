@@ -164,6 +164,11 @@ int main(void){
 def main():
     repo = pathlib.Path(__file__).resolve().parents[2]
     wie = repo / "target/release/wie"
+    # The VM backend needs the hypervisor entitlement; signing is idempotent.
+    if sys.platform == "darwin":
+        subprocess.run(["codesign", "-f", "-s", "-", "--entitlements",
+                        repo / "tools/hv-probe/hypervisor.plist", wie],
+                       check=True, capture_output=True)
     with tempfile.TemporaryDirectory() as d:
         tmp = pathlib.Path(d)
         sources(tmp)
@@ -181,7 +186,8 @@ def main():
         want, _ = run(["./t_mac"])
         total = len(CASES) * len(INPUTS)
         bad = 0
-        for arm, env in (("iced", {"WIE_CPU": "iced"}), ("jit", {})):
+        for arm, env in (("iced", {"WIE_CPU": "iced"}),
+                         ("vm", {"WIE_CPU": "vm"}), ("jit", {})):
             got, done = run([str(wie), "run", "--max-api", "5000000", "--root", str(tmp / "root"),
                              "t.exe"], **env)
             if done.returncode:
