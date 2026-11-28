@@ -1,0 +1,786 @@
+//! The smallest Hypervisor.framework machine that runs translated code at EL1.
+//!
+//! The lower half of the address space is the guest's: 128 MiB, identity
+//! mapped with 4 KiB pages. The upper half holds what the translator owns
+//! (vectors, lookup table, shadow return stack, code cache), clear of every
+//! user-mode address. x86 memory ordering is on, and any fault is an exit.
+//!
+//! Guest code runs at EL1, so an access through an upper-half address is not
+//! refused as Windows would: code and table are read-only, but reads succeed
+//! and the shadow stack is writable.
+//!
+//! # Two ways to map guest memory
+//!
+//! [`Vm::map_guest`] gives a page in this module's own window — what the
+//! `examples/vm` harness uses, because it owns its guest code and nothing else.
+//! [`crate::vm::Mirror`] instead points stage-1 entries at pages that belong to
+//! [`crate::GuestMemory`], which is where a real engine's memory lives.
+
+#![allow(unsafe_code)] // Hypervisor.framework and `mmap` FFI, like `mem/`.
+
+use std::ffi::c_void;
+
+pub const MEM_SIZE: u64 = 128 << 20;
+/// Free for guest data from here up to [`MEM_SIZE`].
+pub const DATA: u64 = 0x100_0000;
+pub const GUEST_STACK_TOP: u64 = 0x90_0000;
+
+/// Guest-physical window for [`Vm::map_guest`]'s pages. Outside the
+/// identity-mapped arena on purpose: a VA mapped here has no second, writable
+/// name through the flat window, so a page's protection is the only way in.
+const IMAGE_IPA: u64 = 1 << 30;
+const IMAGE_WINDOW: u64 = 64 << 20;
+
+/// Where guest pages that belong to a [`crate::GuestMemory`] get their
+/// guest-physical addresses. `hv_vm_map` hands out an IPA run per arena as it
+/// is attached, so no memory of this module's is mapped here.
+const HOST_IPA: u64 = 2 << 30;
+const HOST_WINDOW: u64 = 2 << 30;
+
+/// Virtual base of the translator's half.
+const UPPER: u64 = 0xFFFF_8000_0000_0000;
+const UPPER_SIZE: u64 = 32 << 20;
+const VECTORS: u64 = 0;
+/// Stubs behind the vectors that move `v0`..`v15`, which FFI cannot pass.
+const LOAD_VECTORS: u64 = 0x800;
+const SAVE_VECTORS: u64 = 0x900;
+const VECTORS_SAVED: u16 = 0x10;
+/// Loads `v0`..`v15` from [`VECTOR_AREA`] and stops, without branching.
+///
+/// Distinct from every other stub: this one and [`Vm::TLBI_STUB`] must not share
+/// an address *or* an `hvc` immediate, because both are entered by setting `PC`
+/// rather than by branching, so a collision is a silent no-op that still looks
+/// like success.
+const LOAD_ONLY_VECTORS: u64 = 0xb00;
+const VECTORS_LOADED: u16 = 0x12;
+/// Where they move them from and to.
+const VECTOR_AREA: u64 = 0x30_0000;
+pub const TABLE: u64 = 0x1_0000;
+const SHADOW_LOW_GUARD: u64 = 0x11_0000;
+const SHADOW_HIGH_GUARD: u64 = 0x21_1000;
+/// The slot below the upper guard holds a pair no `ret` matches.
+const SHADOW_SENTINEL: u64 = SHADOW_HIGH_GUARD - 16;
+pub const CODE: u64 = 0x40_0000;
+pub const CODE_END: u64 = 0x140_0000;
+/// Page tables, beyond the virtual window: only the table walker reads them.
+const UPPER_TABLES: u64 = UPPER_SIZE;
+const LOWER_TABLES: u64 = UPPER_SIZE + (1 << 20);
+const PHYSICAL_SIZE: u64 = UPPER_SIZE + (8 << 20);
+
+/// `hvc` immediate of the stub that flushes the TLB.
+const TLBI_HVC: u16 = 0x11;
+
+#[repr(C)]
+struct ExitInfo {
+    reason: u32,
+    syndrome: u64,
+    virtual_address: u64,
+    physical_address: u64,
+}
+
+const EXIT_REASON_EXCEPTION: u32 = 1;
+const REG_PC: u32 = 31;
+const REG_FPCR: u32 = 32;
+const REG_CPSR: u32 = 34;
+const SCTLR_EL1: u16 = 0xc080;
+const ACTLR_EL1: u16 = 0xc081;
+const CPACR_EL1: u16 = 0xc082;
+const TTBR0_EL1: u16 = 0xc100;
+const TTBR1_EL1: u16 = 0xc101;
+const TCR_EL1: u16 = 0xc102;
+const SPSR_EL1: u16 = 0xc200;
+const ELR_EL1: u16 = 0xc201;
+const ESR_EL1: u16 = 0xc290;
+const FAR_EL1: u16 = 0xc300;
+const MAIR_EL1: u16 = 0xc510;
+const VBAR_EL1: u16 = 0xc600;
+const SP_EL1: u16 = 0xe208;
+const FAULT_HVC: u64 = 0xfe;
+/// The intermediate-physical granule `hv_vm_map` works in: the default 16 KiB,
+/// kept on purpose — see [`Vm::attach_host`].
+pub const IPA_GRANULE: u64 = 0x4000;
+
+#[link(name = "Hypervisor", kind = "framework")]
+unsafe extern "C" {
+    fn hv_vm_create(config: *const c_void) -> i32;
+    fn hv_vm_map(uva: *mut c_void, ipa: u64, size: usize, flags: u64) -> i32;
+    fn hv_vcpu_create(vcpu: *mut u64, exit: *mut *const ExitInfo, config: *const c_void) -> i32;
+    fn hv_vcpu_run(vcpu: u64) -> i32;
+    fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> i32;
+    fn hv_vcpu_get_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
+    fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u16, value: u64) -> i32;
+    fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u16, value: *mut u64) -> i32;
+    fn hv_vcpu_get_simd_fp_reg(vcpu: u64, reg: u32, value: *mut u128) -> i32;
+}
+
+unsafe extern "C" {
+    fn sys_icache_invalidate(start: *mut c_void, len: usize);
+    fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+}
+
+fn check(code: i32, what: &str) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{what} failed: {code:#x}"))
+    }
+}
+
+/// Guest-visible registers. `gpr` is `rax`..`r15`; `nzcv` is `N Z C V` in bits
+/// 31..28.
+#[derive(Clone, Copy, Default)]
+pub struct Registers {
+    pub gpr: [u64; 16],
+    pub xmm: [u128; 16],
+    pub nzcv: u64,
+}
+
+/// Why the vCPU stopped.
+pub enum Exit {
+    /// An `hvc` from translated code, with its immediate and `x16`.
+    Call(u16, u64),
+    /// A fault in the translated code, at virtual address `far`.
+    Fault { syndrome: u64, pc: u64, far: u64 },
+}
+
+/// The parts of the VM that belong to the process rather than to a thread: the
+/// stage-2 mappings, the stage-1 tables inside them, the code cache, the lookup
+/// table and the vector page. A second vCPU on another thread needs all of it,
+/// and nothing here is per-vCPU.
+pub struct VmShared {
+    guest: *mut u8,
+    upper: *mut u8,
+    image: *mut u8,
+    /// Next unused 4 KiB page of the lower root's tables, of the flat window,
+    /// and of the `GuestMemory` window.
+    next_lower_table: u64,
+    next_image_page: u64,
+    next_host_page: u64,
+    /// `(va, pa, len)` of everything [`Vm::map_guest`] mapped, for the host
+    /// to write an image through.
+    mapped: Vec<(u64, u64, u64)>,
+}
+
+/// One vCPU on top of the shared machine, bound to the thread that created it.
+pub struct Vm {
+    shared: VmShared,
+    vcpu: u64,
+    exit: *const ExitInfo,
+}
+
+unsafe fn anon(len: u64) -> Result<*mut u8, String> {
+    let mem = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_ANON | libc::MAP_PRIVATE,
+            -1,
+            0,
+        )
+    };
+    if mem == libc::MAP_FAILED {
+        return Err("mmap failed".into());
+    }
+    Ok(mem.cast())
+}
+
+fn map(ipa: u64, len: u64) -> Result<*mut u8, String> {
+    // SAFETY: a fresh anonymous mapping, checked, that lives as long as the
+    // process, then handed to the VM at an unused guest-physical range.
+    unsafe {
+        let mem = anon(len)?;
+        check(hv_vm_map(mem.cast(), ipa, len as usize, 7), "hv_vm_map")?;
+        Ok(mem)
+    }
+}
+
+impl Vm {
+    /// # Errors
+    /// Hypervisor.framework refused a VM, a mapping, or a vCPU — the binary is
+    /// most likely missing the `com.apple.security.hypervisor` entitlement.
+    pub fn new() -> Result<Self, String> {
+        // SAFETY: plain FFI with a null configuration, which selects the
+        // default 16 KiB intermediate-physical granule (see `attach_host`).
+        unsafe {
+            // User-interactive: time a performance core, as Rosetta does.
+            pthread_set_qos_class_self_np(0x21, 0);
+            check(hv_vm_create(std::ptr::null()), "hv_vm_create (signed?)")?;
+        }
+        let mut vm = Self {
+            shared: VmShared {
+                guest: map(0, MEM_SIZE)?,
+                upper: map(MEM_SIZE, PHYSICAL_SIZE)?,
+                image: map(IMAGE_IPA, IMAGE_WINDOW)?,
+                next_lower_table: LOWER_TABLES + 0x1000,
+                next_image_page: 0,
+                next_host_page: 0,
+                mapped: Vec::new(),
+            },
+            vcpu: 0,
+            exit: std::ptr::null(),
+        };
+        vm.build_tables();
+        vm.build_vectors();
+        vm.build_vector_stubs();
+        vm.reset_table();
+        // SAFETY: out-pointers are fields of `vm`.
+        check(
+            unsafe { hv_vcpu_create(&mut vm.vcpu, &mut vm.exit, std::ptr::null()) },
+            "hv_vcpu_create",
+        )?;
+        vm.set_sys(MAIR_EL1, 0xff)?;
+        // Both halves: 48-bit, 4 KiB granule, write-back inner shareable,
+        // 40-bit physical. TG1 encodes 4 KiB as 0b10, unlike TG0.
+        let lower = 16 | (1 << 8) | (1 << 10) | (3 << 12);
+        let upper = (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30);
+        vm.set_sys(TCR_EL1, lower | upper | (2 << 32))?;
+        vm.set_sys(TTBR0_EL1, MEM_SIZE + LOWER_TABLES)?;
+        vm.set_sys(TTBR1_EL1, MEM_SIZE + UPPER_TABLES)?;
+        vm.set_sys(VBAR_EL1, UPPER + VECTORS)?;
+        // FP and SIMD usable at EL1.
+        vm.set_sys(CPACR_EL1, 3 << 20)?;
+        // FPCR.AH and FPCR.NEP: x86 NaN rules, scalar ops keep upper bits.
+        vm.set(REG_FPCR, 0b110)?;
+        // MMU, data cache, instruction cache.
+        let sctlr = vm.sys(SCTLR_EL1)?;
+        vm.set_sys(SCTLR_EL1, sctlr | 1 | (1 << 2) | (1 << 12))?;
+        // EnTSO: x86 memory ordering.
+        let actlr = vm.sys(ACTLR_EL1)?;
+        vm.set_sys(ACTLR_EL1, actlr | 2)?;
+        vm.tlbi_stub()?;
+        // The fast-return guard's bounds, in the two registers the translator
+        // never writes: `ret` may only jump inside the code cache.
+        vm.set(23, UPPER + CODE)?;
+        vm.set(24, CODE_END - CODE)?;
+        Ok(vm)
+    }
+
+    fn set_sys(&self, reg: u16, value: u64) -> Result<(), String> {
+        // SAFETY: `vcpu` was created on this thread.
+        check(
+            unsafe { hv_vcpu_set_sys_reg(self.vcpu, reg, value) },
+            "set_sys_reg",
+        )
+    }
+
+    fn sys(&self, reg: u16) -> Result<u64, String> {
+        let mut value = 0;
+        // SAFETY: as above.
+        check(
+            unsafe { hv_vcpu_get_sys_reg(self.vcpu, reg, &mut value) },
+            "get_sys_reg",
+        )?;
+        Ok(value)
+    }
+
+    fn set(&self, reg: u32, value: u64) -> Result<(), String> {
+        // SAFETY: as above.
+        check(unsafe { hv_vcpu_set_reg(self.vcpu, reg, value) }, "set_reg")
+    }
+
+    fn get(&self, reg: u32) -> Result<u64, String> {
+        let mut value = 0;
+        // SAFETY: as above.
+        check(
+            unsafe { hv_vcpu_get_reg(self.vcpu, reg, &mut value) },
+            "get_reg",
+        )?;
+        Ok(value)
+    }
+
+    /// Guest memory at `[at, at + len)` of the flat arena. The vCPU is stopped
+    /// whenever the host holds this borrow, because `resume` takes `&mut self`.
+    pub fn bytes(&mut self, at: u64, len: usize) -> &mut [u8] {
+        assert!(
+            at.checked_add(len as u64)
+                .is_some_and(|end| end <= MEM_SIZE)
+        );
+        // SAFETY: inside the mapping, borrowed through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.shared.guest.add(at as usize), len) }
+    }
+
+    pub fn write_u64(&mut self, at: u64, value: u64) {
+        self.bytes(at, 8).copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Translator memory at offset `at` of the upper half, or the page tables
+    /// beyond it.
+    fn upper_bytes(&mut self, at: u64, len: usize) -> &mut [u8] {
+        assert!(at + len as u64 <= PHYSICAL_SIZE);
+        // SAFETY: inside the mapping, borrowed through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.shared.upper.add(at as usize), len) }
+    }
+
+    fn write_upper(&mut self, at: u64, value: u64) {
+        self.upper_bytes(at, 8)
+            .copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Copy instructions into translator memory and make them fetchable.
+    pub fn write_code(&mut self, at: u64, words: &[u32]) {
+        let slots = self.upper_bytes(at, words.len() * 4).as_chunks_mut::<4>().0;
+        for (slot, word) in slots.iter_mut().zip(words) {
+            *slot = word.to_le_bytes();
+        }
+        // SAFETY: the range was just checked by `upper_bytes`.
+        unsafe { sys_icache_invalidate(self.shared.upper.add(at as usize).cast(), words.len() * 4) }
+    }
+
+    /// Virtual address of offset `at` in the upper half.
+    pub fn upper_address(at: u64) -> u64 {
+        UPPER + at
+    }
+
+    /// The words of a translation, for diagnostics.
+    pub fn read_code(&mut self, at: u64, out: &mut [u32]) {
+        let slots = self.upper_bytes(at, out.len() * 4).as_chunks_mut::<4>().0;
+        for (slot, word) in slots.iter().zip(out.iter_mut()) {
+            *word = u32::from_le_bytes(*slot);
+        }
+    }
+
+    /// `ELR_EL1`: the instruction the last exit was taken from.
+    pub fn last_exit_pc(&self) -> u64 {
+        self.sys(ELR_EL1).unwrap_or(0)
+    }
+
+    pub fn set_table_slot(&mut self, slot: u64, guest: u64, host: u64) {
+        self.write_upper(TABLE + slot * 16, guest);
+        self.write_upper(TABLE + slot * 16 + 8, host);
+    }
+
+    pub fn reset_table(&mut self) {
+        for slot in 0..1 << crate::a64::TABLE_BITS {
+            self.set_table_slot(slot, u64::MAX, 0);
+        }
+    }
+
+    /// The last-level (page) table covering `va`, creating the levels above it
+    /// as needed.
+    fn page_table(&mut self, root: u64, va: u64) -> u64 {
+        let mut table = root;
+        for level in 0..3 {
+            let slot = table + ((va >> (39 - 9 * level)) & 0x1ff) * 8;
+            let mut entry = [0; 8];
+            entry.copy_from_slice(self.upper_bytes(slot, 8));
+            let mut entry = u64::from_le_bytes(entry);
+            if entry == 0 {
+                entry = (MEM_SIZE + self.shared.next_lower_table) | 3;
+                self.shared.next_lower_table += 0x1000;
+                self.write_upper(slot, entry);
+            }
+            table = (entry & 0xffff_ffff_f000) - MEM_SIZE;
+        }
+        table
+    }
+
+    /// Write the page descriptor for `va`: 4 KiB page, inner shareable, access
+    /// flag set, and AP[2] when the page is read-only — which applies at EL1
+    /// too, so a guest store there faults.
+    fn set_page(&mut self, table: u64, va: u64, pa: u64, read_only: bool) {
+        let attributes = 3 | (3 << 8) | (1 << 10) | (u64::from(read_only) << 7);
+        self.write_upper(table + ((va >> 12) & 0x1ff) * 8, pa | attributes);
+    }
+
+    /// Map one guest page at `va` onto guest-physical `pa`, or unmap it.
+    pub fn set_page_pa(&mut self, va: u64, pa: Option<u64>, read_only: bool) {
+        let table = self.page_table(LOWER_TABLES, va);
+        match pa {
+            Some(pa) => self.set_page(table, va, pa, read_only),
+            None => self.write_upper(table + ((va >> 12) & 0x1ff) * 8, 0),
+        }
+    }
+
+    /// Attach a host run to the `GuestMemory` physical window and return the
+    /// IPA of its first page.
+    ///
+    /// The length is rounded up to [`IPA_GRANULE`]: `hv_vm_map` works in
+    /// granules, and the kernel already rounded the host mapping up to a page,
+    /// so the slack belongs to the same mapping. The alternative — asking for a
+    /// 4 KiB granule with `hv_vm_config_set_ipa_granule` — was measured and
+    /// rejected: the guest's own EL1 faults then cost **150–160 ns** instead of
+    /// **36–39 ns** (`./scripts/vm.sh pe`, 65 536 store faults), four times the
+    /// price of the fault path §3 gate 4 exists to make cheap.
+    pub fn attach_host(&mut self, host: *mut u8, len: u64) -> Result<u64, String> {
+        let len = (len + IPA_GRANULE - 1) & !(IPA_GRANULE - 1);
+        if self.shared.next_host_page + len > HOST_WINDOW {
+            return Err("the GuestMemory physical window is full".into());
+        }
+        let ipa = HOST_IPA + self.shared.next_host_page;
+        // SAFETY: `host` is a live mapping of `len` bytes owned by the caller.
+        let flags = 7;
+        check(
+            unsafe { hv_vm_map(host.cast(), ipa, len as usize, flags) },
+            "hv_vm_map (GuestMemory arena)",
+        )?;
+        self.shared.next_host_page += len;
+        Ok(ipa)
+    }
+
+    /// Map `[va, va + len)` of the half rooted at `root` to `pa`, in 4 KiB
+    /// pages.
+    fn map_pages(&mut self, root: u64, va: u64, pa: u64, len: u64, read_only: bool) {
+        for page in (0..len).step_by(0x1000) {
+            let table = self.page_table(root, va + page);
+            self.set_page(table, va + page, pa + page, read_only);
+        }
+    }
+
+    /// Map `len` bytes of fresh pages of the flat window at `va` — any
+    /// page-aligned address in the lower half. The host fills them through
+    /// [`Vm::bytes_at`], so an image is written before any of its pages loses
+    /// write permission.
+    pub fn map_guest(&mut self, va: u64, len: u64) -> Result<(), String> {
+        if !va.is_multiple_of(0x1000) || !len.is_multiple_of(0x1000) {
+            return Err(format!("map_guest: {va:#x}+{len:#x} is not page aligned"));
+        }
+        let pa = IMAGE_IPA + self.shared.next_image_page;
+        if self.shared.next_image_page + len > IMAGE_WINDOW {
+            return Err("map_guest: image window is full".into());
+        }
+        self.map_pages(LOWER_TABLES, va, pa, len, false);
+        self.shared.mapped.push((va, pa, len));
+        self.shared.next_image_page += len;
+        Ok(())
+    }
+
+    /// Set or clear write permission on pages [`Vm::map_guest`] mapped. The
+    /// unit is one 4 KiB page: this is the point of the page size.
+    pub fn protect_guest(&mut self, va: u64, len: u64, writable: bool) -> Result<(), String> {
+        for page in (0..len).step_by(0x1000) {
+            let at = va + page;
+            let pa = self
+                .shared.mapped
+                .iter()
+                .find(|(from, _, len)| (from..&(from + len)).contains(&&at))
+                .map(|(from, pa, _)| pa + (at - from))
+                .ok_or_else(|| format!("protect_guest: {at:#x} is not mapped"))?;
+            let table = self.page_table(LOWER_TABLES, at);
+            self.set_page(table, at, pa, !writable);
+        }
+        Ok(())
+    }
+
+    /// Host bytes of memory [`Vm::map_guest`] mapped at `va`.
+    pub fn bytes_at(&mut self, va: u64, len: usize) -> &mut [u8] {
+        let (from, pa, _) = *self
+            .shared.mapped
+            .iter()
+            .find(|(from, _, len)| (from..&(from + len)).contains(&&va))
+            .expect("bytes_at: not mapped");
+        let at = pa - IMAGE_IPA + (va - from);
+        // SAFETY: inside the image mapping, borrowed through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.shared.image.add(at as usize), len) }
+    }
+
+    fn build_tables(&mut self) {
+        self.map_pages(LOWER_TABLES, 0, 0, MEM_SIZE, false);
+        // Everything but the shadow stack is read-only to the guest: a stray
+        // store through an upper address faults instead of patching code. The
+        // pages around the stack stay unmapped.
+        for (from, to, read_only) in [
+            (VECTORS, VECTORS + 0x1000, true),
+            (TABLE, SHADOW_LOW_GUARD, true),
+            (SHADOW_LOW_GUARD + 0x1000, SHADOW_HIGH_GUARD, false),
+            (VECTOR_AREA, VECTOR_AREA + 0x1000, false),
+            (CODE, CODE_END, true),
+        ] {
+            self.map_pages(
+                UPPER_TABLES,
+                UPPER + from,
+                MEM_SIZE + from,
+                to - from,
+                read_only,
+            );
+        }
+    }
+
+    fn build_vectors(&mut self) {
+        let stub = [0xD400_0002 | (FAULT_HVC as u32) << 5];
+        for entry in 0..16 {
+            self.write_code(VECTORS + entry * 0x80, &stub);
+        }
+    }
+
+    fn build_vector_stubs(&mut self) {
+        // `ldr`/`str qN, [x17, #N * 16]`, then `br x16` or `hvc`.
+        let moves = |base: u32| (0..16).map(move |n| base | (n << 10) | (17 << 5) | n);
+        let mut load: Vec<u32> = moves(0x3DC0_0000).collect();
+        load.push(0xD61F_0200);
+        self.write_code(LOAD_VECTORS, &load);
+        let mut save: Vec<u32> = moves(0x3D80_0000).collect();
+        save.push(0xD400_0002 | u32::from(VECTORS_SAVED) << 5);
+        self.write_code(SAVE_VECTORS, &save);
+        let mut load_only: Vec<u32> = moves(0x3DC0_0000).collect();
+        load_only.push(0xD400_0002 | u32::from(VECTORS_LOADED) << 5);
+        self.write_code(LOAD_ONLY_VECTORS, &load_only);
+    }
+
+    /// Where the TLB-flush stub lives, so a caller knows what it runs.
+    ///
+    /// Stub map of the vectors page: `0x000` the 16 exception entries,
+    /// `0x800` load `v0`..`v15` then `br x16`, `0x900` save `v0`..`v15`,
+    /// `0xa00` flush the TLB, `0xb00` load `v0`..`v15` and stop.
+    const TLBI_STUB: u64 = 0xA00;
+
+    /// `dsb ishst; tlbi vmalle1is; dsb ish; isb; hvc #TLBI_HVC`, assembled with
+    /// `clang -arch arm64`.
+    const TLBI_WORDS: [u32; 5] = [
+        0xd503_3a9f,
+        0xd508_831f,
+        0xd503_3b9f,
+        0xd503_3fdf,
+        0xd400_0222,
+    ];
+
+    fn tlbi_stub(&mut self) -> Result<(), String> {
+        self.write_code(Self::TLBI_STUB, &Self::TLBI_WORDS);
+        Ok(())
+    }
+
+    /// Flush the vCPU's stage-1 TLB. Every change to a page descriptor while
+    /// the vCPU is stopped has to be followed by this, or the guest keeps
+    /// using the old translation.
+    pub fn tlbi_all(&mut self) -> Result<(), String> {
+        self.set(16, 0)?;
+        self.enter_stub(Self::TLBI_STUB)?;
+        match self.resume()? {
+            Exit::Call(TLBI_HVC, _) => Ok(()),
+            Exit::Call(code, _) => Err(format!("TLB flush: unexpected exit {code}")),
+            Exit::Fault { syndrome, pc, far } => Err(format!(
+                "TLB flush faulted: esr {syndrome:#x} elr {pc:#x} far {far:#x}"
+            )),
+        }
+    }
+
+    /// The shadow stack's address range, as the guest sees it: the pages are
+    /// writable from EL1, which is why `ret` checks where a pair points.
+    pub fn shadow_stack_range() -> (u64, u64) {
+        (UPPER + SHADOW_LOW_GUARD + 0x1000, UPPER + SHADOW_HIGH_GUARD)
+    }
+
+    /// Empty the shadow return stack.
+    pub fn reset_shadow_stack(&mut self) -> Result<(), String> {
+        self.write_upper(SHADOW_SENTINEL, 0);
+        self.write_upper(SHADOW_SENTINEL + 8, u64::MAX);
+        self.set_sys(SP_EL1, UPPER + SHADOW_SENTINEL)
+    }
+
+    /// The shadow return stack pointer (`SP_EL1`), for diagnostics.
+    pub fn shadow_pointer(&self) -> Result<u64, String> {
+        self.sys(SP_EL1)
+    }
+
+    /// True when `far` is in a page around the shadow stack.
+    pub fn is_shadow_guard(far: u64) -> bool {
+        let at = far.wrapping_sub(UPPER);
+        (SHADOW_LOW_GUARD..SHADOW_LOW_GUARD + 0x1000).contains(&at)
+            || (SHADOW_HIGH_GUARD..SHADOW_HIGH_GUARD + 0x1000).contains(&at)
+    }
+
+    /// Load the registers and arrange to start at `pc`.
+    pub fn enter(&mut self, pc: u64, regs: &Registers) -> Result<(), String> {
+        for (reg, &value) in (0_u32..).zip(regs.gpr.iter()) {
+            self.set(reg, value)?;
+        }
+        for (i, value) in (0..).zip(regs.xmm) {
+            self.upper_bytes(VECTOR_AREA + i * 16, 16)
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        self.set(16, pc)?;
+        self.set(17, UPPER + VECTOR_AREA)?;
+        self.set(REG_PC, UPPER + LOAD_VECTORS)?;
+        // EL1h, interrupts masked, SSBS. Without SSBS loads wait for older
+        // stores, and store/reload code runs 2x slower than outside the VM.
+        self.set(REG_CPSR, 0x3c5 | (1 << 12) | regs.nzcv)?;
+        self.reset_shadow_stack()
+    }
+
+    /// The guest registers. Runs a stub, so call it only when execution is
+    /// not going to continue.
+    pub fn registers(&mut self) -> Result<Registers, String> {
+        let mut regs = Registers {
+            nzcv: self.get(REG_CPSR)? & 0xF000_0000,
+            ..Registers::default()
+        };
+        for (reg, value) in (0_u32..).zip(regs.gpr.iter_mut()) {
+            *value = self.get(reg)?;
+        }
+        self.set(17, UPPER + VECTOR_AREA)?;
+        self.enter_stub(SAVE_VECTORS)?;
+        match self.resume()? {
+            Exit::Call(VECTORS_SAVED, _) => {}
+            _ => return Err("could not save the vector registers".into()),
+        }
+        for (i, value) in (0..).zip(regs.xmm.iter_mut()) {
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(self.upper_bytes(VECTOR_AREA + i * 16, 16));
+            *value = u128::from_le_bytes(bytes);
+        }
+        Ok(regs)
+    }
+
+    /// Enter translated code at the host address `host`, with the registers and
+    /// flags the vCPU already holds. `nzcv` is `N Z C V` in bits 31..28.
+    ///
+    /// This is the engine's entry: guest registers stay resident in `x0`..`x15`
+    /// between units, so nothing is reloaded. EL1h, interrupts masked, and
+    /// `PSTATE.SSBS` — without it store/reload code runs at half speed.
+    pub fn enter_host(&mut self, host: u64, nzcv: u64) -> Result<(), String> {
+        self.set(REG_PC, host)?;
+        self.set(REG_CPSR, 0x3c5 | (1 << 12) | (nzcv & 0xF000_0000))
+    }
+
+    /// Enter one of this module's stubs at upper offset `at`.
+    ///
+    /// A stub is reached by setting `PC`, so the `PSTATE` the vCPU happens to
+    /// hold is the one it runs with. Pin it: EL1h with `SSBS` and the current
+    /// flags. Before the first `enter_host` nothing else has set it, and EL0
+    /// would fault on the first instruction fetched from the upper half.
+    fn enter_stub(&mut self, at: u64) -> Result<(), String> {
+        let nzcv = self.get(REG_CPSR)? & 0xF000_0000;
+        self.set(REG_CPSR, 0x3c5 | (1 << 12) | nzcv)?;
+        self.set(REG_PC, UPPER + at)
+    }
+
+    /// One guest general-purpose register, `x0`..`x15` = `rax`..`r15`.
+    pub fn gpr(&self, index: u32) -> Result<u64, String> {
+        self.get(index)
+    }
+
+    /// Write one guest general-purpose register.
+    pub fn set_gpr(&self, index: u32, value: u64) -> Result<(), String> {
+        self.set(index, value)
+    }
+
+    /// `N Z C V` in bits 31..28 of `PSTATE`.
+    pub fn flags(&self) -> Result<u64, String> {
+        Ok(self.get(REG_CPSR)? & 0xF000_0000)
+    }
+
+    /// Set `NZCV`, keeping the rest of `PSTATE` as it is.
+    pub fn set_flags(&mut self, nzcv: u64) -> Result<(), String> {
+        let cpsr = self.get(REG_CPSR)?;
+        self.set(REG_CPSR, (cpsr & !0xF000_0000) | (nzcv & 0xF000_0000))
+    }
+
+    /// Replace `v0`..`v15` (`xmm0`..`xmm15`) with `xmm`.
+    ///
+    /// FFI cannot pass a 16-byte vector register, so the values go through
+    /// [`VECTOR_AREA`] and a stub loads them; `x17` is scratch in the
+    /// translator's register map, so setting it is invisible to the guest.
+    pub fn set_xmm(&mut self, xmm: &[u128; 16]) -> Result<(), String> {
+        for (i, value) in (0_u32..).zip(xmm) {
+            let at = VECTOR_AREA + u64::from(i) * 16;
+            self.upper_bytes(at, 16)
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        self.set(17, UPPER + VECTOR_AREA)?;
+        self.enter_stub(LOAD_ONLY_VECTORS)?;
+        match self.resume()? {
+            Exit::Call(VECTORS_LOADED, _) => Ok(()),
+            _ => Err("could not load the vector registers".into()),
+        }
+    }
+
+    /// One vector register, read straight out of the vCPU.
+    pub fn xmm(&self, index: u32) -> Result<u128, String> {
+        let mut value = 0_u128;
+        check(
+            unsafe { hv_vcpu_get_simd_fp_reg(self.vcpu, index, &mut value) },
+            "get_simd_fp_reg",
+        )?;
+        Ok(value)
+    }
+
+    /// The program counter, without a stub run.
+    pub fn pc(&self) -> Result<u64, String> {
+        self.get(REG_PC)
+    }
+
+    /// Run until the next exit. After [`Exit::Call`] the next `resume`
+    /// continues behind the `hvc`.
+    pub fn resume(&mut self) -> Result<Exit, String> {
+        let syndrome = loop {
+            // SAFETY: `vcpu` belongs to this thread; `exit` points at the
+            // structure Hypervisor.framework fills for it.
+            let info = unsafe {
+                check(hv_vcpu_run(self.vcpu), "hv_vcpu_run")?;
+                &*self.exit
+            };
+            if info.reason != EXIT_REASON_EXCEPTION {
+                continue;
+            }
+            if info.syndrome >> 26 != 0x16 {
+                return Err(format!(
+                    "unexpected exit: syndrome {:#x} pc {:#x} ipa {:#x}",
+                    info.syndrome,
+                    self.get(REG_PC)?,
+                    info.physical_address
+                ));
+            }
+            break info.syndrome & 0xffff;
+        };
+        if syndrome == FAULT_HVC {
+            return Ok(Exit::Fault {
+                syndrome: self.sys(ESR_EL1)?,
+                pc: self.sys(ELR_EL1)?,
+                far: self.sys(FAR_EL1)?,
+            });
+        }
+        Ok(Exit::Call(syndrome as u16, self.get(16)?))
+    }
+
+    /// Leave the exception taken for [`Exit::Fault`] and run the faulting
+    /// instruction again.
+    pub fn retry_fault(&mut self) -> Result<(), String> {
+        self.set(REG_PC, self.sys(ELR_EL1)?)?;
+        self.set(REG_CPSR, self.sys(SPSR_EL1)?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// Every stub is entered by *setting `PC`*, not by branching, so a shared
+    /// address is not a link error — it runs the wrong stub and reports the
+    /// exit code of whichever one it landed on. That is how `set_xmm` came to
+    /// run the TLB flush at `0xa00` and return success: same address, same
+    /// `hvc` immediate, nothing loaded. Keep the two sets disjoint.
+    #[test]
+    fn every_stub_has_its_own_slot_and_its_own_exit() {
+        let slots = [
+            ("load and branch", LOAD_VECTORS),
+            ("save", SAVE_VECTORS),
+            ("flush the TLB", Vm::TLBI_STUB),
+            ("load and stop", LOAD_ONLY_VECTORS),
+        ];
+        for (i, (name, at)) in slots.iter().enumerate() {
+            assert_eq!(at % 0x10, 0, "{name} is not 16-byte aligned");
+            assert!(*at < 0x1000, "{name} left the vectors page at {at:#x}");
+            for (other, at_other) in slots.iter().skip(i + 1) {
+                assert!(
+                    at.abs_diff(*at_other) >= 0x40,
+                    "{name} at {at:#x} overlaps {other} at {at_other:#x}"
+                );
+            }
+        }
+        let exits = [
+            ("saved", VECTORS_SAVED),
+            ("tlbi", TLBI_HVC),
+            ("loaded", VECTORS_LOADED),
+            ("fault", FAULT_HVC as u16),
+        ];
+        for (i, (name, code)) in exits.iter().enumerate() {
+            for (other, code_other) in exits.iter().skip(i + 1) {
+                assert_ne!(
+                    code, code_other,
+                    "{name} and {other} report the same `hvc` immediate"
+                );
+            }
+        }
+    }
+}
