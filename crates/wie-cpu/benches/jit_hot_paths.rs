@@ -2,7 +2,7 @@
 //! through the crate's **public** API surface (`CpuEngine` + `JitCpu` /
 //! `IcedCpu`).
 //!
-//! Organization (docs/perf-plan-2.md, G5/G6): every case lives in a group so
+//! Organization: every case lives in a group so
 //! criterion reports `<group>/<case>` and comparisons line up mechanically:
 //!
 //! - `exec/*`      — sustained execution throughput in **insns/s**
