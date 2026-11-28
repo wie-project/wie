@@ -141,7 +141,7 @@ impl Mirror {
             }
         }
         if changed {
-            vm.tlbi_all()?;
+            vm.invalidate_stage1()?;
         }
         Ok(())
     }

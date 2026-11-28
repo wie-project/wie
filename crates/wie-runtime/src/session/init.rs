@@ -253,6 +253,10 @@ pub(crate) struct SessionInit {
     pub(crate) stop_bitmap: Arc<[u8]>,
     pub(crate) shared_jit: Option<Arc<wie_cpu::JitShared>>,
     pub(crate) guest_mem: Option<Arc<RwLock<wie_cpu::GuestMemory>>>,
+    /// The VM machine the primary vCPU belongs to (`WIE_CPU=vm`), so worker
+    /// threads can join it instead of running interpreted.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) shared_vm: Option<Arc<wie_cpu::vm::VmShared>>,
     pub(crate) static_dll_mains: Vec<wie_winapi::port::StaticDllMain>,
     pub(crate) entry_point_va: GuestVa,
     pub(crate) initial_rsp: GuestStackPtr,
@@ -272,6 +276,8 @@ impl SessionInit {
         stop_bitmap: Arc<[u8]>,
         shared_jit: Option<Arc<wie_cpu::JitShared>>,
         guest_mem: Option<Arc<RwLock<wie_cpu::GuestMemory>>>,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        shared_vm: Option<Arc<wie_cpu::vm::VmShared>>,
         static_dll_mains: Vec<wie_winapi::port::StaticDllMain>,
         entry_point_va: GuestVa,
         initial_rsp: GuestStackPtr,
@@ -286,6 +292,8 @@ impl SessionInit {
             stop_bitmap,
             shared_jit,
             guest_mem,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            shared_vm,
             static_dll_mains,
             entry_point_va,
             initial_rsp,
@@ -347,6 +355,8 @@ impl super::RuntimeSession {
             stop_bitmap,
             shared_jit,
             guest_mem,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            shared_vm,
             static_dll_mains,
             ..
         } = init;
@@ -379,6 +389,8 @@ impl super::RuntimeSession {
             engine,
             shared_jit,
             guest_mem,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            shared_vm,
             shared_winapi,
             shared_heap,
             lock_wait_stats: Arc::new(crate::mt_runtime::LockWaitStats::new()),
@@ -458,12 +470,20 @@ impl super::RuntimeSession {
 
         // WIE CPU backend (JIT default; `WIE_CPU=iced` for interpreter).
         let backend = wie_cpu::open_cpu().context("failed to open WIE CPU backend")?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let shared_vm = match &backend {
+            wie_cpu::CpuBackend::Vm { shared, .. } => Some(Arc::clone(shared)),
+            _ => None,
+        };
         let (mut engine, shared_jit, guest_mem) = match backend {
             wie_cpu::CpuBackend::Jit { engine, shared } => (engine, Some(shared), None),
             wie_cpu::CpuBackend::Iced { engine, guest_mem } => (engine, None, Some(guest_mem)),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            wie_cpu::CpuBackend::Vm { engine, guest_mem } => (engine, None, Some(guest_mem)),
+            wie_cpu::CpuBackend::Vm {
+                engine, guest_mem, ..
+            } => (engine, None, Some(guest_mem)),
         };
+
         t_phase = phase("backend-open", t_phase);
 
         // Persistent JIT code-cache (`WIE_JIT_CACHE`): attach the ledger for
@@ -1280,6 +1300,8 @@ impl super::RuntimeSession {
             stop_bitmap,
             shared_jit,
             guest_mem,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            shared_vm,
             static_dll_mains,
             GuestVa(image_summary.entry_point_va),
             GuestStackPtr(initial_rsp),

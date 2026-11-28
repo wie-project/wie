@@ -456,6 +456,10 @@ pub(crate) struct ProcessResources {
     /// `Some` when the Iced backend is active; workers clone this to share
     /// guest memory (mmap arenas + page tables). `None` for JIT.
     pub guest_mem: Option<Arc<RwLock<GuestMemory>>>,
+    /// `Some` when the VM backend is active: the machine a worker thread joins
+    /// with its own vCPU, in its own slot of the code cache and lookup table.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub shared_vm: Option<Arc<wie_cpu::vm::VmShared>>,
     pub shared_winapi: Arc<Mutex<WinApiState>>,
     /// Session-level heap shard — hot `HeapAlloc`/`HeapFree` stops lock only
     /// this `Mutex<GuestHeap>` and the engine, bypassing the global
@@ -613,6 +617,7 @@ impl ProcessResources {
         let config = Arc::new(self.config.clone());
         let shared_jit = self.shared_jit.clone();
         let guest_mem = self.guest_mem.clone();
+        let shared_vm = self.shared_vm.clone();
         let lock_wait_stats = Arc::clone(&self.lock_wait_stats);
         let worker_teb_pool = Arc::clone(&self.worker_teb_pool);
         // Every worker TEB points at the one process PEB, which lives in the
@@ -620,6 +625,7 @@ impl ProcessResources {
         let peb_va = self.layout().teb_low.base.wrapping_add(0x800);
 
         for spawn in spawns {
+            let tid = spawn.tid;
             // A worker must never start without a distinct TEB page: allocate
             // BEFORE building the engine and fail just this spawn (mark its
             // thread finished so joiners never hang) when the pool is full.
@@ -635,17 +641,26 @@ impl ProcessResources {
                 continue;
             };
             let cpu_stats = WorkerCpuStats::register(self.cpu_stats_key());
-            let mut engine: Box<dyn CpuEngine> = if let Some(ref jit) = shared_jit {
-                Box::new(JitCpu::new_shared(Arc::clone(jit)))
+            // Where this worker's engine comes from. A VM vCPU can only be
+            // created on the thread that runs it, so that one is built inside
+            // the thread; the others are built here and moved in.
+            let source = if let Some(ref shared) = shared_vm {
+                let mem = guest_mem
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
+                WorkerEngine::Vm(Arc::clone(shared), Arc::clone(mem))
+            } else if let Some(ref jit) = shared_jit {
+                WorkerEngine::Ready(Box::new(JitCpu::new_shared(Arc::clone(jit))))
             } else if let Some(ref mem) = guest_mem {
                 let temp = IcedCpu::new_standalone_with_mem(Arc::clone(mem));
-                Box::new(IcedCpu::new_shared(&temp))
+                WorkerEngine::Ready(Box::new(IcedCpu::new_shared(&temp)))
             } else {
                 anyhow::bail!("no shared memory for worker spawn")
             };
-            // Initialize THIS worker's TEB page through ITS engine: zero-filled
-            // page + standard x64 TEB fields (Self, stack bounds, PEB, zero
-            // last-error). Stack bounds are per-thread; the PEB is process-wide.
+            // The TEB page is initialized through the worker's OWN engine, so
+            // that happens in the thread as well: zero-filled page + standard
+            // x64 TEB fields (Self, stack bounds, PEB, zero last-error). Stack
+            // bounds are per-thread; the PEB is process-wide.
             let stack_top = spawn
                 .stack_base
                 .saturating_add(u64::try_from(spawn.stack_size).unwrap_or(0));
@@ -654,31 +669,45 @@ impl ProcessResources {
                 stack_limit: spawn.stack_base,
                 peb_va,
             };
-            if let Err(e) = teb.init(&mut *engine, &teb_init) {
-                tracing::error!(
-                    tid = spawn.tid,
-                    teb = format_args!("{:#x}", teb.va()),
-                    error = %e,
-                    "failed to initialize worker TEB"
-                );
-                let st = lock_wait(&shared_winapi, &lock_wait_stats);
-                finish_tid(&st, spawn.tid, 1);
-                lock(&worker_teb_pool).release(teb);
-                continue;
-            }
             let winapi = Arc::clone(&shared_winapi);
             let heap = Arc::clone(&shared_heap);
             let cfg = Arc::clone(&config);
             let stats = Arc::clone(&lock_wait_stats);
             let pool = Arc::clone(&worker_teb_pool);
+            let early_winapi = Arc::clone(&shared_winapi);
+            let early_stats = Arc::clone(&lock_wait_stats);
             const STACK: usize = 8 * 1024 * 1024;
             let handle = std::thread::Builder::new()
-                .name(format!("wie-guest-{}", spawn.tid))
+                .name(format!("wie-guest-{tid}"))
                 .stack_size(STACK)
                 .spawn(move || {
-                    worker_main(
-                        engine, winapi, heap, cfg, spawn.tid, stats, teb, pool, cpu_stats,
-                    )
+                    let mut engine = match source.open() {
+                        Ok(engine) => engine,
+                        Err(error) => {
+                            tracing::error!(
+                                tid,
+                                error = %error,
+                                "the worker could not get a CPU engine"
+                            );
+                            let st = lock_wait(&early_winapi, &early_stats);
+                            finish_tid(&st, tid, 1);
+                            lock(&pool).release(teb);
+                            return;
+                        }
+                    };
+                    if let Err(e) = teb.init(&mut *engine, &teb_init) {
+                        tracing::error!(
+                            tid,
+                            teb = format_args!("{:#x}", teb.va()),
+                            error = %e,
+                            "failed to initialize worker TEB"
+                        );
+                        let st = lock_wait(&early_winapi, &early_stats);
+                        finish_tid(&st, tid, 1);
+                        lock(&pool).release(teb);
+                        return;
+                    }
+                    worker_main(engine, winapi, heap, cfg, tid, stats, teb, pool, cpu_stats);
                 });
             match handle {
                 Ok(handle) => {
@@ -899,6 +928,46 @@ impl QuantumHooks for WorkerHooks {
 /// the page returns to the pool, so no live engine can access a page that a
 /// future worker reuses.
 #[allow(clippy::too_many_arguments)]
+/// Where a worker's engine comes from.
+///
+/// The VM is the exception to "build it and move it in": Hypervisor.framework
+/// allows one vCPU per thread, so `hv_vcpu_create` has to happen on the worker
+/// thread itself, over the machine the primary engine already opened.
+enum WorkerEngine {
+    Ready(Box<dyn CpuEngine>),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Vm(
+        Arc<wie_cpu::vm::VmShared>,
+        Arc<RwLock<GuestMemory>>,
+    ),
+}
+
+impl WorkerEngine {
+    fn open(self) -> Result<Box<dyn CpuEngine>, String> {
+        match self {
+            Self::Ready(engine) => Ok(engine),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Vm(shared, mem) => {
+                match wie_cpu::vm::VmCpu::attach(Arc::clone(&shared), Arc::clone(&mem)) {
+                    Ok(cpu) => Ok(Box::new(cpu) as Box<dyn CpuEngine>),
+                    Err(error) => {
+                        // Out of the machine's vCPU slots, not broken: a guest
+                        // may hold more threads than the VM has slots for. Run
+                        // this one interpreted on the same memory rather than
+                        // failing a thread the guest expects to start.
+                        tracing::warn!(
+                            error = %error,
+                            "no vCPU for this guest thread — running it interpreted"
+                        );
+                        let temp = IcedCpu::new_standalone_with_mem(mem);
+                        Ok(Box::new(IcedCpu::new_shared(&temp)))
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn worker_main(
     engine: Box<dyn CpuEngine>,
     shared_winapi: Arc<Mutex<WinApiState>>,
@@ -1202,6 +1271,8 @@ mod tests {
             engine,
             shared_jit: None,
             guest_mem: Some(Arc::clone(&mem)),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            shared_vm: None,
             shared_winapi: Arc::new(Mutex::new(winapi_state)),
             shared_heap: heap,
             lock_wait_stats: Arc::new(LockWaitStats::new()),
