@@ -21,6 +21,24 @@ pub(super) const VALUE: u32 = 17;
 /// Scratch: materialised immediate.
 pub(super) const IMM: u32 = 19;
 const LR: u32 = 30;
+/// Scratch for an instruction that has to save flags around itself.
+pub(super) const TAIL: u32 = 18;
+/// Bit 0 is the *odd* parity of the last result's low byte and bit 1 is `AF`:
+/// `NZCV` has no room for either, and x86 only defines them for the
+/// arithmetic/logic forms, so they live in a register of their own.
+pub(super) const FLAGS: u32 = 20;
+/// Scratch for a result that is not written back (`cmp`, `test`) or a
+/// materialised immediate.
+pub(super) const AUX: u32 = 21;
+/// The code cache's base address and length, kept in registers because `ret`
+/// needs them and a 64-bit immediate per return would cost four words. The
+/// engine sets them once; emitted code never writes either.
+const CACHE_BASE: u32 = 23;
+const CACHE_LEN: u32 = 24;
+/// The guest's segment base (`gs_base`), for `fs:`/`gs:` operands. It is a
+/// runtime value — the guest's TEB — so it cannot be folded into a
+/// displacement.
+pub(super) const SEG: u32 = 22;
 /// Instructions in one unit, at most. It bounds translation time, and keeps
 /// every unit well inside the 1 MiB that `b.cond` and `cbnz` reach.
 const UNIT_LIMIT: usize = 2048;
@@ -190,10 +208,27 @@ impl Emitter {
         self.op(asm::mem_post(Size::X, true, ADDR, RSP, 8));
         self.op(asm::pop_pair(LR, VALUE));
         self.op(asm::logic(true, Logic::Eor, VALUE, VALUE, ADDR));
-        // Mismatch: skip the `ret` and look the address up.
-        self.op(asm::patch(asm::cbnz(VALUE), 2).unwrap_or_default());
+        // A pair that does not match the guest's own stack is looked up.
+        let mismatch = self.code.len();
+        self.op(asm::cbnz(VALUE));
+        // A matching pair still has to point into the code cache: the guest can
+        // write the shadow stack, and a forged `x30` is then an arbitrary host
+        // address. `x23`/`x24` hold the cache's base and length, so the test is
+        // `x30 - base` against the length, and it must not touch `NZCV` —
+        // `ret` leaves the flags alone. `t` and `t - length` differ in sign
+        // exactly when `t` is inside the range, so `eor` and a bit test do it.
+        self.op(asm::add_sub(true, true, false, TAIL, LR, CACHE_BASE, 0));
+        self.op(asm::add_sub(true, true, false, AUX, TAIL, CACHE_LEN, 0));
+        self.op(asm::logic(true, Logic::Eor, AUX, AUX, TAIL));
+        let outside = self.code.len();
+        self.op(asm::tbz(AUX, 63));
         self.op(asm::RET);
+        let lookup_at = self.code.len();
         self.lookup(false);
+        for branch in [mismatch, outside] {
+            let offset = lookup_at as i64 - branch as i64;
+            self.code[branch] = asm::patch(self.code[branch], offset).unwrap_or(self.code[branch]);
+        }
     }
 
     fn instruction(&mut self, instr: &Instruction, flags_live: bool) -> Result<(), TranslateError> {
@@ -206,19 +241,51 @@ impl Emitter {
             | Mnemonic::Or
             | Mnemonic::Xor
             | Mnemonic::Test => self.alu(instr, flags_live)?,
+            Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Neg | Mnemonic::Not => {
+                self.unary(instr, flags_live)?;
+            }
             Mnemonic::Mov => self.mov(instr)?,
             Mnemonic::Movzx => self.movzx(instr)?,
+            Mnemonic::Movsx => self.movsx(instr)?,
+            Mnemonic::Movsxd => self.movsxd(instr)?,
+            Mnemonic::Cdqe | Mnemonic::Cwde => self.cdqe(instr)?,
+            Mnemonic::Xchg => self.xchg(instr)?,
+            Mnemonic::Cld | Mnemonic::Std => self.direction_flag(instr)?,
+            Mnemonic::Adc | Mnemonic::Sbb => self.add_carry(instr, flags_live)?,
+            Mnemonic::Imul => self.imul(instr, flags_live)?,
+            Mnemonic::Cmpxchg => self.cmpxchg(instr, flags_live)?,
             Mnemonic::Lea => self.load_address(instr)?,
             Mnemonic::Push => self.push(instr)?,
             Mnemonic::Pop => self.pop(instr)?,
             Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar => self.shift(instr, flags_live)?,
+            Mnemonic::Rol | Mnemonic::Ror => self.rotate(instr, flags_live)?,
             Mnemonic::Btc => self.bit_complement(instr, flags_live)?,
+            // The string forms before the SSE ones: `movsd` is both, and the
+            // string form has no operands.
+            Mnemonic::Movsb
+            | Mnemonic::Movsw
+            | Mnemonic::Movsq
+            | Mnemonic::Stosb
+            | Mnemonic::Stosw
+            | Mnemonic::Stosd
+            | Mnemonic::Stosq
+            | Mnemonic::Movsd
+                if is_string_form(instr) =>
+            {
+                self.string_op(instr)?;
+            }
             Mnemonic::Movsd
             | Mnemonic::Movapd
             | Mnemonic::Movaps
             | Mnemonic::Movupd
             | Mnemonic::Movups
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
             | Mnemonic::Pxor
+            | Mnemonic::Paddb
+            | Mnemonic::Paddw
+            | Mnemonic::Paddd
+            | Mnemonic::Paddq
             | Mnemonic::Xorpd
             | Mnemonic::Xorps
             | Mnemonic::Addsd
@@ -227,7 +294,15 @@ impl Emitter {
             | Mnemonic::Divsd
             | Mnemonic::Comisd
             | Mnemonic::Ucomisd
-            | Mnemonic::Cvttsd2si => self.sse(instr)?,
+            | Mnemonic::Cvttsd2si
+            | Mnemonic::Cvttss2si
+            | Mnemonic::Cvtsi2ss
+            | Mnemonic::Pshufd
+            | Mnemonic::Divss
+            | Mnemonic::Movd
+            | Mnemonic::Movq
+            | Mnemonic::Movss
+            | Mnemonic::Movhps => self.sse(instr)?,
             Mnemonic::Jmp if instr.op0_kind() == OpKind::NearBranch64 => {
                 self.branch(asm::B, instr.near_branch_target());
             }
@@ -257,6 +332,17 @@ impl Emitter {
         }
         Ok(())
     }
+}
+
+/// The string form of `movs`/`stos`. iced spells the destination operand
+/// `ES:[RDI]` rather than a plain memory operand, which is what tells `movsd`
+/// the string op apart from `movsd xmm0,xmm1` and `movsd [rsi],xmm1` — those
+/// have a register operand, and the SSE ones are `OpKind::Memory`.
+pub(super) fn is_string_form(instr: &Instruction) -> bool {
+    matches!(
+        instr.op0_kind(),
+        OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI
+    )
 }
 
 fn is_cmov_or_set(m: Mnemonic) -> bool {
@@ -441,7 +527,8 @@ mod tests {
         let mut code = vec![0x01, 0xc8, 0xeb, 0x0c];
         code.resize(0x11, 0xc3);
         let unit =
-            translate(&code, 0, 0, 100, 0, &|ip| (ip == 0x10).then_some(7)).expect("translates");
+            translate(&code, 0, 0, 100, 0, &|ip| (ip == 0x10).then_some(7))
+                .expect("translates");
         assert!(unit.code.contains(&asm::CFINV));
         assert_eq!(unit.entries.len(), 2);
     }
