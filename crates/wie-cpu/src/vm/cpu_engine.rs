@@ -34,8 +34,7 @@ use crate::{
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 
-use super::hv::{CODE, CODE_END, Exit, TABLE, Vm};
-use super::mirror::Mirror;
+use super::hv::{Exit, Vm, VmShared};
 
 /// Readable bytes fetched around a miss, before translating from it. A branch
 /// beyond this window is looked up when taken, never guessed.
@@ -50,7 +49,6 @@ pub struct VmCpu {
     /// The interpreter, on the same memory — the fallback for instructions the
     /// translator refuses, and the oracle for everything else.
     iced: IcedCpu,
-    mirror: Mirror,
     /// Guest address → `(first word of its translation, instructions)`.
     translated: HashMap<u64, (usize, usize)>,
     words: usize,
@@ -80,11 +78,11 @@ const SEGMENT_BASE: u32 = 22;
 
 /// Words of translated code the cache holds: the real limit unless
 /// `WIE_VM_CACHE_WORDS` says otherwise.
-fn cache_limit() -> usize {
+fn cache_limit(vm: &Vm) -> usize {
     std::env::var("WIE_VM_CACHE_WORDS")
         .ok()
         .and_then(|words| words.parse::<usize>().ok())
-        .unwrap_or(((CODE_END - CODE) / 4) as usize)
+        .unwrap_or_else(|| vm.code_capacity())
 }
 
 /// `WIE_VM_STATS=1` tallies the mnemonics the fallback had to run.
@@ -117,17 +115,46 @@ impl VmCpu {
     /// Hypervisor.framework refused the VM (almost always the entitlement).
     pub fn open() -> Result<Self, String> {
         let vm = Vm::new()?;
-        vm.set_gpr(SEGMENT_BASE, crate::GS_BASE)?;
         let iced = IcedCpu::open_x86_64();
         let mem = Arc::clone(iced.guest_mem_arc());
+        Self::with_vm(vm, mem)
+    }
+
+    /// Join the machine `shared` belongs to, on the calling thread, over the
+    /// guest memory the process already has.
+    ///
+    /// This is what a guest thread runs on: the memory, the page tables and the
+    /// per-slot regions are the machine's, and the code cache slot, the
+    /// translation map, the shadow stack and the fallback interpreter are this
+    /// engine's. A second vCPU on the *same* thread is refused by
+    /// Hypervisor.framework (`HV_BUSY`), so this is only for a new thread.
+    ///
+    /// # Errors
+    /// No free slot, or this thread already has a vCPU.
+    pub fn attach(shared: Arc<VmShared>, mem: Arc<RwLock<GuestMemory>>) -> Result<Self, String> {
+        let vm = Vm::attach(&shared)?;
+        if stats() {
+            eprintln!("[vm] guest thread on vCPU slot {}", vm.slot());
+        }
+        Self::with_vm(vm, mem)
+    }
+
+    /// The machine handle a worker thread needs to [`Self::attach`].
+    #[must_use]
+    pub fn shared_vm(&self) -> Arc<VmShared> {
+        self.vm.shared_arc()
+    }
+
+    fn with_vm(vm: Vm, mem: Arc<RwLock<GuestMemory>>) -> Result<Self, String> {
+        vm.set_gpr(SEGMENT_BASE, crate::GS_BASE)?;
+        let limit = cache_limit(&vm);
         Ok(Self {
             vm,
             iced: IcedCpu::new_standalone_with_mem(Arc::clone(&mem)),
             mem,
-            mirror: Mirror::new(),
             translated: HashMap::new(),
             words: 0,
-            limit: cache_limit(),
+            limit,
             evictions: 0,
             rip: 0,
             hooks: None,
@@ -152,7 +179,13 @@ impl VmCpu {
     fn sync(&mut self, va: u64, len: u64) -> Result<(), CpuError> {
         let mem = Arc::clone(&self.mem);
         let guest = lock_rd(&mem);
-        self.mirror
+        // The mirror belongs to the machine, not to this vCPU: a second engine
+        // syncing the same tables against its own idea of them would skip the
+        // updates the other made. `shared` is a local clone, so the guard does
+        // not borrow `self.vm`, which `sync` needs mutably.
+        let shared = self.vm.shared_arc();
+        let mut mirror = shared.mirror();
+        mirror
             .sync(&mut self.vm, &guest, va, len)
             .map_err(|e| Self::error("stage 1", e))
     }
@@ -192,7 +225,7 @@ impl VmCpu {
             base,
             guest,
             self.words,
-            Vm::upper_address(TABLE),
+            self.vm.table(),
             &|ip| known.get(&ip).map(|&(word, _)| word),
         )
         .map_err(|e| CpuError::Message(format!("vm: translate: {e}")))
@@ -220,7 +253,7 @@ impl VmCpu {
     /// The host address of `guest`'s translation, translating if needed.
     fn host_address(&mut self, guest: u64) -> Result<u64, CpuError> {
         if let Some(&(at, _)) = self.translated.get(&guest) {
-            return Ok(Vm::upper_address(CODE + at as u64 * 4));
+            return Ok(self.vm.code_address(at));
         }
         let (base, code) = self.fetch_code(guest)?;
         if trace() {
@@ -252,7 +285,7 @@ impl VmCpu {
             eprintln!("[vm] entries {} words {}", list.join(" "), unit.code.len());
         }
         let len = unit.entries.len();
-        self.vm.write_code(CODE + at as u64 * 4, &unit.code);
+        self.vm.write_code(self.vm.code_offset(at), &unit.code);
         self.words += unit.code.len();
         self.units += 1;
         for (ip, word) in unit.entries {
@@ -263,7 +296,7 @@ impl VmCpu {
             .get(&guest)
             .map(|&(word, _)| word)
             .ok_or_else(|| CpuError::Message(format!("vm: no translation for {guest:#x}")))?;
-        Ok(Vm::upper_address(CODE + word as u64 * 4))
+        Ok(self.vm.code_address(word))
     }
 
     /// Follow an indirect branch: publish the table slot and return the target.
@@ -579,7 +612,7 @@ impl CpuEngine for VmCpu {
                 && let Some(&(word, _)) = self.translated.get(&rip)
             {
                 let mut head = [0_u32; 6];
-                self.vm.read_code(CODE + word as u64 * 4, &mut head);
+                self.vm.read_code(self.vm.code_offset(word), &mut head);
                 eprintln!("[vm] enter {rip:#x} word={word} {head:08x?}");
             }
             if resume_in_place {
@@ -627,10 +660,10 @@ impl CpuEngine for VmCpu {
                 Exit::Fault { far, .. } if Vm::is_shadow_guard(far) => {
                     if trace() {
                         let pc = self.vm.last_exit_pc();
-                        let at = pc.wrapping_sub(Vm::upper_address(CODE)) / 4;
+                        let at = pc.wrapping_sub(self.vm.code_address(0)) / 4;
                         let mut words = [0_u32; 8];
-                        self.vm
-                            .read_code(CODE + at.saturating_sub(2) * 4, &mut words);
+                        let start = usize::try_from(at.saturating_sub(2)).unwrap_or(0);
+                        self.vm.read_code(self.vm.code_offset(start), &mut words);
                         eprintln!(
                             "[vm] shadow fault far={far:#x} sp_el1={:#x} x16={:#x} rsp={:#x} word={at} of {} around={words:08x?}",
                             self.vm.shadow_pointer().unwrap_or(0),
