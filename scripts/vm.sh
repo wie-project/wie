@@ -2,6 +2,8 @@
 # Build, ad-hoc sign and run the VM translator harness (no developer account).
 #   ./scripts/vm.sh check             translated code vs the iced interpreter
 #   ./scripts/vm.sh compare [rounds]  VM vs Rosetta 2 on rosetta_bench kernels
+#   ./scripts/vm.sh pe [exe]          load a PE with its page protections and
+#                                     take a fault inside the VM (plan §3)
 # compare needs Rosetta, clang and x86_64-w64-mingw32-gcc.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,6 +18,7 @@ codesign -f -s - --entitlements "$repo/tools/hv-probe/hypervisor.plist" "$out/vm
 
 case "${1:-}" in
 check) "$out/vm" check ;;
+pe) "$out/vm" pe "${2:-$repo/micro-exes/out/crt_hello.exe}" ;;
 compare)
     rounds="${2:-5}"
     # Same compiler flags as rosetta-compare.sh, so the machine code matches.
@@ -59,7 +62,7 @@ for key, a in rosetta.items():
 PY
     ;;
 *)
-    echo "usage: $0 check | compare [rounds]" >&2
+    echo "usage: $0 check | compare [rounds] | pe [exe]" >&2
     exit 2
     ;;
 esac

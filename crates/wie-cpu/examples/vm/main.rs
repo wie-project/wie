@@ -3,6 +3,8 @@
 //!
 //! - `check`: translated code against the iced interpreter and known results.
 //! - `bench <image> <symbols> <kernel>`: time one `rosetta_bench` kernel.
+//! - `pe <exe>`: load a PE at its preferred base with per-page protections,
+//!   and take a fault handled inside the VM (plan §3 gates 2 and 4).
 
 #![allow(
     unsafe_code,
@@ -20,6 +22,8 @@ mod check;
 mod engine;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hv;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod pe;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() -> Result<(), String> {
@@ -33,7 +37,8 @@ fn main() -> Result<(), String> {
     {
         ["check"] => check::run(vm),
         ["bench", image, symbols, kernel] => bench::run(vm, image, symbols, kernel),
-        _ => Err("usage: vm check | vm bench <image> <symbols> <kernel>".into()),
+        ["pe", path] => pe::run(vm, path),
+        _ => Err("usage: vm check | vm bench <image> <symbols> <kernel> | vm pe <exe>".into()),
     }
 }
 
