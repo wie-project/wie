@@ -535,6 +535,14 @@ impl Emitter {
         flags_live: bool,
     ) -> Result<(), TranslateError> {
         let mnemonic = instr.mnemonic();
+        let narrow = match instr.op0_kind() {
+            OpKind::Memory => instr.memory_size().size() < 4,
+            OpKind::Register => instr.op0_register().size() < 4,
+            _ => return Err(unsupported(instr)),
+        };
+        if narrow {
+            return self.narrow_unary(instr, flags_live);
+        }
         let memory = if instr.op0_kind() == OpKind::Memory {
             let size = access_size(instr)?;
             if !matches!(size, Size::W | Size::X) {
@@ -589,6 +597,106 @@ impl Emitter {
         }
         if let Some((a, size)) = &memory {
             self.access(a, *size, false, VALUE);
+        }
+        Ok(())
+    }
+
+    /// 8- and 16-bit `inc`/`dec`/`neg`/`not`.
+    ///
+    /// The operand is zero-extended into [`VALUE`], the operation happens in a
+    /// 64-bit register, and only the low `width` bits are merged back — writing
+    /// the whole register would clear the guest bits x86 keeps. The flags need
+    /// their own work: `N` and `Z` come from the narrow top bit, and `OF` from
+    /// the result reaching `1 << (width - 1)`, which no wide `adds` reports.
+    fn narrow_unary(
+        &mut self,
+        instr: &Instruction,
+        flags_live: bool,
+    ) -> Result<(), TranslateError> {
+        let mnemonic = instr.mnemonic();
+        let size = match instr.op0_kind() {
+            OpKind::Memory => access_size(instr)?,
+            OpKind::Register if instr.op0_register().size() == 1 => Size::B,
+            _ => Size::H,
+        };
+        let width = 8 << size as u32;
+        let top = width - 1;
+        let memory = instr.op0_kind() == OpKind::Memory;
+        let address = memory.then(|| address(instr)).transpose()?;
+        let target = match &address {
+            Some(a) => {
+                self.access(a, size, true, VALUE);
+                VALUE
+            }
+            None => {
+                let reg = instr.op0_register();
+                if is_high_byte(reg) {
+                    return Err(unsupported(instr));
+                }
+                let reg = reg.full_register().number() as u32;
+                self.op(asm::bitfield(false, Bitfield::Unsigned, VALUE, reg, 0, top));
+                reg
+            }
+        };
+        if mnemonic == Mnemonic::Not {
+            self.op(asm::mvn(false, VALUE, VALUE));
+            self.op(asm::bitfield(false, Bitfield::Unsigned, VALUE, VALUE, 0, top));
+            match address {
+                Some(a) => self.access(&a, size, false, VALUE),
+                None => self.op(asm::bitfield(true, Bitfield::Insert, target, VALUE, 0, top)),
+            }
+            return Ok(());
+        }
+        if flags_live {
+            // `PF` and `AF` are read from the operand and the result, so the
+            // operand is kept before the operation overwrites its copy.
+            self.op(asm::bitfield(false, Bitfield::Unsigned, TAIL, VALUE, 0, top));
+            // `inc`/`dec` keep `CF`; `neg` writes it, so its own subtraction has
+            // to be the one saved.
+            if mnemonic != Mnemonic::Neg {
+                self.op(asm::mrs_nzcv(IMM));
+            }
+        }
+        match mnemonic {
+            Mnemonic::Neg => self.op(asm::add_sub(false, true, flags_live, AUX, ZR, VALUE, 0)),
+            _ => {
+                let decrement = mnemonic == Mnemonic::Dec;
+                self.op(asm::add_sub_imm(false, decrement, flags_live, AUX, VALUE, 1));
+            }
+        }
+        self.op(asm::bitfield(false, Bitfield::Unsigned, AUX, AUX, 0, top));
+        if flags_live {
+            if mnemonic == Mnemonic::Neg {
+                self.op(asm::mrs_nzcv(IMM));
+            }
+            // `OF`: the result is the narrow minimum (`neg`, `inc`) or the
+            // narrow maximum (`dec`). `cset` turns the comparison into the bit
+            // `rmif` copies into `V`.
+            let trigger = if mnemonic == Mnemonic::Dec {
+                (1_u64 << top) - 1
+            } else {
+                1_u64 << top
+            };
+            asm::mov_imm(&mut self.code, VALUE, trigger);
+            self.op(asm::add_sub(false, true, true, ZR, AUX, VALUE, 0));
+            self.op(asm::cset(ADDR, Cond::Eq));
+            // `N` and `Z` from the narrow result: shift its top bit to bit 31
+            // and let `ands` set them.
+            self.op(asm::bitfield(false, Bitfield::Unsigned, VALUE, AUX, width, top));
+            self.op(asm::logic(false, Logic::Ands, ZR, VALUE, VALUE));
+            self.op(asm::rmif(IMM, 28, 0b0010));
+            self.op(asm::rmif(ADDR, 0, 0b0001));
+            let src = if mnemonic == Mnemonic::Neg {
+                ZR
+            } else {
+                asm::mov_imm(&mut self.code, IMM, 1);
+                IMM
+            };
+            self.shadow_flags(AUX, TAIL, src, true, 0);
+        }
+        match address {
+            Some(a) => self.access(&a, size, false, AUX),
+            None => self.op(asm::bitfield(true, Bitfield::Insert, target, AUX, 0, top)),
         }
         Ok(())
     }
@@ -653,6 +761,35 @@ impl Emitter {
                     _ => self.source(instr, 1)?,
                 };
                 self.access(&address(instr)?, size, false, src);
+            }
+            // `mov al,[mem]` and `mov dl,cl`: the destination is a byte or a
+            // word of a host register that holds the whole guest register, so
+            // the value has to be merged in. Writing the register would clear
+            // the bits x86 keeps.
+            OpKind::Register if instr.op0_register().size() < 4 => {
+                let reg = instr.op0_register();
+                if is_high_byte(reg) {
+                    return Err(unsupported(instr));
+                }
+                let width = if reg.size() == 1 { 8 } else { 16 };
+                match instr.op1_kind() {
+                    OpKind::Memory => {
+                        let size = access_size(instr)?;
+                        self.access(&address(instr)?, size, true, VALUE);
+                    }
+                    OpKind::Register => {
+                        let rm = instr.op1_register();
+                        if is_high_byte(rm) {
+                            return Err(unsupported(instr));
+                        }
+                        let rm = rm.full_register().number() as u32;
+                        self.op(asm::bitfield(false, Bitfield::Unsigned, VALUE, rm, 0, width - 1));
+                    }
+                    _ => asm::mov_imm(&mut self.code, VALUE, instr.immediate(1) & ((1 << width) - 1)),
+                }
+                let dst = reg.full_register().number() as u32;
+                self.op(asm::bitfield(true, Bitfield::Insert, dst, VALUE, 0, width - 1));
+                return Ok(());
             }
             OpKind::Register => {
                 let (rd, wide) = gpr(instr, instr.op0_register())?;

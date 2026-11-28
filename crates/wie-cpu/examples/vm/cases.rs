@@ -120,6 +120,21 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("mov [rsi+rbx*4+0x10],edx", &[0x89, 0x54, 0x9e, 0x10], ALL),
     ("mov [rsi+rbx],r8b", &[0x44, 0x88, 0x04, 0x1e], ALL),
     ("mov [rsi+3],dx", &[0x66, 0x89, 0x56, 0x03], ALL),
+    // Narrow destinations merge into the low bits of the register, so these
+    // also assert the rest of the register survives: `mov al,[rsi]` must not
+    // clear `ah` or the top of `rax`.
+    ("mov al,[rsi]", &[0x8a, 0x06], ALL),
+    ("mov dl,al", &[0x88, 0xc2], ALL),
+    ("mov ax,[rsi+2]", &[0x66, 0x8b, 0x46, 0x02], ALL),
+    ("mov al,0x7f", &[0xb0, 0x7f], ALL),
+    ("mov cw,[rsi]", &[0x66, 0x8b, 0x0e], ALL),
+    // Value-only `inc`/`dec`/`neg`/`not`: translated when nothing reads a flag,
+    // and these cases leave the CPU at a boundary, so iced is the oracle for
+    // the byte in memory either way.
+    ("neg byte [rsi]", &[0xf6, 0x1e], ALL),
+    ("inc byte [rsi+1]", &[0xfe, 0x46, 0x01], ALL),
+    ("not byte [rsi+2]", &[0xf6, 0x56, 0x02], ALL),
+    ("neg cl", &[0xf6, 0xd9], ALL),
     (
         "mov qword [rsi+8],-2",
         &[0x48, 0xc7, 0x46, 0x08, 0xfe, 0xff, 0xff, 0xff],
