@@ -732,6 +732,9 @@ pub enum CpuBackend {
     Vm {
         engine: Box<dyn CpuEngine>,
         guest_mem: Arc<RwLock<GuestMemory>>,
+        /// The machine this vCPU belongs to: a guest thread joins it with a
+        /// vCPU of its own rather than falling back to the interpreter.
+        shared: Arc<vm::VmShared>,
     },
 }
 
@@ -783,9 +786,11 @@ pub fn open_cpu() -> Result<CpuBackend, CpuError> {
             ))
         })?;
         let guest_mem = Arc::clone(cpu.guest_mem_arc());
+        let shared = cpu.shared_vm();
         return Ok(CpuBackend::Vm {
             engine: Box::new(cpu),
             guest_mem,
+            shared,
         });
     }
     if name == "iced" {
