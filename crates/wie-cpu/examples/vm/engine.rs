@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use wie_cpu::a64::{EXIT_LOOKUP, EXIT_UNSUPPORTED, table_slot, translate};
 
+use crate::cases::{SEGMENT_BASE, SEGMENT_REGISTER, SHADOW_FLAGS};
 use crate::hv::{CODE, CODE_END, Exit, Registers, TABLE, Vm};
 
 /// A `ret` to this address ends the run. No user-mode code can live there.
@@ -74,6 +75,12 @@ impl Engine {
     pub(crate) fn run(&mut self, entry: u64, regs: &Registers) -> Result<Registers, String> {
         let pc = self.host_address(entry)?;
         self.vm.enter(pc, regs)?;
+        // The segment base the case buffer is reached through; `enter` leaves
+        // registers above `x17` alone.
+        self.vm.set_gpr(SEGMENT_REGISTER, SEGMENT_BASE)?;
+        // Same for the shadow flags, whose direction bit a `std` case sets:
+        // iced starts every round from `Rflags::DEFAULT`, where `DF` is clear.
+        self.vm.set_gpr(SHADOW_FLAGS, 0)?;
         loop {
             match self.vm.resume()? {
                 Exit::Call(EXIT_LOOKUP, guest) => {
