@@ -28,6 +28,17 @@ pub(super) static ICED_TRACE_ENABLED: LazyLock<bool> =
 /// with the `GuestMemory::generation` snapshot so any protect / free / SMC
 /// invalidation naturally shoots the whole cache without explicit clearing.
 ///
+/// The tag is `(space_id, generation)`, not `generation` alone: this cache is
+/// thread-local and therefore outlives the engine that filled it, while every
+/// `GuestMemory` counts its generation from 0. Two sessions in one process (a
+/// test binary running several guests, `wie run` in a loop) map the same image
+/// at the same base and reach the same generation, so a generation-only tag
+/// served the *first* guest's decodes for the second guest's code at the same
+/// VA — the second run then executed instructions that are not there. Found as
+/// `wie-runtime`'s `n2_write_and_read_file_in_bottle`: `read_file.exe` ran
+/// `write_file.exe`'s instruction stream until an `add [rax],al` decoded out of
+/// the middle of a `call` faulted on `[0x1]`.
+///
 /// `Instruction` is `Copy` (~32 bytes); at 512 slots this is ~24 KiB per thread.
 const DECODE_CACHE_SLOTS: usize = 512;
 
@@ -155,6 +166,8 @@ pub(super) enum DecodeOutcome {
 struct DecodeSlot {
     /// RIP tag; `u64::MAX` when the slot is cold.
     rip: u64,
+    /// `GuestMemory::space_id` when the decode was captured.
+    space_id: u64,
     /// `GuestMemory::generation` when the decode was captured.
     mem_gen: u64,
     /// Cached iced-x86 `Instruction`.
@@ -169,6 +182,7 @@ impl DecodeSlot {
         // helper stays a plain fn (called at thread-local init time only).
         Self {
             rip: u64::MAX,
+            space_id: 0,
             mem_gen: 0,
             instr: Instruction::new(),
             len: 0,
@@ -219,10 +233,12 @@ pub(super) fn decode_at(mem: &GuestMemory, rip: u64) -> Option<(Instruction, u32
 /// `decode_at` mid-invalidation, got an error, and printed a decode failure.
 pub(super) fn decode_at_detail(mem: &GuestMemory, rip: u64) -> DecodeOutcome {
     let gen_now = mem.generation();
+    let space_now = mem.space_id();
     let idx = decode_slot_index(rip);
     let cached = DECODE_CACHE.with(|c| c.borrow().get(idx).copied());
     if let Some(slot) = cached
         && slot.rip == rip
+        && slot.space_id == space_now
         && slot.mem_gen == gen_now
         && slot.len != 0
     {
@@ -286,6 +302,7 @@ pub(super) fn decode_at_detail(mem: &GuestMemory, rip: u64) -> DecodeOutcome {
         if let Some(dst) = c.borrow_mut().get_mut(idx) {
             *dst = DecodeSlot {
                 rip,
+                space_id: space_now,
                 mem_gen: mgen,
                 instr,
                 len,
@@ -400,6 +417,52 @@ mod tests {
             decode_at(&mem, 0x50_0000).is_none(),
             "the compat wrapper agrees"
         );
+    }
+
+    /// A decode cached from one address space must never be served for another
+    /// at the same rip.
+    ///
+    /// Every `GuestMemory` counts its `generation` from 0, so two instances that
+    /// perform the same mapping sequence agree on it — which is exactly what two
+    /// sessions in one process do. This thread-local cache outlives both, so a
+    /// generation-only tag answered the second session with the first session's
+    /// instructions. Mutation guard for `DecodeSlot::space_id`: drop it from the
+    /// hit test and the second decode returns `nop`.
+    #[test]
+    fn a_second_address_space_does_not_inherit_cached_decodes() {
+        let rip = 0x10_0000;
+        let mut first = GuestMemory::new();
+        first.map(rip, PAGE, RwxPerms::ALL).expect("map first");
+        first.write(rip, &[0x90]).expect("write nop");
+        match decode_at_detail(&first, rip) {
+            DecodeOutcome::Decoded(instr, len) => {
+                assert_eq!((instr.mnemonic(), len), (iced_x86::Mnemonic::Nop, 1));
+            }
+            DecodeOutcome::InvalidEncoding => panic!("nop is valid"),
+            DecodeOutcome::FetchFailed(e) => panic!("fetch failed: {e}"),
+        }
+
+        let mut second = GuestMemory::new();
+        second.map(rip, PAGE, RwxPerms::ALL).expect("map second");
+        second.write(rip, &[0xc3]).expect("write ret");
+        assert_eq!(
+            first.generation(),
+            second.generation(),
+            "identical mapping sequences must land on the same generation, or this \
+             test stops covering the hazard it exists for"
+        );
+        assert_ne!(first.space_id(), second.space_id(), "spaces are distinct");
+        match decode_at_detail(&second, rip) {
+            DecodeOutcome::Decoded(instr, len) => {
+                assert_eq!(
+                    (instr.mnemonic(), len),
+                    (iced_x86::Mnemonic::Ret, 1),
+                    "the second space's own bytes, not the first space's cached nop"
+                );
+            }
+            DecodeOutcome::InvalidEncoding => panic!("ret is valid"),
+            DecodeOutcome::FetchFailed(e) => panic!("fetch failed: {e}"),
+        }
     }
 
     /// The other half of the split: genuinely invalid bytes on a good mapping
