@@ -1258,8 +1258,8 @@ fn engine_memory_generation_follows_protection_changes() {
 ///   was tried and reverted; see `mem/rw.rs`), so this one is a tuning question.
 /// * `mem_read unmapped 0x30000000` with **no** generation change in the string —
 ///   the refusal came from a resolve that saw the map unmoved. **No attempt count
-///   can cure that**; it is the incoherent-resolve shape (`ArenaSet`'s, see
-///   docs/architecture/continuation.md §2.5) and it is the one worth a slice.
+///   can cure that**; it is the incoherent-resolve shape (`ArenaSet`'s) and it
+///   is the one worth a slice.
 ///
 /// Keeping them in separate buckets is what makes the failure fraction mean
 /// something: `generation changed` counts the bound's headroom, `generation

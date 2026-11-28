@@ -277,7 +277,7 @@ fn refresh_clock_table_writes_advancing_slots() {
         CpuBackend::Jit { engine, shared } => (engine, Some(shared), None),
         CpuBackend::Iced { engine, guest_mem } => (engine, None, Some(guest_mem)),
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        CpuBackend::Vm { engine, guest_mem } => (engine, None, Some(guest_mem)),
+        CpuBackend::Vm { engine, guest_mem, .. } => (engine, None, Some(guest_mem)),
     };
     let layout = crate::memory::DEFAULT_LAYOUT;
     engine
