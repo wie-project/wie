@@ -6,8 +6,7 @@ Categorized by DLL. Based on the dispatch table and module structure in `crates/
 
 ## Recently landed (notepad milestone, 2026-08)
 
-The classic-Win32 depth-of-coverage work (worklog: `docs/superpowers/notepad-support-plan.md` — historical, superseded) landed a large
-batch of handlers that earlier sections of this file list as missing. The stale bullets are
+The classic-Win32 depth-of-coverage work (worklog retired with the 2026-11 docs prune) landed a large batch of handlers that earlier sections of this file list as missing. The stale bullets are
 superseded by this list:
 
 - **Menus from resources**: `LoadMenuA/W` + `RT_MENU` parsing (wie-pe), `lpszMenuName` at
