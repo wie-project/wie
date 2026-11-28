@@ -461,6 +461,8 @@ impl super::RuntimeSession {
         let (mut engine, shared_jit, guest_mem) = match backend {
             wie_cpu::CpuBackend::Jit { engine, shared } => (engine, Some(shared), None),
             wie_cpu::CpuBackend::Iced { engine, guest_mem } => (engine, None, Some(guest_mem)),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            wie_cpu::CpuBackend::Vm { engine, guest_mem } => (engine, None, Some(guest_mem)),
         };
         t_phase = phase("backend-open", t_phase);
 
