@@ -14,5 +14,5 @@ pub mod hv;
 pub mod mirror;
 
 pub use cpu_engine::VmCpu;
-pub use hv::{Exit, Registers, Vm};
+pub use hv::{Exit, Registers, Vm, VmShared};
 pub use mirror::Mirror;
