@@ -20,6 +20,9 @@ mod mem;
 mod regs;
 mod simd;
 mod teb;
+/// The Hypervisor.framework backend: see [`vm::hv`] and [`vm::Mirror`].
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod vm;
 
 /// Concurrent hash map for cross-thread JIT state.
 ///
@@ -703,6 +706,8 @@ pub fn active_backend_name() -> &'static str {
     match std::env::var("WIE_CPU") {
         Ok(v) if v.eq_ignore_ascii_case("iced") => "iced",
         Ok(v) if v.eq_ignore_ascii_case("jit") => "jit",
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Ok(v) if v.eq_ignore_ascii_case("vm") => "vm",
         _ => "jit",
     }
 }
@@ -721,28 +726,43 @@ pub enum CpuBackend {
         engine: Box<dyn CpuEngine>,
         guest_mem: Arc<RwLock<GuestMemory>>,
     },
+    /// Translated code inside a Hypervisor.framework VM (`WIE_CPU=vm`, Apple
+    /// silicon only), with the same shared guest memory the interpreter sees.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Vm {
+        engine: Box<dyn CpuEngine>,
+        guest_mem: Arc<RwLock<GuestMemory>>,
+    },
 }
 
 impl CpuBackend {
     pub fn engine(&self) -> &dyn CpuEngine {
         match self {
             Self::Jit { engine, .. } | Self::Iced { engine, .. } => &**engine,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Vm { engine, .. } => &**engine,
         }
     }
     pub fn engine_mut(&mut self) -> &mut dyn CpuEngine {
         match self {
             Self::Jit { engine, .. } | Self::Iced { engine, .. } => &mut **engine,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Vm { engine, .. } => &mut **engine,
         }
     }
     pub fn into_engine(self) -> Box<dyn CpuEngine> {
         match self {
             Self::Jit { engine, .. } | Self::Iced { engine, .. } => engine,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Vm { engine, .. } => engine,
         }
     }
     pub fn shared_jit(&self) -> Option<&Arc<crate::jit::JitShared>> {
         match self {
             Self::Jit { shared, .. } => Some(shared),
             Self::Iced { .. } => None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Vm { .. } => None,
         }
     }
 }
@@ -754,6 +774,20 @@ impl CpuBackend {
 pub fn open_cpu() -> Result<CpuBackend, CpuError> {
     let name = active_backend_name();
     tracing::debug!(backend = name, "opening WIE CPU backend");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if name == "vm" {
+        let cpu = vm::VmCpu::open().map_err(|e| {
+            CpuError::Message(format!(
+                "WIE_CPU=vm: {e} (the binary needs the com.apple.security.hypervisor \
+                 entitlement)"
+            ))
+        })?;
+        let guest_mem = Arc::clone(cpu.guest_mem_arc());
+        return Ok(CpuBackend::Vm {
+            engine: Box::new(cpu),
+            guest_mem,
+        });
+    }
     if name == "iced" {
         let cpu = IcedCpu::open_x86_64();
         let guest_mem = Arc::clone(cpu.guest_mem_arc());

@@ -39,6 +39,11 @@ pub use vad::{
     win32_from_cpu_error,
 };
 
+/// Source of [`GuestMemory::space_id`]. One process can hold several address
+/// spaces (a test binary runs many sessions; the VM harness builds one per run),
+/// and none of them may look like another once its `generation` matches.
+static NEXT_SPACE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// `MEMORY_BASIC_INFORMATION` (x64 layout, 48 bytes) for `VirtualQuery`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MemoryBasicInformation {
@@ -171,6 +176,15 @@ pub struct GuestMemory {
     regions: RegionTable,
     pages: PageMap,
     vad: VadTable,
+    /// Process-unique identity of this address space.
+    ///
+    /// [`Self::generation`] alone cannot key anything outside this instance: it
+    /// starts at 0 and counts mapping changes, so two sessions that map the same
+    /// image reach the *same* generation. A cache that outlives one engine (the
+    /// per-thread iced decode cache is the one that does) must tag entries with
+    /// both, or it serves the previous session's instructions for the new
+    /// session's code at the same guest VA.
+    space_id: u64,
     /// Bumped when protect/commit/release change; JIT flushes TLB on change.
     ///
     /// `AtomicU64` so concurrent readers can observe generation with
@@ -222,6 +236,27 @@ impl GuestMemory {
         Some(unsafe { entry.host.add(off) })
     }
 
+    /// Host page behind `va`, and whether the guest may write it.
+    ///
+    /// This is what a second address space needs to point its own page tables
+    /// at these bytes (`crate::vm::Mirror`): the host address for stage 1 and
+    /// the write bit for `AP[2]`. `None` when the page holds no host storage,
+    /// which for the mirror means "leave it unmapped so the guest faults".
+    ///
+    /// Execute-only pages report `writable: false` rather than `None`: stage 1
+    /// cannot express read-suppression, so the guest sees them as readable.
+    #[must_use]
+    pub(crate) fn page_host(&self, va: u64) -> Option<(usize, bool)> {
+        let page = va >> 12;
+        let host = self.backend.page_data_ptr_walk(page)?;
+        let run = self.pages.lookup(page)?;
+        if run.state != PageState::Committed {
+            return None;
+        }
+        let writable = run.protect.rwx() & crate::perm::WRITE as u8 != 0;
+        Some((host as usize, writable))
+    }
+
     /// Create guest memory with the sole mmap-arena storage backend.
     #[must_use]
     pub(crate) fn new() -> Self {
@@ -230,9 +265,20 @@ impl GuestMemory {
             regions: RegionTable::new(),
             pages: PageMap::new(),
             vad: VadTable::new(),
+            space_id: NEXT_SPACE_ID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
             fast_tlb: RwLock::new(FastTlb::new()),
         }
+    }
+
+    /// Identity of this address space, unique for the life of the process.
+    ///
+    /// Stable for the instance and never reused, unlike its address. Together
+    /// with [`Self::generation`] it identifies the guest code a decode was
+    /// taken from, which is what a cache keyed by guest VA has to compare.
+    #[must_use]
+    pub(crate) fn space_id(&self) -> u64 {
+        self.space_id
     }
 
     pub(crate) fn backend_name(&self) -> &'static str {
