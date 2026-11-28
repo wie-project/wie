@@ -2,7 +2,7 @@
 //! stack's limits, and floating-point corners where x86 differs from AArch64.
 
 use crate::engine::{EXIT_ADDRESS, Engine};
-use crate::hv::{GUEST_STACK_TOP, Registers};
+use crate::hv::{GUEST_STACK_TOP, Registers, Vm};
 
 const RAX: usize = 0;
 const RCX: usize = 1;
@@ -40,6 +40,40 @@ impl Scenarios<'_> {
             self.failures += 1;
             println!("FAIL {name}: got {got:#x}, want {want:#x}");
         }
+    }
+
+    /// The shadow stack is in memory the guest can write, so a self-consistent
+    /// pair is not a trustworthy jump target. This fills the whole shadow stack
+    /// with forged pairs whose guest address matches the real return address and
+    /// whose host address points nowhere: with the guard in `ret`, the address
+    /// is resolved properly; without it, the guest jumps to `0xdead_beef...`.
+    fn forged_return_pair(&mut self) -> Result<(), String> {
+        let pad = self.place(&[0x48, 0xc7, 0xc0, 0x34, 0x12, 0x00, 0x00, 0xc3]);
+        let (low, high) = Vm::shadow_stack_range();
+        let count = u32::try_from((high - low) / 16).unwrap_or(0);
+        let mut code = vec![0x48, 0xb8];
+        code.extend_from_slice(&0xdead_beef_0000_0000_u64.to_le_bytes()); // mov rax, forged target
+        code.extend_from_slice(&[0x48, 0xbf]);
+        code.extend_from_slice(&low.to_le_bytes()); // mov rdi, the shadow stack
+        code.extend_from_slice(&[0x48, 0xc7, 0xc1]);
+        code.extend_from_slice(&count.to_le_bytes()); // mov rcx, slots
+        code.extend_from_slice(&[
+            0x48, 0x89, 0x07, // mov [rdi], rax
+            0x48, 0x89, 0x57, 0x08, // mov [rdi+8], rdx
+            0x48, 0x83, 0xc7, 0x10, // add rdi, 16
+            0x48, 0x83, 0xe9, 0x01, // sub rcx, 1
+            0x75, 0xef, // jnz back to the first store
+            0xc3, // ret: pops a forged pair
+        ]);
+        let fill = self.place(&code);
+        let mut regs = Registers::default();
+        regs.gpr[RDX] = pad;
+        regs.gpr[4] = GUEST_STACK_TOP - 16;
+        self.engine.vm.write_u64(GUEST_STACK_TOP - 16, pad);
+        self.engine.vm.write_u64(GUEST_STACK_TOP - 8, EXIT_ADDRESS);
+        let out = self.engine.run(fill, &regs)?;
+        self.expect("a forged shadow pair is looked up", out.gpr[RAX], 0x1234);
+        Ok(())
     }
 
     fn control_flow(&mut self) -> Result<(), String> {
@@ -157,6 +191,7 @@ pub(super) fn run(engine: &mut Engine, free: u64) -> Result<u32, String> {
         failures: 0,
         count: 0,
     };
+    scenarios.forged_return_pair()?;
     scenarios.control_flow()?;
     scenarios.floating_point()?;
     println!(

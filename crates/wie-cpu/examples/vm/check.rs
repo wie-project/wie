@@ -96,6 +96,10 @@ fn err(e: wie_cpu::CpuError) -> String {
 
 fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
     let mut iced = IcedCpu::open_x86_64();
+    // `fs:`/`gs:` operands are relative to the guest's segment base; point it at
+    // the case buffer, which both engines have mapped, so a prefixed case has
+    // somewhere real to read and write.
+    iced.regs_mut().set_gs_base(DATA);
     iced.mem_map(X86_BASE, X86_LEN, RwxPerms::ALL)
         .map_err(err)?;
     iced.mem_map(DATA, BUF_LEN, RwxPerms::READ_WRITE)
@@ -127,6 +131,13 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
             gpr[3] = random.next() % 16;
             gpr[4] = GUEST_STACK_TOP - 8;
             gpr[6] = RSI;
+            // The string ops write through `rdi`, and a random one would fault.
+            gpr[7] = DATA + 0x800;
+            if name.contains("rep ") {
+                // A random `rcx` would be billions of iterations; `% 9` still
+                // covers the empty count.
+                gpr[1] = random.next() % 9;
+            }
             let mut xmm = [0_u128; 16];
             for value in &mut xmm {
                 *value = u128::from(random.double()) | u128::from(random.double()) << 64;
@@ -211,6 +222,30 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
     Ok(failures)
 }
 
+/// The XMM hand-off, end to end: load the vector file into the vCPU, read it
+/// back through the framework.
+///
+/// Every round trip runs two stubs (load, then save), so a stub that is missing
+/// or lands on another one's slot shows up here instead of as a wrong answer in
+/// a case that happens to use the same register.
+fn roundtrip_vectors(vm: &mut Vm) -> Result<(), String> {
+    let mut xmm = [0_u128; 16];
+    for (i, slot) in xmm.iter_mut().enumerate() {
+        *slot = ((i as u128) << 96) | 0x0123_4567_89ab_cdef;
+    }
+    vm.set_xmm(&xmm)?;
+    for (i, want) in xmm.iter().enumerate() {
+        let index = u32::try_from(i).unwrap_or(0);
+        let got = vm.xmm(index)?;
+        if got != *want {
+            return Err(format!(
+                "vector {i}: loaded {want:#034x}, read back {got:#034x}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run(vm: Vm) -> Result<(), String> {
     let mut cases: Vec<Case> = CASES
         .iter()
@@ -223,6 +258,7 @@ pub(crate) fn run(vm: Vm) -> Result<(), String> {
     cases.extend(conditional_cases());
 
     let mut engine = Engine::new(vm, X86_BASE, X86_LEN);
+    roundtrip_vectors(&mut engine.vm)?;
     let mut failures = differential(&mut engine, &cases)?;
     println!(
         "{} cases x {ROUNDS} rounds, {failures} failing",
