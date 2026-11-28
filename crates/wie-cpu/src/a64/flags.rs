@@ -11,6 +11,7 @@ fn overwrites_all(instr: &Instruction) -> bool {
     match instr.mnemonic() {
         Mnemonic::Add
         | Mnemonic::Sub
+        | Mnemonic::Neg
         | Mnemonic::Cmp
         | Mnemonic::And
         | Mnemonic::Or
@@ -21,6 +22,9 @@ fn overwrites_all(instr: &Instruction) -> bool {
         // A count of zero leaves the flags alone.
         Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar => {
             instr.op1_kind() == OpKind::Immediate8 && instr.immediate8() & 31 != 0
+        }
+        Mnemonic::Rol | Mnemonic::Ror => {
+            instr.op1_kind() == OpKind::Immediate8 && instr.immediate8() & 63 != 0
         }
         _ => false,
     }
@@ -46,7 +50,10 @@ pub(super) fn live_flags(code: &BTreeMap<u64, Instruction>) -> BTreeSet<u64> {
                 }
                 _ => true,
             };
+            // `adc`/`sbb` take CF as an *operand*, so the flag is live coming
+            // in even when nothing reads flags coming out.
             let reads = instr.rflags_read() != 0
+                || matches!(instr.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb)
                 || !matches!(
                     instr.flow_control(),
                     FlowControl::Next
