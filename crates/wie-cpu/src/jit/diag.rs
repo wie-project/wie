@@ -55,7 +55,7 @@ pub(crate) fn profile_gate_on() -> bool {
 /// Called once per dispatch of a compiled block. Cheap when off (one relaxed
 /// load of a `OnceLock` plus a branch); exact and serialised when on.
 ///
-/// Called from the first statement of `run_compiled` (`jit/pipeline.rs`), which
+/// Called from the first statement of `run_compiled` (`jit/pipeline/mod.rs`), which
 /// already carries `entry_rip` for its pin refresh.
 pub(crate) fn count_block_entry(rip: u64) {
     if !entry_counts_enabled() {

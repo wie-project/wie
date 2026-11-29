@@ -226,7 +226,7 @@ impl CpuEngine for JitCpu {
         // This is the one block whose compile is entirely on the critical path —
         // it runs before the guest does, so nothing overlaps it — and it was the
         // one block the cache was never asked about: `try_compile` does not probe
-        // (`pipeline.rs`), and the dispatcher cannot make up for it, because the
+        // (`pipeline/mod.rs`), and the dispatcher cannot make up for it, because the
         // `insert_ready` below installs this address `Ready` and a `Ready` entry
         // never reaches the miss path where `restore_or_probe` lives. Measured on
         // `crt_hello`: the blob for the entry VA was written on run 1 and restored
