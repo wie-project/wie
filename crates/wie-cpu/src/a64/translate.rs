@@ -608,7 +608,12 @@ fn emit_unit(
         ip = instr.next_ip();
     }
     let first: BTreeSet<u64> = order.iter().copied().collect();
-    order.extend(instructions.keys().copied().filter(|ip| !first.contains(ip)));
+    order.extend(
+        instructions
+            .keys()
+            .copied()
+            .filter(|ip| !first.contains(ip)),
+    );
     let mut ordered = order.into_iter().peekable();
     while let Some(ip) = ordered.next() {
         let instr = &instructions[&ip];
