@@ -20,7 +20,7 @@ use std::time::Instant;
 use wie_cpu::{CodeHookOutcome, CpuEngine, CpuError, InvalidMemoryAccess, RunUntilHook};
 use wie_winapi::port::{
     HandlerContext, HostParkReason, WinApiControlSignal, WinApiId, WinApiState, resolve_cs_queue,
-    resolve_wait_target,
+    resolve_wait_target, sleep_park_duration,
 };
 
 /// Next action for the caller after one shared quantum.
@@ -766,10 +766,12 @@ impl<'a> QuantumCore<'a> {
     /// `process_dying` is observed mid-wait (workers finish their tid; the
     /// primary just returns `WAIT_FAILED`).
     ///
-    /// Returns `Some(wait_result)` for the wait-carrying reasons
-    /// (`WaitObject` / `WaitMultiple`) — the caller writes it back into RAX
-    /// via `return_from_win64_api` after its own post-wait policy — and
-    /// `None` for the retry/sleep reasons (`CriticalSection` / `PthreadWait`).
+    /// Returns `Some(wait_result)` for the reasons that complete the parked API
+    /// — the wait-carrying `WaitObject` / `WaitMultiple`, plus `Sleep`, whose
+    /// result is always 0 — so the caller writes it back into RAX via
+    /// `return_from_win64_api` after its own post-wait policy, and `None` for
+    /// the retry reasons (`CriticalSection` / `PthreadWait`), where the handler
+    /// re-enters and re-checks its condition.
     pub(crate) fn park(
         &mut self,
         reason: HostParkReason,
@@ -810,6 +812,17 @@ impl<'a> QuantumCore<'a> {
                 drain();
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 None
+            }
+            HostParkReason::Sleep { milliseconds } => {
+                // The handler could not sleep: it runs holding the shared
+                // WinAPI state lock. Park here instead, then complete the call
+                // with `Sleep`'s 0 — nothing to re-check, so no re-entry. The
+                // cap (`WIE_IDLE_CAP_MS`) and the policy stay in
+                // `wie_winapi::idle`, shared with the in-handler `Sleep(0)`
+                // yield.
+                drain();
+                std::thread::sleep(sleep_park_duration(milliseconds));
+                Some(0)
             }
             HostParkReason::WaitMultiple => {
                 drain();
@@ -1665,5 +1678,59 @@ mod tests {
         );
         assert_eq!(snap.presenter_total_ns, 0);
         assert_eq!(snap.presenter_max_ns, 0);
+    }
+
+    /// A `Sleep` park blocks with NO WinAPI lock held, and completes the parked
+    /// call with `Sleep`'s 0 instead of re-entering it.
+    ///
+    /// This is the property the handler cannot provide: `Sleep` runs inside
+    /// `run_handler`, i.e. under the shared state mutex, so a real sleep there
+    /// stalls the presenter and every input handler for its whole duration. The
+    /// probe thread isolates that: it takes the SAME mutex once the park is
+    /// under way, and a held lock would make it wait out the rest of the sleep.
+    #[test]
+    fn sleep_park_holds_no_winapi_lock_and_completes_with_zero() {
+        const SLEEP_MS: u64 = 500;
+        const PROBE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+        const PROBE_BOUND: std::time::Duration = std::time::Duration::from_millis(300);
+
+        let (config, winapi, heap, stats) = test_env();
+        let mut engine = mock_engine();
+        let probe_state = Arc::clone(&winapi);
+        let probe = std::thread::spawn(move || {
+            std::thread::sleep(PROBE_DELAY);
+            let t0 = Instant::now();
+            let guard = lock(&probe_state);
+            let waited = t0.elapsed();
+            drop(guard);
+            waited
+        });
+
+        let t0 = Instant::now();
+        let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+        let result = core.park(
+            HostParkReason::Sleep {
+                milliseconds: SLEEP_MS,
+            },
+            &mut || {},
+            &mut || {},
+        );
+        let slept = t0.elapsed();
+
+        assert_eq!(
+            result,
+            Some(0),
+            "Sleep completes the parked call with its own zero"
+        );
+        assert!(
+            slept >= std::time::Duration::from_millis(SLEEP_MS),
+            "the park honours the requested sleep, took {slept:?}"
+        );
+        let waited = probe.join().expect("probe thread");
+        assert!(
+            waited < PROBE_BOUND,
+            "a Sleep park must hold no WinAPI lock: the probe waited {waited:?} \
+             for a {SLEEP_MS} ms sleep"
+        );
     }
 }

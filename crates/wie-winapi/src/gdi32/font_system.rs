@@ -31,6 +31,18 @@ fn system_font_db() -> &'static fontdb::Database {
     })
 }
 
+/// Run the process-wide system-font scan now, on the calling thread.
+///
+/// The scan is the entire cost of the first text/metric call, and it sits
+/// behind a `OnceLock`: a handler that trips it holds the shared WinAPI state
+/// lock for the whole scan, so the presenter and the input handlers wait
+/// behind it. Session init calls this before the guest runs (see
+/// [`crate::host_facts::prefetch_host_facts`]); the cache contents and the
+/// once-only fill are unchanged.
+pub(crate) fn prefetch_system_fonts() {
+    system_font_db();
+}
+
 /// Sorted, deduplicated primary family names of the system font database.
 ///
 /// Feeds the `ChooseFontW` dialog's family LISTBOX. The database is

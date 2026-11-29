@@ -18,6 +18,19 @@ pub use time::*;
 mod identity;
 mod time;
 
+/// Resolve the host computer and DNS names now, on the calling thread.
+///
+/// Both are `OnceLock` caches whose first use spawns a host process
+/// (`scutil --get ComputerName`, `hostname`), so a handler that trips one holds
+/// the shared WinAPI state lock across the spawn and the presenter waits it
+/// out. Session init fills them instead (see
+/// [`crate::host_facts::prefetch_host_facts`]); the values, and the once-only
+/// fill, are unchanged.
+pub(crate) fn prefetch_host_names() {
+    identity::friendly_computer_name();
+    identity::dns_hostname();
+}
+
 pub(crate) fn packed_get_version() -> u64 {
     // Low byte major, next minor, high word build; bit 31 set ⇒ Windows NT family.
     let packed = GUEST_OS_MAJOR | (GUEST_OS_MINOR << 8) | (GUEST_OS_BUILD << 16) | 0x8000_0000;
@@ -610,6 +623,20 @@ pub fn handle_sleep(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     let low32 = milliseconds & u64::from(u32::MAX);
 
     let policy = crate::idle::IdlePolicy::from_env_for(crate::idle::IdleContext::Persistent);
+    // A real park blocks the host thread, and the caller of this handler holds
+    // the shared WinAPI state lock for the whole of it — so hand the wait to the
+    // runtime, which parks with no process lock held (`HostParkReason::Sleep`).
+    // `Sleep(0)` keeps the plain in-handler yield: it costs microseconds, and
+    // routing it through the park machinery would add two lock acquisitions per
+    // yield, turning a cooperative yield into a lock convoy.
+    if policy.should_park_sleep() && low32 > 0 {
+        return Err(crate::WinApiControlSignal::HostPark {
+            reason: crate::HostParkReason::Sleep {
+                milliseconds: low32,
+            },
+        }
+        .into());
+    }
     crate::idle::apply_sleep(policy, low32);
 
     let return_value = 0;

@@ -247,7 +247,10 @@ fn known_langid_from_locale(locale: &str) -> Option<u32> {
 /// `~/Library/Preferences/.GlobalPreferences.plist` directly (no subprocess),
 /// but that needs boilerplate plist parsing (XML and binary variants), so the
 /// subprocess is kept — revisit only if startup-time language lookup ever
-/// shows up on a hot path.
+/// shows up on a hot path. It is a hot path in one sense: the first caller is
+/// a handler, which runs under the shared WinAPI state lock, so session init
+/// trips this from [`crate::host_facts::prefetch_host_facts`] first and the
+/// guest's own call never pays for the spawn.
 #[must_use]
 fn apple_languages_ui_language() -> Option<u32> {
     let output = std::process::Command::new("defaults")

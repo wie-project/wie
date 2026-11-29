@@ -47,6 +47,8 @@ mod guest_layout;
 mod guest_memory;
 mod guest_string;
 pub mod handles;
+// Host-fact prefetch (fonts / UI language / host names) for session init.
+mod host_facts;
 pub mod idle;
 pub mod imm32;
 pub mod kernel32;
