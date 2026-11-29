@@ -11,6 +11,10 @@ pub(crate) const SEGMENT_BASE: u64 = crate::hv::DATA;
 /// `DF`.
 pub(crate) const SHADOW_FLAGS: u32 = 20;
 pub(crate) const ALL: u64 = 0xF000_0000;
+/// Opt-in bit outside the `NZCV` field: compare `PF` and `AF` as well, read out
+/// of the shadow-flags register. Logic ops leave `AF` undefined, so they must
+/// not set it.
+pub(crate) const PF_AF: u64 = 1 << 62;
 /// Shifts by more than one leave OF undefined.
 const NOT_OF: u64 = 0xE000_0000;
 /// `btc` defines CF and keeps ZF.
@@ -19,21 +23,25 @@ const CF_ZF: u64 = 0x6000_0000;
 const CF_OF: u64 = 0x3000_0000;
 
 pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
-    ("add rax,rcx", &[0x48, 0x01, 0xc8], ALL),
-    ("add eax,ecx", &[0x01, 0xc8], ALL),
-    ("sub rax,rcx", &[0x48, 0x29, 0xc8], ALL),
-    ("sub eax,ecx", &[0x29, 0xc8], ALL),
-    ("cmp rax,rcx", &[0x48, 0x39, 0xc8], ALL),
-    ("cmp eax,ecx", &[0x39, 0xc8], ALL),
+    ("add rax,rcx", &[0x48, 0x01, 0xc8], ALL | PF_AF),
+    ("add eax,ecx", &[0x01, 0xc8], ALL | PF_AF),
+    ("sub rax,rcx", &[0x48, 0x29, 0xc8], ALL | PF_AF),
+    ("sub eax,ecx", &[0x29, 0xc8], ALL | PF_AF),
+    ("cmp rax,rcx", &[0x48, 0x39, 0xc8], ALL | PF_AF),
+    ("cmp eax,ecx", &[0x39, 0xc8], ALL | PF_AF),
     ("and rax,rcx", &[0x48, 0x21, 0xc8], ALL),
     ("or eax,ecx", &[0x09, 0xc8], ALL),
     ("xor rax,rcx", &[0x48, 0x31, 0xc8], ALL),
     ("xor edx,edx", &[0x31, 0xd2], ALL),
     ("test rax,rcx", &[0x48, 0x85, 0xc8], ALL),
-    ("add rax,1", &[0x48, 0x83, 0xc0, 0x01], ALL),
-    ("sub rax,-1", &[0x48, 0x83, 0xe8, 0xff], ALL),
-    ("add eax,0x12345678", &[0x05, 0x78, 0x56, 0x34, 0x12], ALL),
-    ("cmp rcx,1", &[0x48, 0x83, 0xf9, 0x01], ALL),
+    ("add rax,1", &[0x48, 0x83, 0xc0, 0x01], ALL | PF_AF),
+    ("sub rax,-1", &[0x48, 0x83, 0xe8, 0xff], ALL | PF_AF),
+    (
+        "add eax,0x12345678",
+        &[0x05, 0x78, 0x56, 0x34, 0x12],
+        ALL | PF_AF,
+    ),
+    ("cmp rcx,1", &[0x48, 0x83, 0xf9, 0x01], ALL | PF_AF),
     // `inc`/`dec` keep CF and `not` keeps every flag, so `ALL` compares the
     // preserved bits against iced as well as the ones the op writes.
     ("inc rax", &[0x48, 0xff, 0xc0], ALL),
@@ -48,24 +56,78 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("not dword [rsi+4]", &[0xf7, 0x56, 0x04], ALL),
     // Carry-in is part of the operand, so these also assert the flag survives
     // the boundary in both directions.
-    ("adc rax,rcx", &[0x48, 0x11, 0xc8], ALL),
-    ("adc eax,ecx", &[0x11, 0xc8], ALL),
-    ("sbb rax,rcx", &[0x48, 0x19, 0xc8], ALL),
-    ("sbb eax,ecx", &[0x19, 0xc8], ALL),
-    ("adc qword [rsi],rdx", &[0x48, 0x11, 0x16], ALL),
-    ("sbb dword [rsi+4],ecx", &[0x19, 0x4e, 0x04], ALL),
+    ("adc rax,rcx", &[0x48, 0x11, 0xc8], ALL | PF_AF),
+    ("adc eax,ecx", &[0x11, 0xc8], ALL | PF_AF),
+    ("sbb rax,rcx", &[0x48, 0x19, 0xc8], ALL | PF_AF),
+    ("sbb eax,ecx", &[0x19, 0xc8], ALL | PF_AF),
+    ("adc qword [rsi],rdx", &[0x48, 0x11, 0x16], ALL | PF_AF),
+    ("sbb dword [rsi+4],ecx", &[0x19, 0x4e, 0x04], ALL | PF_AF),
     // `imul` defines only CF and OF; the rest are undefined, so they are not
     // compared.
     ("imul rax,rcx", &[0x48, 0x0f, 0xaf, 0xc1], CF_OF),
+    // One-operand `mul` writes `rdx:rax`, so `rdx` is part of the result as well
+    // as the source of `CF`/`OF`.
+    ("mul ecx", &[0xf7, 0xe1], CF_OF),
+    ("mul rcx", &[0x48, 0xf7, 0xe1], CF_OF),
+    ("mul dword [rsi+4]", &[0xf7, 0x66, 0x04], CF_OF),
+    ("mul qword [rsi+8]", &[0x48, 0xf7, 0x66, 0x08], CF_OF),
+    ("mul eax", &[0xf7, 0xe0], CF_OF),
+    ("mul rdx", &[0x48, 0xf7, 0xe2], CF_OF),
+    // One-operand `imul`: signed, and `CF`/`OF` say the product did not fit.
+    ("imul ecx", &[0xf7, 0xe9], CF_OF),
+    ("imul rcx", &[0x48, 0xf7, 0xe9], CF_OF),
+    ("imul dword [rsi+4]", &[0xf7, 0x6e, 0x04], CF_OF),
+    ("imul qword [rsi]", &[0x48, 0xf7, 0x2e], CF_OF),
+    // `div`/`idiv` define no flags at all, and the dividend is `rdx:rax` — the
+    // harness sets those three up for these cases rather than randomising them,
+    // including the rounds where x86 faults (zero divisor, quotient too wide).
+    ("div ecx", &[0xf7, 0xf1], 0),
+    ("idiv ecx", &[0xf7, 0xf9], 0),
+    // The memory form: the divisor comes from the buffer, so it is whatever the
+    // round put there — and iced is the authority on whether it faults.
+    ("div dword [rsi+4]", &[0xf7, 0x66, 0x04], 0),
+    // The 64-bit forms, whose dividend is the whole of `rdx:rax`. Translated:
+    // `rdx` zero (`xor edx, edx`) or the sign extension of `rax` (`cqo`). A
+    // genuine 128-bit dividend still falls back, so these cases stay in the two
+    // shapes compiled code produces.
+    ("div rcx", &[0x48, 0xf7, 0xf1], 0),
+    ("idiv rcx", &[0x48, 0xf7, 0xf9], 0),
+    ("idiv qword [rsi+8]", &[0x48, 0xf7, 0x7e, 0x08], 0),
+    // `ret imm16`: the extra comes off `rsp` after the pop, and the case ends
+    // in its own `ret`, so the stack pointer is part of the comparison.
+    ("ret 8", &[0xc2, 0x08, 0x00], ALL),
+    // `cvtsi2sd` keeps the upper half of the destination and rounds the way
+    // MXCSR says; the 32- and 64-bit sources are different conversions.
+    ("cvtsi2sd xmm1,ecx", &[0xf2, 0x0f, 0x2a, 0xc9], ALL),
+    ("cvtsi2sd xmm1,rcx", &[0xf2, 0x48, 0x0f, 0x2a, 0xc9], ALL),
+    ("cvtsi2sd xmm1,qword [rsi]", &[0xf2, 0x0f, 0x2a, 0x0e], ALL),
+    (
+        "cvtsi2sd xmm1,dword [rsi+4]",
+        &[0xf2, 0x0f, 0x2a, 0x4e, 0x04],
+        ALL,
+    ),
+    // `movlpd` loads the low lane and keeps the upper one, where `movsd` clears
+    // it — the case compares the whole 128-bit destination, so both halves are
+    // checked.
+    ("movlpd xmm1,[rsi]", &[0x66, 0x0f, 0x12, 0x0e], ALL),
+    ("movlpd [rsi],xmm1", &[0x66, 0x0f, 0x13, 0x0e], ALL),
     ("imul eax,ecx", &[0x0f, 0xaf, 0xc1], CF_OF),
     ("imul rax,rcx,7", &[0x48, 0x6b, 0xc1, 0x07], CF_OF),
     ("imul edx,dword [rsi],-3", &[0x6b, 0x16, 0xfd], CF_OF),
     ("imul rax,qword [rsi]", &[0x48, 0x0f, 0xaf, 0x06], CF_OF),
     // `cmpxchg` defines every arithmetic flag, from `rax - dst`.
-    ("cmpxchg qword [rsi],rdx", &[0x48, 0x0f, 0xb1, 0x16], ALL),
-    ("cmpxchg dword [rsi+4],ecx", &[0x0f, 0xb1, 0x4e, 0x04], ALL),
-    ("cmpxchg rcx,rdx", &[0x48, 0x0f, 0xb1, 0xd1], ALL),
-    ("cmpxchg r8d,r9d", &[0x45, 0x0f, 0xb1, 0xc8], ALL),
+    (
+        "cmpxchg qword [rsi],rdx",
+        &[0x48, 0x0f, 0xb1, 0x16],
+        ALL | PF_AF,
+    ),
+    (
+        "cmpxchg dword [rsi+4],ecx",
+        &[0x0f, 0xb1, 0x4e, 0x04],
+        ALL | PF_AF,
+    ),
+    ("cmpxchg rcx,rdx", &[0x48, 0x0f, 0xb1, 0xd1], ALL | PF_AF),
+    ("cmpxchg r8d,r9d", &[0x45, 0x0f, 0xb1, 0xc8], ALL | PF_AF),
     // `fs:`/`gs:` operands are relative to the guest's TEB, which the harness
     // binds below `GS_BASE`.
     (
@@ -90,6 +152,10 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("rol eax,7", &[0xc1, 0xc0, 0x07], ALL),
     ("ror ecx,13", &[0xc1, 0xc9, 0x0d], ALL),
     ("rol rax,32", &[0x48, 0xc1, 0xc0, 0x20], ALL),
+    ("rol rax,3", &[0x48, 0xc1, 0xc0, 0x03], NOT_OF),
+    ("rol rdx,17", &[0x48, 0xc1, 0xc2, 0x11], NOT_OF),
+    ("ror rax,3", &[0x48, 0xc1, 0xc8, 0x03], NOT_OF),
+    ("rol rax,33", &[0x48, 0xc1, 0xc0, 0x21], NOT_OF),
     ("rol qword [rsi],3", &[0x48, 0xc1, 0x06, 0x03], NOT_OF),
     ("ror dword [rsi+4],5", &[0xc1, 0x4e, 0x04, 0x05], NOT_OF),
     // None of these write a flag, so `ALL` here asserts they are preserved.
@@ -101,20 +167,34 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("movsx rax,byte [rsi]", &[0x48, 0x0f, 0xbe, 0x06], ALL),
     ("cdqe", &[0x48, 0x98], ALL),
     ("cwde", &[0x98], ALL),
+    // The two that open a signed divide by writing the high half of the
+    // dividend. `cwd` is deliberately absent: it writes `dx` alone, and the
+    // 16-bit `idiv` it belongs to stays a fallback.
+    ("cdq", &[0x99], ALL),
+    ("cqo", &[0x48, 0x99], ALL),
     ("xchg rax,rcx", &[0x48, 0x91], ALL),
     ("xchg eax,ecx", &[0x91], ALL),
     ("xchg qword [rsi],rdx", &[0x48, 0x87, 0x16], ALL),
     ("xchg r8d,[rsi+4]", &[0x44, 0x87, 0x46, 0x04], ALL),
     ("and edx,1", &[0x83, 0xe2, 0x01], ALL),
     ("xor eax,0xdeadbeef", &[0x35, 0xef, 0xbe, 0xad, 0xde], ALL),
-    ("cmp [rsi],rcx", &[0x48, 0x39, 0x0e], ALL),
-    ("cmp rcx,[rsi]", &[0x48, 0x3b, 0x0e], ALL),
-    ("add qword [rsi],1", &[0x48, 0x83, 0x06, 0x01], ALL),
-    ("add [rsi+4],ecx", &[0x01, 0x4e, 0x04], ALL),
+    ("cmp [rsi],rcx", &[0x48, 0x39, 0x0e], ALL | PF_AF),
+    ("cmp rcx,[rsi]", &[0x48, 0x3b, 0x0e], ALL | PF_AF),
+    ("add qword [rsi],1", &[0x48, 0x83, 0x06, 0x01], ALL | PF_AF),
+    ("add [rsi+4],ecx", &[0x01, 0x4e, 0x04], ALL | PF_AF),
     ("xor [rsi+rbx*8],rdx", &[0x48, 0x31, 0x14, 0xde], ALL),
-    ("add rax,[rsi+8]", &[0x48, 0x03, 0x46, 0x08], ALL),
+    ("add rax,[rsi+8]", &[0x48, 0x03, 0x46, 0x08], ALL | PF_AF),
     ("xor rax,[rsi]", &[0x48, 0x33, 0x06], ALL),
     ("mov rax,[rsi+rbx*8]", &[0x48, 0x8b, 0x04, 0xde], ALL),
+    // Base, scaled index *and* a displacement: one `add` plus the access's own
+    // register-offset form, where building the whole sum costs two.
+    ("mov rax,[rsi+rbx*8+0x10]", &[0x48, 0x8b, 0x44, 0xde, 0x10], ALL),
+    ("mov [rsi+rbx*8+0x18],rdx", &[0x48, 0x89, 0x54, 0xde, 0x18], ALL),
+    (
+        "mulsd xmm0,[rsi+rbx*8+0x10]",
+        &[0xf2, 0x0f, 0x59, 0x44, 0xde, 0x10],
+        ALL,
+    ),
     ("mov eax,[rsi+rbx*4]", &[0x8b, 0x04, 0x9e], ALL),
     ("mov [rsi+rbx*8],rdx", &[0x48, 0x89, 0x14, 0xde], ALL),
     ("mov [rsi+rbx*4+0x10],edx", &[0x89, 0x54, 0x9e, 0x10], ALL),
@@ -135,6 +215,78 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("inc byte [rsi+1]", &[0xfe, 0x46, 0x01], ALL),
     ("not byte [rsi+2]", &[0xf6, 0x56, 0x02], ALL),
     ("neg cl", &[0xf6, 0xd9], ALL),
+    // 8- and 16-bit `add`/`sub`: the flags come from the narrow width, so the
+    // carry out of bit 7/15 is what `CF` has to mean.
+    ("add cx,r8w", &[0x66, 0x41, 0x03, 0xc8], ALL | PF_AF),
+    // `bt`/`bts`/`btr`/`btc`: `CF` is the old bit, `ZF` is untouched.
+    ("bts r8d,8", &[0x41, 0x0f, 0xba, 0xe8, 0x08], CF_ZF),
+    ("btr eax,3", &[0x0f, 0xba, 0xf0, 0x03], CF_ZF),
+    ("bt rax,40", &[0x48, 0x0f, 0xba, 0xe0, 0x28], CF_ZF),
+    ("btc rdx,1", &[0x48, 0x0f, 0xba, 0xf2, 0x01], CF_ZF),
+    ("add ax,0x1234", &[0x66, 0x05, 0x34, 0x12], ALL | PF_AF),
+    (
+        "add word [rsi+2],cx",
+        &[0x66, 0x01, 0x4e, 0x02],
+        ALL | PF_AF,
+    ),
+    (
+        "sub word [rsi+4],0x10",
+        &[0x66, 0x83, 0x6e, 0x04, 0x10],
+        ALL | PF_AF,
+    ),
+    ("sub al,cl", &[0x2a, 0xc1], ALL | PF_AF),
+    ("add dl,0x7f", &[0x80, 0xc2, 0x7f], ALL | PF_AF),
+    ("add byte [rsi],dl", &[0x00, 0x16], ALL | PF_AF),
+    ("sub r9b,r10b", &[0x45, 0x28, 0xd1], ALL | PF_AF),
+    // A store whose displacement is too large to fold into the addressing mode:
+    // the address is built through `IMM`, so the value must not live there.
+    // 7za's `movl $1,0xf5b0(%rdi)` wrote the displacement until it did not.
+    (
+        "mov dword [rsi+0x1001],1",
+        &[0xc7, 0x86, 0x01, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00],
+        ALL,
+    ),
+    (
+        "mov byte [rsi+0x1001],0x41",
+        &[0xc6, 0x86, 0x01, 0x10, 0x00, 0x00, 0x41],
+        ALL,
+    ),
+    (
+        "setb byte [rsi+0x1001]",
+        &[0x0f, 0x92, 0x86, 0x01, 0x10, 0x00, 0x00],
+        ALL,
+    ),
+    // The same forms with the flags *dead*: the `cmp` after them overwrites the
+    // flags, so the narrow `add`/`sub` runs without the operands shifted to the
+    // top of the word and its result must not be shifted back down. 7za's
+    // number-to-string loop is this shape, and `rcx` lost its low byte to it.
+    (
+        "add cl,cl; cmp eax,ecx",
+        &[0x02, 0xc9, 0x39, 0xc8],
+        ALL | PF_AF,
+    ),
+    (
+        "sub cl,r9b; cmp eax,ecx",
+        &[0x44, 0x2a, 0xc9, 0x39, 0xc8],
+        ALL | PF_AF,
+    ),
+    (
+        "add cx,cx; cmp eax,ecx",
+        &[0x66, 0x01, 0xc9, 0x39, 0xc8],
+        ALL | PF_AF,
+    ),
+    // `MOV r/m64, imm32` sign-extends its 32-bit immediate. This is the shape
+    // compilers use for a negative 64-bit constant.
+    (
+        "mov rcx,-0xa30",
+        &[0x48, 0xc7, 0xc1, 0xd0, 0xf5, 0xff, 0xff],
+        ALL,
+    ),
+    (
+        "mov rdx,0x7fffffff",
+        &[0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0x7f],
+        ALL,
+    ),
     (
         "mov qword [rsi+8],-2",
         &[0x48, 0xc7, 0x46, 0x08, 0xfe, 0xff, 0xff, 0xff],
@@ -156,6 +308,22 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("movzx edx,r8b", &[0x41, 0x0f, 0xb6, 0xd0], ALL),
     ("movzx eax,word [rsi+1]", &[0x0f, 0xb7, 0x46, 0x01], ALL),
     ("movzx ecx,byte [rsi+rbx]", &[0x0f, 0xb6, 0x0c, 0x1e], ALL),
+    // High-byte sources: `ah` is bits 8..15 of the host register, so the
+    // extraction is a bitfield move rather than a byte move.
+    ("movzx ecx,ah", &[0x0f, 0xb6, 0xcc], ALL),
+    ("movsx eax,ah", &[0x0f, 0xbe, 0xc4], ALL),
+    ("movsx rax,bh", &[0x48, 0x0f, 0xbe, 0xc7], ALL),
+    // Base, index and a 32-bit displacement: the shape 7za's decoder uses.
+    (
+        "movzx eax,byte [rsi+rbx+0x40]",
+        &[0x0f, 0xb6, 0x84, 0x1e, 0x40, 0x00, 0x00, 0x00],
+        ALL,
+    ),
+    (
+        "movzx eax,word [rsi+rbx+0x40]",
+        &[0x0f, 0xb7, 0x84, 0x1e, 0x40, 0x00, 0x00, 0x00],
+        ALL,
+    ),
     (
         "lea rax,[rax+rax*2+1]",
         &[0x48, 0x8d, 0x44, 0x40, 0x01],
@@ -201,6 +369,14 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("shl eax,1", &[0xd1, 0xe0], ALL),
     ("shl eax,0x1f", &[0xc1, 0xe0, 0x1f], NOT_OF),
     ("shr rax,1", &[0x48, 0xd1, 0xe8], ALL),
+    // By `cl`: the count is random every round, so a count of zero — which
+    // must leave the value and every flag alone — is covered too.
+    ("shl rax,cl", &[0x48, 0xd3, 0xe0], NOT_OF),
+    ("shl eax,cl", &[0xd3, 0xe0], NOT_OF),
+    ("shr rax,cl", &[0x48, 0xd3, 0xe8], NOT_OF),
+    ("shr eax,cl", &[0xd3, 0xe8], NOT_OF),
+    ("sar rax,cl", &[0x48, 0xd3, 0xf8], NOT_OF),
+    ("sar eax,cl", &[0xd3, 0xf8], NOT_OF),
     ("shr rax,0x7", &[0x48, 0xc1, 0xe8, 0x07], NOT_OF),
     ("shr rax,0x3f", &[0x48, 0xc1, 0xe8, 0x3f], NOT_OF),
     ("shr eax,1", &[0xd1, 0xe8], ALL),
@@ -212,10 +388,14 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("shl eax,0x0", &[0xc1, 0xe0, 0x00], ALL),
     ("test dl,0x2", &[0xf6, 0xc2, 0x02], ALL),
     ("test cl,dl", &[0x84, 0xd1], ALL),
-    ("cmp cl,dl", &[0x38, 0xd1], ALL),
-    ("cmp BYTE [rsi],0x80", &[0x80, 0x3e, 0x80], ALL),
-    ("cmp ax,cx", &[0x66, 0x39, 0xc8], ALL),
-    ("cmp WORD [rsi+0x2],dx", &[0x66, 0x39, 0x56, 0x02], ALL),
+    ("cmp cl,dl", &[0x38, 0xd1], ALL | PF_AF),
+    ("cmp BYTE [rsi],0x80", &[0x80, 0x3e, 0x80], ALL | PF_AF),
+    ("cmp ax,cx", &[0x66, 0x39, 0xc8], ALL | PF_AF),
+    (
+        "cmp WORD [rsi+0x2],dx",
+        &[0x66, 0x39, 0x56, 0x02],
+        ALL | PF_AF,
+    ),
     (
         "test WORD [rsi],0x8001",
         &[0x66, 0xf7, 0x06, 0x01, 0x80],
@@ -287,12 +467,78 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("movq xmm0,xmm1", &[0xf3, 0x0f, 0x7e, 0xc1], ALL),
     ("movhps xmm0,[rsi+8]", &[0x0f, 0x16, 0x46, 0x08], ALL),
     ("movhps [rsi+8],xmm1", &[0x0f, 0x17, 0x4e, 0x08], ALL),
+    // The packed-integer ops a real guest actually runs, each one instruction
+    // of lowering: bitwise, per-lane subtract, interleave (`zip1`/`zip2`),
+    // compare, the byte pack, and the immediate shifts with their two edge
+    // counts.
+    ("pand xmm0,xmm1", &[0x0f, 0xdb, 0xc1], ALL),
+    ("pandn xmm0,xmm1", &[0x0f, 0xdf, 0xc1], ALL),
+    ("por xmm0,xmm1", &[0x0f, 0xeb, 0xc1], ALL),
+    ("psubb xmm0,xmm1", &[0x0f, 0xf8, 0xc1], ALL),
+    ("psubw xmm0,xmm1", &[0x0f, 0xf9, 0xc1], ALL),
+    ("psubd xmm0,xmm1", &[0x0f, 0xfa, 0xc1], ALL),
+    ("psubq xmm0,xmm1", &[0x0f, 0xfb, 0xc1], ALL),
+    ("punpcklbw xmm0,xmm1", &[0x0f, 0x60, 0xc1], ALL),
+    ("punpcklwd xmm0,xmm1", &[0x0f, 0x61, 0xc1], ALL),
+    ("punpckldq xmm0,xmm1", &[0x0f, 0x62, 0xc1], ALL),
+    ("punpcklqdq xmm0,xmm1", &[0x66, 0x0f, 0x6c, 0xc1], ALL),
+    ("punpckhbw xmm0,xmm1", &[0x0f, 0x68, 0xc1], ALL),
+    ("punpckhwd xmm0,xmm1", &[0x0f, 0x69, 0xc1], ALL),
+    ("punpckhdq xmm0,xmm1", &[0x0f, 0x6a, 0xc1], ALL),
+    ("punpckhqdq xmm0,xmm1", &[0x66, 0x0f, 0x6d, 0xc1], ALL),
+    ("pcmpeqb xmm0,xmm1", &[0x0f, 0x74, 0xc1], ALL),
+    ("pcmpeqw xmm0,xmm1", &[0x0f, 0x75, 0xc1], ALL),
+    ("pcmpeqd xmm0,xmm1", &[0x0f, 0x76, 0xc1], ALL),
+    ("packuswb xmm0,xmm1", &[0x0f, 0x67, 0xc1], ALL),
+    ("psllw xmm0,5", &[0x0f, 0x71, 0xf0, 0x05], ALL),
+    ("pslld xmm0,5", &[0x0f, 0x72, 0xf0, 0x05], ALL),
+    ("psllq xmm0,7", &[0x0f, 0x73, 0xf0, 0x07], ALL),
+    ("psrlw xmm0,3", &[0x0f, 0x71, 0xd0, 0x03], ALL),
+    ("psrld xmm0,5", &[0x0f, 0x72, 0xd0, 0x05], ALL),
+    ("psrlq xmm0,7", &[0x0f, 0x73, 0xd0, 0x07], ALL),
+    ("psraw xmm0,3", &[0x0f, 0x71, 0xe0, 0x03], ALL),
+    ("psrad xmm0,5", &[0x0f, 0x72, 0xe0, 0x05], ALL),
+    // Counts at or past the lane width: clears, or the sign in every bit.
+    ("psllw xmm0,16", &[0x0f, 0x71, 0xf0, 0x10], ALL),
+    ("psrlw xmm0,20", &[0x0f, 0x71, 0xd0, 0x14], ALL),
+    ("psrad xmm0,40", &[0x0f, 0x72, 0xe0, 0x28], ALL),
+    // The count in an `xmm`: one broadcast count for every lane, clamped to
+    // the lane width, negated for the right shifts.
+    ("psllw xmm0,xmm1", &[0x66, 0x0f, 0xf1, 0xc1], ALL),
+    ("psrlw xmm0,xmm1", &[0x66, 0x0f, 0xd1, 0xc1], ALL),
+    ("psraw xmm0,xmm1", &[0x66, 0x0f, 0xe1, 0xc1], ALL),
+    ("pslld xmm0,xmm1", &[0x66, 0x0f, 0xf2, 0xc1], ALL),
+    ("psrld xmm0,xmm1", &[0x66, 0x0f, 0xd2, 0xc1], ALL),
+    ("psrad xmm0,xmm1", &[0x66, 0x0f, 0xe2, 0xc1], ALL),
+    ("psllq xmm0,xmm1", &[0x66, 0x0f, 0xf3, 0xc1], ALL),
+    ("psrlq xmm0,xmm1", &[0x66, 0x0f, 0xd3, 0xc1], ALL),
+    ("psrad xmm3,xmm1", &[0x66, 0x0f, 0xe2, 0xd9], ALL),
     // `pshufd` is a `tbl` over a byte-index vector built from the immediate.
-    ("pshufd xmm0,xmm1,0x1b", &[0x66, 0x0f, 0x70, 0xc1, 0x1b], ALL),
-    ("pshufd xmm2,xmm3,0xb1", &[0x66, 0x0f, 0x70, 0xd3, 0xb1], ALL),
-    ("pshufd xmm4,xmm5,0xe4", &[0x66, 0x0f, 0x70, 0xe5, 0xe4], ALL),
-    ("pshufd xmm4,xmm5,0x00", &[0x66, 0x0f, 0x70, 0xe5, 0x00], ALL),
-    ("pshufd xmm0,[rsi],0x39", &[0x66, 0x0f, 0x70, 0x06, 0x39], ALL),
+    (
+        "pshufd xmm0,xmm1,0x1b",
+        &[0x66, 0x0f, 0x70, 0xc1, 0x1b],
+        ALL,
+    ),
+    (
+        "pshufd xmm2,xmm3,0xb1",
+        &[0x66, 0x0f, 0x70, 0xd3, 0xb1],
+        ALL,
+    ),
+    (
+        "pshufd xmm4,xmm5,0xe4",
+        &[0x66, 0x0f, 0x70, 0xe5, 0xe4],
+        ALL,
+    ),
+    (
+        "pshufd xmm4,xmm5,0x00",
+        &[0x66, 0x0f, 0x70, 0xe5, 0x00],
+        ALL,
+    ),
+    (
+        "pshufd xmm0,[rsi],0x39",
+        &[0x66, 0x0f, 0x70, 0x06, 0x39],
+        ALL,
+    ),
     ("cvtsi2ss xmm0,ecx", &[0xf3, 0x0f, 0x2a, 0xc1], ALL),
     ("cvtsi2ss xmm0,[rsi]", &[0xf3, 0x0f, 0x2a, 0x06], ALL),
     // Truncation has to keep x86's integer-indefinite result out of range.
@@ -312,7 +558,11 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("and BYTE [rsi+1],0x7f", &[0x80, 0x66, 0x01, 0x7f], ALL),
     ("or BYTE [rsi+2],dl", &[0x08, 0x56, 0x02], ALL),
     ("or WORD [rsi+6],cx", &[0x66, 0x09, 0x4e, 0x06], ALL),
-    ("and WORD [rsi+4],0x0f0f", &[0x66, 0x81, 0x66, 0x04, 0x0f, 0x0f], ALL),
+    (
+        "and WORD [rsi+4],0x0f0f",
+        &[0x66, 0x81, 0x66, 0x04, 0x0f, 0x0f],
+        ALL,
+    ),
     (
         "mov WORD [rsi+8],0x1234",
         &[0x66, 0xc7, 0x46, 0x08, 0x34, 0x12],
@@ -325,7 +575,11 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("shr BYTE [rsi+5],4", &[0xc0, 0x6e, 0x05, 0x04], NOT_OF),
     ("sar BYTE [rsi+2],1", &[0xd0, 0x7e, 0x02], ALL),
     ("shl WORD [rsi+4],1", &[0x66, 0xd1, 0x66, 0x04], ALL),
-    ("sar WORD [rsi+6],2", &[0x66, 0xc1, 0x7e, 0x06, 0x02], NOT_OF),
+    (
+        "sar WORD [rsi+6],2",
+        &[0x66, 0xc1, 0x7e, 0x06, 0x02],
+        NOT_OF,
+    ),
     ("shl BYTE [rsi+7],2", &[0xc0, 0x66, 0x07, 0x02], NOT_OF),
     ("shr dl,1", &[0xd0, 0xea], ALL),
     ("sar ax,1", &[0x66, 0xd1, 0xf8], ALL),

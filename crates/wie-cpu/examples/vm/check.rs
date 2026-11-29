@@ -5,7 +5,7 @@
 
 use wie_cpu::{CpuEngine, IcedCpu, Rflags, RwxPerms};
 
-use crate::cases::{ALL, CASES};
+use crate::cases::{ALL, CASES, PF_AF};
 use crate::engine::{EXIT_ADDRESS, Engine};
 use crate::hv::{DATA, GUEST_STACK_TOP, Registers, Vm};
 
@@ -15,7 +15,9 @@ const X86_BASE: u64 = 0x40_0000;
 const X86_LEN: usize = 0x1_0000;
 /// Space for one case.
 const SLOT: u64 = 0x40;
-const BUF_LEN: usize = 0x1000;
+// 8 KiB, not 4: a case with a displacement too large for one addressing mode
+// reaches past a 4 KiB buffer (`rsi` sits 0x100 in).
+const BUF_LEN: usize = 0x2000;
 /// `rsi` points here, inside the buffer, so negative displacements stay in it.
 const RSI: u64 = DATA + 0x100;
 const ROUNDS: u32 = 300;
@@ -117,7 +119,9 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
         code.push(0xc3);
         engine.vm.bytes(at, code.len()).copy_from_slice(&code);
         iced.mem_write(at, &code).map_err(err)?;
-        let floating = name.contains("xmm");
+        // Packed-integer ops name `xmm` too, but their lanes are integers: a
+        // double's bit pattern would leave most of the state untested.
+        let floating = name.contains("xmm") && !name.starts_with('p');
 
         for round in 0..ROUNDS {
             let mut gpr = [0_u64; 16];
@@ -138,12 +142,86 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 // covers the empty count.
                 gpr[1] = random.next() % 9;
             }
+            if name.starts_with("div ") || name.starts_with("idiv ") {
+                // `rdx:rax` is the dividend and `rcx` the divisor, and random
+                // values make almost every round overflow. One round in eight
+                // asks for each fault on purpose; the rest stay in range, which
+                // is the shape compiled code actually uses (a sign-extended
+                // dividend).
+                let signed = name.contains("idiv");
+                // 64-bit forms say so in the operand; the 32-bit ones name a
+                // 32-bit register or `dword`.
+                let wide = name.contains("rcx") || name.contains("qword");
+                if wide {
+                    let divisor = 1 + random.next() % 1000;
+                    gpr[0] = random.next();
+                    gpr[1] = match round % 8 {
+                        0 => 0,
+                        1 => 3,
+                        _ => divisor,
+                    };
+                    gpr[2] = match round % 8 {
+                        // A high half at least as large as the divisor: the
+                        // quotient cannot fit. `div` only — a signed dividend
+                        // of that shape is a genuine 128-bit one, which is the
+                        // case the translator leaves to the fallback.
+                        1 if !signed => 0x1000,
+                        // `INT64_MIN / -1` for `idiv`; `rdx` zero otherwise, or
+                        // the sign extension `cqo` produces.
+                        2 if signed => {
+                            gpr[0] = 0x8000_0000_0000_0000;
+                            gpr[1] = u64::MAX;
+                            u64::MAX
+                        }
+                        _ if signed && gpr[0] & 0x8000_0000_0000_0000 != 0 => u64::MAX,
+                        _ => 0,
+                    };
+                } else {
+                    gpr[0] = random.next() % 1_000_000;
+                    match round % 8 {
+                        0 => gpr[1] = 0,
+                        1 => {
+                            // A high half at least as large as the divisor: the
+                            // quotient cannot fit, signed or not.
+                            gpr[1] = 3;
+                            gpr[2] = 0x1000;
+                        }
+                        2 if signed => {
+                            // `INT32_MIN / -1`: the quotient does not fit.
+                            gpr[0] = 0x8000_0000;
+                            gpr[2] = 0xffff_ffff;
+                            gpr[1] = 0xffff_ffff;
+                        }
+                        _ => {
+                            gpr[1] = 1 + random.next() % 1000;
+                            gpr[2] = if signed && gpr[0] & 0x8000_0000 != 0 {
+                                u64::from(u32::MAX)
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                }
+            }
             let mut xmm = [0_u128; 16];
             for value in &mut xmm {
                 *value = u128::from(random.double()) | u128::from(random.double()) << 64;
             }
             if round % 4 == 0 {
                 xmm[1] = xmm[0];
+            }
+            // A register-count shift takes the low 64 bits of its source as the
+            // count for every lane, and a random word is almost always past the
+            // lane width; a small span straddles it, so the shift itself and
+            // its saturation are both exercised.
+            let shift_by_xmm = matches!(
+                name.split(' ').next(),
+                Some(
+                    "psllw" | "pslld" | "psllq" | "psrlw" | "psrld" | "psrlq" | "psraw" | "psrad"
+                )
+            ) && name.ends_with(",xmm1");
+            if shift_by_xmm {
+                xmm[1] = u128::from(random.next() % 80);
             }
             let mut buffer = vec![0_u8; BUF_LEN];
             for chunk in buffer.as_chunks_mut::<8>().0 {
@@ -161,9 +239,7 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
 
             engine.vm.bytes(DATA, BUF_LEN).copy_from_slice(&buffer);
             engine.vm.write_u64(GUEST_STACK_TOP - 8, EXIT_ADDRESS);
-            let out = engine
-                .run(at, &Registers { gpr, xmm, nzcv })
-                .map_err(|e| format!("{name}: {e}"))?;
+            let out = engine.run(at, &Registers { gpr, xmm, nzcv });
 
             iced.mem_write(DATA, &buffer).map_err(err)?;
             iced.mem_write(GUEST_STACK_TOP - 8, &EXIT_ADDRESS.to_le_bytes())
@@ -178,9 +254,32 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
             regs.rip = at;
             regs.rflags =
                 Rflags::from(u64::from(Rflags::DEFAULT) | cf | zf << 6 | sf << 7 | of << 11);
+            // iced is the authority on the cases that fault (`div`/`idiv`), so
+            // its error is the expectation rather than a failure.
+            let mut iced_error = None;
             while iced.regs().rip != EXIT_ADDRESS {
-                iced.step_once().map_err(|e| format!("{name}: iced: {e}"))?;
+                if let Err(e) = iced.step_once() {
+                    iced_error = Some(e.to_string());
+                    break;
+                }
             }
+            if let Some(want) = &iced_error {
+                let same = match &out {
+                    Err(got) => fault_kind(got) == fault_kind(want),
+                    Ok(_) => false,
+                };
+                if !same {
+                    failures += 1;
+                    let got = match &out {
+                        Ok(_) => "no fault".to_string(),
+                        Err(e) => e.clone(),
+                    };
+                    println!("FAIL {name} (round {round}): iced {want}, vm {got}");
+                    break;
+                }
+                continue;
+            }
+            let out = out.map_err(|e| format!("{name}: {e}"))?;
 
             let want = iced.regs();
             let want_gpr: [u64; 16] = std::array::from_fn(|i| want.gpr(i));
@@ -189,10 +288,24 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 | u64::from(want.flag(Rflags::ZF)) << 30
                 | u64::from(!want.flag(Rflags::CF)) << 29
                 | u64::from(want.flag(Rflags::OF)) << 28;
+            // `PF`/`AF`/`DF` are not in `NZCV`: they live in the shadow-flags
+            // register (bit 0 odd parity, bit 1 `AF`, bit 2 `DF`). Read them out
+            // of iced before `mem_read` takes `iced` mutably again.
+            let want_shadow = u64::from(!want.flag(Rflags::PF))
+                | u64::from(want.flag(Rflags::AF)) << 1
+                | u64::from(want.flag(Rflags::DF)) << 2;
             let mut want_buf = vec![0_u8; BUF_LEN];
             iced.mem_read(DATA, &mut want_buf).map_err(err)?;
             let memory_same = engine.vm.bytes(DATA, BUF_LEN) == want_buf.as_slice();
-            let flags_same = (out.nzcv ^ want_nzcv) & case.defined == 0;
+            // A case has to ask for those two flags; only arithmetic forms do,
+            // since logic leaves `AF` undefined.
+            let got_shadow = if case.defined & PF_AF != 0 {
+                engine.shadow_flags()?
+            } else {
+                want_shadow
+            };
+            let shadow_same = (got_shadow ^ want_shadow) & 0b111 == 0;
+            let flags_same = (out.nzcv ^ want_nzcv) & case.defined == 0 && shadow_same;
 
             if out.gpr != want_gpr || out.xmm != want_xmm || !flags_same || !memory_same {
                 failures += 1;
@@ -212,7 +325,7 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                     }
                 }
                 println!(
-                    "  nzcv vm {:#010x} iced {want_nzcv:#010x}, memory same: {memory_same}",
+                    "  nzcv vm {:#010x} iced {want_nzcv:#010x}, shadow vm {got_shadow:#05x} iced {want_shadow:#05x}, memory same: {memory_same}",
                     out.nzcv
                 );
                 break;
@@ -220,6 +333,20 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
         }
     }
     Ok(failures)
+}
+
+/// Which fault a message names, so the two engines can be compared without
+/// depending on wording: the three cases `div`/`idiv` can fail on, or `other`.
+fn fault_kind(message: &str) -> u8 {
+    if message.contains("divide by zero") {
+        1
+    } else if message.contains("idiv overflow") {
+        2
+    } else if message.contains("div overflow") {
+        3
+    } else {
+        0
+    }
 }
 
 /// The XMM hand-off, end to end: load the vector file into the vCPU, read it

@@ -42,12 +42,19 @@ impl Scenarios<'_> {
         }
     }
 
-    /// The shadow stack is in memory the guest can write, so a self-consistent
-    /// pair is not a trustworthy jump target. This fills the whole shadow stack
-    /// with forged pairs whose guest address matches the real return address and
-    /// whose host address points nowhere: with the guard in `ret`, the address
-    /// is resolved properly; without it, the guest jumps to `0xdead_beef...`.
+    /// The shadow stack is in memory the guest can write — while the address
+    /// guard (`WIE_VM_GUARD=1`) is off. This fills the whole shadow stack with
+    /// forged pairs whose guest address matches the real return address and
+    /// whose host address points nowhere: `ret` must resolve the guest address
+    /// through the table, not jump to the host address in the pair, and the
+    /// `XN` mapping plus the wild-return recovery must catch a host target that
+    /// is not a translation at all.
     fn forged_return_pair(&mut self) -> Result<(), String> {
+        if std::env::var_os("WIE_VM_GUARD").is_some() {
+            // The guard refuses the stores below, which is the stronger claim;
+            // `upper_half_access` covers it.
+            return Ok(());
+        }
         let pad = self.place(&[0x48, 0xc7, 0xc0, 0x34, 0x12, 0x00, 0x00, 0xc3]);
         let (low, high) = self.engine.vm.shadow_stack_range();
         let count = u32::try_from((high - low) / 16).unwrap_or(0);
@@ -73,6 +80,34 @@ impl Scenarios<'_> {
         self.engine.vm.write_u64(GUEST_STACK_TOP - 8, EXIT_ADDRESS);
         let out = self.engine.run(fill, &regs)?;
         self.expect("a forged shadow pair is looked up", out.gpr[RAX], 0x1234);
+        Ok(())
+    }
+
+    /// A `ret` whose shadow pair does not describe it is looked up, not trusted.
+    ///
+    /// The guest can no longer write the shadow stack — the address guard
+    /// refuses an access to the upper half — so the mismatch comes from the
+    /// guest stack instead: `push` a return address and `ret` into it, and the
+    /// pair popped says the caller returns here while the guest stack says the
+    /// padded address. The guest address wins, resolved through the table.
+    fn mismatched_return_pair(&mut self) -> Result<(), String> {
+        let pad = self.place(&[0x48, 0xc7, 0xc0, 0x34, 0x12, 0x00, 0x00, 0xc3]);
+        let mut code = vec![0x48, 0xb8];
+        code.extend_from_slice(&pad.to_le_bytes()); // mov rax, pad
+        code.extend_from_slice(&[
+            0x50, // push rax
+            0xc3, // ret: pops `pad`, the shadow pair says otherwise
+        ]);
+        let entry = self.place(&code);
+        let mut regs = Registers::default();
+        regs.gpr[4] = GUEST_STACK_TOP - 16;
+        self.engine.vm.write_u64(GUEST_STACK_TOP - 8, EXIT_ADDRESS);
+        let out = self.engine.run(entry, &regs)?;
+        self.expect(
+            "a mismatched shadow pair is looked up",
+            out.gpr[RAX],
+            0x1234,
+        );
         Ok(())
     }
 
@@ -139,6 +174,207 @@ impl Scenarios<'_> {
     ///
     /// It also covers the recursion guard: the flush resumes the vCPU, so a
     /// resume that had not recorded the generation first would flush forever.
+    /// `rol qword [rsp-8], 3` in a loop whose flags nobody reads.
+    ///
+    /// The rotate's own flags are dead here — `xor eax,eax` overwrites them
+    /// before the loop's `jnz` asks — and the lowering used to return early in
+    /// that case, dropping the *store* along with the flag work, so the memory
+    /// slot never changed. A single-instruction differential case cannot catch
+    /// it: with a unit exit right after the rotate, the flags are live.
+    fn rotate_memory_dead_flags(&mut self) -> Result<(), String> {
+        const INITIAL: u64 = 0x0123_4567_89ab_cdef;
+        const ITERATIONS: u64 = 5;
+        let code = self.place(&[
+            0x48, 0xc1, 0x44, 0x24, 0xf8, 0x03, // rol qword [rsp-8], 3
+            0x31, 0xc0, // xor eax, eax
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf3, // jnz -13
+            0x48, 0x8b, 0x44, 0x24, 0xf8, // mov rax, [rsp-8]
+            0xc3, // ret
+        ]);
+        let slot = GUEST_STACK_TOP - 16;
+        self.engine.vm.write_u64(slot, INITIAL);
+        let mut regs = Registers::default();
+        regs.gpr[RCX] = ITERATIONS;
+        let out = self.call(code, regs)?;
+        let want = INITIAL.rotate_left(3 * u32::try_from(ITERATIONS).unwrap_or(0));
+        self.expect("rol qword [rsp-8],3 with dead flags", out.gpr[RAX], want);
+        Ok(())
+    }
+
+    /// The guest can name any address, and the translator lives in the upper
+    /// half of the same address space. Every access the guest can make has to
+    /// be refused when it points there, or the guest reads the code cache, the
+    /// lookup table and the shadow stack — and writes the last two.
+    ///
+    /// The address used is the translation of the first guest instruction, which
+    /// exists by construction, so this asks for a real translator address on
+    /// every run rather than a constant that could someday be guest memory.
+    fn upper_half_access(&mut self) -> Result<(), String> {
+        // Two different fences, and the scenario checks whichever is on.
+        //
+        // A *store* into the translator's half is refused by the page tables
+        // when the guest runs at EL0 (`AP[1]` clear on the code cache and the
+        // lookup table), which is the default; the address guard refuses it as
+        // well when `WIE_VM_GUARD` is set. A *load* is only refused by the
+        // guard: the code cache has to be fetchable and the table readable from
+        // EL0, so those pages stay EL0-readable and a read of them still
+        // succeeds — the part of plan §13 item 1 that stays open.
+        let guarded = std::env::var_os("WIE_VM_GUARD").is_some();
+        let paged = wie_cpu::a64::el0_guest();
+        if !guarded && !paged {
+            return Ok(());
+        }
+        let target = self.engine.vm.code_address(0);
+        let mut code = vec![0x48, 0xb8];
+        code.extend_from_slice(&target.to_le_bytes()); // mov rax, <code cache>
+        let load = code.clone();
+        // mov rbx, [rax]
+        code.extend_from_slice(&[0x48, 0x8b, 0x18]);
+        code.extend_from_slice(&[0x48, 0xc7, 0xc1, 0x01, 0x00, 0x00, 0x00]); // mov rcx, 1
+        code.push(0xc3);
+        let at = self.place(&code);
+        if guarded {
+            let mut regs = Registers::default();
+            regs.gpr[RCX] = 0;
+            let out = self.call(at, regs);
+            self.count += 1;
+            match &out {
+                Err(e)
+                    if e.contains("invalid memory access")
+                        && e.contains(&format!("{target:#x}")) =>
+                {
+                    // Nothing of the instruction may have run: the guard is before
+                    // the access, and `mov rcx, 1` is behind it.
+                    let after = self
+                        .engine
+                        .vm
+                        .gpr(u32::try_from(RCX).unwrap_or(0))
+                        .map_err(|e| e.to_string())?;
+                    if after != 0 {
+                        self.failures += 1;
+                        println!("FAIL a refused load ran the instruction after it: rcx = {after}");
+                    }
+                }
+                Err(e) => {
+                    self.failures += 1;
+                    println!("FAIL a load of {target:#x} reported {e}");
+                }
+                Ok(out) => {
+                    self.failures += 1;
+                    println!(
+                        "FAIL a load of {target:#x} read translator memory: rbx = {:#x}",
+                        out.gpr[3]
+                    );
+                }
+            }
+        }
+
+        // The same for a store, which could rewrite the code it is running.
+        let mut store = load.clone();
+        store.extend_from_slice(&[0x48, 0x89, 0x18]); // mov [rax], rbx
+        store.push(0xc3);
+        let at = self.place(&store);
+        let mut regs = Registers::default();
+        regs.gpr[3] = 0xdead_beef;
+        let out = self.call(at, regs);
+        self.count += 1;
+        match &out {
+            // The guard names the access, the page tables name the address.
+            Err(e)
+                if (e.contains("invalid memory access") && e.contains("store"))
+                    || (e.contains("guest fault") && e.contains(&format!("{target:#x}"))) => {}
+            Err(e) => {
+                self.failures += 1;
+                println!("FAIL a store to {target:#x} reported {e}");
+            }
+            Ok(_) => {
+                self.failures += 1;
+                println!("FAIL a store to {target:#x} wrote translator memory");
+            }
+        }
+
+        // An indexed access: the sum is what matters, and a scaled index can
+        // carry a clear top bit into a set one. Only the guard catches this one
+        // — the page tables cannot tell a wrapped sum from a real address, which
+        // is why the SIB-folded form is the guard's own reason to exist.
+        if !guarded {
+            return Ok(());
+        }
+        let mut indexed = load;
+        indexed.extend_from_slice(&[0x48, 0x8b, 0x1c, 0xc8]); // mov rbx, [rax+rcx*8]
+        indexed.push(0xc3);
+        let at = self.place(&indexed);
+        let mut regs = Registers::default();
+        regs.gpr[RCX] = 0;
+        let out = self.call(at, regs);
+        self.count += 1;
+        match &out {
+            Err(e) if e.contains("invalid memory access") => {}
+            Err(e) => {
+                self.failures += 1;
+                println!("FAIL an indexed load of {target:#x} reported {e}");
+            }
+            Ok(out) => {
+                self.failures += 1;
+                println!(
+                    "FAIL an indexed load of {target:#x} read translator memory: rbx = {:#x}",
+                    out.gpr[3]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// `tbz` with a bit number of 32 or more does not test that bit here, and
+    /// this pins the behaviour the guard is written around.
+    ///
+    /// Hand-assembled words, so no translator path can be blamed: `tbz
+    /// x4,#63,+2` takes the branch for every value tried, including two whose
+    /// bit 63 is *set* — the bit number looks truncated to `b40`, so the test
+    /// is bit 31 (clear in both). The architecture says the branch is taken
+    /// only when bit 63 is clear; this vCPU disagrees, which is why the guard
+    /// spends `ubfx` + `cbnz` (2 words) rather than `tbz` (1). If a later macOS
+    /// fixes it, these expectations fail and the guard can lose a word.
+    fn tbz_bit_63_is_not_tested(&mut self) -> Result<(), String> {
+        // w0 tbz x4,#63,+2   w1 mov x0,#2   w2 mov x0,#1   w3 exit #0xf0
+        let words = [
+            0xB6F8_0044u32,
+            0xD280_0040,
+            0xD280_0020,
+            wie_cpu::a64::trap(0xf0),
+        ];
+        for (value, want, name) in [
+            (0x8ffff8_u64, 1_u64, "bit 63 clear"),
+            (0xffff_8000_0000_0000, 1, "bit 63 set"),
+            (0x8000_0000_0000_0000, 1, "bit 63 alone"),
+        ] {
+            let at = 4000 + self.count as usize * 8;
+            self.engine
+                .vm
+                .write_code(self.engine.vm.code_offset(at), &words);
+            let mut regs = Registers::default();
+            regs.gpr[4] = value;
+            self.engine
+                .vm
+                .enter(self.engine.vm.code_address(at), &regs)?;
+            match self.engine.vm.resume()? {
+                crate::hv::Exit::Call(0xf0, _) => {}
+                crate::hv::Exit::Call(code, x16) => {
+                    return Err(format!("tbz {name}: exit {code} x16 {x16:#x}"));
+                }
+                crate::hv::Exit::Fault { syndrome, pc, far } => {
+                    return Err(format!(
+                        "tbz {name}: fault esr {syndrome:#x} elr {pc:#x} far {far:#x}"
+                    ));
+                }
+            }
+            let got = self.engine.vm.gpr(0).map_err(|e| e.to_string())?;
+            self.expect(&format!("tbz with {name}"), got, want);
+        }
+        Ok(())
+    }
+
     fn stage1_invalidation(&mut self) -> Result<(), String> {
         const PAGE: u64 = 0x200_0000;
         let store = self.place(&[
@@ -172,7 +408,11 @@ impl Scenarios<'_> {
         self.engine.vm.set_page_pa(PAGE, Some(PAGE), false);
         self.engine.vm.publish_stage1();
         let out = self.call(store, regs)?;
-        self.expect("store after the page is writable again", out.gpr[RAX], 0x1234_5678);
+        self.expect(
+            "store after the page is writable again",
+            out.gpr[RAX],
+            0x1234_5678,
+        );
         Ok(())
     }
 
@@ -236,8 +476,12 @@ pub(super) fn run(engine: &mut Engine, free: u64) -> Result<u32, String> {
         failures: 0,
         count: 0,
     };
+    scenarios.mismatched_return_pair()?;
     scenarios.forged_return_pair()?;
     scenarios.control_flow()?;
+    scenarios.rotate_memory_dead_flags()?;
+    scenarios.upper_half_access()?;
+    scenarios.tbz_bit_63_is_not_tested()?;
     scenarios.stage1_invalidation()?;
     scenarios.floating_point()?;
     println!(
