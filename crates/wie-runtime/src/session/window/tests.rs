@@ -508,7 +508,9 @@ fn window_at_in_hit_tests_the_named_top_level_subtree() {
 }
 
 /// `focus_window` surfaces the guest's `SetFocus` state — the keyboard
-/// routing target (`focus_window().unwrap_or(event window)`).
+/// routing target (`focus_window().unwrap_or(event window)`). It reads the
+/// presenter-side mirror (channel-only, like every mouse event), so the
+/// seeded projection must be synced before the handle exists.
 #[test]
 fn focus_window_reflects_the_guest_focus_handle() {
     let process = wie_pe::ProcessIdentity {
@@ -527,6 +529,7 @@ fn focus_window_reflects_the_guest_focus_handle() {
             ..Default::default()
         });
         ws.focus_window_handle = wie_winapi::port::Hwnd::from(0x201);
+        winapi_state.sync_window_mirror();
     }
     let __state_arc = Arc::new(Mutex::new(winapi_state));
     let __present_channel = {
@@ -551,6 +554,7 @@ fn focus_window_reflects_the_guest_focus_handle() {
     {
         let mut state = handle.state.lock().expect("lock state");
         state.window_state().focus_window_handle = wie_winapi::port::Hwnd::NULL;
+        state.sync_window_mirror();
     }
     assert_eq!(
         handle.focus_window(),

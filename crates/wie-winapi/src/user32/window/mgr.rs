@@ -206,6 +206,13 @@ pub fn handle_set_focus(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 
     if accepted {
         state.window_state().focus_window_handle = crate::handles::Hwnd::from(window_handle);
+        // The host reads focus from the presenter-side window mirror without
+        // the big lock (the key handler must never wait behind guest work),
+        // and the focus-change bridge below returns BEFORE `finish` — whose
+        // rev-gated sync would otherwise wait for the next successful
+        // dispatch. Rebuild the projection here so the mirror carries the
+        // new focus the moment the handler returns.
+        state.sync_window_mirror();
     }
 
     // Windows sends WM_KILLFOCUS(old, new) then WM_SETFOCUS(new, old) when
