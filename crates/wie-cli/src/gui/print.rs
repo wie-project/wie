@@ -32,6 +32,9 @@
 //! real NSPrintOperation — the guest's pages, the user's destination.
 
 use wie_runtime::RuntimeSession;
+// The bridge/panel types exist only for the native half; the no-feature stub
+// below keeps the policy setters callable without AppKit on the link line.
+#[cfg(all(target_os = "macos", feature = "gui"))]
 use wie_runtime::host::{
     PageSetupDialogPick, PageSetupDialogPolicy, PageSetupDialogRequest, PrintDialogPick,
     PrintDialogPolicy, PrintDialogRequest, PrintJobRequest,
@@ -40,15 +43,15 @@ use wie_runtime::host::{
 // Names the `declare_class!` print-view definition needs at MODULE scope (the
 // macro expands where it is invoked, not inside the bridge function): the
 // class's ivars and method bodies name the AppKit/foundation types directly.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 use objc2::declare_class;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 use objc2::rc::Retained;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 use objc2::{ClassType, DeclaredClass};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 use objc2_app_kit::NSImage;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 /// Enable interactive print dialogs on a GUI session.
@@ -57,14 +60,14 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 /// registered) instead of returning a scripted policy answer. Must run before
 /// the guest executes — call it right after the session is created, before
 /// `run_windowed`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub fn enable_interactive_print_dialogs(session: &mut RuntimeSession) {
     session.set_print_dialog_policy(PrintDialogPolicy::Interactive);
 }
 
 /// Non-macOS builds have no native print panel: keep the default Cancel
 /// policy, so `PrintDlgW` returns FALSE exactly like a user canceling.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "gui")))]
 pub fn enable_interactive_print_dialogs(_session: &mut RuntimeSession) {}
 
 /// One retained `NSPrintInfo` in the id-table.
@@ -87,7 +90,7 @@ pub fn enable_interactive_print_dialogs(_session: &mut RuntimeSession) {}
 ///
 /// objc2's `Retained` refcount is atomic (Arc-like storage), so transferring the
 /// wrapper itself mutates nothing.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 // The EndDoc handoff consumes this entry (table.remove by print_info_id); the
 // field is read there and written by the print-panel bridge.
 pub struct PrintInfoEntry(pub objc2::rc::Retained<objc2_app_kit::NSPrintInfo>);
@@ -98,7 +101,7 @@ pub struct PrintInfoEntry(pub objc2::rc::Retained<objc2_app_kit::NSPrintInfo>);
 // `Arc<Mutex<HashMap<u64, PrintInfoEntry>>>: Send` (only `Send` is), and it
 // would license `&PrintInfoEntry` being dereferenced off the main thread with
 // the compiler silent — which is exactly the thing this invariant forbids.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 #[expect(unsafe_code)]
 unsafe impl Send for PrintInfoEntry {}
 
@@ -108,7 +111,7 @@ unsafe impl Send for PrintInfoEntry {}
 /// the bridge registers the retained `NSPrintInfo` here on accept. P3's EndDoc
 /// handoff looks the entry up (and consumes it) to drive a real
 /// NSPrintOperation; a leak-per-print is acceptable.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub type PrintInfoTable =
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, PrintInfoEntry>>>;
 
@@ -120,7 +123,7 @@ pub type PrintInfoTable =
 /// (dialog semantics, the same seam as the file-dialog bridge), then the
 /// handler writes the pick back into the `PRINTDLG`. Sessions that never
 /// register a bridge keep the default Cancel (headless runs, `trace`).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub fn register_native_print_dialog_bridge(
     handle: &wie_runtime::GuestHandle,
     table: PrintInfoTable,
@@ -132,13 +135,13 @@ pub fn register_native_print_dialog_bridge(
 
 /// Points per millimetre: 1 inch = 72 pt = 25.4 mm (the NSPrintInfo paper
 /// size is in points; the DEVMODE carries tenths of a millimetre).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 const POINTS_PER_MM: f64 = 72.0 / 25.4;
 
 /// Win32 `dmOrientation` values (the DEVMODE field the pick round-trips).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 const DMORIENT_PORTRAIT: u16 = 1;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 const DMORIENT_LANDSCAPE: u16 = 2;
 
 /// Show one native print panel from the bridge callback.
@@ -149,7 +152,7 @@ const DMORIENT_LANDSCAPE: u16 = 2;
 /// dismisses it. On accept the user's NSPrintInfo is registered in the
 /// id-table under the handler-assigned key (the P3 EndDoc handoff consumes
 /// it) and the plain-data pick is returned.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 #[expect(unsafe_code)]
 fn show_native_print_dialog(
     request: &PrintDialogRequest,
@@ -267,14 +270,14 @@ fn show_native_print_dialog(
 /// registered) instead of returning a scripted policy answer. Must run before
 /// the guest executes — call it right after the session is created, before
 /// `run_windowed`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub fn enable_interactive_page_setup_dialogs(session: &mut RuntimeSession) {
     session.set_page_setup_dialog_policy(PageSetupDialogPolicy::Interactive);
 }
 
 /// Non-macOS builds have no native page-layout panel: keep the default Cancel
 /// policy, so `PageSetupDlgW` returns FALSE exactly like a user canceling.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "gui")))]
 pub fn enable_interactive_page_setup_dialogs(_session: &mut RuntimeSession) {}
 
 /// Register the native macOS page-setup bridge on a GUI session.
@@ -288,7 +291,7 @@ pub fn enable_interactive_page_setup_dialogs(_session: &mut RuntimeSession) {}
 /// travel to the later `PrintDlgW` panel through the guest DEVMODE, which the
 /// handler writes. Sessions that never register a bridge keep the default
 /// Cancel (headless runs, `trace`).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub fn register_native_page_setup_dialog_bridge(handle: &wie_runtime::GuestHandle) {
     handle.set_page_setup_dialog_bridge(Box::new(show_native_page_setup_dialog));
 }
@@ -301,7 +304,7 @@ pub fn register_native_page_setup_dialog_bridge(handle: &wie_runtime::GuestHandl
 /// size + orientation only — the margins have no panel control, so the guest
 /// `rtMargin` passes through unchanged (the documented deviation). The
 /// returned plain-data pick is written back into the guest `PAGESETUPDLG`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 #[expect(unsafe_code)]
 fn show_native_page_setup_dialog(request: &PageSetupDialogRequest) -> Option<PageSetupDialogPick> {
     use objc2::ClassType;
@@ -378,7 +381,7 @@ fn show_native_page_setup_dialog(request: &PageSetupDialogRequest) -> Option<Pag
 /// register a bridge keep the BMP oracle (headless runs, `trace`). Shares the
 /// [`PrintInfoTable`] with the print-dialog bridge — the operation consumes
 /// the user's `NSPrintInfo` (printer/PDF destination + settings) from it.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub fn register_native_print_job_bridge(handle: &wie_runtime::GuestHandle, table: PrintInfoTable) {
     handle.set_print_job_bridge(Box::new({
         move |request| run_native_print_job(request, &table)
@@ -396,7 +399,7 @@ pub fn register_native_print_job_bridge(handle: &wie_runtime::GuestHandle, table
 /// printer/PDF destination + settings from `PrintDlgW`), and the operation
 /// runs WITHOUT re-showing the print panel. The id-table entry is consumed
 /// here (a leak-per-print would otherwise keep the settings forever).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 #[expect(unsafe_code)]
 fn run_native_print_job(request: PrintJobRequest, table: &PrintInfoTable) -> bool {
     use objc2::ClassType;
@@ -559,7 +562,7 @@ fn run_native_print_job(request: PrintJobRequest, table: &PrintInfoTable) -> boo
 /// Kept as a plain struct so the class ivars stay `Copy`-free and `Sized`:
 /// the pages are stacked vertically in the (non-flipped) view, one sheet per
 /// band, and `rectForPage:` returns the band for each page.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 #[derive(Clone, Copy, Debug)]
 struct PrintSheet {
     /// The sheet size in points.
@@ -567,7 +570,7 @@ struct PrintSheet {
 }
 
 /// The declared ivars of [`PrintPagesView`].
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 struct PrintPagesViewIvars {
     /// The sheet size in points (== the NSPrintInfo paper size).
     sheet: PrintSheet,
@@ -582,7 +585,7 @@ struct PrintPagesViewIvars {
 // stacked vertically in the view, so each band is exactly the sheet rect),
 // and `drawRect:` (draw page `i`'s image to fill the band). The frame is
 // `N × sheet` tall; AppKit paginates it into one printed page per band.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 declare_class!(
     struct PrintPagesView;
 
@@ -641,7 +644,7 @@ declare_class!(
     }
 );
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 impl PrintPagesView {
     /// Allocate + initialize the print view with the given sheet and images.
     ///

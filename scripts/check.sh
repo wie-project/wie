@@ -660,7 +660,16 @@ run_step() {
     winapi-port)   check_winapi_port ;;
     state-bindings) check_state_bindings ;;
     fmt)           cargo fmt --all --check --manifest-path "$ROOT/Cargo.toml" ;;
-    clippy)        cargo clippy --workspace --all-targets --manifest-path "$ROOT/Cargo.toml" ;;
+    clippy)
+        cargo clippy --workspace --all-targets --manifest-path "$ROOT/Cargo.toml"
+        # wie-cli's `gui` cargo feature (winit/wgpu presenter + the AppKit
+        # panel bridges) is default-OFF so the headless binary stays off the
+        # AppKit/Carbon/Metal link line; the workspace pass above therefore
+        # compiles none of it. Lint the gated code too, or the
+        # `#[expect(unsafe_code)]` / deny-panic annotations in `gui/**` would
+        # silently stop being enforced.
+        cargo clippy -p wie-cli --all-targets --features gui --manifest-path "$ROOT/Cargo.toml"
+        ;;
     micro-exes)    make -C "$ROOT/micro-exes" ;;
     nextest)       cargo nextest run --workspace --manifest-path "$ROOT/Cargo.toml" ;;
     micro-suite)   "$ROOT/scripts/run-micro-suite.sh" ;;

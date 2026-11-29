@@ -30,10 +30,22 @@
 //!
 //! The two portable modules with a macOS-only half — [`file_dialog`] (the rfd
 //! panel bridge) and [`print`] (the NSPrintPanel glue) — keep their own
-//! per-item `#[cfg(target_os = "macos")]` behind a portable no-op stub; that
-//! predates this split and was left alone.
+//! per-item `#[cfg]` behind a portable no-op stub; that predates this split
+//! and was left alone.
+//!
+//! FEATURE GATING, on top of the platform split: the macOS windowed subtree
+//! and the native panel bridges live behind the crate's `gui` cargo feature
+//! (default OFF — see `Cargo.toml`). A headless `wie` build must not link
+//! AppKit/QuartzCore/Metal/Carbon: dyld loads the linked chain eagerly on
+//! every spawn (~40 dylibs, ~2.5 ms of dlopen-attributable work) for guests
+//! that never open a window (docs/perf-backlog.md §1). winit/muda/rfd/objc2-*/wgpu
+//! carry their own eager `#[link]` attributes, so only removing them from the
+//! dependency graph drops the frameworks — a dlopen shim around our own call
+//! sites cannot. `--gui` and the native print/page-setup/file panels need
+//! `cargo build -p wie-cli --features gui`; the headless surface above works
+//! in the default build.
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod app;
 pub mod arg_preflight;
 pub mod capture;
@@ -41,14 +53,14 @@ pub mod file_dialog;
 pub mod find_dialog;
 pub mod font_dialog;
 pub mod headless;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod identity;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod input;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod input_script;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod menu_bar;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod present_wgpu;
 pub mod print;

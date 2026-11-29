@@ -18,7 +18,11 @@
 //! a dialog.
 
 use wie_runtime::RuntimeSession;
-use wie_runtime::host::{FileDialogPick, FileDialogPolicy, FileDialogRequest};
+// The pick/request types exist only for the native half; the no-feature stub
+// below keeps the policy setter callable without rfd/AppKit on the link line.
+use wie_runtime::host::FileDialogPolicy;
+#[cfg(all(target_os = "macos", feature = "gui"))]
+use wie_runtime::host::{FileDialogPick, FileDialogRequest};
 
 /// Enable interactive file dialogs on a GUI session.
 ///
@@ -35,7 +39,7 @@ pub fn enable_interactive_file_dialogs(session: &mut RuntimeSession) {
 /// the guest thread BEFORE any window exists) reads the FOCUSED (or primary)
 /// window's slot to parent its rfd panel; `WieApp` fills each slot when its
 /// window is created.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 type WindowSlot = super::app::ParentWindowSlots;
 
 /// Register the native macOS file-panel bridge (rfd) on a GUI session.
@@ -50,7 +54,7 @@ type WindowSlot = super::app::ParentWindowSlots;
 /// the focused/primary winit window once it exists (`window_slots`). Sessions
 /// that never register a bridge keep the in-app emulated dialog (headless
 /// runs, `trace`).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub fn register_native_file_dialog_bridge(
     handle: &wie_runtime::GuestHandle,
     window_slots: WindowSlot,
@@ -66,7 +70,7 @@ pub fn register_native_file_dialog_bridge(
 /// Runs on the guest thread; rfd dispatches the panel to the main thread and
 /// blocks until the user dismisses it (the same dispatch the MessageBox
 /// bridge uses), so the guest parks with correct dialog semantics.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 fn show_native_file_dialog(
     request: &FileDialogRequest,
     handle: &wie_runtime::GuestHandle,
