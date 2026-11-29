@@ -1131,6 +1131,26 @@ impl CpuEngine for VmCpu {
         self.vm.set_gpr(0, value).map_err(|e| Self::error("rax", e))
     }
 
+    fn write_xmm0(&mut self, value: u64) -> Result<(), CpuError> {
+        // `set_xmm` is the VM's only vector writer: it replaces `v0..v15` from
+        // a slot through a load stub. Read the file back first so `v1..v15`
+        // survive, and write `v0` whole — the JIT and iced backends also set
+        // the full 128 bits from the low half, so a later 128-bit read sees
+        // the same value on every backend.
+        let mut xmm = [0_u128; 16];
+        for (index, slot) in xmm.iter_mut().enumerate() {
+            *slot = self
+                .vm
+                .xmm(u32::try_from(index).unwrap_or(0))
+                .map_err(|e| Self::error("xmm0", e))?;
+        }
+        match xmm.first_mut() {
+            Some(first) => *first = u128::from(value),
+            None => return Err(Self::error("xmm0", "empty vector file")),
+        }
+        self.vm.set_xmm(&xmm).map_err(|e| Self::error("xmm0", e))
+    }
+
     fn read_rcx(&mut self) -> Result<u64, CpuError> {
         self.vm.gpr(1).map_err(|e| Self::error("rcx", e))
     }

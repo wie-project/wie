@@ -158,6 +158,33 @@ pub(crate) fn handle_setvbuf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let _size = engine.read_r9()?;
     finish(engine, 0)
 }
+/// Consume a printf length modifier starting at `i` and return the index of the
+/// conversion character that follows it.
+///
+/// Every Win64 vararg occupies one 8-byte slot and these walkers read the whole
+/// slot for every integer conversion, so a modifier never changes the value read
+/// — `%llx` and `%x` consume the same bytes. It still has to be *consumed*: left
+/// in place, `%llx` formatted nothing and printed "lx" (the `l` took the unknown
+/// conversion path). `h`/`hh`/`l`/`L` are dropped without truncating, matching
+/// the `format` module's walker, and `I32`/`I64` are UCRT's fixed-width
+/// prefixes.
+fn skip_length_modifier(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'h' | b'l' | b'j' | b'z' | b't' | b'L' => i += 1,
+            b'I' if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_digit()
+                && bytes[i + 2].is_ascii_digit() =>
+            {
+                i += 3;
+            }
+            b'I' => i += 1,
+            _ => break,
+        }
+    }
+    i
+}
+
 /// Core printf format walker shared by the `FILE*` vfprintf family.
 ///
 /// Reads `%` conversions from `fmt`, consuming va_list slots from guest memory
@@ -205,11 +232,30 @@ pub(crate) fn walk_vfprintf_format(
                     }
                 }
             }
+            // Length modifier: consumed, not applied — every slot is already
+            // one register wide (see `skip_length_modifier`).
+            i = skip_length_modifier(bytes, i);
+            if i >= bytes.len() {
+                // A format that ends inside a directive has no conversion to
+                // read a slot for; nothing left to format either.
+                break;
+            }
             match bytes[i] {
-                b'd' | b'i' | b'u' | b'X' | b'x' => {
+                b'd' | b'i' => {
                     let v = read_u64(engine, va).unwrap_or(0);
                     va = va.wrapping_add(8);
-                    let s = format!("{}", v as i64);
+                    let s = format!("{}", i64::from_ne_bytes(v.to_ne_bytes()));
+                    pad_or_trim(&mut out, field_width, &s);
+                }
+                b'u' | b'o' | b'x' | b'X' => {
+                    let v = read_u64(engine, va).unwrap_or(0);
+                    va = va.wrapping_add(8);
+                    let s = match bytes[i] {
+                        b'u' => format!("{v}"),
+                        b'o' => format!("{v:o}"),
+                        b'X' => format!("{v:X}"),
+                        _ => format!("{v:x}"),
+                    };
                     pad_or_trim(&mut out, field_width, &s);
                 }
                 b's' => {
@@ -355,6 +401,12 @@ pub(crate) fn handle_stdio_common_vsprintf(
                     }
                 }
             }
+            // Length modifier: consumed, not applied — every slot is already
+            // one register wide (see `skip_length_modifier`).
+            i = skip_length_modifier(bytes, i);
+            if i >= bytes.len() {
+                break;
+            }
             match bytes[i] {
                 b'd' | b'i' | b'u' => {
                     let v = read_u64(engine, va).unwrap_or(0);
@@ -366,10 +418,17 @@ pub(crate) fn handle_stdio_common_vsprintf(
                     };
                     crate::ucrt::pad_or_trim(&mut out, field_width, &s);
                 }
-                b'x' | b'X' => {
+                b'x' | b'X' | b'o' => {
                     let v = read_u64(engine, va).unwrap_or(0);
                     va = va.wrapping_add(8);
-                    let s = format!("{v:x}");
+                    // `%X` is the upper-case conversion; `%o` is base 8. The
+                    // vfprintf walker's conversion set, so a `sprintf` and a
+                    // `printf` of the same format agree.
+                    let s = match bytes[i] {
+                        b'X' => format!("{v:X}"),
+                        b'o' => format!("{v:o}"),
+                        _ => format!("{v:x}"),
+                    };
                     crate::ucrt::pad_or_trim(&mut out, field_width, &s);
                 }
                 b's' => {
