@@ -16,3 +16,76 @@ pub mod mirror;
 pub use cpu_engine::VmCpu;
 pub use hv::{Exit, Registers, Vm, VmShared};
 pub use mirror::Mirror;
+
+/// One [`VmCpu`] engine's boundary counters, the shape the `WIE_VM_STATS`
+/// exit printout renders. [`crate::CpuEngine::vm_stats`] hands these to the
+/// runtime's profile report so a `WIE_RUNTIME_PROFILE` run shows VM work
+/// without the separate switch.
+///
+/// Wall fields (`open_ns`, `run_ns`, …) are per-engine: a merge across the
+/// primary and worker engines sums them, and the engines' walls overlap, so a
+/// merged total is an upper bound on busy wall — the same convention the
+/// runtime's `workers:` line documents for its own sums.
+///
+/// One field is cheaper gated than the rest: `run_ns` is read around every
+/// `hv_vcpu_run` only when `WIE_VM_STATS` is set (the clock read costs a few
+/// percent of a run), so without it `run_ns` is 0 while `runs` is still
+/// exact. Everything else is measured unconditionally.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VmStats {
+    /// Host time creating the VM and bringing the vCPU up.
+    pub open_ns: u64,
+    /// Unit entries from the runtime (one per `run_until_stop` leg).
+    pub entries: u64,
+    /// `hv_vcpu_run` calls.
+    pub runs: u64,
+    /// Host time inside `hv_vcpu_run` (guest execution). 0 unless
+    /// `WIE_VM_STATS` is set — see the type doc.
+    pub run_ns: u64,
+    /// Guest code units translated.
+    pub units: u64,
+    /// Host time translating.
+    pub translate_ns: u64,
+    /// Stage-1 syncs (mirror refreshes).
+    pub syncs: u64,
+    /// Host time syncing.
+    pub sync_ns: u64,
+    /// Fallback instructions stepped by the interpreter.
+    pub steps: u64,
+    /// Demand faults stage 1 served.
+    pub faults: u64,
+    /// Shadow-guard page faults (unmatched `ret` storms).
+    pub guard_faults: u64,
+    /// `ret` faults through a forged shadow pair.
+    pub wild_returns: u64,
+    /// Locked read-modify-writes run on the host for a misaligned operand.
+    pub rmw_emulated: u64,
+    /// Guest instructions retired — an upper bound: a whole entered unit is
+    /// charged at every unit entry.
+    pub instructions: u64,
+    /// Whole-cache drops (peer invalidations or capacity recycles).
+    pub evictions: u64,
+}
+
+impl VmStats {
+    /// Fold another engine's snapshot in. Counters sum; per-engine walls
+    /// overlap, so the merged wall fields are an upper bound (see the type
+    /// doc).
+    pub fn merge(&mut self, other: &Self) {
+        self.open_ns = self.open_ns.saturating_add(other.open_ns);
+        self.entries = self.entries.saturating_add(other.entries);
+        self.runs = self.runs.saturating_add(other.runs);
+        self.run_ns = self.run_ns.saturating_add(other.run_ns);
+        self.units = self.units.saturating_add(other.units);
+        self.translate_ns = self.translate_ns.saturating_add(other.translate_ns);
+        self.syncs = self.syncs.saturating_add(other.syncs);
+        self.sync_ns = self.sync_ns.saturating_add(other.sync_ns);
+        self.steps = self.steps.saturating_add(other.steps);
+        self.faults = self.faults.saturating_add(other.faults);
+        self.guard_faults = self.guard_faults.saturating_add(other.guard_faults);
+        self.wild_returns = self.wild_returns.saturating_add(other.wild_returns);
+        self.rmw_emulated = self.rmw_emulated.saturating_add(other.rmw_emulated);
+        self.instructions = self.instructions.saturating_add(other.instructions);
+        self.evictions = self.evictions.saturating_add(other.evictions);
+    }
+}

@@ -439,6 +439,10 @@ struct WorkerCpuSlot {
     /// Session identity (see [`WORKER_CPU_SLOTS`]).
     key: usize,
     stats: Mutex<wie_cpu::JitStats>,
+    /// VM-backend counters, when the worker's engine is a `VmCpu` (`None`
+    /// counter fields are simply absent — an all-zero `VmStats` means the
+    /// worker has not published VM work).
+    vm: Mutex<wie_cpu::VmStats>,
 }
 
 fn worker_cpu_slots() -> &'static Mutex<Vec<WorkerCpuSlot>> {
@@ -459,6 +463,7 @@ impl WorkerCpuStats {
         slots.push(WorkerCpuSlot {
             key,
             stats: Mutex::new(wie_cpu::JitStats::default()),
+            vm: Mutex::new(wie_cpu::VmStats::default()),
         });
         Self {
             index: slots.len().saturating_sub(1),
@@ -469,12 +474,14 @@ impl WorkerCpuStats {
     /// boundary: a `JitStats` copy plus a few relaxed atomic loads, and one
     /// uncontended mutex in the common case.
     pub(crate) fn publish(&self, engine: &dyn CpuEngine) {
-        let Some(snapshot) = engine.cpu_stats() else {
-            return;
-        };
         let slots = lock(worker_cpu_slots());
         if let Some(slot) = slots.get(self.index) {
-            *lock(&slot.stats) = snapshot;
+            if let Some(snapshot) = engine.cpu_stats() {
+                *lock(&slot.stats) = snapshot;
+            }
+            if let Some(vm) = engine.vm_stats() {
+                *lock(&slot.vm) = vm;
+            }
         }
     }
 }
@@ -679,6 +686,24 @@ impl ProcessResources {
         for slot in slots.iter().filter(|s| s.key == key) {
             let worker = lock(&slot.stats);
             agg.merge_engine(&worker);
+        }
+        Some(agg)
+    }
+
+    /// VM-backend counters for the whole process: the primary engine plus
+    /// every guest worker that published a VM snapshot.
+    ///
+    /// `None` when the backend is not the VM (keeps the caller's "not the VM"
+    /// path intact). Wall fields sum across engines whose execution overlaps,
+    /// so a merged total is an upper bound on busy wall — the same caveat the
+    /// `workers:` line documents for its own sums.
+    pub(crate) fn aggregate_vm_stats(&mut self) -> Option<wie_cpu::VmStats> {
+        let mut agg = self.with_mut(|e, _| e.vm_stats())?;
+        let key = self.cpu_stats_key();
+        let slots = lock(worker_cpu_slots());
+        for slot in slots.iter().filter(|s| s.key == key) {
+            let worker = lock(&slot.vm);
+            agg.merge(&worker);
         }
         Some(agg)
     }
