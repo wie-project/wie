@@ -25,6 +25,15 @@ pub(super) enum Cond {
     Le = 13,
 }
 
+/// The extend field of the extended-register `add`/`sub` forms, for the one
+/// case that needs it: sign-extending a 32-bit result into the 64-bit compare
+/// that tells a quotient from its truncation.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub(super) enum Extend {
+    Sxtw = 6,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Logic {
     And = 0,
@@ -66,6 +75,28 @@ pub(super) fn add_sub(
         | rd
 }
 
+/// `add`/`sub`(`s`) `rd, rn, rm, <extend> #shift`: the extended-register form,
+/// which sign- or zero-extends a 32-bit operand into the 64-bit operation in
+/// the same word the shifted form spends on a shift.
+pub(super) fn add_sub_extended(
+    wide: bool,
+    sub: bool,
+    set_flags: bool,
+    rd: u32,
+    rn: u32,
+    rm: u32,
+    extend: Extend,
+) -> u32 {
+    0x0B20_0000
+        | sf(wide)
+        | (u32::from(sub) << 30)
+        | (u32::from(set_flags) << 29)
+        | (rm << 16)
+        | ((extend as u32) << 13)
+        | (rn << 5)
+        | rd
+}
+
 /// `adc`/`sbc`(`s`) `rd, rn, rm`: the register form with the carry, which the
 /// shifted-register encoding above does not have.
 pub(super) fn adc(wide: bool, sub: bool, set_flags: bool, rd: u32, rn: u32, rm: u32) -> u32 {
@@ -88,9 +119,37 @@ pub(super) fn smull(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9B20_7C00 | (rm << 16) | (ZR << 10) | (rn << 5) | rd
 }
 
+/// `umull xd, wn, wm`: the same, unsigned — the 32-bit `mul` of x86.
+pub(super) fn umull(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9BA0_7C00 | (rm << 16) | (ZR << 10) | (rn << 5) | rd
+}
+
+/// `udiv rd, rn, rm`: unsigned division. A zero divisor gives zero and the
+/// overflow case wraps, so every caller checks both itself — x86 faults where
+/// AArch64 quietly produces a value.
+pub(super) fn udiv(wide: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1AC0_0800 | sf(wide) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `sdiv rd, rn, rm`: signed division, with the same two quiet cases.
+pub(super) fn sdiv(wide: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1AC0_0C00 | sf(wide) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `msub rd, rn, rm, ra`: `ra - rn * rm`, the remainder of a division whose
+/// quotient is already known.
+pub(super) fn msub(wide: bool, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x1B00_8000 | sf(wide) | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
 /// `smulh xd, xn, xm`: the high half of a signed 64-bit product.
 pub(super) fn smulh(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9B40_7C00 | (rm << 16) | (ZR << 10) | (rn << 5) | rd
+}
+
+/// `umulh xd, xn, xm`: the same, unsigned.
+pub(super) fn umulh(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9BC0_7C00 | (rm << 16) | (ZR << 10) | (rn << 5) | rd
 }
 
 /// `add`/`sub`(`s`) `rd, rn, #imm12`. `rn == 31` means SP in this form.
@@ -178,7 +237,9 @@ pub(super) fn mem_post(size: Size, load: bool, rt: u32, rn: u32, disp: i32) -> u
     mem_unscaled(size, load, rt, rn, disp) | (1 << 10)
 }
 
-/// `[rn, rm]`, or `[rn, rm, lsl #log2(size)]` when `scaled`.
+/// `[rn, rm]`, or `[rn, rm, lsl #log2(size)]` when `scaled`. The one folded form
+/// the address guard cannot use: a scaled index can carry a clear top bit into
+/// a set one, so the sum has to be computed before it can be tested.
 pub(super) fn mem_indexed(size: Size, load: bool, rt: u32, rn: u32, rm: u32, scaled: bool) -> u32 {
     load_store(0x3820_6800, size, load, rt, rn) | (rm << 16) | (u32::from(scaled) << 12)
 }
@@ -193,9 +254,34 @@ pub(super) fn mvn(wide: bool, rd: u32, rm: u32) -> u32 {
     0x2A20_0000 | sf(wide) | (rm << 16) | (ZR << 5) | rd
 }
 
+/// `rev rd, rn`: reverse the bytes of the register, which is the whole of
+/// `bswap`. The W form zero-extends into the full register, so a 32-bit guest
+/// `bswap` needs nothing else.
+pub(super) fn rev(wide: bool, rd: u32, rn: u32) -> u32 {
+    // The two forms differ in the sign of the top bit *and* in `opc` bit 10.
+    let base = if wide { 0xDAC0_0C00 } else { 0x5AC0_0800 };
+    base | (rn << 5) | rd
+}
+
 /// `eor rd, rn, rn, lsl #shift`, the mirror of [`eor_shifted_right`].
 pub(super) fn eor_shifted_left(rd: u32, rn: u32, shift: u32) -> u32 {
     0xCA00_0000 | (rn << 16) | (shift << 10) | (rn << 5) | rd
+}
+
+/// `lslv rd, rn, rm`: shift left by a register, which masks the count the way
+/// x86 does (5 bits for the W form, 6 for the X form).
+pub(super) fn lslv(wide: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1AC0_2000 | sf(wide) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `lsrv rd, rn, rm`: logical shift right by a register.
+pub(super) fn lsrv(wide: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1AC0_2400 | sf(wide) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `asrv rd, rn, rm`: arithmetic shift right by a register.
+pub(super) fn asrv(wide: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1AC0_2800 | sf(wide) | (rm << 16) | (rn << 5) | rd
 }
 
 /// `ror rd, rn, #amount`, which is `extr rd, rn, rn, #amount`.
@@ -314,6 +400,88 @@ pub(super) fn vector_eor(rd: u32, rn: u32, rm: u32) -> u32 {
     0x6E20_1C00 | (rm << 16) | (rn << 5) | rd
 }
 
+/// `and`/`orr`/`bic` on the whole 128-bit vector: `pand`, `por`, and the
+/// `~dst & src` shape `pandn` needs (with the operands swapped).
+pub(super) fn vector_and(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E20_1C00 | (rm << 16) | (rn << 5) | rd
+}
+
+pub(super) fn vector_orr(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4EA0_1C00 | (rm << 16) | (rn << 5) | rd
+}
+
+pub(super) fn vector_bic(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E60_1C00 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `sub vd.T, vn.T, vm.T` — the lane width is the guest suffix (`psubb` etc.).
+pub(super) fn vector_sub(quad: bool, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    let q = u32::from(quad) << 30;
+    0x6E20_8400 | q | (size << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `zip1`/`zip2`: the low (or high) half of each operand, interleaved. That is
+/// what `punpckl*`/`punpckh*` do — the halves are the 8-byte lanes, so the
+/// element size is the guest suffix, not 64 bits.
+pub(super) fn vector_zip(high: bool, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E00_3800 | (u32::from(high) << 14) | (size << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `cmeq vd.T, vn.T, vm.T`: all-ones in every equal lane, which is `pcmpeq*`.
+pub(super) fn vector_cmeq(size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E20_8C00 | (size << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `sqxtun`/`sqxtun2`: signed lanes saturated into unsigned ones, the low or
+/// the high half of the destination — `packuswb`, two words.
+pub(super) fn sqxtun(high: bool, rd: u32, rn: u32) -> u32 {
+    (if high { 0x6E21_2800 } else { 0x2E21_2800 }) | (rn << 5) | rd
+}
+
+/// `shl`/`ushr`/`sshr` by an immediate, for `psll*`/`psrl*`/`psra*`.
+///
+/// The immediate field is `esize + shift` shifting left and `2 * esize - shift`
+/// shifting right, so `shift` must be in `1..=esize` for a right shift and
+/// `0..esize` for a left one.
+pub(super) fn vector_shift(left: bool, arith: bool, size: u32, rd: u32, rn: u32, shift: u32) -> u32 {
+    // The immediate counts *bits*, and `size` is log2 bytes.
+    let esize = 8 << size;
+    let base = match (left, arith) {
+        (true, _) => 0x4F00_5400,
+        (false, true) => 0x4F00_0400,
+        (false, false) => 0x6F00_0400,
+    };
+    let imm = if left { esize + shift } else { 2 * esize - shift };
+    base | (imm << 16) | (rn << 5) | rd
+}
+
+/// `dup vd.T, rn`: the general register's low bits broadcast into every lane
+/// of the width `size` (log2 bytes), which is how a scalar shift count becomes
+/// a per-lane one.
+pub(super) fn dup_general(rd: u32, rn: u32, size: u32) -> u32 {
+    0x4E00_0C00 | ((1 << size) << 16) | (rn << 5) | rd
+}
+
+/// `ushl`/`sshl vd.T, vn.T, vm.T`: each lane shifted by the signed low byte of
+/// the matching `vm` lane, saturating at the lane width exactly like an x86
+/// count at or past it.
+pub(super) fn vector_shift_var(arith: bool, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    let base = if arith { 0x4E20_4400 } else { 0x6E20_4400 };
+    base | (size << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `movi vd.16b, #imm8`: a byte splashed through the whole vector, which is
+/// how a shift-count ceiling is built without touching the flags. Only the
+/// plain form exists for bytes, so `abc` (the top three bits) must be below 6.
+pub(super) fn vector_movi(rd: u32, imm8: u32) -> u32 {
+    0x4F00_E400 | ((imm8 >> 5) << 16) | ((imm8 & 0x1f) << 5) | rd
+}
+
+/// `umin vd.T, vn.T, vm.T`: the unsigned per-lane minimum, also flag-free.
+pub(super) fn vector_umin(size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E20_6C00 | (size << 22) | (rm << 16) | (rn << 5) | rd
+}
+
 pub(super) fn vector_mov(rd: u32, rn: u32) -> u32 {
     0x4EA0_1C00 | (rn << 16) | (rn << 5) | rd
 }
@@ -374,6 +542,12 @@ pub(super) fn scvtf_from_gpr32(rd: u32, rn: u32) -> u32 {
     0x1E22_0000 | (rn << 5) | rd
 }
 
+/// `scvtf dd, wn|xn`: an integer to a double, in the low lane.
+pub(super) fn scvtf_to_double(wide: bool, rd: u32, rn: u32) -> u32 {
+    let opcode = if wide { 0x9E62_0000 } else { 0x1E62_0000 };
+    opcode | (rn << 5) | rd
+}
+
 /// `fcvtzs wd|xd, sn`
 pub(super) fn fcvtzs_single(wide: bool, rd: u32, rn: u32) -> u32 {
     0x1E38_0000 | sf(wide) | (rn << 5) | rd
@@ -405,6 +579,19 @@ pub(super) fn scalar_mem(size: u32, load: bool, rt: u32, rn: u32, index: u32) ->
     base | (u32::from(load) << 22) | (index << 10) | (rn << 5) | rt
 }
 
+/// `ldr`/`str` of a 4-, 8- or 16-byte SIMD register at `[rn, rm]`, or
+/// `[rn, rm, lsl #scale]` where `scale` is the access's own log2 size — the
+/// register-offset form, which takes no displacement and so pairs one `add` with
+/// the access instead of building the whole address.
+pub(super) fn vector_indexed(bytes: u32, load: bool, rt: u32, rn: u32, rm: u32, scaled: bool) -> u32 {
+    let base = match bytes {
+        16 => 0x3C20_6800,
+        8 => 0xFC20_6800,
+        _ => 0xBC20_6800,
+    };
+    base | (u32::from(load) << 22) | (rm << 16) | (u32::from(scaled) << 12) | (rn << 5) | rt
+}
+
 /// Turn `fcmp` flags into `comisd` flags in this translator's convention
 /// (`FEAT_FlagM2`).
 pub(super) const AXFLAG: u32 = 0xD500_405F;
@@ -413,6 +600,8 @@ pub(super) const AXFLAG: u32 = 0xD500_405F;
 pub(super) const B: u32 = 0x1400_0000;
 pub(super) const BL: u32 = 0x9400_0000;
 pub(super) const RET: u32 = 0xD65F_03C0;
+/// `nop`, for padding: the literal pool has to start on an even word.
+pub(super) const NOP: u32 = 0xD503_201F;
 /// Invert the carry flag (`FEAT_FlagM`).
 pub(super) const CFINV: u32 = 0xD500_401F;
 
@@ -428,18 +617,23 @@ pub(super) fn cbz(rt: u32) -> u32 {
     0xB400_0000 | rt
 }
 
-/// `tbz rt, #bit, label`: a test and branch that leaves the flags alone, which
-/// is what a guard on a path that must not touch `NZCV` needs.
-pub(super) fn tbz(rt: u32, bit: u32) -> u32 {
-    branch_bit(0x3600_0000, rt, bit)
-}
-
-fn branch_bit(base: u32, rt: u32, bit: u32) -> u32 {
-    base | ((bit & 32) << 26) | ((bit & 31) << 19) | rt
-}
-
 pub(super) fn hvc(code: u32) -> u32 {
     0xD400_0002 | (code << 5)
+}
+
+/// `svc #imm16`: the exit a guest at EL0 uses. `hvc` is undefined at EL0 in this
+/// VM (Hypervisor.framework leaves `HCR_EL2.HCD` set for EL0), so the trap is an
+/// `svc`, which the host's synchronous vector entry relays — see
+/// [`crate::a64::el0_guest`].
+pub(super) fn svc(code: u32) -> u32 {
+    0xD400_0001 | (code << 5)
+}
+
+/// `ldr rt, #label`: load 64 bits from the literal pool at the end of the unit,
+/// patched by [`patch`]. One instruction where `mov_imm` needs three, and the
+/// constant it frees up is one the call path pays for on every `call`.
+pub(super) fn ldr_literal(rt: u32) -> u32 {
+    0x5800_0000 | rt
 }
 
 /// Fill in a branch offset, in instructions. `None` if it is out of range.
@@ -450,6 +644,7 @@ pub(super) fn patch(word: u32, offset: i64) -> Option<u32> {
     } else if word & 0x7E00_0000 == 0x3600_0000 {
         (14, 5)
     } else {
+        // `b.cond`, `cbnz`/`cbz` and `ldr` (literal) all hold 19 bits at 5.
         (19, 5)
     };
     let limit = 1_i64 << (bits - 1);
