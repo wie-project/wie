@@ -54,7 +54,7 @@ mod int;
 mod sse;
 mod translate;
 
-pub use translate::{PRES, PTMP, TranslateError, Unit, translate};
+pub use translate::{Fetch, PRES, PTMP, TranslateError, Unit, translate, translate_from};
 
 /// Translated code runs at **EL0**, so an address in the translator's own half
 /// is refused by the stage-1 `AP[1]` bit rather than by a test in front of every

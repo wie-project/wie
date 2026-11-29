@@ -123,17 +123,16 @@ pub(super) fn unsupported(instr: &Instruction) -> TranslateError {
     )
 }
 
-/// The bytes at guest address `ip`, if `code` (starting at `base`) holds them.
-fn bytes_at(code: &[u8], base: u64, ip: u64) -> Option<&[u8]> {
-    let offset = usize::try_from(ip.checked_sub(base)?).ok()?;
-    code.get(offset..).filter(|b| !b.is_empty())
-}
+/// Where the translator reads guest code: copy the bytes at an address into
+/// the buffer and return how many there are, zero when there is no code there.
+/// Asked once per instruction, so a unit costs what it decodes and not what
+/// surrounds it.
+pub type Fetch<'a> = dyn Fn(u64, &mut [u8; 15]) -> usize + 'a;
 
 /// Decode what is reachable from `entry` by direct control flow and is not
 /// translated yet.
 fn discover(
-    code: &[u8],
-    base: u64,
+    fetch: &Fetch<'_>,
     entry: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<BTreeMap<u64, Instruction>, TranslateError> {
@@ -147,7 +146,9 @@ fn discover(
         if found.contains_key(&ip) || (ip != entry && known(ip).is_some()) {
             continue;
         }
-        let Some(bytes) = bytes_at(code, base, ip) else {
+        let mut buffer = [0; 15];
+        let got = fetch(ip, &mut buffer);
+        let Some(bytes) = buffer.get(..got).filter(|b| !b.is_empty()) else {
             // A branch out of the image is looked up when it is taken.
             if ip == entry {
                 return Err(TranslateError::OutOfRange(ip));
@@ -554,7 +555,35 @@ pub fn translate(
     table: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
-    let instructions = discover(code, base, entry, known)?;
+    translate_from(
+        &|ip, out| {
+            let from = ip
+                .checked_sub(base)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| code.get(offset..))
+                .unwrap_or_default();
+            let got = from.len().min(out.len());
+            if let (Some(to), Some(from)) = (out.get_mut(..got), from.get(..got)) {
+                to.copy_from_slice(from);
+            }
+            got
+        },
+        entry,
+        at,
+        table,
+        known,
+    )
+}
+
+/// [`translate`] over code read on demand.
+pub fn translate_from(
+    fetch: &Fetch<'_>,
+    entry: u64,
+    at: usize,
+    table: u64,
+    known: &dyn Fn(u64) -> Option<usize>,
+) -> Result<Unit, TranslateError> {
+    let instructions = discover(fetch, entry, known)?;
     let live = live_flags(&instructions);
     let shadow = live_shadow_flags(&instructions);
     let (unit, refused) = emit_unit(&instructions, &live, &shadow, entry, at, table, known)?;
@@ -819,7 +848,13 @@ mod tests {
         // the load can fault and the host reads `FLAGS` there, so the record has
         // to describe the first `add` when it does.
         let code = [0x01, 0xc8, 0x48, 0x8b, 0x03, 0x01, 0xd3, 0xc3];
-        let instructions = discover(&code, 0, 0, &|_| None).expect("decodes");
+        let fetch = |ip: u64, out: &mut [u8; 15]| {
+            let from = &code[usize::try_from(ip).expect("fits").min(code.len())..];
+            let got = from.len().min(15);
+            out[..got].copy_from_slice(&from[..got]);
+            got
+        };
+        let instructions = discover(&fetch, 0, &|_| None).expect("decodes");
         assert!(live_shadow_flags(&instructions).contains(&0));
     }
 
