@@ -46,6 +46,9 @@ CASES = {
     "cmp_cmov": ("", "cmpq %r8, %rax\n cmovbq %r8, %rax", 2),
     "cmp_set": ("", "cmpq %r8, %rax\n sete %r9b", 2),
     "div_r32": ("movl $7, %r8d", "xorl %edx, %edx\n divl %r8d", 2),
+    # The 64-bit form, `xor edx, edx` shape: the one compiled code emits and the
+    # one that used to fall back at 2.5 µs per instruction.
+    "div_r64": ("movq $7, %r8", "xorq %rdx, %rdx\n divq %r8", 2),
     "load8": ("", "movzbl {i}(%r10), %eax", 1),
     "load32": ("", "movl {i}*4(%r10), %eax", 1),
     "load64": ("", "movq {i}*8(%r10), %rax", 1),
