@@ -46,13 +46,19 @@ pub(super) struct Address {
 }
 
 pub(super) fn address(instr: &Instruction) -> Result<Address, TranslateError> {
+    operand(instr, false)
+}
+
+/// [`address`], also taking 32-bit base and index registers when `narrow`: the
+/// caller then has to truncate the sum.
+fn operand(instr: &Instruction, narrow: bool) -> Result<Address, TranslateError> {
     // The interpreter folds FS and GS onto the same base, because Windows x64
     // keeps the TEB at GS and nothing in these guests uses FS for anything
     // else.
     let segment = matches!(instr.segment_prefix(), Register::FS | Register::GS);
     let wide = |reg: Register| -> Result<u32, TranslateError> {
         match gpr(instr, reg)? {
-            (n, true) => Ok(n),
+            (n, wide) if wide || narrow => Ok(n),
             _ => Err(unsupported(instr)),
         }
     };
@@ -1541,7 +1547,16 @@ impl Emitter {
     /// `lea`: the address itself, zero-extended for a 32-bit destination.
     pub(super) fn load_address(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
         let (rd, wide) = gpr(instr, instr.op0_register())?;
-        let a = address(instr)?;
+        // `lea` alone takes the `67h` forms: it only needs the low half of the
+        // sum, where a memory access would need it before the access. Only into
+        // a 32-bit register, which is what compilers emit: iced does not wrap a
+        // 32-bit address, so it cannot check the 64-bit destination.
+        let short = !wide && (instr.memory_base().is_gpr32() || instr.memory_index().is_gpr32());
+        let mut a = operand(instr, short)?;
+        if short {
+            // iced reports the 32-bit displacement zero-extended.
+            a.disp = i64::from(a.disp as i32);
+        }
         self.lea(&a, rd);
         if !wide {
             self.op(asm::mov(false, rd, rd));

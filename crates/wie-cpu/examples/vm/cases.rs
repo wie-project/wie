@@ -165,6 +165,9 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("movsx eax,cl", &[0x0f, 0xbe, 0xc1], ALL),
     ("movsx edx,r8w", &[0x41, 0x0f, 0xbf, 0xd0], ALL),
     ("movsx rax,byte [rsi]", &[0x48, 0x0f, 0xbe, 0x06], ALL),
+    // A 32-bit address size (`67h`): the sum wraps at 32 bits.
+    ("lea edi,[ebx-8]", &[0x67, 0x8d, 0x7b, 0xf8], ALL),
+    ("lea eax,[ecx+edx]", &[0x67, 0x8d, 0x04, 0x11], ALL),
     ("cdqe", &[0x48, 0x98], ALL),
     ("cwde", &[0x98], ALL),
     // The two that open a signed divide by writing the high half of the
