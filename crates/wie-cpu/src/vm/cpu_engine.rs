@@ -99,6 +99,17 @@ pub struct VmCpu {
     syncs: u64,
     steps: u64,
     faults: u64,
+    /// Faults into a shadow-stack guard page: the unmatched-`ret` storm, which
+    /// the `faults` counter never saw (it only counts demand faults).
+    guard_faults: u64,
+    /// Faults from a `ret` through a forged shadow pair, recovered by
+    /// [`VmCpu::wild_return`].
+    wild_returns: u64,
+    /// Guest instructions this engine retired, estimated: the entered unit's
+    /// whole instruction count at every unit entry, plus one per fallback
+    /// step. A unit that exits early (on a call or a fault inside it) is
+    /// overcounted, so this is an upper bound — what the printout says.
+    instructions: u64,
     /// [`Vm::code_generation`] as of this engine's last look: a differing value
     /// means a peer thread dropped translations this engine still holds.
     code_seen: u64,
@@ -330,6 +341,9 @@ impl VmCpu {
             syncs: 0,
             steps: 0,
             faults: 0,
+            guard_faults: 0,
+            wild_returns: 0,
+            instructions: 0,
             code_seen,
         })
     }
@@ -792,6 +806,7 @@ impl VmCpu {
             self.note_unsupported(guest);
         }
         self.steps += 1;
+        self.instructions += 1;
         let before = self.snapshot_thread_context();
         if regs_dump() {
             // The same `R` line the entry dump writes, for a unit the guest did
@@ -1107,6 +1122,7 @@ impl CpuEngine for VmCpu {
                 let Some(host) = self.lookup(rip)? else {
                     return Ok(Self::unreadable(rip));
                 };
+                self.instructions += retired as u64;
                 self.vm
                     .enter_host(host, nzcv)
                     .map_err(|e| Self::error("enter", e))?;
@@ -1212,6 +1228,7 @@ impl CpuEngine for VmCpu {
                     return Err(CpuError::Message(format!("vm: unknown exit {code}")));
                 }
                 Exit::Fault { far, .. } if Vm::is_shadow_guard(far) => {
+                    self.guard_faults += 1;
                     if trace() {
                         let pc = self.vm.last_exit_pc();
                         let at = pc.wrapping_sub(self.vm.code_address(0)) / 4;
@@ -1237,6 +1254,7 @@ impl CpuEngine for VmCpu {
                 // `XN`, and `x17` still holds the guest return address the pair
                 // carried. Resolve it the way `ret`'s mismatch path does.
                 Exit::Fault { syndrome, far, .. } if self.wild_return(syndrome, far) => {
+                    self.wild_returns += 1;
                     let guest = self.vm.gpr(17).unwrap_or(0);
                     self.vm
                         .reset_shadow_stack()
@@ -1463,7 +1481,7 @@ impl Drop for VmCpu {
         let ms = |ns: u64| ns as f64 / 1e6;
         let cost = &self.vm.cost;
         eprintln!(
-            "[vm] open {:.2} ms; {} entries; {} runs {:.2} ms; {} units {:.2} ms; {} syncs {:.2} ms; {} steps; {} faults",
+            "[vm] open {:.2} ms; {} entries; {} runs {:.2} ms; {} units {:.2} ms; {} syncs {:.2} ms; {} steps; {} faults ({} shadow-guard, {} wild-ret)",
             ms(cost.open_ns),
             self.entries,
             cost.runs,
@@ -1473,7 +1491,17 @@ impl Drop for VmCpu {
             self.syncs,
             ms(self.sync_ns),
             self.steps,
-            self.faults
+            self.faults,
+            self.guard_faults,
+            self.wild_returns
+        );
+        // Upper bound: a whole entered unit per unit entry. Runs is the vCPU's
+        // own run count, so the quotient is the per-run instruction estimate
+        // the profiles were missing.
+        eprintln!(
+            "[vm] ~{} guest instructions (~{:.1}/run, entered-unit estimate)",
+            self.instructions,
+            self.instructions as f64 / cost.runs.max(1) as f64
         );
         if self.evictions > 0 {
             eprintln!(
