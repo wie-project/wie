@@ -116,12 +116,15 @@ each:
 
 **Still open**
 
-4. **Read focus from the mirror** in the key handler
-   (`gui/app/input_events.rs:116`), as `window_at_in` does, so a key can never be
-   blocked by guest work.
-5. **Reuse the per-frame and per-callback allocations**: the two pre-sized
-   spares in the surface hand-back landed (`f8a34db`); still open is intern
-   before cloning (`pump.rs:229`). The per-frame `TextureView`/`CommandEncoder`
+4. ~~**Read focus from the mirror** in the key handler~~ — **LANDED
+   (`7aaed1e`)**: `GuestHandle::focus_window` now reads the mirror the way
+   `window_at_in` does, so the key handler (`input_events.rs:116`), the wheel
+   handler and the four raw-input lane callers never take the state lock for
+   focus; the one `SetFocus` mutation site that never refreshed the mirror now
+   rebuilds it in-handler (`user32/window/mgr.rs`).
+5. ~~**Reuse the per-frame and per-callback allocations**~~ — landed in parts:
+   the two pre-sized spares in the surface hand-back (`f8a34db`) and intern
+   before cloning (`39d6f42`). The per-frame `TextureView`/`CommandEncoder`
    pair (`present_wgpu.rs`, the acquire branch of `present_inner`) is NOT
    reusable — both allocations are mandated by wgpu 30's API, not ours:
    `CommandEncoder::finish(self)` consumes the encoder (wgpu-30
