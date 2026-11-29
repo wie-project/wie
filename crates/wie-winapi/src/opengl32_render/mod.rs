@@ -20,6 +20,8 @@ pub(super) mod glsl_exec;
 pub(super) mod light;
 pub(super) mod lists;
 mod matrix;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod raster;
 mod sample;
 

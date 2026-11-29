@@ -5,10 +5,16 @@
 // shared per-fragment stage in `fragment.rs` (depth test → shader or FFP
 // color → blend → store). Varying interpolation is perspective-correct via
 // the clip w, exactly like the color/uv path.
+//
+// The triangle fill walks the clamped bounding box either scalar or (on
+// aarch64) in 4-pixel NEON chunks — [`spans_neon`] vs [`spans_scalar`] —
+// which are bit-exact equivalents of each other: the NEON path computes the
+// same per-lane operation sequence as the scalar loop (see the `neon`
+// module's contract) and shares the fragment tail with `write_fragment`.
 
 use super::*;
-use crate::d3d9_render::ScreenVertex;
-use fragment::{edge_inside, write_fragment};
+use crate::d3d9_render::{ScreenVertex, is_top_or_left_edge};
+use fragment::{edge_inside, shade_and_store, write_fragment};
 
 /// Maximum floats per vertex carried for varying interpolation.
 pub(crate) const MAX_VARYING_FLOATS: usize = super::glsl::MAX_VARYING_FLOATS;
@@ -30,6 +36,37 @@ pub(crate) struct GlScreenVertex {
     pub v: f32,
     /// Shader varying slots (all zeros when no shader is active).
     pub varyings: [f32; MAX_VARYING_FLOATS],
+}
+
+/// Per-triangle invariants for the span walkers: the normalized vertices,
+/// the per-edge deltas and top-left bits, the unpacked colors, and the
+/// perspective helpers — everything the per-pixel math reads that does not
+/// change across the bounding box.
+pub(super) struct SpanParams {
+    pub a: GlScreenVertex,
+    pub b: GlScreenVertex,
+    pub c: GlScreenVertex,
+    /// Edge deltas: `e_ab = dx_ab·(cy − a.y) − dy_ab·(cx − a.x)` etc.
+    pub dx_ab: f32,
+    pub dy_ab: f32,
+    pub dx_bc: f32,
+    pub dy_bc: f32,
+    pub dx_ca: f32,
+    pub dy_ca: f32,
+    /// Top-left rule bits per edge (owned on `e == 0` boundaries).
+    pub tl_ab: bool,
+    pub tl_bc: bool,
+    pub tl_ca: bool,
+    /// Unpacked vertex colors `[r, g, b, a]` (0..1).
+    pub col_a: [f32; 4],
+    pub col_b: [f32; 4],
+    pub col_c: [f32; 4],
+    /// `1/w` per vertex (1.0 for non-positive w — the scalar rule).
+    pub ia: f32,
+    pub ib: f32,
+    pub ic: f32,
+    /// Mag-vs-min filter decision for the bound texture (per triangle).
+    pub linear: bool,
 }
 
 pub(super) fn rasterize_point(ctx: &mut GlCtx, s: GlScreenVertex) {
@@ -99,7 +136,8 @@ pub(super) fn rasterize_line(ctx: &mut GlCtx, a: GlScreenVertex, b: GlScreenVert
 
 /// Scanline triangle fill: edge functions with the top-left rule, barycentric
 /// interpolation of color/uv/depth + varying slots (perspective-correct via
-/// the clip w).
+/// the clip w). The span walk runs 4-pixel NEON chunks on aarch64 and the
+/// scalar walker everywhere else (bit-exact equivalents).
 pub(super) fn rasterize_triangle(
     ctx: &mut GlCtx,
     a: GlScreenVertex,
@@ -125,18 +163,29 @@ pub(super) fn rasterize_triangle(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let [ar, ag, ab, aa] = unpack_color(a.color);
-    let [br, bg, bb, ba] = unpack_color(b.color);
-    let [cr, cg, cb, ca] = unpack_color(c.color);
-    // Mag vs min filter from the uv texel footprint (approximated per
-    // triangle — exact for the w≈1 orthographic draws the fixed-function
-    // path produces).
+    let sp = span_params(ctx, a, b, c);
+    #[cfg(target_arch = "aarch64")]
+    {
+        spans_neon(ctx, &sp, x0, x1, y0, y1);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        spans_scalar(ctx, &sp, x0, x1, y0, y1);
+    }
+}
+
+/// Freeze the per-triangle invariants the span walkers read. The linear
+/// filter decision is the old per-triangle `texel_footprint` check.
+#[must_use]
+fn span_params(ctx: &GlCtx, a: GlScreenVertex, b: GlScreenVertex, c: GlScreenVertex) -> SpanParams {
     let linear = if ctx.texture_2d {
         ctx.textures
             .iter()
             .find(|t| t.id == ctx.bound_texture && !t.pixels.is_empty())
             .is_some_and(|t| {
-                let footprint = texel_footprint(t, to_d3d(a), to_d3d(b), to_d3d(c), area);
+                let footprint = texel_footprint(t, to_d3d(a), to_d3d(b), to_d3d(c), {
+                    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+                });
                 if footprint > 1.0 {
                     t.min_filter == GL_LINEAR
                 } else {
@@ -146,60 +195,225 @@ pub(super) fn rasterize_triangle(
     } else {
         false
     };
+    SpanParams {
+        dx_ab: b.x - a.x,
+        dy_ab: b.y - a.y,
+        dx_bc: c.x - b.x,
+        dy_bc: c.y - b.y,
+        dx_ca: a.x - c.x,
+        dy_ca: a.y - c.y,
+        tl_ab: is_top_or_left_edge(b.x - a.x, b.y - a.y),
+        tl_bc: is_top_or_left_edge(c.x - b.x, c.y - b.y),
+        tl_ca: is_top_or_left_edge(a.x - c.x, a.y - c.y),
+        col_a: unpack_color(a.color),
+        col_b: unpack_color(b.color),
+        col_c: unpack_color(c.color),
+        // Perspective-correct interpolation (affine when w is constant,
+        // e.g. an orthographic projection).
+        ia: if a.w > 0.0 { 1.0 / a.w } else { 1.0 },
+        ib: if b.w > 0.0 { 1.0 / b.w } else { 1.0 },
+        ic: if c.w > 0.0 { 1.0 / c.w } else { 1.0 },
+        linear,
+        a,
+        b,
+        c,
+    }
+}
+
+/// The scalar span walk — the reference implementation of the triangle
+/// fill, bit-exact with the NEON walk. Also compiled on aarch64 as the
+/// pixel-equivalence oracle (`raster_neon_matches_scalar_*`).
+#[cfg_attr(all(target_arch = "aarch64", not(test)), expect(dead_code))]
+fn spans_scalar(ctx: &mut GlCtx, sp: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i32) {
     for py in y0..y1 {
         for px in x0..x1 {
-            let cx = px as f32 + 0.5;
-            let cy = py as f32 + 0.5;
-            let e_ab = (b.x - a.x) * (cy - a.y) - (b.y - a.y) * (cx - a.x);
-            let e_bc = (c.x - b.x) * (cy - b.y) - (c.y - b.y) * (cx - b.x);
-            let e_ca = (a.x - c.x) * (cy - c.y) - (a.y - c.y) * (cx - c.x);
-            let inside = edge_inside(e_ab, b.x - a.x, b.y - a.y)
-                && edge_inside(e_bc, c.x - b.x, c.y - b.y)
-                && edge_inside(e_ca, a.x - c.x, a.y - c.y);
-            if !inside {
-                continue;
+            span_pixel_scalar(ctx, sp, px, py);
+        }
+    }
+}
+
+/// One pixel of the scalar span walk: edge tests, barycentric interpolation,
+/// and the full fragment stage via [`write_fragment`].
+fn span_pixel_scalar(ctx: &mut GlCtx, sp: &SpanParams, px: i32, py: i32) {
+    let (a, b, c) = (&sp.a, &sp.b, &sp.c);
+    let cx = px as f32 + 0.5;
+    let cy = py as f32 + 0.5;
+    let e_ab = sp.dx_ab * (cy - a.y) - sp.dy_ab * (cx - a.x);
+    let e_bc = sp.dx_bc * (cy - b.y) - sp.dy_bc * (cx - b.x);
+    let e_ca = sp.dx_ca * (cy - c.y) - sp.dy_ca * (cx - c.x);
+    let inside = edge_inside(e_ab, sp.dx_ab, sp.dy_ab)
+        && edge_inside(e_bc, sp.dx_bc, sp.dy_bc)
+        && edge_inside(e_ca, sp.dx_ca, sp.dy_ca);
+    if !inside {
+        return;
+    }
+    let sum = e_ab + e_bc + e_ca;
+    if sum == 0.0 {
+        return;
+    }
+    let wa = e_bc / sum;
+    let wb = e_ca / sum;
+    let wc = e_ab / sum;
+    let (ia, ib, ic) = (sp.ia, sp.ib, sp.ic);
+    let iw = wa * ia + wb * ib + wc * ic;
+    let interp = |attr_a: f32, attr_b: f32, attr_c: f32| {
+        if iw != 0.0 {
+            (wa * attr_a * ia + wb * attr_b * ib + wc * attr_c * ic) / iw
+        } else {
+            wa * attr_a + wb * attr_b + wc * attr_c
+        }
+    };
+    let mut varyings = [0.0_f32; MAX_VARYING_FLOATS];
+    for (slot, dst) in varyings.iter_mut().enumerate() {
+        let av = a.varyings.get(slot).copied().unwrap_or(0.0);
+        let bv = b.varyings.get(slot).copied().unwrap_or(0.0);
+        let cv = c.varyings.get(slot).copied().unwrap_or(0.0);
+        *dst = interp(av, bv, cv);
+    }
+    let [ar, ag, ab, aa] = sp.col_a;
+    let [br, bg, bb, ba] = sp.col_b;
+    let [cr, cg, cb, ca] = sp.col_c;
+    write_fragment(
+        ctx,
+        px,
+        py,
+        interp(a.z, b.z, c.z),
+        interp(ar, br, cr),
+        interp(ag, bg, cg),
+        interp(ab, bb, cb),
+        interp(aa, ba, ca),
+        interp(a.u, b.u, c.u),
+        interp(a.v, b.v, c.v),
+        sp.linear,
+        &varyings,
+    );
+}
+
+/// The NEON span walk: 4 pixels per chunk (edge tests, weights, z, and the
+/// depth compare vectorized), then either a fully-vectorized fixed-function
+/// store (no shader, no texture, no blend) or a per-lane scalar fragment
+/// tail for the shader/texture/blend paths. Bit-exact with
+/// [`spans_scalar`]: the same per-lane operation sequences (see the `neon`
+/// module contract) and the same fragment tail — [`shade_and_store`] is
+/// `write_fragment` minus the bounds/depth stages this walk runs itself.
+#[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code)]
+fn spans_neon(ctx: &mut GlCtx, sp: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i32) {
+    use neon::{interp_attr4, pack_colors4, span_chunk};
+    let width = ctx.width;
+    let shader_active = ctx.program_active != 0;
+    // The fully-vectorized tail needs no per-pixel fragment decisions.
+    let ffp_fast = !shader_active && !ctx.texture_2d && !ctx.blend;
+    for py in y0..y1 {
+        let cy = py as f32 + 0.5;
+        let row = usize::try_from(py)
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(width).unwrap_or(0));
+        let mut px = x0;
+        while px + 4 <= x1 {
+            let base = row + usize::try_from(px).unwrap_or(0);
+            // In-bounds by the span clamp: base+3 < width·height.
+            let mut existing = [1.0_f32; 4];
+            if ctx.depth_test {
+                existing.copy_from_slice(&ctx.depth[base..base + 4]);
             }
-            let sum = e_ab + e_bc + e_ca;
-            if sum == 0.0 {
-                continue;
-            }
-            let wa = e_bc / sum;
-            let wb = e_ca / sum;
-            let wc = e_ab / sum;
-            // Perspective-correct interpolation (affine when w is constant,
-            // e.g. an orthographic projection).
-            let ia = if a.w > 0.0 { 1.0 / a.w } else { 1.0 };
-            let ib = if b.w > 0.0 { 1.0 / b.w } else { 1.0 };
-            let ic = if c.w > 0.0 { 1.0 / c.w } else { 1.0 };
-            let iw = wa * ia + wb * ib + wc * ic;
-            let interp = |attr_a: f32, attr_b: f32, attr_c: f32| {
-                if iw != 0.0 {
-                    (wa * attr_a * ia + wb * attr_b * ib + wc * attr_c * ic) / iw
-                } else {
-                    wa * attr_a + wb * attr_b + wc * attr_c
+            // SAFETY: NEON is baseline on aarch64; the depth slice read is
+            // in-bounds by the span clamp.
+            let chunk =
+                unsafe { span_chunk(sp, px, cy, &existing, ctx.depth_test, ctx.depth_func) };
+            // A fragment reaches the depth write only when inside AND
+            // passing (the scalar path returns before the write otherwise).
+            let active = chunk.inside & chunk.depth_pass;
+            if ctx.depth_mask && active != 0 {
+                for (k, z) in chunk.z.iter().enumerate() {
+                    if active & (1 << k) != 0
+                        && let Some(slot) = ctx.depth.get_mut(base + k)
+                    {
+                        *slot = *z;
+                    }
                 }
-            };
-            let mut varyings = [0.0_f32; MAX_VARYING_FLOATS];
-            for (slot, dst) in varyings.iter_mut().enumerate() {
-                let av = a.varyings.get(slot).copied().unwrap_or(0.0);
-                let bv = b.varyings.get(slot).copied().unwrap_or(0.0);
-                let cv = c.varyings.get(slot).copied().unwrap_or(0.0);
-                *dst = interp(av, bv, cv);
             }
-            write_fragment(
-                ctx,
-                px,
-                py,
-                interp(a.z, b.z, c.z),
-                interp(ar, br, cr),
-                interp(ag, bg, cg),
-                interp(ab, bb, cb),
-                interp(aa, ba, ca),
-                interp(a.u, b.u, c.u),
-                interp(a.v, b.v, c.v),
-                linear,
-                &varyings,
-            );
+            if active == 0 {
+                px += 4;
+                continue;
+            }
+            if ffp_fast {
+                // SAFETY: pure-value NEON arithmetic.
+                let (r4, g4, b4, a4) = unsafe {
+                    (
+                        interp_attr4(sp, &chunk, sp.col_a[0], sp.col_b[0], sp.col_c[0]),
+                        interp_attr4(sp, &chunk, sp.col_a[1], sp.col_b[1], sp.col_c[1]),
+                        interp_attr4(sp, &chunk, sp.col_a[2], sp.col_b[2], sp.col_c[2]),
+                        interp_attr4(sp, &chunk, sp.col_a[3], sp.col_b[3], sp.col_c[3]),
+                    )
+                };
+                // SAFETY: pure-value NEON arithmetic.
+                let colors = unsafe { pack_colors4(&r4, &g4, &b4, &a4) };
+                for (k, color) in colors.iter().enumerate() {
+                    if active & (1 << k) != 0
+                        && let Some(pixel) = ctx.backbuffer.get_mut(base + k)
+                    {
+                        *pixel = *color;
+                    }
+                }
+            } else {
+                // Per-lane fragment tail: the fragment shader consumes the
+                // varying slots (plus frag_coord's z); the color/uv
+                // attributes only matter when the linked program has no
+                // fragment shader (the FFP fallback inside shade_and_store)
+                // or when texture/blend stages run.
+                let mut varyings = [[0.0_f32; MAX_VARYING_FLOATS]; 4];
+                if shader_active {
+                    for (slot, vs) in
+                        sp.a.varyings
+                            .iter()
+                            .zip(sp.b.varyings.iter())
+                            .zip(sp.c.varyings.iter())
+                            .map(|((&va, &vb), &vc)| (va, vb, vc))
+                            .enumerate()
+                    {
+                        // SAFETY: pure-value NEON arithmetic.
+                        let v4 = unsafe { interp_attr4(sp, &chunk, vs.0, vs.1, vs.2) };
+                        for (k, lane) in v4.iter().enumerate() {
+                            varyings[k][slot] = *lane;
+                        }
+                    }
+                }
+                // SAFETY: pure-value NEON arithmetic.
+                let (r4, g4, b4, a4, u4, v4) = unsafe {
+                    (
+                        interp_attr4(sp, &chunk, sp.col_a[0], sp.col_b[0], sp.col_c[0]),
+                        interp_attr4(sp, &chunk, sp.col_a[1], sp.col_b[1], sp.col_c[1]),
+                        interp_attr4(sp, &chunk, sp.col_a[2], sp.col_b[2], sp.col_c[2]),
+                        interp_attr4(sp, &chunk, sp.col_a[3], sp.col_b[3], sp.col_c[3]),
+                        interp_attr4(sp, &chunk, sp.a.u, sp.b.u, sp.c.u),
+                        interp_attr4(sp, &chunk, sp.a.v, sp.b.v, sp.c.v),
+                    )
+                };
+                for k in 0..4 {
+                    if active & (1 << k) != 0 {
+                        shade_and_store(
+                            ctx,
+                            base + k,
+                            px + k as i32,
+                            py,
+                            chunk.z[k],
+                            r4[k],
+                            g4[k],
+                            b4[k],
+                            a4[k],
+                            u4[k],
+                            v4[k],
+                            sp.linear,
+                            &varyings[k],
+                        );
+                    }
+                }
+            }
+            px += 4;
+        }
+        for px in px..x1 {
+            span_pixel_scalar(ctx, sp, px, py);
         }
     }
 }
@@ -215,5 +429,130 @@ fn to_d3d(v: GlScreenVertex) -> ScreenVertex {
         color: v.color,
         u: v.u,
         v: v.v,
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+use super::neon;
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    /// Draw one triangle on two fresh contexts — the first through the
+    /// production path (NEON on aarch64), the second through the scalar
+    /// walker — and return both color buffers.
+    fn render_both(
+        a: GlScreenVertex,
+        b: GlScreenVertex,
+        c: GlScreenVertex,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let mut neon_ctx = GlCtx::new();
+        gl_ensure_framebuffer(&mut neon_ctx, 48, 40);
+        rasterize_triangle(&mut neon_ctx, a, b, c);
+        let mut scalar_ctx = GlCtx::new();
+        gl_ensure_framebuffer(&mut scalar_ctx, 48, 40);
+        let params = span_params(&scalar_ctx, a, b, c);
+        spans_scalar(&mut scalar_ctx, &params, 0, 48, 0, 40);
+        (neon_ctx.backbuffer.clone(), scalar_ctx.backbuffer.clone())
+    }
+
+    /// Fixed-function Gouraud triangle spanning most of the framebuffer.
+    #[test]
+    fn raster_neon_matches_scalar_gouraud() {
+        let v = |x: f32, y: f32, z: f32, w: f32, color: u32, u: f32, vv: f32| GlScreenVertex {
+            x,
+            y,
+            z,
+            w,
+            color,
+            u,
+            v: vv,
+            varyings: [0.0; MAX_VARYING_FLOATS],
+        };
+        let (a, b, c) = (
+            v(4.3, 3.7, 0.1, 1.0, 0xFF_FF_00_00, 0.0, 0.0),
+            v(43.6, 7.2, 0.5, 1.0, 0xFF_00_FF_00, 1.0, 0.0),
+            v(11.1, 36.9, 0.9, 1.0, 0xFF_00_00_FF, 0.5, 1.0),
+        );
+        let (neon_buf, scalar_buf) = render_both(a, b, c);
+        assert_eq!(neon_buf, scalar_buf, "color buffers bit-identical");
+    }
+
+    /// Perspective (non-constant w) interpolation must match too.
+    #[test]
+    fn raster_neon_matches_scalar_perspective() {
+        let v = |x: f32, y: f32, w: f32, color: u32| GlScreenVertex {
+            x,
+            y,
+            z: 0.5,
+            w,
+            color,
+            u: x / 48.0,
+            v: y / 40.0,
+            varyings: [0.0; MAX_VARYING_FLOATS],
+        };
+        let (a, b, c) = (
+            v(2.0, 2.0, 0.7, 0xFF_FF_FF_00),
+            v(45.0, 5.0, 1.3, 0xFF_80_40_20),
+            v(20.0, 38.0, 0.9, 0xFF_10_20_30),
+        );
+        let (neon_buf, scalar_buf) = render_both(a, b, c);
+        assert_eq!(neon_buf, scalar_buf, "color buffers bit-identical");
+    }
+
+    /// A sliver triangle whose bounding box is much larger than the covered
+    /// area (mostly-masked chunks) and off-screen overhang (clamped spans).
+    #[test]
+    fn raster_neon_matches_scalar_sliver_and_clamp() {
+        let v = |x: f32, y: f32, color: u32| GlScreenVertex {
+            x,
+            y,
+            z: 0.3,
+            w: 1.0,
+            color,
+            u: 0.0,
+            v: 0.0,
+            varyings: [0.0; MAX_VARYING_FLOATS],
+        };
+        let (a, b, c) = (
+            v(-20.5, -3.25, 0xFF_12_34_56),
+            v(70.75, 6.5, 0xFF_65_43_21),
+            v(30.0, 39.9, 0xFF_AA_BB_CC),
+        );
+        let (neon_buf, scalar_buf) = render_both(a, b, c);
+        assert_eq!(neon_buf, scalar_buf, "color buffers bit-identical");
+    }
+
+    /// The depth-test path: two overlapping z values plus the depth write,
+    /// vectorized in the NEON walk, scalar in the oracle.
+    #[test]
+    fn raster_neon_matches_scalar_depth() {
+        let v = |x: f32, y: f32, z: f32, color: u32| GlScreenVertex {
+            x,
+            y,
+            z,
+            w: 1.0,
+            color,
+            u: 0.0,
+            v: 0.0,
+            varyings: [0.0; MAX_VARYING_FLOATS],
+        };
+        let (a, b, c) = (
+            v(2.0, 2.0, 0.25, 0xFF_FF_00_00),
+            v(45.0, 4.0, 0.75, 0xFF_00_FF_00),
+            v(4.0, 38.0, 0.5, 0xFF_00_00_FF),
+        );
+        let mut neon_ctx = GlCtx::new();
+        gl_ensure_framebuffer(&mut neon_ctx, 48, 40);
+        gl_enable(&mut neon_ctx, GL_DEPTH_TEST);
+        rasterize_triangle(&mut neon_ctx, a, b, c);
+        let mut scalar_ctx = GlCtx::new();
+        gl_ensure_framebuffer(&mut scalar_ctx, 48, 40);
+        gl_enable(&mut scalar_ctx, GL_DEPTH_TEST);
+        let params = span_params(&scalar_ctx, a, b, c);
+        spans_scalar(&mut scalar_ctx, &params, 0, 48, 0, 40);
+        assert_eq!(neon_ctx.backbuffer, scalar_ctx.backbuffer);
+        assert_eq!(neon_ctx.depth, scalar_ctx.depth, "depth buffers identical");
     }
 }
