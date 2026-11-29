@@ -1446,4 +1446,15 @@ pub enum HostParkReason {
     /// Kept small/`Copy` so [`WinApiControlSignal`] stays compact; the handle
     /// list is stored on process sync state for the duration of the park.
     WaitMultiple,
+    /// A park-worthy `Sleep(milliseconds)` (`> 0` under [`crate::IdlePolicy::Park`]).
+    ///
+    /// The handler cannot sleep: it runs with the shared WinAPI state lock held,
+    /// so the whole wait would block the presenter and every input handler. The
+    /// runtime sleeps instead — with no process lock held — and completes the
+    /// call with `Sleep`'s zero rather than re-entering (there is no post-wait
+    /// state to re-read, unlike the wait/retry reasons above).
+    Sleep {
+        /// Requested sleep, already masked to the low 32 bits of RCX.
+        milliseconds: u64,
+    },
 }

@@ -131,6 +131,21 @@ fn is_non_empty_file(path: &Path) -> bool {
     path.is_file() && path.metadata().is_ok_and(|m| m.len() > 0)
 }
 
+/// True when `library` is one whose handlers can reach the host-fact caches the
+/// session prefetches (see [`wie_winapi::port::prefetch_host_facts`]).
+///
+/// `gdi32`/`comdlg32` are the font-engine callers, `user32` owns the controls
+/// whose paint measures text and hosts the UI-language, string/menu and
+/// window-message handlers. Imports are the only thing init knows about the
+/// guest, so this is a heuristic by construction — and it is allowed to be one,
+/// because the prefetch changes no value: a miss only means the cache fills
+/// inside the first handler, which is what happened before.
+fn imports_gui_library(library: &str) -> bool {
+    ["user32.dll", "gdi32.dll", "comdlg32.dll"]
+        .iter()
+        .any(|gui| library.eq_ignore_ascii_case(gui))
+}
+
 /// The classic alias name for a freedoom IWAD, or `None` for other WADs.
 fn freedoom_alias_name(wad_name: &std::ffi::OsStr) -> Option<&'static str> {
     match wad_name.to_string_lossy().to_ascii_lowercase().as_str() {
@@ -575,6 +590,26 @@ impl super::RuntimeSession {
         };
 
         t_phase = phase("image-load-imports", t_phase);
+
+        // Fill the process-wide host-fact caches (system font database, UI
+        // language, computer/DNS names) HERE, while the session is still
+        // single-threaded, instead of on the guest's first handler call. Each
+        // of those is a `OnceLock` whose first use does a font scan or a
+        // `defaults`/`scutil` spawn, and a handler runs holding the shared
+        // WinAPI state lock: the presenter and the input handlers then wait
+        // out the whole scan (measured 90-147 ms on Notepad's first text
+        // paint). Gated on the guest importing a GUI library because a console
+        // guest never reaches those handlers and should not pay the font scan
+        // — the gate is only an optimization: when it says no, the caches fill
+        // lazily inside the first handler exactly as before.
+        if iat_entries
+            .iter()
+            .any(|entry| imports_gui_library(&entry.library))
+        {
+            wie_winapi::port::prefetch_host_facts();
+        }
+        t_phase = phase("host-facts", t_phase);
+
         let fake_api_entries = collect_stub_entries(&iat_entries, &soft_apis);
 
         wie_winapi::port::apply_pe_section_protects(

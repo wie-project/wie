@@ -183,7 +183,7 @@ pub use crate::wake::{ThreadInbox, Wake, WakeHub};
 
 // ── §5 Heap and idle policy ────────────────────────────────────────────────
 pub use crate::guest_heap::{GuestHeap, HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD, SIZE_CLASSES};
-pub use crate::idle::{IdleContext, IdlePolicy};
+pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration};
 
 // ── §6 Windows, menus, messages, and the presenter channel ─────────────────
 //
@@ -235,6 +235,7 @@ pub use crate::console::{
 };
 pub use crate::exception::{RuntimeFunction, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
+pub use crate::host_facts::prefetch_host_facts;
 pub use crate::kernel32::clock::{clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::{
     mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,

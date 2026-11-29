@@ -1514,6 +1514,9 @@ impl super::RuntimeSession {
                             HostParkReason::WaitMultiple => {
                                 tracing::error!("[mt] primary park WaitMultiple");
                             }
+                            HostParkReason::Sleep { milliseconds } => {
+                                tracing::error!("[mt] primary park Sleep {milliseconds}ms");
+                            }
                             HostParkReason::CriticalSection { .. } => {}
                         }
                     }
@@ -1692,6 +1695,34 @@ impl super::RuntimeSession {
                             }
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                        }
+                        HostParkReason::Sleep { milliseconds } => {
+                            // A guest `Sleep` used to sleep INSIDE its handler,
+                            // i.e. with the shared state lock held, so the
+                            // presenter and every input handler waited out the
+                            // whole sleep. Park here instead, with no process
+                            // lock held, then complete the call: `Sleep` has no
+                            // post-wait state to re-read, so there is nothing to
+                            // re-enter (unlike the wait/retry reasons).
+                            let t0 = Instant::now();
+                            // Pending CreateThread workers start before the
+                            // park, not after it: sleep is the guest giving up
+                            // the CPU, so a spawn waiting on it may as well run.
+                            drop(self.process.drain_spawns());
+                            std::thread::sleep(wie_winapi::port::sleep_park_duration(milliseconds));
+                            park_residency_ns =
+                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            self.process.with_mut(|eng, st| {
+                                st.activate_thread(primary_tid);
+                                wie_winapi::port::bind_current_tid(primary_tid);
+                                let _ = eng.return_from_win64_api(0).map_err(|e| {
+                                    tracing::error!("guest stack corrupted on sleep park: {e}")
+                                });
+                            });
+                            // The in-handler path billed this stop as noisy
+                            // (Sleep's trait); keep the run-loop budget honest
+                            // so a guest that only sleeps still terminates.
+                            hooks.noisy_api = hooks.noisy_api.saturating_add(1);
                         }
                         HostParkReason::WaitMultiple => {
                             drop(self.process.drain_spawns());
