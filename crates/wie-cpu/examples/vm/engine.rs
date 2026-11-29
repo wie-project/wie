@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
-use wie_cpu::a64::{EXIT_LOOKUP, EXIT_UNSUPPORTED, table_slot, translate};
+use wie_cpu::a64::{
+    EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, decode_divide,
+    decode_invalid_access, table_slot, translate,
+};
 
 use crate::cases::{SEGMENT_BASE, SEGMENT_REGISTER, SHADOW_FLAGS};
 use crate::hv::{Exit, Registers, Vm};
@@ -73,6 +76,24 @@ impl Engine {
     }
 
     /// Run from `entry` until a `ret` or `jmp` reaches [`EXIT_ADDRESS`].
+    /// The translator's shadow-flags register: bit 0 odd parity, bit 1 `AF`,
+    /// bit 2 `DF`. Read after a run, for the cases that compare those flags.
+    pub(crate) fn shadow_flags(&self) -> Result<u64, String> {
+        self.vm.gpr(SHADOW_FLAGS)
+    }
+
+    /// `PF`/`AF` from the record translated code keeps, into the shadow flags.
+    fn settle_flags(&mut self) -> Result<(), String> {
+        let pres = self.vm.gpr(wie_cpu::a64::PRES)?;
+        let ptmp = self.vm.gpr(wie_cpu::a64::PTMP)?;
+        let flags = self.vm.gpr(SHADOW_FLAGS)?;
+        let settled = wie_cpu::a64::materialise_flags(flags, pres, ptmp);
+        if settled != flags {
+            self.vm.set_gpr(SHADOW_FLAGS, settled)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn run(&mut self, entry: u64, regs: &Registers) -> Result<Registers, String> {
         let pc = self.host_address(entry)?;
         self.vm.enter(pc, regs)?;
@@ -82,10 +103,16 @@ impl Engine {
         // Same for the shadow flags, whose direction bit a `std` case sets:
         // iced starts every round from `Rflags::DEFAULT`, where `DF` is clear.
         self.vm.set_gpr(SHADOW_FLAGS, 0)?;
+        // `PF`/`AF` are materialised from this record when the guest stops, so it
+        // has to start out describing the flags just written.
+        let (pres, ptmp) = wie_cpu::a64::seed_record(0);
+        self.vm.set_gpr(wie_cpu::a64::PRES, pres)?;
+        self.vm.set_gpr(wie_cpu::a64::PTMP, ptmp)?;
         loop {
             match self.vm.resume()? {
                 Exit::Call(EXIT_LOOKUP, guest) => {
                     if guest == EXIT_ADDRESS {
+                        self.settle_flags()?;
                         return self.vm.registers();
                     }
                     self.lookups += 1;
@@ -95,12 +122,57 @@ impl Engine {
                 Exit::Call(EXIT_UNSUPPORTED, guest) => {
                     return Err(format!("unsupported instruction at {guest:#x}"));
                 }
+                // The address guard refused an access that names the
+                // translator's own memory rather than the guest's.
+                Exit::Call(code, address) if code & 0x0F == EXIT_INVALID_ACCESS => {
+                    let (size, store) = decode_invalid_access(code);
+                    return Err(format!(
+                        "invalid memory access at {address:#x}: {} of {size} bytes",
+                        if store { "store" } else { "load" }
+                    ));
+                }
+                // `div`/`idiv` on the cases x86 faults on: the words are the
+                // ones `exec::exec_div` uses for the same three, so the check
+                // harness can compare the two engines by message.
+                Exit::Call(code, ip) if code & 0x0F == EXIT_DIVIDE => {
+                    return Err(match decode_divide(code) {
+                        1 => format!("divide by zero at {ip:#x}"),
+                        3 => "idiv overflow".to_string(),
+                        _ => "div overflow".to_string(),
+                    });
+                }
                 Exit::Call(code, _) => return Err(format!("unknown exit {code}")),
                 // The shadow stack over- or underflowed: its entries only
                 // speed `ret` up, so drop them and go on.
                 Exit::Fault { far, .. } if Vm::is_shadow_guard(far) => {
                     self.vm.reset_shadow_stack()?;
                     self.vm.retry_fault()?;
+                }
+                // A fault at an address no guest can own is a return through a
+                // forged shadow pair: the pages of the upper half but the cache
+                // are `XN`, so `ret` no longer range-checks `x30` and this is
+                // where a bad one lands. `x17` still holds the guest return
+                // address the pair carried, so resolve it the way `ret`'s
+                // mismatch path would.
+                Exit::Fault { syndrome, pc, far }
+                    if Vm::is_wild_return(syndrome, far, self.vm.gpr(30)?) =>
+                {
+                    // Above the guest window nothing is mapped except the
+                    // translator's own half, and executing that is now blocked
+                    // by `XN` — so this is a return through a forged shadow
+                    // pair. `x17` still holds the guest return address the pair
+                    // carried; resolve it the way `ret`'s mismatch path would.
+                    let guest = self.vm.gpr(17)?;
+                    if guest == 0 || guest >= crate::hv::MEM_SIZE {
+                        return Err(format!(
+                            "guest fault: esr {syndrome:#x} elr {pc:#x} far {far:#x}"
+                        ));
+                    }
+                    self.vm.reset_shadow_stack()?;
+                    let host = self.host_address(guest)?;
+                    self.vm.set_table_slot(table_slot(guest), guest, host);
+                    let regs = self.vm.registers()?;
+                    self.vm.enter(host, &regs)?;
                 }
                 Exit::Fault { syndrome, pc, far } => {
                     return Err(format!(

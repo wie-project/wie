@@ -29,7 +29,6 @@ use std::time::Instant;
 use wie_cpu::vm::{Exit, Mirror, Registers, Vm};
 use wie_cpu::{CpuEngine, GuestMemory, IcedCpu, RwxPerms};
 
-
 const PAGE: u64 = 0x1000;
 /// Where the probe's own AArch64 code goes. `pe` translates nothing, so the
 /// code cache is free.
@@ -38,6 +37,15 @@ const PAGE: u64 = 0x1000;
 const LOOP_WORD: usize = 0x400;
 /// The synchronous vector entry taken from EL1h.
 const VECTOR_SYNC: u64 = 0x200;
+/// The synchronous entry a fault is taken through: from the same EL at EL1,
+/// from a *lower* EL at EL0.
+fn vector_sync() -> u64 {
+    if wie_cpu::a64::el0_guest() {
+        0x400
+    } else {
+        VECTOR_SYNC
+    }
+}
 /// The handler logs `FAR_EL1` and `ESR_EL1` here. A `GuestMemory` page, like
 /// the image: the vector writes it and the host reads it back through the
 /// interpreter's memory handle.
@@ -45,24 +53,45 @@ const LOG: u64 = 0x2_0000;
 /// Fault-loop iterations: long enough that the timer's resolution is noise.
 const FAULTS: u64 = 1 << 16;
 
-/// `mrs x9, far_el1; mrs x10, esr_el1; str x9, [x11]; str x10, [x11, #8];
-/// mrs x12, elr_el1; add x12, x12, #4; msr elr_el1, x12; eret`, assembled from
-/// `clang -arch arm64`. It clobbers `x9`, `x10` and `x12`, which the probe's
-/// own guest code does not use.
-const HANDLER: [u32; 8] = [
+/// `mrs x9, esr_el1; ubfx x10, x9, #26, #6; cmp x10, #0x15; b.ne 1f; hvc #0;
+/// b .; 1: mrs x9, far_el1; mrs x10, esr_el1; sttr x9, [x11]; sttr x10,
+/// [x11, #8]; mrs x12, elr_el1; add x12, x12, #4; msr elr_el1, x12; eret`,
+/// assembled from `clang --target=arm64`. It clobbers `x9`, `x10` and `x12`,
+/// which the probe's own guest code does not use.
+///
+/// The log stores are `sttr`, not `str`: an exception taken from EL0 sets
+/// `PSTATE.PAN` on entry to EL1 (`SCTLR_EL1.SPAN`), so a privileged store to the
+/// guest page this logs into faults. Any EL1 handler that touches guest memory
+/// has to clear `PAN` or use the unprivileged form.
+///
+/// The first four words are the dispatch a real EL1 handler needs here: the
+/// guest's exit is a trap, and at EL0 that trap arrives at this same entry, so
+/// `EC` 0x15 (`SVC`) is relayed to the host as `hvc #0` and everything else is a
+/// fault to skip past. (`HANDLER` is `&HANDLER[..8]` for the plain fault case,
+/// which is what EL1 needs.)
+const HANDLER: [u32; 14] = [
+    0xd538_5209,
+    0xd35a_7d2a,
+    0xf100_555f,
+    0x5400_0061,
+    0xd400_0002,
+    0x1400_0000,
     0xd538_6009,
     0xd538_520a,
-    0xf900_0169,
-    0xf900_056a,
+    0xf800_0969,
+    0xf800_896a,
     0xd538_402c,
     0x9100_118c,
     0xd518_402c,
     0xd69f_03e0,
 ];
 
-/// `str x1, [x0]; subs x2, x2, #1; b.ne -2; hvc #0`: `x2` stores to the page
-/// in `x0`.
-const LOOP_WORDS: [u32; 4] = [0xf900_0001, 0xf100_0442, 0x54ff_ffc1, 0xd400_0002];
+/// `str x1, [x0]; subs x2, x2, #1; b.ne -2; <exit #0>`: `x2` stores to the page
+/// in `x0`. The last word is the trap the guest runs under — `hvc` at EL1,
+/// `svc` at EL0.
+fn loop_words() -> [u32; 4] {
+    [0xf900_0001, 0xf100_0442, 0x54ff_ffc1, wie_cpu::a64::trap(0)]
+}
 
 /// Resolve a section name: 8 characters inline, or `/N` into the COFF string
 /// table that follows the symbol table.
@@ -365,7 +394,7 @@ fn adjacent_pair(
 /// Run one store to each page from EL1. The writable one lands; the read-only
 /// one takes a data abort, which the default vector entry hands to the host.
 fn take_fault(vm: &mut Vm, cpu: &mut IcedCpu, writable: u64, read_only: u64) -> Result<(), String> {
-    vm.write_code(vm.code_offset(LOOP_WORD), &LOOP_WORDS);
+    vm.write_code(vm.code_offset(LOOP_WORD), &loop_words());
     for (page, faulting) in [(writable, false), (read_only, true)] {
         let regs = Registers {
             gpr: [page, 0x5a5a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -391,7 +420,10 @@ fn take_fault(vm: &mut Vm, cpu: &mut IcedCpu, writable: u64, read_only: u64) -> 
                 // Data abort from the same EL, write, permission fault at
                 // level 3 — the shape a guard page or an SMC check produces.
                 let (ec, wnr, dfsc) = (syndrome >> 26, (syndrome >> 6) & 1, syndrome & 0x3f);
-                if far != page || ec != 0x25 || wnr != 1 || dfsc != 0x0f {
+                // 0x25 is "data abort from the same EL", 0x24 "from a lower EL":
+                // which one it is depends on where the guest runs, not on what
+                // the store did.
+                if far != page || !matches!(ec, 0x24 | 0x25) || wnr != 1 || dfsc != 0x0f {
                     return Err(format!(
                         "store {page:#x}: expected a write permission fault there, got \
                          esr {syndrome:#x} (ec {ec:#x}, wnr {wnr}, dfsc {dfsc:#x}) \
@@ -416,7 +448,7 @@ fn take_fault(vm: &mut Vm, cpu: &mut IcedCpu, writable: u64, read_only: u64) -> 
 fn time_fault(vm: &mut Vm, cpu: &mut IcedCpu, writable: u64, read_only: u64) -> Result<(), String> {
     // The handler replaces the stub at the synchronous entry for EL1h, so the
     // fault never reaches the host.
-    vm.write_code(VECTOR_SYNC, &HANDLER);
+    vm.write_code(vector_sync(), &HANDLER);
     let mut timings = Vec::new();
     for (page, faults) in [(writable, false), (read_only, true)] {
         let regs = Registers {
@@ -452,7 +484,7 @@ fn time_fault(vm: &mut Vm, cpu: &mut IcedCpu, writable: u64, read_only: u64) -> 
         .map_err(|e| format!("reading the vector's log: {e}"))?;
     let far = u64::from_le_bytes(logged[..8].try_into().unwrap_or([0; 8]));
     let esr = u64::from_le_bytes(logged[8..].try_into().unwrap_or([0; 8]));
-    if far != read_only || esr >> 26 != 0x25 {
+    if far != read_only || !matches!(esr >> 26, 0x24 | 0x25) {
         return Err(format!(
             "the vector logged far {far:#x} esr {esr:#x}, not the read-only page"
         ));
