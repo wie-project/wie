@@ -921,13 +921,6 @@ impl QuantumHooks for WorkerHooks {
 
 // ── Single worker main (JIT and Iced) ──────────────────────────────────
 
-/// One worker's lifecycle: run its quantum loop, then release its TEB page
-/// back to the pool.
-///
-/// The TEB release is deliberately the LAST act: the engine is dropped before
-/// the page returns to the pool, so no live engine can access a page that a
-/// future worker reuses.
-#[allow(clippy::too_many_arguments)]
 /// Where a worker's engine comes from.
 ///
 /// The VM is the exception to "build it and move it in": Hypervisor.framework
@@ -965,6 +958,16 @@ impl WorkerEngine {
     }
 }
 
+/// One worker's lifecycle: run its quantum loop, then release its TEB page
+/// back to the pool.
+///
+/// The TEB release is deliberately the LAST act: the engine is dropped before
+/// the page returns to the pool, so no live engine can access a page that a
+/// future worker reuses.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker lifecycle entry point: each parameter is a distinct per-worker resource whose ownership moves onto the host thread"
+)]
 fn worker_main(
     engine: Box<dyn CpuEngine>,
     shared_winapi: Arc<Mutex<WinApiState>>,
@@ -1299,8 +1302,13 @@ mod tests {
             tid
         };
         resources.drain_spawns().expect("spawn worker A");
-        // The TEB is initialized synchronously inside drain_spawns (before the
-        // host thread starts), so its fields are readable right after.
+        // Join before reading: the page is initialized on the worker thread,
+        // through that worker's OWN engine (a VM vCPU only exists on the thread
+        // that runs it), so a drained spawn does not order the init against
+        // this read. Init still comes before the worker's first guest
+        // instruction, and the fields stay put when the page returns to the
+        // pool.
+        resources.join_workers();
         let teb_a = read_worker_teb(&mem, worker_a, DEFAULT_LAYOUT.worker_tebs.base);
         assert_eq!(
             teb_a.self_ptr, DEFAULT_LAYOUT.worker_tebs.base,
@@ -1322,9 +1330,6 @@ mod tests {
         );
         assert_eq!(teb_a.last_error, 0, "fresh TEB starts with zero last-error");
 
-        // Join: the worker exits (RIP 0 → ExitThread), then releases its page.
-        resources.join_workers();
-
         // Second spawn: the exited worker's page returns to the pool and is
         // handed to the next worker (same VA — release → reuse).
         let worker_b = {
@@ -1341,6 +1346,10 @@ mod tests {
             tid
         };
         resources.drain_spawns().expect("spawn worker B");
+        // Same ordering as worker A, and it is what makes the read meaningful:
+        // B's own init has to land on the page before the snapshot, or the
+        // values could still be A's.
+        resources.join_workers();
         let teb_b = read_worker_teb(&mem, worker_b, DEFAULT_LAYOUT.worker_tebs.base);
         assert_eq!(
             teb_b.self_ptr, teb_a.self_ptr,
@@ -1351,7 +1360,6 @@ mod tests {
             stack_a + 0x20_0000 + stack_size as u64,
             "reused page is re-initialized with the NEW worker's stack"
         );
-        resources.join_workers();
     }
 
     /// Snapshot of the standard TEB fields at the FIRST page of the pool
