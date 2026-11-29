@@ -7,9 +7,13 @@ What exists today is in [status.md](status.md) and
 
 ## VM backend: correctness
 
-- **Changed code is not detected.** Translations drop only on
-  `FlushInstructionCache`, and only for the calling thread. `VirtualFree` and
-  `VirtualProtect` do not drop them.
+- **Changed code is noticed per thread, with two holes left.** `VirtualFree`, a
+  `VirtualProtect` that takes execute away, and `FlushInstructionCache` drop the
+  translations of the range they name; a generation counter makes a peer drop
+  all of its own at its next unit entry. A unit already translated keeps any
+  direct branch it compiled into a dropped address until it is re-translated,
+  and the dropped words are not recycled, so a guest that flushes in a loop
+  grows the cache until `recycle`.
 - **A loop with no exit cannot be interrupted**, so instruction budgets do not
   stop it.
 - The interpreted form of a misaligned `lock` is not verified atomic against
@@ -22,7 +26,8 @@ What exists today is in [status.md](status.md) and
 - x87 transcendentals (`fsin`, `fcos`, `fyl2x`, `fyl2xp1`, `f2xm1`, `fscale`,
   `fprem1`), `fxam`, `fcmov`, BCD and environment saves.
 - SSE3 and later, AVX, AES, SHA.
-- C library: `fminf`, `sqrtf`, `localeconv`, `printf("%llx")`.
+- C library: the `double` siblings of `fminf`/`sqrtf` (`fmin`, `fmax`, `sqrt`),
+  and `log10` reads its argument from RCX instead of XMM0.
 - `AddVectoredExceptionHandler`. No guest test resumes after a fault.
 
 ## Verification
@@ -46,14 +51,12 @@ What exists today is in [status.md](status.md) and
 - Limits: 64 vCPUs (further threads are interpreted), 2 GiB of attached guest
   memory.
 
-## Known failures in the gate
+## The gate
 
-- `mt_runtime::tests::drain_spawns_initializes_distinct_worker_tebs_and_reuses_after_exit`
-  fails.
-- `check.sh --only file-sizes` fails: five files exceed 2000 lines
-  (`a64/int.rs` and four under `jit/`).
-- `cargo clippy` reports three warnings (`vm/hv.rs`, `a64/translate.rs`,
-  `wie-runtime/src/mt_runtime.rs`).
+Green as of 2026-11-29: `check.sh` passes every step, and
+`cargo clippy --workspace --all-targets -D warnings` reports nothing. The perf
+step skips itself on a loaded host, so read its own line rather than assuming it
+measured.
 
 ## Later
 
