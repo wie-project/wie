@@ -22,7 +22,7 @@ access is one ARM64 load or store.
 | --- | --- |
 | `crates/wie-cpu/src/a64/` | Translator: x86-64 to ARM64. No dependency on Hypervisor.framework |
 | `a64/translate.rs` | Unit discovery, dispatch, branches, exits |
-| `a64/int.rs`, `a64/sse.rs` | The specialised integer and SSE lowerings, tried first |
+| `a64/int/`, `a64/sse.rs` | The specialised integer and SSE lowerings, tried first; `int/` is split by form (arith, shift, mov, bits, string, operand) |
 | `a64/general.rs` | Integer forms of any width and operand, `cl` shifts, bits, strings, wide divides |
 | `a64/vector.rs`, `a64/neon.rs` | The rest of SSE/SSE2, one NEON instruction each for most |
 | `a64/state.rs` | x87, `MXCSR`, `cpuid`, `rdtsc` |
