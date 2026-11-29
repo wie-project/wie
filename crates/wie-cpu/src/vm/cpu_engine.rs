@@ -99,6 +99,9 @@ pub struct VmCpu {
     syncs: u64,
     steps: u64,
     faults: u64,
+    /// [`Vm::code_generation`] as of this engine's last look: a differing value
+    /// means a peer thread dropped translations this engine still holds.
+    code_seen: u64,
 }
 
 /// Host register the translator keeps `PF`/`AF` in (`translate::FLAGS`).
@@ -178,6 +181,66 @@ fn lock_wr(mem: &RwLock<GuestMemory>) -> std::sync::RwLockWriteGuard<'_, GuestMe
     crate::lock::write_unpoisoned(mem)
 }
 
+/// Drop every translation whose guest address is in `[start, end)` and return
+/// those addresses, so the caller can clear their lookup slots.
+///
+/// The words the translations occupy stay in the cache (they are named by
+/// `origins` and by the shadow stack, and the code cache only ever grows until
+/// it is recycled); a range drop only takes the route back to them away, and
+/// the next lookup re-reads the guest's bytes and translates again.
+fn drop_translations(
+    translated: &mut HashMap<u64, (usize, usize)>,
+    origins: &mut BTreeMap<usize, u64>,
+    segment: &mut [Vec<u64>],
+    start: u64,
+    end: u64,
+) -> Vec<u64> {
+    let dropped: Vec<(u64, usize)> = translated
+        .iter()
+        .filter(|(ip, _)| (start..end).contains(*ip))
+        .map(|(&ip, &(word, _))| (ip, word))
+        .collect();
+    for &(ip, word) in &dropped {
+        translated.remove(&ip);
+        // An instruction that emits no words leaves its address on the word the
+        // next one owns, so only the origin that still names this address goes.
+        if origins.get(&word) == Some(&ip) {
+            origins.remove(&word);
+        }
+    }
+    // A segment's list is what `recycle` walks: an address left in it would drop
+    // the live translation of the next incarnation of that address.
+    for list in segment.iter_mut() {
+        list.retain(|ip| !(start..end).contains(ip));
+    }
+    dropped.into_iter().map(|(ip, _)| ip).collect()
+}
+
+/// The page span a `MEM_DECOMMIT` gives back: whole pages, from the page the
+/// range starts in to the page it ends in. `None` when it names nothing —
+/// `VirtualFree` rejects a zero-size decommit, and there is no range to drop.
+fn decommit_span(addr: u64, size: usize) -> Option<(u64, u64)> {
+    if size == 0 {
+        return None;
+    }
+    let page = crate::mem::PAGE_SIZE;
+    let base = addr & !(page - 1);
+    let end = addr.saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
+    Some((base, crate::mem::align_up(end, page).saturating_sub(base)))
+}
+
+/// Whether a `VirtualProtect` to `protect` takes execute away from the range,
+/// which is what makes its translations stale.
+///
+/// A protect that *keeps* execute cannot have changed the bytes — a guest that
+/// writes them and does not flush is a guest bug, and `FlushInstructionCache`
+/// is the call that says so. An unparseable value is treated as non-executable:
+/// the JIT's `allows_execute(u32)` answered `false` for everything outside the
+/// supported set, and that is the behaviour being mirrored.
+fn loses_execute(protect: u32) -> bool {
+    crate::mem::protect::PageProtect::from_win32(protect).is_none_or(|p| !p.allows_execute())
+}
+
 impl VmCpu {
     /// Write `PF`/`AF` into the shadow flags from the record translated code
     /// keeps ([`crate::a64::materialise_flags`]).
@@ -244,6 +307,7 @@ impl VmCpu {
         vm.set_gpr(SEGMENT_BASE, crate::GS_BASE)?;
         let limit = cache_limit(&vm);
         let segments = segment_count(limit);
+        let code_seen = vm.code_generation();
         Ok(Self {
             vm,
             iced: IcedCpu::new_standalone_with_mem(Arc::clone(&mem)),
@@ -266,6 +330,7 @@ impl VmCpu {
             syncs: 0,
             steps: 0,
             faults: 0,
+            code_seen,
         })
     }
 
@@ -506,6 +571,98 @@ impl VmCpu {
     /// True when `unit` fits the free space left in the segment being filled.
     fn fits(&self, unit: &Unit) -> bool {
         unit.code.len() <= self.segment_left()
+    }
+
+    /// Drop the translations of guest addresses in `[addr, addr + len)`, so the
+    /// next execution of them reads the bytes the guest now has.
+    ///
+    /// The words they occupy are *not* recycled: the cache is a bump allocator
+    /// and only [`Self::evict`] rewinds it, which is what keeps the shadow
+    /// return stack valid across this — its pairs name host addresses of live
+    /// units. Dropping a range instead of everything is what makes a guest that
+    /// patches one page pay for one page, and it is what `FlushInstructionCache`
+    /// has always meant: `size == 0` is the whole-cache form, and everything
+    /// else is a range.
+    ///
+    /// Only called from the host, with the guest stopped.
+    fn drop_range(&mut self, addr: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len);
+        let dropped = drop_translations(
+            &mut self.translated,
+            &mut self.origins,
+            &mut self.segment,
+            addr,
+            end,
+        );
+        if trace() {
+            eprintln!(
+                "[vm] drop {} translations in {addr:#x}..{end:#x}, {} resident",
+                dropped.len(),
+                self.translated.len()
+            );
+        }
+        // A published slot is how an indirect branch reaches a translation
+        // without this engine's map being consulted, so it goes with it — the
+        // same reasoning as `recycle`, and `u64::MAX` is the empty tag
+        // `reset_table` writes.
+        for ip in dropped {
+            self.vm.set_table_slot(table_slot(ip), u64::MAX, 0);
+        }
+        self.publish_invalidation();
+    }
+
+    /// Drop every translation and tell peers to drop theirs.
+    fn drop_all(&mut self) -> Result<(), CpuError> {
+        self.evict()?;
+        self.publish_invalidation();
+        Ok(())
+    }
+
+    /// Make a drop visible to the other vCPUs of the machine.
+    ///
+    /// Their translations are their own: a vCPU belongs to a thread, and only
+    /// that thread may edit its map. So the drop is published as a generation
+    /// and each peer compares it at its next unit entry ([`Self::catch_up`]).
+    /// The range is not carried — a peer drops everything it holds, which costs
+    /// one re-translation of its working set for an event a guest makes rarely.
+    fn publish_invalidation(&mut self) {
+        self.vm.publish_code_generation();
+        self.code_seen = self.vm.code_generation();
+    }
+
+    /// Drop this engine's translations when a peer thread invalidated code.
+    ///
+    /// One Acquire load per unit entry, the same trade `Vm::resume` makes for
+    /// the stage-1 shoot-down. It runs only on an entry that is about to look a
+    /// translation up, never on a resume parked mid-unit after a fault retry,
+    /// so nothing is executing out of what this drops.
+    fn catch_up(&mut self) -> Result<(), CpuError> {
+        let now = self.vm.code_generation();
+        if now != self.code_seen {
+            self.code_seen = now;
+            self.evict()?;
+        }
+        Ok(())
+    }
+
+    /// The guest span a free gives back, read before the VAD forgets it.
+    ///
+    /// The counterpart of the JIT's `code_inv_span_for_free`: a `MEM_RELEASE`
+    /// names its base and takes the whole allocation, a `MEM_DECOMMIT` names
+    /// pages.
+    fn free_span(&self, addr: u64, size: usize, free_type: u32) -> Option<(u64, u64)> {
+        if free_type & crate::mem::MEM_RELEASE != 0 {
+            let mem = lock_rd(&self.mem);
+            let (base, len) = mem.allocation_span_at_base(addr)?;
+            return Some((base, u64::try_from(len).unwrap_or(u64::MAX)));
+        }
+        if free_type & crate::mem::MEM_DECOMMIT == 0 {
+            return None;
+        }
+        decommit_span(addr, size)
     }
 
     /// The host address of `guest`'s translation, translating if needed.
@@ -790,11 +947,20 @@ impl CpuEngine for VmCpu {
         } else {
             size
         };
+        // Read before the free, because the free is what forgets it: a release
+        // names its base only, and the allocation's own span is the code range.
+        let freed = self.free_span(addr, size, free_type);
         {
             let mem = Arc::clone(&self.mem);
             lock_wr(&mem).virtual_free(addr, size, free_type)?;
         }
-        self.sync_usize(addr, extent.max(0x1000))
+        self.sync_usize(addr, extent.max(0x1000))?;
+        // The bytes are gone, so every translation of them is a translation of
+        // something else now. After the free, so a refused one drops nothing.
+        if let Some((base, len)) = freed {
+            self.drop_range(base, len);
+        }
+        Ok(())
     }
 
     fn virtual_protect(
@@ -808,6 +974,12 @@ impl CpuEngine for VmCpu {
             lock_wr(&mem).virtual_protect(addr, size, new_protect)?
         };
         self.sync_usize(addr, size)?;
+        // X-loss only, as the JIT does it: a protect that keeps execute cannot
+        // have changed the bytes, and a range whose bytes *did* change while it
+        // was writable is what `FlushInstructionCache` is for.
+        if loses_execute(new_protect) {
+            self.drop_range(addr, u64::try_from(size).unwrap_or(u64::MAX));
+        }
         Ok(old)
     }
 
@@ -828,11 +1000,18 @@ impl CpuEngine for VmCpu {
     }
 
     fn flush_instruction_cache(&mut self, addr: u64, size: usize) -> Result<(), CpuError> {
-        // Translated code is keyed by guest address, so dropping the map is the
-        // flush — and the lookup table and the shadow stack hold addresses into
-        // it, so they go too.
-        let _ = (addr, size);
-        self.evict()
+        // Translated code is keyed by guest address, so dropping the entries is
+        // the flush. `size == 0` is the whole-cache form, as on the JIT;
+        // anything else names a range, and a guest that patches one page should
+        // pay for one page. Dropping the map also takes the lookup table with it
+        // (a slot would otherwise reach a translation this engine no longer
+        // has), and the shadow stack only when the words themselves go.
+        if size == 0 {
+            self.drop_all()
+        } else {
+            self.drop_range(addr, u64::try_from(size).unwrap_or(u64::MAX));
+            Ok(())
+        }
     }
 
     fn install_runtime_hooks(
@@ -922,6 +1101,9 @@ impl CpuEngine for VmCpu {
             if resume_in_place {
                 resume_in_place = false;
             } else {
+                // A peer thread patched or freed code since our last unit: drop
+                // what this engine holds of it before looking anything up.
+                self.catch_up()?;
                 let Some(host) = self.lookup(rip)? else {
                     return Ok(Self::unreadable(rip));
                 };
@@ -1311,5 +1493,105 @@ impl Drop for VmCpu {
             .map(|(name, count)| format!("{name}={count}"))
             .collect();
         eprintln!("[vm] {total} fallback instructions: {}", top.join(" "));
+    }
+}
+
+/// A `VmCpu` cannot be built here — Hypervisor.framework wants the entitlement,
+/// and a `cargo nextest` binary does not have it — so what is covered below is
+/// the part the invalidation decides with: which translations a range takes,
+/// what it leaves behind, and when `VirtualProtect` is allowed to drop anything.
+///
+/// Not reached by these tests: `virtual_protect`, `virtual_free` and
+/// `flush_instruction_cache` themselves, the table-slot clears in `drop_range`
+/// (they need the VM's lookup table), and `catch_up`, which compares a
+/// generation that lives in `VmShared`. Those are exercised end to end only by
+/// running a guest on the VM backend, which the micro-suite does.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Translated = HashMap<u64, (usize, usize)>;
+
+    /// `units` translated, two words each, alternating between two segments —
+    /// the shape `host_address` builds.
+    fn fixture(units: &[u64]) -> (Translated, BTreeMap<usize, u64>, Vec<Vec<u64>>) {
+        let mut translated = Translated::new();
+        let mut origins = BTreeMap::new();
+        let mut segment = vec![Vec::new(), Vec::new()];
+        for (index, &ip) in units.iter().enumerate() {
+            let word = index * 2;
+            translated.insert(ip, (word, 1));
+            origins.insert(word, ip);
+            segment[index % 2].push(ip);
+        }
+        (translated, origins, segment)
+    }
+
+    /// The flush a patched function needs: the entry points the range names are
+    /// gone, and everything outside it still translates for free.
+    #[test]
+    fn dropping_a_range_keeps_what_is_outside_it() {
+        let (mut translated, mut origins, mut segment) = fixture(&[0x1000, 0x1010, 0x1020, 0x2000]);
+        let mut dropped =
+            drop_translations(&mut translated, &mut origins, &mut segment, 0x1010, 0x1030);
+        dropped.sort_unstable();
+        assert_eq!(dropped, [0x1010, 0x1020]);
+        assert_eq!(translated.len(), 2);
+        assert!(translated.contains_key(&0x1000));
+        assert!(translated.contains_key(&0x2000));
+        // The words themselves stay in the cache, so their `origins` entries are
+        // the only route back from a fault address: a dropped one must not
+        // resolve to a guest instruction the engine no longer holds.
+        assert_eq!(origins.get(&2), None);
+        assert_eq!(origins.get(&4), None);
+        assert_eq!(origins.get(&0), Some(&0x1000));
+        assert_eq!(origins.get(&6), Some(&0x2000));
+        // `recycle` walks these lists: an address left in one would drop the
+        // *live* translation of the next incarnation of that address.
+        assert_eq!(segment, [vec![0x1000], vec![0x2000]]);
+    }
+
+    /// An instruction that emits no words leaves its address on the word the
+    /// next one owns, so dropping it must not take the survivor's origin.
+    #[test]
+    fn a_shared_word_keeps_the_origin_of_the_address_that_owns_it() {
+        let mut translated = Translated::new();
+        translated.insert(0x1000, (0, 2));
+        translated.insert(0x1001, (0, 1));
+        let mut origins = BTreeMap::new();
+        origins.insert(0, 0x1001);
+        let mut segment = vec![vec![0x1000, 0x1001]];
+        let dropped =
+            drop_translations(&mut translated, &mut origins, &mut segment, 0x1000, 0x1001);
+        // Half-open, so the address at `end` is not in the drop.
+        assert_eq!(dropped, [0x1000]);
+        assert_eq!(origins.get(&0), Some(&0x1001));
+        assert_eq!(segment, [vec![0x1001]]);
+    }
+
+    /// A `MEM_DECOMMIT` names pages, and a range that ends inside one takes it.
+    #[test]
+    fn a_decommit_names_whole_pages() {
+        assert_eq!(decommit_span(0x1010, 0x20), Some((0x1000, 0x1000)));
+        assert_eq!(decommit_span(0x1ff0, 0x20), Some((0x1000, 0x2000)));
+        assert_eq!(decommit_span(0x2000, 0x1000), Some((0x2000, 0x1000)));
+        assert_eq!(decommit_span(0x2000, 0), None);
+    }
+
+    /// The `VirtualProtect` trigger: only a protect that takes execute away
+    /// drops translations, which is what the JIT does and what makes the patching
+    /// sequence (drop execute, write, re-add execute, flush) work.
+    #[test]
+    fn only_a_protect_that_loses_execute_drops_translations() {
+        // PAGE_EXECUTE_READWRITE and PAGE_EXECUTE_READ keep execute.
+        assert!(!loses_execute(0x40));
+        assert!(!loses_execute(0x20));
+        // PAGE_READWRITE, PAGE_READONLY, PAGE_NOACCESS.
+        assert!(loses_execute(0x04));
+        assert!(loses_execute(0x02));
+        assert!(loses_execute(0x01));
+        // Unsupported values, as the JIT's `allows_execute(u32)` treated them.
+        assert!(loses_execute(0x1234));
+        assert!(loses_execute(0));
     }
 }
