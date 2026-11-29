@@ -375,14 +375,20 @@ impl GuestHandle {
 
     /// The window with keyboard focus (what `GetFocus` returns in-guest).
     ///
-    /// Wave 2 Step 2 note: legitimately still takes the big `WinApiState`
-    /// lock — a rare host-side read (focus changes are rare), and the mirror
-    /// carries focus only as a side channel of `mirror_meta`. Not on any hot
-    /// path; left as-is.
+    /// Reads the presenter-side window mirror — the same channel-only read
+    /// every mouse event already runs ([`Self::window_at_in`]) — so the key
+    /// handler, the wheel handler, and the raw-input lane resolve focus per
+    /// event without ever taking the big `WinApiState` lock a guest handler
+    /// holds for its whole duration. Every focus mutation site keeps the
+    /// mirror fresh: the dialog/control paths touch the mirror rev (synced at
+    /// the `HandlerContext::finish` seam) and the `SetFocus` handler rebuilds
+    /// the projection in its own body, so a stale read is bounded by one
+    /// in-flight handler — the same cadence the menu-bar mirror accepts.
+    /// A poisoned mirror mutex reads as `None` (the caller falls back to the
+    /// event window), matching the lock-failure behavior this replaces.
     #[must_use]
     pub fn focus_window(&self) -> Option<u64> {
-        let state = self.lock_state()?;
-        let focus = state.try_window_state()?.focus_window_handle;
+        let focus = self.present_channel.mirror_meta()?.0;
         (focus != wie_winapi::port::Hwnd::NULL).then_some(focus.as_u64())
     }
 
