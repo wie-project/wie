@@ -314,7 +314,12 @@ struct ChannelInner {
     /// Spare buffers recycled by the presenter after a frame is superseded,
     /// handed back to the guest paint side so `ensure_surface` reuses the
     /// allocation instead of cloning/memset (ADR-0001's zero-alloc loop).
-    spare_buffers: ahash::HashMap<crate::handles::Hwnd, Vec<u32>>,
+    /// Up to TWO are kept per hwnd, oldest consumed first: in steady state
+    /// two pixel buffers circulate per window — one is the paint base's
+    /// previous life, the other is still pinned by the host's
+    /// last-presented keep-alive — so a single slot dropped one of the two
+    /// returns and pushed the next hand-back to a fresh `vec![0; needed]`.
+    spare_buffers: ahash::HashMap<crate::handles::Hwnd, Vec<Vec<u32>>>,
     /// Mirror of `PresentState::z_order` (read side for the host reorder).
     z_order: Vec<crate::handles::Hwnd>,
     /// Mirror of `PresentState::z_rev`.
@@ -602,15 +607,29 @@ impl PresentChannel {
     }
 
     /// Recycle a superseded presented buffer into the spare pool (host side).
+    ///
+    /// Keeps at most two per hwnd, oldest dropped first: a third return
+    /// arriving before the guest consumed either means the pipeline is
+    /// producing faster than it paints, and a bounded pool must not grow
+    /// with the publish rate.
     pub fn store_spare(&self, hwnd: crate::handles::Hwnd, buffer: Vec<u32>) {
         let mut inner = self.lock_inner();
-        inner.spare_buffers.insert(hwnd, buffer);
+        let spares = inner.spare_buffers.entry(hwnd).or_default();
+        if spares.len() >= 2 {
+            spares.remove(0);
+        }
+        spares.push(buffer);
     }
 
-    /// Take a recycled spare buffer for `hwnd` (guest paint side).
+    /// Take a recycled spare buffer for `hwnd` (guest paint side) — the
+    /// oldest first, so a pool of two drains in store order.
     pub(crate) fn take_spare(&self, hwnd: crate::handles::Hwnd) -> Option<Vec<u32>> {
         let mut inner = self.lock_inner();
-        inner.spare_buffers.remove(&hwnd)
+        let spares = inner.spare_buffers.get_mut(&hwnd)?;
+        if spares.is_empty() {
+            return None;
+        }
+        Some(spares.remove(0))
     }
 
     /// Mirror the guest-side z-order + revisions into the host read slot.

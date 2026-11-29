@@ -900,3 +900,60 @@ fn re_taking_a_presented_frame_leaves_the_next_publish_woken() {
     );
     assert_eq!(channel.pending_frames(), 1, "and only now is one pending");
 }
+
+/// The spare pool keeps TWO buffers per hwnd and drains them oldest-first.
+///
+/// This is the zero-alloc hand-back, pinned: in steady state two pixel
+/// buffers circulate per window — one is the paint base's previous life (the
+/// displaced published/channel Arc), the other is still pinned by the host's
+/// last-presented keep-alive and only returns once the NEXT frame is
+/// presented. A single-slot pool overwrote the first return with the second,
+/// so the next `ensure_surface` found no spare and paid a fresh
+/// `vec![0; needed]` (an alloc + memset per frame) — the "reuse the
+/// per-frame allocations" item on the Notepad page.
+#[test]
+fn spare_pool_rotates_two_buffers_per_hwnd() {
+    let channel = super::PresentChannel::new();
+    let hwnd = Hwnd::from(0x78);
+
+    // Two returns before the guest's next paint: the displaced published
+    // frame (stored by `publish`) and the buffer the host released after
+    // presenting the newer frame (stored by `store_spare_buffer`).
+    channel.store_spare(hwnd, vec![0xA; 8]);
+    channel.store_spare(hwnd, vec![0xB; 8]);
+
+    assert_eq!(
+        channel.take_spare(hwnd),
+        Some(vec![0xA; 8]),
+        "the oldest spare is consumed first"
+    );
+    assert_eq!(
+        channel.take_spare(hwnd),
+        Some(vec![0xB; 8]),
+        "the second spare survived the first store — no overwrite, no re-alloc"
+    );
+    assert_eq!(channel.take_spare(hwnd), None, "the pool is drained");
+
+    // A third return ahead of any take drops the oldest, never grows.
+    channel.store_spare(hwnd, vec![0xC; 8]);
+    channel.store_spare(hwnd, vec![0xD; 8]);
+    channel.store_spare(hwnd, vec![0xE; 8]);
+    assert_eq!(
+        channel.take_spare(hwnd),
+        Some(vec![0xD; 8]),
+        "the bounded pool dropped the oldest (C), not the newest"
+    );
+    assert_eq!(channel.take_spare(hwnd), Some(vec![0xE; 8]));
+    assert_eq!(channel.take_spare(hwnd), None);
+
+    // Per-hwnd isolation: another window's pool is untouched.
+    channel.store_spare(hwnd, vec![0xF; 8]);
+    channel.store_spare(Hwnd::from(0x79), vec![0x1; 4]);
+    assert_eq!(channel.take_spare(Hwnd::from(0x79)), Some(vec![0x1; 4]));
+    assert_eq!(
+        channel.take_spare(Hwnd::from(0x79)),
+        None,
+        "one window's spares never satisfy another's hand-back"
+    );
+    assert_eq!(channel.take_spare(hwnd), Some(vec![0xF; 8]));
+}
