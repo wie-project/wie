@@ -28,7 +28,9 @@ mod pe;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let vm = hv::Vm::new()?;
+    let mut vm = hv::Vm::new()?;
+    // The harness owns its guest memory, in the machine's own window.
+    vm.map_flat();
     match args
         .iter()
         .map(String::as_str)
