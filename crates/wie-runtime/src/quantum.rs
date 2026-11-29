@@ -183,50 +183,12 @@ pub(crate) trait QuantumHooks {
     fn dispatch(
         &mut self,
         core: &mut QuantumCore<'_>,
-        mut guard: OrderedState<'_>,
+        guard: OrderedState<'_>,
         resolved: &ResolvedFakeApi,
-        _hook_address: u64,
-        _api_index: usize,
+        hook_address: u64,
+        api_index: usize,
     ) -> Result<Step> {
-        let st = &mut *guard;
-        if st.is_process_dying() {
-            return Ok(Step::ExitThread(1));
-        }
-        if resolved.traits.exit_process() {
-            st.scheduler().mark_process_dying();
-            // Flush buffered CRT console output (printf/puts buffer in the
-            // guest stream; fwrite bypasses it). Windows flushes stdout at
-            // process exit — without this, trailing printf output is lost.
-            st.flush_console();
-            let code = u32::try_from(core.engine().read_rcx().unwrap_or(0) & u64::from(u32::MAX))
-                .unwrap_or(0);
-            return Ok(Step::ExitThread(code));
-        }
-        match core.run_handler(st, resolved) {
-            Ok(_) => {
-                // Publish handler writes (`process.last_error`) back to this
-                // thread's per-thread slot and its engine's GS-relative TEB
-                // slot before the next quantum.
-                st.publish_last_error_to_guest(core.engine());
-                Ok(Step::Next)
-            }
-            Err(e) => {
-                if let Some(WinApiControlSignal::ExitThread { code }) = e.downcast_ref() {
-                    return Ok(Step::ExitThread(*code));
-                }
-                if let Some(WinApiControlSignal::HostPark { reason }) = e.downcast_ref() {
-                    st.publish_last_error_to_guest(core.engine());
-                    // Flush coalesced publishes only when the worker is about
-                    // to block (park) — a repaint cycle's BitBlt + control
-                    // paints across dispatches publish once at the park
-                    // boundary instead of once per dispatch. Workers have no
-                    // guest callbacks.
-                    st.present().drain_pending_publishes();
-                    return Ok(Step::Park(*reason));
-                }
-                Ok(Step::ExitThread(1))
-            }
-        }
+        dispatch_worker_policy(core, guard, resolved, hook_address, api_index)
     }
 
     /// Whether the delegate wants per-quantum timing observations (the
@@ -240,6 +202,58 @@ pub(crate) trait QuantumHooks {
 
     /// A fake-API hook resolved (`resolve_ns`).
     fn on_resolved(&mut self, _core: &mut QuantumCore<'_>, _ns: u128) {}
+}
+
+/// The default dispatch policy as a free function — the worker behavior the
+/// [`QuantumHooks::dispatch`] default delegates to, exposed so a delegate can
+/// wrap it with its own observation (the worker's `WIE_RUNTIME_PROFILE`
+/// handler timing) without duplicating the policy body and risking drift.
+pub(crate) fn dispatch_worker_policy(
+    core: &mut QuantumCore<'_>,
+    mut guard: OrderedState<'_>,
+    resolved: &ResolvedFakeApi,
+    _hook_address: u64,
+    _api_index: usize,
+) -> Result<Step> {
+    let st = &mut *guard;
+    if st.is_process_dying() {
+        return Ok(Step::ExitThread(1));
+    }
+    if resolved.traits.exit_process() {
+        st.scheduler().mark_process_dying();
+        // Flush buffered CRT console output (printf/puts buffer in the
+        // guest stream; fwrite bypasses it). Windows flushes stdout at
+        // process exit — without this, trailing printf output is lost.
+        st.flush_console();
+        let code =
+            u32::try_from(core.engine().read_rcx().unwrap_or(0) & u64::from(u32::MAX)).unwrap_or(0);
+        return Ok(Step::ExitThread(code));
+    }
+    match core.run_handler(st, resolved) {
+        Ok(_) => {
+            // Publish handler writes (`process.last_error`) back to this
+            // thread's per-thread slot and its engine's GS-relative TEB
+            // slot before the next quantum.
+            st.publish_last_error_to_guest(core.engine());
+            Ok(Step::Next)
+        }
+        Err(e) => {
+            if let Some(WinApiControlSignal::ExitThread { code }) = e.downcast_ref() {
+                return Ok(Step::ExitThread(*code));
+            }
+            if let Some(WinApiControlSignal::HostPark { reason }) = e.downcast_ref() {
+                st.publish_last_error_to_guest(core.engine());
+                // Flush coalesced publishes only when the worker is about
+                // to block (park) — a repaint cycle's BitBlt + control
+                // paints across dispatches publish once at the park
+                // boundary instead of once per dispatch. Workers have no
+                // guest callbacks.
+                st.present().drain_pending_publishes();
+                return Ok(Step::Park(*reason));
+            }
+            Ok(Step::ExitThread(1))
+        }
+    }
 }
 
 /// The shared executor for one guest thread's quantum loop.

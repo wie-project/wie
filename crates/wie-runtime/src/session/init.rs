@@ -327,9 +327,11 @@ impl super::RuntimeSession {
         let initial_rsp = init.initial_rsp;
         let mut process = Self::build_process(init)?;
         // Arm the lock-wait timing gate alongside the frame-timing gate:
-        // both live behind the same `profile_enabled` flag.
+        // both live behind the same `profile_enabled` flag. The worker-engine
+        // wall-time gate (the `workers:` report line) arms with them.
         if profile_enabled {
             process.lock_wait_stats.set_enabled(true);
+            process.worker_time.set_enabled(true);
         }
         // Wire the wake hub (Painpoint 1): queue pushes broadcast tokens to
         // parked threads, and the session keeps a hub clone so the outer
@@ -410,6 +412,7 @@ impl super::RuntimeSession {
             shared_winapi,
             shared_heap,
             lock_wait_stats: Arc::new(crate::mt_runtime::LockWaitStats::new()),
+            worker_time: Arc::new(crate::mt_runtime::WorkerTimeStats::new()),
             shared_message_queue,
             worker_joins: Vec::new(),
             worker_teb_pool,

@@ -64,6 +64,21 @@ pub struct RuntimeProfile {
     presenter_lock_wait_ns: u128,
     /// Largest single presenter-side `shared_winapi` wait (ns).
     presenter_lock_wait_max_ns: u128,
+    /// Worker-engine wall time: accumulated emu quanta across every guest
+    /// worker thread (`emu_ms` covers the primary engine only). The
+    /// `workers:` report line — what made MT cost visible in the profile.
+    worker_emu_ns: u128,
+    /// Worker-engine accumulated fake-API resolve wall time (ns).
+    worker_resolve_ns: u128,
+    /// Worker-engine accumulated handler/dispatch wall time (ns; heap-fast
+    /// handlers not charged — the same convention as the primary's
+    /// `handler_ms`).
+    worker_handler_ns: u128,
+    /// Worker-engine accumulated park wall time (ns) — the worker-side idle
+    /// residency (WaitObject / CS / pthread / Sleep parks).
+    worker_park_ns: u128,
+    /// Worker host stops (fake-API resolutions on worker engines).
+    worker_stops: u64,
     /// Largest *finished* run of consecutive no-hook slices (the no-hook
     /// watchdog's observed peak; see `note_no_hook_stretch`).
     no_hook_slice_max: usize,
@@ -527,6 +542,34 @@ impl RuntimeProfile {
             total as f64 / 1e6,
             self.init_ns() as f64 / 1e6,
         ));
+        // Worker engines: the line above folds the PRIMARY engine only, so a
+        // multithreaded guest's worker time was invisible (mt_stress
+        // reported 0.5 ms accounted against ~24 ms wall — the workers ran
+        // while the primary sat in `idle_residency_ms`). `busy_ms` is the
+        // workers' accounted emu+resolve+handler wall; `park_ms` is their
+        // idle residency. Per-engine wall sums can overlap each other (a
+        // worker waiting on the shared lock is still busy wall), so read it
+        // as engine-side wall, not CPU time.
+        if self.worker_stops > 0
+            || self.worker_emu_ns > 0
+            || self.worker_resolve_ns > 0
+            || self.worker_handler_ns > 0
+            || self.worker_park_ns > 0
+        {
+            let worker_busy_ns = self
+                .worker_emu_ns
+                .saturating_add(self.worker_resolve_ns)
+                .saturating_add(self.worker_handler_ns);
+            lines.push(format!(
+                "workers: emu_ms={:.2} handler_ms={:.2} resolve_ms={:.2} park_ms={:.2} stops={} busy_ms={:.2}",
+                self.worker_emu_ns as f64 / 1e6,
+                self.worker_handler_ns as f64 / 1e6,
+                self.worker_resolve_ns as f64 / 1e6,
+                self.worker_park_ns as f64 / 1e6,
+                self.worker_stops,
+                worker_busy_ns as f64 / 1e6,
+            ));
+        }
         if !self.init_phases().is_empty() {
             let mut line = String::from("init_phases:");
             let mut sum_ns: u128 = 0;
@@ -789,6 +832,7 @@ impl super::RuntimeSession {
     pub fn enable_frame_timing(&mut self) {
         self.profile_enabled = true;
         self.process.lock_wait_stats.set_enabled(true);
+        self.process.worker_time.set_enabled(true);
         wie_winapi::port::set_frame_timing_enabled(true);
     }
 
@@ -810,6 +854,19 @@ impl super::RuntimeSession {
         self.profile.presenter_lock_wait_max_ns = u128::from(snap.presenter_max_ns);
     }
 
+    /// Copy the worker-engine wall-time accumulators into the profile
+    /// snapshot (the `workers:` report line). The atomics are read without
+    /// taking the WinAPI lock, so this is safe while guest workers are still
+    /// running — a live worker's newest quanta land in the next sample.
+    pub(super) fn sync_worker_time_stats(&mut self) {
+        let worker = self.process.worker_time.snapshot();
+        self.profile.worker_emu_ns = u128::from(worker.emu_ns);
+        self.profile.worker_resolve_ns = u128::from(worker.resolve_ns);
+        self.profile.worker_handler_ns = u128::from(worker.handler_ns);
+        self.profile.worker_park_ns = u128::from(worker.park_ns);
+        self.profile.worker_stops = worker.stops;
+    }
+
     /// Per-frame timing — copy the present-side accumulators (publish,
     /// blit-copy, host present) into the profile and log per-frame host-stop /
     /// iced-vs-jit deltas whenever a new frame was published since the last
@@ -820,6 +877,11 @@ impl super::RuntimeSession {
         // the profile snapshot. Runs before the present-state read so the
         // sync also applies to non-GUI sessions (no present state).
         self.sync_lock_wait_stats();
+        // Same fold for the worker engines' own wall-time accumulators: the
+        // primary-only emu/handler totals above miss every guest worker
+        // thread, which is how MT cost used to disappear into
+        // `idle_residency_ms`.
+        self.sync_worker_time_stats();
         // Presenter-side present timing lives in the host channel (it is
         // written by the winit thread) — read it without the big lock.
         let (
