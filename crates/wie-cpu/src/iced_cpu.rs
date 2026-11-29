@@ -33,6 +33,49 @@ pub struct IcedCpu {
     iced_steps: u64,
 }
 
+/// `WIE_ICED_REGS=1` with `WIE_REGS_RIPS=<file>` (one hex rip per line) dumps
+/// `R <rip> <16 GPRs>` before every step at a listed rip. The VM engine's
+/// `WIE_VM_REGS` writes the same form at unit entries, so the two streams diff
+/// into the first guest state the two backends disagree on. The rip filter is
+/// what keeps a multi-minute guest from writing gigabytes: only addresses the
+/// VM actually entered are printed.
+fn regs_filter() -> Option<&'static std::collections::HashSet<u64>> {
+    static SET: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        // Both names must be set: one turns the dump on, the other narrows it.
+        std::env::var_os("WIE_ICED_REGS")?;
+        let path = std::env::var_os("WIE_REGS_RIPS")?;
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(
+            text.lines()
+                .filter_map(|line| {
+                    u64::from_str_radix(line.trim().trim_start_matches("0x"), 16).ok()
+                })
+                .collect(),
+        )
+    })
+    .as_ref()
+}
+
+/// Print one `R <rip> <16 GPRs>` line when the engine is in the state-dump mode
+/// enabled by `WIE_ICED_REGS` + `WIE_REGS_RIPS`, and the rip is in that list.
+/// Called from both interpreted paths (this engine and the JIT pipeline's
+/// fallback), because `WIE_CPU=iced` runs the latter.
+pub(crate) fn debug_regs_dump(regs: &RegFile) {
+    let Some(rips) = regs_filter() else {
+        return;
+    };
+    if !rips.contains(&regs.rip) {
+        return;
+    }
+    let mut line = format!("R {:x}", regs.rip);
+    for idx in 0..16 {
+        line.push_str(&format!(" {:016x}", regs.gpr(idx)));
+    }
+    eprintln!("{line}");
+}
+
 impl IcedCpu {
     /// Open a fresh iced interpreter with its own guest memory.
     #[must_use]
@@ -127,6 +170,7 @@ impl IcedCpu {
 
     pub(crate) fn step_once_result(&mut self) -> Result<StepResult, CpuError> {
         self.push_rip_trace(self.regs.rip);
+        debug_regs_dump(&self.regs);
         let hook = self.hooks.as_ref();
         let mem_guard = lock_rd(&self.mem);
         let result = exec::step(&mem_guard, &mut self.regs, hook)?;
@@ -306,6 +350,7 @@ impl CpuEngine for IcedCpu {
             }
 
             let rip_before = self.regs.rip;
+            debug_regs_dump(&self.regs);
             if executed.is_multiple_of(16) {
                 self.push_rip_trace(rip_before);
             }

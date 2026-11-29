@@ -1011,6 +1011,7 @@ impl JitCpu {
                 self.thread.rip_trace_n = self.thread.rip_trace_n.saturating_add(1);
             }
         }
+        crate::iced_cpu::debug_regs_dump(&self.thread.regs);
         let hook = self.thread.hooks.as_ref();
         // No lock: the guest-memory address is captured once per engine and
         // cannot move or be replaced (see `PerThreadJitState::guest_mem`), the
