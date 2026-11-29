@@ -231,6 +231,15 @@ pub struct VmShared {
     /// shoot down its peers: each of them compares this against what it last
     /// flushed and does its own flush at its next resume.
     stage1: AtomicU64,
+    /// Bumped whenever a vCPU drops the translations of a guest address range.
+    ///
+    /// Translated code is per-vCPU and only its own thread may touch it, so a
+    /// `VirtualFree`/`VirtualProtect`/`FlushInstructionCache` on one thread
+    /// cannot reach a peer's copy — the same shoot-down `stage1` carries, kept
+    /// separate because `stage1` moves on every demand fault and a translation
+    /// drop for each of those would throw a thread's whole cache away for a
+    /// page that only just appeared.
+    code: AtomicU64,
 }
 
 impl VmShared {
@@ -321,6 +330,19 @@ fn map(ipa: u64, len: u64) -> Result<*mut u8, String> {
     }
 }
 
+/// The three permission bits a page descriptor carries, named because the
+/// mapping helpers take all three and a swapped pair of bare `bool`s still
+/// reads as correct at every call site.
+#[derive(Clone, Copy)]
+struct PagePerm {
+    /// `AP[2]`: the page refuses stores, at EL1 as well as at EL0.
+    read_only: bool,
+    /// `XN` clear: the page may be fetched as code.
+    exec: bool,
+    /// `AP[1]`: reachable at EL0, where translated code runs.
+    el0: bool,
+}
+
 impl Vm {
     /// # Errors
     /// Hypervisor.framework refused a VM, a mapping, or a vCPU — the binary is
@@ -348,6 +370,7 @@ impl Vm {
             mirror: Mutex::new(Mirror::new()),
             slots: AtomicU64::new(0),
             stage1: AtomicU64::new(0),
+            code: AtomicU64::new(0),
         });
         let mut vm = Self::attach(&shared)?;
         vm.build_tables();
@@ -603,24 +626,29 @@ impl Vm {
     /// guest *can* write the shadow stack — then faults instead of running
     /// whatever lives at that address, which is why `ret` no longer pays for an
     /// explicit range check.
-    fn set_page(&mut self, table: u64, va: u64, pa: u64, read_only: bool, exec: bool, el0: bool) {
+    fn set_page(&mut self, table: u64, va: u64, pa: u64, perm: PagePerm) {
         // `AP[1]` is the EL0 permission: clear means EL1-only, which is what
         // refuses a translated access to the translator's own memory (see
         // [`el0`]).
         let attributes = 3
             | (3 << 8)
             | (1 << 10)
-            | (u64::from(read_only) << 7)
-            | (u64::from(el0) << 6)
-            | (u64::from(!exec) << 54);
+            | (u64::from(perm.read_only) << 7)
+            | (u64::from(perm.el0) << 6)
+            | (u64::from(!perm.exec) << 54);
         self.write_upper(table + ((va >> 12) & 0x1ff) * 8, pa | attributes);
     }
 
     /// Map one guest page at `va` onto guest-physical `pa`, or unmap it.
     pub fn set_page_pa(&mut self, va: u64, pa: Option<u64>, read_only: bool) {
         let table = self.page_table(LOWER_TABLES, va);
+        let perm = PagePerm {
+            read_only,
+            exec: true,
+            el0: el0(),
+        };
         match pa {
-            Some(pa) => self.set_page(table, va, pa, read_only, true, el0()),
+            Some(pa) => self.set_page(table, va, pa, perm),
             None => self.write_upper(table + ((va >> 12) & 0x1ff) * 8, 0),
         }
     }
@@ -673,23 +701,19 @@ impl Vm {
     /// pages.
     fn map_pages(&mut self, root: u64, va: u64, pa: u64, len: u64, read_only: bool) {
         // Every caller maps guest memory, which translated code reaches at EL0.
-        self.map_pages_attr(root, va, pa, len, read_only, true, el0());
+        let perm = PagePerm {
+            read_only,
+            exec: true,
+            el0: el0(),
+        };
+        self.map_pages_attr(root, va, pa, len, perm);
     }
 
     /// [`Self::map_pages`] with the execute permission spelled out.
-    fn map_pages_attr(
-        &mut self,
-        root: u64,
-        va: u64,
-        pa: u64,
-        len: u64,
-        read_only: bool,
-        exec: bool,
-        el0: bool,
-    ) {
+    fn map_pages_attr(&mut self, root: u64, va: u64, pa: u64, len: u64, perm: PagePerm) {
         for page in (0..len).step_by(0x1000) {
             let table = self.page_table(root, va + page);
-            self.set_page(table, va + page, pa + page, read_only, exec, el0);
+            self.set_page(table, va + page, pa + page, perm);
         }
     }
 
@@ -728,7 +752,12 @@ impl Vm {
             }
             .ok_or_else(|| format!("protect_guest: {at:#x} is not mapped"))?;
             let table = self.page_table(LOWER_TABLES, at);
-            self.set_page(table, at, pa, !writable, true, el0());
+            let perm = PagePerm {
+                read_only: !writable,
+                exec: true,
+                el0: el0(),
+            };
+            self.set_page(table, at, pa, perm);
         }
         Ok(())
     }
@@ -762,9 +791,11 @@ impl Vm {
             UPPER + VECTORS,
             MEM_SIZE + VECTORS,
             0x1000,
-            true,
-            true,
-            false,
+            PagePerm {
+                read_only: true,
+                exec: true,
+                el0: false,
+            },
         );
     }
 
@@ -782,39 +813,45 @@ impl Vm {
         let _tables = shared.mirror();
         let slot = self.slot;
         let shadow = Self::slot_base(SHADOW_BASE, SHADOW_STRIDE, slot);
-        for (from, len, read_only, exec, el0) in [
+        for (from, len, perm) in [
             (
                 Self::slot_base(TABLE_BASE, TABLE_STRIDE, slot),
                 TABLE_STRIDE,
-                true,
-                false,
-                el0(),
+                PagePerm {
+                    read_only: true,
+                    exec: false,
+                    el0: el0(),
+                },
             ),
             (
                 shadow + SHADOW_GUARD,
                 SHADOW_STRIDE - SHADOW_GUARD,
-                false,
-                false,
-                el0(),
+                PagePerm {
+                    read_only: false,
+                    exec: false,
+                    el0: el0(),
+                },
             ),
-            (self.vector_area(), 0x1000, false, false, false),
+            (
+                self.vector_area(),
+                0x1000,
+                PagePerm {
+                    read_only: false,
+                    exec: false,
+                    el0: false,
+                },
+            ),
             (
                 Self::slot_base(CODE_BASE, CODE_STRIDE, slot),
                 CODE_STRIDE,
-                true,
-                true,
-                el0(),
+                PagePerm {
+                    read_only: true,
+                    exec: true,
+                    el0: el0(),
+                },
             ),
         ] {
-            self.map_pages_attr(
-                UPPER_TABLES,
-                UPPER + from,
-                MEM_SIZE + from,
-                len,
-                read_only,
-                exec,
-                el0,
-            );
+            self.map_pages_attr(UPPER_TABLES, UPPER + from, MEM_SIZE + from, len, perm);
         }
     }
 
@@ -893,6 +930,21 @@ impl Vm {
     /// this one included, then flushes at its next [`Vm::resume`].
     pub fn publish_stage1(&self) {
         self.shared.stage1.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The generation of translation drops, for an engine that keeps its own
+    /// translations and has to notice a peer's.
+    pub fn code_generation(&self) -> u64 {
+        self.shared.code.load(Ordering::Acquire)
+    }
+
+    /// Publish that guest code bytes in a range may have changed, so every
+    /// peer drops the translations it holds for them.
+    ///
+    /// Release, pairing with the Acquire in [`Vm::code_generation`]: a thread
+    /// that observes the bump must also observe the bytes the bump is about.
+    pub fn publish_code_generation(&self) {
+        self.shared.code.fetch_add(1, Ordering::Release);
     }
 
     /// [`Vm::tlbi_all`] without disturbing what this vCPU was about to do.
