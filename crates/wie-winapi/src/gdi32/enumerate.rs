@@ -200,10 +200,9 @@ fn build_items(
     filter: Option<&str>,
     charset: u8,
 ) -> Result<Vec<EnumItem>> {
-    let _t0 = std::time::Instant::now();
-    let _families = system_family_names();
-    let mut items = Vec::with_capacity(_families.len().min(1024));
-    for family in _families {
+    let families = system_family_names();
+    let mut items = Vec::with_capacity(families.len().min(1024));
+    for family in families {
         if let Some(f) = filter
             && !family.to_lowercase().contains(&f.to_lowercase())
         {
@@ -211,6 +210,8 @@ fn build_items(
         }
         // Zero-copy metrics: enumerate must not load (and copy) every system
         // face into an owned FontArc just to report a TEXTMETRIC per family.
+        // `enum_family_metrics` caches per family, so a repeated enumeration
+        // serves the whole list without reopening any face file.
         if let Some(metrics) = enum_family_metrics(&family) {
             items.push(EnumItem {
                 log_font: make_logfont(&family, charset),
