@@ -4,7 +4,9 @@ Measured 2026-11-29 on Apple silicon, release build, **VM backend only**
 (`WIE_CPU=vm`; the JIT and the iced interpreter are out of scope here). The two
 guests were profiled at the same time on one host at load 3–6, so absolute
 latencies are upper bounds and the ratios are the part to trust. Every number
-below is measured unless marked *inferred*.
+below is measured unless marked *inferred*. The sweep across every micro guest
+and 7-Zip, with the cross-workload ranking, is in
+[perf-backlog.md](perf-backlog.md).
 
 How the numbers were taken:
 
