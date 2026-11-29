@@ -260,15 +260,26 @@ pub struct WindowRevisions {
 /// takes channel → big, so no deadlock is possible.
 ///
 /// Wake gating: `published_seq` counts publishes (guest side), `taken_seq`
-/// counts host takes. A publish fires the wake callback only when every
-/// frame published before it has already been taken (`prev == taken`) — the
-/// host is idle, so without a wake it would never look again. When frames are
-/// still pending the host already has a redraw in flight whose take drains
-/// the latest slot (latest-wins), so skipping the wake caps the Frame-event
-/// rate at the host's drain rate instead of the guest's publish rate. The
-/// one race (a publish landing between the host's take and the end of its
-/// redraw pass) is closed host-side by re-requesting a redraw when
+/// counts host takes of a frame it had not been handed before. A publish fires
+/// the wake callback only when every frame published before it has already
+/// been taken — the host is idle, so without a wake it would never look again.
+/// When frames are still pending the host already has a redraw in flight whose
+/// take drains the latest slot (latest-wins), so skipping the wake caps the
+/// Frame-event rate at the host's drain rate instead of the guest's publish
+/// rate. The one race (a publish landing between the host's take and the end
+/// of its redraw pass) is closed host-side by re-requesting a redraw when
 /// [`Self::pending_frames`] is nonzero after a take.
+///
+/// A take of a slot the host has already been handed is free: the presenter
+/// still gets the frame (its `Arc::ptr_eq` skip needs it) but the counter does
+/// not move, because that frame is not pending anything. Counting those takes
+/// let `taken_seq` run ahead of `published_seq` — every caret-blink redraw did
+/// one — and from then on `prev == taken` was false for a publish that had
+/// nothing pending, so its wake was dropped and the pixels waited for the next
+/// repaint the guest made on its own (measured on Notepad: two of five typed
+/// characters reached the screen 200-270 ms late). The gate compares
+/// `taken >= prev` for the same reason: a counter that has run ahead means the
+/// host is idle, never that it has work left.
 pub struct PresentChannel {
     inner: Mutex<ChannelInner>,
     published_seq: AtomicU64,
@@ -285,10 +296,21 @@ pub struct PresentChannel {
     pub(crate) window_mirror: Mutex<window_mirror::WindowMirror>,
 }
 
+/// One latest-wins slot: the frame and whether the host has been handed it.
+///
+/// The flag is what keeps [`PresentChannel::taken_seq`] a count of *pending*
+/// frames drained rather than of take calls. A repeat take is normal — the
+/// presenter re-reads the slot on every redraw, and most redraws (a caret
+/// blink, a coalesced request) carry no new publish — so it is free.
+struct LatestFrame {
+    frame: SurfaceFrame,
+    taken: bool,
+}
+
 struct ChannelInner {
     /// The latest published frame per HWND (latest-wins slot; the host takes
     /// a cheap `Arc` clone of the pixels).
-    latest: ahash::HashMap<crate::handles::Hwnd, SurfaceFrame>,
+    latest: ahash::HashMap<crate::handles::Hwnd, LatestFrame>,
     /// Spare buffers recycled by the presenter after a frame is superseded,
     /// handed back to the guest paint side so `ensure_surface` reuses the
     /// allocation instead of cloning/memset (ADR-0001's zero-alloc loop).
@@ -521,8 +543,8 @@ impl PresentChannel {
 
     /// Publish `frame` into the latest-wins slot. Returns the displaced
     /// previous slot frame (the guest side may reclaim its buffer as a spare)
-    /// and whether the host must be woken (the gate: every earlier publish
-    /// was already taken).
+    /// and whether the host must be woken (the gate: no earlier publish is
+    /// still waiting for a take).
     pub(crate) fn publish_frame(
         &self,
         hwnd: crate::handles::Hwnd,
@@ -530,22 +552,40 @@ impl PresentChannel {
     ) -> (Option<SurfaceFrame>, bool) {
         let prev = {
             let mut inner = self.lock_inner();
-            inner.latest.insert(hwnd, frame)
+            inner
+                .latest
+                .insert(
+                    hwnd,
+                    LatestFrame {
+                        frame,
+                        taken: false,
+                    },
+                )
+                .map(|slot| slot.frame)
         };
         let prev_seq = self.published_seq.fetch_add(1, Ordering::Relaxed);
         let taken = self.taken_seq.load(Ordering::Relaxed);
-        (prev, prev_seq == taken)
+        (prev, taken >= prev_seq)
     }
 
     /// Take the latest frame for `hwnd`, if any — the presenter's per-frame
-    /// read path. Bumps the take counter so the publish gate sees the drain.
+    /// read path. A frame the host has not been handed yet bumps the take
+    /// counter, so the publish gate sees the drain; re-reading the same frame
+    /// (most redraws) leaves it alone.
     #[must_use]
     pub fn take_frame(&self, hwnd: crate::handles::Hwnd) -> Option<SurfaceFrame> {
-        let frame = {
-            let inner = self.lock_inner();
-            inner.latest.get(&hwnd).cloned()
+        let (frame, first_take) = {
+            let mut inner = self.lock_inner();
+            match inner.latest.get_mut(&hwnd) {
+                Some(slot) => {
+                    let first_take = !slot.taken;
+                    slot.taken = true;
+                    (Some(slot.frame.clone()), first_take)
+                }
+                None => (None, false),
+            }
         };
-        if frame.is_some() {
+        if first_take {
             self.taken_seq.fetch_add(1, Ordering::Relaxed);
         }
         frame

@@ -855,3 +855,48 @@ fn partial_hand_back_still_carries_the_previous_frame() {
         "a partial painter reads the base, so the hand-back keeps it"
     );
 }
+
+/// A redraw that re-reads a frame the host already presented must not consume
+/// the wake of the *next* publish.
+///
+/// This is the Notepad typing latency, pinned: the presenter re-takes the
+/// latest slot on every redraw it is asked for (a caret blink, a coalesced
+/// request), and counting those takes as drains let `taken_seq` run ahead of
+/// `published_seq`. Every publish after that compared `prev == taken` false —
+/// nothing was in fact pending — so its wake was dropped and the pixels waited
+/// for the guest's next self-made repaint (measured: two of five typed
+/// characters arrived 200-270 ms late).
+#[test]
+fn re_taking_a_presented_frame_leaves_the_next_publish_woken() {
+    let channel = super::PresentChannel::new();
+    let hwnd = Hwnd::from(0x77);
+
+    let mut frame = empty_frame();
+    frame.width = 4;
+    frame.height = 2;
+    frame.stride = 4;
+    frame.pixels = Arc::new(vec![0x0011_2233; 8]);
+
+    let (_, wake) = channel.publish_frame(hwnd, frame.clone());
+    assert!(wake, "the first publish has nothing pending and wakes");
+    assert!(channel.take_frame(hwnd).is_some(), "the presenter takes it");
+    assert_eq!(channel.pending_frames(), 0, "nothing is pending");
+
+    // Two redraws with no publish behind them — exactly what a caret blink
+    // and a coalesced request look like. Both get the frame back (the
+    // `Arc::ptr_eq` present-skip needs it) and neither is a drain.
+    assert!(
+        channel.take_frame(hwnd).is_some(),
+        "a re-take returns the frame"
+    );
+    assert!(channel.take_frame(hwnd).is_some(), "and again");
+    assert_eq!(channel.pending_frames(), 0, "a re-take is not a drain");
+
+    let (_, wake) = channel.publish_frame(hwnd, frame.clone());
+    assert!(
+        wake,
+        "a publish with nothing pending must wake the presenter, whatever the \
+         host did with the frame before it"
+    );
+    assert_eq!(channel.pending_frames(), 1, "and only now is one pending");
+}
