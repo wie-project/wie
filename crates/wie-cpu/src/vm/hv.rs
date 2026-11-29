@@ -63,7 +63,13 @@ const CODE_STRIDE: u64 = 0x40_0000;
 const VECTOR_BASE: u64 = 0x1000;
 const TABLE_BASE: u64 = 0x1_0000;
 const SHADOW_BASE: u64 = TABLE_BASE + SLOTS as u64 * TABLE_STRIDE;
-const CODE_BASE: u64 = SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE;
+/// One unmapped page between the shadow stack and the code cache: the stack
+/// overflows *down* into the page below the block, and a `ret` past the sentinel
+/// walks *up*. Without this page that walk reads the code cache as saved pairs,
+/// and a pair that happens to match the guest's own return address jumps to two
+/// instruction words read as an address (`recursion past the shadow stack`
+/// caught it). Both ends now fault, and both are inside [`Vm::is_shadow_guard`].
+const CODE_BASE: u64 = SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE + 0x1000;
 
 /// Stubs behind the vectors that move `v0`..`v15`, which FFI cannot pass.
 const LOAD_VECTORS: u64 = 0x800;
@@ -110,7 +116,29 @@ const FAR_EL1: u16 = 0xc300;
 const MAIR_EL1: u16 = 0xc510;
 const VBAR_EL1: u16 = 0xc600;
 const SP_EL1: u16 = 0xe208;
+const SP_EL0: u16 = 0xc208;
 const FAULT_HVC: u64 = 0xfe;
+
+/// Guest code runs at EL0 (`WIE_VM_EL0=1`), which is the only free form of the
+/// upper-half guard: with `AP[1]` clear on the translator's pages and set on the
+/// guest's, the hardware refuses a translated access to the code cache, the
+/// lookup table or the shadow stack, for every access size and for SIMD as well,
+/// at no cost in the translation. The three things translated code must still
+/// reach are mapped EL0 too — the table read-only, the cache read-only and
+/// executable, the shadow stack read-write — so what this takes away from a guest
+/// is exactly the addresses it has no business naming: the vectors and the
+/// per-vCPU vector area stay EL1.
+#[must_use]
+pub fn el0() -> bool {
+    crate::a64::el0_guest()
+}
+
+/// `PSTATE` for translated code: EL0t (or EL1h) with interrupts masked and
+/// `SSBS`, carrying the guest's condition flags.
+#[must_use]
+fn pstate(nzcv: u64) -> u64 {
+    (if el0() { 0x3c0 } else { 0x3c5 }) | (1 << 12) | (nzcv & 0xF000_0000)
+}
 /// The intermediate-physical granule `hv_vm_map` works in: the default 16 KiB,
 /// kept on purpose — see [`Vm::attach_host`].
 pub const IPA_GRANULE: u64 = 0x4000;
@@ -306,8 +334,8 @@ impl Vm {
     /// calling thread, in a slot of its own.
     ///
     /// The machine itself — stage 2, stage 1, the per-slot regions — already
-    /// exists: what is per-vCPU is the vCPU, its system registers, its slot's
-    /// lookup table, and the bounds of its code cache in `x23`/`x24`.
+    /// exists: what is per-vCPU is the vCPU, its system registers and its slot's
+    /// lookup table.
     ///
     /// # Errors
     /// All [`SLOTS`] are taken, or this thread already has a vCPU
@@ -366,10 +394,6 @@ impl Vm {
         let cpsr = self.get(REG_CPSR)?;
         self.set(REG_CPSR, cpsr | (1 << 12))?;
         self.tlbi_stub()?;
-        // The fast-return guard's bounds, in the two registers the translator
-        // never writes: `ret` may only jump inside the code cache.
-        self.set(23, self.code_address(0))?;
-        self.set(24, CODE_STRIDE)?;
         // This slot's lookup table starts empty; no other slot's does.
         self.reset_table();
         Ok(())
@@ -536,11 +560,24 @@ impl Vm {
         table
     }
 
-    /// Write the page descriptor for `va`: 4 KiB page, inner shareable, access
-    /// flag set, and AP[2] when the page is read-only — which applies at EL1
-    /// too, so a guest store there faults.
-    fn set_page(&mut self, table: u64, va: u64, pa: u64, read_only: bool) {
-        let attributes = 3 | (3 << 8) | (1 << 10) | (u64::from(read_only) << 7);
+    /// Write a page descriptor: 4 KiB page, inner shareable, access flag set,
+    /// AP[2] when the page is read-only (which applies at EL1 too, so a guest
+    /// store there faults) and `XN` when it must not be executed.
+    ///
+    /// `XN` is what confines execution to the code cache: a forged `x30` — the
+    /// guest *can* write the shadow stack — then faults instead of running
+    /// whatever lives at that address, which is why `ret` no longer pays for an
+    /// explicit range check.
+    fn set_page(&mut self, table: u64, va: u64, pa: u64, read_only: bool, exec: bool, el0: bool) {
+        // `AP[1]` is the EL0 permission: clear means EL1-only, which is what
+        // refuses a translated access to the translator's own memory (see
+        // [`el0`]).
+        let attributes = 3
+            | (3 << 8)
+            | (1 << 10)
+            | (u64::from(read_only) << 7)
+            | (u64::from(el0) << 6)
+            | (u64::from(!exec) << 54);
         self.write_upper(table + ((va >> 12) & 0x1ff) * 8, pa | attributes);
     }
 
@@ -548,7 +585,7 @@ impl Vm {
     pub fn set_page_pa(&mut self, va: u64, pa: Option<u64>, read_only: bool) {
         let table = self.page_table(LOWER_TABLES, va);
         match pa {
-            Some(pa) => self.set_page(table, va, pa, read_only),
+            Some(pa) => self.set_page(table, va, pa, read_only, true, el0()),
             None => self.write_upper(table + ((va >> 12) & 0x1ff) * 8, 0),
         }
     }
@@ -582,9 +619,24 @@ impl Vm {
     /// Map `[va, va + len)` of the half rooted at `root` to `pa`, in 4 KiB
     /// pages.
     fn map_pages(&mut self, root: u64, va: u64, pa: u64, len: u64, read_only: bool) {
+        // Every caller maps guest memory, which translated code reaches at EL0.
+        self.map_pages_attr(root, va, pa, len, read_only, true, el0());
+    }
+
+    /// [`Self::map_pages`] with the execute permission spelled out.
+    fn map_pages_attr(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        len: u64,
+        read_only: bool,
+        exec: bool,
+        el0: bool,
+    ) {
         for page in (0..len).step_by(0x1000) {
             let table = self.page_table(root, va + page);
-            self.set_page(table, va + page, pa + page, read_only);
+            self.set_page(table, va + page, pa + page, read_only, exec, el0);
         }
     }
 
@@ -623,7 +675,7 @@ impl Vm {
             }
             .ok_or_else(|| format!("protect_guest: {at:#x} is not mapped"))?;
             let table = self.page_table(LOWER_TABLES, at);
-            self.set_page(table, at, pa, !writable);
+            self.set_page(table, at, pa, !writable, true, el0());
         }
         Ok(())
     }
@@ -647,19 +699,48 @@ impl Vm {
         // Everything but the shadow stack is read-only to the guest: a stray
         // store through an upper address faults instead of patching code. The
         // pages around the stack stay unmapped.
-        for (from, to, read_only) in [
-            (VECTORS, VECTORS + 0x1000, true),
-            (TABLE_BASE, TABLE_BASE + SLOTS as u64 * TABLE_STRIDE, true),
-            (SHADOW_BASE, SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE, false),
-            (VECTOR_BASE, VECTOR_BASE + SLOTS as u64 * 0x1000, false),
-            (CODE_BASE, CODE_BASE + SLOTS as u64 * CODE_STRIDE, true),
+        for (from, to, read_only, exec, el0) in [
+            // The vectors must execute: the host runs its register stubs there.
+            (VECTORS, VECTORS + 0x1000, true, true, false),
+            // Nothing else but the cache may be entered, so `XN` keeps a forged
+            // `x30` from running code or data outside it.
+            (
+                TABLE_BASE,
+                TABLE_BASE + SLOTS as u64 * TABLE_STRIDE,
+                true,
+                false,
+                el0(),
+            ),
+            (
+                SHADOW_BASE,
+                SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE,
+                false,
+                false,
+                el0(),
+            ),
+            (
+                VECTOR_BASE,
+                VECTOR_BASE + SLOTS as u64 * 0x1000,
+                false,
+                false,
+                false,
+            ),
+            (
+                CODE_BASE,
+                CODE_BASE + SLOTS as u64 * CODE_STRIDE,
+                true,
+                true,
+                el0(),
+            ),
         ] {
-            self.map_pages(
+            self.map_pages_attr(
                 UPPER_TABLES,
                 UPPER + from,
                 MEM_SIZE + from,
                 to - from,
                 read_only,
+                exec,
+                el0,
             );
         }
     }
@@ -669,13 +750,23 @@ impl Vm {
         for entry in 0..16 {
             self.write_code(VECTORS + entry * 0x80, &stub);
         }
+        if el0() {
+            // Every exception from translated code arrives here (EL0 -> EL1),
+            // and the host has to both see it and be able to resume *in* the
+            // guest: the `hvc` leaves to the hypervisor with the syndrome still
+            // in `ESR_EL1`, and the `eret` that follows returns to the
+            // instruction after the guest's `svc` when the host resumes.
+            let relay = [0xD400_0002 | (FAULT_HVC as u32) << 5, Self::ERET];
+            self.write_code(VECTORS + 0x400, &relay);
+        }
     }
 
     fn build_vector_stubs(&mut self) {
         // `ldr`/`str qN, [x17, #N * 16]`, then `br x16` or `hvc`.
         let moves = |base: u32| (0..16).map(move |n| base | (n << 10) | (17 << 5) | n);
         let mut load: Vec<u32> = moves(0x3DC0_0000).collect();
-        load.push(0xD61F_0200);
+        // `br x16` runs the unit at this stub's own EL; `eret` drops to EL0.
+        load.push(if el0() { Self::ERET } else { 0xD61F_0200 });
         self.write_code(LOAD_VECTORS, &load);
         let mut save: Vec<u32> = moves(0x3D80_0000).collect();
         save.push(0xD400_0002 | u32::from(VECTORS_SAVED) << 5);
@@ -691,6 +782,9 @@ impl Vm {
     /// `0x800` load `v0`..`v15` then `br x16`, `0x900` save `v0`..`v15`,
     /// `0xa00` flush the TLB, `0xb00` load `v0`..`v15` and stop.
     const TLBI_STUB: u64 = 0xA00;
+
+    /// `eret`: return to `ELR_EL1` with `SPSR_EL1`, i.e. into the guest at EL0.
+    const ERET: u32 = 0xD69F_03E0;
 
     /// `dsb ishst; tlbi vmalle1is; dsb ish; isb; hvc #TLBI_HVC`, assembled with
     /// `clang -arch arm64`.
@@ -771,15 +865,29 @@ impl Vm {
         let sentinel = self.shadow_sentinel();
         self.write_upper(sentinel, 0);
         self.write_upper(sentinel + 8, u64::MAX);
-        self.set_sys(SP_EL1, UPPER + sentinel)
+        self.set_sys(if el0() { SP_EL0 } else { SP_EL1 }, UPPER + sentinel)
     }
 
-    /// The shadow return stack pointer (`SP_EL1`), for diagnostics.
+    /// The shadow return stack pointer, for diagnostics.
     pub fn shadow_pointer(&self) -> Result<u64, String> {
-        self.sys(SP_EL1)
+        self.sys(if el0() { SP_EL0 } else { SP_EL1 })
     }
 
     /// True when `far` is in a page around the shadow stack.
+    /// True when a fault is a `ret` through a forged shadow pair: an
+    /// instruction abort (ESR `EC` = 0x21) at the very address that was in
+    /// `x30`, i.e. at the value the `ret` jumped to.
+    ///
+    /// This is what replaced the range check `ret` used to pay for. Every page of
+    /// the upper half but the code cache is mapped `XN` (see [`Vm::set_page`]), so
+    /// a forged return address faults here instead of running, and the caller
+    /// recovers by looking up the guest address the pair carried in `x17` — the
+    /// same resolution `ret`'s mismatch path does.
+    #[must_use]
+    pub fn is_wild_return(syndrome: u64, far: u64, lr: u64) -> bool {
+        matches!(syndrome >> 26, 0x20 | 0x21) && far == lr
+    }
+
     pub fn is_shadow_guard(far: u64) -> bool {
         let at = far.wrapping_sub(UPPER);
         let low = SHADOW_BASE;
@@ -799,9 +907,18 @@ impl Vm {
         self.set(16, pc)?;
         self.set(17, UPPER + self.vector_area())?;
         self.set(REG_PC, UPPER + LOAD_VECTORS)?;
-        // EL1h, interrupts masked, SSBS. Without SSBS loads wait for older
-        // stores, and store/reload code runs 2x slower than outside the VM.
-        self.set(REG_CPSR, 0x3c5 | (1 << 12) | regs.nzcv)?;
+        // Interrupts masked, SSBS. Without SSBS loads wait for older stores, and
+        // store/reload code runs 2x slower than outside the VM.
+        if el0() {
+            // The load-vectors stub runs at EL1 and `eret`s into the guest, so
+            // the address to start at is `ELR_EL1` and the PSTATE to return to
+            // is `SPSR_EL1` — EL0t here.
+            self.set_sys(ELR_EL1, pc)?;
+            self.set_sys(SPSR_EL1, pstate(regs.nzcv))?;
+            self.set(REG_CPSR, 0x3c5 | (1 << 12) | regs.nzcv)?;
+        } else {
+            self.set(REG_CPSR, pstate(regs.nzcv))?;
+        }
         self.reset_shadow_stack()
     }
 
@@ -837,7 +954,7 @@ impl Vm {
     /// `PSTATE.SSBS` — without it store/reload code runs at half speed.
     pub fn enter_host(&mut self, host: u64, nzcv: u64) -> Result<(), String> {
         self.set(REG_PC, host)?;
-        self.set(REG_CPSR, 0x3c5 | (1 << 12) | (nzcv & 0xF000_0000))
+        self.set(REG_CPSR, pstate(nzcv))
     }
 
     /// Enter one of this module's stubs at upper offset `at`.
@@ -941,8 +1058,16 @@ impl Vm {
             break info.syndrome & 0xffff;
         };
         if syndrome == FAULT_HVC {
+            let esr = self.sys(ESR_EL1)?;
+            // At EL0 the guest's exit is an `svc`, relayed through the vector
+            // entry: `EC` 0x15 is that trap and its immediate is the kind. Any
+            // other syndrome is a real fault, which `Exit::Fault` names from the
+            // same registers as an exception taken at EL1 would.
+            if el0() && esr >> 26 == 0x15 {
+                return Ok(Exit::Call((esr & 0xffff) as u16, self.get(16)?));
+            }
             return Ok(Exit::Fault {
-                syndrome: self.sys(ESR_EL1)?,
+                syndrome: esr,
                 pc: self.sys(ELR_EL1)?,
                 far: self.sys(FAR_EL1)?,
             });
