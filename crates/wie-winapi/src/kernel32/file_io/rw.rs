@@ -2,10 +2,10 @@ use crate::console::stdin::refill_stdin_from_host;
 
 use super::{
     Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_READ_FAULT, FAKE_STDERR_HANDLE,
-    FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, HandlerContext, OpenGuestFile, Result,
-    WinApiHandlerResult, find_open_file, find_open_file_mut, guest_basename, is_main_module_path,
-    is_open_file_handle, maybe_promote_open_file_to_streaming, paths_match_guest,
-    persist_open_file_to_host, read_stack_u64, write_guest_u32,
+    FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, HandlerContext, Result, WinApiHandlerResult,
+    find_open_file, find_open_file_mut, guest_basename, is_main_module_path, is_open_file_handle,
+    maybe_promote_open_file_to_streaming, paths_match_guest, persist_open_file_to_host,
+    read_stack_u64, write_guest_u32,
 };
 
 pub(crate) fn is_console_output_handle(handle: u64) -> bool {
@@ -23,16 +23,22 @@ pub(crate) fn write_host_console_handle(handle: u64, bytes: &[u8]) {
 }
 /// Read up to `dst.len()` bytes at `cursor` from the handle's cached stream, or
 /// from the host path when no stream is cached. Returns the byte count.
+///
+/// `host` is only consulted when `cached` is `None`, so the streaming hot loop
+/// (stream always cached) can pass the path straight from the open-file record
+/// without carrying it — or a clone of it — past the record's borrow.
 fn read_into_host(
     cached: &Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
-    host: &std::path::Path,
+    host: Option<&std::path::Path>,
     cursor: u64,
     dst: &mut [u8],
 ) -> usize {
     if let Some(file) = cached {
         crate::vfs::cached_read_at(file, cursor, dst).unwrap_or(0)
-    } else {
+    } else if let Some(host) = host {
         crate::vfs::host_read_at(host, cursor, dst).unwrap_or(0)
+    } else {
+        0
     }
 }
 
@@ -142,68 +148,77 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     crate::kernel32::file_stages::count_read(slotted, bytes_to_read);
 
     if streaming {
-        let (host_path, cursor_before, path) = {
-            let open_file =
-                find_open_file(state, handle).context("open file vanished during ReadFile")?;
-            (
-                open_file.host_path.clone(),
-                open_file.cursor,
-                open_file.path.clone(),
-            )
-        };
-        let Some(host) = host_path else {
-            state.process.last_error = ERROR_INVALID_HANDLE;
-            return ctx.finish(0);
-        };
-        // Cache an open `File` per handle so streaming ReadFile loops don't
-        // reopen the host file on every 64 KiB chunk.
-        let cached = state
-            .file_io
-            .cached_streams
-            .get(&handle)
-            .cloned()
-            .or_else(|| {
-                let f = crate::vfs::open_stream_cached(&host).ok()?;
-                state.file_io.cached_streams.insert(handle, f.clone());
-                Some(f)
-            });
-        // Read straight into guest memory when the destination is one mapped,
-        // writable span. The old shape allocated `requested` bytes, let libc
-        // zero them, read into them, truncated to `n` and then copied the
-        // result into the guest: three passes per chunk over a buffer whose
-        // first memset was thrown away. `host_slice_mut` denies executable
-        // spans (so no SMC invalidation is owed), and a span that is not
-        // resolvable — multi-arena, or nothing mapped — falls back to the
-        // bounce buffer below.
-        //
-        // The probe and the use are two calls because the returned borrow must
-        // end before the fallback can touch `engine` mutably again.
-        let direct = requested > 0 && engine.host_slice_mut(buffer_va, requested).is_some();
-        let n = if direct {
-            let dst = engine
-                .host_slice_mut(buffer_va, requested)
-                .unwrap_or(&mut []);
-            read_into_host(&cached, &host, cursor_before, dst)
-        } else {
-            let mut bounce = vec![0_u8; requested];
-            let n = read_into_host(&cached, &host, cursor_before, &mut bounce);
-            if n > 0 {
-                let head = bounce.get(..n).context("ReadFile bounce bounds")?;
-                engine
-                    .mem_write(buffer_va, head)
-                    .context("failed to write ReadFile stream bytes")?;
+        // One `open_files` lookup serves the whole streaming call: the borrow
+        // is held across the read, so the cursor is written back through it
+        // instead of a second lookup, and the main-module verdict is computed
+        // against the borrowed path (neither side can change during the read).
+        // The paths are `Arc`s, so nothing here allocates: the stream cache
+        // clone is a refcount bump and the host path is only read, never
+        // copied — the hot loop (16385 reads for a 512 MiB 7-Zip hash) does
+        // one table lookup plus the pread.
+        let (is_main, cursor_after) = {
+            let open_file = state
+                .file_io
+                .open_files
+                .get_mut(&handle)
+                .context("open file vanished during ReadFile")?;
+            let is_main = paths_match_guest(&open_file.path, &state.process.main_module_path)
+                || guest_basename(&open_file.path)
+                    .eq_ignore_ascii_case(&state.process.main_module_file_name);
+            let Some(host) = open_file.host_path.as_deref() else {
+                state.process.last_error = ERROR_INVALID_HANDLE;
+                return ctx.finish(0);
+            };
+            let cursor_before = open_file.cursor;
+            // Cache an open `File` per handle so streaming ReadFile loops don't
+            // reopen the host file on every 64 KiB chunk.
+            let cached = state
+                .file_io
+                .cached_streams
+                .get(&handle)
+                .cloned()
+                .or_else(|| {
+                    let f = crate::vfs::open_stream_cached(host).ok()?;
+                    state.file_io.cached_streams.insert(handle, f.clone());
+                    Some(f)
+                });
+            // Read straight into guest memory when the destination is one mapped,
+            // writable span. The old shape allocated `requested` bytes, let libc
+            // zero them, read into them, truncated to `n` and then copied the
+            // result into the guest: three passes per chunk over a buffer whose
+            // first memset was thrown away. `host_slice_mut` denies executable
+            // spans (so no SMC invalidation is owed), and a span that is not
+            // resolvable — multi-arena, or nothing mapped — falls back to the
+            // bounce buffer below.
+            //
+            // The probe and the use are two calls because the returned borrow must
+            // end before the fallback can touch `engine` mutably again.
+            let direct = requested > 0 && engine.host_slice_mut(buffer_va, requested).is_some();
+            let n = if direct {
+                let dst = engine
+                    .host_slice_mut(buffer_va, requested)
+                    .unwrap_or(&mut []);
+                read_into_host(&cached, Some(host), cursor_before, dst)
+            } else {
+                let mut bounce = vec![0_u8; requested];
+                let n = read_into_host(&cached, Some(host), cursor_before, &mut bounce);
+                if n > 0 {
+                    let head = bounce.get(..n).context("ReadFile bounce bounds")?;
+                    engine
+                        .mem_write(buffer_va, head)
+                        .context("failed to write ReadFile stream bytes")?;
+                }
+                n
+            };
+            let cursor_after = cursor_before.saturating_add(u64::try_from(n).unwrap_or(0));
+            open_file.cursor = cursor_after;
+            if bytes_read_va != 0 {
+                write_guest_u32(engine, bytes_read_va, u32::try_from(n).unwrap_or(0))?;
             }
-            n
+            (is_main, cursor_after)
         };
-        if let Some(open_file) = find_open_file_mut(state, handle) {
-            open_file.cursor = cursor_before.saturating_add(u64::try_from(n).unwrap_or(0));
-        }
-        if bytes_read_va != 0 {
-            write_guest_u32(engine, bytes_read_va, u32::try_from(n).unwrap_or(0))?;
-        }
-        if is_main_module_path(state, &path) {
-            state.file_io.executable_file_cursor =
-                cursor_before.saturating_add(u64::try_from(n).unwrap_or(0));
+        if is_main {
+            state.file_io.executable_file_cursor = cursor_after;
         }
         state.process.last_error = 0;
     } else {
@@ -337,7 +352,10 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         return ctx.finish(0);
     }
 
-    let success = is_open_file_handle(state, handle);
+    // One lookup decides both the handle's validity and its streaming flag.
+    let found = find_open_file(state, handle);
+    let success = found.is_some();
+    let streaming = found.is_some_and(|f| f.streaming);
 
     if success {
         let write_len =
@@ -350,10 +368,17 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
                 .context("failed to read WriteFile source buffer")?;
         }
 
-        let streaming = find_open_file(state, handle).is_some_and(|f| f.streaming);
         let (path, cursor_before, cursor_after, file_size) = if streaming {
-            let open_file =
-                find_open_file(state, handle).context("open file vanished during WriteFile")?;
+            // One `open_files` lookup held across the write: the cursor
+            // write-back and the size read go through the same borrow instead
+            // of two more lookups, the stream cache clone is a refcount bump,
+            // and the paths are `Arc`s — the streaming hot loop (1391 writes
+            // for a 64 MiB 7-Zip archive) allocates nothing per call.
+            let open_file = state
+                .file_io
+                .open_files
+                .get_mut(&handle)
+                .context("open file vanished during WriteFile")?;
             let host = open_file
                 .host_path
                 .clone()
@@ -382,10 +407,8 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
             let cursor_after = cursor_before
                 .checked_add(write_len_u64)
                 .context("WriteFile cursor overflow")?;
-            if let Some(open_file) = find_open_file_mut(state, handle) {
-                open_file.cursor = cursor_after;
-            }
-            let file_size = find_open_file(state, handle).map_or(0, OpenGuestFile::size);
+            open_file.cursor = cursor_after;
+            let file_size = open_file.size();
             (path, cursor_before, cursor_after, file_size)
         } else {
             let open_file =
