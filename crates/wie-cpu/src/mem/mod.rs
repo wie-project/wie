@@ -257,6 +257,15 @@ impl GuestMemory {
         Some((host as usize, writable))
     }
 
+    /// Committed guest VA ranges inside `[va, end)`, page aligned.
+    pub(crate) fn committed_ranges(&self, va: u64, end: u64) -> Vec<(u64, u64)> {
+        self.pages
+            .committed_ranges(va >> 12, end >> 12)
+            .into_iter()
+            .map(|(from, to)| (from << 12, to << 12))
+            .collect()
+    }
+
     /// Create guest memory with the sole mmap-arena storage backend.
     #[must_use]
     pub(crate) fn new() -> Self {
