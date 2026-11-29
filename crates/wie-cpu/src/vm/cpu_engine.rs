@@ -977,8 +977,11 @@ impl VmCpu {
         let old = u64::from_le_bytes(buf);
         let src = operand.unwrap_or(1);
         let (result, cf, of, ptmp) = rmw_evaluate(op, old, src, carry_in, width);
-        if guest.write(far, &result.to_le_bytes()[..n]).is_err() {
-            return Ok(false);
+        if let Err(e) = guest.write(far, &result.to_le_bytes()[..n]) {
+            // Both pages of the span were checked writable above, so this is
+            // not a guest fault the interpreter could raise differently — and
+            // declining after a half-written store would apply the op twice.
+            return Err(Self::error("locked rmw store", e));
         }
         drop(guest);
         let nzcv = ((result >> (width - 1) & 1) << 31)
