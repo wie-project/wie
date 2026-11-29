@@ -17,7 +17,15 @@ mod bench;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod cases;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod cases_int;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod cases_sse;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod cases_state;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod check;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod coverage;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod engine;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -28,6 +36,10 @@ mod pe;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // No machine needed, so no entitlement either.
+    if let Some(("coverage", paths)) = args.split_first().map(|(a, b)| (a.as_str(), b)) {
+        return coverage::run(paths);
+    }
     let mut vm = hv::Vm::new()?;
     // The harness owns its guest memory, in the machine's own window.
     vm.map_flat();

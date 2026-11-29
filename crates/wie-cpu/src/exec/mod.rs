@@ -300,6 +300,8 @@ fn execute_one(
         | Mnemonic::Fnclex
         | Mnemonic::Fninit
         | Mnemonic::Finit
+        // The `wait` prefix of `fstsw`/`fstcw`: nothing is pending here.
+        | Mnemonic::Wait
         | Mnemonic::Endbr64
         | Mnemonic::Endbr32
         | Mnemonic::Out
@@ -323,6 +325,13 @@ fn execute_one(
         | Mnemonic::Prefetcht2
         | Mnemonic::Prefetchw
         | Mnemonic::Prefetchwt1 => Ok(()),
+        // The host is weakly ordered, so a guest's fence has to be one here
+        // too. `lfence`/`sfence` order nothing x86 does not already order, and
+        // the same full fence covers them.
+        Mnemonic::Mfence | Mnemonic::Lfence | Mnemonic::Sfence => {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
 
         Mnemonic::Mov => exec_mov(mem, regs, instr),
         Mnemonic::Movzx => exec_movzx(mem, regs, instr, false),
@@ -350,6 +359,7 @@ fn execute_one(
         Mnemonic::Div => exec_div(mem, regs, instr, false),
         Mnemonic::Idiv => exec_div(mem, regs, instr, true),
         Mnemonic::Lzcnt => exec_lzcnt(mem, regs, instr),
+        Mnemonic::Tzcnt => exec_tzcnt(mem, regs, instr),
         // Bsr/Bsf: bit scan reverse / forward — ZF = (src == 0), dst undefined
         // on zero (written 0). The JIT lowers Bsr; iced needs both for
         // fallback blocks (mingw SDL2's video init uses Bsr).
@@ -515,6 +525,7 @@ fn execute_one(
         }
         Mnemonic::Movsq => exec_movs(mem, regs, instr, 8),
         Mnemonic::Lodsb => exec_lods(mem, regs, instr, 1),
+        Mnemonic::Lodsw => exec_lods(mem, regs, instr, 2),
         Mnemonic::Lodsd => exec_lods(mem, regs, instr, 4),
         Mnemonic::Lodsq => exec_lods(mem, regs, instr, 8),
         Mnemonic::Scasb => exec_scas(mem, regs, instr, 1),
@@ -558,7 +569,7 @@ fn execute_one(
         Mnemonic::Punpcklqdq
         | Mnemonic::Punpckhqdq
         | Mnemonic::Unpcklpd
-        | Mnemonic::Unpckhpd => exec_sse_punpck(regs, instr),
+        | Mnemonic::Unpckhpd => exec_sse_punpck(mem, regs, instr),
         Mnemonic::Punpcklbw
         | Mnemonic::Punpcklwd
         | Mnemonic::Punpckldq
@@ -784,7 +795,19 @@ fn execute_one(
         | Mnemonic::Fldcw
         | Mnemonic::Fchs
         | Mnemonic::Fabs
-        | Mnemonic::Fsqrt => {
+        | Mnemonic::Fsqrt
+        | Mnemonic::Fxch
+        | Mnemonic::Fisttp
+        | Mnemonic::Frndint
+        | Mnemonic::Fldpi
+        | Mnemonic::Fldl2e
+        | Mnemonic::Fldl2t
+        | Mnemonic::Fldlg2
+        | Mnemonic::Fldln2
+        | Mnemonic::Fcomi
+        | Mnemonic::Fcomip
+        | Mnemonic::Fucomi
+        | Mnemonic::Fucomip => {
             if x87::exec_x87(mem, regs, instr)? {
                 Ok(())
             } else {
@@ -919,6 +942,24 @@ fn exec_not(
 /// A zero `src` yields the operand width (32/64) — the defined difference
 /// from Bsr. CF = (src == 0); ZF = (result == 0); other flags undefined
 /// (left untouched).
+/// `tzcnt`: the trailing zeros, the width when there is no set bit. `CF` says
+/// the source was zero and `ZF` that the count is. GCC writes `rep bsf`, which
+/// is this encoding, for a plain bit scan.
+fn exec_tzcnt(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 1)?;
+    let bits = regs::size_bits(size);
+    let src = read_op(mem, regs, instr, 1)? & regs::size_mask(size);
+    let result = u64::from(src.trailing_zeros().min(bits));
+    regs.set_flag(Rflags::CF, src == 0);
+    regs.set_flag(Rflags::ZF, result == 0);
+    write_op(mem, regs, instr, 0, result)?;
+    Ok(())
+}
+
 fn exec_lzcnt(
     mem: &GuestMemory,
     regs: &mut RegFile,
@@ -1031,19 +1072,19 @@ impl ShiftCtx {
             ShiftKind::Rcl => {
                 // {CF, dst} as a (width+1)-bit value with CF at bit `width`, rotated left.
                 let total = rot_width;
-                let t = (u128::from(dst) << 1) | u128::from(cf_in);
+                let t = u128::from(dst) | (u128::from(cf_in) << bits);
                 let total_mask = (u128::from(1_u64) << total).wrapping_sub(1);
                 let t = ((t << count_mod) | (t >> (total - count_mod))) & total_mask;
-                let cf_bit = (t >> u32::try_from(bits).unwrap_or(64)) & 1;
+                let cf_bit = (t >> bits) & 1;
                 ((t as u64) & mask, cf_bit != 0)
             }
             ShiftKind::Rcr => {
-                // {CF, dst} rotated right.
+                // The same value rotated right.
                 let total = rot_width;
-                let t = (u128::from(dst) << 1) | u128::from(cf_in);
+                let t = u128::from(dst) | (u128::from(cf_in) << bits);
                 let total_mask = (u128::from(1_u64) << total).wrapping_sub(1);
                 let t = ((t >> count_mod) | (t << (total - count_mod))) & total_mask;
-                let cf_bit = t & 1;
+                let cf_bit = (t >> bits) & 1;
                 ((t as u64) & mask, cf_bit != 0)
             }
         }
@@ -1086,8 +1127,19 @@ fn exec_shift(
         count_masked % rot_width
     };
     if count_mod == 0 {
-        // Flags are untouched, but a 32-bit register destination is still
-        // written, which clears its upper half.
+        // A rotate by a non-zero multiple of the width leaves the value and
+        // still copies the bit it brought round into `CF`.
+        if count_masked != 0 && matches!(kind, ShiftKind::Rol | ShiftKind::Ror) {
+            let value = read_op(mem, regs, instr, 0)? & mask;
+            let bit = if matches!(kind, ShiftKind::Rol) {
+                0
+            } else {
+                bits.saturating_sub(1)
+            };
+            regs.set_flag(Rflags::CF, (value >> bit) & 1 != 0);
+        }
+        // Otherwise flags are untouched, but a 32-bit register destination is
+        // still written, which clears its upper half.
         if size == 4 && instr.op0_kind() == OpKind::Register {
             let value = read_op(mem, regs, instr, 0)?;
             write_op(mem, regs, instr, 0, value & mask)?;
@@ -1267,8 +1319,15 @@ fn exec_xadd(
 
     let dest = read_op(mem, regs, instr, 0)? & mask;
     let sum = dest.wrapping_add(src) & mask;
-    write_op(mem, regs, instr, 0, sum)?;
-    write_op(mem, regs, instr, 1, dest)?;
+    // The destination is written last (`xadd r, r` keeps the sum) — except a
+    // memory one, whose address may use the source register.
+    if instr.op0_kind() == OpKind::Memory {
+        write_op(mem, regs, instr, 0, sum)?;
+        write_op(mem, regs, instr, 1, dest)?;
+    } else {
+        write_op(mem, regs, instr, 1, dest)?;
+        write_op(mem, regs, instr, 0, sum)?;
+    }
     regs::set_add_flags(regs, dest, src, sum, size);
     Ok(())
 }
@@ -1795,20 +1854,8 @@ pub(crate) fn effective_address(regs: &RegFile, instr: &Instruction) -> Result<u
     }
 
     let mut addr = instr.memory_displacement64();
-
-    // FS/GS segment overrides (x64: FS and GS are the only meaningful segments).
-    // Windows x64 uses GS:0 as the per-thread TEB base, which lives at
-    // `regs.gs_base()` — the engine's bound TEB page, NOT a process-wide
-    // constant. When an instruction carries a GS segment prefix, the effective
-    // address is relative to that base, not to address zero.
-    let seg = instr.memory_segment();
-    if seg == Register::GS || seg == Register::FS {
-        addr = addr.wrapping_add(regs.gs_base());
-    }
-    // Non-IP-relative: treat displacement as signed when displ size is set.
-    // iced keeps mem_displ as unsigned bits of the signed field; for pure disp
-    // with base/index, virtual_address adds the raw mem_displ then masks.
-    // Mirror iced's virtual_address path for 64-bit addressing:
+    // Mirror iced's virtual_address path: it adds the raw displacement, then
+    // masks to the address size.
     if base != Register::None {
         addr = addr.wrapping_add(regs.read_reg(base)?);
     }
@@ -1817,6 +1864,20 @@ pub(crate) fn effective_address(regs: &RegFile, instr: &Instruction) -> Result<u
         let scale = u64::from(instr.memory_index_scale());
         let idx_val = regs.read_reg(index)?;
         addr = addr.wrapping_add(idx_val.wrapping_mul(scale));
+    }
+    // A `67h` address wraps at 32 bits.
+    if base.is_gpr32() || index.is_gpr32() {
+        addr &= u64::from(u32::MAX);
+    }
+
+    // FS/GS segment overrides (x64: FS and GS are the only meaningful segments).
+    // Windows x64 uses GS:0 as the per-thread TEB base, which lives at
+    // `regs.gs_base()` — the engine's bound TEB page, NOT a process-wide
+    // constant. The base is added to the offset *after* it has wrapped.
+    // `lea` takes no segment base, whatever its prefix says.
+    let seg = instr.memory_segment();
+    if (seg == Register::GS || seg == Register::FS) && instr.mnemonic() != Mnemonic::Lea {
+        addr = addr.wrapping_add(regs.gs_base());
     }
     Ok(addr)
 }
@@ -1878,4 +1939,43 @@ pub(crate) fn write_mem_value(
         }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod address_size_tests {
+    use super::*;
+    use iced_x86::{Decoder, DecoderOptions};
+
+    fn address_of(code: &[u8], regs: &RegFile) -> u64 {
+        let instr = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE).decode();
+        effective_address(regs, &instr).expect("address")
+    }
+
+    #[test]
+    fn a_32_bit_address_wraps_before_the_segment_base() {
+        let mut regs = RegFile::new();
+        regs.set_gpr_public(1, 0xffff_ffff_ffff_fff0); // rcx
+        regs.set_gpr_public(2, 0x4000_0001); // rdx
+        // `lea rax,[ecx+edx*4+0x20]`
+        assert_eq!(
+            address_of(&[0x67, 0x48, 0x8d, 0x44, 0x91, 0x20], &regs),
+            0x14
+        );
+        // `lea eax,[ecx-8]`: a negative displacement under the same wrap.
+        assert_eq!(address_of(&[0x67, 0x8d, 0x41, 0xf8], &regs), 0xffff_ffe8);
+        // `mov eax,gs:[ecx+0x20]`: the base is added to the wrapped offset.
+        regs.set_gs_base(0x7fff_0000_0000);
+        assert_eq!(
+            address_of(&[0x65, 0x67, 0x8b, 0x41, 0x20], &regs),
+            0x7fff_0000_0010
+        );
+        // A 64-bit address does not wrap.
+        assert_eq!(address_of(&[0x48, 0x8d, 0x41, 0x20], &regs), 0x10);
+        // `lea rax,gs:[ecx+0x20]` takes no segment base.
+        assert_eq!(
+            address_of(&[0x65, 0x67, 0x48, 0x8d, 0x41, 0x20], &regs),
+            0x10
+        );
+    }
 }

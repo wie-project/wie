@@ -74,22 +74,43 @@ pub(super) fn exec_sse_bitwise(
     write_sse_op(mem, regs, instr, 0, r, 16, false)
 }
 
-fn fp32(op: FpOp, a: f32, b: f32) -> f32 {
-    match op {
-        FpOp::Add => a + b,
-        FpOp::Sub => a - b,
-        FpOp::Mul => a * b,
-        FpOp::Div => a / b,
+/// x86's "default NaN", the result of an invalid operation, has the sign bit
+/// set. The host is ARM, whose does not, so an operation that *made* a NaN has
+/// to say so itself. A NaN that came in keeps its own sign.
+fn x86_nan32(result: f32, nan_in: bool) -> f32 {
+    if result.is_nan() && !nan_in {
+        f32::from_bits(0xffc0_0000)
+    } else {
+        result
     }
 }
 
-fn fp64(op: FpOp, a: f64, b: f64) -> f64 {
-    match op {
+fn x86_nan64(result: f64, nan_in: bool) -> f64 {
+    if result.is_nan() && !nan_in {
+        f64::from_bits(0xfff8_0000_0000_0000)
+    } else {
+        result
+    }
+}
+
+fn fp32(op: FpOp, a: f32, b: f32) -> f32 {
+    let result = match op {
         FpOp::Add => a + b,
         FpOp::Sub => a - b,
         FpOp::Mul => a * b,
         FpOp::Div => a / b,
-    }
+    };
+    x86_nan32(result, a.is_nan() || b.is_nan())
+}
+
+fn fp64(op: FpOp, a: f64, b: f64) -> f64 {
+    let result = match op {
+        FpOp::Add => a + b,
+        FpOp::Sub => a - b,
+        FpOp::Mul => a * b,
+        FpOp::Div => a / b,
+    };
+    x86_nan64(result, a.is_nan() || b.is_nan())
 }
 
 /// SSE compare predicate (imm8 0..7). NaN semantics per IEEE-754 as encoded
@@ -206,6 +227,7 @@ pub(super) fn exec_sse_rcp_rsqrt(
         let shift = (lane * esize * 8) as u32;
         let a = f32::from_bits(((src >> shift) & 0xffff_ffff) as u32);
         let v = if recip_sqrt { 1.0 / a.sqrt() } else { 1.0 / a };
+        let v = x86_nan32(v, a.is_nan());
         result |= (u128::from(v.to_bits())) << shift;
     }
 
@@ -236,12 +258,12 @@ pub(super) fn exec_sse_movmsk(
     instr: &Instruction,
     double: bool,
 ) -> Result<(), StepExecError> {
-    let src = read_sse_op(mem, regs, instr, 1, 16)? as u64;
+    let src = read_sse_op(mem, regs, instr, 1, 16)?;
     let (lanes, esize_bits) = if double { (2_usize, 64_u64) } else { (4, 32) };
     let mut mask: u64 = 0;
     for lane in 0..lanes {
         let shift = lane as u64 * esize_bits;
-        let sign = (src >> (shift + esize_bits - 1)) & 1;
+        let sign = u64::from((src >> (shift + esize_bits - 1)) & 1 != 0);
         mask |= sign << lane;
     }
     regs.write_reg(instr.op_register(0), mask)?;
@@ -469,13 +491,13 @@ pub(super) fn exec_sse_movhlps(
 /// - `PUNPCKLQDQ xmm1, xmm2`: keep low half of dst, place low half of src in high half.
 /// - `PUNPCKHQDQ xmm1, xmm2`: place high half of dst in low half, high half of src in high half.
 pub(super) fn exec_sse_punpck(
+    mem: &GuestMemory,
     regs: &mut RegFile,
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
     let dst = instr.op_register(0);
-    let src = instr.op_register(1);
     let a = regs.read_xmm(dst)?;
-    let b = regs.read_xmm(src)?;
+    let b = read_sse_op(mem, regs, instr, 1, 16)?;
     let new = if matches!(instr.mnemonic(), Mnemonic::Punpcklqdq | Mnemonic::Unpcklpd) {
         (a & u128::from(u64::MAX)) | ((b & u128::from(u64::MAX)) << 64)
     } else {
@@ -1457,14 +1479,18 @@ fn sse_fp_minmax64(a: f64, b: f64, want_min: bool) -> f64 {
 
 /// Packed/scalar FP unary (sqrt family) on one u64 half.
 pub(crate) fn sse_fp_unop(op: SseFpUnOp, a: u64) -> u64 {
+    let root32 = |bits: u64| {
+        let value = f32::from_bits(bits as u32);
+        u64::from(x86_nan32(value.sqrt(), value.is_nan()).to_bits())
+    };
+    let root64 = |bits: u64| {
+        let value = f64::from_bits(bits);
+        x86_nan64(value.sqrt(), value.is_nan()).to_bits()
+    };
     match op {
-        SseFpUnOp::Sqrtps => {
-            let f0 = f32::from_bits((a & DWORD_MASK) as u32).sqrt();
-            let f1 = f32::from_bits(((a >> DWORD_BITS) & DWORD_MASK) as u32).sqrt();
-            u64::from(f0.to_bits()) | (u64::from(f1.to_bits()) << DWORD_BITS)
-        }
-        SseFpUnOp::Sqrtpd | SseFpUnOp::Sqrtsd => f64::from_bits(a).sqrt().to_bits(),
-        SseFpUnOp::Sqrtss => u64::from(f32::from_bits((a & DWORD_MASK) as u32).sqrt().to_bits()),
+        SseFpUnOp::Sqrtps => root32(a & DWORD_MASK) | (root32(a >> DWORD_BITS) << DWORD_BITS),
+        SseFpUnOp::Sqrtpd | SseFpUnOp::Sqrtsd => root64(a),
+        SseFpUnOp::Sqrtss => root32(a & DWORD_MASK),
     }
 }
 

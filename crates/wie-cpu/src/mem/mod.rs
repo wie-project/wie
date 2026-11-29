@@ -250,7 +250,9 @@ impl GuestMemory {
         let page = va >> 12;
         let host = self.backend.page_data_ptr_walk(page)?;
         let run = self.pages.lookup(page)?;
-        if run.state != PageState::Committed {
+        // `PAGE_NOACCESS` has host memory and no right to it. Every other
+        // protection lets x86 read, execute-only included.
+        if run.state != PageState::Committed || run.protect.rwx() == 0 {
             return None;
         }
         let writable = run.protect.rwx() & crate::perm::WRITE as u8 != 0;

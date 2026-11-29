@@ -51,6 +51,55 @@ pub(super) enum Size {
     X = 3,
 }
 
+/// The LSE read-modify-writes, all acquire-release.
+#[derive(Clone, Copy)]
+pub(super) enum Atomic {
+    /// `ldaddal`.
+    Add,
+    /// `ldclral`: clears the bits set in the operand.
+    Clear,
+    /// `ldeoral`.
+    Eor,
+    /// `ldsetal`.
+    Set,
+    /// `swpal`.
+    Swap,
+}
+
+/// `<op>al{b,h} rs, rt, [rn]`: `rt` takes the old value, memory the result of
+/// the operation with `rs`.
+pub(super) fn atomic(op: Atomic, size: Size, rs: u32, rt: u32, rn: u32) -> u32 {
+    let opcode = match op {
+        Atomic::Add => 0,
+        Atomic::Clear => 0x1000,
+        Atomic::Eor => 0x2000,
+        Atomic::Set => 0x3000,
+        Atomic::Swap => 0x8000,
+    };
+    0x38E0_0000 | ((size as u32) << 30) | opcode | (rs << 16) | (rn << 5) | rt
+}
+
+/// `casal rs, rt, [rn]`: if memory equals `rs`, store `rt`. `rs` takes the old
+/// value either way.
+pub(super) fn compare_swap(size: Size, rs: u32, rt: u32, rn: u32) -> u32 {
+    0x08E0_FC00 | ((size as u32) << 30) | (rs << 16) | (rn << 5) | rt
+}
+
+/// `clz rd, rn`: leading zeros of the 64-bit register.
+pub(super) fn clz(rd: u32, rn: u32) -> u32 {
+    0xDAC0_1000 | (rn << 5) | rd
+}
+
+/// `rbit rd, rn`
+pub(super) fn rbit(rd: u32, rn: u32) -> u32 {
+    0xDAC0_0000 | (rn << 5) | rd
+}
+
+/// `csinc rd, rn, rm, cond`: `rn` when `cond` holds, else `rm + 1`.
+pub(super) fn csinc(wide: bool, rd: u32, rn: u32, rm: u32, cond: Cond) -> u32 {
+    csel(wide, rd, rn, rm, cond) | 0x400
+}
+
 fn sf(wide: bool) -> u32 {
     u32::from(wide) << 31
 }
@@ -622,6 +671,10 @@ pub(super) const RET: u32 = 0xD65F_03C0;
 pub(super) const NOP: u32 = 0xD503_201F;
 /// Invert the carry flag (`FEAT_FlagM`).
 pub(super) const CFINV: u32 = 0xD500_401F;
+
+pub(super) const YIELD: u32 = 0xD503_203F;
+/// `dmb ish`
+pub(super) const DMB_ISH: u32 = 0xD503_3BBF;
 
 pub(super) fn b_cond(cond: Cond) -> u32 {
     0x5400_0000 | cond as u32

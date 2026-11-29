@@ -7,9 +7,9 @@ use super::flags::condition;
 use super::translate::{
     ADDR, AUX, Emitter, FLAGS, IMM, PRES, PTMP, RSP, SEG, TAIL, TranslateError, VALUE, unsupported,
 };
-use crate::a64::{EXIT_UNSUPPORTED, divide_error, invalid_access};
+use crate::a64::{divide_error, invalid_access};
 
-fn is_high_byte(reg: Register) -> bool {
+pub(super) fn is_high_byte(reg: Register) -> bool {
     matches!(
         reg,
         Register::AH | Register::CH | Register::DH | Register::BH
@@ -250,9 +250,14 @@ impl Emitter {
         // Load and store use the guest's own base register, not a copy of the
         // address: `alu` runs 2x slower when they differ from the `[rsp]` loads
         // around them.
+        let mut stored = false;
         let (dst, wide) = match &memory {
             Some((a, size)) => {
-                self.access(a, *size, true, VALUE);
+                if discard {
+                    self.access(a, *size, true, VALUE);
+                } else {
+                    stored = self.load_for_update(instr, a, *size)?;
+                }
                 (VALUE, *size == Size::X)
             }
             None => gpr(instr, instr.op0_register())?,
@@ -319,6 +324,7 @@ impl Emitter {
         }
         if let Some((a, size)) = &memory
             && !discard
+            && !stored
         {
             self.access(a, *size, false, VALUE);
         }
@@ -427,9 +433,21 @@ impl Emitter {
         } else {
             None
         };
+        let locked = memory.is_some() && instr.has_lock_prefix();
         let (dst, wide) = match &memory {
             Some((a, size)) => {
-                self.access(a, *size, true, VALUE);
+                if locked {
+                    // The compare and the store are one `casal`; what follows
+                    // only reports it, from the old value it hands back.
+                    let (src, _) = gpr(instr, instr.op1_register())?;
+                    self.pointer(a, *size);
+                    self.op(asm::mov(*size == Size::X, VALUE, RAX));
+                    self.op(asm::compare_swap(*size, VALUE, src, ADDR));
+                } else {
+                    // x86 writes the destination whether or not it matches.
+                    self.access(a, *size, true, VALUE);
+                    self.access(a, *size, false, VALUE);
+                }
                 (VALUE, *size == Size::X)
             }
             None => gpr(instr, instr.op0_register())?,
@@ -453,7 +471,9 @@ impl Emitter {
         let mismatch = self.code.len();
         self.op(asm::b_cond(Cond::Ne));
         // Match: store the source, leave `rax` alone.
-        if let Some((a, size)) = &memory {
+        if locked {
+            // `casal` has stored it.
+        } else if let Some((a, size)) = &memory {
             self.access(a, *size, false, src);
         } else {
             self.op(asm::mov(wide, dst, src));
@@ -549,7 +569,11 @@ impl Emitter {
             return Err(unsupported(instr));
         }
         let size = match instr.op0_kind() {
-            OpKind::Memory => access_size(instr)?,
+            // The narrow memory forms are `a64::general`'s.
+            OpKind::Memory => match access_size(instr)? {
+                size @ (Size::W | Size::X) => size,
+                _ => return Err(unsupported(instr)),
+            },
             _ => match instr.op0_register().size() {
                 4 => Size::W,
                 8 => Size::X,
@@ -611,7 +635,11 @@ impl Emitter {
             return Err(unsupported(instr));
         }
         let size = match instr.op0_kind() {
-            OpKind::Memory => access_size(instr)?,
+            // The narrow memory forms are `a64::general`'s.
+            OpKind::Memory => match access_size(instr)? {
+                size @ (Size::W | Size::X) => size,
+                _ => return Err(unsupported(instr)),
+            },
             _ => match instr.op0_register().size() {
                 4 => Size::W,
                 8 => Size::X,
@@ -667,21 +695,16 @@ impl Emitter {
     ) -> Result<(), TranslateError> {
         const RAX: u32 = 0;
         const RDX: u32 = 2;
-        if instr.op_count() != 1 {
-            return Err(unsupported(instr));
-        }
-        let size = match instr.op0_kind() {
-            OpKind::Memory => access_size(instr)?,
-            _ => match instr.op0_register().size() {
-                4 => Size::W,
-                8 => Size::X,
-                _ => return Err(unsupported(instr)),
-            },
+        // The 32-bit forms; the others are `a64::general`'s.
+        let operand = match instr.op0_kind() {
+            OpKind::Memory => instr.memory_size().size(),
+            OpKind::Register => instr.op0_register().size(),
+            _ => 0,
         };
-        if !matches!(size, Size::W | Size::X) {
+        if instr.op_count() != 1 || operand != 4 {
             return Err(unsupported(instr));
         }
-        let wide = size == Size::X;
+        let size = Size::W;
         // The divisor, on its own: a guest register operand must not be
         // clobbered, and the 32-bit value is what the division uses.
         let divisor = match instr.op0_kind() {
@@ -691,9 +714,7 @@ impl Emitter {
             }
             _ => instr.op0_register().full_register().number() as u32,
         };
-        if wide {
-            self.op(asm::mov(true, IMM, divisor));
-        } else if signed {
+        if signed {
             // `sxtw` into `IMM`, so the division sees a signed 64-bit divisor.
             self.op(asm::bitfield(true, Bitfield::Signed, IMM, divisor, 0, 31));
         } else {
@@ -701,9 +722,6 @@ impl Emitter {
         }
         let zero = self.code.len();
         self.op(asm::cbz(IMM));
-        if wide {
-            return self.divide_wide(signed, zero);
-        }
         if !signed {
             // The unsigned 32-bit form never needs the dividend assembled: x86
             // faults exactly when `edx >= divisor`, which is one compare on the
@@ -750,95 +768,6 @@ impl Emitter {
         Ok(())
     }
 
-    /// The 64-bit `div`/`idiv`, whose dividend is the whole of `rdx:rax`.
-    ///
-    /// A 128-by-64 division is not something AArch64 has, so what is translated
-    /// are the shapes compiled code produces: `rdx` holding the sign extension of
-    /// `rax` (`cqo`) for `idiv`, and `rdx` zero (`xor edx, edx`) for `div`, plus
-    /// — for `div` — any `rdx` below the divisor, where the quotient still fits.
-    /// A genuine 128-bit dividend leaves through `EXIT_UNSUPPORTED` and runs as
-    /// one iced instruction: correct, and rare. The shape that is *not* rare is
-    /// `rdx == 0`: `micro-exes/rosetta_bench`'s permutation is 8.4 million `x % i`
-    /// and took 2.5 µs each through the fallback, 21 of that program's 22 s
-    /// (§11).
-    fn divide_wide(&mut self, signed: bool, zero: usize) -> Result<(), TranslateError> {
-        const RAX: u32 = 0;
-        const RDX: u32 = 2;
-        // Sites filled in once the block exists: `joins` reach the common tail,
-        // `fallbacks` reach the iced stub.
-        let mut joins = Vec::new();
-        let mut fallbacks = Vec::new();
-        if signed {
-            let early = self.code.len();
-            self.op(asm::cbnz(RDX));
-            self.op(asm::sdiv(true, AUX, RAX, IMM));
-            joins.push(self.code.len());
-            self.op(asm::B);
-            let negative = self.code.len();
-            // `hi == -1` with `lo` negative is `cqo`'s own shape: a negative
-            // 64-bit dividend. `INT64_MIN / -1` is the only quotient that does
-            // not fit, and `INT64_MIN` is the only value whose negation overflows
-            // — so `negs` is the test, not `adds rax, rax` (which overflows for
-            // anything past 2^62).
-            self.patch_branch(early, negative)?;
-            self.op(asm::add_sub_imm(true, false, true, ZR, RDX, 1)); // cmn rdx, #1
-            fallbacks.push(self.code.len());
-            self.op(asm::b_cond(Cond::Ne));
-            self.op(asm::add_sub_imm(true, true, true, ZR, RAX, 0)); // subs zr, rax, #0
-            fallbacks.push(self.code.len());
-            self.op(asm::b_cond(Cond::Pl));
-            self.op(asm::add_sub_imm(true, false, true, ZR, IMM, 1)); // cmn imm, #1
-            let reuse = self.code.len();
-            self.op(asm::b_cond(Cond::Ne));
-            self.op(asm::add_sub(true, true, true, ZR, ZR, RAX, 0)); // negs zr, rax
-            let overflow = self.code.len();
-            self.op(asm::b_cond(Cond::Vs));
-            let divide = self.code.len();
-            self.patch_branch(reuse, divide)?;
-            self.op(asm::sdiv(true, AUX, RAX, IMM));
-            joins.push(self.code.len());
-            self.op(asm::B);
-            self.exits.push((overflow, (divide_error(3), self.ip)));
-        } else {
-            // `hi >= divisor` is the only overflow: the quotient cannot fit.
-            self.op(asm::add_sub(true, true, true, ZR, RDX, IMM, 0)); // cmp rdx, imm
-            let overflow = self.code.len();
-            self.op(asm::b_cond(Cond::Hs));
-            fallbacks.push(self.code.len());
-            self.op(asm::cbnz(RDX));
-            self.op(asm::udiv(true, AUX, RAX, IMM));
-            joins.push(self.code.len());
-            self.op(asm::B);
-            self.exits.push((overflow, (divide_error(2), self.ip)));
-        }
-        let fallback = self.code.len();
-        for site in fallbacks {
-            self.patch_branch(site, fallback)?;
-        }
-        self.op(asm::B);
-        let fast = self.code.len();
-        for join in joins {
-            self.patch_branch(join, fast)?;
-        }
-        self.op(asm::msub(true, TAIL, AUX, IMM, RAX));
-        self.op(asm::mov(true, RAX, AUX));
-        self.op(asm::mov(true, RDX, TAIL));
-        // Never fallen into: the stub the checks above jump to, patched by
-        // `translate` from the exits table.
-        self.exits.push((fallback, (EXIT_UNSUPPORTED, self.ip)));
-        self.exits.push((zero, (divide_error(1), self.ip)));
-        Ok(())
-    }
-
-    /// Point the branch at `site` at instruction `to` of this unit.
-    fn patch_branch(&mut self, site: usize, to: usize) -> Result<(), TranslateError> {
-        let offset = to as i64 - site as i64;
-        if let Some(word) = self.code.get_mut(site) {
-            *word = asm::patch(*word, offset).ok_or(TranslateError::OutOfRange(self.ip))?;
-        }
-        Ok(())
-    }
-
     /// `adc`/`sbb`: the carry is part of the operand.
     ///
     /// `C` is stored inverted, so `sbc` needs nothing either side (`sbcs` takes
@@ -860,9 +789,10 @@ impl Emitter {
         } else {
             None
         };
+        let mut stored = false;
         let (dst, wide) = match &memory {
             Some((a, size)) => {
-                self.access(a, *size, true, VALUE);
+                stored = self.load_for_update(instr, a, *size)?;
                 (VALUE, *size == Size::X)
             }
             None => gpr(instr, instr.op0_register())?,
@@ -882,7 +812,9 @@ impl Emitter {
         if flags_live {
             self.shadow_flags(dst, TAIL, src, true, 0);
         }
-        if let Some((a, size)) = &memory {
+        if let Some((a, size)) = &memory
+            && !stored
+        {
             self.access(a, *size, false, VALUE);
         }
         Ok(())
@@ -914,9 +846,10 @@ impl Emitter {
         } else {
             None
         };
+        let mut stored = false;
         let (dst, wide) = match &memory {
             Some((a, size)) => {
-                self.access(a, *size, true, VALUE);
+                stored = self.load_for_update(instr, a, *size)?;
                 (VALUE, *size == Size::X)
             }
             None => gpr(instr, instr.op0_register())?,
@@ -957,7 +890,9 @@ impl Emitter {
             };
             self.shadow_flags(dst, TAIL, src, true, 0);
         }
-        if let Some((a, size)) = &memory {
+        if let Some((a, size)) = &memory
+            && !stored
+        {
             self.access(a, *size, false, VALUE);
         }
         Ok(())
@@ -985,9 +920,10 @@ impl Emitter {
         let top = width - 1;
         let memory = instr.op0_kind() == OpKind::Memory;
         let address = memory.then(|| address(instr)).transpose()?;
+        let mut stored = false;
         let target = match &address {
             Some(a) => {
-                self.access(a, size, true, VALUE);
+                stored = self.load_for_update(instr, a, size)?;
                 VALUE
             }
             None => {
@@ -1011,6 +947,7 @@ impl Emitter {
                 top,
             ));
             match address {
+                Some(_) if stored => {}
                 Some(a) => self.access(&a, size, false, VALUE),
                 None => self.op(asm::bitfield(true, Bitfield::Insert, target, VALUE, 0, top)),
             }
@@ -1080,6 +1017,7 @@ impl Emitter {
             self.shadow_flags(AUX, TAIL, src, true, 0);
         }
         match address {
+            Some(_) if stored => {}
             Some(a) => self.access(&a, size, false, AUX),
             None => self.op(asm::bitfield(true, Bitfield::Insert, target, AUX, 0, top)),
         }
@@ -1105,9 +1043,10 @@ impl Emitter {
         let up = 32 - width;
         let memory = instr.op0_kind() == OpKind::Memory;
         let at = memory.then(|| address(instr)).transpose()?;
+        let mut stored = false;
         let target = match &at {
             Some(a) => {
-                self.access(a, size, true, VALUE);
+                stored = self.load_for_update(instr, a, size)?;
                 VALUE
             }
             None => {
@@ -1211,6 +1150,7 @@ impl Emitter {
             self.shadow_flags(AUX, TAIL, src, true, 0);
         }
         match at {
+            Some(_) if stored => {}
             Some(a) => self.access(&a, size, false, AUX),
             None => self.op(asm::bitfield(
                 true,
@@ -1239,7 +1179,14 @@ impl Emitter {
     /// `PRES ^ PTMP` then has bit 4 clear.
     /// `base` is where the byte-sized result starts: 0 everywhere but
     /// `narrow_compare`, which shifts its operands to the top of the word.
-    fn shadow_flags(&mut self, result: u32, dst: u32, src: u32, arithmetic: bool, base: u32) {
+    pub(super) fn shadow_flags(
+        &mut self,
+        result: u32,
+        dst: u32,
+        src: u32,
+        arithmetic: bool,
+        base: u32,
+    ) {
         if !self.shadow.contains(&self.ip) {
             // Nothing in this unit reads `PF` or `AF` before they are written
             // again.
@@ -1504,15 +1451,8 @@ impl Emitter {
             }
             (OpKind::Memory, OpKind::Register) | (OpKind::Register, OpKind::Memory) => {
                 let size = access_size(instr)?;
-                let reg = match instr.op0_kind() {
-                    OpKind::Register => instr.op0_register(),
-                    _ => instr.op1_register(),
-                };
-                let (rn, _) = gpr(instr, reg)?;
                 let a = address(instr)?;
-                self.access(&a, size, true, VALUE);
-                self.access(&a, size, false, rn);
-                self.op(asm::mov(size == Size::X, rn, VALUE));
+                self.exchange_memory(instr, &a, size)?;
             }
             _ => return Err(unsupported(instr)),
         }
@@ -1548,17 +1488,15 @@ impl Emitter {
     pub(super) fn load_address(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
         let (rd, wide) = gpr(instr, instr.op0_register())?;
         // `lea` alone takes the `67h` forms: it only needs the low half of the
-        // sum, where a memory access would need it before the access. Only into
-        // a 32-bit register, which is what compilers emit: iced does not wrap a
-        // 32-bit address, so it cannot check the 64-bit destination.
-        let short = !wide && (instr.memory_base().is_gpr32() || instr.memory_index().is_gpr32());
+        // sum, where a memory access would need it before the access.
+        let short = instr.memory_base().is_gpr32() || instr.memory_index().is_gpr32();
         let mut a = operand(instr, short)?;
         if short {
             // iced reports the 32-bit displacement zero-extended.
             a.disp = i64::from(a.disp as i32);
         }
         self.lea(&a, rd);
-        if !wide {
+        if !wide || short {
             self.op(asm::mov(false, rd, rd));
         }
         Ok(())
@@ -1617,7 +1555,7 @@ impl Emitter {
         };
         let (rd, wide) = match &memory {
             Some((a, size)) => {
-                self.access(a, *size, true, VALUE);
+                self.load_for_update(instr, a, *size)?;
                 (VALUE, *size == Size::X)
             }
             None => gpr(instr, instr.op0_register())?,
@@ -1844,9 +1782,10 @@ impl Emitter {
             return Err(unsupported(instr));
         }
         let memory = instr.op0_kind() == OpKind::Memory;
+        let mut stored = false;
         let target = if memory {
             let a = address(instr)?;
-            self.access(&a, size, true, VALUE);
+            stored = self.load_for_update(instr, &a, size)?;
             0
         } else {
             let reg = instr.op0_register();
@@ -1937,10 +1876,10 @@ impl Emitter {
             }
             self.shadow_flags(VALUE, TAIL, ZR, false, 0);
         }
-        if memory {
+        if memory && !stored {
             let a = address(instr)?;
             self.access(&a, size, false, VALUE);
-        } else {
+        } else if !memory {
             self.op(asm::bitfield(
                 true,
                 Bitfield::Insert,
@@ -2043,9 +1982,10 @@ impl Emitter {
         // The destination, before the operation: `VALUE` holds it, `TAIL` keeps
         // a copy for the `AF` nibble.
         let memory = instr.op0_kind() == OpKind::Memory;
+        let mut stored = false;
         let target = if memory {
             let a = address(instr)?;
-            self.access(&a, size, true, VALUE);
+            stored = self.load_for_update(instr, &a, size)?;
             0
         } else {
             let reg = instr.op0_register();
@@ -2111,10 +2051,10 @@ impl Emitter {
             self.op(asm::CFINV);
             self.shadow_flags(VALUE, TAIL, ZR, false, 0);
         }
-        if memory {
+        if memory && !stored {
             let a = address(instr)?;
             self.access(&a, size, false, VALUE);
-        } else {
+        } else if !memory {
             self.op(asm::bitfield(
                 true,
                 Bitfield::Insert,

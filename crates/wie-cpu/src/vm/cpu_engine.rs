@@ -20,7 +20,7 @@
 //! only by `FlushInstructionCache` — the 16 MiB code cache stops the run when
 //! it fills, rather than evicting.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use crate::a64::{
@@ -59,6 +59,9 @@ pub struct VmCpu {
     iced: IcedCpu,
     /// Guest address → `(first word of its translation, instructions)`.
     translated: HashMap<u64, (usize, usize)>,
+    /// Cache word → guest address of the instruction that starts there: the way
+    /// back from a faulting host instruction to the guest one.
+    origins: BTreeMap<usize, u64>,
     /// Next free word. Segments are laid out back to back, so this is also
     /// `segment * segment_words + offset within the segment`.
     words: usize,
@@ -246,6 +249,7 @@ impl VmCpu {
             iced: IcedCpu::new_standalone_with_mem(Arc::clone(&mem)),
             mem,
             translated: HashMap::new(),
+            origins: BTreeMap::new(),
             words: 0,
             segment_words: (limit / segments).max(1),
             segment: vec![Vec::new(); segments],
@@ -303,6 +307,40 @@ impl VmCpu {
         self.sync(va, u64::try_from(len).unwrap_or(u64::MAX))
     }
 
+    /// The guest instruction whose translation holds the host address `pc`.
+    fn origin(&self, pc: u64) -> Option<u64> {
+        let word = usize::try_from(pc.checked_sub(self.vm.code_address(0))? / 4).ok()?;
+        self.origins.range(..=word).next_back().map(|(_, &ip)| ip)
+    }
+
+    /// A guest access that stage 1 refused for good, reported as iced reports
+    /// it: `rip` at the instruction, the size of its operand.
+    fn access_violation(&mut self, syndrome: u64, pc: u64, far: u64) -> RunUntilHook {
+        // What the host reads next is the guest's state at the fault.
+        self.vm.restore_fault_flags().ok();
+        let fetch = matches!(syndrome >> 26, 0x20 | 0x21);
+        let mut size = access_size(syndrome);
+        if let Some(guest) = self.origin(pc) {
+            self.rip = guest;
+            let mut bytes = [0_u8; 15];
+            if lock_rd(&self.mem).read(guest, &mut bytes).is_ok() {
+                size = operand_size(&bytes, guest).unwrap_or(size);
+            }
+        }
+        RunUntilHook {
+            code: CodeHookOutcome::default(),
+            invalid_memory: InvalidMemoryAccess {
+                hit: true,
+                exception_code: exception_code::ACCESS_VIOLATION,
+                // `exec::AccessType`: 0 read, 1 write, 16 fetch.
+                access_type: if fetch { 16 } else { access_type(syndrome) },
+                address: far,
+                size,
+                value: 0,
+            },
+        }
+    }
+
     /// Map the page a data abort names, if the guest may make the access.
     fn fault_in(&mut self, syndrome: u64, far: u64) -> Result<bool, CpuError> {
         // `EC` 0x24/0x25 is a data abort; of the status codes only translation
@@ -319,15 +357,17 @@ impl VmCpu {
             .map_err(|e| Self::error("stage 1", e))
     }
 
-    /// Whether there is code to translate at `guest`.
+    /// Whether `guest` may be executed.
     ///
-    /// When there is not, the fetch failed. iced reports a failed fetch as an
+    /// When not, the fetch failed. iced reports a failed fetch as an
     /// `InvalidMemoryAccess`, never as an engine error, and the runtime leans
     /// on that — a worker thread that returns into the fake-API window (or to
     /// 0) exits through that path, so an `Err` here fails a run the
     /// interpreter finishes.
-    fn readable(&self, guest: u64) -> bool {
-        lock_rd(&self.mem).read(guest, &mut [0_u8; 1]).is_ok()
+    fn executable(&self, guest: u64) -> bool {
+        lock_rd(&self.mem)
+            .fetch_into(guest, &mut [0_u8; 1])
+            .is_ok_and(|got| got != 0)
     }
 
     /// A `ret` through a forged shadow pair that is worth recovering from: an
@@ -342,7 +382,7 @@ impl VmCpu {
         if !Vm::is_wild_return(syndrome, far, self.vm.gpr(30).unwrap_or(0)) {
             return false;
         }
-        self.vm.gpr(17).is_ok_and(|guest| self.readable(guest))
+        self.vm.gpr(17).is_ok_and(|guest| self.executable(guest))
     }
 
     /// A code fetch that found nothing to run, reported the way iced reports
@@ -369,20 +409,13 @@ impl VmCpu {
         let known = &self.translated;
         let mem = lock_rd(&self.mem);
         let base = guest & !0xfff;
+        // The interpreter's fetch, so both engines refuse the same code: it
+        // checks the execute right and shortens at the end of a mapping.
         let fetch = |ip: u64, out: &mut [u8; 15]| {
             if ip.wrapping_sub(base) >= CODE_WINDOW {
                 return 0;
             }
-            if mem.read(ip, out).is_ok() {
-                return out.len();
-            }
-            // The last bytes of a mapping: what is left of this page.
-            let left = usize::try_from(0x1000 - (ip & 0xfff)).unwrap_or(0);
-            let part = left.min(15);
-            match out.get_mut(..part).map(|to| mem.read(ip, to)) {
-                Some(Ok(())) => part,
-                _ => 0,
-            }
+            mem.fetch_into(ip, out).unwrap_or(0)
         };
         translate_from(&fetch, guest, self.words, self.vm.table(), &|ip| {
             known.get(&ip).map(|&(word, _)| word)
@@ -408,6 +441,7 @@ impl VmCpu {
             );
         }
         self.translated.clear();
+        self.origins.clear();
         for segment in &mut self.segment {
             segment.clear();
         }
@@ -445,6 +479,14 @@ impl VmCpu {
             self.vm.set_table_slot(table_slot(ip), u64::MAX, 0);
         }
         self.words = next * self.segment_words;
+        let reused: Vec<usize> = self
+            .origins
+            .range(self.words..self.words + self.segment_words)
+            .map(|(&word, _)| word)
+            .collect();
+        for word in reused {
+            self.origins.remove(&word);
+        }
         self.evictions += 1;
         self.vm
             .reset_shadow_stack()
@@ -472,7 +514,7 @@ impl VmCpu {
             return Ok(Some(self.vm.code_address(at)));
         }
         let begun = std::time::Instant::now();
-        if !self.readable(guest) {
+        if !self.executable(guest) {
             return Ok(None);
         }
         if trace() {
@@ -526,7 +568,10 @@ impl VmCpu {
         self.words += unit.code.len();
         self.units += 1;
         let segment = &mut self.segment[at / self.segment_words];
+        // In address order, so where an instruction emits no words the one
+        // after it, which owns the word, is the one that stays.
         for (ip, word) in unit.entries {
+            self.origins.insert(word, ip);
             self.translated.insert(ip, (word, len));
             segment.push(ip);
         }
@@ -582,7 +627,7 @@ impl VmCpu {
 
     /// Run exactly the one instruction at `guest` in the interpreter, with the
     /// VM's registers, and leave the result in the VM.
-    fn iced_step(&mut self, guest: u64) -> Result<(), CpuError> {
+    fn iced_step(&mut self, guest: u64) -> Result<Option<RunUntilHook>, CpuError> {
         if trace() {
             eprintln!("[vm] iced step {guest:#x}");
         }
@@ -612,13 +657,8 @@ impl VmCpu {
         let after = self.iced.snapshot_thread_context();
         self.restore_thread_context(&after);
         self.rip = after.rip;
-        if out.invalid_memory.hit {
-            return Err(CpuError::Message(format!(
-                "vm: the fallback for {guest:#x} faulted on {:#x}",
-                out.invalid_memory.address
-            )));
-        }
-        Ok(())
+        // A fault in the fallback is the guest's, to be dispatched like any.
+        Ok(out.invalid_memory.hit.then_some(out))
     }
 
     /// x86 `RFLAGS` from `NZCV`, for the bits the translator maintains.
@@ -952,7 +992,9 @@ impl CpuEngine for VmCpu {
                 }
                 Exit::Call(EXIT_UNSUPPORTED, guest) => {
                     executed = executed.saturating_add(retired);
-                    self.iced_step(guest)?;
+                    if let Some(fault) = self.iced_step(guest)? {
+                        return Ok(fault);
+                    }
                     nzcv = self
                         .vm
                         .flags()
@@ -1020,24 +1062,30 @@ impl CpuEngine for VmCpu {
                     executed = executed.saturating_add(retired);
                     self.rip = guest;
                 }
-                Exit::Fault { syndrome, far, .. } => {
+                Exit::Fault { syndrome, far, pc } => {
                     if self.fault_in(syndrome, far)? {
                         self.faults += 1;
                         self.vm.retry_fault().map_err(|e| Self::error("retry", e))?;
                         resume_in_place = true;
                         continue;
                     }
-                    return Ok(RunUntilHook {
-                        code: CodeHookOutcome::default(),
-                        invalid_memory: InvalidMemoryAccess {
-                            hit: true,
-                            exception_code: exception_code::ACCESS_VIOLATION,
-                            access_type: access_type(syndrome),
-                            address: far,
-                            size: access_size(syndrome),
-                            value: 0,
-                        },
-                    });
+                    // An atomic on a misaligned operand, which x86 allows and
+                    // the CPU does not: nothing has changed yet, so the whole
+                    // instruction runs interpreted.
+                    if misaligned(syndrome)
+                        && let Some(guest) = self.origin(pc)
+                    {
+                        self.vm.restore_fault_flags().ok();
+                        if let Some(fault) = self.iced_step(guest)? {
+                            return Ok(fault);
+                        }
+                        nzcv = self
+                            .vm
+                            .flags()
+                            .map_err(|e| Self::error("reading flags", e))?;
+                        continue;
+                    }
+                    return Ok(self.access_violation(syndrome, pc, far));
                 }
             }
         }
@@ -1168,6 +1216,22 @@ impl CpuEngine for VmCpu {
         self.vm.set_gpr(crate::a64::PRES, pres).ok();
         self.vm.set_gpr(crate::a64::PTMP, ptmp).ok();
         self.rip = ctx.rip;
+    }
+}
+
+/// A data abort whose status code is "alignment fault".
+fn misaligned(syndrome: u64) -> bool {
+    matches!(syndrome >> 26, 0x24 | 0x25) && syndrome & 0x3f == 0x21
+}
+
+/// Bytes the instruction at `ip` moves to or from memory: its operand, or what
+/// it pushes or pops. The syndrome says so only for the plainest loads and
+/// stores.
+fn operand_size(bytes: &[u8], ip: u64) -> Option<i32> {
+    let instr = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode();
+    match instr.memory_size().size() {
+        0 => Some(instr.stack_pointer_increment().abs()).filter(|&n| n != 0),
+        size => i32::try_from(size).ok(),
     }
 }
 

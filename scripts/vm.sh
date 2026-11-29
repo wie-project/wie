@@ -3,6 +3,8 @@
 #   ./scripts/vm.sh check             translated code vs the iced interpreter
 #   ./scripts/vm.sh compare [rounds]  VM vs Rosetta 2 on rosetta_bench kernels
 #   ./scripts/vm.sh throughput [rounds]  iced vs VM on fixed guest work, host-timed
+#   ./scripts/vm.sh coverage <exe>...  instructions of real binaries that would
+#                                     fall back to the interpreter
 #   ./scripts/vm.sh pe [exe]          load a PE with its page protections and
 #                                     take a fault inside the VM (plan §3)
 # compare needs Rosetta, clang and x86_64-w64-mingw32-gcc.
@@ -20,6 +22,7 @@ codesign -f -s - --entitlements "$repo/tools/hv-probe/hypervisor.plist" "$out/vm
 case "${1:-}" in
 check) "$out/vm" check ;;
 throughput) python3 -I "$repo/scripts/throughput.py" "${2:-3}" ;;
+coverage) shift; "$out/vm" coverage "$@" ;;
 pe) "$out/vm" pe "${2:-$repo/micro-exes/out/crt_hello.exe}" ;;
 compare)
     rounds="${2:-5}"
@@ -64,7 +67,7 @@ for key, a in rosetta.items():
 PY
     ;;
 *)
-    echo "usage: $0 check | compare [rounds] | throughput [rounds] | pe [exe]" >&2
+    echo "usage: $0 check | compare [rounds] | throughput [rounds] | pe [exe] | coverage <exe>..." >&2
     exit 2
     ;;
 esac

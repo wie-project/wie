@@ -12,7 +12,7 @@ use iced_x86::{Instruction, OpKind, Register};
 
 use super::{StepExecError, effective_address, read_mem_value, write_mem_value};
 use crate::mem::GuestMemory;
-use crate::regs::{RegFile, X87_C0, X87_C2, X87_C3};
+use crate::regs::{RegFile, Rflags, X87_C0, X87_C2, X87_C3};
 
 impl RegFile {
     /// Read st(i) (TOP-relative).
@@ -48,6 +48,69 @@ fn mem_width(instr: &Instruction) -> usize {
     instr.memory_size().size()
 }
 
+/// A double in x86's 80-bit format: a 64-bit significand with an explicit
+/// integer bit, and sign over a 15-bit exponent biased by 16383.
+fn f64_to_f80(value: f64) -> (u64, u16) {
+    let bits = value.to_bits();
+    let sign = ((bits >> 48) as u16) & 0x8000;
+    let exponent = ((bits >> 52) & 0x7ff) as u16;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    let (significand, exponent) = match exponent {
+        0x7ff => ((1 << 63) | (fraction << 11), 0x7fff),
+        0 if fraction == 0 => (0, 0),
+        // A double denormal is a normal 80-bit number.
+        0 => {
+            let shift = fraction.leading_zeros();
+            (fraction << shift, 15372_u16.wrapping_sub(shift as u16))
+        }
+        e => ((1 << 63) | (fraction << 11), e.wrapping_add(15360)),
+    };
+    (significand, sign | exponent)
+}
+
+/// The nearest double, ties to even.
+fn f80_to_f64(significand: u64, sign_exponent: u16) -> f64 {
+    let sign = u64::from(sign_exponent & 0x8000) << 48;
+    let exponent = i64::from(sign_exponent & 0x7fff);
+    if exponent == 0x7fff {
+        let payload = significand << 1;
+        let bits = if payload == 0 {
+            0x7ff0_0000_0000_0000
+        } else {
+            0x7ff8_0000_0000_0000 | (payload >> 12)
+        };
+        return f64::from_bits(sign | bits);
+    }
+    if significand == 0 {
+        return f64::from_bits(sign);
+    }
+    // Normalise, then rebias: 16383 - 1023.
+    let shift = significand.leading_zeros();
+    let significand = significand << shift;
+    let rebased = exponent - i64::from(shift) - 15360;
+    if rebased >= 0x7ff {
+        return f64::from_bits(sign | 0x7ff0_0000_0000_0000);
+    }
+    // How many of the low bits do not fit: 11, more for a denormal result.
+    let dropped = if rebased >= 1 { 11 } else { 12 - rebased };
+    if dropped > 64 {
+        return f64::from_bits(sign);
+    }
+    let wide = u128::from(significand);
+    let kept = (wide >> dropped) as u64;
+    let rest = wide & ((1_u128 << dropped) - 1);
+    let half = 1_u128 << (dropped - 1);
+    let up = u64::from(rest > half || (rest == half && kept & 1 == 1));
+    // For a normal result `kept` carries the integer bit, which adds the last
+    // one to the exponent; a rounding carry goes up the same way.
+    let base = if rebased >= 1 {
+        ((rebased - 1) as u64) << 52
+    } else {
+        0
+    };
+    f64::from_bits(sign | (base + kept + up))
+}
+
 /// Read the memory operand as f64 (`fld`/`fadd m64` family).
 fn read_mem_f64(
     mem: &GuestMemory,
@@ -56,6 +119,11 @@ fn read_mem_f64(
 ) -> Result<f64, StepExecError> {
     let addr = effective_address(regs, instr)?;
     let width = mem_width(instr);
+    if width == 10 {
+        let significand = read_mem_value(mem, addr, 8)?;
+        let top = read_mem_value(mem, addr.wrapping_add(8), 2)?;
+        return Ok(f80_to_f64(significand, top as u16));
+    }
     let raw = read_mem_value(mem, addr, width)?;
     Ok(match width {
         4 => f64::from(f32::from_bits(u32::try_from(raw).unwrap_or(0))),
@@ -73,6 +141,11 @@ fn write_mem_f64(
     let addr = effective_address(regs, instr)?;
     let width = mem_width(instr);
     match width {
+        10 => {
+            let (significand, top) = f64_to_f80(value);
+            write_mem_value(mem, addr, significand, 8)?;
+            write_mem_value(mem, addr.wrapping_add(8), u64::from(top), 2)
+        }
         4 => {
             let bits = u64::from((value as f32).to_bits());
             write_mem_value(mem, addr, bits, 4)
@@ -90,11 +163,23 @@ fn read_mem_int(
     let addr = effective_address(regs, instr)?;
     let width = mem_width(instr);
     let raw = read_mem_value(mem, addr, width)?;
+    // Sign-extend: a conversion that refuses a "too large" bit pattern would
+    // read every negative operand as zero.
     Ok(match width {
-        2 => i64::from(i16::try_from(raw & 0xFFFF).unwrap_or(0)),
-        4 => i64::from(i32::try_from(raw & 0xFFFF_FFFF).unwrap_or(0)),
-        _ => i64::try_from(raw).unwrap_or(0),
+        2 => i64::from(raw as u16 as i16),
+        4 => i64::from(raw as u32 as i32),
+        _ => raw as i64,
     })
+}
+
+/// `value` rounded to an integer as the control word's `RC` field says.
+fn round_by_control(regs: &RegFile, value: f64) -> f64 {
+    match (regs.x87_cw >> 10) & 3 {
+        0 => value.round_ties_even(),
+        1 => value.floor(),
+        2 => value.ceil(),
+        _ => value.trunc(),
+    }
 }
 
 /// Store st(0) as a signed integer (`fist`/`fistp`).
@@ -107,18 +192,22 @@ fn write_mem_int(
 ) -> Result<(), StepExecError> {
     let addr = effective_address(regs, instr)?;
     let width = mem_width(instr);
-    let truncated = value.trunc();
-    let (bits, size) = match width {
-        2 => (
-            u64::from(i16::try_from(truncated as i64).unwrap_or(0) as u16),
-            2,
-        ),
-        4 => (
-            u64::from(i32::try_from(truncated as i64).unwrap_or(0) as u32),
-            4,
-        ),
-        _ => (u64::try_from(truncated as i64).unwrap_or(0), 8),
+    // Rounded as the control word's `RC` field says (bits 10..11). Out of
+    // range, and for a NaN, x86 stores the "integer indefinite": the most
+    // negative value of the width.
+    let rounded = round_by_control(regs, value);
+    let size = match width {
+        2 => 2,
+        4 => 4,
+        _ => 8,
     };
+    let limit = 2.0_f64.powi(size as i32 * 8 - 1);
+    let integer = if rounded >= -limit && rounded < limit {
+        rounded as i64
+    } else {
+        i64::MIN >> (64 - size * 8)
+    };
+    let bits = integer as u64 & (u64::MAX >> (64 - size * 8));
     write_mem_value(mem, addr, bits, size)?;
     if pop {
         regs.x87_pop();
@@ -166,16 +255,18 @@ fn apply_reg(regs: &mut RegFile, instr: &Instruction, kind: Arith, pop: bool) {
     }
 }
 
-/// The st(i) register operand index an x87 register-form instruction names.
+/// The st(i) register operand index an x87 register-form instruction names:
+/// of its operands, the one that is not `st0`; `st0` when both are, and 1 when
+/// it names none.
 fn sti_index(instr: &Instruction) -> u8 {
-    // iced decodes x87 register forms via op_register; ST0..ST7 numbers 32..39.
-    for reg in [instr.op0_register(), instr.op1_register()] {
-        let n = reg.number();
-        if (32..=39).contains(&n) {
-            return u8::try_from(n - 32).unwrap_or(0);
-        }
-    }
-    1
+    [instr.op0_register(), instr.op1_register()]
+        .into_iter()
+        .filter_map(|reg| {
+            let n = (reg as u32).wrapping_sub(Register::ST0 as u32);
+            u8::try_from(n).ok().filter(|&n| n < 8)
+        })
+        .max()
+        .unwrap_or(1)
 }
 
 /// Compare st(0) against `other` and set C0/C2/C3 (`fcom` semantics).
@@ -254,6 +345,59 @@ pub(crate) fn exec_x87(
                 let i = sti_index(instr);
                 let value = regs.x87_st(i);
                 regs.x87_push(value);
+            }
+            true
+        }
+        M::Fldpi => {
+            regs.x87_push(std::f64::consts::PI);
+            true
+        }
+        M::Fldl2e => {
+            regs.x87_push(std::f64::consts::LOG2_E);
+            true
+        }
+        M::Fldl2t => {
+            regs.x87_push(std::f64::consts::LOG2_10);
+            true
+        }
+        M::Fldlg2 => {
+            regs.x87_push(std::f64::consts::LOG10_2);
+            true
+        }
+        M::Fldln2 => {
+            regs.x87_push(std::f64::consts::LN_2);
+            true
+        }
+        M::Fxch => {
+            let i = sti_index(instr);
+            let (top, other) = (regs.x87_st(0), regs.x87_st(i));
+            regs.x87_set_st(0, other);
+            regs.x87_set_st(i, top);
+            true
+        }
+        M::Frndint => {
+            let value = round_by_control(regs, regs.x87_st(0));
+            regs.x87_set_st(0, value);
+            true
+        }
+        M::Fisttp => {
+            // As `fistp`, truncating whatever the control word says.
+            let value = regs.x87_st(0).trunc();
+            write_mem_int(mem, regs, instr, value, true)?;
+            true
+        }
+        M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
+            // The result goes to `ZF`/`PF`/`CF`, as `comisd` has it.
+            let (a, b) = (regs.x87_st(0), regs.x87_st(sti_index(instr)));
+            let unordered = a.is_nan() || b.is_nan();
+            regs.set_flag(Rflags::ZF, unordered || a == b);
+            regs.set_flag(Rflags::PF, unordered);
+            regs.set_flag(Rflags::CF, unordered || a < b);
+            for flag in [Rflags::OF, Rflags::SF, Rflags::AF] {
+                regs.set_flag(flag, false);
+            }
+            if matches!(instr.mnemonic(), M::Fcomip | M::Fucomip) {
+                regs.x87_pop();
             }
             true
         }
@@ -387,4 +531,50 @@ pub(crate) fn exec_x87(
         _ => false,
     };
     Ok(handled)
+}
+
+#[cfg(test)]
+mod extended_tests {
+    use super::{f64_to_f80, f80_to_f64};
+
+    /// Taken from x86 itself (`long double` under Rosetta 2).
+    #[test]
+    fn eighty_bit_conversions_match_x86() {
+        for (double, significand, top) in [
+            (0x3ff0000000000000_u64, 0x8000000000000000, 0x3fff),
+            (0xc004000000000000_u64, 0xa000000000000000, 0xc000),
+            (0x0000000000000000_u64, 0x0000000000000000, 0x0000),
+            (0x8000000000000000_u64, 0x0000000000000000, 0x8000),
+            (0x7ff0000000000000_u64, 0x8000000000000000, 0x7fff),
+            (0x3fb999999999999a_u64, 0xccccccccccccd000, 0x3ffb),
+            (0x0000000000000001_u64, 0x8000000000000000, 0x3bcd),
+            (0x000fffffffffffff_u64, 0xfffffffffffff000, 0x3c00),
+            (0x7fefffffffffffff_u64, 0xfffffffffffff800, 0x43fe),
+        ] {
+            assert_eq!(
+                f64_to_f80(f64::from_bits(double)),
+                (significand, top),
+                "{double:#x}"
+            );
+        }
+        for (significand, top, double) in [
+            (0x8000000000000400_u64, 0x3fff_u16, 0x3ff0000000000000_u64),
+            (0x8000000000000c00_u64, 0x3fff_u16, 0x3ff0000000000002_u64),
+            (0x8000000000000401_u64, 0x3fff_u16, 0x3ff0000000000001_u64),
+            (0xffffffffffffffff_u64, 0x3fff_u16, 0x4000000000000000_u64),
+            (0x8000000000000000_u64, 0x43ff_u16, 0x7ff0000000000000_u64),
+            (0xffffffffffffffff_u64, 0x43fe_u16, 0x7ff0000000000000_u64),
+            (0x8000000000000000_u64, 0x3bcd_u16, 0x0000000000000001_u64),
+            (0xc000000000000000_u64, 0x3bcc_u16, 0x0000000000000001_u64),
+            (0x8000000000000000_u64, 0x3b00_u16, 0x0000000000000000_u64),
+            (0x8000000000000000_u64, 0xffff_u16, 0xfff0000000000000_u64),
+            (0xc000000000000000_u64, 0x7fff_u16, 0x7ff8000000000000_u64),
+        ] {
+            assert_eq!(
+                f80_to_f64(significand, top).to_bits(),
+                double,
+                "{significand:#x} {top:#x}"
+            );
+        }
+    }
 }

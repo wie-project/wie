@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/github/license/Vladislav-Kalinkin/wie?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.97+-blue?style=flat-square)](https://www.rust-lang.org/)
 
-**WIE (_Wie Is Emulator_) runs Windows PE64 user-mode binaries on macOS Apple Silicon — no Windows, no Wine, no VM.** Guest x86-64 code executes through a Cranelift block JIT; Windows API calls are intercepted and handled on the host in Rust. GUI apps get real macOS windows and native dialogs; a guest's files are real files on your Mac.
+**WIE (_Wie Is Emulator_) runs Windows PE64 user-mode binaries on macOS Apple Silicon — no Windows, no Wine, no guest OS.** Guest x86-64 code is translated to ARM64 and runs inside a Hypervisor.framework VM; Windows API calls are intercepted and handled on the host in Rust. GUI apps get real macOS windows and native dialogs; a guest's files are real files on your Mac.
 
 > **Experimental research engine.** Classic GUI apps run today (real Windows Notepad: menus, Find/Replace, Go To, Time/Date, printing); the D3D9 software renderer covers VS 2.0 + PS 2.0 with flow control. 32-bit binaries and full Windows compatibility are out of scope — modern GPU-accelerated apps are the long-run target.
 
@@ -80,7 +80,7 @@ flowchart LR
 | Crate | Role |
 | --- | --- |
 | `wie-pe` | PE64 parse + resource parsing (dialogs, menus, strings) |
-| `wie-cpu` | Cranelift block JIT + iced interpreter; guest memory (mmap arenas, TLB, software perms) |
+| `wie-cpu` | Hypervisor VM translator, Cranelift JIT, iced interpreter; guest memory (mmap arenas, TLB, software perms) |
 | `wie-winapi` | Windows API handlers (KERNEL32/USER32/GDI32/D3D9/comdlg32), guest heap, bottle VFS, SEH |
 | `wie-runtime` | `RuntimeSession`: PE load, fake-API hooks, guest stubs, the run loop, threading |
 | `wie-cli` | `inspect` / `run` / `trace`; the winit/wgpu GUI host, native dialogs |
@@ -90,6 +90,7 @@ flowchart LR
 | Doc | Topic |
 | --- | --- |
 | [Status](docs/status.md) | Capability matrix, performance, roadmap |
+| [Next](docs/next.md) | What is missing next |
 | [Architecture](docs/architecture/) | Crate-by-crate deep dive (pe, cpu & memory, winapi, GUI, D3D9, runtime) |
 | [Runbook](docs/RUNBOOK.md) | Debugging playbook + all environment knobs |
 | [Missing handlers](docs/missing-winapi-handlers.md) | WinAPI surface gaps |

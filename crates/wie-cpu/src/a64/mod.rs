@@ -1,5 +1,5 @@
 //! x86-64 → AArch64 translation for code that runs inside a Hypervisor.framework
-//! VM (`docs/architecture/redesign-plan.md`).
+//! VM (`docs/architecture/vm.md`).
 //!
 //! The emitted code assumes what the VM provides and a macOS process does not:
 //! guest virtual addresses are the machine's virtual addresses (one guest access
@@ -50,9 +50,14 @@
 
 mod asm;
 mod flags;
+mod general;
 mod int;
+mod neon;
+mod rmw;
 mod sse;
+mod state;
 mod translate;
+mod vector;
 
 pub use translate::{Fetch, PRES, PTMP, TranslateError, Unit, translate, translate_from};
 

@@ -3,7 +3,7 @@
 
 The guest's own clock is not usable for this: it only advances at host-API
 stops, so a kernel that never calls the host measures 0.00 on the VM and its
-real time under iced (`docs/architecture/redesign-plan.md` §12). What is
+real time under iced (`docs/architecture/vm.md` §12). What is
 compared here is therefore host wall time around `wie run`, and the *work* is
 pinned by the checksum the guest prints: a `DIFF` row means the two arms did
 different work and the timings mean nothing.

@@ -51,18 +51,23 @@ pub(super) fn exec_lea(regs: &mut RegFile, instr: &Instruction) -> Result<(), St
     Ok(())
 }
 
+/// 64 bits, or 16 under the operand-size override — for a register, a memory
+/// operand or an immediate alike.
+fn stack_operand_size(instr: &Instruction) -> usize {
+    if instr.stack_pointer_increment().unsigned_abs() == 2 {
+        2
+    } else {
+        8
+    }
+}
+
 pub(super) fn exec_push(
     mem: &GuestMemory,
     regs: &mut RegFile,
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
     let val = read_op(mem, regs, instr, 0)?;
-    // In 64-bit mode push is always 64-bit (except rare 16-bit override).
-    let size = match instr.op0_kind() {
-        OpKind::Register if instr.op_register(0).size() == 2 => 2_usize,
-        _ => 8_usize,
-    };
-    push_n(mem, regs, val, size)
+    push_n(mem, regs, val, stack_operand_size(instr))
 }
 
 pub(super) fn exec_pop(
@@ -70,10 +75,7 @@ pub(super) fn exec_pop(
     regs: &mut RegFile,
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
-    let size = match instr.op0_kind() {
-        OpKind::Register if instr.op_register(0).size() == 2 => 2_usize,
-        _ => 8_usize,
-    };
+    let size = stack_operand_size(instr);
     let val = pop_n(mem, regs, size)?;
     write_op(mem, regs, instr, 0, val)
 }
@@ -331,6 +333,11 @@ pub(super) fn exec_div(
                     .checked_div(den)
                     .ok_or_else(|| StepExecError::Cpu(CpuError::Message("idiv overflow".into())))?;
                 let r = num.wrapping_rem(den);
+                if !(-128..=127).contains(&q) {
+                    return Err(StepExecError::Cpu(CpuError::Message(
+                        "idiv overflow".into(),
+                    )));
+                }
                 let ax = u64::from(u16::from(r as u8) << 8 | u16::from(q as u8));
                 regs.write_reg(Register::AX, ax)?;
             } else {
@@ -508,30 +515,21 @@ pub(super) fn exec_bit(
             }
         }
         OpKind::Memory => {
-            // x86 splits the two memory forms. The byte form is *byte granular*:
-            // the offset is a signed byte displacement and the bit is `offset % 8`.
-            // Every wider form addresses the operand itself and takes the bit
-            // modulo the operand width. Reading the wider forms byte-granularly
-            // sent `bts dword [rbx], 8` to `base + 1` bit 0 instead of `base`
-            // bit 8 — and the JIT's `lower_bit` has always masked the index to the
-            // operand width, so the two engines disagreed on the same bytes.
+            // A register bit offset addresses a bit *string*: it is signed and
+            // reaches past the operand, moving the address by whole operands.
+            // An immediate one is taken modulo the width.
             let base = effective_address(regs, instr)?;
             let size = op_size_bytes(instr, 0)?;
-            let bits = u32::try_from(size).unwrap_or(1).saturating_mul(8);
-            let (addr, bit) = if bits == 8 {
-                let off = bit_offset as i64;
-                let byte_delta = off.div_euclid(8);
-                (
-                    base.wrapping_add(byte_delta as u64),
-                    u32::try_from(off.rem_euclid(8)).unwrap_or(0),
-                )
+            let bits = i64::try_from(size).unwrap_or(1).saturating_mul(8);
+            let offset = if instr.op1_kind() == OpKind::Register {
+                let shift = 64_u32.saturating_sub(u32::try_from(bits).unwrap_or(64));
+                ((bit_offset as i64) << shift) >> shift
             } else {
-                let mask = u64::from(bits);
-                (
-                    base,
-                    u32::try_from(bit_offset & mask.wrapping_sub(1)).unwrap_or(0),
-                )
+                (bit_offset as i64).rem_euclid(bits.max(1))
             };
+            let element = offset.div_euclid(bits.max(1));
+            let addr = base.wrapping_add(element.wrapping_mul(bits / 8) as u64);
+            let bit = u32::try_from(offset.rem_euclid(bits.max(1))).unwrap_or(0);
             let mask = 1_u64 << bit;
             let writes = !matches!(op, BitOp::Bt);
 

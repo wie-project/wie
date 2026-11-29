@@ -31,7 +31,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="${CLI:-$ROOT/target/release/wie}"
-CPU="${WIE_CPU:-jit}"
+# Empty means the emulator's own default backend.
+CPU="${WIE_CPU:-}"
 
 usage() { sed -n '2,29p' "$0"; }
 
@@ -96,8 +97,9 @@ if [[ ! -x "$CLI" ]]; then
 fi
 
 run_suite() {
-  export WIE_CPU="${WIE_SUITE_CPU:-$CPU}"
-  echo "=== micro-suite: ${CATEGORY} (WIE_CPU=$WIE_CPU) ==="
+  local cpu="${WIE_SUITE_CPU:-$CPU}"
+  if [[ -n "$cpu" ]]; then export WIE_CPU="$cpu"; else unset WIE_CPU; fi
+  echo "=== micro-suite: ${CATEGORY} (WIE_CPU=${cpu:-default}) ==="
 
   run_one() {
     local pe="$1"
@@ -153,6 +155,9 @@ run_suite() {
   # EXTRA_ARGS  — additional CLI args an exe needs under the suite.
   # ---------------------------------------------------------------------------
   SKIP_EXES=(
+    # A worker dies on purpose, so `wie run` fails; gated in
+    # crates/wie-runtime/tests/micro_worker_fault.rs.
+    "mt_worker_fault.exe"
     # Interactive: block on stdin waiting for keys; nothing to assert headless.
     "snake.exe"
     "guess_price.exe"

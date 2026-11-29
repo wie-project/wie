@@ -117,6 +117,12 @@ pub(super) fn live_flags(code: &BTreeMap<u64, Instruction>) -> BTreeSet<u64> {
         code,
         // `adc`/`sbb` take CF as an *operand*, so the flag is live coming in
         // even when nothing reads flags coming out.
+        //
+        // A possible fault is *not* a reader, unlike in [`live_shadow_flags`]:
+        // a flag that every path overwrites before reading stays dead through a
+        // handler that resumes, so only `CONTEXT.EFlags` could tell, and making
+        // `imul` and `add` compute it in front of every access cost 30 % on an
+        // indexed loop.
         |instr| {
             instr.rflags_read() != 0 || matches!(instr.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb)
         },

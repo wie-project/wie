@@ -63,7 +63,9 @@ impl StringOpKind {
             }
             Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsq => (Self::Movs, size),
             Mnemonic::Movsd => (Self::Movs, 4),
-            Mnemonic::Lodsb | Mnemonic::Lodsd | Mnemonic::Lodsq => (Self::Lods, size),
+            Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd | Mnemonic::Lodsq => {
+                (Self::Lods, size)
+            }
             Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq => {
                 (Self::Scas, size)
             }
@@ -510,6 +512,7 @@ fn string_lods(
             regs.set_rcx(regs.rcx().saturating_sub(1));
             match size {
                 1 => regs.write_reg(Register::AL, last)?,
+                2 => regs.write_reg(Register::AX, last)?,
                 4 => regs.write_reg(Register::EAX, last)?,
                 _ => regs.set_rax(last),
             }
@@ -520,6 +523,7 @@ fn string_lods(
     let v = read_mem_value(mem, rsi, size)?;
     match size {
         1 => regs.write_reg(Register::AL, v)?,
+        2 => regs.write_reg(Register::AX, v)?,
         4 => regs.write_reg(Register::EAX, v)?,
         _ => regs.set_rax(v),
     }

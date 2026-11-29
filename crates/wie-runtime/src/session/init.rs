@@ -469,7 +469,7 @@ impl super::RuntimeSession {
             usize::try_from(identity.size_of_image).context("size_of_image does not fit usize")?;
         t_phase = phase("pe-parse-identity", t_phase);
 
-        // WIE CPU backend (JIT default; `WIE_CPU=iced` for interpreter).
+        // WIE CPU backend (VM default; `WIE_CPU=jit` or `iced` to bisect).
         let backend = wie_cpu::open_cpu().context("failed to open WIE CPU backend")?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let shared_vm = match &backend {
