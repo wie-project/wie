@@ -2,3 +2,7 @@
 
 [env]
 RUST_BACKTRACE = "1"
+
+# Signs `wie` with the hypervisor entitlement as part of linking it.
+[target.aarch64-apple-darwin]
+linker = "scripts/cc-sign.sh"

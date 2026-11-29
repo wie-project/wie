@@ -143,4 +143,6 @@ opt-level = 2
 lto = true
 codegen-units = 1
 panic = "abort"
-strip = true
+# `strip` would run after the linker and drop the hypervisor entitlement that
+# scripts/cc-sign.sh puts on `wie`; that script strips as it links instead.
+strip = false
