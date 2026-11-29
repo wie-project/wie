@@ -14,7 +14,6 @@ use crate::quantum::{QuantumCore, QuantumHooks, Step};
 use crate::trace::{EntryTraceEvent, EntryTraceTermination, RuntimeRunSummary};
 use ahash::HashMap;
 use anyhow::{Context, Result};
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::mt_runtime::OrderedState;
@@ -48,10 +47,11 @@ struct SessionPumpHooks<'a> {
     no_hook_slices: &'a mut usize,
     /// In-flight bridged guest callbacks.
     pending_callbacks: &'a mut Vec<PendingGuestCallback>,
-    /// Cache of `Arc<str>` copies of callback-outer API names, so every
-    /// bridged window message clones a refcounted string instead of
-    /// allocating a fresh `Arc` box + copy per message.
-    outer_api_names: &'a mut HashMap<String, Arc<str>>,
+    /// Intern table of API `library`/`name` strings (see
+    /// [`super::RuntimeSession::outer_api_names`]): one refcounted copy per
+    /// unique name, looked up by borrowed `&str`, so a hot stop path clones
+    /// the cached `Arc` (refcount bump) instead of allocating.
+    outer_api_names: &'a mut HashMap<Arc<str>, Arc<str>>,
     /// Whether `WIE_RUNTIME_PROFILE` is active for this session.
     profile_enabled: bool,
     /// Accumulated host-side profile.
@@ -173,7 +173,7 @@ impl<'a> SessionPumpHooks<'a> {
         next_api_index: &'a mut usize,
         no_hook_slices: &'a mut usize,
         pending_callbacks: &'a mut Vec<PendingGuestCallback>,
-        outer_api_names: &'a mut HashMap<String, Arc<str>>,
+        outer_api_names: &'a mut HashMap<Arc<str>, Arc<str>>,
         profile_enabled: bool,
         profile: &'a mut RuntimeProfile,
         events: &'a mut Vec<EntryTraceEvent>,
@@ -222,17 +222,22 @@ impl<'a> SessionPumpHooks<'a> {
         });
     }
 
-    /// Returns a shareable `Arc<str>` for a callback-outer API name, caching
-    /// the first conversion so every subsequent bridged window message clones
-    /// a refcounted string (refcount bump) instead of allocating a fresh
-    /// `Arc` box + string copy per message.
-    fn intern_outer_api_name(&mut self, name: Cow<'static, str>) -> Arc<str> {
-        if let Some(arc) = self.outer_api_names.get(name.as_ref()) {
+    /// Returns a shareable `Arc<str>` for an API name (`library` or export),
+    /// caching the first conversion so every subsequent use — bridged window
+    /// messages, charged event journaling — clones a refcounted string
+    /// (refcount bump) instead of allocating.
+    ///
+    /// Takes `&str` and looks the intern up BEFORE any allocation: the stop
+    /// path used to clone the resolved `Cow` into an owned `String` first
+    /// (a fresh allocation on every soft-API stop) and build a second
+    /// `String` map key on a miss. The hit path — every repeat of a dense
+    /// export, which is what a hot guest produces — is now allocation-free.
+    fn intern_api_name(&mut self, name: &str) -> Arc<str> {
+        if let Some(arc) = self.outer_api_names.get(name) {
             return Arc::clone(arc);
         }
         let arc: Arc<str> = Arc::from(name);
-        self.outer_api_names
-            .insert(arc.to_string(), Arc::clone(&arc));
+        self.outer_api_names.insert(Arc::clone(&arc), arc.clone());
         arc
     }
 
@@ -728,8 +733,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                 let request = Self::due_callback_request(&mut guard, due)?;
                 if let Some(request) = request {
                     self.charged_api = self.charged_api.saturating_add(1);
-                    let outer_library = self.intern_outer_api_name(resolved.library.clone());
-                    let outer_name = self.intern_outer_api_name(resolved.name.clone());
+                    let outer_library = self.intern_api_name(resolved.library.as_ref());
+                    let outer_name = self.intern_api_name(resolved.name.as_ref());
                     self.events.push(EntryTraceEvent {
                         index: api_index,
                         library: Arc::clone(&outer_library),
@@ -879,10 +884,15 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             .record_handler(handler_ns, false, export_key.as_deref());
                     }
                     self.charged_api = self.charged_api.saturating_add(1);
+                    // Journal through the intern table: after an export's
+                    // first stop this is two refcount bumps, not two string
+                    // allocations, per charged call.
+                    let library = self.intern_api_name(resolved.library.as_ref());
+                    let name = self.intern_api_name(resolved.name.as_ref());
                     self.events.push(EntryTraceEvent {
                         index: api_index,
-                        library: resolved.library.clone().into(),
-                        name: resolved.name.clone().into(),
+                        library,
+                        name,
                         fake_target_va: hook_address,
                         handled: true,
                         return_value: Some(handler_result.return_value),
@@ -927,9 +937,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                 if let Some(request) = request {
                                     self.charged_api = self.charged_api.saturating_add(1);
                                     let outer_library =
-                                        self.intern_outer_api_name(resolved.library.clone());
-                                    let outer_name =
-                                        self.intern_outer_api_name(resolved.name.clone());
+                                        self.intern_api_name(resolved.library.as_ref());
+                                    let outer_name = self.intern_api_name(resolved.name.as_ref());
                                     self.events.push(EntryTraceEvent {
                                         index: api_index,
                                         library: Arc::clone(&outer_library),
@@ -996,8 +1005,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         // subsequent bridged message clones the cached Arc
                         // (refcount bump) instead of allocating a fresh Arc
                         // box + string copy per message.
-                        let outer_library = self.intern_outer_api_name(resolved.library.clone());
-                        let outer_name = self.intern_outer_api_name(resolved.name.clone());
+                        let outer_library = self.intern_api_name(resolved.library.as_ref());
+                        let outer_name = self.intern_api_name(resolved.name.as_ref());
                         self.events.push(EntryTraceEvent {
                             index: api_index,
                             library: Arc::clone(&outer_library),
@@ -1026,8 +1035,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                     }) => {
                         self.charged_api = self.charged_api.saturating_add(1);
                         drop(guard);
-                        let outer_library = self.intern_outer_api_name(resolved.library.clone());
-                        let outer_name = self.intern_outer_api_name(resolved.name.clone());
+                        let outer_library = self.intern_api_name(resolved.library.as_ref());
+                        let outer_name = self.intern_api_name(resolved.name.as_ref());
                         self.events.push(EntryTraceEvent {
                             index: api_index,
                             library: Arc::clone(&outer_library),

@@ -152,10 +152,13 @@ pub struct RuntimeSession {
     next_api_index: usize,
     no_hook_slices: usize,
     pending_callbacks: Vec<PendingGuestCallback>,
-    /// Cache of `Arc<str>` copies of callback-outer API names, so every
-    /// bridged window message clones a refcounted string instead of
-    /// allocating a fresh `Arc` box + copy per message.
-    outer_api_names: HashMap<String, Arc<str>>,
+    /// Intern table of API `library`/`name` strings (key = value = one
+    /// refcounted `Arc<str>`): the first stop of an export allocates one
+    /// `Arc`, and every later stop — bridged-callback outer names, charged
+    /// event journaling — clones the cached handle (a refcount bump) instead
+    /// of allocating a fresh string. Keyed by `Arc<str>` so the lookup
+    /// compares borrowed `&str` with no allocation on the hit path.
+    outer_api_names: HashMap<Arc<str>, Arc<str>>,
     /// When true, accumulate [`RuntimeProfile`] across `run_until_stop` calls.
     profile_enabled: bool,
     profile: RuntimeProfile,
