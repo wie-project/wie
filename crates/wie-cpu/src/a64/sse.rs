@@ -70,8 +70,22 @@ impl Emitter {
                     && (scale == 0 || scale == size.trailing_zeros())
                     && !crate::a64::translate::guard_enabled() =>
             {
-                self.op(asm::add_sub_imm(true, false, false, ADDR, base, a.disp as u32));
-                self.op(asm::vector_indexed(bytes, load, rt, ADDR, index, scale != 0));
+                self.op(asm::add_sub_imm(
+                    true,
+                    false,
+                    false,
+                    ADDR,
+                    base,
+                    a.disp as u32,
+                ));
+                self.op(asm::vector_indexed(
+                    bytes,
+                    load,
+                    rt,
+                    ADDR,
+                    index,
+                    scale != 0,
+                ));
             }
             _ => {
                 self.lea(&a, ADDR);
@@ -188,14 +202,21 @@ impl Emitter {
     /// leaves the sign in every bit. AArch64 has no shift-left by the full lane
     /// width (the immediate stops one short), so that case clears the register;
     /// the two right shifts do, so they are clamped and emitted.
-    fn lane_shift(&mut self, instr: &Instruction, mnemonic: Mnemonic) -> Result<(), TranslateError> {
+    fn lane_shift(
+        &mut self,
+        instr: &Instruction,
+        mnemonic: Mnemonic,
+    ) -> Result<(), TranslateError> {
         let rd = xmm(instr, instr.op0_register())?;
         let size = match mnemonic {
             Mnemonic::Psllw | Mnemonic::Psrlw | Mnemonic::Psraw => 1,
             Mnemonic::Pslld | Mnemonic::Psrld | Mnemonic::Psrad => 2,
             _ => 3,
         };
-        let left = matches!(mnemonic, Mnemonic::Psllw | Mnemonic::Pslld | Mnemonic::Psllq);
+        let left = matches!(
+            mnemonic,
+            Mnemonic::Psllw | Mnemonic::Pslld | Mnemonic::Psllq
+        );
         let arith = matches!(mnemonic, Mnemonic::Psraw | Mnemonic::Psrad);
         let esize = 8_u32 << size; // the lane width in bits
         if instr.op1_kind() != OpKind::Immediate8 {

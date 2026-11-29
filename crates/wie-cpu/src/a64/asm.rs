@@ -443,7 +443,14 @@ pub(super) fn sqxtun(high: bool, rd: u32, rn: u32) -> u32 {
 /// The immediate field is `esize + shift` shifting left and `2 * esize - shift`
 /// shifting right, so `shift` must be in `1..=esize` for a right shift and
 /// `0..esize` for a left one.
-pub(super) fn vector_shift(left: bool, arith: bool, size: u32, rd: u32, rn: u32, shift: u32) -> u32 {
+pub(super) fn vector_shift(
+    left: bool,
+    arith: bool,
+    size: u32,
+    rd: u32,
+    rn: u32,
+    shift: u32,
+) -> u32 {
     // The immediate counts *bits*, and `size` is log2 bytes.
     let esize = 8 << size;
     let base = match (left, arith) {
@@ -451,7 +458,11 @@ pub(super) fn vector_shift(left: bool, arith: bool, size: u32, rd: u32, rn: u32,
         (false, true) => 0x4F00_0400,
         (false, false) => 0x6F00_0400,
     };
-    let imm = if left { esize + shift } else { 2 * esize - shift };
+    let imm = if left {
+        esize + shift
+    } else {
+        2 * esize - shift
+    };
     base | (imm << 16) | (rn << 5) | rd
 }
 
@@ -583,7 +594,14 @@ pub(super) fn scalar_mem(size: u32, load: bool, rt: u32, rn: u32, index: u32) ->
 /// `[rn, rm, lsl #scale]` where `scale` is the access's own log2 size — the
 /// register-offset form, which takes no displacement and so pairs one `add` with
 /// the access instead of building the whole address.
-pub(super) fn vector_indexed(bytes: u32, load: bool, rt: u32, rn: u32, rm: u32, scaled: bool) -> u32 {
+pub(super) fn vector_indexed(
+    bytes: u32,
+    load: bool,
+    rt: u32,
+    rn: u32,
+    rm: u32,
+    scaled: bool,
+) -> u32 {
     let base = match bytes {
         16 => 0x3C20_6800,
         8 => 0xFC20_6800,
