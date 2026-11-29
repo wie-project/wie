@@ -13,7 +13,7 @@
 //! [`FontEngine`] on `GdiState`, matching the codebase's session-state style.
 
 use ahash::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use ab_glyph::{
     Font, FontArc, FontRef, FontVec, Glyph, GlyphId, Point, PxScale, PxScaleFont, ScaleFont,
@@ -67,7 +67,7 @@ pub(crate) fn system_family_names() -> Vec<String> {
 /// Same fields `build_resolved` computes at `height_px == 16`
 /// (scale = 16 = character height), so the TEXTMETRIC the guest sees from
 /// `EnumFontFamiliesExW` is byte-identical to the old font-engine path.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnumFamilyMetrics {
     pub ascent: f32,
     pub descent: f32,
@@ -76,7 +76,29 @@ pub struct EnumFamilyMetrics {
     pub max_advance: i32,
 }
 
-/// Zero-copy 16 px metrics for `family` — the enumeration lane's metric path.
+/// Process-wide cache of the metrics one enumerated family reports.
+///
+/// `EnumFontFamiliesExW` reports a TEXTMETRIC for every system family, and
+/// real guests enumerate repeatedly (dialog font pickers re-list on every
+/// open). A family's metrics depend only on the face the database resolves
+/// for its name at this lane's fixed selection — weight 400, regular style,
+/// 16 px scale — and the database is process-wide and read-only after init,
+/// so the name fully determines the value (`family_selection_for` +
+/// `face_id_for` are deterministic) and the entry never goes stale. Keyed by
+/// the exact family string the enumeration passes; the weight/style axes are
+/// constants of this lane, not key parts. A miss (`None`, only when the
+/// database has no resolvable face at all) is cached too, so repeated
+/// enumerations never re-open the face file.
+///
+/// Locking note: enumeration handlers already serialize on the shared WinAPI
+/// state lock, so the mutex here is uncontended in practice; the metric
+/// computation itself runs outside it so a future caller that does not hold
+/// the state lock never blocks font-file I/O behind this mutex.
+static ENUM_FAMILY_METRICS: OnceLock<Mutex<HashMap<String, Option<EnumFamilyMetrics>>>> =
+    OnceLock::new();
+
+/// Zero-copy 16 px metrics for `family` — the enumeration lane's metric path,
+/// served from [`ENUM_FAMILY_METRICS`] on repeat calls.
 ///
 /// The enumeration reports a TEXTMETRIC for every system family. Loading an
 /// owned [`FontArc`] (the [`FontEngine::resolve`] path) copies the entire font
@@ -85,11 +107,33 @@ pub struct EnumFamilyMetrics {
 /// data as a [`FontRef`] computes the identical px metrics from only the
 /// cmap/hhea/hmtx tables, faulting in a fraction of each file. The file is
 /// still opened via `with_face_data`, but no full-file copy or whole-face
-/// parse happens.
+/// parse happens — and only once per (process, family): repeat enumerations
+/// read the cache.
 ///
 /// [`FontEngine::resolve`]: FontEngine::resolve
 #[must_use]
 pub(crate) fn enum_family_metrics(family: &str) -> Option<EnumFamilyMetrics> {
+    let cache = ENUM_FAMILY_METRICS.get_or_init(|| Mutex::new(HashMap::default()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(family)
+    {
+        return *hit;
+    }
+    let metrics = enum_family_metrics_uncached(family);
+    // A concurrent filler would have computed the identical value (the
+    // database is read-only and the selection deterministic), so insert
+    // unconditionally rather than re-checking.
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(family.to_owned(), metrics);
+    metrics
+}
+
+/// The cache-miss computation behind [`enum_family_metrics`].
+fn enum_family_metrics_uncached(family: &str) -> Option<EnumFamilyMetrics> {
     let db = system_font_db();
     let selection = family_selection_for(family, false);
     let (id, _, _) = face_id_for(&selection, 400, false, false)?;
@@ -771,8 +815,8 @@ fn build_resolved(
 #[cfg(test)]
 mod tests {
     use super::{
-        FontEngine, FontKey, face_id_for, family_selection_for, fontdb_weight_for,
-        height_px_from_lf,
+        ENUM_FAMILY_METRICS, FontEngine, FontKey, enum_family_metrics, face_id_for,
+        family_selection_for, fontdb_weight_for, height_px_from_lf, system_font_db,
     };
     use fontdb::Family;
 
@@ -875,6 +919,82 @@ mod tests {
         drop(engine.rasterize(&resolved_16, &key, 'A'));
         drop(engine.rasterize(&resolved_24, &key, 'A'));
         assert_eq!(engine.glyph_cache.len(), 2);
+    }
+
+    #[test]
+    fn enum_family_metrics_cache_serves_repeat_families() {
+        // perf-backlog §5: a repeated `EnumFontFamiliesExW` must not re-open
+        // every face. The first call fills the cache, the second is served
+        // from it, and both agree byte-for-byte. The family comes from the
+        // host database, so the test skips only on a fontless host.
+        let Some(family) = system_font_db()
+            .faces()
+            .find_map(|face| face.families.first().map(|(name, _)| name.to_string()))
+        else {
+            return; // no system fonts — nothing to enumerate
+        };
+        let first = enum_family_metrics(&family);
+        let cache = ENUM_FAMILY_METRICS.get().expect("cache init on first use");
+        let cached = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&family)
+            .copied();
+        assert_eq!(
+            cached,
+            Some(first),
+            "the family's metrics must be cached under the exact name after the first call"
+        );
+        assert_eq!(
+            enum_family_metrics(&family),
+            first,
+            "the cached path must serve identical metrics"
+        );
+    }
+
+    #[test]
+    fn enum_family_metrics_cache_keys_distinguish_families() {
+        // Two distinct family strings are distinct cache entries: enumerating
+        // a second family must add its own key with its own metrics, never
+        // overwrite or serve the first family's values.
+        let names: Vec<String> = {
+            let mut names: Vec<String> = system_font_db()
+                .faces()
+                .filter_map(|face| face.families.first().map(|(name, _)| name.to_string()))
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        let (Some(a), Some(b)) = (names.first(), names.get(1)) else {
+            return; // fewer than two families — the fill test above suffices
+        };
+        let a = a.clone();
+        let b = b.clone();
+        let first = enum_family_metrics(&a);
+        assert!(
+            ENUM_FAMILY_METRICS
+                .get()
+                .expect("cache init on first use")
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&a)
+        );
+        let second = enum_family_metrics(&b);
+        let cache = ENUM_FAMILY_METRICS.get().expect("cache init");
+        let cache = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            cache.get(&a).copied(),
+            Some(first),
+            "family {a:?} keeps its metrics"
+        );
+        assert_eq!(
+            cache.get(&b).copied(),
+            Some(second),
+            "family {b:?} keeps its metrics"
+        );
     }
 
     #[test]
