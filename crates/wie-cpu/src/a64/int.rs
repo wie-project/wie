@@ -5,8 +5,7 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use super::asm::{self, Bitfield, Cond, Logic, Size, ZR};
 use super::flags::condition;
 use super::translate::{
-    ADDR, AUX, Emitter, FLAGS, IMM, PRES, PTMP, RSP, SEG, TAIL, TranslateError, VALUE,
-    unsupported,
+    ADDR, AUX, Emitter, FLAGS, IMM, PRES, PTMP, RSP, SEG, TAIL, TranslateError, VALUE, unsupported,
 };
 use crate::a64::{EXIT_UNSUPPORTED, divide_error, invalid_access};
 
@@ -173,14 +172,7 @@ impl Emitter {
                     && a.disp < 4096
                     && !crate::a64::translate::guard_enabled() =>
             {
-                self.op(asm::add_sub_imm(
-                    true,
-                    false,
-                    false,
-                    ADDR,
-                    b,
-                    a.disp as u32,
-                ));
+                self.op(asm::add_sub_imm(true, false, false, ADDR, b, a.disp as u32));
                 self.op(asm::mem_indexed(size, load, rt, ADDR, i, s != 0));
             }
             _ => {
@@ -732,7 +724,15 @@ impl Emitter {
         // The quotient has to fit 32 bits: sign-extending its low half must give
         // it back, which also rejects `INT64_MIN / -1`. One `cmp` with an
         // extended register does both halves of that test.
-        self.op(asm::add_sub_extended(true, true, true, ZR, AUX, AUX, asm::Extend::Sxtw));
+        self.op(asm::add_sub_extended(
+            true,
+            true,
+            true,
+            ZR,
+            AUX,
+            AUX,
+            asm::Extend::Sxtw,
+        ));
         let overflow = self.code.len();
         self.op(asm::b_cond(Cond::Ne));
         // The remainder goes straight to `rdx`: `TAIL` still holds the dividend
@@ -1242,14 +1242,28 @@ impl Emitter {
         if base == 0 {
             self.op(asm::mov(true, PRES, result));
         } else {
-            self.op(asm::bitfield(true, Bitfield::Unsigned, PRES, result, base, 63));
+            self.op(asm::bitfield(
+                true,
+                Bitfield::Unsigned,
+                PRES,
+                result,
+                base,
+                63,
+            ));
         }
         if arithmetic {
             self.op(asm::logic(true, Logic::Eor, PTMP, dst, src));
             if base != 0 {
                 // `narrow_compare` keeps its operands at the top of the word, and
                 // `PRES` was just brought down, so the two have to agree.
-                self.op(asm::bitfield(true, Bitfield::Unsigned, PTMP, PTMP, base, 63));
+                self.op(asm::bitfield(
+                    true,
+                    Bitfield::Unsigned,
+                    PTMP,
+                    PTMP,
+                    base,
+                    63,
+                ));
             }
         } else {
             self.op(asm::mov(true, PTMP, PRES));
