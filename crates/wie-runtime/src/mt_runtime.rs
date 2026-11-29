@@ -936,10 +936,7 @@ impl QuantumHooks for WorkerHooks {
 enum WorkerEngine {
     Ready(Box<dyn CpuEngine>),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    Vm(
-        Arc<wie_cpu::vm::VmShared>,
-        Arc<RwLock<GuestMemory>>,
-    ),
+    Vm(Arc<wie_cpu::vm::VmShared>, Arc<RwLock<GuestMemory>>),
 }
 
 impl WorkerEngine {

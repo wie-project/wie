@@ -276,8 +276,9 @@ impl SessionInit {
         stop_bitmap: Arc<[u8]>,
         shared_jit: Option<Arc<wie_cpu::JitShared>>,
         guest_mem: Option<Arc<RwLock<wie_cpu::GuestMemory>>>,
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        shared_vm: Option<Arc<wie_cpu::vm::VmShared>>,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))] shared_vm: Option<
+            Arc<wie_cpu::vm::VmShared>,
+        >,
         static_dll_mains: Vec<wie_winapi::port::StaticDllMain>,
         entry_point_va: GuestVa,
         initial_rsp: GuestStackPtr,
