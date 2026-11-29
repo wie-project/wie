@@ -1,6 +1,7 @@
 // JIT parity / invalidation / background-worker integration tests.
 // Moved out of jit/mod.rs (file-size policy, ADR-002); wired via
 // `#[cfg(test)] #[allow(clippy::expect_used)] mod tests;`.
+mod address_size_tests;
 mod atomic_tests;
 mod bg_compile_tests;
 mod bg_pool_tests;
@@ -21,6 +22,7 @@ mod implicit_operands;
 mod interp_edge_tests;
 mod inv_gen_tests;
 mod locked_alu_tests;
+mod oracle_agreement_tests;
 mod param_liveness_tests;
 mod pause_tests;
 mod real_guest_blocks;

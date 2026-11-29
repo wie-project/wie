@@ -9,10 +9,11 @@ use crate::cases::{ALL, CASES, PF_AF};
 use crate::engine::{EXIT_ADDRESS, Engine};
 use crate::hv::{DATA, GUEST_STACK_TOP, Registers, Vm};
 
+mod faults;
 mod scenarios;
 
 const X86_BASE: u64 = 0x40_0000;
-const X86_LEN: usize = 0x1_0000;
+const X86_LEN: usize = 0x4_0000;
 /// Space for one case.
 const SLOT: u64 = 0x40;
 // 8 KiB, not 4: a case with a displacement too large for one addressing mode
@@ -48,6 +49,34 @@ impl Random {
             EDGES[(pick >> 8) as usize % EDGES.len()]
         } else {
             self.next()
+        }
+    }
+
+    /// A single-precision value, with the cases that tell the comparisons and
+    /// `min`/`max` apart: NaN, both zeroes, and values that repeat.
+    fn single(&mut self) -> u32 {
+        let pick = self.next();
+        let sign = (pick as u32) & 0x8000_0000;
+        match pick >> 8 & 7 {
+            0 => sign | 0x7fc0_0000 | (pick >> 32) as u32 & 0xff,
+            1 => sign,
+            2 => sign | 1.5_f32.to_bits(),
+            _ => {
+                sign | ((107 + (pick >> 16) as u32 % 40) << 23) | (pick >> 40) as u32 & 0x007f_ffff
+            }
+        }
+    }
+
+    /// A double for what tells the orderings apart: NaN, both zeroes, a value
+    /// that repeats, and ordinary ones.
+    fn double_or_special(&mut self) -> u64 {
+        let pick = self.next();
+        let sign = pick & (1 << 63);
+        match pick >> 8 & 7 {
+            0 => sign | 0x7ff8_0000_0000_0000 | (pick >> 32 & 0xff),
+            1 => sign,
+            2 => sign | 1.5_f64.to_bits(),
+            _ => self.double(),
         }
     }
 
@@ -121,7 +150,16 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
         iced.mem_write(at, &code).map_err(err)?;
         // Packed-integer ops name `xmm` too, but their lanes are integers: a
         // double's bit pattern would leave most of the state untested.
-        let floating = name.contains("xmm") && !name.starts_with('p');
+        // x87 cases read doubles and integers out of the buffer.
+        let floating = name.contains("xmm") && !name.starts_with('p') || name.starts_with("fld ");
+        // Single-precision inputs: the `ss`/`ps` forms and what converts from
+        // them.
+        let mnemonic = name.split(' ').next().unwrap_or_default();
+        let single = mnemonic.ends_with("ss")
+            || mnemonic.ends_with("ps") && mnemonic != "cvtdq2ps"
+            || mnemonic.starts_with("cvtps")
+            || mnemonic.starts_with("cvttps")
+            || mnemonic.starts_with("cvtss");
 
         for round in 0..ROUNDS {
             let mut gpr = [0_u64; 16];
@@ -137,7 +175,7 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
             gpr[6] = RSI;
             // The string ops write through `rdi`, and a random one would fault.
             gpr[7] = DATA + 0x800;
-            if name.contains("rep ") {
+            if name.contains("rep") {
                 // A random `rcx` would be billions of iterations; `% 9` still
                 // covers the empty count.
                 gpr[1] = random.next() % 9;
@@ -203,9 +241,21 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                     }
                 }
             }
+            // The comparisons and `min`/`max` have to see NaN and zeroes.
+            let ordering = ["cmpsd", "cmppd", "min", "max", "comisd", "ucomisd"]
+                .iter()
+                .any(|prefix| mnemonic.starts_with(prefix))
+                && !single;
             let mut xmm = [0_u128; 16];
             for value in &mut xmm {
-                *value = u128::from(random.double()) | u128::from(random.double()) << 64;
+                *value = if single {
+                    (0..4).fold(0, |v, lane| v | u128::from(random.single()) << (32 * lane))
+                } else if ordering {
+                    u128::from(random.double_or_special())
+                        | u128::from(random.double_or_special()) << 64
+                } else {
+                    u128::from(random.double()) | u128::from(random.double()) << 64
+                };
             }
             if round % 4 == 0 {
                 xmm[1] = xmm[0];
@@ -223,7 +273,11 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
             }
             let mut buffer = vec![0_u8; BUF_LEN];
             for chunk in buffer.as_chunks_mut::<8>().0 {
-                let value = if floating {
+                let value = if single {
+                    u64::from(random.single()) | u64::from(random.single()) << 32
+                } else if ordering {
+                    random.double_or_special()
+                } else if floating {
                     random.double()
                 } else {
                     random.value()
@@ -262,8 +316,10 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 }
             }
             if let Some(want) = &iced_error {
+                // Only a fault the case set up on purpose may match: any other
+                // error from the oracle means the case tests nothing.
                 let same = match &out {
-                    Err(got) => fault_kind(got) == fault_kind(want),
+                    Err(got) => fault_kind(want) != 0 && fault_kind(got) == fault_kind(want),
                     Ok(_) => false,
                 };
                 if !same {
@@ -381,6 +437,19 @@ pub(crate) fn run(vm: Vm) -> Result<(), String> {
         })
         .collect();
     cases.extend(conditional_cases());
+    // After the conditional cases, so that the addresses before them are the
+    // ones they have always had.
+    cases.extend(
+        crate::cases_sse::SSE_CASES
+            .iter()
+            .chain(crate::cases_int::INT_CASES)
+            .chain(crate::cases_state::STATE_CASES)
+            .map(|&(name, code, defined)| Case {
+                name: name.to_owned(),
+                code: code.to_vec(),
+                defined,
+            }),
+    );
 
     let mut engine = Engine::new(vm, X86_BASE, X86_LEN);
     roundtrip_vectors(&mut engine.vm)?;
@@ -389,6 +458,8 @@ pub(crate) fn run(vm: Vm) -> Result<(), String> {
         "{} cases x {ROUNDS} rounds, {failures} failing",
         cases.len()
     );
+
+    failures += faults::run(&mut engine, &cases)?;
 
     // Behind the differential cases.
     let free = X86_BASE + cases.len() as u64 * SLOT;

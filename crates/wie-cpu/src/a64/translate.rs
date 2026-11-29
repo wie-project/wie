@@ -175,7 +175,7 @@ impl Emitter {
         self.code.push(word);
     }
 
-    fn branch(&mut self, word: u32, target: u64) {
+    pub(super) fn branch(&mut self, word: u32, target: u64) {
         self.fixups.push((self.code.len(), target));
         self.code.push(word);
     }
@@ -337,9 +337,27 @@ impl Emitter {
             asm::patch(self.code[mismatch], offset).unwrap_or(self.code[mismatch]);
     }
 
+    /// [`Emitter::state`], in the shape of the other lowerings.
+    fn state_forms(&mut self, instr: &Instruction, _: bool) -> Result<(), TranslateError> {
+        self.state(instr)
+    }
+
+    /// [`Emitter::vector`], in the shape of the other lowerings.
+    fn vector_forms(&mut self, instr: &Instruction, _: bool) -> Result<(), TranslateError> {
+        self.vector(instr)
+    }
+
     fn instruction(&mut self, instr: &Instruction, flags_live: bool) -> Result<(), TranslateError> {
         match instr.mnemonic() {
             Mnemonic::Nop => {}
+            // A spinlock turns on this: a fallback here exited every turn.
+            Mnemonic::Pause => self.op(asm::YIELD),
+            // x86 ordering is already the machine's (`EnTSO`), which lets a
+            // store pass a later load: that is what `mfence` forbids. `lfence`
+            // and `sfence` order nothing that is not already ordered.
+            Mnemonic::Mfence => self.op(asm::DMB_ISH),
+            Mnemonic::Lfence | Mnemonic::Sfence => {}
+            Mnemonic::Xadd => self.exchange_add(instr, flags_live)?,
             Mnemonic::Add
             | Mnemonic::Sub
             | Mnemonic::Cmp
@@ -662,14 +680,28 @@ fn emit_unit(
             e.exits.len(),
         );
         e.ip = ip;
-        if e.instruction(instr, live.contains(&ip)).is_err() {
-            // Drop whatever was half-emitted.
+        // The first lowering that takes the instruction wins; each is tried
+        // from a clean slate, with whatever the last one half-emitted dropped.
+        let live_flags = live.contains(&ip);
+        let mut lowered = false;
+        for lower in [
+            Emitter::instruction,
+            Emitter::vector_forms,
+            Emitter::general,
+            Emitter::state_forms,
+        ] {
+            if lower(&mut e, instr, live_flags).is_ok() {
+                lowered = true;
+                break;
+            }
             e.code.truncate(start.0);
             e.fixups.truncate(start.1);
             e.misses.truncate(start.2);
             e.guards.truncate(start.3);
             e.exits.truncate(start.4);
             e.literals.retain(|&(site, _)| site < start.0);
+        }
+        if !lowered {
             refused = true;
             e.exit(EXIT_UNSUPPORTED, ip);
         } else if falls_through(instr) {
@@ -791,16 +823,17 @@ mod tests {
 
     #[test]
     fn unsupported_instructions_become_exits() {
-        // `cpuid; ret`
-        let code = unit(&[0x0f, 0xa2, 0xc3]);
+        // `syscall; ret`: nothing in user mode on Windows reaches it this way,
+        // and no backend runs it.
+        let code = unit(&[0x0f, 0x05, 0xc3]);
         assert!(code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
     }
 
     #[test]
-    fn parity_branches_are_refused_not_guessed() {
-        // `cmp eax, eax; jp +0; ret`
+    fn parity_branches_are_translated() {
+        // `cmp eax, eax; jp +0; ret`: `NZCV` has no parity, the record does.
         let code = unit(&[0x39, 0xc0, 0x7a, 0x00, 0xc3]);
-        assert!(code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+        assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
     }
 
     #[test]
@@ -885,8 +918,8 @@ mod tests {
         assert!(unit(&[0x48, 0x99, 0xc3]).contains(&asr(true, 63)));
         // and neither is a fallback any more
         assert!(!unit(&[0x99, 0xc3]).contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
-        // `cwd` stays one: nothing but a 16-bit `idiv` reaches it.
-        assert!(unit(&[0x66, 0x99, 0xc3]).contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+        // `cwd` writes `dx` alone and is translated too.
+        assert!(!unit(&[0x66, 0x99, 0xc3]).contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
     }
 
     #[test]

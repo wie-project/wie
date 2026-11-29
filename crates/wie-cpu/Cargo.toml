@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WIE CPU engine trait and backends (Cranelift JIT default; iced interpreter)"
+description = "WIE CPU engine trait and backends (Hypervisor VM default; Cranelift JIT; iced interpreter)"
 
 [dependencies]
 thiserror.workspace = true

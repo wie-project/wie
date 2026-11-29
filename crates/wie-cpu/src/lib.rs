@@ -1,11 +1,15 @@
 //! WIE CPU abstraction: backends implement [`CpuEngine`].
 //!
-//! - **Default:** [`JitCpu`] (Cranelift hybrid + iced fallback).
+//! - **Default on Apple silicon:** `vm::VmCpu` (translated code inside a
+//!   Hypervisor.framework VM).
+//! - **`WIE_CPU=jit`:** [`JitCpu`] (Cranelift hybrid + iced fallback); also the
+//!   default elsewhere, and when the VM cannot open.
 //! - **`WIE_CPU=iced`:** [`IcedCpu`] iced-x86 interpreter.
 //!
 //! Scope: **x86-64 only** (no i386). Universal PE64 — no per-EXE cheats.
 //! Unicorn has been removed; see git history for the former reference backend.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
@@ -697,9 +701,21 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
 }
 
-/// Active backend name (env `WIE_CPU`, default **`jit`**).
+/// Backend used when `WIE_CPU` is unset or unrecognised.
+const DEFAULT_BACKEND: &str = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "vm"
+} else {
+    "jit"
+};
+
+/// Set once a default VM failed to open, so reports name the backend in use.
+static VM_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Backend name (env `WIE_CPU`).
 ///
-/// - `jit` — hybrid Cranelift block JIT + iced fallback (**default**)
+/// - `vm` — translated code inside a Hypervisor.framework VM (**default** on
+///   Apple silicon; [`open_cpu`] falls back to `jit` if the VM cannot open)
+/// - `jit` — hybrid Cranelift block JIT + iced fallback
 /// - `iced` — iced-x86 interpreter
 #[must_use]
 pub fn active_backend_name() -> &'static str {
@@ -708,7 +724,8 @@ pub fn active_backend_name() -> &'static str {
         Ok(v) if v.eq_ignore_ascii_case("jit") => "jit",
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         Ok(v) if v.eq_ignore_ascii_case("vm") => "vm",
-        _ => "jit",
+        _ if VM_UNAVAILABLE.load(Ordering::Relaxed) => "jit",
+        _ => DEFAULT_BACKEND,
     }
 }
 
@@ -726,8 +743,8 @@ pub enum CpuBackend {
         engine: Box<dyn CpuEngine>,
         guest_mem: Arc<RwLock<GuestMemory>>,
     },
-    /// Translated code inside a Hypervisor.framework VM (`WIE_CPU=vm`, Apple
-    /// silicon only), with the same shared guest memory the interpreter sees.
+    /// Translated code inside a Hypervisor.framework VM (Apple silicon
+    /// only), with the same shared guest memory the interpreter sees.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Vm {
         engine: Box<dyn CpuEngine>,
@@ -770,7 +787,11 @@ impl CpuBackend {
     }
 }
 
-/// Open the default CPU backend (JIT or `WIE_CPU=iced`).
+/// Open the backend [`active_backend_name`] asks for.
+///
+/// A default VM that cannot open (no hypervisor entitlement, or no hypervisor,
+/// as on a virtualised CI host) falls back to the JIT. An explicit
+/// `WIE_CPU=vm` fails instead, so a bisect never silently changes backend.
 ///
 /// # Errors
 /// Backend open failure.
@@ -779,19 +800,24 @@ pub fn open_cpu() -> Result<CpuBackend, CpuError> {
     tracing::debug!(backend = name, "opening WIE CPU backend");
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if name == "vm" {
-        let cpu = vm::VmCpu::open().map_err(|e| {
-            CpuError::Message(format!(
-                "WIE_CPU=vm: {e} (the binary needs the com.apple.security.hypervisor \
-                 entitlement)"
-            ))
-        })?;
-        let guest_mem = Arc::clone(cpu.guest_mem_arc());
-        let shared = cpu.shared_vm();
-        return Ok(CpuBackend::Vm {
-            engine: Box::new(cpu),
-            guest_mem,
-            shared,
-        });
+        match vm::VmCpu::open() {
+            Ok(cpu) => {
+                let guest_mem = Arc::clone(cpu.guest_mem_arc());
+                let shared = cpu.shared_vm();
+                return Ok(CpuBackend::Vm {
+                    engine: Box::new(cpu),
+                    guest_mem,
+                    shared,
+                });
+            }
+            Err(e) if std::env::var("WIE_CPU").is_ok_and(|v| v.eq_ignore_ascii_case("vm")) => {
+                return Err(CpuError::Message(format!("WIE_CPU=vm: {e}")));
+            }
+            Err(e) => {
+                VM_UNAVAILABLE.store(true, Ordering::Relaxed);
+                tracing::warn!(error = %e, "VM backend unavailable, using the JIT");
+            }
+        }
     }
     if name == "iced" {
         let cpu = IcedCpu::open_x86_64();

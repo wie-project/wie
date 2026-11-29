@@ -286,34 +286,12 @@ pub(super) fn effective_addr(
         return Ok(disp_c);
     }
     let mut addr = disp_c;
-    let mut seg_added = false;
-    // FS/GS segment overrides: Windows x64 uses GS:0 as the TEB base, so a
-    // segment-relative access (gs:[0x30] → TEB.Self) addresses the TEB page
-    // bound to the executing engine, never absolute zero. Mirrors the iced
-    // interpreter's `effective_address`. The base is loaded from `JitCtx` at
-    // run time (`ctx.gs_base`), not baked in at compile time, so the shared
-    // compiled-code cache stays correct when a worker engine binds a
-    // different TEB page. The decoder reports the segment either as
-    // `memory_segment` (override) or as the base register (segment-base
-    // addressing); add the TEB base once.
-    let seg = instr.memory_segment();
-    if seg == Register::GS || seg == Register::FS {
-        let gs_p = bcx.ins().iadd_imm(mem.ctx_ptr, i64::from(OFF_GS_BASE));
-        let gs = bcx.ins().load(types::I64, mem.flags, gs_p, 0);
-        addr = bcx.ins().iadd(addr, gs);
-        seg_added = true;
-    }
-    if base != Register::None {
-        if base == Register::GS || base == Register::FS {
-            if !seg_added {
-                let gs_p = bcx.ins().iadd_imm(mem.ctx_ptr, i64::from(OFF_GS_BASE));
-                let gs = bcx.ins().load(types::I64, mem.flags, gs_p, 0);
-                addr = bcx.ins().iadd(addr, gs);
-            }
-        } else {
-            let b = read_gpr(gpr, base)?;
-            addr = bcx.ins().iadd(b, addr);
-        }
+    // The decoder reports a segment either as `memory_segment` (override) or as
+    // the base register (segment-base addressing); the latter is not a value to
+    // read here.
+    if base != Register::None && base != Register::GS && base != Register::FS {
+        let b = read_gpr(gpr, base)?;
+        addr = bcx.ins().iadd(b, addr);
     }
     let index = instr.memory_index();
     if index != Register::None {
@@ -340,6 +318,25 @@ pub(super) fn effective_addr(
             bcx.ins().imul(idx, s)
         };
         addr = bcx.ins().iadd(addr, scaled);
+    }
+    // A `67h` address wraps at 32 bits, before any segment base.
+    if base.is_gpr32() || index.is_gpr32() {
+        addr = bcx.ins().band_imm(addr, i64::from(u32::MAX));
+    }
+    // FS/GS segment overrides: Windows x64 uses GS:0 as the TEB base, so a
+    // segment-relative access (gs:[0x30] → TEB.Self) addresses the TEB page
+    // bound to the executing engine, never absolute zero. Mirrors the iced
+    // interpreter's `effective_address`. The base is loaded from `JitCtx` at
+    // run time (`ctx.gs_base`), not baked in at compile time, so the shared
+    // compiled-code cache stays correct when a worker engine binds a
+    // different TEB page. `lea` takes no segment base.
+    let seg = instr.memory_segment();
+    let segmented =
+        seg == Register::GS || seg == Register::FS || base == Register::GS || base == Register::FS;
+    if segmented && instr.mnemonic() != Mnemonic::Lea {
+        let gs_p = bcx.ins().iadd_imm(mem.ctx_ptr, i64::from(OFF_GS_BASE));
+        let gs = bcx.ins().load(types::I64, mem.flags, gs_p, 0);
+        addr = bcx.ins().iadd(addr, gs);
     }
     Ok(addr)
 }
@@ -1149,9 +1146,8 @@ pub(super) fn lower_div(
 /// Flushes pending flags first, then reads the dest, computes the bit,
 /// sets CF in rflags, and for Bts/Btr/Btc writes the modified value back.
 ///
-/// Note: register forms mask the bit index by operand width. Memory forms use the
-/// same simple EA+width path as the rest of the ALU JIT (full bit-string address
-/// with large signed offsets remains on the iced path when not lowerable).
+/// The bit index is masked by the operand width, which is right for a register
+/// destination and for an immediate offset.
 pub(super) fn lower_bit_test_op(
     bcx: &mut FunctionBuilder<'_>,
     instr: &Instruction,
@@ -1161,6 +1157,11 @@ pub(super) fn lower_bit_test_op(
     mem: &mut MemEnv,
 ) -> Result<(), LowerError> {
     let bits = op_width_bits(instr, 0)?;
+    // A register offset into memory addresses a bit string, reaching past the
+    // operand: the interpreter's job.
+    if instr.op0_kind() == OpKind::Memory && instr.op1_kind() == OpKind::Register {
+        return Err(LowerError::form("bt_bit_string"));
+    }
     let val_raw = read_op_mem(bcx, instr, 0, gpr, *rflags, mem)?;
     let val = mask_width(bcx, val_raw, bits);
 
@@ -1245,16 +1246,21 @@ pub(super) fn lower_xadd(
     // Narrowing here then re-reducing in sext_to_i64 produced an invalid
     // `ireduce.i32` on an already-I32 value (verifier abort / dfg OOB).
     let sum = bcx.ins().iadd(dst_val, src_val);
-    let sum_ext = sext_to_i64(bcx, sum, bits.min(32));
+    let sum_ext = sext_to_i64(bcx, sum, bits);
 
-    // Write sum to dst (operand 0)
-    write_op_mem(bcx, instr, 0, gpr, dirty, *rflags, mem, sum_ext, bits)?;
-
-    // Write original dst to src (operand 1) — src is always a register
-    write_gpr(bcx, gpr, dirty, instr.op_register(1), dst_val)?;
+    // The destination is written last, so that `xadd r, r` keeps the sum —
+    // except a memory one, whose address may use the source register. The
+    // source (operand 1) is always a register.
+    if instr.op0_kind() == OpKind::Memory {
+        write_op_mem(bcx, instr, 0, gpr, dirty, *rflags, mem, sum_ext, bits)?;
+        write_gpr(bcx, gpr, dirty, instr.op_register(1), dst_val)?;
+    } else {
+        write_gpr(bcx, gpr, dirty, instr.op_register(1), dst_val)?;
+        write_op_mem(bcx, instr, 0, gpr, dirty, *rflags, mem, sum_ext, bits)?;
+    }
 
     // Set ADD flags
-    *rflags = flags_add(bcx, *rflags, dst_val, src_val, sum_ext, bits.min(32));
+    *rflags = flags_add(bcx, *rflags, dst_val, src_val, sum_ext, bits);
     Ok(())
 }
 

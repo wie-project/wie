@@ -67,8 +67,7 @@ const FAULTS: u64 = 1 << 16;
 /// The first four words are the dispatch a real EL1 handler needs here: the
 /// guest's exit is a trap, and at EL0 that trap arrives at this same entry, so
 /// `EC` 0x15 (`SVC`) is relayed to the host as `hvc #0` and everything else is a
-/// fault to skip past. (`HANDLER` is `&HANDLER[..8]` for the plain fault case,
-/// which is what EL1 needs.)
+/// fault to skip past.
 const HANDLER: [u32; 14] = [
     0xd538_5209,
     0xd35a_7d2a,
@@ -118,9 +117,9 @@ const MEM_WRITE: u32 = 0x8000_0000;
 /// `IMAGE_SCN_MEM_EXECUTE`.
 const MEM_EXECUTE: u32 = 0x2000_0000;
 
-struct Section {
-    name: String,
-    va: u64,
+pub(crate) struct Section {
+    pub(crate) name: String,
+    pub(crate) va: u64,
     /// `VirtualSize`: the bytes the section holds.
     size: u64,
     /// `VirtualSize` rounded up to a page: the pages it claims.
@@ -128,7 +127,7 @@ struct Section {
     writable: bool,
     executable: bool,
     /// `(file offset, length)` of its raw data.
-    raw: (usize, usize),
+    pub(crate) raw: (usize, usize),
 }
 
 impl Section {
@@ -146,13 +145,13 @@ impl Section {
     }
 }
 
-struct Pe {
+pub(crate) struct Pe {
     base: u64,
     /// `SizeOfImage`, rounded up to a page.
     span: u64,
     /// `SizeOfHeaders` bytes, read-only pages.
     headers: usize,
-    sections: Vec<Section>,
+    pub(crate) sections: Vec<Section>,
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Result<u16, String> {
@@ -185,7 +184,7 @@ fn page_up(at: u64) -> u64 {
 }
 
 impl Pe {
-    fn parse(bytes: &[u8]) -> Result<Self, String> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let pe = usize::try_from(u32_at(bytes, 0x3c)?).map_err(|_| "e_lfanew")?;
         if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
             return Err("no PE signature".into());
@@ -542,7 +541,20 @@ fn take_fault(vm: &mut Vm, cpu: &mut IcedCpu, writable: u64, read_only: u64) -> 
 fn time_fault(vm: &mut Vm, cpu: &mut IcedCpu, writable: u64, read_only: u64) -> Result<(), String> {
     // The handler replaces the stub at the synchronous entry for EL1h, so the
     // fault never reaches the host.
-    vm.write_code(vector_sync(), &HANDLER);
+    // The log is a guest page. At EL0 it is user-accessible and `sttr` is what
+    // gets past `PSTATE.PAN`; with the guest at EL1 it is EL1-only, where an
+    // `sttr` is refused and the handler would fault into itself for ever.
+    let mut handler = HANDLER;
+    if !wie_cpu::a64::el0_guest() {
+        for word in &mut handler {
+            *word = match *word {
+                0xf800_0969 => 0xf900_0169, // str x9, [x11]
+                0xf800_896a => 0xf900_056a, // str x10, [x11, #8]
+                other => other,
+            };
+        }
+    }
+    vm.write_code(vector_sync(), &handler);
     let mut timings = Vec::new();
     for (page, faults) in [(writable, false), (read_only, true)] {
         let regs = Registers {

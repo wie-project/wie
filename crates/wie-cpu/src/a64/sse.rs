@@ -39,7 +39,7 @@ fn xmm(instr: &Instruction, reg: Register) -> Result<u32, TranslateError> {
 }
 
 impl Emitter {
-    fn vector_access(
+    pub(super) fn vector_access(
         &mut self,
         instr: &Instruction,
         bytes: u32,
@@ -474,7 +474,7 @@ impl Emitter {
             Mnemonic::Comisd | Mnemonic::Ucomisd => {
                 let src = self.vector_source(instr)?;
                 self.op(asm::fcmp(rd, src));
-                self.op(asm::AXFLAG);
+                self.compare_flags();
             }
             _ => {
                 let (op, single) = match mnemonic {

@@ -151,6 +151,22 @@ fn spc_readonly_write_fails_read_ok() {
     assert!(err.to_string().contains("permission denied"));
 }
 
+/// What the VM's stage 1 is built from: a `PAGE_NOACCESS` page must not be
+/// offered to it at all, or translated code reads what Windows would refuse.
+#[test]
+fn page_host_offers_no_noaccess_page() {
+    let mut mem = GuestMemory::new();
+    mem.map(0x30_0000, 0x1000, crate::RwxPerms::READ_WRITE)
+        .expect("map");
+    assert!(matches!(mem.page_host(0x30_0000), Some((_, true))));
+    mem.virtual_protect(0x30_0000, 0x1000, protect::PAGE_NOACCESS)
+        .expect("protect");
+    assert!(mem.page_host(0x30_0000).is_none());
+    mem.virtual_protect(0x30_0000, 0x1000, protect::PAGE_READONLY)
+        .expect("protect");
+    assert!(matches!(mem.page_host(0x30_0000), Some((_, false))));
+}
+
 #[test]
 fn page_tlb_entry_tags_ro_and_bumps_gen_on_protect() {
     let mut mem = GuestMemory::new();

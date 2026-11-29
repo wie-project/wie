@@ -101,7 +101,8 @@ impl Scenarios<'_> {
         let entry = self.place(&code);
         let mut regs = Registers::default();
         regs.gpr[4] = GUEST_STACK_TOP - 16;
-        self.engine.vm.write_u64(GUEST_STACK_TOP - 8, EXIT_ADDRESS);
+        // Where the pad's own `ret` goes.
+        self.engine.vm.write_u64(GUEST_STACK_TOP - 16, EXIT_ADDRESS);
         let out = self.engine.run(entry, &regs)?;
         self.expect(
             "a mismatched shadow pair is looked up",

@@ -2387,6 +2387,23 @@ pub(super) fn lower_shift_lazy(
         *rflags
     };
     let bits = op_width_bits(instr, 0)?;
+    // Left to the interpreter: rotates through carry, and a narrow rotate that
+    // may come round to where it started, which still writes `CF`.
+    if matches!(kind, ShiftKind::Rcl | ShiftKind::Rcr) {
+        return Err(LowerError::form("rotate_through_carry"));
+    }
+    if matches!(kind, ShiftKind::Rol | ShiftKind::Ror) && bits < 32 {
+        let full_turn = match instr.op1_kind() {
+            OpKind::Register => true,
+            _ => {
+                let count = instr.immediate(1) & 0x1f;
+                count != 0 && count.is_multiple_of(u64::from(bits))
+            }
+        };
+        if full_turn {
+            return Err(LowerError::form("rotate_full_turn"));
+        }
+    }
     let dst_raw = read_op_mem(bcx, instr, 0, gpr, fault_word, mem)?;
     let dst = mask_width(bcx, dst_raw, bits);
     let count_raw = read_op_mem(bcx, instr, 1, gpr, fault_word, mem)?;

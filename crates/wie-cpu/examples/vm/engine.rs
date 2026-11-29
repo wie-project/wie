@@ -23,6 +23,8 @@ pub(crate) struct Engine {
     words: usize,
     pub units: usize,
     pub lookups: u64,
+    /// Registers and shadow flags at the last guest access that faulted.
+    pub at_fault: Option<(Registers, u64)>,
 }
 
 impl Engine {
@@ -34,6 +36,7 @@ impl Engine {
             words: 0,
             units: 0,
             lookups: 0,
+            at_fault: None,
         }
     }
 
@@ -102,10 +105,10 @@ impl Engine {
         self.vm.set_gpr(SEGMENT_REGISTER, SEGMENT_BASE)?;
         // Same for the shadow flags, whose direction bit a `std` case sets:
         // iced starts every round from `Rflags::DEFAULT`, where `DF` is clear.
-        self.vm.set_gpr(SHADOW_FLAGS, 0)?;
+        self.vm.set_gpr(SHADOW_FLAGS, 1)?;
         // `PF`/`AF` are materialised from this record when the guest stops, so it
         // has to start out describing the flags just written.
-        let (pres, ptmp) = wie_cpu::a64::seed_record(0);
+        let (pres, ptmp) = wie_cpu::a64::seed_record(1);
         self.vm.set_gpr(wie_cpu::a64::PRES, pres)?;
         self.vm.set_gpr(wie_cpu::a64::PTMP, ptmp)?;
         loop {
@@ -175,6 +178,10 @@ impl Engine {
                     self.vm.enter(host, &regs)?;
                 }
                 Exit::Fault { syndrome, pc, far } => {
+                    self.vm.restore_fault_flags()?;
+                    self.settle_flags()?;
+                    let shadow = self.shadow_flags()?;
+                    self.at_fault = Some((self.vm.registers()?, shadow));
                     return Err(format!(
                         "guest fault: esr {syndrome:#x} elr {pc:#x} far {far:#x}"
                     ));

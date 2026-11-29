@@ -20,7 +20,7 @@
 #![allow(unsafe_code)] // Hypervisor.framework and `mmap` FFI, like `mem/`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::mirror::Mirror;
@@ -44,33 +44,40 @@ const HOST_WINDOW: u64 = 2 << 30;
 
 /// Virtual base of the translator's half.
 const UPPER: u64 = 0xFFFF_8000_0000_0000;
-const UPPER_SIZE: u64 = 32 << 20;
+/// Room for every slot's regions. Anonymous memory, so an unused slot costs
+/// address space only.
+const UPPER_SIZE: u64 = 384 << 20;
 const VECTORS: u64 = 0;
 /// vCPUs the machine can host, one per thread: each has its own code cache,
 /// lookup table, vector area and shadow stack, because all four hold addresses
 /// that belong to that vCPU's translations.
-pub const SLOTS: u32 = 4;
+/// 64 is what Hypervisor.framework allows on current Apple cores; a guest thread
+/// past that, or past what the host allows, runs interpreted.
+pub const SLOTS: u32 = 64;
 
 /// Per-slot strides. The lookup table is fixed at `2^TABLE_BITS` 16-byte slots
-/// by the emitted lookup, so it cannot be shrunk per vCPU; the code cache is
-/// the 16 MiB of the old single-cache layout split four ways, and a shadow
-/// frame is 16 bytes, so 256 KiB is a deep stack.
+/// by the emitted lookup, so it cannot be shrunk per vCPU; a shadow frame is 16
+/// bytes, so 256 KiB less its guard page is a deep stack.
 const TABLE_STRIDE: u64 = 1 << 20;
 const SHADOW_STRIDE: u64 = 0x4_0000;
+/// The unmapped bottom of each shadow stack. A push past the end faults there
+/// instead of landing in the next slot's live pairs, and so does a `ret` past
+/// the sentinel of the slot below.
+const SHADOW_GUARD: u64 = 0x1000;
 const CODE_STRIDE: u64 = 0x40_0000;
 
 /// Where each per-slot region starts, in the upper window. The vectors page
 /// stays shared: it is read-only and identical for every vCPU.
 const VECTOR_BASE: u64 = 0x1000;
-const TABLE_BASE: u64 = 0x1_0000;
+const TABLE_BASE: u64 = 0x10_0000;
 const SHADOW_BASE: u64 = TABLE_BASE + SLOTS as u64 * TABLE_STRIDE;
-/// One unmapped page between the shadow stack and the code cache: the stack
-/// overflows *down* into the page below the block, and a `ret` past the sentinel
-/// walks *up*. Without this page that walk reads the code cache as saved pairs,
-/// and a pair that happens to match the guest's own return address jumps to two
-/// instruction words read as an address (`recursion past the shadow stack`
-/// caught it). Both ends now fault, and both are inside [`Vm::is_shadow_guard`].
+/// One unmapped page before the code cache: a `ret` past the last slot's
+/// sentinel walks *up*, and without it that walk reads instruction words as
+/// saved pairs (`recursion past the shadow stack` caught it).
 const CODE_BASE: u64 = SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE + 0x1000;
+const _: () = assert!(VECTOR_BASE + SLOTS as u64 * 0x1000 <= TABLE_BASE);
+const _: () = assert!(CODE_BASE + SLOTS as u64 * CODE_STRIDE <= UPPER_SIZE);
+const _: () = assert!(MEM_SIZE + PHYSICAL_SIZE <= IMAGE_IPA);
 
 /// Stubs behind the vectors that move `v0`..`v15`, which FFI cannot pass.
 const LOAD_VECTORS: u64 = 0x800;
@@ -87,7 +94,8 @@ const VECTORS_LOADED: u16 = 0x12;
 /// Page tables, beyond the virtual window: only the table walker reads them.
 const UPPER_TABLES: u64 = UPPER_SIZE;
 const LOWER_TABLES: u64 = UPPER_SIZE + (1 << 20);
-const PHYSICAL_SIZE: u64 = UPPER_SIZE + (8 << 20);
+/// Table pages come from one pool, which a large sparse guest draws on.
+const PHYSICAL_SIZE: u64 = UPPER_SIZE + (33 << 20);
 
 /// `hvc` immediate of the stub that flushes the TLB.
 const TLBI_HVC: u16 = 0x11;
@@ -107,6 +115,7 @@ const REG_CPSR: u32 = 34;
 const SCTLR_EL1: u16 = 0xc080;
 const ACTLR_EL1: u16 = 0xc081;
 const CPACR_EL1: u16 = 0xc082;
+const CNTKCTL_EL1: u16 = 0xc708;
 const TTBR0_EL1: u16 = 0xc100;
 const TTBR1_EL1: u16 = 0xc101;
 const TCR_EL1: u16 = 0xc102;
@@ -216,7 +225,7 @@ pub struct VmShared {
     /// `VirtualProtect` is how a guest stumbles into its own code.
     mirror: Mutex<Mirror>,
     /// Bit `n` set: slot `n` has a live vCPU.
-    slots: AtomicU32,
+    slots: AtomicU64,
     /// Bumped whenever a stage-1 descriptor changes. The TLB is per-vCPU and
     /// only its own thread may flush it, so the vCPU that moved a page cannot
     /// shoot down its peers: each of them compares this against what it last
@@ -239,7 +248,7 @@ unsafe impl Send for VmShared {}
 unsafe impl Sync for VmShared {}
 
 /// Take a free slot, or `None` when the machine is full.
-fn take_slot(slots: &AtomicU32) -> Option<u32> {
+fn take_slot(slots: &AtomicU64) -> Option<u32> {
     let mut current = slots.load(Ordering::Acquire);
     loop {
         if current.count_ones() >= SLOTS {
@@ -258,7 +267,7 @@ fn take_slot(slots: &AtomicU32) -> Option<u32> {
     }
 }
 
-fn release_slot(slots: &AtomicU32, slot: u32) {
+fn release_slot(slots: &AtomicU64, slot: u32) {
     slots.fetch_and(!(1 << slot), Ordering::Release);
 }
 
@@ -323,7 +332,10 @@ impl Vm {
         unsafe {
             // User-interactive: time a performance core, as Rosetta does.
             pthread_set_qos_class_self_np(0x21, 0);
-            check(hv_vm_create(std::ptr::null()), "hv_vm_create (signed?)")?;
+            check(
+                hv_vm_create(std::ptr::null()),
+                "hv_vm_create (0xfae94007: no hypervisor entitlement; `cargo build` adds it)",
+            )?;
         }
         let shared = Arc::new(VmShared {
             guest: map(0, MEM_SIZE)?,
@@ -334,7 +346,7 @@ impl Vm {
             next_host_page: AtomicU64::new(0),
             mapped: Mutex::new(Vec::new()),
             mirror: Mutex::new(Mirror::new()),
-            slots: AtomicU32::new(0),
+            slots: AtomicU64::new(0),
             stage1: AtomicU64::new(0),
         });
         let mut vm = Self::attach(&shared)?;
@@ -396,6 +408,8 @@ impl Vm {
         self.set_sys(TTBR0_EL1, MEM_SIZE + LOWER_TABLES)?;
         self.set_sys(TTBR1_EL1, MEM_SIZE + UPPER_TABLES)?;
         self.set_sys(VBAR_EL1, UPPER + VECTORS)?;
+        // `rdtsc` reads the virtual counter from translated code at EL0.
+        self.set_sys(CNTKCTL_EL1, 0b11)?;
         // FP and SIMD usable at EL1.
         self.set_sys(CPACR_EL1, 3 << 20)?;
         // FPCR.AH and FPCR.NEP: x86 NaN rules, scalar ops keep upper bits.
@@ -411,6 +425,7 @@ impl Vm {
         let cpsr = self.get(REG_CPSR)?;
         self.set(REG_CPSR, cpsr | (1 << 12))?;
         self.tlbi_stub()?;
+        self.map_slot();
         // This slot's lookup table starts empty; no other slot's does.
         self.reset_table();
         Ok(())
@@ -550,9 +565,12 @@ impl Vm {
     }
 
     pub fn reset_table(&mut self) {
-        for slot in 0..1 << crate::a64::TABLE_BITS {
-            self.set_table_slot(slot, u64::MAX, 0);
-        }
+        let at = Self::slot_base(TABLE_BASE, TABLE_STRIDE, self.slot);
+        let bytes = 16 << crate::a64::TABLE_BITS;
+        let (entries, _) = self.upper_bytes(at, bytes).as_chunks_mut::<16>();
+        let mut empty = [0; 16];
+        empty[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        entries.fill(empty);
     }
 
     /// The last-level (page) table covering `va`, creating the levels above it
@@ -738,38 +756,51 @@ impl Vm {
     }
 
     fn build_tables(&mut self) {
-        // Everything but the shadow stack is read-only to the guest: a stray
-        // store through an upper address faults instead of patching code. The
-        // pages around the stack stay unmapped.
-        for (from, to, read_only, exec, el0) in [
-            // The vectors must execute: the host runs its register stubs there.
-            (VECTORS, VECTORS + 0x1000, true, true, false),
-            // Nothing else but the cache may be entered, so `XN` keeps a forged
-            // `x30` from running code or data outside it.
+        // The vectors must execute: the host runs its register stubs there.
+        self.map_pages_attr(
+            UPPER_TABLES,
+            UPPER + VECTORS,
+            MEM_SIZE + VECTORS,
+            0x1000,
+            true,
+            true,
+            false,
+        );
+    }
+
+    /// Map this vCPU's own regions, when it comes up rather than for all slots
+    /// at once.
+    ///
+    /// Everything but the shadow stack is read-only to the guest: a stray store
+    /// through an upper address faults instead of patching code. Nothing but
+    /// the cache may be entered, so `XN` keeps a forged `x30` from running code
+    /// or data outside it.
+    fn map_slot(&mut self) {
+        // The table pages are shared between slots and with the mirror, whose
+        // lock is what orders their writers.
+        let shared = Arc::clone(&self.shared);
+        let _tables = shared.mirror();
+        let slot = self.slot;
+        let shadow = Self::slot_base(SHADOW_BASE, SHADOW_STRIDE, slot);
+        for (from, len, read_only, exec, el0) in [
             (
-                TABLE_BASE,
-                TABLE_BASE + SLOTS as u64 * TABLE_STRIDE,
+                Self::slot_base(TABLE_BASE, TABLE_STRIDE, slot),
+                TABLE_STRIDE,
                 true,
                 false,
                 el0(),
             ),
             (
-                SHADOW_BASE,
-                SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE,
+                shadow + SHADOW_GUARD,
+                SHADOW_STRIDE - SHADOW_GUARD,
                 false,
                 false,
                 el0(),
             ),
+            (self.vector_area(), 0x1000, false, false, false),
             (
-                VECTOR_BASE,
-                VECTOR_BASE + SLOTS as u64 * 0x1000,
-                false,
-                false,
-                false,
-            ),
-            (
-                CODE_BASE,
-                CODE_BASE + SLOTS as u64 * CODE_STRIDE,
+                Self::slot_base(CODE_BASE, CODE_STRIDE, slot),
+                CODE_STRIDE,
                 true,
                 true,
                 el0(),
@@ -779,7 +810,7 @@ impl Vm {
                 UPPER_TABLES,
                 UPPER + from,
                 MEM_SIZE + from,
-                to - from,
+                len,
                 read_only,
                 exec,
                 el0,
@@ -895,13 +926,10 @@ impl Vm {
     }
 
     /// This vCPU's shadow stack, as the guest sees it: the pages are writable
-    /// from EL1, which is why `ret` checks where a pair points. The guard pages
-    /// are at the ends of the whole block, not per slot, so an overflowing slot
-    /// writes into its neighbour — `ret` then compares guest addresses and
-    /// falls back to a lookup.
+    /// from translated code, which is why `ret` checks where a pair points.
     pub fn shadow_stack_range(&self) -> (u64, u64) {
         let low = Self::slot_base(SHADOW_BASE, SHADOW_STRIDE, self.slot);
-        (UPPER + low, UPPER + low + SHADOW_STRIDE)
+        (UPPER + low + SHADOW_GUARD, UPPER + low + SHADOW_STRIDE)
     }
 
     /// Empty the shadow return stack.
@@ -917,7 +945,6 @@ impl Vm {
         self.sys(if el0() { SP_EL0 } else { SP_EL1 })
     }
 
-    /// True when `far` is in a page around the shadow stack.
     /// True when a fault is a `ret` through a forged shadow pair: an
     /// instruction abort (ESR `EC` = 0x21) at the very address that was in
     /// `x30`, i.e. at the value the `ret` jumped to.
@@ -932,11 +959,13 @@ impl Vm {
         matches!(syndrome >> 26, 0x20 | 0x21) && far == lr
     }
 
+    /// True when `far` is in a guard page of a shadow stack: the bottom of a
+    /// slot's, or the page past the last.
+    #[must_use]
     pub fn is_shadow_guard(far: u64) -> bool {
-        let at = far.wrapping_sub(UPPER);
-        let low = SHADOW_BASE;
-        let high = SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE;
-        (low - 0x1000..low).contains(&at) || (high..high + 0x1000).contains(&at)
+        let at = far.wrapping_sub(UPPER).wrapping_sub(SHADOW_BASE);
+        let block = SLOTS as u64 * SHADOW_STRIDE;
+        (at < block && at % SHADOW_STRIDE < SHADOW_GUARD) || (block..block + 0x1000).contains(&at)
     }
 
     /// Load the registers and arrange to start at `pc`.
@@ -1026,6 +1055,14 @@ impl Vm {
     /// `N Z C V` in bits 31..28 of `PSTATE`.
     pub fn flags(&self) -> Result<u64, String> {
         Ok(self.get(REG_CPSR)? & 0xF000_0000)
+    }
+
+    /// After [`Exit::Fault`]: put back the `NZCV` the faulting instruction ran
+    /// with. The vCPU is parked in the exception handler, and only `SPSR_EL1`
+    /// is architecturally the interrupted code's.
+    pub fn restore_fault_flags(&mut self) -> Result<(), String> {
+        let interrupted = self.sys(SPSR_EL1)?;
+        self.set_flags(interrupted)
     }
 
     /// Set `NZCV`, keeping the rest of `PSTATE` as it is.
