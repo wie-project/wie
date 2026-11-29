@@ -31,7 +31,7 @@
 //! **374 µs is an uncontended, single-threaded figure**, and that qualifier is
 //! what makes it usable. `compile_us` and every `jit_compile_cost` bucket are
 //! timed around the compile call, which acquires the engine mutex inside it
-//! (`shared.rs`), so in a multi-worker run they contain lock *queueing* as well
+//! (`shared/mod.rs`), so in a multi-worker run they contain lock *queueing* as well
 //! as work: measured on DOOM Retro over a fixed 40 s window with compile counts
 //! within 8 %, the per-compile mean is 849 µs (median of three runs) at
 //! `WIE_JIT_WORKERS=1` and 2 952 µs at 4 — a **3.48x inflation of the metric for
@@ -86,7 +86,7 @@
 //! can replace the body with a true single-pass emitter (e.g. dynasm/aarch64
 //! direct) without changing the pipeline contract.
 //!
-//! Contract with `pipeline.rs`:
+//! Contract with `pipeline/mod.rs`:
 //! - `try_compile_baseline` is called synchronously on the guest thread
 //!   (first hit during boot, 0.2 ms budget). **That budget is a target nobody
 //!   has shown an encoder path to**: the measured reference it would have to

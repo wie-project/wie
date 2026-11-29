@@ -103,7 +103,7 @@ impl OptTier {
 /// `Module::declare_func_in_func` on another module either panics or silently
 /// names a different function and emits a call to the wrong address. Direct
 /// chaining is therefore SAME-TIER-ONLY (see
-/// [`TierPlan`]'s users in `shared.rs`), and the tag is what makes that
+/// [`TierPlan`]'s users in `shared/mod.rs`), and the tag is what makes that
 /// decidable: a cross-tier edge is simply not offered to
 /// `declare_func_in_func` and falls back to the late-bound chain hop /
 /// dispatcher, both of which are already supported and tested.

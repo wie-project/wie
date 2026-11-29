@@ -791,7 +791,7 @@ pub(super) fn home_span_probe(
 ///
 /// It compares `JitCtx::mem_gen` as it stands at the access against the value the
 /// prologue loaded. The dispatcher is the only writer of that field
-/// (`pipeline.rs`, `run_compiled`), so inside one `run_compiled` frame the two
+/// (`pipeline/mod.rs`, `run_compiled`), so inside one `run_compiled` frame the two
 /// agree by construction: the compare can fire only if something re-stamps the
 /// field mid-frame, and nothing does. It is a checked assumption costing three
 /// instructions per iteration, not a live observation of
@@ -1509,7 +1509,7 @@ pub(super) fn emit_store_helper(
 /// MemPin::EMPTY` takes the stack-pin probe out of the chain, and emptying
 /// `ctx.refill` takes the refill probe out. Both stay as written between runs
 /// because `ctx.pins` is rebuilt only when `GuestMemory`'s generation moves
-/// (see `pipeline.rs`), which is what makes single-false-condition rows
+/// (see `pipeline/mod.rs`), which is what makes single-false-condition rows
 /// possible at all.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing)]
@@ -1763,7 +1763,7 @@ mod guard_tests {
         let store_code = code_page(&mut cpu, STORE64_R15);
         map_marked(&mut cpu, DATA, 1);
         // One run to build the frame's pins for the current generation
-        // (`pipeline.rs` rebuilds them only when the generation moves).
+        // (`pipeline/mod.rs` rebuilds them only when the generation moves).
         let _ = step(&mut cpu, load_code, DATA);
         let cur_gen = cpu.thread.ctx.mem_gen;
         let addr = DATA.saturating_add(0x40);

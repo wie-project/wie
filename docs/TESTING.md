@@ -363,7 +363,7 @@ crate stayed fully instrumented while its dependencies got optimized.
 ## Persistent JIT cache and tests
 
 `WIE_JIT_CACHE` controls the on-disk JIT ledger
-(`crates/wie-cpu/src/jit/cache_persist.rs`). The default is on, pointing at
+(`crates/wie-cpu/src/jit/cache_persist/`). The default is on, pointing at
 `$WIE_CACHE_DIR`/`wie/jit` or the platform user-cache dir.
 
 It is **off by default inside test processes**, and the check has to be runtime,

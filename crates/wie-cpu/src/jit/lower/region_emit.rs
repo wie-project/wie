@@ -123,7 +123,7 @@
 //!   about the same loop: that is [`LowerError::verifier`], and the caller
 //!   compiles the per-block path instead of emitting a transfer nobody described.
 //! * **The caller names the tier, and it names the one the block path would have
-//!   picked.** `pipeline.rs` asks `JitShared::decide_tier` for the RIP, whose rule
+//!   picked.** `pipeline/mod.rs` asks `JitShared::decide_tier` for the RIP, whose rule
 //!   is "a self-loop earns `speed`", so a region over a *one-block* loop folds a
 //!   `speed` block into a `speed` region and a multi-block loop's region compiles
 //!   at the base tier. That matters because the `speed` tier has a measurement
@@ -232,7 +232,7 @@ const ALL_GPRS: [bool; 16] = [true; 16];
 
 /// Form a loop region for `rip` under the default bounds.
 ///
-/// The one thing `pipeline.rs` needs before it decides whether to compile a
+/// The one thing `pipeline/mod.rs` needs before it decides whether to compile a
 /// region: `Err` means "compile a single block as usual", and the payload names
 /// the rule that refused, so a refusal can be reported rather than guessed at.
 ///
