@@ -6,7 +6,7 @@ One-page playbook for regressions after the foundational work and the **great cl
 
 | Check | Command / note |
 | ----- | -------------- |
-| Active CPU | `WIE_CPU` unset → **jit**; `WIE_CPU=iced` for interpreter |
+| Active CPU | `WIE_CPU` unset → **vm** (Apple silicon; falls back to jit with a warning); `WIE_CPU=jit` or `iced` to bisect. Every `WIE_JIT_*` knob needs `WIE_CPU=jit` |
 | Active mem | Always **mmap** arenas (`WIE_RUNTIME_PROFILE=1` → `mem_backend=mmap`) |
 | Active idle | profile line `idle_policy=…` |
 | CLI | `inspect` / `run` / `trace` / `bottle` (`run-micro` and `entry-trace` are aliases) |
@@ -16,6 +16,7 @@ One-page playbook for regressions after the foundational work and the **great cl
 
 | Symptom | Try |
 | ------- | --- |
+| Wrong result or crash on the default backend | `WIE_CPU=jit`, then `WIE_CPU=iced`; `WIE_VM_STATS=1` for what the VM did |
 | Crash / wrong reads after `VirtualProtect` / free | `WIE_MPROTECT=0`; bisect with `WIE_JIT_MEM=slow` / `WIE_CPU=iced` |
 | Suspected JIT miscompile | `WIE_CPU=iced` or `WIE_JIT_MEM=slow` |
 | Stale code after patch / protect | Expect `FlushInstructionCache` / X-loss inv; bisect with `WIE_JIT_CHAIN=0` |
@@ -267,7 +268,7 @@ merely *mentions* a dead knob does not keep its row alive.
 
 | Variable | Effect |
 | --- | --- |
-| `WIE_CPU=jit` \| `iced` \| `vm` | CPU backend (default **jit**); `vm` needs the hypervisor entitlement |
+| `WIE_CPU=jit` \| `iced` \| `vm` | CPU backend (default **vm** on Apple silicon, else jit); `vm` needs the hypervisor entitlement |
 | `WIE_MPROTECT=0` | Disable optional host `mprotect` dual-protection (SPC remains on) |
 | `WIE_JIT_MEM=sticky` \| `pin` \| `slow` | JIT mem lower (default **sticky** = direct-mapped refill-table IR + stack pin; the mode name is historical — the inline structure has not been a 2-way sticky cascade since the refill table landed; `pin` adds top-2 data-pin IR ahead of the helper — measured **22–25 % slower** on `7za h`/`x`, 6/6 pairs, so it is opt-in; `slow` = helper-only oracle). Bisect a suspected memory-lowering miscompile with `slow` |
 | `WIE_JIT_MEM_TRACE=1` | Dump helper mem-path histogram on finalize |
