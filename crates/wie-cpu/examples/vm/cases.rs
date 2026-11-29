@@ -188,8 +188,16 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ("mov rax,[rsi+rbx*8]", &[0x48, 0x8b, 0x04, 0xde], ALL),
     // Base, scaled index *and* a displacement: one `add` plus the access's own
     // register-offset form, where building the whole sum costs two.
-    ("mov rax,[rsi+rbx*8+0x10]", &[0x48, 0x8b, 0x44, 0xde, 0x10], ALL),
-    ("mov [rsi+rbx*8+0x18],rdx", &[0x48, 0x89, 0x54, 0xde, 0x18], ALL),
+    (
+        "mov rax,[rsi+rbx*8+0x10]",
+        &[0x48, 0x8b, 0x44, 0xde, 0x10],
+        ALL,
+    ),
+    (
+        "mov [rsi+rbx*8+0x18],rdx",
+        &[0x48, 0x89, 0x54, 0xde, 0x18],
+        ALL,
+    ),
     (
         "mulsd xmm0,[rsi+rbx*8+0x10]",
         &[0xf2, 0x0f, 0x59, 0x44, 0xde, 0x10],
