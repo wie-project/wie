@@ -618,7 +618,6 @@ pub fn translate_from(
 }
 
 /// Emit one unit, and say whether any of it had to be handed to the fallback.
-#[expect(clippy::too_many_arguments)]
 fn emit_unit(
     instructions: &BTreeMap<u64, Instruction>,
     live: &BTreeSet<u64>,
