@@ -380,6 +380,27 @@ impl PageMap {
         self.lookup(page)
     }
 
+    /// Committed page keys inside `[start_page, end_page)`, as sorted half-open
+    /// ranges.
+    ///
+    /// For a caller whose work must follow what is committed rather than what
+    /// is reserved: a walk page by page over a 512 MiB reservation is 131 072
+    /// lookups that find nothing.
+    #[must_use]
+    pub fn committed_ranges(&self, start_page: u64, end_page: u64) -> Vec<(u64, u64)> {
+        let runs = self.read_runs();
+        // The run that starts at or before `start_page` may reach into it.
+        let from = runs
+            .range(..=start_page)
+            .next_back()
+            .map_or(start_page, |(&k, _)| k);
+        runs.range(from..end_page.max(from))
+            .filter(|(_, run)| run.state == PageState::Committed)
+            .map(|(_, run)| (run.start_page.max(start_page), run.end_page.min(end_page)))
+            .filter(|(from, to)| from < to)
+            .collect()
+    }
+
     /// Number of stored runs (diagnostics / tests).
     #[must_use]
     pub fn run_count(&self) -> usize {
@@ -448,6 +469,22 @@ fn access_denied(va: u64, kind: AccessKind, why: &str) -> CpuError {
 mod tests {
     use super::*;
     use crate::mem::protect::{AccessKind, PageProtect};
+
+    #[test]
+    fn committed_ranges_are_clipped_and_skip_reservations() {
+        let mut m = PageMap::new();
+        m.set_range(0x1000, 0x8000, PageState::Reserved, PageProtect::NoAccess)
+            .expect("reserve");
+        m.set_range(0x2000, 0x2000, PageState::Committed, PageProtect::ReadWrite)
+            .expect("low");
+        m.set_range(0x6000, 0x2000, PageState::Committed, PageProtect::ReadOnly)
+            .expect("high");
+        assert_eq!(m.committed_ranges(0, 100), vec![(2, 4), (6, 8)]);
+        // Both ends fall inside a committed run.
+        assert_eq!(m.committed_ranges(3, 7), vec![(3, 4), (6, 7)]);
+        assert!(m.committed_ranges(4, 6).is_empty());
+        assert!(m.committed_ranges(3, 3).is_empty());
+    }
 
     #[test]
     fn set_and_lookup_committed() {
