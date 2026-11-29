@@ -30,47 +30,98 @@ fn overwrites_all(instr: &Instruction) -> bool {
     }
 }
 
-/// Which instructions leave flags that something later may read.
+/// One instruction as the fixed point sees it.
+struct Node {
+    ip: u64,
+    /// Successors as indices; [`EXIT`] for one outside the unit, [`NONE`] for
+    /// an absent second one.
+    next: [u32; 2],
+    reads: bool,
+    kills: bool,
+}
+
+const EXIT: u32 = u32::MAX;
+const NONE: u32 = u32::MAX - 1;
+
+/// Backward liveness to a fixed point: the instructions whose result something
+/// later may read, given what each one reads and what it overwrites.
 ///
-/// Backward dataflow to a fixed point. Anything whose successor is not in
-/// `code` (`call`, `ret`, indirect branches, an edge into another unit) counts
-/// as a reader, so flags are correct at every unit boundary.
-pub(super) fn live_flags(code: &BTreeMap<u64, Instruction>) -> BTreeSet<u64> {
-    let mut live_in = BTreeSet::new();
-    let mut live_out = BTreeSet::new();
-    loop {
-        let mut changed = false;
-        for (&ip, instr) in code.iter().rev() {
-            let live = |at: u64| !code.contains_key(&at) || live_in.contains(&at);
-            let out = match instr.flow_control() {
-                FlowControl::Next => live(instr.next_ip()),
-                FlowControl::UnconditionalBranch => live(instr.near_branch_target()),
-                FlowControl::ConditionalBranch => {
-                    live(instr.next_ip()) || live(instr.near_branch_target())
+/// Anything whose successor is not in `code` (`call`, `ret`, indirect
+/// branches, an edge into another unit) counts as a reader, so flags are true
+/// at every unit boundary. `code` is resolved into a flat array first: this
+/// runs on every translation, and a map lookup per instruction per pass was
+/// 70 % of the translator's time.
+fn backward(
+    code: &BTreeMap<u64, Instruction>,
+    reads: impl Fn(&Instruction) -> bool,
+    kills: impl Fn(&Instruction) -> bool,
+) -> BTreeSet<u64> {
+    let addresses: Vec<u64> = code.keys().copied().collect();
+    let index = |at: u64| {
+        addresses
+            .binary_search(&at)
+            .ok()
+            .and_then(|i| u32::try_from(i).ok())
+            .unwrap_or(EXIT)
+    };
+    let nodes: Vec<Node> = code
+        .iter()
+        .map(|(&ip, instr)| {
+            let (next, straight) = match instr.flow_control() {
+                FlowControl::Next => ([index(instr.next_ip()), NONE], true),
+                FlowControl::UnconditionalBranch => {
+                    ([index(instr.near_branch_target()), NONE], true)
                 }
-                _ => true,
+                FlowControl::ConditionalBranch => (
+                    [index(instr.next_ip()), index(instr.near_branch_target())],
+                    true,
+                ),
+                _ => ([EXIT, NONE], false),
             };
-            // `adc`/`sbb` take CF as an *operand*, so the flag is live coming
-            // in even when nothing reads flags coming out.
-            let reads = instr.rflags_read() != 0
-                || matches!(instr.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb)
-                || !matches!(
-                    instr.flow_control(),
-                    FlowControl::Next
-                        | FlowControl::UnconditionalBranch
-                        | FlowControl::ConditionalBranch
-                );
-            if out {
-                changed |= live_out.insert(ip);
+            Node {
+                ip,
+                next,
+                reads: !straight || reads(instr),
+                kills: kills(instr),
             }
-            if reads || (out && !overwrites_all(instr)) {
-                changed |= live_in.insert(ip);
+        })
+        .collect();
+
+    let mut live_in = vec![false; nodes.len()];
+    let mut live_out = vec![false; nodes.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, node) in nodes.iter().enumerate().rev() {
+            let out = node.next.iter().any(|&to| {
+                to == EXIT || usize::try_from(to).ok().and_then(|t| live_in.get(t)) == Some(&true)
+            });
+            let into = node.reads || (out && !node.kills);
+            if let (Some(was_in), Some(was_out)) = (live_in.get_mut(i), live_out.get_mut(i)) {
+                changed |= (into && !*was_in) || (out && !*was_out);
+                *was_in |= into;
+                *was_out |= out;
             }
-        }
-        if !changed {
-            return live_out;
         }
     }
+    nodes
+        .iter()
+        .zip(live_out)
+        .filter_map(|(node, live)| live.then_some(node.ip))
+        .collect()
+}
+
+/// Which instructions leave flags that something later may read.
+pub(super) fn live_flags(code: &BTreeMap<u64, Instruction>) -> BTreeSet<u64> {
+    backward(
+        code,
+        // `adc`/`sbb` take CF as an *operand*, so the flag is live coming in
+        // even when nothing reads flags coming out.
+        |instr| {
+            instr.rflags_read() != 0 || matches!(instr.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb)
+        },
+        overwrites_all,
+    )
 }
 
 /// Which instructions leave `PF` or `AF` that something later may read.
@@ -93,42 +144,11 @@ pub(super) fn live_shadow_flags(code: &BTreeMap<u64, Instruction>) -> BTreeSet<u
     // `AF` is 0x8 (0x4 is `ZF`). Getting this wrong makes every conditional
     // branch look like a parity reader and the analysis never fires.
     const PF_AF: u32 = 0x20 | 0x8;
-    let mut live_in = BTreeSet::new();
-    let mut live_out = BTreeSet::new();
-    loop {
-        let mut changed = false;
-        for (&ip, instr) in code.iter().rev() {
-            let live = |at: u64| !code.contains_key(&at) || live_in.contains(&at);
-            let out = match instr.flow_control() {
-                FlowControl::Next => live(instr.next_ip()),
-                FlowControl::UnconditionalBranch => live(instr.near_branch_target()),
-                FlowControl::ConditionalBranch => {
-                    live(instr.next_ip()) || live(instr.near_branch_target())
-                }
-                // A successor outside the unit may read the shadow register,
-                // so it counts as a reader: the boundary has to carry a true
-                // value.
-                _ => true,
-            };
-            let reads = instr.rflags_read() & PF_AF != 0
-                || !matches!(
-                    instr.flow_control(),
-                    FlowControl::Next
-                        | FlowControl::UnconditionalBranch
-                        | FlowControl::ConditionalBranch
-                )
-                || traps(instr);
-            if out {
-                changed |= live_out.insert(ip);
-            }
-            if reads || (out && !overwrites_shadow(instr)) {
-                changed |= live_in.insert(ip);
-            }
-        }
-        if !changed {
-            return live_out;
-        }
-    }
+    backward(
+        code,
+        |instr| instr.rflags_read() & PF_AF != 0 || traps(instr),
+        overwrites_shadow,
+    )
 }
 
 /// True when the instruction can hand the guest to the host without a
