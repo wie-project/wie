@@ -23,6 +23,9 @@ pub(crate) struct Engine {
     words: usize,
     pub units: usize,
     pub lookups: u64,
+    /// Shadow-stack guard faults the run loop resolved: the storm an inline
+    /// sentinel test is supposed to keep at zero.
+    pub shadow_faults: u64,
     /// Registers and shadow flags at the last guest access that faulted.
     pub at_fault: Option<(Registers, u64)>,
 }
@@ -36,6 +39,7 @@ impl Engine {
             words: 0,
             units: 0,
             lookups: 0,
+            shadow_faults: 0,
             at_fault: None,
         }
     }
@@ -51,6 +55,7 @@ impl Engine {
             None => {
                 let (base, len) = self.code;
                 let table = self.vm.table();
+                let shadow_top = self.vm.shadow_stack_range().1;
                 let translated = &self.translated;
                 let unit = translate(
                     self.vm.bytes(base, len),
@@ -58,6 +63,7 @@ impl Engine {
                     guest,
                     self.words,
                     table,
+                    shadow_top,
                     &|ip| translated.get(&ip).copied(),
                 )
                 .map_err(|e| e.to_string())?;
@@ -148,6 +154,7 @@ impl Engine {
                 // The shadow stack over- or underflowed: its entries only
                 // speed `ret` up, so drop them and go on.
                 Exit::Fault { far, .. } if Vm::is_shadow_guard(far) => {
+                    self.shadow_faults += 1;
                     self.vm.reset_shadow_stack()?;
                     self.vm.retry_fault()?;
                 }

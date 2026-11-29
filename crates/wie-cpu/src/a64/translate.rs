@@ -95,6 +95,9 @@ pub(super) struct Emitter {
     at: usize,
     /// Virtual address of the lookup table.
     table: u64,
+    /// Virtual address one past this vCPU's shadow return stack: a `ret`
+    /// whose `sp` has reached it has no pair to pop, and popping would fault.
+    shadow_top: u64,
     /// Branches to patch: index in `code`, guest target.
     fixups: Vec<(usize, u64)>,
     /// Lookup misses to emit out of line: branch index, retry index.
@@ -318,6 +321,21 @@ impl Emitter {
             // stack.
             self.op(asm::add_sub_imm(true, false, false, RSP, RSP, extra));
         }
+        // A pop needs a pair under the stack's top. Past it — every unmatched
+        // `ret` of an episode has walked `sp` onto the sentinel and then up —
+        // the load would fault into the next slot's guard page and cost a host
+        // round trip, which the host resolves by resetting `sp` and retrying:
+        // the retried pop reads the sentinel pair, misses, and falls through
+        // to the lookup below. Take that path directly when `sp` has reached
+        // the top, so the storm of unmatched returns after a boundary costs
+        // one lookup each instead of one fault each. `sp` stops at the top:
+        // the skipped pop leaves it there, and a later `call` pushes under it
+        // again.
+        self.literal(self.shadow_top, IMM);
+        // Flagless test: the borrow of `sp - top` is its bit 63.
+        self.op(asm::add_sub(true, true, false, GUARD, RSP, IMM, 0));
+        let no_pair = self.code.len();
+        self.op(asm::tbz(GUARD, 63));
         self.op(asm::pop_pair(LR, VALUE));
         // A pair that does not match the guest's own stack is looked up. `x17`
         // keeps the guest return address: the fault path needs it when the pair
@@ -332,9 +350,10 @@ impl Emitter {
         self.op(asm::RET);
         let lookup_at = self.code.len();
         self.lookup(false);
-        let offset = lookup_at as i64 - mismatch as i64;
-        self.code[mismatch] =
-            asm::patch(self.code[mismatch], offset).unwrap_or(self.code[mismatch]);
+        for site in [mismatch, no_pair] {
+            let offset = lookup_at as i64 - site as i64;
+            self.code[site] = asm::patch(self.code[site], offset).unwrap_or(self.code[site]);
+        }
     }
 
     /// [`Emitter::state`], in the shape of the other lowerings.
@@ -563,14 +582,19 @@ fn falls_through(instr: &Instruction) -> bool {
 
 /// Translate the unit at guest address `entry`, to be placed `at` words into
 /// the cache. `code` holds the guest bytes from address `base`, `table` is the
-/// lookup table's virtual address, and `known` gives the cache offset of
+/// lookup table's virtual address, `shadow_top` is the virtual address one past
+/// this vCPU's shadow return stack, and `known` gives the cache offset of
 /// instructions translated earlier.
+///
+/// The cache, table and shadow stack are per-vCPU, so a unit only ever runs on
+/// the vCPU that translated it and a per-slot constant is safe to bake in.
 pub fn translate(
     code: &[u8],
     base: u64,
     entry: u64,
     at: usize,
     table: u64,
+    shadow_top: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
     translate_from(
@@ -589,8 +613,24 @@ pub fn translate(
         entry,
         at,
         table,
+        shadow_top,
         known,
     )
+}
+
+/// Where a unit sits, and how its edges leave it: the placement arguments
+/// [`translate`] and [`translate_from`] carry into [`emit_unit`].
+struct Spec<'a> {
+    /// The guest address the unit is entered at.
+    entry: u64,
+    /// Cache word offset the unit is placed at.
+    at: usize,
+    /// Virtual address of the direct-mapped lookup table.
+    table: u64,
+    /// Virtual address one past this vCPU's shadow return stack.
+    shadow_top: u64,
+    /// Cache word offset of a guest address translated earlier, if it was.
+    known: &'a dyn Fn(u64) -> Option<usize>,
 }
 
 /// [`translate`] over code read on demand.
@@ -599,12 +639,20 @@ pub fn translate_from(
     entry: u64,
     at: usize,
     table: u64,
+    shadow_top: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
     let instructions = discover(fetch, entry, known)?;
     let live = live_flags(&instructions);
     let shadow = live_shadow_flags(&instructions);
-    let (unit, refused) = emit_unit(&instructions, &live, &shadow, entry, at, table, known)?;
+    let spec = Spec {
+        entry,
+        at,
+        table,
+        shadow_top,
+        known,
+    };
+    let (unit, refused) = emit_unit(&instructions, &live, &shadow, &spec)?;
     if !refused {
         return Ok(unit);
     }
@@ -614,7 +662,7 @@ pub fn translate_from(
     // exit-heavy by construction anyway, and paying one extra emission for it
     // is cheaper than never being able to trust the record.
     let everything = instructions.keys().copied().collect();
-    Ok(emit_unit(&instructions, &live, &everything, entry, at, table, known)?.0)
+    Ok(emit_unit(&instructions, &live, &everything, &spec)?.0)
 }
 
 /// Emit one unit, and say whether any of it had to be handed to the fallback.
@@ -622,30 +670,28 @@ fn emit_unit(
     instructions: &BTreeMap<u64, Instruction>,
     live: &BTreeSet<u64>,
     shadow: &BTreeSet<u64>,
-    entry: u64,
-    at: usize,
-    table: u64,
-    known: &dyn Fn(u64) -> Option<usize>,
+    spec: &Spec<'_>,
 ) -> Result<(Unit, bool), TranslateError> {
     let mut refused = false;
     let mut e = Emitter {
         code: Vec::new(),
-        at,
-        table,
+        at: spec.at,
+        table: spec.table,
+        shadow_top: spec.shadow_top,
         fixups: Vec::new(),
         misses: Vec::new(),
         guards: Vec::new(),
         exits: Vec::new(),
         literals: Vec::new(),
         shadow: shadow.clone(),
-        ip: entry,
+        ip: spec.entry,
     };
     let mut bodies = BTreeMap::new();
     // The entry is the word the host jumps to, so its block is emitted first and
     // the rest follow in address order: a unit that runs out of its word budget
     // leaves later blocks to lookups, never the one it was asked to translate.
     let mut order: Vec<u64> = Vec::with_capacity(instructions.len());
-    let mut ip = entry;
+    let mut ip = spec.entry;
     while let Some(instr) = instructions.get(&ip) {
         order.push(ip);
         if !falls_through(instr) {
@@ -718,7 +764,7 @@ fn emit_unit(
     for (index, target) in std::mem::take(&mut e.fixups) {
         let to = if let Some(&body) = bodies.get(&target) {
             body as i64
-        } else if let Some(cached) = known(target) {
+        } else if let Some(cached) = (spec.known)(target) {
             cached as i64 - e.at as i64
         } else {
             let stub = *stubs.entry(target).or_insert_with(|| {
@@ -750,7 +796,7 @@ fn emit_unit(
             e.op(super::trap(key.1));
             stub
         });
-        e.patch(index, stub as i64, entry)?;
+        e.patch(index, stub as i64, spec.entry)?;
     }
     let mut exits = BTreeMap::new();
     for (index, key) in std::mem::take(&mut e.exits) {
@@ -760,15 +806,15 @@ fn emit_unit(
             e.op(super::trap(key.0));
             stub
         });
-        e.patch(index, stub as i64, entry)?;
+        e.patch(index, stub as i64, spec.entry)?;
     }
     for (index, retry) in std::mem::take(&mut e.misses) {
         let stub = e.code.len();
         e.op(super::trap(EXIT_LOOKUP));
         let back = e.code.len();
         e.op(asm::B);
-        e.patch(back, retry as i64, entry)?;
-        e.patch(index, stub as i64, entry)?;
+        e.patch(back, retry as i64, spec.entry)?;
+        e.patch(index, stub as i64, spec.entry)?;
     }
 
     // The pool, last and never fallen into: a literal load is PC-relative and
@@ -785,13 +831,13 @@ fn emit_unit(
                 e.op((value >> 32) as u32);
                 slot
             });
-            e.patch(site, slot as i64, entry)?;
+            e.patch(site, slot as i64, spec.entry)?;
         }
     }
 
     Ok((
         Unit {
-            entries: bodies.iter().map(|(&ip, &i)| (ip, at + i)).collect(),
+            entries: bodies.iter().map(|(&ip, &i)| (ip, spec.at + i)).collect(),
             code: e.code,
         },
         refused,
@@ -815,7 +861,7 @@ mod tests {
     use super::*;
 
     fn unit(code: &[u8]) -> Vec<u32> {
-        translate(code, 0, 0, 0, 0, &|_| None)
+        translate(code, 0, 0, 0, 0, 0, &|_| None)
             .expect("translates")
             .code
     }
@@ -849,7 +895,7 @@ mod tests {
         let mut code = vec![0x01, 0xc8, 0xeb, 0x0c];
         code.resize(0x11, 0xc3);
         let unit =
-            translate(&code, 0, 0, 100, 0, &|ip| (ip == 0x10).then_some(7)).expect("translates");
+            translate(&code, 0, 0, 100, 0, 0, &|ip| (ip == 0x10).then_some(7)).expect("translates");
         assert!(unit.code.contains(&asm::CFINV));
         assert_eq!(unit.entries.len(), 2);
     }
@@ -862,7 +908,7 @@ mod tests {
         // Counted, not measured as a length: the literal pool pads the unit to
         // an even word, so the total grows by two when the veneer makes it odd.
         let branches = |at| {
-            translate(&code, 0, 0, at, 0, &|ip| (ip == 0x10).then_some(0))
+            translate(&code, 0, 0, at, 0, 0, &|ip| (ip == 0x10).then_some(0))
                 .expect("translates")
                 .code
                 .iter()
@@ -904,7 +950,7 @@ mod tests {
         code.push(0xe8); // `call 0`
         code.extend_from_slice(&(-0x805_i32).to_le_bytes());
         code.push(0xc3);
-        let unit = translate(&code, 0, 0x800, 0, 0, &|_| None).expect("translates");
+        let unit = translate(&code, 0, 0x800, 0, 0, 0, &|_| None).expect("translates");
         assert!(unit.entries.iter().any(|&(ip, _)| ip == 0x800));
     }
 
@@ -936,7 +982,7 @@ mod tests {
     fn a_unit_stops_at_its_limit() {
         let mut code = vec![0x90; UNIT_LIMIT + 10]; // `nop`s
         code.push(0xc3);
-        let unit = translate(&code, 0, 0, 0, 0, &|_| None).expect("translates");
+        let unit = translate(&code, 0, 0, 0, 0, 0, &|_| None).expect("translates");
         assert_eq!(unit.entries.len(), UNIT_LIMIT);
     }
 }

@@ -15,7 +15,9 @@ use crate::pe::Pe;
 fn takes(instr: &Instruction, bytes: &[u8]) -> bool {
     let mut code = bytes.to_vec();
     code.push(0xc3);
-    translate(&code, instr.ip(), instr.ip(), 0, 0, &|_| None)
+    // The shadow-stack top never matters here: nothing runs, and a `ret` takes
+    // the lookup either way.
+    translate(&code, instr.ip(), instr.ip(), 0, 0, 0, &|_| None)
         .is_ok_and(|unit| !unit.code.contains(&trap(EXIT_UNSUPPORTED)))
 }
 

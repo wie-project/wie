@@ -500,9 +500,16 @@ impl VmCpu {
             }
             mem.fetch_into(ip, out).unwrap_or(0)
         };
-        translate_from(&fetch, guest, self.words, self.vm.table(), &|ip| {
-            known.get(&ip).map(|&(word, _)| word)
-        })
+        translate_from(
+            &fetch,
+            guest,
+            self.words,
+            self.vm.table(),
+            // Units never migrate slots, so the per-slot stack top is safe to
+            // bake into the `ret` sentinel test.
+            self.vm.shadow_stack_range().1,
+            &|ip| known.get(&ip).map(|&(word, _)| word),
+        )
         .map_err(|e| CpuError::Message(format!("vm: translate: {e}")))
     }
 
