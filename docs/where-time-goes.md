@@ -1,0 +1,194 @@
+# Where the time goes: Notepad and DOOM Retro
+
+Measured 2026-11-29 on Apple silicon, release build, **VM backend only**
+(`WIE_CPU=vm`; the JIT and the iced interpreter are out of scope here). The two
+guests were profiled at the same time on one host at load 3–6, so absolute
+latencies are upper bounds and the ratios are the part to trust. Every number
+below is measured unless marked *inferred*.
+
+How the numbers were taken:
+
+```sh
+WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 WIE_INPUT_SCRIPT=/tmp/s.txt \
+  ./target/release/wie run --gui <guest> < /dev/null
+sample <pid> 8 -file /tmp/prof.txt      # host stacks while the guest runs
+```
+
+Input-script lines are `sleep <ms> | key <vk> | type <text> | click <x> <y> |
+snapshot <file>`.
+
+## Notepad (`real_exes/notepad.exe`)
+
+Twelve seconds with five typed characters, against a control run with none.
+
+| Number | Value | What it is |
+| --- | ---: | --- |
+| `emu_ms` | 7.78 ms (5.3 %) | Guest code execution |
+| `handler_ms` | 138.62 ms (94.5 %) | API handlers |
+| `init_ms` | 4.34 ms | Process start-up, end to end |
+| `idle_residency_ms` | 11 786 / 11 943 | Parked on a condvar |
+| `host_stops` | 2 164 (1 082 charged) | API stops, ~180/s |
+| `present_ms` | 0.28–1.52 ms/frame | Guest surface to window, wgpu upload |
+| `publish_ms` | 0.4 µs | Handing the frame to the presenter |
+| `sendmessagew` | 101 calls, 120.20 ms | ~1.19 ms/call |
+| `callwindowprocw` | 158 calls, 5.75 ms | Guest wndproc re-entry |
+| `getmessagew` | 378 calls, 2.54 ms | Message pump |
+| `winapi_lock_wait` | `presenter_ms=106.2`, max 103.0 | One acquisition at start-up |
+| Per typing char | +14 `SendMessageW`, +14 `CallWindowProcW`, +3.2 `Dispatch`/`GetMessage`, ~97 stops | Call counts |
+| Per typing char | 0.20–0.35 ms guest, ~0.5 ms handlers | Work |
+
+### Where the time goes
+
+1. **Guest execution is 5 % of accounted time.** Started fast because start-up
+   is 4.34 ms of that; nothing here is a translation or VM-exit problem. On
+   Notepad the VM does 1 070 runs and translates 43 units in twelve seconds.
+2. **The keystroke's frame is dropped.** 0 of 35 publishes woke the presenter
+   within 50 ms, and the character-to-pixels gap split as 1.36, 208.08, 268.04,
+   0.47, 0.96 ms: two of five characters waited a fifth to a quarter second.
+   The presenter wakes on its own timer mid-dispatch, takes the pre-paint frame,
+   logs "skipping unchanged", and the coalesced publish 0.3 ms later does not
+   wake it again — the character appears on the next caret-blink repaint
+   (530 ms cadence, which is also why an idle Notepad still publishes ~2
+   frames/s).
+3. **One handler holds the state lock for ~90–103 ms at start-up.** `WinApiState`
+   sits behind one `Arc<Mutex<_>>` (`wie-winapi/src/state/mod.rs:403`) and the
+   guest holds it for the whole handler
+   (`wie-runtime/src/session/pump.rs:857`). The long holds are first-touch host
+   work — `db.load_system_fonts()` (`wie-winapi/src/gdi32/font_system.rs:28`),
+   `Command::new("defaults")` (`wie-winapi/src/user32/lang.rs:253`),
+   `scutil`/`hostname` (`wie-winapi/src/kernel32/misc/identity.rs:15,42`) — plus
+   `Sleep(n)` under a park policy (`kernel32/misc/mod.rs:605`), which sleeps
+   *with the lock held*, and a D3D9 read-back rendezvous that can wait 2 s
+   (`d3d9/capture.rs:644`). It is one-shot, not per-keystroke, but a key pressed
+   during it is not even queued: the key handler's first act is
+   `focus_window()` → `lock_state()` (`wie-cli/src/gui/app/input_events.rs:116`,
+   `session/window/mod.rs:96`).
+4. **A character costs 14 round trips through the emulator.** `SendMessageW`
+   does not call the guest wndproc: it returns `GuestCallbackRequested`
+   (`user32/message/mod.rs:246`), the pump pushes a pending callback
+   (`pump.rs:260`), installs a frame under the lock
+   (`guest_callback.rs:70`), re-enters the engine as a new quantum, then
+   re-locks twice to complete (`pump.rs:322,363`). The WM_CHAR path nests that:
+   the EDIT control's handler raises another callback while one is in flight, so
+   Notepad's wndproc runs *inside* the EDIT's WM_CHAR and sends ~5 `SB_SETTEXTW`
+   of its own (`user32/controls/mod.rs:1241`). Each call also clones the export
+   library/name before the interning lookup (`pump.rs:229`).
+5. **The presenter burns its wake-ups in AppKit timers.** 47 % of presenter
+   samples are `mk_timer_arm`/`mach_msg`/`kevent_qos`; no Metal, wgpu or memcpy
+   frame appears in the top eight. Present itself is cheap — the frame is
+   *moved* into an `Arc` and uploaded from a borrowed slice
+   (`present/mod.rs:1056`, `gui/present_wgpu.rs:638`).
+
+### What to fix, in order
+
+1. **Wake the presenter on every publish** (`wie-winapi/src/present/mod.rs:1160`,
+   the skip path at `wie-cli/src/gui/app/input_events.rs:305`, re-arm at `:252`).
+   This is the typing latency: two of five characters cost 200–270 ms in a gate,
+   not in work.
+2. **Take host-only work out from under the state lock** — the three first-touch
+   offenders above, then `Sleep` (`kernel32/misc/mod.rs:613`), using the
+   drop-and-reinvoke pattern the native bridges already use (`pump.rs:156`).
+   Removes the 88–103 ms stall and the blocked keystroke behind it.
+3. **Do not bridge a forwarded built-in control.** When the target's
+   `window_proc` is a subclass whose original is the host marker, dispatch the
+   host default directly, as `user32/misc.rs:877` already does for
+   `CallWindowProcW`. Collapses ~14 round trips per character to ~1.
+4. **Read focus from the mirror** in the key handler
+   (`gui/app/input_events.rs:116`), as `window_at_in` does, so a key can never be
+   blocked by guest work.
+5. **Reuse the per-frame and per-callback allocations**: two pre-sized spares in
+   the surface hand-back instead of `vec![0; needed]` (`present/mod.rs:930`),
+   one `TextureView`/`CommandEncoder` (`present_wgpu.rs:459`), intern before
+   cloning (`pump.rs:229`).
+
+## DOOM Retro (`real_exes/doomretro/`)
+
+**It publishes no frame**, with the WAD or without: 0 `frames_published` in runs
+of 30 s and 120 s, and none in a 9-minute run. There is therefore no frame time
+to quote and no frame cadence to compare with the 35 fps tic cap. Two separate
+faults are behind the earlier "needs a real window" note in
+[next.md](next.md): the guest wants `-iwad` (single dash; `--iwad` makes it call
+`GetOpenFileNameA`, whose native panel blocks the pump), and with the WAD found
+the guest still never presents.
+
+What the run costs anyway, 12 s of it:
+
+| Number | Value | What it is |
+| --- | ---: | --- |
+| `emu_ms` | 9 254.4 (94.6 %) | Guest execution |
+| `handler_ms` | 527.3 (5.4 %) | 501.0 of it one `Sleep`, 492.0 of it lock wait |
+| VM runs | 8 760 868 in 8 074.2 ms | 0.92 µs per `hv_vcpu_run` |
+| Unit entries | 5 819 453 | 1.50 runs per entry |
+| Units translated | 967 in 90.1 ms | 0.77 % of wall |
+| Cache | 345 444 words of 4 194 304 (8.2 %) | 16 MiB per slot |
+| Evictions | 21 (~1.75/s) | Peer invalidation, not capacity |
+| Demand faults | 975 | Only demand faults are counted |
+| `host_stops` | 79 924 (34 742 noisy) | API stops |
+| Exit mix (`WIE_VM_TRACE`, 14 s) | 159 663 exits = 95 187 `call` + 64 476 fault | |
+| Shadow-guard faults | **64 189 (99.6 % of faults, 40.2 % of exits)** | all into one address |
+| One `ret` site | 0x14013cc34, 29 063 faults | plus 12 541 and 12 118 at two others |
+
+### Where the time goes
+
+1. **The exit path, not translation.** 30.8 % of guest-thread samples are Rust
+   between runs (`enter_host` and friends) and 5.6 % is the `WIE_VM_STATS`
+   clock read (`vm/hv.rs:1173`), so ~0.33 µs of each 0.92 µs run is host and
+   ~0.59 µs is inside `hv_trap`. Translation is 0.8 % of wall.
+2. **A `ret` that misses the shadow stack costs a hypervisor round trip.** The
+   emitted `ret` finds the sentinel by *faulting*, so the guard is an exit:
+   `is_shadow_guard` (`vm/hv.rs:1017`) then `reset_shadow_stack`
+   (`vm/hv.rs:988`) then a retry, per occurrence (`vm/cpu_engine.rs:1214`).
+   64 189 of these in 14 s is 40 % of all exits.
+3. **After ~15 s a single run stops returning.** One `hv_trap` lasting ≥2 s with
+   zero exits: the guest spins inside one translated unit and nothing cuts it
+   short. That is the item
+   [next.md](next.md) already lists — a loop with no exit cannot be interrupted —
+   and it is why SIGINT goes unhonoured for 25 s and a 9-minute run needs
+   `kill -9`.
+4. **Boot is exit-bound, and a warm loop is not.** One run covers ≤ one unit,
+   ~357 words, ≤240 guest instructions (*inferred* from cache words ÷ units),
+   which is what makes the 1.50 runs per entry expensive.
+5. **The 21 evictions are the wrong kind.** 8.2 % of the cache is in use, so
+   these are full drops from a peer's invalidation generation
+   (`vm/cpu_engine.rs:642` → `evict`), not capacity recycles — ~90 ms of
+   re-translation in total.
+6. **Two guest stubs are half the call exits.** 0x…b0 and 0x…c0 are 53 521 of
+   95 187; the counts line up with `Enter/LeaveCriticalSection`,
+   `SetFilePointerEx` and `ReadFile` (*inferred* — the binary is stripped).
+
+### What to fix, in order
+
+1. **Get a frame.** Until DOOM publishes one, no game measurement exists: find
+   why the guest's first present never happens (start from the video/`BitBlt`
+   and D3D9 handlers, and from what the guest does in the ≥2 s unit — a
+   `WIE_VM_TRACE` of that window names the RIP).
+2. **Inline the `ret` sentinel test** so an unmatched `ret` is a branch, not a
+   fault: 40 % of exits (`vm/cpu_engine.rs:1214`).
+3. **Make a step preemptible.** Poll host-stop/SIGINT inside the run loop and
+   clamp a slice by wall clock (`wie-runtime/src/session/pump.rs:1452`,
+   `wie-runtime/src/memory.rs:150`, `vm/cpu_engine.rs:1069`). It is both a
+   correctness item and the reason profiling DOOM costs a `kill -9`.
+4. **Chain unit to unit in translated code** instead of `enter_host` per entry
+   (`vm/cpu_engine.rs:1111`), and cut the exit-path overhead that the 0.33 µs
+   host share represents.
+5. **Make the two hot stubs cheap** — 53 521 of 95 187 call exits are two guest
+   stubs around critical sections and file reads
+   (`kernel32` handlers; the 15 362 `Enter`/`LeaveCriticalSection` calls in the
+   profile are the same traffic from the guest side).
+6. **Scope the invalidation, and share translations between threads**
+   (`vm/cpu_engine.rs:631,642`): a peer currently drops everything it holds.
+
+## VM-wide, from both guests
+
+| Item | Why it matters | Where |
+| --- | --- | --- |
+| Preemptibility | A step that never yields defeats budgets, Ctrl+C and profiling | `pump.rs:1452`, `memory.rs:150`, `vm/cpu_engine.rs:1069` |
+| `ret` sentinel as a fault | 40 % of DOOM's exits are one guard miss | `vm/cpu_engine.rs:1214` |
+| Unit chaining | 1.50 runs per entry; 0.33 µs host per run | `vm/cpu_engine.rs:1111` |
+| Range-scoped invalidation | A peer drops its whole cache for one page's worth of change | `vm/cpu_engine.rs:631,642` |
+| Instrumentation | `faults` counts demand faults only (`vm/cpu_engine.rs:1249`); `cpu_stats()` is `None` (`:1039`); the stats clock costs 5.6 % of a run | `vm/hv.rs:1173` |
+
+The guard-fault storm was invisible until `WIE_VM_TRACE` was read: it is 0 in
+`WIE_VM_STATS` because only demand faults are counted. Counting it, and putting
+guest instructions per run in the report, is the cheapest fix here — it is what
+turns the next investigation from a trace into a number.

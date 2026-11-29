@@ -42,6 +42,9 @@ What exists today is in [status.md](status.md) and
 
 ## Performance and limits
 
+Where the time actually goes in two real guests, with the ranked fixes, is in
+[where-time-goes.md](where-time-goes.md).
+
 - Translations are not shared between threads.
 - A misaligned atomic costs an exit each time.
 - MMX, and string instructions with a segment prefix, are interpreted.
