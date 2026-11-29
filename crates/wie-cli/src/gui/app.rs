@@ -33,11 +33,11 @@ mod input_events;
 mod native_dialog;
 
 #[cfg(target_os = "macos")]
+use native_dialog::order_window_front;
+#[cfg(target_os = "macos")]
 pub(crate) use native_dialog::resolve_dialog_parent;
 #[cfg(target_os = "macos")]
-use native_dialog::show_unparented_ns_alert;
-#[cfg(target_os = "macos")]
-use native_dialog::{map_alert_result, map_message_box_buttons, order_window_front};
+use native_dialog::show_ns_alert;
 
 /// Custom events from the guest thread to the host event loop.
 ///
@@ -1140,61 +1140,36 @@ pub fn run_gui_windowed(
                         // MessageBoxA/W handlers never call this directly:
                         // they return MessageBoxBridgeRequested, the runtime
                         // drops the shared state lock, and THIS callback runs
-                        // on the guest thread — rfd's parented dialog uses the
-                        // modern NSAlert API (dispatched to the main thread;
-                        // the guest thread blocks until the user clicks —
-                        // MessageBox semantics) and maps the result to the
-                        // Win32 id. With no parent (a MessageBox raised before
-                        // the first frame created a winit window), rfd would
-                        // fall back to the legacy CFUserNotificationDisplayAlert
-                        // path, which prints "will block waiting for a
-                        // response" on the main thread — use a bare NSAlert
-                        // instead (the same modern API, no legacy print).
+                        // on the guest thread, which blocks until the user
+                        // clicks — MessageBox semantics — while the alert
+                        // itself runs modal on the main thread. It is our own
+                        // NSAlert and not `rfd`'s dialog: `rfd`'s message
+                        // dialog is the only code in the tree that reaches
+                        // `CFUserNotificationDisplayAlert`, and it reaches it
+                        // whenever it has no parent, which is what a window
+                        // being torn down looks like (see the closure).
                         #[cfg(target_os = "macos")]
-                        handle.set_message_box_bridge(Box::new({
-                            let handle = handle.clone();
-                            let window_slots = window_slots_guest.clone();
-                            move |caption, text, mb_type| {
-                                tracing::info!(
-                                    target: "wiegui",
-                                    "MessageBox: {caption}: {text} (type 0x{mb_type:x})"
-                                );
-                                // Parent to the FOCUSED (or primary) window's
-                                // slot — a MessageBox raised while a second
-                                // top-level is active parents to THAT window,
-                                // not the first one (the per-window slot fix).
-                                // set_parent consumes the builder, so apply it
-                                // before the chain.
-                                let Some(parent) = resolve_dialog_parent(&handle, &window_slots)
-                                else {
-                                    // rfd's unparented path invokes the legacy
-                                    // CFUserNotificationDisplayAlert API, which prints
-                                    // "will block waiting for a response" to stderr.
-                                    // Take that path ONLY under tracing::debug (the
-                                    // line is then a diagnostic); normal runs use the
-                                    // silent bare NSAlert.
-                                    if tracing::enabled!(target: "wiegui", tracing::Level::DEBUG) {
-                                        let (buttons, level) = map_message_box_buttons(mb_type);
-                                        let result = rfd::MessageDialog::new()
-                                            .set_title(caption.to_owned())
-                                            .set_description(text.to_owned())
-                                            .set_level(level)
-                                            .set_buttons(buttons)
-                                            .show();
-                                        return map_alert_result(result);
-                                    }
-                                    return show_unparented_ns_alert(caption, text, mb_type);
-                                };
-                                let (buttons, level) = map_message_box_buttons(mb_type);
-                                let result = rfd::MessageDialog::new()
-                                    .set_parent(parent.as_ref())
-                                    .set_title(caption.to_owned())
-                                    .set_description(text.to_owned())
-                                    .set_level(level)
-                                    .set_buttons(buttons)
-                                    .show();
-                                map_alert_result(result)
-                            }
+                        handle.set_message_box_bridge(Box::new(move |caption, text, mb_type| {
+                            tracing::info!(
+                                target: "wiegui",
+                                "MessageBox: {caption}: {text} (type 0x{mb_type:x})"
+                            );
+                            // Always our own NSAlert, never `rfd`, because
+                            // `rfd::MessageDialog::show` takes the legacy
+                            // `CFUserNotificationDisplayAlert` path whenever
+                            // it has no parent — and "no parent" is decided
+                            // from the raw window handle, which fails to
+                            // resolve exactly when the owning window is
+                            // going away. A guest that closes with an
+                            // unsaved document asks its question at that
+                            // moment, so the parented call landed on the
+                            // legacy path anyway and printed
+                            // "CFUserNotificationDisplayAlert: called from
+                            // main application thread, will block waiting
+                            // for a response" on the way out. `runModal`
+                            // on a bare NSAlert is app-modal like the
+                            // Win32 call and never touches that API.
+                            show_ns_alert(caption, text, mb_type)
                         }));
 
                         drop(tx.send(handle));
@@ -1300,9 +1275,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        OCCLUDED_RETRY_MAX, OCCLUDED_RETRY_MS, PARKED_RETRY_MS, map_alert_result,
-        map_message_box_buttons, retry_delay, should_rebuild_menu_bar, wheel_notches,
-        window_attributes,
+        OCCLUDED_RETRY_MAX, OCCLUDED_RETRY_MS, PARKED_RETRY_MS,
+        native_dialog::map_message_box_buttons, retry_delay, should_rebuild_menu_bar,
+        wheel_notches, window_attributes,
     };
 
     /// The first sync must install the bar **even with no guest menu**: the host's
@@ -1436,24 +1411,6 @@ mod tests {
             map_message_box_buttons(0x00).1,
             rfd::MessageLevel::Info
         ));
-    }
-
-    /// The user's alert choice maps to the Win32 id the guest sees.
-    #[test]
-    fn map_alert_result_maps_to_win32_ids() {
-        assert_eq!(map_alert_result(rfd::MessageDialogResult::Ok), 1, "IDOK");
-        assert_eq!(
-            map_alert_result(rfd::MessageDialogResult::Cancel),
-            2,
-            "IDCANCEL"
-        );
-        assert_eq!(map_alert_result(rfd::MessageDialogResult::Yes), 6, "IDYES");
-        assert_eq!(map_alert_result(rfd::MessageDialogResult::No), 7, "IDNO");
-        assert_eq!(
-            map_alert_result(rfd::MessageDialogResult::Custom("x".to_owned())),
-            2,
-            "an unknown custom result cancels"
-        );
     }
 
     // -----------------------------------------------------------------------
