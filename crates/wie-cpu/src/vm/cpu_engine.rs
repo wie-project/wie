@@ -35,7 +35,7 @@ use crate::{
     ThreadContext, exception_code,
 };
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
 
 use super::hv::{Exit, Vm, VmShared};
 
@@ -105,6 +105,9 @@ pub struct VmCpu {
     /// Faults from a `ret` through a forged shadow pair, recovered by
     /// [`VmCpu::wild_return`].
     wild_returns: u64,
+    /// Locked read-modify-writes run on the host for a misaligned operand
+    /// ([`VmCpu::locked_rmw`]), which the `steps` counter therefore never sees.
+    rmw_emulated: u64,
     /// Guest instructions this engine retired, estimated: the entered unit's
     /// whole instruction count at every unit entry, plus one per fallback
     /// step. A unit that exits early (on a call or a fault inside it) is
@@ -343,6 +346,7 @@ impl VmCpu {
             faults: 0,
             guard_faults: 0,
             wild_returns: 0,
+            rmw_emulated: 0,
             instructions: 0,
             code_seen,
         })
@@ -833,6 +837,125 @@ impl VmCpu {
         Ok(out.invalid_memory.hit.then_some(out))
     }
 
+    /// A locked read-modify-write the CPU refused on alignment, run here
+    /// instead of in the interpreter.
+    ///
+    /// x86 lets a locked op straddle any boundary; the LSE atomic the
+    /// translated form uses — like the exclusive pair of an LDXR/STXR loop —
+    /// faults unless its operand is naturally aligned. That fault then cost
+    /// three runs: the abort, and the two vector stubs moving the register
+    /// file for the interpreter step. This runs the whole instruction on the
+    /// host instead: read, compute, write back under the memory write lock, so
+    /// every locked op to a misaligned address — all of which fault here,
+    /// whichever vCPU runs them — serializes the way the interpreter steps
+    /// they replace did. An *aligned* translated atomic on overlapping bytes
+    /// runs inside the VM without this lock; neither did the interpreter
+    /// serialize against one. The flags are the x86 set in the translator's
+    /// conventions: `NZCV` with `C` inverted, and the `PF`/`AF` record exactly
+    /// what `shadow_flags` leaves (`AF` clear after the logic forms, which is
+    /// how x86 leaves it).
+    ///
+    /// `far` is the operand address the abort named. `false` declines:
+    /// everything is left to the caller's interpreter step, which is also
+    /// what raises a fault on a page the guest may not write.
+    fn locked_rmw(&mut self, guest: u64, far: u64) -> Result<bool, CpuError> {
+        let mut bytes = [0_u8; 15];
+        if lock_rd(&self.mem).read(guest, &mut bytes).is_err() {
+            return Ok(false);
+        }
+        let instr = Decoder::with_ip(64, &bytes, guest, DecoderOptions::NONE).decode();
+        if !instr.has_lock_prefix() || instr.flow_control() != FlowControl::Next {
+            return Ok(false);
+        }
+        let op = match instr.mnemonic() {
+            Mnemonic::Add => Rmw::Add,
+            Mnemonic::Sub => Rmw::Sub,
+            Mnemonic::Adc => Rmw::Adc,
+            Mnemonic::Sbb => Rmw::Sbb,
+            Mnemonic::And => Rmw::And,
+            Mnemonic::Or => Rmw::Or,
+            Mnemonic::Xor => Rmw::Xor,
+            Mnemonic::Inc => Rmw::Inc,
+            Mnemonic::Dec => Rmw::Dec,
+            _ => return Ok(false),
+        };
+        let width = match instr.memory_size().size() {
+            size @ (1 | 2 | 4 | 8) => size as u32 * 8,
+            _ => return Ok(false),
+        };
+        if instr.op_kind(0) != OpKind::Memory {
+            return Ok(false);
+        }
+        // The operand: the low `width` bits of a register, or the immediate.
+        // A high-byte register never reaches a fault here (the translator
+        // refuses the unit), but it has no register number, so decline it all
+        // the same.
+        let operand = if instr.op_count() <= 1 {
+            None
+        } else {
+            match instr.op_kind(1) {
+                OpKind::Register => {
+                    let reg = instr.op1_register();
+                    if matches!(
+                        reg,
+                        Register::AH | Register::CH | Register::DH | Register::BH
+                    ) {
+                        return Ok(false);
+                    }
+                    match self.vm.gpr(reg.full_register().number() as u32) {
+                        Ok(value) => Some(value),
+                        Err(_) => return Ok(false),
+                    }
+                }
+                OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate64
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64 => Some(instr.immediate(1)),
+                _ => return Ok(false),
+            }
+        };
+        // The carry the interrupted instruction left: `adc`/`sbb` take it in,
+        // `inc`/`dec` leave it alone.
+        let carry_in = (self.vm.flags().map_err(|e| Self::error("flags", e))? >> 29 & 1) == 0;
+        let n = (width / 8) as usize;
+        let mut buf = [0_u8; 8];
+        let mem = Arc::clone(&self.mem);
+        let guest = lock_wr(&mem);
+        // A store: a page the guest may not write is the interpreter's fault
+        // to raise, and both pages of a straddle have to allow it.
+        let writable = |guest: &GuestMemory, at: u64| guest.page_host(at).is_some_and(|(_, w)| w);
+        if !writable(&guest, far) || !writable(&guest, far + n as u64 - 1) {
+            return Ok(false);
+        }
+        if guest.read(far, &mut buf[..n]).is_err() {
+            return Ok(false);
+        }
+        let old = u64::from_le_bytes(buf);
+        let src = operand.unwrap_or(1);
+        let (result, cf, of, ptmp) = rmw_evaluate(op, old, src, carry_in, width);
+        if guest.write(far, &result.to_le_bytes()[..n]).is_err() {
+            return Ok(false);
+        }
+        drop(guest);
+        let nzcv = ((result >> (width - 1) & 1) << 31)
+            | (u64::from(result == 0) << 30)
+            | (u64::from(!cf) << 29)
+            | (u64::from(of) << 28);
+        self.vm
+            .set_flags(nzcv)
+            .map_err(|e| Self::error("flags", e))?;
+        self.vm.set_gpr(crate::a64::PRES, result).ok();
+        self.vm.set_gpr(crate::a64::PTMP, ptmp).ok();
+        self.vm.set_gpr(crate::a64::PTMP, ptmp).ok();
+        self.rip = instr.next_ip();
+        self.rmw_emulated += 1;
+        self.instructions += 1;
+        Ok(true)
+    }
+
     /// x86 `RFLAGS` from `NZCV`, for the bits the translator maintains.
     ///
     /// `C` is inverted on the way through: the translator stores `!CF`, which
@@ -1270,13 +1393,17 @@ impl CpuEngine for VmCpu {
                         continue;
                     }
                     // An atomic on a misaligned operand, which x86 allows and
-                    // the CPU does not: nothing has changed yet, so the whole
-                    // instruction runs interpreted.
+                    // the CPU does not: nothing has changed yet. A locked
+                    // integer form runs here — the LSE atomic the translated
+                    // form uses, like the exclusive pair of an LDXR/STXR loop,
+                    // refuses the straddle — and anything else interpreted.
                     if misaligned(syndrome)
                         && let Some(guest) = self.origin(pc)
                     {
                         self.vm.restore_fault_flags().ok();
-                        if let Some(fault) = self.iced_step(guest)? {
+                        if !self.locked_rmw(guest, far)?
+                            && let Some(fault) = self.iced_step(guest)?
+                        {
                             return Ok(fault);
                         }
                         nzcv = self
@@ -1444,6 +1571,79 @@ fn misaligned(syndrome: u64) -> bool {
     matches!(syndrome >> 26, 0x24 | 0x25) && syndrome & 0x3f == 0x21
 }
 
+/// Which locked read-modify-write [`VmCpu::locked_rmw`] is emulating.
+#[derive(Clone, Copy)]
+enum Rmw {
+    Add,
+    Sub,
+    Adc,
+    Sbb,
+    And,
+    Or,
+    Xor,
+    Inc,
+    Dec,
+}
+
+/// Result, x86 `CF`, `OF` and the `PF`/`AF` record of one locked
+/// read-modify-write at `width` bits.
+///
+/// Operands arrive full-width and are cut to the guest's: `old` comes out of a
+/// zero-extended byte read and `src` may be a whole register, whose upper half
+/// x86 ignores. The result is masked. `SF`/`ZF`/`PF` follow the result; `AF`
+/// the caller reads as bit 4 of `PRES ^ PTMP`, which this returns as `dst ^ src`
+/// for the arithmetic forms — the x86 aux-carry identity — and as the result
+/// itself for the logic ones, whose `AF` x86 does not define and the
+/// translator's record leaves clear. `inc`/`dec` return `carry_in` as their
+/// `CF`: x86 leaves the flag alone.
+fn rmw_evaluate(op: Rmw, old: u64, src: u64, carry_in: bool, width: u32) -> (u64, bool, bool, u64) {
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1 << width) - 1
+    };
+    let sign = 1_u64 << (width - 1);
+    let old = old & mask;
+    let src = src & mask;
+    let (result, cf, of, ptmp) = match op {
+        Rmw::Add | Rmw::Inc | Rmw::Adc => {
+            let added = match op {
+                Rmw::Inc => 0_u64,
+                Rmw::Adc => u64::from(carry_in),
+                _ => 0,
+            };
+            let full = u128::from(old) + u128::from(src) + u128::from(added);
+            let result = (full as u64) & mask;
+            let cf = match op {
+                Rmw::Inc => carry_in,
+                _ => (full >> width) != 0,
+            };
+            let of = (!(old ^ src) & (old ^ result) & sign) != 0;
+            let ptmp = old ^ src;
+            (result, cf, of, ptmp)
+        }
+        Rmw::Sub | Rmw::Dec | Rmw::Sbb => {
+            let taken = match op {
+                Rmw::Sbb => u64::from(!carry_in),
+                _ => 0,
+            };
+            let total = u128::from(src) + u128::from(taken);
+            let result = (u128::from(old).wrapping_sub(total) as u64) & mask;
+            let cf = match op {
+                Rmw::Dec => carry_in,
+                _ => u128::from(old) < total,
+            };
+            let of = ((old ^ src) & (old ^ result) & sign) != 0;
+            let ptmp = old ^ src;
+            (result, cf, of, ptmp)
+        }
+        Rmw::And => (old & src, false, false, old & src),
+        Rmw::Or => (old | src, false, false, old | src),
+        Rmw::Xor => (old ^ src, false, false, old ^ src),
+    };
+    (result, cf, of, ptmp)
+}
+
 /// Bytes the instruction at `ip` moves to or from memory: its operand, or what
 /// it pushes or pops. The syndrome says so only for the plainest loads and
 /// stores.
@@ -1481,7 +1681,7 @@ impl Drop for VmCpu {
         let ms = |ns: u64| ns as f64 / 1e6;
         let cost = &self.vm.cost;
         eprintln!(
-            "[vm] open {:.2} ms; {} entries; {} runs {:.2} ms; {} units {:.2} ms; {} syncs {:.2} ms; {} steps; {} faults ({} shadow-guard, {} wild-ret)",
+            "[vm] open {:.2} ms; {} entries; {} runs {:.2} ms; {} units {:.2} ms; {} syncs {:.2} ms; {} steps; {} faults ({} shadow-guard, {} wild-ret); {} locked rmw emulated",
             ms(cost.open_ns),
             self.entries,
             cost.runs,
@@ -1493,7 +1693,8 @@ impl Drop for VmCpu {
             self.steps,
             self.faults,
             self.guard_faults,
-            self.wild_returns
+            self.wild_returns,
+            self.rmw_emulated
         );
         // Upper bound: a whole entered unit per unit entry. Runs is the vCPU's
         // own run count, so the quotient is the per-run instruction estimate
