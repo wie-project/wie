@@ -28,6 +28,11 @@ pub struct RuntimeProfile {
     cpu_user_us: u64,
     cpu_sys_us: u64,
     jit: Option<wie_cpu::JitStats>,
+    /// VM-backend boundary counters (`None` unless the engine is the VM).
+    /// Summed across the primary and every worker engine, so the wall fields
+    /// are an upper bound on busy wall — the same convention the `workers:`
+    /// line documents for its own sums.
+    vm: Option<wie_cpu::VmStats>,
     mem_backend: String,
     idle_policy: String,
     idle_parks: u64,
@@ -587,6 +592,30 @@ impl RuntimeProfile {
                 (self.no_hook_insns_max() as f64) / 1e6,
             ));
         }
+        if let Some(vm) = &self.vm {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            lines.push(format!(
+                "vm: open_ms={:.2} entries={} runs={} run_ms={:.2} units={} translate_ms={:.2} syncs={} steps={} faults={} guard_faults={} wild_returns={} rmw_emulated={} insns={} evictions={}",
+                ms(vm.open_ns),
+                vm.entries,
+                vm.runs,
+                ms(vm.run_ns),
+                vm.units,
+                ms(vm.translate_ns),
+                vm.syncs,
+                vm.steps,
+                vm.faults,
+                vm.guard_faults,
+                vm.wild_returns,
+                vm.rmw_emulated,
+                vm.instructions,
+                vm.evictions
+            ));
+            // The instruction figure is the entered-unit upper bound the
+            // `[vm]` printout states; per-engine walls overlap on a
+            // multithreaded guest, so the summed run/translate/sync walls are
+            // an upper bound on busy wall.
+        }
         if let Some(j) = self.jit() {
             lines.push(format!(
                 "jit: insns={} iced={} compiles={} regions={} skip={} bg_compiles={} bg_stalls={} bg_stall_us={} bg_fallback={} cache_hits={} load={} store={}",
@@ -812,6 +841,9 @@ impl super::RuntimeSession {
             // `ProcessResources::aggregate_cpu_stats`). Reading the primary
             // engine alone silently dropped every worker thread's work.
             self.profile.jit = self.process.aggregate_cpu_stats();
+            // VM-backend counters ride the same primary+worker aggregation;
+            // `None` when the session runs a non-VM engine.
+            self.profile.vm = self.process.aggregate_vm_stats();
             self.profile.mem_backend = self
                 .process
                 .with_mut(|e, _| e.mem_backend_name().to_owned());

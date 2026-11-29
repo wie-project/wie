@@ -32,7 +32,7 @@ use crate::iced_cpu::IcedCpu;
 use crate::mem::{GuestMemory, GuestRegion, MemoryBasicInformation};
 use crate::{
     CodeHookOutcome, CpuEngine, CpuError, InvalidMemoryAccess, JitStats, RunUntilHook, RwxPerms,
-    ThreadContext, exception_code,
+    ThreadContext, VmStats, exception_code,
 };
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
@@ -1220,6 +1220,26 @@ impl CpuEngine for VmCpu {
 
     fn cpu_stats(&self) -> Option<JitStats> {
         None
+    }
+
+    fn vm_stats(&self) -> Option<VmStats> {
+        Some(VmStats {
+            open_ns: self.vm.cost.open_ns,
+            entries: self.entries,
+            runs: self.vm.cost.runs,
+            run_ns: self.vm.cost.run_ns,
+            units: self.units,
+            translate_ns: self.translate_ns,
+            syncs: self.syncs,
+            sync_ns: self.sync_ns,
+            steps: self.steps,
+            faults: self.faults,
+            guard_faults: self.guard_faults,
+            wild_returns: self.wild_returns,
+            rmw_emulated: self.rmw_emulated,
+            instructions: self.instructions,
+            evictions: self.evictions,
+        })
     }
 
     fn run_until_stop(

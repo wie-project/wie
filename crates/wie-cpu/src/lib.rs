@@ -74,6 +74,7 @@ pub use simd::{
 };
 /// Per-thread TEB ownership, allocation, and initialization.
 pub use teb::{PerThreadTeb, TebInit, TebPool};
+pub use vm::VmStats;
 
 /// Guest GS segment base — points to the Thread Environment Block (TEB).
 /// Shared with `wie_runtime::DEFAULT_LAYOUT.teb_low.base`.
@@ -342,6 +343,17 @@ pub trait CpuEngine: Send {
 
     /// Snapshot of CPU/JIT diagnostics (empty for non-JIT backends).
     fn cpu_stats(&self) -> Option<JitStats> {
+        None
+    }
+
+    /// Snapshot of VM-backend boundary counters (`None` for non-VM backends).
+    ///
+    /// The `JitStats` shape does not fit the VM: `hv_vcpu_run` counts,
+    /// translation-unit timings and shadow-guard faults have no honest block/
+    /// cache mapping, and shoving them into JIT fields would print a misleading
+    /// `jit:` line. This carries them under their own names instead, so a
+    /// `WIE_RUNTIME_PROFILE` run can report VM work without `WIE_VM_STATS`.
+    fn vm_stats(&self) -> Option<VmStats> {
         None
     }
 
