@@ -33,7 +33,13 @@ pub(super) struct MmapArena {
     /// mapped arena needs zero syscalls: `sync_host_protect` recomputes the
     /// same RW for uniform RW pages and we skip the no-op call.
     host_prot: ahash::HashMap<u64, i32>,
+    /// Never reused, unlike `host`: `mmap` hands a released arena's address to
+    /// the next one, so whoever remembers an arena has to remember this.
+    serial: u64,
 }
+
+/// The next [`MmapArena::serial`].
+static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // SAFETY: arenas are only accessed through exclusive/shared borrows on the
 // owning backend; not shared across threads.  `host` pointer is immutable
@@ -97,6 +103,7 @@ impl MmapArena {
             size,
             host: ptr.cast(),
             host_prot: ahash::HashMap::new(),
+            serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -139,6 +146,15 @@ impl MmapArena {
     pub(super) unsafe fn as_slice_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.host, self.size) }
     }
+}
+
+/// The host mapping behind a guest address.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostExtent {
+    pub(crate) base: usize,
+    pub(crate) size: usize,
+    /// Tells this arena from an earlier one at the same `base`.
+    pub(crate) serial: u64,
 }
 
 /// Sorted set of non-overlapping arenas (by guest base).
@@ -385,6 +401,17 @@ impl ArenaSet {
         // `From<usize> for u64` is absent on 64-bit targets (blanket-impl conflict),
         // so go through `try_from` — infallible at runtime on all current targets.
         u64::try_from(a.host().addr()).ok()
+    }
+
+    /// The whole arena containing `va`, if any.
+    pub(super) fn host_extent(&self, va: u64) -> Option<HostExtent> {
+        let arenas = self.read_arenas();
+        let a = arenas.get(Self::candidate_index(&arenas, va)?)?;
+        (a.contains_va(va) && !a.host.is_null()).then(|| HostExtent {
+            base: a.host.addr(),
+            size: a.size,
+            serial: a.serial,
+        })
     }
 
     /// Guest base of the arena containing `va`, if any.
