@@ -40,17 +40,18 @@ wie-pe = { path = "../wie-pe" }
 wie-runtime = { path = "../wie-runtime" }
 
 # The windowed macOS presenter and the native panel bridges, behind ONE
-# optional feature. `wie` has exactly one binary: the headless default build
-# (every `cargo build -p wie-cli --release`, the perf sweeps, the micro suite)
-# must not link AppKit/QuartzCore/Metal/Carbon — dyld loads that chain eagerly
-# (~350 dylibs, ~2.5 ms) on every spawn, which a guest that never opens a
-# window pays for nothing (docs/perf-backlog.md §1). The deps below are all
-# used only by `gui/**`'s macOS subtree, so the feature removes them from the
-# link line entirely rather than dlopen-shimming them (winit/muda/rfd carry
-# their own eager `#[link]`s — a shim around our calls could not drop them).
-# Windowed work: `cargo build -p wie-cli --features gui`.
+# feature that is ON by default: `cargo build -p wie-cli` links AppKit and
+# runs `--gui` like it always has. The opt-out is the headless build
+# (`cargo build -p wie-cli --release --no-default-features`): it drops the
+# AppKit/QuartzCore/Metal/Carbon chain from the link line (otool -L: 16
+# frameworks → 3), which dyld would otherwise load eagerly on every spawn —
+# the spawn-tax item in docs/perf-backlog.md §1 (measured: ~1 ms per spawn on
+# this macOS 26 build, where dyld already preloads ~600 images — Metal
+# included — into every process, so the GUI link only uniquely added ~40).
+# Perf sweeps and CI that care about the last millisecond build headless;
+# everything else builds with the default.
 [features]
-default = []
+default = ["gui"]
 gui = [
     "dep:winit",
     "dep:muda",

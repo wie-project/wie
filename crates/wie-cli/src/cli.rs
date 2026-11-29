@@ -381,8 +381,9 @@ pub fn run_entry(
             bail!(
                 "--gui needs the macOS window presenter (winit + wgpu/Metal and the \
                  AppKit panel bridges), which this build does not link; rebuild with \
-                 `cargo build -p wie-cli --features gui`, or use --screenshot <file.bmp> \
-                 for a headless render, or --console / --persistent for a message-loop run"
+                 `cargo build -p wie-cli` (the gui feature is on by default) or \
+                 `--features gui`, or use --screenshot <file.bmp> for a headless \
+                 render, or --console / --persistent for a message-loop run"
             );
         }
         if let Some(out_path) = screenshot {
