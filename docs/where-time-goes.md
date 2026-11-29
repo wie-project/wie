@@ -35,7 +35,7 @@ Twelve seconds with five typed characters, against a control run with none.
 | `sendmessagew` | 101 calls, 120.20 ms | ~1.19 ms/call |
 | `callwindowprocw` | 158 calls, 5.75 ms | Guest wndproc re-entry |
 | `getmessagew` | 378 calls, 2.54 ms | Message pump |
-| `winapi_lock_wait` | `presenter_ms=106.2`, max 103.0 | One acquisition at start-up |
+| `winapi_lock_wait` | `presenter_ms=0.32-5.2`, max 0.08-0.49 | Worst single acquisition (was 88-136 before the fix) |
 | Per typing char | +14 `SendMessageW`, +14 `CallWindowProcW`, +3.2 `Dispatch`/`GetMessage`, ~97 stops | Call counts |
 | Per typing char | 0.20–0.35 ms guest, ~0.5 ms handlers | Work |
 
@@ -83,18 +83,39 @@ Twelve seconds with five typed characters, against a control run with none.
 
 ### What to fix, in order
 
-1. **Wake the presenter on every publish** (`wie-winapi/src/present/mod.rs:1160`,
-   the skip path at `wie-cli/src/gui/app/input_events.rs:305`, re-arm at `:252`).
-   This is the typing latency: two of five characters cost 200–270 ms in a gate,
-   not in work.
-2. **Take host-only work out from under the state lock** — the three first-touch
-   offenders above, then `Sleep` (`kernel32/misc/mod.rs:613`), using the
-   drop-and-reinvoke pattern the native bridges already use (`pump.rs:156`).
-   Removes the 88–103 ms stall and the blocked keystroke behind it.
-3. **Do not bridge a forwarded built-in control.** When the target's
-   `window_proc` is a subclass whose original is the host marker, dispatch the
-   host default directly, as `user32/misc.rs:877` already does for
-   `CallWindowProcW`. Collapses ~14 round trips per character to ~1.
+**Fixed and landed** (`ef078b3`, `e27fbff`), with the measurement that closed
+each:
+
+1. **The dropped frame was the gate.** `take_frame` counted every take as a
+   drain, including the ones that hand back a frame the host already presented —
+   and the presenter re-takes the slot on every redraw it is asked for, so each
+   caret blink pushed `taken_seq` past `published_seq` and the next publish's
+   wake was suppressed while nothing was pending. A slot now remembers that it
+   was handed out and the gate compares `taken >= prev`.
+   **Measured**: publish→wake median **0.13 ms**, worst 15.9 ms (first paint),
+   none over 50 ms in 19 publishes — against **0 of 35** waking at all before.
+2. **Host-only first-touch work is off the lock.** The font scan, `defaults`,
+   `scutil`/`hostname` now fill at session init
+   (`wie-winapi/src/host_facts.rs`, a `host-facts` init phase), and `Sleep`
+   hands its wait to the runtime as `HostParkReason::Sleep` instead of sleeping
+   with the lock held.
+   **Measured**: `presenter_max_ms` **88–136 → 0.08–0.49** over three runs. GUI
+   init grows by the prefetch (cold ~199 ms, warm ~26–29 ms) — the same work,
+   moved where nothing waits behind it.
+
+**Rejected, with the numbers that refute it**
+
+3. *Do not bridge a forwarded built-in control.* The round trip is the guest's
+   own code: Notepad subclasses its EDIT, `EDIT_WndProc` sees every message and
+   forwards the rest through `CallWindowProcW` — 336 of those per 20 typed
+   characters, which is what keeps the title star and the Ln/Col readout
+   honest. `dispatch_control_proc` already discriminates on `GWLP_WNDPROC`
+   (`user32/controls/mod.rs:659`), so the only way to remove the trips is to
+   skip the subclass, worth ~24 µs a message and silently wrong.
+   `state/tests/subclass.rs` now pins both halves of the rule.
+
+**Still open**
+
 4. **Read focus from the mirror** in the key handler
    (`gui/app/input_events.rs:116`), as `window_at_in` does, so a key can never be
    blocked by guest work.
@@ -159,6 +180,10 @@ What the run costs anyway, 12 s of it:
    `SetFilePointerEx` and `ReadFile` (*inferred* — the binary is stripped).
 
 ### What to fix, in order
+
+The 492 ms lock wait in the table above was the `Sleep`-under-the-lock shape and
+went with `e27fbff`, so a parked guest no longer stalls the presenter; the
+`handler_ms` figure is now that much smaller. Everything below is still open.
 
 1. **Get a frame.** Until DOOM publishes one, no game measurement exists: find
    why the guest's first present never happens (start from the video/`BitBlt`
