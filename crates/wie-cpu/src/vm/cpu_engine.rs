@@ -25,7 +25,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::a64::{
     EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, Unit, decode_divide,
-    decode_invalid_access, table_slot, translate,
+    decode_invalid_access, table_slot, translate_from,
 };
 use crate::exec::HookWindow;
 use crate::iced_cpu::IcedCpu;
@@ -39,9 +39,9 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl};
 
 use super::hv::{Exit, Vm, VmShared};
 
-/// Readable bytes fetched around a miss, before translating from it. A branch
-/// beyond this window is looked up when taken, never guessed.
-const CODE_WINDOW: usize = 1 << 20;
+/// How far from the page of a miss one unit reaches. A branch beyond this
+/// window is looked up when taken.
+const CODE_WINDOW: u64 = 1 << 20;
 /// Units are bounded by the translator, not by this; the cap only stops a
 /// pathological run from filling the cache without an exit.
 const UNIT_BUDGET: usize = 100_000_000;
@@ -88,6 +88,14 @@ pub struct VmCpu {
     /// `restore_thread_context` can hand back what `snapshot_thread_context`
     /// took out: `ThreadContext` has room for `rflags` only.
     shadow: u64,
+    /// Entries from the runtime, and host time translating and syncing stage 1,
+    /// for `WIE_VM_STATS`.
+    entries: u64,
+    translate_ns: u64,
+    sync_ns: u64,
+    syncs: u64,
+    steps: u64,
+    faults: u64,
 }
 
 /// Host register the translator keeps `PF`/`AF` in (`translate::FLAGS`).
@@ -248,6 +256,12 @@ impl VmCpu {
             units: 0,
             unsupported: HashMap::new(),
             shadow: 0,
+            entries: 0,
+            translate_ns: 0,
+            sync_ns: 0,
+            syncs: 0,
+            steps: 0,
+            faults: 0,
         })
     }
 
@@ -264,6 +278,14 @@ impl VmCpu {
     /// Bring stage 1 for `[va, va+len)` in line with `GuestMemory`. Called
     /// from every operation that changes the page map or its rights.
     fn sync(&mut self, va: u64, len: u64) -> Result<(), CpuError> {
+        let begun = std::time::Instant::now();
+        let out = self.sync_pages(va, len);
+        self.syncs += 1;
+        self.sync_ns += u64::try_from(begun.elapsed().as_nanos()).unwrap_or(0);
+        out
+    }
+
+    fn sync_pages(&mut self, va: u64, len: u64) -> Result<(), CpuError> {
         let mem = Arc::clone(&self.mem);
         let guest = lock_rd(&mem);
         // The mirror belongs to the machine, not to this vCPU: a second engine
@@ -273,7 +295,7 @@ impl VmCpu {
         let shared = self.vm.shared_arc();
         let mut mirror = shared.mirror();
         mirror
-            .sync(&mut self.vm, &guest, va, len)
+            .refresh(&mut self.vm, &guest, va, len)
             .map_err(|e| Self::error("stage 1", e))
     }
 
@@ -281,29 +303,31 @@ impl VmCpu {
         self.sync(va, u64::try_from(len).unwrap_or(u64::MAX))
     }
 
-    /// Readable bytes at `guest`'s page, for one translation.
-    fn fetch_code(&self, guest: u64) -> Result<Option<(u64, Vec<u8>)>, CpuError> {
-        let base = guest & !0xfff;
-        let mut code = Vec::with_capacity(0x2000);
-        let mem = lock_rd(&self.mem);
-        let mut page = [0_u8; 0x1000];
-        let mut at = base;
-        while code.len() < CODE_WINDOW {
-            if mem.read(at, &mut page).is_err() {
-                break;
-            }
-            code.extend_from_slice(&page);
-            at += 0x1000;
+    /// Map the page a data abort names, if the guest may make the access.
+    fn fault_in(&mut self, syndrome: u64, far: u64) -> Result<bool, CpuError> {
+        // `EC` 0x24/0x25 is a data abort; of the status codes only translation
+        // (0b0001xx) and permission (0b0011xx) faults are stage 1's to answer.
+        if !matches!(syndrome >> 26, 0x24 | 0x25) || !matches!(syndrome & 0x3c, 0x04 | 0x0c) {
+            return Ok(false);
         }
-        if code.len() < 16 {
-            // Nothing to translate: the fetch failed. iced reports a failed
-            // fetch as an `InvalidMemoryAccess`, never as an engine error, and
-            // the runtime leans on that — a worker thread that returns into the
-            // fake-API window (or to 0) exits through that path, so an `Err`
-            // here fails a run the interpreter finishes.
-            return Ok(None);
-        }
-        Ok(Some((base, code)))
+        let mem = Arc::clone(&self.mem);
+        let guest = lock_rd(&mem);
+        let shared = self.vm.shared_arc();
+        let mut mirror = shared.mirror();
+        mirror
+            .fault_in(&mut self.vm, &guest, far, access_type(syndrome) == 1)
+            .map_err(|e| Self::error("stage 1", e))
+    }
+
+    /// Whether there is code to translate at `guest`.
+    ///
+    /// When there is not, the fetch failed. iced reports a failed fetch as an
+    /// `InvalidMemoryAccess`, never as an engine error, and the runtime leans
+    /// on that — a worker thread that returns into the fake-API window (or to
+    /// 0) exits through that path, so an `Err` here fails a run the
+    /// interpreter finishes.
+    fn readable(&self, guest: u64) -> bool {
+        lock_rd(&self.mem).read(guest, &mut [0_u8; 1]).is_ok()
     }
 
     /// A `ret` through a forged shadow pair that is worth recovering from: an
@@ -318,10 +342,7 @@ impl VmCpu {
         if !Vm::is_wild_return(syndrome, far, self.vm.gpr(30).unwrap_or(0)) {
             return false;
         }
-        matches!(
-            self.vm.gpr(17).ok().and_then(|g| self.fetch_code(g).ok()),
-            Some(Some(_))
-        )
+        self.vm.gpr(17).is_ok_and(|guest| self.readable(guest))
     }
 
     /// A code fetch that found nothing to run, reported the way iced reports
@@ -344,9 +365,26 @@ impl VmCpu {
 
     /// Translate the unit at `guest`, with the cache offsets the earlier
     /// translations already occupy.
-    fn translate_unit(&self, guest: u64, base: u64, code: &[u8]) -> Result<Unit, CpuError> {
+    fn translate_unit(&self, guest: u64) -> Result<Unit, CpuError> {
         let known = &self.translated;
-        translate(code, base, guest, self.words, self.vm.table(), &|ip| {
+        let mem = lock_rd(&self.mem);
+        let base = guest & !0xfff;
+        let fetch = |ip: u64, out: &mut [u8; 15]| {
+            if ip.wrapping_sub(base) >= CODE_WINDOW {
+                return 0;
+            }
+            if mem.read(ip, out).is_ok() {
+                return out.len();
+            }
+            // The last bytes of a mapping: what is left of this page.
+            let left = usize::try_from(0x1000 - (ip & 0xfff)).unwrap_or(0);
+            let part = left.min(15);
+            match out.get_mut(..part).map(|to| mem.read(ip, to)) {
+                Some(Ok(())) => part,
+                _ => 0,
+            }
+        };
+        translate_from(&fetch, guest, self.words, self.vm.table(), &|ip| {
             known.get(&ip).map(|&(word, _)| word)
         })
         .map_err(|e| CpuError::Message(format!("vm: translate: {e}")))
@@ -433,13 +471,14 @@ impl VmCpu {
         if let Some(&(at, _)) = self.translated.get(&guest) {
             return Ok(Some(self.vm.code_address(at)));
         }
-        let Some((base, code)) = self.fetch_code(guest)? else {
+        let begun = std::time::Instant::now();
+        if !self.readable(guest) {
             return Ok(None);
-        };
+        }
         if trace() {
             eprintln!("[vm] translate from {guest:#x}");
         }
-        let mut unit = self.translate_unit(guest, base, &code)?;
+        let mut unit = self.translate_unit(guest)?;
         if !self.fits(&unit) {
             // Either unit has to be redone every time the cache drops code: it
             // refers to neighbours, and those are exactly what is going.
@@ -452,11 +491,11 @@ impl VmCpu {
             // WIE_VM_SEGMENTS=2`. A flush at least keeps two units alive.
             if unit.code.len() * 2 <= self.segment_words {
                 self.recycle()?;
-                unit = self.translate_unit(guest, base, &code)?;
+                unit = self.translate_unit(guest)?;
             }
             if !self.fits(&unit) {
                 self.evict()?;
-                unit = self.translate_unit(guest, base, &code)?;
+                unit = self.translate_unit(guest)?;
                 if unit.code.len() > self.limit {
                     return Err(CpuError::Message(format!(
                         "vm: a unit of {} words does not fit a {} word cache",
@@ -496,6 +535,7 @@ impl VmCpu {
             .get(&guest)
             .map(|&(word, _)| word)
             .ok_or_else(|| CpuError::Message(format!("vm: no translation for {guest:#x}")))?;
+        self.translate_ns += u64::try_from(begun.elapsed().as_nanos()).unwrap_or(0);
         Ok(Some(self.vm.code_address(word)))
     }
 
@@ -549,6 +589,7 @@ impl VmCpu {
         if stats() {
             self.note_unsupported(guest);
         }
+        self.steps += 1;
         let before = self.snapshot_thread_context();
         if regs_dump() {
             // The same `R` line the entry dump writes, for a unit the guest did
@@ -790,6 +831,7 @@ impl CpuEngine for VmCpu {
         _hook_end: u64,
     ) -> Result<RunUntilHook, CpuError> {
         self.rip = begin;
+        self.entries += 1;
         self.vm
             .reset_shadow_stack()
             .map_err(|e| Self::error("shadow stack", e))?;
@@ -979,6 +1021,12 @@ impl CpuEngine for VmCpu {
                     self.rip = guest;
                 }
                 Exit::Fault { syndrome, far, .. } => {
+                    if self.fault_in(syndrome, far)? {
+                        self.faults += 1;
+                        self.vm.retry_fault().map_err(|e| Self::error("retry", e))?;
+                        resume_in_place = true;
+                        continue;
+                    }
                     return Ok(RunUntilHook {
                         code: CodeHookOutcome::default(),
                         invalid_memory: InvalidMemoryAccess {
@@ -1146,6 +1194,21 @@ impl Drop for VmCpu {
         if !stats() {
             return;
         }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let cost = &self.vm.cost;
+        eprintln!(
+            "[vm] open {:.2} ms; {} entries; {} runs {:.2} ms; {} units {:.2} ms; {} syncs {:.2} ms; {} steps; {} faults",
+            ms(cost.open_ns),
+            self.entries,
+            cost.runs,
+            ms(cost.run_ns),
+            self.units,
+            ms(self.translate_ns),
+            self.syncs,
+            ms(self.sync_ns),
+            self.steps,
+            self.faults
+        );
         if self.evictions > 0 {
             eprintln!(
                 "[vm] {} cache evictions, {} words in the cache at the end",

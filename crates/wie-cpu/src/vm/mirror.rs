@@ -8,35 +8,52 @@
 //! same bytes the translated code does. Without that, an unsupported
 //! instruction has no way to execute.
 //!
-//! # What a sync does
+//! # Pages are mapped when the guest touches them
 //!
-//! For `[va, va + len)` it reads every guest page's host address and rights
-//! from `GuestMemory`, attaches host runs it has not mapped into the VM yet
-//! (one `hv_vm_map` per contiguous run, which is one per arena), writes the
-//! page descriptors whose target or `AP[2]` changed, and flushes the TLB once
-//! if anything moved. A page `GuestMemory` does not map is left unmapped, so a
-//! guest access to it faults and becomes an `InvalidMemoryAccess`.
+//! A committed page gets no descriptor until translated code faults on it:
+//! [`Mirror::fault_in`] maps the pages around the fault and the access runs
+//! again. Mapping at commit time instead cost the whole of a small guest's
+//! start-up — the guest heap alone commits 1 GiB, 262 144 descriptors, most of
+//! it never touched. So a change to guest memory only has to
+//! [`Mirror::refresh`] what is already mapped.
+//!
+//! Host memory gets guest-physical addresses in [`ATTACH_WINDOW`] pieces of its
+//! arena, one `hv_vm_map` per piece. A page `GuestMemory` does not map is left
+//! unmapped, so a guest access to it faults and becomes an
+//! `InvalidMemoryAccess`.
 
-use ahash::HashMap;
+use std::collections::BTreeMap;
 
 use super::hv::Vm;
 use crate::mem::GuestMemory;
 
 const PAGE: u64 = 0x1000;
+/// How much one fault maps, aligned: a sequential walk over fresh memory then
+/// exits once per 256 KiB, not once per page.
+const FAULT_AROUND: u64 = 64 * PAGE;
+/// How much of an arena one `hv_vm_map` covers. Whole windows never overlap, and
+/// a large reservation does not spend the physical window all at once.
+const ATTACH_WINDOW: usize = 16 << 20;
 /// The granule `hv_vm_map` works in; see [`Vm::attach_host`].
 const IPA_GRANULE: u64 = super::hv::IPA_GRANULE;
 
-/// One guest page as stage 1 holds it.
+/// One mapped guest page as stage 1 holds it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Entry {
-    /// Guest-physical address of the page, `None` when it is not mapped.
-    pa: Option<u64>,
+    /// Guest-physical address of the page.
+    pa: u64,
     /// `AP[2]`: writable from the guest, or read-only.
     read_only: bool,
 }
 
-/// A host range that has been given guest-physical addresses.
+/// A piece of an arena that has been given guest-physical addresses.
 struct Attached {
+    /// A guest address inside the arena, to ask whether it still exists.
+    va: u64,
+    /// [`crate::mem`]'s serial of the arena: its host address is no identity,
+    /// because the next `mmap` after a release can return it again, and a hit
+    /// on the address alone hands the guest the dead arena's pages.
+    arena: u64,
     host: usize,
     ipa: u64,
     len: u64,
@@ -45,7 +62,12 @@ struct Attached {
 #[derive(Default)]
 pub struct Mirror {
     attached: Vec<Attached>,
-    pages: HashMap<u64, Entry>,
+    /// `(ipa, len)` given back by dead arenas, so a guest that allocates and
+    /// releases in a loop does not use the physical window up.
+    free: Vec<(u64, u64)>,
+    /// Mapped pages only, ordered so a sync can find the ones in its range
+    /// that stopped being committed.
+    pages: BTreeMap<u64, Entry>,
 }
 
 impl Mirror {
@@ -57,127 +79,192 @@ impl Mirror {
     /// Pages currently mapped, for diagnostics.
     #[must_use]
     pub fn mapped_pages(&self) -> usize {
-        self.pages
-            .values()
-            .filter(|entry| entry.pa.is_some())
-            .count()
+        self.pages.len()
     }
 
-    /// Bring stage 1 for `[va, va + len)` in line with `mem`.
+    /// Map every committed page of `[va, va + len)` and unmap the rest.
     ///
     /// # Errors
     /// A host range could not be given guest-physical addresses, or the VM's
     /// physical window is full.
-    pub fn sync(
+    pub fn map(&mut self, vm: &mut Vm, mem: &GuestMemory, va: u64, len: u64) -> Result<(), String> {
+        let (first, end) = pages_of(va, len);
+        // Only committed pages are walked: a reservation costs nothing here.
+        let wanted: Vec<u64> = mem
+            .committed_ranges(first, end)
+            .into_iter()
+            .flat_map(|(from, to)| (from..to).step_by(PAGE as usize))
+            .collect();
+        // `wanted` is in address order.
+        let gone: Vec<u64> = self
+            .mapped_in(first, end)
+            .filter(|at| wanted.binary_search(at).is_err())
+            .collect();
+        self.apply(vm, mem, gone.into_iter().chain(wanted))?;
+        self.detach_dead(vm, mem)
+    }
+
+    /// Bring the pages of `[va, va + len)` that are already mapped in line with
+    /// `mem`, after a protect, a decommit or a release.
+    ///
+    /// # Errors
+    /// As [`Self::map`].
+    pub fn refresh(
         &mut self,
         vm: &mut Vm,
         mem: &GuestMemory,
         va: u64,
         len: u64,
     ) -> Result<(), String> {
-        if len == 0 {
-            return Ok(());
-        }
-        let first = va & !(PAGE - 1);
-        let end = (va.saturating_add(len) + PAGE - 1) & !(PAGE - 1);
-        let mut changed = false;
-        // Host address and rights of every page in the range, so host-contiguous
-        // neighbours can be attached as one run.
-        // `(first host page, next host page, bytes so far)` of the run being
-        // collected.
-        let mut run: Option<(usize, usize, u64)> = None;
-        let mut pages: Vec<(u64, usize, bool)> = Vec::new();
-        let mut at = first;
-        while at < end {
-            match mem.page_host(at) {
-                Some((host, writable)) => {
-                    let page = host;
-                    pages.push((at, page, writable));
-                    run = match run {
-                        Some((start, next, len)) if next == page => {
-                            Some((start, next + PAGE as usize, len + PAGE))
-                        }
-                        Some(done) => {
-                            self.attach(vm, done.0, done.2)?;
-                            Some((page, page + PAGE as usize, PAGE))
-                        }
-                        None => Some((page, page + PAGE as usize, PAGE)),
-                    };
-                }
-                None => {
-                    // No host storage: leave it unmapped so a guest access
-                    // faults and becomes an `InvalidMemoryAccess`.
-                    if let Some(done) = run.take() {
-                        self.attach(vm, done.0, done.2)?;
-                    }
-                    pages.push((at, 0, false));
-                }
-            }
-            at += PAGE;
-        }
-        if let Some(done) = run.take() {
-            self.attach(vm, done.0, done.2)?;
-        }
+        let (first, end) = pages_of(va, len);
+        let mapped: Vec<u64> = self.mapped_in(first, end).collect();
+        self.apply(vm, mem, mapped.into_iter())?;
+        self.detach_dead(vm, mem)
+    }
 
-        for (at, host, writable) in pages {
-            let entry = if host == 0 {
-                Entry {
-                    pa: None,
-                    read_only: false,
-                }
-            } else {
-                let ipa = self
-                    .ipa_of(host)
-                    .ok_or_else(|| format!("mirror: {host:#x} is not attached"))?;
-                Entry {
-                    pa: Some(ipa),
+    /// Handle a data abort at `va`. `true` when the access is one the guest may
+    /// make, and stage 1 now allows it: run the instruction again.
+    ///
+    /// The decision is made from `mem`, not from what is mapped here: a peer
+    /// vCPU may have mapped the page between this one's fault and now.
+    ///
+    /// # Errors
+    /// As [`Self::map`].
+    pub fn fault_in(
+        &mut self,
+        vm: &mut Vm,
+        mem: &GuestMemory,
+        va: u64,
+        write: bool,
+    ) -> Result<bool, String> {
+        let page = va & !(PAGE - 1);
+        match mem.page_host(page) {
+            Some((_, writable)) if writable || !write => {}
+            _ => return Ok(false),
+        }
+        let from = va & !(FAULT_AROUND - 1);
+        let around = (from..from.saturating_add(FAULT_AROUND))
+            .step_by(PAGE as usize)
+            .filter(|&at| at == page || !self.pages.contains_key(&at));
+        let around: Vec<u64> = around.collect();
+        self.apply(vm, mem, around.into_iter())?;
+        Ok(true)
+    }
+
+    /// Unmap what belongs to arenas that no longer exist, which also lets the
+    /// host have their memory back.
+    fn detach_dead(&mut self, vm: &mut Vm, mem: &GuestMemory) -> Result<(), String> {
+        let mut at = 0;
+        while let Some(run) = self.attached.get(at) {
+            if mem
+                .host_extent(run.va)
+                .is_some_and(|e| e.serial == run.arena)
+            {
+                at += 1;
+                continue;
+            }
+            let run = self.attached.swap_remove(at);
+            vm.detach_host(run.ipa, run.len)?;
+            self.free.push((run.ipa, run.len));
+        }
+        Ok(())
+    }
+
+    fn mapped_in(&self, first: u64, end: u64) -> impl Iterator<Item = u64> + '_ {
+        self.pages.range(first..end.max(first)).map(|(&at, _)| at)
+    }
+
+    /// Write the descriptor of each page of `at` as `mem` has it now, and flush
+    /// the TLB if a descriptor that was already valid changed. A fresh one needs
+    /// no flush: the TLB does not hold invalid entries.
+    fn apply(
+        &mut self,
+        vm: &mut Vm,
+        mem: &GuestMemory,
+        at: impl Iterator<Item = u64>,
+    ) -> Result<(), String> {
+        let mut stale = false;
+        for at in at {
+            let entry = match mem.page_host(at) {
+                Some((host, writable)) => Some(Entry {
+                    pa: match self.ipa_of(mem, at, host) {
+                        Some(ipa) => ipa,
+                        None => self.attach(vm, mem, at, host)?,
+                    },
                     read_only: !writable,
-                }
+                }),
+                None => None,
             };
-            if self.pages.get(&at) != Some(&entry) {
-                self.pages.insert(at, entry);
-                vm.set_page_pa(at, entry.pa, entry.read_only);
-                changed = true;
+            let old = match entry {
+                Some(entry) => self.pages.insert(at, entry),
+                None => self.pages.remove(&at),
+            };
+            if old != entry {
+                vm.set_page_pa(at, entry.map(|e| e.pa), entry.is_some_and(|e| e.read_only));
+                stale |= old.is_some();
             }
         }
-        if changed {
+        if stale {
             vm.invalidate_stage1()?;
         }
         Ok(())
     }
 
-    /// Give a host run guest-physical addresses, once.
+    /// Give the arena window holding `host` (the page of guest `va`)
+    /// guest-physical addresses, and return the page's.
     ///
-    /// `hv_vm_map` works in intermediate-physical granules, so the run has to
-    /// *start* on a granule boundary as well as end on one — the first page of
-    /// a section is usually not the first page of its arena. Aligning down is
-    /// always inside the mapping, because the arena began there.
-    fn attach(&mut self, vm: &mut Vm, host: usize, len: u64) -> Result<(), String> {
-        if self
-            .attached
-            .iter()
-            .any(|run| (run.host..run.host + run.len as usize).contains(&host))
-        {
-            return Ok(());
-        }
-        let granule = IPA_GRANULE as usize;
-        let start = host & !(granule - 1);
-        let len =
-            (u64::try_from(host - start).unwrap_or(0) + len + IPA_GRANULE - 1) & !(IPA_GRANULE - 1);
-        let ipa = vm.attach_host(start as *mut u8, len)?;
+    /// `hv_vm_map` works in intermediate-physical granules; an arena starts on
+    /// one, and [`Vm::attach_host`] rounds the length up.
+    fn attach(
+        &mut self,
+        vm: &mut Vm,
+        mem: &GuestMemory,
+        va: u64,
+        host: usize,
+    ) -> Result<u64, String> {
+        let arena = mem
+            .host_extent(va)
+            .ok_or_else(|| format!("mirror: {va:#x} has no arena"))?;
+        let from = (host - arena.base) / ATTACH_WINDOW * ATTACH_WINDOW;
+        let len = ATTACH_WINDOW.min(arena.size - from) as u64;
+        let len = (len + IPA_GRANULE - 1) & !(IPA_GRANULE - 1);
+        let start = arena.base + from;
+        let ipa = match self.free.iter().position(|&(_, free)| free == len) {
+            Some(at) => {
+                let (ipa, _) = self.free.swap_remove(at);
+                vm.attach_host_at(start as *mut u8, ipa, len)?;
+                ipa
+            }
+            None => vm.attach_host(start as *mut u8, len)?,
+        };
         self.attached.push(Attached {
+            va,
+            arena: arena.serial,
             host: start,
             ipa,
             len,
         });
-        Ok(())
+        Ok(ipa + (host - start) as u64)
     }
 
-    /// Guest-physical address of a host page already [`Self::attach`]ed.
-    fn ipa_of(&self, host: usize) -> Option<u64> {
+    /// Guest-physical address of the host page behind `va`, if its arena has
+    /// been [`Self::attach`]ed there.
+    fn ipa_of(&self, mem: &GuestMemory, va: u64, host: usize) -> Option<u64> {
+        let arena = mem.host_extent(va)?.serial;
         self.attached
             .iter()
-            .find(|run| (run.host..run.host + run.len as usize).contains(&host))
+            .find(|run| {
+                run.arena == arena && (run.host..run.host + run.len as usize).contains(&host)
+            })
             .map(|run| run.ipa + (host - run.host) as u64)
     }
+}
+
+/// `[va, va + len)` widened to whole pages.
+fn pages_of(va: u64, len: u64) -> (u64, u64) {
+    if len == 0 {
+        return (va, va);
+    }
+    let end = va.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+    (va & !(PAGE - 1), end)
 }
