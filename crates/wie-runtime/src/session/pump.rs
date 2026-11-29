@@ -778,7 +778,15 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         .map(|()| u64::from_le_bytes(slot))
                 })
                 .unwrap_or(0);
-            tracing::warn!(target: "wie_exit", code = exit_code, caller_rip = format_args!("{caller_rip:#x}"), "ExitProcess");
+            // A clean exit is not a warning. Every guest that closes normally
+            // calls ExitProcess(0), and a WARN there is the last line the user
+            // reads after closing the window — reserved for the exit codes
+            // that mean something went wrong in the guest.
+            if exit_code == 0 {
+                tracing::debug!(target: "wie_exit", caller_rip = format_args!("{caller_rip:#x}"), "ExitProcess");
+            } else {
+                tracing::warn!(target: "wie_exit", code = exit_code, caller_rip = format_args!("{caller_rip:#x}"), "ExitProcess");
+            }
             self.events.push(EntryTraceEvent {
                 index: api_index,
                 library: resolved.library.clone().into(),
