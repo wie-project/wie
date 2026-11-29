@@ -13,6 +13,7 @@ use crate::memory::{
 use crate::mt_runtime::{ProcessConfig, ProcessResources};
 use ahash::{HashMap, HashMapExt};
 use anyhow::{Context, Result};
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -317,6 +318,29 @@ impl SessionInit {
     }
 }
 
+/// Read the PE image with an exact-capacity buffer.
+///
+/// `std::fs::read` starts at a 32-byte probe and grows the buffer
+/// geometrically — for the measured shapes that is ~12 reallocations plus
+/// copies for a 140 KB micro and ~16 for a 1.3 MB tool image, then a tail
+/// shrink — which was most of the 0.2-0.9 ms `pe-file-read` init phase on
+/// top of the unavoidable open/stat/fill/close. Stat-then-fill does one
+/// allocation and one fill read; a file whose metadata lies (shorter or
+/// longer than the actual bytes) still reads correctly, `read_to_end` just
+/// falls back to growth or leaves spare capacity.
+fn read_pe_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("failed to read PE file: {}", path.display()))?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("failed to stat PE file: {}", path.display()))?
+        .len();
+    let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.read_to_end(&mut buf)
+        .with_context(|| format!("failed to read PE file: {}", path.display()))?;
+    Ok(buf)
+}
+
 impl super::RuntimeSession {
     fn from_init(init: SessionInit) -> Result<Self> {
         let profile_enabled = crate::knobs::runtime_profile();
@@ -466,14 +490,17 @@ impl super::RuntimeSession {
                     format!("failed to plant soft API {}!{}", entry.library, entry.name)
                 })?;
         }
+        // Split out of `pe-file-read`: the phase used to lump the 156-row
+        // soft-API preplant (lowercase key building + entry strings, several
+        // allocations per row) with the file read, which read as "reading a
+        // 140 KB exe costs 0.4 ms" when most of it was GetProcAddress table
+        // setup and the read itself was tens of microseconds.
+        t_phase = phase("soft-api-preplant", t_phase);
         // Read the PE file once; parse once and reuse the parsed representation.
         // The bytes are shared (Arc) so the WinAPI state's main-module file
         // reader and the session's own .pdata/dialog parsing never copy the
         // whole image.
-        let pe_bytes = Arc::new(
-            std::fs::read(path)
-                .with_context(|| format!("failed to read PE file: {}", path.display()))?,
-        );
+        let pe_bytes = Arc::new(read_pe_bytes(path)?);
         // Split out of the old `pe-read-parse`: a ~5 KB exe cost 0.3 ms here, and
         // reading it off disk and parsing it are different failures (cold page
         // cache vs a pathological import table), so they get different numbers.
