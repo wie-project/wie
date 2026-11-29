@@ -2,10 +2,29 @@
 
 VM backend only (`WIE_CPU` unset), release build, Apple M3, 2026-11-29.
 Every number below was measured on this tree; the reproduction commands are at
-the bottom. JIT/iced comparison runs are deliberately out of scope. The two real
-guests this round — Notepad and DOOM Retro — have their own page in
-[where-time-goes.md](where-time-goes.md); this one is the breadth sweep and the
-ranked cross-workload list.
+the bottom. JIT/iced comparison runs are deliberately out of scope.
+
+Notepad and DOOM Retro — the two real guests this sweep does not cover — have
+their own page in [where-time-goes.md](where-time-goes.md), which also carries
+the deeper story on three items shared with this list: the uninterruptible
+exit-less loop (§8), per-thread translation sharing (§7), and call/ret — its
+`ret`-sentinel fault storm is the *mismatch* path behind this list's
+steady-state `chain_hops` number (§8).
+
+## Landed since the sweep
+
+Three fixes came out of the Notepad profile and are in the tree; the list below
+still holds everything else.
+
+| Fix | Effect |
+| --- | --- |
+| Presenter wake gate counted re-takes as drains (`present/mod.rs`) | typed-character publish→wake 200–270 ms on 2 of 5 characters → median 0.13 ms, none over 50 ms |
+| Host facts filled under the WinAPI lock (`host_facts.rs` + `HostParkReason::Sleep`) | `presenter_max_ms` 88–136 → 0.08–0.49; GUI init pays the prefetch (cold ~199 ms, warm ~26–29 ms) |
+| Bridge removal for a *forwarded* control: rejected | the round trip is the guest's own subclass proc (`CallWindowProcW` 336× per 20 typed chars); skipping it saves ~24 µs a message and drops guest code |
+
+The first two move cost rather than delete it, which is why §2 (`init_ms`) now
+matters more than it did: the init budget grew by the font/language/name
+prefetch, and every small guest waits for it.
 
 ## Where the time goes
 
@@ -62,15 +81,19 @@ Per-run mean of `init_phases` over the sweep (67 runs):
 | phase | ms | fix direction |
 | --- | ---: | --- |
 | `backend-open` | 0.62 | hv VM create + vCPU bring-up + sysreg (`Vm::bring_up`, `hv.rs`) — nothing to pool across processes, but the upper-memory (`SHADOW_BASE`/`CODE_BASE`) assertions and per-slot setup can go lazy |
-| `heap-map` | 0.50 | `mem_map` of the **512 MiB** process heap (`memory.rs:131`) — the cost is per-page region bookkeeping in `GuestMemory::map` for a uniform RW arena. Add a region-granular fast path: the VM mirror maps stage-1 pages lazily anyway (`mirror.rs` "Pages are mapped when the guest touches them"), so committing 512 MiB should not walk 4 KiB descriptors |
-| `shadow-map` | 0.49 | same region, same fix |
+| `heap-map` | 0.50 | `mem_map` of the **512 MiB** process heap (`memory.rs:131`) — measured scaling: `heap-map` is 0.01 ms at `WIE_PROCESS_HEAP_MB=8`, 0.44 ms at 512 MB, and 0.01 ms under `WIE_MPROTECT=0` (which early-returns the phase). The cost is `sync_host_protect`'s own fast-path check `span_all_frames_default_rw` (`mem/arena.rs:345`): it walks **every 16 KiB host frame** of the span (32768 iterations × arena lookup + `host_prot` hash lookup) to prove nothing was ever tightened. The answer is available in O(1): a fresh arena's `host_prot` cache is empty ⇒ no frame was ever tightened ⇒ skip the walk |
+| `shadow-map` | 0.49 | same 512 MiB region, same check, same fix |
 | `pe-file-read` | 0.40 | whole-file `std::fs::read` + PE validation; mmap the file or read headers lazily |
 | `vfs-wad-stage` | 0.20 | staging copy per run |
 | `seed-skeleton` | 0.17 | guest seed skeleton writes |
 | `stub-planting+accelerators` | 0.16 | in-guest stub planting |
+| `host-facts` | **0.00 console, 25.5-29.2 GUI** | the font scan, the UI-language probe and the host names, prefetched here by `e27fbff` instead of under the WinAPI lock. Gated on the guest importing a GUI library, so a console guest pays nothing; a GUI guest pays the same work it used to pay mid-handler, before anything can block behind it |
 
 Target: heap/shadow maps + PE read alone are ~1.4 ms of the ~2.5 ms; getting
-to ≤1 ms init doubles the perceived speed of every small guest.
+to ≤1 ms init doubles the perceived speed of every small guest. `host-facts` is
+a different kind of line — it is a GUI-only, once-per-process cost that used to
+be a stall, and it is not in the 2.5 ms mean above (that mean is console
+guests).
 
 ### 3. VM fallback exits cost ~1.3 µs each; `lock inc [mem]` is the only fallback left
 
@@ -147,6 +170,11 @@ and `winapi_lock_wait: guest_ms=6.87` is contention on the shared WinAPI lock.
   fix when that shows.
 
 ### 8. Known VM constants worth attacking (from `next.md`, now with numbers)
+
+On the last two bullets, [where-time-goes.md](where-time-goes.md) has the
+mechanism-level evidence from DOOM Retro: the `ret` sentinel miss is a
+hypervisor round trip per occurrence (40% of that guest's exits), and the
+uninterruptible loop is why a 12-second profile needed `kill -9`.
 
 * **call/ret = ~25 ns/hop** (`chain_hops`: 400k hops in ~10 ms ≈ 1.5×
   Rosetta) — the verified shadow stack. A fast path for the common
