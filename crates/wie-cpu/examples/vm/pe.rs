@@ -325,7 +325,9 @@ pub(crate) fn run(mut vm: Vm, path: &str) -> Result<(), String> {
 
     let (writable, read_only) = adjacent_pair(&mut cpu, &mut vm, &mut mirror, &mem, &pe)?;
     take_fault(&mut vm, &mut cpu, writable, read_only)?;
+    retry_after_flush(&mut vm, &mut cpu, &mut mirror, &mem)?;
     time_fault(&mut vm, &mut cpu, writable, read_only)?;
+    churn(&mut vm, &mut cpu, &mut mirror, &mem)?;
     println!(
         "  {} guest pages in stage 1, shared with the interpreter",
         mirror.mapped_pages()
@@ -352,7 +354,99 @@ fn sync(
     let guest = mem
         .read()
         .map_err(|_| "guest memory lock poisoned".to_string())?;
-    mirror.sync(vm, &guest, va, len)
+    mirror.map(vm, &guest, va, len)
+}
+
+/// A fault whose handling flushes the TLB, then runs the store again. The
+/// address is in `x16`, as the translator forms it, and the flush stub uses
+/// `x16` too: it has to put it back.
+fn retry_after_flush(
+    vm: &mut Vm,
+    cpu: &mut IcedCpu,
+    mirror: &mut Mirror,
+    mem: &Arc<std::sync::RwLock<GuestMemory>>,
+) -> Result<(), String> {
+    const AT: u64 = 0x3_0000_0000;
+    // `add x16, x0, #0; str x1, [x16]; <exit #0>`
+    vm.write_code(
+        vm.code_offset(LOOP_WORD),
+        &[0x9100_0010, 0xf900_0201, wie_cpu::a64::trap(0)],
+    );
+    // Stage 1 holds the page read-only while the guest has made it writable
+    // again: what a peer's `VirtualProtect` leaves behind for a moment.
+    map(cpu, AT, PAGE, RwxPerms::READ)?;
+    sync(vm, mirror, mem, AT, PAGE)?;
+    map(cpu, AT, PAGE, RwxPerms::READ_WRITE)?;
+    let regs = Registers {
+        gpr: [AT, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ..Registers::default()
+    };
+    vm.enter(vm.code_address(LOOP_WORD), &regs)?;
+    let Exit::Fault { far, .. } = vm.resume()? else {
+        return Err("the store to a page mapped read-only did not fault".into());
+    };
+    let allowed = {
+        let guest = mem
+            .read()
+            .map_err(|_| "guest memory lock poisoned".to_string())?;
+        mirror.fault_in(vm, &guest, far, true)?
+    };
+    if !allowed {
+        return Err(format!("fault_in refused the store to {far:#x}"));
+    }
+    vm.retry_fault()?;
+    let exit = vm.resume()?;
+    let mut stored = [0_u8; 8];
+    cpu.mem_read(AT, &mut stored).map_err(|e| e.to_string())?;
+    if !matches!(exit, Exit::Call(0, _)) || stored != 0x77_u64.to_le_bytes() {
+        return Err(format!(
+            "the retried store did not land at {AT:#x}: read {stored:02x?}"
+        ));
+    }
+    // The gates after this one run the loop `take_fault` left there.
+    vm.write_code(vm.code_offset(LOOP_WORD), &loop_words());
+    println!("  a store retried after a TLB flush landed where it was aimed");
+    Ok(())
+}
+
+/// Allocate, store through stage 1, release, many times over. `mmap` hands the
+/// released arena's host address straight back, and a mirror that knew arenas by
+/// address would send the next store into the dead one.
+fn churn(
+    vm: &mut Vm,
+    cpu: &mut IcedCpu,
+    mirror: &mut Mirror,
+    mem: &Arc<std::sync::RwLock<GuestMemory>>,
+) -> Result<(), String> {
+    const AT: u64 = 0x2_0000_0000;
+    const LEN: u64 = 0x10_0000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const ROUNDS: u64 = 64;
+    vm.write_code(vm.code_offset(LOOP_WORD), &loop_words());
+    for round in 1..=ROUNDS {
+        map(cpu, AT, LEN, RwxPerms::READ_WRITE)?;
+        sync(vm, mirror, mem, AT, PAGE)?;
+        let regs = Registers {
+            gpr: [AT, round, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ..Registers::default()
+        };
+        vm.enter(vm.code_address(LOOP_WORD), &regs)?;
+        if !matches!(vm.resume()?, Exit::Call(0, _)) {
+            return Err(format!("round {round}: the store did not complete"));
+        }
+        let mut stored = [0_u8; 8];
+        cpu.mem_read(AT, &mut stored).map_err(|e| e.to_string())?;
+        if stored != round.to_le_bytes() {
+            return Err(format!(
+                "round {round}: the store went to a released arena, read {stored:02x?}"
+            ));
+        }
+        cpu.virtual_free(AT, 0, MEM_RELEASE)
+            .map_err(|e| e.to_string())?;
+        sync(vm, mirror, mem, AT, LEN)?;
+    }
+    println!("  {ROUNDS} rounds of allocate, store, release: every store landed");
+    Ok(())
 }
 
 /// The adjacent page pair gate 2 needs: inside the image when a writable
