@@ -119,10 +119,20 @@ each:
 4. **Read focus from the mirror** in the key handler
    (`gui/app/input_events.rs:116`), as `window_at_in` does, so a key can never be
    blocked by guest work.
-5. **Reuse the per-frame and per-callback allocations**: two pre-sized spares in
-   the surface hand-back instead of `vec![0; needed]` (`present/mod.rs:930`),
-   one `TextureView`/`CommandEncoder` (`present_wgpu.rs:459`), intern before
-   cloning (`pump.rs:229`).
+5. **Reuse the per-frame and per-callback allocations**: the two pre-sized
+   spares in the surface hand-back landed (`f8a34db`); still open is intern
+   before cloning (`pump.rs:229`). The per-frame `TextureView`/`CommandEncoder`
+   pair (`present_wgpu.rs`, the acquire branch of `present_inner`) is NOT
+   reusable — both allocations are mandated by wgpu 30's API, not ours:
+   `CommandEncoder::finish(self)` consumes the encoder (wgpu-30
+   `api/command_encoder.rs:60`; there is no reset), and every
+   `get_current_texture` hands back a FRESH `wgpu::Texture` resource
+   (wgpu-core-30 `present.rs` constructs `resource::Texture::new` per acquire,
+   plus an internal clear view of its own), so a view is bound to a texture
+   that exists for one frame — a spare view keyed by texture identity would
+   never hit. Both objects are small (the Metal view is an `Arc` clone of the
+   drawable texture, not a GPU object); the measurable per-frame cost was the
+   spare-buffer alloc+memset, which is gone.
 
 ## DOOM Retro (`real_exes/doomretro/`)
 
