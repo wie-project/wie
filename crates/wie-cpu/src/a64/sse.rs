@@ -3,7 +3,7 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use super::asm::{self, Float, Size};
-use super::int::{address, gpr};
+use super::int::{access_size, address, gpr};
 use super::translate::{ADDR, AUX, Emitter, TranslateError, unsupported};
 
 /// Scratch vector register.
@@ -11,6 +11,25 @@ const TEMP: u32 = 16;
 /// Scratch vector register for a shuffle's byte indices, kept apart from
 /// `TEMP` because the table being permuted may have been loaded into it.
 const INDEX: u32 = 17;
+
+/// The lane width of a packed-integer op, in log2 bytes: the suffix says it.
+fn lane_size(mnemonic: Mnemonic) -> u32 {
+    match mnemonic {
+        Mnemonic::Paddb
+        | Mnemonic::Psubb
+        | Mnemonic::Pcmpeqb
+        | Mnemonic::Punpcklbw
+        | Mnemonic::Punpckhbw => 0,
+        Mnemonic::Paddw
+        | Mnemonic::Psubw
+        | Mnemonic::Pcmpeqw
+        | Mnemonic::Punpcklwd
+        | Mnemonic::Punpckhwd => 1,
+        Mnemonic::Paddd | Mnemonic::Psubd | Mnemonic::Pcmpeqd => 2,
+        Mnemonic::Paddq | Mnemonic::Psubq => 3,
+        _ => 2,
+    }
+}
 
 fn xmm(instr: &Instruction, reg: Register) -> Result<u32, TranslateError> {
     match reg.number() {
@@ -40,10 +59,23 @@ impl Emitter {
             // The guest's own base register, so the core can pair it with
             // neighbouring integer accesses.
             (Some(base), None) if a.disp >= 0 && a.disp % size == 0 && a.disp / size < 4096 => {
+                self.guard(Some(base), bytes, load);
                 self.op(access(base, (a.disp / size) as u32));
+            }
+            // Base plus a scaled index plus a displacement: same fold as the
+            // integer path, one word cheaper than summing the whole address.
+            (Some(base), Some((index, scale)))
+                if a.disp > 0
+                    && a.disp < 4096
+                    && (scale == 0 || scale == size.trailing_zeros())
+                    && !crate::a64::translate::guard_enabled() =>
+            {
+                self.op(asm::add_sub_imm(true, false, false, ADDR, base, a.disp as u32));
+                self.op(asm::vector_indexed(bytes, load, rt, ADDR, index, scale != 0));
             }
             _ => {
                 self.lea(&a, ADDR);
+                self.guard(None, bytes, load);
                 self.op(access(ADDR, 0));
             }
         }
@@ -53,7 +85,11 @@ impl Emitter {
     /// The source operand as a register, loading a memory operand into `TEMP`.
     fn vector_source(&mut self, instr: &Instruction) -> Result<u32, TranslateError> {
         if instr.op1_kind() == OpKind::Memory {
-            let bytes = if instr.memory_size().size() == 16 { 16 } else { 8 };
+            let bytes = if instr.memory_size().size() == 16 {
+                16
+            } else {
+                8
+            };
             self.vector_access(instr, bytes, true, TEMP)?;
             Ok(TEMP)
         } else {
@@ -145,6 +181,69 @@ impl Emitter {
         Ok(())
     }
 
+    /// `psll*`/`psrl*`/`psra*`, by an immediate or by the count in an `xmm`.
+    ///
+    /// x86 masks the count to the lane: shifting a 16-bit lane left by 16 or
+    /// more clears it, and shifting it *arithmetically* right by that much
+    /// leaves the sign in every bit. AArch64 has no shift-left by the full lane
+    /// width (the immediate stops one short), so that case clears the register;
+    /// the two right shifts do, so they are clamped and emitted.
+    fn lane_shift(&mut self, instr: &Instruction, mnemonic: Mnemonic) -> Result<(), TranslateError> {
+        let rd = xmm(instr, instr.op0_register())?;
+        let size = match mnemonic {
+            Mnemonic::Psllw | Mnemonic::Psrlw | Mnemonic::Psraw => 1,
+            Mnemonic::Pslld | Mnemonic::Psrld | Mnemonic::Psrad => 2,
+            _ => 3,
+        };
+        let left = matches!(mnemonic, Mnemonic::Psllw | Mnemonic::Pslld | Mnemonic::Psllq);
+        let arith = matches!(mnemonic, Mnemonic::Psraw | Mnemonic::Psrad);
+        let esize = 8_u32 << size; // the lane width in bits
+        if instr.op1_kind() != OpKind::Immediate8 {
+            // The count is the low 64 bits of the source and applies unmasked
+            // to every lane, so a count past the lane width clears (or sign
+            // fills) that lane. Broadcasting it to each lane's low byte and
+            // clamping that byte to 127 keeps it a positive signed amount — the
+            // per-lane shift saturates at the lane width beyond it — and a right
+            // shift negates it, so one `ushl`/`sshl` covers both directions.
+            // None of `dup`, `umin`, or `sub` touches the flags, which these
+            // packed shifts leave alone.
+            let src = self.vector_source(instr)?;
+            self.op(asm::fmov_to_gpr64(AUX, src));
+            self.op(asm::vector_movi(INDEX, 0x7f));
+            self.op(asm::dup_general(TEMP, AUX, 0));
+            self.op(asm::vector_umin(1, TEMP, INDEX, TEMP));
+            if !left {
+                self.op(asm::vector_movi(INDEX, 0));
+                self.op(asm::vector_sub(true, 0, TEMP, INDEX, TEMP));
+            }
+            self.op(asm::vector_shift_var(arith, size, rd, rd, TEMP));
+            return Ok(());
+        }
+        let count = u32::from(instr.immediate8()) % 256;
+        if count == 0 {
+            return Ok(());
+        }
+        if left {
+            if count < esize {
+                self.op(asm::vector_shift(true, false, size, rd, rd, count));
+            } else {
+                // Shifted out entirely.
+                self.op(asm::vector_eor(rd, rd, rd));
+            }
+        } else {
+            // `ushr`/`sshr` take the full lane width, so clamping is exact.
+            self.op(asm::vector_shift(
+                false,
+                arith,
+                size,
+                rd,
+                rd,
+                count.min(esize),
+            ));
+        }
+        Ok(())
+    }
+
     /// `cvtsi2ss`: the 32-bit source, converted and dropped into the low lane,
     /// which keeps the rest of the destination like the x86 instruction.
     fn cvtsi2ss(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
@@ -154,6 +253,7 @@ impl Emitter {
             // same register as the `s17` the conversion writes.
             let a = address(instr)?;
             self.lea(&a, ADDR);
+            self.guard(None, 4, true);
             self.op(asm::mem_unscaled(Size::W, true, INDEX, ADDR, 0));
             INDEX
         } else {
@@ -161,6 +261,30 @@ impl Emitter {
         };
         self.op(asm::scvtf_from_gpr32(INDEX, src));
         self.op(asm::ins_element(2, rd, 0, INDEX, 0));
+        Ok(())
+    }
+
+    /// `cvtsi2sd`: the double of a signed 32- or 64-bit integer, merged into the
+    /// low half of the destination (x86 keeps the upper 64 bits).
+    fn cvtsi2sd(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+        let rd = xmm(instr, instr.op0_register())?;
+        let (src, wide) = if instr.op1_kind() == OpKind::Memory {
+            let size = access_size(instr)?;
+            if !matches!(size, Size::W | Size::X) {
+                return Err(unsupported(instr));
+            }
+            let a = address(instr)?;
+            self.lea(&a, ADDR);
+            self.guard(None, 1 << size as u32, true);
+            self.op(asm::mem_unscaled(size, true, INDEX, ADDR, 0));
+            (INDEX, size == Size::X)
+        } else {
+            gpr(instr, instr.op1_register())?
+        };
+        self.op(asm::scvtf_to_double(wide, INDEX, src));
+        // Lane size 3 is the 64-bit element: 2 would take only the low 32 bits
+        // of the double, which is what `cvtsi2ss` wants and this does not.
+        self.op(asm::ins_element(3, rd, 0, INDEX, 0));
         Ok(())
     }
 
@@ -192,6 +316,7 @@ impl Emitter {
             }
             Mnemonic::Pshufd => return self.pshufd(instr),
             Mnemonic::Cvtsi2ss => return self.cvtsi2ss(instr),
+            Mnemonic::Cvtsi2sd => return self.cvtsi2sd(instr),
             Mnemonic::Cvttss2si => return self.cvttss2si(instr),
             _ => {}
         }
@@ -205,7 +330,7 @@ impl Emitter {
         if instr.op0_kind() == OpKind::Memory {
             let src = xmm(instr, instr.op1_register())?;
             let bytes = match mnemonic {
-                Mnemonic::Movsd => 8,
+                Mnemonic::Movsd | Mnemonic::Movlpd => 8,
                 Mnemonic::Movapd
                 | Mnemonic::Movaps
                 | Mnemonic::Movupd
@@ -225,6 +350,15 @@ impl Emitter {
             Mnemonic::Movsd => {
                 let src = xmm(instr, instr.op1_register())?;
                 self.op(asm::move_low_double(rd, src));
+            }
+            // `movlpd` loads the low lane and leaves the upper one alone, where
+            // `movsd` clears it — the one thing that separates the two.
+            Mnemonic::Movlpd if instr.op1_kind() == OpKind::Memory => {
+                let a = address(instr)?;
+                self.lea(&a, ADDR);
+                self.guard(None, 8, true);
+                self.op(asm::scalar_mem(3, true, TEMP, ADDR, 0));
+                self.op(asm::ins_element(3, rd, 0, TEMP, 0));
             }
             Mnemonic::Movapd
             | Mnemonic::Movaps
@@ -246,14 +380,75 @@ impl Emitter {
             // Integer lanes: `paddd` is `add v.4s`, and the lane width is the
             // suffix.
             Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq => {
+                let size = lane_size(mnemonic);
+                let src = self.vector_source(instr)?;
+                self.op(asm::vector_add(true, size, rd, rd, src));
+            }
+            Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq => {
+                let size = lane_size(mnemonic);
+                let src = self.vector_source(instr)?;
+                self.op(asm::vector_sub(true, size, rd, rd, src));
+            }
+            Mnemonic::Pand => {
+                let src = self.vector_source(instr)?;
+                self.op(asm::vector_and(rd, rd, src));
+            }
+            Mnemonic::Por => {
+                let src = self.vector_source(instr)?;
+                self.op(asm::vector_orr(rd, rd, src));
+            }
+            // `pandn` is `~dst & src`, one `bic` with the operands swapped and
+            // a copy back, since the destination is also a source.
+            Mnemonic::Pandn => {
+                let src = self.vector_source(instr)?;
+                self.op(asm::vector_bic(TEMP, src, rd));
+                self.op(asm::vector_mov(rd, TEMP));
+            }
+            Mnemonic::Punpcklbw
+            | Mnemonic::Punpckhbw
+            | Mnemonic::Punpcklwd
+            | Mnemonic::Punpckhwd
+            | Mnemonic::Punpckldq
+            | Mnemonic::Punpckhdq
+            | Mnemonic::Punpcklqdq
+            | Mnemonic::Punpckhqdq => {
+                let high = matches!(
+                    mnemonic,
+                    Mnemonic::Punpckhbw
+                        | Mnemonic::Punpckhwd
+                        | Mnemonic::Punpckhdq
+                        | Mnemonic::Punpckhqdq
+                );
                 let size = match mnemonic {
-                    Mnemonic::Paddb => 0,
-                    Mnemonic::Paddw => 1,
-                    Mnemonic::Paddd => 2,
+                    Mnemonic::Punpcklbw | Mnemonic::Punpckhbw => 0,
+                    Mnemonic::Punpcklwd | Mnemonic::Punpckhwd => 1,
+                    Mnemonic::Punpckldq | Mnemonic::Punpckhdq => 2,
                     _ => 3,
                 };
                 let src = self.vector_source(instr)?;
-                self.op(asm::vector_add(true, size, rd, rd, src));
+                self.op(asm::vector_zip(high, size, rd, rd, src));
+            }
+            Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd => {
+                let size = lane_size(mnemonic);
+                let src = self.vector_source(instr)?;
+                self.op(asm::vector_cmeq(size, rd, rd, src));
+            }
+            // `packuswb`: signed words saturated into unsigned bytes, the
+            // destination's eight first and the source's behind them.
+            Mnemonic::Packuswb => {
+                let src = self.vector_source(instr)?;
+                self.op(asm::sqxtun(false, rd, rd));
+                self.op(asm::sqxtun(true, rd, src));
+            }
+            Mnemonic::Psllw
+            | Mnemonic::Pslld
+            | Mnemonic::Psllq
+            | Mnemonic::Psrlw
+            | Mnemonic::Psrld
+            | Mnemonic::Psrlq
+            | Mnemonic::Psraw
+            | Mnemonic::Psrad => {
+                self.lane_shift(instr, mnemonic)?;
             }
             Mnemonic::Comisd | Mnemonic::Ucomisd => {
                 let src = self.vector_source(instr)?;
