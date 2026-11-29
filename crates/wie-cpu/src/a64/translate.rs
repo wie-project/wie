@@ -4,14 +4,14 @@
 //! Anything outside the supported subset becomes an exit that names the
 //! instruction, never an approximation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 use thiserror::Error;
 
 use super::asm::{self, Logic, Size};
-use super::flags::{condition, live_flags};
-use super::{EXIT_LOOKUP, EXIT_UNSUPPORTED, TABLE_BITS};
+use super::flags::{condition, live_flags, live_shadow_flags};
+use super::{EXIT_LOOKUP, EXIT_UNSUPPORTED, TABLE_BITS, invalid_access};
 
 pub(super) const RSP: u32 = 4;
 /// Scratch: effective address, and the operand of every exit.
@@ -25,16 +25,21 @@ const LR: u32 = 30;
 pub(super) const TAIL: u32 = 18;
 /// Bit 0 is the *odd* parity of the last result's low byte and bit 1 is `AF`:
 /// `NZCV` has no room for either, and x86 only defines them for the
-/// arithmetic/logic forms, so they live in a register of their own.
+/// arithmetic/logic forms, so they live in a register of their own. The two
+/// bits are materialised from [`PRES`]/[`PTMP`] by the host when the guest
+/// stops, not by the code that writes the flags.
 pub(super) const FLAGS: u32 = 20;
+/// The last flag-setting instruction's result, for the host to take `PF` from.
+pub const PRES: u32 = 24;
+/// `dst ^ src` of that instruction, whose bit 4 XOR the result's is `AF`.
+pub const PTMP: u32 = 25;
+/// Scratch for the address guard's bit test, and nothing else: every other
+/// scratch is live across a memory operand somewhere (`imm` in `imul r, m, i`,
+/// `tail` in the narrow forms), and a guard sits in front of the access.
+pub(super) const GUARD: u32 = 23;
 /// Scratch for a result that is not written back (`cmp`, `test`) or a
 /// materialised immediate.
 pub(super) const AUX: u32 = 21;
-/// The code cache's base address and length, kept in registers because `ret`
-/// needs them and a 64-bit immediate per return would cost four words. The
-/// engine sets them once; emitted code never writes either.
-const CACHE_BASE: u32 = 23;
-const CACHE_LEN: u32 = 24;
 /// The guest's segment base (`gs_base`), for `fs:`/`gs:` operands. It is a
 /// runtime value — the guest's TEB — so it cannot be folded into a
 /// displacement.
@@ -42,6 +47,32 @@ pub(super) const SEG: u32 = 22;
 /// Instructions in one unit, at most. It bounds translation time, and keeps
 /// every unit well inside the 1 MiB that `b.cond` and `cbnz` reach.
 const UNIT_LIMIT: usize = 2048;
+/// Host words in one unit, at most. A guard branches to a fault stub at the end
+/// of the unit, and `tbz` reaches 32 KiB: at 4 KiB a unit any length still
+/// reaches its stubs, and the fall-through past the cap becomes a lookup.
+const UNIT_WORDS: usize = 1024;
+
+/// `WIE_VM_GUARD=1` tests every guest access for an address in the translator's
+/// half before it runs. Off by default: see [`Emitter::guard`] for the cost.
+pub(crate) fn guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WIE_VM_GUARD").is_some())
+}
+
+/// `WIE_VM_UNIT` shrinks a unit for debugging. A fault inside translated code
+/// names a *host* address, so there is no way to tell which guest instruction
+/// formed the bad address; at a limit of one, the trace's last `enter` line is
+/// that instruction.
+fn unit_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("WIE_VM_UNIT")
+            .ok()
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| (1..=UNIT_LIMIT).contains(n))
+            .unwrap_or(UNIT_LIMIT)
+    })
+}
 
 #[derive(Debug, Error)]
 pub enum TranslateError {
@@ -68,6 +99,21 @@ pub(super) struct Emitter {
     fixups: Vec<(usize, u64)>,
     /// Lookup misses to emit out of line: branch index, retry index.
     misses: Vec<(usize, usize)>,
+    /// Guards to point at a fault stub: branch index, and the stub they need —
+    /// the register the exit reports and its [`EXIT_INVALID_ACCESS`] immediate.
+    guards: Vec<(usize, (Option<u32>, u16))>,
+    /// Branches to an exit stub: branch index, and the (immediate, guest
+    /// address) the stub will report. Used where the exit is not the whole
+    /// instruction (`div`), so it cannot be emitted inline.
+    pub(super) exits: Vec<(usize, (u16, u64))>,
+    /// Constants to load from the pool at the end of the unit: the `ldr` site
+    /// and the value. One pool word pair per distinct value, never executed.
+    literals: Vec<(usize, u64)>,
+    /// Instructions whose `PF`/`AF` a later one reads: only those pay for the
+    /// shadow-register update (see [`live_shadow_flags`]).
+    pub(super) shadow: BTreeSet<u64>,
+    /// Guest address of the instruction being emitted, for that lookup.
+    pub(super) ip: u64,
 }
 
 pub(super) fn unsupported(instr: &Instruction) -> TranslateError {
@@ -95,7 +141,7 @@ fn discover(
     let mut work = vec![entry];
     while let Some(ip) = work.pop() {
         // What is left over is looked up, like any untranslated target.
-        if found.len() == UNIT_LIMIT {
+        if found.len() == unit_limit() {
             break;
         }
         if found.contains_key(&ip) || (ip != entry && known(ip).is_some()) {
@@ -135,7 +181,62 @@ impl Emitter {
 
     fn exit(&mut self, kind: u16, guest: u64) {
         asm::mov_imm(&mut self.code, ADDR, guest);
-        self.op(asm::hvc(u32::from(kind)));
+        self.op(super::trap(kind));
+    }
+
+    /// Load 64-bit `value` into `rd` from the unit's literal pool: one word
+    /// where [`asm::mov_imm`] needs three, and the pool word is never executed.
+    pub(super) fn literal(&mut self, value: u64, rd: u32) {
+        let site = self.code.len();
+        self.op(asm::ldr_literal(rd));
+        self.literals.push((site, value));
+    }
+
+    /// Fault on an access this register takes part in, before the access runs.
+    ///
+    /// Every address the guest may name has the top bit clear — the upper half
+    /// is the translator's own memory ([`crate::vm::hv`]): code cache, lookup
+    /// table, shadow stack, stubs. One test catches all of it, and it survives
+    /// the folded `ldr [base, #disp]` forms because a displacement of 2^31
+    /// cannot carry a top-bit-clear base into a top-bit-set address.
+    ///
+    /// `report` is the register holding the address the exit names: the
+    /// effective address, or the base of a folded form (whose displacement is
+    /// lost in the report).
+    ///
+    /// **Off unless `WIE_VM_GUARD=1`.** The test is two words and two µops in
+    /// front of every access, and a kernel that is one access per instruction
+    /// pays for it twice over: measured `alu` 1.00x → 1.36x, `sib` 1.01x →
+    /// 1.33x, `bytes` 0.99x → 1.97x, `fib` 1.58x → 1.78x against Rosetta
+    /// (`./scripts/vm.sh compare`). What it closes is a *leak* — the guest can
+    /// read the code cache, the table and the shadow stack, all of which hold
+    /// nothing but its own translations — and the escape it closes as well (a
+    /// store into the shadow stack) is already caught by `XN` plus the wild
+    /// return recovery. The structural fix is stage-1 permissions plus `PAN` and
+    /// `LDTR`/`STTR`, which costs nothing per access; see plan §13.
+    pub(super) fn guard(&mut self, report: Option<u32>, bytes: u32, load: bool) {
+        if !guard_enabled() {
+            return;
+        }
+        let test = report.unwrap_or(ADDR);
+        // One branch, *not taken* when the address is fine: a taken branch
+        // costs a fetch bubble on every access, which a kernel that is one
+        // access per instruction pays for twice over (measured: `alu` 2.65x,
+        // `bytes` 3.87x with the taken form on 2026-11-28). Its target is the
+        // fault stub at the end of the unit, within `tbz`'s 32 KiB reach because
+        // a unit stops at [`UNIT_WORDS`].
+        self.op(asm::bitfield(
+            true,
+            asm::Bitfield::Unsigned,
+            GUARD,
+            test,
+            63,
+            63,
+        ));
+        let site = self.code.len();
+        self.op(asm::cbnz(GUARD));
+        self.guards
+            .push((site, (report, invalid_access(bytes, !load))));
     }
 
     /// Jump (or call) to the translation of the guest address in `x16`.
@@ -150,7 +251,7 @@ impl Emitter {
             0,
             TABLE_BITS - 1,
         ));
-        asm::mov_imm(&mut self.code, IMM, self.table);
+        self.literal(self.table, IMM);
         self.op(asm::add_sub(true, false, false, VALUE, IMM, VALUE, 4));
         self.op(asm::load_pair(IMM, VALUE, VALUE));
         // `eor` + `cbnz` compares without touching the guest flags.
@@ -168,7 +269,10 @@ impl Emitter {
     /// the guest stack, and (host, guest) on the shadow stack. `to_end` is the
     /// number of instructions from the `adr` to the host return point.
     fn push_return(&mut self, guest: u64) -> usize {
-        asm::mov_imm(&mut self.code, IMM, guest);
+        // From the pool: three words of `movz`/`movk` per `call` is most of what
+        // makes `fib` 1.58x, and the constant never changes.
+        self.literal(guest, IMM);
+        self.guard(Some(RSP), 8, false);
         self.op(asm::mem_pre(Size::X, false, IMM, RSP, -8));
         let adr = self.code.len();
         self.op(0);
@@ -203,32 +307,33 @@ impl Emitter {
         Ok(())
     }
 
-    fn ret(&mut self) {
+    fn ret(&mut self, extra: u32) {
         // x16 = guest return address; (x30, x17) = the shadow pair.
+        self.guard(Some(RSP), 8, true);
         self.op(asm::mem_post(Size::X, true, ADDR, RSP, 8));
+        if extra != 0 {
+            // The pop has already moved `rsp` by 8; `ret imm16` adds the rest.
+            // It goes before the validation so the looked-up path sees the same
+            // stack.
+            self.op(asm::add_sub_imm(true, false, false, RSP, RSP, extra));
+        }
         self.op(asm::pop_pair(LR, VALUE));
-        self.op(asm::logic(true, Logic::Eor, VALUE, VALUE, ADDR));
-        // A pair that does not match the guest's own stack is looked up.
+        // A pair that does not match the guest's own stack is looked up. `x17`
+        // keeps the guest return address: the fault path needs it when the pair
+        // was forged and `x30` does not point into the cache.
+        self.op(asm::logic(true, Logic::Eor, AUX, VALUE, ADDR));
         let mismatch = self.code.len();
-        self.op(asm::cbnz(VALUE));
-        // A matching pair still has to point into the code cache: the guest can
-        // write the shadow stack, and a forged `x30` is then an arbitrary host
-        // address. `x23`/`x24` hold the cache's base and length, so the test is
-        // `x30 - base` against the length, and it must not touch `NZCV` —
-        // `ret` leaves the flags alone. `t` and `t - length` differ in sign
-        // exactly when `t` is inside the range, so `eor` and a bit test do it.
-        self.op(asm::add_sub(true, true, false, TAIL, LR, CACHE_BASE, 0));
-        self.op(asm::add_sub(true, true, false, AUX, TAIL, CACHE_LEN, 0));
-        self.op(asm::logic(true, Logic::Eor, AUX, AUX, TAIL));
-        let outside = self.code.len();
-        self.op(asm::tbz(AUX, 63));
+        self.op(asm::cbnz(AUX));
+        // No range check on `x30` any more: every page of the upper half but the
+        // code cache is mapped `XN` (see `hv::set_page`), so a forged return
+        // address faults instead of running, and one that lands *inside* the
+        // cache is a mid-unit entry the lookup table already allows.
         self.op(asm::RET);
         let lookup_at = self.code.len();
         self.lookup(false);
-        for branch in [mismatch, outside] {
-            let offset = lookup_at as i64 - branch as i64;
-            self.code[branch] = asm::patch(self.code[branch], offset).unwrap_or(self.code[branch]);
-        }
+        let offset = lookup_at as i64 - mismatch as i64;
+        self.code[mismatch] =
+            asm::patch(self.code[mismatch], offset).unwrap_or(self.code[mismatch]);
     }
 
     fn instruction(&mut self, instr: &Instruction, flags_live: bool) -> Result<(), TranslateError> {
@@ -249,17 +354,27 @@ impl Emitter {
             Mnemonic::Movsx => self.movsx(instr)?,
             Mnemonic::Movsxd => self.movsxd(instr)?,
             Mnemonic::Cdqe | Mnemonic::Cwde => self.cdqe(instr)?,
+            Mnemonic::Cdq | Mnemonic::Cqo => self.cdq(instr)?,
             Mnemonic::Xchg => self.xchg(instr)?,
+            Mnemonic::Bswap => self.bswap(instr)?,
             Mnemonic::Cld | Mnemonic::Std => self.direction_flag(instr)?,
             Mnemonic::Adc | Mnemonic::Sbb => self.add_carry(instr, flags_live)?,
+            Mnemonic::Imul if instr.op_count() == 1 => {
+                self.imul_wide(instr, flags_live)?;
+            }
             Mnemonic::Imul => self.imul(instr, flags_live)?,
+            Mnemonic::Mul => self.mul_wide(instr, flags_live)?,
+            Mnemonic::Div => self.divide(instr, false)?,
+            Mnemonic::Idiv => self.divide(instr, true)?,
             Mnemonic::Cmpxchg => self.cmpxchg(instr, flags_live)?,
             Mnemonic::Lea => self.load_address(instr)?,
             Mnemonic::Push => self.push(instr)?,
             Mnemonic::Pop => self.pop(instr)?,
             Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar => self.shift(instr, flags_live)?,
             Mnemonic::Rol | Mnemonic::Ror => self.rotate(instr, flags_live)?,
-            Mnemonic::Btc => self.bit_complement(instr, flags_live)?,
+            Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
+                self.bit_test(instr, flags_live)?;
+            }
             // The string forms before the SSE ones: `movsd` is both, and the
             // string form has no operands.
             Mnemonic::Movsb
@@ -286,6 +401,33 @@ impl Emitter {
             | Mnemonic::Paddw
             | Mnemonic::Paddd
             | Mnemonic::Paddq
+            | Mnemonic::Psubb
+            | Mnemonic::Psubw
+            | Mnemonic::Psubd
+            | Mnemonic::Psubq
+            | Mnemonic::Pand
+            | Mnemonic::Pandn
+            | Mnemonic::Por
+            | Mnemonic::Punpcklbw
+            | Mnemonic::Punpckhbw
+            | Mnemonic::Punpcklwd
+            | Mnemonic::Punpckhwd
+            | Mnemonic::Punpckldq
+            | Mnemonic::Punpckhdq
+            | Mnemonic::Punpcklqdq
+            | Mnemonic::Punpckhqdq
+            | Mnemonic::Pcmpeqb
+            | Mnemonic::Pcmpeqw
+            | Mnemonic::Pcmpeqd
+            | Mnemonic::Packuswb
+            | Mnemonic::Psllw
+            | Mnemonic::Pslld
+            | Mnemonic::Psllq
+            | Mnemonic::Psrlw
+            | Mnemonic::Psrld
+            | Mnemonic::Psrlq
+            | Mnemonic::Psraw
+            | Mnemonic::Psrad
             | Mnemonic::Xorpd
             | Mnemonic::Xorps
             | Mnemonic::Addsd
@@ -297,12 +439,14 @@ impl Emitter {
             | Mnemonic::Cvttsd2si
             | Mnemonic::Cvttss2si
             | Mnemonic::Cvtsi2ss
+            | Mnemonic::Cvtsi2sd
             | Mnemonic::Pshufd
             | Mnemonic::Divss
             | Mnemonic::Movd
             | Mnemonic::Movq
             | Mnemonic::Movss
-            | Mnemonic::Movhps => self.sse(instr)?,
+            | Mnemonic::Movhps
+            | Mnemonic::Movlpd => self.sse(instr)?,
             Mnemonic::Jmp if instr.op0_kind() == OpKind::NearBranch64 => {
                 self.branch(asm::B, instr.near_branch_target());
             }
@@ -322,7 +466,13 @@ impl Emitter {
                 self.lookup(true);
                 self.return_here(adr);
             }
-            Mnemonic::Ret if instr.op_count() == 0 => self.ret(),
+            Mnemonic::Ret if instr.op_count() == 0 => self.ret(0),
+            // `ret imm16`: the pop, then the immediate off `rsp`. iced gives
+            // this form one `Immediate16` operand, which is why the form above
+            // did not match it and it went to the fallback.
+            Mnemonic::Ret if instr.op_count() == 1 && instr.op0_kind() == OpKind::Immediate16 => {
+                self.ret(u32::from(instr.immediate16()));
+            }
             _ if instr.is_jcc_short_or_near() => {
                 let cond = condition(instr.condition_code()).ok_or_else(|| unsupported(instr))?;
                 self.branch(asm::b_cond(cond), instr.near_branch_target());
@@ -406,32 +556,93 @@ pub fn translate(
 ) -> Result<Unit, TranslateError> {
     let instructions = discover(code, base, entry, known)?;
     let live = live_flags(&instructions);
+    let shadow = live_shadow_flags(&instructions);
+    let (unit, refused) = emit_unit(&instructions, &live, &shadow, entry, at, table, known)?;
+    if !refused {
+        return Ok(unit);
+    }
+    // An instruction this unit hands to the fallback stops the guest with
+    // `FLAGS` observable, and the analysis cannot see that coming. Nothing may
+    // be dropped, so every write in the unit keeps the record: the unit is
+    // exit-heavy by construction anyway, and paying one extra emission for it
+    // is cheaper than never being able to trust the record.
+    let everything = instructions.keys().copied().collect();
+    Ok(emit_unit(&instructions, &live, &everything, entry, at, table, known)?.0)
+}
+
+/// Emit one unit, and say whether any of it had to be handed to the fallback.
+#[expect(clippy::too_many_arguments)]
+fn emit_unit(
+    instructions: &BTreeMap<u64, Instruction>,
+    live: &BTreeSet<u64>,
+    shadow: &BTreeSet<u64>,
+    entry: u64,
+    at: usize,
+    table: u64,
+    known: &dyn Fn(u64) -> Option<usize>,
+) -> Result<(Unit, bool), TranslateError> {
+    let mut refused = false;
     let mut e = Emitter {
         code: Vec::new(),
         at,
         table,
         fixups: Vec::new(),
         misses: Vec::new(),
+        guards: Vec::new(),
+        exits: Vec::new(),
+        literals: Vec::new(),
+        shadow: shadow.clone(),
+        ip: entry,
     };
     let mut bodies = BTreeMap::new();
-    let mut ordered = instructions.iter().peekable();
-    while let Some((&ip, instr)) = ordered.next() {
+    // The entry is the word the host jumps to, so its block is emitted first and
+    // the rest follow in address order: a unit that runs out of its word budget
+    // leaves later blocks to lookups, never the one it was asked to translate.
+    let mut order: Vec<u64> = Vec::with_capacity(instructions.len());
+    let mut ip = entry;
+    while let Some(instr) = instructions.get(&ip) {
+        order.push(ip);
+        if !falls_through(instr) {
+            break;
+        }
+        ip = instr.next_ip();
+    }
+    let first: BTreeSet<u64> = order.iter().copied().collect();
+    order.extend(instructions.keys().copied().filter(|ip| !first.contains(ip)));
+    let mut ordered = order.into_iter().peekable();
+    while let Some(ip) = ordered.next() {
+        let instr = &instructions[&ip];
+        if e.code.len() >= UNIT_WORDS {
+            // Long enough: what is left is looked up when reached, like a
+            // target this unit does not hold. It keeps every guard's `tbz`
+            // within reach of the fault stubs at the end.
+            e.branch(asm::B, ip);
+            break;
+        }
         bodies.insert(ip, e.code.len());
-        let start = (e.code.len(), e.fixups.len(), e.misses.len());
+        let start = (
+            e.code.len(),
+            e.fixups.len(),
+            e.misses.len(),
+            e.guards.len(),
+            e.exits.len(),
+        );
+        e.ip = ip;
         if e.instruction(instr, live.contains(&ip)).is_err() {
             // Drop whatever was half-emitted.
             e.code.truncate(start.0);
             e.fixups.truncate(start.1);
             e.misses.truncate(start.2);
+            e.guards.truncate(start.3);
+            e.exits.truncate(start.4);
+            e.literals.retain(|&(site, _)| site < start.0);
+            refused = true;
             e.exit(EXIT_UNSUPPORTED, ip);
         } else if falls_through(instr) {
             // The fall-through is usually the next one emitted. It is not when
             // it was translated earlier or instructions overlap.
             let next = instr.next_ip();
-            if ordered
-                .peek()
-                .is_none_or(|(following, _)| **following != next)
-            {
+            if ordered.peek().is_none_or(|&following| following != next) {
                 e.branch(asm::B, next);
             }
         }
@@ -462,19 +673,64 @@ pub fn translate(
             e.patch(index, veneer as i64, target)?;
         }
     }
+    // One fault stub per register and access it reports: the address goes in
+    // `x16` there, so a guarded site is a single branch.
+    let mut faults = BTreeMap::new();
+    for (index, key) in std::mem::take(&mut e.guards) {
+        let stub = *faults.entry(key).or_insert_with(|| {
+            let stub = e.code.len();
+            if let Some(reg) = key.0 {
+                e.op(asm::mov(true, ADDR, reg));
+            }
+            e.op(super::trap(key.1));
+            stub
+        });
+        e.patch(index, stub as i64, entry)?;
+    }
+    let mut exits = BTreeMap::new();
+    for (index, key) in std::mem::take(&mut e.exits) {
+        let stub = *exits.entry(key).or_insert_with(|| {
+            let stub = e.code.len();
+            asm::mov_imm(&mut e.code, ADDR, key.1);
+            e.op(super::trap(key.0));
+            stub
+        });
+        e.patch(index, stub as i64, entry)?;
+    }
     for (index, retry) in std::mem::take(&mut e.misses) {
         let stub = e.code.len();
-        e.op(asm::hvc(u32::from(EXIT_LOOKUP)));
+        e.op(super::trap(EXIT_LOOKUP));
         let back = e.code.len();
         e.op(asm::B);
         e.patch(back, retry as i64, entry)?;
         e.patch(index, stub as i64, entry)?;
     }
 
-    Ok(Unit {
-        entries: bodies.iter().map(|(&ip, &i)| (ip, at + i)).collect(),
-        code: e.code,
-    })
+    // The pool, last and never fallen into: a literal load is PC-relative and
+    // must be 8-byte aligned, so the pool starts on an even word.
+    if !e.literals.is_empty() {
+        if e.code.len() % 2 == 1 {
+            e.op(asm::NOP);
+        }
+        let mut pool = BTreeMap::new();
+        for (site, value) in std::mem::take(&mut e.literals) {
+            let slot = *pool.entry(value).or_insert_with(|| {
+                let slot = e.code.len();
+                e.op(value as u32);
+                e.op((value >> 32) as u32);
+                slot
+            });
+            e.patch(site, slot as i64, entry)?;
+        }
+    }
+
+    Ok((
+        Unit {
+            entries: bodies.iter().map(|(&ip, &i)| (ip, at + i)).collect(),
+            code: e.code,
+        },
+        refused,
+    ))
 }
 
 impl Emitter {
@@ -503,14 +759,14 @@ mod tests {
     fn unsupported_instructions_become_exits() {
         // `cpuid; ret`
         let code = unit(&[0x0f, 0xa2, 0xc3]);
-        assert!(code.contains(&asm::hvc(u32::from(EXIT_UNSUPPORTED))));
+        assert!(code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
     }
 
     #[test]
     fn parity_branches_are_refused_not_guessed() {
         // `cmp eax, eax; jp +0; ret`
         let code = unit(&[0x39, 0xc0, 0x7a, 0x00, 0xc3]);
-        assert!(code.contains(&asm::hvc(u32::from(EXIT_UNSUPPORTED))));
+        assert!(code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
     }
 
     #[test]
@@ -527,8 +783,7 @@ mod tests {
         let mut code = vec![0x01, 0xc8, 0xeb, 0x0c];
         code.resize(0x11, 0xc3);
         let unit =
-            translate(&code, 0, 0, 100, 0, &|ip| (ip == 0x10).then_some(7))
-                .expect("translates");
+            translate(&code, 0, 0, 100, 0, &|ip| (ip == 0x10).then_some(7)).expect("translates");
         assert!(unit.code.contains(&asm::CFINV));
         assert_eq!(unit.entries.len(), 2);
     }
@@ -538,14 +793,71 @@ mod tests {
         // `jb 0x10; ret`, with 0x10 translated 8 MiB earlier in the cache.
         let mut code = vec![0x72, 0x0e];
         code.resize(0x11, 0xc3);
-        let placed = |at| {
+        // Counted, not measured as a length: the literal pool pads the unit to
+        // an even word, so the total grows by two when the veneer makes it odd.
+        let branches = |at| {
             translate(&code, 0, 0, at, 0, &|ip| (ip == 0x10).then_some(0))
                 .expect("translates")
                 .code
-                .len()
+                .iter()
+                .filter(|&&word| word & 0x7C00_0000 == asm::B)
+                .count()
         };
         // 8 MiB away costs exactly one extra `b`.
-        assert_eq!(placed(1 << 21), placed(16) + 1);
+        assert_eq!(branches(1 << 21), branches(16) + 1);
+    }
+
+    #[test]
+    fn a_write_before_a_memory_operand_keeps_the_record() {
+        // `add eax,ecx; mov rax,[rbx]; add ebx,edx; ret`: the first `add`'s
+        // `PF`/`AF` are overwritten before anything reads them in this unit, but
+        // the load can fault and the host reads `FLAGS` there, so the record has
+        // to describe the first `add` when it does.
+        let code = [0x01, 0xc8, 0x48, 0x8b, 0x03, 0x01, 0xd3, 0xc3];
+        let instructions = discover(&code, 0, 0, &|_| None).expect("decodes");
+        assert!(live_shadow_flags(&instructions).contains(&0));
+    }
+
+    #[test]
+    fn a_unit_always_holds_its_entry() {
+        // A backward `call` whose callee fills the word budget before the
+        // entry's own block is reached: the entry used to be dropped from the
+        // unit, and the host then had no word to jump to.
+        let mut code = Vec::new();
+        for _ in 0..400 {
+            code.extend_from_slice(&[0x48, 0x01, 0xc8, 0x74, 0x00]); // add rax,rcx; jz next
+        }
+        code.push(0xc3); // the callee's `ret`
+        code.resize(0x800, 0x90);
+        code.push(0xe8); // `call 0`
+        code.extend_from_slice(&(-0x805_i32).to_le_bytes());
+        code.push(0xc3);
+        let unit = translate(&code, 0, 0x800, 0, 0, &|_| None).expect("translates");
+        assert!(unit.entries.iter().any(|&(ip, _)| ip == 0x800));
+    }
+
+    #[test]
+    fn the_accumulator_sign_lands_in_rdx() {
+        let asr = |wide, imm| asm::bitfield(wide, asm::Bitfield::Signed, 2, 0, imm, imm);
+        // `cdq; ret`, the first word of every 32-bit signed divide.
+        assert!(unit(&[0x99, 0xc3]).contains(&asr(false, 31)));
+        // `cqo; ret`
+        assert!(unit(&[0x48, 0x99, 0xc3]).contains(&asr(true, 63)));
+        // and neither is a fallback any more
+        assert!(!unit(&[0x99, 0xc3]).contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+        // `cwd` stays one: nothing but a 16-bit `idiv` reaches it.
+        assert!(unit(&[0x66, 0x99, 0xc3]).contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+    }
+
+    #[test]
+    fn bswap_is_a_single_rev() {
+        // `bswap eax; ret`: the W form of `rev` zero-extends, which is the
+        // whole of the 32-bit guest instruction.
+        assert!(unit(&[0x0f, 0xc8, 0xc3]).contains(&asm::rev(false, 0, 0)));
+        // `bswap rax; ret`
+        assert!(unit(&[0x48, 0x0f, 0xc8, 0xc3]).contains(&asm::rev(true, 0, 0)));
+        // `bswap edx; ret` is translated, not refused.
+        assert!(!unit(&[0x0f, 0xca, 0xc3]).contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
     }
 
     #[test]
