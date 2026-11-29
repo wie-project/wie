@@ -112,6 +112,33 @@ impl Scenarios<'_> {
         Ok(())
     }
 
+    /// A `ret` that finds the shadow stack spent — `sp` on the sentinel or
+    /// above it, no pair under it — is looked up, not faulted.
+    ///
+    /// Two unmatched returns in one run: the first pops the sentinel pair and
+    /// mismatches, the second runs with `sp` at the stack top, where a pop
+    /// would read the next slot's guard page. The fault count is the point:
+    /// without the inline test the second `ret` pays one guard fault and a
+    /// reset before the same lookup.
+    fn a_ret_past_the_sentinel_does_not_fault(&mut self) -> Result<(), String> {
+        let second = self.place(&[0x48, 0xc7, 0xc0, 0x34, 0x12, 0x00, 0x00, 0xc3]);
+        let first = self.place(&[0xc3]);
+        let mut regs = Registers::default();
+        regs.gpr[4] = GUEST_STACK_TOP - 16;
+        // The guest stack of the first `ret` names the second one, and the
+        // second's names the exit.
+        self.engine.vm.write_u64(GUEST_STACK_TOP - 16, second);
+        self.engine.vm.write_u64(GUEST_STACK_TOP - 8, EXIT_ADDRESS);
+        let out = self.engine.run(first, &regs)?;
+        self.expect("a ret past the sentinel returns", out.gpr[RAX], 0x1234);
+        self.expect(
+            "a ret past the sentinel does not fault",
+            self.engine.shadow_faults,
+            0,
+        );
+        Ok(())
+    }
+
     fn control_flow(&mut self) -> Result<(), String> {
         let regs = |gpr: &[(usize, u64)]| {
             let mut regs = Registers::default();
@@ -479,6 +506,7 @@ pub(super) fn run(engine: &mut Engine, free: u64) -> Result<u32, String> {
     };
     scenarios.mismatched_return_pair()?;
     scenarios.forged_return_pair()?;
+    scenarios.a_ret_past_the_sentinel_does_not_fault()?;
     scenarios.control_flow()?;
     scenarios.rotate_memory_dead_flags()?;
     scenarios.upper_half_access()?;

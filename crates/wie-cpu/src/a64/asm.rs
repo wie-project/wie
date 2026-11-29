@@ -684,6 +684,14 @@ pub(super) fn cbnz(rt: u32) -> u32 {
     0xB500_0000 | rt
 }
 
+/// `tbz rt, #bit, +0`: branch when a bit is clear, patched by [`patch`]. The
+/// address test in front of a shadow-stack pop uses bit 63: a borrow — `sp`
+/// below the top it must stay under — sets it. `bit` 31 selects the word, 5
+/// bits within it.
+pub(super) fn tbz(rt: u32, bit: u32) -> u32 {
+    0x3600_0000 | ((bit >> 5) << 31) | ((bit & 31) << 19) | rt
+}
+
 pub(super) fn cbz(rt: u32) -> u32 {
     0xB400_0000 | rt
 }

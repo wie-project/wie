@@ -33,6 +33,9 @@
 //! the host `ret` when the guest address matches; otherwise it looks the guest
 //! address up like any indirect branch. The lookup reads a direct-mapped table
 //! of (guest, host) pairs at [`translate`]'s `table`, without leaving the VM.
+//! An unmatched `ret` that has already walked `sp` onto the sentinel skips the
+//! pop — a pop there would fault — and goes to the lookup, tested against the
+//! per-slot stack top [`translate`] takes as `shadow_top`.
 //!
 //! # What the host must do
 //!
