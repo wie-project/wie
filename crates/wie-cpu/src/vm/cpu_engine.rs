@@ -37,7 +37,7 @@ use crate::{
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
 
-use super::hv::{Exit, Vm, VmShared};
+use super::hv::{CodeDrop, Exit, Vm, VmShared};
 
 /// How far from the page of a miss one unit reaches. A branch beyond this
 /// window is looked up when taken.
@@ -608,13 +608,7 @@ impl VmCpu {
             return;
         }
         let end = addr.saturating_add(len);
-        let dropped = drop_translations(
-            &mut self.translated,
-            &mut self.origins,
-            &mut self.segment,
-            addr,
-            end,
-        );
+        let dropped = self.drop_guest_range(addr, end);
         if trace() {
             eprintln!(
                 "[vm] drop {} translations in {addr:#x}..{end:#x}, {} resident",
@@ -622,20 +616,34 @@ impl VmCpu {
                 self.translated.len()
             );
         }
-        // A published slot is how an indirect branch reaches a translation
-        // without this engine's map being consulted, so it goes with it — the
-        // same reasoning as `recycle`, and `u64::MAX` is the empty tag
-        // `reset_table` writes.
-        for ip in dropped {
-            self.vm.set_table_slot(table_slot(ip), u64::MAX, 0);
+        self.publish_invalidation(CodeDrop::Ranges(vec![(addr, end)]));
+    }
+
+    /// Take the translations of `[addr, end)` out of this engine's maps, and
+    /// their published lookup slots with them.
+    ///
+    /// A published slot is how an indirect branch reaches a translation
+    /// without this engine's map being consulted, so it goes with the map
+    /// entry — the same reasoning as `recycle`, and `u64::MAX` is the empty
+    /// tag `reset_table` writes.
+    fn drop_guest_range(&mut self, addr: u64, end: u64) -> Vec<u64> {
+        let dropped = drop_translations(
+            &mut self.translated,
+            &mut self.origins,
+            &mut self.segment,
+            addr,
+            end,
+        );
+        for ip in &dropped {
+            self.vm.set_table_slot(table_slot(*ip), u64::MAX, 0);
         }
-        self.publish_invalidation();
+        dropped
     }
 
     /// Drop every translation and tell peers to drop theirs.
     fn drop_all(&mut self) -> Result<(), CpuError> {
         self.evict()?;
-        self.publish_invalidation();
+        self.publish_invalidation(CodeDrop::All);
         Ok(())
     }
 
@@ -643,11 +651,11 @@ impl VmCpu {
     ///
     /// Their translations are their own: a vCPU belongs to a thread, and only
     /// that thread may edit its map. So the drop is published as a generation
-    /// and each peer compares it at its next unit entry ([`Self::catch_up`]).
-    /// The range is not carried — a peer drops everything it holds, which costs
-    /// one re-translation of its working set for an event a guest makes rarely.
-    fn publish_invalidation(&mut self) {
-        self.vm.publish_code_generation();
+    /// with the range that caused it, and each peer compares the generation at
+    /// its next unit entry ([`Self::catch_up`]) and drops only what the event
+    /// names.
+    fn publish_invalidation(&mut self, drop: CodeDrop) {
+        self.vm.publish_code_drop(drop);
         self.code_seen = self.vm.code_generation();
     }
 
@@ -657,11 +665,37 @@ impl VmCpu {
     /// the stage-1 shoot-down. It runs only on an entry that is about to look a
     /// translation up, never on a resume parked mid-unit after a fault retry,
     /// so nothing is executing out of what this drops.
+    ///
+    /// The events name ranges, so a peer whose working set does not overlap
+    /// what changed keeps its translations instead of re-translating the lot.
+    /// A log it has fallen behind — or any doubt — costs a full
+    /// [`Self::evict`], which is never wrong.
     fn catch_up(&mut self) -> Result<(), CpuError> {
         let now = self.vm.code_generation();
-        if now != self.code_seen {
-            self.code_seen = now;
-            self.evict()?;
+        if now == self.code_seen {
+            return Ok(());
+        }
+        let seen = self.code_seen;
+        self.code_seen = now;
+        let events = match self.vm.code_drops_since(seen) {
+            Some(events) => events,
+            None => return self.evict(),
+        };
+        if trace() {
+            eprintln!(
+                "[vm] {} peer invalidation event(s) since generation {seen}",
+                events.len()
+            );
+        }
+        for (_, drop) in events {
+            match drop {
+                CodeDrop::All => self.evict()?,
+                CodeDrop::Ranges(ranges) => {
+                    for (addr, end) in ranges {
+                        self.drop_guest_range(addr, end);
+                    }
+                }
+            }
         }
         Ok(())
     }

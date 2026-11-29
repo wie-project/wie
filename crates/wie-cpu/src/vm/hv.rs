@@ -198,6 +198,27 @@ pub enum Exit {
     Fault { syndrome: u64, pc: u64, far: u64 },
 }
 
+/// What a vCPU told its peers about guest code bytes that may have changed.
+#[derive(Clone)]
+pub(crate) enum CodeDrop {
+    /// Every translation: the whole cache went.
+    All,
+    /// The bytes of each guest range may have changed.
+    Ranges(Vec<(u64, u64)>),
+}
+
+/// Events a peer that last saw generation `seen` applies, or `None` when its
+/// cache cannot be brought up to date from the log and it has to drop
+/// everything.
+pub(crate) type CodeDrops = Vec<(u64, CodeDrop)>;
+
+/// How many invalidation events the log keeps. A peer that falls further
+/// behind than this — it would have to stall across this many drops — gives
+/// up the log and drops its whole cache, which is what it did before the log
+/// existed. DOOM Retro, the guest with the most drops measured, makes 21 in
+/// twelve seconds.
+const CODE_DROP_LOG: usize = 64;
+
 /// The parts of the machine that belong to the process rather than to a thread:
 /// the stage-2 mappings, the stage-1 tables inside them, the per-slot regions,
 /// and the bookkeeping that says what those tables currently point at. Every
@@ -240,6 +261,11 @@ pub struct VmShared {
     /// drop for each of those would throw a thread's whole cache away for a
     /// page that only just appeared.
     code: AtomicU64,
+    /// One [`CodeDrop`] per generation of `code`: what changed, so a peer can
+    /// drop only the translations the change names instead of everything it
+    /// holds. Appended under the lock before the bump, so a peer that observes
+    /// the bump observes the event that goes with it.
+    drops: Mutex<Vec<(u64, CodeDrop)>>,
 }
 
 impl VmShared {
@@ -371,6 +397,7 @@ impl Vm {
             slots: AtomicU64::new(0),
             stage1: AtomicU64::new(0),
             code: AtomicU64::new(0),
+            drops: Mutex::new(Vec::new()),
         });
         let mut vm = Self::attach(&shared)?;
         vm.build_tables();
@@ -938,13 +965,40 @@ impl Vm {
         self.shared.code.load(Ordering::Acquire)
     }
 
-    /// Publish that guest code bytes in a range may have changed, so every
-    /// peer drops the translations it holds for them.
+    /// Publish that guest code bytes changed, naming what changed so peers can
+    /// drop only that ([`Vm::code_drops_since`]).
     ///
-    /// Release, pairing with the Acquire in [`Vm::code_generation`]: a thread
-    /// that observes the bump must also observe the bytes the bump is about.
-    pub fn publish_code_generation(&self) {
+    /// The event joins the log before the generation bump, both under the log
+    /// lock, so a peer that observes the bump also observes the event the bump
+    /// is about. Release on the bump pairs with the Acquire in
+    /// [`Vm::code_generation`]: a thread that observes it must also observe
+    /// the bytes the event is about.
+    pub(crate) fn publish_code_drop(&self, drop: CodeDrop) {
+        let mut log = crate::lock::lock_unpoisoned(&self.shared.drops);
+        let generation = self.shared.code.load(Ordering::Relaxed) + 1;
+        log.push((generation, drop));
+        let stale = log.len().saturating_sub(CODE_DROP_LOG);
+        log.drain(..stale);
         self.shared.code.fetch_add(1, Ordering::Release);
+    }
+
+    /// The invalidation events a peer that last saw generation `seen` has
+    /// missed, in generation order, or `None` when it has fallen past the
+    /// oldest event the log kept and has to drop everything it holds.
+    pub(crate) fn code_drops_since(&self, seen: u64) -> Option<CodeDrops> {
+        let log = crate::lock::lock_unpoisoned(&self.shared.drops);
+        match log.first() {
+            Some(&(oldest, _)) if oldest > seen + 1 => None,
+            Some(_) => Some(
+                log.iter()
+                    .filter(|(generation, _)| *generation > seen)
+                    .map(|(generation, drop)| (*generation, drop.clone()))
+                    .collect(),
+            ),
+            // An empty log has no bump behind it; a peer that disagrees drops
+            // everything, which is never wrong.
+            None => None,
+        }
     }
 
     /// [`Vm::tlbi_all`] without disturbing what this vCPU was about to do.
