@@ -660,10 +660,13 @@ pub(crate) fn fault_capture(
         Some((name, offset)) => format!("{name} +0x{offset:x}"),
         None => String::from("?"),
     };
-    // Main exe fallback: derive its base from the PE header found by walking
-    // the standard high half (preferred base for PE32+ images).
-    if module == "?" && rip >= 0x10000 {
-        module = format!("<main_exe> +0x{:x}", rip - 0x140000000);
+    // Main exe fallback: assume the PE32+ preferred base. A fault below it is
+    // not in the image — a null-dereference or a stack probe can be anywhere —
+    // and subtracting anyway underflowed, which panicked the process in a debug
+    // build instead of reporting the fault.
+    const PREFERRED_BASE: u64 = 0x1_4000_0000;
+    if module == "?" && rip >= PREFERRED_BASE {
+        module = format!("<main_exe> +0x{:x}", rip - PREFERRED_BASE);
     }
     //
     let mut bytes = [0_u8; 15];
