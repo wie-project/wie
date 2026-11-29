@@ -267,7 +267,7 @@ merely *mentions* a dead knob does not keep its row alive.
 
 | Variable | Effect |
 | --- | --- |
-| `WIE_CPU=jit` \| `iced` | CPU backend (default **jit**) |
+| `WIE_CPU=jit` \| `iced` \| `vm` | CPU backend (default **jit**); `vm` needs the hypervisor entitlement |
 | `WIE_MPROTECT=0` | Disable optional host `mprotect` dual-protection (SPC remains on) |
 | `WIE_JIT_MEM=sticky` \| `pin` \| `slow` | JIT mem lower (default **sticky** = direct-mapped refill-table IR + stack pin; the mode name is historical — the inline structure has not been a 2-way sticky cascade since the refill table landed; `pin` adds top-2 data-pin IR ahead of the helper — measured **22–25 % slower** on `7za h`/`x`, 6/6 pairs, so it is opt-in; `slow` = helper-only oracle). Bisect a suspected memory-lowering miscompile with `slow` |
 | `WIE_JIT_MEM_TRACE=1` | Dump helper mem-path histogram on finalize |
@@ -329,6 +329,18 @@ merely *mentions* a dead knob does not keep its row alive.
 | `WIE_BMP_FIXTURE=<path>` | **Test-only.** Points `a_real_guest_frame_round_trips_byte_identically` (an `#[ignore]`d test in `crates/wie-cli/src/bmp.rs`) at a real captured `--screenshot` BMP, so the single-write writer is checked byte-for-byte against the per-pixel implementation on an actual guest frame rather than on a synthetic one. Unset (the default) skips the test. Note the fixture must be a *complete* capture: before the single-write change the writer streamed rows, so a SIGINT'd run left a header claiming a full frame over a truncated file, which `file` happily reports as valid |
 | `WIE_UI_LANGID` | **Pin the guest UI language** (default: mirror the host). A Windows LANGID (`0x409`, `1033`) or a language tag (`en-US`, `de`, `fr_FR.UTF-8`); `C`/`POSIX` mean en-US. Consulted **before** `LC_ALL` / `LANG` / the macOS `AppleLanguages` probe, so it always wins. An unparseable or unknown-language value is **ignored**, never coerced to en-US, and falls through to the next source. Derived once per process, so set it before the first `GetUserDefaultUILanguage` / `LoadMenuW` / `LoadString*`. Use it in CI to make resource selection deterministic instead of depending on the runner's UI language. |
 | `RUST_LOG` | tracing filter (CLI defaults to `warn`) |
+| `WIE_VM_STATS=1` | VM backend: print open, run, translation, stage-1 and demand-fault costs, and the fallback tally |
+| `WIE_VM_GUARD=1` | VM backend: test every access for an upper-half address (refuses loads too; costs 36–98 % on access-dense code) |
+| `WIE_VM_EL0=0` | VM backend: run translated code at EL1 |
+| `WIE_VM_CACHE_WORDS=<n>` | VM backend: shrink the code cache, to exercise eviction |
+| `WIE_VM_SEGMENTS=<n>` | VM backend: cache segment count (`1` = flush everything on overflow) |
+| `WIE_VM_UNIT=<n>` | VM backend, debugging: instructions per translation unit |
+| `WIE_VM_TRACE=1` | VM backend, debugging: print unit entries, exits and faults |
+| `WIE_VM_WATCH=<0..15>` | VM backend, debugging: append one guest register to each trace line |
+| `WIE_VM_WATCH_MEM=<hex>` | VM backend, debugging: append the 8 bytes at a guest address to each trace line |
+| `WIE_VM_REGS=1` | VM backend, debugging: dump the guest registers at every unit entry |
+| `WIE_ICED_REGS=1` | Interpreter, debugging: dump registers before each step at a listed rip |
+| `WIE_REGS_RIPS=<file>` | The hex rips `WIE_ICED_REGS` dumps at, one per line |
 
 ### Wave3 remaining knobs — sketch (all default **on**, no env required; `=0` opts out for matrix/bisect)
 

@@ -788,21 +788,22 @@ Measured now, all on this branch:
   word, no scratch, no flag. The tally is now `Sbb_r16=6 Sbb_r8=6 Cpuid=5`, and
   the archive is byte-identical between the engines (`9cde1395…91f7`) with iced
   at 9.82 s and the VM at 0.13 s.
-  - `cwd` is deliberately *not* translated, and the reason is not laziness: it
-    writes `dx` alone, so the sign has to be inserted into `rdx` rather than
-    written over it, and the only sequence that contains it is a 16-bit `idiv`,
-    which is a fallback. A trial lowering — `asr wS, w0, #15` then
-    `bfxil x2, xS, #0, #16` — diverged from iced on 1 of 300 random states of
-    `cwd` in `check`, and the divergence did not move when the scratch register
-    changed or when an extra word zeroed that scratch first, which says the words
-    that ran were not the words emitted; the same build put 401 other cases and
-    both new ones at zero failures. Rather than leave a lowering nothing can
-    reach *and* an unexplained result behind it, `cwd` stays on the fallback and
-    the divergence is written down here (`docs` §13) for whoever wants a 16-bit
-    `idiv` translated.
+  - `cwd` is deliberately *not* translated: it writes `dx` alone, so the sign has
+    to be inserted into `rdx`, and the only sequence that contains it is a 16-bit
+    `idiv`, which is a fallback. A trial lowering, `asr w19, w0, #15` then
+    `bfxil x2, x19, #0, #16`, failed `check` because the lowering was wrong:
+    `asr` shifts bits 15..30 of `eax` down, which is the sign of `ax` only when
+    `eax` already sign-extends it. `sbfx w19, w0, #15, #1` replicates bit 15
+    alone, and with it the same `cwd` case passes (402 cases × 300 rounds,
+    0 failing). An earlier note here said the executed words differed from the
+    emitted ones. That was wrong: the harness stops a case at its first failing
+    round, so "1 failing" counts cases, not rounds.
 
 ## 12. Gotchas, each of which cost a session
 
+- **`check`'s "N failing" counts cases, not rounds.** A case stops at its first
+  bad round, and the `(round k)` in the `FAIL` line says which. "1 failing" says
+  nothing about the other 299 rounds.
 - **A constant address is not a literal-pool load.** `call` and the lookup
   table got a word cheaper per use by loading their fixed value with `ldr` from
   the unit's pool, so the same was tried for the constant iced folds into a
@@ -1010,8 +1011,7 @@ now, with `exec::cache::tests::a_second_address_space_does_not_inherit_cached_de
    million of them in one benchmark, §11) and that one is now two words plus the
    divide. Still on the fallback: the 8- and 16-bit forms (rare, and `ax`/`dx`
    shuffling for the byte case), and with them `cwd`, which only ever opens a
-   16-bit `idiv` — a trial lowering of it is recorded in §11, together with the
-   one divergence it showed that did not follow the code it emitted.
+   16-bit `idiv` — §11 records the two-word lowering to use if one is needed.
 4. **What else still falls back on a guest.** `7za` listing its usage is down
    to `Cpuid` alone (5), and `7za h -scrcsha256` over 32 MiB — which used to
    spend 21.9 s there — is down to 13: `Cpuid` five times and eight 16-bit
@@ -1093,7 +1093,7 @@ correctness gate is named.
 
 | gate | result |
 | --- | --- |
-| `./scripts/vm.sh check` | 399 instruction cases × 300 random states + 34 scenarios, 0 failing |
+| `./scripts/vm.sh check` | 403 instruction cases × 300 random states + 34 scenarios, 0 failing |
 | the same at `WIE_VM_GUARD=1` / `WIE_VM_EL0=0` | 35 / 33 scenarios, 0 failing |
 | `./scripts/vm.sh pe` | a real PE with its page protections, 39 pages in stage 1, ~35–46 ns per fault |
 | `gpr_check.py` (`WIE_CPU=vm`) | 1335 of 1335, 0 differences against Rosetta |
@@ -1219,3 +1219,57 @@ whose per-instruction profile is SHA-256 plus 7-Zip's own startup.
    ±4 GB where the guest image is 5.4 GB and up from there. What remains is to
    keep such a constant in a scratch register across a straight-line run, which
    no scratch register survives today.
+
+## 15. The boundary and start-up (2026-11-29)
+
+The kernels in §14 are one unit each and never leave the VM, so they could not
+show where real guests spent their time. `WIE_VM_STATS=1` now prints it: VM open,
+entries, `hv_vcpu_run` count and time, translation, stage-1 sync, fallback steps
+and demand faults.
+
+| cost found | change |
+| --- | --- |
+| 25–48 ms of stage-1 sync per process: the guest heaps commit 1 GiB, and every page got a descriptor | demand mapping. `Mirror::refresh` touches mapped pages only; a data abort maps 256 KiB around the fault (`Mirror::fault_in`) |
+| 70 % of translation in the two flag liveness passes | one fixed point over a resolved array (`a64::flags::backward`) |
+| up to 1 MiB of guest code copied per unit | `translate_from` reads 15 bytes per decoded instruction |
+| 370 903 fallbacks in `7za t`: `lea r32` with a 32-bit address size | translated |
+
+Two bugs of the old mirror came out on the way:
+
+- **Arenas were known by host address.** `mmap` returns a released arena's
+  address to the next one, so the guest could read the dead arena's pages.
+  `7za a -mx1` over a 4 MiB tree wrote a wrong archive in about half the runs
+  once the attach windows grew. Arenas now carry a serial, dead ones are
+  `hv_vm_unmap`ed and their guest-physical ranges reused. `vm.sh pe` runs 64
+  rounds of allocate, store, release; it fails at round 2 without the fix.
+- **The engine had the harness's flat window**: 128 MiB at guest address 0, so
+  an unmapped low address (a null pointer included) read zeroes. It is now
+  `Vm::map_flat`, which only the harness calls.
+
+Measured, wall time for the whole process, VM against the Cranelift JIT, same
+digest, archive or extracted bytes in every run (JIT: one run per job; VM: best
+of 5, of 8 for the threaded job):
+
+| `7za` job | JIT | VM |
+| --- | --- | --- |
+| `h -scrcsha256`, 32 MiB | 1.5 s | 0.13 s |
+| `a -mmt=1 -mx1`, 4 MiB | 4.2 s | 0.22 s |
+| `a -mmt=1`, 4 MiB | 27–30 s | 1.1 s |
+| `a -mx1`, 36 MiB, threaded | 58–67 s | 2.3 s |
+| `x`, `t` | 0.75 s | 0.06–0.07 s |
+
+Micro guests start in 8–13 ms against the JIT's 9–19 ms (`crt_hello` was 27 ms on
+the VM before). The kernels of §14 are unchanged.
+
+Open:
+
+- `mt_contention` is still slower than the JIT, 44 ms against 32 ms; not
+  explained.
+- A fault inside a unit reports the unit's entry as `rip`, with size 0
+  (`mt_worker_fault`: `0x140001000`, iced says `0x14000101a`). An SEH guest needs
+  the faulting instruction.
+- `PAGE_NOACCESS` pages are mapped readable: the mirror only looks at write.
+- `WIE_VM_EL0=0 ./scripts/vm.sh pe` hangs in the timed fault loop, here and at
+  `f65c972`.
+- iced's `effective_address` does not wrap a 32-bit address size, so the
+  differential harness cannot check `67h` forms with a 64-bit destination.
