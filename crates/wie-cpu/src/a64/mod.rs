@@ -13,7 +13,7 @@
 //! | `rax`..`r15`, in encoding order | `x0`..`x15`, never spilled |
 //! | `xmm0`..`xmm15` | `v0`..`v15` |
 //! | CF ZF SF OF | `!C` `Z` `N` `V` |
-//! | — | `x16`, `x17`, `x19`, `x30`, `v16` scratch; `sp` is the shadow return stack |
+//! | — | `x16`..`x23`, `x30`, `v16` scratch; `sp` is the shadow return stack |
 //!
 //! Carry is stored **inverted**, the convention of AArch64 `subs`, so `cmp`
 //! needs no fix-up. Producers with the other convention add a `cfinv`, and only
@@ -40,6 +40,10 @@
 //!   Translate it, fill slot [`table_slot`], and resume: the code retries.
 //! - [`EXIT_UNSUPPORTED`]: `x16` holds the address of an instruction outside
 //!   the supported subset. Nothing of it has run.
+//! - [`EXIT_INVALID_ACCESS`]: `x16` holds an address in the translator's own
+//!   half, which the guest may not touch; the immediate names the access.
+//! - [`EXIT_DIVIDE`]: `x16` holds the address of a `div`/`idiv` that would have
+//!   raised `#DE`; the immediate says which of the three cases it was.
 //! - On a fault in the guard pages around the shadow stack, reset `sp` to a
 //!   slot holding a guest address of `u64::MAX`, and retry.
 //! - Flushing the code cache must also clear the table and the shadow stack.
@@ -50,12 +54,106 @@ mod int;
 mod sse;
 mod translate;
 
-pub use translate::{TranslateError, Unit, translate};
+pub use translate::{PRES, PTMP, TranslateError, Unit, translate};
+
+/// Translated code runs at **EL0**, so an address in the translator's own half
+/// is refused by the stage-1 `AP[1]` bit rather than by a test in front of every
+/// access (plan §11). Two things follow: a guest access needs no guard, and the
+/// exit is `svc`, because `hvc` at EL0 is undefined in this VM.
+///
+/// On by default. `WIE_VM_EL0=0` runs the guest at EL1, which is still the only
+/// way to *write* the translator's half from guest code — the check suite's
+/// `el0_refuses_translator_writes` scenario pins both behaviours.
+#[must_use]
+pub fn el0_guest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("WIE_VM_EL0") {
+        Ok(value) => value != "0",
+        Err(_) => true,
+    })
+}
+
+/// `FLAGS` with `PF` and `AF` materialised from the record that translated code
+/// keeps in [`translate::PRES`] and [`translate::PTMP`].
+///
+/// Bit 0 is the odd parity of `PRES`'s low byte (the flag itself is inverted
+/// there, so `PF` is set when it is clear) and bit 1 is `AF`, bit 4 of
+/// `PRES ^ PTMP`. Every other bit of `FLAGS` is left alone. Idempotent: the
+/// record is only rewritten by a flag-setting instruction, so calling this at
+/// every stop is safe.
+#[must_use]
+pub fn materialise_flags(flags: u64, pres: u64, ptmp: u64) -> u64 {
+    let parity = u64::from((pres & 0xff).count_ones() & 1);
+    let af = (pres ^ ptmp) >> 4 & 1;
+    (flags & !3) | parity | (af << 1)
+}
+
+/// A record ([`translate::PRES`], [`translate::PTMP`]) that materialises back to
+/// `flags`'s low two bits.
+///
+/// The host keeps the guest's flags in the record, not only in `FLAGS`: after
+/// anything writes `FLAGS` from outside — the fallback interpreter's `RFLAGS`,
+/// a restored thread context — the record has to describe them, or the next
+/// [`materialise_flags`] would put an older instruction's `PF`/`AF` there.
+#[must_use]
+pub fn seed_record(flags: u64) -> (u64, u64) {
+    (flags & 1, (flags >> 1 & 1) << 4)
+}
+
+/// The word that leaves translated code with `kind` in its immediate: `svc` at
+/// EL0, `hvc` at EL1.
+#[must_use]
+pub fn trap(kind: u16) -> u32 {
+    if el0_guest() {
+        asm::svc(u32::from(kind))
+    } else {
+        asm::hvc(u32::from(kind))
+    }
+}
 
 /// `hvc` immediate: translate the guest address in `x16`.
 pub const EXIT_LOOKUP: u16 = 1;
 /// `hvc` immediate: the instruction at `x16` is not supported.
 pub const EXIT_UNSUPPORTED: u16 = 2;
+/// `hvc` immediate: the access at the address in `x16` names translator
+/// memory, not guest memory, so it faults instead of reading or writing it.
+///
+/// The immediate carries the access rather than spending a register on it:
+/// bits 4-6 hold the size (`1 << n` bytes, so 1 to 16) and bit 8 is set for a
+/// store.
+pub const EXIT_INVALID_ACCESS: u16 = 3;
+
+/// `hvc` immediate: a division x86 faults on. AArch64 divides quietly, so the
+/// translated quotient and divisor are checked and this exit carries the
+/// reason: bits 4-5 are 1 for a zero divisor, 2 for an unsigned quotient that
+/// does not fit and 3 for a signed one.
+pub const EXIT_DIVIDE: u16 = 4;
+
+/// The `hvc` immediate for an [`EXIT_DIVIDE`] exit.
+#[must_use]
+pub fn divide_error(reason: u16) -> u16 {
+    EXIT_DIVIDE | reason << 4
+}
+
+/// Why a division faults: `1` a zero divisor, `2` an unsigned quotient that
+/// does not fit, `3` a signed one.
+#[must_use]
+pub fn decode_divide(code: u16) -> u16 {
+    (code >> 4) & 0b11
+}
+
+/// The `hvc` immediate for an [`EXIT_INVALID_ACCESS`] exit of `bytes` bytes.
+#[must_use]
+pub fn invalid_access(bytes: u32, store: bool) -> u16 {
+    EXIT_INVALID_ACCESS | (bytes.trailing_zeros() as u16 & 0b111) << 4 | u16::from(store) << 8
+}
+
+/// Access size in bytes, and whether it was a store, out of an
+/// [`EXIT_INVALID_ACCESS`] immediate.
+#[must_use]
+pub fn decode_invalid_access(code: u16) -> (i32, bool) {
+    (1 << ((code >> 4) & 0b111), code & 0x100 != 0)
+}
 
 /// The lookup table has `1 << TABLE_BITS` slots of 16 bytes: guest, then host.
 pub const TABLE_BITS: u32 = 16;
@@ -64,4 +162,19 @@ pub const TABLE_BITS: u32 = 16;
 #[must_use]
 pub fn table_slot(guest: u64) -> u64 {
     (guest ^ (guest >> TABLE_BITS)) & ((1 << TABLE_BITS) - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seeded_record_materialises_back_to_the_same_flags() {
+        for flags in 0..8_u64 {
+            let (pres, ptmp) = seed_record(flags);
+            assert_eq!(materialise_flags(flags, pres, ptmp) & 3, flags & 3);
+            // And the bits above them are the caller's: `DF` lives in bit 2.
+            assert_eq!(materialise_flags(flags | 0b100, pres, ptmp) & 0b100, 0b100);
+        }
+    }
 }
