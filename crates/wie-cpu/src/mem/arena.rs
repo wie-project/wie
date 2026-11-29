@@ -338,10 +338,21 @@ impl ArenaSet {
     /// True when every host frame in `[address, end)` is at the `mmap` default
     /// (RW): never touched (absent from the per-frame cache) or explicitly RW.
     ///
-    /// Pure cache lookups — no syscalls. Used by `sync_host_protect`'s fast
-    /// path to skip the per-frame walk when the whole span is fresh RW: if any
-    /// frame was ever tightened (cached as non-RW), the fast path must not
+    /// Answered per arena, not per frame: the per-frame cache on each
+    /// [`MmapArena`] is only populated after a successful `mprotect`, so an
+    /// arena with an empty cache has never had a frame tightened and *all* of
+    /// its frames are still at the `mmap` default. A span over fresh arenas —
+    /// the 512 MiB process heap + shadow at session init — is therefore
+    /// answered in O(#arenas) instead of walking every 16 KiB host frame
+    /// (32768 arena + hash lookups for the heap alone). Only arenas holding at
+    /// least one cached frame fall back to the per-frame walk, restricted to
+    /// the portion of the span they cover, so the answer stays exact once any
+    /// frame was ever tightened (cached as non-RW): the fast path must then not
     /// skip, because the host mapping may still be tighter than RW.
+    ///
+    /// Any part of the span that no arena covers (unmapped head, tail, or gap)
+    /// also answers `false`, so `sync_host_protect`'s fast path hands the span
+    /// to its slow path — which skips unmapped VAs itself.
     pub(super) fn span_all_frames_default_rw(&self, address: u64, end: u64) -> bool {
         if end <= address {
             return true;
@@ -358,21 +369,51 @@ impl ArenaSet {
         if host_ps == 0 {
             return false;
         }
+        // One guard for the whole walk: it only reads arena bounds and per-frame
+        // caches, never mutates (the old per-frame path re-took this guard for
+        // every 16 KiB frame — part of the measured 0.44 ms).
+        let arenas = self.read_arenas();
+        // Largest arena base ≤ `address`: arenas before it end at or below that
+        // base, so none of them can cover `address`. `None` means nothing maps
+        // at or below `address` — the span starts unmapped.
+        let mut idx = match Self::candidate_index(&arenas, address) {
+            None => return false,
+            Some(i) => i,
+        };
         let mut va = address;
         while va < end {
-            let Some(arena_base) = self.arena_guest_base_for_va(va) else {
-                return false;
+            let Some(arena) = arenas.get(idx) else {
+                return false; // no arena left: the tail of the span is unmapped
             };
-            let off = va.saturating_sub(arena_base);
-            let frame_guest = arena_base.saturating_add(align_down(off, host_ps));
-            if self.frame_host_prot(frame_guest).unwrap_or(rw) != rw {
-                return false;
+            idx = idx.saturating_add(1);
+            let base = arena.guest_base();
+            let arena_end = arena.guest_end();
+            if arena_end <= va {
+                continue; // the candidate arena ends before the span: try the next
             }
-            let next = frame_guest.saturating_add(host_ps);
-            if next <= va {
-                return false;
+            if base > va {
+                return false; // gap `[va, min(base, end))` is unmapped
             }
-            va = next;
+            // The arena covers `[va, min(end, arena_end))`. With an empty cache
+            // every frame of it is default RW — the portion is answered without
+            // touching any frame.
+            if !arena.host_prot.is_empty() {
+                let hi = arena_end.min(end);
+                let mut fva = va;
+                while fva < hi {
+                    let off = fva - base;
+                    let frame_guest = base.saturating_add(align_down(off, host_ps));
+                    if arena.host_prot.get(&frame_guest).copied().unwrap_or(rw) != rw {
+                        return false;
+                    }
+                    let next = frame_guest.saturating_add(host_ps);
+                    if next <= fva {
+                        return false;
+                    }
+                    fva = next;
+                }
+            }
+            va = arena_end.min(end);
         }
         true
     }
@@ -838,5 +879,93 @@ mod tests {
         let (addr, end) = check_map_args(base, 0x1000).expect("args");
         set.map_range(addr, end, 0x1000, 7).expect("map high");
         assert!(set.page_data_ptr(base >> 12).is_some());
+    }
+
+    /// Host page size, sized like `span_all_frames_default_rw` uses it: frames
+    /// are anchored at each arena's guest base, so `mprotect_guest_range` only
+    /// tightens offsets that are multiples of this.
+    fn test_host_page_size() -> u64 {
+        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if n > 0 {
+            u64::try_from(n).unwrap_or(0x1000)
+        } else {
+            0x1000
+        }
+    }
+
+    /// Tightening one host frame flips exactly the spans that cover it; a
+    /// span stopping short of the frame stays true, and widening the frame
+    /// back to RW (cache keeps the widened entry) answers true again.
+    #[test]
+    fn tightened_frame_flips_only_spans_covering_it() {
+        let mut set = ArenaSet::new();
+        let host_ps = test_host_page_size();
+        let size = usize::try_from(4 * host_ps).expect("size");
+        let (a, e) = check_map_args(0x40_0000, size).expect("args");
+        set.map_range(a, e, size, 7).expect("map");
+        assert!(set.span_all_frames_default_rw(a, e));
+        assert!(set.span_all_frames_default_rw(a, a), "empty span");
+
+        let frame = a + host_ps; // second host frame of the arena
+        let ps = usize::try_from(host_ps).expect("ps");
+        set.mprotect_guest_range(frame, ps, libc::PROT_READ)
+            .expect("tighten");
+        assert!(!set.span_all_frames_default_rw(a, e));
+        assert!(set.span_all_frames_default_rw(a, frame));
+        assert!(!set.span_all_frames_default_rw(frame, e));
+
+        set.mprotect_guest_range(frame, ps, libc::PROT_READ | libc::PROT_WRITE)
+            .expect("widen");
+        assert!(set.span_all_frames_default_rw(a, e));
+    }
+
+    /// A span covering several arenas is answered per arena: fresh arenas
+    /// (empty caches) cost no per-frame walk, one tightened frame anywhere in
+    /// the span turns the whole-span answer false, and untouched sibling
+    /// arenas stay true on their own.
+    #[test]
+    fn multi_arena_span_answers_per_arena_cache() {
+        let mut set = ArenaSet::new();
+        let host_ps = test_host_page_size();
+        let size = usize::try_from(2 * host_ps).expect("size");
+        let (a1, e1) = check_map_args(0x50_0000, size).expect("args1");
+        set.map_range(a1, e1, size, 7).expect("map1");
+        let (a2, e2) = check_map_args(e1, size).expect("args2"); // adjacent
+        set.map_range(a2, e2, size, 7).expect("map2");
+        assert_eq!(set.arena_count(), 2);
+        assert!(set.span_all_frames_default_rw(a1, e2));
+
+        let ps = usize::try_from(host_ps).expect("ps");
+        set.mprotect_guest_range(a1, ps, libc::PROT_READ)
+            .expect("tighten");
+        assert!(!set.span_all_frames_default_rw(a1, e2));
+        assert!(set.span_all_frames_default_rw(a2, e2));
+        assert!(set.span_all_frames_default_rw(a1 + host_ps, e1));
+    }
+
+    /// Unmapped VAs are not "default RW": a span with an unmapped head, tail,
+    /// or gap must answer false so the caller takes its slow path.
+    #[test]
+    fn spans_over_unmapped_vas_answer_false() {
+        let mut set = ArenaSet::new();
+        let (a1, e1) = check_map_args(0x60_0000, 0x1000).expect("args1");
+        set.map_range(a1, e1, 0x1000, 7).expect("map1");
+        let (a2, e2) = check_map_args(0x70_0000, 0x1000).expect("args2");
+        set.map_range(a2, e2, 0x1000, 7).expect("map2");
+        assert!(set.span_all_frames_default_rw(a1, e1));
+        assert!(set.span_all_frames_default_rw(a2, e2));
+        assert!(
+            !set.span_all_frames_default_rw(a1, e2),
+            "gap between arenas"
+        );
+        assert!(!set.span_all_frames_default_rw(e1, a2), "inside the gap");
+        assert!(
+            !set.span_all_frames_default_rw(a1 - 0x1000, e1),
+            "unmapped head"
+        );
+        assert!(
+            !set.span_all_frames_default_rw(a2, e2 + 0x1000),
+            "unmapped tail"
+        );
     }
 }
