@@ -7,9 +7,9 @@
 //! this module owns the worker loop, the shared `ProcessConfig` /
 //! `ProcessResources`, and the spawn/join lifecycle.
 
-use crate::hooks::SoftApiTable;
+use crate::hooks::{ResolvedFakeApi, SoftApiTable};
 use crate::memory::RuntimeMemoryLayout;
-use crate::quantum::{QuantumCore, QuantumHooks, Step, finish_tid};
+use crate::quantum::{QuantumCore, QuantumHooks, Step, dispatch_worker_policy, finish_tid};
 use crate::session::GuestTid;
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -211,6 +211,120 @@ pub(crate) struct LockWaitSnapshot {
     pub presenter_total_ns: u64,
     /// Largest single presenter-side wait (ns).
     pub presenter_max_ns: u64,
+}
+
+// ── Worker engine wall-time accounting ────────────────────────────────
+
+/// Worker-engine wall-time accumulators behind the `WIE_RUNTIME_PROFILE`
+/// `workers:` report line.
+///
+/// The session profile's `emu_ms` / `handler_ms` fold the PRIMARY engine only
+/// (the pump hooks are the primary's), so a multithreaded guest's worker
+/// engines were invisible: `mt_stress` reported ~24 ms of wall with ~0.5 ms
+/// accounted, the workers' whole busy time hiding inside the primary's
+/// `idle_residency_ms`. Each worker's quantum loop records its emu / resolve /
+/// handler / park wall into this shared accumulator (the same shape as
+/// [`LockWaitStats`]) and the profile folds the snapshot out of it the same
+/// way it folds the lock-wait numbers.
+///
+/// Relaxed atomics on purpose: the numbers are diagnostics, workers publish
+/// from their own threads concurrently with the report's snapshot read, and
+/// each counter is monotonic so a torn read costs at most one quantum of
+/// latency, never a wrong total.
+#[derive(Debug, Default)]
+pub(crate) struct WorkerTimeStats {
+    /// Profiling gate (armed with the session's `profile_enabled`).
+    enabled: AtomicBool,
+    /// Accumulated guest-quantum (`run_until_stop`) wall across worker
+    /// engines, the workers' share of what `emu_ms` reports for the primary.
+    emu_ns: AtomicU64,
+    /// Accumulated fake-API resolve wall across worker engines.
+    resolve_ns: AtomicU64,
+    /// Accumulated handler/dispatch wall across worker engines (the
+    /// `QuantumHooks::dispatch` body; heap-fast handlers are not charged, the
+    /// same convention the primary's `handler_ms` follows).
+    handler_ns: AtomicU64,
+    /// Accumulated park wall across worker engines — the worker-side idle
+    /// residency (WaitObject / CS / pthread / Sleep parks).
+    park_ns: AtomicU64,
+    /// Worker host stops (fake-API resolutions on worker engines).
+    stops: AtomicU64,
+}
+
+impl WorkerTimeStats {
+    /// Fresh, disabled accumulator (no timing until the session enables it).
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arm or disarm the timing gate.
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether worker timing is active (the per-quantum gate).
+    #[must_use]
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Record one worker emu quantum of `ns` wall nanoseconds.
+    pub(crate) fn add_emu(&self, ns: u128) {
+        self.emu_ns
+            .fetch_add(u64::try_from(ns).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// Record one worker fake-API resolve of `ns` wall nanoseconds.
+    pub(crate) fn add_resolve(&self, ns: u128) {
+        self.resolve_ns
+            .fetch_add(u64::try_from(ns).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// Record one worker handler dispatch of `ns` wall nanoseconds.
+    pub(crate) fn add_handler(&self, ns: u128) {
+        self.handler_ns
+            .fetch_add(u64::try_from(ns).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// Record one worker park of `ns` wall nanoseconds.
+    pub(crate) fn add_park(&self, ns: u128) {
+        self.park_ns
+            .fetch_add(u64::try_from(ns).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// Count one worker host stop (fake-API resolution).
+    pub(crate) fn add_stop(&self) {
+        self.stops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Relaxed snapshot of all accumulators (no lock taken).
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> WorkerTimeSnapshot {
+        WorkerTimeSnapshot {
+            emu_ns: self.emu_ns.load(Ordering::Relaxed),
+            resolve_ns: self.resolve_ns.load(Ordering::Relaxed),
+            handler_ns: self.handler_ns.load(Ordering::Relaxed),
+            park_ns: self.park_ns.load(Ordering::Relaxed),
+            stops: self.stops.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Point-in-time copy of the worker-engine wall-time accumulators (read for
+/// the report).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WorkerTimeSnapshot {
+    /// Accumulated worker emu wall nanoseconds.
+    pub emu_ns: u64,
+    /// Accumulated worker resolve wall nanoseconds.
+    pub resolve_ns: u64,
+    /// Accumulated worker handler wall nanoseconds.
+    pub handler_ns: u64,
+    /// Accumulated worker park wall nanoseconds.
+    pub park_ns: u64,
+    /// Worker host stops.
+    pub stops: u64,
 }
 
 /// Track the largest observed wait in `slot` (relaxed CAS loop).
@@ -468,6 +582,9 @@ pub(crate) struct ProcessResources {
     /// Lock-free `shared_winapi` wait accumulators (Task 7). Shared with
     /// worker threads at spawn and with the presenter's `GuestHandle`.
     pub(crate) lock_wait_stats: Arc<LockWaitStats>,
+    /// Lock-free worker-engine wall-time accumulators (the `WIE_RUNTIME_PROFILE`
+    /// `workers:` line). Shared with every worker thread at spawn.
+    pub(crate) worker_time: Arc<WorkerTimeStats>,
     /// Guest message queue behind its own mutex — host input posts through
     /// this without ever locking `shared_winapi`.
     pub shared_message_queue: Arc<Mutex<wie_winapi::port::MessageQueue>>,
@@ -619,6 +736,7 @@ impl ProcessResources {
         let guest_mem = self.guest_mem.clone();
         let shared_vm = self.shared_vm.clone();
         let lock_wait_stats = Arc::clone(&self.lock_wait_stats);
+        let worker_time = Arc::clone(&self.worker_time);
         let worker_teb_pool = Arc::clone(&self.worker_teb_pool);
         // Every worker TEB points at the one process PEB, which lives in the
         // spare upper half of the primary TEB page (see session init).
@@ -673,6 +791,7 @@ impl ProcessResources {
             let heap = Arc::clone(&shared_heap);
             let cfg = Arc::clone(&config);
             let stats = Arc::clone(&lock_wait_stats);
+            let timing = Arc::clone(&worker_time);
             let pool = Arc::clone(&worker_teb_pool);
             let early_winapi = Arc::clone(&shared_winapi);
             let early_stats = Arc::clone(&lock_wait_stats);
@@ -707,7 +826,9 @@ impl ProcessResources {
                         lock(&pool).release(teb);
                         return;
                     }
-                    worker_main(engine, winapi, heap, cfg, tid, stats, teb, pool, cpu_stats);
+                    worker_main(
+                        engine, winapi, heap, cfg, tid, stats, teb, pool, cpu_stats, timing,
+                    );
                 });
             match handle {
                 Ok(handle) => {
@@ -760,12 +881,17 @@ fn join_workers_impl(
 /// Worker-side `QuantumHooks`: the default impls already encode worker
 /// behavior (no journaling, no callbacks, yield on pure compute); this
 /// struct only adds the worker-specific run-fault exits (pthread return
-/// trampoline, ret-to-0, hard faults) and the per-activation GS-base
-/// re-affirmation.
+/// trampoline, ret-to-0, hard faults), the per-activation GS-base
+/// re-affirmation, and the `WIE_RUNTIME_PROFILE` worker-engine timing.
 struct WorkerHooks {
     tid: u32,
     /// Guest VA of THIS worker's TEB page (its GS base).
     teb_va: u64,
+    /// Shared worker-engine wall-time accumulators (`WIE_RUNTIME_PROFILE`).
+    /// The gate is armed by the session; every override below reads it before
+    /// touching a clock, so an unarmed run pays one relaxed atomic load per
+    /// quantum and nothing else.
+    timing: Arc<WorkerTimeStats>,
 }
 
 impl QuantumHooks for WorkerHooks {
@@ -781,6 +907,44 @@ impl QuantumHooks for WorkerHooks {
     ) -> Result<Option<Step>> {
         core.engine().set_gs_base(self.teb_va);
         Ok(None)
+    }
+
+    /// Per-quantum timing observations for the `WIE_RUNTIME_PROFILE` workers
+    /// line — the same measurements the primary's pump hooks feed its
+    /// `emu_ms` / `resolve_ms` / `host_stops` with, accumulated per worker
+    /// engine instead of per session.
+    fn wants_timing(&self) -> bool {
+        self.timing.enabled()
+    }
+
+    fn on_emu_time(&mut self, _core: &mut QuantumCore<'_>, ns: u128) {
+        self.timing.add_emu(ns);
+    }
+
+    fn on_resolved(&mut self, _core: &mut QuantumCore<'_>, ns: u128) {
+        self.timing.add_resolve(ns);
+        self.timing.add_stop();
+    }
+
+    /// Worker dispatch, timed: the policy is the trait default (shared with
+    /// `dispatch_worker_policy` so it cannot drift); this override only adds
+    /// the wall clock the primary's `handler_ms` equivalent needs. Heap-fast
+    /// handlers bypass `dispatch` and are not charged — the same convention
+    /// the primary's handler accounting follows.
+    fn dispatch(
+        &mut self,
+        core: &mut QuantumCore<'_>,
+        guard: OrderedState<'_>,
+        resolved: &ResolvedFakeApi,
+        hook_address: u64,
+        api_index: usize,
+    ) -> Result<Step> {
+        let t0 = self.timing.enabled().then(Instant::now);
+        let step = dispatch_worker_policy(core, guard, resolved, hook_address, api_index);
+        if let Some(t0) = t0 {
+            self.timing.add_handler(t0.elapsed().as_nanos());
+        }
+        step
     }
 
     fn on_run_fault(
@@ -978,6 +1142,7 @@ fn worker_main(
     teb: wie_cpu::PerThreadTeb,
     worker_teb_pool: Arc<Mutex<WorkerTebPool>>,
     cpu_stats: WorkerCpuStats,
+    worker_time: Arc<WorkerTimeStats>,
 ) {
     let engine = run_worker(
         engine,
@@ -988,6 +1153,7 @@ fn worker_main(
         lock_wait_stats,
         teb,
         cpu_stats,
+        Arc::clone(&worker_time),
     );
     // Last publish before the engine dies: this is what makes a *finished*
     // worker's work visible to the session profile (the common case — a guest
@@ -1019,6 +1185,7 @@ fn run_worker(
     lock_wait_stats: Arc<LockWaitStats>,
     teb: wie_cpu::PerThreadTeb,
     cpu_stats: WorkerCpuStats,
+    worker_time: Arc<WorkerTimeStats>,
 ) -> Box<dyn CpuEngine> {
     if crate::knobs::mt_debug() {
         tracing::error!("[mt] worker_main start tid={tid:#x} teb={:#x}", teb.va());
@@ -1076,6 +1243,7 @@ fn run_worker(
     let mut hooks = WorkerHooks {
         tid,
         teb_va: teb.va(),
+        timing: Arc::clone(&worker_time),
     };
     loop {
         let step = match core.step(&mut hooks) {
@@ -1103,11 +1271,17 @@ fn run_worker(
                 // Block outside the WinAPI lock. The primary's drain covers
                 // CreateThread spawns for the whole process, so the worker
                 // passes no-op drains; `process_dying` mid-wait finishes the
-                // thread (joiners never hang).
+                // thread (joiners never hang). Parked wall time is the
+                // worker-side idle residency for the `WIE_RUNTIME_PROFILE`
+                // workers line.
+                let park_t0 = worker_time.enabled().then(Instant::now);
                 let api_result = core.park(reason, &mut || {}, &mut || {
                     let st = lock_wait(&shared_winapi, &lock_wait_stats);
                     finish_tid(&st, tid, 1);
                 });
+                if let Some(t0) = park_t0 {
+                    worker_time.add_park(t0.elapsed().as_nanos());
+                }
                 if let Some(result) = api_result {
                     let st = lock_wait(&shared_winapi, &lock_wait_stats);
                     if st.is_process_dying() {
@@ -1145,7 +1319,7 @@ fn run_worker(
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::as_conversions)]
 mod tests {
-    use super::{LockWaitStats, WorkerTebPool, lock, lock_timed, lock_wait};
+    use super::{LockWaitStats, WorkerTebPool, WorkerTimeStats, lock, lock_timed, lock_wait};
     use crate::memory::DEFAULT_LAYOUT;
     use crate::mt_runtime::{ProcessConfig, ProcessResources};
     use crate::session::GuestTid;
@@ -1276,6 +1450,7 @@ mod tests {
             shared_winapi: Arc::new(Mutex::new(winapi_state)),
             shared_heap: heap,
             lock_wait_stats: Arc::new(LockWaitStats::new()),
+            worker_time: Arc::new(WorkerTimeStats::new()),
             shared_message_queue: Arc::new(Mutex::new(wie_winapi::port::MessageQueue::default())),
             worker_joins: Vec::new(),
             worker_teb_pool: Arc::new(Mutex::new(test_pool())),
