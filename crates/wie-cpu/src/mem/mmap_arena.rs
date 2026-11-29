@@ -13,6 +13,8 @@ pub struct MmapArenaBackend {
     arenas: ArenaSet,
 }
 
+use super::arena::HostExtent;
+
 impl Default for MmapArenaBackend {
     fn default() -> Self {
         Self::new()
@@ -80,6 +82,13 @@ impl MmapArenaBackend {
         prot: i32,
     ) -> Result<(), ()> {
         self.arenas.mprotect_guest_range(address, size, prot)
+    }
+}
+
+impl MmapArenaBackend {
+    /// See [`ArenaSet::host_extent`].
+    pub(crate) fn host_extent(&self, va: u64) -> Option<HostExtent> {
+        self.arenas.host_extent(va)
     }
 }
 

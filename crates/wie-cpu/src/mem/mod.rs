@@ -257,6 +257,11 @@ impl GuestMemory {
         Some((host as usize, writable))
     }
 
+    /// The host mapping behind `va`.
+    pub(crate) fn host_extent(&self, va: u64) -> Option<arena::HostExtent> {
+        self.backend.host_extent(va)
+    }
+
     /// Committed guest VA ranges inside `[va, end)`, page aligned.
     pub(crate) fn committed_ranges(&self, va: u64, end: u64) -> Vec<(u64, u64)> {
         self.pages
