@@ -216,9 +216,7 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
             // its saturation are both exercised.
             let shift_by_xmm = matches!(
                 name.split(' ').next(),
-                Some(
-                    "psllw" | "pslld" | "psllq" | "psrlw" | "psrld" | "psrlq" | "psraw" | "psrad"
-                )
+                Some("psllw" | "pslld" | "psllq" | "psrlw" | "psrld" | "psrlq" | "psraw" | "psrad")
             ) && name.ends_with(",xmm1");
             if shift_by_xmm {
                 xmm[1] = u128::from(random.next() % 80);
