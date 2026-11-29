@@ -1,7 +1,8 @@
 //! The smallest Hypervisor.framework machine that runs translated code at EL1.
 //!
-//! The lower half of the address space is the guest's: 128 MiB, identity
-//! mapped with 4 KiB pages. The upper half holds what the translator owns
+//! The lower half of the address space is the guest's, in 4 KiB pages: a
+//! [`crate::vm::Mirror`] fills it for an engine, [`Vm::map_flat`] and
+//! [`Vm::map_guest`] for the harness. The upper half holds what the translator owns
 //! (vectors, lookup table, shadow return stack, code cache), clear of every
 //! user-mode address. x86 memory ordering is on, and any fault is an exit.
 //!
@@ -147,6 +148,7 @@ pub const IPA_GRANULE: u64 = 0x4000;
 unsafe extern "C" {
     fn hv_vm_create(config: *const c_void) -> i32;
     fn hv_vm_map(uva: *mut c_void, ipa: u64, size: usize, flags: u64) -> i32;
+    fn hv_vm_unmap(ipa: u64, size: usize) -> i32;
     fn hv_vcpu_create(vcpu: *mut u64, exit: *mut *const ExitInfo, config: *const c_void) -> i32;
     fn hv_vcpu_run(vcpu: u64) -> i32;
     fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> i32;
@@ -260,6 +262,14 @@ fn release_slot(slots: &AtomicU32, slot: u32) {
     slots.fetch_and(!(1 << slot), Ordering::Release);
 }
 
+/// Where the host side of the boundary spends its time, for `WIE_VM_STATS`.
+#[derive(Default)]
+pub struct Cost {
+    pub open_ns: u64,
+    pub runs: u64,
+    pub run_ns: u64,
+}
+
 /// One vCPU on top of the shared machine, bound to the thread that created it.
 pub struct Vm {
     shared: Arc<VmShared>,
@@ -270,6 +280,9 @@ pub struct Vm {
     exit: *const ExitInfo,
     /// The [`VmShared::stage1`] generation this vCPU's TLB is up to date with.
     stage1_seen: u64,
+    pub cost: Cost,
+    /// `WIE_VM_STATS` is set: only then is the clock read around every run.
+    timed: bool,
 }
 
 unsafe fn anon(len: u64) -> Result<*mut u8, String> {
@@ -304,6 +317,7 @@ impl Vm {
     /// Hypervisor.framework refused a VM, a mapping, or a vCPU — the binary is
     /// most likely missing the `com.apple.security.hypervisor` entitlement.
     pub fn new() -> Result<Self, String> {
+        let begun = std::time::Instant::now();
         // SAFETY: plain FFI with a null configuration, which selects the
         // default 16 KiB intermediate-physical granule (see `attach_host`).
         unsafe {
@@ -327,6 +341,7 @@ impl Vm {
         vm.build_tables();
         vm.build_vectors();
         vm.build_vector_stubs();
+        vm.cost.open_ns = u64::try_from(begun.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok(vm)
     }
 
@@ -350,6 +365,8 @@ impl Vm {
             vcpu: 0,
             exit: std::ptr::null(),
             stage1_seen: shared.stage1.load(Ordering::Acquire),
+            cost: Cost::default(),
+            timed: std::env::var_os("WIE_VM_STATS").is_some(),
         };
         if let Err(e) = vm.bring_up() {
             release_slot(&shared.slots, slot);
@@ -590,6 +607,24 @@ impl Vm {
         }
     }
 
+    /// Take `[ipa, ipa + len)` back out of the `GuestMemory` physical window.
+    pub fn detach_host(&mut self, ipa: u64, len: u64) -> Result<(), String> {
+        // SAFETY: only names guest-physical addresses.
+        check(
+            unsafe { hv_vm_unmap(ipa, len as usize) },
+            "hv_vm_unmap (GuestMemory arena)",
+        )
+    }
+
+    /// Map host memory at a guest-physical range [`Vm::detach_host`] freed.
+    pub fn attach_host_at(&mut self, host: *mut u8, ipa: u64, len: u64) -> Result<(), String> {
+        // SAFETY: `host` is a live mapping of `len` bytes owned by the caller.
+        check(
+            unsafe { hv_vm_map(host.cast(), ipa, len as usize, 7) },
+            "hv_vm_map (GuestMemory arena)",
+        )
+    }
+
     /// Attach a host run to the `GuestMemory` physical window and return the
     /// IPA of its first page.
     ///
@@ -694,8 +729,15 @@ impl Vm {
         unsafe { std::slice::from_raw_parts_mut(self.shared.image.add(at as usize), len) }
     }
 
-    fn build_tables(&mut self) {
+    /// Identity-map the flat arena at guest address 0, for the harness, which
+    /// owns all its guest memory. An engine must not: its guest addresses are
+    /// [`crate::GuestMemory`]'s, and one that is not mapped has to fault rather
+    /// than read this arena's zeroes.
+    pub fn map_flat(&mut self) {
         self.map_pages(LOWER_TABLES, 0, 0, MEM_SIZE, false);
+    }
+
+    fn build_tables(&mut self) {
         // Everything but the shadow stack is read-only to the guest: a stray
         // store through an upper address faults instead of patching code. The
         // pages around the stack stay unmapped.
@@ -810,7 +852,9 @@ impl Vm {
     pub fn invalidate_stage1(&mut self) -> Result<(), String> {
         self.publish_stage1();
         self.stage1_seen = self.shared.stage1.load(Ordering::Acquire);
-        self.tlbi_all()
+        // Not `tlbi_all`: a demand fault gets here between the abort and the
+        // retry, and the address being retried is in `x16`.
+        self.flush_tlb_here()
     }
 
     /// Publish that a page descriptor changed, without flushing this vCPU —
@@ -1037,6 +1081,7 @@ impl Vm {
             self.stage1_seen = stage1;
             self.flush_tlb_here()?;
         }
+        let begun = self.timed.then(std::time::Instant::now);
         let syndrome = loop {
             // SAFETY: `vcpu` belongs to this thread; `exit` points at the
             // structure Hypervisor.framework fills for it.
@@ -1057,6 +1102,10 @@ impl Vm {
             }
             break info.syndrome & 0xffff;
         };
+        self.cost.runs += 1;
+        if let Some(begun) = begun {
+            self.cost.run_ns += u64::try_from(begun.elapsed().as_nanos()).unwrap_or(0);
+        }
         if syndrome == FAULT_HVC {
             let esr = self.sys(ESR_EL1)?;
             // At EL0 the guest's exit is an `svc`, relayed through the vector
