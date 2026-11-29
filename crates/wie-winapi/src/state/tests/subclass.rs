@@ -159,6 +159,78 @@ fn test_edit_subclass_wm_keydown_bridges_to_guest_subclass_first() {
 }
 
 #[test]
+fn test_edit_subclass_send_bridges_to_the_subclass_first() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let (_, edit) = push_multiline_edit(&mut state, "ab\ncd");
+    subclass_edit(&mut engine, &mut state, edit);
+
+    // A SEND to a subclassed control enters the subclass proc, exactly as a
+    // posted message does: subclassing REPLACES the window proc, so every
+    // message arrives there first and the guest forwards what it does not
+    // handle through CallWindowProcW. Notepad's `EDIT_WndProc` is what keeps
+    // the title star and the Ln/Col readout honest, and it forwards each
+    // message it is sent (measured: 336 `CallWindowProcW` per 20 typed
+    // characters). Running the host default in its place would be cheaper by
+    // ~24 us a message and would silently stop running guest code, so the
+    // bridge is required — `dispatch_control_proc` decides it on
+    // GWLP_WNDPROC, not on the recorded original.
+    write_regs(
+        &mut engine,
+        edit,
+        u64::from(crate::user32::EM_GETLINECOUNT),
+        0,
+        0,
+        0,
+    );
+    let error = crate::user32::message::handle_send_message_w(&mut HandlerContext::new(
+        &mut engine,
+        default_env(),
+        &mut state,
+    ))
+    .expect_err("a sent message must reach the guest subclass proc");
+    let signal = error
+        .downcast_ref::<WinApiControlSignal>()
+        .expect("control signal");
+    assert!(
+        matches!(
+            signal,
+            WinApiControlSignal::GuestCallbackRequested { request }
+                if request.callback_address == GUEST_SUBCLASS
+                    && request.message == crate::user32::EM_GETLINECOUNT
+                    && request.window_handle == edit
+        ),
+        "the subclass proc must see the sent message, got {signal:?}"
+    );
+
+    // An UN-subclassed control keeps the in-process host dispatch: nothing of
+    // the guest's is skipped when there is no guest proc. Its own state, so
+    // the subclass installed above cannot leak into it through the shared
+    // edit handle.
+    let mut stock_engine = test_engine();
+    let mut stock_state = default_winapi_state();
+    let (_, stock) = push_multiline_edit(&mut stock_state, "ab\ncd");
+    write_regs(
+        &mut stock_engine,
+        stock,
+        u64::from(crate::user32::EM_GETLINECOUNT),
+        0,
+        0,
+        0,
+    );
+    let lines = crate::user32::message::handle_send_message_w(&mut HandlerContext::new(
+        &mut stock_engine,
+        default_env(),
+        &mut stock_state,
+    ))
+    .expect("a stock control is dispatched in-process");
+    assert_eq!(
+        lines.return_value, 2,
+        "SendMessageW returns the host control dispatch's LRESULT"
+    );
+}
+
+#[test]
 fn test_edit_subclass_callwindowproc_runs_host_default_dispatch() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
