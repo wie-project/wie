@@ -112,6 +112,31 @@ pub(super) fn write_fragment(
     {
         *slot = z;
     }
+    shade_and_store(ctx, index, px, py, z, r, g, b, a, u, v, linear, varyings);
+}
+
+/// Compute one fragment's color (shader / texture / fixed-function) and
+/// blend + store it at `index` — the tail of [`write_fragment`], shared with
+/// the NEON span path in `raster.rs` (`spans_neon` runs its own vectorized
+/// bounds/depth stages and calls this per surviving pixel).
+// The pixel is already bounds-checked and depth-tested by the caller; the
+// depth write for passing pixels is also the caller's job.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shade_and_store(
+    ctx: &mut GlCtx,
+    index: usize,
+    px: i32,
+    py: i32,
+    z: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    u: f32,
+    v: f32,
+    linear: bool,
+    varyings: &[f32],
+) {
     // Field-level borrows: the shader/texture lookups borrow `programs` /
     // `textures` while the writes borrow `backbuffer` — disjoint fields.
     let (fr, fg, fb, fa) =
