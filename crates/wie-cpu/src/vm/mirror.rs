@@ -61,7 +61,12 @@ struct Attached {
 
 #[derive(Default)]
 pub struct Mirror {
-    attached: Vec<Attached>,
+    /// Attached arena windows by their host start. Keyed, not scanned: a
+    /// guest-sized process attaches dozens of windows and every faulted-in
+    /// page asks which one holds it. The windows never overlap (they are
+    /// 16 MiB chunks of distinct arena mappings), so the nearest key at or
+    /// below a host address is the only candidate.
+    attached: BTreeMap<usize, Attached>,
     /// `(ipa, len)` given back by dead arenas, so a guest that allocates and
     /// releases in a loop does not use the physical window up.
     free: Vec<(u64, u64)>,
@@ -154,18 +159,20 @@ impl Mirror {
     /// Unmap what belongs to arenas that no longer exist, which also lets the
     /// host have their memory back.
     fn detach_dead(&mut self, vm: &mut Vm, mem: &GuestMemory) -> Result<(), String> {
-        let mut at = 0;
-        while let Some(run) = self.attached.get(at) {
-            if mem
-                .host_extent(run.va)
-                .is_some_and(|e| e.serial == run.arena)
-            {
-                at += 1;
-                continue;
+        let dead: Vec<usize> = self
+            .attached
+            .iter()
+            .filter(|(_, run)| {
+                !mem.host_extent(run.va)
+                    .is_some_and(|e| e.serial == run.arena)
+            })
+            .map(|(&host, _)| host)
+            .collect();
+        for host in dead {
+            if let Some(run) = self.attached.remove(&host) {
+                vm.detach_host(run.ipa, run.len)?;
+                self.free.push((run.ipa, run.len));
             }
-            let run = self.attached.swap_remove(at);
-            vm.detach_host(run.ipa, run.len)?;
-            self.free.push((run.ipa, run.len));
         }
         Ok(())
     }
@@ -237,13 +244,16 @@ impl Mirror {
             }
             None => vm.attach_host(start as *mut u8, len)?,
         };
-        self.attached.push(Attached {
-            va,
-            arena: arena.serial,
-            host: start,
-            ipa,
-            len,
-        });
+        self.attached.insert(
+            start,
+            Attached {
+                va,
+                arena: arena.serial,
+                host: start,
+                ipa,
+                len,
+            },
+        );
         Ok(ipa + (host - start) as u64)
     }
 
@@ -252,11 +262,10 @@ impl Mirror {
     fn ipa_of(&self, mem: &GuestMemory, va: u64, host: usize) -> Option<u64> {
         let arena = mem.host_extent(va)?.serial;
         self.attached
-            .iter()
-            .find(|run| {
-                run.arena == arena && (run.host..run.host + run.len as usize).contains(&host)
-            })
-            .map(|run| run.ipa + (host - run.host) as u64)
+            .range(..=&host)
+            .next_back()
+            .filter(|&(_, run)| run.arena == arena && host < run.host + run.len as usize)
+            .map(|(_, run)| run.ipa + (host - run.host) as u64)
     }
 }
 
