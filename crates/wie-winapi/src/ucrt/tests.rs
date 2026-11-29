@@ -1219,6 +1219,182 @@ fn vsnprintf_s_truncation_returns_erange() {
     assert_eq!(&out[..4], b"hel\0");
 }
 
+// --- length modifiers in the printf-family walkers (the `%llx` gap) ---
+
+/// The `FILE*` walker (`printf`/`fprintf`/`vfprintf`) consumes the `ll`
+/// modifier instead of printing "lx", and the integer conversions print what
+/// their conversion letter means: signed decimal for `d`/`i`, unsigned decimal
+/// for `u`, octal for `o`, hex for `x`/`X`.
+#[test]
+fn vfprintf_walker_consumes_ll_modifier() {
+    let mut engine = test_engine();
+    write_va_list(
+        &mut engine,
+        0x5000,
+        &[
+            0x1234_5678_9abc_def0,
+            0x1234_5678_9abc_def0,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            8,
+        ],
+    );
+    let out = stdio::walk_vfprintf_format(&mut engine, "%llx %llX %llu %lld %lli %llo", 0x5000);
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "123456789abcdef0 123456789ABCDEF0 18446744073709551615 -1 -1 10"
+    );
+}
+
+/// Buffer-target walker (`sprintf` and friends) takes the same modifier: the
+/// 6-arg call puts `va_list` in the stack slot at `[rsp+0x30]`.
+#[test]
+fn stdio_common_vsprintf_consumes_ll_modifier() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    engine
+        .mem_write(0x3000, b"%llx|%llX|%llu\0")
+        .expect("write format");
+    write_va_list(
+        &mut engine,
+        0x5000,
+        &[0xdead_beef_1234_5678, 0xdead_beef_1234_5678, u64::MAX],
+    );
+    engine
+        .mem_write(STACK_TOP + 0x30, &0x5000_u64.to_le_bytes())
+        .expect("write va_list slot");
+    write_regs(&mut engine, 0, 0x4000, 64, 0x3000);
+    let r = dispatch(
+        "msvcrt.dll",
+        "__stdio_common_vsprintf",
+        &mut engine,
+        &mut state,
+    );
+    let text = read_guest_str(&mut engine, 0x4000, 128).expect("read formatted buffer");
+    assert_eq!(
+        text,
+        "deadbeef12345678|DEADBEEF12345678|18446744073709551615"
+    );
+    assert_eq!(r.return_value, 54);
+}
+
+// --- localeconv ---
+
+/// Read one pointer-width field out of the guest `struct lconv`.
+fn lconv_field(engine: &mut IcedCpu, base: u64, offset: u64) -> u64 {
+    let mut slot = [0_u8; 8];
+    engine
+        .mem_read(base.wrapping_add(offset), &mut slot)
+        .expect("read lconv field");
+    u64::from_le_bytes(slot)
+}
+
+/// `localeconv()` fills a C-locale `struct lconv`: "." as the decimal point,
+/// "" for every other string, and `CHAR_MAX` for all eight `char` flags.
+#[test]
+fn localeconv_returns_c_locale_struct() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    // `localeconv`'s static struct and strings live on the TEB page (next to
+    // `errno` and `setlocale`'s "C"), which only a real session maps.
+    engine
+        .mem_map(0x7EFD_0000, 0x1000, RwxPerms::ALL)
+        .expect("map TEB page");
+    let r = dispatch(
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "localeconv",
+        &mut engine,
+        &mut state,
+    );
+    let lconv = r.return_value;
+    assert_ne!(lconv, 0, "localeconv must return a struct pointer");
+
+    let decimal_point = lconv_field(&mut engine, lconv, 0);
+    assert_eq!(
+        read_guest_str(&mut engine, decimal_point, 8).expect("read decimal_point"),
+        "."
+    );
+    // thousands_sep, grouping, the four monetary strings, both signs.
+    for offset in [8_u64, 16, 24, 32, 40, 48, 56, 64, 72] {
+        let ptr = lconv_field(&mut engine, lconv, offset);
+        assert_eq!(
+            read_guest_str(&mut engine, ptr, 8).expect("read lconv string"),
+            "",
+            "field @{offset} must be the empty string"
+        );
+    }
+    let mut flags = [0_u8; 8];
+    engine
+        .mem_read(lconv.wrapping_add(80), &mut flags)
+        .expect("read char flags");
+    assert_eq!(flags, [0x7f; 8], "every char flag must be CHAR_MAX");
+    // The wide mirror of the decimal point is L"." — a guest reading
+    // `_W_decimal_point` must not get a NULL.
+    let wide_decimal_point = lconv_field(&mut engine, lconv, 88);
+    assert_ne!(wide_decimal_point, 0);
+    assert_eq!(read_wide(&mut engine, wide_decimal_point), ".");
+}
+
+// --- fminf / sqrtf (FP arguments and return value travel in XMM) ---
+
+/// Stage one XMM slot for a float-argument handler.
+fn set_xmm_f32(cpu: &mut IcedCpu, slot: usize, value: f32) {
+    cpu.regs_mut().set_xmm_at(slot, u128::from(value.to_bits()));
+}
+
+/// The float a handler left in XMM0.
+fn xmm0_f32(cpu: &IcedCpu) -> f32 {
+    f32::from_bits(u32::try_from(cpu.regs().xmm_at(0) & u128::from(u32::MAX)).unwrap_or(0))
+}
+
+#[test]
+fn sqrtf_returns_ieee_root_in_xmm0() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    set_xmm_f32(&mut engine, 0, 9.0);
+    let r = dispatch("msvcrt.dll", "sqrtf", &mut engine, &mut state);
+    assert_eq!(xmm0_f32(&engine), 3.0);
+    assert_eq!(r.return_value, 0);
+
+    // sqrt(-0.0) is -0.0, not +0.0.
+    set_xmm_f32(&mut engine, 0, -0.0);
+    let r = dispatch("msvcrt.dll", "sqrtf", &mut engine, &mut state);
+    assert_eq!(r.return_value, 0);
+    assert_eq!(xmm0_f32(&engine).to_bits(), (-0.0_f32).to_bits());
+
+    // A negative operand is NaN, never a host panic.
+    set_xmm_f32(&mut engine, 0, -1.0);
+    let r = dispatch("msvcrt.dll", "sqrtf", &mut engine, &mut state);
+    assert_eq!(r.return_value, 0);
+    assert!(xmm0_f32(&engine).is_nan());
+}
+
+#[test]
+fn fminf_follows_c99_nan_and_signed_zero_rules() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let mut min_of = |x: f32, y: f32| {
+        set_xmm_f32(&mut engine, 0, x);
+        set_xmm_f32(&mut engine, 1, y);
+        let r = dispatch("msvcrt.dll", "fminf", &mut engine, &mut state);
+        assert_eq!(r.return_value, 0);
+        xmm0_f32(&engine)
+    };
+
+    assert_eq!(min_of(1.0, 2.0), 1.0);
+    assert_eq!(min_of(2.0, 1.0), 1.0);
+    assert_eq!(min_of(-3.5, 3.5), -3.5);
+    assert_eq!(min_of(5.0, 5.0), 5.0);
+    // Exactly one NaN yields the other argument; two yield a NaN.
+    assert_eq!(min_of(f32::NAN, 2.0), 2.0);
+    assert_eq!(min_of(2.0, f32::NAN), 2.0);
+    assert!(min_of(f32::NAN, f32::NAN).is_nan());
+    // C99 F.9.9.2: fmin(±0, ∓0) is -0.
+    assert_eq!(min_of(0.0, -0.0).to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(min_of(-0.0, 0.0).to_bits(), (-0.0_f32).to_bits());
+}
+
 #[test]
 fn fopen_s_writes_null_and_returns_enoent() {
     let mut engine = test_engine();

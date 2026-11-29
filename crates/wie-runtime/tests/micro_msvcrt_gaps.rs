@@ -1,7 +1,10 @@
-//! msvcrt.dll import-census gaps micro-test: fgetwc, getc, vfprintf, _wcmdln.
+//! msvcrt.dll import-census gaps micro-test: fgetwc, getc, vfprintf, _wcmdln,
+//! plus the C-library gaps `fminf`, `sqrtf`, `localeconv` and `printf("%llx")`.
 //!
 //! Binary from micro-exes/msvcrt_gaps (CRT-linked). A missing binary fails the test (see `tests/common/mod.rs`).
 //! `__CxxFrameHandler` is exercised by the cpp_exes suite, not here (C micro).
+//! The guest reports each added check through its own non-zero exit code (4-7,
+//! listed in the fixture's header), so exit 0 means every one of them passed.
 
 mod common;
 

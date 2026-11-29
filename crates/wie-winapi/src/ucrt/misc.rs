@@ -16,6 +16,17 @@ const ERRNO_SLOT_VA: u64 = 0x7EFD_0070;
 const STRERROR_SLOT_VA: u64 = 0x7EFD_0080;
 /// Guest address of the static `"C"` locale string for `setlocale`.
 const LOCALE_SLOT_VA: u64 = 0x7EFD_0090;
+/// Guest address of the static C-locale `struct lconv` for `localeconv`.
+/// The TEB page already hosts this module's other static CRT data (`errno`,
+/// `strerror`'s string, `setlocale`'s "C"), and the CRT data page has no free
+/// span left after the argv table.
+const LCONV_VA: u64 = 0x7EFD_00A0;
+/// `lconv`'s four string bodies: "." and "" for the narrow fields, then the
+/// same two as UTF-16 for the wide mirror block.
+const LCONV_DECIMAL_POINT_VA: u64 = 0x7EFD_0200;
+const LCONV_EMPTY_VA: u64 = 0x7EFD_0210;
+const LCONV_WIDE_DECIMAL_POINT_VA: u64 = 0x7EFD_0220;
+const LCONV_WIDE_EMPTY_VA: u64 = 0x7EFD_0230;
 /// Shared RNG state between `srand` and `rand`.
 /// Uses a host `AtomicU32` so seeding and reading are properly ordered
 /// even if the guest remains single-threaded through the emulator.
@@ -395,6 +406,62 @@ pub(crate) fn handle_setlocale(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         drop(engine.mem_write(old, b"C\0"));
         finish(engine, old)
     }
+}
+/// `localeconv()` — pointer to the static C-locale `struct lconv`.
+///
+/// The C locale carries no monetary or grouping information, so per C99 every
+/// string but `decimal_point` is `""` and all eight `char` flags are `CHAR_MAX`
+/// ("this category carries no information"; 0 would mean "no" for
+/// `p_cs_precedes` and friends). `setlocale` ignores its argument and keeps
+/// reporting "C", so this static answer cannot go stale; the strings and the
+/// struct are rewritten on every call so nothing cached in the guest survives
+/// into a later session in the same process.
+pub(crate) fn handle_localeconv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    /// `CHAR_MAX` as a `char` byte — `char` is signed in the MSVC CRT.
+    const CHAR_MAX: i8 = i8::MAX;
+    let engine = &mut *ctx.engine;
+    engine.mem_write(LCONV_DECIMAL_POINT_VA, b".\0")?;
+    engine.mem_write(LCONV_EMPTY_VA, b"\0")?;
+    // Wide mirrors: L"." and L"" — one UTF-16 code unit plus the NUL.
+    engine.mem_write(LCONV_WIDE_DECIMAL_POINT_VA, &[b'.', 0, 0, 0])?;
+    engine.mem_write(LCONV_WIDE_EMPTY_VA, &[0_u8; 2])?;
+    let empty = LCONV_EMPTY_VA;
+    let wide_empty = LCONV_WIDE_EMPTY_VA;
+    crate::guest_memory::write_typed_copy(
+        engine,
+        LCONV_VA,
+        crate::guest_layout::Lconv {
+            decimal_point: LCONV_DECIMAL_POINT_VA,
+            thousands_sep: empty,
+            grouping: empty,
+            int_curr_symbol: empty,
+            currency_symbol: empty,
+            mon_decimal_point: empty,
+            mon_thousands_sep: empty,
+            mon_grouping: empty,
+            positive_sign: empty,
+            negative_sign: empty,
+            int_frac_digits: CHAR_MAX,
+            frac_digits: CHAR_MAX,
+            p_cs_precedes: CHAR_MAX,
+            p_sep_by_space: CHAR_MAX,
+            n_cs_precedes: CHAR_MAX,
+            n_sep_by_space: CHAR_MAX,
+            p_sign_posn: CHAR_MAX,
+            n_sign_posn: CHAR_MAX,
+            wide_decimal_point: LCONV_WIDE_DECIMAL_POINT_VA,
+            wide_thousands_sep: wide_empty,
+            wide_grouping: wide_empty,
+            wide_int_curr_symbol: wide_empty,
+            wide_currency_symbol: wide_empty,
+            wide_mon_decimal_point: wide_empty,
+            wide_mon_thousands_sep: wide_empty,
+            wide_mon_grouping: wide_empty,
+            wide_positive_sign: wide_empty,
+            wide_negative_sign: wide_empty,
+        },
+    )?;
+    finish(engine, LCONV_VA)
 }
 /// `_errno()` — returns a pointer to the thread-local errno variable.
 pub(crate) fn handle_errno(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

@@ -48,10 +48,11 @@ use format::{
 use misc::{
     handle_atoi, handle_atol, handle_begin_thread_ex, handle_c_specific_handler,
     handle_config_thread_locale, handle_cxx_throw_exception, handle_end_thread_ex, handle_errno,
-    handle_get_osfhandle, handle_getch, handle_isatty, handle_kbhit, handle_localtime64,
-    handle_perror, handle_purecall, handle_rand, handle_set_invalid_parameter_handler,
-    handle_set_user_matherr, handle_setlocale, handle_signal, handle_srand, handle_strerror,
-    handle_system, handle_terminate_cxx, handle_time64, handle_type_info_dtor, handle_xcpt_filter,
+    handle_get_osfhandle, handle_getch, handle_isatty, handle_kbhit, handle_localeconv,
+    handle_localtime64, handle_perror, handle_purecall, handle_rand,
+    handle_set_invalid_parameter_handler, handle_set_user_matherr, handle_setlocale, handle_signal,
+    handle_srand, handle_strerror, handle_system, handle_terminate_cxx, handle_time64,
+    handle_type_info_dtor, handle_xcpt_filter,
 };
 use stdio::{
     handle_acrt_iob_func, handle_fclose, handle_fflush, handle_fgetc, handle_fgets, handle_fgetwc,
@@ -274,6 +275,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "feof",
     "ferror",
     "fgetpos",
+    "fminf",
     "fprintf",
     "fread",
     "fseek",
@@ -299,6 +301,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "isspace",
     "isupper",
     "iswctype",
+    "localeconv",
     "malloc",
     "memchr",
     "memcmp",
@@ -320,6 +323,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setvbuf",
     "signal",
     "snprintf_s",
+    "sqrtf",
     "sprintf_s",
     "srand",
     "strcat_s",
@@ -424,6 +428,7 @@ pub fn dispatch_ucrt(ctx: &mut HandlerContext<'_>, name: &str) -> Result<WinApiH
         "_errno" => handle_errno(ctx),
         "strerror" => handle_strerror(ctx),
         "setlocale" => handle_setlocale(ctx),
+        "localeconv" => handle_localeconv(ctx),
         "perror" => handle_perror(ctx),
         "signal" => handle_signal(ctx),
         // exit / _exit / abort: marked exit_process in hooks; still provide handler body
@@ -518,6 +523,8 @@ pub fn dispatch_ucrt(ctx: &mut HandlerContext<'_>, name: &str) -> Result<WinApiH
         "fprintf" => handle_fprintf(ctx),
         "isprint" => handle_isprint(ctx),
         "log10" => handle_log10(ctx),
+        "fminf" => handle_fminf(ctx),
+        "sqrtf" => handle_sqrtf(ctx),
         "memchr" => handle_memchr(ctx),
         "qsort" => handle_qsort(ctx),
         "strcpy" => handle_strcpy(ctx),
@@ -802,6 +809,55 @@ pub(crate) fn handle_log10(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     ctx.engine.write_xmm0(result.to_bits())?;
     finish(&mut *ctx.engine, 0)
 }
+/// Read one XMM slot as an `f32`.
+///
+/// A Win64 `float` argument arrives in XMM0..XMM3, never in the integer
+/// registers, and `CpuEngine` has no per-register FP read — the settled route
+/// (same one the OpenGL handlers take) is the thread-context snapshot, whose
+/// `xmm` array every backend fills. Only the low 32 bits carry the value; the
+/// high half of the register is unspecified.
+fn read_xmm_f32(engine: &mut dyn wie_cpu::CpuEngine, slot: usize) -> f32 {
+    let snapshot = engine.snapshot_thread_context();
+    let raw = snapshot.xmm.get(slot).copied().unwrap_or(0);
+    f32::from_bits(u32::try_from(raw & u128::from(u32::MAX)).unwrap_or(0))
+}
+
+/// `sqrtf(x)` — host `f32` square root, returned in XMM0.
+///
+/// `f32::sqrt` is the host's IEEE square root, so the corner cases match the
+/// guest's own `sqrtss`: `sqrtf(-1)` is a NaN and `sqrtf(-0.0)` is -0.0.
+pub(crate) fn handle_sqrtf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let x = read_xmm_f32(&mut *ctx.engine, 0);
+    let result = x.sqrt();
+    ctx.engine.write_xmm0(u64::from(result.to_bits()))?;
+    finish(&mut *ctx.engine, 0)
+}
+
+/// `fminf(x, y)` — the lesser of two floats, returned in XMM0.
+///
+/// C99 F.9.9.2, which MSVC's CRT follows: exactly one NaN argument yields the
+/// other argument (two NaNs yield a NaN), and `fmin(±0, ∓0)` is -0. The NaN
+/// half is `f32::min`'s rule too, but `f32::min` may return either zero, so the
+/// equal case folds the two bit patterns with OR — for ±0 that is -0, and for
+/// equal non-zeros it is the (identical) value.
+pub(crate) fn handle_fminf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let x = read_xmm_f32(&mut *ctx.engine, 0);
+    let y = read_xmm_f32(&mut *ctx.engine, 1);
+    let result = if x.is_nan() {
+        y
+    } else if y.is_nan() {
+        x
+    } else if x == y {
+        f32::from_bits(x.to_bits() | y.to_bits())
+    } else if x < y {
+        x
+    } else {
+        y
+    };
+    ctx.engine.write_xmm0(u64::from(result.to_bits()))?;
+    finish(&mut *ctx.engine, 0)
+}
+
 /// `memchr(buf, c, count)` — first byte equal to `c`; NULL when absent.
 pub(crate) fn handle_memchr(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
