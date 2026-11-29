@@ -35,15 +35,16 @@
 //!
 //! FEATURE GATING, on top of the platform split: the macOS windowed subtree
 //! and the native panel bridges live behind the crate's `gui` cargo feature
-//! (default OFF — see `Cargo.toml`). A headless `wie` build must not link
-//! AppKit/QuartzCore/Metal/Carbon: dyld loads the linked chain eagerly on
-//! every spawn (~40 dylibs, ~2.5 ms of dlopen-attributable work) for guests
-//! that never open a window (docs/perf-backlog.md §1). winit/muda/rfd/objc2-*/wgpu
-//! carry their own eager `#[link]` attributes, so only removing them from the
-//! dependency graph drops the frameworks — a dlopen shim around our own call
-//! sites cannot. `--gui` and the native print/page-setup/file panels need
-//! `cargo build -p wie-cli --features gui`; the headless surface above works
-//! in the default build.
+//! (default ON — see `Cargo.toml`). The opt-out is the headless build
+//! (`cargo build -p wie-cli --no-default-features`): it must not link
+//! AppKit/QuartzCore/Metal/Carbon, because dyld loads the linked chain eagerly
+//! on every spawn (~40 uniquely-loaded dylibs) for guests that never open a
+//! window (docs/perf-backlog.md §1). winit/muda/rfd/objc2-*/wgpu carry their
+//! own eager `#[link]` attributes, so only removing them from the dependency
+//! graph drops the frameworks — a dlopen shim around our own call sites
+//! cannot. The default build has `--gui` and the native print/page-setup/file
+//! panels; the headless surface (screenshot, find/font dialogs, policy
+//! stubs) works in both builds.
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod app;

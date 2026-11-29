@@ -44,7 +44,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 # --- preflight ---------------------------------------------------------------
 [[ -f "$NOTEPAD" ]] || fail "real_exes/notepad.exe missing — run ./scripts/fetch.sh notepad"
-[[ -x "$WIE_CLI" ]] || fail "wie missing at $WIE_CLI — build with: cargo build -p wie-cli --features gui (the windowed presenter needs the gui feature)"
+[[ -x "$WIE_CLI" ]] || fail "wie missing at $WIE_CLI — build with: cargo build -p wie-cli (the gui feature is on by default; headless builds add --no-default-features and lose --gui)"
 
 # --- step 0: bottle + fixture (headless) -------------------------------------
 say "step 0: fixture in bottle ($BOTTLE/drive_c)"
