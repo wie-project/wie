@@ -74,30 +74,20 @@ pub(super) fn map_message_box_buttons(mb_type: u32) -> (rfd::MessageButtons, rfd
     (buttons, level)
 }
 
-/// Map an rfd alert result to the Win32 id the guest expects (IDOK, IDCANCEL,
-/// IDYES, IDNO).
-#[cfg(target_os = "macos")]
-pub(super) fn map_alert_result(result: rfd::MessageDialogResult) -> i32 {
-    match result {
-        rfd::MessageDialogResult::Ok => IDOK,
-        rfd::MessageDialogResult::Cancel => IDCANCEL,
-        rfd::MessageDialogResult::Yes => IDYES,
-        rfd::MessageDialogResult::No => IDNO,
-        rfd::MessageDialogResult::Custom(_) => IDCANCEL,
-    }
-}
-
-/// Show a MessageBox with NO parent winit window via a direct NSAlert.
+/// Show a MessageBox as a bare NSAlert, on the main thread.
 ///
-/// rfd's unparented `MessageDialog::show()` falls back to the legacy
-/// `CFUserNotificationDisplayAlert` API on macOS, which prints a
-/// "called from main application thread, will block waiting for a response"
-/// line to stderr. A bare NSAlert (the same modern API rfd uses internally
-/// once a parent exists) never touches that path — a MessageBox raised
-/// before the first frame created a winit window stays silent.
+/// This is the whole MessageBox path, not a fallback. `rfd`'s
+/// `MessageDialog::show()` routes to the legacy `CFUserNotificationDisplayAlert`
+/// API whenever it has no parent, and it decides that from the raw window
+/// handle: a MessageBox raised before the first frame has none, and one raised
+/// while its owner is being torn down resolves none either — a guest asking
+/// "save changes?" as it closes is exactly that case, and it printed
+/// "CFUserNotificationDisplayAlert: called from main application thread, will
+/// block waiting for a response" on the way out. `runModal` is app-modal, which
+/// is what the Win32 call does to its owner, and never touches that API.
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code)]
-pub(super) fn show_unparented_ns_alert(caption: &str, text: &str, mb_type: u32) -> i32 {
+pub(super) fn show_ns_alert(caption: &str, text: &str, mb_type: u32) -> i32 {
     use objc2_app_kit::{
         NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
     };
