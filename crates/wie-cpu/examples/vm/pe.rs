@@ -605,5 +605,6 @@ fn describe(exit: &Exit) -> String {
         Exit::Fault { syndrome, pc, far } => {
             format!("unexpected fault: esr {syndrome:#x} elr {pc:#x} far {far:#x}")
         }
+        Exit::Slice => "unexpected slice".into(),
     }
 }

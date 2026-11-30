@@ -109,6 +109,8 @@ struct ExitInfo {
 }
 
 const EXIT_REASON_EXCEPTION: u32 = 1;
+/// The vtimer armed by [`Vm::arm_slice`] became pending; the exit masks it.
+const EXIT_REASON_VTIMER: u32 = 2;
 const REG_PC: u32 = 31;
 const REG_FPCR: u32 = 32;
 const REG_CPSR: u32 = 34;
@@ -165,12 +167,53 @@ unsafe extern "C" {
     fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u16, value: u64) -> i32;
     fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u16, value: *mut u64) -> i32;
     fn hv_vcpu_get_simd_fp_reg(vcpu: u64, reg: u32, value: *mut u128) -> i32;
+    fn hv_vcpu_set_vtimer_mask(vcpu: u64, vtimer_is_masked: bool) -> i32;
+    fn hv_vcpu_get_vtimer_offset(vcpu: u64, vtimer_offset: *mut u64) -> i32;
     fn hv_vcpu_destroy(vcpu: u64) -> i32;
+}
+
+/// `CNTV_CTL_EL0` and its compare, in Hypervisor.framework's sysreg encoding
+/// (`op0 << 14 | op1 << 11 | CRn << 7 | CRm << 3 | op2`). The compare is the
+/// *absolute* `CNTV_CVAL_EL0`: the relative `CNTV_TVAL_EL0` and the counter
+/// itself are both rejected with `HV_BAD_ARGUMENT`.
+const CNTV_CVAL: u16 = 0xdf1a;
+const CNTV_CTL: u16 = 0xdf19;
+/// The virtual timer's interrupt enable bit of `CNTV_CTL`.
+const CNTV_CTL_ENABLE: u64 = 1;
+
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
 }
 
 unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut c_void, len: usize);
     fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+}
+
+/// Counter ticks for `ns` nanoseconds.
+///
+/// The virtual counter runs at exactly the `mach_absolute_time` rate — only the
+/// offset differs (`hv_vcpu.h`: `CNTVCT_EL0 = mach_absolute_time() -
+/// vtimer_offset`), so one timebase conversion covers both the clock and the
+/// deadline.
+fn counter_ticks(ns: u64) -> u64 {
+    static RATIO: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    // `ns = ticks * numer / denom`, so `ticks = ns * denom / numer`.
+    let (numer, denom) = *RATIO.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+        // SAFETY: `info` is a live out-parameter of the documented C layout.
+        let rc = unsafe { mach_timebase_info(&mut info) };
+        if rc == 0 && info.numer != 0 && info.denom != 0 {
+            (u64::from(info.numer), u64::from(info.denom))
+        } else {
+            (1, 1)
+        }
+    });
+    ns.saturating_mul(denom) / numer
 }
 
 fn check(code: i32, what: &str) -> Result<(), String> {
@@ -196,6 +239,11 @@ pub enum Exit {
     Call(u16, u64),
     /// A fault in the translated code, at virtual address `far`.
     Fault { syndrome: u64, pc: u64, far: u64 },
+    /// The slice deadline [`Vm::arm_slice`] set ran out mid-run. The vCPU is
+    /// parked on the next instruction of translated code, its state intact;
+    /// [`Vm::pstate`] and [`Vm::pc`] say where, so the caller can end the
+    /// slice and resume it later.
+    Slice,
 }
 
 /// What a vCPU told its peers about guest code bytes that may have changed.
@@ -324,6 +372,14 @@ pub struct Vm {
     exit: *const ExitInfo,
     /// The [`VmShared::stage1`] generation this vCPU's TLB is up to date with.
     stage1_seen: u64,
+    /// Whether [`Vm::resume`] reports a vtimer activation as [`Exit::Slice`].
+    /// Guest code runs report it; the register-file and TLB stubs absorb it,
+    /// because their caller expects its own exit and the auto-set mask keeps
+    /// the rest of the run uncut either way.
+    slice_reports: bool,
+    /// `CNTVCT_EL0`'s origin on this vCPU (`CNTVCT = mach_absolute_time -
+    /// vtimer_offset`), so a slice deadline can be armed from the host clock.
+    vtimer_offset: u64,
     pub cost: Cost,
     /// `WIE_VM_STATS` is set: only then is the clock read around every run.
     timed: bool,
@@ -427,6 +483,8 @@ impl Vm {
             vcpu: 0,
             exit: std::ptr::null(),
             stage1_seen: shared.stage1.load(Ordering::Acquire),
+            slice_reports: false,
+            vtimer_offset: 0,
             cost: Cost::default(),
             timed: std::env::var_os("WIE_VM_STATS").is_some(),
         };
@@ -474,6 +532,18 @@ impl Vm {
         // translator's slow paths runs at half speed.
         let cpsr = self.get(REG_CPSR)?;
         self.set(REG_CPSR, cpsr | (1 << 12))?;
+        // The virtual timer stays off unless [`Vm::arm_slice`] arms it: a
+        // pending one would cut every run with an [`Exit::Slice`] the caller
+        // did not ask for.
+        self.set_sys(CNTV_CTL, 0)?;
+        // Where this vCPU's virtual counter starts relative to the host clock,
+        // for the slice deadlines [`Vm::arm_slice`] sets.
+        let mut offset = 0_u64;
+        check(
+            unsafe { hv_vcpu_get_vtimer_offset(self.vcpu, &mut offset) },
+            "vtimer offset",
+        )?;
+        self.vtimer_offset = offset;
         self.tlbi_stub()?;
         self.map_slot();
         // This slot's lookup table starts empty; no other slot's does.
@@ -1021,14 +1091,18 @@ impl Vm {
     /// using the old translation.
     pub fn tlbi_all(&mut self) -> Result<(), String> {
         self.set(16, 0)?;
+        let reported = self.slice_reports;
         self.enter_stub(Self::TLBI_STUB)?;
-        match self.resume()? {
+        let out = match self.resume()? {
             Exit::Call(TLBI_HVC, _) => Ok(()),
             Exit::Call(code, _) => Err(format!("TLB flush: unexpected exit {code}")),
             Exit::Fault { syndrome, pc, far } => Err(format!(
                 "TLB flush faulted: esr {syndrome:#x} elr {pc:#x} far {far:#x}"
             )),
-        }
+            Exit::Slice => Err("TLB flush: unexpected slice".into()),
+        };
+        self.slice_reports = reported;
+        out
     }
 
     /// This vCPU's shadow stack, as the guest sees it: the pages are writable
@@ -1112,10 +1186,12 @@ impl Vm {
             *value = self.get(reg)?;
         }
         self.set(17, UPPER + self.vector_area())?;
+        let reported = self.slice_reports;
         self.enter_stub(SAVE_VECTORS)?;
-        match self.resume()? {
-            Exit::Call(VECTORS_SAVED, _) => {}
-            _ => return Err("could not save the vector registers".into()),
+        let saved = matches!(self.resume()?, Exit::Call(VECTORS_SAVED, _));
+        self.slice_reports = reported;
+        if !saved {
+            return Err("could not save the vector registers".into());
         }
         for (i, value) in (0..).zip(regs.xmm.iter_mut()) {
             let mut bytes = [0; 16];
@@ -1142,7 +1218,12 @@ impl Vm {
     /// hold is the one it runs with. Pin it: EL1h with `SSBS` and the current
     /// flags. Before the first `enter_host` nothing else has set it, and EL0
     /// would fault on the first instruction fetched from the upper half.
+    ///
+    /// A slice armed by the caller would fire into the stub's one run and
+    /// confuse the exit it expects, so reporting is left off; the caller
+    /// restores it after the stub's `resume`.
     fn enter_stub(&mut self, at: u64) -> Result<(), String> {
+        self.slice_reports = false;
         let nzcv = self.get(REG_CPSR)? & 0xF000_0000;
         self.set(REG_CPSR, 0x3c5 | (1 << 12) | nzcv)?;
         self.set(REG_PC, UPPER + at)
@@ -1189,10 +1270,14 @@ impl Vm {
                 .copy_from_slice(&value.to_le_bytes());
         }
         self.set(17, UPPER + self.vector_area())?;
+        let reported = self.slice_reports;
         self.enter_stub(LOAD_ONLY_VECTORS)?;
-        match self.resume()? {
-            Exit::Call(VECTORS_LOADED, _) => Ok(()),
-            _ => Err("could not load the vector registers".into()),
+        let loaded = matches!(self.resume()?, Exit::Call(VECTORS_LOADED, _));
+        self.slice_reports = reported;
+        if loaded {
+            Ok(())
+        } else {
+            Err("could not load the vector registers".into())
         }
     }
 
@@ -1209,6 +1294,52 @@ impl Vm {
     /// The program counter, without a stub run.
     pub fn pc(&self) -> Result<u64, String> {
         self.get(REG_PC)
+    }
+
+    /// The whole `PSTATE` the vCPU holds: what a [`Exit::Slice`] resume has to
+    /// put back along with [`Vm::pc`].
+    pub fn pstate(&self) -> Result<u64, String> {
+        self.get(REG_CPSR)
+    }
+
+    /// Arm this vCPU's slice deadline: the virtual timer fires `delay_ns` from
+    /// now and [`Vm::resume`] ends the guest run with [`Exit::Slice`] when it
+    /// does.
+    ///
+    /// The exit is taken to the *host*, not delivered to the guest, so it cuts
+    /// translated code that would otherwise never return — a loop with no
+    /// exit defeats instruction budgets, SIGINT and profilers. The activation
+    /// masks the timer, so every arm clears that mask again.
+    pub fn arm_slice(&mut self, delay_ns: u64) -> Result<(), String> {
+        // Hypervisor.framework sets the vtimer mask when it reports the
+        // activation, and will not report it again until that mask is cleared.
+        check(
+            unsafe { hv_vcpu_set_vtimer_mask(self.vcpu, false) },
+            "vtimer unmask",
+        )?;
+        // The deadline is absolute in counter ticks: the counter itself is not
+        // readable through Hypervisor.framework, but the framework documents
+        // `CNTVCT_EL0 = mach_absolute_time() - vtimer_offset`, so the host
+        // clock gives the same number.
+        // SAFETY: `mach_absolute_time` is a side-effect-free libSystem call.
+        let now = unsafe { mach_absolute_time() }.wrapping_sub(self.vtimer_offset);
+        self.set_sys(CNTV_CVAL, now.wrapping_add(counter_ticks(delay_ns)))?;
+        self.set_sys(CNTV_CTL, CNTV_CTL_ENABLE)
+    }
+
+    /// Whether a slice is armed on this vCPU, for the stub runs that must not
+    /// report one.
+    pub(crate) fn slices_report(&mut self, report: bool) {
+        self.slice_reports = report;
+    }
+
+    /// Resume translated code exactly where a [`Exit::Slice`] cut it: the
+    /// `pc` and `pstate` the exit left are mid-unit but on an instruction
+    /// boundary — the timer activation is taken between instructions — so
+    /// putting both back runs the rest of the unit and re-executes nothing.
+    pub fn resume_slice(&mut self, pc: u64, pstate: u64) -> Result<(), String> {
+        self.set(REG_PC, pc)?;
+        self.set(REG_CPSR, pstate)
     }
 
     /// Run until the next exit. After [`Exit::Call`] the next `resume`
@@ -1232,6 +1363,15 @@ impl Vm {
                 check(hv_vcpu_run(self.vcpu), "hv_vcpu_run")?;
                 &*self.exit
             };
+            if info.reason == EXIT_REASON_VTIMER {
+                // The activation set the mask, so this fires once per slice.
+                // Guest runs end the leg on it; the register-file and TLB
+                // stubs absorb it and finish their own exit.
+                if self.slice_reports {
+                    break None;
+                }
+                continue;
+            }
             if info.reason != EXIT_REASON_EXCEPTION {
                 continue;
             }
@@ -1243,12 +1383,15 @@ impl Vm {
                     info.physical_address
                 ));
             }
-            break info.syndrome & 0xffff;
+            break Some(info.syndrome & 0xffff);
         };
         self.cost.runs += 1;
         if let Some(begun) = begun {
             self.cost.run_ns += u64::try_from(begun.elapsed().as_nanos()).unwrap_or(0);
         }
+        let Some(syndrome) = syndrome else {
+            return Ok(Exit::Slice);
+        };
         if syndrome == FAULT_HVC {
             let esr = self.sys(ESR_EL1)?;
             // At EL0 the guest's exit is an `svc`, relayed through the vector

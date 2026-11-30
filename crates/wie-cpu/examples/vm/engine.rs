@@ -151,6 +151,8 @@ impl Engine {
                     });
                 }
                 Exit::Call(code, _) => return Err(format!("unknown exit {code}")),
+                // The harness never arms a slice (the vtimer starts disabled).
+                Exit::Slice => return Err("slice without a timer".into()),
                 // The shadow stack over- or underflowed: its entries only
                 // speed `ret` up, so drop them and go on.
                 Exit::Fault { far, .. } if Vm::is_shadow_guard(far) => {

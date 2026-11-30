@@ -116,6 +116,13 @@ pub struct VmCpu {
     /// [`Vm::code_generation`] as of this engine's last look: a differing value
     /// means a peer thread dropped translations this engine still holds.
     code_seen: u64,
+    /// A guest run a slice deadline cut mid-unit: the guest `rip` the leg was
+    /// entered at, and the `(pc, pstate)` the vCPU was parked at. The next leg
+    /// of the *same* guest address resumes at that host word — inside the unit,
+    /// past everything it had already executed; anything else drops it.
+    slice: Option<(u64, u64, u64)>,
+    /// Slice deadlines that ran out mid-run, for `WIE_VM_STATS`.
+    slices: u64,
 }
 
 /// Host register the translator keeps `PF`/`AF` in (`translate::FLAGS`).
@@ -186,6 +193,30 @@ fn trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("WIE_VM_TRACE").is_some())
 }
+
+/// The slice deadline, in ms: how long one guest run may go without an exit
+/// before its vCPU's virtual timer cuts it ([`Vm::arm_slice`]).
+///
+/// A loop with no exit — a tight `jmp $`, or the spin DOOM Retro gets stuck
+/// in — defeats the pump's instruction budget, SIGINT and profilers alike,
+/// because all three only run between exits. The deadline ends the run from
+/// the host with the guest's registers and flags exactly as they were, so
+/// the pump's handling gets its turn at the next quantum.
+///
+/// On by default at 50 ms. `WIE_VM_PREEMPT=0` restores the old
+/// run-to-completion behaviour; any other integer is the slice in ms.
+fn preemption_slice() -> Option<u64> {
+    static SLICE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SLICE.get_or_init(|| match std::env::var("WIE_VM_PREEMPT") {
+        Err(_) => Some(50),
+        Ok(value) => value.parse::<u64>().ok().filter(|&ms| ms > 0),
+    })
+}
+
+/// An engine that could not arm its first slice — the macOS under it has no
+/// timer registers Hypervisor.framework exposes — runs without preemption
+/// rather than re-asking on every leg.
+static SLICE_UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn lock_rd(mem: &RwLock<GuestMemory>) -> std::sync::RwLockReadGuard<'_, GuestMemory> {
     crate::lock::read_unpoisoned(mem)
@@ -349,6 +380,8 @@ impl VmCpu {
             rmw_emulated: 0,
             instructions: 0,
             code_seen,
+            slice: None,
+            slices: 0,
         })
     }
 
@@ -1239,6 +1272,7 @@ impl CpuEngine for VmCpu {
             rmw_emulated: self.rmw_emulated,
             instructions: self.instructions,
             evictions: self.evictions,
+            slices: self.slices,
         })
     }
 
@@ -1253,9 +1287,43 @@ impl CpuEngine for VmCpu {
     ) -> Result<RunUntilHook, CpuError> {
         self.rip = begin;
         self.entries += 1;
-        self.vm
-            .reset_shadow_stack()
-            .map_err(|e| Self::error("shadow stack", e))?;
+        // The slice deadline is per leg: a fresh one every time the pump hands
+        // control back, so its budget and SIGINT handling run at least once
+        // per slice — including on a leg that resumes a run the last slice cut.
+        // A run the last leg cut resumes exactly where it stopped (same guest
+        // address, same vCPU); anything else drops the parked state.
+        let mut resumed = match self.slice.take() {
+            Some((rip, pc, pstate)) if rip == begin => {
+                self.vm
+                    .resume_slice(pc, pstate)
+                    .map_err(|e| Self::error("slice resume", e))?;
+                true
+            }
+            _ => false,
+        };
+        if let Some(ms) = (!SLICE_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed))
+            .then(preemption_slice)
+            .flatten()
+        {
+            match self.vm.arm_slice(ms * 1_000_000) {
+                Ok(()) => self.vm.slices_report(true),
+                // An older macOS without the timer registers: run on without
+                // preemption rather than fail the guest.
+                Err(e) => {
+                    tracing::warn!(error = %e, "vm: slices unavailable");
+                    SLICE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.vm.slices_report(false);
+                }
+            }
+        }
+        // The shadow stack pointer is part of what a slice cut: emptying it
+        // would send every `ret` left in the interrupted unit down the mismatch
+        // path. Only a leg that starts a unit gets a fresh one.
+        if !resumed {
+            self.vm
+                .reset_shadow_stack()
+                .map_err(|e| Self::error("shadow stack", e))?;
+        }
         let budget = if count == 0 { UNIT_BUDGET } else { count };
         let mut executed = 0_usize;
         // Set after a shadow-stack guard fault: the vCPU is parked on the
@@ -1300,7 +1368,9 @@ impl CpuEngine for VmCpu {
                     .unwrap_or_default();
                 eprintln!("[vm] enter {rip:#x} word={word} {head:08x?}{watched}");
             }
-            if resume_in_place {
+            if resumed {
+                resumed = false;
+            } else if resume_in_place {
                 resume_in_place = false;
             } else {
                 // A peer thread patched or freed code since our last unit: drop
@@ -1360,6 +1430,7 @@ impl CpuEngine for VmCpu {
                             gprs.join(" ")
                         )
                     }
+                    Exit::Slice => "slice".into(),
                 };
                 // The watched register on both sides of the unit: a value that
                 // turns bad inside one unit shows up as a change between two
@@ -1413,6 +1484,27 @@ impl CpuEngine for VmCpu {
                 }
                 Exit::Call(code, _) => {
                     return Err(CpuError::Message(format!("vm: unknown exit {code}")));
+                }
+                // The slice deadline ran out mid-run: the vCPU is parked on
+                // the next instruction of translated code, everything intact.
+                // Park it here for the next leg of this guest address and
+                // hand the pump its turn — its budget, SIGINT and profiler
+                // hooks are what the slice exists to make room for.
+                Exit::Slice => {
+                    let pc = self.vm.pc().map_err(|e| Self::error("slice pc", e))?;
+                    let pstate = self
+                        .vm
+                        .pstate()
+                        .map_err(|e| Self::error("slice pstate", e))?;
+                    self.slice = Some((entered, pc, pstate));
+                    self.slices += 1;
+                    if trace() {
+                        eprintln!("[vm] slice expired mid-unit at {entered:#x}");
+                    }
+                    return Ok(RunUntilHook {
+                        code: CodeHookOutcome::default(),
+                        invalid_memory: InvalidMemoryAccess::default(),
+                    });
                 }
                 Exit::Fault { far, .. } if Vm::is_shadow_guard(far) => {
                     self.guard_faults += 1;
@@ -1745,7 +1837,7 @@ impl Drop for VmCpu {
         let ms = |ns: u64| ns as f64 / 1e6;
         let cost = &self.vm.cost;
         eprintln!(
-            "[vm] open {:.2} ms; {} entries; {} runs {:.2} ms; {} units {:.2} ms; {} syncs {:.2} ms; {} steps; {} faults ({} shadow-guard, {} wild-ret); {} locked rmw emulated",
+            "[vm] open {:.2} ms; {} entries; {} runs {:.2} ms; {} units {:.2} ms; {} syncs {:.2} ms; {} steps; {} faults ({} shadow-guard, {} wild-ret); {} locked rmw emulated; {} slices",
             ms(cost.open_ns),
             self.entries,
             cost.runs,
@@ -1758,7 +1850,8 @@ impl Drop for VmCpu {
             self.faults,
             self.guard_faults,
             self.wild_returns,
-            self.rmw_emulated
+            self.rmw_emulated,
+            self.slices
         );
         // Upper bound: a whole entered unit per unit entry. Runs is the vCPU's
         // own run count, so the quotient is the per-run instruction estimate

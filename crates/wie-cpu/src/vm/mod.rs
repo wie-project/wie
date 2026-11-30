@@ -65,6 +65,10 @@ pub struct VmStats {
     pub instructions: u64,
     /// Whole-cache drops (peer invalidations or capacity recycles).
     pub evictions: u64,
+    /// Slice deadlines that ran out mid-run ([`Vm::arm_slice`]): a guest run
+    /// cut before its own exit so budgets, SIGINT and profilers get their
+    /// turn. One per engine; merged sums overlap like the walls do.
+    pub slices: u64,
 }
 
 impl VmStats {
@@ -87,5 +91,6 @@ impl VmStats {
         self.rmw_emulated = self.rmw_emulated.saturating_add(other.rmw_emulated);
         self.instructions = self.instructions.saturating_add(other.instructions);
         self.evictions = self.evictions.saturating_add(other.evictions);
+        self.slices = self.slices.saturating_add(other.slices);
     }
 }

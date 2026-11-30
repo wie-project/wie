@@ -432,6 +432,9 @@ impl Scenarios<'_> {
                         "tbz {name}: fault esr {syndrome:#x} elr {pc:#x} far {far:#x}"
                     ));
                 }
+                crate::hv::Exit::Slice => {
+                    return Err(format!("tbz {name}: slice without a timer"));
+                }
             }
             let got = self.engine.vm.gpr(0).map_err(|e| e.to_string())?;
             self.expect(&format!("tbz with {name}"), got, want);
