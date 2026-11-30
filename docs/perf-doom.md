@@ -13,6 +13,54 @@ WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 RUST_LOG=wiegui=info \
 # fps = frames_published / (wall_ms / 1000)
 ```
 
+## 2026-11-30 (cycle 4) — where the last 4 fps is, and one claim retracted
+
+Three measurements, none of them a code change. They redirect the next attempt
+and kill two of my own hypotheses.
+
+### The present path is not on the critical path
+
+`WIE_DISPLAY=640x480` cuts the per-frame blit from 419 ms to 233 ms per 16 s run
+(2 M pixels → 0.3 M) and moves the frame count not at all:
+
+| run | frames / wall | fps | `blit_copy_ms` |
+| --- | --- | ---: | ---: |
+| 1726×1146 (natural size) | 517 / 16.64 s | 31.1 | 419 |
+| `WIE_DISPLAY=640x480` | 506 / 16.42 s | 30.8 | 233 |
+
+So `present` (0.85 s/run) and the `BitBlt` copy are **overlapped or off the
+critical path**, and zero-copying the DIB into the presenter — the obvious next
+idea — would buy nothing measurable. That lever is dead.
+
+### The guest is not frame-capped; it is tic-paced
+
+`vid_capfps 200` in the bottle's `doomretro.cfg` (`~/Library/Application
+Support/wie/bottle/drive_c/doomretro.cfg`), i.e. effectively uncapped, so "we
+are at DOOM Retro's own cap" is false. What paces it is the 35 Hz tic clock:
+
+* per frame: 16.9 ms of guest work (`emu_ms`), 14.8 ms of the pump waiting for
+  the next timer/message (`idle_residency_ms`), 1.2 ms of handlers, 1.6 ms of
+  present — 32.2 ms against a 28.6 ms tic budget;
+* the guest's work is well under the budget, so the residual ~3.6 ms/tick is
+  **wake latency**: the pump sleeps until `next_timer_deadline` and the tic runs
+  late by that much, every tic.
+
+That is the next lever — sharpen the timer/message wake, which is worth up to
+4 fps (31 → 35) and needs no guest change. It is not the emulator and not the
+presenter.
+
+### Retraction: short slices do not wedge the session
+
+Cycle 3 reported that `WIE_VM_PREEMPT=2`/`4` "wedges the session". It does not.
+With the profiler out of the picture, 12 s runs at 10/4/2 ms all exit cleanly
+with a full profile dump (228/236/240 frames, `slices` 534/562/568) and the
+guest retires a byte-identical 12,130,317 instructions in each. What actually
+happens under `sample(1)` is separate and unexplained: 12 s runs at 2 ms exit
+**status 0 with no profile block** (5/5), the same runs without the sampler
+print it (3/3), and the process is gone by the time the harness SIGINTs, so it
+is an early clean exit, not a hang. No loop, no root cause — left open, and
+note that the default slice (10 ms) is unaffected.
+
 ## 2026-11-30 (cycle 3b) — the guest heap becomes the default: 29.5 → 30.6–31.1 fps
 
 `WIE_GUEST_HEAP` was opt-in, on the grounds that "the host freelist is cheaper
