@@ -1,7 +1,10 @@
 //! Stub kinds and their classification metadata.
 
 use super::config::GuestStubConfig;
-use super::encode::{StubCtx, encode_copy_u64_to_ptr, encode_load_u32_table};
+use super::encode::{
+    StubCtx, encode_clock_from_counter, encode_clock_pointer_from_counter, encode_copy_u64_to_ptr,
+    encode_load_u32_table,
+};
 use wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET;
 
 /// Kind of in-guest stub to plant at a fake API VA.
@@ -35,6 +38,18 @@ pub(crate) enum GuestStubKind {
     /// `*rcx = qword[slot_va]; return 1` (`QueryPerformanceCounter` /
     /// `QueryPerformanceFrequency` — Microsoft returns BOOL TRUE).
     CopyU64FromVaToRcxPtrRetOne { slot_va: u64 },
+    /// `rdtsc` scaled to milliseconds (`GetTickCount`, `timeGetTime`,
+    /// `GetTickCount64`): the clock advances inside the guest, so a spin or
+    /// `Sleep`-and-poll wait on it ends within microseconds instead of at the
+    /// next host stop.
+    ///
+    /// `multiplier` is [`wie_cpu::clock::counter_scale`]'s tick-to-ms scale;
+    /// `wide` keeps all 64 bits of the result (the 32-bit ABI returns the low
+    /// dword, zero-extended).
+    ClockMsFromCounter { multiplier: u64, wide: bool },
+    /// `*rcx = rdtsc` scaled to `QueryPerformanceFrequency` units; return TRUE.
+    /// Same in-guest rationale as [`Self::ClockMsFromCounter`].
+    ClockQpcFromCounter { multiplier: u64 },
     /// `FlsGetValue`: index in RCX, table of u64 values at fixed VA.
     FlsGetValue { table_va: u64, max_slots: u32 },
     /// `FlsSetValue`: RCX=index, RDX=value; returns TRUE. OOR → FALSE.
@@ -115,6 +130,12 @@ impl GuestStubKind {
                 buf[4..8].copy_from_slice(&last_error_disp32().to_le_bytes());
                 buf
             }
+            Self::ClockMsFromCounter { multiplier, wide } => {
+                encode_clock_from_counter(multiplier, wide)
+            }
+            Self::ClockQpcFromCounter { multiplier } => {
+                encode_clock_pointer_from_counter(multiplier)
+            }
             Self::CopyU64FromVaToRcxPtr { slot_va } => encode_copy_u64_to_ptr(slot_va, false),
             Self::CopyU64FromVaToRcxPtrRetOne { slot_va } => encode_copy_u64_to_ptr(slot_va, true),
             Self::FlsGetValue { max_slots, .. } => {
@@ -176,6 +197,8 @@ impl GuestStubKind {
             Self::StoreLastError => false,
             Self::CopyU64FromVaToRcxPtr { .. } => true,
             Self::CopyU64FromVaToRcxPtrRetOne { .. } => true,
+            Self::ClockMsFromCounter { .. } => true, // 25 bytes
+            Self::ClockQpcFromCounter { .. } => true, // 31 bytes
             Self::FlsGetValue { .. } => true,
             Self::FlsSetValue { .. } => true,
             Self::AcrtIobFunc => false,
@@ -214,6 +237,8 @@ impl GuestStubKind {
             Self::StoreLastError => false, // GS-relative: no embedded guest VA
             Self::CopyU64FromVaToRcxPtr { .. } => true, // clock-table slot VA
             Self::CopyU64FromVaToRcxPtrRetOne { .. } => true, // clock-table slot VA
+            Self::ClockMsFromCounter { .. } => false, // counter multiplier only
+            Self::ClockQpcFromCounter { .. } => false,
             Self::FlsGetValue { .. } => true,
             Self::FlsSetValue { .. } => true,
             Self::AcrtIobFunc => false,

@@ -731,10 +731,11 @@ fn execute_one(
             Ok(())
         }
         Mnemonic::Rdtsc => {
-            // Monotonic-ish host time; not architectural.
-            let t = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos() as u64);
+            // The same counter the VM backend reads out of `cntvct_el0`, at the
+            // same rate ([`crate::clock`]): an in-guest clock stub built on
+            // `rdtsc` must not pace differently per backend. Not architectural
+            // — the origin is the host clock, not the CPU's cycle count.
+            let t = crate::clock::counter_ticks();
             regs.set_rax(t & 0xffff_ffff);
             regs.set_rdx(t >> 32);
             Ok(())

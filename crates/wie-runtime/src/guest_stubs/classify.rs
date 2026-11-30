@@ -11,6 +11,26 @@ use wie_cpu::guest_layout::{
     CRT_FMODE_SLOT,
 };
 
+/// The monotonic-clock stub: `GetTickCount`/`timeGetTime`/`GetTickCount64`.
+///
+/// Reads the hardware counter in guest code, so the guest's clock advances
+/// without a host stop — see the comment at its call sites for why that
+/// matters. `WIE_FIXED_CLOCK=1` keeps the frozen table reading at `slot`.
+fn clock_ms(cfg: &GuestStubConfig, slot: u64, wide: bool) -> GuestStubKind {
+    let slot_va = cfg.clock_table_va.saturating_add(slot);
+    if wie_winapi::port::clock_is_fixed() {
+        return if wide {
+            GuestStubKind::LoadZx64FromVa(slot_va)
+        } else {
+            GuestStubKind::LoadZx32FromVa(slot_va)
+        };
+    }
+    GuestStubKind::ClockMsFromCounter {
+        multiplier: wie_cpu::counter_scale(1000).0,
+        wide,
+    }
+}
+
 /// Guest FLS table slot count (index 0..N-1 accelerated).
 pub(super) const GUEST_FLS_SLOT_COUNT: u32 = 256;
 
@@ -132,9 +152,8 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
         }
     }),
     // ── WINMM ──
-    // timeGetTime reads the host-written guest clock table (slot 2).
     ("WINMM.dll", "timeGetTime", |cfg| {
-        GuestStubKind::LoadZx32FromVa(cfg.clock_table_va.saturating_add(CLOCK_TABLE_SLOT_TIME))
+        clock_ms(cfg, CLOCK_TABLE_SLOT_TIME, false)
     }),
     // ── KERNEL32 / ntdll ──
     (NT_LIBRARY, "EncodePointer", |_| {
@@ -170,17 +189,20 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     // would swallow the message silently.
     // (NT_LIBRARY, "OutputDebugStringA", |_| GuestStubKind::VoidRet),
     // (NT_LIBRARY, "OutputDebugStringW", |_| GuestStubKind::VoidRet),
-    // The host refreshes a guest clock table on every stop; these in-guest
-    // stubs read it with no host stop. A constant stub is deliberately NOT
-    // planted — a guest frame loop computing `dt = now - last` would busy-wait
-    // on `dt == 0` forever (the frozen-clock trap). The table advances
-    // monotonically because the refresh derives from one monotonic session
-    // epoch; `WIE_FIXED_CLOCK=1` freezes it (write-once at session init).
+    // The monotonic clock APIs return `rdtsc` scaled to their own units, so the
+    // value advances inside the guest with no host stop at all. The
+    // host-refreshed table these used to read only moved at a leg boundary: a
+    // guest polling `GetTickCount` in its frame limiter could not see time pass
+    // until the leg ended, and each wait cost a whole preemption slice (DOOM
+    // Retro: 6.5 fps at a 50 ms slice, 26 at 10 ms). A constant stub is still
+    // deliberately NOT planted — a guest frame loop computing `dt = now - last`
+    // would busy-wait on `dt == 0` forever (the frozen-clock trap).
+    // `WIE_FIXED_CLOCK=1` keeps the frozen table, which is what pins that.
     (NT_LIBRARY, "GetTickCount", |cfg| {
-        GuestStubKind::LoadZx32FromVa(cfg.clock_table_va.saturating_add(CLOCK_TABLE_SLOT_TICK))
+        clock_ms(cfg, CLOCK_TABLE_SLOT_TICK, false)
     }),
     (NT_LIBRARY, "GetTickCount64", |cfg| {
-        GuestStubKind::LoadZx64FromVa(cfg.clock_table_va.saturating_add(CLOCK_TABLE_SLOT_TICK64))
+        clock_ms(cfg, CLOCK_TABLE_SLOT_TICK64, true)
     }),
     (NT_LIBRARY, "GetSystemTimeAsFileTime", |cfg| {
         GuestStubKind::CopyU64FromVaToRcxPtr {
@@ -188,8 +210,14 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
         }
     }),
     (NT_LIBRARY, "QueryPerformanceCounter", |cfg| {
-        GuestStubKind::CopyU64FromVaToRcxPtrRetOne {
-            slot_va: cfg.clock_table_va.saturating_add(CLOCK_TABLE_SLOT_QPC),
+        if wie_winapi::port::clock_is_fixed() {
+            GuestStubKind::CopyU64FromVaToRcxPtrRetOne {
+                slot_va: cfg.clock_table_va.saturating_add(CLOCK_TABLE_SLOT_QPC),
+            }
+        } else {
+            GuestStubKind::ClockQpcFromCounter {
+                multiplier: wie_cpu::counter_scale(wie_winapi::port::QPC_HZ).0,
+            }
         }
     }),
     (NT_LIBRARY, "QueryPerformanceFrequency", |cfg| {

@@ -13,7 +13,49 @@ WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 RUST_LOG=wiegui=info \
 # fps = frames_published / (wall_ms / 1000)
 ```
 
-## 2026-11-30 (cycle 2) — the virtual clock was gating the frame limiter: 6.5 → 16 fps
+## 2026-11-30 (cycle 3) — the guest clock advances inside the guest: 19.8 → 22.5 fps (29.5 with the heap lane)
+
+Cycle 2 left the clock gating bounded by the slice rather than removed. This
+cycle removes it, and the measurement says the remaining wait was real:
+
+| configuration | frames / wall | fps | slice-bounded runs |
+| --- | --- | ---: | ---: |
+| heap off, table clock (cycle 2) | 321 / 16.25 s | 19.8 | 113 |
+| heap off, counter clock | 364 / 16.20 s | **22.5** | 71 |
+| `WIE_GUEST_HEAP=1`, table clock | 428 / 16.19 s | 26.4 | 700 |
+| `WIE_GUEST_HEAP=1`, counter clock | 471 / 15.96 s | **29.5** | 604 |
+
+**Landed:** `GetTickCount` / `GetTickCount64` / `timeGetTime` /
+`QueryPerformanceCounter` are now in-guest stubs that read the hardware counter
+(`rdtsc`) and scale it, instead of loading a host-written table slot:
+
+```text
+rdtsc ; shl rdx,32 ; or rax,rdx ; mov rcx, <2^64/counter_hz scale> ; mul rcx ; mov rax,rdx ; ret
+```
+
+The table form can only move when the host refreshes it, i.e. at a leg
+boundary; a guest polling it in a frame limiter therefore cannot see time pass
+until the run ends, and burns a preemption slice per wait. That is why the frame
+rate tracked the slice length (cycle 2's table) and why it rises when the clock
+stops depending on the boundary. `rdtsc` is `mrs x0, cntvct_el0` in the VM and
+the same 24 MHz host clock in the interpreter (`crates/wie-cpu/src/clock.rs`),
+so both backends pace identically; `WIE_FIXED_CLOCK=1` keeps the frozen table.
+
+**Semantics change, deliberate:** these four APIs now report time since the
+counter's origin (host boot, as Windows does) rather than since session start.
+Only differences are meaningful to a guest, and the counter has no epoch.
+`GetSystemTimeAsFileTime` is wall time and keeps the table.
+
+### What the remaining 4 fps is
+
+Per frame at 29.5: 16.4 ms of guest execution, 16.3 ms of `Sleep(1)` parks
+(`idle_residency_ms`), 1.1 ms of handlers and 1.2 ms of present. The guest is
+*pacing itself* — its own frame budget is 28.6 ms (35 fps) and 12.8 ms of the
+16.4 is render work bounded by the slice. So the wall is now
+`guest frame budget (28.6 ms) + host overhead per frame (~5 ms)`, and the
+levers are the ones that shrink the host side, not the emulator.
+
+## ## 2026-11-30 (cycle 2) — the virtual clock was gating the frame limiter: 6.5 → 16 fps
 
 The stop mix is not critical sections at all. Recording the stop *addresses*
 (`[vm] hot stops`) names them:
