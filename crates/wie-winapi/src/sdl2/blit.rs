@@ -106,6 +106,13 @@ impl Geometry {
         if src.pixels == 0 || dst.pixels == 0 || src_bpp == 0 || dst_bpp == 0 {
             return None;
         }
+        // A zero-width or zero-height rect is not a blit we can perform. Every
+        // `run_*` would copy nothing, yet the handler would report success and
+        // SDL would skip its own blitter — a silently black frame. Decline
+        // instead, so the guest's SDL decides what an empty rect means.
+        if srcrect.w == 0 || srcrect.h == 0 || dstrect.w == 0 || dstrect.h == 0 {
+            return None;
+        }
         let src_pitch = i64::from(src.pitch);
         let dst_pitch = i64::from(dst.pitch);
         // `SDL_SoftBlit` casts the rect origins through `Uint16`, so a negative
@@ -549,7 +556,8 @@ pub(crate) fn handle_lower_blit(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     }
     let srcrect = read_rect(engine, srcrect_va)?;
     let dstrect = read_rect(engine, dstrect_va)?;
-    match lower_blit(engine, &src, srcrect, &dst, dstrect)? {
+    let outcome = lower_blit(engine, &src, srcrect, &dst, dstrect)?;
+    match outcome {
         Some(value) => ctx.finish(u64::try_from(value).unwrap_or(0)),
         None => declined(ctx, "SDL_LowerBlit"),
     }
