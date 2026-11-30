@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use wie_runtime::GuestHandle;
 use wie_runtime::MenuNode;
 use wie_runtime::RuntimeSession;
-use wie_runtime::host::{Dimension, DisplayMetrics, Hwnd, MessageQueueIdlePolicy};
+use wie_runtime::host::{Dimension, DisplayMetrics, FrameStyle, Hwnd, MessageQueueIdlePolicy};
 use wie_runtime::{GuiControl, GuiOutcome, run_windowed};
 
 use winit::application::ApplicationHandler;
@@ -296,6 +296,47 @@ impl WieApp {
         }
     }
 
+    /// Re-apply the guest's window frame (native chrome, resizability) to every
+    /// host window whose `GWL_STYLE` changed since it was created.
+    ///
+    /// A guest changes its style after creation to switch frames — SDL's
+    /// `SDL_SetWindowBordered` / fullscreen toggle goes through
+    /// `SetWindowLong(GWL_STYLE)` — so the pass runs with the other per-frame
+    /// host mirrors and only touches the OS when the derived [`FrameStyle`]
+    /// differs from the one the window was last built with.
+    fn sync_window_decorations(&mut self) {
+        let Some(handle) = self.handle.as_ref() else {
+            return;
+        };
+        let mut changed: Vec<(WindowId, u32, FrameStyle)> = Vec::new();
+        for (id, rt) in &self.windows {
+            let Some(style) = handle.window_style(rt.hwnd.as_u64()) else {
+                continue;
+            };
+            let frame = FrameStyle::from_guest_style(style);
+            if frame != rt.frame {
+                changed.push((*id, style, frame));
+            }
+        }
+        for (id, style, frame) in changed {
+            let Some(rt) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            rt.frame = frame;
+            rt.window.set_decorations(frame.decorated);
+            rt.window.set_resizable(frame.resizable);
+            tracing::debug!(
+                target: "wiegui",
+                window_id = ?id,
+                hwnd = rt.hwnd.as_u64(),
+                style = format!("{style:#010x}"),
+                decorated = frame.decorated,
+                resizable = frame.resizable,
+                "host window decorations"
+            );
+        }
+    }
+
     /// The primary window's device scale factor (physical px per logical
     /// 96-DPI px), defaulting to 1.0 before any winit window exists (no
     /// scaling has happened yet). Mouse/keyboard use the EVENT window's
@@ -386,7 +427,13 @@ impl WieApp {
             // contains the name is left alone by `window_title`, which is what
             // keeps the game's own `DOOM Retro` title unchanged.
             let caption = self.identity.title_for(&title);
-            let attrs = window_attributes(&caption, width, height);
+            // The guest's own frame: a borderless fullscreen window must not
+            // get host chrome over it. The mirror already holds it (the window
+            // set changed, so this reconcile runs after the guest created it);
+            // an unknown style falls back to a plain captioned window.
+            let style = handle.window_style(hwnd).unwrap_or(0);
+            let frame = FrameStyle::from_guest_style(style);
+            let attrs = window_attributes(&caption, width, height, frame);
             let Ok(window) = event_loop.create_window(attrs) else {
                 tracing::error!(target: "wiegui", "create_window failed for a guest top-level");
                 continue;
@@ -413,6 +460,9 @@ impl WieApp {
                 target: "wiegui",
                 hwnd,
                 title = %caption,
+                style = format!("{style:#010x}"),
+                decorated = frame.decorated,
+                resizable = frame.resizable,
                 "created host window"
             );
             let rt = WindowRuntime {
@@ -430,6 +480,7 @@ impl WieApp {
                 occluded_retries: 0,
                 occluded: false,
                 cursor_hidden: false,
+                frame,
             };
             if is_first {
                 self.primary_hwnd = Some(rt.hwnd);
@@ -564,6 +615,10 @@ struct WindowRuntime {
     /// last value pushed to `Window::set_cursor_visible`, so the per-frame
     /// sync only touches the OS on a change.
     cursor_hidden: bool,
+    /// The guest frame this window was last built with (decorations +
+    /// resizability, from its `GWL_STYLE`). The per-frame sync compares against
+    /// it so the OS is only touched when the guest actually changes its style.
+    frame: FrameStyle,
 }
 
 /// One host winit window per guest top-level window, keyed by winit
@@ -644,10 +699,24 @@ fn init_present_backend(window: &Arc<Window>) -> Option<PresentBackend> {
 /// The guest reports LOGICAL 96-DPI pixels; winit multiplies the
 /// `LogicalSize` by the display's device scale factor, so on a Retina (2×)
 /// display the guest's 640×480 window becomes a 1280×960 physical surface.
-fn window_attributes(title: &str, width: u32, height: u32) -> winit::window::WindowAttributes {
+/// Host window attributes for a guest top-level.
+///
+/// The frame comes from the guest's own `GWL_STYLE` (`FrameStyle`): Windows
+/// draws a caption for `WS_CAPTION` and a resize border for `WS_THICKFRAME`, and
+/// a borderless fullscreen guest — SDL's `WS_POPUP` window — gets neither. A
+/// macOS window that ignored this would put a title bar and traffic lights over
+/// a surface the guest intends to own edge to edge.
+fn window_attributes(
+    title: &str,
+    width: u32,
+    height: u32,
+    frame: FrameStyle,
+) -> winit::window::WindowAttributes {
     Window::default_attributes()
         .with_title(title)
         .with_inner_size(LogicalSize::new(width, height))
+        .with_decorations(frame.decorated)
+        .with_resizable(frame.resizable)
 }
 
 /// winit application state: bridges the guest windows to the present backend.
@@ -917,6 +986,9 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 // it on a mode change (entering a level, opening a menu), and
                 // the per-window cache makes the unchanged case two compares.
                 self.sync_cursor_visibility();
+                // Same seam, window chrome: a guest that switched frames with
+                // SetWindowLong(GWL_STYLE) gets the host window re-decorated.
+                self.sync_window_decorations();
                 #[cfg(target_os = "macos")]
                 {
                     // Mirror the guest's z-order (gated on its revision) and
@@ -1514,20 +1586,56 @@ mod tests {
     /// winit multiplies by the device scale factor itself.
     #[test]
     fn window_attributes_use_logical_size() {
-        let attrs = window_attributes("notepad", 640, 480);
+        use wie_runtime::host::FrameStyle;
+        let decorated = FrameStyle {
+            decorated: true,
+            resizable: true,
+        };
+        let attrs = window_attributes("notepad", 640, 480, decorated);
         assert_eq!(
             attrs.inner_size,
             Some(winit::dpi::Size::Logical(winit::dpi::LogicalSize::new(
                 640.0, 480.0
             )))
         );
-        let attrs = window_attributes("t", 100, 100);
+        let attrs = window_attributes("t", 100, 100, decorated);
         assert_eq!(
             attrs.inner_size,
             Some(winit::dpi::Size::Logical(winit::dpi::LogicalSize::new(
                 100.0, 100.0
             )))
         );
+    }
+
+    /// The host window's chrome comes from the guest's style, not from a
+    /// default: a `WS_POPUP` fullscreen guest gets no host decorations and no
+    /// user resizing, a normal `WS_OVERLAPPEDWINDOW` guest gets both.
+    #[test]
+    fn window_attributes_follow_the_guest_frame() {
+        use wie_runtime::host::FrameStyle;
+        // SDL's borderless fullscreen window: WS_CLIPSIBLINGS|WS_CLIPCHILDREN|
+        // WS_POPUP|WS_VISIBLE — no caption, no thick frame.
+        let popup = FrameStyle::from_guest_style(0x9600_0000);
+        assert!(!popup.decorated, "a WS_POPUP window has no caption");
+        assert!(!popup.resizable, "a WS_POPUP window has no resize border");
+        let attrs = window_attributes("DOOM Retro", 1726, 1146, popup);
+        assert!(!attrs.decorations, "no macOS titlebar over it");
+        assert!(!attrs.resizable, "no host resize border either");
+
+        // A notepad-shaped window: WS_OVERLAPPEDWINDOW (0x00CF_0000) plus
+        // WS_VISIBLE — captioned and resizable.
+        let overlapped = FrameStyle::from_guest_style(0x10CF_0000);
+        assert!(overlapped.decorated);
+        assert!(overlapped.resizable);
+        let attrs = window_attributes("RNotepad", 640, 480, overlapped);
+        assert!(attrs.decorations);
+        assert!(attrs.resizable);
+
+        // WS_CAPTION without WS_THICKFRAME is a fixed-size dialog: chrome, but
+        // no resize border — exactly what Windows shows.
+        let dialog = FrameStyle::from_guest_style(0x10C8_0000);
+        assert!(dialog.decorated);
+        assert!(!dialog.resizable);
     }
 
     /// The WM_SIZE settle posts the guest LOGICAL size: physical inner_size

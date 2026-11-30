@@ -223,6 +223,160 @@ fn test_cursor_apis_resolve_through_the_dispatch_table() {
     );
 }
 
+/// `GWL_STYLE` (-16) as the zero-extended `u64` a Win64 `Set/GetWindowLongPtr`
+/// index register carries it (MSVC emits `mov edx, -16`).
+const GWL_STYLE_RAW: u64 = 0xFFFF_FFF0;
+
+/// A guest window: `WS_OVERLAPPEDWINDOW | WS_VISIBLE` — captioned, resizable.
+const WS_OVERLAPPEDWINDOW_VISIBLE: u32 = 0x10CF_0000;
+
+/// A borderless fullscreen guest window, the shape SDL creates for a
+/// `SDL_WINDOW_BORDERLESS` fullscreen window:
+/// `WS_CLIPSIBLINGS|WS_CLIPCHILDREN|WS_POPUP|WS_VISIBLE` — no caption, no
+/// thick frame, which is exactly what the host must mirror.
+const WS_POPUP_VISIBLE: u32 = 0x9600_0000;
+
+/// The style fields answer from the window record: `GetWindowLongPtr(hwnd,
+/// GWL_STYLE)` reports the style the window was CREATED with (not a slot that
+/// starts at zero), a write returns the previous style and updates the record,
+/// and the presenter mirror carries the new bits so the host can re-decorate.
+#[test]
+fn test_window_style_round_trips_and_reaches_the_mirror() {
+    const HWND: u64 = 0x0000_0000_0001_0002;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    state.window_state().windows.push(WindowRecord {
+        handle: crate::handles::Hwnd::from(HWND),
+        style: WS_OVERLAPPEDWINDOW_VISIBLE,
+        ..Default::default()
+    });
+
+    // Read: the created style, not 0.
+    write_regs(&mut engine, HWND, GWL_STYLE_RAW, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_get_window_long_ptr_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        u64::from(WS_OVERLAPPEDWINDOW_VISIBLE)
+    );
+
+    // Write: previous style back, record updated, mirror republished.
+    write_regs(
+        &mut engine,
+        HWND,
+        GWL_STYLE_RAW,
+        u64::from(WS_POPUP_VISIBLE),
+        0,
+        STACK_TOP,
+    );
+    assert_return_value!(
+        user32::handle_set_window_long_ptr_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        u64::from(WS_OVERLAPPEDWINDOW_VISIBLE)
+    );
+    let record_style = state
+        .window_state()
+        .windows
+        .iter()
+        .find(|w| w.handle == crate::handles::Hwnd::from(HWND))
+        .map(|w| w.style);
+    assert_eq!(
+        record_style,
+        Some(WS_POPUP_VISIBLE),
+        "the style write lands on the window record"
+    );
+    let mirrored = state.present().channel.mirror_windows(|windows| {
+        windows
+            .iter()
+            .find(|w| w.handle == crate::handles::Hwnd::from(HWND))
+            .map(|w| w.style)
+    });
+    assert_eq!(
+        mirrored,
+        Some(Some(WS_POPUP_VISIBLE)),
+        "the presenter mirror carries the new style bits"
+    );
+
+    // And a read after the write reports the new value.
+    write_regs(&mut engine, HWND, GWL_STYLE_RAW, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_get_window_long_ptr_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        u64::from(WS_POPUP_VISIBLE)
+    );
+}
+
+/// `SetWindowLongW(hwnd, GWL_STYLE, …)` is the call a Win32 caller actually
+/// makes for a style (the value is not a pointer), and it must land on the
+/// record too: returning 0 while storing nothing is how a guest's borderless
+/// switch used to disappear.
+#[test]
+fn test_set_window_long_w_writes_the_style() {
+    const HWND: u64 = 0x0000_0000_0001_0003;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    state.window_state().windows.push(WindowRecord {
+        handle: crate::handles::Hwnd::from(HWND),
+        style: WS_OVERLAPPEDWINDOW_VISIBLE,
+        ..Default::default()
+    });
+
+    write_regs(
+        &mut engine,
+        HWND,
+        GWL_STYLE_RAW,
+        u64::from(WS_POPUP_VISIBLE),
+        0,
+        STACK_TOP,
+    );
+    assert_return_value!(
+        user32::handle_set_window_long_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        u64::from(WS_OVERLAPPEDWINDOW_VISIBLE)
+    );
+    let style = state
+        .window_state()
+        .windows
+        .iter()
+        .find(|w| w.handle == crate::handles::Hwnd::from(HWND))
+        .map(|w| w.style);
+    assert_eq!(
+        style,
+        Some(WS_POPUP_VISIBLE),
+        "SetWindowLongW writes the style field the host mirrors"
+    );
+}
+
+/// The host's frame decision comes from those bits: a `WS_POPUP` window has no
+/// caption and no resize border, `WS_OVERLAPPEDWINDOW` has both, and a
+/// caption-without-thick-frame window is a fixed-size dialog.
+#[test]
+fn test_frame_style_reads_caption_and_thick_frame() {
+    let popup = crate::user32::FrameStyle::from_guest_style(WS_POPUP_VISIBLE);
+    assert!(!popup.decorated, "WS_POPUP has no WS_CAPTION");
+    assert!(!popup.resizable, "WS_POPUP has no WS_THICKFRAME");
+
+    let overlapped = crate::user32::FrameStyle::from_guest_style(WS_OVERLAPPEDWINDOW_VISIBLE);
+    assert!(overlapped.decorated);
+    assert!(overlapped.resizable);
+
+    // WS_CAPTION (0x00C0_0000) without WS_THICKFRAME (0x0004_0000): a dialog.
+    let dialog = crate::user32::FrameStyle::from_guest_style(0x10C8_0000);
+    assert!(dialog.decorated);
+    assert!(!dialog.resizable);
+}
+
 /// A guest that never calls `SetCursor` must NOT read as "hidden": `None`
 /// (never selected) is not `Some(NULL)` (asked for no cursor), and the
 /// pointer shows until the guest says otherwise.

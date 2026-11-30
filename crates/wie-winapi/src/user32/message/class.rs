@@ -113,13 +113,19 @@ pub fn handle_validate_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 }
 
 /// Handles `USER32.dll!SetWindowLongA`.
+///
+/// The A/W pair is not a no-op: a style length never carries a pointer, so
+/// Windows callers use `SetWindowLongA/W` for `GWL_STYLE` (SDL's
+/// `SDL_SetWindowBordered` / fullscreen switch does exactly that). An ignored
+/// write only looks harmless — the guest believes its frame changed while the
+/// host keeps drawing the old one.
 pub fn handle_set_window_long_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(0)
+    crate::user32::window::handle_set_window_long_ptr_impl(ctx, "SetWindowLongA")
 }
 
 /// Handles `USER32.dll!SetWindowLongW`.
 pub fn handle_set_window_long_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(0)
+    crate::user32::window::handle_set_window_long_ptr_impl(ctx, "SetWindowLongW")
 }
 
 /// Handles `USER32.dll!GetWindowDC`.

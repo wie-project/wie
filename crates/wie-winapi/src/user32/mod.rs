@@ -53,6 +53,14 @@ pub(crate) const DIALOG_BASE_UNIT_Y: u32 = 16;
 pub(crate) const WS_CHILD: u32 = 0x4000_0000;
 pub(crate) const WS_VISIBLE: u32 = 0x1000_0000;
 pub(crate) const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+/// `WS_CAPTION` — `WS_BORDER | WS_DLGFRAME` (winuser.h): the window draws a
+/// title bar. The host draws native window chrome exactly for a guest that asks
+/// for it; a borderless/`WS_POPUP` guest (a fullscreen SDL window) asks for
+/// none.
+pub(crate) const WS_CAPTION: u32 = 0x00C0_0000;
+/// `WS_THICKFRAME` — the resize border, i.e. Windows' "is this window
+/// user-resizable".
+pub(crate) const WS_THICKFRAME: u32 = 0x0004_0000;
 /// Control style: the control can receive keyboard focus via Tab navigation.
 pub(crate) const WS_TABSTOP: u32 = 0x0001_0000;
 
@@ -328,6 +336,40 @@ pub(crate) const GWLP_WNDPROC_RAW: u64 = 0xFFFF_FFFC;
 /// raw zero-extended form has already been decoded).
 pub(crate) const GWLP_WNDPROC: i64 = -4;
 
+/// `GWL_STYLE` (-16) — `Get/SetWindowLong( Ptr )` index of the window style.
+pub(crate) const GWL_STYLE: i64 = -16;
+
+/// `GWL_EXSTYLE` (-20) — the extended style index.
+pub(crate) const GWL_EXSTYLE: i64 = -20;
+
+/// What the presenter must mirror about a guest window's frame, derived from
+/// its Win32 style bits.
+///
+/// The host is a macOS window manager, not a Win32 one: it can only draw chrome
+/// or not, and allow edge-dragging or not. Those are exactly the two questions
+/// `WS_CAPTION` / `WS_THICKFRAME` answer, so the guest's style is reduced to
+/// them here — the one place that knows the bit values — and the CLI never
+/// needs a winuser.h constant of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameStyle {
+    /// The guest wants a title bar (`WS_CAPTION`).
+    pub decorated: bool,
+    /// The guest wants a resize border (`WS_THICKFRAME`).
+    pub resizable: bool,
+}
+
+impl FrameStyle {
+    /// Reduce a guest window style (the `GWL_STYLE` value) to the two frame
+    /// decisions the host can act on.
+    #[must_use]
+    pub fn from_guest_style(style: u32) -> Self {
+        Self {
+            decorated: style & WS_CAPTION != 0,
+            resizable: style & WS_THICKFRAME != 0,
+        }
+    }
+}
+
 /// Reinterpret a raw `GetWindowLongPtr*` index (a zero-extended `i32`) as
 /// the signed `i64` slot it denotes.
 ///
@@ -341,7 +383,47 @@ pub(crate) fn window_long_ptr_index(index_raw: u64, api_name: &str) -> Result<i6
     Ok(i64::from(i32::from_ne_bytes(index_low.to_ne_bytes())))
 }
 
+/// The window record's own style field for a `GWL_STYLE` / `GWL_EXSTYLE` index.
+///
+/// `-16` / `-20` are the style indices, and Windows reads them from the window
+/// itself, not from a slot that starts at 0: the style a window was CREATED
+/// with is what `GetWindowLong(hwnd, GWL_STYLE)` must report, and a
+/// `SetWindowLong(hwnd, GWL_STYLE, …)` is what a guest uses to switch its frame
+/// (`SDL_SetWindowBordered`, fullscreen). Both halves live on the record here,
+/// which is also what the presenter mirrors.
+fn style_slot(index: i64) -> Option<StyleSlot> {
+    match index {
+        GWL_STYLE => Some(StyleSlot::Style),
+        GWL_EXSTYLE => Some(StyleSlot::Extended),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StyleSlot {
+    Style,
+    Extended,
+}
+
+/// Read the record's style field for `slot`, or 0 when the window is unknown
+/// (Windows reports 0 for a bad `HWND` too).
+fn window_style_of(state: &mut WinApiState, window_handle: u64, slot: StyleSlot) -> u32 {
+    state
+        .window_state()
+        .windows
+        .iter()
+        .find(|window| window.handle == crate::handles::Hwnd::from(window_handle))
+        .map_or(0, |window| match slot {
+            StyleSlot::Style => window.style,
+            StyleSlot::Extended => window.extended_style,
+        })
+}
+
 /// Read the stored value for `(window_handle, index)`, or 0 if never set.
+///
+/// `GWL_STYLE` / `GWL_EXSTYLE` answer from the window record (see
+/// [`style_slot`]); every other index is the per-window slot table a guest uses
+/// for its own `SetWindowLongPtr` payloads.
 pub(crate) fn get_window_long_ptr_value(
     window_handle: u64,
     index_raw: u64,
@@ -349,6 +431,10 @@ pub(crate) fn get_window_long_ptr_value(
     api_name: &str,
 ) -> Result<u64> {
     let index = window_long_ptr_index(index_raw, api_name)?;
+
+    if let Some(slot) = style_slot(index) {
+        return Ok(u64::from(window_style_of(state, window_handle, slot)));
+    }
 
     Ok(state
         .window_state()
@@ -369,6 +455,44 @@ pub(crate) fn set_window_long_ptr_value(
     api_name: &str,
 ) -> Result<u64> {
     let index = window_long_ptr_index(index_raw, api_name)?;
+
+    // A style write lands on the window record — the value the presenter
+    // mirrors and the next `GetWindowLong` reads back. This is the guest's
+    // "my frame changed" signal (`SDL_SetWindowBordered`, entering fullscreen).
+    if let Some(slot) = style_slot(index) {
+        let new_style = u32::try_from(new_value & u64::from(u32::MAX))
+            .with_context(|| format!("{api_name} style does not fit in u32"))?;
+        let previous = window_style_of(state, window_handle, slot);
+        let mut found = false;
+        if let Some(window) = state
+            .window_state()
+            .windows
+            .iter_mut()
+            .find(|window| window.handle == crate::handles::Hwnd::from(window_handle))
+        {
+            found = true;
+            match slot {
+                StyleSlot::Style => window.style = new_style,
+                StyleSlot::Extended => window.extended_style = new_style,
+            }
+        }
+        if !found {
+            return Ok(0);
+        }
+        // The projection carries the style bits, so the host sees the new frame.
+        state.window_state().touch_window_mirror();
+        tracing::debug!(
+            window_handle,
+            api_name,
+            index,
+            previous,
+            new_style,
+            decorated = new_style & WS_CAPTION != 0,
+            resizable = new_style & WS_THICKFRAME != 0,
+            "window style set"
+        );
+        return Ok(u64::from(previous));
+    }
 
     let previous_value = state
         .window_state()

@@ -1109,6 +1109,9 @@ fn handle_with_seeded_mirror() -> (GuestHandle, u64, u64) {
             menu_handle,
             width: 360,
             height: 140,
+            // WS_OVERLAPPEDWINDOW | WS_VISIBLE: the fixture's top-level is a
+            // captioned, resizable window.
+            style: 0x10CF_0000,
             ..Default::default()
         });
         ws.windows.push(wie_winapi::port::WindowRecord {
@@ -1195,6 +1198,15 @@ fn mirror_accessors_return_while_the_big_lock_is_held() {
     assert!(
         !probe_without_big_lock(&handle, "mouse_tracking", move |h| h.mouse_tracking(a)),
         "mouse_tracking reads the mirror while the big lock is held"
+    );
+    assert_eq!(
+        probe_without_big_lock(&handle, "window_style", move |h| h.window_style(a))
+            .map(|style| { wie_winapi::port::FrameStyle::from_guest_style(style) }),
+        Some(wie_winapi::port::FrameStyle {
+            decorated: true,
+            resizable: true
+        }),
+        "window_style reads the mirror (and its frame bits) while the big lock is held"
     );
     assert_eq!(
         probe_without_big_lock(&handle, "first_guest_window_handle", move |h| {

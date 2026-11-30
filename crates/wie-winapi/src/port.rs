@@ -206,6 +206,9 @@ pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration};
 pub use crate::comdlg32::{FONT_DLG_STRIKEOUT_ID, FONT_DLG_UNDERLINE_ID};
 pub use crate::gdi32::IRect;
 pub use crate::handles::{Hmenu, Hwnd};
+// The frame decisions a guest's `GWL_STYLE` bits imply (`WS_CAPTION` →
+// `decorated`, `WS_THICKFRAME` → `resizable`). Published so the presenter can
+// mirror the guest's chrome without naming a winuser.h constant itself.
 pub use crate::present::{
     CaptureStreamerHandle, MessageBoxBridge, MessageQueue, MessageSignal, MirrorWindow,
     PresentChannel, SurfaceFrame, frame_timing_enabled, set_frame_timing_enabled,
@@ -216,6 +219,7 @@ pub use crate::state::{
     PageSetupDialogBridge, PageSetupDialogPolicy, PrintDialogBridge, PrintDialogPolicy,
     PrintJobBridge, QueuedWindowMessage, WindowFlags, WindowRecord,
 };
+pub use crate::user32::FrameStyle;
 pub use crate::user32::dragdrop::FAKE_HDROP;
 pub use crate::user32::raw_input::{
     RawInputPost, RawMouseButton, RawMouseReport, is_legacy_keyboard_input_excluded,
