@@ -13,6 +13,7 @@ pub mod cpu_engine;
 pub mod hot;
 pub mod hv;
 pub mod mirror;
+mod report;
 
 pub use cpu_engine::VmCpu;
 pub use hot::{HotUnits, LegEnd, Legs};

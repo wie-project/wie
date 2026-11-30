@@ -340,7 +340,7 @@ merely *mentions* a dead knob does not keep its row alive.
 | `WIE_VM_WATCH=<0..15>` | VM backend, debugging: append one guest register to each trace line |
 | `WIE_VM_WATCH_MEM=<hex>` | VM backend, debugging: append the 8 bytes at a guest address to each trace line |
 | `WIE_VM_REGS=1` | VM backend, debugging: dump the guest registers at every unit entry |
-| `WIE_VM_PREEMPT=<ms>` | VM backend: the wall-clock deadline a translated run may not exceed without returning to the host (`50` by default, via the vCPU's virtual timer). `0` turns preemption off — restore it to reproduce the old "a loop with no exit cannot be interrupted" behaviour, where Ctrl+C on a spinning guest needed `kill -9` |
+| `WIE_VM_PREEMPT=<ms>` | VM backend: the wall-clock deadline a translated run may not exceed without returning to the host (`10` by default, via the vCPU's virtual timer; the pump refreshes the in-guest clock only at leg boundaries, so a longer slice makes clock-waiting guests oversleep — DOOM Retro held 6.5 fps at `50` and 16 at `10`). `0` turns preemption off — restore it to reproduce the old "a loop with no exit cannot be interrupted" behaviour, where Ctrl+C on a spinning guest needed `kill -9` |
 | `WIE_ICED_REGS=1` | Interpreter, debugging: dump registers before each step at a listed rip |
 | `WIE_REGS_RIPS=<file>` | The hex rips `WIE_ICED_REGS` dumps at, one per line |
 

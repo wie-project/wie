@@ -13,6 +13,68 @@ WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 RUST_LOG=wiegui=info \
 # fps = frames_published / (wall_ms / 1000)
 ```
 
+## 2026-11-30 (cycle 2) — the virtual clock was gating the frame limiter: 6.5 → 16 fps
+
+The stop mix is not critical sections at all. Recording the stop *addresses*
+(`[vm] hot stops`) names them:
+
+```
+[vm] hot stops (5823928 entries, 137 slots in use):
+[vm]   0x7000000000b0 entries=2894207 share=49.7%   <- HeapAlloc  (id 11)
+[vm]   0x7000000000c0 entries=2885652 share=49.5%   <- HeapFree   (id 12)
+[vm]   0x700000000120 entries=16923   share=0.3%    <- LeaveCriticalSection
+[vm]   0x700000000110 entries=16923   share=0.3%    <- EnterCriticalSection
+```
+
+So it is **~361 k malloc/free pairs a second** through the host boundary.
+Turning on the existing in-guest heap lane (`WIE_GUEST_HEAP=1`) drops the legs
+from 11.6 M to 104 k and the stops to 51 k, which takes 105 → 128 frames
+(+22 %) — real, but it exposed the real wall:
+
+* With the heap in-guest, `run_ms` is 11.65 s over **54 150 runs**: the guest
+  now runs *long* stretches, so the cost is no longer the boundary.
+* Frames do not scale with pixels (`WIE_DISPLAY=640x480` renders the same
+  frames as 1726×1146), and `WIE_FIXED_CLOCK=1` stops the guest dead at 2
+  frames. Both point at the same thing: **the guest is waiting on a clock, and
+  our clock only advances when a leg ends.**
+
+`SessionPumpHooks::prepare_quantum` refreshes the in-guest clock table on every
+leg, and a leg ends at the slice deadline. At the old 50 ms default, DOOM
+Retro's frame limiter overslept by up to 50 ms per frame:
+
+| slice | frames / wall | fps |
+| --- | --- | ---: |
+| 50 ms (old default) | 105 / 16.1 s | 6.5 |
+| 10 ms | 226–232 / 14.3 s | **15.8–16.2** |
+| 5 ms | 211 / 14.1 s | 15.0 |
+| 2 ms | 227 / 14.2 s | 16.0 |
+
+**Landed:** the slice default is 10 ms. `long_loop` is unchanged (92–110 ms
+against a 550 ms budget), so the extra pump visits cost nothing measurable.
+
+**Landed with it, and this one is a correctness fix:** 5 ms and 2 ms used to
+*wedge* the session (no frames, no profile dump). The parked slice state
+survived legs that had not come from a slice, so after the pump dispatched a
+handler and re-entered at an address it meant to **re-execute**, the engine
+resumed at the parked host word and skipped the instruction. `slice_live` now
+drops the park on any other leg end; the short slices run, which is how the
+table above could be measured at all. The 50 ms default was hiding this.
+
+**Tried and reverted:** `WIE_DISPLAY=WxH` (a fake display-size knob) — the
+frame count does not follow the pixel count, so it buys nothing.
+
+### Next lever
+
+The clock gating is now bounded by the slice, not removed: any guest that
+waits on `GetTickCount`/`timeGetTime` still pays up to 10 ms of oversleep per
+wait, and the refresh itself is a guest-memory write per leg. The real fix is
+an **in-guest clock**: the stub reads a hardware counter (the translated
+`rdtsc` already reads the virtual counter at EL0) and computes milliseconds in
+guest code, so no leg boundary is needed for time to pass. That also removes
+the refresh from `prepare_quantum`. Then the remaining in-guest heap toggle
+(default off, +22 % when on) should be re-examined on the micro-suite's CPU
+wall before flipping.
+
 ## 2026-11-30 — the wall is the API stop, not translated code
 
 **Baseline: 47 frames in 11.9 s (3.9 fps); 109 in 17.2 s (6.3 fps).** Handler

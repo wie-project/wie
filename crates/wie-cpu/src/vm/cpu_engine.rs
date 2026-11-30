@@ -52,7 +52,7 @@ const UNIT_BUDGET: usize = 100_000_000;
 const SEGMENT_WORDS: usize = 1 << 14;
 
 pub struct VmCpu {
-    vm: Vm,
+    pub(crate) vm: Vm,
     mem: Arc<RwLock<GuestMemory>>,
     /// The interpreter, on the same memory — the fallback for instructions the
     /// translator refuses, and the oracle for everything else.
@@ -64,7 +64,7 @@ pub struct VmCpu {
     origins: BTreeMap<usize, u64>,
     /// Next free word. Segments are laid out back to back, so this is also
     /// `segment * segment_words + offset within the segment`.
-    words: usize,
+    pub(crate) words: usize,
     /// Words in one cache segment, and the guest addresses placed in each.
     ///
     /// A full cache recycles a segment at a time instead of dropping every
@@ -79,40 +79,40 @@ pub struct VmCpu {
     /// big enough to fill 16 MiB.
     limit: usize,
     /// Times the whole cache was dropped, for `WIE_VM_STATS`.
-    evictions: u64,
+    pub(crate) evictions: u64,
     rip: u64,
     hooks: Option<HookWindow>,
     /// Units translated, for the harness and for cost accounting.
     pub units: u64,
     /// Fallback mnemonics, when `WIE_VM_STATS` is set: the coverage work queue
     /// ordered by what guests actually execute.
-    unsupported: HashMap<String, u64>,
+    pub(crate) unsupported: HashMap<String, u64>,
     /// `PF`/`AF` as the translator carries them, kept across a fallback step so
     /// `restore_thread_context` can hand back what `snapshot_thread_context`
     /// took out: `ThreadContext` has room for `rflags` only.
     shadow: u64,
     /// Entries from the runtime, and host time translating and syncing stage 1,
     /// for `WIE_VM_STATS`.
-    entries: u64,
-    translate_ns: u64,
-    sync_ns: u64,
-    syncs: u64,
-    steps: u64,
-    faults: u64,
+    pub(crate) entries: u64,
+    pub(crate) translate_ns: u64,
+    pub(crate) sync_ns: u64,
+    pub(crate) syncs: u64,
+    pub(crate) steps: u64,
+    pub(crate) faults: u64,
     /// Faults into a shadow-stack guard page: the unmatched-`ret` storm, which
     /// the `faults` counter never saw (it only counts demand faults).
-    guard_faults: u64,
+    pub(crate) guard_faults: u64,
     /// Faults from a `ret` through a forged shadow pair, recovered by
     /// [`VmCpu::wild_return`].
-    wild_returns: u64,
+    pub(crate) wild_returns: u64,
     /// Locked read-modify-writes run on the host for a misaligned operand
     /// ([`VmCpu::locked_rmw`]), which the `steps` counter therefore never sees.
-    rmw_emulated: u64,
+    pub(crate) rmw_emulated: u64,
     /// Guest instructions this engine retired, estimated: the entered unit's
     /// whole instruction count at every unit entry, plus one per fallback
     /// step. A unit that exits early (on a call or a fault inside it) is
     /// overcounted, so this is an upper bound — what the printout says.
-    instructions: u64,
+    pub(crate) instructions: u64,
     /// [`Vm::code_generation`] as of this engine's last look: a differing value
     /// means a peer thread dropped translations this engine still holds.
     code_seen: u64,
@@ -121,15 +121,24 @@ pub struct VmCpu {
     /// of the *same* guest address resumes at that host word — inside the unit,
     /// past everything it had already executed; anything else drops it.
     slice: Option<(u64, u64, u64)>,
+    /// The previous leg ended on a slice deadline, so `slice` is the guest's
+    /// own control flow and resuming it is correct. Any other leg end means the
+    /// pump has taken over (dispatched a handler, handled a fault) and may be
+    /// re-entering at an address it expects to *re-execute*; the parked host
+    /// word is then stale and must be dropped, or the resume would skip the
+    /// instruction the pump meant to run again.
+    slice_live: bool,
     /// Slice deadlines that ran out mid-run, for `WIE_VM_STATS`.
-    slices: u64,
+    pub(crate) slices: u64,
     /// Why each guest run ended, for `WIE_VM_STATS`: translated code or the
     /// host boundary.
-    legs: crate::vm::Legs,
+    pub(crate) legs: crate::vm::Legs,
+    /// The addresses the hook stops land on — the API mix, by stop count.
+    pub(crate) hot_stops: Option<crate::vm::HotUnits>,
     /// Which guest addresses the unit entries land on, for `WIE_VM_STATS`; the
     /// only profiler for code inside the hypervisor. `None` unless the switch
     /// is set.
-    hot: Option<crate::vm::HotUnits>,
+    pub(crate) hot: Option<crate::vm::HotUnits>,
 }
 
 /// Host register the translator keeps `PF`/`AF` in (`translate::FLAGS`).
@@ -168,7 +177,7 @@ fn watch() -> Option<u32> {
 }
 
 /// `WIE_VM_STATS=1` tallies the mnemonics the fallback had to run.
-fn stats() -> bool {
+pub(crate) fn stats() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("WIE_VM_STATS").is_some())
 }
@@ -205,13 +214,18 @@ fn trace() -> bool {
 /// before its vCPU's virtual timer cuts it ([`Vm::arm_slice`]).
 ///
 /// A loop with no exit defeats the pump's instruction budget, SIGINT and
-/// profilers alike, because all three only run between exits. On by default at
-/// 50 ms; `WIE_VM_PREEMPT=0` restores run-to-completion, any other integer is
-/// the slice in ms.
+/// profilers alike, because all three only run between exits.
+///
+/// **10 ms, not 50.** The pump refreshes the in-guest clock table on every
+/// leg (`prepare_quantum`), so a guest that waits on that clock — DOOM Retro's
+/// frame limiter — cannot advance until the leg ends: at 50 ms it overslept by
+/// up to 50 ms a frame and held 6.5 fps, and at 10 ms the same run holds 15–16.
+/// The cost is a pump visit every 10 ms, ~2 µs each. `WIE_VM_PREEMPT=0`
+/// restores run-to-completion; any other integer is the slice in ms.
 fn preemption_slice() -> Option<u64> {
     static SLICE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *SLICE.get_or_init(|| match std::env::var("WIE_VM_PREEMPT") {
-        Err(_) => Some(50),
+        Err(_) => Some(10),
         Ok(value) => value.parse::<u64>().ok().filter(|&ms| ms > 0),
     })
 }
@@ -383,9 +397,11 @@ impl VmCpu {
             instructions: 0,
             code_seen,
             slice: None,
+            slice_live: false,
             slices: 0,
             legs: crate::vm::Legs::new(),
-            hot: stats().then(crate::vm::HotUnits::new),
+            hot_stops: stats().then(|| crate::vm::HotUnits::new("stops")),
+            hot: stats().then(|| crate::vm::HotUnits::new("units")),
         })
     }
 
@@ -1295,6 +1311,10 @@ impl CpuEngine for VmCpu {
         // handling run at least once per slice. A run the last leg cut resumes
         // where it stopped (same guest address, same vCPU); anything else
         // drops the parked state.
+        if !self.slice_live {
+            self.slice = None;
+        }
+        self.slice_live = false;
         let mut resumed = match self.slice.take() {
             Some((rip, pc, pstate)) if rip == begin => {
                 self.vm
@@ -1348,6 +1368,9 @@ impl CpuEngine for VmCpu {
                 && hooks.should_host_stop(rip)
             {
                 self.legs.record(crate::vm::LegEnd::HookStop);
+                if let Some(stops) = self.hot_stops.as_mut() {
+                    stops.record(rip, 0);
+                }
                 return Ok(RunUntilHook {
                     code: CodeHookOutcome {
                         hit: true,
@@ -1506,6 +1529,7 @@ impl CpuEngine for VmCpu {
                         .pstate()
                         .map_err(|e| Self::error("slice pstate", e))?;
                     self.slice = Some((entered, pc, pstate));
+                    self.slice_live = true;
                     self.slices += 1;
                     if trace() {
                         eprintln!("[vm] slice expired mid-unit at {entered:#x}");
@@ -1839,64 +1863,6 @@ fn access_size(syndrome: u64) -> i32 {
     let sas = (syndrome >> 22) & 0b11;
     1 << sas
 }
-
-impl Drop for VmCpu {
-    fn drop(&mut self) {
-        if !stats() {
-            return;
-        }
-        let ms = |ns: u64| ns as f64 / 1e6;
-        let cost = &self.vm.cost;
-        eprintln!(
-            "[vm] open {:.2} ms; {} entries; {} runs {:.2} ms; {} units {:.2} ms; {} syncs {:.2} ms; {} steps; {} faults ({} shadow-guard, {} wild-ret); {} locked rmw emulated; {} slices",
-            ms(cost.open_ns),
-            self.entries,
-            cost.runs,
-            ms(cost.run_ns),
-            self.units,
-            ms(self.translate_ns),
-            self.syncs,
-            ms(self.sync_ns),
-            self.steps,
-            self.faults,
-            self.guard_faults,
-            self.wild_returns,
-            self.rmw_emulated,
-            self.slices
-        );
-        self.legs.report();
-        // Upper bound: a whole entered unit per unit entry. Runs is the vCPU's
-        // own run count, so the quotient is the per-run instruction estimate
-        // the profiles were missing.
-        eprintln!(
-            "[vm] ~{} guest instructions (~{:.1}/run, entered-unit estimate)",
-            self.instructions,
-            self.instructions as f64 / cost.runs.max(1) as f64
-        );
-        if let Some(hot) = self.hot.as_ref() {
-            hot.report(16);
-        }
-        if self.evictions > 0 {
-            eprintln!(
-                "[vm] {} cache evictions, {} words in the cache at the end",
-                self.evictions, self.words
-            );
-        }
-        if self.unsupported.is_empty() {
-            return;
-        }
-        let mut list: Vec<(&String, &u64)> = self.unsupported.iter().collect();
-        list.sort_by_key(|&(_, &count)| std::cmp::Reverse(count));
-        let total: u64 = self.unsupported.values().sum();
-        let top: Vec<String> = list
-            .iter()
-            .take(30)
-            .map(|(name, count)| format!("{name}={count}"))
-            .collect();
-        eprintln!("[vm] {total} fallback instructions: {}", top.join(" "));
-    }
-}
-
 /// A `VmCpu` cannot be built here — Hypervisor.framework wants the entitlement,
 /// and a `cargo nextest` binary does not have it — so what is covered below is
 /// the part the invalidation decides with: which translations a range takes,
