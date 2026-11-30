@@ -14,8 +14,6 @@ What exists today is in [status.md](status.md) and
   direct branch it compiled into a dropped address until it is re-translated,
   and the dropped words are not recycled, so a guest that flushes in a loop
   grows the cache until `recycle`.
-- **A loop with no exit cannot be interrupted**, so instruction budgets do not
-  stop it.
 - The interpreted form of a misaligned `lock` is not verified atomic against
   translated atomics on other threads.
 - `MXCSR` rounding is ignored. `popfq` drops `AC` and `ID`.
@@ -45,12 +43,17 @@ What exists today is in [status.md](status.md) and
 Where the time actually goes in two real guests, with the ranked fixes, is in
 [where-time-goes.md](where-time-goes.md).
 
-- Translations are not shared between threads.
+- Translations are not shared between threads: measured at 2566 units per
+  worker on `mt_stress` (0.06 ms each engine) and 565 units / 29.6 ms on a 7-Zip
+  compress, so the duplicate work a shared cache would remove is ~1% of those
+  runs. Re-measure before building it.
 - A misaligned atomic costs an exit each time.
 - MMX, and string instructions with a segment prefix, are interpreted.
 - `WIE_RUNTIME_PROFILE` has no VM counters (`WIE_VM_STATS=1` is separate).
 - `call`/`ret` runs at about 1.5x Rosetta 2, the price of a verified shadow
-  stack.
+  stack. A translated unit already branches straight into any unit it knows,
+  so unit-to-unit chaining is in the translator, not the host loop; what is
+  left per entry is the exits that need the host (translate, interpret, fault).
 - Limits: 64 vCPUs (further threads are interpreted), 2 GiB of attached guest
   memory.
 

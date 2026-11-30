@@ -34,6 +34,8 @@ on `feat/vm-translator`.
 | Focus read from the mirror (`7aaed1e`) | key/wheel/raw-input handlers no longer take the WinAPI state lock for focus |
 | Spare-buffer pool for present hand-backs (`f8a34db`) | no per-frame `vec![0; n]` alloc + memset when the host holds the previous frame |
 | `vm:` counters in the `WIE_RUNTIME_PROFILE` report (`320e56a`) | VM boundary counters no longer need `WIE_VM_STATS=1` (`run_ns` still gated — see `VmStats`) |
+| Slice deadlines in translated code (vtimer, `arm_slice`) | an exit-less loop is interruptible again: Ctrl+C on a `for(;;){}` guest lands in **0.13 s** (was a hang needing `kill -9`); `long_loop` unchanged at ~109 ms, 2 slices |
+| Adaptive acquisition of the shared WinAPI lock (`lock_timed`) | `mt_stress` lock wait **9.84 → 0.83–1.11 ms**, wall **26.9 → 19–20 ms** (5 runs), presenter wait unchanged at 0.00 |
 | Headless link line: `gui` cargo feature (`a4452f8`) | headless `otool -L` 16 frameworks → 3; `wie --help` −1.1 ms; **gui is ON by default** — the opt-out is `--no-default-features` |
 
 Skipped or rejected, with the reason:
@@ -43,7 +45,7 @@ Skipped or rejected, with the reason:
 | Bridge removal for a *forwarded* control | the round trip is the guest's own subclass proc (`CallWindowProcW` 336× per 20 typed chars); skipping it saves ~24 µs a message and drops guest code — rejected with numbers, pinned by `9119ec2` |
 | Loopback `connect` 8-15 ms | native C repro of the identical sequence costs the same (first successful same-process connect per process on macOS); pre-warm measured no win and a warm thread can hang in `connect()` |
 | wgpu `TextureView`/`CommandEncoder` reuse | `CommandEncoder::finish` consumes the encoder and wgpu-core builds a fresh texture per `get_current_texture` (`078c970`) |
-| Unit-to-unit chaining, SHA-NI/AVX translation, GL rasterizer SIMD, exit-less-loop preemption | real projects, not fixes — they stay open below |
+| Unit-to-unit chaining, SHA-NI/AVX translation, GL rasterizer SIMD | real projects, not fixes — they stay open below, chaining with the measurement that showed it is already in the translator |
 
 The first two landed fixes move cost rather than delete it, which is why §2
 (`init_ms`) matters: the init budget grew by the font/language/name prefetch,
@@ -196,15 +198,29 @@ and `winapi_lock_wait: guest_ms=6.87` is contention on the shared WinAPI lock.
   `WorkerTimeStats` rides the worker hooks, and the report gains a
   `workers: emu_ms=… handler_ms=… park_ms=… stops=… busy_ms=…` line
   (`busy_ms≈17-22` on `mt_stress`). Per-engine walls overlap; the line says so.
-* The shared WinAPI mutex: park waiting threads instead of yield-spinning on
-  contended handler dispatch (the `WIE_IDLE=park` policy exists but the suite
-  default is yield deliberately — make the *lock* wait path park, not the idle
-  policy). `Sleep` already parks lock-free (`e27fbff`); the lock-wait path
-  itself is still open.
-* Per-thread translation units are not shared (known, `next.md`): fine today
-  (7z a compile = 29.6 ms total), but it caps MT scaling for guests whose
-  workers run the same code; sharing per-unit caches across vCPU slots is the
-  fix when that shows.
+* The shared WinAPI mutex — **LANDED**, and the measurement inverted the
+  direction. Parking was already what the wait did (`std::sync::Mutex` parks a
+  contended acquisition in the kernel), which is why 2048 dispatches across four
+  workers cost **9.84 ms of wait and 19.6 ms of system time**: a park/wake pair
+  is several syscalls, and a handler holds the lock for microseconds
+  (`guest_max_ms=0.032`). `lock_timed` now spins 128 `spin_loop` hints before
+  parking, so a microsecond hold is absorbed without leaving the caller's
+  quantum and a long hold still parks (`mt_runtime.rs`, `LOCK_SPIN`). Measured
+  on `mt_stress`, five runs: lock wait **9.84 → 0.83–1.11 ms**, wall **26.9 →
+  19–20 ms**, `presenter_ms` unchanged at 0.000. The *other* half — the guest
+  critical-section park (`CsWaitQueue::park_brief`, 14 yields then a 1 ms
+  condvar timeout) — was measured the other way and left alone: parking
+  outright (`mt_contention` 6.8 → 8.2 ms median) is worse than the yield burst,
+  because those holds are longer than a spin can cover.
+* Per-thread translation units are not shared — **measured, still open, and
+  not yet worth sharing**. Per-engine `WIE_VM_STATS` on `mt_stress` shows each
+  of the four workers translating 2566–2567 units in **0.05–0.08 ms**, so the
+  ~7700 duplicate translations a machine-wide cache would remove are ~0.2 ms of
+  a 20 ms run; 7z `a` is 565 units / 29.6 ms of 4.72 s (0.6%). The mechanics
+  are known (`VmShared` already owns the address window, and a unit's words
+  differ per slot in exactly two literal-pool constants — the lookup table base
+  and the shadow-stack top), so the fix stays a copy-with-relocations step
+  *when* a guest shows the cap.
 
 ### 8. Known VM constants worth attacking (from `next.md`, now with numbers)
 
@@ -221,9 +237,14 @@ uninterruptible loop is why a 12-second profile needed `kill -9`.
 * **Misaligned atomics cost an exit each** — **LANDED (`ae6606c`)**, host-run
   instead of interpreted; the remaining cost is the alignment fault's svc
   round trip itself.
-* **An exit-less loop cannot be interrupted** — still open; also blocks
-  instruction budgets/profilers on tight loops; a periodic timer exit (e.g.
-  every ~10 ms via a counter in the translated code) would close both.
+* **An exit-less loop cannot be interrupted** — **LANDED**: the vCPU's virtual
+  timer is armed per leg (`Vm::arm_slice`, `WIE_VM_PREEMPT`) and its activation
+  ends the run as `Exit::Slice`, with the vCPU parked on the next instruction.
+  A `for(;;){}` guest now takes Ctrl+C in 0.13 s and dumps its profile (21
+  slices in 1.05 s, one per 50 ms leg); `WIE_VM_PREEMPT=0` restores the old
+  hang. `long_loop` is unchanged (~109 ms), so the arming costs nothing
+  measurable. The slice is a wall-clock deadline, not an instruction count: it
+  does not bound *how much* guest code runs between exits, only how long.
 * **MMX and segment-prefixed string ops are interpreted** — with 0 fallback
   steps across the whole sweep after `ae6606c`, these are rare; leave until
   a real guest hits them.
@@ -241,11 +262,29 @@ software renderer, which shares the rasterization story.
 
 * `mirror.rs:252` `ipa_of` linear scan — **LANDED (`a36040a`)**: `attached` is
   a host-range `BTreeMap`, lookup O(log n).
-* CPUID does not advertise SHA-NI/AVX (nothing translates them). Guest SHA-256
-  already runs at native *scalar* parity (294 MB/s guest vs 306 MB/s native
-  scalar on the same 512 MiB), so advertising SHA-NI without translating it
-  would be a cliff — but translating SHA-NI is the single biggest lever for
-  hashing workloads (native SHA-NI ≈ 10× scalar). Still open, by size.
+* CPUID does not advertise SHA-NI/AVX (nothing translates them; the leaf-7
+  return is all zeros, so 7-Zip's dispatcher never takes a SHA path). Guest
+  SHA-256 already runs at native *scalar* parity (294 MB/s guest vs 306 MB/s
+  native scalar on the same 512 MiB), so advertising SHA-NI without translating
+  it would be a cliff. Two findings size the remaining work, and both say the
+  headline "10×" is not reachable per instruction:
+  - **The ARM crypto extensions are present** (`hw.optional.arm.FEAT_SHA256` =
+    1 on this M3) and two of the seven x86 instructions map 1:1 —
+    `sha256msg1` ≡ `sha256su0`, `sha1msg2` ≡ dword-reverse ∘ `sha1su1` ∘
+    reverse; `sha1nexte` is `sha1h` + `ins` + `add`.
+  - **The round instructions do not map 1:1**: ARM's `sha256h`/`sha256h2` do
+    *four* SHA-256 rounds each and take packed `(A,B,C,D)`/`(E,F,G,H)`, while
+    x86's `sha256rnds2` does *two* and reads the message from `XMM0`
+    implicitly. Emulating it lane-wise is ~25–30 NEON ops per two rounds —
+    scalar parity, not a win. The win needs *pair fusion* (the guest always
+    emits `sha256rnds2 xmm1,xmm0` then `sha256rnds2 xmm0,xmm1`), which is a new
+    translator mechanism, not an instruction arm. AVX is worse: no 256-bit
+    register file exists, and every dispatcher gates AVX on `XGETBV`, which no
+    backend implements.
+  So: `exec/` has no SHA arm either (the instructions are absent from *both*
+  backends, and from the differential oracle), and the honest landing order is
+  interpreter arms first (they are the oracle), then the translated pair, then
+  measure `7za h -scrcsha256` before the CPUID bit goes on.
 * `WIE_RUNTIME_PROFILE` has no VM counters — **LANDED (`320e56a`)**: a `vm:`
   line in the report carries runs/units/steps/faults/guard-faults/instructions
   (`run_ns` remains `WIE_VM_STATS`-gated; see `VmStats`).
