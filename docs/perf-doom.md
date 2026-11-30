@@ -56,13 +56,14 @@ overshoot ~1) against the guest's own ~28 ms, and **every host lever worth
 to help. `~30.5` is what this guest gives on this host. Reaching higher needs
 DOOM Retro to stop pacing itself, which is guest behaviour, not emulator speed.
 
-### One real finding for the tooling
+### Tooling gap found and fixed
 
-`[vm] legs` reports 114,080 legs as `lookup=57 977 hook_stop=56 103` with no
-`slice` bucket, while `[vm] slices=612` of those legs ended on the timer. The
-`LegEnd` enum has no slice variant, so the preemption share of a run — the
-largest single reason a leg ends — is invisible in the report. Worth adding
-before the next profile.
+`[vm] legs` used to report 114,080 legs as `lookup=57 977 hook_stop=56 103` with
+no `slice` bucket, while `[vm] slices=612` of them ended on the preemption
+timer. `LegEnd` had no slice variant, so the largest single reason a leg ends
+was invisible — and it is the bucket that holds the guest's real work. Added;
+the same run now reports `legs (110 612): slice=612 lookup=55 941
+hook_stop=54 059`, and the buckets sum to the total.
 
 ## 2026-11-30 (cycle 4) — the last 4 fps is frame pacing, and two of my claims retracted
 
