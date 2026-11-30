@@ -13,53 +13,113 @@ WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 RUST_LOG=wiegui=info \
 # fps = frames_published / (wall_ms / 1000)
 ```
 
-## 2026-11-30 (cycle 4) — where the last 4 fps is, and one claim retracted
+## 2026-11-30 (cycle 5) — DOOM Retro caps itself at ~35 fps; 60 is not a host problem
 
-Three measurements, none of them a code change. They redirect the next attempt
-and kill two of my own hypotheses.
+Chasing 60 fps, three experiments that each remove a host-side explanation, all
+with the natural window (1726×1146) unless noted:
 
-### The present path is not on the critical path
+| configuration | frames / wall | fps |
+| --- | --- | ---: |
+| baseline | 493 / 16.16 s | 30.5 |
+| `vid_capfps 0` (uncapped, in `doomretro.cfg`) | 492 / 16.45 s | 29.9 |
+| windowed 656×439, `vid_screenresolution 640x400` | 493 / 16.41 s | **30.0** |
 
-`WIE_DISPLAY=640x480` cuts the per-frame blit from 419 ms to 233 ms per 16 s run
-(2 M pixels → 0.3 M) and moves the frame count not at all:
+* **The cap cvar is not the limiter.** Setting it to 0 changes nothing. Neither
+  does `200`; the pacing is below it.
+* **Pixel work is not the limiter.** The windowed run does 7× less work — blit
+  copies 419 → 103 ms per run, total guest execution 8.74 → 7.73 s — and lands
+  on the same frame count. Anything that *is* compute-bound cannot do that.
 
-| run | frames / wall | fps | `blit_copy_ms` |
+Direct instrumentation (temporary, `WIE_DEBUG_LEG`, removed before commit) says
+where the guest's 7.7 s of execution goes: **592 slice-bounded runs summing
+5.53 s**, i.e. ~9.3 ms of uninterrupted guest work per preemption slice, plus
+~0.5 s inside demand faults — and those are *expensive*: 65 faults at
+`0xffff800005222f3c` took 327 ms total (**5.0 ms each**) and 10 at
+`0xffff800005248b88` took 58 ms. A 5 ms page fault is not plausible; that is a
+separate bug worth its own investigation, ~4 % of wall.
+
+### The ceiling
+
+DOOM Retro renders on its 35 Hz tic (`TICRATE`), so its own frame budget is
+28.6 ms. Its per-frame arithmetic — ~16 ms of work then `Sleep(10..12)` — is
+built to land exactly there, and it does: 28.6 ms of *its* time. Our wall adds
+~4 ms of host work it cannot see (handlers 1.3 ms, presenter 1.5 ms, the ~1 ms
+`thread::sleep` overshoot), which is why 30.5 rather than 35.
+
+So the ceiling for this guest is **~35 fps**, and reaching 60 needs the guest to
+stop pacing itself to 35 Hz — which is guest-visible behaviour, not emulator
+speed. It is not available from the host side.
+
+## 2026-11-30 (cycle 4) — the last 4 fps is frame pacing, and two of my claims retracted
+
+Measured with temporary instrumentation (`[DEBUG-sleep]` in `handle_sleep`,
+removed before commit): **the guest calls `Sleep(10..12)` once per frame** —
+over 128 frames of a 10 s run, `ms=10` 85 times, `ms=11` 35, `ms=12` 8. That is
+DOOM Retro pacing itself, and it is the whole of `idle_residency_ms`: not one
+`WaitingForMessage` pump wait occurred in the run, so that field is park
+residency inside `Sleep`, not the GUI loop's condvar wait.
+
+So the frame is `16.9 ms of guest work + ~11 ms of self-imposed sleep`, i.e. the
+guest is aiming at ~28 ms (~35 fps) and we observe 32.2 ms.
+
+### Retraction 1: `vid_capfps` does not explain it
+
+The bottle's config has `vid_capfps 200`, so the *cvar* is not the limiter; the
+Sleep above is the pacing, and it is the guest's own arithmetic. (Note
+`vid_screenresolution desktop`: the window is created at the host desktop size,
+1726×1146, whatever `vid_windowsize` says.)
+
+### Retraction 2: the present/blit experiment was void
+
+`WIE_DISPLAY=640x480` does **not** resize a guest window that SDL created at the
+desktop size — the log shows 1726×1146 in both runs, and the `blit_copy_ms`
+delta (419 → 233 ms) was run-to-run variance, not an effect. Setting
+`vid_screenresolution 640x400` in the bottle config is the real test, and it
+leaves the window at 1726×1146 too (DOOM stretches its 640×400 buffer into a
+desktop-size borderless window) with the frame count unchanged:
+
+| render resolution | frames / wall | fps | `blit_copy_ms` |
 | --- | --- | ---: | ---: |
-| 1726×1146 (natural size) | 517 / 16.64 s | 31.1 | 419 |
-| `WIE_DISPLAY=640x480` | 506 / 16.42 s | 30.8 | 233 |
+| `desktop` (1726×1146) | 517 / 16.64 s | 31.1 | 419 |
+| `640x400` | 530 / 16.72 s | 31.7 | 321 |
 
-So `present` (0.85 s/run) and the `BitBlt` copy are **overlapped or off the
-critical path**, and zero-copying the DIB into the presenter — the obvious next
-idea — would buy nothing measurable. That lever is dead.
+Pixel work is therefore not the wall at either size, and the earlier claim that
+"present and BitBlt are off the critical path" was never established — the
+experiment behind it did nothing. It is still *likely* (the presenter runs on
+its own thread, `present_ms` is measured there), but unproven.
 
-### The guest is not frame-capped; it is tic-paced
-
-`vid_capfps 200` in the bottle's `doomretro.cfg` (`~/Library/Application
-Support/wie/bottle/drive_c/doomretro.cfg`), i.e. effectively uncapped, so "we
-are at DOOM Retro's own cap" is false. What paces it is the 35 Hz tic clock:
-
-* per frame: 16.9 ms of guest work (`emu_ms`), 14.8 ms of the pump waiting for
-  the next timer/message (`idle_residency_ms`), 1.2 ms of handlers, 1.6 ms of
-  present — 32.2 ms against a 28.6 ms tic budget;
-* the guest's work is well under the budget, so the residual ~3.6 ms/tick is
-  **wake latency**: the pump sleeps until `next_timer_deadline` and the tic runs
-  late by that much, every tic.
-
-That is the next lever — sharpen the timer/message wake, which is worth up to
-4 fps (31 → 35) and needs no guest change. It is not the emulator and not the
-presenter.
-
-### Retraction: short slices do not wedge the session
+### Retraction 3: short slices do not wedge the session
 
 Cycle 3 reported that `WIE_VM_PREEMPT=2`/`4` "wedges the session". It does not.
-With the profiler out of the picture, 12 s runs at 10/4/2 ms all exit cleanly
-with a full profile dump (228/236/240 frames, `slices` 534/562/568) and the
-guest retires a byte-identical 12,130,317 instructions in each. What actually
-happens under `sample(1)` is separate and unexplained: 12 s runs at 2 ms exit
-**status 0 with no profile block** (5/5), the same runs without the sampler
-print it (3/3), and the process is gone by the time the harness SIGINTs, so it
-is an early clean exit, not a hang. No loop, no root cause — left open, and
-note that the default slice (10 ms) is unaffected.
+Without the profiler, 12 s runs at 10/4/2 ms all exit cleanly with a full
+profile dump (228/236/240 frames, `slices` 534/562/568) and the guest retires a
+byte-identical 12,130,317 instructions in each. What happens under `sample(1)`
+at 2 ms is separate and unexplained: the process exits **status 0 with no
+profile block** (5/5) while the same runs without the sampler print it (3/3).
+It is an early clean exit, not a hang. No loop, no root cause — left open; the
+default slice (10 ms) is unaffected.
+
+### The sleep overshoot is real and worth nothing
+
+The park is late: over 208 consecutive parks, 3855 ms requested took 4054 ms,
+**+0.96 ms each**, one park per frame. Compensating it (`park_precise`: sleep to
+a deadline in 1 ms steps, then yield) measured **no better** and possibly worse
+— 28.6/29.9/30.4/30.5 fps against 29.4/30.5 for the bare `thread::sleep` — so it
+was reverted. The likely reason is that the yield tail competes with the
+presenter thread, which the frame rate is coupled to.
+
+### What is actually left
+
+Honest number, all runs in this session at the natural window size: **~30 fps,
+spread 29.4–31.7**, mean 30.3. That is 87 % of the ~35 fps the guest paces
+itself to, and the remaining ~3 ms/frame is host per-frame work, spread thin:
+1.3 ms of handlers (0.8 of it the `BitBlt` copy of a 2 M-pixel frame), ~1.5 ms
+of presenter time, per-stop dispatch, and the sleep overshoot above.
+
+There is no single lever left in this direction. The next real win is a lower
+per-frame cost **inside** the translated render loop, which the per-form
+benchmarks say is already at Rosetta parity — or a smaller window resolution,
+which is the guest's choice (`vid_screenresolution desktop`), not ours.
 
 ## 2026-11-30 (cycle 3b) — the guest heap becomes the default: 29.5 → 30.6–31.1 fps
 
