@@ -595,7 +595,7 @@ impl RuntimeProfile {
         if let Some(vm) = &self.vm {
             let ms = |ns: u64| ns as f64 / 1e6;
             lines.push(format!(
-                "vm: open_ms={:.2} entries={} runs={} run_ms={:.2} units={} translate_ms={:.2} syncs={} steps={} faults={} guard_faults={} wild_returns={} rmw_emulated={} insns={} evictions={}",
+                "vm: open_ms={:.2} entries={} runs={} run_ms={:.2} units={} translate_ms={:.2} syncs={} steps={} faults={} guard_faults={} wild_returns={} rmw_emulated={} insns={} evictions={} slices={}",
                 ms(vm.open_ns),
                 vm.entries,
                 vm.runs,
@@ -609,7 +609,8 @@ impl RuntimeProfile {
                 vm.wild_returns,
                 vm.rmw_emulated,
                 vm.instructions,
-                vm.evictions
+                vm.evictions,
+                vm.slices
             ));
             // The instruction figure is the entered-unit upper bound the
             // `[vm]` printout states; per-engine walls overlap on a
