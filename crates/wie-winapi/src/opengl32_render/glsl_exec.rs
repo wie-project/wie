@@ -383,12 +383,32 @@ impl<'a> Interp<'a> {
                 }
             }
             Expr::Call { name, args } => {
-                let values: Vec<GlslVal> = args.iter().map(|a| self.eval(a)).collect();
-                self.call_function(name, &values)
+                // Stack buffer for the ≤8-arg common case — this runs per
+                // fragment shader pixel, and a `Vec` collect there is a
+                // malloc per call node per pixel. Same left-to-right
+                // evaluation order as the collect it replaces.
+                if args.len() <= 8 {
+                    let mut buf = [GlslVal::F32(0.0); 8];
+                    for (slot, a) in args.iter().enumerate() {
+                        buf[slot] = self.eval(a);
+                    }
+                    self.call_function(name, &buf[..args.len()])
+                } else {
+                    let values: Vec<GlslVal> = args.iter().map(|a| self.eval(a)).collect();
+                    self.call_function(name, &values)
+                }
             }
             Expr::Constructor { type_name, args } => {
-                let values: Vec<GlslVal> = args.iter().map(|a| self.eval(a)).collect();
-                construct(type_name, &values)
+                if args.len() <= 8 {
+                    let mut buf = [GlslVal::F32(0.0); 8];
+                    for (slot, a) in args.iter().enumerate() {
+                        buf[slot] = self.eval(a);
+                    }
+                    construct(type_name, &buf[..args.len()])
+                } else {
+                    let values: Vec<GlslVal> = args.iter().map(|a| self.eval(a)).collect();
+                    construct(type_name, &values)
+                }
             }
             Expr::Swizzle { base, mask } => {
                 let v = self.eval(base);
