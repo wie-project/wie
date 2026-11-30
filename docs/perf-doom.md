@@ -13,6 +13,33 @@ WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 RUST_LOG=wiegui=info \
 # fps = frames_published / (wall_ms / 1000)
 ```
 
+## 2026-11-30 (cycle 6) — the window is black: the fps numbers count frames nobody can see
+
+Reported by the user ("the screen becomes black and I wait"), reproduced, and it
+is two separate bugs. **Every fps figure above measures `frames_published`,
+which counts frames the guest rendered and handed to the presenter — not frames
+on screen.** Both of the following are true at 30 fps:
+
+1. **The presented frames are empty.** `--gui --screenshot <bmp>
+   --screenshot-on-frame N` dumps the guest's own buffer; at N = 40, 120, 200
+   and 400 it is **1710×1041 of pure black** (one distinct colour, max channel
+   0), on both the capture-stream and the legacy `WIE_CAPTURE_STREAM=0` present
+   paths. So the guest's 30 frames/s carry no image.
+2. **The presenter never draws.** `RUST_LOG=wiegui=debug` repeats
+   `surface acquire skipped (timeout/occluded)` every ~100 ms from ~5.5 s in:
+   `get_current_texture()` returns `Timeout | Occluded`, so
+   `PresentOutcome::NotDrawn` and nothing reaches the drawable at all.
+
+The window itself exists and is frontmost (`created host window hwnd=… title=DOOM
+Retro`, 1726×1146, and the user's screenshot shows it), which is why this looked
+like a performance problem: the session runs, the emulator is busy, and the
+screen is blank.
+
+Next step is therefore **not** performance work: find why the guest's buffer is
+black (palette/colour-table, or the wrong surface being captured) and why the
+Metal surface refuses a drawable, in that order — a perfect presenter would
+still show black.
+
 ## 2026-11-30 (cycle 5) — the guest sets the frame period; ~30.5 fps is its answer
 
 Chasing 60 fps, then "max out this guest". Everything below is one 12 s window
