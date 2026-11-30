@@ -36,9 +36,31 @@ like a performance problem: the session runs, the emulator is busy, and the
 screen is blank.
 
 Next step is therefore **not** performance work: find why the guest's buffer is
-black (palette/colour-table, or the wrong surface being captured) and why the
-Metal surface refuses a drawable, in that order — a perfect presenter would
-still show black.
+black and why the Metal surface refuses a drawable, in that order — a perfect
+presenter would still show black.
+
+### Instrumented: the pixels are empty before they reach the presenter
+
+A temporary whole-buffer probe in `handle_bit_blt` (env-gated, removed) sampled
+4104 dwords across the source DIB on every 16th blit for 14 s — 36 probes:
+
+```
+DEBUG-pix DIB shape n=0   src_va=0x1639285e0 stride=6904 w=1726 h=1146 top_down=true
+          sampled=4104 nonzero=0 max_channel=0 first_row_nonzero=0
+```
+
+Same VA, same sane geometry, **every probe all-zero**, and the publish-time
+probe agrees (`publish pixels tl=0 mid=0 br=0`). So DOOM's frames are empty
+at the source, not darkened by our conversion.
+
+Two leads from the same run:
+
+* `CreateDIBSection` never logs in 10 s, so the blit source is *not* a DIB SDL
+  created through that handler — the next question is which object supplies
+  `src_va`, and whether `resolve_src_info` is falling back to a synthetic
+  window-sized surface instead of the guest's selected bitmap.
+* If it is the guest's own DIB, DOOM never writes to it: measure guest writes to
+  that VA to tell "SDL does not draw" from "we resolve the wrong buffer".
 
 ## 2026-11-30 (cycle 5) — the guest sets the frame period; ~30.5 fps is its answer
 
