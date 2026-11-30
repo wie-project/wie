@@ -454,6 +454,67 @@ pub(super) fn encode_load_u32_table(table_va: u64, max_index: u32) -> Vec<u8> {
     buf
 }
 
+/// `GetTickCount` / `timeGetTime` / `GetTickCount64` body: milliseconds from
+/// the hardware counter, computed in guest code.
+///
+/// ```text
+/// rdtsc                 ; edx:eax = counter ticks
+/// shl rdx, 32
+/// or  rax, rdx          ; rax = ticks
+/// mov rcx, multiplier   ; round(2^64 * 1000 / counter_hz)
+/// mul rcx               ; rdx:rax = ticks * multiplier
+/// mov rax, rdx          ; high half = milliseconds  (wide)
+/// mov eax, edx          ; ... or the low dword only (32-bit ABI)
+/// ret
+/// ```
+///
+/// `rdtsc` is the guest's only reach for the counter, and both backends lower
+/// it to the same 24 MHz host clock ([`wie_cpu::clock`]), so this body is
+/// backend-independent. Why it is worth a stub at all: the table-reading form
+/// this replaced returns a value the host wrote at the previous leg, so a guest
+/// waiting on it — a frame limiter polling `GetTickCount` — cannot see time
+/// pass until the leg ends, and burns a whole preemption slice per wait.
+pub(super) fn encode_clock_from_counter(multiplier: u64, wide: bool) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(32);
+    buf.extend_from_slice(&[0x0f, 0x31]); // rdtsc
+    buf.extend_from_slice(&[0x48, 0xc1, 0xe2, 0x20]); // shl rdx, 32
+    buf.extend_from_slice(&[0x48, 0x09, 0xd0]); // or rax, rdx
+    buf.extend_from_slice(&[0x48, 0xb9]); // mov rcx, imm64
+    buf.extend_from_slice(&multiplier.to_le_bytes());
+    buf.extend_from_slice(&[0x48, 0xf7, 0xe1]); // mul rcx
+    if wide {
+        buf.extend_from_slice(&[0x48, 0x89, 0xd0]); // mov rax, rdx
+    } else {
+        buf.extend_from_slice(&[0x89, 0xd0]); // mov eax, edx (zero-extends)
+    }
+    buf.push(0xc3);
+    buf
+}
+
+/// `QueryPerformanceCounter` body: `*rcx = rdtsc` in QPF units, return TRUE.
+///
+/// RCX is the output pointer, so the multiplier goes through R8 (a scratch
+/// register in the Win64 argument convention, not a callee-saved one).
+///
+/// ```text
+/// rdtsc                 ; shl rdx, 32 ; or rax, rdx
+/// mov r8, multiplier    ; mul r8
+/// mov [rcx], rdx        ; mov eax, 1 ; ret
+/// ```
+pub(super) fn encode_clock_pointer_from_counter(multiplier: u64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(40);
+    buf.extend_from_slice(&[0x0f, 0x31]); // rdtsc
+    buf.extend_from_slice(&[0x48, 0xc1, 0xe2, 0x20]); // shl rdx, 32
+    buf.extend_from_slice(&[0x48, 0x09, 0xd0]); // or rax, rdx
+    buf.extend_from_slice(&[0x49, 0xb8]); // mov r8, imm64
+    buf.extend_from_slice(&multiplier.to_le_bytes());
+    buf.extend_from_slice(&[0x49, 0xf7, 0xe0]); // mul r8
+    buf.extend_from_slice(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+    buf.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    buf.push(0xc3);
+    buf
+}
+
 /// `GetSystemTimeAsFileTime` / `QueryPerformanceCounter` body: copy one u64
 /// clock-table slot through the guest pointer in RCX (out-of-line helper).
 ///

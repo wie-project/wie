@@ -1,6 +1,6 @@
 use super::config::{
     CLOCK_TABLE_SLOT_FILETIME, CLOCK_TABLE_SLOT_QPC, CLOCK_TABLE_SLOT_QPC_FREQ,
-    CLOCK_TABLE_SLOT_TICK64, CLOCK_TABLE_SLOT_TIME,
+    CLOCK_TABLE_SLOT_TICK64,
 };
 use super::*;
 
@@ -202,39 +202,47 @@ fn classify_langid_and_not_virtual_protect() {
     assert!(classify_guest_stub("KERNEL32.dll", "DeleteCriticalSection", &cfg).is_none());
 }
 
-/// Every B5 clock API classifies to a table-reading stub at the matching
-/// slot offset, and every such stub embeds the table VA (so it is
-/// re-derived with the real config at plant time).
+/// The monotonic clock APIs classify to counter-reading stubs; the wall-clock
+/// one keeps the host-written table.
+///
+/// The split is the whole point of the counter stubs: a table slot only moves
+/// when the host refreshes it at a leg boundary, so a guest polling it cannot
+/// see time pass. `GetSystemTimeAsFileTime` has no `rdtsc` equivalent (a
+/// monotonic counter says nothing about wall time) and stays on the table.
 #[test]
-fn clock_stubs_classify_to_table_slots() {
+fn clock_stubs_classify_to_counter_and_table_slots() {
     let cfg = GuestStubConfig::from_layout(&crate::memory::DEFAULT_LAYOUT);
     let base = cfg.clock_table_va;
     assert_ne!(base, 0, "clock table must live at a real guest VA");
+    let ms = wie_cpu::counter_scale(1000).0;
 
     let tick =
         classify_guest_stub("KERNEL32.dll", "GetTickCount", &cfg).expect("GetTickCount classifies");
-    assert_eq!(tick, GuestStubKind::LoadZx32FromVa(base));
+    assert_eq!(
+        tick,
+        GuestStubKind::ClockMsFromCounter {
+            multiplier: ms,
+            wide: false,
+        }
+    );
 
     let tick64 = classify_guest_stub("KERNEL32.dll", "GetTickCount64", &cfg)
         .expect("GetTickCount64 classifies");
     assert_eq!(
         tick64,
-        GuestStubKind::LoadZx64FromVa(base.saturating_add(CLOCK_TABLE_SLOT_TICK64))
+        GuestStubKind::ClockMsFromCounter {
+            multiplier: ms,
+            wide: true,
+        }
     );
 
     let time =
         classify_guest_stub("winmm.dll", "timeGetTime", &cfg).expect("timeGetTime classifies");
     assert_eq!(
         time,
-        GuestStubKind::LoadZx32FromVa(base.saturating_add(CLOCK_TABLE_SLOT_TIME))
-    );
-
-    let ft = classify_guest_stub("KERNEL32.dll", "GetSystemTimeAsFileTime", &cfg)
-        .expect("GetSystemTimeAsFileTime classifies");
-    assert_eq!(
-        ft,
-        GuestStubKind::CopyU64FromVaToRcxPtr {
-            slot_va: base.saturating_add(CLOCK_TABLE_SLOT_FILETIME),
+        GuestStubKind::ClockMsFromCounter {
+            multiplier: ms,
+            wide: false,
         }
     );
 
@@ -242,8 +250,27 @@ fn clock_stubs_classify_to_table_slots() {
         .expect("QueryPerformanceCounter classifies");
     assert_eq!(
         qpc,
-        GuestStubKind::CopyU64FromVaToRcxPtrRetOne {
-            slot_va: base.saturating_add(CLOCK_TABLE_SLOT_QPC),
+        GuestStubKind::ClockQpcFromCounter {
+            multiplier: wie_cpu::counter_scale(wie_winapi::port::QPC_HZ).0,
+        }
+    );
+
+    for kind in [tick, tick64, time, qpc] {
+        let body = kind.encode(&cfg);
+        assert_eq!(body.last(), Some(&0xc3), "{kind:?} must end in ret");
+        assert_eq!(
+            &body[..2],
+            &[0x0f, 0x31],
+            "{kind:?} must start by reading the counter"
+        );
+    }
+
+    let ft = classify_guest_stub("KERNEL32.dll", "GetSystemTimeAsFileTime", &cfg)
+        .expect("GetSystemTimeAsFileTime classifies");
+    assert_eq!(
+        ft,
+        GuestStubKind::CopyU64FromVaToRcxPtr {
+            slot_va: base.saturating_add(CLOCK_TABLE_SLOT_FILETIME),
         }
     );
 
@@ -256,12 +283,11 @@ fn clock_stubs_classify_to_table_slots() {
         }
     );
 
-    for kind in [tick, tick64, time, ft, qpc, qpf] {
+    for kind in [ft, qpf] {
         assert!(
             kind.needs_real_guest_addresses(),
             "{kind:?} embeds the table VA and must be re-derived at plant time"
         );
-        // Encoded bodies are self-contained machine code ending in `ret`.
         let body = kind.encode(&cfg);
         assert_eq!(body.last(), Some(&0xc3), "{kind:?} must end in ret");
     }

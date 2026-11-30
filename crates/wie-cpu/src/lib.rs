@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 pub mod a64;
+pub mod clock;
 mod consts;
 mod exec;
 pub mod guest_layout;
@@ -48,6 +49,7 @@ pub fn new_concurrent_map<K, V>() -> ConcurrentHashMap<K, V> {
 }
 
 /// Dump residual iced-interpreter mnemonic histogram (`WIE_EXEC_TRACE=1`).
+pub use clock::{counter_hz, counter_scale, counter_ticks};
 pub use exec::degraded_insn_count;
 pub use exec::dump_iced_counters;
 pub use iced_cpu::IcedCpu;

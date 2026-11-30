@@ -184,6 +184,11 @@ pub fn performance_counter() -> u64 {
     snapshot_with(memo_window_us())[4]
 }
 
+/// `QueryPerformanceFrequency`'s answer, in Hz: 10 MHz, i.e. 100 ns per tick —
+/// the resolution Microsoft documents. The in-guest QPC stub scales the
+/// hardware counter to this rate.
+pub const QPC_HZ: u64 = FIXED_PERFORMANCE_FREQUENCY;
+
 /// The six slots of the host-written guest clock table (B5).
 ///
 /// Slot order must match the in-guest stub offsets in `wie-runtime`
