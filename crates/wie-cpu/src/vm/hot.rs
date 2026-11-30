@@ -85,20 +85,18 @@ pub struct HotUnits {
     slots: Box<[Slot]>,
     /// Entries recorded, collisions included: the denominator for a share.
     total: u64,
-}
-
-impl Default for HotUnits {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// What this sampler counts, for its heading: unit entries, or the stops
+    /// at API stubs.
+    what: &'static str,
 }
 
 impl HotUnits {
     /// A sampler sized for [`SLOTS`] distinct addresses.
-    pub fn new() -> Self {
+    pub fn new(what: &'static str) -> Self {
         Self {
             slots: vec![Slot::default(); SLOTS].into_boxed_slice(),
             total: 0,
+            what,
         }
     }
 
@@ -135,7 +133,8 @@ impl HotUnits {
         hot.sort_unstable_by_key(|slot| std::cmp::Reverse(slot.count));
         let total = self.total.max(1);
         eprintln!(
-            "[vm] hot units ({} entries, {} slots in use):",
+            "[vm] hot {} ({} entries, {} slots in use):",
+            self.what,
             self.total,
             hot.len()
         );
@@ -158,7 +157,7 @@ mod tests {
 
     #[test]
     fn a_repeated_address_keeps_its_count() {
-        let mut hot = HotUnits::new();
+        let mut hot = HotUnits::new("units");
         for _ in 0..100 {
             hot.record(0x1400_0100, 20);
         }
@@ -170,7 +169,7 @@ mod tests {
 
     #[test]
     fn passing_traffic_decays_instead_of_evicting() {
-        let mut hot = HotUnits::new();
+        let mut hot = HotUnits::new("units");
         hot.record(0x1000, 5);
         for i in 0..3 {
             hot.record(0x2000 + i, 5);
@@ -182,7 +181,7 @@ mod tests {
 
     #[test]
     fn a_collision_decays_the_incumbent_to_zero_and_then_takes_the_slot() {
-        let mut hot = HotUnits::new();
+        let mut hot = HotUnits::new("units");
         // Two addresses in one slot: find a colliding pair by brute force.
         let mut first = 0x1000_u64;
         let second = loop {
