@@ -123,6 +123,13 @@ pub struct VmCpu {
     slice: Option<(u64, u64, u64)>,
     /// Slice deadlines that ran out mid-run, for `WIE_VM_STATS`.
     slices: u64,
+    /// Why each guest run ended, for `WIE_VM_STATS`: translated code or the
+    /// host boundary.
+    legs: crate::vm::Legs,
+    /// Which guest addresses the unit entries land on, for `WIE_VM_STATS`; the
+    /// only profiler for code inside the hypervisor. `None` unless the switch
+    /// is set.
+    hot: Option<crate::vm::HotUnits>,
 }
 
 /// Host register the translator keeps `PF`/`AF` in (`translate::FLAGS`).
@@ -197,14 +204,10 @@ fn trace() -> bool {
 /// The slice deadline, in ms: how long one guest run may go without an exit
 /// before its vCPU's virtual timer cuts it ([`Vm::arm_slice`]).
 ///
-/// A loop with no exit — a tight `jmp $`, or the spin DOOM Retro gets stuck
-/// in — defeats the pump's instruction budget, SIGINT and profilers alike,
-/// because all three only run between exits. The deadline ends the run from
-/// the host with the guest's registers and flags exactly as they were, so
-/// the pump's handling gets its turn at the next quantum.
-///
-/// On by default at 50 ms. `WIE_VM_PREEMPT=0` restores the old
-/// run-to-completion behaviour; any other integer is the slice in ms.
+/// A loop with no exit defeats the pump's instruction budget, SIGINT and
+/// profilers alike, because all three only run between exits. On by default at
+/// 50 ms; `WIE_VM_PREEMPT=0` restores run-to-completion, any other integer is
+/// the slice in ms.
 fn preemption_slice() -> Option<u64> {
     static SLICE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *SLICE.get_or_init(|| match std::env::var("WIE_VM_PREEMPT") {
@@ -213,9 +216,8 @@ fn preemption_slice() -> Option<u64> {
     })
 }
 
-/// An engine that could not arm its first slice — the macOS under it has no
-/// timer registers Hypervisor.framework exposes — runs without preemption
-/// rather than re-asking on every leg.
+/// An engine that could not arm its first slice runs without preemption rather
+/// than re-asking on every leg.
 static SLICE_UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn lock_rd(mem: &RwLock<GuestMemory>) -> std::sync::RwLockReadGuard<'_, GuestMemory> {
@@ -382,6 +384,8 @@ impl VmCpu {
             code_seen,
             slice: None,
             slices: 0,
+            legs: crate::vm::Legs::new(),
+            hot: stats().then(crate::vm::HotUnits::new),
         })
     }
 
@@ -1287,11 +1291,10 @@ impl CpuEngine for VmCpu {
     ) -> Result<RunUntilHook, CpuError> {
         self.rip = begin;
         self.entries += 1;
-        // The slice deadline is per leg: a fresh one every time the pump hands
-        // control back, so its budget and SIGINT handling run at least once
-        // per slice — including on a leg that resumes a run the last slice cut.
-        // A run the last leg cut resumes exactly where it stopped (same guest
-        // address, same vCPU); anything else drops the parked state.
+        // A fresh slice deadline per leg, so the pump's budget and SIGINT
+        // handling run at least once per slice. A run the last leg cut resumes
+        // where it stopped (same guest address, same vCPU); anything else
+        // drops the parked state.
         let mut resumed = match self.slice.take() {
             Some((rip, pc, pstate)) if rip == begin => {
                 self.vm
@@ -1317,7 +1320,7 @@ impl CpuEngine for VmCpu {
             }
         }
         // The shadow stack pointer is part of what a slice cut: emptying it
-        // would send every `ret` left in the interrupted unit down the mismatch
+        // sends every `ret` left in the interrupted unit down the mismatch
         // path. Only a leg that starts a unit gets a fresh one.
         if !resumed {
             self.vm
@@ -1344,6 +1347,7 @@ impl CpuEngine for VmCpu {
             if let Some(hooks) = self.hooks.as_ref()
                 && hooks.should_host_stop(rip)
             {
+                self.legs.record(crate::vm::LegEnd::HookStop);
                 return Ok(RunUntilHook {
                     code: CodeHookOutcome {
                         hit: true,
@@ -1354,6 +1358,9 @@ impl CpuEngine for VmCpu {
                 });
             }
             let retired = self.translated.get(&rip).map_or(1, |&(_, len)| len);
+            if let Some(hot) = self.hot.as_mut() {
+                hot.record(rip, retired);
+            }
             if trace()
                 && let Some(&(word, _)) = self.translated.get(&rip)
             {
@@ -1377,6 +1384,7 @@ impl CpuEngine for VmCpu {
                 // what this engine holds of it before looking anything up.
                 self.catch_up()?;
                 let Some(host) = self.lookup(rip)? else {
+                    self.legs.record(crate::vm::LegEnd::Unreadable);
                     return Ok(Self::unreadable(rip));
                 };
                 self.instructions += retired as u64;
@@ -1444,6 +1452,7 @@ impl CpuEngine for VmCpu {
             match exit {
                 Exit::Call(EXIT_LOOKUP, guest) => {
                     executed = executed.saturating_add(retired);
+                    self.legs.record(crate::vm::LegEnd::Lookup);
                     self.rip = guest;
                 }
                 Exit::Call(EXIT_UNSUPPORTED, guest) => {
@@ -1568,10 +1577,12 @@ impl CpuEngine for VmCpu {
                             .map_err(|e| Self::error("reading flags", e))?;
                         continue;
                     }
+                    self.legs.record(crate::vm::LegEnd::Violation);
                     return Ok(self.access_violation(syndrome, pc, far));
                 }
             }
         }
+        self.legs.record(crate::vm::LegEnd::Normal);
         Ok(RunUntilHook {
             code: CodeHookOutcome::default(),
             invalid_memory: InvalidMemoryAccess::default(),
@@ -1853,6 +1864,7 @@ impl Drop for VmCpu {
             self.rmw_emulated,
             self.slices
         );
+        self.legs.report();
         // Upper bound: a whole entered unit per unit entry. Runs is the vCPU's
         // own run count, so the quotient is the per-run instruction estimate
         // the profiles were missing.
@@ -1861,6 +1873,9 @@ impl Drop for VmCpu {
             self.instructions,
             self.instructions as f64 / cost.runs.max(1) as f64
         );
+        if let Some(hot) = self.hot.as_ref() {
+            hot.report(16);
+        }
         if self.evictions > 0 {
             eprintln!(
                 "[vm] {} cache evictions, {} words in the cache at the end",

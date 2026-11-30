@@ -10,10 +10,12 @@
 //!   memory.
 
 pub mod cpu_engine;
+pub mod hot;
 pub mod hv;
 pub mod mirror;
 
 pub use cpu_engine::VmCpu;
+pub use hot::{HotUnits, LegEnd, Legs};
 pub use hv::{Exit, Registers, Vm, VmShared};
 pub use mirror::Mirror;
 
