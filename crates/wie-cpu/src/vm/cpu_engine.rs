@@ -1531,6 +1531,7 @@ impl CpuEngine for VmCpu {
                     self.slice = Some((entered, pc, pstate));
                     self.slice_live = true;
                     self.slices += 1;
+                    self.legs.record(crate::vm::LegEnd::Slice);
                     if trace() {
                         eprintln!("[vm] slice expired mid-unit at {entered:#x}");
                     }
