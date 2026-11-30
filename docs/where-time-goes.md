@@ -204,27 +204,45 @@ went with `e27fbff`, so a parked guest no longer stalls the presenter; the
    `WIE_VM_TRACE` of that window names the RIP).
 2. **Inline the `ret` sentinel test** so an unmatched `ret` is a branch, not a
    fault: 40 % of exits (`vm/cpu_engine.rs:1214`).
-3. **Make a step preemptible.** Poll host-stop/SIGINT inside the run loop and
-   clamp a slice by wall clock (`wie-runtime/src/session/pump.rs:1452`,
-   `wie-runtime/src/memory.rs:150`, `vm/cpu_engine.rs:1069`). It is both a
-   correctness item and the reason profiling DOOM costs a `kill -9`.
-4. **Chain unit to unit in translated code** instead of `enter_host` per entry
-   (`vm/cpu_engine.rs:1111`), and cut the exit-path overhead that the 0.33 µs
-   host share represents.
+3. ~~**Make a step preemptible.**~~ — **LANDED**: every leg arms the vCPU's
+   virtual timer for a 50 ms deadline (`Vm::arm_slice`, `vm/hv.rs`) and its
+   activation ends the run as `Exit::Slice` with the vCPU parked on the next
+   instruction; the next leg of the same guest address resumes there instead of
+   re-entering the unit from its top. **Measured**: a guest whose whole body is
+   `for(;;){}` took Ctrl+C in **0.13 s** and dumped its profile (21 slices in
+   1.05 s) — under `WIE_VM_PREEMPT=0` the same run is unkillable without
+   `-9`. `long_loop` is unchanged (~109 ms), so arming costs nothing. The
+   deadline is wall clock, not an instruction budget: it bounds how *long* a
+   run lasts, not how much guest code it retires.
+4. **Chain unit to unit in translated code** — **already there, measured**.
+   A translated unit emits a direct `b`/`bl` to any target it already knows
+   (`a64/translate.rs:781`, `spec.known`) and an inline 64 K-slot lookup probe
+   plus `br`/`blr` for the ones it does not, so the host loop only services
+   edges that need it (translate, interpret, fault, hook, budget). The one
+   host-side saving left — translate a lookup miss and re-run the same leg
+   instead of returning to the loop — was implemented and A/B'd: **no
+   measurable change** (a miss happens once per *unique* indirect target, so
+   `runs`/`entries` do not move on `7za h -scrcsha256` or the micro guests) and
+   reverted. The 1.50 runs per entry is stub runs (register-file uploads,
+   TLB flushes) plus the `ret`-sentinel storm that `60c4ae4` removed, not unit
+   boundaries.
 5. **Make the two hot stubs cheap** — 53 521 of 95 187 call exits are two guest
    stubs around critical sections and file reads
    (`kernel32` handlers; the 15 362 `Enter`/`LeaveCriticalSection` calls in the
    profile are the same traffic from the guest side).
-6. **Scope the invalidation, and share translations between threads**
-   (`vm/cpu_engine.rs:631,642`): a peer currently drops everything it holds.
+6. **Scope the invalidation, and share translations between threads** — the
+   scoping landed (`d06dd6e`); the sharing is **measured and not yet worth
+   it**: each `mt_stress` worker translates 2566 units in 0.05–0.08 ms, so the
+   duplicate work is ~0.2 ms of a 20 ms run (see
+   [perf-backlog.md](perf-backlog.md) §7).
 
 ## VM-wide, from both guests
 
 | Item | Why it matters | Where |
 | --- | --- | --- |
-| Preemptibility | A step that never yields defeats budgets, Ctrl+C and profiling | `pump.rs:1452`, `memory.rs:150`, `vm/cpu_engine.rs:1069` |
+| Preemptibility | A step that never yields defeats budgets, Ctrl+C and profiling — **landed** (vtimer slices, §"What to fix" 3) | `vm/hv.rs` `arm_slice`, `vm/cpu_engine.rs` |
 | `ret` sentinel as a fault | 40 % of DOOM's exits are one guard miss | `vm/cpu_engine.rs:1214` |
-| Unit chaining | 1.50 runs per entry; 0.33 µs host per run | `vm/cpu_engine.rs:1111` |
+| Unit chaining | already in translated code; the host-side remainder measured at zero (§"What to fix" 4) | `a64/translate.rs:781` |
 | Range-scoped invalidation | A peer drops its whole cache for one page's worth of change | `vm/cpu_engine.rs:631,642` |
 | Instrumentation | `faults` counts demand faults only (`vm/cpu_engine.rs:1249`); `cpu_stats()` is `None` (`:1039`); the stats clock costs 5.6 % of a run | `vm/hv.rs:1173` |
 
