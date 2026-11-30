@@ -1,9 +1,10 @@
+use super::scancodes::{ScanCode, Side, scan_code, virtual_key};
 use super::{
     Context, HandlerContext, Result, TME_CANCEL, TME_HOVER, TME_LEAVE, WinApiHandlerResult,
     read_guest_bytes, with_typed_read, with_typed_write, write_guest_bytes,
 };
 use crate::gdi32::{ArgReg, read_arg};
-use crate::guest_layout::{TrackMouseEvent, WinPoint};
+use crate::guest_layout::{TrackMouseEvent, WinPoint, WinRect};
 use crate::state::{MOUSE_BUTTON_SLOTS, WinApiState, mouse_button_bit};
 use std::ops::Deref;
 
@@ -89,48 +90,109 @@ pub fn handle_get_cursor_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
     ctx.finish(1)
 }
-/// Handles `USER32.dll!ClipCursor` (accept clip rect or release when NULL).
+/// Handles `USER32.dll!ClipCursor` (record the clip rect, release when NULL).
+///
+/// Recorded, not applied: the host presents a guest window rather than a
+/// desktop, so there is no host pointer to confine. Storing the rect is still
+/// worth it — `GetClipCursor` can then answer what the guest asked for instead
+/// of always claiming the full screen, which is what a guest that re-clips
+/// after a drag reads back.
 pub fn handle_clip_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
     let rect_va = read_arg(engine, ArgReg::Rcx, "ClipCursor")?;
 
-    // No host cursor clipping; always succeed so editor drag paths continue.
-    tracing::debug!(rect_va, "ClipCursor");
+    // NULL is the documented release (`ClipCursor(NULL)`).
+    let rect = if rect_va == 0 {
+        None
+    } else {
+        Some(
+            with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| {
+                Ok((rect.left, rect.top, rect.right, rect.bottom))
+            })
+            .context("failed to read RECT for ClipCursor")?,
+        )
+    };
+    state.window_state().clip_cursor_rect = rect;
+    tracing::debug!(rect_va, clip = ?rect, "ClipCursor");
 
     ctx.finish(1)
 }
 /// Handles `USER32.dll!GetClipCursor`.
+///
+/// Answers the rect the guest last clipped to, or the full display rect when it
+/// never clipped (Windows reports the whole screen for an unclipped cursor).
 pub fn handle_get_clip_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
     let rect_va = read_arg(engine, ArgReg::Rcx, "GetClipCursor")?;
 
-    let display = ctx.state.display;
+    let display = state.display;
+    let clip = state.window_state().clip_cursor_rect;
     let success = rect_va != 0;
     if success {
-        // Full desktop-ish clip rect.
-        super::write_window_rect(engine, rect_va, 0, 0, display.width, display.height)?;
+        let (left, top, right, bottom) = clip.unwrap_or((0, 0, display.width, display.height));
+        super::write_window_rect(engine, rect_va, left, top, right, bottom)?;
     }
 
     let return_value = u64::from(success);
     ctx.finish(return_value)
 }
 /// Handles `USER32.dll!SetCursor`.
+///
+/// Returns the CALLING thread's previous cursor handle and records the new one
+/// for that thread only (`SetCursor` sets the cursor shape for the current
+/// thread). A `NULL` argument is the documented hide and the way SDL2 hides the
+/// pointer, so the mirror rev bump here is what carries "the guest wants no
+/// pointer" to the presenter.
 pub fn handle_set_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let cursor_handle = read_arg(engine, ArgReg::Rcx, "SetCursor")?;
 
-    let previous_cursor = state.window_state().cursor_handle;
-    state.window_state().cursor_handle = cursor_handle;
+    let previous_cursor = state.set_active_cursor(cursor_handle);
+    let hidden = state.cursor_hidden();
+    state.window_state().touch_window_mirror();
+
+    // The one place the guest's cursor intent becomes observable: a NULL
+    // handle is SDL2 hiding the pointer (its `SDL_ShowCursor(0)` path) and a
+    // real handle is it restoring the saved cursor.
+    tracing::debug!(cursor_handle, previous_cursor, hidden, "SetCursor");
 
     ctx.finish(previous_cursor)
 }
 /// Handles `USER32.dll!GetCursor`.
+///
+/// The calling thread's current cursor handle; `NULL` when it selected none
+/// (via `SetCursor(NULL)`) or never called `SetCursor` at all.
 pub fn handle_get_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let state = &mut *ctx.state;
-    let return_value = state.window_state().cursor_handle;
+    let return_value = state.active_cursor();
 
     ctx.finish(return_value)
+}
+/// Handles `USER32.dll!ShowCursor`.
+///
+/// The documented display counter: `ShowCursor(TRUE)` increments,
+/// `ShowCursor(FALSE)` decrements, the pointer is displayed while the count is
+/// `>= 0`, and the new count is returned. Per-thread, like the thread cursor it
+/// gates. This guest hides the pointer with `SetCursor(NULL)` instead, but the
+/// counter is cheap and keeps the model complete for guests that use it.
+pub fn handle_show_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let show = read_arg(engine, ArgReg::Rcx, "ShowCursor")?;
+
+    // BOOL: any non-zero value increments the counter.
+    let delta = if show == 0 { -1 } else { 1 };
+    let count = state.adjust_cursor_show_count(delta);
+    let hidden = state.cursor_hidden();
+    state.window_state().touch_window_mirror();
+    tracing::debug!(show, count, hidden, "ShowCursor");
+
+    // `INT` return: the count in EAX, the way the codebase returns signed
+    // 32-bit results (`0xFFFF_FFFF` for -1).
+    ctx.finish(u64::from(count as u32))
 }
 /// Handles `USER32.dll!SetKeyboardState`.
 pub fn handle_set_keyboard_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -208,6 +270,8 @@ pub fn handle_get_key_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
     let key_state = key_state_byte(state, virtual_key);
 
+    // window gains focus, so a call right after a WM_SETFOCUS is the guest's
+    // own acknowledgement that SDL handed it a focus-gain event.
     // WinAPI uses the high bit of SHORT to indicate a pressed key.
     let return_value = if (key_state & 0x80) != 0 {
         u64::from(0x8000_u16)
@@ -270,23 +334,158 @@ fn mouse_slot_byte(mouse_buttons: u16, bit: u16) -> u8 {
 }
 
 /// Handles `USER32.dll!MapVirtualKeyA`.
+///
+/// `MapVirtualKeyW` delegates here: neither argument nor result is a character,
+/// so the ANSI and Unicode variants are the same translation (winuser.h:5194
+/// documents them identically).
 pub fn handle_map_virtual_key_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let code = read_arg(engine, ArgReg::Rcx, "MapVirtualKeyA")?;
 
     let map_type = read_arg(engine, ArgReg::Rdx, "MapVirtualKeyA")?;
 
-    let code_low = code & u64::from(u32::MAX);
+    ctx.finish(map_virtual_key(code, map_type))
+}
 
-    let return_value = match map_type {
-        // MAPVK_VK_TO_VSC / MAPVK_VSC_TO_VK / MAPVK_VSC_TO_VK_EX
-        0 | 1 | 3 | 4 => code_low,
+/// The `MAPVK_*` translation both `MapVirtualKey` variants answer from, so they
+/// cannot disagree — and so every scan code they return comes from
+/// [`super::scancodes`], the tree's only scan-code table.
+///
+/// `MAPVK_*` type codes are winuser.h:5194-5235. A code the table does not name
+/// answers 0 for every type, which is what Windows returns for an unknown
+/// virtual key.
+fn map_virtual_key(code: u64, map_type: u64) -> u64 {
+    // Both arguments are UINT; the 64-bit registers arrive sign-agnostic.
+    let code = code & u64::from(u32::MAX);
 
-        // MAPVK_VK_TO_CHAR: approximate printable ASCII keys.
-        2 if (0x20..=0x7e).contains(&code_low) => code_low,
+    match map_type {
+        // MAPVK_VK_TO_VSC — the make code without the `E0` prefix. SDL2's
+        // Windows backend builds its whole keymap from this call once per
+        // virtual key, so a wrong answer here costs the guest every scan code
+        // it will ever see in a `WM_KEY*` `lParam`.
+        0 => vk_scan_code(code).map_or(0, |scan| u64::from(scan.make)),
+
+        // MAPVK_VSC_TO_VK — no prefix is carried in `uCode`, so no key is
+        // extended; the `E0` form is the `_EX` request below.
+        1 => scan_code_virtual_key(code, false),
+
+        // MAPVK_VK_TO_CHAR — the unshifted character.
+        2 => vk_to_char(code),
+
+        // MAPVK_VSC_TO_VK_EX — the caller may put the `E0` / `E1` prefix in the
+        // high byte, so the low byte is the make code and any prefix marks the
+        // key extended.
+        3 => scan_code_virtual_key(code, code & 0xFF00 != 0),
+
+        // MAPVK_VK_TO_VSC_EX — the make code with `0xE0` in the high byte when
+        // extended: the exact form a guest re-feeds into a `WM_KEY*` `lParam`.
+        4 => vk_scan_code(code).map_or(0, |scan| u64::from(scan.to_vsc_ex())),
 
         _ => 0,
-    };
+    }
+}
 
-    ctx.finish(return_value)
+/// `MAPVK_VK_TO_VSC` / `_EX`: `uCode` narrowed to the virtual-key space and
+/// looked up. Anything above a virtual key names no key.
+fn vk_scan_code(code: u64) -> Option<ScanCode> {
+    u16::try_from(code).ok().and_then(scan_code)
+}
+
+/// `MAPVK_VSC_TO_VK` / `_EX`: the virtual key a scan code names, or 0.
+///
+/// `Side::Left` answers for the three modifier pairs because a scan code alone
+/// does not distinguish sides *except* through the `E0` prefix, which
+/// [`virtual_key`] already keys on for right `Control` / `Alt`. Right `Shift`
+/// (`0x36`) is the one code the left-hand probe cannot name.
+fn scan_code_virtual_key(code: u64, extended: bool) -> u64 {
+    let make = u8::try_from(code & 0xFF).unwrap_or(0);
+    virtual_key(make, extended, Side::Left).map_or(0, u64::from)
+}
+
+/// `MAPVK_VK_TO_CHAR`: the character the key produces with no modifier held, or
+/// 0 when it produces none.
+///
+/// Windows answers upper case for letters and the ASCII digits as themselves,
+/// and for the printable ASCII keys here that is the virtual-key code itself —
+/// `VK_0`..`VK_9` are `'0'`..`'9'` and `VK_A`..`VK_Z` are `'A'`..`'Z'`, so the
+/// identity is the real conversion for exactly those keys (plus `VK_SPACE`).
+/// Outside them the identity would invent a character: `VK_LEFT` is `0x25`,
+/// which is `'%'`, and Windows answers 0. So only those three groups are
+/// accepted, and everything else — control keys, the editing and navigation
+/// block, OEM punctuation (no US-layout glyph table here) — is 0.
+fn vk_to_char(code: u64) -> u64 {
+    let is_character =
+        code == 0x20 || (0x30..=0x39).contains(&code) || (0x41..=0x5A).contains(&code);
+    if is_character { code } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_virtual_key;
+
+    /// `MAPVK_*` type codes, spelled as a guest spells them.
+    const VK_TO_VSC: u64 = 0;
+    const VSC_TO_VK: u64 = 1;
+    const VK_TO_CHAR: u64 = 2;
+    const VSC_TO_VK_EX: u64 = 3;
+    const VK_TO_VSC_EX: u64 = 4;
+
+    #[test]
+    fn map_virtual_key_translates_a_letter_both_ways() {
+        // VK_Y is the key the DOOM Retro prompt waits for; 0x15 is its set-1
+        // make code, and the round trip is what SDL2's keymap build needs.
+        assert_eq!(map_virtual_key(0x59, VK_TO_VSC), 0x15, "VK_Y -> 0x15");
+        assert_eq!(map_virtual_key(0x15, VSC_TO_VK), 0x59, "0x15 -> VK_Y");
+        assert_eq!(
+            map_virtual_key(0x15, VSC_TO_VK_EX),
+            0x59,
+            "a non-extended code has the same `_EX` answer"
+        );
+    }
+
+    #[test]
+    fn map_virtual_key_keeps_the_e0_prefix_for_extended_keys() {
+        // VK_LEFT is `E0 4B`: the plain form drops the prefix, the `_EX` form
+        // carries it in the high byte, and the reverse call sees it there.
+        assert_eq!(map_virtual_key(0x25, VK_TO_VSC), 0x4B, "plain make code");
+        assert_eq!(
+            map_virtual_key(0x25, VK_TO_VSC_EX),
+            0xE04B,
+            "VK_LEFT -> 0xE04B"
+        );
+        assert_eq!(
+            map_virtual_key(0xE04B, VSC_TO_VK_EX),
+            0x25,
+            "E0 4B -> VK_LEFT"
+        );
+        assert_eq!(
+            map_virtual_key(0xE04B, VSC_TO_VK),
+            0x64,
+            "without `_EX` the prefix is not read: 0x4B is numpad 4"
+        );
+    }
+
+    #[test]
+    fn map_virtual_key_answers_zero_for_unknown_codes() {
+        assert_eq!(map_virtual_key(0x00, VK_TO_VSC), 0, "no such virtual key");
+        assert_eq!(map_virtual_key(0xFF, VK_TO_VSC), 0);
+        assert_eq!(map_virtual_key(0x10_0000, VK_TO_VSC), 0, "above the table");
+        assert_eq!(map_virtual_key(0x00, VSC_TO_VK), 0);
+        assert_eq!(map_virtual_key(0xFF, VSC_TO_VK_EX), 0);
+        assert_eq!(map_virtual_key(0xFF, VK_TO_VSC_EX), 0);
+        assert_eq!(map_virtual_key(0x59, 5), 0, "an undocumented MAPVK_* type");
+    }
+
+    #[test]
+    fn map_virtual_key_reads_a_character_only_where_the_vk_is_one() {
+        assert_eq!(map_virtual_key(0x41, VK_TO_CHAR), 0x41, "VK_A -> 'A'");
+        assert_eq!(map_virtual_key(0x5A, VK_TO_CHAR), 0x5A, "VK_Z -> 'Z'");
+        assert_eq!(map_virtual_key(0x30, VK_TO_CHAR), 0x30, "VK_0 -> '0'");
+        assert_eq!(map_virtual_key(0x39, VK_TO_CHAR), 0x39, "VK_9 -> '9'");
+        assert_eq!(map_virtual_key(0x20, VK_TO_CHAR), 0x20, "VK_SPACE -> ' '");
+        // `0x25` is `'%'` only by coincidence: VK_LEFT has no character.
+        assert_eq!(map_virtual_key(0x25, VK_TO_CHAR), 0);
+        assert_eq!(map_virtual_key(0x0D, VK_TO_CHAR), 0, "VK_RETURN");
+        assert_eq!(map_virtual_key(0xBE, VK_TO_CHAR), 0, "VK_OEM_PERIOD");
+    }
 }

@@ -211,6 +211,38 @@ impl GuestHandle {
             .flatten()
     }
 
+    /// The top-level guest window a user can actually see, for a host that has
+    /// no focus window to address.
+    ///
+    /// [`Self::first_guest_window_handle`] is *not* that window: SDL creates a
+    /// hidden 640x480 input-catcher helper (`SDLHelperWindowInputCatcher`)
+    /// before its real window, so "the first window" is a window nothing
+    /// reads. The real one is the top-level the guest showed
+    /// (`ShowWindow(SW_SHOW)`), which is also the one the presenter draws and
+    /// the only one a human could click.
+    ///
+    /// Windows itself routes keyboard input to the *focus* window, so a caller
+    /// with a focus window must use [`Self::focus_window`] instead — this is
+    /// the fallback for a driver that has to pick something (the scripted
+    /// input driver posting into a guest with no focus, before the guest calls
+    /// `SetFocus`). The newest visible top-level wins, because a guest that
+    /// shows a second window has moved the user's attention to it.
+    ///
+    /// Reads the presenter-side window mirror — never the big `WinApiState`
+    /// lock.
+    #[must_use]
+    pub fn visible_top_level_window(&self) -> Option<u64> {
+        self.present_channel
+            .mirror_windows(|windows| {
+                windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.parent == wie_winapi::port::Hwnd::NULL && w.visible)
+                    .map(|w| w.handle.as_u64())
+            })
+            .flatten()
+    }
+
     /// Hit-test a point in the first top-level window's client area.
     ///
     /// Returns `(hwnd, rel_x, rel_y)` for the topmost visible child containing
@@ -411,6 +443,20 @@ impl GuestHandle {
                     .any(|w| w.handle == target && w.mouse_tracking)
             })
             .unwrap_or(false)
+    }
+
+    /// Whether the guest has asked for the host pointer to be hidden — its
+    /// `SetCursor(NULL)` (SDL2's hide path) or a negative `ShowCursor`
+    /// display count, composed across the guest's threads by the WinAPI side.
+    ///
+    /// Channel-only, like [`Self::windows_rev`]: reads the presenter-side
+    /// window mirror, never the big `WinApiState` lock, so the GUI may ask
+    /// once per frame. The presenter still owns the *policy* — it forces the
+    /// pointer back when the host window loses focus, because a hidden system
+    /// pointer over an unfocused window is a trap on macOS.
+    #[must_use]
+    pub fn cursor_hidden(&self) -> bool {
+        self.present_channel.cursor_hidden()
     }
 
     /// Update one virtual key's pressed state in the guest keyboard-state

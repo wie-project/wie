@@ -10,15 +10,21 @@
 //! Script format (blank lines and `#` comments are skipped):
 //!   sleep <ms>                  wait before the next step
 //!   key <vk> [shift|ctrl]       press+release a VK (hex `0x..` or decimal)
+//!   keydown <vk> / keyup <vk>   press / release one VK and leave it held, so
+//!                               a guest that POLLS the keyboard state
+//!                               (`GetKeyState`, `SDL_GetKeyboardState`) sees
+//!                               the key down across its next frame
 //!   type <text>                 type text (WM_CHAR per char, with key down/up)
 //!   menu <id>                   post WM_COMMAND with the item id (hex or decimal)
+//!   close                       post WM_CLOSE, like clicking the window's
+//!                               close button (`CloseRequested` in the winit path)
 
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use wie_runtime::GuestHandle;
+use wie_runtime::{GuestHandle, Side};
 
 use super::input;
 
@@ -29,10 +35,17 @@ pub(crate) enum ScriptStep {
     Sleep(u64),
     /// Press and release one virtual key, holding Shift/Ctrl around it.
     Key { vk: u16, shift: bool, ctrl: bool },
+    /// Press one virtual key and leave it held (paired with [`Self::KeyUp`]).
+    KeyDown(u16),
+    /// Release one virtual key pressed by [`Self::KeyDown`].
+    KeyUp(u16),
     /// Type text: one WM_CHAR per character.
     Type(String),
     /// Post WM_COMMAND with the menu item id in wParam's low word.
     Menu(u32),
+    /// Post WM_CLOSE to the guest's visible top-level window — the button the
+    /// `CloseRequested` arm of the winit path stands in for.
+    Close,
     /// Left-click at logical client (x, y): hit-test via `window_at`, then
     /// post WM_LBUTTONDOWN + WM_LBUTTONUP (the winit MouseInput path).
     Click { x: u32, y: u32 },
@@ -104,10 +117,24 @@ pub(crate) fn parse_script(text: &str) -> Result<Vec<ScriptStep>> {
                 }
                 steps.push(ScriptStep::Key { vk, shift, ctrl });
             }
+            "keydown" => {
+                let vk = parse_vk(rest).with_context(what)?;
+                steps.push(ScriptStep::KeyDown(vk));
+            }
+            "keyup" => {
+                let vk = parse_vk(rest).with_context(what)?;
+                steps.push(ScriptStep::KeyUp(vk));
+            }
             "type" => {
                 // `rest` is everything after the command and its separating
                 // whitespace; interior spaces are preserved as typed text.
                 steps.push(ScriptStep::Type(rest.to_owned()));
+            }
+            "close" => {
+                if !rest.is_empty() {
+                    bail!("{}: `close` takes no arguments", what());
+                }
+                steps.push(ScriptStep::Close);
             }
             "menu" => {
                 let id = parse_u64(rest).with_context(what)?;
@@ -186,10 +213,13 @@ pub(crate) fn execute_script<S: InputSink>(sink: &S, hwnd: u64, steps: &[ScriptS
         match step {
             ScriptStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
             ScriptStep::Key { vk, shift, ctrl } => post_key(sink, hwnd, *vk, *shift, *ctrl),
+            ScriptStep::KeyDown(vk) => post_key_edge(sink, hwnd, *vk, true),
+            ScriptStep::KeyUp(vk) => post_key_edge(sink, hwnd, *vk, false),
             ScriptStep::Type(text) => post_type(sink, hwnd, text),
             ScriptStep::Menu(id) => {
                 sink.post_message(hwnd, input::WM_COMMAND, u64::from(*id), 0);
             }
+            ScriptStep::Close => sink.post_message(hwnd, input::WM_CLOSE, 0, 0),
             ScriptStep::Click { .. } | ScriptStep::Snapshot(_) => {
                 // GuestHandle-specific steps: the recording fake cannot
                 // hit-test or read frames, so `spawn` drives them through
@@ -208,10 +238,31 @@ fn execute_real_steps(handle: &GuestHandle, hwnd: u64, steps: &[ScriptStep]) {
     for step in steps {
         match step {
             ScriptStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
-            ScriptStep::Key { vk, shift, ctrl } => post_key(handle, hwnd, *vk, *shift, *ctrl),
-            ScriptStep::Type(text) => post_type(handle, hwnd, text),
+            ScriptStep::Key { vk, shift, ctrl } => {
+                let keys = key_target(handle, hwnd);
+                post_key(handle, keys, *vk, *shift, *ctrl);
+            }
+            ScriptStep::Type(text) => {
+                let keys = key_target(handle, hwnd);
+                post_type(handle, keys, text);
+            }
+            ScriptStep::KeyDown(vk) => {
+                let keys = key_target(handle, hwnd);
+                post_key_edge(handle, keys, *vk, true);
+            }
+            ScriptStep::KeyUp(vk) => {
+                let keys = key_target(handle, hwnd);
+                post_key_edge(handle, keys, *vk, false);
+            }
             ScriptStep::Menu(id) => {
                 handle.post_message(hwnd, input::WM_COMMAND, u64::from(*id), 0);
+            }
+            ScriptStep::Close => {
+                // The close BUTTON belongs to a visible window, so this
+                // resolves its target the same way a key does.
+                let target = key_target(handle, hwnd);
+                tracing::info!(target: "wiegui", "close -> WM_CLOSE to hwnd {target}");
+                handle.post_message(target, input::WM_CLOSE, 0, 0);
             }
             ScriptStep::Click { x, y } => {
                 let (x, y) = (
@@ -223,6 +274,15 @@ fn execute_real_steps(handle: &GuestHandle, hwnd: u64, steps: &[ScriptStep]) {
                     continue;
                 };
                 let lparam = u64::from((ry << 16) | rx);
+                // The winit path sends WM_SETCURSOR before every button
+                // message; a scripted click has to produce the same sequence
+                // or the guest never gets to select (or hide) its cursor.
+                handle.post_message(
+                    target,
+                    input::WM_SETCURSOR,
+                    target,
+                    input::make_lparam(input::HTCLIENT, input::WM_LBUTTONDOWN as u16),
+                );
                 handle.post_message_at(
                     target,
                     input::WM_LBUTTONDOWN,
@@ -277,6 +337,26 @@ fn execute_real_steps(handle: &GuestHandle, hwnd: u64, steps: &[ScriptStep]) {
     }
 }
 
+/// The window a `key` / `type` step addresses: the guest's FOCUS window, which
+/// is where Windows delivers keyboard input.
+///
+/// Resolved per step, not once per script: a script that sleeps before its
+/// first key must pick up the focus the guest acquired in the meantime (SDL
+/// creates its 640x480 input-catcher window, then its real window, and only
+/// then does any window take focus).
+///
+/// With no focus window — a guest that never calls `SetFocus`, which SDL2's
+/// Windows backend never does for a top-level — the fallback is the visible
+/// top-level window, NOT [`GuestHandle::first_guest_window_handle`]: SDL's
+/// helper window is created first and a key posted there is read by nobody
+/// (SDL's window proc looks its own data up per HWND and the helper has none).
+fn key_target(handle: &GuestHandle, fallback: u64) -> u64 {
+    handle
+        .focus_window()
+        .or_else(|| handle.visible_top_level_window())
+        .unwrap_or(fallback)
+}
+
 /// Post a full key press/release for `vk`, with optional Shift/Ctrl held.
 ///
 /// Windows delivers modifier key-downs before the main key (Shift first) and
@@ -284,29 +364,80 @@ fn execute_real_steps(handle: &GuestHandle, hwnd: u64, steps: &[ScriptStep]) {
 /// updates bracket the matching messages so GetKeyState/GetAsyncKeyState see
 /// the held modifier while the main key is down. No WM_CHAR is posted — `key`
 /// is a raw key press, `type` produces characters.
+///
+/// The `lParam`s come from [`input::key_lparam`], so the script sees the same
+/// scan codes a human keypress produces — a guest that reads key codes rather
+/// than WM_CHAR text reacts to a scripted key exactly as it does to a real one.
 fn post_key<S: InputSink>(sink: &S, hwnd: u64, vk: u16, shift: bool, ctrl: bool) {
     const VK_SHIFT: u16 = 0x10;
     const VK_CONTROL: u16 = 0x11;
     if shift {
         sink.set_key_state(VK_SHIFT, true);
-        sink.post_message(hwnd, input::WM_KEYDOWN, u64::from(VK_SHIFT), 0);
+        sink.post_message(
+            hwnd,
+            input::WM_KEYDOWN,
+            u64::from(VK_SHIFT),
+            input::key_lparam(VK_SHIFT, Side::Left, true),
+        );
     }
     if ctrl {
         sink.set_key_state(VK_CONTROL, true);
-        sink.post_message(hwnd, input::WM_KEYDOWN, u64::from(VK_CONTROL), 0);
+        sink.post_message(
+            hwnd,
+            input::WM_KEYDOWN,
+            u64::from(VK_CONTROL),
+            input::key_lparam(VK_CONTROL, Side::Left, true),
+        );
     }
     sink.set_key_state(vk, true);
-    sink.post_message(hwnd, input::WM_KEYDOWN, u64::from(vk), 0);
+    sink.post_message(
+        hwnd,
+        input::WM_KEYDOWN,
+        u64::from(vk),
+        input::key_lparam(vk, Side::Left, true),
+    );
     sink.set_key_state(vk, false);
-    sink.post_message(hwnd, input::WM_KEYUP, u64::from(vk), 0);
+    sink.post_message(
+        hwnd,
+        input::WM_KEYUP,
+        u64::from(vk),
+        input::key_lparam(vk, Side::Left, false),
+    );
     if ctrl {
-        sink.post_message(hwnd, input::WM_KEYUP, u64::from(VK_CONTROL), 0);
+        sink.post_message(
+            hwnd,
+            input::WM_KEYUP,
+            u64::from(VK_CONTROL),
+            input::key_lparam(VK_CONTROL, Side::Left, false),
+        );
         sink.set_key_state(VK_CONTROL, false);
     }
     if shift {
-        sink.post_message(hwnd, input::WM_KEYUP, u64::from(VK_SHIFT), 0);
+        sink.post_message(
+            hwnd,
+            input::WM_KEYUP,
+            u64::from(VK_SHIFT),
+            input::key_lparam(VK_SHIFT, Side::Left, false),
+        );
         sink.set_key_state(VK_SHIFT, false);
     }
+}
+
+/// Post ONE edge of `vk` — the half of [`post_key`] that `keydown` / `keyup`
+/// expose separately, for a guest that reads the keyboard state across frames
+/// rather than reacting to the key message itself.
+fn post_key_edge<S: InputSink>(sink: &S, hwnd: u64, vk: u16, pressed: bool) {
+    sink.set_key_state(vk, pressed);
+    sink.post_message(
+        hwnd,
+        if pressed {
+            input::WM_KEYDOWN
+        } else {
+            input::WM_KEYUP
+        },
+        u64::from(vk),
+        input::key_lparam(vk, Side::Left, pressed),
+    );
 }
 
 /// Type `text`: one WM_CHAR per character, bracketed by WM_KEYDOWN/WM_KEYUP
@@ -318,12 +449,22 @@ fn post_type<S: InputSink>(sink: &S, hwnd: u64, text: &str) {
         let vk = vk_from_char(c);
         if vk != 0 {
             sink.set_key_state(vk, true);
-            sink.post_message(hwnd, input::WM_KEYDOWN, u64::from(vk), 0);
+            sink.post_message(
+                hwnd,
+                input::WM_KEYDOWN,
+                u64::from(vk),
+                input::key_lparam(vk, Side::Left, true),
+            );
         }
         sink.post_message(hwnd, input::WM_CHAR, u64::from(u32::from(c)), 0);
         if vk != 0 {
             sink.set_key_state(vk, false);
-            sink.post_message(hwnd, input::WM_KEYUP, u64::from(vk), 0);
+            sink.post_message(
+                hwnd,
+                input::WM_KEYUP,
+                u64::from(vk),
+                input::key_lparam(vk, Side::Left, false),
+            );
         }
     }
 }
@@ -415,6 +556,9 @@ mod tests {
     #[derive(Debug, Default)]
     struct RecordingSink {
         events: std::cell::RefCell<Vec<Recorded>>,
+        /// Every posted `lParam`, in post order — the key-message packing is
+        /// asserted separately from the message sequence.
+        lparams: std::cell::RefCell<Vec<u64>>,
     }
 
     #[derive(Debug, PartialEq, Clone)]
@@ -430,14 +574,19 @@ mod tests {
                 .push(Recorded::KeyState(vk, pressed));
         }
 
-        fn post_message(&self, _hwnd: u64, msg: u32, wparam: u64, _lparam: u64) {
+        fn post_message(&self, _hwnd: u64, msg: u32, wparam: u64, lparam: u64) {
             self.events.borrow_mut().push(Recorded::Post(msg, wparam));
+            self.lparams.borrow_mut().push(lparam);
         }
     }
 
     impl RecordingSink {
         fn events(&self) -> Vec<Recorded> {
             self.events.borrow().clone()
+        }
+
+        fn lparams(&self) -> Vec<u64> {
+            self.lparams.borrow().clone()
         }
     }
 
@@ -488,6 +637,40 @@ type q
     }
 
     #[test]
+    fn parse_keydown_and_keyup_split_one_press() {
+        let steps = parse_script("keydown 0x1B\nsleep 500\nkeyup 27\n").expect("parse");
+        assert_eq!(
+            steps,
+            vec![
+                ScriptStep::KeyDown(0x1B),
+                ScriptStep::Sleep(500),
+                ScriptStep::KeyUp(0x1B),
+            ]
+        );
+    }
+
+    #[test]
+    fn execute_keydown_holds_the_key_until_keyup() {
+        let sink = RecordingSink::default();
+        execute_script(
+            &sink,
+            0x1234,
+            &[ScriptStep::KeyDown(0x59), ScriptStep::KeyUp(0x59)],
+        );
+        // The down edge leaves the key state set; only the up edge clears it,
+        // which is the whole point (a guest polling the state must see it).
+        assert_eq!(
+            sink.events(),
+            vec![
+                Recorded::KeyState(0x59, true),
+                Recorded::Post(input::WM_KEYDOWN, 0x59),
+                Recorded::KeyState(0x59, false),
+                Recorded::Post(input::WM_KEYUP, 0x59),
+            ]
+        );
+    }
+
+    #[test]
     fn parse_click_and_snapshot_commands() {
         let steps = parse_script("click 438 218\nsnapshot /tmp/frame.bmp\n").expect("parse");
         assert_eq!(
@@ -519,6 +702,7 @@ type q
             "key 0x1000\n",
             "key 0x41 alt\n",
             "menu 0x100000000\n",
+            "close now\n",
         ] {
             assert!(
                 parse_script(bad).is_err(),
@@ -629,6 +813,48 @@ type q
                 Recorded::KeyState(0x0D, false),
                 Recorded::Post(input::WM_KEYUP, 0x0D),
             ]
+        );
+    }
+
+    /// A scripted `key` carries the same scan-code `lParam` a human keypress
+    /// does, so a guest that reads key codes (rather than WM_CHAR text) reacts
+    /// to the script at all: `Y` is set-1 code 0x15, left arrow `E0 4B`, and a
+    /// release adds bits 30 and 31.
+    #[test]
+    fn execute_key_posts_real_scan_codes() {
+        let sink = RecordingSink::default();
+        execute_script(
+            &sink,
+            0x1234,
+            &[
+                ScriptStep::Key {
+                    vk: 0x59,
+                    shift: false,
+                    ctrl: false,
+                },
+                ScriptStep::Key {
+                    vk: 0x25,
+                    shift: false,
+                    ctrl: false,
+                },
+            ],
+        );
+        assert_eq!(
+            sink.lparams(),
+            vec![0x0015_0001, 0xC015_0001, 0x014B_0001, 0xC14B_0001]
+        );
+    }
+
+    /// `type` names the typed letter's scan code around its WM_CHAR, which
+    /// itself stays 0 — the char carries the text, the key messages the code.
+    #[test]
+    fn execute_type_posts_scan_codes_for_the_typed_letter() {
+        let sink = RecordingSink::default();
+        execute_script(&sink, 0x1234, &[ScriptStep::Type("a".to_owned())]);
+        assert_eq!(
+            sink.lparams(),
+            vec![0x001E_0001, 0, 0xC01E_0001],
+            "keydown, WM_CHAR, keyup"
         );
     }
 }

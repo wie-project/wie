@@ -204,6 +204,19 @@ pub struct GuestThread {
     /// a dispatch and publish it back (to that same per-engine slot) after —
     /// each thread's value lives in its own TEB page, never a shared mirror.
     pub last_error: u32,
+    /// The cursor handle this thread last selected with `SetCursor`.
+    ///
+    /// `None` until the thread selects one — the window's class cursor still
+    /// applies, so the pointer shows; `Some(0)` after `SetCursor(NULL)`, the
+    /// documented hide (SDL2's way of hiding the pointer); `Some(hcursor)`
+    /// after selecting a real cursor, which is how SDL2 restores it.
+    /// `GetCursor` answers this slot, so the distinction between "never
+    /// selected" and "selected NULL" has to be representable.
+    pub cursor: Option<u64>,
+    /// `ShowCursor`'s display counter for this thread: the pointer is
+    /// displayed while it is `>= 0`. Starts at 0, the documented initial
+    /// value, so the first `ShowCursor(FALSE)` (-1) hides.
+    pub cursor_show_count: i32,
 }
 
 impl GuestThread {
@@ -214,6 +227,8 @@ impl GuestThread {
             tid: PRIMARY_THREAD_ID,
             tls_values: Vec::new(),
             last_error: 0,
+            cursor: None,
+            cursor_show_count: 0,
         }
     }
 
@@ -224,7 +239,21 @@ impl GuestThread {
             tid,
             tls_values: Vec::new(),
             last_error: 0,
+            cursor: None,
+            cursor_show_count: 0,
         }
+    }
+
+    /// Whether this thread's cursor state asks for the pointer to be hidden:
+    /// it selected no cursor with `SetCursor(NULL)`, or `ShowCursor` took its
+    /// display counter below zero.
+    ///
+    /// The one definition of the rule — the host projection
+    /// ([`crate::WinApiState::cursor_hidden`]) and the presentation layer both
+    /// read it, so the two cannot disagree about what "hidden" means.
+    #[must_use]
+    pub fn cursor_hidden(&self) -> bool {
+        self.cursor == Some(0) || self.cursor_show_count < 0
     }
 }
 

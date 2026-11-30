@@ -172,6 +172,7 @@ pub fn handle_set_foreground_window(ctx: &mut HandlerContext<'_>) -> Result<WinA
 
     let success = window_handle == FAKE_WINDOW_HANDLE;
 
+    // activated; a real HWND is refused, which is worth seeing in the log.
     if success {
         state.window_state().foreground_window_handle = crate::handles::Hwnd::from(window_handle);
         state.window_state().active_window_handle = crate::handles::Hwnd::from(window_handle);
@@ -359,6 +360,7 @@ pub fn handle_get_focus(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let state = &mut *ctx.state;
     let return_value = state.window_state().focus_window_handle.as_u64();
 
+    // whether it believes the window owns the keyboard.
     ctx.finish(return_value)
 }
 /// Handles `USER32.dll!UpdateWindow`.

@@ -270,6 +270,7 @@ pub mod message;
 pub mod misc;
 pub mod raw_input;
 pub mod rect;
+pub mod scancodes;
 pub mod stubs;
 pub mod window;
 pub mod wm;

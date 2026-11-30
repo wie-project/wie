@@ -109,6 +109,316 @@ fn test_get_cursor_pos_null_pointer_returns_true() {
     );
 }
 
+/// `SetCursor(NULL)` is the documented hide — SDL2's way of hiding the
+/// pointer — and the presenter-side mirror must carry that answer. It returns
+/// the PREVIOUS handle (NULL before the first call) and `GetCursor` reads the
+/// new one back.
+#[test]
+fn test_set_cursor_null_hides_and_returns_previous() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_set_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+    assert!(state.cursor_hidden(), "SetCursor(NULL) asks for no pointer");
+    assert!(
+        state.present().channel.cursor_hidden(),
+        "the presenter mirror carries the hide"
+    );
+
+    write_regs(&mut engine, 0x6600_0004, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_set_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+    assert!(
+        !state.cursor_hidden(),
+        "a real cursor shows the pointer again"
+    );
+    assert!(
+        !state.present().channel.cursor_hidden(),
+        "the mirror follows the restore"
+    );
+
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_get_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0x6600_0004
+    );
+    // Hiding again reports the restored handle as the previous one, and the
+    // thread's current cursor reads back as NULL.
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_set_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0x6600_0004
+    );
+    assert_return_value!(
+        user32::handle_get_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+}
+
+/// The four cursor APIs an SDL2 guest imports must resolve from the import
+/// name to a handler (names.rs → dense id → arm) — a handler body that no
+/// import can reach would leave `SetCursor(NULL)` landing nowhere, which is
+/// exactly how this guest's hide went missing.
+#[test]
+fn test_cursor_apis_resolve_through_the_dispatch_table() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let dispatch = |engine: &mut IcedCpu, state: &mut WinApiState, name: &str| -> u64 {
+        let id = crate::resolve_winapi_id("user32.dll", name)
+            .unwrap_or_else(|| panic!("user32!{name} must resolve to a WinApiId"));
+        crate::dispatch_winapi_id(&mut HandlerContext::new(engine, default_env(), state), id)
+            .expect("dispatch")
+            .return_value
+    };
+
+    // SDL2 hides with SetCursor(NULL) and restores with SetCursor(cursor).
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_eq!(dispatch(&mut engine, &mut state, "SetCursor"), 0);
+    assert!(state.cursor_hidden());
+    write_regs(&mut engine, 0x6600_0006, 0, 0, 0, STACK_TOP);
+    assert_eq!(dispatch(&mut engine, &mut state, "SetCursor"), 0);
+    assert!(!state.cursor_hidden());
+
+    assert_eq!(dispatch(&mut engine, &mut state, "GetCursor"), 0x6600_0006);
+
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ShowCursor"),
+        0xFFFF_FFFF,
+        "ShowCursor(FALSE) returns the new count"
+    );
+
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_eq!(dispatch(&mut engine, &mut state, "ClipCursor"), 1);
+    assert_eq!(
+        state.window_state().clip_cursor_rect,
+        None,
+        "ClipCursor(NULL) clears the clip"
+    );
+}
+
+/// A guest that never calls `SetCursor` must NOT read as "hidden": `None`
+/// (never selected) is not `Some(NULL)` (asked for no cursor), and the
+/// pointer shows until the guest says otherwise.
+#[test]
+fn test_cursor_is_visible_before_any_set_cursor() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    assert!(!state.cursor_hidden(), "nothing selected yet");
+    assert!(
+        !state.present().channel.cursor_hidden(),
+        "the mirror defaults to visible"
+    );
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_get_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+}
+
+/// `ShowCursor` returns the new display count (INT in EAX) and the pointer is
+/// displayed while the count is `>= 0`; the count is per-thread, like the
+/// cursor it gates.
+#[test]
+fn test_show_cursor_counts_and_hides_below_zero() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_show_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0xFFFF_FFFF
+    );
+    assert!(state.cursor_hidden(), "-1 hides the pointer");
+    assert!(state.present().channel.cursor_hidden());
+
+    write_regs(&mut engine, 1, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_show_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+    assert!(!state.cursor_hidden(), "count 0 shows the pointer");
+}
+
+/// The cursor is per-thread (`SetCursor` sets it "for the current thread"), so
+/// a worker's hide must not become the primary's cursor — while the composed
+/// host answer still reports the hide, because the pointer is one system
+/// object.
+#[test]
+fn test_set_cursor_is_per_thread_but_the_host_projection_is_not() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let primary_tid = state.kernel.threads.current_tid();
+    let worker = state.kernel.threads.alloc_worker();
+
+    state.kernel.threads.activate(worker);
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_set_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+    state.kernel.threads.save_active();
+
+    // The worker's own slot holds the hide...
+    state.kernel.threads.activate(worker);
+    assert_eq!(state.kernel.threads.active.cursor, Some(0));
+    assert!(state.cursor_hidden(), "some thread wants no pointer");
+
+    // ...and the primary's slot is untouched.
+    state.kernel.threads.activate(primary_tid);
+    assert_eq!(
+        state.kernel.threads.active.cursor, None,
+        "the primary never selected a cursor"
+    );
+    assert_return_value!(
+        user32::handle_get_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+}
+
+/// `ClipCursor` records the rect and `ClipCursor(NULL)` releases it, so
+/// `GetClipCursor` answers the guest's own clip instead of always claiming the
+/// whole screen.
+#[test]
+fn test_clip_cursor_round_trips_through_get_clip_cursor() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let display = state.display;
+    let read_rect = |engine: &mut IcedCpu, addr: u64| -> (i32, i32, i32, i32) {
+        let read_i32 = |engine: &mut IcedCpu, addr: u64| -> i32 {
+            let mut b = [0_u8; 4];
+            engine.mem_read(addr, &mut b).expect("read RECT i32");
+            i32::from_le_bytes(b)
+        };
+        (
+            read_i32(engine, addr),
+            read_i32(engine, addr + 4),
+            read_i32(engine, addr + 8),
+            read_i32(engine, addr + 12),
+        )
+    };
+
+    // No clip yet: the whole display, as before.
+    let rect_va = 0x4000_u64;
+    write_regs(&mut engine, rect_va, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_get_clip_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+    assert_eq!(
+        read_rect(&mut engine, rect_va),
+        (0, 0, display.width, display.height),
+        "an unclipped cursor reports the full screen"
+    );
+
+    // Set a rect (LEFT/TOP/RIGHT/BOTTOM at +0/+4/+8/+12), then read it back.
+    let clip_va = 0x4010_u64;
+    for (offset, value) in [10_i32, 20, 300, 400].into_iter().enumerate() {
+        #[allow(clippy::as_conversions)]
+        let at = clip_va + (offset as u64 * 4);
+        engine
+            .mem_write(at, &value.to_le_bytes())
+            .expect("write RECT");
+    }
+    write_regs(&mut engine, clip_va, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_clip_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+    write_regs(&mut engine, rect_va, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_get_clip_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+    assert_eq!(
+        read_rect(&mut engine, rect_va),
+        (10, 20, 300, 400),
+        "GetClipCursor reports the recorded clip"
+    );
+
+    // NULL releases it.
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_return_value!(
+        user32::handle_clip_cursor(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+    write_regs(&mut engine, rect_va, 0, 0, 0, STACK_TOP);
+    user32::handle_get_clip_cursor(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("GetClipCursor");
+    assert_eq!(
+        read_rect(&mut engine, rect_va),
+        (0, 0, display.width, display.height),
+        "ClipCursor(NULL) restores the full screen"
+    );
+}
+
 /// EnumDisplaySettingsA mirrors EnumDisplaySettingsW: mode 0 (and
 /// ENUM_CURRENT_SETTINGS) fills a single 1920×1080@60, 32-bpp DEVMODEA and
 /// returns TRUE; any other mode is exhausted (FALSE).
@@ -488,11 +798,7 @@ fn test_get_keyboard_state_projects_mouse_rows_and_keeps_key_rows() {
 
     // The array is a copy: the projection never writes the stored array, so the
     // single-slot readers and this buffer cannot drift apart over time.
-    assert_eq!(
-        state.window_state().keyboard_state.get(0x01),
-        0,
-        "the mirror mask is derived per read, not stored in the array"
-    );
+    assert_eq!(state.window_state().keyboard_state.get(0x01), 0);
 }
 
 #[test]
@@ -1081,8 +1387,7 @@ fn post_thread_message_w_routes_to_the_target_thread_queue() {
     // The posting (primary) thread cannot see it.
     assert_eq!(
         peek_remove(&mut engine, &mut state, msg_va, 0).expect("primary PeekMessage"),
-        0,
-        "a foreign thread's message is invisible to the poster"
+        0
     );
     assert!(
         queued_for(&state, PRIMARY_THREAD_ID).is_empty(),
@@ -1093,8 +1398,7 @@ fn post_thread_message_w_routes_to_the_target_thread_queue() {
     state.kernel.threads.activate(worker);
     assert_eq!(
         peek_remove(&mut engine, &mut state, msg_va, 0).expect("worker PeekMessage"),
-        1,
-        "the target thread dequeues its own message"
+        1
     );
     let mut b = [0_u8; 4];
     engine
@@ -1131,15 +1435,13 @@ fn post_message_routes_to_the_window_owning_thread_queue() {
 
     assert_eq!(
         peek_remove(&mut engine, &mut state, msg_va, 0).expect("primary PeekMessage"),
-        0,
-        "the poster never sees a message routed to another thread's queue"
+        0
     );
 
     state.kernel.threads.activate(worker);
     assert_eq!(
         peek_remove(&mut engine, &mut state, msg_va, 0).expect("worker PeekMessage"),
-        1,
-        "the owning thread dequeues it"
+        1
     );
     let mut b = [0_u8; 4];
     engine
@@ -1173,8 +1475,7 @@ fn post_message_to_an_unowned_window_uses_the_posting_thread_queue() {
     );
     assert_eq!(
         peek_remove(&mut engine, &mut state, msg_va, 0).expect("PeekMessage"),
-        1,
-        "an unowned window's message stays on the posting thread's queue"
+        1
     );
 }
 

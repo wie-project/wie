@@ -455,6 +455,9 @@ pub(crate) const RID_DEVICE_INFO_SIZE: u32 = 32;
 pub(crate) const RI_KEY_MAKE: u16 = 0;
 /// Win64 `RAWKEYBOARD` scan-code flag: key-up transition (winuser.h:6374).
 pub(crate) const RI_KEY_BREAK: u16 = 1;
+/// Win64 `RAWKEYBOARD` scan-code flag: the make code is an extended one, sent
+/// with an `E0` prefix (winuser.h:6375).
+pub(crate) const RI_KEY_E0: u16 = 2;
 /// Win64 `RAWMOUSE.usFlags`: relative movement (winuser.h:6352).
 pub(crate) const MOUSE_MOVE_RELATIVE: u16 = 0;
 /// Win64 `RAWMOUSE.usFlags`: absolute movement (winuser.h:6353).
@@ -786,6 +789,7 @@ const _: () = {
     // itself; pinned here so the values cannot drift from winuser.h.
     assert!(RI_KEY_MAKE == 0, "RI_KEY_MAKE = 0");
     assert!(RI_KEY_BREAK == 1, "RI_KEY_BREAK = 1");
+    assert!(RI_KEY_E0 == 2, "RI_KEY_E0 = 2");
     assert!(MOUSE_MOVE_RELATIVE == 0, "MOUSE_MOVE_RELATIVE = 0");
     assert!(MOUSE_MOVE_ABSOLUTE == 1, "MOUSE_MOVE_ABSOLUTE = 1");
     assert!(RI_MOUSE_LEFT_BUTTON_DOWN == 0x0001, "left down");

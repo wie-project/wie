@@ -75,16 +75,16 @@ macro_rules! winapi_ids {
 }
 
 /// Compile-time coverage: the declaration must keep emitting exactly the
-/// configured surface — 510 variants, 512 discriminants (two holes), 511 name
-/// rows (510 variants + the `getdlgitem`/`getdlgitema` alias pair). Dispatch
+/// configured surface — 511 variants, 513 discriminants (two holes), 512 name
+/// rows (511 variants + the `getdlgitem`/`getdlgitema` alias pair). Dispatch
 /// coverage is exhaustive by construction: the match is generated with one arm
 /// per declaration row, so the compiler rejects any variant without a handler.
 const _: () = {
-    assert!(WinApiId::COUNT == 510, "variant count drifted");
-    assert!(super::WINAPI_ID_COUNT == 512, "discriminant span drifted");
+    assert!(WinApiId::COUNT == 511, "variant count drifted");
+    assert!(super::WINAPI_ID_COUNT == 513, "discriminant span drifted");
     assert!(
-        WINAPI_NAME_ROWS.len() == 511,
-        "name-row count drifted (510 variants + 1 alias)"
+        WINAPI_NAME_ROWS.len() == 512,
+        "name-row count drifted (511 variants + 1 alias)"
     );
 };
 
@@ -602,4 +602,5 @@ winapi_ids! {
     509 Gdi32Getobjectw "gdi32.dll" "getobjectw" => gdi32::handle_get_object_w(ctx);
     510 Gdi32Createdca "gdi32.dll" "createdca" => gdi32::handle_create_dc_a(ctx);
     511 Kernel32Getsystemtime "kernel32.dll" "getsystemtime" => kernel32::handle_get_system_time(ctx);
+    512 User32Showcursor "user32.dll" "showcursor" => user32::handle_show_cursor(ctx);
 }

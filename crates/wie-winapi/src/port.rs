@@ -221,6 +221,7 @@ pub use crate::user32::raw_input::{
     RawInputPost, RawMouseButton, RawMouseReport, is_legacy_keyboard_input_excluded,
     is_legacy_mouse_input_excluded, post_raw_keyboard_event, post_raw_mouse_event,
 };
+pub use crate::user32::scancodes::{ScanCode, Side, scan_code, scan_code_for_side, virtual_key};
 pub use crate::user32::wm::WinMsg;
 pub use crate::user32::{Dimension, MenuEntry, MenuRecord};
 
