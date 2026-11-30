@@ -332,9 +332,23 @@ impl Emitter {
         // the skipped pop leaves it there, and a later `call` pushes under it
         // again.
         self.literal(self.shadow_top, IMM);
-        // Flagless test: the borrow of `sp - top` is its bit 63.
-        self.op(asm::add_sub(true, true, false, GUARD, RSP, IMM, 0));
+        // The *shadow stack's* `sp`, not the guest's: the pairs a `call` pushed
+        // live there, and a guest `rsp` below the top (every guest's is, since
+        // the shadow stack sits in the upper half) would say "pop" with nothing
+        // under it and leak one pair per call until the stack filled and every
+        // push faulted into the guard page.
+        //
+        // Two words instead of a `sub rd, rsp, rm`, because the shifted-
+        // register form has no way to name `sp`: `add rd, sp, #0` reads it.
+        self.op(asm::add_sub_imm(true, false, false, GUARD, 31, 0));
+        self.op(asm::add_sub(true, true, false, GUARD, GUARD, IMM, 0));
         let no_pair = self.code.len();
+        // `sp` and the top share their upper 32 bits — both are in this slot's
+        // region, and the skipped pop keeps `sp` from rising past the top — so
+        // the sign of the low half is the whole answer. Bit 63 is what a vCPU
+        // with a sound `tbz` tests; this one tests bit 31 for any bit number
+        // past 31 (see the `tbz_bit_63_is_not_tested` scenario), which is the
+        // same answer here.
         self.op(asm::tbz(GUARD, 63));
         self.op(asm::pop_pair(LR, VALUE));
         // A pair that does not match the guest's own stack is looked up. `x17`
@@ -984,5 +998,27 @@ mod tests {
         code.push(0xc3);
         let unit = translate(&code, 0, 0, 0, 0, 0, &|_| None).expect("translates");
         assert_eq!(unit.entries.len(), UNIT_LIMIT);
+    }
+
+    /// The spent-stack test before a `ret`'s pop reads the *shadow stack's*
+    /// `sp`, not the guest's: `add x23, sp, #0` — `rn` 31 in the immediate
+    /// form is `sp`, where the pair a `call` pushed lives. A test against the
+    /// guest `rsp` never fires (the shadow stack sits in the upper half, every
+    /// guest address below it), every pair leaks, and the stack fills until
+    /// its pushes fault into the guard page.
+    #[test]
+    fn a_ret_tests_the_shadow_sp_before_its_pop() {
+        // `add x23, sp, #0`, then `sub x23, x23, x19` (the loaded top).
+        let from_sp = asm::add_sub_imm(true, false, false, GUARD, 31, 0);
+        let minus_top = asm::add_sub(true, false, false, GUARD, GUARD, IMM, 0);
+        let unit = unit(&[0xc3]);
+        assert!(
+            unit.contains(&from_sp),
+            "no `add {GUARD}, sp, #0` in {unit:08x?}"
+        );
+        assert!(
+            unit.contains(&minus_top),
+            "no `sub {GUARD}, {GUARD}, top` in {unit:08x?}"
+        );
     }
 }

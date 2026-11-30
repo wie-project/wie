@@ -139,6 +139,42 @@ impl Scenarios<'_> {
         Ok(())
     }
 
+    /// A call/ret loop whose pairs the matched-`ret` path consumes: the shadow
+    /// stack stays shallow and no push may fault into the guard page.
+    ///
+    /// A `ret` that skips its pop leaks the pair every `call` pushed; 40 000
+    /// leaked pairs fill the stack twice over, so each fill costs one guard
+    /// fault and a reset — the count here is what catches that. The matched
+    /// path is also the fast one: the pair's host half is the return point, so
+    /// a `call`/`ret` round trip never reaches the host.
+    fn a_call_ret_loop_faults_nowhere(&mut self) -> Result<(), String> {
+        const ITERATIONS: u64 = 40_000;
+        // `inc rax; ret`.
+        let helper = self.place(&[0x48, 0xff, 0xc0, 0xc3]);
+        // `loop: call helper; dec rcx; jnz loop; ret`. The `jnz` is -10 back:
+        // the `call` is 5 bytes, the `dec` 3, the `jnz` 2.
+        let loop_at = self.place(&[0xe8, 0, 0, 0, 0, 0x48, 0xff, 0xc9, 0x75, 0xf6, 0xc3]);
+        let rel = (helper as i64 - (loop_at as i64 + 5)) as i32;
+        self.engine
+            .vm
+            .bytes(loop_at + 1, 4)
+            .copy_from_slice(&rel.to_le_bytes());
+        let mut regs = Registers::default();
+        regs.gpr[RCX] = ITERATIONS;
+        let out = self.call(loop_at, regs)?;
+        self.expect(
+            "a call/ret loop sums its iterations",
+            out.gpr[RAX],
+            ITERATIONS,
+        );
+        self.expect(
+            "a call/ret loop faults nowhere",
+            self.engine.shadow_faults,
+            0,
+        );
+        Ok(())
+    }
+
     fn control_flow(&mut self) -> Result<(), String> {
         let regs = |gpr: &[(usize, u64)]| {
             let mut regs = Registers::default();
@@ -507,6 +543,7 @@ pub(super) fn run(engine: &mut Engine, free: u64) -> Result<u32, String> {
     scenarios.mismatched_return_pair()?;
     scenarios.forged_return_pair()?;
     scenarios.a_ret_past_the_sentinel_does_not_fault()?;
+    scenarios.a_call_ret_loop_faults_nowhere()?;
     scenarios.control_flow()?;
     scenarios.rotate_memory_dead_flags()?;
     scenarios.upper_half_access()?;
