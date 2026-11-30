@@ -22,7 +22,7 @@ mod geom_ops;
 mod mgr;
 mod text;
 
-pub(crate) use class::{find_window, find_window_mut};
+pub(crate) use class::{find_window, find_window_mut, handle_set_window_long_ptr_impl};
 pub use class::{
     handle_get_capture, handle_get_class_long_ptr_a, handle_get_class_long_ptr_w,
     handle_get_window_long_ptr_a, handle_get_window_long_ptr_w, handle_release_capture,

@@ -828,6 +828,7 @@ impl WinApiState {
                 title: w.title.clone(),
                 menu_handle: w.menu_handle,
                 mouse_tracking: w.mouse_tracking,
+                style: w.style,
             })
             .collect();
         let (focus, capture, menu_dirty) = (

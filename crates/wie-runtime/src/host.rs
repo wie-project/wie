@@ -51,7 +51,7 @@
 // pass-through: the CLI named it as `wie_winapi::…`, it now names it as
 // `wie_runtime::host::…`.
 pub use wie_winapi::port::{
-    Dimension, DisplayMetrics, FileDialogPolicy, FontDialogPolicy, Hwnd, IRect,
+    Dimension, DisplayMetrics, FileDialogPolicy, FontDialogPolicy, FrameStyle, Hwnd, IRect,
     MessageQueueIdlePolicy, PageSetupDialogPolicy, PrintDialogPolicy, RawInputPost, RawMouseButton,
     RawMouseReport, SurfaceFrame, VolumeConfig, WinMsg, bottle_root_from_env, drive_d_from_env,
     guest_path_to_host, host_path_to_guest, is_legacy_keyboard_input_excluded,

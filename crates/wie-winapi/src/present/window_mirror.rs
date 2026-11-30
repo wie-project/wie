@@ -52,6 +52,11 @@ pub struct MirrorWindow {
     pub menu_handle: u64,
     /// Whether `TrackMouseEvent` armed hover/leave tracking.
     pub mouse_tracking: bool,
+    /// Win32 window style (`GWL_STYLE`), so the host can mirror the guest's
+    /// frame: `WM_SETCURSOR`-free, the presenter's only way to know whether the
+    /// guest wants a title bar (`WS_CAPTION`) — see
+    /// [`crate::user32::FrameStyle::from_guest_style`].
+    pub style: u32,
 }
 
 /// The mirrored window state + the pending host→guest keyboard writes.

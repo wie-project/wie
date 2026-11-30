@@ -25,7 +25,7 @@ pub fn handle_set_window_long_ptr_a(ctx: &mut HandlerContext<'_>) -> Result<WinA
 /// `CallWindowProcW(hwnd, <marker>, …)` recognizes to run the host default
 /// control dispatch when the guest subclass forwards a message it does not
 /// handle (notepad's `EDIT_WndProc` pattern).
-fn handle_set_window_long_ptr_impl(
+pub(crate) fn handle_set_window_long_ptr_impl(
     ctx: &mut HandlerContext<'_>,
     api_name: &str,
 ) -> Result<WinApiHandlerResult> {

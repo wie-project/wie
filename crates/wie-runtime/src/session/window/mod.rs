@@ -445,6 +445,28 @@ impl GuestHandle {
             .unwrap_or(false)
     }
 
+    /// The guest window `hwnd`'s Win32 style (`GWL_STYLE`), or `None` when the
+    /// mirror no longer holds that window.
+    ///
+    /// The host mirrors the guest's frame from these bits: `WS_CAPTION` decides
+    /// whether the presenter draws native window chrome, `WS_THICKFRAME`
+    /// whether the window is user-resizable ([`FrameStyle`]). A borderless
+    /// fullscreen guest (SDL's `WS_POPUP` window) must not get a macOS titlebar
+    /// over its surface — on Windows it gets no caption at all.
+    ///
+    /// Channel-only, like [`Self::windows_rev`]: the presenter asks per frame
+    /// and must never wait on the big `WinApiState` lock a guest paint handler
+    /// is holding.
+    ///
+    /// [`FrameStyle`]: wie_winapi::port::FrameStyle
+    #[must_use]
+    pub fn window_style(&self, hwnd: u64) -> Option<u32> {
+        let target = wie_winapi::port::Hwnd::from(hwnd);
+        self.present_channel.mirror_windows(|windows| {
+            windows.iter().find(|w| w.handle == target).map(|w| w.style)
+        })?
+    }
+
     /// Whether the guest has asked for the host pointer to be hidden — its
     /// `SetCursor(NULL)` (SDL2's hide path) or a negative `ShowCursor`
     /// display count, composed across the guest's threads by the WinAPI side.
