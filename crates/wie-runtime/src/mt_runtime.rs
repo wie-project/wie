@@ -385,22 +385,48 @@ pub(crate) fn lock_wait<'a>(m: &'a Mutex<WinApiState>, stats: &LockWaitStats) ->
 /// `into_inner()`, and `try_lock` reports a poisoned-but-acquired lock through
 /// `TryLockError::Poisoned`, whose `into_inner()` is the same recovery.
 pub(crate) fn lock_timed<'a, T>(m: &'a Mutex<T>, stats: &LockWaitStats) -> MutexGuard<'a, T> {
-    if !stats.enabled() {
-        return lock(m);
-    }
     match m.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            // The one clock read: a single deadline for the whole wait, taken
-            // once before the blocking acquire rather than per spin iteration.
-            let t0 = Instant::now();
+            // Contended: spin before parking. A handler holds this lock for
+            // microseconds (`mt_stress` worst case 32 µs), while a park/wake
+            // pair costs several syscalls — so a bounded spin absorbs the hold
+            // inside the caller's own quantum. Past the spin the thread parks
+            // like any mutex waiter, so a *long* hold (a handler blocked on
+            // host I/O) costs no CPU either. The clock is read once, here, so
+            // an uncontended acquisition still pays nothing.
+            let t0 = stats.enabled().then(Instant::now);
+            for _ in 0..LOCK_SPIN {
+                std::hint::spin_loop();
+                match m.try_lock() {
+                    Ok(guard) => {
+                        if let Some(t0) = t0 {
+                            stats.record_guest(
+                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
+                        return guard;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        return poisoned.into_inner();
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {}
+                }
+            }
             let guard = lock(m);
-            stats.record_guest(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            if let Some(t0) = t0 {
+                stats.record_guest(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
             guard
         }
     }
 }
+
+/// Spin attempts before a contended acquisition parks: enough to cover a
+/// microsecond-scale critical section, short enough that a parked thread stops
+/// competing for its core quickly.
+const LOCK_SPIN: u32 = 128;
 
 /// The big `WinApiState` guard, carrying its lock-order record; see
 /// [`wie_winapi::lock_order`].
