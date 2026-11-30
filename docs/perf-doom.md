@@ -13,42 +13,56 @@ WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 RUST_LOG=wiegui=info \
 # fps = frames_published / (wall_ms / 1000)
 ```
 
-## 2026-11-30 (cycle 5) — DOOM Retro caps itself at ~35 fps; 60 is not a host problem
+## 2026-11-30 (cycle 5) — the guest sets the frame period; ~30.5 fps is its answer
 
-Chasing 60 fps, three experiments that each remove a host-side explanation, all
-with the natural window (1726×1146) unless noted:
+Chasing 60 fps, then "max out this guest". Everything below is one 12 s window
+at the natural 1726×1146 window unless noted, and every run in this session
+sits in **29.4–31.7 fps** whatever is changed:
 
-| configuration | frames / wall | fps |
-| --- | --- | ---: |
-| baseline | 493 / 16.16 s | 30.5 |
-| `vid_capfps 0` (uncapped, in `doomretro.cfg`) | 492 / 16.45 s | 29.9 |
-| windowed 656×439, `vid_screenresolution 640x400` | 493 / 16.41 s | **30.0** |
+| lever | setting | frames / wall | fps |
+| --- | --- | ---: | ---: |
+| baseline | — | 493 / 16.16 s | 30.5 |
+| frame cap | `vid_capfps 0` (uncapped) | 492 / 16.45 s | 29.9 |
+| vsync | `vid_vsync on` | 497 / 16.19 s | 30.7 |
+| park precision | `mach_wait_until` deadline | 430–496 / 15.2–16.2 s | 28.3–30.7 |
+| park precision | sleep + 1 ms yield tail | 453–493 | 28.6–30.5 |
+| preemption slice | 2 / 4 / 10 / 30 ms | 228–240 per 12 s | ~30 |
 
-* **The cap cvar is not the limiter.** Setting it to 0 changes nothing. Neither
-  does `200`; the pacing is below it.
-* **Pixel work is not the limiter.** The windowed run does 7× less work — blit
-  copies 419 → 103 ms per run, total guest execution 8.74 → 7.73 s — and lands
-  on the same frame count. Anything that *is* compute-bound cannot do that.
+**What is established:** the guest *paces itself*. Instrumenting `Sleep`
+(temporary, removed) show it asks for **`Sleep(10..12)` once per frame** — 85×
+`ms=10`, 35× `ms=11`, 8× `ms=12` over 128 frames. A compute-bound loop does not
+sleep at all; a loop with slack does.
 
-Direct instrumentation (temporary, `WIE_DEBUG_LEG`, removed before commit) says
-where the guest's 7.7 s of execution goes: **592 slice-bounded runs summing
-5.53 s**, i.e. ~9.3 ms of uninterrupted guest work per preemption slice, plus
-~0.5 s inside demand faults — and those are *expensive*: 65 faults at
-`0xffff800005222f3c` took 327 ms total (**5.0 ms each**) and 10 at
-`0xffff800005248b88` took 58 ms. A 5 ms page fault is not plausible; that is a
-separate bug worth its own investigation, ~4 % of wall.
+**What does not move it:** the frame-cap cvar, vsync, either park-precision
+variant, the preemption slice, and window size. The only lever that ever moved
+the number was removing work while work was the limiter (`WIE_GUEST_HEAP=0` →
+22.5 fps); with the guest heap in place it tracks 30.5 regardless.
 
-### The ceiling
+### Two claims from the previous section, retracted
 
-DOOM Retro renders on its 35 Hz tic (`TICRATE`), so its own frame budget is
-28.6 ms. Its per-frame arithmetic — ~16 ms of work then `Sleep(10..12)` — is
-built to land exactly there, and it does: 28.6 ms of *its* time. Our wall adds
-~4 ms of host work it cannot see (handlers 1.3 ms, presenter 1.5 ms, the ~1 ms
-`thread::sleep` overshoot), which is why 30.5 rather than 35.
+* *"The windowed run does 7× less work."* It does not. DOOM Retro renders at its
+  own internal resolution and scales in the `BitBlt`; the windowed run only
+  shrank the blit (419 → 103 ms) and total execution by 12 % (8.74 → 7.73 s),
+  not 7×. The experiment did not vary the guest's render work.
+* *"65 faults took 5.0 ms each, a separate bug."* They did not. The instrumented
+  figure was the *leg* duration — a run that executes for milliseconds and then
+  ends in a fault — not the fault-handling cost. Nothing anomalous there.
 
-So the ceiling for this guest is **~35 fps**, and reaching 60 needs the guest to
-stop pacing itself to 35 Hz — which is guest-visible behaviour, not emulator
-speed. It is not available from the host side.
+### What that leaves
+
+The host's share of a frame is now ~4 ms (handlers 1.3, presenter 1.5, park
+overshoot ~1) against the guest's own ~28 ms, and **every host lever worth
+≤1 ms sits inside the ±1 fps run-to-run noise**, so none of them can be shown
+to help. `~30.5` is what this guest gives on this host. Reaching higher needs
+DOOM Retro to stop pacing itself, which is guest behaviour, not emulator speed.
+
+### One real finding for the tooling
+
+`[vm] legs` reports 114,080 legs as `lookup=57 977 hook_stop=56 103` with no
+`slice` bucket, while `[vm] slices=612` of those legs ended on the timer. The
+`LegEnd` enum has no slice variant, so the preemption share of a run — the
+largest single reason a leg ends — is invisible in the report. Worth adding
+before the next profile.
 
 ## 2026-11-30 (cycle 4) — the last 4 fps is frame pacing, and two of my claims retracted
 
