@@ -29,7 +29,7 @@ One-page playbook for regressions after the foundational work and the **great cl
 | String / SIMD wrong results | `WIE_STRING_BULK=0`, `WIE_STRING_INLINE=0`, `WIE_JIT_SIMD=0` |
 | TLB Neon issues on aarch64 | `WIE_TLB_NEON=0` |
 | Host mprotect noise / faults | `WIE_MPROTECT=0` (SPC still enforces) |
-| Heap freelist suspicion | `WIE_GUEST_HEAP=0` (host freelist only; default) |
+| Heap freelist suspicion | `WIE_GUEST_HEAP=0` (host freelist only; the guest bump/size-class path is the default) |
 | Hang on Wait / CS under MT | See [`docs/architecture/runtime.md`](architecture/runtime.md) (threading model); `ExitProcess` wakes waiters; check peer never signals |
 | `CreateThread` fails | Unset `WIE_MT=0`; raise `WIE_MT_MAX_THREADS` (default 64) |
 | Interlocked wrong | Expect host atomics via soft-translate; try `WIE_CPU=iced` |
@@ -314,7 +314,7 @@ merely *mentions* a dead knob does not keep its row alive.
 | `WIE_ROOT` / `--root` | Optional bottle override for guest `C:\` file APIs (default: per-user app-data bottle at `~/Library/Application Support/WIE/bottle`, created on demand) |
 | `WIE_DRIVE_D` / `--drive-d` | Host root for guest `D:\` bridge (`auto` = host cwd) |
 | `WIE_PRINT_TO=<dir>` | EndDoc headless oracle: write rendered pages as `page-N.bmp` (no bridge needed) |
-| `WIE_GUEST_HEAP=1` | Rewire process-heap `HeapAlloc`/`HeapFree` to guest code |
+| `WIE_GUEST_HEAP=0` | Turn **off** the in-guest `HeapAlloc`/`HeapFree` rewire (default is on). Use it to tell a guest-heap bug from a host-freelist one |
 | `WIE_GUEST_IO=0` \| `all` | I/O accelerator: the default answers **seeks and sizes in guest code** from the handle table; `=0` puts every file API on the host path. `all`/`1` are still accepted and now mean the same as the default: the guest ReadFile rewrite was **removed** together with the file-data arena mirror, because the mirror was measured to serve nothing. The counters, before the change (`readfile_mirror calls=3872 mirrored=232 (6.0%) mirrored_bytes=8083968 host_bytes=28876800`, now reported as `readfile_slots … slotted=232 …`): 3 640 of 3 872 calls (94.0 %) were on handles with no mirror at all, and the 232 that owned one still crossed to the host; under `all` those counters came back **byte-identical**, so nothing was served from the arena even in the configuration built to use it, while the copy cost 5 199.62 us per call over 3 calls (open-time page faults). The handle table still carries length and cursor; its data-pointer field is written 0. Post-change the same guest shows `createfilew` at 5.39 ms over 34 calls against 31.91 ms before |
 | `WIE_GUEST_MBWC=1` | Guest MultiByte↔WideChar helpers |
 | `WIE_IDLE=busy\|yield\|park` | Host idle policy: micros default **yield**; interactive default **park** |

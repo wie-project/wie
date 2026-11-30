@@ -85,8 +85,10 @@ pub(crate) fn install_guest_heap_accel(
     write_heap_alloc_impl(engine, &config)?;
     write_heap_free_impl(engine, &config)?;
 
-    // Default OFF for wall/CPU: host freelist is cheaper than dual guest path.
-    // Opt in with WIE_GUEST_HEAP=1. Control block still planted for coherent host.
+    // Default ON: one host stop per allocation is the expensive part, and
+    // DOOM Retro gains a third of its frame rate from keeping it in guest code
+    // ([`crate::knobs::guest_heap_rewire`]). Control block planted either way,
+    // so `WIE_GUEST_HEAP=0` returns to the host freelist coherently.
     let rewire = crate::knobs::guest_heap_rewire();
     if rewire {
         let mut api = crate::guest_rewire::FakeApiRewire {
@@ -130,10 +132,14 @@ fn write_heap_alloc_impl(
     let jne_fb1 = c.len();
     c.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]); // jne fallback
 
-    // size == 0 → return 0 (Windows may return non-null; we match host GuestHeap)
+    // size == 0 → allocate the minimum block. `HeapAlloc(h, 0, 0)` returns a
+    // freeable pointer on Windows, and the host `GuestHeap` does the same, so a
+    // NULL here would be a silent divergence the guest can see.
     c.extend_from_slice(&[0x4d, 0x85, 0xc0]); // test r8, r8
-    let jz_zero = c.len();
-    c.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]); // jz return_zero
+    let jnz_sized = c.len();
+    c.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]); // jnz sized
+    c.extend_from_slice(&[0x41, 0xb8, 0x01, 0x00, 0x00, 0x00]); // mov r8d, 1
+    let sized = c.len();
 
     // rbx = rounded size (max(size,1) then class)
     c.extend_from_slice(&[0x4c, 0x89, 0xc3]); // mov rbx, r8
@@ -242,10 +248,6 @@ fn write_heap_alloc_impl(
     c.extend_from_slice(&[0x48, 0x89, 0xf8]); // mov rax, rdi
     c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]); // pop; ret
 
-    let return_zero = c.len();
-    c.extend_from_slice(&[0x31, 0xc0]); // xor eax,eax
-    c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]);
-
     let fallback = c.len();
     c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b]); // pop
     c.extend_from_slice(&[0x4c, 0x89, 0xd1]); // mov rcx, r10
@@ -255,7 +257,7 @@ fn write_heap_alloc_impl(
     c.extend_from_slice(&[0xff, 0xe0]);
 
     patch_rel32(&mut c, jne_fb1 + 2, jne_fb1 + 6, fallback);
-    patch_rel32(&mut c, jz_zero + 2, jz_zero + 6, return_zero);
+    patch_rel32(&mut c, jnz_sized + 2, jnz_sized + 6, sized);
     patch_rel32(&mut c, ja_large + 2, ja_large + 6, fallback);
     patch_rel32(&mut c, ja_no_class + 1, ja_no_class + 5, fallback);
     patch_rel32(&mut c, jz_bump + 2, jz_bump + 6, bump_pos);
@@ -362,6 +364,24 @@ fn write_heap_free_impl(
     c.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
     c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]);
 
+    // A zeroed size header is this block's freed marker ([rdi-8] is written in
+    // the push path above and by the allocator), so a second free of the same
+    // pointer lands here. Windows reports that as ERROR_INVALID_HANDLE and
+    // returns FALSE, and the host handler this stub stands in for does the
+    // same — it cannot be left to the fallback, because the fallback heap has
+    // no record of a block this stub allocated and would accept the double free.
+    let double_free = c.len();
+    c.extend_from_slice(&[0xb8]);
+    c.extend_from_slice(&wie_winapi::port::ERROR_INVALID_HANDLE.to_le_bytes()); // mov eax, err
+    c.extend_from_slice(&[0x65, 0x89, 0x04, 0x25]); // mov [gs:disp32], eax
+    c.extend_from_slice(
+        &u32::try_from(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET)
+            .unwrap_or(0)
+            .to_le_bytes(),
+    );
+    c.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
+    c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]);
+
     let fallback = c.len();
     c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b]);
     c.extend_from_slice(&[0x4c, 0x89, 0xd1]); // rcx = heap
@@ -375,7 +395,7 @@ fn write_heap_free_impl(
     patch_rel32(&mut c, jne_fb + 2, jne_fb + 6, fallback);
     patch_rel32(&mut c, jb_fb + 2, jb_fb + 6, fallback);
     patch_rel32(&mut c, jae_fb + 2, jae_fb + 6, fallback);
-    patch_rel32(&mut c, jz_fb + 2, jz_fb + 6, fallback);
+    patch_rel32(&mut c, jz_fb + 2, jz_fb + 6, double_free);
     patch_rel32(&mut c, ja_fb + 2, ja_fb + 6, fallback);
     patch_rel32(&mut c, jmp_fb2 + 1, jmp_fb2 + 5, fallback);
 

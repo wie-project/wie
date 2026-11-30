@@ -13,6 +13,43 @@ WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 RUST_LOG=wiegui=info \
 # fps = frames_published / (wall_ms / 1000)
 ```
 
+## 2026-11-30 (cycle 3b) — the guest heap becomes the default: 29.5 → 30.6–31.1 fps
+
+`WIE_GUEST_HEAP` was opt-in, on the grounds that "the host freelist is cheaper
+than the dual guest path in wall/CPU terms". For DOOM Retro it is the other way
+round by a third, because a guest that allocates per frame pays two host stops
+(~1.4 µs each) per allocation instead of ~20 ns of guest bump/size-class code:
+
+| configuration | frames / wall | fps |
+| --- | --- | ---: |
+| clock landed, heap off (`WIE_GUEST_HEAP=0`) | 364 / 16.20 s | 22.5 |
+| clock landed, heap on (`WIE_GUEST_HEAP=1`) | 471 / 15.96 s | 29.5 |
+| heap on **by default** | 517 / 16.64 s | **31.1** |
+| heap on by default, repeat | 493 / 16.10 s | **30.6** |
+
+**Landed:** the default is on; `WIE_GUEST_HEAP=0` selects the host freelist as
+the ablation arm. Flipping it exposed two places where the accelerator did not
+match the host handler, both fixed here rather than papered over:
+
+* **Double free.** `HeapFree` of an already-freed block must return FALSE and
+  set `ERROR_INVALID_HANDLE`. The stub zeroes the size header on free, but that
+  path fell back to the host heap, which has no record of a block the stub
+  allocated — so it returned success. It now reports `ERROR_INVALID_HANDLE` and
+  returns FALSE itself (`micro-exes/winapi_heap` stage 9/10).
+* **`HeapAlloc(h, 0, 0)`.** The stub returned NULL with a comment claiming it
+  matched the host; the host returns a freeable pointer, as Windows does. It now
+  allocates a one-byte block (stage 11).
+
+Both were caught by `./scripts/run-micro-suite.sh` the moment the default
+flipped — the suite is the gate that keeps the accelerator honest.
+
+### Where it stands
+
+30 fps reached and held across runs (30.6, 31.1). The guest is now
+self-paced: its own frame budget is 28.6 ms (35 fps) and the remaining ~3 ms per
+frame is host overhead (present 0.8–0.9 s per run, handlers 0.6 s per run,
+`blit_copy` 0.4 s per run). The emulator is no longer the wall.
+
 ## 2026-11-30 (cycle 3) — the guest clock advances inside the guest: 19.8 → 22.5 fps (29.5 with the heap lane)
 
 Cycle 2 left the clock gating bounded by the slice rather than removed. This

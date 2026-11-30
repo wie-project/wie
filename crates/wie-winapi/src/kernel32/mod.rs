@@ -102,8 +102,9 @@ const FAKE_RESOURCE_BYTES: [u8; 16] = [
 
 const LANG_EN_US: u64 = 0x0409;
 
-/// Win32 `ERROR_INVALID_HANDLE` — the handle is not open (fileapi.h).
-const ERROR_INVALID_HANDLE: u32 = 6;
+/// Win32 `ERROR_INVALID_HANDLE` — the handle is not open (fileapi.h). Also
+/// what a double `HeapFree` reports, which the in-guest free stub mirrors.
+pub const ERROR_INVALID_HANDLE: u32 = 6;
 /// Win32 `ERROR_INVALID_PARAMETER` — an argument is malformed.
 pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
 /// Win32 `ERROR_INSUFFICIENT_BUFFER` — the caller's buffer is too small.

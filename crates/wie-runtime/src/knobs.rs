@@ -47,16 +47,19 @@ use std::sync::OnceLock;
 
 /// `WIE_GUEST_HEAP` — rewire process-heap `HeapAlloc`/`HeapFree` to guest code.
 ///
-/// Default **off**: the host freelist is cheaper than the dual guest path in
-/// wall/CPU terms. The in-guest control block is planted either way, so the
-/// host path stays coherent.
+/// Default **on**: a guest that allocates once per frame pays two host stops
+/// per allocation otherwise, and the stop is ~1.4 µs against ~20 ns of guest
+/// code. DOOM Retro holds 22.5 fps with the host freelist and 29.5 fps with
+/// the guest bump/size-class path (12 s window, same host). The in-guest
+/// control block is planted either way, so `WIE_GUEST_HEAP=0` switches the IAT
+/// back to the host handler and the two paths stay coherent.
 ///
 /// Read by [`crate::guest_heap_accel::install_guest_heap_accel`], after the
 /// memory layout is fixed.
 pub(crate) fn guest_heap_rewire() -> bool {
-    matches!(
-        std::env::var("WIE_GUEST_HEAP").as_deref(),
-        Ok("1" | "true" | "on" | "yes")
+    !matches!(
+        std::env::var("WIE_GUEST_HEAP").as_deref().map(str::trim),
+        Ok("0" | "false" | "off" | "no")
     )
 }
 
