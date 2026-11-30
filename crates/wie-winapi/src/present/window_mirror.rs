@@ -82,6 +82,13 @@ pub(crate) struct WindowMirror {
     /// every read until the host pushes a newer mask. `0` before the first
     /// push is the truthful "nothing pressed".
     mouse_buttons: u16,
+    /// The guest's composed "hide the pointer" answer: it selected no cursor
+    /// (`SetCursor(NULL)`) or drove `ShowCursor`'s display counter below zero.
+    ///
+    /// A plain bool, not the handles it comes from: the presenter only ever
+    /// acts on the decision, and composing it in `WinApiState` keeps the rule
+    /// (and its cross-thread union) out of the host loop.
+    cursor_hidden: bool,
     /// Pending wheel movement as whole notches, `(horizontal, vertical)`,
     /// accumulated host → guest and drained by the DirectInput mouse report.
     ///
@@ -102,11 +109,13 @@ impl WindowMirror {
         focus: Hwnd,
         capture: Hwnd,
         menu_dirty: bool,
+        cursor_hidden: bool,
     ) {
         self.windows = windows;
         self.focus = focus;
         self.capture = capture;
         self.menu_dirty = menu_dirty;
+        self.cursor_hidden = cursor_hidden;
     }
 
     /// Run `f` over the mirrored window slice.
@@ -117,6 +126,13 @@ impl WindowMirror {
     /// The mirrored `(focus, capture, menu_dirty)` triple.
     pub(crate) fn meta(&self) -> (Hwnd, Hwnd, bool) {
         (self.focus, self.capture, self.menu_dirty)
+    }
+
+    /// Read the composed "hide the pointer" flag (a copy, NOT a drain — the
+    /// presenter asks every frame and must get the same answer until the guest
+    /// changes its mind).
+    pub(crate) fn cursor_hidden(&self) -> bool {
+        self.cursor_hidden
     }
 
     /// Set the mirrored menu-dirty flag (the rebuild path resets it).

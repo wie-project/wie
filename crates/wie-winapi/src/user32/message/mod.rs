@@ -703,6 +703,7 @@ pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let dialog_proc = target_window.dialog_proc;
     let dialog_unicode = target_window.dialog_unicode;
 
+    // The class name is what tells the SDL2 helper window from the real one.
     tracing::debug!(
         target: "wiegui",
         message,

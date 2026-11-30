@@ -325,7 +325,8 @@ pub fn handle_keybd_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let _extra = ctx.engine.read_r9()?;
     ctx.finish(0)
 }
-/// Handles `USER32.dll!MapVirtualKeyW` — same mapping as `MapVirtualKeyA`.
+/// Handles `USER32.dll!MapVirtualKeyW` — same mapping as `MapVirtualKeyA`: both
+/// variants answer from `input::map_virtual_key`, the one `MAPVK_*` translation.
 pub fn handle_map_virtual_key_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     crate::user32::input::handle_map_virtual_key_a(ctx)
 }

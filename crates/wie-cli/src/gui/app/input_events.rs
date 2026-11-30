@@ -115,7 +115,7 @@ impl WieApp {
                 };
                 let hwnd = handle.focus_window().unwrap_or(event_hwnd);
                 let pressed = matches!(event.state, winit::event::ElementState::Pressed);
-                let vk = input::virt_key_from_physical(event.physical_key);
+                let (vk, side) = input::virt_key_and_side_from_physical(event.physical_key);
                 // Feed the guest keyboard-state table so GetKeyState /
                 // GetAsyncKeyState / IsDialogMessage (Shift+Tab) see
                 // real key state, not stale zeros.
@@ -126,19 +126,16 @@ impl WieApp {
                         winit::keyboard::KeyCode::AltLeft | winit::keyboard::KeyCode::AltRight
                     )
                 );
-                tracing::debug!(
-                    "keyboard vk={:#04x} pressed={} alt={} hwnd={:#x}",
-                    vk,
-                    pressed,
-                    is_alt,
-                    hwnd
-                );
+                // Windows sends WM_SYSKEY* INSTEAD of WM_KEY*, not in addition:
+                // the system-key variant is chosen by whether `Alt` is held, so
+                // an Alt+key press is one message, not two.
                 let key_message = match (pressed, is_alt) {
                     (true, true) => input::WM_SYSKEYDOWN,
                     (true, false) => input::WM_KEYDOWN,
                     (false, true) => input::WM_SYSKEYUP,
                     (false, false) => input::WM_KEYUP,
                 };
+                let lparam = input::key_lparam(vk, side, pressed);
                 // Raw input first: `RIDEV_EXCLUDE` (winuser.h:6468) asks for
                 // the legacy WM_KEY* messages of the keyboard class to be
                 // suppressed in favour of WM_INPUT, and the WM_CHARs translated
@@ -149,20 +146,10 @@ impl WieApp {
                 if handle.legacy_keyboard_input_excluded(hwnd) {
                     return;
                 }
-                if pressed {
-                    handle.post_message(hwnd, input::WM_KEYDOWN, u64::from(vk), 0);
-                    if let Some(ref text) = event.text {
-                        for c in text.chars() {
-                            handle.post_message(hwnd, input::WM_CHAR, u64::from(c as u32), 0);
-                        }
-                    }
-                    if is_alt {
-                        handle.post_message(hwnd, input::WM_SYSKEYDOWN, u64::from(vk), 0);
-                    }
-                } else {
-                    handle.post_message(hwnd, input::WM_KEYUP, u64::from(vk), 0);
-                    if is_alt {
-                        handle.post_message(hwnd, input::WM_SYSKEYUP, u64::from(vk), 0);
+                handle.post_message(hwnd, key_message, u64::from(vk), lparam);
+                if pressed && let Some(ref text) = event.text {
+                    for c in text.chars() {
+                        handle.post_message(hwnd, input::WM_CHAR, u64::from(c as u32), 0);
                     }
                 }
                 return;
@@ -419,6 +406,12 @@ impl WieApp {
                     None => (0, 0),
                 };
                 self.last_raw_cursor = Some((i32::from(rx), i32::from(ry)));
+                // Windows re-asks for the cursor when the pointer moves onto a
+                // different window; a move inside one window does not.
+                if self.cursor_target != Some(target) {
+                    self.cursor_target = Some(target);
+                    self.post_set_cursor(handle, target, input::WM_MOUSEMOVE);
+                }
                 handle.post_raw_mouse_move(target, event_hwnd, dx, dy, u32::from(mk));
                 // `RIDEV_EXCLUDE` for the mouse class replaces WM_MOUSEMOVE
                 // with the WM_INPUT above. Only that message is suppressed —
@@ -535,6 +528,9 @@ impl WieApp {
                     return;
                 }
                 let lparam = input::make_lparam(rx, ry);
+                // Windows asks for the cursor before every button message (the
+                // click may start a mode in which the app hides it).
+                self.post_set_cursor(handle, target, msg);
                 // MSG.pt in lParam's child-relative space (see CursorMoved).
                 handle.post_message_at(
                     target,
@@ -673,7 +669,18 @@ impl WieApp {
             }
             WindowEvent::Focused(true) => {
                 // WM_SETFOCUS to the window that gained macOS focus.
-                handle.post_message(event_hwnd.unwrap_or(primary_hwnd), input::WM_SETFOCUS, 0, 0);
+                let target = event_hwnd.unwrap_or(primary_hwnd);
+                handle.post_message(target, input::WM_SETFOCUS, 0, 0);
+                // Focus is back: restore the guest's pointer wish (it may have
+                // been forced visible by the focus loss below).
+                self.focused_window = Some(window_id);
+                tracing::debug!(
+                    target: "wiegui",
+                    window_id = ?window_id,
+                    hwnd = target,
+                    "host window focus gained"
+                );
+                self.sync_cursor_visibility();
                 // macOS has ONE global menu bar: swap it to the newly focused
                 // guest window's menu. Best-effort — the guest may not have
                 // processed WM_SETFOCUS yet (its SetFocus lands
@@ -685,12 +692,22 @@ impl WieApp {
                 self.sync_menu_bar();
             }
             WindowEvent::Focused(false) => {
-                handle.post_message(
-                    event_hwnd.unwrap_or(primary_hwnd),
-                    input::WM_KILLFOCUS,
-                    0,
-                    0,
+                let target = event_hwnd.unwrap_or(primary_hwnd);
+                handle.post_message(target, input::WM_KILLFOCUS, 0, 0);
+                // Force the pointer visible: a hidden system pointer over an
+                // unfocused window is a macOS usability trap (nothing on
+                // screen shows where it is), and the guest's wish is restored
+                // by the next focus gain.
+                if self.focused_window == Some(window_id) {
+                    self.focused_window = None;
+                }
+                tracing::debug!(
+                    target: "wiegui",
+                    window_id = ?window_id,
+                    hwnd = target,
+                    "host window focus lost: cursor forced visible"
                 );
+                self.sync_cursor_visibility();
             }
             WindowEvent::Resized(size) => {
                 tracing::debug!(

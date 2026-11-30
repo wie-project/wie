@@ -13,6 +13,7 @@
 // ---------------------------------------------------------------------------
 
 use wie_runtime::host::{Dimension, WinMsg};
+use wie_runtime::{Side, scan_code_for_side};
 
 pub(crate) const WM_KEYDOWN: u32 = WinMsg::WM_KEYDOWN.as_u32();
 pub(crate) const WM_KEYUP: u32 = WinMsg::WM_KEYUP.as_u32();
@@ -48,6 +49,21 @@ pub(crate) const WM_MOUSELEAVE: u32 = WinMsg::WM_MOUSELEAVE.as_u32();
 
 /// `WM_DROPFILES` — wParam is the fake HDROP; lParam is the drop point.
 pub(crate) const WM_DROPFILES: u32 = WinMsg::WM_DROPFILES.as_u32();
+
+/// `WM_SETCURSOR` — the system sends it to the window under the pointer before
+/// a client-area mouse message; wParam is that window and lParam packs
+/// [`HTCLIENT`] in the low word and the mouse message id in the high word.
+///
+/// It is the ONLY way a Win32 app selects a cursor (`SetCursor` from the
+/// handler), so a guest that is never sent it can never ask for — or hide — the
+/// pointer. SDL2 is exactly such a guest: its `SDL_ShowCursor(0)` only clears
+/// its saved `HCURSOR`, and the hide lands when its `WM_SETCURSOR` handler
+/// calls `SetCursor(NULL)`.
+pub(crate) const WM_SETCURSOR: u32 = WinMsg::WM_SETCURSOR.as_u32();
+
+/// The `HTCLIENT` hit-test code `WM_SETCURSOR`'s lParam carries — the pointer is
+/// over the client area, not a border or scroll bar.
+pub(crate) const HTCLIENT: u16 = 1;
 
 /// Mouse-key state flags (wParam of mouse messages).
 pub(crate) const MK_LBUTTON: u16 = 0x0001;
@@ -172,15 +188,29 @@ pub(crate) fn double_click_slop(scale_factor: f64) -> f64 {
 // Virtual-key code mapping (winit PhysicalKey → Win32 VK_*)
 // ---------------------------------------------------------------------------
 
-/// Map a winit `PhysicalKey` to a Win32 virtual-key code.
-/// Returns 0x00 for unrecognised keys.
+/// Map a winit `PhysicalKey` to its Win32 virtual-key code AND the hardware
+/// side the host pressed — the pair [`key_lparam`] needs.
+///
+/// Windows has one virtual key per Shift/Control/Alt *pair* but two scan codes,
+/// so the VK alone cannot say which key went down; winit is the only layer that
+/// knows. Everything else is [`Side::Left`], which is what the plain
+/// (non-`E0`) scan code means. Unrecognised keys are `(0, Side::Left)`.
 #[must_use]
-pub(crate) fn virt_key_from_physical(key: winit::keyboard::PhysicalKey) -> u16 {
-    use winit::keyboard::KeyCode::*;
-    let code = match key {
-        winit::keyboard::PhysicalKey::Code(c) => c,
-        _ => return 0,
+pub(crate) fn virt_key_and_side_from_physical(key: winit::keyboard::PhysicalKey) -> (u16, Side) {
+    use winit::keyboard::KeyCode;
+    let winit::keyboard::PhysicalKey::Code(code) = key else {
+        return (0, Side::Left);
     };
+    let side = match code {
+        KeyCode::ShiftRight | KeyCode::ControlRight | KeyCode::AltRight => Side::Right,
+        _ => Side::Left,
+    };
+    (virtual_key_of(code), side)
+}
+
+/// The virtual-key code of a resolved winit `KeyCode`; 0 when unmapped.
+fn virtual_key_of(code: winit::keyboard::KeyCode) -> u16 {
+    use winit::keyboard::KeyCode::*;
     match code {
         Backspace => 0x08,
         Tab => 0x09,
@@ -281,12 +311,124 @@ pub(crate) fn virt_key_from_physical(key: winit::keyboard::PhysicalKey) -> u16 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Key-message LPARAM (the USER32 bit packing)
+// ---------------------------------------------------------------------------
+
+/// The `lParam` of a `WM_KEYDOWN` / `WM_KEYUP` (and their `WM_SYSKEY*` twins):
+/// repeat count in bits 0-15, the set-1 scan code in bits 16-23, the `E0`
+/// prefix in bit 24, context in bit 29 (always 0 — no `Alt` context is
+/// recorded), previous key state in bit 30 and the transition in bit 31
+/// (1 = release).
+///
+/// The scan code is not decoration: SDL2's Windows backend derives
+/// `keysym.scancode` from bits 16-24 alone, so an `lParam` of 0 is a key event
+/// with `SDL_SCANCODE_UNKNOWN`, which SDL drops before the guest sees it.
+/// [`scan_code_for_side`] is the same table `MapVirtualKey` answers from, so a
+/// guest comparing the two cannot see a disagreement.
+///
+/// The repeat count stays 1 and bit 30 stays clear on a press: winit reports no
+/// auto-repeat flag and the guest key table is write-only from here, so a
+/// repeat is indistinguishable from a first press — which is what Windows sends
+/// for a first press. A release always carries bit 30, because a release always
+/// follows a key that was down.
+#[must_use]
+pub(crate) fn key_lparam(vk: u16, side: Side, pressed: bool) -> u64 {
+    /// The key was already down when this message was generated.
+    const PREVIOUS_DOWN: u64 = 1 << 30;
+    /// 1 = key release, 0 = key press.
+    const TRANSITION: u64 = 1 << 31;
+    let (make, extended) = match scan_code_for_side(vk, side) {
+        Some(code) => (u64::from(code.make), u64::from(code.extended)),
+        // A key the table does not know: the repeat count is still a valid
+        // message, and a zero scan code is the one thing a guest can read as
+        // "this key has no hardware code".
+        None => (0, 0),
+    };
+    let mut lparam = 1 | (make << 16) | (extended << 24);
+    if !pressed {
+        lparam |= PREVIOUS_DOWN | TRANSITION;
+    }
+    lparam
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        DOUBLE_CLICK_SLOP_PX, double_click_slop, logical_delta_to_physical, logical_to_physical,
-        physical_delta_to_logical, physical_to_logical,
+        DOUBLE_CLICK_SLOP_PX, double_click_slop, key_lparam, logical_delta_to_physical,
+        logical_to_physical, physical_delta_to_logical, physical_to_logical,
+        virt_key_and_side_from_physical,
     };
+    use wie_runtime::Side;
+    use winit::keyboard::{KeyCode, PhysicalKey};
+
+    /// A press carries the scan code in bits 16-23 and nothing in bits 24-31
+    /// for a plain key: `Y` is set-1 code 0x15.
+    #[test]
+    fn plain_key_press_lparam_is_repeat_plus_scan_code() {
+        assert_eq!(key_lparam(0x59, Side::Left, true), 0x0015_0001); // VK_Y
+        assert_eq!(key_lparam(0x41, Side::Left, true), 0x001E_0001); // VK_A
+    }
+
+    /// An extended key sets bit 24 (the `E0` prefix) — left arrow is `E0 4B`.
+    #[test]
+    fn extended_key_press_sets_bit_24() {
+        let lparam = key_lparam(0x25, Side::Left, true); // VK_LEFT
+        assert_eq!(lparam, 0x014B_0001);
+        assert_eq!((lparam >> 16) & 0xFF, 0x4B, "scan code");
+        assert_eq!(lparam & (1 << 24), 1 << 24, "extended flag");
+        assert_eq!(lparam & (1 << 31), 0, "still a press");
+    }
+
+    /// A release is the same message plus bit 30 (previous state) and bit 31
+    /// (transition), and it is the only place bit 30 is set.
+    #[test]
+    fn release_sets_previous_state_and_transition() {
+        assert_eq!(key_lparam(0x59, Side::Left, false), 0xC015_0001);
+        assert_eq!(key_lparam(0x25, Side::Left, false), 0xC14B_0001);
+        assert_eq!(key_lparam(0x59, Side::Left, true) & (1 << 30), 0);
+    }
+
+    /// The VK alone cannot name the key: right Control is `E0 1D`, left is
+    /// `1D`, and both report the same VK.
+    #[test]
+    fn side_selects_the_scan_code_of_a_modifier_pair() {
+        assert_eq!(key_lparam(0x11, Side::Left, true), 0x001D_0001);
+        assert_eq!(key_lparam(0x11, Side::Right, true), 0x011D_0001);
+        assert_eq!(key_lparam(0x10, Side::Right, true), 0x0036_0001);
+    }
+
+    /// The winit side comes from the same match that produces the VK, so the
+    /// right-hand modifiers are the only ones that answer `Side::Right`.
+    #[test]
+    fn physical_right_hand_modifiers_map_to_the_right_side() {
+        for (code, vk) in [
+            (KeyCode::ShiftLeft, 0x10),
+            (KeyCode::ControlLeft, 0x11),
+            (KeyCode::AltLeft, 0x12),
+        ] {
+            assert_eq!(
+                virt_key_and_side_from_physical(PhysicalKey::Code(code)),
+                (vk, Side::Left),
+                "{code:?}"
+            );
+        }
+        for (code, vk) in [
+            (KeyCode::ShiftRight, 0x10),
+            (KeyCode::ControlRight, 0x11),
+            (KeyCode::AltRight, 0x12),
+        ] {
+            assert_eq!(
+                virt_key_and_side_from_physical(PhysicalKey::Code(code)),
+                (vk, Side::Right),
+                "{code:?}"
+            );
+        }
+        assert_eq!(
+            virt_key_and_side_from_physical(PhysicalKey::Code(KeyCode::KeyY)),
+            (0x59, Side::Left)
+        );
+    }
 
     /// At scale factor 1.0 the conversions are the identity — the
     /// pre-scale-factor behavior — for the integer values real input

@@ -16,8 +16,11 @@
 //! platform with no raw input. Concretely:
 //!
 //! * A guest that registers for raw input and walks the buffer gets plausible,
-//!   correctly laid-out records — never real scan codes from real hardware.
-//!   `RAWKEYBOARD.MakeCode` is therefore always 0: winit reports no scancode.
+//!   correctly laid-out records — never reports from real hardware.
+//!   `RAWKEYBOARD.MakeCode` is not a hardware code either: it is the set-1 scan
+//!   code WIE derives from the virtual key (see [`super::scancodes`]), the same
+//!   code the `WM_KEY*` `lParam` carries, and `Flags` adds `RI_KEY_E0` when that
+//!   code is an extended one.
 //! * Two devices exist: [`SYNTHESIZED_MOUSE_DEVICE`] and
 //!   [`SYNTHESIZED_KEYBOARD_DEVICE`]. There is no HID device, so
 //!   `RIDI_PREPARSEDDATA` fails and `RIM_TYPEHID` never appears in a record.
@@ -30,7 +33,7 @@
 //!
 //! Do not describe this lane as hardware raw input anywhere: it is a
 //! synthesized stand-in, and a guest must not be able to tell the difference
-//! by any means other than `MakeCode` and the device paths.
+//! by any means other than the ones listed above.
 //!
 //! # Delivery: `WM_INPUT` posts
 //!
@@ -114,6 +117,7 @@ use std::sync::Mutex;
 
 use zerocopy::IntoBytes;
 
+use super::scancodes::{Side, scan_code_for_side};
 use super::{
     Context, GuestCallbackRequest, HandlerContext, OuterReturn, Result, WinApiControlSignal,
     WinApiHandlerResult, checked_address, read_guest_bytes, read_u32, with_typed_read,
@@ -131,11 +135,11 @@ use crate::gdi32::{ArgReg, read_arg};
 pub(crate) use crate::guest_layout::{
     HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
     RAW_INPUT_DEVICE_LIST_SIZE, RAW_INPUT_DEVICE_SIZE, RAW_INPUT_HEADER_SIZE, RAW_KEYBOARD_SIZE,
-    RAW_MOUSE_SIZE, RID_DEVICE_INFO_SIZE, RID_HEADER, RID_INPUT, RIDEV_EXCLUDE, RIDEV_EXMODEMASK,
-    RIDEV_INPUTSINK, RIDEV_PAGEONLY, RIDEV_REMOVE, RIDI_DEVICEINFO, RIDI_DEVICENAME, RIM_INPUT,
-    RIM_INPUTSINK, RIM_TYPE_KEYBOARD, RIM_TYPE_MOUSE, RawInputDevice, RawInputDeviceList,
-    RawInputHeader, RawKeyboard, RawMouse, RidDeviceInfo, RidDeviceInfoHid, RidDeviceInfoKeyboard,
-    RidDeviceInfoMouse,
+    RAW_MOUSE_SIZE, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_MAKE, RID_DEVICE_INFO_SIZE, RID_HEADER,
+    RID_INPUT, RIDEV_EXCLUDE, RIDEV_EXMODEMASK, RIDEV_INPUTSINK, RIDEV_PAGEONLY, RIDEV_REMOVE,
+    RIDI_DEVICEINFO, RIDI_DEVICENAME, RIM_INPUT, RIM_INPUTSINK, RIM_TYPE_KEYBOARD, RIM_TYPE_MOUSE,
+    RawInputDevice, RawInputDeviceList, RawInputHeader, RawKeyboard, RawMouse, RidDeviceInfo,
+    RidDeviceInfoHid, RidDeviceInfoKeyboard, RidDeviceInfoMouse,
 };
 
 /// Win32 `ERROR_INVALID_PARAMETER`.
@@ -833,9 +837,10 @@ const MOUSE_CLASS: (u16, u16) = (HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_MOUSE
 ///
 /// The host event path should call [`post_raw_keyboard_event`] instead — it
 /// applies the registration filter. This is the raw enqueue, for a caller that
-/// already decided the target. `make_code` is always 0 from the host (winit
-/// reports no scancode), `flags` is `RI_KEY_MAKE` (down) or `RI_KEY_BREAK`
-/// (up), and `message` is the `WM_KEYDOWN` / `WM_KEYUP` / `WM_SYS*` value the
+/// already decided the target. `make_code` is the set-1 scan code (the host path
+/// derives it from the virtual key; winit itself reports none), `flags` is
+/// `RI_KEY_MAKE` (down) or `RI_KEY_BREAK` (up) plus `RI_KEY_E0` for an extended
+/// key, and `message` is the `WM_KEYDOWN` / `WM_KEYUP` / `WM_SYS*` value the
 /// guest expects inside `RAWKEYBOARD.Message`. `ExtraInformation` is always 0:
 /// winit reports none, so a synthesized record never carries device-specific
 /// extra data.
@@ -902,6 +907,11 @@ pub fn enqueue_raw_mouse(
 /// `message` is the `WM_KEYDOWN` / `WM_SYSKEYDOWN` / `WM_KEYUP` /
 /// `WM_SYSKEYUP` the host posts alongside. Returns an empty vector when nothing
 /// is registered, which is the common case.
+///
+/// `MakeCode` and `RI_KEY_E0` come from the same [`super::scancodes`] entry the
+/// `WM_KEY*` `lParam` uses, so a guest reading raw input and a guest reading
+/// messages see one keyboard. The event carries only a virtual key, so
+/// `VK_SHIFT` / `VK_CONTROL` / `VK_MENU` report their left-hand code.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn post_raw_keyboard_event(
@@ -912,12 +922,19 @@ pub fn post_raw_keyboard_event(
     pressed: bool,
     message: u32,
 ) -> Vec<RawInputPost> {
+    let scan = scan_code_for_side(vkey, Side::Left);
     let keyboard = RawKeyboard {
-        make_code: 0,
-        flags: if pressed {
-            crate::guest_layout::RI_KEY_MAKE
-        } else {
-            crate::guest_layout::RI_KEY_BREAK
+        make_code: scan.map_or(0, |code| u16::from(code.make)),
+        flags: {
+            let transition = if pressed { RI_KEY_MAKE } else { RI_KEY_BREAK };
+            // Windows reports an extended key's code without the `E0` prefix
+            // and sets `RI_KEY_E0` instead, which is how a raw-input guest
+            // tells left `Control` from right.
+            if scan.is_some_and(|code| code.extended) {
+                transition | RI_KEY_E0
+            } else {
+                transition
+            }
         },
         reserved: 0,
         vkey,

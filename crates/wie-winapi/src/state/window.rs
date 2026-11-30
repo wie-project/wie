@@ -485,7 +485,15 @@ pub struct WindowState {
     pub(crate) foreground_window_handle: crate::handles::Hwnd,
     pub focus_window_handle: crate::handles::Hwnd,
     pub capture_window_handle: crate::handles::Hwnd,
-    pub(crate) cursor_handle: u64,
+    /// The desktop clip rectangle `ClipCursor` last set, in screen
+    /// coordinates `(left, top, right, bottom)`; `None` = unclipped.
+    ///
+    /// Recorded rather than applied: the host presents a guest window, not a
+    /// desktop, so there is no host cursor to confine — but `GetClipCursor`
+    /// must answer what the guest asked for instead of always claiming the
+    /// whole screen. Process-wide (not per-thread) because that is what
+    /// `ClipCursor` documents: one shared clip, released with `NULL`.
+    pub(crate) clip_cursor_rect: Option<(i32, i32, i32, i32)>,
     pub(crate) window_title: String,
     pub(crate) window_x: i32,
     pub(crate) window_y: i32,
@@ -805,7 +813,7 @@ impl Default for WindowState {
             foreground_window_handle: crate::handles::Hwnd::NULL,
             focus_window_handle: crate::handles::Hwnd::NULL,
             capture_window_handle: crate::handles::Hwnd::NULL,
-            cursor_handle: 0,
+            clip_cursor_rect: None,
             window_title: String::new(),
             window_x: 0,
             window_y: 0,

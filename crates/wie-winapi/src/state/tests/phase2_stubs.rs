@@ -1236,7 +1236,7 @@ fn test_host_input_event_becomes_a_wm_input_the_guest_can_read_back() {
         user32::raw_input::SYNTHESIZED_KEYBOARD_DEVICE,
         "header.hDevice names the synthesized keyboard"
     );
-    assert_eq!(short(24), 0, "RAWKEYBOARD.MakeCode (winit reports none)");
+    assert_eq!(short(24), 0x1E, "RAWKEYBOARD.MakeCode = set-1 VK_A");
     assert_eq!(short(26), 0, "RAWKEYBOARD.Flags = RI_KEY_MAKE for a press");
     assert_eq!(short(30), 0x41, "RAWKEYBOARD.VKey");
     assert_eq!(word(32), 0x0100, "RAWKEYBOARD.Message = WM_KEYDOWN");
@@ -1312,6 +1312,59 @@ fn test_host_input_event_becomes_a_wm_input_the_guest_can_read_back() {
         post.lparam.checked_add(1),
         "each record gets its own handle"
     );
+}
+
+/// `RAWKEYBOARD.MakeCode` is the set-1 scan code the `WM_KEY*` `lParam` carries,
+/// and `RI_KEY_E0` marks an extended one — a raw-input guest and a message-based
+/// guest must see the same keyboard.
+#[test]
+fn test_raw_keyboard_record_carries_scan_code_and_e0_flag() {
+    let _guard = raw_input_test_guard();
+    use crate::guest_layout::{RI_KEY_BREAK, RI_KEY_E0, RI_KEY_MAKE};
+    use crate::user32::raw_input::{
+        RawInputPayload, post_raw_keyboard_event, register_raw_input_class,
+    };
+    let raw = user32::raw_input::raw_input_state();
+    raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let hwnd = 0x7300_u64;
+    register_raw_input_class(hwnd, 1, 6, 0);
+
+    // (VKey, pressed, MakeCode, Flags) — VK_Y down, VK_LEFT up (extended), and a
+    // virtual key with no scan code at all.
+    let cases = [
+        (0x59_u16, true, 0x15_u16, RI_KEY_MAKE),
+        (0x25, false, 0x4B, RI_KEY_BREAK | RI_KEY_E0),
+        (0x07, true, 0, RI_KEY_MAKE),
+    ];
+    for (vkey, pressed, want_make, want_flags) in cases {
+        let message = if pressed { 0x0100 } else { 0x0101 };
+        let posts = post_raw_keyboard_event(hwnd, Some(hwnd), Some(hwnd), vkey, pressed, message);
+        assert_eq!(posts.len(), 1, "one WM_INPUT for vkey {vkey:#04x}");
+
+        let records = raw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_all_buffered();
+        let record = records.first().expect("the synthesized record");
+        let RawInputPayload::Keyboard(keyboard) = record.payload else {
+            panic!("a keyboard event must synthesize a RAWKEYBOARD");
+        };
+        assert_eq!(
+            keyboard.make_code, want_make,
+            "RAWKEYBOARD.MakeCode for vkey {vkey:#04x}"
+        );
+        assert_eq!(
+            keyboard.flags, want_flags,
+            "RAWKEYBOARD.Flags for vkey {vkey:#04x}"
+        );
+        assert_eq!(keyboard.vkey, vkey, "RAWKEYBOARD.VKey");
+    }
+
+    // Leave the store empty: this test publishes records, and
+    // `test_get_raw_input_data_rejects_an_unknown_hrawinput` pins the FIRST
+    // `HRAWINPUT` as never handed out — a handle this test left behind would
+    // resolve there instead of failing.
+    raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// A window that never registered gets no `WM_INPUT` at all, and a

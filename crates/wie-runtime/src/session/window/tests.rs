@@ -563,6 +563,88 @@ fn focus_window_reflects_the_guest_focus_handle() {
     );
 }
 
+/// `visible_top_level_window` is the fallback a host without a focus window
+/// has to pick, and it must NOT be the first window created: SDL creates a
+/// hidden 640x480 input-catcher (`SDLHelperWindowInputCatcher`) before its real
+/// window, and a key posted to the helper is read by nobody. Only a shown
+/// top-level counts — a visible CHILD is not a keyboard target.
+#[test]
+fn visible_top_level_window_skips_the_hidden_sdl_helper() {
+    let process = wie_pe::ProcessIdentity {
+        module_file_name: "visible.exe".to_owned(),
+        module_path: r"C:\App\visible.exe".to_owned(),
+        current_directory: r"C:\App".to_owned(),
+        command_line: "visible.exe".to_owned(),
+    };
+    let mut winapi_state =
+        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
+            .expect("winapi state");
+    let helper = 0x300_u64;
+    let real = 0x302_u64;
+    let child = 0x303_u64;
+    {
+        let ws = winapi_state.window_state();
+        // SDL's input catcher: parentless, created first, never shown.
+        ws.windows.push(wie_winapi::port::WindowRecord {
+            handle: wie_winapi::port::Hwnd::from(helper),
+            class_name: "SDLHelperWindowInputCatcher".to_owned(),
+            width: 640,
+            height: 480,
+            ..Default::default()
+        });
+        // The window the guest actually shows (and the presenter draws).
+        ws.windows.push(wie_winapi::port::WindowRecord {
+            handle: wie_winapi::port::Hwnd::from(real),
+            class_name: "SDL_app".to_owned(),
+            visible: true,
+            ..Default::default()
+        });
+        // A visible child is not a keyboard target of its own.
+        ws.windows.push(wie_winapi::port::WindowRecord {
+            handle: wie_winapi::port::Hwnd::from(child),
+            parent_handle: wie_winapi::port::Hwnd::from(real),
+            visible: true,
+            ..Default::default()
+        });
+        winapi_state.sync_window_mirror();
+    }
+    let __state_arc = Arc::new(Mutex::new(winapi_state));
+    let __present_channel = {
+        let mut __guard = __state_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        __guard.present().channel_arc()
+    };
+    let handle = GuestHandle {
+        state: Arc::clone(&__state_arc),
+        present_channel: Arc::clone(&__present_channel),
+        queue: Arc::new(Mutex::new(wie_winapi::port::MessageQueue::default())),
+        menu_tree_cache: Arc::new(RwLock::new(None)),
+        lock_wait_stats: Arc::new(crate::mt_runtime::LockWaitStats::new()),
+    };
+
+    assert_eq!(
+        handle.first_guest_window_handle(),
+        Some(helper),
+        "the helper really is the first window created"
+    );
+    assert_eq!(
+        handle.visible_top_level_window(),
+        Some(real),
+        "only the SHOWN top-level is a keyboard target"
+    );
+    assert_eq!(
+        handle.focus_window(),
+        None,
+        "the guest never called SetFocus, which is why the fallback exists"
+    );
+    assert_eq!(
+        handle.visible_top_level_window(),
+        Some(real),
+        "child excluded"
+    );
+}
+
 /// `focused_top_level` ascends a focused CHILD to its parentless
 /// top-level — the window a modal MessageBox should parent to (a dialog
 /// is a child of its owner here, so its focused controls resolve to the

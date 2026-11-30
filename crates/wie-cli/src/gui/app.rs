@@ -239,6 +239,63 @@ impl WieApp {
         ));
     }
 
+    /// Send `WM_SETCURSOR` for the mouse message about to be posted, the way
+    /// Windows does before a client-area mouse message: wParam is the window
+    /// the pointer is over, lParam packs `HTCLIENT` in the low word and the
+    /// message id in the high word.
+    ///
+    /// Delivered on every move onto a NEW target and before every button
+    /// message — the two occasions Windows re-asks, and the reasons a guest can
+    /// select a cursor at all (SDL2's `SetCursor` call sits in its
+    /// `WM_SETCURSOR` handler). Skipping it left a guest with no way to hide or
+    /// set the pointer.
+    fn post_set_cursor(&self, handle: &GuestHandle, target: u64, mouse_message: u32) {
+        handle.post_message(
+            target,
+            input::WM_SETCURSOR,
+            target,
+            input::make_lparam(input::HTCLIENT, u16::try_from(mouse_message).unwrap_or(0)),
+        );
+    }
+
+    /// Apply the guest's pointer-visibility wish to the host windows.
+    ///
+    /// The guest asks for no pointer with `SetCursor(NULL)` (SDL2's hide path
+    /// — what DOOM Retro does when a level starts) and restores it with
+    /// `SetCursor(hcursor)`; `ShowCursor`'s negative display count composes
+    /// into the same flag (see `GuestHandle::cursor_hidden`).
+    ///
+    /// Only the FOCUSED window is hidden. winit's macOS backend implements
+    /// this with a per-view invisible cursor rect, so hiding every window
+    /// would hide a pointer the user may be trying to follow into another
+    /// window; and an unfocused window's hidden pointer is unrecoverable
+    /// without guessing, which is why the sync runs on focus changes too and
+    /// drops to "visible" as soon as nothing is focused.
+    fn sync_cursor_visibility(&mut self) {
+        let guest_hidden = self.handle.as_ref().is_some_and(GuestHandle::cursor_hidden);
+        // A closed window takes its focus with it; treat a stale id as no
+        // focus rather than keeping a dead window's cursor hidden.
+        let focused = self
+            .focused_window
+            .filter(|id| self.windows.contains_key(id));
+        for (id, rt) in self.windows.iter_mut() {
+            let hidden = guest_hidden && focused == Some(*id);
+            if rt.cursor_hidden == hidden {
+                continue;
+            }
+            rt.cursor_hidden = hidden;
+            rt.window.set_cursor_visible(!hidden);
+            tracing::debug!(
+                target: "wiegui",
+                window_id = ?id,
+                hwnd = rt.hwnd.as_u64(),
+                guest_hidden,
+                hidden,
+                "host cursor visibility"
+            );
+        }
+    }
+
     /// The primary window's device scale factor (physical px per logical
     /// 96-DPI px), defaulting to 1.0 before any winit window exists (no
     /// scaling has happened yet). Mouse/keyboard use the EVENT window's
@@ -302,6 +359,15 @@ impl WieApp {
         if self.windows.is_empty() {
             self.primary_hwnd = None;
         }
+        // A destroyed window's hwnd must not stay memoized as "the pointer is
+        // over it": the next move would then skip the `WM_SETCURSOR` that tells
+        // the guest to pick a cursor again.
+        if self
+            .cursor_target
+            .is_some_and(|hwnd| !live_hwnds.contains_key(&hwnd))
+        {
+            self.cursor_target = None;
+        }
         // Create winit windows for new top-levels, in guest creation order
         // (the top-level snapshot preserves the `windows` record order), so
         // the main window is created first.
@@ -363,6 +429,7 @@ impl WieApp {
                 retry_at: None,
                 occluded_retries: 0,
                 occluded: false,
+                cursor_hidden: false,
             };
             if is_first {
                 self.primary_hwnd = Some(rt.hwnd);
@@ -493,6 +560,10 @@ struct WindowRuntime {
     /// spin redraw → NotDrawn → re-arm forever. `Occluded(false)` re-arms by
     /// requesting one redraw instead.
     occluded: bool,
+    /// Whether the host pointer is currently hidden over this window — the
+    /// last value pushed to `Window::set_cursor_visible`, so the per-frame
+    /// sync only touches the OS on a change.
+    cursor_hidden: bool,
 }
 
 /// One host winit window per guest top-level window, keyed by winit
@@ -619,6 +690,19 @@ struct WieApp {
     mouse_buttons: u16,
     /// Last reported cursor position in client coords (x, y).
     cursor_pos: (f64, f64),
+    /// The guest HWND the last `WM_SETCURSOR` named — the "pointer is over
+    /// this window" memo, so a move inside one window does not re-send it
+    /// (Windows only re-asks when the pointer changes window or a button goes
+    /// down).
+    cursor_target: Option<u64>,
+    /// The host window with keyboard focus (`winit` `Focused(true)`), if any.
+    ///
+    /// The guest's "hide the pointer" wish only applies while a host window
+    /// owns focus: a hidden system pointer over an unfocused window cannot be
+    /// recovered without guessing where it is, so focus loss forces it visible
+    /// and focus gain restores the guest's wish (see
+    /// [`WieApp::sync_cursor_visibility`]).
+    focused_window: Option<WindowId>,
     /// Residual wheel deltas (x, y) not yet emitted as a whole 120-unit
     /// notch — macOS trackpads deliver sub-notch pixel deltas per event,
     /// and the guest wheel handlers truncate partial deltas to zero (see
@@ -828,6 +912,11 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 // first frame too — the window was just created above, so a
                 // startup restore is applied immediately.
                 self.apply_host_geometry();
+                // Same seam, host pointer: the guest's SetCursor(NULL) /
+                // ShowCursor state reaches winit here. The guest only changes
+                // it on a mode change (entering a level, opening a menu), and
+                // the per-window cache makes the unchanged case two compares.
+                self.sync_cursor_visibility();
                 #[cfg(target_os = "macos")]
                 {
                     // Mirror the guest's z-order (gated on its revision) and
@@ -1236,6 +1325,8 @@ pub fn run_gui_windowed(
         last_z_rev: None,
         mouse_buttons: 0,
         cursor_pos: (0.0, 0.0),
+        cursor_target: None,
+        focused_window: None,
         wheel_accum_x: 0.0,
         wheel_accum_y: 0.0,
         last_left_press: None,

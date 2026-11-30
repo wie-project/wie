@@ -19,7 +19,7 @@ use crate::present;
 use crate::pthread;
 use crate::seh;
 use crate::sync_obj::SyncState;
-use crate::thread::ThreadState;
+use crate::thread::{GuestThread, ThreadState};
 use crate::user32::dragdrop::DragDropState;
 
 mod d3d9;
@@ -836,9 +836,16 @@ impl WinApiState {
             ws.menu_dirty,
         );
         let synced_rev = ws.window_mirror_rev;
-        self.present()
-            .channel
-            .sync_window_mirror(windows, focus, capture, menu_dirty);
+        // The pointer flag lives on the guest threads, not in the window
+        // records — composed here so the presenter reads one plain bool.
+        let cursor_hidden = self.cursor_hidden();
+        self.present().channel.sync_window_mirror(
+            windows,
+            focus,
+            capture,
+            menu_dirty,
+            cursor_hidden,
+        );
         if let Some(ws) = self.try_window_state_mut() {
             ws.window_mirror_synced_rev = synced_rev;
         }
@@ -871,6 +878,57 @@ impl WinApiState {
     /// push, which the handler reports as the legacy `(0, 0)`).
     pub fn cursor_pos(&mut self) -> Option<(i32, i32)> {
         self.present().channel.cursor_pos()
+    }
+
+    /// The calling thread's cursor handle (`SetCursor`/`GetCursor`), or `0`
+    /// when the thread has never selected one.
+    ///
+    /// Per-thread, exactly like the Win32 thread cursor: `SetCursor` sets the
+    /// shape for the CURRENT thread. The host projection composes across
+    /// threads in [`Self::cursor_hidden`] instead of picking one, so a
+    /// worker's `SetCursor(NULL)` cannot be lost when the scheduler switches.
+    #[must_use]
+    pub fn active_cursor(&self) -> u64 {
+        self.kernel.threads.active.cursor.unwrap_or(0)
+    }
+
+    /// Record the calling thread's cursor handle (`SetCursor`) and return the
+    /// PREVIOUS one, which is what the API returns.
+    ///
+    /// The handle is stored as `Some(cursor)` even when it is `NULL`: the
+    /// guest's explicit `SetCursor(NULL)` is the documented hide, while
+    /// `None` (never called) means the class cursor still applies.
+    pub fn set_active_cursor(&mut self, cursor: u64) -> u64 {
+        self.kernel
+            .threads
+            .active
+            .cursor
+            .replace(cursor)
+            .unwrap_or(0)
+    }
+
+    /// `ShowCursor`: add `delta` to the calling thread's display counter and
+    /// return the new value (`ShowCursor` returns the new count, and the
+    /// pointer is displayed while it is `>= 0`).
+    pub fn adjust_cursor_show_count(&mut self, delta: i32) -> i32 {
+        let thread = &mut self.kernel.threads.active;
+        thread.cursor_show_count = thread.cursor_show_count.saturating_add(delta);
+        thread.cursor_show_count
+    }
+
+    /// Whether the guest has asked for the pointer to be hidden — the composed
+    /// `SetCursor(NULL)` OR `ShowCursor` count `<` 0 answer the presenter
+    /// mirrors.
+    ///
+    /// The cursor is one system object, so the answer is the union over the
+    /// guest's threads rather than whatever the ACTIVE thread happens to hold:
+    /// `active` is a single slot every thread's scheduler loop writes, and a
+    /// projection that read only it would make the pointer flicker as
+    /// scheduling moved between threads while one of them had hidden it.
+    #[must_use]
+    pub fn cursor_hidden(&self) -> bool {
+        let threads = &self.kernel.threads;
+        threads.active.cursor_hidden() || threads.by_tid.values().any(GuestThread::cursor_hidden)
     }
 
     /// Read the host-pushed mouse-button mask (Win32 `MK_*` bits: `MK_LBUTTON`

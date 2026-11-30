@@ -377,11 +377,22 @@ impl PresentChannel {
         focus: crate::handles::Hwnd,
         capture: crate::handles::Hwnd,
         menu_dirty: bool,
+        cursor_hidden: bool,
     ) {
         self.window_mirror
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(windows, focus, capture, menu_dirty);
+            .replace(windows, focus, capture, menu_dirty, cursor_hidden);
+    }
+
+    /// The guest's composed "hide the pointer" flag — host read only, a copy
+    /// (never a drain): the presenter applies it per frame and on focus
+    /// changes. A poisoned mirror reads as `false` (visible), so a broken lock
+    /// cannot leave the user without a pointer.
+    pub fn cursor_hidden(&self) -> bool {
+        self.window_mirror
+            .lock()
+            .is_ok_and(|mirror| mirror.cursor_hidden())
     }
 
     /// Run `f` over the mirrored window slice — the host accessors' read
