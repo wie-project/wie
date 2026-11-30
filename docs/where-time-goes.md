@@ -139,13 +139,36 @@ each:
 
 ## DOOM Retro (`real_exes/doomretro/`)
 
-**It publishes no frame**, with the WAD or without: 0 `frames_published` in runs
-of 30 s and 120 s, and none in a 9-minute run. There is therefore no frame time
-to quote and no frame cadence to compare with the 35 fps tic cap. Two separate
-faults are behind the earlier "needs a real window" note in
+**It publishes frames now** — 47 of them in 11.9 s of a `-iwad freedoom2.wad`
+run under `--gui`, with the `SDL_app` window created and `present_ms_last`
+0.791 ms. This section is written against the *older* tree, which published
+none, and the difference is one knob: the session was wedged inside a single
+`hv_vcpu_run` that no exit interrupted, so the pump never serviced the video
+path. Slice deadlines ([perf-backlog.md](perf-backlog.md) §8, landed after this
+table) end that run every 50 ms; the same command under `WIE_VM_PREEMPT=0`
+still publishes nothing and still ignores Ctrl+C.
+
+The original two faults are behind the earlier "needs a real window" note in
 [next.md](next.md): the guest wants `-iwad` (single dash; `--iwad` makes it call
 `GetOpenFileNameA`, whose native panel blocks the pump), and with the WAD found
-the guest still never presents.
+the guest still never presented. Both are worth keeping in mind before blaming
+the emulator — but the frame now arrives without either changing.
+
+The same command today, 11.9 s of it (compare with the baseline table below,
+which is the pre-slice tree):
+
+| Number | Value | What it is |
+| --- | ---: | --- |
+| `emu_ms` | 8 951.0 (99.4 %) | Guest execution — the video path is guest work, not handler work |
+| `handler_ms` | 52.0 (0.6 %) | Was 527.3, most of it the `Sleep`-under-the-lock shape that `e27fbff` moved out |
+| VM runs | 5 825 171 in 8 109.7 ms | 1.39 µs per run; not comparable with the 0.92 µs below, because the guest is now doing video work instead of faulting |
+| Unit entries | 5 822 171 | 1.00 runs per entry: the sentinel storm is gone |
+| Units translated | 1 017 in 96.4 ms | 0.8 % of wall |
+| Guard faults | **0** | `60c4ae4`'s inline test, confirmed on the guest that motivated it |
+| Demand faults | 976 | unchanged |
+| Evictions | 22 | ~1.8/s, still peer invalidation |
+| Slices | 45 | ~3.8/s, only the runs that would otherwise never return |
+| `host_stops` | 85 044 (36 411 noisy, 6 111 charged) | API stops |
 
 What the run costs anyway, 12 s of it:
 
@@ -198,12 +221,18 @@ The 492 ms lock wait in the table above was the `Sleep`-under-the-lock shape and
 went with `e27fbff`, so a parked guest no longer stalls the presenter; the
 `handler_ms` figure is now that much smaller. Everything below is still open.
 
-1. **Get a frame.** Until DOOM publishes one, no game measurement exists: find
-   why the guest's first present never happens (start from the video/`BitBlt`
-   and D3D9 handlers, and from what the guest does in the ≥2 s unit — a
-   `WIE_VM_TRACE` of that window names the RIP).
-2. **Inline the `ret` sentinel test** so an unmatched `ret` is a branch, not a
-   fault: 40 % of exits (`vm/cpu_engine.rs:1214`).
+1. ~~**Get a frame.**~~ — **LANDED, and the cause was item 3**: the guest was
+   not stuck in the video handlers, it was stuck inside one uninterruptible
+   run, so the pump never serviced the present path. With slice deadlines the
+   same command publishes **47 frames in 11.9 s** (`present_ms_last` 0.791 ms)
+   and exits on Ctrl+C. The Dock tile test is now a real one too: the guest's
+   icon has always been applied at startup (`gui/identity.rs`, logged as
+   `Dock tile set … read back at the icon's size`, 256×256 for DOOM)، but the
+   window that makes the tile worth looking at only existed once the guest
+   stopped being wedged.
+2. ~~**Inline the `ret` sentinel test** so an unmatched `ret` is a branch, not a
+   fault~~ — **LANDED (`60c4ae4`)**, and confirmed here: **0 guard faults** in
+   the run that measured 64 189 of them.
 3. ~~**Make a step preemptible.**~~ — **LANDED**: every leg arms the vCPU's
    virtual timer for a 50 ms deadline (`Vm::arm_slice`, `vm/hv.rs`) and its
    activation ends the run as `Exit::Slice` with the vCPU parked on the next

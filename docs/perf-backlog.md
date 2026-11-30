@@ -34,7 +34,7 @@ on `feat/vm-translator`.
 | Focus read from the mirror (`7aaed1e`) | key/wheel/raw-input handlers no longer take the WinAPI state lock for focus |
 | Spare-buffer pool for present hand-backs (`f8a34db`) | no per-frame `vec![0; n]` alloc + memset when the host holds the previous frame |
 | `vm:` counters in the `WIE_RUNTIME_PROFILE` report (`320e56a`) | VM boundary counters no longer need `WIE_VM_STATS=1` (`run_ns` still gated — see `VmStats`) |
-| Slice deadlines in translated code (vtimer, `arm_slice`) | an exit-less loop is interruptible again: Ctrl+C on a `for(;;){}` guest lands in **0.13 s** (was a hang needing `kill -9`); `long_loop` unchanged at ~109 ms, 2 slices |
+| Slice deadlines in translated code (vtimer, `arm_slice`) | an exit-less loop is interruptible again: Ctrl+C on a `for(;;){}` guest lands in **0.13 s** (was a hang needing `kill -9`); `long_loop` unchanged at ~109 ms, 2 slices. It also got DOOM Retro its first frame — see [where-time-goes.md](where-time-goes.md) |
 | Adaptive acquisition of the shared WinAPI lock (`lock_timed`) | `mt_stress` lock wait **9.84 → 0.83–1.11 ms**, wall **26.9 → 19–20 ms** (5 runs), presenter wait unchanged at 0.00 |
 | Headless link line: `gui` cargo feature (`a4452f8`) | headless `otool -L` 16 frameworks → 3; `wie --help` −1.1 ms; **gui is ON by default** — the opt-out is `--no-default-features` |
 

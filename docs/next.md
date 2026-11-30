@@ -30,8 +30,10 @@ What exists today is in [status.md](status.md) and
 
 ## Verification
 
-- **Games are not verified on the VM.** DOOM Retro exits at once headless; it
-  needs a run in a real window.
+- **One game is verified on the VM, the rest are not.** DOOM Retro runs in a
+  real window: 47 frames in 11.9 s of `-iwad freedoom2.wad` under `--gui`, and
+  Ctrl+C stops it. It used to publish nothing because it was wedged inside one
+  uninterruptible run (see [where-time-goes.md](where-time-goes.md)).
 - **In-process tests run on the JIT.** Only the signed `wie` binary can open the
   VM, so `cargo nextest` test binaries fall back. The micro-suite is the VM's
   end-to-end gate. CI runners without a hypervisor fall back too.
