@@ -1010,7 +1010,7 @@ mod tests {
     fn a_ret_tests_the_shadow_sp_before_its_pop() {
         // `add x23, sp, #0`, then `sub x23, x23, x19` (the loaded top).
         let from_sp = asm::add_sub_imm(true, false, false, GUARD, 31, 0);
-        let minus_top = asm::add_sub(true, false, false, GUARD, GUARD, IMM, 0);
+        let minus_top = asm::add_sub(true, true, false, GUARD, GUARD, IMM, 0);
         let unit = unit(&[0xc3]);
         assert!(
             unit.contains(&from_sp),
