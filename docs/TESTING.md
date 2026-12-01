@@ -35,7 +35,7 @@ exactly the case it exists to report. 39 notepad-backed GUI tests once passed in
 [docs/testing-model.md](testing-model.md#real-guests-a-skip-that-reported-pass).
 
 ```sh
-./scripts/fetch.sh --list     # 7za, 2048, notepad, doomretro
+./scripts/fetch.sh --list     # 7za, 2048, notepad, doomretro, freedoom
 ```
 
 The one documented escape hatch is `WIE_ALLOW_MISSING_GUESTS=1`, which restores

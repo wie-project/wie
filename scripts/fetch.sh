@@ -10,14 +10,24 @@
 #   7za       — 7-Zip Extra x64 console PE        [curl + p7zip]
 #   2048      — mevdschee/2048.c terminal game    [curl + mingw-w64]
 #   notepad   — katahiromz/RNotepad               [git + cmake + mingw-w64]
-#   doomretro — DOOM Retro v6.3 win64 (SDL2/GL)   [curl + unzip]
+#   doomretro — DOOM Retro win64 build (SDL2/GL)  [curl + unzip]
+#   freedoom  — FreeDoom IWADs for it             [curl + unzip]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/real_exes"
 
+# Pinned release versions, used by the two release downloads below. Nothing here
+# asks for "latest": a fixture that changes under the tests is not a fixture,
+# which is the same reason the micro-exes are tracked in git and these are not.
+DOOMRETRO_VERSION=6.3
+FREEDOOM_VERSION=0.13.0
+
 usage() {
-  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+  # The comment block above, minus the shebang and the `set -eu` line that ends
+  # it. Delimited by that marker rather than by line numbers: the numbers used
+  # to be here, and the last edit to the app list silently truncated --help.
+  sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------- 7-Zip
@@ -166,31 +176,150 @@ fetch_notepad() {
   file "$DEST/notepad.exe"
 }
 
+# --------------------------------------------------------- release assets
+# Shared by the two release downloads below. The version is pinned above; the
+# expected hash is read from the release itself, because GitHub publishes
+# `assets[].digest` as `sha256:<hex>`. That is what keeps the pin honest without
+# a hand-copied constant: bumping the version cannot leave a stale hash behind,
+# and an asset that changed upstream fails the fetch instead of quietly becoming
+# the next test input.
+api_get() {
+  # $1 url. Uses $GITHUB_TOKEN when the environment has one: CI does, and an
+  # authenticated call is not bound by the 60/hour anonymous rate limit.
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$1"
+  else
+    curl -fsSL "$1"
+  fi
+}
+
+release_asset_sha256() {
+  # $1 owner/repo, $2 tag, $3 asset name -> the asset's sha256, bare hex.
+  local json
+  json="$(api_get "https://api.github.com/repos/$1/releases/tags/$2")"
+  ASSET="$3" JSON="$json" python3 -c '
+import json, os, sys
+
+name = os.environ["ASSET"]
+for asset in json.loads(os.environ["JSON"]).get("assets", []):
+    if asset["name"] == name:
+        digest = asset.get("digest") or ""
+        if not digest.startswith("sha256:"):
+            sys.exit("%s has no sha256 digest in that release" % name)
+        print(digest[len("sha256:"):])
+        break
+else:
+    sys.exit("no asset named %s in that release" % name)
+'
+}
+
+release_checksum_sha256() {
+  # $1 owner/repo, $2 tag, $3 the release's CHECKSUM asset, $4 the file it names.
+  # Needed where the release predates `assets[].digest` (FreeDoom v0.13.0 is
+  # from 2024). The asset is a BSD-style list — `SHA256 (name) = <hex>` — inside
+  # a PGP-signed message. The signature is left unchecked: what matters here is
+  # that the hash travels with the release instead of being copied into this
+  # file, which is the whole point of not pinning a constant.
+  local body
+  body="$(api_get "https://github.com/$1/releases/download/$2/$3")"
+  printf '%s\n' "$body" | awk -v f="$4" '$1 == "SHA256" && $2 == "(" f ")" { print $4 }'
+}
+
+verify_sha256() {
+  # $1 file, $2 expected hex, $3 label for the messages.
+  local got
+  if [[ -z "$2" ]]; then
+    echo "error: $3 — the release published no sha256 to check against" >&2
+    return 1
+  fi
+  got="$(shasum -a 256 "$1" | awk '{print $1}')"
+  if [[ "$got" != "$2" ]]; then
+    echo "error: $3 checksum mismatch" >&2
+    echo "  expected $2" >&2
+    echo "  got      $got" >&2
+    echo "  the release asset was replaced upstream, or the download truncated" >&2
+    return 1
+  fi
+  echo "$3 verified (sha256 ${got:0:12}…)"
+}
+
 # ------------------------------------------------------------ DOOM Retro
 fetch_doomretro() {
-  # One-time setup: download the DOOM Retro v6.3 win64 bundle (game exe +
-  # WAD + SDL2/SDL2_mixer + audio codecs) into real_exes/doomretro/.
-  # Requires: curl, unzip.
+  # One-time setup: download the pinned DOOM Retro win64 bundle (game exe +
+  # its own resource WAD + SDL2/SDL2_mixer + audio codecs) into
+  # real_exes/doomretro/. Requires: curl, unzip, python3.
+  #
+  # The bundle ships no Doom IWAD — `doomretro.wad` is the game's resource file,
+  # not a map set — so it cannot boot on its own. `./scripts/fetch.sh freedoom`
+  # puts the free ones beside it.
+  FORCE="${1:-}"
   DIR="$DEST/doomretro"
-  if [[ -f "$DIR/doomretro.exe" ]]; then
-    echo "doomretro already present at $DIR/doomretro.exe"
+  ASSET="doomretro-${DOOMRETRO_VERSION}-win64.zip"
+
+  if [[ -f "$DIR/doomretro.exe" && "$FORCE" != "--force" ]]; then
+    echo "doomretro already present at $DIR/doomretro.exe (pass --force to re-fetch)"
     file "$DIR/doomretro.exe"
     exit 0
   fi
 
-  mkdir -p "$DIR"
   TMP="/tmp/doomretro-$$"
-  mkdir -p "$TMP"
+  mkdir -p "$TMP" "$DIR"
 
-  curl -fL -o "$TMP/doomretro.zip"     "https://github.com/bradharding/doomretro/releases/download/v6.3/doomretro-6.3-win64.zip"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/bradharding/doomretro/releases/download/v${DOOMRETRO_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 bradharding/doomretro "v${DOOMRETRO_VERSION}" "$ASSET")" \
+    "DOOM Retro $DOOMRETRO_VERSION"
 
-  unzip -q "$TMP/doomretro.zip" -d "$DIR"
-
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
   rm -rf "$TMP"
 
   echo "downloaded:"
   file "$DIR/doomretro.exe"
-  echo "note: needs a Doom WAD (doom1.wad etc.) next to the exe to actually run"
+  # doomretro.wad comes in the bundle and is loaded automatically, but it is a
+  # PWAD (DEHACKED + replacement graphics, no maps), so it cannot stand in for
+  # the IWAD the engine boots from.
+  echo "note: doomretro.wad ships here and is auto-loaded, but it is a PWAD with no"
+  echo "      maps — the engine still needs an IWAD: one you own (-iwad doom.wad),"
+  echo "      or ./scripts/fetch.sh freedoom"
+}
+
+# --------------------------------------------------------------- FreeDoom
+fetch_freedoom() {
+  # The free IWADs DOOM Retro needs to boot, next to its exe: freedoom1.wad
+  # stands in for DOOM.WAD, freedoom2.wad for DOOM2.WAD (the one
+  # docs/perf-doom.md and docs/where-time-goes.md run with). FreeDoom is a
+  # from-scratch replacement for Doom's art, levels and sound, so no commercial
+  # WAD is needed to reproduce those measurements.
+  FORCE="${1:-}"
+  DIR="$DEST/doomretro"
+  ASSET="freedoom-${FREEDOOM_VERSION}.zip"
+
+  if [[ -f "$DIR/freedoom2.wad" && "$FORCE" != "--force" ]]; then
+    echo "freedoom already present at $DIR/freedoom2.wad (pass --force to re-fetch)"
+    exit 0
+  fi
+
+  TMP="/tmp/freedoom-$$"
+  mkdir -p "$TMP" "$DIR"
+
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/freedoom/freedoom/releases/download/v${FREEDOOM_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_checksum_sha256 freedoom/freedoom "v${FREEDOOM_VERSION}" \
+        "freedoom-${FREEDOOM_VERSION}-CHECKSUM" "$ASSET")" \
+    "FreeDoom $FREEDOOM_VERSION"
+
+  # The archive also holds the manuals (two PDFs per language) that are not test
+  # input, so name the two members instead of unpacking all 24 MB.
+  unzip -q -o -j "$TMP/$ASSET" \
+    "freedoom-${FREEDOOM_VERSION}/freedoom1.wad" \
+    "freedoom-${FREEDOOM_VERSION}/freedoom2.wad" \
+    -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  ls -lh "$DIR/freedoom1.wad" "$DIR/freedoom2.wad"
 }
 
 # ------------------------------------------------------------------ main
@@ -211,7 +340,8 @@ main() {
       echo "  7za      — 7-Zip Extra x64 console PE        [curl + p7zip]"
       echo "  2048     — mevdschee/2048.c terminal game    [curl + mingw-w64]"
       echo "  notepad  — katahiromz/RNotepad               [git + cmake + mingw-w64]"
-      echo "  doomretro — DOOM Retro v6.3 win64 (SDL2/GL)   [curl + unzip]"
+      echo "  doomretro — DOOM Retro v$DOOMRETRO_VERSION win64 (SDL2/GL)  [curl + unzip]"
+      echo "  freedoom — FreeDoom v$FREEDOOM_VERSION IWADs (freedoom1/2.wad)  [curl + unzip]"
       echo
       echo "Fetch one:  ./scripts/fetch.sh <app>"
       exit 0
@@ -226,7 +356,10 @@ main() {
       fetch_notepad
       ;;
     doomretro | doom)
-      fetch_doomretro
+      fetch_doomretro "$force"
+      ;;
+    freedoom | freedoom2)
+      fetch_freedoom "$force"
       ;;
     *)
       echo "Error: unknown app '$app'" >&2
