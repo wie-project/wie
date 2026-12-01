@@ -1120,6 +1120,45 @@ impl VmCpu {
 unsafe impl Send for VmCpu {}
 
 impl CpuEngine for VmCpu {
+    fn mem_reclaim_host_maps(&mut self) -> usize {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        /// Minimum spacing between two passes, in ms. One pass is two
+        /// `mprotect`s per large arena (~3 ms for 2 GiB of address space), and
+        /// the next host touch re-faults only the pages it needs.
+        const INTERVAL_MS: u64 = 1000;
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            !matches!(
+                std::env::var("WIE_HOST_RECLAIM").as_deref().map(str::trim),
+                Ok("0" | "false" | "off" | "no")
+            )
+        }) {
+            return 0;
+        }
+        let now = u64::try_from(
+            EPOCH
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let last = LAST_MS.load(Ordering::Relaxed);
+        if now < last.saturating_add(INTERVAL_MS)
+            || LAST_MS
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return 0;
+        }
+        // The write lock excludes every other thread's `GuestMemory` access
+        // for the PROT_NONE window.
+        let mem = Arc::clone(&self.mem);
+        lock_wr(&mem).reclaim_host_maps()
+    }
+
     fn mem_map(&mut self, address: u64, size: usize, perms: RwxPerms) -> Result<(), CpuError> {
         {
             let mem = Arc::clone(&self.mem);

@@ -270,6 +270,7 @@ merely *mentions* a dead knob does not keep its row alive.
 | --- | --- |
 | `WIE_CPU=jit` \| `iced` \| `vm` | CPU backend (default **vm** on Apple silicon, else jit); `vm` needs the hypervisor entitlement |
 | `WIE_MPROTECT=0` | Disable optional host `mprotect` dual-protection (SPC remains on) |
+| `WIE_HOST_RECLAIM=0` | VM backend: stop the 1 s pass that drops host mappings of guest arenas (footprint -75 MB on DOOM Retro; guest data is untouched) |
 | `WIE_JIT_MEM=sticky` \| `pin` \| `slow` | JIT mem lower (default **sticky** = direct-mapped refill-table IR + stack pin; the mode name is historical — the inline structure has not been a 2-way sticky cascade since the refill table landed; `pin` adds top-2 data-pin IR ahead of the helper — measured **22–25 % slower** on `7za h`/`x`, 6/6 pairs, so it is opt-in; `slow` = helper-only oracle). Bisect a suspected memory-lowering miscompile with `slow` |
 | `WIE_JIT_MEM_TRACE=1` | Dump helper mem-path histogram on finalize |
 | `WIE_JIT_OPCODE_HISTO=1` | Sample an opcode histogram over the iced residue (top 60 mnemonics), appended to the `WIE_RUNTIME_PROFILE` report. Set it together with `WIE_RUNTIME_PROFILE` and SIGINT a long-running target to see which instructions keep escaping the JIT. Capture long-running targets only — micro-exes exit in milliseconds and the SIGINT path never arms |

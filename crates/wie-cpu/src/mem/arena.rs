@@ -737,6 +737,39 @@ impl ArenaSet {
     /// while Darwin's host page is 16 KiB, so every `madvise` returned EINVAL,
     /// the error was discarded, and `MEM_DECOMMIT` never released anything on
     /// macOS — it only re-zeroed pages that stayed resident.
+    pub(super) fn reclaim_host_maps(&mut self) -> usize {
+        /// Small arenas are not worth two syscalls.
+        const MIN_ARENA: usize = 1 << 20;
+        let arenas = self.write_arenas();
+        let mut cycled = 0_usize;
+        for arena in arenas.iter() {
+            // An arena with a tightened frame keeps per-frame protections the
+            // blanket restore below would erase.
+            if arena.size < MIN_ARENA || arena.host.is_null() || !arena.host_prot.is_empty() {
+                continue;
+            }
+            let base = arena.host.cast::<libc::c_void>();
+            // SAFETY: `base`/`size` are exactly this live arena's mapping, and
+            // the caller holds the exclusive memory lock, so no host thread
+            // dereferences it while it is PROT_NONE. Dropping the host mapping
+            // is what removes the page's second footprint charge; the pages and
+            // their contents stay with the hypervisor.
+            #[allow(unsafe_code)]
+            unsafe {
+                if libc::mprotect(base, arena.size, libc::PROT_NONE) != 0 {
+                    continue;
+                }
+                // Restoring the arena default (RW) cannot fail for a range we
+                // just changed; if it somehow does, nothing safe remains.
+                if libc::mprotect(base, arena.size, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+                    std::process::abort();
+                }
+            }
+            cycled += arena.size;
+        }
+        cycled
+    }
+
     pub(super) fn discard_range(&mut self, address: u64, size: usize) -> Result<(), CpuError> {
         if size == 0 {
             return Ok(());
@@ -885,7 +918,8 @@ mod tests {
         let mut set = ArenaSet::new();
         let (addr, end) = check_map_args(0x60_0000, 0x40_0000).expect("args");
         set.map_range(addr, end, 0x40_0000, 7).expect("map");
-        set.write(0x60_0000, &[0xAB; 0x20_0000]).expect("dirty pages");
+        set.write(0x60_0000, &[0xAB; 0x20_0000])
+            .expect("dirty pages");
 
         // Deliberately NOT host-page aligned at either end.
         let start: u64 = 0x60_1234;

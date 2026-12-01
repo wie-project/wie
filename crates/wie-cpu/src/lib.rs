@@ -311,6 +311,17 @@ pub trait CpuEngine: Send {
         false
     }
 
+    /// Drop the host-side page mappings that host reads/writes of guest memory
+    /// left behind, returning how many bytes of address space were cycled.
+    ///
+    /// Only the VM backend needs it: its guest pages are owned by the
+    /// hypervisor, and every page the host also touches is counted twice in the
+    /// process footprint until the host mapping goes away. The data survives.
+    /// Rate-limited and a no-op elsewhere.
+    fn mem_reclaim_host_maps(&mut self) -> usize {
+        0
+    }
+
     /// Guest memory generation epoch (TLB / pin invalidation). Default `0`.
     fn mem_generation(&self) -> u64 {
         0
@@ -572,6 +583,9 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
     fn mem_fill(&mut self, address: u64, byte: u8, len: usize) -> bool {
         (**self).mem_fill(address, byte, len)
+    }
+    fn mem_reclaim_host_maps(&mut self) -> usize {
+        (**self).mem_reclaim_host_maps()
     }
     fn mem_generation(&self) -> u64 {
         (**self).mem_generation()
