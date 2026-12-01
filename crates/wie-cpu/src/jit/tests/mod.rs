@@ -12,6 +12,7 @@ mod chain_tests;
 mod cmpxchg_tests;
 mod code_cache_tests;
 mod code_inv_tests;
+mod div_mul_oracle_tests;
 mod flag_consumer_tests;
 mod frame_entry_tests;
 mod gs_teb_tests;

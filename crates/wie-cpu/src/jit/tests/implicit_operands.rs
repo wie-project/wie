@@ -81,6 +81,14 @@ const CMPXCHG32: [u8; 3] = [0x0F, 0xB1, 0xD1];
 /// `xadd ecx, edx` — implicit flags only, no implicit register.
 const XADD32: [u8; 3] = [0x0F, 0xC1, 0xD1];
 
+/// `imul ecx` — the one-operand form: `EDX:EAX = EAX * ECX`, the accumulator
+/// read and the pair written without being named. Admitted to the JIT after the
+/// table's first three entries, and shipped with exactly the bug this file
+/// exists for until the entry below was added: EAX=1, ECX=1 gave EAX=1 on the
+/// interpreter and EAX=0 on the JIT.
+const IMUL32: [u8; 2] = [0xF7, 0xE9];
+
+const ID_IMUL32: u64 = 8;
 const ID_DIV32: u64 = 0;
 const ID_IDIV32: u64 = 1;
 const ID_DIV64: u64 = 2;
@@ -231,11 +239,13 @@ fn implicit_cases() -> Vec<ImplicitCase> {
             gprs(5, 7, u64::MAX),
             true,
         ),
-        // 64-bit forms are NOT compiled: `div_is_lowerable` admits only a
-        // size-4 register divisor, so a qword `div` correctly falls back to the
-        // interpreter even though `lower_div` has a host-helper path for it. That
-        // is a coverage gap in `block.rs`, not a correctness one, and closing it is
-        // out of scope here — so these cases pin the *result* only.
+        // 64-bit REGISTER forms are NOT compiled: `div_is_lowerable` admits only a
+        // size-4 register divisor, so a qword `div rcx` falls back to the
+        // interpreter, and these cases pin the *result* only. The 64-bit MEMORY
+        // form (`div qword [rsi]`) IS compiled, through the `wie_div64` helper —
+        // that is where the `remainder | quotient` bug lived and why nothing here
+        // saw it. `div_mul_oracle_tests` sweeps those forms against the
+        // interpreter and asserts they really compiled.
         div("div64", &DIV64, ID_DIV64, gprs(100, 7, 0), false),
         // A 64-bit dividend that does not fit in 32 bits: 2^64 + 5 over 7, which
         // only a 128-bit intermediate can compute. This is the case that proves
@@ -260,6 +270,50 @@ fn implicit_cases() -> Vec<ImplicitCase> {
             gprs(100, 7, u64::MAX),
             false,
         ),
+        // imul r/m32: 7 * 6 = 42, EDX = 0.
+        ImplicitCase {
+            label: "imul32",
+            op: &IMUL32,
+            id: ID_IMUL32,
+            gpr: gprs(7, 6, 0xdead_beef),
+            want: {
+                let mut w = gprs(7, 6, 0xdead_beef);
+                w[0] = 42;
+                w[2] = 0;
+                w
+            },
+            must_compile: true,
+        },
+        // -2 * 3 = -6: EAX = 0xfffffffa, EDX = 0xffffffff (zero-extended).
+        ImplicitCase {
+            label: "imul32-neg",
+            op: &IMUL32,
+            id: ID_IMUL32,
+            gpr: gprs(0xffff_fffe, 3, 0),
+            want: {
+                let mut w = gprs(0xffff_fffe, 3, 0);
+                w[0] = 0xffff_fffa;
+                w[2] = 0xffff_ffff;
+                w
+            },
+            must_compile: true,
+        },
+        // 0x7fffffff * 0x10 = 0x7_ffff_fff0: the high half is non-zero, so a
+        // lowering that wrote only EAX (or only the low 32 bits of the product)
+        // is caught.
+        ImplicitCase {
+            label: "imul32-high",
+            op: &IMUL32,
+            id: ID_IMUL32,
+            gpr: gprs(0x7fff_ffff, 0x10, 0),
+            want: {
+                let mut w = gprs(0x7fff_ffff, 0x10, 0);
+                w[0] = 0xffff_fff0;
+                w[2] = 0x7;
+                w
+            },
+            must_compile: true,
+        },
         ImplicitCase {
             label: "cmpxchg32",
             op: &CMPXCHG32,
@@ -398,7 +452,11 @@ fn every_mnemonic_in_the_table_is_still_lowered_by_the_jit() {
         assert!(
             matches!(
                 insn.mnemonic(),
-                Mnemonic::Div | Mnemonic::Idiv | Mnemonic::Cmpxchg | Mnemonic::Xadd
+                Mnemonic::Div
+                    | Mnemonic::Idiv
+                    | Mnemonic::Imul
+                    | Mnemonic::Cmpxchg
+                    | Mnemonic::Xadd
             ),
             "{}: no longer one of the table's mnemonics — update the table",
             case.label
@@ -439,4 +497,27 @@ fn every_div_case_discriminates_a_zero_dividend() {
             case.label
         );
     }
+}
+
+/// Same discipline for the one-operand `imul` cases: with EAX replaced by the
+/// `iconst 0` placeholder the product is 0, so each seeded case must expect a
+/// non-zero EAX or it could not tell a real read from the placeholder.
+#[test]
+fn every_imul_case_discriminates_a_zero_accumulator() {
+    let mut seen = 0;
+    for case in implicit_cases() {
+        let mut dec = Decoder::with_ip(64, case.op, CODE_DECODE, DecoderOptions::NONE);
+        if dec.decode().mnemonic() != Mnemonic::Imul {
+            continue;
+        }
+        seen += 1;
+        assert_ne!(
+            (case.want[0], case.want[2]),
+            (0, 0),
+            "{}: a zeroed accumulator gives the same answer, so this case cannot \
+             detect the missing implicit operand",
+            case.label
+        );
+    }
+    assert_eq!(seen, 3, "the imul cases are part of the table");
 }
