@@ -162,6 +162,13 @@ pub struct SurfaceFrame {
     /// "nothing recorded" as full, because a direct full-surface writer (the
     /// D3D9 Present handler) cannot be distinguished from a no-op cycle.
     pub region: Option<IRect>,
+    /// Publish generation this frame belongs to (`PresentState::generation`).
+    ///
+    /// Consumers that must answer "is this the same frame I already handled?"
+    /// compare this id instead of the `pixels` Arc pointer: an identity check
+    /// forces them to keep the previous Arc alive as a reference, which pins a
+    /// full frame buffer and defeats the zero-copy hand-back.
+    pub generation: u64,
 }
 
 impl SurfaceFrame {
@@ -284,6 +291,9 @@ pub struct PresentChannel {
     inner: Mutex<ChannelInner>,
     published_seq: AtomicU64,
     taken_seq: AtomicU64,
+    /// Incremented once per HWND when its first frame is published, so the
+    /// host presenter knows to re-run window reconciliation without polling.
+    first_frame_rev: AtomicU64,
     present_enqueued: AtomicU64,
     /// Wave 2 slice 2: the D3D9 command-capture pipeline — latest-wins flush
     /// slot, handback slot, replay counters. Own mutex inside, so a flush
@@ -347,6 +357,7 @@ impl PresentChannel {
             }),
             published_seq: AtomicU64::new(0),
             taken_seq: AtomicU64::new(0),
+            first_frame_rev: AtomicU64::new(0),
             present_enqueued: AtomicU64::new(0),
             capture: stream::CapturePipeline::new(),
             window_mirror: Mutex::new(window_mirror::WindowMirror::default()),
@@ -579,9 +590,25 @@ impl PresentChannel {
                 )
                 .map(|slot| slot.frame)
         };
+        let is_first_for_hwnd = prev.is_none();
+        if is_first_for_hwnd {
+            self.first_frame_rev.fetch_add(1, Ordering::Release);
+        }
         let prev_seq = self.published_seq.fetch_add(1, Ordering::Relaxed);
         let taken = self.taken_seq.load(Ordering::Relaxed);
-        (prev, taken >= prev_seq)
+        (prev, is_first_for_hwnd || taken >= prev_seq)
+    }
+
+    /// Whether at least one frame has been published for `hwnd`.
+    #[must_use]
+    pub fn has_frame(&self, hwnd: crate::handles::Hwnd) -> bool {
+        self.lock_inner().latest.contains_key(&hwnd)
+    }
+
+    /// Monotonic revision bumped whenever an HWND publishes its first frame.
+    #[must_use]
+    pub fn first_frame_rev(&self) -> u64 {
+        self.first_frame_rev.load(Ordering::Acquire)
     }
 
     /// Take the latest frame for `hwnd`, if any — the presenter's per-frame
@@ -703,6 +730,14 @@ impl Default for PresentChannel {
 }
 
 /// Manages per-window compositing surfaces and frame publishing.
+/// A publish generation for a frame that does not come from
+/// [`PresentState::publish`] (the D3D9 capture stream). Unique per frame, so
+/// the host's "same generation = same pixels" skip can never fire on it.
+pub(crate) fn next_stream_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct PresentState {
     /// Persistent composite surface per HWND (scratch buffer for accumulating blits).
     ///
@@ -1203,6 +1238,7 @@ impl PresentState {
             height,
             pixels,
             background_color,
+            generation: self.generation,
             region,
         };
         if let Some(record) = self.record.as_mut() {

@@ -73,6 +73,31 @@ struct StagingFrame {
     bind_group: wgpu::BindGroup,
 }
 
+/// The persistent CPU→GPU frame upload buffer.
+///
+/// `Queue::write_texture` and `write_buffer` each allocate a **fresh** GPU
+/// staging buffer per call (wgpu-core's `StagingBuffer`) that is released only
+/// when the submission completes, so a 30 fps 1726×1146 guest kept several
+/// 7.6 MB copies alive. One mapped buffer, reused every frame, holds one frame.
+struct UploadBuffer {
+    buffer: wgpu::Buffer,
+    /// Allocation size in bytes; grows when the frame (or its 256-aligned
+    /// pitch) does.
+    capacity: u64,
+    /// True while the buffer is CPU-mapped for the next write.
+    mapped: bool,
+}
+
+/// One staged frame awaiting its `copy_buffer_to_texture`.
+struct PendingUpload {
+    buffer: wgpu::Buffer,
+    bytes_per_row: u32,
+    origin_x: u32,
+    origin_y: u32,
+    width: u32,
+    height: u32,
+}
+
 /// Whether a [`WgpuPresenter::present`] call actually drew the frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PresentOutcome {
@@ -113,16 +138,13 @@ pub(crate) struct WgpuPresenter {
     max_tex_dim: u32,
     /// Guest-frame staging texture (frame-sized), recreated on size change.
     staging: Option<StagingFrame>,
-    /// The frame content currently staged in `staging` — the pixels Arc plus
-    /// the frame size. A present whose surface acquire skipped the frame is
-    /// retried by the app (it re-requests the redraw) with the SAME pixels
-    /// Arc; the Arc + size compare skips the re-upload on that retry so the
-    /// event-loop thread is not pinned re-copying a frame it already holds.
-    /// The compare is sound because this entry keeps the compared-to
-    /// allocation alive (the same keep-alive contract as the app's
-    /// `last_presented_pixels`) and the size check covers a staging
-    /// recreation.
-    last_uploaded: Option<(Arc<Vec<u32>>, u32, u32)>,
+    /// Generation + size of the frame currently staged in `staging`. A present
+    /// whose surface acquire skipped the frame is retried by the app (it
+    /// re-requests the redraw) with the SAME published frame, so the
+    /// generation matches and the re-upload is skipped — without holding the
+    /// pixels Arc, which would pin a full frame buffer and defeat the
+    /// zero-copy hand-back in `ensure_surface`.
+    last_uploaded: Option<(u64, u32, u32)>,
     /// Generation-gap fallback: `true` when the staging texture may NOT hold
     /// the full previous frame, so the NEXT upload must be a full-frame copy
     /// regardless of the frame's region. A frame's region is relative to the
@@ -137,6 +159,8 @@ pub(crate) struct WgpuPresenter {
     /// state of region uploads allocates nothing. Full frames on a 64-padded
     /// surface never touch it (zero-copy borrow path).
     upload_scratch: Vec<u8>,
+    /// Persistent GPU-side frame upload buffer (see [`UploadBuffer`]).
+    upload: Option<UploadBuffer>,
 }
 
 impl WgpuPresenter {
@@ -209,7 +233,10 @@ impl WgpuPresenter {
             height: window.inner_size().height.max(1).min(max_tex_dim),
             // Fifo = vsync, the blocking-present equivalent.
             present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
+            // Drives `CAMetalLayer.maximumDrawableCount = latency + 1`: 2 keeps
+            // one drawable of pipelining and drops the third, which at a
+            // 3420x2214 retina window is 29.6 MB of IOSurface (measured).
+            desired_maximum_frame_latency: 1,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
         };
@@ -304,6 +331,7 @@ impl WgpuPresenter {
             last_uploaded: None,
             force_full: false,
             upload_scratch: Vec::new(),
+            upload: None,
         })
     }
 
@@ -386,9 +414,44 @@ impl WgpuPresenter {
             pixels,
             background_color,
             region,
+            generation,
         } = frame;
         let frame_w = frame_w_raw.max(1);
         let frame_h = frame_h_raw.max(1);
+        // Acquire BEFORE staging anything. `write_texture` allocates a fresh
+        // staging buffer per call and only a `submit` releases it, so uploading
+        // a frame for a present that will not draw (an occluded or timed-out
+        // window skips the acquire) pins ~8 MB of staging buffer per retry —
+        // the unbounded growth an occluded DOOM window showed (648 MB -> 3.4 GB
+        // in six seconds). A skipped present now costs one failed acquire.
+        let stex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(stex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(stex) => stex,
+            // Nothing to draw — the frame is NOT presented. Report it so the
+            // caller re-requests the redraw and retries this same frame; the
+            // upload-skip below makes the retry cheap.
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                tracing::debug!(target: "wiegui", "surface acquire skipped (timeout/occluded)");
+                return Ok(PresentOutcome::NotDrawn { retry: true });
+            }
+            // The surface geometry changed; reconfigure and let the retried
+            // redraw re-acquire.
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.resize(window_w, window_h);
+                return Ok(PresentOutcome::NotDrawn { retry: true });
+            }
+            // Lost — recreate the surface from the window and reconfigure.
+            wgpu::CurrentSurfaceTexture::Lost => {
+                self.recreate_surface()?;
+                return Ok(PresentOutcome::NotDrawn { retry: true });
+            }
+            // Persistent misconfiguration: re-requesting would spin forever.
+            wgpu::CurrentSurfaceTexture::Validation => {
+                tracing::debug!(target: "wiegui", "surface acquire validation error; skipping frame");
+                return Ok(PresentOutcome::NotDrawn { retry: false });
+            }
+        };
+
 
         // Recreate the staging texture when the guest frame size changed. A
         // fresh texture is blank — the upload must cover it fully.
@@ -400,7 +463,12 @@ impl WgpuPresenter {
             self.staging = Some(self.make_staging(frame_w, frame_h)?);
             self.force_full = true;
         }
-        let staging = self.staging.as_ref().context("staging texture")?;
+        // Clone the two handles (wgpu handles are refcounted) so the upload
+        // below can take `&mut self`; the texture and bind group stay alive.
+        let (staging_texture, staging_bind_group) = {
+            let staging = self.staging.as_ref().context("staging texture")?;
+            (staging.texture.clone(), staging.bind_group.clone())
+        };
 
         // Skip the re-upload when the staging texture already holds this exact
         // frame: a present whose acquire skipped is retried with the same
@@ -408,27 +476,53 @@ impl WgpuPresenter {
         // thread. The size check covers a staging recreation (the new texture
         // is blank, so a size change forces the copy). When the staging holds
         // this frame, a generation-gap flag set by a skipped present is moot.
-        let pixel_arc = Arc::clone(&pixels);
-        let already_staged = self.last_uploaded.as_ref().is_some_and(|(prev, w, h)| {
-            *w == frame_w && *h == frame_h && Arc::ptr_eq(prev, &pixel_arc)
-        });
+        let already_staged = self
+            .last_uploaded
+            .as_ref()
+            .is_some_and(|(prev, w, h)| *prev == generation && *w == frame_w && *h == frame_h);
+        let mut pending_upload: Option<PendingUpload> = None;
         if already_staged {
             self.force_full = false;
         } else {
             // A generation gap forces the whole frame; otherwise upload only
             // the published region (None region = full frame).
             let upload_region = if self.force_full { None } else { region };
-            let upload = upload_source(
+            pending_upload = self.stage_upload(
                 &pixels,
                 frame_stride,
                 frame_w,
                 frame_h,
                 upload_region,
-                &mut self.upload_scratch,
-            );
-            self.queue.write_texture(
+            )?;
+            // The pixels now live in the upload buffer; the render pass below
+            // only samples the staging texture. Release the guest Arc now
+            // instead of holding it across the render + present.
+            self.last_uploaded = Some((generation, frame_w, frame_h));
+            if upload_region.is_none() {
+                // A full upload completed — the staging equals the frame.
+                self.force_full = false;
+            }
+        }
+        drop(pixels);
+
+        let view = stex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        if let Some(upload) = pending_upload {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &upload.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(upload.bytes_per_row),
+                        rows_per_image: Some(upload.height),
+                    },
+                },
                 wgpu::TexelCopyTextureInfo {
-                    texture: &staging.texture,
+                    texture: &staging_texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: upload.origin_x,
@@ -437,105 +531,136 @@ impl WgpuPresenter {
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                upload.bytes.as_ref(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(upload.bytes_per_row),
-                    rows_per_image: Some(upload.rows),
-                },
                 wgpu::Extent3d {
                     width: upload.width,
                     height: upload.height,
                     depth_or_array_layers: 1,
                 },
             );
-            // wgpu copied the pixels into the staging buffer synchronously; the
-            // render pass below only samples the staging texture. Release the
-            // guest Arc now instead of holding it across the render + present.
-            self.last_uploaded = Some((pixel_arc, frame_w, frame_h));
-            if upload_region.is_none() {
-                // A full upload completed — the staging equals the frame.
-                self.force_full = false;
-            }
         }
-        drop(pixels);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wie blit to surface"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // Clear to the owning window's background
+                        // color (recorded on the frame by the erase
+                        // machinery; falls back to COLOR_WINDOW-white):
+                        // untouched areas of the window (e.g. behind
+                        // an unmaximized guest frame, or resize seams
+                        // the frame does not yet cover) read as the
+                        // window background rather than black. The
+                        // whole surface is redrawn every frame and the
+                        // swapchain target is transient, so a clear is
+                        // cheaper than loading the previous frame's
+                        // contents.
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: color_channel(background_color, 16),
+                            g: color_channel(background_color, 8),
+                            b: color_channel(background_color, 0),
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &staging_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        // wgpu 30 moved present from `SurfaceTexture::present()` to
+        // `Queue::present(&self, stex)` — same operation.
+        self.queue.present(stex);
+        Ok(PresentOutcome::Drawn)
+    }
 
-        match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(stex)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(stex) => {
-                let view = stex
-                    .texture
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-                let mut encoder = self
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("wie blit to surface"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                // Clear to the owning window's background
-                                // color (recorded on the frame by the erase
-                                // machinery; falls back to COLOR_WINDOW-white):
-                                // untouched areas of the window (e.g. behind
-                                // an unmaximized guest frame, or resize seams
-                                // the frame does not yet cover) read as the
-                                // window background rather than black. The
-                                // whole surface is redrawn every frame and the
-                                // swapchain target is transient, so a clear is
-                                // cheaper than loading the previous frame's
-                                // contents.
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: color_channel(background_color, 16),
-                                    g: color_channel(background_color, 8),
-                                    b: color_channel(background_color, 0),
-                                    a: 1.0,
-                                }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &staging.bind_group, &[]);
-                    pass.draw(0..3, 0..1);
+    /// Write `region` (None = the whole frame) of `pixels` into the persistent
+    /// upload buffer and return the copy to encode.
+    ///
+    /// `copy_buffer_to_texture` requires a 256-aligned `bytes_per_row`, unlike
+    /// `write_texture`, which accepts the frame's own pitch — so a frame whose
+    /// pitch is not already aligned is re-packed row by row here (the same work
+    /// wgpu did internally, minus the per-call buffer allocation).
+    fn stage_upload(
+        &mut self,
+        pixels: &[u32],
+        stride: u32,
+        frame_w: u32,
+        frame_h: u32,
+        region: Option<IRect>,
+    ) -> Result<Option<PendingUpload>> {
+        let Self {
+            device,
+            queue,
+            upload,
+            upload_scratch,
+            ..
+        } = self;
+        let src = upload_source(pixels, stride, frame_w, frame_h, region, upload_scratch);
+        if src.rows == 0 || src.width == 0 || src.height == 0 {
+            return Ok(None);
+        }
+        let aligned = u32::try_from(COPY_BYTES_PER_ROW_ALIGNMENT).unwrap_or(256);
+        let pitch = src
+            .bytes_per_row
+            .div_ceil(aligned)
+            .saturating_mul(aligned);
+        let needed = u64::from(pitch).saturating_mul(u64::from(src.rows));
+        let slot = ensure_upload_buffer(device, queue, upload, needed)?;
+        {
+            let mut view = slot
+                .buffer
+                .slice(0..needed)
+                .get_mapped_range_mut()
+                .map_err(|e| anyhow::anyhow!("map upload buffer: {e}"))?;
+            let row_dst = pitch as usize;
+            let row_src = src.bytes_per_row as usize;
+            let row_len = (src.width as usize).saturating_mul(4);
+            if row_src == row_dst {
+                // Already at the copy's pitch: one contiguous copy.
+                let len = row_dst
+                    .saturating_mul(src.rows as usize)
+                    .min(src.bytes.len())
+                    .min(needed as usize);
+                view.slice(0..len).copy_from_slice(&src.bytes[..len]);
+            } else {
+                // The frame's pitch is not 256-aligned: repack row by row into
+                // the copy's pitch (the same per-row copy wgpu did internally).
+                for row in 0..src.rows as usize {
+                    let src_start = row.saturating_mul(row_src);
+                    let Some(from) = src.bytes.get(src_start..src_start.saturating_add(row_len))
+                    else {
+                        break;
+                    };
+                    let dst_start = row.saturating_mul(row_dst);
+                    let Some(end) = dst_start
+                        .checked_add(row_len)
+                        .filter(|&end| end <= needed as usize)
+                    else {
+                        break;
+                    };
+                    view.slice(dst_start..end).copy_from_slice(from);
                 }
-                self.queue.submit(Some(encoder.finish()));
-                // wgpu 30 moved present from `SurfaceTexture::present()` to
-                // `Queue::present(&self, stex)` — same operation.
-                self.queue.present(stex);
-                Ok(PresentOutcome::Drawn)
-            }
-            // Nothing to draw — the frame is NOT presented. Report it so the
-            // caller re-requests the redraw and retries this same frame; the
-            // upload-skip above makes the retry cheap.
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                tracing::debug!(target: "wiegui", "surface acquire skipped (timeout/occluded)");
-                Ok(PresentOutcome::NotDrawn { retry: true })
-            }
-            // The surface geometry changed; reconfigure and let the retried
-            // redraw re-acquire.
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                self.resize(window_w, window_h);
-                Ok(PresentOutcome::NotDrawn { retry: true })
-            }
-            // Lost — recreate the surface from the window and reconfigure.
-            wgpu::CurrentSurfaceTexture::Lost => {
-                self.recreate_surface()?;
-                Ok(PresentOutcome::NotDrawn { retry: true })
-            }
-            // Persistent misconfiguration: re-requesting would spin forever.
-            wgpu::CurrentSurfaceTexture::Validation => {
-                tracing::debug!(target: "wiegui", "surface acquire validation error; skipping frame");
-                Ok(PresentOutcome::NotDrawn { retry: false })
             }
         }
+        slot.buffer.unmap();
+        slot.mapped = false;
+        Ok(Some(PendingUpload {
+            buffer: slot.buffer.clone(),
+            bytes_per_row: pitch,
+            origin_x: src.origin_x,
+            origin_y: src.origin_y,
+            width: src.width,
+            height: src.height,
+        }))
     }
 
     /// Create a staging texture at `width`×`height` plus its view and bind
@@ -581,6 +706,63 @@ impl WgpuPresenter {
             bind_group,
         })
     }
+}
+
+/// Return the upload buffer, allocating (or growing) it to hold `needed` bytes
+/// and leaving it mapped for writing.
+///
+/// A fresh buffer is created `mapped_at_creation`, so a resize costs one
+/// allocation; the steady state costs one `map_async` per frame, and the poll
+/// after it waits for the copy submitted a frame ago that used this buffer.
+fn ensure_upload_buffer<'a>(
+    device: &wgpu::Device,
+    _queue: &wgpu::Queue,
+    slot: &'a mut Option<UploadBuffer>,
+    needed: u64,
+) -> Result<&'a mut UploadBuffer> {
+    if slot.as_ref().is_none_or(|held| held.capacity < needed) {
+        // The old buffer may still be in flight; wait before dropping it.
+        if slot.take().is_some() {
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
+        *slot = Some(UploadBuffer {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wie frame upload"),
+                size: needed,
+                // The CPU writes this buffer (`MAP_WRITE`) and the GPU reads it
+                // (`COPY_SRC`). wgpu only allows `MAP_WRITE` with the opposite
+                // `COPY` usage, so `COPY_DST` must not be here.
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            }),
+            capacity: needed,
+            mapped: true,
+        });
+    }
+    let slot = slot.as_mut().context("upload buffer")?;
+    if !slot.mapped {
+        // The previous frame's copy used this buffer; wait for the map, which
+        // completes once that submission is done (it is a frame old).
+        let mapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&mapped);
+        slot.buffer
+            .slice(0..slot.capacity)
+            .map_async(wgpu::MapMode::Write, move |result| {
+                flag.store(result.is_ok(), std::sync::atomic::Ordering::SeqCst);
+            });
+        device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        if !mapped.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("frame upload buffer did not map");
+        }
+        slot.mapped = true;
+    }
+    Ok(slot)
 }
 
 /// wgpu's `COPY_BYTES_PER_ROW_ALIGNMENT`.

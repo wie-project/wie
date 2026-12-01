@@ -15,7 +15,7 @@ use wie_runtime::host::{Dimension, DisplayMetrics, FrameStyle, Hwnd, MessageQueu
 use wie_runtime::{GuiControl, GuiOutcome, run_windowed};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
@@ -296,6 +296,27 @@ impl WieApp {
         }
     }
 
+    /// Whether a guest window of this LOGICAL size covers the whole desktop.
+    fn is_fullscreen_size(&self, width: u32, height: u32) -> bool {
+        width == u32::try_from(self.desktop.width).unwrap_or(u32::MAX)
+            && height == u32::try_from(self.desktop.height).unwrap_or(u32::MAX)
+    }
+
+    /// The frame a host window gets for a guest frame. A fullscreen window is
+    /// always borderless and non-resizable, whatever its `GWL_STYLE` says: the
+    /// guest's frame cannot be drawn over a surface that already fills the
+    /// screen, and a decorated window of that size does not fit it.
+    fn host_frame(&self, frame: FrameStyle, fullscreen: bool) -> FrameStyle {
+        if fullscreen {
+            FrameStyle {
+                decorated: false,
+                resizable: false,
+            }
+        } else {
+            frame
+        }
+    }
+
     /// Re-apply the guest's window frame (native chrome, resizability) to every
     /// host window whose `GWL_STYLE` changed since it was created.
     ///
@@ -313,7 +334,7 @@ impl WieApp {
             let Some(style) = handle.window_style(rt.hwnd.as_u64()) else {
                 continue;
             };
-            let frame = FrameStyle::from_guest_style(style);
+            let frame = self.host_frame(FrameStyle::from_guest_style(style), rt.fullscreen);
             if frame != rt.frame {
                 changed.push((*id, style, frame));
             }
@@ -416,9 +437,20 @@ impl WieApp {
             if self.windows.values().any(|rt| rt.hwnd.as_u64() == hwnd) {
                 continue;
             }
+            // Display a guest top-level window only once its first frame is
+            // published (e.g. DOOM Retro's splash/menu or SDL's input-catcher
+            // helper window that never publishes).
+            if !handle.has_frame(hwnd) {
+                continue;
+            }
             let is_first = self.primary_hwnd.is_none();
             let width = width.max(MIN_GUEST_WINDOW_SIZE) as u32;
             let height = height.max(MIN_GUEST_WINDOW_SIZE) as u32;
+            // A guest window that covers the desktop is a fullscreen surface:
+            // host it edge to edge, borderless, at the desktop origin. A
+            // decorated window that size cannot fit the screen — AppKit would
+            // clamp it and the guest's client would shrink under its feet.
+            let fullscreen = self.is_fullscreen_size(width, height);
             // Every top-level window presents the executable's own identity:
             // `DOOM Retro — <guest caption>`, or just the name when the guest
             // caption is empty. NOT limited to the first window: SDL opens a
@@ -432,13 +464,19 @@ impl WieApp {
             // set changed, so this reconcile runs after the guest created it);
             // an unknown style falls back to a plain captioned window.
             let style = handle.window_style(hwnd).unwrap_or(0);
-            let frame = FrameStyle::from_guest_style(style);
+            let frame = self.host_frame(FrameStyle::from_guest_style(style), fullscreen);
             let attrs = window_attributes(&caption, width, height, frame);
             let Ok(window) = event_loop.create_window(attrs) else {
                 tracing::error!(target: "wiegui", "create_window failed for a guest top-level");
                 continue;
             };
             let window = Arc::new(window);
+            if fullscreen {
+                // The desktop rect, not wherever the window manager would
+                // centre a window of this size.
+                window.set_outer_position(LogicalPosition::new(0.0, 0.0));
+                hide_menu_bar_for_fullscreen();
+            }
             // Fill THIS window's parent slot (keyed by its guest HWND) — the
             // native dialog bridges parent their rfd dialogs to the
             // focused/primary window's slot, so every top-level gets one,
@@ -469,8 +507,7 @@ impl WieApp {
                 hwnd: Hwnd::from(hwnd),
                 window: window.clone(),
                 surface: init_present_backend(&window),
-                last_presented_pixels: None,
-                last_presented_size: None,
+                last_presented: None,
                 pending_size: None,
                 last_resize: None,
                 last_sent_size: None,
@@ -481,9 +518,15 @@ impl WieApp {
                 occluded: false,
                 cursor_hidden: false,
                 frame,
+                fullscreen,
             };
             if is_first {
                 self.primary_hwnd = Some(rt.hwnd);
+                // Re-apply the Dock tile once the first window is on screen:
+                // on macOS an unbundled CLI process may only register its Dock
+                // tile after launch/first window presentation.
+                #[cfg(target_os = "macos")]
+                self.identity.apply_dock_icon();
             }
             tracing::debug!(
                 target: "wiegui",
@@ -561,19 +604,12 @@ struct WindowRuntime {
     window: Arc<Window>,
     /// The wgpu (Metal) present backend, created at window construction.
     surface: Option<PresentBackend>,
-    /// Pixels Arc of the last frame actually presented; a frame whose pixels
-    /// Arc is pointer-equal to this one AND whose window size is unchanged
-    /// since the last present is byte-identical — skip the re-upload.
-    ///
-    /// Publishes move a fresh Arc every time ([`present::publish`] wraps the
-    /// painted buffer in `Arc::from`), and this entry keeps the compared-to
-    /// allocation alive until the next present, so `Arc::ptr_eq` inequality
-    /// exactly means the window republished. Holding the Arc also pins the
-    /// allocation: a freed-and-reused header address would otherwise fake a
-    /// pointer match on a genuinely republished frame.
-    last_presented_pixels: Option<Arc<Vec<u32>>>,
-    /// Window size at the last present (drag-stretch must not be skipped).
-    last_presented_size: Option<(u32, u32)>,
+    /// Publish generation + window size of the last frame actually presented.
+    /// A frame carrying the same generation at the same size is byte-identical
+    /// — skip the re-upload. An id (not the pixels Arc) is what makes the skip
+    /// possible without pinning a frame buffer; the presented buffer itself is
+    /// recycled into the spare pool right after the present.
+    last_presented: Option<(u64, u32, u32)>,
     /// Latest window size from winit during a resize drag.
     pending_size: Option<(u32, u32)>,
     /// When the last `Resized` event arrived (None = not resizing).
@@ -619,6 +655,11 @@ struct WindowRuntime {
     /// resizability, from its `GWL_STYLE`). The per-frame sync compares against
     /// it so the OS is only touched when the guest actually changes its style.
     frame: FrameStyle,
+    /// The guest window covers the whole desktop, so this host window is a
+    /// fullscreen surface: borderless, at the desktop origin, sized to the
+    /// desktop. Decided once, when the window is created (a fullscreen guest
+    /// keeps that geometry; leaving fullscreen is a guest restart in practice).
+    fullscreen: bool,
 }
 
 /// One host winit window per guest top-level window, keyed by winit
@@ -672,7 +713,7 @@ impl WindowRuntime {
             Some(delay) => {
                 self.retried_once = true;
                 if self.occluded {
-                    self.occluded_retries += 1;
+                    self.occluded_retries = self.occluded_retries.saturating_add(1);
                 }
                 self.retry_at = Some(Instant::now() + delay);
             }
@@ -743,14 +784,10 @@ struct WieApp {
     /// Per-top-level parent slots for the native dialog bridges (see
     /// [`ParentWindowSlots`]); filled at window creation, drained on destroy.
     window_slots: ParentWindowSlots,
-    /// Cached guest top-level window-SET revision ([`GuestHandle::windows_rev`]).
-    ///
-    /// The reconcile-on-change latch: the Frame handler reconciles the winit
-    /// window registry ONLY when this changes, so an idle repaint of an
-    /// unchanged window set skips the enumerate+diff entirely. `None` before
-    /// the first reconcile — the first frame always reconciles (that is the
-    /// window-creation event).
-    last_windows_rev: Option<u64>,
+    /// Cached `(windows_rev, first_frame_rev)` pair: reconciles only when the
+    /// guest window set changes or a window publishes its first frame, so
+    /// steady-state repaints skip the enumerate+diff and `WinApiState` lock.
+    last_windows_rev: Option<(u64, u64)>,
     /// Cached guest z-order revision ([`GuestHandle::z_rev`]): a change
     /// re-orders the host NSWindows to mirror the guest stacking.
     #[cfg(target_os = "macos")]
@@ -817,6 +854,10 @@ struct WieApp {
     quit_requested: bool,
     /// `--screenshot-on-frame`: dump the Nth published frame and stop.
     capture: Option<crate::gui::capture::FrameCapture>,
+    /// The primary display's LOGICAL size in points — the same geometry the
+    /// guest sees from `GetSystemMetrics`/`GetMonitorInfo`, so "this window
+    /// covers the desktop" is decided against one shared number.
+    desktop: DisplayMetrics,
 }
 
 /// Whether the menu bar needs rebuilding for the focused window's menu.
@@ -836,6 +877,10 @@ impl ApplicationHandler<WieEvent> for WieApp {
         // Window is created lazily in the Frame handler with the guest's
         // actual title and size (from CreateWindowExA parameters).
         tracing::debug!("resumed: waiting for guest window");
+        // Apply the Dock tile after applicationDidFinishLaunching: (resumed),
+        // when macOS has finished registering the unbundled process with Dock.
+        #[cfg(target_os = "macos")]
+        self.identity.apply_dock_icon();
     }
 
     fn window_event(
@@ -944,7 +989,7 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 // rev we COMPARED against, so a create landing between the
                 // read and the store is caught by the next frame.
                 if let Some(handle) = self.handle.as_ref() {
-                    let rev = handle.windows_rev();
+                    let rev = (handle.windows_rev(), handle.first_frame_rev());
                     if self.last_windows_rev != Some(rev) {
                         self.reconcile_windows(event_loop);
                         self.last_windows_rev = Some(rev);
@@ -1092,6 +1137,27 @@ fn primary_display_metrics() -> Option<DisplayMetrics> {
     None
 }
 
+/// Hide the menu bar and Dock for a fullscreen guest window.
+///
+/// The same presentation options winit sets for a borderless game: the guest
+/// asked for the whole desktop, so the system chrome would otherwise sit on
+/// top of it (the menu bar's 25 points come out of the guest's usable area).
+/// Best-effort — no live NSApplication means no system chrome to hide.
+#[cfg(target_os = "macos")]
+fn hide_menu_bar_for_fullscreen() {
+    let Some(marker) = objc2_foundation::MainThreadMarker::new() else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(marker);
+    app.setPresentationOptions(
+        objc2_app_kit::NSApplicationPresentationOptions::NSApplicationPresentationHideDock
+            | objc2_app_kit::NSApplicationPresentationOptions::NSApplicationPresentationHideMenuBar,
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hide_menu_bar_for_fullscreen() {}
+
 pub fn run_gui_windowed(
     path: &std::path::Path,
     input_script: Option<std::path::PathBuf>,
@@ -1158,6 +1224,9 @@ pub fn run_gui_windowed(
     // fullscreen-triangle blit GPU-upscales it across the physical surface.
     // `None` falls back to DisplayMetrics::DEFAULT via SessionOptions.
     session_options.display_metrics = primary_display_metrics();
+    let desktop = session_options
+        .display_metrics
+        .unwrap_or(DisplayMetrics::DEFAULT);
     let proxy = event_loop.create_proxy();
     // Wake-coalescing flag, shared between the guest-thread wake callback
     // and the host event loop. Cloned for the guest thread; the original moves
@@ -1414,6 +1483,7 @@ pub fn run_gui_windowed(
         host_interrupt_exit: false,
         quit_requested: false,
         capture,
+        desktop,
     };
 
     event_loop
