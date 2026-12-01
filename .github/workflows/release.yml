@@ -49,6 +49,13 @@ jobs:
       - name: Build wie-cli (release, PGO)
         run: ./scripts/build-release-pgo.sh
 
+      # The tarball below is what Homebrew ships, so the binary must arrive on a
+      # user's Mac able to open the VM backend: the hypervisor entitlement is
+      # applied by the linker wrapper (`scripts/cc-sign.sh`), and a PGO pass or
+      # a strip that re-signs the output would drop it silently.
+      - name: Release binary entitlement
+        run: ./scripts/check.sh --only entitlement
+
       - name: Compute release version
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"

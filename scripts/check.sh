@@ -28,7 +28,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # The canonical order. A space-separated string, not an array: bash 3.2 (the
 # macOS system bash) errors on expanding an empty array under `set -u`, and the
 # other two scripts this one absorbed had that hazard documented.
-ALL_STEPS="file-sizes dep-direction winapi-port state-bindings fmt clippy micro-exes nextest micro-suite perf"
+ALL_STEPS="file-sizes dep-direction winapi-port state-bindings fmt clippy micro-exes nextest micro-suite entitlement perf"
 
 usage() {
   cat <<EOF
@@ -498,6 +498,49 @@ check_state_bindings() {
 }
 
 # ---------------------------------------------------------------------------
+# Step 7b — the release `wie` carries the hypervisor entitlement.
+#
+# `.cargo/config.toml` links `wie` through `scripts/cc-sign.sh`, which ad-hoc
+# signs the output with `tools/hv-probe/hypervisor.plist`. Without that
+# entitlement `hv_vm_create` returns HV_DENIED (0xfae94007) and the VM backend —
+# the default on Apple silicon — cannot open at all.
+#
+# The signature is a property of the *link*, and it is invisible afterwards: a
+# `strip` after linking, a `linker = "cc"` override, or any cargo setting that
+# re-signs the artifact produces a binary that builds, passes every test, and
+# cannot run the default backend on a user's Mac. CI builds that artifact for
+# release, so the gate belongs there and here.
+#
+# No skip path, unlike `perf`: that one declines to measure a loaded host, which
+# is a real reason. A missing binary has none — it runs after `micro-suite`,
+# which builds the release binary.
+# ---------------------------------------------------------------------------
+check_entitlement() {
+  local BIN="$ROOT/target/release/wie"
+  local ENTITLEMENT="com.apple.security.hypervisor"
+
+  if [[ ! -x "$BIN" ]]; then
+    echo "entitlement: FAILED — no release binary at target/release/wie" >&2
+    echo "  build it first: cargo build -p wie-cli --release" >&2
+    return 1
+  fi
+
+  # `codesign -d --entitlements -` prints the plist on stdout and exits 0 even
+  # for an unsigned binary ("code object is not signed at all" goes to stderr),
+  # so the printed output is the only evidence. Check the text, not the status.
+  if codesign -d --entitlements - "$BIN" 2>/dev/null | grep -q "$ENTITLEMENT"; then
+    echo "entitlement: ok ($ENTITLEMENT, $(codesign -dv "$BIN" 2>&1 | awk -F= '/^Signature=/{print $2}'))"
+  else
+    echo "entitlement: FAILED — $BIN is not signed with $ENTITLEMENT" >&2
+    echo "  the VM backend then fails with HV_DENIED (0xfae94007) even though" >&2
+    echo "  every test passes. Check that .cargo/config.toml still links through" >&2
+    echo "  scripts/cc-sign.sh and that nothing strips or re-signs the binary" >&2
+    echo "  after the link (a [profile.release] strip, a linker override)." >&2
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Step 8 — `perf` budget: long_loop wall-clock.
 #
 # CONTRIBUTING rule 2 makes the long_loop pin a pass/fail condition, so it needs
@@ -649,6 +692,7 @@ step_header() {
     micro-exes)    echo "=== micro-exes (fixtures for the integration tests) ===" ;;
     nextest)       echo "=== cargo nextest ===" ;;
     micro-suite)   echo "=== micro-suite ===" ;;
+    entitlement)   echo "=== codesign entitlement (the release wie can open the VM) ===" ;;
     perf)          echo "=== perf budget: long_loop ===" ;;
   esac
 }
@@ -672,6 +716,7 @@ run_step() {
     micro-exes)    make -C "$ROOT/micro-exes" ;;
     nextest)       cargo nextest run --workspace --manifest-path "$ROOT/Cargo.toml" ;;
     micro-suite)   "$ROOT/scripts/run-micro-suite.sh" ;;
+    entitlement)   check_entitlement ;;
     perf)          check_perf_budget ;;
   esac
 }
