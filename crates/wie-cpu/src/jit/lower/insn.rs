@@ -585,9 +585,15 @@ pub(super) fn lower_insn(
             lower_neg_lazy(bcx, instr, gpr, dirty, rflags, pending, mem)
         }
         Mnemonic::Imul => {
-            flush_pending(bcx, rflags, pending, flag_state);
-            // IMUL defines CF/OF only; `lower_imul` mirrors those two into the
-            // SSA state, so no re-derivation of the other four is needed.
+            // IMUL defines CF/OF only and keeps the other four. With SSA flags the
+            // previous writer is handed to the state (`flush_pending_deferred`)
+            // and `lower_imul` mirrors CF/OF into it, so no word is packed and
+            // nothing is re-derived; without them the word is the carrier.
+            if flag_state.is_some() {
+                flush_pending_deferred(bcx, rflags, pending, flag_state);
+            } else {
+                flush_pending(bcx, rflags, pending, flag_state);
+            }
             lower_imul(bcx, instr, gpr, dirty, rflags, flag_state.as_mut(), mem)
         }
         Mnemonic::Div | Mnemonic::Idiv => {
