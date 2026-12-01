@@ -204,9 +204,11 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
             .context("failed to read CreateFile file name")?
     };
 
-    // 5th arg (CreationDisposition) lives at [RSP+0x28] at Win64 API entry.
+    // 5th arg (CreationDisposition) lives at [RSP+0x28] at Win64 API entry,
+    // 6th (FlagsAndAttributes) at [RSP+0x30].
     let creation_disposition =
         read_create_file_stack_u32(ctx.engine, 0x28).map_or(OPEN_EXISTING, u64::from);
+    let flags_and_attributes = read_create_file_stack_u32(ctx.engine, 0x30).unwrap_or(0);
 
     let return_value = finish_create_file(
         ctx.engine,
@@ -214,6 +216,7 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         &file_name,
         desired_access,
         creation_disposition,
+        flags_and_attributes,
         api,
     );
 
@@ -239,6 +242,11 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         state.process.last_error = ERROR_INVALID_HANDLE;
         0
     } else if is_open_file_handle(state, handle) {
+        // `FILE_FLAG_DELETE_ON_CLOSE` is resolved after the last write is
+        // persisted, or the write-back would recreate the file we just unlinked.
+        let close_path = find_open_file(state, handle)
+            .filter(|open_file| open_file.delete_on_close)
+            .map(|open_file| open_file.path.clone());
         // Flush written bytes to virtual store and/or bottle host path.
         if let Some(open_file) = find_open_file(state, handle) {
             let path = open_file.path.clone();
@@ -260,6 +268,10 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         }
         // Drop the cached streaming `File` (if any) so the host fd is released.
         state.file_io.cached_streams.remove(&handle);
+        if let Some(path) = close_path {
+            // `finish_delete_file` sets last-error; the close below clears it.
+            let _ = finish_delete_file(state, &path);
+        }
         state.process.last_error = 0;
         1
     } else if state
@@ -772,6 +784,7 @@ pub(crate) fn finish_create_file(
     file_name: &str,
     desired_access: u64,
     creation_disposition: u64,
+    flags_and_attributes: u32,
     api_name: &str,
 ) -> u64 {
     // Directories are not regular files. Opening one with FILE_LIST_DIRECTORY
@@ -818,14 +831,20 @@ pub(crate) fn finish_create_file(
         }
         Err(win_error) => {
             // Not-found on an OPEN_EXISTING probe is a routine existence
-            // check (e.g. a game scanning for its data files) — keep it
-            // out of the error channel; anything else is a real failure.
-            if win_error == ERROR_FILE_NOT_FOUND && creation_disposition == OPEN_EXISTING {
+            // check (e.g. a game scanning for its data files), and
+            // ERROR_FILE_EXISTS on CREATE_NEW is the same class of routine
+            // probe: a temp-name generator (DOOM Retro's CRT temp file walks
+            // `<prefix>.0 … <prefix>.z` until a name is free) expects the
+            // collision and retries with the next candidate. Keep both out of
+            // the error channel; anything else is a real failure.
+            if (win_error == ERROR_FILE_NOT_FOUND && creation_disposition == OPEN_EXISTING)
+                || (win_error == ERROR_FILE_EXISTS && creation_disposition == CREATE_NEW)
+            {
                 tracing::debug!(
                     path = %file_name,
                     desired_access,
                     win_error,
-                    "{api_name} probe not found"
+                    "{api_name} probe rejected"
                 );
             } else {
                 tracing::error!(
@@ -842,6 +861,14 @@ pub(crate) fn finish_create_file(
     };
 
     if return_value != INVALID_HANDLE_VALUE {
+        // `FILE_FLAG_DELETE_ON_CLOSE` names the file for deletion when its last
+        // handle closes. The CRT's `tmpfile()` opens with it (and with DELETE
+        // access), so dropping the flag leaks one temp file per call.
+        if (flags_and_attributes & open::FILE_FLAG_DELETE_ON_CLOSE) != 0
+            && let Some(open_file) = find_open_file_mut(state, return_value)
+        {
+            open_file.delete_on_close = true;
+        }
         tracing::info!(
             path = %file_name,
             desired_access,

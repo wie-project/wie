@@ -1314,6 +1314,87 @@ fn test_file_op_without_root_creates_and_writes_the_global_bottle() {
     let _cleanup = std::fs::remove_file(&host);
 }
 
+/// `FILE_FLAG_DELETE_ON_CLOSE` (Microsoft Learn: "deleted immediately after
+/// all of its handles are closed"). The CRT opens every `tmpfile()` this way,
+/// so a dropped flag leaks one temp file per call — DOOM Retro's bottle held
+/// 84 of them, and each run walked a longer `ERROR_FILE_EXISTS` retry chain.
+#[test]
+fn test_create_file_delete_on_close_unlinks_at_close() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    // Production seeds file handles at 0x6700_0001 (state/mod.rs); the bare test
+    // state starts at 0, and CloseHandle rejects 0 as an invalid handle.
+    state.file_io.next_file_handle = crate::FileHandle::from(0x6700_0001);
+
+    let unique = format!("delete-on-close-{}.tmp", std::process::id());
+    let guest_path = format!(r"C:\wie-delete-on-close\{unique}");
+    let name_va = 0x3000;
+    write_guest_utf16(&mut engine, name_va, &guest_path);
+    // CreateFileW(ptr, GENERIC_READ|GENERIC_WRITE|DELETE = 0xC0010000, 0, 0,
+    //             CREATE_NEW = 1, FILE_FLAG_DELETE_ON_CLOSE = 0x04000000).
+    write_regs(&mut engine, name_va, 0xC001_0000, 0, 0, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x28, &1_u32.to_le_bytes())
+        .ok();
+    engine
+        .mem_write(STACK_TOP + 0x30, &0x0400_0000_u32.to_le_bytes())
+        .ok();
+    let created = kernel32::handle_create_file_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileW with FILE_FLAG_DELETE_ON_CLOSE");
+    let file_handle = created.return_value;
+    assert_ne!(file_handle, u64::MAX, "handle created");
+    assert!(
+        state
+            .file_io
+            .open_files
+            .get(&file_handle)
+            .is_some_and(|f| f.delete_on_close),
+        "flag recorded on the open record"
+    );
+
+    // Write bytes first: the close resolves the deletion AFTER the write-back,
+    // so a wrong ordering would recreate the file it just unlinked.
+    const DATA: &[u8] = b"TEMP";
+    engine.mem_write(0x5000, DATA).expect("stage write buffer");
+    write_regs(
+        &mut engine,
+        file_handle,
+        0x5000,
+        DATA.len() as u64,
+        0x6000,
+        STACK_TOP,
+    );
+    kernel32::handle_write_file(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("WriteFile");
+
+    let host = crate::vfs::global_bottle_root()
+        .join("drive_c")
+        .join("wie-delete-on-close")
+        .join(&unique);
+    assert!(host.is_file(), "file exists while the handle is open");
+
+    write_regs(&mut engine, file_handle, 0, 0, 0, STACK_TOP);
+    kernel32::handle_close_handle(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CloseHandle");
+    assert!(
+        !host.exists(),
+        "FILE_FLAG_DELETE_ON_CLOSE must unlink at close: {}",
+        host.display()
+    );
+}
+
 /// Dispatch one fixed-dir handler (`GetWindowsDirectory*`, `GetSystemDirectory*`,
 /// `GetTempPath*`) and return its return value.
 fn dispatch_fixed_dir_handler(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {

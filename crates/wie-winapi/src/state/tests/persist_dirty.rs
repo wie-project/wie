@@ -39,6 +39,7 @@ fn handle_for(
             streaming: false,
             guest_slot_index: None,
             host_dirty: dirty,
+            delete_on_close: false,
         },
     );
     handle

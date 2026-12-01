@@ -140,7 +140,12 @@ fn handle_nt_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     let status = if handle == 0 || handle == INVALID_HANDLE_VALUE {
         STATUS_INVALID_HANDLE
     } else if is_open_file_handle(state, handle) {
-        // Same teardown as CloseHandle: flush to virtual store and/or bottle.
+        // Same teardown as CloseHandle: flush to virtual store and/or bottle,
+        // then resolve `FILE_FLAG_DELETE_ON_CLOSE` (after the write-back, or it
+        // would recreate the file just unlinked).
+        let close_path = find_open_file(state, handle)
+            .filter(|open_file| open_file.delete_on_close)
+            .map(|open_file| open_file.path.clone());
         if let Some(open_file) = find_open_file(state, handle) {
             let path = open_file.path.clone();
             sync_open_bytes_to_virtual(state, &path, handle);
@@ -149,6 +154,9 @@ fn handle_nt_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
         let _ = crate::guest_io_host::unregister_open_file(engine, state, handle).ok();
         state.file_io.open_files.remove(&handle);
         state.file_io.cached_streams.remove(&handle);
+        if let Some(path) = close_path {
+            let _ = crate::kernel32::file_io::finish_delete_file(state, &path);
+        }
         STATUS_SUCCESS
     } else if state
         .kernel
