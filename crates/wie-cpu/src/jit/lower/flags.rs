@@ -495,6 +495,20 @@ impl FlagState {
         self.packed = None;
     }
 
+    /// [`Self::assign_mul`] without building a carrier word: CF = OF = `overflow`,
+    /// everything else — ZF/SF/AF/PF and the DF/IF/reserved bits of
+    /// [`Self::old`] — stays exactly as the state already holds it.
+    ///
+    /// The word `assign_mul` adopts is `old` with CF/OF replaced, and a pack takes
+    /// only DF/IF/reserved from `old`, so adopting it changes nothing a pack can
+    /// observe. Building it cost a full pack of the previous writer's flags plus
+    /// two replace-bit sequences on every `imul` that followed a flag writer.
+    pub(super) fn assign_mul_keep(&mut self, overflow: Value) {
+        self.cf = overflow;
+        self.of = overflow;
+        self.packed = None;
+    }
+
     /// SBB flags, predicate-direct mirror of `flags_sbb`: full-width borrow CF.
     /// `cf` is the carry-in as a WIDENED I64 0/1 lane (select_flag), never an i1.
     pub(super) fn assign_sbb(

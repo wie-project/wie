@@ -1004,19 +1004,32 @@ pub(super) fn lower_imul(
         (lo, ov)
     };
     write_op_mem(bcx, instr, 0, gpr, dirty, *rflags, mem, lo, bits)?;
+    set_mul_flags(bcx, rflags, flag_state, overflow);
+    Ok(())
+}
+
+/// Record IMUL's CF = OF = `overflow`.
+///
+/// With SSA flags the state is the authority and the word is only rebuilt by a
+/// pack at an edge that needs it, so the two flags go straight into the state
+/// and nothing is packed here: the caller flushed the previous writer with
+/// `flush_pending_deferred`, not `flush_pending`, which is what removes the full
+/// pack of six flags (parity chain included) that used to sit in front of every
+/// `imul`. Without SSA flags the word is the carrier and is updated bit-wise.
+fn set_mul_flags(
+    bcx: &mut FunctionBuilder<'_>,
+    rflags: &mut Value,
+    flag_state: Option<&mut FlagState>,
+    overflow: Value,
+) {
+    if let Some(fs) = flag_state {
+        fs.assign_mul_keep(overflow);
+        return;
+    }
     let cf_on = select_flag(bcx, overflow, Rflags::CF);
     let of_on = select_flag(bcx, overflow, Rflags::OF);
     let f = replace_flag(bcx, *rflags, Rflags::CF, cf_on);
-    let packed = replace_flag(bcx, f, Rflags::OF, of_on);
-    *rflags = packed;
-    // Keep the SSA state authoritative by mirroring the two flags IMUL defines
-    // instead of making the caller re-derive all six from `packed` (see
-    // `FlagState::assign_mul`). The carrier is still updated bit-wise, because
-    // it is what a faulting exit edge and a chained successor read.
-    if let Some(fs) = flag_state {
-        fs.assign_mul(overflow, packed);
-    }
-    Ok(())
+    *rflags = replace_flag(bcx, f, Rflags::OF, of_on);
 }
 
 /// One-operand `imul r/m32`: `EDX:EAX = EAX * r/m32` (signed), CF = OF = the
@@ -1051,14 +1064,7 @@ fn lower_imul_widening32(
     let overflow = bcx.ins().icmp(IntCC::NotEqual, product, expected);
     write_gpr(bcx, gpr, dirty, Register::EAX, lo)?;
     write_gpr(bcx, gpr, dirty, Register::EDX, hi)?;
-    let cf_on = select_flag(bcx, overflow, Rflags::CF);
-    let of_on = select_flag(bcx, overflow, Rflags::OF);
-    let f = replace_flag(bcx, *rflags, Rflags::CF, cf_on);
-    let packed = replace_flag(bcx, f, Rflags::OF, of_on);
-    *rflags = packed;
-    if let Some(fs) = flag_state {
-        fs.assign_mul(overflow, packed);
-    }
+    set_mul_flags(bcx, rflags, flag_state, overflow);
     Ok(())
 }
 
