@@ -287,8 +287,7 @@ impl WieApp {
                     // publish generation matches the last presented one (this
                     // window did NOT republish — some other window woke us) at
                     // an unchanged size is byte-identical: skip the upload.
-                    let is_unchanged =
-                        rt.last_presented == Some((frame.generation, dst_w, dst_h));
+                    let is_unchanged = rt.last_presented == Some((frame.generation, dst_w, dst_h));
                     if is_unchanged {
                         tracing::debug!(
                             target: "wiegui",
