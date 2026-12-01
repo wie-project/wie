@@ -283,25 +283,17 @@ impl WieApp {
                         let s = rt.window.inner_size();
                         (s.width.max(1), s.height.max(1))
                     };
-                    // Skip redundant presents, per window. When the frame's
-                    // pixels Arc is pointer-equal to the last one presented
-                    // (this window did NOT republish — some other window
-                    // woke us) AND the window size is unchanged (no
-                    // drag-stretch), the frame is byte-identical — skip the
-                    // copy + GPU upload entirely. The Arc compare is exact:
-                    // `publish` wraps the painted buffer in a fresh Arc every
-                    // time, and this entry holds the compared-to allocation
-                    // alive (see `last_presented_pixels`).
-                    let is_unchanged = rt
-                        .last_presented_pixels
-                        .as_ref()
-                        .is_some_and(|prev| Arc::ptr_eq(prev, &frame.pixels))
-                        && rt.last_presented_size == Some((dst_w, dst_h));
+                    // Skip redundant presents, per window. A frame whose
+                    // publish generation matches the last presented one (this
+                    // window did NOT republish — some other window woke us) at
+                    // an unchanged size is byte-identical: skip the upload.
+                    let is_unchanged =
+                        rt.last_presented == Some((frame.generation, dst_w, dst_h));
                     if is_unchanged {
                         tracing::debug!(
                             target: "wiegui",
                             hwnd = rt.hwnd.as_u64(),
-                            "skipping unchanged frame (ptr_eq+size)"
+                            "skipping unchanged frame (generation+size)"
                         );
                         return;
                     }
@@ -322,7 +314,9 @@ impl WieApp {
                     // size (identical nearest semantics to stretch_nearest).
                     // The frame is moved so the present backend can drop the
                     // pixel Arc right after the staging upload; snapshot the
-                    // pixels Arc for the per-window skip BEFORE the move.
+                    // generation (for the skip) and the pixels Arc (to recycle
+                    // the buffer) BEFORE the move.
+                    let frame_generation = frame.generation;
                     let presented_pixels = Arc::clone(&frame.pixels);
                     let outcome = if let Some(presenter) = rt.surface.as_mut() {
                         match presenter.present(frame, dst_w, dst_h) {
@@ -349,13 +343,14 @@ impl WieApp {
                     }
                     match outcome {
                         PresentOutcome::Drawn => {
-                            let old = rt.last_presented_pixels.replace(presented_pixels);
-                            if let Some(old_arc) = old
-                                && let Ok(vec) = Arc::try_unwrap(old_arc)
-                            {
+                            // The presenter dropped its reference during the
+                            // upload, so this is the last one: hand the buffer
+                            // straight back to the spare pool instead of
+                            // pinning it in a keep-alive until the next present.
+                            if let Ok(vec) = Arc::try_unwrap(presented_pixels) {
                                 handle.store_spare_buffer(rt.hwnd.as_u64(), vec);
                             }
-                            rt.last_presented_size = Some((dst_w, dst_h));
+                            rt.last_presented = Some((frame_generation, dst_w, dst_h));
                             // The frame reached the screen — the next present
                             // starts with a fresh retry budget.
                             rt.note_present_drawn();

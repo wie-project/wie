@@ -328,6 +328,9 @@ fn capture_thread(channel: Arc<super::PresentChannel>, wake: Box<dyn Fn() + Send
             background_color: flush.background,
             // A Present replaces the whole surface — full-frame upload.
             region: None,
+            // Stream frames bypass `PresentState::publish`, so they take a
+            // generation from the same "always unique" pool.
+            generation: crate::present::next_stream_generation(),
         };
         let (displaced, should_wake) = channel.publish_frame(flush.hwnd, frame);
         // The displaced channel slot's buffer is the next frame's canvas for

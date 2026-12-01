@@ -227,6 +227,7 @@ fn empty_frame() -> SurfaceFrame {
         pixels: Arc::new(Vec::new()),
         background_color: DEFAULT_BACKGROUND_COLOR,
         region: None,
+        generation: 0,
     }
 }
 
@@ -956,4 +957,36 @@ fn spare_pool_rotates_two_buffers_per_hwnd() {
         "one window's spares never satisfy another's hand-back"
     );
     assert_eq!(channel.take_spare(hwnd), Some(vec![0xF; 8]));
+}
+
+#[test]
+fn first_frame_per_hwnd_tracks_has_frame_and_always_wakes() {
+    let channel = super::PresentChannel::new();
+    let a = Hwnd::from(0x80);
+    let b = Hwnd::from(0x81);
+    let frame = empty_frame();
+
+    assert!(!channel.has_frame(a));
+    assert!(!channel.has_frame(b));
+    assert_eq!(channel.first_frame_rev(), 0);
+
+    // First publish for `a`: bumps `first_frame_rev`, sets `has_frame(a)`, wakes.
+    let (_, wake_a1) = channel.publish_frame(a, frame.clone());
+    assert!(wake_a1);
+    assert!(channel.has_frame(a));
+    assert!(!channel.has_frame(b));
+    assert_eq!(channel.first_frame_rev(), 1);
+
+    // Second publish for `a` while first is still untaken: `first_frame_rev`
+    // does not change, and normal pending-frame coalescing suppresses wake.
+    let (_, wake_a2) = channel.publish_frame(a, frame.clone());
+    assert!(!wake_a2);
+    assert_eq!(channel.first_frame_rev(), 1);
+
+    // First publish for `b` while `a` still has a pending frame: must still
+    // bump `first_frame_rev` and wake so the host reconciles `b`.
+    let (_, wake_b1) = channel.publish_frame(b, frame);
+    assert!(wake_b1);
+    assert!(channel.has_frame(b));
+    assert_eq!(channel.first_frame_rev(), 2);
 }

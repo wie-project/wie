@@ -117,6 +117,19 @@ impl GuestHandle {
             .take_frame(wie_winapi::port::Hwnd::from(hwnd))
     }
 
+    /// Whether at least one frame has been published for `hwnd`.
+    #[must_use]
+    pub fn has_frame(&self, hwnd: u64) -> bool {
+        self.present_channel
+            .has_frame(wie_winapi::port::Hwnd::from(hwnd))
+    }
+
+    /// Monotonic revision bumped whenever an HWND publishes its first frame.
+    #[must_use]
+    pub fn first_frame_rev(&self) -> u64 {
+        self.present_channel.first_frame_rev()
+    }
+
     /// Frames published but not yet taken — the presenter re-arms its redraw
     /// when this is nonzero after a take (closing the publish gate's one
     /// race). Lock-free.

@@ -200,6 +200,7 @@ impl RuntimeProfile {
     pub fn hand_back_clone(&self) -> u64 {
         self.hand_back_clone
     }
+
     /// Accumulated publish wall time (ns).
     #[must_use]
     pub fn publish_ns(&self) -> u128 {
