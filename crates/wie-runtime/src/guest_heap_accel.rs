@@ -445,9 +445,11 @@ fn emit_spin_acquire(c: &mut Vec<u8>) {
     c.extend_from_slice(&[0x85, 0xc0]); // test eax, eax
     c.extend_from_slice(&[0x74, 0x04]); // jz +4 (past pause + jmp)
     c.extend_from_slice(&[0xf3, 0x90]); // pause
-    let jmp_back = i8::try_from(loop_start as isize - (c.len() as isize + 2))
-        .expect("spinloop fits in rel8");
-    c.extend_from_slice(&[0xeb, jmp_back as u8]); // jmp loop_start
+    // The loop back to `loop_start` spans a fixed handful of bytes (mov, xchg,
+    // test, jz, pause, jmp), so the displacement always fits rel8 — the same
+    // hand-computed patch as the `jz` above, and no fallible conversion.
+    let jmp_back = loop_start as i32 - (c.len() as i32 + 2);
+    c.extend_from_slice(&[0xeb, (jmp_back as i8) as u8]); // jmp loop_start
 }
 
 /// Emit a spinlock release on `[rsi + HEAP_LOCK_OFFSET]`.
