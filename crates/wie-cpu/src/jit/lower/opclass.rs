@@ -927,6 +927,12 @@ fn reg_rm_shape(instr: &Instruction) -> bool {
 /// `imul` 2-op (dst *= src) or 3-op (dst = src * imm). 1-op RDX:RAX → iced.
 fn imul_is_lowerable(instr: &Instruction) -> bool {
     match instr.op_count() {
+        // `imul r/m32` (EDX:EAX = EAX * src); other widths stay iced.
+        1 => match instr.op0_kind() {
+            OpKind::Register => instr.op_register(0).size() == 4,
+            OpKind::Memory => mem_ea_ok(instr) && mem_size_ok(instr) && instr.memory_size().size() == 4,
+            _ => false,
+        },
         2 => rm_imm_shape(instr),
         3 => {
             if instr.op0_kind() != OpKind::Register {
