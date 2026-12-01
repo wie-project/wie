@@ -6,6 +6,11 @@ use super::{
     resolve_full_windows_path,
 };
 
+/// `FILE_FLAG_DELETE_ON_CLOSE` (`dwFlagsAndAttributes` bit 26). Microsoft
+/// Learn: "The file is to be deleted immediately after all of its handles are
+/// closed". Requires `DELETE` access, which the CRT's `tmpfile()` asks for.
+pub(crate) const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
 pub(crate) fn guest_basename(path: &str) -> &str {
     crate::vfs::guest_basename(path)
 }
@@ -327,6 +332,7 @@ pub(crate) fn allocate_open_file_ex(
             streaming,
             guest_slot_index: None,
             host_dirty: false,
+            delete_on_close: false,
         },
     );
 

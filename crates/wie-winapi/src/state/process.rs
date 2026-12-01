@@ -404,6 +404,11 @@ pub struct OpenGuestFile {
     /// cleared when it synced bytes into guest memory; that mirror is gone, so
     /// this is the only dirty flag on the record.
     pub host_dirty: bool,
+
+    /// `FILE_FLAG_DELETE_ON_CLOSE`: the file is unlinked when its last handle
+    /// closes (Microsoft Learn). Set by `CreateFileA/W`, honoured by every
+    /// close path — the CRT's `tmpfile()` leaks a temp file per call without it.
+    pub delete_on_close: bool,
 }
 
 impl OpenGuestFile {
