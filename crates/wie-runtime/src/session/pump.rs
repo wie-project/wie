@@ -695,6 +695,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
         if self.profile_enabled {
             self.profile.inc_host_stops();
         }
+        // Rate-limited inside the engine; a no-op off the VM backend.
+        let _ = core.engine().mem_reclaim_host_maps();
         let export_key = if self.profile_enabled {
             Some(format!(
                 "{}!{}",

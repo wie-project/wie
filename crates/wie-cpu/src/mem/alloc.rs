@@ -763,6 +763,11 @@ impl super::GuestMemory {
         Ok(())
     }
 
+    /// Drop host mappings of guest pages the host touched (VM footprint).
+    pub(crate) fn reclaim_host_maps(&mut self) -> usize {
+        self.backend.reclaim_host_maps()
+    }
+
     fn va_release(&mut self, addr: u64) -> Result<(), crate::CpuError> {
         let node =
             self.vad.find_base(addr).cloned().ok_or_else(|| {

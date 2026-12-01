@@ -69,6 +69,11 @@ impl MmapArenaBackend {
         self.arenas.unmap_exact(address, size);
     }
 
+    /// See [`ArenaSet::reclaim_host_maps`].
+    pub(super) fn reclaim_host_maps(&mut self) -> usize {
+        self.arenas.reclaim_host_maps()
+    }
+
     /// MEM_DECOMMIT: zero host bytes, keep mapping.
     pub(super) fn discard_range(&mut self, address: u64, size: usize) -> Result<(), CpuError> {
         self.arenas.discard_range(address, size)
