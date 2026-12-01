@@ -392,8 +392,139 @@ pub(super) fn materialize_shift_flags(
 }
 
 // The wide signature is a load-bearing JIT lowering helper carrying the whole lowering env.
+/// The six arithmetic flags (`CF PF AF ZF SF OF`) in iced's `RflagsBits`.
+const ARITH_FLAGS: u32 = iced_x86::RflagsBits::CF
+    | iced_x86::RflagsBits::PF
+    | iced_x86::RflagsBits::AF
+    | iced_x86::RflagsBits::ZF
+    | iced_x86::RflagsBits::SF
+    | iced_x86::RflagsBits::OF;
+
+/// For each instruction of a straight-line block body: is every arithmetic flag
+/// *dead* after it — overwritten by a later instruction of the same body before
+/// anything can read it?
+///
+/// The scan walks forward from the instruction and stops with a verdict at the
+/// first of:
+/// - an instruction that **reads** a still-needed flag (`jcc`, `cmovcc`, `adc`,
+///   `pushfq`, …) — live;
+/// - one that leaves the block (`jmp`, `call`, `ret`, a string op's loop) — live,
+///   because the successor is unknown;
+/// - a stack, string or `div`/`idiv` instruction — live. These fault on
+///   addresses/values the guest cannot predict and are the instructions whose
+///   fault edge is pinned to report the *architectural* flags
+///   (`a_fault_on_an_implicit_stack_access_reports_the_writers_flags`);
+/// - one that **defines** every flag still needed — dead.
+///
+/// "Defines" is `written | cleared | set` only. An architecturally *undefined*
+/// flag is **not** treated as overwritten: `imul`, shifts and `inc` leave the
+/// previous writer's ZF/SF/AF/PF/OF in place and the interpreter keeps that
+/// value, which is what the flag-consumer tests pin (`jcc_after_an_imul_reads_the_earlier_cmp`,
+/// `writers_that_keep_af_do_not_reset_it`). So those instructions are transparent
+/// to the scan, not kills.
+///
+/// Reaching the end of the body is "live": the terminator and the successors
+/// are not part of the body.
+pub(super) fn flags_dead_after_table(body: &[&Instruction]) -> Vec<bool> {
+    use iced_x86::FlowControl;
+    // `WIE_JIT_DEAD_FLAGS=0` is the kill-switch: no instruction is dead, so every
+    // writer materialises its flags exactly as before the elimination existed.
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("WIE_JIT_DEAD_FLAGS")
+                .as_deref()
+                .map(str::trim),
+            Ok("0" | "false" | "off" | "no")
+        )
+    }) {
+        return vec![false; body.len()];
+    }
+    (0..body.len())
+        .map(|i| {
+            let mut need = ARITH_FLAGS;
+            for next in &body[i + 1..] {
+                if next.rflags_read() & need != 0 {
+                    return false;
+                }
+                if next.flow_control() != FlowControl::Next
+                    || next.is_stack_instruction()
+                    || next.is_string_instruction()
+                    || matches!(next.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
+                {
+                    return false;
+                }
+                need &= !(next.rflags_written() | next.rflags_cleared() | next.rflags_set());
+                if need == 0 {
+                    return true;
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+thread_local! {
+    /// Set by the block loops, per instruction, from [`flags_dead_after_table`];
+    /// consumed (and cleared) by [`lower_insn`]. A thread-local rather than a
+    /// `MemEnv` field so that every other caller of `lower_insn` — which never
+    /// sets it — gets `false`, the always-safe answer.
+    static FLAGS_DEAD_AFTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn set_flags_dead_after(dead: bool) {
+    FLAGS_DEAD_AFTER.with(|cell| cell.set(dead));
+}
+
+fn flags_dead_after() -> bool {
+    FLAGS_DEAD_AFTER.with(std::cell::Cell::get)
+}
+
+/// Whether `instr` writes any arithmetic flag and reads none — the shape the
+/// dead-flag rule in [`lower_insn`] applies to.
+fn is_pure_flag_writer(instr: &Instruction) -> bool {
+    instr.rflags_read() == 0
+        && (instr.rflags_written() | instr.rflags_cleared() | instr.rflags_set()) & ARITH_FLAGS != 0
+}
+
+/// Lower one instruction, applying the dead-flag rule.
+///
+/// When every flag is dead after `instr` (`MemEnv::flags_dead_after`, set by the
+/// block loop from [`flags_dead_after_table`]) and `instr` only *writes* flags, the
+/// previous writer's flags are unobservable — the instruction either overwrites
+/// them or, for a partial writer such as a shift, preserves values nobody will
+/// read — so they are dropped instead of materialised, and `instr`'s own flags
+/// are dropped after lowering for the same reason. On DOOM Retro's scaled-blit
+/// loop (`add rdx,r10; shr rcx,16; …; add rax,4; sub r8d,1; jne`) this removes
+/// the `adds`/`cset`/AF/ZF/SF work of every writer but the last: about 25 host
+/// instructions each, per iteration.
+///
+/// The fault snapshot is taken first, so a faulting `instr` still hands the
+/// guest the flags that were architectural before it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower_insn(
+    bcx: &mut FunctionBuilder<'_>,
+    instr: &Instruction,
+    gpr: &mut [Value; 16],
+    dirty: &mut [bool; 16],
+    rflags: &mut Value,
+    pending: &mut PendingFlags,
+    flag_state: &mut Option<FlagState>,
+    mem: &mut MemEnv,
+    xmm: &mut [Value; 32],
+) -> Result<(), LowerError> {
+    let dead = flags_dead_after() && is_pure_flag_writer(instr);
+    let result = lower_insn_inner(
+        bcx, instr, gpr, dirty, rflags, pending, flag_state, mem, xmm,
+    );
+    if dead {
+        *pending = PendingFlags::None;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_insn_inner(
     bcx: &mut FunctionBuilder<'_>,
     instr: &Instruction,
     gpr: &mut [Value; 16],
@@ -417,6 +548,12 @@ pub(super) fn lower_insn(
     // in the block reads no longer materialises a word for the guard to skip over.
     mem.fault_flags = *flag_state;
     mem.fault_pending = *pending;
+    if flags_dead_after() && is_pure_flag_writer(instr) {
+        // Every flag is dead after this writer, so the writer still pending in
+        // front of it is unobservable (the snapshot above already holds what a
+        // fault in this instruction must report).
+        *pending = PendingFlags::None;
+    }
     match instr.mnemonic() {
         // True no-ops: NOP/endbranch, PAUSE and the prefetch cache hints
         // (no arch state). PAUSE (F3 90) is a pipeline hint: iced reports
@@ -597,13 +734,15 @@ pub(super) fn lower_insn(
             lower_imul(bcx, instr, gpr, dirty, rflags, flag_state.as_mut(), mem)
         }
         Mnemonic::Div | Mnemonic::Idiv => {
-            flush_pending(bcx, rflags, pending, flag_state);
-            lower_div(bcx, instr, gpr, dirty, rflags, mem)?;
-            // Eager writer: re-derive fs from the freshly packed carrier.
-            if let Some(fs) = flag_state {
-                fs.resync(bcx, *rflags);
+            // DIV/IDIV leave every flag undefined and the interpreter leaves them
+            // unchanged, so with SSA flags the state simply keeps the previous
+            // writer: no pack in front, no `resync` behind.
+            if flag_state.is_some() {
+                flush_pending_deferred(bcx, rflags, pending, flag_state);
+            } else {
+                flush_pending(bcx, rflags, pending, flag_state);
             }
-            Ok(())
+            lower_div(bcx, instr, gpr, dirty, rflags, mem)
         }
         // Shift/rotate: compute result now; defer flag packing (unless count_mod==0).
         Mnemonic::Shl | Mnemonic::Sal => lower_shift_lazy(
