@@ -452,7 +452,6 @@ impl WgpuPresenter {
             }
         };
 
-
         // Recreate the staging texture when the guest frame size changed. A
         // fresh texture is blank — the upload must cover it fully.
         if self
@@ -487,13 +486,8 @@ impl WgpuPresenter {
             // A generation gap forces the whole frame; otherwise upload only
             // the published region (None region = full frame).
             let upload_region = if self.force_full { None } else { region };
-            pending_upload = self.stage_upload(
-                &pixels,
-                frame_stride,
-                frame_w,
-                frame_h,
-                upload_region,
-            )?;
+            pending_upload =
+                self.stage_upload(&pixels, frame_stride, frame_w, frame_h, upload_region)?;
             // The pixels now live in the upload buffer; the render pass below
             // only samples the staging texture. Release the guest Arc now
             // instead of holding it across the render + present.
@@ -609,10 +603,7 @@ impl WgpuPresenter {
             return Ok(None);
         }
         let aligned = u32::try_from(COPY_BYTES_PER_ROW_ALIGNMENT).unwrap_or(256);
-        let pitch = src
-            .bytes_per_row
-            .div_ceil(aligned)
-            .saturating_mul(aligned);
+        let pitch = src.bytes_per_row.div_ceil(aligned).saturating_mul(aligned);
         let needed = u64::from(pitch).saturating_mul(u64::from(src.rows));
         let slot = ensure_upload_buffer(device, queue, upload, needed)?;
         {
