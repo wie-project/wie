@@ -802,7 +802,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ReleaseDC(hwnd, g_hdc);
             g_hdc = NULL;
         }
-        if (g_timer_count < TIMER_TICKS_MIN) {
+        // Only the self-test has a frame-count contract (WM_TIMER counts
+        // ticks there). An interactive run has no ticks to count, so a human
+        // closing the window is a normal exit, not a failed stage.
+        if (g_selftest && g_timer_count < TIMER_TICKS_MIN) {
             OutputDebugStringA("FAIL window destroyed before enough frames rendered");
             PostQuitMessage(120);
             return 0;

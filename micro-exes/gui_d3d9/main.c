@@ -1097,9 +1097,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             IDirect3DVertexShader9_Release(g_vs);
             g_vs = NULL;
         }
-        if (g_timer_count < TIMER_TICKS_MIN) {
-            PostQuitMessage(120);
-        }
+        // A self-test destroyed before its tick budget is a failed stage; an
+        // interactive run has no ticks (WM_TIMER drives nothing there), so a
+        // human closing the window is a normal exit — and it must still end
+        // the message loop, or the guest would block in GetMessage forever.
+        PostQuitMessage(g_selftest && g_timer_count < TIMER_TICKS_MIN ? 120 : 0);
         return 0;
     }
 
