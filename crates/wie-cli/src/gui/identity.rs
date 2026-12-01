@@ -120,9 +120,12 @@ impl GuiIdentity {
         // `MainThreadMarker` above proves we are on.
         let application = NSApplication::sharedApplication(mtm);
         // SAFETY: `setApplicationIconImage:` is AppKit's documented setter for
-        // the Dock tile image, and the image outlives the call.
+        // the Dock tile image, and the image outlives the call. Calling
+        // `dockTile().display()` forces Dock.app to redraw the tile for an
+        // unbundled CLI executable.
         unsafe {
             application.setApplicationIconImage(Some(&dock.image));
+            application.dockTile().display();
         }
         // Read back what AppKit now reports as the application icon. AppKit
         // COPIES the image into the app (pointer identity is not preserved), so
