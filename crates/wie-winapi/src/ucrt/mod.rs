@@ -591,13 +591,15 @@ fn handle_calloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let ptr = if total == 0 {
         0
     } else {
-        let p = state
+        let (p, virgin) = state
             .heap_state
             .heap
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .alloc_coherent(engine, total);
-        if p != 0 {
+            .alloc_coherent_virgin(engine, total);
+        // Virgin bump space is demand-zero and never written, so `calloc`'s
+        // zeros are already there — memsetting would only materialise pages.
+        if p != 0 && !virgin {
             let len = usize::try_from(total).unwrap_or(0);
             let zeros = vec![0_u8; len];
             engine.mem_write(p, &zeros)?;

@@ -67,5 +67,20 @@ void entry(void) {
   CHECK(*((volatile unsigned char *)p + 31) == 0, 17);
   CHECK(HeapFree(heap, 0, p) != 0, 18);
 
+  // 12. HEAP_ZERO_MEMORY must clear a *recycled* block. Step 11 only proves it
+  //     for a fresh bump block, which is demand-zero anyway; the zeroing path
+  //     is the free-list pop, so dirty a block, free it, and take it back.
+  p = HeapAlloc(heap, 0, 32);
+  CHECK(p != NULL, 19);
+  for (int i = 0; i < 32; i++) {
+    ((volatile unsigned char *)p)[i] = 0xAA;
+  }
+  CHECK(HeapFree(heap, 0, p) != 0, 20);
+  q = HeapAlloc(heap, HEAP_ZERO_MEMORY, 32);
+  CHECK(q != NULL, 21);
+  CHECK(*(volatile unsigned char *)q == 0, 22);
+  CHECK(*((volatile unsigned char *)q + 31) == 0, 23);
+  CHECK(HeapFree(heap, 0, q) != 0, 24);
+
   ExitProcess(0);
 }

@@ -116,21 +116,33 @@ impl GuestHeap {
     /// [`Self::sync_to_guest`] after (handlers that also write size headers).
     #[inline]
     pub fn alloc(&mut self, size: u64) -> u64 {
+        self.alloc_virgin(size).0
+    }
+
+    /// Like [`Self::alloc`], and also reports whether the block came straight
+    /// from the bump cursor.
+    ///
+    /// Bump space was never handed out before, and the heap arena is mapped
+    /// demand-zero, so such a block is already zero: a caller that must return
+    /// zeroed memory can skip the memset instead of materialising pages the
+    /// guest may never read.
+    #[inline]
+    pub fn alloc_virgin(&mut self, size: u64) -> (u64, bool) {
         if size == 0 {
-            return 0;
+            return (0, false);
         }
         let rounded = round_up_size(size);
         if rounded == 0 {
-            return 0;
+            return (0, false);
         }
 
         if rounded <= LARGE_THRESHOLD {
             let class = size_class_index(rounded);
             if let Some(addr) = self.free_lists.get_mut(class).and_then(std::vec::Vec::pop) {
                 self.live.insert(addr, rounded);
-                return addr;
+                return (addr, false);
             }
-            self.bump_alloc(rounded)
+            (self.bump_alloc(rounded), true)
         } else {
             // Large: best-fit among free large blocks, else bump.
             if let Some(best_i) = self.find_large_fit(rounded) {
@@ -147,9 +159,9 @@ impl GuestHeap {
                     }
                 }
                 self.live.insert(block.address, rounded);
-                return block.address;
+                return (block.address, false);
             }
-            self.bump_alloc(rounded)
+            (self.bump_alloc(rounded), true)
         }
     }
 
@@ -157,15 +169,25 @@ impl GuestHeap {
     ///
     /// **O(1)** against guest freelist heads — never walks the free chain (wall-clock).
     pub fn alloc_coherent(&mut self, engine: &mut dyn wie_cpu::CpuEngine, size: u64) -> u64 {
+        self.alloc_coherent_virgin(engine, size).0
+    }
+
+    /// Like [`Self::alloc_coherent`], and also reports whether the block came
+    /// from virgin bump space — see [`Self::alloc_virgin`].
+    pub fn alloc_coherent_virgin(
+        &mut self,
+        engine: &mut dyn wie_cpu::CpuEngine,
+        size: u64,
+    ) -> (u64, bool) {
         let Some(ctrl) = self.guest_ctrl_va else {
-            return self.alloc(size);
+            return self.alloc_virgin(size);
         };
         if size == 0 {
-            return 0;
+            return (0, false);
         }
         let rounded = round_up_size(size);
         if rounded == 0 {
-            return 0;
+            return (0, false);
         }
 
         if rounded <= LARGE_THRESHOLD {
@@ -180,7 +202,7 @@ impl GuestHeap {
                 Self::write_u64(engine, hva, next);
                 Self::write_u64(engine, head.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), rounded);
                 self.live.insert(head, rounded);
-                return head;
+                return (head, false);
             }
             // Bump from guest cursor.
             self.sync_bump_from_guest(engine);
@@ -189,19 +211,19 @@ impl GuestHeap {
                 Self::write_u64(engine, addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), rounded);
                 self.sync_bump_to_guest(engine);
             }
-            return addr;
+            return (addr, true);
         }
 
         // Large: host large freelist + guest bump only.
         self.sync_bump_from_guest(engine);
-        let addr = self.alloc(size);
+        let (addr, virgin) = self.alloc_virgin(size);
         if addr != 0 {
             if let Some(sz) = self.live.get(&addr).copied() {
                 Self::write_u64(engine, addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), sz);
             }
             self.sync_bump_to_guest(engine);
         }
-        addr
+        (addr, virgin)
     }
 
     /// Frees a previously allocated block. Returns `true` if the address was live.
@@ -431,6 +453,18 @@ mod tests {
         assert!(heap.free(b));
         assert!(heap.free(c));
         assert_eq!(heap.live_count(), 0);
+    }
+
+    #[test]
+    fn virgin_flag_marks_bump_blocks_only() {
+        let mut heap = GuestHeap::new(0x1000, 0x1000 + 1024 * 1024);
+        let (a, virgin_a) = heap.alloc_virgin(32);
+        assert_ne!(a, 0);
+        assert!(virgin_a, "a block from the bump cursor was never written");
+        assert!(heap.free(a));
+        let (b, virgin_b) = heap.alloc_virgin(32);
+        assert_eq!(b, a, "the freed block is reused");
+        assert!(!virgin_b, "a recycled block holds the previous contents");
     }
 
     #[test]
