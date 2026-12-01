@@ -1185,17 +1185,19 @@ pub(super) fn lower_div(
     let is_zero = bcx.ins().icmp(IntCC::Equal, divisor, zero);
     let divisor_safe = bcx.ins().select(is_zero, one, divisor);
 
-    let (q, r) = if signed {
-        (
-            bcx.ins().sdiv(dividend, divisor_safe),
-            bcx.ins().srem(dividend, divisor_safe),
-        )
+    // One hardware divide, not two: the remainder is `n - q * d`. `sdiv`/`srem`
+    // each lower to their own divide plus trap checks, and a DOOM Retro column
+    // drawer runs `idiv edi` once per pixel — about half of that loop's time.
+    // For truncating division (`sdiv`/`udiv`, which is what x86 does) the
+    // identity is exact in 64 bits, because the dividend is at most 2^63 and the
+    // product `q * d` never exceeds it in magnitude.
+    let q = if signed {
+        bcx.ins().sdiv(dividend, divisor_safe)
     } else {
-        (
-            bcx.ins().udiv(dividend, divisor_safe),
-            bcx.ins().urem(dividend, divisor_safe),
-        )
+        bcx.ins().udiv(dividend, divisor_safe)
     };
+    let product = bcx.ins().imul(q, divisor_safe);
+    let r = bcx.ins().isub(dividend, product);
     let q = bcx.ins().select(is_zero, zero, q);
     let r = bcx.ins().select(is_zero, zero, r);
 
