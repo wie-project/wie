@@ -356,19 +356,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_DESTROY:
         // Exit code 0 only if every stage ran; distinct codes name the
-        // first stage that did not.
+        // first stage that did not. Interactive runs have no stage contract
+        // (WM_TIMER drives nothing there), so closing the window is a
+        // normal exit.
         {
             int code = 0;
-            if (g_timer_count < TIMER_TICKS_MIN) {
-                code = 150;
-            } else if (!g_click_ok) {
-                code = 151;
-            } else if (!g_about_ok) {
-                code = 152;
-            } else if (!g_dialog_ok) {
-                code = 153;
-            } else if (!g_menu_quit_ok) {
-                code = 154;
+            if (g_selftest) {
+                if (g_timer_count < TIMER_TICKS_MIN) {
+                    code = 150;
+                } else if (!g_click_ok) {
+                    code = 151;
+                } else if (!g_about_ok) {
+                    code = 152;
+                } else if (!g_dialog_ok) {
+                    code = 153;
+                } else if (!g_menu_quit_ok) {
+                    code = 154;
+                }
             }
             PostQuitMessage(code);
         }
