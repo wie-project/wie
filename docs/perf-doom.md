@@ -13,12 +13,32 @@ WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 RUST_LOG=wiegui=info \
 # fps = frames_published / (wall_ms / 1000)
 ```
 
-Neither half is in git: `./scripts/fetch.sh doomretro` pulls the pinned win64
-bundle from the upstream release, and `./scripts/fetch.sh freedoom` pulls the
-free IWADs (`freedoom1.wad`, `freedoom2.wad` — FreeDoom is a from-scratch
-replacement for Doom's art, levels and sound, so no commercial WAD is needed).
-Both land in `real_exes/doomretro/` and both are checksum-verified against the
-hash the release publishes.
+### Fetching the guest
+
+Neither half is in git, and each comes from its own GitHub release:
+
+```sh
+./scripts/fetch.sh doomretro   # real_exes/doomretro/: exe, SDL2, doomretro.wad
+./scripts/fetch.sh freedoom    # freedoom1.wad + freedoom2.wad beside the exe
+cargo build -p wie-cli --release
+```
+
+`doomretro.wad` ships with the engine and is loaded automatically, but it is a
+PWAD (DEHACKED and replacement graphics, no maps), so it is the second command
+that makes the exe boot. FreeDoom stands in for the commercial WADs; a WAD you
+own works just as well — put it in the same directory and name it in `-iwad`
+(`freedoom2.wad` and `DOOM2.WAD` are the interchangeable pair, Doom 1's
+`DOOM.WAD` loads different maps and so gives different numbers).
+
+Both fetches are pinned and verified: the version is a constant in
+`scripts/fetch.sh`, and the expected hash is read from the release itself — its
+`digest` field, or for FreeDoom's 2024 release its `-CHECKSUM` asset — so a
+replaced or truncated download fails before anything is unpacked. `--force`
+re-fetches an app that is already present.
+
+The run above is the VM backend, which is the default on Apple silicon; an
+explicit `WIE_CPU=vm` turns "the hypervisor will not open" into an error
+instead of the JIT fallback.
 
 ## 2026-11-30 (cycle 6) — the window is black: the fps numbers count frames nobody can see
 
