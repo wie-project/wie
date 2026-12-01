@@ -147,7 +147,9 @@ use super::analysis::ensure_xmm_loaded;
 use super::emit::{MemEnv, TripCounter, emit_chain_or_exit, exit_args, writeback_gprs};
 use super::err::{LowerError, noted};
 use super::flags::{FlagState, decompose_packed, iconst_u64, pack_once};
-use super::insn::{PendingFlags, flush_pending_deferred, lower_insn};
+use super::insn::{
+    PendingFlags, flags_dead_after_table, flush_pending_deferred, lower_insn, set_flags_dead_after,
+};
 use super::mem::{attach_homes, block_homes, hoist_pin_slot, hoist_refill};
 use super::region::{
     GuestInsn, LoopRegion, RegionLimits, RegionRefusal, form_loop_region, form_self_loop_region,
@@ -616,7 +618,12 @@ fn emit_body(
     let mut xmm_vals = [bcx.ins().iconst(types::I64, 0); 32];
     let mut xmm_loaded = [false; 16];
 
-    for guest in plan.body {
+    let dead_after = {
+        let insns: Vec<&iced_x86::Instruction> = plan.body.iter().map(|g| &g.insn).collect();
+        flags_dead_after_table(&insns)
+    };
+    for (index, guest) in plan.body.iter().enumerate() {
+        set_flags_dead_after(dead_after.get(index).copied().unwrap_or(false));
         // The fault path (`set_fault(ctx, insn_ip, …)`) is driven by the iced
         // instruction's own IP, so the description's RIP must be the same number or
         // a mid-loop page fault would report a guest IP the guest never ran.

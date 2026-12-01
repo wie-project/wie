@@ -5,7 +5,8 @@ use super::analysis::{ensure_gprs_loaded, ensure_xmm_loaded, entry_decode_mask};
 use super::flags::{FlagState, decompose_bits, iconst_u64, pack_once, packed_word, resync_state};
 use super::gpr::mark_dirty;
 use super::insn::{
-    PendingFlags, flush_pending, flush_pending_deferred, flush_pending_impl, lower_insn,
+    PendingFlags, flags_dead_after_table, flush_pending, flush_pending_deferred,
+    flush_pending_impl, lower_insn, set_flags_dead_after,
 };
 use super::mem::call_load;
 use super::string::lower_string;
@@ -1159,7 +1160,12 @@ pub(super) fn emit_body_and_term(
         None
     };
 
-    for d in body {
+    let dead_after = {
+        let insns: Vec<&iced_x86::Instruction> = body.iter().map(|d| &d.instr).collect();
+        flags_dead_after_table(&insns)
+    };
+    for (index, d) in body.iter().enumerate() {
+        set_flags_dead_after(dead_after.get(index).copied().unwrap_or(false));
         if let Some(sites) = mem_env.sites.as_ref() {
             sites.end_operand();
         }
