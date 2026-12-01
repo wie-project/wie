@@ -1087,21 +1087,26 @@ pub(crate) extern "C" fn wie_div64(op: u64, hi: u64, lo: u64, dv: u64) -> u64 {
     if dv == 0 {
         return 0;
     }
-    if op == 0 {
+    let want_rem = op & 2 != 0;
+    if op & 1 == 0 {
         let n = ((hi as u128) << 64) | lo as u128;
         let d = dv as u128;
-        let q = (n / d) as u64; // >64-bit quotient wraps low half (hw would #DE)
-        let r = (n % d) as u64;
-        (r.wrapping_shl(64)) | q
+        if want_rem {
+            (n % d) as u64
+        } else {
+            (n / d) as u64 // >64-bit quotient wraps low half (hw would #DE)
+        }
     } else {
         let n = (((hi as i64) as i128) << 64) | lo as i128;
         let d = dv as i64 as i128;
         if d == -1 && n == i128::MIN {
             return 0; // hardware #DE; benign fallback q=0,r=0
         }
-        let q = ((n / d) as i64) as u64;
-        let r = ((n % d) as i64) as u64;
-        (r.wrapping_shl(64)) | q
+        if want_rem {
+            ((n % d) as i64) as u64
+        } else {
+            ((n / d) as i64) as u64
+        }
     }
 }
 
@@ -1123,16 +1128,16 @@ pub(super) fn lower_div(
         let rax = read_gpr(gpr, Register::RAX)?;
         let rdx = read_gpr(gpr, Register::EDX)?;
         let div_op = read_op_mem(bcx, instr, 0, gpr, *rflags, mem)?; // I64
-        let op_v = iconst_u64(bcx, u64::from(signed));
         let cref = mem
             .div64_ref
             .ok_or_else(|| LowerError::verifier("internal: div64 helper not declared"))?;
-        let call = bcx.ins().call(cref, &[op_v, rdx, rax, div_op]);
-        let res = bcx.inst_results(call)[0];
-        let mask64 = iconst_u64(bcx, u64::MAX);
-        let q64 = bcx.ins().band(res, mask64);
-        let sh = iconst_u64(bcx, 64);
-        let r64 = bcx.ins().ushr(res, sh);
+        // Two calls, one half each: both read RDX:RAX before either write.
+        let q_op = iconst_u64(bcx, u64::from(signed));
+        let q_call = bcx.ins().call(cref, &[q_op, rdx, rax, div_op]);
+        let q64 = bcx.inst_results(q_call)[0];
+        let r_op = iconst_u64(bcx, u64::from(signed) | 2);
+        let r_call = bcx.ins().call(cref, &[r_op, rdx, rax, div_op]);
+        let r64 = bcx.inst_results(r_call)[0];
         write_gpr(bcx, gpr, dirty, Register::RAX, q64)?;
         write_gpr(bcx, gpr, dirty, Register::EDX, r64)?;
         return Ok(());
@@ -1584,5 +1589,34 @@ pub(super) fn write_op_mem(
             call_store(bcx, mem, gpr, rflags, addr, width, val, instr.ip())
         }
         _ => Err(LowerError::form("store_form")),
+    }
+}
+
+#[cfg(test)]
+mod div64_tests {
+    use super::wie_div64;
+
+    /// The helper returns one half per call: a packed `(r << 64) | q` cannot
+    /// fit a `u64` and used to come back as `r | q`.
+    #[test]
+    fn div64_returns_quotient_and_remainder_separately() {
+        // Unsigned: 100 / 7 = 14 r 2.
+        assert_eq!(wie_div64(0, 0, 100, 7), 14);
+        assert_eq!(wie_div64(2, 0, 100, 7), 2);
+        // Signed, the SDL_GetTicks64 shape: (cqo; idiv) of a positive dividend.
+        let now_minus_start: u64 = 1_234_567;
+        let n = now_minus_start * 1000;
+        assert_eq!(wie_div64(1, 0, n, 10_000_000), n / 10_000_000);
+        assert_eq!(wie_div64(3, 0, n, 10_000_000), n % 10_000_000);
+        // Signed negative dividend: -7 / 2 = -3 r -1 (truncating), RDX = all ones.
+        let neg = (-7_i64) as u64;
+        assert_eq!(wie_div64(1, u64::MAX, neg, 2), (-3_i64) as u64);
+        assert_eq!(wie_div64(3, u64::MAX, neg, 2), (-1_i64) as u64);
+        // 128-bit unsigned dividend: (1 << 64) / 3 = 0x5555.. r 1.
+        assert_eq!(wie_div64(0, 1, 0, 3), 0x5555_5555_5555_5555);
+        assert_eq!(wie_div64(2, 1, 0, 3), 1);
+        // Zero divisor and INT_MIN / -1 are benign zeros, as before.
+        assert_eq!(wie_div64(0, 0, 5, 0), 0);
+        assert_eq!(wie_div64(1, 1 << 63, 0, u64::MAX), 0);
     }
 }
