@@ -306,7 +306,10 @@ fn run_indexed(
     let src_step = i64::try_from(width).unwrap_or(0) + geom.src_skip;
     let dst_step = i64::try_from(dst_row_bytes).unwrap_or(0) + geom.dst_skip;
 
-    let mut src_row_buffer = [0_u8; 1024];
+    // One row of the 8-bit source, sized to the blit. (A fixed 1 KiB array used to
+    // sit here: a surface wider than 1024 pixels — DOOM Retro's is 1280 — failed
+    // with "wider than the staging buffer" and stopped the session.)
+    let mut src_row_buffer = vec![0_u8; width];
     for row in 0..rows {
         let src_row = step(geom.src_va, row, src_step)?;
         let dst_row = step(geom.dst_va, row, dst_step)?;
@@ -314,11 +317,7 @@ fn run_indexed(
         // guest ranges cannot alias; still, staging the (small) source row
         // keeps the destination borrow exclusive and the aliasing argument
         // trivial.
-        let Some(src_buffer) = src_row_buffer.get_mut(..width) else {
-            return Err(anyhow::anyhow!(
-                "blit source row wider than the staging buffer"
-            ));
-        };
+        let src_buffer = src_row_buffer.as_mut_slice();
         if src_buffer.is_empty() {
             continue;
         }

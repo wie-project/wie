@@ -116,10 +116,11 @@ fn write_surface(
     bytes[24..28].copy_from_slice(&pitch.to_le_bytes());
     bytes[32..40].copy_from_slice(&pixels.to_le_bytes());
     bytes[48..52].copy_from_slice(&locked.to_le_bytes());
-    bytes[64..66].copy_from_slice(&clip.0.to_le_bytes());
-    bytes[66..68].copy_from_slice(&clip.1.to_le_bytes());
-    bytes[68..70].copy_from_slice(&clip.2.to_le_bytes());
-    bytes[70..72].copy_from_slice(&clip.3.to_le_bytes());
+    // `SDL_Rect clip_rect`: four 32-bit ints.
+    bytes[64..68].copy_from_slice(&i32::from(clip.0).to_le_bytes());
+    bytes[68..72].copy_from_slice(&i32::from(clip.1).to_le_bytes());
+    bytes[72..76].copy_from_slice(&i32::from(clip.2).to_le_bytes());
+    bytes[76..80].copy_from_slice(&i32::from(clip.3).to_le_bytes());
     bytes[80..88].copy_from_slice(&map.to_le_bytes());
     engine.mem_write(va, &bytes).expect("write surface");
 }
@@ -165,11 +166,14 @@ fn write_blit_map(
 
 /// Write a guest `SDL_Rect`.
 fn write_guest_rect(engine: &mut IcedCpu, va: u64, x: i16, y: i16, w: u16, h: u16) {
-    let mut bytes = [0_u8; 8];
-    bytes[0..2].copy_from_slice(&x.to_le_bytes());
-    bytes[2..4].copy_from_slice(&y.to_le_bytes());
-    bytes[4..6].copy_from_slice(&w.to_le_bytes());
-    bytes[6..8].copy_from_slice(&h.to_le_bytes());
+    // SDL2's `SDL_Rect` is four 32-bit ints (16 bytes). The 8-byte `Sint16`/`Uint16`
+    // shape these tests used to write is SDL 1.2's, and a host handler that read it
+    // that way decoded every real rect as {0, 0, 0, 0}.
+    let mut bytes = [0_u8; 16];
+    bytes[0..4].copy_from_slice(&i32::from(x).to_le_bytes());
+    bytes[4..8].copy_from_slice(&i32::from(y).to_le_bytes());
+    bytes[8..12].copy_from_slice(&i32::from(w).to_le_bytes());
+    bytes[12..16].copy_from_slice(&i32::from(h).to_le_bytes());
     engine.mem_write(va, &bytes).expect("write rect");
 }
 
@@ -282,6 +286,88 @@ fn blit_expands_palette_straight_into_the_destination() {
                 "row {row} column {column} must be the table entry for index {index}"
             );
         }
+    }
+}
+
+/// A source row wider than 1024 pixels — DOOM Retro's surface is 1280 wide.
+///
+/// `run_indexed` used to stage each source row in a fixed 1 KiB array and
+/// returned "blit source row wider than the staging buffer", which stopped the
+/// whole session the moment the SDL2 rect layout was read correctly and the
+/// host blit first ran on a real guest. Every earlier test used a 4-pixel row.
+#[test]
+fn a_blit_wider_than_one_kilobyte_per_row_runs_natively() {
+    const W: usize = 1300;
+    const H: usize = 2;
+    const SRC_WIDE: u64 = 0x2_0000;
+    const DST_WIDE: u64 = 0x3_0000;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    setup_expanding_blit(&mut engine);
+    let (w, h) = (i32::try_from(W).unwrap_or(0), i32::try_from(H).unwrap_or(0));
+    // The blit map mirrors the surfaces' pitches; a mismatch is declined.
+    write_blit_map(
+        &mut engine,
+        BLIT_MAP,
+        DST_SURFACE,
+        0,
+        SRC_FORMAT,
+        DST_FORMAT,
+        w,
+        w * 4,
+        LUT,
+        0,
+        0,
+        (1, 1),
+    );
+    write_surface(
+        &mut engine,
+        SRC_SURFACE,
+        0,
+        SRC_FORMAT,
+        w,
+        h,
+        w,
+        SRC_WIDE,
+        0,
+        (0, 0, W as u16, H as u16),
+        BLIT_MAP,
+    );
+    write_surface(
+        &mut engine,
+        DST_SURFACE,
+        0,
+        DST_FORMAT,
+        w,
+        h,
+        w * 4,
+        DST_WIDE,
+        0,
+        (0, 0, W as u16, H as u16),
+        0,
+    );
+    let src: Vec<u8> = (0..W * H).map(|i| (i % 251) as u8).collect();
+    engine.mem_write(SRC_WIDE, &src).expect("write src");
+    write_guest_rect(&mut engine, RECT, 0, 0, W as u16, H as u16);
+    let dst_rect = 0x5010_u64;
+    write_guest_rect(&mut engine, dst_rect, 0, 0, W as u16, H as u16);
+    write_regs(&mut engine, SRC_SURFACE, RECT, DST_SURFACE, dst_rect, 0);
+    assert_return_value!(
+        crate::sdl2::blit::handle_lower_blit(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+    let out = read_bytes(&mut engine, DST_WIDE, W * H * 4);
+    for index in [0_usize, 1, 1023, 1024, 1025, W - 1, W, W * H - 1] {
+        let expected = (0x0100_0000_u32 + u32::from(src[index])).to_le_bytes();
+        assert_eq!(
+            &out[index * 4..index * 4 + 4],
+            &expected,
+            "pixel {index} of a {W}x{H} blit"
+        );
     }
 }
 
