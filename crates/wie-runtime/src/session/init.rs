@@ -34,8 +34,13 @@ fn stage_wad_payload(
     exe: &Path,
     module_path: &str,
 ) -> Result<()> {
-    let Some(host_exe_dir) = exe.parent() else {
-        return Ok(());
+    // A bare filename (`wie run doomretro.exe`) has `parent() == Some("")`,
+    // which is not "no parent": `read_dir("")` answers ENOENT and used to abort
+    // session init before the guest started. For a relative argument the exe's
+    // directory is the cwd.
+    let host_exe_dir = match exe.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
     };
     let guest_dir = wie_winapi::port::guest_parent(module_path);
     let Some(map) = wie_winapi::port::guest_path_to_host(volumes, &guest_dir) else {
@@ -1426,6 +1431,20 @@ mod tests {
         fn drop(&mut self) {
             drop(std::fs::remove_dir_all(&self.0));
         }
+    }
+
+    /// A bare exe argument has `parent() == Some("")`, not `None`: the guard
+    /// that used to accept only `None` then called `read_dir("")`, which is
+    /// ENOENT, and that error aborted session init before the guest started.
+    /// `wie run doomretro.exe` from the exe's own directory is a normal way to
+    /// launch — it must stage from the cwd instead of failing.
+    #[test]
+    fn stage_wad_payload_accepts_a_bare_exe_filename() {
+        let bottle = TempDir::new("wad-bare-name-bottle");
+        let volumes =
+            wie_winapi::port::VolumeConfig::from_parts(Some(bottle.path().to_path_buf()), None);
+        super::stage_wad_payload(&volumes, Path::new("doomretro.exe"), r"C:\doomretro.exe")
+            .expect("a bare filename stages from the cwd, it does not fail on read_dir(\"\")");
     }
 
     /// `stage_wad_payload` copies sibling `.wad` game data into the
