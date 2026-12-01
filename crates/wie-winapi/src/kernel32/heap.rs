@@ -17,11 +17,14 @@ pub fn handle_heap_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         0
     } else {
         let alloc_size = if size == 0 { 1 } else { size };
-        let addr = {
+        let (addr, virgin) = {
             let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
-            heap.alloc_coherent(ctx.engine, alloc_size)
+            heap.alloc_coherent_virgin(ctx.engine, alloc_size)
         };
-        if addr != 0 && (flags & HEAP_ZERO_MEMORY) != 0 {
+        // Virgin bump space is demand-zero and was never written, so it is
+        // already the zeros `HEAP_ZERO_MEMORY` asks for: memsetting it would
+        // only materialise pages the guest may never read.
+        if addr != 0 && !virgin && (flags & HEAP_ZERO_MEMORY) != 0 {
             let zero_len = {
                 let heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
                 heap.size_of(addr).unwrap_or(alloc_size)

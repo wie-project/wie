@@ -23,6 +23,9 @@ use wie_winapi::port::{WinApiId, encode_alias};
 
 /// Control block: bump (u64) + freelist heads (24 × u64).
 pub(crate) const HEAP_CTRL_SIZE: usize = 8 + HEAP_SIZE_CLASS_COUNT * 8;
+/// Byte offset of the 32-bit spinlock word in `guest_heap_ctrl` (immediately
+/// after the bump cursor and freelist heads, within the 4 KiB control page).
+const HEAP_LOCK_OFFSET: i32 = HEAP_CTRL_SIZE as i32;
 
 /// Layout of the in-guest heap control block and helper code region.
 #[derive(Debug, Clone)]
@@ -75,8 +78,8 @@ pub(crate) fn install_guest_heap_accel(
 ) -> Result<GuestHeapAccelConfig> {
     let config = GuestHeapAccelConfig::from_layout(layout);
 
-    // Zero control block; bump starts at heap_base.
-    let mut ctrl = vec![0_u8; HEAP_CTRL_SIZE];
+    // Zero control block (bump + freelist heads + spinlock word); bump starts at heap_base.
+    let mut ctrl = vec![0_u8; HEAP_CTRL_SIZE + 8];
     ctrl[0..8].copy_from_slice(&config.heap_base.to_le_bytes());
     engine
         .mem_write(config.ctrl_va, &ctrl)
@@ -190,6 +193,10 @@ fn write_heap_alloc_impl(
     // rbp/ctrl: mov rsi, ctrl_va
     c.extend_from_slice(&[0x48, 0xbe]);
     c.extend_from_slice(&config.ctrl_va.to_le_bytes());
+    // Acquire spinlock at [rsi + HEAP_LOCK_OFFSET] so concurrent guest threads
+    // cannot race on the freelist heads or bump cursor.
+    emit_spin_acquire(&mut c);
+
     // head = freelist[class] at ctrl+8+ebp*8
     c.extend_from_slice(&[0x48, 0x89, 0xe8]); // mov rax, rbp
     c.extend_from_slice(&[0x48, 0xc1, 0xe0, 0x03]); // shl rax, 3
@@ -217,6 +224,7 @@ fn write_heap_alloc_impl(
     c.extend_from_slice(&[0x48, 0x89, 0xcf]); // mov rdi, rcx
     // ensure header size
     c.extend_from_slice(&[0x48, 0x89, 0x5f, 0xf8]); // mov [rdi-8], rbx
+    emit_spin_release(&mut c);
     let jmp_ret = c.len();
     c.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp ret_pos
 
@@ -232,21 +240,39 @@ fn write_heap_alloc_impl(
     // end = payload + rounded
     c.extend_from_slice(&[0x48, 0x89, 0xf9]); // mov rcx, rdi
     c.extend_from_slice(&[0x48, 0x01, 0xd9]); // add rcx, rbx
-    // if end > heap_end → fallback (OOM)
+    // if end > heap_end → release lock and fallback (OOM)
     c.extend_from_slice(&[0x48, 0xb8]);
     c.extend_from_slice(&config.heap_end.to_le_bytes());
     c.extend_from_slice(&[0x48, 0x39, 0xc1]); // cmp rcx, heap_end
     let ja_oom = c.len();
-    c.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]); // ja fallback
+    c.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]); // ja oom_unlock
     // write bump = end
     c.extend_from_slice(&[0x48, 0x89, 0x0e]); // mov [rsi], rcx
     // write size header
     c.extend_from_slice(&[0x48, 0x89, 0x5f, 0xf8]); // mov [rdi-8], rbx
+    emit_spin_release(&mut c);
 
-    // Skip HEAP_ZERO_MEMORY: host path ignores zeroing too; Unicorn rep-stos is costly.
+    // Zero payload when HEAP_ZERO_MEMORY (0x08) is set (outside the lock).
+    // `rbx` is a size-class multiple of 16 (>= 16), so qword `rep stosq` is exact.
     let ret_pos = c.len();
+    c.extend_from_slice(&[0x41, 0xf6, 0xc3, 0x08]); // test r11b, 0x08
+    let jz_no_zero = c.len();
+    c.extend_from_slice(&[0x74, 0]); // jz no_zero
+    c.extend_from_slice(&[0x48, 0x89, 0xfa]); // mov rdx, rdi
+    c.extend_from_slice(&[0x48, 0x89, 0xd9]); // mov rcx, rbx
+    c.extend_from_slice(&[0x48, 0xc1, 0xe9, 0x03]); // shr rcx, 3
+    c.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
+    c.extend_from_slice(&[0xfc]); // cld
+    c.extend_from_slice(&[0xf3, 0x48, 0xab]); // rep stosq
+    c.extend_from_slice(&[0x48, 0x89, 0xd7]); // mov rdi, rdx
+    let no_zero = c.len();
+    c[jz_no_zero + 1] = (no_zero - (jz_no_zero + 2)) as u8;
+
     c.extend_from_slice(&[0x48, 0x89, 0xf8]); // mov rax, rdi
     c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]); // pop; ret
+
+    let oom_unlock = c.len();
+    emit_spin_release(&mut c);
 
     let fallback = c.len();
     c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b]); // pop
@@ -264,7 +290,7 @@ fn write_heap_alloc_impl(
     patch_rel32(&mut c, jb_bad_head + 2, jb_bad_head + 6, bump_pos);
     patch_rel32(&mut c, jae_bad_head + 2, jae_bad_head + 6, bump_pos);
     patch_rel32(&mut c, jmp_ret + 1, jmp_ret + 5, ret_pos);
-    patch_rel32(&mut c, ja_oom + 2, ja_oom + 6, fallback);
+    patch_rel32(&mut c, ja_oom + 2, ja_oom + 6, oom_unlock);
 
     engine
         .mem_write(config.alloc_impl_va, &c)
@@ -352,6 +378,7 @@ fn write_heap_free_impl(
 
     c.extend_from_slice(&[0x48, 0xbe]);
     c.extend_from_slice(&config.ctrl_va.to_le_bytes());
+    emit_spin_acquire(&mut c);
     c.extend_from_slice(&[0x48, 0x89, 0xe8]); // mov rax, rbp
     c.extend_from_slice(&[0x48, 0xc1, 0xe0, 0x03]); // shl rax, 3
     c.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x06, 0x08]); // mov rcx, [rsi+rax+8]
@@ -359,6 +386,7 @@ fn write_heap_free_impl(
     c.extend_from_slice(&[0x48, 0x89, 0x7c, 0x06, 0x08]); // mov [rsi+rax+8], rdi
     // Zero size header so a second free (or host free_coherent) sees double-free.
     c.extend_from_slice(&[0x48, 0xc7, 0x47, 0xf8, 0x00, 0x00, 0x00, 0x00]); // mov qword [rdi-8], 0
+    emit_spin_release(&mut c);
 
     let success = c.len();
     c.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
@@ -406,4 +434,25 @@ fn write_heap_free_impl(
         anyhow::bail!("HeapFree guest impl too large: {} bytes", c.len());
     }
     Ok(())
+}
+
+/// Emit a spinlock acquire on `[rsi + HEAP_LOCK_OFFSET]` (clobbers `eax`).
+fn emit_spin_acquire(c: &mut Vec<u8>) {
+    let loop_start = c.len();
+    c.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    c.extend_from_slice(&[0x87, 0x86]); // xchg [rsi + disp32], eax (implicitly locked)
+    c.extend_from_slice(&HEAP_LOCK_OFFSET.to_le_bytes());
+    c.extend_from_slice(&[0x85, 0xc0]); // test eax, eax
+    c.extend_from_slice(&[0x74, 0x04]); // jz +4 (past pause + jmp)
+    c.extend_from_slice(&[0xf3, 0x90]); // pause
+    let jmp_back = i8::try_from(loop_start as isize - (c.len() as isize + 2))
+        .expect("spinloop fits in rel8");
+    c.extend_from_slice(&[0xeb, jmp_back as u8]); // jmp loop_start
+}
+
+/// Emit a spinlock release on `[rsi + HEAP_LOCK_OFFSET]`.
+fn emit_spin_release(c: &mut Vec<u8>) {
+    c.extend_from_slice(&[0xc7, 0x86]); // mov dword ptr [rsi + disp32], 0
+    c.extend_from_slice(&HEAP_LOCK_OFFSET.to_le_bytes());
+    c.extend_from_slice(&0_u32.to_le_bytes());
 }
