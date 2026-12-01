@@ -12,7 +12,7 @@ contract, and where each tier runs.
 | Tier | Command | What it covers | Where it runs |
 | --- | --- | --- | --- |
 | **Fast lane** | `cargo nextest run --profile fast` | whole workspace suite minus the two slow groups (`gui`, `guest` — the `micro_*`, `clock_stub` and `idle_park_wake` test binaries) | inner dev loop, every save |
-| **Full gate** | `./scripts/check.sh` | nine steps in order: file-size cap, crate-dependency direction, the `winapi-port` boundary, `cargo fmt --all --check`, clippy (advisory except the `deny`-level entries, maintainability plan T1.2), `make -C micro-exes`, the FULL `cargo nextest run --workspace` (slow groups included), `scripts/run-micro-suite.sh`, the `long_loop` perf budget | **authoritative pre-PR gate** — locally in full; CI runs the same functions split across named steps |
+| **Full gate** | `./scripts/check.sh` | ten steps in order: file-size cap, crate-dependency direction, the `winapi-port` boundary, `cargo fmt --all --check`, clippy (advisory except the `deny`-level entries, maintainability plan T1.2), `make -C micro-exes`, the FULL `cargo nextest run --workspace` (slow groups included), `scripts/run-micro-suite.sh`, the release binary's hypervisor entitlement, the `long_loop` perf budget | **authoritative pre-PR gate** — locally in full; CI runs the same functions split across named steps |
 | **Nightly axes** | `./scripts/run-micro-suite.sh all --matrix` (plus the slow groups by hand) | the same guests re-run under `WIE_JIT_MEM=slow`, `WIE_JIT_MEM=pin` and `WIE_CPU=iced`; the full ~70-exe data-driven sweep; the 40 s fixed-window GUI harnesses | not on the push path — run before touching memory lowering, JIT chaining or CPU dispatch, and the target for a future scheduled job |
 
 `scripts/check.sh` is the gate: nothing in the fast lane short-circuits any of
@@ -186,10 +186,20 @@ order: checkout → Rust → cargo cache → nextest → mingw-w64 (+ `--version
 probes) → `cargo fmt --all --check` → `./scripts/check.sh --only file-sizes` →
 `./scripts/check.sh --only dep-direction` → clippy (`deny`-level lints fail it) →
 `make -C micro-exes` → `cargo nextest run --workspace` →
-`cargo build -p wie-cli --release` → `scripts/run-micro-suite.sh` for
+`cargo build -p wie-cli --release` → `./scripts/check.sh --only entitlement` →
+`scripts/run-micro-suite.sh` for
 `console_tests`, `pthread_tests`, `cpp_exes`, `dll_tests`. `Non-macOS compile
 check` (on `ubuntu-latest`) runs `./scripts/check-non-macos.sh`, and is
 deliberately not `continue-on-error`.
+
+The `entitlement` step is the only thing CI can establish about the VM backend.
+`macos-latest` is itself an arm64 VM and Apple's Virtualization.framework has no
+nested virtualization, so no signed binary can open a Hypervisor.framework guest
+there: `hv_vm_create` fails and everything above runs the JIT. What the step does
+catch is the shipped artifact losing its signature — a `strip` or a linker
+override after the link leaves a binary that passes every test here and cannot
+open the default backend on a user's Mac. VM execution is gated by the
+micro-suite on real hardware instead.
 
 Two gate steps are **not** in CI: `winapi-port` (it needs only grep and runs in
 `./scripts/check.sh`) and `perf` (a wall-clock budget that is meaningless on a

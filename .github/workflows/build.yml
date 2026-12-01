@@ -37,6 +37,12 @@ jobs:
       - name: Build wie-cli (release)
         run: cargo build -p wie-cli --release
 
+      # The entitlement is what lets the downloaded binary open the VM backend;
+      # it is applied by the linker wrapper, so assert it survived before the
+      # tarball is published.
+      - name: Release binary entitlement
+        run: ./scripts/check.sh --only entitlement
+
       - name: Package the binary
         run: tar czf wie-macos-arm64.tar.gz -C target/release wie
 
