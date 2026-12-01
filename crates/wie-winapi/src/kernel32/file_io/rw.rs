@@ -233,9 +233,14 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
                     || guest_basename(pg).eq_ignore_ascii_case(&main_name)
             }
         };
-        // Phase 1: advance cursor and capture slice bounds without cloning the path/body.
-        let (start, end, cursor_after, is_exe, path_disp) = {
-            let (cursor_usize, end, cursor_after, path_for_exe) = {
+        // Phase 1: advance cursor and capture the slice bounds without cloning
+        // the path/body. The byte count is what phase 2 needs, not an end
+        // offset: `saturating_sub` already turns a cursor past the end into a
+        // zero-byte read, and Windows answers that read with TRUE and 0 bytes —
+        // only a *negative* SetFilePointer is refused. DOOM Retro seeks past a
+        // WAD lump's end and reads there, which must not be an error.
+        let (start, read_len, cursor_after, is_exe, path_disp) = {
+            let (cursor_usize, read_len, cursor_after, path_for_exe) = {
                 let open_file = find_open_file_mut(state, handle)
                     .context("open file vanished during ReadFile")?;
 
@@ -244,27 +249,33 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
                     usize::try_from(cursor_before).context("file cursor does not fit usize")?;
                 let available = open_file.bytes.len().saturating_sub(cursor_usize);
                 let read_len = requested.min(available);
-                let end = cursor_usize
-                    .checked_add(read_len)
-                    .context("ReadFile end offset overflow")?;
                 let read_len_u64 =
                     u64::try_from(read_len).context("ReadFile byte count does not fit u64")?;
                 open_file.cursor = cursor_before
                     .checked_add(read_len_u64)
                     .context("ReadFile cursor overflow")?;
-                (cursor_usize, end, open_file.cursor, open_file.path.clone())
+                (
+                    cursor_usize,
+                    read_len,
+                    open_file.cursor,
+                    open_file.path.clone(),
+                )
             };
             let is_exe = is_exe_of(&path_for_exe);
-            (cursor_usize, end, cursor_after, is_exe, path_for_exe)
+            (cursor_usize, read_len, cursor_after, is_exe, path_for_exe)
         };
 
         // Phase 2: immutable borrow for zero-copy mem_write of the file slice.
         {
             let open_file =
                 find_open_file(state, handle).context("ReadFile write: open file vanished")?;
+            // `start > bytes.len()` is exactly the past-EOF case, and clamping
+            // it is what keeps this slice honest: the `read_len` phase 1 already
+            // charged to the cursor is the length taken here.
+            let start = start.min(open_file.bytes.len());
             let data = open_file
                 .bytes
-                .get(start..end)
+                .get(start..start + read_len)
                 .context("ReadFile slice out of range")?;
             engine
                 .mem_write(buffer_va, data)

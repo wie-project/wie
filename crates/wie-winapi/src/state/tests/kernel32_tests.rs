@@ -1395,6 +1395,71 @@ fn test_create_file_delete_on_close_unlinks_at_close() {
     );
 }
 
+/// A guest may seek past the end and read there: `SetFilePointerEx` rejects
+/// only a *negative* position, and Windows answers the following read with TRUE
+/// and 0 bytes. DOOM Retro walks WAD lumps that way — seek to `position`, read
+/// `size`, the last lump's size being `file_size - position` — and the buffered
+/// `ReadFile` used to fail it as "slice out of range", which the pump treats as
+/// a fatal unsupported API and stops the session.
+#[test]
+fn test_read_file_past_end_of_file_reads_zero_bytes() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    let host = std::env::temp_dir().join(format!("wie-past-eof-{}.bin", std::process::id()));
+    std::fs::write(&host, b"0123456789abcdef").expect("write host file");
+    let bottle = std::env::temp_dir().join(format!("wie-past-eof-bottle-{}", std::process::id()));
+    std::fs::create_dir_all(bottle.join("drive_c")).expect("create bottle");
+    state.file_io.bottle_root = Some(bottle.clone());
+    state.file_io.volumes = VolumeConfig {
+        bottle_root: Some(bottle),
+        drive_d_root: None,
+    };
+    kernel32::mount_host_file(&mut state, r"C:\past-eof.bin", &host).expect("mount");
+
+    let name_va = 0x3000;
+    write_guest_utf16(&mut engine, name_va, r"C:\past-eof.bin");
+    write_regs(&mut engine, name_va, 0x8000_0000, 0, 0, STACK_TOP); // GENERIC_READ
+    engine
+        .mem_write(STACK_TOP + 0x28, &3_u32.to_le_bytes())
+        .ok(); // OPEN_EXISTING
+    let opened = kernel32::handle_create_file_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileW");
+    let file_handle = opened.return_value;
+    assert_ne!(file_handle, u64::MAX, "valid file handle");
+
+    // SetFilePointerEx(hFile, 32, NULL, FILE_BEGIN): 16 bytes past a 16-byte file.
+    write_regs(&mut engine, file_handle, 32, 0, 0, STACK_TOP);
+    let seeked = kernel32::handle_set_file_pointer_ex(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("SetFilePointerEx");
+    assert_eq!(seeked.return_value, 1, "a seek past EOF is legal");
+
+    const BUF_VA: u64 = 0x5000;
+    const GOT_VA: u64 = 0x6000;
+    write_regs(&mut engine, file_handle, BUF_VA, 8, GOT_VA, STACK_TOP);
+    let read = kernel32::handle_read_file(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("ReadFile past EOF is not an error");
+    assert_eq!(read.return_value, 1, "ReadFile reports success at EOF");
+    let mut got = [0_u8; 4];
+    engine.mem_read(GOT_VA, &mut got).expect("read bytes-read");
+    assert_eq!(u32::from_le_bytes(got), 0, "zero bytes read past the end");
+    assert_eq!(state.process.last_error, 0, "no error past the end");
+
+    drop(std::fs::remove_file(&host));
+}
+
 /// Dispatch one fixed-dir handler (`GetWindowsDirectory*`, `GetSystemDirectory*`,
 /// `GetTempPath*`) and return its return value.
 fn dispatch_fixed_dir_handler(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
