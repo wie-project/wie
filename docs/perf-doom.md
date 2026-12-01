@@ -13,6 +13,13 @@ WIE_RUNTIME_PROFILE=1 WIE_VM_STATS=1 RUST_LOG=wiegui=info \
 # fps = frames_published / (wall_ms / 1000)
 ```
 
+Neither half is in git: `./scripts/fetch.sh doomretro` pulls the pinned win64
+bundle from the upstream release, and `./scripts/fetch.sh freedoom` pulls the
+free IWADs (`freedoom1.wad`, `freedoom2.wad` — FreeDoom is a from-scratch
+replacement for Doom's art, levels and sound, so no commercial WAD is needed).
+Both land in `real_exes/doomretro/` and both are checksum-verified against the
+hash the release publishes.
+
 ## 2026-11-30 (cycle 6) — the window is black: the fps numbers count frames nobody can see
 
 Reported by the user ("the screen becomes black and I wait"), reproduced, and it
