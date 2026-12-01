@@ -621,7 +621,13 @@ impl WgpuPresenter {
                     .saturating_mul(src.rows as usize)
                     .min(src.bytes.len())
                     .min(needed as usize);
-                view.slice(0..len).copy_from_slice(&src.bytes[..len]);
+                // `len` is already min'd with `src.bytes.len()`, so the short
+                // case cannot happen — `get` is what the crate's
+                // `indexing_slicing` deny requires rather than a range index.
+                let Some(bytes) = src.bytes.get(..len) else {
+                    return Ok(None);
+                };
+                view.slice(0..len).copy_from_slice(bytes);
             } else {
                 // The frame's pitch is not 256-aligned: repack row by row into
                 // the copy's pitch (the same per-row copy wgpu did internally).
