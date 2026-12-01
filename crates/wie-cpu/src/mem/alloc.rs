@@ -25,7 +25,7 @@ pub(super) fn host_mprotect_enabled_from(value: Option<&str>) -> bool {
 }
 
 /// Host page size (cached). Guest granule remains 4 KiB.
-fn host_page_size() -> usize {
+pub(super) fn host_page_size() -> usize {
     use std::sync::OnceLock;
     static SIZE: OnceLock<usize> = OnceLock::new();
     *SIZE.get_or_init(|| {

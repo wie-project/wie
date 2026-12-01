@@ -723,21 +723,55 @@ impl ArenaSet {
         Ok(())
     }
 
-    /// Zero host bytes in `[address, address+size)` without munmap (MEM_DECOMMIT).
+    /// Release `[address, address+size)` back to the OS without munmap
+    /// (MEM_DECOMMIT).
     ///
-    /// After the zero-write pass, we hint the kernel to release physical memory
-    /// via `madvise` (MADV_FREE_REUSABLE on Darwin, MADV_DONTNEED on Linux) so
-    /// LZMA decommit workloads actually shrink RSS instead of just re-zeroing
-    /// pages that stay resident.
+    /// The range must read back as zeros, and the pages should leave RSS. Both
+    /// halves are needed on Darwin: `MADV_DONTNEED` only *deactivates* pages
+    /// there (they keep their contents, so a test that reads a decommitted
+    /// block back gets the old bytes), and `MADV_FREE_REUSABLE` — which does
+    /// drop the footprint — leaves the contents undefined until reclaimed. The
+    /// zeros are therefore written explicitly, and the advice is what frees.
+    ///
+    /// The bug this fixes is the advice alignment: it used the 4 KiB GUEST page
+    /// while Darwin's host page is 16 KiB, so every `madvise` returned EINVAL,
+    /// the error was discarded, and `MEM_DECOMMIT` never released anything on
+    /// macOS — it only re-zeroed pages that stayed resident.
     pub(super) fn discard_range(&mut self, address: u64, size: usize) -> Result<(), CpuError> {
         if size == 0 {
             return Ok(());
         }
-        let zeros = vec![0_u8; size.min(PAGE_SIZE_USIZE)];
-        let mut offset = 0_usize;
+        // The kernel's page, not the guest's 4 KiB granule: `madvise` on Darwin
+        // rejects (EINVAL) a range that is not host-page aligned.
+        let host_page = u64::try_from(crate::mem::alloc::host_page_size())
+            .unwrap_or(PAGE_SIZE)
+            .max(PAGE_SIZE);
+        let end = address
+            .checked_add(u64::try_from(size).unwrap_or(0))
+            .ok_or_else(|| CpuError::Message("decommit range overflow".into()))?;
+        let zeros = vec![0_u8; usize::try_from(host_page).unwrap_or(PAGE_SIZE_USIZE)];
+        self.zero_range(address, end, &zeros)?;
+        // The advice only covers whole host pages; the partial edges keep their
+        // (just zeroed) resident pages, which costs at most two.
+        let aligned_start = address
+            .checked_add(host_page - 1)
+            .map_or(end, |v| v & !(host_page - 1));
+        let aligned_end = end & !(host_page - 1);
+        if aligned_end > aligned_start {
+            self.hint_release(
+                aligned_start,
+                usize::try_from(aligned_end - aligned_start).unwrap_or(0),
+            );
+        }
+        Ok(())
+    }
+
+    /// Zero `[address, end)` with guest-page-granular writes (best-effort: an
+    /// unmapped gap is ignored, the software state already says Reserved).
+    fn zero_range(&mut self, address: u64, end: u64, zeros: &[u8]) -> Result<(), CpuError> {
         let mut va = address;
-        while offset < size {
-            let remaining = size.saturating_sub(offset);
+        while va < end {
+            let remaining = usize::try_from(end - va).unwrap_or(0);
             let page_off = usize::try_from(va & (PAGE_SIZE - 1))
                 .map_err(|_| CpuError::Message("page offset does not fit usize".into()))?;
             let chunk = remaining
@@ -749,12 +783,9 @@ impl ArenaSet {
             let src = zeros
                 .get(..chunk)
                 .ok_or_else(|| CpuError::Message("discard slice OOB".into()))?;
-            // Best-effort: unmapped gaps are ignored (software already Reserved).
             drop(self.write(va, src));
-            offset = offset.saturating_add(chunk);
             va = va.saturating_add(u64::try_from(chunk).unwrap_or(0));
         }
-        self.hint_release(address, size);
         Ok(())
     }
 
@@ -806,8 +837,11 @@ impl ArenaSet {
             let host = host_base.add(offset_usize).cast::<libc::c_void>();
             #[cfg(target_os = "macos")]
             {
-                // Darwin's MADV_FREE_REUSABLE returns pages to the system without
-                // unmapping. Falls back to MADV_FREE if unavailable (older SDK).
+                // Darwin's MADV_FREE_REUSABLE marks the pages reclaimable and
+                // drops them from the footprint accounting; the contents are
+                // undefined, which is why `discard_range` writes the zeros
+                // first. (MADV_DONTNEED here would only deactivate them: the
+                // footprint stays and the bytes survive.)
                 let _ = libc::madvise(host, aligned_len, libc::MADV_FREE_REUSABLE);
             }
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -841,6 +875,32 @@ mod tests {
         let p0 = set.page_data_ptr(0x10_0000 >> 12).expect("p0");
         let p1 = set.page_data_ptr(0x10_1000 >> 12).expect("p1");
         assert_eq!(p1 as usize - p0 as usize, PAGE_SIZE_USIZE);
+    }
+
+    /// `MEM_DECOMMIT` must read back as zeros for the WHOLE range, including
+    /// the partial host pages at the edges that are zeroed by hand rather than
+    /// advised away — and it must not leave the pages resident.
+    #[test]
+    fn decommit_zeroes_the_whole_range_including_partial_host_pages() {
+        let mut set = ArenaSet::new();
+        let (addr, end) = check_map_args(0x60_0000, 0x40_0000).expect("args");
+        set.map_range(addr, end, 0x40_0000, 7).expect("map");
+        set.write(0x60_0000, &[0xAB; 0x20_0000]).expect("dirty pages");
+
+        // Deliberately NOT host-page aligned at either end.
+        let start: u64 = 0x60_1234;
+        let size: u64 = 0x30_0000;
+        set.discard_range(start, usize::try_from(size).expect("size"))
+            .expect("decommit");
+
+        let mut buf = [0_u8; 16];
+        for probe in [start, start + 0x1000, start + (size / 2), start + size - 16] {
+            set.read(probe, &mut buf).expect("read after decommit");
+            assert_eq!(buf, [0_u8; 16], "decommitted bytes must read as zero");
+        }
+        // Bytes outside the range keep their content.
+        set.read(0x60_0000, &mut buf).expect("read before range");
+        assert_eq!(buf, [0xAB_u8; 16], "bytes outside the range are untouched");
     }
 
     /// An exact remap reuses the existing arena (no second mapping, data kept).
