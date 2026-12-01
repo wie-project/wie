@@ -1126,7 +1126,7 @@ pub(super) fn lower_div(
     if bits == 64 {
         // ── 64-bit path: host helper (dividend = RDX:RAX 128-bit) ──
         let rax = read_gpr(gpr, Register::RAX)?;
-        let rdx = read_gpr(gpr, Register::EDX)?;
+        let rdx = read_gpr(gpr, Register::RDX)?;
         let div_op = read_op_mem(bcx, instr, 0, gpr, *rflags, mem)?; // I64
         let cref = mem
             .div64_ref
@@ -1138,8 +1138,10 @@ pub(super) fn lower_div(
         let r_op = iconst_u64(bcx, u64::from(signed) | 2);
         let r_call = bcx.ins().call(cref, &[r_op, rdx, rax, div_op]);
         let r64 = bcx.inst_results(r_call)[0];
+        // RDX, not EDX: a 64-bit remainder is 64 bits wide (`Register::EDX`
+        // would zero-extend its low half and drop the rest).
         write_gpr(bcx, gpr, dirty, Register::RAX, q64)?;
-        write_gpr(bcx, gpr, dirty, Register::EDX, r64)?;
+        write_gpr(bcx, gpr, dirty, Register::RDX, r64)?;
         return Ok(());
     }
 
