@@ -676,6 +676,14 @@ pub(crate) fn needs_flags(instr: &Instruction) -> bool {
 
 /// GPR slots `instr` touches without naming them in its operands.
 pub(crate) fn implicit_gprs(instr: &Instruction) -> &'static [usize] {
+    // One-operand IMUL is `EDX:EAX = EAX * r/m`: it reads RAX and writes RAX and
+    // RDX without naming them. The 2- and 3-operand forms name everything, so
+    // they must not claim RDX/RAX (that would only add dead live-ins). Without
+    // this entry the block multiplied an `iconst 0` placeholder: `imul ecx` with
+    // EAX=1, ECX=1 gave EAX=1 on the interpreter and EAX=0 on the JIT.
+    if instr.mnemonic() == Mnemonic::Imul && instr.op_count() == 1 {
+        return RDX_RAX;
+    }
     row_of(instr).implicit
 }
 
@@ -930,7 +938,9 @@ fn imul_is_lowerable(instr: &Instruction) -> bool {
         // `imul r/m32` (EDX:EAX = EAX * src); other widths stay iced.
         1 => match instr.op0_kind() {
             OpKind::Register => instr.op_register(0).size() == 4,
-            OpKind::Memory => mem_ea_ok(instr) && mem_size_ok(instr) && instr.memory_size().size() == 4,
+            OpKind::Memory => {
+                mem_ea_ok(instr) && mem_size_ok(instr) && instr.memory_size().size() == 4
+            }
             _ => false,
         },
         2 => rm_imm_shape(instr),
