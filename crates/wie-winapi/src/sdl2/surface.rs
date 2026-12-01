@@ -139,25 +139,31 @@ pub(super) fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
 
 /// Read a guest `SDL_Rect`.
 pub(super) fn read_rect(engine: &mut dyn CpuEngine, va: u64) -> Result<Rect> {
-    let mut bytes = [0_u8; 8];
+    // SDL2's `SDL_Rect` is four 32-bit ints (16 bytes), not SDL 1.2's two `Sint16`
+    // + two `Uint16`. Read as the 8-byte SDL 1.2 shape, a `{0, 0, 1280, 800}`
+    // rect decodes as `{0, 0, 0, 0}`, every blit then fails `Geometry::new` and
+    // is declined to the guest: the host blit and fill exports were dead for any
+    // real SDL2 guest.
+    let mut bytes = [0_u8; 16];
     engine
         .mem_read(va, &mut bytes)
         .context("failed to read a guest SDL_Rect")?;
+    let word = |at: usize| i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     Ok(Rect {
-        x: i32::from(i16::from_le_bytes([bytes[0], bytes[1]])),
-        y: i32::from(i16::from_le_bytes([bytes[2], bytes[3]])),
-        w: i32::from(u16::from_le_bytes([bytes[4], bytes[5]])),
-        h: i32::from(u16::from_le_bytes([bytes[6], bytes[7]])),
+        x: word(0),
+        y: word(4),
+        w: word(8),
+        h: word(12),
     })
 }
 
 /// Write a guest `SDL_Rect` back (the out-parameter of the `*Blit` APIs).
 pub(super) fn write_rect(engine: &mut dyn CpuEngine, va: u64, rect: Rect) -> Result<()> {
-    let mut bytes = [0_u8; 8];
-    bytes[0..2].copy_from_slice(&i16::try_from(rect.x).unwrap_or(0).to_le_bytes());
-    bytes[2..4].copy_from_slice(&i16::try_from(rect.y).unwrap_or(0).to_le_bytes());
-    bytes[4..6].copy_from_slice(&u16::try_from(rect.w).unwrap_or(0).to_le_bytes());
-    bytes[6..8].copy_from_slice(&u16::try_from(rect.h).unwrap_or(0).to_le_bytes());
+    let mut bytes = [0_u8; 16];
+    bytes[0..4].copy_from_slice(&rect.x.to_le_bytes());
+    bytes[4..8].copy_from_slice(&rect.y.to_le_bytes());
+    bytes[8..12].copy_from_slice(&rect.w.to_le_bytes());
+    bytes[12..16].copy_from_slice(&rect.h.to_le_bytes());
     engine
         .mem_write(va, &bytes)
         .context("failed to write a guest SDL_Rect")
@@ -364,23 +370,23 @@ pub(super) fn read_surface(engine: &mut dyn CpuEngine, va: u64) -> Result<Option
                 .try_into()
                 .unwrap_or([0; 4]),
         ),
-        clip_rect: Rect {
-            x: i32::from(i16::from_le_bytes([
-                bytes[SURFACE_CLIP_RECT as usize],
-                bytes[SURFACE_CLIP_RECT as usize + 1],
-            ])),
-            y: i32::from(i16::from_le_bytes([
-                bytes[SURFACE_CLIP_RECT as usize + 2],
-                bytes[SURFACE_CLIP_RECT as usize + 3],
-            ])),
-            w: i32::from(u16::from_le_bytes([
-                bytes[SURFACE_CLIP_RECT as usize + 4],
-                bytes[SURFACE_CLIP_RECT as usize + 5],
-            ])),
-            h: i32::from(u16::from_le_bytes([
-                bytes[SURFACE_CLIP_RECT as usize + 6],
-                bytes[SURFACE_CLIP_RECT as usize + 7],
-            ])),
+        // `clip_rect` is an `SDL_Rect`: four 32-bit ints at offset 64 (the 16 bytes
+        // before `map` at 80), not the 8-byte SDL 1.2 shape.
+        clip_rect: {
+            let at = SURFACE_CLIP_RECT as usize;
+            let int = |offset: usize| {
+                i32::from_le_bytes(
+                    bytes[at + offset..at + offset + 4]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                )
+            };
+            Rect {
+                x: int(0),
+                y: int(4),
+                w: int(8),
+                h: int(12),
+            }
         },
         map_va: word(SURFACE_MAP),
     }))
