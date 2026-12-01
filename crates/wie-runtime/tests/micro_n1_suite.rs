@@ -58,6 +58,16 @@ fn n1_cpu_math_exits_zero() {
     run_expect_zero("cpu_math.exe");
 }
 
+/// Hot 64-bit/32-bit division with non-zero remainders, and one-operand imul.
+///
+/// Regression guard for the JIT's `wie_div64` returning `remainder | quotient`
+/// (it broke DOOM Retro's clock) and for the 64-bit remainder losing its upper
+/// half. Fails with exit 1-11 against either defect.
+#[test]
+fn n1_div_rem_exits_zero() {
+    run_expect_zero("div_rem.exe");
+}
+
 /// REP MOVS/STOS across every length in [1, 70].
 ///
 /// Regression guard for the JIT inline-REP path, which accepted any length in
