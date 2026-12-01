@@ -677,10 +677,12 @@ const FORMS: &[(&[u8], bool, &str)] = &[
         "div qword [rbx] (admitted, lowered rejects)",
     ),
     (&[0x48, 0xF7, 0xE3], false, "mul rbx"),
-    // imul: 2/3 operand yes, 1 operand no
+    // imul: 2/3 operand yes, 1 operand only at 32 bits (EDX:EAX form)
     (&[0x48, 0x0F, 0xAF, 0xC3], true, "imul rax,rbx"),
     (&[0x6B, 0xC3, 0x05], true, "imul eax,ebx,5"),
-    (&[0xF7, 0xE9], false, "imul ecx (one operand)"),
+    (&[0xF7, 0xE9], true, "imul ecx (one operand)"),
+    (&[0x48, 0xF7, 0xE9], false, "imul rcx (one operand, 64-bit)"),
+    (&[0xF6, 0xE9], false, "imul cl (one operand, 8-bit)"),
     // widen
     (&[0x0F, 0xB6, 0xC3], true, "movzx eax,bl"),
     (&[0x0F, 0xB6, 0x03], true, "movzx eax,byte [rbx]"),

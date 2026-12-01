@@ -971,6 +971,9 @@ pub(super) fn lower_imul(
 ) -> Result<(), LowerError> {
     let nops = instr.op_count();
     let bits = op_width_bits(instr, 0)?;
+    if nops == 1 {
+        return lower_imul_widening32(bcx, instr, gpr, dirty, rflags, flag_state, mem);
+    }
     let (a_raw, b_raw) = match nops {
         2 => (
             read_op_mem(bcx, instr, 0, gpr, *rflags, mem)?,
@@ -1016,6 +1019,49 @@ pub(super) fn lower_imul(
     Ok(())
 }
 
+/// One-operand `imul r/m32`: `EDX:EAX = EAX * r/m32` (signed), CF = OF = the
+/// high half is not the sign-extension of the low half.
+///
+/// The 64-bit product of two sign-extended 32-bit values is exact in an `i64`,
+/// so one `imul` gives both halves. The other four flags are undefined for
+/// IMUL, which is why the SSA mirror only needs CF/OF (see `assign_mul`).
+/// Other widths are rejected by `imul_is_lowerable` and stay in the interpreter.
+fn lower_imul_widening32(
+    bcx: &mut FunctionBuilder<'_>,
+    instr: &Instruction,
+    gpr: &mut [Value; 16],
+    dirty: &mut [bool; 16],
+    rflags: &mut Value,
+    flag_state: Option<&mut FlagState>,
+    mem: &mut MemEnv,
+) -> Result<(), LowerError> {
+    if op_width_bits(instr, 0)? != 32 {
+        return Err(LowerError::form("imul1_width"));
+    }
+    let src_raw = read_op_mem(bcx, instr, 0, gpr, *rflags, mem)?;
+    let src_m = mask_width(bcx, src_raw, 32);
+    let eax_m = mask_width(bcx, read_gpr(gpr, Register::EAX)?, 32);
+    let a = sext_to_i64(bcx, eax_m, 32);
+    let b = sext_to_i64(bcx, src_m, 32);
+    let product = bcx.ins().imul(a, b);
+    let lo = mask_width(bcx, product, 32);
+    let sh = iconst_u64(bcx, 32);
+    let hi = bcx.ins().sshr(product, sh);
+    let expected = sext_to_i64(bcx, lo, 32);
+    let overflow = bcx.ins().icmp(IntCC::NotEqual, product, expected);
+    write_gpr(bcx, gpr, dirty, Register::EAX, lo)?;
+    write_gpr(bcx, gpr, dirty, Register::EDX, hi)?;
+    let cf_on = select_flag(bcx, overflow, Rflags::CF);
+    let of_on = select_flag(bcx, overflow, Rflags::OF);
+    let f = replace_flag(bcx, *rflags, Rflags::CF, cf_on);
+    let packed = replace_flag(bcx, f, Rflags::OF, of_on);
+    *rflags = packed;
+    if let Some(fs) = flag_state {
+        fs.assign_mul(overflow, packed);
+    }
+    Ok(())
+}
+
 /// Lower `div`/`idiv` (32- and 64-bit).
 ///
 /// x86 32-bit division: dividend = EDX:EAX (64-bit), divisor = r/m32,
@@ -1031,8 +1077,12 @@ pub(super) fn lower_imul(
 /// Signed 64-bit INT_MIN/-1 (also a hardware #DE) is likewise forced to
 /// q=INT_MIN, r=0 instead of trapping.
 /// 64-bit DIV/IDIV host helper: dividend = hi:lo (128-bit), divisor = dv.
-/// op: 0 = unsigned, 1 = signed. Returns (remainder << 64) | quotient.
-/// Zero divisor → 0. Signed INT_MIN/-1 (hardware #DE) → q=INT_MIN, r=0.
+/// `op` bit 0: 0 = unsigned, 1 = signed. `op` bit 1: 0 = return the quotient,
+/// 1 = return the remainder. (The helper used to pack both into one `u64` as
+/// `(r << 64) | q`, but a 64-bit shift by 64 is a shift by 0, so it returned
+/// `r | q` and every 64-bit `div`/`idiv` with a non-zero remainder produced
+/// garbage in both RAX and RDX. One half per call cannot be mispacked.)
+/// Zero divisor → 0. Signed INT_MIN/-1 (hardware #DE) → 0.
 pub(crate) extern "C" fn wie_div64(op: u64, hi: u64, lo: u64, dv: u64) -> u64 {
     if dv == 0 {
         return 0;
