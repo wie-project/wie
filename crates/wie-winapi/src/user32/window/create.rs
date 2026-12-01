@@ -125,6 +125,28 @@ fn create_window_ex_impl(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Win
         height_raw
     };
 
+    // A top-level window that asks for the whole desktop is a fullscreen
+    // window. Windows puts it at the desktop origin with a client of exactly
+    // the desktop size — the non-client frame the guest computed with
+    // `AdjustWindowRect` hangs off the screen edges (DOOM Retro asks for
+    // 1726x1146 at (-8,-31) on a 1710x1107 screen). WIE has no non-client
+    // model, so that same request would make the *client* larger than the
+    // screen: the host has to clamp the native window, and a guest that
+    // renders at its creation size (DOOM Retro never reallocates its DIB on
+    // WM_SIZE while fullscreen) keeps blitting the larger surface, clipping
+    // the bottom of the frame. Clamping here gives the guest the client
+    // Windows would have given it.
+    let (x, y, width, height) = if parent_handle == 0
+        && x <= 0
+        && y <= 0
+        && x.saturating_add(width) >= state.display.width
+        && y.saturating_add(height) >= state.display.height
+    {
+        (0, 0, state.display.width, state.display.height)
+    } else {
+        (x, y, width, height)
+    };
+
     let class_identifier = if wide {
         read_window_class_identifier_w(engine, class_value)
     } else {
