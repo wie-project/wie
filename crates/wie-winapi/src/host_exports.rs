@@ -725,16 +725,83 @@ fn plant_detour(
     trampoline.extend_from_slice(&jmp_abs64(
         entry_va.checked_add(PATCH_LEN as u64).unwrap_or(0),
     ));
-    engine
-        .mem_write(trampoline_va, &trampoline)
+    write_patch(engine, trampoline_va, &trampoline)
         .map_err(|error| format!("{trampoline_va:#x}: trampoline write failed ({error})"))?;
-    engine
-        .mem_write(entry_va, &jmp_abs64(site.fake_va))
+    write_patch(engine, entry_va, &jmp_abs64(site.fake_va))
         .map_err(|error| format!("{entry_va:#x}: entry patch write failed ({error})"))?;
     Ok(IntraModuleDetour {
         entry_va,
         trampoline_va,
     })
+}
+
+/// `PAGE_EXECUTE_READWRITE`.
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+/// `protect` with execute permission added (unchanged when it already has it).
+fn executable_variant(protect: u32) -> u32 {
+    const EXECUTE_BITS: u32 = 0xf0; // PAGE_EXECUTE .. PAGE_EXECUTE_WRITECOPY
+    if protect & EXECUTE_BITS != 0 {
+        return protect;
+    }
+    match protect & 0xff {
+        0x04 => 0x40, // READWRITE -> EXECUTE_READWRITE
+        0x08 => 0x80, // WRITECOPY -> EXECUTE_WRITECOPY
+        _ => 0x20,    // NOACCESS / READONLY -> EXECUTE_READ
+    }
+}
+
+/// Write `bytes` into guest code the way a loader patching its own image does:
+/// a plain write if the pages allow it, otherwise lift each page to
+/// `PAGE_EXECUTE_READWRITE` for the write and put an executable protection back.
+///
+/// The image's code pages are `PAGE_EXECUTE_READ` and its tail is not writable
+/// either since the section protections went on (`image-protects`), so a bare
+/// `mem_write` was refused ("permission denied 0x180189fe0") and every detour was
+/// left unplanted.
+fn write_patch(
+    engine: &mut dyn CpuEngine,
+    va: u64,
+    bytes: &[u8],
+) -> std::result::Result<(), String> {
+    if engine.mem_write(va, bytes).is_ok() {
+        return Ok(());
+    }
+    let len = u64::try_from(bytes.len()).map_err(|error| error.to_string())?;
+    let first = va & !0xfff;
+    let end = va
+        .checked_add(len)
+        .and_then(|e| e.checked_add(0xfff))
+        .map(|e| e & !0xfff)
+        .ok_or_else(|| "patch range overflow".to_owned())?;
+    let mut lifted: Vec<(u64, u32)> = Vec::new();
+    let mut page = first;
+    let mut outcome = Ok(());
+    while page < end {
+        let old = engine.virtual_query(page).protect;
+        match engine.virtual_protect(page, 0x1000, PAGE_EXECUTE_READWRITE) {
+            Ok(_) => lifted.push((page, old)),
+            Err(error) => {
+                outcome = Err(format!("cannot make {page:#x} writable ({error})"));
+                break;
+            }
+        }
+        page += 0x1000;
+    }
+    if outcome.is_ok() {
+        outcome = engine
+            .mem_write(va, bytes)
+            .map_err(|error| format!("write failed after lifting protection ({error})"));
+    }
+    for (page, old) in lifted.into_iter().rev() {
+        if old != 0 {
+            drop(engine.virtual_protect(page, 0x1000, executable_variant(old)));
+        }
+    }
+    if outcome.is_ok() {
+        drop(engine.flush_instruction_cache(va, bytes.len()));
+    }
+    outcome
 }
 
 /// `mov rax, imm64; jmp rax`.
