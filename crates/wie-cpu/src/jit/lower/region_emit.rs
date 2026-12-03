@@ -1059,6 +1059,9 @@ pub(super) fn compile_region(
     // compile, so they do not depend on how a previous attempt ended.
     eng.module.clear_context(&mut eng.ctx);
     eng.func_ctx = FunctionBuilderContext::new();
+    // Read before the builder borrows the function: 0.136 moved the
+    // frontend config from the builder to an explicit `finalize` argument.
+    let frontend_config = cranelift_module::Module::isa(&eng.module).frontend_config();
     super::flags::reset_mask_cache();
     eng.ctx.func.signature = eng.block_sig.clone();
     eng.ctx.func.name = UserFuncName::user(0, func_id.as_u32());
@@ -1337,7 +1340,7 @@ pub(super) fn compile_region(
         // predecessor to come, so no block may be sealed before its last edge
         // exists. `seal_all_blocks` is what `compile_block` ends with too.
         bcx.seal_all_blocks();
-        bcx.finalize();
+        bcx.finalize(frontend_config);
     }
 
     // The shape, taken while the function still exists: `define_function` +

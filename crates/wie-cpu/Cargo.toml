@@ -19,11 +19,11 @@ bincode = { version = "2", default-features = false, features = ["std", "derive"
 # Keep VEX/EVEX — CRT and many PE64s need them at decode time.
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "no_xop", "no_d3now"] }
 # Host-native block JIT (Apple Silicon = ARM64)
-cranelift = "0.133"
-cranelift-codegen = "0.133"
-cranelift-jit = "0.133"
-cranelift-native = "0.133"
-cranelift-module = "0.133"
+cranelift = "0.138"
+cranelift-codegen = "0.138"
+cranelift-jit = "0.138"
+cranelift-native = "0.138"
+cranelift-module = "0.138"
 # Already in the lock at 0.13.5 as a Cranelift transitive. Needed because
 # `cranelift_codegen::isa::Triple` and `CompiledCodeStencil` are not publicly
 # re-exported, and `TargetIsa::flags()` is the only in-module lever for a

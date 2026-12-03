@@ -1238,6 +1238,23 @@ mod mask_memo_tests {
         (func, FunctionBuilderContext::new())
     }
 
+    /// Host frontend config: from Cranelift 0.136 on, `FunctionBuilder::finalize`
+    /// takes it as an argument. These cases assert CLIF shapes and never create
+    /// a safepoint, so the host's own config is the honest one to hand it.
+    fn frontend_config() -> cranelift_codegen::isa::TargetFrontendConfig {
+        static CONFIG: std::sync::OnceLock<cranelift_codegen::isa::TargetFrontendConfig> =
+            std::sync::OnceLock::new();
+        *CONFIG.get_or_init(|| {
+            cranelift_native::builder()
+                .expect("host ISA")
+                .finish(cranelift_codegen::settings::Flags::new(
+                    cranelift_codegen::settings::builder(),
+                ))
+                .expect("build ISA")
+                .frontend_config()
+        })
+    }
+
     fn count_bands(func: &Function) -> usize {
         func.layout
             .blocks()
@@ -1262,7 +1279,7 @@ mod mask_memo_tests {
         let third = mask_width(&mut bcx, v, 32);
         bcx.ins().return_(&[]);
         bcx.seal_all_blocks();
-        bcx.finalize();
+        bcx.finalize(frontend_config());
 
         assert_eq!(first, second, "the memo returns the same value");
         assert_eq!(second, third);
@@ -1284,7 +1301,7 @@ mod mask_memo_tests {
         let narrow = mask_width(&mut bcx, v, 8);
         bcx.ins().return_(&[]);
         bcx.seal_all_blocks();
-        bcx.finalize();
+        bcx.finalize(frontend_config());
 
         assert_ne!(wide, narrow, "a width must not hit another width's memo");
         assert_eq!(count_bands(&func), 2);
@@ -1308,7 +1325,7 @@ mod mask_memo_tests {
         let second = mask_width(&mut bcx, v, 16);
         bcx.ins().return_(&[]);
         bcx.seal_all_blocks();
-        bcx.finalize();
+        bcx.finalize(frontend_config());
 
         assert_ne!(first, second, "a cleared memo emits a new `band`");
         assert_eq!(count_bands(&func), 2);

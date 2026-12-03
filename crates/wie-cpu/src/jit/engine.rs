@@ -208,7 +208,7 @@ impl cranelift_module::Module for CapturingModule {
         }
         self.captured = ctx.compiled_code().map(|cc| CapturedCode {
             func_id: func,
-            align: (cc.buffer.alignment as u64)
+            align: (cc.buffer.min_alignment as u64)
                 .max(self.inner.isa().function_alignment().minimum as u64)
                 .max(self.inner.isa().symbol_alignment()),
             bytes: cc.code_buffer().to_vec(),

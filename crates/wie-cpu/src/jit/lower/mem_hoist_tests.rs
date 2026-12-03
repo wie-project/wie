@@ -296,7 +296,7 @@ fn build(shape: Shape, origin: Origin, size: u32, write: bool, hook: bool) -> Pr
         let r = bcx.block_params(merge)[0];
         bcx.ins().return_(&[r]);
         bcx.seal_all_blocks();
-        bcx.finalize();
+        bcx.finalize(module.target_config());
     }
     ctx.func = func;
     module.define_function(id, &mut ctx).expect("define probe");
@@ -1129,7 +1129,7 @@ fn build_four_stores() -> Probe4 {
         let r = bcx.block_params(done)[0];
         bcx.ins().return_(&[r]);
         bcx.seal_all_blocks();
-        bcx.finalize();
+        bcx.finalize(module.target_config());
     }
     ctx.func = func;
     module.define_function(id, &mut ctx).expect("define probe4");

@@ -208,6 +208,9 @@ pub(in crate::jit) fn compile_block(
     // does not depend on how the previous attempt ended.
     eng.module.clear_context(&mut eng.ctx);
     eng.func_ctx = FunctionBuilderContext::new();
+    // Read before the builder borrows the function: 0.136 moved the
+    // frontend config from the builder to an explicit `finalize` argument.
+    let frontend_config = cranelift_module::Module::isa(&eng.module).frontend_config();
     // Value indices restart at 0 in a fresh function, so the mask memo must not
     // survive the previous block.
     flags::reset_mask_cache();
@@ -842,7 +845,7 @@ pub(in crate::jit) fn compile_block(
             }
         }
         bcx.seal_all_blocks();
-        bcx.finalize();
+        bcx.finalize(frontend_config);
     }
 
     dump_ir_if_requested("block", start_rip, insns.len(), &eng.ctx.func);
