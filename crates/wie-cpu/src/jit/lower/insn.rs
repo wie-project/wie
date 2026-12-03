@@ -426,40 +426,125 @@ const ARITH_FLAGS: u32 = iced_x86::RflagsBits::CF
 /// Reaching the end of the body is "live": the terminator and the successors
 /// are not part of the body.
 pub(super) fn flags_dead_after_table(body: &[&Instruction]) -> Vec<bool> {
+    flags_dead_after_table_live(body, ARITH_FLAGS)
+}
+
+/// What one instruction does to the six arithmetic flags, as a backward scan sees
+/// it. The **single** predicate behind both the block-local dead-flag table and
+/// the region's cross-block liveness, so the two cannot disagree about which
+/// instructions are transparent, which kill and which are opaque.
+#[derive(Clone, Copy)]
+pub(super) enum FlagEffect {
+    /// Anything may observe the flags here (a stack, string or `div` instruction,
+    /// a variable-count shift, an instruction that leaves the block): every flag
+    /// is live before it.
+    Opaque,
+    /// `read` flags are consumed; `kill` flags are overwritten whole. Everything
+    /// else passes through.
+    Transfer { read: u32, kill: u32 },
+}
+
+/// Whether `instr` is a shift or rotate whose count is not an immediate.
+///
+/// A count of zero leaves every flag as it was, so the instruction defines none of
+/// them for certain. iced lists them as written; the scan must not believe it.
+fn is_variable_count_shift(instr: &Instruction) -> bool {
+    use iced_x86::OpKind;
+    matches!(
+        instr.mnemonic(),
+        Mnemonic::Shl
+            | Mnemonic::Shr
+            | Mnemonic::Sar
+            | Mnemonic::Sal
+            | Mnemonic::Rol
+            | Mnemonic::Ror
+            | Mnemonic::Rcl
+            | Mnemonic::Rcr
+            | Mnemonic::Shld
+            | Mnemonic::Shrd
+    ) && instr.op_count() >= 2
+        && instr.op_kind(instr.op_count() - 1) == OpKind::Register
+}
+
+pub(super) fn flag_effect(instr: &Instruction) -> FlagEffect {
     use iced_x86::FlowControl;
-    // `WIE_JIT_DEAD_FLAGS=0` is the kill-switch: no instruction is dead, so every
-    // writer materialises its flags exactly as before the elimination existed.
+    if instr.flow_control() != FlowControl::Next
+        || instr.is_stack_instruction()
+        || instr.is_string_instruction()
+        || matches!(instr.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
+        || is_variable_count_shift(instr)
+    {
+        return FlagEffect::Opaque;
+    }
+    FlagEffect::Transfer {
+        read: instr.rflags_read() & ARITH_FLAGS,
+        kill: (instr.rflags_written() | instr.rflags_cleared() | instr.rflags_set()) & ARITH_FLAGS,
+    }
+}
+
+/// The flags a block *terminator* consumes: a `jcc` reads its condition, a `jmp`
+/// reads none. It is not [`FlagEffect::Opaque`] because its successors' needs are
+/// accounted for separately, edge by edge.
+pub(super) fn terminator_flag_reads(instr: &Instruction) -> u32 {
+    instr.rflags_read() & ARITH_FLAGS
+}
+
+/// The flags live **before** `insns` given the flags live after them.
+pub(super) fn flags_live_before(insns: &[&Instruction], live_after: u32) -> u32 {
+    insns
+        .iter()
+        .rev()
+        .fold(live_after & ARITH_FLAGS, |live, instr| {
+            match flag_effect(instr) {
+                FlagEffect::Opaque => ARITH_FLAGS,
+                FlagEffect::Transfer { read, kill } => (live & !kill) | read,
+            }
+        })
+}
+
+/// All six arithmetic flags, in iced's bit numbering.
+pub(super) const ALL_ARITH_FLAGS: u32 = ARITH_FLAGS;
+
+/// Whether the dead-flag machinery is on (`WIE_JIT_DEAD_FLAGS=0` is the
+/// kill-switch). Off, no writer is dropped and a region carries all six flags on
+/// every edge, exactly as before the elimination existed.
+pub(super) fn dead_flags_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| {
+    *ENABLED.get_or_init(|| {
         !matches!(
             std::env::var("WIE_JIT_DEAD_FLAGS")
                 .as_deref()
                 .map(str::trim),
             Ok("0" | "false" | "off" | "no")
         )
-    }) {
+    })
+}
+
+/// [`flags_dead_after_table`] with the flags live at the end of the body given
+/// instead of assumed: a flag is dead after an instruction when it is overwritten
+/// before anything reads it **and** is not in `live_out`.
+pub(super) fn flags_dead_after_table_live(body: &[&Instruction], live_out: u32) -> Vec<bool> {
+    if !dead_flags_enabled() {
         return vec![false; body.len()];
     }
     (0..body.len())
         .map(|i| {
             let mut need = ARITH_FLAGS;
             for next in &body[i + 1..] {
-                if next.rflags_read() & need != 0 {
-                    return false;
-                }
-                if next.flow_control() != FlowControl::Next
-                    || next.is_stack_instruction()
-                    || next.is_string_instruction()
-                    || matches!(next.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
-                {
-                    return false;
-                }
-                need &= !(next.rflags_written() | next.rflags_cleared() | next.rflags_set());
-                if need == 0 {
-                    return true;
+                match flag_effect(next) {
+                    FlagEffect::Opaque => return false,
+                    FlagEffect::Transfer { read, kill } => {
+                        if read & need != 0 {
+                            return false;
+                        }
+                        need &= !kill;
+                        if need == 0 {
+                            return true;
+                        }
+                    }
                 }
             }
-            false
+            need & live_out == 0
         })
         .collect()
 }
