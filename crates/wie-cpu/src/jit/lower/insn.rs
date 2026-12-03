@@ -1249,3 +1249,42 @@ fn lower_insn_inner(
         _ => Err(LowerError::unsupported()),
     }
 }
+
+#[cfg(test)]
+mod flag_effect_tests {
+    use super::*;
+    use iced_x86::{Decoder, DecoderOptions};
+
+    fn effect(bytes: &[u8]) -> FlagEffect {
+        flag_effect(&Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode())
+    }
+
+    /// A shift by `cl` may shift by zero, which changes no flag, so iced's "written"
+    /// list cannot be trusted and the scan must treat the instruction as opaque.
+    #[test]
+    fn a_variable_count_shift_is_opaque() {
+        for bytes in [
+            &[0xD3, 0xE0][..],
+            &[0xD3, 0xE8][..],
+            &[0x48, 0xD3, 0xF8][..],
+        ] {
+            assert!(matches!(effect(bytes), FlagEffect::Opaque), "{bytes:02x?}");
+        }
+    }
+
+    /// An immediate count is known, and iced already reports no flags for one that
+    /// masks to zero (`shl eax, 32`), so those need no special case.
+    #[test]
+    fn an_immediate_count_shift_is_a_known_transfer() {
+        let FlagEffect::Transfer { kill, .. } = effect(&[0xC1, 0xE0, 0x03]) else {
+            panic!("shl eax, 3 must be a transfer");
+        };
+        assert_ne!(kill, 0, "shl eax, 3 defines flags");
+        for bytes in [&[0xC1, 0xE0, 0x20][..], &[0x48, 0xC1, 0xE0, 0x40][..]] {
+            let FlagEffect::Transfer { kill, read } = effect(bytes) else {
+                panic!("a masked-to-zero immediate shift must be a transfer");
+            };
+            assert_eq!((kill, read), (0, 0), "{bytes:02x?} defines no flag");
+        }
+    }
+}

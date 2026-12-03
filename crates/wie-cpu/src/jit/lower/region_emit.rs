@@ -472,7 +472,14 @@ fn state_params(bcx: &mut FunctionBuilder<'_>, blk: Block, live_in: u32) -> Carr
     let word = params[GPR_PARAMS];
     let fields = if JitConfig::get().ssa_flags_enabled() {
         // A flag that is not live in has no parameter. Its slot holds a constant
-        // that nothing may read: liveness proved the block overwrites it first.
+        // that no *flag reader* can observe: liveness proved the block overwrites
+        // it before any reads it. One observer remains, a fault on an explicit
+        // memory operand between block entry and that overwrite, which packs the
+        // state into the exception context. It sees a zero where the interpreter
+        // sees the earlier writer's value. The block-local dead-flag rule already
+        // tolerates the same thing (it leaves a stale value there), and stack,
+        // string and `div` instructions, whose faults are pinned to report the
+        // architectural flags, are opaque to the scan.
         let (dead_bit, dead_src) = dead_field_placeholders(bcx);
         let mut next = params[GPR_PARAMS + 1..].iter().copied();
         let mut out = [dead_bit; 6];
@@ -966,7 +973,9 @@ fn emit_back_edge(
     header: Block,
     live_in: u32,
 ) {
-    // The header reads only `live_in`; the bailout below resumes there, so it may
+    // `live_in` is the header's: formation refuses a back edge to any other block
+    // (`Irreducible`), and the bailout below resumes at `layout.entry`, the header.
+    // The header reads only `live_in`; the bailout resumes there, so it may
     // pack the rest as constants. That is the same tolerance the block-local
     // dead-flag rule takes (a flag nobody will read before it is overwritten is
     // not materialised), and it is what keeps the hot path from computing flags

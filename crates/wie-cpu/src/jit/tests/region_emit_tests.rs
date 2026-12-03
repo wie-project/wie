@@ -1591,3 +1591,54 @@ fn a_flag_only_the_exit_reads_travels_through_a_transparent_writer() {
         }
     }
 }
+
+/// A header whose `jz` reads the flags of `shl edx, cl`, which is a no-op for
+/// `cl = 0`: the ZF it sees is then the one the **entry word** (or the latch) left.
+///
+/// ```text
+/// A +0x00: shl edx, cl     ; D3 E2        count unknown: may define no flag
+///   +0x02: jz EXIT         ; 74 06
+/// B +0x04: sub r8, 1       ; 49 83 E8 01
+///   +0x08: jne A           ; 75 F6
+///   +0x0A: ud2             ; EXIT
+/// ```
+const SHIFT_BY_CL_HEADER: [u8; 0x0C] = [
+    0xD3, 0xE2, // shl edx, cl
+    0x74, 0x06, // jz +0x0A
+    0x49, 0x83, 0xE8, 0x01, // sub r8, 1
+    0x75, 0xF6, // jne +0x00
+    0x0F, 0x0B, // ud2
+];
+const SHIFT_BY_CL_ENTRY: u64 = 0x10bf_0000;
+
+/// If liveness believed the shift defines ZF, the header would not carry ZF in, the
+/// entry decode would pass a placeholder, and a `cl = 0` run with ZF set on entry
+/// would not take the `jz`.
+#[test]
+fn a_shift_by_cl_does_not_hide_the_flags_it_may_leave_alone() {
+    const ZF: u64 = 0x40;
+    for cl in [0_u64, 3] {
+        for edx in [0_u64, 1, 0x8000_0000] {
+            for r8 in [1_u64, 3] {
+                for entry_zf in [0_u64, ZF] {
+                    let (iced, jit) = run_region_on_both(
+                        SHIFT_BY_CL_ENTRY,
+                        &SHIFT_BY_CL_HEADER,
+                        SHIFT_BY_CL_ENTRY + 0x0A,
+                        4,
+                        &[(1, cl), (2, edx), (8, r8)],
+                        u64::from(Rflags::DEFAULT) | entry_zf,
+                    );
+                    assert_eq!(
+                        jit.gpr, iced.gpr,
+                        "cl={cl} edx={edx:#x} r8={r8} zf={entry_zf:#x}: registers differ"
+                    );
+                    assert_eq!(
+                        jit.rflags, iced.rflags,
+                        "cl={cl} edx={edx:#x} r8={r8} zf={entry_zf:#x}: flags differ"
+                    );
+                }
+            }
+        }
+    }
+}
