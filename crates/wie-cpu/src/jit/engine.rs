@@ -402,6 +402,13 @@ impl IsaEngine {
                 },
             )
             .map_err(|e| e.to_string())?;
+        // Opt-in (`WIE_JIT_REGALLOC=single_pass`): faster compile, slower code.
+        // Only the base tier takes it; the `speed` tier keeps `backtracking`.
+        if opt_level == "none" && JitConfig::get().single_pass_regalloc() {
+            flag_builder
+                .set("regalloc_algorithm", "single_pass")
+                .map_err(|e| e.to_string())?;
+        }
         flag_builder
             .set("is_pic", "false")
             .map_err(|e| e.to_string())?;
