@@ -148,7 +148,9 @@ use super::emit::{MemEnv, TripCounter, emit_chain_or_exit, exit_args, writeback_
 use super::err::{LowerError, noted};
 use super::flags::{FlagState, decompose_packed, iconst_u64, pack_once};
 use super::insn::{
-    PendingFlags, flags_dead_after_table, flush_pending_deferred, lower_insn, set_flags_dead_after,
+    ALL_ARITH_FLAGS, PendingFlags, dead_flags_enabled, flags_dead_after_table_live,
+    flags_live_before, flush_pending_deferred, lower_insn, set_flags_dead_after,
+    terminator_flag_reads,
 };
 use super::mem::{attach_homes, block_homes, hoist_pin_slot, hoist_refill};
 use super::region::{
@@ -206,19 +208,31 @@ const PF_FIELD: usize = 4;
 /// already exist as SSA values at the end of every body
 /// (`flush_pending_deferred` assigns them), so the edge costs no instructions —
 /// only parameters.
-const fn state_param_count(ssa_flags: bool) -> usize {
-    if ssa_flags {
-        GPR_PARAMS + 1 + 6
-    } else {
-        GPR_PARAMS + 1
-    }
+fn state_param_count(fields: Option<u32>) -> usize {
+    GPR_PARAMS
+        + 1
+        + fields.map_or(0, |mask| {
+            FIELD_FLAGS.iter().filter(|&&f| mask & f != 0).count()
+        })
 }
+
+/// The arithmetic flag each of [`Carry::fields`]' six slots stands for, in the
+/// same order (`[zf, sf, cf, of, pf, af]`), as iced's `RflagsBits`.
+const FIELD_FLAGS: [u32; 6] = [
+    iced_x86::RflagsBits::ZF,
+    iced_x86::RflagsBits::SF,
+    iced_x86::RflagsBits::CF,
+    iced_x86::RflagsBits::OF,
+    iced_x86::RflagsBits::PF,
+    iced_x86::RflagsBits::AF,
+];
 
 /// The region's state, as one edge hands it to the next block.
 ///
-/// `fields` is `[zf, sf, cf, of, pf, af]` — [`FlagState`]'s own field order — and
-/// they are **materialised**: `pf` is `FlagState::pf_value`'s result, not the
-/// deferred recipe, because a block parameter cannot carry a recipe.
+/// `fields` is `[zf, sf, cf, of, pf, af]` — [`FlagState`]'s own field order. Five
+/// are bits; `pf` is the *value whose parity it is* ([`PF_FIELD`]), so the parity
+/// ladder runs only where PF is read. A block takes only the fields live into it
+/// ([`region_flag_liveness`]).
 #[derive(Clone, Copy)]
 struct Carry {
     gpr: [Value; 16],
@@ -227,6 +241,20 @@ struct Carry {
     /// carrier.
     word: Value,
     fields: Option<[Value; 6]>,
+    /// The block's flag state *before* its deferred writer was assigned, kept so
+    /// an exit edge can build its word from the recipe **on the exit path**. The
+    /// block's own copy of the fields (`fields`) is what the hot path computes,
+    /// and only the flags something reads survive: `opt_level = none` has no
+    /// dead-code pass, but Cranelift's lowering drops a pure instruction whose
+    /// result nobody uses, so a flag nobody reads costs nothing.
+    lazy: Option<Lazy>,
+}
+
+/// A flag state that has not yet been assigned its last writer's flags.
+#[derive(Clone, Copy)]
+struct Lazy {
+    fs: FlagState,
+    pending: PendingFlags,
 }
 
 /// The GPR slots an exit's writeback stores: all of them.
@@ -351,6 +379,8 @@ struct Layout {
     back_edges: Vec<(usize, usize)>,
     /// Guest VA a stale-generation back-edge bailout re-enters at.
     entry: u64,
+    /// Flags live on entry to each region block ([`region_flag_liveness`]).
+    live_in: Vec<u32>,
 }
 
 impl Layout {
@@ -373,7 +403,7 @@ impl Layout {
 ///
 /// Created for every region block, every exit block and the shared fault/return
 /// block, so the region has exactly one convention between its parts.
-fn state_block(bcx: &mut FunctionBuilder<'_>) -> Block {
+fn state_block(bcx: &mut FunctionBuilder<'_>, live_in: u32) -> Block {
     let blk = bcx.create_block();
     for _ in 0..GPR_PARAMS + 1 {
         bcx.append_block_param(blk, types::I64);
@@ -389,7 +419,15 @@ fn state_block(bcx: &mut FunctionBuilder<'_>) -> Block {
         // (`pf_cond`, ten host instructions) then runs only where PF is read: an
         // exit pack or a `jp`-family condition. On an internal edge nothing reads
         // it, and `opt_level = none` has no pass that would sink the ladder there.
-        for field in 0..6 {
+        //
+        // **Only the flags live into this block get a parameter.** A flag the
+        // block overwrites before anything reads it is not carried at all, so the
+        // predecessor never computes it for this edge and the register allocator
+        // never holds it.
+        for (field, &flag) in FIELD_FLAGS.iter().enumerate() {
+            if live_in & flag == 0 {
+                continue;
+            }
             let ty = if field == PF_FIELD {
                 types::I64
             } else {
@@ -427,27 +465,56 @@ fn word_params(bcx: &FunctionBuilder<'_>, blk: Block) -> ([Value; 16], Value) {
 }
 
 /// The state block parameters of `blk`, as a [`Carry`].
-fn state_params(bcx: &FunctionBuilder<'_>, blk: Block) -> Carry {
-    let params = bcx.block_params(blk);
+fn state_params(bcx: &mut FunctionBuilder<'_>, blk: Block, live_in: u32) -> Carry {
+    let params = bcx.block_params(blk).to_vec();
     let mut gpr = [params[0]; GPR_PARAMS];
     gpr.copy_from_slice(&params[..GPR_PARAMS]);
     let word = params[GPR_PARAMS];
     let fields = if JitConfig::get().ssa_flags_enabled() {
-        let f = &params[GPR_PARAMS + 1..];
-        Some([f[0], f[1], f[2], f[3], f[4], f[5]])
+        // A flag that is not live in has no parameter. Its slot holds a constant
+        // that nothing may read: liveness proved the block overwrites it first.
+        let (dead_bit, dead_src) = dead_field_placeholders(bcx);
+        let mut next = params[GPR_PARAMS + 1..].iter().copied();
+        let mut out = [dead_bit; 6];
+        for (field, slot) in out.iter_mut().enumerate() {
+            if live_in & FIELD_FLAGS[field] != 0 {
+                *slot = next.next().unwrap_or(dead_bit);
+            } else if field == PF_FIELD {
+                *slot = dead_src;
+            }
+        }
+        Some(out)
     } else {
         None
     };
-    Carry { gpr, word, fields }
+    Carry {
+        gpr,
+        word,
+        fields,
+        lazy: None,
+    }
+}
+
+/// The values standing in for a flag nobody reads: a zero bit, and a zero parity
+/// source (even parity, PF = 1). They are never observed.
+fn dead_field_placeholders(bcx: &mut FunctionBuilder<'_>) -> (Value, Value) {
+    (
+        bcx.ins().iconst(types::I8, 0),
+        bcx.ins().iconst(types::I64, 0),
+    )
 }
 
 /// The block arguments that hand `carry` to a state block.
-fn carry_args(carry: &Carry) -> Vec<BlockArg> {
-    let mut args = Vec::with_capacity(state_param_count(carry.fields.is_some()));
+fn carry_args(carry: &Carry, live_in: u32) -> Vec<BlockArg> {
+    let mut args = Vec::with_capacity(state_param_count(carry.fields.map(|_| live_in)));
     args.extend(carry.gpr.iter().map(|&v| BlockArg::Value(v)));
     args.push(BlockArg::Value(carry.word));
     if let Some(f) = carry.fields {
-        args.extend(f.iter().map(|&v| BlockArg::Value(v)));
+        for (field, &v) in f.iter().enumerate() {
+            if live_in & FIELD_FLAGS[field] != 0 {
+                args.push(BlockArg::Value(v));
+            }
+        }
     }
     args
 }
@@ -487,12 +554,14 @@ impl Carry {
         gpr: &[Value; 16],
         rflags: Value,
         state: Option<&FlagState>,
+        lazy: Option<Lazy>,
     ) -> Self {
         match state {
             None => Self {
                 gpr: *gpr,
                 word: rflags,
                 fields: None,
+                lazy: None,
             },
             Some(fs) => Self {
                 gpr: *gpr,
@@ -502,7 +571,33 @@ impl Carry {
                 // `cld`/`std`/`popfq`, which `FlagState::resync` re-seats.
                 word: fs.old,
                 fields: Some([fs.zf, fs.sf, fs.cf, fs.of, pf_source(bcx, fs), fs.af]),
+                lazy,
             },
+        }
+    }
+
+    /// This carry as seen by a target that reads only the `live_in` flags: every
+    /// other field becomes a constant, so a word packed from it (the stale-
+    /// generation bailout, which resumes at the loop header) cannot make the hot
+    /// path compute a flag the header never reads.
+    fn masked(&self, bcx: &mut FunctionBuilder<'_>, live_in: u32) -> Self {
+        let Some(mut fields) = self.fields else {
+            return *self;
+        };
+        let (dead_bit, dead_src) = dead_field_placeholders(bcx);
+        for (field, slot) in fields.iter_mut().enumerate() {
+            if live_in & FIELD_FLAGS[field] == 0 {
+                *slot = if field == PF_FIELD {
+                    dead_src
+                } else {
+                    dead_bit
+                };
+            }
+        }
+        Self {
+            fields: Some(fields),
+            lazy: None,
+            ..*self
         }
     }
 }
@@ -539,6 +634,105 @@ fn carry_word(bcx: &mut FunctionBuilder<'_>, carry: &Carry) -> Value {
             let mut cache = None;
             pack_once(bcx, &mut cache, Some(&fs), carry.word)
         }
+    }
+}
+
+/// The word an **exit edge** leaves with, built on that edge.
+///
+/// With a [`Lazy`] snapshot the last writer's flags are assigned *here*, from its
+/// operands, instead of being the values the block computed before it branched:
+/// the hot path then computes only what its own condition and its successors
+/// read, and the exit pays for the rest once, when it is actually taken.
+fn exit_word(bcx: &mut FunctionBuilder<'_>, carry: &Carry) -> Value {
+    let Some(lazy) = carry.lazy else {
+        return carry_word(bcx, carry);
+    };
+    let mut state = Some(lazy.fs);
+    let mut pending = lazy.pending;
+    let mut word = carry.word;
+    flush_pending_deferred(bcx, &mut word, &mut pending, &mut state);
+    let mut cache = None;
+    pack_once(bcx, &mut cache, state.as_ref(), carry.word)
+}
+
+/// Backward flag liveness over a region: the flags each block needs on entry, and
+/// the flags still needed when its body ends.
+///
+/// A flag is **live** at a point when some path from there reads it before an
+/// instruction overwrites it. An edge that leaves the region makes all six live,
+/// because the exit packs the architectural word and the code beyond is unknown.
+/// Every other edge contributes its target's live-in set, back edges included, so
+/// the sets are the least fixed point (the lattice is six bits per block and only
+/// grows, so it converges in at most `6 * blocks` rounds).
+///
+/// The per-instruction rule is [`flag_effect`](super::insn::flag_effect), the same
+/// predicate the block-local dead-flag table uses.
+struct FlagLiveness {
+    /// Flags live on entry to each region block.
+    live_in: Vec<u32>,
+    /// Flags live after each block's *body* — i.e. at its terminator.
+    after_body: Vec<u32>,
+}
+
+fn region_flag_liveness(region: &LoopRegion, plan: &[BlockPlan<'_>]) -> FlagLiveness {
+    let n = plan.len();
+    if !dead_flags_enabled() {
+        // `WIE_JIT_DEAD_FLAGS=0`: every flag live everywhere, which is the shape
+        // before liveness existed.
+        return FlagLiveness {
+            live_in: vec![ALL_ARITH_FLAGS; n],
+            after_body: vec![ALL_ARITH_FLAGS; n],
+        };
+    }
+    // Each block's terminator reads, and its body as plain instructions.
+    let term_reads: Vec<u32> = (0..n)
+        .map(|i| {
+            plan[i]
+                .term
+                .and_then(|_| region.block_insns(i).last())
+                .map_or(0, |g| terminator_flag_reads(&g.insn))
+        })
+        .collect();
+    let mut live_in = vec![0_u32; n];
+    let mut after_body = vec![0_u32; n];
+    loop {
+        let mut changed = false;
+        for i in (0..n).rev() {
+            let out = plan[i]
+                .dests
+                .iter()
+                .take(dest_count(&plan[i]))
+                .fold(0, |acc, d| {
+                    acc | match *d {
+                        Dest::Inside(j) => live_in[j],
+                        Dest::Leave(_) => ALL_ARITH_FLAGS,
+                    }
+                });
+            let after = out | term_reads[i];
+            let body: Vec<&iced_x86::Instruction> = plan[i].body.iter().map(|g| &g.insn).collect();
+            let before = flags_live_before(&body, after);
+            if before != live_in[i] || after != after_body[i] {
+                live_in[i] = before;
+                after_body[i] = after;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    FlagLiveness {
+        live_in,
+        after_body,
+    }
+}
+
+/// How many of a block's two destination slots are real: a `jcc` has two, a `jmp`
+/// or a terminator-less block one.
+fn dest_count(plan: &BlockPlan<'_>) -> usize {
+    match plan.term {
+        Some(BlockTerm::Jcc { .. }) => 2,
+        _ => 1,
     }
 }
 
@@ -631,7 +825,8 @@ fn emit_body(
     carry: &Carry,
     gpr: &mut [Value; 16],
     rflags: &mut Value,
-) -> Result<Option<FlagState>, LowerError> {
+    live_after: u32,
+) -> Result<BodyOut, LowerError> {
     // The flag state a block starts with comes from the edge that entered it —
     // six block parameters, not a word to decode.
     //
@@ -657,7 +852,10 @@ fn emit_body(
 
     let dead_after = {
         let insns: Vec<&iced_x86::Instruction> = plan.body.iter().map(|g| &g.insn).collect();
-        flags_dead_after_table(&insns)
+        // `live_after` is what the terminator and the successors still read, so a
+        // writer whose flags are all overwritten *or* unread past the body end is
+        // dead, not only one a later instruction of this body overwrites.
+        flags_dead_after_table_live(&insns, live_after)
     };
     for (index, guest) in plan.body.iter().enumerate() {
         set_flags_dead_after(dead_after.get(index).copied().unwrap_or(false));
@@ -713,8 +911,21 @@ fn emit_body(
     // the back-edge hand-off) goes through `pack_once`, and the fault edge already
     // carries the *state* (`MemEnv::fault_flags` + `fault_pending`) and packs it
     // in the fault block, where a fault actually lands.
+    //
+    // The unassigned state is kept (`lazy`) next to the assigned one: the hot
+    // path's condition and internal edges use the assigned copy, and read only the
+    // flags they need; an exit edge assigns its own copy on the exit path.
+    let lazy = flag_state.map(|fs| Lazy { fs, pending });
     flush_pending_deferred(bcx, rflags, &mut pending, &mut flag_state);
-    Ok(flag_state)
+    Ok(BodyOut { flag_state, lazy })
+}
+
+/// What a region block's body leaves behind.
+struct BodyOut {
+    /// The state with the last writer's flags assigned.
+    flag_state: Option<FlagState>,
+    /// The state before they were: the recipe an exit edge builds its word from.
+    lazy: Option<Lazy>,
 }
 
 /// The condition for a region `jcc`, from the SSA flag state the body left behind
@@ -753,7 +964,14 @@ fn emit_back_edge(
     inv_guard: bool,
     layout: &Layout,
     header: Block,
+    live_in: u32,
 ) {
+    // The header reads only `live_in`; the bailout below resumes there, so it may
+    // pack the rest as constants. That is the same tolerance the block-local
+    // dead-flag rule takes (a flag nobody will read before it is overwritten is
+    // not materialised), and it is what keeps the hot path from computing flags
+    // for a cold block.
+    let carry = &carry.masked(bcx, live_in);
     // Charge first, so the bailout path accounts for the iteration it just ran.
     trip.bump(bcx);
     if inv_guard {
@@ -786,7 +1004,7 @@ fn emit_back_edge(
         bcx.switch_to_block(cont_blk);
         bcx.seal_block(cont_blk);
     }
-    bcx.ins().jump(header, &carry_args(carry));
+    bcx.ins().jump(header, &carry_args(carry, live_in));
 }
 
 /// Emit one region block's terminator as native control flow.
@@ -821,6 +1039,9 @@ fn emit_term(
         /// The target is an **exit** block, which takes the word convention
         /// (`gpr`, `rflags`) rather than the region's state parameters.
         to_exit: bool,
+        /// Flags the target reads: its live-in set for a region block, all six for
+        /// an exit.
+        live_in: u32,
     }
 
     /// `defer_exit` routes an edge that leaves the region through its own landing
@@ -849,6 +1070,7 @@ fn emit_term(
                     branch_to: landing,
                     work: Some((landing, target)),
                     to_exit: false,
+                    live_in: layout.live_in[j],
                 }
             }
             Dest::Leave(_) if defer_exit => {
@@ -857,17 +1079,20 @@ fn emit_term(
                     branch_to: landing,
                     work: Some((landing, target)),
                     to_exit: true,
+                    live_in: ALL_ARITH_FLAGS,
                 }
             }
             Dest::Leave(_) => Edge {
                 branch_to: target,
                 work: None,
                 to_exit: true,
+                live_in: ALL_ARITH_FLAGS,
             },
-            Dest::Inside(_) => Edge {
+            Dest::Inside(j) => Edge {
                 branch_to: target,
                 work: None,
                 to_exit: false,
+                live_in: layout.live_in[j],
             },
         })
     }
@@ -882,7 +1107,7 @@ fn emit_term(
         } else if e.to_exit {
             exit_args(&carry.gpr, carry_word(bcx, carry)).to_vec()
         } else {
-            carry_args(carry)
+            carry_args(carry, e.live_in)
         }
     }
 
@@ -891,6 +1116,7 @@ fn emit_term(
     fn work(
         bcx: &mut FunctionBuilder<'_>,
         to_exit: bool,
+        live_in: u32,
         landing: Block,
         header: Block,
         ctx_ptr: Value,
@@ -906,12 +1132,12 @@ fn emit_term(
         if to_exit {
             // The one place a word is built for an exit, and only on the path
             // that actually leaves.
-            let args = exit_args(&carry.gpr, carry_word(bcx, carry));
+            let args = exit_args(&carry.gpr, exit_word(bcx, carry));
             bcx.ins().jump(header, &args);
             return;
         }
         emit_back_edge(
-            bcx, ctx_ptr, flags, carry, rflags_ptr, trip, inv_guard, layout, header,
+            bcx, ctx_ptr, flags, carry, rflags_ptr, trip, inv_guard, layout, header, live_in,
         );
     }
 
@@ -936,8 +1162,8 @@ fn emit_term(
                     // state from *this* block, which dominates it.
                     bcx.ins().jump(landing, &[]);
                     work(
-                        bcx, e.to_exit, landing, header, ctx_ptr, flags, carry, rflags_ptr, trip,
-                        inv_guard, layout,
+                        bcx, e.to_exit, e.live_in, landing, header, ctx_ptr, flags, carry,
+                        rflags_ptr, trip, inv_guard, layout,
                     );
                 }
                 None => {
@@ -960,8 +1186,8 @@ fn emit_term(
             for e in [taken, not_taken] {
                 if let Some((landing, header)) = e.work {
                     work(
-                        bcx, e.to_exit, landing, header, ctx_ptr, flags, carry, rflags_ptr, trip,
-                        inv_guard, layout,
+                        bcx, e.to_exit, e.live_in, landing, header, ctx_ptr, flags, carry,
+                        rflags_ptr, trip, inv_guard, layout,
                     );
                 }
             }
@@ -1188,14 +1414,16 @@ pub(super) fn compile_region(
 
         // Every block is created before any is filled, so an edge can name its
         // target wherever the target sits in the region.
+        let liveness = region_flag_liveness(region, &plan);
         let mut layout = Layout {
             state: Vec::with_capacity(nblocks),
             exits: Vec::with_capacity(region.exit_targets().len()),
             back_edges: region.back_edges().to_vec(),
             entry: region.entry(),
+            live_in: liveness.live_in.clone(),
         };
-        for _ in 0..nblocks {
-            layout.state.push(state_block(&mut bcx));
+        for &live_in in &liveness.live_in {
+            layout.state.push(state_block(&mut bcx, live_in));
         }
         // One exit block per *distinct target*: two exits landing on the same
         // guest RIP run the same store-and-chain sequence, so they share a block.
@@ -1311,23 +1539,26 @@ pub(super) fn compile_region(
                     pf_source_of_bit(&mut bcx, fs.pf),
                     fs.af,
                 ]),
+                lazy: None,
             }
         } else {
             Carry {
                 gpr: entry_gpr,
                 word: entry_rflags,
                 fields: None,
+                lazy: None,
             }
         };
-        bcx.ins().jump(header, &carry_args(&entry_carry));
+        bcx.ins()
+            .jump(header, &carry_args(&entry_carry, layout.live_in[0]));
 
         // ---- one CLIF block per region block ------------------------------
         for (index, block_plan) in plan.iter().enumerate() {
             bcx.switch_to_block(layout.state[index]);
-            let carry = state_params(&bcx, layout.state[index]);
+            let carry = state_params(&mut bcx, layout.state[index], layout.live_in[index]);
             let mut gpr = carry.gpr;
             let mut rflags = carry.word;
-            let flag_state = emit_body(
+            let BodyOut { flag_state, lazy } = emit_body(
                 &mut bcx,
                 block_plan,
                 ctx_ptr,
@@ -1336,11 +1567,12 @@ pub(super) fn compile_region(
                 &carry,
                 &mut gpr,
                 &mut rflags,
+                liveness.after_body[index],
             )?;
             // The state this block hands on: `flush_pending_deferred` left the
             // six fields as SSA values, so an internal edge costs parameters and
             // no instructions.
-            let out = Carry::out(&mut bcx, &gpr, rflags, flag_state.as_ref());
+            let out = Carry::out(&mut bcx, &gpr, rflags, flag_state.as_ref(), lazy);
             emit_term(
                 &mut bcx,
                 block_plan,
