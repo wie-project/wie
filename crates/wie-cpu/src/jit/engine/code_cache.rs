@@ -195,6 +195,10 @@ const MAGIC: [u8; 8] = *b"WIECODE\x01";
 /// `JitConfig::emit_fingerprint` hashes config knobs and build shape, **not**
 /// emitter source, so no lowering change can move it on its own.
 ///
+/// **v6** — a loop region's conditional exit edge goes through its own landing
+/// block, which is where the packed RFLAGS word is now built. The emitted bytes
+/// for every region change, so v5 region blobs must not be replayed.
+///
 /// **v5** — `CMPXCHG16B` is lowered, through a new `wie_cas128` import. A v4
 /// blob cannot contain it (the block ended before the instruction), so its
 /// bytes stay valid; the import list grew, though, and the rule in the v2 note
@@ -217,7 +221,7 @@ const MAGIC: [u8; 8] = *b"WIECODE\x01";
 ///
 /// Bumping this invalidates every `.code` file, which is the correct behaviour:
 /// the blobs are only meaningful under the exact layout that produced them.
-const CODE_FORMAT_VERSION: u32 = 5;
+const CODE_FORMAT_VERSION: u32 = 6;
 
 /// Relocation kinds that may appear in a persisted blob, and their on-disk
 /// codes.

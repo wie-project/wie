@@ -786,11 +786,17 @@ fn emit_term(
         to_exit: bool,
     }
 
+    /// `defer_exit` routes an edge that leaves the region through its own landing
+    /// block. A conditional branch needs it: block arguments are evaluated in the
+    /// branching block, so the packed word an exit takes would otherwise be built
+    /// on the *not-taken* path too, once per iteration, and `opt_level = none`
+    /// has no pass that sinks it.
     fn edge(
         bcx: &mut FunctionBuilder<'_>,
         dest: Dest,
         from: usize,
         layout: &Layout,
+        defer_exit: bool,
     ) -> Result<Edge, LowerError> {
         let target = match dest {
             Dest::Inside(j) => layout.state[j],
@@ -806,6 +812,14 @@ fn emit_term(
                     branch_to: landing,
                     work: Some((landing, target)),
                     to_exit: false,
+                }
+            }
+            Dest::Leave(_) if defer_exit => {
+                let landing = bcx.create_block();
+                Edge {
+                    branch_to: landing,
+                    work: Some((landing, target)),
+                    to_exit: true,
                 }
             }
             Dest::Leave(_) => Edge {
@@ -835,9 +849,11 @@ fn emit_term(
         }
     }
 
-    // `leave` fills a landing block: charge, guard, then jump to the header.
+    // `leave` fills a landing block. For a back edge: charge, guard, then jump to
+    // the header. For an exit: build the packed word, then jump to the exit block.
     fn work(
         bcx: &mut FunctionBuilder<'_>,
+        to_exit: bool,
         landing: Block,
         header: Block,
         ctx_ptr: Value,
@@ -850,6 +866,13 @@ fn emit_term(
     ) {
         bcx.switch_to_block(landing);
         bcx.seal_block(landing);
+        if to_exit {
+            // The one place a word is built for an exit, and only on the path
+            // that actually leaves.
+            let args = exit_args(&carry.gpr, carry_word(bcx, carry));
+            bcx.ins().jump(header, &args);
+            return;
+        }
         emit_back_edge(
             bcx, ctx_ptr, flags, carry, rflags_ptr, trip, inv_guard, layout, header,
         );
@@ -869,15 +892,15 @@ fn emit_term(
         // A terminator-less region block falls through to its single successor.
         None | Some(BlockTerm::Jmp { .. }) => {
             let dest = plan.dests[0];
-            let e = edge(bcx, dest, index, layout)?;
+            let e = edge(bcx, dest, index, layout, false)?;
             match e.work {
                 Some((landing, header)) => {
                     // The edge carries no values: the landing block reads the
                     // state from *this* block, which dominates it.
                     bcx.ins().jump(landing, &[]);
                     work(
-                        bcx, landing, header, ctx_ptr, flags, carry, rflags_ptr, trip, inv_guard,
-                        layout,
+                        bcx, e.to_exit, landing, header, ctx_ptr, flags, carry, rflags_ptr, trip,
+                        inv_guard, layout,
                     );
                 }
                 None => {
@@ -891,8 +914,8 @@ fn emit_term(
             // it, and none is built for either side.
             let cond = emit_cond(bcx, flag_state, mnemonic, rflags)?;
             // Both sides carry the identical state: a `jcc` changes no register.
-            let taken = edge(bcx, plan.dests[0], index, layout)?;
-            let not_taken = edge(bcx, plan.dests[1], index, layout)?;
+            let taken = edge(bcx, plan.dests[0], index, layout, true)?;
+            let not_taken = edge(bcx, plan.dests[1], index, layout, true)?;
             let t_args = args_for(bcx, carry, &taken);
             let n_args = args_for(bcx, carry, &not_taken);
             let (t_branch, n_branch) = (taken.branch_to, not_taken.branch_to);
@@ -900,8 +923,8 @@ fn emit_term(
             for e in [taken, not_taken] {
                 if let Some((landing, header)) = e.work {
                     work(
-                        bcx, landing, header, ctx_ptr, flags, carry, rflags_ptr, trip, inv_guard,
-                        layout,
+                        bcx, e.to_exit, landing, header, ctx_ptr, flags, carry, rflags_ptr, trip,
+                        inv_guard, layout,
                     );
                 }
             }
