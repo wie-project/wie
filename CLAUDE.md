@@ -12,8 +12,8 @@ WIE emulates 64-bit Windows user-mode PE binaries on macOS Apple Silicon. Guest 
 # Build the CLI (release is what the test suite and perf numbers assume)
 cargo build -p wie-cli --release
 
-# Pre-PR gate — nine steps, in this order:
-#   file-sizes dep-direction winapi-port fmt clippy micro-exes nextest micro-suite perf
+# Pre-PR gate — ten steps, in this order:
+#   dep-direction winapi-port state-bindings fmt clippy micro-exes nextest micro-suite entitlement perf
 # `./scripts/check.sh --list` prints them; `--only <step>` runs one.
 ./scripts/check.sh
 
@@ -119,7 +119,7 @@ would mean more `#[expect]`s than lines of code. `.expect()` in tests remains
 legal everywhere.
 
 **The whole machine-checked set, in one place:** `cargo fmt --check`, the
-2000-line file cap, the crate-dependency-direction check, the `winapi-port`
+crate-dependency-direction check, the `winapi-port`
 boundary check, the whole-state binding budget, the `long_loop` timing budget,
 the RUNBOOK-knob equality test, the rustc lints above, and the clippy entries in
 this section. Everything else in this file is convention.
