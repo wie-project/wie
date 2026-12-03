@@ -52,7 +52,7 @@ pub(super) fn bool_to_i64(bcx: &mut FunctionBuilder<'_>, b: Value) -> Value {
 pub(super) fn flag_set(bcx: &mut FunctionBuilder<'_>, rflags: Value, bit: Rflags) -> Value {
     let m = iconst_u64(bcx, u64::from(bit));
     let v = bcx.ins().band(rflags, m);
-    bcx.ins().icmp_imm(IntCC::NotEqual, v, 0)
+    bcx.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
 }
 
 #[derive(Clone, Copy)]
@@ -310,7 +310,7 @@ pub(super) fn effective_addr(
             // which is what the G0 census saw as `imul v106, v111` on the hot
             // path of every scaled guest access.
             let k = i64::from(scale.trailing_zeros());
-            bcx.ins().ishl_imm(idx, k)
+            bcx.ins().ishl_imm_u(idx, k)
         } else {
             // Unreachable for x86 SIB, kept so a future caller cannot get a
             // silently wrong address from a non-power-of-two scale.
@@ -321,7 +321,7 @@ pub(super) fn effective_addr(
     }
     // A `67h` address wraps at 32 bits, before any segment base.
     if base.is_gpr32() || index.is_gpr32() {
-        addr = bcx.ins().band_imm(addr, i64::from(u32::MAX));
+        addr = bcx.ins().band_imm_u(addr, i64::from(u32::MAX));
     }
     // FS/GS segment overrides: Windows x64 uses GS:0 as the TEB base, so a
     // segment-relative access (gs:[0x30] → TEB.Self) addresses the TEB page
@@ -334,7 +334,7 @@ pub(super) fn effective_addr(
     let segmented =
         seg == Register::GS || seg == Register::FS || base == Register::GS || base == Register::FS;
     if segmented && instr.mnemonic() != Mnemonic::Lea {
-        let gs_p = bcx.ins().iadd_imm(mem.ctx_ptr, i64::from(OFF_GS_BASE));
+        let gs_p = bcx.ins().iadd_imm_s(mem.ctx_ptr, i64::from(OFF_GS_BASE));
         let gs = bcx.ins().load(types::I64, mem.flags, gs_p, 0);
         addr = bcx.ins().iadd(addr, gs);
     }
@@ -538,7 +538,7 @@ pub(super) fn lower_cwd(
     let ax = bcx.ins().ireduce(types::I16, rax);
     // DX = 0xFFFF if AX < 0, else 0.
     let ax_s = bcx.ins().sextend(types::I32, ax);
-    let is_neg = bcx.ins().icmp_imm(IntCC::SignedLessThan, ax_s, 0);
+    let is_neg = bcx.ins().icmp_imm_s(IntCC::SignedLessThan, ax_s, 0);
     let ffff = iconst_u64(bcx, 0xffff);
     let zero = iconst_u64(bcx, 0);
     let dx = bcx.ins().select(is_neg, ffff, zero);
@@ -555,7 +555,7 @@ pub(super) fn lower_cqto(
     let rax = gpr[0];
     // Arithmetic shift by 63 yields all-ones for negative, zero otherwise —
     // exactly the Cqo RDX value, as plain IR (no select/iconst needed).
-    let dx = bcx.ins().sshr_imm(rax, 63);
+    let dx = bcx.ins().sshr_imm_u(rax, 63);
     write_gpr(bcx, gpr, dirty, Register::RDX, dx)
 }
 
@@ -596,7 +596,7 @@ pub(super) fn lower_leave(
     // POP RBP
     let rsp = gpr[4];
     let val = call_load(bcx, mem, gpr, rflags, rsp, 8, ip)?;
-    let new_rsp = bcx.ins().iadd_imm(rsp, 8);
+    let new_rsp = bcx.ins().iadd_imm_s(rsp, 8);
     gpr[4] = new_rsp;
     mark_dirty(dirty, 4);
     gpr[5] = val;
@@ -614,7 +614,7 @@ pub(super) fn lower_pushfq(
     ip: u64,
 ) -> Result<(), LowerError> {
     let rsp = gpr[4];
-    let new_rsp = bcx.ins().iadd_imm(rsp, -8);
+    let new_rsp = bcx.ins().iadd_imm_s(rsp, -8);
     call_store(bcx, mem, gpr, rflags, new_rsp, 8, rflags, ip)?;
     gpr[4] = new_rsp;
     mark_dirty(dirty, 4);
@@ -632,7 +632,7 @@ pub(super) fn lower_popfq(
 ) -> Result<(), LowerError> {
     let rsp = gpr[4];
     let val = call_load(bcx, mem, gpr, *rflags, rsp, 8, ip)?;
-    let new_rsp = bcx.ins().iadd_imm(rsp, 8);
+    let new_rsp = bcx.ins().iadd_imm_s(rsp, 8);
     gpr[4] = new_rsp;
     mark_dirty(dirty, 4);
     // Keep ALWAYS1 set; clear it first then OR so the bit is definite.
@@ -673,7 +673,7 @@ pub(super) fn lower_push(
         _ => read_imm(bcx, instr, 0),
     };
     let rsp = gpr[4];
-    let new_rsp = bcx.ins().iadd_imm(rsp, -i64::from(size));
+    let new_rsp = bcx.ins().iadd_imm_s(rsp, -i64::from(size));
     call_store(bcx, mem, gpr, rflags, new_rsp, size, val, instr.ip())?;
     gpr[4] = new_rsp;
     mark_dirty(dirty, 4);
@@ -691,7 +691,7 @@ pub(super) fn lower_pop(
     let size = 8_u32;
     let rsp = gpr[4];
     let val = call_load(bcx, mem, gpr, rflags, rsp, size, instr.ip())?;
-    let new_rsp = bcx.ins().iadd_imm(rsp, i64::from(size));
+    let new_rsp = bcx.ins().iadd_imm_s(rsp, i64::from(size));
     gpr[4] = new_rsp;
     mark_dirty(dirty, 4);
     match instr.op0_kind() {
@@ -1037,7 +1037,7 @@ fn set_mul_flags(
 ///
 /// The 64-bit product of two sign-extended 32-bit values is exact in an `i64`,
 /// so one `imul` gives both halves. The other four flags are undefined for
-/// IMUL, which is why the SSA mirror only needs CF/OF (see `assign_mul`).
+/// IMUL, which is why the SSA mirror only needs CF/OF (see `assign_mul_keep`).
 /// Other widths are rejected by `imul_is_lowerable` and stay in the interpreter.
 fn lower_imul_widening32(
     bcx: &mut FunctionBuilder<'_>,
@@ -1256,7 +1256,7 @@ pub(super) fn lower_bit_test_op(
     let shifted = bcx.ins().ushr(val, idx_masked);
     let one = iconst_u64(bcx, 1);
     let bit_val = bcx.ins().band(shifted, one);
-    let is_set = bcx.ins().icmp_imm(IntCC::NotEqual, bit_val, 0);
+    let is_set = bcx.ins().icmp_imm_s(IntCC::NotEqual, bit_val, 0);
     let cf_on = select_flag(bcx, is_set, Rflags::CF);
     *rflags = replace_flag(bcx, *rflags, Rflags::CF, cf_on);
 

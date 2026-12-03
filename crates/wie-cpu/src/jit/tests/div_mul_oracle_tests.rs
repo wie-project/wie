@@ -215,7 +215,7 @@ fn idiv_of_a_clock_delta_by_the_counter_frequency() {
         1_234_567,
         268_435_456,
         26_803_000,
-        3_829_810_228_33,
+        382_981_022_833,
     ] {
         agree(
             "clock delta",

@@ -140,7 +140,7 @@ impl Site {
         let limit = PAGE_SIZE.saturating_sub(u64::from(size)).saturating_add(1);
         let ok = bcx
             .ins()
-            .icmp_imm(IntCC::UnsignedLessThan, offset, limit.cast_signed());
+            .icmp_imm_s(IntCC::UnsignedLessThan, offset, limit.cast_signed());
         let hit_block = bcx.create_block();
         let miss = bcx.create_block();
         bcx.ins().brif(ok, hit_block, &[], miss, &[]);
@@ -158,7 +158,7 @@ impl Site {
 
     /// Remember the page holding `addr`, which translates to `host`.
     pub(super) fn fill(self, bcx: &mut FunctionBuilder<'_>, addr: Value, host: Value) {
-        let page = bcx.ins().band_imm(addr, -PAGE_SIZE.cast_signed());
+        let page = bcx.ins().band_imm_u(addr, -PAGE_SIZE.cast_signed());
         let bias = bcx.ins().isub(host, addr);
         bcx.def_var(self.page, page);
         bcx.def_var(self.bias, bias);

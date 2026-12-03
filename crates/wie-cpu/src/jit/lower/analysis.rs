@@ -75,7 +75,7 @@ pub(super) fn load_xmm_pair(
         return;
     }
     let base = i64::from(OFF_XMM) + i64::try_from(idx.saturating_mul(16)).unwrap_or(0);
-    let p = bcx.ins().iadd_imm(ctx_ptr, base);
+    let p = bcx.ins().iadd_imm_s(ctx_ptr, base);
     if JitConfig::get().simd_enabled() {
         // Single 128-bit load → Neon Q reg; split for lo/hi SSA compatibility.
         let v = bcx.ins().load(types::I8X16, flags, p, 0);
@@ -86,7 +86,7 @@ pub(super) fn load_xmm_pair(
         xmm[idx * 2 + 1] = bcx.ins().extractlane(as_i64x2, 1);
     } else {
         let plo = p;
-        let phi = bcx.ins().iadd_imm(ctx_ptr, base + 8);
+        let phi = bcx.ins().iadd_imm_s(ctx_ptr, base + 8);
         xmm[idx * 2] = bcx.ins().load(types::I64, flags, plo, 0);
         xmm[idx * 2 + 1] = bcx.ins().load(types::I64, flags, phi, 0);
     }
@@ -237,12 +237,12 @@ pub(super) fn store_xmm_packed(
     xmm[idx * 2] = lo;
     xmm[idx * 2 + 1] = hi;
     let base = i64::from(OFF_XMM) + i64::try_from(idx.saturating_mul(16)).unwrap_or(0);
-    let p = bcx.ins().iadd_imm(mem.ctx_ptr, base);
+    let p = bcx.ins().iadd_imm_s(mem.ctx_ptr, base);
     if JitConfig::get().simd_enabled() {
         let v = vec.unwrap_or_else(|| pair_to_i8x16(bcx, mem.flags, lo, hi));
         bcx.ins().store(mem.flags, v, p, 0);
     } else {
-        let phi = bcx.ins().iadd_imm(mem.ctx_ptr, base + 8);
+        let phi = bcx.ins().iadd_imm_s(mem.ctx_ptr, base + 8);
         bcx.ins().store(mem.flags, lo, p, 0);
         bcx.ins().store(mem.flags, hi, phi, 0);
     }
@@ -572,7 +572,7 @@ pub(super) fn ensure_gprs_loaded(
     for i in 0..16 {
         if need[i] && !loaded[i] {
             let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-            let p = bcx.ins().iadd_imm(ctx_ptr, off);
+            let p = bcx.ins().iadd_imm_s(ctx_ptr, off);
             gpr[i] = bcx.ins().load(types::I64, flags, p, 0);
             loaded[i] = true;
         }

@@ -598,8 +598,8 @@ pub(super) fn lower_sse_pshufd(
         let d1 = sse_dword_lane(bcx, s_lo, s_hi, l1);
         let d2 = sse_dword_lane(bcx, s_lo, s_hi, l2);
         let d3 = sse_dword_lane(bcx, s_lo, s_hi, l3);
-        let d1s = bcx.ins().ishl_imm(d1, 32);
-        let d3s = bcx.ins().ishl_imm(d3, 32);
+        let d1s = bcx.ins().ishl_imm_u(d1, 32);
+        let d3s = bcx.ins().ishl_imm_u(d3, 32);
         let lo = bcx.ins().bor(d0, d1s);
         let hi = bcx.ins().bor(d2, d3s);
         (lo, hi)
@@ -664,7 +664,7 @@ pub(super) fn lower_sse_pshuflw_hw(
             let v = if lane == 0 {
                 src
             } else {
-                bcx.ins().ushr_imm(src, i64::from(lane) * 16)
+                bcx.ins().ushr_imm_u(src, i64::from(lane) * 16)
             };
             let mask16 = iconst_u64(bcx, 0xffff);
             bcx.ins().band(v, mask16)
@@ -675,9 +675,9 @@ pub(super) fn lower_sse_pshuflw_hw(
             let w1 = w(bcx, s_lo, i1);
             let w2 = w(bcx, s_lo, i2);
             let w3 = w(bcx, s_lo, i3);
-            let b1 = bcx.ins().ishl_imm(w1, 16);
-            let b2 = bcx.ins().ishl_imm(w2, 32);
-            let b3 = bcx.ins().ishl_imm(w3, 48);
+            let b1 = bcx.ins().ishl_imm_u(w1, 16);
+            let b2 = bcx.ins().ishl_imm_u(w2, 32);
+            let b3 = bcx.ins().ishl_imm_u(w3, 48);
             let bc_ = bcx.ins().bor(b1, b2);
             let bc_ = bcx.ins().bor(bc_, b3);
             let lo = bcx.ins().bor(w0, bc_);
@@ -688,9 +688,9 @@ pub(super) fn lower_sse_pshuflw_hw(
             let w5 = w(bcx, s_hi, i1);
             let w6 = w(bcx, s_hi, i2);
             let w7 = w(bcx, s_hi, i3);
-            let b1 = bcx.ins().ishl_imm(w5, 16);
-            let b2 = bcx.ins().ishl_imm(w6, 32);
-            let b3 = bcx.ins().ishl_imm(w7, 48);
+            let b1 = bcx.ins().ishl_imm_u(w5, 16);
+            let b2 = bcx.ins().ishl_imm_u(w6, 32);
+            let b3 = bcx.ins().ishl_imm_u(w7, 48);
             let bc_ = bcx.ins().bor(b1, b2);
             let bc_ = bcx.ins().bor(bc_, b3);
             let hi = bcx.ins().bor(w4, bc_);
@@ -712,7 +712,7 @@ pub(super) fn sse_dword_lane(
     let v = if lane.is_multiple_of(2) {
         base
     } else {
-        bcx.ins().ushr_imm(base, 32)
+        bcx.ins().ushr_imm_u(base, 32)
     };
     let mask = iconst_u64(bcx, 0xffff_ffff);
     bcx.ins().band(v, mask)

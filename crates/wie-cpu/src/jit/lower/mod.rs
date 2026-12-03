@@ -188,7 +188,7 @@ pub(super) const REFILL_SLOTS: usize = 256;
 ///
 /// The emitted index is `((page_key * GOLDEN) >> REFILL_SHIFT) * STRIDE`, so a
 /// power-of-two stride folds the multiply into the shift: two immediate ops
-/// (`ushr_imm` + `band_imm`) instead of shift-add-shift. The trailing 8 bytes
+/// (`ushr_imm_u` + `band_imm_u`) instead of shift-add-shift. The trailing 8 bytes
 /// are padding, and buying the cheaper index with them is the right trade on a
 /// path the guest hits per memory operand. It also means a 32-byte slot is
 /// half a cache line: with a 32-byte-aligned table base (it happens to be,

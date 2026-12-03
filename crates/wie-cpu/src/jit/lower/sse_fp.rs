@@ -419,7 +419,7 @@ pub(super) fn lower_sse_cvtpd_packed(
     let c2 = bcx.ins().call(cref, &[op_v, s_hi]);
     let hi = bcx.inst_results(c2)[0];
     // Two 32-bit lanes packed into the low 64 bits; upper 64 zeroed.
-    let hi_shift = bcx.ins().ishl_imm(hi, 32);
+    let hi_shift = bcx.ins().ishl_imm_u(hi, 32);
     let lo_bits = bcx.ins().bor(lo, hi_shift);
     let zero = bcx.ins().iconst(types::I64, 0);
     store_xmm_pair(bcx, mem, xmm, di, lo_bits, zero);
@@ -662,8 +662,8 @@ pub(super) fn lower_sse_comis(
     let cf1 = bool_to_i64(bcx, cf_c);
     let pf1 = bool_to_i64(bcx, un);
     let zf1 = bool_to_i64(bcx, zf_c);
-    let pf_b = bcx.ins().ishl_imm(pf1, 2);
-    let zf_b = bcx.ins().ishl_imm(zf1, 6);
+    let pf_b = bcx.ins().ishl_imm_u(pf1, 2);
+    let zf_b = bcx.ins().ishl_imm_u(zf1, 6);
     let pz = bcx.ins().bor(pf_b, zf_b);
     let bits = bcx.ins().bor(cf1, pz);
     let clear = iconst_u64(

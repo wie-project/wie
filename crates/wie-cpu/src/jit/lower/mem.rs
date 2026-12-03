@@ -290,12 +290,12 @@ pub(super) fn hoist_pin_slot(
     slot: usize,
 ) -> HoistedPin {
     let base_off = i64::from(OFF_PINS) + i64::from(PIN_STRIDE) * i64::try_from(slot).unwrap_or(0);
-    let gb_p = bcx.ins().iadd_imm(ctx_ptr, base_off);
-    let ge_p = bcx.ins().iadd_imm(ctx_ptr, base_off + 8);
-    let hb_p = bcx.ins().iadd_imm(ctx_ptr, base_off + 16);
-    let gen_p = bcx.ins().iadd_imm(ctx_ptr, base_off + 24);
-    let allow_p = bcx.ins().iadd_imm(ctx_ptr, base_off + 32);
-    let mem_gen_p = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_MEM_GEN));
+    let gb_p = bcx.ins().iadd_imm_s(ctx_ptr, base_off);
+    let ge_p = bcx.ins().iadd_imm_s(ctx_ptr, base_off + 8);
+    let hb_p = bcx.ins().iadd_imm_s(ctx_ptr, base_off + 16);
+    let gen_p = bcx.ins().iadd_imm_s(ctx_ptr, base_off + 24);
+    let allow_p = bcx.ins().iadd_imm_s(ctx_ptr, base_off + 32);
+    let mem_gen_p = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_MEM_GEN));
 
     let guest_base = bcx.ins().load(types::I64, flags, gb_p, 0);
     let guest_end = bcx.ins().load(types::I64, flags, ge_p, 0);
@@ -304,7 +304,7 @@ pub(super) fn hoist_pin_slot(
     let allow = bcx.ins().load(types::I64, flags, allow_p, 0);
     let mem_gen = bcx.ins().load(types::I64, flags, mem_gen_p, 0);
 
-    let base_nz = bcx.ins().icmp_imm(IntCC::NotEqual, host_base, 0);
+    let base_nz = bcx.ins().icmp_imm_s(IntCC::NotEqual, host_base, 0);
     let gen_ok = bcx.ins().icmp(IntCC::Equal, pin_gen, mem_gen);
     let live = bcx.ins().band(base_nz, gen_ok);
     HoistedPin {
@@ -372,7 +372,7 @@ pub(super) fn hoisted_pin_probe(
     let need = if write { TLB_PROT_W } else { TLB_PROT_R };
     let need_v = iconst_u64(bcx, need);
     let prot_bits = bcx.ins().band(pin.allow, need_v);
-    let prot_ok = bcx.ins().icmp_imm(IntCC::NotEqual, prot_bits, 0);
+    let prot_ok = bcx.ins().icmp_imm_s(IntCC::NotEqual, prot_bits, 0);
 
     let rel = bcx.ins().isub(addr, pin.guest_base);
     let host = bcx.ins().iadd(pin.host_base, rel);
@@ -391,15 +391,15 @@ pub(super) fn hoisted_pin_probe(
 /// the whole block (a block is straight-line, and the only thing that moves the
 /// generation is a guest-initiated map/protect, which returns through the
 /// dispatcher before the next block), so loading them once at block entry beats
-/// paying `iadd_imm` + `load` on every memory operand — and with
+/// paying `iadd_imm_s` + `load` on every memory operand — and with
 /// `opt_level = none` nothing downstream removes the redundancy.
 pub(super) fn hoist_refill(
     bcx: &mut FunctionBuilder<'_>,
     ctx_ptr: Value,
     flags: MemFlagsData,
 ) -> RefillProbe {
-    let table = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_REFILL));
-    let mem_gen_p = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_MEM_GEN));
+    let table = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_REFILL));
+    let mem_gen_p = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_MEM_GEN));
     let mem_gen = bcx.ins().load(types::I64, flags, mem_gen_p, 0);
     RefillProbe {
         table,
@@ -465,21 +465,23 @@ pub(super) fn refill_tlb_probe(
     fail: Block,
 ) -> (Value, Value) {
     // The two halves of the VA the probe needs: page offset and page key.
-    let page_off = bcx.ins().band_imm(addr, (PAGE_SIZE - 1).cast_signed());
-    let page_key = bcx.ins().ushr_imm(addr, 12);
+    let page_off = bcx.ins().band_imm_u(addr, (PAGE_SIZE - 1).cast_signed());
+    let page_key = bcx.ins().ushr_imm_u(addr, 12);
     // `page_off + size <= PAGE_SIZE` ⇒ the access cannot cross a page, which is
     // the precondition for `slot.base + page_off` to be the whole access.
-    let end = bcx.ins().iadd_imm(page_off, i64::from(size));
-    let in_page = bcx
-        .ins()
-        .icmp_imm(IntCC::UnsignedLessThanOrEqual, end, PAGE_SIZE.cast_signed());
+    let end = bcx.ins().iadd_imm_s(page_off, i64::from(size));
+    let in_page =
+        bcx.ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, end, PAGE_SIZE.cast_signed());
     // Golden-ratio scatter, scaled to the slot stride by folding the multiply
     // into the shift: `((k * G) >> 56) * 32 == ((k * G) >> 51) & 0x1FE0`.
-    let h = bcx.ins().imul_imm(page_key, GOLDEN_RATIO_64.cast_signed());
+    let h = bcx
+        .ins()
+        .imul_imm_s(page_key, GOLDEN_RATIO_64.cast_signed());
     let shifted = bcx
         .ins()
-        .ushr_imm(h, i64::from(REFILL_SHIFT - REFILL_STRIDE_SHIFT));
-    let slot_off = bcx.ins().band_imm(shifted, REFILL_OFFSET_MASK);
+        .ushr_imm_u(h, i64::from(REFILL_SHIFT - REFILL_STRIDE_SHIFT));
+    let slot_off = bcx.ins().band_imm_u(shifted, REFILL_OFFSET_MASK);
     let slot = bcx.ins().iadd(refill.table, slot_off);
     let tag = bcx.ins().load(types::I64, flags, slot, 0);
     let base = bcx.ins().load(types::I64, flags, slot, 8);
@@ -488,8 +490,8 @@ pub(super) fn refill_tlb_probe(
     let want = bcx.ins().bxor(page_key, refill.mem_gen);
     let key_ok = bcx.ins().icmp(IntCC::Equal, tag, want);
     let need = if write { TLB_PROT_W } else { TLB_PROT_R };
-    let prot_bits = bcx.ins().band_imm(prot, need.cast_signed());
-    let prot_ok = bcx.ins().icmp_imm(IntCC::NotEqual, prot_bits, 0);
+    let prot_bits = bcx.ins().band_imm_u(prot, need.cast_signed());
+    let prot_ok = bcx.ins().icmp_imm_s(IntCC::NotEqual, prot_bits, 0);
     let host = bcx.ins().iadd(base, page_off);
 
     guard_exit(bcx, in_page, fail);
@@ -620,14 +622,14 @@ pub(super) fn span_of_pin(
         .ins()
         .icmp(IntCC::UnsignedGreaterThanOrEqual, span, size_v);
     let need = if write { TLB_PROT_W } else { TLB_PROT_R };
-    let bits = bcx.ins().band_imm(pin.allow, need.cast_signed());
-    let prot_ok = bcx.ins().icmp_imm(IntCC::NotEqual, bits, 0);
+    let bits = bcx.ins().band_imm_u(pin.allow, need.cast_signed());
+    let prot_ok = bcx.ins().icmp_imm_s(IntCC::NotEqual, bits, 0);
     let ok = bcx.ins().band(pin.live, long_enough);
     let ok = bcx.ins().band(ok, prot_ok);
     // `len = end - size - lo + 1`, derived from `span` so the prologue pays one
     // subtract and one increment rather than a second bound.
     let len = bcx.ins().isub(span, size_v);
-    let len = bcx.ins().iadd_imm(len, 1);
+    let len = bcx.ins().iadd_imm_s(len, 1);
     HomeSpan {
         lo: select_or_empty(bcx, ok, lo, SPAN_EMPTY_LO),
         len: select_or_empty(bcx, ok, len, SPAN_EMPTY_LEN),
@@ -672,13 +674,15 @@ pub(super) fn hoist_refill_slot(
     addr: Value,
     write: bool,
 ) -> HoistedSlot {
-    let page_base = bcx.ins().band_imm(addr, -PAGE_SIZE.cast_signed());
-    let page_key = bcx.ins().ushr_imm(addr, 12);
-    let h = bcx.ins().imul_imm(page_key, GOLDEN_RATIO_64.cast_signed());
+    let page_base = bcx.ins().band_imm_u(addr, -PAGE_SIZE.cast_signed());
+    let page_key = bcx.ins().ushr_imm_u(addr, 12);
+    let h = bcx
+        .ins()
+        .imul_imm_s(page_key, GOLDEN_RATIO_64.cast_signed());
     let shifted = bcx
         .ins()
-        .ushr_imm(h, i64::from(REFILL_SHIFT - REFILL_STRIDE_SHIFT));
-    let slot_off = bcx.ins().band_imm(shifted, REFILL_OFFSET_MASK);
+        .ushr_imm_u(h, i64::from(REFILL_SHIFT - REFILL_STRIDE_SHIFT));
+    let slot_off = bcx.ins().band_imm_u(shifted, REFILL_OFFSET_MASK);
     let slot = bcx.ins().iadd(refill.table, slot_off);
     let tag = bcx.ins().load(types::I64, flags, slot, 0);
     let base = bcx.ins().load(types::I64, flags, slot, 8);
@@ -687,8 +691,8 @@ pub(super) fn hoist_refill_slot(
     let want = bcx.ins().bxor(page_key, refill.mem_gen);
     let tag_ok = bcx.ins().icmp(IntCC::Equal, tag, want);
     let need = if write { TLB_PROT_W } else { TLB_PROT_R };
-    let bits = bcx.ins().band_imm(prot, need.cast_signed());
-    let prot_ok = bcx.ins().icmp_imm(IntCC::NotEqual, bits, 0);
+    let bits = bcx.ins().band_imm_u(prot, need.cast_signed());
+    let prot_ok = bcx.ins().icmp_imm_s(IntCC::NotEqual, bits, 0);
     HoistedSlot {
         page_base,
         base,
@@ -825,7 +829,7 @@ pub(super) fn generation_recheck(
     flags: MemFlagsData,
     gen_at_entry: Value,
 ) -> Value {
-    let p = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_MEM_GEN));
+    let p = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_MEM_GEN));
     let now = bcx.ins().load(types::I64, flags, p, 0);
     bcx.ins().icmp(IntCC::Equal, now, gen_at_entry)
 }
@@ -1124,7 +1128,7 @@ pub(super) fn call_load16(
 ) -> Result<(Value, Value), LowerError> {
     let split = |bcx: &mut FunctionBuilder<'_>| -> Result<(Value, Value), LowerError> {
         let lo = call_load(bcx, mem, gpr, rflags, addr, 8, insn_ip)?;
-        let addr_hi = bcx.ins().iadd_imm(addr, 8);
+        let addr_hi = bcx.ins().iadd_imm_s(addr, 8);
         let hi = call_load(bcx, mem, gpr, rflags, addr_hi, 8, insn_ip)?;
         Ok((lo, hi))
     };
@@ -1171,7 +1175,7 @@ pub(super) fn call_store16(
 ) -> Result<(), LowerError> {
     let split = |bcx: &mut FunctionBuilder<'_>| -> Result<(), LowerError> {
         call_store(bcx, mem, gpr, rflags, addr, 8, lo, insn_ip)?;
-        let addr_hi = bcx.ins().iadd_imm(addr, 8);
+        let addr_hi = bcx.ins().iadd_imm_s(addr, 8);
         call_store(bcx, mem, gpr, rflags, addr_hi, 8, hi, insn_ip)
     };
     let (site, home) = has_wide_fast_path(mem, true);
