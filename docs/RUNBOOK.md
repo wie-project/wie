@@ -267,7 +267,7 @@ merely *mentions* a dead knob does not keep its row alive.
 | --- | --- |
 | `WIE_CPU=jit` \| `iced` \| `vm` | CPU backend (default **vm** on Apple silicon, else jit); `vm` needs the hypervisor entitlement |
 | `WIE_MPROTECT=0` | Disable optional host `mprotect` dual-protection (SPC remains on) |
-| `WIE_JIT_DEAD_FLAGS=0` | JIT: stop dropping flag writers that a later instruction in the same block overwrites before anything reads them (the dead-flag elimination); every writer then materialises its flags as before. Bisect switch for a flags-related miscompile |
+| `WIE_JIT_DEAD_FLAGS=0` | JIT: stop dropping flag writers that a later instruction in the same block overwrites before anything reads them (the dead-flag elimination), and stop the loop-region flag liveness (a region then carries all six flags on every edge); every writer then materialises its flags as before. Bisect switch for a flags-related miscompile |
 | `WIE_HOST_RECLAIM=0` | VM backend: stop the 1 s pass that drops host mappings of guest arenas (footprint -75 MB on DOOM Retro; guest data is untouched) |
 | `WIE_JIT_MEM=sticky` \| `pin` \| `slow` | JIT mem lower (default **sticky** = direct-mapped refill-table IR + stack pin; the mode name is historical — the inline structure has not been a 2-way sticky cascade since the refill table landed; `pin` adds top-2 data-pin IR ahead of the helper — measured **22–25 % slower** on `7za h`/`x`, 6/6 pairs, so it is opt-in; `slow` = helper-only oracle). Bisect a suspected memory-lowering miscompile with `slow` |
 | `WIE_JIT_MEM_TRACE=1` | Dump helper mem-path histogram on finalize |
