@@ -174,6 +174,10 @@ use std::borrow::Cow;
 /// for the block path's exit block — serves the region's exits unchanged.
 const GPR_PARAMS: usize = 16;
 
+/// Index of PF in [`Carry::fields`] (`[zf, sf, cf, of, pf, af]`). It carries a
+/// parity *source* (an I64 whose low byte's parity is PF), not a bit.
+const PF_FIELD: usize = 4;
+
 /// The block-parameter arity of a state block: the sixteen GPRs, the
 /// architectural RFLAGS word, and — only when [`JitConfig::ssa_flags_enabled`] —
 /// the six flag fields.
@@ -378,8 +382,20 @@ fn state_block(bcx: &mut FunctionBuilder<'_>) -> Block {
         // The six fields are `FlagState`'s own type: a Cranelift `i1` is an I8
         // holding 0 or 1, and `select_flag` widens it at the pack. Declaring them
         // I64 would be a signature mismatch on every edge that passes one.
-        for _ in 0..6 {
-            bcx.append_block_param(blk, types::I8);
+        //
+        // **PF is the exception**: it travels as the *value whose parity it is*
+        // (`FlagState::pf_src`), an I64, not as the parity bit. A block parameter
+        // can carry a recipe as long as the recipe is a value, and the ladder
+        // (`pf_cond`, ten host instructions) then runs only where PF is read: an
+        // exit pack or a `jp`-family condition. On an internal edge nothing reads
+        // it, and `opt_level = none` has no pass that would sink the ladder there.
+        for field in 0..6 {
+            let ty = if field == PF_FIELD {
+                types::I64
+            } else {
+                types::I8
+            };
+            bcx.append_block_param(blk, ty);
         }
     }
     blk
@@ -449,9 +465,11 @@ impl Carry {
             sf: f[1],
             cf: f[2],
             of: f[3],
-            pf: f[4],
+            // Placeholder: `pf_src` is `Some`, so every reader goes through
+            // `pf_value` and never looks at this slot.
+            pf: f[PF_FIELD],
             af: f[5],
-            pf_src: None,
+            pf_src: Some(f[PF_FIELD]),
             old: self.word,
             packed: None,
         })
@@ -483,10 +501,29 @@ impl Carry {
                 // downstream — and nothing inside a region changes those except
                 // `cld`/`std`/`popfq`, which `FlagState::resync` re-seats.
                 word: fs.old,
-                fields: Some([fs.zf, fs.sf, fs.cf, fs.of, fs.pf_value(bcx), fs.af]),
+                fields: Some([fs.zf, fs.sf, fs.cf, fs.of, pf_source(bcx, fs), fs.af]),
             },
         }
     }
+}
+
+/// The parity source that carries `fs`'s PF across an edge.
+///
+/// A writer that left PF deferred already has one (`pf_src`), so the edge costs
+/// nothing. A state whose PF is a materialised bit (a shift, a decode) gets the
+/// byte whose parity encodes it, two instructions instead of the ladder.
+fn pf_source(bcx: &mut FunctionBuilder<'_>, fs: &FlagState) -> Value {
+    match fs.pf_src {
+        Some(src) => src,
+        None => pf_source_of_bit(bcx, fs.pf),
+    }
+}
+
+/// A byte whose parity is `pf`: `0` has even parity (PF = 1), `1` has odd (PF = 0).
+fn pf_source_of_bit(bcx: &mut FunctionBuilder<'_>, pf: Value) -> Value {
+    let wide = bcx.ins().uextend(types::I64, pf);
+    let one = iconst_u64(bcx, 1);
+    bcx.ins().bxor(wide, one)
 }
 
 /// The architectural word for a carry that has to leave the SSA state: an exit
@@ -1266,7 +1303,14 @@ pub(super) fn compile_region(
             Carry {
                 gpr: entry_gpr,
                 word: entry_rflags,
-                fields: Some([fs.zf, fs.sf, fs.cf, fs.of, fs.pf, fs.af]),
+                fields: Some([
+                    fs.zf,
+                    fs.sf,
+                    fs.cf,
+                    fs.of,
+                    pf_source_of_bit(&mut bcx, fs.pf),
+                    fs.af,
+                ]),
             }
         } else {
             Carry {

@@ -1379,3 +1379,75 @@ fn a_region_store_site_does_not_outlive_a_reprotect() {
     );
     assert_eq!(read(cpu.as_mut()), 0x11, "and must not land");
 }
+
+/// `sub rcx, 3` in the first block, `jg` back to it from the second.
+///
+/// ```text
+/// A +0x00: sub rcx, 3      ; 48 83 E9 03   writes all six flags
+///   +0x04: jmp B           ; EB 06         -> +0x0C
+///   +0x06: nop ×6
+/// B +0x0C: jg A            ; 7F F2
+///   +0x0E: ud2             ; exit target
+/// ```
+///
+/// The exit leaves with the PF of the *last* `sub`, so the flag word the exit packs
+/// depends on the parity of a result that crossed the back edge as a block parameter.
+const PF_LOOP: [u8; 0x10] = [
+    0x48, 0x83, 0xE9, 0x03, // sub rcx, 3
+    0xEB, 0x06, // jmp +0x0C
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // padding
+    0x7F, 0xF2, // jg +0x00
+    0x0F, 0x0B, // ud2
+];
+const PF_LOOP_ENTRY: u64 = 0x10bc_0000;
+const PF_LOOP_EXIT: u64 = PF_LOOP_ENTRY + 0x0E;
+
+/// PF crosses a region edge as the value whose parity it is, so a wrong parity
+/// source shows up as one bit of the exit word. The starting counts are chosen so
+/// the loop leaves with results of both parities (`-1` = 0xFF is even, `-2` = 0xFE
+/// is odd, `0` is even).
+#[test]
+fn pf_crossing_a_region_edge_matches_the_interpreter() {
+    for rcx in [1_u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100, 257] {
+        let mut results: Vec<ThreadContext> = Vec::new();
+        for backend in [Backend::Iced, Backend::Jit] {
+            let mut engine = open(backend);
+            if let Engine::Jit(cpu) = &mut engine {
+                cpu.shared_jit()
+                    .region_force
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            {
+                let cpu = engine.cpu();
+                cpu.virtual_alloc(
+                    PF_LOOP_ENTRY,
+                    0x1000,
+                    MEM_RESERVE | MEM_COMMIT,
+                    protect::PAGE_EXECUTE_READWRITE,
+                )
+                .expect("map the fixture page");
+                cpu.mem_write(PF_LOOP_ENTRY, &PF_LOOP)
+                    .expect("write the fixture");
+                let mut ctx = cpu.snapshot_thread_context();
+                ctx.gpr[1] = rcx;
+                ctx.rflags = Rflags::DEFAULT;
+                ctx.rip = PF_LOOP_ENTRY;
+                cpu.restore_thread_context(&ctx);
+            }
+            if let Engine::Jit(cpu) = &mut engine {
+                let compiled = compile_and_install(cpu.as_mut(), PF_LOOP_ENTRY);
+                assert_eq!(
+                    compiled.insn_count, 3,
+                    "precondition: a region, not a block"
+                );
+            }
+            results.push(run_to_exit(&mut engine, PF_LOOP_EXIT, PF_LOOP_ENTRY));
+        }
+        let (iced, jit) = (&results[0], &results[1]);
+        assert_eq!(
+            jit.rflags, iced.rflags,
+            "rcx={rcx}: the exit word differs, PF included"
+        );
+        assert_eq!(jit.gpr, iced.gpr, "rcx={rcx}: the register file differs");
+    }
+}
