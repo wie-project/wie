@@ -9,6 +9,7 @@ mod btx_tests;
 mod chain_hop_tests;
 mod chain_repair_tests;
 mod chain_tests;
+mod cmpxchg16b_tests;
 mod cmpxchg_tests;
 mod code_cache_tests;
 mod code_inv_tests;
