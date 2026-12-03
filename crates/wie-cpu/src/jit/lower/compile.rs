@@ -335,6 +335,7 @@ pub(in crate::jit) fn compile_block(
         };
         // 64-bit DIV/IDIV helper — always available (div writes only GPRs).
         let div64_ref = Some(eng.module.declare_func_in_func(eng.div64_id, bcx.func));
+        let cas128_ref = Some(eng.module.declare_func_in_func(eng.cas128_id, bcx.func));
         // Dynamic chain lookup (late-bound successors + ret targets).
         let lookup_ref = eng.module.declare_func_in_func(eng.lookup_id, bcx.func);
 
@@ -612,6 +613,7 @@ pub(in crate::jit) fn compile_block(
                     sse_fp_binop_ref,
                     sse_cvt_ref,
                     div64_ref,
+                    cas128_ref,
                     flags,
                     guest_flags,
                     exit,
@@ -756,6 +758,7 @@ pub(in crate::jit) fn compile_block(
                 sse_fp_binop_ref,
                 sse_cvt_ref,
                 div64_ref,
+                cas128_ref,
                 flags,
                 guest_flags,
                 exit,

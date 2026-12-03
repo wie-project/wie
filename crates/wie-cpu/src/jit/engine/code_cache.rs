@@ -195,6 +195,11 @@ const MAGIC: [u8; 8] = *b"WIECODE\x01";
 /// `JitConfig::emit_fingerprint` hashes config knobs and build shape, **not**
 /// emitter source, so no lowering change can move it on its own.
 ///
+/// **v5** — `CMPXCHG16B` is lowered, through a new `wie_cas128` import. A v4
+/// blob cannot contain it (the block ended before the instruction), so its
+/// bytes stay valid; the import list grew, though, and the rule in the v2 note
+/// is that any lowering change bumps this rather than trusting the fingerprint.
+///
 /// **v2** — the emitted invalidation guard reads its bake from `JitCtx` instead
 /// of carrying a per-block compile-time immediate (module docs on the
 /// no-per-process-value invariant), so a restored blob's chain edges behave
@@ -212,7 +217,7 @@ const MAGIC: [u8; 8] = *b"WIECODE\x01";
 ///
 /// Bumping this invalidates every `.code` file, which is the correct behaviour:
 /// the blobs are only meaningful under the exact layout that produced them.
-const CODE_FORMAT_VERSION: u32 = 4;
+const CODE_FORMAT_VERSION: u32 = 5;
 
 /// Relocation kinds that may appear in a persisted blob, and their on-disk
 /// codes.

@@ -51,6 +51,62 @@ pub(crate) unsafe extern "C" fn wie_jit_host_span(
     }
 }
 
+/// The 16 bytes `wie_cas128` found in guest memory, returned in `x0:x1`
+/// (AAPCS64 returns a two-quadword `repr(C)` aggregate in registers).
+#[repr(C)]
+pub(crate) struct Cas128Result {
+    lo: u64,
+    hi: u64,
+}
+
+/// `CMPXCHG16B`: compare-and-swap 16 guest bytes at `addr`, returning the old value.
+///
+/// One helper does the whole instruction (alignment check, permission-checked
+/// host span, host `CASPAL`, locked fallback for executable pages) because the
+/// inline alternative still needs a call to resolve the host pointer. A failed
+/// access or a misaligned operand sets the fault and returns zeros; the emitted
+/// code checks `ctx.fault` before it touches any guest register.
+///
+/// `extern "C" fn(ctx, addr, expected_lo, expected_hi, new_lo, new_hi, insn_ip) -> (lo, hi)`
+pub(crate) unsafe extern "C" fn wie_cas128(
+    ctx: *mut JitCtx,
+    addr: u64,
+    expected_lo: u64,
+    expected_hi: u64,
+    new_lo: u64,
+    new_hi: u64,
+    insn_ip: u64,
+) -> Cas128Result {
+    // SAFETY: caller passes a live `JitCtx` for the duration of the block.
+    let ctx = unsafe { &mut *ctx };
+    let none = Cas128Result { lo: 0, hi: 0 };
+    if ctx.fault != 0 {
+        return none;
+    }
+    // SAFETY: `mem` is set by `run_compiled` for the block's lifetime.
+    let mem = unsafe { &*ctx.mem };
+    let expected = exec::cas128::Pair {
+        lo: expected_lo,
+        hi: expected_hi,
+    };
+    let new = exec::cas128::Pair {
+        lo: new_lo,
+        hi: new_hi,
+    };
+    match exec::cas128::guest_cas128(mem, addr, expected, new) {
+        Ok(old) => Cas128Result {
+            lo: old.lo,
+            hi: old.hi,
+        },
+        Err(_) => {
+            // Access type 1 = write: the hardware performs the write cycle on
+            // both outcomes, and a misaligned operand reports as a write fault.
+            set_fault(ctx, insn_ip, addr, 16, 1);
+            none
+        }
+    }
+}
+
 /// Last-resort successor resolution for a chain edge (0 = miss). Used for
 /// late-bound chaining, i.e. **after** the emitted edge has failed to resolve
 /// the target from its edge-IC branch cascade and from the chain table's first

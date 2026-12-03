@@ -10,10 +10,10 @@ use super::flags::{
 };
 use super::gpr::{
     Arith, flags_adc, flags_sbb, lower_arith_carry_lazy, lower_arith_lazy, lower_bit_test_op,
-    lower_bsf, lower_bsr, lower_bswap, lower_cbw, lower_cmp_test_lazy, lower_cmpxchg, lower_cqto,
-    lower_cwd, lower_cwde_cdqe, lower_div, lower_imul, lower_lea, lower_leave, lower_lzcnt,
-    lower_mov, lower_movx, lower_pop, lower_popfq, lower_push, lower_pushfq, lower_xadd,
-    lower_xchg, sext_to_i64,
+    lower_bsf, lower_bsr, lower_bswap, lower_cbw, lower_cmp_test_lazy, lower_cmpxchg,
+    lower_cmpxchg16b, lower_cqto, lower_cwd, lower_cwde_cdqe, lower_div, lower_imul, lower_lea,
+    lower_leave, lower_lzcnt, lower_mov, lower_movx, lower_pop, lower_popfq, lower_push,
+    lower_pushfq, lower_xadd, lower_xchg, sext_to_i64,
 };
 use super::sse::{
     lower_sse_int_binop, lower_sse_mov, lower_sse_movd, lower_sse_movhlps, lower_sse_movhps,
@@ -645,6 +645,16 @@ fn lower_insn_inner(
         Mnemonic::Cmpxchg => {
             flush_pending(bcx, rflags, pending, flag_state);
             lower_cmpxchg(bcx, instr, gpr, dirty, rflags, mem)?;
+            // Eager writer: re-derive fs from the freshly packed carrier.
+            if let Some(fs) = flag_state {
+                fs.resync(bcx, *rflags);
+            }
+            Ok(())
+        }
+        // Cmpxchg16b: 16-byte CAS through a host helper; writes ZF only.
+        Mnemonic::Cmpxchg16b => {
+            flush_pending(bcx, rflags, pending, flag_state);
+            lower_cmpxchg16b(bcx, instr, gpr, dirty, rflags, mem)?;
             // Eager writer: re-derive fs from the freshly packed carrier.
             if let Some(fs) = flag_state {
                 fs.resync(bcx, *rflags);

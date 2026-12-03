@@ -1413,6 +1413,57 @@ pub(super) fn lower_cmpxchg(
     Ok(())
 }
 
+/// Lower `CMPXCHG16B m128`: compare `RDX:RAX` with the operand, store `RCX:RBX` on
+/// a match, otherwise load the operand into `RDX:RAX`.
+///
+/// Only `ZF` changes — unlike `CMPXCHG r/m, r` there is no `CMP`-shaped flag
+/// word, and `exec::cas128` does the same, so the two backends agree on every
+/// RFLAGS bit. The four registers are implicit operands; `opclass` marks them
+/// live-in, or a block whose only user is this instruction would compare against
+/// the `iconst 0` placeholder (the failure `lower_cmpxchg` documents).
+///
+/// The helper may fault (unmapped, read-only, misaligned), so the fault check
+/// sits *before* any register write: a faulting instruction does not retire.
+pub(super) fn lower_cmpxchg16b(
+    bcx: &mut FunctionBuilder<'_>,
+    instr: &Instruction,
+    gpr: &mut [Value; 16],
+    dirty: &mut [bool; 16],
+    rflags: &mut Value,
+    mem: &mut MemEnv,
+) -> Result<(), LowerError> {
+    if instr.op0_kind() != OpKind::Memory {
+        return Err(LowerError::form("cmpxchg16b_operand"));
+    }
+    let addr = effective_addr(bcx, instr, gpr, mem)?;
+    let rax = read_gpr(gpr, Register::RAX)?;
+    let rdx = read_gpr(gpr, Register::RDX)?;
+    let rbx = read_gpr(gpr, Register::RBX)?;
+    let rcx = read_gpr(gpr, Register::RCX)?;
+    let cref = mem
+        .cas128_ref
+        .ok_or_else(|| LowerError::verifier("internal: cas128 helper not declared"))?;
+    let ip = iconst_u64(bcx, instr.ip());
+    let call = bcx
+        .ins()
+        .call(cref, &[mem.ctx_ptr, addr, rax, rdx, rbx, rcx, ip]);
+    let old_lo = bcx.inst_results(call)[0];
+    let old_hi = bcx.inst_results(call)[1];
+    super::emit::check_fault_after_ucrt(bcx, mem, gpr, *rflags);
+
+    let lo_eq = bcx.ins().icmp(IntCC::Equal, old_lo, rax);
+    let hi_eq = bcx.ins().icmp(IntCC::Equal, old_hi, rdx);
+    let eq = bcx.ins().band(lo_eq, hi_eq);
+    // A match leaves RAX/RDX alone; a mismatch loads the observed operand.
+    let new_rax = bcx.ins().select(eq, rax, old_lo);
+    let new_rdx = bcx.ins().select(eq, rdx, old_hi);
+    write_gpr(bcx, gpr, dirty, Register::RAX, new_rax)?;
+    write_gpr(bcx, gpr, dirty, Register::RDX, new_rdx)?;
+    let zf = select_flag(bcx, eq, Rflags::ZF);
+    *rflags = replace_flag(bcx, *rflags, Rflags::ZF, zf);
+    Ok(())
+}
+
 /// Lower Bsr/Bsf (bit scan reverse/forward): scan src for the most
 /// significant (`reverse`) / least significant set bit.
 /// If src == 0: ZF=1, dst undefined (written 0).

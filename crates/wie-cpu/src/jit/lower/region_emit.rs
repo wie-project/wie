@@ -1122,6 +1122,7 @@ pub(super) fn compile_region(
         );
         let sse_cvt_ref = Some(eng.module.declare_func_in_func(eng.sse_cvt_id, bcx.func));
         let div64_ref = Some(eng.module.declare_func_in_func(eng.div64_id, bcx.func));
+        let cas128_ref = Some(eng.module.declare_func_in_func(eng.cas128_id, bcx.func));
         let lookup_ref = eng.module.declare_func_in_func(eng.lookup_id, bcx.func);
         let block_sig_ref = bcx.import_signature(eng.block_sig.clone());
 
@@ -1213,6 +1214,7 @@ pub(super) fn compile_region(
             sse_fp_binop_ref,
             sse_cvt_ref,
             div64_ref,
+            cas128_ref,
             flags,
             guest_flags,
             exit: store_exit,
