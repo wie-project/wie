@@ -196,7 +196,7 @@ pub(super) fn select_flag(bcx: &mut FunctionBuilder<'_>, cond: Value, bit: Rflag
     if pos == 0 {
         return widened;
     }
-    bcx.ins().ishl_imm(widened, i64::from(pos))
+    bcx.ins().ishl_imm_u(widened, i64::from(pos))
 }
 
 #[derive(Clone, Copy)]
@@ -488,21 +488,13 @@ impl FlagState {
     /// carrier and then called [`Self::resync`], re-deriving all six flags
     /// (`band` + `icmp` + `iconst` each) from a word whose other four bits it
     /// had not touched.
-    pub(super) fn assign_mul(&mut self, overflow: Value, packed: Value) {
-        self.cf = overflow;
-        self.of = overflow;
-        self.old = packed;
-        self.packed = None;
-    }
-
-    /// [`Self::assign_mul`] without building a carrier word: CF = OF = `overflow`,
-    /// everything else — ZF/SF/AF/PF and the DF/IF/reserved bits of
-    /// [`Self::old`] — stays exactly as the state already holds it.
+    /// CF = OF = `overflow`; everything else — ZF/SF/AF/PF and the DF/IF/reserved
+    /// bits of [`Self::old`] — stays exactly as the state already holds it.
     ///
-    /// The word `assign_mul` adopts is `old` with CF/OF replaced, and a pack takes
-    /// only DF/IF/reserved from `old`, so adopting it changes nothing a pack can
-    /// observe. Building it cost a full pack of the previous writer's flags plus
-    /// two replace-bit sequences on every `imul` that followed a flag writer.
+    /// No carrier word is built, which is the whole point: adopting one cost a
+    /// full pack of the previous writer's flags plus two replace-bit sequences on
+    /// every `imul` that followed a flag writer, and a pack reads only DF/IF/
+    /// reserved out of `old` anyway, so the word was never observable.
     pub(super) fn assign_mul_keep(&mut self, overflow: Value) {
         self.cf = overflow;
         self.of = overflow;
@@ -584,8 +576,8 @@ impl FlagState {
     ) {
         let one = iconst_u64(bcx, 1);
         let zero_c = iconst_u64(bcx, 0);
-        let is_zero = bcx.ins().icmp_imm(IntCC::Equal, count_mod, 0);
-        let is_one = bcx.ins().icmp_imm(IntCC::Equal, count_mod, 1);
+        let is_zero = bcx.ins().icmp_imm_s(IntCC::Equal, count_mod, 0);
+        let is_one = bcx.ins().icmp_imm_s(IntCC::Equal, count_mod, 1);
         let sign = iconst_u64(bcx, 1_u64 << bits.saturating_sub(1).min(63));
         let sb = iconst_u64(bcx, u64::from(bits.saturating_sub(1)));
         // Incoming CF/OF/ZF/SF/PF: shift flags apply relative to prior state.
@@ -630,20 +622,20 @@ impl FlagState {
         };
         // The packed code selects old CF back in for Rcl/Rcr at count 0; the
         // outer select below covers count_mod==0 for every kind uniformly.
-        let cf_cond = bcx.ins().icmp_imm(IntCC::NotEqual, cf_bit, 0);
+        let cf_cond = bcx.ins().icmp_imm_s(IntCC::NotEqual, cf_bit, 0);
         self.cf = bcx.ins().select(is_zero, old_cf, cf_cond);
 
         let of_cond = match kind {
             ShiftKind::Shl => {
                 let x = bcx.ins().bxor(result, dst);
                 let b = bcx.ins().band(x, sign);
-                bcx.ins().icmp_imm(IntCC::NotEqual, b, 0)
+                bcx.ins().icmp_imm_s(IntCC::NotEqual, b, 0)
             }
             ShiftKind::Shr => {
                 let b = bcx.ins().band(dst, sign);
-                bcx.ins().icmp_imm(IntCC::NotEqual, b, 0)
+                bcx.ins().icmp_imm_s(IntCC::NotEqual, b, 0)
             }
-            ShiftKind::Sar => bcx.ins().icmp_imm(IntCC::Equal, zero_c, 1), // false
+            ShiftKind::Sar => bcx.ins().icmp_imm_s(IntCC::Equal, zero_c, 1), // false
             ShiftKind::Rol => {
                 let hi_sh = bcx.ins().ushr(result, sb);
                 let hi = bcx.ins().band(hi_sh, one);
@@ -968,15 +960,15 @@ pub(super) fn resync_state(
 
 pub(super) fn pf_cond(bcx: &mut FunctionBuilder<'_>, result: Value) -> Value {
     let mut x = mask_width(bcx, result, 8);
-    let s4 = bcx.ins().ushr_imm(x, 4);
+    let s4 = bcx.ins().ushr_imm_u(x, 4);
     x = bcx.ins().bxor(x, s4);
-    let s2 = bcx.ins().ushr_imm(x, 2);
+    let s2 = bcx.ins().ushr_imm_u(x, 2);
     x = bcx.ins().bxor(x, s2);
-    let s1 = bcx.ins().ushr_imm(x, 1);
+    let s1 = bcx.ins().ushr_imm_u(x, 1);
     x = bcx.ins().bxor(x, s1);
     let one = iconst_u64(bcx, 1);
     let odd = bcx.ins().band(x, one);
-    bcx.ins().icmp_imm(IntCC::Equal, odd, 0)
+    bcx.ins().icmp_imm_s(IntCC::Equal, odd, 0)
 }
 
 pub(super) fn clear_flags(bcx: &mut FunctionBuilder<'_>, old: Value, bits: Rflags) -> Value {
@@ -1012,7 +1004,7 @@ pub(super) fn af_fold(bcx: &mut FunctionBuilder<'_>, d: Value, s: Value, r: Valu
 pub(super) fn af_cond_from(bcx: &mut FunctionBuilder<'_>, fold: Value) -> Value {
     let ten = iconst_u64(bcx, 0x10);
     let bits = bcx.ins().band(fold, ten);
-    bcx.ins().icmp_imm(IntCC::NotEqual, bits, 0)
+    bcx.ins().icmp_imm_s(IntCC::NotEqual, bits, 0)
 }
 
 pub(super) fn zs_preds(
@@ -1021,10 +1013,10 @@ pub(super) fn zs_preds(
     bits: u32,
 ) -> (Value, Value, Value) {
     let r = mask_width(bcx, result, bits);
-    let is_z = bcx.ins().icmp_imm(IntCC::Equal, r, 0);
+    let is_z = bcx.ins().icmp_imm_s(IntCC::Equal, r, 0);
     let sb = iconst_u64(bcx, sign_bit(bits));
     let sign = bcx.ins().band(r, sb);
-    let is_s = bcx.ins().icmp_imm(IntCC::NotEqual, sign, 0);
+    let is_s = bcx.ins().icmp_imm_s(IntCC::NotEqual, sign, 0);
     (is_z, is_s, r)
 }
 
@@ -1066,7 +1058,7 @@ pub(super) fn flags_logic(
 /// That is **one instruction per predicate, and it produces it** — the point of
 /// the exercise. What it replaces re-derives both from the operands, because a
 /// plain `iadd`/`isub` does not publish its flags: `cmp`+`cset` for CF, and
-/// `bxor`,`bxor`,`band`,`iconst`,`band`,`icmp_imm` for OF.
+/// `bxor`,`bxor`,`band`,`iconst`,`band`,`icmp_imm_s` for OF.
 ///
 /// Full width only. The ops are width-typed, so a 32-bit guest add held in an
 /// `I64` register would need an `ireduce` first, and the 8/16-bit forms lower
@@ -1166,14 +1158,14 @@ pub(super) fn add_sub_preds(
                 bcx.ins().band(dr, sr)
             };
             let of_bits = bcx.ins().band(both, sb);
-            (cf, bcx.ins().icmp_imm(IntCC::NotEqual, of_bits, 0))
+            (cf, bcx.ins().icmp_imm_s(IntCC::NotEqual, of_bits, 0))
         }
     };
     let x = bcx.ins().bxor(d, s);
     let y = bcx.ins().bxor(x, r);
     let ten = iconst_u64(bcx, 0x10);
     let af_b = bcx.ins().band(y, ten);
-    let af_cond = bcx.ins().icmp_imm(IntCC::NotEqual, af_b, 0);
+    let af_cond = bcx.ins().icmp_imm_s(IntCC::NotEqual, af_b, 0);
     (cf_cond, of_cond, af_cond)
 }
 

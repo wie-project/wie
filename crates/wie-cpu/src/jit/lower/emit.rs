@@ -87,7 +87,7 @@ impl TripCounter {
     /// Charge one more trip. Emitted **only** on a self-loop back edge.
     pub(super) fn bump(&self, bcx: &mut FunctionBuilder<'_>) {
         let cur = bcx.use_var(self.var);
-        let next = bcx.ins().iadd_imm(cur, self.step);
+        let next = bcx.ins().iadd_imm_s(cur, self.step);
         bcx.def_var(self.var, next);
     }
 
@@ -98,7 +98,7 @@ impl TripCounter {
     /// Every other departure from the function must go through
     /// [`emit_block_exit_return`], which calls this on the way out.
     pub(super) fn flush(&self, bcx: &mut FunctionBuilder<'_>, ctx_ptr: Value, flags: MemFlagsData) {
-        let acc_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_INSN_ACC));
+        let acc_ptr = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_INSN_ACC));
         let prev = bcx.ins().load(types::I64, flags, acc_ptr, 0);
         let mine = bcx.use_var(self.var);
         let total = bcx.ins().iadd(prev, mine);
@@ -189,13 +189,15 @@ fn emit_chain_hop_accounting(
     if !(cfg!(test) || crate::jit::diag::profile_gate_on()) {
         return;
     }
-    let hops_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_CHAIN_HOPS));
+    let hops_ptr = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_CHAIN_HOPS));
     let hops = bcx.ins().load(types::I64, flags, hops_ptr, 0);
-    let hops1 = bcx.ins().iadd_imm(hops, 1);
+    let hops1 = bcx.ins().iadd_imm_s(hops, 1);
     bcx.ins().store(flags, hops1, hops_ptr, 0);
-    let ops_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_CHAIN_STORE_OPS));
+    let ops_ptr = bcx
+        .ins()
+        .iadd_imm_s(ctx_ptr, i64::from(OFF_CHAIN_STORE_OPS));
     let ops = bcx.ins().load(types::I64, flags, ops_ptr, 0);
-    let ops_n = bcx.ins().iadd_imm(ops, store_ops.cast_signed());
+    let ops_n = bcx.ins().iadd_imm_s(ops, store_ops.cast_signed());
     bcx.ins().store(flags, ops_n, ops_ptr, 0);
 }
 
@@ -225,7 +227,7 @@ pub(super) fn writeback_gprs(
     for (i, value) in gpr.iter().enumerate() {
         if gpr_store_predicate(i, gpr_loaded, gpr_dirty) {
             let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-            let p = bcx.ins().iadd_imm(ctx_ptr, off);
+            let p = bcx.ins().iadd_imm_s(ctx_ptr, off);
             bcx.ins().store(flags, *value, p, 0);
         }
     }
@@ -296,10 +298,10 @@ fn emit_inv_gen_check(
     trip: &TripCounter,
     on_stale: impl FnOnce(&mut FunctionBuilder<'_>),
 ) -> Block {
-    let ptr_slot = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_INV_GEN_PTR));
+    let ptr_slot = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_INV_GEN_PTR));
     let gen_ptr = bcx.ins().load(types::I64, flags, ptr_slot, 0);
     let cur_gen = bcx.ins().atomic_load(types::I64, flags, gen_ptr);
-    let baked_slot = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_INV_GEN_BAKED));
+    let baked_slot = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_INV_GEN_BAKED));
     let baked = bcx.ins().load(types::I64, flags, baked_slot, 0);
     let stale = bcx.ins().icmp(IntCC::NotEqual, cur_gen, baked);
     let stale_blk = bcx.create_block();
@@ -369,7 +371,7 @@ pub(super) fn emit_chain_or_exit(
     inv_guard: bool,
     trip: &TripCounter,
 ) {
-    let rip_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_RIP));
+    let rip_ptr = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_RIP));
     bcx.ins().store(flags, exit_rip, rip_ptr, 0);
     // Chain to another block: successor reloads from JitCtx, so flush dirty SSA.
     writeback_gprs(
@@ -392,7 +394,7 @@ pub(super) fn emit_chain_or_exit(
     }
 
     // Host-stack guard: each hop nests a C frame. Cap and re-enter from Rust.
-    let depth_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_CHAIN_DEPTH));
+    let depth_ptr = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_CHAIN_DEPTH));
     let depth = bcx.ins().load(types::I64, flags, depth_ptr, 0);
     let max_d = iconst_u64(bcx, MAX_CHAIN_DEPTH);
     let too_deep = bcx
@@ -409,7 +411,7 @@ pub(super) fn emit_chain_or_exit(
 
     bcx.switch_to_block(chain_blk);
     bcx.seal_block(chain_blk);
-    let depth1 = bcx.ins().iadd_imm(depth, 1);
+    let depth1 = bcx.ins().iadd_imm_s(depth, 1);
     bcx.ins().store(flags, depth1, depth_ptr, 0);
 
     // Past the depth cap, so every branch below really does transfer control to
@@ -450,14 +452,14 @@ pub(super) fn emit_chain_or_exit(
         let step = i64::try_from(slot.saturating_mul(8)).unwrap_or(0);
         let va_p = bcx
             .ins()
-            .iadd_imm(ctx_ptr, i64::from(OFF_EDGE_IC_VA) + step);
+            .iadd_imm_s(ctx_ptr, i64::from(OFF_EDGE_IC_VA) + step);
         let fn_p = bcx
             .ins()
-            .iadd_imm(ctx_ptr, i64::from(OFF_EDGE_IC_FN) + step);
+            .iadd_imm_s(ctx_ptr, i64::from(OFF_EDGE_IC_FN) + step);
         let slot_va = bcx.ins().load(types::I64, flags, va_p, 0);
         let slot_fn = bcx.ins().load(types::I64, flags, fn_p, 0);
         let va_ok = bcx.ins().icmp(IntCC::Equal, slot_va, exit_rip);
-        let fn_nz = bcx.ins().icmp_imm(IntCC::NotEqual, slot_fn, 0);
+        let fn_nz = bcx.ins().icmp_imm_s(IntCC::NotEqual, slot_fn, 0);
         let hit = bcx.ins().band(va_ok, fn_nz);
         let after = bcx.create_block();
         bcx.ins()
@@ -480,22 +482,22 @@ pub(super) fn emit_chain_or_exit(
     // visit first, so a target inserted into its home slot — or displaced by one
     // earlier occupant — resolves without leaving emitted code. That case used
     // to pay a host call into `wie_jit_chain_lookup` on every hop.
-    let slots_p = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_CHAIN_SLOTS));
+    let slots_p = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_CHAIN_SLOTS));
     let slots_base = bcx.ins().load(types::I64, flags, slots_p, 0);
     let slot_addrs: [Value; 2] = match static_rip(bcx, exit_rip) {
         Some(va) => [
-            bcx.ins().iadd_imm(slots_base, chain_slot_offset(va)),
-            bcx.ins().iadd_imm(slots_base, chain_slot_offset_next(va)),
+            bcx.ins().iadd_imm_s(slots_base, chain_slot_offset(va)),
+            bcx.ins().iadd_imm_s(slots_base, chain_slot_offset_next(va)),
         ],
         None => {
             let golden = iconst_u64(bcx, GOLDEN_RATIO_64);
             let h = bcx.ins().imul(exit_rip, golden);
             // `chain_hash` keeps the product's low 9 bits; the slot stride folds
             // in as a left shift whose overflow the mask discards.
-            let off0 = bcx.ins().ishl_imm(h, i64::from(CHAIN_SLOT_BYTES_SHIFT));
-            let off0 = bcx.ins().band_imm(off0, CHAIN_OFFSET_MASK);
-            let off1 = bcx.ins().iadd_imm(off0, CHAIN_SLOT_BYTES);
-            let off1 = bcx.ins().band_imm(off1, CHAIN_OFFSET_MASK);
+            let off0 = bcx.ins().ishl_imm_u(h, i64::from(CHAIN_SLOT_BYTES_SHIFT));
+            let off0 = bcx.ins().band_imm_u(off0, CHAIN_OFFSET_MASK);
+            let off1 = bcx.ins().iadd_imm_s(off0, CHAIN_SLOT_BYTES);
+            let off1 = bcx.ins().band_imm_u(off1, CHAIN_OFFSET_MASK);
             [
                 bcx.ins().iadd(slots_base, off0),
                 bcx.ins().iadd(slots_base, off1),
@@ -506,7 +508,7 @@ pub(super) fn emit_chain_or_exit(
         let slot_va = bcx.ins().load(types::I64, flags, slot_p, 0);
         let slot_fn = bcx.ins().load(types::I64, flags, slot_p, 8);
         let va_ok = bcx.ins().icmp(IntCC::Equal, slot_va, exit_rip);
-        let fn_nz = bcx.ins().icmp_imm(IntCC::NotEqual, slot_fn, 0);
+        let fn_nz = bcx.ins().icmp_imm_s(IntCC::NotEqual, slot_fn, 0);
         let hit = bcx.ins().band(va_ok, fn_nz);
         let after = bcx.create_block();
         bcx.ins()
@@ -520,7 +522,7 @@ pub(super) fn emit_chain_or_exit(
     // install.
     let call = bcx.ins().call(lookup_ref, &[ctx_ptr, exit_rip]);
     let fn_ptr = bcx.inst_results(call)[0];
-    let hit = bcx.ins().icmp_imm(IntCC::NotEqual, fn_ptr, 0);
+    let hit = bcx.ins().icmp_imm_s(IntCC::NotEqual, fn_ptr, 0);
     let miss_blk = bcx.create_block();
     bcx.ins()
         .brif(hit, hit_blk, &[BlockArg::Value(fn_ptr)], miss_blk, &[]);
@@ -638,7 +640,7 @@ pub(super) fn lower_self_loop_term(
                         true,
                     );
                     let rip_val = iconst_u64(bcx, start_rip);
-                    let rip_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_RIP));
+                    let rip_ptr = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_RIP));
                     bcx.ins().store(flags, rip_val, rip_ptr, 0);
                 });
             }
@@ -682,7 +684,7 @@ pub(super) fn lower_self_loop_term(
                                 true,
                             );
                             let rip_val = iconst_u64(bcx, start_rip);
-                            let rip_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_RIP));
+                            let rip_ptr = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_RIP));
                             bcx.ins().store(flags, rip_val, rip_ptr, 0);
                         });
                     }
@@ -897,8 +899,8 @@ pub(super) fn lower_inline_strlen(
     let len = bcx.block_params(header)[1];
     let byte = call_load(bcx, mem, gpr, rflags, ptr, 1, 0)?;
     let is_nul = bcx.ins().icmp(IntCC::Equal, byte, zero);
-    let next_ptr = bcx.ins().iadd_imm(ptr, 1);
-    let next_len = bcx.ins().iadd_imm(len, 1);
+    let next_ptr = bcx.ins().iadd_imm_s(ptr, 1);
+    let next_len = bcx.ins().iadd_imm_s(len, 1);
     let body = bcx.create_block();
     let done_args = [BlockArg::Value(len)];
     bcx.ins().brif(is_nul, done, &done_args, body, &[]);
@@ -921,9 +923,9 @@ pub(super) fn check_fault_after_ucrt(
     gpr: &[Value; 16],
     rflags: Value,
 ) {
-    let fault_ptr = bcx.ins().iadd_imm(mem.ctx_ptr, i64::from(OFF_FAULT));
+    let fault_ptr = bcx.ins().iadd_imm_s(mem.ctx_ptr, i64::from(OFF_FAULT));
     let fault = bcx.ins().load(types::I64, mem.flags, fault_ptr, 0);
-    let is_fault = bcx.ins().icmp_imm(IntCC::NotEqual, fault, 0);
+    let is_fault = bcx.ins().icmp_imm_s(IntCC::NotEqual, fault, 0);
     let cont = bcx.create_block();
     let fault_blk = bcx.create_block();
     bcx.ins().brif(is_fault, fault_blk, &[], cont, &[]);
@@ -986,7 +988,7 @@ pub(super) struct SuperStack {
 
 /// Block-invariant inputs of the direct-mapped refill probe, hoisted at entry.
 ///
-/// Exactly [`HoistedPin`]'s trade: two `iadd_imm`s and one load at block entry
+/// Exactly [`HoistedPin`]'s trade: two `iadd_imm_s`s and one load at block entry
 /// instead of on every memory operand. `mem_gen` is invariant for the block for
 /// the same reason [`HoistedPin::live`] is — the generation only moves on a
 /// guest map/protect, which returns through the dispatcher.
@@ -1208,7 +1210,7 @@ pub(super) fn emit_body_and_term(
         // No `resync_state` here. `FlagState` is the authority while it exists,
         // and every writer in the body either assigns its i1s directly
         // (`assign_arith`/`assign_logic`/`assign_shift`/`assign_adc`/
-        // `assign_sbb`/`assign_mul`, and the pending path above) or re-derives
+        // `assign_sbb`/`assign_mul_keep`, and the pending path above) or re-derives
         // them from the carrier it just rewrote (`popfq`, `cld`, `std`, the
         // bit-test/xadd/cmpxchg/bsr/bsf/lzcnt/imul/div/string/eager paths each
         // call `FlagState::resync`). So re-deriving all six flags from the
@@ -1257,7 +1259,7 @@ pub(super) fn emit_body_and_term(
         ) && call_fast.is_none()
             && !gpr_loaded[4]
         {
-            let p = bcx.ins().iadd_imm(ctx_ptr, 4 * 8);
+            let p = bcx.ins().iadd_imm_s(ctx_ptr, 4 * 8);
             gpr_vals[4] = bcx.ins().load(types::I64, flags, p, 0);
             gpr_loaded[4] = true;
         }
@@ -1268,13 +1270,13 @@ pub(super) fn emit_body_and_term(
                 if !gpr_loaded[idx] {
                     let p = bcx
                         .ins()
-                        .iadd_imm(ctx_ptr, i64::try_from(idx * 8).unwrap_or(0));
+                        .iadd_imm_s(ctx_ptr, i64::try_from(idx * 8).unwrap_or(0));
                     gpr_vals[idx] = bcx.ins().load(types::I64, flags, p, 0);
                     gpr_loaded[idx] = true;
                 }
             }
             if !gpr_loaded[0] {
-                let p = bcx.ins().iadd_imm(ctx_ptr, 0);
+                let p = bcx.ins().iadd_imm_s(ctx_ptr, 0);
                 gpr_vals[0] = bcx.ins().load(types::I64, flags, p, 0);
                 gpr_loaded[0] = true;
             }

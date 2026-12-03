@@ -297,8 +297,8 @@ pub(super) fn materialize_shift_flags(
 ) -> Value {
     let one = iconst_u64(bcx, 1);
     let zero_c = iconst_u64(bcx, 0);
-    let is_zero = bcx.ins().icmp_imm(IntCC::Equal, count_mod, 0);
-    let is_one = bcx.ins().icmp_imm(IntCC::Equal, count_mod, 1);
+    let is_zero = bcx.ins().icmp_imm_s(IntCC::Equal, count_mod, 0);
+    let is_one = bcx.ins().icmp_imm_s(IntCC::Equal, count_mod, 1);
     let sign = iconst_u64(bcx, 1_u64 << bits.saturating_sub(1).min(63));
     let sb = iconst_u64(bcx, u64::from(bits.saturating_sub(1)));
     // Capture old CF before the match (needed by Rcl/Rcr).
@@ -344,13 +344,13 @@ pub(super) fn materialize_shift_flags(
         ShiftKind::Shl => {
             let x = bcx.ins().bxor(result, dst);
             let b = bcx.ins().band(x, sign);
-            bcx.ins().icmp_imm(IntCC::NotEqual, b, 0)
+            bcx.ins().icmp_imm_s(IntCC::NotEqual, b, 0)
         }
         ShiftKind::Shr => {
             let b = bcx.ins().band(dst, sign);
-            bcx.ins().icmp_imm(IntCC::NotEqual, b, 0)
+            bcx.ins().icmp_imm_s(IntCC::NotEqual, b, 0)
         }
-        ShiftKind::Sar => bcx.ins().icmp_imm(IntCC::Equal, zero_c, 1), // false
+        ShiftKind::Sar => bcx.ins().icmp_imm_s(IntCC::Equal, zero_c, 1), // false
         ShiftKind::Rol => {
             let hi_sh = bcx.ins().ushr(result, sb);
             let hi = bcx.ins().band(hi_sh, one);
@@ -377,7 +377,7 @@ pub(super) fn materialize_shift_flags(
     let of_merged = bcx.ins().select(is_one, of_new, old_of);
 
     let mut new_flags = old_rflags;
-    let cf_set = bcx.ins().icmp_imm(IntCC::NotEqual, cf_bit, 0);
+    let cf_set = bcx.ins().icmp_imm_s(IntCC::NotEqual, cf_bit, 0);
     let cf_on = select_flag(bcx, cf_set, Rflags::CF);
     new_flags = replace_flag(bcx, new_flags, Rflags::CF, cf_on);
     new_flags = replace_flag(bcx, new_flags, Rflags::OF, of_merged);

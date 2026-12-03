@@ -428,7 +428,7 @@ pub(in crate::jit) fn compile_block(
         // Dirty = written this block; only dirty+loaded regs are flushed to JitCtx
         // on chain/exit (reg-mapping: avoid storing read-only live-ins).
         let mut gpr_dirty = [false; 16];
-        let rflags_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_RFLAGS));
+        let rflags_ptr = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_RFLAGS));
         // Carry flags across self-loop iterations via a block param when the
         // body can *read* them before it writes them. `needs_flags` answers "does
         // this block touch flags at all", which a body whose first flag
@@ -487,7 +487,7 @@ pub(in crate::jit) fn compile_block(
         for i in 0..16 {
             if live_eff[i] {
                 let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-                let p = bcx.ins().iadd_imm(ctx_ptr, off);
+                let p = bcx.ins().iadd_imm_s(ctx_ptr, off);
                 entry_gpr[i] = bcx.ins().load(types::I64, flags, p, 0);
                 entry_loaded[i] = true;
             }
@@ -831,7 +831,7 @@ pub(in crate::jit) fn compile_block(
             // (`i` → null base → VA 0x1000). Both arms are the same guard now.
             if exit_gpr_loaded[i] {
                 let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-                let p = bcx.ins().iadd_imm(ctx_ptr, off);
+                let p = bcx.ins().iadd_imm_s(ctx_ptr, off);
                 bcx.ins().store(flags, exit_gpr[i], p, 0);
             }
         }

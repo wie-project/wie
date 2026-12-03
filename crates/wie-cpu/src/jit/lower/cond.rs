@@ -54,7 +54,7 @@ pub(in crate::jit) fn lower_term(
             // push return_ip; exit at target (RSP updated).
             let ret = iconst_u64(bcx, return_ip);
             let rsp = gpr[4];
-            let new_rsp = bcx.ins().iadd_imm(rsp, -8);
+            let new_rsp = bcx.ins().iadd_imm_s(rsp, -8);
             call_store(bcx, mem, gpr, rflags, new_rsp, 8, ret, term_ip)?;
             gpr[4] = new_rsp;
             mark_dirty(dirty, 4);
@@ -70,7 +70,7 @@ pub(in crate::jit) fn lower_term(
             })?;
             let target = indirect_branch_target(bcx, instr, gpr, mem, term_ip)?;
             let ret = iconst_u64(bcx, return_ip);
-            let new_rsp = bcx.ins().iadd_imm(gpr[4], -8);
+            let new_rsp = bcx.ins().iadd_imm_s(gpr[4], -8);
             call_store(bcx, mem, gpr, rflags, new_rsp, 8, ret, term_ip)?;
             gpr[4] = new_rsp;
             mark_dirty(dirty, 4);
@@ -79,7 +79,7 @@ pub(in crate::jit) fn lower_term(
         BlockTerm::Ret => {
             let rsp = gpr[4];
             let ret = call_load(bcx, mem, gpr, rflags, rsp, 8, term_ip)?;
-            gpr[4] = bcx.ins().iadd_imm(rsp, 8);
+            gpr[4] = bcx.ins().iadd_imm_s(rsp, 8);
             mark_dirty(dirty, 4);
             Ok(ret)
         }
@@ -182,7 +182,7 @@ pub(in crate::jit) fn flag_cond_fs(
 /// is `0xFE`, which a `select`/`brif` condition still reads as true. `x == 0`
 /// is one instruction and is exactly the boolean negation.
 fn not_i1(bcx: &mut FunctionBuilder<'_>, v: Value) -> Value {
-    bcx.ins().icmp_imm(IntCC::Equal, v, 0)
+    bcx.ins().icmp_imm_s(IntCC::Equal, v, 0)
 }
 
 /// Shared jcc/cmov/setcc condition over the five flag bits as I64 values.
@@ -373,7 +373,7 @@ pub(in crate::jit) fn lower_shift_lazy(
     } else {
         bcx.ins().urem(count_masked, bits_v)
     };
-    let is_zero = bcx.ins().icmp_imm(IntCC::Equal, count_mod, 0);
+    let is_zero = bcx.ins().icmp_imm_s(IntCC::Equal, count_mod, 0);
 
     let result_raw = match kind {
         ShiftKind::Shl => bcx.ins().ishl(dst, count_mod),

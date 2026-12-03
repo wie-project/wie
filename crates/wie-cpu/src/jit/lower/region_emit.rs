@@ -720,10 +720,10 @@ fn emit_back_edge(
     // Charge first, so the bailout path accounts for the iteration it just ran.
     trip.bump(bcx);
     if inv_guard {
-        let ptr_slot = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_INV_GEN_PTR));
+        let ptr_slot = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_INV_GEN_PTR));
         let gen_ptr = bcx.ins().load(types::I64, flags, ptr_slot, 0);
         let cur_gen = bcx.ins().atomic_load(types::I64, flags, gen_ptr);
-        let baked_slot = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_INV_GEN_BAKED));
+        let baked_slot = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_INV_GEN_BAKED));
         let baked = bcx.ins().load(types::I64, flags, baked_slot, 0);
         let stale = bcx.ins().icmp(IntCC::NotEqual, cur_gen, baked);
         let stale_blk = bcx.create_block();
@@ -740,7 +740,7 @@ fn emit_back_edge(
         writeback_gprs(
             bcx, ctx_ptr, flags, &carry.gpr, &ALL_GPRS, None, word, rflags_ptr, true,
         );
-        let rip_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_RIP));
+        let rip_ptr = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_RIP));
         let rip = iconst_u64(bcx, layout.entry);
         bcx.ins().store(flags, rip, rip_ptr, 0);
         trip.flush(bcx, ctx_ptr, flags);
@@ -1149,11 +1149,11 @@ pub(super) fn compile_region(
         let store_exit = word_block(&mut bcx);
 
         // ---- entry: load the whole guest file, once ------------------------
-        let rflags_ptr = bcx.ins().iadd_imm(ctx_ptr, i64::from(OFF_RFLAGS));
+        let rflags_ptr = bcx.ins().iadd_imm_s(ctx_ptr, i64::from(OFF_RFLAGS));
         let mut entry_gpr = [bcx.ins().iconst(types::I64, 0); 16];
         for (i, value) in entry_gpr.iter_mut().enumerate() {
             let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-            let p = bcx.ins().iadd_imm(ctx_ptr, off);
+            let p = bcx.ins().iadd_imm_s(ctx_ptr, off);
             *value = bcx.ins().load(types::I64, flags, p, 0);
         }
         let entry_rflags = bcx.ins().load(types::I64, flags, rflags_ptr, 0);
@@ -1330,7 +1330,7 @@ pub(super) fn compile_region(
         let (exit_gpr, exit_rflags) = word_params(&bcx, store_exit);
         for (i, value) in exit_gpr.iter().enumerate() {
             let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-            let p = bcx.ins().iadd_imm(ctx_ptr, off);
+            let p = bcx.ins().iadd_imm_s(ctx_ptr, off);
             bcx.ins().store(flags, *value, p, 0);
         }
         bcx.ins().store(flags, exit_rflags, rflags_ptr, 0);

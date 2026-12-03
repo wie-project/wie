@@ -64,7 +64,7 @@ pub(super) fn try_lower_inline_rep(
     // that is the smallest unit the overlapping-tail scheme covers.
     let df_mask = iconst_u64(bcx, u64::from(Rflags::DF));
     let df_bits = bcx.ins().band(*rflags, df_mask);
-    let df_clear = bcx.ins().icmp_imm(IntCC::Equal, df_bits, 0);
+    let df_clear = bcx.ins().icmp_imm_s(IntCC::Equal, df_bits, 0);
     let rcx = gpr[1];
     let size_v = iconst_u64(bcx, u64::from(size));
     let byte_len = bcx.ins().imul(rcx, size_v);
@@ -101,7 +101,7 @@ pub(super) fn try_lower_inline_rep(
         .ins()
         .call(span_ref, &[mem.ctx_ptr, rdi, byte_len, write_one]);
     let dst_host = bcx.inst_results(call_dst)[0];
-    let dst_ok = bcx.ins().icmp_imm(IntCC::NotEqual, dst_host, 0);
+    let dst_ok = bcx.ins().icmp_imm_s(IntCC::NotEqual, dst_host, 0);
     let do_copy = bcx.create_block();
     bcx.ins().brif(dst_ok, do_copy, &[], cont_slow, &[]);
 
@@ -116,7 +116,7 @@ pub(super) fn try_lower_inline_rep(
             .ins()
             .call(span_ref, &[mem.ctx_ptr, gpr[6], byte_len, zero]);
         let src_host = bcx.inst_results(call_src)[0];
-        let src_ok = bcx.ins().icmp_imm(IntCC::NotEqual, src_host, 0);
+        let src_ok = bcx.ins().icmp_imm_s(IntCC::NotEqual, src_host, 0);
         // Chunked (and overlapping-tail) copying only matches x86 `rep movs`
         // byte-ascending semantics when source and destination do not overlap:
         // a forward byte copy propagates a pattern where a 16-byte block copy
@@ -177,11 +177,11 @@ pub(super) fn try_lower_inline_rep(
     for i in 0..16 {
         if gpr_loaded[i] {
             let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-            let p = bcx.ins().iadd_imm(mem.ctx_ptr, off);
+            let p = bcx.ins().iadd_imm_s(mem.ctx_ptr, off);
             bcx.ins().store(mem.flags, gpr[i], p, 0);
         }
     }
-    let rflags_ptr = bcx.ins().iadd_imm(mem.ctx_ptr, i64::from(OFF_RFLAGS));
+    let rflags_ptr = bcx.ins().iadd_imm_s(mem.ctx_ptr, i64::from(OFF_RFLAGS));
     bcx.ins().store(mem.flags, *rflags, rflags_ptr, 0);
     // Reached only when the REP prefix is present (checked on entry), so the
     // shared encoder always sets the `rep` bit here.
@@ -197,7 +197,7 @@ pub(super) fn try_lower_inline_rep(
     let mut slow_gpr = *gpr;
     for &i in &[0_usize, 1, 6, 7] {
         let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-        let p = bcx.ins().iadd_imm(mem.ctx_ptr, off);
+        let p = bcx.ins().iadd_imm_s(mem.ctx_ptr, off);
         slow_gpr[i] = bcx.ins().load(types::I64, mem.flags, p, 0);
     }
     let slow_flags = bcx.ins().load(types::I64, mem.flags, rflags_ptr, 0);
@@ -205,7 +205,7 @@ pub(super) fn try_lower_inline_rep(
     // authoritative and the pre-instruction snapshot must not override it.
     mem.fault_flags = None;
     check_fault_after_ucrt(bcx, mem, &slow_gpr, slow_flags);
-    let stay_nz = bcx.ins().icmp_imm(IntCC::NotEqual, stay, 0);
+    let stay_nz = bcx.ins().icmp_imm_s(IntCC::NotEqual, stay, 0);
     let cur_ip = iconst_u64(bcx, instr.ip());
     let next_ip = iconst_u64(bcx, instr.next_ip());
     let exit_rip = bcx.ins().select(stay_nz, cur_ip, next_ip);
@@ -296,18 +296,18 @@ pub(super) fn emit_inline_copy_chunks(
     // re-stores identical bytes, which is why MOVS additionally requires the
     // host ranges to be disjoint (checked by the caller).
     {
-        let rem = bcx.ins().band_imm(byte_len, 15);
-        let has_tail = bcx.ins().icmp_imm(IntCC::NotEqual, rem, 0);
+        let rem = bcx.ins().band_imm_u(byte_len, 15);
+        let has_tail = bcx.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
         let big_enough = bcx
             .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, byte_len, 16);
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, byte_len, 16);
         let need_tail = bcx.ins().band(has_tail, big_enough);
         let do_tail = bcx.create_block();
         let after_tail = bcx.create_block();
         bcx.ins().brif(need_tail, do_tail, &[], after_tail, &[]);
         bcx.switch_to_block(do_tail);
         bcx.seal_block(do_tail);
-        let tail_off = bcx.ins().iadd_imm(byte_len, -16);
+        let tail_off = bcx.ins().iadd_imm_s(byte_len, -16);
         emit_one_unit(bcx, mem, dst_host, tail_off, CopyUnit::Bytes16, src);
         bcx.ins().jump(after_tail, &[]);
         bcx.switch_to_block(after_tail);
@@ -319,10 +319,10 @@ pub(super) fn emit_inline_copy_chunks(
     // 16-byte floor, capturing small CRT `memcpy`/`memset` fragments that
     // previously fell through to the bulk helper.
     {
-        let small = bcx.ins().icmp_imm(IntCC::UnsignedLessThan, byte_len, 16);
+        let small = bcx.ins().icmp_imm_s(IntCC::UnsignedLessThan, byte_len, 16);
         let ge8 = bcx
             .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, byte_len, 8);
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, byte_len, 8);
         let need_small = bcx.ins().band(small, ge8);
         let do_small = bcx.create_block();
         let after_small = bcx.create_block();
@@ -331,7 +331,7 @@ pub(super) fn emit_inline_copy_chunks(
         bcx.seal_block(do_small);
         let zero_off = iconst_u64(bcx, 0);
         emit_one_unit(bcx, mem, dst_host, zero_off, CopyUnit::Bytes8, src);
-        let tail8 = bcx.ins().iadd_imm(byte_len, -8);
+        let tail8 = bcx.ins().iadd_imm_s(byte_len, -8);
         emit_one_unit(bcx, mem, dst_host, tail8, CopyUnit::Bytes8, src);
         bcx.ins().jump(after_small, &[]);
         bcx.switch_to_block(after_small);
@@ -448,11 +448,11 @@ pub(super) fn lower_string(
     for i in 0..16 {
         if gpr_loaded[i] {
             let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-            let p = bcx.ins().iadd_imm(mem.ctx_ptr, off);
+            let p = bcx.ins().iadd_imm_s(mem.ctx_ptr, off);
             bcx.ins().store(mem.flags, gpr[i], p, 0);
         }
     }
-    let rflags_ptr = bcx.ins().iadd_imm(mem.ctx_ptr, i64::from(OFF_RFLAGS));
+    let rflags_ptr = bcx.ins().iadd_imm_s(mem.ctx_ptr, i64::from(OFF_RFLAGS));
     bcx.ins().store(mem.flags, *rflags, rflags_ptr, 0);
 
     let op_v = iconst_u64(bcx, kind.to_abi());
@@ -467,7 +467,7 @@ pub(super) fn lower_string(
     // Reload GPRs / flags first so a fault exit carries partial string progress.
     for &i in &[0_usize, 1, 6, 7] {
         let off = i64::try_from(i.saturating_mul(8)).unwrap_or(0);
-        let p = bcx.ins().iadd_imm(mem.ctx_ptr, off);
+        let p = bcx.ins().iadd_imm_s(mem.ctx_ptr, off);
         gpr[i] = bcx.ins().load(types::I64, mem.flags, p, 0);
         gpr_loaded[i] = true;
     }
@@ -482,6 +482,6 @@ pub(super) fn lower_string(
 
     let next = iconst_u64(bcx, instr.next_ip());
     let cur = iconst_u64(bcx, instr.ip());
-    let stay_nz = bcx.ins().icmp_imm(IntCC::NotEqual, stay, 0);
+    let stay_nz = bcx.ins().icmp_imm_s(IntCC::NotEqual, stay, 0);
     Ok(bcx.ins().select(stay_nz, cur, next))
 }

@@ -1110,7 +1110,7 @@ fn build_four_stores() -> Probe4 {
             let host = home_span_probe(&mut bcx, &span, addr[i], *fail);
             let distinct = bcx
                 .ins()
-                .iadd_imm(val, i64::try_from(i).expect("operand index fits"));
+                .iadd_imm_s(val, i64::try_from(i).expect("operand index fits"));
             store_guest_bytes(&mut bcx, flags, host, 4, distinct);
         }
         let d = iconst_u64(&mut bcx, DONE);

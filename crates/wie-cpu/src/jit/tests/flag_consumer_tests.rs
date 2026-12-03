@@ -1099,7 +1099,7 @@ fn a_shift_between_the_pf_writer_and_its_consumer_uses_the_shifted_parity() {
 ///   record — the only place its AF existed — before it was materialised. AF now
 ///   rides through `PendingFlags::Logic::af_from`.
 /// * a pack after a shift or a multiply would lose a *deferred* AF recipe, which
-///   is what `assign_shift`/`assign_mul` leaving the recipe alone protects.
+///   is what `assign_shift`/`assign_mul_keep` leaving the recipe alone protects.
 ///
 /// The `and` case additionally pins the whole word against the literal the
 /// interpreter produces, so a future change cannot "fix" the divergence by
