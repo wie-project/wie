@@ -1451,3 +1451,143 @@ fn pf_crossing_a_region_edge_matches_the_interpreter() {
         assert_eq!(jit.gpr, iced.gpr, "rcx={rcx}: the register file differs");
     }
 }
+
+/// Run `bytes` at `entry` on both engines as a region, stopping at `exit`, with
+/// `regs` as `(gpr index, value)` and `rflags` as the entry word.
+fn run_region_on_both(
+    entry: u64,
+    bytes: &[u8],
+    exit: u64,
+    insn_count: u32,
+    regs: &[(usize, u64)],
+    rflags: u64,
+) -> (ThreadContext, ThreadContext) {
+    let mut results: Vec<ThreadContext> = Vec::new();
+    for backend in [Backend::Iced, Backend::Jit] {
+        let mut engine = open(backend);
+        if let Engine::Jit(cpu) = &mut engine {
+            cpu.shared_jit()
+                .region_force
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        {
+            let cpu = engine.cpu();
+            cpu.virtual_alloc(
+                entry,
+                0x1000,
+                MEM_RESERVE | MEM_COMMIT,
+                protect::PAGE_EXECUTE_READWRITE,
+            )
+            .expect("map the fixture page");
+            cpu.mem_write(entry, bytes).expect("write the fixture");
+            let mut ctx = cpu.snapshot_thread_context();
+            for &(index, value) in regs {
+                ctx.gpr[index] = value;
+            }
+            ctx.rflags = rflags.into();
+            ctx.rip = entry;
+            cpu.restore_thread_context(&ctx);
+        }
+        if let Engine::Jit(cpu) = &mut engine {
+            let compiled = compile_and_install(cpu.as_mut(), entry);
+            assert_eq!(
+                compiled.insn_count, insn_count,
+                "precondition: a region, not a block"
+            );
+        }
+        results.push(run_to_exit(&mut engine, exit, entry));
+    }
+    let jit = results.pop().expect("jit result");
+    let iced = results.pop().expect("iced result");
+    (iced, jit)
+}
+
+/// `adc rax, rdx` in the header reads the CF the latch's `add rcx, -1` left.
+///
+/// ```text
+/// A +0x00: adc rax, rdx    ; 48 11 D0       reads CF — live across the back edge
+///   +0x03: jmp B           ; EB 06
+///   +0x05: nop ×6
+/// B +0x0B: add rcx, -1     ; 48 83 C1 FF    CF = 1 unless rcx was 0
+///   +0x0F: jne A           ; 75 EF
+///   +0x11: ud2             ; exit target
+/// ```
+const CF_ACROSS_BACK_EDGE: [u8; 0x13] = [
+    0x48, 0x11, 0xD0, // adc rax, rdx
+    0xEB, 0x06, // jmp +0x0B
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // padding
+    0x48, 0x83, 0xC1, 0xFF, // add rcx, -1
+    0x75, 0xEF, // jne +0x00
+    0x0F, 0x0B, // ud2
+];
+const CF_BACK_EDGE_ENTRY: u64 = 0x10bd_0000;
+
+/// A flag a block *reads* must survive the back edge, however much liveness drops
+/// the ones it does not.
+#[test]
+fn a_flag_read_in_the_header_survives_the_back_edge() {
+    for rcx in [1_u64, 2, 3, 9] {
+        for rax in [0_u64, 5, u64::MAX] {
+            for entry_cf in [0_u64, 1] {
+                let (iced, jit) = run_region_on_both(
+                    CF_BACK_EDGE_ENTRY,
+                    &CF_ACROSS_BACK_EDGE,
+                    CF_BACK_EDGE_ENTRY + 0x11,
+                    4,
+                    &[(0, rax), (1, rcx), (2, 7)],
+                    u64::from(Rflags::DEFAULT) | entry_cf,
+                );
+                assert_eq!(
+                    jit.gpr, iced.gpr,
+                    "rcx={rcx} rax={rax:#x} cf={entry_cf}: the header's adc saw a wrong CF"
+                );
+                assert_eq!(
+                    jit.rflags, iced.rflags,
+                    "rcx={rcx} rax={rax:#x} cf={entry_cf}: exit flags differ"
+                );
+            }
+        }
+    }
+}
+
+/// `inc` passes CF through, so a CF that only the *exit* reads has to travel
+/// across a block that rewrites every other flag.
+///
+/// ```text
+/// A +0x00: add rcx, -1     ; 48 83 C1 FF    the only writer of CF
+///   +0x04: jmp B           ; EB 06
+///   +0x06: nop ×6
+/// B +0x0C: inc rax         ; 48 FF C0       keeps CF, rewrites ZF SF OF AF PF
+///   +0x0F: jne A           ; 75 EF
+///   +0x11: ud2             ; exit target
+/// ```
+const CF_THROUGH_INC: [u8; 0x13] = [
+    0x48, 0x83, 0xC1, 0xFF, // add rcx, -1
+    0xEB, 0x06, // jmp +0x0C
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // padding
+    0x48, 0xFF, 0xC0, // inc rax
+    0x75, 0xEF, // jne +0x00
+    0x0F, 0x0B, // ud2
+];
+const CF_INC_ENTRY: u64 = 0x10be_0000;
+
+#[test]
+fn a_flag_only_the_exit_reads_travels_through_a_transparent_writer() {
+    for rcx in [0_u64, 1, 2, 5] {
+        for n in [1_u64, 2, 3, 7] {
+            let (iced, jit) = run_region_on_both(
+                CF_INC_ENTRY,
+                &CF_THROUGH_INC,
+                CF_INC_ENTRY + 0x11,
+                4,
+                &[(0, n.wrapping_neg()), (1, rcx)],
+                u64::from(Rflags::DEFAULT),
+            );
+            assert_eq!(
+                jit.rflags, iced.rflags,
+                "rcx={rcx} n={n}: CF (or another flag) lost across the inc"
+            );
+            assert_eq!(jit.gpr, iced.gpr, "rcx={rcx} n={n}: registers differ");
+        }
+    }
+}

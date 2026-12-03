@@ -195,6 +195,10 @@ const MAGIC: [u8; 8] = *b"WIECODE\x01";
 /// `JitConfig::emit_fingerprint` hashes config knobs and build shape, **not**
 /// emitter source, so no lowering change can move it on its own.
 ///
+/// **v8** — a region block takes only the flags live into it as parameters, and an
+/// exit edge assigns its flags on the exit path. Every region's signature and body
+/// change, so v7 region blobs must not be replayed.
+///
 /// **v7** — a region carries PF across an edge as the value whose parity it is,
 /// not as the parity bit. Region blobs from v6 take an I8 where v7 passes an I64.
 ///
@@ -224,7 +228,7 @@ const MAGIC: [u8; 8] = *b"WIECODE\x01";
 ///
 /// Bumping this invalidates every `.code` file, which is the correct behaviour:
 /// the blobs are only meaningful under the exact layout that produced them.
-const CODE_FORMAT_VERSION: u32 = 7;
+const CODE_FORMAT_VERSION: u32 = 8;
 
 /// Relocation kinds that may appear in a persisted blob, and their on-disk
 /// codes.
