@@ -26,7 +26,8 @@ coverage) shift; "$out/vm" coverage "$@" ;;
 pe) "$out/vm" pe "${2:-$repo/micro-exes/out/crt_hello.exe}" ;;
 compare)
     rounds="${2:-5}"
-    # Same compiler flags as rosetta-compare.sh, so the machine code matches.
+    # Pinned flags: no vectorization, jump tables, unwind tables or stack
+    # protector, so the gcc bodies stay comparable with the clang build below.
     x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -fno-jump-tables \
         -fno-asynchronous-unwind-tables -fno-stack-protector -S "$src/kernels.c" -o "$out/kernels.s"
     python3 -I "$src/macho_asm.py" "$out/kernels.s" "$out/kernels_mac.s"

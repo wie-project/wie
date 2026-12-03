@@ -128,17 +128,15 @@ WIE_RUNTIME_PROFILE=1 WIE_EXEC_TRACE=1 ./target/release/wie run micro-exes/out/c
 ## The inner loop: test what you touched
 
 `./scripts/check.sh` is the pre-PR gate and it is meant to be slow. For the edit
-loop, `scripts/gate.sh` derives the work from the working-tree diff: each changed
-path maps to a package (`crates/<dir>` → its manifest `name`), a test filter (its
-module path, `::`-joined) and a cargo **target** (`--lib`, or `--test <binary>`).
+loop, name the package and the module you touched: `crates/<dir>` maps to its
+manifest `name`, and the module path `::`-joined is the `-E 'test(...)'`
+expression.
 
 ```bash
-./scripts/gate.sh --check      # compile only: the rename/refactor loop
-./scripts/gate.sh              # touched packages, touched modules only
-./scripts/gate.sh --list       # print the plan, run nothing
-./scripts/gate.sh --release     # add the release profile (codegen changes only)
-./scripts/gate.sh --smoke       # build the CLI and run one micro guest
-./scripts/gate.sh --workspace   # everything, CI shape — before pushing
+cargo check -p <crate> --all-targets                  # compile only: the refactor loop
+cargo nextest run -p <crate> -E 'test(<module>)'      # touched module only
+cargo nextest run -p <crate> --release -E 'test(<module>)'  # codegen changes
+./scripts/check.sh                                    # before pushing
 ```
 
 Measured on a warm target dir, which is why the defaults are what they are:
@@ -152,10 +150,9 @@ Measured on a warm target dir, which is why the defaults are what they are:
 | `nextest -p wie-runtime --lib -E 'test(module)'` | ~20-30 s build, 0.03 s test | one lib binary instead of 97 |
 
 The lesson is in the last two rows: the cost is **linking test binaries**, not
-running tests, so the target selector matters more than the filter. Two guards keep
-the gate honest — a filter that matches nothing is refused (nextest exits 4 today,
-but a `--no-tests=pass` config would silently green it), and `--list` prints the plan
-so a surprising mapping is visible before anything compiles.
+running tests, so the target selector matters more than the filter. Read the test
+count before trusting a green filtered run — nextest exits 4 today when nothing
+matches, but a `--no-tests=pass` config would silently green a wrong filter.
 
 ### What a commit has to prove
 
@@ -166,7 +163,7 @@ Proportional to the diff, and no more:
 | a locale string, a doc, a comment | nothing; `cargo check` if a type is involved |
 | one function in one module | `cargo check -p <crate> --all-targets` + the test that names that behaviour (one `-E 'test(...)'` expression) |
 | a lowering/encoder/emitter arm | the above, plus a dual-engine parity case, plus `--release` if codegen shape changed |
-| a shared interface, or anything about to be pushed | `./scripts/gate.sh --smoke`, then `--workspace` once |
+| a shared interface, or anything about to be pushed | `./scripts/check.sh` once |
 
 The whole-package suites (`nextest -p wie-cpu`, `-p wie-runtime`) are *push-time*
 gates, not edit-time ones: re-running 547 CPU tests or 196 runtime tests after a
