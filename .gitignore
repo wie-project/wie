@@ -3,9 +3,6 @@
 # Root-level real_exes/ holds gitignored Windows PEs; docs/real_exes/ is tracked.
 /real_exes/
 # micro-exes/out/ -- tracked for test reproducibility
-.slim/deepwork/
 
-
-# Local agent tool state and Python caches.
-.omo/
+# Python caches.
 __pycache__/
