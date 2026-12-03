@@ -1048,6 +1048,8 @@ pub(super) struct MemEnv {
     /// Integer↔FP convert helper.
     pub(super) sse_cvt_ref: Option<FuncRef>,
     pub(super) div64_ref: Option<FuncRef>,
+    /// `CMPXCHG16B` helper (`wie_cas128`).
+    pub(super) cas128_ref: Option<FuncRef>,
     /// Stack region pin (slot 0), hoisted at block entry when inline mem is on.
     pub(super) stack_pin: Option<HoistedPin>,
     /// Data pins (slots 1..): process heap + VirtualAlloc spans, after the refill

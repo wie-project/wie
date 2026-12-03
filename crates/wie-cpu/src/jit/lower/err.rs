@@ -321,6 +321,7 @@ mod tests {
             sse_fp_binop_ref: None,
             sse_cvt_ref: None,
             div64_ref: None,
+            cas128_ref: None,
             stack_pin: None,
             data_pins: Vec::new(),
             refill: None,

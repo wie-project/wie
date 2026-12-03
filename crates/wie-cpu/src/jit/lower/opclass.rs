@@ -54,6 +54,8 @@ use iced_x86::{Instruction, MemorySize, Mnemonic, OpKind, Register};
 const RAX: &[usize] = &[0];
 /// `RDX:RAX` — the `div`/`idiv` dividend, and `cwd`'s sign-extension target.
 const RDX_RAX: &[usize] = &[0, 2];
+/// `CMPXCHG16B`: RAX, RCX, RDX, RBX (slots 0..=3).
+const RAX_RCX_RDX_RBX: &[usize] = &[0, 1, 2, 3];
 /// The stack pointer, which every push/pop/call/ret updates.
 const RSP: &[usize] = &[4];
 /// `leave`: `RSP <- RBP` then pop RBP.
@@ -119,6 +121,8 @@ pub(crate) enum GprForm {
     Shift,
     /// `xadd`/`cmpxchg`: dst reg/mem, src register.
     XaddCmpxchg,
+    /// `cmpxchg16b`: a 16-byte memory operand and nothing else.
+    Cmpxchg16b,
 }
 
 /// Operand contract for SSE / FP.
@@ -401,6 +405,9 @@ pub(super) const fn row(m: Mnemonic) -> OpRow {
         // writes ZF.
         Mnemonic::Xadd => OpRow::gpr(GprForm::XaddCmpxchg).flags(),
         Mnemonic::Cmpxchg => OpRow::gpr(GprForm::XaddCmpxchg).implicit(RAX).flags(),
+        Mnemonic::Cmpxchg16b => OpRow::gpr(GprForm::Cmpxchg16b)
+            .implicit(RAX_RCX_RDX_RBX)
+            .flags(),
         // Bit scans write ZF and leave the rest undefined.
         Mnemonic::Bsr | Mnemonic::Bsf | Mnemonic::Lzcnt => OpRow::gpr(GprForm::RegRm).flags(),
 
@@ -711,6 +718,7 @@ impl GprForm {
             Self::RmwOnly => "gpr_rmw",
             Self::Shift => "gpr_shift",
             Self::XaddCmpxchg => "gpr_xadd_cmpxchg",
+            Self::Cmpxchg16b => "gpr_cmpxchg16b",
         }
     }
 
@@ -733,6 +741,9 @@ impl GprForm {
             Self::Div => div_is_lowerable(instr),
             Self::RmwOnly => mem_rmw_is_lowerable(instr),
             Self::Shift => shift_is_lowerable(instr) && mem_rmw_is_lowerable(instr),
+            Self::Cmpxchg16b => {
+                instr.op0_kind() == OpKind::Memory && instr.op_count() == 1 && mem_ea_ok(instr)
+            }
             Self::XaddCmpxchg => match (instr.op0_kind(), instr.op1_kind()) {
                 (OpKind::Register, OpKind::Register) => true,
                 (OpKind::Memory, OpKind::Register) => {

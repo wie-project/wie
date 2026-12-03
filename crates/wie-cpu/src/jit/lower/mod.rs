@@ -1015,7 +1015,8 @@ mod region_tests;
 
 pub(super) use gpr::wie_div64;
 pub(super) use mem::{
-    wie_jit_chain_lookup, wie_jit_host_span, wie_jit_load, wie_jit_store, wie_jit_string,
+    wie_cas128, wie_jit_chain_lookup, wie_jit_host_span, wie_jit_load, wie_jit_store,
+    wie_jit_string,
 };
 /// Region compilation's entry point — the one thing `jit::pipeline` calls.
 ///

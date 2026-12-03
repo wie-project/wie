@@ -36,8 +36,8 @@ use super::fast_api::{
     wie_ucrt_memcpy, wie_ucrt_strlen,
 };
 use super::lower::{
-    wie_div64, wie_f32_binop, wie_f64_binop, wie_jit_chain_lookup, wie_jit_host_span, wie_jit_load,
-    wie_jit_store, wie_jit_string, wie_sse_cvt, wie_sse_fp_binop, wie_sse_fp_unop,
+    wie_cas128, wie_div64, wie_f32_binop, wie_f64_binop, wie_jit_chain_lookup, wie_jit_host_span,
+    wie_jit_load, wie_jit_store, wie_jit_string, wie_sse_cvt, wie_sse_fp_binop, wie_sse_fp_unop,
     wie_sse_int_binop, wie_sse_pshufb_hi, wie_sse_pshufb_lo, wie_sse_shift,
 };
 use super::tier::{OptTier, TIER_OPT_LEVEL};
@@ -288,6 +288,8 @@ pub(crate) struct IsaEngine {
     /// Packed integer SSE2 lane op helper (SIMD-off path + pack/pmul*).
     pub(super) sse_int_id: cranelift_module::FuncId,
     pub(super) div64_id: cranelift_module::FuncId,
+    /// `CMPXCHG16B` helper (`wie_cas128`).
+    pub(super) cas128_id: cranelift_module::FuncId,
     /// Packed SSE2 shift helper (imm + variable count).
     pub(super) sse_shift_id: cranelift_module::FuncId,
     /// `pshufb` result low half (full 16-byte table + mask).
@@ -455,6 +457,7 @@ impl IsaEngine {
         builder.symbol("wie_f64_binop", wie_f64_binop as *const u8);
         builder.symbol("wie_sse_int_binop", wie_sse_int_binop as *const u8);
         builder.symbol("wie_div64", wie_div64 as *const u8);
+        builder.symbol("wie_cas128", wie_cas128 as *const u8);
         builder.symbol("wie_sse_shift", wie_sse_shift as *const u8);
         builder.symbol("wie_sse_pshufb_lo", wie_sse_pshufb_lo as *const u8);
         builder.symbol("wie_sse_pshufb_hi", wie_sse_pshufb_hi as *const u8);
@@ -545,6 +548,16 @@ impl IsaEngine {
         div64_sig.returns.push(AbiParam::new(types::I64));
         let div64_id = module
             .declare_function("wie_div64", Linkage::Import, &div64_sig)
+            .map_err(|e| e.to_string())?;
+        // CMPXCHG16B: (ctx, addr, exp_lo, exp_hi, new_lo, new_hi, ip) -> (lo, hi).
+        let mut cas128_sig = module.make_signature();
+        for _ in 0..7 {
+            cas128_sig.params.push(AbiParam::new(types::I64));
+        }
+        cas128_sig.returns.push(AbiParam::new(types::I64));
+        cas128_sig.returns.push(AbiParam::new(types::I64));
+        let cas128_id = module
+            .declare_function("wie_cas128", Linkage::Import, &cas128_sig)
             .map_err(|e| e.to_string())?;
         let sse_shift_id = module
             .declare_function("wie_sse_shift", Linkage::Import, &f_sig)
@@ -646,6 +659,7 @@ impl IsaEngine {
             f64_id,
             sse_int_id,
             div64_id,
+            cas128_id,
             sse_shift_id,
             sse_pshufb_lo_id,
             sse_pshufb_hi_id,
