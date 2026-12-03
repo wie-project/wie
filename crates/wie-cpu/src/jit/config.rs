@@ -113,6 +113,7 @@ pub(super) struct JitConfig {
     string_inline_enabled: bool,
     jit_workers: usize,
     verifier_enabled: bool,
+    single_pass_regalloc: bool,
     code_cache_enabled: bool,
     /// `WIE_JIT_DUMP_IR=<path>` — append the CLIF of each compiled block to that
     /// file (capped, see `IR_DUMP_BLOCKS`). Off by default.
@@ -394,6 +395,15 @@ impl JitConfig {
             // differential's job, not its.
             verifier_enabled: verifier_enabled_from_env(std::env::var("WIE_JIT_VERIFIER").ok())
                 .unwrap_or(cfg!(debug_assertions)),
+            // Cranelift register allocator for the `none` base tier
+            // (`WIE_JIT_REGALLOC=single_pass` opts in; default `backtracking`).
+            // `single_pass` compiles faster (7-Zip `i` cold 77 -> 68 ms) but
+            // emits slower code, and tier-up only recompiles self-loop blocks.
+            // A loop region stays at the base tier forever, so DOOM Retro's
+            // palette search ran 23 % slower (1.13 vs 1.39 G guest insns/s).
+            single_pass_regalloc: regalloc_single_pass_from_env(
+                std::env::var("WIE_JIT_REGALLOC").ok(),
+            ),
             // Persist emitted machine code alongside the metadata ledger
             // (`WIE_JIT_CODE_CACHE`). DEFAULT OFF, and it is the only knob in
             // this file that is off by default rather than on: a restored block
@@ -526,6 +536,7 @@ impl JitConfig {
         h = mix(h, u64::from(self.simd_enabled));
         h = mix(h, u64::from(self.string_inline_enabled));
         h = mix(h, u64::from(self.verifier_enabled));
+        h = mix(h, u64::from(self.single_pass_regalloc));
         // Loop-region compilation. It belongs in the *emitter* fingerprint and
         // not in `FRAME_LAYOUT_VERSION`, because it changes neither `JitCtx` nor
         // the frame ABI: it changes which guest range one function covers. A
@@ -689,6 +700,15 @@ impl JitConfig {
         self.jit_workers
     }
 
+    /// Whether the `none` base tier uses Cranelift's `single_pass` register
+    /// allocator (`WIE_JIT_REGALLOC=single_pass`; default off). The `speed`
+    /// tier always keeps `backtracking`: it exists to emit the best code for
+    /// hot loops.
+    #[must_use]
+    pub(crate) fn single_pass_regalloc(&self) -> bool {
+        self.single_pass_regalloc
+    }
+
     /// Whether Cranelift runs its per-function IR verifier
     /// (`WIE_JIT_VERIFIER`; default `cfg!(debug_assertions)` — on in debug,
     /// off in release).
@@ -799,6 +819,12 @@ fn tier_budget_from_env(raw: Option<String>) -> usize {
     raw.and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(TIER_BUDGET_DEFAULT)
         .min(TIER_BUDGET_MAX)
+}
+
+/// Parse `WIE_JIT_REGALLOC`: only `single_pass` selects the fast-compiling
+/// allocator; anything else (including unset) keeps `backtracking`.
+fn regalloc_single_pass_from_env(raw: Option<String>) -> bool {
+    matches!(raw, Some(v) if v.eq_ignore_ascii_case("single_pass"))
 }
 
 /// Parse the Cranelift IR-verifier switch from a `WIE_JIT_VERIFIER` value.
