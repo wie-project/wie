@@ -148,7 +148,8 @@ pub(super) fn read_rect(engine: &mut dyn CpuEngine, va: u64) -> Result<Rect> {
     engine
         .mem_read(va, &mut bytes)
         .context("failed to read a guest SDL_Rect")?;
-    let word = |at: usize| i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let word =
+        |at: usize| i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     Ok(Rect {
         x: word(0),
         y: word(4),
