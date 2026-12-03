@@ -80,8 +80,9 @@ test compiles guest code and you want a cold JIT every run.
 ./scripts/check.sh
 ```
 
-Runs, in order: the two policy checks (`check_file_sizes()` then
-`check_deps()` — both functions in this script, which is their only home),
+Runs, in order: the three policy checks (`check_deps()`,
+`check_winapi_port()` and `check_state_bindings()` — functions in this script,
+which is their only home),
 `cargo fmt --all --check`, `cargo clippy --workspace --all-targets` (advisory except the `deny`-level
 entries in `[workspace.lints.clippy]` and each crate root — see CLAUDE.md's lint
 policy), `make -C micro-exes`, the FULL
@@ -95,9 +96,8 @@ skip. Nothing short-circuits any step.
 
 Individual steps can be run on their own with
 `./scripts/check.sh --only <step>` (`--list` prints the names) — that is how
-the pre-commit hook, bacon's per-keystroke job and the two separately-named
-`ci.yml` steps reuse these checks. A `--only` call runs the same function the
-full gate runs.
+bacon's per-keystroke job and the separately-named `ci.yml` steps reuse these
+checks. A `--only` call runs the same function the full gate runs.
 
 The nextest invocation here is byte-for-byte the one in
 `.github/workflows/ci.yml`, and both use the `default` profile, so both get

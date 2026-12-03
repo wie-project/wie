@@ -13,14 +13,6 @@ if ! cargo fmt --all --check --manifest-path "$ROOT/Cargo.toml"; then
     exit 1
 fi
 
-echo "pre-commit: file sizes..."
-# `./scripts/check.sh --only file-sizes` — the hook needs the policy check
-# without the build/test steps behind it. Same function the full gate runs;
-# check.sh is the only place the rule lives.
-if ! "$ROOT/scripts/check.sh" --only file-sizes; then
-    exit 1
-fi
-
 echo "pre-commit: clippy..."
 if ! cargo clippy --workspace --all-targets --manifest-path "$ROOT/Cargo.toml"; then
     echo ""

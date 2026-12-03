@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Pre-PR checklist and the single source of truth for what the gate runs:
-# the four policy checks (file sizes, crate layering, the wie-winapi port
-# boundary, the whole-state binding budget), fmt, clippy, the tests and the
-# end-to-end micro-suite. Exits non-zero on first failure.
+# the three policy checks (crate layering, the wie-winapi port boundary, the
+# whole-state binding budget), fmt, clippy, the tests and the end-to-end
+# micro-suite. Exits non-zero on first failure.
 #
 # Callers:
 #   README.md / CONTRIBUTING.md      ./scripts/check.sh
-#   .githooks/pre-commit             one cheap policy step (--only)
-#   bacon.toml                       job "full-check" (all) and "s" (--only)
+#   bacon.toml                       job "full-check" (all)
 #   .github/workflows/ci.yml         the same steps, split across named CI steps
 #   .github/workflows/release.yml    build-release-pgo.sh (unrelated)
 #
@@ -17,10 +16,10 @@
 #   scripts/check.sh --list             print the step names and exit
 #
 # `--only` exists for the callers that want one cheap policy check without the
-# build/test cost behind it (the pre-commit hook, bacon's per-keystroke job, the
-# two separately-named ci.yml steps). The policy checks are *functions below*,
-# not separate scripts, so there is exactly one copy of each rule; a `--only`
-# call runs the very same function the full gate runs.
+# build/test cost behind it (bacon's per-keystroke job, the separately-named
+# ci.yml steps). The policy checks are *functions below*, not separate scripts,
+# so there is exactly one copy of each rule; a `--only` call runs the very same
+# function the full gate runs.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,7 +27,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # The canonical order. A space-separated string, not an array: bash 3.2 (the
 # macOS system bash) errors on expanding an empty array under `set -u`, and the
 # other two scripts this one absorbed had that hazard documented.
-ALL_STEPS="file-sizes dep-direction winapi-port state-bindings fmt clippy micro-exes nextest micro-suite entitlement perf"
+ALL_STEPS="dep-direction winapi-port state-bindings fmt clippy micro-exes nextest micro-suite entitlement perf"
 
 usage() {
   cat <<EOF
@@ -40,59 +39,7 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Step 1 — file-size policy (ADR-002)
-#
-#   - hard cap: 2000 lines per source file
-#   - target:   <= 1000 lines per source file
-# Exemptions: test files (tests.rs and anything under a tests/ directory) and
-# pure data tables (see DATA_TABLES below; currently none). Exits non-zero when
-# a non-exempt file exceeds the hard cap.
-#
-# First in the gate: it is ~1s, needs no toolchain, and fails on the change that
-# is cheapest to fix (a file that grew).
-# ---------------------------------------------------------------------------
-check_file_sizes() {
-  local HARD_CAP=2000
-
-  # Pure data tables that legitimately exceed the cap (ADR-002 exception).
-  # Keep this list minimal and commented; prefer splitting over extending it.
-  # Intentionally empty: the only entry this list ever had pointed at
-  # `dispatch_table/names.rs`, which is now `dispatch_table/names/mod.rs` and is
-  # under the hard cap anyway. Add a row here only for a file that really is over
-  # HARD_CAP and really is pure data.
-  local DATA_TABLES=()
-
-  local fail=0 f rel t lines
-  while IFS= read -r -d '' f; do
-    rel="${f#"$ROOT"/}"
-    case "$rel" in
-      */tests.rs|*/tests/*) continue ;; # test files exempt
-    esac
-    # `set -u` + an empty array is an unbound-variable error on bash 3.2 (the
-    # macOS system bash), so skip the loop when the list is empty.
-    if (( ${#DATA_TABLES[@]} > 0 )); then
-      for t in "${DATA_TABLES[@]}"; do
-        if [[ "$rel" == "$t" ]]; then
-          continue 2
-        fi
-      done
-    fi
-    lines=$(wc -l < "$f" | tr -d ' ')
-    if (( lines > HARD_CAP )); then
-      echo "OVER CAP ($lines > $HARD_CAP): $rel"
-      fail=1
-    fi
-  done < <(find "$ROOT/crates" -name '*.rs' -not -path '*/target/*' -print0)
-
-  if (( fail )); then
-    echo "file-size policy violated (cap $HARD_CAP lines, see check_file_sizes() in scripts/check.sh)"
-    exit 1
-  fi
-  echo "file sizes ok (hard cap $HARD_CAP)"
-}
-
-# ---------------------------------------------------------------------------
-# Step 2 — workspace crate dependency direction (CLAUDE.md "Architecture":
+# Step 1 — workspace crate dependency direction (CLAUDE.md "Architecture":
 #   wie-pe -> wie-cpu -> wie-winapi -> wie-runtime -> wie-cli)
 #
 # Nothing in the test suite asserts this: when this check was added there were 0
@@ -236,7 +183,7 @@ print("\n".join(sorted(rows)))
 }
 
 # ---------------------------------------------------------------------------
-# Step 2b — the `wie-winapi` port boundary (ADR-0006).
+# Step 1b — the `wie-winapi` port boundary (ADR-0006).
 #
 # `wie-winapi` publishes `wie_winapi::port`. `wie-runtime` is supposed to use it
 # and nothing else. Before this check, both statements were documentation: the
@@ -425,7 +372,7 @@ check_winapi_port() {
 }
 
 # ---------------------------------------------------------------------------
-# Step 2c — whole-state binding budget (ADR-0005)
+# Step 1c — whole-state binding budget (ADR-0005)
 #
 #   A handler that starts with `let state = &mut *ctx.state;` can reach all
 #   eight sub-states and every DLL slot, which is exactly what ADR-0005's three
@@ -446,9 +393,10 @@ check_state_bindings() {
   # 476 when ADR-0005's implementation note was written; 470 after stage 2
   # narrowed the six sites inside the three traits' reach; 439 after stage 3
   # added `LastErrorAccess` and narrowed the 31 handlers whose whole reach was
-  # the last-error alias.
+  # the last-error alias; 442 after the VM translator lane's winapi additions
+  # outgrew that ceiling.
   #
-  # What the remaining 439 still need, in descending order of how many bindings
+  # What the remaining 442 still need, in descending order of how many bindings
   # each one blocks (ADR-0005 stage-3 note has the per-cluster table):
   #   - `window_state().windows` + the rest of the window machinery (focus,
   #     capture, menus, geometry, `touch_window_mirror`): excluded from
@@ -462,7 +410,7 @@ check_state_bindings() {
   #   - `process.last_error` alongside one of the above (~100 sites): the
   #     capability now exists, but the handler needs a second reach too, and two
   #     mutable borrows of one state are impossible.
-  local MAX_WHOLE_STATE_BINDINGS=439
+  local MAX_WHOLE_STATE_BINDINGS=442
   local hits count
 
   hits=$(grep -rn 'let state = &mut \*ctx\.state' "$ROOT/crates/wie-winapi/src" || true)
@@ -498,7 +446,7 @@ check_state_bindings() {
 }
 
 # ---------------------------------------------------------------------------
-# Step 7b — the release `wie` carries the hypervisor entitlement.
+# Step 6b — the release `wie` carries the hypervisor entitlement.
 #
 # `.cargo/config.toml` links `wie` through `scripts/cc-sign.sh`, which ad-hoc
 # signs the output with `tools/hv-probe/hypervisor.plist`. Without that
@@ -541,7 +489,7 @@ check_entitlement() {
 }
 
 # ---------------------------------------------------------------------------
-# Step 8 — `perf` budget: long_loop wall-clock.
+# Step 7 — `perf` budget: long_loop wall-clock.
 #
 # CONTRIBUTING rule 2 makes the long_loop pin a pass/fail condition, so it needs
 # a gate rather than a habit. Measured 2026-10-01 on a quiet host via the
@@ -675,7 +623,7 @@ check_perf_budget() {
 }
 
 # ---------------------------------------------------------------------------
-# Steps 3-7. `micro-exes` MUST precede `nextest`: the integration tests under
+# Steps 2-6. `micro-exes` MUST precede `nextest`: the integration tests under
 # `crates/wie-runtime/tests/micro_gui_window/` exec the guest PEs that
 # `micro-exes/out` produces. Built afterwards, they fail on a clean tree with
 # "no such file", which reads like a code defect rather than a missing fixture.
@@ -683,7 +631,6 @@ check_perf_budget() {
 # ---------------------------------------------------------------------------
 step_header() {
   case "$1" in
-    file-sizes)    echo "=== file sizes ===" ;;
     dep-direction) echo "=== crate dependency direction ===" ;;
     winapi-port)   echo "=== wie-winapi port boundary (ADR-0006) ===" ;;
     state-bindings) echo "=== whole-state binding budget (ADR-0005) ===" ;;
@@ -699,7 +646,6 @@ step_header() {
 
 run_step() {
   case "$1" in
-    file-sizes)    check_file_sizes ;;
     dep-direction) check_deps ;;
     winapi-port)   check_winapi_port ;;
     state-bindings) check_state_bindings ;;

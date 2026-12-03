@@ -183,7 +183,7 @@ mechanism and the table.
 
 `.github/workflows/ci.yml` has two jobs. `Checks` (on `macos-latest`), in
 order: checkout → Rust → cargo cache → nextest → mingw-w64 (+ `--version`
-probes) → `cargo fmt --all --check` → `./scripts/check.sh --only file-sizes` →
+probes) → `cargo fmt --all --check` →
 `./scripts/check.sh --only dep-direction` → clippy (`deny`-level lints fail it) →
 `make -C micro-exes` → `cargo nextest run --workspace` →
 `cargo build -p wie-cli --release` → `./scripts/check.sh --only entitlement` →

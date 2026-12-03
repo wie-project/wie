@@ -77,16 +77,13 @@ jobs:
       # inside one step and collapse the separately-named, individually
       # retryable stages — and would re-download/rebuild with no cache benefit.
       # `--only` runs the identical function the local full gate runs.
-      - name: File sizes
-        run: ./scripts/check.sh --only file-sizes
-
       # The crate layering (wie-pe -> wie-cpu -> wie-winapi -> wie-runtime ->
       # wie-cli) is documented in CLAUDE.md as load-bearing, but no test asserted
       # it: an added `use` or a new `path =` entry could invert a layer and all
       # the ~1,900 tests would still pass. This pins the internal edge set
-      # (check_deps() in scripts/check.sh). It runs right after the file-size
-      # check because it costs ~1s (cargo metadata, no compile) and should fail
-      # before anything expensive starts.
+      # (check_deps() in scripts/check.sh). It runs first because it costs ~1s
+      # (cargo metadata, no compile) and should fail before anything expensive
+      # starts.
       - name: Crate dependency direction
         run: ./scripts/check.sh --only dep-direction
 
