@@ -9,6 +9,7 @@
 //! and direct indexing of fixed-size buffers — clippy pedantic is not useful here.
 
 mod cache;
+pub(crate) mod cas128;
 mod gpr;
 mod ops;
 mod sse;
@@ -436,6 +437,7 @@ fn execute_one(
         Mnemonic::Xchg => exec_xchg(mem, regs, instr),
         Mnemonic::Xadd => exec_xadd(mem, regs, instr),
         Mnemonic::Cmpxchg => exec_cmpxchg(mem, regs, instr),
+        Mnemonic::Cmpxchg16b => cas128::exec_cmpxchg16b(mem, regs, instr),
         Mnemonic::Bswap => exec_bswap(regs, instr),
         Mnemonic::Bt => exec_bit(mem, regs, instr, BitOp::Bt),
         Mnemonic::Bts => exec_bit(mem, regs, instr, BitOp::Bts),
