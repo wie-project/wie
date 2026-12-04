@@ -77,7 +77,7 @@ pub(super) fn exec_sse_bitwise(
 /// x86's "default NaN", the result of an invalid operation, has the sign bit
 /// set. The host is ARM, whose does not, so an operation that *made* a NaN has
 /// to say so itself. A NaN that came in keeps its own sign.
-fn x86_nan32(result: f32, nan_in: bool) -> f32 {
+pub(super) fn x86_nan32(result: f32, nan_in: bool) -> f32 {
     if result.is_nan() && !nan_in {
         f32::from_bits(0xffc0_0000)
     } else {
@@ -85,7 +85,7 @@ fn x86_nan32(result: f32, nan_in: bool) -> f32 {
     }
 }
 
-fn x86_nan64(result: f64, nan_in: bool) -> f64 {
+pub(super) fn x86_nan64(result: f64, nan_in: bool) -> f64 {
     if result.is_nan() && !nan_in {
         f64::from_bits(0xfff8_0000_0000_0000)
     } else {

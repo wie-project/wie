@@ -10,9 +10,8 @@ use crate::CpuError;
 use crate::mem::GuestMemory;
 use crate::regs::{RegFile, Rflags};
 
-use super::{
-    StepExecError, effective_address, read_mem_value, read_op, write_mem_value, write_op,
-};
+use super::sse::{x86_nan32, x86_nan64};
+use super::{StepExecError, effective_address, read_mem_value, read_op, write_mem_value, write_op};
 
 type Vec256 = (u128, u128);
 
@@ -156,12 +155,7 @@ fn map_lanes128(wide: bool, a: Vec256, b: Vec256, f: impl Fn(u128, u128) -> u128
 
 fn map_f32(a: u128, b: u128, f: impl Fn(f32, f32) -> f32) -> u128 {
     let (x, y) = (as_f32x4(a), as_f32x4(b));
-    from_f32x4([
-        f(x[0], y[0]),
-        f(x[1], y[1]),
-        f(x[2], y[2]),
-        f(x[3], y[3]),
-    ])
+    from_f32x4([f(x[0], y[0]), f(x[1], y[1]), f(x[2], y[2]), f(x[3], y[3])])
 }
 
 fn map_f64(a: u128, b: u128, f: impl Fn(f64, f64) -> f64) -> u128 {
@@ -198,6 +192,41 @@ fn map_u32(a: u128, b: u128, f: impl Fn(u32, u32) -> u32) -> u128 {
 
 fn map_u64(a: u128, b: u128, f: impl Fn(u64, u64) -> u64) -> u128 {
     u128::from(f(a as u64, b as u64)) | (u128::from(f((a >> 64) as u64, (b >> 64) as u64)) << 64)
+}
+
+/// One `f32` lane of x86 arithmetic. A NaN input wins, the first source over
+/// the second, and comes out quiet; a NaN *made* from ordinary inputs is x86's
+/// default, sign bit set. Spelled out because the host is ARM, and because LLVM
+/// may commute `a + b`, which changes whose payload survives.
+fn x86_f32(x: f32, y: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
+    let quiet = |v: f32| f32::from_bits(v.to_bits() | 0x0040_0000);
+    if x.is_nan() {
+        quiet(x)
+    } else if y.is_nan() {
+        quiet(y)
+    } else {
+        x86_nan32(f(x, y), false)
+    }
+}
+
+/// [`x86_f32`] for `f64`.
+fn x86_f64(x: f64, y: f64, f: impl Fn(f64, f64) -> f64) -> f64 {
+    let quiet = |v: f64| f64::from_bits(v.to_bits() | 0x0008_0000_0000_0000);
+    if x.is_nan() {
+        quiet(x)
+    } else if y.is_nan() {
+        quiet(y)
+    } else {
+        x86_nan64(f(x, y), false)
+    }
+}
+
+fn arith_f32(a: u128, b: u128, f: impl Fn(f32, f32) -> f32) -> u128 {
+    map_f32(a, b, |x, y| x86_f32(x, y, &f))
+}
+
+fn arith_f64(a: u128, b: u128, f: impl Fn(f64, f64) -> f64) -> u128 {
+    map_f64(a, b, |x, y| x86_f64(x, y, &f))
 }
 
 fn cmp_f32_pred(a: f32, b: f32, pred: u8) -> bool {
@@ -378,7 +407,9 @@ fn exec_vex(
                 }
             } else {
                 let a = regs.xmm_at(instr.op1_register().number());
-                let lo = match effective_address(regs, instr).and_then(|ad| read_mem_value(mem, ad, 8)) {
+                let lo = match effective_address(regs, instr)
+                    .and_then(|ad| read_mem_value(mem, ad, 8))
+                {
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
                 };
@@ -401,7 +432,9 @@ fn exec_vex(
                 }
             } else {
                 let a = regs.xmm_at(instr.op1_register().number());
-                let hi = match effective_address(regs, instr).and_then(|ad| read_mem_value(mem, ad, 8)) {
+                let hi = match effective_address(regs, instr)
+                    .and_then(|ad| read_mem_value(mem, ad, 8))
+                {
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
                 };
@@ -548,7 +581,8 @@ fn exec_vex(
                         r
                     }
                     M::Vmovmskpd => {
-                        u64::from(((v >> 63) & 1) as u32) | (u64::from(((v >> 127) & 1) as u32) << 1)
+                        u64::from(((v >> 63) & 1) as u32)
+                            | (u64::from(((v >> 127) & 1) as u32) << 1)
                     }
                     _ => {
                         let mut r = 0_u64;
@@ -572,20 +606,20 @@ fn exec_vex(
         }
 
         // ── Packed & Scalar Floating-Point ALU ────────────────────────────
-        M::Vaddps => binary(mem, regs, instr, wide, |a, b| map_f32(a, b, |x, y| x + y)),
-        M::Vsubps => binary(mem, regs, instr, wide, |a, b| map_f32(a, b, |x, y| x - y)),
-        M::Vmulps => binary(mem, regs, instr, wide, |a, b| map_f32(a, b, |x, y| x * y)),
-        M::Vdivps => binary(mem, regs, instr, wide, |a, b| map_f32(a, b, |x, y| x / y)),
+        M::Vaddps => binary(mem, regs, instr, wide, |a, b| arith_f32(a, b, |x, y| x + y)),
+        M::Vsubps => binary(mem, regs, instr, wide, |a, b| arith_f32(a, b, |x, y| x - y)),
+        M::Vmulps => binary(mem, regs, instr, wide, |a, b| arith_f32(a, b, |x, y| x * y)),
+        M::Vdivps => binary(mem, regs, instr, wide, |a, b| arith_f32(a, b, |x, y| x / y)),
         M::Vminps => binary(mem, regs, instr, wide, |a, b| {
             map_f32(a, b, |x, y| if x < y { x } else { y })
         }),
         M::Vmaxps => binary(mem, regs, instr, wide, |a, b| {
             map_f32(a, b, |x, y| if x > y { x } else { y })
         }),
-        M::Vaddpd => binary(mem, regs, instr, wide, |a, b| map_f64(a, b, |x, y| x + y)),
-        M::Vsubpd => binary(mem, regs, instr, wide, |a, b| map_f64(a, b, |x, y| x - y)),
-        M::Vmulpd => binary(mem, regs, instr, wide, |a, b| map_f64(a, b, |x, y| x * y)),
-        M::Vdivpd => binary(mem, regs, instr, wide, |a, b| map_f64(a, b, |x, y| x / y)),
+        M::Vaddpd => binary(mem, regs, instr, wide, |a, b| arith_f64(a, b, |x, y| x + y)),
+        M::Vsubpd => binary(mem, regs, instr, wide, |a, b| arith_f64(a, b, |x, y| x - y)),
+        M::Vmulpd => binary(mem, regs, instr, wide, |a, b| arith_f64(a, b, |x, y| x * y)),
+        M::Vdivpd => binary(mem, regs, instr, wide, |a, b| arith_f64(a, b, |x, y| x / y)),
         M::Vminpd => binary(mem, regs, instr, wide, |a, b| {
             map_f64(a, b, |x, y| if x < y { x } else { y })
         }),
@@ -598,12 +632,8 @@ fn exec_vex(
         M::Vaddsd | M::Vsubsd | M::Vmulsd | M::Vdivsd | M::Vminsd | M::Vmaxsd => {
             exec_scalar_f64(mem, regs, instr)
         }
-        M::Vsqrtps => unary(mem, regs, instr, wide, |v| {
-            map_f32(v, 0, |x, _| x.sqrt())
-        }),
-        M::Vsqrtpd => unary(mem, regs, instr, wide, |v| {
-            map_f64(v, 0, |x, _| x.sqrt())
-        }),
+        M::Vsqrtps => unary(mem, regs, instr, wide, |v| arith_f32(v, 0, |x, _| x.sqrt())),
+        M::Vsqrtpd => unary(mem, regs, instr, wide, |v| arith_f64(v, 0, |x, _| x.sqrt())),
         M::Vrcpps => unary(mem, regs, instr, wide, |v| map_f32(v, 0, |x, _| 1.0 / x)),
         M::Vrsqrtps => unary(mem, regs, instr, wide, |v| {
             map_f32(v, 0, |x, _| 1.0 / x.sqrt())
@@ -615,7 +645,7 @@ fn exec_vex(
                 Err(e) => return Some(Err(e)),
             };
             let r = match m {
-                M::Vsqrtss => b.sqrt(),
+                M::Vsqrtss => x86_f32(b, 0.0, |x, _| x.sqrt()),
                 M::Vrcpss => 1.0 / b,
                 _ => 1.0 / b.sqrt(),
             };
@@ -639,7 +669,11 @@ fn exec_vex(
                 regs,
                 instr,
                 0,
-                ((a & !u128::from(u64::MAX)) | u128::from(b.sqrt().to_bits()), 0),
+                (
+                    (a & !u128::from(u64::MAX))
+                        | u128::from(x86_f64(b, 0.0, |x, _| x.sqrt()).to_bits()),
+                    0,
+                ),
                 false,
             )
         }
@@ -682,7 +716,14 @@ fn exec_vex(
             };
             let hit = cmp_f32_pred(f32::from_bits(a as u32), b, imm);
             let lane = if hit { 0xffff_ffff_u128 } else { 0 };
-            write_vec(mem, regs, instr, 0, ((a & !0xffff_ffff_u128) | lane, 0), false)
+            write_vec(
+                mem,
+                regs,
+                instr,
+                0,
+                ((a & !0xffff_ffff_u128) | lane, 0),
+                false,
+            )
         }
         M::Vcmpsd => {
             let imm = instr.immediate8();
@@ -921,7 +962,10 @@ fn exec_vex(
                     u128::from(lo) | (u128::from(hi) << 64)
                 }
             };
-            let out = (blend(a.0, b.0, c.0), if wide { blend(a.1, b.1, c.1) } else { 0 });
+            let out = (
+                blend(a.0, b.0, c.0),
+                if wide { blend(a.1, b.1, c.1) } else { 0 },
+            );
             write_vec(mem, regs, instr, 0, out, wide)
         }
 
@@ -1040,9 +1084,13 @@ fn exec_vex(
             map_u8(a, b, |x, y| if (x as i8) > (y as i8) { 0xff } else { 0 })
         }),
         M::Vpcmpgtw => binary(mem, regs, instr, wide, |a, b| {
-            map_u16(a, b, |x, y| {
-                if (x as i16) > (y as i16) { 0xffff } else { 0 }
-            })
+            map_u16(
+                a,
+                b,
+                |x, y| {
+                    if (x as i16) > (y as i16) { 0xffff } else { 0 }
+                },
+            )
         }),
         M::Vpcmpgtd => binary(mem, regs, instr, wide, |a, b| {
             map_u32(a, b, |x, y| {
@@ -1054,9 +1102,13 @@ fn exec_vex(
             })
         }),
         M::Vpcmpgtq => binary(mem, regs, instr, wide, |a, b| {
-            map_u64(a, b, |x, y| {
-                if (x as i64) > (y as i64) { u64::MAX } else { 0 }
-            })
+            map_u64(
+                a,
+                b,
+                |x, y| {
+                    if (x as i64) > (y as i64) { u64::MAX } else { 0 }
+                },
+            )
         }),
         M::Vpminub => binary(mem, regs, instr, wide, |a, b| map_u8(a, b, u8::min)),
         M::Vpmaxub => binary(mem, regs, instr, wide, |a, b| map_u8(a, b, u8::max)),
@@ -1127,6 +1179,51 @@ fn exec_vex(
             }
             u128::from_le_bytes(out)
         }),
+        M::Vpcmpestri | M::Vpcmpestrm | M::Vpcmpistri | M::Vpcmpistrm => {
+            super::sse_ext::exec_pcmpstr(mem, regs, instr)
+        }
+        M::Vpavgb => binary(mem, regs, instr, wide, |a, b| {
+            map_u8(a, b, |x, y| (u16::from(x) + u16::from(y)).div_ceil(2) as u8)
+        }),
+        M::Vpavgw => binary(mem, regs, instr, wide, |a, b| {
+            map_u16(a, b, |x, y| {
+                (u32::from(x) + u32::from(y)).div_ceil(2) as u16
+            })
+        }),
+        M::Vpmaddwd => binary(mem, regs, instr, wide, |a, b| {
+            map_u32_from(|i| {
+                let mul = |lane: usize| {
+                    i32::from((a >> (lane * 16)) as u16 as i16)
+                        * i32::from((b >> (lane * 16)) as u16 as i16)
+                };
+                mul(2 * i).wrapping_add(mul(2 * i + 1)) as u32
+            })
+        }),
+        M::Vpsadbw => binary(mem, regs, instr, wide, |a, b| {
+            let (a, b) = (a.to_le_bytes(), b.to_le_bytes());
+            let half = |from: usize| -> u128 {
+                (from..from + 8)
+                    .map(|i| u128::from(a[i].abs_diff(b[i])))
+                    .sum()
+            };
+            half(0) | (half(8) << 64)
+        }),
+        M::Vpshuflw | M::Vpshufhw => {
+            let imm = instr.immediate8();
+            let base = if m == M::Vpshuflw { 0 } else { 4 };
+            unary(mem, regs, instr, wide, move |v| {
+                let mut out = v;
+                for i in 0..4 {
+                    let from = base + usize::from((imm >> (i * 2)) & 3);
+                    let at = (base + i) * 16;
+                    out &= !(0xffff_u128 << at);
+                    out |= u128::from((v >> (from * 16)) as u16) << at;
+                }
+                out
+            })
+        }
+        M::Vpinsrb | M::Vpinsrw | M::Vpinsrd | M::Vpinsrq => exec_vpinsr(mem, regs, instr),
+        M::Vpextrb | M::Vpextrw | M::Vpextrd | M::Vpextrq => exec_vpextr(mem, regs, instr),
         M::Vpshufd => {
             let imm = instr.immediate8();
             unary(mem, regs, instr, wide, |v| {
@@ -1192,7 +1289,13 @@ fn exec_vex(
                 out
             })
         }
-        M::Vpsllw | M::Vpsrlw | M::Vpsraw | M::Vpslld | M::Vpsrld | M::Vpsrad | M::Vpsllq
+        M::Vpsllw
+        | M::Vpsrlw
+        | M::Vpsraw
+        | M::Vpslld
+        | M::Vpsrld
+        | M::Vpsrad
+        | M::Vpsllq
         | M::Vpsrlq => exec_vex_shift(mem, regs, instr, wide),
         M::Vpslldq | M::Vpsrldq => {
             let imm = usize::from(instr.immediate8()).min(16);
@@ -1209,7 +1312,14 @@ fn exec_vex(
                     v >> (imm * 8)
                 }
             };
-            write_vec(mem, regs, instr, 0, (sh(src.0), if wide { sh(src.1) } else { 0 }), wide)
+            write_vec(
+                mem,
+                regs,
+                instr,
+                0,
+                (sh(src.0), if wide { sh(src.1) } else { 0 }),
+                wide,
+            )
         }
         M::Vpsllvd | M::Vpsrlvd | M::Vpsravd => binary(mem, regs, instr, wide, |a, b| {
             map_u32(a, b, |x, s| {
@@ -1328,12 +1438,24 @@ fn exec_vex(
             }
             out
         }),
-        M::Vpmovsxbw | M::Vpmovzxbw => exec_vpmov_ext(mem, regs, instr, 8, 16, m == M::Vpmovsxbw, wide),
-        M::Vpmovsxbd | M::Vpmovzxbd => exec_vpmov_ext(mem, regs, instr, 8, 32, m == M::Vpmovsxbd, wide),
-        M::Vpmovsxbq | M::Vpmovzxbq => exec_vpmov_ext(mem, regs, instr, 8, 64, m == M::Vpmovsxbq, wide),
-        M::Vpmovsxwd | M::Vpmovzxwd => exec_vpmov_ext(mem, regs, instr, 16, 32, m == M::Vpmovsxwd, wide),
-        M::Vpmovsxwq | M::Vpmovzxwq => exec_vpmov_ext(mem, regs, instr, 16, 64, m == M::Vpmovsxwq, wide),
-        M::Vpmovsxdq | M::Vpmovzxdq => exec_vpmov_ext(mem, regs, instr, 32, 64, m == M::Vpmovsxdq, wide),
+        M::Vpmovsxbw | M::Vpmovzxbw => {
+            exec_vpmov_ext(mem, regs, instr, 8, 16, m == M::Vpmovsxbw, wide)
+        }
+        M::Vpmovsxbd | M::Vpmovzxbd => {
+            exec_vpmov_ext(mem, regs, instr, 8, 32, m == M::Vpmovsxbd, wide)
+        }
+        M::Vpmovsxbq | M::Vpmovzxbq => {
+            exec_vpmov_ext(mem, regs, instr, 8, 64, m == M::Vpmovsxbq, wide)
+        }
+        M::Vpmovsxwd | M::Vpmovzxwd => {
+            exec_vpmov_ext(mem, regs, instr, 16, 32, m == M::Vpmovsxwd, wide)
+        }
+        M::Vpmovsxwq | M::Vpmovzxwq => {
+            exec_vpmov_ext(mem, regs, instr, 16, 64, m == M::Vpmovsxwq, wide)
+        }
+        M::Vpmovsxdq | M::Vpmovzxdq => {
+            exec_vpmov_ext(mem, regs, instr, 32, 64, m == M::Vpmovsxdq, wide)
+        }
         M::Vcvtdq2ps => unary(mem, regs, instr, wide, |v| {
             from_f32x4([
                 ((v as u32) as i32) as f32,
@@ -1349,7 +1471,11 @@ fn exec_vex(
                 let s = as_f32x4(v);
                 let mut out = 0_u128;
                 for (i, &x) in s.iter().enumerate() {
-                    let r = if trunc { x.trunc() } else { round_f32(x, 4, mxcsr) };
+                    let r = if trunc {
+                        x.trunc()
+                    } else {
+                        round_f32(x, 4, mxcsr)
+                    };
                     let iv: i32 = if r.is_nan() || r < -2147483648.0 || r >= 2147483648.0 {
                         i32::MIN
                     } else {
@@ -1393,6 +1519,61 @@ fn exec_vex(
             } else {
                 from_f32x4([d0[0] as f32, d0[1] as f32, 0.0, 0.0])
             };
+            write_vec(mem, regs, instr, 0, (lo, 0), false)
+        }
+        // Widening int32 -> f64: same operand shape as VCVTPS2PD (the source is
+        // half the destination width, so a memory source reads 8 or 16 bytes).
+        M::Vcvtdq2pd => {
+            let src = if instr.op1_kind() == OpKind::Memory {
+                let addr = match effective_address(regs, instr) {
+                    Ok(a) => a,
+                    Err(e) => return Some(Err(e)),
+                };
+                match read_mem_u128(mem, addr, if wide { 16 } else { 8 }) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                regs.xmm_at(instr.op1_register().number())
+            };
+            // Every i32 is exactly representable as f64, so no rounding mode applies.
+            let lane = |i: u32| f64::from((src >> (i * 32)) as u32 as i32);
+            let lo = from_f64x2([lane(0), lane(1)]);
+            let hi = if wide {
+                from_f64x2([lane(2), lane(3)])
+            } else {
+                0
+            };
+            write_vec(mem, regs, instr, 0, (lo, hi), wide)
+        }
+        // Narrowing f64 -> int32: same operand shape as VCVTPD2PS; the result
+        // always lands in an xmm with the upper bits zeroed.
+        M::Vcvtpd2dq | M::Vcvttpd2dq => {
+            let trunc = m == M::Vcvttpd2dq;
+            let mxcsr = regs.mxcsr();
+            let src = match read_vec(mem, regs, instr, 1, wide) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let cvt = |x: f64| -> u32 {
+                let r = if trunc {
+                    x.trunc()
+                } else {
+                    round_f64(x, 4, mxcsr)
+                };
+                // Out-of-range and NaN produce the "integer indefinite" value.
+                let iv = if r.is_nan() || r < -2147483648.0 || r >= 2147483648.0 {
+                    i32::MIN
+                } else {
+                    r as i32
+                };
+                iv as u32
+            };
+            let (d0, d1) = (as_f64x2(src.0), as_f64x2(src.1));
+            let mut lo = u128::from(cvt(d0[0])) | (u128::from(cvt(d0[1])) << 32);
+            if wide {
+                lo |= (u128::from(cvt(d1[0])) << 64) | (u128::from(cvt(d1[1])) << 96);
+            }
             write_vec(mem, regs, instr, 0, (lo, 0), false)
         }
         M::Vcvtss2sd => {
@@ -1450,12 +1631,22 @@ fn exec_vex(
             let mxcsr = regs.mxcsr();
             let val: f64 = if matches!(m, M::Vcvtss2si | M::Vcvttss2si) {
                 match read_scalar_f32(mem, regs, instr, 1) {
-                    Ok(v) => f64::from(if trunc { v.trunc() } else { round_f32(v, 4, mxcsr) }),
+                    Ok(v) => f64::from(if trunc {
+                        v.trunc()
+                    } else {
+                        round_f32(v, 4, mxcsr)
+                    }),
                     Err(e) => return Some(Err(e)),
                 }
             } else {
                 match read_scalar_f64(mem, regs, instr, 1) {
-                    Ok(v) => if trunc { v.trunc() } else { round_f64(v, 4, mxcsr) },
+                    Ok(v) => {
+                        if trunc {
+                            v.trunc()
+                        } else {
+                            round_f64(v, 4, mxcsr)
+                        }
+                    }
                     Err(e) => return Some(Err(e)),
                 }
             };
@@ -1475,6 +1666,59 @@ fn exec_vex(
         }
         _ => return None,
     })
+}
+
+/// Four 32-bit lanes, each from `lane(index)`.
+fn map_u32_from(lane: impl Fn(usize) -> u32) -> u128 {
+    (0..4).fold(0, |out, i| out | (u128::from(lane(i)) << (i * 32)))
+}
+
+/// Element width of a `vpinsr*`/`vpextr*`.
+fn element_bytes(mnemonic: Mnemonic) -> u32 {
+    match mnemonic {
+        Mnemonic::Vpinsrb | Mnemonic::Vpextrb => 1,
+        Mnemonic::Vpinsrw | Mnemonic::Vpextrw => 2,
+        Mnemonic::Vpinsrd | Mnemonic::Vpextrd => 4,
+        _ => 8,
+    }
+}
+
+/// `vpinsrw`/`vpinsrd xmm1, xmm2, r/m, imm8`.
+fn exec_vpinsr(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let bytes = element_bytes(instr.mnemonic());
+    let value = if instr.op_kind(2) == OpKind::Memory {
+        read_mem_value(mem, effective_address(regs, instr)?, bytes as usize)?
+    } else {
+        read_op(mem, regs, instr, 2)?
+    };
+    let lanes = 16 / bytes;
+    let at = (u32::from(instr.immediate8()) % lanes) * bytes * 8;
+    let mask = u128::MAX >> (128 - bytes * 8);
+    let src = regs.xmm_at(instr.op1_register().number());
+    let out = (src & !(mask << at)) | ((u128::from(value) & mask) << at);
+    write_vec(mem, regs, instr, 0, (out, 0), false)
+}
+
+/// `vpextrw`/`vpextrd r/m, xmm, imm8`; a register destination is zero-extended.
+fn exec_vpextr(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let bytes = element_bytes(instr.mnemonic());
+    let lanes = 16 / bytes;
+    let at = (u32::from(instr.immediate8()) % lanes) * bytes * 8;
+    let value =
+        (regs.xmm_at(instr.op1_register().number()) >> at) as u64 & (u64::MAX >> (64 - bytes * 8));
+    if instr.op0_kind() == OpKind::Memory {
+        write_mem_value(mem, effective_address(regs, instr)?, value, bytes as usize)
+    } else {
+        write_op(mem, regs, instr, 0, value)
+    }
 }
 
 fn unary(
@@ -1507,7 +1751,11 @@ fn exec_vmovd_q(
     instr: &Instruction,
     bytes: usize,
 ) -> Result<(), StepExecError> {
-    let mask = if bytes == 4 { 0xffff_ffff_u64 } else { u64::MAX };
+    let mask = if bytes == 4 {
+        0xffff_ffff_u64
+    } else {
+        u64::MAX
+    };
     if instr.op0_kind() == OpKind::Register && instr.op0_register().is_xmm() {
         let v = if instr.op1_kind() == OpKind::Memory {
             let a = effective_address(regs, instr)?;
@@ -1588,7 +1836,14 @@ fn exec_broadcast(
         }
         _ => u128::from(raw) | (u128::from(raw) << 64),
     };
-    write_vec(mem, regs, instr, 0, (lane, if wide { lane } else { 0 }), wide)
+    write_vec(
+        mem,
+        regs,
+        instr,
+        0,
+        (lane, if wide { lane } else { 0 }),
+        wide,
+    )
 }
 
 fn read_scalar_f32(
@@ -1601,7 +1856,9 @@ fn read_scalar_f32(
         let a = effective_address(regs, instr)?;
         Ok(f32::from_bits(read_mem_value(mem, a, 4)? as u32))
     } else {
-        Ok(f32::from_bits(regs.xmm_at(instr.op_register(op).number()) as u32))
+        Ok(f32::from_bits(
+            regs.xmm_at(instr.op_register(op).number()) as u32
+        ))
     }
 }
 
@@ -1615,7 +1872,9 @@ fn read_scalar_f64(
         let a = effective_address(regs, instr)?;
         Ok(f64::from_bits(read_mem_value(mem, a, 8)?))
     } else {
-        Ok(f64::from_bits(regs.xmm_at(instr.op_register(op).number()) as u64))
+        Ok(f64::from_bits(
+            regs.xmm_at(instr.op_register(op).number()) as u64
+        ))
     }
 }
 
@@ -1629,12 +1888,24 @@ fn exec_scalar_f32(
     let a = f32::from_bits(a_full as u32);
     let b = read_scalar_f32(mem, regs, instr, 2)?;
     let r = match instr.mnemonic() {
-        M::Vaddss => a + b,
-        M::Vsubss => a - b,
-        M::Vmulss => a * b,
-        M::Vdivss => a / b,
-        M::Vminss => if a < b { a } else { b },
-        _ => if a > b { a } else { b },
+        M::Vaddss => x86_f32(a, b, |x, y| x + y),
+        M::Vsubss => x86_f32(a, b, |x, y| x - y),
+        M::Vmulss => x86_f32(a, b, |x, y| x * y),
+        M::Vdivss => x86_f32(a, b, |x, y| x / y),
+        M::Vminss => {
+            if a < b {
+                a
+            } else {
+                b
+            }
+        }
+        _ => {
+            if a > b {
+                a
+            } else {
+                b
+            }
+        }
     };
     write_vec(
         mem,
@@ -1656,19 +1927,34 @@ fn exec_scalar_f64(
     let a = f64::from_bits(a_full as u64);
     let b = read_scalar_f64(mem, regs, instr, 2)?;
     let r = match instr.mnemonic() {
-        M::Vaddsd => a + b,
-        M::Vsubsd => a - b,
-        M::Vmulsd => a * b,
-        M::Vdivsd => a / b,
-        M::Vminsd => if a < b { a } else { b },
-        _ => if a > b { a } else { b },
+        M::Vaddsd => x86_f64(a, b, |x, y| x + y),
+        M::Vsubsd => x86_f64(a, b, |x, y| x - y),
+        M::Vmulsd => x86_f64(a, b, |x, y| x * y),
+        M::Vdivsd => x86_f64(a, b, |x, y| x / y),
+        M::Vminsd => {
+            if a < b {
+                a
+            } else {
+                b
+            }
+        }
+        _ => {
+            if a > b {
+                a
+            } else {
+                b
+            }
+        }
     };
     write_vec(
         mem,
         regs,
         instr,
         0,
-        ((a_full & !u128::from(u64::MAX)) | u128::from(r.to_bits()), 0),
+        (
+            (a_full & !u128::from(u64::MAX)) | u128::from(r.to_bits()),
+            0,
+        ),
         false,
     )
 }
@@ -1866,15 +2152,24 @@ fn exec_fma3(
         _ => (op2, op3, op1),
     };
 
+    // x86 picks the first NaN in formula order (multiplicand, multiplier,
+    // addend) and never negates it; one made from ordinary inputs is the
+    // default NaN. See `x86_f32`.
     let fma32 = |x: f32, y: f32, z: f32| -> f32 {
+        if let Some(nan) = [x, y, z].into_iter().find(|v| v.is_nan()) {
+            return f32::from_bits(nan.to_bits() | 0x0040_0000);
+        }
         let x = if neg_prod { -x } else { x };
         let z = if sub_c { -z } else { z };
-        x.mul_add(y, z)
+        x86_nan32(x.mul_add(y, z), false)
     };
     let fma64 = |x: f64, y: f64, z: f64| -> f64 {
+        if let Some(nan) = [x, y, z].into_iter().find(|v| v.is_nan()) {
+            return f64::from_bits(nan.to_bits() | 0x0008_0000_0000_0000);
+        }
         let x = if neg_prod { -x } else { x };
         let z = if sub_c { -z } else { z };
-        x.mul_add(y, z)
+        x86_nan64(x.mul_add(y, z), false)
     };
 
     if is_scalar {

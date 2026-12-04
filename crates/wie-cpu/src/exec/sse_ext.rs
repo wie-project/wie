@@ -92,15 +92,11 @@ pub(super) fn try_exec(
     use Mnemonic as M;
     let m = instr.mnemonic();
     // Skip MMX forms for shared mnemonics; MMX is handled separately.
-    if instr.op_count() > 0
-        && instr.op0_kind() == OpKind::Register
-        && instr.op0_register().is_mm()
+    if instr.op_count() > 0 && instr.op0_kind() == OpKind::Register && instr.op0_register().is_mm()
     {
         return None;
     }
-    if instr.op_count() > 1
-        && instr.op1_kind() == OpKind::Register
-        && instr.op1_register().is_mm()
+    if instr.op_count() > 1 && instr.op1_kind() == OpKind::Register && instr.op1_register().is_mm()
     {
         return None;
     }
@@ -637,9 +633,7 @@ pub(super) fn try_exec(
             let out = u64::from(crc32c_step(dst, src, src_size));
             write_op(mem, regs, instr, 0, out)
         }
-        M::Pcmpestri | M::Pcmpestrm | M::Pcmpistri | M::Pcmpistrm => {
-            exec_pcmpstr(mem, regs, instr)
-        }
+        M::Pcmpestri | M::Pcmpestrm | M::Pcmpistri | M::Pcmpistrm => exec_pcmpstr(mem, regs, instr),
         _ => return None,
     })
 }
@@ -758,7 +752,7 @@ fn exec_pinsr(
 }
 
 /// SSE4.2 packed string compare (`pcmpestri`/`pcmpestrm`/`pcmpistri`/`pcmpistrm`).
-fn exec_pcmpstr(
+pub(super) fn exec_pcmpstr(
     mem: &GuestMemory,
     regs: &mut RegFile,
     instr: &Instruction,
@@ -791,7 +785,10 @@ fn exec_pcmpstr(
         }
     };
 
-    let explicit = matches!(instr.mnemonic(), Mnemonic::Pcmpestri | Mnemonic::Pcmpestrm);
+    let explicit = matches!(
+        instr.mnemonic(),
+        Mnemonic::Pcmpestri | Mnemonic::Pcmpestrm | Mnemonic::Vpcmpestri | Mnemonic::Vpcmpestrm
+    );
     let (len_a, len_b): (usize, usize) = if explicit {
         // Explicit lengths in EAX / EDX (or RAX / RDX with REX.W), absolute value clamped to `lanes`.
         let la = (regs.rax() as i32).unsigned_abs() as usize;
@@ -888,7 +885,10 @@ fn exec_pcmpstr(
         _ => (res1 ^ valid_b_mask) & all_mask,
     };
 
-    let returns_index = matches!(instr.mnemonic(), Mnemonic::Pcmpestri | Mnemonic::Pcmpistri);
+    let returns_index = matches!(
+        instr.mnemonic(),
+        Mnemonic::Pcmpestri | Mnemonic::Pcmpistri | Mnemonic::Vpcmpestri | Mnemonic::Vpcmpistri
+    );
     if returns_index {
         let idx = if res2 == 0 {
             lanes as u64
@@ -919,5 +919,12 @@ fn exec_pcmpstr(
     regs.set_flag(Rflags::OF, res2 & 1 != 0);
     regs.set_flag(Rflags::AF, false);
     regs.set_flag(Rflags::PF, false);
+    // A VEX write to `xmm0` clears the upper half of `ymm0`.
+    if matches!(
+        instr.mnemonic(),
+        Mnemonic::Vpcmpestrm | Mnemonic::Vpcmpistrm
+    ) {
+        regs.set_ymm_hi_at(0, 0);
+    }
     Ok(())
 }
