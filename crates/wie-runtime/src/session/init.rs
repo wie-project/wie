@@ -1,7 +1,6 @@
 //! PE load and region-layout setup for a `RuntimeSession`.
 
 use super::SessionOptions;
-use super::materialize_crt_argv;
 use super::types::{GuestStackPtr, GuestTid, GuestVa};
 use crate::hooks::{
     RuntimeFakeApiEntry, SoftApiTable, collect_stub_entries, resolve_import_fake_va,
@@ -598,20 +597,6 @@ impl super::RuntimeSession {
                         deferred_last_slot =
                             Some(deferred_last_slot.map_or(slot_end, |last| last.max(slot_end)));
                     }
-                    // Legacy msvcrt data imports: IAT must hold the variable address,
-                    // not a callable fake VA (guest loads through the slot).
-                    if wie_winapi::port::is_ucrt_library(&import.library)
-                        && let Some(data_va) = wie_winapi::port::crt_data_import_va(&name)
-                    {
-                        let entry = crate::hooks::make_entry(
-                            data_va,
-                            import.library.clone(),
-                            name,
-                            import.iat_slot_va,
-                        );
-                        iat_entries.push(entry);
-                        return Ok(data_va);
-                    }
                     let (va, entry) = resolve_import_fake_va(
                         &import.library,
                         &name,
@@ -974,20 +959,6 @@ impl super::RuntimeSession {
             )
             .context("failed to map entry environment data memory")?;
 
-        // Guest page for UCRT FILE* cookies / CRT pointer slots (ucrt module).
-        engine
-            .mem_map(super::CRT_GUEST_BASE, 0x1000, wie_cpu::RwxPerms::READ_WRITE)
-            .context("failed to map guest UCRT data page")?;
-        // Pre-init CRT pointer slots (filled fully after process identity is known).
-        {
-            engine.mem_write(super::CRT_ENVIRON_PTR_SLOT, &0_u64.to_le_bytes())?; // environ ptr
-            engine.mem_write(super::CRT_ARGV_PTR_SLOT, &0_u64.to_le_bytes())?; // argv ptr (set below)
-            engine.mem_write(super::CRT_ARGC_SLOT, &1_u32.to_le_bytes())?; // argc (set below)
-            engine.mem_write(super::CRT_COMMODE_SLOT, &0_u32.to_le_bytes())?; // commode
-            engine.mem_write(super::CRT_FMODE_SLOT, &0_u32.to_le_bytes())?; // fmode
-            engine.mem_write(super::CRT_ACMDLN_PTR_SLOT, &0_u64.to_le_bytes())?; // acmdln (set below)
-        }
-
         let command_line_a_ptr = layout
             .env_data
             .base
@@ -1017,7 +988,7 @@ impl super::RuntimeSession {
             .base
             .checked_add(0x800)
             .context("entry module file name W pointer overflow")?;
-        t_phase = phase("teb+crt+env-addrs", t_phase);
+        t_phase = phase("teb+env-addrs", t_phase);
 
         // Effective volume roots: explicit session options win, else `WIE_ROOT`
         // / `WIE_DRIVE_D`, else the global app-data bottle. The identity is
@@ -1075,14 +1046,7 @@ impl super::RuntimeSession {
             &process.current_directory,
         )?;
 
-        // UCRT argc/argv/acmdln for CRT-linked and __p__* guest stubs.
-        materialize_crt_argv(
-            engine.as_mut(),
-            &process.module_file_name,
-            &options.guest_args,
-            command_line_a_ptr,
-        )?;
-        t_phase = phase("identity-strings+crt-argv", t_phase);
+        t_phase = phase("identity-strings", t_phase);
 
         let environment_strings_w = build_default_environment_strings_w()?;
 

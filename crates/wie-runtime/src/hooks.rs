@@ -143,13 +143,8 @@ pub(crate) fn make_entry(
 ) -> RuntimeFakeApiEntry {
     let winapi_id = resolve_winapi_id(&library, &name);
     let mut traits = winapi_id.map(WinApiId::traits).unwrap_or_default();
-    // ExitProcess / CRT exit: handled specially in the session loop.
-    if (library.eq_ignore_ascii_case("KERNEL32.dll") && name.eq_ignore_ascii_case("ExitProcess"))
-        || (wie_winapi::port::is_ucrt_library(&library)
-            && (name.eq_ignore_ascii_case("exit")
-                || name.eq_ignore_ascii_case("_exit")
-                || name.eq_ignore_ascii_case("abort")))
-    {
+    // ExitProcess: handled specially in the session loop.
+    if library.eq_ignore_ascii_case("KERNEL32.dll") && name.eq_ignore_ascii_case("ExitProcess") {
         traits = WinApiTraits::EMPTY.with_exit_process();
     }
     // Align traits with planted guest stubs even if WinApiId map is incomplete.

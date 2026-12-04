@@ -56,81 +56,9 @@ pub struct SessionOptions {
     pub display_metrics: Option<wie_winapi::port::DisplayMetrics>,
 }
 
-/// Guest CRT page layout constants (must match `wie_winapi::ucrt` and guest
-/// stubs). Re-exported from the shared `wie_cpu::guest_layout` home so the
-/// session init and the stub builders cannot drift apart.
-pub(crate) use wie_cpu::guest_layout::CRT_GUEST_BASE;
-use wie_cpu::guest_layout::{
-    CRT_ACMDLN_PTR_SLOT, CRT_ARGC_SLOT, CRT_ARGV_PTR_SLOT, CRT_ARGV_STRINGS, CRT_ARGV_TABLE,
-    CRT_COMMODE_SLOT, CRT_ENVIRON_PTR_SLOT, CRT_FMODE_SLOT, CRT_PAGE_END,
-};
-
 /// Default per-quantum API-stop budget for [`RuntimeSession::run_until_stop`]
 /// callers that do not need a custom cap (the GUI loop uses this).
 pub(crate) const MAX_API_QUANTUM: usize = 1_000_000;
-
-/// Materialize UCRT `__p___argc` / `__p___argv` / `__p__acmdln` guest slots.
-fn materialize_crt_argv(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    argv0: &str,
-    extra_args: &[String],
-    command_line_a_ptr: u64,
-) -> Result<()> {
-    let mut argv: Vec<String> = Vec::with_capacity(1 + extra_args.len());
-    argv.push(argv0.to_owned());
-    argv.extend(extra_args.iter().cloned());
-
-    let argc = u32::try_from(argv.len()).context("argc does not fit u32")?;
-    engine
-        .mem_write(CRT_ARGC_SLOT, &argc.to_le_bytes())
-        .context("failed to write CRT argc")?;
-
-    // acmdln → GetCommandLineA buffer (char*).
-    engine
-        .mem_write(CRT_ACMDLN_PTR_SLOT, &command_line_a_ptr.to_le_bytes())
-        .context("failed to write CRT acmdln")?;
-
-    // argv pointer table at CRT_ARGV_TABLE; strings packed from CRT_ARGV_STRINGS.
-    let mut string_cursor = CRT_ARGV_STRINGS;
-    for (i, arg) in argv.iter().enumerate() {
-        let slot = CRT_ARGV_TABLE
-            .checked_add(u64::try_from(i).context("argv index")? * 8)
-            .context("argv slot overflow")?;
-        if slot.saturating_add(8) > CRT_ARGV_STRINGS {
-            anyhow::bail!("too many argv entries for CRT page");
-        }
-        let mut bytes = arg.as_bytes().to_vec();
-        bytes.push(0);
-        let end = string_cursor
-            .checked_add(u64::try_from(bytes.len()).context("arg len")?)
-            .context("argv string end overflow")?;
-        if end > CRT_PAGE_END {
-            anyhow::bail!("argv strings exceed CRT guest page");
-        }
-        engine
-            .mem_write(string_cursor, &bytes)
-            .context("failed to write argv string")?;
-        engine
-            .mem_write(slot, &string_cursor.to_le_bytes())
-            .context("failed to write argv pointer")?;
-        string_cursor = end;
-    }
-
-    // Trailing NULL pointer (char** is null-terminated).
-    let null_slot = CRT_ARGV_TABLE
-        .checked_add(u64::from(argc) * 8)
-        .context("argv null slot overflow")?;
-    engine
-        .mem_write(null_slot, &0_u64.to_le_bytes())
-        .context("failed to write argv NULL terminator")?;
-
-    // ARGV_PTR_SLOT holds char** (address of the pointer table).
-    engine
-        .mem_write(CRT_ARGV_PTR_SLOT, &CRT_ARGV_TABLE.to_le_bytes())
-        .context("failed to write CRT argv ptr slot")?;
-
-    Ok(())
-}
 
 /// Long-lived executable runtime session.
 ///
