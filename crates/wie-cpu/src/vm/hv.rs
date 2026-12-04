@@ -77,7 +77,13 @@ const SHADOW_BASE: u64 = TABLE_BASE + SLOTS as u64 * TABLE_STRIDE;
 /// sentinel walks *up*, and without it that walk reads instruction words as
 /// saved pairs (`recursion past the shadow stack` caught it).
 const CODE_BASE: u64 = SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE + 0x1000;
-const _: () = assert!(VECTOR_BASE + SLOTS as u64 * 0x1000 <= TABLE_BASE);
+/// One page per slot holding the upper 128 bits of `ymm0`..`ymm15` (16 bytes
+/// each, in register order). Unlike the vector area it is mapped EL0 read-write:
+/// translated code loads and stores it directly, because NEON registers are 128
+/// bits wide and `v16`..`v31` are all taken (`a64` register map).
+const YMM_BASE: u64 = VECTOR_BASE + SLOTS as u64 * 0x1000;
+const YMM_STRIDE: u64 = 0x1000;
+const _: () = assert!(YMM_BASE + SLOTS as u64 * YMM_STRIDE <= TABLE_BASE);
 const _: () = assert!(CODE_BASE + SLOTS as u64 * CODE_STRIDE <= UPPER_SIZE);
 const _: () = assert!(MEM_SIZE + PHYSICAL_SIZE <= IMAGE_IPA);
 
@@ -141,7 +147,7 @@ const FAULT_HVC: u64 = 0xfe;
 /// lookup table or the shadow stack, for every access size and for SIMD as well,
 /// at no cost in the translation. The three things translated code must still
 /// reach are mapped EL0 too — the table read-only, the cache read-only and
-/// executable, the shadow stack read-write — so what this takes away from a guest
+/// executable, the shadow stack and the `ymm` upper-half page read-write — so what this takes away from a guest
 /// is exactly the addresses it has no business naming: the vectors and the
 /// per-vCPU vector area stay EL1.
 #[must_use]
@@ -671,6 +677,31 @@ impl Vm {
         UPPER + Self::slot_base(TABLE_BASE, TABLE_STRIDE, self.slot)
     }
 
+    /// Guest-side address of this vCPU's `ymm` upper-half page.
+    pub fn ymm_hi_address(&self) -> u64 {
+        UPPER + Self::slot_base(YMM_BASE, YMM_STRIDE, self.slot)
+    }
+
+    /// The upper 128 bits of `ymm0`..`ymm15`.
+    pub fn ymm_hi(&mut self) -> [u128; 16] {
+        let at = Self::slot_base(YMM_BASE, YMM_STRIDE, self.slot);
+        let bytes = self.upper_bytes(at, 256);
+        let mut out = [0_u128; 16];
+        for (value, chunk) in out.iter_mut().zip(bytes.as_chunks::<16>().0) {
+            *value = u128::from_le_bytes(*chunk);
+        }
+        out
+    }
+
+    /// Replace the upper 128 bits of `ymm0`..`ymm15`. The guest is stopped.
+    pub fn set_ymm_hi(&mut self, value: &[u128; 16]) {
+        let at = Self::slot_base(YMM_BASE, YMM_STRIDE, self.slot);
+        let bytes = self.upper_bytes(at, 256);
+        for (chunk, v) in bytes.as_chunks_mut::<16>().0.iter_mut().zip(value) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
     fn vector_area(&self) -> u64 {
         Self::slot_base(VECTOR_BASE, 0x1000, self.slot)
     }
@@ -950,6 +981,15 @@ impl Vm {
                     read_only: false,
                     exec: false,
                     el0: false,
+                },
+            ),
+            (
+                Self::slot_base(YMM_BASE, YMM_STRIDE, slot),
+                YMM_STRIDE,
+                PagePerm {
+                    read_only: false,
+                    exec: false,
+                    el0: el0(),
                 },
             ),
             (

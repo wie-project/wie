@@ -55,7 +55,7 @@ impl Engine {
             None => {
                 let (base, len) = self.code;
                 let table = self.vm.table();
-                let shadow_top = self.vm.shadow_stack_range().1;
+                let ymm_hi = self.vm.ymm_hi_address();
                 let translated = &self.translated;
                 let unit = translate(
                     self.vm.bytes(base, len),
@@ -63,7 +63,7 @@ impl Engine {
                     guest,
                     self.words,
                     table,
-                    shadow_top,
+                    ymm_hi,
                     &|ip| translated.get(&ip).copied(),
                 )
                 .map_err(|e| e.to_string())?;

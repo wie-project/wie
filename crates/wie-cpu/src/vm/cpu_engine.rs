@@ -144,8 +144,6 @@ pub struct VmCpu {
     /// API stop, fault, or context restore) and needs a reset before the next
     /// non-resumed leg.
     shadow_dirty: bool,
-    /// Upper 128 bits of YMM0..YMM15 (AVX/AVX2), synced across `iced_step` and thread switches.
-    ymm_hi: [u128; 16],
     /// Slice deadlines that ran out mid-run, for `WIE_VM_STATS`.
     pub(crate) slices: u64,
     /// Why each guest run ended, for `WIE_VM_STATS`: translated code or the
@@ -369,7 +367,6 @@ impl VmCpu {
             slice: None,
             slice_live: false,
             shadow_dirty: false,
-            ymm_hi: [0; 16],
             slices: 0,
             legs: crate::vm::Legs::new(),
             hot_stops: stats().then(|| crate::vm::HotUnits::new("stops")),
@@ -548,9 +545,9 @@ impl VmCpu {
             guest,
             self.words,
             self.vm.table(),
-            // Units never migrate slots, so the per-slot stack top is safe to
-            // bake into the `ret` sentinel test.
-            self.vm.shadow_stack_range().1,
+            // Units never migrate slots, so the per-slot address is safe to
+            // bake in.
+            self.vm.ymm_hi_address(),
             &|ip| known.get(&ip).map(|&(word, _)| word),
         )
         .map_err(|e| CpuError::Message(format!("vm: translate: {e}")))
@@ -940,12 +937,33 @@ impl VmCpu {
             .or_insert(0) += 1;
     }
 
+    /// One console line for every instruction the interpreter has to run: each
+    /// one costs a VM exit, so any line here is a translator gap to close.
+    fn report_fallback(&mut self, guest: u64) {
+        let mut bytes = [0_u8; 15];
+        let got = lock_rd(&self.mem)
+            .fetch_into(guest, &mut bytes)
+            .unwrap_or(0);
+        let instr = Decoder::with_ip(64, &bytes, guest, DecoderOptions::NONE).decode();
+        let encoding: Vec<String> = bytes
+            .iter()
+            .take(instr.len().min(got))
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        eprintln!(
+            "[vm] interpreter fallback at {guest:#x}: {:?} [{}]",
+            instr.code(),
+            encoding.join(" ")
+        );
+    }
+
     /// Run exactly the one instruction at `guest` in the interpreter, with the
     /// VM's registers, and leave the result in the VM.
     fn iced_step(&mut self, guest: u64) -> Result<Option<RunUntilHook>, CpuError> {
         if trace() {
             eprintln!("[vm] iced step {guest:#x}");
         }
+        self.report_fallback(guest);
         if stats() {
             self.note_unsupported(guest);
         }
@@ -1787,7 +1805,7 @@ impl CpuEngine for VmCpu {
         if let Ok(regs) = self.vm.registers() {
             ctx.gpr = regs.gpr;
             ctx.xmm = regs.xmm;
-            ctx.ymm_hi = self.ymm_hi;
+            ctx.ymm_hi = self.vm.ymm_hi();
             ctx.x87 = regs.x87;
             ctx.x87_sw = regs.x87_sw;
             ctx.x87_cw = regs.x87_cw;
@@ -1805,10 +1823,10 @@ impl CpuEngine for VmCpu {
                 .set_gpr(u32::try_from(index).unwrap_or(0), value)
                 .ok();
         }
-        self.ymm_hi = ctx.ymm_hi;
-        if let Err(e) =
-            self.vm
-                .set_fpu_state(&ctx.xmm, &ctx.x87, ctx.x87_sw, ctx.x87_cw, ctx.mxcsr)
+        self.vm.set_ymm_hi(&ctx.ymm_hi);
+        if let Err(e) = self
+            .vm
+            .set_fpu_state(&ctx.xmm, &ctx.x87, ctx.x87_sw, ctx.x87_cw, ctx.mxcsr)
         {
             // A failed load leaves the vector file stale, which the guest sees
             // as wrong arithmetic later; say so instead of carrying on.
