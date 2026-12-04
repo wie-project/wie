@@ -293,6 +293,24 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
     })
 }
 
+/// Map Windows CRT API-sets and legacy CRT names to `ucrtbase.dll` when no
+/// dedicated file with the exact name exists on disk.
+fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
+    if normalized_name == "ucrtbase.dll" {
+        return None;
+    }
+    if normalized_name.starts_with("api-ms-win-crt-")
+        || normalized_name == "ucrtbased.dll"
+        || normalized_name == "msvcrt.dll"
+        || normalized_name.starts_with("msvcr1")
+        || normalized_name.starts_with("vcruntime140")
+    {
+        Some("ucrtbase.dll")
+    } else {
+        None
+    }
+}
+
 /// Normalize a DLL name: strip path, lowercase, ensure .dll extension.
 pub(crate) fn normalize_dll_name(name: &str) -> String {
     let clean = name.trim().trim_matches('"');
@@ -496,6 +514,18 @@ pub fn resolve_dll_path(
         let candidate = host_dir.join(&search_name);
         if crate::kernel32::load_stages::timed_probe(|| candidate.is_file()) {
             return Some(candidate);
+        }
+    }
+
+    // Windows API-set / CRT forwarding: `api-ms-win-crt-*.dll`, `msvcrt.dll`,
+    // `vcruntime140*.dll`, etc. resolve to `ucrtbase.dll` when not present
+    // under their own name.
+    if let Some(alias) = crt_alias_target(&search_name) {
+        for dir in dirs.iter() {
+            let candidate = dir.join(alias);
+            if crate::kernel32::load_stages::timed_probe(|| candidate.is_file()) {
+                return Some(candidate);
+            }
         }
     }
 
@@ -1043,9 +1073,25 @@ pub fn resolve_static_guest_import(
         return Ok(None);
     };
 
+    // API-set / CRT alias deduplication: if `api-ms-win-crt-*.dll` resolved to
+    // an already-loaded `ucrtbase.dll`, reuse that module instead of mapping it
+    // a second time.
+    let resolved_key = host
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(normalize_dll_name)
+        .unwrap_or_else(|| norm.clone());
+    if let Some(module) = state.module_state.loaded_modules.get(&resolved_key) {
+        let export_va = module.get_export_va(name);
+        if let Some(fake_va) = host_export_override(engine, state, library, name, fake_resolve)? {
+            return Ok(Some(fake_va));
+        }
+        return Ok(export_va);
+    }
+
     let guest_cwd = state.file_io.cwd_utf8();
     let guest_path = crate::kernel32::resolve_windows_dll_path(
-        library,
+        &resolved_key,
         &state.process.main_module_path,
         &guest_cwd,
     );
