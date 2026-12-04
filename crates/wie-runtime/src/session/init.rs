@@ -1324,6 +1324,7 @@ impl super::RuntimeSession {
             }
             restored?;
         }
+        winapi_state.pin_loaded_modules();
 
         let mut session = Self::from_init(SessionInit::new(
             engine,
