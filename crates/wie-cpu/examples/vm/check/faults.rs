@@ -86,6 +86,10 @@ pub(super) fn run(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 for value in &mut xmm {
                     *value = u128::from(random.double()) | u128::from(random.double()) << 64;
                 }
+                let mut ymm_hi = [0_u128; 16];
+                for value in &mut ymm_hi {
+                    *value = u128::from(random.double()) | u128::from(random.double()) << 64;
+                }
                 let flags = random.next();
                 let (cf, zf, sf, of) = (flags & 1, flags >> 1 & 1, flags >> 2 & 1, flags >> 3 & 1);
                 let nzcv = sf << 31 | zf << 30 | (cf ^ 1) << 29 | of << 28;
@@ -102,6 +106,9 @@ pub(super) fn run(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 }
                 for (i, &value) in xmm.iter().enumerate() {
                     regs.set_xmm_at(i, value);
+                }
+                for (i, &value) in ymm_hi.iter().enumerate() {
+                    regs.set_ymm_hi_at(i, value);
                 }
                 regs.rip = at;
                 regs.rflags =
@@ -122,7 +129,16 @@ pub(super) fn run(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 }
                 faulted += 1;
                 engine.at_fault = None;
-                let out = engine.run(at, &Registers { gpr, xmm, nzcv, ..Registers::default() });
+                engine.vm.set_ymm_hi(&ymm_hi);
+                let out = engine.run(
+                    at,
+                    &Registers {
+                        gpr,
+                        xmm,
+                        nzcv,
+                        ..Registers::default()
+                    },
+                );
                 let Some((got, shadow)) = engine.at_fault.take() else {
                     failures += 1;
                     println!(
@@ -134,7 +150,9 @@ pub(super) fn run(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 let memory_same = matches!(refuse, Refuse::StackStores)
                     || engine.vm.bytes(DATA, BUF_LEN) == buffer.as_slice();
                 // `Engine::run` starts with the shadow flags clear.
+                let got_hi = engine.vm.ymm_hi();
                 let same = got.gpr == gpr
+                    && got_hi == ymm_hi
                     && got.xmm == xmm
                     && got.nzcv == nzcv
                     && shadow & 0b111 == 1
@@ -143,6 +161,9 @@ pub(super) fn run(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                     failures += 1;
                     println!("FAIL fault {refuse:?} {name} (round {round})");
                     for i in 0..16 {
+                        if got_hi[i] != ymm_hi[i] {
+                            println!("  ymm{i} high: {:#x}, was {:#x}", got_hi[i], ymm_hi[i]);
+                        }
                         if got.gpr[i] != gpr[i] {
                             println!("  r{i}: {:#x}, was {:#x}", got.gpr[i], gpr[i]);
                         }
