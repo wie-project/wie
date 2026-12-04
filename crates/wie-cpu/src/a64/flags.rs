@@ -94,7 +94,9 @@ fn kills_mask(instr: &Instruction) -> LiveFlags {
         | Mnemonic::Blsmsk
         | Mnemonic::Blsr
         | Mnemonic::Bzhi
-        | Mnemonic::Ptest => LiveFlags::ALL,
+        | Mnemonic::Ptest
+        | Mnemonic::Pcmpistri
+        | Mnemonic::Vpcmpistri => LiveFlags::ALL,
         // `inc`/`dec` preserve `CF`.
         Mnemonic::Inc | Mnemonic::Dec => {
             LiveFlags(LiveFlags::ZF.0 | LiveFlags::SF.0 | LiveFlags::OF.0)
