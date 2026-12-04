@@ -846,6 +846,10 @@ pub fn dispatch_kernel32_extra(
         "__wie_dll_thread_detach" => Ok(Some(crate::dll_lifecycle::handle_thread_notification(
             ctx, false,
         )?)),
+        "__wie_dll_process_detach" => Ok(Some(crate::dll_lifecycle::handle_process_detach(ctx)?)),
+        "__wie_dll_pthread_finish" => Ok(Some(crate::pthread::finish_after_detach(
+            ctx.engine, ctx.state,
+        )?)),
         "__wie_dll_loaded" => Ok(Some(crate::dll_lifecycle::handle_loaded(ctx)?)),
         "__wie_dll_load_failed" => Ok(Some(crate::dll_lifecycle::handle_load_failed(ctx)?)),
         "getuserdefaultlocalename" => Ok(Some(handle_get_user_default_locale_name(ctx)?)),

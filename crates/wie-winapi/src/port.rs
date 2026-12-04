@@ -304,6 +304,17 @@ impl<'a> Scheduler<'a> {
         self.inner.mark_process_dying();
     }
 
+    /// Record the exit code a worker passed to `ExitProcess`.
+    pub fn set_exit_code(&mut self, code: u32) {
+        self.inner.set_exit_code(code);
+    }
+
+    /// Counter of threads inside a guest quantum.
+    #[must_use]
+    pub fn guest_running(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.inner.guest_running()
+    }
+
     /// Wake every blocked waiter — CS queues and every waitable kernel object.
     pub fn wake_all_waiters(&mut self) {
         self.inner.wake_all_waiters();
