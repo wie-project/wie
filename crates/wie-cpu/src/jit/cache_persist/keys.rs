@@ -1,5 +1,5 @@
 //! The ledger's key derivation: FNV-1a over guest bytes, the per-PE file key,
-//! and the PE-image hash.
+//! and the PE-image hash (word-at-a-time FNV mixing over the whole image).
 //!
 //! Split out of `cache_persist.rs` (file-size policy, ADR-002). Deterministic
 //! on purpose: every consumption of a persisted record re-derives one of these
@@ -22,14 +22,40 @@ pub(in crate::jit) fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-/// PE identity hash for the persistent JIT cache: plain FNV-1a over the image
-/// file bytes. Any byte-level change to the EXE produces a different file.
+/// PE identity hash for the persistent JIT cache: every byte of the image
+/// file, absorbed eight at a time. Any byte-level change to the EXE produces a
+/// different key.
+///
+/// Not byte-at-a-time FNV-1a (which [`fnv1a`] stays, for the small in-file
+/// keys): that is a serial `xor`/`mul` chain of ~1 ns per byte, measured at
+/// 10.5 ms for a 5.9 MB image — more than a whole emulator startup — and this
+/// runs once per session on the JIT backend. Folding a word per round drops the
+/// chain to one multiply per eight bytes while still depending on every byte,
+/// and the rotate keeps structured data (PE images are mostly padding) from
+/// producing clustered keys.
+///
+/// This changes the hash of every image, so records written by the previous
+/// derivation become unreachable rather than wrong: they sit under keys nothing
+/// derives any more and age out through the cache's size policy.
 ///
 /// This is the *image* half of the cache key only; pair it with the Cranelift
 /// `opt_level` via [`jit_cache_key`] before trusting a persisted ledger.
 #[must_use]
 pub fn jit_cache_pe_hash(pe_file_bytes: &[u8]) -> u64 {
-    fnv1a(pe_file_bytes)
+    const ROUND_ROTATE: u32 = 11;
+    let mut h = FNV_OFFSET;
+    let (words, tail) = pe_file_bytes.as_chunks::<8>();
+    for word in words {
+        h ^= u64::from_le_bytes(*word);
+        h = h.wrapping_mul(FNV_PRIME).rotate_left(ROUND_ROTATE);
+    }
+    for &b in tail {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    // Length mix: a trailing zero word must not alias a shorter image.
+    h ^= u64::try_from(pe_file_bytes.len()).unwrap_or(0);
+    h.wrapping_mul(FNV_PRIME)
 }
 
 /// Ledger identity for one `(PE image, Cranelift opt level)` pair — the whole
@@ -54,11 +80,9 @@ pub(in crate::jit) fn jit_cache_key(pe_hash: u64, opt_level: &str) -> u64 {
     // Length-prefix so "speed" + trailing junk cannot alias "speedy".
     h ^= u64::try_from(opt_level.len()).unwrap_or(0);
     h = h.wrapping_mul(FNV_PRIME);
-    for &b in opt_level.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
+    // `fnv1a` continues the same chain from `FNV_OFFSET`; XOR-ing it in keeps
+    // one multiply chain per component instead of a second inlined copy.
+    h ^ fnv1a(opt_level.as_bytes())
 }
 
 /// Hash the exact guest bytes in `[start, end)` from guest memory, page-chunked.
