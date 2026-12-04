@@ -102,7 +102,7 @@ pub fn dispatch_ntdll(
         "__wine_dbg_header" => Ok(Some(wine::handle_header(ctx)?)),
         "__wine_dbg_output" => Ok(Some(wine::handle_output(ctx)?)),
         "__wine_dbg_strdup" => Ok(Some(wine::handle_strdup(ctx)?)),
-        "_vsnprintf" => Ok(Some(crate::ucrt::handle_vsnprintf(ctx)?)),
+        "_vsnprintf" => Ok(Some(wine::handle_vsnprintf(ctx)?)),
         // WIE never unloads a module early, so there is no count to raise.
         "ldraddrefdll" => Ok(Some(ctx.finish(STATUS_SUCCESS)?)),
         "ntclose" | "rtlclosehandle" => Ok(Some(handle_nt_close(ctx)?)),
