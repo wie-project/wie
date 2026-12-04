@@ -173,12 +173,44 @@ impl Emitter {
         Ok(())
     }
 
-    /// `pshufd`: four 32-bit lane selectors out of the immediate, as a byte
-    /// index vector for `tbl`.
+    /// `pshufd`: four 32-bit lane selectors out of the immediate. Common
+    /// patterns lower to 1–2 NEON instructions; general masks load from the
+    /// literal pool for `tbl`.
     fn pshufd(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
         let rd = xmm(instr, instr.op0_register())?;
         let src = self.vector_source(instr)?;
         let imm = instr.immediate8();
+        match imm {
+            // Identity: `[0, 1, 2, 3]`.
+            0xE4 => {
+                if rd != src {
+                    self.op(asm::vector_mov(rd, src));
+                }
+                return Ok(());
+            }
+            // Broadcast a single 32-bit lane: `[k, k, k, k]`.
+            0x00 | 0x55 | 0xAA | 0xFF => {
+                self.op(asm::vector_dup_s(rd, src, u32::from(imm & 3)));
+                return Ok(());
+            }
+            // Swap 64-bit halves: `[2, 3, 0, 1]`.
+            0x4E => {
+                self.op(asm::vector_ext(rd, src, src, 8));
+                return Ok(());
+            }
+            // Swap 32-bit pairs within each 64-bit half: `[1, 0, 3, 2]`.
+            0xB1 => {
+                self.op(asm::vector_rev64_s(rd, src));
+                return Ok(());
+            }
+            // Full 4-lane reverse: `[3, 2, 1, 0]`.
+            0x1B => {
+                self.op(asm::vector_rev64_s(rd, src));
+                self.op(asm::vector_ext(rd, rd, rd, 8));
+                return Ok(());
+            }
+            _ => {}
+        }
         let mut halves = [0_u64; 2];
         for lane in 0..4_u32 {
             let select = u32::from((imm >> (2 * lane)) & 3);
@@ -187,9 +219,9 @@ impl Emitter {
                 halves[(lane / 2) as usize] |= index << (8 * (4 * (lane % 2) + byte));
             }
         }
-        asm::mov_imm(&mut self.code, AUX, halves[0]);
+        self.literal(halves[0], AUX);
         self.op(asm::fmov_from_gpr64(INDEX, AUX));
-        asm::mov_imm(&mut self.code, AUX, halves[1]);
+        self.literal(halves[1], AUX);
         self.op(asm::ins_from_gpr(3, INDEX, 1, AUX));
         self.op(asm::tbl(rd, src, INDEX));
         Ok(())
@@ -270,12 +302,8 @@ impl Emitter {
     fn cvtsi2ss(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
         let rd = xmm(instr, instr.op0_register())?;
         let src = if instr.op1_kind() == OpKind::Memory {
-            // A plain word load: the operand is an integer, and `w17` is the
-            // same register as the `s17` the conversion writes.
             let a = address(instr)?;
-            self.lea(&a, ADDR);
-            self.guard(None, 4, true);
-            self.op(asm::mem_unscaled(Size::W, true, INDEX, ADDR, 0));
+            self.access(&a, Size::W, true, INDEX);
             INDEX
         } else {
             gpr(instr, instr.op1_register())?.0
@@ -295,9 +323,7 @@ impl Emitter {
                 return Err(unsupported(instr));
             }
             let a = address(instr)?;
-            self.lea(&a, ADDR);
-            self.guard(None, 1 << size as u32, true);
-            self.op(asm::mem_unscaled(size, true, INDEX, ADDR, 0));
+            self.access(&a, size, true, INDEX);
             (INDEX, size == Size::X)
         } else {
             gpr(instr, instr.op1_register())?
