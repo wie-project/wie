@@ -34,6 +34,15 @@ pub const TEB_SELF_OFFSET: u64 = 0x30;
 /// Offset of `TEB.ProcessEnvironmentBlock` (every TEB points at the one PEB).
 pub const TEB_PEB_OFFSET: u64 = 0x60;
 
+/// Offset of WIE's per-thread TLS slots, in the unused top of the TEB page.
+/// Windows keeps them at `0x1480`, past WIE's one-page TEB.
+pub const TEB_TLS_SLOTS_OFFSET: u64 = 0xE00;
+
+/// TLS indices held in the TEB; higher ones stay on the host.
+pub const TEB_TLS_SLOT_COUNT: u64 = 64;
+
+const _: () = assert!(TEB_TLS_SLOTS_OFFSET + TEB_TLS_SLOT_COUNT * 8 <= 0x1000);
+
 /// Size of one per-thread TEB page (Windows x64: a full page per TEB).
 pub const TEB_PAGE_SIZE: usize = 0x1000;
 
