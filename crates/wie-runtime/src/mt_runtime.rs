@@ -959,8 +959,11 @@ impl QuantumHooks for WorkerHooks {
     fn on_activated(
         &mut self,
         core: &mut QuantumCore<'_>,
-        _st: &mut WinApiState,
+        st: &mut WinApiState,
     ) -> Result<Option<Step>> {
+        if st.is_thread_stopping(self.tid) {
+            return Ok(Some(Step::ExitThread(1)));
+        }
         core.engine().set_gs_base(self.teb_va);
         Ok(None)
     }
