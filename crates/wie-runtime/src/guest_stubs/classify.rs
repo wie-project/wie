@@ -170,6 +170,13 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     (NT_LIBRARY, "SetLastError", |_| {
         GuestStubKind::StoreLastError
     }),
+    ("KERNEL32.dll", "TlsGetValue", |_| {
+        GuestStubKind::TlsGetValue {
+            fallback_va: wie_winapi::port::encode_alias(
+                wie_winapi::port::WinApiId::Kernel32Tlsgetvalue,
+            ),
+        }
+    }),
     (NT_LIBRARY, "FlsGetValue", |cfg| {
         GuestStubKind::FlsGetValue {
             table_va: cfg.fls_table_va,

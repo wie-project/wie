@@ -435,6 +435,32 @@ impl<'a> StubCtx<'a> {
     }
 }
 
+/// `TlsGetValue(index)`: clear the last error, then load the TEB slot.
+pub(super) fn encode_tls_get(fallback_va: u64) -> Vec<u8> {
+    use wie_cpu::guest_layout::{TEB_LAST_ERROR_OFFSET, TEB_TLS_SLOT_COUNT, TEB_TLS_SLOTS_OFFSET};
+    let byte = |value: u64| u8::try_from(value).unwrap_or(0);
+    let disp = |offset: u64| u32::try_from(offset).unwrap_or(0).to_le_bytes();
+    // mov ecx, ecx (the index is a DWORD) ; cmp ecx, count ; jae .host
+    let mut buf = vec![0x89, 0xc9, 0x83, 0xf9, byte(TEB_TLS_SLOT_COUNT)];
+    let jae_imm = buf.len() + 1;
+    buf.extend_from_slice(&[0x73, 0x00]);
+    // mov dword gs:[last_error], 0
+    buf.extend_from_slice(&[0x65, 0xc7, 0x04, 0x25]);
+    buf.extend_from_slice(&disp(TEB_LAST_ERROR_OFFSET));
+    buf.extend_from_slice(&[0; 4]);
+    // mov rax, gs:[rcx*8 + slots] ; ret
+    buf.extend_from_slice(&[0x65, 0x48, 0x8b, 0x04, 0xcd]);
+    buf.extend_from_slice(&disp(TEB_TLS_SLOTS_OFFSET));
+    buf.push(0xc3);
+    // .host: mov rax, fallback ; jmp rax
+    let host_at = buf.len();
+    buf.extend_from_slice(&[0x48, 0xb8]);
+    buf.extend_from_slice(&fallback_va.to_le_bytes());
+    buf.extend_from_slice(&[0xff, 0xe0]);
+    patch_rel8(&mut buf, jae_imm, jae_imm + 1, host_at);
+    buf
+}
+
 pub(super) fn encode_load_u32_table(table_va: u64, max_index: u32) -> Vec<u8> {
     // cmp rcx, max ; jae .zero
     // mov rax, table ; mov eax, [rax+rcx*4] ; ret
