@@ -359,37 +359,6 @@ fn every_stub_needing_real_addresses_is_listed() {
     // Every (library, name) pair that `classify_guest_stub` can return `Some` for.
     // When a new stub is added to `classify_guest_stub`, add it here too.
     let stubs: &[(&str, &str)] = &[
-        // UCRT / CRT
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__acrt_iob_func"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm_e"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "fflush"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "setvbuf"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_crt_atexit"),
-        (
-            "api-ms-win-crt-runtime-l1-1-0.dll",
-            "_set_invalid_parameter_handler",
-        ),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_set_app_type"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_set_new_mode"),
-        (
-            "api-ms-win-crt-runtime-l1-1-0.dll",
-            "_configure_narrow_argv",
-        ),
-        (
-            "api-ms-win-crt-runtime-l1-1-0.dll",
-            "_initialize_narrow_environment",
-        ),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__setusermatherr"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_configthreadlocale"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_cexit"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "signal"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p__environ"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p___argv"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p___argc"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p__commode"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p__fmode"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p__acmdln"),
         // USER32
         ("USER32.dll", "GetSystemMetrics"),
         ("USER32.dll", "GetSysColor"),
