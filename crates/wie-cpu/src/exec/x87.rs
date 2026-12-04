@@ -12,7 +12,7 @@ use iced_x86::{Instruction, OpKind, Register};
 
 use super::{StepExecError, effective_address, read_mem_value, write_mem_value};
 use crate::mem::GuestMemory;
-use crate::regs::{RegFile, Rflags, X87_C0, X87_C2, X87_C3};
+use crate::regs::{RegFile, Rflags, X87_C0, X87_C1, X87_C2, X87_C3};
 
 impl RegFile {
     /// Read st(i) (TOP-relative).
@@ -528,6 +528,175 @@ pub(crate) fn exec_x87(
             regs.x87_set_st(0, value.sqrt());
             true
         }
+        M::Fsin => {
+            let x = regs.x87_st(0);
+            regs.x87_set_st(0, x.sin());
+            regs.x87_sw &= !X87_C2;
+            true
+        }
+        M::Fcos => {
+            let x = regs.x87_st(0);
+            regs.x87_set_st(0, x.cos());
+            regs.x87_sw &= !X87_C2;
+            true
+        }
+        M::Fsincos => {
+            let x = regs.x87_st(0);
+            regs.x87_set_st(0, x.sin());
+            regs.x87_push(x.cos());
+            regs.x87_sw &= !X87_C2;
+            true
+        }
+        M::Fptan => {
+            let x = regs.x87_st(0);
+            regs.x87_set_st(0, x.tan());
+            regs.x87_push(1.0);
+            regs.x87_sw &= !X87_C2;
+            true
+        }
+        M::Fpatan => {
+            let x = regs.x87_pop();
+            let y = regs.x87_st(0);
+            regs.x87_set_st(0, y.atan2(x));
+            true
+        }
+        M::F2xm1 => {
+            let x = regs.x87_st(0);
+            regs.x87_set_st(0, x.exp2() - 1.0);
+            true
+        }
+        M::Fyl2x => {
+            let x = regs.x87_pop();
+            let y = regs.x87_st(0);
+            regs.x87_set_st(0, y * x.log2());
+            true
+        }
+        M::Fyl2xp1 => {
+            let x = regs.x87_pop();
+            let y = regs.x87_st(0);
+            regs.x87_set_st(0, y * x.ln_1p() * std::f64::consts::LOG2_E);
+            true
+        }
+        M::Fscale => {
+            let exp = regs.x87_st(1).trunc();
+            let s = regs.x87_st(0);
+            let scaled = if exp.is_finite() && (-1074.0..=1024.0).contains(&exp) {
+                s * 2.0_f64.powi(exp as i32)
+            } else {
+                s * exp.exp2()
+            };
+            regs.x87_set_st(0, scaled);
+            true
+        }
+        M::Fprem | M::Fprem1 => {
+            let a = regs.x87_st(0);
+            let b = regs.x87_st(1);
+            let q = if instr.mnemonic() == M::Fprem {
+                (a / b).trunc()
+            } else {
+                (a / b).round_ties_even()
+            };
+            let rem = a - q * b;
+            regs.x87_set_st(0, rem);
+            let qi = (q as i64).unsigned_abs();
+            regs.x87_sw &= !(X87_C0 | X87_C1 | X87_C2 | X87_C3);
+            if qi & 1 != 0 {
+                regs.x87_sw |= X87_C1;
+            }
+            if qi & 2 != 0 {
+                regs.x87_sw |= X87_C3;
+            }
+            if qi & 4 != 0 {
+                regs.x87_sw |= X87_C0;
+            }
+            true
+        }
+        M::Fxtract => {
+            let x = regs.x87_st(0);
+            if x == 0.0 {
+                regs.x87_set_st(0, f64::NEG_INFINITY);
+                regs.x87_push(x);
+            } else if !x.is_finite() {
+                regs.x87_set_st(0, x.abs());
+                regs.x87_push(x);
+            } else {
+                let bits = x.to_bits();
+                let sign = bits & (1_u64 << 63);
+                let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+                let sig = f64::from_bits(sign | (1023_u64 << 52) | (bits & 0x000f_ffff_ffff_ffff));
+                regs.x87_set_st(0, f64::from(exp));
+                regs.x87_push(sig);
+            }
+            true
+        }
+        M::Ftst => {
+            let a = regs.x87_st(0);
+            regs.x87_sw &= !(X87_C0 | X87_C2 | X87_C3);
+            if a.is_nan() {
+                regs.x87_sw |= X87_C0 | X87_C2 | X87_C3;
+            } else if a == 0.0 {
+                regs.x87_sw |= X87_C3;
+            } else if a < 0.0 {
+                regs.x87_sw |= X87_C0;
+            }
+            true
+        }
+        M::Fxam => {
+            let x = regs.x87_st(0);
+            regs.x87_sw &= !(X87_C0 | X87_C1 | X87_C2 | X87_C3);
+            if x.is_sign_negative() {
+                regs.x87_sw |= X87_C1;
+            }
+            if x.is_nan() {
+                regs.x87_sw |= X87_C0;
+            } else if x.is_infinite() {
+                regs.x87_sw |= X87_C0 | X87_C2;
+            } else if x == 0.0 {
+                regs.x87_sw |= X87_C3;
+            } else if x.is_subnormal() {
+                regs.x87_sw |= X87_C2 | X87_C3;
+            } else {
+                regs.x87_sw |= X87_C2;
+            }
+            true
+        }
+        M::Fcmovb
+        | M::Fcmove
+        | M::Fcmovbe
+        | M::Fcmovu
+        | M::Fcmovnb
+        | M::Fcmovne
+        | M::Fcmovnbe
+        | M::Fcmovnu => {
+            let cf = regs.flag(Rflags::CF);
+            let zf = regs.flag(Rflags::ZF);
+            let pf = regs.flag(Rflags::PF);
+            let take = match instr.mnemonic() {
+                M::Fcmovb => cf,
+                M::Fcmove => zf,
+                M::Fcmovbe => cf || zf,
+                M::Fcmovu => pf,
+                M::Fcmovnb => !cf,
+                M::Fcmovne => !zf,
+                M::Fcmovnbe => !cf && !zf,
+                _ => !pf,
+            };
+            if take {
+                let idx = sti_index(instr);
+                let val = regs.x87_st(idx);
+                regs.x87_set_st(0, val);
+            }
+            true
+        }
+        M::Fdecstp => {
+            regs.x87_top = regs.x87_top.wrapping_sub(1) & 0x07;
+            true
+        }
+        M::Fincstp => {
+            regs.x87_top = regs.x87_top.wrapping_add(1) & 0x07;
+            true
+        }
+        M::Ffree | M::Fnop => true,
         _ => false,
     };
     Ok(handled)

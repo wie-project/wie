@@ -1,0 +1,447 @@
+//! MMX 64-bit integer SIMD execution for the iced interpreter.
+//!
+//! `mm0..mm7` alias the low 64 bits of physical x87 registers `0..7`
+//! (`RegFile::mm_at` / `RegFile::set_mm_at`), and `emms`/`femms` reset the
+//! x87 stack state.
+
+use iced_x86::{Instruction, Mnemonic, OpKind};
+
+use crate::mem::GuestMemory;
+use crate::regs::RegFile;
+
+use super::{StepExecError, effective_address, read_mem_value, read_op, write_mem_value, write_op};
+
+fn has_mm_operand(instr: &Instruction) -> bool {
+    (0..instr.op_count()).any(|i| {
+        instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_mm()
+    })
+}
+
+fn read_mm_op(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+    operand: u32,
+    bytes: usize,
+) -> Result<u64, StepExecError> {
+    match instr.op_kind(operand) {
+        OpKind::Register => {
+            let reg = instr.op_register(operand);
+            if reg.is_mm() {
+                Ok(regs.mm_at(reg.number()))
+            } else {
+                read_op(mem, regs, instr, operand)
+            }
+        }
+        OpKind::Memory => {
+            let addr = effective_address(regs, instr)?;
+            read_mem_value(mem, addr, bytes)
+        }
+        _ => read_op(mem, regs, instr, operand),
+    }
+}
+
+fn write_mm_op(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+    operand: u32,
+    value: u64,
+    bytes: usize,
+) -> Result<(), StepExecError> {
+    match instr.op_kind(operand) {
+        OpKind::Register => {
+            let reg = instr.op_register(operand);
+            if reg.is_mm() {
+                regs.set_mm_at(reg.number(), value);
+                Ok(())
+            } else {
+                write_op(mem, regs, instr, operand, value)
+            }
+        }
+        OpKind::Memory => {
+            let addr = effective_address(regs, instr)?;
+            write_mem_value(mem, addr, value, bytes)
+        }
+        _ => write_op(mem, regs, instr, operand, value),
+    }
+}
+
+/// Dispatch MMX instructions. Returns `None` if `instr` does not touch MMX state.
+pub(super) fn try_exec(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Option<Result<(), StepExecError>> {
+    use Mnemonic as M;
+    let m = instr.mnemonic();
+    if matches!(m, M::Emms | M::Femms) {
+        regs.x87_top = 0;
+        regs.x87_sw = 0;
+        return Some(Ok(()));
+    }
+    if !has_mm_operand(instr) {
+        return None;
+    }
+
+    Some(exec_mmx(mem, regs, instr))
+}
+
+fn exec_mmx(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    use Mnemonic as M;
+    let m = instr.mnemonic();
+    match m {
+        M::Movd => {
+            let v = read_mm_op(mem, regs, instr, 1, 4)? & 0xffff_ffff;
+            write_mm_op(mem, regs, instr, 0, v, 4)
+        }
+        M::Movq | M::Movntq => {
+            let v = read_mm_op(mem, regs, instr, 1, 8)?;
+            write_mm_op(mem, regs, instr, 0, v, 8)
+        }
+        M::Pand => binary_mm(mem, regs, instr, |a, b| a & b),
+        M::Pandn => binary_mm(mem, regs, instr, |a, b| (!a) & b),
+        M::Por => binary_mm(mem, regs, instr, |a, b| a | b),
+        M::Pxor => binary_mm(mem, regs, instr, |a, b| a ^ b),
+        M::Paddb => binary_mm(mem, regs, instr, |a, b| {
+            lanes8(a, b, |x, y| x.wrapping_add(y))
+        }),
+        M::Paddw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| x.wrapping_add(y))
+        }),
+        M::Paddd => binary_mm(mem, regs, instr, |a, b| {
+            lanes32(a, b, |x, y| x.wrapping_add(y))
+        }),
+        M::Paddq => binary_mm(mem, regs, instr, u64::wrapping_add),
+        M::Psubb => binary_mm(mem, regs, instr, |a, b| {
+            lanes8(a, b, |x, y| x.wrapping_sub(y))
+        }),
+        M::Psubw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| x.wrapping_sub(y))
+        }),
+        M::Psubd => binary_mm(mem, regs, instr, |a, b| {
+            lanes32(a, b, |x, y| x.wrapping_sub(y))
+        }),
+        M::Psubq => binary_mm(mem, regs, instr, u64::wrapping_sub),
+        M::Paddsb => binary_mm(mem, regs, instr, |a, b| {
+            lanes8(a, b, |x, y| (x as i8).saturating_add(y as i8) as u8)
+        }),
+        M::Paddsw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| (x as i16).saturating_add(y as i16) as u16)
+        }),
+        M::Paddusb => binary_mm(mem, regs, instr, |a, b| lanes8(a, b, u8::saturating_add)),
+        M::Paddusw => binary_mm(mem, regs, instr, |a, b| lanes16(a, b, u16::saturating_add)),
+        M::Psubsb => binary_mm(mem, regs, instr, |a, b| {
+            lanes8(a, b, |x, y| (x as i8).saturating_sub(y as i8) as u8)
+        }),
+        M::Psubsw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| (x as i16).saturating_sub(y as i16) as u16)
+        }),
+        M::Psubusb => binary_mm(mem, regs, instr, |a, b| lanes8(a, b, u8::saturating_sub)),
+        M::Psubusw => binary_mm(mem, regs, instr, |a, b| lanes16(a, b, u16::saturating_sub)),
+        M::Pcmpeqb => binary_mm(mem, regs, instr, |a, b| {
+            lanes8(a, b, |x, y| if x == y { 0xff } else { 0 })
+        }),
+        M::Pcmpeqw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| if x == y { 0xffff } else { 0 })
+        }),
+        M::Pcmpeqd => binary_mm(mem, regs, instr, |a, b| {
+            lanes32(a, b, |x, y| if x == y { 0xffff_ffff } else { 0 })
+        }),
+        M::Pcmpgtb => binary_mm(mem, regs, instr, |a, b| {
+            lanes8(a, b, |x, y| if (x as i8) > (y as i8) { 0xff } else { 0 })
+        }),
+        M::Pcmpgtw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| {
+                if (x as i16) > (y as i16) { 0xffff } else { 0 }
+            })
+        }),
+        M::Pcmpgtd => binary_mm(mem, regs, instr, |a, b| {
+            lanes32(a, b, |x, y| {
+                if (x as i32) > (y as i32) {
+                    0xffff_ffff
+                } else {
+                    0
+                }
+            })
+        }),
+        M::Pmullw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| x.wrapping_mul(y))
+        }),
+        M::Pmulhw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| {
+                ((i32::from(x as i16) * i32::from(y as i16)) >> 16) as u16
+            })
+        }),
+        M::Pmulhuw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| ((u32::from(x) * u32::from(y)) >> 16) as u16)
+        }),
+        M::Pmuludq => binary_mm(mem, regs, instr, |a, b| {
+            u64::from(a as u32) * u64::from(b as u32)
+        }),
+        M::Pmaddwd => binary_mm(mem, regs, instr, |a, b| {
+            let p0 = i32::from(a as i16) * i32::from(b as i16)
+                + i32::from((a >> 16) as i16) * i32::from((b >> 16) as i16);
+            let p1 = i32::from((a >> 32) as i16) * i32::from((b >> 32) as i16)
+                + i32::from((a >> 48) as i16) * i32::from((b >> 48) as i16);
+            u64::from(p0 as u32) | (u64::from(p1 as u32) << 32)
+        }),
+        M::Pavgb => binary_mm(mem, regs, instr, |a, b| {
+            lanes8(a, b, |x, y| ((u16::from(x) + u16::from(y) + 1) >> 1) as u8)
+        }),
+        M::Pavgw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| ((u32::from(x) + u32::from(y) + 1) >> 1) as u16)
+        }),
+        M::Pminub => binary_mm(mem, regs, instr, |a, b| lanes8(a, b, u8::min)),
+        M::Pmaxub => binary_mm(mem, regs, instr, |a, b| lanes8(a, b, u8::max)),
+        M::Pminsw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| (x as i16).min(y as i16) as u16)
+        }),
+        M::Pmaxsw => binary_mm(mem, regs, instr, |a, b| {
+            lanes16(a, b, |x, y| (x as i16).max(y as i16) as u16)
+        }),
+        M::Psllw | M::Psrlw | M::Psraw => {
+            let a = read_mm_op(mem, regs, instr, 0, 8)?;
+            let count = if instr.op1_kind() == OpKind::Immediate8 {
+                u64::from(instr.immediate8())
+            } else {
+                read_mm_op(mem, regs, instr, 1, 8)?
+            };
+            let out = if count >= 16 {
+                if m == M::Psraw {
+                    lanes16(a, 0, |x, _| if (x as i16) < 0 { 0xffff } else { 0 })
+                } else {
+                    0
+                }
+            } else {
+                let s = count as u32;
+                lanes16(a, 0, |x, _| match m {
+                    M::Psllw => x << s,
+                    M::Psrlw => x >> s,
+                    _ => ((x as i16) >> s) as u16,
+                })
+            };
+            write_mm_op(mem, regs, instr, 0, out, 8)
+        }
+        M::Pslld | M::Psrld | M::Psrad => {
+            let a = read_mm_op(mem, regs, instr, 0, 8)?;
+            let count = if instr.op1_kind() == OpKind::Immediate8 {
+                u64::from(instr.immediate8())
+            } else {
+                read_mm_op(mem, regs, instr, 1, 8)?
+            };
+            let out = if count >= 32 {
+                if m == M::Psrad {
+                    lanes32(a, 0, |x, _| if (x as i32) < 0 { 0xffff_ffff } else { 0 })
+                } else {
+                    0
+                }
+            } else {
+                let s = count as u32;
+                lanes32(a, 0, |x, _| match m {
+                    M::Pslld => x << s,
+                    M::Psrld => x >> s,
+                    _ => ((x as i32) >> s) as u32,
+                })
+            };
+            write_mm_op(mem, regs, instr, 0, out, 8)
+        }
+        M::Psllq | M::Psrlq => {
+            let a = read_mm_op(mem, regs, instr, 0, 8)?;
+            let count = if instr.op1_kind() == OpKind::Immediate8 {
+                u64::from(instr.immediate8())
+            } else {
+                read_mm_op(mem, regs, instr, 1, 8)?
+            };
+            let out = if count >= 64 {
+                0
+            } else if m == M::Psllq {
+                a << (count as u32)
+            } else {
+                a >> (count as u32)
+            };
+            write_mm_op(mem, regs, instr, 0, out, 8)
+        }
+        M::Punpcklbw | M::Punpckhbw => binary_mm(mem, regs, instr, |a, b| {
+            let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
+            let base = if m == M::Punpckhbw { 4 } else { 0 };
+            let mut out = [0_u8; 8];
+            for i in 0..4 {
+                out[2 * i] = ab[base + i];
+                out[2 * i + 1] = bb[base + i];
+            }
+            u64::from_le_bytes(out)
+        }),
+        M::Punpcklwd | M::Punpckhwd => binary_mm(mem, regs, instr, |a, b| {
+            let base = if m == M::Punpckhwd { 2 } else { 0 };
+            let mut out = 0_u64;
+            for i in 0..2 {
+                let x = (a >> ((base + i) * 16)) as u16;
+                let y = (b >> ((base + i) * 16)) as u16;
+                out |= u64::from(x) << (i * 32);
+                out |= u64::from(y) << (i * 32 + 16);
+            }
+            out
+        }),
+        M::Punpckldq | M::Punpckhdq => binary_mm(mem, regs, instr, |a, b| {
+            let shift = if m == M::Punpckhdq { 32 } else { 0 };
+            let x = (a >> shift) as u32;
+            let y = (b >> shift) as u32;
+            u64::from(x) | (u64::from(y) << 32)
+        }),
+        M::Packsswb | M::Packuswb => binary_mm(mem, regs, instr, |a, b| {
+            let mut out = [0_u8; 8];
+            for i in 0..4 {
+                let x = ((a >> (i * 16)) as u16) as i16;
+                let y = ((b >> (i * 16)) as u16) as i16;
+                if m == M::Packsswb {
+                    out[i] = x.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8 as u8;
+                    out[i + 4] = y.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8 as u8;
+                } else {
+                    out[i] = x.clamp(0, i16::from(u8::MAX)) as u8;
+                    out[i + 4] = y.clamp(0, i16::from(u8::MAX)) as u8;
+                }
+            }
+            u64::from_le_bytes(out)
+        }),
+        M::Packssdw => binary_mm(mem, regs, instr, |a, b| {
+            let sat = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16;
+            let w0 = sat(a as i32);
+            let w1 = sat((a >> 32) as i32);
+            let w2 = sat(b as i32);
+            let w3 = sat((b >> 32) as i32);
+            u64::from(w0) | (u64::from(w1) << 16) | (u64::from(w2) << 32) | (u64::from(w3) << 48)
+        }),
+        M::Pshufw => {
+            let src = read_mm_op(mem, regs, instr, 1, 8)?;
+            let imm = instr.immediate8();
+            let mut out = 0_u64;
+            for i in 0..4 {
+                let sel = usize::from((imm >> (i * 2)) & 3);
+                let w = (src >> (sel * 16)) as u16;
+                out |= u64::from(w) << (i * 16);
+            }
+            write_mm_op(mem, regs, instr, 0, out, 8)
+        }
+        M::Pmovmskb => {
+            let src = read_mm_op(mem, regs, instr, 1, 8)?;
+            let bytes = src.to_le_bytes();
+            let mut mask = 0_u64;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b & 0x80 != 0 {
+                    mask |= 1 << i;
+                }
+            }
+            let reg = instr.op0_register();
+            regs.set_gpr(reg.full_register().number(), mask);
+            Ok(())
+        }
+        M::Psadbw => binary_mm(mem, regs, instr, |a, b| {
+            let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
+            let sum: u64 = ab
+                .iter()
+                .zip(bb.iter())
+                .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+                .sum();
+            sum
+        }),
+        M::Pextrw => {
+            let src = read_mm_op(mem, regs, instr, 1, 8)?;
+            let idx = usize::from(instr.immediate8() & 3);
+            let w = u64::from((src >> (idx * 16)) as u16);
+            let reg = instr.op0_register();
+            regs.set_gpr(reg.full_register().number(), w);
+            Ok(())
+        }
+        M::Pinsrw => {
+            let dst = read_mm_op(mem, regs, instr, 0, 8)?;
+            let val = read_mm_op(mem, regs, instr, 1, 2)? & 0xffff;
+            let idx = usize::from(instr.immediate8() & 3) * 16;
+            let out = (dst & !(0xffff_u64 << idx)) | (val << idx);
+            write_mm_op(mem, regs, instr, 0, out, 8)
+        }
+        M::Pshufb => binary_mm(mem, regs, instr, |a, b| {
+            let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
+            let mut out = [0_u8; 8];
+            for i in 0..8 {
+                out[i] = if bb[i] & 0x80 != 0 {
+                    0
+                } else {
+                    ab[usize::from(bb[i] & 7)]
+                };
+            }
+            u64::from_le_bytes(out)
+        }),
+        M::Palignr => {
+            let imm = usize::from(instr.immediate8());
+            binary_mm(mem, regs, instr, |dst, src| {
+                let mut buf = [0_u8; 16];
+                buf[..8].copy_from_slice(&src.to_le_bytes());
+                buf[8..].copy_from_slice(&dst.to_le_bytes());
+                let mut out = [0_u8; 8];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = buf.get(imm + i).copied().unwrap_or(0);
+                }
+                u64::from_le_bytes(out)
+            })
+        }
+        M::Pabsb => {
+            let v = read_mm_op(mem, regs, instr, 1, 8)?;
+            let out = lanes8(v, 0, |x, _| (x as i8).unsigned_abs());
+            write_mm_op(mem, regs, instr, 0, out, 8)
+        }
+        M::Pabsw => {
+            let v = read_mm_op(mem, regs, instr, 1, 8)?;
+            let out = lanes16(v, 0, |x, _| (x as i16).unsigned_abs());
+            write_mm_op(mem, regs, instr, 0, out, 8)
+        }
+        M::Pabsd => {
+            let v = read_mm_op(mem, regs, instr, 1, 8)?;
+            let out = lanes32(v, 0, |x, _| (x as i32).unsigned_abs());
+            write_mm_op(mem, regs, instr, 0, out, 8)
+        }
+        _ => Err(StepExecError::Cpu(crate::CpuError::Message(format!(
+            "unsupported MMX instruction {m:?} at {:#x}",
+            instr.ip()
+        )))),
+    }
+}
+
+fn binary_mm(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+    f: impl FnOnce(u64, u64) -> u64,
+) -> Result<(), StepExecError> {
+    let a = read_mm_op(mem, regs, instr, 0, 8)?;
+    let b = read_mm_op(mem, regs, instr, 1, 8)?;
+    write_mm_op(mem, regs, instr, 0, f(a, b), 8)
+}
+
+fn lanes8(a: u64, b: u64, f: impl Fn(u8, u8) -> u8) -> u64 {
+    let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
+    let mut out = [0_u8; 8];
+    for i in 0..8 {
+        out[i] = f(ab[i], bb[i]);
+    }
+    u64::from_le_bytes(out)
+}
+
+fn lanes16(a: u64, b: u64, f: impl Fn(u16, u16) -> u16) -> u64 {
+    let mut out = 0_u64;
+    for i in 0..4 {
+        let r = f((a >> (i * 16)) as u16, (b >> (i * 16)) as u16);
+        out |= u64::from(r) << (i * 16);
+    }
+    out
+}
+
+fn lanes32(a: u64, b: u64, f: impl Fn(u32, u32) -> u32) -> u64 {
+    let lo = f(a as u32, b as u32);
+    let hi = f((a >> 32) as u32, (b >> 32) as u32);
+    u64::from(lo) | (u64::from(hi) << 32)
+}

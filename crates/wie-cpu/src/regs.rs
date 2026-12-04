@@ -94,6 +94,8 @@ pub struct ThreadContext {
     pub gpr: [u64; 16],
     /// XMM0..XMM15.
     pub xmm: [u128; 16],
+    /// Upper 128 bits of YMM0..YMM15 (AVX/AVX2).
+    pub ymm_hi: [u128; 16],
     /// Instruction pointer.
     pub rip: u64,
     /// RFLAGS (includes reserved bit 1).
@@ -105,6 +107,12 @@ pub struct ThreadContext {
     /// accesses resolve to. Carried through thread switches with the rest of
     /// the architectural state.
     pub gs_base: u64,
+    /// x87 register stack in logical order (`st(0)..st(7)`).
+    pub x87: [f64; 8],
+    /// x87 status word.
+    pub x87_sw: u16,
+    /// x87 control word (reset value `0x037F`).
+    pub x87_cw: u16,
 }
 
 impl Default for ThreadContext {
@@ -112,10 +120,14 @@ impl Default for ThreadContext {
         Self {
             gpr: [0; 16],
             xmm: [0; 16],
+            ymm_hi: [0; 16],
             rip: 0,
             rflags: Rflags::DEFAULT,
             mxcsr: RegFile::MXCSR_DEFAULT,
             gs_base: crate::GS_BASE,
+            x87: [0.0; 8],
+            x87_sw: 0,
+            x87_cw: 0x037F,
         }
     }
 }
@@ -135,6 +147,8 @@ pub struct RegFile {
     gpr: [u64; 16],
     /// XMM0..XMM15 as 128-bit values (low 64 used by scalar SSE2).
     xmm: [u128; 16],
+    /// Upper 128 bits of YMM0..YMM15 (AVX/AVX2).
+    ymm_hi: [u128; 16],
     pub rip: u64,
     pub rflags: Rflags,
     /// MXCSR control/status register (x86 reset value 0x1F80: all exception
@@ -165,6 +179,7 @@ impl Default for RegFile {
         Self {
             gpr: [0; 16],
             xmm: [0; 16],
+            ymm_hi: [0; 16],
             rip: 0,
             rflags: Rflags::DEFAULT,
             mxcsr: Self::MXCSR_DEFAULT,
@@ -202,13 +217,21 @@ impl RegFile {
     /// Export a full architectural snapshot for a guest thread switch.
     #[must_use]
     pub fn snapshot(&self) -> ThreadContext {
+        let mut x87 = [0.0; 8];
+        for (i, slot) in x87.iter_mut().enumerate() {
+            *slot = self.x87[usize::from((self.x87_top.wrapping_add(i as u8)) & 0x07)];
+        }
         ThreadContext {
             gpr: self.gpr,
             xmm: self.xmm,
+            ymm_hi: self.ymm_hi,
             rip: self.rip,
             rflags: self.rflags,
             mxcsr: self.mxcsr,
             gs_base: self.gs_base,
+            x87,
+            x87_sw: self.x87_sw,
+            x87_cw: self.x87_cw,
         }
     }
 
@@ -216,10 +239,43 @@ impl RegFile {
     pub fn restore(&mut self, ctx: &ThreadContext) {
         self.gpr = ctx.gpr;
         self.xmm = ctx.xmm;
+        self.ymm_hi = ctx.ymm_hi;
         self.rip = ctx.rip;
         self.set_rflags_checked(ctx.rflags);
         self.mxcsr = ctx.mxcsr;
         self.gs_base = ctx.gs_base;
+        self.x87 = ctx.x87;
+        self.x87_top = 0;
+        self.x87_sw = ctx.x87_sw;
+        self.x87_cw = ctx.x87_cw;
+    }
+
+    /// Read the upper 128 bits of YMM register `index` (0..15).
+    #[must_use]
+    pub fn ymm_hi_at(&self, index: usize) -> u128 {
+        self.ymm_hi[index & 0x0f]
+    }
+
+    /// Write the upper 128 bits of YMM register `index` (0..15).
+    pub fn set_ymm_hi_at(&mut self, index: usize, value: u128) {
+        self.ymm_hi[index & 0x0f] = value;
+    }
+
+    /// Zero the upper 128 bits of all YMM registers (`vzeroupper`).
+    pub fn zero_ymm_hi(&mut self) {
+        self.ymm_hi = [0; 16];
+    }
+
+    /// Read MMX register `mm(index)` (low 64 bits of physical x87 register `index`).
+    #[must_use]
+    pub fn mm_at(&self, index: usize) -> u64 {
+        self.x87[index & 7].to_bits()
+    }
+
+    /// Write MMX register `mm(index)` (aliases physical x87 register `index`).
+    pub fn set_mm_at(&mut self, index: usize, value: u64) {
+        self.x87[index & 7] = f64::from_bits(value);
+        self.x87_top = 0;
     }
 
     /// The guest GS segment base (this thread's TEB page).

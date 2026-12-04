@@ -235,6 +235,10 @@ pub struct Registers {
     pub gpr: [u64; 16],
     pub xmm: [u128; 16],
     pub nzcv: u64,
+    pub x87: [f64; 8],
+    pub x87_sw: u16,
+    pub x87_cw: u16,
+    pub mxcsr: u32,
 }
 
 /// Why the vCPU stopped.
@@ -979,16 +983,31 @@ impl Vm {
     }
 
     fn build_vector_stubs(&mut self) {
-        // `ldr`/`str qN, [x17, #N * 16]`, then `br x16` or `hvc`.
-        let moves = |base: u32| (0..16).map(move |n| base | (n << 10) | (17 << 5) | n);
+        // `ldr`/`str qN, [x17, #slot * 16]`, then `br x16` or `hvc`.
+        let q_at = |base: u32, reg: u32, slot: u32| base | (slot << 10) | (17 << 5) | reg;
+        let moves = |base: u32| (0..16_u32).map(move |n| q_at(base, n, n));
         let mut load: Vec<u32> = moves(0x3DC0_0000).collect();
         // `br x16` runs the unit at this stub's own EL; `eret` drops to EL0.
         load.push(if el0() { Self::ERET } else { 0xD61F_0200 });
         self.write_code(LOAD_VECTORS, &load);
+
+        // Save/restore `v0..v15` (slots 0..16), `v24..v31` (x87 st0..st7, slots 16..24),
+        // `v20` (x87 SW/CW, slot 24), and `v21` (MXCSR, slot 25).
         let mut save: Vec<u32> = moves(0x3D80_0000).collect();
+        for i in 0..8_u32 {
+            save.push(q_at(0x3D80_0000, 24 + i, 16 + i));
+        }
+        save.push(q_at(0x3D80_0000, 20, 24));
+        save.push(q_at(0x3D80_0000, 21, 25));
         save.push(0xD400_0002 | u32::from(VECTORS_SAVED) << 5);
         self.write_code(SAVE_VECTORS, &save);
+
         let mut load_only: Vec<u32> = moves(0x3DC0_0000).collect();
+        for i in 0..8_u32 {
+            load_only.push(q_at(0x3DC0_0000, 24 + i, 16 + i));
+        }
+        load_only.push(q_at(0x3DC0_0000, 20, 24));
+        load_only.push(q_at(0x3DC0_0000, 21, 25));
         load_only.push(0xD400_0002 | u32::from(VECTORS_LOADED) << 5);
         self.write_code(LOAD_ONLY_VECTORS, &load_only);
         // `ldr q0, [x17]; hvc #V0_LOADED` — writes `v0` alone without reading
@@ -1235,6 +1254,20 @@ impl Vm {
             bytes.copy_from_slice(self.upper_bytes(self.vector_area() + i * 16, 16));
             *value = u128::from_le_bytes(bytes);
         }
+        for (i, slot) in regs.x87.iter_mut().enumerate() {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(self.upper_bytes(self.vector_area() + (16 + i as u64) * 16, 8));
+            *slot = f64::from_bits(u64::from_le_bytes(bytes));
+        }
+        let mut words = [0; 16];
+        words.copy_from_slice(self.upper_bytes(self.vector_area() + 24 * 16, 16));
+        let sw = u64::from_le_bytes(words[0..8].try_into().unwrap_or([0; 8]));
+        let cw_xor = u64::from_le_bytes(words[8..16].try_into().unwrap_or([0; 8]));
+        regs.x87_sw = sw as u16;
+        regs.x87_cw = (cw_xor as u16) ^ 0x037F;
+        let mut mxcsr_bytes = [0; 8];
+        mxcsr_bytes.copy_from_slice(self.upper_bytes(self.vector_area() + 25 * 16, 8));
+        regs.mxcsr = (u64::from_le_bytes(mxcsr_bytes) as u32) ^ 0x1F80;
         Ok(regs)
     }
 
@@ -1312,18 +1345,39 @@ impl Vm {
         }
     }
 
-    /// Replace `v0`..`v15` (`xmm0`..`xmm15`) with `xmm`.
-    ///
-    /// FFI cannot pass a 16-byte vector register, so the values go through the
-    /// slot's vector area and a stub loads them; `x17` is scratch in the
-    /// translator's register map, so setting it is invisible to the guest.
+    /// Replace `v0`..`v15` (`xmm0`..`xmm15`) with `xmm`, resetting x87/MXCSR.
     pub fn set_xmm(&mut self, xmm: &[u128; 16]) -> Result<(), String> {
-        for (i, value) in (0_u32..).zip(xmm) {
-            let at = self.vector_area() + u64::from(i) * 16;
-            self.upper_bytes(at, 16)
+        self.set_fpu_state(xmm, &[0.0; 8], 0, 0x037F, 0x1F80)
+    }
+
+    /// Replace `v0`..`v15`, x87 stack (`v24`..`v31`), x87 SW/CW (`v20`), and MXCSR (`v21`).
+    pub fn set_fpu_state(
+        &mut self,
+        xmm: &[u128; 16],
+        x87: &[f64; 8],
+        x87_sw: u16,
+        x87_cw: u16,
+        mxcsr: u32,
+    ) -> Result<(), String> {
+        let base = self.vector_area();
+        for (i, value) in (0_u64..).zip(xmm) {
+            self.upper_bytes(base + i * 16, 16)
                 .copy_from_slice(&value.to_le_bytes());
         }
-        self.set(17, UPPER + self.vector_area())?;
+        for (i, value) in (0_u64..).zip(x87) {
+            let mut buf = [0_u8; 16];
+            buf[0..8].copy_from_slice(&value.to_bits().to_le_bytes());
+            self.upper_bytes(base + (16 + i) * 16, 16)
+                .copy_from_slice(&buf);
+        }
+        let mut words = [0_u8; 16];
+        words[0..8].copy_from_slice(&u64::from(x87_sw).to_le_bytes());
+        words[8..16].copy_from_slice(&u64::from(x87_cw ^ 0x037F).to_le_bytes());
+        self.upper_bytes(base + 24 * 16, 16).copy_from_slice(&words);
+        let mut mx = [0_u8; 16];
+        mx[0..8].copy_from_slice(&u64::from(mxcsr ^ 0x1F80).to_le_bytes());
+        self.upper_bytes(base + 25 * 16, 16).copy_from_slice(&mx);
+        self.set(17, UPPER + base)?;
         let reported = self.slice_reports;
         self.enter_stub(LOAD_ONLY_VECTORS)?;
         let loaded = matches!(self.resume()?, Exit::Call(VECTORS_LOADED, _));

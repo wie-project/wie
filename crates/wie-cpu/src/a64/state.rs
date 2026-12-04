@@ -80,16 +80,20 @@ impl Emitter {
         match mnemonic {
             // The interpreter keeps the reset state through these.
             M::Fninit | M::Finit | M::Fnclex | M::Wait => {}
-            // The values the interpreter reports.
-            M::Cpuid => {
-                for register in 0..4 {
-                    self.op(asm::mov(true, register, ZR));
-                }
-            }
+            M::Cpuid => self.cpuid(instr)?,
             M::Rdtsc => {
                 self.op(MRS_CNTVCT | A);
                 self.op(asm::mov(false, 0, A));
                 self.op(asm::bitfield(true, Bitfield::Unsigned, 2, A, 32, 63));
+            }
+            M::Xgetbv => {
+                // XCR0 (ECX == 0) = 0x7 (x87 | SSE | AVX); other indices return 0.
+                self.op(asm::mov(false, A, 1));
+                self.op(asm::mov(true, 0, ZR));
+                self.op(asm::mov(true, 2, ZR));
+                let done = self.forward(asm::cbnz(A));
+                asm::mov_imm(&mut self.code, 0, 0x7);
+                self.land(instr, done)?;
             }
             M::Ldmxcsr => {
                 self.point(instr)?;
@@ -614,5 +618,61 @@ impl Emitter {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Flag-free `cpuid` matching [`crate::exec::cpuid_leaf`].
+    fn cpuid(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+        // Snapshot input EAX (leaf) in `A`, ECX (subleaf) in `B`, zero RAX..RDX.
+        self.op(asm::mov(false, A, 0));
+        self.op(asm::mov(false, B, 1));
+        for reg in 0..4 {
+            self.op(asm::mov(true, reg, ZR));
+        }
+        let mut exits = Vec::with_capacity(5);
+        for &(leaf, check_subleaf0) in &[
+            (0_u32, false),
+            (1, false),
+            (7, true),
+            (0x8000_0000, false),
+            (0x8000_0001, false),
+        ] {
+            let (eax, ebx, ecx, edx) = crate::exec::cpuid_leaf(leaf, 0);
+            if leaf == 0 {
+                let skip = self.forward(asm::cbnz(A));
+                self.emit_cpuid_regs(eax, ebx, ecx, edx);
+                exits.push(self.forward(asm::B));
+                self.land(instr, skip)?;
+            } else {
+                asm::mov_imm(&mut self.code, T, u64::from(leaf));
+                self.op(asm::logic(true, Logic::Eor, T, A, T));
+                if check_subleaf0 {
+                    // Match only when `A == leaf && B == 0`.
+                    self.op(asm::logic(true, Logic::Orr, T, T, B));
+                }
+                let skip = self.forward(asm::cbnz(T));
+                self.emit_cpuid_regs(eax, ebx, ecx, edx);
+                exits.push(self.forward(asm::B));
+                self.land(instr, skip)?;
+            }
+        }
+        for site in exits {
+            self.land(instr, site)?;
+        }
+        Ok(())
+    }
+
+    fn emit_cpuid_regs(&mut self, eax: u32, ebx: u32, ecx: u32, edx: u32) {
+        if eax != 0 {
+            asm::mov_imm(&mut self.code, 0, u64::from(eax));
+        }
+        if ecx != 0 {
+            asm::mov_imm(&mut self.code, 1, u64::from(ecx));
+        }
+        if edx != 0 {
+            asm::mov_imm(&mut self.code, 2, u64::from(edx));
+        }
+        if ebx != 0 {
+            asm::mov_imm(&mut self.code, 3, u64::from(ebx));
+        }
     }
 }

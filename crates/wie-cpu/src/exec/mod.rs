@@ -8,11 +8,15 @@
 //! Low-level CPU arithmetic intentionally uses wrapping ops, truncating casts,
 //! and direct indexing of fixed-size buffers — clippy pedantic is not useful here.
 
+mod avx;
 mod cache;
 pub(crate) mod cas128;
+mod crypto;
 mod gpr;
+mod mmx;
 mod ops;
 mod sse;
+mod sse_ext;
 mod sse_types;
 mod string;
 mod x87;
@@ -295,6 +299,10 @@ fn execute_one(
     // that need next_ip; memory ops that fault restore RIP in `step`.
     regs.rip = next_ip;
 
+    if let Some(res) = mmx::try_exec(mem, regs, instr) {
+        return res;
+    }
+
     match instr.mnemonic() {
         // No-ops / PE userspace I/O stubs (no real ports).
         Mnemonic::Nop
@@ -361,6 +369,16 @@ fn execute_one(
         Mnemonic::Idiv => exec_div(mem, regs, instr, true),
         Mnemonic::Lzcnt => exec_lzcnt(mem, regs, instr),
         Mnemonic::Tzcnt => exec_tzcnt(mem, regs, instr),
+        Mnemonic::Popcnt => exec_popcnt(mem, regs, instr),
+        Mnemonic::Andn => exec_bmi_andn(mem, regs, instr),
+        Mnemonic::Bextr => exec_bmi_bextr(mem, regs, instr),
+        Mnemonic::Blsi | Mnemonic::Blsmsk | Mnemonic::Blsr => exec_bmi_single(mem, regs, instr),
+        Mnemonic::Bzhi => exec_bmi_bzhi(mem, regs, instr),
+        Mnemonic::Mulx => exec_bmi_mulx(mem, regs, instr),
+        Mnemonic::Pdep => exec_bmi_pdep(mem, regs, instr),
+        Mnemonic::Pext => exec_bmi_pext(mem, regs, instr),
+        Mnemonic::Rorx => exec_bmi_rorx(mem, regs, instr),
+        Mnemonic::Sarx | Mnemonic::Shlx | Mnemonic::Shrx => exec_bmi_shiftx(mem, regs, instr),
         // Bsr/Bsf: bit scan reverse / forward — ZF = (src == 0), dst undefined
         // on zero (written 0). The JIT lowers Bsr; iced needs both for
         // fallback blocks (mingw SDL2's video init uses Bsr).
@@ -725,11 +743,12 @@ fn execute_one(
 
         // Minimal stubs: enough for CRT init that queries the host.
         Mnemonic::Cpuid => {
-            // Leaf in EAX; return zeros (guest rarely depends on exact bits at PE entry).
-            regs.set_rax(0);
-            regs.set_gpr(3, 0); // RBX
-            regs.set_rcx(0);
-            regs.set_rdx(0);
+            let (eax, ebx, ecx, edx) =
+                cpuid_leaf(regs.rax() as u32, regs.rcx() as u32);
+            regs.set_rax(u64::from(eax));
+            regs.set_gpr(3, u64::from(ebx)); // RBX
+            regs.set_rcx(u64::from(ecx));
+            regs.set_rdx(u64::from(edx));
             Ok(())
         }
         Mnemonic::Rdtsc => {
@@ -810,7 +829,33 @@ fn execute_one(
         | Mnemonic::Fcomi
         | Mnemonic::Fcomip
         | Mnemonic::Fucomi
-        | Mnemonic::Fucomip => {
+        | Mnemonic::Fucomip
+        | Mnemonic::Fsin
+        | Mnemonic::Fcos
+        | Mnemonic::Fsincos
+        | Mnemonic::Fptan
+        | Mnemonic::Fpatan
+        | Mnemonic::F2xm1
+        | Mnemonic::Fyl2x
+        | Mnemonic::Fyl2xp1
+        | Mnemonic::Fscale
+        | Mnemonic::Fprem
+        | Mnemonic::Fprem1
+        | Mnemonic::Fxtract
+        | Mnemonic::Ftst
+        | Mnemonic::Fxam
+        | Mnemonic::Fcmovb
+        | Mnemonic::Fcmove
+        | Mnemonic::Fcmovbe
+        | Mnemonic::Fcmovu
+        | Mnemonic::Fcmovnb
+        | Mnemonic::Fcmovne
+        | Mnemonic::Fcmovnbe
+        | Mnemonic::Fcmovnu
+        | Mnemonic::Fdecstp
+        | Mnemonic::Fincstp
+        | Mnemonic::Ffree
+        | Mnemonic::Fnop => {
             if x87::exec_x87(mem, regs, instr)? {
                 Ok(())
             } else {
@@ -818,7 +863,36 @@ fn execute_one(
             }
         }
 
-        other => degrade_fallback(instr, other),
+        other => {
+            if let Some(res) = sse_ext::try_exec(mem, regs, instr) {
+                return res;
+            }
+            if let Some(res) = crypto::try_exec(mem, regs, instr) {
+                return res;
+            }
+            if let Some(res) = avx::try_exec(mem, regs, instr) {
+                return res;
+            }
+            degrade_fallback(instr, other)
+        }
+    }
+}
+
+/// Shared CPUID leaf/subleaf values advertised by both the interpreter and VM.
+#[must_use]
+pub(crate) fn cpuid_leaf(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    match (leaf, subleaf) {
+        // Max standard leaf = 7, vendor = "GenuineIntel".
+        (0, _) => (7, 0x756E_6547, 0x6C65_746E, 0x4965_6E69),
+        // Family/Model/Stepping (Haswell-class), SSE3/PCLMUL/SSSE3/FMA/CX16/SSE4.1/4.2/POPCNT/AES/XSAVE/OSXSAVE/AVX.
+        (1, _) => (0x0003_06C3, 0x0001_0800, 0x1E98_3203, 0x0788_8111),
+        // Extended features subleaf 0: BMI1 | AVX2 | BMI2 | SHA.
+        (7, 0) => (0, 0x2000_0128, 0, 0),
+        // Max extended leaf = 0x8000_0001.
+        (0x8000_0000, _) => (0x8000_0001, 0, 0, 0),
+        // Extended features: LAHF_LM | ABM(LZCNT) in ECX; NX | LM in EDX.
+        (0x8000_0001, _) => (0, 0, 0x0000_0021, 0x2010_0000),
+        _ => (0, 0, 0, 0),
     }
 }
 
@@ -980,6 +1054,234 @@ fn exec_lzcnt(
     };
     regs.set_flag(Rflags::CF, src == 0);
     regs.set_flag(Rflags::ZF, result == 0);
+    write_op(mem, regs, instr, 0, result)?;
+    Ok(())
+}
+
+/// POPCNT: count set bits in `src` (16/32/64-bit).
+/// ZF = (src == 0); CF/OF/SF/PF/AF are cleared.
+fn exec_popcnt(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 1)?;
+    let src = read_op(mem, regs, instr, 1)? & regs::size_mask(size);
+    let result = u64::from(src.count_ones());
+    regs.set_flag(Rflags::ZF, src == 0);
+    regs.set_flag(Rflags::CF, false);
+    regs.set_flag(Rflags::OF, false);
+    regs.set_flag(Rflags::SF, false);
+    regs.set_flag(Rflags::PF, false);
+    regs.set_flag(Rflags::AF, false);
+    write_op(mem, regs, instr, 0, result)?;
+    Ok(())
+}
+
+/// BMI1 ANDN: `dst = (!src1) & src2`. Sets SF/ZF, clears CF/OF.
+fn exec_bmi_andn(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let mask = regs::size_mask(size);
+    let bits = regs::size_bits(size);
+    let src1 = read_op(mem, regs, instr, 1)? & mask;
+    let src2 = read_op(mem, regs, instr, 2)? & mask;
+    let result = (!src1) & src2 & mask;
+    regs.set_flag(Rflags::ZF, result == 0);
+    regs.set_flag(Rflags::SF, (result & (1_u64 << (bits - 1))) != 0);
+    regs.set_flag(Rflags::CF, false);
+    regs.set_flag(Rflags::OF, false);
+    write_op(mem, regs, instr, 0, result)?;
+    Ok(())
+}
+
+/// BMI1 BEXTR: extract `len = src2[15:8]` bits starting at `start = src2[7:0]`.
+/// Sets ZF = (result == 0), clears CF/OF.
+fn exec_bmi_bextr(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let mask = regs::size_mask(size);
+    let bits = regs::size_bits(size);
+    let src1 = read_op(mem, regs, instr, 1)? & mask;
+    let ctrl = read_op(mem, regs, instr, 2)?;
+    let start = (ctrl & 0xff) as u32;
+    let len = ((ctrl >> 8) & 0xff) as u32;
+    let result = if start >= bits || len == 0 {
+        0
+    } else {
+        let shifted = src1 >> start;
+        if len >= bits {
+            shifted
+        } else {
+            shifted & ((1_u64 << len) - 1)
+        }
+    };
+    regs.set_flag(Rflags::ZF, result == 0);
+    regs.set_flag(Rflags::SF, (result & (1_u64 << (bits - 1))) != 0);
+    regs.set_flag(Rflags::CF, false);
+    regs.set_flag(Rflags::OF, false);
+    write_op(mem, regs, instr, 0, result)?;
+    Ok(())
+}
+
+/// BMI1 BLSI / BLSMSK / BLSR.
+fn exec_bmi_single(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let mask = regs::size_mask(size);
+    let bits = regs::size_bits(size);
+    let src = read_op(mem, regs, instr, 1)? & mask;
+    let (result, cf) = match instr.mnemonic() {
+        Mnemonic::Blsi => (src.isolate_lowest_one() & mask, src != 0),
+        Mnemonic::Blsmsk => ((src ^ src.wrapping_sub(1)) & mask, src == 0),
+        _ => ((src & src.wrapping_sub(1)) & mask, src == 0),
+    };
+    regs.set_flag(Rflags::ZF, result == 0);
+    regs.set_flag(Rflags::SF, (result & (1_u64 << (bits - 1))) != 0);
+    regs.set_flag(Rflags::CF, cf);
+    regs.set_flag(Rflags::OF, false);
+    write_op(mem, regs, instr, 0, result)?;
+    Ok(())
+}
+
+/// BMI2 BZHI: zero high bits starting at `index = src2[7:0]`.
+fn exec_bmi_bzhi(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let mask = regs::size_mask(size);
+    let bits = regs::size_bits(size);
+    let src = read_op(mem, regs, instr, 1)? & mask;
+    let index = (read_op(mem, regs, instr, 2)? & 0xff) as u32;
+    let (result, cf) = if index >= bits {
+        (src, true)
+    } else {
+        (src & ((1_u64 << index) - 1), false)
+    };
+    regs.set_flag(Rflags::ZF, result == 0);
+    regs.set_flag(Rflags::SF, (result & (1_u64 << (bits - 1))) != 0);
+    regs.set_flag(Rflags::CF, cf);
+    regs.set_flag(Rflags::OF, false);
+    write_op(mem, regs, instr, 0, result)?;
+    Ok(())
+}
+
+/// BMI2 MULX: unsigned multiply `EDX/RDX * src2` into `(op0 = hi, op1 = lo)`, no flags.
+fn exec_bmi_mulx(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let mask = regs::size_mask(size);
+    let bits = regs::size_bits(size);
+    let lhs = u128::from(regs.rdx() & mask);
+    let rhs = u128::from(read_op(mem, regs, instr, 2)? & mask);
+    let prod = lhs * rhs;
+    let lo = (prod as u64) & mask;
+    let hi = ((prod >> bits) as u64) & mask;
+    // Write lo first so `op0 == op1` receives the high half, per Intel SDM.
+    write_op(mem, regs, instr, 1, lo)?;
+    write_op(mem, regs, instr, 0, hi)?;
+    Ok(())
+}
+
+/// BMI2 PDEP: parallel bits deposit from `src1` according to `mask = src2`, no flags.
+fn exec_bmi_pdep(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let width_mask = regs::size_mask(size);
+    let mut src = read_op(mem, regs, instr, 1)? & width_mask;
+    let mut m = read_op(mem, regs, instr, 2)? & width_mask;
+    let mut out = 0_u64;
+    while m != 0 {
+        let lowest = m.isolate_lowest_one();
+        if src & 1 != 0 {
+            out |= lowest;
+        }
+        src >>= 1;
+        m &= m - 1;
+    }
+    write_op(mem, regs, instr, 0, out)?;
+    Ok(())
+}
+
+/// BMI2 PEXT: parallel bits extract from `src1` according to `mask = src2`, no flags.
+fn exec_bmi_pext(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let width_mask = regs::size_mask(size);
+    let src = read_op(mem, regs, instr, 1)? & width_mask;
+    let mut m = read_op(mem, regs, instr, 2)? & width_mask;
+    let mut out = 0_u64;
+    let mut bit = 1_u64;
+    while m != 0 {
+        let lowest = m.isolate_lowest_one();
+        if src & lowest != 0 {
+            out |= bit;
+        }
+        bit <<= 1;
+        m &= m - 1;
+    }
+    write_op(mem, regs, instr, 0, out)?;
+    Ok(())
+}
+
+/// BMI2 RORX: rotate right by immediate, no flags.
+fn exec_bmi_rorx(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let bits = regs::size_bits(size);
+    let src = read_op(mem, regs, instr, 1)? & regs::size_mask(size);
+    let count = u32::from(instr.immediate8()) & (bits - 1);
+    let result = if bits == 32 {
+        u64::from((src as u32).rotate_right(count))
+    } else {
+        src.rotate_right(count)
+    };
+    write_op(mem, regs, instr, 0, result)?;
+    Ok(())
+}
+
+/// BMI2 SARX / SHLX / SHRX: shift by `src2 & (width - 1)`, no flags.
+fn exec_bmi_shiftx(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let bits = regs::size_bits(size);
+    let src = read_op(mem, regs, instr, 1)? & regs::size_mask(size);
+    let count = (read_op(mem, regs, instr, 2)? as u32) & (bits - 1);
+    let result = match (instr.mnemonic(), bits) {
+        (Mnemonic::Shlx, 32) => u64::from((src as u32).wrapping_shl(count)),
+        (Mnemonic::Shlx, _) => src.wrapping_shl(count),
+        (Mnemonic::Shrx, 32) => u64::from((src as u32).wrapping_shr(count)),
+        (Mnemonic::Shrx, _) => src.wrapping_shr(count),
+        (Mnemonic::Sarx, 32) => u64::from(((src as u32) as i32).wrapping_shr(count) as u32),
+        (Mnemonic::Sarx, _) => (src as i64).wrapping_shr(count) as u64,
+        _ => 0,
+    };
     write_op(mem, regs, instr, 0, result)?;
     Ok(())
 }

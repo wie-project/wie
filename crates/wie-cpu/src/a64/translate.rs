@@ -380,9 +380,15 @@ impl Emitter {
         self.state(instr)
     }
 
-    /// [`Emitter::vector`], in the shape of the other lowerings.
-    fn vector_forms(&mut self, instr: &Instruction, _: LiveFlags) -> Result<(), TranslateError> {
+    /// [`Emitter::vector`], falling back to [`Emitter::sse_ext`] and [`Emitter::crypto`].
+    fn vector_forms(
+        &mut self,
+        instr: &Instruction,
+        flags_live: LiveFlags,
+    ) -> Result<(), TranslateError> {
         self.vector(instr)
+            .or_else(|_| self.sse_ext(instr, flags_live))
+            .or_else(|_| self.crypto(instr))
     }
 
     /// [`Emitter::general`], bridging `LiveFlags` to the general lowering's `bool`.
