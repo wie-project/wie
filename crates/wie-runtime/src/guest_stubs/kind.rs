@@ -54,6 +54,9 @@ pub(crate) enum GuestStubKind {
     FlsGetValue { table_va: u64, max_slots: u32 },
     /// `FlsSetValue`: RCX=index, RDX=value; returns TRUE. OOR → FALSE.
     FlsSetValue { table_va: u64, max_slots: u32 },
+    /// `TlsGetValue`: TEB slot of the running thread; indices past the TEB
+    /// slots jump to the host handler at `fallback_va`.
+    TlsGetValue { fallback_va: u64 },
     /// `__acrt_iob_func(ix)` → FILE* cookie (stdin/stdout/stderr).
     AcrtIobFunc,
     /// `GetSystemMetrics` / `GetSysColor`: load `u32` from table\[rcx\] if rcx < max.
@@ -144,6 +147,7 @@ impl GuestStubKind {
             Self::FlsSetValue { max_slots, .. } => {
                 encode_with(cfg, |ctx| ctx.encode_fls_set(max_slots))
             }
+            Self::TlsGetValue { fallback_va } => super::encode::encode_tls_get(fallback_va),
             Self::AcrtIobFunc => {
                 // mov eax, 0x68000000 ; shl ecx, 8 ; add eax, ecx ; ret
                 let mut buf = vec![0xb8, 0x00, 0x00, 0x00, 0x68];
@@ -194,6 +198,7 @@ impl GuestStubKind {
             Self::LoadZx32FromVa(_) => false,
             Self::LoadZx64FromVa(_) => false,
             Self::LoadLastError => false,
+            Self::TlsGetValue { .. } => true,
             Self::StoreLastError => false,
             Self::CopyU64FromVaToRcxPtr { .. } => true,
             Self::CopyU64FromVaToRcxPtrRetOne { .. } => true,
@@ -241,6 +246,7 @@ impl GuestStubKind {
             Self::ClockQpcFromCounter { .. } => false,
             Self::FlsGetValue { .. } => true,
             Self::FlsSetValue { .. } => true,
+            Self::TlsGetValue { .. } => false, // constant alias VA
             Self::AcrtIobFunc => false,
             Self::LoadU32FromTable { .. } => true,
             Self::SysColorBrush { .. } => true, // FAKE_SYSCOLOR_BRUSH_BASE constant — harmless re-classify
