@@ -6,6 +6,7 @@
 
 use ahash::AHashMap;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
+use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
 use super::asm::{self, Logic, Size};
@@ -91,6 +92,8 @@ pub struct Unit {
     pub entries: Vec<(u64, usize)>,
 }
 
+type GuardFixup = (usize, (Option<u32>, u16));
+
 pub(super) struct Emitter {
     pub(super) code: Vec<u32>,
     /// Cache word offset of `code[0]`.
@@ -98,19 +101,19 @@ pub(super) struct Emitter {
     /// Virtual address of the lookup table.
     table: u64,
     /// Branches to patch: index in `code`, guest target.
-    fixups: Vec<(usize, u64)>,
+    fixups: SmallVec<[(usize, u64); 32]>,
     /// Lookup misses to emit out of line: branch index, retry index.
-    misses: Vec<(usize, usize)>,
+    misses: SmallVec<[(usize, usize); 8]>,
     /// Guards to point at a fault stub: branch index, and the stub they need —
     /// the register the exit reports and its [`EXIT_INVALID_ACCESS`] immediate.
-    guards: Vec<(usize, (Option<u32>, u16))>,
+    guards: SmallVec<[GuardFixup; 8]>,
     /// Branches to an exit stub: branch index, and the (immediate, guest
     /// address) the stub will report. Used where the exit is not the whole
     /// instruction (`div`), so it cannot be emitted inline.
-    pub(super) exits: Vec<(usize, (u16, u64))>,
+    pub(super) exits: SmallVec<[(usize, (u16, u64)); 4]>,
     /// Constants to load from the pool at the end of the unit: the `ldr` site
     /// and the value. One pool word pair per distinct value, never executed.
-    literals: Vec<(usize, u64)>,
+    literals: SmallVec<[(usize, u64); 16]>,
     /// Whether the instruction currently being emitted has live `PF`/`AF`
     /// shadow flags (set per instruction from `analyze_flags`).
     shadow_is_live: bool,
@@ -147,7 +150,7 @@ fn discover(
     let limit = unit_limit();
     let mut insns: Vec<(u64, Instruction)> = Vec::with_capacity(limit.min(128));
     let mut index: AHashMap<u64, u32> = AHashMap::with_capacity(limit.min(128));
-    let mut work = vec![entry];
+    let mut work: SmallVec<[u64; 64]> = smallvec![entry];
     while let Some(ip) = work.pop() {
         // What is left over is looked up, like any untranslated target.
         if insns.len() == limit {
@@ -693,11 +696,11 @@ fn emit_unit(
         code: Vec::with_capacity((insns.len() * 3).min(UNIT_WORDS + 128)),
         at: spec.at,
         table: spec.table,
-        fixups: Vec::new(),
-        misses: Vec::new(),
-        guards: Vec::new(),
-        exits: Vec::new(),
-        literals: Vec::new(),
+        fixups: SmallVec::new(),
+        misses: SmallVec::new(),
+        guards: SmallVec::new(),
+        exits: SmallVec::new(),
+        literals: SmallVec::new(),
         shadow_is_live: false,
         ip: spec.entry,
     };
@@ -705,8 +708,8 @@ fn emit_unit(
     // The entry is the word the host jumps to, so its block is emitted first and
     // the rest follow in address order: a unit that runs out of its word budget
     // leaves later blocks to lookups, never the one it was asked to translate.
-    let mut order: Vec<usize> = Vec::with_capacity(insns.len());
-    let mut first = vec![false; insns.len()];
+    let mut order: SmallVec<[usize; 128]> = SmallVec::with_capacity(insns.len());
+    let mut first: SmallVec<[bool; 128]> = smallvec![false; insns.len()];
     let mut ip = spec.entry;
     while let Some(&idx) = discovered.index.get(&ip) {
         let idx = idx as usize;
@@ -763,7 +766,7 @@ fn emit_unit(
             e.misses.truncate(start.2);
             e.guards.truncate(start.3);
             e.exits.truncate(start.4);
-            e.literals.retain(|&(site, _)| site < start.0);
+            e.literals.retain(|&mut (site, _)| site < start.0);
         }
         if !lowered {
             refused = true;
