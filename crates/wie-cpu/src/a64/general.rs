@@ -1312,19 +1312,21 @@ impl Emitter {
         // The shapes compiled code makes are one divide: a zero high half
         // (`xor edx, edx`) and, signed, the sign extension of `rax` (`cqo`)
         // by anything but -1, whose one overflow the long path reports.
-        let long = if signed {
+        let mut long: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+        if signed {
             self.op(asm::bitfield(true, Bitfield::Signed, T, RAX, 63, 63));
             self.alu_reg(Logic::Eor, T, T, RDX);
             let wide = self.forward(asm::cbnz(T));
             self.add_imm(T, B, 1);
             let minus_one = self.forward(asm::cbz(T));
             self.op(asm::sdiv(true, C, RAX, B));
-            vec![wide, minus_one]
+            long.push(wide);
+            long.push(minus_one);
         } else {
             let wide = self.forward(asm::cbnz(RDX));
             self.op(asm::udiv(true, C, RAX, B));
-            vec![wide]
-        };
+            long.push(wide);
+        }
         self.op(asm::msub(true, RDX, C, B, RAX));
         self.op(asm::mov(true, RAX, C));
         let done = self.forward(asm::B);

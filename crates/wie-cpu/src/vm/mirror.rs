@@ -148,10 +148,10 @@ impl Mirror {
             _ => return Ok(false),
         }
         let from = va & !(FAULT_AROUND - 1);
-        let around = (from..from.saturating_add(FAULT_AROUND))
+        let around: smallvec::SmallVec<[u64; 64]> = (from..from.saturating_add(FAULT_AROUND))
             .step_by(PAGE as usize)
-            .filter(|&at| at == page || !self.pages.contains_key(&at));
-        let around: Vec<u64> = around.collect();
+            .filter(|&at| at == page || !self.pages.contains_key(&at))
+            .collect();
         self.apply(vm, mem, around.into_iter())?;
         Ok(true)
     }

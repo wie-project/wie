@@ -48,16 +48,12 @@ impl Emitter {
         if a.segment {
             // The base is a runtime value, so it goes through `ADDR` — which the
             // exit paths only use between instructions.
-            let mut parts = Vec::with_capacity(2);
-            if let Some(base) = a.base {
-                parts.push((base, 0));
-            }
-            if let Some(index) = a.index {
-                parts.push(index);
-            }
             asm::mov_imm(&mut self.code, ADDR, a.disp as u64);
-            for (reg, shift) in parts {
-                self.op(asm::add_sub(true, false, false, ADDR, ADDR, reg, shift));
+            if let Some(base) = a.base {
+                self.op(asm::add_sub(true, false, false, ADDR, ADDR, base, 0));
+            }
+            if let Some((index, shift)) = a.index {
+                self.op(asm::add_sub(true, false, false, ADDR, ADDR, index, shift));
             }
             self.op(asm::add_sub(true, false, false, ADDR, ADDR, SEG, 0));
             self.guard(None, 1 << size as u32, load);

@@ -861,7 +861,8 @@ impl VmCpu {
         self.units += 1;
         let seg_idx = at / self.segment_words;
         let segment = &mut self.segment[seg_idx];
-        let mut unit_origins: Vec<(usize, u64)> = Vec::with_capacity(len);
+        let mut unit_origins: smallvec::SmallVec<[(usize, u64); 128]> =
+            smallvec::SmallVec::with_capacity(len);
         for (ip, word) in unit.entries {
             self.translated.insert(ip, (word, len));
             segment.push(ip);

@@ -2,6 +2,7 @@
 
 use ahash::AHashMap;
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind};
+use smallvec::{SmallVec, smallvec};
 
 use super::asm::Cond;
 
@@ -142,14 +143,17 @@ const NONE: u32 = u32::MAX - 1;
 /// Anything whose successor is not in `code` (`call`, `ret`, indirect
 /// branches, an edge into another unit) counts as reading all five bits, so
 /// flags are live at every unit boundary.
-pub(super) fn analyze_flags(code: &[(u64, Instruction)], index: &AHashMap<u64, u32>) -> Vec<u8> {
+pub(super) fn analyze_flags(
+    code: &[(u64, Instruction)],
+    index: &AHashMap<u64, u32>,
+) -> SmallVec<[u8; 128]> {
     // iced's `RflagsBits` are *not* `RFLAGS` bit positions: `PF` is 0x20 and
     // `AF` is 0x8 (0x4 is `ZF`).
     const PF_AF: u32 = 0x20 | 0x8;
     const EXIT_MASK: u8 = LiveFlags::ALL.0 | SHADOW_BIT;
 
     let lookup = |at: u64| index.get(&at).copied().unwrap_or(EXIT);
-    let nodes: Vec<Node> = code
+    let nodes: SmallVec<[Node; 128]> = code
         .iter()
         .map(|(_, instr)| {
             let (next, straight) = match instr.flow_control() {
@@ -180,8 +184,8 @@ pub(super) fn analyze_flags(code: &[(u64, Instruction)], index: &AHashMap<u64, u
         })
         .collect();
 
-    let mut live_in = vec![0_u8; nodes.len()];
-    let mut live_out = vec![0_u8; nodes.len()];
+    let mut live_in: SmallVec<[u8; 128]> = smallvec![0_u8; nodes.len()];
+    let mut live_out: SmallVec<[u8; 128]> = smallvec![0_u8; nodes.len()];
     let mut changed = true;
     while changed {
         changed = false;

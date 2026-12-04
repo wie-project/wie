@@ -9,6 +9,7 @@ description = "WIE CPU engine trait and backends (Hypervisor VM default; Craneli
 [dependencies]
 thiserror.workspace = true
 ahash.workspace = true
+smallvec = "1.15"
 papaya.workspace = true
 tracing.workspace = true
 libc = "0.2"
