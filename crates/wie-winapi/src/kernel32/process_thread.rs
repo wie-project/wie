@@ -667,6 +667,44 @@ fn write_process_information(
     .context("failed to write PROCESS_INFORMATION")
 }
 
+/// Whether this spawn is `cmd /c cls`, which a CRT's `system("cls")` runs.
+///
+/// WIE ships no `cmd.exe`, so this one command runs on the host.
+fn is_cmd_cls(module: &str, args: &[String]) -> bool {
+    let base = module.rsplit(['\\', '/']).next().unwrap_or(module);
+    (base.eq_ignore_ascii_case("cmd") || base.eq_ignore_ascii_case("cmd.exe"))
+        && matches!(args, [flag, command]
+            if flag.eq_ignore_ascii_case("/c") && command.eq_ignore_ascii_case("cls"))
+}
+
+/// Clear the screen and hand back an already-finished child process.
+fn finish_cmd_cls(
+    ctx: &mut HandlerContext<'_>,
+    process_information_va: u64,
+) -> Result<WinApiHandlerResult> {
+    /// Outside the range real child pids are drawn from.
+    const CLS_PID: u32 = 0xFFFF_FFF0;
+    // Held until the next frame boundary, so the clear and the frame drawn
+    // after it reach the terminal in one write and the cursor never shows
+    // between them.
+    ctx.state.flush_console();
+    crate::console::api::emit_text_from_bytes(&mut *ctx.state, b"\x1b[H\x1b[2J");
+    let (process, process_object) = ctx.state.kernel.sync.register_process(CLS_PID);
+    let (thread, thread_object) = ctx.state.kernel.sync.register_detached_thread(CLS_PID);
+    process_object.finish(0);
+    thread_object.finish(0);
+    write_process_information(
+        ctx.engine,
+        process_information_va,
+        process,
+        thread,
+        CLS_PID,
+        CLS_PID,
+    )?;
+    ctx.state.process.last_error = 0;
+    ctx.finish(1)
+}
+
 /// Shared `CreateProcessW` / `CreateProcessA` body.
 ///
 /// The handler runs in TWO entries around the spawn, mirroring the
@@ -755,6 +793,10 @@ fn create_process_common(
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return ctx.finish(0);
     };
+
+    if is_cmd_cls(&app_guest_path, &tokens) {
+        return finish_cmd_cls(ctx, process_information_va);
+    }
 
     let qualified = qualify_child_guest_path(&app_guest_path);
     let Some(mapped) = crate::vfs::guest_path_to_host(&state.file_io.volumes, &qualified) else {
