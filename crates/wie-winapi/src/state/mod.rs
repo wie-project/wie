@@ -1185,6 +1185,18 @@ impl WinApiState {
         crate::port::Scheduler::new(&mut self.kernel.sync)
     }
 
+    /// Whether `tid` must stop because another thread is exiting the process.
+    #[must_use]
+    pub fn is_thread_stopping(&self, tid: u32) -> bool {
+        self.kernel.sync.stops_thread(tid)
+    }
+
+    /// The exit code a worker passed to `ExitProcess`, if one did.
+    #[must_use]
+    pub fn worker_exit_code(&self) -> Option<u32> {
+        self.kernel.sync.exit_code()
+    }
+
     /// Whether `ExitProcess` has been requested.
     ///
     /// On `WinApiState` rather than on the [`Self::scheduler`] handle because
