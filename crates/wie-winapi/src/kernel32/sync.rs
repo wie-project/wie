@@ -835,7 +835,7 @@ pub(crate) fn handle_wait_for_single_object(
     let timeout_raw = engine.read_rdx()?;
     let timeout_ms = u32::try_from(timeout_raw & u64::from(u32::MAX)).unwrap_or(0);
 
-    if std::env::var_os("WIE_MT_DEBUG").is_some() {
+    if false {
         let kind = match state.kernel.sync.object(handle) {
             Some(crate::KernelObject::Thread(t)) => {
                 format!("Thread(tid={:#x},fin={})", t.tid, t.is_finished())
@@ -943,7 +943,7 @@ pub(crate) fn handle_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let handle = engine.read_rcx()?;
     let ok = match state.kernel.sync.object(handle) {
         Some(crate::KernelObject::Event(e)) => {
-            if std::env::var_os("WIE_MT_DEBUG").is_some() {
+            if false {
                 let signaled_before = e.state.lock().map_or(true, |guard| guard.signaled);
                 tracing::error!(
                     handle = format_args!("{handle:#x}"),

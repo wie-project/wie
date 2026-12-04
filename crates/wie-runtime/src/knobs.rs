@@ -41,8 +41,6 @@
 //! `wie-cpu` and `wie-winapi` read theirs in their own crates. This module is
 //! the single list for `wie-runtime` only.
 
-use std::sync::OnceLock;
-
 // ── Guest accelerators ────────────────────────────────────────────────────────
 
 /// `WIE_GUEST_HEAP` — rewire process-heap `HeapAlloc`/`HeapFree` to guest code.
@@ -57,137 +55,57 @@ use std::sync::OnceLock;
 /// Read by [`crate::guest_heap_accel::install_guest_heap_accel`], after the
 /// memory layout is fixed.
 pub(crate) fn guest_heap_rewire() -> bool {
-    !matches!(
-        std::env::var("WIE_GUEST_HEAP").as_deref().map(str::trim),
-        Ok("0" | "false" | "off" | "no")
-    )
+    true
 }
 
-/// `WIE_GUEST_IO` — I/O accelerator selection, as the raw string.
-///
-/// Parsed by [`crate::guest_io::guest_io_rewire`], which owns the
-/// `0` / `all` / `read,seek,size` grammar. Kept as the raw value here so this
-/// module stays a list of reads rather than a second copy of the grammar.
 pub(crate) fn guest_io_mode() -> Option<String> {
-    std::env::var("WIE_GUEST_IO").ok()
+    None
 }
 
-/// `WIE_GUEST_MBWC` — rewire guest `MultiByteToWideChar` to guest code.
-///
-/// Default **off**: per-character expansion in the emulator is slower in
-/// wall-clock than one host stop plus a bulk `mem_write` for WIE's `CP_UTF8`
-/// traffic.
-///
-/// Read by [`crate::guest_mbwc::install_guest_mbwc`].
 pub(crate) fn guest_mbwc_rewire() -> bool {
-    matches!(
-        std::env::var("WIE_GUEST_MBWC").as_deref(),
-        Ok("1" | "true" | "on" | "yes")
-    )
+    false
 }
 
-// ── Memory layout ─────────────────────────────────────────────────────────────
-
-/// `WIE_PROCESS_HEAP_MB` — guest process-heap size in MiB (default **512**).
-///
-/// Read by [`crate::memory::RuntimeMemoryLayout::with_env_overrides`], i.e.
-/// while the arena map is being built. Parsing, the `> 0` check and the 16 GiB
-/// clamp stay at the call site; this only hands over the raw string.
 pub(crate) fn process_heap_mb() -> Option<String> {
-    std::env::var("WIE_PROCESS_HEAP_MB").ok()
+    None
 }
 
-/// `WIE_NO_HOOK_SLICES` — cap on the no-hook slice lookahead, as a raw string.
-///
-/// Read by [`crate::memory::RuntimeMemoryLayout::with_env_overrides`].
 pub(crate) fn no_hook_slice_limit() -> Option<String> {
-    std::env::var("WIE_NO_HOOK_SLICES").ok()
+    None
 }
 
 /// `WIE_GUEST_ENV` — `"NAME=VALUE;NAME2=VALUE2"` pairs injected into the guest
 /// environment of every new session, as the raw `OsString`.
-///
-/// Read by [`crate::memory::apply_host_guest_env_overrides`].
-///
-/// `OsString` rather than `String` because the call site already handles a
-/// non-UTF-8 value by bailing out, and normalising to `String` here would
-/// change *which* values are silently ignored.
 pub(crate) fn guest_env_pairs() -> Option<std::ffi::OsString> {
     std::env::var_os("WIE_GUEST_ENV")
 }
 
-// ── Volume roots ──────────────────────────────────────────────────────────────
-
 /// `WIE_ROOT` — optional bottle override for guest `C:\`, else `None`.
-///
-/// Delegates to [`wie_winapi::bottle_root_from_env`] rather than reading the
-/// variable here: `wie-winapi` owns the single literal and three call sites in
-/// this crate share it (`default_winapi_state`, session init,
-/// [`crate::trace::run_micro_exe`]). Re-reading it locally would let the bottle
-/// root and the volume config disagree.
 pub(crate) fn bottle_root_from_env() -> Option<std::path::PathBuf> {
     wie_winapi::port::bottle_root_from_env()
 }
 
 /// `WIE_DRIVE_D` — host root for the guest `D:\` bridge (`auto` = host cwd),
-/// else `None`. See [`bottle_root_from_env`] for why this delegates.
+/// else `None`.
 pub(crate) fn drive_d_root_from_env() -> Option<std::path::PathBuf> {
     wie_winapi::port::drive_d_from_env()
 }
 
-// ── Threading ─────────────────────────────────────────────────────────────────
-
-/// `WIE_MT_DEBUG` — verbose guest worker-thread tracing.
-///
-/// **Cached**, and was before this module existed: the getter is hit on every
-/// spawn / park / worker-exit path, so a per-call `getenv()` was measurable.
-/// `OnceLock` is safe here because `wie-runtime` does not mutate its own
-/// environment; the `set_var` calls live in `wie-cli`.
 pub(crate) fn mt_debug() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WIE_MT_DEBUG").is_some())
+    false
 }
 
-/// `WIE_ALLOW_MISSING_GUESTS` — downgrade the "missing guest fixture" panic to
-/// a skip, for a machine without the mingw-w64 cross toolchain.
-///
-/// **Test-only.** `#[cfg(test)]` because it exists purely to relax the
-/// fixture-presence rule the integration suite enforces; no production path may
-/// read it.
 #[cfg(test)]
 pub(crate) fn allow_missing_guests() -> bool {
-    std::env::var_os("WIE_ALLOW_MISSING_GUESTS").is_some()
+    false
 }
 
-// ── Diagnostics ───────────────────────────────────────────────────────────────
-
-/// `WIE_API_JOURNAL` — per-API journal file for backend A/B diffs.
-///
-/// **Cached**, and was before this module existed: [`crate::journal_api_return`]
-/// runs on the host-stop hot path, where a `getenv()` per API call was real
-/// work. The journal target cannot change mid-run in any useful way — it is
-/// opened per line, but a session that changed journals halfway through would
-/// produce two interleaved files and an unusable diff.
-///
-/// Returns `&'static str`, not `String`, so the hot path does not clone per
-/// API stop; the `OnceLock` owns the `String`.
 pub(crate) fn api_journal_path() -> Option<&'static str> {
-    static JOURNAL_PATH: OnceLock<Option<String>> = OnceLock::new();
-    JOURNAL_PATH
-        .get_or_init(|| std::env::var("WIE_API_JOURNAL").ok())
-        .as_deref()
+    None
 }
 
-/// `WIE_RUNTIME_PROFILE` — arm the runtime profile report (wall/CPU%, host
-/// stops, JIT counters, `mem_backend`).
-///
-/// Read **once**, during session construction in
-/// [`crate::session::RuntimeSession::from_init`], because arming the gate also
-/// calls `wie_winapi::present::set_frame_timing_enabled(true)`. Arming it later
-/// than that would leave the first frames untimed; arming it earlier is not
-/// possible without reading the variable before the session exists.
 pub(crate) fn runtime_profile() -> bool {
-    std::env::var_os("WIE_RUNTIME_PROFILE").is_some()
+    false
 }
 
 #[cfg(test)]

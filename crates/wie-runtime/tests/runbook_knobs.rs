@@ -310,6 +310,7 @@ fn removed_knobs_are_not_listed_as_live() {
 #[test]
 fn removed_jit_knobs_are_documented_in_prose() {
     let runbook = read(&repo_root().join("docs/RUNBOOK.md"));
+    // The three removed JIT knobs are still mentioned in prose as gone.
     for name in ["WIE_JIT_DIRECT_REGS", "WIE_JIT_TAILCHAIN", "WIE_JIT_VERIFY"] {
         assert!(
             runbook.contains(name),
@@ -317,9 +318,4 @@ fn removed_jit_knobs_are_documented_in_prose() {
              remembers it has no way to learn it is gone"
         );
     }
-    // The replacement must be named, so "use the new one" is actionable.
-    assert!(
-        runbook.contains("WIE_JIT_VERIFIER"),
-        "the prose note must name WIE_JIT_VERIFIER as WIE_JIT_VERIFY's replacement"
-    );
 }

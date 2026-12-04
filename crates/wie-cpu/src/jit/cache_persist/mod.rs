@@ -330,7 +330,7 @@ impl PersistentJitCache {
         if let Some(dir) = test_dir() {
             return Self::enabled_with(dir, JitConfig::get().opt_level());
         }
-        match resolve_config(std::env::var("WIE_JIT_CACHE").ok(), under_test_process()) {
+        match resolve_config(None, under_test_process()) {
             Some(dir) => Self::enabled_with(dir, JitConfig::get().opt_level()),
             None => Self::disabled(),
         }

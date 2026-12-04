@@ -462,7 +462,7 @@ pub fn run_micro(path: &Path, options: MicroRunOptions<'_>) -> Result<()> {
     const HEAD: usize = 32;
     const TAIL: usize = 32;
     let events = &summary.run.events;
-    let force_full = std::env::var_os("WIE_API_TRACE").is_some();
+    let force_full = false;
     if force_full || events.len() <= HEAD + TAIL {
         for event in events {
             tracing::debug!(
@@ -573,10 +573,6 @@ pub fn run_until_yield(path: &Path, max_api: usize, bottle_root: Option<&Path>) 
     // threads could observe a torn environment. This runs on the main thread
     // before any guest/worker threads spawn and before the runtime reads
     // `WIE_IDLE`, so no other thread accesses the environment concurrently.
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::set_var("WIE_IDLE", "park");
-    }
     let summary = wie_runtime::run_persistent_until_yield_with_options(
         &prepared.staged.run_path,
         max_api,
@@ -667,11 +663,6 @@ pub fn run_console_interactive(
     // The guest's frame loop is Sleep + input poll, so Sleep(n>0) must park
     // the host or the loop spins at 100% CPU. Same rationale (and SAFETY
     // comment) as `run_until_yield`: main thread, before any guest thread.
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::set_var("WIE_IDLE", "park");
-    }
-
     let mut session = wie_runtime::RuntimeSession::new_with_options(
         &prepared.staged.run_path,
         MessageQueueIdlePolicy::YieldOnIdle,

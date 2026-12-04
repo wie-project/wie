@@ -179,11 +179,8 @@ fn vfs_roundtrip_custom_paths_via_guest_flags() {
 /// Optional live check against a real macOS user dir when WIE_VFS_DOWNLOADS=1.
 /// Seeds ~/Downloads/wie_vfs_in.txt, runs PE with --drive-d ~/Downloads, checks out file.
 #[test]
+#[ignore = "touches real ~/Downloads"]
 fn vfs_roundtrip_optional_real_downloads() {
-    if std::env::var_os("WIE_VFS_DOWNLOADS").is_none() {
-        eprintln!("skip: set WIE_VFS_DOWNLOADS=1 to exercise real ~/Downloads");
-        return;
-    }
     let Some(pe) = micro_exe("vfs_roundtrip.exe") else {
         return; // fixture absent: already reported (see tests/common/mod.rs)
     };

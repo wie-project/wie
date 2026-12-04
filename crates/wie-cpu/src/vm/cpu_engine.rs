@@ -164,88 +164,37 @@ const SHADOW_FLAGS: u32 = 20;
 /// Host register holding the guest's segment base (`translate::SEG`).
 const SEGMENT_BASE: u32 = 22;
 
-/// Words of translated code the cache holds: the real limit unless
-/// `WIE_VM_CACHE_WORDS` says otherwise.
 fn cache_limit(vm: &Vm) -> usize {
-    std::env::var("WIE_VM_CACHE_WORDS")
-        .ok()
-        .and_then(|words| words.parse::<usize>().ok())
-        .unwrap_or_else(|| vm.code_capacity())
+    vm.code_capacity()
 }
 
-/// How many segments the cache is split into: `WIE_VM_SEGMENTS` if set, else
-/// enough that each holds at most [`SEGMENT_WORDS`].
 fn segment_count(limit: usize) -> usize {
-    std::env::var("WIE_VM_SEGMENTS")
-        .ok()
-        .and_then(|n| n.parse::<usize>().ok())
-        .unwrap_or_else(|| limit.div_ceil(SEGMENT_WORDS))
-        .clamp(1, 64)
+    limit.div_ceil(SEGMENT_WORDS).clamp(1, 64)
 }
 
-/// `WIE_VM_WATCH=<0..15>` appends one guest register to every trace line.
 fn watch() -> Option<u32> {
-    static REG: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *REG.get_or_init(|| {
-        std::env::var("WIE_VM_WATCH")
-            .ok()
-            .and_then(|n| n.parse::<u32>().ok())
-            .filter(|n| *n < 16)
-    })
+    None
 }
 
-/// `WIE_VM_STATS=1` tallies the mnemonics the fallback had to run.
 pub(crate) fn stats() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WIE_VM_STATS").is_some())
+    false
 }
 
-/// `WIE_VM_REGS=1` dumps `R <rip> <16 GPRs>` at every unit entry, in the form
-/// the iced engine's `WIE_ICED_REGS` dumps at every step: diffing the two
-/// streams finds the first unit whose entry state the two engines disagree on,
-/// which names the instruction that was translated wrong.
 fn regs_dump() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WIE_VM_REGS").is_some())
+    false
 }
 
-/// `WIE_VM_WATCH_MEM=<hex>` appends the 8 bytes at that guest address to every
-/// trace line: a value that turns wrong shows up as the unit that wrote it.
 fn watch_mem() -> Option<u64> {
-    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| {
-        std::env::var("WIE_VM_WATCH_MEM")
-            .ok()
-            .and_then(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
-    })
+    None
 }
 
-/// `WIE_VM_TRACE=1` prints every unit entry, every exit with its reason and the
-/// guest registers the reason depends on, and the state at a shadow-stack
-/// guard. It is the only way to see inside translated code, so it stays.
 fn trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WIE_VM_TRACE").is_some())
+    false
 }
 
-/// The slice deadline, in ms: how long one guest run may go without an exit
-/// before its vCPU's virtual timer cuts it ([`Vm::arm_slice`]).
-///
-/// A loop with no exit defeats the pump's instruction budget, SIGINT and
-/// profilers alike, because all three only run between exits.
-///
-/// **10 ms, not 50.** The pump refreshes the in-guest clock table on every
-/// leg (`prepare_quantum`), so a guest that waits on that clock — DOOM Retro's
-/// frame limiter — cannot advance until the leg ends: at 50 ms it overslept by
-/// up to 50 ms a frame and held 6.5 fps, and at 10 ms the same run holds 15–16.
-/// The cost is a pump visit every 10 ms, ~2 µs each. `WIE_VM_PREEMPT=0`
-/// restores run-to-completion; any other integer is the slice in ms.
+/// 10 ms preemption slice so guest timers/pump stay responsive.
 fn preemption_slice() -> Option<u64> {
-    static SLICE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *SLICE.get_or_init(|| match std::env::var("WIE_VM_PREEMPT") {
-        Err(_) => Some(10),
-        Ok(value) => value.parse::<u64>().ok().filter(|&ms| ms > 0),
-    })
+    Some(10)
 }
 
 /// An engine that could not arm its first slice runs without preemption rather
@@ -1224,17 +1173,8 @@ impl CpuEngine for VmCpu {
         /// `mprotect`s per large arena (~3 ms for 2 GiB of address space), and
         /// the next host touch re-faults only the pages it needs.
         const INTERVAL_MS: u64 = 1000;
-        static ENABLED: OnceLock<bool> = OnceLock::new();
         static LAST_MS: AtomicU64 = AtomicU64::new(0);
         static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-        if !*ENABLED.get_or_init(|| {
-            !matches!(
-                std::env::var("WIE_HOST_RECLAIM").as_deref().map(str::trim),
-                Ok("0" | "false" | "off" | "no")
-            )
-        }) {
-            return 0;
-        }
         let now = u64::try_from(
             EPOCH
                 .get_or_init(std::time::Instant::now)

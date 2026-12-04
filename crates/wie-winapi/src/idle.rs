@@ -41,9 +41,6 @@ impl IdlePolicy {
     /// or [`should_park_sleep`]; Sleep parking is controlled entirely by [`IdlePolicy::Park`].
     #[must_use]
     pub fn from_env_for(ctx: IdleContext) -> Self {
-        if let Some(p) = parse_wie_idle() {
-            return p;
-        }
         match ctx {
             IdleContext::Micro => Self::Yield,
             IdleContext::Persistent => Self::Park,
@@ -73,10 +70,10 @@ impl IdlePolicy {
     }
 }
 
-/// Hard cap for a single `Sleep` park (ms). Default 60_000.
+/// Hard cap for a single `Sleep` park (ms).
 #[must_use]
 pub fn idle_sleep_cap_ms() -> u64 {
-    parse_u64_env("WIE_IDLE_CAP_MS").unwrap_or(60_000).max(1)
+    60_000
 }
 
 /// Duration for `Sleep(requested_ms)` under park policy (after cap).
@@ -98,25 +95,6 @@ pub fn apply_sleep(policy: IdlePolicy, milliseconds: u64) {
     if policy.should_park_sleep() {
         std::thread::sleep(sleep_park_duration(milliseconds));
     }
-}
-
-fn parse_wie_idle() -> Option<IdlePolicy> {
-    let v = std::env::var("WIE_IDLE").ok()?;
-    if v.eq_ignore_ascii_case("busy") || v == "0" || v.eq_ignore_ascii_case("off") {
-        Some(IdlePolicy::Busy)
-    } else if v.eq_ignore_ascii_case("park") || v == "1" || v.eq_ignore_ascii_case("true") {
-        Some(IdlePolicy::Park)
-    } else if v.eq_ignore_ascii_case("yield") {
-        Some(IdlePolicy::Yield)
-    } else {
-        None
-    }
-}
-
-/// [`WIE_HOST_SLEEP=1`] is **deprecated** and no longer parsed.
-/// Sleep parking is now controlled entirely by [`IdlePolicy::Park`].
-fn parse_u64_env(name: &str) -> Option<u64> {
-    std::env::var(name).ok()?.parse().ok()
 }
 
 #[cfg(test)]

@@ -991,7 +991,8 @@ fn hoisted_guard_instruction_counts() {
     let today_slot = build(Shape::Today, Origin::Slot, 8, false, false);
     let hoist_pin = build(Shape::Hoisted, Origin::Pin, 8, false, false);
     let hoist_slot = build(Shape::Hoisted, Origin::Slot, 8, false, false);
-    if let Ok(dir) = std::env::var("WIE_HOIST_DUMP") {
+    if false {
+        let dir = "";
         for (name, p) in [
             ("today_pin", &today_pin),
             ("today_slot", &today_slot),

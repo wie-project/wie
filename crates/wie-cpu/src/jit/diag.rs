@@ -47,7 +47,7 @@ fn entry_counts_enabled() -> bool {
 /// to be printed, and costs one relaxed `OnceLock` load when it is not.
 pub(crate) fn profile_gate_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WIE_RUNTIME_PROFILE").is_some())
+    *ON.get_or_init(|| false)
 }
 
 /// Count one entry to the compiled block at `rip`.

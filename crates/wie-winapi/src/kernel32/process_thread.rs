@@ -196,7 +196,7 @@ pub fn handle_resume_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let handle = engine.read_rcx()?;
     // Previous suspend count: 1 if we had it suspended, 0 if already running, -1 on error.
     if let Some(spawn) = state.kernel.sync.suspended_spawns.remove(&handle) {
-        if std::env::var_os("WIE_MT_DEBUG").is_some() {
+        if false {
             let pending_after = state.kernel.sync.pending_spawns.len().saturating_add(1);
             tracing::error!(
                 handle = format_args!("{handle:#x}"),
@@ -345,17 +345,10 @@ pub fn handle_suspend_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     ctx.finish(u64::from(prev))
 }
 pub(crate) fn mt_create_thread_enabled() -> bool {
-    !matches!(
-        std::env::var("WIE_MT"),
-        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-    )
+    true
 }
 pub(crate) fn mt_max_worker_threads() -> u32 {
-    std::env::var("WIE_MT_MAX_THREADS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_MT_MAX_THREADS)
+    DEFAULT_MT_MAX_THREADS
 }
 pub(crate) fn trunc_i32(reg: u64) -> i32 {
     i32::from_le_bytes(u32::try_from(reg & 0xffff_ffff).unwrap_or(0).to_le_bytes())
@@ -494,7 +487,7 @@ pub fn create_guest_thread(
         drop(engine.mem_write(tid_out, &tid.to_le_bytes()));
     }
 
-    if std::env::var_os("WIE_MT_DEBUG").is_some() {
+    if false {
         tracing::error!(
             tid = format_args!("{tid:#x}"),
             handle = format_args!("{handle:#x}"),

@@ -458,8 +458,7 @@ fn profile_sigint_gate() -> bool {
         return forced;
     }
     *PROFILE_SIGINT_GATE.get_or_init(|| {
-        std::env::var_os("WIE_RUNTIME_PROFILE").is_some()
-            || std::env::var_os("WIE_JIT_OPCODE_HISTO").is_some()
+        false
     })
 }
 

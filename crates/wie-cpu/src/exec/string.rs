@@ -175,18 +175,7 @@ const REP_HOST_BULK_MIN_BYTES: usize = 16;
 ///
 /// Kill-switch: `WIE_STRING_BULK=0|off|slow` forces the page-chunked path only.
 fn string_host_bulk_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("WIE_STRING_BULK"),
-            Ok(v)
-                if v == "0"
-                    || v.eq_ignore_ascii_case("off")
-                    || v.eq_ignore_ascii_case("slow")
-                    || v.eq_ignore_ascii_case("false")
-        )
-    })
+    true
 }
 
 /// Host-span fill for REP STOS (pattern width 1/2/4/8).
