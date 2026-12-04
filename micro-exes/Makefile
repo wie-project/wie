@@ -276,7 +276,11 @@ DLL_TEST_EXES := \
   $(OUT)/dll_multi_dll.exe \
   $(OUT)/dll_static_import.exe \
   $(OUT)/dll_runtime_crt.exe \
-  $(OUT)/dll_lifecycle.exe
+  $(OUT)/dll_lifecycle.exe \
+  $(OUT)/dll_lifecycle_worker.exe \
+  $(OUT)/dll_pthread_notify.exe \
+  $(OUT)/mt_worker_exit.exe \
+  $(OUT)/mt_worker_exit_wait.exe
 
 dll_tests: $(DLL_BASIC_OBJS) $(DLL_ORDINAL_OBJS) $(DLL_MATH_OBJS) $(DLL_STATIC_OBJS) $(DLL_TEST_EXES)
 
@@ -340,6 +344,26 @@ LIFECYCLE_DLLS := $(addprefix $(OUT)/dll_,$(addsuffix _funcs.dll,notify quiet re
 
 $(OUT)/dll_lifecycle.exe: dll_tests/lifecycle/main.c $(LIFECYCLE_DLLS) | $(OUT)
 	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_lifecycle_worker.exe: dll_tests/lifecycle/main.c $(LIFECYCLE_DLLS) | $(OUT)
+	$(MINGW_CC) $(DLL_EXE_CFLAGS) -DWORKER_EXITS $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_pthread_notify.exe: dll_tests/pthread_notify/main.c $(OUT)/dll_notify_funcs.dll | $(OUT)
+	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -Wl,-Bdynamic -lpthread -lkernel32
+	@echo "built $@"
+
+# A worker's ExitProcess ends the process with its code, whatever the main
+# thread is doing.
+MT_EXIT_CFLAGS := -O2 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -nostdlib -Wl,--subsystem,console -Wl,--entry,entry
+
+$(OUT)/mt_worker_exit.exe: mt_worker_exit/main.c | $(OUT)
+	$(MINGW_CC) $(MT_EXIT_CFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/mt_worker_exit_wait.exe: mt_worker_exit/main.c | $(OUT)
+	$(MINGW_CC) $(MT_EXIT_CFLAGS) -DWAITS -o $@ $< -lkernel32
 	@echo "built $@"
 
 # Static-import test: the exe links an import lib (dlltool from a .def), so its
