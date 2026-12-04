@@ -368,45 +368,7 @@ pub fn seed_default_skeleton(bottle_root: &Path) -> std::io::Result<()> {
         let path = drive_c.join(rel);
         std::fs::create_dir_all(&path)?;
     }
-    seed_guest_dlls(&guest_dll_dir(), &drive_c.join("Windows/System32"))
-}
-
-/// Directory holding the Wine PE DLLs: `WIE_GUEST_DLLS`, else the checkout's
-/// `guest-dlls/wine`. They are loaded at run time and never linked into `wie`.
-fn guest_dll_dir() -> PathBuf {
-    std::env::var_os("WIE_GUEST_DLLS").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest-dlls/wine"),
-        PathBuf::from,
-    )
-}
-
-/// Copy every DLL of `source` into `system32`, replacing a copy of another
-/// size so a bottle follows a re-fetch. A missing `source` seeds nothing.
-fn seed_guest_dlls(source: &Path, system32: &Path) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(source) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!(
-                dir = %source.display(),
-                "no guest DLLs; run ./scripts/fetch.sh wine"
-            );
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let target = system32.join(entry.file_name());
-        let size = entry.metadata()?.len();
-        if std::fs::metadata(&target).is_ok_and(|existing| existing.len() == size) {
-            continue;
-        }
-        // Rename into place: another session may be mapping the old file.
-        let staged = target.with_extension(format!("tmp{}", std::process::id()));
-        std::fs::copy(entry.path(), &staged)?;
-        std::fs::rename(&staged, &target)?;
-    }
-    Ok(())
+    super::guest_dlls::seed(&drive_c.join("Windows/System32"))
 }
 
 /// GetDriveType values (Microsoft Learn).
