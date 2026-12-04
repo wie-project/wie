@@ -56,6 +56,12 @@ const SBI_SIZE: u64 = 56;
 /// `census_tests`) and the ntdll oracle test consume THIS list rather than
 /// keeping a hand-copied twin that silently drifts.
 pub(crate) const NTDL_EXPORTS: &[&str] = &[
+    "ldraddrefdll",
+    "__wine_dbg_get_channel_flags",
+    "__wine_dbg_header",
+    "__wine_dbg_output",
+    "__wine_dbg_strdup",
+    "_vsnprintf",
     "ntallocatevirtualmemory",
     "ntclose",
     "ntdelayexecution",
@@ -92,6 +98,13 @@ pub fn dispatch_ntdll(
 ) -> Result<Option<WinApiHandlerResult>> {
     let n = name.to_ascii_lowercase();
     match n.as_str() {
+        "__wine_dbg_get_channel_flags" => Ok(Some(wine::handle_get_channel_flags(ctx)?)),
+        "__wine_dbg_header" => Ok(Some(wine::handle_header(ctx)?)),
+        "__wine_dbg_output" => Ok(Some(wine::handle_output(ctx)?)),
+        "__wine_dbg_strdup" => Ok(Some(wine::handle_strdup(ctx)?)),
+        "_vsnprintf" => Ok(Some(crate::ucrt::handle_vsnprintf(ctx)?)),
+        // WIE never unloads a module early, so there is no count to raise.
+        "ldraddrefdll" => Ok(Some(ctx.finish(STATUS_SUCCESS)?)),
         "ntclose" | "rtlclosehandle" => Ok(Some(handle_nt_close(ctx)?)),
         "ntqueryinformationprocess" => Ok(Some(handle_nt_query_information_process(ctx)?)),
         "ntquerysysteminformation" => Ok(Some(handle_nt_query_system_information(ctx)?)),
@@ -578,6 +591,8 @@ fn handle_rtl_get_current_peb(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 fn handle_rtl_get_current_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(wie_cpu::GS_BASE)
 }
+
+mod wine;
 
 #[cfg(test)]
 mod tests;
