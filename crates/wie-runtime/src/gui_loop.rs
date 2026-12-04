@@ -49,8 +49,10 @@ impl Default for GuiControl {
 pub enum GuiOutcome {
     /// Guest exited normally.
     Exited(i32),
-    /// Guest hit the API stop limit.
-    ApiBudgetExhausted,
+    /// The runtime stopped the guest before it exited: an emulation error,
+    /// an unsupported API, or another runtime diagnostic. Carries the
+    /// termination's debug rendering so the presenter can report it.
+    Stopped(String),
     /// Guest is waiting for messages and no presenter is attached.
     WaitingForMessage,
     /// The host stopped the session: Ctrl+C arrived while
@@ -174,8 +176,12 @@ pub fn run_windowed(session: &mut RuntimeSession, control: &GuiControl) -> Resul
                 // the event loop ends (the session lives on THIS thread).
                 return Ok(GuiOutcome::HostInterrupt);
             }
-            _ => {
-                return Ok(GuiOutcome::ApiBudgetExhausted);
+            other @ (EntryTraceTermination::RuntimeStop(_)
+            | EntryTraceTermination::UnsupportedApi(_)) => {
+                // Exhaustive on purpose: a new termination kind must decide
+                // here whether it ends the session, instead of silently
+                // collapsing into a misleading outcome.
+                return Ok(GuiOutcome::Stopped(format!("{other:?}")));
             }
         }
     }

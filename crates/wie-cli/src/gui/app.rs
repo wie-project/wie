@@ -54,6 +54,10 @@ pub enum WieEvent {
     /// the profile report is already printed (the guest thread owns the
     /// session); the loop exits so the CLI can report status 130.
     HostInterrupt,
+    /// The runtime stopped the guest on an error (emulation fault, unsupported
+    /// API). The loop exits and `run_gui_windowed` returns the reason as an
+    /// error, so the CLI exits non-zero instead of reporting success.
+    GuestFailed(String),
     /// A macOS menu-bar item was clicked; the muda event carries the guest
     /// menu item id as a string-form [`muda::MenuId`].
     #[cfg(target_os = "macos")]
@@ -847,6 +851,9 @@ struct WieApp {
     /// ([`WieEvent::HostInterrupt`]); read after `run_app` returns to exit
     /// with status 130.
     host_interrupt_exit: bool,
+    /// Set by [`WieEvent::GuestFailed`]; returned as an error after `run_app`
+    /// so a runtime stop exits non-zero.
+    guest_failure: Option<String>,
     /// Set when the host's own **Quit** item (Cmd+Q) ended the run. The session
     /// stop it requests also arrives as [`WieEvent::HostInterrupt`], so this is
     /// what tells a user quit (a normal exit, status 0) from a profiling Ctrl+C
@@ -1086,6 +1093,10 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 // WHY the loop ended so `run_gui_windowed` exits 130 — unless
                 // the stop was a capture, which is a normal end (exit 0).
                 self.host_interrupt_exit = !self.capture_stop && !self.quit_requested;
+                event_loop.exit();
+            }
+            WieEvent::GuestFailed(reason) => {
+                self.guest_failure = Some(reason);
                 event_loop.exit();
             }
         }
@@ -1426,8 +1437,18 @@ pub fn run_gui_windowed(
                             }
                         }
                         let code = control.exit_code.load(std::sync::atomic::Ordering::SeqCst);
+                        let failure = match result {
+                            Ok(GuiOutcome::Stopped(reason)) => {
+                                Some(format!("guest stopped: {reason}"))
+                            }
+                            Err(e) => Some(format!("guest loop failed: {e:#}")),
+                            Ok(_) => None,
+                        };
                         if interrupted {
                             drop(proxy.send_event(WieEvent::HostInterrupt));
+                        } else if let Some(reason) = failure {
+                            tracing::error!("{reason}");
+                            drop(proxy.send_event(WieEvent::GuestFailed(reason)));
                         } else {
                             drop(proxy.send_event(WieEvent::GuestExited { code }));
                         }
@@ -1477,6 +1498,7 @@ pub fn run_gui_windowed(
         menu_bar_installed: false,
         identity,
         host_interrupt_exit: false,
+        guest_failure: None,
         quit_requested: false,
         capture,
         desktop,
@@ -1494,6 +1516,9 @@ pub fn run_gui_windowed(
     // skipped on the GUI path.
     if app.host_interrupt_exit {
         std::process::exit(130);
+    }
+    if let Some(reason) = app.guest_failure {
+        anyhow::bail!(reason);
     }
     Ok(())
 }
