@@ -453,6 +453,11 @@ impl Emitter {
         instr: &Instruction,
         flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
+        // Before the mnemonic match: `movd`, `movq` and `punpckhdq` are SSE's
+        // names too.
+        if super::mmx::is_mmx(instr) {
+            return self.mmx(instr);
+        }
         match instr.mnemonic() {
             Mnemonic::Nop => {}
             // A spinlock turns on this: a fallback here exited every turn.
