@@ -88,6 +88,174 @@ pub fn is_winapi_library(library: &str) -> bool {
         || lower.starts_with("libstdc++")
         || lower.starts_with("api-ms-win-")
 }
+
+/// How WIE resolves a DLL under the hybrid boundary: native PE code inside the
+/// VM vs. WIE's built-in host implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DllLoadPolicy {
+    /// Use WIE's built-in host implementation only (OS/kernel boundary).
+    BuiltinOnly,
+    /// Load a real PE DLL from disk if present; fall back to WIE's host
+    /// implementation when absent (default for pure user-mode/runtime DLLs).
+    NativeThenBuiltin,
+    /// Prefer WIE's host implementation; fall back to disk if not handled.
+    BuiltinThenNative,
+    /// Load a real PE DLL from disk only (app/third-party DLLs).
+    NativeOnly,
+}
+
+impl DllLoadPolicy {
+    /// True when WIE should check disk for a real PE DLL before using a host stub.
+    #[must_use]
+    pub const fn prefers_native(self) -> bool {
+        matches!(self, Self::NativeOnly | Self::NativeThenBuiltin)
+    }
+
+    /// True when WIE's built-in host handler is allowed if no PE DLL is on disk.
+    #[must_use]
+    pub const fn allows_builtin(self) -> bool {
+        !matches!(self, Self::NativeOnly)
+    }
+}
+
+/// Pure user-mode / runtime / mid-tier DLLs that have host fallbacks in WIE
+/// today, but can run as real x86-64 PE DLLs inside the VM whenever a binary is
+/// provided beside the exe or in `C:\Windows\System32`.
+#[must_use]
+pub fn is_hybrid_user_mode_library(library: &str) -> bool {
+    if crate::ucrt::is_ucrt_library(library) {
+        return true;
+    }
+    let lower = normalize_override_key(library);
+    let lower = lower.as_str();
+    matches!(
+        lower,
+        "comctl32.dll"
+            | "comdlg32.dll"
+            | "ole32.dll"
+            | "oleaut32.dll"
+            | "crypt32.dll"
+            | "dbghelp.dll"
+            | "imagehlp.dll"
+            | "version.dll"
+            | "urlmon.dll"
+    ) || lower.starts_with("libwinpthread")
+        || lower.starts_with("libstdc++")
+        || lower.starts_with("libgcc_s")
+        || lower.starts_with("vcruntime")
+        || lower.starts_with("msvcp")
+        || lower.starts_with("concrt")
+}
+
+fn normalize_override_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let base = trimmed
+        .rsplit_once(['\\', '/'])
+        .map_or(trimmed, |(_, name)| name);
+    let mut lower = base.to_ascii_lowercase();
+    if lower != "*" && !lower.is_empty() && !lower.ends_with(".dll") {
+        lower.push_str(".dll");
+    }
+    lower
+}
+
+fn parse_policy_value(raw: &str) -> Option<DllLoadPolicy> {
+    let mut tokens = raw
+        .split(',')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty());
+    let first = tokens.next()?;
+    let second = tokens.next();
+    match (first.as_str(), second.as_deref()) {
+        ("n" | "native", None) => Some(DllLoadPolicy::NativeOnly),
+        ("b" | "builtin", None) => Some(DllLoadPolicy::BuiltinOnly),
+        ("n" | "native", Some("b" | "builtin")) => Some(DllLoadPolicy::NativeThenBuiltin),
+        ("b" | "builtin", Some("n" | "native")) => Some(DllLoadPolicy::BuiltinThenNative),
+        _ => None,
+    }
+}
+
+/// Parse a `WIE_DLL_OVERRIDES` specification (`name=policy;name2=policy2`).
+///
+/// Policies match Wine's syntax: `native` (`n`), `builtin` (`b`),
+/// `native,builtin` (`n,b`), `builtin,native` (`b,n`). `*` sets a fallback
+/// default for libraries not named explicitly.
+#[must_use]
+pub fn parse_dll_overrides(spec: &str) -> Vec<(String, DllLoadPolicy)> {
+    let mut out = Vec::new();
+    for entry in spec.split(';') {
+        let entry = entry.trim();
+        let Some((lhs, rhs)) = entry.split_once('=') else {
+            continue;
+        };
+        let Some(policy) = parse_policy_value(rhs) else {
+            continue;
+        };
+        for name in lhs.split(',') {
+            let key = normalize_override_key(name);
+            if !key.is_empty() {
+                out.push((key, policy));
+            }
+        }
+    }
+    out
+}
+
+fn env_dll_overrides() -> &'static [(String, DllLoadPolicy)] {
+    static OVERRIDES: std::sync::OnceLock<Vec<(String, DllLoadPolicy)>> =
+        std::sync::OnceLock::new();
+    OVERRIDES
+        .get_or_init(|| {
+            std::env::var("WIE_DLL_OVERRIDES")
+                .map(|spec| parse_dll_overrides(&spec))
+                .unwrap_or_default()
+        })
+        .as_slice()
+}
+
+/// Effective [`DllLoadPolicy`] for `library`, consulting `WIE_DLL_OVERRIDES`
+/// first and then the three-tier hybrid default:
+/// - OS-boundary DLLs (`kernel32`, `ntdll`, `user32`, `gdi32`, `ws2_32`, …): `BuiltinOnly`
+/// - Pure user-mode/runtime DLLs (`ucrtbase`, `vcruntime`, `comctl32`, `ole32`, …): `NativeThenBuiltin`
+/// - Application/third-party DLLs: `NativeOnly`
+#[must_use]
+pub fn dll_load_policy(library: &str) -> DllLoadPolicy {
+    dll_load_policy_with_overrides(library, env_dll_overrides())
+}
+
+#[must_use]
+pub(crate) fn dll_load_policy_with_overrides(
+    library: &str,
+    overrides: &[(String, DllLoadPolicy)],
+) -> DllLoadPolicy {
+    let key = normalize_override_key(library);
+    let mut wildcard = None;
+    for (pattern, policy) in overrides {
+        if pattern == &key {
+            return *policy;
+        }
+        if pattern == "*" {
+            wildcard = Some(*policy);
+        }
+    }
+    if let Some(policy) = wildcard {
+        return policy;
+    }
+    if is_hybrid_user_mode_library(&key) {
+        DllLoadPolicy::NativeThenBuiltin
+    } else if is_winapi_library(&key) {
+        DllLoadPolicy::BuiltinOnly
+    } else {
+        DllLoadPolicy::NativeOnly
+    }
+}
+
+/// True when `library` should try loading a real PE DLL from disk before using
+/// WIE's host stubs.
+#[must_use]
+pub fn prefers_native_dll(library: &str) -> bool {
+    dll_load_policy(library).prefers_native()
+}
 pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
     if resolve_winapi_id(library, name).is_some() {
         return true;
@@ -364,5 +532,81 @@ mod tests {
             None => suffix.to_ascii_lowercase(),
         };
         (library, name)
+    }
+
+    #[test]
+    fn hybrid_boundary_default_tiers() {
+        // Tier 1: OS-boundary DLLs stay host-pinned by default.
+        for lib in [
+            "kernel32.dll",
+            "ntdll.dll",
+            "user32.dll",
+            "gdi32.dll",
+            "ws2_32.dll",
+            "opengl32.dll",
+            "api-ms-win-core-synch-l1-2-0.dll",
+        ] {
+            assert_eq!(
+                dll_load_policy_with_overrides(lib, &[]),
+                DllLoadPolicy::BuiltinOnly,
+                "{lib} must default to BuiltinOnly"
+            );
+        }
+        // Tier 2: pure user-mode/runtime DLLs prefer native PE when present,
+        // falling back to WIE's host implementation otherwise.
+        for lib in [
+            "ucrtbase.dll",
+            "msvcrt.dll",
+            "vcruntime140.dll",
+            "msvcp140.dll",
+            "libstdc++-6.dll",
+            "libwinpthread-1.dll",
+            "comctl32.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "crypt32.dll",
+            "dbghelp.dll",
+        ] {
+            assert_eq!(
+                dll_load_policy_with_overrides(lib, &[]),
+                DllLoadPolicy::NativeThenBuiltin,
+                "{lib} must default to NativeThenBuiltin"
+            );
+        }
+        // Tier 3: application / third-party DLLs load native only.
+        for lib in ["SDL2.dll", "zlib1.dll", "shlwapi.dll"] {
+            assert_eq!(
+                dll_load_policy_with_overrides(lib, &[]),
+                DllLoadPolicy::NativeOnly,
+                "{lib} must default to NativeOnly"
+            );
+        }
+    }
+
+    #[test]
+    fn dll_overrides_parse_and_precedence() {
+        let overrides = parse_dll_overrides(
+            "ucrtbase=builtin; comctl32,ole32=n; kernel32.dll=b,n; *=native,builtin",
+        );
+        assert_eq!(
+            dll_load_policy_with_overrides("UCRTBASE.DLL", &overrides),
+            DllLoadPolicy::BuiltinOnly
+        );
+        assert_eq!(
+            dll_load_policy_with_overrides("comctl32.dll", &overrides),
+            DllLoadPolicy::NativeOnly
+        );
+        assert_eq!(
+            dll_load_policy_with_overrides("C:\\Windows\\System32\\ole32.dll", &overrides),
+            DllLoadPolicy::NativeOnly
+        );
+        assert_eq!(
+            dll_load_policy_with_overrides("kernel32", &overrides),
+            DllLoadPolicy::BuiltinThenNative
+        );
+        assert_eq!(
+            dll_load_policy_with_overrides("user32.dll", &overrides),
+            DllLoadPolicy::NativeThenBuiltin
+        );
     }
 }
