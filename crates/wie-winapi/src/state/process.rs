@@ -111,8 +111,6 @@ pub struct FileIoState {
     pub stdin_bytes: Vec<u8>,
     pub stdin_cursor: usize,
     pub stdin_mode: GuestStdinMode,
-    pub ucrt_files: HashMap<u64, u64>,
-    pub ucrt_next_file_va: u64,
     /// Cached open `File` handles for streaming host-backed guest files.
     ///
     /// Keyed by the guest-visible file handle. Populated lazily on the first
