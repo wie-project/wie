@@ -275,7 +275,8 @@ DLL_TEST_EXES := \
   $(OUT)/dll_refcount.exe \
   $(OUT)/dll_multi_dll.exe \
   $(OUT)/dll_static_import.exe \
-  $(OUT)/dll_runtime_crt.exe
+  $(OUT)/dll_runtime_crt.exe \
+  $(OUT)/dll_lifecycle.exe
 
 dll_tests: $(DLL_BASIC_OBJS) $(DLL_ORDINAL_OBJS) $(DLL_MATH_OBJS) $(DLL_STATIC_OBJS) $(DLL_TEST_EXES)
 
@@ -316,6 +317,28 @@ $(OUT)/dll_crt_funcs.dll: dll_tests/runtime_crt/dll.c | $(OUT)
 	@echo "built $@"
 
 $(OUT)/dll_runtime_crt.exe: dll_tests/runtime_crt/main.c $(OUT)/dll_crt_funcs.dll | $(OUT)
+	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_notify_funcs.dll: dll_tests/lifecycle/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -nostdlib -Wl,--entry,DllMain -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_quiet_funcs.dll: dll_tests/lifecycle/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -DQUIET -nostdlib -Wl,--entry,DllMain -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_refuses_funcs.dll: dll_tests/lifecycle/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -DFAILS -nostdlib -Wl,--entry,DllMain -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_exits_funcs.dll: dll_tests/lifecycle/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -DEXITS -nostdlib -Wl,--entry,DllMain -o $@ $< -lkernel32
+	@echo "built $@"
+
+LIFECYCLE_DLLS := $(addprefix $(OUT)/dll_,$(addsuffix _funcs.dll,notify quiet refuses exits crt))
+
+$(OUT)/dll_lifecycle.exe: dll_tests/lifecycle/main.c $(LIFECYCLE_DLLS) | $(OUT)
 	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
 
