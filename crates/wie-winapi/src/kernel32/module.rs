@@ -84,6 +84,11 @@ pub(crate) fn resolve_loaded_module_handle(
     if is_main_module_name(state, name) {
         return main_image_base;
     }
+    if let Some(module) = crate::dll_lifecycle::loaded_key(state, name)
+        .and_then(|key| state.module_state.loaded_modules.get(&key))
+    {
+        return module.handle;
+    }
     match normalize_module_name(name).as_str() {
         "kernel32.dll" => FAKE_KERNEL32_MODULE,
         "user32.dll" => FAKE_USER32_MODULE,
@@ -133,12 +138,12 @@ pub(crate) fn resolve_or_load_dll(
     }
 
     // 3. Check already-loaded real modules. Bump refcount per LoadLibrary contract.
-    let norm = normalize_module_name(name);
+    let key = crate::dll_lifecycle::loaded_key(state, name).unwrap_or_default();
     let loaded = crate::kernel32::load_stages::timed_loaded(|| {
         state
             .module_state
             .loaded_modules
-            .get_mut(&norm)
+            .get_mut(&key)
             .map(|module| {
                 module.ref_count = module.ref_count.saturating_add(1);
                 module.handle
@@ -234,19 +239,28 @@ pub(crate) fn resolve_or_load_dll(
                 state.process.last_error = ERROR_MOD_NOT_FOUND;
                 return 0;
             }
-            // Recursively load dependencies. If any dependency fails to
-            // load, the parent load also fails (Windows LoadLibrary contract).
-            // The runtimes were loaded by the binding above.
+            // An application DLL that is missing fails the whole load (the
+            // Windows LoadLibrary contract). Present ones were bound above.
             for dep in &result.dependencies {
-                if !crate::crt::is_ucrt_library(dep)
-                    && resolve_or_load_dll(dep, engine, environment, state, mains) == 0
+                if matches!(
+                    crate::dispatch_table::dll_load_policy(dep),
+                    crate::dispatch_table::DllLoadPolicy::NativeOnly
+                ) && crate::dll_lifecycle::loaded_key(state, dep).is_none()
                 {
                     crate::kernel32::load_stages::note_missing();
                     state.process.last_error = ERROR_MOD_NOT_FOUND;
                     return 0;
                 }
             }
-            crate::dll_loader::push_dll_main(&result, mains);
+            crate::dll_lifecycle::record_dependencies(state, &result);
+            crate::dll_lifecycle::queue_attach(state, &result, mains);
+            if let Some(module) = state
+                .module_state
+                .loaded_modules
+                .get_mut(&result.module.name)
+            {
+                module.ref_count = 1;
+            }
             result.module.handle
         }
         Err(e) => {
@@ -339,6 +353,7 @@ pub fn handle_get_module_file_name_w(ctx: &mut HandlerContext<'_>) -> Result<Win
 }
 /// Shared body of `LoadLibraryA` / `LoadLibraryW` — real DLL loading.
 fn load_library(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    crate::dll_lifecycle::lock(ctx)?;
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let environment = ctx.environment;
@@ -372,21 +387,9 @@ fn load_library(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
         handle
     };
 
-    finish_load(ctx, &mains, return_value)
+    crate::dll_lifecycle::finish_load(ctx, &mains, return_value)
 }
 
-/// Return `handle`, running the `DllMain`s of what this call loaded first.
-fn finish_load(
-    ctx: &mut HandlerContext<'_>,
-    mains: &[crate::dll_loader::StaticDllMain],
-    handle: u64,
-) -> Result<WinApiHandlerResult> {
-    if handle == 0 || mains.is_empty() {
-        ctx.finish(handle)
-    } else {
-        crate::dll_main_chain::run_then_return(ctx, mains, handle)
-    }
-}
 /// Handles `KERNEL32.dll!LoadLibraryA`.
 pub fn handle_load_library_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     load_library(ctx, false)
@@ -397,64 +400,24 @@ pub fn handle_load_library_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 }
 /// Handles `KERNEL32.dll!FreeLibrary`.
 pub fn handle_free_library(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let module_handle = engine
+    let module_handle = ctx
+        .engine
         .read_rcx()
         .context("failed to read RCX for FreeLibrary")?;
-
-    let return_value = if module_handle == 0 {
-        state.process.last_error = ERROR_INVALID_HANDLE;
-        0
-    } else if module_handle >= dll_loader::REAL_MODULE_HANDLE_BASE {
-        // Real loaded module — decrement refcount.
-        let Some(name) = state
-            .module_state
-            .loaded_modules
-            .iter()
-            .find(|(_, m)| m.handle == module_handle)
-            .map(|(n, _)| n.clone())
-        else {
-            state.process.last_error = ERROR_INVALID_HANDLE;
-            return ctx.finish(0);
-        };
-
-        if let Some(module) = state.module_state.loaded_modules.get_mut(&name) {
-            // Static (IAT) dependencies are pinned for the process lifetime:
-            // the exe's IAT slots point into the image, so FreeLibrary must
-            // not unmap it. Windows keeps the load count floored for static
-            // imports; the call still succeeds (returns TRUE).
-            if module.static_dependency {
-                state.process.last_error = 0;
-                return ctx.finish(1);
-            }
-            if module.ref_count > 0 {
-                module.ref_count = module.ref_count.saturating_sub(1);
-            }
-            if module.ref_count == 0 {
-                // Unmap from guest memory via virtual_protect (PAGE_NOACCESS).
-                let _unused = engine.virtual_protect(
-                    module.image_base,
-                    module.image_size,
-                    wie_cpu::protect::PAGE_NOACCESS,
-                );
-                // Evict GetProcAddress cache entries for this module.
-                state
-                    .module_state
-                    .get_proc_address_cache
-                    .retain(|_, entry| entry.module_handle != module_handle);
-                state.module_state.loaded_modules.remove(&name);
-            }
-        }
-        state.process.last_error = 0;
-        1
-    } else {
-        // Fake module handle — always succeed (legacy behavior).
-        state.process.last_error = 0;
-        1
-    };
-
-    ctx.finish(return_value)
+    if module_handle == 0 {
+        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    }
+    ctx.state.process.last_error = 0;
+    crate::dll_lifecycle::free_library(ctx, module_handle)
+}
+/// Handles `KERNEL32.dll!FreeLibraryAndExitThread`.
+pub fn handle_free_library_and_exit_thread(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let module_handle = ctx.engine.read_rcx()?;
+    let code = ctx.engine.read_rdx()?;
+    crate::dll_lifecycle::free_library_and_exit_thread(ctx, module_handle, code)
 }
 /// Handles `KERNEL32.dll!GetProcAddress`.
 pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -480,7 +443,8 @@ pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         )
     };
 
-    let name_key = proc_name.to_ascii_lowercase();
+    // Two modules may export one name, so the module is part of the key.
+    let name_key = format!("{module_handle:#x}!{}", proc_name.to_ascii_lowercase());
 
     // Check cache first. The hit address is extracted before the tail so the
     // `state` reborrow is dead by the time `ctx.finish` reborrows `ctx`.
@@ -572,6 +536,7 @@ pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 /// The file handle is ignored; of the flags, only those that suppress
 /// `DllMain` have an effect.
 fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    crate::dll_lifecycle::lock(ctx)?;
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let environment = ctx.environment;
@@ -597,10 +562,11 @@ fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHan
     // A module mapped for its data or without its references runs no code.
     const NO_ENTRY_FLAGS: u64 = 0x0000_0001 | 0x0000_0002 | 0x0000_0020 | 0x0000_0040;
     if flags & NO_ENTRY_FLAGS != 0 {
+        crate::dll_lifecycle::forget_attaches(state, &mains);
         mains.clear();
     }
 
-    finish_load(ctx, &mains, return_value)
+    crate::dll_lifecycle::finish_load(ctx, &mains, return_value)
 }
 /// Handles `KERNEL32.dll!LoadLibraryExA`.
 pub fn handle_load_library_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -747,7 +713,23 @@ pub fn handle_get_module_handle_ex_w(ctx: &mut HandlerContext<'_>) -> Result<Win
         resolve_loaded_module_handle(&name, environment.image_base, state)
     };
 
-    let _unused = GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT | GET_MODULE_HANDLE_EX_FLAG_PIN;
+    // A guest module is named by handle, base or file name; it gains the
+    // reference this call hands out.
+    let guest = crate::dll_lifecycle::key_of_handle(state, handle);
+    let handle = match guest
+        .as_ref()
+        .and_then(|name| state.module_state.loaded_modules.get_mut(name))
+    {
+        Some(module) => {
+            if flags & GET_MODULE_HANDLE_EX_FLAG_PIN != 0 {
+                module.static_dependency = true;
+            } else if flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT == 0 {
+                module.ref_count = module.ref_count.saturating_add(1);
+            }
+            module.handle
+        }
+        None => handle,
+    };
     if handle == 0 {
         state.process.last_error = ERROR_MOD_NOT_FOUND;
         return ctx.finish(0);
