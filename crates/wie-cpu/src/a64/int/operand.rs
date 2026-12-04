@@ -103,11 +103,12 @@ impl Emitter {
             // scale cancels out of the comparison.
             (Some(b), Some((i, s)))
                 if (s == 0 || s == size as u32)
-                    && a.disp > 0
-                    && a.disp < 4096
+                    && a.disp != 0
+                    && a.disp.unsigned_abs() < 4096
                     && !crate::a64::translate::guard_enabled() =>
             {
-                self.op(asm::add_sub_imm(true, false, false, ADDR, b, a.disp as u32));
+                let imm = a.disp.unsigned_abs() as u32;
+                self.op(asm::add_sub_imm(true, a.disp < 0, false, ADDR, b, imm));
                 self.op(asm::mem_indexed(size, load, rt, ADDR, i, s != 0));
             }
             _ => {

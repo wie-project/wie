@@ -3,6 +3,7 @@
 use iced_x86::{Instruction, Mnemonic, OpKind};
 
 use super::super::asm::{self, Bitfield, Logic, Size, ZR};
+use super::super::flags::LiveFlags;
 use super::super::translate::{ADDR, AUX, Emitter, IMM, TAIL, TranslateError, VALUE, unsupported};
 use super::{access_size, address, gpr, is_high_byte};
 
@@ -18,8 +19,9 @@ impl Emitter {
     pub(in crate::a64) fn rotate(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
+        let need_flags = flags_live.cf_or_of();
         if instr.op1_kind() != OpKind::Immediate8 {
             return Err(unsupported(instr));
         }
@@ -34,7 +36,7 @@ impl Emitter {
         };
         let (rd, wide) = match &memory {
             Some((a, size)) => {
-                self.load_for_update(instr, a, *size)?;
+                self.load_for_update(instr, a, *size, need_flags)?;
                 (VALUE, *size == Size::X)
             }
             None => gpr(instr, instr.op0_register())?,
@@ -48,7 +50,7 @@ impl Emitter {
         let left = instr.mnemonic() == Mnemonic::Rol;
         let amount = if left { width - n } else { n };
         self.op(asm::ror(wide, rd, rd, amount));
-        if !flags_live {
+        if !need_flags {
             // The rotate happened, but a memory destination still has to be
             // written back: `rolq $3, (%rsp)` in a loop whose flags nobody
             // reads is exactly the shape this used to drop on the floor.
@@ -60,10 +62,12 @@ impl Emitter {
         // x86 rotates are the one family that leaves N, Z, S and P alone: only
         // C changes, and V too for a count of one. `rmif`'s mask does exactly
         // that, so there is no `ands` here and no shadow flag update.
-        let out = if left { 0 } else { width - 1 };
-        self.op(asm::rmif(rd, (out + 63) % 64, 0b0010));
-        self.op(asm::CFINV);
-        if n == 1 {
+        if flags_live.cf() {
+            let out = if left { 0 } else { width - 1 };
+            self.op(asm::rmif(rd, (out + 63) % 64, 0b0010));
+            self.op(asm::CFINV);
+        }
+        if flags_live.of() && n == 1 {
             if left {
                 // MSB ^ CF, and CF is bit 0 of the result.
                 self.op(asm::eor_shifted_right(IMM, rd, width - 1));
@@ -83,7 +87,7 @@ impl Emitter {
     pub(in crate::a64) fn shift(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         if instr.op1_kind() == OpKind::Register {
             // Only `cl` counts, and a count of zero changes nothing at all.
@@ -117,7 +121,9 @@ impl Emitter {
             return Ok(());
         }
         let left = instr.mnemonic() == Mnemonic::Shl;
-        if flags_live {
+        let need_old =
+            flags_live.cf() || (flags_live.of() && n == 1 && instr.mnemonic() != Mnemonic::Sar);
+        if need_old {
             self.op(asm::mov(true, VALUE, rd));
         }
         let (kind, immr, imms) = match instr.mnemonic() {
@@ -126,19 +132,21 @@ impl Emitter {
             _ => (Bitfield::Signed, n, width - 1),
         };
         self.op(asm::bitfield(wide, kind, rd, rd, immr, imms));
-        if !flags_live {
+        if !flags_live.any() {
             return Ok(());
         }
         // N and Z from the result, C and V cleared.
         self.op(asm::logic(wide, Logic::Ands, ZR, rd, rd));
         // CF is the last bit shifted out. `rmif` takes C from bit 1 of the
         // rotated value; the `cfinv` then stores it inverted.
-        let out = if left { width - n } else { n - 1 };
-        self.op(asm::rmif(VALUE, (out + 63) % 64, 0b0010));
-        self.op(asm::CFINV);
+        if flags_live.cf() {
+            let out = if left { width - n } else { n - 1 };
+            self.op(asm::rmif(VALUE, (out + 63) % 64, 0b0010));
+            self.op(asm::CFINV);
+        }
         // OF is defined for a count of one: for `shl` the top bit changed, for
         // `shr` it is the old top bit, and for `sar` it is zero.
-        if n == 1 && instr.mnemonic() != Mnemonic::Sar {
+        if flags_live.of() && n == 1 && instr.mnemonic() != Mnemonic::Sar {
             if left {
                 self.op(asm::add_sub(true, false, false, IMM, VALUE, VALUE, 0));
                 self.op(asm::logic(true, Logic::Eor, VALUE, VALUE, IMM));
@@ -151,16 +159,12 @@ impl Emitter {
         Ok(())
     }
 
-    /// `shl`/`shr`/`sar r, cl`.
-    ///
-    /// The count is masked the way x86 masks it — 5 bits for a 32-bit operand,
-    /// 6 for a 64-bit one — which is also how `lslv` and friends read their
-    /// shift register. A count of zero leaves the operand *and every flag*
-    /// untouched, so this is the one shape that cannot be done with a `csel`:
-    /// the whole unit is skipped instead. `OF` is only defined for a count of
-    /// one, so the count-of-one formula is emitted and the undefined cases are
-    /// free to be anything.
-    fn shift_by_cl(&mut self, instr: &Instruction, flags_live: bool) -> Result<(), TranslateError> {
+    fn shift_by_cl(
+        &mut self,
+        instr: &Instruction,
+        flags_live: LiveFlags,
+    ) -> Result<(), TranslateError> {
+        let set_flags = flags_live.any();
         let (rd, wide) = gpr(instr, instr.op0_register())?;
         // The count is `cl`, an 8-bit register `gpr` does not take.
         let count = instr.op1_register();
@@ -182,7 +186,7 @@ impl Emitter {
         ));
         let skip = self.code.len();
         self.op(asm::cbz(ADDR));
-        if flags_live {
+        if flags_live.cf_or_of() {
             self.op(asm::mov(true, VALUE, rd));
         }
         let shift = match instr.mnemonic() {
@@ -191,33 +195,37 @@ impl Emitter {
             _ => asm::asrv,
         };
         self.op(shift(wide, rd, rd, ADDR));
-        if flags_live {
+        if set_flags {
             // N and Z from the result, C and V cleared for now.
             self.op(asm::logic(wide, Logic::Ands, ZR, rd, rd));
-            // `CF` is the bit that left the operand: bit `width - count` of it
-            // for `shl`, bit `count - 1` for the right shifts. One variable
-            // shift of the saved operand puts it at bit 0, `rmif` rotates it
-            // into C, and `cfinv` stores it inverted like every carry here.
-            if left {
-                asm::mov_imm(&mut self.code, TAIL, u64::from(width));
-                self.op(asm::add_sub(false, true, false, TAIL, TAIL, ADDR, 0));
-            } else {
-                self.op(asm::add_sub_imm(false, true, false, TAIL, ADDR, 1));
+            if flags_live.cf() {
+                // `CF` is the bit that left the operand: bit `width - count` of it
+                // for `shl`, bit `count - 1` for the right shifts. One variable
+                // shift of the saved operand puts it at bit 0, `rmif` rotates it
+                // into C, and `cfinv` stores it inverted like every carry here.
+                if left {
+                    asm::mov_imm(&mut self.code, TAIL, u64::from(width));
+                    self.op(asm::add_sub(false, true, false, TAIL, TAIL, ADDR, 0));
+                } else {
+                    self.op(asm::add_sub_imm(false, true, false, TAIL, ADDR, 1));
+                }
+                self.op(asm::lsrv(true, AUX, VALUE, TAIL));
+                // `rmif` reads the flag bits from the *rotated* register, so a value
+                // at bit 0 reaches C (bit 1 of the mask) with a rotate of 63.
+                self.op(asm::rmif(AUX, 63, 0b0010));
+                self.op(asm::CFINV);
             }
-            self.op(asm::lsrv(true, AUX, VALUE, TAIL));
-            // `rmif` reads the flag bits from the *rotated* register, so a value
-            // at bit 0 reaches C (bit 1 of the mask) with a rotate of 63.
-            self.op(asm::rmif(AUX, 63, 0b0010));
-            self.op(asm::CFINV);
-            // `OF` for a count of one: the old top bit for the right shifts,
-            // the top bit that changed for `shl`.
-            match instr.mnemonic() {
-                Mnemonic::Shr => self.op(asm::rmif(VALUE, width - 1, 0b0001)),
-                Mnemonic::Sar => {}
-                _ => {
-                    self.op(asm::add_sub(true, false, false, IMM, VALUE, VALUE, 0));
-                    self.op(asm::logic(true, Logic::Eor, VALUE, VALUE, IMM));
-                    self.op(asm::rmif(VALUE, width - 1, 0b0001));
+            if flags_live.of() {
+                // `OF` for a count of one: the old top bit for the right shifts,
+                // the top bit that changed for `shl`.
+                match instr.mnemonic() {
+                    Mnemonic::Shr => self.op(asm::rmif(VALUE, width - 1, 0b0001)),
+                    Mnemonic::Sar => {}
+                    _ => {
+                        self.op(asm::add_sub(true, false, false, IMM, VALUE, VALUE, 0));
+                        self.op(asm::logic(true, Logic::Eor, VALUE, VALUE, IMM));
+                        self.op(asm::rmif(VALUE, width - 1, 0b0001));
+                    }
                 }
             }
             // `PF` from the result; `AF` is undefined after a shift.
@@ -245,8 +253,9 @@ impl Emitter {
     fn narrow_shift(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
+        let set_flags = flags_live.any();
         let size = match instr.op0_kind() {
             OpKind::Memory => access_size(instr)?,
             OpKind::Register if instr.op0_register().size() == 1 => Size::B,
@@ -264,7 +273,7 @@ impl Emitter {
         let mut stored = false;
         let target = if memory {
             let a = address(instr)?;
-            stored = self.load_for_update(instr, &a, size)?;
+            stored = self.load_for_update(instr, &a, size, set_flags)?;
             0
         } else {
             let reg = instr.op0_register();
@@ -282,7 +291,9 @@ impl Emitter {
             ));
             reg
         };
-        if flags_live {
+        let need_old =
+            flags_live.cf() || (flags_live.of() && n == 1 && instr.mnemonic() != Mnemonic::Sar);
+        if need_old {
             // The bit shifted out and the old top bit both come from the
             // operand before the shift.
             self.op(asm::mov(true, TAIL, VALUE));
@@ -323,7 +334,7 @@ impl Emitter {
                 self.op(asm::bitfield(true, Bitfield::Signed, VALUE, VALUE, n, 63));
             }
         }
-        if flags_live {
+        if set_flags {
             // N and Z from the narrow result, C and V cleared for now.
             self.op(asm::bitfield(
                 false,
@@ -334,13 +345,15 @@ impl Emitter {
                 width - 1,
             ));
             self.op(asm::logic(false, Logic::Ands, ZR, IMM, IMM));
-            // CF is the last bit shifted out, stored inverted as usual.
-            let out = if left { width - n } else { n - 1 };
-            self.op(asm::rmif(TAIL, (out + 63) % 64, 0b0010));
-            self.op(asm::CFINV);
+            if flags_live.cf() {
+                // CF is the last bit shifted out, stored inverted as usual.
+                let out = if left { width - n } else { n - 1 };
+                self.op(asm::rmif(TAIL, (out + 63) % 64, 0b0010));
+                self.op(asm::CFINV);
+            }
             // OF is defined for a count of one: the top bit changed for `shl`,
             // the old top bit for `shr`, and zero for `sar`.
-            if n == 1 {
+            if flags_live.of() && n == 1 {
                 match instr.mnemonic() {
                     Mnemonic::Shl => {
                         // `(2 * operand) ^ operand`, top bit: the result's top

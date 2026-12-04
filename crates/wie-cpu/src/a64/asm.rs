@@ -223,6 +223,83 @@ pub(super) fn logic(wide: bool, op: Logic, rd: u32, rn: u32, rm: u32) -> u32 {
     0x0A00_0000 | sf(wide) | ((op as u32) << 29) | (rm << 16) | (rn << 5) | rd
 }
 
+/// Encode `val` as an AArch64 logical bitmask immediate `(N, immr, imms)`.
+/// Returns `None` if `val` is all-zeros, all-ones, or not a repeating
+/// contiguous run of 1-bits.
+pub(super) fn encode_logical_imm(wide: bool, val: u64) -> Option<(u32, u32, u32)> {
+    let mut v = if wide {
+        val
+    } else {
+        let lo = val & 0xffff_ffff;
+        lo | (lo << 32)
+    };
+    if v == 0 || v == u64::MAX {
+        return None;
+    }
+    let mut size = if wide { 64_u32 } else { 32 };
+    while size > 2 {
+        let half = size / 2;
+        let mask = (1_u64 << half) - 1;
+        if (v & mask) == ((v >> half) & mask) {
+            size = half;
+            v &= (1_u64 << size) - 1;
+        } else {
+            break;
+        }
+    }
+    let mask = if size == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << size) - 1
+    };
+    let elem = v & mask;
+    let ones = elem.count_ones();
+    if ones == 0 || ones >= size {
+        return None;
+    }
+    let run = (1_u64 << ones) - 1;
+    let start = if elem == run {
+        0
+    } else if elem & 1 == 0 {
+        elem.trailing_zeros()
+    } else {
+        let zero_start = (!elem & mask).trailing_zeros();
+        zero_start + (elem >> zero_start).trailing_zeros()
+    };
+    let expected = if start == 0 {
+        run
+    } else {
+        ((run << start) | (run >> (size - start))) & mask
+    };
+    if expected != elem {
+        return None;
+    }
+    let immr = (size - start) % size;
+    let n = u32::from(size == 64);
+    let imms = (!(size * 2 - 1) & 0x3f) | (ones - 1);
+    Some((n, immr, imms))
+}
+
+/// `and`/`orr`/`eor`/`ands rd, rn, #imm` using AArch64's bitmask immediate.
+/// Returns `None` if `imm` is not encodable, or if `rd == ZR` on a non-flag
+/// op (where register 31 encodes `SP` instead of `ZR`).
+pub(super) fn logic_imm(wide: bool, op: Logic, rd: u32, rn: u32, imm: u64) -> Option<u32> {
+    if rd == ZR && !matches!(op, Logic::Ands) {
+        return None;
+    }
+    let (n, immr, imms) = encode_logical_imm(wide, imm)?;
+    Some(
+        0x1200_0000
+            | sf(wide)
+            | ((op as u32) << 29)
+            | (n << 22)
+            | (immr << 16)
+            | (imms << 10)
+            | (rn << 5)
+            | rd,
+    )
+}
+
 pub(super) fn mov(wide: bool, rd: u32, rm: u32) -> u32 {
     logic(wide, Logic::Orr, rd, ZR, rm)
 }
@@ -383,6 +460,7 @@ pub(super) fn push_pair(rt: u32, rt2: u32) -> u32 {
 }
 
 /// `ldp rt, rt2, [sp], #16`
+#[cfg(test)]
 pub(super) fn pop_pair(rt: u32, rt2: u32) -> u32 {
     0xA8C1_0000 | (rt2 << 10) | (ZR << 5) | rt
 }
@@ -552,6 +630,11 @@ pub(super) fn vector_mem(quad: bool, load: bool, rt: u32, rn: u32, index: u32) -
     base | (u32::from(load) << 22) | (index << 10) | (rn << 5) | rt
 }
 
+/// `ldr`/`str qt, [rn], #disp` (post-indexed 16-byte vector access).
+pub(super) fn vector_mem_post(load: bool, rt: u32, rn: u32, disp: i32) -> u32 {
+    0x3C80_0400 | (u32::from(load) << 22) | ((disp as u32 & 0x1ff) << 12) | (rn << 5) | rt
+}
+
 /// `mov vd.s[0], vn.s[0]`: the low 32-bit lane, leaving the rest of `rd` alone.
 /// That is what a register-to-register `movss` does to its destination.
 pub(super) fn move_low_single(rd: u32, rn: u32) -> u32 {
@@ -684,12 +767,9 @@ pub(super) fn cbnz(rt: u32) -> u32 {
     0xB500_0000 | rt
 }
 
-/// `tbz rt, #bit, +0`: branch when a bit is clear, patched by [`patch`]. The
-/// address test in front of a shadow-stack pop uses bit 63: a borrow — `sp`
-/// below the top it must stay under — sets it. `bit` 31 selects the word, 5
-/// bits within it.
-pub(super) fn tbz(rt: u32, bit: u32) -> u32 {
-    0x3600_0000 | ((bit >> 5) << 31) | ((bit & 31) << 19) | rt
+/// `tbnz rt, #bit, +0`: branch when a bit is set, patched by [`patch`].
+pub(super) fn tbnz(rt: u32, bit: u32) -> u32 {
+    0x3700_0000 | ((bit >> 5) << 31) | ((bit & 31) << 19) | rt
 }
 
 pub(super) fn cbz(rt: u32) -> u32 {
