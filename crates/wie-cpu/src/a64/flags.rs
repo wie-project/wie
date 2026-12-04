@@ -1,11 +1,13 @@
 //! Which flags are needed where, and how x86 conditions map to AArch64.
 
-use std::collections::BTreeMap;
-
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind};
 
 use super::asm::Cond;
+
+/// Bit 4 in the packed liveness byte returned by [`analyze_flags`]: `PF`/`AF`
+/// shadow flags are live out of this instruction.
+pub(super) const SHADOW_BIT: u8 = 1 << 4;
 
 /// Which of the four `NZCV` flags (`CF`, `ZF`, `SF`, `OF`) something later may read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,6 +20,10 @@ impl LiveFlags {
     pub(super) const SF: Self = Self(1 << 2);
     pub(super) const OF: Self = Self(1 << 3);
     pub(super) const ALL: Self = Self(0b1111);
+
+    pub(super) fn from_packed(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
 
     pub(super) fn any(self) -> bool {
         self.0 != 0
@@ -119,7 +125,6 @@ fn overwrites_all(instr: &Instruction) -> bool {
 
 /// One instruction as the fixed point sees it.
 struct Node {
-    ip: u64,
     /// Successors as indices; [`EXIT`] for one outside the unit, [`NONE`] for
     /// an absent second one.
     next: [u32; 2],
@@ -131,38 +136,29 @@ const EXIT: u32 = u32::MAX;
 const NONE: u32 = u32::MAX - 1;
 
 /// Combined backward liveness for `NZCV` (bits 0..4) and shadow `PF`/`AF`
-/// (bit 4) in one pass over the unit's CFG.
+/// (bit 4) in one pass over the unit's CFG, returning a dense `Vec<u8>`
+/// indexed by position in `code`.
 ///
 /// Anything whose successor is not in `code` (`call`, `ret`, indirect
 /// branches, an edge into another unit) counts as reading all five bits, so
 /// flags are live at every unit boundary.
-pub(super) fn analyze_flags(
-    code: &BTreeMap<u64, Instruction>,
-) -> (AHashMap<u64, LiveFlags>, AHashSet<u64>) {
+pub(super) fn analyze_flags(code: &[(u64, Instruction)], index: &AHashMap<u64, u32>) -> Vec<u8> {
     // iced's `RflagsBits` are *not* `RFLAGS` bit positions: `PF` is 0x20 and
     // `AF` is 0x8 (0x4 is `ZF`).
     const PF_AF: u32 = 0x20 | 0x8;
-    const SHADOW_BIT: u8 = 1 << 4;
     const EXIT_MASK: u8 = LiveFlags::ALL.0 | SHADOW_BIT;
 
-    let addresses: Vec<u64> = code.keys().copied().collect();
-    let index = |at: u64| {
-        addresses
-            .binary_search(&at)
-            .ok()
-            .and_then(|i| u32::try_from(i).ok())
-            .unwrap_or(EXIT)
-    };
+    let lookup = |at: u64| index.get(&at).copied().unwrap_or(EXIT);
     let nodes: Vec<Node> = code
         .iter()
-        .map(|(&ip, instr)| {
+        .map(|(_, instr)| {
             let (next, straight) = match instr.flow_control() {
-                FlowControl::Next => ([index(instr.next_ip()), NONE], true),
+                FlowControl::Next => ([lookup(instr.next_ip()), NONE], true),
                 FlowControl::UnconditionalBranch => {
-                    ([index(instr.near_branch_target()), NONE], true)
+                    ([lookup(instr.near_branch_target()), NONE], true)
                 }
                 FlowControl::ConditionalBranch => (
-                    [index(instr.next_ip()), index(instr.near_branch_target())],
+                    [lookup(instr.next_ip()), lookup(instr.near_branch_target())],
                     true,
                 ),
                 _ => ([EXIT, NONE], false),
@@ -180,12 +176,7 @@ pub(super) fn analyze_flags(
             if overwrites_shadow(instr) {
                 kills |= SHADOW_BIT;
             }
-            Node {
-                ip,
-                next,
-                reads,
-                kills,
-            }
+            Node { next, reads, kills }
         })
         .collect();
 
@@ -214,23 +205,19 @@ pub(super) fn analyze_flags(
         }
     }
 
-    let mut live = AHashMap::with_capacity(nodes.len());
-    let mut shadow = AHashSet::new();
-    for (node, out) in nodes.iter().zip(live_out) {
-        let nzcv = out & LiveFlags::ALL.0;
-        if nzcv != 0 {
-            live.insert(node.ip, LiveFlags(nzcv));
-        }
-        if out & SHADOW_BIT != 0 {
-            shadow.insert(node.ip);
-        }
-    }
-    (live, shadow)
+    live_out
 }
 
 #[cfg(test)]
-pub(super) fn live_shadow_flags(code: &BTreeMap<u64, Instruction>) -> AHashSet<u64> {
-    analyze_flags(code).1
+pub(super) fn live_shadow_flags(
+    code: &[(u64, Instruction)],
+    index: &AHashMap<u64, u32>,
+) -> ahash::AHashSet<u64> {
+    let live_out = analyze_flags(code, index);
+    code.iter()
+        .zip(live_out)
+        .filter_map(|(&(ip, _), out)| (out & SHADOW_BIT != 0).then_some(ip))
+        .collect()
 }
 
 /// True when the instruction can hand the guest to the host without a

@@ -874,7 +874,7 @@ impl Emitter {
         arithmetic: bool,
         base: u32,
     ) {
-        if !self.shadow.contains(&self.ip) {
+        if !self.shadow_live() {
             // Nothing in this unit reads `PF` or `AF` before they are written
             // again.
             return;

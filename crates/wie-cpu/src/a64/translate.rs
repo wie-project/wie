@@ -4,16 +4,14 @@
 //! Anything outside the supported subset becomes an exit that names the
 //! instruction, never an approximation.
 
-use std::collections::BTreeMap;
-
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 use thiserror::Error;
 
 use super::asm::{self, Logic, Size};
 #[cfg(test)]
 use super::flags::live_shadow_flags;
-use super::flags::{LiveFlags, analyze_flags, condition};
+use super::flags::{LiveFlags, SHADOW_BIT, analyze_flags, condition};
 use super::{EXIT_LOOKUP, EXIT_UNSUPPORTED, TABLE_BITS, invalid_access};
 
 pub(super) const RSP: u32 = 4;
@@ -113,10 +111,10 @@ pub(super) struct Emitter {
     /// Constants to load from the pool at the end of the unit: the `ldr` site
     /// and the value. One pool word pair per distinct value, never executed.
     literals: Vec<(usize, u64)>,
-    /// Instructions whose `PF`/`AF` a later one reads: only those pay for the
-    /// shadow-register update (see [`analyze_flags`]).
-    pub(super) shadow: AHashSet<u64>,
-    /// Guest address of the instruction being emitted, for that lookup.
+    /// Whether the instruction currently being emitted has live `PF`/`AF`
+    /// shadow flags (set per instruction from `analyze_flags`).
+    shadow_is_live: bool,
+    /// Guest address of the instruction being emitted.
     pub(super) ip: u64,
 }
 
@@ -133,21 +131,29 @@ pub(super) fn unsupported(instr: &Instruction) -> TranslateError {
 /// surrounds it.
 pub type Fetch<'a> = dyn Fn(u64, &mut [u8; 15]) -> usize + 'a;
 
+/// Discovered instructions sorted by guest address, with an O(1) IP → index map.
+struct Discovered {
+    insns: Vec<(u64, Instruction)>,
+    index: AHashMap<u64, u32>,
+}
+
 /// Decode what is reachable from `entry` by direct control flow and is not
 /// translated yet.
 fn discover(
     fetch: &Fetch<'_>,
     entry: u64,
     known: &dyn Fn(u64) -> Option<usize>,
-) -> Result<BTreeMap<u64, Instruction>, TranslateError> {
-    let mut found = BTreeMap::new();
+) -> Result<Discovered, TranslateError> {
+    let limit = unit_limit();
+    let mut insns: Vec<(u64, Instruction)> = Vec::with_capacity(limit.min(128));
+    let mut index: AHashMap<u64, u32> = AHashMap::with_capacity(limit.min(128));
     let mut work = vec![entry];
     while let Some(ip) = work.pop() {
         // What is left over is looked up, like any untranslated target.
-        if found.len() == unit_limit() {
+        if insns.len() == limit {
             break;
         }
-        if found.contains_key(&ip) || (ip != entry && known(ip).is_some()) {
+        if index.contains_key(&ip) || (ip != entry && known(ip).is_some()) {
             continue;
         }
         let mut buffer = [0; 15];
@@ -169,14 +175,20 @@ fn discover(
             FlowControl::IndirectCall => work.push(next),
             _ => {}
         }
-        found.insert(ip, instr);
+        let pos = insns.len() as u32;
+        index.insert(ip, pos);
+        insns.push((ip, instr));
     }
-    Ok(found)
+    insns.sort_unstable_by_key(|&(ip, _)| ip);
+    for (i, &(ip, _)) in insns.iter().enumerate() {
+        index.insert(ip, i as u32);
+    }
+    Ok(Discovered { insns, index })
 }
 
 impl Emitter {
     pub(super) fn shadow_live(&self) -> bool {
-        self.shadow.contains(&self.ip)
+        self.shadow_is_live
     }
 
     pub(super) fn op(&mut self, word: u32) {
@@ -648,15 +660,15 @@ pub fn translate_from(
     _shadow_top: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
-    let instructions = discover(fetch, entry, known)?;
-    let (live, shadow) = analyze_flags(&instructions);
+    let discovered = discover(fetch, entry, known)?;
+    let liveness = analyze_flags(&discovered.insns, &discovered.index);
     let spec = Spec {
         entry,
         at,
         table,
         known,
     };
-    let (unit, refused) = emit_unit(&instructions, &live, &shadow, &spec)?;
+    let (unit, refused) = emit_unit(&discovered, &liveness, false, &spec)?;
     if !refused {
         return Ok(unit);
     }
@@ -665,20 +677,20 @@ pub fn translate_from(
     // be dropped, so every write in the unit keeps the record: the unit is
     // exit-heavy by construction anyway, and paying one extra emission for it
     // is cheaper than never being able to trust the record.
-    let everything: AHashSet<u64> = instructions.keys().copied().collect();
-    Ok(emit_unit(&instructions, &live, &everything, &spec)?.0)
+    Ok(emit_unit(&discovered, &liveness, true, &spec)?.0)
 }
 
 /// Emit one unit, and say whether any of it had to be handed to the fallback.
 fn emit_unit(
-    instructions: &BTreeMap<u64, Instruction>,
-    live: &AHashMap<u64, LiveFlags>,
-    shadow: &AHashSet<u64>,
+    discovered: &Discovered,
+    liveness: &[u8],
+    force_shadow: bool,
     spec: &Spec<'_>,
 ) -> Result<(Unit, bool), TranslateError> {
+    let insns = &discovered.insns;
     let mut refused = false;
     let mut e = Emitter {
-        code: Vec::with_capacity((instructions.len() * 3).min(UNIT_WORDS + 128)),
+        code: Vec::with_capacity((insns.len() * 3).min(UNIT_WORDS + 128)),
         at: spec.at,
         table: spec.table,
         fixups: Vec::new(),
@@ -686,32 +698,34 @@ fn emit_unit(
         guards: Vec::new(),
         exits: Vec::new(),
         literals: Vec::new(),
-        shadow: shadow.clone(),
+        shadow_is_live: false,
         ip: spec.entry,
     };
-    let mut bodies: AHashMap<u64, usize> = AHashMap::with_capacity(instructions.len());
+    let mut bodies: AHashMap<u64, usize> = AHashMap::with_capacity(insns.len());
     // The entry is the word the host jumps to, so its block is emitted first and
     // the rest follow in address order: a unit that runs out of its word budget
     // leaves later blocks to lookups, never the one it was asked to translate.
-    let mut order: Vec<u64> = Vec::with_capacity(instructions.len());
+    let mut order: Vec<usize> = Vec::with_capacity(insns.len());
+    let mut first = vec![false; insns.len()];
     let mut ip = spec.entry;
-    while let Some(instr) = instructions.get(&ip) {
-        order.push(ip);
+    while let Some(&idx) = discovered.index.get(&ip) {
+        let idx = idx as usize;
+        order.push(idx);
+        first[idx] = true;
+        let instr = &insns[idx].1;
         if !falls_through(instr) {
             break;
         }
         ip = instr.next_ip();
     }
-    let first: AHashSet<u64> = order.iter().copied().collect();
-    order.extend(
-        instructions
-            .keys()
-            .copied()
-            .filter(|ip| !first.contains(ip)),
-    );
+    for (idx, &in_first) in first.iter().enumerate() {
+        if !in_first {
+            order.push(idx);
+        }
+    }
     let mut ordered = order.into_iter().peekable();
-    while let Some(ip) = ordered.next() {
-        let instr = &instructions[&ip];
+    while let Some(idx) = ordered.next() {
+        let (ip, ref instr) = insns[idx];
         if e.code.len() >= UNIT_WORDS {
             // Long enough: what is left is looked up when reached, like a
             // target this unit does not hold. It keeps every guard's `tbz`
@@ -728,9 +742,11 @@ fn emit_unit(
             e.exits.len(),
         );
         e.ip = ip;
+        let packed = liveness[idx];
+        e.shadow_is_live = force_shadow || (packed & SHADOW_BIT != 0);
         // The first lowering that takes the instruction wins; each is tried
         // from a clean slate, with whatever the last one half-emitted dropped.
-        let live_flags = live.get(&ip).copied().unwrap_or(LiveFlags::NONE);
+        let live_flags = LiveFlags::from_packed(packed);
         let mut lowered = false;
         for lower in [
             Emitter::instruction,
@@ -756,7 +772,10 @@ fn emit_unit(
             // The fall-through is usually the next one emitted. It is not when
             // it was translated earlier or instructions overlap.
             let next = instr.next_ip();
-            if ordered.peek().is_none_or(|&following| following != next) {
+            if ordered
+                .peek()
+                .is_none_or(|&following| insns[following].0 != next)
+            {
                 e.branch(asm::B, next);
             }
         }
@@ -941,8 +960,8 @@ mod tests {
             out[..got].copy_from_slice(&from[..got]);
             got
         };
-        let instructions = discover(&fetch, 0, &|_| None).expect("decodes");
-        assert!(live_shadow_flags(&instructions).contains(&0));
+        let discovered = discover(&fetch, 0, &|_| None).expect("decodes");
+        assert!(live_shadow_flags(&discovered.insns, &discovered.index).contains(&0));
     }
 
     #[test]

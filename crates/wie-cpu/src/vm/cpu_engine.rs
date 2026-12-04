@@ -21,7 +21,7 @@
 //! it fills, rather than evicting.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use ahash::AHashMap;
@@ -62,9 +62,10 @@ pub struct VmCpu {
     iced: IcedCpu,
     /// Guest address → `(first word of its translation, instructions)`.
     translated: AHashMap<u64, (usize, usize)>,
-    /// Cache word → guest address of the instruction that starts there: the way
-    /// back from a faulting host instruction to the guest one.
-    origins: BTreeMap<usize, u64>,
+    /// Per-segment `(cache word, guest address)` sorted by word: the way back
+    /// from a faulting host instruction to the guest one, without BTree node
+    /// allocations.
+    origins: Vec<Vec<(usize, u64)>>,
     /// Next free word. Segments are laid out back to back, so this is also
     /// `segment * segment_words + offset within the segment`.
     pub(crate) words: usize,
@@ -258,30 +259,31 @@ fn lock_wr(mem: &RwLock<GuestMemory>) -> std::sync::RwLockWriteGuard<'_, GuestMe
 /// the next lookup re-reads the guest's bytes and translates again.
 fn drop_translations(
     translated: &mut AHashMap<u64, (usize, usize)>,
-    origins: &mut BTreeMap<usize, u64>,
+    origins: &mut [Vec<(usize, u64)>],
     segment: &mut [Vec<u64>],
     start: u64,
     end: u64,
 ) -> Vec<u64> {
-    let dropped: Vec<(u64, usize)> = translated
-        .iter()
-        .filter(|(ip, _)| (start..end).contains(*ip))
-        .map(|(&ip, &(word, _))| (ip, word))
+    let dropped: Vec<u64> = translated
+        .keys()
+        .copied()
+        .filter(|ip| (start..end).contains(ip))
         .collect();
-    for &(ip, word) in &dropped {
+    for &ip in &dropped {
         translated.remove(&ip);
-        // An instruction that emits no words leaves its address on the word the
-        // next one owns, so only the origin that still names this address goes.
-        if origins.get(&word) == Some(&ip) {
-            origins.remove(&word);
-        }
+    }
+    // An instruction that emits no words leaves its address on the word the
+    // next one owns, so only origins whose owning address is in `[start, end)`
+    // are dropped.
+    for list in origins.iter_mut() {
+        list.retain(|&(_, ip)| !(start..end).contains(&ip));
     }
     // A segment's list is what `recycle` walks: an address left in it would drop
     // the live translation of the next incarnation of that address.
     for list in segment.iter_mut() {
         list.retain(|ip| !(start..end).contains(ip));
     }
-    dropped.into_iter().map(|(ip, _)| ip).collect()
+    dropped
 }
 
 /// The page span a `MEM_DECOMMIT` gives back: whole pages, from the page the
@@ -381,7 +383,7 @@ impl VmCpu {
             iced: IcedCpu::new_standalone_with_mem(Arc::clone(&mem)),
             mem,
             translated: AHashMap::new(),
-            origins: BTreeMap::new(),
+            origins: vec![Vec::new(); segments],
             words: 0,
             segment_words: (limit / segments).max(1),
             segment: vec![Vec::new(); segments],
@@ -454,7 +456,9 @@ impl VmCpu {
     /// The guest instruction whose translation holds the host address `pc`.
     fn origin(&self, pc: u64) -> Option<u64> {
         let word = usize::try_from(pc.checked_sub(self.vm.code_address(0))? / 4).ok()?;
-        self.origins.range(..=word).next_back().map(|(_, &ip)| ip)
+        let seg = self.origins.get(word / self.segment_words)?;
+        let pos = seg.partition_point(|&(w, _)| w <= word);
+        pos.checked_sub(1).map(|i| seg[i].1)
     }
 
     /// A guest access that stage 1 refused for good, reported as iced reports
@@ -608,7 +612,9 @@ impl VmCpu {
             );
         }
         self.translated.clear();
-        self.origins.clear();
+        for list in &mut self.origins {
+            list.clear();
+        }
         for segment in &mut self.segment {
             segment.clear();
         }
@@ -646,14 +652,7 @@ impl VmCpu {
             self.vm.set_table_slot(table_slot(ip), u64::MAX, 0);
         }
         self.words = next * self.segment_words;
-        let reused: Vec<usize> = self
-            .origins
-            .range(self.words..self.words + self.segment_words)
-            .map(|(&word, _)| word)
-            .collect();
-        for word in reused {
-            self.origins.remove(&word);
-        }
+        self.origins[next].clear();
         self.evictions += 1;
         self.vm
             .reset_shadow_stack()
@@ -860,13 +859,27 @@ impl VmCpu {
         self.vm.write_code(self.vm.code_offset(at), &unit.code);
         self.words += unit.code.len();
         self.units += 1;
-        let segment = &mut self.segment[at / self.segment_words];
-        // In address order, so where an instruction emits no words the one
-        // after it, which owns the word, is the one that stays.
+        let seg_idx = at / self.segment_words;
+        let segment = &mut self.segment[seg_idx];
+        let mut unit_origins: Vec<(usize, u64)> = Vec::with_capacity(len);
         for (ip, word) in unit.entries {
-            self.origins.insert(word, ip);
             self.translated.insert(ip, (word, len));
             segment.push(ip);
+            unit_origins.push((word, ip));
+        }
+        // Sort by `(word, ip)` and keep the last `ip` per `word`, matching
+        // address-order overwrite for 0-word instructions (`nop`) while keeping
+        // `origins[seg_idx]` strictly sorted by `word`.
+        unit_origins.sort_unstable();
+        let seg_origins = &mut self.origins[seg_idx];
+        for (word, ip) in unit_origins {
+            if let Some(last) = seg_origins.last_mut()
+                && last.0 == word
+            {
+                last.1 = ip;
+            } else {
+                seg_origins.push((word, ip));
+            }
         }
         let word = self
             .translated
@@ -1919,20 +1932,29 @@ mod tests {
     use super::*;
 
     type Translated = AHashMap<u64, (usize, usize)>;
+    type Origins = Vec<Vec<(usize, u64)>>;
 
     /// `units` translated, two words each, alternating between two segments —
     /// the shape `host_address` builds.
-    fn fixture(units: &[u64]) -> (Translated, BTreeMap<usize, u64>, Vec<Vec<u64>>) {
+    fn fixture(units: &[u64]) -> (Translated, Origins, Vec<Vec<u64>>) {
         let mut translated = Translated::new();
-        let mut origins = BTreeMap::new();
+        let mut origins = vec![Vec::new(), Vec::new()];
         let mut segment = vec![Vec::new(), Vec::new()];
         for (index, &ip) in units.iter().enumerate() {
             let word = index * 2;
             translated.insert(ip, (word, 1));
-            origins.insert(word, ip);
+            origins[index % 2].push((word, ip));
             segment[index % 2].push(ip);
         }
         (translated, origins, segment)
+    }
+
+    fn origin_at(origins: &Origins, word: usize) -> Option<u64> {
+        origins
+            .iter()
+            .flat_map(|seg| seg.iter())
+            .find(|&&(w, _)| w == word)
+            .map(|&(_, ip)| ip)
     }
 
     /// The flush a patched function needs: the entry points the range names are
@@ -1950,10 +1972,10 @@ mod tests {
         // The words themselves stay in the cache, so their `origins` entries are
         // the only route back from a fault address: a dropped one must not
         // resolve to a guest instruction the engine no longer holds.
-        assert_eq!(origins.get(&2), None);
-        assert_eq!(origins.get(&4), None);
-        assert_eq!(origins.get(&0), Some(&0x1000));
-        assert_eq!(origins.get(&6), Some(&0x2000));
+        assert_eq!(origin_at(&origins, 2), None);
+        assert_eq!(origin_at(&origins, 4), None);
+        assert_eq!(origin_at(&origins, 0), Some(0x1000));
+        assert_eq!(origin_at(&origins, 6), Some(0x2000));
         // `recycle` walks these lists: an address left in one would drop the
         // *live* translation of the next incarnation of that address.
         assert_eq!(segment, [vec![0x1000], vec![0x2000]]);
@@ -1966,14 +1988,13 @@ mod tests {
         let mut translated = Translated::new();
         translated.insert(0x1000, (0, 2));
         translated.insert(0x1001, (0, 1));
-        let mut origins = BTreeMap::new();
-        origins.insert(0, 0x1001);
+        let mut origins = vec![vec![(0, 0x1001)]];
         let mut segment = vec![vec![0x1000, 0x1001]];
         let dropped =
             drop_translations(&mut translated, &mut origins, &mut segment, 0x1000, 0x1001);
         // Half-open, so the address at `end` is not in the drop.
         assert_eq!(dropped, [0x1000]);
-        assert_eq!(origins.get(&0), Some(&0x1001));
+        assert_eq!(origin_at(&origins, 0), Some(0x1001));
         assert_eq!(segment, [vec![0x1001]]);
     }
 
