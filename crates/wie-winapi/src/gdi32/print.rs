@@ -609,8 +609,6 @@ mod tests {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: crate::GuestStdinMode::InjectOnly,
-                ucrt_files: ahash::HashMap::default(),
-                ucrt_next_file_va: 0x0000_0000_6900_0000,
                 cached_streams: ahash::HashMap::default(),
             },
             process: ProcessState {
