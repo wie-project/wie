@@ -28,6 +28,20 @@ pub struct DllExports {
     pub ordinal_base: u16,
     /// Total number of export entries.
     pub export_count: u16,
+    /// Exports that another module serves.
+    pub forwards: Vec<ExportForward>,
+}
+
+/// One forwarded export: the PE entry names `module.function` (or
+/// `module.#ordinal`) in place of an address.
+#[derive(Debug, Clone)]
+pub struct ExportForward {
+    /// Export name, absent for an ordinal-only export.
+    pub name: Option<String>,
+    /// Ordinal, already offset by the ordinal base.
+    pub ordinal: u16,
+    /// The forwarder string.
+    pub target: String,
 }
 
 /// Base address for real loaded module handles (above fake handle range).
@@ -208,8 +222,8 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
 
     // Compute the export directory's RVA range to detect forwarders.
     // A forwarder has an RVA that points into the export directory itself
-    // (where the forwarder string lives). We zero those out so callers
-    // can treat RVA 0 as "unresolvable".
+    // (where the forwarder string lives). The address maps are zeroed for
+    // those; `forwards` records them for the loader to resolve.
     let export_dir_end = u64::from(export_rva).saturating_add(u64::from(export_dir.size));
 
     // Build the address table in host memory by reading 4-byte RVA entries
@@ -219,21 +233,28 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
             let i_u32 = u32::try_from(i).unwrap_or(0);
             let entry_file_off =
                 rva_to_file_offset(pe, address_table_rva.wrapping_add(i_u32.wrapping_mul(4))).ok();
-            let rva = match entry_file_off {
+            match entry_file_off {
                 Some(off) if off.saturating_add(4) <= pe_bytes.len() => {
                     u64::from(read_u32_le(pe_bytes, off))
                 }
                 _ => 0,
-            };
-            // If the RVA falls within the export directory, it's a forwarder
-            // string, not a real export address.
-            if rva != 0 && rva >= u64::from(export_rva) && rva < export_dir_end {
-                0
-            } else {
-                rva
             }
         })
         .collect();
+    let is_forward = |rva: u64| rva >= u64::from(export_rva) && rva < export_dir_end;
+    let forward_target = |index: usize| {
+        let rva = address_table
+            .get(index)
+            .copied()
+            .filter(|&rva| is_forward(rva))?;
+        let offset = rva_to_file_offset(pe, u32::try_from(rva).ok()?).ok()?;
+        let text = pe_bytes.get(offset..)?;
+        let end = text.iter().position(|&byte| byte == 0)?;
+        std::str::from_utf8(text.get(..end)?)
+            .ok()
+            .map(str::to_owned)
+    };
+    let mut forwards = Vec::new();
 
     // Read name-pointer table entries.
     for i in 0..num_names {
@@ -256,10 +277,11 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
             let ordinal = u16::try_from(ordinal_base)
                 .unwrap_or(0)
                 .wrapping_add(ordinal_idx);
-            let function_rva = address_table
+            let address = address_table
                 .get(usize::from(ordinal_idx))
                 .copied()
                 .unwrap_or(0);
+            let function_rva = if is_forward(address) { 0 } else { address };
 
             // Read the export name (C string at name_rva in file).
             if let Ok(name_off) = rva_to_file_offset(pe, u32::try_from(name_rva).unwrap_or(0)) {
@@ -269,8 +291,14 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
                 if !name_bytes.is_empty()
                     && let Ok(name) = std::str::from_utf8(name_bytes)
                 {
-                    // Only store non-zero RVAs (forwarders and unused
-                    // slots are stored as 0 and excluded here).
+                    if let Some(target) = forward_target(usize::from(ordinal_idx)) {
+                        forwards.push(ExportForward {
+                            name: Some(name.to_owned()),
+                            ordinal,
+                            target,
+                        });
+                    }
+                    // Forwarders and unused slots are 0 and excluded here.
                     if function_rva != 0 {
                         by_name.insert(name.to_ascii_lowercase(), function_rva);
                     }
@@ -290,6 +318,7 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
         by_ordinal,
         ordinal_base: u16::try_from(ordinal_base).unwrap_or(0),
         export_count: u16::try_from(num_functions).unwrap_or(0),
+        forwards,
     })
 }
 
@@ -687,6 +716,8 @@ pub struct DllLoadResult {
     pub image_base: u64,
     /// Names of DLLs this module depends on (for recursive loading).
     pub dependencies: Vec<String>,
+    /// Exports still to be resolved by [`bind_forwards`].
+    pub forwards: Vec<ExportForward>,
     /// Section map plan with final protects, as applied to the loaded image.
     ///
     /// Callers that patch IAT slots after [`load_dll`] returns (static
@@ -904,13 +935,7 @@ pub fn load_dll(
     for import in &imports {
         let lib_lower = import.library.to_ascii_lowercase();
         if seen_libs.insert(lib_lower) {
-            // Skip API-set / UCRT DLLs from recursive dependency loading.
-            // These virtual DLLs (api-ms-win-crt-*, ucrtbase.dll, msvcrt.dll)
-            // don't exist on disk — their functions are resolved individually
-            // by the import resolver above and don't need module loading.
-            if !crate::ucrt::is_ucrt_library(&import.library) {
-                dependencies.push(import.library.clone());
-            }
+            dependencies.push(import.library.clone());
         }
 
         let name = if import.name.is_empty() {
@@ -966,6 +991,7 @@ pub fn load_dll(
         module,
         image_base,
         dependencies,
+        forwards: exports.forwards,
         map_plan,
     })
 }
@@ -1030,6 +1056,130 @@ fn host_export_override(
     let fake_va = fake_resolve(library, name, 0)?;
     crate::host_exports::record(engine, state, library, name, fake_va);
     Ok(Some(fake_va))
+}
+
+/// Resolve the forwarded exports of a freshly loaded module, so static imports
+/// and `GetProcAddress` find them like any other.
+///
+/// A forward to a runtime or guest DLL loads that module; one to a host library
+/// resolves through `fake_resolve`. An unresolvable forward stays missing.
+pub(crate) fn bind_forwards(
+    engine: &mut dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    result: &DllLoadResult,
+    fake_resolve: &mut dyn FnMut(&str, &str, u64) -> anyhow::Result<u64>,
+    static_dll_mains: &mut Vec<StaticDllMain>,
+) -> Result<()> {
+    for forward in &result.forwards {
+        let Some((module, function)) = forward.target.rsplit_once('.') else {
+            continue;
+        };
+        let library = normalize_dll_name(&format!("{module}.dll"));
+        let function = function
+            .strip_prefix('#')
+            .map_or_else(|| function.to_owned(), |n| format!("ORDINAL {n}"));
+        let address = if crate::dispatch_table::prefers_native_dll(&library) {
+            resolve_static_guest_import(
+                engine,
+                state,
+                &library,
+                &function,
+                fake_resolve,
+                static_dll_mains,
+            )?
+        } else {
+            Some(fake_resolve(&library, &function, 0)?)
+        };
+        let Some(address) = address else {
+            continue;
+        };
+        let Some(loaded) = state
+            .module_state
+            .loaded_modules
+            .get_mut(&result.module.name)
+        else {
+            continue;
+        };
+        // Export maps hold offsets from the module base; a target in another
+        // module is one that wraps.
+        let offset = address.wrapping_sub(loaded.image_base);
+        if let Some(name) = &forward.name {
+            loaded
+                .exports_by_name
+                .insert(name.to_ascii_lowercase(), offset);
+        }
+        loaded.exports_by_ordinal.insert(forward.ordinal, offset);
+    }
+    Ok(())
+}
+
+/// Point the guest-DLL imports of a freshly loaded module at the exports they
+/// name, loading the dependencies as needed.
+///
+/// `slots` spans the IAT entries of `imports`. `load_dll` has already applied
+/// the section protects (the IAT is READONLY), so the span is relaxed, patched
+/// and re-protected. A failed nested load keeps that slot's placeholder: the
+/// parent still loads and its own exports remain usable.
+pub(crate) fn bind_guest_imports(
+    engine: &mut dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    result: &DllLoadResult,
+    nested: Vec<(String, String, u64)>,
+    slots: std::ops::Range<u64>,
+    fake_resolve: &mut dyn FnMut(&str, &str, u64) -> anyhow::Result<u64>,
+    static_dll_mains: &mut Vec<StaticDllMain>,
+) -> Result<()> {
+    let slot_span = slots.end.saturating_sub(slots.start);
+    engine
+        .virtual_protect(
+            slots.start,
+            usize::try_from(slot_span).context("nested IAT span too large")?,
+            wie_cpu::protect::PAGE_READWRITE,
+        )
+        .context("failed to relax nested IAT span for static import patching")?;
+
+    let patch_result = (|| -> Result<()> {
+        for (lib, imp, slot) in nested {
+            match resolve_static_guest_import(
+                engine,
+                state,
+                &lib,
+                &imp,
+                fake_resolve,
+                static_dll_mains,
+            ) {
+                Ok(Some(va)) => {
+                    engine.mem_write(slot, &va.to_le_bytes()).with_context(|| {
+                        format!("failed to patch nested static import {lib}!{imp}")
+                    })?;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        target: "wiegui",
+                        lib, imp,
+                        error = %format!("{e:#}"),
+                        "nested static guest import load failed; keeping placeholder"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })();
+    let restored = apply_pe_section_protects(engine, &result.map_plan, result.image_base)
+        .context("failed to re-apply DLL section protects after nested static patching");
+    if let Err(patch_err) = patch_result {
+        if let Err(restore_err) = restored {
+            tracing::warn!(
+                target: "wiegui",
+                error = %format!("{restore_err:#}"),
+                "failed to restore DLL section protects after nested patch error"
+            );
+        }
+        return Err(patch_err);
+    }
+    restored?;
+    Ok(())
 }
 
 pub fn resolve_static_guest_import(
@@ -1113,6 +1263,8 @@ pub fn resolve_static_guest_import(
     })
     .with_context(|| format!("failed to load guest DLL {}", host.display()))?;
 
+    bind_forwards(engine, state, &result, fake_resolve, static_dll_mains)?;
+
     // Static (IAT) dependency: pinned against FreeLibrary for the process
     // lifetime, and DllMain(PROCESS_ATTACH) runs before the exe entry.
     if let Some(stored) = state.module_state.loaded_modules.get_mut(&norm) {
@@ -1134,69 +1286,27 @@ pub fn resolve_static_guest_import(
         "loaded static guest DLL"
     );
 
-    // Resolve the loaded DLL's own guest-DLL imports. `load_dll` already
-    // applied the DLL's section protects (IAT is READONLY), so relax the
-    // nested-slot span, patch, then re-apply the protects. A failed nested
-    // load keeps that slot's placeholder — the parent DLL still loads and its
-    // own exports remain usable. The protects restore is unconditional: a
-    // failed patch write must not leave the IAT span relaxed.
     if let (Some(first_slot), Some(last_slot)) = (nested_first, nested_last) {
-        let slot_span = last_slot.saturating_sub(first_slot);
-        engine
-            .virtual_protect(
-                first_slot,
-                usize::try_from(slot_span).context("nested IAT span too large")?,
-                wie_cpu::protect::PAGE_READWRITE,
-            )
-            .context("failed to relax nested IAT span for static import patching")?;
-
-        let patch_result = (|| -> Result<()> {
-            for (lib, imp, slot) in nested {
-                match resolve_static_guest_import(
-                    engine,
-                    state,
-                    &lib,
-                    &imp,
-                    fake_resolve,
-                    static_dll_mains,
-                ) {
-                    Ok(Some(va)) => {
-                        engine.mem_write(slot, &va.to_le_bytes()).with_context(|| {
-                            format!("failed to patch nested static import {lib}!{imp}")
-                        })?;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "wiegui",
-                            lib, imp,
-                            error = %format!("{e:#}"),
-                            "nested static guest import load failed; keeping placeholder"
-                        );
-                    }
-                }
-            }
-            Ok(())
-        })();
-        let restored = apply_pe_section_protects(engine, &result.map_plan, result.image_base)
-            .context("failed to re-apply DLL section protects after nested static patching");
-        if let Err(patch_err) = patch_result {
-            if let Err(restore_err) = restored {
-                tracing::warn!(
-                    target: "wiegui",
-                    error = %format!("{restore_err:#}"),
-                    "failed to restore DLL section protects after nested patch error"
-                );
-            }
-            return Err(patch_err);
-        }
-        restored?;
+        bind_guest_imports(
+            engine,
+            state,
+            &result,
+            nested,
+            first_slot..last_slot,
+            fake_resolve,
+            static_dll_mains,
+        )?;
     }
 
     if let Some(fake_va) = host_export_override(engine, state, library, name, fake_resolve)? {
         return Ok(Some(fake_va));
     }
-    Ok(result.module.get_export_va(name))
+    // The registered module, not `result.module`: forwards were bound into it.
+    Ok(state
+        .module_state
+        .loaded_modules
+        .get(&result.module.name)
+        .and_then(|module| module.get_export_va(name)))
 }
 
 // ---------------------------------------------------------------------------
