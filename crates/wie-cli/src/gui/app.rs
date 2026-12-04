@@ -1290,11 +1290,7 @@ pub fn run_gui_windowed(
                         // `WIE_CAPTURE_STREAM=0` opts back out to the
                         // legacy in-handler raster path. The handle's Drop
                         // stops + joins the thread at teardown.
-                        let _capture_streamer = if std::env::var("WIE_CAPTURE_STREAM")
-                            .is_ok_and(|v| v == "0")
-                        {
-                            None
-                        } else {
+                        let _capture_streamer = {
                             let capture_proxy = proxy.clone();
                             let capture_pending = pending_frame_guest.clone();
                             handle.enable_capture_stream(Box::new(move || {

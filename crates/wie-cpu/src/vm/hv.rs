@@ -499,7 +499,7 @@ impl Vm {
             slice_armed: false,
             vtimer_offset: 0,
             cost: Cost::default(),
-            timed: std::env::var_os("WIE_VM_STATS").is_some(),
+            timed: false,
         };
         if let Err(e) = vm.bring_up() {
             release_slot(&shared.slots, slot);

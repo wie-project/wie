@@ -55,26 +55,14 @@ const UNIT_LIMIT: usize = 512;
 /// reaches its stubs, and the fall-through past the cap becomes a lookup.
 const UNIT_WORDS: usize = 1024;
 
-/// `WIE_VM_GUARD=1` tests every guest access for an address in the translator's
-/// half before it runs. Off by default: see [`Emitter::guard`] for the cost.
+/// Software bounds guard is always off; EL0 `AP[1]` protects translator memory.
 pub(crate) fn guard_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WIE_VM_GUARD").is_some())
+    false
 }
 
-/// `WIE_VM_UNIT` shrinks a unit for debugging. A fault inside translated code
-/// names a *host* address, so there is no way to tell which guest instruction
-/// formed the bad address; at a limit of one, the trace's last `enter` line is
-/// that instruction.
+/// Maximum guest instructions discovered per translation unit.
 fn unit_limit() -> usize {
-    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("WIE_VM_UNIT")
-            .ok()
-            .and_then(|n| n.parse::<usize>().ok())
-            .filter(|n| (1..=UNIT_LIMIT).contains(n))
-            .unwrap_or(UNIT_LIMIT)
-    })
+    UNIT_LIMIT
 }
 
 #[derive(Debug, Error)]

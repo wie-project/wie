@@ -62,6 +62,7 @@ const DEFAULT_MEMO_US: u64 = 250;
 /// a watchdog, `Sleep`-loop pacing) stalls if the window is longer than the
 /// interval it polls at. One second bounds that to "a very slow poll", far below
 /// the multi-day freeze a raw `u64` from the environment could ask for.
+#[allow(dead_code)]
 const MAX_MEMO_US: u64 = 1_000_000;
 
 /// True when `WIE_FIXED_CLOCK=1` pins the clocks to constants.
@@ -70,25 +71,12 @@ fn fixed_clock() -> bool {
     *FIXED.get_or_init(env_fixed_clock)
 }
 
-/// Uncached probe of the `WIE_FIXED_CLOCK` kill switch.
 fn env_fixed_clock() -> bool {
-    std::env::var("WIE_FIXED_CLOCK")
-        .map(|value| value == "1")
-        .unwrap_or(false)
+    false
 }
 
-/// Memo window in microseconds; `0` disables the memo (every call re-reads).
-///
-/// Unparseable or negative values keep the default rather than silently
-/// freezing the clock; an over-long window is clamped to [`MAX_MEMO_US`].
 fn memo_window_us() -> u64 {
-    static WINDOW: OnceLock<u64> = OnceLock::new();
-    *WINDOW.get_or_init(|| {
-        std::env::var("WIE_CLOCK_MEMO_US")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .map_or(DEFAULT_MEMO_US, |us| us.min(MAX_MEMO_US))
-    })
+    DEFAULT_MEMO_US
 }
 
 /// Public gate for the B5 guest clock table: when the clock is frozen, the

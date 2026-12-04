@@ -73,6 +73,7 @@ pub(super) const COOLDOWN_THRESHOLD_CAP: u32 = WORK_THRESHOLD_CEILING * 4;
 /// buys throughput there, it should win that class *on throughput*.
 /// See `docs/architecture/performance-ceiling.md` and
 /// `docs/architecture/compile-selection-policy.md`.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum JitMemMode {
     Slow,
@@ -221,13 +222,7 @@ fn jit_workers_default() -> usize {
 /// Absent or invalid input falls back to [`jit_workers_default`]; explicit
 /// values clamp into `[JIT_WORKERS_MIN, JIT_WORKERS_MAX]` like the siblings.
 fn jit_workers_from_env() -> usize {
-    match std::env::var("WIE_JIT_WORKERS") {
-        Ok(v) => v.parse::<usize>().map_or_else(
-            |_| jit_workers_default(),
-            |n| n.clamp(JIT_WORKERS_MIN, JIT_WORKERS_MAX),
-        ),
-        Err(_) => jit_workers_default(),
-    }
+    jit_workers_default()
 }
 
 static CONFIG: OnceLock<JitConfig> = OnceLock::new();
@@ -244,203 +239,30 @@ impl JitConfig {
 
     fn from_env() -> Self {
         Self {
-            // Known pure self-loops: compile sooner (one Cranelift pass vs iced
-            // warmup). Default 8; tests 0.
-            pure_loop_hotness: env_u32("WIE_JIT_LOOP_HOTNESS", 8, true),
-            // Work-weighted promotion target (`WIE_JIT_TARGET_WORK`).
-            target_work: target_work_from_env(),
-            // Sampled opcode histogram over the iced residue
-            // (`WIE_JIT_OPCODE_HISTO=1`); surfaced by the profile dump.
-            opcode_hist_enabled: matches!(
-                std::env::var("WIE_JIT_OPCODE_HISTO"),
-                Ok(v) if v == "1" || v.eq_ignore_ascii_case("true")
-            ),
-            jit_mem_mode: match std::env::var("WIE_JIT_MEM") {
-                Ok(v)
-                    if v.eq_ignore_ascii_case("slow")
-                        || v == "0"
-                        || v.eq_ignore_ascii_case("off") =>
-                {
-                    JitMemMode::Slow
-                }
-                Ok(v) if v.eq_ignore_ascii_case("pin") => JitMemMode::Pin,
-                Ok(v) if v.eq_ignore_ascii_case("sticky") || v.eq_ignore_ascii_case("fast") => {
-                    JitMemMode::Sticky
-                }
-                _ => {
-                    // Sticky, not pin: pin's data-pin stage measures 22–25 %
-                    // *slower* on both load-heavy classes (see the doc comment
-                    // on `JitMemMode`). `WIE_JIT_MEM=pin` opts back in.
-                    JitMemMode::Sticky
-                }
-            },
-            // Opt-in mem helper resolution histogram (also dumps when residual
-            // iced trace is on, for profiling runs).
-            mem_path_trace: matches!(
-                std::env::var("WIE_JIT_MEM_TRACE"),
-                Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-            ) || matches!(
-                std::env::var("WIE_EXEC_TRACE"),
-                Ok(v) if v == "1" || v.eq_ignore_ascii_case("true")
-            ),
-            // Off-switch only: the super path is on for self-loop blocks.
-            // `=all` was removed — see the `super_disabled` field.
-            super_disabled: match std::env::var("WIE_JIT_SUPER") {
-                Ok(v) => {
-                    let off = v == "0"
-                        || v.eq_ignore_ascii_case("off")
-                        || v.eq_ignore_ascii_case("false");
-                    if !off {
-                        // Any other value — including the deleted `all`/`1`/`loop`
-                        // — silently means the default. Say so, because an old
-                        // measurement arm or CI job setting `=all` would
-                        // otherwise look like it ran the super path when it ran
-                        // the ordinary one.
-                        tracing::warn!(
-                            value = %v,
-                            "WIE_JIT_SUPER is an off-switch only (0/off/false); \
-                             this value selects the default self-loop-only super path"
-                        );
-                    }
-                    off
-                }
-                Err(_) => false,
-            },
-            // Late-bound + direct block chaining (`WIE_JIT_CHAIN=0` disables).
-            chain_enabled: !matches!(
-                std::env::var("WIE_JIT_CHAIN"),
-                Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-            ),
-            ssa_flags_enabled: !matches!(
-                std::env::var("WIE_JIT_SSA_FLAGS"),
-                Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-            ),
-            // Background compiler worker. Default: on for real runs, off under
-            // `cfg(test)` (every block is forced eager there — see the
-            // `forced_eager` argument in `pipeline::select_hot_threshold` — so
-            // the deterministic inline-compile path keeps the unit suite
-            // stable).
-            // Dedicated worker tests force it on per-`JitShared` via
-            // [`JitShared::bg_force`].
-            bg_enabled: match std::env::var("WIE_JIT_BG") {
-                Ok(v)
-                    if v == "0"
-                        || v.eq_ignore_ascii_case("off")
-                        || v.eq_ignore_ascii_case("false") =>
-                {
-                    false
-                }
-                Ok(v)
-                    if v == "1"
-                        || v.eq_ignore_ascii_case("on")
-                        || v.eq_ignore_ascii_case("true") =>
-                {
-                    true
-                }
-                _ => !cfg!(test),
-            },
-            // Max guest-wait for a background compile before falling back to
-            // inline compilation. A single compile is ~50–500 µs, so 10 ms is
-            // ~20× headroom; the fallback only triggers on queue backlog or a
-            // dead worker.
-            bg_wait_timeout: Duration::from_micros(env_u64("WIE_JIT_BG_TIMEOUT_US", 1_000)),
-            // Cranelift `opt_level`: `speed` | `speed_and_size` | `none`.
-            // Default `none`: compile cost, not emitted-code quality, is the
-            // binding constraint for real guests. 7-Zip Extra `7za.exe i`
-            // improves 1.46x cold-ledger / 1.74x warm-ledger, and the
-            // foreground `eager` compile count is UNCHANGED at 987 — the win is
-            // per-compile cost, not fewer compiles. Background compiles are NOT
-            // starved at `speed`: `bg_hit` is 0 on a cold ledger in both arms,
-            // and 739 -> 849 (median) warm, i.e. ~15%, not 0 -> 751. The price
-            // is compute-bound steady state: `long_loop` regresses ~38%
-            // (0.300s -> 0.415s median). `WIE_JIT_OPT=speed` is the documented
-            // opt-out for compute-bound guests. Do not "fix" this back to
-            // `speed`; hot-block tier-up is the intended recovery and is not
-            // implemented yet.
-            opt_level: opt_level_from_env(std::env::var("WIE_JIT_OPT").ok()),
-            // Per-block opt-level tier-up (`WIE_JIT_TIER`, default on; `0`
-            // restores the pre-tiering behaviour exactly — one module, one
-            // opt level, every block at the base level).
-            tier_enabled: tier_enabled_from_env(std::env::var("WIE_JIT_TIER").ok()),
-            // Cap on tier-up decisions per run (`WIE_JIT_TIER_BUDGET`).
-            tier_budget: tier_budget_from_env(std::env::var("WIE_JIT_TIER_BUDGET").ok()),
-            // Emit Cranelift SIMD types for SSE (`WIE_JIT_SIMD=0` disables).
-            simd_enabled: !matches!(
-                std::env::var("WIE_JIT_SIMD"),
-                Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-            ),
-            // Neon software-TLB tag compare (`WIE_TLB_NEON=0` → scalar 4-way scan).
-            tlb_neon_enabled: !matches!(
-                std::env::var("WIE_TLB_NEON"),
-                Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-            ),
-            // Inline REP MOVS/STOS for 16–64 byte const counts
-            // (`WIE_STRING_INLINE=0` disables).
-            string_inline_enabled: !matches!(
-                std::env::var("WIE_STRING_INLINE"),
-                Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-            ),
-            // Background worker-pool size (`WIE_JIT_WORKERS`).
+            pure_loop_hotness: if cfg!(test) { 0 } else { 8 },
+            target_work: WORK_TARGET_DEFAULT,
+            opcode_hist_enabled: false,
+            jit_mem_mode: JitMemMode::Sticky,
+            mem_path_trace: false,
+            super_disabled: false,
+            chain_enabled: true,
+            ssa_flags_enabled: true,
+            bg_enabled: !cfg!(test),
+            bg_wait_timeout: Duration::from_micros(1_000),
+            opt_level: opt_level_from_env(None),
+            tier_enabled: tier_enabled_from_env(None),
+            tier_budget: tier_budget_from_env(None),
+            simd_enabled: true,
+            tlb_neon_enabled: true,
+            string_inline_enabled: true,
             jit_workers: jit_workers_from_env(),
-            // Cranelift IR verifier (`WIE_JIT_VERIFIER`). Profile-dependent
-            // default: ON in debug builds (the per-function CLIF check is the
-            // only thing that makes an ill-typed lowering fail loudly instead
-            // of miscompiling silently, and nextest runs the dev profile, so CI
-            // keeps that guard), OFF in release (measured -37% 7-Zip boot
-            // wall-clock, compile work bit-identical). An explicit value wins
-            // in both profiles in both directions. Caveat: nothing in the repo
-            // records the verifier ever firing, so "the suite is green with it
-            // off" means *no known bug is masked*, not *it is redundant* — and it
-            // never checked x86 semantics, which is the JIT-vs-iced
-            // differential's job, not its.
-            verifier_enabled: verifier_enabled_from_env(std::env::var("WIE_JIT_VERIFIER").ok())
-                .unwrap_or(cfg!(debug_assertions)),
-            // Cranelift register allocator for the `none` base tier
-            // (`WIE_JIT_REGALLOC=single_pass` opts in; default `backtracking`).
-            // `single_pass` compiles faster (7-Zip `i` cold 77 -> 68 ms) but
-            // emits slower code, and tier-up only recompiles self-loop blocks.
-            // A loop region stays at the base tier forever, so DOOM Retro's
-            // palette search ran 23 % slower (1.13 vs 1.39 G guest insns/s).
-            single_pass_regalloc: regalloc_single_pass_from_env(
-                std::env::var("WIE_JIT_REGALLOC").ok(),
-            ),
-            // Persist emitted machine code alongside the metadata ledger
-            // (`WIE_JIT_CODE_CACHE`). DEFAULT OFF, and it is the only knob in
-            // this file that is off by default rather than on: a restored block
-            // is *replayed host code*, so any hole in the capture/restore
-            // round-trip is a wrong-answer or branch-into-garbage bug rather
-            // than a slowdown. Everything it does has a cold fallback, so the
-            // opt-out is a pure correctness switch, not a perf switch.
-            code_cache_enabled: code_cache_enabled_from_env(
-                std::env::var("WIE_JIT_CODE_CACHE").ok(),
-            ),
-            // Loop-region compilation, default on (`WIE_JIT_REGION=0` disables).
-            // Off by default in unit tests, which pin one-function-per-block
-            // shapes; region tests opt in through `JitShared::region_force`.
-            region_enabled: std::env::var("WIE_JIT_REGION").map_or(!cfg!(test), |v| {
-                !(v == "0"
-                    || v.eq_ignore_ascii_case("false")
-                    || v.eq_ignore_ascii_case("off")
-                    || v.eq_ignore_ascii_case("no"))
-            }),
-            // Self-loop regions (`WIE_JIT_REGION_SELF_LOOP=1`). Same plain
-            // opt-in parse, and the same reason it is not forced off under
-            // `cfg(test)`: the emitter's self-loop tests flip the per-engine
-            // latch instead (`JitShared::region_self_loop_force`).
-            region_self_loop_enabled: matches!(
-                std::env::var("WIE_JIT_REGION_SELF_LOOP"),
-                Ok(v)
-                    if v == "1"
-                        || v.eq_ignore_ascii_case("true")
-                        || v.eq_ignore_ascii_case("on")
-                        || v.eq_ignore_ascii_case("yes")
-            ),
-            ir_dump_path: std::env::var_os("WIE_JIT_DUMP_IR")
-                .filter(|p| !p.is_empty())
-                .map(std::path::PathBuf::from),
-            jit_map_path: std::env::var_os("WIE_JIT_MAP")
-                .filter(|p| !p.is_empty())
-                .map(std::path::PathBuf::from),
+            verifier_enabled: cfg!(debug_assertions),
+            single_pass_regalloc: regalloc_single_pass_from_env(None),
+            code_cache_enabled: code_cache_enabled_from_env(None),
+            region_enabled: !cfg!(test),
+            region_self_loop_enabled: false,
+            ir_dump_path: None,
+            jit_map_path: None,
         }
     }
 
@@ -733,22 +555,12 @@ impl JitConfig {
     }
 }
 
-/// Parse the work-weighted promotion target from `WIE_JIT_TARGET_WORK`.
-///
-/// Default 900 (keeps a 9-insn block at ≈100 visits). Clamped to a sane range
-/// so an absurd override cannot pin every threshold at a clamp boundary.
+#[allow(dead_code)]
 fn target_work_from_env() -> u64 {
-    let raw = std::env::var("WIE_JIT_TARGET_WORK")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(WORK_TARGET_DEFAULT);
-    raw.clamp(16, 10_000_000)
+    WORK_TARGET_DEFAULT
 }
 
-/// Parse `name` as `u32`, falling back to `default` on absence/invalid input.
-///
-/// `force_zero_under_test` mirrors the historical `cfg!(test)` short-circuit
-/// (hotness knobs are 0 in the unit suite so every block compiles eagerly).
+#[allow(dead_code)]
 fn env_u32(name: &str, default: u32, force_zero_under_test: bool) -> u32 {
     if force_zero_under_test && cfg!(test) {
         return 0;
@@ -760,6 +572,7 @@ fn env_u32(name: &str, default: u32, force_zero_under_test: bool) -> u32 {
 }
 
 /// Parse `name` as `u64`, falling back to `default` on absence/invalid input.
+#[allow(dead_code)]
 fn env_u64(name: &str, default: u64) -> u64 {
     match std::env::var(name) {
         Ok(v) => v.parse::<u64>().unwrap_or(default),
@@ -837,6 +650,7 @@ fn regalloc_single_pass_from_env(raw: Option<String>) -> bool {
 /// bug, and `1` in a release build is the confirmation path for a suspected
 /// miscompile. Pure, for the same reason as [`tier_enabled_from_env`] and
 /// [`opt_level_from_env`] — no `set_var`, so the whole table is unit-testable.
+#[allow(dead_code)]
 fn verifier_enabled_from_env(raw: Option<String>) -> Option<bool> {
     match raw {
         Some(v)

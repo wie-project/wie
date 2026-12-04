@@ -22,47 +22,12 @@ const IR_DUMP_BLOCKS: u32 = 2000;
 /// compiled index of a hot loop is not predictable in advance.
 const IR_DUMP_STRIDE: u32 = 50;
 
-/// The effective dump stride: `WIE_JIT_DUMP_IR_STRIDE` or [`IR_DUMP_STRIDE`].
 fn ir_dump_stride() -> u32 {
-    static STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *STRIDE.get_or_init(|| {
-        std::env::var("WIE_JIT_DUMP_IR_STRIDE")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(IR_DUMP_STRIDE)
-    })
+    IR_DUMP_STRIDE
 }
 
-/// `WIE_JIT_DUMP_IR_RIP=<hex>[-<hex>]` — dump only blocks starting in this
-/// guest range, at every compile.
-///
-/// The stride and the block cap exist so a *sample* of a whole run fits in a
-/// file, but a hot loop's compiled index depends on how much startup code the
-/// guest compiles first, which is not predictable: DOOM Retro's palette scan
-/// was compiled past the 2,000-block cap on every attempt. Naming the guest
-/// address is exact and cheap when you already know which block you are chasing
-/// (an OS sampler attributes the time; this dumps that block).
 fn ir_dump_rip_filter() -> Option<(u64, u64)> {
-    static RANGE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
-    *RANGE.get_or_init(|| {
-        let raw = std::env::var("WIE_JIT_DUMP_IR_RIP").ok()?;
-        let parse = |s: &str| {
-            let s = s.trim();
-            let s = s
-                .strip_prefix("0x")
-                .or_else(|| s.strip_prefix("0X"))
-                .unwrap_or(s);
-            u64::from_str_radix(s, 16).ok()
-        };
-        match raw.split_once('-') {
-            Some((lo, hi)) => Some((parse(lo)?, parse(hi)?)),
-            None => {
-                let at = parse(&raw)?;
-                Some((at, at))
-            }
-        }
-    })
+    None
 }
 
 /// Append one compiled unit's CLIF to `WIE_JIT_DUMP_IR`, if that knob names a

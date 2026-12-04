@@ -10,13 +10,14 @@ use super::{
     align_up, protect, va_error,
 };
 
-/// Whether optional host mprotect dual-protection is enabled (`WIE_MPROTECT`, default on).
+/// Host mprotect dual-protection is always enabled.
 fn host_mprotect_enabled() -> bool {
-    host_mprotect_enabled_from(std::env::var("WIE_MPROTECT").ok().as_deref())
+    true
 }
 
 /// Pure gate behind [`host_mprotect_enabled`], so the switch is testable
 /// without mutating the process environment under the parallel test runner.
+#[allow(dead_code)]
 pub(super) fn host_mprotect_enabled_from(value: Option<&str>) -> bool {
     !matches!(
         value,

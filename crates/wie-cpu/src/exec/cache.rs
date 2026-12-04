@@ -17,8 +17,7 @@ pub(super) static ICED_COUNTERS: LazyLock<Box<[AtomicU64]>> = LazyLock::new(|| {
         .take(2048)
         .collect()
 });
-pub(super) static ICED_TRACE_ENABLED: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("WIE_EXEC_TRACE").is_ok_and(|v| v == "1"));
+pub(super) static ICED_TRACE_ENABLED: LazyLock<bool> = LazyLock::new(|| false);
 
 /// Direct-mapped RIP → decoded `Instruction` cache (per thread).
 ///
@@ -52,19 +51,9 @@ pub(super) const MAX_INSN_LEN: usize = 15;
 /// single attempt turns another thread's `VirtualProtect` into a decode failure.
 /// `WIE_DECODE_RETRY=0` restores the pre-fix single-attempt behaviour, for
 /// reproducing the race.
-static DECODE_FETCH_ATTEMPTS: LazyLock<u32> = LazyLock::new(|| {
-    std::env::var("WIE_DECODE_RETRY")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(3)
-});
+static DECODE_FETCH_ATTEMPTS: LazyLock<u32> = LazyLock::new(|| 3);
 
-/// `WIE_MT_DEBUG=1` logs every decode-time fetch that needed more than one
-/// attempt, plus the exact error string of a failed one. This is the standing
-/// evidence for the `mt_contention` transient-fault diagnosis: the string names
-/// which of the fetch's failure modes happened.
-static MT_DEBUG: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("WIE_MT_DEBUG").is_ok_and(|v| v == "1"));
+static MT_DEBUG: LazyLock<bool> = LazyLock::new(|| false);
 
 /// What a decode-time fetch produced.
 pub(super) enum Fetched {

@@ -113,11 +113,6 @@ pub(crate) fn code_cache_dir() -> PathBuf {
 /// Default cache directory: `$WIE_CACHE_DIR`, else XDG cache home, else the
 /// macOS / Linux user-cache convention. `None` disables persistence.
 pub(super) fn default_cache_dir() -> PathBuf {
-    if let Ok(v) = std::env::var("WIE_CACHE_DIR")
-        && !v.is_empty()
-    {
-        return PathBuf::from(v).join("jit");
-    }
     if let Ok(v) = std::env::var("XDG_CACHE_HOME")
         && !v.is_empty()
     {

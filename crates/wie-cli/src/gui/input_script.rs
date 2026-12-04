@@ -178,7 +178,6 @@ pub(crate) fn read_script(path: &Path) -> Result<Vec<ScriptStep>> {
 /// `WIE_INPUT_SCRIPT` environment variable (a path to a script file).
 pub(crate) fn script_path(cli: Option<&Path>) -> Option<PathBuf> {
     cli.map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("WIE_INPUT_SCRIPT").map(PathBuf::from))
 }
 
 /// Spawn the driver thread. The thread waits for the guest's first window

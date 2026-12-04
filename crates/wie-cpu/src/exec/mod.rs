@@ -117,12 +117,7 @@ pub(crate) enum StepResult {
 /// `WIE_EXEC_TRACE=1 7za …` to discover which instructions keep code in the
 /// interpreter rather than the JIT.
 /// Skip unimplemented mnemonics instead of stopping (`WIE_DEGRADE=1`/`true`/`on`).
-static DEGRADE_ENABLED: LazyLock<bool> = LazyLock::new(|| {
-    matches!(
-        std::env::var("WIE_DEGRADE"),
-        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
-    )
-});
+static DEGRADE_ENABLED: LazyLock<bool> = LazyLock::new(|| false);
 
 /// Total fallback-executed instructions (the Wave 4 coverage metric).
 static DEGRADED_INSNS: AtomicU64 = AtomicU64::new(0);

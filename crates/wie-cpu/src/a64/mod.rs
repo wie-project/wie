@@ -82,13 +82,11 @@ pub fn branch_word(offset_words: i64) -> Option<u32> {
 /// On by default. `WIE_VM_EL0=0` runs the guest at EL1, which is still the only
 /// way to *write* the translator's half from guest code — the check suite's
 /// `el0_refuses_translator_writes` scenario pins both behaviours.
+/// Translated code always runs at EL0 so hardware `AP[1]` enforces the
+/// upper/lower boundary without software guards.
 #[must_use]
 pub fn el0_guest() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("WIE_VM_EL0") {
-        Ok(value) => value != "0",
-        Err(_) => true,
-    })
+    true
 }
 
 /// `FLAGS` with `PF` and `AF` materialised from the record that translated code

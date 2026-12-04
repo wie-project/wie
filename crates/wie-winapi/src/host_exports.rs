@@ -118,35 +118,17 @@ pub(crate) fn is_host_export(library: &str, name: &str) -> bool {
 /// mid-session.
 #[must_use]
 pub(crate) fn enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let value = std::env::var("WIE_HOST_EXPORTS")
-            .or_else(|_| std::env::var("WIE_SDL2_NATIVE"))
-            .ok();
-        knob_value(value.as_deref())
-    })
+    true
 }
 
-/// Whether the handlers should run their native work *and* let the guest do
-/// the same work, so the two can be compared (`WIE_HOST_EXPORTS=shadow`).
-///
-/// In this mode a handler computes its result, stashes it, and then declines, so
-/// the guest's own code produces the pixels the user sees. That makes the
-/// comparison deterministic and frame-preserving at the same time: same inputs,
-/// same process, no clock.
 #[must_use]
 pub(crate) fn shadow_mode() -> bool {
-    static SHADOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SHADOW.get_or_init(|| {
-        let value = std::env::var("WIE_HOST_EXPORTS")
-            .or_else(|_| std::env::var("WIE_SDL2_NATIVE"))
-            .ok();
-        value.is_some_and(|value| value.trim().eq_ignore_ascii_case("shadow"))
-    })
+    false
 }
 
 /// Whether a knob value means "enabled". Unset means enabled; only an explicit
 /// false spelling disables.
+#[allow(dead_code)]
 #[must_use]
 fn knob_value(value: Option<&str>) -> bool {
     match value {

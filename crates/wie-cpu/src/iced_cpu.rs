@@ -40,22 +40,7 @@ pub struct IcedCpu {
 /// what keeps a multi-minute guest from writing gigabytes: only addresses the
 /// VM actually entered are printed.
 fn regs_filter() -> Option<&'static std::collections::HashSet<u64>> {
-    static SET: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> =
-        std::sync::OnceLock::new();
-    SET.get_or_init(|| {
-        // Both names must be set: one turns the dump on, the other narrows it.
-        std::env::var_os("WIE_ICED_REGS")?;
-        let path = std::env::var_os("WIE_REGS_RIPS")?;
-        let text = std::fs::read_to_string(path).ok()?;
-        Some(
-            text.lines()
-                .filter_map(|line| {
-                    u64::from_str_radix(line.trim().trim_start_matches("0x"), 16).ok()
-                })
-                .collect(),
-        )
-    })
-    .as_ref()
+    None
 }
 
 /// Print one `R <rip> <16 GPRs>` line when the engine is in the state-dump mode

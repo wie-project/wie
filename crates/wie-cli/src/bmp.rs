@@ -227,10 +227,9 @@ mod tests {
     /// implementations, and require both to reproduce the original file byte
     /// for byte. Point `WIE_BMP_FIXTURE` at any BMP this writer produced.
     #[test]
-    #[ignore = "needs WIE_BMP_FIXTURE pointing at a real captured BMP"]
+    #[ignore = "manual fixture round-trip test"]
     fn a_real_guest_frame_round_trips_byte_identically() {
-        let Ok(path) = std::env::var("WIE_BMP_FIXTURE") else {
-            eprintln!("WIE_BMP_FIXTURE unset; skipping");
+        let Ok(path) = std::env::var("BMP_FIXTURE") else {
             return;
         };
         let original = std::fs::read(&path).expect("read fixture");

@@ -50,7 +50,7 @@ impl Scenarios<'_> {
     /// `XN` mapping plus the wild-return recovery must catch a host target that
     /// is not a translation at all.
     fn forged_return_pair(&mut self) -> Result<(), String> {
-        if std::env::var_os("WIE_VM_GUARD").is_some() {
+        if false {
             // The guard refuses the stores below, which is the stronger claim;
             // `upper_half_access` covers it.
             return Ok(());
@@ -284,7 +284,7 @@ impl Scenarios<'_> {
         // guard: the code cache has to be fetchable and the table readable from
         // EL0, so those pages stay EL0-readable and a read of them still
         // succeeds — the part of plan §13 item 1 that stays open.
-        let guarded = std::env::var_os("WIE_VM_GUARD").is_some();
+        let guarded = false;
         let paged = wie_cpu::a64::el0_guest();
         if !guarded && !paged {
             return Ok(());

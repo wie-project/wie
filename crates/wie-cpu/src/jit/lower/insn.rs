@@ -509,15 +509,7 @@ pub(super) const ALL_ARITH_FLAGS: u32 = ARITH_FLAGS;
 /// kill-switch). Off, no writer is dropped and a region carries all six flags on
 /// every edge, exactly as before the elimination existed.
 pub(super) fn dead_flags_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("WIE_JIT_DEAD_FLAGS")
-                .as_deref()
-                .map(str::trim),
-            Ok("0" | "false" | "off" | "no")
-        )
-    })
+    true
 }
 
 /// [`flags_dead_after_table`] with the flags live at the end of the body given
