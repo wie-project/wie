@@ -303,6 +303,10 @@ run_suite() {
           fi
           rm -rf "$N2OUT_ROOT"
           ;;
+        dll_lifecycle.exe)
+          # Twenty load/unload cycles with the CRT cost more stops than the cap.
+          run_one "$exe" --app-dir "$OUT" --max-api 100000
+          ;;
         dll_*.exe)
           # DLL tests load their sibling *_funcs.dll files by bare name, so the
           # whole out/ folder is named explicitly with --app-dir (the default
@@ -386,7 +390,7 @@ run_suite() {
     # Same --app-dir staging as the `all` sweep.
     shopt -s nullglob
     for exe in "$OUT"/dll_*.exe; do
-      [ -f "$exe" ] && run_one "$exe" --app-dir "$OUT"
+      [ -f "$exe" ] && run_one "$exe" --app-dir "$OUT" --max-api 100000
     done
     shopt -u nullglob
   fi
