@@ -3,21 +3,21 @@ use crate::IcedCpu;
 use crate::exec::degrade_first_sighting;
 use iced_x86::Mnemonic;
 
-/// An unimplemented mnemonic (x87 `f2xm1`) stops the run, naming itself, and
+/// An unimplemented mnemonic (`enter`) stops the run, naming itself, and
 /// leaves RIP-visible state alone. Skipping it would hand the guest wrong data.
 #[test]
 fn unimplemented_mnemonic_stops_the_run() {
     crate::exec::iced_decode_cache_flush();
     let mut iced = IcedCpu::open_x86_64();
     map_code_region(&mut iced, SIMD_BASE, 0x2000);
-    // D9 F0 = f2xm1.
-    iced.mem_write(SIMD_BASE, &[0xD9_u8, 0xF0_u8])
+    // C8 10 00 00 = enter 0x10, 0.
+    iced.mem_write(SIMD_BASE, &[0xC8_u8, 0x10_u8, 0x00_u8, 0x00_u8])
         .expect("iced code");
     iced.write_rip(SIMD_BASE).expect("iced rip");
 
     let error = format!("{:?}", iced.step_once().expect_err("must stop"));
     assert!(
-        error.contains("unimplemented mnemonic F2xm1"),
+        error.contains("unimplemented mnemonic Enter"),
         "the stop must name the instruction, got {error}"
     );
 }

@@ -558,9 +558,14 @@ fn execute_one(
         | Mnemonic::Movdqa
         | Mnemonic::Movdqu
         | Mnemonic::Movapd
-        | Mnemonic::Movupd => exec_sse_mov(mem, regs, instr, XMM_BYTES, false),
+        | Mnemonic::Movupd
+        // Non-temporal stores: the cache hint has no architectural effect, so
+        // they execute as plain 128-bit stores (SDL2's memset/memcpy use them).
+        | Mnemonic::Movntps
+        | Mnemonic::Movntpd
+        | Mnemonic::Movntdq => exec_sse_mov(mem, regs, instr, XMM_BYTES, false),
         Mnemonic::Movq => exec_sse_movq(mem, regs, instr),
-        Mnemonic::Pmovmskb | Mnemonic::Vpmovmskb => exec_sse_pmovmskb(regs, instr),
+        Mnemonic::Pmovmskb => exec_sse_pmovmskb(regs, instr),
         Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor => {
             exec_sse_bitwise(mem, regs, instr, SseBitOp::Xor)
         }
@@ -873,16 +878,31 @@ fn execute_one(
     }
 }
 
+/// `cpuid` leaf 1 EDX: FPU, TSC, CX8, CMOV, CLFSH, MMX, FXSR, SSE, SSE2.
+const LEAF1_EDX: u32 = 0x0788_8111;
+/// `cpuid` leaf 1 ECX: SSE3, PCLMULQDQ, SSSE3, FMA, CX16, SSE4.1, SSE4.2,
+/// POPCNT, AES, XSAVE, OSXSAVE, AVX.
+///
+/// **Advertising a bit has a performance cost until its instructions are
+/// translated:** a guest that sees it picks a new code path, and every
+/// instruction the a64 translator lacks leaves the VM for one interpreter step
+/// (`movntps` alone once took DOOM Retro to ~1 fps). Add a bit only once DOOM
+/// Retro's time to frame 100 does not move with it. Measured with the set
+/// below: 3.5 s, the same as advertising nothing, with one fallback.
+const LEAF1_ECX: u32 = 0x1E98_3203;
+/// `cpuid` leaf 7 EBX: BMI1, AVX2, BMI2. SHA (bit 29) is withheld: `sha*` is
+/// not translated.
+const LEAF7_EBX: u32 = 0x0000_0128;
+
 /// Shared CPUID leaf/subleaf values advertised by both the interpreter and VM.
 #[must_use]
 pub(crate) fn cpuid_leaf(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     match (leaf, subleaf) {
         // Max standard leaf = 7, vendor = "GenuineIntel".
         (0, _) => (7, 0x756E_6547, 0x6C65_746E, 0x4965_6E69),
-        // Family/Model/Stepping (Haswell-class), SSE3/PCLMUL/SSSE3/FMA/CX16/SSE4.1/4.2/POPCNT/AES/XSAVE/OSXSAVE/AVX.
-        (1, _) => (0x0003_06C3, 0x0001_0800, 0x1E98_3203, 0x0788_8111),
-        // Extended features subleaf 0: BMI1 | AVX2 | BMI2 | SHA.
-        (7, 0) => (0, 0x2000_0128, 0, 0),
+        // Family/Model/Stepping (Haswell-class).
+        (1, _) => (0x0003_06C3, 0x0001_0800, LEAF1_ECX, LEAF1_EDX),
+        (7, 0) => (0, LEAF7_EBX, 0, 0),
         // Max extended leaf = 0x8000_0001.
         (0x8000_0000, _) => (0x8000_0001, 0, 0, 0),
         // Extended features: LAHF_LM | ABM(LZCNT) in ECX; NX | LM in EDX.

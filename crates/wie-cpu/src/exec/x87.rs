@@ -40,6 +40,33 @@ impl RegFile {
     }
 }
 
+/// `value * 2^exponent` for an integral `exponent`. In steps that are each a
+/// representable power of two (musl's `scalbn`), since `2^-1074` computed on
+/// its own comes out zero. The a64 translator does the same.
+fn scale_by_power_of_two(value: f64, mut exponent: f64) -> f64 {
+    if !exponent.is_finite() {
+        let factor = if exponent == f64::NEG_INFINITY {
+            0.0
+        } else {
+            exponent
+        };
+        let out = value * factor;
+        // `0 * inf` makes x86's default NaN, sign bit set; the host's is not.
+        return if out.is_nan() && !value.is_nan() && !exponent.is_nan() {
+            -f64::NAN
+        } else {
+            out
+        };
+    }
+    let mut out = value;
+    for _ in 0..3 {
+        let step = exponent.clamp(-969.0, 969.0);
+        exponent -= step;
+        out *= f64::from_bits(((step as i64 + 1023) as u64) << 52);
+    }
+    out
+}
+
 /// The x87 `mem` operand's byte width (0 when the operand is not memory).
 fn mem_width(instr: &Instruction) -> usize {
     if instr.op_kind(0) != OpKind::Memory {
@@ -578,13 +605,7 @@ pub(crate) fn exec_x87(
             true
         }
         M::Fscale => {
-            let exp = regs.x87_st(1).trunc();
-            let s = regs.x87_st(0);
-            let scaled = if exp.is_finite() && (-1074.0..=1024.0).contains(&exp) {
-                s * 2.0_f64.powi(exp as i32)
-            } else {
-                s * exp.exp2()
-            };
+            let scaled = scale_by_power_of_two(regs.x87_st(0), regs.x87_st(1).trunc());
             regs.x87_set_st(0, scaled);
             true
         }
@@ -596,7 +617,11 @@ pub(crate) fn exec_x87(
             } else {
                 (a / b).round_ties_even()
             };
-            let rem = a - q * b;
+            let mut rem = a - q * b;
+            // x86's default NaN has the sign bit set; the ARM host's does not.
+            if rem.is_nan() && !a.is_nan() && !b.is_nan() {
+                rem = -f64::NAN;
+            }
             regs.x87_set_st(0, rem);
             let qi = (q as i64).unsigned_abs();
             regs.x87_sw &= !(X87_C0 | X87_C1 | X87_C2 | X87_C3);
