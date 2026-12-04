@@ -91,6 +91,8 @@ const VECTORS_SAVED: u16 = 0x10;
 /// like success.
 const LOAD_ONLY_VECTORS: u64 = 0xb00;
 const VECTORS_LOADED: u16 = 0x12;
+const LOAD_V0: u64 = 0xc00;
+const V0_LOADED: u16 = 0x13;
 /// Page tables, beyond the virtual window: only the table walker reads them.
 const UPPER_TABLES: u64 = UPPER_SIZE;
 const LOWER_TABLES: u64 = UPPER_SIZE + (1 << 20);
@@ -377,6 +379,10 @@ pub struct Vm {
     /// because their caller expects its own exit and the auto-set mask keeps
     /// the rest of the run uncut either way.
     slice_reports: bool,
+    /// True while the vtimer is already armed and unmasked. Avoids re-writing
+    /// `CNTV_CVAL`/`CNTV_CTL` and unmasking on every short WinAPI leg; cleared
+    /// when `EXIT_REASON_VTIMER` fires (which auto-masks the timer).
+    slice_armed: bool,
     /// `CNTVCT_EL0`'s origin on this vCPU (`CNTVCT = mach_absolute_time -
     /// vtimer_offset`), so a slice deadline can be armed from the host clock.
     vtimer_offset: u64,
@@ -484,6 +490,7 @@ impl Vm {
             exit: std::ptr::null(),
             stage1_seen: shared.stage1.load(Ordering::Acquire),
             slice_reports: false,
+            slice_armed: false,
             vtimer_offset: 0,
             cost: Cost::default(),
             timed: std::env::var_os("WIE_VM_STATS").is_some(),
@@ -546,8 +553,9 @@ impl Vm {
         self.vtimer_offset = offset;
         self.tlbi_stub()?;
         self.map_slot();
-        // This slot's lookup table starts empty; no other slot's does.
+        // This slot's lookup table and shadow stack start empty.
         self.reset_table();
+        self.reset_shadow_stack()?;
         Ok(())
     }
 
@@ -981,6 +989,13 @@ impl Vm {
         let mut load_only: Vec<u32> = moves(0x3DC0_0000).collect();
         load_only.push(0xD400_0002 | u32::from(VECTORS_LOADED) << 5);
         self.write_code(LOAD_ONLY_VECTORS, &load_only);
+        // `ldr q0, [x17]; hvc #V0_LOADED` — writes `v0` alone without reading
+        // `v1..v15` back first.
+        let load_v0 = [
+            0x3DC0_0000 | (17 << 5),
+            0xD400_0002 | u32::from(V0_LOADED) << 5,
+        ];
+        self.write_code(LOAD_V0, &load_v0);
     }
 
     /// Where the TLB-flush stub lives, so a caller knows what it runs.
@@ -1258,6 +1273,23 @@ impl Vm {
         self.set(REG_CPSR, (cpsr & !0xF000_0000) | (nzcv & 0xF000_0000))
     }
 
+    /// Replace `v0` (`xmm0`) alone with `value`, leaving `v1`..`v15` intact.
+    pub fn set_xmm0(&mut self, value: u128) -> Result<(), String> {
+        let at = self.vector_area();
+        self.upper_bytes(at, 16)
+            .copy_from_slice(&value.to_le_bytes());
+        self.set(17, UPPER + at)?;
+        let reported = self.slice_reports;
+        self.enter_stub(LOAD_V0)?;
+        let loaded = matches!(self.resume()?, Exit::Call(V0_LOADED, _));
+        self.slice_reports = reported;
+        if loaded {
+            Ok(())
+        } else {
+            Err("could not load xmm0".into())
+        }
+    }
+
     /// Replace `v0`..`v15` (`xmm0`..`xmm15`) with `xmm`.
     ///
     /// FFI cannot pass a 16-byte vector register, so the values go through the
@@ -1302,15 +1334,17 @@ impl Vm {
         self.get(REG_CPSR)
     }
 
-    /// Arm this vCPU's slice deadline: the virtual timer fires `delay_ns` from
-    /// now and [`Vm::resume`] ends the guest run with [`Exit::Slice`] when it
-    /// does.
+    /// Arm this vCPU's slice deadline if it is not already armed: the virtual
+    /// timer fires `delay_ns` from now and [`Vm::resume`] ends the guest run
+    /// with [`Exit::Slice`] when it does.
     ///
-    /// The exit is taken to the *host*, not delivered to the guest, so it cuts
-    /// translated code that would otherwise never return — a loop with no
-    /// exit defeats instruction budgets, SIGINT and profilers. The activation
-    /// masks the timer, so every arm clears that mask again.
+    /// Leaving an already-armed deadline ticking across short WinAPI legs
+    /// avoids 3 FFI calls + `mach_absolute_time()` per stop; `EXIT_REASON_VTIMER`
+    /// clears `slice_armed` so the next leg re-arms it.
     pub fn arm_slice(&mut self, delay_ns: u64) -> Result<(), String> {
+        if self.slice_armed {
+            return Ok(());
+        }
         // Hypervisor.framework sets the vtimer mask when it reports the
         // activation, and will not report it again until that mask is cleared.
         check(
@@ -1324,7 +1358,9 @@ impl Vm {
         // SAFETY: `mach_absolute_time` is a side-effect-free libSystem call.
         let now = unsafe { mach_absolute_time() }.wrapping_sub(self.vtimer_offset);
         self.set_sys(CNTV_CVAL, now.wrapping_add(counter_ticks(delay_ns)))?;
-        self.set_sys(CNTV_CTL, CNTV_CTL_ENABLE)
+        self.set_sys(CNTV_CTL, CNTV_CTL_ENABLE)?;
+        self.slice_armed = true;
+        Ok(())
     }
 
     /// Whether a slice is armed on this vCPU, for the stub runs that must not
@@ -1364,9 +1400,9 @@ impl Vm {
                 &*self.exit
             };
             if info.reason == EXIT_REASON_VTIMER {
-                // The activation set the mask, so this fires once per slice.
-                // Guest runs end the leg on it; the register-file and TLB
-                // stubs absorb it and finish their own exit.
+                // The activation set the mask, so this fires once per slice;
+                // mark unarmed so the next leg re-arms it.
+                self.slice_armed = false;
                 if self.slice_reports {
                     break None;
                 }
@@ -1445,6 +1481,7 @@ mod tests {
             ("save", SAVE_VECTORS),
             ("flush the TLB", Vm::TLBI_STUB),
             ("load and stop", LOAD_ONLY_VECTORS),
+            ("load v0", LOAD_V0),
         ];
         for (i, (name, at)) in slots.iter().enumerate() {
             assert_eq!(at % 0x10, 0, "{name} is not 16-byte aligned");
@@ -1460,6 +1497,7 @@ mod tests {
             ("saved", VECTORS_SAVED),
             ("tlbi", TLBI_HVC),
             ("loaded", VECTORS_LOADED),
+            ("v0 loaded", V0_LOADED),
             ("fault", FAULT_HVC as u16),
         ];
         for (i, (name, code)) in exits.iter().enumerate() {

@@ -20,8 +20,11 @@
 //! only by `FlushInstructionCache` — the 16 MiB code cache stops the run when
 //! it fills, rather than evicting.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
+
+use ahash::AHashMap;
 
 use crate::a64::{
     EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, Unit, decode_divide,
@@ -58,7 +61,7 @@ pub struct VmCpu {
     /// translator refuses, and the oracle for everything else.
     iced: IcedCpu,
     /// Guest address → `(first word of its translation, instructions)`.
-    translated: HashMap<u64, (usize, usize)>,
+    translated: AHashMap<u64, (usize, usize)>,
     /// Cache word → guest address of the instruction that starts there: the way
     /// back from a faulting host instruction to the guest one.
     origins: BTreeMap<usize, u64>,
@@ -128,6 +131,10 @@ pub struct VmCpu {
     /// word is then stale and must be dropped, or the resume would skip the
     /// instruction the pump meant to run again.
     slice_live: bool,
+    /// True when the shadow return stack may hold stale frames (after a host
+    /// API stop, fault, or context restore) and needs a reset before the next
+    /// non-resumed leg.
+    shadow_dirty: bool,
     /// Slice deadlines that ran out mid-run, for `WIE_VM_STATS`.
     pub(crate) slices: u64,
     /// Why each guest run ended, for `WIE_VM_STATS`: translated code or the
@@ -250,7 +257,7 @@ fn lock_wr(mem: &RwLock<GuestMemory>) -> std::sync::RwLockWriteGuard<'_, GuestMe
 /// it is recycled); a range drop only takes the route back to them away, and
 /// the next lookup re-reads the guest's bytes and translates again.
 fn drop_translations(
-    translated: &mut HashMap<u64, (usize, usize)>,
+    translated: &mut AHashMap<u64, (usize, usize)>,
     origins: &mut BTreeMap<usize, u64>,
     segment: &mut [Vec<u64>],
     start: u64,
@@ -373,7 +380,7 @@ impl VmCpu {
             vm,
             iced: IcedCpu::new_standalone_with_mem(Arc::clone(&mem)),
             mem,
-            translated: HashMap::new(),
+            translated: AHashMap::new(),
             origins: BTreeMap::new(),
             words: 0,
             segment_words: (limit / segments).max(1),
@@ -398,6 +405,7 @@ impl VmCpu {
             code_seen,
             slice: None,
             slice_live: false,
+            shadow_dirty: false,
             slices: 0,
             legs: crate::vm::Legs::new(),
             hot_stops: stats().then(|| crate::vm::HotUnits::new("stops")),
@@ -545,11 +553,27 @@ impl VmCpu {
         let known = &self.translated;
         let mem = lock_rd(&self.mem);
         let base = guest & !0xfff;
-        // The interpreter's fetch, so both engines refuse the same code: it
-        // checks the execute right and shortens at the end of a mapping.
+        // Cache one 4 KiB executable page at a time so `discover` does not pay
+        // a `GuestMemory` permission check per instruction. Page-straddling
+        // fetches (within 14 bytes of a page end) fall back to `fetch_into`.
+        let page_cache: RefCell<(u64, [u8; 4096])> = RefCell::new((u64::MAX, [0_u8; 4096]));
         let fetch = |ip: u64, out: &mut [u8; 15]| {
             if ip.wrapping_sub(base) >= CODE_WINDOW {
                 return 0;
+            }
+            let page = ip & !0xfff;
+            let off = (ip & 0xfff) as usize;
+            if off <= 4096 - 15 {
+                let mut cache = page_cache.borrow_mut();
+                if cache.0 == page {
+                    out.copy_from_slice(&cache.1[off..off + 15]);
+                    return 15;
+                }
+                if mem.fetch_exec_page(page, &mut cache.1) {
+                    cache.0 = page;
+                    out.copy_from_slice(&cache.1[off..off + 15]);
+                    return 15;
+                }
             }
             mem.fetch_into(ip, out).unwrap_or(0)
         };
@@ -1380,11 +1404,12 @@ impl CpuEngine for VmCpu {
         }
         // The shadow stack pointer is part of what a slice cut: emptying it
         // sends every `ret` left in the interrupted unit down the mismatch
-        // path. Only a leg that starts a unit gets a fresh one.
-        if !resumed {
+        // path. Only reset when a previous stop/restore actually dirtied it.
+        if !resumed && self.shadow_dirty {
             self.vm
                 .reset_shadow_stack()
                 .map_err(|e| Self::error("shadow stack", e))?;
+            self.shadow_dirty = false;
         }
         let budget = if count == 0 { UNIT_BUDGET } else { count };
         let mut executed = 0_usize;
@@ -1394,10 +1419,6 @@ impl CpuEngine for VmCpu {
         // instruction — a unit covers a whole function, and replaying it from
         // the top re-runs every store it had already made.
         let mut resume_in_place = false;
-        let mut nzcv = self
-            .vm
-            .flags()
-            .map_err(|e| Self::error("reading flags", e))?;
         while executed < budget {
             let rip = self.rip;
             if until != 0 && rip == until {
@@ -1406,6 +1427,7 @@ impl CpuEngine for VmCpu {
             if let Some(hooks) = self.hooks.as_ref()
                 && hooks.should_host_stop(rip)
             {
+                self.shadow_dirty = true;
                 self.legs.record(crate::vm::LegEnd::HookStop);
                 if let Some(stops) = self.hot_stops.as_mut() {
                     stops.record(rip, 0);
@@ -1450,6 +1472,10 @@ impl CpuEngine for VmCpu {
                     return Ok(Self::unreadable(rip));
                 };
                 self.instructions += retired as u64;
+                let nzcv = self
+                    .vm
+                    .flags()
+                    .map_err(|e| Self::error("reading flags", e))?;
                 self.vm
                     .enter_host(host, nzcv)
                     .map_err(|e| Self::error("enter", e))?;
@@ -1476,10 +1502,6 @@ impl CpuEngine for VmCpu {
                 Ok(exit) => exit,
                 Err(e) => return Err(Self::error("resume", e)),
             };
-            nzcv = self
-                .vm
-                .flags()
-                .map_err(|e| Self::error("reading flags", e))?;
             if trace() {
                 let what = match &exit {
                     Exit::Call(code, x16) => format!("call {code} x16={x16:#x}"),
@@ -1522,10 +1544,6 @@ impl CpuEngine for VmCpu {
                     if let Some(fault) = self.iced_step(guest)? {
                         return Ok(fault);
                     }
-                    nzcv = self
-                        .vm
-                        .flags()
-                        .map_err(|e| Self::error("reading flags", e))?;
                 }
                 // An address the guard refused: it names the translator's own
                 // memory, not the guest's, so it faults the way iced faults a
@@ -1635,10 +1653,6 @@ impl CpuEngine for VmCpu {
                         {
                             return Ok(fault);
                         }
-                        nzcv = self
-                            .vm
-                            .flags()
-                            .map_err(|e| Self::error("reading flags", e))?;
                         continue;
                     }
                     self.legs.record(crate::vm::LegEnd::Violation);
@@ -1690,23 +1704,9 @@ impl CpuEngine for VmCpu {
     }
 
     fn write_xmm0(&mut self, value: u64) -> Result<(), CpuError> {
-        // `set_xmm` is the VM's only vector writer: it replaces `v0..v15` from
-        // a slot through a load stub. Read the file back first so `v1..v15`
-        // survive, and write `v0` whole — the JIT and iced backends also set
-        // the full 128 bits from the low half, so a later 128-bit read sees
-        // the same value on every backend.
-        let mut xmm = [0_u128; 16];
-        for (index, slot) in xmm.iter_mut().enumerate() {
-            *slot = self
-                .vm
-                .xmm(u32::try_from(index).unwrap_or(0))
-                .map_err(|e| Self::error("xmm0", e))?;
-        }
-        match xmm.first_mut() {
-            Some(first) => *first = u128::from(value),
-            None => return Err(Self::error("xmm0", "empty vector file")),
-        }
-        self.vm.set_xmm(&xmm).map_err(|e| Self::error("xmm0", e))
+        self.vm
+            .set_xmm0(u128::from(value))
+            .map_err(|e| Self::error("xmm0", e))
     }
 
     fn read_rcx(&mut self) -> Result<u64, CpuError> {
@@ -1793,6 +1793,7 @@ impl CpuEngine for VmCpu {
         let (pres, ptmp) = crate::a64::seed_record(shadow);
         self.vm.set_gpr(crate::a64::PRES, pres).ok();
         self.vm.set_gpr(crate::a64::PTMP, ptmp).ok();
+        self.shadow_dirty = true;
         self.rip = ctx.rip;
     }
 }
@@ -1917,7 +1918,7 @@ fn access_size(syndrome: u64) -> i32 {
 mod tests {
     use super::*;
 
-    type Translated = HashMap<u64, (usize, usize)>;
+    type Translated = AHashMap<u64, (usize, usize)>;
 
     /// `units` translated, two words each, alternating between two segments —
     /// the shape `host_address` builds.
