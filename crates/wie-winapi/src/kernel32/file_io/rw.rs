@@ -17,9 +17,9 @@ pub(crate) fn write_host_console_handle(handle: u64, bytes: &[u8]) {
     } else {
         libc::STDERR_FILENO
     };
-    // Single shared implementation — see `ucrt::write_all_fd` for why this is
+    // Single shared implementation — see `host_term::write_all_fd` for why this is
     // a raw fd write rather than `std::io`.
-    crate::ucrt::write_all_fd(fd, bytes);
+    crate::console::host_term::write_all_fd(fd, bytes);
 }
 /// Read up to `dst.len()` bytes at `cursor` from the handle's cached stream, or
 /// from the host path when no stream is cached. Returns the byte count.
