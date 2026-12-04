@@ -293,3 +293,50 @@ pub fn handle_expand_environment_strings_a(
 ) -> Result<WinApiHandlerResult> {
     expand_environment_strings(ctx, false)
 }
+
+/// `GetEnvironmentStringsA`: a fresh ACP `NAME=value\0…\0` block the caller
+/// releases with `FreeEnvironmentStringsA`.
+pub fn handle_get_environment_strings_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let mut block = String::new();
+    for (name, value) in &ctx.state.process.environment {
+        block.push_str(name);
+        block.push('=');
+        block.push_str(value);
+        block.push('\0');
+    }
+    if block.is_empty() {
+        block.push('\0');
+    }
+    block.push('\0');
+    let units: Vec<u16> = block.encode_utf16().collect();
+    // `wide_to_multibyte` treats the last NUL as the terminator and keeps it.
+    let bytes = crate::vfs::wide_to_multibyte(crate::vfs::CP_ACP, &units)
+        .context("environment block is not valid UTF-16")?;
+    let size = u64::try_from(bytes.len()).context("environment block length")?;
+    let address = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(ctx.engine, size);
+    if address != 0 {
+        ctx.engine.mem_write(address, &bytes)?;
+    }
+    ctx.finish(address)
+}
+
+/// `FreeEnvironmentStringsA`.
+pub fn handle_free_environment_strings_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let block = ctx.engine.read_rcx()?;
+    if block != 0 {
+        let _freed = ctx
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .free_coherent(ctx.engine, block);
+    }
+    ctx.finish(1)
+}
