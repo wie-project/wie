@@ -93,6 +93,9 @@ pub fn run_screenshot(
         GuiOutcome::Exited(code) => {
             tracing::info!("guest exited with code {code}");
         }
+        GuiOutcome::Stopped(reason) => {
+            anyhow::bail!("guest stopped: {reason}");
+        }
         other => {
             tracing::info!("guest finished: {other:?}");
         }
