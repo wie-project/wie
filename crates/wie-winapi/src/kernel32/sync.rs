@@ -61,11 +61,35 @@ pub fn handle_initialize_critical_section(
     // void return; RAX is unused but cleared for determinism.
     ctx.finish(0)
 }
+/// `RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO` (winnt.h).
+const CS_FORCE_DEBUG_INFO: u64 = 0x1000_0000;
+/// `sizeof(RTL_CRITICAL_SECTION_DEBUG)` on x64.
+const CS_DEBUG_INFO_SIZE: usize = 0x30;
+
+/// Allocate the debug block a caller forced: Wine's CRT stores each lock's name
+/// in its `Spare` field without checking the pointer. `DeleteCriticalSection`
+/// does not free it, because nothing tells it apart from a guest-owned block.
+fn attach_critical_section_debug_info(ctx: &mut HandlerContext<'_>, cs: u64) -> Result<()> {
+    let block = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(ctx.engine, CS_DEBUG_INFO_SIZE as u64);
+    if block == 0 {
+        return Ok(());
+    }
+    ctx.engine.mem_write(block, &[0_u8; CS_DEBUG_INFO_SIZE])?;
+    // `CriticalSection` back-pointer at +0x08; `DebugInfo` is the first field.
+    ctx.engine.mem_write(block + 8, &cs.to_le_bytes())?;
+    ctx.engine.mem_write(cs, &block.to_le_bytes())?;
+    Ok(())
+}
+
 /// Handles `KERNEL32.dll!InitializeCriticalSectionEx`.
 ///
 /// Same state as `InitializeCriticalSectionAndSpinCount`: the `dwSpinCount`
-/// goes into `RTL_CRITICAL_SECTION.SpinCount`; `dwFlags` (0 or
-/// `CRITICAL_SECTION_NO_DEBUG_INFO`) is accepted and ignored.
+/// goes into `RTL_CRITICAL_SECTION.SpinCount`. Of `dwFlags`, only
+/// `RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO` has an effect.
 pub fn handle_initialize_critical_section_ex(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -76,12 +100,15 @@ pub fn handle_initialize_critical_section_ex(
     let spin_count = engine
         .read_rdx()
         .context("failed to read RDX for InitializeCriticalSectionEx")?;
-    let _flags = engine
+    let flags = engine
         .read_r8()
         .context("failed to read R8 for InitializeCriticalSectionEx")?;
 
     if critical_section_va != 0 {
         write_critical_section_unlocked(engine, critical_section_va, spin_count)?;
+        if flags & CS_FORCE_DEBUG_INFO != 0 {
+            attach_critical_section_debug_info(ctx, critical_section_va)?;
+        }
     }
 
     ctx.finish(1)
