@@ -12,9 +12,8 @@ use crate::regs::RegFile;
 use super::{StepExecError, effective_address, read_mem_value, read_op, write_mem_value, write_op};
 
 fn has_mm_operand(instr: &Instruction) -> bool {
-    (0..instr.op_count()).any(|i| {
-        instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_mm()
-    })
+    (0..instr.op_count())
+        .any(|i| instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_mm())
 }
 
 fn read_mm_op(
@@ -156,9 +155,13 @@ fn exec_mmx(
             lanes8(a, b, |x, y| if (x as i8) > (y as i8) { 0xff } else { 0 })
         }),
         M::Pcmpgtw => binary_mm(mem, regs, instr, |a, b| {
-            lanes16(a, b, |x, y| {
-                if (x as i16) > (y as i16) { 0xffff } else { 0 }
-            })
+            lanes16(
+                a,
+                b,
+                |x, y| {
+                    if (x as i16) > (y as i16) { 0xffff } else { 0 }
+                },
+            )
         }),
         M::Pcmpgtd => binary_mm(mem, regs, instr, |a, b| {
             lanes32(a, b, |x, y| {

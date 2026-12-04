@@ -171,8 +171,7 @@ pub(crate) unsafe extern "C" fn wie_jit_chain_lookup(ctx: *mut JitCtx, va: u64) 
 /// slow path's `GuestMemory` access failing, and until this line existed the
 /// reason was discarded — which is why two rounds of attribution could not tell a
 /// generation race from a permission denial from an unmapped page.
-static STUB_DEBUG: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| false);
+static STUB_DEBUG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| false);
 
 /// `extern "C" fn(ctx, addr, size, insn_ip) -> value`
 pub(crate) unsafe extern "C" fn wie_jit_load(

@@ -118,16 +118,220 @@ struct ResourceDir {
     entries: Vec<(u32, u32)>,
 }
 
-/// Walk context for the resource-tree descent.
+/// A located resource tree: image, section map, root directory position, and
+/// the extent every directory entry must lie inside.
 ///
-/// Bundles the image bytes, the section map, and the root-directory RVA —
-/// every RVA→file-offset translation in the walk needs all three. Carrying
-/// them as one value keeps the descent helpers below the `too_many_arguments`
-/// lint threshold as the language id threads through.
-struct ResourceWalk<'a> {
+/// One value per image, so a caller that wants several resource types
+/// ([`Self::parse_type`] called repeatedly, or [`parse_all`]) resolves the
+/// optional header and the section table once instead of once per type.
+pub(crate) struct ResourceTree<'a> {
     image: &'a [u8],
     sections: &'a [PeSectionMap],
     root_rva: u32,
+    root_off: usize,
+    /// File offset one past the section that holds the resource tree.
+    ///
+    /// Arms the walk against a directory header whose entry count is garbage:
+    /// entries are read only while they fit inside the section that holds the
+    /// root directory (`image.len()` when the root is not inside any section),
+    /// so a corrupt count cannot make one directory read scan the whole image.
+    extent_end: usize,
+}
+
+impl<'a> ResourceTree<'a> {
+    /// Locate the resource tree of `image`.
+    ///
+    /// `None` when the image carries no resource directory at all.
+    pub(crate) fn new(image: &'a [u8], sections: &'a [PeSectionMap]) -> Option<Self> {
+        let root_rva = resource_root_rva(image, sections)?;
+        let root_off = rva_to_file(image, sections, root_rva)?;
+        let extent_end = section_file_end(sections, root_rva).unwrap_or(image.len());
+        Some(Self {
+            image,
+            sections,
+            root_rva,
+            root_off,
+            extent_end,
+        })
+    }
+
+    /// Resolve a directory entry to a file offset.
+    ///
+    /// Entry offsets are relative to the root resource directory (PE spec), so
+    /// they are rebased onto the root RVA and re-mapped through the section
+    /// map.
+    fn entry_target(&self, entry_off: u32) -> Option<usize> {
+        let rel = entry_off & RESOURCE_ENTRY_OFFSET_MASK;
+        let rva = self.root_rva.checked_add(rel)?;
+        rva_to_file(self.image, self.sections, rva)
+    }
+
+    /// Parse every resource of `type_id`, applying `parse_template` to each
+    /// data leaf.
+    ///
+    /// Missing or malformed resource data yields an empty `Vec`; this never
+    /// fails the caller.
+    pub(crate) fn parse_type<T>(
+        &self,
+        type_id: u16,
+        parse_template: fn(u16, u16, &[u8]) -> Option<T>,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
+        self.walk_leaves(type_id, |template_id, lang, bytes| {
+            if let Some(template) = parse_template(template_id, lang, bytes) {
+                out.push(template);
+            }
+        });
+        out
+    }
+
+    /// Hand every data leaf of `type_id` to `visit`, without materialising the
+    /// templates.
+    ///
+    /// The leaf slice borrows the image, so a caller that can decide from it
+    /// (an icon id, say) never copies the payload.
+    pub(crate) fn walk_leaves<F>(&self, type_id: u16, mut visit: F)
+    where
+        F: FnMut(u16, u16, &'a [u8]),
+    {
+        let Some(root) = self.read_dir(self.root_off) else {
+            return;
+        };
+        for (type_name, type_off) in root.entries {
+            if !matches!(
+                self.resource_name(type_name),
+                Some(ResourceName::Id(id)) if id == type_id
+            ) {
+                continue;
+            }
+            // The type level must point at a subdirectory (the template-id level).
+            if (type_off & RESOURCE_ENTRY_HIGH_BIT) == 0 {
+                continue;
+            }
+            let Some(type_dir_off) = self.entry_target(type_off) else {
+                continue;
+            };
+            let Some(type_dir) = self.read_dir(type_dir_off) else {
+                continue;
+            };
+            for (id_name, id_off) in type_dir.entries {
+                let template_id = match self.resource_name(id_name) {
+                    Some(ResourceName::Id(id)) => id,
+                    // A named template has no id addressable by id-lookup APIs.
+                    _ => 0,
+                };
+                self.collect_language_leaves(template_id, id_off, &mut visit);
+            }
+        }
+    }
+
+    /// Collect the templates of a template-id level entry.
+    ///
+    /// The entry either points directly at an `IMAGE_RESOURCE_DATA_ENTRY`
+    /// (single language) or at a language subdirectory whose leaves are data
+    /// entries. The language-level directory entry's **key** is the LANGID
+    /// (e.g. `0x0007` German, `0x0409` en-US); it becomes the template's
+    /// `lang` field.
+    fn collect_language_leaves<F>(&self, template_id: u16, entry_off: u32, visit: &mut F)
+    where
+        F: FnMut(u16, u16, &'a [u8]),
+    {
+        if (entry_off & RESOURCE_ENTRY_HIGH_BIT) != 0 {
+            let Some(dir_off) = self.entry_target(entry_off) else {
+                return;
+            };
+            let Some(dir) = self.read_dir(dir_off) else {
+                return;
+            };
+            for (lang_name, leaf_off) in dir.entries {
+                // A named key has no numeric language id; treat it as unknown.
+                let lang = match self.resource_name(lang_name) {
+                    Some(ResourceName::Id(id)) => id,
+                    _ => 0,
+                };
+                self.push_leaf(template_id, lang, leaf_off, visit);
+            }
+        } else {
+            // No language directory: a single data entry with unknown language.
+            self.push_leaf(template_id, 0, entry_off, visit);
+        }
+    }
+
+    /// Read one `IMAGE_RESOURCE_DATA_ENTRY` leaf and hand its bytes to `visit`.
+    fn push_leaf<F>(&self, template_id: u16, lang: u16, leaf_off: u32, visit: &mut F)
+    where
+        F: FnMut(u16, u16, &'a [u8]),
+    {
+        let Some((data_rva, data_size)) = self.read_data_entry(leaf_off) else {
+            return;
+        };
+        let Some(tpl_off) = rva_to_file(self.image, self.sections, data_rva) else {
+            return;
+        };
+        let Some(len) = usize::try_from(data_size).ok() else {
+            return;
+        };
+        let Some(end) = tpl_off.checked_add(len) else {
+            return;
+        };
+        let Some(tpl_bytes) = self.image.get(tpl_off..end) else {
+            return;
+        };
+        visit(template_id, lang, tpl_bytes);
+    }
+
+    /// Read the `(data RVA, size)` pair of an `IMAGE_RESOURCE_DATA_ENTRY`.
+    fn read_data_entry(&self, entry_off: u32) -> Option<(u32, u32)> {
+        let off = self.entry_target(entry_off)?;
+        let data_rva = read_u32_at(self.image, off)?;
+        let size = read_u32_at(self.image, off.checked_add(RESOURCE_DATA_ENTRY_SIZE_OFF)?)?;
+        Some((data_rva, size))
+    }
+
+    /// Read an `IMAGE_RESOURCE_DIRECTORY` at file offset `off`.
+    ///
+    /// The entry count comes from the directory header, so it is bounded by
+    /// what can physically fit between `off` and the end of the section that
+    /// holds the resource tree — a garbage count yields a short read, never a
+    /// whole-image scan.
+    fn read_dir(&self, off: usize) -> Option<ResourceDir> {
+        // Fixed 16-byte header: Characteristics, TimeDateStamp, MajorVersion,
+        // MinorVersion, NumberOfNamedEntries, NumberOfIdEntries.
+        let named = read_u16_at(self.image, off.checked_add(RESOURCE_DIR_NAMED_ENTRIES_OFF)?)?;
+        let by_id = read_u16_at(self.image, off.checked_add(RESOURCE_DIR_ID_ENTRIES_OFF)?)?;
+        let total = usize::from(named).checked_add(usize::from(by_id))?;
+        let base = off.checked_add(RESOURCE_DIR_HEADER_SIZE)?;
+        let room = self
+            .extent_end
+            .checked_sub(base)?
+            .checked_div(RESOURCE_DIR_ENTRY_SIZE)?;
+        let count = total.min(room);
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let e = base.checked_add(i.checked_mul(RESOURCE_DIR_ENTRY_SIZE)?)?;
+            entries.push((
+                read_u32_at(self.image, e)?,
+                read_u32_at(self.image, e.checked_add(4)?)?,
+            ));
+        }
+        Some(ResourceDir { entries })
+    }
+
+    /// Classify a directory entry's `Name` field. Named resources carry a
+    /// `IMAGE_RESOURCE_DIR_STRING_U` (WORD length + UTF-16 chars) whose offset
+    /// is relative to the root directory.
+    fn resource_name(&self, name: u32) -> Option<ResourceName> {
+        if (name & RESOURCE_ENTRY_HIGH_BIT) != 0 {
+            // Bounds-check the name string without building it (only ids matter).
+            let off = self.entry_target(name)?;
+            let len = read_u16_at(self.image, off)?;
+            off.checked_add(2)?
+                .checked_add(usize::from(len).checked_mul(2)?)?;
+            Some(ResourceName::Named)
+        } else {
+            Some(ResourceName::Id(u16::try_from(name & 0xFFFF).ok()?))
+        }
+    }
 }
 
 /// Parse every resource of `type_id` in `image`, applying `parse_template` to
@@ -142,145 +346,72 @@ pub(crate) fn parse_resource_type<T>(
     type_id: u16,
     parse_template: fn(u16, u16, &[u8]) -> Option<T>,
 ) -> Vec<T> {
-    let mut out = Vec::new();
-    let Some(root_rva) = resource_root_rva(image, sections) else {
-        return out;
-    };
-    let walk = ResourceWalk {
-        image,
-        sections,
-        root_rva,
-    };
-    let Some(root_off) = rva_to_file(walk.image, walk.sections, walk.root_rva) else {
-        return out;
-    };
-    let Some(root) = read_resource_dir(walk.image, root_off) else {
-        return out;
-    };
-
-    for (type_name, type_off) in root.entries {
-        if !matches!(
-            resource_name(&walk, type_name),
-            Some(ResourceName::Id(id)) if id == type_id
-        ) {
-            continue;
-        }
-        // The type level must point at a subdirectory (the template-id level).
-        if (type_off & RESOURCE_ENTRY_HIGH_BIT) == 0 {
-            continue;
-        }
-        let Some(type_dir_off) = entry_target(&walk, type_off) else {
-            continue;
-        };
-        let Some(type_dir) = read_resource_dir(walk.image, type_dir_off) else {
-            continue;
-        };
-        for (id_name, id_off) in type_dir.entries {
-            let template_id = match resource_name(&walk, id_name) {
-                Some(ResourceName::Id(id)) => id,
-                // A named template has no id addressable by id-lookup APIs.
-                _ => 0,
-            };
-            collect_language_leaves(&walk, template_id, id_off, parse_template, &mut out);
-        }
+    match ResourceTree::new(image, sections) {
+        Some(tree) => tree.parse_type(type_id, parse_template),
+        None => Vec::new(),
     }
-    out
 }
 
-/// Resolve a directory entry to a file offset.
+/// The template tables the module loader caches, read in one descent.
 ///
-/// Entry offsets are relative to the root resource directory (PE spec), so
-/// they are rebased onto the walk's `root_rva` and re-mapped through the
-/// section map.
-fn entry_target(walk: &ResourceWalk<'_>, entry_off: u32) -> Option<usize> {
-    let rel = entry_off & RESOURCE_ENTRY_OFFSET_MASK;
-    let rva = walk.root_rva.checked_add(rel)?;
-    rva_to_file(walk.image, walk.sections, rva)
+/// The main module hands all four to `WinApiState` at session start; four
+/// separate [`parse_resource_type`] calls would each re-resolve the optional
+/// header, the section table, and the root directory.
+pub struct ResourceBundle {
+    /// `RT_DIALOG` templates.
+    pub dialogs: Vec<super::dialog::DialogTemplate>,
+    /// `RT_MENU` templates.
+    pub menus: Vec<super::menu::MenuTemplate>,
+    /// `RT_STRING` blocks.
+    pub strings: Vec<super::string::StringBlock>,
+    /// `RT_ACCELERATOR` tables.
+    pub accelerators: Vec<super::accel::AccelTemplate>,
 }
 
-/// Collect templates from a template-id level entry.
+/// Read every cached template table of `image` in one descent.
 ///
-/// The entry either points directly at an `IMAGE_RESOURCE_DATA_ENTRY` (single
-/// language) or at a language subdirectory whose leaves are data entries. The
-/// language-level directory entry's **key** is the LANGID (e.g. `0x0007`
-/// German, `0x0409` en-US); it becomes the template's `lang` field.
-fn collect_language_leaves<T>(
-    walk: &ResourceWalk<'_>,
-    template_id: u16,
-    entry_off: u32,
-    parse_template: fn(u16, u16, &[u8]) -> Option<T>,
-    out: &mut Vec<T>,
-) {
-    if (entry_off & RESOURCE_ENTRY_HIGH_BIT) != 0 {
-        let Some(dir_off) = entry_target(walk, entry_off) else {
-            return;
+/// `sections` is the section map (see [`crate::PeMapPlan::sections`]). An image
+/// with no resource directory yields four empty tables.
+#[must_use]
+pub fn parse_all(image: &[u8], sections: &[PeSectionMap]) -> ResourceBundle {
+    let Some(tree) = ResourceTree::new(image, sections) else {
+        return ResourceBundle {
+            dialogs: Vec::new(),
+            menus: Vec::new(),
+            strings: Vec::new(),
+            accelerators: Vec::new(),
         };
-        let Some(dir) = read_resource_dir(walk.image, dir_off) else {
-            return;
-        };
-        for (lang_name, leaf_off) in dir.entries {
-            // A named key has no numeric language id; treat it as unknown.
-            let lang = match resource_name(walk, lang_name) {
-                Some(ResourceName::Id(id)) => id,
-                _ => 0,
-            };
-            push_template_from_leaf(walk, template_id, lang, leaf_off, parse_template, out);
-        }
-    } else {
-        // No language directory: a single data entry with unknown language.
-        push_template_from_leaf(walk, template_id, 0, entry_off, parse_template, out);
+    };
+    ResourceBundle {
+        dialogs: tree.parse_type(RT_DIALOG, super::dialog::parse_dialog_template),
+        menus: tree.parse_type(RT_MENU, super::menu::parse_menu_template),
+        strings: tree.parse_type(RT_STRING, super::string::parse_string_block),
+        accelerators: tree.parse_type(RT_ACCELERATOR, super::accel::parse_accel_table),
     }
-}
-
-/// Read one `IMAGE_RESOURCE_DATA_ENTRY` leaf and parse its template.
-fn push_template_from_leaf<T>(
-    walk: &ResourceWalk<'_>,
-    template_id: u16,
-    lang: u16,
-    leaf_off: u32,
-    parse_template: fn(u16, u16, &[u8]) -> Option<T>,
-    out: &mut Vec<T>,
-) {
-    let Some((data_rva, data_size)) = read_data_entry(walk, leaf_off) else {
-        return;
-    };
-    let Some(tpl_off) = rva_to_file(walk.image, walk.sections, data_rva) else {
-        return;
-    };
-    let Some(len) = usize::try_from(data_size).ok() else {
-        return;
-    };
-    let Some(end) = tpl_off.checked_add(len) else {
-        return;
-    };
-    let Some(tpl_bytes) = walk.image.get(tpl_off..end) else {
-        return;
-    };
-    if let Some(template) = parse_template(template_id, lang, tpl_bytes) {
-        out.push(template);
-    }
-}
-
-/// Read the `(data RVA, size)` pair of an `IMAGE_RESOURCE_DATA_ENTRY`.
-fn read_data_entry(walk: &ResourceWalk<'_>, entry_off: u32) -> Option<(u32, u32)> {
-    let off = entry_target(walk, entry_off)?;
-    let data_rva = read_u32_at(walk.image, off)?;
-    let size = read_u32_at(walk.image, off.checked_add(RESOURCE_DATA_ENTRY_SIZE_OFF)?)?;
-    Some((data_rva, size))
 }
 
 /// Locate the root resource directory RVA.
 ///
-/// Priority: the optional-header data directory (spec-correct), then a
-/// `.rsrc` section by name, then a section with initialized-data + read
-/// characteristics and no write bit (the typical `.rsrc` profile).
+/// The optional-header data directory is authoritative (PE spec) — including
+/// when it says *zero*, which means the image has no resources. The
+/// section-name heuristics are only consulted when the optional header carries
+/// no resource directory entry at all (a truncated `NumberOfRvaAndSizes`), so a
+/// normal resource-less image is not walked through a guessed section: that
+/// guess lands mid-data, and the directory header read there declares an arbi-
+/// trary entry count that once cost a full-image scan per resource type.
 fn resource_root_rva(image: &[u8], sections: &[PeSectionMap]) -> Option<u32> {
-    pe_resource_root_rva(image).or_else(|| resource_section_rva(sections))
+    match pe_resource_directory(image) {
+        Some(root_rva) => (root_rva != 0).then_some(root_rva),
+        None => resource_section_rva(sections),
+    }
 }
 
 /// Read `IMAGE_DIRECTORY_ENTRY_RESOURCE` (directory index 2) from the
 /// optional header of the PE in `image`.
-fn pe_resource_root_rva(image: &[u8]) -> Option<u32> {
+///
+/// `Some(0)` is a well-formed image that declares no resources; `None` means
+/// the header itself could not be read that far.
+fn pe_resource_directory(image: &[u8]) -> Option<u32> {
     let pe_off = usize::try_from(read_u32_at(image, E_LFANEW_OFFSET)?).ok()?;
     let sig_off = pe_off.checked_add(PE_SIGNATURE_SIZE)?;
     let sig_end = sig_off.checked_add(PE_SIGNATURE_SIZE)?;
@@ -307,8 +438,25 @@ fn pe_resource_root_rva(image: &[u8]) -> Option<u32> {
             .ok()?
             .checked_mul(IMAGE_DATA_DIRECTORY_SIZE)?,
     )?;
-    let root_rva = read_u32_at(image, dir_entry_off)?;
-    (root_rva != 0).then_some(root_rva)
+    read_u32_at(image, dir_entry_off)
+}
+
+/// File offset one past the section that maps `rva`, if any.
+///
+/// Bounds the resource walk: directory entries are read only while they lie
+/// inside the section that holds the tree.
+fn section_file_end(sections: &[PeSectionMap], rva: u32) -> Option<usize> {
+    sections.iter().find_map(|sec| {
+        let raw = crate::map_rva_in_section(
+            u64::from(rva),
+            sec.va,
+            sec.virtual_size,
+            sec.size_of_raw_data,
+            sec.pointer_to_raw_data,
+        )?;
+        usize::try_from(raw).ok()?;
+        usize::try_from(u64::from(sec.pointer_to_raw_data) + u64::from(sec.size_of_raw_data)).ok()
+    })
 }
 
 /// Fallback root RVA: the `.rsrc` section, or an initialized+read (no-write)
@@ -331,45 +479,6 @@ fn resource_section_rva(sections: &[PeSectionMap]) -> Option<u32> {
         }
     }
     None
-}
-
-/// Read an `IMAGE_RESOURCE_DIRECTORY` at file offset `off`.
-fn read_resource_dir(image: &[u8], off: usize) -> Option<ResourceDir> {
-    // Fixed 16-byte header: Characteristics, TimeDateStamp, MajorVersion,
-    // MinorVersion, NumberOfNamedEntries, NumberOfIdEntries.
-    let named = read_u16_at(image, off.checked_add(RESOURCE_DIR_NAMED_ENTRIES_OFF)?)?;
-    let by_id = read_u16_at(image, off.checked_add(RESOURCE_DIR_ID_ENTRIES_OFF)?)?;
-    let total = u32::from(named).checked_add(u32::from(by_id))?;
-    // Bound the iteration by what the image can physically hold.
-    let count = usize::try_from(total)
-        .unwrap_or(usize::MAX)
-        .min(image.len() / RESOURCE_DIR_ENTRY_SIZE);
-    let base = off.checked_add(RESOURCE_DIR_HEADER_SIZE)?;
-    let mut entries = Vec::new();
-    for i in 0..count {
-        let e = base.checked_add(i.checked_mul(RESOURCE_DIR_ENTRY_SIZE)?)?;
-        entries.push((
-            read_u32_at(image, e)?,
-            read_u32_at(image, e.checked_add(4)?)?,
-        ));
-    }
-    Some(ResourceDir { entries })
-}
-
-/// Classify a directory entry's `Name` field. Named resources carry a
-/// `IMAGE_RESOURCE_DIR_STRING_U` (WORD length + UTF-16 chars) whose offset is
-/// relative to the root directory.
-fn resource_name(walk: &ResourceWalk<'_>, name: u32) -> Option<ResourceName> {
-    if (name & RESOURCE_ENTRY_HIGH_BIT) != 0 {
-        // Bounds-check the name string without building it (only ids matter).
-        let off = entry_target(walk, name)?;
-        let len = read_u16_at(walk.image, off)?;
-        off.checked_add(2)?
-            .checked_add(usize::from(len).checked_mul(2)?)?;
-        Some(ResourceName::Named)
-    } else {
-        Some(ResourceName::Id(u16::try_from(name & 0xFFFF).ok()?))
-    }
 }
 
 /// Convert an RVA to a file offset via the section map.
@@ -418,6 +527,12 @@ pub(crate) fn read_i16_at(bytes: &[u8], pos: usize) -> Option<i16> {
 /// `seed` supplies the first code unit when the caller already peeked it
 /// (field starts are probed for the `0xFFFF` ordinal marker first). A `0`
 /// seed is the empty field: a single NUL word, nothing more.
+///
+/// Two passes over the code units (measure, then decode straight into a
+/// `String`) instead of pushing them into a scratch `Vec<u16>` first: every
+/// dialog title, class, menu entry and string-table slot goes through here, and
+/// the scratch vector made this the single most expensive operation in
+/// template parsing — one allocation per string became two.
 pub(crate) fn read_utf16_string(
     bytes: &[u8],
     pos: usize,
@@ -426,27 +541,74 @@ pub(crate) fn read_utf16_string(
     if seed == Some(0) {
         return Some((String::new(), pos.checked_add(2)?));
     }
-    let mut words = Vec::new();
-    if let Some(word) = seed {
-        words.push(word);
-    }
-    let mut p = if seed.is_some() {
+    let body_start = if seed.is_some() {
         pos.checked_add(2)?
     } else {
         pos
     };
-    loop {
-        let word = read_u16_at(bytes, p)?;
-        p = p.checked_add(2)?;
-        if word == 0 {
-            break;
+    let body = bytes.get(body_start..)?;
+    let units = utf16_terminated_len(body)?;
+    if usize::from(seed.is_some()).checked_add(units)? > MAX_STRING_WORDS {
+        return None;
+    }
+    let body = body.get(..units.checked_mul(2)?)?;
+    let value = utf16_to_string(seed.into_iter().chain(units_of(body)));
+    let next = body_start
+        .checked_add(units.checked_mul(2)?)?
+        .checked_add(2)?;
+    Some((value, next))
+}
+
+/// Count the code units before the NUL terminator in `body`.
+///
+/// `None` when the terminator is past the end of `body` (the condition that
+/// made the old per-unit `read_u16_at` fail) or when the run exceeds
+/// [`MAX_STRING_WORDS`] — the cap bounds the scan itself, not just the result.
+fn utf16_terminated_len(body: &[u8]) -> Option<usize> {
+    let (pairs, _) = body.as_chunks::<2>();
+    let mut len = 0usize;
+    for pair in pairs {
+        if *pair == [0, 0] {
+            return Some(len);
         }
-        words.push(word);
-        if words.len() > MAX_STRING_WORDS {
+        len = len.checked_add(1)?;
+        if len > MAX_STRING_WORDS {
             return None;
         }
     }
-    Some((String::from_utf16_lossy(&words), p))
+    None
+}
+
+/// Decode UTF-16 code units into a `String`, allocating once.
+///
+/// `char::decode_utf16` keeps surrogate pairs intact (a dialog title can carry
+/// any BMP or astral text); an unpaired surrogate becomes `U+FFFD`, the same
+/// replacement `String::from_utf16_lossy` produces.
+pub(crate) fn utf16_to_string<I>(units: I) -> String
+where
+    I: IntoIterator<Item = u16>,
+{
+    let iter = units.into_iter();
+    // Two bytes per unit covers the common case (Latin-1 and CJK are 1-2 and
+    // 3); the hint is a lower bound, so a longer decode only grows the buffer.
+    let mut out = String::with_capacity(iter.size_hint().0.saturating_mul(2));
+    for decoded in char::decode_utf16(iter) {
+        out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    out
+}
+
+/// Iterate the little-endian code units of a UTF-16 byte run.
+///
+/// Chunked with `as_chunks`, so the two-byte read is an indexed pair rather
+/// than two bounds-checked slice reads per unit; a trailing odd byte is not a
+/// code unit and is ignored.
+pub(crate) fn units_of(bytes: &[u8]) -> impl Clone + Iterator<Item = u16> + '_ {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
 }
 
 /// Shared test builders used by the per-type parser tests in this module

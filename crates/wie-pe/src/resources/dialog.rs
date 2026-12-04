@@ -197,7 +197,11 @@ pub fn parse_dialogs(image: &[u8], sections: &[PeSectionMap]) -> Vec<DialogTempl
 /// extended `DLGTEMPLATEEX` (`dlgVer=1`, signature `0xFFFF` — the format
 /// `DIALOGEX`/`windres` emit). Malformed templates (items running past the
 /// byte slice) are treated as absent.
-fn parse_dialog_template(template_id: u16, lang: u16, bytes: &[u8]) -> Option<DialogTemplate> {
+pub(crate) fn parse_dialog_template(
+    template_id: u16,
+    lang: u16,
+    bytes: &[u8],
+) -> Option<DialogTemplate> {
     let word0 = read_u16_at(bytes, 0)?;
     let word1 = read_u16_at(bytes, 2)?;
 
@@ -245,9 +249,10 @@ fn parse_dialog_template(template_id: u16, lang: u16, bytes: &[u8]) -> Option<Di
         p = next;
     }
 
-    // Items are DWORD-aligned relative to the start of the template.
+    // Items are DWORD-aligned relative to the start of the template. The
+    // count is in the template header, so the vector is sized once.
     let mut item_pos = p;
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(usize::try_from(item_count).unwrap_or(0));
     for _ in 0..item_count {
         item_pos = align4(item_pos)?;
         let (item, next) = parse_dialog_item(bytes, item_pos)?;
@@ -312,7 +317,7 @@ fn parse_dialog_template_ex(template_id: u16, lang: u16, bytes: &[u8]) -> Option
 
     // Items are DWORD-aligned relative to the start of the template.
     let mut item_pos = p;
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(usize::try_from(item_count).unwrap_or(0));
     for _ in 0..item_count {
         item_pos = align4(item_pos)?;
         let (item, next) = parse_dialog_item_ex(bytes, item_pos)?;
@@ -437,14 +442,22 @@ fn parse_item_class(bytes: &[u8], pos: usize) -> Option<(ItemClass, usize)> {
         return Some((ItemClass::from_ordinal(word & 0xFF), pos.checked_add(2)?));
     }
     let (name, next) = read_utf16_string(bytes, pos, Some(word))?;
-    let class = match name.to_ascii_lowercase().as_str() {
-        "button" => ItemClass::Button,
-        "edit" => ItemClass::Edit,
-        "static" => ItemClass::Static,
-        "listbox" => ItemClass::ListBox,
-        "combobox" => ItemClass::ComboBox,
+    // Compare in place: this runs once per control of every dialog, and the
+    // `to_ascii_lowercase` this replaced allocated a `String` per control just
+    // to throw it away.
+    let class = if name.eq_ignore_ascii_case("button") {
+        ItemClass::Button
+    } else if name.eq_ignore_ascii_case("edit") {
+        ItemClass::Edit
+    } else if name.eq_ignore_ascii_case("static") {
+        ItemClass::Static
+    } else if name.eq_ignore_ascii_case("listbox") {
+        ItemClass::ListBox
+    } else if name.eq_ignore_ascii_case("combobox") {
+        ItemClass::ComboBox
+    } else {
         // String classes beyond the standard five carry no ordinal.
-        _ => ItemClass::Other(0),
+        ItemClass::Other(0)
     };
     Some((class, next))
 }

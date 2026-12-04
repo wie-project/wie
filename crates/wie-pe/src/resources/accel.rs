@@ -52,8 +52,9 @@ pub fn parse_accelerators(image: &[u8], sections: &[PeSectionMap]) -> Vec<AccelT
 /// count and no terminator. A trailing partial entry (fewer than 6 bytes) is
 /// dropped; a table with no full entry at all is treated as absent — the same
 /// lenient contract as the other resource parsers.
-fn parse_accel_table(table_id: u16, lang: u16, bytes: &[u8]) -> Option<AccelTemplate> {
-    let mut entries = Vec::new();
+pub(crate) fn parse_accel_table(table_id: u16, lang: u16, bytes: &[u8]) -> Option<AccelTemplate> {
+    // The table has no count field, but its byte length bounds the entries.
+    let mut entries = Vec::with_capacity(bytes.len() / ACCEL_ENTRY_SIZE);
     let mut pos = 0usize;
     // A partial trailing entry (fewer than 6 bytes) ends the walk; the table
     // has no count field.

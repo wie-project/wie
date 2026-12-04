@@ -39,12 +39,13 @@
 mod accel;
 pub(crate) mod common;
 mod dialog;
-mod icon;
+pub(crate) mod icon;
 mod menu;
 mod string;
-mod version;
+pub(crate) mod version;
 
 pub use accel::{AccelEntry, AccelTemplate, parse_accelerators};
+pub use common::{ResourceBundle, parse_all};
 pub use dialog::{
     DialogItemTemplate, DialogTemplate, ItemClass, PixelRect, dlu_to_px, parse_dialogs,
 };
