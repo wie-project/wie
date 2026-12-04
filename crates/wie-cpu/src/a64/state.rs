@@ -284,7 +284,7 @@ impl Emitter {
     }
 
     /// The popped value becomes `st(7)`, as it stays in its physical slot.
-    fn pop_st(&mut self) {
+    pub(super) fn pop_st(&mut self) {
         self.op(two(FMOV_D, W, ST));
         for i in 0..7 {
             self.op(two(FMOV_D, ST + i, ST + i + 1));
