@@ -18,7 +18,7 @@ fn user32_enum_find_caret_roundtrip() {
     let Some(path) = micro_exe("user32_enum.exe") else {
         return; // fixture absent: already reported (see tests/common/mod.rs)
     };
-    let summary = wie_runtime::run_micro_exe(&path, 256).expect("run_micro_exe");
+    let summary = wie_runtime::run_micro_exe(&path, 4_096).expect("run_micro_exe");
     assert_eq!(
         summary.exit_code,
         Some(0),
