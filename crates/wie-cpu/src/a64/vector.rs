@@ -30,7 +30,7 @@ fn two(base: u32, rd: u32, rn: u32) -> u32 {
 fn xmm(instr: &Instruction, operand: u32) -> Result<u32, TranslateError> {
     let reg = instr.op_register(operand);
     match reg.number() {
-        n @ 0..16 if reg.is_xmm() => Ok(n as u32),
+        n @ 0..16 if reg.is_xmm() => Ok(super::translate::alias_xmm(n as u32)),
         _ => Err(unsupported(instr)),
     }
 }

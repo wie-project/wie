@@ -31,9 +31,9 @@ fn lane_size(mnemonic: Mnemonic) -> u32 {
     }
 }
 
-fn xmm(instr: &Instruction, reg: Register) -> Result<u32, TranslateError> {
+pub(super) fn xmm(instr: &Instruction, reg: Register) -> Result<u32, TranslateError> {
     match reg.number() {
-        n @ 0..16 if reg.is_xmm() => Ok(n as u32),
+        n @ 0..16 if reg.is_xmm() => Ok(super::translate::alias_xmm(n as u32)),
         _ => Err(unsupported(instr)),
     }
 }
@@ -301,14 +301,19 @@ impl Emitter {
     /// which keeps the rest of the destination like the x86 instruction.
     fn cvtsi2ss(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
         let rd = xmm(instr, instr.op0_register())?;
-        let src = if instr.op1_kind() == OpKind::Memory {
+        let (src, wide) = if instr.op1_kind() == OpKind::Memory {
+            let size = access_size(instr)?;
+            if !matches!(size, Size::W | Size::X) {
+                return Err(unsupported(instr));
+            }
             let a = address(instr)?;
-            self.access(&a, Size::W, true, INDEX);
-            INDEX
+            self.access(&a, size, true, INDEX);
+            (INDEX, size == Size::X)
         } else {
-            gpr(instr, instr.op1_register())?.0
+            gpr(instr, instr.op1_register())?
         };
-        self.op(asm::scvtf_from_gpr32(INDEX, src));
+        // `sf` (bit 31) picks the 64-bit source: `scvtf s, x`.
+        self.op(asm::scvtf_from_gpr32(INDEX, src) | (u32::from(wide) << 31));
         self.op(asm::ins_element(2, rd, 0, INDEX, 0));
         Ok(())
     }
@@ -383,7 +388,13 @@ impl Emitter {
                 | Mnemonic::Movupd
                 | Mnemonic::Movups
                 | Mnemonic::Movdqa
-                | Mnemonic::Movdqu => 16,
+                | Mnemonic::Movdqu
+                // Non-temporal stores: the cache hint is architecturally
+                // invisible, so they are plain 16-byte stores. Left untranslated
+                // they cost one interpreter round trip each (SDL_FillRect).
+                | Mnemonic::Movntps
+                | Mnemonic::Movntpd
+                | Mnemonic::Movntdq => 16,
                 _ => return Err(unsupported(instr)),
             };
             return self.vector_access(instr, bytes, false, src);
