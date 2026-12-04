@@ -777,12 +777,14 @@ fn take_destructor_values(state: &mut WinApiState, pt: u64) -> Vec<(u64, u64)> {
 }
 
 /// Mark the thread dead, wake joiners, and hand `ExitThread` to the runtime.
-fn finish_thread(
+pub(super) fn finish_thread(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
     exit_value: u64,
 ) -> Result<WinApiHandlerResult> {
-    let _ = engine;
+    if let Some(detaching) = crate::dll_lifecycle::pthread_exiting(engine, state, exit_value)? {
+        return Ok(detaching);
+    }
     let pt = state.kernel.threads.current_tid();
     let pt = state.pthread().by_tid.get(&pt).copied().unwrap_or(0);
     let mut detached = false;
