@@ -1650,22 +1650,28 @@ impl Emitter {
     /// `lods`, `scas` and `cmps`, with or without a repeat prefix.
     fn string_compare(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
         use Mnemonic as M;
-        if instr.segment_prefix() != Register::None
-            || !matches!(
-                instr.op0_kind(),
-                OpKind::MemorySegRSI | OpKind::MemoryESRDI | OpKind::Register
-            )
-        {
+        let mnemonic = instr.mnemonic();
+        let loads = matches!(mnemonic, M::Lodsb | M::Lodsw | M::Lodsd | M::Lodsq);
+        // Only `lods` takes a segment override here: its one operand is the
+        // overridable one. `FS` and `GS` add the TEB, the others nothing.
+        let operands = if loads {
+            instr.op1_kind() == OpKind::MemorySegRSI
+        } else {
+            instr.segment_prefix() == Register::None
+                && matches!(
+                    instr.op0_kind(),
+                    OpKind::MemorySegRSI | OpKind::MemoryESRDI | OpKind::Register
+                )
+        };
+        if !operands {
             return Err(unsupported(instr));
         }
-        let mnemonic = instr.mnemonic();
         let width = match mnemonic {
             M::Lodsb | M::Scasb | M::Cmpsb => 8,
             M::Lodsw | M::Scasw | M::Cmpsw => 16,
             M::Lodsd | M::Scasd | M::Cmpsd => 32,
             _ => 64,
         };
-        let loads = matches!(mnemonic, M::Lodsb | M::Lodsw | M::Lodsd | M::Lodsq);
         let compares_two = matches!(mnemonic, M::Cmpsb | M::Cmpsw | M::Cmpsd | M::Cmpsq);
         let repeats = instr.has_rep_prefix() || instr.has_repne_prefix();
         // `C` = +width/8, or its negation when `DF` is set.
@@ -1676,7 +1682,9 @@ impl Emitter {
         let skip = repeats.then(|| self.forward(asm::cbz(RCX)));
         let body = self.code.len();
         if loads {
-            self.access(&memory_at(RSI), size_of(width), true, A);
+            let mut source = memory_at(RSI);
+            source.segment = matches!(instr.segment_prefix(), Register::FS | Register::GS);
+            self.access(&source, size_of(width), true, A);
             self.add(RSI, RSI, C);
             self.write(
                 Operand {
