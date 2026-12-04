@@ -241,13 +241,22 @@ mod imp {
     ///
     /// Idempotent: safe to call from the exit hook after an explicit restore.
     pub(crate) fn restore_now() {
-        if !RAW_ACTIVE.swap(false, Ordering::SeqCst) {
+        if !RAW_ACTIVE.load(Ordering::SeqCst) {
             return;
         }
         // Clear the screen and show the cursor so no gameboard content
         // remains visible after the emulated process terminates.
         crate::console::host_term::write_stdout(b"\x1b[2J\x1b[H");
         crate::console::screen::set_cursor_visible(true);
+        leave_raw();
+    }
+
+    /// Restore the saved terminal attributes, leaving the screen as it is: the
+    /// guest keeps running and wants cooked input for a line read.
+    pub(crate) fn leave_raw() {
+        if !RAW_ACTIVE.swap(false, Ordering::SeqCst) {
+            return;
+        }
         let saved = match SAVED_TERMIOS.lock() {
             Ok(guard) => *guard,
             // A poisoned lock means a thread panicked mid-update; the snapshot
@@ -314,6 +323,7 @@ mod imp {
         false
     }
     pub(crate) fn restore_now() {}
+    pub(crate) fn leave_raw() {}
     pub(crate) fn poll_stdin_ready(_timeout_ms: i32) -> bool {
         false
     }
@@ -324,7 +334,9 @@ mod imp {
 
 // `poll_stdin_ready` / `read_stdin` are consumed by the Tier 2 input decoder.
 #[allow(unused_imports)]
-pub(crate) use imp::{enter_raw, is_tty, poll_stdin_ready, read_stdin, restore_now, window_size};
+pub(crate) use imp::{
+    enter_raw, is_tty, leave_raw, poll_stdin_ready, read_stdin, restore_now, window_size,
+};
 
 /// Take the pending-resize flag, clearing it.
 ///

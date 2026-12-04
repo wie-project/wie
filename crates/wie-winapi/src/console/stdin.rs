@@ -38,6 +38,7 @@ pub(crate) const MAX_HOST_STDIN_LINE: usize = 64 * 1024;
 pub(crate) fn read_host_console_stdin_line(max_line: usize) -> Result<Option<Vec<u8>>, ()> {
     use std::io::Read;
 
+    host_term::leave_raw();
     let mut out = Vec::with_capacity(256);
     let mut byte = [0_u8; 1];
     let mut stdin = std::io::stdin().lock();
@@ -79,6 +80,26 @@ pub(crate) fn refill_stdin_from_host(
         }
         Err(()) => Err(()),
     }
+}
+
+/// With `ENABLE_LINE_INPUT` cleared, a console read completes on the first
+/// keystroke: block for it and store the raw bytes.
+///
+/// Returns false when the terminal closed.
+pub(crate) fn refill_stdin_raw(file_io: &mut FileIoState) -> bool {
+    /// Enough for several three-byte arrow-key sequences.
+    const BURST: usize = 64;
+    let mut buf = [0_u8; BURST];
+    if !host_term::poll_stdin_ready(-1) {
+        return false;
+    }
+    let read = host_term::read_stdin(&mut buf);
+    let Some(bytes) = buf.get(..read).filter(|bytes| !bytes.is_empty()) else {
+        return false;
+    };
+    file_io.stdin_bytes = bytes.to_vec();
+    file_io.stdin_cursor = 0;
+    true
 }
 
 /// Cap for the piped-input line fill of [`read_char`].

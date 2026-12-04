@@ -210,6 +210,15 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         read_create_file_stack_u32(ctx.engine, 0x28).map_or(OPEN_EXISTING, u64::from);
     let flags_and_attributes = read_create_file_stack_u32(ctx.engine, 0x30).unwrap_or(0);
 
+    // The console devices are the standard handles; Wine's `_getch` and
+    // `_kbhit` open `CONIN$` by name.
+    if file_name.eq_ignore_ascii_case("CONIN$") {
+        return ctx.finish(FAKE_STDIN_HANDLE);
+    }
+    if file_name.eq_ignore_ascii_case("CONOUT$") {
+        return ctx.finish(FAKE_STDOUT_HANDLE);
+    }
+
     let return_value = finish_create_file(
         ctx.engine,
         &mut *ctx.state,
