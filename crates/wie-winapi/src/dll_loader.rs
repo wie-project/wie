@@ -44,6 +44,9 @@ pub struct ExportForward {
     pub target: String,
 }
 
+/// Windows aligns image bases to 64 KiB.
+const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
+
 /// Base address for real loaded module handles (above fake handle range).
 pub const REAL_MODULE_HANDLE_BASE: u64 = 0x0000_0000_6f00_0000;
 
@@ -323,7 +326,7 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
 }
 
 /// Map the CRT API-sets, which have no file of their own, to `ucrtbase.dll`.
-fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
+pub(crate) fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
     if normalized_name == "ucrtbase.dll" {
         return None;
     }
@@ -827,16 +830,15 @@ pub fn load_dll(
         usize::try_from(identity.size_of_image).context("size_of_image does not fit usize")?;
     let entry_rva = identity.entry_rva;
 
-    // Step 2: Allocate a module handle.
+    // Step 2: Allocate a module handle. The handle doubles as the alternative
+    // image base, so handles are spaced by the image they may have to hold.
     let handle = state.module_state.next_module_handle.as_u64();
-    state.module_state.next_module_handle = crate::ModuleHandle::from(
-        state
-            .module_state
-            .next_module_handle
-            .as_u64()
-            .checked_add(0x1000)
-            .context("module handle overflow")?,
-    );
+    let span = u64::try_from(size_of_image)
+        .context("size_of_image does not fit u64")?
+        .max(1)
+        .next_multiple_of(ALLOCATION_GRANULARITY);
+    state.module_state.next_module_handle =
+        crate::ModuleHandle::from(handle.checked_add(span).context("module handle overflow")?);
 
     // Step 3: Map guest memory. Try preferred base first.
     let load_base = preferred_base;
@@ -969,7 +971,8 @@ pub fn load_dll(
         name: module_name.clone(),
         guest_path: guest_path.to_owned(),
         host_path: host_path.to_owned(),
-        ref_count: 1,
+        // References count `LoadLibrary` calls; a dependency holds none.
+        ref_count: 0,
         static_dependency: false,
         exports_by_name: exports.by_name,
         exports_by_ordinal: exports.by_ordinal,
@@ -1056,17 +1059,6 @@ fn host_export_override(
     let fake_va = fake_resolve(library, name, 0)?;
     crate::host_exports::record(engine, state, library, name, fake_va);
     Ok(Some(fake_va))
-}
-
-/// Queue the module's `DllMain`, when it has an entry point.
-pub(crate) fn push_dll_main(result: &DllLoadResult, mains: &mut Vec<StaticDllMain>) {
-    if result.module.entry_rva != 0 {
-        mains.push(StaticDllMain {
-            image_base: result.image_base,
-            entry_rva: result.module.entry_rva,
-            name: result.module.name.clone(),
-        });
-    }
 }
 
 /// Resolve the forwarded exports of a freshly loaded module, so static imports
@@ -1276,12 +1268,6 @@ pub fn resolve_static_guest_import(
 
     bind_forwards(engine, state, &result, fake_resolve, static_dll_mains)?;
 
-    // Static (IAT) dependency: pinned against FreeLibrary for the process
-    // lifetime.
-    if let Some(stored) = state.module_state.loaded_modules.get_mut(&norm) {
-        stored.static_dependency = true;
-    }
-
     tracing::info!(
         target: "wiegui",
         name = %norm,
@@ -1302,8 +1288,9 @@ pub fn resolve_static_guest_import(
         )?;
     }
 
-    // Recorded after the dependencies, so theirs run first.
-    push_dll_main(&result, static_dll_mains);
+    crate::dll_lifecycle::record_dependencies(state, &result);
+    // Queued after the dependencies, so theirs run first.
+    crate::dll_lifecycle::queue_attach(state, &result, static_dll_mains);
 
     if let Some(fake_va) = host_export_override(engine, state, library, name, fake_resolve)? {
         return Ok(Some(fake_va));
