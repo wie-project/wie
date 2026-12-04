@@ -20,7 +20,7 @@ fn shell_folders_csidl_and_fileinfo_roundtrip() {
 
     let summary = wie_runtime::run_micro_exe_with_options(
         &path,
-        256,
+        4_096,
         wie_runtime::MicroRunOptions {
             bottle_root: Some(bottle.clone()),
             drive_d_root: None,
