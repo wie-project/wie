@@ -34,6 +34,18 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Cache the Wine guest DLLs
+        uses: actions/cache@v4
+        with:
+          path: guest-dlls/wine
+          key: guest-dlls-${{ hashFiles('scripts/fetch.sh') }}
+
+      # fetch.sh strips the DLLs with the mingw toolchain.
+      - name: Fetch the Wine guest DLLs
+        run: |
+          [ -f guest-dlls/wine/ucrtbase.dll ] || brew install mingw-w64
+          ./scripts/check.sh --only guest-dlls
+
       - name: Build wie-cli (release)
         run: cargo build -p wie-cli --release
 
@@ -44,7 +56,7 @@ jobs:
         run: ./scripts/check.sh --only entitlement
 
       - name: Package the binary
-        run: tar czf wie-macos-arm64.tar.gz -C target/release wie
+        run: tar czf wie-macos-arm64.tar.gz -C target/release wie -C "$GITHUB_WORKSPACE" THIRD_PARTY.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
