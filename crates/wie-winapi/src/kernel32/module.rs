@@ -192,25 +192,62 @@ pub(crate) fn resolve_or_load_dll(
     let guest_cwd = state.file_io.cwd_utf8();
     let guest_path = resolve_windows_dll_path(name, &state.process.main_module_path, &guest_cwd);
 
+    // Imports served by guest DLLs are collected here and bound below; the
+    // resolver's placeholder stands in until then.
+    let mut guest_imports: Vec<(String, String, u64)> = Vec::new();
     let loaded = crate::kernel32::load_stages::timed_map(|| {
         crate::dll_loader::load_dll(engine, state, host, &guest_path, &mut |lib, name, slot| {
+            if crate::dispatch_table::prefers_native_dll(lib) {
+                guest_imports.push((lib.to_owned(), name.to_owned(), slot));
+            }
             resolver.resolve(lib, name, slot)
         })
-        .map(|result| (result.module.handle, result.dependencies))
     });
     match loaded {
-        Ok((handle, dependencies)) => {
+        Ok(result) => {
+            let mut bound = crate::dll_loader::bind_forwards(
+                engine,
+                state,
+                &result,
+                &mut |lib, name, slot| resolver.resolve(lib, name, slot),
+                &mut Vec::new(),
+            );
+            let first = guest_imports.iter().map(|(_, _, slot)| *slot).min();
+            let last = guest_imports.iter().map(|(_, _, slot)| *slot).max();
+            if bound.is_ok()
+                && let (Some(first), Some(last)) = (first, last)
+            {
+                // No DllMain runs for a module loaded at run time, so the list
+                // of pending ones is dropped.
+                bound = crate::dll_loader::bind_guest_imports(
+                    engine,
+                    state,
+                    &result,
+                    guest_imports,
+                    first..last.saturating_add(8),
+                    &mut |lib, name, slot| resolver.resolve(lib, name, slot),
+                    &mut Vec::new(),
+                );
+            }
             state.module_state.import_resolver = resolver_opt;
+            if let Err(e) = bound {
+                tracing::warn!("failed to bind the imports of {}: {e}", name);
+                state.process.last_error = ERROR_MOD_NOT_FOUND;
+                return 0;
+            }
             // Recursively load dependencies. If any dependency fails to
             // load, the parent load also fails (Windows LoadLibrary contract).
-            for dep in &dependencies {
-                if resolve_or_load_dll(dep, engine, environment, state) == 0 {
+            // The runtimes were loaded by the binding above.
+            for dep in &result.dependencies {
+                if !crate::crt::is_ucrt_library(dep)
+                    && resolve_or_load_dll(dep, engine, environment, state) == 0
+                {
                     crate::kernel32::load_stages::note_missing();
                     state.process.last_error = ERROR_MOD_NOT_FOUND;
                     return 0;
                 }
             }
-            handle
+            result.module.handle
         }
         Err(e) => {
             state.module_state.import_resolver = resolver_opt;
