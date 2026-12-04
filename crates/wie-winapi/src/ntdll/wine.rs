@@ -61,3 +61,28 @@ pub(super) fn handle_strdup(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     }
     ctx.finish(copy)
 }
+
+/// `ntdll!_vsnprintf(buffer, count, format, args)`: Wine formats its own debug
+/// messages through it. The text is copied unexpanded, which keeps a FIXME
+/// recognisable without a formatter on the host.
+pub(super) fn handle_vsnprintf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let buffer = ctx.engine.read_rcx()?;
+    let count = usize::try_from(ctx.engine.read_rdx()?).unwrap_or(0);
+    let format = ctx.engine.read_r8()?;
+    let mut text = read_ansi_lossy(ctx.engine, format, MAX_DEBUG_TEXT)
+        .context("failed to read _vsnprintf format")?
+        .into_bytes();
+    let length = text.len();
+    text.push(0);
+    if buffer != 0
+        && let Some(fits) = text.get(..text.len().min(count))
+    {
+        ctx.engine.mem_write(buffer, fits)?;
+    }
+    // Truncation reports -1, as the msvcrt contract has it.
+    ctx.finish(if length < count {
+        u64::try_from(length).unwrap_or(0)
+    } else {
+        u64::from(u32::MAX)
+    })
+}

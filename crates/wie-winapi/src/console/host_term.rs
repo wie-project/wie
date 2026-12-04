@@ -499,16 +499,47 @@ pub(crate) fn raw_active() -> bool {
 
 /// Write bytes to host stdout, bypassing `std::io`'s buffer and lock.
 ///
-/// Shares [`crate::ucrt::write_all_fd`] so console output keeps a single write
+/// Shares [`write_all_fd`] so console output keeps a single write
 /// path: buffering here would reorder guest `printf` against cell rendering,
 /// and Rust's buffers are not flushed when the guest terminates the process.
 pub(crate) fn write_stdout(bytes: &[u8]) {
     #[cfg(unix)]
-    crate::ucrt::write_all_fd(libc::STDOUT_FILENO, bytes);
+    write_all_fd(libc::STDOUT_FILENO, bytes);
     #[cfg(not(unix))]
     {
         use std::io::Write;
         drop(std::io::stdout().write_all(bytes));
+    }
+}
+
+/// Write the full buffer to `fd`, retrying EINTR; give up on other errors.
+///
+/// Deliberately raw rather than `std::io::Stdout`: that would take a reentrant
+/// lock and buffer on every guest `fwrite`, and Rust's buffers are not flushed
+/// when the guest's `ExitProcess` terminates the host process, which would lose
+/// trailing output. This is the single console-write path for the crate.
+#[cfg(unix)]
+pub(crate) fn write_all_fd(fd: libc::c_int, bytes: &[u8]) {
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        let Some(chunk) = bytes.get(offset..) else {
+            break;
+        };
+        // SAFETY: `chunk` is a valid contiguous slice; write does not retain the pointer.
+        // Hot path: avoid `std::io` mutex on every guest `fwrite` to stdout/stderr.
+        #[expect(unsafe_code)]
+        let n = unsafe { libc::write(fd, chunk.as_ptr().cast::<libc::c_void>(), chunk.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        offset = offset.saturating_add(usize::try_from(n).unwrap_or(0));
     }
 }
 

@@ -336,7 +336,7 @@ fn emit_console_text(cx: &mut ConsoleCall<'_>, handle: u64, units: &[u16]) {
 #[cfg(unix)]
 #[allow(dead_code)]
 fn write_host_stderr(bytes: &[u8]) {
-    crate::ucrt::write_all_fd(libc::STDERR_FILENO, bytes);
+    crate::console::host_term::write_all_fd(libc::STDERR_FILENO, bytes);
 }
 
 #[cfg(not(unix))]
