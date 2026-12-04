@@ -981,6 +981,14 @@ impl WinApiState {
     }
 
     /// Install the guest VA of the FLS value table (`TlsAlloc`/`FlsAlloc` use it).
+    /// Pin every loaded module against `FreeLibrary`: called once the exe's
+    /// static dependencies are in, whose IAT slots point into them.
+    pub fn pin_loaded_modules(&mut self) {
+        for module in self.module_state.loaded_modules.values_mut() {
+            module.static_dependency = true;
+        }
+    }
+
     pub fn set_guest_fls_table_va(&mut self, table_va: u64) {
         self.heap_state.guest_fls_table_va = table_va;
     }
@@ -1341,6 +1349,7 @@ impl WinApiState {
                 get_proc_address_cache: ahash::HashMap::with_capacity(64),
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
                 host_exports: ahash::HashMap::new(),
+                lifecycle: Default::default(),
             },
         })
     }
@@ -1416,6 +1425,7 @@ impl WinApiState {
                 get_proc_address_cache: ahash::HashMap::new(),
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
                 host_exports: ahash::HashMap::new(),
+                lifecycle: Default::default(),
             },
         }
     }

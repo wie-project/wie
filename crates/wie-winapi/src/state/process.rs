@@ -197,6 +197,8 @@ pub struct ModuleState {
     /// the build dispatches exports through a writable pointer, that slot.
     /// See [`crate::host_exports`].
     pub(crate) host_exports: ahash::HashMap<String, crate::host_exports::HostExportSite>,
+    /// Notifications, dependencies and unloading of the loaded modules.
+    pub(crate) lifecycle: crate::dll_lifecycle::DllLifecycle,
 }
 
 #[derive(Debug, Clone)]
