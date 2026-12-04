@@ -84,7 +84,11 @@ pub fn parse_menus(image: &[u8], sections: &[PeSectionMap]) -> Vec<MenuTemplate>
 /// option carries `MF_END` (0x80) is the last of its level. Entries are NOT
 /// DWORD-aligned in this format (unlike dialog items): each entry starts
 /// immediately after the previous string's terminator.
-fn parse_menu_template(template_id: u16, lang: u16, bytes: &[u8]) -> Option<MenuTemplate> {
+pub(crate) fn parse_menu_template(
+    template_id: u16,
+    lang: u16,
+    bytes: &[u8],
+) -> Option<MenuTemplate> {
     // `windres` prefixes the entry list with a zero version/header DWORD.
     let header = u32::from(read_u16_at(bytes, 0)?) | (u32::from(read_u16_at(bytes, 2)?) << 16);
     let mut pos = if header == 0 { 4 } else { 0 };
@@ -107,7 +111,9 @@ fn parse_menu_entries(
     pos: &mut usize,
     top_level: bool,
 ) -> Option<Vec<MenuItemTemplate>> {
-    let mut items = Vec::new();
+    // Four bytes is the smallest entry (option word + MF_END); capped because
+    // a nested popup level is handed the whole template, not its own slice.
+    let mut items = Vec::with_capacity((bytes.len() / 4).min(64));
     loop {
         let entry = parse_menu_entry(bytes, pos)?;
         let is_last = entry.flags & MenuFlags::END.bits() != 0;
