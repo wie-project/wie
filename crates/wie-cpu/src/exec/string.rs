@@ -157,7 +157,7 @@ pub(crate) fn run_string_op(
     match kind {
         StringOpKind::Stos => string_stos(mem, regs, size, rep.rep),
         StringOpKind::Movs => string_movs(mem, regs, size, rep.rep),
-        StringOpKind::Lods => string_lods(mem, regs, size, rep.rep),
+        StringOpKind::Lods => string_lods(mem, regs, 0, size, rep.rep),
         StringOpKind::Scas => string_scas(mem, regs, size, rep.rep, rep.repe, rep.repne),
         StringOpKind::Cmps => string_cmps(mem, regs, size, rep.rep, rep.repe, rep.repne),
     }
@@ -475,7 +475,12 @@ pub(super) fn exec_lods(
     instr: &Instruction,
     size: usize,
 ) -> Result<(), StepExecError> {
-    let stay = string_lods(mem, regs, size, has_any_rep(instr))?;
+    // `lods` is the string form whose one memory operand takes an override.
+    let segment = match instr.segment_prefix() {
+        Register::FS | Register::GS => regs.gs_base(),
+        _ => 0,
+    };
+    let stay = string_lods(mem, regs, segment, size, has_any_rep(instr))?;
     apply_string_stay(regs, instr, stay);
     Ok(())
 }
@@ -483,6 +488,7 @@ pub(super) fn exec_lods(
 fn string_lods(
     mem: &GuestMemory,
     regs: &mut RegFile,
+    segment: u64,
     size: usize,
     rep: bool,
 ) -> Result<bool, StepExecError> {
@@ -494,7 +500,7 @@ fn string_lods(
         let mut count = regs.rcx().min(REP_BULK_MAX);
         let mut rsi = regs.rsi();
         while count > 0 {
-            let last = read_mem_value(mem, rsi, size)?;
+            let last = read_mem_value(mem, rsi.wrapping_add(segment), size)?;
             rsi = rsi.wrapping_add(step as u64);
             count = count.saturating_sub(1);
             regs.set_rsi(rsi);
@@ -509,7 +515,7 @@ fn string_lods(
         return Ok(true);
     }
     let rsi = regs.rsi();
-    let v = read_mem_value(mem, rsi, size)?;
+    let v = read_mem_value(mem, rsi.wrapping_add(segment), size)?;
     match size {
         1 => regs.write_reg(Register::AL, v)?,
         2 => regs.write_reg(Register::AX, v)?,
