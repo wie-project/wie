@@ -27,7 +27,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # The canonical order. A space-separated string, not an array: bash 3.2 (the
 # macOS system bash) errors on expanding an empty array under `set -u`, and the
 # other two scripts this one absorbed had that hazard documented.
-ALL_STEPS="dep-direction winapi-port state-bindings fmt clippy micro-exes nextest micro-suite entitlement perf"
+ALL_STEPS="dep-direction winapi-port state-bindings fmt guest-dlls clippy micro-exes nextest micro-suite entitlement perf"
 
 usage() {
   cat <<EOF
@@ -636,6 +636,7 @@ step_header() {
     state-bindings) echo "=== whole-state binding budget (ADR-0005) ===" ;;
     fmt)           echo "=== cargo fmt ===" ;;
     clippy)        echo "=== cargo clippy (no -D warnings, but the deny-level entries in [workspace.lints.clippy] + each crate root DO fail this step) ===" ;;
+    guest-dlls)    echo "=== guest-dlls (Wine DLLs the build embeds) ===" ;;
     micro-exes)    echo "=== micro-exes (fixtures for the integration tests) ===" ;;
     nextest)       echo "=== cargo nextest ===" ;;
     micro-suite)   echo "=== micro-suite ===" ;;
@@ -659,6 +660,7 @@ run_step() {
         # that only compile without the feature would silently rot.
         cargo clippy -p wie-cli --all-targets --no-default-features --manifest-path "$ROOT/Cargo.toml"
         ;;
+    guest-dlls)    "$ROOT/scripts/fetch.sh" wine ;;
     micro-exes)    make -C "$ROOT/micro-exes" ;;
     nextest)       cargo nextest run --workspace --manifest-path "$ROOT/Cargo.toml" ;;
     micro-suite)   "$ROOT/scripts/run-micro-suite.sh" ;;

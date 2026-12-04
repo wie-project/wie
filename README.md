@@ -11,7 +11,8 @@
 ## Quick start
 
 ```bash
-# Build from source
+# Build from source (the first command fetches the Wine DLLs the build embeds)
+./scripts/fetch.sh wine
 cargo build -p wie-cli --release
 
 # Or install the prebuilt binary with Homebrew
