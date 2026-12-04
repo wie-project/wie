@@ -51,3 +51,11 @@ pub fn handle_verify_console_io_handle(
 ) -> anyhow::Result<WinApiHandlerResult> {
     ctx.finish(0)
 }
+
+/// `DisableThreadLibraryCalls`: WIE sends no thread attach or detach
+/// notifications, so there is nothing to turn off.
+pub fn handle_disable_thread_library_calls(
+    ctx: &mut HandlerContext<'_>,
+) -> anyhow::Result<WinApiHandlerResult> {
+    ctx.finish(1)
+}
