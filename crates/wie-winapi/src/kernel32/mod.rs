@@ -339,9 +339,11 @@ pub mod file_io;
 pub mod file_stages;
 pub mod heap;
 pub mod load_stages;
+pub mod locale;
 pub mod memory;
 pub mod misc;
 pub mod module;
+pub mod probe;
 pub mod process_thread;
 pub mod string;
 pub mod sync;
@@ -359,9 +361,11 @@ pub use clock::*;
 pub use environment::*;
 pub use file_io::*;
 pub use heap::*;
+pub use locale::*;
 pub use memory::*;
 pub use misc::*;
 pub use module::*;
+pub use probe::*;
 pub use process_thread::*;
 pub use string::*;
 pub use sync::*;
@@ -417,7 +421,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "flushinstructioncache",
     "formatmessagew",
     "freeconsole",
+    "freeenvironmentstringsa",
     "getcompressedfilesizea",
+    "getenvironmentstringsa",
     "getcompressedfilesizew",
     "getcomputernamea",
     "getcomputernameexw",
@@ -441,6 +447,11 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getlargepageminimum",
     "getlargestconsolewindowsize",
     "getlocaleinfoa",
+    "getuserdefaultlocalename",
+    "getversionexw",
+    "isbadstringptra",
+    "isbadstringptrw",
+    "localenametolcid",
     "getlogicaldrivestringsw",
     "getlongpathnamea",
     "getlongpathnamew",
@@ -496,6 +507,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "openthread",
     "outputdebugstringa",
     "outputdebugstringw",
+    "peekconsoleinputa",
     "peekconsoleinputw",
     "peeknamedpipe",
     "queryfullprocessimagenamea",
@@ -503,6 +515,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "queryperformancefrequency",
     "raiseexception",
     "readconsolea",
+    "readconsoleinputa",
     "readconsoleinputw",
     "readconsolew",
     "releasemutex",
@@ -549,7 +562,6 @@ pub(crate) const EXPORTS: &[&str] = &[
     "terminatethread",
     "tlsalloc",
     "tlsfree",
-    "tlsgetvalue",
     "tlssetvalue",
     "tryentercriticalsection",
     "unhandledexceptionfilter",
@@ -567,6 +579,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "writeconsolea",
     "writeconsoleoutputattribute",
     "writeconsoleoutputcharactera",
+    "verifyconsoleiohandle",
     "writeconsoleoutputcharacterw",
     "writeconsolew",
 ];
@@ -582,7 +595,6 @@ pub fn dispatch_kernel32_extra(
         "virtualprotect" => Ok(Some(handle_virtual_protect(ctx)?)),
         "virtualquery" => Ok(Some(handle_virtual_query(ctx)?)),
         "flushinstructioncache" => Ok(Some(handle_flush_instruction_cache(ctx)?)),
-        "tlsgetvalue" => Ok(Some(handle_tls_get_value(ctx)?)),
         "tlssetvalue" => Ok(Some(handle_tls_set_value(ctx)?)),
         "tlsalloc" => Ok(Some(handle_tls_alloc(ctx)?)),
         "tlsfree" => Ok(Some(handle_tls_free(ctx)?)),
@@ -649,6 +661,8 @@ pub fn dispatch_kernel32_extra(
         "getnumberofconsolemousebuttons" => Ok(Some(handle_get_number_of_console_mouse_buttons(
             &mut ctx.console(),
         )?)),
+        "peekconsoleinputa" => Ok(Some(handle_peek_console_input_a(&mut ctx.console())?)),
+        "readconsoleinputa" => Ok(Some(handle_read_console_input_a(&mut ctx.console())?)),
         "peekconsoleinputw" => Ok(Some(handle_peek_console_input_w(&mut ctx.console())?)),
         "readconsoleinputw" => Ok(Some(handle_read_console_input_w(&mut ctx.console())?)),
         "readconsolew" => Ok(Some(handle_read_console_w(&mut ctx.console())?)),
@@ -814,6 +828,14 @@ pub fn dispatch_kernel32_extra(
             Ok(Some(handle_system_time_to_tz_specific_local_time(ctx)?))
         }
         "getlocaleinfoa" => Ok(Some(handle_get_locale_info_a(ctx)?)),
+        "isbadstringptra" => Ok(Some(handle_is_bad_string_ptr_a(ctx)?)),
+        "isbadstringptrw" => Ok(Some(handle_is_bad_string_ptr_w(ctx)?)),
+        "localenametolcid" => Ok(Some(handle_locale_name_to_lcid(ctx)?)),
+        "getversionexw" => Ok(Some(handle_get_version_ex_w(ctx)?)),
+        "getenvironmentstringsa" => Ok(Some(handle_get_environment_strings_a(ctx)?)),
+        "freeenvironmentstringsa" => Ok(Some(handle_free_environment_strings_a(ctx)?)),
+        "verifyconsoleiohandle" => Ok(Some(handle_verify_console_io_handle(ctx)?)),
+        "getuserdefaultlocalename" => Ok(Some(handle_get_user_default_locale_name(ctx)?)),
         "versetconditionmask" => Ok(Some(handle_ver_set_condition_mask(ctx)?)),
         "verifyversioninfow" => Ok(Some(handle_verify_version_info_w(ctx)?)),
         "enumresourcenamesw" => Ok(Some(handle_enum_resource_names_w(ctx)?)),
