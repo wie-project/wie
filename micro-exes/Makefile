@@ -274,7 +274,8 @@ DLL_TEST_EXES := \
   $(OUT)/dll_ordinal.exe \
   $(OUT)/dll_refcount.exe \
   $(OUT)/dll_multi_dll.exe \
-  $(OUT)/dll_static_import.exe
+  $(OUT)/dll_static_import.exe \
+  $(OUT)/dll_runtime_crt.exe
 
 dll_tests: $(DLL_BASIC_OBJS) $(DLL_ORDINAL_OBJS) $(DLL_MATH_OBJS) $(DLL_STATIC_OBJS) $(DLL_TEST_EXES)
 
@@ -307,6 +308,14 @@ $(OUT)/dll_refcount.exe: dll_tests/refcount/main.c $(OUT)/dll_math_funcs.dll | $
 	@echo "built $@"
 
 $(OUT)/dll_multi_dll.exe: dll_tests/multi_dll/main.c $(OUT)/dll_basic_funcs.dll $(OUT)/dll_math_funcs.dll | $(OUT)
+	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_crt_funcs.dll: dll_tests/runtime_crt/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -o $@ $<
+	@echo "built $@"
+
+$(OUT)/dll_runtime_crt.exe: dll_tests/runtime_crt/main.c $(OUT)/dll_crt_funcs.dll | $(OUT)
 	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
 
