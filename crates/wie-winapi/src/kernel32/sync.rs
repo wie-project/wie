@@ -143,8 +143,15 @@ pub fn handle_enter_critical_section(ctx: &mut HandlerContext<'_>) -> Result<Win
         .context("failed to read RCX for EnterCriticalSection")?;
 
     if cs != 0 {
-        match try_enter_critical_section_guest(engine, cs, state.kernel.threads.current_tid())? {
+        let tid = state.kernel.threads.current_tid();
+        match try_enter_critical_section_guest(engine, cs, tid)? {
             EnterCsResult::Acquired => {}
+            // The other threads are stopped for good while the process exits:
+            // a lock one of them held would never be released.
+            EnterCsResult::NeedPark if state.kernel.sync.exits_process(tid) => {
+                write_critical_section_unlocked(engine, cs, 0)?;
+                let _acquired = try_enter_critical_section_guest(engine, cs, tid)?;
+            }
             EnterCsResult::NeedPark => {
                 return Err(crate::WinApiControlSignal::HostPark {
                     reason: crate::HostParkReason::CriticalSection { cs },
