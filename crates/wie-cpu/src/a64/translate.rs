@@ -4,6 +4,8 @@
 //! Anything outside the supported subset becomes an exit that names the
 //! instruction, never an approximation.
 
+use std::cell::Cell;
+
 use ahash::AHashMap;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 use smallvec::{SmallVec, smallvec};
@@ -97,6 +99,9 @@ pub(super) struct Emitter {
     at: usize,
     /// Virtual address of the lookup table.
     table: u64,
+    /// Virtual address of this vCPU's `ymm` upper-half page (16 bytes per
+    /// register, in register order).
+    pub(super) ymm_hi: u64,
     /// Branches to patch: index in `code`, guest target.
     fixups: SmallVec<[(usize, u64); 32]>,
     /// Lookup misses to emit out of line: branch index, retry index.
@@ -116,6 +121,39 @@ pub(super) struct Emitter {
     shadow_is_live: bool,
     /// Guest address of the instruction being emitted.
     pub(super) ip: u64,
+}
+
+thread_local! {
+    /// Which NEON register each `xmm` number of the instruction being lowered
+    /// names. `None` is the identity. [`Emitter::vex_forms`] lowers a VEX form
+    /// as its legacy SSE twin on placeholder registers and points them at
+    /// whatever holds the operands: a guest register, a scratch register, or
+    /// the loaded upper half of a `ymm`.
+    static XMM_ALIAS: Cell<Option<[u8; 16]>> = const { Cell::new(None) };
+}
+
+/// The NEON register `xmm{n}` stands for in the instruction being lowered.
+pub(super) fn alias_xmm(n: u32) -> u32 {
+    XMM_ALIAS.with(|map| {
+        map.get()
+            .map_or(n, |table| u32::from(table[(n & 15) as usize]))
+    })
+}
+
+/// Holds an alias table for as long as it lives.
+pub(super) struct XmmAlias;
+
+impl XmmAlias {
+    pub(super) fn set(table: [u8; 16]) -> Self {
+        XMM_ALIAS.with(|map| map.set(Some(table)));
+        Self
+    }
+}
+
+impl Drop for XmmAlias {
+    fn drop(&mut self) {
+        XMM_ALIAS.with(|map| map.set(None));
+    }
 }
 
 pub(super) fn unsupported(instr: &Instruction) -> TranslateError {
@@ -207,6 +245,28 @@ impl Emitter {
 
     /// Load 64-bit `value` into `rd` from the unit's literal pool: one word
     /// where [`asm::mov_imm`] needs three, and the pool word is never executed.
+    /// Where the emission buffers stand, so a lowering that fails half way can
+    /// be undone.
+    pub(super) fn mark(&self) -> [usize; 5] {
+        [
+            self.code.len(),
+            self.fixups.len(),
+            self.misses.len(),
+            self.guards.len(),
+            self.exits.len(),
+        ]
+    }
+
+    /// Drop everything emitted since `mark`.
+    pub(super) fn rewind(&mut self, mark: [usize; 5]) {
+        self.code.truncate(mark[0]);
+        self.fixups.truncate(mark[1]);
+        self.misses.truncate(mark[2]);
+        self.guards.truncate(mark[3]);
+        self.exits.truncate(mark[4]);
+        self.literals.retain(|&mut (site, _)| site < mark[0]);
+    }
+
     pub(super) fn literal(&mut self, value: u64, rd: u32) {
         let site = self.code.len();
         self.op(asm::ldr_literal(rd));
@@ -369,7 +429,7 @@ impl Emitter {
     }
 
     /// [`Emitter::vector`], falling back to [`Emitter::sse_ext`] and [`Emitter::crypto`].
-    fn vector_forms(
+    pub(super) fn vector_forms(
         &mut self,
         instr: &Instruction,
         flags_live: LiveFlags,
@@ -388,7 +448,7 @@ impl Emitter {
         self.general(instr, flags_live.any())
     }
 
-    fn instruction(
+    pub(super) fn instruction(
         &mut self,
         instr: &Instruction,
         flags_live: LiveFlags,
@@ -460,6 +520,9 @@ impl Emitter {
             | Mnemonic::Movups
             | Mnemonic::Movdqa
             | Mnemonic::Movdqu
+            | Mnemonic::Movntps
+            | Mnemonic::Movntpd
+            | Mnemonic::Movntdq
             | Mnemonic::Pxor
             | Mnemonic::Paddb
             | Mnemonic::Paddw
@@ -608,8 +671,8 @@ fn falls_through(instr: &Instruction) -> bool {
 
 /// Translate the unit at guest address `entry`, to be placed `at` words into
 /// the cache. `code` holds the guest bytes from address `base`, `table` is the
-/// lookup table's virtual address, `shadow_top` is the virtual address one past
-/// this vCPU's shadow return stack, and `known` gives the cache offset of
+/// lookup table's virtual address, `ymm_hi` is the virtual address of this
+/// vCPU's page of `ymm` upper halves, and `known` gives the cache offset of
 /// instructions translated earlier.
 ///
 /// The cache, table and shadow stack are per-vCPU, so a unit only ever runs on
@@ -620,7 +683,7 @@ pub fn translate(
     entry: u64,
     at: usize,
     table: u64,
-    shadow_top: u64,
+    ymm_hi: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
     translate_from(
@@ -639,7 +702,7 @@ pub fn translate(
         entry,
         at,
         table,
-        shadow_top,
+        ymm_hi,
         known,
     )
 }
@@ -653,6 +716,8 @@ struct Spec<'a> {
     at: usize,
     /// Virtual address of the direct-mapped lookup table.
     table: u64,
+    /// Virtual address of this vCPU's `ymm` upper-half page.
+    ymm_hi: u64,
     /// Cache word offset of a guest address translated earlier, if it was.
     known: &'a dyn Fn(u64) -> Option<usize>,
 }
@@ -663,7 +728,7 @@ pub fn translate_from(
     entry: u64,
     at: usize,
     table: u64,
-    _shadow_top: u64,
+    ymm_hi: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
     let discovered = discover(fetch, entry, known)?;
@@ -672,6 +737,7 @@ pub fn translate_from(
         entry,
         at,
         table,
+        ymm_hi,
         known,
     };
     let (unit, refused) = emit_unit(&discovered, &liveness, false, &spec)?;
@@ -772,6 +838,7 @@ fn emit_unit(
         code: Vec::with_capacity((insns.len() * 3).min(UNIT_WORDS + 128)),
         at: spec.at,
         table: spec.table,
+        ymm_hi: spec.ymm_hi,
         fixups: SmallVec::new(),
         misses: SmallVec::new(),
         guards: SmallVec::new(),
@@ -861,6 +928,7 @@ fn emit_unit(
         let live_flags = LiveFlags::from_packed(packed);
         let mut lowered = false;
         for lower in [
+            Emitter::vex_forms,
             Emitter::instruction,
             Emitter::vector_forms,
             Emitter::general_forms,
