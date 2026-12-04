@@ -75,6 +75,21 @@ pub fn handle_get_version_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 
     ctx.finish(1)
 }
+/// Handles `KERNEL32.dll!GetVersionExW`: the numeric fields sit where
+/// `GetVersionExA` puts them, so only the text and service-pack tail differ.
+pub fn handle_get_version_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    /// `sizeof(OSVERSIONINFOEXW)`.
+    const EX_SIZE: u32 = 284;
+    /// Offset of `szCSDVersion`.
+    const TEXT_OFFSET: u32 = 20;
+    let info = ctx.engine.read_rcx()?;
+    if info != 0 {
+        let size = crate::guest_memory::read_u32(ctx.engine, info)?.min(EX_SIZE);
+        let tail = vec![0_u8; usize::try_from(size.saturating_sub(TEXT_OFFSET))?];
+        ctx.engine.mem_write(info + u64::from(TEXT_OFFSET), &tail)?;
+    }
+    handle_get_version_ex_a(ctx)
+}
 /// Handles `KERNEL32.dll!GetCommandLineA`.
 pub fn handle_get_command_line_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let command_line_va = ctx.environment.command_line_a_ptr;
@@ -549,6 +564,14 @@ pub(crate) fn handle_rtl_unwind_ex(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     };
     crate::seh::forced_unwind_to(engine, state, target_ip, target_frame_rsp, return_value)
 }
+/// Guest VA of the running thread's TEB slot for `index`, when it has one. The
+/// slot is then the only copy: the in-guest `TlsGetValue` stub reads it.
+fn teb_tls_slot(engine: &dyn wie_cpu::CpuEngine, index: usize) -> Option<u64> {
+    use wie_cpu::guest_layout::{TEB_TLS_SLOT_COUNT, TEB_TLS_SLOTS_OFFSET};
+    let index = u64::try_from(index).ok()?;
+    (index < TEB_TLS_SLOT_COUNT).then(|| engine.gs_base() + TEB_TLS_SLOTS_OFFSET + index * 8)
+}
+
 pub(crate) fn handle_tls_get_value(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -561,14 +584,17 @@ pub(crate) fn handle_tls_get_value(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         return ctx.finish(0);
     }
     state.kernel.threads.grow_active_tls_to_process_count();
-    let value = state
-        .kernel
-        .threads
-        .active
-        .tls_values
-        .get(idx)
-        .copied()
-        .unwrap_or(0);
+    let value = match teb_tls_slot(engine, idx) {
+        Some(slot) => crate::guest_memory::read_u64(engine, slot)?,
+        None => state
+            .kernel
+            .threads
+            .active
+            .tls_values
+            .get(idx)
+            .copied()
+            .unwrap_or(0),
+    };
     state.process.last_error = 0;
     ctx.finish(value)
 }
@@ -584,6 +610,11 @@ pub(crate) fn handle_tls_set_value(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         return ctx.finish(0);
     }
     state.kernel.threads.grow_active_tls_to_process_count();
+    if let Some(slot) = teb_tls_slot(engine, idx) {
+        engine.mem_write(slot, &value.to_le_bytes())?;
+        state.process.last_error = 0;
+        return ctx.finish(1);
+    }
     if let Some(slot) = state.kernel.threads.active.tls_values.get_mut(idx) {
         *slot = value;
         state.process.last_error = 0;
@@ -608,7 +639,12 @@ pub(crate) fn handle_tls_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let index = usize::try_from(index_raw).unwrap_or(usize::MAX);
     // Clear active thread value; index remains allocated (Windows does not reuse
     // TLS indices after TlsFree in a way micros depend on — zero is enough).
-    if let Some(slot) = state.kernel.threads.active.tls_values.get_mut(index) {
+    let allocated = usize::try_from(state.kernel.threads.tls_index_count).unwrap_or(0);
+    if index < allocated
+        && let Some(slot) = teb_tls_slot(engine, index)
+    {
+        engine.mem_write(slot, &0_u64.to_le_bytes())?;
+    } else if let Some(slot) = state.kernel.threads.active.tls_values.get_mut(index) {
         *slot = 0;
     }
     state.process.last_error = 0;
