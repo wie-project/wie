@@ -70,6 +70,10 @@ pub struct VmCpu {
     /// branch into (per segment). If `drop_range` overlaps any of these, a
     /// surviving unit holds a stale direct branch and we fall back to `evict`.
     cross_targets: Vec<Vec<u64>>,
+    /// Waiting direct-branch lookup stubs keyed by target guest address:
+    /// `target_ip -> [(stub_abs_word, caller_seg), ...]`. Back-patched to
+    /// `b target_word` as soon as `target_ip` is translated.
+    patch_sites: AHashMap<u64, smallvec::SmallVec<[(usize, usize); 4]>>,
     /// Next free word. Segments are laid out back to back, so this is also
     /// `segment * segment_words + offset within the segment`.
     pub(crate) words: usize,
@@ -389,6 +393,7 @@ impl VmCpu {
             translated: AHashMap::new(),
             origins: vec![Vec::new(); segments],
             cross_targets: vec![Vec::new(); segments],
+            patch_sites: AHashMap::new(),
             words: 0,
             segment_words: (limit / segments).max(1),
             segment: vec![Vec::new(); segments],
@@ -623,6 +628,7 @@ impl VmCpu {
         for list in &mut self.cross_targets {
             list.clear();
         }
+        self.patch_sites.clear();
         for segment in &mut self.segment {
             segment.clear();
         }
@@ -659,9 +665,24 @@ impl VmCpu {
             self.translated.remove(&ip);
             self.vm.set_table_slot(table_slot(ip), u64::MAX, 0);
         }
+        // If any surviving segment holds a direct branch into a target we just
+        // recycled, fall back to a full eviction so it cannot jump to reused words.
+        let stale_cross = self
+            .cross_targets
+            .iter()
+            .enumerate()
+            .filter(|&(seg, _)| seg != next)
+            .any(|(_, list)| list.iter().any(|ip| !self.translated.contains_key(ip)));
+        if stale_cross {
+            return self.evict();
+        }
         self.words = next * self.segment_words;
         self.origins[next].clear();
         self.cross_targets[next].clear();
+        self.patch_sites.retain(|_, list| {
+            list.retain(|&mut (_, seg)| seg != next);
+            !list.is_empty()
+        });
         self.evictions += 1;
         self.vm
             .reset_shadow_stack()
@@ -881,13 +902,27 @@ impl VmCpu {
         self.units += 1;
         let seg_idx = at / self.segment_words;
         self.cross_targets[seg_idx].extend(unit.cross_targets);
-        let segment = &mut self.segment[seg_idx];
+        for (target, stub_word) in unit.patch_sites {
+            self.patch_sites
+                .entry(target)
+                .or_default()
+                .push((stub_word, seg_idx));
+        }
         let mut unit_origins: smallvec::SmallVec<[(usize, u64); 128]> =
             smallvec::SmallVec::with_capacity(len);
         for (ip, word) in unit.entries {
             self.translated.insert(ip, (word, len));
-            segment.push(ip);
+            self.segment[seg_idx].push(ip);
             unit_origins.push((word, ip));
+            if let Some(sites) = self.patch_sites.remove(&ip) {
+                for (stub_word, caller_seg) in sites {
+                    if let Some(branch) = crate::a64::branch_word(word as i64 - stub_word as i64) {
+                        self.vm
+                            .write_code(self.vm.code_offset(stub_word), &[branch]);
+                        self.cross_targets[caller_seg].push(ip);
+                    }
+                }
+            }
         }
         // Sort by `(word, ip)` and keep the last `ip` per `word`, matching
         // address-order overwrite for 0-word instructions (`nop`) while keeping
