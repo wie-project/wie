@@ -1306,13 +1306,11 @@ impl super::RuntimeSession {
                 )
                 .context("failed to relax IAT span for static guest import patching")?;
             let patch_result = (|| -> anyhow::Result<()> {
-                let mut missing_dlls: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                let mut loaded_dlls: std::collections::HashSet<String> =
+                let mut failed_dlls: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 for (library, name, slot) in &deferred_guest_imports {
                     let key = library.to_ascii_lowercase();
-                    if missing_dlls.contains(&key) {
+                    if failed_dlls.contains(&key) {
                         continue;
                     }
                     match wie_winapi::port::resolve_static_guest_import(
@@ -1324,7 +1322,6 @@ impl super::RuntimeSession {
                         &mut static_dll_mains,
                     ) {
                         Ok(Some(export_va)) => {
-                            loaded_dlls.insert(key);
                             engine
                                 .mem_write(*slot, &export_va.to_le_bytes())
                                 .with_context(|| {
@@ -1334,12 +1331,6 @@ impl super::RuntimeSession {
                                 })?;
                         }
                         Ok(None) => {
-                            // Cache negative probe per DLL when the DLL itself
-                            // was not loaded so we do not re-probe disk for
-                            // every imported function from a fallback DLL.
-                            if !loaded_dlls.contains(&key) {
-                                missing_dlls.insert(key);
-                            }
                             tracing::debug!(
                                 target: "wiegui",
                                 library, name,
@@ -1347,7 +1338,7 @@ impl super::RuntimeSession {
                             );
                         }
                         Err(e) => {
-                            missing_dlls.insert(key);
+                            failed_dlls.insert(key);
                             tracing::warn!(
                                 target: "wiegui",
                                 library, name,

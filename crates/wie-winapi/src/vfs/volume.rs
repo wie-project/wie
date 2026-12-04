@@ -363,11 +363,25 @@ pub fn drive_d_from_env() -> Option<PathBuf> {
 /// the effective root). Idempotent: `create_dir_all` makes re-runs — a
 /// re-seeded session, or a bottle that file ops already created — no-ops.
 /// Creates only directories; the skeleton carries no PE/DLL payloads.
+/// Built-in clean-room x86-64 pure user-mode CRT PE64 (`ucrtbase.dll`), seeded
+/// into `C:\Windows\System32` when absent so hot CRT calls execute natively
+/// inside the VM rather than crossing into host stubs.
+const BUILTIN_UCRTBASE_DLL: &[u8] = include_bytes!("../../../../guest-dlls/out/ucrtbase.dll");
+
 pub fn seed_default_skeleton(bottle_root: &Path) -> std::io::Result<()> {
     let drive_c = bottle_root.join("drive_c");
     for rel in BOTTLE_SKELETON_DIRS {
         let path = drive_c.join(rel);
         std::fs::create_dir_all(&path)?;
+    }
+    let ucrt_path = drive_c.join("Windows/System32/ucrtbase.dll");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&ucrt_path)
+    {
+        use std::io::Write;
+        drop(file.write_all(BUILTIN_UCRTBASE_DLL));
     }
     Ok(())
 }
