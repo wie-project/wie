@@ -13,6 +13,7 @@ use iced_x86::{Instruction, OpKind, Register};
 use super::{StepExecError, effective_address, read_mem_value, write_mem_value};
 use crate::mem::GuestMemory;
 use crate::regs::{RegFile, Rflags, X87_C0, X87_C1, X87_C2, X87_C3};
+use crate::x87_math;
 
 impl RegFile {
     /// Read st(i) (TOP-relative).
@@ -38,6 +39,18 @@ impl RegFile {
         self.x87_top = self.x87_top.wrapping_add(1) & 0x07;
         value
     }
+}
+
+/// `fsin`/`fcos`: the new `st(0)`, and `C2` for an operand out of range. False
+/// in that case, when `st(0)` is as it was.
+fn circular(regs: &mut RegFile, program: &x87_math::Program) -> bool {
+    let [value, c2] = program.eval([regs.x87_st(0), 0.0]);
+    regs.x87_set_st(0, f64::from_bits(value));
+    regs.x87_sw &= !X87_C2;
+    if c2 != 0 {
+        regs.x87_sw |= X87_C2;
+    }
+    c2 == 0
 }
 
 /// `value * 2^exponent` for an integral `exponent`. In steps that are each a
@@ -556,22 +569,19 @@ pub(crate) fn exec_x87(
             true
         }
         M::Fsin => {
-            let x = regs.x87_st(0);
-            regs.x87_set_st(0, x.sin());
-            regs.x87_sw &= !X87_C2;
+            circular(regs, &x87_math::SINE);
             true
         }
         M::Fcos => {
-            let x = regs.x87_st(0);
-            regs.x87_set_st(0, x.cos());
-            regs.x87_sw &= !X87_C2;
+            circular(regs, &x87_math::COSINE);
             true
         }
         M::Fsincos => {
             let x = regs.x87_st(0);
-            regs.x87_set_st(0, x.sin());
-            regs.x87_push(x.cos());
-            regs.x87_sw &= !X87_C2;
+            let [cos, _] = x87_math::COSINE.eval::<2>([x, 0.0]);
+            if circular(regs, &x87_math::SINE) {
+                regs.x87_push(f64::from_bits(cos));
+            }
             true
         }
         M::Fptan => {
@@ -588,20 +598,19 @@ pub(crate) fn exec_x87(
             true
         }
         M::F2xm1 => {
-            let x = regs.x87_st(0);
-            regs.x87_set_st(0, x.exp2() - 1.0);
+            let [value] = x87_math::F2XM1.eval([regs.x87_st(0), 0.0]);
+            regs.x87_set_st(0, f64::from_bits(value));
             true
         }
-        M::Fyl2x => {
-            let x = regs.x87_pop();
-            let y = regs.x87_st(0);
-            regs.x87_set_st(0, y * x.log2());
-            true
-        }
-        M::Fyl2xp1 => {
-            let x = regs.x87_pop();
-            let y = regs.x87_st(0);
-            regs.x87_set_st(0, y * x.ln_1p() * std::f64::consts::LOG2_E);
+        M::Fyl2x | M::Fyl2xp1 => {
+            let program = if instr.mnemonic() == M::Fyl2x {
+                &x87_math::FYL2X
+            } else {
+                &x87_math::FYL2XP1
+            };
+            let [value] = program.eval([regs.x87_st(0), regs.x87_st(1)]);
+            regs.x87_pop();
+            regs.x87_set_st(0, f64::from_bits(value));
             true
         }
         M::Fscale => {

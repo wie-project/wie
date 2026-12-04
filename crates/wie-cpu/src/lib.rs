@@ -28,6 +28,7 @@ mod teb;
 /// The Hypervisor.framework backend: see [`vm::hv`] and [`vm::Mirror`].
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod vm;
+mod x87_math;
 
 /// Concurrent hash map for cross-thread JIT state.
 ///
