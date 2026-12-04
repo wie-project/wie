@@ -19,7 +19,10 @@
 
 use crate::PeSectionMap;
 
-use super::common::{MAX_STRING_WORDS, RT_VERSION, parse_resource_type, read_u16_at, read_u32_at};
+use super::common::{
+    MAX_STRING_WORDS, RT_VERSION, ResourceTree, parse_resource_type, read_u16_at, read_u32_at,
+    units_of, utf16_to_string,
+};
 
 /// Byte size of `VS_FIXEDFILEINFO` (13 `DWORD`s; verrsrc.h).
 pub const FIXED_FILE_INFO_SIZE: usize = 52;
@@ -238,6 +241,14 @@ pub fn parse_pe_version_resources(image: &[u8], sections: &[PeSectionMap]) -> Ve
     })
 }
 
+/// Parse the image's version trees out of an already-located tree.
+///
+/// [`parse_pe_version_resources`] also copies each raw block; a caller that
+/// only wants the parsed tree (the shell identity) does not need that copy.
+pub(crate) fn infos_from(tree: &ResourceTree<'_>) -> Vec<VersionInfo> {
+    tree.parse_type(RT_VERSION, |_id, _lang, bytes| parse_version_info(bytes))
+}
+
 /// The `lang-codepage` prefix of an en-US `StringFileInfo` block (`040904b0`
 /// for the neutral/en-US ANSI table; only the language half is compared).
 const EN_US_BLOCK_PREFIX: &str = "0409";
@@ -342,11 +353,46 @@ pub fn query_version_value(block: &[u8], path: &str) -> Option<VersionQueryMatch
 /// fixed info, the `Translation` array) stores bytes. The node's byte length
 /// is what bounds the value read and the next-sibling offset.
 fn parse_node(block: &[u8], pos: usize, depth: usize, value_is_text: bool) -> Option<VersionNode> {
+    let head = node_head(block, pos, depth, value_is_text)?;
+    let key = utf16_to_string(units_of(
+        block.get(pos.checked_add(NODE_KEY_OFFSET)?..head.key_end)?,
+    ));
+    Some(VersionNode {
+        end: head.end,
+        value_len: head.value_len,
+        key,
+        value: head.value,
+        children: head.children,
+    })
+}
+
+/// The layout fields of one node, without decoding its key.
+///
+/// [`parse_node`] is [`node_head`] plus the key; a lookup that walks siblings
+/// ([`find_child`]) scans heads and compares keys in place, so it allocates a
+/// `String` only for the node it actually returns.
+struct NodeHead {
+    /// `start + wLength`, clamped to the block end.
+    end: usize,
+    /// Offset one past the last key code unit (the NUL terminator sits here).
+    key_end: usize,
+    /// Byte length of the value region (`wValueLength * 2` for text values).
+    value_len: usize,
+    /// Offset of the value region (absent when `value_len` is 0).
+    value: Option<usize>,
+    /// Offset of the first child (absent when the node has no children).
+    children: Option<usize>,
+}
+
+/// Offset of a node's key: `wLength`, `wValueLength`, `wType`, then the key.
+const NODE_KEY_OFFSET: usize = 6;
+
+fn node_head(block: &[u8], pos: usize, depth: usize, value_is_text: bool) -> Option<NodeHead> {
     if depth > MAX_NESTING {
         return None;
     }
     let total_len = usize::from(read_u16_at(block, pos)?);
-    if total_len < 6 {
+    if total_len < NODE_KEY_OFFSET {
         return None;
     }
     let value_len = usize::from(read_u16_at(block, pos.checked_add(2)?)?);
@@ -365,8 +411,9 @@ fn parse_node(block: &[u8], pos: usize, depth: usize, value_is_text: bool) -> Op
         return None;
     }
     // Key: NUL-terminated UTF-16 starting at +6.
-    let mut p = pos.checked_add(6)?;
-    let mut units = Vec::new();
+    let key_start = pos.checked_add(NODE_KEY_OFFSET)?;
+    let mut p = key_start;
+    let mut units = 0usize;
     loop {
         if p >= end {
             // No terminator inside the node: not a valid block.
@@ -377,12 +424,12 @@ fn parse_node(block: &[u8], pos: usize, depth: usize, value_is_text: bool) -> Op
         if unit == 0 {
             break;
         }
-        units.push(unit);
-        if units.len() > MAX_STRING_WORDS {
+        units = units.checked_add(1)?;
+        if units > MAX_STRING_WORDS {
             return None;
         }
     }
-    let key = String::from_utf16_lossy(&units);
+    let key_end = p.checked_sub(2)?;
     let aligned = align4(p);
     if aligned > end {
         return None;
@@ -400,10 +447,10 @@ fn parse_node(block: &[u8], pos: usize, depth: usize, value_is_text: bool) -> Op
         Some(v) => align4(v.checked_add(value_bytes)?),
         None => aligned,
     };
-    Some(VersionNode {
+    Some(NodeHead {
         end,
+        key_end,
         value_len: value_bytes,
-        key,
         value,
         children: (children < end).then_some(children),
     })
@@ -444,15 +491,64 @@ fn parse_children(
 }
 
 /// Find the first child of `node` whose key matches `key` (case-insensitive).
+///
+/// Walks the sibling heads and compares each key in place: a `VerQueryValue`
+/// path walk used to parse — and allocate a key for — every sibling only to
+/// discard all but one, which made repeated queries cost `queries × nodes`.
 fn find_child(
     block: &[u8],
     node: &VersionNode,
     key: &str,
     value_is_text: bool,
 ) -> Option<VersionNode> {
-    parse_children(block, node, 0, value_is_text)
-        .into_iter()
-        .find(|child| child.key.eq_ignore_ascii_case(key))
+    let mut pos = node.children?;
+    while pos < node.end {
+        let head = node_head(block, pos, 1, value_is_text)?;
+        // A child claiming a zero or negative length cannot advance.
+        if head.end <= pos {
+            return None;
+        }
+        let key_start = pos.checked_add(NODE_KEY_OFFSET)?;
+        if key_matches(block, key_start, head.key_end, key) {
+            return parse_node(block, pos, 1, value_is_text);
+        }
+        pos = align4(head.end);
+    }
+    None
+}
+
+/// Compare a node key held as UTF-16 bytes with `want`, in place.
+///
+/// Folds ASCII case (`eq_ignore_ascii_case` semantics, which is what Windows
+/// does for version keys); every other code unit must match exactly.
+fn key_matches(block: &[u8], key_start: usize, key_end: usize, want: &str) -> bool {
+    let Some(body) = block.get(key_start..key_end) else {
+        return false;
+    };
+    let mut want_units = want.encode_utf16();
+    let mut units = units_of(body);
+    loop {
+        match (units.next(), want_units.next()) {
+            (None, None) => return true,
+            (Some(unit), Some(wanted)) => {
+                if !units_match_ignore_ascii_case(unit, wanted) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether two UTF-16 code units are equal, folding ASCII case only.
+fn units_match_ignore_ascii_case(left: u16, right: u16) -> bool {
+    if left == right {
+        return true;
+    }
+    match (u8::try_from(left), u8::try_from(right)) {
+        (Ok(left), Ok(right)) => left.eq_ignore_ascii_case(&right),
+        _ => false,
+    }
 }
 
 /// Round `v` up to the next 4-byte boundary (the `VS_VERSIONINFO` alignment).
@@ -466,20 +562,21 @@ fn read_utf16_value(block: &[u8], pos: usize, len: usize) -> Option<String> {
     if end > block.len() {
         return None;
     }
-    let mut units = Vec::new();
     let mut p = pos;
+    let mut len = 0usize;
     while p < end {
         let unit = read_u16_at(block, p)?;
         p = p.checked_add(2)?;
         if unit == 0 {
             break;
         }
-        units.push(unit);
-        if units.len() > MAX_STRING_WORDS {
+        len = len.checked_add(1)?;
+        if len > MAX_STRING_WORDS {
             return None;
         }
     }
-    Some(String::from_utf16_lossy(&units))
+    let body = block.get(pos..pos.checked_add(len.checked_mul(2)?)?)?;
+    Some(utf16_to_string(units_of(body)))
 }
 
 /// Decode a `Translation` value: consecutive `(language, codepage)` pairs,

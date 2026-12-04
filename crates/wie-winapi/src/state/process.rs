@@ -121,6 +121,14 @@ pub struct FileIoState {
     /// that dominated 7za-style workloads (a 500 MiB archive read in 64 KiB
     /// chunks previously did ~8k open/close/fstat triples per side).
     pub cached_streams: HashMap<u64, std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
+    /// Cached `RT_VERSION` blocks, keyed by lowercase guest path.
+    ///
+    /// `GetFileVersionInfoSize*` and `GetFileVersionInfo*` are called as a pair
+    /// and each reads and parses the whole file; `VerQueryValue` follows. Each
+    /// entry carries the host path and the `(len, mtime)` it was read at, so a
+    /// file the guest rewrote is re-read instead of served stale (see
+    /// [`crate::version::CachedVersionBlock`]).
+    pub version_blocks: HashMap<String, crate::version::CachedVersionBlock>,
 }
 
 impl FileIoState {

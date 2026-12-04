@@ -268,7 +268,15 @@ pub(super) fn try_exec(
             let w1 = d[1].wrapping_add(sig1(s[3]));
             let w2 = d[2].wrapping_add(sig1(w0));
             let w3 = d[3].wrapping_add(sig1(w1));
-            write_sse_op(mem, regs, instr, 0, from_u32x4([w0, w1, w2, w3]), XMM_BYTES, false)
+            write_sse_op(
+                mem,
+                regs,
+                instr,
+                0,
+                from_u32x4([w0, w1, w2, w3]),
+                XMM_BYTES,
+                false,
+            )
         }
         M::Sha256rnds2 => {
             let dst = match read_sse_op(mem, regs, instr, 0, XMM_BYTES) {
@@ -304,7 +312,15 @@ pub(super) fn try_exec(
                 b = a;
                 a = t1.wrapping_add(t2);
             }
-            write_sse_op(mem, regs, instr, 0, from_u32x4([f, e, b, a]), XMM_BYTES, false)
+            write_sse_op(
+                mem,
+                regs,
+                instr,
+                0,
+                from_u32x4([f, e, b, a]),
+                XMM_BYTES,
+                false,
+            )
         }
         M::Sha1nexte => {
             let dst = match read_sse_op(mem, regs, instr, 0, XMM_BYTES) {

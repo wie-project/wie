@@ -744,6 +744,7 @@ mod tests {
             file_io: crate::FileIoState {
                 executable_file_size: 0,
                 executable_file_bytes: Arc::new(Vec::new()),
+                version_blocks: ahash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: FindFileHandle::from(0),
                 find_handles: Vec::new(),

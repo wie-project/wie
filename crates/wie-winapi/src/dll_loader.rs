@@ -792,7 +792,10 @@ pub fn load_dll(
         bail!("expected PE64 DLL, got PE32");
     }
 
-    let identity = wie_pe::pe_identity_from_bytes(host_path, &pe_bytes)
+    // One parse feeds identity, the map plan, the imports and the exports:
+    // every helper below has a `_from_parsed` form, and the `_from_bytes` ones
+    // used to re-parse the same DLL up to four times per load.
+    let identity = wie_pe::pe_identity_from_parsed(&pe, host_path, &pe_bytes)
         .context("failed to parse PE identity")?;
     let preferred_base = identity.image_base;
     let size_of_image =
@@ -841,7 +844,7 @@ pub fn load_dll(
 
     // Step 4: Build the map plan for section protections.
     let map_plan =
-        wie_pe::pe_map_plan_from_bytes(&pe_bytes).context("failed to build DLL map plan")?;
+        wie_pe::pe_map_plan_from_parsed(&pe, &pe_bytes).context("failed to build DLL map plan")?;
 
     // Write headers to guest memory.
     let header_size = usize::try_from(identity.size_of_headers)
@@ -899,8 +902,8 @@ pub fn load_dll(
     }
 
     // Step 6: Resolve imports.
-    let imports =
-        wie_pe::inspect_pe_imports_bytes(&pe_bytes).context("failed to parse DLL imports")?;
+    let imports = wie_pe::inspect_pe_imports_from_parsed(&pe, &pe_bytes)
+        .context("failed to parse DLL imports")?;
     let mut dependencies: Vec<String> = Vec::new();
     let mut seen_libs: HashSet<String> = HashSet::new();
 

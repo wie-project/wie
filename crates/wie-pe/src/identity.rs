@@ -21,10 +21,7 @@
 use std::path::Path;
 
 use crate::PeSectionMap;
-use crate::resources::{
-    IconData, VersionInfo, decode_icon_group, parse_pe_icon_groups, parse_pe_icons,
-    parse_pe_version_resources, string_value,
-};
+use crate::resources::{IconData, VersionInfo, common::ResourceTree, icon, string_value, version};
 
 /// Where [`AppIdentity::name`] came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,17 +74,20 @@ pub fn app_identity_from_file(path: &Path) -> AppIdentity {
 /// a name. `sections` is the section map (see [`crate::PeMapPlan::sections`]).
 #[must_use]
 pub fn app_identity_from_bytes(stem: &str, image: &[u8], sections: &[PeSectionMap]) -> AppIdentity {
-    let versions = parse_pe_version_resources(image, sections);
-    let named = versions
-        .iter()
-        .find_map(|resource| display_name(&resource.info));
+    // One descent for the version tree, the icon groups and the chosen icon
+    // payload: the three used to be three separate walks, and the icon walk
+    // copied every payload of the image to hand back one.
+    let tree = ResourceTree::new(image, sections);
+    let named = tree
+        .as_ref()
+        .and_then(|tree| version::infos_from(tree).iter().find_map(display_name));
     let (name, name_source) = named.unwrap_or_else(|| (fallback_name(stem), NameSource::ExeStem));
-    let icon = parse_pe_icon_groups(image, sections)
-        .first()
-        .and_then(|group| {
-            let icons = parse_pe_icons(image, sections);
-            decode_icon_group(&icons, group)
-        });
+    let icon = tree.as_ref().and_then(|tree| {
+        let groups = icon::groups_from(tree);
+        groups
+            .first()
+            .and_then(|group| icon::decode_chosen_from(tree, group))
+    });
     AppIdentity {
         name,
         name_source,
@@ -97,11 +97,12 @@ pub fn app_identity_from_bytes(stem: &str, image: &[u8], sections: &[PeSectionMa
 
 /// Resolve the display-name chain for one version block.
 fn display_name(info: &VersionInfo) -> Option<(String, NameSource)> {
-    let description = string_value(info, "FileDescription")
-        .map(|value| (value.to_owned(), NameSource::FileDescription));
-    let product =
-        string_value(info, "ProductName").map(|value| (value.to_owned(), NameSource::ProductName));
-    description.or(product)
+    // `ProductName` is only read when `FileDescription` is absent: the old
+    // version looked both up and cloned both, then dropped one.
+    if let Some(value) = string_value(info, "FileDescription") {
+        return Some((value.to_owned(), NameSource::FileDescription));
+    }
+    string_value(info, "ProductName").map(|value| (value.to_owned(), NameSource::ProductName))
 }
 
 /// The stem as a name, trimmed; never empty.

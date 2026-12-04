@@ -5,7 +5,9 @@
 
 use crate::PeSectionMap;
 
-use super::common::{MAX_STRING_WORDS, RT_STRING, parse_resource_type, read_u16_at};
+use super::common::{
+    MAX_STRING_WORDS, RT_STRING, parse_resource_type, read_u16_at, units_of, utf16_to_string,
+};
 
 /// Number of strings in one `RT_STRING` block (Microsoft Learn: a string
 /// table stores its entries in blocks of 16).
@@ -45,7 +47,7 @@ pub fn parse_strings(image: &[u8], sections: &[PeSectionMap]) -> Vec<StringBlock
 /// empty string. Parsing is lenient like the other resource parsers: a block
 /// truncated mid-string yields empty strings for the slots that do not fit
 /// (never fails the caller).
-fn parse_string_block(block_id: u16, lang: u16, bytes: &[u8]) -> Option<StringBlock> {
+pub(crate) fn parse_string_block(block_id: u16, lang: u16, bytes: &[u8]) -> Option<StringBlock> {
     if bytes.len() < 2 {
         // Not even one length prefix: treat the block as absent.
         return None;
@@ -62,18 +64,14 @@ fn parse_string_block(block_id: u16, lang: u16, bytes: &[u8]) -> Option<StringBl
         }
         let body_start = pos.checked_add(2)?;
         let body_end = body_start.checked_add(len.checked_mul(2)?)?;
-        // Bounds-check the whole string body; every unit read below then fits.
-        if bytes.get(body_start..body_end).is_none() {
+        // Bounds-check the whole string body, then decode it in one pass into
+        // the `String`: a block holds 16 strings, so a scratch `Vec<u16>` per
+        // string (what this used to do) doubled the allocations of the whole
+        // string table.
+        let Some(body) = bytes.get(body_start..body_end) else {
             break;
-        }
-        let mut units = Vec::with_capacity(len);
-        let mut p = body_start;
-        for _ in 0..len {
-            // `body_end` is bounds-checked above, so every unit read succeeds.
-            units.push(read_u16_at(bytes, p)?);
-            p = p.checked_add(2)?;
-        }
-        *slot = String::from_utf16_lossy(&units);
+        };
+        *slot = utf16_to_string(units_of(body));
         pos = body_end;
     }
     Some(StringBlock {
