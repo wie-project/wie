@@ -1,16 +1,77 @@
 //! Which flags are needed where, and how x86 conditions map to AArch64.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
+use ahash::{AHashMap, AHashSet};
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind};
 
 use super::asm::Cond;
 
-/// True when `instr` replaces every tracked flag, so no earlier value survives.
-fn overwrites_all(instr: &Instruction) -> bool {
+/// Which of the four `NZCV` flags (`CF`, `ZF`, `SF`, `OF`) something later may read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LiveFlags(u8);
+
+impl LiveFlags {
+    pub(super) const NONE: Self = Self(0);
+    pub(super) const CF: Self = Self(1 << 0);
+    pub(super) const ZF: Self = Self(1 << 1);
+    pub(super) const SF: Self = Self(1 << 2);
+    pub(super) const OF: Self = Self(1 << 3);
+    pub(super) const ALL: Self = Self(0b1111);
+
+    pub(super) fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    pub(super) fn cf(self) -> bool {
+        self.0 & Self::CF.0 != 0
+    }
+
+    pub(super) fn sf(self) -> bool {
+        self.0 & Self::SF.0 != 0
+    }
+
+    pub(super) fn of(self) -> bool {
+        self.0 & Self::OF.0 != 0
+    }
+
+    pub(super) fn zf_only(self) -> bool {
+        self.0 == Self::ZF.0
+    }
+
+    pub(super) fn cf_or_of(self) -> bool {
+        self.0 & (Self::CF.0 | Self::OF.0) != 0
+    }
+}
+
+/// Which `NZCV` flags `instr` reads.
+fn reads_mask(instr: &Instruction) -> LiveFlags {
+    let bits = instr.rflags_read();
+    let mut out = 0_u8;
+    if bits & iced_x86::RflagsBits::CF != 0
+        || matches!(instr.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb)
+    {
+        out |= LiveFlags::CF.0;
+    }
+    if bits & iced_x86::RflagsBits::ZF != 0 {
+        out |= LiveFlags::ZF.0;
+    }
+    if bits & iced_x86::RflagsBits::SF != 0 {
+        out |= LiveFlags::SF.0;
+    }
+    if bits & iced_x86::RflagsBits::OF != 0 {
+        out |= LiveFlags::OF.0;
+    }
+    LiveFlags(out)
+}
+
+/// Which `NZCV` flags `instr` unconditionally overwrites, so no earlier value survives.
+fn kills_mask(instr: &Instruction) -> LiveFlags {
     match instr.mnemonic() {
         Mnemonic::Add
         | Mnemonic::Sub
+        | Mnemonic::Adc
+        | Mnemonic::Sbb
         | Mnemonic::Neg
         | Mnemonic::Cmp
         | Mnemonic::And
@@ -18,16 +79,42 @@ fn overwrites_all(instr: &Instruction) -> bool {
         | Mnemonic::Xor
         | Mnemonic::Test
         | Mnemonic::Comisd
-        | Mnemonic::Ucomisd => true,
+        | Mnemonic::Ucomisd => LiveFlags::ALL,
+        // `inc`/`dec` preserve `CF`.
+        Mnemonic::Inc | Mnemonic::Dec => {
+            LiveFlags(LiveFlags::ZF.0 | LiveFlags::SF.0 | LiveFlags::OF.0)
+        }
+        Mnemonic::Imul | Mnemonic::Mul => LiveFlags(LiveFlags::CF.0 | LiveFlags::OF.0),
+        Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => LiveFlags::CF,
         // A count of zero leaves the flags alone.
         Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar => {
-            instr.op1_kind() == OpKind::Immediate8 && instr.immediate8() & 31 != 0
+            if instr.op1_kind() == OpKind::Immediate8 && instr.immediate8() & 31 != 0 {
+                LiveFlags::ALL
+            } else {
+                LiveFlags::NONE
+            }
         }
         Mnemonic::Rol | Mnemonic::Ror => {
-            instr.op1_kind() == OpKind::Immediate8 && instr.immediate8() & 63 != 0
+            if instr.op1_kind() == OpKind::Immediate8 {
+                let n = instr.immediate8() & 31;
+                if n == 1 {
+                    LiveFlags(LiveFlags::CF.0 | LiveFlags::OF.0)
+                } else if n != 0 {
+                    LiveFlags::CF
+                } else {
+                    LiveFlags::NONE
+                }
+            } else {
+                LiveFlags::NONE
+            }
         }
-        _ => false,
+        _ => LiveFlags::NONE,
     }
+}
+
+/// True when `instr` replaces every tracked flag, so no earlier value survives.
+fn overwrites_all(instr: &Instruction) -> bool {
+    kills_mask(instr) == LiveFlags::ALL
 }
 
 /// One instruction as the fixed point sees it.
@@ -36,26 +123,28 @@ struct Node {
     /// Successors as indices; [`EXIT`] for one outside the unit, [`NONE`] for
     /// an absent second one.
     next: [u32; 2],
-    reads: bool,
-    kills: bool,
+    reads: u8,
+    kills: u8,
 }
 
 const EXIT: u32 = u32::MAX;
 const NONE: u32 = u32::MAX - 1;
 
-/// Backward liveness to a fixed point: the instructions whose result something
-/// later may read, given what each one reads and what it overwrites.
+/// Combined backward liveness for `NZCV` (bits 0..4) and shadow `PF`/`AF`
+/// (bit 4) in one pass over the unit's CFG.
 ///
 /// Anything whose successor is not in `code` (`call`, `ret`, indirect
-/// branches, an edge into another unit) counts as a reader, so flags are true
-/// at every unit boundary. `code` is resolved into a flat array first: this
-/// runs on every translation, and a map lookup per instruction per pass was
-/// 70 % of the translator's time.
-fn backward(
+/// branches, an edge into another unit) counts as reading all five bits, so
+/// flags are live at every unit boundary.
+pub(super) fn analyze_flags(
     code: &BTreeMap<u64, Instruction>,
-    reads: impl Fn(&Instruction) -> bool,
-    kills: impl Fn(&Instruction) -> bool,
-) -> BTreeSet<u64> {
+) -> (AHashMap<u64, LiveFlags>, AHashSet<u64>) {
+    // iced's `RflagsBits` are *not* `RFLAGS` bit positions: `PF` is 0x20 and
+    // `AF` is 0x8 (0x4 is `ZF`).
+    const PF_AF: u32 = 0x20 | 0x8;
+    const SHADOW_BIT: u8 = 1 << 4;
+    const EXIT_MASK: u8 = LiveFlags::ALL.0 | SHADOW_BIT;
+
     let addresses: Vec<u64> = code.keys().copied().collect();
     let index = |at: u64| {
         addresses
@@ -78,83 +167,70 @@ fn backward(
                 ),
                 _ => ([EXIT, NONE], false),
             };
+            let reads = if straight {
+                let mut r = reads_mask(instr).0;
+                if instr.rflags_read() & PF_AF != 0 || traps(instr) {
+                    r |= SHADOW_BIT;
+                }
+                r
+            } else {
+                EXIT_MASK
+            };
+            let mut kills = kills_mask(instr).0;
+            if overwrites_shadow(instr) {
+                kills |= SHADOW_BIT;
+            }
             Node {
                 ip,
                 next,
-                reads: !straight || reads(instr),
-                kills: kills(instr),
+                reads,
+                kills,
             }
         })
         .collect();
 
-    let mut live_in = vec![false; nodes.len()];
-    let mut live_out = vec![false; nodes.len()];
+    let mut live_in = vec![0_u8; nodes.len()];
+    let mut live_out = vec![0_u8; nodes.len()];
     let mut changed = true;
     while changed {
         changed = false;
         for (i, node) in nodes.iter().enumerate().rev() {
-            let out = node.next.iter().any(|&to| {
-                to == EXIT || usize::try_from(to).ok().and_then(|t| live_in.get(t)) == Some(&true)
-            });
-            let into = node.reads || (out && !node.kills);
+            let mut out = 0_u8;
+            for &to in &node.next {
+                if to == EXIT {
+                    out |= EXIT_MASK;
+                } else if let Some(&bits) = usize::try_from(to).ok().and_then(|t| live_in.get(t)) {
+                    out |= bits;
+                }
+            }
+            let into = node.reads | (out & !node.kills);
             if let (Some(was_in), Some(was_out)) = (live_in.get_mut(i), live_out.get_mut(i)) {
-                changed |= (into && !*was_in) || (out && !*was_out);
-                *was_in |= into;
-                *was_out |= out;
+                let next_in = *was_in | into;
+                let next_out = *was_out | out;
+                changed |= next_in != *was_in || next_out != *was_out;
+                *was_in = next_in;
+                *was_out = next_out;
             }
         }
     }
-    nodes
-        .iter()
-        .zip(live_out)
-        .filter_map(|(node, live)| live.then_some(node.ip))
-        .collect()
+
+    let mut live = AHashMap::with_capacity(nodes.len());
+    let mut shadow = AHashSet::new();
+    for (node, out) in nodes.iter().zip(live_out) {
+        let nzcv = out & LiveFlags::ALL.0;
+        if nzcv != 0 {
+            live.insert(node.ip, LiveFlags(nzcv));
+        }
+        if out & SHADOW_BIT != 0 {
+            shadow.insert(node.ip);
+        }
+    }
+    (live, shadow)
 }
 
-/// Which instructions leave flags that something later may read.
-pub(super) fn live_flags(code: &BTreeMap<u64, Instruction>) -> BTreeSet<u64> {
-    backward(
-        code,
-        // `adc`/`sbb` take CF as an *operand*, so the flag is live coming in
-        // even when nothing reads flags coming out.
-        //
-        // A possible fault is *not* a reader, unlike in [`live_shadow_flags`]:
-        // a flag that every path overwrites before reading stays dead through a
-        // handler that resumes, so only `CONTEXT.EFlags` could tell, and making
-        // `imul` and `add` compute it in front of every access cost 30 % on an
-        // indexed loop.
-        |instr| {
-            instr.rflags_read() != 0 || matches!(instr.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb)
-        },
-        overwrites_all,
-    )
-}
-
-/// Which instructions leave `PF` or `AF` that something later may read.
-///
-/// The same backward dataflow as [`live_flags`], narrowed to the two flags the
-/// translator keeps in the record registers. Compiled code almost never reads
-/// them — only a parity condition (`jp`/`setp`/`cmovp`) or a whole-`RFLAGS`
-/// instruction (`lahf`, `pushf`) does, and every one of those is refused, so
-/// the readers are the host boundaries — so writing the record on every flag
-/// write costs two host instructions per arithmetic op for nothing. In 7za's
-/// `b` kernels that was a third of the inner loop.
-///
-/// A reader is also anything that can leave translated code *without* changing
-/// flow control, because the host may look at `FLAGS` there: a memory operand
-/// (the guard can fault) and a divide (x86 faults on it). An instruction the
-/// translator refuses is the third such case and the analysis cannot see it, so
-/// [`super::translate`] re-emits a unit that contains one with everything live.
-pub(super) fn live_shadow_flags(code: &BTreeMap<u64, Instruction>) -> BTreeSet<u64> {
-    // iced's `RflagsBits` are *not* `RFLAGS` bit positions: `PF` is 0x20 and
-    // `AF` is 0x8 (0x4 is `ZF`). Getting this wrong makes every conditional
-    // branch look like a parity reader and the analysis never fires.
-    const PF_AF: u32 = 0x20 | 0x8;
-    backward(
-        code,
-        |instr| instr.rflags_read() & PF_AF != 0 || traps(instr),
-        overwrites_shadow,
-    )
+#[cfg(test)]
+pub(super) fn live_shadow_flags(code: &BTreeMap<u64, Instruction>) -> AHashSet<u64> {
+    analyze_flags(code).1
 }
 
 /// True when the instruction can hand the guest to the host without a

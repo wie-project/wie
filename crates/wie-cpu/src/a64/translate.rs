@@ -4,13 +4,16 @@
 //! Anything outside the supported subset becomes an exit that names the
 //! instruction, never an approximation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
+use ahash::{AHashMap, AHashSet};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 use thiserror::Error;
 
 use super::asm::{self, Logic, Size};
-use super::flags::{condition, live_flags, live_shadow_flags};
+#[cfg(test)]
+use super::flags::live_shadow_flags;
+use super::flags::{LiveFlags, analyze_flags, condition};
 use super::{EXIT_LOOKUP, EXIT_UNSUPPORTED, TABLE_BITS, invalid_access};
 
 pub(super) const RSP: u32 = 4;
@@ -44,9 +47,10 @@ pub(super) const AUX: u32 = 21;
 /// runtime value — the guest's TEB — so it cannot be folded into a
 /// displacement.
 pub(super) const SEG: u32 = 22;
-/// Instructions in one unit, at most. It bounds translation time, and keeps
-/// every unit well inside the 1 MiB that `b.cond` and `cbnz` reach.
-const UNIT_LIMIT: usize = 2048;
+/// Instructions in one unit, at most. Sized to match [`UNIT_WORDS`] (~2.5–3.5
+/// host words per guest instruction) so discovery and liveness do not process
+/// hundreds of instructions that `emit_unit` immediately discards.
+const UNIT_LIMIT: usize = 512;
 /// Host words in one unit, at most. A guard branches to a fault stub at the end
 /// of the unit, and `tbz` reaches 32 KiB: at 4 KiB a unit any length still
 /// reaches its stubs, and the fall-through past the cap becomes a lookup.
@@ -95,9 +99,6 @@ pub(super) struct Emitter {
     at: usize,
     /// Virtual address of the lookup table.
     table: u64,
-    /// Virtual address one past this vCPU's shadow return stack: a `ret`
-    /// whose `sp` has reached it has no pair to pop, and popping would fault.
-    shadow_top: u64,
     /// Branches to patch: index in `code`, guest target.
     fixups: Vec<(usize, u64)>,
     /// Lookup misses to emit out of line: branch index, retry index.
@@ -113,8 +114,8 @@ pub(super) struct Emitter {
     /// and the value. One pool word pair per distinct value, never executed.
     literals: Vec<(usize, u64)>,
     /// Instructions whose `PF`/`AF` a later one reads: only those pay for the
-    /// shadow-register update (see [`live_shadow_flags`]).
-    pub(super) shadow: BTreeSet<u64>,
+    /// shadow-register update (see [`analyze_flags`]).
+    pub(super) shadow: AHashSet<u64>,
     /// Guest address of the instruction being emitted, for that lookup.
     pub(super) ip: u64,
 }
@@ -174,6 +175,10 @@ fn discover(
 }
 
 impl Emitter {
+    pub(super) fn shadow_live(&self) -> bool {
+        self.shadow.contains(&self.ip)
+    }
+
     pub(super) fn op(&mut self, word: u32) {
         self.code.push(word);
     }
@@ -321,42 +326,19 @@ impl Emitter {
             // stack.
             self.op(asm::add_sub_imm(true, false, false, RSP, RSP, extra));
         }
-        // A pop needs a pair under the stack's top. Past it — every unmatched
-        // `ret` of an episode has walked `sp` onto the sentinel and then up —
-        // the load would fault into the next slot's guard page and cost a host
-        // round trip, which the host resolves by resetting `sp` and retrying:
-        // the retried pop reads the sentinel pair, misses, and falls through
-        // to the lookup below. Take that path directly when `sp` has reached
-        // the top, so the storm of unmatched returns after a boundary costs
-        // one lookup each instead of one fault each. `sp` stops at the top:
-        // the skipped pop leaves it there, and a later `call` pushes under it
-        // again.
-        self.literal(self.shadow_top, IMM);
-        // The *shadow stack's* `sp`, not the guest's: the pairs a `call` pushed
-        // live there, and a guest `rsp` below the top (every guest's is, since
-        // the shadow stack sits in the upper half) would say "pop" with nothing
-        // under it and leak one pair per call until the stack filled and every
-        // push faulted into the guard page.
-        //
-        // Two words instead of a `sub rd, rsp, rm`, because the shifted-
-        // register form has no way to name `sp`: `add rd, sp, #0` reads it.
-        self.op(asm::add_sub_imm(true, false, false, GUARD, 31, 0));
-        self.op(asm::add_sub(true, true, false, GUARD, GUARD, IMM, 0));
-        let no_pair = self.code.len();
-        // `sp` and the top share their upper 32 bits — both are in this slot's
-        // region, and the skipped pop keeps `sp` from rising past the top — so
-        // the sign of the low half is the whole answer. Bit 63 is what a vCPU
-        // with a sound `tbz` tests; this one tests bit 31 for any bit number
-        // past 31 (see the `tbz_bit_63_is_not_tested` scenario), which is the
-        // same answer here.
-        self.op(asm::tbz(GUARD, 63));
-        self.op(asm::pop_pair(LR, VALUE));
+        // Peek the top shadow pair without advancing `sp` yet. At the sentinel
+        // slot (`shadow_top - 16`), `x17` holds `u64::MAX`, which never matches
+        // a valid guest return address, so an unmatched `ret` branches straight
+        // to `lookup` without moving `sp` past the sentinel or touching the
+        // guard page. `sp` advances only on a confirmed match.
+        self.op(asm::load_pair(LR, VALUE, asm::ZR));
         // A pair that does not match the guest's own stack is looked up. `x17`
         // keeps the guest return address: the fault path needs it when the pair
         // was forged and `x30` does not point into the cache.
         self.op(asm::logic(true, Logic::Eor, AUX, VALUE, ADDR));
         let mismatch = self.code.len();
         self.op(asm::cbnz(AUX));
+        self.op(asm::add_sub_imm(true, false, false, asm::ZR, asm::ZR, 16));
         // No range check on `x30` any more: every page of the upper half but the
         // code cache is mapped `XN` (see `hv::set_page`), so a forged return
         // address faults instead of running, and one that lands *inside* the
@@ -364,23 +346,35 @@ impl Emitter {
         self.op(asm::RET);
         let lookup_at = self.code.len();
         self.lookup(false);
-        for site in [mismatch, no_pair] {
-            let offset = lookup_at as i64 - site as i64;
-            self.code[site] = asm::patch(self.code[site], offset).unwrap_or(self.code[site]);
-        }
+        let offset = lookup_at as i64 - mismatch as i64;
+        self.code[mismatch] =
+            asm::patch(self.code[mismatch], offset).unwrap_or(self.code[mismatch]);
     }
 
     /// [`Emitter::state`], in the shape of the other lowerings.
-    fn state_forms(&mut self, instr: &Instruction, _: bool) -> Result<(), TranslateError> {
+    fn state_forms(&mut self, instr: &Instruction, _: LiveFlags) -> Result<(), TranslateError> {
         self.state(instr)
     }
 
     /// [`Emitter::vector`], in the shape of the other lowerings.
-    fn vector_forms(&mut self, instr: &Instruction, _: bool) -> Result<(), TranslateError> {
+    fn vector_forms(&mut self, instr: &Instruction, _: LiveFlags) -> Result<(), TranslateError> {
         self.vector(instr)
     }
 
-    fn instruction(&mut self, instr: &Instruction, flags_live: bool) -> Result<(), TranslateError> {
+    /// [`Emitter::general`], bridging `LiveFlags` to the general lowering's `bool`.
+    fn general_forms(
+        &mut self,
+        instr: &Instruction,
+        flags_live: LiveFlags,
+    ) -> Result<(), TranslateError> {
+        self.general(instr, flags_live.any())
+    }
+
+    fn instruction(
+        &mut self,
+        instr: &Instruction,
+        flags_live: LiveFlags,
+    ) -> Result<(), TranslateError> {
         match instr.mnemonic() {
             Mnemonic::Nop => {}
             // A spinlock turns on this: a fallback here exited every turn.
@@ -641,8 +635,6 @@ struct Spec<'a> {
     at: usize,
     /// Virtual address of the direct-mapped lookup table.
     table: u64,
-    /// Virtual address one past this vCPU's shadow return stack.
-    shadow_top: u64,
     /// Cache word offset of a guest address translated earlier, if it was.
     known: &'a dyn Fn(u64) -> Option<usize>,
 }
@@ -653,17 +645,15 @@ pub fn translate_from(
     entry: u64,
     at: usize,
     table: u64,
-    shadow_top: u64,
+    _shadow_top: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
     let instructions = discover(fetch, entry, known)?;
-    let live = live_flags(&instructions);
-    let shadow = live_shadow_flags(&instructions);
+    let (live, shadow) = analyze_flags(&instructions);
     let spec = Spec {
         entry,
         at,
         table,
-        shadow_top,
         known,
     };
     let (unit, refused) = emit_unit(&instructions, &live, &shadow, &spec)?;
@@ -675,23 +665,22 @@ pub fn translate_from(
     // be dropped, so every write in the unit keeps the record: the unit is
     // exit-heavy by construction anyway, and paying one extra emission for it
     // is cheaper than never being able to trust the record.
-    let everything = instructions.keys().copied().collect();
+    let everything: AHashSet<u64> = instructions.keys().copied().collect();
     Ok(emit_unit(&instructions, &live, &everything, &spec)?.0)
 }
 
 /// Emit one unit, and say whether any of it had to be handed to the fallback.
 fn emit_unit(
     instructions: &BTreeMap<u64, Instruction>,
-    live: &BTreeSet<u64>,
-    shadow: &BTreeSet<u64>,
+    live: &AHashMap<u64, LiveFlags>,
+    shadow: &AHashSet<u64>,
     spec: &Spec<'_>,
 ) -> Result<(Unit, bool), TranslateError> {
     let mut refused = false;
     let mut e = Emitter {
-        code: Vec::new(),
+        code: Vec::with_capacity((instructions.len() * 3).min(UNIT_WORDS + 128)),
         at: spec.at,
         table: spec.table,
-        shadow_top: spec.shadow_top,
         fixups: Vec::new(),
         misses: Vec::new(),
         guards: Vec::new(),
@@ -700,7 +689,7 @@ fn emit_unit(
         shadow: shadow.clone(),
         ip: spec.entry,
     };
-    let mut bodies = BTreeMap::new();
+    let mut bodies: AHashMap<u64, usize> = AHashMap::with_capacity(instructions.len());
     // The entry is the word the host jumps to, so its block is emitted first and
     // the rest follow in address order: a unit that runs out of its word budget
     // leaves later blocks to lookups, never the one it was asked to translate.
@@ -713,7 +702,7 @@ fn emit_unit(
         }
         ip = instr.next_ip();
     }
-    let first: BTreeSet<u64> = order.iter().copied().collect();
+    let first: AHashSet<u64> = order.iter().copied().collect();
     order.extend(
         instructions
             .keys()
@@ -741,12 +730,12 @@ fn emit_unit(
         e.ip = ip;
         // The first lowering that takes the instruction wins; each is tried
         // from a clean slate, with whatever the last one half-emitted dropped.
-        let live_flags = live.contains(&ip);
+        let live_flags = live.get(&ip).copied().unwrap_or(LiveFlags::NONE);
         let mut lowered = false;
         for lower in [
             Emitter::instruction,
             Emitter::vector_forms,
-            Emitter::general,
+            Emitter::general_forms,
             Emitter::state_forms,
         ] {
             if lower(&mut e, instr, live_flags).is_ok() {
@@ -774,7 +763,7 @@ fn emit_unit(
     }
 
     // Targets neither here nor translated earlier are looked up when reached.
-    let mut stubs = BTreeMap::new();
+    let mut stubs: AHashMap<u64, usize> = AHashMap::new();
     for (index, target) in std::mem::take(&mut e.fixups) {
         let to = if let Some(&body) = bodies.get(&target) {
             body as i64
@@ -800,7 +789,7 @@ fn emit_unit(
     }
     // One fault stub per register and access it reports: the address goes in
     // `x16` there, so a guarded site is a single branch.
-    let mut faults = BTreeMap::new();
+    let mut faults: AHashMap<(Option<u32>, u16), usize> = AHashMap::new();
     for (index, key) in std::mem::take(&mut e.guards) {
         let stub = *faults.entry(key).or_insert_with(|| {
             let stub = e.code.len();
@@ -812,7 +801,7 @@ fn emit_unit(
         });
         e.patch(index, stub as i64, spec.entry)?;
     }
-    let mut exits = BTreeMap::new();
+    let mut exits: AHashMap<(u16, u64), usize> = AHashMap::new();
     for (index, key) in std::mem::take(&mut e.exits) {
         let stub = *exits.entry(key).or_insert_with(|| {
             let stub = e.code.len();
@@ -837,7 +826,7 @@ fn emit_unit(
         if e.code.len() % 2 == 1 {
             e.op(asm::NOP);
         }
-        let mut pool = BTreeMap::new();
+        let mut pool: AHashMap<u64, usize> = AHashMap::new();
         for (site, value) in std::mem::take(&mut e.literals) {
             let slot = *pool.entry(value).or_insert_with(|| {
                 let slot = e.code.len();
@@ -849,9 +838,15 @@ fn emit_unit(
         }
     }
 
+    let mut entries: Vec<(u64, usize)> = bodies
+        .into_iter()
+        .map(|(ip, i)| (ip, spec.at + i))
+        .collect();
+    entries.sort_unstable_by_key(|&(ip, _)| ip);
+
     Ok((
         Unit {
-            entries: bodies.iter().map(|(&ip, &i)| (ip, spec.at + i)).collect(),
+            entries,
             code: e.code,
         },
         refused,
@@ -1000,25 +995,26 @@ mod tests {
         assert_eq!(unit.entries.len(), UNIT_LIMIT);
     }
 
-    /// The spent-stack test before a `ret`'s pop reads the *shadow stack's*
-    /// `sp`, not the guest's: `add x23, sp, #0` — `rn` 31 in the immediate
-    /// form is `sp`, where the pair a `call` pushed lives. A test against the
-    /// guest `rsp` never fires (the shadow stack sits in the upper half, every
-    /// guest address below it), every pair leaks, and the stack fills until
-    /// its pushes fault into the guard page.
+    /// `ret` peeks `[sp]` without post-incrementing and advances `sp` only
+    /// after the guest return address matches. At the sentinel (`x17 = u64::MAX`),
+    /// an unmatched `ret` branches to `lookup` without walking `sp` into the
+    /// guard page.
     #[test]
-    fn a_ret_tests_the_shadow_sp_before_its_pop() {
-        // `add x23, sp, #0`, then `sub x23, x23, x19` (the loaded top).
-        let from_sp = asm::add_sub_imm(true, false, false, GUARD, 31, 0);
-        let minus_top = asm::add_sub(true, true, false, GUARD, GUARD, IMM, 0);
+    fn a_ret_peeks_the_shadow_stack_and_advances_sp_only_on_match() {
+        let peek = asm::load_pair(LR, VALUE, asm::ZR);
+        let pop_after_match = asm::add_sub_imm(true, false, false, asm::ZR, asm::ZR, 16);
         let unit = unit(&[0xc3]);
         assert!(
-            unit.contains(&from_sp),
-            "no `add {GUARD}, sp, #0` in {unit:08x?}"
+            unit.contains(&peek),
+            "no `ldp x30, x17, [sp]` in {unit:08x?}"
         );
         assert!(
-            unit.contains(&minus_top),
-            "no `sub {GUARD}, {GUARD}, top` in {unit:08x?}"
+            unit.contains(&pop_after_match),
+            "no `add sp, sp, #16` in {unit:08x?}"
+        );
+        assert!(
+            !unit.contains(&asm::pop_pair(LR, VALUE)),
+            "post-incrementing `ldp [sp], #16` must not be emitted in {unit:08x?}"
         );
     }
 }

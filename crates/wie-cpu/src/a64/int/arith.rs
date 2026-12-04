@@ -4,6 +4,7 @@
 use iced_x86::{Instruction, Mnemonic, OpKind};
 
 use super::super::asm::{self, Bitfield, Cond, Logic, Size, ZR};
+use super::super::flags::LiveFlags;
 use super::super::translate::{
     ADDR, AUX, Emitter, IMM, PRES, PTMP, TAIL, TranslateError, VALUE, unsupported,
 };
@@ -15,7 +16,7 @@ impl Emitter {
     pub(in crate::a64) fn alu(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         let mnemonic = instr.mnemonic();
         let narrow = match instr.op0_kind() {
@@ -32,6 +33,8 @@ impl Emitter {
             return self.narrow_alu(instr, flags_live);
         }
         let discard = matches!(mnemonic, Mnemonic::Cmp | Mnemonic::Test);
+        let set_flags = flags_live.any();
+        let shadow_live = set_flags && self.shadow_live();
         let memory = if instr.op0_kind() == OpKind::Memory {
             let size = access_size(instr)?;
             if !matches!(size, Size::W | Size::X) {
@@ -50,48 +53,80 @@ impl Emitter {
                 if discard {
                     self.access(a, *size, true, VALUE);
                 } else {
-                    stored = self.load_for_update(instr, a, *size)?;
+                    stored = self.load_for_update(instr, a, *size, set_flags)?;
                 }
                 (VALUE, *size == Size::X)
             }
             None => gpr(instr, instr.op0_register())?,
         };
         // With a memory destination the source is a register or an immediate,
-        // so `source` leaves `VALUE` alone. A discarded result still has to
-        // exist for `PF`, so it lands in `AUX` rather than in the zero register.
-        let rd = match (discard, flags_live) {
+        // so `source` leaves `VALUE` alone. A discarded result only needs to
+        // exist when `PF`/`AF` are live, so otherwise it goes to `ZR`.
+        let rd = match (discard, shadow_live) {
             (true, true) => AUX,
             (true, false) => ZR,
             (false, _) => dst,
         };
         // `PF` and `AF` are computed from the destination *before* the
         // operation, and `rd` is usually that same register.
-        if flags_live {
+        if shadow_live {
             self.op(asm::mov(wide, TAIL, dst));
         }
 
         let immediate = !matches!(instr.op1_kind(), OpKind::Register | OpKind::Memory);
-        let small = immediate && instr.immediate(1) < 4096;
+        let imm_val = if immediate { instr.immediate(1) } else { 0 };
+        let small = immediate && imm_val < 4096;
+        let neg_imm = if immediate {
+            0_u64.wrapping_sub(imm_val) & if wide { u64::MAX } else { 0xffff_ffff }
+        } else {
+            0
+        };
+        let small_neg = immediate
+            && !small
+            && (1..4096).contains(&neg_imm)
+            && !shadow_live
+            && (mnemonic == Mnemonic::Cmp || !flags_live.cf());
         let arithmetic = matches!(mnemonic, Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp);
         let sub = mnemonic != Mnemonic::Add;
         // The source operand's register, for the `AF` nibble XOR.
         let mut source = ZR;
         if arithmetic && small {
-            let imm = instr.immediate(1) as u32;
-            self.op(asm::add_sub_imm(wide, sub, true, rd, dst, imm));
-            if flags_live {
+            let imm = imm_val as u32;
+            self.op(asm::add_sub_imm(wide, sub, set_flags, rd, dst, imm));
+            if shadow_live {
                 asm::mov_imm(&mut self.code, IMM, u64::from(imm));
                 source = IMM;
+            }
+        } else if arithmetic && small_neg {
+            // `cmp r, -k` == `cmn r, #k` (exact N, Z, !C, V for k in 1..4096);
+            // `add/sub r, -k` flips add/sub when CF and shadow flags are dead.
+            let imm = neg_imm as u32;
+            self.op(asm::add_sub_imm(wide, !sub, set_flags, rd, dst, imm));
+        } else if !arithmetic
+            && immediate
+            && let Some(encoded) = match mnemonic {
+                Mnemonic::And | Mnemonic::Test => {
+                    let op = if set_flags { Logic::Ands } else { Logic::And };
+                    asm::logic_imm(wide, op, rd, dst, imm_val)
+                }
+                Mnemonic::Or => asm::logic_imm(wide, Logic::Orr, rd, dst, imm_val),
+                _ => asm::logic_imm(wide, Logic::Eor, rd, dst, imm_val),
+            }
+        {
+            self.op(encoded);
+            if matches!(mnemonic, Mnemonic::Or | Mnemonic::Xor) && set_flags {
+                self.op(asm::logic(wide, Logic::Ands, ZR, rd, rd));
             }
         } else {
             let src = self.source(instr, 1)?;
             source = src;
             match mnemonic {
                 Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp => {
-                    self.op(asm::add_sub(wide, sub, true, rd, dst, src, 0));
+                    self.op(asm::add_sub(wide, sub, set_flags, rd, dst, src, 0));
                 }
                 Mnemonic::And | Mnemonic::Test => {
-                    self.op(asm::logic(wide, Logic::Ands, rd, dst, src));
+                    let op = if set_flags { Logic::Ands } else { Logic::And };
+                    self.op(asm::logic(wide, op, rd, dst, src));
                 }
                 _ => {
                     let op = if mnemonic == Mnemonic::Or {
@@ -101,19 +136,19 @@ impl Emitter {
                     };
                     self.op(asm::logic(wide, op, rd, dst, src));
                     // Neither has a flag-setting form: test the result.
-                    if flags_live {
+                    if set_flags {
                         self.op(asm::logic(wide, Logic::Ands, ZR, rd, rd));
                     }
                 }
             }
         }
         // `subs` already leaves !CF. `adds` leaves CF and `ands` leaves C = 0
-        // (x86 CF = 0), so both need the inversion.
-        if flags_live && !matches!(mnemonic, Mnemonic::Sub | Mnemonic::Cmp) {
+        // (x86 CF = 0), so both need the inversion — only when CF is live.
+        if flags_live.cf() && !matches!(mnemonic, Mnemonic::Sub | Mnemonic::Cmp) {
             self.op(asm::CFINV);
         }
         // After the inversion: none of these touch `NZCV`.
-        if flags_live {
+        if shadow_live {
             self.shadow_flags(rd, TAIL, source, arithmetic, 0);
         }
         if let Some((a, size)) = &memory
@@ -134,8 +169,9 @@ impl Emitter {
     pub(in crate::a64) fn imul(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
+        let need_flags = flags_live.cf_or_of();
         if instr.op_count() < 2 || instr.op0_kind() != OpKind::Register {
             return Err(unsupported(instr));
         }
@@ -152,7 +188,7 @@ impl Emitter {
         };
         // The overflow test needs both operands *after* the low half has landed
         // in `rd`, and either of them can be `rd` itself.
-        let (pa, pb) = if flags_live {
+        let (pa, pb) = if need_flags {
             let pa = if a == rd {
                 self.op(asm::mov(wide, TAIL, a));
                 TAIL
@@ -170,7 +206,7 @@ impl Emitter {
             (a, b)
         };
         self.op(asm::mul(wide, rd, pa, pb));
-        if !flags_live {
+        if !need_flags {
             return Ok(());
         }
         if wide {
@@ -195,7 +231,7 @@ impl Emitter {
     pub(in crate::a64) fn imul_wide(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         const RAX: u32 = 0;
         const RDX: u32 = 2;
@@ -232,7 +268,7 @@ impl Emitter {
             self.op(asm::mov(false, RAX, IMM));
             self.op(asm::bitfield(true, Bitfield::Unsigned, RDX, IMM, 32, 63));
         }
-        if !flags_live {
+        if !flags_live.cf_or_of() {
             return Ok(());
         }
         if size == Size::X {
@@ -261,7 +297,7 @@ impl Emitter {
     pub(in crate::a64) fn mul_wide(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         const RAX: u32 = 0;
         const RDX: u32 = 2;
@@ -299,7 +335,7 @@ impl Emitter {
             self.op(asm::mov(false, RAX, AUX));
             self.op(asm::bitfield(true, Bitfield::Unsigned, RDX, AUX, 32, 63));
         }
-        if !flags_live {
+        if !flags_live.cf_or_of() {
             return Ok(());
         }
         // `CF`/`OF` are "the high half is not zero", and `C` is stored inverted.
@@ -410,10 +446,12 @@ impl Emitter {
     pub(in crate::a64) fn add_carry(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         let mnemonic = instr.mnemonic();
         let sub = mnemonic == Mnemonic::Sbb;
+        let set_flags = flags_live.any();
+        let shadow_live = set_flags && self.shadow_live();
         let memory = if instr.op0_kind() == OpKind::Memory {
             let size = access_size(instr)?;
             if !matches!(size, Size::W | Size::X) {
@@ -426,24 +464,24 @@ impl Emitter {
         let mut stored = false;
         let (dst, wide) = match &memory {
             Some((a, size)) => {
-                stored = self.load_for_update(instr, a, *size)?;
+                stored = self.load_for_update(instr, a, *size, !sub || set_flags)?;
                 (VALUE, *size == Size::X)
             }
             None => gpr(instr, instr.op0_register())?,
         };
         let src = self.source(instr, 1)?;
-        if flags_live {
+        if shadow_live {
             self.op(asm::mov(wide, TAIL, dst));
         }
         if !sub {
             // `adcs` wants `CF` in C, not `!CF`.
             self.op(asm::CFINV);
         }
-        self.op(asm::adc(wide, sub, true, dst, dst, src));
-        if !sub && flags_live {
+        self.op(asm::adc(wide, sub, set_flags, dst, dst, src));
+        if !sub && flags_live.cf() {
             self.op(asm::CFINV);
         }
-        if flags_live {
+        if shadow_live {
             self.shadow_flags(dst, TAIL, src, true, 0);
         }
         if let Some((a, size)) = &memory
@@ -460,7 +498,7 @@ impl Emitter {
     pub(in crate::a64) fn unary(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         let mnemonic = instr.mnemonic();
         let narrow = match instr.op0_kind() {
@@ -471,6 +509,8 @@ impl Emitter {
         if narrow {
             return self.narrow_unary(instr, flags_live);
         }
+        let set_flags = flags_live.any() && mnemonic != Mnemonic::Not;
+        let shadow = set_flags && self.shadow_live();
         let memory = if instr.op0_kind() == OpKind::Memory {
             let size = access_size(instr)?;
             if !matches!(size, Size::W | Size::X) {
@@ -483,12 +523,11 @@ impl Emitter {
         let mut stored = false;
         let (dst, wide) = match &memory {
             Some((a, size)) => {
-                stored = self.load_for_update(instr, a, *size)?;
+                stored = self.load_for_update(instr, a, *size, set_flags)?;
                 (VALUE, *size == Size::X)
             }
             None => gpr(instr, instr.op0_register())?,
         };
-        let shadow = flags_live && mnemonic != Mnemonic::Not;
         if shadow {
             self.op(asm::mov(wide, TAIL, dst));
         }
@@ -498,15 +537,15 @@ impl Emitter {
                 // x86 CF after `neg` is `src != 0`. `subs` from zero leaves
                 // C = (src == 0), and C is stored inverted, so that is already
                 // `!CF` — no `cfinv`, unlike `sub`.
-                self.op(asm::add_sub(wide, true, true, dst, ZR, dst, 0));
+                self.op(asm::add_sub(wide, true, set_flags, dst, ZR, dst, 0));
             }
             _ => {
                 let decrement = mnemonic == Mnemonic::Dec;
-                if flags_live {
+                if flags_live.cf() {
                     self.op(asm::mrs_nzcv(IMM));
                 }
-                self.op(asm::add_sub_imm(wide, decrement, true, dst, dst, 1));
-                if flags_live {
+                self.op(asm::add_sub_imm(wide, decrement, set_flags, dst, dst, 1));
+                if flags_live.cf() {
                     // C is the one flag x86 keeps, and it is the inverted one.
                     // `rmif` rotates right by 28 so saved bit 29 lands on the
                     // mask's C bit; N, Z and V stay as the sum left them.
@@ -542,9 +581,11 @@ impl Emitter {
     fn narrow_unary(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         let mnemonic = instr.mnemonic();
+        let set_flags = flags_live.any() && mnemonic != Mnemonic::Not;
+        let shadow_live = set_flags && self.shadow_live();
         let size = match instr.op0_kind() {
             OpKind::Memory => access_size(instr)?,
             OpKind::Register if instr.op0_register().size() == 1 => Size::B,
@@ -557,7 +598,7 @@ impl Emitter {
         let mut stored = false;
         let target = match &address {
             Some(a) => {
-                stored = self.load_for_update(instr, a, size)?;
+                stored = self.load_for_update(instr, a, size, set_flags)?;
                 VALUE
             }
             None => {
@@ -587,7 +628,7 @@ impl Emitter {
             }
             return Ok(());
         }
-        if flags_live {
+        if shadow_live {
             // `PF` and `AF` are read from the operand and the result, so the
             // operand is kept before the operation overwrites its copy.
             self.op(asm::bitfield(
@@ -598,37 +639,37 @@ impl Emitter {
                 0,
                 top,
             ));
-            // `inc`/`dec` keep `CF`; `neg` writes it, so its own subtraction has
-            // to be the one saved.
-            if mnemonic != Mnemonic::Neg {
-                self.op(asm::mrs_nzcv(IMM));
-            }
+        }
+        // `inc`/`dec` keep `CF`; `neg` writes it, so its own subtraction has
+        // to be the one saved.
+        if flags_live.cf() && mnemonic != Mnemonic::Neg {
+            self.op(asm::mrs_nzcv(IMM));
         }
         match mnemonic {
-            Mnemonic::Neg => self.op(asm::add_sub(false, true, flags_live, AUX, ZR, VALUE, 0)),
+            Mnemonic::Neg => self.op(asm::add_sub(false, true, set_flags, AUX, ZR, VALUE, 0)),
             _ => {
                 let decrement = mnemonic == Mnemonic::Dec;
-                self.op(asm::add_sub_imm(
-                    false, decrement, flags_live, AUX, VALUE, 1,
-                ));
+                self.op(asm::add_sub_imm(false, decrement, set_flags, AUX, VALUE, 1));
             }
         }
         self.op(asm::bitfield(false, Bitfield::Unsigned, AUX, AUX, 0, top));
-        if flags_live {
-            if mnemonic == Mnemonic::Neg {
+        if set_flags {
+            if flags_live.cf() && mnemonic == Mnemonic::Neg {
                 self.op(asm::mrs_nzcv(IMM));
             }
-            // `OF`: the result is the narrow minimum (`neg`, `inc`) or the
-            // narrow maximum (`dec`). `cset` turns the comparison into the bit
-            // `rmif` copies into `V`.
-            let trigger = if mnemonic == Mnemonic::Dec {
-                (1_u64 << top) - 1
-            } else {
-                1_u64 << top
-            };
-            asm::mov_imm(&mut self.code, VALUE, trigger);
-            self.op(asm::add_sub(false, true, true, ZR, AUX, VALUE, 0));
-            self.op(asm::cset(ADDR, Cond::Eq));
+            if flags_live.of() {
+                // `OF`: the result is the narrow minimum (`neg`, `inc`) or the
+                // narrow maximum (`dec`). `cset` turns the comparison into the bit
+                // `rmif` copies into `V`.
+                let trigger = if mnemonic == Mnemonic::Dec {
+                    (1_u64 << top) - 1
+                } else {
+                    1_u64 << top
+                };
+                asm::mov_imm(&mut self.code, VALUE, trigger);
+                self.op(asm::add_sub(false, true, true, ZR, AUX, VALUE, 0));
+                self.op(asm::cset(ADDR, Cond::Eq));
+            }
             // `N` and `Z` from the narrow result: shift its top bit to bit 31
             // and let `ands` set them.
             self.op(asm::bitfield(
@@ -640,15 +681,21 @@ impl Emitter {
                 top,
             ));
             self.op(asm::logic(false, Logic::Ands, ZR, VALUE, VALUE));
-            self.op(asm::rmif(IMM, 28, 0b0010));
-            self.op(asm::rmif(ADDR, 0, 0b0001));
-            let src = if mnemonic == Mnemonic::Neg {
-                ZR
-            } else {
-                asm::mov_imm(&mut self.code, IMM, 1);
-                IMM
-            };
-            self.shadow_flags(AUX, TAIL, src, true, 0);
+            if flags_live.cf() {
+                self.op(asm::rmif(IMM, 28, 0b0010));
+            }
+            if flags_live.of() {
+                self.op(asm::rmif(ADDR, 0, 0b0001));
+            }
+            if shadow_live {
+                let src = if mnemonic == Mnemonic::Neg {
+                    ZR
+                } else {
+                    asm::mov_imm(&mut self.code, IMM, 1);
+                    IMM
+                };
+                self.shadow_flags(AUX, TAIL, src, true, 0);
+            }
         }
         match address {
             Some(_) if stored => {}
@@ -666,8 +713,14 @@ impl Emitter {
     /// stays right because the shifted-out bits are zero. The result is shifted
     /// back down and only the low `width` bits of the destination are written —
     /// the same shape as [`Self::narrow_compare`], which has no result to keep.
-    fn narrow_alu(&mut self, instr: &Instruction, flags_live: bool) -> Result<(), TranslateError> {
+    fn narrow_alu(
+        &mut self,
+        instr: &Instruction,
+        flags_live: LiveFlags,
+    ) -> Result<(), TranslateError> {
         let mnemonic = instr.mnemonic();
+        let set_flags = flags_live.any();
+        let shadow_live = set_flags && self.shadow_live();
         let size = match instr.op0_kind() {
             OpKind::Memory => access_size(instr)?,
             OpKind::Register if instr.op0_register().size() == 1 => Size::B,
@@ -680,7 +733,7 @@ impl Emitter {
         let mut stored = false;
         let target = match &at {
             Some(a) => {
-                stored = self.load_for_update(instr, a, size)?;
+                stored = self.load_for_update(instr, a, size, set_flags)?;
                 VALUE
             }
             None => {
@@ -728,17 +781,19 @@ impl Emitter {
                 IMM
             }
         };
-        if flags_live {
-            // `AF` comes from the destination and the source before the
-            // operation, so the destination is kept.
-            self.op(asm::bitfield(
-                false,
-                Bitfield::Unsigned,
-                TAIL,
-                VALUE,
-                0,
-                width - 1,
-            ));
+        if set_flags {
+            if shadow_live {
+                // `AF` comes from the destination and the source before the
+                // operation, so the destination is kept.
+                self.op(asm::bitfield(
+                    false,
+                    Bitfield::Unsigned,
+                    TAIL,
+                    VALUE,
+                    0,
+                    width - 1,
+                ));
+            }
             self.op(asm::bitfield(
                 false,
                 Bitfield::Unsigned,
@@ -757,15 +812,11 @@ impl Emitter {
             ));
         }
         let subtract = mnemonic == Mnemonic::Sub;
-        self.op(asm::add_sub(
-            false, subtract, flags_live, AUX, VALUE, IMM, 0,
-        ));
-        if flags_live {
+        self.op(asm::add_sub(false, subtract, set_flags, AUX, VALUE, IMM, 0));
+        if flags_live.cf() && !subtract {
             // `subs` leaves `!CF` already; `adds` leaves `CF` and needs the
             // inversion every other carry in this emitter is stored with.
-            if !subtract {
-                self.op(asm::CFINV);
-            }
+            self.op(asm::CFINV);
         }
         // Down again, but only when the operands went up: with live flags both
         // sit at the top, so a zero-filling shift back gives the narrow result
@@ -773,15 +824,17 @@ impl Emitter {
         // zero-extended operands and the result is already in place — shifting
         // it down here would leave the low byte zero, which is what `add
         // %cl,%cl` with dead flags did to `rcx` in 7za.
-        if flags_live {
+        if set_flags {
             self.op(asm::bitfield(false, Bitfield::Unsigned, AUX, AUX, up, 31));
-            // The source went up with the destination so `adds`/`subs` would
-            // report the narrow flags; `AF` is `bit4(dst ^ src ^ result)`, so it
-            // has to come back down first or its bit 4 contributes nothing —
-            // `sub %cl,%al` with `al=1, cl=0xff` then reported no borrow out of
-            // the low nibble.
-            self.op(asm::bitfield(false, Bitfield::Unsigned, IMM, IMM, up, 31));
-            self.shadow_flags(AUX, TAIL, src, true, 0);
+            if shadow_live {
+                // The source went up with the destination so `adds`/`subs` would
+                // report the narrow flags; `AF` is `bit4(dst ^ src ^ result)`, so it
+                // has to come back down first or its bit 4 contributes nothing —
+                // `sub %cl,%al` with `al=1, cl=0xff` then reported no borrow out of
+                // the low nibble.
+                self.op(asm::bitfield(false, Bitfield::Unsigned, IMM, IMM, up, 31));
+                self.shadow_flags(AUX, TAIL, src, true, 0);
+            }
         }
         match at {
             Some(_) if stored => {}

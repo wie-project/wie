@@ -16,6 +16,7 @@
 use iced_x86::{Instruction, Mnemonic, OpKind};
 
 use super::asm::{self, Atomic, Cond, Size, ZR};
+use super::flags::LiveFlags;
 use super::int::{Address, address, gpr, is_high_byte};
 use super::invalid_access;
 use super::translate::{ADDR, AUX, Emitter, SEG, TAIL, TranslateError, VALUE, unsupported};
@@ -24,16 +25,21 @@ impl Emitter {
     /// Bring the memory destination of a read-modify-write into [`VALUE`].
     ///
     /// `true` when the new value is already in memory (the locked forms), so
-    /// the caller computes the flags and stores nothing.
+    /// the caller computes the flags and stores nothing. When `touch_flags` is
+    /// false for a non-locked op, no flags change before the real store, so the
+    /// pre-store fault probe is skipped.
     pub(super) fn load_for_update(
         &mut self,
         instr: &Instruction,
         a: &Address,
         size: Size,
+        touch_flags: bool,
     ) -> Result<bool, TranslateError> {
         if !instr.has_lock_prefix() {
             self.access(a, size, true, VALUE);
-            self.access(a, size, false, VALUE);
+            if touch_flags {
+                self.access(a, size, false, VALUE);
+            }
             return Ok(false);
         }
         let mnemonic = instr.mnemonic();
@@ -133,7 +139,7 @@ impl Emitter {
     pub(super) fn exchange_add(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         let (rs, wide) = gpr(instr, instr.op1_register())?;
         let memory = match instr.op0_kind() {
@@ -149,7 +155,9 @@ impl Emitter {
                     self.op(asm::atomic(Atomic::Add, *size, rs, VALUE, ADDR));
                 } else {
                     self.access(a, *size, true, VALUE);
-                    self.access(a, *size, false, VALUE);
+                    if flags_live.any() {
+                        self.access(a, *size, false, VALUE);
+                    }
                 }
                 None
             }
@@ -159,9 +167,19 @@ impl Emitter {
                 Some(rd)
             }
         };
-        self.op(asm::add_sub(wide, false, true, AUX, VALUE, rs, 0));
-        if flags_live {
+        self.op(asm::add_sub(
+            wide,
+            false,
+            flags_live.any(),
+            AUX,
+            VALUE,
+            rs,
+            0,
+        ));
+        if flags_live.cf() {
             self.op(asm::CFINV);
+        }
+        if flags_live.any() && self.shadow_live() {
             self.op(asm::mov(wide, TAIL, VALUE));
             self.shadow_flags(AUX, TAIL, rs, true, 0);
         }

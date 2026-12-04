@@ -3,6 +3,7 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use super::super::asm::{self, Bitfield, Cond, Size, ZR};
+use super::super::flags::LiveFlags;
 use super::super::translate::{
     ADDR, AUX, Emitter, FLAGS, TAIL, TranslateError, VALUE, unsupported,
 };
@@ -43,6 +44,129 @@ impl Emitter {
             Mnemonic::Stosq => (Size::X, true),
             _ => return Err(unsupported(instr)),
         };
+        let repeats = instr.has_rep_prefix();
+        if repeats && !crate::a64::translate::guard_enabled() {
+            // Fast 16-byte NEON path for `DF == 0` (the common forward case).
+            // Never touches `NZCV` and leaves `v0..v15` untouched (`v16` is scratch).
+            let elem_shift = size as u32;
+            let chunk_shift = 4 - elem_shift; // log2(elements per 16 bytes)
+            let df_set = self.code.len();
+            self.op(asm::tbnz(FLAGS, 2));
+            let mut overlap_skip = None;
+            if !store_only {
+                // If `0 <= RDI - RSI < 16` (unsigned), forward 16-byte chunks
+                // would overwrite unread source bytes; fall back to scalar.
+                self.op(asm::add_sub(true, true, false, AUX, RDI, RSI, 0));
+                self.op(asm::bitfield(true, Bitfield::Unsigned, TAIL, AUX, 4, 63));
+                overlap_skip = Some(self.code.len());
+                self.op(asm::cbz(TAIL));
+            }
+            // `AUX = RCX >> chunk_shift` (number of 16-byte chunks).
+            self.op(asm::bitfield(
+                true,
+                Bitfield::Unsigned,
+                AUX,
+                RCX,
+                chunk_shift,
+                63,
+            ));
+            let no_chunks = self.code.len();
+            self.op(asm::cbz(AUX));
+            if store_only {
+                self.op(asm::dup_general(16, RAX, elem_shift));
+            }
+            let vec_loop = self.code.len();
+            if store_only {
+                self.op(asm::vector_mem_post(false, 16, RDI, 16));
+            } else {
+                // Do not advance `RSI` before the store commits: if the store
+                // faults, `RSI`, `RDI` and `RCX` must still hold their pre-step
+                // values.
+                self.op(asm::vector_mem(true, true, 16, RSI, 0));
+                self.op(asm::vector_mem_post(false, 16, RDI, 16));
+                self.op(asm::add_sub_imm(true, false, false, RSI, RSI, 16));
+            }
+            self.op(asm::add_sub_imm(
+                true,
+                true,
+                false,
+                RCX,
+                RCX,
+                1 << chunk_shift,
+            ));
+            self.op(asm::add_sub_imm(true, true, false, AUX, AUX, 1));
+            let vec_back = self.code.len();
+            self.op(asm::cbnz(AUX));
+            self.code[vec_back] =
+                asm::patch(self.code[vec_back], vec_loop as i64 - vec_back as i64)
+                    .ok_or_else(|| unsupported(instr))?;
+            // Scalar tail with `DF == 0` using post-index addressing.
+            let tail_entry = self.code.len();
+            self.code[no_chunks] =
+                asm::patch(self.code[no_chunks], tail_entry as i64 - no_chunks as i64)
+                    .ok_or_else(|| unsupported(instr))?;
+            let tail_done = self.code.len();
+            self.op(asm::cbz(RCX));
+            let step = 1_i32 << elem_shift;
+            let tail_body = self.code.len();
+            if store_only {
+                self.op(asm::mem_post(size, false, RAX, RDI, step));
+            } else {
+                self.op(asm::mem_unscaled(size, true, VALUE, RSI, 0));
+                self.op(asm::mem_post(size, false, VALUE, RDI, step));
+                self.op(asm::add_sub_imm(true, false, false, RSI, RSI, step as u32));
+            }
+            self.op(asm::add_sub_imm(true, true, false, RCX, RCX, 1));
+            let tail_back = self.code.len();
+            self.op(asm::cbnz(RCX));
+            self.code[tail_back] =
+                asm::patch(self.code[tail_back], tail_body as i64 - tail_back as i64)
+                    .ok_or_else(|| unsupported(instr))?;
+            let fast_done = self.code.len();
+            self.op(asm::B);
+
+            // Slow scalar path (`DF == 1` or overlapping forward `rep movs`).
+            let slow = self.code.len();
+            self.code[df_set] = asm::patch(self.code[df_set], slow as i64 - df_set as i64)
+                .ok_or_else(|| unsupported(instr))?;
+            if let Some(ov) = overlap_skip {
+                self.code[ov] = asm::patch(self.code[ov], slow as i64 - ov as i64)
+                    .ok_or_else(|| unsupported(instr))?;
+            }
+            // `TAIL` = +size, or -size when `DF` is set: 1 - 2*DF, times the width.
+            self.op(asm::bitfield(true, Bitfield::Unsigned, AUX, FLAGS, 2, 2));
+            self.op(asm::add_sub(true, false, false, AUX, AUX, AUX, 0));
+            self.op(asm::add_sub(true, true, false, AUX, ZR, AUX, 0));
+            self.op(asm::add_sub_imm(true, false, false, AUX, AUX, 1));
+            asm::mov_imm(&mut self.code, TAIL, 1 << elem_shift);
+            self.op(asm::mul(true, TAIL, TAIL, AUX));
+            let slow_entry = self.code.len();
+            self.op(asm::cbz(RCX));
+            let slow_body = self.code.len();
+            if store_only {
+                self.op(asm::mem_unscaled(size, false, RAX, RDI, 0));
+            } else {
+                self.op(asm::mem_unscaled(size, true, VALUE, RSI, 0));
+                self.op(asm::mem_unscaled(size, false, VALUE, RDI, 0));
+                self.op(asm::add_sub(true, false, false, RSI, RSI, TAIL, 0));
+            }
+            self.op(asm::add_sub(true, false, false, RDI, RDI, TAIL, 0));
+            self.op(asm::add_sub_imm(true, true, false, RCX, RCX, 1));
+            let slow_back = self.code.len();
+            self.op(asm::cbnz(RCX));
+            let end = self.code.len();
+            for (site, target) in [
+                (tail_done, end),
+                (fast_done, end),
+                (slow_entry, end),
+                (slow_back, slow_body),
+            ] {
+                self.code[site] = asm::patch(self.code[site], target as i64 - site as i64)
+                    .ok_or_else(|| unsupported(instr))?;
+            }
+            return Ok(());
+        }
+
         // `TAIL` = +size, or -size when `DF` is set: 1 - 2*DF, times the width.
         self.op(asm::bitfield(true, Bitfield::Unsigned, AUX, FLAGS, 2, 2));
         self.op(asm::add_sub(true, false, false, AUX, AUX, AUX, 0));
@@ -53,7 +177,6 @@ impl Emitter {
 
         // `rep` with a zero count does nothing at all.
         let entry = self.code.len();
-        let repeats = instr.has_rep_prefix();
         if repeats {
             // `rep` with a zero count does nothing at all.
             self.op(asm::cbz(RCX));
@@ -101,7 +224,7 @@ impl Emitter {
     pub(in crate::a64) fn cmpxchg(
         &mut self,
         instr: &Instruction,
-        flags_live: bool,
+        flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         const RAX: u32 = 0;
         let memory = if instr.op0_kind() == OpKind::Memory {
@@ -133,7 +256,8 @@ impl Emitter {
             None => gpr(instr, instr.op0_register())?,
         };
         let src = self.source(instr, 1)?;
-        if flags_live {
+        let shadow_live = flags_live.any() && self.shadow_live();
+        if shadow_live {
             self.op(asm::mov(wide, TAIL, dst));
         }
         // Flags come from `rax - dst`, at the operand width: a 32-bit
@@ -141,8 +265,9 @@ impl Emitter {
         // the difference lands in `AUX` because `PF`/`AF` are functions of it —
         // discarding it into `ZR` and passing `rax` to `shadow_flags` gave the
         // minuend's parity and a nibble carry that belonged to `dst` alone.
-        self.op(asm::add_sub(wide, true, true, AUX, RAX, dst, 0));
-        if flags_live {
+        let diff_rd = if shadow_live { AUX } else { ZR };
+        self.op(asm::add_sub(wide, true, true, diff_rd, RAX, dst, 0));
+        if shadow_live {
             // `AF` is `bit4(acc ^ dst ^ difference)`: `TAIL` holds the
             // destination (it is `shadow_flags`' scratch), and the accumulator
             // is the one operand that is neither.
