@@ -1216,7 +1216,7 @@ impl super::RuntimeSession {
 
         // Set the import resolver for dynamic DLL loading.
         {
-            let mut soft = soft_apis.clone();
+            let mut soft = soft_apis.clone(); // a handle to the same table
             winapi_state.install_import_resolver(wie_winapi::port::ImportResolver::new(Box::new(
                 move |lib, name, slot| {
                     let (va, _entry) =
