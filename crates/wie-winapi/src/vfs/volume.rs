@@ -357,31 +357,54 @@ pub fn drive_d_from_env() -> Option<PathBuf> {
     Some(PathBuf::from(val))
 }
 
-/// Seed the default Windows folder skeleton under a bottle's `drive_c`.
+/// Seed the default Windows folder skeleton and the guest DLLs under a bottle.
 ///
 /// Runs when a bottle's drive is first materialized (the session start seeds
-/// the effective root). Idempotent: `create_dir_all` makes re-runs — a
-/// re-seeded session, or a bottle that file ops already created — no-ops.
-/// Creates only directories; the skeleton carries no PE/DLL payloads.
-/// Built-in clean-room x86-64 pure user-mode CRT PE64 (`ucrtbase.dll`), seeded
-/// into `C:\Windows\System32` when absent so hot CRT calls execute natively
-/// inside the VM rather than crossing into host stubs.
-const BUILTIN_UCRTBASE_DLL: &[u8] = include_bytes!("../../../../guest-dlls/out/ucrtbase.dll");
-
+/// the effective root). Idempotent, so a re-seeded session, or a bottle that
+/// file ops already created, is a no-op.
 pub fn seed_default_skeleton(bottle_root: &Path) -> std::io::Result<()> {
     let drive_c = bottle_root.join("drive_c");
     for rel in BOTTLE_SKELETON_DIRS {
         let path = drive_c.join(rel);
         std::fs::create_dir_all(&path)?;
     }
-    let ucrt_path = drive_c.join("Windows/System32/ucrtbase.dll");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&ucrt_path)
-    {
-        use std::io::Write;
-        drop(file.write_all(BUILTIN_UCRTBASE_DLL));
+    seed_guest_dlls(&guest_dll_dir(), &drive_c.join("Windows/System32"))
+}
+
+/// Directory holding the Wine PE DLLs: `WIE_GUEST_DLLS`, else the checkout's
+/// `guest-dlls/wine`. They are loaded at run time and never linked into `wie`.
+fn guest_dll_dir() -> PathBuf {
+    std::env::var_os("WIE_GUEST_DLLS").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest-dlls/wine"),
+        PathBuf::from,
+    )
+}
+
+/// Copy every DLL of `source` into `system32`, replacing a copy of another
+/// size so a bottle follows a re-fetch. A missing `source` seeds nothing.
+fn seed_guest_dlls(source: &Path, system32: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(source) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                dir = %source.display(),
+                "no guest DLLs; run ./scripts/fetch.sh wine"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let target = system32.join(entry.file_name());
+        let size = entry.metadata()?.len();
+        if std::fs::metadata(&target).is_ok_and(|existing| existing.len() == size) {
+            continue;
+        }
+        // Rename into place: another session may be mapping the old file.
+        let staged = target.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::copy(entry.path(), &staged)?;
+        std::fs::rename(&staged, &target)?;
     }
     Ok(())
 }
