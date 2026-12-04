@@ -1,5 +1,5 @@
-//! `fxam`, `fscale`, `fprem1` and `fcmov*`: x87 operations the math code in
-//! DOOM Retro's libraries uses. The stack layout is [`super::state`]'s.
+//! `fxam`, `fscale`, `fprem1`, `fcmov*` and the transcendentals: x87 operations
+//! the math code in DOOM Retro's libraries uses. The stack layout is [`super::state`]'s.
 //!
 //! x86 leaves `EFLAGS` alone in all of these, so every branch here is a
 //! `cbz`/`cbnz` and nothing sets `NZCV`.
@@ -9,6 +9,7 @@ use iced_x86::{Instruction, Mnemonic};
 use super::asm::{self, Bitfield, Logic};
 use super::state::{ST, WORDS};
 use super::translate::{Emitter, TranslateError, unsupported};
+use crate::x87_math;
 
 /// Scratch vector registers.
 const V: u32 = 16;
@@ -32,6 +33,7 @@ const FRINTZ_D: u32 = 0x1E65_C000;
 const FCVTZS_XD: u32 = 0x9E78_0000;
 const FCSEL_D: u32 = 0x1E60_0C00;
 
+const C2: u64 = 0x0400;
 /// `C0`..`C3` of the status word.
 const CONDITION_BITS: u64 = 0x4700;
 /// The exponent step `fscale` takes at once: musl's `scalbn` bound, which
@@ -57,6 +59,20 @@ impl Emitter {
                 self.fprem1();
                 Ok(())
             }
+            M::Fsin => self.circular(instr, &x87_math::SINE),
+            M::Fcos => self.circular(instr, &x87_math::COSINE),
+            M::F2xm1 => self.x87_program(instr, &x87_math::F2XM1, &[ST]),
+            M::Fyl2x | M::Fyl2xp1 => {
+                let program = if instr.mnemonic() == M::Fyl2x {
+                    &x87_math::FYL2X
+                } else {
+                    &x87_math::FYL2XP1
+                };
+                // Into `st(1)`, which the pop makes `st(0)`.
+                self.x87_program(instr, program, &[ST + 1])?;
+                self.pop_st();
+                Ok(())
+            }
             mnemonic => {
                 // The AArch64 condition that holds when the x86 one does, with
                 // carry stored inverted.
@@ -74,6 +90,22 @@ impl Emitter {
                 Ok(())
             }
         }
+    }
+
+    /// `fsin`/`fcos`: the program's second output is the new `C2`.
+    fn circular(
+        &mut self,
+        instr: &Instruction,
+        program: &x87_math::Program,
+    ) -> Result<(), TranslateError> {
+        self.x87_program(instr, program, &[ST, V])?;
+        self.op(two(FMOV_XD, B, V));
+        self.load_word(WORDS, 0, A, 0);
+        self.imm(PTR, C2);
+        self.op(asm::bic(true, A, A, PTR));
+        self.op(asm::logic(true, Logic::Orr, A, A, B));
+        self.store_word(WORDS, 0, A, 0);
+        Ok(())
     }
 
     fn double(&mut self, rd: u32, value: f64) {

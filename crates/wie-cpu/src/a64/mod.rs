@@ -59,6 +59,7 @@ mod crypto;
 mod flags;
 mod general;
 mod int;
+mod mmx;
 mod neon;
 mod pcmp;
 mod rmw;
@@ -68,6 +69,7 @@ mod state;
 mod translate;
 mod vector;
 mod vex;
+mod x87_math;
 mod x87_ops;
 
 pub use translate::{Fetch, PRES, PTMP, TranslateError, Unit, translate, translate_from};
