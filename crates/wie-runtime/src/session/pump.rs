@@ -763,6 +763,11 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             }
         }
 
+        if resolved.traits.exit_process()
+            && wie_winapi::dll_lifecycle::process_exiting(core.engine(), &mut guard)?
+        {
+            return Ok(Step::Next);
+        }
         if resolved.traits.exit_process() {
             let handler_t0 = self.profile_enabled.then(Instant::now);
             let exit_code_raw = core

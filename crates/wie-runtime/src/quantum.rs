@@ -220,6 +220,9 @@ pub(crate) fn dispatch_worker_policy(
         return Ok(Step::ExitThread(1));
     }
     if resolved.traits.exit_process() {
+        if wie_winapi::dll_lifecycle::process_exiting(core.engine(), st)? {
+            return Ok(Step::Next);
+        }
         st.scheduler().mark_process_dying();
         // Flush buffered CRT console output (printf/puts buffer in the
         // guest stream; fwrite bypasses it). Windows flushes stdout at

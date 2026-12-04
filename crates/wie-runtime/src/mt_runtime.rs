@@ -1034,6 +1034,26 @@ impl QuantumHooks for WorkerHooks {
         // the `void *` result. Mark the pthread finished, wake joiners, exit.
         // Checked BEFORE the generic invalid-memory handler so the trampoline
         // fault is recognised as a normal thread completion.
+        // A start routine that returned may owe DLL thread detaches first.
+        let returned_to = if run.invalid_memory.hit {
+            Some(run.invalid_memory.address)
+        } else {
+            (core.engine().read_rip().unwrap_or(1) == 0).then_some(0)
+        };
+        if let Some(sentinel) = returned_to
+            && (sentinel == 0 || sentinel == wie_winapi::port::pthread_return_trampoline_va())
+        {
+            let tid = self.tid;
+            let detaching = core.with_locked(|engine, st| {
+                st.activate_thread(tid);
+                wie_winapi::dll_lifecycle::thread_returned(engine, st, tid, sentinel)
+            });
+            match detaching {
+                Ok(true) => return Ok(Some(Step::Next)),
+                Ok(false) => {}
+                Err(error) => tracing::error!(tid, %error, "failed to send DLL thread detach"),
+            }
+        }
         if run.invalid_memory.hit
             && run.invalid_memory.address == wie_winapi::port::pthread_return_trampoline_va()
         {
@@ -1279,6 +1299,15 @@ fn run_worker(
     // base (the primary's GS_BASE) and would otherwise clobber the
     // per-thread binding.
     engine.set_gs_base(teb.va());
+
+    // DLLs hear of the thread before its start routine runs, on its own TEB.
+    {
+        let mut st = lock_wait(&shared_winapi, &lock_wait_stats);
+        st.activate_thread(tid);
+        if let Err(error) = wie_winapi::dll_lifecycle::thread_started(&mut *engine, &mut st, tid) {
+            tracing::error!(tid, %error, "failed to send DLL thread attach");
+        }
+    }
 
     let mut core = match QuantumCore::new(
         &mut *engine,
