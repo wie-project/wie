@@ -3090,6 +3090,7 @@ dependencies = [
  "iced-x86",
  "libc",
  "papaya",
+ "smallvec",
  "target-lexicon",
  "thiserror 2.0.18",
  "tracing",
