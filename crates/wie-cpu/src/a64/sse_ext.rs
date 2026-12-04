@@ -108,7 +108,7 @@ fn umov(size: u32, rd: u32, rn: u32, index: u32) -> u32 {
 fn xmm_reg(instr: &Instruction, operand: u32) -> Result<u32, TranslateError> {
     let reg = instr.op_register(operand);
     match reg.number() {
-        n @ 0..16 if reg.is_xmm() => Ok(n as u32),
+        n @ 0..16 if reg.is_xmm() => Ok(super::translate::alias_xmm(n as u32)),
         _ => Err(unsupported(instr)),
     }
 }
@@ -319,7 +319,11 @@ impl Emitter {
             M::Pmovsxbw | M::Pmovzxbw => {
                 let rd = xmm_reg(instr, 0)?;
                 let src = self.ext_vec_op(instr, 1, 8)?;
-                self.op(two(if m == M::Pmovsxbw { SXTL_8H } else { UXTL_8H }, rd, src));
+                self.op(two(
+                    if m == M::Pmovsxbw { SXTL_8H } else { UXTL_8H },
+                    rd,
+                    src,
+                ));
             }
             M::Pmovsxbd | M::Pmovzxbd => {
                 let rd = xmm_reg(instr, 0)?;
@@ -354,7 +358,11 @@ impl Emitter {
             M::Pmovsxwd | M::Pmovzxwd => {
                 let rd = xmm_reg(instr, 0)?;
                 let src = self.ext_vec_op(instr, 1, 8)?;
-                self.op(two(if m == M::Pmovsxwd { SXTL_4S } else { UXTL_4S }, rd, src));
+                self.op(two(
+                    if m == M::Pmovsxwd { SXTL_4S } else { UXTL_4S },
+                    rd,
+                    src,
+                ));
             }
             M::Pmovsxwq | M::Pmovzxwq => {
                 let rd = xmm_reg(instr, 0)?;
@@ -380,6 +388,7 @@ impl Emitter {
                     src,
                 ));
             }
+            M::Pcmpistri => self.pcmpistri(instr, flags_live)?,
             M::Ptest => {
                 let rd = xmm_reg(instr, 0)?;
                 let src = self.ext_vec_op(instr, 1, 16)?;
@@ -431,9 +440,17 @@ impl Emitter {
                     }
                     M::Blendps => {
                         let lo = if imm & 1 != 0 { 0xffff_ffff } else { 0 }
-                            | if imm & 2 != 0 { 0xffff_ffff_0000_0000 } else { 0 };
+                            | if imm & 2 != 0 {
+                                0xffff_ffff_0000_0000
+                            } else {
+                                0
+                            };
                         let hi = if imm & 4 != 0 { 0xffff_ffff } else { 0 }
-                            | if imm & 8 != 0 { 0xffff_ffff_0000_0000 } else { 0 };
+                            | if imm & 8 != 0 {
+                                0xffff_ffff_0000_0000
+                            } else {
+                                0
+                            };
                         (lo, hi)
                     }
                     _ => (

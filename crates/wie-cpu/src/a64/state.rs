@@ -15,9 +15,9 @@ use super::int::Address;
 use super::translate::{Emitter, TranslateError, unsupported};
 
 /// `st(0)`; `st(i)` is `ST + i`.
-const ST: u32 = 24;
+pub(super) const ST: u32 = 24;
 /// Lane 0 the status word, lane 1 the control word (XOR its reset value).
-const WORDS: u32 = 20;
+pub(super) const WORDS: u32 = 20;
 /// Lane 0 `MXCSR` (XOR its reset value).
 const MXCSR: u32 = 21;
 const CONTROL_RESET: u64 = 0x037F;
@@ -254,13 +254,13 @@ impl Emitter {
             | M::Fucom
             | M::Fucomp
             | M::Fucompp => self.x87_compare(instr)?,
-            _ => return Err(unsupported(instr)),
+            _ => return self.x87_extra(instr),
         }
         Ok(())
     }
 
     /// `register` = lane `lane` of `vector`, XOR `reset`.
-    fn load_word(&mut self, vector: u32, lane: u32, register: u32, reset: u64) {
+    pub(super) fn load_word(&mut self, vector: u32, lane: u32, register: u32, reset: u64) {
         self.op(asm::ins_element(2, W, 0, vector, lane));
         self.op(two(FMOV_WS, register, W));
         if reset != 0 {
@@ -269,7 +269,7 @@ impl Emitter {
         }
     }
 
-    fn store_word(&mut self, vector: u32, lane: u32, register: u32, reset: u64) {
+    pub(super) fn store_word(&mut self, vector: u32, lane: u32, register: u32, reset: u64) {
         asm::mov_imm(&mut self.code, T, reset);
         self.op(asm::logic(true, Logic::Eor, T, register, T));
         self.op(asm::ins_from_gpr(2, vector, lane, T));
@@ -294,7 +294,7 @@ impl Emitter {
 
     /// The `st(i)` a register form names besides `st(0)`: the greater of its
     /// stack operands, and 1 when it names none.
-    fn stack_index(instr: &Instruction) -> u32 {
+    pub(super) fn stack_index(instr: &Instruction) -> u32 {
         [instr.op0_register(), instr.op1_register()]
             .into_iter()
             .filter_map(st_of)
