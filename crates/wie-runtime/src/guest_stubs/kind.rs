@@ -57,18 +57,12 @@ pub(crate) enum GuestStubKind {
     /// `TlsGetValue`: TEB slot of the running thread; indices past the TEB
     /// slots jump to the host handler at `fallback_va`.
     TlsGetValue { fallback_va: u64 },
-    /// `__acrt_iob_func(ix)` → FILE* cookie (stdin/stdout/stderr).
-    AcrtIobFunc,
     /// `GetSystemMetrics` / `GetSysColor`: load `u32` from table\[rcx\] if rcx < max.
     LoadU32FromTable { table_va: u64, max_index: u32 },
     /// `GetSysColorBrush`: return `base + color_index` (Microsoft: HBRUSH handle).
     SysColorBrush { base: u64 },
     /// `GetCurrentDirectoryW` — Microsoft Learn buffer / return-value rules.
     GetCurrentDirectoryW { cwd_blob_va: u64 },
-    /// `_initterm(first, last)` — call each non-null `void (*)()` in `[first, last)`.
-    Initterm,
-    /// `_initterm_e(first, last)` — call each non-null `int (*)()`; stop on non-zero.
-    InittermE,
     /// `DialogBoxParamA/W` — the modal dialog loop, run entirely in-guest.
     ///
     /// Calls `CreateDialogParamA/W` (host builds the dialog + controls and
@@ -148,14 +142,6 @@ impl GuestStubKind {
                 encode_with(cfg, |ctx| ctx.encode_fls_set(max_slots))
             }
             Self::TlsGetValue { fallback_va } => super::encode::encode_tls_get(fallback_va),
-            Self::AcrtIobFunc => {
-                // mov eax, 0x68000000 ; shl ecx, 8 ; add eax, ecx ; ret
-                let mut buf = vec![0xb8, 0x00, 0x00, 0x00, 0x68];
-                buf.extend_from_slice(&[0xc1, 0xe1, 0x08]);
-                buf.extend_from_slice(&[0x01, 0xc8]);
-                buf.push(0xc3);
-                buf
-            }
             Self::LoadU32FromTable {
                 table_va,
                 max_index,
@@ -170,8 +156,6 @@ impl GuestStubKind {
             Self::GetCurrentDirectoryW { .. } => {
                 encode_with(cfg, |ctx| ctx.encode_get_current_directory_w())
             }
-            Self::Initterm => encode_with(cfg, |ctx| ctx.encode_initterm(false)),
-            Self::InittermE => encode_with(cfg, |ctx| ctx.encode_initterm(true)),
             Self::DialogBoxParam {
                 create_dialog_param_va,
                 ..
@@ -206,12 +190,9 @@ impl GuestStubKind {
             Self::ClockQpcFromCounter { .. } => true, // 31 bytes
             Self::FlsGetValue { .. } => true,
             Self::FlsSetValue { .. } => true,
-            Self::AcrtIobFunc => false,
             Self::LoadU32FromTable { .. } => true,
             Self::SysColorBrush { .. } => false,
             Self::GetCurrentDirectoryW { .. } => true,
-            Self::Initterm => true,
-            Self::InittermE => true,
             Self::DialogBoxParam { .. } => true,
         }
     }
@@ -247,12 +228,9 @@ impl GuestStubKind {
             Self::FlsGetValue { .. } => true,
             Self::FlsSetValue { .. } => true,
             Self::TlsGetValue { .. } => false, // constant alias VA
-            Self::AcrtIobFunc => false,
             Self::LoadU32FromTable { .. } => true,
             Self::SysColorBrush { .. } => true, // FAKE_SYSCOLOR_BRUSH_BASE constant — harmless re-classify
             Self::GetCurrentDirectoryW { .. } => true,
-            Self::Initterm => false,
-            Self::InittermE => false,
             Self::DialogBoxParam { .. } => true,
         }
     }
