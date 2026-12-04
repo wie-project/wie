@@ -40,10 +40,10 @@ use crt::{
     handle_p_commode, handle_p_environ, handle_p_fmode, handle_p_wargv, handle_p_wenviron,
     handle_set_app_type, handle_set_new_mode,
 };
+pub(crate) use format::handle_vsnprintf;
 use format::{
     handle_snprintf_s, handle_sprintf_s, handle_stdio_common_vsprintf_s,
-    handle_stdio_common_vswprintf_s, handle_vsnprintf, handle_vsnprintf_s, handle_vsnwprintf,
-    handle_vsnwprintf_s,
+    handle_stdio_common_vswprintf_s, handle_vsnprintf_s, handle_vsnwprintf, handle_vsnwprintf_s,
 };
 use misc::{
     handle_atoi, handle_atol, handle_begin_thread_ex, handle_c_specific_handler,
