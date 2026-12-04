@@ -43,6 +43,18 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Cache the Wine guest DLLs
+        uses: actions/cache@v4
+        with:
+          path: guest-dlls/wine
+          key: guest-dlls-${{ hashFiles('scripts/fetch.sh') }}
+
+      # fetch.sh strips the DLLs with the mingw toolchain.
+      - name: Fetch the Wine guest DLLs
+        run: |
+          [ -f guest-dlls/wine/ucrtbase.dll ] || brew install mingw-w64
+          ./scripts/check.sh --only guest-dlls
+
       # PGO build: instrumented release -> headless training (criterion
       # benches; real_exes are not in git so real-workload training is
       # skipped automatically) -> profile merge -> -Cprofile-use release.
@@ -61,7 +73,7 @@ jobs:
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Package the binary
-        run: tar czf "wie-${{ steps.version.outputs.version }}-darwin-arm64.tar.gz" -C target/release wie
+        run: tar czf "wie-${{ steps.version.outputs.version }}-darwin-arm64.tar.gz" -C target/release wie -C "$GITHUB_WORKSPACE" THIRD_PARTY.md
 
       - name: Create GitHub release and attach the tarball
         uses: softprops/action-gh-release@v2

@@ -65,6 +65,16 @@ jobs:
           x86_64-w64-mingw32-gcc --version
           x86_64-w64-mingw32-g++ --version
 
+      - name: Cache the Wine guest DLLs
+        uses: actions/cache@v4
+        with:
+          path: guest-dlls/wine
+          key: guest-dlls-${{ hashFiles('scripts/fetch.sh') }}
+
+      # The build embeds these, so they come before anything that compiles.
+      - name: Fetch the Wine guest DLLs
+        run: ./scripts/check.sh --only guest-dlls
+
       - name: Formatting
         run: cargo fmt --all --check
 
