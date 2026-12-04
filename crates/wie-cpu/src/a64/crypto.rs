@@ -31,7 +31,7 @@ fn three(base: u32, rd: u32, rn: u32, rm: u32) -> u32 {
 fn xmm_reg(instr: &Instruction, operand: u32) -> Result<u32, TranslateError> {
     let reg = instr.op_register(operand);
     match reg.number() {
-        n @ 0..16 if reg.is_xmm() => Ok(n as u32),
+        n @ 0..16 if reg.is_xmm() => Ok(super::translate::alias_xmm(n as u32)),
         _ => Err(unsupported(instr)),
     }
 }
@@ -89,7 +89,13 @@ impl Emitter {
                 self.op(asm::fmov_to_gpr32(AUX, SCRATCH));
                 self.op(asm::ror(false, IMM, AUX, 8));
                 asm::mov_imm(&mut self.code, super::translate::TAIL, rcon);
-                self.op(asm::logic(false, Logic::Eor, IMM, IMM, super::translate::TAIL));
+                self.op(asm::logic(
+                    false,
+                    Logic::Eor,
+                    IMM,
+                    IMM,
+                    super::translate::TAIL,
+                ));
 
                 // Same for word 3, before writing `rd` (safe if `rd == src`).
                 self.op(asm::vector_dup_s(SCRATCH, src, 3));
@@ -98,7 +104,13 @@ impl Emitter {
                 self.op(asm::ins_from_gpr(2, rd, 1, IMM));
                 self.op(asm::fmov_to_gpr32(AUX, SCRATCH));
                 self.op(asm::ror(false, IMM, AUX, 8));
-                self.op(asm::logic(false, Logic::Eor, IMM, IMM, super::translate::TAIL));
+                self.op(asm::logic(
+                    false,
+                    Logic::Eor,
+                    IMM,
+                    IMM,
+                    super::translate::TAIL,
+                ));
                 self.op(asm::ins_from_gpr(2, rd, 2, AUX));
                 self.op(asm::ins_from_gpr(2, rd, 3, IMM));
             }
