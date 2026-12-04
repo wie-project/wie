@@ -148,10 +148,7 @@ impl LastErrorAccess for WinApiState {
 /// [`FileIoState`](crate::state::FileIoState) — a file-I/O struct — while every
 /// reader of it is a console call. Naming the operations the console performs on
 /// it is narrower than handing out `&mut FileIoState`, which is what the
-/// unmigrated code did. Stage 2 added the character-level ones
-/// ([`Self::stdin_read_char`], [`Self::stdin_is_live_host`]) for `ucrt`'s
-/// `getchar`/`fgets`, and gave [`Self::stdin_refill`] a `max_line` parameter so
-/// each caller keeps its own buffering policy.
+/// unmigrated code did.
 pub trait ConsoleAccess: LastErrorAccess {
     /// The console's own state. Lazily allocated on first call.
     ///
@@ -178,31 +175,7 @@ pub trait ConsoleAccess: LastErrorAccess {
     ///
     /// `Ok(false)` is host EOF, `Err(())` a read failure — the two are
     /// distinguished because `ReadConsole` reports them differently.
-    ///
-    /// `max_line` is the caller's buffering policy and is spelled at the call
-    /// site because there are two of them: `ReadConsole`/`ReadFile` use
-    /// [`MAX_HOST_STDIN_LINE`](crate::console::stdin::MAX_HOST_STDIN_LINE),
-    /// the `ucrt` line reader 4 KiB. Folding one policy into the verb would
-    /// have changed the other caller's behaviour.
     fn stdin_refill(&mut self, max_line: usize) -> Result<bool, ()>;
-
-    /// One character with `getchar` semantics — the buffered byte, one line
-    /// refilled from the host, or `None` for EOF.
-    ///
-    /// A verb rather than a pair of `stdin_bytes`/`stdin_cursor` accessors: the
-    /// console reads the buffer a *line* at a time (`getchar` consumes the
-    /// first byte and discards the rest up to `\n`), and that rule is the
-    /// console's, not the caller's. `ucrt`'s `getchar` is the only caller and
-    /// it asks for exactly one character, so one verb is the whole need.
-    fn stdin_read_char(&mut self) -> Option<u8>;
-
-    /// Whether the guest's stdin is served live from the host (`LiveHost`)
-    /// rather than only from the injected buffer (`InjectOnly`).
-    ///
-    /// A predicate, not `file_io.stdin_mode`: the line reader asks this one
-    /// question before deciding to block on the host at all, and it must not be
-    /// able to set the mode.
-    fn stdin_is_live_host(&self) -> bool;
 
     /// Take up to `capacity` bytes from the console stdin buffer, advancing it.
     fn stdin_take(&mut self, capacity: usize) -> Vec<u8>;
@@ -231,10 +204,6 @@ impl ConsoleAccess for WinApiState {
         crate::console::stdin::refill_stdin_from_host(&mut self.file_io, max_line)
     }
 
-    fn stdin_is_live_host(&self) -> bool {
-        self.file_io.stdin_mode == crate::GuestStdinMode::LiveHost
-    }
-
     fn stdin_take(&mut self, capacity: usize) -> Vec<u8> {
         let io = &mut self.file_io;
         let cursor = io.stdin_cursor;
@@ -247,10 +216,6 @@ impl ConsoleAccess for WinApiState {
 
     fn flush_console(&mut self) {
         WinApiState::flush_console(self);
-    }
-
-    fn stdin_read_char(&mut self) -> Option<u8> {
-        crate::console::stdin::read_char(&mut self.file_io)
     }
 }
 
