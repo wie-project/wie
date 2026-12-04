@@ -77,7 +77,58 @@ fn register(instr: &Instruction, operand: u32) -> Result<u32, TranslateError> {
     }
 }
 
+/// A 32-byte source with an `xmm` destination: nothing about the registers says
+/// so for a memory operand.
+fn narrows_ymm(instr: &Instruction) -> bool {
+    if instr.op1_kind() == OpKind::Memory {
+        instr.memory_size().size() == 32
+    } else {
+        instr.op1_register().is_ymm()
+    }
+}
+
 impl Emitter {
+    /// Four doubles to four singles or integers: the legacy conversion of each
+    /// half, side by side in the destination.
+    fn narrow_doubles(
+        &mut self,
+        instr: &Instruction,
+        flags_live: LiveFlags,
+    ) -> Result<(), TranslateError> {
+        use iced_x86::{Code, Register};
+        let dest = register(instr, 0)?;
+        let mut twin = *instr;
+        twin.set_code(match instr.mnemonic() {
+            Mnemonic::Vcvtpd2ps => Code::Cvtpd2ps_xmm_xmmm128,
+            Mnemonic::Vcvtpd2dq => Code::Cvtpd2dq_xmm_xmmm128,
+            _ => Code::Cvttpd2dq_xmm_xmmm128,
+        });
+        // `xmm0` and `xmm1` are the placeholders `on_registers` renames.
+        twin.set_op0_register(Register::XMM0);
+        twin.set_op1_kind(OpKind::Register);
+        twin.set_op1_register(Register::XMM1);
+        // Both halves are read before anything is written. The legacy lowering
+        // owns `v16`..`v18`, so neither waits there.
+        let (low, high) = if instr.op1_kind() == OpKind::Memory {
+            self.vector_access(instr, 16, true, WORK)?;
+            let mut upper = *instr;
+            super::vex::next_sixteen(&mut upper);
+            self.vector_access(&upper, 16, true, HI_SRC)?;
+            (WORK, HI_SRC)
+        } else {
+            let source = register(instr, 1)?;
+            self.ymm_page();
+            self.ymm_slot(true, HI_SRC, source);
+            (source, HI_SRC)
+        };
+        self.on_registers(&twin, [HI_DST, high], flags_live)?;
+        self.on_registers(&twin, [WORK, low], flags_live)?;
+        self.op(asm::ins_element(3, WORK, 1, HI_DST, 0));
+        self.op(asm::vector_mov(dest, WORK));
+        self.zero_ymm_hi(dest);
+        Ok(())
+    }
+
     /// `Err` when the instruction is not one of these.
     pub(super) fn avx_only(
         &mut self,
@@ -94,6 +145,9 @@ impl Emitter {
         }
         self.rewind(mark);
         match instr.mnemonic() {
+            M::Vcvtpd2ps | M::Vcvtpd2dq | M::Vcvttpd2dq if narrows_ymm(instr) => {
+                self.narrow_doubles(instr, flags_live)
+            }
             M::Vinsertf128 | M::Vinserti128 => self.insert_lane(instr),
             M::Vextractf128 | M::Vextracti128 => self.extract_lane(instr),
             M::Vbroadcastss | M::Vpbroadcastd => self.broadcast(instr, 2),
