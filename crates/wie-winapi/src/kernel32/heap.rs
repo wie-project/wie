@@ -581,8 +581,6 @@ mod tests {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                ucrt_files: HashMap::new(),
-                ucrt_next_file_va: 0x0000_0000_6900_0000,
                 cached_streams: HashMap::new(),
             },
             process: ProcessState {
