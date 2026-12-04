@@ -38,9 +38,11 @@ const IMAGE_WINDOW: u64 = 64 << 20;
 
 /// Where guest pages that belong to a [`crate::GuestMemory`] get their
 /// guest-physical addresses. `hv_vm_map` hands out an IPA run per arena as it
-/// is attached, so no memory of this module's is mapped here.
+/// is attached, so no memory of this module's is mapped here. `TCR_EL1.IPS`
+/// is 40-bit (1 TiB), so 64 GiB fits with room to spare and costs nothing
+/// until attached.
 const HOST_IPA: u64 = 2 << 30;
-const HOST_WINDOW: u64 = 2 << 30;
+const HOST_WINDOW: u64 = 64 << 30;
 
 /// Virtual base of the translator's half.
 const UPPER: u64 = 0xFFFF_8000_0000_0000;
@@ -1133,6 +1135,26 @@ impl Vm {
         self.write_upper(sentinel, 0);
         self.write_upper(sentinel + 8, u64::MAX);
         self.set_sys(if el0() { SP_EL0 } else { SP_EL1 }, UPPER + sentinel)
+    }
+
+    /// Pop the top shadow return pair if its guest address equals
+    /// `expected_guest`, preserving all outer caller frames across a WinAPI
+    /// stop. Returns `true` if a matching pair was popped.
+    pub fn pop_shadow_if_matching(&mut self, expected_guest: u64) -> Result<bool, String> {
+        let sp = self.shadow_pointer()?;
+        let (low, _) = self.shadow_stack_range();
+        let sentinel = UPPER + self.shadow_sentinel();
+        if sp < low || sp >= sentinel || (sp - low) % 16 != 0 {
+            return Ok(false);
+        }
+        let off = sp - UPPER + 8;
+        let mut bytes = [0_u8; 8];
+        bytes.copy_from_slice(self.upper_bytes(off, 8));
+        if u64::from_le_bytes(bytes) != expected_guest {
+            return Ok(false);
+        }
+        self.set_sys(if el0() { SP_EL0 } else { SP_EL1 }, sp + 16)?;
+        Ok(true)
     }
 
     /// The shadow return stack pointer, for diagnostics.

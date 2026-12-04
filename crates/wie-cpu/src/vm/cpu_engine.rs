@@ -66,6 +66,10 @@ pub struct VmCpu {
     /// from a faulting host instruction to the guest one, without BTree node
     /// allocations.
     origins: Vec<Vec<(usize, u64)>>,
+    /// Guest addresses of earlier units that a later unit compiled a direct
+    /// branch into (per segment). If `drop_range` overlaps any of these, a
+    /// surviving unit holds a stale direct branch and we fall back to `evict`.
+    cross_targets: Vec<Vec<u64>>,
     /// Next free word. Segments are laid out back to back, so this is also
     /// `segment * segment_words + offset within the segment`.
     pub(crate) words: usize,
@@ -384,6 +388,7 @@ impl VmCpu {
             mem,
             translated: AHashMap::new(),
             origins: vec![Vec::new(); segments],
+            cross_targets: vec![Vec::new(); segments],
             words: 0,
             segment_words: (limit / segments).max(1),
             segment: vec![Vec::new(); segments],
@@ -615,6 +620,9 @@ impl VmCpu {
         for list in &mut self.origins {
             list.clear();
         }
+        for list in &mut self.cross_targets {
+            list.clear();
+        }
         for segment in &mut self.segment {
             segment.clear();
         }
@@ -653,6 +661,7 @@ impl VmCpu {
         }
         self.words = next * self.segment_words;
         self.origins[next].clear();
+        self.cross_targets[next].clear();
         self.evictions += 1;
         self.vm
             .reset_shadow_stack()
@@ -710,6 +719,17 @@ impl VmCpu {
     /// entry — the same reasoning as `recycle`, and `u64::MAX` is the empty
     /// tag `reset_table` writes.
     fn drop_guest_range(&mut self, addr: u64, end: u64) -> Vec<u64> {
+        // If any surviving unit compiled a direct `b`/`bl` into `[addr, end)`,
+        // dropping only the target's map entry would leave that caller jumping
+        // to stale code; evict the cache cleanly instead.
+        let has_stale_caller = self
+            .cross_targets
+            .iter()
+            .any(|list| list.iter().any(|ip| (addr..end).contains(ip)));
+        if has_stale_caller {
+            self.evict().ok();
+            return Vec::new();
+        }
         let dropped = drop_translations(
             &mut self.translated,
             &mut self.origins,
@@ -860,6 +880,7 @@ impl VmCpu {
         self.words += unit.code.len();
         self.units += 1;
         let seg_idx = at / self.segment_words;
+        self.cross_targets[seg_idx].extend(unit.cross_targets);
         let segment = &mut self.segment[seg_idx];
         let mut unit_origins: smallvec::SmallVec<[(usize, u64); 128]> =
             smallvec::SmallVec::with_capacity(len);
@@ -1689,6 +1710,13 @@ impl CpuEngine for VmCpu {
         self.write_rsp(rsp.wrapping_add(8))?;
         self.write_rax(rax)?;
         self.rip = return_address;
+        if self
+            .vm
+            .pop_shadow_if_matching(return_address)
+            .unwrap_or(false)
+        {
+            self.shadow_dirty = false;
+        }
         Ok(return_address)
     }
 

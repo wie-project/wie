@@ -90,6 +90,10 @@ pub struct Unit {
     pub code: Vec<u32>,
     /// Guest address and cache word offset of every instruction.
     pub entries: Vec<(u64, usize)>,
+    /// Guest addresses of earlier units this unit compiled a direct branch into.
+    /// Used by `drop_range` to detect when a dropped target still has an
+    /// incoming direct branch from a surviving unit.
+    pub cross_targets: SmallVec<[u64; 8]>,
 }
 
 type GuardFixup = (usize, (Option<u32>, u16));
@@ -683,6 +687,79 @@ pub fn translate_from(
     Ok(emit_unit(&discovered, &liveness, true, &spec)?.0)
 }
 
+/// Try to fuse a register-only `cmp r, 0` / `test r, r` / `test r, #(1<<k)`
+/// with a following `je`/`jne` into a single `cbz`/`cbnz`/`tbz`/`tbnz` when
+/// all flags are dead after the branch.
+fn fuse_branch(instr: &Instruction, jcc: &Instruction) -> Option<u32> {
+    if !jcc.is_jcc_short_or_near() {
+        return None;
+    }
+    let taken_on_nonzero = match jcc.condition_code() {
+        iced_x86::ConditionCode::e => false,
+        iced_x86::ConditionCode::ne => true,
+        _ => return None,
+    };
+    if instr.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let reg = instr.op0_register();
+    if super::int::is_high_byte(reg) {
+        return None;
+    }
+    let r = reg.full_register().number() as u32;
+    let size = reg.size();
+    match instr.mnemonic() {
+        Mnemonic::Test if instr.op1_kind() == OpKind::Register => {
+            if instr.op1_register() == reg && (size == 4 || size == 8) {
+                let wide = size == 8;
+                return Some(if taken_on_nonzero {
+                    asm::cbnz_sized(wide, r)
+                } else {
+                    asm::cbz_sized(wide, r)
+                });
+            }
+            None
+        }
+        Mnemonic::Test if !matches!(instr.op1_kind(), OpKind::Register | OpKind::Memory) => {
+            let width = size * 8;
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1_u64 << width) - 1
+            };
+            let imm = instr.immediate(1) & mask;
+            if imm.is_power_of_two() {
+                let bit = imm.trailing_zeros();
+                // Restrict to bits 0..32 (see `tbz_bit_63_is_not_tested`).
+                if bit < 32 {
+                    return Some(if taken_on_nonzero {
+                        asm::tbnz(r, bit)
+                    } else {
+                        asm::tbz(r, bit)
+                    });
+                }
+            }
+            None
+        }
+        Mnemonic::Cmp
+            if !matches!(instr.op1_kind(), OpKind::Register | OpKind::Memory)
+                && (size == 4 || size == 8) =>
+        {
+            let wide = size == 8;
+            let mask = if wide { u64::MAX } else { 0xffff_ffff };
+            if instr.immediate(1) & mask == 0 {
+                return Some(if taken_on_nonzero {
+                    asm::cbnz_sized(wide, r)
+                } else {
+                    asm::cbz_sized(wide, r)
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Emit one unit, and say whether any of it had to be handed to the fallback.
 fn emit_unit(
     discovered: &Discovered,
@@ -726,6 +803,18 @@ fn emit_unit(
             order.push(idx);
         }
     }
+    // Mark intra-unit branch targets so peephole fusion never skips an
+    // instruction that another branch can jump to directly.
+    let mut is_target: SmallVec<[bool; 128]> = smallvec![false; insns.len()];
+    for (_, instr) in insns {
+        if matches!(
+            instr.flow_control(),
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call
+        ) && let Some(&t) = discovered.index.get(&instr.near_branch_target())
+        {
+            is_target[t as usize] = true;
+        }
+    }
     let mut ordered = order.into_iter().peekable();
     while let Some(idx) = ordered.next() {
         let (ip, ref instr) = insns[idx];
@@ -737,6 +826,27 @@ fn emit_unit(
             break;
         }
         bodies.insert(ip, e.code.len());
+        // Peephole: fuse `cmp r, 0` / `test r, r` / `test r, #(1<<k)` + `je`/`jne`
+        // into a single `cbz`/`cbnz`/`tbz`/`tbnz` when all flags are dead after `jcc`.
+        if !force_shadow
+            && let Some(&next_idx) = ordered.peek()
+            && !is_target[next_idx]
+            && liveness[next_idx] == 0
+            && insns[next_idx].0 == instr.next_ip()
+            && let Some(fused) = fuse_branch(instr, &insns[next_idx].1)
+        {
+            ordered.next();
+            let jcc = &insns[next_idx].1;
+            e.branch(fused, jcc.near_branch_target());
+            let next = jcc.next_ip();
+            if ordered
+                .peek()
+                .is_none_or(|&following| insns[following].0 != next)
+            {
+                e.branch(asm::B, next);
+            }
+            continue;
+        }
         let start = (
             e.code.len(),
             e.fixups.len(),
@@ -786,10 +896,14 @@ fn emit_unit(
 
     // Targets neither here nor translated earlier are looked up when reached.
     let mut stubs: AHashMap<u64, usize> = AHashMap::new();
+    let mut cross_targets: SmallVec<[u64; 8]> = SmallVec::new();
     for (index, target) in std::mem::take(&mut e.fixups) {
         let to = if let Some(&body) = bodies.get(&target) {
             body as i64
         } else if let Some(cached) = (spec.known)(target) {
+            if !cross_targets.contains(&target) {
+                cross_targets.push(target);
+            }
             cached as i64 - e.at as i64
         } else {
             let stub = *stubs.entry(target).or_insert_with(|| {
@@ -870,6 +984,7 @@ fn emit_unit(
         Unit {
             entries,
             code: e.code,
+            cross_targets,
         },
         refused,
     ))
