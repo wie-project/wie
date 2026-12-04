@@ -404,8 +404,11 @@ pub fn pe_map_plan_from_bytes(bytes: &[u8]) -> Result<PeMapPlan> {
     pe_map_plan_from_parsed(&pe, bytes)
 }
 
-/// Private: build map plan from a pre-parsed PE (no re-parse).
-fn pe_map_plan_from_parsed(pe: &PE<'_>, bytes: &[u8]) -> Result<PeMapPlan> {
+/// Build a [`PeMapPlan`] from a pre-parsed PE (no re-parse).
+///
+/// Use this when the caller already parsed the bytes ([`PE::parse`]); the
+/// `_from_bytes` / `_from_file` forms re-parse.
+pub fn pe_map_plan_from_parsed(pe: &PE<'_>, bytes: &[u8]) -> Result<PeMapPlan> {
     ensure_pe64(pe)?;
     let identity = pe_identity_from_parsed(pe, Path::new("<memory>"), bytes)?;
     let mut sections = Vec::with_capacity(pe.sections.len());
@@ -625,8 +628,8 @@ pub fn inspect_pe_imports_bytes(bytes: &[u8]) -> Result<Vec<PeImportSummary>> {
     inspect_pe_imports_from_parsed(&pe, bytes)
 }
 
-/// Private: parse imports from a pre-parsed PE (no re-parse).
-fn inspect_pe_imports_from_parsed(pe: &PE<'_>, bytes: &[u8]) -> Result<Vec<PeImportSummary>> {
+/// Parse imports from a pre-parsed PE (no re-parse).
+pub fn inspect_pe_imports_from_parsed(pe: &PE<'_>, bytes: &[u8]) -> Result<Vec<PeImportSummary>> {
     ensure_pe64(pe)?;
 
     let image_base = u64::try_from(pe.image_base).context("image base does not fit into u64")?;
