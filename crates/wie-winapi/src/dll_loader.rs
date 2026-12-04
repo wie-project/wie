@@ -1013,9 +1013,10 @@ pub fn resolve_static_guest_import(
     fake_resolve: &mut dyn FnMut(&str, &str, u64) -> anyhow::Result<u64>,
     static_dll_mains: &mut Vec<StaticDllMain>,
 ) -> Result<Option<u64>> {
-    // kernel32/ucrt/… are handled by WIE's dispatch; never load them as guest
-    // modules (their host files are system DLLs, not app payloads).
-    if crate::dispatch_table::is_winapi_library(library) {
+    // Host-pinned OS-boundary DLLs (kernel32/ntdll/user32/…) stay on WIE's
+    // dispatch unless overridden via `WIE_DLL_OVERRIDES`; hybrid user-mode DLLs
+    // and app DLLs try loading a real PE binary from disk first.
+    if !crate::dispatch_table::prefers_native_dll(library) {
         return Ok(None);
     }
 
@@ -1057,7 +1058,7 @@ pub fn resolve_static_guest_import(
     let mut nested_first: Option<u64> = None;
     let mut nested_last: Option<u64> = None;
     let result = load_dll(engine, state, &host, &guest_path, &mut |lib, imp, slot| {
-        if crate::dispatch_table::is_winapi_library(lib) {
+        if !crate::dispatch_table::prefers_native_dll(lib) {
             return fake_resolve(lib, imp, slot);
         }
         nested.push((lib.to_owned(), imp.to_owned(), slot));

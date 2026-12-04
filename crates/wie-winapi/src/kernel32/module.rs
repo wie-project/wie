@@ -114,12 +114,21 @@ pub(crate) fn resolve_or_load_dll(
         return environment.image_base;
     }
 
-    // 2. Check fake/well-known modules.
-    let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
-        resolve_loaded_module_handle(name, environment.image_base, state)
-    });
-    if fake_handle != 0 {
-        return fake_handle;
+    let policy = crate::dispatch_table::dll_load_policy(name);
+
+    // 2. For host-pinned (`BuiltinOnly` / `BuiltinThenNative`) DLLs, check
+    // fake/well-known modules before probing disk.
+    if !policy.prefers_native() {
+        let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
+            resolve_loaded_module_handle(name, environment.image_base, state)
+        });
+        if fake_handle != 0 {
+            return fake_handle;
+        }
+        if matches!(policy, crate::dispatch_table::DllLoadPolicy::BuiltinOnly) {
+            state.process.last_error = ERROR_MOD_NOT_FOUND;
+            return 0;
+        }
     }
 
     // 3. Check already-loaded real modules. Bump refcount per LoadLibrary contract.
@@ -141,6 +150,14 @@ pub(crate) fn resolve_or_load_dll(
     // 4. Try to load from disk (requires import_resolver).
     let mut resolver_opt = state.module_state.import_resolver.take();
     let Some(ref mut resolver) = resolver_opt else {
+        if policy.prefers_native() && policy.allows_builtin() {
+            let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
+                resolve_loaded_module_handle(name, environment.image_base, state)
+            });
+            if fake_handle != 0 {
+                return fake_handle;
+            }
+        }
         crate::kernel32::load_stages::note_missing();
         state.process.last_error = ERROR_MOD_NOT_FOUND;
         return 0;
@@ -157,6 +174,14 @@ pub(crate) fn resolve_or_load_dll(
     });
     let Some(ref host) = host_path else {
         state.module_state.import_resolver = resolver_opt;
+        if policy.prefers_native() && policy.allows_builtin() {
+            let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
+                resolve_loaded_module_handle(name, environment.image_base, state)
+            });
+            if fake_handle != 0 {
+                return fake_handle;
+            }
+        }
         crate::kernel32::load_stages::note_missing();
         state.process.last_error = ERROR_MOD_NOT_FOUND;
         return 0;

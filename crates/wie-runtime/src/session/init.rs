@@ -584,6 +584,20 @@ impl super::RuntimeSession {
                     } else {
                         import.name.clone()
                     };
+                    let prefers_native = wie_winapi::port::prefers_native_dll(&import.library);
+                    // Hybrid/app DLL import: record the IAT slot for pass 2,
+                    // which loads the real PE DLL if present on disk and
+                    // overwrites the slot. Pass 1 still fills the host/soft
+                    // placeholder below so absent hybrid DLLs fall back cleanly.
+                    if prefers_native {
+                        let slot = import.iat_slot_va;
+                        deferred_guest_imports.push((import.library.clone(), name.clone(), slot));
+                        let slot_end = slot.saturating_add(8);
+                        deferred_first_slot =
+                            Some(deferred_first_slot.map_or(slot, |first| first.min(slot)));
+                        deferred_last_slot =
+                            Some(deferred_last_slot.map_or(slot_end, |last| last.max(slot_end)));
+                    }
                     // Legacy msvcrt data imports: IAT must hold the variable address,
                     // not a callable fake VA (guest loads through the slot).
                     if wie_winapi::port::is_ucrt_library(&import.library)
@@ -597,19 +611,6 @@ impl super::RuntimeSession {
                         );
                         iat_entries.push(entry);
                         return Ok(data_va);
-                    }
-                    // Static guest-DLL import: record the IAT slot for pass 2,
-                    // which loads the real DLL and overwrites the slot. The
-                    // soft placeholder below keeps today's "unsupported API"
-                    // stop if the DLL cannot be loaded (graceful degradation).
-                    if !wie_winapi::port::is_winapi_library(&import.library) {
-                        let slot = import.iat_slot_va;
-                        deferred_guest_imports.push((import.library.clone(), name.clone(), slot));
-                        let slot_end = slot.saturating_add(8);
-                        deferred_first_slot =
-                            Some(deferred_first_slot.map_or(slot, |first| first.min(slot)));
-                        deferred_last_slot =
-                            Some(deferred_last_slot.map_or(slot_end, |last| last.max(slot_end)));
                     }
                     let (va, entry) = resolve_import_fake_va(
                         &import.library,
@@ -1305,7 +1306,15 @@ impl super::RuntimeSession {
                 )
                 .context("failed to relax IAT span for static guest import patching")?;
             let patch_result = (|| -> anyhow::Result<()> {
+                let mut missing_dlls: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut loaded_dlls: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for (library, name, slot) in &deferred_guest_imports {
+                    let key = library.to_ascii_lowercase();
+                    if missing_dlls.contains(&key) {
+                        continue;
+                    }
                     match wie_winapi::port::resolve_static_guest_import(
                         engine.as_mut(),
                         &mut winapi_state,
@@ -1315,6 +1324,7 @@ impl super::RuntimeSession {
                         &mut static_dll_mains,
                     ) {
                         Ok(Some(export_va)) => {
+                            loaded_dlls.insert(key);
                             engine
                                 .mem_write(*slot, &export_va.to_le_bytes())
                                 .with_context(|| {
@@ -1324,6 +1334,12 @@ impl super::RuntimeSession {
                                 })?;
                         }
                         Ok(None) => {
+                            // Cache negative probe per DLL when the DLL itself
+                            // was not loaded so we do not re-probe disk for
+                            // every imported function from a fallback DLL.
+                            if !loaded_dlls.contains(&key) {
+                                missing_dlls.insert(key);
+                            }
                             tracing::debug!(
                                 target: "wiegui",
                                 library, name,
@@ -1331,6 +1347,7 @@ impl super::RuntimeSession {
                             );
                         }
                         Err(e) => {
+                            missing_dlls.insert(key);
                             tracing::warn!(
                                 target: "wiegui",
                                 library, name,

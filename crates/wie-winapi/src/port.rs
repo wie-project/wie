@@ -107,8 +107,9 @@
 // This is the ~twelve-name surface ADR-0006 measured first; it is the one part
 // of the boundary that was never in doubt.
 pub use crate::dispatch_table::{
-    WINAPI_ID_COUNT, WinApiId, WinApiTraits, dispatch_winapi, dispatch_winapi_id,
-    is_winapi_implemented, is_winapi_library, resolve_winapi_id, winapi_id_export,
+    DllLoadPolicy, WINAPI_ID_COUNT, WinApiId, WinApiTraits, dispatch_winapi, dispatch_winapi_id,
+    dll_load_policy, is_hybrid_user_mode_library, is_winapi_implemented, is_winapi_library,
+    parse_dll_overrides, prefers_native_dll, resolve_winapi_id, winapi_id_export,
 };
 pub use crate::dynamic_apis::PREPLANTED_SOFT_APIS;
 // Guest-DLL host-export counters, rendered as `WIE_RUNTIME_PROFILE` report
