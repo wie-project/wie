@@ -246,11 +246,6 @@ fn dispatch_soft(
         "urlmon.dll" => e(crate::urlmon::dispatch_urlmon(ctx, name)),
         "ntdll.dll" => e(crate::ntdll::dispatch_ntdll(ctx, name)),
         "opengl32.dll" => e(crate::opengl32::dispatch_opengl32(ctx, name)),
-        // UCRT is namespace-wide by export name: the family classification
-        // lives in `is_ucrt_library`, and `dispatch_ucrt` takes the name alone.
-        "ucrtbase.dll" | "api-ms-win-crt-*.dll" => {
-            e(crate::ucrt::dispatch_ucrt(ctx, name).map(Some))
-        }
         // dinput8 has two entry points (the `DirectInput8Create` export and the
         // two COM interfaces); a census name reaching either is reachable.
         "dinput8.dll" => {

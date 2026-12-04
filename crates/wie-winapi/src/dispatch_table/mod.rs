@@ -68,10 +68,6 @@ pub fn dispatch_winapi(
     library: &str,
     name: &str,
 ) -> Result<WinApiHandlerResult> {
-    // UCRT API sets (api-ms-win-crt-*.dll) + ucrtbase/msvcrt — CRT-linked PEs.
-    if crate::ucrt::is_ucrt_library(library) {
-        return crate::ucrt::dispatch_ucrt(ctx, name);
-    }
     // Kernel32 CRT-deps not yet in the dense id table (Virtual*, Tls*).
     if library.eq_ignore_ascii_case("KERNEL32.dll")
         && let Some(r) = kernel32::dispatch_kernel32_extra(ctx, name)?

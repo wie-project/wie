@@ -47,9 +47,6 @@ pub fn winapi_id_export(id: WinApiId) -> Option<(&'static str, &'static str)> {
 /// guest DLL (SDL2.dll, libogg-0.dll, …) eligible for static loading.
 #[must_use]
 pub fn is_winapi_library(library: &str) -> bool {
-    if crate::ucrt::is_ucrt_library(library) {
-        return true;
-    }
     let lower = library.to_ascii_lowercase();
     let lower = lower.as_str();
     // Dense dispatch-table DLLs, string-dispatch DLLs, virtual API-set
@@ -86,7 +83,7 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "dinput8.dll"
     ) || lower.starts_with("libwinpthread")
         || lower.starts_with("libstdc++")
-        || lower.starts_with("api-ms-win-")
+        || (lower.starts_with("api-ms-win-") && !crate::crt::is_ucrt_library(lower))
 }
 
 /// How WIE resolves a DLL under the hybrid boundary: native PE code inside the
@@ -123,7 +120,7 @@ impl DllLoadPolicy {
 /// provided beside the exe or in `C:\Windows\System32`.
 #[must_use]
 pub fn is_hybrid_user_mode_library(library: &str) -> bool {
-    if crate::ucrt::is_ucrt_library(library) {
+    if crate::crt::is_ucrt_library(library) {
         return true;
     }
     let lower = normalize_override_key(library);
@@ -260,14 +257,6 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
     if resolve_winapi_id(library, name).is_some() {
         return true;
     }
-    // Soft UCRT / msvcrt path (string dispatch, not dense WinApiId).
-    if crate::ucrt::is_ucrt_library(library) {
-        if crate::ucrt::crt_data_import_va(name).is_some() {
-            return true;
-        }
-        let n = name.to_ascii_lowercase();
-        return crate::ucrt::EXPORTS.contains(&n.as_str());
-    }
     let n = name.to_ascii_lowercase();
     let n = n.as_str();
     match library.to_ascii_lowercase().as_str() {
@@ -307,7 +296,6 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
 /// that are supposed to claim it.
 #[cfg(test)]
 pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
-    ("ucrtbase.dll", crate::ucrt::EXPORTS),
     ("ole32.dll", crate::ole32::EXPORTS),
     ("shell32.dll", crate::shell32::EXPORTS),
     ("oleaut32.dll", crate::oleaut32::EXPORTS),
@@ -336,7 +324,7 @@ mod tests {
 
     #[test]
     fn winapi_library_classification_keeps_guest_dlls_out() {
-        // Dense table, string dispatch, UCRT family, mingw runtime, API sets.
+        // Dense table, string dispatch, mingw runtime.
         for lib in [
             "KERNEL32.dll",
             "kernel32.dll",
@@ -357,9 +345,6 @@ mod tests {
             "wininet.dll",
             "urlmon.dll",
             "winhttp.dll",
-            "msvcrt.dll",
-            "ucrtbase.dll",
-            "api-ms-win-crt-runtime-l1-1-0.dll",
             "libwinpthread-1.dll",
             "libstdc++-6.dll",
         ] {
@@ -373,6 +358,10 @@ mod tests {
             "libopus-0.dll",
             "dll_static_import_funcs.dll",
             "my_plugin.dll",
+            // The runtimes are Wine's guest DLLs.
+            "msvcrt.dll",
+            "ucrtbase.dll",
+            "api-ms-win-crt-runtime-l1-1-0.dll",
             "LIBOGG-0.DLL",
         ] {
             assert!(
@@ -424,17 +413,8 @@ mod tests {
         ] {
             assert!(is_winapi_library(lib), "{lib} must classify as WinAPI");
         }
-        // UCRT family (is_winapi_library delegates to is_ucrt_library) and
-        // the mingw runtime DLLs.
-        for lib in [
-            "msvcrt.dll",
-            "msvcr140.dll",
-            "msvcp140.dll",
-            "ucrtbase.dll",
-            "api-ms-win-crt-runtime-l1-1-0.dll",
-            "libwinpthread-1.dll",
-            "libstdc++-6.dll",
-        ] {
+        // The mingw runtime DLLs.
+        for lib in ["libwinpthread-1.dll", "libstdc++-6.dll"] {
             assert!(is_winapi_library(lib), "{lib} must classify as WinAPI");
         }
     }
