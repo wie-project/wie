@@ -1313,6 +1313,7 @@ impl WinApiState {
             file_io: FileIoState {
                 executable_file_size,
                 executable_file_bytes: init.executable_file_bytes,
+                version_blocks: ahash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: FindFileHandle::from(0x0000_0000_6200_0000),
                 find_handles: Vec::new(),
@@ -1389,6 +1390,7 @@ impl WinApiState {
             file_io: FileIoState {
                 executable_file_size: 0,
                 executable_file_bytes: Arc::new(Vec::new()),
+                version_blocks: ahash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: FindFileHandle::from(0),
                 find_handles: Vec::new(),

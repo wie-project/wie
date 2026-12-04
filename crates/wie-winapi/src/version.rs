@@ -75,58 +75,189 @@ enum VersionFileOutcome {
     /// The file exists but is not a PE or carries no `RT_VERSION` resource.
     NoVersionResource,
     /// The raw `VS_VERSIONINFO` block (what the API hands the caller).
-    Block(Vec<u8>),
+    Block(std::sync::Arc<[u8]>),
 }
 
-/// Read the whole guest file `full_path` into host bytes.
+/// Guest-path key of the main module's cache entry.
 ///
-/// Resolution order: the main module (its bytes are already in memory), a
-/// host-file mount (including pick-mounts), a virtual file, then the volume
-/// mapping — the same funnel `GetFileAttributes` uses. `None` = not found.
-fn read_target_bytes(state: &WinApiState, full_path: &str) -> Option<Vec<u8>> {
+/// The main module's bytes are fixed for the session, so its entry needs no
+/// revalidation — and a NUL cannot appear in a guest path, so the key cannot
+/// collide with a real one.
+const MAIN_MODULE_CACHE_KEY: &str = "\u{0}main-module";
+
+/// One cached `RT_VERSION` lookup, keyed by guest path in
+/// [`crate::FileIoState::version_blocks`].
+///
+/// `GetFileVersionInfoSize*` and `GetFileVersionInfo*` are called as a pair;
+/// without this the canonical flow read and parsed the file twice per version
+/// query. Only the main module and host files are cached. A host file records
+/// the length and modification time it was read at, so a file the guest rewrote
+/// is re-read rather than served stale.
+#[derive(Debug, Clone)]
+pub struct CachedVersionBlock {
+    /// Host path the block was read from (`None` for the main module, whose
+    /// bytes are fixed for the session).
+    source: Option<std::path::PathBuf>,
+    /// Host file length when the block was read.
+    len: u64,
+    /// Host modification time when the block was read (absent when the file
+    /// system does not report one).
+    modified: Option<std::time::SystemTime>,
+    /// The raw block, or `None` when the file carries no version resource.
+    block: Option<std::sync::Arc<[u8]>>,
+}
+
+impl CachedVersionBlock {
+    /// The cached outcome for a lookup that hit this entry.
+    fn outcome(&self) -> VersionFileOutcome {
+        match &self.block {
+            Some(block) => VersionFileOutcome::Block(std::sync::Arc::clone(block)),
+            None => VersionFileOutcome::NoVersionResource,
+        }
+    }
+
+    /// Whether this entry still describes `(source, len, modified)`.
+    fn matches(
+        &self,
+        source: Option<&std::path::Path>,
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    ) -> bool {
+        self.source.as_deref() == source && self.len == len && self.modified == modified
+    }
+}
+
+/// Where the bytes of a guest file live.
+enum Target<'a> {
+    /// Already in memory: the main module or a virtual file.
+    Memory(&'a [u8]),
+    /// A host file: a mount (including pick-mounts) or the volume mapping.
+    Host(std::path::PathBuf),
+}
+
+/// Locate the guest file `full_path` without reading it.
+///
+/// Resolution order: the main module, a host-file mount, a virtual file, then
+/// the volume mapping — the same funnel `GetFileAttributes` uses. A volume
+/// mapping is returned whether or not the host file exists.
+fn locate_target<'a>(state: &'a WinApiState, full_path: &str) -> Option<Target<'a>> {
     if kernel32::is_main_module_path(state, full_path) {
-        return Some(state.file_io.executable_file_bytes.as_ref().clone());
+        return Some(Target::Memory(
+            state.file_io.executable_file_bytes.as_slice(),
+        ));
     }
     for mount in &state.file_io.host_file_mounts {
         if crate::vfs::paths_equal_ci(full_path, &mount.guest_path) {
-            return std::fs::read(&mount.host_path).ok();
+            return Some(Target::Host(mount.host_path.clone()));
         }
     }
     for virtual_file in &state.file_io.virtual_files {
         if crate::vfs::paths_equal_ci(full_path, &virtual_file.guest_path) {
-            return Some(virtual_file.bytes.clone());
+            return Some(Target::Memory(&virtual_file.bytes));
         }
     }
     let map = crate::vfs::guest_path_to_host(&state.file_io.volumes, full_path)?;
-    std::fs::read(&map.host).ok()
+    Some(Target::Host(map.host))
+}
+
+/// Read the whole guest file `full_path`; `None` = not found.
+///
+/// Borrowed where the bytes are already in memory: this used to clone the whole
+/// main image (megabytes) per call.
+fn read_target_bytes<'a>(
+    state: &'a WinApiState,
+    full_path: &str,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    match locate_target(state, full_path)? {
+        Target::Memory(bytes) => Some(std::borrow::Cow::Borrowed(bytes)),
+        Target::Host(path) => std::fs::read(path).ok().map(std::borrow::Cow::Owned),
+    }
+}
+
+/// The raw `RT_VERSION` block of a PE image, or `None` when it has none.
+fn version_block_of(image: &[u8]) -> Option<std::sync::Arc<[u8]>> {
+    let plan = wie_pe::pe_map_plan_from_bytes(image).ok()?;
+    wie_pe::resources::parse_pe_version_resources(image, &plan.sections)
+        .into_iter()
+        .next()
+        .map(|resource| std::sync::Arc::from(resource.raw))
+}
+
+/// Load the raw version block of the guest file at `full_path`, through the
+/// per-session cache.
+fn load_version_block(state: &mut WinApiState, full_path: &str) -> Result<VersionFileOutcome> {
+    if kernel32::is_main_module_path(state, full_path) {
+        if let Some(entry) = state.file_io.version_blocks.get(MAIN_MODULE_CACHE_KEY) {
+            return Ok(entry.outcome());
+        }
+        let block = version_block_of(state.file_io.executable_file_bytes.as_slice());
+        let entry = CachedVersionBlock {
+            source: None,
+            len: 0,
+            modified: None,
+            block,
+        };
+        let outcome = entry.outcome();
+        state
+            .file_io
+            .version_blocks
+            .insert(MAIN_MODULE_CACHE_KEY.to_owned(), entry);
+        return Ok(outcome);
+    }
+
+    let host = match locate_target(state, full_path) {
+        None => return Ok(VersionFileOutcome::NotFound),
+        // Not cached: the guest can rewrite a virtual file, and there is no
+        // stamp to detect it.
+        Some(Target::Memory(bytes)) => {
+            return Ok(version_block_of(bytes).map_or(
+                VersionFileOutcome::NoVersionResource,
+                VersionFileOutcome::Block,
+            ));
+        }
+        Some(Target::Host(path)) => path,
+    };
+    // Stamp before reading: a cache hit must cost one `stat`, not a file read.
+    let Some((len, modified)) = file_stamp(&host) else {
+        return Ok(VersionFileOutcome::NotFound);
+    };
+    let key = full_path.to_ascii_lowercase();
+    if let Some(entry) = state.file_io.version_blocks.get(&key)
+        && entry.matches(Some(&host), len, modified)
+    {
+        return Ok(entry.outcome());
+    }
+    let Ok(bytes) = std::fs::read(&host) else {
+        return Ok(VersionFileOutcome::NotFound);
+    };
+    let entry = CachedVersionBlock {
+        source: Some(host),
+        len,
+        modified,
+        block: version_block_of(&bytes),
+    };
+    let outcome = entry.outcome();
+    state.file_io.version_blocks.insert(key, entry);
+    Ok(outcome)
+}
+
+/// `(length, modification time)` of the host file at `path`.
+fn file_stamp(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()))
 }
 
 /// Read the bytes of an open `CreateFile` handle (the `ByHandle` path).
-fn read_open_handle_bytes(state: &WinApiState, handle: u64) -> Option<Vec<u8>> {
+fn read_open_handle_bytes<'a>(
+    state: &'a WinApiState,
+    handle: u64,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
     let open = state.file_io.open_files.get(&handle)?;
     if !open.bytes.is_empty() {
-        return Some(open.bytes.clone());
+        return Some(std::borrow::Cow::Borrowed(&open.bytes));
     }
     let host = open.host_path.as_ref()?;
-    std::fs::read(host).ok()
-}
-
-/// Load the raw version block of the guest file at `full_path`.
-fn load_version_block(state: &WinApiState, full_path: &str) -> Result<VersionFileOutcome> {
-    let Some(bytes) = read_target_bytes(state, full_path) else {
-        return Ok(VersionFileOutcome::NotFound);
-    };
-    let Ok(plan) = wie_pe::pe_map_plan_from_bytes(&bytes) else {
-        // Not a parseable PE64: no version resource can exist.
-        return Ok(VersionFileOutcome::NoVersionResource);
-    };
-    let resource = wie_pe::resources::parse_pe_version_resources(&bytes, &plan.sections)
-        .into_iter()
-        .next();
-    Ok(match resource {
-        Some(r) => VersionFileOutcome::Block(r.raw),
-        None => VersionFileOutcome::NoVersionResource,
-    })
+    std::fs::read(host).ok().map(std::borrow::Cow::Owned)
 }
 
 /// Shared `GetFileVersionInfoSize*` tail: resolve, size, write the handle.
@@ -703,18 +834,12 @@ pub fn handle_get_file_version_info_by_handle_w(
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return return_zero(engine, "GetFileVersionInfoByHandleW");
     };
-    let Ok(plan) = wie_pe::pe_map_plan_from_bytes(&bytes) else {
+    // Same read as `load_version_block`; this handler used to carry its own
+    // copy of the parse-and-walk.
+    let Some(raw) = version_block_of(&bytes) else {
         state.process.last_error = ERROR_RESOURCE_DATA_NOT_FOUND;
         return return_zero(engine, "GetFileVersionInfoByHandleW");
     };
-    let Some(resource) = wie_pe::resources::parse_pe_version_resources(&bytes, &plan.sections)
-        .into_iter()
-        .next()
-    else {
-        state.process.last_error = ERROR_RESOURCE_DATA_NOT_FOUND;
-        return return_zero(engine, "GetFileVersionInfoByHandleW");
-    };
-    let raw = resource.raw;
     let raw_len = u64::try_from(raw.len()).unwrap_or(0);
     let ok = if data_va == 0 || raw_len > data_len {
         state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
@@ -827,7 +952,7 @@ fn install_file(
         return Ok(VIF_CANNOTCREATE);
     };
     match crate::vfs::create_host_file(&map.host)
-        .and_then(|_| std::fs::write(&map.host, &src_bytes))
+        .and_then(|_| std::fs::write(&map.host, src_bytes.as_ref()))
     {
         Ok(()) => Ok(0),
         Err(_) => Ok(VIF_CANNOTCREATE),
@@ -1001,5 +1126,47 @@ mod tests {
             },
             ..base
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn mounted_file_is_stamped_against_the_mount_and_revalidated() -> Result<()> {
+        let host = std::env::temp_dir().join(format!("wie-version-cache-{}", std::process::id()));
+        std::fs::write(&host, b"one")?;
+        let mut state = crate::state::tests::winapi_state_default();
+        state.file_io.host_file_mounts.push(crate::HostFileMount {
+            guest_path: r"C:\mounted.dll".to_owned(),
+            host_path: host.clone(),
+        });
+        load_version_block(&mut state, r"C:\mounted.dll")?;
+        std::fs::write(&host, b"three")?;
+        load_version_block(&mut state, r"C:\mounted.dll")?;
+        let cached = state
+            .file_io
+            .version_blocks
+            .get(r"c:\mounted.dll")
+            .map(|entry| (entry.source.clone(), entry.len));
+        std::fs::remove_file(&host)?;
+        let gone = load_version_block(&mut state, r"C:\mounted.dll")?;
+        assert_eq!(cached, Some((Some(host), 5)));
+        assert!(matches!(gone, VersionFileOutcome::NotFound));
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_file_is_not_cached() -> Result<()> {
+        let mut state = crate::state::tests::winapi_state_default();
+        state.file_io.virtual_files.push(crate::VirtualGuestFile {
+            guest_path: r"C:\virtual.dll".to_owned(),
+            bytes: b"not a PE".to_vec(),
+        });
+        let outcome = load_version_block(&mut state, r"C:\virtual.dll")?;
+        assert!(matches!(outcome, VersionFileOutcome::NoVersionResource));
+        assert!(state.file_io.version_blocks.is_empty());
+        Ok(())
     }
 }
