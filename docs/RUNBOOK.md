@@ -268,7 +268,7 @@ merely *mentions* a dead knob does not keep its row alive.
 | `WIE_CPU=vm` \| `jit` \| `iced` | CPU backend (default **vm** on Apple silicon, else `jit`; `vm` needs the hypervisor entitlement) |
 | `WIE_ROOT` / `--root` | Bottle root override for guest `C:\` (default: `~/Library/Application Support/WIE/bottle`) |
 | `WIE_DRIVE_D` / `--drive-d` | Host directory mounted as guest `D:\` (`auto` = host cwd) |
-| `WIE_GUEST_DLLS=<dir>` | Directory of Wine PE DLLs seeded into a bottle's `System32` (default: the checkout's `guest-dlls/wine`, filled by `./scripts/fetch.sh wine`) |
+| `WIE_GUEST_DLLS=<dir>` | Seed a bottle's `System32` from the DLLs in `<dir>` instead of the Wine DLLs embedded in `wie` |
 | `WIE_DLL_OVERRIDES="name=policy;..."` | Hybrid DLL boundary overrides (Wine syntax: `native`/`n`, `builtin`/`b`, `native,builtin`/`n,b`, `builtin,native`/`b,n`, `*` wildcard) |
 | `WIE_GUEST_ENV="NAME=VALUE;..."` | Inject environment variable pairs into the guest process |
 | `WIE_UI_LANGID` | Pin the guest Windows UI language (e.g. `0x409`, `en-US`, `fr`) |
