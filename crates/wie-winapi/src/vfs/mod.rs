@@ -10,6 +10,7 @@
 
 pub mod backend;
 pub mod encoding;
+mod guest_dlls;
 pub mod path;
 pub mod pick_mount;
 pub mod volume;
