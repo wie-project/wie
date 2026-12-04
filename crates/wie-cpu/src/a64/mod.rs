@@ -13,7 +13,8 @@
 //! | `rax`..`r15`, in encoding order | `x0`..`x15`, never spilled |
 //! | `xmm0`..`xmm15` | `v0`..`v15` |
 //! | CF ZF SF OF | `!C` `Z` `N` `V` |
-//! | — | `x16`..`x23`, `x30`, `v16` scratch; `sp` is the shadow return stack |
+//! | — | `x16`..`x23`, `x30`, `v16`..`v19`, `v22`, `v23` scratch; `sp` is the shadow return stack |
+//! | `ymm0`..`ymm15`, upper halves | a per-vCPU page (`vm::hv`), cleared by every VEX.128 write |
 //!
 //! Carry is stored **inverted**, the convention of AArch64 `subs`, so `cmp`
 //! needs no fix-up. Producers with the other convention add a `cfinv`, and only
@@ -52,17 +53,22 @@
 //! - Flushing the code cache must also clear the table and the shadow stack.
 
 mod asm;
+mod avx;
+mod avx2;
 mod crypto;
 mod flags;
 mod general;
 mod int;
 mod neon;
+mod pcmp;
 mod rmw;
 mod sse;
 mod sse_ext;
 mod state;
 mod translate;
 mod vector;
+mod vex;
+mod x87_ops;
 
 pub use translate::{Fetch, PRES, PTMP, TranslateError, Unit, translate, translate_from};
 
