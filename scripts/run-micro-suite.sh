@@ -303,7 +303,7 @@ run_suite() {
           fi
           rm -rf "$N2OUT_ROOT"
           ;;
-        dll_lifecycle.exe)
+        dll_lifecycle*.exe)
           # Twenty load/unload cycles with the CRT cost more stops than the cap.
           run_one "$exe" --app-dir "$OUT" --max-api 100000
           ;;
