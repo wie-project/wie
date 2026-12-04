@@ -54,6 +54,16 @@ mod locks;
 mod objects;
 mod threads;
 
+/// Finish the current pthread with the value in `RCX`: the last step of a
+/// `pthread_exit` that sent DLL thread detach notifications first.
+pub(crate) fn finish_after_detach(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut crate::WinApiState,
+) -> anyhow::Result<crate::WinApiHandlerResult> {
+    let value = engine.read_rcx()?;
+    threads::finish_thread(engine, state, value)
+}
+
 use ahash::HashMap;
 use ahash::HashMapExt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
