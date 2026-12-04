@@ -64,6 +64,14 @@ mod vector;
 
 pub use translate::{Fetch, PRES, PTMP, TranslateError, Unit, translate, translate_from};
 
+/// Encode an unconditional AArch64 `b #offset` (in 32-bit words), or `None` if
+/// `offset` exceeds the ±128 MiB range. Used to back-patch direct-branch lookup
+/// stubs once their target unit is translated.
+#[must_use]
+pub fn branch_word(offset_words: i64) -> Option<u32> {
+    asm::patch(asm::B, offset_words)
+}
+
 /// Translated code runs at **EL0**, so an address in the translator's own half
 /// is refused by the stage-1 `AP[1]` bit rather than by a test in front of every
 /// access (plan §11). Two things follow: a guest access needs no guard, and the

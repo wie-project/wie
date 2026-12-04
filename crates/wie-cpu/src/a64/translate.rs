@@ -94,6 +94,11 @@ pub struct Unit {
     /// Used by `drop_range` to detect when a dropped target still has an
     /// incoming direct branch from a surviving unit.
     pub cross_targets: SmallVec<[u64; 8]>,
+    /// `(target_guest_ip, stub_abs_word)` for each direct-branch lookup stub
+    /// emitted at the end of this unit. Once `target_guest_ip` is translated,
+    /// overwriting `stub_abs_word` with `b target_word` turns the 10-word
+    /// table probe into a single direct branch.
+    pub patch_sites: SmallVec<[(u64, usize); 8]>,
 }
 
 type GuardFixup = (usize, (Option<u32>, u16));
@@ -980,11 +985,17 @@ fn emit_unit(
         .collect();
     entries.sort_unstable_by_key(|&(ip, _)| ip);
 
+    let patch_sites: SmallVec<[(u64, usize); 8]> = stubs
+        .into_iter()
+        .map(|(target, stub)| (target, spec.at + stub))
+        .collect();
+
     Ok((
         Unit {
             entries,
             code: e.code,
             cross_targets,
+            patch_sites,
         },
         refused,
     ))
