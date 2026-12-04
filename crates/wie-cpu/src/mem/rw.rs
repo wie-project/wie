@@ -285,6 +285,22 @@ impl super::GuestMemory {
         Some(unsafe { (host_base_u as *mut u8).add(off_usize) })
     }
 
+    /// Fetch a full 4 KiB executable page in one permission check, for the VM
+    /// translator's per-page instruction cache. Returns `false` if any byte of
+    /// the page lacks execute permission or is unmapped.
+    pub(crate) fn fetch_exec_page(&self, page_va: u64, out: &mut [u8; 4096]) -> bool {
+        if self
+            .pages
+            .check_access(page_va, out.len(), protect::AccessKind::Execute)
+            .is_err()
+        {
+            return false;
+        }
+        self.backend
+            .fetch_into(page_va, out)
+            .is_ok_and(|got| got == out.len())
+    }
+
     /// Instruction fetch into a small stack buffer after SPC (execute permission).
     pub(crate) fn fetch_into(
         &self,
