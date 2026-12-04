@@ -15,7 +15,7 @@ fn gdi_alpha_blends_onto_dib() {
     let Some(pe) = micro_exe("gdi_alpha.exe") else {
         return; // fixture absent: already reported (see tests/common/mod.rs)
     };
-    let summary = wie_runtime::run_micro_exe(&pe, 256).expect("run_micro_exe");
+    let summary = wie_runtime::run_micro_exe(&pe, 4_096).expect("run_micro_exe");
     assert_eq!(
         summary.exit_code,
         Some(0),

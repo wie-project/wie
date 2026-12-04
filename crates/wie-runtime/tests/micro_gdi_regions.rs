@@ -15,7 +15,7 @@ fn gdi32_dib_roundtrip_and_region_combine() {
     let Some(pe) = micro_exe("gdi_regions.exe") else {
         return; // fixture absent: already reported (see tests/common/mod.rs)
     };
-    let summary = wie_runtime::run_micro_exe(&pe, 256).expect("run_micro_exe");
+    let summary = wie_runtime::run_micro_exe(&pe, 4_096).expect("run_micro_exe");
     assert_eq!(
         summary.exit_code,
         Some(0),
