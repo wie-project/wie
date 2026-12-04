@@ -249,7 +249,6 @@ pub use crate::kernel32::{
 };
 pub use crate::pthread::take_park;
 pub use crate::seh::{continue_pending, dispatch_hardware_fault};
-pub use crate::ucrt::{crt_data_import_va, is_ucrt_library};
 pub use crate::vfs::{
     VolumeConfig, effective_bottle_root, guest_parent, guest_path_to_host, host_path_to_guest,
     seed_default_skeleton,
