@@ -624,6 +624,21 @@ pub(super) fn vector_mov(rd: u32, rn: u32) -> u32 {
     0x4EA0_1C00 | (rn << 16) | (rn << 5) | rd
 }
 
+/// `dup vd.4s, vn.s[lane]`: broadcast one 32-bit lane across the vector.
+pub(super) fn vector_dup_s(rd: u32, rn: u32, lane: u32) -> u32 {
+    0x4E00_0400 | (((lane << 3) | 4) << 16) | (rn << 5) | rd
+}
+
+/// `ext vd.16b, vn.16b, vm.16b, #imm4`: byte-level extract/rotate across two vectors.
+pub(super) fn vector_ext(rd: u32, rn: u32, rm: u32, imm4: u32) -> u32 {
+    0x6E00_0000 | (rm << 16) | ((imm4 & 0xf) << 11) | (rn << 5) | rd
+}
+
+/// `rev64 vd.4s, vn.4s`: swap 32-bit lane pairs within each 64-bit half.
+pub(super) fn vector_rev64_s(rd: u32, rn: u32) -> u32 {
+    0x4EA0_0800 | (rn << 5) | rd
+}
+
 /// `ldr`/`str` of a D (8 bytes) or Q (16 bytes) register at `[rn, #index * size]`.
 pub(super) fn vector_mem(quad: bool, load: bool, rt: u32, rn: u32, index: u32) -> u32 {
     let base = if quad { 0x3D80_0000 } else { 0xFD00_0000 };
@@ -764,7 +779,16 @@ pub(super) fn b_cond(cond: Cond) -> u32 {
 }
 
 pub(super) fn cbnz(rt: u32) -> u32 {
-    0xB500_0000 | rt
+    cbnz_sized(true, rt)
+}
+
+pub(super) fn cbnz_sized(wide: bool, rt: u32) -> u32 {
+    0x3500_0000 | sf(wide) | rt
+}
+
+/// `tbz rt, #bit, +0`: branch when a bit is clear, patched by [`patch`].
+pub(super) fn tbz(rt: u32, bit: u32) -> u32 {
+    0x3600_0000 | ((bit >> 5) << 31) | ((bit & 31) << 19) | rt
 }
 
 /// `tbnz rt, #bit, +0`: branch when a bit is set, patched by [`patch`].
@@ -773,7 +797,11 @@ pub(super) fn tbnz(rt: u32, bit: u32) -> u32 {
 }
 
 pub(super) fn cbz(rt: u32) -> u32 {
-    0xB400_0000 | rt
+    cbz_sized(true, rt)
+}
+
+pub(super) fn cbz_sized(wide: bool, rt: u32) -> u32 {
+    0x3400_0000 | sf(wide) | rt
 }
 
 pub(super) fn hvc(code: u32) -> u32 {
