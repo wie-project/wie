@@ -15,8 +15,9 @@ use crate::memory::RuntimeMemoryLayout;
 use crate::mt_runtime::{LockWaitStats, OrderedState, ProcessConfig, lock_wait};
 use crate::trace::EntryTraceTermination;
 use anyhow::{Context, Result};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wie_cpu::{CodeHookOutcome, CpuEngine, CpuError, InvalidMemoryAccess, RunUntilHook};
 use wie_winapi::port::{
     HandlerContext, HostParkReason, WinApiControlSignal, WinApiId, WinApiState, resolve_cs_queue,
@@ -41,6 +42,40 @@ pub(crate) enum Step {
     ExitThread(u32),
     /// Hard stop with a session-level termination reason.
     Stop(EntryTraceTermination),
+}
+
+/// Longest stretch a parked `Sleep` goes without looking for process death.
+const SLEEP_SLICE: Duration = Duration::from_millis(50);
+
+/// Sleep for `duration`, cut short once `dying` holds: a thread in
+/// `Sleep(INFINITE)` must not outlive the process.
+pub(crate) fn sleep_unless(duration: Duration, mut dying: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while let Some(left) = duration.checked_sub(started.elapsed()) {
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(SLEEP_SLICE));
+        if dying() {
+            break;
+        }
+    }
+}
+
+/// One thread counted as inside guest code, for as long as this lives.
+struct RunningQuantum(Arc<AtomicUsize>);
+
+impl RunningQuantum {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for RunningQuantum {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Primary-specific behaviors injected into the shared quantum loop.
@@ -216,7 +251,7 @@ pub(crate) fn dispatch_worker_policy(
     _api_index: usize,
 ) -> Result<Step> {
     let st = &mut *guard;
-    if st.is_process_dying() {
+    if st.is_process_dying() || st.is_thread_stopping(st.active_tid()) {
         return Ok(Step::ExitThread(1));
     }
     if resolved.traits.exit_process() {
@@ -230,6 +265,7 @@ pub(crate) fn dispatch_worker_policy(
         st.flush_console();
         let code =
             u32::try_from(core.engine().read_rcx().unwrap_or(0) & u64::from(u32::MAX)).unwrap_or(0);
+        st.scheduler().set_exit_code(code);
         return Ok(Step::ExitThread(code));
     }
     match core.run_handler(st, resolved) {
@@ -505,6 +541,7 @@ impl<'a> QuantumCore<'a> {
         // SetLastError stubs observe this thread's value during the upcoming
         // quantum — the engine's GS base binds the slot to this thread's own
         // TEB page (the primary's fixed `GS_BASE`; a worker's `PerThreadTeb`).
+        let running;
         {
             let mut st = lock_wait(self.winapi, self.lock_wait_stats);
             if st.active_tid() != self.tid {
@@ -518,6 +555,9 @@ impl<'a> QuantumCore<'a> {
             if let Some(step) = hooks.on_activated(self, &mut st)? {
                 return Ok(step);
             }
+            // Counted under the lock that a process exit is claimed under, so
+            // the exiting thread sees every quantum that can still run.
+            running = RunningQuantum::enter(st.scheduler().guest_running());
             let active_last_error = st.active_last_error();
             st.set_last_error(active_last_error);
             st.publish_last_error_to_guest(self.engine);
@@ -555,6 +595,7 @@ impl<'a> QuantumCore<'a> {
             self.config.layout.fake_api.base,
             self.fake_api_end,
         );
+        drop(running);
         if let Some(t0) = emu_t0 {
             hooks.on_emu_time(self, t0.elapsed().as_nanos());
         }
@@ -838,7 +879,11 @@ impl<'a> QuantumCore<'a> {
                 // `wie_winapi::idle`, shared with the in-handler `Sleep(0)`
                 // yield.
                 drain();
-                std::thread::sleep(sleep_park_duration(milliseconds));
+                let winapi = self.winapi;
+                let stats = self.lock_wait_stats;
+                sleep_unless(sleep_park_duration(milliseconds), || {
+                    Self::process_dying(winapi, stats)
+                });
                 Some(0)
             }
             HostParkReason::WaitMultiple => {

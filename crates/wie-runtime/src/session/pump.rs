@@ -398,6 +398,24 @@ impl<'a> SessionPumpHooks<'a> {
 }
 
 impl QuantumHooks for SessionPumpHooks<'_> {
+    fn on_activated(
+        &mut self,
+        _core: &mut QuantumCore<'_>,
+        st: &mut WinApiState,
+    ) -> Result<Option<Step>> {
+        // A worker called `ExitProcess`: the primary runs no more guest code
+        // and ends the session with that code once the worker has finished.
+        if let Some(code) = st.worker_exit_code() {
+            return Ok(Some(Step::Stop(EntryTraceTermination::ExitProcess {
+                code,
+            })));
+        }
+        if st.is_thread_stopping(st.active_tid()) {
+            return Ok(Some(Step::Park(HostParkReason::PthreadWait)));
+        }
+        Ok(None)
+    }
+
     fn prepare_quantum(&mut self, core: &mut QuantumCore<'_>) -> Result<usize> {
         let index = *self.next_api_index;
         *self.next_api_index = self
@@ -763,6 +781,11 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             }
         }
 
+        // A worker is exiting the process: this call is never dispatched, and
+        // the next activation parks the primary.
+        if guard.is_thread_stopping(guard.active_tid()) {
+            return Ok(Step::Next);
+        }
         if resolved.traits.exit_process()
             && wie_winapi::dll_lifecycle::process_exiting(core.engine(), &mut guard)?
         {
@@ -1733,7 +1756,10 @@ impl super::RuntimeSession {
                             // park, not after it: sleep is the guest giving up
                             // the CPU, so a spawn waiting on it may as well run.
                             drop(self.process.drain_spawns());
-                            std::thread::sleep(wie_winapi::port::sleep_park_duration(milliseconds));
+                            crate::quantum::sleep_unless(
+                                wie_winapi::port::sleep_park_duration(milliseconds),
+                                || self.process.with_winapi_ref(winapi_is_dying),
+                            );
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             self.process.with_mut(|eng, st| {
