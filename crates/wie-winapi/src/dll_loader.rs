@@ -293,18 +293,12 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
     })
 }
 
-/// Map Windows CRT API-sets and legacy CRT names to `ucrtbase.dll` when no
-/// dedicated file with the exact name exists on disk.
+/// Map the CRT API-sets, which have no file of their own, to `ucrtbase.dll`.
 fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
     if normalized_name == "ucrtbase.dll" {
         return None;
     }
-    if normalized_name.starts_with("api-ms-win-crt-")
-        || normalized_name == "ucrtbased.dll"
-        || normalized_name == "msvcrt.dll"
-        || normalized_name.starts_with("msvcr1")
-        || normalized_name.starts_with("vcruntime140")
-    {
+    if normalized_name.starts_with("api-ms-win-crt-") || normalized_name == "ucrtbased.dll" {
         Some("ucrtbase.dll")
     } else {
         None
