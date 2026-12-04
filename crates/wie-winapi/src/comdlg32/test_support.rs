@@ -99,6 +99,7 @@ pub(crate) fn test_state() -> WinApiState {
                 crate::dll_loader::REAL_MODULE_HANDLE_BASE,
             ),
             host_exports: ahash::HashMap::new(),
+            lifecycle: Default::default(),
         },
     }
 }
