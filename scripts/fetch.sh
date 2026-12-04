@@ -12,6 +12,7 @@
 #   notepad   — katahiromz/RNotepad               [git + cmake + mingw-w64]
 #   doomretro — DOOM Retro win64 build (SDL2/GL)  [curl + unzip]
 #   freedoom  — FreeDoom IWADs for it             [curl + unzip]
+#   wine      — Wine's CRT DLLs into guest-dlls/  [curl + mingw-w64]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,6 +23,13 @@ DEST="$ROOT/real_exes"
 # which is the same reason the micro-exes are tracked in git and these are not.
 DOOMRETRO_VERSION=6.3
 FREEDOOM_VERSION=0.13.0
+
+# Wine's PE builds of the C and C++ runtimes, from WineHQ's Debian package. They
+# are LGPL-2.1 (source: https://dl.winehq.org/wine/source/) and gitignored.
+WINE_VERSION=11.0.0.0~bookworm-1
+WINE_SHA256=e9c3d15171cd8d3bb164d742cdab7af43c0159dd8a91cd7ef237c7e5c8259675
+WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
+  msvcr71 msvcp71 msvcr100 msvcp100 msvcr110 msvcp110 msvcr120 msvcp120)
 
 usage() {
   # The comment block above, minus the shebang and the `set -eu` line that ends
@@ -323,6 +331,33 @@ fetch_freedoom() {
 }
 
 # ------------------------------------------------------------------ main
+# ------------------------------------------------------------------- Wine
+fetch_wine() {
+  local force="${1:-}" out="$ROOT/guest-dlls/wine" tmp dll
+  local deb="wine-stable-amd64_${WINE_VERSION}_amd64.deb"
+  if [[ -f "$out/ucrtbase.dll" && "$force" != "--force" ]]; then
+    echo "Wine DLLs already present in $out (pass --force to re-fetch)"
+    return
+  fi
+  tmp="$(mktemp -d)"
+  curl -fL -o "$tmp/$deb" \
+    "https://dl.winehq.org/wine-builds/debian/pool/main/w/wine/$deb"
+  echo "$WINE_SHA256  $tmp/$deb" | shasum -a 256 -c -
+  (cd "$tmp" && ar x "$deb" data.tar.xz)
+  mkdir -p "$tmp/x" "$out"
+  local members=()
+  for dll in "${WINE_DLLS[@]}"; do
+    members+=("./opt/wine-stable/lib/wine/x86_64-windows/$dll.dll")
+  done
+  tar -xf "$tmp/data.tar.xz" -C "$tmp/x" "${members[@]}"
+  for dll in "${WINE_DLLS[@]}"; do
+    x86_64-w64-mingw32-strip --strip-debug \
+      -o "$out/$dll.dll" "$tmp/x/opt/wine-stable/lib/wine/x86_64-windows/$dll.dll"
+  done
+  rm -rf "$tmp"
+  echo "installed ${#WINE_DLLS[@]} DLLs into $out"
+}
+
 main() {
   local app="${1:-}"
   local force=""
@@ -342,6 +377,7 @@ main() {
       echo "  notepad  — katahiromz/RNotepad               [git + cmake + mingw-w64]"
       echo "  doomretro — DOOM Retro v$DOOMRETRO_VERSION win64 (SDL2/GL)  [curl + unzip]"
       echo "  freedoom — FreeDoom v$FREEDOOM_VERSION IWADs (freedoom1/2.wad)  [curl + unzip]"
+      echo "  wine     — Wine $WINE_VERSION CRT DLLs into guest-dlls/wine  [curl + mingw-w64]"
       echo
       echo "Fetch one:  ./scripts/fetch.sh <app>"
       exit 0
@@ -357,6 +393,9 @@ main() {
       ;;
     doomretro | doom)
       fetch_doomretro "$force"
+      ;;
+    wine)
+      fetch_wine "$force"
       ;;
     freedoom | freedoom2)
       fetch_freedoom "$force"
