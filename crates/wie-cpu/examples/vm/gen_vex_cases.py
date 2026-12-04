@@ -148,6 +148,11 @@ for p in ("pcmpistri","vpcmpistri"):
     for imm in (0x40,0x42,0x41,0x43,0x15):
         add(f"{p} xmm1,xmm2,{imm}"); add(f"{p} xmm2,xmm1,{imm}"); add(f"{p} xmm0,xmm0,{imm}"); add(f"{p} xmm1,[rsi+16],{imm}")
 
+# Packed doubles narrowed to half the width, from 32 bytes.
+for m in "vcvtpd2ps vcvtpd2dq vcvttpd2dq".split():
+    add(f"{m} xmm3,ymm1"); add(f"{m} xmm1,ymm1"); add(f"{m} xmm3,YMMWORD PTR [rsi+32]")
+    add(f"{m} xmm3,XMMWORD PTR [rsi+16]")
+
 open("t.s","w").write(".intel_syntax noprefix\n"+"\n".join(lines)+"\n")
 subprocess.check_call(["x86_64-w64-mingw32-as","t.s","-o","t.o"])
 out=subprocess.check_output(["x86_64-w64-mingw32-objdump","-d","-M","intel","t.o"]).decode()
@@ -199,6 +204,49 @@ for label,val in (("number",[f"fld {Q}[rsi]"]),("zero",["fldz"]),("minus zero",[
     x.append(seq(f"fxam {label}",["fninit"]+val+["fxam"]+out+[f"fstp {Q}[rsi+16]"]))
 for cc in ("fcmovb","fcmove","fcmovbe","fcmovnb","fcmovne","fcmovnbe"):
     x.append(seq(cc,two+["cmp rax,rcx",f"{cc} st,st(1)"]+pop))
+# The transcendentals: operands from the buffer, from raw register bits, and
+# with the exponent forced into the ranges that matter.
+def from_bits(reg, slot, exponent=None):
+    body=[]
+    if exponent is not None:
+        body+=["mov rdx,0x800fffffffffffff",f"and {reg},rdx",f"mov rdx,0x{exponent:03x}0000000000000",f"or {reg},rdx"]
+    return body+[f"mov [rsi+{slot}],{reg}",f"fld {Q}[rsi+{slot}]"]
+specials={"zero":["fldz"],"minus zero":["fldz","fchs"],"inf":inf,"minus inf":inf+["fchs"],"one":["fld1"],"minus one":["fld1","fchs"],
+    "denormal":["mov [rsi+56],ecx","mov DWORD PTR [rsi+60],0",f"fld {Q}[rsi+56]"],
+    "nan":["mov DWORD PTR [rsi+60],0x7ff80000","mov [rsi+56],ecx",f"fld {Q}[rsi+56]"],
+    "signalling nan":["mov DWORD PTR [rsi+60],0xfff00000","mov DWORD PTR [rsi+56],1",f"fld {Q}[rsi+56]"],
+    "number":[f"fld {Q}[rsi]"]}
+keep=[f"fstp {Q}[rsi+16]"]
+for op in ("fsin","fcos","f2xm1"):
+    x.append(seq(op,["fninit",f"fld {Q}[rsi]",op]+out+keep))
+    x.append(seq(f"{op} bits",["fninit"]+from_bits("rax",56)+[op]+out+keep))
+    for e in (0x3c0,0x3fc,0x3fe,0x400,0x408,0x420,0x43d,0x43e):
+        x.append(seq(f"{op} exponent {e:x}",["fninit"]+from_bits("rax",56,e)+[op]+out+keep))
+    for label,val in specials.items():
+        x.append(seq(f"{op} {label}",["fninit"]+val+[op]+out+keep))
+for op in ("fyl2x","fyl2xp1"):
+    x.append(seq(op,two+[op]+out+keep))
+    x.append(seq(f"{op} bits",["fninit"]+from_bits("rcx",48)+from_bits("rax",56)+[op]+out+keep))
+    for e in (0x001,0x3c0,0x3fc,0x3fd,0x3fe,0x3ff,0x410):
+        x.append(seq(f"{op} exponent {e:x}",["fninit",f"fld {Q}[rsi+8]","and rax,0x7fffffff","shl rax,16"]+from_bits("rax",56,e)+[op]+out+keep))
+    for label,y in specials.items():
+        for label2,val in specials.items():
+            x.append(seq(f"{op} {label2} times {label}",["fninit"]+y+val+[op]+out+keep))
+# MMX, which shares its storage with the x87 stack.
+show=["movq [rsi+16],mm0","movq [rsi+24],mm1","emms"]+out
+load=["fninit","movq mm0,QWORD PTR [rsi]","movq mm1,QWORD PTR [rsi+8]"]
+for label,body in (("movd from register",["movd mm0,eax"]),("movd from memory",["movd mm1,DWORD PTR [rsi+4]"]),
+    ("movd to register",["movd ecx,mm1"]),("movd to memory",["movd DWORD PTR [rsi+32],mm1"]),
+    ("movq between",["movq mm0,mm1"]),("movq from register",["movq mm1,rax"]),("movq to register",["movq rcx,mm1"]),
+    ("movq unaligned",["movq mm0,QWORD PTR [rsi+3]","movq QWORD PTR [rsi+35],mm0"]),
+    ("punpckhdq",["punpckhdq mm0,mm1"]),("punpckhdq itself",["punpckhdq mm0,mm0"]),("punpckhdq memory",["punpckhdq mm1,QWORD PTR [rsi+32]"]),
+    ("femms",["femms"]),("emms",["emms"])):
+    x.append(seq(f"mmx {label}",load+body+out+show))
+# `lods` with each override; `gs` and `fs` add a base, here the data page.
+for prefix,offset in (("0x65",True),("0x64",True),("0x36",False),("0x2e",False)):
+    for label,op in (("lodsb",".byte {p},0xac"),("lodsd",".byte {p},0xad"),("lodsq",".byte {p},0x48,0xad"),("rep lodsd",".byte {p},0xf3,0xad")):
+        body=["and ecx,7"]+(["and esi,0x3f"] if offset else [])+[op.format(p=prefix)]
+        x.append(seq(f"{label} prefix {prefix}",body))
 t=open("cases_vex.rs").read().rstrip()
 assert t.endswith("];")
 open("cases_vex.rs","w").write(t[:-2]+"".join(x)+"];\n")
