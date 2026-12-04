@@ -24,8 +24,9 @@ DEST="$ROOT/real_exes"
 DOOMRETRO_VERSION=6.3
 FREEDOOM_VERSION=0.13.0
 
-# Wine's PE builds of the C and C++ runtimes, from WineHQ's Debian package. They
-# are LGPL-2.1 (source: https://dl.winehq.org/wine/source/) and gitignored.
+# Wine's PE builds of the C and C++ runtimes, from WineHQ's Debian package. The
+# build embeds them in `wie`; they are gitignored. LGPL-2.1-or-later, see
+# THIRD_PARTY.md.
 WINE_VERSION=11.0.0.0~bookworm-1
 WINE_SHA256=e9c3d15171cd8d3bb164d742cdab7af43c0159dd8a91cd7ef237c7e5c8259675
 WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
