@@ -15,6 +15,8 @@
 //! Reachability rather than per-edge counts keeps import cycles unloadable.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use wie_cpu::CpuEngine;
@@ -49,6 +51,12 @@ const THREAD_ATTACH_OP: &str = "__wie_dll_thread_attach";
 const THREAD_DETACH_OP: &str = "__wie_dll_thread_detach";
 const LOADED_OP: &str = "__wie_dll_loaded";
 const LOAD_FAILED_OP: &str = "__wie_dll_load_failed";
+const PROCESS_DETACH_OP: &str = "__wie_dll_process_detach";
+const PTHREAD_FINISH_OP: &str = "__wie_dll_pthread_finish";
+
+/// How long a process exit waits for the other threads to leave guest code. A
+/// quantum is far shorter; this only bounds a thread that never ends one.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Offsets from the frame base.
 const FRAME_SIZE: u64 = 0x28;
@@ -76,8 +84,8 @@ pub struct DllLifecycle {
     /// Loads whose attach calls are running, by token.
     loads: HashMap<u64, PendingLoad>,
     next_token: u64,
-    /// The process detach notifications have started.
-    exiting: bool,
+    /// Threads whose `ExitProcess` was already sent through the routine.
+    exit_requests: HashSet<u32>,
 }
 
 /// A `LoadLibrary` between its first attach call and its last.
@@ -560,21 +568,57 @@ pub(crate) fn handle_thread_notification(
     }
 }
 
-/// The guest is at `ExitProcess(RCX)`. True when process detach notifications
-/// now run first, newest module first, ending in `ExitProcess` again.
+/// The guest is at `ExitProcess(RCX)`. True when the process detach runs
+/// first: the thread takes the loader lock (waiting for its holder), stops the
+/// other threads, calls every `DllMain` newest first and calls `ExitProcess`
+/// again.
 pub fn process_exiting(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<bool> {
-    let lifecycle = &state.module_state.lifecycle;
-    if lifecycle.exiting || lifecycle.attached.is_empty() {
+    let tid = state.kernel.threads.current_tid();
+    let lifecycle = &mut state.module_state.lifecycle;
+    if lifecycle.attached.is_empty() || !lifecycle.exit_requests.insert(tid) {
         return Ok(false);
     }
-    state.module_state.lifecycle.exiting = true;
-    let mut calls: Vec<Call> = state
+    let code = engine.read_rcx()?;
+    let cs = loader_lock(engine, state)?;
+    // The lock is never given back: nothing loads or notifies after this.
+    let calls = [
+        Call::new(host_api(state, "EnterCriticalSection")?, [cs, 0, 0, 0]),
+        Call::new(host_api(state, PROCESS_DETACH_OP)?, [0; 4]),
+        Call::new(host_api(state, "ExitProcess")?, [code, 0, 0, 0]),
+    ];
+    let stack = engine.read_rsp()?;
+    enter(engine, state, stack, &calls, 0, OnFailure::default())?;
+    Ok(true)
+}
+
+/// Routine export, run under the loader lock: stop the other threads, then send
+/// the process detach notifications.
+pub(crate) fn handle_process_detach(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let tid = ctx.state.kernel.threads.current_tid();
+    let waited = ctx.state.kernel.sync.claim_exit(tid);
+    if ctx
+        .state
+        .kernel
+        .sync
+        .guest_running()
+        .load(Ordering::Acquire)
+        > 0
+        && waited < STOP_TIMEOUT
+    {
+        // Runs again once the quanta in flight have had time to end.
+        return Err(crate::WinApiControlSignal::HostPark {
+            reason: crate::HostParkReason::PthreadWait,
+        }
+        .into());
+    }
+    let calls: Vec<Call> = ctx
+        .state
         .module_state
         .lifecycle
         .attached
         .iter()
         .rev()
-        .filter_map(|name| state.module_state.loaded_modules.get(name))
+        .filter_map(|name| ctx.state.module_state.loaded_modules.get(name))
         .map(|module| {
             Call::new(
                 module.image_base.wrapping_add(module.entry_rva),
@@ -587,16 +631,42 @@ pub fn process_exiting(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> R
             )
         })
         .collect();
-    let code = engine.read_rcx()?;
-    calls.push(Call::new(host_api(state, "ExitProcess")?, [code, 0, 0, 0]));
-    // Taken when free; a holder never gets to run its notifications again, so
-    // exit does not wait for it.
-    let cs = loader_lock(engine, state)?;
+    if calls.is_empty() {
+        ctx.finish(0)
+    } else {
+        tail_call(ctx, &calls, 0, OnFailure::default())
+    }
+}
+
+/// A pthread is about to finish with `value`, its destructors done. Returns the
+/// handler result that sends the thread detach notifications before finishing
+/// it, when any are owed.
+pub(crate) fn pthread_exiting(
+    engine: &mut dyn CpuEngine,
+    state: &mut WinApiState,
+    value: u64,
+) -> Result<Option<WinApiHandlerResult>> {
     let tid = state.kernel.threads.current_tid();
-    let _held = try_enter_critical_section_guest(engine, cs, tid)?;
-    let stack = engine.read_rsp()?;
+    if !state.module_state.lifecycle.live_threads.remove(&tid)
+        || state.module_state.lifecycle.attached.is_empty()
+    {
+        return Ok(None);
+    }
+    let mut calls = thread_notification(engine, state, THREAD_DETACH_OP)?;
+    calls.push(Call::new(
+        host_api(state, PTHREAD_FINISH_OP)?,
+        [value, 0, 0, 0],
+    ));
+    // The last row never returns, so any aligned spot below the stack serves.
+    let stack = (engine.read_rsp()? & !0xf)
+        .checked_sub(8)
+        .context("thread stack underflow")?;
+    engine.mem_write(stack, &0_u64.to_le_bytes())?;
     enter(engine, state, stack, &calls, 0, OnFailure::default())?;
-    Ok(true)
+    Ok(Some(WinApiHandlerResult {
+        return_address: engine.read_rip()?,
+        return_value: 0,
+    }))
 }
 
 /// The fake address of a kernel32 export, for the routine to call.

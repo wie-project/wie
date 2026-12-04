@@ -7,7 +7,7 @@
 use ahash::HashMap;
 use ahash::HashMapExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -103,6 +103,13 @@ pub struct SyncState {
     pub watch_handles: HashMap<u64, Arc<DirectoryWatchObject>>,
     /// Process is dying (`ExitProcess`); workers should stop.
     pub process_dying: bool,
+    /// The thread running the process exit, and when it claimed it. Every
+    /// other thread stops before its next quantum or API call.
+    pub(crate) exit_owner: Option<(u32, Instant)>,
+    /// Code of an `ExitProcess` called by a worker, for the primary to report.
+    pub(crate) exit_code: Option<u32>,
+    /// Threads currently inside a guest quantum.
+    pub(crate) guest_running: Arc<AtomicUsize>,
     /// Per-module function tables (image_base → sorted Vec of RuntimeFunction).
     /// Used by `RtlLookupFunctionEntry` to find unwind info for a given RIP.
     /// Seeded by the runtime at session init (`parse_pdata`).
@@ -147,6 +154,9 @@ impl SyncState {
             multi_wait: HashMap::new(),
             watch_handles: HashMap::new(),
             process_dying: false,
+            exit_owner: None,
+            exit_code: None,
+            guest_running: Arc::new(AtomicUsize::new(0)),
             function_tables: HashMap::new(),
             process_by_pid: HashMap::new(),
             next_child_pid: FIRST_CHILD_PID,
@@ -375,6 +385,42 @@ impl SyncState {
     // them without handing out `&mut SyncState`. The table lives in
     // `crate::port`'s docs; the implementations live here, next to the state
     // they mutate.
+
+    /// Give the process exit to `tid` unless another thread has it. Returns how
+    /// long ago it was claimed.
+    pub(crate) fn claim_exit(&mut self, tid: u32) -> Duration {
+        let (_, since) = *self.exit_owner.get_or_insert((tid, Instant::now()));
+        since.elapsed()
+    }
+
+    /// Whether `tid` must stop because another thread is exiting the process.
+    #[must_use]
+    pub fn stops_thread(&self, tid: u32) -> bool {
+        self.exit_owner.is_some_and(|(owner, _)| owner != tid)
+    }
+
+    /// Whether `tid` is the thread exiting the process.
+    #[must_use]
+    pub(crate) fn exits_process(&self, tid: u32) -> bool {
+        self.exit_owner.is_some_and(|(owner, _)| owner == tid)
+    }
+
+    /// Record the exit code a worker passed to `ExitProcess`.
+    pub fn set_exit_code(&mut self, code: u32) {
+        self.exit_code.get_or_insert(code);
+    }
+
+    /// The exit code a worker passed to `ExitProcess`, if one did.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<u32> {
+        self.exit_code
+    }
+
+    /// Counter of threads inside a guest quantum.
+    #[must_use]
+    pub fn guest_running(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.guest_running)
+    }
 
     /// `ExitProcess` has been requested; workers must stop.
     pub fn mark_process_dying(&mut self) {
