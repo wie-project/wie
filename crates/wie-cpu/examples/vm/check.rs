@@ -67,6 +67,32 @@ impl Random {
         }
     }
 
+    /// Sixteen bytes of `a`, `b` and the occasional terminator.
+    fn text(&mut self) -> u128 {
+        (0..16).fold(0, |v, i| {
+            let byte = match self.next() % 12 {
+                0 => 0,
+                n if n < 8 => b'a',
+                _ => b'b',
+            };
+            v | u128::from(byte) << (8 * i)
+        })
+    }
+
+    /// [`Random::text`] in 16-bit elements, with the occasional `0xffff`.
+    fn wide_text(&mut self) -> u128 {
+        (0..8).fold(0, |v, i| {
+            let unit: u16 = match self.next() % 12 {
+                0 => 0,
+                1 => 0xffff,
+                n if n < 8 => 0x61,
+                n if n < 10 => 0x62,
+                _ => 0x161,
+            };
+            v | u128::from(unit) << (16 * i)
+        })
+    }
+
     /// A double for what tells the orderings apart: NaN, both zeroes, a value
     /// that repeats, and ordinary ones.
     fn double_or_special(&mut self) -> u64 {
@@ -151,10 +177,13 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
         // Packed-integer ops name `xmm` too, but their lanes are integers: a
         // double's bit pattern would leave most of the state untested.
         // x87 cases read doubles and integers out of the buffer.
-        let floating = name.contains("xmm") && !name.starts_with('p') || name.starts_with("fld ");
+        // A VEX name classifies like its legacy twin: drop the `v`.
+        let base = name.strip_prefix('v').unwrap_or(name);
+        let floating = (name.contains("xmm") || name.contains("ymm")) && !base.starts_with('p')
+            || name.starts_with("fld ");
         // Single-precision inputs: the `ss`/`ps` forms and what converts from
         // them.
-        let mnemonic = name.split(' ').next().unwrap_or_default();
+        let mnemonic = base.split(' ').next().unwrap_or_default();
         let single = mnemonic.ends_with("ss")
             || mnemonic.ends_with("ps") && mnemonic != "cvtdq2ps"
             || mnemonic.starts_with("cvtps")
@@ -242,9 +271,11 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 }
             }
             // The comparisons and `min`/`max` have to see NaN and zeroes.
-            let ordering = ["cmpsd", "cmppd", "min", "max", "comisd", "ucomisd"]
-                .iter()
-                .any(|prefix| mnemonic.starts_with(prefix))
+            let ordering = [
+                "cmpsd", "cmppd", "min", "max", "comisd", "ucomisd", "fm", "fnm", "fld x87",
+            ]
+            .iter()
+            .any(|prefix| base.starts_with(prefix))
                 && !single;
             let mut xmm = [0_u128; 16];
             for value in &mut xmm {
@@ -257,15 +288,46 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                     u128::from(random.double()) | u128::from(random.double()) << 64
                 };
             }
+            // The upper halves of the `ymm`s, which a VEX form reads, preserves
+            // or clears: random data, so a form that forgets either shows.
+            let mut ymm_hi = [0_u128; 16];
+            for value in &mut ymm_hi {
+                *value = if single {
+                    (0..4).fold(0, |v, lane| v | u128::from(random.single()) << (32 * lane))
+                } else if ordering {
+                    u128::from(random.double_or_special())
+                        | u128::from(random.double_or_special()) << 64
+                } else {
+                    u128::from(random.double()) | u128::from(random.double()) << 64
+                };
+            }
             if round % 4 == 0 {
                 xmm[1] = xmm[0];
+                ymm_hi[1] = ymm_hi[0];
+            }
+            // The string compares need terminators and repeats to say anything:
+            // a three-symbol alphabet makes both common.
+            let strings = base.starts_with("pcmpistr");
+            // The immediate's low bit picks 16-bit elements.
+            let words = [",65", ",67", ",21"].iter().any(|imm| name.ends_with(imm));
+            let text = |random: &mut Random| {
+                if words {
+                    random.wide_text()
+                } else {
+                    random.text()
+                }
+            };
+            if strings {
+                for value in &mut xmm {
+                    *value = text(&mut random);
+                }
             }
             // A register-count shift takes the low 64 bits of its source as the
             // count for every lane, and a random word is almost always past the
             // lane width; a small span straddles it, so the shift itself and
             // its saturation are both exercised.
             let shift_by_xmm = matches!(
-                name.split(' ').next(),
+                base.split(' ').next(),
                 Some("psllw" | "pslld" | "psllq" | "psrlw" | "psrld" | "psrlq" | "psraw" | "psrad")
             ) && name.ends_with(",xmm1");
             if shift_by_xmm {
@@ -284,6 +346,36 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 };
                 *chunk = value.to_le_bytes();
             }
+            if strings {
+                for chunk in buffer.as_chunks_mut::<16>().0 {
+                    *chunk = text(&mut random).to_le_bytes();
+                }
+            }
+            // A per-lane shift count past the lane width says nothing, so the
+            // counts straddle it.
+            if ["psllv", "psrlv", "psrav"]
+                .iter()
+                .any(|p| base.starts_with(p))
+            {
+                let wide = base.split(' ').next().is_some_and(|m| m.ends_with('q'));
+                let count = |random: &mut Random| {
+                    (0..4).fold(0_u128, |v, i| {
+                        let lane = match (wide, i % 2) {
+                            (true, 1) => 0,
+                            (true, _) => random.next() % 80,
+                            _ => random.next() % 40,
+                        };
+                        v | u128::from(lane) << (32 * i)
+                    })
+                };
+                for i in 0..3 {
+                    xmm[i] = count(&mut random);
+                    ymm_hi[i] = count(&mut random);
+                }
+                for chunk in buffer.as_chunks_mut::<16>().0 {
+                    *chunk = count(&mut random).to_le_bytes();
+                }
+            }
             let flags = random.next();
             let (cf, zf, sf, of) = (flags & 1, flags >> 1 & 1, flags >> 2 & 1, flags >> 3 & 1);
             // Carry is stored inverted.
@@ -291,7 +383,17 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
 
             engine.vm.bytes(DATA, BUF_LEN).copy_from_slice(&buffer);
             engine.vm.write_u64(GUEST_STACK_TOP - 8, EXIT_ADDRESS);
-            let out = engine.run(at, &Registers { gpr, xmm, nzcv, ..Registers::default() });
+            engine.vm.set_ymm_hi(&ymm_hi);
+            let out = engine.run(
+                at,
+                &Registers {
+                    gpr,
+                    xmm,
+                    nzcv,
+                    ..Registers::default()
+                },
+            );
+            let got_hi = engine.vm.ymm_hi();
 
             iced.mem_write(DATA, &buffer).map_err(err)?;
             iced.mem_write(GUEST_STACK_TOP - 8, &EXIT_ADDRESS.to_le_bytes())
@@ -302,6 +404,9 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
             }
             for (i, &value) in xmm.iter().enumerate() {
                 regs.set_xmm_at(i, value);
+            }
+            for (i, &value) in ymm_hi.iter().enumerate() {
+                regs.set_ymm_hi_at(i, value);
             }
             regs.rip = at;
             regs.rflags =
@@ -333,11 +438,20 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 }
                 continue;
             }
-            let out = out.map_err(|e| format!("{name}: {e}"))?;
+            let out = match out {
+                Ok(out) => out,
+                // One untranslated form must not hide the verdict on the rest.
+                Err(e) => {
+                    failures += 1;
+                    println!("FAIL {name} (round {round}): {e}");
+                    break;
+                }
+            };
 
             let want = iced.regs();
             let want_gpr: [u64; 16] = std::array::from_fn(|i| want.gpr(i));
             let want_xmm: [u128; 16] = std::array::from_fn(|i| want.xmm_at(i));
+            let want_hi: [u128; 16] = std::array::from_fn(|i| want.ymm_hi_at(i));
             let want_nzcv = u64::from(want.flag(Rflags::SF)) << 31
                 | u64::from(want.flag(Rflags::ZF)) << 30
                 | u64::from(!want.flag(Rflags::CF)) << 29
@@ -361,7 +475,12 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
             let shadow_same = (got_shadow ^ want_shadow) & 0b111 == 0;
             let flags_same = (out.nzcv ^ want_nzcv) & case.defined == 0 && shadow_same;
 
-            if out.gpr != want_gpr || out.xmm != want_xmm || !flags_same || !memory_same {
+            if out.gpr != want_gpr
+                || out.xmm != want_xmm
+                || got_hi != want_hi
+                || !flags_same
+                || !memory_same
+            {
                 failures += 1;
                 println!("FAIL {name} (round {round}), flags in {nzcv:#010x}");
                 for i in 0..16 {
@@ -369,6 +488,12 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                         println!(
                             "  r{i}: vm {:#x} iced {:#x} (in {:#x})",
                             out.gpr[i], want_gpr[i], gpr[i]
+                        );
+                    }
+                    if got_hi[i] != want_hi[i] {
+                        println!(
+                            "  ymm{i} high: vm {:#x} iced {:#x} (in {:#x})",
+                            got_hi[i], want_hi[i], ymm_hi[i]
                         );
                     }
                     if out.xmm[i] != want_xmm[i] {
@@ -444,6 +569,7 @@ pub(crate) fn run(vm: Vm) -> Result<(), String> {
             .iter()
             .chain(crate::cases_int::INT_CASES)
             .chain(crate::cases_state::STATE_CASES)
+            .chain(crate::cases_vex::VEX_CASES)
             .map(|&(name, code, defined)| Case {
                 name: name.to_owned(),
                 code: code.to_vec(),
