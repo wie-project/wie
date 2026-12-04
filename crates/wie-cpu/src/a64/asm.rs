@@ -223,6 +223,26 @@ pub(super) fn logic(wide: bool, op: Logic, rd: u32, rn: u32, rm: u32) -> u32 {
     0x0A00_0000 | sf(wide) | ((op as u32) << 29) | (rm << 16) | (rn << 5) | rd
 }
 
+/// `bic rd, rn, rm`: `rn & !rm`.
+pub(super) fn bic(wide: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x0A20_0000 | sf(wide) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `cnt v<rd>.8b, v<rn>.8b`: per-byte population count.
+pub(super) fn vector_cnt8b(rd: u32, rn: u32) -> u32 {
+    0x0E20_5800 | (rn << 5) | rd
+}
+
+/// `addv b<rd>, v<rn>.8b`: horizontal sum of 8 bytes into byte 0.
+pub(super) fn vector_addv8b(rd: u32, rn: u32) -> u32 {
+    0x0E31_B800 | (rn << 5) | rd
+}
+
+/// `umov w<rd>, v<rn>.b[0]`: extract byte 0 into a GPR.
+pub(super) fn umov_b0(rd: u32, rn: u32) -> u32 {
+    0x0E01_3C00 | (rn << 5) | rd
+}
+
 /// Encode `val` as an AArch64 logical bitmask immediate `(N, immr, imms)`.
 /// Returns `None` if `val` is all-zeros, all-ones, or not a repeating
 /// contiguous run of 1-bits.

@@ -291,7 +291,7 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
 
             engine.vm.bytes(DATA, BUF_LEN).copy_from_slice(&buffer);
             engine.vm.write_u64(GUEST_STACK_TOP - 8, EXIT_ADDRESS);
-            let out = engine.run(at, &Registers { gpr, xmm, nzcv });
+            let out = engine.run(at, &Registers { gpr, xmm, nzcv, ..Registers::default() });
 
             iced.mem_write(DATA, &buffer).map_err(err)?;
             iced.mem_write(GUEST_STACK_TOP - 8, &EXIT_ADDRESS.to_le_bytes())

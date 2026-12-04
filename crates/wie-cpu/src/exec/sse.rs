@@ -1650,7 +1650,7 @@ fn sse_shift_u128(op: SseShiftOp, a: u128, count: u128) -> u128 {
         | (u128::from(sse_shift_half(op, (a >> 64) as u64, (count >> 64) as u64)) << 64)
 }
 
-fn read_sse_op(
+pub(super) fn read_sse_op(
     mem: &GuestMemory,
     regs: &mut RegFile,
     instr: &Instruction,
@@ -1698,7 +1698,7 @@ fn read_sse_op(
     }
 }
 
-fn write_sse_op(
+pub(super) fn write_sse_op(
     mem: &GuestMemory,
     regs: &mut RegFile,
     instr: &Instruction,

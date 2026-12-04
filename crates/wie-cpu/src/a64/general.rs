@@ -400,6 +400,20 @@ impl Emitter {
             }
             M::Bt | M::Bts | M::Btr | M::Btc => self.general_bit(instr),
             M::Bsf | M::Bsr | M::Lzcnt | M::Tzcnt => self.bit_scan(instr, flags_live),
+            M::Popcnt => self.popcnt(instr, flags_live),
+            M::Andn
+            | M::Bextr
+            | M::Blsi
+            | M::Blsmsk
+            | M::Blsr
+            | M::Bzhi
+            | M::Mulx
+            | M::Pdep
+            | M::Pext
+            | M::Rorx
+            | M::Sarx
+            | M::Shlx
+            | M::Shrx => self.bmi(instr, flags_live),
             M::Push => self.general_push(instr),
             M::Pop => self.general_pop(instr),
             M::Pushfq => {
@@ -1042,6 +1056,205 @@ impl Emitter {
                 // Only `ZF`, from the source.
                 self.op(asm::logic(true, Logic::Ands, ZR, A, A));
             }
+        }
+        Ok(())
+    }
+
+    fn popcnt(&mut self, instr: &Instruction, flags_live: bool) -> Result<(), TranslateError> {
+        let to = self.operand(instr, 0)?;
+        let from = self.operand(instr, 1)?;
+        self.read(from, from.width, A);
+        const VTEMP: u32 = 16;
+        self.op(asm::fmov_from_gpr64(VTEMP, A));
+        self.op(asm::vector_cnt8b(VTEMP, VTEMP));
+        self.op(asm::vector_addv8b(VTEMP, VTEMP));
+        self.op(asm::umov_b0(C, VTEMP));
+        self.write(to, C);
+        if flags_live {
+            self.flags_from(C, 64);
+            self.op(asm::CFINV);
+            if self.shadow_live() {
+                // POPCNT clears PF (PRES=1 => odd parity => PF=0) and AF (bit 4 = 0).
+                self.imm(PRES, 1);
+                self.op(asm::mov(true, PTMP, ZR));
+            }
+        }
+        Ok(())
+    }
+
+    fn bmi(&mut self, instr: &Instruction, flags_live: bool) -> Result<(), TranslateError> {
+        use Mnemonic as M;
+        let mnemonic = instr.mnemonic();
+        let to = self.operand(instr, 0)?;
+        let width = to.width;
+        if !matches!(width, 32 | 64) {
+            return Err(unsupported(instr));
+        }
+        let wide = width == 64;
+        match mnemonic {
+            M::Andn => {
+                let s1 = self.operand(instr, 1)?;
+                let s2 = self.operand(instr, 2)?;
+                self.read(s1, width, A);
+                self.read(s2, width, B);
+                self.op(asm::bic(wide, C, B, A));
+                self.write(to, C);
+                if flags_live {
+                    self.flags_from(C, width);
+                    self.op(asm::CFINV);
+                }
+            }
+            M::Bextr => {
+                let s1 = self.operand(instr, 1)?;
+                let s2 = self.operand(instr, 2)?;
+                self.read(s1, width, A);
+                self.read(s2, width, B);
+                // T = start = ctrl[7:0], U = len = ctrl[15:8].
+                self.op(asm::bitfield(true, Bitfield::Unsigned, T, B, 0, 7));
+                self.op(asm::bitfield(true, Bitfield::Unsigned, U, B, 8, 15));
+                self.op(asm::lsrv(wide, C, A, T));
+                self.op(asm::add_sub_imm(true, true, true, ZR, T, width));
+                self.op(asm::csel(wide, C, ZR, C, Cond::Hs));
+                self.imm(AUX, 1);
+                self.op(asm::lslv(true, AUX, AUX, U));
+                self.sub_imm(AUX, AUX, 1);
+                self.alu_reg(Logic::And, AUX, C, AUX);
+                self.op(asm::add_sub_imm(true, true, true, ZR, U, width));
+                self.op(asm::csel(wide, C, C, AUX, Cond::Hs));
+                self.write(to, C);
+                if flags_live {
+                    self.flags_from(C, width);
+                    self.op(asm::CFINV);
+                }
+            }
+            M::Blsi | M::Blsmsk | M::Blsr => {
+                let from = self.operand(instr, 1)?;
+                self.read(from, width, A);
+                match mnemonic {
+                    M::Blsi => {
+                        self.sub(T, ZR, A);
+                        self.alu_reg(Logic::And, C, A, T);
+                    }
+                    M::Blsmsk => {
+                        self.sub_imm(T, A, 1);
+                        self.alu_reg(Logic::Eor, C, A, T);
+                    }
+                    _ => {
+                        self.sub_imm(T, A, 1);
+                        self.alu_reg(Logic::And, C, A, T);
+                    }
+                }
+                if !wide {
+                    self.op(asm::mov(false, C, C));
+                }
+                self.write(to, C);
+                if flags_live {
+                    self.op(asm::add_sub_imm(true, true, true, ZR, A, 0));
+                    let cond = if mnemonic == M::Blsi {
+                        Cond::Ne
+                    } else {
+                        Cond::Eq
+                    };
+                    self.op(asm::cset(T, cond));
+                    self.flags_from(C, width);
+                    self.set_carry(T, 0);
+                }
+            }
+            M::Bzhi => {
+                let s1 = self.operand(instr, 1)?;
+                let s2 = self.operand(instr, 2)?;
+                self.read(s1, width, A);
+                self.read(s2, width, B);
+                self.op(asm::bitfield(true, Bitfield::Unsigned, B, B, 0, 7));
+                self.imm(T, 1);
+                self.op(asm::lslv(true, T, T, B));
+                self.sub_imm(T, T, 1);
+                self.alu_reg(Logic::And, C, A, T);
+                self.op(asm::add_sub_imm(true, true, true, ZR, B, width));
+                self.op(asm::csel(wide, C, A, C, Cond::Hs));
+                if flags_live {
+                    self.op(asm::cset(T, Cond::Hs));
+                    self.flags_from(C, width);
+                    self.set_carry(T, 0);
+                }
+                self.write(to, C);
+            }
+            M::Mulx => {
+                let lo = self.operand(instr, 1)?;
+                let src = self.operand(instr, 2)?;
+                self.read(src, width, A);
+                if wide {
+                    self.op(asm::mul(true, T, RDX, A));
+                    self.op(asm::umulh(B, RDX, A));
+                } else {
+                    self.op(asm::umull(T, RDX, A));
+                    self.lsr_imm(B, T, 32);
+                }
+                self.write(lo, T);
+                self.write(to, B);
+            }
+            M::Rorx => {
+                let src = self.operand(instr, 1)?;
+                let count = u32::from(instr.immediate8()) & (width - 1);
+                self.read(src, width, A);
+                self.op(asm::ror(wide, C, A, count));
+                self.write(to, C);
+            }
+            M::Shlx | M::Shrx | M::Sarx => {
+                let s1 = self.operand(instr, 1)?;
+                let s2 = self.operand(instr, 2)?;
+                self.read(s1, width, A);
+                self.read(s2, width, B);
+                self.op(match mnemonic {
+                    M::Shlx => asm::lslv(wide, C, A, B),
+                    M::Shrx => asm::lsrv(wide, C, A, B),
+                    _ => asm::asrv(wide, C, A, B),
+                });
+                self.write(to, C);
+            }
+            M::Pdep => {
+                let s1 = self.operand(instr, 1)?;
+                let s2 = self.operand(instr, 2)?;
+                self.read(s1, width, A);
+                self.read(s2, width, B);
+                self.op(asm::mov(true, C, ZR));
+                let done = self.forward(asm::cbz(B));
+                let loop_top = self.code.len();
+                self.sub(T, ZR, B);
+                self.alu_reg(Logic::And, T, B, T);
+                let skip = self.forward(asm::tbz(A, 0));
+                self.alu_reg(Logic::Orr, C, C, T);
+                self.land(instr, skip)?;
+                self.lsr_imm(A, A, 1);
+                self.sub_imm(T, B, 1);
+                self.alu_reg(Logic::And, B, B, T);
+                self.back(instr, asm::cbnz(B), loop_top)?;
+                self.land(instr, done)?;
+                self.write(to, C);
+            }
+            M::Pext => {
+                let s1 = self.operand(instr, 1)?;
+                let s2 = self.operand(instr, 2)?;
+                self.read(s1, width, A);
+                self.read(s2, width, B);
+                self.op(asm::mov(true, C, ZR));
+                self.imm(U, 1);
+                let done = self.forward(asm::cbz(B));
+                let loop_top = self.code.len();
+                self.sub(T, ZR, B);
+                self.alu_reg(Logic::And, T, B, T);
+                self.alu_reg(Logic::And, AUX, A, T);
+                let skip = self.forward(asm::cbz(AUX));
+                self.alu_reg(Logic::Orr, C, C, U);
+                self.land(instr, skip)?;
+                self.lsl_imm(U, U, 1);
+                self.sub_imm(T, B, 1);
+                self.alu_reg(Logic::And, B, B, T);
+                self.back(instr, asm::cbnz(B), loop_top)?;
+                self.land(instr, done)?;
+                self.write(to, C);
+            }
+            _ => return Err(unsupported(instr)),
         }
         Ok(())
     }

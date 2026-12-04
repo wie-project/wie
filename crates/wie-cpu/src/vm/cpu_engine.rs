@@ -144,6 +144,8 @@ pub struct VmCpu {
     /// API stop, fault, or context restore) and needs a reset before the next
     /// non-resumed leg.
     shadow_dirty: bool,
+    /// Upper 128 bits of YMM0..YMM15 (AVX/AVX2), synced across `iced_step` and thread switches.
+    ymm_hi: [u128; 16],
     /// Slice deadlines that ran out mid-run, for `WIE_VM_STATS`.
     pub(crate) slices: u64,
     /// Why each guest run ended, for `WIE_VM_STATS`: translated code or the
@@ -418,6 +420,7 @@ impl VmCpu {
             slice: None,
             slice_live: false,
             shadow_dirty: false,
+            ymm_hi: [0; 16],
             slices: 0,
             legs: crate::vm::Legs::new(),
             hot_stops: stats().then(|| crate::vm::HotUnits::new("stops")),
@@ -1844,6 +1847,11 @@ impl CpuEngine for VmCpu {
         if let Ok(regs) = self.vm.registers() {
             ctx.gpr = regs.gpr;
             ctx.xmm = regs.xmm;
+            ctx.ymm_hi = self.ymm_hi;
+            ctx.x87 = regs.x87;
+            ctx.x87_sw = regs.x87_sw;
+            ctx.x87_cw = regs.x87_cw;
+            ctx.mxcsr = regs.mxcsr;
             self.shadow = self.vm.gpr(SHADOW_FLAGS).unwrap_or(0);
             ctx.rflags = crate::Rflags::from(Self::flags_to_rflags(regs.nzcv, self.shadow));
         }
@@ -1857,7 +1865,11 @@ impl CpuEngine for VmCpu {
                 .set_gpr(u32::try_from(index).unwrap_or(0), value)
                 .ok();
         }
-        if let Err(e) = self.vm.set_xmm(&ctx.xmm) {
+        self.ymm_hi = ctx.ymm_hi;
+        if let Err(e) =
+            self.vm
+                .set_fpu_state(&ctx.xmm, &ctx.x87, ctx.x87_sw, ctx.x87_cw, ctx.mxcsr)
+        {
             // A failed load leaves the vector file stale, which the guest sees
             // as wrong arithmetic later; say so instead of carrying on.
             tracing::warn!(error = %e, "vm: could not load the vector registers");

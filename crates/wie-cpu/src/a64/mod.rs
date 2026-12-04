@@ -52,12 +52,14 @@
 //! - Flushing the code cache must also clear the table and the shadow stack.
 
 mod asm;
+mod crypto;
 mod flags;
 mod general;
 mod int;
 mod neon;
 mod rmw;
 mod sse;
+mod sse_ext;
 mod state;
 mod translate;
 mod vector;

@@ -122,7 +122,7 @@ pub(super) fn run(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
                 }
                 faulted += 1;
                 engine.at_fault = None;
-                let out = engine.run(at, &Registers { gpr, xmm, nzcv });
+                let out = engine.run(at, &Registers { gpr, xmm, nzcv, ..Registers::default() });
                 let Some((got, shadow)) = engine.at_fault.take() else {
                     failures += 1;
                     println!(
