@@ -1058,6 +1058,17 @@ fn host_export_override(
     Ok(Some(fake_va))
 }
 
+/// Queue the module's `DllMain`, when it has an entry point.
+pub(crate) fn push_dll_main(result: &DllLoadResult, mains: &mut Vec<StaticDllMain>) {
+    if result.module.entry_rva != 0 {
+        mains.push(StaticDllMain {
+            image_base: result.image_base,
+            entry_rva: result.module.entry_rva,
+            name: result.module.name.clone(),
+        });
+    }
+}
+
 /// Resolve the forwarded exports of a freshly loaded module, so static imports
 /// and `GetProcAddress` find them like any other.
 ///
@@ -1266,16 +1277,9 @@ pub fn resolve_static_guest_import(
     bind_forwards(engine, state, &result, fake_resolve, static_dll_mains)?;
 
     // Static (IAT) dependency: pinned against FreeLibrary for the process
-    // lifetime, and DllMain(PROCESS_ATTACH) runs before the exe entry.
+    // lifetime.
     if let Some(stored) = state.module_state.loaded_modules.get_mut(&norm) {
         stored.static_dependency = true;
-    }
-    if result.module.entry_rva != 0 {
-        static_dll_mains.push(StaticDllMain {
-            image_base: result.image_base,
-            entry_rva: result.module.entry_rva,
-            name: result.module.name.clone(),
-        });
     }
 
     tracing::info!(
@@ -1297,6 +1301,9 @@ pub fn resolve_static_guest_import(
             static_dll_mains,
         )?;
     }
+
+    // Recorded after the dependencies, so theirs run first.
+    push_dll_main(&result, static_dll_mains);
 
     if let Some(fake_va) = host_export_override(engine, state, library, name, fake_resolve)? {
         return Ok(Some(fake_va));

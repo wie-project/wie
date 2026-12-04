@@ -102,6 +102,7 @@ pub(crate) fn resolve_or_load_dll(
     engine: &mut dyn wie_cpu::CpuEngine,
     environment: crate::WinApiEnvironment,
     state: &mut WinApiState,
+    mains: &mut Vec<crate::dll_loader::StaticDllMain>,
 ) -> u64 {
     let clean = name.trim().trim_matches('"');
     if clean.is_empty() {
@@ -210,15 +211,13 @@ pub(crate) fn resolve_or_load_dll(
                 state,
                 &result,
                 &mut |lib, name, slot| resolver.resolve(lib, name, slot),
-                &mut Vec::new(),
+                mains,
             );
             let first = guest_imports.iter().map(|(_, _, slot)| *slot).min();
             let last = guest_imports.iter().map(|(_, _, slot)| *slot).max();
             if bound.is_ok()
                 && let (Some(first), Some(last)) = (first, last)
             {
-                // No DllMain runs for a module loaded at run time, so the list
-                // of pending ones is dropped.
                 bound = crate::dll_loader::bind_guest_imports(
                     engine,
                     state,
@@ -226,7 +225,7 @@ pub(crate) fn resolve_or_load_dll(
                     guest_imports,
                     first..last.saturating_add(8),
                     &mut |lib, name, slot| resolver.resolve(lib, name, slot),
-                    &mut Vec::new(),
+                    mains,
                 );
             }
             state.module_state.import_resolver = resolver_opt;
@@ -240,13 +239,14 @@ pub(crate) fn resolve_or_load_dll(
             // The runtimes were loaded by the binding above.
             for dep in &result.dependencies {
                 if !crate::crt::is_ucrt_library(dep)
-                    && resolve_or_load_dll(dep, engine, environment, state) == 0
+                    && resolve_or_load_dll(dep, engine, environment, state, mains) == 0
                 {
                     crate::kernel32::load_stages::note_missing();
                     state.process.last_error = ERROR_MOD_NOT_FOUND;
                     return 0;
                 }
             }
+            crate::dll_loader::push_dll_main(&result, mains);
             result.module.handle
         }
         Err(e) => {
@@ -346,6 +346,7 @@ fn load_library(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
         .read_rcx()
         .context("failed to read RCX for LoadLibrary")?;
 
+    let mut mains = Vec::new();
     let return_value = if library_name_va == 0 {
         state.process.last_error = ERROR_MOD_NOT_FOUND;
         0
@@ -355,7 +356,7 @@ fn load_library(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
         } else {
             read_ansi_string_from_cpu(engine, library_name_va, MAX_PATH)?
         };
-        let handle = resolve_or_load_dll(&library_name, engine, environment, state);
+        let handle = resolve_or_load_dll(&library_name, engine, environment, state, &mut mains);
         tracing::debug!(
             target: "wie_modules",
             library = %library_name,
@@ -371,7 +372,20 @@ fn load_library(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
         handle
     };
 
-    ctx.finish(return_value)
+    finish_load(ctx, &mains, return_value)
+}
+
+/// Return `handle`, running the `DllMain`s of what this call loaded first.
+fn finish_load(
+    ctx: &mut HandlerContext<'_>,
+    mains: &[crate::dll_loader::StaticDllMain],
+    handle: u64,
+) -> Result<WinApiHandlerResult> {
+    if handle == 0 || mains.is_empty() {
+        ctx.finish(handle)
+    } else {
+        crate::dll_main_chain::run_then_return(ctx, mains, handle)
+    }
 }
 /// Handles `KERNEL32.dll!LoadLibraryA`.
 pub fn handle_load_library_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -555,7 +569,8 @@ pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     ctx.finish(0)
 }
 /// Shared body of `LoadLibraryExA` / `LoadLibraryExW` — real DLL loading.
-/// The file handle and flags arguments are accepted and ignored.
+/// The file handle is ignored; of the flags, only those that suppress
+/// `DllMain` have an effect.
 fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -568,7 +583,7 @@ fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHan
         .read_rdx()
         .context("failed to read RDX for LoadLibraryEx")?;
 
-    let _flags = engine
+    let flags = engine
         .read_r8()
         .context("failed to read R8 for LoadLibraryEx")?;
 
@@ -577,9 +592,15 @@ fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHan
     } else {
         read_ansi_string_from_cpu(engine, library_name_va, MAX_PATH)?
     };
-    let return_value = resolve_or_load_dll(&library_name, engine, environment, state);
+    let mut mains = Vec::new();
+    let return_value = resolve_or_load_dll(&library_name, engine, environment, state, &mut mains);
+    // A module mapped for its data or without its references runs no code.
+    const NO_ENTRY_FLAGS: u64 = 0x0000_0001 | 0x0000_0002 | 0x0000_0020 | 0x0000_0040;
+    if flags & NO_ENTRY_FLAGS != 0 {
+        mains.clear();
+    }
 
-    ctx.finish(return_value)
+    finish_load(ctx, &mains, return_value)
 }
 /// Handles `KERNEL32.dll!LoadLibraryExA`.
 pub fn handle_load_library_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
