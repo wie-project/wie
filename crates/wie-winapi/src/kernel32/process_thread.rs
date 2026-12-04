@@ -514,11 +514,13 @@ pub(crate) fn read_stack_u64(engine: &mut dyn wie_cpu::CpuEngine, offset: u64) -
     Ok(u64::from_le_bytes(bytes))
 }
 pub(crate) fn handle_exit_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let code_raw = engine.read_rcx()?;
+    let code_raw = ctx.engine.read_rcx()?;
     let code = u32::try_from(code_raw & u64::from(u32::MAX)).unwrap_or(0);
-    let tid = state.kernel.threads.current_tid();
+    let tid = ctx.state.kernel.threads.current_tid();
+    if let Some(detaching) = crate::dll_lifecycle::thread_exiting(ctx, tid, code)? {
+        return Ok(detaching);
+    }
+    let state = &mut *ctx.state;
     // Find thread object by tid.
     for obj in state.kernel.sync.objects.values() {
         if let crate::KernelObject::Thread(t) = obj

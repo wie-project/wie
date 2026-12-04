@@ -423,6 +423,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "formatmessagew",
     "freeconsole",
     "freeenvironmentstringsa",
+    "freelibraryandexitthread",
     "getcompressedfilesizea",
     "getenvironmentstringsa",
     "getcompressedfilesizew",
@@ -837,6 +838,16 @@ pub fn dispatch_kernel32_extra(
         "freeenvironmentstringsa" => Ok(Some(handle_free_environment_strings_a(ctx)?)),
         "verifyconsoleiohandle" => Ok(Some(handle_verify_console_io_handle(ctx)?)),
         "disablethreadlibrarycalls" => Ok(Some(handle_disable_thread_library_calls(ctx)?)),
+        "freelibraryandexitthread" => Ok(Some(handle_free_library_and_exit_thread(ctx)?)),
+        // Called only by the DLL notification routine.
+        "__wie_dll_thread_attach" => Ok(Some(crate::dll_lifecycle::handle_thread_notification(
+            ctx, true,
+        )?)),
+        "__wie_dll_thread_detach" => Ok(Some(crate::dll_lifecycle::handle_thread_notification(
+            ctx, false,
+        )?)),
+        "__wie_dll_loaded" => Ok(Some(crate::dll_lifecycle::handle_loaded(ctx)?)),
+        "__wie_dll_load_failed" => Ok(Some(crate::dll_lifecycle::handle_load_failed(ctx)?)),
         "getuserdefaultlocalename" => Ok(Some(handle_get_user_default_locale_name(ctx)?)),
         "versetconditionmask" => Ok(Some(handle_ver_set_condition_mask(ctx)?)),
         "verifyversioninfow" => Ok(Some(handle_verify_version_info_w(ctx)?)),

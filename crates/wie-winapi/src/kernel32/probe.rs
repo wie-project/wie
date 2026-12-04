@@ -52,10 +52,11 @@ pub fn handle_verify_console_io_handle(
     ctx.finish(0)
 }
 
-/// `DisableThreadLibraryCalls`: WIE sends no thread attach or detach
-/// notifications, so there is nothing to turn off.
+/// `DisableThreadLibraryCalls(hLibModule)`.
 pub fn handle_disable_thread_library_calls(
     ctx: &mut HandlerContext<'_>,
 ) -> anyhow::Result<WinApiHandlerResult> {
-    ctx.finish(1)
+    let module = ctx.engine.read_rcx()?;
+    let known = crate::dll_lifecycle::disable_thread_calls(ctx.state, module);
+    ctx.finish(u64::from(known))
 }
