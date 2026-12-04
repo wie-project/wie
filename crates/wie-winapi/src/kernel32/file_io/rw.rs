@@ -62,6 +62,14 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 
     // Console stdin: inject buffer, then optional live host line-fill.
     if handle == FAKE_STDIN_HANDLE {
+        // A prompt must be on screen before the guest waits for the answer.
+        state.flush_console();
+        let raw = state.console().input_mode & crate::console::ENABLE_LINE_INPUT == 0
+            && state.file_io.stdin_mode == crate::GuestStdinMode::LiveHost
+            && crate::console::host_term::is_tty();
+        if raw && state.file_io.stdin_cursor >= state.file_io.stdin_bytes.len() {
+            crate::console::stdin::refill_stdin_raw(&mut state.file_io);
+        }
         let requested =
             usize::try_from(bytes_to_read).context("ReadFile byte count does not fit usize")?;
 
@@ -70,7 +78,7 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
             .stdin_bytes
             .len()
             .saturating_sub(state.file_io.stdin_cursor);
-        if available == 0 && state.file_io.stdin_mode == crate::GuestStdinMode::LiveHost {
+        if available == 0 && !raw && state.file_io.stdin_mode == crate::GuestStdinMode::LiveHost {
             match refill_stdin_from_host(
                 &mut state.file_io,
                 crate::console::stdin::MAX_HOST_STDIN_LINE,
@@ -347,7 +355,13 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
                 .mem_read(buffer_va, &mut data)
                 .context("failed to read WriteFile console buffer")?;
         }
-        write_host_console_handle(handle, &data);
+        // Behind output still waiting for its frame boundary, queue; otherwise
+        // write through.
+        if handle == FAKE_STDOUT_HANDLE && !state.console().stream_buf.is_empty() {
+            crate::console::api::emit_text_from_bytes(state, &data);
+        } else {
+            write_host_console_handle(handle, &data);
+        }
         if bytes_written_va != 0 {
             let write_len_u32 =
                 u32::try_from(write_len).context("WriteFile byte count does not fit u32")?;

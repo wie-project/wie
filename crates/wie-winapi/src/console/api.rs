@@ -163,9 +163,9 @@ pub fn apply_input_mode_to_host(state: &ConsoleState) {
     let line_mode = state.input_mode & console::ENABLE_LINE_INPUT != 0;
     let echo = state.input_mode & console::ENABLE_ECHO_INPUT != 0;
     if line_mode && echo {
-        if host_term::raw_active() {
-            host_term::restore_now();
-        }
+        // Cooked mode is applied by the next line read instead. Wine's `_getch`
+        // flips the mode around every key, and keys typed in between must not
+        // echo over the guest's screen.
         return;
     }
     let processed = state.input_mode & console::ENABLE_PROCESSED_INPUT != 0;
@@ -320,15 +320,17 @@ fn emit_console_text(cx: &mut ConsoleCall<'_>, handle: u64, units: &[u16]) {
     let Some(buffer_handle) = buffer_handle_for(cx.state.console(), handle) else {
         return;
     };
-    // Always fold into the grid. The stream_buf/flush mechanism is no longer
-    // needed — the grid diff renderer (screen::flush) emits only the changed
-    // cells as targeted Ansi escapes, so the terminal never does full-frame
-    // progressive painting.
-    cx.state.console().render_mode = console::RenderMode::Cells;
+    // The grid is updated in both modes so cell reads see this text. Only a
+    // guest that has not switched to the cell APIs also streams the bytes:
+    // nothing repaints the grid for it.
     fold_text_into_grid(cx.state.console(), buffer_handle, units);
-    // Mark that the grid needs flushing — the diff will be emitted on Sleep,
-    // _getch, or _kbhit via flush_stream_output.
-    cx.state.console().needs_flush = true;
+    let console = cx.state.console();
+    if console.render_mode == console::RenderMode::Stream {
+        console
+            .stream_buf
+            .extend_from_slice(String::from_utf16_lossy(units).as_bytes());
+    }
+    console.needs_flush = true;
 }
 
 #[cfg(unix)]
