@@ -1204,27 +1204,19 @@ impl super::RuntimeSession {
         }
 
         winapi_state.window_state().message_queue_idle_policy = idle_policy;
-        // Main-module dialogs: the EXE does not go through `load_dll`, so its
-        // RT_DIALOG templates are parsed here (mirroring the LoadedModule
-        // construction site in dll_loader.rs). DialogBoxParam resolves
-        // `hInstance == image base` against this list.
-        let main_dialogs = wie_pe::resources::parse_dialogs(&pe_bytes, &pe_map_plan.sections);
-        // Main-module menus: same lifecycle as the dialogs above; LoadMenuW
-        // resolves `hInstance == image base` against this list.
-        let main_menus = wie_pe::resources::parse_menus(&pe_bytes, &pe_map_plan.sections);
-        // Main-module string table: same lifecycle as the menus above;
-        // LoadStringA/W resolves `hInstance == image base` against this list.
-        let main_strings = wie_pe::resources::parse_strings(&pe_bytes, &pe_map_plan.sections);
-        // Main-module accelerator tables: same lifecycle as the strings above;
-        // LoadAcceleratorsA/W resolves `hInstance == image base` against this
-        // list by table id.
-        let main_accelerators =
-            wie_pe::resources::parse_accelerators(&pe_bytes, &pe_map_plan.sections);
+        // Main-module templates: the EXE does not go through `load_dll`, so its
+        // RT_DIALOG / RT_MENU / RT_STRING / RT_ACCELERATOR tables are parsed
+        // here. `DialogBoxParam` resolves `hInstance == image base` against the
+        // dialog list, `LoadMenuW` against the menus, `LoadStringA/W` against
+        // the string blocks and `LoadAcceleratorsA/W` against the tables.
+        // One descent for all four: each `parse_*` call re-resolved the
+        // optional header, the section table and the root directory.
+        let resources = wie_pe::resources::parse_all(&pe_bytes, &pe_map_plan.sections);
         winapi_state.set_main_module_resources(
-            main_dialogs,
-            main_menus,
-            main_strings,
-            main_accelerators,
+            resources.dialogs,
+            resources.menus,
+            resources.strings,
+            resources.accelerators,
         );
         // Modal-dialog result slot: EndDialog writes, the in-guest stub reads.
         winapi_state.window_state().dialog_result_va = stub_cfg.dialog_result_va;
