@@ -14,8 +14,10 @@ for argument in "$@"; do
     previous=$argument
 done
 
+# `wie-<hash>` under target/<profile>/deps; plain `wie` under cargo's newer
+# build-dir layout (target/<profile>/build/wie/<hash>/out/wie, Rust 1.100+).
 case "${out##*/}" in
-wie-[0-9a-f]*) ;;
+wie | wie-[0-9a-f]*) ;;
 *) exec cc "$@" ;;
 esac
 
