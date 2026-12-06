@@ -25,7 +25,8 @@ DOOMRETRO_VERSION=6.3
 FREEDOOM_VERSION=0.13.0
 
 # Wine's PE builds of the C and C++ runtimes, from WineHQ's Debian package. The
-# build embeds them in `wie`; they are gitignored. LGPL-2.1-or-later, see
+# test gates run guests on them (`wie` itself downloads the published copies,
+# pinned in crates/wie-winapi/src/vfs/guest_dlls.rs); they are gitignored. LGPL-2.1-or-later, see
 # THIRD_PARTY.md.
 WINE_VERSION=11.0.0.0~bookworm-1
 WINE_SHA256=e9c3d15171cd8d3bb164d742cdab7af43c0159dd8a91cd7ef237c7e5c8259675
