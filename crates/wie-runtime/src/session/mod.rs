@@ -489,7 +489,7 @@ impl Drop for RuntimeSession {
     }
 }
 
-/// [`Cold`] diagnostic for invalid memory access — 32 stack slot reads + object
+/// [`Cold`] diagnostic for a hardware fault no guest handler took — 32 stack slot reads + object
 /// dump + vtable dump.  Kept out of line so the normal `run_until_stop` hot path
 /// does not pay the I-cache cost of this heavyweight crash instrumentation.
 ///
@@ -553,13 +553,40 @@ pub(crate) fn invalid_memory_diagnostic(
     }
 
     Ok(EntryTraceTermination::RuntimeStop(format!(
-        "invalid memory access before fake API hook: \
-         type={} address={:#018x} size={} value={} \
-         rip={rip:#018x}; rsp={rsp:#018x}; rax={rax:#018x}; \
+        "{} at rip={rip:#018x}; rsp={rsp:#018x}; rax={rax:#018x}; \
          rcx={rcx:#018x}; rdx={rdx:#018x}; \
          r8={r8:#018x}; r9={r9:#018x};{stack_slots};{this_info}",
-        access.access_type, access.address, access.size, access.value,
+        unhandled_fault_headline(access),
     )))
+}
+
+/// What the guest did, in the words of the exception no handler took: only
+/// an access violation has an access to describe.
+fn unhandled_fault_headline(access: &wie_cpu::InvalidMemoryAccess) -> String {
+    use wie_cpu::exception_code as code;
+    let name = match access.exception_code {
+        code::ACCESS_VIOLATION => {
+            let kind = match access.access_type {
+                0 => "read",
+                1 => "write",
+                16 => "execute",
+                _ => "access",
+            };
+            return format!(
+                "unhandled access violation ({:#010x}): {kind} of {} bytes at {:#018x}",
+                code::ACCESS_VIOLATION,
+                access.size,
+                access.address,
+            );
+        }
+        code::ILLEGAL_INSTRUCTION => "illegal instruction",
+        code::PRIV_INSTRUCTION => "privileged instruction",
+        code::INT_DIVIDE_BY_ZERO => "integer divide by zero",
+        code::INT_OVERFLOW => "integer overflow",
+        code::STACK_OVERFLOW => "stack overflow",
+        _ => "exception",
+    };
+    format!("unhandled {name} ({:#010x})", access.exception_code)
 }
 
 /// Transient `[FAULT]` capture: one tagged line with faulting guest RIP
@@ -693,6 +720,28 @@ fn journal_api_return(
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    #[test]
+    fn unhandled_faults_name_their_exception() {
+        use super::unhandled_fault_headline;
+        use wie_cpu::{InvalidMemoryAccess, exception_code};
+        let fault = |exception_code, access_type| InvalidMemoryAccess {
+            hit: true,
+            exception_code,
+            access_type,
+            address: 0x10,
+            size: 8,
+            value: 0,
+        };
+        assert_eq!(
+            unhandled_fault_headline(&fault(exception_code::ILLEGAL_INSTRUCTION, 0)),
+            "unhandled illegal instruction (0xc000001d)"
+        );
+        assert_eq!(
+            unhandled_fault_headline(&fault(exception_code::ACCESS_VIOLATION, 1)),
+            "unhandled access violation (0xc0000005): write of 8 bytes at 0x0000000000000010"
+        );
+    }
+
     use super::GuestHandle;
     use super::top_level_window_rows;
     use crate::memory::DEFAULT_LAYOUT;
