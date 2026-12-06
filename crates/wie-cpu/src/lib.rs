@@ -26,7 +26,8 @@ mod regs;
 mod simd;
 mod teb;
 /// The Hypervisor.framework backend: see [`vm::hv`] and [`vm::Mirror`].
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// Declared everywhere because [`VmStats`] is part of [`CpuEngine`]; the
+/// backend itself is gated inside.
 pub mod vm;
 mod x87_math;
 
