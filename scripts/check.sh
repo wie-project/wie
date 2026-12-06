@@ -23,6 +23,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Guests in nextest, the micro-suite and the perf run load the Wine DLLs that
+# the `guest-dlls` step fetches, not a per-user download cache: the gate stays
+# hermetic and never reaches the network mid-run.
+export WIE_GUEST_DLLS="${WIE_GUEST_DLLS:-$ROOT/guest-dlls/wine}"
 
 # The canonical order. A space-separated string, not an array: bash 3.2 (the
 # macOS system bash) errors on expanding an empty array under `set -u`, and the
@@ -636,7 +640,7 @@ step_header() {
     state-bindings) echo "=== whole-state binding budget (ADR-0005) ===" ;;
     fmt)           echo "=== cargo fmt ===" ;;
     clippy)        echo "=== cargo clippy (no -D warnings, but the deny-level entries in [workspace.lints.clippy] + each crate root DO fail this step) ===" ;;
-    guest-dlls)    echo "=== guest-dlls (Wine DLLs the build embeds) ===" ;;
+    guest-dlls)    echo "=== guest-dlls (Wine DLLs the guests in the tests load) ===" ;;
     micro-exes)    echo "=== micro-exes (fixtures for the integration tests) ===" ;;
     nextest)       echo "=== cargo nextest ===" ;;
     micro-suite)   echo "=== micro-suite ===" ;;
