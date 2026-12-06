@@ -59,6 +59,14 @@ pub use wie_winapi::port::{
     post_raw_mouse_event, seed_default_skeleton,
 };
 
+// The guest DLL store: the pins, the cache and its verified writer. The CLI
+// owns the download and its progress display; what it may store, and where,
+// is decided here.
+pub use wie_winapi::port::{
+    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
+    guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
+};
+
 // The dialog bridges hand the host plain-data request/pick payloads (Rust
 // types with no guest-visible layout), so the host callback signature — not
 // the emulator — decides their shape. `port` publishes the three policies;
