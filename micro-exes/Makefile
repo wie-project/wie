@@ -14,9 +14,9 @@ LDFLAGS  := -nostdlib -Wl,--subsystem,console -Wl,--entry,entry
 # Ordinary CRT-linked apps (independent-style): full toolchain defaults.
 CRT_CFLAGS := -O2
 
-.PHONY: all clean heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths sib_copy mt_contention mt_worker_fault mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child mbwc_lasterror istextunicode
+.PHONY: all clean heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths sib_copy mt_contention mt_worker_fault mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd
 
-all: heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths mt_contention mt_worker_fault mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child mbwc_lasterror istextunicode
+all: heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths mt_contention mt_worker_fault mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -50,6 +50,10 @@ sib_copy: $(OUT)/sib_copy.exe
 mt_contention: $(OUT)/mt_contention.exe
 mt_atomics: $(OUT)/mt_atomics.exe
 mt_cas128: $(OUT)/mt_cas128.exe
+cpu_rare_int: $(OUT)/cpu_rare_int.exe
+cpu_rare_sys: $(OUT)/cpu_rare_sys.exe
+cpu_rare_x87: $(OUT)/cpu_rare_x87.exe
+cpu_rare_simd: $(OUT)/cpu_rare_simd.exe
 mt_worker_fault: $(OUT)/mt_worker_fault.exe
 console_hello: $(OUT)/console_hello.exe
 console_cells: $(OUT)/console_cells.exe
@@ -200,6 +204,27 @@ $(OUT)/mt_atomics.exe: mt_atomics/main.c | $(OUT)
 
 $(OUT)/mt_cas128.exe: mt_cas128/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# Rarer instruction forms, checked against written-out results. Loops stay loops
+# (no `memset` call to link) and scalar code is not vectorised into the forms
+# under test.
+RARE_CFLAGS := $(CFLAGS) -fno-tree-loop-distribute-patterns -fno-tree-vectorize
+
+$(OUT)/cpu_rare_int.exe: cpu_rare_int/main.c | $(OUT)
+	$(MINGW_CC) $(RARE_CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/cpu_rare_sys.exe: cpu_rare_sys/main.c | $(OUT)
+	$(MINGW_CC) $(RARE_CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/cpu_rare_x87.exe: cpu_rare_x87/main.c | $(OUT)
+	$(MINGW_CC) $(RARE_CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/cpu_rare_simd.exe: cpu_rare_simd/main.c | $(OUT)
+	$(MINGW_CC) $(RARE_CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
 
 # A worker dies on an invalid access while the primary exits 0 (the false green

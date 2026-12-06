@@ -72,6 +72,14 @@ elif [[ "${#POS[@]}" -gt 1 ]]; then
   usage >&2
   exit 2
 fi
+case "$CATEGORY" in
+  all|exe|cpp_exes|seh_exes|dll_tests|console_tests|pthread_tests) ;;
+  *)
+    echo "run-micro-suite: unknown category: $CATEGORY" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
 
 # Short mode is a GUEST-environment switch, so it travels through
 # WIE_GUEST_ENV (the runtime's injection hook) rather than the host env —
@@ -90,6 +98,12 @@ fi
 # (Note: EnvFilter matches string prefixes, so `wie` alone would also enable
 # `wie_cpu`/`wiegui`/`wie_runtime` — the full target path keeps the noise out.)
 export RUST_LOG="${RUST_LOG:-wie::commands::run=debug}"
+
+# Run against the checkout's Wine DLLs (`./scripts/fetch.sh wine`) when they are
+# there, so the suite never downloads into the per-user cache mid-run.
+if [[ -z "${WIE_GUEST_DLLS:-}" && -f "$ROOT/guest-dlls/wine/ucrtbase.dll" ]]; then
+  export WIE_GUEST_DLLS="$ROOT/guest-dlls/wine"
+fi
 
 if [[ ! -x "$CLI" ]]; then
   echo "building wie (release)…"
@@ -172,6 +186,10 @@ run_suite() {
     # Spawn CHILD half of the CreateProcess pair — validated indirectly by
     # spawn_child.exe, which stages and supervises it inside a bottle.
     "child_proc.exe"
+    # Instruction-gap targets: forms the backends do not run yet, each check
+    # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
+    # drop its entry here once it exits 0.
+    "cpu_rare_int.exe" "cpu_rare_sys.exe" "cpu_rare_x87.exe" "cpu_rare_simd.exe"
   )
   if [[ -n "${WIE_SKIP_LONG_LOOP:-}" ]]; then
     SKIP_EXES+=("long_loop.exe")
