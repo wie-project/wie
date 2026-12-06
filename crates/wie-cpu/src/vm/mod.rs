@@ -9,15 +9,24 @@
 //!   the VM, and anything the translator refuses is one iced step on the same
 //!   memory.
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod cpu_engine;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hot;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hv;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod mirror;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod report;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use cpu_engine::VmCpu;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use hot::{HotUnits, LegEnd, Legs};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use hv::{Exit, Registers, Vm, VmShared};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use mirror::Mirror;
 
 /// One [`VmCpu`] engine's boundary counters, the shape the `WIE_VM_STATS`
