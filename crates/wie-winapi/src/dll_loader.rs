@@ -555,6 +555,15 @@ pub fn resolve_dll_path(
         }
     }
 
+    // The pre-run fetch covers import tables only; a runtime DLL reached
+    // through LoadLibrary alone can still be missing from the cache.
+    if let Some(dll) = crate::vfs::managed_guest_dll(&search_name) {
+        tracing::warn!(
+            "{} is not in the guest DLL cache; run `wie dlls fetch {}`",
+            dll.name,
+            dll.name
+        );
+    }
     None
 }
 

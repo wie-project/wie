@@ -1,7 +1,7 @@
 //! Which import libraries are the C and C++ runtimes.
 //!
-//! WIE implements none of them: they are Wine's PE DLLs, embedded in the binary
-//! and seeded into each bottle's `System32`.
+//! WIE implements none of them: they are Wine's PE DLLs, fetched into a cache on
+//! first use and seeded into each bottle's `System32`.
 
 /// The runtime DLLs by name, beyond the `api-ms-win-crt-*` sets.
 const CRT_LIBRARIES: &[&str] = &[

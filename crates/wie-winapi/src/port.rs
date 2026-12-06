@@ -250,6 +250,10 @@ pub use crate::kernel32::{
 pub use crate::pthread::take_park;
 pub use crate::seh::{continue_pending, dispatch_hardware_fault};
 pub use crate::vfs::{
+    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
+    guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
+};
+pub use crate::vfs::{
     VolumeConfig, effective_bottle_root, guest_parent, guest_path_to_host, host_path_to_guest,
     seed_default_skeleton,
 };
