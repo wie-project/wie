@@ -35,7 +35,7 @@ const TRACE_MAX_API_DEFAULT: usize = 1_000;
 #[command(long_about = "\
 Generic PE64 userspace emulator CLI.\n\
 \n\
-Commands: inspect | run | trace | bottle.\n\
+Commands: inspect | run | trace | bottle | dlls.\n\
 run modes: micro (default, until ExitProcess) | --persistent | --console | --gui | --screenshot.\n\
 CPU backend: WIE_CPU=vm (default) | jit | iced.\n\
 Guest memory: mmap arenas only (soft translate).\n\
@@ -205,6 +205,29 @@ pub enum Command {
         #[command(subcommand)]
         command: BottleCommand,
     },
+
+    /// Guest runtime DLLs (Wine's C/C++ runtimes): fetched into a cache on
+    /// the first run that needs them, or ahead of time with `dlls fetch`.
+    Dlls {
+        #[command(subcommand)]
+        command: DllsCommand,
+    },
+}
+
+/// Guest DLL cache management (`Dlls` subcommand surface).
+#[derive(Debug, Subcommand)]
+pub enum DllsCommand {
+    /// Download and verify guest DLLs into the cache (default: all of them).
+    Fetch {
+        /// DLLs to fetch, e.g. `msvcp140.dll` (default: every pinned DLL).
+        names: Vec<String>,
+        /// Download again even when a verified copy is cached.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// List the pinned guest DLLs and whether each is cached.
+    List,
 }
 
 /// Named-bottle management (`Bottle` subcommand surface).
@@ -534,6 +557,10 @@ pub fn run_command(command: Command) -> Result<()> {
             commands::entry_trace(&path, max_api)?;
         }
         Command::Bottle { command } => commands::bottle(command)?,
+        Command::Dlls { command } => match command {
+            DllsCommand::Fetch { names, force } => commands::dlls_fetch(&names, force)?,
+            DllsCommand::List => commands::dlls_list()?,
+        },
     }
     Ok(())
 }
