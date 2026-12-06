@@ -785,6 +785,7 @@ impl ProcessResources {
         let config = Arc::new(self.config.clone());
         let shared_jit = self.shared_jit.clone();
         let guest_mem = self.guest_mem.clone();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let shared_vm = self.shared_vm.clone();
         let lock_wait_stats = Arc::clone(&self.lock_wait_stats);
         let worker_time = Arc::clone(&self.worker_time);
@@ -813,18 +814,22 @@ impl ProcessResources {
             // Where this worker's engine comes from. A VM vCPU can only be
             // created on the thread that runs it, so that one is built inside
             // the thread; the others are built here and moved in.
-            let source = if let Some(ref shared) = shared_vm {
-                let mem = guest_mem
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
-                WorkerEngine::Vm(Arc::clone(shared), Arc::clone(mem))
-            } else if let Some(ref jit) = shared_jit {
-                WorkerEngine::Ready(Box::new(JitCpu::new_shared(Arc::clone(jit))))
-            } else if let Some(ref mem) = guest_mem {
-                let temp = IcedCpu::new_standalone_with_mem(Arc::clone(mem));
-                WorkerEngine::Ready(Box::new(IcedCpu::new_shared(&temp)))
-            } else {
-                anyhow::bail!("no shared memory for worker spawn")
+            let source = 'pick: {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if let Some(ref shared) = shared_vm {
+                    let mem = guest_mem
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
+                    break 'pick WorkerEngine::Vm(Arc::clone(shared), Arc::clone(mem));
+                }
+                if let Some(ref jit) = shared_jit {
+                    WorkerEngine::Ready(Box::new(JitCpu::new_shared(Arc::clone(jit))))
+                } else if let Some(ref mem) = guest_mem {
+                    let temp = IcedCpu::new_standalone_with_mem(Arc::clone(mem));
+                    WorkerEngine::Ready(Box::new(IcedCpu::new_shared(&temp)))
+                } else {
+                    anyhow::bail!("no shared memory for worker spawn")
+                }
             };
             // The TEB page is initialized through the worker's OWN engine, so
             // that happens in the thread as well: zero-filled page + standard

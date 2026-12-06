@@ -14,7 +14,9 @@
 
 use super::*;
 use crate::d3d9_render::{ScreenVertex, is_top_or_left_edge};
-use fragment::{edge_inside, shade_and_store, write_fragment};
+#[cfg(target_arch = "aarch64")]
+use fragment::shade_and_store;
+use fragment::{edge_inside, write_fragment};
 
 /// Maximum floats per vertex carried for varying interpolation.
 pub(crate) const MAX_VARYING_FLOATS: usize = super::glsl::MAX_VARYING_FLOATS;
