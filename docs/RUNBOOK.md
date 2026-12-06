@@ -268,7 +268,8 @@ merely *mentions* a dead knob does not keep its row alive.
 | `WIE_CPU=vm` \| `jit` \| `iced` | CPU backend (default **vm** on Apple silicon, else `jit`; `vm` needs the hypervisor entitlement) |
 | `WIE_ROOT` / `--root` | Bottle root override for guest `C:\` (default: `~/Library/Application Support/WIE/bottle`) |
 | `WIE_DRIVE_D` / `--drive-d` | Host directory mounted as guest `D:\` (`auto` = host cwd) |
-| `WIE_GUEST_DLLS=<dir>` | Seed a bottle's `System32` from the DLLs in `<dir>` instead of the Wine DLLs embedded in `wie` |
+| `WIE_GUEST_DLLS=<dir>` | Seed a bottle's `System32` from the DLLs in `<dir>` instead of the guest DLL cache (`~/Library/Caches/WIE/guest-dlls/<release>`); also turns off the first-run download. The test gates point it at `guest-dlls/wine` |
+| `WIE_GUEST_DLLS_URL=<base>` | Download guest DLLs from `<base>/<name>.dll` instead of the pinned GitHub release (a mirror or a local server); the pinned sha256 still applies |
 | `WIE_DLL_OVERRIDES="name=policy;..."` | Hybrid DLL boundary overrides (Wine syntax: `native`/`n`, `builtin`/`b`, `native,builtin`/`n,b`, `builtin,native`/`b,n`, `*` wildcard) |
 | `WIE_GUEST_ENV="NAME=VALUE;..."` | Inject environment variable pairs into the guest process |
 | `WIE_UI_LANGID` | Pin the guest Windows UI language (e.g. `0x409`, `en-US`, `fr`) |
