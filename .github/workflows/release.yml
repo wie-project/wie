@@ -28,7 +28,7 @@ env:
 jobs:
   release:
     name: Build and publish release (arm64)
-    runs-on: macos-14 # GitHub's native Apple Silicon runner
+    runs-on: macos-latest # GitHub's native Apple Silicon runner
     timeout-minutes: 30
 
     steps:
