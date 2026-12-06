@@ -34,6 +34,10 @@ impl LiveFlags {
         self.0 & Self::CF.0 != 0
     }
 
+    pub(super) fn zf(self) -> bool {
+        self.0 & Self::ZF.0 != 0
+    }
+
     pub(super) fn sf(self) -> bool {
         self.0 & Self::SF.0 != 0
     }
@@ -238,12 +242,16 @@ pub(super) fn live_shadow_flags(
 /// flow-control change, so the host may read `FLAGS` in between.
 ///
 /// The guard in front of every guest memory access makes a fault reachable from
-/// any operand with memory, and division raises `#DE`. Nothing else in the
+/// any operand with memory, and division raises `#DE` and `ud2` `#UD`. Nothing else in the
 /// supported subset stops mid-unit; an instruction the translator *refuses*
 /// does, and that one is handled by re-emitting the unit with every write live.
 fn traps(instr: &Instruction) -> bool {
     let memory = (0..instr.op_count()).any(|index| instr.op_kind(index) == OpKind::Memory);
-    memory || matches!(instr.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
+    memory
+        || matches!(
+            instr.mnemonic(),
+            Mnemonic::Div | Mnemonic::Idiv | Mnemonic::Ud2
+        )
 }
 
 /// True when `instr` writes both `PF` and `AF`, so neither survives it.

@@ -5,7 +5,7 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use super::super::asm::{self, Bitfield, Cond, Size, ZR};
 use super::super::flags::LiveFlags;
 use super::super::translate::{
-    ADDR, AUX, Emitter, FLAGS, TAIL, TranslateError, VALUE, unsupported,
+    ADDR, AUX, Emitter, FLAGS, IMM, TAIL, TranslateError, VALUE, unsupported,
 };
 use super::{access_size, address, gpr};
 
@@ -293,6 +293,58 @@ impl Emitter {
         let to_end = (self.code.len() - skip) as i64;
         self.code[mismatch] = asm::patch(self.code[mismatch], to_mismatch).unwrap_or_default();
         self.code[skip] = asm::patch(self.code[skip], to_end).unwrap_or_default();
+        Ok(())
+    }
+
+    /// `cmpxchg16b m128`: one `caspal`, locked or not (atomic is a valid
+    /// refinement of the unlocked form).
+    ///
+    /// `caspal` wants each pair in an even and the following register, which
+    /// `rdx:rax` (x2:x0) and `rcx:rbx` (x1:x3) are not, so both go through
+    /// scratch pairs: the expected value in `ADDR:VALUE` (x16:x17), the new
+    /// one in `TAIL:IMM` (x18:x19), with the address moved to `AUX`. The pair
+    /// comes back holding the old operand, which is what `rdx:rax` ends with
+    /// either way: on a match it equals what they already held.
+    ///
+    /// Only `ZF` changes. `cmp`/`ccmp` set all four NZCV flags, so when any
+    /// other one is live the saved N, C and V are put back with `rmif` — C
+    /// verbatim, so its inverted storage is kept as it was.
+    pub(in crate::a64) fn cmpxchg16b(
+        &mut self,
+        instr: &Instruction,
+        flags_live: LiveFlags,
+    ) -> Result<(), TranslateError> {
+        const RAX: u32 = 0;
+        const RCX: u32 = 1;
+        const RDX: u32 = 2;
+        const RBX: u32 = 3;
+        if instr.op0_kind() != OpKind::Memory {
+            return Err(unsupported(instr));
+        }
+        let a = address(instr)?;
+        self.pointer(&a, Size::X);
+        self.op(asm::mov(true, AUX, ADDR));
+        self.op(asm::mov(true, ADDR, RAX));
+        self.op(asm::mov(true, VALUE, RDX));
+        self.op(asm::mov(true, TAIL, RBX));
+        self.op(asm::mov(true, IMM, RCX));
+        self.op(asm::compare_swap_pair(ADDR, TAIL, AUX));
+        let keep_others = !flags_live.zf_only();
+        if flags_live.zf() {
+            if keep_others {
+                self.op(asm::mrs_nzcv(AUX));
+            }
+            // Z = (lo == rax) && (hi == rdx); `ccmp` clears it when the low
+            // halves already differ.
+            self.op(asm::add_sub(true, true, true, ZR, ADDR, RAX, 0));
+            self.op(asm::ccmp(VALUE, RDX, 0, Cond::Eq));
+            if keep_others {
+                // N, C, V back from the saved word; Z stays as computed.
+                self.op(asm::rmif(AUX, 28, 0b1011));
+            }
+        }
+        self.op(asm::mov(true, RAX, ADDR));
+        self.op(asm::mov(true, RDX, VALUE));
         Ok(())
     }
 }

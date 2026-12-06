@@ -85,6 +85,18 @@ pub(super) fn compare_swap(size: Size, rs: u32, rt: u32, rn: u32) -> u32 {
     0x08E0_FC00 | ((size as u32) << 30) | (rs << 16) | (rn << 5) | rt
 }
 
+/// `caspal rs, rs+1, rt, rt+1, [rn]`: 128-bit compare and swap (`FEAT_LSE`).
+/// `rs` and `rt` name even registers; the pair at `rs` receives the old value.
+/// The operand must be 16-byte aligned, as `cmpxchg16b`'s is.
+pub(super) fn compare_swap_pair(rs: u32, rt: u32, rn: u32) -> u32 {
+    0x4860_FC00 | (rs << 16) | (rn << 5) | rt
+}
+
+/// `ccmp xn, xm, #nzcv, cond`: compare when `cond` holds, else set `nzcv`.
+pub(super) fn ccmp(rn: u32, rm: u32, nzcv: u32, cond: Cond) -> u32 {
+    0xFA40_0000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | nzcv
+}
+
 /// `clz rd, rn`: leading zeros of the 64-bit register.
 pub(super) fn clz(rd: u32, rn: u32) -> u32 {
     0xDAC0_1000 | (rn << 5) | rd
