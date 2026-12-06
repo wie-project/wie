@@ -27,8 +27,8 @@ use std::sync::{Arc, RwLock};
 use ahash::AHashMap;
 
 use crate::a64::{
-    EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, Unit, decode_divide,
-    decode_invalid_access, table_slot, translate_from,
+    EXIT_DIVIDE, EXIT_ILLEGAL, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, Unit,
+    decode_divide, decode_invalid_access, table_slot, translate_from,
 };
 use crate::exec::HookWindow;
 use crate::iced_cpu::IcedCpu;
@@ -950,7 +950,7 @@ impl VmCpu {
             .take(instr.len().min(got))
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        eprintln!(
+        tracing::warn!(
             "[vm] interpreter fallback at {guest:#x}: {:?} [{}]",
             instr.code(),
             encoding.join(" ")
@@ -1589,6 +1589,22 @@ impl CpuEngine for VmCpu {
                             access_type: if store { 1 } else { 0 },
                             address,
                             size,
+                            value: 0,
+                        },
+                    });
+                }
+                // `ud2`: the guest's SEH sees the illegal instruction at its
+                // own address, which is where the context has to stand.
+                Exit::Call(EXIT_ILLEGAL, ip) => {
+                    self.rip = ip;
+                    return Ok(RunUntilHook {
+                        code: CodeHookOutcome::default(),
+                        invalid_memory: InvalidMemoryAccess {
+                            hit: true,
+                            exception_code: exception_code::ILLEGAL_INSTRUCTION,
+                            access_type: 0,
+                            address: ip,
+                            size: 0,
                             value: 0,
                         },
                     });
