@@ -43,18 +43,6 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Cache the Wine guest DLLs
-        uses: actions/cache@v4
-        with:
-          path: guest-dlls/wine
-          key: guest-dlls-${{ hashFiles('scripts/fetch.sh') }}
-
-      # fetch.sh strips the DLLs with the mingw toolchain.
-      - name: Fetch the Wine guest DLLs
-        run: |
-          [ -f guest-dlls/wine/ucrtbase.dll ] || brew install mingw-w64
-          ./scripts/check.sh --only guest-dlls
-
       # PGO build: instrumented release -> headless training (criterion
       # benches; real_exes are not in git so real-workload training is
       # skipped automatically) -> profile merge -> -Cprofile-use release.

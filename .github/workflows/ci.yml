@@ -9,6 +9,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_TERM_PROGRESS: never
+  # Guests load the Wine DLLs the guest-dlls step fetches, never the per-user
+  # download cache.
+  WIE_GUEST_DLLS: ${{ github.workspace }}/guest-dlls/wine
 
 jobs:
   check:
