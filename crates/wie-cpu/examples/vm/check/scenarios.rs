@@ -230,6 +230,108 @@ impl Scenarios<'_> {
         Ok(())
     }
 
+    /// Forms the interpreter does not take either, so no differential case
+    /// can check them: `lahf`/`sahf`, the counted branches, `xlat`, `enter`
+    /// and `mov r, sreg`.
+    fn rarer_integer_forms(&mut self) -> Result<(), String> {
+        const RBX: usize = 3;
+        const RBP: usize = 5;
+        let regs = |gpr: &[(usize, u64)]| {
+            let mut regs = Registers::default();
+            for &(i, value) in gpr {
+                regs.gpr[i] = value;
+            }
+            regs
+        };
+
+        // `cmp eax,ecx; lahf; ret`: 1 - 2 sets SF, AF, PF and CF, and `lahf`
+        // writes `ah` alone.
+        let lahf = self.place(&[0x39, 0xc8, 0x9f, 0xc3]);
+        let out = self.call(lahf, regs(&[(RAX, 0xaa_0000_0001), (RCX, 2)]))?;
+        self.expect("lahf", out.gpr[RAX], 0xaa_0000_9701);
+
+        // `mov eax,0x7fffffff; add eax,1; mov ah,..; sahf; pushfq; pop rdx;
+        // ret`: `OF` from the `add` survives the `sahf`.
+        for (ah, want) in [(0xd5_u8, 0x8d5_u64), (0x02, 0x800)] {
+            let sahf = self.place(&[
+                0xb8, 0xff, 0xff, 0xff, 0x7f, 0x83, 0xc0, 0x01, 0xb4, ah, 0x9e, 0x9c, 0x5a, 0xc3,
+            ]);
+            let out = self.call(sahf, regs(&[]))?;
+            self.expect(&format!("sahf {ah:#x}"), out.gpr[RDX] & 0x8d5, want);
+        }
+
+        // `xor eax,eax; l: add eax,2; loop l; ret`
+        let counted = self.place(&[0x31, 0xc0, 0x83, 0xc0, 0x02, 0xe2, 0xfb, 0xc3]);
+        let out = self.call(counted, regs(&[(RCX, 5)]))?;
+        self.expect("loop", out.gpr[RAX], 10);
+        self.expect("loop count", out.gpr[RCX], 0);
+
+        // `l: inc eax; cmp eax,edx; loopne l; ret`
+        let until = self.place(&[0xff, 0xc0, 0x39, 0xd0, 0xe0, 0xfa, 0xc3]);
+        let out = self.call(until, regs(&[(RCX, 10), (RDX, 3)]))?;
+        self.expect("loopne on ZF", out.gpr[RAX], 3);
+        self.expect("loopne on ZF count", out.gpr[RCX], 7);
+        let out = self.call(until, regs(&[(RCX, 4), (RDX, 100)]))?;
+        self.expect("loopne on the count", out.gpr[RAX], 4);
+
+        // `l: inc eax; test edx,edx; loope l; ret`
+        let while_equal = self.place(&[0xff, 0xc0, 0x85, 0xd2, 0xe1, 0xfa, 0xc3]);
+        let out = self.call(while_equal, regs(&[(RCX, 4)]))?;
+        self.expect("loope on the count", out.gpr[RAX], 4);
+        let out = self.call(while_equal, regs(&[(RCX, 4), (RDX, 1)]))?;
+        self.expect("loope on ZF", out.gpr[RAX], 1);
+        self.expect("loope on ZF count", out.gpr[RCX], 3);
+
+        // `jrcxz +5; mov eax,1; ret`, and the `jecxz` form.
+        let jrcxz = self.place(&[0xe3, 0x05, 0xb8, 0x01, 0, 0, 0, 0xc3]);
+        let jecxz = self.place(&[0x67, 0xe3, 0x05, 0xb8, 0x01, 0, 0, 0, 0xc3]);
+        for (entry, rcx, want, name) in [
+            (jrcxz, 0, 0, "jrcxz taken"),
+            (jrcxz, 1 << 32, 1, "jrcxz not taken"),
+            (jecxz, 1 << 32, 0, "jecxz taken"),
+            (jecxz, 1, 1, "jecxz not taken"),
+        ] {
+            let out = self.call(entry, regs(&[(RCX, rcx)]))?;
+            self.expect(name, out.gpr[RAX], want);
+        }
+
+        // `xlat; ret` over a table on the stack: `al = [rbx + al]`.
+        let table = GUEST_STACK_TOP - 0x100;
+        self.engine.vm.write_u64(table, 0x77 << 40);
+        let xlat = self.place(&[0xd7, 0xc3]);
+        let out = self.call(xlat, regs(&[(RAX, 0x1234_0005), (RBX, table)]))?;
+        self.expect("xlat", out.gpr[RAX], 0x1234_0077);
+
+        // `enter 0x20,0; mov rax,rbp; mov rdx,rsp; mov rcx,[rbp]; leave; ret`
+        let frame = self.place(&[
+            0xc8, 0x20, 0x00, 0x00, 0x48, 0x89, 0xe8, 0x48, 0x89, 0xe2, 0x48, 0x8b, 0x4d, 0x00,
+            0xc9, 0xc3,
+        ]);
+        let out = self.call(frame, regs(&[(RBP, 0x1111)]))?;
+        let pushed = GUEST_STACK_TOP - 16;
+        self.expect("enter frame", out.gpr[RAX], pushed);
+        self.expect("enter locals", out.gpr[RDX], pushed - 0x20);
+        self.expect("enter saved rbp", out.gpr[RCX], 0x1111);
+        self.expect("leave after enter", out.gpr[RBP], 0x1111);
+
+        // `nop; ud2`: the exit names the `ud2`, not the unit's entry.
+        let illegal = self.place(&[0x90, 0x0f, 0x0b]);
+        let got = self.call(illegal, regs(&[])).err().unwrap_or_default();
+        self.count += 1;
+        if got != format!("illegal instruction at {:#x}", illegal + 1) {
+            self.failures += 1;
+            println!("FAIL ud2: got {got:?}");
+        }
+
+        // `mov eax,ds; mov ecx,cs; mov edx,fs; ret`
+        let selectors = self.place(&[0x8c, 0xd8, 0x8c, 0xc9, 0x8c, 0xe2, 0xc3]);
+        let out = self.call(selectors, regs(&[(RAX, u64::MAX)]))?;
+        self.expect("mov eax,ds", out.gpr[RAX], 0x2b);
+        self.expect("mov ecx,cs", out.gpr[RCX], 0x33);
+        self.expect("mov edx,fs", out.gpr[RDX], 0x53);
+        Ok(())
+    }
+
     /// What a peer thread's `VirtualProtect` looks like from here: the
     /// descriptor is rewritten and the machine's stage-1 generation moves, but
     /// only the peer's own TLB is flushed. The guest cached a writable
@@ -548,6 +650,7 @@ pub(super) fn run(engine: &mut Engine, free: u64) -> Result<u32, String> {
     scenarios.a_ret_past_the_sentinel_does_not_fault()?;
     scenarios.a_call_ret_loop_faults_nowhere()?;
     scenarios.control_flow()?;
+    scenarios.rarer_integer_forms()?;
     scenarios.rotate_memory_dead_flags()?;
     scenarios.upper_half_access()?;
     scenarios.tbz_bit_63_is_not_tested()?;
