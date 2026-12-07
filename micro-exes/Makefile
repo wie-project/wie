@@ -415,7 +415,7 @@ $(OUT)/ucrt_coverage.exe: ucrt_coverage/main.c | $(OUT)
 	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
 	@echo "built $@"
 
-gui_exes: $(OUT)/gui_blit.exe $(OUT)/gui_menu.exe $(OUT)/gui_text.exe $(OUT)/gui_control.exe $(OUT)/gui_edit.exe $(OUT)/gui_dialog.exe $(OUT)/gui_d3d9.exe $(OUT)/gui_d3d9_tex.exe $(OUT)/gui_d3d9_depth.exe $(OUT)/gui_demo.exe
+gui_exes: $(OUT)/gui_blit.exe $(OUT)/gui_menu.exe $(OUT)/gui_text.exe $(OUT)/gui_control.exe $(OUT)/gui_edit.exe $(OUT)/gui_dialog.exe $(OUT)/gui_d3d9.exe $(OUT)/gui_d3d9_tex.exe $(OUT)/gui_d3d9_depth.exe $(OUT)/gui_d3d9_shader.exe $(OUT)/gui_demo.exe
 
 GUI_CFLAGS   := -O1 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables
 GUI_LDFLAGS  := -nostdlib -Wl,--subsystem,windows -Wl,--entry,entry
@@ -473,6 +473,13 @@ $(OUT)/gui_d3d9_tex.exe: gui_d3d9_tex/main.c | $(OUT)
 	@echo "built $@"
 
 $(OUT)/gui_d3d9_depth.exe: gui_d3d9_depth/main.c | $(OUT)
+	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
+	@echo "built $@"
+
+# The programmable fixture: a vs_2_0 + three ps_2_0 shaders shipped as
+# pre-assembled bytecode arrays (there is no d3dx/fxc for the mingw guests), so
+# `WIE_D3D9=gpu` has to translate the bytecode to WGSL instead of falling back.
+$(OUT)/gui_d3d9_shader.exe: gui_d3d9_shader/main.c | $(OUT)
 	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
 	@echo "built $@"
 
