@@ -54,12 +54,12 @@ fn blend_add_src_alpha_inv_src_alpha() {
         ..no_frag()
     };
     let out = blend_fragment(0x00FF_0000, 0x0000_00FF, 0x80, &frag);
-    let er = (255_u32 * 127) >> 8;
-    let eg = 0_u32;
-    let eb = (255_u32 * 128) >> 8;
+    let expected_red = (255_u32 * 127) >> 8;
+    let expected_green = 0_u32;
+    let expected_blue = (255_u32 * 128) >> 8;
     assert_eq!(
         out,
-        (er << 16) | (eg << 8) | eb,
+        (expected_red << 16) | (expected_green << 8) | expected_blue,
         "SRCALPHA/INVSRCALPHA ADD blend"
     );
 }
@@ -185,12 +185,12 @@ fn parse_vertex_xyz_diffuse() {
         data.extend_from_slice(&value.to_le_bytes());
     }
     data.extend_from_slice(&0xAA_11_22_33_u32.to_le_bytes());
-    let v = parse_vertex(&data, 0, &fvf).expect("vertex in range");
-    assert_eq!(v.x, 1.0);
-    assert_eq!(v.y, 2.0);
-    assert_eq!(v.z, 3.0);
-    assert_eq!(v.w, 1.0);
-    assert_eq!(v.color, 0xAA_11_22_33);
+    let vertex = parse_vertex(&data, 0, &fvf).expect("vertex in range");
+    assert_eq!(vertex.x, 1.0);
+    assert_eq!(vertex.y, 2.0);
+    assert_eq!(vertex.z, 3.0);
+    assert_eq!(vertex.w, 1.0);
+    assert_eq!(vertex.color, 0xAA_11_22_33);
 }
 
 #[test]
@@ -206,13 +206,13 @@ fn parse_vertex_skips_normal_and_uses_stride() {
         }
         data.extend_from_slice(&0xFF_01_02_03_u32.to_le_bytes());
     }
-    let v = parse_vertex(&data, 0, &fvf).expect("vertex in range");
-    assert_eq!(v.x, 1.0);
-    assert_eq!(v.color, 0xFF_01_02_03);
+    let vertex = parse_vertex(&data, 0, &fvf).expect("vertex in range");
+    assert_eq!(vertex.x, 1.0);
+    assert_eq!(vertex.color, 0xFF_01_02_03);
     // Second vertex starts at the FVF stride.
-    let v2 = parse_vertex(&data, fvf.stride as usize, &fvf).expect("vertex in range");
-    assert_eq!(v2.x, 2.0);
-    assert_eq!(v2.color, 0xFF_01_02_03);
+    let second_vertex = parse_vertex(&data, fvf.stride as usize, &fvf).expect("vertex in range");
+    assert_eq!(second_vertex.x, 2.0);
+    assert_eq!(second_vertex.color, 0xFF_01_02_03);
 }
 
 #[test]
@@ -240,20 +240,20 @@ fn parse_vertex_reads_tex_coords() {
     for value in [0.25_f32, 0.75] {
         data.extend_from_slice(&value.to_le_bytes());
     }
-    let v = parse_vertex(&data, 0, &fvf).expect("vertex in range");
-    assert_eq!(v.color, 0xFF_11_22_33);
-    assert_eq!(v.u, 0.25);
-    assert_eq!(v.v, 0.75);
+    let vertex = parse_vertex(&data, 0, &fvf).expect("vertex in range");
+    assert_eq!(vertex.color, 0xFF_11_22_33);
+    assert_eq!(vertex.u, 0.25);
+    assert_eq!(vertex.v, 0.75);
     // No TEX1 → zeroed uv.
-    let fvf2 = parse_fvf(D3DFVF_XYZ | D3DFVF_DIFFUSE).expect("valid FVF");
-    let mut data2: Vec<u8> = Vec::new();
+    let untagged_fvf = parse_fvf(D3DFVF_XYZ | D3DFVF_DIFFUSE).expect("valid FVF");
+    let mut untagged_data: Vec<u8> = Vec::new();
     for value in [1.0_f32, 2.0, 3.0] {
-        data2.extend_from_slice(&value.to_le_bytes());
+        untagged_data.extend_from_slice(&value.to_le_bytes());
     }
-    data2.extend_from_slice(&0xFF_11_22_33_u32.to_le_bytes());
-    let v2 = parse_vertex(&data2, 0, &fvf2).expect("vertex in range");
-    assert_eq!(v2.u, 0.0);
-    assert_eq!(v2.v, 0.0);
+    untagged_data.extend_from_slice(&0xFF_11_22_33_u32.to_le_bytes());
+    let untagged_vertex = parse_vertex(&untagged_data, 0, &untagged_fvf).expect("vertex in range");
+    assert_eq!(untagged_vertex.u, 0.0);
+    assert_eq!(untagged_vertex.v, 0.0);
 }
 
 #[test]
@@ -322,21 +322,21 @@ fn color_op_evaluation() {
 
 #[test]
 fn identity_matrix_is_neutral() {
-    let m = mat4_mul(&IDENTITY, &IDENTITY);
-    assert_eq!(m, IDENTITY);
-    let v = transform_point([1.0, 2.0, 3.0, 1.0], &IDENTITY);
-    assert_eq!(v, [1.0, 2.0, 3.0, 1.0]);
+    let matrix = mat4_mul(&IDENTITY, &IDENTITY);
+    assert_eq!(matrix, IDENTITY);
+    let transformed = transform_point([1.0, 2.0, 3.0, 1.0], &IDENTITY);
+    assert_eq!(transformed, [1.0, 2.0, 3.0, 1.0]);
 }
 
 #[test]
 fn transform_scale_matrix() {
-    let mut m = IDENTITY;
+    let mut matrix = IDENTITY;
     // Column-major: m[0] = scale x, m[5] = scale y, m[10] = scale z.
-    m[0] = 2.0;
-    m[5] = 3.0;
-    m[10] = 0.5;
-    let v = transform_point([1.0, 2.0, 4.0, 1.0], &m);
-    assert_eq!(v, [2.0, 6.0, 2.0, 1.0]);
+    matrix[0] = 2.0;
+    matrix[5] = 3.0;
+    matrix[10] = 0.5;
+    let transformed = transform_point([1.0, 2.0, 4.0, 1.0], &matrix);
+    assert_eq!(transformed, [2.0, 6.0, 2.0, 1.0]);
 }
 
 #[test]
@@ -349,9 +349,9 @@ fn matrix_mul_is_row_vector_associative() {
     scale[0] = 2.0;
     scale[5] = 2.0;
     let combined = mat4_mul(&translate, &scale);
-    let v = transform_point([1.0, 1.0, 0.0, 1.0], &combined);
+    let transformed = transform_point([1.0, 1.0, 0.0, 1.0], &combined);
     // (1,1) translated to (11,21), then scaled to (22,42).
-    assert_eq!(v, [22.0, 42.0, 0.0, 1.0]);
+    assert_eq!(transformed, [22.0, 42.0, 0.0, 1.0]);
 }
 
 #[test]
@@ -550,7 +550,7 @@ fn draw_triangle_near_plane_rejects_whole() {
         u: 0.0,
         v: 0.0,
     };
-    let ok = GuestVertex {
+    let front = GuestVertex {
         x: 1.0,
         y: 1.0,
         z: 0.0,
@@ -564,8 +564,8 @@ fn draw_triangle_near_plane_rejects_whole() {
         4,
         4,
         behind,
-        ok,
-        ok,
+        front,
+        front,
         false,
         &IDENTITY,
         &Viewport {
@@ -593,7 +593,7 @@ fn draw_triangle_transforms_xyz_vertices() {
     proj[5] = 1.0; // y / 2
     let mut back = [0xFF_00_00_00_u32; 4 * 4];
     let mut dirty = Some(IRect::empty());
-    let v = |x: f32, y: f32| GuestVertex {
+    let vertex_at = |x: f32, y: f32| GuestVertex {
         x,
         y,
         z: 0.0,
@@ -606,9 +606,9 @@ fn draw_triangle_transforms_xyz_vertices() {
         &mut back,
         4,
         4,
-        v(-2.0, -2.0),
-        v(2.0, -2.0),
-        v(-2.0, 2.0),
+        vertex_at(-2.0, -2.0),
+        vertex_at(2.0, -2.0),
+        vertex_at(-2.0, 2.0),
         false,
         &proj,
         &Viewport {
@@ -717,7 +717,7 @@ fn texture_stage_state_defaults() {
 // ── pixel-shader interpreter tests ─────────────────────────────────
 
 /// Build a one-constant program with the given instructions.
-fn program(instructions: Vec<PsInstruction>, constants: &[[f32; 4]; 32]) -> PsProgram<'static> {
+fn ps_program(instructions: Vec<PsInstruction>, constants: &[[f32; 4]; 32]) -> PsProgram<'static> {
     PsProgram {
         instructions: Box::leak(instructions.into_boxed_slice()),
         constants: *constants,
@@ -765,7 +765,7 @@ fn mov(dst_reg: Operand, src_reg: Operand) -> PsInstruction {
     }
 }
 
-fn input() -> PsFragmentInput {
+fn fragment_input() -> PsFragmentInput {
     PsFragmentInput {
         v0: [0.0; 4],
         v1: [0.0; 4],
@@ -780,8 +780,8 @@ fn interpreter_mov_const_with_saturate() {
     let mut sat = dst(RegType::ColorOut, 0);
     sat.dst_mod = D3DSPDM_SATURATE;
     let instrs = vec![mov(sat, src(RegType::Const, 0)), end_instruction()];
-    let prog = program(instrs, &constants);
-    let out = run_pixel_shader(&prog, &input()).expect("no texkill");
+    let prog = ps_program(instrs, &constants);
+    let out = run_pixel_shader(&prog, &fragment_input()).expect("no texkill");
     assert_eq!(out, [0.5, 0.25, 0.125, 1.0]);
     assert_eq!(pixel_shader_color_to_0rgb(out), 0x00_80_40_20);
     assert_eq!(pixel_shader_alpha_to_u8(out), 255);
@@ -796,13 +796,13 @@ fn interpreter_write_mask_preserves_unchanged_components() {
     c0[0] = 9.0;
     let mut constants = [[0.0; 4]; 32];
     constants[0] = c0;
-    let mut m = mov(dst(RegType::Temp, 0), src(RegType::Const, 0));
+    let mut mov_instr = mov(dst(RegType::Temp, 0), src(RegType::Const, 0));
     // The `.x` source swizzle replicates c0.x to all source channels, so
     // the `.w`-masked write lands c0.x = 9.
-    if let Some(s) = m.srcs.first_mut() {
+    if let Some(s) = mov_instr.srcs.first_mut() {
         s.swizzle = [0, 0, 0, 0];
     }
-    m.dst = Some(Operand {
+    mov_instr.dst = Some(Operand {
         reg_type: RegType::Temp,
         reg_num: 0,
         relative: false,
@@ -812,18 +812,18 @@ fn interpreter_write_mask_preserves_unchanged_components() {
         write_mask: 0x8,
     });
     let instrs = vec![
-        m,
+        mov_instr,
         mov(dst(RegType::ColorOut, 0), src(RegType::Temp, 0)),
         end_instruction(),
     ];
-    let out = run_pixel_shader(&program(instrs, &constants), &input()).expect("runs");
+    let out = run_pixel_shader(&ps_program(instrs, &constants), &fragment_input()).expect("runs");
     assert_eq!(out, [0.0, 0.0, 0.0, 9.0]);
 }
 
 #[test]
 fn interpreter_saturate_clamps_negative() {
-    let mut m = mov(dst(RegType::Temp, 0), src(RegType::Const, 0));
-    m.dst = Some(Operand {
+    let mut mov_instr = mov(dst(RegType::Temp, 0), src(RegType::Const, 0));
+    mov_instr.dst = Some(Operand {
         reg_type: RegType::Temp,
         reg_num: 0,
         relative: false,
@@ -835,11 +835,11 @@ fn interpreter_saturate_clamps_negative() {
     let mut constants = [[0.0; 4]; 32];
     constants[0] = [-1.0, 2.0, 0.5, -0.25];
     let instrs = vec![
-        m,
+        mov_instr,
         mov(dst(RegType::ColorOut, 0), src(RegType::Temp, 0)),
         end_instruction(),
     ];
-    let out = run_pixel_shader(&program(instrs, &constants), &input()).expect("runs");
+    let out = run_pixel_shader(&ps_program(instrs, &constants), &fragment_input()).expect("runs");
     assert_eq!(out, [0.0, 1.0, 0.5, 0.0]);
 }
 
@@ -862,10 +862,14 @@ fn interpreter_src_modifiers() {
         (D3DSPSM_ABSNEG, [-1.0, -2.0, -3.0, -4.0]),
     ];
     for (src_mod, expected) in cases {
-        let mut s = src(RegType::Const, 0);
-        s.src_mod = src_mod;
-        let instrs = vec![mov(dst(RegType::ColorOut, 0), s), end_instruction()];
-        let out = run_pixel_shader(&program(instrs, &constants), &input()).expect("runs");
+        let mut src_operand = src(RegType::Const, 0);
+        src_operand.src_mod = src_mod;
+        let instrs = vec![
+            mov(dst(RegType::ColorOut, 0), src_operand),
+            end_instruction(),
+        ];
+        let out =
+            run_pixel_shader(&ps_program(instrs, &constants), &fragment_input()).expect("runs");
         assert_eq!(out, expected, "src mod {src_mod}");
     }
 }
@@ -875,10 +879,13 @@ fn interpreter_swizzle_components() {
     // c0 = (10, 20, 30, 40); mov oC0, c0.wzyx
     let mut constants = [[0.0; 4]; 32];
     constants[0] = [10.0, 20.0, 30.0, 40.0];
-    let mut s = src(RegType::Const, 0);
-    s.swizzle = [3, 2, 1, 0];
-    let instrs = vec![mov(dst(RegType::ColorOut, 0), s), end_instruction()];
-    let out = run_pixel_shader(&program(instrs, &constants), &input()).expect("runs");
+    let mut src_operand = src(RegType::Const, 0);
+    src_operand.swizzle = [3, 2, 1, 0];
+    let instrs = vec![
+        mov(dst(RegType::ColorOut, 0), src_operand),
+        end_instruction(),
+    ];
+    let out = run_pixel_shader(&ps_program(instrs, &constants), &fragment_input()).expect("runs");
     assert_eq!(out, [40.0, 30.0, 20.0, 10.0]);
 }
 
@@ -906,7 +913,7 @@ fn interpreter_arithmetic_ops_match_reference() {
             },
             end_instruction(),
         ];
-        run_pixel_shader(&program(instrs, &constants), &input()).expect("runs")
+        run_pixel_shader(&ps_program(instrs, &constants), &fragment_input()).expect("runs")
     };
     assert_eq!(run(PsOp::Add), [5.0, 4.0, 2.0, 5.5]);
     assert_eq!(run(PsOp::Sub), [-1.0, 2.0, 6.0, 4.5]);
@@ -958,7 +965,7 @@ fn interpreter_cmp_selects_on_sign() {
         },
         end_instruction(),
     ];
-    let out = run_pixel_shader(&program(instrs, &constants), &input()).expect("runs");
+    let out = run_pixel_shader(&ps_program(instrs, &constants), &fragment_input()).expect("runs");
     assert_eq!(out, [20.0, 10.0, 10.0, 20.0]);
 }
 
@@ -979,7 +986,7 @@ fn interpreter_scalar_ops() {
             },
             end_instruction(),
         ];
-        run_pixel_shader(&program(instrs, &constants), &input()).expect("runs")
+        run_pixel_shader(&ps_program(instrs, &constants), &fragment_input()).expect("runs")
     };
     assert_eq!(run(PsOp::Rcp, [4.0, 99.0, 99.0, 99.0]), [0.25; 4]);
     assert_eq!(run(PsOp::Rsq, [4.0, 99.0, 99.0, 99.0]), [0.5; 4]); // 1/sqrt(4)
@@ -1016,7 +1023,7 @@ fn interpreter_rcp_rsq_domain_edges() {
             },
             end_instruction(),
         ];
-        run_pixel_shader(&program(instrs, &constants), &input()).expect("runs")[0]
+        run_pixel_shader(&ps_program(instrs, &constants), &fragment_input()).expect("runs")[0]
     };
     assert!(run(PsOp::Rcp, 0.0).is_infinite());
     assert_eq!(run(PsOp::Rcp, 2.0), 0.5);
@@ -1043,7 +1050,7 @@ fn interpreter_texkill_discards_on_negative_component() {
         },
         end_instruction(),
     ];
-    let prog = program(instrs, &constants);
+    let prog = ps_program(instrs, &constants);
     assert!(
         run_pixel_shader(
             &prog,
@@ -1078,7 +1085,7 @@ fn interpreter_mov_oc0_via_constant_shader_like_micro_exe() {
         mov(dst(RegType::ColorOut, 0), src(RegType::Const, 0)),
         end_instruction(),
     ];
-    let out = run_pixel_shader(&program(instrs, &constants), &input()).expect("runs");
+    let out = run_pixel_shader(&ps_program(instrs, &constants), &fragment_input()).expect("runs");
     assert_eq!(out, [0.5, 0.25, 0.125, 1.0]);
     assert_eq!(pixel_shader_color_to_0rgb(out), 0x00_80_40_20);
 }
@@ -1104,7 +1111,7 @@ fn interpreter_unbound_sampler_texld_writes_zero() {
         constants: [[0.0; 4]; 32],
         samplers: [None; 4],
     };
-    let out = run_pixel_shader(&prog, &input()).expect("runs");
+    let out = run_pixel_shader(&prog, &fragment_input()).expect("runs");
     assert_eq!(out, [0.0; 4]);
 }
 
@@ -1347,11 +1354,11 @@ fn vs_interpreter_micro_exe_shader_transforms_and_passes_attributes() {
     constants[3] = [0.0, 0.0, 0.0, 1.0];
     let input = VsVertexInput {
         v: {
-            let mut v = [[0.0_f32; 4]; 16];
-            v[0] = [80.0, 110.0, 0.0, 1.0];
-            v[5] = [0.25, 0.75, 0.0, 1.0];
-            v[6] = [1.0, 1.0, 1.0, 1.0];
-            v
+            let mut registers = [[0.0_f32; 4]; 16];
+            registers[0] = [80.0, 110.0, 0.0, 1.0];
+            registers[5] = [0.25, 0.75, 0.0, 1.0];
+            registers[6] = [1.0, 1.0, 1.0, 1.0];
+            registers
         },
     };
     let out = run_vertex_shader(&vs_program(instrs, &constants), &input);
@@ -1360,10 +1367,10 @@ fn vs_interpreter_micro_exe_shader_transforms_and_passes_attributes() {
     assert_eq!(out.color, 0xFF_FF_FF_FF);
     // oPos = v0·M: x = 80·(2/320) = 0.5, y = 110·(2/240) = 0.91667, z = 0, w = 1.
     let expected = transform_point([80.0, 110.0, 0.0, 1.0], &{
-        let mut m = IDENTITY;
-        m[0] = 2.0 / 320.0;
-        m[5] = 2.0 / 240.0;
-        m
+        let mut matrix = IDENTITY;
+        matrix[0] = 2.0 / 320.0;
+        matrix[5] = 2.0 / 240.0;
+        matrix
     });
     assert_eq!(out.pos, expected);
 }
@@ -1398,9 +1405,9 @@ fn vs_interpreter_partial_rastout_masks_accumulate() {
     ];
     let input = VsVertexInput {
         v: {
-            let mut v = [[0.0_f32; 4]; 16];
-            v[0] = [5.0, 0.0, 0.0, 1.0];
-            v
+            let mut registers = [[0.0_f32; 4]; 16];
+            registers[0] = [5.0, 0.0, 0.0, 1.0];
+            registers
         },
     };
     let out = run_vertex_shader(&vs_program(instrs, &constants), &input);
@@ -1411,7 +1418,7 @@ fn vs_interpreter_partial_rastout_masks_accumulate() {
 fn vs_input_from_vertex_maps_fvf_semantics() {
     // XYZ|DIFFUSE|TEX1 → v0 = position, v5 = texcoord0, v6 = diffuse.
     let layout = parse_fvf(D3DFVF_XYZ | D3DFVF_DIFFUSE | 0x0100).expect("valid FVF");
-    let v = GuestVertex {
+    let vertex = GuestVertex {
         x: 1.0,
         y: 2.0,
         z: 3.0,
@@ -1420,7 +1427,7 @@ fn vs_input_from_vertex_maps_fvf_semantics() {
         u: 0.25,
         v: 0.5,
     };
-    let input = vs_input_from_vertex(&v, &layout);
+    let input = vs_input_from_vertex(&vertex, &layout);
     assert_eq!(input.v[0], [1.0, 2.0, 3.0, 1.0]);
     assert_eq!(input.v[5], [0.25, 0.5, 0.0, 1.0]);
     assert_eq!(
@@ -1806,8 +1813,8 @@ fn ps_interpreter_loop_executes_spec_iterations() {
         mov(dst(RegType::ColorOut, 0), src(RegType::Temp, 0)),
         end_instruction(),
     ];
-    let prog = program(instrs, &constants);
-    let out = run_pixel_shader(&prog, &input()).expect("no texkill");
+    let prog = ps_program(instrs, &constants);
+    let out = run_pixel_shader(&prog, &fragment_input()).expect("no texkill");
     assert_eq!(
         out[0], 4.0,
         "the ps loop body must run aU=4 times (r0 increments each pass)"
@@ -1843,8 +1850,8 @@ fn ps_interpreter_ifc_takes_branch_on_comparison() {
         },
         end_instruction(),
     ];
-    let prog = program(instrs, &constants);
-    let out = run_pixel_shader(&prog, &input()).expect("no texkill");
+    let prog = ps_program(instrs, &constants);
+    let out = run_pixel_shader(&prog, &fragment_input()).expect("no texkill");
     assert_eq!(out[0], 7.0, "ifc GE(5,3) must take the true branch");
 
     // GE(3,5) is false → the body is skipped (oC0 stays 0).
@@ -1874,8 +1881,8 @@ fn ps_interpreter_ifc_takes_branch_on_comparison() {
         },
         end_instruction(),
     ];
-    let prog = program(instrs, &constants);
-    let out = run_pixel_shader(&prog, &input()).expect("no texkill");
+    let prog = ps_program(instrs, &constants);
+    let out = run_pixel_shader(&prog, &fragment_input()).expect("no texkill");
     assert_eq!(out[0], 0.0, "ifc GE(3,5) must skip the body");
 }
 
@@ -1906,8 +1913,8 @@ fn ps_interpreter_predication_gates_instruction_on_p0() {
         },
         end_instruction(),
     ];
-    let prog = program(instrs, &constants);
-    let out = run_pixel_shader(&prog, &input()).expect("no texkill");
+    let prog = ps_program(instrs, &constants);
+    let out = run_pixel_shader(&prog, &fragment_input()).expect("no texkill");
     assert_eq!(out[0], 9.0, "the predicated mov must run while p0.x != 0");
 }
 
@@ -1960,8 +1967,8 @@ fn ps_interpreter_breakc_exits_loop_early() {
         mov(dst(RegType::ColorOut, 0), src(RegType::Temp, 0)),
         end_instruction(),
     ];
-    let prog = program(instrs, &constants);
-    let out = run_pixel_shader(&prog, &input()).expect("no texkill");
+    let prog = ps_program(instrs, &constants);
+    let out = run_pixel_shader(&prog, &fragment_input()).expect("no texkill");
     assert_eq!(
         out[0], 5.0,
         "breakc must exit the ps loop when the counter reaches the bound"
@@ -1999,7 +2006,7 @@ fn ps_interpreter_texldp_samples_projected_coordinates() {
         alpha_arg1: super::D3DTA_TEXTURE,
         alpha_arg2: super::D3DTA_DIFFUSE,
     };
-    let mut input = input();
+    let mut input = fragment_input();
     // t0 = (0.75, 0.75, 0, 3.0): raw uv (0.75,0.75) → texel (3,3) index 16;
     // projected uv (0.25, 0.25) → texel (1,1) index 6.
     input.t0 = [0.75, 0.75, 0.0, 3.0];
@@ -2094,13 +2101,13 @@ fn checkerboard_stage() -> super::TextureStage<'static> {
 /// The w-skewed quad's projection matrix from the micro-exe: the ortho plus
 /// a w-shear (`_24 = 0.002`), so clip w = 1 + 0.002·y varies across the quad.
 fn w_skew_projection() -> super::Mat4 {
-    let mut m = IDENTITY;
-    m[0] = 2.0 / 320.0; // _11
-    m[5] = 2.0 / 240.0; // _22
-    m[10] = 1.0; // _33
-    m[15] = 1.0; // _44
-    m[7] = 0.002; // _24 — the w-shear
-    m
+    let mut matrix = IDENTITY;
+    matrix[0] = 2.0 / 320.0; // _11
+    matrix[5] = 2.0 / 240.0; // _22
+    matrix[10] = 1.0; // _33
+    matrix[15] = 1.0; // _44
+    matrix[7] = 0.002; // _24 — the w-shear
+    matrix
 }
 
 #[test]
@@ -2122,7 +2129,7 @@ fn perspective_interpolation_differs_from_affine_at_w_skewed_center() {
     };
     let mut back = vec![0xFF_00_00_00_u32; 320 * 240];
     let mut dirty = Some(IRect::empty());
-    let v = |x: f32, y: f32, u: f32, vt: f32| GuestVertex {
+    let vertex_at = |x: f32, y: f32, u: f32, vt: f32| GuestVertex {
         x,
         y,
         z: 0.0,
@@ -2137,9 +2144,9 @@ fn perspective_interpolation_differs_from_affine_at_w_skewed_center() {
         &mut back,
         320,
         240,
-        v(-20.0, -20.0, 0.0, 0.0),
-        v(30.0, -20.0, 1.0, 0.0),
-        v(-20.0, -80.0, 0.0, 1.0),
+        vertex_at(-20.0, -20.0, 0.0, 0.0),
+        vertex_at(30.0, -20.0, 1.0, 0.0),
+        vertex_at(-20.0, -80.0, 0.0, 1.0),
         false,
         &w_skew_projection(),
         &vp,
@@ -2152,9 +2159,9 @@ fn perspective_interpolation_differs_from_affine_at_w_skewed_center() {
         &mut back,
         320,
         240,
-        v(30.0, -20.0, 1.0, 0.0),
-        v(30.0, -80.0, 1.0, 1.0),
-        v(-20.0, -80.0, 0.0, 1.0),
+        vertex_at(30.0, -20.0, 1.0, 0.0),
+        vertex_at(30.0, -80.0, 1.0, 1.0),
+        vertex_at(-20.0, -80.0, 0.0, 1.0),
         false,
         &w_skew_projection(),
         &vp,
@@ -2180,10 +2187,10 @@ fn perspective_interpolation_differs_from_affine_at_w_skewed_center() {
     let e_bc = (cx - bx) * (py - by) - (cy - by) * (px - bx);
     let e_ca = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
     let e_ab = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-    let sum = e_bc + e_ca + e_ab;
-    let (wa, wb, _wc) = (e_bc / sum, e_ca / sum, e_ab / sum);
-    let affine_u = wa * 0.0 + wb * 1.0;
-    let affine_v = wa * 0.0 + wb * 0.0 + (e_ab / sum) * 1.0;
+    let edge_sum = e_bc + e_ca + e_ab;
+    let (weight_a, weight_b, _wc) = (e_bc / edge_sum, e_ca / edge_sum, e_ab / edge_sum);
+    let affine_u = weight_a * 0.0 + weight_b * 1.0;
+    let affine_v = weight_a * 0.0 + weight_b * 0.0 + (e_ab / edge_sum) * 1.0;
     assert!(
         (affine_u - 0.5).abs() > 0.02 && (affine_v - 0.5).abs() > 0.02,
         "the affine interpolant must differ from the perspective center \

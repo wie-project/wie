@@ -30,8 +30,8 @@
 
 use super::flow::{BlockState, FlowMap, FlowState, compare};
 use super::operand::{
-    ShaderRegisters, apply_src_mod, apply_swizzle, comp, comp_opt, read_operand, read_operand_i32,
-    read_three, read_two, write_operand,
+    ShaderRegisters, apply_src_mod, apply_swizzle, component, int_component, read_operand,
+    read_operand_i32, read_three, read_two, write_operand,
 };
 use super::ps::color_to_float4;
 use super::vertex::{FvfLayout, GuestVertex};
@@ -174,7 +174,7 @@ impl ShaderRegisters for VsRegisters {
     fn effective_index(&self, op: &Operand) -> usize {
         let base = i64::from(op.reg_num);
         let offset = if op.relative {
-            i64::from(comp(self.addr, 0).trunc() as i32)
+            i64::from(component(self.addr, 0).trunc() as i32)
         } else {
             0
         };
@@ -211,12 +211,12 @@ fn read_operand_row(regs: &VsRegisters, op: &Operand, row_offset: usize) -> [f32
 /// Convert a float4 color to `0xAARRGGBB` (`round(v * 255)` per channel,
 /// clamped to 0..255). The shader's `oD0` is `[r, g, b, a]`.
 #[must_use]
-fn float4_to_0argb(color: [f32; 4]) -> u32 {
+fn float4_to_argb(color: [f32; 4]) -> u32 {
     pack_rgba_unit([
-        comp(color, 0),
-        comp(color, 1),
-        comp(color, 2),
-        comp(color, 3),
+        component(color, 0),
+        component(color, 1),
+        component(color, 2),
+        component(color, 3),
     ])
 }
 
@@ -266,7 +266,7 @@ fn matrix_multiply(
         let row = read_operand_row(regs, matrix, col);
         let mut dot = 0.0;
         for j in 0..vector_len {
-            dot += comp(vector, j) * comp(row, j);
+            dot += component(vector, j) * component(row, j);
         }
         if let Some(slot) = result.get_mut(col) {
             *slot = dot;
@@ -356,8 +356,8 @@ fn execute_one(
             if let Some(dst) = &instr.dst
                 && let Some(src) = instr.srcs.first()
             {
-                let r = 1.0 / comp(read_operand(regs, src), 0);
-                write_operand(regs, dst, [r, r, r, r]);
+                let reciprocal = 1.0 / component(read_operand(regs, src), 0);
+                write_operand(regs, dst, [reciprocal, reciprocal, reciprocal, reciprocal]);
             }
             None
         }
@@ -365,24 +365,24 @@ fn execute_one(
             if let Some(dst) = &instr.dst
                 && let Some(src) = instr.srcs.first()
             {
-                let r = 1.0 / comp(read_operand(regs, src), 0).abs().sqrt();
-                write_operand(regs, dst, [r, r, r, r]);
+                let reciprocal = 1.0 / component(read_operand(regs, src), 0).abs().sqrt();
+                write_operand(regs, dst, [reciprocal, reciprocal, reciprocal, reciprocal]);
             }
             None
         }
         PsOp::Dp3 => {
             if let Some(dst) = &instr.dst {
                 let [a, b] = read_two(regs, &instr.srcs);
-                let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-                write_operand(regs, dst, [d, d, d, d]);
+                let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                write_operand(regs, dst, [dot, dot, dot, dot]);
             }
             None
         }
         PsOp::Dp4 => {
             if let Some(dst) = &instr.dst {
                 let [a, b] = read_two(regs, &instr.srcs);
-                let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-                write_operand(regs, dst, [d, d, d, d]);
+                let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+                write_operand(regs, dst, [dot, dot, dot, dot]);
             }
             None
         }
@@ -542,8 +542,8 @@ fn execute_one(
         PsOp::Pow => {
             if let Some(dst) = &instr.dst {
                 let [a, b] = read_two(regs, &instr.srcs);
-                let p = a[0].powf(b[0]);
-                write_operand(regs, dst, [p, p, p, p]);
+                let power = a[0].powf(b[0]);
+                write_operand(regs, dst, [power, power, power, power]);
             }
             None
         }
@@ -570,9 +570,9 @@ fn execute_one(
                 let [a, neg, pos] = read_three(regs, &instr.srcs);
                 let sign = |v: f32| {
                     if v > 0.0 {
-                        comp(pos, 0)
+                        component(pos, 0)
                     } else if v < 0.0 {
-                        comp(neg, 0)
+                        component(neg, 0)
                     } else {
                         0.0
                     }
@@ -605,7 +605,7 @@ fn execute_one(
                 && let Some(src) = instr.srcs.first()
             {
                 // src1/src2 are required-but-unused operands in vs_2_0.
-                let angle = comp(read_operand(regs, src), 0);
+                let angle = component(read_operand(regs, src), 0);
                 write_operand(regs, dst, [angle.cos(), angle.sin(), 0.0, 0.0]);
             }
             None
@@ -613,8 +613,8 @@ fn execute_one(
         PsOp::Dp2Add => {
             if let Some(dst) = &instr.dst {
                 let [a, b, c] = read_three(regs, &instr.srcs);
-                let s = a[0] * b[0] + a[1] * b[1] + comp(c, 0);
-                write_operand(regs, dst, [s, s, s, s]);
+                let dot = a[0] * b[0] + a[1] * b[1] + component(c, 0);
+                write_operand(regs, dst, [dot, dot, dot, dot]);
             }
             None
         }
@@ -635,7 +635,7 @@ fn execute_one(
             let cond = instr
                 .dst
                 .as_ref()
-                .is_some_and(|op| comp(read_operand(regs, op), 0) != 0.0);
+                .is_some_and(|op| component(read_operand(regs, op), 0) != 0.0);
             if cond {
                 None
             } else {
@@ -645,7 +645,7 @@ fn execute_one(
         }
         PsOp::Ifc => {
             let [a, b] = read_two(regs, &instr.srcs);
-            let cond = compare(comp(a, 0), comp(b, 0), instr.control);
+            let cond = compare(component(a, 0), component(b, 0), instr.control);
             if cond { None } else { flow.branch_target(pc) }
         }
         PsOp::Else => flow.else_target(pc),
@@ -658,17 +658,17 @@ fn execute_one(
                 // constant register: aL = initial, aU = iteration count,
                 // aD = step.
                 let spec = read_operand_i32(regs, src);
-                let a_l = comp_opt(spec, 0);
-                let a_u = comp_opt(spec, 1).max(1);
-                let a_d = comp_opt(spec, 2);
+                let initial_value = int_component(spec, 0);
+                let iteration_count = int_component(spec, 1).max(1);
+                let loop_step = int_component(spec, 2);
                 if let Some(counter) = regs.loop_regs.get_mut(usize::from(dst.reg_num)) {
-                    counter[0] = a_l;
+                    counter[0] = initial_value;
                 }
                 state.blocks.push(BlockState::Loop {
                     reg: dst.reg_num,
-                    value: a_l,
-                    remaining: a_u,
-                    step: a_d,
+                    value: initial_value,
+                    remaining: iteration_count,
+                    step: loop_step,
                     start: pc,
                     end,
                 });
@@ -703,7 +703,7 @@ fn execute_one(
             if let (Some(dst), Some(src)) = (&instr.dst, instr.srcs.first())
                 && let Some(end) = flow.rep_end(pc)
             {
-                let count = comp_opt(read_operand_i32(regs, src), 0).max(1);
+                let count = int_component(read_operand_i32(regs, src), 0).max(1);
                 if let Some(counter) = regs.loop_regs.get_mut(usize::from(dst.reg_num)) {
                     counter[0] = count;
                 }
@@ -735,7 +735,7 @@ fn execute_one(
         PsOp::Break => break_from(&mut state.blocks),
         PsOp::BreakC => {
             let [a, b] = read_two(regs, &instr.srcs);
-            if compare(comp(a, 0), comp(b, 0), instr.control) {
+            if compare(component(a, 0), component(b, 0), instr.control) {
                 break_from(&mut state.blocks)
             } else {
                 None
@@ -745,7 +745,7 @@ fn execute_one(
             let pred = instr
                 .srcs
                 .first()
-                .map_or(0.0, |op| comp(read_operand(regs, op), 0));
+                .map_or(0.0, |op| component(read_operand(regs, op), 0));
             if pred != 0.0 {
                 break_from(&mut state.blocks)
             } else {
@@ -761,7 +761,7 @@ fn execute_one(
             let should_call = instr
                 .srcs
                 .get(1)
-                .is_some_and(|op| comp(read_operand(regs, op), 0) != 0.0);
+                .is_some_and(|op| component(read_operand(regs, op), 0) != 0.0);
             if should_call {
                 let label = instr_label(&instr.srcs, &instr.dst);
                 call_label(pc, state, flow, label)
@@ -774,22 +774,22 @@ fn execute_one(
             if let Some(dst) = &instr.dst {
                 let [a, b] = read_two(regs, &instr.srcs);
                 let result = [
-                    if compare(comp(a, 0), comp(b, 0), instr.control) {
+                    if compare(component(a, 0), component(b, 0), instr.control) {
                         1.0
                     } else {
                         0.0
                     },
-                    if compare(comp(a, 1), comp(b, 1), instr.control) {
+                    if compare(component(a, 1), component(b, 1), instr.control) {
                         1.0
                     } else {
                         0.0
                     },
-                    if compare(comp(a, 2), comp(b, 2), instr.control) {
+                    if compare(component(a, 2), component(b, 2), instr.control) {
                         1.0
                     } else {
                         0.0
                     },
-                    if compare(comp(a, 3), comp(b, 3), instr.control) {
+                    if compare(component(a, 3), component(b, 3), instr.control) {
                         1.0
                     } else {
                         0.0
@@ -881,7 +881,7 @@ pub fn run_vertex_shader(program: &VsProgram<'_>, input: &VsVertexInput) -> VsOu
             break;
         }
         // Predication: the instruction runs only while p0.x != 0.
-        if instr.predicated && comp(regs.pred, 0) == 0.0 {
+        if instr.predicated && component(regs.pred, 0) == 0.0 {
             pc = pc.saturating_add(1);
             continue;
         }
@@ -897,8 +897,8 @@ pub fn run_vertex_shader(program: &VsProgram<'_>, input: &VsVertexInput) -> VsOu
     let o_t0 = regs.texcrd_out.first().copied().unwrap_or([0.0; 4]);
     VsOutput {
         pos,
-        color: float4_to_0argb(o_d0),
-        u: comp(o_t0, 0),
-        v: comp(o_t0, 1),
+        color: float4_to_argb(o_d0),
+        u: component(o_t0, 0),
+        v: component(o_t0, 1),
     }
 }
