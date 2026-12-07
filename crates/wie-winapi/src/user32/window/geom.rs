@@ -3,7 +3,6 @@
 
 use super::class::{find_window, find_window_mut};
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::{WinPoint, WinRect};
 use crate::state::WindowFlags;
 use crate::user32::{
@@ -14,8 +13,9 @@ use crate::user32::{
     COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, Context, FAKE_DESKTOP_WINDOW_HANDLE, FAKE_PROCESS_ID,
     FAKE_SYSTEM_COLOR_BRUSH_BASE, FAKE_THREAD_ID, FAKE_WINDOW_HANDLE, HandlerContext, Result,
     WinApiHandlerResult, WinApiState, WindowPlacement, is_known_window, low_i32, read_u32,
-    read_u64, window_client_size, with_typed_read, with_typed_write, write_guest_u32,
+    window_client_size, with_typed_read, with_typed_write, write_guest_u32,
 };
+use crate::win64_args::{ArgReg, arg, read_arg};
 
 /// Handles `USER32.dll!GetClientRect`.
 pub fn handle_get_client_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -198,15 +198,7 @@ pub fn handle_set_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
 
     let right_raw = read_arg(engine, ArgReg::R9, "SetRect")?;
 
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for SetRect")?;
-
-    let bottom_address = rsp
-        .checked_add(0x28)
-        .context("SetRect bottom argument address overflow")?;
-
-    let bottom_raw = read_u64(engine, bottom_address)?;
+    let bottom_raw = arg(engine, 4).context("failed to read SetRect bottom")?;
 
     let success = rect_va != 0;
 

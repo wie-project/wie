@@ -1,11 +1,11 @@
 //! Capture/mouse tracking, the window/class long-pointer accessors, and the
 //! window-lookup helpers (split from the former `window.rs`).
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::user32::{
     GWLP_WNDPROC, HandlerContext, Result, WinApiHandlerResult, WinApiState, WindowRecord,
     get_window_long_ptr_value, is_known_window, set_window_long_ptr_value, window_long_ptr_index,
 };
+use crate::win64_args::{ArgReg, read_arg};
 
 /// Handles `USER32.dll!SetWindowLongPtrW`.
 pub fn handle_set_window_long_ptr_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

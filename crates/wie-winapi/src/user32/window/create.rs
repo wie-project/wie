@@ -4,14 +4,14 @@
 use super::class::find_window_mut;
 use crate::OuterReturn;
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::CreateStruct;
 use crate::user32::{
     CreateWindowRequest, GuestCallbackRequest, HandlerContext, Result, WM_CREATE,
-    WinApiControlSignal, WinApiHandlerResult, create_window_record, read_guest_ansi_lossy,
-    read_guest_utf16_lossy, read_i32, read_u64, read_window_class_identifier_a,
-    read_window_class_identifier_w, with_typed_write,
+    WinApiControlSignal, WinApiHandlerResult, create_window_record, low_i32, read_guest_ansi_lossy,
+    read_guest_utf16_lossy, read_window_class_identifier_a, read_window_class_identifier_w,
+    with_typed_write,
 };
+use crate::win64_args::{ArgReg, arg, read_arg};
 use anyhow::Context as _;
 
 /// `CW_USEDEFAULT` (winuser.h 0x8000_0000) — the "use the default geometry"
@@ -56,24 +56,15 @@ fn create_window_ex_impl(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Win
     let window_title = read_arg(engine, ArgReg::R8, api_name)?;
     let style_raw = read_arg(engine, ArgReg::R9, api_name)?;
 
-    // Read 8 stack args
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-
-    let stack_arg = |offset: u64, name: &str| -> Result<u64> {
-        rsp.checked_add(offset)
-            .with_context(|| format!("{api_name}: {name} address overflow"))
-    };
-
-    let x_raw = read_i32(engine, stack_arg(0x28, "X")?)?;
-    let y_raw = read_i32(engine, stack_arg(0x30, "Y")?)?;
-    let width_raw = read_i32(engine, stack_arg(0x38, "nWidth")?)?;
-    let height_raw = read_i32(engine, stack_arg(0x40, "nHeight")?)?;
-    let parent_handle = read_u64(engine, stack_arg(0x48, "hWndParent")?)?;
-    let menu_handle = read_u64(engine, stack_arg(0x50, "hMenu")?)?;
-    let instance_handle = read_u64(engine, stack_arg(0x58, "hInstance")?)?;
-    let create_params = read_u64(engine, stack_arg(0x60, "lpParam")?)?;
+    // Eight stack args follow the four register ones.
+    let x_raw = low_i32(arg(engine, 4)?, "X")?;
+    let y_raw = low_i32(arg(engine, 5)?, "Y")?;
+    let width_raw = low_i32(arg(engine, 6)?, "nWidth")?;
+    let height_raw = low_i32(arg(engine, 7)?, "nHeight")?;
+    let parent_handle = arg(engine, 8).context("hWndParent")?;
+    let menu_handle = arg(engine, 9).context("hMenu")?;
+    let instance_handle = arg(engine, 10).context("hInstance")?;
+    let create_params = arg(engine, 11).context("lpParam")?;
 
     // Read window title if present (UTF-16 for the W variant).
     let title = if window_title == 0 {
