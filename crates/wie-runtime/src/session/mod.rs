@@ -148,8 +148,9 @@ impl RuntimeSession {
     /// to fire). Bounds the idle park so `WM_TIMER`s fire promptly.
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<std::time::Instant> {
-        self.process.with_winapi_ref(|st| {
-            st.try_window_state()
+        self.process.with_winapi_ref(|winapi_state| {
+            winapi_state
+                .try_window_state()
                 .and_then(|ws| ws.next_timer_deadline())
         })
     }
@@ -268,8 +269,8 @@ impl RuntimeSession {
     /// Returns the first window backed by a guest WndProc.
     #[must_use]
     pub fn first_guest_window_handle(&self) -> Option<u64> {
-        self.process.with_winapi_ref(|st| {
-            st.try_window_state().and_then(|ws| {
+        self.process.with_winapi_ref(|winapi_state| {
+            winapi_state.try_window_state().and_then(|ws| {
                 ws.windows
                     .iter()
                     .find(|window| window.window_proc != 0)
@@ -317,8 +318,9 @@ impl RuntimeSession {
     /// Snapshot of runtime-owned windows (handle, class, title, has WndProc).
     #[must_use]
     pub fn guest_windows_snapshot(&self) -> Vec<(u64, String, String, bool)> {
-        self.process.with_winapi_ref(|st| {
-            st.try_window_state()
+        self.process.with_winapi_ref(|winapi_state| {
+            winapi_state
+                .try_window_state()
                 .map(|ws| {
                     ws.windows
                         .iter()
@@ -348,20 +350,21 @@ impl RuntimeSession {
         guest_path: &str,
         host_path: impl AsRef<std::path::Path>,
     ) -> Result<()> {
-        self.process
-            .with_mut(|_, st| wie_winapi::port::mount_host_file(st, guest_path, host_path))
+        self.process.with_mut(|_, winapi_state| {
+            wie_winapi::port::mount_host_file(winapi_state, guest_path, host_path)
+        })
     }
 
     /// Opens a guest path with the same rules as `CreateFile*` (for smoke tests).
     pub fn open_guest_path(&mut self, guest_path: &str) -> Result<u64> {
         self.process
-            .with_mut(|_, st| wie_winapi::port::open_guest_path(st, guest_path))
+            .with_mut(|_, winapi_state| wie_winapi::port::open_guest_path(winapi_state, guest_path))
     }
 
     /// Returns the size of an open guest file handle.
     pub fn guest_file_size(&self, handle: u64) -> Result<u64> {
-        self.process.with_winapi_ref(|st| {
-            let file = st
+        self.process.with_winapi_ref(|winapi_state| {
+            let file = winapi_state
                 .open_guest_file(handle)
                 .with_context(|| format!("unknown guest file handle {handle:#018x}"))?;
             u64::try_from(file.bytes.len()).context("guest file size does not fit u64")
@@ -370,8 +373,8 @@ impl RuntimeSession {
 
     /// Reads a slice from an open guest file without advancing the cursor.
     pub fn peek_guest_file(&self, handle: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
-        self.process.with_winapi_ref(|st| {
-            let file = st
+        self.process.with_winapi_ref(|winapi_state| {
+            let file = winapi_state
                 .open_guest_file(handle)
                 .with_context(|| format!("unknown guest file handle {handle:#018x}"))?;
             let end = offset
@@ -391,8 +394,9 @@ impl RuntimeSession {
     /// Snapshot of currently open guest files (path + handle + size).
     #[must_use]
     pub fn open_guest_files_snapshot(&self) -> Vec<(u64, String, u64)> {
-        self.process.with_winapi_ref(|st| {
-            st.open_guest_files()
+        self.process.with_winapi_ref(|winapi_state| {
+            winapi_state
+                .open_guest_files()
                 .iter()
                 .filter_map(|(&handle, file)| {
                     let size = u64::try_from(file.bytes.len()).ok()?;
@@ -476,13 +480,13 @@ pub(crate) fn invalid_memory_diagnostic(
     // Stack slots (return addr + shadow) and *this / vtable for null-call diagnosis.
     let mut stack_slots = String::new();
     for i in 0_u64..32 {
-        let mut b = [0_u8; 8];
+        let mut slot_bytes = [0_u8; 8];
         let off = i.wrapping_mul(8);
         let va = rsp.wrapping_add(off);
-        match engine.mem_read(va, &mut b) {
+        match engine.mem_read(va, &mut slot_bytes) {
             Ok(()) => {
-                let v = u64::from_le_bytes(b);
-                stack_slots.push_str(&format!(" [rsp+{off:#x}]={v:#x}"));
+                let slot_value = u64::from_le_bytes(slot_bytes);
+                stack_slots.push_str(&format!(" [rsp+{off:#x}]={slot_value:#x}"));
             }
             Err(_) => stack_slots.push_str(&format!(" [rsp+{off:#x}]=?")),
         }
@@ -490,24 +494,25 @@ pub(crate) fn invalid_memory_diagnostic(
 
     let mut this_info = String::new();
     if rcx != 0 {
-        let mut b = [0_u8; 8];
-        if engine.mem_read(rcx, &mut b).is_ok() {
-            let vtbl = u64::from_le_bytes(b);
+        let mut slot_bytes = [0_u8; 8];
+        if engine.mem_read(rcx, &mut slot_bytes).is_ok() {
+            let vtbl = u64::from_le_bytes(slot_bytes);
             this_info.push_str(&format!(" [rcx]={vtbl:#x}"));
             // Dump object body (stack COM objects often ~0x40–0x80 bytes).
             for i in 0_u64..12 {
-                let mut e = [0_u8; 8];
+                let mut word_bytes = [0_u8; 8];
                 let ova = rcx.wrapping_add(i.wrapping_mul(8));
-                if engine.mem_read(ova, &mut e).is_ok() {
-                    this_info.push_str(&format!(" obj[{i}]={:#x}", u64::from_le_bytes(e)));
+                if engine.mem_read(ova, &mut word_bytes).is_ok() {
+                    this_info.push_str(&format!(" obj[{i}]={:#x}", u64::from_le_bytes(word_bytes)));
                 }
             }
             if vtbl > 0x10000 {
                 for i in 0_u64..8 {
-                    let mut e = [0_u8; 8];
+                    let mut word_bytes = [0_u8; 8];
                     let eva = vtbl.wrapping_add(i.wrapping_mul(8));
-                    if engine.mem_read(eva, &mut e).is_ok() {
-                        this_info.push_str(&format!(" vtbl[{i}]={:#x}", u64::from_le_bytes(e)));
+                    if engine.mem_read(eva, &mut word_bytes).is_ok() {
+                        this_info
+                            .push_str(&format!(" vtbl[{i}]={:#x}", u64::from_le_bytes(word_bytes)));
                     }
                 }
             }
@@ -592,11 +597,14 @@ pub(crate) fn fault_capture(
     }
     //
     let mut bytes = [0_u8; 15];
-    let n = engine
+    let read_len = engine
         .mem_read(rip, &mut bytes)
         .map(|_| bytes.len())
         .unwrap_or(0);
-    let hex: Vec<String> = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
+    let hex: Vec<String> = bytes[..read_len]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let resolve = |va: u64| -> Option<String> {
         state
             .module_for_va(va)
@@ -604,16 +612,16 @@ pub(crate) fn fault_capture(
     };
     let mut stack = String::new();
     for i in 0_u64..40 {
-        let mut b = [0_u8; 8];
+        let mut slot_bytes = [0_u8; 8];
         let va = rsp.wrapping_add(i.wrapping_mul(8));
-        match engine.mem_read(va, &mut b) {
+        match engine.mem_read(va, &mut slot_bytes) {
             Ok(()) => {
-                let v = u64::from_le_bytes(b);
-                let ann = match resolve(v) {
+                let slot_value = u64::from_le_bytes(slot_bytes);
+                let ann = match resolve(slot_value) {
                     Some(sym) => format!(" <= {sym}"),
                     None => String::new(),
                 };
-                stack.push_str(&format!(" [{rsp:#x}+{:#x}]={v:#x}{ann}", i * 8))
+                stack.push_str(&format!(" [{rsp:#x}+{:#x}]={slot_value:#x}{ann}", i * 8))
             }
             Err(_) => stack.push_str(&format!(" [{rsp:#x}+{:#x}]=?", i * 8)),
         }
@@ -885,33 +893,33 @@ mod tests {
 
         // GetDC(main) — the window DC SDL's framebuffer updater blits into.
         let window_dc = {
-            let mut st = handle.state.lock().expect("lock");
+            let mut winapi_state = handle.state.lock().expect("lock");
             write_regs(&mut engine, hwnd, 0, 0, 0);
             // Routed through the real dispatch table rather than
             // `user32::handle_get_dc` directly (ADR-0006): a test that calls a
             // handler by name exercises a path production never takes, and it
             // makes a WinAPI handler part of this crate's public surface.
-            let r = dispatch_winapi_id(
-                &mut HandlerContext::new(&mut engine, env(), &mut st),
+            let handler_result = dispatch_winapi_id(
+                &mut HandlerContext::new(&mut engine, env(), &mut winapi_state),
                 WinApiId::User32Getdc,
             )
             .expect("GetDC");
-            assert_ne!(r.return_value, 0, "GetDC returns a window DC");
-            r.return_value
+            assert_ne!(handler_result.return_value, 0, "GetDC returns a window DC");
+            handler_result.return_value
         };
 
         // SDL's framebuffer: a memory DC holding a top-down 320×200 32-bpp
         // DIB section (CreateCompatibleDC + CreateDIBSection + SelectObject).
         let mem_dc = {
-            let mut st = handle.state.lock().expect("lock");
+            let mut winapi_state = handle.state.lock().expect("lock");
             write_regs(&mut engine, 0, 0, 0, 0);
-            let r = dispatch_winapi_id(
-                &mut HandlerContext::new(&mut engine, env(), &mut st),
+            let handler_result = dispatch_winapi_id(
+                &mut HandlerContext::new(&mut engine, env(), &mut winapi_state),
                 WinApiId::Gdi32Createcompatibledc,
             )
             .expect("CreateCompatibleDC");
-            assert_ne!(r.return_value, 0, "memory DC");
-            r.return_value
+            assert_ne!(handler_result.return_value, 0, "memory DC");
+            handler_result.return_value
         };
         let bmi_va = SCRATCH_VA + 0x100;
         let bits_out_va = SCRATCH_VA + 0x200;
@@ -925,26 +933,26 @@ mod tests {
         bmi[14..16].copy_from_slice(&32_u16.to_le_bytes()); // biBitCount
         engine.mem_write(bmi_va, &bmi).expect("BITMAPINFOHEADER");
         let (hbitmap, dib_bits_va) = {
-            let mut st = handle.state.lock().expect("lock");
+            let mut winapi_state = handle.state.lock().expect("lock");
             write_regs(&mut engine, mem_dc, bmi_va, 0, bits_out_va);
-            let r = dispatch_winapi_id(
-                &mut HandlerContext::new(&mut engine, env(), &mut st),
+            let handler_result = dispatch_winapi_id(
+                &mut HandlerContext::new(&mut engine, env(), &mut winapi_state),
                 WinApiId::Gdi32Createdibsection,
             )
             .expect("CreateDIBSection");
-            assert_ne!(r.return_value, 0, "DIB handle");
+            assert_ne!(handler_result.return_value, 0, "DIB handle");
             let mut bits = [0_u8; 8];
             engine
                 .mem_read(bits_out_va, &mut bits)
                 .expect("read *ppvBits");
-            (r.return_value, u64::from_le_bytes(bits))
+            (handler_result.return_value, u64::from_le_bytes(bits))
         };
         assert_ne!(dib_bits_va, 0, "DIB backing buffer");
         {
-            let mut st = handle.state.lock().expect("lock");
+            let mut winapi_state = handle.state.lock().expect("lock");
             write_regs(&mut engine, mem_dc, hbitmap, 0, 0);
             let _ = dispatch_winapi_id(
-                &mut HandlerContext::new(&mut engine, env(), &mut st),
+                &mut HandlerContext::new(&mut engine, env(), &mut winapi_state),
                 WinApiId::Gdi32Selectobject,
             )
             .expect("SelectObject");
@@ -964,7 +972,7 @@ mod tests {
         // BitBlt(window_dc, 0, 0, 320, 200, mem_dc, 0, 0, SRCCOPY) —
         // SDL_UpdateWindowSurface's Windows framebuffer blit, 1:1.
         {
-            let mut st = handle.state.lock().expect("lock");
+            let mut winapi_state = handle.state.lock().expect("lock");
             write_regs(&mut engine, window_dc, 0, 0, 320);
             engine
                 .mem_write(STACK_TOP + 0x28, &200_i32.to_le_bytes())
@@ -981,12 +989,12 @@ mod tests {
             engine
                 .mem_write(STACK_TOP + 0x48, &0x00CC_0020_u32.to_le_bytes())
                 .expect("SRCCOPY rop");
-            let r = dispatch_winapi_id(
-                &mut HandlerContext::new(&mut engine, env(), &mut st),
+            let handler_result = dispatch_winapi_id(
+                &mut HandlerContext::new(&mut engine, env(), &mut winapi_state),
                 WinApiId::Gdi32Bitblt,
             )
             .expect("BitBlt");
-            assert_eq!(r.return_value, 1, "BitBlt succeeds");
+            assert_eq!(handler_result.return_value, 1, "BitBlt succeeds");
         }
 
         // The blit deferred a publish (one frame per repaint cycle): nothing
@@ -998,9 +1006,9 @@ mod tests {
             "the blit defers: nothing published pre-drain"
         );
         {
-            let mut st = handle.state.lock().expect("lock");
+            let mut winapi_state = handle.state.lock().expect("lock");
             assert!(
-                st.present().drain_pending_publishes() >= 1,
+                winapi_state.present().drain_pending_publishes() >= 1,
                 "the runtime drain publishes the blit frame"
             );
         }

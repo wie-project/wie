@@ -212,13 +212,13 @@ impl<'a> SessionPumpHooks<'a> {
     /// on the primary engine without the WinAPI lock.
     fn publish_last_error_to_guest(&mut self, core: &mut QuantumCore<'_>) {
         let primary_tid = self.primary_tid;
-        core.with_locked(|engine, st| {
-            if st.active_tid() != primary_tid {
-                st.activate_thread(primary_tid);
+        core.with_locked(|engine, winapi_state| {
+            if winapi_state.active_tid() != primary_tid {
+                winapi_state.activate_thread(primary_tid);
             }
             wie_winapi::port::bind_current_tid(primary_tid);
-            st.absorb_guest_last_error(engine);
-            st.publish_last_error_to_guest(engine);
+            winapi_state.absorb_guest_last_error(engine);
+            winapi_state.publish_last_error_to_guest(engine);
         });
     }
 
@@ -434,16 +434,16 @@ impl QuantumHooks for SessionPumpHooks<'_> {
     fn on_activated(
         &mut self,
         _core: &mut QuantumCore<'_>,
-        st: &mut WinApiState,
+        winapi_state: &mut WinApiState,
     ) -> Result<Option<Step>> {
         // A worker called `ExitProcess`: the primary runs no more guest code
         // and ends the session with that code once the worker has finished.
-        if let Some(code) = st.worker_exit_code() {
+        if let Some(code) = winapi_state.worker_exit_code() {
             return Ok(Some(Step::Stop(EntryTraceTermination::ExitProcess {
                 code,
             })));
         }
-        if st.is_thread_stopping(st.active_tid()) {
+        if winapi_state.is_thread_stopping(winapi_state.active_tid()) {
             return Ok(Some(Step::Park(HostParkReason::PthreadWait)));
         }
         Ok(None)
@@ -917,8 +917,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             // stop).
             let handler_t0 = self.profile_enabled.then(Instant::now);
             {
-                let st = &mut *guard;
-                core.run_handler(st, resolved)?;
+                let winapi_state = &mut *guard;
+                core.run_handler(winapi_state, resolved)?;
             }
             if let Some(t0) = handler_t0 {
                 self.profile
@@ -1165,16 +1165,18 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         .dispatch_native_bridge(
                             core,
                             guard,
-                            |st| st.present().message_box_bridge.take(),
+                            |winapi_state| winapi_state.present().message_box_bridge.take(),
                             |bridge| {
                                 bridge.map(|hook| {
                                     hook(&request.caption, &request.text, request.message_box_type)
                                 })
                             },
-                            |st, bridge, picked| {
-                                st.present().message_box_bridge = bridge;
-                                if let Some(pending) =
-                                    st.window_state().pending_native_message_box.as_mut()
+                            |winapi_state, bridge, picked| {
+                                winapi_state.present().message_box_bridge = bridge;
+                                if let Some(pending) = winapi_state
+                                    .window_state()
+                                    .pending_native_message_box
+                                    .as_mut()
                                 {
                                     pending.pick = picked;
                                 }
@@ -1187,10 +1189,10 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         Ok(self.dispatch_native_bridge(
                             core,
                             guard,
-                            |st| st.window_state().print_job_bridge.take(),
+                            |winapi_state| winapi_state.window_state().print_job_bridge.take(),
                             |bridge| bridge.map(|hook| hook(request)),
-                            |st, bridge, succeeded| {
-                                let window_state = st.window_state();
+                            |winapi_state, bridge, succeeded| {
+                                let window_state = winapi_state.window_state();
                                 window_state.print_job_bridge = bridge;
                                 if let Some(pending) =
                                     window_state.pending_native_print_job.as_mut()
@@ -1222,10 +1224,10 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         // lock is held so the child sees the same C:\ / D:\
                         // mapping.
                         let (bottle_root, drive_d_root) = {
-                            let st = &mut *guard;
+                            let winapi_state = &mut *guard;
                             (
-                                st.volumes().bottle_root.clone(),
-                                st.volumes().drive_d_root.clone(),
+                                winapi_state.volumes().bottle_root.clone(),
+                                winapi_state.volumes().drive_d_root.clone(),
                             )
                         };
                         drop(guard);
@@ -1251,12 +1253,14 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         // (hProcess, hThread, dwProcessId, dwThreadId).
                         let spawn_outcome: Option<(u64, u64, u32, u32)> = match build {
                             Ok(mut child) => {
-                                let pid =
-                                    core.with_locked(|_, st| st.scheduler().alloc_child_pid());
-                                let (h_process, proc_obj) =
-                                    core.with_locked(|_, st| st.scheduler().register_process(pid));
-                                let (h_thread, thread_obj) = core.with_locked(|_, st| {
-                                    st.scheduler().register_detached_thread(pid)
+                                let pid = core.with_locked(|_, winapi_state| {
+                                    winapi_state.scheduler().alloc_child_pid()
+                                });
+                                let (h_process, proc_obj) = core.with_locked(|_, winapi_state| {
+                                    winapi_state.scheduler().register_process(pid)
+                                });
+                                let (h_thread, thread_obj) = core.with_locked(|_, winapi_state| {
+                                    winapi_state.scheduler().register_detached_thread(pid)
                                 });
                                 let spawned = std::thread::Builder::new()
                                     .name(format!("wie-child-{pid}"))
@@ -1301,10 +1305,10 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                             error = %error,
                                             "failed to spawn child host thread"
                                         );
-                                        core.with_locked(|_, st| {
-                                            st.scheduler().remove_object(h_process);
-                                            st.scheduler().remove_object(h_thread);
-                                            st.scheduler().forget_process(pid);
+                                        core.with_locked(|_, winapi_state| {
+                                            winapi_state.scheduler().remove_object(h_process);
+                                            winapi_state.scheduler().remove_object(h_thread);
+                                            winapi_state.scheduler().forget_process(pid);
                                         });
                                         None
                                     }
@@ -1584,16 +1588,16 @@ impl super::RuntimeSession {
                             // Clone queue under lock, park **without** process
                             // locks so the CS owner can Leave and wake us.
                             let t0 = Instant::now();
-                            let q = self
-                                .process
-                                .with_mut(|_, st| wie_winapi::port::resolve_cs_queue(st, cs));
-                            q.park_brief();
+                            let queue = self.process.with_mut(|_, winapi_state| {
+                                wie_winapi::port::resolve_cs_queue(winapi_state, cs)
+                            });
+                            queue.park_brief();
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             // Retry Enter: per-thread engine keeps primary
                             // regs; only restore TLS.
-                            self.process.with_mut(|_eng, st| {
-                                st.activate_thread(primary_tid);
+                            self.process.with_mut(|_eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
                             });
                             wie_winapi::port::bind_current_tid(primary_tid);
                             // Do not charge API index again — undo increment.
@@ -1604,8 +1608,8 @@ impl super::RuntimeSession {
                             // locks so workers can ExitThread / SetEvent /
                             // CreateThread.
                             drop(self.process.drain_spawns());
-                            let target = self.process.with_mut(|_, st| {
-                                wie_winapi::port::resolve_wait_target(st, handle)
+                            let target = self.process.with_mut(|_, winapi_state| {
+                                wie_winapi::port::resolve_wait_target(winapi_state, handle)
                             });
                             // Event-driven infinite wait (Painpoint 1):
                             // register on the object's waiter registry FIRST,
@@ -1653,14 +1657,18 @@ impl super::RuntimeSession {
                                             )
                                             .unwrap_or(0);
                                             let bound = {
-                                                let next = self.process.with_winapi_ref(|st| {
-                                                    st.winmm_ref()
-                                                        .and_then(|w| w.next_due_in_ms(now))
-                                                });
-                                                let period = self.process.with_winapi_ref(|st| {
-                                                    st.winmm_ref()
-                                                        .map_or(0, |w| w.timer_period_ms())
-                                                });
+                                                let next =
+                                                    self.process.with_winapi_ref(|winapi_state| {
+                                                        winapi_state
+                                                            .winmm_ref()
+                                                            .and_then(|w| w.next_due_in_ms(now))
+                                                    });
+                                                let period =
+                                                    self.process.with_winapi_ref(|winapi_state| {
+                                                        winapi_state
+                                                            .winmm_ref()
+                                                            .map_or(0, |w| w.timer_period_ms())
+                                                    });
                                                 let base = next.unwrap_or(50);
                                                 base.min(if period > 0 { period } else { 50 })
                                                     .max(1)
@@ -1669,14 +1677,17 @@ impl super::RuntimeSession {
                                                 None,
                                                 std::time::Duration::from_millis(u64::from(bound)),
                                             );
-                                            let due = self.process.with_winapi_ref(|st| {
-                                                let now2 = u32::try_from(
-                                                    wie_winapi::port::tick_count_32()
-                                                        & u64::from(u32::MAX),
-                                                )
-                                                .unwrap_or(0);
-                                                st.winmm_ref().is_some_and(|w| w.peek_due(now2))
-                                            });
+                                            let due =
+                                                self.process.with_winapi_ref(|winapi_state| {
+                                                    let now2 = u32::try_from(
+                                                        wie_winapi::port::tick_count_32()
+                                                            & u64::from(u32::MAX),
+                                                    )
+                                                    .unwrap_or(0);
+                                                    winapi_state
+                                                        .winmm_ref()
+                                                        .is_some_and(|w| w.peek_due(now2))
+                                                });
                                             if due {
                                                 timer_wake = true;
                                                 break;
@@ -1693,8 +1704,8 @@ impl super::RuntimeSession {
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             if !timer_wake {
-                                self.process.with_mut(|eng, st| {
-                                    st.activate_thread(primary_tid);
+                                self.process.with_mut(|eng, winapi_state| {
+                                    winapi_state.activate_thread(primary_tid);
                                     wie_winapi::port::bind_current_tid(primary_tid);
                                     let _ =
                                         eng.return_from_win64_api(u64::from(result)).map_err(|e| {
@@ -1719,9 +1730,9 @@ impl super::RuntimeSession {
                             // or the process starts dying — then re-enter the
                             // idempotent handler.
                             let t0 = Instant::now();
-                            let park = self
-                                .process
-                                .with_mut(|_, st| wie_winapi::port::take_park(st, primary_tid));
+                            let park = self.process.with_mut(|_, winapi_state| {
+                                wie_winapi::port::take_park(winapi_state, primary_tid)
+                            });
                             match park {
                                 Some(park) => {
                                     let deadline = Instant::now() + park.slice;
@@ -1774,8 +1785,8 @@ impl super::RuntimeSession {
                             );
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            self.process.with_mut(|eng, st| {
-                                st.activate_thread(primary_tid);
+                            self.process.with_mut(|eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
                                 wie_winapi::port::bind_current_tid(primary_tid);
                                 let _ = eng.return_from_win64_api(0).map_err(|e| {
                                     tracing::error!("guest stack corrupted on sleep park: {e}")
@@ -1788,15 +1799,15 @@ impl super::RuntimeSession {
                         }
                         HostParkReason::WaitMultiple => {
                             drop(self.process.drain_spawns());
-                            let req = self
-                                .process
-                                .with_mut(|_, st| st.scheduler().take_multi_wait(primary_tid));
+                            let req = self.process.with_mut(|_, winapi_state| {
+                                winapi_state.scheduler().take_multi_wait(primary_tid)
+                            });
                             let t0 = Instant::now();
                             let result = match req {
                                 Some(req) => {
-                                    let targets = self
-                                        .process
-                                        .with_mut(|_, st| st.wait_targets(&req.handles));
+                                    let targets = self.process.with_mut(|_, winapi_state| {
+                                        winapi_state.wait_targets(&req.handles)
+                                    });
                                     match targets {
                                         Some(targets) => {
                                             if req.timeout_ms == wie_winapi::port::INFINITE {
@@ -1851,8 +1862,8 @@ impl super::RuntimeSession {
                             };
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            self.process.with_mut(|eng, st| {
-                                st.activate_thread(primary_tid);
+                            self.process.with_mut(|eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
                                 wie_winapi::port::bind_current_tid(primary_tid);
                                 let _ = eng.return_from_win64_api(u64::from(result)).map_err(|e| {
                                     tracing::error!("guest stack corrupted on wait park: {e}")
