@@ -36,6 +36,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+pub(crate) mod d3d9;
 mod solid;
 mod target;
 
