@@ -1,0 +1,677 @@
+//! Handles `SHLWAPI.dll` — the shell path/string utilities (`Path*`, `Str*`).
+//!
+//! Wine's PE `shlwapi.dll` implements none of these itself: its import table
+//! names `kernelbase.dll` for the whole family, so Wine's `shlwapi` is a
+//! forwarder layer. A guest copy therefore reaches these handlers twice over —
+//! directly as `shlwapi.dll!PathCombineW`, and through Wine's own forwarder as
+//! `kernelbase.dll!PathCombineW`, which [`crate::builtin_export_library`]
+//! resolves here because `shlwapi.dll` is in `KERNELBASE_BUILTINS`.
+//!
+//! Only the utilities WIE's guests actually call are listed. Every other export
+//! keeps the soft placeholder, so an unimplemented one still stops and names
+//! itself instead of silently returning a wrong answer.
+//!
+//! The A and W halves share one body each: a path is read as a `Vec<u16>` of
+//! units — UTF-16 code units for the W path, cp1252 bytes widened for the A
+//! path — and written back in the same width. Returned pointers are unit
+//! strides apart, so `pszPath + offset` is right for both.
+//!
+//! String dispatch, stateless apart from the two VFS probes
+//! (`PathFileExistsW`, `PathIsDirectoryW`).
+
+use anyhow::Result;
+
+use crate::gdi32::{ArgReg, read_arg};
+use crate::guest_string::{encode_cp1252, read_ansi_lossy, read_utf16_lossy, write_utf16_units};
+use crate::{HandlerContext, WinApiHandlerResult};
+
+/// Cap for a guest path argument, in units. Same 32 KiB window the `Path*`
+/// buffers are read with; the page-safe reader stops at the NUL far earlier
+/// for a real path.
+const PATH_MAX_UNITS: usize = 32_768;
+/// `MAX_PATH` — the destination budget the `Path*` writers work against. The
+/// family has no size parameter, so the documented limit is the only bound
+/// available.
+const MAX_PATH: usize = 260;
+
+crate::soft_dispatch::soft_exports! {
+    ("pathaddbackslasha", handle_path_add_backslash_a),
+    ("pathaddbackslashw", handle_path_add_backslash_w),
+    ("pathappenda", handle_path_append_a),
+    ("pathappendw", handle_path_append_w),
+    ("pathcombinea", handle_path_combine_a),
+    ("pathcombinew", handle_path_combine_w),
+    ("pathfileexistsa", handle_path_file_exists_a),
+    ("pathfileexistsw", handle_path_file_exists_w),
+    ("pathfindextensiona", handle_path_find_extension_a),
+    ("pathfindextensionw", handle_path_find_extension_w),
+    ("pathfindfilenamea", handle_path_find_file_name_a),
+    ("pathfindfilenamew", handle_path_find_file_name_w),
+    ("pathisdirectorya", handle_path_is_directory_a),
+    ("pathisdirectoryw", handle_path_is_directory_w),
+    ("pathisrelativea", handle_path_is_relative_a),
+    ("pathisrelativew", handle_path_is_relative_w),
+    ("pathremovebackslasha", handle_path_remove_backslash_a),
+    ("pathremovebackslashw", handle_path_remove_backslash_w),
+    ("pathremovefilespeca", handle_path_remove_file_spec_a),
+    ("pathremovefilespecw", handle_path_remove_file_spec_w),
+    ("pathstrippatha", handle_path_strip_path_a),
+    ("pathstrippathw", handle_path_strip_path_w),
+    ("strcmpa", handle_str_cmp_a),
+    ("strcmpia", handle_str_cmp_i_a),
+    ("strcmpiw", handle_str_cmp_i_w),
+    ("strcmpna", handle_str_cmp_n_a),
+    ("strcmpnia", handle_str_cmp_n_i_a),
+    ("strcmpniw", handle_str_cmp_n_i_w),
+    ("strcmpnw", handle_str_cmp_n_w),
+    ("strcmpw", handle_str_cmp_w),
+    ("strstria", handle_str_str_i_a),
+    ("strstriw", handle_str_str_i_w),
+}
+
+/// Dispatch a `SHLWAPI.dll` export by name (case-insensitive).
+pub fn dispatch_shlwapi(
+    ctx: &mut HandlerContext<'_>,
+    name: &str,
+) -> Result<Option<WinApiHandlerResult>> {
+    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
+}
+
+/// `\` or `/` — the two separators every `Path*` routine accepts.
+#[must_use]
+fn is_separator(unit: u16) -> bool {
+    unit == u16::from(b'\\') || unit == u16::from(b'/')
+}
+
+/// `unit`, ASCII-uppercased. `StrStrI*` compares case-insensitively; paths are
+/// ASCII in practice, and leaving non-ASCII units alone is the honest scope for
+/// a host fallback rather than a half-built case table.
+#[must_use]
+fn fold(unit: u16) -> u16 {
+    if unit >= u16::from(b'a') && unit <= u16::from(b'z') {
+        unit - (u16::from(b'a') - u16::from(b'A'))
+    } else {
+        unit
+    }
+}
+
+/// Bytes per unit for the path width in play: one for the A path, two for W.
+#[must_use]
+fn unit_bytes(wide: bool) -> u64 {
+    if wide { 2 } else { 1 }
+}
+
+/// Guest VA of the unit `offset` units into the string at `base`.
+#[must_use]
+fn unit_address(base: u64, offset: usize, wide: bool) -> u64 {
+    base.saturating_add(
+        u64::try_from(offset)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(unit_bytes(wide)),
+    )
+}
+
+/// The units of a guest path argument, with `NULL` read as empty.
+///
+/// The W path is exact UTF-16; the A path is decoded cp1252 (UTF-8 first, as
+/// every A reader in WIE does) and re-encoded to the same bytes, so a path with
+/// no characters outside the ACP round-trips unchanged.
+fn read_path(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    va: u64,
+    wide: bool,
+    api: &str,
+) -> Result<Vec<u16>> {
+    if va == 0 {
+        return Ok(Vec::new());
+    }
+    if wide {
+        let text = read_utf16_lossy(engine, va, PATH_MAX_UNITS)
+            .map_err(|err| err.context(format!("failed to read path for {api}")))?;
+        Ok(text.encode_utf16().collect())
+    } else {
+        let text = read_ansi_lossy(engine, va, PATH_MAX_UNITS)
+            .map_err(|err| err.context(format!("failed to read path for {api}")))?;
+        Ok(encode_cp1252(&text).into_iter().map(u16::from).collect())
+    }
+}
+
+/// Write `units` over the path at `va`, NUL-terminated, truncating to `cap`
+/// units including the terminator.
+fn write_path(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    va: u64,
+    wide: bool,
+    cap: usize,
+    units: &[u16],
+) -> Result<()> {
+    let mut out: Vec<u16> = units.iter().take(cap.saturating_sub(1)).copied().collect();
+    out.push(0);
+    if wide {
+        write_utf16_units(engine, va, &out).map_err(|err| err.context("write guest units"))
+    } else {
+        let bytes: Vec<u8> = out
+            .iter()
+            .map(|unit| u8::try_from(*unit).unwrap_or(b'?'))
+            .collect();
+        engine.mem_write(va, &bytes).map_err(Into::into)
+    }
+}
+
+/// `LPWSTR PathFindFileNameW` / `LPSTR PathFindFileNameA` — pointer to the last
+/// component.
+///
+/// The last separator wins, matching Wine's `kernelbase` loop: a trailing
+/// separator yields a pointer to the terminating NUL, and a path with no
+/// separator yields the argument itself. `NULL` yields `NULL`.
+fn path_find_file_name(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let units = read_path(engine, path_va, wide, api)?;
+    let start = units
+        .iter()
+        .rposition(|unit| is_separator(*unit))
+        .map_or(0, |index| index + 1);
+    ctx.finish(unit_address(path_va, start, wide))
+}
+
+/// `LPWSTR PathFindExtensionW` / `LPSTR PathFindExtensionA` — pointer to the
+/// `.` that starts the last component's extension.
+///
+/// The `Path*` contract: a dot in a directory name is not an extension (the
+/// scan resets at every separator), and a component with no dot yields a
+/// pointer to the terminating NUL, so `PathFindExtensionW(p)` is a safe
+/// "no extension" answer to read from.
+fn path_find_extension(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let units = read_path(engine, path_va, wide, api)?;
+    let mut last_dot = None;
+    for (index, unit) in units.iter().enumerate() {
+        match *unit {
+            unit if is_separator(unit) => last_dot = None,
+            unit if unit == u16::from(b'.') => last_dot = Some(index),
+            _ => {}
+        }
+    }
+    ctx.finish(unit_address(path_va, last_dot.unwrap_or(units.len()), wide))
+}
+
+/// `BOOL PathRemoveFileSpec*` — drop the last component and the separators
+/// before it, in place.
+///
+/// `C:\Users\WIE\Documents\shell_test.txt` becomes `C:\Users\WIE\Documents`; a
+/// path that is already bare is left alone and answers FALSE. The documented
+/// Windows quirk is preserved: `C:\file.txt` becomes `C:` (the separator that
+/// ended the root goes with the file name).
+fn path_remove_file_spec(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let units = read_path(engine, path_va, wide, api)?;
+    let name_start = units
+        .iter()
+        .rposition(|unit| is_separator(*unit))
+        .map_or(0, |index| index + 1);
+    if name_start == 0 {
+        // No separator: the whole string is a file name, nothing to remove.
+        return ctx.finish(0);
+    }
+    let mut end = name_start;
+    while end > 0 && is_separator(units[end - 1]) {
+        end -= 1;
+    }
+    if end == 0 {
+        return ctx.finish(0);
+    }
+    write_path(engine, path_va, wide, MAX_PATH, &units[..end])?;
+    ctx.finish(1)
+}
+
+/// `LPWSTR PathCombineW` / `LPSTR PathCombineA` — join a directory and a file
+/// name into `pszDest`.
+///
+/// A drive-qualified or rooted `pszFile` wins outright, matching `PathCombine`;
+/// otherwise the directory's trailing separators are collapsed to one. `.` and
+/// `..` are NOT resolved — this is the concat the callers WIE runs depend on,
+/// and canonicalisation is what `PathCanonicalize*` is for.
+fn path_combine(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let dest_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let dir_va = read_arg(engine, ArgReg::Rdx, api)?;
+    let file_va = read_arg(engine, ArgReg::R8, api)?;
+    if dest_va == 0 {
+        return ctx.finish(0);
+    }
+    let dir = read_path(engine, dir_va, wide, api)?;
+    let file = read_path(engine, file_va, wide, api)?;
+
+    let rooted = file.first().is_some_and(|unit| is_separator(*unit))
+        || (file.get(1) == Some(&u16::from(b':')));
+    let mut combined: Vec<u16> = Vec::new();
+    if !rooted {
+        let trimmed = dir
+            .iter()
+            .rposition(|unit| !is_separator(*unit))
+            .map_or(&dir[..0], |index| &dir[..=index]);
+        combined.extend_from_slice(trimmed);
+        if !trimmed.is_empty() && !file.is_empty() {
+            combined.push(u16::from(b'\\'));
+        }
+    }
+    combined.extend_from_slice(&file);
+
+    write_path(engine, dest_va, wide, MAX_PATH, &combined)?;
+    ctx.finish(dest_va)
+}
+
+/// The `StrCmp*` family: `psz1` against `psz2`, answering <0, 0, >0 the way
+/// the C runtimes do.
+///
+/// `n_va` is `0` for the uncapped variants; otherwise at most that many units
+/// are compared. `insensitive` folds ASCII case, the documented scope of every
+/// `Str*I*` helper.
+fn str_cmp(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    insensitive: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let left_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let right_va = read_arg(engine, ArgReg::Rdx, api)?;
+    let cap = read_arg(engine, ArgReg::R8, api)?;
+    let left = read_path(engine, left_va, wide, api)?;
+    let right = read_path(engine, right_va, wide, api)?;
+    let limit = if cap == 0 {
+        usize::MAX
+    } else {
+        usize::try_from(cap).unwrap_or(usize::MAX)
+    };
+    let mut answer = 0_i64;
+    for index in 0..limit {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        let (a, b) = if insensitive {
+            (fold(a), fold(b))
+        } else {
+            (a, b)
+        };
+        if a != b {
+            answer = i64::from(a) - i64::from(b);
+            break;
+        }
+        if a == 0 {
+            break;
+        }
+    }
+    ctx.finish(answer as u64)
+}
+
+/// Handles `SHLWAPI.dll!StrCmpA`.
+pub fn handle_str_cmp_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_cmp(ctx, false, false, "StrCmpA")
+}
+/// Handles `SHLWAPI.dll!StrCmpIA`.
+pub fn handle_str_cmp_i_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_cmp(ctx, false, true, "StrCmpIA")
+}
+/// Handles `SHLWAPI.dll!StrCmpIW`.
+pub fn handle_str_cmp_i_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_cmp(ctx, true, true, "StrCmpIW")
+}
+/// Handles `SHLWAPI.dll!StrCmpNA`.
+pub fn handle_str_cmp_n_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_cmp(ctx, false, false, "StrCmpNA")
+}
+/// Handles `SHLWAPI.dll!StrCmpNIA`.
+pub fn handle_str_cmp_n_i_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_cmp(ctx, false, true, "StrCmpNIA")
+}
+/// Handles `SHLWAPI.dll!StrCmpNIW`.
+pub fn handle_str_cmp_n_i_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_cmp(ctx, true, true, "StrCmpNIW")
+}
+/// Handles `SHLWAPI.dll!StrCmpNW`.
+pub fn handle_str_cmp_n_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_cmp(ctx, true, false, "StrCmpNW")
+}
+/// Handles `SHLWAPI.dll!StrCmpW`.
+pub fn handle_str_cmp_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_cmp(ctx, true, false, "StrCmpW")
+}
+
+/// `LPWSTR StrStrIW` / `LPSTR StrStrIA` — first case-insensitive occurrence of
+/// `pszSrch` in `pszFirst`.
+///
+/// An empty needle matches at `pszFirst`, as on Windows. No match — or either
+/// pointer NULL — answers NULL.
+fn str_str_i(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let haystack_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let needle_va = read_arg(engine, ArgReg::Rdx, api)?;
+    if haystack_va == 0 || needle_va == 0 {
+        return ctx.finish(0);
+    }
+    let haystack = read_path(engine, haystack_va, wide, api)?;
+    let needle = read_path(engine, needle_va, wide, api)?;
+    let match_at = if needle.is_empty() {
+        Some(0)
+    } else {
+        haystack.windows(needle.len()).position(|window| {
+            window
+                .iter()
+                .zip(&needle)
+                .all(|(left, right)| fold(*left) == fold(*right))
+        })
+    };
+    let answer = match_at.map_or(0, |offset| unit_address(haystack_va, offset, wide));
+    ctx.finish(answer)
+}
+
+/// `LPWSTR PathAddBackslashW` / `LPSTR PathAddBackslashA` — append a `\` if the
+/// path does not already end in one, in place, and return a pointer to the
+/// terminating NUL.
+///
+/// A path that already ends in a separator answers a pointer to its NUL
+/// unchanged, and the empty path is left alone. `NULL` answers `NULL`.
+fn path_add_backslash(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let mut units = read_path(engine, path_va, wide, api)?;
+    if units.is_empty() || units.last().is_some_and(|unit| is_separator(*unit)) {
+        return ctx.finish(unit_address(path_va, units.len(), wide));
+    }
+    units.push(u16::from(b'\\'));
+    write_path(engine, path_va, wide, MAX_PATH, &units)?;
+    ctx.finish(unit_address(path_va, units.len(), wide))
+}
+
+/// `BOOL PathAppendW` / `BOOL PathAppendA` — append `pszMore` to the directory
+/// in `pszPath`, in place.
+///
+/// A rooted or drive-qualified `pszMore` replaces the destination outright;
+/// otherwise the two are joined with exactly one separator. Nothing is
+/// resolved — `.` and `..` stay as written, which is `PathCanonicalize*`'s job.
+/// A result that does not fit `MAX_PATH` leaves the destination untouched and
+/// answers FALSE, as on Windows.
+fn path_append(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let more_va = read_arg(engine, ArgReg::Rdx, api)?;
+    if path_va == 0 || more_va == 0 {
+        return ctx.finish(0);
+    }
+    let path = read_path(engine, path_va, wide, api)?;
+    let more = read_path(engine, more_va, wide, api)?;
+    if more.is_empty() {
+        return ctx.finish(1);
+    }
+    let rooted = is_separator(more[0]) || more.get(1) == Some(&u16::from(b':'));
+    let combined: Vec<u16> = if rooted {
+        more
+    } else {
+        let body = path
+            .iter()
+            .rposition(|unit| !is_separator(*unit))
+            .map_or(0, |index| index + 1);
+        let mut joined = path[..body].to_vec();
+        if !joined.is_empty() {
+            joined.push(u16::from(b'\\'));
+        }
+        joined.extend_from_slice(&more);
+        joined
+    };
+    if combined.len() >= MAX_PATH {
+        return ctx.finish(0);
+    }
+    write_path(engine, path_va, wide, MAX_PATH, &combined)?;
+    ctx.finish(1)
+}
+
+/// `LPWSTR PathRemoveBackslashW` / `LPSTR PathRemoveBackslashA` — drop the one
+/// trailing separator, in place, and return a pointer to the terminating NUL.
+///
+/// One, not all: `C:\` becomes `C:` — the same documented quirk
+/// `PathRemoveFileSpec*` keeps for its root.
+fn path_remove_backslash(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let units = read_path(engine, path_va, wide, api)?;
+    let Some(last) = units.len().checked_sub(1) else {
+        return ctx.finish(path_va);
+    };
+    if !is_separator(units[last]) {
+        return ctx.finish(unit_address(path_va, units.len(), wide));
+    }
+    write_path(engine, path_va, wide, MAX_PATH, &units[..last])?;
+    ctx.finish(unit_address(path_va, last, wide))
+}
+
+/// `void PathStripPathW` / `void PathStripPathA` — reduce a fully qualified
+/// path to its last component, in place.
+///
+/// The name is moved to the front of the same buffer; a path that is already
+/// bare is left where it is.
+fn path_strip_path(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let units = read_path(engine, path_va, wide, api)?;
+    let start = units
+        .iter()
+        .rposition(|unit| is_separator(*unit))
+        .map_or(0, |index| index + 1);
+    if start == 0 {
+        return ctx.finish(0);
+    }
+    write_path(engine, path_va, wide, MAX_PATH, &units[start..])?;
+    ctx.finish(0)
+}
+
+/// `BOOL PathIsRelativeW` / `BOOL PathIsRelativeA` — TRUE when the path is not
+/// absolute, i.e. has neither a drive prefix nor a leading separator.
+///
+/// Windows counts the empty path as relative; `NULL` answers TRUE as well,
+/// which is what Wine's `kernelbase` does.
+fn path_is_relative(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(1);
+    }
+    let units = read_path(engine, path_va, wide, api)?;
+    let absolute = units.first().is_some_and(|unit| is_separator(*unit))
+        || units.get(1) == Some(&u16::from(b':'));
+    ctx.finish(u64::from(!absolute))
+}
+
+/// `BOOL PathFileExists*` — TRUE when the path names an existing file or
+/// directory in the bottle.
+///
+/// The answer comes from the VFS: a guest path that maps outside every volume
+/// (a registry-only name, an unmapped drive) does not exist. Unlike
+/// `GetFileAttributes*` this reports no error code of its own — the caller
+/// asked a yes/no question.
+fn path_file_exists(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let units = read_path(engine, path_va, wide, api)?;
+    let path = String::from_utf16_lossy(&units);
+    let exists = crate::vfs::guest_path_to_host(&state.file_io.volumes, &path)
+        .is_some_and(|map| map.host.exists());
+    ctx.finish(u64::from(exists))
+}
+
+/// `BOOL PathIsDirectory*` — TRUE when the path names an existing directory in
+/// the bottle.
+fn path_is_directory(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let units = read_path(engine, path_va, wide, api)?;
+    let path = String::from_utf16_lossy(&units);
+    let is_dir = crate::vfs::guest_path_to_host(&state.file_io.volumes, &path)
+        .is_some_and(|map| map.host.is_dir());
+    ctx.finish(u64::from(is_dir))
+}
+
+/// Handles `SHLWAPI.dll!PathAddBackslashA`.
+pub fn handle_path_add_backslash_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_add_backslash(ctx, false, "PathAddBackslashA")
+}
+/// Handles `SHLWAPI.dll!PathAddBackslashW`.
+pub fn handle_path_add_backslash_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_add_backslash(ctx, true, "PathAddBackslashW")
+}
+/// Handles `SHLWAPI.dll!PathAppendA`.
+pub fn handle_path_append_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_append(ctx, false, "PathAppendA")
+}
+/// Handles `SHLWAPI.dll!PathAppendW`.
+pub fn handle_path_append_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_append(ctx, true, "PathAppendW")
+}
+/// Handles `SHLWAPI.dll!PathCombineA`.
+pub fn handle_path_combine_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_combine(ctx, false, "PathCombineA")
+}
+/// Handles `SHLWAPI.dll!PathCombineW`.
+pub fn handle_path_combine_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_combine(ctx, true, "PathCombineW")
+}
+/// Handles `SHLWAPI.dll!PathFileExistsA`.
+pub fn handle_path_file_exists_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_file_exists(ctx, false, "PathFileExistsA")
+}
+/// Handles `SHLWAPI.dll!PathFileExistsW`.
+pub fn handle_path_file_exists_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_file_exists(ctx, true, "PathFileExistsW")
+}
+/// Handles `SHLWAPI.dll!PathFindFileNameA`.
+pub fn handle_path_find_file_name_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_find_file_name(ctx, false, "PathFindFileNameA")
+}
+/// Handles `SHLWAPI.dll!PathFindFileNameW`.
+pub fn handle_path_find_file_name_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_find_file_name(ctx, true, "PathFindFileNameW")
+}
+/// Handles `SHLWAPI.dll!PathFindExtensionA`.
+pub fn handle_path_find_extension_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_find_extension(ctx, false, "PathFindExtensionA")
+}
+/// Handles `SHLWAPI.dll!PathFindExtensionW`.
+pub fn handle_path_find_extension_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_find_extension(ctx, true, "PathFindExtensionW")
+}
+/// Handles `SHLWAPI.dll!PathIsDirectoryA`.
+pub fn handle_path_is_directory_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_directory(ctx, false, "PathIsDirectoryA")
+}
+/// Handles `SHLWAPI.dll!PathIsDirectoryW`.
+pub fn handle_path_is_directory_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_directory(ctx, true, "PathIsDirectoryW")
+}
+/// Handles `SHLWAPI.dll!PathIsRelativeA`.
+pub fn handle_path_is_relative_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_relative(ctx, false, "PathIsRelativeA")
+}
+/// Handles `SHLWAPI.dll!PathIsRelativeW`.
+pub fn handle_path_is_relative_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_relative(ctx, true, "PathIsRelativeW")
+}
+/// Handles `SHLWAPI.dll!PathRemoveBackslashA`.
+pub fn handle_path_remove_backslash_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_remove_backslash(ctx, false, "PathRemoveBackslashA")
+}
+/// Handles `SHLWAPI.dll!PathRemoveBackslashW`.
+pub fn handle_path_remove_backslash_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_remove_backslash(ctx, true, "PathRemoveBackslashW")
+}
+/// Handles `SHLWAPI.dll!PathRemoveFileSpecA`.
+pub fn handle_path_remove_file_spec_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_remove_file_spec(ctx, false, "PathRemoveFileSpecA")
+}
+/// Handles `SHLWAPI.dll!PathRemoveFileSpecW`.
+pub fn handle_path_remove_file_spec_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_remove_file_spec(ctx, true, "PathRemoveFileSpecW")
+}
+/// Handles `SHLWAPI.dll!PathStripPathA`.
+pub fn handle_path_strip_path_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_strip_path(ctx, false, "PathStripPathA")
+}
+/// Handles `SHLWAPI.dll!PathStripPathW`.
+pub fn handle_path_strip_path_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_strip_path(ctx, true, "PathStripPathW")
+}
+/// Handles `SHLWAPI.dll!StrStrIA`.
+pub fn handle_str_str_i_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_str_i(ctx, false, "StrStrIA")
+}
+/// Handles `SHLWAPI.dll!StrStrIW`.
+pub fn handle_str_str_i_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    str_str_i(ctx, true, "StrStrIW")
+}
