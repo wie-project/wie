@@ -6,6 +6,7 @@ use super::{
     read_wide_string_from_cpu, write_guest_u64, write_guest_utf16_units,
 };
 use crate::capability::LastErrorAccess;
+use crate::win64_args::arg;
 
 /// Handles `KERNEL32.dll!GetCurrentDirectoryW`.
 ///
@@ -184,18 +185,12 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
     let _target_proc = engine.read_r8()?;
     let target_handle_va = engine.read_r9()?;
 
-    // Read dwOptions from the guest stack to honour DUPLICATE_CLOSE_SOURCE.
-    let rsp = engine.read_rsp()?;
-    let mut opt_bytes = [0_u8; 4];
-    let close_source = if engine
-        .mem_read(rsp.wrapping_add(0x38), &mut opt_bytes)
-        .is_ok()
-    {
-        let opts = u32::from_le_bytes(opt_bytes);
+    // `dwOptions` is the 7th argument; an unreadable slot degrades to
+    // "no close-source".
+    let close_source = arg(engine, 6).is_ok_and(|raw| {
+        let opts = u32::try_from(raw & 0xffff_ffff).unwrap_or(0);
         (opts & DUPLICATE_CLOSE_SOURCE) != 0
-    } else {
-        false
-    };
+    });
 
     // Resolve pseudohandles to real kernel objects.
     // Windows: (HANDLE)-1 = GetCurrentProcess, (HANDLE)-2 = GetCurrentThread.

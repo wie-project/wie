@@ -9,7 +9,7 @@ use super::{
     INVALID_HANDLE_VALUE, INVALID_SET_FILE_POINTER, LOGICAL_DRIVE_TCHARS, OPEN_ALWAYS,
     OPEN_EXISTING, OpenGuestFile, Path, Result, TRUNCATE_EXISTING, WinApiHandlerResult,
     WinApiState, checked_address, get_user_profile_dir_impl, is_main_module_path, low_u32,
-    read_ansi_string_from_cpu, read_guest_utf16_lossy, read_stack_u64, read_u16, read_u64,
+    read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_u64,
     read_wide_string_from_cpu, ret_bool_true, ret_u64, write_guest_u16, write_guest_u32,
     write_guest_u64, write_guest_utf16_units,
 };
@@ -18,6 +18,7 @@ use crate::guest_layout::{
     FIND_DATA_W_ALT_NAME_OFFSET, FindDataHeader,
 };
 use crate::guest_memory::with_typed_write;
+use crate::win64_args::arg;
 
 pub use dir::*;
 pub use open::*;
@@ -204,11 +205,13 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
             .context("failed to read CreateFile file name")?
     };
 
-    // 5th arg (CreationDisposition) lives at [RSP+0x28] at Win64 API entry,
-    // 6th (FlagsAndAttributes) at [RSP+0x30].
-    let creation_disposition =
-        read_create_file_stack_u32(ctx.engine, 0x28).map_or(OPEN_EXISTING, u64::from);
-    let flags_and_attributes = read_create_file_stack_u32(ctx.engine, 0x30).unwrap_or(0);
+    // 5th argument is CreationDisposition, 6th is FlagsAndAttributes; an
+    // unreadable slot degrades to the documented default.
+    let creation_disposition = arg(ctx.engine, 4).map_or(OPEN_EXISTING, |raw| {
+        u64::from(u32::try_from(raw & 0xffff_ffff).unwrap_or(0))
+    });
+    let flags_and_attributes =
+        arg(ctx.engine, 5).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
 
     // The console devices are the standard handles; Wine's `_getch` and
     // `_kbhit` open `CONIN$` by name.

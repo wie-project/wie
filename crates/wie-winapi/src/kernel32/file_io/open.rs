@@ -244,25 +244,6 @@ fn resolve_guest_file_bytes_inner(state: &WinApiState, guest_path: &str) -> Resu
 
     anyhow::bail!("guest file not found: {guest_path}")
 }
-pub(crate) fn read_create_file_stack_u32(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    offset: u64,
-) -> Result<u32> {
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for CreateFile stack arg")?;
-
-    let address = rsp
-        .checked_add(offset)
-        .context("CreateFile stack arg address overflow")?;
-
-    let mut bytes = [0_u8; 4];
-    engine
-        .mem_read(address, &mut bytes)
-        .context("failed to read CreateFile stack arg")?;
-
-    Ok(u32::from_le_bytes(bytes))
-}
 pub(crate) fn allocate_open_file(
     state: &mut WinApiState,
     path: &str,
