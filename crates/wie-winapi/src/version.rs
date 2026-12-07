@@ -28,9 +28,10 @@
 
 use anyhow::{Context, Result};
 
+use crate::win64_args::arg;
 use crate::{
     HandlerContext, WinApiHandlerResult, WinApiState,
-    kernel32::{self, read_ansi_string_from_cpu, read_stack_u64, read_wide_string_from_cpu},
+    kernel32::{self, read_ansi_string_from_cpu, read_wide_string_from_cpu},
 };
 
 /// Win32 `ERROR_FILE_NOT_FOUND`.
@@ -754,7 +755,7 @@ fn get_file_version_info_ex(
     let data_len = engine
         .read_r9()
         .with_context(|| format!("failed to read R9 for {api}"))?;
-    let data_va = read_stack_u64(engine, 0x28)?; // 5th arg
+    let data_va = arg(engine, 4)?; // 5th arg
     let path = enc.read_string(engine, file_va, 1024)?;
     let full_path = resolve_guest_path(state, &path);
     finish_version_info(engine, state, &full_path, data_len, data_va)
@@ -912,10 +913,10 @@ fn ver_find_file(
     let file_va = engine
         .read_rdx()
         .with_context(|| format!("failed to read RDX for {api}"))?;
-    let cur_dir_va = read_stack_u64(engine, 0x28)?;
-    let cur_dir_len_va = read_stack_u64(engine, 0x30)?;
-    let dest_dir_va = read_stack_u64(engine, 0x38)?;
-    let dest_dir_len_va = read_stack_u64(engine, 0x40)?;
+    let cur_dir_va = arg(engine, 4)?;
+    let cur_dir_len_va = arg(engine, 5)?;
+    let dest_dir_va = arg(engine, 6)?;
+    let dest_dir_len_va = arg(engine, 7)?;
     let file = enc.read_string(engine, file_va, 1024)?;
     let (mut flags, located) = find_file_dirs(state, &file);
     // Report the located directory; the dest dir is a Windows-versioning
@@ -980,9 +981,9 @@ fn ver_install_file(
     let src_dir_va = engine
         .read_r9()
         .with_context(|| format!("failed to read R9 for {api}"))?;
-    let dest_dir_va = read_stack_u64(engine, 0x28)?;
-    let tmp_file_va = read_stack_u64(engine, 0x38)?;
-    let tmp_file_len_va = read_stack_u64(engine, 0x40)?;
+    let dest_dir_va = arg(engine, 4)?;
+    let tmp_file_va = arg(engine, 6)?;
+    let tmp_file_len_va = arg(engine, 7)?;
     let src_file = enc.read_string(engine, src_file_va, 1024)?;
     let dest_file = enc.read_string(engine, dest_file_va, 1024)?;
     let src_dir = enc.read_string(engine, src_dir_va, 1024)?;

@@ -33,9 +33,8 @@ use anyhow::{Context, Result, anyhow};
 
 use crate::capability::LastErrorAccess;
 use crate::guest_memory::write_u32;
-use crate::kernel32::{
-    low_u32, read_ansi_string_from_cpu, read_stack_u64, read_wide_string_from_cpu,
-};
+use crate::kernel32::{low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu};
+use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 /// Fake `HINTERNET` handle base — clear of every other handle namespace
@@ -597,7 +596,7 @@ fn handle_internet_open(
     let _access_type = engine.read_rdx()?;
     let _proxy = engine.read_r8()?;
     let _proxy_bypass = engine.read_r9()?;
-    let _flags = read_stack_u64(engine, 0x28)?;
+    let _flags = arg(engine, 4)?;
     let agent = if agent_va == 0 {
         String::new()
     } else {
@@ -649,10 +648,10 @@ fn handle_internet_connect(
     let server_va = engine.read_rdx()?;
     let port_raw = low_u32(engine.read_r8()?, &format!("{api} port"))?;
     let _user_va = engine.read_r9()?;
-    let _password_va = read_stack_u64(engine, 0x28)?;
-    let service = low_u32(read_stack_u64(engine, 0x30)?, &format!("{api} service"))?;
-    let _flags = read_stack_u64(engine, 0x38)?;
-    let _context = read_stack_u64(engine, 0x40)?;
+    let _password_va = arg(engine, 4)?;
+    let service = low_u32(arg(engine, 5)?, &format!("{api} service"))?;
+    let _flags = arg(engine, 6)?;
+    let _context = arg(engine, 7)?;
     let agent = {
         let wininet = state.wininet();
         match wininet.sessions.get(&session_handle) {
@@ -716,8 +715,8 @@ fn handle_internet_open_url(
     let url_va = engine.read_rdx()?;
     let headers_va = engine.read_r8()?;
     let _headers_len = engine.read_r9()?;
-    let _flags = read_stack_u64(engine, 0x28)?;
-    let _context = read_stack_u64(engine, 0x30)?;
+    let _flags = arg(engine, 4)?;
+    let _context = arg(engine, 5)?;
     let agent = {
         let wininet = state.wininet();
         match wininet.sessions.get(&session_handle) {
@@ -785,10 +784,10 @@ fn handle_http_open_request(
     let verb_va = engine.read_rdx()?;
     let object_va = engine.read_r8()?;
     let version_va = engine.read_r9()?;
-    let _referrer_va = read_stack_u64(engine, 0x28)?;
-    let _accept_types_va = read_stack_u64(engine, 0x30)?;
-    let _flags = read_stack_u64(engine, 0x38)?;
-    let _context = read_stack_u64(engine, 0x40)?;
+    let _referrer_va = arg(engine, 4)?;
+    let _accept_types_va = arg(engine, 5)?;
+    let _flags = arg(engine, 6)?;
+    let _context = arg(engine, 7)?;
     let (host, port, agent) = {
         let wininet = state.wininet();
         match wininet.connections.get(&conn_handle) {
@@ -848,10 +847,7 @@ fn handle_http_send_request(
     let headers_va = engine.read_rdx()?;
     let _headers_len = engine.read_r8()?;
     let optional_va = engine.read_r9()?;
-    let optional_len = low_u32(
-        read_stack_u64(engine, 0x28)?,
-        &format!("{api} optional length"),
-    )?;
+    let optional_len = low_u32(arg(engine, 4)?, &format!("{api} optional length"))?;
     let send_headers = enc.read_header_bytes(engine, headers_va)?;
     let body_len = usize::try_from(optional_len).context("optional length does not fit usize")?;
     let mut body = vec![0_u8; body_len];

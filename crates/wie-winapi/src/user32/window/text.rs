@@ -3,12 +3,12 @@
 //! `window.rs`).
 
 use super::class::{find_window, find_window_mut};
-use crate::gdi32::{ArgReg, read_arg};
 use crate::state::WindowFlags;
 use crate::user32::{
     Context, FAKE_WINDOW_HANDLE, HandlerContext, Result, WinApiHandlerResult, WinApiState,
     is_known_window, read_arg_string, write_out_string,
 };
+use crate::win64_args::{ArgReg, read_arg};
 
 /// Handles `USER32.dll!SetWindowTextA`.
 pub fn handle_set_window_text_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
