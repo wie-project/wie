@@ -1253,6 +1253,10 @@ pub fn run_gui_windowed(
     // fills each slot when its window is created. Clone for the guest
     // thread; the original moves into `WieApp`.
     let window_slots: ParentWindowSlots = Arc::new(Mutex::new(HashMap::new()));
+    // ... and the guest thread gets its own handle to the same map: the native
+    // panel bridges (registered there, before any window exists) read the
+    // focused window's slot to parent their panel.
+    let window_slots_guest = Arc::clone(&window_slots);
 
     let handle_rx = {
         let (tx, rx) = mpsc::channel::<GuestHandle>();
@@ -1270,9 +1274,9 @@ pub fn run_gui_windowed(
                     session_options,
                 ) {
                     Ok(mut session) => {
-                        // The common dialogs (open/save, font, find, print,
-                        // page setup) are the guest's own `comdlg32.dll`, so
-                        // the GUI has no policy to set for them any more.
+                        // The font, find and page-setup dialogs are the guest's
+                        // own `comdlg32.dll`; only the open/save panels (below)
+                        // and the MessageBox alert are native.
                         let handle = session.guest_handle();
 
                         // Wave 2: the D3D9 Draw*/Clear handlers record ops
@@ -1318,6 +1322,18 @@ pub fn run_gui_windowed(
                         // the user picks the destination and its options.
                         #[cfg(target_os = "macos")]
                         crate::gui::print::register_native_print_job_bridge(&handle);
+
+                        // The open/save panels (`GetOpenFileNameA/W`,
+                        // `GetSaveFileNameA/W`) are real macOS
+                        // NSOpenPanel/NSSavePanel dialogs rather than Wine's
+                        // in-guest Explorer windows: the `comdlg32` handlers
+                        // park the guest on this bridge, which blocks until
+                        // the panel is dismissed, and the handler's re-entry
+                        // writes the pick into the guest's `OPENFILENAME`.
+                        crate::gui::file_dialog::register_native_file_dialog_bridge(
+                            &handle,
+                            Arc::clone(&window_slots_guest),
+                        );
 
                         // Register the native-alert MessageBox bridge. The
                         // MessageBoxA/W handlers never call this directly:

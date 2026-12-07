@@ -49,6 +49,7 @@
 pub mod app;
 pub mod arg_preflight;
 pub mod capture;
+pub mod file_dialog;
 pub mod headless;
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod identity;
