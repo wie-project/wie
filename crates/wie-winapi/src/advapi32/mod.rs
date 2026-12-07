@@ -1,10 +1,11 @@
 use crate::guest_memory::{
-    checked_address, read_bytes, read_u32, read_u64, write_u32 as write_guest_u32,
-    write_u64 as write_guest_u64,
+    read_bytes, read_u32, write_u32 as write_guest_u32, write_u64 as write_guest_u64,
 };
 use crate::guest_string::{
     read_ansi_lossy as read_guest_ansi_lossy, read_utf16_lossy as read_guest_utf16_lossy,
 };
+use crate::kernel32::low_u32;
+use crate::win64_args::arg;
 use crate::{HandlerContext, RegistryKey, WinApiHandlerResult, WinApiState};
 use anyhow::{Context, Result};
 
@@ -59,21 +60,10 @@ fn reg_create_key(
                 .with_context(|| format!("failed to read R8 for {api}"))?,
             0,
         ),
-        PhkSource::Stack => {
-            let rsp = engine
-                .read_rsp()
-                .with_context(|| format!("failed to read RSP for {api}"))?;
-            (
-                read_u64(
-                    engine,
-                    checked_address(rsp, 0x40, &format!("{api} phkResult")),
-                )?,
-                read_u64(
-                    engine,
-                    checked_address(rsp, 0x48, &format!("{api} lpdwDisposition")),
-                )?,
-            )
-        }
+        PhkSource::Stack => (
+            arg(engine, 7).with_context(|| format!("failed to read {api} phkResult"))?,
+            arg(engine, 8).with_context(|| format!("failed to read {api} lpdwDisposition"))?,
+        ),
     };
 
     let subkey = if wide {
@@ -146,11 +136,7 @@ fn reg_open_key(
             .read_r8()
             .with_context(|| format!("failed to read R8 for {api}"))?,
         PhkSource::Stack => {
-            let rsp = engine
-                .read_rsp()
-                .with_context(|| format!("failed to read RSP for {api}"))?;
-            let address = checked_address(rsp, 0x28, &format!("{api} phkResult"));
-            read_u64(engine, address)?
+            arg(engine, 4).with_context(|| format!("failed to read {api} phkResult"))?
         }
     };
 
@@ -422,11 +408,7 @@ fn handle_get_file_security(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let _si = engine.read_rdx()?;
     let sd = engine.read_r8()?;
     let len = engine.read_r9()? & 0xffff_ffff;
-    let rsp = engine.read_rsp()?;
-    let needed_va = read_u64(
-        engine,
-        checked_address(rsp, 0x28, "GetFileSecurity length needed"),
-    )?;
+    let needed_va = arg(engine, 4).context("failed to read GetFileSecurity length needed")?;
     if needed_va != 0 {
         write_guest_u32(engine, needed_va, FAKE_SD_NEED)?;
     }
@@ -578,12 +560,9 @@ pub fn handle_reg_get_value_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let _flags = engine
         .read_r9()
         .context("failed to read R9 for RegGetValueW")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for RegGetValueW")?;
-    let type_va = read_u64(engine, checked_address(rsp, 0x28, "RegGetValueW pdwType"))?;
-    let data_va = read_u64(engine, checked_address(rsp, 0x30, "RegGetValueW pvData"))?;
-    let cb_va = read_u64(engine, checked_address(rsp, 0x38, "RegGetValueW pcbData"))?;
+    let type_va = arg(engine, 4).context("failed to read RegGetValueW pdwType")?;
+    let data_va = arg(engine, 5).context("failed to read RegGetValueW pvData")?;
+    let cb_va = arg(engine, 6).context("failed to read RegGetValueW pcbData")?;
 
     let subkey = read_optional_utf16_string(engine, subkey_va)?;
     let value_name = read_optional_utf16_string(engine, value_name_va)?;
@@ -624,17 +603,8 @@ pub fn handle_reg_query_value_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let type_va = engine
         .read_r9()
         .context("failed to read R9 for RegQueryValueExA")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for RegQueryValueExA")?;
-    let data_va = read_u64(
-        engine,
-        checked_address(rsp, 0x28, "RegQueryValueExA lpData"),
-    )?;
-    let cb_va = read_u64(
-        engine,
-        checked_address(rsp, 0x30, "RegQueryValueExA lpcbData"),
-    )?;
+    let data_va = arg(engine, 4).context("failed to read RegQueryValueExA lpData")?;
+    let cb_va = arg(engine, 5).context("failed to read RegQueryValueExA lpcbData")?;
     let value_name = read_optional_ansi_string(engine, value_name_va)?;
     let state = &mut *ctx.state;
     query_registry_value(engine, state, key, &value_name, type_va, data_va, cb_va)
@@ -655,17 +625,8 @@ pub fn handle_reg_query_value_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let type_va = engine
         .read_r9()
         .context("failed to read R9 for RegQueryValueExW")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for RegQueryValueExW")?;
-    let data_va = read_u64(
-        engine,
-        checked_address(rsp, 0x28, "RegQueryValueExW lpData"),
-    )?;
-    let cb_va = read_u64(
-        engine,
-        checked_address(rsp, 0x30, "RegQueryValueExW lpcbData"),
-    )?;
+    let data_va = arg(engine, 4).context("failed to read RegQueryValueExW lpData")?;
+    let cb_va = arg(engine, 5).context("failed to read RegQueryValueExW lpcbData")?;
     let value_name = read_optional_utf16_string(engine, value_name_va)?;
     let state = &mut *ctx.state;
     query_registry_value(engine, state, key, &value_name, type_va, data_va, cb_va)
@@ -759,16 +720,8 @@ pub fn handle_reg_set_value_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         .read_r9()
         .context("failed to read R9 for RegSetValueExA")?;
     let value_type = u32::try_from(value_type & 0xffff_ffff).unwrap_or(0);
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for RegSetValueExA")?;
-    let data_va = read_u64(engine, checked_address(rsp, 0x28, "RegSetValueExA lpData"))?;
-    let mut cb_buf = [0_u8; 4];
-    engine.mem_read(
-        checked_address(rsp, 0x30, "RegSetValueExA cbData"),
-        &mut cb_buf,
-    )?;
-    let cb_data = u32::from_le_bytes(cb_buf);
+    let data_va = arg(engine, 4).context("failed to read RegSetValueExA lpData")?;
+    let cb_data = low_u32(arg(engine, 5)?, "RegSetValueExA cbData")?;
     let value_name = read_optional_ansi_string(engine, value_name_va)?;
     let state = &mut *ctx.state;
     set_registry_value(engine, state, key, value_name, value_type, data_va, cb_data)
@@ -790,16 +743,8 @@ pub fn handle_reg_set_value_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         .read_r9()
         .context("failed to read R9 for RegSetValueExW")?;
     let value_type = u32::try_from(value_type & 0xffff_ffff).unwrap_or(0);
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for RegSetValueExW")?;
-    let data_va = read_u64(engine, checked_address(rsp, 0x28, "RegSetValueExW lpData"))?;
-    let mut cb_buf = [0_u8; 4];
-    engine.mem_read(
-        checked_address(rsp, 0x30, "RegSetValueExW cbData"),
-        &mut cb_buf,
-    )?;
-    let cb_data = u32::from_le_bytes(cb_buf);
+    let data_va = arg(engine, 4).context("failed to read RegSetValueExW lpData")?;
+    let cb_data = low_u32(arg(engine, 5)?, "RegSetValueExW cbData")?;
     let value_name = read_optional_utf16_string(engine, value_name_va)?;
     let state = &mut *ctx.state;
     set_registry_value(engine, state, key, value_name, value_type, data_va, cb_data)
@@ -1084,11 +1029,18 @@ fn handle_reg_enum_key_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let index = engine.read_rdx()? & 0xffff_ffff;
     let name_buf = engine.read_r8()?;
     let name_len_va = engine.read_r9()?;
-    let rsp = engine.read_rsp()?;
-    let _reserved = read_u64(engine, checked_address(rsp, 0x28, "lpReserved")).unwrap_or(0);
-    let _class = read_u64(engine, checked_address(rsp, 0x30, "lpClass")).unwrap_or(0);
-    let _class_len = read_u64(engine, checked_address(rsp, 0x38, "lpcClass")).unwrap_or(0);
-    let _ft = read_u64(engine, checked_address(rsp, 0x40, "lpftLastWriteTime")).unwrap_or(0);
+    let _reserved = arg(engine, 4)
+        .context("failed to read lpReserved")
+        .unwrap_or(0);
+    let _class = arg(engine, 5)
+        .context("failed to read lpClass")
+        .unwrap_or(0);
+    let _class_len = arg(engine, 6)
+        .context("failed to read lpcClass")
+        .unwrap_or(0);
+    let _ft = arg(engine, 7)
+        .context("failed to read lpftLastWriteTime")
+        .unwrap_or(0);
 
     // Gather all subkeys whose parent == hkey.
     let subkeys: Vec<&String> = state

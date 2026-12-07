@@ -27,8 +27,8 @@ use ahash::HashMapExt;
 
 use crate::HandlerContext;
 use crate::WinApiHandlerResult;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::state::WinApiState;
+use crate::win64_args::{ArgReg, read_arg};
 
 /// `CF_TEXT` — plain ANSI text (winuser.h). The edit-control clipboard
 /// contract (`WM_COPY` → `WM_PASTE`) and the OLE round-trip micro both use it.

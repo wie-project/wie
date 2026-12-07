@@ -12,6 +12,7 @@
 //! [`CryptState`] owns the handle tables and lives in a `DllStateMap` slot,
 //! heap-allocated on first call.
 
+use crate::win64_args::arg;
 use std::fs::File;
 use std::io::Read;
 
@@ -20,7 +21,6 @@ use anyhow::{Context, Result};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
-use crate::kernel32::read_stack_u64;
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// `CALG_SHA1` — SHA-1 hash algorithm id.
@@ -110,7 +110,7 @@ pub(crate) fn handle_crypt_acquire_context(
     let _container = engine.read_rdx()?;
     let _provider = engine.read_r8()?;
     let _prov_type = engine.read_r9()?;
-    let _flags = read_stack_u64(engine, 0x28)?;
+    let _flags = arg(engine, 4)?;
     let handle = ctx.state.crypto().alloc_provider();
     engine.mem_write(ph_prov, &handle.to_le_bytes())?;
     ctx.finish(1)
@@ -157,7 +157,7 @@ pub(crate) fn handle_crypt_create_hash(
     let algid = engine.read_rdx()?;
     let _h_key = engine.read_r8()?;
     let _flags = engine.read_r9()?;
-    let ph_hash = read_stack_u64(engine, 0x28)?;
+    let ph_hash = arg(engine, 4)?;
 
     let algorithm = match algid {
         CALG_SHA1 => HashAlgorithm::Sha1,
@@ -232,7 +232,7 @@ pub(crate) fn handle_crypt_get_hash_param(
     let dw_param = engine.read_rdx()?;
     let pb_data = engine.read_r8()?;
     let pdw_data_len = engine.read_r9()?;
-    let _flags = read_stack_u64(engine, 0x28)?;
+    let _flags = arg(engine, 4)?;
 
     if dw_param != HP_HASHVAL {
         ctx.state.process.last_error = NTE_BAD_PARAM;
