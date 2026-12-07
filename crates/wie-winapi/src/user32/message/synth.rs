@@ -72,8 +72,9 @@ pub(super) fn message_matches_filter(
 fn is_dialog_window(state: &WinApiState, handle: u64) -> bool {
     state
         .try_window_state()
-        .and_then(|ws| {
-            ws.windows
+        .and_then(|window_state| {
+            window_state
+                .windows
                 .iter()
                 .find(|w| w.handle == crate::handles::Hwnd::from(handle))
         })
@@ -88,8 +89,9 @@ fn descends_from_window(state: &WinApiState, child: u64, parent: u64) -> bool {
     }
     let mut current = child;
     loop {
-        let Some(window) = state.try_window_state().and_then(|ws| {
-            ws.windows
+        let Some(window) = state.try_window_state().and_then(|window_state| {
+            window_state
+                .windows
                 .iter()
                 .find(|w| w.handle == crate::handles::Hwnd::from(current))
         }) else {
@@ -117,13 +119,16 @@ fn dialog_filter_descendants(state: &WinApiState, window_filter: u64) -> Vec<cra
     if !is_dialog_window(state, window_filter) {
         return Vec::new();
     }
-    state.try_window_state().map_or_else(Vec::new, |ws| {
-        ws.windows
-            .iter()
-            .filter(|window| descends_from_window(state, window.handle.as_u64(), window_filter))
-            .map(|window| window.handle)
-            .collect()
-    })
+    state
+        .try_window_state()
+        .map_or_else(Vec::new, |window_state| {
+            window_state
+                .windows
+                .iter()
+                .filter(|window| descends_from_window(state, window.handle.as_u64(), window_filter))
+                .map(|window| window.handle)
+                .collect()
+        })
 }
 
 /// Whether `message` is a keyboard-input message.
@@ -322,12 +327,13 @@ pub(super) fn synthesize_idle_messages(
 /// record. Returns `None` for no brush / `NULL_BRUSH`.
 fn class_brush_color(state: &mut WinApiState, hwnd: u64) -> Option<u32> {
     let brush = {
-        let ws = state.try_window_state()?;
-        let window = ws
+        let window_state = state.try_window_state()?;
+        let window = window_state
             .windows
             .iter()
             .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))?;
-        ws.window_classes
+        window_state
+            .window_classes
             .iter()
             .find(|class| {
                 class.atom == window.class_atom

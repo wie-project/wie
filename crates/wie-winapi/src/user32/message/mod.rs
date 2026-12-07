@@ -941,7 +941,7 @@ mod tests {
     }
 
     /// An empty frame for the headless record slot.
-    fn empty_record() -> present::SurfaceFrame {
+    fn empty_surface_frame() -> present::SurfaceFrame {
         present::SurfaceFrame {
             width: 0,
             stride: 0,
@@ -968,7 +968,7 @@ mod tests {
         let mut state = test_state();
         let hwnd = push_brush_window(&mut state, "WhiteBrush", 6, 64, 32);
         mark_erase_pending(&mut state, hwnd);
-        state.present().record = Some(Box::new(empty_record()));
+        state.present().record = Some(Box::new(empty_surface_frame()));
 
         dispatch_wm_paint(&mut engine, &mut state, hwnd);
         state.present().drain_pending_publishes();
