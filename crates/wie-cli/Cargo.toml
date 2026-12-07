@@ -68,6 +68,9 @@ gui = [
     "dep:objc2",
     "dep:objc2-app-kit",
     "dep:objc2-foundation",
+    "dep:objc2-quartz-core",
+    "dep:objc2-io-surface",
+    "dep:objc2-core-foundation",
     "dep:wgpu",
     "dep:pollster",
     "dep:bytemuck",
@@ -137,7 +140,39 @@ rfd = { version = "0.17", optional = true, default-features = false }
 # RT_GROUP_ICON (`setApplicationIconImage:`) — the AppKit API for that chrome.
 # The feature is already on transitively (winit 0.30 lists it); naming it here
 # keeps this crate's direct edge explicit and does not add a package.
-objc2-app-kit = { version = "0.2", optional = true, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile"] }
+# `objc2-quartz-core` (not a feature flag of ours — it turns on NSView's
+# `layer`/`setLayer` accessors, which is how the IOSurface presenter in
+# `gui/present_layer.rs` reaches the view's CALayer).
+objc2-app-kit = { version = "0.2", optional = true, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "objc2-quartz-core"] }
+# Core Animation for the IOSurface present path (`gui/present_layer.rs`): the
+# CALayer whose `contents` is the guest frame, plus CATransaction to publish it
+# without an implicit animation. Already in Cargo.lock at 0.2.2 through
+# objc2-app-kit 0.2 — the same objc2 0.5 line, so NSView::layer() hands back
+# exactly this CALayer type.
+objc2-quartz-core = { version = "0.2", optional = true, features = ["CALayer", "CATransaction"] }
+# IOSurface: the CPU-written pixel buffer the layer shows instead of a Metal
+# drawable. Only the C bindings are used (IOSurfaceRef: create, lock/unlock,
+# bytes-per-row), so the `objc2` feature stays OFF and no second objc2 major
+# enters the type system — the surface reaches the 0.5-family CALayer as a raw
+# `contents` pointer.
+objc2-io-surface = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "alloc",
+    "libc",
+    "IOSurfaceRef",
+    "IOSurfaceTypes",
+    "objc2-core-foundation",
+] }
+# The CoreFoundation half of IOSurfaceCreate's property dictionary (CFNumber /
+# CFString / CFDictionary) that objc2-io-surface's bindings take. Its `objc2`
+# feature is off for the same reason.
+objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "alloc",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
 objc2 = { version = "0.5", optional = true, default-features = false, features = ["std", "alloc"] }
 objc2-foundation = { version = "0.2", optional = true, default-features = false, features = [
     "dispatch",
