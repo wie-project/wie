@@ -1204,25 +1204,13 @@ impl super::RuntimeSession {
 
         // Register .pdata function table for C++ exception handling.
         // RtlLookupFunctionEntry needs this to find unwind info by RIP.
-        if let Some(pdata) = pe_map_plan
-            .sections
-            .iter()
-            .find(|s| s.name.starts_with(".pdata"))
-        {
-            let off = usize::try_from(pdata.pointer_to_raw_data).unwrap_or(0);
-            let raw_len = usize::try_from(pdata.size_of_raw_data).unwrap_or(0);
-            if off > 0
-                && raw_len > 0
-                && let Some(raw) = pe_bytes.get(off..off.saturating_add(raw_len))
-            {
-                let entries = wie_winapi::port::parse_pdata(raw);
-                if !entries.is_empty() {
-                    winapi_state
-                        .scheduler()
-                        .install_function_table(image_summary.image_base, entries);
-                }
-            }
-        }
+        // Guest DLLs register theirs in `load_dll`.
+        wie_winapi::port::install_image_unwind_table(
+            &mut winapi_state,
+            image_summary.image_base,
+            &pe_map_plan.sections,
+            &pe_bytes,
+        );
 
         winapi_state.window_state().message_queue_idle_policy = idle_policy;
         // Main-module templates: the EXE does not go through `load_dll`, so its
