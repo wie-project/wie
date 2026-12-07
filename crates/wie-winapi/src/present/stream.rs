@@ -238,13 +238,13 @@ pub struct CaptureStreamerHandle {
 impl Drop for CaptureStreamerHandle {
     fn drop(&mut self) {
         self.channel.capture.stop();
-        if let Some(join) = self
+        if let Some(join_handle) = self
             .join
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            let _joined = join.join();
+            let _joined = join_handle.join();
         }
     }
 }
@@ -268,12 +268,12 @@ pub fn spawn_capture_streamer(
     wake: Box<dyn Fn() + Send>,
 ) -> Option<CaptureStreamerHandle> {
     let worker_channel = Arc::clone(&channel);
-    let join = super::spawn_render_thread("wie-d3d9-capture", move || {
+    let join_handle = super::spawn_render_thread("wie-d3d9-capture", move || {
         capture_thread(worker_channel, wake);
     })?;
     Some(CaptureStreamerHandle {
         channel,
-        join: std::sync::Mutex::new(Some(join)),
+        join: std::sync::Mutex::new(Some(join_handle)),
     })
 }
 
@@ -301,15 +301,15 @@ fn capture_thread(channel: Arc<super::PresentChannel>, wake: Box<dyn Fn() + Send
         }
         let t0 = super::frame_timing_enabled().then(Instant::now);
         let stride = super::surface_stride(flush.win_w);
-        let dims = (
+        let stride_and_height = (
             usize::try_from(stride).unwrap_or(0),
             usize::try_from(flush.win_h).unwrap_or(0),
         );
-        let needed = dims.0.saturating_mul(dims.1);
+        let pixel_count = stride_and_height.0.saturating_mul(stride_and_height.1);
         // Take this window's recycled buffer, sized for the current dims.
         let mut buffer = next_buffer.remove(&flush.hwnd).unwrap_or_default();
-        if buffer.len() != needed {
-            buffer = vec![0_u32; needed];
+        if buffer.len() != pixel_count {
+            buffer = vec![0_u32; pixel_count];
         }
         blit_frame_into(
             &mut buffer,

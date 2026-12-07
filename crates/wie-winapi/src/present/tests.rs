@@ -22,9 +22,9 @@ fn deferred_publishes_coalesce_per_dispatch() {
     assert!(state.published.is_empty());
     assert_eq!(state.pending_publishes.len(), 1);
 
-    let published = state.drain_pending_publishes();
+    let publish_count = state.drain_pending_publishes();
     assert_eq!(
-        published, 1,
+        publish_count, 1,
         "N deferred writes in one dispatch → 1 publish"
     );
     assert!(state.pending_publishes.is_empty());
@@ -43,15 +43,15 @@ fn deferred_publishes_coalesce_per_dispatch() {
 #[test]
 fn deferred_publish_of_two_hwnds_emits_one_frame_each() {
     let mut state = PresentState::new();
-    let a = Hwnd::from(1);
-    let b = Hwnd::from(2);
-    state.ensure_surface(a, 100, 100);
-    state.ensure_surface(b, 100, 100);
-    state.publish_deferred(a);
-    state.publish_deferred(b);
+    let hwnd_a = Hwnd::from(1);
+    let hwnd_b = Hwnd::from(2);
+    state.ensure_surface(hwnd_a, 100, 100);
+    state.ensure_surface(hwnd_b, 100, 100);
+    state.publish_deferred(hwnd_a);
+    state.publish_deferred(hwnd_b);
     assert_eq!(state.drain_pending_publishes(), 2);
-    assert!(state.published.contains_key(&a));
-    assert!(state.published.contains_key(&b));
+    assert!(state.published.contains_key(&hwnd_a));
+    assert!(state.published.contains_key(&hwnd_b));
 }
 
 #[test]
@@ -59,9 +59,9 @@ fn request_host_sync_fires_the_stored_wake() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut state = PresentState::new();
     let fired = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&fired);
+    let wake_flag = Arc::clone(&fired);
     state.wake = Some(Box::new(move || {
-        flag.store(true, Ordering::SeqCst);
+        wake_flag.store(true, Ordering::SeqCst);
     }));
 
     state.request_host_sync();
@@ -84,24 +84,24 @@ fn request_host_sync_without_wake_is_a_no_op() {
 #[test]
 fn register_top_level_stacks_top_and_bumps_both_revs() {
     let mut state = PresentState::new();
-    let a = Hwnd::from(1);
-    let b = Hwnd::from(2);
+    let hwnd_a = Hwnd::from(1);
+    let hwnd_b = Hwnd::from(2);
 
-    state.register_top_level(a);
+    state.register_top_level(hwnd_a);
     assert_eq!(state.windows_rev, 1);
     assert_eq!(state.z_rev, 1);
     assert_eq!(
         state.z_order,
-        vec![a],
+        vec![hwnd_a],
         "the first top-level is the only row"
     );
 
-    state.register_top_level(b);
+    state.register_top_level(hwnd_b);
     assert_eq!(state.windows_rev, 2);
     assert_eq!(state.z_rev, 2);
     assert_eq!(
         state.z_order,
-        vec![a, b],
+        vec![hwnd_a, hwnd_b],
         "creation order, newest on top (back-to-front)"
     );
 }
@@ -112,17 +112,21 @@ fn register_top_level_stacks_top_and_bumps_both_revs() {
 #[test]
 fn unregister_top_level_removes_from_z_order() {
     let mut state = PresentState::new();
-    let a = Hwnd::from(1);
-    let b = Hwnd::from(2);
-    let c = Hwnd::from(3);
-    state.register_top_level(a);
-    state.register_top_level(b);
-    state.register_top_level(c);
+    let hwnd_a = Hwnd::from(1);
+    let hwnd_b = Hwnd::from(2);
+    let hwnd_c = Hwnd::from(3);
+    state.register_top_level(hwnd_a);
+    state.register_top_level(hwnd_b);
+    state.register_top_level(hwnd_c);
     let rev_before = state.z_rev;
 
-    state.unregister_top_level(b);
+    state.unregister_top_level(hwnd_b);
 
-    assert_eq!(state.z_order, vec![a, c], "the destroyed window is gone");
+    assert_eq!(
+        state.z_order,
+        vec![hwnd_a, hwnd_c],
+        "the destroyed window is gone"
+    );
     assert_eq!(state.windows_rev, 4);
     assert_eq!(
         state.z_rev,
@@ -155,45 +159,45 @@ fn unregister_unknown_window_bumps_set_rev_only() {
 #[test]
 fn z_order_top_moves_window_to_the_top() {
     let mut state = PresentState::new();
-    let a = Hwnd::from(1);
-    let b = Hwnd::from(2);
-    let c = Hwnd::from(3);
-    state.register_top_level(a);
-    state.register_top_level(b);
-    state.register_top_level(c);
+    let hwnd_a = Hwnd::from(1);
+    let hwnd_b = Hwnd::from(2);
+    let hwnd_c = Hwnd::from(3);
+    state.register_top_level(hwnd_a);
+    state.register_top_level(hwnd_b);
+    state.register_top_level(hwnd_c);
     let rev_before = state.z_rev;
 
-    assert!(state.z_order_to_top(a));
-    assert_eq!(state.z_order, vec![b, c, a]);
+    assert!(state.z_order_to_top(hwnd_a));
+    assert_eq!(state.z_order, vec![hwnd_b, hwnd_c, hwnd_a]);
     assert_eq!(state.z_rev, rev_before + 1);
 
     // Repeating the same move changes nothing.
     assert!(
-        !state.z_order_to_top(a),
+        !state.z_order_to_top(hwnd_a),
         "a window already on top must not bump z_rev"
     );
     assert_eq!(state.z_rev, rev_before + 1);
-    assert_eq!(state.z_order, vec![b, c, a]);
+    assert_eq!(state.z_order, vec![hwnd_b, hwnd_c, hwnd_a]);
 }
 
 /// SetWindowPos HWND_BOTTOM moves a window to the back of the z-order.
 #[test]
 fn z_order_bottom_moves_window_to_the_back() {
     let mut state = PresentState::new();
-    let a = Hwnd::from(1);
-    let b = Hwnd::from(2);
-    let c = Hwnd::from(3);
-    state.register_top_level(a);
-    state.register_top_level(b);
-    state.register_top_level(c);
+    let hwnd_a = Hwnd::from(1);
+    let hwnd_b = Hwnd::from(2);
+    let hwnd_c = Hwnd::from(3);
+    state.register_top_level(hwnd_a);
+    state.register_top_level(hwnd_b);
+    state.register_top_level(hwnd_c);
     let rev_before = state.z_rev;
 
-    assert!(state.z_order_to_bottom(c));
-    assert_eq!(state.z_order, vec![c, a, b]);
+    assert!(state.z_order_to_bottom(hwnd_c));
+    assert_eq!(state.z_order, vec![hwnd_c, hwnd_a, hwnd_b]);
     assert_eq!(state.z_rev, rev_before + 1);
 
     // A window already at the back is a no-op.
-    assert!(!state.z_order_to_bottom(c));
+    assert!(!state.z_order_to_bottom(hwnd_c));
     assert_eq!(state.z_rev, rev_before + 1);
 }
 
@@ -203,14 +207,14 @@ fn z_order_bottom_moves_window_to_the_back() {
 #[test]
 fn z_reorder_leaves_windows_rev_untouched() {
     let mut state = PresentState::new();
-    let a = Hwnd::from(1);
-    let b = Hwnd::from(2);
-    state.register_top_level(a);
-    state.register_top_level(b);
+    let hwnd_a = Hwnd::from(1);
+    let hwnd_b = Hwnd::from(2);
+    state.register_top_level(hwnd_a);
+    state.register_top_level(hwnd_b);
     let set_rev = state.windows_rev;
 
-    state.z_order_to_top(a);
-    state.z_order_to_bottom(b);
+    state.z_order_to_top(hwnd_a);
+    state.z_order_to_bottom(hwnd_b);
 
     assert_eq!(
         state.windows_rev, set_rev,
@@ -962,31 +966,31 @@ fn spare_pool_rotates_two_buffers_per_hwnd() {
 #[test]
 fn first_frame_per_hwnd_tracks_has_frame_and_always_wakes() {
     let channel = super::PresentChannel::new();
-    let a = Hwnd::from(0x80);
-    let b = Hwnd::from(0x81);
+    let hwnd_a = Hwnd::from(0x80);
+    let hwnd_b = Hwnd::from(0x81);
     let frame = empty_frame();
 
-    assert!(!channel.has_frame(a));
-    assert!(!channel.has_frame(b));
+    assert!(!channel.has_frame(hwnd_a));
+    assert!(!channel.has_frame(hwnd_b));
     assert_eq!(channel.first_frame_rev(), 0);
 
     // First publish for `a`: bumps `first_frame_rev`, sets `has_frame(a)`, wakes.
-    let (_, wake_a1) = channel.publish_frame(a, frame.clone());
+    let (_, wake_a1) = channel.publish_frame(hwnd_a, frame.clone());
     assert!(wake_a1);
-    assert!(channel.has_frame(a));
-    assert!(!channel.has_frame(b));
+    assert!(channel.has_frame(hwnd_a));
+    assert!(!channel.has_frame(hwnd_b));
     assert_eq!(channel.first_frame_rev(), 1);
 
     // Second publish for `a` while first is still untaken: `first_frame_rev`
     // does not change, and normal pending-frame coalescing suppresses wake.
-    let (_, wake_a2) = channel.publish_frame(a, frame.clone());
+    let (_, wake_a2) = channel.publish_frame(hwnd_a, frame.clone());
     assert!(!wake_a2);
     assert_eq!(channel.first_frame_rev(), 1);
 
     // First publish for `b` while `a` still has a pending frame: must still
     // bump `first_frame_rev` and wake so the host reconciles `b`.
-    let (_, wake_b1) = channel.publish_frame(b, frame);
+    let (_, wake_b1) = channel.publish_frame(hwnd_b, frame);
     assert!(wake_b1);
-    assert!(channel.has_frame(b));
+    assert!(channel.has_frame(hwnd_b));
     assert_eq!(channel.first_frame_rev(), 2);
 }

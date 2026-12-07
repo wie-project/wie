@@ -141,7 +141,7 @@ impl Geometry {
 
 /// Decide which SDL blitter the guest would run, and whether it is one we
 /// reproduce. `None` means "let the guest do it".
-fn plan(
+fn compute_blit_plan(
     engine: &mut dyn CpuEngine,
     src: &Surface,
     dst: &Surface,
@@ -174,7 +174,7 @@ fn plan(
     }
     let colorkey = match map.flags & !SDL_COPY_RLE_MASK {
         0 => None,
-        f if f == SDL_COPY_COLORKEY => Some(map.colorkey),
+        flags if flags == SDL_COPY_COLORKEY => Some(map.colorkey),
         // `COLORKEY|BLEND` collapses to the key blitter only when
         // `info.a == 255`, and the `MODULATE_ALPHA` variants need per-pixel
         // table math: both are guest work.
@@ -192,8 +192,8 @@ fn plan(
         return Ok(None);
     }
     // 3-byte pixels drive `Blit1to3`, which reads a 4-byte-strided table.
-    let lane = if dst_bpp == 3 { 4 } else { dst_bpp };
-    let Some(bytes) = read_scratch(engine, map.table, lane * 256)? else {
+    let entry_stride = if dst_bpp == 3 { 4 } else { dst_bpp };
+    let Some(bytes) = read_scratch(engine, map.table, entry_stride * 256)? else {
         return Ok(None);
     };
     let Some(lut) = decode_lut(&bytes, dst_bpp) else {
@@ -217,19 +217,20 @@ fn decode_lut(bytes: &[u8], dst_bpp: usize) -> Option<Lut> {
         2 => {
             let mut lut = [0_u16; 256];
             for (i, slot) in lut.iter_mut().enumerate() {
-                let at = i * 2;
-                *slot = u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]);
+                let byte_offset = i * 2;
+                *slot =
+                    u16::from_le_bytes([*bytes.get(byte_offset)?, *bytes.get(byte_offset + 1)?]);
             }
             Lut::Bpp2(lut)
         }
         3 => {
             let mut lut = [0_u32; 256];
             for (i, slot) in lut.iter_mut().enumerate() {
-                let at = i * 4;
+                let byte_offset = i * 4;
                 *slot = u32::from_le_bytes([
-                    *bytes.get(at)?,
-                    *bytes.get(at + 1)?,
-                    *bytes.get(at + 2)?,
+                    *bytes.get(byte_offset)?,
+                    *bytes.get(byte_offset + 1)?,
+                    *bytes.get(byte_offset + 2)?,
                     0,
                 ]);
             }
@@ -238,12 +239,12 @@ fn decode_lut(bytes: &[u8], dst_bpp: usize) -> Option<Lut> {
         4 => {
             let mut lut = [0_u32; 256];
             for (i, slot) in lut.iter_mut().enumerate() {
-                let at = i * 4;
+                let byte_offset = i * 4;
                 *slot = u32::from_le_bytes([
-                    *bytes.get(at)?,
-                    *bytes.get(at + 1)?,
-                    *bytes.get(at + 2)?,
-                    *bytes.get(at + 3)?,
+                    *bytes.get(byte_offset)?,
+                    *bytes.get(byte_offset + 1)?,
+                    *bytes.get(byte_offset + 2)?,
+                    *bytes.get(byte_offset + 3)?,
                 ]);
             }
             Lut::Bpp4(lut)
@@ -253,7 +254,7 @@ fn decode_lut(bytes: &[u8], dst_bpp: usize) -> Option<Lut> {
 }
 
 /// Run a planned blit.
-fn run(engine: &mut dyn CpuEngine, plan: &Plan, geom: &Geometry) -> Result<()> {
+fn run_blit(engine: &mut dyn CpuEngine, plan: &Plan, geom: &Geometry) -> Result<()> {
     match plan {
         Plan::Copy => run_copy(engine, geom),
         Plan::Indexed {
@@ -277,9 +278,9 @@ fn run_copy(engine: &mut dyn CpuEngine, geom: &Geometry) -> Result<()> {
     // with a vertical offset must not smear.
     let bottom_up = geom.dst_va > geom.src_va;
     for i in 0..rows {
-        let index = if bottom_up { rows - 1 - i } else { i };
-        let src_row = offset(geom.src_va, index, geom.src_pitch)?;
-        let dst_row = offset(geom.dst_va, index, geom.dst_pitch)?;
+        let row_index = if bottom_up { rows - 1 - i } else { i };
+        let src_row = row_address(geom.src_va, row_index, geom.src_pitch)?;
+        let dst_row = row_address(geom.dst_va, row_index, geom.dst_pitch)?;
         copy_row(engine, dst_row, src_row, row_bytes)?;
     }
     Ok(())
@@ -352,7 +353,7 @@ fn expand_row(dst: &mut [u8], src: &[u8], lut: &Lut, colorkey: Option<u32>) {
     match lut {
         Lut::Bpp1(table) => {
             for (slot, &index) in dst.iter_mut().zip(src) {
-                if skip(index, colorkey) {
+                if should_skip_index(index, colorkey) {
                     continue;
                 }
                 *slot = table[usize::from(index)];
@@ -361,7 +362,7 @@ fn expand_row(dst: &mut [u8], src: &[u8], lut: &Lut, colorkey: Option<u32>) {
         Lut::Bpp2(table) => {
             let (slots, _tail) = dst.as_chunks_mut::<2>();
             for (slot, &index) in slots.iter_mut().zip(src) {
-                if skip(index, colorkey) {
+                if should_skip_index(index, colorkey) {
                     continue;
                 }
                 *slot = table[usize::from(index)].to_le_bytes();
@@ -370,7 +371,7 @@ fn expand_row(dst: &mut [u8], src: &[u8], lut: &Lut, colorkey: Option<u32>) {
         Lut::Bpp3(table) => {
             let (slots, _tail) = dst.as_chunks_mut::<3>();
             for (slot, &index) in slots.iter_mut().zip(src) {
-                if skip(index, colorkey) {
+                if should_skip_index(index, colorkey) {
                     continue;
                 }
                 let pixel = table[usize::from(index)].to_le_bytes();
@@ -380,7 +381,7 @@ fn expand_row(dst: &mut [u8], src: &[u8], lut: &Lut, colorkey: Option<u32>) {
         Lut::Bpp4(table) => {
             let (slots, _tail) = dst.as_chunks_mut::<4>();
             for (slot, &index) in slots.iter_mut().zip(src) {
-                if skip(index, colorkey) {
+                if should_skip_index(index, colorkey) {
                     continue;
                 }
                 *slot = table[usize::from(index)].to_le_bytes();
@@ -392,12 +393,12 @@ fn expand_row(dst: &mut [u8], src: &[u8], lut: &Lut, colorkey: Option<u32>) {
 /// `*src != ckey` in SDL's key blitters: the source byte is compared
 /// zero-extended against the 32-bit key, so a key above 0xff never matches.
 #[inline]
-fn skip(index: u8, colorkey: Option<u32>) -> bool {
-    matches!(colorkey, Some(key) if u32::from(index) == key)
+fn should_skip_index(palette_index: u8, colorkey: Option<u32>) -> bool {
+    matches!(colorkey, Some(key) if u32::from(palette_index) == key)
 }
 
 /// `base + index * pitch` for the row-stepping blitters.
-fn offset(base: u64, index: usize, pitch: i64) -> Result<u64> {
+fn row_address(base: u64, index: usize, pitch: i64) -> Result<u64> {
     step(base, index, pitch)
 }
 
@@ -514,7 +515,7 @@ fn lower_blit(
         note_decline(Decline::NotDirect);
         return Ok(None);
     }
-    let Some(plan) = plan(engine, src, dst, &src_fmt, &dst_fmt, &map)? else {
+    let Some(plan) = compute_blit_plan(engine, src, dst, &src_fmt, &dst_fmt, &map)? else {
         note_decline(Decline::UnsupportedKind);
         return Ok(None);
     };
@@ -529,7 +530,7 @@ fn lower_blit(
         note_decline(Decline::Geometry);
         return Ok(None);
     };
-    run(engine, &plan, &geom)?;
+    run_blit(engine, &plan, &geom)?;
     Ok(Some(0))
 }
 
@@ -600,8 +601,8 @@ pub(crate) fn handle_upper_blit(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         w: src.w,
         h: src.h,
     };
-    let mut r_src = whole_src;
-    let mut r_dst = Rect {
+    let mut src_rect = whole_src;
+    let mut dst_rect = Rect {
         x: 0,
         y: 0,
         w: 0,
@@ -609,38 +610,38 @@ pub(crate) fn handle_upper_blit(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     };
     if dstrect_va != 0 {
         // Only the origin of `dstrect` is an input; w/h come from the source.
-        let out = read_rect(engine, dstrect_va)?;
-        r_dst.x = out.x;
-        r_dst.y = out.y;
+        let guest_dstrect = read_rect(engine, dstrect_va)?;
+        dst_rect.x = guest_dstrect.x;
+        dst_rect.y = guest_dstrect.y;
     }
     if srcrect_va != 0 {
         let requested = read_rect(engine, srcrect_va)?;
         let Some(clipped) = intersect_rect(requested, whole_src) else {
             return clear_dstrect_and_finish(ctx, dstrect_va);
         };
-        r_dst.x = r_dst.x.wrapping_add(clipped.x - requested.x);
-        r_dst.y = r_dst.y.wrapping_add(clipped.y - requested.y);
-        r_src = clipped;
+        dst_rect.x = dst_rect.x.wrapping_add(clipped.x - requested.x);
+        dst_rect.y = dst_rect.y.wrapping_add(clipped.y - requested.y);
+        src_rect = clipped;
     }
-    r_dst.w = r_src.w;
-    r_dst.h = r_src.h;
-    let Some(clipped) = intersect_rect(r_dst, dst.clip_rect) else {
+    dst_rect.w = src_rect.w;
+    dst_rect.h = src_rect.h;
+    let Some(clipped) = intersect_rect(dst_rect, dst.clip_rect) else {
         return clear_dstrect_and_finish(ctx, dstrect_va);
     };
-    r_src.x = r_src.x.wrapping_add(clipped.x - r_dst.x);
-    r_src.y = r_src.y.wrapping_add(clipped.y - r_dst.y);
-    r_src.w = clipped.w;
-    r_src.h = clipped.h;
-    r_dst = clipped;
+    src_rect.x = src_rect.x.wrapping_add(clipped.x - dst_rect.x);
+    src_rect.y = src_rect.y.wrapping_add(clipped.y - dst_rect.y);
+    src_rect.w = clipped.w;
+    src_rect.h = clipped.h;
+    dst_rect = clipped;
 
-    if r_dst.w <= 0 || r_dst.h <= 0 {
+    if dst_rect.w <= 0 || dst_rect.h <= 0 {
         return clear_dstrect_and_finish(ctx, dstrect_va);
     }
     // The out-parameter is written before the blit runs — SDL does the same.
     if dstrect_va != 0 {
-        write_rect(engine, dstrect_va, r_dst)?;
+        write_rect(engine, dstrect_va, dst_rect)?;
     }
-    match lower_blit(engine, &src, r_src, &dst, r_dst)? {
+    match lower_blit(engine, &src, src_rect, &dst, dst_rect)? {
         Some(value) => ctx.finish(u64::try_from(value).unwrap_or(0)),
         None => declined(ctx, "SDL_UpperBlit"),
     }
