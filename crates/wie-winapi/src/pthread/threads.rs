@@ -52,29 +52,36 @@ pub(super) fn dispatch(
         "pthread_detach" => detach(engine, state)?,
         "pthread_exit" => exit(engine, state)?,
         "pthread_self" => {
-            let pt = self_pt(engine, state);
-            ret_u64(engine, pt)?
+            let pthread_id = self_pt(engine, state);
+            ret_u64(engine, pthread_id)?
         }
         "pthread_equal" => {
-            let a = engine.read_rcx()?;
-            let b = engine.read_rdx()?;
-            ret_int(engine, i32::from(a != 0 && a == b))?
+            let left_thread = engine.read_rcx()?;
+            let right_thread = engine.read_rdx()?;
+            ret_int(
+                engine,
+                i32::from(left_thread != 0 && left_thread == right_thread),
+            )?
         }
         "pthread_gethandle" => {
-            let pt = engine.read_rcx()?;
-            let h = state.pthread().threads.get(&pt).map_or(0, |t| t.win_handle);
-            ret_u64(engine, h)?
+            let pthread_id = engine.read_rcx()?;
+            let thread_handle = state
+                .pthread()
+                .threads
+                .get(&pthread_id)
+                .map_or(0, |t| t.win_handle);
+            ret_u64(engine, thread_handle)?
         }
         // winpthreads hands out a per-thread auto-reset event for cancellation.
         // WIE cancels through its own park queues, so there is no such object.
         "pthread_getevent" => ret_u64(engine, 0)?,
         "pthread_setname_np" => {
-            let pt = engine.read_rcx()?;
+            let pthread_id = engine.read_rcx()?;
             let name_va = engine.read_rdx()?;
             let value = read_cstr(engine, name_va);
-            match state.pthread().threads.get_mut(&pt) {
-                Some(t) => {
-                    t.name = value;
+            match state.pthread().threads.get_mut(&pthread_id) {
+                Some(thread) => {
+                    thread.name = value;
                     ret_int(engine, 0)?
                 }
                 None => ret_int(engine, ESRCH)?,
@@ -89,22 +96,22 @@ pub(super) fn dispatch(
 
         // ── attributes ─────────────────────────────────────────────────
         "pthread_attr_init" => {
-            let a = engine.read_rcx()?;
-            if a == 0 {
+            let attr_va = engine.read_rcx()?;
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                drop(engine.mem_write(a, &[0_u8; attr::SIZE]));
+                drop(engine.mem_write(attr_va, &[0_u8; attr::SIZE]));
                 // PTHREAD_DEFAULT_ATTR == PTHREAD_CANCEL_ENABLE.
-                write_u32(engine, a.wrapping_add(attr::P_STATE), 0x01);
+                write_u32(engine, attr_va.wrapping_add(attr::P_STATE), 0x01);
                 ret_int(engine, 0)?
             }
         }
         "pthread_attr_destroy" => {
-            let a = engine.read_rcx()?;
-            if a == 0 {
+            let attr_va = engine.read_rcx()?;
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                drop(engine.mem_write(a, &[0_u8; attr::SIZE]));
+                drop(engine.mem_write(attr_va, &[0_u8; attr::SIZE]));
                 ret_int(engine, 0)?
             }
         }
@@ -115,91 +122,91 @@ pub(super) fn dispatch(
         "pthread_attr_setscope" => attr_set_bits(engine, SCOPE_SYSTEM)?,
         "pthread_attr_getscope" => attr_get_bits(engine, SCOPE_SYSTEM)?,
         "pthread_attr_setstacksize" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let size = engine.read_rdx()?;
-            if a == 0 {
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_u64(engine, a.wrapping_add(attr::S_SIZE), size);
+                write_u64(engine, attr_va.wrapping_add(attr::S_SIZE), size);
                 ret_int(engine, 0)?
             }
         }
         "pthread_attr_getstacksize" => {
-            let a = engine.read_rcx()?;
-            let out = engine.read_rdx()?;
-            if a == 0 || out == 0 {
+            let attr_va = engine.read_rcx()?;
+            let out_va = engine.read_rdx()?;
+            if attr_va == 0 || out_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let size = read_u64(engine, a.wrapping_add(attr::S_SIZE));
-                write_u64(engine, out, size);
+                let size = read_u64(engine, attr_va.wrapping_add(attr::S_SIZE));
+                write_u64(engine, out_va, size);
                 ret_int(engine, 0)?
             }
         }
         "pthread_attr_setstackaddr" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let stack = engine.read_rdx()?;
-            if a == 0 {
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_u64(engine, a.wrapping_add(attr::STACK), stack);
+                write_u64(engine, attr_va.wrapping_add(attr::STACK), stack);
                 ret_int(engine, 0)?
             }
         }
         "pthread_attr_getstackaddr" => {
-            let a = engine.read_rcx()?;
-            let out = engine.read_rdx()?;
-            if a == 0 || out == 0 {
+            let attr_va = engine.read_rcx()?;
+            let out_va = engine.read_rdx()?;
+            if attr_va == 0 || out_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let stack = read_u64(engine, a.wrapping_add(attr::STACK));
-                write_u64(engine, out, stack);
+                let stack = read_u64(engine, attr_va.wrapping_add(attr::STACK));
+                write_u64(engine, out_va, stack);
                 ret_int(engine, 0)?
             }
         }
         "pthread_attr_setstack" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let stack = engine.read_rdx()?;
             let size = engine.read_r8()?;
-            if a == 0 {
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_u64(engine, a.wrapping_add(attr::STACK), stack);
-                write_u64(engine, a.wrapping_add(attr::S_SIZE), size);
+                write_u64(engine, attr_va.wrapping_add(attr::STACK), stack);
+                write_u64(engine, attr_va.wrapping_add(attr::S_SIZE), size);
                 ret_int(engine, 0)?
             }
         }
         "pthread_attr_getstack" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let stack_out = engine.read_rdx()?;
             let size_out = engine.read_r8()?;
-            if a == 0 {
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let stack = read_u64(engine, a.wrapping_add(attr::STACK));
-                let ssize = read_u64(engine, a.wrapping_add(attr::S_SIZE));
+                let stack = read_u64(engine, attr_va.wrapping_add(attr::STACK));
+                let ssize = read_u64(engine, attr_va.wrapping_add(attr::S_SIZE));
                 write_u64(engine, stack_out, stack);
                 write_u64(engine, size_out, ssize);
                 ret_int(engine, 0)?
             }
         }
         "pthread_attr_setschedparam" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let param = engine.read_rdx()?;
-            if a == 0 || param == 0 {
+            if attr_va == 0 || param == 0 {
                 ret_int(engine, EINVAL)?
             } else {
                 let pval = read_u32(engine, param);
-                write_u32(engine, a.wrapping_add(attr::PARAM), pval);
+                write_u32(engine, attr_va.wrapping_add(attr::PARAM), pval);
                 ret_int(engine, 0)?
             }
         }
         "pthread_attr_getschedparam" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let param = engine.read_rdx()?;
-            if a == 0 || param == 0 {
+            if attr_va == 0 || param == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let detach = read_u32(engine, a.wrapping_add(attr::PARAM));
+                let detach = read_u32(engine, attr_va.wrapping_add(attr::PARAM));
                 write_u32(engine, param, detach);
                 ret_int(engine, 0)?
             }
@@ -215,55 +222,59 @@ pub(super) fn dispatch(
             ret_int(engine, 0)?
         }
         "pthread_getschedparam" => {
-            let pt = engine.read_rcx()?;
+            let pthread_id = engine.read_rcx()?;
             let pol_out = engine.read_rdx()?;
             let param_out = engine.read_r8()?;
-            match state.pthread().threads.get(&pt) {
-                Some(t) => {
-                    write_i32(engine, pol_out, t.policy);
-                    write_i32(engine, param_out, t.priority);
+            match state.pthread().threads.get(&pthread_id) {
+                Some(thread) => {
+                    write_i32(engine, pol_out, thread.policy);
+                    write_i32(engine, param_out, thread.priority);
                     ret_int(engine, 0)?
                 }
                 None => ret_int(engine, ESRCH)?,
             }
         }
         "pthread_setschedparam" => {
-            let pt = engine.read_rcx()?;
+            let pthread_id = engine.read_rcx()?;
             let policy = trunc_i32(engine.read_rdx()?);
             let param = engine.read_r8()?;
             let priority = trunc_i32(u64::from(read_u32(engine, param)));
-            match state.pthread().threads.get_mut(&pt) {
-                Some(t) => {
-                    t.policy = policy;
-                    t.priority = priority;
+            match state.pthread().threads.get_mut(&pthread_id) {
+                Some(thread) => {
+                    thread.policy = policy;
+                    thread.priority = priority;
                     ret_int(engine, 0)?
                 }
                 None => ret_int(engine, ESRCH)?,
             }
         }
         "pthread_setschedprio" => {
-            let pt = engine.read_rcx()?;
+            let pthread_id = engine.read_rcx()?;
             let prio = trunc_i32(engine.read_rdx()?);
-            match state.pthread().threads.get_mut(&pt) {
-                Some(t) => {
-                    t.priority = prio;
+            match state.pthread().threads.get_mut(&pthread_id) {
+                Some(thread) => {
+                    thread.priority = prio;
                     ret_int(engine, 0)?
                 }
                 None => ret_int(engine, ESRCH)?,
             }
         }
         "pthread_get_state" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let flag = engine.read_rdx()?;
-            let bits = u64::from(read_u32(engine, a.wrapping_add(attr::P_STATE)));
+            let bits = u64::from(read_u32(engine, attr_va.wrapping_add(attr::P_STATE)));
             ret_u64(engine, bits & flag)?
         }
         "pthread_set_state" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let flag = u32::try_from(engine.read_rdx()? & 0xffff_ffff).unwrap_or(0);
-            let val = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-            let cur = read_u32(engine, a.wrapping_add(attr::P_STATE));
-            write_u32(engine, a.wrapping_add(attr::P_STATE), (cur & !flag) | val);
+            let state_bits = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
+            let current_state = read_u32(engine, attr_va.wrapping_add(attr::P_STATE));
+            write_u32(
+                engine,
+                attr_va.wrapping_add(attr::P_STATE),
+                (current_state & !flag) | state_bits,
+            );
             ret_int(engine, 0)?
         }
 
@@ -286,20 +297,20 @@ pub(super) fn dispatch(
             if state.pthread().keys.remove(&key).is_none() {
                 ret_int(engine, EINVAL)?
             } else {
-                for t in state.pthread().threads.values_mut() {
-                    t.tls.remove(&key);
+                for thread in state.pthread().threads.values_mut() {
+                    thread.tls.remove(&key);
                 }
                 ret_int(engine, 0)?
             }
         }
         "pthread_getspecific" => {
             let key = u32::try_from(engine.read_rcx()? & 0xffff_ffff).unwrap_or(0);
-            let pt = self_pt(engine, state);
+            let pthread_id = self_pt(engine, state);
             let v = state
                 .pthread()
                 .threads
-                .get(&pt)
-                .and_then(|t| t.tls.get(&key).copied())
+                .get(&pthread_id)
+                .and_then(|thread| thread.tls.get(&key).copied())
                 .unwrap_or(0);
             ret_u64(engine, v)?
         }
@@ -310,9 +321,9 @@ pub(super) fn dispatch(
             if missing {
                 ret_int(engine, EINVAL)?
             } else {
-                let pt = self_pt(engine, state);
-                if let Some(t) = state.pthread().threads.get_mut(&pt) {
-                    t.tls.insert(key, value);
+                let pthread_id = self_pt(engine, state);
+                if let Some(thread) = state.pthread().threads.get_mut(&pthread_id) {
+                    thread.tls.insert(key, value);
                 }
                 ret_int(engine, 0)?
             }
@@ -333,33 +344,41 @@ pub(super) fn dispatch(
 
         // ── cancellation ───────────────────────────────────────────────
         "pthread_setcancelstate" => {
-            let new = trunc_i32(engine.read_rcx()?);
-            let out = engine.read_rdx()?;
-            let pt = self_pt(engine, state);
-            if let Some(t) = state.pthread().threads.get_mut(&pt) {
-                write_i32(engine, out, i32::from(t.cancel_enabled) * CANCEL_ENABLE);
-                t.cancel_enabled = new & CANCEL_ENABLE != 0;
+            let requested = trunc_i32(engine.read_rcx()?);
+            let out_va = engine.read_rdx()?;
+            let pthread_id = self_pt(engine, state);
+            if let Some(thread) = state.pthread().threads.get_mut(&pthread_id) {
+                write_i32(
+                    engine,
+                    out_va,
+                    i32::from(thread.cancel_enabled) * CANCEL_ENABLE,
+                );
+                thread.cancel_enabled = requested & CANCEL_ENABLE != 0;
             }
             ret_int(engine, 0)?
         }
         "pthread_setcanceltype" => {
-            let new = trunc_i32(engine.read_rcx()?);
-            let out = engine.read_rdx()?;
-            let pt = self_pt(engine, state);
-            if let Some(t) = state.pthread().threads.get_mut(&pt) {
-                write_i32(engine, out, i32::from(t.cancel_async) * CANCEL_ASYNCHRONOUS);
-                t.cancel_async = new & CANCEL_ASYNCHRONOUS != 0;
+            let requested = trunc_i32(engine.read_rcx()?);
+            let out_va = engine.read_rdx()?;
+            let pthread_id = self_pt(engine, state);
+            if let Some(thread) = state.pthread().threads.get_mut(&pthread_id) {
+                write_i32(
+                    engine,
+                    out_va,
+                    i32::from(thread.cancel_async) * CANCEL_ASYNCHRONOUS,
+                );
+                thread.cancel_async = requested & CANCEL_ASYNCHRONOUS != 0;
             }
             ret_int(engine, 0)?
         }
         "pthread_cancel" => {
-            let pt = engine.read_rcx()?;
-            match state.pthread().threads.get_mut(&pt) {
-                Some(t) if !t.finished => {
-                    t.cancel_requested = true;
+            let pthread_id = engine.read_rcx()?;
+            match state.pthread().threads.get_mut(&pthread_id) {
+                Some(thread) if !thread.finished => {
+                    thread.cancel_requested = true;
                     // Nudge every queue the target could be parked on so it
                     // reaches its next cancellation point promptly.
-                    t.queue.wake();
+                    thread.queue.wake();
                     wake_all_queues(state);
                     ret_int(engine, 0)?
                 }
@@ -368,28 +387,28 @@ pub(super) fn dispatch(
             }
         }
         "pthread_testcancel" => {
-            let pt = self_pt(engine, state);
-            if cancel_pending(state, pt) {
+            let pthread_id = self_pt(engine, state);
+            if cancel_pending(state, pthread_id) {
                 return Ok(Some(begin_termination(engine, state, CANCELED)?));
             }
             ret_u64(engine, 0)?
         }
         "pthread_shallcancel" => {
-            let pt = self_pt(engine, state);
-            let pending = cancel_pending(state, pt);
+            let pthread_id = self_pt(engine, state);
+            let pending = cancel_pending(state, pthread_id);
             ret_int(engine, i32::from(pending))?
         }
         "pthread_invoke_cancel" => begin_termination(engine, state, CANCELED)?,
         // No POSIX signals on Windows; `sig == 0` is the documented "does this
         // thread exist?" probe and is the only form winpthreads answers.
         "pthread_kill" => {
-            let pt = engine.read_rcx()?;
+            let pthread_id = engine.read_rcx()?;
             let sig = trunc_i32(engine.read_rdx()?);
             let alive = state
                 .pthread()
                 .threads
-                .get(&pt)
-                .is_some_and(|t| !t.finished);
+                .get(&pthread_id)
+                .is_some_and(|thread| !thread.finished);
             if !alive {
                 ret_int(engine, ESRCH)?
             } else if sig == 0 {
@@ -414,26 +433,26 @@ pub(super) fn dispatch(
 /// expects `pthread_self` to work there.
 pub(super) fn self_pt(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> u64 {
     let tid = state.kernel.threads.current_tid();
-    if let Some(&pt) = state.pthread().by_tid.get(&tid) {
-        return pt;
+    if let Some(&pthread_id) = state.pthread().by_tid.get(&tid) {
+        return pthread_id;
     }
     let _ = engine;
-    let pt = state.pthread().alloc_id();
-    let mut t = PtThread::new(pt, tid, 0, 0, false);
+    let pthread_id = state.pthread().alloc_id();
+    let mut thread = PtThread::new(pthread_id, tid, 0, 0, false);
     // A thread WIE did not start has no entry frame to unwind to.
-    t.entry_rsp = 0;
-    state.pthread().threads.insert(pt, t);
-    state.pthread().by_tid.insert(tid, pt);
-    pt
+    thread.entry_rsp = 0;
+    state.pthread().threads.insert(pthread_id, thread);
+    state.pthread().by_tid.insert(tid, pthread_id);
+    pthread_id
 }
 
-/// Whether a cancel has been requested and enabled for `pt`.
-fn cancel_pending(state: &mut WinApiState, pt: u64) -> bool {
+/// Whether a cancel has been requested and enabled for `pthread_id`.
+fn cancel_pending(state: &mut WinApiState, pthread_id: u64) -> bool {
     state
         .pthread()
         .threads
-        .get(&pt)
-        .is_some_and(|t| t.cancel_requested && t.cancel_enabled)
+        .get(&pthread_id)
+        .is_some_and(|thread| thread.cancel_requested && thread.cancel_enabled)
 }
 
 /// Wake every pthread park queue (used when a cancel is posted).
@@ -447,14 +466,14 @@ fn wake_all_queues(state: &mut WinApiState) {
     for r in state.pthread().rwlocks.values() {
         r.queue.wake();
     }
-    for b in state.pthread().barriers.values() {
-        b.queue.wake();
+    for barrier in state.pthread().barriers.values() {
+        barrier.queue.wake();
     }
     for s in state.pthread().sems.values() {
         s.queue.wake();
     }
-    for t in state.pthread().threads.values() {
-        t.queue.wake();
+    for thread in state.pthread().threads.values() {
+        thread.queue.wake();
     }
 }
 
@@ -463,15 +482,15 @@ pub(super) fn cancellation_point(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let pt = self_pt(engine, state);
-    if !cancel_pending(state, pt) {
+    let pthread_id = self_pt(engine, state);
+    if !cancel_pending(state, pthread_id) {
         return Ok(None);
     }
     // Drop any half-finished wait bookkeeping before unwinding.
     let tid = state.kernel.threads.current_tid();
     state.pthread().pending.remove(&tid);
     for c in state.pthread().conds.values_mut() {
-        c.remove(pt);
+        c.remove(pthread_id);
     }
     Ok(Some(begin_termination(engine, state, CANCELED)?))
 }
@@ -483,7 +502,7 @@ fn create(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiH
     let th_out = engine.read_rcx()?;
     let attr_va = engine.read_rdx()?;
     let start = engine.read_r8()?;
-    let arg = engine.read_r9()?;
+    let argument = engine.read_r9()?;
 
     if start == 0 {
         return ret_int(engine, EINVAL);
@@ -501,8 +520,9 @@ fn create(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiH
 
     // Reuse the CreateThread spawn path: stack allocation, TID, kernel thread
     // object, and the PendingSpawn the runtime turns into a host thread.
-    let handle = crate::kernel32::create_guest_thread(engine, state, stack_size, start, arg, 0, 0)
-        .context("pthread_create: guest thread spawn failed")?;
+    let handle =
+        crate::kernel32::create_guest_thread(engine, state, stack_size, start, argument, 0, 0)
+            .context("pthread_create: guest thread spawn failed")?;
     if handle == 0 {
         // create_guest_thread already set last_error; POSIX wants EAGAIN.
         return ret_int(engine, EAGAIN);
@@ -530,13 +550,13 @@ fn create(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiH
         ));
     }
 
-    let pt = state.pthread().alloc_id();
-    let mut t = PtThread::new(pt, tid, handle, start, detached);
-    t.entry_rsp = entry_rsp;
-    state.pthread().threads.insert(pt, t);
-    state.pthread().by_tid.insert(tid, pt);
+    let pthread_id = state.pthread().alloc_id();
+    let mut thread = PtThread::new(pthread_id, tid, handle, start, detached);
+    thread.entry_rsp = entry_rsp;
+    state.pthread().threads.insert(pthread_id, thread);
+    state.pthread().by_tid.insert(tid, pthread_id);
 
-    write_u64(engine, th_out, pt);
+    write_u64(engine, th_out, pthread_id);
     ret_int(engine, 0)
 }
 
@@ -558,35 +578,35 @@ fn join(
     if target == me {
         return ret_int(engine, EDEADLK);
     }
-    let Some(t) = state.pthread().threads.get(&target).cloned() else {
+    let Some(thread) = state.pthread().threads.get(&target).cloned() else {
         return ret_int(engine, ESRCH);
     };
-    if t.detached || t.joined {
+    if thread.detached || thread.joined {
         return ret_int(engine, EINVAL);
     }
 
     // A thread that died without reaching the trampoline (a fault, or
     // ExitProcess teardown) still marks its kernel object finished; treat that
     // as termination so a joiner can never hang forever.
-    let dead = t.finished
+    let dead = thread.finished
         || state
             .kernel
             .sync
-            .thread_by_handle(t.win_handle)
+            .thread_by_handle(thread.win_handle)
             .is_some_and(|k| k.is_finished());
 
     if !dead {
         if !blocking {
             return ret_int(engine, EBUSY_TRYJOIN);
         }
-        let queue = std::sync::Arc::clone(&t.queue);
+        let queue = std::sync::Arc::clone(&thread.queue);
         return Err(park_on(state, &queue, slice_until(None)));
     }
 
-    let value = t.exit_value;
-    if let Some(t) = state.pthread().threads.get_mut(&target) {
-        t.joined = true;
-        t.finished = true;
+    let value = thread.exit_value;
+    if let Some(thread) = state.pthread().threads.get_mut(&target) {
+        thread.joined = true;
+        thread.finished = true;
     }
     write_u64(engine, res_out, value);
     reap(state, target);
@@ -599,14 +619,14 @@ const EBUSY_TRYJOIN: i32 = super::EBUSY;
 /// `pthread_detach(t)`.
 fn detach(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiHandlerResult> {
     let target = engine.read_rcx()?;
-    let Some(t) = state.pthread().threads.get_mut(&target) else {
+    let Some(thread) = state.pthread().threads.get_mut(&target) else {
         return ret_int(engine, ESRCH);
     };
-    if t.detached {
+    if thread.detached {
         return ret_int(engine, EINVAL);
     }
-    t.detached = true;
-    let finished = t.finished;
+    thread.detached = true;
+    let finished = thread.finished;
     if finished {
         reap(state, target);
     }
@@ -614,16 +634,16 @@ fn detach(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiH
 }
 
 /// Drop a terminated thread's bookkeeping once nobody can observe it again.
-fn reap(state: &mut WinApiState, pt: u64) {
-    let Some(t) = state.pthread().threads.get(&pt) else {
+fn reap(state: &mut WinApiState, pthread_id: u64) {
+    let Some(thread) = state.pthread().threads.get(&pthread_id) else {
         return;
     };
-    if !t.finished || (!t.detached && !t.joined) {
+    if !thread.finished || (!thread.detached && !thread.joined) {
         return;
     }
-    let tid = t.tid;
-    state.pthread().threads.remove(&pt);
-    if state.pthread().by_tid.get(&tid) == Some(&pt) {
+    let tid = thread.tid;
+    state.pthread().threads.remove(&pthread_id);
+    if state.pthread().by_tid.get(&tid) == Some(&pthread_id) {
         state.pthread().by_tid.remove(&tid);
     }
 }
@@ -670,23 +690,23 @@ fn begin_termination(
     state: &mut WinApiState,
     exit_value: u64,
 ) -> Result<WinApiHandlerResult> {
-    let pt = self_pt(engine, state);
+    let pthread_id = self_pt(engine, state);
     let tid = state.kernel.threads.current_tid();
 
     // Collect the `pthread_cleanup_push` chain (LIFO — the head is newest).
     let head_slot = state
         .pthread()
         .threads
-        .get(&pt)
+        .get(&pthread_id)
         .map_or(0, |t| t.clean_head_va);
     let mut remaining = Vec::new();
     let mut node = read_u64(engine, head_slot);
     let mut guard = 0_u32;
     while node != 0 && guard < 256 {
         let func = read_u64(engine, node);
-        let arg = read_u64(engine, node.wrapping_add(8));
+        let argument = read_u64(engine, node.wrapping_add(8));
         if func != 0 {
-            remaining.push((func, arg));
+            remaining.push((func, argument));
         }
         node = read_u64(engine, node.wrapping_add(16));
         guard = guard.saturating_add(1);
@@ -724,10 +744,10 @@ fn continue_termination(
         return finish_thread(engine, state, 0);
     };
 
-    let pt = self_pt(engine, state);
+    let pthread_id = self_pt(engine, state);
 
     loop {
-        if let Some((func, arg)) = remaining.pop() {
+        if let Some((func, argument)) = remaining.pop() {
             state.pthread().pending.insert(
                 tid,
                 PtPending::Destructors {
@@ -737,7 +757,7 @@ fn continue_termination(
                     frame_rsp,
                 },
             );
-            return enter_guest_call(engine, frame_rsp, func, arg);
+            return enter_guest_call(engine, frame_rsp, func, argument);
         }
         // Cleanup chain done (pass 0) or a destructor pass finished: rescan the
         // keys, because a destructor may legitimately set its key again.
@@ -745,7 +765,7 @@ fn continue_termination(
         if pass > DESTRUCTOR_PASSES {
             break;
         }
-        remaining = take_destructor_values(state, pt);
+        remaining = take_destructor_values(state, pthread_id);
         if remaining.is_empty() {
             break;
         }
@@ -755,25 +775,25 @@ fn continue_termination(
 }
 
 /// Clear every non-null TSD value that has a destructor, returning the pairs.
-fn take_destructor_values(state: &mut WinApiState, pt: u64) -> Vec<(u64, u64)> {
+fn take_destructor_values(state: &mut WinApiState, pthread_id: u64) -> Vec<(u64, u64)> {
     let keys = state.pthread().keys.clone();
-    let mut out = Vec::new();
-    let Some(t) = state.pthread().threads.get_mut(&pt) else {
-        return out;
+    let mut destructors = Vec::new();
+    let Some(thread) = state.pthread().threads.get_mut(&pthread_id) else {
+        return destructors;
     };
     for (key, dtor) in &keys {
         if *dtor == 0 {
             continue;
         }
-        if let Some(value) = t.tls.get(key).copied()
+        if let Some(value) = thread.tls.get(key).copied()
             && value != 0
         {
             // POSIX: clear the value *before* running its destructor.
-            t.tls.insert(*key, 0);
-            out.push((*dtor, value));
+            thread.tls.insert(*key, 0);
+            destructors.push((*dtor, value));
         }
     }
-    out
+    destructors
 }
 
 /// Mark the thread dead, wake joiners, and hand `ExitThread` to the runtime.
@@ -785,17 +805,22 @@ pub(super) fn finish_thread(
     if let Some(detaching) = crate::dll_lifecycle::pthread_exiting(engine, state, exit_value)? {
         return Ok(detaching);
     }
-    let pt = state.kernel.threads.current_tid();
-    let pt = state.pthread().by_tid.get(&pt).copied().unwrap_or(0);
+    let pthread_id = state.kernel.threads.current_tid();
+    let pthread_id = state
+        .pthread()
+        .by_tid
+        .get(&pthread_id)
+        .copied()
+        .unwrap_or(0);
     let mut detached = false;
-    if let Some(t) = state.pthread().threads.get_mut(&pt) {
-        t.finished = true;
-        t.exit_value = exit_value;
-        detached = t.detached;
-        t.queue.wake();
+    if let Some(thread) = state.pthread().threads.get_mut(&pthread_id) {
+        thread.finished = true;
+        thread.exit_value = exit_value;
+        detached = thread.detached;
+        thread.queue.wake();
     }
     if detached {
-        reap(state, pt);
+        reap(state, pthread_id);
     }
     let code = u32::try_from(exit_value & 0xffff_ffff).unwrap_or(0);
     Err(crate::WinApiControlSignal::ExitThread { code }.into())
@@ -820,7 +845,7 @@ fn enter_guest_call(
     engine: &mut dyn CpuEngine,
     frame_rsp: u64,
     func: u64,
-    arg: u64,
+    argument: u64,
 ) -> Result<WinApiHandlerResult> {
     let self_va = engine.read_rip().context("read RIP for pthread call")?;
     engine
@@ -829,7 +854,9 @@ fn enter_guest_call(
     engine
         .mem_write(frame_rsp, &self_va.to_le_bytes())
         .context("plant pthread call return address")?;
-    engine.write_rcx(arg).context("set pthread call argument")?;
+    engine
+        .write_rcx(argument)
+        .context("set pthread call argument")?;
     engine.write_rip(func).context("enter pthread call")?;
     Ok(WinApiHandlerResult {
         return_address: func,
@@ -902,11 +929,11 @@ fn once(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiHan
 /// must be a real, per-thread, writable guest word. One is carved from the
 /// guest heap on first use.
 fn getclean(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiHandlerResult> {
-    let pt = self_pt(engine, state);
+    let pthread_id = self_pt(engine, state);
     let existing = state
         .pthread()
         .threads
-        .get(&pt)
+        .get(&pthread_id)
         .map_or(0, |t| t.clean_head_va);
     if existing != 0 {
         return ret_u64(engine, existing);
@@ -921,8 +948,8 @@ fn getclean(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinAp
         return ret_u64(engine, 0);
     }
     write_u64(engine, va, 0);
-    if let Some(t) = state.pthread().threads.get_mut(&pt) {
-        t.clean_head_va = va;
+    if let Some(thread) = state.pthread().threads.get_mut(&pthread_id) {
+        thread.clean_head_va = va;
     }
     ret_u64(engine, va)
 }
@@ -931,49 +958,53 @@ fn getclean(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinAp
 
 /// `pthread_attr_set{detachstate,inheritsched,scope}` — set or clear one bit.
 fn attr_set_bits(engine: &mut dyn CpuEngine, mask: u32) -> Result<WinApiHandlerResult> {
-    let a = engine.read_rcx()?;
+    let attr_va = engine.read_rcx()?;
     let flag = u32::try_from(engine.read_rdx()? & 0xffff_ffff).unwrap_or(0);
-    if a == 0 || (flag & !mask) != 0 {
+    if attr_va == 0 || (flag & !mask) != 0 {
         return ret_int(engine, EINVAL);
     }
-    let cur = read_u32(engine, a.wrapping_add(attr::P_STATE));
-    write_u32(engine, a.wrapping_add(attr::P_STATE), (cur & !mask) | flag);
+    let current_state = read_u32(engine, attr_va.wrapping_add(attr::P_STATE));
+    write_u32(
+        engine,
+        attr_va.wrapping_add(attr::P_STATE),
+        (current_state & !mask) | flag,
+    );
     ret_int(engine, 0)
 }
 
 /// `pthread_attr_get{detachstate,inheritsched,scope}` — read one bit.
 fn attr_get_bits(engine: &mut dyn CpuEngine, mask: u32) -> Result<WinApiHandlerResult> {
-    let a = engine.read_rcx()?;
-    let out = engine.read_rdx()?;
-    if a == 0 || out == 0 {
+    let attr_va = engine.read_rcx()?;
+    let out_va = engine.read_rdx()?;
+    if attr_va == 0 || out_va == 0 {
         return ret_int(engine, EINVAL);
     }
-    let cur = read_u32(engine, a.wrapping_add(attr::P_STATE));
-    write_u32(engine, out, cur & mask);
+    let current_state = read_u32(engine, attr_va.wrapping_add(attr::P_STATE));
+    write_u32(engine, out_va, current_state & mask);
     ret_int(engine, 0)
 }
 
 /// `pthread_getname_np(t, char *buf, size_t len)`.
 fn getname(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiHandlerResult> {
-    let pt = engine.read_rcx()?;
-    let buf = engine.read_rdx()?;
+    let pthread_id = engine.read_rcx()?;
+    let guest_buffer = engine.read_rdx()?;
     let len = engine.read_r8()?;
-    let Some(t) = state.pthread().threads.get(&pt) else {
+    let Some(thread) = state.pthread().threads.get(&pthread_id) else {
         return ret_int(engine, ESRCH);
     };
-    if buf == 0 || len == 0 {
+    if guest_buffer == 0 || len == 0 {
         return ret_int(engine, EINVAL);
     }
-    let bytes = t.name.as_bytes();
+    let bytes = thread.name.as_bytes();
     let copy = usize::try_from(len.saturating_sub(1))
         .unwrap_or(0)
         .min(bytes.len());
     let Some(slice) = bytes.get(..copy) else {
         return ret_int(engine, EINVAL);
     };
-    drop(engine.mem_write(buf, slice));
+    drop(engine.mem_write(guest_buffer, slice));
     drop(engine.mem_write(
-        buf.saturating_add(u64::try_from(copy).unwrap_or(0)),
+        guest_buffer.saturating_add(u64::try_from(copy).unwrap_or(0)),
         &[0_u8],
     ));
     ret_int(engine, 0)

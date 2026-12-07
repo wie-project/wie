@@ -343,21 +343,26 @@ fn read_cstr(engine: &mut dyn CpuEngine, va: u64) -> String {
     if va == 0 {
         return String::new();
     }
-    let mut out = String::new();
+    let mut text = String::new();
     let mut i = 0_u64;
     while i < 512 {
-        let mut b = [0_u8; 1];
-        if engine.mem_read(va.saturating_add(i), &mut b).is_err() {
+        let mut read_buffer = [0_u8; 1];
+        if engine
+            .mem_read(va.saturating_add(i), &mut read_buffer)
+            .is_err()
+        {
             break;
         }
-        let Some(&c) = b.first() else { break };
-        if c == 0 {
+        let Some(&byte) = read_buffer.first() else {
+            break;
+        };
+        if byte == 0 {
             break;
         }
-        out.push(char::from(c));
+        text.push(char::from(byte));
         i = i.saturating_add(1);
     }
-    out
+    text
 }
 
 /// Publish `code` to the guest `errno` slot shared with the UCRT `_errno`.
@@ -452,9 +457,9 @@ fn timespec_to_duration(secs: i64, nsecs: i64) -> Duration {
     if secs < 0 {
         return Duration::ZERO;
     }
-    let s = u64::try_from(secs).unwrap_or(0);
-    let n = u32::try_from(nsecs.clamp(0, 999_999_999)).unwrap_or(0);
-    Duration::new(s, n)
+    let seconds = u64::try_from(secs).unwrap_or(0);
+    let nanos = u32::try_from(nsecs.clamp(0, 999_999_999)).unwrap_or(0);
+    Duration::new(seconds, nanos)
 }
 
 /// Turn an **absolute** `CLOCK_REALTIME` timespec into a deadline on the host
@@ -484,12 +489,12 @@ fn relative_deadline(engine: &mut dyn CpuEngine, va: u64, bits64: bool) -> Optio
 }
 
 /// Write `(seconds, nanoseconds)` into a guest `struct timespec`.
-fn write_timespec(engine: &mut dyn CpuEngine, va: u64, d: Duration, bits64: bool) {
+fn write_timespec(engine: &mut dyn CpuEngine, va: u64, duration: Duration, bits64: bool) {
     if va == 0 {
         return;
     }
-    let secs = d.as_secs();
-    let nsecs = d.subsec_nanos();
+    let secs = duration.as_secs();
+    let nsecs = duration.subsec_nanos();
     if bits64 {
         write_u64(engine, va, secs);
         write_u32(engine, va.saturating_add(8), nsecs);
@@ -509,14 +514,16 @@ fn write_timespec(engine: &mut dyn CpuEngine, va: u64, d: Duration, bits64: bool
 /// already reserved for our call, `RSP % 16 == 8` stays correct, and the real
 /// return address is stashed in the [`PtPending`] record. On re-entry the
 /// handler restores the slot and returns for real.
-fn call_guest(engine: &mut dyn CpuEngine, func: u64, arg: u64) -> Result<u64> {
+fn call_guest(engine: &mut dyn CpuEngine, func: u64, argument: u64) -> Result<u64> {
     let rsp = engine.read_rsp().context("read RSP for guest call")?;
     let self_va = engine.read_rip().context("read RIP for guest call")?;
     let return_va = read_u64(engine, rsp);
     engine
         .mem_write(rsp, &self_va.to_le_bytes())
         .context("plant pthread re-entry return address")?;
-    engine.write_rcx(arg).context("set guest call argument")?;
+    engine
+        .write_rcx(argument)
+        .context("set guest call argument")?;
     engine.write_rip(func).context("enter guest call")?;
     Ok(return_va)
 }
@@ -556,7 +563,7 @@ pub fn dispatch(ctx: &mut HandlerContext<'_>, name: &str) -> Result<WinApiHandle
     if let Some(r) = locks::dispatch(engine, state, bare)? {
         return Ok(r);
     }
-    if let Some(r) = dispatch_misc(engine, state, bare)? {
+    if let Some(r) = dispatch_sched_and_clocks(engine, state, bare)? {
         return Ok(r);
     }
 
@@ -565,12 +572,12 @@ pub fn dispatch(ctx: &mut HandlerContext<'_>, name: &str) -> Result<WinApiHandle
 }
 
 /// Scheduling, clocks, and the `_np` extensions.
-fn dispatch_misc(
+fn dispatch_sched_and_clocks(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let r = match name {
+    let handler_result = match name {
         // ── sched.h ────────────────────────────────────────────────────
         "sched_yield" => {
             std::thread::yield_now();
@@ -587,7 +594,7 @@ fn dispatch_misc(
 
         // ── concurrency / processor count ──────────────────────────────
         "pthread_num_processors_np" => {
-            let n = if state.pthread().num_processors > 0 {
+            let processors = if state.pthread().num_processors > 0 {
                 state.pthread().num_processors
             } else {
                 i32::try_from(
@@ -595,11 +602,11 @@ fn dispatch_misc(
                 )
                 .unwrap_or(1)
             };
-            ret_int(engine, n)?
+            ret_int(engine, processors)?
         }
         "pthread_set_num_processors_np" => {
-            let n = trunc_i32(engine.read_rcx()?);
-            state.pthread().num_processors = n.max(0);
+            let processors = trunc_i32(engine.read_rcx()?);
+            state.pthread().num_processors = processors.max(0);
             ret_int(engine, 0)?
         }
         "pthread_getconcurrency" => ret_int(engine, state.pthread().concurrency)?,
@@ -613,8 +620,8 @@ fn dispatch_misc(
             }
         }
         "pthread_get_concurrency" => {
-            let out = engine.read_rcx()?;
-            write_i32(engine, out, state.pthread().concurrency);
+            let out_va = engine.read_rcx()?;
+            write_i32(engine, out_va, state.pthread().concurrency);
             ret_int(engine, 0)?
         }
         "pthread_set_concurrency" => {
@@ -626,14 +633,14 @@ fn dispatch_misc(
         "clock_gettime" | "clock_gettime64" => clock_gettime(engine, state, true)?,
         "clock_gettime32" => clock_gettime(engine, state, false)?,
         "clock_getres" | "clock_getres64" => {
-            let out = engine.read_rdx()?;
+            let out_va = engine.read_rdx()?;
             // Host clocks are nanosecond-resolution; report 1 ns.
-            write_timespec(engine, out, Duration::from_nanos(1), true);
+            write_timespec(engine, out_va, Duration::from_nanos(1), true);
             ret_int(engine, 0)?
         }
         "clock_getres32" => {
-            let out = engine.read_rdx()?;
-            write_timespec(engine, out, Duration::from_nanos(1), false);
+            let out_va = engine.read_rdx()?;
+            write_timespec(engine, out_va, Duration::from_nanos(1), false);
             ret_int(engine, 0)?
         }
         "clock_settime" | "clock_settime32" | "clock_settime64" => {
@@ -645,22 +652,22 @@ fn dispatch_misc(
         "clock_nanosleep" | "clock_nanosleep64" => clock_nanosleep(engine, true)?,
         "clock_nanosleep32" => clock_nanosleep(engine, false)?,
         "pthread_delay_np" | "pthread_delay64_np" => {
-            let ts = engine.read_rcx()?;
-            let d = read_timespec(engine, ts, true)
+            let timespec_va = engine.read_rcx()?;
+            let duration = read_timespec(engine, timespec_va, true)
                 .map_or(Duration::ZERO, |(s, n)| timespec_to_duration(s, n));
-            std::thread::sleep(d.min(Duration::from_secs(1)));
+            std::thread::sleep(duration.min(Duration::from_secs(1)));
             ret_int(engine, 0)?
         }
         "pthread_delay32_np" => {
-            let ts = engine.read_rcx()?;
-            let d = read_timespec(engine, ts, false)
+            let timespec_va = engine.read_rcx()?;
+            let duration = read_timespec(engine, timespec_va, false)
                 .map_or(Duration::ZERO, |(s, n)| timespec_to_duration(s, n));
-            std::thread::sleep(d.min(Duration::from_secs(1)));
+            std::thread::sleep(duration.min(Duration::from_secs(1)));
             ret_int(engine, 0)?
         }
         "pthread_delay_np_ms" => {
-            let ms = engine.read_rcx()? & 0xffff_ffff;
-            std::thread::sleep(Duration::from_millis(ms.min(1000)));
+            let milliseconds = engine.read_rcx()? & 0xffff_ffff;
+            std::thread::sleep(Duration::from_millis(milliseconds.min(1000)));
             ret_int(engine, 0)?
         }
         "pthread_time_in_ms" => {
@@ -670,14 +677,14 @@ fn dispatch_misc(
             ret_u64(engine, u64::try_from(now.as_millis()).unwrap_or(u64::MAX))?
         }
         "pthread_time_in_ms_from_timespec" => {
-            let ts = engine.read_rcx()?;
-            let ms = read_timespec(engine, ts, true)
+            let timespec_va = engine.read_rcx()?;
+            let milliseconds = read_timespec(engine, timespec_va, true)
                 .map_or(0, |(s, n)| timespec_to_duration(s, n).as_millis());
-            ret_u64(engine, u64::try_from(ms).unwrap_or(u64::MAX))?
+            ret_u64(engine, u64::try_from(milliseconds).unwrap_or(u64::MAX))?
         }
         "pthread_rel_time_in_ms" => {
-            let ts = engine.read_rcx()?;
-            let target = read_timespec(engine, ts, true)
+            let timespec_va = engine.read_rcx()?;
+            let target = read_timespec(engine, timespec_va, true)
                 .map_or(Duration::ZERO, |(s, n)| timespec_to_duration(s, n));
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -690,7 +697,7 @@ fn dispatch_misc(
 
         _ => return Ok(None),
     };
-    Ok(Some(r))
+    Ok(Some(handler_result))
 }
 
 /// `clock_gettime(clockid, struct timespec *)`.
@@ -700,20 +707,20 @@ fn clock_gettime(
     bits64: bool,
 ) -> Result<WinApiHandlerResult> {
     let clock_id = trunc_i32(engine.read_rcx()?);
-    let out = engine.read_rdx()?;
-    if out == 0 {
+    let out_va = engine.read_rdx()?;
+    if out_va == 0 {
         return ret_errno(engine, EINVAL);
     }
     // CLOCK_REALTIME (0) is wall time; every other clock mingw defines is a
     // monotonic count, which we serve from process start.
-    let d = if clock_id == 0 {
+    let duration = if clock_id == 0 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
     } else {
         state.pthread().monotonic()
     };
-    write_timespec(engine, out, d, bits64);
+    write_timespec(engine, out_va, duration, bits64);
     ret_int(engine, 0)
 }
 
@@ -750,7 +757,7 @@ fn clock_nanosleep(engine: &mut dyn CpuEngine, bits64: bool) -> Result<WinApiHan
         return ret_int(engine, EINVAL);
     };
     let target = timespec_to_duration(secs, nsecs);
-    let d = if flags & TIMER_ABSTIME == 0 {
+    let duration = if flags & TIMER_ABSTIME == 0 {
         target
     } else {
         let now = SystemTime::now()
@@ -758,7 +765,7 @@ fn clock_nanosleep(engine: &mut dyn CpuEngine, bits64: bool) -> Result<WinApiHan
             .unwrap_or(Duration::ZERO);
         target.saturating_sub(now)
     };
-    std::thread::sleep(d);
+    std::thread::sleep(duration);
     if rem != 0 {
         write_timespec(engine, rem, Duration::ZERO, bits64);
     }
