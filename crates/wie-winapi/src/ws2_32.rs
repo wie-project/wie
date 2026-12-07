@@ -130,7 +130,7 @@ enum HostSocket {
     TcpStream(TcpStream),
 }
 
-/// Canonical handler tail (mirrors `ole32::finish`).
+/// Canonical handler tail (the `HandlerContext::finish` shape, unwrapped).
 fn finish(engine: &mut dyn wie_cpu::CpuEngine, value: u64) -> Result<WinApiHandlerResult> {
     let return_address = engine
         .return_from_win64_api(value)
