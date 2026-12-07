@@ -130,6 +130,18 @@ impl GuestHandle {
         self.present_channel.first_frame_rev()
     }
 
+    /// Whether `hwnd` is GPU-class — the guest created a D3D9 device or made a
+    /// WGL context current on it (see `PresentAccess::mark_gpu_class`).
+    ///
+    /// Channel-only, like [`Self::windows_rev`]: the presenter asks per redraw
+    /// and must never wait on the big `WinApiState` lock a guest handler holds.
+    /// The mark is dropped with the window, so a stale handle reads `false`.
+    #[must_use]
+    pub fn gpu_class(&self, hwnd: u64) -> bool {
+        self.present_channel
+            .is_gpu_class(wie_winapi::port::Hwnd::from(hwnd))
+    }
+
     /// Frames published but not yet taken — the presenter re-arms its redraw
     /// when this is nonzero after a take (closing the publish gate's one
     /// race). Lock-free.

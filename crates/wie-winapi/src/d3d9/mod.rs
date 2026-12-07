@@ -10,6 +10,7 @@
 //! (ops recorded instead of inline rasterization, replayed by the capture
 //! render thread in `present/stream.rs`) in [`capture`].
 
+use crate::capability::PresentAccess;
 use crate::win64_args::{ArgReg, arg, read_arg};
 use anyhow::{Context, Result};
 
@@ -728,6 +729,14 @@ pub fn handle_create_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
             state.d3d9().d3d9_device_object_address = object_address;
             state.d3d9().d3d9_device_ref_count = 1;
+
+            // The guest owns a D3D9 device now, so the window it presents into
+            // is GPU-class: the host may move that window's presenter onto the
+            // GPU. Frames still come from the CPU rasterizer.
+            let present_window = state.d3d9().d3d9_present_hwnd;
+            if present_window != crate::handles::Hwnd::NULL {
+                state.mark_gpu_class(present_window);
+            }
 
             D3D_OK
         }

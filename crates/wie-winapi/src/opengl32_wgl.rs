@@ -69,6 +69,10 @@ pub(super) fn handle_wgl_make_current(ctx: &mut HandlerContext<'_>) -> Result<Wi
             && let Some(resolved) = crate::gdi32::resolve_dest_info(state, hdc)
         {
             render::gl_ensure_framebuffer(gl_ctx, resolved.width, resolved.height);
+            // A GL context is now current on this window's DC, so the window is
+            // GPU-class: the host may present it on the GPU (the frame itself
+            // still comes from the CPU rasterizer).
+            state.mark_gpu_class(resolved.hwnd);
         }
     }
     ctx.finish(1)
