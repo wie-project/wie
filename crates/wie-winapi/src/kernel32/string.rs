@@ -1,10 +1,11 @@
 use super::{
     ANSI_CODE_PAGE, C1_ALPHA, C1_BLANK, C1_CNTRL, C1_DIGIT, C1_LOWER, C1_PUNCT, C1_SPACE, C1_UPPER,
     C1_XDIGIT, CT_CTYPE1, Context, ERROR_INSUFFICIENT_BUFFER, HandlerContext, OEM_CODE_PAGE,
-    Result, WinApiHandlerResult, checked_address, read_guest_ansi_lossy, read_u16, read_u64,
-    write_guest_u16, write_guest_u32,
+    Result, WinApiHandlerResult, checked_address, read_guest_ansi_lossy, read_u16, write_guest_u16,
+    write_guest_u32,
 };
 use crate::user32::low_i32;
+use crate::win64_args::arg;
 
 /// Cap on a single `lstr*W` scan: unit count for `lstrlenW`, doubled to a
 /// byte offset for the copy/append helpers (2 bytes per UTF-16 unit). A
@@ -305,15 +306,8 @@ pub fn handle_wide_char_to_multi_byte(ctx: &mut HandlerContext<'_>) -> Result<Wi
         .read_r9()
         .context("failed to read R9 for WideCharToMultiByte")?;
 
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for WideCharToMultiByte")?;
-
-    let out_ptr_address = checked_address(rsp, 0x28, "WideCharToMultiByte lpMultiByteStr");
-    let out_len_address = checked_address(rsp, 0x30, "WideCharToMultiByte cbMultiByte");
-
-    let out_va = read_u64(engine, out_ptr_address)?;
-    let out_len = read_u64(engine, out_len_address)?;
+    let out_va = arg(engine, 4).context("failed to read WideCharToMultiByte lpMultiByteStr")?;
+    let out_len = arg(engine, 5).context("failed to read WideCharToMultiByte cbMultiByte")?;
 
     let units = read_utf16_units(engine, wide_va, wide_len_raw)?;
     let cp = u32::try_from(code_page & 0xffff_ffff).unwrap_or(crate::vfs::CP_ACP);
@@ -452,15 +446,8 @@ pub fn handle_multi_byte_to_wide_char(ctx: &mut HandlerContext<'_>) -> Result<Wi
     let input_va = engine.read_r8()?;
     let input_len_raw = engine.read_r9()?;
 
-    let rsp = engine.read_rsp()?;
-    let output_va = read_u64(
-        engine,
-        checked_address(rsp, 0x28, "MultiByteToWideChar lpWideCharStr"),
-    )?;
-    let output_len = read_u64(
-        engine,
-        checked_address(rsp, 0x30, "MultiByteToWideChar cchWideChar"),
-    )?;
+    let output_va = arg(engine, 4).context("failed to read MultiByteToWideChar lpWideCharStr")?;
+    let output_len = arg(engine, 5).context("failed to read MultiByteToWideChar cchWideChar")?;
 
     let input_bytes = read_multibyte_bytes(engine, input_va, input_len_raw)?;
     let cp = u32::try_from(code_page & 0xffff_ffff).unwrap_or(0);
@@ -510,15 +497,8 @@ pub fn handle_lc_map_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
         .read_r9()
         .context("failed to read R9 for LCMapStringW")?;
 
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for LCMapStringW")?;
-
-    let dest_ptr_address = checked_address(rsp, 0x28, "LCMapStringW lpDestStr");
-    let dest_len_address = checked_address(rsp, 0x30, "LCMapStringW cchDest");
-
-    let dest_va = read_u64(engine, dest_ptr_address)?;
-    let dest_len = read_u64(engine, dest_len_address)?;
+    let dest_va = arg(engine, 4).context("failed to read LCMapStringW lpDestStr")?;
+    let dest_len = arg(engine, 5).context("failed to read LCMapStringW cchDest")?;
 
     let source_units = read_utf16_units(engine, source_va, source_len_raw)?;
     let required_units =
@@ -563,10 +543,9 @@ pub fn handle_compare_string_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let _flags = engine.read_rdx()?;
     let s1_va = engine.read_r8()?;
     let s1_len = engine.read_r9()?;
-    // s2 (stack), s2 length (stack+8)
-    let rsp = engine.read_rsp()?;
-    let s2_va = read_u64(engine, rsp.wrapping_add(0x28))?;
-    let s2_len = read_u64(engine, rsp.wrapping_add(0x30))?;
+    // s2 and its length are the 5th and 6th arguments.
+    let s2_va = arg(engine, 4)?;
+    let s2_len = arg(engine, 5)?;
     let mut read = |va: u64, len: u64| -> Result<Vec<u8>> {
         let count = usize::try_from(len).unwrap_or(0);
         let mut out = vec![0_u8; count];
@@ -586,9 +565,8 @@ pub fn handle_compare_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let _flags = engine.read_rdx()?;
     let s1_va = engine.read_r8()?;
     let s1_len = engine.read_r9()?;
-    let rsp = engine.read_rsp()?;
-    let s2_va = read_u64(engine, rsp.wrapping_add(0x28))?;
-    let s2_len = read_u64(engine, rsp.wrapping_add(0x30))?;
+    let s2_va = arg(engine, 4)?;
+    let s2_len = arg(engine, 5)?;
     let mut read_units = |va: u64, len: u64| -> Result<Vec<u16>> {
         let count = usize::try_from(len).unwrap_or(0);
         let mut out = Vec::with_capacity(count);
@@ -741,8 +719,7 @@ pub fn handle_compare_string_ordinal(ctx: &mut HandlerContext<'_>) -> Result<Win
     let a_count = low_i32(engine.read_rdx()?, "CompareStringOrdinal cchCount1")?;
     let b_va = engine.read_r8()?;
     let b_count = low_i32(engine.read_r9()?, "CompareStringOrdinal cchCount2")?;
-    let ignore_case = engine.read_rsp()?;
-    let ignore_case = read_u64(engine, ignore_case.wrapping_add(0x28))? != 0;
+    let ignore_case = arg(engine, 4)? != 0;
     let a = read_counted_units(engine, a_va, a_count)?;
     let b = read_counted_units(engine, b_va, b_count)?;
     ctx.finish(cstr_result(compare_units(&a, &b, ignore_case)))

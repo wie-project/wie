@@ -3,20 +3,17 @@ use super::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
     FAKE_CURRENT_PROCESS_ID, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
     PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET, WORKER_STACK_REGION_BASE,
-    WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, checked_address,
-    read_create_file_stack_u32, read_u64, write_guest_u16, write_guest_u32, write_guest_u64,
+    WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, checked_address, write_guest_u16,
+    write_guest_u32, write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
 use crate::guest_memory::with_typed_write;
 use crate::guest_string::read_arg_string;
+use crate::win64_args::arg;
 
 /// Byte size of `STARTUPINFO{A,W}` (both variants share the Win64 layout).
 const STARTUPINFO_CB: u32 = 104;
-/// Win64 stack offset of `CreateProcess`'s `lpEnvironment` argument.
-const CREATE_PROCESS_ENV_STACK_OFFSET: u64 = 0x38;
-/// Win64 stack offset of `CreateProcess`'s `lpProcessInformation` argument.
-const CREATE_PROCESS_PROCESS_INFO_STACK_OFFSET: u64 = 0x50;
 
 /// Write the Win64 `STARTUPINFO{A,W}` struct (both variants are
 /// layout-identical: the ANSI character pointers are still 8 bytes).
@@ -139,11 +136,7 @@ pub fn handle_get_process_times(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let creation = engine.read_rdx().context("GetProcessTimes RDX")?;
     let exit_t = engine.read_r8().context("GetProcessTimes R8")?;
     let kernel = engine.read_r9().context("GetProcessTimes R9")?;
-    let rsp = engine.read_rsp().context("GetProcessTimes RSP")?;
-    let user = read_u64(
-        engine,
-        checked_address(rsp, 0x28, "GetProcessTimes lpUserTime"),
-    )?;
+    let user = arg(engine, 4).context("failed to read GetProcessTimes lpUserTime")?;
     // Fixed synthetic times (100-ns ticks).
     if creation != 0 {
         write_guest_u64(engine, creation, FIXED_SYSTEM_FILETIME)?;
@@ -407,8 +400,8 @@ pub(crate) fn handle_create_thread(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let stack_size_raw = engine.read_rdx()?;
     let start = engine.read_r8()?;
     let param = engine.read_r9()?;
-    let flags = read_create_file_stack_u32(engine, 0x28).unwrap_or(0);
-    let tid_out = read_stack_u64(engine, 0x30).unwrap_or(0);
+    let flags = arg(engine, 4).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
+    let tid_out = arg(engine, 5).unwrap_or(0);
 
     let handle = create_guest_thread(engine, state, stack_size_raw, start, param, flags, tid_out)?;
     ctx.finish(handle)
@@ -543,15 +536,6 @@ pub fn create_guest_thread(
 
     state.process.last_error = 0;
     Ok(handle)
-}
-pub(crate) fn read_stack_u64(engine: &mut dyn wie_cpu::CpuEngine, offset: u64) -> Result<u64> {
-    let rsp = engine.read_rsp()?;
-    let address = rsp
-        .checked_add(offset)
-        .context("stack arg address overflow")?;
-    let mut bytes = [0_u8; 8];
-    engine.mem_read(address, &mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
 }
 pub(crate) fn handle_exit_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let code_raw = ctx.engine.read_rcx()?;
@@ -886,8 +870,8 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // @0x30, lpEnvironment @0x38, lpCurrentDirectory @0x40, lpStartupInfo
     // @0x48, lpProcessInformation @0x50. Attributes/flags/current-directory
     // semantics are accepted and ignored (documented emulator scope).
-    let environment_va = read_stack_u64(engine, CREATE_PROCESS_ENV_STACK_OFFSET)?;
-    let process_information_va = read_stack_u64(engine, CREATE_PROCESS_PROCESS_INFO_STACK_OFFSET)?;
+    let environment_va = arg(engine, 6)?;
+    let process_information_va = arg(engine, 9)?;
     create_process_common(
         ctx,
         true,
@@ -906,8 +890,8 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let command_line_va = engine.read_rdx()?;
     let _proc_attrs = engine.read_r8()?;
     let _thread_attrs = engine.read_r9()?;
-    let environment_va = read_stack_u64(engine, CREATE_PROCESS_ENV_STACK_OFFSET)?;
-    let process_information_va = read_stack_u64(engine, CREATE_PROCESS_PROCESS_INFO_STACK_OFFSET)?;
+    let environment_va = arg(engine, 6)?;
+    let process_information_va = arg(engine, 9)?;
     create_process_common(
         ctx,
         false,

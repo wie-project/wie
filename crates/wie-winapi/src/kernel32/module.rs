@@ -5,10 +5,11 @@ use super::{
     FAKE_WINMM_MODULE, HandlerContext, INVALID_FILE_ATTRIBUTES, Result, WinApiHandlerResult,
     WinApiState, copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer, dll_loader,
     find_resource_by_handle, guest_basename, paths_match_guest, read_ansi_string_from_cpu,
-    read_guest_ansi_lossy, read_guest_utf16_lossy, read_stack_u64, read_wide_string_from_cpu,
-    register_resource, write_guest_u64,
+    read_guest_ansi_lossy, read_guest_utf16_lossy, read_wide_string_from_cpu, register_resource,
+    write_guest_u64,
 };
 use crate::user32::lang;
+use crate::win64_args::arg;
 use wie_pe::resources::{ResourceKey, ResourceLocation, ResourceMissing, ResourceSection, find};
 
 /// Win32 `MAX_PATH` (260 chars incl. NUL) — the longest module/name buffer
@@ -574,8 +575,8 @@ pub fn handle_resolve_delay_loaded_api(
         .context("failed to read RDX for ResolveDelayLoadedAPI")?;
     let _failure_dll_hook = engine.read_r8()?;
     let _failure_system_hook = engine.read_r9()?;
-    let thunk_va = read_stack_u64(engine, 0x28)?;
-    let _flags = read_stack_u64(engine, 0x30)?;
+    let thunk_va = arg(engine, 4)?;
+    let _flags = arg(engine, 5)?;
 
     let mut descriptor = [0_u32; 8];
     for (index, field) in descriptor.iter_mut().enumerate() {
@@ -1316,7 +1317,7 @@ pub fn handle_enum_process_modules_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
     let modules_va = engine.read_rdx()?;
     let cb = engine.read_r8()? & 0xffff_ffff;
     let needed_va = engine.read_r9()?;
-    let filter = read_stack_u64(engine, 0x28)? & 0xffff_ffff;
+    let filter = arg(engine, 4)? & 0xffff_ffff;
 
     // `LIST_MODULES_32BIT` alone (0x01) asks for WOW64 modules, of which a
     // 64-bit process has none.
@@ -1482,8 +1483,8 @@ pub fn handle_search_path(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Wi
     let file_name_va = engine.read_rdx()?;
     let extension_va = engine.read_r8()?;
     let buffer_len = engine.read_r9()?;
-    let buffer_va = read_stack_u64(engine, 0x28)?;
-    let file_part_va = read_stack_u64(engine, 0x30)?;
+    let buffer_va = arg(engine, 4)?;
+    let file_part_va = arg(engine, 5)?;
 
     let file_name = crate::guest_string::read_arg_string(engine, file_name_va, wide)?;
     if file_name.is_empty() {
