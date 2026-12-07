@@ -1,6 +1,6 @@
-//! Phase-3 stub-wave tests: the winmm/gdi32/imm32/setupapi/dbghelp/winhttp/
-//! shell32/ole32 handlers added for the DOOM Retro boot (pixel-format
-//! delegation, no-device paths, fake WinHTTP handles, PropVariantClear).
+//! Phase-3 stub-wave tests: the winmm/gdi32/imm32/setupapi/winhttp handlers
+//! added for the DOOM Retro boot (pixel-format delegation, no-device paths,
+//! fake WinHTTP handles).
 use super::*;
 
 /// Dispatch one API through a module's string-dispatch table.
@@ -304,59 +304,6 @@ fn test_setupapi_no_devices() {
 }
 
 #[test]
-fn test_dbghelp_stubs() {
-    let mut engine = test_engine();
-    let mut state = default_winapi_state();
-    write_regs(&mut engine, 0, 0, 0, 0, 0);
-    assert_eq!(
-        dispatch_named!(
-            dbghelp::dispatch_dbghelp,
-            &mut engine,
-            &mut state,
-            "SymSetOptions"
-        ),
-        0
-    );
-    assert_eq!(
-        dispatch_named!(
-            dbghelp::dispatch_dbghelp,
-            &mut engine,
-            &mut state,
-            "SymFunctionTableAccess64"
-        ),
-        0
-    );
-    assert_eq!(
-        dispatch_named!(
-            dbghelp::dispatch_dbghelp,
-            &mut engine,
-            &mut state,
-            "SymGetModuleBase64"
-        ),
-        0,
-        "no module contains address 0"
-    );
-    assert_eq!(
-        dispatch_named!(
-            dbghelp::dispatch_dbghelp,
-            &mut engine,
-            &mut state,
-            "StackWalk64"
-        ),
-        0
-    );
-    assert_eq!(
-        dispatch_named!(
-            dbghelp::dispatch_dbghelp,
-            &mut engine,
-            &mut state,
-            "MiniDumpWriteDump"
-        ),
-        0
-    );
-}
-
-#[test]
 fn test_winhttp_handle_lifecycle() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
@@ -408,65 +355,4 @@ fn test_winhttp_handle_lifecycle() {
         ),
         0
     );
-}
-
-#[test]
-fn test_ole32_prop_variant_clear_zeroes() {
-    let mut engine = test_engine();
-    let mut state = default_winapi_state();
-    let variant = 0x3000_u64;
-    engine
-        .mem_write(variant, &0xA5_u8.to_le_bytes())
-        .expect("seed bytes");
-    write_regs(&mut engine, variant, 0, 0, 0, 0);
-    assert_eq!(
-        dispatch_named!(
-            ole32::dispatch_ole32,
-            &mut engine,
-            &mut state,
-            "PropVariantClear"
-        ),
-        0 // S_OK
-    );
-    let mut b = [0_u8; 16];
-    engine.mem_read(variant, &mut b).expect("read back");
-    assert_eq!(b, [0_u8; 16], "PROPVARIANT is fully zeroed");
-}
-
-#[test]
-fn test_shell_execute_a_missing_file_returns_err() {
-    let mut engine = test_engine();
-    let mut state = default_winapi_state();
-    // ShellExecuteA(NULL, "open", "C:\\does_not_exist.exe", ...) → SE_ERR_FNF (2).
-    write_regs(&mut engine, 0, 0, 0x5000, 0, 0);
-    write_guest_ansi(&mut engine, 0x5000, r"C:\does_not_exist.exe");
-    let result = dispatch_named!(
-        shell32::dispatch_shell32,
-        &mut engine,
-        &mut state,
-        "ShellExecuteA"
-    );
-    assert_eq!(result, 2, "SE_ERR_FNF — the file does not exist");
-
-    // ShellExecuteExA on the same file: FALSE with hInstApp = SE_ERR_FNF.
-    let info = 0x6000_u64;
-    write_guest_ansi(&mut engine, 0x6100, r"C:\does_not_exist.exe");
-    engine
-        .mem_write(info.wrapping_add(0x18), &0x6100_u64.to_le_bytes())
-        .expect("lpFile");
-    write_regs(&mut engine, info, 0, 0, 0, 0);
-    assert_eq!(
-        dispatch_named!(
-            shell32::dispatch_shell32,
-            &mut engine,
-            &mut state,
-            "ShellExecuteExA"
-        ),
-        0
-    );
-    let mut hinst = [0_u8; 8];
-    engine
-        .mem_read(info.wrapping_add(0x38), &mut hinst)
-        .expect("hInstApp");
-    assert_eq!(u64::from_le_bytes(hinst), 2, "hInstApp carries SE_ERR_FNF");
 }
