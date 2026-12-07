@@ -113,8 +113,8 @@ pub fn dispatch_ntdll(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lowercase_name = name.to_ascii_lowercase();
+    match lowercase_name.as_str() {
         "__wine_dbg_get_channel_flags" => Ok(Some(wine::handle_get_channel_flags(ctx)?)),
         "__wine_dbg_header" => Ok(Some(wine::handle_header(ctx)?)),
         "__wine_dbg_output" => Ok(Some(wine::handle_output(ctx)?)),
@@ -165,8 +165,8 @@ pub fn dispatch_ntdll(
 
 /// Census oracle: which `ntdll.dll` exports are implemented.
 pub fn is_export(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    NTDL_EXPORTS.contains(&n.as_str())
+    let lowercase_name = name.to_ascii_lowercase();
+    NTDL_EXPORTS.contains(&lowercase_name.as_str())
 }
 
 /// Handles `NtClose` / `RtlCloseHandle` — `CloseHandle` teardown with an
@@ -663,14 +663,14 @@ fn handle_rtl_compare_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let mut cursor = 0_u64;
     while cursor < len {
         let take = usize::try_from((len - cursor).min(64)).unwrap_or(0);
-        let mut a = [0_u8; 64];
-        let mut b = [0_u8; 64];
-        let a_slice = a.get_mut(..take).context("RtlCompareMemory a slice")?;
-        let b_slice = b.get_mut(..take).context("RtlCompareMemory b slice")?;
-        engine.mem_read(src1.wrapping_add(cursor), a_slice)?;
-        engine.mem_read(src2.wrapping_add(cursor), b_slice)?;
-        for (xa, xb) in a_slice.iter().zip(b_slice.iter()) {
-            if xa != xb {
+        let mut chunk1 = [0_u8; 64];
+        let mut chunk2 = [0_u8; 64];
+        let chunk1_slice = chunk1.get_mut(..take).context("RtlCompareMemory a slice")?;
+        let chunk2_slice = chunk2.get_mut(..take).context("RtlCompareMemory b slice")?;
+        engine.mem_read(src1.wrapping_add(cursor), chunk1_slice)?;
+        engine.mem_read(src2.wrapping_add(cursor), chunk2_slice)?;
+        for (left_byte, right_byte) in chunk1_slice.iter().zip(chunk2_slice.iter()) {
+            if left_byte != right_byte {
                 return ctx.finish(equal);
             }
             equal = equal.saturating_add(1);
