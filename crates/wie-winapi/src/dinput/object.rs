@@ -14,8 +14,8 @@ use anyhow::{Context, Result};
 use crate::fake_va::{
     DInput8Iface, DirectInput8Method, DirectInputDevice8Method, encode_com_dinput8,
 };
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_memory::{read_bytes, write_u64 as write_guest_u64};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::device::dispatch_device_method;

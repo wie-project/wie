@@ -1,10 +1,11 @@
+use crate::win64_args::arg;
 use anyhow::{Context, Result};
 
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::Rect;
-use crate::guest_memory::{checked_address, read_i32, read_u64, with_typed_read};
+use crate::guest_memory::with_typed_read;
 use crate::user32::WS_CLIPCHILDREN;
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{
     HandlerContext, WinApiHandlerResult, WinApiState, WindowRecord, gdi32::DcKind,
     gdi32::pixel::clip_blit_rect, gdi32::state::brush_color, user32::low_i32,
@@ -622,17 +623,11 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let x = low_i32(read_arg(engine, ArgReg::Rdx, "BitBlt")?, "BitBlt x")?;
     let y = low_i32(read_arg(engine, ArgReg::R8, "BitBlt")?, "BitBlt y")?;
     let cx = low_i32(read_arg(engine, ArgReg::R9, "BitBlt")?, "BitBlt cx")?;
-    let rsp = engine.read_rsp().context("failed to read RSP for BitBlt")?;
-    let cy = read_i32(engine, checked_address(rsp, 0x28, "BitBlt cy"))
-        .context("failed to read BitBlt cy")?;
-    let hdc_src = read_u64(engine, checked_address(rsp, 0x30, "BitBlt hdcSrc"))
-        .context("failed to read BitBlt hdcSrc")?;
-    let x1 = read_i32(engine, checked_address(rsp, 0x38, "BitBlt x1"))
-        .context("failed to read BitBlt x1")?;
-    let y1 = read_i32(engine, checked_address(rsp, 0x40, "BitBlt y1"))
-        .context("failed to read BitBlt y1")?;
-    let rop_raw = read_i32(engine, checked_address(rsp, 0x48, "BitBlt rop"))
-        .context("failed to read BitBlt rop")?;
+    let cy = low_i32(arg(engine, 4)?, "BitBlt cy").context("failed to read BitBlt cy")?;
+    let hdc_src = arg(engine, 5).context("failed to read BitBlt hdcSrc")?;
+    let x1 = low_i32(arg(engine, 6)?, "BitBlt x1").context("failed to read BitBlt x1")?;
+    let y1 = low_i32(arg(engine, 7)?, "BitBlt y1").context("failed to read BitBlt y1")?;
+    let rop_raw = low_i32(arg(engine, 8)?, "BitBlt rop").context("failed to read BitBlt rop")?;
     // ROP is a DWORD; a negative value is an unsupported code either way.
     let rop = u32::try_from(rop_raw).unwrap_or(0);
 
@@ -881,11 +876,8 @@ pub fn handle_pat_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let x = low_i32(read_arg(engine, ArgReg::Rdx, "PatBlt")?, "PatBlt x")?;
     let y = low_i32(read_arg(engine, ArgReg::R8, "PatBlt")?, "PatBlt y")?;
     let cx = low_i32(read_arg(engine, ArgReg::R9, "PatBlt")?, "PatBlt cx")?;
-    let rsp = engine.read_rsp().context("failed to read RSP for PatBlt")?;
-    let cy = read_i32(engine, checked_address(rsp, 0x28, "PatBlt cy"))
-        .context("failed to read PatBlt cy")?;
-    let _rop = read_i32(engine, checked_address(rsp, 0x30, "PatBlt rop"))
-        .context("failed to read PatBlt rop")?;
+    let cy = low_i32(arg(engine, 4)?, "PatBlt cy").context("failed to read PatBlt cy")?;
+    let _rop = low_i32(arg(engine, 5)?, "PatBlt rop").context("failed to read PatBlt rop")?;
 
     // A DC's default brush is WHITE_BRUSH, mirroring real GDI.
     let selected_brush = state

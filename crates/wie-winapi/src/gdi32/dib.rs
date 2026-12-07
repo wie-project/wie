@@ -6,13 +6,15 @@
 //! sections, and the micro-exes, which pass NULL.
 
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::arg;
+use crate::win64_args::{ArgReg, read_arg};
 use anyhow::{Context, Result};
 
 use crate::gdi32::blit::{IRect, resolve_dest_info};
 use crate::guest_layout::BitmapInfoHeader;
-use crate::guest_memory::{checked_address, read_typed_copy, read_u32, read_u64, with_typed_write};
+use crate::guest_memory::{read_typed_copy, with_typed_write};
 use crate::handles::Hbitmap;
+use crate::kernel32::low_u32;
 use crate::user32::low_i32;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
@@ -181,14 +183,9 @@ fn read_dib_bits_args(
     let hbm = read_arg(engine, ArgReg::Rdx, api_name)?;
     let start_raw = read_arg(engine, ArgReg::R8, api_name)?;
     let c_lines_raw = read_arg(engine, ArgReg::R9, api_name)?;
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let lpv_bits = read_u64(engine, checked_address(rsp, 0x28, "lpvBits"))
-        .with_context(|| format!("failed to read {api_name} lpvBits"))?;
-    let lpbi = read_u64(engine, checked_address(rsp, 0x30, "lpbi"))
-        .with_context(|| format!("failed to read {api_name} lpbi"))?;
-    let _usage = read_u32(engine, checked_address(rsp, 0x38, "usage"))
+    let lpv_bits = arg(engine, 4).with_context(|| format!("failed to read {api_name} lpvBits"))?;
+    let lpbi = arg(engine, 5).with_context(|| format!("failed to read {api_name} lpbi"))?;
+    let _usage = low_u32(arg(engine, 6)?, "usage")
         .with_context(|| format!("failed to read {api_name} usage"))?;
     // UINT args arrive zero-extended or garbage in the high bits; keep the
     // low 32 bits.
@@ -608,23 +605,13 @@ pub fn handle_set_dib_bits_to_device(ctx: &mut HandlerContext<'_>) -> Result<Win
     let x_dest = low_i32(engine.read_rdx()?, "SetDIBitsToDevice xDest")?;
     let y_dest = low_i32(engine.read_r8()?, "SetDIBitsToDevice yDest")?;
     let w = low_i32(engine.read_r9()?, "SetDIBitsToDevice w")?;
-    let rsp = engine.read_rsp()?;
-    let h = low_i32(
-        u64::from(read_u32(engine, checked_address(rsp, 0x28, "h"))?),
-        "SetDIBitsToDevice h",
-    )?;
-    let x_src = low_i32(
-        u64::from(read_u32(engine, checked_address(rsp, 0x30, "xSrc"))?),
-        "SetDIBitsToDevice xSrc",
-    )?;
-    let y_src = low_i32(
-        u64::from(read_u32(engine, checked_address(rsp, 0x38, "ySrc"))?),
-        "SetDIBitsToDevice ySrc",
-    )?;
-    let _start_scan = read_u32(engine, checked_address(rsp, 0x40, "StartScan"))?;
-    let c_lines = read_u32(engine, checked_address(rsp, 0x48, "cLines"))?;
-    let lpv_bits = read_u64(engine, checked_address(rsp, 0x50, "lpvBits"))?;
-    let lpbmi = read_u64(engine, checked_address(rsp, 0x58, "lpbmi"))?;
+    let h = low_i32(arg(engine, 4)?, "SetDIBitsToDevice h")?;
+    let x_src = low_i32(arg(engine, 5)?, "SetDIBitsToDevice xSrc")?;
+    let y_src = low_i32(arg(engine, 6)?, "SetDIBitsToDevice ySrc")?;
+    let _start_scan = low_u32(arg(engine, 7)?, "StartScan")?;
+    let c_lines = low_u32(arg(engine, 8)?, "cLines")?;
+    let lpv_bits = arg(engine, 9).context("failed to read lpvBits")?;
+    let lpbmi = arg(engine, 10).context("failed to read lpbmi")?;
 
     if lpv_bits == 0 {
         return ctx.finish(0); // null source buffer: no scan lines set
@@ -652,29 +639,13 @@ pub fn handle_stretch_dib_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let x_dest = low_i32(engine.read_rdx()?, "StretchDIBits XDest")?;
     let y_dest = low_i32(engine.read_r8()?, "StretchDIBits YDest")?;
     let n_dest_width = low_i32(engine.read_r9()?, "StretchDIBits nDestWidth")?;
-    let rsp = engine.read_rsp()?;
-    let n_dest_height = low_i32(
-        u64::from(read_u32(engine, checked_address(rsp, 0x28, "nDestHeight"))?),
-        "StretchDIBits nDestHeight",
-    )?;
-    let x_src = low_i32(
-        u64::from(read_u32(engine, checked_address(rsp, 0x30, "XSrc"))?),
-        "StretchDIBits XSrc",
-    )?;
-    let y_src = low_i32(
-        u64::from(read_u32(engine, checked_address(rsp, 0x38, "YSrc"))?),
-        "StretchDIBits YSrc",
-    )?;
-    let n_src_width = low_i32(
-        u64::from(read_u32(engine, checked_address(rsp, 0x40, "nSrcWidth"))?),
-        "StretchDIBits nSrcWidth",
-    )?;
-    let n_src_height = low_i32(
-        u64::from(read_u32(engine, checked_address(rsp, 0x48, "nSrcHeight"))?),
-        "StretchDIBits nSrcHeight",
-    )?;
-    let lp_bits = read_u64(engine, checked_address(rsp, 0x50, "lpBits"))?;
-    let lp_bits_info = read_u64(engine, checked_address(rsp, 0x58, "lpBitsInfo"))?;
+    let n_dest_height = low_i32(arg(engine, 4)?, "StretchDIBits nDestHeight")?;
+    let x_src = low_i32(arg(engine, 5)?, "StretchDIBits XSrc")?;
+    let y_src = low_i32(arg(engine, 6)?, "StretchDIBits YSrc")?;
+    let n_src_width = low_i32(arg(engine, 7)?, "StretchDIBits nSrcWidth")?;
+    let n_src_height = low_i32(arg(engine, 8)?, "StretchDIBits nSrcHeight")?;
+    let lp_bits = arg(engine, 9).context("failed to read lpBits")?;
+    let lp_bits_info = arg(engine, 10).context("failed to read lpBitsInfo")?;
 
     if lp_bits == 0 {
         return ctx.finish(0); // null source buffer: no scan lines copied
