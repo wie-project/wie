@@ -28,10 +28,6 @@ superseded by this list:
 - **Status bar**: `STATUSCLASSNAMEW` built-in class, `CreateStatusWindowA/W`, `SB_SETPARTS`/
   `SB_SETTEXTW`/`SB_GETTEXTW`/`SB_GETTEXTLENGTHW` + ANSI legacy ids, WM_SIZE bottom-anchor,
   painted parts (BTNFACE raised edge, per-part clipped text).
-- **Common dialogs**: interactive `GetOpenFileNameW`/`GetSaveFileNameW` (host "FileDialog" window
-  under `FileDialogPolicy::Interactive`; `Cancel`/`Accept{path}` policy for headless), `FindTextW`/
-  `ReplaceTextW` modeless dialogs over `FINDMSGSTRING` (FR_FINDNEXT/FR_REPLACE/FR_REPLACEALL/
-  FR_DIALOGTERM), `GetFileTitleA/W`, `ChooseColorA`.
 - **Registry values**: `RegQueryValueExA/W`, `RegSetValueExA/W`, `RegDeleteValueA/W`,
   `RegOpenKeyA/W`, `RegCreateKeyExA/W` — with per-bottle hive persistence
   (`{root}/registry/hive.dat`, write-through, corrupt → fresh profile).
@@ -63,11 +59,28 @@ the remaining notepad imports that would bail if called:
 | `user32!WinHelpW`, `user32!wsprintfW` | minor/rare paths |
 | `msvcrt!_wcmdln`, `fgetwc`, `getc`, `vfprintf` | legacy CRT exports not reached by notepad |
 
-Previously-listed gaps that have since landed: `ChooseFontW`/`PageSetupDlgW`/`PrintDlgW`
-(native font/page-setup/print panels), the print-path GDI stubs (`AbortDoc`/`EndDoc`/`EndPage`/
-`StartDocW`/`StartPage`), `GetTextMetricsW`, `Rectangle`, `SetMapMode`, `InflateRect`,
-`SetProcessDefaultLayout`, and the interactive file dialog (native rfd Open/Save bridge —
-the earlier "in-guest modal loop does not survive a live run" gap is superseded by it).
+Previously-listed gaps that have since landed: the print-path GDI stubs (`AbortDoc`/`EndDoc`/
+`EndPage`/`StartDocW`/`StartPage`), `GetTextMetricsW`, `Rectangle`, `SetMapMode`, `InflateRect`
+and `SetProcessDefaultLayout`.
+
+## Common dialogs
+
+`comdlg32.dll` is no longer a WIE module: Wine 11.0's PE build runs in the guest, so
+`GetOpenFileName`, `GetSaveFileName`, `ChooseFont`, `ChooseColor`, `FindText`,
+`ReplaceText`, `PrintDlg` and `PageSetupDlg` are guest code. Their dialogs come from
+Wine's own embedded resources, which needs the resource boundary listed below.
+
+What that boundary still wants, in the order a dialog hits it:
+
+| OS-boundary piece | State |
+| --- | --- |
+| `kernel32!CreateActCtxW` / `ActivateActCtx` / `DeactivateActCtx` / `ReleaseActCtx` / `AddRefActCtx` / `GetCurrentActCtx` | implemented (`kernel32/actctx.rs`): one fake handle, cookie on activate |
+| `ntdll!RtlCreateUnicodeStringFromAsciiz` / `RtlFreeUnicodeString` | implemented (`ntdll.rs`) |
+| `kernel32!FindResource`/`LoadResource`/`LockResource`/`SizeofResource` | implemented from the module's own `.rsrc` tree (`kernel32/module.rs`, `wie-pe`'s `resources::find`), so `LockResource` hands back the real template bytes of the module that owns them |
+| `user32!CreateDialogIndirectParamA/W`, `DialogBoxIndirectParamA/W` | implemented (`user32/dialog/`): the `lpTemplate` bytes are parsed with `wie_pe::resources::parse_dialog_template` (`DLGTEMPLATE` and `DLGTEMPLATEEX`) and fed to the same builder the id-based pair uses; `DialogBoxIndirectParamW` also runs the in-guest modal loop (`guest_stubs::DialogBoxParam`) |
+| `user32!DlgDirListW`, `DlgDirListComboBoxW`, `MapDialogRect`, `SetParent`, `DrawEdge`, `DrawFocusRect`, `InsertMenuItemW`, `SetMenuInfo`, `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos`, `CharLowerW`, `GetClassInfoW` | missing (small handlers). `CheckDlgButton`, `CheckRadioButton`, `IsDlgButtonChecked`, `SendDlgItemMessageA`, `GetWindowInfo` and `GetPropA`/`SetPropA`/`RemovePropA` have since landed (`user32/dialog/api.rs`, `user32/window/mod.rs`, `user32/stubs.rs`) |
+| `gdi32!CreateICA`/`CreateICW`, `LineTo`, `MoveToEx`, `Polygon`, `SelectClipRgn`, `CreateRectRgnIndirect`, `GetNearestColor`, `GdiConvertToDevmodeW` | missing (small handlers) |
+| `advapi32!RegGetValueW` | implemented (`advapi32/mod.rs`): `hkey`+sub-key resolve through the `RegOpenKeyEx` path, then the shared `RegQueryValueEx` body answers; the `RRF_RT_*` type filter is not enforced (the stored type is reported instead) |
 
 ---
 
@@ -87,8 +100,17 @@ Any call to these returns `bail!("unsupported WinAPI call: {library}!{name}")`:
   InternetGetConnectedState. HINTERNET tables in `DllId::Wininet` (`WininetState`).
   `wininet_http` micro fetches example.com and asserts HTTP 200. `https://` is
   rejected with ERROR_INTERNET_UNRECOGNIZED_SCHEME (documented).
-- `URLMON.dll` — URLDownloadToFileW/A (bottle-resolved destination, GET via the
-  wininet machinery), CoInternetCreateSecurityManager/CoInternetGetSession → E_NOTIMPL.
+- `URLMON.dll` — **Wine's PE DLL.** Wine 11.0's `urlmon.dll` is seeded into the
+  bottle's `System32` and runs inside the VM (`DllLoadPolicy::NativeOnly`), so
+  `CreateUri`/`IUri`, `CoInternetParseUrl`, `URLDownloadToFile` and the security
+  manager are its code, not a host export list. WIE's builtin module is gone.
+  Its `ole32`/`oleaut32`/`rpcrt4`/`shlwapi` imports are delay-loaded, and
+  `kernel32!ResolveDelayLoadedAPI` — the host handler that resolves them — is
+  what a Wine PE DLL needs at run time. **Open:** the `shlwapi` URL utilities
+  `UrlCanonicalizeW`, `PathCreateFromUrlW` and `UrlGetPartW` are not
+  implemented, so the `CoInternetParseUrl` actions that funnel into them
+  (`PARSE_CANONICALIZE`, `PARSE_PATH_FROM_URL`, `PARSE_MIME`, …) still stop and
+  name the missing API; `CreateUri` does not use them and works.
 - `ntdll.dll` — the Nt*/Rtl* surface modern toolchains link: NtClose,
   NtQueryInformationProcess (basic info class), NtQuerySystemInformation (basic),
   NtDelayExecution, NtQueryPerformanceCounter, NtAllocateVirtualMemory/
@@ -183,109 +205,123 @@ Any call to these returns `bail!("unsupported WinAPI call: {library}!{name}")`:
   (socket/bind/listen/accept/connect/send/recv/select/getaddrinfo/gethostbyname/…).
   SOCKET table lives in `DllId::Ws2` (`Ws2State`). `ws2_echo` micro round-trips
   "ping"→"pong" through the JIT and iced backends.
-- `CRYPT32.dll` — real hashing (SHA-1/SHA-256 via sha1/sha2 crates) + real entropy
-  (`/dev/urandom`): acquire/release context, GenRandom, Create/DestroyHash,
-  HashData, GetHashParam. `DllId::Crypt32` (`Crypt32State`). `crypt_hash` micro
-  verifies both digest vectors. NOTE: mingw links these CryptoAPI exports under
-  `advapi32.dll` — `crypt_hash` uses a `.def`/dlltool import lib rebinding them
-  to `crypt32.dll` where WIE dispatches them.
+- `CRYPT32.dll` — **Wine's PE DLL** for the certificate and base64 layer:
+  Wine 11.0's `crypt32.dll` is seeded into the bottle's `System32` and runs
+  inside the VM (`DllLoadPolicy::NativeOnly`), so `CryptBinaryToStringA/W`,
+  `CryptStringToBinaryA/W`, `CertOpenStore`/`CertCloseStore`, the ASN.1 codec
+  and the certificate store machinery are its code. Its `DllMain` bootstraps a
+  Wine Unix library, which WIE answers through
+  `ntdll!NtQueryVirtualMemory(MemoryWineUnixFuncs)` plus `LdrGetDllHandle` /
+  `RtlFindExportedRoutineByName`; the guest then installs its own
+  `unix_call_fallback` stub, so a Unix-backed call (`CryptRetrieveObjectByUrl`,
+  PKCS#12) reports `STATUS_DLL_NOT_FOUND` instead of failing the attach.
+- `ADVAPI32.dll` — the CryptoAPI CSP surface, which is where Windows exports it
+  (Wine's `crypt32.dll` only forwards `CryptAcquireContextU`): real hashing
+  (SHA-1/SHA-256 via sha1/sha2 crates) + real entropy (`/dev/urandom`):
+  `CryptAcquireContextA/W`, `CryptReleaseContext`, `CryptGenRandom`,
+  `CryptCreateHash`/`CryptDestroyHash`, `CryptHashData`, `CryptGetHashParam`.
+  `DllId::Advapi32` (`advapi32::crypt::CryptState`). `crypt_hash` micro links
+  `advapi32` (as mingw does) and verifies both digest vectors.
 - `MSIMG32.dll` — real DIB-to-DIB `AlphaBlend` (per-pixel straight alpha,
   AC_SRC_ALPHA-gated), `TransparentBlt` (color-keyed copy), `GradientFill`
   (H/V rect modes). `gdi_alpha` micro proves blending end-to-end.
 - `IMM32.dll` — benign no-ops (IME is a non-goal): ImmGetContext→NULL,
   ImmGetOpenStatus→0, ImmReleaseContext→TRUE, ImmGetCompositionStringW→0.
-- `UXTHEME.dll` — visual-style no-ops: OpenThemeData→NULL, CloseThemeData→S_OK,
-  IsThemeActive→FALSE, GetWindowTheme→NULL (SetWindowTheme already S_OK).
+- `UXTHEME.dll` — **Wine's PE DLL.** Wine 11.0's `uxtheme.dll` is seeded into the
+  bottle's `System32` and runs inside the VM (`DllLoadPolicy::NativeOnly`), so
+  `OpenThemeData`, `IsThemeActive`, `SetWindowTheme` and the theme-drawing entry
+  points are its code, not a host export list. WIE's builtin stub module is
+  gone; the OS-boundary imports the DLL needs (`GlobalAddAtomW`/`AddAtomW`/
+  `GetAtomNameW`/`DeleteAtom*`, `lstrcmpW`/`lstrcmpiW`/`CompareStringOrdinal`,
+  `RegisterUserApiHook`/`UnregisterUserApiHook`, `SetSysColors`,
+  `GetDpiForSystem`, `SetThreadDpiAwarenessContext`, `MapWindowPoints`) are
+  served by host handlers, and `SetPropW`/`GetPropW`/`RemovePropW` resolve a
+  `MAKEINTATOM` name the way user32 does.
 - `SETUPAPI.dll` + `CFGmgr32.dll` — empty device enumeration: GetClassDevs→fake
   HDEVINFO, EnumDeviceInfo→FALSE + ERROR_NO_MORE_ITEMS, DestroyDeviceInfoList→TRUE,
   CM_Get_Device_ID_List→CR_SUCCESS with empty buffer.
-- `DBGHELP.dll` + `IMAGEHLP.dll` — minimal: SymInitialize/SymCleanup→TRUE,
-  SymFromAddr→FALSE + ERROR_INVALID_ADDRESS, MapFileAndCheckSum→CHECKSUM_SUCCESS
-  with zeroed sums.
+- `DBGHELP.dll` + `IMAGEHLP.dll` — no host stub any more: Wine 11.0's PE
+  `dbghelp.dll` runs in the VM (`NativeOnly`) on the guest PEB, its
+  `PEB_LDR_DATA` and the `ReadProcessMemory` / psapi / `RtlImage*` surface.
 - `MSVCR71.dll` + `MSVCP71.dll` — legacy CRT forwarded into the existing
   `dispatch_ucrt` (added to `is_ucrt_library`); data imports (`_iob`, `_fmode`,
   `_acmdln`, `__initenv`) were already covered.
 
 ---
 
-## SHELL32.dll — 16 exports
+## SHELL32.dll — Wine's PE DLL
 
-**Implemented:**
-- `SHGetFolderPathW` — functional, maps CSIDL to synthetic bottle paths
-- `SHGetPathFromIDListW` — returns FALSE, writes empty string
-- `SHBrowseForFolderW` — returns NULL
-- `CommandLineToArgvW` — full argv parse, heap-allocated result + strings
-  (`handle_command_line_to_argv_w`, soft-dispatch `dispatch_shell32`)
-- `SHAddToRecentDocs` — records via debug trace, no-op (RNotepad calls it on
-  every open/save; `handle_sh_add_to_recent_docs`)
-- `DragAcceptFiles`, `DragQueryFileA/W`, `DragQueryPoint`, `DragFinish` + `WM_DROPFILES` (see "Recently landed")
-- `ShellAboutW` (MessageBox bridge), `ShellExecuteW` ("open" → detached `wie-cli run`)
-- `SHGetFileInfoA/W` — fills SHFILEINFO prefix (icon handle, attributes via real
-  guest-path resolution) + display name when the buffer fits (Tier 2)
-- `SHGetSpecialFolderPathW` — CSIDL→bottle map shared with SHGetFolderPathW;
-  `fCreate` materializes the mapped host dir (Tier 2)
-- `ShellExecuteExW` — mirrors ShellExecuteW (open → detached `wie-cli run`,
-  `SE_ERR_*` into hInstApp on failure) (Tier 2)
+**Not implemented in WIE.** Wine 11.0's `shell32.dll` is seeded into the
+bottle's `System32` and runs inside the VM (`DllLoadPolicy::NativeOnly`, the
+same lane as `comctl32`, `uxtheme`, `urlmon`, `dbghelp`). WIE's builtin shell
+module — `CommandLineToArgvW`, the CSIDL map, `SHGetFileInfo`, `ShellExecute`,
+`ShellAboutW`, `DragAcceptFiles` — is gone; those are the PE DLL's own code
+now, and `shell_folders` (micro-exes) plus a scratch probe run them end to end.
 
-**Missing:**
-- `ShellExecuteA`
-- `ShellExecuteExA`
-- `FindExecutableA` / `FindExecutableW`
-- `SHGetSpecialFolderPathA`
-- `SHCreateDirectoryExA` / `SHCreateDirectoryExW`
-- `SHEmptyRecycleBinA` / `SHEmptyRecycleBinW`
-- `SHQueryRecycleBinA` / `SHQueryRecycleBinW`
-- `SHParseDisplayName`
-- `ILCreateFromPath`
-- `SHChangeNotify`
-- `SHGetDesktopFolder`
-- All other shell namespace / PIDL / icon / known folder APIs
+What the DLL needs from the host, all delivered as OS-boundary handlers:
 
----
+- `kernel32!FindFirstFileW` / `GetFileAttributesW` / `GetPrivateProfileStringW`
+  (`.ShellClassInfo` desktop.ini probes) and `Path*` from `shlwapi` — including
+  `PathFindExtensionW`, added for `SHELL_FS_ProcessDisplayFilename`.
+- `advapi32!RegQueryValueW` (legacy, default value, BYTES) for the explorer
+  settings `shell32` reads next to the `RegQueryValueExW` it already had.
+- `kernel32!GetVersion`: the packed DWORD's high bit marks the **Windows 9x**
+  family, so it is clear now. Wine branches on it (`GetVersion() & 0x80000000`)
+  in `shell32`'s display-name and `STRRET` code, and WIE was answering as
+  Win9x on an NT profile.
+- COM shell folders work without any `HKCR\CLSID\{…}\InprocServer32` seeding:
+  `SHCoCreateInstance` resolves the builtin shell classes from an internal
+  table, so `SHGetSpecialFolderPathW`, `SHGetFolderPathW` (out of the seeded
+  `HKCU\…\Explorer\User Shell Folders`), `SHGetDesktopFolder`,
+  `SHParseDisplayName` and `SHGetFileInfoW(SHGFI_DISPLAYNAME)` all work.
+- `comctl32`'s delay-loaded MRU ordinals (`#151`–`#157`) now resolve: the PE
+  export parser fills its ordinal map for **every** ordinal, not just the named
+  ones, which is what `SHAddToRecentDocs` asks for.
 
-## OLEAUT32.dll — BSTR / Variant core + arithmetic
+**Open — the pidl walk recurses.** A *nested* path (`C:\Users\WIE\…\f.txt`,
+i.e. anything below a drive root) and `SHGetFileInfoW(SHGFI_ATTRIBUTES)` never
+return: `SHELL32_GetItemAttributes` / `SHELL32_GetDisplayNameOfChild` rebind the
+desktop folder forever — the trace is `GetFileAttributesW(C:\Users\WIE\Desktop\)`
+→ `GetPrivateProfileString(…\desktop.ini)` → `SHELL32_BindToChild` → repeat,
+with the child folder inheriting its parent's `sPathTarget` because
+`_ILSimpleGetTextW` returns no text for the item it was handed. `shell_folders`
+therefore keeps its test file at the drive root and does not assert the
+`SFGAO_*` half of the `SHFILEINFO` block.
 
-**Implemented:** Ordinals 2–11, 149, 150 (SysAllocString/Len/ByteLen, SysReallocString/Len,
-SysFreeString, SysStringLen, VariantInit/Clear/Copy/CopyInd), plus the variant arithmetic and
-conversion family in `dispatch_oleaut32` (`oleaut32.rs`): `VarAdd/Sub/Mul/Div/Mod` (shared
-`handle_var_math`), `VarBstrFromI4/R4/R8/Date`, `VarDateFromBstr/I4/R8`, `VarI4FromBstr/R8`,
-`VarR4FromBstr`, `VarR8FromBstr/I4`.
+**Open — `SHAddToRecentDocs`.** The MRU list persistence reaches
+`ntdll!NtCreateKey` (comctl32 calls the native directly), which the host does
+not serve yet; the call stops the session with that name.
 
-**Missing (would bail):**
-- `VarI4FromDate`, `VarR8FromDate`
-- `VarBoolFromStr`, `VarI2FromStr`, `VarI4FromStr`, `VarR8FromStr`, `VarDateFromStr`, `VarBstrFromBool`
-- All `SafeArray*` functions (Create, Destroy, GetDim, GetElemsize, Lock, Unlock, GetUBound, GetLBound, PtrOfIndex, GetElement, PutElement)
-- All `SafeArray*Vector` functions
-- `CreateErrorInfo`, `CreateInstance`, `GetActiveObject`
-- All `CreateTypeLib*`, `LoadTypeLib*`, `LoadRegTypeLib*` (type info)
-- `DispGetIDsOfNames`, `DispInvoke`
+**Open — drag & drop queries.** `DragQueryFileA/W`, `DragQueryPoint` and
+`DragFinish` are Wine's exports now, so they read Wine's own `HDROP`, not the
+host's `DragDropState`. The host still posts `WM_DROPFILES` with `FAKE_HDROP`,
+which Wine cannot resolve. Serving those four from the host would need the
+`host_exports` seam, with Wine's implementation as the fall-through.
 
 ---
 
-## OLE32.dll — COM + OLE clipboard (Tier-2/3 landed)
+## OLEAUT32.dll — Wine's PE DLL
 
-**Implemented:** CoInitialize, CoInitializeEx, CoUninitialize (S_OK); CoCreateInstance
-(class table via CoRegisterClassObject/CoRevokeClassObject — Tier 2, returns
-`REGDB_E_CLASSNOTREG` for unknown CLSIDs); CoGetClassObject; CoCreateGuid
-(/dev/urandom); CoTaskMemAlloc/Free/Realloc (guest heap); StringFromCLSID/
-CLSIDFromString.
+**Not implemented in WIE.** `oleaut32.dll` is Wine's guest PE code: WIE seeds it
+from the bottle's `System32` and runs it inside the VM, so the BSTR/Variant core,
+the variant arithmetic family and every `SafeArray*` function come from that
+binary rather than from a host export list.
 
-**OLE clipboard / drag-drop (Tier 3, landed):** OleInitialize/OleUninitialize
-(per-process flag), OleSetClipboard/OleGetClipboard/OleFlushClipboard with a
-host-synthesized IDataObject vtable (GetData/SetData real over the guest
-ClipboardStore; QueryInterface returns self; AddRef/Release → 1; rest E_NOTIMPL),
-RegisterDragDrop/RevokeDragDrop (per-hwnd table), DoDragDrop (honest stub:
-DRAGDROP_S_CANCEL + DROPEFFECT_NONE). Classic clipboard family landed alongside:
-RegisterClipboardFormatW/A (0xC000+ registry), Open/Close/EmptyClipboard,
-SetClipboardData/GetClipboardData (HGLOBAL ↔ ClipboardStore), EnumClipboardFormats,
-IsClipboardFormatAvailable. `ole_clip` micro round-trips text through
-OleGetClipboard→IDataObject. Guest-side only — macOS NSPasteboard bridging is a
-documented future lane.
+---
 
-**Missing (would bail):**
-- `StringFromGUID2`, `CLSIDFromProgID`
-- `GetRunningObjectTable`, `CreateBindCtx`, `MkParseDisplayName`
-- All DCOM / marshaling / apartment APIs
+## OLE32.dll — Wine's PE DLL
+
+**Not implemented in WIE.** `ole32.dll` is Wine's guest PE code, run inside the
+VM alongside `combase`/`coml2`/`rpcrt4`. COM class registration, `CoTaskMem*`,
+the GUID string conversions and the OLE clipboard / drag-drop lane are all that
+binary's own code.
+
+The classic USER32 clipboard family (`RegisterClipboardFormatW/A`,
+`Open/Close/EmptyClipboard`, `SetClipboardData/GetClipboardData`,
+`EnumClipboardFormats`, `IsClipboardFormatAvailable`) stays WIE's own: it lives
+in `crates/wie-winapi/src/clipboard.rs`, and its `ClipboardStore` is a field of
+`ClipboardState`. Guest-side only — macOS NSPasteboard bridging is a documented
+future lane.
 
 ---
 

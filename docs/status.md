@@ -15,9 +15,9 @@ The capability matrix, performance numbers, and the roadmap — the long-form co
 | **Multithreading** | ✅ | 1:1 threads, critical sections, events, semaphores, Interlocked, TLS |
 | **GUI windows** | ✅ | Real macOS windows, WM_SIZE/PAINT/COMMAND, focus, capture |
 | **Controls** | ✅ | BUTTON / STATIC / EDIT (caret, selection, row-level repaints) / LISTBOX / COMBOBOX / status bar |
-| **Dialogs** | ✅ | RT_DIALOG parsing; **native macOS dialogs** for Open/Save, confirmations, Font, Page Setup |
+| **Dialogs** | ✅ | RT_DIALOG parsing; the common dialogs (Open/Save, Find, Font, Print, Page Setup) are Wine's `comdlg32.dll` running in the guest; confirmations use a native macOS alert |
 | **Menus** | ✅ | Guest menu bars mirrored into the **macOS top bar** |
-| **Printing** | ✅ | File→Print opens the **macOS print panel** (printer or Save as PDF) |
+| **Printing** | ✅ | File→Print ends in the **macOS print panel** (printer or Save as PDF) |
 | **File access** | ✅ | Global app-data bottle by default; Open/Save dialogs read and write **anywhere on your Mac** |
 | **Text** | ✅ | Real macOS system fonts (Unicode, proportional, bold/italic) |
 | **Graphics (D3D9)** | 🟡 | Software renderer: Clear, triangles, textures with **full mip chains**, alpha blend, depth, **VS 2.0 + PS 2.0** (flow control, predication, relative addressing), point/line primitives, near-plane clipping. 51 of 119 `IDirect3DDevice9` methods landed (~43%) |
@@ -66,14 +66,16 @@ surface. Each pillar lists what it takes, why real apps need it, and the current
 | DLL | What real apps use it for | State |
 | --- | --- | --- |
 | `WS2_32` | **QtNetwork**, game multiplayer, updaters, any TCP/UDP | ✅ real loopback TCP (Tier-1 wave) |
-| `WININET` / `URLMON` | HTTP/update checks, web content | ✅ host HTTP + URLDownloadToFile (Tier-3 wave) |
-| `CRYPT32` | Certificates, code signing, hash APIs | ✅ real SHA-1/SHA-256 + urandom (Tier-1 wave) |
+| `WININET` | HTTP/update checks, web content | ✅ host HTTP (Tier-3 wave) |
+| `URLMON` | URL parsing, downloads | ✅ Wine's PE DLL (`CreateUri`, `URLDownloadToFile`) |
+| `CRYPT32` | Certificates, code signing, hash APIs | ✅ Wine 11.0 PE DLL (native, `NativeOnly`); the CryptoAPI CSP calls (`CryptAcquireContext`, `CryptGenRandom`, hashing) are `advapi32` host exports with real SHA-1/SHA-256 + urandom |
 | `MSIMG32` | AlphaBlend/TransparentBlt (GDI-era UI polish) | ✅ real (Tier-1 wave) |
 | `IMM32` | IME text input (CJK apps, Qt text fields) | ✅ benign no-ops (IME is a non-goal) |
 | `SETUPAPI` / `CFGMGR32` | Installers, device queries | ✅ empty device enumeration (Tier-1 wave) |
-| `UXTHEME` | Visual styles — Qt apps call `SetWindowTheme` | ✅ no-ops (Tier-1 wave) |
+| `UXTHEME` | Visual styles — Qt apps call `SetWindowTheme` | ✅ Wine 11.0 PE DLL (native, `NativeOnly`) |
+| `SHELL32` | CSIDL/known folders, `SHGetDesktopFolder`, `SHParseDisplayName`, `SHGetFileInfo`, `ShellExecute`, `CommandLineToArgvW` | ✅ Wine 11.0 PE DLL (native, `NativeOnly`). CSIDL answers come out of the seeded `User Shell Folders` hive, so `SHGetFolderPathW`/`SHGetSpecialFolderPathW` work; the pidl walk still spins on a nested path or `SHGFI_ATTRIBUTES` (`docs/missing-winapi-handlers.md`) |
 | `MSVCR71` / `MSVCP71` + `MSVCR100/110/120/140` | Legacy CRT binaries | ✅ forwarded into ucrt + `_s` family (Tier-1/3 waves) |
-| `DBGHELP` / `IMAGEHLP` | Crash handlers, stack walking | ✅ minimal init/fail-graceful (Tier-1 wave) |
+| `DBGHELP` / `IMAGEHLP` | Crash handlers, stack walking | ✅ Wine 11.0 PE DLLs (native, `NativeOnly`): `SymInitializeW(...,fInvadeProcess=TRUE)` walks the guest PEB and module list |
 | `ntdll` | Nt*/Rtl* surface modern toolchains link | ✅ Nt* + Rtl* dispatch + api-set check (Tier-3 wave) |
 | `opengl32` | Qt GL contexts (WGL), legacy gl* | ✅ real GL 1.1 fixed-function software renderer + GL 1.5 buffer objects + display lists + Gouraud lighting — matrices, immediate mode, client arrays, VBOs, display lists, depth + blend, GL_RGBA textures, swap publishes the rendered frame, wglGetProcAddress resolves dispatch exports (GLSL/stencil/FBO stubs remain) |
 
