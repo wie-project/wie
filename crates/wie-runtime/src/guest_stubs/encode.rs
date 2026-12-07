@@ -132,7 +132,7 @@ impl<'a> StubCtx<'a> {
     /// `[rsp+0x90]` = the caller's 5th arg: entry `rsp` = R0, after `push rbx`
     /// (8) + `sub rsp, 0x60` the frame is at R0-0x68, and the caller's stack arg
     /// sits at `[R0+0x28]` = `[rsp+0x68+0x28]` = `[rsp+0x90]`.
-    pub(super) fn encode_dialog_box_param(&mut self, create_dialog_param_va: u64) {
+    pub(super) fn encode_dialog_box_param(&mut self, create_dialog_va: u64) {
         self.buf.reserve(180);
         // push rbx ; sub rsp, 0x60
         self.buf.extend_from_slice(&[0x53]);
@@ -143,8 +143,7 @@ impl<'a> StubCtx<'a> {
         self.buf.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
         // call CreateDialogParamA/W
         self.buf.extend_from_slice(&[0x48, 0xb8]);
-        self.buf
-            .extend_from_slice(&create_dialog_param_va.to_le_bytes());
+        self.buf.extend_from_slice(&create_dialog_va.to_le_bytes());
         self.buf.extend_from_slice(&[0xff, 0xd0]);
         // test rax, rax ; jnz .created
         self.buf.extend_from_slice(&[0x48, 0x85, 0xc0]);
@@ -169,164 +168,6 @@ impl<'a> StubCtx<'a> {
         patch_rel8(self.buf, jnz_created, jnz_created + 1, created_at);
         patch_rel8(self.buf, jmp_done, jmp_done + 1, done_at);
     }
-
-    /// `GetOpenFileName`/`GetSaveFileName` modal-loop body (out-of-line helper).
-    ///
-    /// The comdlg32 handler builds the file dialog and stores its HWND in the
-    /// callback-entry `RCX`; the body runs the shared modal message loop
-    /// [`Self::append_modal_loop`] — `GetMessageA` → `IsDialogMessageA` →
-    /// `DispatchMessageA` until `WM_QUIT` (posted by `EndDialog`), then returns
-    /// the dialog-result slot (the `GetOpenFileName` TRUE/FALSE the guest sees).
-    ///
-    /// ```text
-    /// push rbx; sub rsp, 0x60
-    /// mov [rsp+0x20], rcx        ; dialog hwnd from the callback frame
-    /// .loop: … .quit:            ; append_modal_loop (shared with the dialog box)
-    /// .done:
-    /// add rsp, 0x60; pop rbx; ret
-    /// ```
-    pub(crate) fn encode_file_dialog_loop(&mut self) {
-        self.buf.reserve(170);
-        // push rbx ; sub rsp, 0x60
-        self.buf.extend_from_slice(&[0x53]);
-        self.buf.extend_from_slice(&[0x48, 0x83, 0xec, 0x60]);
-        // mov [rsp+0x20], rcx (dialog hwnd from the callback frame)
-        self.buf.extend_from_slice(&[0x48, 0x89, 0x4c, 0x24, 0x20]);
-        // .loop → .quit: shared GetMessage/IsDialogMessage/Dispatch modal loop
-        let (_loop_at, _quit_at) = self.append_modal_loop();
-        // .done: add rsp, 0x60 ; pop rbx ; ret (fall-through after .quit)
-        self.buf.extend_from_slice(&[0x48, 0x83, 0xc4, 0x60]);
-        self.buf.push(0x5b);
-        self.buf.push(0xc3);
-    }
-}
-
-/// File-dialog proc stub body (out-of-line helper).
-///
-/// The comdlg32 handler builds the file-dialog window with this address as its
-/// `dialog_proc`, so every non-`WM_PAINT` message bridges here with the WndProc
-/// convention (`rcx`=hwnd, `rdx`=message, `r8`=wParam, `r9`=lParam):
-///
-/// ```text
-/// mov eax, edx               ; message
-/// cmp eax, 0x0010 (WM_CLOSE); je .cancel
-/// cmp eax, 0x0111 (WM_COMMAND); jne .zero
-/// mov eax, r8d; and eax, 0xFFFF   ; control id (low word of wParam)
-/// cmp eax, 1 (IDOK); je .ok
-/// cmp eax, 2 (IDCANCEL); je .cancel
-/// cmp eax, strikeout_id; je .strikeout
-/// cmp eax, underline_id; je .underline
-/// jmp .zero
-/// .cancel: xor edx, edx; jmp .close
-/// .ok: mov edx, 1
-/// .strikeout: mov edx, strikeout_id; jmp .close
-/// .underline: mov edx, underline_id
-/// .close: sub rsp, 0x28; call EndDialog(hwnd=rcx, result=rdx); add rsp, 0x28
-/// .zero: xor eax, eax; ret
-/// ```
-///
-/// The stub is shared by the file dialog and the font dialog (`ChooseFontW`).
-/// The `EndDialog` handler performs the `OPENFILENAME` write-back for the file
-/// dialog and the `CHOOSEFONTW`/`LOGFONTW` write-back for the font dialog.
-/// The font dialog's Strikeout/Underline effects buttons carry the sentinel
-/// ids `wie_winapi::comdlg32::FONT_DLG_*_ID`; the stub ends the dialog with
-/// those ids as the result, and the `EndDialog` handler turns them into
-/// checkbox toggles (the dialog stays open) instead of closing. Any other
-/// message (or unknown id) is ignored (`0`), matching DefDlgProc's
-/// pass-through.
-pub(crate) fn encode_file_dialog_proc(end_dialog_va: u64) -> Vec<u8> {
-    let strikeout_id = u32::try_from(wie_winapi::port::FONT_DLG_STRIKEOUT_ID).unwrap_or(0);
-    let underline_id = u32::try_from(wie_winapi::port::FONT_DLG_UNDERLINE_ID).unwrap_or(0);
-    let mut buf = Vec::with_capacity(140);
-    // mov eax, edx (message)
-    buf.extend_from_slice(&[0x89, 0xd0]);
-    // cmp eax, 0x0010 (WM_CLOSE); je .cancel
-    buf.extend_from_slice(&[0x3d, 0x10, 0x00, 0x00, 0x00]);
-    let je_cancel = buf.len() + 1;
-    buf.extend_from_slice(&[0x74, 0x00]);
-    // cmp eax, 0x0111 (WM_COMMAND); jne .zero
-    buf.extend_from_slice(&[0x3d, 0x11, 0x01, 0x00, 0x00]);
-    let jne_zero = buf.len() + 1;
-    buf.extend_from_slice(&[0x75, 0x00]);
-    // mov eax, r8d ; and eax, 0xFFFF (control id)
-    buf.extend_from_slice(&[0x44, 0x89, 0xc0]);
-    buf.extend_from_slice(&[0x25, 0xff, 0xff, 0x00, 0x00]);
-    // cmp eax, 1 (IDOK); je .ok
-    buf.extend_from_slice(&[0x83, 0xf8, 0x01]);
-    let je_ok = buf.len() + 1;
-    buf.extend_from_slice(&[0x74, 0x00]);
-    // cmp eax, 2 (IDCANCEL); je .cancel
-    buf.extend_from_slice(&[0x83, 0xf8, 0x02]);
-    let je_cancel_id = buf.len() + 1;
-    buf.extend_from_slice(&[0x74, 0x00]);
-    // cmp eax, strikeout_id; je .strikeout
-    buf.extend_from_slice(&[0x3d]);
-    buf.extend_from_slice(&strikeout_id.to_le_bytes());
-    let je_strikeout = buf.len() + 1;
-    buf.extend_from_slice(&[0x74, 0x00]);
-    // cmp eax, underline_id; je .underline
-    buf.extend_from_slice(&[0x3d]);
-    buf.extend_from_slice(&underline_id.to_le_bytes());
-    let je_underline = buf.len() + 1;
-    buf.extend_from_slice(&[0x74, 0x00]);
-    // jmp .zero (unknown id)
-    let jmp_zero = buf.len() + 1;
-    buf.extend_from_slice(&[0xeb, 0x00]);
-    // .cancel: xor edx, edx ; jmp .close
-    let cancel_at = buf.len();
-    buf.extend_from_slice(&[0x31, 0xd2]);
-    let jmp_close = buf.len() + 1;
-    buf.extend_from_slice(&[0xeb, 0x00]);
-    // .ok: mov edx, 1 ; jmp .close
-    //
-    // The `jmp` is load-bearing: without it the OK branch falls through into
-    // the Strikeout branch below, `mov edx, strikeout_id` overwrites the IDOK
-    // result, and `EndDialog` receives the strikeout sentinel — the font
-    // dialog's OK then toggles the Strikeout checkbox instead of closing
-    // (ghost-modal: the first File→Exit after "OK" is eaten by the still-open
-    // modal loop).
-    let ok_at = buf.len();
-    buf.extend_from_slice(&[0xba, 0x01, 0x00, 0x00, 0x00]);
-    let jmp_ok_close = buf.len() + 1;
-    buf.extend_from_slice(&[0xeb, 0x00]);
-    // .strikeout: mov edx, strikeout_id ; jmp .close
-    let strikeout_at = buf.len();
-    buf.extend_from_slice(&[0xba]);
-    buf.extend_from_slice(&strikeout_id.to_le_bytes());
-    let jmp_strikeout_close = buf.len() + 1;
-    buf.extend_from_slice(&[0xeb, 0x00]);
-    // .underline: mov edx, underline_id (falls through into .close)
-    let underline_at = buf.len();
-    buf.extend_from_slice(&[0xba]);
-    buf.extend_from_slice(&underline_id.to_le_bytes());
-    // .close: sub rsp, 0x28 ; mov rax, end_dialog_va ; call rax ; add rsp, 0x28
-    let close_at = buf.len();
-    buf.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]);
-    buf.extend_from_slice(&[0x48, 0xb8]);
-    buf.extend_from_slice(&end_dialog_va.to_le_bytes());
-    buf.extend_from_slice(&[0xff, 0xd0]);
-    buf.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28]);
-    // .zero: xor eax, eax ; ret
-    let zero_at = buf.len();
-    buf.extend_from_slice(&[0x31, 0xc0]);
-    buf.push(0xc3);
-
-    patch_rel8(&mut buf, je_cancel, je_cancel + 1, cancel_at);
-    patch_rel8(&mut buf, jne_zero, jne_zero + 1, zero_at);
-    patch_rel8(&mut buf, je_ok, je_ok + 1, ok_at);
-    patch_rel8(&mut buf, je_cancel_id, je_cancel_id + 1, cancel_at);
-    patch_rel8(&mut buf, je_strikeout, je_strikeout + 1, strikeout_at);
-    patch_rel8(&mut buf, je_underline, je_underline + 1, underline_at);
-    patch_rel8(&mut buf, jmp_zero, jmp_zero + 1, zero_at);
-    patch_rel8(&mut buf, jmp_close, jmp_close + 1, close_at);
-    patch_rel8(&mut buf, jmp_ok_close, jmp_ok_close + 1, close_at);
-    patch_rel8(
-        &mut buf,
-        jmp_strikeout_close,
-        jmp_strikeout_close + 1,
-        close_at,
-    );
-    buf
 }
 
 impl<'a> StubCtx<'a> {
