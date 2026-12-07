@@ -34,6 +34,7 @@ use anyhow::{Context, Result, anyhow};
 use crate::capability::LastErrorAccess;
 use crate::guest_memory::write_u32;
 use crate::kernel32::{low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu};
+use crate::state::handle_newtype;
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
@@ -63,15 +64,30 @@ const ERROR_INTERNET_TIMEOUT: u32 = 12002;
 const ERROR_INTERNET_INVALID_URL: u32 = 12004;
 const ERROR_INTERNET_UNRECOGNIZED_SCHEME: u32 = 12003;
 
+handle_newtype! {
+    /// A session `HINTERNET` (`InternetOpen`).
+    SessionHandle
+}
+
+handle_newtype! {
+    /// A connection `HINTERNET` (`InternetConnect`).
+    ConnectionHandle
+}
+
+handle_newtype! {
+    /// A request `HINTERNET` (`InternetOpenUrl` / `HttpOpenRequest`).
+    RequestHandle
+}
+
 /// Guest `HINTERNET` handle tables, owned by this module.
 #[derive(Debug)]
 pub struct WininetState {
     /// Live session handles (`InternetOpen`).
-    sessions: ahash::HashMap<u64, WininetSession>,
+    sessions: ahash::HashMap<SessionHandle, WininetSession>,
     /// Live connection handles (`InternetConnect`).
-    connections: ahash::HashMap<u64, WininetConnection>,
+    connections: ahash::HashMap<ConnectionHandle, WininetConnection>,
     /// Live request handles (`InternetOpenUrl` / `HttpOpenRequest`).
-    requests: ahash::HashMap<u64, WininetRequest>,
+    requests: ahash::HashMap<RequestHandle, WininetRequest>,
     /// Monotonic fake-`HINTERNET` allocator.
     next_handle: u64,
 }
@@ -604,11 +620,11 @@ fn handle_internet_open(
     };
     let handle = {
         let wininet = state.wininet();
-        let handle = wininet.alloc_handle();
+        let handle = SessionHandle::from(wininet.alloc_handle());
         wininet.sessions.insert(handle, WininetSession { agent });
         handle
     };
-    finish(engine, handle)
+    finish(engine, handle.as_u64())
 }
 
 /// `HINTERNET InternetOpenW(...)` — the wide variant.
@@ -629,9 +645,12 @@ fn handle_internet_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let h = engine.read_rcx()?;
     let removed = {
         let wininet = state.wininet();
-        wininet.sessions.remove(&h).is_some()
-            || wininet.connections.remove(&h).is_some()
-            || wininet.requests.remove(&h).is_some()
+        wininet.sessions.remove(&SessionHandle::from(h)).is_some()
+            || wininet
+                .connections
+                .remove(&ConnectionHandle::from(h))
+                .is_some()
+            || wininet.requests.remove(&RequestHandle::from(h)).is_some()
     };
     finish(engine, u64::from(removed))
 }
@@ -644,7 +663,7 @@ fn handle_internet_connect(
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let session_handle = engine.read_rcx()?;
+    let session_handle = SessionHandle::from(engine.read_rcx()?);
     let server_va = engine.read_rdx()?;
     let port_raw = low_u32(engine.read_r8()?, &format!("{api} port"))?;
     let _user_va = engine.read_r9()?;
@@ -675,7 +694,7 @@ fn handle_internet_connect(
     };
     let handle = {
         let wininet = state.wininet();
-        let handle = wininet.alloc_handle();
+        let handle = ConnectionHandle::from(wininet.alloc_handle());
         wininet.connections.insert(
             handle,
             WininetConnection {
@@ -686,7 +705,7 @@ fn handle_internet_connect(
         );
         handle
     };
-    finish(engine, handle)
+    finish(engine, handle.as_u64())
 }
 
 /// `HINTERNET InternetConnectW(HINTERNET hInternet, LPCWSTR lpszServerName,
@@ -711,7 +730,7 @@ fn handle_internet_open_url(
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let session_handle = engine.read_rcx()?;
+    let session_handle = SessionHandle::from(engine.read_rcx()?);
     let url_va = engine.read_rdx()?;
     let headers_va = engine.read_r8()?;
     let _headers_len = engine.read_r9()?;
@@ -740,7 +759,7 @@ fn handle_internet_open_url(
     let headers = enc.read_header_bytes(engine, headers_va)?;
     let handle = {
         let wininet = state.wininet();
-        let handle = wininet.alloc_handle();
+        let handle = RequestHandle::from(wininet.alloc_handle());
         let mut request =
             WininetRequest::unperformed("GET".to_owned(), parsed.path, parsed.host, parsed.port);
         request.headers = headers;
@@ -756,7 +775,7 @@ fn handle_internet_open_url(
         }
     };
     match outcome {
-        Ok(()) => finish(engine, handle),
+        Ok(()) => finish(engine, handle.as_u64()),
         Err(err) => finish_perform_failure(engine, state, &err),
     }
 }
@@ -780,7 +799,7 @@ fn handle_http_open_request(
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let conn_handle = engine.read_rcx()?;
+    let conn_handle = ConnectionHandle::from(engine.read_rcx()?);
     let verb_va = engine.read_rdx()?;
     let object_va = engine.read_r8()?;
     let version_va = engine.read_r9()?;
@@ -809,14 +828,14 @@ fn handle_http_open_request(
     };
     let handle = {
         let wininet = state.wininet();
-        let handle = wininet.alloc_handle();
+        let handle = RequestHandle::from(wininet.alloc_handle());
         let mut request = WininetRequest::unperformed(verb, path, host, port);
         request.version = version;
         apply_user_agent(&mut request.headers, &agent);
         wininet.requests.insert(handle, request);
         handle
     };
-    finish(engine, handle)
+    finish(engine, handle.as_u64())
 }
 
 /// `HINTERNET HttpOpenRequestW(HINTERNET hConnect, LPCWSTR lpszVerb,
@@ -843,7 +862,7 @@ fn handle_http_send_request(
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let req_handle = engine.read_rcx()?;
+    let req_handle = RequestHandle::from(engine.read_rcx()?);
     let headers_va = engine.read_rdx()?;
     let _headers_len = engine.read_r8()?;
     let optional_va = engine.read_r9()?;
@@ -892,7 +911,7 @@ fn handle_http_send_request_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 fn handle_internet_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let h = engine.read_rcx()?;
+    let h = RequestHandle::from(engine.read_rcx()?);
     let buffer_va = engine.read_rdx()?;
     let bytes_to_read = low_u32(engine.read_r8()?, "InternetReadFile size")?;
     let bytes_read_va = engine.read_r9()?;
