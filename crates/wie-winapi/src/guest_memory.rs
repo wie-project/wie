@@ -218,14 +218,14 @@ where
     }
     // Staged fallback: edit an aligned host copy, then write the whole struct
     // back in one shot.
-    let mut buf = AlignedBuf::<T>::zeroed();
+    let mut staging = AlignedBuf::<T>::zeroed();
     // Map the cast error to an owned message: `CastError` borrows the buffer,
     // which cannot outlive this function.
-    let view = T::mut_from_bytes(buf.as_mut_bytes())
+    let view = T::mut_from_bytes(staging.as_mut_bytes())
         .map_err(|_| anyhow::anyhow!("staged typed write buffer is misaligned"))?;
     let result = f(view)?;
     engine
-        .mem_write(address, buf.as_bytes())
+        .mem_write(address, staging.as_bytes())
         .context("failed to stage-write typed struct to guest memory")?;
     Ok(result)
 }

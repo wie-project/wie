@@ -23,17 +23,19 @@ const PAGE_SIZE: u64 = 4096;
 fn read_page_slice(
     engine: &mut dyn wie_cpu::CpuEngine,
     addr: u64,
-    buf: &mut [u8],
+    sink: &mut [u8],
 ) -> Result<usize> {
-    if buf.is_empty() {
+    if sink.is_empty() {
         return Ok(0);
     }
     let page_end = (addr | (PAGE_SIZE - 1)).wrapping_add(1);
     let in_page = page_end
         .saturating_sub(addr)
-        .min(u64::try_from(buf.len()).unwrap_or(u64::MAX));
-    let take = usize::try_from(in_page).unwrap_or(buf.len()).min(buf.len());
-    let dst = buf.get_mut(..take).context("page-slice buf too small")?;
+        .min(u64::try_from(sink.len()).unwrap_or(u64::MAX));
+    let take = usize::try_from(in_page)
+        .unwrap_or(sink.len())
+        .min(sink.len());
+    let dst = sink.get_mut(..take).context("page-slice buf too small")?;
 
     engine
         .mem_read(addr, dst)
@@ -88,10 +90,10 @@ pub(crate) fn read_ansi_bytes(
     address: u64,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
-    read_ansi_bytes_inner(engine, address, max_bytes)
+    read_ansi_bytes_paged(engine, address, max_bytes)
 }
 
-fn read_ansi_bytes_inner(
+fn read_ansi_bytes_paged(
     engine: &mut dyn wie_cpu::CpuEngine,
     address: u64,
     max_bytes: usize,
@@ -115,19 +117,21 @@ fn read_ansi_bytes_inner(
         // buffer's length, not its contents, tracks progress.
         bytes.resize(start + want, 0);
         let tail = bytes.get_mut(start..).context("ANSI tail bounds")?;
-        let got = read_page_slice(engine, cursor, tail)?;
-        if got == 0 {
+        let page_slice = read_page_slice(engine, cursor, tail)?;
+        if page_slice == 0 {
             bytes.truncate(start);
             break;
         }
-        let chunk = bytes.get(start..start + got).context("ANSI chunk bounds")?;
+        let chunk = bytes
+            .get(start..start + page_slice)
+            .context("ANSI chunk bounds")?;
         if let Some(nul) = chunk.iter().position(|&byte| byte == 0) {
             bytes.truncate(start + nul);
             return Ok(bytes);
         }
-        bytes.truncate(start + got);
-        cursor = cursor.wrapping_add(u64::try_from(got).unwrap_or(0));
-        remaining = remaining.saturating_sub(got);
+        bytes.truncate(start + page_slice);
+        cursor = cursor.wrapping_add(u64::try_from(page_slice).unwrap_or(0));
+        remaining = remaining.saturating_sub(page_slice);
     }
 
     Ok(bytes)
@@ -445,13 +449,13 @@ const STRING_ARG_MAX: usize = 32_768;
 /// yields `""`. Capped at [`STRING_ARG_MAX`].
 pub(crate) fn read_arg_string(
     engine: &mut dyn wie_cpu::CpuEngine,
-    ptr: u64,
+    string_va: u64,
     wide: bool,
 ) -> Result<String> {
     if wide {
-        read_utf16_lossy(engine, ptr, STRING_ARG_MAX)
+        read_utf16_lossy(engine, string_va, STRING_ARG_MAX)
     } else {
-        read_ansi_lossy(engine, ptr, STRING_ARG_MAX)
+        read_ansi_lossy(engine, string_va, STRING_ARG_MAX)
     }
 }
 
@@ -464,11 +468,12 @@ pub(crate) fn read_arg_string(
 pub(crate) fn write_out_string(
     engine: &mut dyn wie_cpu::CpuEngine,
     ptr: u64,
-    cap: u64,
+    capacity_u64: u64,
     text: &str,
     wide: bool,
 ) -> Result<u64> {
-    let capacity = usize::try_from(cap).context("guest string capacity does not fit usize")?;
+    let capacity =
+        usize::try_from(capacity_u64).context("guest string capacity does not fit usize")?;
     let copied = if wide {
         write_utf16_c_string(engine, ptr, capacity, text)?
     } else {
