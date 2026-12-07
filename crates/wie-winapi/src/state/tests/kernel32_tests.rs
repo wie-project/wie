@@ -930,6 +930,39 @@ fn test_terminate_process() {
     assert!(state.kernel.sync.process_dying);
 }
 
+/// The stop request the process exit raises is the *same* signal the runtime
+/// installs on every engine.
+///
+/// `SyncState` owns it and `WinApiState::stop_signal` hands the runtime a clone
+/// at session init; the exit path raises it through the state. If those two were
+/// separate signals the request would go nowhere and peers would keep running
+/// guest code through the detach notifications — the `dll_lifecycle` exit 41.
+#[test]
+fn the_engine_stop_signal_is_the_one_the_exit_raises() {
+    let mut state = default_winapi_state();
+    let installed = state.stop_signal();
+    assert!(
+        !installed.is_requested(),
+        "a session starts with no stop requested"
+    );
+
+    let waited = state.kernel.sync.claim_exit(7);
+    assert!(
+        waited < std::time::Duration::from_secs(1),
+        "the first claim is immediate, got {waited:?}"
+    );
+    state.kernel.sync.request_guest_stop();
+
+    assert!(
+        installed.is_requested(),
+        "the exit's request must reach the signal the engines poll"
+    );
+    assert!(
+        state.stop_signal().is_requested(),
+        "and read back the same way"
+    );
+}
+
 #[test]
 fn test_open_thread_creates_handle() {
     let mut engine = test_engine();
