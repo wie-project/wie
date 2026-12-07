@@ -670,15 +670,8 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::guest_memory::{with_typed_read, with_typed_write};
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
-
-    /// Minimal engine with mapped guest memory for view round-trips.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Read the raw guest bytes at `va` (bypasses the typed views).
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
@@ -695,7 +688,7 @@ mod tests {
 
     #[test]
     fn text_metric_a_write_places_flags_at_44_through_52() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         with_typed_write::<TextMetricA, _, _>(&mut engine, TM_A_VA, |tm| {
             tm.height = 16;
             tm.ascent = 12;
@@ -719,7 +712,7 @@ mod tests {
 
     #[test]
     fn text_metric_w_write_places_wchars_at_44_and_flags_at_52() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         with_typed_write::<TextMetricW, _, _>(&mut engine, TM_W_VA, |tm| {
             tm.height = 16;
             tm.first_char = 0x41;
@@ -749,7 +742,7 @@ mod tests {
 
     #[test]
     fn log_font_a_read_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let mut bytes = vec![0_u8; 60];
         bytes[0..4].copy_from_slice(&(-13_i32).to_le_bytes()); // lfHeight
         bytes[16..20].copy_from_slice(&700_i32.to_le_bytes()); // lfWeight
@@ -774,7 +767,7 @@ mod tests {
 
     #[test]
     fn log_font_w_read_preserves_utf16_face_name() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let mut bytes = vec![0_u8; 92];
         bytes[0..4].copy_from_slice(&(-16_i32).to_le_bytes()); // lfHeight
         bytes[16..20].copy_from_slice(&400_i32.to_le_bytes()); // lfWeight
@@ -797,7 +790,7 @@ mod tests {
 
     #[test]
     fn rect_and_size_round_trip_through_views() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         with_typed_write::<Rect, _, _>(&mut engine, 0x6400, |rect| {
             rect.left = -5;
             rect.top = 2;
@@ -828,7 +821,7 @@ mod tests {
 
     #[test]
     fn bitmap_write_zero_fills_the_word_pad_and_keeps_pointer_offset() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         with_typed_write::<Bitmap, _, _>(&mut engine, 0x6600, |bitmap| {
             bitmap.bm_width = 16;
             bitmap.bm_height = 16;
@@ -849,7 +842,7 @@ mod tests {
 
     #[test]
     fn bitmap_info_header_read_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let mut bytes = vec![0_u8; 40];
         bytes[0..4].copy_from_slice(&40_u32.to_le_bytes()); // biSize
         bytes[4..8].copy_from_slice(&320_i32.to_le_bytes()); // biWidth

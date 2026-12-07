@@ -506,14 +506,8 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::guest_memory::with_typed_write;
+    use crate::test_support::test_engine_pages_only;
     use wie_cpu::{CpuEngine, IcedCpu};
-
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
 
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
         let mut bytes = vec![0_u8; len];
@@ -540,7 +534,7 @@ mod tests {
     /// view.
     #[test]
     fn di_device_object_data_write_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7400_u64;
         with_typed_write::<DiDeviceObjectData, _, _>(&mut engine, va, |dod| {
             dod.offset = 0x0C;
@@ -574,7 +568,7 @@ mod tests {
     /// it is at 0x18, not the 0x14 a 32-bit build would use.
     #[test]
     fn di_data_format_read_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7500_u64;
         let mut bytes = vec![0_u8; 32];
         bytes[0x00..0x04].copy_from_slice(&32_u32.to_le_bytes());
@@ -605,7 +599,7 @@ mod tests {
     /// `dwAxes` at the wrong stride would mis-detect the device class.
     #[test]
     fn di_dev_caps_write_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7700_u64;
         with_typed_write::<DiDevCaps, _, _>(&mut engine, va, |caps| {
             caps.size = 44;
@@ -635,7 +629,7 @@ mod tests {
     /// 0x24 are the two offsets a guest's device-class check depends on.
     #[test]
     fn di_device_instance_write_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7800_u64;
         let product_guid = {
             let mut g = [0_u8; 16];
@@ -669,7 +663,7 @@ mod tests {
     /// button loop depends on; `DIMOUSESTATE2` shares it.
     #[test]
     fn di_mouse_state_write_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7900_u64;
         with_typed_write::<DiMouseState, _, _>(&mut engine, va, |ms| {
             ms.x = -3;
