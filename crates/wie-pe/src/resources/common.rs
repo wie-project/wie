@@ -43,7 +43,7 @@ pub(crate) const RESOURCE_ENTRY_HIGH_BIT: u32 = 0x8000_0000;
 
 /// Mask stripping the high bit from an `OffsetToData` field, leaving the
 /// offset relative to the resource root directory.
-const RESOURCE_ENTRY_OFFSET_MASK: u32 = 0x7FFF_FFFF;
+pub(crate) const RESOURCE_ENTRY_OFFSET_MASK: u32 = 0x7FFF_FFFF;
 
 /// `IMAGE_NT_OPTIONAL_HDR64_MAGIC` — PE32+ optional-header magic.
 const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x20B;
@@ -406,16 +406,16 @@ fn resource_root_rva(image: &[u8], sections: &[PeSectionMap]) -> Option<u32> {
     }
 }
 
-/// Read `IMAGE_DIRECTORY_ENTRY_RESOURCE` (directory index 2) from the
-/// optional header of the PE in `image`.
+/// File offset of the PE32+ optional header in `image`.
 ///
-/// `Some(0)` is a well-formed image that declares no resources; `None` means
-/// the header itself could not be read that far.
-fn pe_resource_directory(image: &[u8]) -> Option<u32> {
+/// Verified through all three of the DOS header's `e_lfanew`, the `PE\0\0`
+/// signature and the optional-header magic, which is what every reader of the
+/// optional header or the section table below needs first.
+pub(crate) fn pe32p_optional_header_offset(image: &[u8]) -> Option<usize> {
+    // `e_lfanew` is the offset *of* the signature, not four bytes before it.
     let pe_off = usize::try_from(read_u32_at(image, E_LFANEW_OFFSET)?).ok()?;
-    let sig_off = pe_off.checked_add(PE_SIGNATURE_SIZE)?;
-    let sig_end = sig_off.checked_add(PE_SIGNATURE_SIZE)?;
-    if image.get(sig_off..sig_end) != Some(PE_SIGNATURE) {
+    let sig_end = pe_off.checked_add(PE_SIGNATURE_SIZE)?;
+    if image.get(pe_off..sig_end) != Some(PE_SIGNATURE) {
         return None;
     }
     // The optional header starts after the signature and the COFF header.
@@ -423,9 +423,16 @@ fn pe_resource_directory(image: &[u8]) -> Option<u32> {
         .checked_add(PE_SIGNATURE_SIZE)?
         .checked_add(IMAGE_SIZEOF_FILE_HEADER)?;
     // PE32+ only; PE32 (0x10B) is rejected by WIE and has different offsets.
-    if read_u16_at(image, opt_off)? != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
-        return None;
-    }
+    (read_u16_at(image, opt_off)? == IMAGE_NT_OPTIONAL_HDR64_MAGIC).then_some(opt_off)
+}
+
+/// Read `IMAGE_DIRECTORY_ENTRY_RESOURCE` (directory index 2) from the
+/// optional header of the PE in `image`.
+///
+/// `Some(0)` is a well-formed image that declares no resources; `None` means
+/// the header itself could not be read that far.
+pub(crate) fn pe_resource_directory(image: &[u8]) -> Option<u32> {
+    let opt_off = pe32p_optional_header_offset(image)?;
     // NumberOfRvaAndSizes sits 4 bytes before the directory table; the
     // resource directory is index 2 (16 bytes into the table).
     let num_dirs = read_u32_at(image, opt_off.checked_add(PE32P_OPT_NUM_RVA_AND_SIZES_OFF)?)?;
