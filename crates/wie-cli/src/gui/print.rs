@@ -12,20 +12,20 @@
 // Names the `declare_class!` print-view definition needs at MODULE scope (the
 // macro expands where it is invoked, not inside the bridge function): the
 // class's ivars and method bodies name the AppKit/foundation types directly.
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 use objc2::declare_class;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 use objc2::{ClassType, DeclaredClass};
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSImage;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 /// `EndDoc` handler returns the operation's success flag. Sessions that never
 /// register a bridge keep the BMP oracle (headless runs, `trace`).
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub fn register_native_print_job_bridge(handle: &wie_runtime::GuestHandle) {
     handle.set_print_job_bridge(Box::new(run_native_print_job));
 }
@@ -39,7 +39,7 @@ pub fn register_native_print_job_bridge(handle: &wie_runtime::GuestHandle) {
 /// multi-page print view ([`PrintPagesView`]) presents them to the
 /// `NSPrintOperation` seeded with a fresh `NSPrintInfo`, and the operation
 /// shows the system print panel so the user picks the printer and options.
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 #[expect(unsafe_code)]
 fn run_native_print_job(request: wie_runtime::host::PrintJobRequest) -> bool {
     use objc2::ClassType;
@@ -188,7 +188,7 @@ fn run_native_print_job(request: wie_runtime::host::PrintJobRequest) -> bool {
 /// Kept as a plain struct so the class ivars stay `Copy`-free and `Sized`:
 /// the pages are stacked vertically in the (non-flipped) view, one sheet per
 /// band, and `rectForPage:` returns the band for each page.
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]
 struct PrintSheet {
     /// The sheet size in points.
@@ -196,7 +196,7 @@ struct PrintSheet {
 }
 
 /// The declared ivars of [`PrintPagesView`].
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 struct PrintPagesViewIvars {
     /// The sheet size in points (== the NSPrintInfo paper size).
     sheet: PrintSheet,
@@ -211,7 +211,7 @@ struct PrintPagesViewIvars {
 // stacked vertically in the view, so each band is exactly the sheet rect),
 // and `drawRect:` (draw page `i`'s image to fill the band). The frame is
 // `N × sheet` tall; AppKit paginates it into one printed page per band.
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 declare_class!(
     struct PrintPagesView;
 
@@ -270,7 +270,7 @@ declare_class!(
     }
 );
 
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 impl PrintPagesView {
     /// Allocate + initialize the print view with the given sheet and images.
     ///
