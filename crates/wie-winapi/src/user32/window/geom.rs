@@ -657,133 +657,33 @@ mod tests {
     };
 
     use crate::user32::read_i32;
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+    use wie_cpu::{CpuEngine, IcedCpu};
 
-    use ahash::HashMap;
-    use ahash::HashMapExt;
-    use std::sync::{Arc, Mutex};
-
-    use crate::guest_heap::GuestHeap;
-    use crate::present::MessageQueue;
-    use crate::sync_obj::SyncState;
-    use crate::thread::ThreadState;
     use crate::user32::{
         CreateWindowRequest, WS_CHILD, WindowClassIdentifier, controls, create_window_record,
         handle_create_window_ex_a, handle_destroy_window, handle_move_window,
         handle_set_window_pos,
     };
-    use crate::vfs::VolumeConfig;
-    use crate::{
-        DllStateMap, FileIoState, GuestStdinMode, HandlerContext, HeapState, KernelState,
-        ModuleState, ProcessState, WinApiEnvironment, WinApiState,
-    };
 
-    const STACK_VA: u64 = 0x100_0000;
-    const STACK_SIZE: usize = 0x1_0000;
-    // STACK_VA + STACK_SIZE - 0x100 (leave room for a dummy return address).
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{HandlerContext, WinApiState};
+
+    // 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
     const STACK_TOP: u64 = 0x100_FF00;
     /// A writable buffer address inside the mapped test memory (RECT writes).
     const RECT_BUF: u64 = 0x3000;
     /// Built-in EDIT control class (resolves to `ControlClassKind::Edit`).
     const EDIT_CLASS: &str = "Edit";
 
-    /// Minimal engine for handler unit tests: maps guest pages and a stack
-    /// with a valid return address (`return_from_win64_api` reads it).
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, STACK_SIZE, RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
-
-    fn test_environment() -> WinApiEnvironment {
-        WinApiEnvironment {
-            image_base: 0,
-            command_line_a_ptr: 0,
-            command_line_w_ptr: 0,
-            environment_strings_w_ptr: 0,
-            module_file_name_a_ptr: 0,
-            module_file_name_w_ptr: 0,
-            process_heap_handle: 0,
-        }
-    }
-
     /// Zero-heavy default state; the geometry handlers only touch the window
     /// records and the message queue.
+    /// The shared bump-heap state, with the guest environment block left empty:
+    /// no test in this module reads it, and the handlers are handed their own
+    /// `WinApiEnvironment` instead.
     fn test_state() -> WinApiState {
-        let heap = std::sync::Arc::new(std::sync::Mutex::new(GuestHeap::new(0x2000, 0x10000)));
-        heap.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .attach_guest_control(0x2000);
-        WinApiState {
-            display: crate::DisplayMetrics::default(),
-            heap_state: HeapState {
-                heap,
-                next_fls_index: 0,
-                fls_slots: Vec::new(),
-                guest_fls_table_va: 0,
-            },
-            file_io: FileIoState {
-                executable_file_size: 0,
-                executable_file_bytes: Arc::new(Vec::new()),
-                version_blocks: ahash::HashMap::default(),
-                executable_file_cursor: 0,
-                next_find_handle: crate::FindFileHandle::from(0),
-                find_handles: Vec::new(),
-                host_file_mounts: Vec::new(),
-                virtual_files: Vec::new(),
-                open_files: HashMap::new(),
-                next_file_handle: crate::FileHandle::from(0),
-                next_resource_handle: crate::ResourceHandle::from(0),
-                resources: Vec::new(),
-                current_directory_wide: Vec::new(),
-                bottle_root: None,
-                volumes: VolumeConfig::default(),
-                guest_file_data_next: 0,
-                guest_io: None,
-                stdin_bytes: Vec::new(),
-                stdin_cursor: 0,
-                stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: HashMap::new(),
-            },
-            process: ProcessState {
-                last_error: 0,
-                next_registry_key_handle: crate::RegistryKeyHandle::from(0),
-                registry_keys: Vec::new(),
-                main_module_file_name: String::new(),
-                main_module_path: String::new(),
-                main_module_host_dir: None,
-                error_mode: 0,
-                suspended_threads: HashMap::new(),
-                environment: Vec::new(),
-                main_module_dialogs: Vec::new(),
-                main_module_menus: Vec::new(),
-                main_module_strings: Vec::new(),
-                main_module_accelerators: Vec::new(),
-            },
-            kernel: KernelState {
-                threads: ThreadState::primary(),
-                sync: SyncState::new(),
-                seh_pending: HashMap::new(),
-            },
-            dll_states: DllStateMap::new(),
-            message_queue: Arc::new(Mutex::new(MessageQueue::default())),
-            module_state: ModuleState {
-                loaded_modules: HashMap::new(),
-                import_resolver: None,
-                get_proc_address_cache: HashMap::new(),
-                next_module_handle: crate::ModuleHandle::from(
-                    crate::dll_loader::REAL_MODULE_HANDLE_BASE,
-                ),
-                host_exports: ahash::HashMap::new(),
-                lifecycle: Default::default(),
-            },
-        }
+        let mut state = test_state_with_bump_heap();
+        state.process.environment.clear();
+        state
     }
 
     /// Create a WS_CHILD window record (child windows skip class-menu

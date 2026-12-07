@@ -144,8 +144,7 @@ pub(crate) use state::{
 // nothing here ships, and nothing outside the crate can see it.
 #[cfg(test)]
 pub(crate) use state::{
-    DEFAULT_ENVIRONMENT, DllStateMap, FileIoState, HeapState, KernelState, ModuleState,
-    PrintJobBridge, ProcessState,
+    DllStateMap, FileIoState, HeapState, KernelState, ModuleState, PrintJobBridge, ProcessState,
 };
 
 mod dispatch_table;

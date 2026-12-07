@@ -833,39 +833,20 @@ pub fn handle_post_message_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::handle_default_window_procedure;
-    use crate::guest_heap::GuestHeap;
+
     use crate::handles::Hwnd;
-    use crate::present::MessageQueue;
-    use crate::state::{
-        FileIoState, HeapState, KernelState as KernelStateT, ModuleState, ProcessState,
-        WinApiEnvironment, WindowClassRecord, WindowFlags,
-    };
-    use crate::sync_obj::SyncState;
-    use crate::thread::ThreadState;
+
+    use crate::state::{WinApiEnvironment, WindowClassRecord, WindowFlags};
+
     use crate::user32::{CreateWindowRequest, WindowClassIdentifier, find_window_mut};
-    use crate::vfs::VolumeConfig;
-    use crate::{DEFAULT_ENVIRONMENT, DllStateMap, HandlerContext, WinApiState, present};
-    use ahash::HashMap;
-    use ahash::HashMapExt;
-    use std::sync::{Arc, Mutex};
+
+    use crate::{HandlerContext, WinApiState, present};
+
+    use crate::test_support::{test_engine, test_state};
+    use std::sync::Arc;
     use wie_cpu::{CpuEngine, IcedCpu};
 
-    const STACK_VA: u64 = 0x100_0000;
-    const STACK_SIZE: usize = 0x1_0000;
     const STACK_TOP: u64 = 0x100_FF00;
-
-    /// Minimal engine for handler tests: guest pages + a return address.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, STACK_SIZE, wie_cpu::RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
 
     fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
         cpu.write_rcx(rcx).ok();
@@ -884,76 +865,6 @@ mod tests {
             module_file_name_a_ptr: 0,
             module_file_name_w_ptr: 0,
             process_heap_handle: 0,
-        }
-    }
-
-    fn test_state() -> WinApiState {
-        WinApiState {
-            display: crate::DisplayMetrics::default(),
-            heap_state: HeapState {
-                heap: std::sync::Arc::new(std::sync::Mutex::new(GuestHeap::new(0x2000, 0x10000))),
-                next_fls_index: 0,
-                fls_slots: Vec::new(),
-                guest_fls_table_va: 0,
-            },
-            file_io: FileIoState {
-                executable_file_size: 0,
-                executable_file_bytes: Arc::new(Vec::new()),
-                version_blocks: ahash::HashMap::default(),
-                executable_file_cursor: 0,
-                next_find_handle: crate::FindFileHandle::from(0),
-                find_handles: Vec::new(),
-                host_file_mounts: Vec::new(),
-                virtual_files: Vec::new(),
-                open_files: HashMap::new(),
-                next_file_handle: crate::FileHandle::from(0),
-                next_resource_handle: crate::ResourceHandle::from(0),
-                resources: Vec::new(),
-                current_directory_wide: Vec::new(),
-                bottle_root: None,
-                volumes: VolumeConfig::default(),
-                guest_file_data_next: 0,
-                guest_io: None,
-                stdin_bytes: Vec::new(),
-                stdin_cursor: 0,
-                stdin_mode: crate::GuestStdinMode::InjectOnly,
-                cached_streams: HashMap::new(),
-            },
-            process: ProcessState {
-                last_error: 0,
-                next_registry_key_handle: crate::RegistryKeyHandle::from(0),
-                registry_keys: Vec::new(),
-                main_module_file_name: String::new(),
-                main_module_path: String::new(),
-                main_module_host_dir: None,
-                error_mode: 0,
-                suspended_threads: HashMap::new(),
-                environment: DEFAULT_ENVIRONMENT
-                    .iter()
-                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                    .collect(),
-                main_module_dialogs: Vec::new(),
-                main_module_menus: Vec::new(),
-                main_module_strings: Vec::new(),
-                main_module_accelerators: Vec::new(),
-            },
-            kernel: KernelStateT {
-                threads: ThreadState::primary(),
-                sync: SyncState::new(),
-                seh_pending: HashMap::new(),
-            },
-            dll_states: DllStateMap::new(),
-            message_queue: Arc::new(Mutex::new(MessageQueue::default())),
-            module_state: ModuleState {
-                loaded_modules: HashMap::new(),
-                import_resolver: None,
-                get_proc_address_cache: HashMap::new(),
-                next_module_handle: crate::ModuleHandle::from(
-                    crate::dll_loader::REAL_MODULE_HANDLE_BASE,
-                ),
-                host_exports: ahash::HashMap::new(),
-                lifecycle: Default::default(),
-            },
         }
     }
 
