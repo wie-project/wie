@@ -274,19 +274,19 @@ pub fn confine_guest_path(volumes: &VolumeConfig, guest_path: &str) -> Option<St
     // escape and rejects the path (fail-closed) instead of clamping.
     let components = collapse_windows_components(relative, true)?;
 
-    let mut out = String::with_capacity(relative.len() + 3);
-    out.push(drive);
-    out.push(':');
-    out.push('\\');
+    let mut guest_path = String::with_capacity(relative.len() + 3);
+    guest_path.push(drive);
+    guest_path.push(':');
+    guest_path.push('\\');
     for component in components {
-        out.push_str(&component);
-        out.push('\\');
+        guest_path.push_str(&component);
+        guest_path.push('\\');
     }
     // The drive root `C:\` (length 3) keeps its trailing separator.
-    if out.len() > 3 && out.ends_with('\\') {
-        out.pop();
+    if guest_path.len() > 3 && guest_path.ends_with('\\') {
+        guest_path.pop();
     }
-    Some(out)
+    Some(guest_path)
 }
 
 /// Map a host path to the guest-visible Windows path (`C:\…` / `D:\…`).
@@ -333,14 +333,14 @@ pub fn bottle_root_from_env() -> Option<PathBuf> {
 /// - otherwise path
 #[must_use]
 pub fn drive_d_from_env() -> Option<PathBuf> {
-    let val = std::env::var_os("WIE_DRIVE_D")?;
-    if val.is_empty() {
+    let setting = std::env::var_os("WIE_DRIVE_D")?;
+    if setting.is_empty() {
         return None;
     }
-    if val == "auto" {
+    if setting == "auto" {
         return std::env::current_dir().ok();
     }
-    Some(PathBuf::from(val))
+    Some(PathBuf::from(setting))
 }
 
 /// Seed the default Windows folder skeleton and the guest DLLs under a bottle.
