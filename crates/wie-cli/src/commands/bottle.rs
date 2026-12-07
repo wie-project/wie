@@ -456,8 +456,8 @@ mod tests {
     /// The counter keeps the tag unique within this process; the shared RAII
     /// helper removes the dir on drop.
     fn temp_dir() -> crate::test_support::TempDir {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        crate::test_support::TempDir::new(&format!("bottle-test-{n}"))
+        let tag = COUNTER.fetch_add(1, Ordering::Relaxed);
+        crate::test_support::TempDir::new(&format!("bottle-test-{tag}"))
     }
 
     #[test]

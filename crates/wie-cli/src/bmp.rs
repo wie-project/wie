@@ -268,10 +268,10 @@ mod tests {
         for y in 0..h {
             let row = off_bits + y * w * 4;
             for x in 0..w {
-                let p = row + x * 4;
-                let b = u32::from(original[p]);
-                let g = u32::from(original[p + 1]);
-                let r = u32::from(original[p + 2]);
+                let pixel_off = row + x * 4;
+                let b = u32::from(original[pixel_off]);
+                let g = u32::from(original[pixel_off + 1]);
+                let r = u32::from(original[pixel_off + 2]);
                 pixels[(h - 1 - y) * w + x] = (r << 16) | (g << 8) | b;
             }
         }

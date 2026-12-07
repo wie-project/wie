@@ -110,10 +110,10 @@ impl WieApp {
     /// The last cursor position as integer client coordinates in LOGICAL
     /// 96-DPI pixels (for MSG.pt).
     fn cursor_pos_i32(&self) -> (i32, i32) {
-        let sf = self.scale_factor();
+        let scale_factor = self.scale_factor();
         (
-            input::physical_to_logical(self.cursor_pos.0.max(0.0), sf) as i32,
-            input::physical_to_logical(self.cursor_pos.1.max(0.0), sf) as i32,
+            input::physical_to_logical(self.cursor_pos.0.max(0.0), scale_factor) as i32,
+            input::physical_to_logical(self.cursor_pos.1.max(0.0), scale_factor) as i32,
         )
     }
 
@@ -218,27 +218,31 @@ impl WieApp {
         // Apply to the winit window mirroring the request's hwnd; fall back
         // to the primary window when that hwnd isn't registered (a
         // SetWindowPlacement on a child/owned window has no host entry).
-        let Some(rt) = self
+        let Some(window_runtime) = self
             .windows
             .values()
-            .find(|rt| rt.hwnd.as_u64() == hwnd)
+            .find(|window_runtime| window_runtime.hwnd.as_u64() == hwnd)
             .or_else(|| self.primary_runtime())
         else {
             return;
         };
-        let sf = rt.scale_factor;
-        rt.window.set_outer_position(PhysicalPosition::new(
-            input::logical_to_physical(x as f64, sf),
-            input::logical_to_physical(y as f64, sf),
-        ));
+        let scale_factor = window_runtime.scale_factor;
+        window_runtime
+            .window
+            .set_outer_position(PhysicalPosition::new(
+                input::logical_to_physical(x as f64, scale_factor),
+                input::logical_to_physical(y as f64, scale_factor),
+            ));
         // winit 0.30 removed set_inner_size; request_inner_size is its
         // replacement (same Into<Size> contract as with_inner_size at
         // creation, so the guest's logical size must be scaled to physical
         // here). The returned actual size is informational — the winit
         // Resized event carries the settle.
-        let _ = rt.window.request_inner_size(PhysicalSize::new(
-            input::logical_to_physical(width.max(MIN_GUEST_WINDOW_SIZE) as f64, sf) as u32,
-            input::logical_to_physical(height.max(MIN_GUEST_WINDOW_SIZE) as f64, sf) as u32,
+        let _ = window_runtime.window.request_inner_size(PhysicalSize::new(
+            input::logical_to_physical(width.max(MIN_GUEST_WINDOW_SIZE) as f64, scale_factor)
+                as u32,
+            input::logical_to_physical(height.max(MIN_GUEST_WINDOW_SIZE) as f64, scale_factor)
+                as u32,
         ));
     }
 
@@ -506,7 +510,7 @@ impl WieApp {
                 resizable = frame.resizable,
                 "created host window"
             );
-            let rt = WindowRuntime {
+            let window_runtime = WindowRuntime {
                 hwnd: Hwnd::from(hwnd),
                 window: window.clone(),
                 surface: init_present_backend(&window),
@@ -524,7 +528,7 @@ impl WieApp {
                 fullscreen,
             };
             if is_first {
-                self.primary_hwnd = Some(rt.hwnd);
+                self.primary_hwnd = Some(window_runtime.hwnd);
                 // Re-apply the Dock tile once the first window is on screen:
                 // on macOS an unbundled CLI process may only register its Dock
                 // tile after launch/first window presentation.
@@ -537,7 +541,7 @@ impl WieApp {
                 hwnd = hwnd,
                 "created host window for guest top-level"
             );
-            self.windows.insert(id, rt);
+            self.windows.insert(id, window_runtime);
         }
     }
 }
