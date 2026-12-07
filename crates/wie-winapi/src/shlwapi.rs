@@ -51,6 +51,12 @@ crate::soft_dispatch::soft_exports! {
     ("pathisdirectoryw", handle_path_is_directory_w),
     ("pathisrelativea", handle_path_is_relative_a),
     ("pathisrelativew", handle_path_is_relative_w),
+    ("pathisunca", handle_path_is_unc_a),
+    ("pathisuncw", handle_path_is_unc_w),
+    ("pathisuncservera", handle_path_is_unc_server_a),
+    ("pathisuncserverw", handle_path_is_unc_server_w),
+    ("pathisuncserversharea", handle_path_is_unc_server_share_a),
+    ("pathisuncserversharew", handle_path_is_unc_server_share_w),
     ("pathremovebackslasha", handle_path_remove_backslash_a),
     ("pathremovebackslashw", handle_path_remove_backslash_w),
     ("pathremovefilespeca", handle_path_remove_file_spec_a),
@@ -532,6 +538,99 @@ fn path_is_relative(
     let absolute = units.first().is_some_and(|unit| is_separator(*unit))
         || units.get(1) == Some(&u16::from(b':'));
     ctx.finish(u64::from(!absolute))
+}
+
+/// Which of the `PathIsUNC*` predicates a call is.
+///
+/// The family differs only in how much of the `\\server\share` form it
+/// requires, so one reader answers all three.
+#[derive(Clone, Copy)]
+enum UncForm {
+    /// `PathIsUNC*` — `\\server\share` or any deeper `\\`-rooted path,
+    /// but not the `\\?\` / `\\.\` device prefixes.
+    Unc,
+    /// `PathIsUNCServer*` — exactly `\\server`, with nothing after it.
+    Server,
+    /// `PathIsUNCServerShare*` — exactly `\\server\share`.
+    ServerShare,
+}
+
+/// The components after a leading `\\`, as `(server, share)`; `None` when the
+/// path does not start with the UNC prefix.
+fn unc_components(units: &[u16]) -> Option<(Vec<u16>, Vec<u16>)> {
+    let first = units.first()?;
+    let second = units.get(1)?;
+    if !is_separator(*first) || !is_separator(*second) {
+        return None;
+    }
+    let rest: Vec<u16> = units.get(2..)?.to_vec();
+    let mut parts = rest.split(|unit| is_separator(*unit));
+    let server = parts.next().unwrap_or(&[]).to_vec();
+    let share = parts.next().unwrap_or(&[]).to_vec();
+    Some((server, share))
+}
+
+/// `BOOL PathIsUNC*` / `PathIsUNCServer*` / `PathIsUNCServerShare*`.
+///
+/// The device prefixes `\\?\` and `\\.\` are not UNC server names — Wine's
+/// `kernelbase` rejects them explicitly — and a bare `\\` names no server.
+fn path_is_unc(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    form: UncForm,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let units = read_path(engine, path_va, wide, api)?;
+    let Some((server, share)) = unc_components(&units) else {
+        return ctx.finish(0);
+    };
+    if server.is_empty() || server == [u16::from(b'?')] || server == [u16::from(b'.')] {
+        return ctx.finish(0);
+    }
+    let answer = match form {
+        UncForm::Unc => true,
+        UncForm::Server => share.is_empty() && units.len() == server.len().saturating_add(2),
+        UncForm::ServerShare => {
+            !share.is_empty()
+                && units.len() == server.len().saturating_add(share.len()).saturating_add(3)
+        }
+    };
+    ctx.finish(u64::from(answer))
+}
+
+/// `BOOL PathIsUNCA`.
+fn handle_path_is_unc_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_unc(ctx, false, UncForm::Unc, "PathIsUNCA")
+}
+
+/// `BOOL PathIsUNCW`.
+fn handle_path_is_unc_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_unc(ctx, true, UncForm::Unc, "PathIsUNCW")
+}
+
+/// `BOOL PathIsUNCServerA`.
+fn handle_path_is_unc_server_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_unc(ctx, false, UncForm::Server, "PathIsUNCServerA")
+}
+
+/// `BOOL PathIsUNCServerW`.
+fn handle_path_is_unc_server_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_unc(ctx, true, UncForm::Server, "PathIsUNCServerW")
+}
+
+/// `BOOL PathIsUNCServerShareA`.
+fn handle_path_is_unc_server_share_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_unc(ctx, false, UncForm::ServerShare, "PathIsUNCServerShareA")
+}
+
+/// `BOOL PathIsUNCServerShareW`.
+fn handle_path_is_unc_server_share_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_unc(ctx, true, UncForm::ServerShare, "PathIsUNCServerShareW")
 }
 
 /// `BOOL PathFileExists*` — TRUE when the path names an existing file or
