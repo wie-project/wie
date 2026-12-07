@@ -441,7 +441,7 @@ impl Drop for RuntimeSession {
         // budget exhaustion, or test teardown. Without this the JoinHandles
         // go out of scope unjoined and workers leak as detached daemons.
         //
-        // Idempotency: `join_workers_impl` drains `worker_joins` to empty, so
+        // Idempotency: `join_worker_threads` drains `worker_joins` to empty, so
         // after ExitProcess (or with zero spawned workers) this is a no-op.
         // Guarding on emptiness also skips re-running the wake/finish pass.
         if !self.process.worker_joins.is_empty() {

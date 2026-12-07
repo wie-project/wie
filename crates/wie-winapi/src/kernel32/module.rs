@@ -838,7 +838,7 @@ fn find_module_resource(
     name_key: ResourceKey<'_>,
 ) -> std::result::Result<ResourceLocation, ResourceMissing> {
     let headers = read_guest_prefix(engine, image_base, HEADER_PREFIX_LEN);
-    let section = ResourceSection::of_headers(&headers).ok_or(ResourceMissing::Type)?;
+    let section = ResourceSection::from_headers(&headers).ok_or(ResourceMissing::Type)?;
     let rsrc = read_guest_prefix(
         engine,
         image_base.saturating_add(u64::from(section.rva)),

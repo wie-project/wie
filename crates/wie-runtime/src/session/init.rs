@@ -1232,7 +1232,7 @@ impl super::RuntimeSession {
         // the string blocks and `LoadAcceleratorsA/W` against the tables.
         // One descent for all four: each `parse_*` call re-resolved the
         // optional header, the section table and the root directory.
-        let resources = wie_pe::resources::parse_all(&pe_bytes, &pe_map_plan.sections);
+        let resources = wie_pe::resources::parse_resource_bundle(&pe_bytes, &pe_map_plan.sections);
         winapi_state.set_main_module_resources(
             resources.dialogs,
             resources.menus,
