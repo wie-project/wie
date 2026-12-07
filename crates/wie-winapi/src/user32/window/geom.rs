@@ -626,12 +626,12 @@ pub fn handle_set_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         // `GuestHandle::take_host_geometry_request` (wie-runtime session
         // window layer).
         if geometry_changed {
-            let ws = state.window_state();
-            ws.host_geometry_request = Some((left, top, width, height));
+            let window_state = state.window_state();
+            window_state.host_geometry_request = Some((left, top, width, height));
             // Tag the request with the hwnd it was applied to, so the host
             // can route the move to the matching winit window (multi-window
             // presentation).
-            ws.host_geometry_hwnd = Some(window_handle);
+            window_state.host_geometry_hwnd = Some(window_handle);
             state.wake_presenter();
         }
     }
@@ -863,14 +863,14 @@ mod tests {
         engine.write_rcx(RECT_BUF).ok();
         engine.write_rdx(0).ok(); // style (unused)
         engine.write_r8(0).ok(); // hasMenu = FALSE
-        let ret = handle_adjust_window_rect(&mut HandlerContext::new(
+        let adjust_result = handle_adjust_window_rect(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             &mut state,
         ))
         .expect("AdjustWindowRect handler")
         .return_value;
-        assert_eq!(ret, 1, "a valid rect returns TRUE");
+        assert_eq!(adjust_result, 1, "a valid rect returns TRUE");
         assert_eq!(read_i32(&mut engine, RECT_BUF).unwrap(), 2, "left - frame");
         assert_eq!(
             read_i32(&mut engine, RECT_BUF + 4).unwrap(),
@@ -893,14 +893,14 @@ mod tests {
         engine.write_rcx(RECT_BUF).ok();
         engine.write_rdx(0).ok();
         engine.write_r8(1).ok(); // hasMenu = TRUE
-        let ret = handle_adjust_window_rect(&mut HandlerContext::new(
+        let adjust_result = handle_adjust_window_rect(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             &mut state,
         ))
         .expect("AdjustWindowRect handler")
         .return_value;
-        assert_eq!(ret, 1);
+        assert_eq!(adjust_result, 1);
         assert_eq!(
             read_i32(&mut engine, RECT_BUF + 4).unwrap(),
             -31,
@@ -917,9 +917,9 @@ mod tests {
         let mut state = test_state();
         let hwnd = push_child_window(&mut state, "MoveWindowChild", 64, 32);
 
-        let ret = run_move_window(&mut engine, &mut state, (hwnd, 0, 0, 320, 480, 1));
+        let move_result = run_move_window(&mut engine, &mut state, (hwnd, 0, 0, 320, 480, 1));
 
-        assert_eq!(ret, 1, "MoveWindow on a known window returns TRUE");
+        assert_eq!(move_result, 1, "MoveWindow on a known window returns TRUE");
         let window = record(&state, hwnd);
         assert_eq!((window.x, window.y), (0, 0));
         assert_eq!((window.width, window.height), (320, 480));
@@ -1033,8 +1033,8 @@ mod tests {
         // Notepad's pattern: an EDIT child created small, then sized by
         // MoveWindow from the WM_SIZE handler.
         let edit = push_child_window(&mut state, EDIT_CLASS, 64, 32);
-        let ret = run_move_window(&mut engine, &mut state, (edit, 0, 0, 320, 480, 1));
-        assert_eq!(ret, 1);
+        let move_result = run_move_window(&mut engine, &mut state, (edit, 0, 0, 320, 480, 1));
+        assert_eq!(move_result, 1);
 
         let window = record(&state, edit);
         assert_eq!((window.width, window.height), (320, 480));
@@ -1070,13 +1070,13 @@ mod tests {
         let mut engine = test_engine();
         let mut state = test_state();
 
-        let ret = run_move_window(
+        let move_result = run_move_window(
             &mut engine,
             &mut state,
             (FAKE_WINDOW_HANDLE, 10, 20, 640, 480, 1),
         );
 
-        assert_eq!(ret, 1, "MoveWindow on the fake window returns TRUE");
+        assert_eq!(move_result, 1, "MoveWindow on the fake window returns TRUE");
         let window = state.window_state();
         assert_eq!(
             (
@@ -1148,14 +1148,17 @@ mod tests {
         // Destroy the topmost (second) window through the handler.
         engine.write_rcx(second).ok();
         engine.write_rsp(STACK_TOP).ok();
-        let ret = handle_destroy_window(&mut HandlerContext::new(
+        let destroy_result = handle_destroy_window(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             &mut state,
         ))
         .expect("DestroyWindow handler")
         .return_value;
-        assert_eq!(ret, 1, "DestroyWindow of a known window returns TRUE");
+        assert_eq!(
+            destroy_result, 1,
+            "DestroyWindow of a known window returns TRUE"
+        );
 
         assert_eq!(
             state.present().windows_rev,
@@ -1195,21 +1198,21 @@ mod tests {
     fn set_window_pos_reorders_the_guest_z_order() {
         let mut engine = test_engine();
         let mut state = test_state();
-        let a = create_window_via_handler(&mut engine, &mut state, 0);
-        let b = create_window_via_handler(&mut engine, &mut state, 0);
-        let c = create_window_via_handler(&mut engine, &mut state, 0);
-        assert_eq!(z_order(&mut state), vec![a, b, c]);
+        let first = create_window_via_handler(&mut engine, &mut state, 0);
+        let second = create_window_via_handler(&mut engine, &mut state, 0);
+        let third = create_window_via_handler(&mut engine, &mut state, 0);
+        assert_eq!(z_order(&mut state), vec![first, second, third]);
         let z_rev_before = state.present().z_rev;
 
         // HWND_TOP (0): bring the backmost window to the front.
         assert_eq!(
-            run_set_window_pos(&mut engine, &mut state, a, 0, 0),
+            run_set_window_pos(&mut engine, &mut state, first, 0, 0),
             1,
             "SetWindowPos returns TRUE"
         );
         assert_eq!(
             z_order(&mut state),
-            vec![b, c, a],
+            vec![second, third, first],
             "HWND_TOP moves the window to the top of the z-order"
         );
         assert_eq!(
@@ -1219,19 +1222,19 @@ mod tests {
         );
 
         // HWND_BOTTOM (1): send the topmost window to the back.
-        run_set_window_pos(&mut engine, &mut state, a, 1, 0);
+        run_set_window_pos(&mut engine, &mut state, first, 1, 0);
         assert_eq!(
             z_order(&mut state),
-            vec![a, b, c],
+            vec![first, second, third],
             "HWND_BOTTOM moves the window to the back of the z-order"
         );
 
         // SWP_NOZORDER (0x0004): the caller said "do not change z-order".
         let rev = state.present().z_rev;
-        run_set_window_pos(&mut engine, &mut state, b, 0, 0x0004);
+        run_set_window_pos(&mut engine, &mut state, second, 0, 0x0004);
         assert_eq!(
             z_order(&mut state),
-            vec![a, b, c],
+            vec![first, second, third],
             "SWP_NOZORDER leaves the z-order untouched"
         );
         assert_eq!(
@@ -1242,16 +1245,16 @@ mod tests {
 
         // HWND_TOPMOST (-1) / HWND_NOTOPMOST (-2) map to top / bottom
         // (topmost style is not tracked — minimal model).
-        run_set_window_pos(&mut engine, &mut state, c, 0xFFFF_FFFF_FFFF_FFFF, 0);
+        run_set_window_pos(&mut engine, &mut state, third, 0xFFFF_FFFF_FFFF_FFFF, 0);
         assert_eq!(
             z_order(&mut state),
-            vec![a, b, c],
+            vec![first, second, third],
             "HWND_TOPMOST reads as top"
         );
-        run_set_window_pos(&mut engine, &mut state, c, 0xFFFF_FFFF_FFFF_FFFE, 0);
+        run_set_window_pos(&mut engine, &mut state, third, 0xFFFF_FFFF_FFFF_FFFE, 0);
         assert_eq!(
             z_order(&mut state),
-            vec![c, a, b],
+            vec![third, first, second],
             "HWND_NOTOPMOST reads as bottom"
         );
     }

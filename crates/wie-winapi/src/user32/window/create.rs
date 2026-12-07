@@ -27,12 +27,12 @@ const CW_USEDEFAULT_HEIGHT: i32 = 480;
 
 /// Handles `USER32.dll!CreateWindowExA`.
 pub fn handle_create_window_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    create_window_ex_impl(ctx, false)
+    create_window_ex(ctx, false)
 }
 
 /// Handles `USER32.dll!CreateWindowExW`.
 pub fn handle_create_window_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    create_window_ex_impl(ctx, true)
+    create_window_ex(ctx, true)
 }
 
 /// Shared `CreateWindowExA/W` implementation.
@@ -41,7 +41,7 @@ pub fn handle_create_window_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 /// `r9` = style; the remaining eight arguments are on the stack. Builds the
 /// window record, registers top-level windows with the presenter, and queues
 /// the guest `WM_CREATE` callback with an in-guest `CREATESTRUCT`.
-fn create_window_ex_impl(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let api_name = if wide {

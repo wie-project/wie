@@ -338,10 +338,12 @@ pub fn handle_intersect_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         return ctx.finish(0);
     }
     let mut rect = |va: u64| -> Result<[i32; 4]> {
-        let mut b = [0_u8; 16];
-        engine.mem_read(va, &mut b).context("failed to read RECT")?;
+        let mut rect_bytes = [0_u8; 16];
+        engine
+            .mem_read(va, &mut rect_bytes)
+            .context("failed to read RECT")?;
         let mut out = [0_i32; 4];
-        for (i, chunk) in b.chunks(4).enumerate() {
+        for (i, chunk) in rect_bytes.chunks(4).enumerate() {
             out[i] = i32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
         }
         Ok(out)
@@ -425,15 +427,15 @@ pub fn handle_pt_in_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let rect_va = read_arg(engine, ArgReg::Rcx, "PtInRect")?;
     let x = low_i32(engine.read_rdx()?, "PtInRect x")?;
     let y = low_i32(engine.read_r8()?, "PtInRect y")?;
-    let mut b = [0_u8; 16];
+    let mut rect_bytes = [0_u8; 16];
     engine
-        .mem_read(rect_va, &mut b)
+        .mem_read(rect_va, &mut rect_bytes)
         .context("failed to read RECT")?;
-    let mut r = [0_i32; 4];
-    for (i, chunk) in b.chunks(4).enumerate() {
-        r[i] = i32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+    let mut rect_edges = [0_i32; 4];
+    for (i, chunk) in rect_bytes.chunks(4).enumerate() {
+        rect_edges[i] = i32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
     }
-    let inside = x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+    let inside = x >= rect_edges[0] && x < rect_edges[2] && y >= rect_edges[1] && y < rect_edges[3];
     ctx.finish(u64::from(inside))
 }
 /// Handles `USER32.dll!RegisterDeviceNotificationW` — no device notifications.
@@ -554,13 +556,13 @@ pub fn handle_system_parameters_info_impl(
     match action {
         SPI_GETWORKAREA if value_va != 0 => {
             // Full-monitor work area (no emulated taskbar).
-            let mut b = [0_u8; 16];
-            b[0..4].copy_from_slice(&0_i32.to_le_bytes());
-            b[4..8].copy_from_slice(&0_i32.to_le_bytes());
-            b[8..12].copy_from_slice(&display.width.to_le_bytes());
-            b[12..16].copy_from_slice(&display.height.to_le_bytes());
+            let mut rect_bytes = [0_u8; 16];
+            rect_bytes[0..4].copy_from_slice(&0_i32.to_le_bytes());
+            rect_bytes[4..8].copy_from_slice(&0_i32.to_le_bytes());
+            rect_bytes[8..12].copy_from_slice(&display.width.to_le_bytes());
+            rect_bytes[12..16].copy_from_slice(&display.height.to_le_bytes());
             engine
-                .mem_write(value_va, &b)
+                .mem_write(value_va, &rect_bytes)
                 .context("failed to write SPI work area")?;
             ctx.finish(1)
         }
@@ -696,13 +698,13 @@ fn window_screen_origin(state: &mut crate::WinApiState, hwnd: u64) -> (i32, i32)
 pub fn handle_map_window_points(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let from = read_arg(engine, ArgReg::Rcx, "MapWindowPoints")?;
-    let to = read_arg(engine, ArgReg::Rdx, "MapWindowPoints")?;
+    let from_window = read_arg(engine, ArgReg::Rcx, "MapWindowPoints")?;
+    let to_window = read_arg(engine, ArgReg::Rdx, "MapWindowPoints")?;
     let points_va = read_arg(engine, ArgReg::R8, "MapWindowPoints")?;
     let count =
         u32::try_from(read_arg(engine, ArgReg::R9, "MapWindowPoints")? & 0xFFFF_FFFF).unwrap_or(0);
-    let (from_x, from_y) = window_screen_origin(state, from);
-    let (to_x, to_y) = window_screen_origin(state, to);
+    let (from_x, from_y) = window_screen_origin(state, from_window);
+    let (to_x, to_y) = window_screen_origin(state, to_window);
     let dx = from_x.saturating_sub(to_x);
     let dy = from_y.saturating_sub(to_y);
     if points_va != 0 && (dx != 0 || dy != 0) {
