@@ -67,14 +67,10 @@ const ERROR_INTERNET_UNRECOGNIZED_SCHEME: u32 = 12003;
 handle_newtype! {
     /// A session `HINTERNET` (`InternetOpen`).
     SessionHandle
-}
 
-handle_newtype! {
     /// A connection `HINTERNET` (`InternetConnect`).
     ConnectionHandle
-}
 
-handle_newtype! {
     /// A request `HINTERNET` (`InternetOpenUrl` / `HttpOpenRequest`).
     RequestHandle
 }
