@@ -21,6 +21,8 @@ use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
 const STACK_VA: u64 = 0x100_0000;
 const STACK_SIZE: usize = 0x1_0000;
 const STACK_TOP: u64 = 0x100_FF00;
+/// Guest base of the TEB the PEB tests bind as the engine's GS base.
+const PEB_TEB_BASE: u64 = wie_cpu::GS_BASE;
 const HEAP_CTRL: u64 = 0x2000;
 
 // ─── Dispatch-census guard ────────────────────────────────────────────
@@ -210,6 +212,24 @@ fn nt_query_information_process_writes_pbi() {
         .expect("stack arg 5");
     write_regs(&mut engine, 0, 0, out_va, 48); // handle, class 0, buffer, len
 
+    // A mapped TEB whose `ProcessEnvironmentBlock` points at the session PEB:
+    // `PebBaseAddress` must report that pointer, not a fixed address.
+    let peb_va: u64 = 0x0000_0000_7EFD_2000;
+    engine
+        .mem_map(
+            PEB_TEB_BASE,
+            wie_cpu::guest_layout::TEB_PAGE_SIZE,
+            RwxPerms::ALL,
+        )
+        .expect("map primary TEB");
+    engine
+        .mem_write(
+            PEB_TEB_BASE + wie_cpu::guest_layout::TEB_PEB_OFFSET,
+            &peb_va.to_le_bytes(),
+        )
+        .expect("write TEB.ProcessEnvironmentBlock");
+    engine.set_gs_base(PEB_TEB_BASE);
+
     let result = dispatch(&mut engine, &mut state, "ntqueryinformationprocess");
     assert_eq!(result.return_value, STATUS_SUCCESS);
     let mut buf = [0_u8; 48];
@@ -219,7 +239,11 @@ fn nt_query_information_process_writes_pbi() {
         259,
         "ExitStatus = STILL_ACTIVE"
     );
-    assert_eq!(u64::from_le_bytes(buf[8..16].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+        peb_va,
+        "PebBaseAddress = TEB.ProcessEnvironmentBlock"
+    );
     assert_eq!(
         u64::from_le_bytes(buf[16..24].try_into().unwrap()),
         1,
