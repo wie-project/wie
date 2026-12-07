@@ -1048,6 +1048,11 @@ pub fn load_dll(
     apply_pe_section_protects(engine, &map_plan, image_base)
         .context("failed to apply DLL section protects")?;
 
+    // Register this module's unwind table: a C++ throw raised inside the DLL
+    // (the CRT's `_CxxThrowException`) has to unwind through its own frames
+    // before it can reach the guest's catch handler.
+    crate::exception::install_image_unwind_table(state, image_base, &map_plan.sections, &pe_bytes);
+
     Ok(DllLoadResult {
         module,
         image_base,

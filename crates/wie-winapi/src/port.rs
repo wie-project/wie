@@ -237,7 +237,7 @@ pub use crate::bottle::{bottle_root_from_env, drive_d_from_env};
 pub use crate::console::{
     request_host_stop, request_profile_stop, take_ctrlc_for_profile_stop, take_host_stop,
 };
-pub use crate::exception::{RuntimeFunction, parse_pdata};
+pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
 pub use crate::host_facts::prefetch_host_facts;
 pub use crate::kernel32::ERROR_INVALID_HANDLE;

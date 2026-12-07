@@ -257,6 +257,37 @@ pub fn parse_pdata(bytes: &[u8]) -> Vec<RuntimeFunction> {
     entries
 }
 
+/// Parse and register the `.pdata` table of one mapped image.
+///
+/// Every image that can appear on a guest stack needs its own table, not just
+/// the main executable: a C++ throw raised inside a DLL (the CRT's
+/// `_CxxThrowException`) unwinds through that DLL's frames before the guest's
+/// `catch` is reachable.
+pub fn install_image_unwind_table(
+    state: &mut crate::WinApiState,
+    image_base: u64,
+    sections: &[wie_pe::PeSectionMap],
+    pe_bytes: &[u8],
+) {
+    let Some(pdata) = sections.iter().find(|s| s.name.starts_with(".pdata")) else {
+        return;
+    };
+    let off = usize::try_from(pdata.pointer_to_raw_data).unwrap_or(0);
+    let raw_len = usize::try_from(pdata.size_of_raw_data).unwrap_or(0);
+    if off == 0 || raw_len == 0 {
+        return;
+    }
+    let Some(raw) = pe_bytes.get(off..off.saturating_add(raw_len)) else {
+        return;
+    };
+    let entries = parse_pdata(raw);
+    if !entries.is_empty() {
+        state
+            .scheduler()
+            .install_function_table(image_base, entries);
+    }
+}
+
 // ── Unwind context ─────────────────────────────────────────────────────
 
 /// Simplified register context for stack unwinding.
