@@ -126,18 +126,18 @@ fn read_path(
     engine: &mut dyn wie_cpu::CpuEngine,
     va: u64,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<Vec<u16>> {
     if va == 0 {
         return Ok(Vec::new());
     }
     if wide {
         let text = read_utf16_lossy(engine, va, PATH_MAX_UNITS)
-            .map_err(|err| err.context(format!("failed to read path for {api}")))?;
+            .map_err(|err| err.context(format!("failed to read path for {api_name}")))?;
         Ok(text.encode_utf16().collect())
     } else {
         let text = read_ansi_lossy(engine, va, PATH_MAX_UNITS)
-            .map_err(|err| err.context(format!("failed to read path for {api}")))?;
+            .map_err(|err| err.context(format!("failed to read path for {api_name}")))?;
         Ok(encode_cp1252(&text).into_iter().map(u16::from).collect())
     }
 }
@@ -148,15 +148,19 @@ fn write_path(
     engine: &mut dyn wie_cpu::CpuEngine,
     va: u64,
     wide: bool,
-    cap: usize,
+    capacity: usize,
     units: &[u16],
 ) -> Result<()> {
-    let mut out: Vec<u16> = units.iter().take(cap.saturating_sub(1)).copied().collect();
-    out.push(0);
+    let mut buffer: Vec<u16> = units
+        .iter()
+        .take(capacity.saturating_sub(1))
+        .copied()
+        .collect();
+    buffer.push(0);
     if wide {
-        write_utf16_units(engine, va, &out).map_err(|err| err.context("write guest units"))
+        write_utf16_units(engine, va, &buffer).map_err(|err| err.context("write guest units"))
     } else {
-        let bytes: Vec<u8> = out
+        let bytes: Vec<u8> = buffer
             .iter()
             .map(|unit| u8::try_from(*unit).unwrap_or(b'?'))
             .collect();
@@ -173,14 +177,14 @@ fn write_path(
 fn path_find_file_name(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(0);
     }
-    let units = read_path(engine, path_va, wide, api)?;
+    let units = read_path(engine, path_va, wide, api_name)?;
     let start = units
         .iter()
         .rposition(|unit| is_separator(*unit))
@@ -198,14 +202,14 @@ fn path_find_file_name(
 fn path_find_extension(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(0);
     }
-    let units = read_path(engine, path_va, wide, api)?;
+    let units = read_path(engine, path_va, wide, api_name)?;
     let mut last_dot = None;
     for (index, unit) in units.iter().enumerate() {
         match *unit {
@@ -227,14 +231,14 @@ fn path_find_extension(
 fn path_remove_file_spec(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(0);
     }
-    let units = read_path(engine, path_va, wide, api)?;
+    let units = read_path(engine, path_va, wide, api_name)?;
     let name_start = units
         .iter()
         .rposition(|unit| is_separator(*unit))
@@ -264,17 +268,17 @@ fn path_remove_file_spec(
 fn path_combine(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let dest_va = read_arg(engine, ArgReg::Rcx, api)?;
-    let dir_va = read_arg(engine, ArgReg::Rdx, api)?;
-    let file_va = read_arg(engine, ArgReg::R8, api)?;
+    let dest_va = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let dir_va = read_arg(engine, ArgReg::Rdx, api_name)?;
+    let file_va = read_arg(engine, ArgReg::R8, api_name)?;
     if dest_va == 0 {
         return ctx.finish(0);
     }
-    let dir = read_path(engine, dir_va, wide, api)?;
-    let file = read_path(engine, file_va, wide, api)?;
+    let dir = read_path(engine, dir_va, wide, api_name)?;
+    let file = read_path(engine, file_va, wide, api_name)?;
 
     let rooted = file.first().is_some_and(|unit| is_separator(*unit))
         || (file.get(1) == Some(&u16::from(b':')));
@@ -305,33 +309,33 @@ fn str_cmp(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
     insensitive: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let left_va = read_arg(engine, ArgReg::Rcx, api)?;
-    let right_va = read_arg(engine, ArgReg::Rdx, api)?;
-    let cap = read_arg(engine, ArgReg::R8, api)?;
-    let left = read_path(engine, left_va, wide, api)?;
-    let right = read_path(engine, right_va, wide, api)?;
-    let limit = if cap == 0 {
+    let left_va = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let right_va = read_arg(engine, ArgReg::Rdx, api_name)?;
+    let capacity = read_arg(engine, ArgReg::R8, api_name)?;
+    let left = read_path(engine, left_va, wide, api_name)?;
+    let right = read_path(engine, right_va, wide, api_name)?;
+    let limit = if capacity == 0 {
         usize::MAX
     } else {
-        usize::try_from(cap).unwrap_or(usize::MAX)
+        usize::try_from(capacity).unwrap_or(usize::MAX)
     };
     let mut answer = 0_i64;
     for index in 0..limit {
-        let a = left.get(index).copied().unwrap_or(0);
-        let b = right.get(index).copied().unwrap_or(0);
-        let (a, b) = if insensitive {
-            (fold(a), fold(b))
+        let left_char = left.get(index).copied().unwrap_or(0);
+        let right_char = right.get(index).copied().unwrap_or(0);
+        let (left_char, right_char) = if insensitive {
+            (fold(left_char), fold(right_char))
         } else {
-            (a, b)
+            (left_char, right_char)
         };
-        if a != b {
-            answer = i64::from(a) - i64::from(b);
+        if left_char != right_char {
+            answer = i64::from(left_char) - i64::from(right_char);
             break;
         }
-        if a == 0 {
+        if left_char == 0 {
             break;
         }
     }
@@ -376,15 +380,19 @@ pub fn handle_str_cmp_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 ///
 /// An empty needle matches at `pszFirst`, as on Windows. No match — or either
 /// pointer NULL — answers NULL.
-fn str_str_i(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinApiHandlerResult> {
+fn str_str_i(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let haystack_va = read_arg(engine, ArgReg::Rcx, api)?;
-    let needle_va = read_arg(engine, ArgReg::Rdx, api)?;
+    let haystack_va = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let needle_va = read_arg(engine, ArgReg::Rdx, api_name)?;
     if haystack_va == 0 || needle_va == 0 {
         return ctx.finish(0);
     }
-    let haystack = read_path(engine, haystack_va, wide, api)?;
-    let needle = read_path(engine, needle_va, wide, api)?;
+    let haystack = read_path(engine, haystack_va, wide, api_name)?;
+    let needle = read_path(engine, needle_va, wide, api_name)?;
     let match_at = if needle.is_empty() {
         Some(0)
     } else {
@@ -408,14 +416,14 @@ fn str_str_i(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinA
 fn path_add_backslash(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(0);
     }
-    let mut units = read_path(engine, path_va, wide, api)?;
+    let mut units = read_path(engine, path_va, wide, api_name)?;
     if units.is_empty() || units.last().is_some_and(|unit| is_separator(*unit)) {
         return ctx.finish(unit_address(path_va, units.len(), wide));
     }
@@ -432,15 +440,19 @@ fn path_add_backslash(
 /// resolved — `.` and `..` stay as written, which is `PathCanonicalize*`'s job.
 /// A result that does not fit `MAX_PATH` leaves the destination untouched and
 /// answers FALSE, as on Windows.
-fn path_append(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinApiHandlerResult> {
+fn path_append(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
-    let more_va = read_arg(engine, ArgReg::Rdx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let more_va = read_arg(engine, ArgReg::Rdx, api_name)?;
     if path_va == 0 || more_va == 0 {
         return ctx.finish(0);
     }
-    let path = read_path(engine, path_va, wide, api)?;
-    let more = read_path(engine, more_va, wide, api)?;
+    let path = read_path(engine, path_va, wide, api_name)?;
+    let more = read_path(engine, more_va, wide, api_name)?;
     if more.is_empty() {
         return ctx.finish(1);
     }
@@ -474,14 +486,14 @@ fn path_append(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<Wi
 fn path_remove_backslash(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(0);
     }
-    let units = read_path(engine, path_va, wide, api)?;
+    let units = read_path(engine, path_va, wide, api_name)?;
     let Some(last) = units.len().checked_sub(1) else {
         return ctx.finish(path_va);
     };
@@ -500,14 +512,14 @@ fn path_remove_backslash(
 fn path_strip_path(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(0);
     }
-    let units = read_path(engine, path_va, wide, api)?;
+    let units = read_path(engine, path_va, wide, api_name)?;
     let start = units
         .iter()
         .rposition(|unit| is_separator(*unit))
@@ -527,14 +539,14 @@ fn path_strip_path(
 fn path_is_relative(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(1);
     }
-    let units = read_path(engine, path_va, wide, api)?;
+    let units = read_path(engine, path_va, wide, api_name)?;
     let absolute = units.first().is_some_and(|unit| is_separator(*unit))
         || units.get(1) == Some(&u16::from(b':'));
     ctx.finish(u64::from(!absolute))
@@ -578,14 +590,14 @@ fn path_is_unc(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
     form: UncForm,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(0);
     }
-    let units = read_path(engine, path_va, wide, api)?;
+    let units = read_path(engine, path_va, wide, api_name)?;
     let Some((server, share)) = unc_components(&units) else {
         return ctx.finish(0);
     };
@@ -643,15 +655,15 @@ fn handle_path_is_unc_server_share_w(ctx: &mut HandlerContext<'_>) -> Result<Win
 fn path_file_exists(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(0);
     }
-    let units = read_path(engine, path_va, wide, api)?;
+    let units = read_path(engine, path_va, wide, api_name)?;
     let path = String::from_utf16_lossy(&units);
     let exists = crate::vfs::guest_path_to_host(&state.file_io.volumes, &path)
         .is_some_and(|map| map.host.exists());
@@ -663,15 +675,15 @@ fn path_file_exists(
 fn path_is_directory(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
-    api: &str,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let path_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
     if path_va == 0 {
         return ctx.finish(0);
     }
-    let units = read_path(engine, path_va, wide, api)?;
+    let units = read_path(engine, path_va, wide, api_name)?;
     let path = String::from_utf16_lossy(&units);
     let is_dir = crate::vfs::guest_path_to_host(&state.file_io.volumes, &path)
         .is_some_and(|map| map.host.is_dir());

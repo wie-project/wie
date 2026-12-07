@@ -73,8 +73,8 @@ impl Counter {
         Self(AtomicU64::new(0))
     }
 
-    pub(crate) fn add(&self, n: u64) {
-        let _previous = self.0.fetch_add(n, Ordering::Relaxed);
+    pub(crate) fn add(&self, ticks: u64) {
+        let _previous = self.0.fetch_add(ticks, Ordering::Relaxed);
     }
 
     pub(crate) fn get(&self) -> u64 {

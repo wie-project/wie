@@ -31,8 +31,11 @@ pub(crate) fn dispatch_soft_table(
     table: &'static [(&'static str, SoftHandler)],
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    let Some((_, handler)) = table.iter().find(|(export, _)| *export == n.as_str()) else {
+    let folded_name = name.to_ascii_lowercase();
+    let Some((_, handler)) = table
+        .iter()
+        .find(|(export, _)| *export == folded_name.as_str())
+    else {
         return Ok(None);
     };
     handler(ctx).map(Some)
