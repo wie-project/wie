@@ -162,11 +162,33 @@ pub(crate) fn report_lines() -> Vec<String> {
     lines
 }
 
-/// Zero every counter — tests only.
+/// Zero every stat — tests only.
+///
+/// All of them, not just the aggregate three: these counts are process-wide and
+/// other tests in this crate reach the same handlers, so zeroed stages alone
+/// would still report whatever `ReadFile` and `CloseHandle` left behind.
 #[cfg(all(test, debug_assertions))]
 pub(crate) fn reset_for_test() {
-    for stage in [&DIR_PROBE, &OPEN, &REGISTER] {
+    for stage in [
+        &DIR_PROBE,
+        &OPEN,
+        &REGISTER,
+        &REG_LOOKUP,
+        &REG_SLOT_SCAN,
+        &REG_SLOT_STORE,
+        &CLOSE_SYNC_VIRTUAL,
+        &CLOSE_PERSIST,
+        &CLOSE_UNREGISTER,
+    ] {
         stage.reset();
+    }
+    for counter in [
+        &READFILE_CALLS,
+        &READFILE_SLOTTED,
+        &READFILE_SLOTTED_BYTES,
+        &READFILE_UNSLOTTED_BYTES,
+    ] {
+        counter.reset();
     }
 }
 

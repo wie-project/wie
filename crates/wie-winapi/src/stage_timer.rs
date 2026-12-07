@@ -80,6 +80,12 @@ impl Counter {
     pub(crate) fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
+
+    /// Zero the counter — tests only.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Time `f` against `stage`.
