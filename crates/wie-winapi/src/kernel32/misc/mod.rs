@@ -6,8 +6,8 @@ use super::{
     PF_NX_ENABLED, PF_RDTSC_INSTRUCTION_AVAILABLE, PF_SSE3_INSTRUCTIONS_AVAILABLE,
     PF_XMMI_INSTRUCTIONS_AVAILABLE, PF_XMMI64_INSTRUCTIONS_AVAILABLE, Result, TIME_ZONE_ID_INVALID,
     TIME_ZONE_ID_UNKNOWN, WinApiHandlerResult, WinApiState, checked_address, low_u32,
-    read_guest_ansi_lossy, read_guest_utf16_lossy, ret_bool_true, ret_u64, write_guest_u16,
-    write_guest_u32, write_guest_u64, write_mock_string_a, write_mock_string_w,
+    read_guest_ansi_lossy, read_guest_utf16_lossy, ret_bool_true, ret_u64, write_capped_string_a,
+    write_capped_string_w, write_guest_u16, write_guest_u32, write_guest_u64,
 };
 use crate::user32::lang::ui_language;
 use crate::user32::low_i32;
@@ -33,7 +33,7 @@ pub(crate) fn prefetch_host_names() {
     identity::dns_hostname();
 }
 
-pub(crate) fn packed_get_version() -> u64 {
+pub(crate) fn packed_version() -> u64 {
     // Low byte major, next minor, high word build. The high bit of the high
     // word is the WINDOWS 9x marker — clear on the NT family — so it stays
     // clear here: Wine's PE code (and plenty of real code) tests
@@ -44,7 +44,7 @@ pub(crate) fn packed_get_version() -> u64 {
 }
 /// Handles `KERNEL32.dll!GetVersion` (legacy packed DWORD).
 pub fn handle_get_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let return_value = packed_get_version();
+    let return_value = packed_version();
     ctx.finish(return_value)
 }
 /// Fill an `OSVERSIONINFO{A,W}` / `OSVERSIONINFOEXW` / `RTL_OSVERSIONINFO*` at
@@ -143,8 +143,8 @@ pub(crate) fn publish_fls_slot(
     if table == 0 || index >= 256 {
         return;
     }
-    let va = table.saturating_add(u64::from(index).saturating_mul(8));
-    drop(engine.mem_write(va, &value.to_le_bytes()));
+    let slot_va = table.saturating_add(u64::from(index).saturating_mul(8));
+    drop(engine.mem_write(slot_va, &value.to_le_bytes()));
 }
 /// Handles `KERNEL32.dll!FlsAlloc`.
 pub fn handle_fls_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -958,10 +958,10 @@ pub fn handle_verify_version_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
     if type_mask & 0x8 != 0 {
         results.push(cmp(GUEST_OS_PLATFORM_NT, field(16), cond_for(3)));
     }
-    let ok = if results.is_empty() {
+    let all_conditions_met = if results.is_empty() {
         true
     } else {
         results.iter().all(|&r| r)
     };
-    ctx.finish(u64::from(ok))
+    ctx.finish(u64::from(all_conditions_met))
 }

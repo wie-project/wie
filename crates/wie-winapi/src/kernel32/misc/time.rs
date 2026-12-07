@@ -413,11 +413,11 @@ fn push_time_token(out: &mut String, parts: &TimeParts, token: char, run_len: us
         'm' => push_padded(out, parts.minute, if run_len >= 2 { 2 } else { 1 }),
         's' => push_padded(out, parts.second, if run_len >= 2 { 2 } else { 1 }),
         't' => {
-            let am = parts.hour < 12;
+            let is_am = parts.hour < 12;
             if run_len >= 2 {
-                out.push_str(if am { "AM" } else { "PM" });
+                out.push_str(if is_am { "AM" } else { "PM" });
             } else {
-                out.push(if am { 'A' } else { 'P' });
+                out.push(if is_am { 'A' } else { 'P' });
             }
         }
         other => {

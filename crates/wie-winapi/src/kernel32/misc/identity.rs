@@ -1,6 +1,6 @@
 use super::{
     ERROR_INVALID_PARAMETER, HandlerContext, OnceLock, Result, WinApiHandlerResult, WinApiState,
-    write_guest_u32, write_mock_string_a, write_mock_string_w,
+    write_capped_string_a, write_capped_string_w, write_guest_u32,
 };
 
 pub(crate) fn friendly_computer_name() -> String {
@@ -17,9 +17,9 @@ pub(crate) fn friendly_computer_name() -> String {
                 .output()
                 && out.status.success()
             {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !s.is_empty() {
-                    return s;
+                let hostname = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !hostname.is_empty() {
+                    return hostname;
                 }
             }
             // Fallback: `hostname` (any Unix).
@@ -41,9 +41,9 @@ pub(crate) fn dns_hostname() -> String {
 pub(crate) fn run_hostname() -> Option<String> {
     let out = std::process::Command::new("hostname").output().ok()?;
     if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !s.is_empty() {
-            return Some(s);
+        let hostname = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !hostname.is_empty() {
+            return Some(hostname);
         }
     }
     None
@@ -59,7 +59,7 @@ pub(crate) fn host_user_name() -> String {
 /// with `ERROR_INVALID_PARAMETER`; truncation returns 0 leaving the size slot
 /// untouched; success writes back the written count and returns 1.
 ///
-/// NOTE: this always writes UTF-16 units (`write_mock_string_w`). The ANSI
+/// NOTE: this always writes UTF-16 units (`write_capped_string_w`). The ANSI
 /// variants that forward here (`GetComputerNameA`, `GetUserNameA`,
 /// `GetUserProfileDirectoryA`) therefore receive UTF-16 bytes where real
 /// Windows writes ACP characters — flagged as a follow-up ticket, not
@@ -77,7 +77,8 @@ pub(crate) fn write_name_to_buffer(
     let mut size_buf = [0_u8; 4];
     ctx.engine.mem_read(size_va, &mut size_buf)?;
     let name_cap = u64::from(u32::from_le_bytes(size_buf));
-    let written = write_mock_string_w(&mut *ctx.engine, &mut *ctx.state, name, name_va, name_cap)?;
+    let written =
+        write_capped_string_w(&mut *ctx.engine, &mut *ctx.state, name, name_va, name_cap)?;
     if written == 0 {
         return ctx.finish(0);
     }
@@ -105,7 +106,7 @@ pub(crate) fn get_dns_hostname(
 }
 /// Shared body of `GetUserNameW` / `GetUserNameA` (see the divergence note on
 /// [`write_name_to_buffer`] for the A variant).
-fn get_user_name_impl(
+fn get_user_name(
     ctx: &mut HandlerContext<'_>,
     name_va: u64,
     size_va: u64,
@@ -120,9 +121,9 @@ fn get_user_name_impl(
     let name_cap = u64::from(u32::from_le_bytes(size_buf));
     let name = host_user_name();
     let written = if unicode {
-        write_mock_string_w(&mut *ctx.engine, &mut *ctx.state, &name, name_va, name_cap)?
+        write_capped_string_w(&mut *ctx.engine, &mut *ctx.state, &name, name_va, name_cap)?
     } else {
-        write_mock_string_a(&mut *ctx.engine, &mut *ctx.state, &name, name_va, name_cap)?
+        write_capped_string_a(&mut *ctx.engine, &mut *ctx.state, &name, name_va, name_cap)?
     };
     if written == 0 {
         return ctx.finish(0);
@@ -143,7 +144,7 @@ pub(crate) fn host_profile_dir(state: &WinApiState) -> String {
         "C:\\Users\\User".to_owned()
     }
 }
-pub(crate) fn get_user_profile_dir_impl(
+pub(crate) fn get_user_profile_dir(
     ctx: &mut HandlerContext<'_>,
     name_va: u64,
     size_va: u64,
@@ -158,9 +159,9 @@ pub(crate) fn get_user_profile_dir_impl(
     let name_cap = u64::from(u32::from_le_bytes(size_buf));
     let dir = host_profile_dir(ctx.state);
     let written = if unicode {
-        write_mock_string_w(&mut *ctx.engine, &mut *ctx.state, &dir, name_va, name_cap)?
+        write_capped_string_w(&mut *ctx.engine, &mut *ctx.state, &dir, name_va, name_cap)?
     } else {
-        write_mock_string_a(&mut *ctx.engine, &mut *ctx.state, &dir, name_va, name_cap)?
+        write_capped_string_a(&mut *ctx.engine, &mut *ctx.state, &dir, name_va, name_cap)?
     };
     if written == 0 {
         return ctx.finish(0);
@@ -207,14 +208,14 @@ pub fn handle_get_user_name_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let engine = &mut *ctx.engine;
     let name_va = engine.read_rcx()?;
     let size_va = engine.read_rdx()?;
-    get_user_name_impl(ctx, name_va, size_va, true)
+    get_user_name(ctx, name_va, size_va, true)
 }
 /// Handles `KERNEL32.dll!GetUserNameA` — return real user name.
 pub fn handle_get_user_name_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let name_va = engine.read_rcx()?;
     let size_va = engine.read_rdx()?;
-    get_user_name_impl(ctx, name_va, size_va, false)
+    get_user_name(ctx, name_va, size_va, false)
 }
 /// Handles `KERNEL32.dll!QueryFullProcessImageNameW` — return main module path.
 pub fn handle_query_full_process_image_name_w(
@@ -234,7 +235,7 @@ pub fn handle_query_full_process_image_name_w(
     engine.mem_read(size_va, &mut size_buf)?;
     let name_cap = u64::from(u32::from_le_bytes(size_buf));
     let path = state.process.main_module_path.clone();
-    let written = write_mock_string_w(engine, state, &path, name_va, name_cap)?;
+    let written = write_capped_string_w(engine, state, &path, name_va, name_cap)?;
     if written == 0 {
         return ctx.finish(0);
     }
@@ -261,7 +262,7 @@ pub fn handle_query_full_process_image_name_a(
     engine.mem_read(size_va, &mut size_buf)?;
     let name_cap = u64::from(u32::from_le_bytes(size_buf));
     let path = state.process.main_module_path.clone();
-    let written = write_mock_string_a(engine, state, &path, name_va, name_cap)?;
+    let written = write_capped_string_a(engine, state, &path, name_va, name_cap)?;
     if written == 0 {
         return ctx.finish(0);
     }
