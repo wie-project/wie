@@ -13,11 +13,11 @@ use crate::capability::PresentAccess;
 use anyhow::Result;
 
 use super::{
-    BN_CLICKED, BS_DEFPUSHBUTTON, BST_FOCUS, BST_PUSHED, CommandPayload, DLGC_BUTTON,
-    DLGC_DEFPUSHBUTTON, DLGC_UNDEFPUSHBUTTON, EN_VSCROLL, GuestCallbackRequest, VK_DOWN, VK_SPACE,
-    VK_UP, WM_COMMAND, WinApiControlSignal, WinApiState, WinMsg, WindowClassIdentifier,
-    find_window, find_window_mut, low_i32, make_command_wparam, read_guest_ansi_lossy,
-    read_guest_utf16_lossy,
+    BN_CLICKED, BS_DEFPUSHBUTTON, BST_FOCUS, BST_PUSHED, BST_UNCHECKED, CommandPayload,
+    DLGC_BUTTON, DLGC_DEFPUSHBUTTON, DLGC_UNDEFPUSHBUTTON, EN_VSCROLL, GuestCallbackRequest,
+    VK_DOWN, VK_SPACE, VK_UP, WM_COMMAND, WinApiControlSignal, WinApiState, WinMsg,
+    WindowClassIdentifier, find_window, find_window_mut, low_i32, make_command_wparam,
+    read_guest_ansi_lossy, read_guest_utf16_lossy,
 };
 use crate::OuterReturn;
 use crate::gdi32::resolve_window_ancestor;
@@ -296,6 +296,7 @@ impl ControlClassKind {
         match self {
             Self::Button => ControlState::Button {
                 default_push: false,
+                checked: BST_UNCHECKED,
                 // A fresh control's content is undefined — the first paint
                 // must cover everything, so the seed is Full (a mutation mark
                 // before the first paint keeps it Full).
@@ -367,6 +368,12 @@ pub enum ControlState {
     Button {
         /// Carries `BS_DEFPUSHBUTTON` — Enter activates it in a dialog.
         default_push: bool,
+        /// The check state (`BM_GETCHECK`/`BM_SETCHECK`):
+        /// `BST_UNCHECKED`/`BST_CHECKED`/`BST_INDETERMINATE`. Seeded 0 and
+        /// written by the check APIs the dialogs use
+        /// (`CheckDlgButton`/`CheckRadioButton`), which is where Wine's common
+        /// dialogs keep their checkbox and radio-group state.
+        checked: u8,
         /// The repaint scope for the next paint (see [`LabelInvalidation`]):
         /// `Clean`/`Full` repaint the whole client, `Rect` only the dirty
         /// sub-rect. Set by the mutating ops (a pressed-state change marks
@@ -621,6 +628,85 @@ impl ControlState {
         if let Self::Button { default_push, .. } = self {
             *default_push = value;
         }
+    }
+}
+
+/// The check state of `hwnd` (`BM_GETCHECK`'s store); `BST_UNCHECKED` for
+/// anything without button state.
+#[must_use]
+pub(crate) fn button_check(state: &WinApiState, hwnd: u64) -> u8 {
+    match control_state(state, hwnd) {
+        Some(ControlState::Button { checked, .. }) => *checked,
+        _ => BST_UNCHECKED,
+    }
+}
+
+/// Write the check state of `hwnd` (`BM_SETCHECK`'s store), invalidating the
+/// control so its next paint reflects it.
+///
+/// The ONE writer behind `BM_SETCHECK`, `CheckDlgButton` and
+/// `CheckRadioButton`: a radio's siblings are cleared by the caller
+/// (`CheckRadioButton`), never here.
+pub(crate) fn set_button_check(state: &mut WinApiState, hwnd: u64, value: u8) {
+    if let ControlState::Button { checked, .. } = control_state_mut(state, hwnd) {
+        *checked = value;
+    }
+    if let Some(window) = find_window_mut(state, hwnd) {
+        window.invalidated = true;
+    }
+}
+
+/// Advance an auto button's check state on activation, before `BN_CLICKED`
+/// goes out, so the parent's handler reads the new state (Windows order).
+///
+/// `BS_AUTOCHECKBOX` toggles, `BS_AUTO3STATE` cycles unchecked → checked →
+/// indeterminate, `BS_AUTORADIOBUTTON` checks itself and clears the other auto
+/// radios of the same parent. Windows scopes that clear to the `WS_GROUP`
+/// group; same-parent is the approximation until a dialog needs two groups.
+fn button_auto_toggle(state: &mut WinApiState, hwnd: u64) {
+    const BS_TYPE_MASK: u32 = 0x0F;
+    const BS_AUTOCHECKBOX: u32 = 0x03;
+    const BS_AUTO3STATE: u32 = 0x06;
+    const BS_AUTORADIOBUTTON: u32 = 0x09;
+    let Some((style, parent)) = find_window(state, hwnd).map(|w| (w.style, w.parent_handle)) else {
+        return;
+    };
+    let current = button_check(state, hwnd);
+    match style & BS_TYPE_MASK {
+        BS_AUTOCHECKBOX => {
+            let next = if current == BST_UNCHECKED {
+                super::BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            };
+            set_button_check(state, hwnd, next);
+        }
+        BS_AUTO3STATE => {
+            let next = match current {
+                BST_UNCHECKED => super::BST_CHECKED,
+                c if c == super::BST_CHECKED => super::BST_INDETERMINATE,
+                _ => BST_UNCHECKED,
+            };
+            set_button_check(state, hwnd, next);
+        }
+        BS_AUTORADIOBUTTON => {
+            let siblings: Vec<u64> = state
+                .window_state()
+                .windows
+                .iter()
+                .filter(|w| {
+                    w.parent_handle == parent
+                        && w.handle.as_u64() != hwnd
+                        && w.style & BS_TYPE_MASK == BS_AUTORADIOBUTTON
+                })
+                .map(|w| w.handle.as_u64())
+                .collect();
+            for sibling in siblings {
+                set_button_check(state, sibling, BST_UNCHECKED);
+            }
+            set_button_check(state, hwnd, super::BST_CHECKED);
+        }
+        _ => {}
     }
 }
 
@@ -881,9 +967,10 @@ impl ControlClassKind {
                     // BN_CLICKED is a BUTTON notification; other pressed
                     // controls (an EDIT mid-drag) must not command the parent.
                     if self == ControlClassKind::Button {
+                        button_auto_toggle(state, hwnd);
                         let id = find_window(state, hwnd).map_or(0, |w| w.menu_handle);
                         let command_wparam = make_command_wparam(id, BN_CLICKED);
-                        return deliver_button_command(engine, state, hwnd, command_wparam);
+                        return deliver_command(state, hwnd, command_wparam);
                     }
                 }
                 // An EDIT's drag session ends on the button-up whether or not
@@ -923,9 +1010,10 @@ impl ControlClassKind {
                         window.flags.remove(WindowFlags::PRESSED);
                     }
                     button_invalidate_pressed(state, hwnd);
+                    button_auto_toggle(state, hwnd);
                     let id = find_window(state, hwnd).map_or(0, |w| w.menu_handle);
                     let command_wparam = make_command_wparam(id, BN_CLICKED);
-                    return deliver_button_command(engine, state, hwnd, command_wparam);
+                    return deliver_command(state, hwnd, command_wparam);
                 }
                 Ok(Some(0))
             }
@@ -935,9 +1023,25 @@ impl ControlClassKind {
                 if let Some(window) = find_window_mut(state, hwnd) {
                     window.flags.remove(WindowFlags::PRESSED);
                 }
+                button_auto_toggle(state, hwnd);
                 let id = find_window(state, hwnd).map_or(0, |w| w.menu_handle);
                 let command_wparam = make_command_wparam(id, BN_CLICKED);
-                deliver_button_command(engine, state, hwnd, command_wparam)
+                deliver_command(state, hwnd, command_wparam)
+            }
+            // BM_SETCHECK: write the check state. A radio's siblings are NOT
+            // cleared here — only `CheckRadioButton` does that, exactly as on
+            // Windows (BM_SETCHECK is per-control).
+            (ControlClassKind::Button, WinMsg::BM_SETCHECK) => {
+                // wParam IS the state (BST_UNCHECKED/CHECKED/INDETERMINATE); a
+                // wider value is not one of the three, so it stores unchecked.
+                let requested = u8::try_from(word_parameter).unwrap_or(BST_UNCHECKED);
+                set_button_check(state, hwnd, requested);
+                Ok(Some(0))
+            }
+            // BM_GETCHECK: the stored check state (BST_UNCHECKED when the
+            // window has no button state).
+            (ControlClassKind::Button, WinMsg::BM_GETCHECK) => {
+                Ok(Some(u64::from(button_check(state, hwnd))))
             }
             // BM_GETSTATE: BST_PUSHED | BST_FOCUS (winuser.h state bits).
             (ControlClassKind::Button, WinMsg::BM_GETSTATE) => {
@@ -1211,7 +1315,7 @@ impl ControlClassKind {
                 let count = write_control_text(engine, unicode, long_parameter, 4096, item)?;
                 Ok(Some(count))
             }
-            (_, WinMsg::WM_COMMAND) => deliver_button_command(engine, state, hwnd, word_parameter),
+            (_, WinMsg::WM_COMMAND) => deliver_command(state, hwnd, word_parameter),
             // Status-bar messages are WM_USER+ offsets (commctrl.h) that
             // `WinMsg` cannot name, so the whole StatusBar kind dispatches
             // here on the raw value. The generic arms above (WM_PAINT,
@@ -1298,34 +1402,6 @@ fn deliver_command(
         }
         current = parent.parent_handle.as_u64();
     }
-}
-
-/// Deliver a push-button `BN_CLICKED` command — or, when the button belongs
-/// to a host-owned modeless dialog (comdlg32 Find/Replace), hand the command
-/// to the host dialog instead of the guest: the handler writes the
-/// `FINDREPLACE` struct back and posts `FINDMSGSTRING`.
-///
-/// Split from [`deliver_command`] because the host dialog needs the engine
-/// for its guest-memory write-back, and `deliver_command` is also called from
-/// engine-less sites (the EDIT `EN_*` notifications in `edit.rs`). The find
-/// dialog's buttons are direct children, so only the direct parent is tested.
-fn deliver_button_command(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &mut WinApiState,
-    child_hwnd: u64,
-    word_parameter: u64,
-) -> Result<Option<u64>> {
-    let parent_hwnd = find_window(state, child_hwnd).map_or(0, |w| w.parent_handle.as_u64());
-    if parent_hwnd != 0 && crate::comdlg32::is_find_dialog_window(state, parent_hwnd) {
-        return crate::comdlg32::handle_find_dialog_command(
-            engine,
-            state,
-            parent_hwnd,
-            word_parameter,
-            child_hwnd,
-        );
-    }
-    deliver_command(state, child_hwnd, word_parameter)
 }
 
 /// WM_GETTEXTLENGTH: the text length in TCHARs.

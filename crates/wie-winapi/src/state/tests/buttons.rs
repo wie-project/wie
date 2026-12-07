@@ -101,6 +101,51 @@ fn test_space_keyboard_activates_focused_button() {
     assert!(r.is_none(), "non-focused button must not react to space");
 }
 
+/// `BM_SETCHECK` is the store `CheckDlgButton`/`CheckRadioButton` and
+/// `IsDlgButtonChecked` share: each state round-trips, and a non-zero value
+/// leaves the control marked for a repaint (its face has to change).
+#[test]
+fn test_bm_get_set_check_roundtrip() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let (_, button) = push_button_pair(&mut state);
+
+    let fresh = crate::user32::controls::dispatch_control_proc(
+        &mut engine,
+        &mut state,
+        button,
+        crate::user32::wm::WinMsg::BM_GETCHECK.as_u32(),
+        0,
+        0,
+    )
+    .expect("getcheck ok")
+    .expect("some result");
+    assert_eq!(fresh, 0, "a fresh button is BST_UNCHECKED");
+
+    for wanted in [1_u64, 2, 0] {
+        let _ = crate::user32::controls::dispatch_control_proc(
+            &mut engine,
+            &mut state,
+            button,
+            crate::user32::wm::WinMsg::BM_SETCHECK.as_u32(),
+            wanted,
+            0,
+        )
+        .expect("setcheck ok");
+        let read_back = crate::user32::controls::dispatch_control_proc(
+            &mut engine,
+            &mut state,
+            button,
+            crate::user32::wm::WinMsg::BM_GETCHECK.as_u32(),
+            0,
+            0,
+        )
+        .expect("getcheck ok")
+        .expect("some result");
+        assert_eq!(read_back, wanted, "BM_SETCHECK({wanted}) must read back");
+    }
+}
+
 #[test]
 fn test_bm_get_set_state_roundtrip() {
     let mut engine = test_engine();

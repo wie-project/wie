@@ -132,6 +132,10 @@ impl WinMsg {
     pub const EM_GETLIMITTEXT: Self = Self(0x00D5);
     pub const EM_POSFROMCHAR: Self = Self(0x00D6);
     pub const EM_SELECTIONTYPE: Self = Self(0x00E1);
+    /// `BM_GETCHECK`: read the button's check state.
+    pub const BM_GETCHECK: Self = Self(0x00F0);
+    /// `BM_SETCHECK`: write the button's check state.
+    pub const BM_SETCHECK: Self = Self(0x00F1);
     pub const BM_GETSTATE: Self = Self(0x00F2);
     pub const BM_SETSTATE: Self = Self(0x00F3);
     pub const BM_CLICK: Self = Self(0x00F5);
