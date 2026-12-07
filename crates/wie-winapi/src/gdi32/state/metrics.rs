@@ -6,8 +6,8 @@ use crate::handles::Hdc;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::objects::dc_resolved_font;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::kernel32::low_u32;
+use crate::win64_args::{ArgReg, read_arg};
 
 /// Round an `f32` px metric to an `i32`.
 fn round_i32(value: f32) -> i32 {

@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::{Bitmap, Size};
 use crate::guest_memory::with_typed_write;
 use crate::handles::{Hbitmap, Hbrush, Hdc, Hfont, Hpen};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{DisplayMetrics, HandlerContext, WinApiHandlerResult, WinApiState};
 
 mod metrics;

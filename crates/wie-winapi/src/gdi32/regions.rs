@@ -18,10 +18,11 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 
 use crate::gdi32::blit::{IRect, intersect_rect, subtract_rect};
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::Rect;
 use crate::guest_memory::{checked_address, read_i32, with_typed_write};
 use crate::user32::low_i32;
+use crate::win64_args::arg;
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// Region handles start here — disjoint from every other GDI handle range.
@@ -354,10 +355,7 @@ pub fn handle_set_rect_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         read_arg(engine, ArgReg::R9, "SetRectRgn")?,
         "SetRectRgn right",
     )?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for SetRectRgn")?;
-    let bottom = read_i32(engine, checked_address(rsp, 0x28, "SetRectRgn bottom"))
+    let bottom = low_i32(arg(engine, 4)?, "SetRectRgn bottom")
         .context("failed to read SetRectRgn bottom")?;
 
     let mut table = lock_regions();
