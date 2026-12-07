@@ -17,12 +17,6 @@ use clap::Parser;
 use std::io::Write as _;
 use wie_cli::{Cli, run_command, version_text_from_argv};
 
-// mimalloc, not the system malloc: per-thread heaps with no malloc-zone growth
-// (measured on `wie run --gui notepad.exe`: 56 MB vs 57 MB — flat, the MALLOC_*
-// categories collapse but the total does not).
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 fn main() -> Result<()> {
     let env_filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".to_owned());
     if let Err(error) = tracing_subscriber::fmt()
