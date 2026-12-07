@@ -34,6 +34,24 @@ pub fn handle_create_solid_brush(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     ctx.finish(handle.as_u64())
 }
 
+/// Handles `GDI32.dll!CreatePatternBrush` — allocates a brush handle.
+///
+/// The bitmap is not retained — WIE's GDI has no pattern rasteriser — so the
+/// record carries color 0 (black) and a fill with it paints that. Wine's
+/// `comctl32` creates the toolbar background hatch this way and only ever
+/// selects it.
+pub fn handle_create_pattern_brush(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let _bitmap = read_arg(engine, ArgReg::Rcx, "CreatePatternBrush")?;
+
+    let handle = state.gdi_state().alloc_brush(0);
+
+    tracing::debug!(handle = handle.as_u64(), "CreatePatternBrush");
+
+    ctx.finish(handle.as_u64())
+}
+
 /// Handles `GDI32.dll!CreatePen` (object allocated; stroke rendering deferred).
 pub fn handle_create_pen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;

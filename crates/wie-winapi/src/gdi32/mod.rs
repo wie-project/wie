@@ -113,11 +113,15 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createbitmap",
     "createellipticrgn",
     "createpalette",
+    "createpatternbrush",
     "createpolygonrgn",
     "createrectrgn",
     "describepixelformat",
     "enumfontfamiliesexa",
     "enumfontfamiliesexw",
+    "gdialphablend",
+    "gdigradientfill",
+    "gditransparentblt",
     "getdevicegammaramp",
     "getdibits",
     "geticmprofilew",
@@ -178,9 +182,17 @@ pub fn dispatch_gdi32_extra(
         "describepixelformat" => Ok(Some(handle_describe_pixel_format(ctx)?)),
         "swapbuffers" => Ok(Some(handle_swap_buffers(ctx)?)),
         "createbitmap" => Ok(Some(handle_create_bitmap(ctx)?)),
+        "createpatternbrush" => Ok(Some(handle_create_pattern_brush(ctx)?)),
         "setdevicegammaramp" => Ok(Some(handle_set_device_gamma_ramp(ctx)?)),
         "getdevicegammaramp" => Ok(Some(handle_get_device_gamma_ramp(ctx)?)),
         "geticmprofilew" => Ok(Some(handle_get_icm_profile_w(ctx)?)),
+        // The three MSIMG32 exports are GDI32's in real Windows, and Wine's
+        // `msimg32.dll` is a forwarder to exactly these names: a guest that
+        // loads it reaches the forward target, so the compositing that
+        // `crate::msimg32` already does must answer here too.
+        "gdialphablend" => crate::msimg32::dispatch_msimg32(ctx, "alphablend"),
+        "gdigradientfill" => crate::msimg32::dispatch_msimg32(ctx, "gradientfill"),
+        "gditransparentblt" => crate::msimg32::dispatch_msimg32(ctx, "transparentblt"),
         _ => Ok(None),
     }
 }
