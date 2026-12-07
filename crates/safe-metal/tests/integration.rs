@@ -510,3 +510,80 @@ fn blit_reads_a_private_render_target() {
         );
     }
 }
+
+/// (e) Upload a BC1 block through the compressed path and sample it: the
+/// texture-compression code and the shader's texture fetch have to agree on
+/// what a block means.
+#[test]
+fn bc1_texture_samples_a_solid_block() {
+    let Some(device) = device() else {
+        return;
+    };
+    if !device.supports_bc_texture_compression() {
+        return;
+    }
+    let source = Texture::new(
+        &device,
+        &TextureDescriptor::new(8, 8, PixelFormat::Bc1Rgba)
+            .with_storage_mode(TextureStorage::Shared)
+            .with_usage(TextureUsage::SHADER_READ),
+    )
+    .expect("a sampleable BC1 texture");
+    // One BC1 block: colour 0 and colour 1 are both 0xF800, RGB565 for pure
+    // red, and every index selects colour 0 — so all 16 texels of the block
+    // decode to opaque red. Four of them tile the 8x8 level; a block row is
+    // two blocks, 16 bytes.
+    let block: [u8; 8] = [0x00, 0xf8, 0x00, 0xf8, 0x00, 0x00, 0x00, 0x00];
+    let blocks = [block; 4].concat();
+    source
+        .replace_region(0, 0, 0, 8, 8, &blocks, 16)
+        .expect("a 2x2 block upload");
+
+    let sampler = SamplerState::new(&device, &SamplerDescriptor::new()).expect("a nearest sampler");
+    let target = render_target(&device, PixelFormat::Bgra8Unorm);
+    let compiled = library(&device, QUAD_SHADER);
+    let pipeline = RenderPipelineState::new(
+        &device,
+        &RenderPipelineDescriptor::new(
+            compiled
+                .function("quad_vertex")
+                .expect("vertex entry point"),
+        )
+        .with_fragment_function(
+            compiled
+                .function("quad_fragment")
+                .expect("fragment entry point"),
+        )
+        .with_color_attachment(0, PipelineColorAttachment::new(PixelFormat::Bgra8Unorm)),
+    )
+    .expect("a pipeline for the target format");
+
+    let command_buffer = command_buffer(&device);
+    {
+        let pass = clear_pass(&target, [0.0, 0.0, 0.0, 0.0]);
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
+        encoder.set_pipeline(&pipeline).expect("pipeline");
+        encoder
+            .set_fragment_texture(0, &source)
+            .expect("texture slot in range");
+        encoder
+            .set_fragment_sampler(0, &sampler)
+            .expect("sampler slot in range");
+        encoder
+            .draw_primitives(PrimitiveType::TriangleStrip, 0, 4, 1, 0)
+            .expect("draw");
+        encoder.end();
+    }
+    submit(command_buffer);
+
+    let pixels = read_pixels(&target);
+    let centre = pixel(&pixels, WIDTH / 2, HEIGHT / 2);
+    // The block decodes to 8-bit red, so the target holds BGRA (0, 0, 255, 255);
+    // texture filtering and the 565 decode are allowed one unit of slop.
+    for (channel, expected) in centre.iter().zip([0u8, 0, 255, 255]) {
+        assert!(
+            channel.abs_diff(expected) <= 1,
+            "the sampled BC1 block is red, got {centre:?}"
+        );
+    }
+}

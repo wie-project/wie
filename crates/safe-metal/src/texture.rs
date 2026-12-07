@@ -127,6 +127,16 @@ impl PixelFormat {
         self.row_layout(width, 1).0
     }
 
+    /// Rows Metal reads or writes for a region `height` pixels tall: the pixel
+    /// height itself, or the number of block rows for a block-compressed
+    /// format, where a partial block still occupies a whole block row.
+    pub fn row_count(self, height: u32) -> u32 {
+        match self.block_dimensions() {
+            Some((_, block_h)) => height.div_ceil(block_h),
+            None => height,
+        }
+    }
+
     /// `(bytes per row, rows)` Metal reads or writes for a `width`×`height`
     /// region of this format.
     ///
@@ -1060,6 +1070,79 @@ mod tests {
             .get_bytes(0, 4, 4, 2, 2, &mut readback, 8)
             .expect("the rounded block");
         assert_eq!(readback, [0x22; 8]);
+    }
+
+    /// Four distinct blocks of `block_bytes` bytes, so an upload that reorders,
+    /// truncates or pads them is visible in the comparison.
+    fn blocks(block_bytes: usize) -> Vec<u8> {
+        (0..4 * block_bytes)
+            .map(|index| u8::try_from(index + 1).unwrap_or(0))
+            .collect()
+    }
+
+    #[test]
+    fn compressed_textures_round_trip_four_blocks() {
+        let Some(device) = device() else {
+            return;
+        };
+        if !device.supports_bc_texture_compression() {
+            return;
+        }
+        // An 8x8 level is 2x2 blocks: 32 bytes of BC1 at 16 bytes per block
+        // row, 64 bytes of BC3 at 32.
+        for (format, bytes_per_row) in [(PixelFormat::Bc1Rgba, 16u32), (PixelFormat::Bc3Rgba, 32)] {
+            let block_bytes = usize::try_from(format.bytes_per_block().expect("a BC format"))
+                .expect("block size fits usize");
+            let uploaded = blocks(block_bytes);
+            let texture = Texture::new(&device, &TextureDescriptor::new(8, 8, format))
+                .expect("a shared block-compressed texture");
+            texture
+                .replace_region(0, 0, 0, 8, 8, &uploaded, bytes_per_row)
+                .expect("2x2 blocks fit an 8x8 level");
+
+            let mut readback = vec![0u8; uploaded.len() + 16];
+            texture
+                .get_bytes(0, 0, 0, 8, 8, &mut readback, bytes_per_row)
+                .expect("the whole base level");
+            assert_eq!(
+                &readback[..uploaded.len()],
+                &uploaded[..],
+                "{format:?} round-trips every block byte-exact"
+            );
+            assert!(
+                readback[uploaded.len()..].iter().all(|byte| *byte == 0),
+                "{format:?} wrote no further than the blocks it was given"
+            );
+
+            // A block-compressed region starts on a block boundary and covers
+            // whole blocks, so an origin inside a block is an argument error and
+            // a slice too short for its block rows is out of bounds.
+            assert!(matches!(
+                texture.replace_region(0, 2, 0, 4, 4, &uploaded, bytes_per_row),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                texture.replace_region(0, 0, 2, 4, 4, &uploaded, bytes_per_row),
+                Err(Error::InvalidArgument(_))
+            ));
+            let short = &uploaded[..uploaded.len() - 1];
+            assert!(matches!(
+                texture.replace_region(0, 0, 0, 8, 8, short, bytes_per_row),
+                Err(Error::OutOfBounds { .. })
+            ));
+            assert!(matches!(
+                texture.get_bytes(
+                    0,
+                    0,
+                    0,
+                    8,
+                    8,
+                    &mut readback[..uploaded.len() - 1],
+                    bytes_per_row
+                ),
+                Err(Error::OutOfBounds { .. })
+            ));
+        }
     }
 
     #[test]

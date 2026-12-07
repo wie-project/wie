@@ -70,8 +70,9 @@ impl BlitEncoder<'_> {
     /// Copy a rectangle of pixels from a buffer into `mip` of a texture.
     ///
     /// `bytes_per_row` is the source pitch: at least one row of the region
-    /// (`size.width` texels, or `size.width / 4` blocks for a BC format) and
-    /// the source is checked for `bytes_per_row * size.height` bytes.
+    /// (`size.width` texels, or `size.width / 4` blocks for a BC format). The
+    /// source is checked for `bytes_per_row * rows`, where a block-compressed
+    /// region has one row per block row rather than per pixel row.
     #[expect(
         clippy::too_many_arguments,
         reason = "one parameter per Metal copy argument; bundling hides the mapping"
@@ -88,12 +89,13 @@ impl BlitEncoder<'_> {
     ) -> Result<()> {
         check_region("blit texture region", dst, mip, origin, size)?;
         let row_bytes = row_bytes(dst.pixel_format(), as_u64(size.width))?;
+        let rows = rows(dst.pixel_format(), size.height)?;
         let bytes_per_image = check_pitched_buffer(
             "blit source buffer",
             src,
             src_offset,
             bytes_per_row,
-            size,
+            rows,
             row_bytes,
         )?;
         self.encode_buffer_to_texture(
@@ -128,12 +130,13 @@ impl BlitEncoder<'_> {
     ) -> Result<()> {
         check_region("blit texture region", src, mip, origin, size)?;
         let row_bytes = row_bytes(src.pixel_format(), as_u64(size.width))?;
+        let rows = rows(src.pixel_format(), size.height)?;
         let bytes_per_image = check_pitched_buffer(
             "blit destination buffer",
             dst,
             dst_offset,
             bytes_per_row,
-            size,
+            rows,
             row_bytes,
         )?;
         self.encode_texture_to_buffer(
@@ -395,6 +398,17 @@ fn row_bytes(format: PixelFormat, width: u64) -> Result<u64> {
     Ok(u64::from(format.min_bytes_per_row(width)))
 }
 
+/// Rows a `height`-pixel-tall region occupies in `format`: one per pixel, or
+/// one per block row when the format is block-compressed.
+///
+/// The layout lives in [`crate::texture`], so the pitch a blit expects and the
+/// one a CPU texture copy accepts cannot disagree.
+fn rows(format: PixelFormat, height: usize) -> Result<u64> {
+    let height = u32::try_from(height)
+        .map_err(|_| Error::Unsupported("blit region height exceeds 2^32 pixels"))?;
+    Ok(u64::from(format.row_count(height)))
+}
+
 /// Validate a pixel region against `texture`'s `mip` level.
 fn check_region(
     what: &'static str,
@@ -440,12 +454,16 @@ fn level_size(texture: &Texture, mip: u32) -> (u64, u64) {
 
 /// Validate the pitched side of a buffer copy and return its padded size, the
 /// `bytesPerImage` Metal expects.
+///
+/// `rows` is the number of rows of `bytes_per_row` bytes the copy touches, which
+/// is the region height for an uncompressed format and the block-row count for
+/// a compressed one.
 fn check_pitched_buffer(
     what: &'static str,
     buffer: &Buffer,
     offset: u64,
     bytes_per_row: u64,
-    size: MTLSize,
+    rows: u64,
     row_bytes: u64,
 ) -> Result<u64> {
     if bytes_per_row < row_bytes {
@@ -454,7 +472,7 @@ fn check_pitched_buffer(
         ));
     }
     let total = bytes_per_row
-        .checked_mul(as_u64(size.height))
+        .checked_mul(rows)
         .ok_or(Error::InvalidArgument("blit buffer region overflows"))?;
     check_range(what, offset, total, buffer.len())?;
     Ok(total)
@@ -694,6 +712,142 @@ mod tests {
         assert!(matches!(
             blit.copy_texture_to_buffer(&target, 3, zero, full, &src, 0, 16),
             Err(Error::OutOfBounds { .. })
+        ));
+    }
+
+    /// Four distinct blocks of `block_bytes` bytes, so a blit that reorders,
+    /// truncates or pads them is visible in the comparison.
+    fn blocks(block_bytes: usize) -> Vec<u8> {
+        (0..4 * block_bytes)
+            .map(|index| u8::try_from(index + 1).unwrap_or(0))
+            .collect()
+    }
+
+    #[test]
+    fn compressed_textures_blit_through_a_buffer() {
+        let Some(device) = device() else {
+            return;
+        };
+        if !device.supports_bc_texture_compression() {
+            return;
+        }
+        // An 8x8 level is 2x2 blocks, so the buffer holds two block rows.
+        for (format, bytes_per_row) in [(PixelFormat::Bc1Rgba, 16u64), (PixelFormat::Bc3Rgba, 32)] {
+            let Some(command_buffer) = command_buffer(&device) else {
+                return;
+            };
+            let block_bytes = usize::try_from(format.bytes_per_block().expect("a BC format"))
+                .expect("block size fits usize");
+            let uploaded = blocks(block_bytes);
+            let Some(src) = texture(&device, 8, 8, format) else {
+                return;
+            };
+            let Some(dst) = texture(&device, 8, 8, format) else {
+                return;
+            };
+            src.replace_region(
+                0,
+                0,
+                0,
+                8,
+                8,
+                &uploaded,
+                u32::try_from(bytes_per_row).unwrap(),
+            )
+            .expect("2x2 blocks fit an 8x8 level");
+            let pitched = Buffer::new(&device, bytes_per_row * 2, StorageMode::Shared).unwrap();
+            let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+            let size = MTLSize {
+                width: 8,
+                height: 8,
+                depth: 1,
+            };
+            let blit = begin(&command_buffer).unwrap();
+            blit.copy_texture_to_buffer(&src, 0, origin, size, &pitched, 0, bytes_per_row)
+                .expect("a block-compressed readback");
+            blit.copy_buffer_to_texture(&pitched, 0, bytes_per_row, &dst, 0, origin, size)
+                .expect("a block-compressed upload");
+            blit.end();
+            assert!(commit_ok(command_buffer), "Metal reported a blit error");
+
+            // The two copies address exactly two block rows.
+            let mut out = vec![0u8; usize::try_from(bytes_per_row * 2).unwrap()];
+            pitched.read(0, &mut out).unwrap();
+            assert_eq!(
+                out, uploaded,
+                "{format:?} blit through a buffer keeps every block"
+            );
+
+            // And the texture the blocks were copied back into holds them too.
+            let mut back = vec![0u8; uploaded.len()];
+            dst.get_bytes(
+                0,
+                0,
+                0,
+                8,
+                8,
+                &mut back,
+                u32::try_from(bytes_per_row).unwrap(),
+            )
+            .expect("a readback of the destination level");
+            assert_eq!(back, uploaded, "{format:?} keeps the blocks it received");
+        }
+    }
+
+    #[test]
+    fn compressed_blit_regions_are_block_aligned_and_pitched() {
+        let Some(device) = device() else {
+            return;
+        };
+        if !device.supports_bc_texture_compression() {
+            return;
+        }
+        let Some(command_buffer) = command_buffer(&device) else {
+            return;
+        };
+        let Some(target) = texture(&device, 8, 8, PixelFormat::Bc1Rgba) else {
+            return;
+        };
+        let buffer = Buffer::new(&device, 32, StorageMode::Shared).unwrap();
+        let blit = begin(&command_buffer).unwrap();
+        let zero = MTLOrigin { x: 0, y: 0, z: 0 };
+        let block_row = MTLSize {
+            width: 4,
+            height: 4,
+            depth: 1,
+        };
+        // One 4x4 block is 8 bytes, and an 8-pixel-wide block row is 16.
+        blit.copy_buffer_to_texture(&buffer, 0, 8, &target, 0, zero, block_row)
+            .expect("one block fits");
+        assert!(matches!(
+            blit.copy_buffer_to_texture(&buffer, 0, 4, &target, 0, zero, block_row),
+            Err(Error::InvalidArgument(_))
+        ));
+        // A pitch that looks fine for the width still runs past the buffer: two
+        // block rows of 16 bytes is 32 bytes, a pitch of 32 is 64.
+        let full = MTLSize {
+            width: 8,
+            height: 8,
+            depth: 1,
+        };
+        assert!(matches!(
+            blit.copy_buffer_to_texture(&buffer, 0, 32, &target, 0, zero, full),
+            Err(Error::OutOfBounds { limit: 32, .. })
+        ));
+        // Regions inside a block are not addressable.
+        let misaligned = MTLOrigin { x: 2, y: 0, z: 0 };
+        assert!(matches!(
+            blit.copy_texture_to_buffer(&target, 0, misaligned, block_row, &buffer, 0, 8),
+            Err(Error::InvalidArgument(_))
+        ));
+        let half_block = MTLSize {
+            width: 2,
+            height: 2,
+            depth: 1,
+        };
+        assert!(matches!(
+            blit.copy_texture_to_buffer(&target, 0, zero, half_block, &buffer, 0, 8),
+            Err(Error::InvalidArgument(_))
         ));
     }
 
