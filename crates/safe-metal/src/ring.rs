@@ -1,1 +1,361 @@
 //! A per-frame ring allocator over a shared buffer.
+//!
+//! One [`StorageMode::Shared`] buffer holds `frames` equal regions. A renderer
+//! keeps `frames` in flight (see [`crate::command::FramesInFlight`]), calls
+//! [`RingBuffer::begin_frame`] with the slot whose GPU work has finished, and
+//! bumps constant data into that slot's region for the frame it is recording.
+//! Reusing a slot only after its command buffer completed is what keeps a CPU
+//! write from racing a GPU read; see the [`crate::buffer`] module docs.
+//!
+//! # Growth
+//!
+//! A frame that overflows its region makes the ring allocate a **new** buffer
+//! with twice the region size and carry the live part of the current region
+//! over, so offsets handed out earlier in the same frame still address the same
+//! bytes. The old buffer is kept alive — command buffers already committed point
+//! into it — until every slot has begun once more, i.e. until `frames` calls to
+//! [`RingBuffer::begin_frame`] have happened, which is exactly when the GPU work
+//! that could still read it has drained. The region size never shrinks for the
+//! life of the ring.
+
+use bytemuck::Pod;
+
+use crate::buffer::{Buffer, StorageMode};
+use crate::device::Device;
+use crate::error::{Error, Result};
+
+/// Where one allocation landed: bind `ring.buffer()` at `offset` for `len`
+/// bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RingAlloc {
+    /// Byte offset inside [`RingBuffer::buffer`].
+    pub offset: u64,
+    /// Length in bytes.
+    pub len: u64,
+}
+
+/// A `frames`-way ring of shared-buffer regions, one region per frame in
+/// flight.
+pub struct RingBuffer {
+    device: Device,
+    frames: usize,
+    /// Bytes per frame region. Doubles on overflow, never shrinks.
+    region_bytes: u64,
+    /// The buffer holding every region: `frames * region_bytes` bytes.
+    buffer: Buffer,
+    /// Frame slot whose region `used` is measured in.
+    slot: usize,
+    /// Bytes handed out inside the current region.
+    used: u64,
+    /// Buffers the GPU may still read, tagged with the `frames_begun` counter at
+    /// retirement. Released once every slot has begun again.
+    retired: Vec<(u64, Buffer)>,
+    /// Count of [`RingBuffer::begin_frame`] calls, for the retirement window.
+    frames_begun: u64,
+}
+
+impl RingBuffer {
+    /// Allocate a ring with `frames` regions of `bytes_per_frame` bytes each.
+    pub fn new(device: &Device, bytes_per_frame: u64, frames: usize) -> Result<Self> {
+        if bytes_per_frame == 0 {
+            return Err(Error::InvalidArgument("ring frame size must be non-zero"));
+        }
+        if frames == 0 {
+            return Err(Error::InvalidArgument("ring needs at least one frame"));
+        }
+        let buffer = Buffer::new(
+            device,
+            total_bytes(bytes_per_frame, frames)?,
+            StorageMode::Shared,
+        )?;
+        Ok(Self {
+            device: device.clone(),
+            frames,
+            region_bytes: bytes_per_frame,
+            buffer,
+            slot: 0,
+            used: 0,
+            retired: Vec::new(),
+            frames_begun: 0,
+        })
+    }
+
+    /// Reset the ring to `slot`, the frame whose GPU work finished.
+    ///
+    /// Also releases buffers retired long enough ago that no in-flight command
+    /// buffer can still reference them.
+    pub fn begin_frame(&mut self, slot: usize) -> Result<()> {
+        let frames = as_u64(self.frames)?;
+        if as_u64(slot)? >= frames {
+            return Err(Error::OutOfBounds {
+                what: "ring frame slot",
+                start: as_u64(slot)?,
+                len: 1,
+                limit: frames,
+            });
+        }
+        self.slot = slot;
+        self.used = 0;
+        self.frames_begun = self.frames_begun.saturating_add(1);
+        self.retired
+            .retain(|(retired_at, _)| self.frames_begun.saturating_sub(*retired_at) < frames);
+        Ok(())
+    }
+
+    /// Copy `data` into the current region, starting at the next offset that is
+    /// a multiple of `align`, and describe where it landed.
+    ///
+    /// `align` must be a non-zero power of two; Metal wants 256 for constant
+    /// buffers, and the ring does not silently round up to that because vertex
+    /// and index data do not need it.
+    pub fn alloc<T: Pod>(&mut self, data: &[T], align: u64) -> Result<RingAlloc> {
+        if align == 0 || !align.is_power_of_two() {
+            return Err(Error::InvalidArgument(
+                "ring allocation alignment must be a non-zero power of two",
+            ));
+        }
+        let bytes = bytemuck::cast_slice(data);
+        let len = as_u64(bytes.len())?;
+        let mut offset = round_up(self.used, align)?;
+        while !fits(offset, len, self.region_bytes) {
+            self.grow(align, len)?;
+            offset = round_up(self.used, align)?;
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| overflow(offset, len))?;
+        self.used = end;
+        let landed = RingAlloc {
+            offset: self
+                .region_start(self.region_bytes)?
+                .checked_add(offset)
+                .ok_or_else(|| overflow(offset, len))?,
+            len,
+        };
+        if len > 0 {
+            self.buffer.write::<u8>(landed.offset, bytes)?;
+        }
+        Ok(landed)
+    }
+
+    /// The buffer every allocation points into. Bind it together with
+    /// [`RingAlloc::offset`].
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// Double the region size until `offset + len` fits, then move to a new
+    /// buffer, carrying the live part of the current region across.
+    fn grow(&mut self, align: u64, len: u64) -> Result<()> {
+        let mut region_bytes = self.region_bytes;
+        loop {
+            region_bytes = region_bytes
+                .checked_mul(2)
+                .ok_or_else(|| overflow(self.used, len))?;
+            if fits(round_up(self.used, align)?, len, region_bytes) {
+                break;
+            }
+        }
+        let new_buffer = Buffer::new(
+            &self.device,
+            total_bytes(region_bytes, self.frames)?,
+            StorageMode::Shared,
+        )?;
+        if self.used > 0 {
+            let old_start = self.region_start(self.region_bytes)?;
+            let new_start = self.region_start(region_bytes)?;
+            let mut scratch = Vec::new();
+            scratch
+                .try_reserve_exact(as_usize(self.used)?)
+                .map_err(|_| Error::Creation("ring growth scratch"))?;
+            scratch.resize(as_usize(self.used)?, 0);
+            self.buffer.read::<u8>(old_start, &mut scratch)?;
+            new_buffer.write::<u8>(new_start, &scratch)?;
+        }
+        let old = std::mem::replace(&mut self.buffer, new_buffer);
+        self.region_bytes = region_bytes;
+        self.retired.push((self.frames_begun, old));
+        Ok(())
+    }
+
+    /// Byte offset of `slot`'s region in a buffer with `region_bytes` per frame.
+    fn region_start(&self, region_bytes: u64) -> Result<u64> {
+        let slot = as_u64(self.slot)?;
+        slot.checked_mul(region_bytes)
+            .ok_or_else(|| overflow(slot, region_bytes))
+    }
+}
+
+impl std::fmt::Debug for RingBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingBuffer")
+            .field("frames", &self.frames)
+            .field("region_bytes", &self.region_bytes)
+            .field("slot", &self.slot)
+            .field("used", &self.used)
+            .field("retired", &self.retired.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether `offset..offset + len` fits in a region of `region_bytes`.
+fn fits(offset: u64, len: u64, region_bytes: u64) -> bool {
+    match offset.checked_add(len) {
+        Some(end) => end <= region_bytes,
+        None => false,
+    }
+}
+
+fn round_up(value: u64, align: u64) -> Result<u64> {
+    let padded = value
+        .checked_add(align - 1)
+        .ok_or_else(|| overflow(value, align))?;
+    padded
+        .checked_div(align)
+        .and_then(|blocks| blocks.checked_mul(align))
+        .ok_or_else(|| overflow(value, align))
+}
+
+fn total_bytes(region_bytes: u64, frames: usize) -> Result<u64> {
+    let frames = as_u64(frames)?;
+    region_bytes
+        .checked_mul(frames)
+        .ok_or_else(|| overflow(region_bytes, frames))
+}
+
+fn overflow(start: u64, len: u64) -> Error {
+    Error::OutOfBounds {
+        what: "ring allocation",
+        start,
+        len,
+        limit: u64::MAX,
+    }
+}
+
+fn as_u64(value: usize) -> Result<u64> {
+    u64::try_from(value).map_err(|_| Error::InvalidArgument("size exceeds u64"))
+}
+
+fn as_usize(value: u64) -> Result<usize> {
+    usize::try_from(value)
+        .map_err(|_| Error::InvalidArgument("size does not fit the platform's NSUInteger"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device() -> Option<Device> {
+        Device::system_default().ok()
+    }
+
+    fn read_back(ring: &RingBuffer, alloc: RingAlloc) -> Vec<u8> {
+        let mut out = vec![0u8; usize::try_from(alloc.len).unwrap()];
+        ring.buffer().read(alloc.offset, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn allocates_on_256_byte_boundaries() {
+        let Some(device) = device() else {
+            return;
+        };
+        let mut ring = RingBuffer::new(&device, 1024, 3).unwrap();
+        ring.begin_frame(0).unwrap();
+        let first = ring.alloc(&[1u8; 4], 256).unwrap();
+        let second = ring.alloc(&[2u8; 4], 256).unwrap();
+        let third = ring.alloc(&[3u8; 4], 256).unwrap();
+        assert_eq!(first.offset, 0);
+        assert_eq!(second.offset, 256);
+        assert_eq!(third.offset, 512);
+        assert_eq!(read_back(&ring, first), [1u8; 4]);
+        assert_eq!(read_back(&ring, third), [3u8; 4]);
+    }
+
+    #[test]
+    fn begin_frame_resets_the_slot_cursor() {
+        let Some(device) = device() else {
+            return;
+        };
+        let mut ring = RingBuffer::new(&device, 1024, 3).unwrap();
+        ring.begin_frame(1).unwrap();
+        let first = ring.alloc(&[9u8; 8], 256).unwrap();
+        assert_eq!(first.offset, 1024);
+        ring.begin_frame(1).unwrap();
+        let reused = ring.alloc(&[9u8; 8], 256).unwrap();
+        assert_eq!(reused.offset, 1024);
+        ring.begin_frame(2).unwrap();
+        let other_slot = ring.alloc(&[9u8; 8], 256).unwrap();
+        assert_eq!(other_slot.offset, 2048);
+    }
+
+    #[test]
+    fn growth_doubles_and_keeps_earlier_allocation_readable() {
+        let Some(device) = device() else {
+            return;
+        };
+        let mut ring = RingBuffer::new(&device, 256, 2).unwrap();
+        assert_eq!(ring.buffer().len(), 512);
+        ring.begin_frame(0).unwrap();
+        let small = ring.alloc(&[7u8; 16], 256).unwrap();
+        assert_eq!(small.offset, 0);
+        let big = ring.alloc(&[0u8; 512], 256).unwrap();
+        assert_eq!(ring.buffer().len(), 2048);
+        assert_eq!(big.offset, 256);
+        assert_eq!(big.len, 512);
+        assert_eq!(read_back(&ring, small), [7u8; 16]);
+        assert_eq!(read_back(&ring, big), vec![0u8; 512]);
+    }
+
+    #[test]
+    fn growth_never_shrinks() {
+        let Some(device) = device() else {
+            return;
+        };
+        let mut ring = RingBuffer::new(&device, 256, 2).unwrap();
+        ring.begin_frame(0).unwrap();
+        ring.alloc(&[0u8; 1024], 256).unwrap();
+        let grown = ring.buffer().len();
+        ring.begin_frame(1).unwrap();
+        ring.alloc(&[0u8; 8], 256).unwrap();
+        assert_eq!(ring.buffer().len(), grown);
+    }
+
+    #[test]
+    fn slot_out_of_range_is_rejected() {
+        let Some(device) = device() else {
+            return;
+        };
+        let mut ring = RingBuffer::new(&device, 256, 2).unwrap();
+        assert!(matches!(
+            ring.begin_frame(2),
+            Err(Error::OutOfBounds { limit: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn bad_alignment_is_rejected() {
+        let Some(device) = device() else {
+            return;
+        };
+        let mut ring = RingBuffer::new(&device, 256, 2).unwrap();
+        ring.begin_frame(0).unwrap();
+        assert!(matches!(
+            ring.alloc(&[0u8; 4], 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ring.alloc(&[0u8; 4], 3),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn empty_ring_arguments_are_rejected() {
+        let Some(device) = device() else {
+            return;
+        };
+        assert!(RingBuffer::new(&device, 0, 2).is_err());
+        assert!(RingBuffer::new(&device, 256, 0).is_err());
+    }
+}
