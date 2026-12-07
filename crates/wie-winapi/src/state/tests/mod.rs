@@ -18,8 +18,7 @@ use crate::sync_obj::SyncState;
 use crate::thread::{PRIMARY_THREAD_ID, ThreadState};
 use crate::vfs::VolumeConfig;
 use crate::{
-    advapi32, comctl32, comdlg32, d3d9, dbghelp, dll_loader, gdi32, imm32, kernel32, ole32,
-    oleaut32, present, setupapi, shell32, user32, winhttp, winmm,
+    advapi32, d3d9, dll_loader, gdi32, imm32, kernel32, present, setupapi, user32, winhttp, winmm,
 };
 
 const STACK_VA: u64 = 0x100_0000;
@@ -706,7 +705,6 @@ const D3DPT_TRIANGLELIST: u32 = 4;
 
 mod accelerators;
 mod buttons;
-mod common_dialogs;
 mod d3d9_state_tests;
 mod d3d9_tests;
 mod d3d9_texture_tests;
@@ -728,16 +726,15 @@ mod listbox;
 mod menu;
 mod message_box;
 mod modal_frame;
-mod ole_auto;
 mod persist_dirty;
 mod phase2_stubs;
 mod phase3_stubs;
 mod registry;
 mod repaint;
+mod resource_tests;
 mod sdl2_tests;
 mod seh_dispatch;
 mod setfont;
-mod shell;
 mod status_bar;
 mod subclass;
 mod thread_last_error;
