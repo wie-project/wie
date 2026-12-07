@@ -1,6 +1,6 @@
 # The GUI subsystem
 
-WIE's GUI is a two-world system. **Guest-side** (`wie-winapi`/user32 + gdi32 + comdlg32): windows, controls, messages, and dialogs are modelled as real host objects, painted into a shared top-level framebuffer. **Host-side** (`wie-cli`/gui): winit windows, a wgpu (Metal) presenter, the macOS menu bar (muda), and native dialogs (rfd). The two worlds meet at the **presentation pipeline** — a pull-based repaint system built around content revisions.
+WIE's GUI is a two-world system. **Guest-side** (`wie-winapi`/user32 + gdi32): windows, controls, messages, and dialogs are modelled as real host objects, painted into a shared top-level framebuffer. **Host-side** (`wie-cli`/gui): winit windows, a wgpu (Metal) presenter, the macOS menu bar (muda), and native dialogs (rfd). The two worlds meet at the **presentation pipeline** — a pull-based repaint system built around content revisions.
 
 ## The window and control model
 
@@ -70,7 +70,10 @@ sequenceDiagram
 
 `CreateDialogParamA/W` resolves the template (`resolve_template` → `wie-pe`'s `DLGTEMPLATEEX` walker), builds the dialog window + children, and seeds the subtree invalidated. `paint_dialog` fills `DIALOG_BG` (0xF0F0F0) clipped around direct children and strokes a 1 px border. `EndDialog` writes the result to a guest memory slot, posts `WM_QUIT` (the in-guest `DialogBoxParam` stub loop reads the slot), removes the subtree, and invalidates the owner with `ERASE_BACKGROUND` so the next cycle erases the dialog region.
 
-The **modeless Find/Replace dialog** is entirely host-side (`comdlg32/find.rs`): a "FindDialog" window with no guest dialog proc, `is_find_dialog_window` routing its WM_PAINT to `paint_dialog`, and button commands handled in Rust (posting FINDMSGSTRING to the guest).
+The **common dialogs** are not host-side at all any more: `comdlg32.dll` is Wine's PE
+build, so `GetOpenFileName`, `ChooseFont`, `FindText`/`ReplaceText` and `PrintDlg`
+run as guest code that builds its dialogs through `CreateDialogIndirectParam*` and
+paints them through the same dialog machinery every other dialog uses.
 
 ## Native bridges
 
