@@ -43,8 +43,9 @@ use crate::user32::controls::paint::fill_rect_clipped;
 /// The window geometry an EDIT's invalidation math needs: its text, client
 /// size, and creation style (`None` when the window is gone).
 fn edit_geometry(state: &WinApiState, hwnd: u64) -> Option<(String, i32, i32, u32)> {
-    state.try_window_state().and_then(|ws| {
-        ws.windows
+    state.try_window_state().and_then(|window_state| {
+        window_state
+            .windows
             .iter()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
             .map(|w| (w.control_text.clone(), w.width, w.height, w.style))
@@ -53,7 +54,7 @@ fn edit_geometry(state: &WinApiState, hwnd: u64) -> Option<(String, i32, i32, u3
 
 /// The caret character index of `hwnd`'s EDIT state (0 when never touched).
 #[must_use]
-fn edit_caret_of(state: &WinApiState, hwnd: u64) -> usize {
+fn edit_caret_index(state: &WinApiState, hwnd: u64) -> usize {
     match control_state(state, hwnd) {
         Some(ControlState::Edit { caret, .. }) => *caret,
         _ => 0,
@@ -218,14 +219,14 @@ pub(super) fn edit_invalidate_rows(
     hi: usize,
     wrap_width: i32,
 ) {
-    let ws = state.window_state();
-    let style = ws
+    let window_state = state.window_state();
+    let style = window_state
         .windows
         .iter()
         .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
         .map_or(0, |w| w.style);
     let ControlState::Edit { invalid_rows, .. } =
-        edit_state_mut(&mut ws.control_states, hwnd, style)
+        edit_state_mut(&mut window_state.control_states, hwnd, style)
     else {
         return;
     };
@@ -303,7 +304,7 @@ pub(super) fn edit_invalidate_span(state: &mut WinApiState, hwnd: u64, lo: usize
         match &key_and_resolved {
             Some((key, resolved)) => {
                 let line_h = resolved.line_height();
-                let caret = edit_caret_of(state, hwnd);
+                let caret = edit_caret_index(state, hwnd);
                 let wrap = edit_wrap_from_style(style);
                 let advance = &mut |ch: char| font_engine.char_advance(resolved, key, ch);
                 let area = edit_text_area(&text, width, height, line_h, style, caret, advance);
