@@ -488,94 +488,15 @@ mod tests {
     };
     use crate::gdi32::IRect;
     use crate::handles::Hwnd;
-    use crate::present::MessageQueue;
-    use crate::state::{FileIoState, HeapState, ProcessState};
-    use crate::sync_obj::SyncState;
-    use crate::thread::ThreadState;
+
     use crate::user32::controls::{
         ControlClassKind, ControlState, LabelInvalidRect, LabelInvalidation,
     };
     use crate::user32::{
         CreateWindowRequest, WS_CHILD, WS_VISIBLE, WindowClassIdentifier, create_window_record,
     };
-    use crate::vfs::VolumeConfig;
-    use crate::{DEFAULT_ENVIRONMENT, DllStateMap, KernelState, ModuleState, WinApiState};
-    use ahash::HashMap;
-    use ahash::HashMapExt;
 
-    /// A minimal `WinApiState` for the scroll-math unit tests (window records,
-    /// control states, and a resolvable default font are all that is needed).
-    fn test_state() -> WinApiState {
-        WinApiState {
-            display: crate::DisplayMetrics::default(),
-            heap_state: HeapState {
-                heap: std::sync::Arc::new(std::sync::Mutex::new(
-                    crate::guest_heap::GuestHeap::new(0x2000, 0x10000),
-                )),
-                next_fls_index: 0,
-                fls_slots: Vec::new(),
-                guest_fls_table_va: 0,
-            },
-            file_io: FileIoState {
-                executable_file_size: 0,
-                executable_file_bytes: std::sync::Arc::new(Vec::new()),
-                version_blocks: ahash::HashMap::default(),
-                executable_file_cursor: 0,
-                next_find_handle: crate::FindFileHandle::from(0),
-                find_handles: Vec::new(),
-                host_file_mounts: Vec::new(),
-                virtual_files: Vec::new(),
-                open_files: HashMap::new(),
-                next_file_handle: crate::FileHandle::from(0),
-                next_resource_handle: crate::ResourceHandle::from(0),
-                resources: Vec::new(),
-                current_directory_wide: Vec::new(),
-                bottle_root: None,
-                volumes: VolumeConfig::default(),
-                guest_file_data_next: 0,
-                guest_io: None,
-                stdin_bytes: Vec::new(),
-                stdin_cursor: 0,
-                stdin_mode: crate::GuestStdinMode::InjectOnly,
-                cached_streams: HashMap::new(),
-            },
-            process: ProcessState {
-                last_error: 0,
-                next_registry_key_handle: crate::RegistryKeyHandle::from(0),
-                registry_keys: Vec::new(),
-                main_module_file_name: String::new(),
-                main_module_path: String::new(),
-                main_module_host_dir: None,
-                error_mode: 0,
-                suspended_threads: HashMap::new(),
-                environment: DEFAULT_ENVIRONMENT
-                    .iter()
-                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                    .collect(),
-                main_module_dialogs: Vec::new(),
-                main_module_menus: Vec::new(),
-                main_module_strings: Vec::new(),
-                main_module_accelerators: Vec::new(),
-            },
-            kernel: KernelState {
-                threads: ThreadState::primary(),
-                sync: SyncState::new(),
-                seh_pending: HashMap::new(),
-            },
-            dll_states: DllStateMap::new(),
-            message_queue: std::sync::Arc::new(std::sync::Mutex::new(MessageQueue::default())),
-            module_state: ModuleState {
-                loaded_modules: HashMap::new(),
-                import_resolver: None,
-                get_proc_address_cache: HashMap::new(),
-                next_module_handle: crate::ModuleHandle::from(
-                    crate::dll_loader::REAL_MODULE_HANDLE_BASE,
-                ),
-                host_exports: ahash::HashMap::new(),
-                lifecycle: Default::default(),
-            },
-        }
-    }
+    use crate::test_support::test_state;
 
     const VK_UP: u64 = 0x26;
     const VK_DOWN: u64 = 0x28;

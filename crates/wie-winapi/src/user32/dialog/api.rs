@@ -399,124 +399,18 @@ fn find_window_ref(state: &WinApiState, handle: u64) -> Option<&WindowRecord> {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::sync_obj::SyncState;
+
     use crate::user32::{
         CreateWindowRequest, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE, WindowClassIdentifier,
         create_window_record,
     };
-    use crate::vfs::VolumeConfig;
-    use crate::{
-        FileHandle, FindFileHandle, GuestStdinMode, HeapState, KernelState, ModuleHandle,
-        ModuleState, ProcessState, RegistryKeyHandle, ResourceHandle, ThreadState,
-        WinApiEnvironment,
+
+    use crate::test_support::{
+        test_engine, test_environment_with_process_heap, test_state_with_bump_heap,
     };
-    use ahash::HashMap;
-    use ahash::HashMapExt;
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+    use wie_cpu::{CpuEngine, IcedCpu};
 
-    const STACK_VA: u64 = 0x100_0000;
-    const STACK_SIZE: usize = 0x1_0000;
     const STACK_TOP: u64 = 0x100_FF00;
-
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, STACK_SIZE, RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
-
-    fn test_state() -> WinApiState {
-        let heap = std::sync::Arc::new(std::sync::Mutex::new(crate::guest_heap::GuestHeap::new(
-            0x2000, 0x10000,
-        )));
-        heap.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .attach_guest_control(0x2000);
-        WinApiState {
-            display: crate::DisplayMetrics::default(),
-            heap_state: HeapState {
-                heap,
-                next_fls_index: 0,
-                fls_slots: Vec::new(),
-                guest_fls_table_va: 0,
-            },
-            file_io: crate::FileIoState {
-                executable_file_size: 0,
-                executable_file_bytes: std::sync::Arc::new(Vec::new()),
-                version_blocks: ahash::HashMap::default(),
-                executable_file_cursor: 0,
-                next_find_handle: FindFileHandle::from(0),
-                find_handles: Vec::new(),
-                host_file_mounts: Vec::new(),
-                virtual_files: Vec::new(),
-                open_files: HashMap::new(),
-                next_file_handle: FileHandle::from(0),
-                next_resource_handle: ResourceHandle::from(0),
-                resources: Vec::new(),
-                current_directory_wide: Vec::new(),
-                bottle_root: None,
-                volumes: VolumeConfig::default(),
-                guest_file_data_next: 0,
-                guest_io: None,
-                stdin_bytes: Vec::new(),
-                stdin_cursor: 0,
-                stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: HashMap::new(),
-            },
-            process: ProcessState {
-                last_error: 0,
-                next_registry_key_handle: RegistryKeyHandle::from(0),
-                registry_keys: Vec::new(),
-                main_module_file_name: String::new(),
-                main_module_path: String::new(),
-                main_module_host_dir: None,
-                error_mode: 0,
-                suspended_threads: HashMap::new(),
-                environment: crate::DEFAULT_ENVIRONMENT
-                    .iter()
-                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                    .collect(),
-                main_module_dialogs: Vec::new(),
-                main_module_menus: Vec::new(),
-                main_module_strings: Vec::new(),
-                main_module_accelerators: Vec::new(),
-            },
-            kernel: KernelState {
-                threads: ThreadState::primary(),
-                sync: SyncState::new(),
-                seh_pending: HashMap::new(),
-            },
-            dll_states: crate::DllStateMap::new(),
-            message_queue: std::sync::Arc::new(std::sync::Mutex::new(
-                crate::present::MessageQueue::default(),
-            )),
-            module_state: ModuleState {
-                loaded_modules: HashMap::new(),
-                import_resolver: None,
-                get_proc_address_cache: HashMap::new(),
-                next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
-                host_exports: ahash::HashMap::new(),
-                lifecycle: Default::default(),
-            },
-        }
-    }
-
-    fn test_environment() -> WinApiEnvironment {
-        WinApiEnvironment {
-            image_base: 0,
-            command_line_a_ptr: 0,
-            command_line_w_ptr: 0,
-            environment_strings_w_ptr: 0,
-            module_file_name_a_ptr: 0,
-            module_file_name_w_ptr: 0,
-            process_heap_handle: 1,
-        }
-    }
 
     fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
         cpu.write_rcx(rcx).ok();
@@ -619,7 +513,7 @@ mod tests {
         // GetDlgItemTextW must echo the identical text back — em dash and
         // U+2713 included (the A path would degrade ✓ to '?').
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, _edit) = build_dialog_with_edit(&mut state, 0x10);
 
         let text_va = 0x4000;
@@ -629,7 +523,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, text_va, 0);
         let result = handle_set_dlg_item_text_w(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("SetDlgItemTextW should succeed");
@@ -639,7 +533,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, out_va, 64);
         let result = handle_get_dlg_item_text_w(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("GetDlgItemTextW should succeed");
@@ -660,7 +554,7 @@ mod tests {
         // mingw A-string literals as UTF-8 ("café" = 63 61 66 C3 A9), and the
         // write side re-encodes as the cp1252 bytes Windows writes (é → E9).
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, _edit) = build_dialog_with_edit(&mut state, 0x10);
 
         let text_va = 0x4000;
@@ -670,7 +564,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, text_va, 0);
         let result = handle_set_dlg_item_text_a(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("SetDlgItemTextA should succeed");
@@ -680,7 +574,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, out_va, 8);
         let result = handle_get_dlg_item_text_a(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("GetDlgItemTextA should succeed");
@@ -697,13 +591,13 @@ mod tests {
     #[test]
     fn set_dlg_item_int_writes_decimal_text() {
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, edit) = build_dialog_with_edit(&mut state, 0x10);
 
         write_regs(&mut engine, dialog, 0x10, 42, 1);
         let result = handle_set_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("SetDlgItemInt should succeed");
@@ -714,14 +608,14 @@ mod tests {
     #[test]
     fn set_dlg_item_int_signed_negative_prefixes_minus() {
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, edit) = build_dialog_with_edit(&mut state, 0x10);
 
         // 0xFFFF_FFFF as a signed LONG is -1.
         write_regs(&mut engine, dialog, 0x10, 0xFFFF_FFFF, 1);
         handle_set_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("SetDlgItemInt should succeed");
@@ -730,7 +624,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, 0xFFFF_FFFF, 0);
         handle_set_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("SetDlgItemInt should succeed");
@@ -740,13 +634,13 @@ mod tests {
     #[test]
     fn set_dlg_item_int_missing_item_returns_false() {
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, _edit) = build_dialog_with_edit(&mut state, 0x10);
 
         write_regs(&mut engine, dialog, 0x99, 7, 1);
         let result = handle_set_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("SetDlgItemInt should succeed");
@@ -756,14 +650,14 @@ mod tests {
     #[test]
     fn get_dlg_item_int_round_trip() {
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, _edit) = build_dialog_with_edit(&mut state, 0x10);
         let translated_va = 0x4000_u64;
 
         write_regs(&mut engine, dialog, 0x10, 123, 0);
         handle_set_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("SetDlgItemInt should succeed");
@@ -771,7 +665,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, translated_va, 1);
         let result = handle_get_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("GetDlgItemInt should succeed");
@@ -786,7 +680,7 @@ mod tests {
     #[test]
     fn get_dlg_item_int_leading_space_and_sign() {
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, edit) = build_dialog_with_edit(&mut state, 0x10);
 
         // Leading whitespace is skipped.
@@ -796,7 +690,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, 0, 0);
         let result = handle_get_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("GetDlgItemInt should succeed");
@@ -809,7 +703,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, 0, 1);
         let result = handle_get_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("GetDlgItemInt should succeed");
@@ -819,7 +713,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, 0, 0);
         let result = handle_get_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("GetDlgItemInt should succeed");
@@ -829,7 +723,7 @@ mod tests {
     #[test]
     fn get_dlg_item_int_parse_failure_sets_flag_false() {
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, edit) = build_dialog_with_edit(&mut state, 0x10);
         let translated_va = 0x4000_u64;
 
@@ -839,7 +733,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, translated_va, 1);
         let result = handle_get_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("GetDlgItemInt should succeed");
@@ -854,7 +748,7 @@ mod tests {
     #[test]
     fn get_dlg_item_int_overflow_fails_but_max_ok() {
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, edit) = build_dialog_with_edit(&mut state, 0x10);
         let translated_va = 0x4000_u64;
 
@@ -865,7 +759,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, translated_va, 0);
         let result = handle_get_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("GetDlgItemInt should succeed");
@@ -878,7 +772,7 @@ mod tests {
         write_regs(&mut engine, dialog, 0x10, translated_va, 0);
         let result = handle_get_dlg_item_int(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("GetDlgItemInt should succeed");
@@ -893,7 +787,7 @@ mod tests {
     #[test]
     fn send_dlg_item_message_w_forwards_to_child() {
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, _edit) = build_dialog_with_edit(&mut state, 0x10);
 
         // EM_SETSEL(0, -1) on the child edit: returns TRUE through the
@@ -908,7 +802,7 @@ mod tests {
         );
         let result = handle_send_dlg_item_message_w(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("SendDlgItemMessageW should succeed");
@@ -918,7 +812,7 @@ mod tests {
     #[test]
     fn send_dlg_item_message_w_missing_item_returns_zero() {
         let mut engine = test_engine();
-        let mut state = test_state();
+        let mut state = test_state_with_bump_heap();
         let (dialog, _edit) = build_dialog_with_edit(&mut state, 0x10);
 
         write_regs_stack(
@@ -931,7 +825,7 @@ mod tests {
         );
         let result = handle_send_dlg_item_message_w(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("SendDlgItemMessageW should succeed");
