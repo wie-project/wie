@@ -289,7 +289,7 @@ fn native_panel_open_and_finish_balance_depth_and_focus() {
     // The bridge first entry: the shared up half opens the frame keyed by the
     // active window, no focus, no subtree.
     let frame = {
-        let mut native = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::File);
+        let mut native = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::MessageBox);
         native.open().expect("open succeeds")
     };
     assert_eq!(state.lock_message_queue().dialog_depth, 1);
@@ -306,7 +306,7 @@ fn native_panel_open_and_finish_balance_depth_and_focus() {
 
     // The bridge re-entry: the shared down half restores depth + activation.
     let signal = {
-        let mut native = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::File);
+        let mut native = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::MessageBox);
         native
             .finish(Some(frame), ModalResult::Ok(1))
             .expect("finish succeeds")
@@ -317,7 +317,7 @@ fn native_panel_open_and_finish_balance_depth_and_focus() {
 
     // A bridge that opened no frame finishes nothing: the depth is untouched.
     let signal = {
-        let mut native = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::File);
+        let mut native = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::MessageBox);
         native
             .finish(None, ModalResult::Cancel)
             .expect("finish with no frame succeeds")

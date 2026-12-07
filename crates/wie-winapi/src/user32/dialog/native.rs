@@ -2,7 +2,7 @@
 //! for the host-panel (rfd / AppKit) bridges.
 //!
 //! Every native panel (`GetOpenFileName`/`GetSaveFileName`, `PrintDlgW`,
-//! `PageSetupDlgW`, `MessageBoxA/W`, `ShellAboutW`) is a modal session in
+//! `PageSetupDlgW`, `MessageBoxA/W`) is a modal session in
 //! the same sense a guest dialog is: while the guest is parked on the bridge
 //! the message queue stays modal (an empty `GetMessage` must keep yielding),
 //! and the panel covers the window that was active at launch. Each bridge
@@ -34,22 +34,13 @@ use super::{ModalFrame, ModalResult};
 
 /// Which native panel bridge is opening a modal frame.
 ///
-/// Matches the current pending-record variants: file, print, page-setup, and
-/// the MessageBox record shared by `MessageBoxA/W` and `ShellAboutW`. There
-/// is no `Font` kind yet — `ChooseFontW` runs an in-app dialog, not a native
-/// bridge; add the variant when a native font panel lands.
+/// The MessageBox alert is the one host panel left: the common dialogs are
+/// Wine's now, so they paint inside the guest instead of parking it on a
+/// native panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativePanelKind {
-    /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` (rfd NSOpenPanel/NSSavePanel).
-    File,
-    /// `PrintDlgW` (rfd NSPrintPanel).
-    Print,
-    /// `PageSetupDlgW` (rfd NSPageLayout).
-    PageSetup,
     /// `MessageBoxA/W` (rfd alert).
     MessageBox,
-    /// `ShellAboutW` (the same rfd alert as MessageBox, MB_OK shape).
-    ShellAbout,
 }
 
 /// The transient per-entry bundle for a native panel bridge: the shared "up"
