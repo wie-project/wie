@@ -20,6 +20,10 @@ use anyhow::{Context, Result};
 use wie_runtime::host::{IRect, SurfaceFrame};
 use winit::window::Window;
 
+/// `PresentOutcome` lives in [`super::present`] because both presenters report
+/// through it; this module is one of its two users.
+use super::present::PresentOutcome;
+
 /// Fullscreen-triangle blit: sample the staging texture and write opaque RGB.
 ///
 /// The fragment output must force alpha to 1.0 — guest pixels carry alpha=0
@@ -96,20 +100,6 @@ struct PendingUpload {
     origin_y: u32,
     width: u32,
     height: u32,
-}
-
-/// Whether a [`WgpuPresenter::present`] call actually drew the frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PresentOutcome {
-    /// The frame was uploaded and presented to the swapchain.
-    Drawn,
-    /// The frame was NOT drawn — the surface acquire skipped it. `retry` is
-    /// `true` for transient skips (occluded / out-of-date / lost surface) that
-    /// a re-requested redraw can resolve; `false` for persistent failures
-    /// (validation) where re-requesting would spin. The app bounds the
-    /// re-request to once per presentable frame (`RetryBudget` in app.rs), so
-    /// a persistently-`retry: true` skip cannot spin the event loop.
-    NotDrawn { retry: bool },
 }
 
 /// Device-wide wgpu state, created once and shared by every window.

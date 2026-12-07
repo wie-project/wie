@@ -45,7 +45,7 @@ use crate::gui::input;
 // Whether a present actually drew its frame — the RedrawRequested arm records
 // the frame as presented ONLY when it reached the screen (a skipped present
 // must stay retryable).
-use crate::gui::present_wgpu::PresentOutcome;
+use crate::gui::present::PresentOutcome;
 
 /// The message for a left-button press: WM_LBUTTONDBLCLK when it lands on the
 /// SAME target window within the double-click time window AND the double-click
@@ -308,11 +308,11 @@ impl WieApp {
                     } else {
                         None
                     };
-                    // wgpu path — no CPU copy; the blit pass nearest-scales via
-                    // the sampler when the window size differs from the frame
-                    // size (identical nearest semantics to stretch_nearest).
-                    // The frame is moved so the present backend can drop the
-                    // pixel Arc right after the staging upload; snapshot the
+                    // The backend scales the frame to the window itself: the
+                    // wgpu blit nearest-scales via its sampler, the layer path
+                    // via `kCAFilterNearest` — identical nearest semantics to
+                    // stretch_nearest. The frame is moved so the backend can
+                    // drop the pixel Arc right after the copy; snapshot the
                     // generation (for the skip) and the pixels Arc (to recycle
                     // the buffer) BEFORE the move.
                     let frame_generation = frame.generation;
@@ -321,7 +321,7 @@ impl WieApp {
                         match presenter.present(frame, dst_w, dst_h) {
                             Ok(outcome) => outcome,
                             Err(e) => {
-                                tracing::error!(target: "wiegui", error = %e, "wgpu present failed");
+                                tracing::error!(target: "wiegui", error = %e, "present failed");
                                 PresentOutcome::NotDrawn { retry: false }
                             }
                         }

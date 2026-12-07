@@ -687,11 +687,13 @@ type WindowRegistry = HashMap<WindowId, WindowRuntime>;
 /// the event-loop thread, so the mutex is a read-mostly lock.
 pub(crate) type ParentWindowSlots = Arc<Mutex<HashMap<u64, Arc<Window>>>>;
 
-/// The wgpu (Metal) present backend for a window, created at window
-/// construction. The guest frame is uploaded to a staging texture and blitted
-/// to the swapchain; the pixel Arc is dropped right after the upload so the
-/// guest can hand the surface buffer back zero-copy on the next paint.
-type PresentBackend = crate::gui::present_wgpu::WgpuPresenter;
+/// The present backend for a window, created at window construction: wgpu
+/// (Metal) by default, or the Core Animation IOSurface layer under
+/// `WIE_PRESENT=layer` (see [`crate::gui::present`]). Both take the guest frame
+/// and scale it to the window themselves; the pixel Arc is dropped right after
+/// the copy so the guest can hand the surface buffer back zero-copy on the next
+/// paint.
+type PresentBackend = crate::gui::present::PresentBackend;
 
 /// Device-wide wgpu state shared by every window's [`PresentBackend`].
 type SharedGpu = crate::gui::present_wgpu::SharedGpu;
@@ -739,24 +741,16 @@ impl WindowRuntime {
     }
 }
 
-/// Initialize the wgpu present backend. wgpu init is expected to succeed on
-/// macOS (Metal backend); a failure here means the host cannot present at all.
+/// Initialize a window's present backend (`WIE_PRESENT`, default wgpu).
+///
+/// The choice, the shared Metal device and the layer presenter's construction
+/// all live in [`crate::gui::present`]; a failure here means the host cannot
+/// present at all.
 fn init_present_backend(
     window: &Arc<Window>,
     gpu: &mut Option<Arc<SharedGpu>>,
 ) -> Option<PresentBackend> {
-    // One device (one MTLDevice, one queue, one blit pipeline) for the whole
-    // process: a second top-level window reuses it and pays only for its own
-    // surface, staging texture and upload buffer.
-    let shared = match gpu.as_ref() {
-        Some(shared) => Arc::clone(shared),
-        None => {
-            let created = SharedGpu::create().ok()?;
-            *gpu = Some(Arc::clone(&created));
-            created
-        }
-    };
-    crate::gui::present_wgpu::WgpuPresenter::init(window.clone(), shared).ok()
+    PresentBackend::init(window, gpu)
 }
 
 /// Build the winit window attributes for the guest's first window.
