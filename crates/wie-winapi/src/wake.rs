@@ -68,11 +68,11 @@ impl ThreadInbox {
     /// Create an empty inbox.
     #[must_use]
     pub fn new() -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, receiver) = std::sync::mpsc::channel();
         Self {
             inner: std::sync::Arc::new(InboxInner {
                 tx,
-                rx: std::sync::Mutex::new(rx),
+                rx: std::sync::Mutex::new(receiver),
             }),
         }
     }
@@ -91,9 +91,9 @@ impl ThreadInbox {
 
     /// Drain every queued token via `try_recv`. Returns how many were seen.
     pub fn drain(&self) -> usize {
-        let rx = self.inner.rx.lock().unwrap_or_else(|p| p.into_inner());
+        let receiver = self.inner.rx.lock().unwrap_or_else(|p| p.into_inner());
         let mut seen: usize = 0;
-        while let Ok(_wake) = rx.try_recv() {
+        while let Ok(_wake) = receiver.try_recv() {
             seen = seen.saturating_add(1);
         }
         seen
@@ -104,14 +104,14 @@ impl ThreadInbox {
     /// `deadline` (an absolute bound, e.g. the nearest due guest timer) and
     /// `cap` (a liveness ceiling for control-flag / signal responsiveness)
     /// combine into one timeout. Returns whether a token arrived before then.
-    pub fn wait_bounded(&self, deadline: Option<Instant>, cap: Duration) -> bool {
-        let mut timeout = cap;
+    pub fn wait_bounded(&self, deadline: Option<Instant>, max_wait: Duration) -> bool {
+        let mut timeout = max_wait;
         if let Some(deadline) = deadline {
             timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
         }
-        let rx = self.inner.rx.lock().unwrap_or_else(|p| p.into_inner());
+        let receiver = self.inner.rx.lock().unwrap_or_else(|p| p.into_inner());
         matches!(
-            rx.recv_timeout(timeout),
+            receiver.recv_timeout(timeout),
             Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         )
     }
@@ -134,21 +134,21 @@ impl WakeHub {
     /// park site can call this per park without leaking duplicates.
     #[must_use]
     pub fn inbox_for(&self, tid: u32) -> ThreadInbox {
-        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        map.entry(tid).or_default().clone()
+        let mut inbox_map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inbox_map.entry(tid).or_default().clone()
     }
 
     /// Drop the inbox registered for `tid` (thread teardown).
     pub fn remove(&self, tid: u32) {
-        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        map.remove(&tid);
+        let mut inbox_map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inbox_map.remove(&tid);
     }
 
     /// Send a token to `tid`'s inbox if one is registered.
     pub fn send_to(&self, tid: u32, wake: Wake) {
         let inbox = {
-            let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            map.get(&tid).cloned()
+            let inbox_map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inbox_map.get(&tid).cloned()
         };
         // Outside the map lock: sending never blocks, but keep the critical
         // section minimal anyway.
@@ -163,8 +163,8 @@ impl WakeHub {
     /// re-check their own wait condition, and re-park.
     pub fn broadcast(&self, wake: Wake) {
         let targets: Vec<ThreadInbox> = {
-            let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            map.values().cloned().collect()
+            let inbox_map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inbox_map.values().cloned().collect()
         };
         for inbox in targets {
             inbox.send(wake);
@@ -271,13 +271,13 @@ mod tests {
         let waiter = inbox.clone();
         let handle = std::thread::spawn(move || waiter.wait_bounded(None, Duration::from_secs(5)));
         std::thread::sleep(Duration::from_millis(20));
-        let t0 = Instant::now();
+        let start = Instant::now();
         inbox.send(Wake::MessagePosted);
         assert!(handle.join().expect("waiter thread"), "token received");
         assert!(
-            t0.elapsed() < Duration::from_millis(500),
+            start.elapsed() < Duration::from_millis(500),
             "wake must be prompt, took {:?}",
-            t0.elapsed()
+            start.elapsed()
         );
     }
 
@@ -303,9 +303,9 @@ mod tests {
         inbox.send(Wake::MessagePosted);
         inbox.send(Wake::TimerArmed);
         assert_eq!(inbox.drain(), 3, "all queued tokens drained");
-        let t0 = Instant::now();
+        let start = Instant::now();
         assert!(!inbox.wait_bounded(None, Duration::from_millis(25)));
-        assert!(t0.elapsed() >= Duration::from_millis(20), "timed out");
+        assert!(start.elapsed() >= Duration::from_millis(20), "timed out");
     }
 
     /// Concurrent producers against a draining waiter: no lost wakeups (the
@@ -391,15 +391,15 @@ mod tests {
     #[test]
     fn registry_selects_exactly_one_on_wake_one_and_all_on_wake_all() {
         let registry = WaiterRegistry::default();
-        let a = ThreadInbox::new();
-        let b = ThreadInbox::new();
-        registry.enter(&a);
-        registry.enter(&b);
+        let inbox_a = ThreadInbox::new();
+        let inbox_b = ThreadInbox::new();
+        registry.enter(&inbox_a);
+        registry.enter(&inbox_b);
         assert_eq!(registry.len(), 2);
 
         registry.wake_one(Wake::TimerArmed);
-        let woke_a = a.drain();
-        let woke_b = b.drain();
+        let woke_a = inbox_a.drain();
+        let woke_b = inbox_b.drain();
         assert_eq!(
             woke_a + woke_b,
             1,
@@ -411,15 +411,15 @@ mod tests {
             "selection does not unregister; exit owns removal"
         );
 
-        registry.enter(&a);
-        registry.enter(&b);
+        registry.enter(&inbox_a);
+        registry.enter(&inbox_b);
         registry.wake_all(Wake::Shutdown);
-        assert_eq!(a.drain(), 1, "wake_all reaches A");
-        assert_eq!(b.drain(), 1, "wake_all reaches B");
+        assert_eq!(inbox_a.drain(), 1, "wake_all reaches A");
+        assert_eq!(inbox_b.drain(), 1, "wake_all reaches B");
 
-        registry.exit(&a);
+        registry.exit(&inbox_a);
         registry.wake_all(Wake::MessagePosted);
-        assert_eq!(a.drain(), 0, "exited waiter gets nothing");
-        assert_eq!(b.drain(), 1);
+        assert_eq!(inbox_a.drain(), 0, "exited waiter gets nothing");
+        assert_eq!(inbox_b.drain(), 1);
     }
 }
