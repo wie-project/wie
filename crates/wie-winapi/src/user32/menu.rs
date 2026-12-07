@@ -423,11 +423,11 @@ fn handle_append_menu_impl(
             .with_context(|| format!("failed to read {api_name} item text"))?
     };
 
-    let ws = state.window_state();
-    if !ws.menus.iter().any(|m| m.handle == menu_handle) {
+    let window_state = state.window_state();
+    if !window_state.menus.iter().any(|m| m.handle == menu_handle) {
         // Lazily create the record for handles that bypassed CreateMenu /
         // CreatePopupMenu (e.g. GetSystemMenu).
-        ws.menus.push(MenuRecord {
+        window_state.menus.push(MenuRecord {
             handle: menu_handle,
             items: Vec::new(),
         });
@@ -447,7 +447,7 @@ fn handle_append_menu_impl(
             checked: flags & MF_CHECKED != 0,
         }
     };
-    let record = ws
+    let record = window_state
         .menus
         .iter_mut()
         .find(|m| m.handle == menu_handle)
@@ -458,8 +458,8 @@ fn handle_append_menu_impl(
             )
         })?;
     record.items.push(entry);
-    ws.menu_dirty = true;
-    ws.touch_window_mirror();
+    window_state.menu_dirty = true;
+    window_state.touch_window_mirror();
 
     ctx.finish(1)
 }
@@ -473,11 +473,11 @@ pub fn handle_set_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
     let state = &mut *ctx.state;
     let hwnd = Hwnd::from(read_arg(engine, ArgReg::Rcx, "SetMenu")?);
     let menu_handle = read_arg(engine, ArgReg::Rdx, "SetMenu")?;
-    let ws = state.window_state();
-    if let Some(window) = ws.windows.iter_mut().find(|w| w.handle == hwnd) {
+    let window_state = state.window_state();
+    if let Some(window) = window_state.windows.iter_mut().find(|w| w.handle == hwnd) {
         window.menu_handle = menu_handle;
-        ws.menu_dirty = true;
-        ws.touch_window_mirror();
+        window_state.menu_dirty = true;
+        window_state.touch_window_mirror();
     }
     ctx.finish(1)
 }
@@ -486,15 +486,15 @@ pub fn handle_destroy_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let menu_handle = Hmenu::from(read_arg(engine, ArgReg::Rcx, "DestroyMenu")?);
-    let ws = state.window_state();
+    let window_state = state.window_state();
     // YAGNI: DestroyMenu does not tear down resource_menus entries — a
     // resource menu is a (module, id)-keyed cache shared by repeated
     // LoadMenu calls, not a per-destroy handle.
-    let before = ws.menus.len();
-    ws.menus.retain(|m| m.handle != menu_handle);
-    if ws.menus.len() != before {
-        ws.menu_dirty = true;
-        ws.touch_window_mirror();
+    let before = window_state.menus.len();
+    window_state.menus.retain(|m| m.handle != menu_handle);
+    if window_state.menus.len() != before {
+        window_state.menu_dirty = true;
+        window_state.touch_window_mirror();
     }
     handle_menu_success(ctx)
 }
@@ -677,12 +677,16 @@ fn mutate_item(
     by_position: bool,
     mutate: impl FnOnce(&mut MenuEntry) -> bool,
 ) -> (u32, bool) {
-    let ws = state.window_state();
-    let Some(pos) = resolve_entry_pos(&ws.menus, menu_handle, u64::from(item_value), by_position)
-    else {
+    let window_state = state.window_state();
+    let Some(pos) = resolve_entry_pos(
+        &window_state.menus,
+        menu_handle,
+        u64::from(item_value),
+        by_position,
+    ) else {
         return (u32::MAX, false);
     };
-    let Some(entry) = ws
+    let Some(entry) = window_state
         .menus
         .get_mut(pos.record)
         .and_then(|m| m.items.get_mut(pos.item))

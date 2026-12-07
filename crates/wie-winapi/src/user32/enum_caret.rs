@@ -42,8 +42,8 @@ pub(crate) fn dispatch_enum_caret(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lowercase_name = name.to_ascii_lowercase();
+    match lowercase_name.as_str() {
         "enumwindows" => Ok(Some(handle_enum_windows(ctx)?)),
         "enumchildwindows" => Ok(Some(handle_enum_child_windows(ctx)?)),
         "findwindowa" => Ok(Some(handle_find_window_a(ctx)?)),

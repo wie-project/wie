@@ -219,8 +219,8 @@ fn advance_dialog_focus(
 /// control.
 #[must_use]
 fn default_push_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
-    let ws = state.try_window_state()?;
-    let default: Vec<crate::handles::Hwnd> = ws
+    let window_state = state.try_window_state()?;
+    let default: Vec<crate::handles::Hwnd> = window_state
         .windows
         .iter()
         .filter(|w| {
@@ -229,7 +229,8 @@ fn default_push_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
                 && w.control_kind == Some(ControlClassKind::Button)
         })
         .filter(|w| {
-            ws.control_states
+            window_state
+                .control_states
                 .get(&w.handle)
                 .is_some_and(ControlState::is_default_push)
         })
@@ -259,8 +260,9 @@ fn focused_dialog_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
 
 /// Whether the Shift key is held (per the guest keyboard state).
 fn vk_is_shift_down(state: &WinApiState) -> bool {
-    state.try_window_state().is_some_and(|ws| {
-        ws.keyboard_state
+    state.try_window_state().is_some_and(|window_state| {
+        window_state
+            .keyboard_state
             .get(usize::try_from(VK_SHIFT).unwrap_or(0))
             & KEY_STATE_DOWN
             != 0
