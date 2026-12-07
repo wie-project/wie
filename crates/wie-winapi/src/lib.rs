@@ -73,6 +73,7 @@ pub mod user32;
 pub mod version;
 pub mod vfs;
 pub mod wake;
+mod win64_args;
 pub mod winhttp;
 pub mod wininet;
 pub mod winmm;
