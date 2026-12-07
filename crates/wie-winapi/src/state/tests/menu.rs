@@ -30,13 +30,13 @@ fn test_get_menu_returns_menu_handle() {
         ..Default::default()
     });
     write_regs(&mut engine, hwnd, 0, 0, 0, STACK_TOP);
-    let r = user32::handle_get_menu(&mut HandlerContext::new(
+    let get_menu_result = user32::handle_get_menu(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetMenu");
-    assert_eq!(r.return_value, hmenu);
+    assert_eq!(get_menu_result.return_value, hmenu);
 }
 
 // ── USER32 menu tree (P1): MenuRecord / MenuEntry / menu_dirty ─────
@@ -45,13 +45,13 @@ fn test_get_menu_returns_menu_handle() {
 fn create_menu(state: &mut WinApiState) -> u64 {
     let mut engine = test_engine();
     write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
-    let r = user32::handle_create_menu(&mut HandlerContext::new(
+    let create_menu_result = user32::handle_create_menu(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         state,
     ))
     .expect("CreateMenu");
-    r.return_value
+    create_menu_result.return_value
 }
 
 /// Invoke `AppendMenuA(menu, flags, item_id, text_va)`, writing `text`
@@ -129,7 +129,7 @@ fn test_append_menu_builds_native_tree() {
         .window_state()
         .menus
         .iter()
-        .find(|m| m.handle == crate::handles::Hmenu::from(menu))
+        .find(|menu_record| menu_record.handle == crate::handles::Hmenu::from(menu))
         .expect("menu record exists");
     assert_eq!(record.items.len(), 3);
     assert!(
@@ -219,7 +219,7 @@ fn test_enable_menu_item_mutates_item_state() {
                 .window_state()
                 .menus
                 .iter()
-                .find(|m| m.handle == crate::handles::Hmenu::from(menu))
+                .find(|menu_record| menu_record.handle == crate::handles::Hmenu::from(menu))
                 .expect("record")
                 .items
                 .first(),
@@ -351,7 +351,7 @@ fn test_menu_dirty_flag_semantics() {
             .window_state()
             .menus
             .iter()
-            .all(|m| m.handle != crate::handles::Hmenu::from(menu)),
+            .all(|menu_record| menu_record.handle != crate::handles::Hmenu::from(menu)),
         "DestroyMenu must drop the record"
     );
 
@@ -429,20 +429,23 @@ fn test_load_menu_w_returns_handle_for_known_resource() {
     let image_base = default_env().image_base;
     // MAKEINTRESOURCEW(0x201): hinst = image base, low word = menu id.
     write_regs(&mut engine, image_base, 0x201, 0, 0, 0);
-    let first = dispatch_user32(&mut engine, &mut state, "LoadMenuW");
-    assert_ne!(first, 0, "known menu id must return a nonzero HMENU");
+    let first_hmenu = dispatch_user32(&mut engine, &mut state, "LoadMenuW");
+    assert_ne!(first_hmenu, 0, "known menu id must return a nonzero HMENU");
 
     // Repeated loads of the same id cache to the same handle.
     write_regs(&mut engine, image_base, 0x201, 0, 0, 0);
-    let second = dispatch_user32(&mut engine, &mut state, "LoadMenuW");
-    assert_eq!(first, second, "the same menu id must return the same HMENU");
+    let second_hmenu = dispatch_user32(&mut engine, &mut state, "LoadMenuW");
+    assert_eq!(
+        first_hmenu, second_hmenu,
+        "the same menu id must return the same HMENU"
+    );
 
     // The bar records the two top-level popups, each with a submenu.
     let record = state
         .window_state()
         .menus
         .iter()
-        .find(|m| m.handle == crate::handles::Hmenu::from(first))
+        .find(|menu_record| menu_record.handle == crate::handles::Hmenu::from(first_hmenu))
         .expect("menu record exists");
     assert_eq!(record.items.len(), 2, "File + Edit top-level popups");
     assert!(
@@ -465,7 +468,7 @@ fn test_load_menu_w_returns_handle_for_known_resource() {
         .window_state()
         .menus
         .iter()
-        .find(|m| m.handle == file_submenu)
+        .find(|menu_record| menu_record.handle == file_submenu)
         .expect("File submenu record");
     assert_eq!(file.items.len(), 3, "Exit / separator / About");
     assert!(
@@ -477,7 +480,7 @@ fn test_load_menu_w_returns_handle_for_known_resource() {
     );
 
     // GetMenuState answers by command for an item nested in the File popup.
-    write_regs(&mut engine, first, 0x0100, 0, 0, 0); // MF_BYCOMMAND
+    write_regs(&mut engine, first_hmenu, 0x0100, 0, 0, 0); // MF_BYCOMMAND
     let flags = dispatch_user32(&mut engine, &mut state, "GetMenuState");
     assert_eq!(flags, 0, "Exit is enabled + unchecked → flag 0");
 }
@@ -572,7 +575,7 @@ fn test_create_window_inherits_class_menu_name() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
+        .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
         .expect("window record exists");
     assert_ne!(
         window.menu_handle, 0,
@@ -696,7 +699,7 @@ fn test_register_class_ex_w_class_menu_end_to_end() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
+        .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
         .expect("window record exists");
     assert_ne!(
         window.menu_handle, 0,
