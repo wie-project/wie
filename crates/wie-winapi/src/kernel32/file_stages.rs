@@ -92,7 +92,7 @@ static READFILE_UNSLOTTED_BYTES: Counter = Counter::new();
 /// so what the split now answers is whether the published length/cursor bought
 /// the call anything — and the answer for every read is no, because the read
 /// itself always comes here.
-pub(crate) fn count_read(slotted: bool, bytes: u64) {
+pub(crate) fn count_read_file_call(slotted: bool, bytes: u64) {
     READFILE_CALLS.add(1);
     if slotted {
         READFILE_SLOTTED.add(1);

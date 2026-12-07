@@ -76,7 +76,7 @@ pub(crate) fn timed_map<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Record one `ERROR_MOD_NOT_FOUND` outcome.
-pub(crate) fn note_missing() {
+pub(crate) fn note_module_not_found() {
     timed(&MISSING, || ());
 }
 

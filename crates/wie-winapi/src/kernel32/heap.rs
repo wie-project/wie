@@ -52,13 +52,13 @@ pub fn handle_heap_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let _flags = ctx.engine.read_rdx()?;
     let memory = ctx.engine.read_r8()?;
 
-    let ok = if memory == 0 {
+    let freed = if memory == 0 {
         true
     } else {
         let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
         heap.free_coherent(ctx.engine, memory)
     };
-    let return_value = if ok {
+    let return_value = if freed {
         1
     } else {
         ctx.state.process.last_error = ERROR_INVALID_HANDLE;
@@ -240,9 +240,9 @@ pub fn handle_global_memory_status_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
     }
     // Read dwLength from guest (caller must set it); we fill the rest.
     let length = {
-        let mut b = [0_u8; 4];
-        engine.mem_read(ptr, &mut b)?;
-        u32::from_le_bytes(b)
+        let mut length_bytes = [0_u8; 4];
+        engine.mem_read(ptr, &mut length_bytes)?;
+        u32::from_le_bytes(length_bytes)
     };
     if length < 64 {
         return ret_u64(engine, 0, "GlobalMemoryStatusEx");
