@@ -149,14 +149,14 @@ impl WininetRequest {
     }
 }
 
-/// Parsed `http://` URL parts shared with `urlmon`.
+/// Parsed `http://` URL parts.
 pub(crate) struct HttpUrl {
     pub host: String,
     pub port: u16,
     pub path: String,
 }
 
-/// The fully-buffered host response shared with `urlmon`.
+/// The fully-buffered host response.
 pub(crate) struct HttpResult {
     pub status_code: u16,
     pub status_line: String,
