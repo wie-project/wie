@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::pipeline::VertexFormat;
+
 /// Every failure a safe-metal call can report.
 ///
 /// Out-of-range arguments are reported instead of being passed to Metal,
@@ -50,6 +52,26 @@ pub enum Error {
     CommandBuffer(String),
     /// The device or format does not support the requested feature.
     Unsupported(&'static str),
+    /// A vertex descriptor attribute's format cannot feed the shader input the
+    /// vertex function declares at that index. Holds the attribute index, the
+    /// descriptor format and the shading-language type of the input.
+    VertexFormatMismatch {
+        /// Metal attribute index, matching the shader's `[[attribute(n)]]`.
+        attribute: u32,
+        /// The format the vertex descriptor decodes that attribute with.
+        format: VertexFormat,
+        /// The type the vertex function declares for it, e.g. `float4`.
+        shader_type: String,
+    },
+    /// The vertex function reads an active `[[stage_in]]` attribute the vertex
+    /// descriptor declares nothing for. Holds the attribute index and the
+    /// shading-language type of the input.
+    MissingVertexAttribute {
+        /// Metal attribute index, matching the shader's `[[attribute(n)]]`.
+        attribute: u32,
+        /// The type the vertex function declares for it, e.g. `float4`.
+        shader_type: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -77,6 +99,23 @@ impl fmt::Display for Error {
             Self::Pipeline(msg) => write!(f, "pipeline creation failed: {msg}"),
             Self::CommandBuffer(msg) => write!(f, "command buffer failed: {msg}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Self::VertexFormatMismatch {
+                attribute,
+                format,
+                shader_type,
+            } => write!(
+                f,
+                "vertex attribute {attribute}: a {format:?} descriptor cannot feed a \
+                 {shader_type} shader input"
+            ),
+            Self::MissingVertexAttribute {
+                attribute,
+                shader_type,
+            } => write!(
+                f,
+                "vertex attribute {attribute}: the shader reads a {shader_type} input the \
+                 vertex descriptor does not declare"
+            ),
         }
     }
 }

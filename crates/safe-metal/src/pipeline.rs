@@ -5,9 +5,9 @@ use std::sync::Arc;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLDevice, MTLPrimitiveTopologyClass,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLVertexDescriptor, MTLVertexFormat,
-    MTLVertexStepFunction,
+    MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLDataType, MTLDevice, MTLFunction,
+    MTLPrimitiveTopologyClass, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction,
 };
 
 use crate::device::Device;
@@ -78,10 +78,15 @@ impl RenderPipelineState {
     /// Compile `descriptor` on `device`.
     ///
     /// The descriptor is validated here, not by Metal: wrong function kinds,
-    /// a depth format in a colour slot and out-of-range vertex layouts are
-    /// reported before any GPU object is created.
+    /// a depth format in a colour slot, out-of-range vertex layouts and vertex
+    /// attributes the vertex function cannot read (see `check_vertex_inputs`)
+    /// are reported before any GPU object is created.
     pub fn new(device: &Device, descriptor: &RenderPipelineDescriptor) -> Result<Self> {
         descriptor.validate()?;
+        check_vertex_inputs(
+            &descriptor.vertex_function,
+            descriptor.vertex_descriptor.as_ref(),
+        )?;
         let mtl = descriptor.to_mtl();
         let raw = device
             .raw()
@@ -450,6 +455,162 @@ impl VertexDescriptor {
             }
         }
         descriptor
+    }
+}
+
+/// What a vertex format's components become when the shader reads them.
+///
+/// Apple splits vertex formats into two families (see the "Vertex Attribute
+/// Format" rules for `MTLVertexFormat` and the vertex-function input section of
+/// the *Metal Shading Language Specification*):
+///
+/// * floating-point and normalized-integer formats reach the shader as `float`
+///   or `half`, with integer components scaled into `0.0..=1.0` (unsigned) or
+///   `-1.0..=1.0` (signed) first;
+/// * unnormalized integer formats reach the shader as an integer of the same
+///   signedness, unscaled.
+///
+/// The component count is not part of the rule: Metal fills the components a
+/// shorter attribute does not supply and drops the ones the shader does not
+/// declare, so `float4` may read a `Float2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VertexComponent {
+    /// Delivered as `float`/`half`, normalization already applied.
+    Floating,
+    /// Delivered as a signed integer.
+    Signed,
+    /// Delivered as an unsigned integer.
+    Unsigned,
+}
+
+impl VertexFormat {
+    /// How this format's components reach the shader.
+    fn component_class(self) -> VertexComponent {
+        match self {
+            Self::Float1
+            | Self::Float2
+            | Self::Float3
+            | Self::Float4
+            | Self::Half2
+            | Self::Half4
+            | Self::UChar4Normalized
+            | Self::UChar4NormalizedBgra
+            | Self::Short2Normalized
+            | Self::Short4Normalized => VertexComponent::Floating,
+            Self::Short2 | Self::Short4 => VertexComponent::Signed,
+            Self::UInt1 => VertexComponent::Unsigned,
+        }
+    }
+}
+
+/// Check that every `[[stage_in]]` attribute the vertex function reads has a
+/// vertex descriptor attribute at that index and a format that can feed it.
+///
+/// Metal reflects a vertex function's inputs through
+/// `MTLFunction.vertexAttributes`, which reports each input's attribute index,
+/// its shading-language type and whether the function reads it at all; only
+/// active inputs are checked, because the others are optimised away. Feeding a
+/// `float4` input from a `UInt1` attribute is the case Metal answers either by
+/// refusing the pipeline with an opaque message or, for shapes that happen to
+/// line up, by decoding garbage — see [`VertexFormat::component_class`] for the
+/// conversion rules this applies.
+fn check_vertex_inputs(function: &Function, descriptor: Option<&VertexDescriptor>) -> Result<()> {
+    let Some(inputs) = function.raw().vertexAttributes() else {
+        return Ok(());
+    };
+    let declared = descriptor.map(VertexDescriptor::attributes).unwrap_or(&[]);
+    for input in inputs.iter() {
+        if !input.isActive() {
+            continue;
+        }
+        let index = input.attributeIndex();
+        let attribute = u32::try_from(index)
+            .map_err(|_| Error::InvalidArgument("vertex attribute index does not fit u32"))?;
+        let shader_type = input.attributeType();
+        let Some(format) = declared.get(index).map(|attribute| attribute.format) else {
+            return Err(Error::MissingVertexAttribute {
+                attribute,
+                shader_type: data_type_name(shader_type),
+            });
+        };
+        // The conversion rules are a class match: a normalized or floating
+        // format feeds a float/half input, an unnormalized integer format feeds
+        // an input of the same signedness.
+        if shader_component(shader_type) != Some(format.component_class()) {
+            return Err(Error::VertexFormatMismatch {
+                attribute,
+                format,
+                shader_type: data_type_name(shader_type),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The kind of value a shader input of type `shader_type` reads, or `None` when
+/// the type is not a scalar or vector of numbers (a matrix, struct, texture or
+/// pointer).
+fn shader_component(shader_type: MTLDataType) -> Option<VertexComponent> {
+    match shader_type {
+        MTLDataType::Float
+        | MTLDataType::Float2
+        | MTLDataType::Float3
+        | MTLDataType::Float4
+        | MTLDataType::Half
+        | MTLDataType::Half2
+        | MTLDataType::Half3
+        | MTLDataType::Half4 => Some(VertexComponent::Floating),
+        MTLDataType::Int
+        | MTLDataType::Int2
+        | MTLDataType::Int3
+        | MTLDataType::Int4
+        | MTLDataType::Short
+        | MTLDataType::Short2
+        | MTLDataType::Short3
+        | MTLDataType::Short4
+        | MTLDataType::Char
+        | MTLDataType::Char2
+        | MTLDataType::Char3
+        | MTLDataType::Char4 => Some(VertexComponent::Signed),
+        MTLDataType::UInt
+        | MTLDataType::UInt2
+        | MTLDataType::UInt3
+        | MTLDataType::UInt4
+        | MTLDataType::UShort
+        | MTLDataType::UShort2
+        | MTLDataType::UShort3
+        | MTLDataType::UShort4
+        | MTLDataType::UChar
+        | MTLDataType::UChar2
+        | MTLDataType::UChar3
+        | MTLDataType::UChar4 => Some(VertexComponent::Unsigned),
+        _ => None,
+    }
+}
+
+/// The shading-language name of `shader_type`, for error messages.
+///
+/// `MTLDataType`'s numeric values are Apple's and every scalar or vector type
+/// occupies four consecutive slots for its 1..4 components, so the stem and the
+/// count are read off the value. An unrecognised value reports itself rather
+/// than a name that guesses.
+fn data_type_name(shader_type: MTLDataType) -> String {
+    let (stem, components) = match shader_type.0 {
+        3..=6 => ("float", shader_type.0 - 2),
+        16..=19 => ("half", shader_type.0 - 15),
+        29..=32 => ("int", shader_type.0 - 28),
+        33..=36 => ("uint", shader_type.0 - 32),
+        37..=40 => ("short", shader_type.0 - 36),
+        41..=44 => ("ushort", shader_type.0 - 40),
+        45..=48 => ("char", shader_type.0 - 44),
+        49..=52 => ("uchar", shader_type.0 - 48),
+        53..=56 => ("bool", shader_type.0 - 52),
+        raw => return format!("MTLDataType({raw})"),
+    };
+    if components == 1 {
+        stem.to_string()
+    } else {
+        format!("{stem}{components}")
     }
 }
 
@@ -1010,6 +1171,18 @@ vertex VertexOut vertex_entry(VertexIn in [[stage_in]]) {
     return out;
 }
 
+struct IntVertexIn {
+    int2 coords [[attribute(0)]];
+};
+
+vertex VertexOut int_vertex(IntVertexIn in [[stage_in]]) {
+    VertexOut out;
+    out.position = float4(float2(in.coords), 0.0, 1.0);
+    out.color = float4(1.0);
+    out.uv = float2(0.0);
+    return out;
+}
+
 vertex VertexOut simple_vertex(uint id [[vertex_id]]) {
     VertexOut out;
     out.position = float4(float(id), 0.0, 0.0, 1.0);
@@ -1269,6 +1442,163 @@ fragment float4 flat_fragment() {
             descriptor.validate(),
             Err(Error::OutOfBounds { .. })
         ));
+    }
+
+    /// A descriptor for `function`, writing one BGRA8 attachment, with
+    /// `vertex_descriptor` as its vertex layout.
+    fn descriptor_for(
+        library: &Library,
+        function: &str,
+        vertex_descriptor: Option<VertexDescriptor>,
+    ) -> RenderPipelineDescriptor {
+        let descriptor =
+            RenderPipelineDescriptor::new(library.function(function).expect("vertex entry point"))
+                .with_fragment_function(
+                    library
+                        .function("fragment_entry")
+                        .expect("fragment entry point"),
+                )
+                .with_color_attachment(0, ColorAttachment::new(PixelFormat::Bgra8Unorm));
+        match vertex_descriptor {
+            Some(vertex_descriptor) => descriptor.with_vertex_descriptor(vertex_descriptor),
+            None => descriptor,
+        }
+    }
+
+    #[test]
+    fn float_and_normalized_attributes_feed_float_inputs() {
+        let Some(library) = library() else {
+            return;
+        };
+        let Some(device) = device() else {
+            return;
+        };
+        // `vertex_entry` reads float4, float4, half2. A normalized unsigned
+        // format is converted to floating point, so it can feed the first of
+        // them; the half2 input takes a float format just as well.
+        let accepted = VertexDescriptor::new()
+            .with_layout(VertexBufferLayout::new(0, 32))
+            .with_layout(VertexBufferLayout::new(1, 8))
+            .with_attribute(VertexAttribute::new(VertexFormat::UChar4Normalized, 0, 0))
+            .with_attribute(VertexAttribute::new(VertexFormat::Float4, 16, 0))
+            .with_attribute(VertexAttribute::new(VertexFormat::Half2, 0, 1));
+        RenderPipelineState::new(
+            &device,
+            &descriptor_for(&library, "vertex_entry", Some(accepted)),
+        )
+        .expect("normalized and float formats feed float inputs");
+
+        // The whole set descriptor_with_instances already used: two float4s and
+        // a normalized short2 for the half2 input.
+        RenderPipelineState::new(
+            &device,
+            &descriptor_for(&library, "vertex_entry", Some(descriptor_with_instances())),
+        )
+        .expect("a normalized short2 feeds a half2 input");
+    }
+
+    #[test]
+    fn integer_attribute_for_a_float_input_is_rejected() {
+        let Some(library) = library() else {
+            return;
+        };
+        let Some(device) = device() else {
+            return;
+        };
+        let mismatched = VertexDescriptor::new()
+            .with_layout(VertexBufferLayout::new(0, 32))
+            .with_layout(VertexBufferLayout::new(1, 8))
+            .with_attribute(VertexAttribute::new(VertexFormat::UInt1, 0, 0))
+            .with_attribute(VertexAttribute::new(VertexFormat::Float4, 16, 0))
+            .with_attribute(VertexAttribute::new(VertexFormat::Half2, 0, 1));
+        assert_eq!(
+            RenderPipelineState::new(
+                &device,
+                &descriptor_for(&library, "vertex_entry", Some(mismatched))
+            )
+            .expect_err("a u32 attribute cannot feed a float4 input"),
+            Error::VertexFormatMismatch {
+                attribute: 0,
+                format: VertexFormat::UInt1,
+                shader_type: "float4".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unnormalized_short_attributes_feed_integer_inputs() {
+        let Some(library) = library() else {
+            return;
+        };
+        let Some(device) = device() else {
+            return;
+        };
+        // `int_vertex` reads one `int2`.
+        let layout = |format: VertexFormat| {
+            VertexDescriptor::new()
+                .with_layout(VertexBufferLayout::new(0, 8))
+                .with_attribute(VertexAttribute::new(format, 0, 0))
+        };
+        RenderPipelineState::new(
+            &device,
+            &descriptor_for(&library, "int_vertex", Some(layout(VertexFormat::Short2))),
+        )
+        .expect("an unnormalized short2 feeds an int2 input");
+
+        // Normalized formats are converted to floating point first, so they
+        // cannot feed an integer input.
+        assert_eq!(
+            RenderPipelineState::new(
+                &device,
+                &descriptor_for(
+                    &library,
+                    "int_vertex",
+                    Some(layout(VertexFormat::Short2Normalized))
+                )
+            )
+            .expect_err("a normalized short2 cannot feed an int2 input"),
+            Error::VertexFormatMismatch {
+                attribute: 0,
+                format: VertexFormat::Short2Normalized,
+                shader_type: "int2".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn missing_descriptor_attribute_for_an_active_input_is_rejected() {
+        let Some(library) = library() else {
+            return;
+        };
+        let Some(device) = device() else {
+            return;
+        };
+        assert_eq!(
+            RenderPipelineState::new(&device, &descriptor_for(&library, "vertex_entry", None))
+                .expect_err("no vertex descriptor at all"),
+            Error::MissingVertexAttribute {
+                attribute: 0,
+                shader_type: "float4".to_string(),
+            }
+        );
+
+        // A descriptor that stops before the third input: attribute 2 is still
+        // read by the shader.
+        let partial = VertexDescriptor::new()
+            .with_layout(VertexBufferLayout::new(0, 32))
+            .with_attribute(VertexAttribute::new(VertexFormat::Float4, 0, 0))
+            .with_attribute(VertexAttribute::new(VertexFormat::Float4, 16, 0));
+        assert_eq!(
+            RenderPipelineState::new(
+                &device,
+                &descriptor_for(&library, "vertex_entry", Some(partial))
+            )
+            .expect_err("the half2 input has no descriptor attribute"),
+            Error::MissingVertexAttribute {
+                attribute: 2,
+                shader_type: "half2".to_string(),
+            }
+        );
     }
 
     #[test]
