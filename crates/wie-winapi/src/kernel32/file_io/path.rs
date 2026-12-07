@@ -743,29 +743,15 @@ mod path_resolve_tests {
 mod cwd_tests {
     use super::*;
     use crate::state::{FileIoState, WinApiEnvironment};
+    use crate::test_support::test_engine;
     use crate::vfs::VolumeConfig;
     use crate::{HandlerContext, WinApiState};
     use std::path::PathBuf;
     use wie_cpu::{CpuEngine, IcedCpu};
 
-    const STACK_VA: u64 = 0x100_0000;
-    const STACK_SIZE: usize = 0x1_0000;
     const STACK_TOP: u64 = 0x100_FF00;
     const STR_BUF: u64 = 0x6000; // guest string buffer (path in / result out)
     const OUT_BUF: u64 = 0x6400; // guest GetCurrentDirectory result buffer
-
-    /// Minimal engine for handler unit tests (mirrors `state/tests.rs`).
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, STACK_SIZE, wie_cpu::RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
 
     fn test_env() -> WinApiEnvironment {
         WinApiEnvironment {

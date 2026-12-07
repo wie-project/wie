@@ -364,20 +364,14 @@ pub fn handle_dos_date_time_to_file_time(
 #[cfg(test)]
 mod tests {
     use super::write_file_time_as_system_time;
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Where the SYSTEMTIME lands in the test guest's mapped page.
     const SYSTEM_TIME_VA: u64 = 0x3000;
     /// 2024-01-01T00:00:00Z — the FILETIME the VFS reports for every file
     /// (`FIXED_SYSTEM_FILETIME`), i.e. what an archive listing formats.
     const FIXED_FILETIME: u64 = 133_485_408_000_000_000;
-
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
 
     fn read_system_time(cpu: &mut IcedCpu) -> [u16; 8] {
         let mut bytes = [0_u8; 16];
@@ -398,7 +392,7 @@ mod tests {
     /// date while the archive's stored timestamps were correct.
     #[test]
     fn converts_the_input_instant_not_a_constant() {
-        let mut cpu = test_engine();
+        let mut cpu = test_engine_pages_only();
 
         assert!(
             write_file_time_as_system_time(&mut cpu, SYSTEM_TIME_VA, FIXED_FILETIME)
@@ -430,7 +424,7 @@ mod tests {
     /// `false` into `ERROR_INVALID_PARAMETER`.
     #[test]
     fn refuses_an_unrepresentable_instant_and_writes_nothing() {
-        let mut cpu = test_engine();
+        let mut cpu = test_engine_pages_only();
         cpu.mem_write(SYSTEM_TIME_VA, &[0xAA_u8; 16])
             .expect("seed SYSTEMTIME");
 

@@ -506,15 +506,8 @@ fn start_watching_if_needed(obj: &Arc<DirectoryWatchObject>, recursive: bool) ->
 #[allow(clippy::expect_used)]
 mod watch_tests {
     use super::*;
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
-
-    /// Minimal engine with mapped guest memory for drain round-trips.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
         let mut bytes = vec![0_u8; len];
@@ -549,7 +542,7 @@ mod watch_tests {
 
     #[test]
     fn drain_chains_records_with_next_entry_offset() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let obj = watch_obj();
         obj.push(FileNotifyRecord {
             action: FILE_ACTION_ADDED,
@@ -600,7 +593,7 @@ mod watch_tests {
 
     #[test]
     fn drain_restores_records_when_buffer_too_small() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let obj = watch_obj();
         obj.push(FileNotifyRecord {
             action: FILE_ACTION_ADDED,
@@ -619,7 +612,7 @@ mod watch_tests {
 
     #[test]
     fn drain_empty_returns_zero_written() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let obj = watch_obj();
         let written = drain_into_guest(&mut engine, &obj, 0x9000, 64)
             .expect("drain")
