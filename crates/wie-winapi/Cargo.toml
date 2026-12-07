@@ -27,5 +27,20 @@ wie-cpu = { path = "../wie-cpu" }
 goblin.workspace = true
 wie-pe = { path = "../wie-pe" }
 
+# The GPU a guest renderer draws into (`src/gpu`): the process-wide wgpu
+# device and the offscreen render targets, which the CLI's presenter then
+# samples instead of receiving CPU pixels. Same version as the CLI's gated
+# entry (30 — already in Cargo.lock), and deliberately NOT target-gated: the
+# `gpu` module is compiled on every target so a published frame has one GPU
+# payload type, and the `metal` feature is a no-op off Apple, where the adapter
+# request simply finds nothing and `shared_gpu()` caches that `None`. Nothing
+# on the GDI/blit path calls it, so a GDI-only guest never creates a device.
+# `wgsl` for the colour-fill shader; `default-features = false` drops the
+# unused backends (dx12/gles/vulkan/webgpu) from the feature graph.
+wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
+# Blocking on wgpu's async adapter/device requests: wie-winapi has no async
+# runtime either.
+pollster = "1.0"
+
 [lints]
 workspace = true
