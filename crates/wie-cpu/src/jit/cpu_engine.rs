@@ -207,6 +207,10 @@ impl CpuEngine for JitCpu {
         Ok(())
     }
 
+    fn install_stop_signal(&mut self, stop_signal: crate::StopSignal) {
+        self.stop_signal = Some(stop_signal);
+    }
+
     fn configure_jit_fast_path(&mut self, cfg: JitFastPathConfig) {
         self.configure_fast_path(cfg);
         self.invalidate_chain_and_shadow();
@@ -306,7 +310,22 @@ impl CpuEngine for JitCpu {
         self.thread.regs.rip = begin;
         let budget = if count == 0 { 100_000_000_usize } else { count };
         let mut executed = 0_usize;
+        // Interrupt checkpoint: the runtime's stop request is read once per
+        // `STOP_POLL_INSNS` retired instructions, never per block, so ending a
+        // long quantum early (a process exit waiting for this thread to leave
+        // guest code) costs the hot path one counter compare.
+        let mut poll_at = crate::STOP_POLL_INSNS;
         while executed < budget {
+            if executed >= poll_at {
+                poll_at = executed.saturating_add(crate::STOP_POLL_INSNS);
+                if self
+                    .stop_signal
+                    .as_ref()
+                    .is_some_and(crate::StopSignal::is_requested)
+                {
+                    break;
+                }
+            }
             let rip = self.thread.regs.rip;
             if until != 0 && rip == until {
                 break;
