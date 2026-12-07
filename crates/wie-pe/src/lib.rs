@@ -360,7 +360,7 @@ impl PeMapPlan {
 
     /// Absolute VA of section `i`, if present.
     pub fn section_va(&self, i: usize) -> Result<u64, PeMapError> {
-        let s = self
+        let section = self
             .sections
             .get(i)
             .ok_or(PeMapError::InvalidSectionIndex {
@@ -368,7 +368,7 @@ impl PeMapPlan {
                 count: self.sections.len(),
             })?;
         self.image_base
-            .checked_add(u64::from(s.va))
+            .checked_add(u64::from(section.va))
             .ok_or(PeMapError::Overflow { what: "section VA" })
     }
 }
@@ -379,10 +379,10 @@ impl PeMapPlan {
 #[must_use]
 pub fn protect_from_section_characteristics(characteristics: u32) -> u32 {
     let chars = SectionCharacteristics(characteristics);
-    let x = chars.contains(SectionCharacteristics::EXECUTE);
-    let r = chars.contains(SectionCharacteristics::READ);
-    let w = chars.contains(SectionCharacteristics::WRITE);
-    match (r, w, x) {
+    let executable = chars.contains(SectionCharacteristics::EXECUTE);
+    let readable = chars.contains(SectionCharacteristics::READ);
+    let writable = chars.contains(SectionCharacteristics::WRITE);
+    match (readable, writable, executable) {
         (_, true, true) => PAGE_EXECUTE_READWRITE,
         (true, false, true) => PAGE_EXECUTE_READ,
         (_, true, false) => PAGE_READWRITE,

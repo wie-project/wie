@@ -90,52 +90,52 @@ mod tests {
 
     /// Emit one `ACCEL` resource entry: `WORD fFlags`, `WORD wAnsi`, `WORD wId`.
     fn accel_entry(flags: u16, key: u16, id: u16) -> Vec<u8> {
-        let mut b = Vec::new();
-        put_u16(&mut b, flags);
-        put_u16(&mut b, key);
-        put_u16(&mut b, id);
-        b
+        let mut bytes = Vec::new();
+        put_u16(&mut bytes, flags);
+        put_u16(&mut bytes, key);
+        put_u16(&mut bytes, id);
+        bytes
     }
 
     #[test]
     fn parses_accel_table_entries() {
         // Notepad-style table: VIRTKEY/FCONTROL Ctrl+N, VIRTKEY/FSHIFT Shift+O,
         // VIRTKEY/FALT Alt+F, a plain-char 'a' entry, and a bare VIRTKEY F1.
-        let mut b = Vec::new();
-        b.extend(accel_entry(0x0009, 0x4E, 0x0100)); // FVIRTKEY|FCONTROL, VK_N
-        b.extend(accel_entry(0x0005, 0x4F, 0x0103)); // FVIRTKEY|FSHIFT, VK_O
-        b.extend(accel_entry(0x0011, 0x46, 0x0110)); // FVIRTKEY|FALT, VK_F
-        b.extend(accel_entry(0x0000, 0x61, 0x0111)); // plain char 'a'
-        b.extend(accel_entry(0x0001, 0x70, 0x0120)); // FVIRTKEY, VK_F1
+        let mut block_bytes = Vec::new();
+        block_bytes.extend(accel_entry(0x0009, 0x4E, 0x0100)); // FVIRTKEY|FCONTROL, VK_N
+        block_bytes.extend(accel_entry(0x0005, 0x4F, 0x0103)); // FVIRTKEY|FSHIFT, VK_O
+        block_bytes.extend(accel_entry(0x0011, 0x46, 0x0110)); // FVIRTKEY|FALT, VK_F
+        block_bytes.extend(accel_entry(0x0000, 0x61, 0x0111)); // plain char 'a'
+        block_bytes.extend(accel_entry(0x0001, 0x70, 0x0120)); // FVIRTKEY, VK_F1
 
-        let t = parse_accel_table(0x100, 0x0409, &b).expect("table");
-        assert_eq!(t.id, 0x100);
-        assert_eq!(t.entries.len(), 5);
-        assert_eq!(t.entries[0].flags, 0x0009);
-        assert_eq!(t.entries[0].key, 0x4E);
-        assert_eq!(t.entries[0].command_id, 0x0100);
-        assert_eq!(t.entries[1].flags, 0x0005);
-        assert_eq!(t.entries[1].key, 0x4F);
-        assert_eq!(t.entries[1].command_id, 0x0103);
-        assert_eq!(t.entries[2].flags, 0x0011);
-        assert_eq!(t.entries[2].key, 0x46);
-        assert_eq!(t.entries[3].flags, 0x0000);
-        assert_eq!(t.entries[3].key, 0x61);
-        assert_eq!(t.entries[3].command_id, 0x0111);
-        assert_eq!(t.entries[4].flags, 0x0001);
-        assert_eq!(t.entries[4].key, 0x70);
-        assert_eq!(t.entries[4].command_id, 0x0120);
+        let table = parse_accel_table(0x100, 0x0409, &block_bytes).expect("table");
+        assert_eq!(table.id, 0x100);
+        assert_eq!(table.entries.len(), 5);
+        assert_eq!(table.entries[0].flags, 0x0009);
+        assert_eq!(table.entries[0].key, 0x4E);
+        assert_eq!(table.entries[0].command_id, 0x0100);
+        assert_eq!(table.entries[1].flags, 0x0005);
+        assert_eq!(table.entries[1].key, 0x4F);
+        assert_eq!(table.entries[1].command_id, 0x0103);
+        assert_eq!(table.entries[2].flags, 0x0011);
+        assert_eq!(table.entries[2].key, 0x46);
+        assert_eq!(table.entries[3].flags, 0x0000);
+        assert_eq!(table.entries[3].key, 0x61);
+        assert_eq!(table.entries[3].command_id, 0x0111);
+        assert_eq!(table.entries[4].flags, 0x0001);
+        assert_eq!(table.entries[4].key, 0x70);
+        assert_eq!(table.entries[4].command_id, 0x0120);
     }
 
     #[test]
     fn truncated_accel_table_is_lenient() {
         // A trailing partial entry (fewer than 6 bytes) is dropped, not fatal.
-        let mut b = Vec::new();
-        b.extend(accel_entry(0x0001, 0x4E, 0x0100));
-        put_u16(&mut b, 0x0009);
-        put_u16(&mut b, 0x4E);
-        let t = parse_accel_table(1, 0x0409, &b).expect("table");
-        assert_eq!(t.entries.len(), 1);
+        let mut block_bytes = Vec::new();
+        block_bytes.extend(accel_entry(0x0001, 0x4E, 0x0100));
+        put_u16(&mut block_bytes, 0x0009);
+        put_u16(&mut block_bytes, 0x4E);
+        let table = parse_accel_table(1, 0x0409, &block_bytes).expect("table");
+        assert_eq!(table.entries.len(), 1);
         // No bytes at all: the table is treated as absent.
         assert!(parse_accel_table(1, 0x0409, &[]).is_none());
     }
@@ -185,14 +185,14 @@ mod tests {
 
         let tables = parse_accelerators(&image, &sections);
         assert_eq!(tables.len(), 1);
-        let t = &tables[0];
-        assert_eq!(t.id, 0x100);
-        assert_eq!(t.entries.len(), 2);
-        assert_eq!(t.entries[0].flags, 0x0009);
-        assert_eq!(t.entries[0].key, 0x4E);
-        assert_eq!(t.entries[0].command_id, 0x0100);
-        assert_eq!(t.entries[1].key, 0x74);
-        assert_eq!(t.entries[1].command_id, 0x0123);
+        let table = &tables[0];
+        assert_eq!(table.id, 0x100);
+        assert_eq!(table.entries.len(), 2);
+        assert_eq!(table.entries[0].flags, 0x0009);
+        assert_eq!(table.entries[0].key, 0x4E);
+        assert_eq!(table.entries[0].command_id, 0x0100);
+        assert_eq!(table.entries[1].key, 0x74);
+        assert_eq!(table.entries[1].command_id, 0x0123);
     }
 
     #[test]

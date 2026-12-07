@@ -308,10 +308,10 @@ impl<'a> ResourceTree<'a> {
         let count = total.min(room);
         let mut entries = Vec::with_capacity(count);
         for i in 0..count {
-            let e = base.checked_add(i.checked_mul(RESOURCE_DIR_ENTRY_SIZE)?)?;
+            let entry_off = base.checked_add(i.checked_mul(RESOURCE_DIR_ENTRY_SIZE)?)?;
             entries.push((
-                read_u32_at(self.image, e)?,
-                read_u32_at(self.image, e.checked_add(4)?)?,
+                read_u32_at(self.image, entry_off)?,
+                read_u32_at(self.image, entry_off.checked_add(4)?)?,
             ));
         }
         Some(ResourceDir { entries })
@@ -324,9 +324,9 @@ impl<'a> ResourceTree<'a> {
         if (name & RESOURCE_ENTRY_HIGH_BIT) != 0 {
             // Bounds-check the name string without building it (only ids matter).
             let off = self.entry_target(name)?;
-            let len = read_u16_at(self.image, off)?;
+            let unit_count = read_u16_at(self.image, off)?;
             off.checked_add(2)?
-                .checked_add(usize::from(len).checked_mul(2)?)?;
+                .checked_add(usize::from(unit_count).checked_mul(2)?)?;
             Some(ResourceName::Named)
         } else {
             Some(ResourceName::Id(u16::try_from(name & 0xFFFF).ok()?))
@@ -573,13 +573,13 @@ pub(crate) fn read_utf16_string(
 /// [`MAX_STRING_WORDS`] — the cap bounds the scan itself, not just the result.
 fn utf16_terminated_len(body: &[u8]) -> Option<usize> {
     let (pairs, _) = body.as_chunks::<2>();
-    let mut len = 0usize;
+    let mut unit_count = 0usize;
     for pair in pairs {
         if *pair == [0, 0] {
-            return Some(len);
+            return Some(unit_count);
         }
-        len = len.checked_add(1)?;
-        if len > MAX_STRING_WORDS {
+        unit_count = unit_count.checked_add(1)?;
+        if unit_count > MAX_STRING_WORDS {
             return None;
         }
     }
