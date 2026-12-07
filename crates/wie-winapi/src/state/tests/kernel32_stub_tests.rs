@@ -118,9 +118,9 @@ fn test_get_computer_name_w_writes_buffer_and_size() {
     assert_eq!(state.process.last_error, 0);
     let name = read_guest_utf16_raw(&mut engine, name_va, 256);
     assert!(!name.is_empty(), "a computer name must be written");
-    let written = read_test_i32(&mut engine, size_va);
+    let size_out = read_test_i32(&mut engine, size_va);
     assert_eq!(
-        written,
+        size_out,
         i32::try_from(name.encode_utf16().count()).unwrap_or(0),
         "the size field holds the character count excluding NUL"
     );
@@ -158,9 +158,9 @@ fn test_get_user_name_w_writes_buffer_and_size() {
     assert_eq!(state.process.last_error, 0);
     let name = read_guest_utf16_raw(&mut engine, name_va, 256);
     assert!(!name.is_empty(), "a user name must be written");
-    let written = read_test_i32(&mut engine, size_va);
+    let size_out = read_test_i32(&mut engine, size_va);
     assert_eq!(
-        written,
+        size_out,
         i32::try_from(name.encode_utf16().count()).unwrap_or(0),
         "the size field holds the character count excluding NUL"
     );
@@ -180,20 +180,23 @@ fn test_get_user_name_w_null_size_pointer_errors() {
 fn test_get_short_path_name_w_returns_input_unchanged() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let src = 0x5000_u64;
-    let dst = 0x6000_u64;
+    let source_va = 0x5000_u64;
+    let dest_va = 0x6000_u64;
     let path = "C:\\Program Files\\App\\tool.exe";
-    write_guest_utf16(&mut engine, src, path);
+    write_guest_utf16(&mut engine, source_va, path);
     // dst_len (r8) is in WCHARs; 64 covers the 32-char path plus NUL.
-    write_regs(&mut engine, src, dst, 64, 0, 0);
+    write_regs(&mut engine, source_va, dest_va, 64, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "GetShortPathNameW");
     assert_eq!(
         returned,
         u64::try_from(path.encode_utf16().count()).unwrap_or(0),
         "return value is the character count excluding NUL"
     );
-    let out = read_guest_utf16_raw(&mut engine, dst, 64);
-    assert_eq!(out, path, "the mock short-name path echoes the input");
+    let output_path = read_guest_utf16_raw(&mut engine, dest_va, 64);
+    assert_eq!(
+        output_path, path,
+        "the mock short-name path echoes the input"
+    );
 }
 
 #[test]
@@ -267,11 +270,11 @@ fn test_get_thread_priority_registered_thread_is_normal() {
 fn test_get_short_path_name_a_returns_input_unchanged() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let src = 0x5000_u64;
-    let dst = 0x6000_u64;
+    let source_va = 0x5000_u64;
+    let dest_va = 0x6000_u64;
     let path = r"C:\foo\bar.txt";
-    write_guest_ansi(&mut engine, src, path);
-    write_regs(&mut engine, src, dst, 64, 0, 0);
+    write_guest_ansi(&mut engine, source_va, path);
+    write_regs(&mut engine, source_va, dest_va, 64, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "GetShortPathNameA");
     assert_eq!(
         returned,
@@ -279,7 +282,7 @@ fn test_get_short_path_name_a_returns_input_unchanged() {
         "return value is the byte count excluding NUL"
     );
     assert_eq!(
-        read_guest_ansi_raw(&mut engine, dst, 64),
+        read_guest_ansi_raw(&mut engine, dest_va, 64),
         path,
         "the mock short-name path echoes the input"
     );
@@ -289,11 +292,11 @@ fn test_get_short_path_name_a_returns_input_unchanged() {
 fn test_get_long_path_name_w_returns_input_unchanged() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let src = 0x5000_u64;
-    let dst = 0x6000_u64;
+    let source_va = 0x5000_u64;
+    let dest_va = 0x6000_u64;
     let path = r"C:\Users\test\file.txt";
-    write_guest_utf16(&mut engine, src, path);
-    write_regs(&mut engine, src, dst, 64, 0, 0);
+    write_guest_utf16(&mut engine, source_va, path);
+    write_regs(&mut engine, source_va, dest_va, 64, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "GetLongPathNameW");
     assert_eq!(
         returned,
@@ -301,7 +304,7 @@ fn test_get_long_path_name_w_returns_input_unchanged() {
         "return value is the character count excluding NUL"
     );
     assert_eq!(
-        read_guest_utf16_raw(&mut engine, dst, 64),
+        read_guest_utf16_raw(&mut engine, dest_va, 64),
         path,
         "the mock long-path name echoes the input"
     );
@@ -311,11 +314,11 @@ fn test_get_long_path_name_w_returns_input_unchanged() {
 fn test_get_long_path_name_a_returns_input_unchanged() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let src = 0x5000_u64;
-    let dst = 0x6000_u64;
+    let source_va = 0x5000_u64;
+    let dest_va = 0x6000_u64;
     let path = r"C:\Users\test\file.txt";
-    write_guest_ansi(&mut engine, src, path);
-    write_regs(&mut engine, src, dst, 64, 0, 0);
+    write_guest_ansi(&mut engine, source_va, path);
+    write_regs(&mut engine, source_va, dest_va, 64, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "GetLongPathNameA");
     assert_eq!(
         returned,
@@ -323,7 +326,7 @@ fn test_get_long_path_name_a_returns_input_unchanged() {
         "return value is the byte count excluding NUL"
     );
     assert_eq!(
-        read_guest_ansi_raw(&mut engine, dst, 64),
+        read_guest_ansi_raw(&mut engine, dest_va, 64),
         path,
         "the mock long-path name echoes the input"
     );
@@ -467,11 +470,11 @@ fn test_move_file_with_progress_w_delegates_to_move_file() {
         bottle_root: Some(bottle),
         drive_d_root: None,
     };
-    let src = 0x5000_u64;
-    let dst = 0x5100_u64;
-    write_guest_utf16(&mut engine, src, r"C:\a.txt");
-    write_guest_utf16(&mut engine, dst, r"C:\b.txt");
-    write_regs(&mut engine, src, dst, 0, 0, 0);
+    let source_va = 0x5000_u64;
+    let dest_va = 0x5100_u64;
+    write_guest_utf16(&mut engine, source_va, r"C:\a.txt");
+    write_guest_utf16(&mut engine, dest_va, r"C:\b.txt");
+    write_regs(&mut engine, source_va, dest_va, 0, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "MoveFileWithProgressW");
     assert_eq!(returned, 0);
     assert_eq!(state.process.last_error, 5, "ERROR_ACCESS_DENIED");
@@ -512,10 +515,10 @@ fn test_open_file_mapping_w_and_a_not_found() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0, 0, 0, 0, 0);
-    let w = dispatch_extra(&mut engine, &mut state, "OpenFileMappingW");
-    let a = dispatch_extra(&mut engine, &mut state, "OpenFileMappingA");
-    assert_eq!(w, 0, "W variant → NULL");
-    assert_eq!(a, 0, "A variant → NULL");
+    let wide_result = dispatch_extra(&mut engine, &mut state, "OpenFileMappingW");
+    let ansi_result = dispatch_extra(&mut engine, &mut state, "OpenFileMappingA");
+    assert_eq!(wide_result, 0, "W variant → NULL");
+    assert_eq!(ansi_result, 0, "A variant → NULL");
     assert_eq!(state.process.last_error, 2, "ERROR_FILE_NOT_FOUND");
 }
 
@@ -576,11 +579,11 @@ fn test_get_disk_free_space_w_writes_fake_values() {
 fn test_get_logical_drive_strings_w_writes_c_drive() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let buffer = 0x5000_u64;
-    write_regs(&mut engine, 4, buffer, 0, 0, 0);
+    let buffer_va = 0x5000_u64;
+    write_regs(&mut engine, 4, buffer_va, 0, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "GetLogicalDriveStringsW");
     assert_eq!(returned, 4, "TCHAR count of the list");
-    assert_eq!(read_guest_utf16_raw(&mut engine, buffer, 4), r"C:\");
+    assert_eq!(read_guest_utf16_raw(&mut engine, buffer_va, 4), r"C:\");
     // A NULL / too-small buffer still reports the required TCHAR count.
     write_regs(&mut engine, 4, 0, 0, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "GetLogicalDriveStringsW");
@@ -591,11 +594,11 @@ fn test_get_logical_drive_strings_w_writes_c_drive() {
 fn test_get_volume_information_w_writes_volume_info() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let vol_name = 0x5000_u64;
+    let volume_name_va = 0x5000_u64;
     let serial_va = 0x5100_u64;
     let max_comp_va = 0x5200_u64;
     let flags_va = 0x5204_u64;
-    let fs_name = 0x5210_u64;
+    let fs_name_va = 0x5210_u64;
     let fs_len_va = 0x5220_u64;
     // The trailing outputs are POINTERS stored in the caller's stack arg
     // slots at rsp+0x28..0x40 — each points at a guest output buffer.
@@ -606,17 +609,17 @@ fn test_get_volume_information_w_writes_volume_info() {
         .mem_write(STACK_TOP + 0x30, &flags_va.to_le_bytes())
         .expect("write flags pointer");
     engine
-        .mem_write(STACK_TOP + 0x38, &fs_name.to_le_bytes())
+        .mem_write(STACK_TOP + 0x38, &fs_name_va.to_le_bytes())
         .expect("write fs-name pointer");
     engine
         .mem_write(STACK_TOP + 0x40, &fs_len_va.to_le_bytes())
         .expect("write fs-len pointer");
-    write_regs(&mut engine, 0, vol_name, 32, serial_va, 0);
+    write_regs(&mut engine, 0, volume_name_va, 32, serial_va, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "GetVolumeInformationW");
     assert_eq!(returned, 1, "TRUE");
     assert_eq!(state.process.last_error, 0);
     assert_eq!(
-        read_guest_utf16_raw(&mut engine, vol_name, 32),
+        read_guest_utf16_raw(&mut engine, volume_name_va, 32),
         "Bottle",
         "default label when no bottle root is configured"
     );
@@ -636,7 +639,7 @@ fn test_get_volume_information_w_writes_volume_info() {
         "BOTTLE_FS_FLAGS"
     );
     assert_eq!(
-        read_guest_utf16_raw(&mut engine, fs_name, 8),
+        read_guest_utf16_raw(&mut engine, fs_name_va, 8),
         "NTFS",
         "fs-name string keeps its NUL terminator"
     );
@@ -646,11 +649,11 @@ fn test_get_volume_information_w_writes_volume_info() {
         "nFileSystemNameSize holds the char count excluding NUL"
     );
     // The arg slots themselves are only read, never clobbered.
-    let mut slot = [0_u8; 8];
+    let mut slot_bytes = [0_u8; 8];
     engine
-        .mem_read(STACK_TOP + 0x40, &mut slot)
+        .mem_read(STACK_TOP + 0x40, &mut slot_bytes)
         .expect("read fs-len slot");
-    assert_eq!(u64::from_le_bytes(slot), fs_len_va);
+    assert_eq!(u64::from_le_bytes(slot_bytes), fs_len_va);
 }
 
 #[test]
@@ -676,22 +679,22 @@ fn test_get_volume_information_w_null_trailing_pointers() {
     assert_eq!(returned, 1, "TRUE with NULL optional outputs");
     assert_eq!(state.process.last_error, 0);
     // Nothing was written into the (zeroed) arg slots.
-    let mut slot = [0_u8; 8];
+    let mut slot_bytes = [0_u8; 8];
     engine
-        .mem_read(STACK_TOP + 0x40, &mut slot)
+        .mem_read(STACK_TOP + 0x40, &mut slot_bytes)
         .expect("read fs-len slot");
-    assert_eq!(u64::from_le_bytes(slot), 0);
+    assert_eq!(u64::from_le_bytes(slot_bytes), 0);
 }
 
 #[test]
 fn test_get_volume_information_a_writes_volume_info() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let vol_name = 0x5000_u64;
+    let volume_name_va = 0x5000_u64;
     let serial_va = 0x5100_u64;
     let max_comp_va = 0x5200_u64;
     let flags_va = 0x5204_u64;
-    let fs_name = 0x5210_u64;
+    let fs_name_va = 0x5210_u64;
     let fs_len_va = 0x5220_u64;
     // Same pointer-through-slot convention as the W variant.
     engine
@@ -701,16 +704,16 @@ fn test_get_volume_information_a_writes_volume_info() {
         .mem_write(STACK_TOP + 0x30, &flags_va.to_le_bytes())
         .expect("write flags pointer");
     engine
-        .mem_write(STACK_TOP + 0x38, &fs_name.to_le_bytes())
+        .mem_write(STACK_TOP + 0x38, &fs_name_va.to_le_bytes())
         .expect("write fs-name pointer");
     engine
         .mem_write(STACK_TOP + 0x40, &fs_len_va.to_le_bytes())
         .expect("write fs-len pointer");
-    write_regs(&mut engine, 0, vol_name, 32, serial_va, 0);
+    write_regs(&mut engine, 0, volume_name_va, 32, serial_va, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "GetVolumeInformationA");
     assert_eq!(returned, 1, "TRUE");
     assert_eq!(
-        read_guest_ansi_raw(&mut engine, vol_name, 32),
+        read_guest_ansi_raw(&mut engine, volume_name_va, 32),
         "Bottle",
         "default label when no bottle root is configured"
     );
@@ -730,7 +733,7 @@ fn test_get_volume_information_a_writes_volume_info() {
         "BOTTLE_FS_FLAGS"
     );
     assert_eq!(
-        read_guest_ansi_raw(&mut engine, fs_name, 8),
+        read_guest_ansi_raw(&mut engine, fs_name_va, 8),
         "NTFS",
         "fs-name string keeps its NUL terminator"
     );
@@ -775,14 +778,17 @@ fn test_duplicate_handle_pseudo_handle() {
     write_regs(&mut engine, 0, u64::MAX, 0, target_va, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "DuplicateHandle");
     assert_eq!(returned, 1, "TRUE");
-    let mut out = [0_u8; 8];
+    let mut handle_bytes = [0_u8; 8];
     engine
-        .mem_read(target_va, &mut out)
+        .mem_read(target_va, &mut handle_bytes)
         .expect("read dup handle");
-    let dup = u64::from_le_bytes(out);
-    assert_ne!(dup, 0, "a new handle must be written to lpTargetHandle");
+    let duplicated_handle = u64::from_le_bytes(handle_bytes);
+    assert_ne!(
+        duplicated_handle, 0,
+        "a new handle must be written to lpTargetHandle"
+    );
     assert!(
-        state.kernel.sync.object(dup).is_some(),
+        state.kernel.sync.object(duplicated_handle).is_some(),
         "the duplicated handle resolves to a kernel object"
     );
     assert_eq!(state.process.last_error, 0);
@@ -797,14 +803,14 @@ fn test_duplicate_handle_registered_thread() {
     write_regs(&mut engine, 0, src_handle, 0, target_va, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "DuplicateHandle");
     assert_eq!(returned, 1, "TRUE");
-    let mut out = [0_u8; 8];
+    let mut handle_bytes = [0_u8; 8];
     engine
-        .mem_read(target_va, &mut out)
+        .mem_read(target_va, &mut handle_bytes)
         .expect("read dup handle");
-    let dup = u64::from_le_bytes(out);
-    assert_ne!(dup, src_handle, "a fresh handle value");
+    let duplicated_handle = u64::from_le_bytes(handle_bytes);
+    assert_ne!(duplicated_handle, src_handle, "a fresh handle value");
     assert!(
-        state.kernel.sync.object(dup).is_some(),
+        state.kernel.sync.object(duplicated_handle).is_some(),
         "duplicate resolves to a kernel object"
     );
     assert!(
@@ -847,8 +853,8 @@ fn test_terminate_thread_marks_finished() {
     let returned = dispatch_extra(&mut engine, &mut state, "TerminateThread");
     assert_eq!(returned, 1, "TRUE");
     let exit_code = match state.kernel.sync.object(handle) {
-        Some(crate::KernelObject::Thread(t)) => {
-            t.exit_code.load(std::sync::atomic::Ordering::Acquire)
+        Some(crate::KernelObject::Thread(thread)) => {
+            thread.exit_code.load(std::sync::atomic::Ordering::Acquire)
         }
         _ => 0,
     };
@@ -949,13 +955,13 @@ fn test_backup_read_copies_bytes_and_advances_cursor() {
     let handle =
         kernel32::allocate_open_file(&mut state, r"C:\backup.bin", b"0123456789".to_vec(), None)
             .expect("open file");
-    let buf = 0x5000_u64;
+    let buf_va = 0x5000_u64;
     let bytes_read_va = 0x5100_u64;
-    write_regs(&mut engine, handle, buf, 4, bytes_read_va, 0);
+    write_regs(&mut engine, handle, buf_va, 4, bytes_read_va, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "BackupRead");
     assert_eq!(returned, 1, "TRUE");
     let mut data = [0_u8; 4];
-    engine.mem_read(buf, &mut data).expect("read buffer");
+    engine.mem_read(buf_va, &mut data).expect("read buffer");
     assert_eq!(&data, b"0123", "file bytes copied into the guest buffer");
     assert_eq!(
         read_test_i32(&mut engine, bytes_read_va),
@@ -994,10 +1000,10 @@ fn test_backup_write_stores_bytes_and_advances_cursor() {
     let mut state = default_winapi_state();
     let handle = kernel32::allocate_open_file(&mut state, r"C:\backup.bin", vec![0_u8; 8], None)
         .expect("open file");
-    let buf = 0x5000_u64;
+    let buf_va = 0x5000_u64;
     let written_va = 0x5100_u64;
-    write_guest_ansi(&mut engine, buf, "ABCD");
-    write_regs(&mut engine, handle, buf, 4, written_va, 0);
+    write_guest_ansi(&mut engine, buf_va, "ABCD");
+    write_regs(&mut engine, handle, buf_va, 4, written_va, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "BackupWrite");
     assert_eq!(returned, 1, "TRUE");
     assert_eq!(read_test_i32(&mut engine, written_va), 4, "written count");
@@ -1061,9 +1067,9 @@ fn test_raise_exception_unhandled_surfaces_error() {
     // handler, so the dispatch must surface an error rather than succeed.
     write_regs(&mut engine, 0x1234, 0, 0, 0, 0);
     let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
-    let result = kernel32::dispatch_kernel32_extra(&mut ctx, "RaiseException");
+    let dispatch_result = kernel32::dispatch_kernel32_extra(&mut ctx, "RaiseException");
     assert!(
-        result.is_err(),
+        dispatch_result.is_err(),
         "an unhandled RaiseException must surface as an error"
     );
 }
@@ -1076,29 +1082,31 @@ fn test_streaming_seek_to_high_offset_then_read() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     // Build a host file with a recognizable marker at a 28 MiB offset.
-    let tmp = std::env::temp_dir().join(format!("wie-stream-{}.bin", std::process::id()));
-    let _ = std::fs::remove_file(&tmp).ok();
-    std::fs::write(&tmp, b"HEAD").expect("write head");
+    let stream_path = std::env::temp_dir().join(format!("wie-stream-{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&stream_path).ok();
+    std::fs::write(&stream_path, b"HEAD").expect("write head");
     let marker = b"LUMPS-AT-HIGH-OFFSET";
     let marker_off = 28 * 1024 * 1024u64;
     {
-        let mut f = std::fs::OpenOptions::new()
+        let mut host_file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&tmp)
+            .open(&stream_path)
             .expect("open tmp");
         use std::io::{Seek, SeekFrom, Write};
-        f.seek(SeekFrom::Start(marker_off)).expect("seek tmp");
-        f.write_all(marker).expect("write marker");
-        f.flush().expect("flush");
+        host_file
+            .seek(SeekFrom::Start(marker_off))
+            .expect("seek tmp");
+        host_file.write_all(marker).expect("write marker");
+        host_file.flush().expect("flush");
     }
 
     let handle = kernel32::allocate_open_file_ex(
         &mut state,
         r"C:\big.bin",
         Vec::new(),
-        Some(tmp.clone()),
+        Some(stream_path.clone()),
         true,
     )
     .expect("open streaming file");
@@ -1115,13 +1123,13 @@ fn test_streaming_seek_to_high_offset_then_read() {
     // R8 = lpNewFilePointer (output pointer), R9 = dwMoveMethod (FILE_BEGIN=0).
     let new_pos_va = 0x6000_u64;
     write_regs(&mut engine, handle, marker_off, new_pos_va, 0, 0);
-    let ret = {
+    let dispatch_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         crate::dispatch_winapi_id(&mut ctx, crate::WinApiId::Kernel32Setfilepointerex)
             .expect("dispatch")
             .return_value
     };
-    assert_eq!(ret, 1, "SetFilePointerEx TRUE");
+    assert_eq!(dispatch_result, 1, "SetFilePointerEx TRUE");
     let mut pos_bytes = [0_u8; 8];
     engine
         .mem_read(new_pos_va, &mut pos_bytes)
@@ -1137,24 +1145,28 @@ fn test_streaming_seek_to_high_offset_then_read() {
     let buf_va = 0x7000_u64;
     let n_va = 0x7100_u64;
     write_regs(&mut engine, handle, buf_va, marker.len() as u64, n_va, 0);
-    let ret = {
+    let dispatch_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         crate::dispatch_winapi_id(&mut ctx, crate::WinApiId::Kernel32Readfile)
             .expect("dispatch")
             .return_value
     };
-    assert_eq!(ret, 1, "ReadFile TRUE");
+    assert_eq!(dispatch_result, 1, "ReadFile TRUE");
     assert_eq!(
         read_test_i32(&mut engine, n_va) as usize,
         marker.len(),
         "bytes read"
     );
-    let mut got = [0_u8; 32];
-    let got_len = got.len().min(marker.len());
+    let mut read_back = [0_u8; 32];
+    let read_len = read_back.len().min(marker.len());
     engine
-        .mem_read(buf_va, &mut got[..got_len])
+        .mem_read(buf_va, &mut read_back[..read_len])
         .expect("read guest buffer");
-    assert_eq!(&got[..got_len], marker, "marker read back at high offset");
+    assert_eq!(
+        &read_back[..read_len],
+        marker,
+        "marker read back at high offset"
+    );
 
-    let _ = std::fs::remove_file(&tmp).ok();
+    let _ = std::fs::remove_file(&stream_path).ok();
 }

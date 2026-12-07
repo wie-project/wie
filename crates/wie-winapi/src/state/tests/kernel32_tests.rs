@@ -30,12 +30,19 @@ fn test_critical_section_reenter_single_thread() {
         &mut state,
     ))
     .expect("enter2");
-    let mut rec = [0_u8; 4];
-    engine.mem_read(cs + 12, &mut rec).expect("read recursion");
-    assert_eq!(u32::from_le_bytes(rec), 2);
-    let mut owner = [0_u8; 8];
-    engine.mem_read(cs + 16, &mut owner).expect("read owner");
-    assert_eq!(u64::from_le_bytes(owner), u64::from(PRIMARY_THREAD_ID));
+    let mut recursion_count_bytes = [0_u8; 4];
+    engine
+        .mem_read(cs + 12, &mut recursion_count_bytes)
+        .expect("read recursion");
+    assert_eq!(u32::from_le_bytes(recursion_count_bytes), 2);
+    let mut owner_tid_bytes = [0_u8; 8];
+    engine
+        .mem_read(cs + 16, &mut owner_tid_bytes)
+        .expect("read owner");
+    assert_eq!(
+        u64::from_le_bytes(owner_tid_bytes),
+        u64::from(PRIMARY_THREAD_ID)
+    );
     write_regs(&mut engine, cs, 0, 0, 0, 0);
     kernel32::handle_leave_critical_section(&mut HandlerContext::new(
         &mut engine,
@@ -51,9 +58,9 @@ fn test_critical_section_reenter_single_thread() {
     ))
     .expect("leave2");
     engine
-        .mem_read(cs + 16, &mut owner)
+        .mem_read(cs + 16, &mut owner_tid_bytes)
         .expect("read owner unlocked");
-    assert_eq!(u64::from_le_bytes(owner), 0);
+    assert_eq!(u64::from_le_bytes(owner_tid_bytes), 0);
     assert_eq!(state.kernel.threads.current_tid(), PRIMARY_THREAD_ID);
 }
 
@@ -67,43 +74,46 @@ fn test_interlocked_ops_host_atomics() {
 
     // Increment → 1
     write_regs(&mut engine, cell, 0, 0, 0, 0);
-    let r = {
+    let interlocked_increment_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         kernel32::dispatch_kernel32_extra(&mut ctx, "InterlockedIncrement")
     }
     .expect("dispatch")
     .expect("handled");
-    assert_eq!(rax_low_i32(r.return_value), 1);
+    assert_eq!(rax_low_i32(interlocked_increment_result.return_value), 1);
 
     // ExchangeAdd(+5) returns previous 1, cell becomes 6
     write_regs(&mut engine, cell, 5, 0, 0, 0);
-    let r = {
+    let interlocked_exchange_add_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         kernel32::dispatch_kernel32_extra(&mut ctx, "InterlockedExchangeAdd")
     }
     .expect("dispatch")
     .expect("handled");
-    assert_eq!(rax_low_i32(r.return_value), 1);
+    assert_eq!(rax_low_i32(interlocked_exchange_add_result.return_value), 1);
 
     // CompareExchange success 6→99
     write_regs(&mut engine, cell, 99, 6, 0, 0);
-    let r = {
+    let interlocked_compare_exchange_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         kernel32::dispatch_kernel32_extra(&mut ctx, "InterlockedCompareExchange")
     }
     .expect("dispatch")
     .expect("handled");
-    assert_eq!(rax_low_i32(r.return_value), 6);
+    assert_eq!(
+        rax_low_i32(interlocked_compare_exchange_result.return_value),
+        6
+    );
 
     // CompareExchange fail (expect 6, still 99)
     write_regs(&mut engine, cell, 1, 6, 0, 0);
-    let r = {
+    let compare_exchange_miss_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         kernel32::dispatch_kernel32_extra(&mut ctx, "InterlockedCompareExchange")
     }
     .expect("dispatch")
     .expect("handled");
-    assert_eq!(rax_low_i32(r.return_value), 99);
+    assert_eq!(rax_low_i32(compare_exchange_miss_result.return_value), 99);
 
     let mut bytes = [0_u8; 4];
     engine.mem_read(cell, &mut bytes).expect("read");
@@ -115,13 +125,16 @@ fn test_interlocked_ops_host_atomics() {
         .mem_write(cell64, &10_i64.to_le_bytes())
         .expect("zero64");
     write_regs(&mut engine, cell64, 0, 0, 0, 0);
-    let r = {
+    let interlocked_increment64_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         kernel32::dispatch_kernel32_extra(&mut ctx, "InterlockedIncrement64")
     }
     .expect("dispatch")
     .expect("handled");
-    assert_eq!(i64::from_le_bytes(r.return_value.to_le_bytes()), 11);
+    assert_eq!(
+        i64::from_le_bytes(interlocked_increment64_result.return_value.to_le_bytes()),
+        11
+    );
 }
 
 #[test]
@@ -161,13 +174,13 @@ fn test_get_last_error() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     state.process.last_error = 123;
-    let r = kernel32::handle_get_last_error(&mut HandlerContext::new(
+    let get_last_error_result = kernel32::handle_get_last_error(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetLastError");
-    assert_eq!(r.return_value, 123);
+    assert_eq!(get_last_error_result.return_value, 123);
 }
 
 #[test]
@@ -203,17 +216,17 @@ fn test_get_startup_info_w_writes_startupinfow() {
         .expect("write sentinel return address");
     let id = crate::resolve_winapi_id("kernel32.dll", "GetStartupInfoW")
         .expect("GetStartupInfoW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetStartupInfoW must dispatch");
     assert_eq!(
-        r.return_address, 0x1234_5678,
+        dispatch_result.return_address, 0x1234_5678,
         "handler must return past the call"
     );
     // GetStartupInfoW is VOID; RAX mirrors the A variant (unspecified, 0).
-    assert_eq!(r.return_value, 0);
+    assert_eq!(dispatch_result.return_value, 0);
     // Mirror of GetStartupInfoA: cb = 104, dwFlags = 0, wShowWindow = 1.
     let mut cb = [0_u8; 4];
     engine.mem_read(info_va, &mut cb).expect("read cb");
@@ -232,12 +245,12 @@ fn test_get_startup_info_w_writes_startupinfow() {
     // not leak into the untouched fields. Only the cb low byte (offset 0,
     // cb = 104 = 0x68 LE) and the wShowWindow low byte (offset 64, value 1)
     // may be nonzero; dwFlags (60..64) is written as 0.
-    let mut full = [0_u8; 104];
+    let mut startup_info_bytes = [0_u8; 104];
     engine
-        .mem_read(info_va, &mut full)
+        .mem_read(info_va, &mut startup_info_bytes)
         .expect("read full STARTUPINFOW");
     let mut nonzero_offsets: Vec<usize> = Vec::new();
-    for (offset, &byte) in full.iter().enumerate() {
+    for (offset, &byte) in startup_info_bytes.iter().enumerate() {
         if byte != 0 {
             nonzero_offsets.push(offset);
         }
@@ -263,20 +276,20 @@ fn test_get_user_default_ui_language_returns_lang_id() {
         .expect("write sentinel return address");
     let id = crate::resolve_winapi_id("kernel32.dll", "GetUserDefaultUILanguage")
         .expect("GetUserDefaultUILanguage must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetUserDefaultUILanguage must dispatch");
     assert_eq!(
-        r.return_address, 0x1234_5678,
+        dispatch_result.return_address, 0x1234_5678,
         "handler must return past the call"
     );
     // UI language LANGID comes from the process-wide OnceLock, derived from
     // the host locale (whatever it is on the test machine). The handler reads
     // the same value the locale-aware resolvers use.
     assert_eq!(
-        r.return_value,
+        dispatch_result.return_value,
         u64::from(crate::user32::lang::ui_language()),
         "UI language must be the process-wide host-derived LANGID"
     );
@@ -288,8 +301,8 @@ fn test_get_user_default_ui_language_returns_lang_id() {
 fn push_string_block(state: &mut WinApiState, lang: u16, block: u16, strings: &[&str]) {
     use wie_pe::resources::StringBlock;
     let mut slots: [String; 16] = std::array::from_fn(|_| String::new());
-    for (i, s) in strings.iter().enumerate() {
-        slots[i] = (*s).to_owned();
+    for (i, text) in strings.iter().enumerate() {
+        slots[i] = (*text).to_owned();
     }
     state.process.main_module_strings.push(StringBlock {
         block,
@@ -320,10 +333,10 @@ fn push_locale_string_blocks(state: &mut WinApiState) {
 /// Dispatch `LoadStringW` for `id` and return the copied guest buffer.
 fn load_string_w(engine: &mut IcedCpu, state: &mut WinApiState, id: u16) -> String {
     let image_base = default_env().image_base;
-    let buf = 0x3000;
-    write_regs(engine, image_base, u64::from(id), buf, 64, 0);
+    let string_va = 0x3000;
+    write_regs(engine, image_base, u64::from(id), string_va, 64, 0);
     dispatch_user32(engine, state, "LoadStringW");
-    read_guest_utf16_raw(engine, buf, 64)
+    read_guest_utf16_raw(engine, string_va, 64)
 }
 
 /// The `(title, filter)` texts the resolution chain must pick for the process
@@ -384,7 +397,7 @@ fn test_load_menu_w_picks_ui_language_locale() {
     write_regs(&mut engine, image_base, 0x201, 0, 0, 0);
     let handle = dispatch_user32(&mut engine, &mut state, "LoadMenuW");
     assert_ne!(handle, 0, "known menu id must return a nonzero HMENU");
-    let record = state
+    let menu_record = state
         .window_state()
         .menus
         .iter()
@@ -392,7 +405,7 @@ fn test_load_menu_w_picks_ui_language_locale() {
         .expect("menu record exists");
     assert!(
         matches!(
-            record.items.first(),
+            menu_record.items.first(),
             Some(crate::user32::menu::MenuEntry::Item { text, .. }) if text == title
         ),
         "UI language must resolve the locale-matching menu template"
@@ -434,23 +447,23 @@ fn test_create_font_indirect_w_resolves_logfontw() {
         .expect("write sentinel return address");
     let id = crate::resolve_winapi_id("gdi32.dll", "CreateFontIndirectW")
         .expect("CreateFontIndirectW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("CreateFontIndirectW must dispatch");
     assert_eq!(
-        r.return_address, 0x1234_5678,
+        dispatch_result.return_address, 0x1234_5678,
         "handler must return past the call"
     );
     // Nonzero HFONT that resolves through the font record table.
     assert_ne!(
-        r.return_value, 0,
+        dispatch_result.return_value, 0,
         "CreateFontIndirectW must return an HFONT"
     );
     let font = state
         .gdi_state()
-        .find_font(crate::handles::Hfont::from(r.return_value))
+        .find_font(crate::handles::Hfont::from(dispatch_result.return_value))
         .expect("returned HFONT must resolve to a font record");
     assert_eq!(font.family, "Segoe UI", "UTF-16 face name round trip");
     assert_eq!(font.height, 16);
@@ -476,17 +489,17 @@ fn test_load_icon_w_make_int_resource_returns_icon() {
         .expect("write sentinel return address");
     let id = crate::resolve_winapi_id("user32.dll", "LoadIconW")
         .expect("LoadIconW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("LoadIconW must dispatch");
     assert_eq!(
-        r.return_address, 0x1234_5678,
+        dispatch_result.return_address, 0x1234_5678,
         "handler must return past the call"
     );
     assert_eq!(
-        r.return_value,
+        dispatch_result.return_value,
         user32::FAKE_ICON_HANDLE,
         "LoadIconW(MAKEINTRESOURCEW) must return the shared fake icon handle"
     );
@@ -509,17 +522,17 @@ fn test_load_cursor_w_make_int_resource_returns_cursor() {
         .expect("write sentinel return address");
     let id = crate::resolve_winapi_id("user32.dll", "LoadCursorW")
         .expect("LoadCursorW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("LoadCursorW must dispatch");
     assert_eq!(
-        r.return_address, 0x1234_5678,
+        dispatch_result.return_address, 0x1234_5678,
         "handler must return past the call"
     );
     assert_eq!(
-        r.return_value,
+        dispatch_result.return_value,
         user32::FAKE_CURSOR_HANDLE,
         "LoadCursorW(MAKEINTRESOURCEW) must return the shared fake cursor handle"
     );
@@ -540,13 +553,13 @@ fn test_load_cursor_w_string_name_decodes_utf16() {
         .expect("write sentinel return address");
     let id = crate::resolve_winapi_id("user32.dll", "LoadCursorW")
         .expect("LoadCursorW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("LoadCursorW must dispatch");
     assert_eq!(
-        r.return_value,
+        dispatch_result.return_value,
         user32::FAKE_CURSOR_HANDLE,
         "name-based LoadCursorW must resolve to the shared fake cursor handle"
     );
@@ -567,13 +580,13 @@ fn test_load_icon_w_string_name_decodes_utf16() {
         .expect("write sentinel return address");
     let id = crate::resolve_winapi_id("user32.dll", "LoadIconW")
         .expect("LoadIconW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("LoadIconW must dispatch");
     assert_eq!(
-        r.return_value,
+        dispatch_result.return_value,
         user32::FAKE_ICON_HANDLE,
         "name-based LoadIconW must resolve to the shared fake icon handle"
     );
@@ -609,12 +622,12 @@ fn register_window_message(
     engine: &mut IcedCpu,
 ) -> u64 {
     let id = crate::resolve_winapi_id(library, name).expect("must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(engine, test_environment(), state),
         id,
     )
     .expect("RegisterWindowMessage must dispatch");
-    r.return_value
+    dispatch_result.return_value
 }
 
 #[test]
@@ -736,32 +749,35 @@ fn test_register_window_message_a_and_w_share_cache() {
 fn test_heap_free_double_free_returns_false() {
     let mut engine = test_engine();
     let mut state = winapi_state_default();
-    let p = state
+    let allocation = state
         .heap_state
         .heap
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .alloc(64);
-    assert_ne!(p, 0);
+    assert_ne!(allocation, 0);
 
-    write_regs(&mut engine, 0x1, 0, p, 0, 0);
-    let r = kernel32::handle_heap_free(&mut HandlerContext::new(
+    write_regs(&mut engine, 0x1, 0, allocation, 0, 0);
+    let heap_free_result = kernel32::handle_heap_free(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("HeapFree");
-    assert_eq!(r.return_value, 1, "first free must succeed");
+    assert_eq!(heap_free_result.return_value, 1, "first free must succeed");
 
     state.process.last_error = 0;
-    write_regs(&mut engine, 0x1, 0, p, 0, 0);
-    let r = kernel32::handle_heap_free(&mut HandlerContext::new(
+    write_regs(&mut engine, 0x1, 0, allocation, 0, 0);
+    let heap_free_result = kernel32::handle_heap_free(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("HeapFree double");
-    assert_eq!(r.return_value, 0, "double free must return FALSE");
+    assert_eq!(
+        heap_free_result.return_value, 0,
+        "double free must return FALSE"
+    );
     assert_eq!(state.process.last_error, 6, "ERROR_INVALID_HANDLE");
 }
 
@@ -817,14 +833,14 @@ fn test_set_error_mode() {
     let mut state = default_winapi_state();
     state.process.error_mode = 0;
     write_regs(&mut engine, 0x02, 0, 0, 0, STACK_TOP);
-    let r = kernel32::handle_set_error_mode(&mut HandlerContext::new(
+    let set_error_mode_result = kernel32::handle_set_error_mode(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("SetErrorMode");
     // Previous mode was 0.
-    assert_eq!(r.return_value, 0);
+    assert_eq!(set_error_mode_result.return_value, 0);
     assert_eq!(state.process.error_mode, 2);
 }
 
@@ -835,41 +851,37 @@ fn test_set_thread_error_mode() {
     state.process.error_mode = 1;
     let prev_va = 0x4000;
     write_regs(&mut engine, 0x03, prev_va, 0, 0, STACK_TOP);
-    let r = kernel32::handle_set_thread_error_mode(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
+    let set_thread_error_mode_result = kernel32::handle_set_thread_error_mode(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+    )
     .expect("SetThreadErrorMode");
-    assert_eq!(r.return_value, 1); // TRUE
+    assert_eq!(set_thread_error_mode_result.return_value, 1); // TRUE
     assert_eq!(state.process.error_mode, 3);
-    let mut buf = [0_u8; 4];
-    engine.mem_read(prev_va, &mut buf).ok();
-    assert_eq!(u32::from_le_bytes(buf), 1); // previous mode written back
+    let mut previous_mode_bytes = [0_u8; 4];
+    engine.mem_read(prev_va, &mut previous_mode_bytes).ok();
+    assert_eq!(u32::from_le_bytes(previous_mode_bytes), 1); // previous mode written back
 }
 
 #[test]
 fn test_get_long_path_name_w_returns_input() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let src = 0x3000;
-    let dst = 0x4000;
-    let units: Vec<u16> = "C:\\test".encode_utf16().collect();
+    let source_va = 0x3000;
+    let dest_va = 0x4000;
+    let wide_units: Vec<u16> = "C:\\test".encode_utf16().collect();
     let mut bytes = Vec::new();
-    for u in &units {
-        bytes.extend_from_slice(&u.to_le_bytes());
+    for unit in &wide_units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
     }
     bytes.push(0);
     bytes.push(0); // NUL terminator
-    engine.mem_write(src, &bytes).ok();
-    write_regs(&mut engine, src, dst, 260, 0, STACK_TOP);
-    let r = kernel32::handle_get_long_path_name_w(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
+    engine.mem_write(source_va, &bytes).ok();
+    write_regs(&mut engine, source_va, dest_va, 260, 0, STACK_TOP);
+    let get_long_path_name_result = kernel32::handle_get_long_path_name_w(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+    )
     .expect("GetLongPathNameW");
-    assert_eq!(r.return_value, 7); // "C:\test" = 7 chars
+    assert_eq!(get_long_path_name_result.return_value, 7); // "C:\test" = 7 chars
 }
 
 #[test]
@@ -877,13 +889,13 @@ fn test_create_job_object_w() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
-    let r = kernel32::handle_create_job_object_w(&mut HandlerContext::new(
+    let create_job_object_result = kernel32::handle_create_job_object_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("CreateJobObjectW");
-    assert!(r.return_value != 0);
+    assert!(create_job_object_result.return_value != 0);
 }
 
 #[test]
@@ -923,13 +935,13 @@ fn test_open_thread_creates_handle() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0x1000, 0, 0x5678, 0, STACK_TOP);
-    let r = kernel32::handle_open_thread(&mut HandlerContext::new(
+    let open_thread_result = kernel32::handle_open_thread(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("OpenThread");
-    assert!(r.return_value != 0);
+    assert!(open_thread_result.return_value != 0);
 }
 
 #[test]
@@ -959,13 +971,11 @@ fn test_get_file_attributes_ex_w_not_found() {
         0,
         STACK_TOP,
     );
-    let r = kernel32::handle_get_file_attributes_ex_w(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
+    let get_file_attributes_result = kernel32::handle_get_file_attributes_ex_w(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+    )
     .expect("GetFileAttributesExW");
-    assert_eq!(r.return_value, 0); // FALSE
+    assert_eq!(get_file_attributes_result.return_value, 0); // FALSE
     assert_eq!(state.process.last_error, 2); // ERROR_FILE_NOT_FOUND
 }
 
@@ -974,13 +984,13 @@ fn test_backup_read_invalid_handle() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0xDEAD, 0x4000, 64, 0x5000, STACK_TOP);
-    let r = kernel32::handle_backup_read(&mut HandlerContext::new(
+    let backup_read_result = kernel32::handle_backup_read(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("BackupRead");
-    assert_eq!(r.return_value, 0); // FALSE
+    assert_eq!(backup_read_result.return_value, 0); // FALSE
     assert_eq!(state.process.last_error, 6); // ERROR_INVALID_HANDLE
 }
 
@@ -989,7 +999,7 @@ fn test_suspend_thread_invalid_handle() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0xDEAD, 0, 0, 0, STACK_TOP);
-    let _r = kernel32::handle_suspend_thread(&mut HandlerContext::new(
+    let _suspend_result = kernel32::handle_suspend_thread(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
@@ -1003,13 +1013,13 @@ fn test_lock_file_validates_handle() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0xDEAD, 0, 0, 0, STACK_TOP);
-    let r = kernel32::handle_lock_file(&mut HandlerContext::new(
+    let lock_file_result = kernel32::handle_lock_file(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("LockFile");
-    assert_eq!(r.return_value, 0); // FALSE — invalid handle
+    assert_eq!(lock_file_result.return_value, 0); // FALSE — invalid handle
     assert_eq!(state.process.last_error, 6); // ERROR_INVALID_HANDLE
 }
 
@@ -1018,13 +1028,11 @@ fn test_set_file_valid_data_validates_handle() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0xDEAD, 0, 0, 0, STACK_TOP);
-    let r = kernel32::handle_set_file_valid_data(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
+    let set_file_valid_data_result = kernel32::handle_set_file_valid_data(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+    )
     .expect("SetFileValidData");
-    assert_eq!(r.return_value, 0); // FALSE — invalid handle
+    assert_eq!(set_file_valid_data_result.return_value, 0); // FALSE — invalid handle
     assert_eq!(state.process.last_error, 6);
 }
 
@@ -1056,13 +1064,13 @@ fn test_create_file_mapping_w_registers_and_validates() {
     engine
         .mem_write(STACK_TOP + 0x28, &3_u32.to_le_bytes())
         .ok(); // OPEN_EXISTING
-    let opened = kernel32::handle_create_file_w(&mut HandlerContext::new(
+    let create_file_result = kernel32::handle_create_file_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("CreateFileW");
-    let file_handle = opened.return_value;
+    let file_handle = create_file_result.return_value;
     assert_ne!(file_handle, u64::MAX, "valid file handle");
 
     // CreateFileMappingW(hFile, 0, PAGE_READONLY=2, 0, 0, 0): size 0 → file size.
@@ -1070,13 +1078,13 @@ fn test_create_file_mapping_w_registers_and_validates() {
     engine
         .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
         .ok(); // dwMaximumSizeLow
-    let mapped = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+    let create_mapping_result = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("CreateFileMappingW");
-    let mapping_handle = mapped.return_value;
+    let mapping_handle = create_mapping_result.return_value;
     assert_ne!(mapping_handle, 0, "mapping handle must be non-zero");
 
     // The mapping object exists in the kernel table and carries the file size.
@@ -1097,13 +1105,13 @@ fn test_create_file_mapping_w_registers_and_validates() {
     engine
         .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
         .ok();
-    let failed = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+    let bogus_mapping_result = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("CreateFileMappingW bogus");
-    assert_eq!(failed.return_value, 0, "bogus handle → NULL");
+    assert_eq!(bogus_mapping_result.return_value, 0, "bogus handle → NULL");
     assert_eq!(state.process.last_error, 6, "ERROR_INVALID_HANDLE");
 
     let _cleanup = std::fs::remove_file(&host);
@@ -1135,39 +1143,39 @@ fn test_map_view_of_file_copies_bytes_into_guest_memory() {
     engine
         .mem_write(STACK_TOP + 0x28, &3_u32.to_le_bytes())
         .ok();
-    let opened = kernel32::handle_create_file_w(&mut HandlerContext::new(
+    let create_file_result = kernel32::handle_create_file_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("CreateFileW");
-    let file_handle = opened.return_value;
+    let file_handle = create_file_result.return_value;
 
     // CreateFileMappingW → mapping handle.
     write_regs(&mut engine, file_handle, 0, 2, 0, STACK_TOP);
     engine
         .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
         .ok();
-    let mapped = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+    let create_mapping_result = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("CreateFileMappingW");
-    let mapping_handle = mapped.return_value;
+    let mapping_handle = create_mapping_result.return_value;
 
     // MapViewOfFile(mapping, FILE_MAP_READ=4, offsetHigh=0, offsetLow=0, 0=whole file).
     write_regs(&mut engine, mapping_handle, 4, 0, 0, STACK_TOP);
     engine
         .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
         .ok(); // dwNumberOfBytesToMap
-    let view = kernel32::handle_map_view_of_file(&mut HandlerContext::new(
+    let map_view_result = kernel32::handle_map_view_of_file(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("MapViewOfFile");
-    let view_va = view.return_value;
+    let view_va = map_view_result.return_value;
     assert_ne!(view_va, 0, "view must be a guest VA");
 
     // The guest reads the mapped file's bytes at view_va.
@@ -1185,17 +1193,17 @@ fn test_map_view_of_file_copies_bytes_into_guest_memory() {
     engine
         .mem_write(STACK_TOP + 0x28, &4_u64.to_le_bytes())
         .ok(); // 4 bytes
-    let view2 = kernel32::handle_map_view_of_file(&mut HandlerContext::new(
+    let partial_view_result = kernel32::handle_map_view_of_file(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("MapViewOfFile partial");
-    let view2_va = view2.return_value;
-    assert_ne!(view2_va, 0);
+    let partial_view_va = partial_view_result.return_value;
+    assert_ne!(partial_view_va, 0);
     let mut tail = [0_u8; 4];
     engine
-        .mem_read(view2_va, &mut tail)
+        .mem_read(partial_view_va, &mut tail)
         .expect("read partial view");
     assert_eq!(&tail, b"4567", "offset + length respected");
 
@@ -1207,7 +1215,7 @@ fn test_map_view_of_file_copies_bytes_into_guest_memory() {
         &mut state,
     ))
     .expect("UnmapViewOfFile");
-    write_regs(&mut engine, view2_va, 0, 0, 0, STACK_TOP);
+    write_regs(&mut engine, partial_view_va, 0, 0, 0, STACK_TOP);
     kernel32::handle_unmap_view_of_file(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
@@ -1250,13 +1258,13 @@ fn test_file_op_without_root_creates_and_writes_the_global_bottle() {
     engine
         .mem_write(STACK_TOP + 0x28, &2_u32.to_le_bytes())
         .ok();
-    let created = kernel32::handle_create_file_w(&mut HandlerContext::new(
+    let create_file_result = kernel32::handle_create_file_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("CreateFileW without a root must not error");
-    let file_handle = created.return_value;
+    let file_handle = create_file_result.return_value;
     assert_ne!(
         file_handle,
         u64::MAX,
@@ -1274,18 +1282,18 @@ fn test_file_op_without_root_creates_and_writes_the_global_bottle() {
         0x6000,
         STACK_TOP,
     );
-    let wrote = kernel32::handle_write_file(&mut HandlerContext::new(
+    let write_file_result = kernel32::handle_write_file(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("WriteFile");
-    assert_eq!(wrote.return_value, 1, "WriteFile succeeds");
-    let mut written = [0_u8; 4];
+    assert_eq!(write_file_result.return_value, 1, "WriteFile succeeds");
+    let mut written_count_bytes = [0_u8; 4];
     engine
-        .mem_read(0x6000, &mut written)
+        .mem_read(0x6000, &mut written_count_bytes)
         .expect("read written count");
-    assert_eq!(u32::from_le_bytes(written), DATA.len() as u32);
+    assert_eq!(u32::from_le_bytes(written_count_bytes), DATA.len() as u32);
 
     write_regs(&mut engine, file_handle, 0, 0, 0, STACK_TOP);
     kernel32::handle_close_handle(&mut HandlerContext::new(
@@ -1339,13 +1347,13 @@ fn test_create_file_delete_on_close_unlinks_at_close() {
     engine
         .mem_write(STACK_TOP + 0x30, &0x0400_0000_u32.to_le_bytes())
         .ok();
-    let created = kernel32::handle_create_file_w(&mut HandlerContext::new(
+    let create_file_result = kernel32::handle_create_file_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("CreateFileW with FILE_FLAG_DELETE_ON_CLOSE");
-    let file_handle = created.return_value;
+    let file_handle = create_file_result.return_value;
     assert_ne!(file_handle, u64::MAX, "handle created");
     assert!(
         state
@@ -1423,38 +1431,50 @@ fn test_read_file_past_end_of_file_reads_zero_bytes() {
     engine
         .mem_write(STACK_TOP + 0x28, &3_u32.to_le_bytes())
         .ok(); // OPEN_EXISTING
-    let opened = kernel32::handle_create_file_w(&mut HandlerContext::new(
+    let create_file_result = kernel32::handle_create_file_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("CreateFileW");
-    let file_handle = opened.return_value;
+    let file_handle = create_file_result.return_value;
     assert_ne!(file_handle, u64::MAX, "valid file handle");
 
     // SetFilePointerEx(hFile, 32, NULL, FILE_BEGIN): 16 bytes past a 16-byte file.
     write_regs(&mut engine, file_handle, 32, 0, 0, STACK_TOP);
-    let seeked = kernel32::handle_set_file_pointer_ex(&mut HandlerContext::new(
+    let set_file_pointer_result = kernel32::handle_set_file_pointer_ex(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("SetFilePointerEx");
-    assert_eq!(seeked.return_value, 1, "a seek past EOF is legal");
+    assert_eq!(
+        set_file_pointer_result.return_value, 1,
+        "a seek past EOF is legal"
+    );
 
     const BUF_VA: u64 = 0x5000;
     const GOT_VA: u64 = 0x6000;
     write_regs(&mut engine, file_handle, BUF_VA, 8, GOT_VA, STACK_TOP);
-    let read = kernel32::handle_read_file(&mut HandlerContext::new(
+    let read_file_result = kernel32::handle_read_file(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("ReadFile past EOF is not an error");
-    assert_eq!(read.return_value, 1, "ReadFile reports success at EOF");
-    let mut got = [0_u8; 4];
-    engine.mem_read(GOT_VA, &mut got).expect("read bytes-read");
-    assert_eq!(u32::from_le_bytes(got), 0, "zero bytes read past the end");
+    assert_eq!(
+        read_file_result.return_value, 1,
+        "ReadFile reports success at EOF"
+    );
+    let mut bytes_read_bytes = [0_u8; 4];
+    engine
+        .mem_read(GOT_VA, &mut bytes_read_bytes)
+        .expect("read bytes-read");
+    assert_eq!(
+        u32::from_le_bytes(bytes_read_bytes),
+        0,
+        "zero bytes read past the end"
+    );
     assert_eq!(state.process.last_error, 0, "no error past the end");
 
     drop(std::fs::remove_file(&host));
@@ -1463,7 +1483,7 @@ fn test_read_file_past_end_of_file_reads_zero_bytes() {
 /// Dispatch one fixed-dir handler (`GetWindowsDirectory*`, `GetSystemDirectory*`,
 /// `GetTempPath*`) and return its return value.
 fn dispatch_fixed_dir_handler(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
-    let result = {
+    let handler_result = {
         let mut ctx = HandlerContext::new(engine, default_env(), state);
         match name {
             "GetWindowsDirectoryW" => kernel32::handle_get_windows_directory_w(&mut ctx),
@@ -1476,7 +1496,7 @@ fn dispatch_fixed_dir_handler(engine: &mut IcedCpu, state: &mut WinApiState, nam
         }
     }
     .expect("fixed-dir handler must dispatch");
-    result.return_value
+    handler_result.return_value
 }
 
 /// The path-returning kernel32 handlers must point INTO the seeded default
@@ -1504,30 +1524,32 @@ fn test_windows_system_and_temp_dir_handlers_return_seeded_paths() {
         ("GetTempPathW", 0x6400, r"C:\Users\WIE\AppData\Local\Temp\"),
         ("GetTempPathA", 0x6500, r"C:\Users\WIE\AppData\Local\Temp\"),
     ];
-    for &(name, buf, expected) in cases {
+    for &(name, buf_va, expected) in cases {
         // GetTempPath* takes (nBufferLength, lpBuffer); the directory getters
         // take (lpBuffer, uSize) — the opposite argument order.
         if name.starts_with("GetTempPath") {
-            write_regs(&mut engine, 260, buf, 0, 0, STACK_TOP);
+            write_regs(&mut engine, 260, buf_va, 0, 0, STACK_TOP);
         } else {
-            write_regs(&mut engine, buf, 260, 0, 0, STACK_TOP);
+            write_regs(&mut engine, buf_va, 260, 0, 0, STACK_TOP);
         }
-        let len = dispatch_fixed_dir_handler(&mut engine, &mut state, name);
-        assert!(len > 0, "{name} must return a length");
-        let returned = if name.ends_with('W') {
-            read_guest_utf16_raw(&mut engine, buf, 260)
+        let returned_length = dispatch_fixed_dir_handler(&mut engine, &mut state, name);
+        assert!(returned_length > 0, "{name} must return a length");
+        let returned_path = if name.ends_with('W') {
+            read_guest_utf16_raw(&mut engine, buf_va, 260)
         } else {
-            read_guest_ansi_raw(&mut engine, buf, 260)
+            read_guest_ansi_raw(&mut engine, buf_va, 260)
         };
-        assert_eq!(returned, expected, "{name} must return the seeded dir");
+        assert_eq!(returned_path, expected, "{name} must return the seeded dir");
         // The returned path maps into the seeded skeleton and exists on disk.
-        let map =
-            crate::vfs::guest_path_to_host(&state.file_io.volumes, returned.trim_end_matches('\\'))
-                .unwrap_or_else(|| panic!("{name}: returned path must map into the bottle"));
+        let mapped_path = crate::vfs::guest_path_to_host(
+            &state.file_io.volumes,
+            returned_path.trim_end_matches('\\'),
+        )
+        .unwrap_or_else(|| panic!("{name}: returned path must map into the bottle"));
         assert!(
-            map.host.is_dir(),
+            mapped_path.host.is_dir(),
             "{name}: {} must exist on the host",
-            map.host.display()
+            mapped_path.host.display()
         );
     }
     let _unused = std::fs::remove_dir_all(&root);
@@ -1539,7 +1561,7 @@ fn test_windows_system_and_temp_dir_handlers_return_seeded_paths() {
 fn get_exit_code_process_reports_still_active_then_code() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let (handle, proc_obj) = state.kernel.sync.register_process(0x2000);
+    let (handle, process_object) = state.kernel.sync.register_process(0x2000);
     let out_va = 0x5000_u64;
 
     // Running child → TRUE + STILL_ACTIVE.
@@ -1551,16 +1573,18 @@ fn get_exit_code_process_reports_still_active_then_code() {
     ))
     .expect("get exit code while running");
     assert_eq!(engine.read_rax().expect("rax"), 1, "returns TRUE");
-    let mut code = [0_u8; 4];
-    engine.mem_read(out_va, &mut code).expect("read exit code");
+    let mut exit_code_bytes = [0_u8; 4];
+    engine
+        .mem_read(out_va, &mut exit_code_bytes)
+        .expect("read exit code");
     assert_eq!(
-        u32::from_le_bytes(code),
+        u32::from_le_bytes(exit_code_bytes),
         crate::STILL_ACTIVE,
         "STILL_ACTIVE while the child runs"
     );
 
     // Finished child → the stored exit code.
-    proc_obj.finish(42);
+    process_object.finish(42);
     write_regs(&mut engine, handle, out_va, 0, 0, STACK_TOP);
     kernel32::handle_get_exit_code_process(&mut HandlerContext::new(
         &mut engine,
@@ -1569,9 +1593,13 @@ fn get_exit_code_process_reports_still_active_then_code() {
     ))
     .expect("get exit code after finish");
     engine
-        .mem_read(out_va, &mut code)
+        .mem_read(out_va, &mut exit_code_bytes)
         .expect("read exit code 2");
-    assert_eq!(u32::from_le_bytes(code), 42, "the stored exit code");
+    assert_eq!(
+        u32::from_le_bytes(exit_code_bytes),
+        42,
+        "the stored exit code"
+    );
 
     // Unknown handle → FALSE + ERROR_INVALID_HANDLE (6).
     write_regs(&mut engine, 0xdead_beef, out_va, 0, 0, STACK_TOP);
@@ -1598,10 +1626,12 @@ fn get_exit_code_process_pseudohandle_always_still_active() {
         &mut state,
     ))
     .expect("get exit code pseudohandle");
-    let mut code = [0_u8; 4];
-    engine.mem_read(out_va, &mut code).expect("read exit code");
+    let mut exit_code_bytes = [0_u8; 4];
+    engine
+        .mem_read(out_va, &mut exit_code_bytes)
+        .expect("read exit code");
     assert_eq!(
-        u32::from_le_bytes(code),
+        u32::from_le_bytes(exit_code_bytes),
         crate::STILL_ACTIVE,
         "the (HANDLE)-1 pseudohandle is always STILL_ACTIVE"
     );
@@ -1666,13 +1696,16 @@ fn multi_byte_to_wide_char_insufficient_buffer_sets_last_error() {
     engine
         .mem_write(STACK_TOP + 0x30, &2_u64.to_le_bytes())
         .expect("write cchWideChar");
-    let r = kernel32::handle_multi_byte_to_wide_char(&mut HandlerContext::new(
+    let wide_char_result = kernel32::handle_multi_byte_to_wide_char(&mut HandlerContext::new(
         &mut engine,
         default_env(),
         &mut state,
     ))
     .expect("MultiByteToWideChar fails cleanly");
-    assert_eq!(r.return_value, 0, "too-small buffer must fail");
+    assert_eq!(
+        wide_char_result.return_value, 0,
+        "too-small buffer must fail"
+    );
     assert_eq!(state.process.last_error, 122, "ERROR_INSUFFICIENT_BUFFER");
 }
 
@@ -1697,13 +1730,13 @@ fn multi_byte_to_wide_char_success_writes_units() {
     engine
         .mem_write(STACK_TOP + 0x30, &5_u64.to_le_bytes())
         .expect("write cchWideChar");
-    let r = kernel32::handle_multi_byte_to_wide_char(&mut HandlerContext::new(
+    let wide_char_result = kernel32::handle_multi_byte_to_wide_char(&mut HandlerContext::new(
         &mut engine,
         default_env(),
         &mut state,
     ))
     .expect("MultiByteToWideChar succeeds");
-    assert_eq!(r.return_value, 5, "5 units written");
+    assert_eq!(wide_char_result.return_value, 5, "5 units written");
     assert_eq!(
         read_guest_utf16_raw(&mut engine, output_va, 8),
         "hello",
@@ -1732,14 +1765,14 @@ fn multi_byte_to_wide_char_size_query_keeps_last_error() {
     engine
         .mem_write(STACK_TOP + 0x30, &0_u64.to_le_bytes())
         .expect("write cchWideChar (0)");
-    let r = kernel32::handle_multi_byte_to_wide_char(&mut HandlerContext::new(
+    let wide_char_result = kernel32::handle_multi_byte_to_wide_char(&mut HandlerContext::new(
         &mut engine,
         default_env(),
         &mut state,
     ))
     .expect("MultiByteToWideChar size query");
     assert_eq!(
-        r.return_value, 5,
+        wide_char_result.return_value, 5,
         "size query returns the required unit count"
     );
     assert_eq!(
