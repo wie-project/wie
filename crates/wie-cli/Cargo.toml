@@ -39,6 +39,15 @@ wie-pe = { path = "../wie-pe" }
 # the edge itself is a policy decision recorded in `EXPECTED_EDGES`).
 wie-runtime = { path = "../wie-runtime" }
 
+# Host global allocator for the `wie` binary (see the `#[global_allocator]` in
+# `src/main.rs`). Cli-only on purpose: the library crates must not pick an
+# allocator for their consumers, and `src/main.rs` is the one place that can
+# install it (a binary crate root, not a library). Default features are
+# already empty (no dynamic TLS, no secure mode, no `override`) — this edge
+# only swaps malloc, it does not change how guest virtual addresses are
+# reserved.
+mimalloc = "0.1.52"
+
 # The windowed macOS presenter and the native panel bridges, behind ONE
 # feature that is ON by default: `cargo build -p wie-cli` links AppKit and
 # runs `--gui` like it always has. The opt-out is the headless build
