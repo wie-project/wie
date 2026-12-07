@@ -66,7 +66,7 @@ pub enum WieEvent {
 impl WieApp {
     /// Win32 MK_* flags for mouse-message wParam: pressed buttons plus
     /// held Shift/Ctrl (Windows sends these to let apps interpret clicks).
-    fn mk_flags(&self) -> u16 {
+    fn mouse_key_flags(&self) -> u16 {
         let mut mk = self.mouse_buttons;
         if self.modifiers.shift_key() {
             mk |= input::MK_SHIFT;

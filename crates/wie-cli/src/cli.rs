@@ -610,7 +610,7 @@ pub const VERSION_TEXT: &str = concat!("wie ", env!("CARGO_PKG_VERSION"), "\n");
 /// prints the version (exit 0), and resolves `wie --version --help` its own
 /// way; short-circuiting on `argv[1]` alone would change both results.
 #[must_use]
-pub fn version_text_if_requested(argv: &[OsString]) -> Option<&'static str> {
+pub fn version_text_from_argv(argv: &[OsString]) -> Option<&'static str> {
     let [_program, token] = argv else {
         return None;
     };
@@ -619,7 +619,7 @@ pub fn version_text_if_requested(argv: &[OsString]) -> Option<&'static str> {
 
 #[cfg(test)]
 mod version_fast_path_tests {
-    use super::{Cli, VERSION_TEXT, version_text_if_requested};
+    use super::{Cli, VERSION_TEXT, version_text_from_argv};
     use clap::CommandFactory;
     use std::ffi::OsString;
 
@@ -656,7 +656,7 @@ mod version_fast_path_tests {
         ];
         for (argv, want) in cases {
             assert_eq!(
-                version_text_if_requested(&os(argv)).is_some(),
+                version_text_from_argv(&os(argv)).is_some(),
                 *want,
                 "{argv:?}"
             );

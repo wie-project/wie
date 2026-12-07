@@ -381,7 +381,7 @@ impl WieApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x.max(0.0), position.y.max(0.0));
-                let mk = self.mk_flags();
+                let mk = self.mouse_key_flags();
                 // Route to the topmost child of the EVENT window under the
                 // cursor (window_at_in roots at the event window's hwnd).
                 let (target, rx, ry) =
@@ -507,7 +507,7 @@ impl WieApp {
                     }
                     _ => return,
                 };
-                let mk = self.mk_flags();
+                let mk = self.mouse_key_flags();
                 // Synthesized RAWMOUSE for the same press/release, at the
                 // client-relative position the legacy lParam carries.
                 handle.post_raw_mouse_button(
@@ -566,7 +566,7 @@ impl WieApp {
                 // Windows mouse produces. A zero notch pushes nothing.
                 handle.push_wheel_notches(false, notch_y);
                 handle.push_wheel_notches(true, notch_x);
-                let mk = self.mk_flags();
+                let mk = self.mouse_key_flags();
                 // WM_MOUSEWHEEL/HWHEEL go to the FOCUS window, not the window
                 // under the cursor (DefWindowProc then bubbles them up the
                 // parent chain) — a multiline EDIT keeps scrolling while the
