@@ -1,12 +1,10 @@
 //! USER32 classic clipboard + the guest-side clipboard data store.
 //!
 //! The clipboard DATA lives in [`ClipboardStore`], a field of
-//! [`crate::ole32::OleState`] (the only shared-state slot this lane is allowed
-//! to grow — `state/mod.rs` is frozen). That store is authoritative for both
-//! the classic USER32 API family below AND the OLE clipboard handlers in
-//! `ole32::ole_clipboard` (OleGetClipboard synthesizes a host `IDataObject`
-//! that wraps the same store), so an in-emulator copy/paste round-trip works
-//! through either entry point.
+//! [`ClipboardState`](crate::state::ClipboardState) — the process clipboard
+//! slot. That store is authoritative for the classic USER32 API family below.
+//! Wine's own `ole32.dll` / `oleaut32.dll` run as guest PE code, so there is
+//! no builtin OLE clipboard lane sharing the store any more.
 //!
 //! macOS NSPasteboard bridging is a future lane: the store is purely
 //! guest-side, exactly like a single-process QClipboard that Qt widgets share
@@ -53,13 +51,18 @@ const HGLOBAL_READ_CAP: usize = 64 * 1024;
 /// The guest-side clipboard: registered-format registry + CF_* data +
 /// OpenClipboard control state.
 ///
-/// Owned by [`crate::ole32::OleState`] (see the module header); the legacy
-/// `ClipboardState` text slot stays as the edit-control mirror (WM_COPY writes
-/// only that slot), so the two are kept in sync at the handler boundary.
+/// Lives inside [`ClipboardState`](crate::state::ClipboardState) (see the
+/// module header); that struct's text slot stays as the edit-control mirror
+/// (WM_COPY writes only that slot), so the two are kept in sync at the handler
+/// boundary.
 #[derive(Debug, Clone)]
 pub struct ClipboardStore {
     /// Registered format names (ASCII-lowercased) → registered id.
     registry: HashMap<String, u16>,
+    /// Registered id → name as it was first registered, for
+    /// `GetClipboardFormatNameA/W` (Windows hands the name back with its
+    /// original casing; the lookup index above is case-folded).
+    names: HashMap<u16, String>,
     /// Next registered-format id to hand out (0xC000..=0xFFFF).
     next_registered_id: u16,
     /// Clipboard payloads: format → bytes (CF_TEXT/CF_UNICODETEXT include the
@@ -75,6 +78,7 @@ impl Default for ClipboardStore {
     fn default() -> Self {
         Self {
             registry: HashMap::new(),
+            names: HashMap::new(),
             next_registered_id: FIRST_REGISTERED_FORMAT,
             formats: HashMap::new(),
             open: false,
@@ -99,6 +103,7 @@ impl ClipboardStore {
         }
         self.next_registered_id = id.saturating_add(1);
         self.registry.insert(key, id);
+        self.names.insert(id, name.to_owned());
         id
     }
 
@@ -106,6 +111,15 @@ impl ClipboardStore {
     #[must_use]
     pub fn registered_format_id(&self, name: &str) -> Option<u16> {
         self.registry.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    /// The name behind a registered id, in its original casing.
+    ///
+    /// `None` for a predefined (`CF_*`) id and for one that was never
+    /// registered; `GetClipboardFormatNameA/W` reports both as a failure (0).
+    #[must_use]
+    pub fn registered_format_name(&self, id: u16) -> Option<&str> {
+        self.names.get(&id).map(String::as_str)
     }
 
     /// Open the clipboard with `hwnd` as owner. Fails (leaves it closed) when
@@ -195,7 +209,7 @@ pub fn handle_is_clipboard_format_available(
     let engine = &mut *ctx.engine;
     let format = read_arg(engine, ArgReg::Rcx, "IsClipboardFormatAvailable")?;
     let format = u32::try_from(format & 0xffff_ffff).unwrap_or(0);
-    let stored = { ctx.state.ole32().clipboard.has_format(format) };
+    let stored = { ctx.state.clipboard().store().has_format(format) };
     let legacy_text = format == CF_TEXT && ctx.state.clipboard().has_text();
     ctx.finish(u64::from(stored || legacy_text))
 }
@@ -234,7 +248,70 @@ fn register_format_name(ctx: &mut HandlerContext<'_>, name: &str) -> u16 {
     if name.is_empty() {
         return 0;
     }
-    ctx.state.ole32().clipboard.register_format(name)
+    ctx.state.clipboard().store().register_format(name)
+}
+
+/// `GetClipboardFormatNameA/W` argument decode + name lookup.
+///
+/// Win64 ABI: `rcx` = `UINT format`, `rdx` = the name buffer, `r8` = the buffer
+/// size (UTF-16 units for W, bytes for A). Returns the name, the buffer VA and
+/// that size, or `None` for a NULL buffer, a zero size, a predefined (`CF_*`)
+/// format or an id nobody registered — all of which the caller answers with 0.
+fn clipboard_format_name(
+    ctx: &mut HandlerContext<'_>,
+    function: &str,
+) -> Result<Option<(String, u64, u64)>> {
+    let engine = &mut *ctx.engine;
+    let format = read_arg(engine, ArgReg::Rcx, function)?;
+    let buffer_va = read_arg(engine, ArgReg::Rdx, function)?;
+    let capacity = read_arg(engine, ArgReg::R8, function)?;
+    let id = u16::try_from(format & 0xffff).unwrap_or(0);
+
+    let name = if buffer_va == 0 || capacity == 0 {
+        None
+    } else {
+        ctx.state
+            .clipboard()
+            .store()
+            .registered_format_name(id)
+            .map(str::to_owned)
+    };
+    Ok(name.map(|name| (name, buffer_va, capacity)))
+}
+
+/// Handles `USER32.dll!GetClipboardFormatNameW`.
+///
+/// Returns the number of characters copied, excluding the NUL terminator. A
+/// buffer that is too small truncates the name, which is what Windows
+/// documents for this call.
+pub fn handle_get_clipboard_format_name_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let Some((name, buffer_va, capacity)) = clipboard_format_name(ctx, "GetClipboardFormatNameW")?
+    else {
+        return ctx.finish(0);
+    };
+    let max_characters = usize::try_from(capacity).unwrap_or(usize::MAX);
+    let copied =
+        crate::guest_string::write_utf16_c_string(ctx.engine, buffer_va, max_characters, &name)?;
+    ctx.finish(u64::try_from(copied).unwrap_or(0))
+}
+
+/// Handles `USER32.dll!GetClipboardFormatNameA`.
+///
+/// The A-path write is CP1252 (see [`crate::guest_string::write_ansi_c_string`]);
+/// the returned count is bytes written, excluding the NUL.
+pub fn handle_get_clipboard_format_name_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let Some((name, buffer_va, capacity)) = clipboard_format_name(ctx, "GetClipboardFormatNameA")?
+    else {
+        return ctx.finish(0);
+    };
+    let max_characters = usize::try_from(capacity).unwrap_or(usize::MAX);
+    let copied =
+        crate::guest_string::write_ansi_c_string(ctx.engine, buffer_va, max_characters, &name)?;
+    ctx.finish(u64::try_from(copied).unwrap_or(0))
 }
 
 /// Handles `USER32.dll!OpenClipboard`.
@@ -245,7 +322,7 @@ fn register_format_name(ctx: &mut HandlerContext<'_>, name: &str) -> u16 {
 pub fn handle_open_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let hwnd = read_arg(engine, ArgReg::Rcx, "OpenClipboard")?;
-    let opened = ctx.state.ole32().clipboard.open_with(hwnd);
+    let opened = ctx.state.clipboard().store().open_with(hwnd);
     if !opened {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
     }
@@ -256,7 +333,7 @@ pub fn handle_open_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 ///
 /// Returns TRUE; FALSE + `ERROR_ACCESS_DENIED` when the clipboard was not open.
 pub fn handle_close_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let closed = ctx.state.ole32().clipboard.close();
+    let closed = ctx.state.clipboard().store().close();
     if !closed {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
     }
@@ -268,12 +345,12 @@ pub fn handle_close_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 /// Clears every stored payload (registered format names keep their ids) and
 /// the legacy text mirror. FALSE + `ERROR_ACCESS_DENIED` when not open.
 pub fn handle_empty_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let open = ctx.state.ole32().clipboard.is_open();
+    let open = ctx.state.clipboard().store().is_open();
     if !open {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
         return ctx.finish(0);
     }
-    ctx.state.ole32().clipboard.clear_data();
+    ctx.state.clipboard().store().clear_data();
     ctx.state.clipboard().clear();
     ctx.finish(1)
 }
@@ -290,7 +367,7 @@ pub fn handle_set_clipboard_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let hmem = read_arg(engine, ArgReg::Rdx, "SetClipboardData")?;
     let format = u32::try_from(format & 0xffff_ffff).unwrap_or(0);
 
-    let open = ctx.state.ole32().clipboard.is_open();
+    let open = ctx.state.clipboard().store().is_open();
     if !open {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
         return ctx.finish(0);
@@ -313,7 +390,7 @@ pub fn handle_get_clipboard_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let format = read_arg(engine, ArgReg::Rcx, "GetClipboardData")?;
     let format = u32::try_from(format & 0xffff_ffff).unwrap_or(0);
 
-    let open = ctx.state.ole32().clipboard.is_open();
+    let open = ctx.state.clipboard().store().is_open();
     if !open {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
         return ctx.finish(0);
@@ -345,12 +422,12 @@ pub fn handle_enum_clipboard_formats(ctx: &mut HandlerContext<'_>) -> Result<Win
     let format = read_arg(engine, ArgReg::Rcx, "EnumClipboardFormats")?;
     let format = u32::try_from(format & 0xffff_ffff).unwrap_or(0);
 
-    let open = ctx.state.ole32().clipboard.is_open();
+    let open = ctx.state.clipboard().store().is_open();
     if !open {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
         return ctx.finish(0);
     }
-    let next = ctx.state.ole32().clipboard.next_format(format);
+    let next = ctx.state.clipboard().store().next_format(format);
     ctx.finish(u64::from(next))
 }
 
@@ -367,6 +444,8 @@ pub fn dispatch_clipboard(
     match n.as_str() {
         "registerclipboardformatw" => Ok(Some(handle_register_clipboard_format_w(ctx)?)),
         "registerclipboardformata" => Ok(Some(handle_register_clipboard_format_a(ctx)?)),
+        "getclipboardformatnamew" => Ok(Some(handle_get_clipboard_format_name_w(ctx)?)),
+        "getclipboardformatnamea" => Ok(Some(handle_get_clipboard_format_name_a(ctx)?)),
         "openclipboard" => Ok(Some(handle_open_clipboard(ctx)?)),
         "closeclipboard" => Ok(Some(handle_close_clipboard(ctx)?)),
         "emptyclipboard" => Ok(Some(handle_empty_clipboard(ctx)?)),
@@ -425,7 +504,7 @@ pub(crate) fn read_hglobal_bytes(
 /// The bytes the clipboard currently holds for `format` (store first, legacy
 /// text mirror second for CF_TEXT / CF_UNICODETEXT).
 pub(crate) fn clipboard_format_bytes(state: &mut WinApiState, format: u32) -> Option<Vec<u8>> {
-    let stored = state.ole32().clipboard.data(format).map(<[u8]>::to_vec);
+    let stored = state.clipboard().store().data(format).map(<[u8]>::to_vec);
     if stored.is_some() {
         return stored;
     }
@@ -449,7 +528,7 @@ pub(crate) fn clipboard_format_bytes(state: &mut WinApiState, format: u32) -> Op
 /// Store `bytes` under `format`, mirroring text formats into the legacy
 /// edit-control clipboard slot (so WM_PASTE sees them).
 pub(crate) fn store_clipboard_format_bytes(state: &mut WinApiState, format: u32, bytes: Vec<u8>) {
-    state.ole32().clipboard.set_data(format, bytes.clone());
+    state.clipboard().store().set_data(format, bytes.clone());
     match format {
         CF_TEXT => {
             let text = crate::guest_string::decode_ansi_lossy(&bytes);

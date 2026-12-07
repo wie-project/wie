@@ -13,6 +13,7 @@ use strum::IntoEnumIterator;
 use wie_cpu::CpuEngine;
 use wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET;
 
+use crate::clipboard::ClipboardStore;
 use crate::console;
 use crate::gdi32;
 use crate::present;
@@ -29,7 +30,7 @@ mod window;
 
 // `pub(crate)` so the shared test fixtures (`winapi_state_default` and its
 // heap-seeded variant) are reachable from the `#[cfg(test)]` blocks in
-// non-test modules (version.rs, ole_clipboard.rs, kernel32/file_io/path.rs,
+// non-test modules (version.rs, kernel32/file_io/path.rs,
 // advapi32/tests.rs). Test-only, so it does not ship.
 #[cfg(test)]
 pub(crate) mod tests;
@@ -137,7 +138,7 @@ pub enum DllId {
     Pthread,
     Gdi,
     Present,
-    /// The process clipboard (CF_TEXT only; Task 2.6).
+    /// The process clipboard: the CF_TEXT mirror plus the full format store.
     Clipboard,
     /// The host-side registry hive (HKCU value storage; Task 5.1).
     Registry,
@@ -145,10 +146,8 @@ pub enum DllId {
     DragDrop,
     /// Winsock socket table (`WS2_32.dll` — guest `SOCKET` → host socket).
     Ws2,
-    /// Crypto provider/hash handles (`CRYPT32.dll`).
-    Crypt32,
-    /// COM class registration table (`OLE32.dll` — CLSID → class factory).
-    Ole32,
+    /// CryptoAPI provider/hash handles (`ADVAPI32.dll` CSP surface).
+    Advapi32,
     /// Timer/audio handle tables (`WINMM.dll` — timeSetEvent, waveOut).
     Winmm,
     /// Internet/HTTP handle tables (`WININET.dll` — HINTERNET sessions).
@@ -215,12 +214,11 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Registry => (7, "registry"),
         DllId::DragDrop => (8, "dragdrop"),
         DllId::Ws2 => (9, "ws2"),
-        DllId::Crypt32 => (10, "crypt32"),
-        DllId::Ole32 => (11, "ole32"),
-        DllId::Winmm => (12, "winmm"),
-        DllId::Wininet => (13, "wininet"),
-        DllId::Winhttp => (14, "winhttp"),
-        DllId::DInput8 => (15, "dinput8"),
+        DllId::Advapi32 => (10, "advapi32"),
+        DllId::Winmm => (11, "winmm"),
+        DllId::Wininet => (12, "wininet"),
+        DllId::Winhttp => (13, "winhttp"),
+        DllId::DInput8 => (14, "dinput8"),
     }
 }
 
@@ -303,7 +301,7 @@ impl DllStateMap {
     }
 }
 
-/// The process clipboard (CF_TEXT only for this milestone; Task 2.6).
+/// The process clipboard.
 ///
 /// The clipboard is process-global but MUTABLE (`WM_COPY`/`WM_CUT` write it,
 /// `WM_CLEAR` empties it), so it lives in a shared state slot — the
@@ -312,9 +310,14 @@ impl DllStateMap {
 /// YAGNI for the notepad milestone: the host `String` satisfies the
 /// guest-visible contract (WM_COPY → WM_PASTE / `IsClipboardFormatAvailable`
 /// within the process) and cross-app paste can follow.
+///
+/// Two halves: `text` is the CF_TEXT mirror the edit control writes, and
+/// [`Self::store`] is the full USER32 format store (registered formats, raw
+/// payloads, OpenClipboard control state).
 #[derive(Debug, Clone, Default)]
 pub struct ClipboardState {
     text: Option<String>,
+    store: ClipboardStore,
 }
 
 impl ClipboardState {
@@ -338,6 +341,11 @@ impl ClipboardState {
     /// Empty the clipboard (`WM_CLEAR` empties it like Windows' edit control).
     pub fn clear(&mut self) {
         self.text = None;
+    }
+
+    /// The format store behind the USER32 clipboard API family.
+    pub fn store(&mut self) -> &mut ClipboardStore {
+        &mut self.store
     }
 }
 
@@ -658,7 +666,7 @@ impl WinApiState {
             .get_or_init::<present::PresentState>(DllId::Present)
     }
 
-    /// Mutable access to the process clipboard (CF_TEXT only).
+    /// Mutable access to the process clipboard (CF_TEXT mirror + format store).
     pub fn clipboard(&mut self) -> &mut ClipboardState {
         self.dll_states
             .get_or_init::<ClipboardState>(DllId::Clipboard)
@@ -687,18 +695,11 @@ impl WinApiState {
             .get_or_init::<crate::ws2_32::Ws2State>(DllId::Ws2)
     }
 
-    /// Mutable access to the crypto handle tables. Lazy: allocated on first
-    /// `CRYPT32` call.
-    pub fn crypt32(&mut self) -> &mut crate::crypt32::Crypt32State {
+    /// Mutable access to the CryptoAPI provider/hash handle tables. Lazy:
+    /// allocated on the first `Crypt*` call.
+    pub fn crypto(&mut self) -> &mut crate::advapi32::crypt::CryptState {
         self.dll_states
-            .get_or_init::<crate::crypt32::Crypt32State>(DllId::Crypt32)
-    }
-
-    /// Mutable access to the COM class-registration table. Lazy: allocated
-    /// on first `OLE32` call.
-    pub fn ole32(&mut self) -> &mut crate::ole32::OleState {
-        self.dll_states
-            .get_or_init::<crate::ole32::OleState>(DllId::Ole32)
+            .get_or_init::<crate::advapi32::crypt::CryptState>(DllId::Advapi32)
     }
 
     /// Mutable access to the WINMM timer/audio handle tables. Lazy:
@@ -1495,19 +1496,6 @@ impl<'a> HandlerContext<'a> {
             engine: &mut *self.engine,
             state: &mut *self.state,
         }
-    }
-
-    /// The common-dialog capability: the dialog session plumbing `comdlg32`
-    /// needs off `WindowState`, and nothing else (ADR-0005).
-    ///
-    /// A plain `&mut dyn` rather than a context struct like
-    /// [`Self::console`], because no `comdlg32` handler is dialog-only: each one
-    /// also builds or writes guest windows, which is `user32`'s machinery and
-    /// stays on `state`. Handlers therefore bind `ctx.state` and pass it to the
-    /// capability-typed helpers below it, and *those* are what the compiler
-    /// holds to the dialog surface.
-    pub fn dialogs(&mut self) -> &mut dyn crate::capability::WindowDialogAccess {
-        self.state
     }
 
     /// The last-error capability: read and write the process last-error alias,
