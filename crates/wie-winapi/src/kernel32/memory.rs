@@ -1,6 +1,7 @@
 use super::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    HandlerContext, Result, WinApiHandlerResult, ret_bool_true, ret_u64, write_guest_u32,
+    HandlerContext, Result, WinApiHandlerResult, read_stack_u64, ret_bool_true, ret_u64,
+    write_guest_u32, write_guest_u64,
 };
 use crate::guest_memory::read_u64;
 use anyhow::Context;
@@ -263,6 +264,111 @@ pub(crate) fn handle_virtual_query(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let mbi = ctx.engine.virtual_query(address);
     let bytes = mbi.to_bytes();
     ctx.engine.mem_write(buffer, &bytes)?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(MEMORY_BASIC_INFORMATION_SIZE)
+}
+
+/// `ERROR_PARTIAL_COPY` — `ReadProcessMemory` stopped at an unmapped page.
+const ERROR_PARTIAL_COPY: u32 = 299;
+/// `HANDLE` the guest gets from `GetCurrentProcess()`; the one process WIE has.
+const CURRENT_PROCESS_PSEUDO_HANDLE: u64 = u64::MAX;
+/// `GetCurrentProcessId()`'s value — also accepted as "this process".
+const CURRENT_PROCESS_ID: u64 = 0x1234;
+
+/// Handles `KERNEL32.dll!ReadProcessMemory`.
+///
+/// WIE runs one address space, so reading "process memory" is reading guest
+/// memory: copy `n_size` bytes from `base` to `buffer` one page at a time, so a
+/// read that walks off a mapping reports the bytes it did copy and fails with
+/// `ERROR_PARTIAL_COPY` — the same partial-copy contract Windows gives a
+/// debugger. Wine's `dbghelp` reads the PEB, the process parameters and each
+/// module's headers this way (the PEB read is fatal, the environment and
+/// header reads are best-effort), so the count must be honest.
+pub fn handle_read_process_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let process = engine.read_rcx()?;
+    let base = engine.read_rdx()?;
+    let buffer = engine.read_r8()?;
+    let size = engine.read_r9()?;
+    let read_out = read_stack_u64(engine, 0x28)?;
+
+    if process != CURRENT_PROCESS_PSEUDO_HANDLE && process != CURRENT_PROCESS_ID {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    }
+    if base == 0 || buffer == 0 || size == 0 {
+        if read_out != 0 {
+            write_guest_u64(engine, read_out, 0)?;
+        }
+        ctx.last_error()
+            .set_process_last_error(if base == 0 || buffer == 0 {
+                ERROR_PARTIAL_COPY
+            } else {
+                0
+            });
+        return ctx.finish(u64::from(base != 0 && buffer != 0));
+    }
+
+    let mut page = [0_u8; 0x1000];
+    let mut copied = 0_u64;
+    let mut complete = true;
+    while copied < size {
+        let source = base.wrapping_add(copied);
+        // Never cross a page boundary in one read: the tail of the request may
+        // land on an unmapped page and every byte before it still counts.
+        let page_room = 0x1000_u64.saturating_sub(source & 0xfff);
+        let take = usize::try_from((size - copied).min(page_room)).unwrap_or(0);
+        if take == 0 {
+            complete = false;
+            break;
+        }
+        let Some(chunk) = page.get_mut(..take) else {
+            complete = false;
+            break;
+        };
+        if engine.mem_read(source, chunk).is_err() {
+            complete = false;
+            break;
+        }
+        if engine
+            .mem_write(buffer.wrapping_add(copied), chunk)
+            .is_err()
+        {
+            complete = false;
+            break;
+        }
+        copied = copied.saturating_add(u64::try_from(take).unwrap_or(0));
+    }
+    if read_out != 0 {
+        write_guest_u64(engine, read_out, copied)?;
+    }
+    ctx.last_error()
+        .set_process_last_error(if complete { 0 } else { ERROR_PARTIAL_COPY });
+    ctx.finish(u64::from(complete))
+}
+
+/// Handles `KERNEL32.dll!VirtualQueryEx` — `VirtualQuery` against the one
+/// process WIE runs, so the process handle is validated and otherwise ignored.
+pub(crate) fn handle_virtual_query_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let process = engine.read_rcx()?;
+    let address = engine.read_rdx()?;
+    let buffer = engine.read_r8()?;
+    let length = engine.read_r9()?;
+
+    if process != CURRENT_PROCESS_PSEUDO_HANDLE && process != CURRENT_PROCESS_ID {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    }
+    if buffer == 0 || length < MEMORY_BASIC_INFORMATION_SIZE {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let bytes = engine.virtual_query(address).to_bytes();
+    engine.mem_write(buffer, &bytes)?;
     ctx.last_error().set_process_last_error(0);
     ctx.finish(MEMORY_BASIC_INFORMATION_SIZE)
 }

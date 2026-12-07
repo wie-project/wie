@@ -1,7 +1,8 @@
 use super::{
     Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, GlobalAtomRecord, HEAP_SIZE_FAILURE,
     HEAP_ZERO_MEMORY, HandlerContext, Result, WinApiHandlerResult, allocate_fake_heap_block,
-    read_ansi_string_from_cpu, ret_bool_true, ret_u64,
+    read_ansi_string_from_cpu, read_guest_utf16_lossy, ret_bool_true, ret_u64,
+    write_guest_utf16_units,
 };
 
 /// Handles `KERNEL32.dll!HeapAlloc`.
@@ -125,6 +126,23 @@ pub fn handle_heap_create(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
     ctx.finish(process_heap_handle)
 }
+/// Handles `KERNEL32.dll!HeapDestroy`.
+///
+/// `HeapCreate` answers with the one process-heap handle (WIE has a single
+/// guest heap), so a destroy cannot free anything without taking the process
+/// heap with it. The handle is validated and the release is a no-op — which is
+/// what a CRT that creates a scratch heap around one allocation observes.
+pub fn handle_heap_destroy(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let heap_handle = ctx.engine.read_rcx()?;
+    if heap_handle == 0 {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    }
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(1)
+}
+
 /// Handles `KERNEL32.dll!HeapSetInformation`.
 pub fn handle_heap_set_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -429,6 +447,84 @@ pub fn handle_global_size(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
     ctx.finish(return_value)
 }
+/// Handles `KERNEL32.dll!GlobalFlags` — the `GMEM_*` status word for a block.
+///
+/// Only `GMEM_LOCKCOUNT` (`0x00FF`) is meaningful for WIE's fixed heap: handles
+/// are direct pointers with no movable-block machinery, so a live block reports
+/// a lock count of 1 (the always-locked state `GlobalLock`'s liveness check
+/// models) and a dead one reports 0. `GMEM_DISCARDABLE` (`0x0100`) and
+/// `GMEM_DISCARDED` (`0x4000`) are never set.
+pub fn handle_global_flags(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let memory = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for GlobalFlags")?;
+
+    let is_live = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_live(memory);
+    let lock_count = if is_live { 1_u64 } else { 0 };
+
+    ctx.finish(lock_count)
+}
+/// Handles `KERNEL32.dll!GlobalReAlloc` — `(hMem, dwBytes, uFlags)`.
+///
+/// The block is reallocated in place through the guest heap and freed when
+/// `dwBytes` is 0, mirroring `HeapReAlloc`; `GMEM_ZEROINIT` (`0x40`) zeroes the
+/// grown tail. WIE's heap has no movable blocks, so `GMEM_MOVEABLE` cannot fail
+/// to move and is otherwise ignored — the returned handle is always a usable
+/// pointer, which is what every caller does with it.
+pub fn handle_global_realloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const GMEM_ZEROINIT: u64 = 0x0040;
+
+    let memory = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for GlobalReAlloc")?;
+    let new_size = ctx
+        .engine
+        .read_rdx()
+        .context("failed to read RDX for GlobalReAlloc")?;
+    let flags = ctx
+        .engine
+        .read_r8()
+        .context("failed to read R8 for GlobalReAlloc")?;
+
+    let return_value = if memory == 0 {
+        0
+    } else if new_size == 0 {
+        let freed = ctx
+            .heap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free_coherent(ctx.engine, memory);
+        // GlobalReAlloc(ptr, 0, _) frees and reports the original handle as
+        // the failure value only when the free failed.
+        if freed { 0 } else { memory }
+    } else {
+        let (new_addr, zero_tail) = {
+            let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+            let old_size = heap.size_of(memory).unwrap_or(0);
+            let (new_addr, _) = heap.realloc_coherent(ctx.engine, memory, new_size)?;
+            let zero_tail = ((flags & GMEM_ZEROINIT) != 0 && new_addr != 0 && new_size > old_size)
+                .then(|| (new_addr.wrapping_add(old_size), new_size - old_size));
+            (new_addr, zero_tail)
+        };
+        if let Some((start, tail_len)) = zero_tail {
+            let len = usize::try_from(tail_len).unwrap_or(0);
+            if len > 0 && !ctx.engine.mem_fill(start, 0, len) {
+                let zeros = vec![0_u8; len];
+                ctx.engine.mem_write(start, &zeros)?;
+            }
+        }
+        // A failed realloc reports the original handle, which is still live.
+        if new_addr == 0 { memory } else { new_addr }
+    };
+
+    ctx.finish(return_value)
+}
 /// Handles `KERNEL32.dll!GlobalAddAtomA`.
 pub fn handle_global_add_atom_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -444,10 +540,7 @@ pub fn handle_global_add_atom_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         let name = read_ansi_string_from_cpu(engine, name_va, 255)
             .context("failed to read GlobalAddAtomA name")?;
 
-        if name.is_empty() {
-            state.process.last_error = ERROR_INVALID_PARAMETER;
-            0
-        } else if let Some(existing) = state
+        if let Some(existing) = state
             .window_state()
             .global_atoms
             .iter()
@@ -509,6 +602,124 @@ pub fn handle_global_delete_atom(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let return_value = if was_live { 0 } else { u64::from(atom) };
 
     ctx.finish(return_value)
+}
+
+/// Handles `KERNEL32.dll!GlobalAddAtomW`.
+///
+/// Same table as [`handle_global_add_atom_a`]: one atom namespace, so an atom
+/// added as ANSI resolves by its wide name too.
+pub fn handle_global_add_atom_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let name_va = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for GlobalAddAtomW")?;
+    if name_va == 0 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let name = read_guest_utf16_lossy(ctx.engine, name_va, 255)
+        .context("failed to read GlobalAddAtomW name")?;
+    let atom = add_atom(ctx.state, name).context("GlobalAddAtomW")?;
+    ctx.finish(atom)
+}
+
+/// Handles `KERNEL32.dll!AddAtomW` — the per-process atom table.
+///
+/// WIE keeps a single atom table: local and global atoms are the same objects
+/// to every guest in the suite, and one table keeps `GetAtomNameW` total.
+pub fn handle_add_atom_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let name_va = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for AddAtomW")?;
+    if name_va == 0 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let name =
+        read_guest_utf16_lossy(ctx.engine, name_va, 255).context("failed to read AddAtomW name")?;
+    let atom = add_atom(ctx.state, name).context("AddAtomW")?;
+    ctx.finish(atom)
+}
+
+/// Handles `KERNEL32.dll!GetAtomNameW(ATOM nAtom, LPWSTR lpBuffer, int nSize)`.
+///
+/// Writes `nSize - 1` units plus a terminator and returns the full name length,
+/// or 0 with `ERROR_INVALID_PARAMETER` for an unknown atom.
+pub fn handle_get_atom_name_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let atom_raw = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for GetAtomNameW")?;
+    let buffer = ctx
+        .engine
+        .read_rdx()
+        .context("failed to read RDX for GetAtomNameW")?;
+    let size = ctx
+        .engine
+        .read_r8()
+        .context("failed to read R8 for GetAtomNameW")?;
+
+    let atom = u16::try_from(atom_raw & u64::from(u16::MAX))
+        .context("GetAtomNameW atom does not fit u16")?;
+    let name = ctx
+        .state
+        .window_state()
+        .global_atoms
+        .iter()
+        .find(|record| record.atom == atom)
+        .map(|record| record.name.clone());
+
+    let Some(name) = name else {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    };
+
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let capacity = usize::try_from(size)
+        .unwrap_or(0)
+        .saturating_sub(1)
+        .min(units.len());
+    let mut out = units.get(..capacity).unwrap_or(&[]).to_vec();
+    out.push(0);
+    if buffer != 0 {
+        write_guest_utf16_units(ctx.engine, buffer, &out)
+            .context("failed to write GetAtomNameW buffer")?;
+    }
+    ctx.state.process.last_error = 0;
+    let full_len = u64::try_from(units.len()).context("atom name length exceeds a u64")?;
+    ctx.finish(full_len)
+}
+
+/// Register `name` in the shared atom table, returning its atom.
+///
+/// Re-adding an existing name returns the existing atom, as Windows does. The
+/// empty string is a valid atom name (`uxtheme` uses one to tag a window with
+/// the default theme), so only a NULL pointer is an error, which the callers
+/// check before calling here.
+fn add_atom(state: &mut super::WinApiState, name: String) -> Result<u64> {
+    if let Some(existing) = state
+        .window_state()
+        .global_atoms
+        .iter()
+        .find(|record| record.name.eq_ignore_ascii_case(&name))
+        .cloned()
+    {
+        state.process.last_error = 0;
+        return Ok(u64::from(existing.atom));
+    }
+    let atom = state.window_state().next_global_atom;
+    state.window_state().next_global_atom = state
+        .window_state()
+        .next_global_atom
+        .checked_add(1)
+        .context("atom identifier overflow")?;
+    state
+        .window_state()
+        .global_atoms
+        .push(GlobalAtomRecord { atom, name });
+    state.process.last_error = 0;
+    Ok(u64::from(atom))
 }
 
 #[cfg(test)]

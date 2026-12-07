@@ -4,7 +4,7 @@ use super::{
     FAKE_CURRENT_PROCESS_ID, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
     PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET, WORKER_STACK_REGION_BASE,
     WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, checked_address,
-    read_create_file_stack_u32, read_u64, write_guest_u32, write_guest_u64,
+    read_create_file_stack_u32, read_u64, write_guest_u16, write_guest_u32, write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
@@ -181,6 +181,46 @@ pub fn handle_set_process_affinity_mask(
     let _process = engine.read_rcx()?;
     let _mask = engine.read_rdx()?;
     ret_bool_true(engine, "SetProcessAffinityMask")
+}
+/// `IMAGE_FILE_MACHINE_UNKNOWN` — "this process is not WOW64". `IsWow64Process2`
+/// reports it for `wProcessMachine` on a native 64-bit process.
+const IMAGE_FILE_MACHINE_UNKNOWN: u16 = 0;
+/// `IMAGE_FILE_MACHINE_AMD64` — the native machine of the emulated host.
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+
+/// Handles `KERNEL32.dll!IsWow64Process`.
+///
+/// WIE emulates one architecture: a 64-bit AMD64 process is never a 32-bit
+/// process running under WOW64, so `*lpWow64Process` is FALSE and the call
+/// succeeds. Wine's `dbghelp` asks this before it decides which PEB layout to
+/// read (`PEB32` vs `PEB64`), so a FALSE answer keeps it on the 64-bit path.
+pub fn handle_is_wow64_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process = engine.read_rcx()?;
+    let wow64_out = engine.read_rdx()?;
+    if wow64_out != 0 {
+        write_guest_u32(engine, wow64_out, 0)?;
+    }
+    ret_bool_true(engine, "IsWow64Process")
+}
+
+/// Handles `KERNEL32.dll!IsWow64Process2` — `*wProcessMachine` is
+/// `IMAGE_FILE_MACHINE_UNKNOWN` (not emulated) and `*wNativeMachine` is the
+/// process's own machine, `IMAGE_FILE_MACHINE_AMD64`.
+pub fn handle_is_wow64_process2(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process = engine.read_rcx()?;
+    let process_machine_out = engine.read_rdx()?;
+    let native_machine_out = engine.read_r8()?;
+    // `USHORT` out-params: a 32-bit store here would clobber the two bytes
+    // after them (Wine's `dbghelp` keeps its module-count variable there).
+    if process_machine_out != 0 {
+        write_guest_u16(engine, process_machine_out, IMAGE_FILE_MACHINE_UNKNOWN)?;
+    }
+    if native_machine_out != 0 {
+        write_guest_u16(engine, native_machine_out, IMAGE_FILE_MACHINE_AMD64)?;
+    }
+    ret_bool_true(engine, "IsWow64Process2")
 }
 pub fn handle_set_thread_affinity_mask(
     ctx: &mut HandlerContext<'_>,
