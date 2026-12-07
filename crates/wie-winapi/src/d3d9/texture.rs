@@ -1,4 +1,4 @@
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, arg, read_arg};
 use anyhow::{Context, Result};
 
 use super::{
@@ -6,7 +6,7 @@ use super::{
     IDIRECT3DSURFACE9_ALLOCATION_SIZE, IDIRECT3DSURFACE9_METHOD_COUNT,
     IDIRECT3DSURFACE9_OBJECT_OFFSET, IDIRECT3DTEXTURE9_ALLOCATION_SIZE,
     IDIRECT3DTEXTURE9_METHOD_COUNT, IDIRECT3DTEXTURE9_OBJECT_OFFSET, MAX_TEXTURE_DIMENSION,
-    allocate_direct3d_block, read_stack_argument,
+    allocate_direct3d_block,
 };
 use crate::d3d9_render::{
     D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER,
@@ -226,11 +226,11 @@ pub fn handle_create_texture(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let width_raw = read_arg(engine, ArgReg::Rdx, "CreateTexture")?;
     let height_raw = read_arg(engine, ArgReg::R8, "CreateTexture")?;
     let levels_raw = read_arg(engine, ArgReg::R9, "CreateTexture")?;
-    let _usage = read_stack_argument(engine, 0x28, "CreateTexture Usage")?;
-    let format_raw = read_stack_argument(engine, 0x30, "CreateTexture Format")?;
-    let _pool = read_stack_argument(engine, 0x38, "CreateTexture Pool")?;
-    let pp_texture = read_stack_argument(engine, 0x40, "CreateTexture ppTexture")?;
-    let _shared_handle = read_stack_argument(engine, 0x48, "CreateTexture pSharedHandle")?;
+    let _usage = arg(engine, 4).context("failed to read CreateTexture Usage")?;
+    let format_raw = arg(engine, 5).context("failed to read CreateTexture Format")?;
+    let _pool = arg(engine, 6).context("failed to read CreateTexture Pool")?;
+    let pp_texture = arg(engine, 7).context("failed to read CreateTexture ppTexture")?;
+    let _shared_handle = arg(engine, 8).context("failed to read CreateTexture pSharedHandle")?;
 
     let width = low_u32(width_raw, "CreateTexture width")?;
     let height = low_u32(height_raw, "CreateTexture height")?;
@@ -876,7 +876,7 @@ pub fn handle_surface_lock_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let this_pointer = read_arg(engine, ArgReg::Rcx, "IDirect3DSurface9::LockRect")?;
     let p_locked_rect = read_arg(engine, ArgReg::Rdx, "IDirect3DSurface9::LockRect")?;
     let p_rect = read_arg(engine, ArgReg::R8, "IDirect3DSurface9::LockRect")?;
-    let _flags = read_stack_argument(engine, 0x28, "LockRect Flags")?;
+    let _flags = arg(engine, 4).context("failed to read LockRect Flags")?;
 
     let texture_va = state
         .d3d9()
@@ -911,7 +911,7 @@ pub fn handle_texture_lock_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let level_raw = read_arg(engine, ArgReg::Rdx, "IDirect3DTexture9::LockRect")?;
     let p_locked_rect = read_arg(engine, ArgReg::R8, "IDirect3DTexture9::LockRect")?;
     let p_rect = read_arg(engine, ArgReg::R9, "IDirect3DTexture9::LockRect")?;
-    let _flags = read_stack_argument(engine, 0x28, "IDirect3DTexture9::LockRect Flags")?;
+    let _flags = arg(engine, 4).context("failed to read IDirect3DTexture9::LockRect Flags")?;
 
     let level = low_u32(level_raw, "IDirect3DTexture9::LockRect level")?;
     let return_value = lock_rect_common(engine, state, this_pointer, level, p_locked_rect, p_rect)?;

@@ -15,13 +15,13 @@ use std::ops::Deref;
 
 use zerocopy::IntoBytes;
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::{
     DiDataFormat, DiDevCaps, DiDeviceInstance, DiDeviceObjectData, DiMouseState2,
     DiObjectDataFormat,
 };
 use crate::guest_memory::{read_u32, with_typed_read, with_typed_write};
 use crate::state::MOUSE_BUTTON_SLOTS;
+use crate::win64_args::{ArgReg, read_arg};
 
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
