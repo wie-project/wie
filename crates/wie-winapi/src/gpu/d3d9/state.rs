@@ -30,10 +30,11 @@ use crate::d3d9_render::{
     D3DBLEND_INVSRCALPHA, D3DBLEND_INVSRCCOLOR, D3DBLEND_ONE, D3DBLEND_SRCALPHA, D3DBLEND_SRCCOLOR,
     D3DBLEND_ZERO, D3DBLENDOP_ADD, D3DBLENDOP_REVSUBTRACT, D3DBLENDOP_SUBTRACT, D3DCMP_ALWAYS,
     D3DCMP_EQUAL, D3DCMP_GREATER, D3DCMP_GREATEREQUAL, D3DCMP_LESS, D3DCMP_LESSEQUAL, D3DCMP_NEVER,
-    D3DCMP_NOTEQUAL, D3DFOG_NONE, D3DTA_CURRENT, D3DTA_DIFFUSE, D3DTA_TEXTURE, D3DTADDRESS_WRAP,
-    D3DTEXF_LINEAR, D3DTOP_DISABLE, D3DTOP_MODULATE, D3DTOP_SELECTARG1, D3DTOP_SELECTARG2,
-    RenderState, TextureStageState,
+    D3DCMP_NOTEQUAL, D3DFOG_NONE, D3DTA_CURRENT, D3DTA_DIFFUSE, D3DTA_TEXTURE, D3DTADDRESS_CLAMP,
+    D3DTADDRESS_WRAP, D3DTEXF_LINEAR, D3DTEXF_POINT, D3DTOP_DISABLE, D3DTOP_MODULATE,
+    D3DTOP_SELECTARG1, D3DTOP_SELECTARG2, RenderState, TextureStageState,
 };
+use crate::d3d9_shader::{PS_CONST_COUNT, VS_BOOL_CONST_COUNT, VS_CONST_COUNT, VS_INT_CONST_COUNT};
 use crate::gdi32::IRect;
 
 /// A stage argument the CPU renderer resolves to transparent black (`_ => 0` in
@@ -202,6 +203,23 @@ pub(crate) struct SamplerState {
 }
 
 impl SamplerState {
+    /// The sampling state a sampler slot with no texture is bound with.
+    ///
+    /// A draw binds the transparent-black placeholder to every unused slot, so
+    /// the state cannot change the output; it is part of the bind-group key, so
+    /// it has to be one fixed value rather than whatever the stage happened to
+    /// hold.
+    #[must_use]
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            address_u: D3DTADDRESS_CLAMP,
+            address_v: D3DTADDRESS_CLAMP,
+            mag_filter: D3DTEXF_POINT,
+            min_filter: D3DTEXF_POINT,
+            mip_filter: D3DTEXF_POINT,
+        }
+    }
+
     /// The stage's sampling state with the CPU renderer's lenient fallbacks
     /// applied (`D3DTEXF_POINT` unless the requested filter is linear).
     #[must_use]
@@ -220,8 +238,17 @@ impl SamplerState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PipelineKey {
     /// The vertex transform path (`XYZRHW` also switches the viewport to the
-    /// whole target).
+    /// whole target). A bound vertex shader replaces the transform, so this is
+    /// `false` then whatever the FVF says.
     pub pre_transformed: bool,
+    /// The bound vertex shader's bytecode hash, or 0 for the fixed-function
+    /// path. The hash *is* the shader's identity for the pipeline cache: two
+    /// draws with byte-identical bytecode (a re-created object) share a
+    /// pipeline, and two different shaders never do.
+    pub vertex_shader: u64,
+    /// The bound pixel shader's bytecode hash, or 0 for the fixed-function
+    /// colour/alpha combiner.
+    pub pixel_shader: u64,
     /// The stream carries `D3DFVF_DIFFUSE`.
     pub has_diffuse: bool,
     /// The stream carries at least one `D3DFVF_TEX*` coordinate set.
@@ -247,7 +274,13 @@ impl PipelineKey {
     #[must_use]
     pub(crate) fn of(state: &DrawState) -> Self {
         Self {
-            pre_transformed: matches!(state.transform, Transform::PreTransformed),
+            // A vertex shader emits clip space itself, so the pre-transformed
+            // (screen-pixel) path does not apply — the CPU renderer ignores
+            // `XYZRHW` in `transform_vertex` exactly the same way.
+            pre_transformed: matches!(state.transform, Transform::PreTransformed)
+                && state.vertex_shader == 0,
+            vertex_shader: state.vertex_shader,
+            pixel_shader: state.pixel_shader,
             has_diffuse: state.has_diffuse,
             has_uv: state.has_uv,
             stage: state.stage,
@@ -274,6 +307,11 @@ pub(crate) struct DrawState {
     /// The `SetScissorRect` rect, `Some` only when `D3DRS_SCISSORTESTENABLE` is
     /// TRUE (the CPU renderer's own gate).
     pub scissor: Option<IRect>,
+    /// The bound vertex shader's bytecode hash (0 = the fixed-function
+    /// transform).
+    pub vertex_shader: u64,
+    /// The bound pixel shader's bytecode hash (0 = the fixed-function combiner).
+    pub pixel_shader: u64,
     /// The stream carries `D3DFVF_DIFFUSE` (otherwise the diffuse is opaque
     /// white, like the CPU decoder's `D3DCOLOR_OPAQUE_WHITE`).
     pub has_diffuse: bool,
@@ -356,6 +394,9 @@ impl DrawState {
             transform,
             target,
             viewport,
+            // The draw-resolution step records a bound shader's hash here.
+            vertex_shader: 0,
+            pixel_shader: 0,
             scissor: if render_state.scissor_test_enable {
                 scissor
             } else {
@@ -382,6 +423,24 @@ impl DrawState {
     pub(crate) fn key(&self) -> PipelineKey {
         PipelineKey::of(self)
     }
+}
+
+/// The constant registers a programmable draw uploads: the device's
+/// `Set*ShaderConstant*` banks plus the `def`/`defb`/`defi` values seeded when the
+/// shader object was created.
+///
+/// These are continuous values, so they ride the uniform buffer rather than the
+/// pipeline key. A fixed-function draw carries `None` and never pays the copy.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShaderConstants {
+    /// `c0..c255` for the vertex stage.
+    pub vertex: [[f32; 4]; VS_CONST_COUNT],
+    /// `c0..c31` for the pixel stage.
+    pub pixel: [[f32; 4]; PS_CONST_COUNT],
+    /// `i0..i3` — the `loop`/`rep` specs and integer constants.
+    pub ints: [[i32; 4]; VS_INT_CONST_COUNT],
+    /// `b0..b15` — the boolean constants.
+    pub bools: [bool; VS_BOOL_CONST_COUNT],
 }
 
 /// `D3DTOP_*` folded onto the two the color/alpha combiner implements plus the

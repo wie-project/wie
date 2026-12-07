@@ -29,6 +29,7 @@
 //!   per-vertex fog factors with the raw weights, so that varying is
 //!   `@interpolate(linear)` too.
 
+use super::render::VertexLayout;
 use super::state::{ARG_BLACK, Fog, PipelineKey};
 use crate::d3d9_render::{
     D3DCMP_ALWAYS, D3DCMP_EQUAL, D3DCMP_GREATER, D3DCMP_GREATEREQUAL, D3DCMP_LESS,
@@ -38,6 +39,11 @@ use crate::d3d9_render::{
 
 /// The `@group(0) @binding(0)` uniform block, as WGSL (see `render.rs` for the
 /// byte layout, which must stay in step with this declaration).
+///
+/// The constant files live here too: a programmable draw's `c`/`i`/`b` registers
+/// are continuous values, so they ride the uniform block and cost a write, never
+/// a pipeline. They follow the 128-byte fixed-function prefix, which is where
+/// `render::uniform_bytes` puts them.
 pub(crate) const UNIFORMS: &str = "\
 struct Uniforms {
     wvp: mat4x4<f32>,
@@ -45,28 +51,76 @@ struct Uniforms {
     depth_range: vec2<f32>,
     fog_color: vec4<f32>,
     fog_params: vec4<f32>,
-    // The block ends at 116 bytes; WGSL rounds the struct up to 128 (its
-    // alignment is 16), which is exactly `render::UNIFORM_BYTES`.
+    // The fixed-function prefix ends at 116 bytes; WGSL rounds the struct up to
+    // 128 (its alignment is 16), which is where the constant files start.
     alpha_ref: f32,
+    // vs_c0..255 / ps_c0..31 — the float constant registers.
+    vs_c: array<vec4<f32>, 256>,
+    ps_c: array<vec4<f32>, 32>,
+    // i0..i3 — the integer constant registers (`loops` read them as their spec).
+    vs_i: array<vec4<i32>, 4>,
+    // b0..b15 — the boolean constant registers, four to a `vec4<u32>` because a
+    // uniform array's element stride must be a multiple of 16 (`render.rs`
+    // writes lane `b % 4` of quad `b / 4`).
+    vs_b: array<vec4<u32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var t0: texture_2d<f32>;
-@group(0) @binding(2) var s0: sampler;
+@group(0) @binding(2) var t1: texture_2d<f32>;
+@group(0) @binding(3) var t2: texture_2d<f32>;
+@group(0) @binding(4) var t3: texture_2d<f32>;
+@group(0) @binding(5) var s0: sampler;
+@group(0) @binding(6) var s1: sampler;
+@group(0) @binding(7) var s2: sampler;
+@group(0) @binding(8) var s3: sampler;
 ";
+
+/// The translated bodies of the draw's bound programmable stages.
+///
+/// `None` for a stage means the fixed-function generator produces it; `Some` is
+/// the text `shader::program` produced at `Create*Shader` time.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Programs<'a> {
+    /// The bound vertex shader's body.
+    pub vertex: Option<&'a str>,
+    /// The bound pixel shader's body.
+    pub pixel: Option<&'a str>,
+}
 
 /// The shader module source for `key`.
 #[must_use]
-pub(crate) fn source(key: &PipelineKey) -> String {
-    let mut src = String::from("// wie D3D9 fixed-function pipeline (generated)\n");
+pub(crate) fn source(key: &PipelineKey, layout: &VertexLayout, programs: &Programs<'_>) -> String {
+    let label = if programs.vertex.is_some() || programs.pixel.is_some() {
+        "// wie D3D9 programmable pipeline (generated)"
+    } else {
+        "// wie D3D9 fixed-function pipeline (generated)"
+    };
+    let mut src = String::from(label);
+    src.push('\n');
     src.push_str(UNIFORMS);
     src.push('\n');
-    push_io_structs(&mut src, key);
+    push_io_structs(&mut src, key, layout);
+    // The translated bodies call these; a module with two programmable stages
+    // would otherwise define them twice.
+    src.push_str(&super::shader::helpers());
     if let Some(function) = fog_function(key) {
         push_fog_function(&mut src, key, function);
     }
-    push_vertex(&mut src, key);
-    push_fragment(&mut src, key);
+    match programs.vertex {
+        Some(body) => {
+            src.push_str(body);
+            push_program_vertex(&mut src, key, layout);
+        }
+        None => push_vertex(&mut src, key),
+    }
+    match programs.pixel {
+        Some(body) => {
+            src.push_str(body);
+            push_program_fragment(&mut src, key);
+        }
+        None => push_fragment(&mut src, key),
+    }
     src
 }
 
@@ -86,9 +140,11 @@ fn fog_function(key: &PipelineKey) -> Option<&'static str> {
 
 /// The vertex-input and vertex-output structs, with only the attributes the
 /// layout actually carries.
-fn push_io_structs(src: &mut String, key: &PipelineKey) {
+fn push_io_structs(src: &mut String, key: &PipelineKey, layout: &VertexLayout) {
     src.push_str("struct VsIn {\n");
-    if key.pre_transformed {
+    // The attribute *format* comes from the vertex buffer layout, which stays
+    // `XYZRHW`-shaped even when a vertex shader replaces the transform.
+    if layout.pre_transformed {
         src.push_str("    @location(0) position: vec4<f32>,\n");
     } else {
         src.push_str("    @location(0) position: vec3<f32>,\n");
@@ -170,6 +226,12 @@ fn push_vertex(src: &mut String, key: &PipelineKey) {
         src.push_str("    out.uv = vec2<f32>(0.0, 0.0);\n");
     }
     src.push_str("    out.depth = depth;\n");
+    push_vertex_fog(src, key);
+    src.push_str("    return out;\n}\n\n");
+}
+
+/// The per-vertex fog factor both vertex paths write.
+fn push_vertex_fog(src: &mut String, key: &PipelineKey) {
     match key.fog {
         Fog::Vertex(D3DFOG_LINEAR | D3DFOG_EXP | D3DFOG_EXP2) => {
             src.push_str("    out.fog = vertex_fog(depth);\n");
@@ -179,7 +241,6 @@ fn push_vertex(src: &mut String, key: &PipelineKey) {
         Fog::Vertex(_) => src.push_str("    out.fog = 0.0;\n"),
         Fog::Pixel(_) | Fog::Off => src.push_str("    out.fog = 1.0;\n"),
     }
-    src.push_str("    return out;\n}\n\n");
 }
 
 /// The fragment stage: the color/alpha combiner, alpha test, fog, and the blend
@@ -216,13 +277,81 @@ fn push_fragment(src: &mut String, key: &PipelineKey) {
         push_alpha_test(src, func);
     }
     src.push_str("    var rgb = color;\n");
+    push_color_fog(src, key);
+    src.push_str("    return vec4<f32>(rgb, alpha);\n}\n");
+}
+
+/// The fog blend both fragment paths apply to `rgb`.
+fn push_color_fog(src: &mut String, key: &PipelineKey) {
     match key.fog {
         Fog::Pixel(_) => {
-            src.push_str("    rgb = mix(u.fog_color.rgb, rgb, fog_factor(in.depth));\n")
+            src.push_str("    rgb = mix(u.fog_color.rgb, rgb, fog_factor(in.depth));\n");
         }
         Fog::Vertex(_) => src.push_str("    rgb = mix(u.fog_color.rgb, rgb, in.fog);\n"),
         Fog::Off => {}
     }
+}
+
+/// The vertex stage of a programmable draw: build the FVF-driven `vN` inputs,
+/// run the translated body, and produce the same varyings the fixed-function
+/// path does.
+///
+/// The input mapping is `vs_input_from_vertex`'s: `v0` is the position (with
+/// `w = 1` for `XYZ`), `v6` the diffuse (`0xAARRGGBB` → RGBA, or opaque white),
+/// `v5` the first texture-coordinate set, and everything else zero.
+fn push_program_vertex(src: &mut String, key: &PipelineKey, layout: &VertexLayout) {
+    src.push_str("@vertex\nfn vs_main(v: VsIn) -> VsOut {\n");
+    src.push_str("    var inputs: array<vec4<f32>, 16>;\n");
+    if layout.pre_transformed {
+        src.push_str("    inputs[0] = v.position;\n");
+    } else {
+        src.push_str("    inputs[0] = vec4<f32>(v.position, 1.0);\n");
+    }
+    if key.has_diffuse {
+        src.push_str("    inputs[6] = v.color;\n");
+    } else {
+        // `parse_vertex`'s `D3DCOLOR_OPAQUE_WHITE`.
+        src.push_str("    inputs[6] = vec4<f32>(1.0);\n");
+    }
+    if key.has_uv {
+        src.push_str("    inputs[5] = vec4<f32>(v.uv, 0.0, 1.0);\n");
+    }
+    src.push_str("    let program = vs_program(inputs);\n");
+    // `oPos` is clip space; the depth remap is the CPU viewport transform's.
+    src.push_str("    let clip = program.pos;\n");
+    src.push_str("    let ndc01 = (clamp(clip.z / clip.w, -1.0, 1.0) + 1.0) * 0.5;\n");
+    src.push_str(
+        "    let depth = u.depth_range.x + ndc01 * (u.depth_range.y - u.depth_range.x);\n",
+    );
+    src.push_str("    var out: VsOut;\n");
+    src.push_str("    out.position = vec4<f32>(clip.x, clip.y, ndc01 * clip.w, clip.w);\n");
+    // `float4_to_argb` clamps and rounds oD0 into a `D3DCOLOR` before it is
+    // interpolated, so the quantisation happens here too.
+    src.push_str("    out.color = round(clamp(program.color, ");
+    src.push_str("vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;\n");
+    src.push_str("    out.uv = program.uv;\n");
+    src.push_str("    out.depth = depth;\n");
+    push_vertex_fog(src, key);
+    src.push_str("    return out;\n}\n\n");
+}
+
+/// The fragment stage of a programmable draw: run the translated body, then the
+/// fixed-function alpha test and fog exactly as the CPU renderer applies them to
+/// `oC0` (`pixel_shader_color_to_0rgb` / `pixel_shader_alpha_to_u8`).
+fn push_program_fragment(src: &mut String, key: &PipelineKey) {
+    src.push_str("@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n");
+    src.push_str(
+        "    let oc0 = ps_program(in.color, vec4<f32>(0.0), vec4<f32>(in.uv, 0.0, 1.0));\n",
+    );
+    src.push_str(
+        "    let color = round(clamp(oc0.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0;\n",
+    );
+    src.push_str("    let alpha = round(clamp(oc0.a, 0.0, 1.0) * 255.0) / 255.0;\n");
+    if let Some(func) = key.alpha_func {
+        push_alpha_test(src, func);
+    }
+    src.push_str("    var rgb = color;\n");
+    push_color_fog(src, key);
     src.push_str("    return vec4<f32>(rgb, alpha);\n}\n");
 }
 
@@ -310,6 +439,8 @@ mod tests {
 
     fn key() -> PipelineKey {
         PipelineKey {
+            vertex_shader: 0,
+            pixel_shader: 0,
             pre_transformed: true,
             has_diffuse: true,
             has_uv: true,
@@ -320,6 +451,16 @@ mod tests {
             depth_func: D3DCMP_LESSEQUAL,
             alpha_func: None,
             fog: Fog::Off,
+        }
+    }
+
+    /// The pre-transformed `XYZRHW | DIFFUSE | TEX1` layout the tests draw with.
+    fn layout(pre_transformed: bool) -> VertexLayout {
+        VertexLayout {
+            stride: if pre_transformed { 28 } else { 24 },
+            pre_transformed,
+            color_offset: Some(if pre_transformed { 16 } else { 12 }),
+            uv_offset: Some(if pre_transformed { 20 } else { 16 }),
         }
     }
 
@@ -338,7 +479,7 @@ mod tests {
     /// test, and only the attributes the layout carries.
     #[test]
     fn the_plain_quad_shader_declares_only_what_it_uses() {
-        let source = source(&key());
+        let source = source(&key(), &layout(true), &Programs::default());
         assert!(source.contains("fn vs_main"), "{source}");
         assert!(
             source.contains("v.position.x / u.target_size.x"),
@@ -358,7 +499,7 @@ mod tests {
         let mut bare = key();
         bare.has_diffuse = false;
         bare.has_uv = false;
-        let source = source(&bare);
+        let source = source(&bare, &layout(true), &Programs::default());
         assert!(!source.contains("@location(1) color"), "{source}");
         assert!(!source.contains("@location(2) uv"), "{source}");
         assert!(
@@ -374,7 +515,7 @@ mod tests {
     fn the_transformed_path_uses_the_matrix_and_remaps_depth() {
         let mut k = key();
         k.pre_transformed = false;
-        let source = source(&k);
+        let source = source(&k, &layout(true), &Programs::default());
         assert!(
             source.contains("u.wvp * vec4<f32>(v.position, 1.0)"),
             "{source}"
@@ -391,7 +532,7 @@ mod tests {
     fn a_textured_stage_samples_once() {
         let mut k = key();
         k.stage = Some(stage_ops());
-        let textured = source(&k);
+        let textured = source(&k, &layout(true), &Programs::default());
         assert_eq!(textured.matches("textureSample").count(), 1, "{textured}");
         assert!(textured.contains("texel.rgb * diffuse.rgb"), "{textured}");
         assert!(textured.contains("texel.a * diffuse.a"), "{textured}");
@@ -400,7 +541,7 @@ mod tests {
         select.color_op = D3DTOP_SELECTARG1;
         select.color_arg2 = ARG_BLACK;
         k.stage = Some(select);
-        let selected = source(&k);
+        let selected = source(&k, &layout(true), &Programs::default());
         assert!(selected.contains("let color = texel.rgb;"), "{selected}");
         // The black argument contributes 0.0 on the alpha channel.
         k.stage = Some(StageOps {
@@ -408,7 +549,7 @@ mod tests {
             alpha_arg2: ARG_BLACK,
             ..select
         });
-        let with_black = source(&k);
+        let with_black = source(&k, &layout(true), &Programs::default());
         assert!(
             with_black.contains("let alpha = texel.a * 0.0;"),
             "{with_black}"
@@ -421,7 +562,7 @@ mod tests {
     fn fog_variants_generate_their_own_stage() {
         let mut pixel = key();
         pixel.fog = Fog::Pixel(D3DFOG_LINEAR);
-        let pixel_source = source(&pixel);
+        let pixel_source = source(&pixel, &layout(true), &Programs::default());
         assert!(pixel_source.contains("fn fog_factor"), "{pixel_source}");
         assert!(
             pixel_source.contains("mix(u.fog_color.rgb, rgb, fog_factor(in.depth))"),
@@ -430,7 +571,7 @@ mod tests {
 
         let mut vertex = key();
         vertex.fog = Fog::Vertex(D3DFOG_EXP2);
-        let vertex_source = source(&vertex);
+        let vertex_source = source(&vertex, &layout(true), &Programs::default());
         assert!(!vertex_source.contains("fn fog_factor"), "{vertex_source}");
         assert!(
             vertex_source.contains("out.fog = vertex_fog(depth)"),
@@ -456,7 +597,7 @@ mod tests {
         ] {
             let mut k = key();
             k.alpha_func = Some(func);
-            let source = source(&k);
+            let source = source(&k, &layout(true), &Programs::default());
             assert!(
                 source.contains(&format!("alpha_byte {needle} u.alpha_ref")),
                 "func {func}: {source}"
@@ -465,12 +606,15 @@ mod tests {
         let mut always = key();
         always.alpha_func = Some(D3DCMP_ALWAYS);
         assert!(
-            !source(&always).contains("discard"),
+            !source(&always, &layout(true), &Programs::default()).contains("discard"),
             "ALWAYS never discards"
         );
         let mut never = key();
         never.alpha_func = Some(D3DCMP_NEVER);
-        assert!(source(&never).contains("discard;"), "NEVER always discards");
+        assert!(
+            source(&never, &layout(true), &Programs::default()).contains("discard;"),
+            "NEVER always discards"
+        );
     }
 
     /// A blended draw's blend state is a pipeline key field, so two draws that
@@ -486,8 +630,8 @@ mod tests {
         blended.depth_test = true;
         blended.depth_write = true;
         blended.depth_func = D3DCMP_LESS;
-        let a = source(&key());
-        let b = source(&blended);
+        let a = source(&key(), &layout(true), &Programs::default());
+        let b = source(&blended, &layout(true), &Programs::default());
         assert_eq!(a, b, "blend/depth live in the pipeline state, not the WGSL");
         assert_ne!(key(), blended);
         assert_eq!(DepthState::disabled().func, D3DCMP_ALWAYS);
