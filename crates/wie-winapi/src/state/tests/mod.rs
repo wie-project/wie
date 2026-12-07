@@ -695,6 +695,7 @@ mod edit_rnotepad;
 mod edit_scroll;
 mod edit_undo;
 mod fake_handles;
+mod file_dialog;
 mod gdi;
 mod kernel32_stub_tests;
 mod kernel32_tests;
