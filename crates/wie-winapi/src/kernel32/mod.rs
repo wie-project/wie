@@ -11,7 +11,8 @@ pub(crate) use crate::guest_string::{
     write_utf16_units as write_guest_utf16_units,
 };
 pub(crate) use crate::{
-    FindHandle, FlsSlot, GlobalAtomRecord, OpenGuestFile, ResourceRecord, WinApiState,
+    FindHandle, FlsSlot, GlobalAtomRecord, InitOnceCallbackRequest, OpenGuestFile, ResourceRecord,
+    WinApiState,
 };
 use crate::{HandlerContext, dll_loader};
 pub(crate) use anyhow::{Context, Result};
@@ -70,10 +71,11 @@ const PF_COMPARE_EXCHANGE128: u32 = 25;
 const FAKE_KERNEL32_MODULE: u64 = 0x0000_0000_6100_0000;
 const FAKE_USER32_MODULE: u64 = 0x0000_0000_6100_1000;
 const FAKE_GDI32_MODULE: u64 = 0x0000_0000_6100_2000;
-const FAKE_COMCTL32_MODULE: u64 = 0x0000_0000_6100_3000;
+/// `ntdll.dll` is always loaded on Windows, and Wine's PE modules look it up by
+/// name to bootstrap their Unix library (`LdrGetDllHandle`), so it needs a
+/// handle even though WIE serves its exports from the host.
+const FAKE_NTDLL_MODULE: u64 = 0x0000_0000_6100_3000;
 const FAKE_ADVAPI32_MODULE: u64 = 0x0000_0000_6100_4000;
-const FAKE_SHELL32_MODULE: u64 = 0x0000_0000_6100_5000;
-const FAKE_COMDLG32_MODULE: u64 = 0x0000_0000_6100_6000;
 const FAKE_WINMM_MODULE: u64 = 0x0000_0000_6100_7000;
 
 const INVALID_FILE_ATTRIBUTES: u64 = 0xffff_ffff;
@@ -92,13 +94,6 @@ pub(crate) const ERROR_INVALID_FUNCTION: u32 = 1;
 pub(crate) const ERROR_HANDLE_EOF: u32 = 38;
 /// `DUPLICATE_CLOSE_SOURCE` (process.h) — DuplicateHandle flag: close the source.
 pub(crate) const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
-
-const FAKE_RESOURCE_DATA_BASE: u64 = 0x0000_0000_6400_0000;
-const FAKE_RESOURCE_SIZE: u32 = 16;
-const FAKE_RESOURCE_BYTES: [u8; 16] = [
-    0x4c, 0x4d, 0x52, 0x53, // "WIERS"
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
 
 const LANG_EN_US: u64 = 0x0409;
 
@@ -176,7 +171,12 @@ const GUEST_OS_MINOR: u32 = 0;
 const GUEST_OS_BUILD: u32 = 19045;
 const GUEST_OS_PLATFORM_NT: u32 = 2;
 
-// Packed `GetVersion` DWORD for the emulated OS (NT bit set in high word).
+// `GetVersion` packs the build into the high word, and a build of 0x8000 or
+// more would set the high bit — the Windows 9x marker. No NT build does.
+const _: () = assert!(
+    GUEST_OS_BUILD < 0x8000,
+    "an NT build cannot set the Win9x bit"
+);
 
 ///
 /// `lpModuleName == NULL` returns the main module image base from the PE
@@ -212,10 +212,14 @@ pub(crate) fn read_wide_string_from_cpu(
     )
 }
 
-pub(crate) fn create_fake_resource_record(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &mut WinApiState,
-) -> Result<ResourceRecord> {
+/// Record one located resource under a fresh handle and return the handle
+/// `FindResource*` hands to the guest.
+///
+/// `data_ptr` is `image_base + data RVA` — a pointer into the module's mapped
+/// image, which is why the loaded handle is the same value: on Win64 the
+/// `HGLOBAL` `LoadResource` returns *is* the resource's address (Microsoft
+/// Learn), and some callers use it directly as data.
+pub(crate) fn register_resource(state: &mut WinApiState, data_ptr: u64, size: u32) -> Result<u64> {
     let handle = state.file_io.next_resource_handle.as_u64();
     state.file_io.next_resource_handle = crate::ResourceHandle::from(
         state
@@ -226,34 +230,14 @@ pub(crate) fn create_fake_resource_record(
             .context("resource handle overflow")?,
     );
 
-    let index =
-        u64::try_from(state.file_io.resources.len()).context("resource index does not fit u64")?;
-    let data_offset = index
-        .checked_mul(0x100)
-        .context("resource data offset overflow")?;
-
-    let data_va = FAKE_RESOURCE_DATA_BASE
-        .checked_add(data_offset)
-        .context("resource data pointer overflow")?;
-
-    engine
-        .mem_write(data_va, &FAKE_RESOURCE_BYTES)
-        .context("failed to write fake resource bytes")?;
-
-    // For this compatibility harness, make the loaded resource handle pointer-like.
-    // Some old Win32-style code uses the result of LoadResource directly as data.
-    let loaded_handle = data_va;
-
-    let record = ResourceRecord {
+    state.file_io.resources.push(ResourceRecord {
         handle,
-        loaded_handle,
-        data_ptr: data_va,
-        size: FAKE_RESOURCE_SIZE,
-    };
+        loaded_handle: data_ptr,
+        data_ptr,
+        size,
+    });
 
-    state.file_io.resources.push(record.clone());
-
-    Ok(record)
+    Ok(handle)
 }
 
 pub(crate) fn find_resource_by_handle(state: &WinApiState, handle: u64) -> Option<&ResourceRecord> {
@@ -333,11 +317,13 @@ const FAKE_DISK_CLUSTERS: u32 = 26_214_400;
 /// Drive string payload: `C:\` + NUL + final NUL (TCHARs).
 const LOGICAL_DRIVE_TCHARS: u32 = 4;
 
+pub mod actctx;
 pub mod clock;
 pub mod environment;
 pub mod file_io;
 pub mod file_stages;
 pub mod heap;
+pub mod init_once;
 pub mod load_stages;
 pub mod locale;
 pub mod memory;
@@ -357,10 +343,12 @@ pub use crate::console::api::*;
 pub use crate::console::cells::*;
 pub use crate::console::records::*;
 
+pub use actctx::*;
 pub use clock::*;
 pub use environment::*;
 pub use file_io::*;
 pub use heap::*;
+pub use init_once::*;
 pub use locale::*;
 pub use memory::*;
 pub use misc::*;
@@ -381,6 +369,9 @@ pub use sync::*;
 /// `readdirectorychangesw`, the change-notification family), which are not
 /// censused.
 pub(crate) const EXPORTS: &[&str] = &[
+    "activateactctx",
+    "addatomw",
+    "addrefactctx",
     "allocconsole",
     "assignprocesstojobobject",
     "attachconsole",
@@ -389,8 +380,11 @@ pub(crate) const EXPORTS: &[&str] = &[
     "backupwrite",
     "cancelio",
     "comparefiletime",
+    "comparestringordinal",
     "comparestringa",
     "comparestringw",
+    "createactctxa",
+    "createactctxw",
     "createconsolescreenbuffer",
     "createeventa",
     "createeventw",
@@ -402,13 +396,18 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createsemaphorea",
     "createsemaphorew",
     "createthread",
+    "deactivateactctx",
     "debugbreak",
+    "delayloadfailurehook",
+    "deleteatom",
+    "deleteatomw",
     "deviceiocontrol",
     "disablethreadlibrarycalls",
     "dosdatetimetofiletime",
     "duplicatehandle",
     "enumresourcenamesw",
     "exitthread",
+    "enumprocessmodulesex",
     "expandenvironmentstringsa",
     "expandenvironmentstringsw",
     "filetimetodosdatetime",
@@ -416,6 +415,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "fillconsoleoutputcharactera",
     "fillconsoleoutputcharacterw",
     "findfirstfileexw",
+    "findresourcew",
     "findfirststreamw",
     "findnextstreamw",
     "flushconsoleinputbuffer",
@@ -424,12 +424,15 @@ pub(crate) const EXPORTS: &[&str] = &[
     "freeconsole",
     "freeenvironmentstringsa",
     "freelibraryandexitthread",
+    "getatomnamew",
     "getcompressedfilesizea",
     "getenvironmentstringsa",
     "getcompressedfilesizew",
     "getcomputernamea",
     "getcomputernameexw",
     "getcomputernamew",
+    "getprivateprofilestringa",
+    "getprivateprofilestringw",
     "getconsolecp",
     "getconsolecursorinfo",
     "getconsolemode",
@@ -449,6 +452,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getlargepageminimum",
     "getlargestconsolewindowsize",
     "getlocaleinfoa",
+    "getlocaleinfow",
+    "getcurrentactctx",
     "getuserdefaultlocalename",
     "getversionexw",
     "isbadstringptra",
@@ -457,8 +462,10 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getlogicaldrivestringsw",
     "getlongpathnamea",
     "getlongpathnamew",
+    "getmodulefilenameexw",
     "getmodulehandleexw",
     "getmodulehandlew",
+    "getmoduleinformation",
     "getnumberofconsoleinputevents",
     "getnumberofconsolemousebuttons",
     "getoverlappedresult",
@@ -478,9 +485,14 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getversion",
     "getvolumeinformationa",
     "getvolumeinformationw",
+    "globaladdatomw",
+    "globalflags",
+    "globalrealloc",
     "globalmemorystatusex",
     "initializecriticalsectionex",
     "initializeslisthead",
+    "initonceexecuteonce",
+    "initonceinitialize",
     "interlockedcompareexchange",
     "interlockedcompareexchange64",
     "interlockeddecrement",
@@ -492,10 +504,19 @@ pub(crate) const EXPORTS: &[&str] = &[
     "interlockedflushslist",
     "interlockedincrement",
     "interlockedincrement64",
+    "heapdestroy",
     "isdebuggerpresent",
     "isprocessorfeaturepresent",
+    "iswow64process",
+    "iswow64process2",
+    "k32enumprocessmodulesex",
+    "k32getmodulefilenameexw",
+    "k32getmoduleinformation",
     "localfiletimetofiletime",
     "lockfile",
+    "lstrcmpa",
+    "lstrcmpiw",
+    "lstrcmpw",
     "lstrcatw",
     "lstrcpyw",
     "lstrlenw",
@@ -517,12 +538,15 @@ pub(crate) const EXPORTS: &[&str] = &[
     "queryperformancefrequency",
     "raiseexception",
     "readconsolea",
+    "readprocessmemory",
     "readconsoleinputa",
     "readconsoleinputw",
     "readconsolew",
     "releasemutex",
     "releasesemaphore",
     "resetevent",
+    "releaseactctx",
+    "resolvedelayloadedapi",
     "resumethread",
     "rtlcapturecontext",
     "rtllookupfunctionentry",
@@ -545,6 +569,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setenvironmentvariablea",
     "setenvironmentvariablew",
     "seterrormode",
+    "searchpatha",
+    "searchpathw",
     "setevent",
     "setfileapistooem",
     "setfileattributesw",
@@ -575,6 +601,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "virtualfree",
     "virtualprotect",
     "virtualquery",
+    "virtualqueryex",
     "waitformultipleobjects",
     "waitforsingleobject",
     "waitforsingleobjectex",
@@ -596,7 +623,23 @@ pub fn dispatch_kernel32_extra(
         "virtualfree" => Ok(Some(handle_virtual_free(ctx)?)),
         "virtualprotect" => Ok(Some(handle_virtual_protect(ctx)?)),
         "virtualquery" => Ok(Some(handle_virtual_query(ctx)?)),
+        "virtualqueryex" => Ok(Some(handle_virtual_query_ex(ctx)?)),
+        "readprocessmemory" => Ok(Some(handle_read_process_memory(ctx)?)),
+        // The psapi module surface: Wine's `dbghelp` enumerates the process
+        // modules through the `K32*` spellings on `kernelbase.dll`, which
+        // `builtin_export_library` routes to the same handlers.
+        "enumprocessmodulesex" | "k32enumprocessmodulesex" => {
+            Ok(Some(handle_enum_process_modules_ex(ctx)?))
+        }
+        "getmoduleinformation" | "k32getmoduleinformation" => {
+            Ok(Some(handle_get_module_information(ctx)?))
+        }
+        "getmodulefilenameexw" | "k32getmodulefilenameexw" => {
+            Ok(Some(handle_get_module_file_name_ex_w(ctx)?))
+        }
         "flushinstructioncache" => Ok(Some(handle_flush_instruction_cache(ctx)?)),
+        "initonceinitialize" => Ok(Some(handle_init_once_initialize(ctx)?)),
+        "initonceexecuteonce" => Ok(Some(handle_init_once_execute_once(ctx)?)),
         "tlssetvalue" => Ok(Some(handle_tls_set_value(ctx)?)),
         "tlsalloc" => Ok(Some(handle_tls_alloc(ctx)?)),
         "tlsfree" => Ok(Some(handle_tls_free(ctx)?)),
@@ -712,6 +755,17 @@ pub fn dispatch_kernel32_extra(
         "queryperformancefrequency" => Ok(Some(handle_query_performance_frequency(ctx)?)),
         "getsysteminfo" => Ok(Some(handle_get_system_info(ctx)?)),
         "isprocessorfeaturepresent" => Ok(Some(handle_is_processor_feature_present(ctx)?)),
+        "searchpathw" => Ok(Some(handle_search_path_w(ctx)?)),
+        "searchpatha" => Ok(Some(handle_search_path_a(ctx)?)),
+        "iswow64process" => Ok(Some(handle_is_wow64_process(ctx)?)),
+        "iswow64process2" => Ok(Some(handle_is_wow64_process2(ctx)?)),
+        "comparestringordinal" => Ok(Some(handle_compare_string_ordinal(ctx)?)),
+        "lstrcmpiw" => Ok(Some(handle_lstrcmpi_w(ctx)?)),
+        "lstrcmpw" => Ok(Some(handle_lstrcmp_w(ctx)?)),
+        "addatomw" => Ok(Some(handle_add_atom_w(ctx)?)),
+        "deleteatom" | "deleteatomw" => Ok(Some(handle_global_delete_atom(ctx)?)),
+        "globaladdatomw" => Ok(Some(handle_global_add_atom_w(ctx)?)),
+        "getatomnamew" => Ok(Some(handle_get_atom_name_w(ctx)?)),
         "globalmemorystatusex" => Ok(Some(handle_global_memory_status_ex(ctx)?)),
         "getprocesstimes" => Ok(Some(handle_get_process_times(ctx)?)),
         "getlargepageminimum" => Ok(Some(handle_get_large_page_minimum(ctx)?)),
@@ -729,6 +783,7 @@ pub fn dispatch_kernel32_extra(
         "setfiletime" => Ok(Some(handle_set_file_time(ctx)?)),
         "formatmessagew" => Ok(Some(handle_format_message_w(ctx)?)),
         "resumethread" => Ok(Some(handle_resume_thread(ctx)?)),
+        "resolvedelayloadedapi" => Ok(Some(handle_resolve_delay_loaded_api(ctx)?)),
         "createsemaphorew" | "createsemaphorea" => Ok(Some(handle_create_semaphore(ctx)?)),
         "releasesemaphore" => Ok(Some(handle_release_semaphore(ctx)?)),
         "openeventw" | "openeventa" => Ok(Some(handle_open_event(ctx)?)),
@@ -748,6 +803,7 @@ pub fn dispatch_kernel32_extra(
         "createfilemappingw" => Ok(Some(handle_create_file_mapping_w(ctx)?)),
         "openfilemappingw" | "openfilemappinga" => Ok(Some(handle_open_file_mapping(ctx)?)),
         // Mock-data stubs
+        "heapdestroy" => Ok(Some(handle_heap_destroy(ctx)?)),
         "isdebuggerpresent" => Ok(Some(handle_is_debugger_present(ctx)?)),
         "debugbreak" => Ok(Some(handle_debug_break(ctx)?)),
         "outputdebugstringa" => Ok(Some(handle_output_debug_string_a(ctx)?)),
@@ -768,6 +824,8 @@ pub fn dispatch_kernel32_extra(
         "getcomputernamew" => Ok(Some(handle_get_computer_name_w(ctx)?)),
         "getcomputernamea" => Ok(Some(handle_get_computer_name_a(ctx)?)),
         "getcomputernameexw" => Ok(Some(handle_get_computer_name_ex_w(ctx)?)),
+        "getprivateprofilestringw" => Ok(Some(handle_get_private_profile_string_w(ctx)?)),
+        "getprivateprofilestringa" => Ok(Some(handle_get_private_profile_string_a(ctx)?)),
         "getusernamew" => Ok(Some(handle_get_user_name_w(ctx)?)),
         "getusernamea" => Ok(Some(handle_get_user_name_a(ctx)?)),
         "getuserprofiledirectoryw" => Ok(Some(handle_get_user_profile_directory_w(ctx)?)),
@@ -856,6 +914,25 @@ pub fn dispatch_kernel32_extra(
         "versetconditionmask" => Ok(Some(handle_ver_set_condition_mask(ctx)?)),
         "verifyversioninfow" => Ok(Some(handle_verify_version_info_w(ctx)?)),
         "enumresourcenamesw" => Ok(Some(handle_enum_resource_names_w(ctx)?)),
+        // Activation contexts. Wine's PE DLLs register the manifest they were
+        // linked against from `DllMain`; `comdlg32` is the first that does so on
+        // a path WIE reaches. See `kernel32/actctx.rs` for why one fake handle
+        // carries the whole surface.
+        "createactctxw" => Ok(Some(handle_create_act_ctx_w(ctx)?)),
+        "createactctxa" => Ok(Some(handle_create_act_ctx_a(ctx)?)),
+        "activateactctx" => Ok(Some(handle_activate_act_ctx(ctx)?)),
+        "deactivateactctx" => Ok(Some(handle_deactivate_act_ctx(ctx)?)),
+        "releaseactctx" => Ok(Some(handle_release_act_ctx(ctx)?)),
+        "addrefactctx" => Ok(Some(handle_add_ref_act_ctx(ctx)?)),
+        "getcurrentactctx" => Ok(Some(handle_get_current_act_ctx(ctx)?)),
+        "delayloadfailurehook" => Ok(Some(handle_delay_load_failure_hook(ctx)?)),
+        // The rest of the `comdlg32` boundary wave: the missing siblings of
+        // handlers that already existed for the A or W spelling.
+        "findresourcew" => Ok(Some(handle_find_resource_w(ctx)?)),
+        "lstrcmpa" => Ok(Some(handle_lstrcmp_a(ctx)?)),
+        "globalflags" => Ok(Some(handle_global_flags(ctx)?)),
+        "globalrealloc" => Ok(Some(handle_global_realloc(ctx)?)),
+        "getlocaleinfow" => Ok(Some(handle_get_locale_info_w(ctx)?)),
         // Console surface: the hot calls have their own arms above; the rest
         // live in `console` so this match does not grow a fourth screenful.
         _ => crate::console::api::dispatch_console_extra(&mut ctx.console(), n.as_str()),
