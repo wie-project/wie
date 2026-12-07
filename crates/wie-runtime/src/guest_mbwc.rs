@@ -39,7 +39,7 @@ pub(crate) fn install_guest_mbwc(
     layout: &RuntimeMemoryLayout,
 ) -> Result<GuestMbwcConfig> {
     let config = GuestMbwcConfig::from_layout(layout);
-    write_mbwc_impl(engine, &config)?;
+    emit_mbwc_stub(engine, &config)?;
 
     // Default OFF: per-character expand in Unicorn is slower wall-clock than one
     // host stop + bulk mem_write for WIE's CP_UTF8 traffic. Opt in with WIE_GUEST_MBWC=1.
@@ -63,7 +63,7 @@ pub(crate) fn install_guest_mbwc(
     Ok(config)
 }
 
-fn write_mbwc_impl(engine: &mut dyn wie_cpu::CpuEngine, config: &GuestMbwcConfig) -> Result<()> {
+fn emit_mbwc_stub(engine: &mut dyn wie_cpu::CpuEngine, config: &GuestMbwcConfig) -> Result<()> {
     // Win64: RCX=CodePage, RDX=dwFlags, R8=lpMultiByteStr, R9=cbMultiByte
     // stack @ entry: lpWideCharStr +0x28, cchWideChar +0x30
     // push rbx,rsi,rdi,r12 → +0x20 → args at +0x48 / +0x50

@@ -85,8 +85,8 @@ pub(crate) fn install_guest_heap_accel(
         .mem_write(config.ctrl_va, &ctrl)
         .context("failed to init guest heap control block")?;
 
-    write_heap_alloc_impl(engine, &config)?;
-    write_heap_free_impl(engine, &config)?;
+    emit_heap_alloc_stub(engine, &config)?;
+    emit_heap_free_stub(engine, &config)?;
 
     // Default ON: one host stop per allocation is the expensive part, and
     // DOOM Retro gains a third of its frame rate from keeping it in guest code
@@ -115,7 +115,7 @@ pub(crate) fn install_guest_heap_accel(
 
 // --- HeapAlloc guest implementation ------------------------------------------------
 
-fn write_heap_alloc_impl(
+fn emit_heap_alloc_stub(
     engine: &mut dyn wie_cpu::CpuEngine,
     config: &GuestHeapAccelConfig,
 ) -> Result<()> {
@@ -306,7 +306,7 @@ fn write_heap_alloc_impl(
     Ok(())
 }
 
-fn write_heap_free_impl(
+fn emit_heap_free_stub(
     engine: &mut dyn wie_cpu::CpuEngine,
     config: &GuestHeapAccelConfig,
 ) -> Result<()> {

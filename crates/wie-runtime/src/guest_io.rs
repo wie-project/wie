@@ -148,9 +148,9 @@ pub(crate) fn install_guest_io(
         .context("failed to zero guest I/O handle table")?;
 
     // Write helper implementations.
-    write_readfile_impl(engine, &config)?;
-    write_setfilepointer_impl(engine, &config)?;
-    write_getfilesize_impl(engine, &config)?;
+    emit_readfile_stub(engine, &config)?;
+    emit_setfilepointer_stub(engine, &config)?;
+    emit_getfilesize_stub(engine, &config)?;
 
     let rewire = guest_io_rewire();
     let mut api = crate::guest_rewire::FakeApiRewire {
@@ -190,7 +190,7 @@ pub(crate) fn install_guest_io(
 //   +24 cursor
 //   +32 flags
 
-fn write_readfile_impl(engine: &mut dyn wie_cpu::CpuEngine, config: &GuestIoConfig) -> Result<()> {
+fn emit_readfile_stub(engine: &mut dyn wie_cpu::CpuEngine, config: &GuestIoConfig) -> Result<()> {
     let code = build_readfile_bytes(
         config.table_va,
         config.readfile_fallback_va,
@@ -354,7 +354,7 @@ fn build_readfile_bytes(table: u64, fallback: u64, max_slots: u64, slot_size: u6
     code_bytes
 }
 
-fn write_setfilepointer_impl(
+fn emit_setfilepointer_stub(
     engine: &mut dyn wie_cpu::CpuEngine,
     config: &GuestIoConfig,
 ) -> Result<()> {
@@ -481,7 +481,7 @@ fn write_setfilepointer_impl(
     Ok(())
 }
 
-fn write_getfilesize_impl(
+fn emit_getfilesize_stub(
     engine: &mut dyn wie_cpu::CpuEngine,
     config: &GuestIoConfig,
 ) -> Result<()> {
