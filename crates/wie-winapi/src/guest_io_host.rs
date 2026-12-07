@@ -8,6 +8,7 @@
 //! measured to serve nothing (see `register_open_file`).
 
 use crate::WinApiState;
+use crate::guest_memory::write_u64;
 use anyhow::{Context, Result};
 
 /// Maximum simultaneously accelerated open files (must match guest helper).
@@ -165,12 +166,6 @@ pub fn sync_slot_from_host(
     write_u64(engine, slot_va.wrapping_add(16), size)?;
     write_u64(engine, slot_va.wrapping_add(24), file.cursor)?;
     Ok(())
-}
-
-fn write_u64(engine: &mut dyn wie_cpu::CpuEngine, va: u64, value: u64) -> Result<()> {
-    engine
-        .mem_write(va, &value.to_le_bytes())
-        .with_context(|| format!("failed to write guest I/O u64 at {va:#x}"))
 }
 
 fn slot_va_at(table_va: u64, index: usize) -> Option<u64> {

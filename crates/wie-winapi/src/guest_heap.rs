@@ -12,6 +12,8 @@ use wie_cpu::guest_layout::{
     HEAP_PAYLOAD_ALIGN,
 };
 
+use crate::guest_memory::{read_u64, write_u64};
+
 /// Size-class ladder + large threshold, shared with the JIT `malloc`/`free`
 /// helpers and the in-guest heap accelerator. Single home:
 /// [`wie_cpu::guest_layout`].
@@ -65,16 +67,6 @@ impl GuestHeap {
         self.guest_ctrl_va = Some(ctrl_va);
     }
 
-    fn read_u64(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Option<u64> {
-        let mut b = [0_u8; 8];
-        engine.mem_read(va, &mut b).ok()?;
-        Some(u64::from_le_bytes(b))
-    }
-
-    fn write_u64(engine: &mut dyn wie_cpu::CpuEngine, va: u64, value: u64) {
-        drop(engine.mem_write(va, &value.to_le_bytes()));
-    }
-
     fn head_va(ctrl: u64, class: usize) -> u64 {
         let class_u64 = u64::try_from(class).unwrap_or(0);
         ctrl.wrapping_add(HEAP_CTRL_HEAD_BASE)
@@ -86,7 +78,7 @@ impl GuestHeap {
         let Some(ctrl) = self.guest_ctrl_va else {
             return;
         };
-        if let Some(bump) = Self::read_u64(engine, ctrl.wrapping_add(HEAP_CTRL_BUMP_OFFSET)) {
+        if let Ok(bump) = read_u64(engine, ctrl.wrapping_add(HEAP_CTRL_BUMP_OFFSET)) {
             self.bump = bump;
         }
     }
@@ -95,7 +87,11 @@ impl GuestHeap {
         let Some(ctrl) = self.guest_ctrl_va else {
             return;
         };
-        Self::write_u64(engine, ctrl.wrapping_add(HEAP_CTRL_BUMP_OFFSET), self.bump);
+        drop(write_u64(
+            engine,
+            ctrl.wrapping_add(HEAP_CTRL_BUMP_OFFSET),
+            self.bump,
+        ));
     }
 
     /// High-water mark used by GDI handle generators (not a free cursor).
@@ -193,14 +189,18 @@ impl GuestHeap {
         if rounded <= LARGE_THRESHOLD {
             let class = size_class_index(rounded);
             let hva = Self::head_va(ctrl, class);
-            if let Some(head) = Self::read_u64(engine, hva)
+            if let Some(head) = read_u64(engine, hva).ok()
                 && head != 0
                 && head >= self.base
                 && head < self.end
             {
-                let next = Self::read_u64(engine, head).unwrap_or(0);
-                Self::write_u64(engine, hva, next);
-                Self::write_u64(engine, head.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), rounded);
+                let next = read_u64(engine, head).unwrap_or(0);
+                drop(write_u64(engine, hva, next));
+                drop(write_u64(
+                    engine,
+                    head.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+                    rounded,
+                ));
                 self.live.insert(head, rounded);
                 return (head, false);
             }
@@ -208,7 +208,11 @@ impl GuestHeap {
             self.sync_bump_from_guest(engine);
             let addr = self.bump_alloc(rounded);
             if addr != 0 {
-                Self::write_u64(engine, addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), rounded);
+                drop(write_u64(
+                    engine,
+                    addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+                    rounded,
+                ));
                 self.sync_bump_to_guest(engine);
             }
             return (addr, true);
@@ -219,7 +223,11 @@ impl GuestHeap {
         let (addr, virgin) = self.alloc_virgin(size);
         if addr != 0 {
             if let Some(sz) = self.live.get(&addr).copied() {
-                Self::write_u64(engine, addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), sz);
+                drop(write_u64(
+                    engine,
+                    addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+                    sz,
+                ));
             }
             self.sync_bump_to_guest(engine);
         }
@@ -264,7 +272,7 @@ impl GuestHeap {
         // Zeroed header after a prior free → double-free / unknown → false.
         if address >= self.base
             && address < self.end
-            && let Some(size) = Self::read_u64(engine, address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE))
+            && let Some(size) = read_u64(engine, address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE)).ok()
             && size != 0
         {
             return self.free_known_block(engine, ctrl, address, size);
@@ -286,11 +294,15 @@ impl GuestHeap {
         } else {
             let class = size_class_index(size);
             let hva = Self::head_va(ctrl, class);
-            let old_head = Self::read_u64(engine, hva).unwrap_or(0);
-            Self::write_u64(engine, address, old_head);
-            Self::write_u64(engine, hva, address);
+            let old_head = read_u64(engine, hva).unwrap_or(0);
+            drop(write_u64(engine, address, old_head));
+            drop(write_u64(engine, hva, address));
         }
-        Self::write_u64(engine, address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), 0);
+        drop(write_u64(
+            engine,
+            address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+            0,
+        ));
         true
     }
 
@@ -337,7 +349,7 @@ impl GuestHeap {
         if ptr < HEAP_BLOCK_HEADER_SIZE {
             return None;
         }
-        Self::read_u64(engine, ptr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE))
+        read_u64(engine, ptr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE)).ok()
     }
 
     /// Realloc shared by `HeapReAlloc` and CRT `realloc`: try in-place first;

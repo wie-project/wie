@@ -71,6 +71,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use wie_cpu::CpuEngine;
 
+use crate::guest_memory;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 pub use objects::{
@@ -314,45 +315,27 @@ pub fn take_park(state: &mut WinApiState, tid: u32) -> Option<PtPark> {
 
 /// Read a 64-bit word from `va` (0 when `va` is null or unreadable).
 fn read_u64(engine: &mut dyn CpuEngine, va: u64) -> u64 {
-    if va == 0 {
-        return 0;
-    }
-    let mut b = [0_u8; 8];
-    if engine.mem_read(va, &mut b).is_err() {
-        return 0;
-    }
-    u64::from_le_bytes(b)
+    guest_memory::read_u64(engine, va).unwrap_or(0)
 }
 
 /// Read a 32-bit word from `va` (0 when `va` is null or unreadable).
 fn read_u32(engine: &mut dyn CpuEngine, va: u64) -> u32 {
-    if va == 0 {
-        return 0;
-    }
-    let mut b = [0_u8; 4];
-    if engine.mem_read(va, &mut b).is_err() {
-        return 0;
-    }
-    u32::from_le_bytes(b)
+    guest_memory::read_u32(engine, va).unwrap_or(0)
 }
 
-/// Store a 64-bit word at `va` (no-op when `va` is null).
+/// Store a 64-bit word at `va` (no-op when `va` is null or unwritable).
 fn write_u64(engine: &mut dyn CpuEngine, va: u64, value: u64) {
-    if va != 0 {
-        drop(engine.mem_write(va, &value.to_le_bytes()));
-    }
+    drop(guest_memory::write_u64(engine, va, value));
 }
 
-/// Store a 32-bit word at `va` (no-op when `va` is null).
+/// Store a 32-bit word at `va` (no-op when `va` is null or unwritable).
 fn write_u32(engine: &mut dyn CpuEngine, va: u64, value: u32) {
-    if va != 0 {
-        drop(engine.mem_write(va, &value.to_le_bytes()));
-    }
+    drop(guest_memory::write_u32(engine, va, value));
 }
 
 /// Store a 32-bit signed word at `va`.
 fn write_i32(engine: &mut dyn CpuEngine, va: u64, value: i32) {
-    write_u32(engine, va, value.cast_unsigned());
+    drop(guest_memory::write_i32(engine, va, value));
 }
 
 /// Read a NUL-terminated ASCII string of at most 512 bytes.
