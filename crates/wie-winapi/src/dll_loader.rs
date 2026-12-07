@@ -844,10 +844,39 @@ pub fn apply_pe_section_protects(
     Ok(())
 }
 
+/// Map a guest PE file read-only.
+///
+/// Reading the file into a `Vec` and freeing it after the sections are copied
+/// looks free but is not: macOS keeps the freed pages dirty in the malloc zone
+/// for the life of the process, and `shell32.dll` alone is 10 MB — the whole
+/// measured `MALLOC_SMALL` footprint. A mapping's pages stay clean and
+/// file-backed, and the kernel can drop them under pressure.
+///
+/// The caller parses and copies sections out of the bytes and then drops the
+/// mapping; nothing outlives the load (unwind tables and resource lookups read
+/// guest memory, not the file).
+#[expect(
+    unsafe_code,
+    reason = "one `Mmap::map` call, which the compiler requires to vouch for: \
+              the mapping aliases the file, so a concurrent truncation leaves \
+              the tail unmapped and touching it raises SIGBUS. Guest DLLs are \
+              written only by seeding, before any load, so the emulator has no \
+              such concurrent writer"
+)]
+fn map_pe_file(path: &std::path::Path) -> Result<memmap2::Mmap> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open DLL: {}", path.display()))?;
+    // SAFETY: `file` is opened read-only and stays open across the call; the
+    // mapping is read-only (`Mmap`, not `MmapMut`), and no guest DLL is
+    // truncated while a session is loading it (see the reason above).
+    unsafe { memmap2::Mmap::map(&file) }
+        .with_context(|| format!("failed to map DLL: {}", path.display()))
+}
+
 /// Load a PE DLL file from the host path into guest memory.
 ///
 /// ## Steps performed
-/// 1. Read and parse the PE DLL file.
+/// 1. Map and parse the PE DLL file.
 /// 2. Generate a unique module handle.
 /// 3. Map guest memory for the image (temporary RWX).
 /// 4. Copy headers and sections into guest memory.
@@ -866,10 +895,12 @@ pub fn load_dll(
     guest_path: &str,
     resolve_import: &mut dyn FnMut(&str, &str, u64) -> Result<u64>,
 ) -> Result<DllLoadResult> {
-    // Step 1: Read and parse.
-    let pe_bytes = std::fs::read(host_path)
-        .with_context(|| format!("failed to read DLL: {}", host_path.display()))?;
-    let pe = goblin::pe::PE::parse(&pe_bytes).context("failed to parse PE DLL")?;
+    // Step 1: Map and parse. The mapping is dropped when this function
+    // returns, after the last read of the bytes (the unwind-table install):
+    // nothing else keeps the file's contents alive.
+    let pe_mapping = map_pe_file(host_path)?;
+    let pe_bytes: &[u8] = &pe_mapping;
+    let pe = goblin::pe::PE::parse(pe_bytes).context("failed to parse PE DLL")?;
 
     if !pe.is_64 {
         bail!("expected PE64 DLL, got PE32");
@@ -878,7 +909,7 @@ pub fn load_dll(
     // One parse feeds identity, the map plan, the imports and the exports:
     // every helper below has a `_from_parsed` form, and the `_from_bytes` ones
     // used to re-parse the same DLL up to four times per load.
-    let identity = wie_pe::pe_identity_from_parsed(&pe, host_path, &pe_bytes)
+    let identity = wie_pe::pe_identity_from_parsed(&pe, host_path, pe_bytes)
         .context("failed to parse PE identity")?;
     let preferred_base = identity.image_base;
     let size_of_image =
@@ -926,7 +957,7 @@ pub fn load_dll(
 
     // Step 4: Build the map plan for section protections.
     let map_plan =
-        wie_pe::pe_map_plan_from_parsed(&pe, &pe_bytes).context("failed to build DLL map plan")?;
+        wie_pe::pe_map_plan_from_parsed(&pe, pe_bytes).context("failed to build DLL map plan")?;
 
     // Write headers to guest memory.
     let header_size = usize::try_from(identity.size_of_headers)
@@ -979,7 +1010,7 @@ pub fn load_dll(
     if delta != 0 {
         apply_relocations(
             &pe,
-            &pe_bytes,
+            pe_bytes,
             size_of_image,
             delta,
             &mut |image_off, patched| {
@@ -991,7 +1022,7 @@ pub fn load_dll(
     }
 
     // Step 6: Resolve imports.
-    let imports = wie_pe::inspect_pe_imports_from_parsed(&pe, &pe_bytes)
+    let imports = wie_pe::inspect_pe_imports_from_parsed(&pe, pe_bytes)
         .context("failed to parse DLL imports")?;
     let mut dependencies: Vec<String> = Vec::new();
     let mut seen_libs: HashSet<String> = HashSet::new();
@@ -1017,7 +1048,7 @@ pub fn load_dll(
     }
 
     // Step 7: Parse exports.
-    let exports = parse_dll_exports(&pe, &pe_bytes).context("failed to parse DLL exports")?;
+    let exports = parse_dll_exports(&pe, pe_bytes).context("failed to parse DLL exports")?;
 
     let module_name = host_path
         .file_name()
@@ -1040,7 +1071,7 @@ pub fn load_dll(
         exports_by_ordinal: exports.by_ordinal,
         ordinal_base: exports.ordinal_base,
         export_count: exports.export_count,
-        dialogs: wie_pe::resources::parse_dialogs(&pe_bytes, &map_plan.sections),
+        dialogs: wie_pe::resources::parse_dialogs(pe_bytes, &map_plan.sections),
     };
 
     state
@@ -1055,7 +1086,7 @@ pub fn load_dll(
     // Register this module's unwind table: a C++ throw raised inside the DLL
     // (the CRT's `_CxxThrowException`) has to unwind through its own frames
     // before it can reach the guest's catch handler.
-    crate::exception::install_image_unwind_table(state, image_base, &map_plan.sections, &pe_bytes);
+    crate::exception::install_image_unwind_table(state, image_base, &map_plan.sections, pe_bytes);
 
     Ok(DllLoadResult {
         module,

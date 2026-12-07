@@ -3149,6 +3149,7 @@ dependencies = [
  "fontdb",
  "goblin",
  "libc",
+ "memmap2",
  "notify",
  "sha1",
  "sha2",
