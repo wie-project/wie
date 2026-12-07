@@ -145,6 +145,7 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             threads: ThreadState::primary(),
             sync: SyncState::new(),
             seh_pending: HashMap::new(),
+            wine_dbg_prefix: HashMap::new(),
         },
         dll_states: DllStateMap::new(),
         message_queue: Arc::new(Mutex::new(present::MessageQueue::default())),

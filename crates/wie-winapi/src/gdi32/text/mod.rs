@@ -1116,6 +1116,7 @@ mod tests {
                 threads: ThreadState::primary(),
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::default(),
+                wine_dbg_prefix: ahash::HashMap::default(),
             },
             dll_states: DllStateMap::new(),
             message_queue: Arc::new(Mutex::new(MessageQueue::default())),

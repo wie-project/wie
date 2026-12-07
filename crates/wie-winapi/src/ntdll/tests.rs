@@ -1290,3 +1290,120 @@ fn nt_query_object_reports_type_and_name() {
     );
     assert_eq!(read_guest_u32(&mut engine, return_len), 56);
 }
+
+// ─── `__wine_dbg_*` ───────────────────────────────────────────────────
+//
+// Wine's own PE modules emit one diagnostic as two host stops — the header
+// (class, channel, function) and then the body — and the class/channel prefix
+// Wine prints from the header has to survive between them.
+
+/// Guest layout of `struct __wine_debug_channel`: a flags byte followed by the
+/// NUL-terminated 15-byte channel name.
+const DBG_CHANNEL_VA: u64 = 0x5400;
+/// Guest copy of the `function` name a header carries.
+const DBG_FUNCTION_VA: u64 = 0x5450;
+/// Guest copy of the message body `__wine_dbg_output` receives.
+const DBG_TEXT_VA: u64 = 0x5500;
+
+/// `WINE_DECLARE_DEBUG_CHANNEL`'s static initializer: every class set plus the
+/// `__WINE_DBCL_INIT` lazy-init bit, which is what lets the first message
+/// through the macro's inline `flags & (1 << class)` gate.
+fn write_dbg_channel(engine: &mut IcedCpu, name: &str) {
+    let mut bytes = vec![0xff_u8];
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    engine
+        .mem_write(DBG_CHANNEL_VA, &bytes)
+        .expect("write debug channel");
+}
+
+#[test]
+fn wine_dbg_header_parks_its_prefix_for_the_next_message() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    write_dbg_channel(&mut engine, "ole");
+    engine
+        .mem_write(DBG_FUNCTION_VA, b"CoUninitialize\0")
+        .expect("write function name");
+
+    // `__wine_dbg_header(__WINE_DBCL_ERR, &__wine_dbch_ole, __func__)`.
+    write_regs(&mut engine, 1, DBG_CHANNEL_VA, DBG_FUNCTION_VA, 0);
+    let header = dispatch(&mut engine, &mut state, "__wine_dbg_header");
+    assert_eq!(header.return_value, 0, "ERR is an enabled class");
+    assert_eq!(
+        read_guest_u32(&mut engine, DBG_CHANNEL_VA) & 0xff,
+        3,
+        "the channel byte becomes the real FIXME|ERR set"
+    );
+    assert_eq!(
+        state
+            .kernel
+            .wine_dbg_prefix
+            .get(&state.current_tid())
+            .map(String::as_str),
+        Some("err:ole:CoUninitialize ")
+    );
+
+    // The body follows in the same host stop pair, and consumes the prefix.
+    let text = "Mismatched CoUninitialize\n";
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    engine.mem_write(DBG_TEXT_VA, &bytes).expect("write body");
+    write_regs(&mut engine, DBG_TEXT_VA, 0, 0, 0);
+    let output = dispatch(&mut engine, &mut state, "__wine_dbg_output");
+    assert_eq!(
+        output.return_value, 26,
+        "length of the body without its NUL"
+    );
+    assert!(
+        !state
+            .kernel
+            .wine_dbg_prefix
+            .contains_key(&state.current_tid()),
+        "the prefix is spent on the message it opened"
+    );
+
+    // A body with no header (WINE_MESSAGE) is passed through unprefixed: it
+    // simply finds no pending prefix and adds none.
+    let standalone = dispatch(&mut engine, &mut state, "__wine_dbg_output");
+    assert_eq!(standalone.return_value, 26);
+}
+
+#[test]
+fn wine_dbg_header_drops_the_classes_wie_leaves_off() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    write_dbg_channel(&mut engine, "ole");
+    engine
+        .mem_write(DBG_FUNCTION_VA, b"CoUninitialize\0")
+        .expect("write function name");
+
+    // WARN (2) and TRACE (3) are off in `ENABLED_CLASSES`, so the header
+    // answers -1 and the guest skips the body entirely.
+    for class in [2_u64, 3] {
+        write_regs(&mut engine, class, DBG_CHANNEL_VA, DBG_FUNCTION_VA, 0);
+        let header = dispatch(&mut engine, &mut state, "__wine_dbg_header");
+        assert_eq!(header.return_value, u64::from(u32::MAX), "class {class}");
+        assert!(
+            !state
+                .kernel
+                .wine_dbg_prefix
+                .contains_key(&state.current_tid()),
+            "no prefix for a dropped class {class}"
+        );
+    }
+
+    // A NULL function name is legal (`wine_dbg_log` nulls it for the `\1`
+    // no-prefix marker), and a NULL channel must not be dereferenced.
+    write_regs(&mut engine, 0, 0, 0, 0);
+    let header = dispatch(&mut engine, &mut state, "__wine_dbg_header");
+    assert_eq!(header.return_value, 0);
+    assert_eq!(
+        state
+            .kernel
+            .wine_dbg_prefix
+            .get(&state.current_tid())
+            .map(String::as_str),
+        Some("fixme ")
+    );
+}
