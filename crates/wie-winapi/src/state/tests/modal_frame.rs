@@ -17,12 +17,12 @@ use crate::{OuterReturn, WinApiControlSignal};
 
 /// A top-level window that can act as the modal owner. `proc != 0` gives it a
 /// guest WndProc (so `ModalFrame::finish`'s focus restore bridges).
-fn create_top_window(state: &mut WinApiState, class: &str, proc: u64) -> u64 {
+fn create_top_window(state: &mut WinApiState, class_name: &str, window_proc: u64) -> u64 {
     let (hwnd, _, _) = create_window_record(
         state,
         CreateWindowRequest {
-            class_identifier: WindowClassIdentifier::Name(class.to_owned()),
-            title: class.to_owned(),
+            class_identifier: WindowClassIdentifier::Name(class_name.to_owned()),
+            title: class_name.to_owned(),
             style: 0,
             extended_style: 0,
             parent_handle: 0,
@@ -36,20 +36,20 @@ fn create_top_window(state: &mut WinApiState, class: &str, proc: u64) -> u64 {
         true,
     )
     .expect("create window");
-    if proc != 0
+    if window_proc != 0
         && let Some(window) = find_window_mut(state, hwnd)
     {
-        window.window_proc = proc;
+        window.window_proc = window_proc;
     }
     hwnd
 }
 
 /// A child window (no guest proc) of `parent`.
-fn create_child(state: &mut WinApiState, parent: u64, class: &str) -> u64 {
+fn create_child(state: &mut WinApiState, parent: u64, class_name: &str) -> u64 {
     let (hwnd, _, _) = create_window_record(
         state,
         CreateWindowRequest {
-            class_identifier: WindowClassIdentifier::Name(class.to_owned()),
+            class_identifier: WindowClassIdentifier::Name(class_name.to_owned()),
             title: String::new(),
             style: 0,
             extended_style: 0,
@@ -289,8 +289,8 @@ fn native_panel_open_and_finish_balance_depth_and_focus() {
     // The bridge first entry: the shared up half opens the frame keyed by the
     // active window, no focus, no subtree.
     let frame = {
-        let mut native = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::MessageBox);
-        native.open().expect("open succeeds")
+        let mut panel = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::MessageBox);
+        panel.open().expect("open succeeds")
     };
     assert_eq!(state.lock_message_queue().dialog_depth, 1);
     assert_eq!(
@@ -306,8 +306,8 @@ fn native_panel_open_and_finish_balance_depth_and_focus() {
 
     // The bridge re-entry: the shared down half restores depth + activation.
     let signal = {
-        let mut native = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::MessageBox);
-        native
+        let mut panel = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::MessageBox);
+        panel
             .finish(Some(frame), ModalResult::Ok(1))
             .expect("finish succeeds")
     };
@@ -317,8 +317,8 @@ fn native_panel_open_and_finish_balance_depth_and_focus() {
 
     // A bridge that opened no frame finishes nothing: the depth is untouched.
     let signal = {
-        let mut native = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::MessageBox);
-        native
+        let mut panel = NativePanelCtx::new(&mut state, &mut engine, NativePanelKind::MessageBox);
+        panel
             .finish(None, ModalResult::Cancel)
             .expect("finish with no frame succeeds")
     };

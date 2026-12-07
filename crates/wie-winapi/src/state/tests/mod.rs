@@ -161,16 +161,16 @@ pub(crate) fn winapi_state_default() -> WinApiState {
 
 macro_rules! assert_return_value {
     ($result:expr, $expected:expr) => {
-        let r = $result.expect("handler should succeed");
-        assert_eq!(r.return_value, $expected, "return value mismatch");
+        let outcome = $result.expect("handler should succeed");
+        assert_eq!(outcome.return_value, $expected, "return value mismatch");
     };
 }
 
 // ── Shared control fixtures (used by several themed files) ───────────
 /// Write a NUL-terminated UTF-16LE guest string at `addr`.
-fn write_guest_utf16(engine: &mut IcedCpu, addr: u64, s: &str) {
+fn write_guest_utf16(engine: &mut IcedCpu, addr: u64, text: &str) {
     let mut bytes: Vec<u8> = Vec::new();
-    for unit in s.encode_utf16() {
+    for unit in text.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
     bytes.extend_from_slice(&0_u16.to_le_bytes());
@@ -180,8 +180,8 @@ fn write_guest_utf16(engine: &mut IcedCpu, addr: u64, s: &str) {
 }
 
 /// Write a NUL-terminated ANSI/UTF-8 guest string at `addr`.
-fn write_guest_ansi(engine: &mut IcedCpu, addr: u64, s: &str) {
-    let mut bytes = s.as_bytes().to_vec();
+fn write_guest_ansi(engine: &mut IcedCpu, addr: u64, text: &str) {
+    let mut bytes = text.as_bytes().to_vec();
     bytes.push(0);
     engine
         .mem_write(addr, &bytes)
@@ -229,8 +229,8 @@ fn read_guest_ansi_raw(engine: &mut IcedCpu, addr: u64, max_bytes: usize) -> Str
 fn push_button_pair(state: &mut WinApiState) -> (u64, u64) {
     let parent = 0x6610_0001_u64;
     let button = 0x6610_0002_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(parent),
         window_proc: 0x7000_0000,
         title: "Parent".to_owned(),
@@ -238,7 +238,7 @@ fn push_button_pair(state: &mut WinApiState) -> (u64, u64) {
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(button),
         parent_handle: crate::handles::Hwnd::from(parent),
         control_kind: Some(crate::user32::controls::ControlClassKind::Button),
@@ -256,8 +256,8 @@ fn push_button_pair(state: &mut WinApiState) -> (u64, u64) {
 fn push_edit_pair(state: &mut WinApiState) -> (u64, u64) {
     let parent = 0x6610_0011_u64;
     let edit = 0x6610_0012_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(parent),
         window_proc: 0x7000_0000,
         title: "Parent".to_owned(),
@@ -265,7 +265,7 @@ fn push_edit_pair(state: &mut WinApiState) -> (u64, u64) {
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(edit),
         parent_handle: crate::handles::Hwnd::from(parent),
         control_kind: Some(crate::user32::controls::ControlClassKind::Edit),
@@ -285,8 +285,8 @@ fn push_edit_pair(state: &mut WinApiState) -> (u64, u64) {
 fn push_multiline_edit(state: &mut WinApiState, text: &str) -> (u64, u64) {
     let parent = 0x6610_0015_u64;
     let edit = 0x6610_0016_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(parent),
         window_proc: 0x7000_0000,
         title: "Parent".to_owned(),
@@ -294,7 +294,7 @@ fn push_multiline_edit(state: &mut WinApiState, text: &str) -> (u64, u64) {
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(edit),
         parent_handle: crate::handles::Hwnd::from(parent),
         control_kind: Some(crate::user32::controls::ControlClassKind::Edit),
@@ -369,19 +369,22 @@ struct ControlUiSnapshot {
 impl ControlUiSnapshot {
     fn of(state: &WinApiState, hwnd: u64) -> Self {
         use crate::user32::controls::ControlState;
-        let mut snap = Self::default();
-        if let Some(ws) = state.try_window_state() {
-            if let Some(window) = ws
+        let mut snapshot = Self::default();
+        if let Some(window_state) = state.try_window_state() {
+            if let Some(window) = window_state
                 .windows
                 .iter()
-                .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
+                .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
             {
-                snap.pressed = window.flags.contains(WindowFlags::PRESSED);
-                snap.focused = window.flags.contains(WindowFlags::FOCUSED);
+                snapshot.pressed = window.flags.contains(WindowFlags::PRESSED);
+                snapshot.focused = window.flags.contains(WindowFlags::FOCUSED);
             }
-            match ws.control_states.get(&crate::handles::Hwnd::from(hwnd)) {
+            match window_state
+                .control_states
+                .get(&crate::handles::Hwnd::from(hwnd))
+            {
                 Some(ControlState::Button { default_push, .. }) => {
-                    snap.default_push = *default_push;
+                    snapshot.default_push = *default_push;
                 }
                 Some(ControlState::Edit {
                     caret,
@@ -400,41 +403,41 @@ impl ControlUiSnapshot {
                     last_paint_rows,
                     ..
                 }) => {
-                    snap.caret = *caret;
-                    snap.sel_start = *sel_start;
-                    snap.sel_end = *sel_end;
-                    snap.goal_column = *goal_column;
-                    snap.style_bits = *style_bits;
-                    snap.limit = *limit;
-                    snap.modified = *modified;
-                    snap.first_visible_line = *first_visible_line;
-                    snap.first_visible_column = *first_visible_column;
-                    snap.dragging_scrollbar = scrollbar_drag.is_some();
-                    snap.tab_stops = tab_stops.clone();
-                    snap.caret_on = *caret_on;
-                    snap.invalid_rows = *invalid_rows;
-                    snap.last_paint_rows = *last_paint_rows;
+                    snapshot.caret = *caret;
+                    snapshot.sel_start = *sel_start;
+                    snapshot.sel_end = *sel_end;
+                    snapshot.goal_column = *goal_column;
+                    snapshot.style_bits = *style_bits;
+                    snapshot.limit = *limit;
+                    snapshot.modified = *modified;
+                    snapshot.first_visible_line = *first_visible_line;
+                    snapshot.first_visible_column = *first_visible_column;
+                    snapshot.dragging_scrollbar = scrollbar_drag.is_some();
+                    snapshot.tab_stops = tab_stops.clone();
+                    snapshot.caret_on = *caret_on;
+                    snapshot.invalid_rows = *invalid_rows;
+                    snapshot.last_paint_rows = *last_paint_rows;
                 }
                 Some(ControlState::ListBox {
                     items, sel_index, ..
                 }) => {
-                    snap.items = items.clone();
-                    snap.sel_index = *sel_index;
+                    snapshot.items = items.clone();
+                    snapshot.sel_index = *sel_index;
                 }
                 Some(ControlState::ComboBox { items, .. }) => {
-                    snap.items = items.clone();
+                    snapshot.items = items.clone();
                 }
                 Some(ControlState::StatusBar {
                     part_rights,
                     part_texts,
                 }) => {
-                    snap.part_rights = part_rights.clone();
-                    snap.part_texts = part_texts.clone();
+                    snapshot.part_rights = part_rights.clone();
+                    snapshot.part_texts = part_texts.clone();
                 }
                 Some(ControlState::Static { .. }) | None => {}
             }
         }
-        snap
+        snapshot
     }
 }
 
@@ -450,8 +453,8 @@ fn control_text(state: &WinApiState, hwnd: u64) -> String {
         .expect("window state")
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
-        .map_or_else(String::new, |w| w.control_text.clone())
+        .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
+        .map_or_else(String::new, |window| window.control_text.clone())
 }
 
 /// Press `vk` on `hwnd` via the control dispatch. A caret-movement key that
@@ -503,13 +506,13 @@ fn set_edit_visible_rows(state: &mut WinApiState, hwnd: u64, visible: usize) {
         line_h
     };
     let height = i32::try_from(visible).unwrap_or(0).saturating_mul(line_h);
-    let ws = state.window_state();
-    if let Some(w) = ws
+    let window_state = state.window_state();
+    if let Some(window) = window_state
         .windows
         .iter_mut()
-        .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
+        .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
     {
-        w.height = height;
+        window.height = height;
     }
 }
 
@@ -517,8 +520,8 @@ fn set_edit_visible_rows(state: &mut WinApiState, hwnd: u64, visible: usize) {
 fn push_edit_paint_pair(state: &mut WinApiState) -> (u64, u64) {
     let top = 0x6610_0021_u64;
     let edit = 0x6610_0022_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(top),
         title: "Top".to_owned(),
         visible: true,
@@ -526,7 +529,7 @@ fn push_edit_paint_pair(state: &mut WinApiState) -> (u64, u64) {
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(edit),
         parent_handle: crate::handles::Hwnd::from(top),
         x: 10,
@@ -545,14 +548,14 @@ fn push_edit_paint_pair(state: &mut WinApiState) -> (u64, u64) {
 /// lines in a 120×60 client), for the row-level invalidation tests.
 fn push_multiline_edit_pair(state: &mut WinApiState) -> (u64, u64) {
     let (top, edit) = push_edit_paint_pair(state);
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.style = crate::user32::WS_CHILD
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.style = crate::user32::WS_CHILD
                 | crate::user32::WS_VISIBLE
                 | crate::user32::controls::ES_MULTILINE;
-            w.width = 120;
-            w.height = 60;
-            w.control_text = "alpha\nbeta\ngamma".to_owned();
+            window.width = 120;
+            window.height = 60;
+            window.control_text = "alpha\nbeta\ngamma".to_owned();
         }
     }
     (top, edit)
@@ -629,9 +632,10 @@ fn release_mouse(engine: &mut IcedCpu, state: &mut WinApiState, hwnd: u64, x: u1
 fn dispatch_user32(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
     let id = crate::resolve_winapi_id("user32.dll", name)
         .unwrap_or_else(|| panic!("{name} must resolve to a WinApiId"));
-    let r = crate::dispatch_winapi_id(&mut HandlerContext::new(engine, default_env(), state), id)
-        .expect("handler must dispatch");
-    r.return_value
+    let dispatch_result =
+        crate::dispatch_winapi_id(&mut HandlerContext::new(engine, default_env(), state), id)
+            .expect("handler must dispatch");
+    dispatch_result.return_value
 }
 
 // ── Shared EDIT scroll helper ──────────────────────────────────────
