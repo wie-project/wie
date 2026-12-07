@@ -44,7 +44,7 @@ fn test_space_keyboard_activates_focused_button() {
     state.window_state().focus_window_handle = crate::handles::Hwnd::from(button);
 
     // WM_KEYDOWN VK_SPACE on the focused button presses it.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         button,
@@ -54,14 +54,14 @@ fn test_space_keyboard_activates_focused_button() {
     )
     .expect("keydown handled")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
     assert!(
         state
             .window_state()
             .windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(button))
-            .is_some_and(|w| w.flags.contains(WindowFlags::PRESSED)),
+            .find(|window| window.handle == crate::handles::Hwnd::from(button))
+            .is_some_and(|window| window.flags.contains(WindowFlags::PRESSED)),
         "space keydown must press the focused button"
     );
 
@@ -89,7 +89,7 @@ fn test_space_keyboard_activates_focused_button() {
 
     // Space on a NON-focused button is ignored (no press, no click).
     state.window_state().focus_window_handle = crate::handles::Hwnd::NULL;
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         button,
@@ -98,7 +98,10 @@ fn test_space_keyboard_activates_focused_button() {
         0,
     )
     .expect("non-focused keydown unhandled");
-    assert!(r.is_none(), "non-focused button must not react to space");
+    assert!(
+        control_result.is_none(),
+        "non-focused button must not react to space"
+    );
 }
 
 /// `BM_SETCHECK` is the store `CheckDlgButton`/`CheckRadioButton` and
@@ -110,7 +113,7 @@ fn test_bm_get_set_check_roundtrip() {
     let mut state = default_winapi_state();
     let (_, button) = push_button_pair(&mut state);
 
-    let fresh = crate::user32::controls::dispatch_control_proc(
+    let fresh_state = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         button,
@@ -120,7 +123,7 @@ fn test_bm_get_set_check_roundtrip() {
     )
     .expect("getcheck ok")
     .expect("some result");
-    assert_eq!(fresh, 0, "a fresh button is BST_UNCHECKED");
+    assert_eq!(fresh_state, 0, "a fresh button is BST_UNCHECKED");
 
     for wanted in [1_u64, 2, 0] {
         let _ = crate::user32::controls::dispatch_control_proc(
@@ -153,7 +156,7 @@ fn test_bm_get_set_state_roundtrip() {
     let (_, button) = push_button_pair(&mut state);
 
     // Fresh button: not pressed, not focused.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         button,
@@ -163,10 +166,10 @@ fn test_bm_get_set_state_roundtrip() {
     )
     .expect("getstate ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
 
     // BM_SETSTATE(TRUE) returns the previous (0) and presses.
-    let prev = crate::user32::controls::dispatch_control_proc(
+    let previous_state = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         button,
@@ -176,8 +179,8 @@ fn test_bm_get_set_state_roundtrip() {
     )
     .expect("setstate ok")
     .expect("some result");
-    assert_eq!(prev, 0);
-    let r = crate::user32::controls::dispatch_control_proc(
+    assert_eq!(previous_state, 0);
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         button,
@@ -187,10 +190,10 @@ fn test_bm_get_set_state_roundtrip() {
     )
     .expect("getstate ok")
     .expect("some result");
-    assert_eq!(r, crate::user32::BST_PUSHED);
+    assert_eq!(control_result, crate::user32::BST_PUSHED);
 
     // BM_SETSTATE(FALSE) returns 1 (was pressed) and releases.
-    let prev = crate::user32::controls::dispatch_control_proc(
+    let previous_state = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         button,
@@ -200,7 +203,7 @@ fn test_bm_get_set_state_roundtrip() {
     )
     .expect("setstate ok")
     .expect("some result");
-    assert_eq!(prev, 1);
+    assert_eq!(previous_state, 1);
 }
 
 #[test]
@@ -211,7 +214,7 @@ fn edit_message_on_a_button_does_not_touch_edit_state() {
     let (_, button) = push_button_pair(&mut state);
 
     // EM_SETSEL is an EDIT-only message: a BUTTON must not handle it...
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         button,
@@ -220,7 +223,10 @@ fn edit_message_on_a_button_does_not_touch_edit_state() {
         4,
     )
     .expect("dispatch");
-    assert!(r.is_none(), "a Button must not handle EM_SETSEL");
+    assert!(
+        control_result.is_none(),
+        "a Button must not handle EM_SETSEL"
+    );
 
     // ... and no EDIT-typed state may exist for the button (reading
     // `caret` on the entry would be a compile error anyway).
@@ -238,9 +244,9 @@ fn edit_message_on_a_button_does_not_touch_edit_state() {
 fn test_track_mouse_event_arms_and_cancels() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let win = 0x6610_0001_u64;
+    let hwnd = 0x6610_0001_u64;
     state.window_state().windows.push(WindowRecord {
-        handle: crate::handles::Hwnd::from(win),
+        handle: crate::handles::Hwnd::from(hwnd),
         title: "Tracked".to_owned(),
         width: 100,
         height: 100,
@@ -250,7 +256,7 @@ fn test_track_mouse_event_arms_and_cancels() {
     engine
         .mem_map(tme, 0x1000, wie_cpu::RwxPerms::ALL)
         .expect("map tme struct");
-    // TRACKMOUSEEVENT: cbSize=24, dwFlags=TME_HOVER|TME_LEAVE, hwndTrack=win.
+    // TRACKMOUSEEVENT: cbSize=24, dwFlags=TME_HOVER|TME_LEAVE, hwndTrack=hwnd.
     engine
         .mem_write(tme, &24_u32.to_le_bytes())
         .expect("cbSize");
@@ -258,23 +264,23 @@ fn test_track_mouse_event_arms_and_cancels() {
         .mem_write(tme + 4, &3_u32.to_le_bytes())
         .expect("flags");
     engine
-        .mem_write(tme + 8, &win.to_le_bytes())
+        .mem_write(tme + 8, &hwnd.to_le_bytes())
         .expect("hwndTrack");
 
     write_regs(&mut engine, tme, 0, 0, 0, 0);
-    let r = user32::handle_track_mouse_event(&mut HandlerContext::new(
+    let track_mouse_event_result = user32::handle_track_mouse_event(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("TrackMouseEvent");
-    assert_eq!(r.return_value, 1);
+    assert_eq!(track_mouse_event_result.return_value, 1);
     assert!(
         state
             .window_state()
             .windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(win))
+            .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
             .expect("tracked window exists")
             .mouse_tracking,
         "TME must arm tracking on the target window"
@@ -285,19 +291,19 @@ fn test_track_mouse_event_arms_and_cancels() {
         .mem_write(tme + 4, &0x8000_0000_u32.to_le_bytes())
         .expect("cancel flags");
     write_regs(&mut engine, tme, 0, 0, 0, 0);
-    let r = user32::handle_track_mouse_event(&mut HandlerContext::new(
+    let track_mouse_event_result = user32::handle_track_mouse_event(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("TrackMouseEvent cancel");
-    assert_eq!(r.return_value, 1);
+    assert_eq!(track_mouse_event_result.return_value, 1);
     assert!(
         !state
             .window_state()
             .windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(win))
+            .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
             .expect("tracked window exists")
             .mouse_tracking,
         "TME_CANCEL must clear tracking"
@@ -326,9 +332,9 @@ fn test_erase_background_fills_class_brush_and_clears_flag() {
         },
     )
     .expect("register class");
-    let win = 0x6610_0001_u64;
+    let hwnd = 0x6610_0001_u64;
     state.window_state().windows.push(WindowRecord {
-        handle: crate::handles::Hwnd::from(win),
+        handle: crate::handles::Hwnd::from(hwnd),
         class_atom: u16::try_from(atom).unwrap_or(0),
         title: "Erase".to_owned(),
         width: 64,
@@ -339,7 +345,7 @@ fn test_erase_background_fills_class_brush_and_clears_flag() {
     });
 
     assert!(
-        crate::user32::message::erase_window_background(&mut state, win),
+        crate::user32::message::erase_window_background(&mut state, hwnd),
         "a class brush must erase the background"
     );
     assert!(
@@ -347,34 +353,34 @@ fn test_erase_background_fills_class_brush_and_clears_flag() {
             .window_state()
             .windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(win))
+            .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
             .expect("erased window exists")
             .flags
             .contains(WindowFlags::ERASE_BACKGROUND),
         "the erase must consume the pending-erase flag"
     );
-    let surf = state
+    let surface = state
         .present()
         .surfaces
-        .get(&crate::handles::Hwnd::from(win))
+        .get(&crate::handles::Hwnd::from(hwnd))
         .expect("erase surface exists");
-    assert_eq!(surf.pixels.len(), 64 * 32);
+    assert_eq!(surface.pixels.len(), 64 * 32);
     assert!(
-        surf.pixels.iter().all(|&p| p == 0x00FF_FFFF),
+        surface.pixels.iter().all(|&p| p == 0x00FF_FFFF),
         "COLOR_WINDOW brush must fill white (0RGB)"
     );
 
     // No class brush → no erase possible.
-    let win2 = 0x6610_0002_u64;
+    let no_brush_hwnd = 0x6610_0002_u64;
     state.window_state().windows.push(WindowRecord {
-        handle: crate::handles::Hwnd::from(win2),
+        handle: crate::handles::Hwnd::from(no_brush_hwnd),
         title: "NoBrush".to_owned(),
         width: 8,
         height: 8,
         ..Default::default()
     });
     assert!(
-        !crate::user32::message::erase_window_background(&mut state, win2),
+        !crate::user32::message::erase_window_background(&mut state, no_brush_hwnd),
         "no class brush → nothing to erase"
     );
 }
@@ -385,8 +391,8 @@ fn test_is_window_recognizes_real_windows() {
     let mut state = default_winapi_state();
     let parent = 0x6610_0001_u64;
     let child = 0x6610_0002_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(parent),
         title: "Parent".to_owned(),
         width: 100,
@@ -395,7 +401,7 @@ fn test_is_window_recognizes_real_windows() {
         flags: WindowFlags::ENABLED,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(child),
         parent_handle: crate::handles::Hwnd::from(parent),
         control_kind: Some(crate::user32::controls::ControlClassKind::Button),
@@ -409,58 +415,61 @@ fn test_is_window_recognizes_real_windows() {
     // IsWindow: real windows (including children) are valid.
     for handle in [parent, child] {
         write_regs(&mut engine, handle, 0, 0, 0, 0);
-        let r = user32::handle_is_window(&mut HandlerContext::new(
+        let is_window_result = user32::handle_is_window(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             &mut state,
         ))
         .expect("IsWindow");
-        assert_eq!(r.return_value, 1, "IsWindow({handle:#x})");
+        assert_eq!(is_window_result.return_value, 1, "IsWindow({handle:#x})");
     }
     write_regs(&mut engine, 0xDEAD, 0, 0, 0, 0);
-    let r = user32::handle_is_window(&mut HandlerContext::new(
+    let is_window_result = user32::handle_is_window(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("IsWindow");
-    assert_eq!(r.return_value, 0, "unknown handle is not a window");
+    assert_eq!(
+        is_window_result.return_value, 0,
+        "unknown handle is not a window"
+    );
 
     // IsWindowVisible: parent visible, child hidden.
     write_regs(&mut engine, parent, 0, 0, 0, 0);
-    let r = user32::handle_is_window_visible(&mut HandlerContext::new(
+    let is_window_visible_result = user32::handle_is_window_visible(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("IsWindowVisible");
-    assert_eq!(r.return_value, 1);
+    assert_eq!(is_window_visible_result.return_value, 1);
     write_regs(&mut engine, child, 0, 0, 0, 0);
-    let r = user32::handle_is_window_visible(&mut HandlerContext::new(
+    let is_window_visible_result = user32::handle_is_window_visible(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("IsWindowVisible");
-    assert_eq!(r.return_value, 0);
+    assert_eq!(is_window_visible_result.return_value, 0);
 
     // IsWindowEnabled: child disabled, parent enabled.
     write_regs(&mut engine, child, 0, 0, 0, 0);
-    let r = user32::handle_is_window_enabled(&mut HandlerContext::new(
+    let is_window_enabled_result = user32::handle_is_window_enabled(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("IsWindowEnabled");
-    assert_eq!(r.return_value, 0);
+    assert_eq!(is_window_enabled_result.return_value, 0);
     write_regs(&mut engine, parent, 0, 0, 0, 0);
-    let r = user32::handle_is_window_enabled(&mut HandlerContext::new(
+    let is_window_enabled_result = user32::handle_is_window_enabled(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("IsWindowEnabled");
-    assert_eq!(r.return_value, 1);
+    assert_eq!(is_window_enabled_result.return_value, 1);
 }
 
 #[test]
@@ -472,8 +481,8 @@ fn test_is_dialog_message_enter_resolves_default_button() {
     let ok_button = 0x6610_0002_u64;
     let cancel_button = 0x6610_0003_u64;
     {
-        let ws = state.window_state();
-        ws.windows.push(WindowRecord {
+        let window_state = state.window_state();
+        window_state.windows.push(WindowRecord {
             handle: crate::handles::Hwnd::from(dialog),
             dialog_proc: 0x7000_0001,
             title: "Dlg".to_owned(),
@@ -482,7 +491,7 @@ fn test_is_dialog_message_enter_resolves_default_button() {
             visible: true,
             ..Default::default()
         });
-        ws.windows.push(WindowRecord {
+        window_state.windows.push(WindowRecord {
             handle: crate::handles::Hwnd::from(ok_button),
             parent_handle: crate::handles::Hwnd::from(dialog),
             control_kind: Some(crate::user32::controls::ControlClassKind::Button),
@@ -493,7 +502,7 @@ fn test_is_dialog_message_enter_resolves_default_button() {
             height: 20,
             ..Default::default()
         });
-        ws.windows.push(WindowRecord {
+        window_state.windows.push(WindowRecord {
             handle: crate::handles::Hwnd::from(cancel_button),
             parent_handle: crate::handles::Hwnd::from(dialog),
             control_kind: Some(crate::user32::controls::ControlClassKind::Button),
@@ -578,14 +587,12 @@ fn test_is_dialog_message_enter_resolves_default_button() {
         .mem_write(msg_va + 16, &VK_RETURN.to_le_bytes())
         .expect("wParam");
     write_regs(&mut engine, dialog, msg_va, 0, 0, 0x3000);
-    let r = crate::user32::handle_is_dialog_message_a(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
+    let is_dialog_message_result = crate::user32::handle_is_dialog_message_a(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+    )
     .expect("IsDialogMessage completes");
     assert_eq!(
-        r.return_value, 0,
+        is_dialog_message_result.return_value, 0,
         "Enter with no button target must not be consumed"
     );
 }
@@ -604,8 +611,8 @@ fn test_sys_color_mapping() {
 fn push_button_paint_pair(state: &mut WinApiState) -> (u64, u64) {
     let top = 0x6610_0031_u64;
     let button = 0x6610_0032_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(top),
         title: "Top".to_owned(),
         visible: true,
@@ -613,7 +620,7 @@ fn push_button_paint_pair(state: &mut WinApiState) -> (u64, u64) {
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(button),
         parent_handle: crate::handles::Hwnd::from(top),
         x: 10,
@@ -633,8 +640,8 @@ fn push_button_paint_pair(state: &mut WinApiState) -> (u64, u64) {
 fn push_static_paint_pair(state: &mut WinApiState) -> (u64, u64) {
     let top = 0x6610_0041_u64;
     let label = 0x6610_0042_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(top),
         title: "Top".to_owned(),
         visible: true,
@@ -642,7 +649,7 @@ fn push_static_paint_pair(state: &mut WinApiState) -> (u64, u64) {
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(label),
         parent_handle: crate::handles::Hwnd::from(top),
         x: 10,

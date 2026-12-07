@@ -485,17 +485,17 @@ impl WinApiState {
     /// at spawn — so a peer thread's stub write can never race this read.
     pub fn absorb_guest_last_error(&mut self, engine: &mut dyn CpuEngine) {
         let teb_va = engine.gs_base();
-        let mut teb_err = [0_u8; 4];
+        let mut last_error_bytes = [0_u8; 4];
         if engine
-            .mem_read(teb_va + TEB_LAST_ERROR_OFFSET, &mut teb_err)
+            .mem_read(teb_va + TEB_LAST_ERROR_OFFSET, &mut last_error_bytes)
             .is_err()
         {
             // Best-effort: the TEB page is always mapped for the real layout.
             return;
         }
-        let value = u32::from_le_bytes(teb_err);
-        self.kernel.threads.active.last_error = value;
-        self.process.last_error = value;
+        let guest_error = u32::from_le_bytes(last_error_bytes);
+        self.kernel.threads.active.last_error = guest_error;
+        self.process.last_error = guest_error;
     }
 
     /// Publish the ACTIVE thread's last-error into the ACTIVE engine's
@@ -514,11 +514,11 @@ impl WinApiState {
     pub fn publish_last_error_to_guest(&mut self, engine: &mut dyn CpuEngine) {
         let threads = &mut self.kernel.threads;
         threads.active.last_error = self.process.last_error;
-        let value = threads.active.last_error;
+        let last_error = threads.active.last_error;
         let teb_va = engine.gs_base();
-        let bytes = value.to_le_bytes();
+        let last_error_bytes = last_error.to_le_bytes();
         // Best-effort: the TEB page is always mapped for the real layout.
-        drop(engine.mem_write(teb_va + TEB_LAST_ERROR_OFFSET, &bytes));
+        drop(engine.mem_write(teb_va + TEB_LAST_ERROR_OFFSET, &last_error_bytes));
     }
 
     /// Flush buffered Stream-mode console output to the host terminal.
@@ -570,8 +570,9 @@ impl WinApiState {
     #[must_use]
     pub fn window_owner_tid(&self, window_handle: crate::handles::Hwnd) -> Option<u32> {
         self.try_window_state()
-            .and_then(|ws| {
-                ws.windows
+            .and_then(|window_state| {
+                window_state
+                    .windows
                     .iter()
                     .find(|window| window.handle == window_handle)
             })
@@ -805,10 +806,10 @@ impl WinApiState {
     /// tracking per record, focus, capture, and the menu-dirty gate. The
     /// projection rebuild runs only after a mutation site bumped the rev.
     pub fn sync_window_mirror_if_dirty(&mut self) {
-        let dirty = self
-            .try_window_state()
-            .is_some_and(|ws| ws.window_mirror_rev != ws.window_mirror_synced_rev);
-        if !dirty {
+        let mirror_dirty = self.try_window_state().is_some_and(|window_state| {
+            window_state.window_mirror_rev != window_state.window_mirror_synced_rev
+        });
+        if !mirror_dirty {
             return;
         }
         self.sync_window_mirror();
@@ -817,32 +818,32 @@ impl WinApiState {
     /// Unconditionally rebuild the presenter-side window mirror from the
     /// current window state (see [`Self::sync_window_mirror_if_dirty`]).
     pub fn sync_window_mirror(&mut self) {
-        let Some(ws) = self.try_window_state() else {
+        let Some(window_state) = self.try_window_state() else {
             return;
         };
-        let windows: Vec<present::MirrorWindow> = ws
+        let windows: Vec<present::MirrorWindow> = window_state
             .windows
             .iter()
-            .map(|w| present::MirrorWindow {
-                handle: w.handle,
-                parent: w.parent_handle,
-                x: w.x,
-                y: w.y,
-                width: w.width,
-                height: w.height,
-                visible: w.visible,
-                title: w.title.clone(),
-                menu_handle: w.menu_handle,
-                mouse_tracking: w.mouse_tracking,
-                style: w.style,
+            .map(|window| present::MirrorWindow {
+                handle: window.handle,
+                parent: window.parent_handle,
+                x: window.x,
+                y: window.y,
+                width: window.width,
+                height: window.height,
+                visible: window.visible,
+                title: window.title.clone(),
+                menu_handle: window.menu_handle,
+                mouse_tracking: window.mouse_tracking,
+                style: window.style,
             })
             .collect();
         let (focus, capture, menu_dirty) = (
-            ws.focus_window_handle,
-            ws.capture_window_handle,
-            ws.menu_dirty,
+            window_state.focus_window_handle,
+            window_state.capture_window_handle,
+            window_state.menu_dirty,
         );
-        let synced_rev = ws.window_mirror_rev;
+        let synced_rev = window_state.window_mirror_rev;
         // The pointer flag lives on the guest threads, not in the window
         // records — composed here so the presenter reads one plain bool.
         let cursor_hidden = self.cursor_hidden();
@@ -853,8 +854,8 @@ impl WinApiState {
             menu_dirty,
             cursor_hidden,
         );
-        if let Some(ws) = self.try_window_state_mut() {
-            ws.window_mirror_synced_rev = synced_rev;
+        if let Some(window_state) = self.try_window_state_mut() {
+            window_state.window_mirror_synced_rev = synced_rev;
         }
     }
 
@@ -867,9 +868,9 @@ impl WinApiState {
         if writes.is_empty() {
             return;
         }
-        let ws = self.window_state();
+        let window_state = self.window_state();
         for (vk, pressed) in writes {
-            if let Some(key) = ws.keyboard_state.get_mut(usize::from(vk)) {
+            if let Some(key) = window_state.keyboard_state.get_mut(usize::from(vk)) {
                 if pressed {
                     *key |= 0x80;
                 } else {
