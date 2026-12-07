@@ -152,8 +152,8 @@ pub(crate) fn fill_com_vtable(
         let entry_address = vtable_address
             .checked_add(byte_offset)
             .context("vtable entry address overflow")?;
-        let method = u8::try_from(slot).context("vtable slot does not fit u8")?;
-        write_guest_u64(engine, entry_address, encode_com(iface, method))?;
+        let method_index = u8::try_from(slot).context("vtable slot does not fit u8")?;
+        write_guest_u64(engine, entry_address, encode_com(iface, method_index))?;
     }
     Ok(())
 }
@@ -273,10 +273,10 @@ pub fn handle_create_texture(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
                 let texel_count =
                     usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
                 let mut pixels = if !chain.is_empty() {
-                    let mut v = chain.remove(0);
-                    v.clear();
-                    v.resize(texel_count, 0);
-                    v
+                    let mut reused_pixels = chain.remove(0);
+                    reused_pixels.clear();
+                    reused_pixels.resize(texel_count, 0);
+                    reused_pixels
                 } else {
                     vec![0; texel_count]
                 };
@@ -285,20 +285,20 @@ pub fn handle_create_texture(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
                 for level in 1..levels {
                     let level_w = (width >> level).max(1);
                     let level_h = (height >> level).max(1);
-                    let needed =
+                    let texel_count =
                         usize::try_from(level_w.checked_mul(level_h).unwrap_or(0)).unwrap_or(0);
-                    let vec = if !chain.is_empty() {
-                        let mut v = chain.remove(0);
-                        v.clear();
-                        v.resize(needed, 0);
-                        v
+                    let level_pixels = if !chain.is_empty() {
+                        let mut reused_pixels = chain.remove(0);
+                        reused_pixels.clear();
+                        reused_pixels.resize(texel_count, 0);
+                        reused_pixels
                     } else {
-                        vec![0; needed]
+                        vec![0; texel_count]
                     };
                     mip_levels.push(MipLevel {
                         width: level_w,
                         height: level_h,
-                        pixels: std::sync::Arc::new(vec),
+                        pixels: std::sync::Arc::new(level_pixels),
                     });
                 }
                 // Return any leftover Vecs to the pool (capacity retained) so
@@ -518,7 +518,7 @@ fn lock_rect_common(
     let pitch = level_width
         .checked_mul(4)
         .context("texture pitch overflow")?;
-    let total = u64::from(pitch)
+    let byte_len = u64::from(pitch)
         .checked_mul(u64::from(level_height))
         .context("texture lock size overflow")?;
 
@@ -540,11 +540,11 @@ fn lock_rect_common(
         .heap
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .alloc_coherent(engine, total);
+        .alloc_coherent(engine, byte_len);
     if block == 0 {
         return Ok(D3DERR_INVALIDCALL); // allocation failed
     }
-    let (left, top) = rect.map_or((0_i32, 0_i32), |r| (r.0, r.1));
+    let (left, top) = rect.map_or((0_i32, 0_i32), |locked_rect| (locked_rect.0, locked_rect.1));
     let offset = u64::try_from(i64::from(top).saturating_mul(i64::from(pitch)))
         .unwrap_or(0)
         .saturating_add(u64::try_from(i64::from(left).saturating_mul(4)).unwrap_or(0));
@@ -597,7 +597,7 @@ fn lock_rect_render_target(
     let pitch = width
         .checked_mul(4)
         .context("render-target pitch overflow")?;
-    let total = u64::from(pitch)
+    let byte_len = u64::from(pitch)
         .checked_mul(u64::from(height))
         .context("render-target lock size overflow")?;
 
@@ -619,16 +619,16 @@ fn lock_rect_render_target(
         .heap
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .alloc_coherent(engine, total);
+        .alloc_coherent(engine, byte_len);
     if block == 0 {
         return Ok(D3DERR_INVALIDCALL); // allocation failed
     }
     // L6 read-back: LockRect exposes the surface's CURRENT texels (real
     // D3D9 semantics — the guest may read what was rendered). Copy the RT
     // content into the locked block; the guest's UnlockRect writes it back.
-    let (left, top) = rect.map_or((0_i32, 0_i32), |r| (r.0, r.1));
-    let row_width = usize::try_from(rect.map_or(width, |r| {
-        u32::try_from(r.2.saturating_sub(r.0)).unwrap_or(0)
+    let (left, top) = rect.map_or((0_i32, 0_i32), |locked_rect| (locked_rect.0, locked_rect.1));
+    let row_width = usize::try_from(rect.map_or(width, |locked_rect| {
+        u32::try_from(locked_rect.2.saturating_sub(locked_rect.0)).unwrap_or(0)
     }))
     .unwrap_or(0);
     // One `pixels` borrow for the whole read-back (the per-row map lookup is
@@ -642,13 +642,13 @@ fn lock_rect_render_target(
         .map_or(&[], |record| record.pixels.as_slice());
     let width_us = usize::try_from(width).unwrap_or(0);
     let left_us = usize::try_from(left).unwrap_or(0);
-    let row_len = row_width.saturating_mul(4);
+    let row_byte_len = row_width.saturating_mul(4);
     // Fast path: a full-width rect from row 0 spans contiguous texels AND
     // contiguous guest bytes, so `host_slice_mut` borrows the whole block and
     // the rect lands in one pass — no staging copy, no `mem_write` per row. A
     // span crossing arenas (or executable/denied) yields `None` and falls
     // through to the per-row path below.
-    let span = usize::try_from(total).unwrap_or(0);
+    let span = usize::try_from(byte_len).unwrap_or(0);
     let mut copied = false;
     if row_width == width_us
         && left == 0
@@ -660,7 +660,7 @@ fn lock_rect_render_target(
         for row in 0..height {
             let row_us = usize::try_from(row).unwrap_or(0);
             let offset = row_us.saturating_mul(pitch_us);
-            let Some(scanline) = whole.get_mut(offset..offset.saturating_add(row_len)) else {
+            let Some(scanline) = whole.get_mut(offset..offset.saturating_add(row_byte_len)) else {
                 break;
             };
             encode_scanline(pixels, row_us.saturating_mul(width_us), scanline);
@@ -668,7 +668,7 @@ fn lock_rect_render_target(
         copied = true;
     }
     if !copied {
-        let mut row_bytes = vec![0_u8; row_len];
+        let mut row_bytes = vec![0_u8; row_byte_len];
         for row in 0..height {
             let src_row = top.saturating_add(i32::try_from(row).unwrap_or(0));
             if src_row < 0 || src_row >= i32::try_from(height).unwrap_or(0) {
@@ -748,7 +748,7 @@ fn unlock_rect_render_target(
         let left_us = usize::try_from(left).unwrap_or(0);
         let width_us = usize::try_from(width).unwrap_or(0);
         let pitch_us = usize::try_from(pitch).unwrap_or(0);
-        let row_len = row_width.saturating_mul(4);
+        let row_byte_len = row_width.saturating_mul(4);
         // One scanline of guest bytes lands in the RT's texels at `row`. The
         // decode is inline: the per-scanline `Vec<u32>` this replaces was one
         // allocation per row (768 of them for a 1024×768 lock).
@@ -778,7 +778,8 @@ fn unlock_rect_render_target(
                     let offset = usize::try_from(row.saturating_sub(top))
                         .unwrap_or(0)
                         .saturating_mul(pitch_us);
-                    let Some(scanline) = src.get(offset..offset.saturating_add(row_len)) else {
+                    let Some(scanline) = src.get(offset..offset.saturating_add(row_byte_len))
+                    else {
                         break;
                     };
                     write_row(state, row, scanline);
@@ -787,7 +788,7 @@ fn unlock_rect_render_target(
             }
         }
         if !copied {
-            let mut row_bytes = vec![0_u8; row_len];
+            let mut row_bytes = vec![0_u8; row_byte_len];
             for row in top..bottom {
                 let src = locked_va
                     .saturating_add(
@@ -961,7 +962,7 @@ fn unlock_rect_common(
         let left_us = usize::try_from(left).unwrap_or(0);
         let width_us = usize::try_from(width).unwrap_or(0);
         let pitch_us = usize::try_from(pitch).unwrap_or(0);
-        let row_len = row_width.saturating_mul(4);
+        let row_byte_len = row_width.saturating_mul(4);
         // Copy one scanline into the locked level's host texels (D3DCOLOR byte
         // order). Inline decode: the per-scanline `Vec<u32>` this replaces was
         // one allocation per row.
@@ -1000,7 +1001,8 @@ fn unlock_rect_common(
                     let offset = usize::try_from(row.saturating_sub(top))
                         .unwrap_or(0)
                         .saturating_mul(pitch_us);
-                    let Some(scanline) = src.get(offset..offset.saturating_add(row_len)) else {
+                    let Some(scanline) = src.get(offset..offset.saturating_add(row_byte_len))
+                    else {
                         break;
                     };
                     write_row(state, row, scanline);
@@ -1009,7 +1011,7 @@ fn unlock_rect_common(
             }
         }
         if !copied {
-            let mut row_bytes = vec![0_u8; row_len];
+            let mut row_bytes = vec![0_u8; row_byte_len];
             for row in top..bottom {
                 let src = locked_va
                     .saturating_add(
@@ -1567,9 +1569,10 @@ mod tests {
         for row in 0..3_usize {
             let first = row.saturating_mul(4).saturating_add(1);
             let span = texels.get(first..first + 2).expect("span in range");
-            let at = block.saturating_add(u64::try_from(row).unwrap_or(0).saturating_mul(16));
+            let row_address =
+                block.saturating_add(u64::try_from(row).unwrap_or(0).saturating_mul(16));
             assert_eq!(
-                read_guest(&mut engine, at, 8),
+                read_guest(&mut engine, row_address, 8),
                 texels_to_bytes(span),
                 "row {row} copies the clipped span and no neighbouring texel"
             );
@@ -1632,9 +1635,10 @@ mod tests {
         for row in 0..3_usize {
             let first = row.saturating_mul(4);
             let span = texels.get(first..first + 2).expect("span in range");
-            let at = p_bits.saturating_add(u64::try_from(row).unwrap_or(0).saturating_mul(16));
+            let row_address =
+                p_bits.saturating_add(u64::try_from(row).unwrap_or(0).saturating_mul(16));
             assert_eq!(
-                read_guest(&mut engine, at, 8),
+                read_guest(&mut engine, row_address, 8),
                 texels_to_bytes(span),
                 "rect row {row} starts one pitch after the previous row"
             );
