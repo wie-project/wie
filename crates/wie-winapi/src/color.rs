@@ -153,12 +153,12 @@ mod tests {
             0xDEAD_BEEF,
         ];
         // xorshift so the sweep is deterministic across runs.
-        let mut x = 0x1234_5678_u32;
+        let mut rng_state = 0x1234_5678_u32;
         for _ in 0..512 {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            colors.push(x);
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 17;
+            rng_state ^= rng_state << 5;
+            colors.push(rng_state);
         }
         colors
     }
@@ -210,17 +210,20 @@ mod tests {
     }
 
     /// The two hand-rolled float packers this replaces, kept verbatim.
-    fn hand_rolled_gl_pack(c: [f32; 4]) -> u32 {
+    fn hand_rolled_gl_pack(rgba: [f32; 4]) -> u32 {
         let ch = |v: f32| u8::try_from((v.clamp(0.0, 1.0) * 255.0).round() as i32).unwrap_or(0);
-        (u32::from(ch(c[3])) << 24)
-            | (u32::from(ch(c[0])) << 16)
-            | (u32::from(ch(c[1])) << 8)
-            | u32::from(ch(c[2]))
+        (u32::from(ch(rgba[3])) << 24)
+            | (u32::from(ch(rgba[0])) << 16)
+            | (u32::from(ch(rgba[1])) << 8)
+            | u32::from(ch(rgba[2]))
     }
 
-    fn hand_rolled_vs_pack(c: [f32; 4]) -> u32 {
+    fn hand_rolled_vs_pack(rgba: [f32; 4]) -> u32 {
         let channel = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u32;
-        (channel(c[3]) << 24) | (channel(c[0]) << 16) | (channel(c[1]) << 8) | channel(c[2])
+        (channel(rgba[3]) << 24)
+            | (channel(rgba[0]) << 16)
+            | (channel(rgba[1]) << 8)
+            | channel(rgba[2])
     }
 
     #[test]
@@ -229,8 +232,8 @@ mod tests {
         // where the two hand-rolled clamp orders could have diverged.
         let mut inputs: Vec<[f32; 4]> = Vec::new();
         for step in 0..=32 {
-            let v = f32::from(u8::try_from(step * 8).unwrap_or(0)) / 255.0;
-            inputs.push([v, 1.0 - v, 0.5, v]);
+            let level = f32::from(u8::try_from(step * 8).unwrap_or(0)) / 255.0;
+            inputs.push([level, 1.0 - level, 0.5, level]);
         }
         for weird in [
             f32::NAN,

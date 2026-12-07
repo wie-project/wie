@@ -440,8 +440,8 @@ pub fn dispatch_clipboard(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let folded_name = name.to_ascii_lowercase();
+    match folded_name.as_str() {
         "registerclipboardformatw" => Ok(Some(handle_register_clipboard_format_w(ctx)?)),
         "registerclipboardformata" => Ok(Some(handle_register_clipboard_format_a(ctx)?)),
         "getclipboardformatnamew" => Ok(Some(handle_get_clipboard_format_name_w(ctx)?)),

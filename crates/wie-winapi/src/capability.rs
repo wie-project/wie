@@ -201,12 +201,12 @@ impl ConsoleAccess for WinApiState {
     }
 
     fn stdin_take(&mut self, capacity: usize) -> Vec<u8> {
-        let io = &mut self.file_io;
-        let cursor = io.stdin_cursor;
-        let available = io.stdin_bytes.get(cursor..).unwrap_or(&[]);
+        let io_state = &mut self.file_io;
+        let cursor = io_state.stdin_cursor;
+        let available = io_state.stdin_bytes.get(cursor..).unwrap_or(&[]);
         let take = available.len().min(capacity);
         let chunk: Vec<u8> = available.get(..take).unwrap_or(&[]).to_vec();
-        io.stdin_cursor = cursor.saturating_add(take);
+        io_state.stdin_cursor = cursor.saturating_add(take);
         chunk
     }
 
