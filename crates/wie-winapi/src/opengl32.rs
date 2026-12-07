@@ -54,8 +54,8 @@ mod glsl_handlers;
 /// current-context pairing.
 ///
 /// Module-global (`LazyLock`) — the same shared-mutable-state seam as
-/// `comctl32::IMAGE_LISTS`: `WindowState` cannot grow (its fields are owned
-/// by the state module), and the GL state needs no per-session lifetime.
+/// `vfs::pick_mount::PICK_MOUNTS`: `WindowState` cannot grow (its fields are
+/// owned by the state module), and the GL state needs no per-session lifetime.
 #[derive(Debug)]
 struct GlState {
     /// Live fake `HGLRC` handles, each with its own pipeline state.
