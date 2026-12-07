@@ -1025,8 +1025,8 @@ mod tests {
         // The borrowed slice starts at frame (20,5), so its row 5 / col 10 is
         // frame (30,10) — read at the FRAME pitch, not a packed one.
         let word_off = 5_usize.saturating_mul(100).saturating_add(10);
-        let px = packed_pixel(src.bytes.as_ref(), 400, word_off, 0);
-        assert_eq!(px, 0x00FF_0000, "the borrow carries the region pixel");
+        let pixel = packed_pixel(src.bytes.as_ref(), 400, word_off, 0);
+        assert_eq!(pixel, 0x00FF_0000, "the borrow carries the region pixel");
     }
 
     /// A full frame whose natural pitch is not 256-aligned must be packed
@@ -1046,8 +1046,8 @@ mod tests {
             (src.origin_x, src.origin_y, src.width, src.height),
             (0, 0, 90, 40)
         );
-        let px = packed_pixel(src.bytes.as_ref(), 360, 0, 0);
-        assert_eq!(px, 0x00AB_CDEF);
+        let pixel = packed_pixel(src.bytes.as_ref(), 360, 0, 0);
+        assert_eq!(pixel, 0x00AB_CDEF);
     }
 
     /// A degenerate region copies nothing (an empty extent); the copy layout

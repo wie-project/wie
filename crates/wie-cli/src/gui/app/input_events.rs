@@ -280,8 +280,8 @@ impl WieApp {
                 }
                 if let Some(frame) = frame {
                     let (dst_w, dst_h) = {
-                        let s = rt.window.inner_size();
-                        (s.width.max(1), s.height.max(1))
+                        let size = rt.window.inner_size();
+                        (size.width.max(1), size.height.max(1))
                     };
                     // Skip redundant presents, per window. A frame whose
                     // publish generation matches the last presented one (this

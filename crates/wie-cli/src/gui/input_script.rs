@@ -94,8 +94,8 @@ pub(crate) fn parse_script(text: &str) -> Result<Vec<ScriptStep>> {
         let rest = rest.trim_start();
         match cmd {
             "sleep" => {
-                let ms = parse_u64(rest).with_context(what)?;
-                steps.push(ScriptStep::Sleep(ms));
+                let millis = parse_u64(rest).with_context(what)?;
+                steps.push(ScriptStep::Sleep(millis));
             }
             "key" => {
                 let mut parts = rest.split_whitespace();
