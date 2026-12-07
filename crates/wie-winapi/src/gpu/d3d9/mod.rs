@@ -21,9 +21,11 @@
 //! `Draw*` and `Present` all run the CPU path they always did — one frame at a
 //! device's cost, never a silently wrong image.
 //!
-//! The reasons that reach that path today are the phase boundaries: point/line
-//! primitives, an offscreen `SetRenderTarget`, a bound vertex or pixel shader
-//! (phase 3c), and a depth surface that is not backbuffer-sized.
+//! The reasons that reach that path are: point/line primitives, an offscreen
+//! `SetRenderTarget`, a depth surface that is not backbuffer-sized, a stream that
+//! is not vertex-aligned, and a bound shader whose bytecode has no faithful WGSL
+//! translation (`gpu::d3d9::shader` rejects a few malformed or unreachable
+//! constructs rather than misrender them).
 
 use std::sync::{Arc, Mutex};
 
@@ -33,10 +35,12 @@ use crate::d3d9_render::{
     D3DPT_POINTLIST, D3DPT_TRIANGLEFAN, D3DPT_TRIANGLELIST, D3DPT_TRIANGLESTRIP, FvfLayout, Mat4,
     mat4_mul,
 };
+use crate::d3d9_shader::PS_SAMPLER_COUNT;
 use crate::gpu::RenderTarget;
 use crate::state::D3D9State;
 
 pub(crate) mod render;
+mod shader;
 pub(crate) mod state;
 mod wgsl;
 
@@ -45,7 +49,8 @@ mod tests;
 
 pub(crate) use self::render::Renderer;
 use self::render::{DrawCall, TextureUpload, UploadLevel, VertexLayout, VertexSource};
-use self::state::{DrawState, SamplerState, Transform, ViewportState};
+pub(crate) use self::shader::program as shader_program;
+use self::state::{DrawState, SamplerState, ShaderConstants, Transform, ViewportState};
 
 /// A buffer-object identity for the vertex-buffer cache: which guest buffer the
 /// stream reads, and where the stream starts inside it.
@@ -131,15 +136,19 @@ pub(crate) fn try_draw(state: &mut WinApiState, request: &DrawRequest<'_>) -> Gp
     if state.d3d9().d3d9_render_target != 0 {
         return fall_back(state, "an offscreen SetRenderTarget is bound");
     }
-    if state.d3d9().d3d9_current_vertex_shader != 0 || state.d3d9().d3d9_pixel_shader != 0 {
-        return fall_back(state, "a programmable vertex/pixel shader is bound");
-    }
+    // A bound shader without a translated body is the one programmable case the
+    // GPU path refuses; `Create*Shader` translated it already, so this is a
+    // rejected construct rather than work done per draw.
+    let programs = match bound_programs(state.d3d9()) {
+        Ok(programs) => programs,
+        Err(reason) => return fall_back(state, reason),
+    };
     let renderer = renderer(state, &target);
 
     // Resolve everything into owned values (the vertex/texture storage is shared
     // by `Arc`), so the device borrow ends before the renderer lock is taken.
     let resolved = match state.try_d3d9() {
-        Some(d3d) => resolve(d3d, request, &target),
+        Some(d3d) => resolve(d3d, request, &target, &programs),
         None => Err("the device has no D3D9 state"),
     };
     let resolved = match resolved {
@@ -179,7 +188,8 @@ fn fall_back(state: &mut WinApiState, reason: &'static str) -> GpuDraw {
         target: "wiegui",
         reason,
         "D3D9: this device falls back to the CPU renderer (WIE_D3D9=gpu covers triangle \
-         draws, the fixed-function state and stage-0 textures)"
+         draws, the fixed-function state, translated vs_2_0/ps_2_0 shaders and stage-0 \
+         textures)"
     );
     if let Some(target) = state.d3d9().d3d9_gpu_target.take()
         && let Some(pixels) = target.readback()
@@ -217,7 +227,7 @@ fn renderer(state: &mut WinApiState, target: &Arc<RenderTarget>) -> Arc<Mutex<Re
 /// One mip level of a sampled texture: `(width, height, texels)`.
 type TextureLevel = (u32, u32, Arc<Vec<u32>>);
 
-/// The stage-0 texture a draw samples, resolved from its guest object.
+/// One stage texture a draw samples, resolved from its guest object.
 struct BoundTexture {
     /// The texture object's guest VA (the GPU cache key).
     handle: u64,
@@ -229,6 +239,47 @@ struct BoundTexture {
     levels: Vec<TextureLevel>,
 }
 
+/// One bound stage's translated program.
+struct BoundProgram {
+    /// The bytecode hash (the pipeline cache key).
+    hash: u64,
+    /// The WGSL body `Create*Shader` translated.
+    body: Arc<str>,
+}
+
+/// The bound programmable stages, with their pre-translated bodies.
+///
+/// # Errors
+///
+/// A bound shader whose bytecode `gpu::d3d9::shader` could not translate: the
+/// device falls back to the CPU renderer, which runs it through the interpreter.
+fn bound_programs(
+    d3d: &D3D9State,
+) -> Result<(Option<BoundProgram>, Option<BoundProgram>), &'static str> {
+    let stage = |handle: u64| -> Result<Option<BoundProgram>, &'static str> {
+        if handle == 0 {
+            return Ok(None);
+        }
+        let Some(record) = d3d.d3d9_shaders.get(&handle) else {
+            return Ok(None);
+        };
+        let Some(program) = record.program.as_ref() else {
+            return Err("a bound shader this GPU path has no translation for");
+        };
+        match &program.body {
+            Ok(body) => Ok(Some(BoundProgram {
+                hash: program.hash,
+                body: Arc::clone(body),
+            })),
+            Err(reason) => Err(reason),
+        }
+    };
+    Ok((
+        stage(d3d.d3d9_current_vertex_shader)?,
+        stage(d3d.d3d9_pixel_shader)?,
+    ))
+}
+
 /// One draw's fully resolved state, owned so the device borrow can end.
 struct Resolved {
     state: DrawState,
@@ -236,30 +287,38 @@ struct Resolved {
     indices: Vec<u32>,
     /// The guest buffer object the indices address: `(handle, version, bytes)`.
     vertex: Option<(u64, u64, Arc<Vec<u8>>)>,
-    /// The stage-0 texture, when one is bound.
-    texture: Option<BoundTexture>,
+    /// The stage textures, one per pixel-shader sampler slot.
+    textures: [Option<BoundTexture>; PS_SAMPLER_COUNT],
+    /// The translated bodies of the bound programmable stages.
+    vertex_body: Option<Arc<str>>,
+    pixel_body: Option<Arc<str>>,
+    /// The constant registers a programmable draw uploads.
+    constants: Option<ShaderConstants>,
     /// The bound depth-stencil surface's guest VA.
     depth_surface: u64,
 }
 
 impl Resolved {
-    /// The texture's mip chain as upload views (empty when untextured).
+    /// Every sampler slot's mip chain as upload views.
     #[must_use]
-    fn upload_levels(&self) -> Vec<UploadLevel<'_>> {
-        self.texture
-            .as_ref()
-            .map(|texture| {
-                texture
-                    .levels
-                    .iter()
-                    .map(|(width, height, pixels)| UploadLevel {
-                        width: *width,
-                        height: *height,
-                        pixels: pixels.as_slice(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    fn upload_levels(&self) -> [Vec<UploadLevel<'_>>; PS_SAMPLER_COUNT] {
+        std::array::from_fn(|slot| {
+            self.textures
+                .get(slot)
+                .and_then(Option::as_ref)
+                .map(|texture| {
+                    texture
+                        .levels
+                        .iter()
+                        .map(|(width, height, pixels)| UploadLevel {
+                            width: *width,
+                            height: *height,
+                            pixels: pixels.as_slice(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
     }
 
     /// Borrow this resolution as a [`DrawCall`].
@@ -267,7 +326,7 @@ impl Resolved {
     fn call<'a>(
         &'a self,
         request: &'a DrawRequest<'_>,
-        levels: &'a [UploadLevel<'a>],
+        levels: &'a [Vec<UploadLevel<'a>>; PS_SAMPLER_COUNT],
     ) -> DrawCall<'a> {
         let vertex = match &self.vertex {
             Some((handle, version, bytes)) => VertexSource::Buffer {
@@ -277,22 +336,29 @@ impl Resolved {
             },
             None => VertexSource::Transient(request.data),
         };
-        let texture = match &self.texture {
-            Some(texture) if !levels.is_empty() => Some(TextureUpload {
+        let textures: [Option<TextureUpload<'a>>; PS_SAMPLER_COUNT] = std::array::from_fn(|slot| {
+            let texture = self.textures.get(slot).and_then(Option::as_ref)?;
+            let levels = levels.get(slot)?.as_slice();
+            if levels.is_empty() {
+                return None;
+            }
+            Some(TextureUpload {
                 handle: texture.handle,
                 version: texture.version,
                 levels,
                 sampler: texture.sampler,
-            }),
-            _ => None,
-        };
+            })
+        });
         DrawCall {
             key: self.state.key(),
+            vertex_body: self.vertex_body.as_deref(),
+            pixel_body: self.pixel_body.as_deref(),
+            constants: self.constants.as_ref(),
             state: self.state,
             layout: self.layout,
             vertex,
             indices: &self.indices,
-            texture,
+            textures,
             depth_surface: self.depth_surface,
         }
     }
@@ -309,6 +375,7 @@ fn resolve(
     d3d: &D3D9State,
     request: &DrawRequest<'_>,
     target: &RenderTarget,
+    programs: &(Option<BoundProgram>, Option<BoundProgram>),
 ) -> Result<Resolved, &'static str> {
     let stride = u32::try_from(request.stride).map_err(|_| "a stride that does not fit u32")?;
     let layout_stride = usize::try_from(request.layout.stride).unwrap_or(usize::MAX);
@@ -348,13 +415,16 @@ fn resolve(
         ))
     };
     let (vp_x, vp_y, vp_w, vp_h, vp_min_z, vp_max_z) = d3d.d3d9_viewport;
-    let texture = texture_upload(d3d);
-    let stage = if texture.is_some() {
-        d3d.d3d9_stage_states.first()
-    } else {
+    let textures = texture_slots(d3d);
+    // A pixel shader replaces the fixed-function combiner, so its texture-stage
+    // ops only shape a pipeline that never reaches the fragment stage: keep the
+    // key off them.
+    let stage = if programs.1.is_some() || textures.first().is_none_or(Option::is_none) {
         None
+    } else {
+        d3d.d3d9_stage_states.first()
     };
-    let state = DrawState::new(
+    let mut state = DrawState::new(
         transform,
         (target.width(), target.height()),
         ViewportState {
@@ -372,12 +442,23 @@ fn resolve(
         request.layout.tex_coords > 0,
         has_depth,
     );
+    state.vertex_shader = programs.0.as_ref().map_or(0, |program| program.hash);
+    state.pixel_shader = programs.1.as_ref().map_or(0, |program| program.hash);
+    let constants = (programs.0.is_some() || programs.1.is_some()).then_some(ShaderConstants {
+        vertex: d3d.d3d9_vs_constants,
+        pixel: d3d.d3d9_ps_constants,
+        ints: d3d.d3d9_vs_int_constants,
+        bools: d3d.d3d9_vs_bool_constants,
+    });
     Ok(Resolved {
         state,
         layout: VertexLayout::from_fvf(&request.layout, stride),
         indices,
         vertex,
-        texture,
+        textures,
+        vertex_body: programs.0.as_ref().map(|program| Arc::clone(&program.body)),
+        pixel_body: programs.1.as_ref().map(|program| Arc::clone(&program.body)),
+        constants,
         depth_surface: d3d.d3d9_depth_stencil,
     })
 }
@@ -447,14 +528,17 @@ fn build_indices(
     indices
 }
 
-/// The stage-0 texture to sample, when one is bound.
-///
-/// The chain is the one the CPU sampler walks: level 0 is the record's
-/// full-resolution texels, then the halved levels from `CreateTexture`'s
-/// descriptor. The version is the guest's `UnlockRect` counter, so the cache
-/// re-uploads exactly when the texels moved.
-fn texture_upload(d3d: &D3D9State) -> Option<BoundTexture> {
-    let binding = d3d.d3d9_texture_bindings.first().copied().unwrap_or(0);
+/// Every sampler slot's texture, resolved the way the CPU sampler resolves
+/// `s0..s3` (`resolve_sampler_stage`): the slot's binding, its texels, and level
+/// 0 followed by the halved levels `CreateTexture` described. The version is the
+/// guest's `UnlockRect` counter, so the cache re-uploads exactly when the texels
+/// moved.
+fn texture_slots(d3d: &D3D9State) -> [Option<BoundTexture>; PS_SAMPLER_COUNT] {
+    std::array::from_fn(|slot| texture_slot(d3d, slot))
+}
+
+fn texture_slot(d3d: &D3D9State, slot: usize) -> Option<BoundTexture> {
+    let binding = d3d.d3d9_texture_bindings.get(slot).copied().unwrap_or(0);
     if binding == 0 {
         return None;
     }
@@ -462,7 +546,7 @@ fn texture_upload(d3d: &D3D9State) -> Option<BoundTexture> {
     if record.width == 0 || record.height == 0 || record.pixels.is_empty() {
         return None;
     }
-    let stage = d3d.d3d9_stage_states.first()?;
+    let stage = d3d.d3d9_stage_states.get(slot)?;
     let mut levels = Vec::with_capacity(record.mip_levels.len().saturating_add(1));
     levels.push((record.width, record.height, Arc::clone(&record.pixels)));
     for mip in &record.mip_levels {

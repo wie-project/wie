@@ -32,16 +32,18 @@ use std::sync::Arc;
 
 use wgpu::util::DeviceExt;
 
-use super::state::{PipelineKey, SamplerState, Transform, address_wraps};
+use super::state::{
+    DrawState, PipelineKey, SamplerState, ShaderConstants, Transform, address_wraps,
+};
+use super::wgsl::Programs;
 use crate::d3d9_render::{
     D3DBLEND_DESTALPHA, D3DBLEND_DESTCOLOR, D3DBLEND_INVDESTCOLOR, D3DBLEND_INVSRCALPHA,
     D3DBLEND_INVSRCCOLOR, D3DBLEND_SRCALPHA, D3DBLEND_SRCCOLOR, D3DBLEND_ZERO,
     D3DBLENDOP_REVSUBTRACT, D3DBLENDOP_SUBTRACT, D3DCMP_EQUAL, D3DCMP_GREATER, D3DCMP_GREATEREQUAL,
     D3DCMP_LESS, D3DCMP_LESSEQUAL, D3DCMP_NEVER, D3DCMP_NOTEQUAL, D3DTEXF_LINEAR, FvfLayout,
 };
+use crate::d3d9_shader::PS_SAMPLER_COUNT;
 use crate::gpu::{GpuDevice, RenderTarget};
-
-use super::state::DrawState;
 
 /// The depth format the GPU path tests against.
 ///
@@ -52,8 +54,21 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// A depth attachment starts at D3D9's initial value (`1.0` = far).
 const DEPTH_INITIAL: f32 = 1.0;
 
-/// The uniform block's size in bytes (see `wgsl::UNIFORMS`).
-const UNIFORM_BYTES: u64 = 128;
+/// The size of the fixed-function prefix of the uniform block (see
+/// `wgsl::UNIFORMS`): matrices, viewport-derived values, fog and the alpha
+/// reference, up to the constant files.
+const FF_UNIFORM_BYTES: u64 = 128;
+
+/// The uniform block's size in bytes (see `wgsl::UNIFORMS`): the 128-byte
+/// fixed-function prefix, then the constant files — `vs_c` 256×16, `ps_c`
+/// 32×16, `vs_i` 4×16 and `vs_b` 4×16 (four booleans to a `vec4<u32>`).
+const UNIFORM_BYTES: u64 = FF_UNIFORM_BYTES + 256 * 16 + 32 * 16 + 4 * 16 + 4 * 16;
+
+/// Where the constant files start, in the uniform block's byte layout.
+const VS_CONST_OFFSET: usize = FF_UNIFORM_BYTES as usize;
+const PS_CONST_OFFSET: usize = VS_CONST_OFFSET + 256 * 16;
+const VS_INT_OFFSET: usize = PS_CONST_OFFSET + 32 * 16;
+const VS_BOOL_OFFSET: usize = VS_INT_OFFSET + 4 * 16;
 
 /// Vertex-buffer allocation granularity for the transient growth buffers.
 const TRANSIENT_MIN_BYTES: u64 = 64 * 1024;
@@ -156,6 +171,13 @@ pub(crate) struct TextureUpload<'a> {
 pub(crate) struct DrawCall<'a> {
     /// The pipeline (and shader) key.
     pub key: PipelineKey,
+    /// The bound vertex shader's translated WGSL body, when one is bound.
+    pub vertex_body: Option<&'a str>,
+    /// The bound pixel shader's translated WGSL body, when one is bound.
+    pub pixel_body: Option<&'a str>,
+    /// The constant registers a programmable draw uploads (`None` for a
+    /// fixed-function draw, which leaves the constant files untouched).
+    pub constants: Option<&'a ShaderConstants>,
     /// The draw's continuous state (uniforms).
     pub state: DrawState,
     /// The vertex attribute layout.
@@ -165,14 +187,27 @@ pub(crate) struct DrawCall<'a> {
     /// Triangle-list index data, as absolute vertex indices into the vertex
     /// buffer.
     pub indices: &'a [u32],
-    /// The stage texture, when the draw samples one.
-    pub texture: Option<TextureUpload<'a>>,
+    /// The stage textures, one per pixel-shader sampler slot (`s0..s3`). A slot
+    /// with no bound texture samples the transparent-black placeholder, which is
+    /// exactly the transparent black the CPU sampler returns for an unbound
+    /// stage.
+    pub textures: [Option<TextureUpload<'a>>; PS_SAMPLER_COUNT],
     /// The bound depth-stencil surface's guest VA (0 = none).
     ///
     /// The GPU keeps one depth texture per target, so a *different* bound
     /// surface has to start from D3D9's initial `1.0` instead of inheriting the
     /// previous surface's depth values.
     pub depth_surface: u64,
+}
+
+/// The bind-group cache key: the identity and version of every sampler slot's
+/// texture, plus each slot's sampling state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BindKey {
+    /// `(texture handle, guest version)` per slot; `None` for a placeholder.
+    textures: [Option<(u64, u64)>; PS_SAMPLER_COUNT],
+    /// Each slot's sampling state (`placeholder` where unbound).
+    samplers: [SamplerState; PS_SAMPLER_COUNT],
 }
 
 /// A cached depth texture sized to the render target.
@@ -204,16 +239,17 @@ pub(crate) struct Renderer {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     uniform: wgpu::Buffer,
-    /// A 1×1 opaque white texture, bound where the shader declares a sampler it
-    /// does not use — one bind-group layout for every draw.
-    white: wgpu::TextureView,
+    /// A 1×1 transparent-black texture, bound to every sampler slot the draw has
+    /// no texture for: sampling it returns exactly the transparent black the CPU
+    /// sampler returns for an unbound stage.
+    placeholder: wgpu::TextureView,
     /// The bind group an untextured draw binds (built once with [`Self::white`]).
     untextured: wgpu::BindGroup,
     pipelines: HashMap<(PipelineKey, VertexLayout), wgpu::RenderPipeline>,
     samplers: HashMap<SamplerState, wgpu::Sampler>,
     textures: HashMap<u64, CachedTexture>,
-    /// Bind groups keyed by texture identity, version and sampler.
-    bind_groups: HashMap<(u64, u64, SamplerState), wgpu::BindGroup>,
+    /// Bind groups keyed by the four sampler slots' textures and states.
+    bind_groups: HashMap<BindKey, wgpu::BindGroup>,
     vertex_buffers: HashMap<u64, CachedVertexBuffer>,
     /// The growth buffer `Draw*UP`'s vertex bytes are written through.
     transient_vertex: wgpu::Buffer,
@@ -238,39 +274,47 @@ impl std::fmt::Debug for Renderer {
 impl Renderer {
     /// Build the renderer on `device`.
     pub(crate) fn new(device: Arc<GpuDevice>) -> Self {
+        // Binding 0 is the uniform block, 1..=4 the `s0..s3` textures and 5..=8
+        // their samplers — the layout `wgsl::UNIFORMS` declares.
+        let mut entries = Vec::with_capacity(1 + PS_SAMPLER_COUNT.saturating_mul(2));
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        for slot in 0..PS_SAMPLER_COUNT {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: u32::try_from(slot).unwrap_or(0).saturating_add(1),
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        for slot in 0..PS_SAMPLER_COUNT {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: u32::try_from(PS_SAMPLER_COUNT.saturating_add(slot))
+                    .unwrap_or(0)
+                    .saturating_add(1),
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
         let bind_group_layout =
             device
                 .device()
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("wie d3d9 bind group layout"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
-                    ],
+                    entries: &entries,
                 });
         let pipeline_layout =
             device
@@ -286,13 +330,21 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let white = create_white_texture(device.device(), device.queue());
+        let placeholder = create_placeholder_texture(device.device(), device.queue());
+        let placeholder_sampler = point_sampler(device.device());
+        let placeholder_views = [&placeholder, &placeholder, &placeholder, &placeholder];
+        let placeholder_samplers = [
+            &placeholder_sampler,
+            &placeholder_sampler,
+            &placeholder_sampler,
+            &placeholder_sampler,
+        ];
         let untextured = create_bind_group(
             device.device(),
             &bind_group_layout,
             &uniform,
-            &white,
-            &point_sampler(device.device()),
+            &placeholder_views,
+            &placeholder_samplers,
         );
         let transient_vertex = create_transient(device.device(), "vertex", TRANSIENT_MIN_BYTES);
         let transient_index = create_transient(device.device(), "index", TRANSIENT_MIN_BYTES);
@@ -301,7 +353,7 @@ impl Renderer {
             bind_group_layout,
             pipeline_layout,
             uniform,
-            white,
+            placeholder,
             untextured,
             pipelines: HashMap::new(),
             samplers: HashMap::new(),
@@ -365,12 +417,16 @@ impl Renderer {
         let (target_width, target_height) = (target.width(), target.height());
         let vertex_buffer = self.vertex_buffer(call.vertex)?;
         let index_buffer = self.index_buffer(call.indices)?;
-        let uniforms = uniform_bytes(&call.state);
+        let uniforms = uniform_bytes(&call.state, call.constants);
         self.device
             .queue()
             .write_buffer(&self.uniform, 0, &uniforms);
-        let bind_group = self.bind_group(call.texture)?;
-        let pipeline = self.pipeline(&call.key, &call.layout)?.clone();
+        let bind_group = self.bind_group(call.textures)?;
+        let programs = Programs {
+            vertex: call.vertex_body,
+            pixel: call.pixel_body,
+        };
+        let pipeline = self.pipeline(&call.key, &call.layout, &programs)?.clone();
         let depth = if call.state.depth.test || call.state.depth.write {
             let view = self.depth_view(target_width, target_height).clone();
             if self.depth_surface != call.depth_surface {
@@ -525,26 +581,54 @@ impl Renderer {
         Ok(self.transient_index.clone())
     }
 
-    /// The bind group for a draw's texture (the placeholder when untextured).
+    /// The bind group for a draw's `s0..s3` textures, with the placeholder bound
+    /// to every slot the draw has no texture for.
     fn bind_group(
         &mut self,
-        texture: Option<TextureUpload<'_>>,
+        textures: [Option<TextureUpload<'_>>; PS_SAMPLER_COUNT],
     ) -> Result<wgpu::BindGroup, &'static str> {
-        let Some(texture) = texture else {
+        if textures.iter().all(Option::is_none) {
             return Ok(self.untextured.clone());
+        }
+        let mut key = BindKey {
+            textures: [None; PS_SAMPLER_COUNT],
+            samplers: [SamplerState::placeholder(); PS_SAMPLER_COUNT],
         };
-        let view = self.upload_texture(texture)?;
-        let key = (texture.handle, texture.version, texture.sampler);
+        let mut views: Vec<wgpu::TextureView> = Vec::with_capacity(PS_SAMPLER_COUNT);
+        for _ in 0..PS_SAMPLER_COUNT {
+            views.push(self.placeholder.clone());
+        }
+        for (slot, texture) in textures.iter().enumerate() {
+            let Some(texture) = texture else {
+                continue;
+            };
+            let view = self.upload_texture(*texture)?;
+            if let Some(item) = views.get_mut(slot) {
+                *item = view;
+            }
+            if let Some(item) = key.textures.get_mut(slot) {
+                *item = Some((texture.handle, texture.version));
+            }
+        }
+        let mut samplers: Vec<wgpu::Sampler> = Vec::with_capacity(PS_SAMPLER_COUNT);
+        for (slot, texture) in textures.iter().enumerate() {
+            let state = texture.map_or_else(SamplerState::placeholder, |texture| texture.sampler);
+            if let Some(item) = key.samplers.get_mut(slot) {
+                *item = state;
+            }
+            samplers.push(self.sampler(state));
+        }
         if let Some(group) = self.bind_groups.get(&key) {
             return Ok(group.clone());
         }
-        let sampler = self.sampler(texture.sampler);
+        let views: Vec<&wgpu::TextureView> = views.iter().collect();
+        let samplers: Vec<&wgpu::Sampler> = samplers.iter().collect();
         let group = create_bind_group(
             self.device.device(),
             &self.bind_group_layout,
             &self.uniform,
-            &view,
-            &sampler,
+            &views,
+            &samplers,
         );
         if self.bind_groups.len() >= CACHE_LIMIT {
             self.bind_groups.clear();
@@ -634,7 +718,12 @@ impl Renderer {
         );
         // This object's old bind groups referenced the previous view.
         let handle = texture.handle;
-        self.bind_groups.retain(|key, _| key.0 != handle);
+        self.bind_groups.retain(|key, _| {
+            !key.textures
+                .iter()
+                .flatten()
+                .any(|(bound, _)| *bound == handle)
+        });
         Ok(view)
     }
 
@@ -747,7 +836,7 @@ impl Renderer {
         match self.depth.as_ref() {
             Some(depth) => &depth.view,
             // A freshly created depth texture is always present.
-            None => &self.white,
+            None => &self.placeholder,
         }
     }
 
@@ -756,10 +845,11 @@ impl Renderer {
         &mut self,
         key: &PipelineKey,
         layout: &VertexLayout,
+        programs: &Programs<'_>,
     ) -> Result<&wgpu::RenderPipeline, &'static str> {
         let cache_key = (*key, *layout);
         if !self.pipelines.contains_key(&cache_key) {
-            let pipeline = self.create_pipeline(key, layout)?;
+            let pipeline = self.create_pipeline(key, layout, programs)?;
             if self.pipelines.len() >= CACHE_LIMIT {
                 self.pipelines.clear();
             }
@@ -776,8 +866,9 @@ impl Renderer {
         &self,
         key: &PipelineKey,
         layout: &VertexLayout,
+        programs: &Programs<'_>,
     ) -> Result<wgpu::RenderPipeline, &'static str> {
-        let source = super::wgsl::source(key);
+        let source = super::wgsl::source(key, layout, programs);
         let device = self.device.device();
         // wgpu turns a bad module into a validation error, which the device-level
         // handler logs; the pipeline then fails to compile and the draw reports
@@ -1001,13 +1092,21 @@ fn fog_color_value(color: u32) -> [f32; 4] {
 }
 
 /// The uniform block's bytes for one draw (layout: `wgsl::UNIFORMS`).
+///
+/// A fixed-function draw writes only the 128-byte prefix; a programmable one
+/// writes the constant files too, so the whole block is rewritten.
 #[must_use]
-fn uniform_bytes(state: &DrawState) -> [u8; UNIFORM_BYTES as usize] {
-    let mut bytes = [0_u8; UNIFORM_BYTES as usize];
+fn uniform_bytes(state: &DrawState, constants: Option<&ShaderConstants>) -> Vec<u8> {
+    let size = if constants.is_some() {
+        UNIFORM_BYTES as usize
+    } else {
+        FF_UNIFORM_BYTES as usize
+    };
+    let mut bytes = vec![0_u8; size];
     let matrix = match state.transform {
         Transform::WorldViewProjection(matrix) => matrix,
-        // The pre-transformed shader never reads it; identity keeps a
-        // NaN/garbage matrix out of the buffer.
+        // The pre-transformed shader never reads it; zero keeps a NaN/garbage
+        // matrix out of the buffer.
         Transform::PreTransformed => [0.0; 16],
     };
     for (index, value) in matrix.iter().enumerate() {
@@ -1029,15 +1128,66 @@ fn uniform_bytes(state: &DrawState) -> [u8; UNIFORM_BYTES as usize] {
         None => 0.0,
     };
     put_f32(&mut bytes, 112, reference);
+    if let Some(constants) = constants {
+        for (slot, value) in constants.vertex.iter().enumerate() {
+            for (channel, component) in value.iter().enumerate() {
+                put_f32(
+                    &mut bytes,
+                    VS_CONST_OFFSET + slot * 16 + channel * 4,
+                    *component,
+                );
+            }
+        }
+        for (slot, value) in constants.pixel.iter().enumerate() {
+            for (channel, component) in value.iter().enumerate() {
+                put_f32(
+                    &mut bytes,
+                    PS_CONST_OFFSET + slot * 16 + channel * 4,
+                    *component,
+                );
+            }
+        }
+        for (slot, value) in constants.ints.iter().enumerate() {
+            for (channel, component) in value.iter().enumerate() {
+                put_i32(
+                    &mut bytes,
+                    VS_INT_OFFSET + slot * 16 + channel * 4,
+                    *component,
+                );
+            }
+        }
+        for (slot, value) in constants.bools.iter().enumerate() {
+            // Four booleans per `vec4<u32>`, one lane each.
+            put_u32(
+                &mut bytes,
+                VS_BOOL_OFFSET + (slot / 4) * 16 + (slot % 4) * 4,
+                u32::from(*value),
+            );
+        }
+    }
     bytes
 }
 
 /// Write one little-endian `f32` at `offset` (an out-of-range offset is ignored —
 /// the block's size is a compile-time constant).
 fn put_f32(bytes: &mut [u8], offset: usize, value: f32) {
-    let end = offset.saturating_add(4);
+    put_bytes(bytes, offset, &value.to_ne_bytes());
+}
+
+/// Write one little-endian `i32` at `offset`.
+fn put_i32(bytes: &mut [u8], offset: usize, value: i32) {
+    put_bytes(bytes, offset, &value.to_ne_bytes());
+}
+
+/// Write one little-endian `u32` at `offset`.
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    put_bytes(bytes, offset, &value.to_ne_bytes());
+}
+
+fn put_bytes(bytes: &mut [u8], offset: usize, value: &[u8]) {
+    let end = offset.saturating_add(value.len());
     if let Some(slot) = bytes.get_mut(offset..end) {
-        slot.copy_from_slice(&value.to_ne_bytes());
+        slot.copy_from_slice(value);
     }
 }
 
@@ -1047,31 +1197,38 @@ fn create_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
-    view: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
+    views: &[&wgpu::TextureView],
+    samplers: &[&wgpu::Sampler],
 ) -> wgpu::BindGroup {
+    let mut entries = Vec::with_capacity(1 + views.len() + samplers.len());
+    entries.push(wgpu::BindGroupEntry {
+        binding: 0,
+        resource: uniform.as_entire_binding(),
+    });
+    for (slot, view) in views.iter().enumerate() {
+        entries.push(wgpu::BindGroupEntry {
+            binding: u32::try_from(slot).unwrap_or(0).saturating_add(1),
+            resource: wgpu::BindingResource::TextureView(view),
+        });
+    }
+    for (slot, sampler) in samplers.iter().enumerate() {
+        entries.push(wgpu::BindGroupEntry {
+            binding: u32::try_from(views.len().saturating_add(slot))
+                .unwrap_or(0)
+                .saturating_add(1),
+            resource: wgpu::BindingResource::Sampler(sampler),
+        });
+    }
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("wie d3d9 bind group"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-        ],
+        entries: &entries,
     })
 }
 
-/// The sampler the untextured placeholder binds (`WRAP`, point, no mips — the
-/// D3D9 stage-0 defaults, and irrelevant because the shader never samples it).
+/// The sampler the placeholder binds (`WRAP`, point, no mips — the D3D9 stage-0
+/// defaults). A shader that samples an unbound slot reads the transparent black
+/// texel whatever the filter, which is the CPU sampler's unbound-stage value.
 fn point_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("wie d3d9 placeholder sampler"),
@@ -1097,8 +1254,8 @@ fn create_transient(device: &wgpu::Device, what: &str, size: u64) -> wgpu::Buffe
     })
 }
 
-/// The 1×1 opaque white placeholder a draw without a texture binds.
-fn create_white_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+/// The 1×1 transparent-black placeholder an unbound sampler slot binds.
+fn create_placeholder_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("wie d3d9 untextured placeholder"),
         size: wgpu::Extent3d {
@@ -1120,7 +1277,7 @@ fn create_white_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Tex
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &[0xFF_u8, 0xFF, 0xFF, 0xFF],
+        &[0x00_u8, 0x00, 0x00, 0x00],
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4),
@@ -1245,6 +1402,8 @@ mod tests {
     #[test]
     fn the_uniform_block_matches_the_declared_layout() {
         let state = DrawState {
+            vertex_shader: 0,
+            pixel_shader: 0,
             transform: Transform::WorldViewProjection([1.0; 16]),
             target: (320, 240),
             viewport: super::super::state::ViewportState {
@@ -1273,7 +1432,7 @@ mod tests {
                 density: 0.5,
             },
         };
-        let bytes = uniform_bytes(&state);
+        let bytes = uniform_bytes(&state, None);
         let read = |offset: usize| {
             let raw: [u8; 4] = bytes
                 .get(offset..offset + 4)
@@ -1295,10 +1454,12 @@ mod tests {
         assert_eq!(read(112), 128.0, "alpha reference");
 
         let pre = DrawState {
+            vertex_shader: 0,
+            pixel_shader: 0,
             transform: Transform::PreTransformed,
             ..state
         };
-        let bytes = uniform_bytes(&pre);
+        let bytes = uniform_bytes(&pre, None);
         assert_eq!(&bytes[0..64], &[0_u8; 64], "the matrix is zeroed");
     }
 
@@ -1308,6 +1469,8 @@ mod tests {
     fn the_viewport_depends_on_the_transform_path() {
         use super::super::state::{DepthState, Fog, ViewportState};
         let base = DrawState {
+            vertex_shader: 0,
+            pixel_shader: 0,
             transform: Transform::PreTransformed,
             target: (64, 32),
             viewport: ViewportState {
@@ -1338,6 +1501,8 @@ mod tests {
             ((0.0, 0.0, 64.0, 32.0), (0.0, 1.0))
         );
         let transformed = DrawState {
+            vertex_shader: 0,
+            pixel_shader: 0,
             transform: Transform::WorldViewProjection([0.0; 16]),
             ..base
         };
@@ -1355,6 +1520,8 @@ mod tests {
     fn the_scissor_clips_to_the_target() {
         use super::super::state::{DepthState, Fog, ViewportState};
         let mut state = DrawState {
+            vertex_shader: 0,
+            pixel_shader: 0,
             transform: Transform::PreTransformed,
             target: (64, 32),
             viewport: ViewportState {
