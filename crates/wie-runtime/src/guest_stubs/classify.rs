@@ -74,7 +74,7 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     }),
     ("USER32.dll", "DialogBoxParamA", |cfg| {
         GuestStubKind::DialogBoxParam {
-            create_dialog_param_va: cfg.create_dialog_param_a_va,
+            create_dialog_va: cfg.create_dialog_param_a_va,
             get_message_va: cfg.get_message_a_va,
             is_dialog_message_va: cfg.is_dialog_message_a_va,
             dispatch_message_va: cfg.dispatch_message_a_va,
@@ -83,7 +83,20 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     }),
     ("USER32.dll", "DialogBoxParamW", |cfg| {
         GuestStubKind::DialogBoxParam {
-            create_dialog_param_va: cfg.create_dialog_param_w_va,
+            create_dialog_va: cfg.create_dialog_param_w_va,
+            get_message_va: cfg.get_message_a_va,
+            is_dialog_message_va: cfg.is_dialog_message_a_va,
+            dispatch_message_va: cfg.dispatch_message_a_va,
+            dialog_result_va: cfg.dialog_result_va,
+        }
+    }),
+    // Wine's common dialogs (ChooseColor/ChooseFont/GetOpenFileName) build
+    // their template with FindResource/LoadResource/LockResource and hand the
+    // locked POINTER to DialogBoxIndirectParamW: same five arguments, same
+    // modal loop, only the create callee differs.
+    ("USER32.dll", "DialogBoxIndirectParamW", |cfg| {
+        GuestStubKind::DialogBoxParam {
+            create_dialog_va: cfg.create_dialog_indirect_param_w_va,
             get_message_va: cfg.get_message_a_va,
             is_dialog_message_va: cfg.is_dialog_message_a_va,
             dispatch_message_va: cfg.dispatch_message_a_va,

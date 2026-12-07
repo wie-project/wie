@@ -63,15 +63,21 @@ pub(crate) enum GuestStubKind {
     SysColorBrush { base: u64 },
     /// `GetCurrentDirectoryW` — Microsoft Learn buffer / return-value rules.
     GetCurrentDirectoryW { cwd_blob_va: u64 },
-    /// `DialogBoxParamA/W` — the modal dialog loop, run entirely in-guest.
+    /// `DialogBoxParamA/W` / `DialogBoxIndirectParamW` — the modal dialog loop,
+    /// run entirely in-guest.
     ///
-    /// Calls `CreateDialogParamA/W` (host builds the dialog + controls and
-    /// sends `WM_INITDIALOG`), then loops `GetMessageA` → `IsDialogMessageA`
-    /// → `DispatchMessageA` until `WM_QUIT`, then returns the value stored in
-    /// the fixed dialog-result slot. All callees are fake-VA host stops.
+    /// Calls the paired create API (`CreateDialogParamA/W`, or
+    /// `CreateDialogIndirectParamW` for the indirect box; the host builds the
+    /// dialog + controls and sends `WM_INITDIALOG`), then loops `GetMessageA`
+    /// → `IsDialogMessageA` → `DispatchMessageA` until `WM_QUIT`, then returns
+    /// the value stored in the fixed dialog-result slot. All callees are
+    /// fake-VA host stops. The two families have identical argument shapes, so
+    /// the body is shared.
     DialogBoxParam {
-        /// Fake-VA of `CreateDialogParamA` or `CreateDialogParamW`.
-        create_dialog_param_va: u64,
+        /// Fake-VA of the create call the loop runs
+        /// (`CreateDialogParamA`, `CreateDialogParamW`, or
+        /// `CreateDialogIndirectParamW`).
+        create_dialog_va: u64,
         /// Fake-VA of `GetMessageA`.
         get_message_va: u64,
         /// Fake-VA of `IsDialogMessageA`.
@@ -157,11 +163,8 @@ impl GuestStubKind {
                 encode_with(cfg, |ctx| ctx.encode_get_current_directory_w())
             }
             Self::DialogBoxParam {
-                create_dialog_param_va,
-                ..
-            } => encode_with(cfg, |ctx| {
-                ctx.encode_dialog_box_param(create_dialog_param_va)
-            }),
+                create_dialog_va, ..
+            } => encode_with(cfg, |ctx| ctx.encode_dialog_box_param(create_dialog_va)),
         }
     }
 
