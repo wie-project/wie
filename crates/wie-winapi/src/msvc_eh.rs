@@ -84,9 +84,9 @@ pub struct MsvcCatch {
 }
 
 fn read_u32(read_mem: &mut MemRead<'_>, va: u64) -> Option<u32> {
-    let mut b = [0u8; 4];
-    read_mem(va, &mut b).ok()?;
-    Some(u32::from_le_bytes(b))
+    let mut bytes = [0u8; 4];
+    read_mem(va, &mut bytes).ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 fn read_i32(read_mem: &mut MemRead<'_>, va: u64) -> Option<i32> {
@@ -129,9 +129,9 @@ pub fn state_for_ip(
     // Entries sorted by Ip; each is 8 bytes: Ip (u32 RVA) + State (i32).
     let mut best_state: Option<i32> = None;
     for i in 0..info.n_ip_map {
-        let e = map_va.saturating_add(u64::from(i) * 8);
-        let ip = read_u32(read_mem, e)?;
-        let state = read_i32(read_mem, e + 4)?;
+        let entry_va = map_va.saturating_add(u64::from(i) * 8);
+        let ip = read_u32(read_mem, entry_va)?;
+        let state = read_i32(read_mem, entry_va + 4)?;
         if pc_rva >= ip {
             best_state = Some(state);
         } else {
@@ -149,13 +149,13 @@ fn read_try_block(
     index: u32,
 ) -> Option<TryBlockMapEntry> {
     let base = image_base.saturating_add(u64::from(info.try_block_map_rva));
-    let e = base.saturating_add(u64::from(index) * 20);
+    let entry_va = base.saturating_add(u64::from(index) * 20);
     Some(TryBlockMapEntry {
-        try_low: read_i32(read_mem, e)?,
-        try_high: read_i32(read_mem, e + 4)?,
-        catch_high: read_i32(read_mem, e + 8)?,
-        n_catches: read_i32(read_mem, e + 12)?,
-        handler_array_rva: read_u32(read_mem, e + 16)?,
+        try_low: read_i32(read_mem, entry_va)?,
+        try_high: read_i32(read_mem, entry_va + 4)?,
+        catch_high: read_i32(read_mem, entry_va + 8)?,
+        n_catches: read_i32(read_mem, entry_va + 12)?,
+        handler_array_rva: read_u32(read_mem, entry_va + 16)?,
     })
 }
 
@@ -170,18 +170,18 @@ fn read_handler_type(
     }
     let base = image_base.saturating_add(u64::from(array_rva));
     // x64 MSVC EH: 20-byte HandlerType (includes dispFrame).
-    let e = base.saturating_add(u64::from(index as u32).saturating_mul(HANDLER_TYPE_SIZE));
-    let handler_rva = read_u32(read_mem, e + 12)?;
+    let entry_va = base.saturating_add(u64::from(index as u32).saturating_mul(HANDLER_TYPE_SIZE));
+    let handler_rva = read_u32(read_mem, entry_va + 12)?;
     // Reject obvious non-RVA garbage (HRESULT-like high bits, null).
     if handler_rva == 0 || handler_rva >= 0x8000_0000 {
         return None;
     }
     Some(HandlerType {
-        adjectives: read_u32(read_mem, e)?,
-        type_rva: read_u32(read_mem, e + 4)?,
-        disp_catch_obj: read_i32(read_mem, e + 8)?,
+        adjectives: read_u32(read_mem, entry_va)?,
+        type_rva: read_u32(read_mem, entry_va + 4)?,
+        disp_catch_obj: read_i32(read_mem, entry_va + 8)?,
         handler_rva,
-        disp_frame: read_i32(read_mem, e + 16).unwrap_or(0),
+        disp_frame: read_i32(read_mem, entry_va + 16).unwrap_or(0),
     })
 }
 
@@ -204,12 +204,12 @@ pub fn throw_catchable_type_rvas(
         return None;
     }
     let cta_va = image_base.saturating_add(u64::from(cta_rva));
-    let n = read_i32(read_mem, cta_va)?;
-    if n <= 0 || n > 64 {
+    let count = read_i32(read_mem, cta_va)?;
+    if count <= 0 || count > 64 {
         return None;
     }
-    let mut out = Vec::with_capacity(n as usize);
-    for i in 0..n {
+    let mut type_rvas = Vec::with_capacity(count as usize);
+    for i in 0..count {
         let ct_rva = read_u32(
             read_mem,
             cta_va
@@ -223,10 +223,14 @@ pub fn throw_catchable_type_rvas(
         // CatchableType.pType at +4
         let type_rva = read_u32(read_mem, ct_va.saturating_add(4))?;
         if type_rva != 0 {
-            out.push(type_rva);
+            type_rvas.push(type_rva);
         }
     }
-    if out.is_empty() { None } else { Some(out) }
+    if type_rvas.is_empty() {
+        None
+    } else {
+        Some(type_rvas)
+    }
 }
 
 /// Optional size of the primary catchable type (for by-value copy).
@@ -243,8 +247,8 @@ pub fn throw_object_size(
         return None;
     }
     let cta_va = image_base.saturating_add(u64::from(cta_rva));
-    let n = read_i32(read_mem, cta_va)?;
-    if n <= 0 {
+    let count = read_i32(read_mem, cta_va)?;
+    if count <= 0 {
         return None;
     }
     let ct_rva = read_u32(read_mem, cta_va.saturating_add(4))?;
@@ -256,12 +260,12 @@ pub fn throw_object_size(
     read_u32(read_mem, ct_va.saturating_add(20))
 }
 
-fn handler_matches(ht: &HandlerType, thrown_types: Option<&[u32]>) -> bool {
-    if ht.type_rva == HT_CATCH_ALL_TYPE || (ht.adjectives & HT_IS_STD_DOT_DOT) != 0 {
+fn handler_matches(handler: &HandlerType, thrown_types: Option<&[u32]>) -> bool {
+    if handler.type_rva == HT_CATCH_ALL_TYPE || (handler.adjectives & HT_IS_STD_DOT_DOT) != 0 {
         return true;
     }
     match thrown_types {
-        Some(types) => types.contains(&ht.type_rva),
+        Some(types) => types.contains(&handler.type_rva),
         // No ThrowInfo: only catch-all is safe (never guess a typed handler).
         None => false,
     }
@@ -270,17 +274,17 @@ fn handler_matches(ht: &HandlerType, thrown_types: Option<&[u32]>) -> bool {
 /// Build the successful-match record from a matched `HandlerType`.
 fn msvc_catch_from(
     image_base: u64,
-    ht: HandlerType,
+    handler: HandlerType,
     state: i32,
     try_low: i32,
     func_info: FuncInfoHeader,
 ) -> MsvcCatch {
     MsvcCatch {
-        landing_pad: image_base.saturating_add(u64::from(ht.handler_rva)),
-        disp_catch_obj: ht.disp_catch_obj,
-        adjectives: ht.adjectives,
-        type_rva: ht.type_rva,
-        disp_frame: ht.disp_frame,
+        landing_pad: image_base.saturating_add(u64::from(handler.handler_rva)),
+        disp_catch_obj: handler.disp_catch_obj,
+        adjectives: handler.adjectives,
+        type_rva: handler.type_rva,
+        disp_frame: handler.disp_frame,
         state,
         try_low,
         func_info,
@@ -318,27 +322,40 @@ pub fn find_msvc_catch(
     // Two-pass over handlers in state-covered tries: typed match, then catch-all.
     let mut catch_all: Option<MsvcCatch> = None;
 
-    for ti in 0..info.n_try_blocks {
-        let tb = read_try_block(read_mem, image_base, &info, ti)?;
-        if state < tb.try_low || state > tb.try_high {
+    for throw_info_va in 0..info.n_try_blocks {
+        let try_block_va = read_try_block(read_mem, image_base, &info, throw_info_va)?;
+        if state < try_block_va.try_low || state > try_block_va.try_high {
             continue;
         }
-        if tb.n_catches <= 0 || tb.handler_array_rva == 0 {
+        if try_block_va.n_catches <= 0 || try_block_va.handler_array_rva == 0 {
             continue;
         }
-        for hi in 0..tb.n_catches {
-            let ht = read_handler_type(read_mem, image_base, tb.handler_array_rva, hi)?;
-            if ht.handler_rva == 0 {
+        for hi in 0..try_block_va.n_catches {
+            let handler_va =
+                read_handler_type(read_mem, image_base, try_block_va.handler_array_rva, hi)?;
+            if handler_va.handler_rva == 0 {
                 continue;
             }
-            let is_catch_all =
-                ht.type_rva == HT_CATCH_ALL_TYPE || (ht.adjectives & HT_IS_STD_DOT_DOT) != 0;
+            let is_catch_all = handler_va.type_rva == HT_CATCH_ALL_TYPE
+                || (handler_va.adjectives & HT_IS_STD_DOT_DOT) != 0;
             if !is_catch_all {
-                if handler_matches(&ht, thrown_types.as_deref()) {
-                    return Some(msvc_catch_from(image_base, ht, state, tb.try_low, info));
+                if handler_matches(&handler_va, thrown_types.as_deref()) {
+                    return Some(msvc_catch_from(
+                        image_base,
+                        handler_va,
+                        state,
+                        try_block_va.try_low,
+                        info,
+                    ));
                 }
             } else if catch_all.is_none() {
-                catch_all = Some(msvc_catch_from(image_base, ht, state, tb.try_low, info));
+                catch_all = Some(msvc_catch_from(
+                    image_base,
+                    handler_va,
+                    state,
+                    try_block_va.try_low,
+                    info,
+                ));
             }
         }
     }
@@ -351,17 +368,24 @@ fn find_catch_all_any_try(
     info: &FuncInfoHeader,
     state: i32,
 ) -> Option<MsvcCatch> {
-    for ti in 0..info.n_try_blocks {
-        let tb = read_try_block(read_mem, image_base, info, ti)?;
-        if tb.n_catches <= 0 || tb.handler_array_rva == 0 {
+    for throw_info_va in 0..info.n_try_blocks {
+        let try_block_va = read_try_block(read_mem, image_base, info, throw_info_va)?;
+        if try_block_va.n_catches <= 0 || try_block_va.handler_array_rva == 0 {
             continue;
         }
-        for hi in 0..tb.n_catches {
-            let ht = read_handler_type(read_mem, image_base, tb.handler_array_rva, hi)?;
-            let is_catch_all =
-                ht.type_rva == HT_CATCH_ALL_TYPE || (ht.adjectives & HT_IS_STD_DOT_DOT) != 0;
-            if is_catch_all && ht.handler_rva != 0 {
-                return Some(msvc_catch_from(image_base, ht, state, tb.try_low, *info));
+        for hi in 0..try_block_va.n_catches {
+            let handler_va =
+                read_handler_type(read_mem, image_base, try_block_va.handler_array_rva, hi)?;
+            let is_catch_all = handler_va.type_rva == HT_CATCH_ALL_TYPE
+                || (handler_va.adjectives & HT_IS_STD_DOT_DOT) != 0;
+            if is_catch_all && handler_va.handler_rva != 0 {
+                return Some(msvc_catch_from(
+                    image_base,
+                    handler_va,
+                    state,
+                    try_block_va.try_low,
+                    *info,
+                ));
             }
         }
     }
@@ -472,127 +496,138 @@ mod tests {
         mem.map(0x1000, 64);
         mem.write_bytes(0x1000, &FUNCINFO_MAGIC_V3.to_le_bytes());
         mem.write_bytes(0x1004, &0i32.to_le_bytes());
-        let mut r = mem.reader();
-        let h = parse_func_info(&mut r, 0x1000).expect("header");
-        assert_eq!(h.magic, FUNCINFO_MAGIC_V3);
+        let mut reader = mem.reader();
+        let header = parse_func_info(&mut reader, 0x1000).expect("header");
+        assert_eq!(header.magic, FUNCINFO_MAGIC_V3);
     }
 
     #[test]
     fn find_catch_all_with_ip_map() {
         let mut mem = MemSim::new();
         let image = 0x14000_0000u64;
-        let fi = image + 0x2000;
-        mem.map(fi, 64);
-        mem.write_bytes(fi, &FUNCINFO_MAGIC_V3.to_le_bytes());
-        mem.write_bytes(fi + 4, &1i32.to_le_bytes()); // maxState
-        mem.write_bytes(fi + 8, &0u32.to_le_bytes()); // unwind map
-        mem.write_bytes(fi + 12, &1u32.to_le_bytes()); // nTryBlocks
-        mem.write_bytes(fi + 16, &0x2100u32.to_le_bytes()); // try map rva
-        mem.write_bytes(fi + 20, &2u32.to_le_bytes()); // nIPMap
-        mem.write_bytes(fi + 24, &0x2300u32.to_le_bytes()); // ip map rva
+        let func_info_va = image + 0x2000;
+        mem.map(func_info_va, 64);
+        mem.write_bytes(func_info_va, &FUNCINFO_MAGIC_V3.to_le_bytes());
+        mem.write_bytes(func_info_va + 4, &1i32.to_le_bytes()); // maxState
+        mem.write_bytes(func_info_va + 8, &0u32.to_le_bytes()); // unwind map
+        mem.write_bytes(func_info_va + 12, &1u32.to_le_bytes()); // nTryBlocks
+        mem.write_bytes(func_info_va + 16, &0x2100u32.to_le_bytes()); // try map rva
+        mem.write_bytes(func_info_va + 20, &2u32.to_le_bytes()); // nIPMap
+        mem.write_bytes(func_info_va + 24, &0x2300u32.to_le_bytes()); // ip map rva
 
         // IP map: [0x1000 → -1], [0x1010 → 0]
-        let ipm = image + 0x2300;
-        mem.map(ipm, 32);
-        mem.write_bytes(ipm, &0x1000u32.to_le_bytes());
-        mem.write_bytes(ipm + 4, &(-1i32).to_le_bytes());
-        mem.write_bytes(ipm + 8, &0x1010u32.to_le_bytes());
-        mem.write_bytes(ipm + 12, &0i32.to_le_bytes());
+        let ip_map_va = image + 0x2300;
+        mem.map(ip_map_va, 32);
+        mem.write_bytes(ip_map_va, &0x1000u32.to_le_bytes());
+        mem.write_bytes(ip_map_va + 4, &(-1i32).to_le_bytes());
+        mem.write_bytes(ip_map_va + 8, &0x1010u32.to_le_bytes());
+        mem.write_bytes(ip_map_va + 12, &0i32.to_le_bytes());
 
         // TryBlockMap at image+0x2100: tryLow=0 tryHigh=0
-        let tb = image + 0x2100;
-        mem.map(tb, 32);
-        mem.write_bytes(tb, &0i32.to_le_bytes());
-        mem.write_bytes(tb + 4, &0i32.to_le_bytes());
-        mem.write_bytes(tb + 8, &1i32.to_le_bytes());
-        mem.write_bytes(tb + 12, &1i32.to_le_bytes());
-        mem.write_bytes(tb + 16, &0x2200u32.to_le_bytes());
+        let try_block_va = image + 0x2100;
+        mem.map(try_block_va, 32);
+        mem.write_bytes(try_block_va, &0i32.to_le_bytes());
+        mem.write_bytes(try_block_va + 4, &0i32.to_le_bytes());
+        mem.write_bytes(try_block_va + 8, &1i32.to_le_bytes());
+        mem.write_bytes(try_block_va + 12, &1i32.to_le_bytes());
+        mem.write_bytes(try_block_va + 16, &0x2200u32.to_le_bytes());
 
         // HandlerType catch-all, 20-byte x64 layout
-        let ht = image + 0x2200;
-        mem.map(ht, 32);
-        mem.write_bytes(ht, &HT_IS_STD_DOT_DOT.to_le_bytes());
-        mem.write_bytes(ht + 4, &0u32.to_le_bytes());
-        mem.write_bytes(ht + 8, &0i32.to_le_bytes());
-        mem.write_bytes(ht + 12, &0x5000u32.to_le_bytes());
-        mem.write_bytes(ht + 16, &0i32.to_le_bytes());
+        let handler_va = image + 0x2200;
+        mem.map(handler_va, 32);
+        mem.write_bytes(handler_va, &HT_IS_STD_DOT_DOT.to_le_bytes());
+        mem.write_bytes(handler_va + 4, &0u32.to_le_bytes());
+        mem.write_bytes(handler_va + 8, &0i32.to_le_bytes());
+        mem.write_bytes(handler_va + 12, &0x5000u32.to_le_bytes());
+        mem.write_bytes(handler_va + 16, &0i32.to_le_bytes());
 
-        let mut r = mem.reader();
+        let mut reader = mem.reader();
         // PC in try → state 0
-        let c = find_msvc_catch(&mut r, image, fi, image + 0x1010, 0).expect("catch");
-        assert_eq!(c.landing_pad, image + 0x5000);
-        assert_eq!(c.state, 0);
+        let catch_match =
+            find_msvc_catch(&mut reader, image, func_info_va, image + 0x1010, 0).expect("catch");
+        assert_eq!(catch_match.landing_pad, image + 0x5000);
+        assert_eq!(catch_match.state, 0);
 
         // PC before try → state -1 → no catch
-        let mut r = mem.reader();
-        assert!(find_msvc_catch(&mut r, image, fi, image + 0x1000, 0).is_none());
+        let mut reader = mem.reader();
+        assert!(find_msvc_catch(&mut reader, image, func_info_va, image + 0x1000, 0).is_none());
     }
 
     #[test]
     fn typed_match_prefers_correct_handler_not_first() {
         let mut mem = MemSim::new();
         let image = 0x14000_0000u64;
-        let fi = image + 0x2000;
-        mem.map(fi, 64);
-        mem.write_bytes(fi, &FUNCINFO_MAGIC_V1.to_le_bytes());
-        mem.write_bytes(fi + 4, &2i32.to_le_bytes());
-        mem.write_bytes(fi + 8, &0u32.to_le_bytes());
-        mem.write_bytes(fi + 12, &1u32.to_le_bytes());
-        mem.write_bytes(fi + 16, &0x2100u32.to_le_bytes());
-        mem.write_bytes(fi + 20, &1u32.to_le_bytes());
-        mem.write_bytes(fi + 24, &0x2300u32.to_le_bytes());
+        let func_info_va = image + 0x2000;
+        mem.map(func_info_va, 64);
+        mem.write_bytes(func_info_va, &FUNCINFO_MAGIC_V1.to_le_bytes());
+        mem.write_bytes(func_info_va + 4, &2i32.to_le_bytes());
+        mem.write_bytes(func_info_va + 8, &0u32.to_le_bytes());
+        mem.write_bytes(func_info_va + 12, &1u32.to_le_bytes());
+        mem.write_bytes(func_info_va + 16, &0x2100u32.to_le_bytes());
+        mem.write_bytes(func_info_va + 20, &1u32.to_le_bytes());
+        mem.write_bytes(func_info_va + 24, &0x2300u32.to_le_bytes());
 
-        let ipm = image + 0x2300;
-        mem.map(ipm, 16);
-        mem.write_bytes(ipm, &0x1000u32.to_le_bytes());
-        mem.write_bytes(ipm + 4, &1i32.to_le_bytes());
+        let ip_map_va = image + 0x2300;
+        mem.map(ip_map_va, 16);
+        mem.write_bytes(ip_map_va, &0x1000u32.to_le_bytes());
+        mem.write_bytes(ip_map_va + 4, &1i32.to_le_bytes());
 
-        let tb = image + 0x2100;
-        mem.map(tb, 32);
-        mem.write_bytes(tb, &1i32.to_le_bytes()); // tryLow
-        mem.write_bytes(tb + 4, &1i32.to_le_bytes()); // tryHigh
-        mem.write_bytes(tb + 8, &2i32.to_le_bytes());
-        mem.write_bytes(tb + 12, &2i32.to_le_bytes()); // nCatches
-        mem.write_bytes(tb + 16, &0x2200u32.to_le_bytes());
+        let try_block_va = image + 0x2100;
+        mem.map(try_block_va, 32);
+        mem.write_bytes(try_block_va, &1i32.to_le_bytes()); // tryLow
+        mem.write_bytes(try_block_va + 4, &1i32.to_le_bytes()); // tryHigh
+        mem.write_bytes(try_block_va + 8, &2i32.to_le_bytes());
+        mem.write_bytes(try_block_va + 12, &2i32.to_le_bytes()); // nCatches
+        mem.write_bytes(try_block_va + 16, &0x2200u32.to_le_bytes());
 
         // Two handlers: wrong type first, correct type second (dispCatch=48)
-        let ht = image + 0x2200;
-        mem.map(ht, 64);
+        let handler_va = image + 0x2200;
+        mem.map(handler_va, 64);
         // h0 wrong
-        mem.write_bytes(ht, &(HT_IS_CONST | HT_IS_REFERENCE).to_le_bytes());
-        mem.write_bytes(ht + 4, &0xAAAAu32.to_le_bytes());
-        mem.write_bytes(ht + 8, &0i32.to_le_bytes());
-        mem.write_bytes(ht + 12, &0x5000u32.to_le_bytes());
-        mem.write_bytes(ht + 16, &56i32.to_le_bytes());
+        mem.write_bytes(handler_va, &(HT_IS_CONST | HT_IS_REFERENCE).to_le_bytes());
+        mem.write_bytes(handler_va + 4, &0xAAAAu32.to_le_bytes());
+        mem.write_bytes(handler_va + 8, &0i32.to_le_bytes());
+        mem.write_bytes(handler_va + 12, &0x5000u32.to_le_bytes());
+        mem.write_bytes(handler_va + 16, &56i32.to_le_bytes());
         // h1 correct CSystemException-like
-        mem.write_bytes(ht + 20, &(HT_IS_CONST | HT_IS_REFERENCE).to_le_bytes());
-        mem.write_bytes(ht + 24, &0x1340_a8u32.to_le_bytes());
-        mem.write_bytes(ht + 28, &48i32.to_le_bytes());
-        mem.write_bytes(ht + 32, &0x5dba4u32.to_le_bytes());
-        mem.write_bytes(ht + 36, &72i32.to_le_bytes());
+        mem.write_bytes(
+            handler_va + 20,
+            &(HT_IS_CONST | HT_IS_REFERENCE).to_le_bytes(),
+        );
+        mem.write_bytes(handler_va + 24, &0x1340_a8u32.to_le_bytes());
+        mem.write_bytes(handler_va + 28, &48i32.to_le_bytes());
+        mem.write_bytes(handler_va + 32, &0x5dba4u32.to_le_bytes());
+        mem.write_bytes(handler_va + 36, &72i32.to_le_bytes());
 
         // ThrowInfo + CatchableTypeArray for type 0x1340a8
-        let ti = image + 0x3000;
-        mem.map(ti, 64);
-        mem.write_bytes(ti, &0u32.to_le_bytes()); // attributes
-        mem.write_bytes(ti + 4, &0u32.to_le_bytes());
-        mem.write_bytes(ti + 8, &0u32.to_le_bytes());
-        mem.write_bytes(ti + 12, &0x3100u32.to_le_bytes()); // CTA rva
-        let cta = image + 0x3100;
-        mem.map(cta, 32);
-        mem.write_bytes(cta, &1i32.to_le_bytes());
-        mem.write_bytes(cta + 4, &0x3200u32.to_le_bytes()); // CT rva
-        let ct = image + 0x3200;
-        mem.map(ct, 32);
-        mem.write_bytes(ct, &0u32.to_le_bytes()); // props
-        mem.write_bytes(ct + 4, &0x1340_a8u32.to_le_bytes()); // type
-        mem.write_bytes(ct + 20, &4u32.to_le_bytes()); // size
+        let throw_info_va = image + 0x3000;
+        mem.map(throw_info_va, 64);
+        mem.write_bytes(throw_info_va, &0u32.to_le_bytes()); // attributes
+        mem.write_bytes(throw_info_va + 4, &0u32.to_le_bytes());
+        mem.write_bytes(throw_info_va + 8, &0u32.to_le_bytes());
+        mem.write_bytes(throw_info_va + 12, &0x3100u32.to_le_bytes()); // CTA rva
+        let catchable_array_va = image + 0x3100;
+        mem.map(catchable_array_va, 32);
+        mem.write_bytes(catchable_array_va, &1i32.to_le_bytes());
+        mem.write_bytes(catchable_array_va + 4, &0x3200u32.to_le_bytes()); // CT rva
+        let catchable_type_va = image + 0x3200;
+        mem.map(catchable_type_va, 32);
+        mem.write_bytes(catchable_type_va, &0u32.to_le_bytes()); // props
+        mem.write_bytes(catchable_type_va + 4, &0x1340_a8u32.to_le_bytes()); // type
+        mem.write_bytes(catchable_type_va + 20, &4u32.to_le_bytes()); // size
 
-        let mut r = mem.reader();
-        let c = find_msvc_catch(&mut r, image, fi, image + 0x1000, ti).expect("typed catch");
-        assert_eq!(c.landing_pad, image + 0x5dba4);
-        assert_eq!(c.disp_catch_obj, 48);
-        assert_eq!(c.type_rva, 0x1340_a8);
+        let mut reader = mem.reader();
+        let catch_match = find_msvc_catch(
+            &mut reader,
+            image,
+            func_info_va,
+            image + 0x1000,
+            throw_info_va,
+        )
+        .expect("typed catch");
+        assert_eq!(catch_match.landing_pad, image + 0x5dba4);
+        assert_eq!(catch_match.disp_catch_obj, 48);
+        assert_eq!(catch_match.type_rva, 0x1340_a8);
     }
 
     #[test]
@@ -622,25 +657,25 @@ mod tests {
             mem.write_bytes(e, &ip.to_le_bytes());
             mem.write_bytes(e + 4, &st.to_le_bytes());
         }
-        let mut r = mem.reader();
+        let mut reader = mem.reader();
         assert_eq!(
-            state_for_ip(&mut r, image, &fi_hdr, image + 0x14d08),
+            state_for_ip(&mut reader, image, &fi_hdr, image + 0x14d08),
             Some(-1)
         );
         assert_eq!(
-            state_for_ip(&mut r, image, &fi_hdr, image + 0x14d21),
+            state_for_ip(&mut reader, image, &fi_hdr, image + 0x14d21),
             Some(0)
         );
         assert_eq!(
-            state_for_ip(&mut r, image, &fi_hdr, image + 0x14d30),
+            state_for_ip(&mut reader, image, &fi_hdr, image + 0x14d30),
             Some(0)
         );
         assert_eq!(
-            state_for_ip(&mut r, image, &fi_hdr, image + 0x14e2f),
+            state_for_ip(&mut reader, image, &fi_hdr, image + 0x14e2f),
             Some(-1)
         );
         assert_eq!(
-            state_for_ip(&mut r, image, &fi_hdr, image + 0x14e40),
+            state_for_ip(&mut reader, image, &fi_hdr, image + 0x14e40),
             Some(0)
         );
     }
@@ -661,14 +696,14 @@ mod tests {
         mem.write_bytes(map + 16, &1i32.to_le_bytes());
         mem.write_bytes(map + 20, &0x2000u32.to_le_bytes());
 
-        let mut r = mem.reader();
-        let acts = collect_unwind_actions(&mut r, image, 0x2000, 3, 2, -1);
+        let mut reader = mem.reader();
+        let acts = collect_unwind_actions(&mut reader, image, 0x2000, 3, 2, -1);
         assert_eq!(acts, vec![0x2000, 0x1000]);
     }
 
     #[test]
     fn catch_object_address_disp() {
-        let c = MsvcCatch {
+        let catch_match = MsvcCatch {
             landing_pad: 0,
             disp_catch_obj: 48,
             adjectives: HT_IS_REFERENCE,
@@ -687,7 +722,7 @@ mod tests {
             },
         };
         assert_eq!(
-            catch_object_address(0x207f_e000, &c),
+            catch_object_address(0x207f_e000, &catch_match),
             Some(0x207f_e000 + 48)
         );
         assert!(catch_is_reference(HT_IS_CONST | HT_IS_REFERENCE));

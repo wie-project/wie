@@ -210,37 +210,37 @@ impl FileFacts {
     }
 
     /// `FILE_BASIC_INFORMATION` into `out[0..40]`.
-    fn write_basic(&self, out: &mut [u8]) {
+    fn write_basic(&self, dest: &mut [u8]) {
         let time = crate::kernel32::FIXED_SYSTEM_FILETIME.to_le_bytes();
         for slot in 0..4 {
-            put(out, slot * 8, &time);
+            put_bytes(dest, slot * 8, &time);
         }
-        put(out, 32, &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes());
+        put_bytes(dest, 32, &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes());
     }
 
     /// `FILE_STANDARD_INFORMATION` into `out[0..24]`.
-    fn write_standard(&self, out: &mut [u8]) {
-        put(out, 0, &self.allocation_size().to_le_bytes());
-        put(out, 8, &self.size.to_le_bytes());
-        put(out, 16, &1_u32.to_le_bytes()); // NumberOfLinks
+    fn write_standard(&self, dest: &mut [u8]) {
+        put_bytes(dest, 0, &self.allocation_size().to_le_bytes());
+        put_bytes(dest, 8, &self.size.to_le_bytes());
+        put_bytes(dest, 16, &1_u32.to_le_bytes()); // NumberOfLinks
     }
 
     /// `FILE_NAME_INFORMATION` into `out`: the byte length at @0, then as many
     /// name bytes as fit. Returns the bytes used and whether the name fit.
-    fn write_name(&self, out: &mut [u8]) -> (usize, bool) {
+    fn write_name(&self, dest: &mut [u8]) -> (usize, bool) {
         let full = u32::try_from(self.name_utf16.len()).unwrap_or(u32::MAX);
-        put(out, 0, &full.to_le_bytes());
-        let room = out.len().saturating_sub(4);
+        put_bytes(dest, 0, &full.to_le_bytes());
+        let room = dest.len().saturating_sub(4);
         let copied = room.min(self.name_utf16.len()) & !1;
-        put(out, 4, self.name_utf16.get(..copied).unwrap_or_default());
+        put_bytes(dest, 4, self.name_utf16.get(..copied).unwrap_or_default());
         (4 + copied, copied == self.name_utf16.len())
     }
 }
 
 /// Copy `bytes` into `out` at `offset`, ignoring what does not fit; every
 /// caller sizes `out` first, so nothing is dropped in practice.
-fn put(out: &mut [u8], offset: usize, bytes: &[u8]) {
-    if let Some(slot) = out.get_mut(offset..offset.saturating_add(bytes.len())) {
+fn put_bytes(dest: &mut [u8], offset: usize, bytes: &[u8]) {
+    if let Some(slot) = dest.get_mut(offset..offset.saturating_add(bytes.len())) {
         slot.copy_from_slice(bytes);
     }
 }
@@ -313,34 +313,34 @@ pub(super) fn handle_nt_query_information_file(
         FILE_ALL_INFORMATION => info_len.min(FILE_ALL_NAME + 4 + name_len).max(fixed_size),
         _ => fixed_size,
     };
-    let mut out = vec![0_u8; out_len];
+    let mut dest = vec![0_u8; out_len];
     let mut status = STATUS_SUCCESS;
     let written = match info_class {
         FILE_BASIC_INFORMATION => {
-            facts.write_basic(&mut out);
+            facts.write_basic(&mut dest);
             FILE_BASIC_SIZE
         }
         FILE_STANDARD_INFORMATION => {
-            facts.write_standard(&mut out);
+            facts.write_standard(&mut dest);
             FILE_STANDARD_SIZE
         }
         // IndexNumber: unique per open file, which the handle already is.
         FILE_INTERNAL_INFORMATION => {
-            put(&mut out, 0, &handle.to_le_bytes());
+            put_bytes(&mut dest, 0, &handle.to_le_bytes());
             8
         }
         FILE_POSITION_INFORMATION => {
-            put(&mut out, 0, &facts.cursor.to_le_bytes());
+            put_bytes(&mut dest, 0, &facts.cursor.to_le_bytes());
             8
         }
         FILE_MODE_INFORMATION => {
-            put(&mut out, 0, &FILE_SYNCHRONOUS_IO_NONALERT.to_le_bytes());
+            put_bytes(&mut dest, 0, &FILE_SYNCHRONOUS_IO_NONALERT.to_le_bytes());
             4
         }
         // FileAttributes, then ReparseTag 0: no WIE file is a reparse point.
         FILE_ATTRIBUTE_TAG_INFORMATION => {
-            put(
-                &mut out,
+            put_bytes(
+                &mut dest,
                 0,
                 &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes(),
             );
@@ -349,39 +349,39 @@ pub(super) fn handle_nt_query_information_file(
         FILE_NETWORK_OPEN_INFORMATION => {
             let time = crate::kernel32::FIXED_SYSTEM_FILETIME.to_le_bytes();
             for slot in 0..4 {
-                put(&mut out, slot * 8, &time);
+                put_bytes(&mut dest, slot * 8, &time);
             }
-            put(&mut out, 32, &facts.allocation_size().to_le_bytes());
-            put(&mut out, 40, &facts.size.to_le_bytes());
-            put(
-                &mut out,
+            put_bytes(&mut dest, 32, &facts.allocation_size().to_le_bytes());
+            put_bytes(&mut dest, 40, &facts.size.to_le_bytes());
+            put_bytes(
+                &mut dest,
                 48,
                 &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes(),
             );
             FILE_NETWORK_OPEN_SIZE
         }
         FILE_NAME_INFORMATION => {
-            let (used, complete) = facts.write_name(&mut out);
+            let (used, complete) = facts.write_name(&mut dest);
             if !complete {
                 status = STATUS_BUFFER_OVERFLOW;
             }
             used
         }
         FILE_ALL_INFORMATION => {
-            facts.write_basic(&mut out);
-            if let Some(tail) = out.get_mut(FILE_ALL_STANDARD..) {
+            facts.write_basic(&mut dest);
+            if let Some(tail) = dest.get_mut(FILE_ALL_STANDARD..) {
                 facts.write_standard(tail);
             }
-            put(&mut out, FILE_ALL_INTERNAL, &handle.to_le_bytes());
+            put_bytes(&mut dest, FILE_ALL_INTERNAL, &handle.to_le_bytes());
             // EaSize @72 and AccessFlags @76 stay 0: WIE keeps neither.
-            put(&mut out, FILE_ALL_POSITION, &facts.cursor.to_le_bytes());
-            put(
-                &mut out,
+            put_bytes(&mut dest, FILE_ALL_POSITION, &facts.cursor.to_le_bytes());
+            put_bytes(
+                &mut dest,
                 FILE_ALL_MODE,
                 &FILE_SYNCHRONOUS_IO_NONALERT.to_le_bytes(),
             );
             // AlignmentRequirement @92 stays FILE_BYTE_ALIGNMENT (0).
-            let (used, complete) = out
+            let (used, complete) = dest
                 .get_mut(FILE_ALL_NAME..)
                 .map_or((0, false), |tail| facts.write_name(tail));
             if !complete {
@@ -391,9 +391,9 @@ pub(super) fn handle_nt_query_information_file(
         }
         _ => 0,
     };
-    let written = written.min(out.len());
+    let written = written.min(dest.len());
     engine
-        .mem_write(info_va, out.get(..written).unwrap_or_default())
+        .mem_write(info_va, dest.get(..written).unwrap_or_default())
         .context("failed to write NtQueryInformationFile output")?;
     if io_status_va != 0 {
         write_guest_u64(
@@ -491,17 +491,17 @@ pub(super) fn handle_nt_query_information_thread(
     if info_va == 0 || info_len < u64::try_from(THREAD_BASIC_INFORMATION_SIZE).unwrap_or(48) {
         return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
     }
-    let mut buf = [0_u8; THREAD_BASIC_INFORMATION_SIZE];
-    buf[0..4].copy_from_slice(&STILL_ACTIVE.to_le_bytes());
-    buf[8..16].copy_from_slice(&engine.gs_base().to_le_bytes());
-    buf[16..24].copy_from_slice(&FAKE_PROCESS_ID.to_le_bytes());
-    buf[24..32].copy_from_slice(&tid.to_le_bytes());
-    buf[32..40].copy_from_slice(&1_u64.to_le_bytes()); // AffinityMask
+    let mut thread_info = [0_u8; THREAD_BASIC_INFORMATION_SIZE];
+    thread_info[0..4].copy_from_slice(&STILL_ACTIVE.to_le_bytes());
+    thread_info[8..16].copy_from_slice(&engine.gs_base().to_le_bytes());
+    thread_info[16..24].copy_from_slice(&FAKE_PROCESS_ID.to_le_bytes());
+    thread_info[24..32].copy_from_slice(&tid.to_le_bytes());
+    thread_info[32..40].copy_from_slice(&1_u64.to_le_bytes()); // AffinityMask
     // Priority stays 0 (NORMAL_PRIORITY_CLASS relative); BasePriority matches
     // what PROCESS_BASIC_INFORMATION reports.
-    buf[44] = BASE_PRIORITY_NORMAL;
+    thread_info[44] = BASE_PRIORITY_NORMAL;
     engine
-        .mem_write(info_va, &buf)
+        .mem_write(info_va, &thread_info)
         .context("failed to write THREAD_BASIC_INFORMATION")?;
     if return_len_va != 0 {
         write_guest_u64(
@@ -597,18 +597,18 @@ fn object_facts(state: &crate::WinApiState, handle: u64) -> Option<ObjectFacts> 
 /// Write a `UNICODE_STRING` header at `out[offset..]` whose characters follow
 /// at `buffer_va`, then append those characters at `out[text_offset..]`.
 fn put_unicode_string(
-    out: &mut [u8],
+    dest: &mut [u8],
     offset: usize,
     buffer_va: u64,
     text_offset: usize,
     text: &[u8],
 ) {
     let length = u16::try_from(text.len()).unwrap_or(u16::MAX);
-    put(out, offset, &length.to_le_bytes());
+    put_bytes(dest, offset, &length.to_le_bytes());
     // MaximumLength counts the terminating NUL, which `out` already holds as 0.
-    put(out, offset + 2, &length.saturating_add(2).to_le_bytes());
-    put(out, offset + 8, &buffer_va.to_le_bytes());
-    put(out, text_offset, text);
+    put_bytes(dest, offset + 2, &length.saturating_add(2).to_le_bytes());
+    put_bytes(dest, offset + 8, &buffer_va.to_le_bytes());
+    put_bytes(dest, text_offset, text);
 }
 
 /// Handles `NtQueryObject(HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG,
@@ -633,54 +633,54 @@ pub(super) fn handle_nt_query_object(ctx: &mut HandlerContext<'_>) -> Result<Win
         return ctx.finish(STATUS_INVALID_HANDLE);
     };
 
-    let mut out = match info_class {
+    let mut dest = match info_class {
         OBJECT_BASIC_INFORMATION => {
-            let mut out = vec![0_u8; OBJECT_BASIC_SIZE];
-            put(&mut out, 4, &facts.valid_access.to_le_bytes()); // GrantedAccess
-            put(&mut out, 8, &1_u32.to_le_bytes()); // HandleCount
-            put(&mut out, 12, &1_u32.to_le_bytes()); // PointerCount
-            out
+            let mut dest = vec![0_u8; OBJECT_BASIC_SIZE];
+            put_bytes(&mut dest, 4, &facts.valid_access.to_le_bytes()); // GrantedAccess
+            put_bytes(&mut dest, 8, &1_u32.to_le_bytes()); // HandleCount
+            put_bytes(&mut dest, 12, &1_u32.to_le_bytes()); // PointerCount
+            dest
         }
         OBJECT_NAME_INFORMATION => {
             let text = utf16_bytes(facts.name.as_deref().unwrap_or_default());
             // Unnamed objects return an empty UNICODE_STRING with a NULL buffer.
-            let mut out =
+            let mut dest =
                 vec![0_u8; UNICODE_STRING_SIZE + if text.is_empty() { 0 } else { text.len() + 2 }];
             if !text.is_empty() {
                 let text_va = info_va.wrapping_add(UNICODE_STRING_SIZE as u64);
-                put_unicode_string(&mut out, 0, text_va, UNICODE_STRING_SIZE, &text);
+                put_unicode_string(&mut dest, 0, text_va, UNICODE_STRING_SIZE, &text);
             }
-            out
+            dest
         }
         OBJECT_TYPE_INFORMATION => {
             let text = utf16_bytes(facts.type_name);
-            let mut out = vec![0_u8; OBJECT_TYPE_SIZE + text.len() + 2];
+            let mut dest = vec![0_u8; OBJECT_TYPE_SIZE + text.len() + 2];
             let text_va = info_va.wrapping_add(OBJECT_TYPE_SIZE as u64);
-            put_unicode_string(&mut out, 0, text_va, OBJECT_TYPE_SIZE, &text);
-            put(&mut out, 16, &1_u32.to_le_bytes()); // TotalNumberOfObjects
-            put(&mut out, 20, &1_u32.to_le_bytes()); // TotalNumberOfHandles
-            put(
-                &mut out,
+            put_unicode_string(&mut dest, 0, text_va, OBJECT_TYPE_SIZE, &text);
+            put_bytes(&mut dest, 16, &1_u32.to_le_bytes()); // TotalNumberOfObjects
+            put_bytes(&mut dest, 20, &1_u32.to_le_bytes()); // TotalNumberOfHandles
+            put_bytes(
+                &mut dest,
                 OBJECT_TYPE_VALID_ACCESS,
                 &facts.valid_access.to_le_bytes(),
             );
-            out
+            dest
         }
         // Neither inheritable nor protected from close: WIE tracks neither.
         OBJECT_HANDLE_FLAG_INFORMATION => vec![0_u8; OBJECT_HANDLE_FLAG_SIZE],
         _ => return ctx.finish(STATUS_INVALID_INFO_CLASS),
     };
 
-    let needed = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    let needed = u32::try_from(dest.len()).unwrap_or(u32::MAX);
     if return_len_va != 0 {
         write_guest_u32(engine, return_len_va, needed)?;
     }
-    if info_va == 0 || info_len < out.len() {
+    if info_va == 0 || info_len < dest.len() {
         return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
     }
-    out.truncate(info_len);
+    dest.truncate(info_len);
     engine
-        .mem_write(info_va, &out)
+        .mem_write(info_va, &dest)
         .context("failed to write NtQueryObject output")?;
     ctx.finish(STATUS_SUCCESS)
 }
