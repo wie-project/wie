@@ -18,20 +18,8 @@
 #include <stdio.h>
 #include <string.h>
 
-/*
- * mingw-w64 >= 14 declares SafeArrayCreate with Wine's (VARTYPE, UINT,
- * SAFEARRAYBOUND*) prototype, but the real oleaut32.dll ABI — the one WIE
- * implements — is (UINT cDims, const SAFEARRAYBOUND*, ULONG cbElements).
- * windows.h pulls oleauto.h in transitively (ole2.h -> wtypes.h), so rename
- * the header's declaration away first, then declare the SDK-correct one.
- */
-#define SafeArrayCreate SafeArrayCreate_mingw_wine
 #include <windows.h>
 #include <objbase.h>
-#undef SafeArrayCreate
-
-SAFEARRAY *WINAPI SafeArrayCreate(UINT cDims, const SAFEARRAYBOUND *rgsabound,
-                                  ULONG cbElements);
 
 static int guid_is_zero(const GUID *g)
 {
@@ -103,7 +91,7 @@ int main(void)
 
         bound.cElements = 4;
         bound.lLbound = 0;
-        psa = SafeArrayCreate(1, &bound, sizeof(INT));
+        psa = SafeArrayCreate(VT_I4, 1, &bound);
         if (psa == NULL) {
             printf("  FAILED (SafeArrayCreate)\n");
             return 4;
