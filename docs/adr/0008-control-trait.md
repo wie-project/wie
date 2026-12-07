@@ -33,7 +33,7 @@ dirty-rect implementations, and `consume_control_invalidation` had to `match`
 three variants plus a `_ => {}` fallback *because the shapes were not uniform*.
 
 **The seam was provably wrong.** `controls/paint.rs` exported
-`label_invalidate_text_change` as `pub(crate)` for `user32/window/text.rs:85`;
+`invalidate_label_on_text_change` as `pub(crate)` for `user32/window/text.rs:85`;
 `controls/edit/state.rs:37` was called from `dialog/api.rs`; and `comctl32.rs`
 reached back into `user32::controls` for `ControlClassKind`/`ControlState`.
 T2.10 closed the last of those by moving the status-bar dispatcher into

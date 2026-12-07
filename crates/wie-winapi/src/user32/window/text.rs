@@ -82,7 +82,7 @@ fn handle_set_window_text_impl(
                     crate::user32::controls::edit_reset_invalid_rows(state, window_handle);
                 }
                 if let Some(old_text) = old_text {
-                    crate::user32::controls::label_invalidate_text_change(
+                    crate::user32::controls::invalidate_label_on_text_change(
                         state,
                         window_handle,
                         &old_text,
