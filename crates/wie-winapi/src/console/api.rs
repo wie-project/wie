@@ -224,33 +224,41 @@ pub fn handle_get_console_screen_buffer_info(
     // CONSOLE_SCREEN_BUFFER_INFO is 22 bytes; pad to 24 so short stacks stay safe.
     // COORD dwSize {X,Y} at 0; COORD dwCursorPosition at 4; WORD wAttributes at 8;
     // SMALL_RECT srWindow at 10; COORD dwMaximumWindowSize at 18.
-    let mut buf = [0_u8; CSBI_SIZE];
-    write_le_u16(&mut buf, CSBI_SIZE_X, columns);
-    write_le_u16(&mut buf, CSBI_SIZE_Y, rows);
-    write_le_i16(&mut buf, CSBI_CURSOR_X, cursor.x);
-    write_le_i16(&mut buf, CSBI_CURSOR_Y, cursor.y);
-    write_le_u16(&mut buf, CSBI_ATTRIBUTES, attributes);
+    let mut csbi_bytes = [0_u8; CSBI_SIZE];
+    write_le_u16(&mut csbi_bytes, CSBI_SIZE_X, columns);
+    write_le_u16(&mut csbi_bytes, CSBI_SIZE_Y, rows);
+    write_le_i16(&mut csbi_bytes, CSBI_CURSOR_X, cursor.x);
+    write_le_i16(&mut csbi_bytes, CSBI_CURSOR_Y, cursor.y);
+    write_le_u16(&mut csbi_bytes, CSBI_ATTRIBUTES, attributes);
     // srWindow is inclusive on all four edges.
-    write_le_u16(&mut buf, CSBI_WINDOW_LEFT, 0);
-    write_le_u16(&mut buf, CSBI_WINDOW_TOP, 0);
-    write_le_u16(&mut buf, CSBI_WINDOW_RIGHT, columns.saturating_sub(1));
-    write_le_u16(&mut buf, CSBI_WINDOW_BOTTOM, rows.saturating_sub(1));
-    write_le_u16(&mut buf, CSBI_MAX_SIZE_X, columns);
-    write_le_u16(&mut buf, CSBI_MAX_SIZE_Y, rows);
+    write_le_u16(&mut csbi_bytes, CSBI_WINDOW_LEFT, 0);
+    write_le_u16(&mut csbi_bytes, CSBI_WINDOW_TOP, 0);
+    write_le_u16(
+        &mut csbi_bytes,
+        CSBI_WINDOW_RIGHT,
+        columns.saturating_sub(1),
+    );
+    write_le_u16(&mut csbi_bytes, CSBI_WINDOW_BOTTOM, rows.saturating_sub(1));
+    write_le_u16(&mut csbi_bytes, CSBI_MAX_SIZE_X, columns);
+    write_le_u16(&mut csbi_bytes, CSBI_MAX_SIZE_Y, rows);
     cx.engine
-        .mem_write(info_va, &buf)
+        .mem_write(info_va, &csbi_bytes)
         .context("GetConsoleScreenBufferInfo write")?;
     ret_bool_true(cx.engine, "GetConsoleScreenBufferInfo")
 }
 
-fn write_le_u16(buf: &mut [u8; CSBI_SIZE], offset: usize, value: u16) {
-    if let Some(slot) = buf.get_mut(offset..offset.saturating_add(2)) {
+fn write_le_u16(record_bytes: &mut [u8; CSBI_SIZE], offset: usize, value: u16) {
+    if let Some(slot) = record_bytes.get_mut(offset..offset.saturating_add(2)) {
         slot.copy_from_slice(&value.to_le_bytes());
     }
 }
 
-fn write_le_i16(buf: &mut [u8; CSBI_SIZE], offset: usize, value: i16) {
-    write_le_u16(buf, offset, u16::from_ne_bytes(value.to_ne_bytes()));
+fn write_le_i16(record_bytes: &mut [u8; CSBI_SIZE], offset: usize, value: i16) {
+    write_le_u16(
+        record_bytes,
+        offset,
+        u16::from_ne_bytes(value.to_ne_bytes()),
+    );
 }
 
 /// Shared body of `WriteConsoleW` / `WriteConsoleA`.
@@ -472,8 +480,8 @@ pub fn fold_text_into_grid(state: &mut ConsoleState, buffer_handle: u64, units: 
             }
             // Unknown escape — skip to the final byte (letter).
             while i < units.len() {
-                let c = char::from_u32(u32::from(units[i])).unwrap_or(' ');
-                if c.is_ascii_uppercase() || c.is_ascii_lowercase() {
+                let character = char::from_u32(u32::from(units[i])).unwrap_or(' ');
+                if character.is_ascii_uppercase() || character.is_ascii_lowercase() {
                     i += 1;
                     break;
                 }

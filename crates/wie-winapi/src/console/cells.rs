@@ -604,11 +604,11 @@ fn read_console_output_run(
         let bytes = match kind {
             RunKind::Ansi => codepage::encode_from_units(code_page, &values),
             RunKind::Wide | RunKind::Attribute => {
-                let mut out = Vec::with_capacity(values.len().saturating_mul(2));
+                let mut unit_bytes = Vec::with_capacity(values.len().saturating_mul(2));
                 for value in &values {
-                    out.extend_from_slice(&value.to_le_bytes());
+                    unit_bytes.extend_from_slice(&value.to_le_bytes());
                 }
-                out
+                unit_bytes
             }
         };
         cx.engine

@@ -112,8 +112,8 @@ mod imp {
     pub(crate) fn is_tty() -> bool {
         // SAFETY: `isatty` reads only the fd number and never touches memory.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::isatty(libc::STDIN_FILENO) };
-        rc == 1
+        let libc_ret = unsafe { libc::isatty(libc::STDIN_FILENO) };
+        libc_ret == 1
     }
 
     /// Current terminal size as `(columns, rows)`.
@@ -131,8 +131,8 @@ mod imp {
         // SAFETY: `TIOCGWINSZ` writes exactly one `winsize` through the pointer,
         // which points at a live local for the duration of the call.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) };
-        if rc != 0 || size.ws_col == 0 || size.ws_row == 0 {
+        let libc_ret = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) };
+        if libc_ret != 0 || size.ws_col == 0 || size.ws_row == 0 {
             return (FALLBACK_COLUMNS, FALLBACK_ROWS);
         }
         (size.ws_col, size.ws_row)
@@ -167,8 +167,8 @@ mod imp {
         // SAFETY: `tcgetattr` fully initialises the struct on success; we only
         // call `assume_init` after checking the return code.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::tcgetattr(libc::STDIN_FILENO, raw.as_mut_ptr()) };
-        if rc != 0 {
+        let libc_ret = unsafe { libc::tcgetattr(libc::STDIN_FILENO, raw.as_mut_ptr()) };
+        if libc_ret != 0 {
             return None;
         }
         // SAFETY: `tcgetattr` returned success, so the struct is initialised.
@@ -182,8 +182,8 @@ mod imp {
         // SAFETY: `settings` points at a live, fully initialised `termios`;
         // `tcsetattr` copies from it and does not retain the pointer.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, settings) };
-        rc == 0
+        let libc_ret = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, settings) };
+        libc_ret == 0
     }
 
     /// Switch the host terminal into cbreak mode.
@@ -284,8 +284,8 @@ mod imp {
         // SAFETY: one-element array described by the count argument; `poll`
         // writes back only `revents` on the live local.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::poll(&raw mut fds, 1, timeout_ms) };
-        rc > 0 && (fds.revents & libc::POLLIN) != 0
+        let libc_ret = unsafe { libc::poll(&raw mut fds, 1, timeout_ms) };
+        libc_ret > 0 && (fds.revents & libc::POLLIN) != 0
     }
 
     /// Read whatever stdin has buffered, returning the byte count.
@@ -528,18 +528,19 @@ pub(crate) fn write_all_fd(fd: libc::c_int, bytes: &[u8]) {
         // SAFETY: `chunk` is a valid contiguous slice; write does not retain the pointer.
         // Hot path: avoid `std::io` mutex on every guest `fwrite` to stdout/stderr.
         #[expect(unsafe_code)]
-        let n = unsafe { libc::write(fd, chunk.as_ptr().cast::<libc::c_void>(), chunk.len()) };
-        if n < 0 {
+        let written =
+            unsafe { libc::write(fd, chunk.as_ptr().cast::<libc::c_void>(), chunk.len()) };
+        if written < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-        if n == 0 {
+        if written == 0 {
             break;
         }
-        offset = offset.saturating_add(usize::try_from(n).unwrap_or(0));
+        offset = offset.saturating_add(usize::try_from(written).unwrap_or(0));
     }
 }
 
