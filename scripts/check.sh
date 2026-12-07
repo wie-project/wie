@@ -398,23 +398,43 @@ check_state_bindings() {
   # narrowed the six sites inside the three traits' reach; 439 after stage 3
   # added `LastErrorAccess` and narrowed the 31 handlers whose whole reach was
   # the last-error alias; 442 after the VM translator lane's winapi additions
-  # outgrew that ceiling.
+  # outgrew that ceiling; 420 after the builtin `ole32`/`oleaut32` stubs were
+  # deleted (Wine's PE DLLs serve COM/OLE now, and the OLE handlers were among
+  # the widest reaches). The builtin `uxtheme` stub went the same way in the
+  # next wave (Wine's PE DLL serves visual styles now); its handlers were all
+  # engine-only, so the ceiling did not move with them. The builtin `urlmon`
+  # module (`-2`) left in the same wave as the new OS-boundary handlers the
+  # native-DLL work needed (`+4`: two `shlwapi` VFS probes, the profile `.ini`
+  # reader and `ResolveDelayLoadedAPI`, all of which need `file_io` — the one
+  # reach ADR-0005 has no capability for). The builtin `dbghelp`/`imagehlp` stub
+  # left with Wine's PE `dbghelp.dll`; its one wide handler
+  # (`SymGetModuleBase64`) went with it, and the OS-boundary handlers that
+  # native DLL needed (`ReadProcessMemory`, the psapi module trio, `SearchPath`,
+  # `VirtualQueryEx`) were written against `LastErrorAccess` + an immutable
+  # state reach, so the ceiling fell by one (`414` → `413`). The builtin
+  # `shell32` module went the way of the others (Wine's PE DLL serves the shell
+  # now) and took its handlers with it — `ShellAboutW` and the four `user32`
+  # drag-drop queries that only had shell32 rows: `413` → `408`. The builtin
+  # `comdlg32` module followed (Wine's PE common dialogs serve `GetOpenFileName`,
+  # `ChooseFont`, `FindText`, `PrintDlg` and `PageSetupDlg` now), and its eight
+  # dialogue-panel builders were the widest reaches in the crate:
+  # `408` → `400`.
   #
-  # What the remaining 442 still need, in descending order of how many bindings
+  # What the remaining 400 still need, in descending order of how many bindings
   # each one blocks (ADR-0005 stage-3 note has the per-cluster table):
   #   - `window_state().windows` + the rest of the window machinery (focus,
-  #     capture, menus, geometry, `touch_window_mirror`): excluded from
-  #     `WindowDialogAccess` on purpose — that is `user32`'s, not a dialog's.
+  #     capture, menus, geometry, `touch_window_mirror`): `user32`'s, with no
+  #     capability of its own.
   #   - `heap_state.heap`: no capability; every allocating handler needs it.
   #   - `kernel.sync` / `kernel.threads`: no capability.
   #   - `file_io.{volumes,open_files,virtual_files,host_file_mounts}` and
   #     `process.{main_module_*,registry_keys}`: no capability.
-  #   - each `DllId` slot (`d3d9`, `ws2`, `wininet`, `winmm`, `ole32`, …): a
+  #   - each `DllId` slot (`d3d9`, `ws2`, `wininet`, `winmm`, `advapi32`, …): a
   #     handler that owns a DLL slot has no capability to take.
   #   - `process.last_error` alongside one of the above (~100 sites): the
   #     capability now exists, but the handler needs a second reach too, and two
   #     mutable borrows of one state are impossible.
-  local MAX_WHOLE_STATE_BINDINGS=442
+  local MAX_WHOLE_STATE_BINDINGS=400
   local hits count
 
   hits=$(grep -rn 'let state = &mut \*ctx\.state' "$ROOT/crates/wie-winapi/src" || true)
