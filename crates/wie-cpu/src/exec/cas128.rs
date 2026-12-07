@@ -37,10 +37,10 @@ pub(crate) struct Pair {
 
 impl Pair {
     fn to_bytes(self) -> [u8; 16] {
-        let mut out = [0_u8; 16];
-        out[..8].copy_from_slice(&self.lo.to_le_bytes());
-        out[8..].copy_from_slice(&self.hi.to_le_bytes());
-        out
+        let mut bytes = [0_u8; 16];
+        bytes[..8].copy_from_slice(&self.lo.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.hi.to_le_bytes());
+        bytes
     }
 
     fn from_bytes(bytes: [u8; 16]) -> Self {
