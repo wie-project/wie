@@ -37,19 +37,19 @@ use crate::win64_args::arg;
 use anyhow::{Context, Result};
 
 /// Shared tail for benign no-op stub handlers: read and discard the first
-/// `n_args` integer arguments (so unread-register state is still validated),
-/// then finish with `retval`.
+/// `arg_count` integer arguments (so unread-register state is still validated),
+/// then finish with `return_value`.
 pub(crate) fn finish_after_discarding(
     ctx: &mut crate::HandlerContext<'_>,
-    n_args: usize,
-    retval: u64,
+    arg_count: usize,
+    return_value: u64,
 ) -> Result<crate::WinApiHandlerResult> {
     // Register arguments only, exactly as before: a stub that claims more than
     // four arguments has nothing to validate in a stack slot it never uses.
-    for index in 0..n_args.min(4) {
+    for index in 0..arg_count.min(4) {
         arg(ctx.engine, index)?;
     }
-    ctx.finish(retval)
+    ctx.finish(return_value)
 }
 
 /// The `gdi32.dll` soft export census — the single list behind
@@ -100,8 +100,8 @@ pub fn dispatch_gdi32_extra(
     ctx: &mut crate::HandlerContext<'_>,
     name: &str,
 ) -> anyhow::Result<Option<crate::WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lower_name = name.to_ascii_lowercase();
+    match lower_name.as_str() {
         "getdibits" => Ok(Some(dib::handle_get_dib_bits(ctx)?)),
         "setdibits" => Ok(Some(dib::handle_set_dib_bits(ctx)?)),
         "setdibitstodevice" => Ok(Some(dib::handle_set_dib_bits_to_device(ctx)?)),

@@ -61,14 +61,21 @@ pub fn handle_get_system_palette_entries(
     let c_entries = read_arg(engine, ArgReg::R8, "GetSystemPaletteEntries")?;
     let entries_va = read_arg(engine, ArgReg::R9, "GetSystemPaletteEntries")?;
 
-    let count = u32::try_from(c_entries & u64::from(u32::MAX)).unwrap_or(0);
-    let bytes = u64::from(count).saturating_mul(4);
-    if entries_va != 0 && bytes != 0 {
+    let entry_count = u32::try_from(c_entries & u64::from(u32::MAX)).unwrap_or(0);
+    let byte_len = u64::from(entry_count).saturating_mul(4);
+    if entries_va != 0 && byte_len != 0 {
         engine
-            .mem_write(entries_va, &vec![0_u8; usize::try_from(bytes).unwrap_or(0)])
+            .mem_write(
+                entries_va,
+                &vec![0_u8; usize::try_from(byte_len).unwrap_or(0)],
+            )
             .context("failed to write GetSystemPaletteEntries")?;
     }
 
-    let return_value = if entries_va != 0 { u64::from(count) } else { 0 };
+    let return_value = if entries_va != 0 {
+        u64::from(entry_count)
+    } else {
+        0
+    };
     ctx.finish(return_value)
 }

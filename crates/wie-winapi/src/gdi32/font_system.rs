@@ -64,7 +64,7 @@ pub(crate) fn system_family_names() -> Vec<String> {
 
 /// The px metrics one enumerated family reports (16 px, weight 400).
 ///
-/// Same fields `build_resolved` computes at `height_px == 16`
+/// Same fields `build_resolved_font` computes at `height_px == 16`
 /// (scale = 16 = character height), so the TEXTMETRIC the guest sees from
 /// `EnumFontFamiliesExW` is byte-identical to the old font-engine path.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -311,11 +311,11 @@ fn face_id_for(
     // FIXED_PITCH "helvetica") is skipped so the request can fall through to
     // the generic monospace, matching Windows' pitch-substitution behavior.
     let first_hit = |families: &[Family<'_>]| -> Option<(fontdb::ID, bool, bool)> {
-        for &w in weights {
+        for &candidate_weight in weights {
             for &style in styles {
                 let query = Query {
                     families,
-                    weight: Weight(w),
+                    weight: Weight(candidate_weight),
                     stretch: Stretch::Normal,
                     style,
                 };
@@ -324,7 +324,11 @@ fn face_id_for(
                     if fixed_pitch && !monospaced {
                         continue;
                     }
-                    return Some((id, w != weight, italic && style == Style::Normal));
+                    return Some((
+                        id,
+                        candidate_weight != weight,
+                        italic && style == Style::Normal,
+                    ));
                 }
             }
         }
@@ -409,7 +413,7 @@ impl RasterizedGlyph {
 /// `#[expect(casts)]`: the glyph bbox is float-px; the coverage buffer is
 /// indexed by the integer pixel bounds (clamped to the bbox, so truncation is
 /// bounded and sign is preserved by the clamp).
-pub(crate) fn outline_glyph(
+pub(crate) fn rasterize_outline(
     scaled: &PxScaleFont<&FontArc>,
     gid: GlyphId,
 ) -> Option<RasterizedGlyph> {
@@ -512,12 +516,12 @@ impl ResolvedFont {
 
     /// Rasterize `ch` into a coverage buffer at this font's pixel scale.
     ///
-    /// Thin wrapper over [`outline_glyph`] so the enumeration / glyph-outline
+    /// Thin wrapper over [`rasterize_outline`] so the enumeration / glyph-outline
     /// lanes can rasterize a glyph without reaching into the private helper.
     pub(crate) fn glyph_outline(&self, ch: char) -> Option<RasterizedGlyph> {
         let scaled = self.scaled();
         let gid = scaled.glyph_id(ch);
-        outline_glyph(&scaled, gid)
+        rasterize_outline(&scaled, gid)
     }
 }
 
@@ -546,7 +550,7 @@ impl FontEngine {
             return Some(resolved.clone());
         }
         if let Some((font, fake_bold, fake_italic)) = self.font_cache.get(key) {
-            let resolved = build_resolved(font, height_px, *fake_bold, *fake_italic);
+            let resolved = build_resolved_font(font, height_px, *fake_bold, *fake_italic);
             self.resolved_cache.insert(cache_key, resolved.clone());
             return Some(resolved);
         }
@@ -556,7 +560,7 @@ impl FontEngine {
         let font = load_face(id)?;
         self.font_cache
             .insert(key.clone(), (font.clone(), fake_bold, fake_italic));
-        let resolved = build_resolved(&font, height_px, fake_bold, fake_italic);
+        let resolved = build_resolved_font(&font, height_px, fake_bold, fake_italic);
         self.resolved_cache.insert(cache_key, resolved.clone());
         Some(resolved)
     }
@@ -714,7 +718,7 @@ impl FontEngine {
         let scaled = resolved.scaled();
         let gid = scaled.glyph_id(ch);
         if gid.0 != 0 {
-            return outline_glyph(&scaled, gid)
+            return rasterize_outline(&scaled, gid)
                 .unwrap_or_else(|| RasterizedGlyph::empty(round_px(scaled.h_advance(gid))));
         }
         if let Some(fallback) = self.fallback_font(key, ch) {
@@ -722,7 +726,7 @@ impl FontEngine {
             let gid = fallback_scaled.glyph_id(ch);
             if gid.0 != 0 {
                 let advance = round_px(fallback_scaled.h_advance(gid));
-                return outline_glyph(&fallback_scaled, gid)
+                return rasterize_outline(&fallback_scaled, gid)
                     .unwrap_or_else(|| RasterizedGlyph::empty(advance));
             }
         }
@@ -762,7 +766,7 @@ impl FontEngine {
 /// assumed `ascent()-descent() = span * scale / units_per_em` and therefore
 /// shrank every face whose typo span exceeds the em box (most fonts) to
 /// ~86-90% of the requested height — the ~15-20% undersized notepad EDIT.
-fn build_resolved(
+fn build_resolved_font(
     font: &FontArc,
     height_px: i32,
     fake_bold: bool,
@@ -856,10 +860,10 @@ mod tests {
         let Some((key, resolved)) = default_resolved(&mut engine) else {
             return;
         };
-        let a = engine.rasterize(&resolved, &key, 'A');
-        let b = engine.rasterize(&resolved, &key, 'A');
-        assert_eq!(a.advance, b.advance);
-        assert_eq!(a.coverage, b.coverage);
+        let first_glyph = engine.rasterize(&resolved, &key, 'A');
+        let second_glyph = engine.rasterize(&resolved, &key, 'A');
+        assert_eq!(first_glyph.advance, second_glyph.advance);
+        assert_eq!(first_glyph.coverage, second_glyph.coverage);
     }
 
     #[test]
@@ -949,34 +953,34 @@ mod tests {
             names.dedup();
             names
         };
-        let (Some(a), Some(b)) = (names.first(), names.get(1)) else {
+        let (Some(first_name), Some(second_name)) = (names.first(), names.get(1)) else {
             return; // fewer than two families — the fill test above suffices
         };
-        let a = a.clone();
-        let b = b.clone();
-        let first = enum_family_metrics(&a);
+        let first_family = first_name.clone();
+        let second_family = second_name.clone();
+        let first = enum_family_metrics(&first_family);
         assert!(
             ENUM_FAMILY_METRICS
                 .get()
                 .expect("cache init on first use")
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(&a)
+                .contains_key(&first_family)
         );
-        let second = enum_family_metrics(&b);
+        let second = enum_family_metrics(&second_family);
         let cache = ENUM_FAMILY_METRICS.get().expect("cache init");
         let cache = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(
-            cache.get(&a).copied(),
+            cache.get(&first_family).copied(),
             Some(first),
-            "family {a:?} keeps its metrics"
+            "family {first_family:?} keeps its metrics"
         );
         assert_eq!(
-            cache.get(&b).copied(),
+            cache.get(&second_family).copied(),
             Some(second),
-            "family {b:?} keeps its metrics"
+            "family {second_family:?} keeps its metrics"
         );
     }
 
@@ -1176,18 +1180,18 @@ mod tests {
         ) else {
             return;
         };
-        let Some((with, _, _)) = face_id_for(&unknown, 400, false, true) else {
+        let Some((fixed_pitch_face_id, _, _)) = face_id_for(&unknown, 400, false, true) else {
             return;
         };
-        let Some((without, _, _)) = face_id_for(&unknown, 400, false, false) else {
+        let Some((plain_face_id, _, _)) = face_id_for(&unknown, 400, false, false) else {
             return;
         };
         assert_eq!(
-            with, mono_id,
+            fixed_pitch_face_id, mono_id,
             "a FIXED_PITCH miss must fall back to the generic monospace"
         );
         assert_eq!(
-            without, sans_id,
+            plain_face_id, sans_id,
             "a plain miss keeps the generic sans-serif fallback"
         );
     }
@@ -1252,10 +1256,10 @@ mod tests {
         let Some(resolved) = engine.resolve(&key, height_px_from_lf(-13)) else {
             return; // no system fonts — nothing to resolve
         };
-        let char_h = resolved.ascent - resolved.descent;
+        let character_height = resolved.ascent - resolved.descent;
         assert!(
-            (char_h - 13.0).abs() <= 1.0,
-            "ascent+descent must be ≈ |lfHeight| = 13, got {char_h:.2} (scale {:.2})",
+            (character_height - 13.0).abs() <= 1.0,
+            "ascent+descent must be ≈ |lfHeight| = 13, got {character_height:.2} (scale {:.2})",
             resolved.scale
         );
         // The same key flows out of CreateFontIndirectW("Lucida Console",
@@ -1321,9 +1325,9 @@ mod tests {
         // tmHeight = round(ascent) + round(|descent|); tmExternalLeading =
         // round(line_gap). Their sum is the Windows line pitch and must equal
         // line_height() exactly.
-        let span =
+        let ascent_descent_span =
             super::round_px(resolved.ascent).saturating_sub(super::round_px(resolved.descent));
-        let with_leading = span.saturating_add(super::round_px(resolved.line_gap));
+        let with_leading = ascent_descent_span.saturating_add(super::round_px(resolved.line_gap));
         assert_eq!(
             resolved.line_height(),
             with_leading,
@@ -1332,7 +1336,7 @@ mod tests {
         );
         assert_ne!(
             resolved.line_height(),
-            span,
+            ascent_descent_span,
             "the pre-fix height omitted the external leading"
         );
     }
@@ -1422,11 +1426,11 @@ mod tests {
         );
         // FIXED_PITCH must skip the proportional face and land on the generic
         // monospace (the pre-fix behavior returned the proportional face).
-        let Some((with, _, _)) = face_id_for(&named, 400, false, true) else {
+        let Some((fixed_pitch_face_id, _, _)) = face_id_for(&named, 400, false, true) else {
             return;
         };
         assert_eq!(
-            with, mono_id,
+            fixed_pitch_face_id, mono_id,
             "a FIXED_PITCH request for a proportional named face must fall back to monospace"
         );
     }
@@ -1447,19 +1451,19 @@ mod tests {
             return; // no monospace face on this system
         };
         let named = super::FamilySelection::Named(name);
-        let Some((with, _, _)) = face_id_for(&named, 400, false, true) else {
+        let Some((fixed_pitch_face_id, _, _)) = face_id_for(&named, 400, false, true) else {
             return;
         };
-        let Some((without, _, _)) = face_id_for(&named, 400, false, false) else {
+        let Some((plain_face_id, _, _)) = face_id_for(&named, 400, false, false) else {
             return;
         };
         assert_eq!(
-            with, without,
+            fixed_pitch_face_id, plain_face_id,
             "a resolvable monospace named face must resolve identically with FIXED_PITCH"
         );
         assert!(
             super::system_font_db()
-                .face(with)
+                .face(fixed_pitch_face_id)
                 .is_some_and(|info| info.monospaced),
             "the resolved face must actually be monospaced"
         );
