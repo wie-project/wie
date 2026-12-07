@@ -190,6 +190,17 @@ pub const PREPLANTED_SOFT_APIS: &[DynamicFakeApi] = fake_api_table![
     // so `wie-runtime`'s stub classification (guest_stubs) can write the loop
     // body there. Nothing else may resolve to this index, hence the append.
     ("USER32.dll", "DialogBoxIndirectParamW"),
+    // Wine's own PE modules link `libs/winecrt0/debug.c`, whose shims resolve
+    // `__wine_dbg_*` with `GetProcAddress(ntdll, …)` on the first diagnostic and
+    // fall back to `fwrite(stderr)` when that answers NULL. Preplanting the four
+    // names is what keeps those messages on the `wine_dbg` tracing channel — and
+    // off the guest's stderr — for every module carrying the shim (combase,
+    // ole32, shell32, …), not just the CRTs, whose IAT imports already intern
+    // them. Append-only, like every row above.
+    ("ntdll.dll", "__wine_dbg_get_channel_flags"),
+    ("ntdll.dll", "__wine_dbg_header"),
+    ("ntdll.dll", "__wine_dbg_output"),
+    ("ntdll.dll", "__wine_dbg_strdup"),
 ];
 
 /// Dynamic exports resolvable via `GetProcAddress` (generic PE64 + legacy apps).
@@ -373,6 +384,31 @@ mod tests {
                 .unwrap_or(0),
             );
             assert!(va >= crate::fake_va::FAKE_API_BASE);
+        }
+    }
+
+    /// The four `__wine_dbg_*` rows must answer `GetProcAddress` with the soft
+    /// slot they were planted at: `libs/winecrt0/debug.c` resolves them with
+    /// `GetProcAddress(ntdll, …)` and falls back to writing on the guest's
+    /// `stderr` when that returns NULL.
+    #[test]
+    fn wine_dbg_exports_resolve_to_their_preplanted_soft_slots() {
+        for name in [
+            "__wine_dbg_get_channel_flags",
+            "__wine_dbg_header",
+            "__wine_dbg_output",
+            "__wine_dbg_strdup",
+        ] {
+            let index = PREPLANTED_SOFT_APIS
+                .iter()
+                .position(|e| e.library.eq_ignore_ascii_case("ntdll.dll") && e.name == name)
+                .expect("row must be preplanted");
+            let index = u16::try_from(index).expect("soft index fits u16");
+            assert_eq!(
+                resolve_get_proc_address(name),
+                Some(encode_unresolved(index)),
+                "{name} must resolve to its planted slot"
+            );
         }
     }
 

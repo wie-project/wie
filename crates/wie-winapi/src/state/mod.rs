@@ -120,6 +120,14 @@ pub struct KernelState {
     /// the second thread later found nothing in the slot and unwound past its
     /// own catch (see `cpp_threads` micro). Per-TID storage isolates them.
     pub seh_pending: ahash::HashMap<u32, seh::SehPending>,
+    /// Per-thread `__wine_dbg_header` prefix awaiting its message body, keyed
+    /// by guest TID.
+    ///
+    /// Wine emits one diagnostic as two host stops — the header (class,
+    /// channel, function) and then the body — so the text has to survive
+    /// between them. Keyed by TID for the same reason [`Self::seh_pending`]
+    /// is: two guest threads logging at once would otherwise swap prefixes.
+    pub wine_dbg_prefix: ahash::HashMap<u32, String>,
 }
 
 /// Identifies a slot in [`DllStateMap`]. One variant per emulated DLL
@@ -1336,6 +1344,7 @@ impl WinApiState {
                 threads: ThreadState::primary(),
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::new(),
+                wine_dbg_prefix: ahash::HashMap::new(),
             },
             file_io: FileIoState {
                 executable_file_size,
@@ -1412,6 +1421,7 @@ impl WinApiState {
                 threads: ThreadState::primary(),
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::new(),
+                wine_dbg_prefix: ahash::HashMap::new(),
             },
             file_io: FileIoState {
                 executable_file_size: 0,
