@@ -1210,10 +1210,10 @@ impl super::RuntimeSession {
             .find(|s| s.name.starts_with(".pdata"))
         {
             let off = usize::try_from(pdata.pointer_to_raw_data).unwrap_or(0);
-            let sz = usize::try_from(pdata.size_of_raw_data).unwrap_or(0);
+            let raw_len = usize::try_from(pdata.size_of_raw_data).unwrap_or(0);
             if off > 0
-                && sz > 0
-                && let Some(raw) = pe_bytes.get(off..off.saturating_add(sz))
+                && raw_len > 0
+                && let Some(raw) = pe_bytes.get(off..off.saturating_add(raw_len))
             {
                 let entries = wie_winapi::port::parse_pdata(raw);
                 if !entries.is_empty() {

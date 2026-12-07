@@ -250,30 +250,31 @@ pub(crate) fn dispatch_worker_policy(
     _hook_address: u64,
     _api_index: usize,
 ) -> Result<Step> {
-    let st = &mut *guard;
-    if st.is_process_dying() || st.is_thread_stopping(st.active_tid()) {
+    let winapi_state = &mut *guard;
+    if winapi_state.is_process_dying() || winapi_state.is_thread_stopping(winapi_state.active_tid())
+    {
         return Ok(Step::ExitThread(1));
     }
     if resolved.traits.exit_process() {
-        if wie_winapi::dll_lifecycle::process_exiting(core.engine(), st)? {
+        if wie_winapi::dll_lifecycle::process_exiting(core.engine(), winapi_state)? {
             return Ok(Step::Next);
         }
-        st.scheduler().mark_process_dying();
+        winapi_state.scheduler().mark_process_dying();
         // Flush buffered CRT console output (printf/puts buffer in the
         // guest stream; fwrite bypasses it). Windows flushes stdout at
         // process exit — without this, trailing printf output is lost.
-        st.flush_console();
+        winapi_state.flush_console();
         let code =
             u32::try_from(core.engine().read_rcx().unwrap_or(0) & u64::from(u32::MAX)).unwrap_or(0);
-        st.scheduler().set_exit_code(code);
+        winapi_state.scheduler().set_exit_code(code);
         return Ok(Step::ExitThread(code));
     }
-    match core.run_handler(st, resolved) {
+    match core.run_handler(winapi_state, resolved) {
         Ok(_) => {
             // Publish handler writes (`process.last_error`) back to this
             // thread's per-thread slot and its engine's GS-relative TEB
             // slot before the next quantum.
-            st.publish_last_error_to_guest(core.engine());
+            winapi_state.publish_last_error_to_guest(core.engine());
             Ok(Step::Next)
         }
         Err(e) => {
@@ -281,13 +282,13 @@ pub(crate) fn dispatch_worker_policy(
                 return Ok(Step::ExitThread(*code));
             }
             if let Some(WinApiControlSignal::HostPark { reason }) = e.downcast_ref() {
-                st.publish_last_error_to_guest(core.engine());
+                winapi_state.publish_last_error_to_guest(core.engine());
                 // Flush coalesced publishes only when the worker is about
                 // to block (park) — a repaint cycle's BitBlt + control
                 // paints across dispatches publish once at the park
                 // boundary instead of once per dispatch. Workers have no
                 // guest callbacks.
-                st.present().drain_pending_publishes();
+                winapi_state.present().drain_pending_publishes();
                 return Ok(Step::Park(*reason));
             }
             Ok(Step::ExitThread(1))
@@ -359,18 +360,18 @@ impl<'a> QuantumCore<'a> {
         &mut self,
         f: impl FnOnce(&mut dyn CpuEngine, &mut WinApiState) -> R,
     ) -> R {
-        let mut st = lock_wait(self.winapi, self.lock_wait_stats);
-        f(self.engine, &mut st)
+        let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+        f(self.engine, &mut winapi_state)
     }
 
     /// Shared dispatch mechanics: build a `HandlerContext` and invoke the
     /// dense or string dispatcher. Returns the raw handler outcome.
     pub(crate) fn run_handler(
         &mut self,
-        st: &mut WinApiState,
+        winapi_state: &mut WinApiState,
         resolved: &ResolvedFakeApi,
     ) -> Result<wie_winapi::port::WinApiHandlerResult> {
-        let mut ctx = HandlerContext::new(self.engine, self.config.environment, st);
+        let mut ctx = HandlerContext::new(self.engine, self.config.environment, winapi_state);
         if let Some(id) = resolved.winapi_id {
             wie_winapi::port::dispatch_winapi_id(&mut ctx, id)
         } else {
@@ -452,17 +453,17 @@ impl<'a> QuantumCore<'a> {
                 let _heap_handle = engine.read_rcx()?;
                 let _flags = engine.read_rdx()?;
                 let memory = engine.read_r8()?;
-                let ok = if memory == 0 {
+                let is_freed = if memory == 0 {
                     true
                 } else {
                     heap.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .free_coherent(engine, memory)
                 };
-                if !ok {
-                    let mut st = lock_wait(self.winapi, self.lock_wait_stats);
-                    st.set_last_error(ERROR_INVALID_HANDLE);
-                    st.publish_last_error_to_guest(engine);
+                if !is_freed {
+                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+                    winapi_state.set_last_error(ERROR_INVALID_HANDLE);
+                    winapi_state.publish_last_error_to_guest(engine);
                     engine.return_from_win64_api(0)?;
                     return Ok(Some(Step::Next));
                 }
@@ -518,8 +519,8 @@ impl<'a> QuantumCore<'a> {
         };
         engine.return_from_win64_api(return_value)?;
         {
-            let mut st = lock_wait(self.winapi, self.lock_wait_stats);
-            st.publish_last_error_to_guest(engine);
+            let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+            winapi_state.publish_last_error_to_guest(engine);
         }
         let _ = api_index;
         let _ = hooks;
@@ -543,24 +544,24 @@ impl<'a> QuantumCore<'a> {
         // TEB page (the primary's fixed `GS_BASE`; a worker's `PerThreadTeb`).
         let running;
         {
-            let mut st = lock_wait(self.winapi, self.lock_wait_stats);
-            if st.active_tid() != self.tid {
-                st.activate_thread(self.tid);
+            let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+            if winapi_state.active_tid() != self.tid {
+                winapi_state.activate_thread(self.tid);
             }
             // Bind the identity to THIS host thread, not to the shared
             // `active` slot: the mutex is about to be released for the guest
             // quantum, so a peer thread's activation must not change what
             // `current_tid()` reports here.
             wie_winapi::port::bind_current_tid(self.tid);
-            if let Some(step) = hooks.on_activated(self, &mut st)? {
+            if let Some(step) = hooks.on_activated(self, &mut winapi_state)? {
                 return Ok(step);
             }
             // Counted under the lock that a process exit is claimed under, so
             // the exiting thread sees every quantum that can still run.
-            running = RunningQuantum::enter(st.scheduler().guest_running());
-            let active_last_error = st.active_last_error();
-            st.set_last_error(active_last_error);
-            st.publish_last_error_to_guest(self.engine);
+            running = RunningQuantum::enter(winapi_state.scheduler().guest_running());
+            let active_last_error = winapi_state.active_last_error();
+            winapi_state.set_last_error(active_last_error);
+            winapi_state.publish_last_error_to_guest(self.engine);
         }
 
         // Determine the run VA. RIP 0 means entry-not-yet-reached (primary)
@@ -749,8 +750,8 @@ impl<'a> QuantumCore<'a> {
     ) -> Result<Step> {
         // Delegate-owned hooks (primary: static DllMain return), under lock.
         {
-            let st = &mut *guard;
-            if let Some(step) = hooks.claim_hook_locked(self, st, address)? {
+            let winapi_state = &mut *guard;
+            if let Some(step) = hooks.claim_hook_locked(self, winapi_state, address)? {
                 return Ok(step);
             }
         }
@@ -759,14 +760,14 @@ impl<'a> QuantumCore<'a> {
         if address == self.config.layout.callback_return_trampoline_va {
             return hooks.on_callback_return(self, guard, address, api_index);
         }
-        let st = &mut *guard;
+        let winapi_state = &mut *guard;
         // SEH / C++ EH continuation (UnwindMap actions, MSVC catch funclets).
         if address == wie_winapi::port::seh_continue_trampoline_va() {
             // Uniform last-error discipline for every host stop: absorb the
             // ACTIVE engine's GS-relative TEB slot into the active thread
             // before host handling, publish back afterwards.
-            st.absorb_guest_last_error(self.engine);
-            match wie_winapi::port::continue_pending(self.engine, st) {
+            winapi_state.absorb_guest_last_error(self.engine);
+            match wie_winapi::port::continue_pending(self.engine, winapi_state) {
                 Ok(result) => {
                     hooks.on_seh_continue(
                         self,
@@ -775,7 +776,7 @@ impl<'a> QuantumCore<'a> {
                         result.return_value,
                         result.return_address,
                     );
-                    st.publish_last_error_to_guest(self.engine);
+                    winapi_state.publish_last_error_to_guest(self.engine);
                     return Ok(Step::Next);
                 }
                 Err(error) => {
@@ -801,7 +802,7 @@ impl<'a> QuantumCore<'a> {
         // thread's per-thread slot before host dispatch — the in-guest
         // SetLastError stub may have advanced the engine's TEB slot since this
         // thread last published.
-        st.absorb_guest_last_error(self.engine);
+        winapi_state.absorb_guest_last_error(self.engine);
         // Dispatch — the delegate owns the guard (bridges / callbacks / child
         // spawns release and re-acquire the lock through the core).
         hooks.dispatch(self, guard, &resolved, address, api_index)
@@ -811,8 +812,8 @@ impl<'a> QuantumCore<'a> {
     /// returning: `on_dying` re-acquires the same mutex and would
     /// self-deadlock if invoked while a guard were still held.
     fn process_dying(winapi: &Arc<Mutex<WinApiState>>, stats: &LockWaitStats) -> bool {
-        let st = lock_wait(winapi, stats);
-        st.is_process_dying()
+        let winapi_state = lock_wait(winapi, stats);
+        winapi_state.is_process_dying()
     }
 
     /// Block on a host wait reason outside the WinAPI lock, observing
@@ -840,18 +841,18 @@ impl<'a> QuantumCore<'a> {
             HostParkReason::CriticalSection { cs } => {
                 // Clone queue under lock, park **without** process locks so the
                 // CS owner can Leave and wake us.
-                let q = {
-                    let mut st = lock_wait(self.winapi, self.lock_wait_stats);
-                    resolve_cs_queue(&mut st, cs)
+                let queue = {
+                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+                    resolve_cs_queue(&mut winapi_state, cs)
                 };
-                q.park_brief();
+                queue.park_brief();
                 None
             }
             HostParkReason::WaitObject { handle, timeout_ms } => {
                 drain();
                 let target = {
-                    let st = lock_wait(self.winapi, self.lock_wait_stats);
-                    resolve_wait_target(&st, handle)
+                    let winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+                    resolve_wait_target(&winapi_state, handle)
                 };
                 let result = Self::wait_with_dying(
                     target,
@@ -889,8 +890,8 @@ impl<'a> QuantumCore<'a> {
             HostParkReason::WaitMultiple => {
                 drain();
                 let req = {
-                    let mut st = lock_wait(self.winapi, self.lock_wait_stats);
-                    st.scheduler().take_multi_wait(self.tid)
+                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+                    winapi_state.scheduler().take_multi_wait(self.tid)
                 };
                 let result = Self::wait_multiple_with_dying(
                     req,
@@ -919,9 +920,9 @@ impl<'a> QuantumCore<'a> {
         };
         if timeout_ms == wie_winapi::port::INFINITE {
             loop {
-                let r = target.wait(50);
-                if r == wie_winapi::port::WAIT_OBJECT_0 {
-                    return r;
+                let wait_result = target.wait(50);
+                if wait_result == wie_winapi::port::WAIT_OBJECT_0 {
+                    return wait_result;
                 }
                 drain();
                 if Self::process_dying(winapi, stats) {
@@ -946,17 +947,17 @@ impl<'a> QuantumCore<'a> {
             return wie_winapi::port::WAIT_FAILED;
         };
         let targets = {
-            let st = lock_wait(winapi, stats);
-            st.wait_targets(&req.handles)
+            let winapi_state = lock_wait(winapi, stats);
+            winapi_state.wait_targets(&req.handles)
         };
         let Some(ts) = targets else {
             return wie_winapi::port::WAIT_FAILED;
         };
         if req.timeout_ms == wie_winapi::port::INFINITE {
             loop {
-                let r = wie_winapi::port::wait_multiple(&ts, req.wait_all, 50);
-                if r != wie_winapi::port::WAIT_TIMEOUT {
-                    return r;
+                let wait_result = wie_winapi::port::wait_multiple(&ts, req.wait_all, 50);
+                if wait_result != wie_winapi::port::WAIT_TIMEOUT {
+                    return wait_result;
                 }
                 drain();
                 if Self::process_dying(winapi, stats) {
@@ -975,8 +976,8 @@ impl<'a> QuantumCore<'a> {
 /// Mark the guest `Thread` kernel object for `tid` finished with `code`,
 /// waking joiners (`GetExitCodeProcess` / `WaitForSingleObject` / pthread
 /// joins). Idempotent — the worker and the teardown path may both call it.
-pub(crate) fn finish_tid(st: &WinApiState, tid: u32, code: u32) {
-    st.finish_thread_object(tid, code);
+pub(crate) fn finish_tid(winapi_state: &WinApiState, tid: u32, code: u32) {
+    winapi_state.finish_thread_object(tid, code);
 }
 
 #[cfg(test)]
@@ -1344,8 +1345,8 @@ mod tests {
         engine.script.push_back(hook_run(soft_va));
         let primary = config.primary_tid.0;
         {
-            let mut st = lock(&winapi);
-            st.set_active_last_error(0x2A);
+            let mut winapi_state = lock(&winapi);
+            winapi_state.set_active_last_error(0x2A);
         }
         let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
         let mut hooks = TestHooks::default();
@@ -1357,9 +1358,9 @@ mod tests {
             engine.run_calls[0].0, 0x1400_1000,
             "runs from the stored RIP"
         );
-        let st = lock(&winapi);
-        assert_eq!(st.active_tid(), primary, "primary stays active");
-        drop(st);
+        let winapi_state = lock(&winapi);
+        assert_eq!(winapi_state.active_tid(), primary, "primary stays active");
+        drop(winapi_state);
         assert_eq!(
             engine.last_error_writes.last(),
             Some(&0x2A),
@@ -1619,8 +1620,8 @@ mod tests {
 
         let step = core.step(&mut hooks).expect("step");
         assert!(matches!(step, Step::ExitThread(42)));
-        let st = lock(&winapi);
-        assert!(st.is_process_dying());
+        let winapi_state = lock(&winapi);
+        assert!(winapi_state.is_process_dying());
     }
 
     /// `claim_hook_locked` runs before the callback trampoline / SEH / resolve

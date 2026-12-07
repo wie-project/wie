@@ -672,11 +672,11 @@ impl ProcessResources {
         let slots = lock(worker_cpu_slots());
         let mut out = wie_cpu::ExecStats::default();
         for slot in slots.iter().filter(|s| s.key == key) {
-            let s = lock(&slot.stats);
-            out.jit_insns = out.jit_insns.saturating_add(s.exec.jit_insns);
-            out.iced_insns = out.iced_insns.saturating_add(s.exec.iced_insns);
-            out.cache_hits = out.cache_hits.saturating_add(s.exec.cache_hits);
-            out.code_invs = out.code_invs.saturating_add(s.exec.code_invs);
+            let slot_stats = lock(&slot.stats);
+            out.jit_insns = out.jit_insns.saturating_add(slot_stats.exec.jit_insns);
+            out.iced_insns = out.iced_insns.saturating_add(slot_stats.exec.iced_insns);
+            out.cache_hits = out.cache_hits.saturating_add(slot_stats.exec.cache_hits);
+            out.code_invs = out.code_invs.saturating_add(slot_stats.exec.code_invs);
         }
         out
     }
@@ -766,7 +766,8 @@ impl ProcessResources {
 
     /// Spawn a host thread for each pending `CreateThread` spawn.
     pub(crate) fn drain_spawns(&mut self) -> Result<()> {
-        let spawns: Vec<PendingSpawn> = self.with_mut(|_, st| st.scheduler().take_pending_spawns());
+        let spawns: Vec<PendingSpawn> =
+            self.with_mut(|_, winapi_state| winapi_state.scheduler().take_pending_spawns());
         if spawns.is_empty() {
             return Ok(());
         }
@@ -806,8 +807,8 @@ impl ProcessResources {
                     capacity = lock(&worker_teb_pool).capacity(),
                     "worker TEB pool exhausted — refusing to start worker without a distinct TEB"
                 );
-                let st = lock_wait(&shared_winapi, &lock_wait_stats);
-                finish_tid(&st, spawn.tid, 1);
+                let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                finish_tid(&winapi_state, spawn.tid, 1);
                 continue;
             };
             let cpu_stats = WorkerCpuStats::register(self.cpu_stats_key());
@@ -864,8 +865,8 @@ impl ProcessResources {
                                 error = %error,
                                 "the worker could not get a CPU engine"
                             );
-                            let st = lock_wait(&early_winapi, &early_stats);
-                            finish_tid(&st, tid, 1);
+                            let winapi_state = lock_wait(&early_winapi, &early_stats);
+                            finish_tid(&winapi_state, tid, 1);
                             lock(&pool).release(teb);
                             return;
                         }
@@ -877,8 +878,8 @@ impl ProcessResources {
                             error = %e,
                             "failed to initialize worker TEB"
                         );
-                        let st = lock_wait(&early_winapi, &early_stats);
-                        finish_tid(&st, tid, 1);
+                        let winapi_state = lock_wait(&early_winapi, &early_stats);
+                        finish_tid(&winapi_state, tid, 1);
                         lock(&pool).release(teb);
                         return;
                     }
@@ -901,8 +902,8 @@ impl ProcessResources {
                     // finished so a waiter never hangs, then surface the
                     // failure through the existing spawn error path.
                     lock(&worker_teb_pool).release(teb);
-                    let st = lock_wait(&shared_winapi, &lock_wait_stats);
-                    finish_tid(&st, spawn.tid, 1);
+                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                    finish_tid(&winapi_state, spawn.tid, 1);
                     return Err(error).context("failed to spawn guest worker");
                 }
             }
@@ -919,13 +920,13 @@ fn join_workers_impl(
     stats: &LockWaitStats,
 ) {
     {
-        let mut st = lock_wait(winapi, stats);
+        let mut winapi_state = lock_wait(winapi, stats);
         // Mark dying, then release every waiter: CS queues, and every waitable
         // kernel object (events signalled, semaphores notified, threads and
         // child processes finished, directory watches deactivated). The arms
         // live in `SyncState::wake_all_waiters` now, next to the enum.
-        st.scheduler().mark_process_dying();
-        st.scheduler().wake_all_waiters();
+        winapi_state.scheduler().mark_process_dying();
+        winapi_state.scheduler().wake_all_waiters();
     }
     for j in joins.drain(..) {
         drop(j.join());
@@ -959,9 +960,9 @@ impl QuantumHooks for WorkerHooks {
     fn on_activated(
         &mut self,
         core: &mut QuantumCore<'_>,
-        st: &mut WinApiState,
+        winapi_state: &mut WinApiState,
     ) -> Result<Option<Step>> {
-        if st.is_thread_stopping(self.tid) {
+        if winapi_state.is_thread_stopping(self.tid) {
             return Ok(Some(Step::ExitThread(1)));
         }
         core.engine().set_gs_base(self.teb_va);
@@ -1030,7 +1031,7 @@ impl QuantumHooks for WorkerHooks {
             // N, a manual-reset gate nobody will set) and the primary joining
             // them: process wedged at 0% CPU with nothing in the log. Windows
             // would raise the exception process-wide; do the same.
-            core.with_locked(|_, st| st.scheduler().mark_process_dying());
+            core.with_locked(|_, winapi_state| winapi_state.scheduler().mark_process_dying());
             return Ok(Some(Step::ExitThread(1)));
         }
         // Pthread return trampoline: the start routine returned. RAX holds
@@ -1047,9 +1048,9 @@ impl QuantumHooks for WorkerHooks {
             && (sentinel == 0 || sentinel == wie_winapi::port::pthread_return_trampoline_va())
         {
             let tid = self.tid;
-            let detaching = core.with_locked(|engine, st| {
-                st.activate_thread(tid);
-                wie_winapi::dll_lifecycle::thread_returned(engine, st, tid, sentinel)
+            let detaching = core.with_locked(|engine, winapi_state| {
+                winapi_state.activate_thread(tid);
+                wie_winapi::dll_lifecycle::thread_returned(engine, winapi_state, tid, sentinel)
             });
             match detaching {
                 Ok(true) => return Ok(Some(Step::Next)),
@@ -1067,11 +1068,11 @@ impl QuantumHooks for WorkerHooks {
                     self.tid
                 );
             }
-            core.with_locked(|_, st| {
-                st.activate_thread(self.tid);
+            core.with_locked(|_, winapi_state| {
+                winapi_state.activate_thread(self.tid);
                 wie_winapi::port::bind_current_tid(self.tid);
-                if let Some(pt) = st.pthread().by_tid.get(&self.tid).copied()
-                    && let Some(thread) = st.pthread().threads.get_mut(&pt)
+                if let Some(pt) = winapi_state.pthread().by_tid.get(&self.tid).copied()
+                    && let Some(thread) = winapi_state.pthread().threads.get_mut(&pt)
                 {
                     thread.exit_value = return_value;
                     thread.finished = true;
@@ -1155,7 +1156,7 @@ impl QuantumHooks for WorkerHooks {
             // Same reasoning as the emulation-error arm: a dead worker must not
             // leave the process deadlocked on guest synchronization that
             // expects it to arrive.
-            core.with_locked(|_, st| st.scheduler().mark_process_dying());
+            core.with_locked(|_, winapi_state| winapi_state.scheduler().mark_process_dying());
             return Ok(Some(Step::ExitThread(1)));
         }
         Ok(None)
@@ -1282,16 +1283,16 @@ fn run_worker(
             tracing::error!("[mt] worker_main hooks failed tid={tid:#x}: {e}");
         }
         // Always mark finished so joiners do not hang forever.
-        let st = lock_wait(&shared_winapi, &lock_wait_stats);
-        finish_tid(&st, tid, 1);
+        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+        finish_tid(&winapi_state, tid, 1);
         return engine;
     }
 
     // Load initial thread context set by CreateThread.
     {
-        let st = lock_wait(&shared_winapi, &lock_wait_stats);
-        if let Some(ctx) = st.saved_thread_context(tid) {
-            drop(st);
+        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+        if let Some(ctx) = winapi_state.saved_thread_context(tid) {
+            drop(winapi_state);
             engine.restore_thread_context(&ctx);
             engine.on_thread_switch();
         }
@@ -1305,9 +1306,11 @@ fn run_worker(
 
     // DLLs hear of the thread before its start routine runs, on its own TEB.
     {
-        let mut st = lock_wait(&shared_winapi, &lock_wait_stats);
-        st.activate_thread(tid);
-        if let Err(error) = wie_winapi::dll_lifecycle::thread_started(&mut *engine, &mut st, tid) {
+        let mut winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+        winapi_state.activate_thread(tid);
+        if let Err(error) =
+            wie_winapi::dll_lifecycle::thread_started(&mut *engine, &mut winapi_state, tid)
+        {
             tracing::error!(tid, %error, "failed to send DLL thread attach");
         }
     }
@@ -1323,8 +1326,8 @@ fn run_worker(
         Ok(core) => core,
         Err(e) => {
             tracing::error!(tid, error = %e, "failed to build worker quantum executor");
-            let st = lock_wait(&shared_winapi, &lock_wait_stats);
-            finish_tid(&st, tid, 1);
+            let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+            finish_tid(&winapi_state, tid, 1);
             return engine;
         }
     };
@@ -1340,8 +1343,8 @@ fn run_worker(
                 if crate::knobs::mt_debug() {
                     tracing::error!("[mt] worker_main step error tid={tid:#x}: {e}");
                 }
-                let st = lock_wait(&shared_winapi, &lock_wait_stats);
-                finish_tid(&st, tid, 1);
+                let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                finish_tid(&winapi_state, tid, 1);
                 return engine;
             }
         };
@@ -1364,16 +1367,16 @@ fn run_worker(
                 // workers line.
                 let park_t0 = worker_time.enabled().then(Instant::now);
                 let api_result = core.park(reason, &mut || {}, &mut || {
-                    let st = lock_wait(&shared_winapi, &lock_wait_stats);
-                    finish_tid(&st, tid, 1);
+                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                    finish_tid(&winapi_state, tid, 1);
                 });
                 if let Some(t0) = park_t0 {
                     worker_time.add_park(t0.elapsed().as_nanos());
                 }
                 if let Some(result) = api_result {
-                    let st = lock_wait(&shared_winapi, &lock_wait_stats);
-                    if st.is_process_dying() {
-                        finish_tid(&st, tid, 1);
+                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                    if winapi_state.is_process_dying() {
+                        finish_tid(&winapi_state, tid, 1);
                         return engine;
                     }
                     let _ = core
@@ -1386,16 +1389,16 @@ fn run_worker(
                 if crate::knobs::mt_debug() {
                     tracing::error!("[mt] worker_main exit tid={tid:#x} code={code}");
                 }
-                let st = lock_wait(&shared_winapi, &lock_wait_stats);
-                finish_tid(&st, tid, code);
+                let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                finish_tid(&winapi_state, tid, code);
                 return engine;
             }
             Step::Stop(term) => {
                 // Worker-side hard stop: unresolved fake API, SEH failure, or
                 // emulation error. Same finish as a thread failure.
                 tracing::warn!(tid, error = %format!("{term:?}"), "worker quantum stopped");
-                let st = lock_wait(&shared_winapi, &lock_wait_stats);
-                finish_tid(&st, tid, 1);
+                let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                finish_tid(&winapi_state, tid, 1);
                 return engine;
             }
         }
@@ -1557,9 +1560,10 @@ mod tests {
         let stack_size = 0x10_0000_usize;
         let worker_a = {
             let tid = 0x5679_u32;
-            resources.with_mut(|_, st| {
-                st.scheduler().register_thread(tid, ThreadContext::new());
-                st.scheduler()
+            resources.with_mut(|_, state| {
+                state.scheduler().register_thread(tid, ThreadContext::new());
+                state
+                    .scheduler()
                     .queue_spawn(spawn(tid, 0x8000_0001, stack_a, stack_size));
             });
             tid
@@ -1596,9 +1600,9 @@ mod tests {
         // handed to the next worker (same VA — release → reuse).
         let worker_b = {
             let tid = 0x567A_u32;
-            resources.with_mut(|_, st| {
-                st.scheduler().register_thread(tid, ThreadContext::new());
-                st.scheduler().queue_spawn(spawn(
+            resources.with_mut(|_, state| {
+                state.scheduler().register_thread(tid, ThreadContext::new());
+                state.scheduler().queue_spawn(spawn(
                     tid,
                     0x8000_0002,
                     stack_a + 0x20_0000,
