@@ -8,8 +8,8 @@
 
 use anyhow::{Context, Result};
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_memory::{checked_address, read_u16};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// Fake `HPALETTE` handle returned by `CreatePalette` (0x6800 FAKE range,

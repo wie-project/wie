@@ -11,17 +11,17 @@
 //! Routed from `dispatch_gdi32_extra` (gdi32/mod.rs) — the string-match
 //! fallback the dense `WinApiId` table does not cover.
 
+use crate::kernel32::low_u32;
+use crate::win64_args::arg;
 use std::sync::{Mutex, OnceLock};
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 use anyhow::{Context, Result};
 
 use crate::guest_layout::{
     EnumLogFontExA, EnumLogFontExW, GlyphMetrics, LogFontA, LogFontW, TextMetricA, TextMetricW,
 };
-use crate::guest_memory::{
-    checked_address, read_typed_copy, read_u32, read_u64, with_typed_write, write_bytes,
-};
+use crate::guest_memory::{read_typed_copy, with_typed_write, write_bytes};
 use crate::guest_string::{
     decode_ansi_lossy, decode_utf16_lossy, encode_cp1252, read_ansi_lossy as read_guest_ansi_lossy,
     read_utf16_lossy as read_guest_utf16_lossy,
@@ -593,11 +593,8 @@ fn get_glyph_outline(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     let uchar = read_arg(engine, ArgReg::Rdx, "GetGlyphOutline")?;
     let fu_format = read_arg(engine, ArgReg::R8, "GetGlyphOutline")?;
     let lpgm = read_arg(engine, ArgReg::R9, "GetGlyphOutline")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for GetGlyphOutline")?;
-    let cb_buffer = read_u32(engine, checked_address(rsp, 0x28, "cbBuffer"))?;
-    let lpv_buffer = read_u64(engine, checked_address(rsp, 0x30, "lpvBuffer"))?;
+    let cb_buffer = low_u32(arg(engine, 4)?, "cbBuffer")?;
+    let lpv_buffer = arg(engine, 5).context("failed to read lpvBuffer")?;
 
     // GGO_NATIVE (TrueType outline) is not implemented — fail honestly rather
     // than fake success. Only GGO_BITMAP is supported.

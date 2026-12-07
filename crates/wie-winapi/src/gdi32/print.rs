@@ -21,14 +21,15 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::DocInfoW;
-use crate::guest_memory::{checked_address, read_i32, with_typed_read};
+use crate::guest_memory::with_typed_read;
 use crate::guest_string::{
     read_ansi_lossy as read_guest_ansi_lossy, read_utf16_lossy as read_guest_utf16_lossy,
 };
 use crate::handles::{Hbrush, Hdc, Hpen};
 use crate::user32::low_i32;
+use crate::win64_args::arg;
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::state::{
@@ -303,11 +304,8 @@ pub fn handle_rectangle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         read_arg(engine, ArgReg::R9, "Rectangle")?,
         "Rectangle right",
     )?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for Rectangle")?;
-    let bottom = read_i32(engine, checked_address(rsp, 0x28, "Rectangle bottom"))
-        .context("failed to read Rectangle bottom")?;
+    let bottom =
+        low_i32(arg(engine, 4)?, "Rectangle bottom").context("failed to read Rectangle bottom")?;
 
     let dc_handle = Hdc::from(hdc);
     // Resolve pen/brush BEFORE the job borrow so the two &mut accesses stay
