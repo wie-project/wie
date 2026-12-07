@@ -19,8 +19,8 @@ const ERROR_MORE_DATA: u64 = 234;
 const ERROR_NO_MORE_ITEMS: u64 = 259;
 /// Win32 `ERROR_INSUFFICIENT_BUFFER` — the caller's buffer was too small.
 const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
-const REG_CREATED_NEW_KEY: u32 = 1;
-const REG_OPENED_EXISTING_KEY: u32 = 2;
+pub(crate) const REG_CREATED_NEW_KEY: u32 = 1;
+pub(crate) const REG_OPENED_EXISTING_KEY: u32 = 2;
 
 /// Where a handler reads its `phkResult` out-pointer from.
 ///
@@ -954,7 +954,7 @@ fn handle_reg_save_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
 /// Walks the parent chain of the key record up to the root-handle constant the
 /// guest passed to `RegOpenKey*`/`RegCreateKeyEx*`. Returns `None` for an
 /// unknown handle (the callers report `ERROR_INVALID_HANDLE`).
-fn registry_key_full_path(state: &WinApiState, key: u64) -> Option<String> {
+pub(crate) fn registry_key_full_path(state: &WinApiState, key: u64) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut current = key;
     loop {
@@ -1112,7 +1112,7 @@ fn find_registry_key(state: &WinApiState, parent: u64, subkey: &str) -> Option<u
 /// `Ok(None)` when the key is absent and creation is not permitted; the
 /// disposition follows the real REG_CREATED_NEW_KEY / REG_OPENED_EXISTING_KEY
 /// constants otherwise.
-fn open_or_create_registry_key(
+pub(crate) fn open_or_create_registry_key(
     state: &mut WinApiState,
     parent: u64,
     subkey: String,
