@@ -167,6 +167,10 @@ fn create_shader(
                 if object == 0 {
                     D3DERR_INVALIDCALL
                 } else {
+                    // `WIE_D3D9=gpu` translates here, once per shader object;
+                    // the `cpu` default leaves `program` empty and pays nothing.
+                    let program = crate::d3d9::gpu_mode()
+                        .then(|| crate::gpu::d3d9::shader_program(&bytecode, &parsed));
                     state.d3d9().d3d9_shaders.insert(
                         object,
                         ShaderRecord {
@@ -174,6 +178,7 @@ fn create_shader(
                             kind,
                             bytecode,
                             parsed,
+                            program,
                         },
                     );
                     seed_constant_banks(state, object, kind);

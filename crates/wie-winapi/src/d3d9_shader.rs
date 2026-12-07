@@ -29,6 +29,8 @@
 // renaming would obscure the d3d9types.h source, so the lint is expected.
 #![expect(non_upper_case_globals)]
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 
 /// Version-tag for pixel shaders (`D3DPS_VERSION` tag bits).
@@ -279,6 +281,25 @@ pub struct ShaderRecord {
     pub bytecode: Vec<u32>,
     /// Tokenized form (parsed at `Create*Shader` time).
     pub parsed: ParsedShader,
+    /// The GPU translation, when `WIE_D3D9=gpu` armed it at `Create*Shader`
+    /// time (the `cpu` default leaves it `None` and pays nothing).
+    pub program: Option<ShaderProgram>,
+}
+
+/// One created shader's GPU translation.
+///
+/// The body is a self-contained WGSL section — a register-file struct plus the
+/// entry function — that `gpu::d3d9::wgsl` wraps in the fixed-function affixes.
+/// It depends on the bytecode alone, never on render state, which is why it is
+/// generated once here instead of per draw.
+#[derive(Debug, Clone)]
+pub struct ShaderProgram {
+    /// Content hash of the bytecode: the pipeline cache key (never 0, which
+    /// means "no shader bound").
+    pub hash: u64,
+    /// The translated WGSL, or why the GPU path cannot run this shader (the
+    /// device then falls back to the CPU renderer with one `WARN`).
+    pub body: Result<Arc<str>, &'static str>,
 }
 
 /// Register-file selector of one operand.
