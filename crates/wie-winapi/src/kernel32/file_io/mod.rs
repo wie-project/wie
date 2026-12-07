@@ -986,8 +986,10 @@ pub(crate) fn write_fixed_dir_w(
     dir: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let buffer_len = engine.read_rcx()?;
-    let buffer_va = engine.read_rdx()?;
+    // `GetWindowsDirectoryW`/`GetSystemDirectoryW` take `(lpBuffer, uSize)` —
+    // the reverse of `GetTempPathW`'s `(nBufferLength, lpBuffer)`.
+    let buffer_va = engine.read_rcx()?;
+    let buffer_len = engine.read_rdx()?;
     let units: Vec<u16> = dir.encode_utf16().collect();
     let required = u64::try_from(units.len().saturating_add(1)).unwrap_or(0);
     let return_value = if buffer_va == 0 || buffer_len < required {
@@ -1006,8 +1008,9 @@ pub(crate) fn write_fixed_dir_a(
     dir: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let buffer_len = engine.read_rcx()?;
-    let buffer_va = engine.read_rdx()?;
+    // `(lpBuffer, uSize)` — see `write_fixed_dir_w`.
+    let buffer_va = engine.read_rcx()?;
+    let buffer_len = engine.read_rdx()?;
     let bytes = crate::vfs::encode_acp(dir);
     let required = u64::try_from(bytes.len().saturating_add(1)).unwrap_or(0);
     let return_value = if buffer_va == 0 || buffer_len < required {

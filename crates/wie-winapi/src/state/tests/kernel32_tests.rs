@@ -1505,8 +1505,13 @@ fn test_windows_system_and_temp_dir_handlers_return_seeded_paths() {
         ("GetTempPathA", 0x6500, r"C:\Users\WIE\AppData\Local\Temp\"),
     ];
     for &(name, buf, expected) in cases {
-        // rcx = buffer length in TCHARs, rdx = buffer.
-        write_regs(&mut engine, 260, buf, 0, 0, STACK_TOP);
+        // GetTempPath* takes (nBufferLength, lpBuffer); the directory getters
+        // take (lpBuffer, uSize) — the opposite argument order.
+        if name.starts_with("GetTempPath") {
+            write_regs(&mut engine, 260, buf, 0, 0, STACK_TOP);
+        } else {
+            write_regs(&mut engine, buf, 260, 0, 0, STACK_TOP);
+        }
         let len = dispatch_fixed_dir_handler(&mut engine, &mut state, name);
         assert!(len > 0, "{name} must return a length");
         let returned = if name.ends_with('W') {
