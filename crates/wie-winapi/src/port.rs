@@ -211,12 +211,13 @@ pub use crate::handles::{Hmenu, Hwnd};
 // `decorated`, `WS_THICKFRAME` → `resizable`). Published so the presenter can
 // mirror the guest's chrome without naming a winuser.h constant itself.
 pub use crate::present::{
-    CaptureStreamerHandle, MessageBoxBridge, MessageQueue, MessageSignal, MirrorWindow,
-    PresentChannel, SurfaceFrame, frame_timing_enabled, set_frame_timing_enabled,
+    CaptureStreamerHandle, FileDialogBridge, MessageBoxBridge, MessageQueue, MessageSignal,
+    MirrorWindow, PresentChannel, SurfaceFrame, frame_timing_enabled, set_frame_timing_enabled,
     spawn_capture_streamer,
 };
 pub use crate::state::{
-    MessageQueueIdlePolicy, PrintJobBridge, QueuedWindowMessage, WindowFlags, WindowRecord,
+    FileDialogFilter, FileDialogPick, FileDialogRequest, MessageQueueIdlePolicy, PrintJobBridge,
+    QueuedWindowMessage, WindowFlags, WindowRecord,
 };
 pub use crate::user32::FrameStyle;
 pub use crate::user32::dragdrop::FAKE_HDROP;

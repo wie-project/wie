@@ -13,11 +13,12 @@
 //! reject the type outright).
 //!
 //! The module is split per Windows source module (`core`, `gdi32`, `user32`,
-//! `kernel32`) plus the print lane (`print_lane`). Each
+//! `kernel32`, `comdlg32`) plus the print lane (`print_lane`). Each
 //! submodule carries its own const-assert drift tables and round-trip tests;
 //! this file only re-exports so the `crate::guest_layout::*` paths the
 //! handlers use stay unchanged.
 
+mod comdlg32;
 mod core;
 mod dinput;
 mod gdi32;
@@ -25,6 +26,7 @@ mod kernel32;
 mod print_lane;
 mod user32;
 
+pub(crate) use comdlg32::*;
 pub(crate) use core::*;
 pub(crate) use dinput::*;
 pub(crate) use gdi32::*;
