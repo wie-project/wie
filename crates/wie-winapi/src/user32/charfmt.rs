@@ -25,8 +25,8 @@ pub(crate) fn dispatch_charfmt(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lowercase_name = name.to_ascii_lowercase();
+    match lowercase_name.as_str() {
         "charupperw" => Ok(Some(handle_char_upper_w(ctx)?)),
         "charprevexa" => Ok(Some(handle_char_prev_ex_a(ctx)?)),
         // DialogBoxParamW's IAT is normally rewritten to the in-guest
@@ -193,37 +193,37 @@ fn wsprintf(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinAp
             '%' => push_capped(&mut out, "%".encode_utf16()),
             's' => {
                 let ptr = next_vararg(engine)?;
-                let s = if wide {
+                let text = if wide {
                     read_guest_utf16_lossy(engine, ptr, STRING_READ_MAX)
                 } else {
                     read_guest_ansi_lossy(engine, ptr, STRING_READ_MAX)
                 }
                 .unwrap_or_default();
-                push_capped(&mut out, s.encode_utf16());
+                push_capped(&mut out, text.encode_utf16());
             }
             'd' | 'i' => {
-                let v = next_vararg(engine)?;
+                let vararg = next_vararg(engine)?;
                 // %d/%i is a 32-bit int: sign-extend the low slot word so
                 // stale high bytes never leak into the printed value (the
                 // ucrt walker's rule).
-                let low = u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0);
+                let low = u32::try_from(vararg & u64::from(u32::MAX)).unwrap_or(0);
                 let signed = i64::from(i32::from_ne_bytes(low.to_ne_bytes()));
                 push_capped(&mut out, signed.to_string().encode_utf16());
             }
             'u' => {
-                let v = next_vararg(engine)?;
-                let unsigned = u64::from(u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0));
+                let vararg = next_vararg(engine)?;
+                let unsigned = u64::from(u32::try_from(vararg & u64::from(u32::MAX)).unwrap_or(0));
                 push_capped(&mut out, unsigned.to_string().encode_utf16());
             }
             'x' | 'X' => {
-                let v = next_vararg(engine)?;
-                let hex = u64::from(u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0));
-                let s = if spec == 'X' {
+                let vararg = next_vararg(engine)?;
+                let hex = u64::from(u32::try_from(vararg & u64::from(u32::MAX)).unwrap_or(0));
+                let hex_text = if spec == 'X' {
                     format!("{hex:X}")
                 } else {
                     format!("{hex:x}")
                 };
-                push_capped(&mut out, s.encode_utf16());
+                push_capped(&mut out, hex_text.encode_utf16());
             }
             _ => {
                 // Unknown conversion: emit as literals (legacy CRT fallback).
