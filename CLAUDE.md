@@ -8,12 +8,17 @@ WIE emulates 64-bit Windows user-mode PE binaries on macOS Apple Silicon. Guest 
 
 ## Commands
 
+**Iteration rules (agents and subagents):**
+- Iterate in **debug**: `cargo build -p wie-cli`, `./target/debug/wie …`, `./scripts/run-micro-suite.sh <cat> --debug`. Release (fat LTO) only for perf numbers (`long_loop` budget) and the final pre-PR gate.
+- Run micro-exes **in parallel**: `./scripts/run-micro-suite.sh all --debug -j "$(sysctl -n hw.ncpu)"` (each exe gets an isolated temp bottle; `-j` applies to the `all` sweep, `WIE_SUITE_JOBS` sets the default). Never loop over exes serially by hand.
+- Tests that load guest DLLs: `WIE_GUEST_DLLS=$PWD/guest-dlls/wine cargo nextest run -p <crate> …` (nextest already runs tests in parallel).
+
 ```bash
 # Build the CLI (release is what the test suite and perf numbers assume)
 cargo build -p wie-cli --release
 
 # Pre-PR gate — ten steps, in this order:
-#   dep-direction winapi-port state-bindings fmt clippy micro-exes nextest micro-suite entitlement perf
+#   dep-direction winapi-port fmt guest-dlls clippy micro-exes nextest micro-suite entitlement perf
 # `./scripts/check.sh --list` prints them; `--only <step>` runs one.
 ./scripts/check.sh
 
@@ -120,7 +125,7 @@ legal everywhere.
 
 **The whole machine-checked set, in one place:** `cargo fmt --check`, the
 crate-dependency-direction check, the `winapi-port`
-boundary check, the whole-state binding budget, the `long_loop` timing budget,
+boundary check, the `long_loop` timing budget,
 the RUNBOOK-knob equality test, the rustc lints above, and the clippy entries in
 this section. Everything else in this file is convention.
 
@@ -198,7 +203,7 @@ Five workspace crates with a linear dependency flow: `wie-pe` → `wie-cpu` → 
 - **Threading is 1:1**: each guest thread gets its own CPU engine on its own host thread. JIT threads share only the compiled-code cache; WinAPI state sits behind a shared mutex that parked threads (WaitFor*, contended CS) must drop.
 - **Adding a *dense* API is one row.** `dispatch_table` is a directory, not a file: `dispatch_table/decl.rs` declares the whole surface through the `winapi_ids!` macro (defined `decl.rs:35`, invoked `decl.rs:92`), which emits the `WinApiId` enum, the hot-path `dispatch_winapi_id` match arm, **and** the `(library, export, id)` name rows from a single row. A compile-time assertion (`decl.rs:82-88`) pins the counts at 510 variants / 512 discriminants (two historical holes) / 511 name rows. Fake-VA encoding is *derived* from the id — `encode_export(id)` — so there is no manual fake-VA registration step. Adding an API = one `winapi_ids!` row + the handler function, in the right DLL module. (There is no `dispatch_table.rs`; point at `dispatch_table/decl.rs`.)
 - **Adding a *soft* (string-dispatch) API is single-source for 11 of 19 modules, and hand-kept for the other 8.** No census list lives in `dispatch_table/names/mod.rs` any more: each dispatch module owns a `pub(crate) const EXPORTS` beside the match it describes, and `names/mod.rs` (368 lines) keeps only the lookups (`is_winapi_library`, `is_winapi_implemented`, `resolve_winapi_id`, `winapi_id_export`) plus the test-only `SOFT_EXPORT_CENSUS` table that walks them.
-  - **Single-source (11 modules, 135 names):** `winmm` 36, `ws2_32` 26, `dbghelp` 14, `setupapi` 12, `shell32` 11, `imm32` 11, `winhttp` 9, `crypt32` 8, `uxtheme` 4, `msimg32` 3, `dinput8` 1. Each declares one `soft_exports!` row list (`soft_dispatch.rs`), and the macro expands it into **both** the `DISPATCH` table and `EXPORTS`. A row is dispatched and advertised or neither, so a missing row is a compile error, not a stale report. Adding a soft API here = one row + the handler.
+  - **Single-source (10 modules, 121 names):** `winmm` 36, `ws2_32` 26, `setupapi` 12, `shell32` 11, `imm32` 11, `winhttp` 9, `crypt32` 8, `uxtheme` 4, `msimg32` 3, `dinput8` 1. Each declares one `soft_exports!` row list (`soft_dispatch.rs`), and the macro expands it into **both** the `DISPATCH` table and `EXPORTS`. A row is dispatched and advertised or neither, so a missing row is a compile error, not a stale report. Adding a soft API here = one row + the handler.
   - **Hand-kept subset (8 modules, 515 names):** `kernel32` 192, `ucrt` 154, `user32` 66, `oleaut32` 28, `gdi32` 25, `ole32` 22, `advapi32` 21, `comctl32` 7. Their dispatch accepts names that must stay out of the census — `IDataObject::*` vtable slots, `ordinal N`, `var*` aliases, `createprocess*`, `enumfont*`, UCRT's four non-censused callables, and `user32`'s three sub-dispatchers — so `dispatch ⊆ census` is unstateable there and the reason is stated at each list. Adding a soft API here = the handler, the dispatch arm, **and** the census row, and only the first two are enforced.
   - **The asymmetric failure mode is the reason the census exists at all.** Forget a **dispatch arm** and the guest hard-fails at `bail!("unsupported WinAPI call: {library}!{name}")` (`dispatch_table/mod.rs:208`); forget a **census row** and nothing breaks at runtime — it only silently degrades `wie inspect` output, because `is_winapi_implemented` is not consulted on the production dispatch path. `dispatch_table/census_tests.rs` drives real dispatch for every censused name and is the only thing that ties the two together.
   - Outside either shape: `is_winapi_library` (27 DLLs), `PREPLANTED_SOFT_APIS` (156 rows, `dynamic_apis.rs`) and `DYNAMIC_FAKE_APIS` (22 rows) where **order is ABI** and the lists are append-only by construction, plus the four module-own lists `ntdll` 27, `urlmon` 4, `wininet` 17, `opengl32`.
