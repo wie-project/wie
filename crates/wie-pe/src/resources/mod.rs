@@ -49,7 +49,7 @@ mod string;
 pub(crate) mod version;
 
 pub use accel::{AccelEntry, AccelTemplate, parse_accelerators};
-pub use common::{ResourceBundle, parse_all};
+pub use common::{ResourceBundle, parse_resource_bundle};
 pub use dialog::{
     DialogItemTemplate, DialogTemplate, ItemClass, PixelRect, dlu_to_px, parse_dialog_template,
     parse_dialogs,

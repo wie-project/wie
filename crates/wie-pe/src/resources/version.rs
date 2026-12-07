@@ -531,7 +531,7 @@ fn key_matches(block: &[u8], key_start: usize, key_end: usize, want: &str) -> bo
         match (units.next(), want_units.next()) {
             (None, None) => return true,
             (Some(unit), Some(wanted)) => {
-                if !units_match_ignore_ascii_case(unit, wanted) {
+                if !units_eq_ignore_ascii_case(unit, wanted) {
                     return false;
                 }
             }
@@ -541,7 +541,7 @@ fn key_matches(block: &[u8], key_start: usize, key_end: usize, want: &str) -> bo
 }
 
 /// Whether two UTF-16 code units are equal, folding ASCII case only.
-fn units_match_ignore_ascii_case(left: u16, right: u16) -> bool {
+fn units_eq_ignore_ascii_case(left: u16, right: u16) -> bool {
     if left == right {
         return true;
     }
