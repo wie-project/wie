@@ -217,11 +217,11 @@ pub(super) fn query_interface(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let engine = &mut *ctx.engine;
     let this = read_arg(engine, ArgReg::Rcx, "QueryInterface")?;
     let riid = read_arg(engine, ArgReg::Rdx, "QueryInterface")?;
-    let out = read_arg(engine, ArgReg::R8, "QueryInterface")?;
+    let out_va = read_arg(engine, ArgReg::R8, "QueryInterface")?;
 
     let known = read_guid(engine, riid) == Some(IID_IUNKNOWN);
-    if out != 0 {
-        write_guest_u64(engine, out, if known { this } else { 0 })?;
+    if out_va != 0 {
+        write_guest_u64(engine, out_va, if known { this } else { 0 })?;
     }
     if !known {
         return ctx.finish(DIERR_NOINTERFACE);
@@ -289,14 +289,14 @@ fn create_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 
     let _this = read_arg(engine, ArgReg::Rcx, "CreateDevice")?;
     let guid_va = read_arg(engine, ArgReg::Rdx, "CreateDevice")?;
-    let out = read_arg(engine, ArgReg::R8, "CreateDevice")?;
+    let out_va = read_arg(engine, ArgReg::R8, "CreateDevice")?;
     let _outer = read_arg(engine, ArgReg::R9, "CreateDevice")?;
 
-    if out == 0 {
+    if out_va == 0 {
         return ctx.finish(DIERR_INVALIDPARAM);
     }
     // Fail the call rather than leave the guest's out-pointer untouched.
-    write_guest_u64(engine, out, 0).context("CreateDevice out-pointer clear")?;
+    write_guest_u64(engine, out_va, 0).context("CreateDevice out-pointer clear")?;
 
     let Some(guid) = read_guid(engine, guid_va) else {
         return ctx.finish(DIERR_INVALIDPARAM);
@@ -325,7 +325,7 @@ fn create_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
         .devices
         .push(DInputDeviceRecord::new(object_address, class));
 
-    write_guest_u64(engine, out, object_address).context("CreateDevice out-pointer write")?;
+    write_guest_u64(engine, out_va, object_address).context("CreateDevice out-pointer write")?;
     ctx.finish(DI_OK)
 }
 
@@ -353,9 +353,9 @@ fn find_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _this = read_arg(engine, ArgReg::Rcx, "FindDevice")?;
     let guid_va = read_arg(engine, ArgReg::Rdx, "FindDevice")?;
     let name_va = read_arg(engine, ArgReg::R8, "FindDevice")?;
-    let out = read_arg(engine, ArgReg::R9, "FindDevice")?;
+    let out_va = read_arg(engine, ArgReg::R9, "FindDevice")?;
 
-    if out == 0 {
+    if out_va == 0 {
         return ctx.finish(DIERR_INVALIDPARAM);
     }
     let Some(class) =
@@ -373,7 +373,7 @@ fn find_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
         }
     }
     engine
-        .mem_write(out, &class.instance_guid())
+        .mem_write(out_va, &class.instance_guid())
         .context("FindDevice pguidInstance write")?;
     ctx.finish(DI_OK)
 }

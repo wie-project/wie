@@ -581,15 +581,19 @@ mod tests {
             .mem_write(va, &bytes)
             .expect("write raw DIDATAFORMAT");
 
-        crate::guest_memory::with_typed_read::<DiDataFormat, _, _>(&mut engine, va, |df| {
-            assert_eq!(df.size, 32, "dwSize @0x00");
-            assert_eq!(df.object_size, 16, "dwObjSize @0x04");
-            assert_eq!(df.flags, 0xC0, "dwFlags @0x08");
-            assert_eq!(df.data_size, 16, "dwDataSize @0x0C");
-            assert_eq!(df.num_objects, 4, "dwNumObjs @0x10");
-            assert_eq!(df.objects, 0x7600, "rgodf @0x18");
-            Ok(())
-        })
+        crate::guest_memory::with_typed_read::<DiDataFormat, _, _>(
+            &mut engine,
+            va,
+            |data_format| {
+                assert_eq!(data_format.size, 32, "dwSize @0x00");
+                assert_eq!(data_format.object_size, 16, "dwObjSize @0x04");
+                assert_eq!(data_format.flags, 0xC0, "dwFlags @0x08");
+                assert_eq!(data_format.data_size, 16, "dwDataSize @0x0C");
+                assert_eq!(data_format.num_objects, 4, "dwNumObjs @0x10");
+                assert_eq!(data_format.objects, 0x7600, "rgodf @0x18");
+                Ok(())
+            },
+        )
         .expect("typed DIDATAFORMAT read");
     }
 
@@ -636,14 +640,14 @@ mod tests {
             g[0..4].copy_from_slice(&0xA426_D2D6_u32.to_le_bytes());
             g
         };
-        with_typed_write::<DiDeviceInstance, _, _>(&mut engine, va, |di| {
-            di.size = 580;
-            di.guid_product = product_guid;
-            di.device_type = 0x1202;
-            di.instance_name[0..5].copy_from_slice(b"WIE  ");
-            di.product_name[0..3].copy_from_slice(b"MSE");
-            di.usage_page = 0x0002;
-            di.usage = 0x0002;
+        with_typed_write::<DiDeviceInstance, _, _>(&mut engine, va, |device_instance| {
+            device_instance.size = 580;
+            device_instance.guid_product = product_guid;
+            device_instance.device_type = 0x1202;
+            device_instance.instance_name[0..5].copy_from_slice(b"WIE  ");
+            device_instance.product_name[0..3].copy_from_slice(b"MSE");
+            device_instance.usage_page = 0x0002;
+            device_instance.usage = 0x0002;
             Ok(())
         })
         .expect("typed DIDEVICEINSTANCEA write");
@@ -665,11 +669,11 @@ mod tests {
     fn di_mouse_state_write_matches_raw_guest_bytes() {
         let mut engine = test_engine_pages_only();
         let va = 0x7900_u64;
-        with_typed_write::<DiMouseState, _, _>(&mut engine, va, |ms| {
-            ms.x = -3;
-            ms.y = 7;
-            ms.z = 0;
-            ms.buttons = [0x80, 0x00, 0x80, 0x00];
+        with_typed_write::<DiMouseState, _, _>(&mut engine, va, |mouse_state| {
+            mouse_state.x = -3;
+            mouse_state.y = 7;
+            mouse_state.z = 0;
+            mouse_state.buttons = [0x80, 0x00, 0x80, 0x00];
             Ok(())
         })
         .expect("typed DIMOUSESTATE write");

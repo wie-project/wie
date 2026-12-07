@@ -689,13 +689,13 @@ mod tests {
     #[test]
     fn text_metric_a_write_places_flags_at_44_through_52() {
         let mut engine = test_engine_pages_only();
-        with_typed_write::<TextMetricA, _, _>(&mut engine, TM_A_VA, |tm| {
-            tm.height = 16;
-            tm.ascent = 12;
-            tm.descent = 4;
-            tm.weight = 700;
-            tm.italic = 1;
-            tm.charset = 1;
+        with_typed_write::<TextMetricA, _, _>(&mut engine, TM_A_VA, |text_metric| {
+            text_metric.height = 16;
+            text_metric.ascent = 12;
+            text_metric.descent = 4;
+            text_metric.weight = 700;
+            text_metric.italic = 1;
+            text_metric.charset = 1;
             Ok(())
         })
         .expect("typed TEXTMETRICA write");
@@ -713,12 +713,12 @@ mod tests {
     #[test]
     fn text_metric_w_write_places_wchars_at_44_and_flags_at_52() {
         let mut engine = test_engine_pages_only();
-        with_typed_write::<TextMetricW, _, _>(&mut engine, TM_W_VA, |tm| {
-            tm.height = 16;
-            tm.first_char = 0x41;
-            tm.italic = 1;
-            tm.pitch_and_family = 1;
-            tm.charset = 0;
+        with_typed_write::<TextMetricW, _, _>(&mut engine, TM_W_VA, |text_metric| {
+            text_metric.height = 16;
+            text_metric.first_char = 0x41;
+            text_metric.italic = 1;
+            text_metric.pitch_and_family = 1;
+            text_metric.charset = 0;
             Ok(())
         })
         .expect("typed TEXTMETRICW write");
@@ -753,13 +753,13 @@ mod tests {
         engine
             .mem_write(LF_A_VA, &bytes)
             .expect("write raw LOGFONTA");
-        with_typed_read::<LogFontA, _, _>(&mut engine, LF_A_VA, |lf| {
-            assert_eq!(lf.height, -13);
-            assert_eq!(lf.weight, 700);
-            assert_eq!(lf.italic, 1);
-            assert_eq!(lf.charset, 1);
-            assert_eq!(lf.pitch_and_family, 0x01);
-            assert_eq!(&lf.face_name[..11], b"Courier New", "face name bytes");
+        with_typed_read::<LogFontA, _, _>(&mut engine, LF_A_VA, |log_font| {
+            assert_eq!(log_font.height, -13);
+            assert_eq!(log_font.weight, 700);
+            assert_eq!(log_font.italic, 1);
+            assert_eq!(log_font.charset, 1);
+            assert_eq!(log_font.pitch_and_family, 0x01);
+            assert_eq!(&log_font.face_name[..11], b"Courier New", "face name bytes");
             Ok(())
         })
         .expect("typed LOGFONTA read");
@@ -777,12 +777,12 @@ mod tests {
         engine
             .mem_write(LF_W_VA, &bytes)
             .expect("write raw LOGFONTW");
-        with_typed_read::<LogFontW, _, _>(&mut engine, LF_W_VA, |lf| {
-            assert_eq!(lf.height, -16);
-            assert_eq!(lf.weight, 400);
-            assert_eq!(lf.face_name[0], u16::from(b'S'));
-            assert_eq!(lf.face_name[3], u16::from(b'o'));
-            assert_eq!(lf.face_name[5], 0, "NUL terminator unit");
+        with_typed_read::<LogFontW, _, _>(&mut engine, LF_W_VA, |log_font| {
+            assert_eq!(log_font.height, -16);
+            assert_eq!(log_font.weight, 400);
+            assert_eq!(log_font.face_name[0], u16::from(b'S'));
+            assert_eq!(log_font.face_name[3], u16::from(b'o'));
+            assert_eq!(log_font.face_name[5], 0, "NUL terminator unit");
             Ok(())
         })
         .expect("typed LOGFONTW read");
