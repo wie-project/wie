@@ -100,6 +100,10 @@ pub struct BufferRecord {
     pub locked_va: u64,
     /// COM reference count (AddRef/Release; freed at 0).
     pub ref_count: u32,
+    /// Bumped by every `Unlock` copy-back: the GPU buffer cache's invalidation
+    /// key (`gpu::d3d9`), so a draw after a guest write re-uploads once instead
+    /// of per draw.
+    pub gpu_version: u64,
 }
 
 /// Read a guest IID (16 bytes) at `iid_va`.
@@ -348,6 +352,8 @@ fn buffer_unlock_common(
         && record.data.len() == bytes.len()
     {
         Arc::make_mut(&mut record.data).copy_from_slice(&bytes);
+        // The guest wrote the buffer: the GPU copy is stale (`gpu::d3d9`).
+        record.gpu_version = record.gpu_version.wrapping_add(1);
     }
     let _ = state
         .heap_state
@@ -583,6 +589,7 @@ pub(crate) fn create_buffer_record(
             pool,
             data: Arc::new(vec![0_u8; size]),
             locked_va: 0,
+            gpu_version: 0,
             ref_count: 1,
         },
     );

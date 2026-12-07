@@ -166,6 +166,22 @@ pub struct D3D9State {
     /// a published frame clones the `Arc`, so a frame outlives a device
     /// release without keeping the device alive.
     pub(crate) d3d9_gpu_target: Option<std::sync::Arc<crate::gpu::RenderTarget>>,
+    /// The GPU renderer (pipelines, cached buffers/textures) for this device.
+    ///
+    /// `None` until the first `WIE_D3D9=gpu` draw. Behind an `Arc<Mutex<…>>`
+    /// because `D3D9State` is `Clone` and shared behind the WinAPI lock, while the
+    /// wgpu resources it holds are neither — and because a draw resolves its state
+    /// (a `&D3D9State` borrow) before it takes the renderer lock, so the two
+    /// borrows can never overlap.
+    pub(crate) d3d9_gpu_renderer:
+        Option<std::sync::Arc<std::sync::Mutex<crate::gpu::d3d9::Renderer>>>,
+    /// Set once an unsupported draw moved this device back to the CPU renderer.
+    ///
+    /// The GPU path is then off for the rest of the device's life: `Clear`,
+    /// `Draw*` and `Present` all take their CPU branches, which is the only
+    /// coherent reaction to "the GPU cannot draw this frame" (see
+    /// `gpu::d3d9::fall_back`).
+    pub(crate) d3d9_gpu_disabled: bool,
 }
 
 impl Default for D3D9State {
@@ -224,6 +240,8 @@ impl Default for D3D9State {
             d3d9_capture_rt_seen: ahash::HashSet::default(),
             d3d9_capture_depth_seen: ahash::HashSet::default(),
             d3d9_gpu_target: None,
+            d3d9_gpu_renderer: None,
+            d3d9_gpu_disabled: false,
         }
     }
 }

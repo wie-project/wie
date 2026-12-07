@@ -108,6 +108,10 @@ pub struct TextureRecord {
     pub locked_level: u32,
     /// Locked region (None = whole surface) in surface coordinates.
     pub locked_rect: Option<(i32, i32, i32, i32)>,
+    /// Bumped by every `UnlockRect` copy-back: the GPU texture cache's
+    /// invalidation key (`gpu::d3d9`), so a draw after a guest write re-uploads
+    /// once instead of per draw.
+    pub gpu_version: u64,
 }
 
 /// A D3D9 depth-stencil surface: host-owned depth texels.
@@ -344,6 +348,7 @@ pub fn handle_create_texture(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
                     locked_va: 0,
                     locked_level: 0,
                     locked_rect: None,
+                    gpu_version: 0,
                 },
             );
             write_guest_u64(engine, pp_texture, object)
@@ -1038,6 +1043,8 @@ fn unlock_rect_common(
         record.locked_va = 0;
         record.locked_level = 0;
         record.locked_rect = None;
+        // The guest wrote the texels: the GPU copy is stale (`gpu::d3d9`).
+        record.gpu_version = record.gpu_version.wrapping_add(1);
     }
     D3D_OK
 }
@@ -1483,6 +1490,7 @@ mod tests {
                 locked_va: 0,
                 locked_level: 0,
                 locked_rect: None,
+                gpu_version: 0,
             },
         );
     }
