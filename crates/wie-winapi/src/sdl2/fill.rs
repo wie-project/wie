@@ -24,11 +24,11 @@
 use anyhow::{Context, Result};
 use wie_cpu::CpuEngine;
 
+use super::declined;
 use super::surface::{
     SURFACE_CLIP_RECT, Surface, intersect_rect, read_format, read_rect, read_surface,
 };
-use super::{arg, declined};
-use crate::gdi32::ArgReg;
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// The byte pattern SDL replicates across a row for one destination pixel
@@ -185,9 +185,9 @@ fn fill_rects(
 /// `int SDL_FillRect(SDL_Surface *dst, const SDL_Rect *rect, Uint32 color)`.
 pub(crate) fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let dst_va = arg(engine, ArgReg::Rcx, "SDL_FillRect")?;
-    let rect_va = arg(engine, ArgReg::Rdx, "SDL_FillRect")?;
-    let color = arg(engine, ArgReg::R8, "SDL_FillRect")? as u32;
+    let dst_va = read_arg(engine, ArgReg::Rcx, "SDL_FillRect")?;
+    let rect_va = read_arg(engine, ArgReg::Rdx, "SDL_FillRect")?;
+    let color = read_arg(engine, ArgReg::R8, "SDL_FillRect")? as u32;
 
     let Some(surface) = read_surface(engine, dst_va)? else {
         // `SDL_InvalidParamError("SDL_FillRect(): dst")`.
@@ -218,10 +218,10 @@ pub(crate) fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 /// Uint32 color)`.
 pub(crate) fn handle_fill_rects(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let dst_va = arg(engine, ArgReg::Rcx, "SDL_FillRects")?;
-    let rects_va = arg(engine, ArgReg::Rdx, "SDL_FillRects")?;
-    let count = arg(engine, ArgReg::R8, "SDL_FillRects")? as u32 as i32;
-    let color = arg(engine, ArgReg::R9, "SDL_FillRects")? as u32;
+    let dst_va = read_arg(engine, ArgReg::Rcx, "SDL_FillRects")?;
+    let rects_va = read_arg(engine, ArgReg::Rdx, "SDL_FillRects")?;
+    let count = read_arg(engine, ArgReg::R8, "SDL_FillRects")? as u32 as i32;
+    let color = read_arg(engine, ArgReg::R9, "SDL_FillRects")? as u32;
 
     let Some(surface) = read_surface(engine, dst_va)? else {
         // `SDL_InvalidParamError("SDL_FillRects(): dst")`.

@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use wie_cpu::CpuEngine;
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// Library name as it appears in the guest import table.
@@ -347,11 +347,6 @@ pub fn report_lines() -> Vec<String> {
     lines
 }
 
-/// Read one Win64 integer argument register.
-pub(super) fn arg(engine: &mut dyn CpuEngine, reg: ArgReg, api: &str) -> Result<u64> {
-    read_arg(engine, reg, api)
-}
-
 /// Read up to 1 KiB of guest bytes for a table or row the handler needs.
 ///
 /// `Ok(None)` when `len` exceeds the cap (the caller falls through rather than
@@ -407,7 +402,7 @@ pub(crate) fn dispatch(
 /// observable effect is the recursive lock counter.
 pub(crate) fn lock_surface(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let surface_va = arg(engine, ArgReg::Rcx, "SDL_LockSurface")?;
+    let surface_va = read_arg(engine, ArgReg::Rcx, "SDL_LockSurface")?;
     let Some(surface) = surface::read_surface(engine, surface_va)? else {
         // SDL would dereference NULL and fault; let the guest produce that.
         return declined(ctx, "SDL_LockSurface");
@@ -427,7 +422,7 @@ pub(crate) fn lock_surface(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 /// and only for an RLE surface, so a plain surface just decrements.
 pub(crate) fn unlock_surface(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let surface_va = arg(engine, ArgReg::Rcx, "SDL_UnlockSurface")?;
+    let surface_va = read_arg(engine, ArgReg::Rcx, "SDL_UnlockSurface")?;
     let Some(surface) = surface::read_surface(engine, surface_va)? else {
         return declined(ctx, "SDL_UnlockSurface");
     };

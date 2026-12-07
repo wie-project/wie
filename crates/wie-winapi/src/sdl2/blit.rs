@@ -32,8 +32,8 @@ use super::surface::{
     BlitMap, Rect, Surface, intersect_rect, palette_version, read_blit_map, read_format, read_rect,
     read_surface, write_rect,
 };
-use super::{Decline, arg, declined, note_decline, read_scratch};
-use crate::gdi32::ArgReg;
+use super::{Decline, declined, note_decline, read_scratch};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 // ── `SDL_COPY_*` mapping flags (`src/video/SDL_blit.h`) ─────────────────────
@@ -537,10 +537,10 @@ fn lower_blit(
 /// SDL_Rect *dstrect)`.
 pub(crate) fn handle_lower_blit(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let src_va = arg(engine, ArgReg::Rcx, "SDL_LowerBlit")?;
-    let srcrect_va = arg(engine, ArgReg::Rdx, "SDL_LowerBlit")?;
-    let dst_va = arg(engine, ArgReg::R8, "SDL_LowerBlit")?;
-    let dstrect_va = arg(engine, ArgReg::R9, "SDL_LowerBlit")?;
+    let src_va = read_arg(engine, ArgReg::Rcx, "SDL_LowerBlit")?;
+    let srcrect_va = read_arg(engine, ArgReg::Rdx, "SDL_LowerBlit")?;
+    let dst_va = read_arg(engine, ArgReg::R8, "SDL_LowerBlit")?;
+    let dstrect_va = read_arg(engine, ArgReg::R9, "SDL_LowerBlit")?;
 
     let (Some(src), Some(dst)) = (read_surface(engine, src_va)?, read_surface(engine, dst_va)?)
     else {
@@ -569,10 +569,10 @@ pub(crate) fn handle_lower_blit(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 /// entry point every guest blit reaches through the import table.
 pub(crate) fn handle_upper_blit(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let src_va = arg(engine, ArgReg::Rcx, "SDL_UpperBlit")?;
-    let srcrect_va = arg(engine, ArgReg::Rdx, "SDL_UpperBlit")?;
-    let dst_va = arg(engine, ArgReg::R8, "SDL_UpperBlit")?;
-    let dstrect_va = arg(engine, ArgReg::R9, "SDL_UpperBlit")?;
+    let src_va = read_arg(engine, ArgReg::Rcx, "SDL_UpperBlit")?;
+    let srcrect_va = read_arg(engine, ArgReg::Rdx, "SDL_UpperBlit")?;
+    let dst_va = read_arg(engine, ArgReg::R8, "SDL_UpperBlit")?;
+    let dstrect_va = read_arg(engine, ArgReg::R9, "SDL_UpperBlit")?;
 
     let (Some(src), Some(dst)) = (read_surface(engine, src_va)?, read_surface(engine, dst_va)?)
     else {
