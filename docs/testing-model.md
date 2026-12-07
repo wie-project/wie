@@ -188,9 +188,7 @@ probes) → `cargo fmt --all --check` →
 `make -C micro-exes` → `cargo nextest run --workspace` →
 `cargo build -p wie-cli --release` → `./scripts/check.sh --only entitlement` →
 `scripts/run-micro-suite.sh` for
-`console_tests`, `pthread_tests`, `cpp_exes`, `dll_tests`. `Non-macOS compile
-check` (on `ubuntu-latest`) runs `./scripts/check-non-macos.sh`, and is
-deliberately not `continue-on-error`.
+`console_tests`, `pthread_tests`, `cpp_exes`, `dll_tests`.
 
 The `entitlement` step is the only thing CI can establish about the VM backend.
 `macos-latest` is itself an arm64 VM and Apple's Virtualization.framework has no
