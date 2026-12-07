@@ -481,16 +481,10 @@ pub(crate) fn write_out_string(
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     const BUF: u64 = 0x3000;
-
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
 
     fn read_guest_bytes(engine: &mut IcedCpu, addr: u64, len: usize) -> Vec<u8> {
         let mut bytes = vec![0_u8; len];
@@ -571,7 +565,7 @@ mod tests {
     fn write_ansi_c_string_encodes_cp1252_bytes() {
         // Regression: the write path used to emit raw UTF-8 (C3 A9 for é);
         // Windows ACP 1252 writes one byte (E9).
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let copied =
             write_ansi_c_string(&mut engine, BUF, 16, "café").expect("write ANSI C string");
         assert_eq!(copied, 4, "4 CP1252 chars, not 5 UTF-8 bytes");
@@ -584,7 +578,7 @@ mod tests {
 
     #[test]
     fn write_ansi_c_string_c1_range_and_unmappable() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         // '€' → 0x80 (C1 range); 'ā' (not in cp1252) → Windows' '?' 0x3F.
         let copied = write_ansi_c_string(&mut engine, BUF, 16, "€ā").expect("write ANSI C string");
         assert_eq!(copied, 2);
@@ -593,7 +587,7 @@ mod tests {
 
     #[test]
     fn write_ansi_c_string_truncates_and_nul_terminates() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         // Capacity 6 → 5 content chars + NUL (ASCII stays byte-identical).
         let copied =
             write_ansi_c_string(&mut engine, BUF, 6, "Hello World").expect("write ANSI C string");
@@ -603,7 +597,7 @@ mod tests {
 
     #[test]
     fn write_ansi_c_string_zero_capacity_writes_nothing() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let copied = write_ansi_c_string(&mut engine, BUF, 0, "x").expect("write ANSI C string");
         assert_eq!(copied, 0);
         assert_eq!(
@@ -638,7 +632,7 @@ mod tests {
     fn read_utf16_strict_stops_at_nul_and_roundtrips() {
         // The strict reader (read_wide_string_from_cpu's path) shares the bulk
         // loop with the lossy reader and must stop at the NUL unit.
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let mut bytes = "Hello"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
@@ -658,7 +652,7 @@ mod tests {
         // The one behavioral divergence between read_wide_string_from_cpu
         // (Strict) and read_utf16_lossy (Lossy): a lone surrogate must fail
         // the strict read, not silently become U+FFFD.
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         engine
             .mem_write(BUF, &[0x00, 0xD8, 0x00, 0x00])
             .expect("write lone surrogate + NUL");
@@ -675,7 +669,7 @@ mod tests {
     fn read_ansi_lossy_decodes_utf8_literals_first() {
         // mingw-compiled guests store A-string literals as UTF-8; those must
         // decode to the original chars, not CP1252 mojibake.
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let mut literal = "café".as_bytes().to_vec();
         literal.push(0);
         engine
@@ -690,7 +684,7 @@ mod tests {
     /// splits the read) and when the NUL lands exactly on a page's last byte.
     #[test]
     fn read_ansi_bytes_spans_pages_and_stops_at_nul() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         // 0x3F00 is 0x100 bytes before the page boundary at 0x4000.
         let start = 0x3F00_u64;
         let mut payload = vec![b'a'; 0x180]; // 0x100 to the boundary, then 0x80 more
@@ -710,7 +704,7 @@ mod tests {
     /// `max_bytes` caps an unterminated string without reading past it.
     #[test]
     fn read_ansi_bytes_respects_the_cap() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         engine.mem_write(BUF, &[b'q'; 64]).expect("write run");
         let bytes = read_ansi_bytes(&mut engine, BUF, 10).expect("read capped");
         assert_eq!(bytes.len(), 10);
@@ -732,7 +726,7 @@ mod tests {
     fn read_ansi_lossy_falls_back_to_cp1252() {
         // Bytes that are not valid UTF-8 (real Windows binaries pass ACP
         // strings) decode via windows-1252, C1 range included.
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         engine
             .mem_write(BUF, &[0x63, 0x61, 0x66, 0xE9, 0x00])
             .expect("write CP1252 bytes");
@@ -748,7 +742,7 @@ mod tests {
 
     #[test]
     fn read_ansi_lossy_stops_at_nul_and_ascii_roundtrips() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         engine
             .mem_write(BUF, b"Hello\0World")
             .expect("write guest bytes");
@@ -774,7 +768,7 @@ mod tests {
         // SetDlgItemTextW/GetDlgItemTextW): the family's wide read must
         // decode the guest UTF-16 units back to the identical text — em dash
         // and U+2713 included (the A path would degrade ✓ to '?').
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         engine
             .mem_write(BUF, &utf16_c_string_bytes("dialog text — ✓"))
             .expect("write guest units");
@@ -786,7 +780,7 @@ mod tests {
     fn read_arg_string_ansi_is_utf8_first_then_cp1252() {
         // The A-path read asymmetry: a mingw UTF-8 literal decodes to the
         // original chars, an ACP 1252 byte string falls back to cp1252.
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         engine
             .mem_write(BUF, b"caf\xC3\xA9\0")
             .expect("write UTF-8 literal");
@@ -802,7 +796,7 @@ mod tests {
 
     #[test]
     fn read_arg_string_null_ptr_and_nul_stop() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         assert_eq!(
             read_arg_string(&mut engine, 0, false).expect("NULL ANSI arg"),
             ""
@@ -822,7 +816,7 @@ mod tests {
 
     #[test]
     fn write_out_string_wide_round_trips_utf16_and_counts_units() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let copied =
             write_out_string(&mut engine, BUF, 16, "dialog text — ✓", true).expect("wide write");
         // 15 BMP units (the em dash and U+2713 are single units), NUL excluded.
@@ -833,7 +827,7 @@ mod tests {
 
     #[test]
     fn write_out_string_ansi_encodes_cp1252_and_counts() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let copied = write_out_string(&mut engine, BUF, 16, "café", false).expect("ANSI write");
         assert_eq!(copied, 4, "4 CP1252 chars, not 5 UTF-8 bytes");
         assert_eq!(
@@ -845,7 +839,7 @@ mod tests {
 
     #[test]
     fn write_out_string_ansi_unmappable_falls_back_to_question() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let copied = write_out_string(&mut engine, BUF, 16, "€ā", false).expect("ANSI write");
         assert_eq!(copied, 2);
         assert_eq!(
@@ -857,7 +851,7 @@ mod tests {
 
     #[test]
     fn write_out_string_truncates_and_nul_terminates() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         // Capacity 6 → 5 content chars + NUL (ASCII stays byte-identical).
         let copied =
             write_out_string(&mut engine, BUF, 6, "Hello World", false).expect("ANSI write");
@@ -876,7 +870,7 @@ mod tests {
 
     #[test]
     fn write_out_string_zero_cap_and_null_ptr_write_nothing() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         assert_eq!(
             write_out_string(&mut engine, BUF, 0, "x", false).expect("zero-cap ANSI write"),
             0
@@ -901,7 +895,7 @@ mod tests {
         // The full A-path asymmetry through the family: a mingw UTF-8 literal
         // reads back as the original chars, then the write side re-encodes
         // them as the cp1252 bytes Windows writes (é → one byte E9).
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         engine
             .mem_write(BUF, b"caf\xC3\xA9\0")
             .expect("write UTF-8 literal");

@@ -510,32 +510,21 @@ mod tests {
     use crate::handles::{Hbrush, Hdc, Hpen};
     use crate::state::{
         DEFAULT_ENVIRONMENT, DllStateMap, HeapState, KernelState, ModuleState, ProcessState,
-        WinApiControlSignal, WinApiEnvironment, WinApiState,
+        WinApiControlSignal, WinApiState,
     };
     use crate::sync_obj::SyncState;
     use crate::thread::ThreadState;
     use crate::user32::handle_inflate_rect;
     use crate::{HandlerContext, WinApiHandlerResult, present};
 
+    use crate::test_support::{test_engine, test_environment};
+
     use super::{
         handle_abort_doc, handle_create_dc_w, handle_end_doc, handle_end_page, handle_set_map_mode,
         handle_start_doc_w, handle_start_page,
     };
 
-    const STACK_VA: u64 = 0x100_0000;
     const STACK_TOP: u64 = 0x100_FF00;
-
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, 0x1_0000, wie_cpu::RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
 
     fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
         cpu.write_rcx(rcx).ok();
@@ -562,18 +551,6 @@ mod tests {
         }
         bytes.extend_from_slice(&0_u16.to_le_bytes());
         cpu.mem_write(addr, &bytes).expect("write utf16 string");
-    }
-
-    fn test_environment() -> WinApiEnvironment {
-        WinApiEnvironment {
-            image_base: 0,
-            command_line_a_ptr: 0,
-            command_line_w_ptr: 0,
-            environment_strings_w_ptr: 0,
-            module_file_name_a_ptr: 0,
-            module_file_name_w_ptr: 0,
-            process_heap_handle: 0,
-        }
     }
 
     /// Default state with a bump heap covering [0x2000, 0x10000).

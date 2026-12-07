@@ -851,21 +851,21 @@ mod tests {
     use super::{blend_pixel, blend_row_dib, blend_row_surface, clip_run_band, handle_text_out_w};
     use crate::gdi32::IRect;
 
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     use std::sync::{Arc, Mutex};
 
     use crate::handles::Hdc;
     use crate::present::MessageQueue;
     use crate::sync_obj::SyncState;
+    use crate::test_support::{test_engine, test_environment};
     use crate::thread::ThreadState;
     use crate::vfs::VolumeConfig;
     use crate::{
         DllStateMap, FileIoState, GuestStdinMode, HandlerContext, HeapState, KernelState,
-        ModuleState, ProcessState, WinApiEnvironment, WinApiState,
+        ModuleState, ProcessState, WinApiState,
     };
 
-    const STACK_VA: u64 = 0x100_0000;
     const STACK_TOP: u64 = 0x100_FF00;
 
     /// The dirty rect for a window-DC text run must equal the run's clipped
@@ -1023,20 +1023,6 @@ mod tests {
     // StartPage → TextOutW — and asserts the rasterized glyphs land in the
     // job's active PageCanvas. Scaffolding mirrors the print.rs test module.
 
-    /// Minimal engine: maps guest pages and a stack with a valid return
-    /// address (`return_from_win64_api` pops it).
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, 0x1_0000, RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
-
     fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
         cpu.write_rcx(rcx).ok();
         cpu.write_rdx(rdx).ok();
@@ -1067,18 +1053,6 @@ mod tests {
         }
         bytes.extend_from_slice(&0_u16.to_le_bytes());
         cpu.mem_write(addr, &bytes).expect("write utf16 string");
-    }
-
-    fn test_environment() -> WinApiEnvironment {
-        WinApiEnvironment {
-            image_base: 0,
-            command_line_a_ptr: 0,
-            command_line_w_ptr: 0,
-            environment_strings_w_ptr: 0,
-            module_file_name_a_ptr: 0,
-            module_file_name_w_ptr: 0,
-            process_heap_handle: 0,
-        }
     }
 
     /// Minimal state: the print + text handlers only touch the GDI slot
