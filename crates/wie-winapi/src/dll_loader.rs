@@ -94,8 +94,16 @@ pub struct LoadedModule {
 impl LoadedModule {
     /// Look up an export by name, returning the absolute guest VA.
     ///
-    /// Exports are stored with lowercase keys (Windows PE convention).
+    /// Exports are stored with lowercase keys (Windows PE convention). A
+    /// by-ordinal import carries no name, so the PE readers spell it
+    /// `ORDINAL <n>` (decimal in [`crate::dll_loader`], `0x`-prefixed hex from
+    /// the delay-load thunk); that spelling resolves through the ordinal table
+    /// instead. Wine's `comdlg32` imports the shell32 PIDL helpers this way, so
+    /// without it those slots keep the soft placeholder and stop the guest.
     pub fn get_export_va(&self, name: &str) -> Option<u64> {
+        if let Some(ordinal) = ordinal_export_name(name) {
+            return self.get_export_va_by_ordinal(ordinal);
+        }
         let rva = self
             .exports_by_name
             .get(&name.to_ascii_lowercase())
@@ -114,6 +122,23 @@ impl LoadedModule {
             return None;
         }
         Some(self.image_base.wrapping_add(rva))
+    }
+}
+
+/// The ordinal an `ORDINAL <n>` export-lookup name spells, in either
+/// spelling the PE readers produce (decimal, or `0x`-prefixed hex).
+fn ordinal_export_name(name: &str) -> Option<u16> {
+    const PREFIX: usize = "ordinal ".len();
+    if !name.get(..PREFIX)?.eq_ignore_ascii_case("ordinal ") {
+        return None;
+    }
+    let digits = name.get(PREFIX..)?.trim();
+    match digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        Some(hex) => u16::from_str_radix(hex, 16).ok(),
+        None => digits.parse().ok(),
     }
 }
 
@@ -1579,5 +1604,35 @@ mod relocation_tests {
         ))
         .expect_err("a stripped image cannot be relocated");
         assert!(err.to_string().contains("relocations stripped"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod export_name_tests {
+    //! The `ORDINAL <n>` export-lookup spelling: a by-ordinal import reaches
+    //! the loader with no name at all, and both PE readers that build the
+    //! spelling have to resolve through the ordinal table instead of the name
+    //! table. Wine's `comdlg32` imports the shell32 PIDL helpers this way.
+
+    use super::ordinal_export_name;
+
+    #[test]
+    fn both_spellings_resolve_to_the_ordinal() {
+        // `dll_loader`'s own import walk.
+        assert_eq!(ordinal_export_name("ORDINAL 153"), Some(153));
+        // The delay-load thunk spells it in hex.
+        assert_eq!(ordinal_export_name("ORDINAL 0x99"), Some(153));
+        // Case-insensitive, as every other export lookup here is.
+        assert_eq!(ordinal_export_name("ordinal 17"), Some(17));
+    }
+
+    #[test]
+    fn a_real_export_name_is_not_an_ordinal() {
+        assert_eq!(ordinal_export_name("ILGetNext"), None);
+        assert_eq!(ordinal_export_name("ORDINAL"), None);
+        assert_eq!(ordinal_export_name("ORDINAL "), None);
+        assert_eq!(ordinal_export_name("ORDINAL nope"), None);
+        // Out of the u16 ordinal space.
+        assert_eq!(ordinal_export_name("ORDINAL 70000"), None);
     }
 }

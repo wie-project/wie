@@ -414,6 +414,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "fillconsoleoutputattribute",
     "fillconsoleoutputcharactera",
     "fillconsoleoutputcharacterw",
+    "findactctxsectionguid",
+    "findactctxsectionstringa",
+    "findactctxsectionstringw",
     "findfirstfileexw",
     "findresourcew",
     "findfirststreamw",
@@ -925,6 +928,9 @@ pub fn dispatch_kernel32_extra(
         "releaseactctx" => Ok(Some(handle_release_act_ctx(ctx)?)),
         "addrefactctx" => Ok(Some(handle_add_ref_act_ctx(ctx)?)),
         "getcurrentactctx" => Ok(Some(handle_get_current_act_ctx(ctx)?)),
+        "findactctxsectionguid" => Ok(Some(handle_find_act_ctx_section_guid(ctx)?)),
+        "findactctxsectionstringa" => Ok(Some(handle_find_act_ctx_section_string_a(ctx)?)),
+        "findactctxsectionstringw" => Ok(Some(handle_find_act_ctx_section_string_w(ctx)?)),
         "delayloadfailurehook" => Ok(Some(handle_delay_load_failure_hook(ctx)?)),
         // The rest of the `comdlg32` boundary wave: the missing siblings of
         // handlers that already existed for the A or W spelling.

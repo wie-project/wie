@@ -157,6 +157,86 @@ pub fn handle_get_current_act_ctx(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.finish(1)
 }
 
+/// `ERROR_SXS_SECTION_NOT_FOUND` — the failure `FindActCtxSection*` documents
+/// when the activation context holds no such section.
+const ERROR_SXS_SECTION_NOT_FOUND: u32 = 14000;
+
+/// Handles `KERNEL32.dll!FindActCtxSectionGuid(DWORD dwFlags, const GUID
+/// *lpExtensionGuid, ULONG ulSectionId, const GUID *lpGuidToFind,
+/// PACTCTX_SECTION_KEYED_DATA ReturnedData)`.
+///
+/// WIE's activation context is one fake handle with no manifest behind it (see
+/// the module note), so no section exists to look up and the answer is the
+/// documented failure: `FALSE` with `ERROR_SXS_SECTION_NOT_FOUND`. Returning
+/// `TRUE` with an empty section would hand the caller a table it would then
+/// index. Wine's `comctl32` is what reaches this, and its caller falls back to
+/// the class list built into the DLL.
+pub fn handle_find_act_ctx_section_guid(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _flags = engine
+        .read_rcx()
+        .context("failed to read rcx for FindActCtxSectionGuid")?;
+    let _extension_guid = engine
+        .read_rdx()
+        .context("failed to read rdx for FindActCtxSectionGuid")?;
+    let _section_id = engine
+        .read_r8()
+        .context("failed to read r8 for FindActCtxSectionGuid")?;
+    let _guid_to_find = engine
+        .read_r9()
+        .context("failed to read r9 for FindActCtxSectionGuid")?;
+    let _returned_data = crate::win64_args::arg(engine, 4)
+        .context("failed to read ReturnedData for FindActCtxSectionGuid")?;
+
+    ctx.state.process.last_error = ERROR_SXS_SECTION_NOT_FOUND;
+    ctx.finish(0)
+}
+
+/// Handles `KERNEL32.dll!FindActCtxSectionStringW(DWORD dwFlags, const GUID
+/// *lpExtensionGuid, ULONG ulSectionId, PCWSTR lpStringToFind,
+/// PACTCTX_SECTION_KEYED_DATA ReturnedData)`.
+///
+/// The same answer as [`handle_find_act_ctx_section_guid`], for the same
+/// reason: no section exists behind WIE's activation context.
+pub fn handle_find_act_ctx_section_string_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    find_act_ctx_section_string(ctx, "FindActCtxSectionStringW")
+}
+
+/// Handles `KERNEL32.dll!FindActCtxSectionStringA`.
+pub fn handle_find_act_ctx_section_string_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    find_act_ctx_section_string(ctx, "FindActCtxSectionStringA")
+}
+
+fn find_act_ctx_section_string(
+    ctx: &mut HandlerContext<'_>,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _flags = engine
+        .read_rcx()
+        .with_context(|| format!("failed to read rcx for {api}"))?;
+    let _extension_guid = engine
+        .read_rdx()
+        .with_context(|| format!("failed to read rdx for {api}"))?;
+    let _section_id = engine
+        .read_r8()
+        .with_context(|| format!("failed to read r8 for {api}"))?;
+    let _string_to_find = engine
+        .read_r9()
+        .with_context(|| format!("failed to read r9 for {api}"))?;
+    let _returned_data = crate::win64_args::arg(engine, 4)
+        .with_context(|| format!("failed to read ReturnedData for {api}"))?;
+
+    ctx.state.process.last_error = ERROR_SXS_SECTION_NOT_FOUND;
+    ctx.finish(0)
+}
+
 /// Handles `KERNEL32.dll!DelayLoadFailureHook` — the internal export the MSVC
 /// delay-load helper calls with `(dllName, procName)` when a delay-loaded
 /// import could not be resolved.
