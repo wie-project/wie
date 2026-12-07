@@ -185,11 +185,11 @@ fn read_guest_mat4(
 ) -> Option<crate::d3d9_render::Mat4> {
     let mut bytes = [0_u8; 64];
     engine.mem_read(va, &mut bytes).ok()?;
-    let mut m = [0.0_f32; 16];
-    for (i, slot) in m.iter_mut().enumerate() {
+    let mut mat = [0.0_f32; 16];
+    for (i, slot) in mat.iter_mut().enumerate() {
         *slot = read_f32_from(&bytes, i.saturating_mul(4));
     }
-    Some(m)
+    Some(mat)
 }
 
 /// Handler signature shared by every `opengl32.dll` export.
@@ -359,8 +359,11 @@ pub fn dispatch_opengl32(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    let Some((_, handler)) = OPENGL32_DISPATCH.iter().find(|(key, _)| *key == n.as_str()) else {
+    let lower_name = name.to_ascii_lowercase();
+    let Some((_, handler)) = OPENGL32_DISPATCH
+        .iter()
+        .find(|(key, _)| *key == lower_name.as_str())
+    else {
         // Unknown export — bail loudly instead of faking success.
         return Ok(None);
     };
@@ -372,8 +375,10 @@ pub fn dispatch_opengl32(
 /// Reads the single [`OPENGL32_DISPATCH`] table, so it can never drift from
 /// the dispatch match.
 pub fn is_export(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    OPENGL32_DISPATCH.iter().any(|(key, _)| *key == n.as_str())
+    let lower_name = name.to_ascii_lowercase();
+    OPENGL32_DISPATCH
+        .iter()
+        .any(|(key, _)| *key == lower_name.as_str())
 }
 
 // The WGL handlers live in the `wgl` submodule.
@@ -391,8 +396,8 @@ fn handle_gl_clear_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
 fn handle_gl_clear_depth(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let d = read_xmm_double_f32(engine, 0).context("failed to read XMM0 for glClearDepth")?;
-    with_current_gl(|c| render::gl_clear_depth(c, d));
+    let depth = read_xmm_double_f32(engine, 0).context("failed to read XMM0 for glClearDepth")?;
+    with_current_gl(|c| render::gl_clear_depth(c, depth));
     ctx.finish(0)
 }
 
@@ -660,8 +665,8 @@ fn handle_gl_load_identity(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 fn handle_gl_load_matrixf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let va = read_arg(engine, ArgReg::Rcx, "glLoadMatrixf")?;
-    if let Some(m) = read_guest_mat4(engine, va) {
-        with_current_gl(|c| render::gl_load_matrix(c, &m));
+    if let Some(mat) = read_guest_mat4(engine, va) {
+        with_current_gl(|c| render::gl_load_matrix(c, &mat));
     }
     ctx.finish(0)
 }
@@ -669,8 +674,8 @@ fn handle_gl_load_matrixf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 fn handle_gl_mult_matrixf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let va = read_arg(engine, ArgReg::Rcx, "glMultMatrixf")?;
-    if let Some(m) = read_guest_mat4(engine, va) {
-        with_current_gl(|c| render::gl_mult_matrix(c, &m));
+    if let Some(mat) = read_guest_mat4(engine, va) {
+        with_current_gl(|c| render::gl_mult_matrix(c, &mat));
     }
     ctx.finish(0)
 }
@@ -927,9 +932,9 @@ fn handle_gl_tex_image_2d(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     );
     let row_bytes = bytes_per_pixel.saturating_mul(width);
     let row_stride = row_bytes.div_ceil(alignment).saturating_mul(alignment);
-    let needed = row_stride.saturating_mul(height);
-    let mut bytes = vec![0_u8; needed];
-    let readable = pixels_va != 0 && engine.mem_read(pixels_va, &mut bytes).is_ok();
+    let byte_len = row_stride.saturating_mul(height);
+    let mut bytes = vec![0_u8; byte_len];
+    let is_readable = pixels_va != 0 && engine.mem_read(pixels_va, &mut bytes).is_ok();
     with_current_gl(|c| {
         render::gl_tex_image_2d(
             c,
@@ -941,7 +946,7 @@ fn handle_gl_tex_image_2d(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
             border,
             format,
             pixel_type,
-            if readable {
+            if is_readable {
                 Some(bytes.as_slice())
             } else {
                 None

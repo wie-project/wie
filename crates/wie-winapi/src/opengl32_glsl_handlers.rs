@@ -45,9 +45,9 @@ pub(super) fn handle_gl_shader_source(ctx: &mut HandlerContext<'_>) -> Result<Wi
             -1
         };
         if len < 0 {
-            let s =
+            let text =
                 crate::guest_string::read_ansi_lossy(engine, str_va, 1 << 20).unwrap_or_default();
-            source.push_str(&s);
+            source.push_str(&text);
         } else {
             let mut bytes = vec![0_u8; usize::try_from(len).unwrap_or(0)];
             if engine.mem_read(str_va, &mut bytes).is_ok() {
@@ -141,8 +141,8 @@ pub(super) fn handle_gl_is_shader(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         read_arg(engine, ArgReg::Rcx, "glIsShader")?,
         "glIsShader shader",
     )?;
-    let present = with_current_gl(|c| render::glsl::gl_is_shader(c, shader)).unwrap_or(false);
-    ctx.finish(u64::from(present))
+    let is_present = with_current_gl(|c| render::glsl::gl_is_shader(c, shader)).unwrap_or(false);
+    ctx.finish(u64::from(is_present))
 }
 
 /// `GLuint glCreateProgram(void)`.
@@ -286,8 +286,8 @@ pub(super) fn handle_gl_is_program(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         read_arg(engine, ArgReg::Rcx, "glIsProgram")?,
         "glIsProgram program",
     )?;
-    let present = with_current_gl(|c| render::glsl::gl_is_program(c, program)).unwrap_or(false);
-    ctx.finish(u64::from(present))
+    let is_present = with_current_gl(|c| render::glsl::gl_is_program(c, program)).unwrap_or(false);
+    ctx.finish(u64::from(is_present))
 }
 
 /// `void glValidateProgram(GLuint program)`.
@@ -324,8 +324,10 @@ pub(super) fn handle_gl_get_uniform_location(
 pub(super) fn handle_gl_uniform1f(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let location = low_i32(read_arg(engine, ArgReg::Rcx, "glUniform1f")?);
-    let v = read_xmm_f32(engine, 1).context("failed to read XMM1 for glUniform1f")?;
-    with_current_gl(|c| render::glsl::gl_uniform_set(c, location, render::glsl::GlslVal::F32(v)));
+    let value = read_xmm_f32(engine, 1).context("failed to read XMM1 for glUniform1f")?;
+    with_current_gl(|c| {
+        render::glsl::gl_uniform_set(c, location, render::glsl::GlslVal::F32(value))
+    });
     ctx.finish(0)
 }
 
@@ -333,10 +335,10 @@ pub(super) fn handle_gl_uniform1f(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 pub(super) fn handle_gl_uniform2f(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let location = low_i32(read_arg(engine, ArgReg::Rcx, "glUniform2f")?);
-    let a = read_xmm_f32(engine, 1).context("failed to read XMM1 for glUniform2f")?;
-    let b = read_xmm_f32(engine, 2).context("failed to read XMM2 for glUniform2f")?;
+    let x = read_xmm_f32(engine, 1).context("failed to read XMM1 for glUniform2f")?;
+    let y = read_xmm_f32(engine, 2).context("failed to read XMM2 for glUniform2f")?;
     with_current_gl(|c| {
-        render::glsl::gl_uniform_set(c, location, render::glsl::GlslVal::V2([a, b]))
+        render::glsl::gl_uniform_set(c, location, render::glsl::GlslVal::V2([x, y]))
     });
     ctx.finish(0)
 }
@@ -345,11 +347,11 @@ pub(super) fn handle_gl_uniform2f(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 pub(super) fn handle_gl_uniform3f(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let location = low_i32(read_arg(engine, ArgReg::Rcx, "glUniform3f")?);
-    let a = read_xmm_f32(engine, 1).context("failed to read XMM1 for glUniform3f")?;
-    let b = read_xmm_f32(engine, 2).context("failed to read XMM2 for glUniform3f")?;
-    let c = read_xmm_f32(engine, 3).context("failed to read XMM3 for glUniform3f")?;
+    let x = read_xmm_f32(engine, 1).context("failed to read XMM1 for glUniform3f")?;
+    let y = read_xmm_f32(engine, 2).context("failed to read XMM2 for glUniform3f")?;
+    let z = read_xmm_f32(engine, 3).context("failed to read XMM3 for glUniform3f")?;
     with_current_gl(|gl_ctx| {
-        render::glsl::gl_uniform_set(gl_ctx, location, render::glsl::GlslVal::V3([a, b, c]))
+        render::glsl::gl_uniform_set(gl_ctx, location, render::glsl::GlslVal::V3([x, y, z]))
     });
     ctx.finish(0)
 }
@@ -358,14 +360,14 @@ pub(super) fn handle_gl_uniform3f(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 pub(super) fn handle_gl_uniform4f(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let location = low_i32(read_arg(engine, ArgReg::Rcx, "glUniform4f")?);
-    let a = read_xmm_f32(engine, 1).context("failed to read XMM1 for glUniform4f")?;
-    let b = read_xmm_f32(engine, 2).context("failed to read XMM2 for glUniform4f")?;
-    let c = read_xmm_f32(engine, 3).context("failed to read XMM3 for glUniform4f")?;
+    let x = read_xmm_f32(engine, 1).context("failed to read XMM1 for glUniform4f")?;
+    let y = read_xmm_f32(engine, 2).context("failed to read XMM2 for glUniform4f")?;
+    let z = read_xmm_f32(engine, 3).context("failed to read XMM3 for glUniform4f")?;
     // The 4th float rides the stack (XMM3 holds the 3rd).
-    let d_raw = arg(engine, 4).context("failed to read glUniform4f v3")?;
-    let d = f32::from_bits(u32::try_from(d_raw & u64::from(u32::MAX)).unwrap_or(0));
+    let w_raw = arg(engine, 4).context("failed to read glUniform4f v3")?;
+    let w = f32::from_bits(u32::try_from(w_raw & u64::from(u32::MAX)).unwrap_or(0));
     with_current_gl(|gl_ctx| {
-        render::glsl::gl_uniform_set(gl_ctx, location, render::glsl::GlslVal::V4([a, b, c, d]))
+        render::glsl::gl_uniform_set(gl_ctx, location, render::glsl::GlslVal::V4([x, y, z, w]))
     });
     ctx.finish(0)
 }
@@ -374,12 +376,12 @@ pub(super) fn handle_gl_uniform4f(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 pub(super) fn handle_gl_uniform1i(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let location = low_i32(read_arg(engine, ArgReg::Rcx, "glUniform1i")?);
-    let v = low_i32(read_arg(engine, ArgReg::Rdx, "glUniform1i")?);
+    let unit = low_i32(read_arg(engine, ArgReg::Rdx, "glUniform1i")?);
     with_current_gl(|c| {
         render::glsl::gl_uniform_set(
             c,
             location,
-            render::glsl::GlslVal::Sampler(u32::try_from(v).unwrap_or(0)),
+            render::glsl::GlslVal::Sampler(u32::try_from(unit).unwrap_or(0)),
         )
     });
     ctx.finish(0)
@@ -399,27 +401,29 @@ pub(super) fn handle_gl_uniform_matrix4fv(
     let value_va = read_arg(engine, ArgReg::R9, "glUniformMatrix4fv")?;
     let mut bytes = [0_u8; 64];
     if value_va != 0 && engine.mem_read(value_va, &mut bytes).is_ok() {
-        let mut m = [0.0_f32; 16];
-        for (i, slot) in m.iter_mut().enumerate() {
+        let mut mat = [0.0_f32; 16];
+        for (i, slot) in mat.iter_mut().enumerate() {
             *slot = read_f32_from(&bytes, i.saturating_mul(4));
         }
         // The GL column-major array is consumed directly; the transpose flag
         // (a transposed upload) swaps the storage.
-        let m = if transpose {
-            let mut t = [0.0_f32; 16];
-            for r in 0..4 {
-                for c in 0..4 {
-                    if let (Some(dst), Some(src)) = (t.get_mut(c * 4 + r), m.get(r * 4 + c)) {
+        let mat = if transpose {
+            let mut transposed = [0.0_f32; 16];
+            for row in 0..4 {
+                for col in 0..4 {
+                    if let (Some(dst), Some(src)) =
+                        (transposed.get_mut(col * 4 + row), mat.get(row * 4 + col))
+                    {
                         *dst = *src;
                     }
                 }
             }
-            t
+            transposed
         } else {
-            m
+            mat
         };
         with_current_gl(|c| {
-            render::glsl::gl_uniform_set(c, location, render::glsl::GlslVal::Mat4(m))
+            render::glsl::gl_uniform_set(c, location, render::glsl::GlslVal::Mat4(mat))
         });
     }
     let _ = count;
@@ -457,8 +461,8 @@ fn write_info_log(
     bytes.push(0);
     if log_va != 0 {
         let room = usize::try_from(max_len).unwrap_or(0);
-        let n = bytes.len().min(room);
-        engine.mem_write(log_va, bytes.get(..n).unwrap_or(&[]))?;
+        let write_len = bytes.len().min(room);
+        engine.mem_write(log_va, bytes.get(..write_len).unwrap_or(&[]))?;
     }
     if length_va != 0 {
         let written = i32::try_from(bytes.len()).unwrap_or(0);

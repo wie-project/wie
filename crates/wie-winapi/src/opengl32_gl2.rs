@@ -179,8 +179,8 @@ pub(super) fn handle_gl_is_buffer(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         read_arg(engine, ArgReg::Rcx, "glIsBuffer")?,
         "glIsBuffer id",
     )?;
-    let present = with_current_gl(|c| render::arrays::gl_is_buffer(c, id)).unwrap_or(false);
-    ctx.finish(u64::from(present))
+    let is_present = with_current_gl(|c| render::arrays::gl_is_buffer(c, id)).unwrap_or(false);
+    ctx.finish(u64::from(is_present))
 }
 
 /// `void glBindBuffer(GLenum target, GLuint buffer)`.
@@ -265,8 +265,8 @@ pub(super) fn handle_gl_gen_lists(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 pub(super) fn handle_gl_is_list(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let id = low_u32(read_arg(engine, ArgReg::Rcx, "glIsList")?, "glIsList id")?;
-    let present = with_current_gl(|c| render::lists::gl_is_list(c, id)).unwrap_or(false);
-    ctx.finish(u64::from(present))
+    let is_present = with_current_gl(|c| render::lists::gl_is_list(c, id)).unwrap_or(false);
+    ctx.finish(u64::from(is_present))
 }
 
 /// `void glDeleteLists(GLuint id, GLsizei range)`.
@@ -344,7 +344,7 @@ fn fv_setter(
     apply: impl FnOnce(&mut render::GlCtx, u32, u32, &[f32]),
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let a = low_u32(read_arg(engine, ArgReg::Rcx, name)?, "first enum")?;
+    let first_enum = low_u32(read_arg(engine, ArgReg::Rcx, name)?, "first enum")?;
     let pname = low_u32(read_arg(engine, ArgReg::Rdx, name)?, "pname")?;
     let params_va = read_arg(engine, ArgReg::R8, name)?;
     let mut bytes = [0_u8; 16];
@@ -355,7 +355,7 @@ fn fv_setter(
             read_f32_from(&bytes, 8),
             read_f32_from(&bytes, 12),
         ];
-        with_current_gl(|c| apply(c, a, pname, &params));
+        with_current_gl(|c| apply(c, first_enum, pname, &params));
     }
     ctx.finish(0)
 }
