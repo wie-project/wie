@@ -9,6 +9,7 @@
 //! `WIE_GUEST_DLLS=<dir>` replaces the cache with the DLLs of `<dir>`.
 
 use sha2::{Digest as _, Sha256};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 /// One pinned guest DLL: the exact bytes the release publishes.
@@ -435,7 +436,7 @@ fn seed_from_dir(source: &Path, system32: &Path) -> std::io::Result<()> {
         let entry = entry?;
         let target = system32.join(entry.file_name());
         let bytes = std::fs::read(entry.path())?;
-        if std::fs::read(&target).is_ok_and(|found| found == bytes) {
+        if holds_exactly(&target, &bytes) {
             continue;
         }
         install(&target, &bytes)?;
@@ -445,6 +446,33 @@ fn seed_from_dir(source: &Path, system32: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
+}
+
+/// Bytes read per step when checking whether a seeded DLL is unchanged.
+const SEED_COMPARE_CHUNK: usize = 64 * 1024;
+
+/// Whether `path` holds exactly `bytes`.
+///
+/// Compares in fixed chunks rather than reading the target whole: the source
+/// bytes are already in memory, so a second full copy of a 10 MB DLL — held
+/// beside the first one — would only answer "unchanged?".
+fn holds_exactly(path: &Path, bytes: &[u8]) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut buffer = vec![0_u8; SEED_COMPARE_CHUNK];
+    for expected in bytes.chunks(SEED_COMPARE_CHUNK) {
+        let Some(chunk) = buffer.get_mut(..expected.len()) else {
+            return false;
+        };
+        if reader.read_exact(chunk).is_err() || *chunk != *expected {
+            return false;
+        }
+    }
+    // Same bytes so far, and not one more: a longer target still differs.
+    let mut probe = [0_u8; 1];
+    reader.read(&mut probe).is_ok_and(|read| read == 0)
 }
 
 /// Write beside the target and rename: another session may be mapping the old
@@ -484,6 +512,31 @@ mod tests {
         let err = store_guest_dll(&pin, b"abc").expect_err("wrong hash must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(!guest_dll_cache_dir().join(pin.name).exists());
+    }
+
+    #[test]
+    fn a_seeded_dll_compares_equal_only_on_the_same_bytes() {
+        let dir = std::env::temp_dir().join(format!("wie-holds-exactly-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("probe.dll");
+        std::fs::write(&path, b"abc").expect("write probe");
+        assert!(holds_exactly(&path, b"abc"));
+        assert!(!holds_exactly(&path, b"abd"));
+        assert!(
+            !holds_exactly(&path, b"ab"),
+            "a target with a byte to spare differs"
+        );
+        assert!(
+            !holds_exactly(&path, b"abcd"),
+            "a target that ends early differs"
+        );
+        assert!(!holds_exactly(&dir.join("absent.dll"), b"abc"));
+        // Across the chunk boundary, where a naive prefix compare would stop.
+        let big = vec![7_u8; SEED_COMPARE_CHUNK + 5];
+        std::fs::write(&path, &big).expect("write big probe");
+        assert!(holds_exactly(&path, &big));
+        assert!(!holds_exactly(&path, &big[..SEED_COMPARE_CHUNK]));
+        std::fs::remove_dir_all(&dir).expect("clean temp dir");
     }
 
     #[test]
