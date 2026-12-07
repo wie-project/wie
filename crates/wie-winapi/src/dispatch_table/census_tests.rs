@@ -8,7 +8,7 @@
 //! 1. the soft export census lists in [`names`] (`SOFT_EXPORT_CENSUS`, plus
 //!    `is_winapi_library` / `is_winapi_implemented`),
 //! 2. the per-DLL `*_EXPORTS` lists with their own oracles (`ntdll::NTDL_EXPORTS`,
-//!    `urlmon::URLMON_EXPORTS`, `opengl32::OPENGL32_EXPORT_NAMES`, `wininet`),
+//!    `opengl32::OPENGL32_EXPORT_NAMES`, `wininet`),
 //! 3. `PREPLANTED_SOFT_APIS` / `DYNAMIC_FAKE_APIS` in [`crate::dynamic_apis`],
 //! 4. the per-DLL `dispatch_*` match arms in the handler modules.
 //!
@@ -226,24 +226,17 @@ fn dispatch_soft(
     }
     match library {
         "kernel32.dll" => e(crate::kernel32::dispatch_kernel32_extra(ctx, name)),
-        "ole32.dll" => e(crate::ole32::dispatch_ole32(ctx, name)),
-        "shell32.dll" => e(crate::shell32::dispatch_shell32(ctx, name)),
-        "oleaut32.dll" => e(crate::oleaut32::dispatch_oleaut32(ctx, name)),
+        "shlwapi.dll" => e(crate::shlwapi::dispatch_shlwapi(ctx, name)),
         "user32.dll" => e(crate::user32::dispatch_user32_extra(ctx, name)),
         "gdi32.dll" => e(crate::gdi32::dispatch_gdi32_extra(ctx, name)),
-        "comctl32.dll" => e(crate::comctl32::dispatch_comctl32_extra(ctx, name)),
         "winmm.dll" => e(crate::winmm::dispatch_winmm_extra(ctx, name)),
         "advapi32.dll" => e(crate::advapi32::dispatch_advapi32_extra(ctx, name)),
         "ws2_32.dll" => e(crate::ws2_32::dispatch_ws2(ctx, name)),
-        "crypt32.dll" => e(crate::crypt32::dispatch_crypt32(ctx, name)),
         "msimg32.dll" => e(crate::msimg32::dispatch_msimg32(ctx, name)),
         "imm32.dll" => e(crate::imm32::dispatch_imm32(ctx, name)),
-        "uxtheme.dll" => e(crate::uxtheme::dispatch_uxtheme(ctx, name)),
         "winhttp.dll" => e(crate::winhttp::dispatch_winhttp(ctx, name)),
         "setupapi.dll" | "cfgmgr32.dll" => e(crate::setupapi::dispatch_setupapi(ctx, name)),
-        "dbghelp.dll" | "imagehlp.dll" => e(crate::dbghelp::dispatch_dbghelp(ctx, name)),
         "wininet.dll" => e(crate::wininet::dispatch_wininet(ctx, name)),
-        "urlmon.dll" => e(crate::urlmon::dispatch_urlmon(ctx, name)),
         "ntdll.dll" => e(crate::ntdll::dispatch_ntdll(ctx, name)),
         "opengl32.dll" => e(crate::opengl32::dispatch_opengl32(ctx, name)),
         // dinput8 has two entry points (the `DirectInput8Create` export and the
@@ -342,17 +335,6 @@ fn ntdll_census_names_all_dispatch() {
     assert_all_reachable("ntdll.dll", crate::ntdll::NTDL_EXPORTS);
 }
 
-/// `urlmon` — every export its own oracle reports dispatches.
-#[test]
-fn urlmon_reported_exports_all_dispatch() {
-    let names: Vec<&str> = crate::urlmon::URLMON_EXPORTS
-        .iter()
-        .map(|(export, _)| *export)
-        .collect();
-    assert!(!names.is_empty());
-    assert_all_reachable("urlmon.dll", &names);
-}
-
 /// `wininet` — every export its own oracle reports dispatches.
 #[test]
 fn wininet_reported_exports_all_dispatch() {
@@ -438,33 +420,24 @@ fn every_winapi_library_has_an_oracle_arm() {
     /// Libraries with no soft census list: their exports resolve through the
     /// dense `WinApiId` table, so `is_winapi_implemented`'s early
     /// `resolve_winapi_id` check covers them and the match needs no arm.
-    const DENSE_ONLY: &[&str] = &["d3d9.dll", "version.dll", "comdlg32.dll"];
+    const DENSE_ONLY: &[&str] = &["d3d9.dll", "version.dll"];
 
     /// Libraries whose census lives in their own module rather than in
     /// `names::SOFT_EXPORT_CENSUS`.
-    const MODULE_OWN_CENSUS: &[&str] = &["wininet.dll", "urlmon.dll", "ntdll.dll", "opengl32.dll"];
+    const MODULE_OWN_CENSUS: &[&str] = &["wininet.dll", "ntdll.dll", "opengl32.dll"];
     for library in [
         "kernel32.dll",
         "advapi32.dll",
         "user32.dll",
-        "comctl32.dll",
-        "comdlg32.dll",
         "gdi32.dll",
-        "uxtheme.dll",
         "winmm.dll",
-        "shell32.dll",
-        "ole32.dll",
-        "oleaut32.dll",
+        "shlwapi.dll",
         "ws2_32.dll",
-        "crypt32.dll",
         "msimg32.dll",
         "imm32.dll",
         "setupapi.dll",
         "cfgmgr32.dll",
-        "dbghelp.dll",
-        "imagehlp.dll",
         "wininet.dll",
-        "urlmon.dll",
         "ntdll.dll",
         "opengl32.dll",
         "winhttp.dll",

@@ -10,9 +10,9 @@ pub use decl::{WinApiId, dispatch_winapi_id};
 
 mod names;
 pub use names::{
-    DllLoadPolicy, dll_load_policy, is_hybrid_user_mode_library, is_winapi_implemented,
-    is_winapi_library, parse_dll_overrides, prefers_native_dll, resolve_winapi_id,
-    winapi_id_export,
+    DllLoadPolicy, builtin_export_library, dll_load_policy, is_hybrid_user_mode_library,
+    is_winapi_implemented, is_winapi_library, parse_dll_overrides, prefers_native_dll,
+    resolve_winapi_id, winapi_id_export,
 };
 
 #[cfg(test)]
@@ -27,12 +27,14 @@ use anyhow::{Result, bail};
 /// Number of dense [`WinApiId`] discriminants, i.e. one past the highest one.
 ///
 /// This is the size every discriminant-indexed array (`WINAPI_TRAITS`) needs,
-/// and it is NOT the same as strum's variant count: the enum has two
-/// discriminant holes (109/110, from APIs removed before the appends began),
-/// so `WinApiId::COUNT` is lower. Deriving from the final variant keeps the
+/// and it is NOT the same as strum's variant count: the enum has twelve
+/// discriminant holes (109/110 from APIs removed before the appends began, 146
+/// from the builtin `uxtheme` stub Wine's PE DLL replaced, and nine more from
+/// the builtin `comctl32` handlers Wine's PE DLL replaced), so `WinApiId::COUNT`
+/// is lower. Deriving from the final variant keeps the
 /// alias correct by construction: appending a variant with a higher
 /// discriminant updates this constant with it.
-pub const WINAPI_ID_COUNT: usize = WinApiId::Kernel32Tlsgetvalue.to_u16() as usize + 1;
+pub const WINAPI_ID_COUNT: usize = WinApiId::User32Createdialogindirectparamw.to_u16() as usize + 1;
 
 impl WinApiId {
     /// Discriminant as `u16` (`#[repr(u16)]`).
@@ -47,9 +49,10 @@ impl WinApiId {
     /// Reconstruct from the discriminant.
     ///
     /// Delegates to strum's generated `from_repr` match. This is strictly
-    /// tighter than the old transmute: the two discriminant holes (109/110)
-    /// now return `None` instead of fabricating a value that has no variant —
-    /// previously latent UB that no name resolution could actually reach.
+    /// tighter than the old transmute: the discriminant holes (109/110/146 and
+    /// the nine `comctl32` rows) now return `None` instead of fabricating a
+    /// value that has no variant — previously latent UB that no name resolution
+    /// could actually reach.
     #[must_use]
     pub fn from_u16(raw: u16) -> Option<Self> {
         WinApiId::from_repr(raw)
@@ -74,13 +77,10 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
-    if library.eq_ignore_ascii_case("ole32.dll")
-        && let Some(r) = crate::ole32::dispatch_ole32(ctx, name)?
-    {
-        return Ok(r);
-    }
-    if library.eq_ignore_ascii_case("shell32.dll")
-        && let Some(r) = crate::shell32::dispatch_shell32(ctx, name)?
+    // The shell path/string utilities. Wine's PE `shlwapi.dll` forwards them to
+    // `kernelbase.dll`, which `builtin_export_library` maps back here.
+    if library.eq_ignore_ascii_case("shlwapi.dll")
+        && let Some(r) = crate::shlwapi::dispatch_shlwapi(ctx, name)?
     {
         return Ok(r);
     }
@@ -89,28 +89,13 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
-    if library.eq_ignore_ascii_case("oleaut32.dll")
-        && let Some(r) = crate::oleaut32::dispatch_oleaut32(ctx, name)?
-    {
-        return Ok(r);
-    }
     if library.eq_ignore_ascii_case("ws2_32.dll")
         && let Some(r) = crate::ws2_32::dispatch_ws2(ctx, name)?
     {
         return Ok(r);
     }
-    if library.eq_ignore_ascii_case("crypt32.dll")
-        && let Some(r) = crate::crypt32::dispatch_crypt32(ctx, name)?
-    {
-        return Ok(r);
-    }
     if library.eq_ignore_ascii_case("msimg32.dll")
         && let Some(r) = crate::msimg32::dispatch_msimg32(ctx, name)?
-    {
-        return Ok(r);
-    }
-    if library.eq_ignore_ascii_case("uxtheme.dll")
-        && let Some(r) = crate::uxtheme::dispatch_uxtheme(ctx, name)?
     {
         return Ok(r);
     }
@@ -121,11 +106,6 @@ pub fn dispatch_winapi(
     }
     if library.eq_ignore_ascii_case("gdi32.dll")
         && let Some(r) = crate::gdi32::dispatch_gdi32_extra(ctx, name)?
-    {
-        return Ok(r);
-    }
-    if library.eq_ignore_ascii_case("comctl32.dll")
-        && let Some(r) = crate::comctl32::dispatch_comctl32_extra(ctx, name)?
     {
         return Ok(r);
     }
@@ -145,11 +125,6 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
-    if (library.eq_ignore_ascii_case("dbghelp.dll") || library.eq_ignore_ascii_case("imagehlp.dll"))
-        && let Some(r) = crate::dbghelp::dispatch_dbghelp(ctx, name)?
-    {
-        return Ok(r);
-    }
     // WININET / URLMON — Internet surface (string dispatch, host HTTP).
     if library.eq_ignore_ascii_case("wininet.dll")
         && let Some(r) = crate::wininet::dispatch_wininet(ctx, name)?
@@ -159,11 +134,6 @@ pub fn dispatch_winapi(
     // WINHTTP — SDL2 online-probe surface (fake handles, clean failure).
     if library.eq_ignore_ascii_case("winhttp.dll")
         && let Some(r) = crate::winhttp::dispatch_winhttp(ctx, name)?
-    {
-        return Ok(r);
-    }
-    if library.eq_ignore_ascii_case("urlmon.dll")
-        && let Some(r) = crate::urlmon::dispatch_urlmon(ctx, name)?
     {
         return Ok(r);
     }
@@ -294,7 +264,7 @@ mod tests {
     use strum::EnumCount;
 
     /// Reject anything outside the valid discriminant domain: one past the
-    /// highest variant, the `u16` ceiling, and the two holes left by removed
+    /// highest variant, the `u16` ceiling, and the three holes left by removed
     /// APIs (which the old transmute would have fabricated into invalid enum
     /// values).
     #[test]
@@ -304,6 +274,7 @@ mod tests {
         assert!(WinApiId::from_u16(u16::MAX).is_none());
         assert!(WinApiId::from_u16(109).is_none());
         assert!(WinApiId::from_u16(110).is_none());
+        assert!(WinApiId::from_u16(146).is_none());
         // The strum derive must agree with the wrapper's bounds semantics.
         assert!(WinApiId::from_repr(count).is_none());
         assert!(WinApiId::from_repr(u16::MAX).is_none());
@@ -311,18 +282,23 @@ mod tests {
 
     /// The alias is one past the highest discriminant (the size every
     /// discriminant-indexed array needs) — not the strum variant count, which
-    /// is lower because of the two holes. Both quantities are pinned here so
-    /// an append/renumber/backfill shows up as a test diff.
+    /// is lower because of the holes. Both quantities are pinned here so an
+    /// append/renumber/backfill shows up as a test diff.
     #[test]
     fn count_is_pinned_to_enum() {
-        let last_plus_one = usize::from(WinApiId::Kernel32Tlsgetvalue.to_u16()) + 1;
+        let last_plus_one = usize::from(WinApiId::User32Createdialogindirectparamw.to_u16()) + 1;
         assert_eq!(WINAPI_ID_COUNT, last_plus_one);
-        assert_eq!(WINAPI_ID_COUNT, 514);
-        assert_eq!(WinApiId::COUNT, 512); // 512 variants, two discriminant holes
+        assert_eq!(WINAPI_ID_COUNT, 516);
+        assert_eq!(WinApiId::COUNT, 484); // 484 variants, thirty-two discriminant holes
     }
 
     /// Every discriminant is either a round-trippable variant (its `to_u16`
-    /// reproduces it) or one of the two known holes.
+    /// reproduces it) or one of the thirty-two known holes: 109/110 (removed
+    /// before the appends began), 146 (builtin `uxtheme` replaced by Wine's PE
+    /// DLL), the nine `comctl32` rows Wine's PE DLL replaced, the seven
+    /// `shell32` rows it replaced (`DragAcceptFiles`, the four drag-drop
+    /// queries, `ShellAboutW`, `ShellExecuteW`), and the thirteen `comdlg32`
+    /// rows Wine's PE common dialogs replaced.
     #[test]
     fn discriminant_round_trip() {
         for raw in 0..WINAPI_ID_COUNT {
@@ -330,14 +306,18 @@ mod tests {
             match WinApiId::from_u16(raw) {
                 Some(id) => assert_eq!(id.to_u16(), raw),
                 None => assert!(
-                    raw == 109 || raw == 110,
+                    matches!(
+                        raw,
+                        97 | 109 | 110 | 111 | 130..=135 | 145 | 146 | 151 | 169..=171 | 417
+                            | 418 | 419 | 420 | 421 | 434..=437 | 445 | 446 | 449..=453
+                    ),
                     "unexpected hole at discriminant {raw}"
                 ),
             }
         }
         // The final variant is exactly the highest discriminant.
         let last = u16::try_from(WINAPI_ID_COUNT - 1).expect("count fits u16");
-        assert_eq!(WinApiId::Kernel32Tlsgetvalue.to_u16(), last);
+        assert_eq!(WinApiId::User32Createdialogindirectparamw.to_u16(), last);
     }
 
     /// Coverage: every variant resolves to a name row (id → export), and every
@@ -359,7 +339,7 @@ mod tests {
             assert!(!name.is_empty(), "empty export for {id:?}");
             name_rows += 1;
         }
-        // 505 variants, two alias rows share the User32Getdlgitema id.
+        // One row per variant plus the alias row for `User32Getdlgitema`.
         assert_eq!(name_rows, WinApiId::COUNT);
 
         // Smoke the generated dispatch through its jump table for a spread of
@@ -373,7 +353,6 @@ mod tests {
             (WinApiId::User32Getdlgitema, ("user32.dll", "getdlgitem")),
             (WinApiId::Gdi32Drawtexta, ("user32.dll", "drawtexta")),
             (WinApiId::User32Fillrect, ("user32.dll", "fillrect")),
-            (WinApiId::Comctl32Ordinal17, ("comctl32.dll", "ordinal 17")),
             (WinApiId::WinmmTimegettime, ("winmm.dll", "timegettime")),
             (
                 WinApiId::D3d9Direct3dcreate9,

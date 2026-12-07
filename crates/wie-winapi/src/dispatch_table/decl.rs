@@ -15,7 +15,13 @@
 //! ```
 //!
 //! * The discriminant is explicit and fixed forever; appends use the next free
-//!   number. The two historical holes (109/110) stay empty.
+//!   number. The historical holes (109/110) stay empty; 146 joined them when
+//!   Wine's PE `uxtheme.dll` replaced the builtin `SetWindowTheme` stub,
+//!   97/111/145/151/169–171/418–419 followed when Wine's PE `comctl32.dll`
+//!   replaced the builtin common-controls module,
+//!   417/434–437/445–446 followed when Wine's PE `shell32.dll` replaced the
+//!   builtin shell module, and 130–135/420–421/449–453 followed when Wine's
+//!   PE `comdlg32.dll` replaced the builtin common dialogs.
 //! * The first `"{export}"` is the canonical name row (`winapi_id_export`
 //!   returns it); extra exports emit additional alias rows in the given order.
 //!   `User32Getdlgitema` historically lists the bare `getdlgitem` alias first,
@@ -25,8 +31,7 @@
 //!   `param ctx;` header line below — the macro substitutes it).
 
 use crate::{
-    HandlerContext, WinApiHandlerResult, advapi32, comctl32, comdlg32, d3d9, gdi32, kernel32,
-    shell32, user32, uxtheme, version, winmm,
+    HandlerContext, WinApiHandlerResult, advapi32, d3d9, gdi32, kernel32, user32, version, winmm,
 };
 use anyhow::Result;
 use strum::{EnumCount, FromRepr};
@@ -75,16 +80,16 @@ macro_rules! winapi_ids {
 }
 
 /// Compile-time coverage: the declaration must keep emitting exactly the
-/// configured surface — 512 variants, 514 discriminants (two holes), 513 name
-/// rows (512 variants + the `getdlgitem`/`getdlgitema` alias pair). Dispatch
+/// configured surface — 484 variants, 516 discriminants (thirty-two holes), 485 name
+/// rows (484 variants + the `getdlgitem`/`getdlgitema` alias pair). Dispatch
 /// coverage is exhaustive by construction: the match is generated with one arm
 /// per declaration row, so the compiler rejects any variant without a handler.
 const _: () = {
-    assert!(WinApiId::COUNT == 512, "variant count drifted");
-    assert!(super::WINAPI_ID_COUNT == 514, "discriminant span drifted");
+    assert!(WinApiId::COUNT == 484, "variant count drifted");
+    assert!(super::WINAPI_ID_COUNT == 516, "discriminant span drifted");
     assert!(
-        WINAPI_NAME_ROWS.len() == 513,
-        "name-row count drifted (512 variants + 1 alias)"
+        WINAPI_NAME_ROWS.len() == 485,
+        "name-row count drifted (484 variants + 1 alias)"
     );
 };
 
@@ -189,7 +194,6 @@ winapi_ids! {
     94 Kernel32Initializecriticalsectionandspincount "kernel32.dll" "initializecriticalsectionandspincount" => kernel32::handle_initialize_critical_section_and_spin_count(ctx);
     95 User32Setprocessdpiaware "user32.dll" "setprocessdpiaware" => user32::handle_set_process_dpi_aware(ctx);
     96 User32Trackmouseevent "user32.dll" "trackmouseevent" => user32::handle_track_mouse_event(ctx);
-    97 Comctl32Dllgetversion "comctl32.dll" "dllgetversion" => comctl32::handle_dll_get_version(ctx);
     98 Kernel32Readfile "kernel32.dll" "readfile" => kernel32::handle_read_file(ctx);
     99 Kernel32Writefile "kernel32.dll" "writefile" => kernel32::handle_write_file(ctx);
     100 User32Getcursorpos "user32.dll" "getcursorpos" => user32::handle_get_cursor_pos(ctx);
@@ -201,7 +205,6 @@ winapi_ids! {
     106 User32Enumdisplaydevicesa "user32.dll" "enumdisplaydevicesa" => user32::handle_enum_display_devices_a(ctx);
     107 User32Enumdisplaydevicesw "user32.dll" "enumdisplaydevicesw" => user32::handle_enum_display_devices_w(ctx);
     108 User32Monitorfrompoint "user32.dll" "monitorfrompoint" => user32::handle_monitor_from_point(ctx);
-    111 Comctl32Ordinal17 "comctl32.dll" "ordinal 17" => comctl32::handle_init_common_controls(ctx);
     112 User32Getwindowrect "user32.dll" "getwindowrect" => user32::handle_get_window_rect(ctx);
     113 User32Getdpiforwindow "user32.dll" "getdpiforwindow" => user32::handle_get_dpi_for_window(ctx);
     114 User32Postmessagea "user32.dll" "postmessagea" => user32::handle_post_message_a(ctx);
@@ -220,12 +223,6 @@ winapi_ids! {
     127 User32Getdc "user32.dll" "getdc" => user32::handle_get_dc(ctx);
     128 User32Sendmessagea "user32.dll" "sendmessagea" => user32::handle_send_message_a(ctx);
     129 User32Sendmessagew "user32.dll" "sendmessagew" => user32::handle_send_message_w(ctx);
-    130 Comdlg32Getopenfilenamea "comdlg32.dll" "getopenfilenamea" => comdlg32::handle_get_open_file_name_a(ctx);
-    131 Comdlg32Getopenfilenamew "comdlg32.dll" "getopenfilenamew" => comdlg32::handle_get_open_file_name_w(ctx);
-    132 Comdlg32Getsavefilenamea "comdlg32.dll" "getsavefilenamea" => comdlg32::handle_get_save_file_name_a(ctx);
-    133 Comdlg32Getsavefilenamew "comdlg32.dll" "getsavefilenamew" => comdlg32::handle_get_save_file_name_w(ctx);
-    134 Comdlg32Commdlgextendederror "comdlg32.dll" "commdlgextendederror" => comdlg32::handle_comm_dlg_extended_error(ctx);
-    135 Comdlg32Choosecolora "comdlg32.dll" "choosecolora" => comdlg32::handle_choose_color_a(ctx);
     136 Gdi32Selectobject "gdi32.dll" "selectobject" => gdi32::handle_select_object(ctx);
     137 Gdi32Gettextextentpoint32a "gdi32.dll" "gettextextentpoint32a" => gdi32::handle_get_text_extent_point_32_a(ctx);
     138 Gdi32Gettextextentpoint32w "gdi32.dll" "gettextextentpoint32w" => gdi32::handle_get_text_extent_point_32_w(ctx);
@@ -235,13 +232,10 @@ winapi_ids! {
     142 Kernel32Setcurrentdirectoryw "kernel32.dll" "setcurrentdirectoryw" => kernel32::handle_set_current_directory_w(ctx);
     143 User32Loadimagea "user32.dll" "loadimagea" => user32::handle_load_image_a(ctx);
     144 User32Loadimagew "user32.dll" "loadimagew" => user32::handle_load_image_w(ctx);
-    145 Comctl32Initcommoncontrolsex "comctl32.dll" "initcommoncontrolsex" => comctl32::handle_init_common_controls_ex(ctx);
-    146 UxthemeSetwindowtheme "uxtheme.dll" "setwindowtheme" => uxtheme::handle_set_window_theme(ctx);
     147 User32Setwindowlongptrw "user32.dll" "setwindowlongptrw" => user32::handle_set_window_long_ptr_w(ctx);
     148 User32Getwindowlongptra "user32.dll" "getwindowlongptra" => user32::handle_get_window_long_ptr_a(ctx);
     149 User32Getwindowlongptrw "user32.dll" "getwindowlongptrw" => user32::handle_get_window_long_ptr_w(ctx);
     150 Gdi32Getobjecta "gdi32.dll" "getobjecta" => gdi32::handle_get_object_a(ctx);
-    151 Comctl32ImagelistCreate "comctl32.dll" "imagelist_create" => comctl32::handle_image_list_create(ctx);
     152 Gdi32Createcompatibledc "gdi32.dll" "createcompatibledc" => gdi32::handle_create_compatible_dc(ctx);
     153 Gdi32Createdibsection "gdi32.dll" "createdibsection" => gdi32::handle_create_dib_section(ctx);
     154 Gdi32Createcompatiblebitmap "gdi32.dll" "createcompatiblebitmap" => gdi32::handle_create_compatible_bitmap(ctx);
@@ -259,9 +253,6 @@ winapi_ids! {
     166 Gdi32Patblt "gdi32.dll" "patblt" => gdi32::handle_pat_blt(ctx);
     167 Gdi32Getpixel "gdi32.dll" "getpixel" => gdi32::handle_get_pixel(ctx);
     168 Gdi32Deletedc "gdi32.dll" "deletedc" => gdi32::handle_delete_dc(ctx);
-    169 Comctl32ImagelistAddmasked "comctl32.dll" "imagelist_addmasked" => comctl32::handle_image_list_add_masked(ctx);
-    170 Comctl32ImagelistSetbkcolor "comctl32.dll" "imagelist_setbkcolor" => comctl32::handle_image_list_set_bk_color(ctx);
-    171 Comctl32ImagelistDestroy "comctl32.dll" "imagelist_destroy" => comctl32::handle_image_list_destroy(ctx);
     172 Gdi32Deleteobject "gdi32.dll" "deleteobject" => gdi32::handle_delete_object(ctx);
     173 User32Destroyicon "user32.dll" "destroyicon" => user32::handle_destroy_icon(ctx);
     174 User32Iswindow "user32.dll" "iswindow" => user32::handle_is_window(ctx);
@@ -507,11 +498,6 @@ winapi_ids! {
     414 Gdi32Createfontindirectw "gdi32.dll" "createfontindirectw" => gdi32::handle_create_font_indirect_w(ctx);
     415 User32Loadiconw "user32.dll" "loadiconw" => user32::handle_load_icon_w(ctx);
     416 User32Loadcursorw "user32.dll" "loadcursorw" => user32::handle_load_cursor_w(ctx);
-    417 Shell32Dragacceptfiles "shell32.dll" "dragacceptfiles" => shell32::handle_drag_accept_files(ctx);
-    418 Comctl32Createstatuswindowa "comctl32.dll" "createstatuswindowa" => comctl32::handle_create_status_window_a(ctx);
-    419 Comctl32Createstatuswindoww "comctl32.dll" "createstatuswindoww" => comctl32::handle_create_status_window_w(ctx);
-    420 Comdlg32Getfiletitlea "comdlg32.dll" "getfiletitlea" => comdlg32::handle_get_file_title_a(ctx);
-    421 Comdlg32Getfiletitlew "comdlg32.dll" "getfiletitlew" => comdlg32::handle_get_file_title_w(ctx);
     422 User32Getwindowtextlengtha "user32.dll" "getwindowtextlengtha" => user32::handle_get_window_text_length_a(ctx);
     423 User32Getwindowtextlengthw "user32.dll" "getwindowtextlengthw" => user32::handle_get_window_text_length_w(ctx);
     424 User32Getwindowplacement "user32.dll" "getwindowplacement" => user32::handle_get_window_placement(ctx);
@@ -524,10 +510,6 @@ winapi_ids! {
     431 User32Loadmenua "user32.dll" "loadmenua" => user32::handle_load_menu_a(ctx);
     432 User32Loadmenuw "user32.dll" "loadmenuw" => user32::handle_load_menu_w(ctx);
     433 User32Isclipboardformatavailable "user32.dll" "isclipboardformatavailable" => crate::clipboard::handle_is_clipboard_format_available(ctx);
-    434 Shell32Dragqueryfilew "shell32.dll" "dragqueryfilew" => user32::handle_drag_query_file_w(ctx);
-    435 Shell32Dragqueryfilea "shell32.dll" "dragqueryfilea" => user32::handle_drag_query_file_a(ctx);
-    436 Shell32Dragquerypoint "shell32.dll" "dragquerypoint" => user32::handle_drag_query_point(ctx);
-    437 Shell32Dragfinish "shell32.dll" "dragfinish" => user32::handle_drag_finish(ctx);
     438 Kernel32Locallock "kernel32.dll" "locallock" => kernel32::handle_local_lock(ctx);
     439 Kernel32Localunlock "kernel32.dll" "localunlock" => kernel32::handle_local_unlock(ctx);
     440 Kernel32Gettimeformatw "kernel32.dll" "gettimeformatw" => kernel32::handle_get_time_format_w(ctx);
@@ -535,15 +517,8 @@ winapi_ids! {
     442 User32Getdlgitemint "user32.dll" "getdlgitemint" => user32::handle_get_dlg_item_int(ctx);
     443 User32Setdlgitemint "user32.dll" "setdlgitemint" => user32::handle_set_dlg_item_int(ctx);
     444 User32Senddlgitemmessagew "user32.dll" "senddlgitemmessagew" => user32::handle_send_dlg_item_message_w(ctx);
-    445 Shell32Shellaboutw "shell32.dll" "shellaboutw" => shell32::handle_shell_about_w(ctx);
-    446 Shell32Shellexecutew "shell32.dll" "shellexecutew" => shell32::handle_shell_execute_w(ctx);
     447 User32Callwindowproca "user32.dll" "callwindowproca" => user32::handle_call_window_proc_a(ctx);
     448 User32Callwindowprocw "user32.dll" "callwindowprocw" => user32::handle_call_window_proc_w(ctx);
-    449 Comdlg32Findtextw "comdlg32.dll" "findtextw" => comdlg32::handle_find_text_w(ctx);
-    450 Comdlg32Replacetextw "comdlg32.dll" "replacetextw" => comdlg32::handle_replace_text_w(ctx);
-    451 Comdlg32Choosefontw "comdlg32.dll" "choosefontw" => comdlg32::handle_choose_font_w(ctx);
-    452 Comdlg32Printdlgw "comdlg32.dll" "printdlgw" => comdlg32::handle_print_dlg_w(ctx);
-    453 Comdlg32Pagesetupdlgw "comdlg32.dll" "pagesetupdlgw" => comdlg32::handle_page_setup_dlg_w(ctx);
     454 Gdi32Startdocw "gdi32.dll" "startdocw" => gdi32::handle_start_doc_w(ctx);
     455 Gdi32Startpage "gdi32.dll" "startpage" => gdi32::handle_start_page(ctx);
     456 Gdi32Endpage "gdi32.dll" "endpage" => gdi32::handle_end_page(ctx);
@@ -604,4 +579,6 @@ winapi_ids! {
     511 Kernel32Getsystemtime "kernel32.dll" "getsystemtime" => kernel32::handle_get_system_time(ctx);
     512 User32Showcursor "user32.dll" "showcursor" => user32::handle_show_cursor(ctx);
     513 Kernel32Tlsgetvalue "kernel32.dll" "tlsgetvalue" => kernel32::handle_tls_get_value(ctx);
+    514 User32Createdialogindirectparama "user32.dll" "createdialogindirectparama" => user32::handle_create_dialog_indirect_param_a(ctx);
+    515 User32Createdialogindirectparamw "user32.dll" "createdialogindirectparamw" => user32::handle_create_dialog_indirect_param_w(ctx);
 }
