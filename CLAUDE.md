@@ -152,7 +152,7 @@ counts in-crate test modules too (`jit/tests/**`, `mem/tests.rs`):
 | --- | --- | --- | --- |
 | `wie-cpu` | **145** | 23 | Yes — `unsafe_code = "deny"`, re-permitted per file (`#![allow(unsafe_code)]` in the 10 JIT/memory files) or per item (`#[expect(unsafe_code)]`, 36) |
 | `wie-cli` | 43 | 3 | Yes — all annotated (`#[expect(unsafe_code)]`) |
-| `wie-winapi` | 17 | 4 | Yes — all annotated (`#[expect(unsafe_code)]`, one `#[allow]`) |
+| `wie-winapi` | **33** | 6 | Yes — all annotated (`#[expect(unsafe_code)]`, one `#[allow]`) |
 | `wie-pe` | 0 | 0 | n/a |
 | `wie-runtime` | 0 | 0 | n/a |
 
@@ -161,10 +161,12 @@ legitimate home for `unsafe`; the biggest single files are
 `jit/trampolines.rs` 38, `jit/lower/mem.rs` 19, `mem/arena.rs` 16,
 `jit/fast_api.rs` 13, `jit/lower/tlb.rs` 10. `wie-cli`'s 43 are `gui/print.rs`
 36, `gui/app/native_dialog.rs` 5, `commands/run.rs` 2 — almost entirely macOS
-AppKit FFI for the print and page-setup panels. `wie-winapi`'s 17 are
-`console/host_term.rs` 9, `kernel32/sync.rs` 6, `ucrt/stdio.rs` 1,
-`dispatch_table/mod.rs` 1. (`gui/menu_bar.rs` and `gui/present_wgpu.rs` mention
-the word `unsafe` only in doc comments asserting they contain none.)
+AppKit FFI for the print and page-setup panels. `wie-winapi`'s 33 are
+`console/host_term.rs` 10, `opengl32_render/neon.rs` 10, `kernel32/sync.rs` 6,
+`opengl32_render/raster.rs` 5, `dispatch_table/mod.rs` 1, `dll_loader.rs` 1
+(that one maps a DLL with `memmap2` rather than reading it whole).
+(`gui/menu_bar.rs` and `gui/present_wgpu.rs` mention the word `unsafe` only in
+doc comments asserting they contain none.)
 
 Recount with, from the repo root:
 
