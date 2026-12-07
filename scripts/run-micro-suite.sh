@@ -211,7 +211,8 @@ run_suite() {
     # GUI pump demos: persistent message loops, exercised with full window
     # semantics by the wie-runtime::micro_gui_window integration tests instead
     # (a CLI run here would just hit the slice watchdog).
-    "gui_blit.exe" "gui_control.exe" "gui_d3d9.exe" "gui_demo.exe"
+    "gui_blit.exe" "gui_control.exe" "gui_d3d9.exe" "gui_d3d9_tex.exe"
+    "gui_d3d9_depth.exe" "gui_demo.exe"
     "gui_dialog.exe" "gui_edit.exe" "gui_menu.exe" "gui_text.exe"
     "notepad_smoke.exe"
     # Need outbound network / a live HTTP peer; environment-dependent.
