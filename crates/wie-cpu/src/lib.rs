@@ -223,6 +223,55 @@ pub enum CpuError {
     Win32(u32, &'static str),
 }
 
+/// Process-wide request that every engine leave guest code.
+///
+/// The runtime sets it when one thread must have the others out of guest code
+/// before it proceeds — today only `ExitProcess`, which may not run the
+/// process-detach notifications while a peer still executes. A cooperative stop
+/// is otherwise only observed at a quantum boundary, and one quantum is
+/// `instruction_budget` instructions (20 M): milliseconds under the VM, whose
+/// preemption slice cuts a run every 10 ms, but seconds under the JIT and the
+/// iced interpreter in a debug build, which is why waiting for the boundary
+/// alone was not enough.
+///
+/// Engines poll it inside [`CpuEngine::run_until_stop`] at a coarse checkpoint
+/// ([`STOP_POLL_INSNS`]), so the load is once per that many retired guest
+/// instructions and never on the per-block or per-instruction path. A run that
+/// ends on the request returns the same no-hit outcome a budget expiry does:
+/// the caller's quantum loop then re-enters, observes the stop on activation,
+/// and finishes the thread.
+#[derive(Debug, Clone, Default)]
+pub struct StopSignal(Arc<AtomicBool>);
+
+impl StopSignal {
+    /// A signal nobody has requested yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask every engine polling this signal to end its current quantum.
+    pub fn request(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether a stop was requested.
+    #[must_use]
+    pub fn is_requested(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Guest instructions one engine may retire between two [`StopSignal`] polls.
+///
+/// The checkpoint granularity for the stop above, and the reason that stop
+/// costs the hot path nothing: between polls the dispatcher pays one counter
+/// compare, and the single atomic load happens only once per this many retired
+/// instructions — so the compiled chain and the native self-loop carry no check
+/// at all. 64 Ki instructions is ~0.1 ms of JIT time and ~60 ms even for the
+/// debug-built dispatcher, i.e. far inside the exit's tolerance.
+pub const STOP_POLL_INSNS: usize = 1 << 16;
+
 /// Outcome of running until a code hook or stop condition.
 #[derive(Debug, Clone, Copy)]
 pub struct RunUntilHook {
@@ -339,6 +388,15 @@ pub trait CpuEngine: Send {
         hook_end: u64,
         stop_bitmap: std::sync::Arc<[u8]>,
     ) -> Result<(), CpuError>;
+
+    /// Install the process-wide [`StopSignal`] this engine polls to end a
+    /// quantum early (see [`STOP_POLL_INSNS`]).
+    ///
+    /// A second call rather than a parameter of [`Self::install_runtime_hooks`]
+    /// because the signal is owned by the WinAPI state, which the runtime builds
+    /// *after* the hooks. The engine keeps it independently of the hook window,
+    /// so the two installs may come in either order.
+    fn install_stop_signal(&mut self, _stop_signal: StopSignal) {}
 
     /// Configure JIT direct-UCRT / heap fast path (no-op for non-JIT backends).
     fn configure_jit_fast_path(&mut self, _cfg: JitFastPathConfig) {}
@@ -633,6 +691,9 @@ impl CpuEngine for Box<dyn CpuEngine> {
         stop_bitmap: std::sync::Arc<[u8]>,
     ) -> Result<(), CpuError> {
         (**self).install_runtime_hooks(hook_begin, hook_end, stop_bitmap)
+    }
+    fn install_stop_signal(&mut self, stop_signal: StopSignal) {
+        (**self).install_stop_signal(stop_signal);
     }
     fn configure_jit_fast_path(&mut self, cfg: JitFastPathConfig) {
         (**self).configure_jit_fast_path(cfg);

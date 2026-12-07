@@ -139,6 +139,7 @@ impl JitCpu {
             chain_watermark: 0,
             seen_invalidate_gen: 0,
             region_probe: RegionProbe::default(),
+            stop_signal: None,
         }
     }
 
@@ -161,6 +162,7 @@ impl JitCpu {
             chain_watermark: 0,
             seen_invalidate_gen: 0,
             region_probe: RegionProbe::default(),
+            stop_signal: None,
         }
     }
 

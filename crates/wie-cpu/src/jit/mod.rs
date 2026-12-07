@@ -83,6 +83,10 @@ pub struct JitCpu {
     /// formation work; a second guest thread repeating an attempt costs a fold,
     /// not correctness.
     pub(crate) region_probe: pipeline::RegionProbe,
+    /// Process-wide "leave guest code" request the run loop polls at its
+    /// interrupt checkpoint (see [`crate::StopSignal`]). `None` until the
+    /// runtime installs it.
+    pub(crate) stop_signal: Option<crate::StopSignal>,
 }
 
 // SAFETY: Arc<JitShared> is Send + Sync (via unsafe impl above).
