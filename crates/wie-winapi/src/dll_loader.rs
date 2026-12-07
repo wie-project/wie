@@ -47,6 +47,9 @@ pub struct ExportForward {
 /// Windows aligns image bases to 64 KiB.
 const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
 
+/// `IMAGE_FILE_RELOCS_STRIPPED`: the image may only load at its preferred base.
+const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
+
 /// Base address for real loaded module handles (above fake handle range).
 pub const REAL_MODULE_HANDLE_BASE: u64 = 0x0000_0000_6f00_0000;
 
@@ -307,13 +310,22 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
                     }
                 }
             }
-
-            // Only store non-zero function RVAs for ordinal lookup
-            // (forwarders are stored with RVA 0 and handled separately).
-            if function_rva != 0 {
-                by_ordinal.insert(ordinal, function_rva);
-            }
         }
+    }
+
+    // The ordinal map covers EVERY ordinal, not just the named ones: Wine's
+    // `comctl32.dll` exports its MRU entry points (`#151`–`#157`, the ones
+    // `SHAddToRecentDocs` delay-loads) by ordinal alone, and an ordinal import
+    // must resolve against them. Forwarders are stored with RVA 0 and handled
+    // separately, so only real addresses are inserted.
+    for (index, address) in address_table.iter().enumerate() {
+        if *address == 0 || is_forward(*address) {
+            continue;
+        }
+        let ordinal = u16::try_from(ordinal_base)
+            .unwrap_or(0)
+            .wrapping_add(u16::try_from(index).unwrap_or(0));
+        by_ordinal.insert(ordinal, *address);
     }
 
     Ok(DllExports {
@@ -424,11 +436,10 @@ fn search_directories(
 
 /// What [`search_directories_cached`]'s answer depends on.
 ///
-/// Every input `search_directories` reads: the executable's guest path, both
+/// Every input `search_directories` reads: the executable's guest path and both
 /// volume roots (the `C:` root falls back to the global app-data bottle, which
-/// is process-constant), and the pick-mount generation, because
-/// `guest_path_to_host` consults that registry before the volume roots.
-type SearchDirsKey = (String, Option<PathBuf>, Option<PathBuf>, u64);
+/// is process-constant).
+type SearchDirsKey = (String, Option<PathBuf>, Option<PathBuf>);
 
 /// The last computed search-directory list and the key it was computed for.
 ///
@@ -459,12 +470,10 @@ fn search_directories_cached(
     // Compare against the stored key without building a new one: allocating the
     // key here would put back three allocations per call, and allocations are
     // most of what this stage is. A new key is only built on a miss.
-    let generation = crate::vfs::pick_mount::generation();
     if let Some((cached_key, dirs)) = cache.as_ref()
         && cached_key.0 == main_module_path
         && cached_key.1 == volumes.bottle_root
         && cached_key.2 == volumes.drive_d_root
-        && cached_key.3 == generation
     {
         return Arc::clone(dirs);
     }
@@ -474,7 +483,6 @@ fn search_directories_cached(
             main_module_path.to_owned(),
             volumes.bottle_root.clone(),
             volumes.drive_d_root.clone(),
-            generation,
         ),
         Arc::clone(&dirs),
     ));
@@ -600,11 +608,18 @@ pub fn apply_relocations(
     let reloc_dir = header
         .data_directories
         .get_base_relocation_table()
-        .context("no base relocation directory")?;
-
-    if reloc_dir.virtual_address == 0 || reloc_dir.size == 0 {
-        bail!("DLL has no relocation table; cannot load at a different base");
-    }
+        .filter(|dir| dir.virtual_address != 0 && dir.size != 0);
+    let Some(reloc_dir) = reloc_dir else {
+        // An absent or empty relocation directory means 0 fixups: an image
+        // whose code and data are all RIP-relative needs none, so the linker
+        // emits no `.reloc` and leaves IMAGE_FILE_RELOCS_STRIPPED clear — the
+        // image *is* relocatable, there is simply nothing to patch. A stripped
+        // image is the one that has to stay at its preferred base.
+        if pe.header.coff_header.characteristics & IMAGE_FILE_RELOCS_STRIPPED != 0 {
+            bail!("DLL has relocations stripped; cannot load at a different base");
+        }
+        return Ok(());
+    };
 
     // Map the relocation data from file offsets.
     let reloc_offset = rva_to_file_offset(pe, reloc_dir.virtual_address)
@@ -1486,5 +1501,83 @@ mod cache_tests {
             Some(app.join("plugin.dll")),
             "a DLL created between two lookups must be found by the second"
         );
+    }
+}
+
+#[cfg(test)]
+mod relocation_tests {
+    //! The relocation gate. A DLL whose code and data are all RIP-relative
+    //! ships no base relocation directory at all — 0 fixups, so it loads
+    //! anywhere. Only a genuinely stripped image must stay at its preferred
+    //! base. `msvcp140_codecvt_ids.dll` is the real case.
+
+    use super::{IMAGE_FILE_RELOCS_STRIPPED, apply_relocations};
+    use anyhow::Result;
+
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    const PE32_PLUS_MAGIC: u16 = 0x020b;
+    /// Offset of the PE header: past the DOS stub, which goblin requires to be
+    /// non-empty.
+    const PE_HEADER_OFFSET: usize = 0x80;
+    const COFF_HEADER_SIZE: usize = 20;
+    /// Standard fields + PE32+ windows fields + 16 data directories.
+    const OPTIONAL_HEADER_SIZE: usize = 0xf0;
+    const DATA_DIRECTORY_COUNT: u32 = 16;
+    const BASE_RELOCATION_TABLE_INDEX: usize = 5;
+    const SECTION_HEADER_SIZE: usize = 40;
+
+    /// A minimal one-section PE32+ image whose base relocation directory reads
+    /// `reloc_dir = (virtual_address, size)`.
+    fn synthetic_pe(characteristics: u16, reloc_dir: (u32, u32)) -> Vec<u8> {
+        let coff = PE_HEADER_OFFSET + 4; // "PE\0\0", then the COFF header
+        let optional = coff + COFF_HEADER_SIZE;
+        let mut bytes = vec![0_u8; optional + OPTIONAL_HEADER_SIZE + SECTION_HEADER_SIZE];
+
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&(PE_HEADER_OFFSET as u32).to_le_bytes());
+        bytes[PE_HEADER_OFFSET..coff].copy_from_slice(b"PE\0\0");
+        bytes[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        bytes[coff + 2..coff + 4].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&(OPTIONAL_HEADER_SIZE as u16).to_le_bytes());
+        bytes[coff + 18..coff + 20].copy_from_slice(&characteristics.to_le_bytes());
+
+        bytes[optional..optional + 2].copy_from_slice(&PE32_PLUS_MAGIC.to_le_bytes());
+        bytes[optional + 108..optional + 112].copy_from_slice(&DATA_DIRECTORY_COUNT.to_le_bytes());
+        let dir = optional + 112 + BASE_RELOCATION_TABLE_INDEX * 8;
+        bytes[dir..dir + 4].copy_from_slice(&reloc_dir.0.to_le_bytes());
+        bytes[dir + 4..dir + 8].copy_from_slice(&reloc_dir.1.to_le_bytes());
+
+        let section = optional + OPTIONAL_HEADER_SIZE;
+        bytes[section..section + 5].copy_from_slice(b".text");
+        bytes
+    }
+
+    /// Relocate the synthetic image away from whatever base it claims.
+    fn relocate(bytes: &[u8]) -> Result<()> {
+        let pe = goblin::pe::PE::parse(bytes).expect("the synthetic image must parse");
+        let mut image = bytes.to_vec();
+        apply_relocations(&pe, bytes, &mut image, 0x1000)
+    }
+
+    #[test]
+    fn an_absent_relocation_directory_loads_at_any_base() {
+        // No `.reloc` and RELOCS_STRIPPED clear: nothing to fix up, so the
+        // image is free to move. This is the `codecvt_ids` shape.
+        assert!(relocate(&synthetic_pe(IMAGE_FILE_DLL, (0, 0))).is_ok());
+        // A directory that is present but empty reaches the code by a different
+        // door — goblin only drops the all-zero entry — and must answer the
+        // same.
+        assert!(relocate(&synthetic_pe(IMAGE_FILE_DLL, (0x1000, 0))).is_ok());
+    }
+
+    #[test]
+    fn a_stripped_image_is_still_refused() {
+        let err = relocate(&synthetic_pe(
+            IMAGE_FILE_DLL | IMAGE_FILE_RELOCS_STRIPPED,
+            (0, 0),
+        ))
+        .expect_err("a stripped image cannot be relocated");
+        assert!(err.to_string().contains("relocations stripped"), "{err}");
     }
 }

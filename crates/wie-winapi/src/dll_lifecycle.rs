@@ -276,11 +276,22 @@ pub(crate) fn finish_load(
     mains: &[StaticDllMain],
     handle: u64,
 ) -> Result<WinApiHandlerResult> {
+    finish_load_as(ctx, mains, handle, handle)
+}
+
+/// [`finish_load`] answering `return_value` instead of the module handle — what
+/// a load that exists to resolve one export (`ResolveDelayLoadedAPI`) needs.
+pub(crate) fn finish_load_as(
+    ctx: &mut HandlerContext<'_>,
+    mains: &[StaticDllMain],
+    handle: u64,
+    return_value: u64,
+) -> Result<WinApiHandlerResult> {
     if handle == 0 {
         forget_attaches(ctx.state, mains);
     }
     let Some(module) = key_of_handle(ctx.state, handle).filter(|_| !mains.is_empty()) else {
-        return run_locked(ctx, Vec::new(), handle);
+        return run_locked(ctx, Vec::new(), return_value);
     };
     let lifecycle = &mut ctx.state.module_state.lifecycle;
     lifecycle.next_token += 1;
@@ -307,7 +318,7 @@ pub(crate) fn finish_load(
         target: host_api(ctx.state, LOAD_FAILED_OP)?,
         token,
     };
-    tail_call(ctx, &calls, handle, failure)
+    tail_call(ctx, &calls, return_value, failure)
 }
 
 /// Routine export: every attach call of load `RCX` succeeded.
