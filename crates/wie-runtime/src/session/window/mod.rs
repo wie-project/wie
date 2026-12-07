@@ -185,6 +185,18 @@ impl GuestHandle {
         state.try_window_state()?.status_bar_part_text(hwnd, part)
     }
 
+    /// The child control of `dialog` whose id is `id` (`GetDlgItem`'s lookup).
+    ///
+    /// Read by the GUI micro-tests so a test can find a dialog button by its
+    /// `IDOK`/`IDCANCEL` id instead of by a caption the guest localizes. Same
+    /// locking note as [`Self::edit_selection`]: test-only observation accessor,
+    /// so it takes the big lock rather than mirroring the record.
+    #[must_use]
+    pub fn dialog_item(&self, dialog: u64, id: u16) -> Option<u64> {
+        let state = self.lock_state()?;
+        state.try_window_state()?.dialog_child(dialog, id)
+    }
+
     /// Whether frame timing instrumentation is active (lock-free gate).
     #[must_use]
     pub fn frame_timing_enabled(&self) -> bool {
@@ -758,66 +770,12 @@ impl GuestHandle {
         tree
     }
 
-    /// Set the host file-dialog bridge — called by the `GetOpenFileNameA/W`
-    /// / `GetSaveFileNameA/W` handlers (under [`wie_winapi::FileDialogPolicy::Interactive`])
-    /// with the request built from the guest's `OPENFILENAME`; the returned
-    /// pick's HOST path is written back into the guest buffer.
-    ///
-    /// Mirrors [`Self::set_message_box_bridge`]: the GUI presenter registers
-    /// the native-panel callback (rfd NSOpenPanel/NSSavePanel) here once at
-    /// startup, and the guest thread invokes it from the handler. The callback
-    /// blocks until the user picks (the guest thread parks inside the
-    /// handler), which is dialog semantics. The handler confines the returned
-    /// host path to a guest volume at accept — a pick outside the bottle
-    /// cancels. When no bridge is registered the handlers keep the in-app
-    /// emulated dialog, so headless runs and `trace` never hang.
-    pub fn set_file_dialog_bridge(&self, cb: wie_winapi::port::FileDialogBridge) {
-        if let Some(mut state) = self.lock_state() {
-            state.window_state().file_dialog_bridge = Some(cb);
-        }
-    }
-
-    /// Set the host print-dialog bridge — called by the `PrintDlgW` handler
-    /// (under [`wie_winapi::PrintDialogPolicy::Interactive`]) with the
-    /// request seeded from the guest's `PRINTDLG`/DEVMODE; the returned
-    /// pick's settings are written back into the guest `PRINTDLG`.
-    ///
-    /// Mirrors [`Self::set_file_dialog_bridge`]: the GUI presenter registers
-    /// the native-panel callback (macOS NSPrintPanel) here once at startup,
-    /// and the guest thread invokes it from the handler. The callback blocks
-    /// until the user picks (the guest thread parks inside the handler),
-    /// which is dialog semantics. When no bridge is registered the handler
-    /// cancels, so headless runs and `trace` never hang.
-    pub fn set_print_dialog_bridge(&self, cb: wie_winapi::port::PrintDialogBridge) {
-        if let Some(mut state) = self.lock_state() {
-            state.window_state().print_dialog_bridge = Some(cb);
-        }
-    }
-
-    /// Set the host page-setup bridge — called by the `PageSetupDlgW` handler
-    /// (under [`wie_winapi::PageSetupDialogPolicy::Interactive`]) with the
-    /// request seeded from the guest's `PAGESETUPDLG`/DEVMODE; the returned
-    /// pick's paper/orientation are written back into the guest
-    /// `PAGESETUPDLG`.
-    ///
-    /// Mirrors [`Self::set_print_dialog_bridge`]: the GUI presenter registers
-    /// the native-panel callback (macOS NSPageLayout) here once at startup,
-    /// and the guest thread invokes it from the handler. The callback blocks
-    /// until the user picks (the guest thread parks inside the handler),
-    /// which is dialog semantics. When no bridge is registered the handler
-    /// cancels, so headless runs and `trace` never hang.
-    pub fn set_page_setup_dialog_bridge(&self, cb: wie_winapi::port::PageSetupDialogBridge) {
-        if let Some(mut state) = self.lock_state() {
-            state.window_state().page_setup_dialog_bridge = Some(cb);
-        }
-    }
-
     /// Set the host print-operation bridge — called by the gdi32 `EndDoc`
     /// handler (with the completed [`wie_winapi::PrintJobRequest`], pages
     /// moved in) to run the native print pipeline (macOS NSPrintOperation);
     /// the returned success flag becomes the `EndDoc` return value.
     ///
-    /// Mirrors [`Self::set_print_dialog_bridge`]: the GUI presenter registers
+    /// The GUI presenter registers
     /// the native-operation callback here once at startup, and the guest
     /// thread invokes it from the handler. The callback blocks until the
     /// operation finishes (the guest thread parks inside the handler), which

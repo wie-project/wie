@@ -1,6 +1,7 @@
 //! The dialog item accessors: `GetDlgItemA/W`, `GetDlgItemTextA/W`,
-//! `SetDlgItemTextA/W`, `GetDlgItemInt`, `SetDlgItemInt` and
-//! `SendDlgItemMessageW`.
+//! `SetDlgItemTextA/W`, `GetDlgItemInt`, `SetDlgItemInt`,
+//! `SendDlgItemMessageA/W`, and the check-state trio
+//! `CheckDlgButton`/`IsDlgButtonChecked`/`CheckRadioButton`.
 
 use crate::gdi32::{ArgReg, read_arg};
 use anyhow::{Context, Result};
@@ -34,17 +35,13 @@ fn handle_get_dlg_item_impl(
     ctx.finish(child)
 }
 
-/// Find a dialog's child control by id (control ids live in `menu_handle`).
+/// Find a dialog's child control by id (`WindowState::dialog_child` owns the
+/// control-id relation).
 fn get_dlg_item(state: &WinApiState, dialog_hwnd: u64, id: u16) -> u64 {
     state
         .try_window_state()
-        .and_then(|ws| {
-            ws.windows.iter().find(|w| {
-                w.parent_handle == crate::handles::Hwnd::from(dialog_hwnd)
-                    && w.menu_handle == u64::from(id)
-            })
-        })
-        .map_or(0, |w| w.handle.as_u64())
+        .and_then(|ws| ws.dialog_child(dialog_hwnd, id))
+        .unwrap_or(0)
 }
 
 /// Handles `USER32.dll!GetDlgItemTextA`.
@@ -261,17 +258,37 @@ fn parse_dlg_item_int(text: &str, signed: bool) -> (u32, bool) {
 /// dispatch as `SendMessageW` (guest WndProc bridge or host-side control
 /// handling). Returns 0 when the item does not exist.
 pub fn handle_send_dlg_item_message_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    send_dlg_item_message(ctx, true, "SendDlgItemMessageW")
+}
+
+/// Handles `USER32.dll!SendDlgItemMessageA`.
+pub fn handle_send_dlg_item_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    send_dlg_item_message(ctx, false, "SendDlgItemMessageA")
+}
+
+/// Shared `SendDlgItemMessageA/W`: resolve the `id` to the dialog's child, then
+/// route the message through the same `SendMessage` path the direct call uses.
+///
+/// `unicode` only selects the message's string contract for the bridged
+/// control/WndProc — Wine's ANSI dialogs (e.g. the Find dialog, which
+/// `comdlg32` creates through `CreateDialogIndirectParamA`) address their
+/// controls with it.
+fn send_dlg_item_message(
+    ctx: &mut HandlerContext<'_>,
+    unicode: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let dialog_hwnd = read_arg(engine, ArgReg::Rcx, "SendDlgItemMessageW")?;
-    let id_raw = read_arg(engine, ArgReg::Rdx, "SendDlgItemMessageW")?;
-    let message_raw = read_arg(engine, ArgReg::R8, "SendDlgItemMessageW")?;
-    let word_parameter = read_arg(engine, ArgReg::R9, "SendDlgItemMessageW")?;
+    let dialog_hwnd = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let id_raw = read_arg(engine, ArgReg::Rdx, api_name)?;
+    let message_raw = read_arg(engine, ArgReg::R8, api_name)?;
+    let word_parameter = read_arg(engine, ArgReg::R9, api_name)?;
     let rsp = engine
         .read_rsp()
-        .context("failed to read RSP for SendDlgItemMessageW")?;
+        .with_context(|| format!("failed to read RSP for {api_name}"))?;
     let long_parameter = read_u64(engine, rsp.wrapping_add(0x28))
-        .context("failed to read 5th arg for SendDlgItemMessageW")?;
+        .with_context(|| format!("failed to read 5th arg for {api_name}"))?;
     let id = u16::try_from(id_raw & u64::from(u32::MAX)).unwrap_or(0);
 
     let child = get_dlg_item(state, dialog_hwnd, id);
@@ -283,17 +300,90 @@ pub fn handle_send_dlg_item_message_w(ctx: &mut HandlerContext<'_>) -> Result<Wi
     // SendMessage path (it reads the four message arguments from registers).
     engine
         .write_rcx(child)
-        .context("failed to write RCX for SendDlgItemMessageW")?;
+        .with_context(|| format!("failed to write RCX for {api_name}"))?;
     engine
         .write_rdx(message_raw)
-        .context("failed to write RDX for SendDlgItemMessageW")?;
+        .with_context(|| format!("failed to write RDX for {api_name}"))?;
     engine
         .write_r8(word_parameter)
-        .context("failed to write R8 for SendDlgItemMessageW")?;
+        .with_context(|| format!("failed to write R8 for {api_name}"))?;
     engine
         .write_r9(long_parameter)
-        .context("failed to write R9 for SendDlgItemMessageW")?;
-    handle_send_message(ctx, true, "SendDlgItemMessageW")
+        .with_context(|| format!("failed to write R9 for {api_name}"))?;
+    handle_send_message(ctx, unicode, api_name)
+}
+
+/// Handles `USER32.dll!CheckDlgButton` — write the identified button's check
+/// state (`BST_UNCHECKED`/`BST_CHECKED`/`BST_INDETERMINATE`).
+///
+/// Returns FALSE when the dialog has no child with that id (Windows' contract).
+/// The store is the same one `BM_SETCHECK` writes; only
+/// `CheckRadioButton` clears siblings.
+pub fn handle_check_dlg_button(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let dialog_hwnd = read_arg(engine, ArgReg::Rcx, "CheckDlgButton")?;
+    let id_raw = read_arg(engine, ArgReg::Rdx, "CheckDlgButton")?;
+    let check_raw = read_arg(engine, ArgReg::R8, "CheckDlgButton")?;
+    let id = u16::try_from(id_raw & u64::from(u32::MAX)).unwrap_or(0);
+    let check = u8::try_from(check_raw & u64::from(u32::MAX)).unwrap_or(0);
+
+    let child = get_dlg_item(state, dialog_hwnd, id);
+    if child == 0 {
+        return ctx.finish(0);
+    }
+    crate::user32::controls::set_button_check(state, child, check);
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!IsDlgButtonChecked` — the button's check state, or
+/// `BST_UNCHECKED` when the dialog has no child with that id.
+pub fn handle_is_dlg_button_checked(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let dialog_hwnd = read_arg(engine, ArgReg::Rcx, "IsDlgButtonChecked")?;
+    let id_raw = read_arg(engine, ArgReg::Rdx, "IsDlgButtonChecked")?;
+    let id = u16::try_from(id_raw & u64::from(u32::MAX)).unwrap_or(0);
+
+    let child = get_dlg_item(state, dialog_hwnd, id);
+    if child == 0 {
+        return ctx.finish(u64::from(crate::user32::BST_UNCHECKED));
+    }
+    let checked = crate::user32::controls::button_check(state, child);
+    ctx.finish(u64::from(checked))
+}
+
+/// Handles `USER32.dll!CheckRadioButton` — check `id_check`, clear its siblings
+/// in the group `[id_first, id_last]`.
+///
+/// The group is a *contiguous id range*, not a style-derived set (winuser.h):
+/// every button whose control id falls in the range is unchecked first, then
+/// the requested one is checked. Like Windows, ids with no child are skipped
+/// and the call still returns TRUE.
+pub fn handle_check_radio_button(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let dialog_hwnd = read_arg(engine, ArgReg::Rcx, "CheckRadioButton")?;
+    let first_raw = read_arg(engine, ArgReg::Rdx, "CheckRadioButton")?;
+    let last_raw = read_arg(engine, ArgReg::R8, "CheckRadioButton")?;
+    let check_raw = read_arg(engine, ArgReg::R9, "CheckRadioButton")?;
+    let first = u16::try_from(first_raw & u64::from(u32::MAX)).unwrap_or(0);
+    let last = u16::try_from(last_raw & u64::from(u32::MAX)).unwrap_or(0);
+    let check_id = u16::try_from(check_raw & u64::from(u32::MAX)).unwrap_or(0);
+
+    for id in first..=last {
+        let child = get_dlg_item(state, dialog_hwnd, id);
+        if child == 0 {
+            continue;
+        }
+        let value = if id == check_id {
+            crate::user32::BST_CHECKED
+        } else {
+            crate::user32::BST_UNCHECKED
+        };
+        crate::user32::controls::set_button_check(state, child, value);
+    }
+    ctx.finish(1)
 }
 
 /// Read-only window lookup (for helpers holding `&WinApiState`).
