@@ -4,6 +4,12 @@ Status: **Accepted** · 2026-11-23 — implemented (`a4ba020`); stage 2 the same
 (whole-state bindings 476 → 470, ratcheted); stage 3 added `LastErrorAccess`
 (470 → 439, ratcheted). Proposed 2026-10-01 · maintainability plan T3.4
 
+**2026-12-07:** the whole-state binding budget (`check.sh --only state-bindings`)
+is removed. A grep count of `let state = &mut *ctx.state` measured a source
+shape, not lock scope; the replacement goal is sharding the `WinApiState` lock so
+handlers stop holding the whole state, enforced by types rather than a counter.
+The ratchet sections below are historical.
+
 ## Implementation note (2026-11-23)
 
 The three traits exist in a private `capability` module (the same

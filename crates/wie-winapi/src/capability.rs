@@ -254,9 +254,8 @@ pub struct ConsoleCall<'a> {
 /// accessor would be dead code), which is why present narrowing happens at
 /// helper signatures — see `user32::window::geom_ops::apply_z_order`.
 ///
-/// The gap that leaves is measured rather than assumed: ADR-0005's stage-2 note
-/// counts whole-state bindings per cluster, and
-/// `scripts/check.sh --only state-bindings` fails if that count rises.
+/// ADR-0005's stage-2 note counts the whole-state bindings that gap leaves, per
+/// cluster.
 ///
 /// Every method takes `&mut self` even where it only reads: the presenter slot
 /// is lazily allocated, so `PresentState::windows_rev()` through a `&self`

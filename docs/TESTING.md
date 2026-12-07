@@ -80,9 +80,8 @@ test compiles guest code and you want a cold JIT every run.
 ./scripts/check.sh
 ```
 
-Runs, in order: the three policy checks (`check_deps()`,
-`check_winapi_port()` and `check_state_bindings()` — functions in this script,
-which is their only home),
+Runs, in order: the two policy checks (`check_deps()` and
+`check_winapi_port()` — functions in this script, which is their only home),
 `cargo fmt --all --check`, `cargo clippy --workspace --all-targets` (advisory except the `deny`-level
 entries in `[workspace.lints.clippy]` and each crate root — see CLAUDE.md's lint
 policy), `make -C micro-exes`, the FULL
