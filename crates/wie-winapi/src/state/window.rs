@@ -46,6 +46,82 @@ pub struct PendingNativeMessageBox {
     pub(crate) frame: Option<ModalFrame>,
 }
 
+/// One filter group of an `OPENFILENAME.lpstrFilter` list, ready for a native
+/// panel: the guest's own display name plus its patterns.
+///
+/// `patterns` holds the guest's `*.ext` globs, not bare extensions — the host
+/// bridge is the one that knows what its panel wants (rfd takes bare
+/// extensions), and keeping the guest's spelling here means the parse is
+/// testable on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDialogFilter {
+    /// The guest-visible filter name (`Text files`).
+    pub name: String,
+    /// The guest's patterns for this group (`*.txt`, `*.log`).
+    pub patterns: Vec<String>,
+}
+
+/// One host file-panel invocation: everything the native open/save panel needs.
+///
+/// Built by the `comdlg32` handlers from `OPENFILENAME`; consumed by the host
+/// bridge registered via `GuestHandle::set_file_dialog_bridge`.
+#[derive(Debug, Clone)]
+pub struct FileDialogRequest {
+    /// Host directory the panel opens in (the guest's initial directory mapped
+    /// through the bottle, so the panel starts where the guest would).
+    pub initial_host_dir: Option<std::path::PathBuf>,
+    /// File name to pre-fill (the basename of the guest's `lpstrFile`).
+    pub default_file_name: Option<String>,
+    /// `lpstrTitle`, or `""` for the panel's own default caption.
+    pub title: String,
+    /// `GetSaveFileName` (a save panel) rather than `GetOpenFileName`.
+    pub is_save: bool,
+    /// `OFN_ALLOWMULTISELECT`: the panel may return more than one path.
+    pub allow_multiple: bool,
+    /// `lpstrFilter` groups, in guest order; empty means "all files".
+    pub filters: Vec<FileDialogFilter>,
+}
+
+/// What the host panel returned: the picked host paths (empty = cancelled).
+///
+/// Many paths is not an anomaly — it is what `OFN_ALLOWMULTISELECT` asks for,
+/// and the handler turns that into the Explorer multi-NUL result form.
+#[derive(Debug, Clone, Default)]
+pub struct FileDialogPick {
+    /// Host paths the user picked, in panel order.
+    pub host_paths: Vec<std::path::PathBuf>,
+}
+
+/// One in-flight NATIVE file panel: the guest is parked in
+/// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` while the host panel is up.
+///
+/// The handlers record this on their first entry (state lock held) and return
+/// [`WinApiControlSignal::FileDialogBridgeRequested`]; the runtime then runs
+/// the bridge WITHOUT the shared lock (the winit event loop needs that lock
+/// while the panel is up — holding it across the modal session deadlocks into
+/// the beachball) and stores the pick back here. The engine re-executes the
+/// fake API, the handler re-enters, writes the pick into the `OPENFILENAME`
+/// and returns TRUE/FALSE to the guest.
+#[derive(Debug, Clone)]
+pub struct PendingNativeFileDialog {
+    /// Guest VA of the caller's `OPENFILENAME` (the write-back target).
+    pub(crate) ofn_ptr: u64,
+    /// The A/W variant of the call (string encoding of the write-back).
+    pub(crate) unicode: bool,
+    /// `GetSaveFileName` rather than `GetOpenFileName` (save semantics at
+    /// accept: the pick may name a file that does not exist yet).
+    pub(crate) save: bool,
+    /// What the host panel answered. `None` = the bridge never answered (it
+    /// vanished mid-call — a racing teardown must not hang the guest), which
+    /// reads as a cancel.
+    pub pick: Option<FileDialogPick>,
+    /// The modal frame opened at the first entry
+    /// (`crate::user32::dialog::NativePanelCtx::open`), finished on the
+    /// re-entry — the panel is a modal session too, and while the guest is
+    /// parked the queue must stay modal.
+    pub(crate) frame: Option<ModalFrame>,
+}
+
 /// A completed print document handed to the host for NATIVE printing.
 ///
 /// Built by the gdi32 `EndDoc` handler from the finished [`PrintJob`]: the
@@ -192,6 +268,18 @@ pub struct WindowState {
     /// In-flight native MessageBox: the guest is parked in `MessageBoxA/W`
     /// while the host alert is up. See [`PendingNativeMessageBox`].
     pub pending_native_message_box: Option<PendingNativeMessageBox>,
+    /// In-flight native file panel: the guest is parked in
+    /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` while the host panel is up.
+    /// See [`PendingNativeFileDialog`].
+    pub pending_native_file_dialog: Option<PendingNativeFileDialog>,
+    /// The `CommDlgExtendedError()` value the host file-panel handlers report.
+    ///
+    /// Served host-side (the guest's `comdlg32.dll` is Wine's PE code, so its
+    /// own error slot would answer a different call's error), which is why the
+    /// slot lives here rather than in the guest module. `CDERR_NONE` — the
+    /// value the crate starts at — is also the documented "the user
+    /// cancelled".
+    pub(crate) comm_dlg_extended_error: u32,
     /// Optional host native print-operation bridge, registered by the GUI
     /// presenter via `GuestHandle::set_print_job_bridge`.
     ///
@@ -406,6 +494,8 @@ impl Default for WindowState {
             windows: Vec::new(),
             control_states: ahash::HashMap::new(),
             pending_native_message_box: None,
+            pending_native_file_dialog: None,
+            comm_dlg_extended_error: 0,
             print_job_bridge: None,
             pending_native_print_job: None,
             menus: Vec::new(),
@@ -935,6 +1025,21 @@ pub enum WinApiControlSignal {
     MessageBoxBridgeRequested {
         /// Everything the host alert starts from.
         request: MessageBoxRequest,
+    },
+
+    /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` want the host file panel
+    /// shown.
+    ///
+    /// The runtime drops the shared state lock for the whole panel session
+    /// (the winit event loop needs that lock to service frame events while the
+    /// panel is up) and runs the registered
+    /// [`crate::present::FileDialogBridge`] on the guest thread, then the
+    /// handler's re-entry writes the pick into the `OPENFILENAME` and returns
+    /// TRUE/FALSE.
+    #[error("host file dialog bridge requested")]
+    FileDialogBridgeRequested {
+        /// Everything the host panel starts from.
+        request: FileDialogRequest,
     },
 
     /// `EndDoc` wants the host native print operation run.

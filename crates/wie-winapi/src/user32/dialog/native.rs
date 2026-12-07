@@ -34,13 +34,17 @@ use super::{ModalFrame, ModalResult};
 
 /// Which native panel bridge is opening a modal frame.
 ///
-/// The MessageBox alert is the one host panel left: the common dialogs are
-/// Wine's now, so they paint inside the guest instead of parking it on a
-/// native panel.
+/// The file panels and the MessageBox alert are the host panels WIE serves
+/// itself: every other common dialog (font, color, print, find) is Wine's
+/// `comdlg32.dll` painting in-guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativePanelKind {
-    /// `MessageBoxA/W` (rfd alert).
+    /// `MessageBoxA/W` (NSAlert / rfd alert).
     MessageBox,
+    /// `GetOpenFileNameA/W` (NSOpenPanel via rfd).
+    FileOpen,
+    /// `GetSaveFileNameA/W` (NSSavePanel via rfd).
+    FileSave,
 }
 
 /// The transient per-entry bundle for a native panel bridge: the shared "up"

@@ -227,6 +227,17 @@ pub struct WindowSurface {
 /// invoked by the `MessageBoxA/W` handlers on the guest thread.
 pub type MessageBoxBridge = Box<dyn Fn(&str, &str, u32) -> i32 + Send>;
 
+/// Host file-panel callback: `(request)` -> the pick (`None` = cancel).
+///
+/// Registered by the GUI presenter via
+/// `GuestHandle::set_file_dialog_bridge`; invoked by the `comdlg32`
+/// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` handlers on the guest thread,
+/// which park until the panel is dismissed — dialog semantics, the same seam
+/// as [`MessageBoxBridge`]. The request is a plain-data payload so the host
+/// callback shape, not the emulator, decides what a panel needs.
+pub type FileDialogBridge =
+    Box<dyn Fn(&crate::state::FileDialogRequest) -> Option<crate::state::FileDialogPick> + Send>;
+
 /// Monotonic per-top-level content fingerprint for the pull-based repaint
 /// latch: bumped by [`PresentState::request_paint`] on every visible-state
 /// mutation of a window (or any of its descendant controls).
@@ -774,6 +785,17 @@ pub struct PresentState {
     /// console-echo + IDOK fallback so no guest ever hangs. Mirrors `wake`:
     /// the host stores the callback here and the winapi layer invokes it.
     pub message_box_bridge: Option<MessageBoxBridge>,
+    /// Optional host open/save file-panel bridge, registered by the GUI
+    /// presenter via `GuestHandle::set_file_dialog_bridge`.
+    ///
+    /// When set, the `comdlg32` file-dialog handlers hand it the parsed
+    /// `OPENFILENAME` (initial directory, default name, filters, multi-select)
+    /// and write its pick back into the guest struct. The bridge runs on the
+    /// guest thread and blocks until the native panel is dismissed. When unset
+    /// (headless runs, `trace`, a plain `run`) the handlers answer "cancelled"
+    /// — FALSE with `CommDlgExtendedError() == 0` — so no guest ever hangs on a
+    /// missing host panel.
+    pub file_dialog_bridge: Option<FileDialogBridge>,
     /// Signal for headless mode.
     pub(crate) record: Option<Box<SurfaceFrame>>,
     /// B9: number of published frames (frame timing enabled only).
@@ -853,6 +875,10 @@ impl std::fmt::Debug for PresentState {
                 "message_box_bridge_is_set",
                 &self.message_box_bridge.is_some(),
             )
+            .field(
+                "file_dialog_bridge_is_set",
+                &self.file_dialog_bridge.is_some(),
+            )
             .field("record_is_set", &self.record.is_some())
             .field("frames_published", &self.frames_published)
             .field("hand_back_unwrap", &self.hand_back_unwrap)
@@ -886,6 +912,7 @@ impl PresentState {
             wake: None,
             background_colors: ahash::HashMap::new(),
             message_box_bridge: None,
+            file_dialog_bridge: None,
             record: None,
             frames_published: 0,
             hand_back_unwrap: 0,
