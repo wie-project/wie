@@ -359,6 +359,19 @@ mod tests {
     }
 
     #[test]
+    fn with_data_accepts_private_storage() {
+        let Some(device) = device() else {
+            return;
+        };
+        let buffer = Buffer::with_data(&device, &[1u8, 2, 3, 4], StorageMode::Private).unwrap();
+        assert_eq!(buffer.len(), 4);
+        assert!(matches!(
+            err(buffer.read(0, &mut [0u8; 4])),
+            Error::InvalidArgument(_)
+        ));
+    }
+
+    #[test]
     fn with_data_round_trip() {
         let Some(device) = device() else {
             return;
