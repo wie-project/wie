@@ -334,7 +334,7 @@ mod tests {
     }
 
     impl TestMemo {
-        fn observe(&mut self, nanos: u64, window_us: u64) -> [u64; 6] {
+        fn table_at(&mut self, nanos: u64, window_us: u64) -> [u64; 6] {
             let window_ns = window_us.saturating_mul(1_000);
             if window_us != 0
                 && let Some(memo) = self.memo
@@ -448,9 +448,9 @@ mod tests {
     #[test]
     fn memo_holds_snapshot_stable_inside_the_window() {
         let mut memo = TestMemo::default();
-        let first = memo.observe(5_000_000_000, DEFAULT_MEMO_US);
+        let first = memo.table_at(5_000_000_000, DEFAULT_MEMO_US);
         // 100 µs later — inside the 250 µs window.
-        let second = memo.observe(5_000_100_000, DEFAULT_MEMO_US);
+        let second = memo.table_at(5_000_100_000, DEFAULT_MEMO_US);
 
         assert_eq!(
             first, second,
@@ -462,7 +462,7 @@ mod tests {
         );
 
         // Crossing the window refreshes the filetime.
-        let third = memo.observe(5_000_300_000, DEFAULT_MEMO_US);
+        let third = memo.table_at(5_000_300_000, DEFAULT_MEMO_US);
         assert_eq!(memo.wall_reads, 2, "crossing the window re-reads the clock");
         assert!(third[3] > second[3], "the refreshed filetime advances");
     }
@@ -479,7 +479,7 @@ mod tests {
         let mut nanos = 0_u64;
         for step in 0..40_u64 {
             nanos += if step % 7 == 0 { 0 } else { 500_000 };
-            let now = memo.observe(nanos, DEFAULT_MEMO_US);
+            let now = memo.table_at(nanos, DEFAULT_MEMO_US);
             if let Some(prev) = previous {
                 for slot in [0_usize, 1, 2, 3, 4] {
                     assert!(
@@ -501,8 +501,8 @@ mod tests {
     #[test]
     fn zero_window_disables_the_memo() {
         let mut memo = TestMemo::default();
-        let first = memo.observe(1_000_000_000, 0);
-        let second = memo.observe(1_000_050_000, 0);
+        let first = memo.table_at(1_000_000_000, 0);
+        let second = memo.table_at(1_000_050_000, 0);
 
         assert_eq!(memo.wall_reads, 2, "a zero window must never memoize");
         assert!(second[1] >= first[1], "still monotonic with the memo off");

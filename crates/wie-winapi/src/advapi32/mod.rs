@@ -241,8 +241,8 @@ pub fn dispatch_advapi32_extra(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lowercase_name = name.to_ascii_lowercase();
+    match lowercase_name.as_str() {
         "regopenkeyexw" => Ok(Some(handle_reg_open_key_ex_w(ctx)?)),
         // The legacy pair Wine's PE shell32 reaches for the explorer settings.
         "reggetvaluew" => Ok(Some(handle_reg_get_value_w(ctx)?)),
@@ -296,44 +296,48 @@ pub fn dispatch_advapi32_extra(
 pub fn handle_istextunicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let (buf, lpi) = (engine.read_rcx()?, engine.read_r8()?);
-    let n = usize::try_from((engine.read_rdx()? & 0xffff_ffff).min(0x1_0000)).unwrap_or(0);
-    let mut b = vec![0_u8; n];
-    let mut f = 0_u32;
-    if buf != 0 && n > 0 {
-        read_bytes(engine, buf, &mut b)?;
-        if b.starts_with(&[0xff, 0xfe]) {
-            f |= 0x0008;
+    let byte_len = usize::try_from((engine.read_rdx()? & 0xffff_ffff).min(0x1_0000)).unwrap_or(0);
+    let mut buffer = vec![0_u8; byte_len];
+    let mut flags = 0_u32;
+    if buf != 0 && byte_len > 0 {
+        read_bytes(engine, buf, &mut buffer)?;
+        if buffer.starts_with(&[0xff, 0xfe]) {
+            flags |= 0x0008;
         }
-        if b.starts_with(&[0xfe, 0xff]) {
-            f |= 0x0080;
+        if buffer.starts_with(&[0xfe, 0xff]) {
+            flags |= 0x0080;
         }
-        if n & 1 == 1 {
-            f |= 0x0200;
+        if byte_len & 1 == 1 {
+            flags |= 0x0200;
         }
-        if b.iter().filter(|x| **x == 0).count() >= 2 {
-            f |= 0x1000;
+        if buffer.iter().filter(|byte| **byte == 0).count() >= 2 {
+            flags |= 0x1000;
         }
-        let e = b.iter().step_by(2).map(|&x| u64::from(x)).sum::<u64>();
-        let o = b
+        let even_sum = buffer
+            .iter()
+            .step_by(2)
+            .map(|&byte| u64::from(byte))
+            .sum::<u64>();
+        let odd_sum = buffer
             .iter()
             .skip(1)
             .step_by(2)
-            .map(|&x| u64::from(x))
+            .map(|&byte| u64::from(byte))
             .sum::<u64>();
-        if e >= o * 4 {
-            f |= 0x0002;
-        } else if o > e * 4 {
-            f |= 0x0020;
+        if even_sum >= odd_sum * 4 {
+            flags |= 0x0002;
+        } else if odd_sum > even_sum * 4 {
+            flags |= 0x0020;
         }
-        if e == 0 {
-            f |= 0x0001;
+        if even_sum == 0 {
+            flags |= 0x0001;
         }
     }
     if lpi != 0 {
-        let m = read_u32(engine, lpi)?;
-        write_guest_u32(engine, lpi, f & m)?;
+        let caller_mask = read_u32(engine, lpi)?;
+        write_guest_u32(engine, lpi, flags & caller_mask)?;
     }
-    return_bool(engine, f != 0)
+    return_bool(engine, flags != 0)
 }
 
 const FAKE_PROCESS_TOKEN: u64 = 0x0000_0000_7000_0001;
@@ -384,11 +388,11 @@ fn handle_system_function036(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         // Deterministic pseudo-random fill (not crypto-grade; enough for 7z nonces).
         let mut bytes = vec![0_u8; len_usize];
         let mut state = 0x00c0_ffee_u64;
-        for b in &mut bytes {
+        for byte in &mut bytes {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            *b = u8::try_from((state >> 33) & 0xff).unwrap_or(0);
+            *byte = u8::try_from((state >> 33) & 0xff).unwrap_or(0);
         }
         engine
             .mem_write(buf, &bytes)
@@ -432,13 +436,13 @@ fn handle_set_file_security(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 }
 
 fn return_bool(engine: &mut dyn wie_cpu::CpuEngine, ok: bool) -> Result<WinApiHandlerResult> {
-    let v = u64::from(ok);
+    let value = u64::from(ok);
     let return_address = engine
-        .return_from_win64_api(v)
+        .return_from_win64_api(value)
         .context("failed to return BOOL from ADVAPI32")?;
     Ok(WinApiHandlerResult {
         return_address,
-        return_value: v,
+        return_value: value,
     })
 }
 
