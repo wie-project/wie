@@ -141,10 +141,10 @@ fn test_wave_out_open_valid_writes_handle() {
     write_regs(&mut engine, phwo, 0, 0, 0, 0);
     let result = dispatch_winmm(&mut engine, &mut state, "waveOutOpen");
     assert_eq!(result, 0, "MMSYSERR_NOERROR");
-    let mut bytes = [0_u8; 8];
-    engine.mem_read(phwo, &mut bytes).expect("read phwo");
+    let mut phwo_bytes = [0_u8; 8];
+    engine.mem_read(phwo, &mut phwo_bytes).expect("read phwo");
     assert_eq!(
-        u64::from_le_bytes(bytes),
+        u64::from_le_bytes(phwo_bytes),
         0x5500_0101,
         "WAVE_OUT_HANDLE written to *phwo"
     );
@@ -198,27 +198,36 @@ fn test_pop_due_one_shot_zero_delay() {
     set_time_set_event_flags(&mut engine, 0); // TIME_ONESHOT
     write_regs(&mut engine, 0, 1, 0x1234, 0x5678, 0);
     let handle = dispatch_winmm(&mut engine, &mut state, "timeSetEvent");
-    let due = state
+    let due_tick = state
         .winmm()
         .timer_records_full()
         .first()
-        .map_or(0, |r| r.4);
-    let popped = state.pop_due_timers(due);
+        .map_or(0, |record| record.4);
+    let popped = state.pop_due_timers(due_tick);
     assert_eq!(
         popped.len(),
         1,
         "delay 0 one-shot must be due at its due tick"
     );
-    assert_eq!(popped.first().map(|d| d.handle), Some(handle));
-    assert_eq!(popped.first().map(|d| d.callback_va), Some(0x1234));
-    assert_eq!(popped.first().map(|d| d.user_data), Some(0x5678));
+    assert_eq!(
+        popped.first().map(|due_timer| due_timer.handle),
+        Some(handle)
+    );
+    assert_eq!(
+        popped.first().map(|due_timer| due_timer.callback_va),
+        Some(0x1234)
+    );
+    assert_eq!(
+        popped.first().map(|due_timer| due_timer.user_data),
+        Some(0x5678)
+    );
     assert_eq!(
         state.winmm().timer_records().len(),
         0,
         "one-shot must be removed after pop"
     );
     // Second pop at same tick finds nothing.
-    assert_eq!(state.pop_due_timers(due).len(), 0);
+    assert_eq!(state.pop_due_timers(due_tick).len(), 0);
 }
 
 #[test]
@@ -229,33 +238,43 @@ fn test_pop_due_periodic_rearms_and_kill() {
     set_time_set_event_flags(&mut engine, 0x0001); // TIME_PERIODIC
     write_regs(&mut engine, u64::from(delay), 1, 0x1234, 0x5678, 0);
     let handle = dispatch_winmm(&mut engine, &mut state, "timeSetEvent");
-    let due = state
+    let due_tick = state
         .winmm()
         .timer_records_full()
         .first()
-        .map_or(0, |r| r.4);
+        .map_or(0, |record| record.4);
     // First fire at due.
-    let first = state.pop_due_timers(due);
+    let first = state.pop_due_timers(due_tick);
     assert_eq!(first.len(), 1);
-    assert_eq!(first.first().map(|d| d.handle), Some(handle));
+    assert_eq!(
+        first.first().map(|due_timer| due_timer.handle),
+        Some(handle)
+    );
     // Re-armed: due += delay, still present.
     let rearmed_due = state
         .winmm()
         .timer_records_full()
         .first()
-        .map_or(0, |r| r.4);
-    assert_eq!(rearmed_due, due.wrapping_add(delay));
+        .map_or(0, |record| record.4);
+    assert_eq!(rearmed_due, due_tick.wrapping_add(delay));
     assert_eq!(
-        state.winmm().timer_records_full().first().map(|r| r.5),
+        state
+            .winmm()
+            .timer_records_full()
+            .first()
+            .map(|record| record.5),
         Some(true),
         "periodic flag must persist"
     );
     // Not yet due at old due.
-    assert_eq!(state.pop_due_timers(due).len(), 0);
+    assert_eq!(state.pop_due_timers(due_tick).len(), 0);
     // Due again at new due.
     let second = state.pop_due_timers(rearmed_due);
     assert_eq!(second.len(), 1);
-    assert_eq!(second.first().map(|d| d.handle), Some(handle));
+    assert_eq!(
+        second.first().map(|due_timer| due_timer.handle),
+        Some(handle)
+    );
     // Kill stops periodic.
     write_regs(&mut engine, handle, 0, 0, 0, 0);
     assert_eq!(dispatch_winmm(&mut engine, &mut state, "timeKillEvent"), 0);
@@ -274,12 +293,12 @@ fn test_pop_due_not_due_stays() {
     set_time_set_event_flags(&mut engine, 0); // one-shot
     write_regs(&mut engine, 1000, 1, 0x1234, 0x5678, 0);
     dispatch_winmm(&mut engine, &mut state, "timeSetEvent");
-    let due = state
+    let due_tick = state
         .winmm()
         .timer_records_full()
         .first()
-        .map_or(0, |r| r.4);
-    let not_due = due.wrapping_sub(1);
+        .map_or(0, |record| record.4);
+    let not_due = due_tick.wrapping_sub(1);
     let popped = state.pop_due_timers(not_due);
     assert_eq!(popped.len(), 0, "timer must not fire before due");
     assert_eq!(state.winmm().timer_records().len(), 1, "timer stays put");
@@ -292,14 +311,17 @@ fn test_pop_next_due_timer_singular() {
     set_time_set_event_flags(&mut engine, 0);
     write_regs(&mut engine, 5, 1, 0x1111, 0x2222, 0);
     let handle = dispatch_winmm(&mut engine, &mut state, "timeSetEvent");
-    let due = state
+    let due_tick = state
         .winmm()
         .timer_records_full()
         .first()
-        .map_or(0, |r| r.4);
-    let one = state.pop_next_due_timer(due);
-    assert_eq!(one.as_ref().map(|d| d.handle), Some(handle));
-    assert_eq!(state.pop_next_due_timer(due), None);
+        .map_or(0, |record| record.4);
+    let next_timer = state.pop_next_due_timer(due_tick);
+    assert_eq!(
+        next_timer.as_ref().map(|due_timer| due_timer.handle),
+        Some(handle)
+    );
+    assert_eq!(state.pop_next_due_timer(due_tick), None);
 }
 
 /// Wave 5 slice 1: `waveOutWrite` with a CALLBACK_FUNCTION device sinks the
@@ -344,11 +366,13 @@ fn test_wave_out_write_sinks_pcm_and_queues_wom_done() {
     let data_va = 0x3000_u64;
     let pcm: Vec<u8> = (0..8820).map(|i| (i & 0xFF) as u8).collect();
     engine.mem_write(data_va, &pcm).expect("write pcm");
-    let mut hdr = [0_u8; 48];
-    hdr[0..8].copy_from_slice(&data_va.to_le_bytes());
-    hdr[8..12].copy_from_slice(&8820_u32.to_le_bytes());
-    hdr[24..28].copy_from_slice(&0x12_u32.to_le_bytes()); // PREPARED|INQUEUE
-    engine.mem_write(header_va, &hdr).expect("write header");
+    let mut header_bytes = [0_u8; 48];
+    header_bytes[0..8].copy_from_slice(&data_va.to_le_bytes());
+    header_bytes[8..12].copy_from_slice(&8820_u32.to_le_bytes());
+    header_bytes[24..28].copy_from_slice(&0x12_u32.to_le_bytes()); // PREPARED|INQUEUE
+    engine
+        .mem_write(header_va, &header_bytes)
+        .expect("write header");
 
     // Sample the clock BEFORE the write dispatch: the handler queues at
     // `its_now + duration`, and `its_now >= now`, so the not-due-yet and
@@ -367,11 +391,11 @@ fn test_wave_out_write_sinks_pcm_and_queues_wom_done() {
         "the submitted buffer must reach the playback sink"
     );
     // 2. The header is DONE and no longer INQUEUE.
-    let mut flags_out = [0_u8; 4];
+    let mut flag_bytes = [0_u8; 4];
     engine
-        .mem_read(header_va + 24, &mut flags_out)
+        .mem_read(header_va + 24, &mut flag_bytes)
         .expect("read dwFlags");
-    let out_flags = u32::from_le_bytes(flags_out);
+    let out_flags = u32::from_le_bytes(flag_bytes);
     assert_ne!(out_flags & 0x1, 0, "WHDR_DONE must be set");
     assert_eq!(
         out_flags & 0x10,

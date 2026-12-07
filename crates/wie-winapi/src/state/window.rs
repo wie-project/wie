@@ -343,8 +343,8 @@ impl WindowState {
     pub fn control_text(&self, hwnd: u64) -> Option<&str> {
         self.windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
-            .map(|w| w.control_text.as_str())
+            .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
+            .map(|window| window.control_text.as_str())
     }
 
     /// The child control of `dialog_hwnd` whose id is `id` — `GetDlgItem`'s
@@ -357,11 +357,11 @@ impl WindowState {
     pub fn dialog_child(&self, dialog_hwnd: u64, id: u16) -> Option<u64> {
         self.windows
             .iter()
-            .find(|w| {
-                w.parent_handle == crate::handles::Hwnd::from(dialog_hwnd)
-                    && w.menu_handle == u64::from(id)
+            .find(|window| {
+                window.parent_handle == crate::handles::Hwnd::from(dialog_hwnd)
+                    && window.menu_handle == u64::from(id)
             })
-            .map(|w| w.handle.as_u64())
+            .map(|window| window.handle.as_u64())
     }
 }
 
