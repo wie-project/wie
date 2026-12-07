@@ -83,18 +83,18 @@ fn decode_name_or_resource(
 }
 /// Handles `USER32.dll!RegisterClassExW`.
 pub fn handle_register_class_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    register_class_ex_impl(ctx, true)
+    register_class_ex(ctx, true)
 }
 /// Handles `USER32.dll!RegisterClassExA`.
 pub fn handle_register_class_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    register_class_ex_impl(ctx, false)
+    register_class_ex(ctx, false)
 }
 
 /// Shared `RegisterClassExA/W` implementation.
 ///
 /// Win64 ABI: `rcx` = `lpwcx` (guest `WNDCLASSEX`). Both variants share the
 /// struct layout; only the pointed-to strings differ in encoding.
-fn register_class_ex_impl(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+fn register_class_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let api_name = if wide {

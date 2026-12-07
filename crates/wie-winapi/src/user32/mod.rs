@@ -671,14 +671,16 @@ pub(crate) fn find_window_class<'a>(
     identifier: &WindowClassIdentifier,
     unicode: bool,
 ) -> Option<&'a WindowClassRecord> {
-    let ws = state.try_window_state()?;
-    ws.window_classes
+    let window_state = state.try_window_state()?;
+    window_state
+        .window_classes
         .iter()
         .find(|record| {
             record.unicode == unicode && window_class_identifier_matches(record, identifier)
         })
         .or_else(|| {
-            ws.window_classes
+            window_state
+                .window_classes
                 .iter()
                 .find(|record| window_class_identifier_matches(record, identifier))
         })
@@ -1026,8 +1028,8 @@ pub fn dispatch_user32_extra(
     if let Some(result) = raw_input::dispatch_raw_input(ctx, name)? {
         return Ok(Some(result));
     }
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lowercase_name = name.to_ascii_lowercase();
+    match lowercase_name.as_str() {
         "attachthreadinput" => Ok(Some(stubs::handle_attach_thread_input(ctx)?)),
         "bringwindowtotop" => Ok(Some(stubs::handle_bring_window_to_top(ctx)?)),
         "changedisplaysettingsexw" => Ok(Some(stubs::handle_change_display_settings_ex_w(ctx)?)),
