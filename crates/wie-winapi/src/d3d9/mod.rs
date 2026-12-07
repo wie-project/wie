@@ -82,8 +82,8 @@ pub(super) const IDIRECT3D9_OBJECT_OFFSET: u64 = 0x90;
 /// Fake target VA for `IDirect3D9` vtable slot `slot`.
 #[must_use]
 pub fn idirect3d9_method_va(slot: usize) -> u64 {
-    let method = u8::try_from(slot).unwrap_or(u8::MAX);
-    encode_com(D3d9Iface::Direct3D9, method)
+    let method_index = u8::try_from(slot).unwrap_or(u8::MAX);
+    encode_com(D3d9Iface::Direct3D9, method_index)
 }
 
 const FAKE_MONITOR_HANDLE: u64 = 0x0000_0000_6600_0010;
@@ -192,8 +192,8 @@ pub fn idirect3ddevice9_method_va(slot: usize) -> Result<u64> {
     if slot >= IDIRECT3DDEVICE9_METHOD_COUNT {
         anyhow::bail!("IDirect3DDevice9 method slot {slot} out of range");
     }
-    let method = u8::try_from(slot).context("IDirect3DDevice9 slot does not fit u8")?;
-    Ok(encode_com(D3d9Iface::Device9, method))
+    let method_index = u8::try_from(slot).context("IDirect3DDevice9 slot does not fit u8")?;
+    Ok(encode_com(D3d9Iface::Device9, method_index))
 }
 
 /// Handles dynamically resolved `D3D9.dll!Direct3DCreate9`.
@@ -629,8 +629,8 @@ fn init_device_state(
     d3d.d3d9_stream_offset = 0;
     d3d.d3d9_index_buffer_va = 0;
 
-    let needed = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
-    d3d.d3d9_backbuffer = vec![0; needed];
+    let texel_count = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
+    d3d.d3d9_backbuffer = vec![0; texel_count];
     Ok(())
 }
 

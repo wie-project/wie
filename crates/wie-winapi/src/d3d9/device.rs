@@ -338,12 +338,12 @@ pub fn handle_present(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 
     present_pacing_wait(state);
 
-    let (bb_w, bb_h, hwnd) = {
-        let d = state.d3d9();
+    let (backbuffer_width, backbuffer_height, hwnd) = {
+        let d3d = state.d3d9();
         (
-            d.d3d9_backbuffer_width,
-            d.d3d9_backbuffer_height,
-            d.d3d9_present_hwnd,
+            d3d.d3d9_backbuffer_width,
+            d3d.d3d9_backbuffer_height,
+            d3d.d3d9_present_hwnd,
         )
     };
     if state.present().channel.capture_enabled() {
@@ -351,14 +351,14 @@ pub fn handle_present(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         // the capture render thread (which replays it into its own backbuffer
         // and publishes). The emu thread's backbuffer is not involved: the
         // render thread owns the implicit backbuffer outright.
-        if bb_w > 0 && bb_h > 0 && hwnd != crate::handles::Hwnd::NULL {
+        if backbuffer_width > 0 && backbuffer_height > 0 && hwnd != crate::handles::Hwnd::NULL {
             let (win_w, win_h) = crate::user32::window_client_size(state, hwnd.as_u64());
             let win_w = u32::try_from(win_w).unwrap_or(1).max(1);
             let win_h = u32::try_from(win_h).unwrap_or(1).max(1);
             super::capture::flush_present(state, win_w, win_h);
         }
-    } else if bb_w > 0
-        && bb_h > 0
+    } else if backbuffer_width > 0
+        && backbuffer_height > 0
         && hwnd != crate::handles::Hwnd::NULL
         && !state.d3d9().d3d9_backbuffer.is_empty()
     {
@@ -371,7 +371,7 @@ pub fn handle_present(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         // Q2/D. No intermediate `Vec<u32>` copy; size mismatch keeps
         // `stretch_nearest` but writes directly into the pooled slice.
         let backbuffer = std::mem::take(&mut state.d3d9().d3d9_backbuffer);
-        let bb_slice: &[u32] = &backbuffer;
+        let backbuffer_slice: &[u32] = &backbuffer;
         // Hand the next pooled surface slice to the present as render target
         // (Q9/C). `blit_frame` writes directly into that pooled allocation.
         // A present blits the whole backbuffer, so the paint base's previous
@@ -380,11 +380,11 @@ pub fn handle_present(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         // a clone of each published frame, so `try_unwrap` can never succeed).
         state.ensure_surface_for_full_repaint(hwnd, win_w, win_h);
         // Direct blit into the pooled slice — no temp Vec, no intermediate copy.
-        state.blit_frame(hwnd, bb_slice, bb_w, bb_h);
+        state.blit_frame(hwnd, backbuffer_slice, backbuffer_width, backbuffer_height);
         // Restore the backbuffer Vec with its original capacity for the next draws.
         state.d3d9().d3d9_backbuffer = backbuffer;
     }
-    tracing::trace!(target: "wiegui", bb_w, bb_h, hwnd = hwnd.as_u64(), "D3D9 Present");
+    tracing::trace!(target: "wiegui", backbuffer_width, backbuffer_height, hwnd = hwnd.as_u64(), "D3D9 Present");
 
     ctx.finish(D3D_OK)
 }
@@ -408,7 +408,7 @@ fn present_pacing_wait(state: &mut WinApiState) {
         return;
     };
     let now = std::time::Instant::now();
-    let wait = match state.d3d9().d3d9_last_present {
+    let sleep_for = match state.d3d9().d3d9_last_present {
         Some(last) => {
             let elapsed = now.saturating_duration_since(last);
             period.saturating_sub(elapsed)
@@ -417,8 +417,8 @@ fn present_pacing_wait(state: &mut WinApiState) {
     };
     state.d3d9().d3d9_last_present = Some(now);
     // Skip sleeps too short to be worth the wake-up cost (sub-millisecond).
-    if wait > std::time::Duration::from_millis(1) {
-        std::thread::sleep(wait);
+    if sleep_for > std::time::Duration::from_millis(1) {
+        std::thread::sleep(sleep_for);
     }
 }
 
@@ -483,13 +483,13 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
                 }
             }
         }
-        let (rt, depth_stencil) = {
+        let (target, depth_stencil) = {
             let d3d = state.d3d9();
             (d3d.d3d9_render_target, d3d.d3d9_depth_stencil)
         };
         super::capture::record_clear(
             state,
-            rt,
+            target,
             depth_stencil,
             clear_target,
             clear_depth,
@@ -503,8 +503,8 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     if clear_target {
         // L6: Clear targets the bound render target when one is set, else
         // the implicit backbuffer. The RT's own dims size the clear.
-        let rt = state.d3d9().d3d9_render_target;
-        let (width, height) = if rt == 0 {
+        let target = state.d3d9().d3d9_render_target;
+        let (width, height) = if target == 0 {
             (
                 state.d3d9().d3d9_backbuffer_width,
                 state.d3d9().d3d9_backbuffer_height,
@@ -513,19 +513,19 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
             state
                 .d3d9()
                 .d3d9_render_targets
-                .get(&rt)
+                .get(&target)
                 .map_or((0, 0), |record| (record.width, record.height))
         };
         if width > 0 && height > 0 {
-            let needed = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
-            if rt == 0 {
-                if state.d3d9().d3d9_backbuffer.len() != needed {
-                    state.d3d9().d3d9_backbuffer = vec![color_0rgb; needed];
+            let texel_count = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
+            if target == 0 {
+                if state.d3d9().d3d9_backbuffer.len() != texel_count {
+                    state.d3d9().d3d9_backbuffer = vec![color_0rgb; texel_count];
                 }
-            } else if let Some(record) = state.d3d9().d3d9_render_targets.get_mut(&rt)
-                && record.pixels.len() != needed
+            } else if let Some(record) = state.d3d9().d3d9_render_targets.get_mut(&target)
+                && record.pixels.len() != texel_count
             {
-                record.pixels = std::sync::Arc::new(vec![color_0rgb; needed]);
+                record.pixels = std::sync::Arc::new(vec![color_0rgb; texel_count]);
             }
             if rects_va != 0 && rect_count > 0 {
                 let mut rect_bytes = vec![0_u8; rect_count.saturating_mul(16)];
@@ -555,10 +555,10 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
                                 .and_then(|s| s.try_into().ok())
                                 .unwrap_or([0; 4]),
                         );
-                        let output: &mut [u32] = if rt == 0 {
+                        let output: &mut [u32] = if target == 0 {
                             &mut state.d3d9().d3d9_backbuffer
                         } else {
-                            state.d3d9().d3d9_render_targets.get_mut(&rt).map_or(
+                            state.d3d9().d3d9_render_targets.get_mut(&target).map_or(
                                 &mut [][..],
                                 |record| {
                                     std::sync::Arc::make_mut(&mut record.pixels).as_mut_slice()
@@ -570,13 +570,13 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
                         );
                     }
                 }
-            } else if rt == 0 {
+            } else if target == 0 {
                 state.d3d9().d3d9_backbuffer.fill(color_0rgb);
-            } else if let Some(record) = state.d3d9().d3d9_render_targets.get_mut(&rt) {
+            } else if let Some(record) = state.d3d9().d3d9_render_targets.get_mut(&target) {
                 std::sync::Arc::make_mut(&mut record.pixels).fill(color_0rgb);
             }
             // The whole frame changed — a partial Present region is invalid.
-            if rt == 0 {
+            if target == 0 {
                 state.d3d9().d3d9_dirty = None;
             }
         }
@@ -1102,7 +1102,7 @@ pub fn handle_get_indices(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 pub fn handle_create_vertex_buffer(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     // The FVF must describe a vertex layout the rasterizer can decode; an
     // unparseable mask (no XYZ/XYZRHW, or both) is a real Create-time error.
-    create_buffer_impl(ctx, "CreateVertexBuffer", D3d9Iface::VertexBuffer9, |fvf| {
+    create_buffer(ctx, "CreateVertexBuffer", D3d9Iface::VertexBuffer9, |fvf| {
         parse_fvf(fvf).is_some()
     })
 }
@@ -1113,7 +1113,7 @@ pub fn handle_create_vertex_buffer(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 /// The format must be `D3DFMT_INDEX16` (101) or `D3DFMT_INDEX32` (102); the
 /// index size drives the buffer-form `DrawIndexedPrimitive` fetch.
 pub fn handle_create_index_buffer(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    create_buffer_impl(
+    create_buffer(
         ctx,
         "CreateIndexBuffer",
         D3d9Iface::IndexBuffer9,
@@ -1125,7 +1125,7 @@ pub fn handle_create_index_buffer(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 /// (`rcx` = this, `rdx` = length, `r8` = usage, `r9` = FVF/format; pool,
 /// output pointer and shared handle on the stack), validate via `validator`,
 /// allocate the buffer object, and write back the interface pointer.
-fn create_buffer_impl(
+fn create_buffer(
     ctx: &mut HandlerContext<'_>,
     api_name: &str,
     iface: D3d9Iface,
@@ -1161,7 +1161,7 @@ fn create_buffer_impl(
     let format = low_u32(format_raw, "buffer FVF/format")?;
     let pool = low_u32(pool_raw, "buffer pool")?;
 
-    let iface_pointer = match iface {
+    let iface_name = match iface {
         D3d9Iface::IndexBuffer9 => "IDirect3DIndexBuffer9",
         _ => "IDirect3DVertexBuffer9",
     };
@@ -1173,7 +1173,7 @@ fn create_buffer_impl(
             D3DERR_INVALIDCALL
         } else {
             write_guest_u64(engine, pp_buffer, object)
-                .with_context(|| format!("failed to return {iface_pointer} pointer"))?;
+                .with_context(|| format!("failed to return {iface_name} pointer"))?;
             D3D_OK
         }
     } else {
