@@ -12,8 +12,8 @@ use super::{
     Context, HandlerContext, Result, WinApiHandlerResult, read_u32, with_typed_write,
     write_guest_ansi_c_string, write_guest_utf16_c_string,
 };
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::{WinRect, WinWindowInfo};
+use crate::win64_args::{ArgReg, read_arg};
 
 mod class;
 mod create;
