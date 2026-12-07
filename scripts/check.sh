@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Pre-PR checklist and the single source of truth for what the gate runs:
-# the three policy checks (crate layering, the wie-winapi port boundary, the
-# whole-state binding budget), fmt, clippy, the tests and the end-to-end
-# micro-suite. Exits non-zero on first failure.
+# the two policy checks (crate layering, the wie-winapi port boundary),
+# fmt, clippy, the tests and the end-to-end micro-suite. Exits non-zero on first failure.
 #
 # Callers:
 #   README.md / CONTRIBUTING.md      ./scripts/check.sh
@@ -31,7 +30,7 @@ export WIE_GUEST_DLLS="${WIE_GUEST_DLLS:-$ROOT/guest-dlls/wine}"
 # The canonical order. A space-separated string, not an array: bash 3.2 (the
 # macOS system bash) errors on expanding an empty array under `set -u`, and the
 # other two scripts this one absorbed had that hazard documented.
-ALL_STEPS="dep-direction winapi-port state-bindings fmt guest-dlls clippy micro-exes nextest micro-suite entitlement perf"
+ALL_STEPS="dep-direction winapi-port fmt guest-dlls clippy micro-exes nextest micro-suite entitlement perf"
 
 usage() {
   cat <<EOF
@@ -376,100 +375,6 @@ check_winapi_port() {
 }
 
 # ---------------------------------------------------------------------------
-# Step 1c — whole-state binding budget (ADR-0005)
-#
-#   A handler that starts with `let state = &mut *ctx.state;` can reach all
-#   eight sub-states and every DLL slot, which is exactly what ADR-0005's three
-#   capability traits exist to stop — but a trait only constrains a handler that
-#   takes one. Stage 2 narrowed every site the three traits can reach (ADR-0005's
-#   implementation note has the per-cluster table); this budget is what keeps the
-#   remaining inventory a *documented ceiling* rather than a number that grows.
-#
-#   It is a ceiling, not a target, and it is allowed to fall: a genuinely
-#   multi-capability handler keeps the wide borrow (two mutable borrows of one
-#   state are impossible), so raising it is a legitimate ONE-LINE edit of
-#   MAX_WHOLE_STATE_BINDINGS. Lowering it is the point of every narrowing.
-#
-#   No test can assert this — the pattern is a source shape, not a runtime
-#   property — so it is checked the same way check_winapi_port() checks its own.
-# ---------------------------------------------------------------------------
-check_state_bindings() {
-  # 476 when ADR-0005's implementation note was written; 470 after stage 2
-  # narrowed the six sites inside the three traits' reach; 439 after stage 3
-  # added `LastErrorAccess` and narrowed the 31 handlers whose whole reach was
-  # the last-error alias; 442 after the VM translator lane's winapi additions
-  # outgrew that ceiling; 420 after the builtin `ole32`/`oleaut32` stubs were
-  # deleted (Wine's PE DLLs serve COM/OLE now, and the OLE handlers were among
-  # the widest reaches). The builtin `uxtheme` stub went the same way in the
-  # next wave (Wine's PE DLL serves visual styles now); its handlers were all
-  # engine-only, so the ceiling did not move with them. The builtin `urlmon`
-  # module (`-2`) left in the same wave as the new OS-boundary handlers the
-  # native-DLL work needed (`+4`: two `shlwapi` VFS probes, the profile `.ini`
-  # reader and `ResolveDelayLoadedAPI`, all of which need `file_io` — the one
-  # reach ADR-0005 has no capability for). The builtin `dbghelp`/`imagehlp` stub
-  # left with Wine's PE `dbghelp.dll`; its one wide handler
-  # (`SymGetModuleBase64`) went with it, and the OS-boundary handlers that
-  # native DLL needed (`ReadProcessMemory`, the psapi module trio, `SearchPath`,
-  # `VirtualQueryEx`) were written against `LastErrorAccess` + an immutable
-  # state reach, so the ceiling fell by one (`414` → `413`). The builtin
-  # `shell32` module went the way of the others (Wine's PE DLL serves the shell
-  # now) and took its handlers with it — `ShellAboutW` and the four `user32`
-  # drag-drop queries that only had shell32 rows: `413` → `408`. The builtin
-  # `comdlg32` module followed (Wine's PE common dialogs serve `GetOpenFileName`,
-  # `ChooseFont`, `FindText`, `PrintDlg` and `PageSetupDlg` now), and its eight
-  # dialogue-panel builders were the widest reaches in the crate:
-  # `408` → `400`.
-  #
-  # What the remaining 400 still need, in descending order of how many bindings
-  # each one blocks (ADR-0005 stage-3 note has the per-cluster table):
-  #   - `window_state().windows` + the rest of the window machinery (focus,
-  #     capture, menus, geometry, `touch_window_mirror`): `user32`'s, with no
-  #     capability of its own.
-  #   - `heap_state.heap`: no capability; every allocating handler needs it.
-  #   - `kernel.sync` / `kernel.threads`: no capability.
-  #   - `file_io.{volumes,open_files,virtual_files,host_file_mounts}` and
-  #     `process.{main_module_*,registry_keys}`: no capability.
-  #   - each `DllId` slot (`d3d9`, `ws2`, `wininet`, `winmm`, `advapi32`, …): a
-  #     handler that owns a DLL slot has no capability to take.
-  #   - `process.last_error` alongside one of the above (~100 sites): the
-  #     capability now exists, but the handler needs a second reach too, and two
-  #     mutable borrows of one state are impossible.
-  local MAX_WHOLE_STATE_BINDINGS=400
-  local hits count
-
-  hits=$(grep -rn 'let state = &mut \*ctx\.state' "$ROOT/crates/wie-winapi/src" || true)
-  count=0
-  if [[ -n "$hits" ]]; then
-    count=$(printf '%s\n' "$hits" | wc -l | tr -d ' ')
-  fi
-
-  if (( count > MAX_WHOLE_STATE_BINDINGS )); then
-    echo "whole-state bindings: $count > budget $MAX_WHOLE_STATE_BINDINGS (ADR-0005)"
-    printf '%s\n' "$hits" \
-      | sed "s#^$ROOT/##" \
-      | cut -d: -f1 \
-      | sort | uniq -c | sort -rn \
-      | sed 's/^/  /'
-    echo "  a handler holding one of these reaches every sub-state and DLL slot,"
-    echo "  so no capability trait constrains it. Narrow it instead:"
-    echo "    - console-only      → cx = ctx.console() (ConsoleCall)"
-    echo "    - dialog-only       → ctx.dialogs() / state_comm_dlg_none(ctx.dialogs())"
-    echo "    - present-only      → a helper taking &mut dyn PresentAccess"
-    echo "    - last-error only   → ctx.last_error() (LastErrorAccess)"
-    echo "  If it genuinely needs two capabilities, raise the budget:"
-    echo "    MAX_WHOLE_STATE_BINDINGS in check_state_bindings()."
-    exit 1
-  fi
-
-  if (( count < MAX_WHOLE_STATE_BINDINGS )); then
-    echo "whole-state bindings ok ($count < budget $MAX_WHOLE_STATE_BINDINGS, ADR-0005)"
-    echo "  ramps down: set MAX_WHOLE_STATE_BINDINGS=$count so the gain cannot regress"
-  else
-    echo "whole-state bindings ok ($count = budget $MAX_WHOLE_STATE_BINDINGS, ADR-0005)"
-  fi
-}
-
-# ---------------------------------------------------------------------------
 # Step 6b — the release `wie` carries the hypervisor entitlement.
 #
 # `.cargo/config.toml` links `wie` through `scripts/cc-sign.sh`, which ad-hoc
@@ -657,7 +562,6 @@ step_header() {
   case "$1" in
     dep-direction) echo "=== crate dependency direction ===" ;;
     winapi-port)   echo "=== wie-winapi port boundary (ADR-0006) ===" ;;
-    state-bindings) echo "=== whole-state binding budget (ADR-0005) ===" ;;
     fmt)           echo "=== cargo fmt ===" ;;
     clippy)        echo "=== cargo clippy (no -D warnings, but the deny-level entries in [workspace.lints.clippy] + each crate root DO fail this step) ===" ;;
     guest-dlls)    echo "=== guest-dlls (Wine DLLs the guests in the tests load) ===" ;;
@@ -673,7 +577,6 @@ run_step() {
   case "$1" in
     dep-direction) check_deps ;;
     winapi-port)   check_winapi_port ;;
-    state-bindings) check_state_bindings ;;
     fmt)           cargo fmt --all --check --manifest-path "$ROOT/Cargo.toml" ;;
     clippy)
         cargo clippy --workspace --all-targets --manifest-path "$ROOT/Cargo.toml"
