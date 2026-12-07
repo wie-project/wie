@@ -54,13 +54,13 @@ const SB_GETTEXT_CAP: usize = 1024;
 /// into part 0 — real comctl32 applies that text as `SB_SETTEXT(0, …)`
 /// internally, so part 0 shows it until a guest overwrites part 0.
 fn status_state_mut(state: &mut WinApiState, hwnd: u64) -> Option<&mut ControlState> {
-    let ws = state.window_state();
-    let seed_text = ws
+    let window_state = state.window_state();
+    let seed_text = window_state
         .windows
         .iter()
         .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
         .map(|w| w.control_text.clone());
-    let control = ws
+    let control = window_state
         .control_states
         .entry(crate::handles::Hwnd::from(hwnd))
         .or_insert_with(|| ControlClassKind::StatusBar.new_state());
@@ -80,10 +80,11 @@ fn status_state_mut(state: &mut WinApiState, hwnd: u64) -> Option<&mut ControlSt
 /// SB_GETTEXT* handlers return.
 #[must_use]
 pub(super) fn status_part_text(state: &WinApiState, hwnd: u64, part: usize) -> String {
-    let stored = match state
-        .try_window_state()
-        .and_then(|ws| ws.control_states.get(&crate::handles::Hwnd::from(hwnd)))
-    {
+    let stored = match state.try_window_state().and_then(|window_state| {
+        window_state
+            .control_states
+            .get(&crate::handles::Hwnd::from(hwnd))
+    }) {
         Some(ControlState::StatusBar { part_texts, .. }) => part_texts.get(part).cloned(),
         _ => None,
     };
@@ -91,8 +92,9 @@ pub(super) fn status_part_text(state: &WinApiState, hwnd: u64, part: usize) -> S
         Some(text) => text,
         None if part == 0 => state
             .try_window_state()
-            .and_then(|ws| {
-                ws.windows
+            .and_then(|window_state| {
+                window_state
+                    .windows
                     .iter()
                     .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
             })
@@ -197,10 +199,11 @@ pub(super) fn dispatch_status_bar_message(
         // SB_GETPARTS: wParam = max parts to copy, lParam = int buffer;
         // returns the part count.
         SB_GETPARTS => {
-            let rights = match state
-                .try_window_state()
-                .and_then(|ws| ws.control_states.get(&crate::handles::Hwnd::from(hwnd)))
-            {
+            let rights = match state.try_window_state().and_then(|window_state| {
+                window_state
+                    .control_states
+                    .get(&crate::handles::Hwnd::from(hwnd))
+            }) {
                 Some(ControlState::StatusBar { part_rights, .. }) => part_rights.clone(),
                 _ => Vec::new(),
             };

@@ -41,7 +41,7 @@ fn handle_get_dlg_item_impl(
 fn get_dlg_item(state: &WinApiState, dialog_hwnd: u64, id: u16) -> u64 {
     state
         .try_window_state()
-        .and_then(|ws| ws.dialog_child(dialog_hwnd, id))
+        .and_then(|window_state| window_state.dialog_child(dialog_hwnd, id))
         .unwrap_or(0)
 }
 
@@ -330,7 +330,7 @@ pub fn handle_check_dlg_button(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     if child == 0 {
         return ctx.finish(0);
     }
-    crate::user32::controls::set_button_check(state, child, check);
+    crate::user32::controls::set_button_check_state(state, child, check);
     ctx.finish(1)
 }
 
@@ -347,7 +347,7 @@ pub fn handle_is_dlg_button_checked(ctx: &mut HandlerContext<'_>) -> Result<WinA
     if child == 0 {
         return ctx.finish(u64::from(crate::user32::BST_UNCHECKED));
     }
-    let checked = crate::user32::controls::button_check(state, child);
+    let checked = crate::user32::controls::button_check_state(state, child);
     ctx.finish(u64::from(checked))
 }
 
@@ -379,15 +379,16 @@ pub fn handle_check_radio_button(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         } else {
             crate::user32::BST_UNCHECKED
         };
-        crate::user32::controls::set_button_check(state, child, value);
+        crate::user32::controls::set_button_check_state(state, child, value);
     }
     ctx.finish(1)
 }
 
 /// Read-only window lookup (for helpers holding `&WinApiState`).
 fn find_window_ref(state: &WinApiState, handle: u64) -> Option<&WindowRecord> {
-    state.try_window_state().and_then(|ws| {
-        ws.windows
+    state.try_window_state().and_then(|window_state| {
+        window_state
+            .windows
             .iter()
             .find(|window| window.handle == crate::handles::Hwnd::from(handle))
     })
@@ -492,10 +493,12 @@ mod tests {
 
     /// Read a NUL-terminated UTF-16LE guest buffer at `ptr` (test-side).
     fn read_guest_utf16(engine: &mut IcedCpu, ptr: u64) -> String {
-        let mut raw = [0_u8; 128];
-        engine.mem_read(ptr, &mut raw).expect("read guest buffer");
+        let mut buffer = [0_u8; 128];
+        engine
+            .mem_read(ptr, &mut buffer)
+            .expect("read guest buffer");
         let mut units = Vec::new();
-        for pair in raw.as_chunks::<2>().0 {
+        for pair in buffer.as_chunks::<2>().0 {
             let unit = u16::from_le_bytes(*pair);
             if unit == 0 {
                 break;
@@ -577,10 +580,12 @@ mod tests {
         ))
         .expect("GetDlgItemTextA should succeed");
         assert_eq!(result.return_value, 4, "4 CP1252 chars, not 5 UTF-8 bytes");
-        let mut raw = [0_u8; 8];
-        engine.mem_read(out_va, &mut raw).expect("read out buffer");
+        let mut buffer = [0_u8; 8];
+        engine
+            .mem_read(out_va, &mut buffer)
+            .expect("read out buffer");
         assert_eq!(
-            &raw[..5],
+            &buffer[..5],
             &[0x63, 0x61, 0x66, 0xE9, 0x00],
             "UTF-8-first read, cp1252 write, NUL-terminated"
         );

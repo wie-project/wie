@@ -364,8 +364,9 @@ fn item_class_identifier(class: &ItemClass) -> Option<WindowClassIdentifier> {
 /// passes its handle as `WM_INITDIALOG`'s `wParam`.
 #[must_use]
 fn first_tabstop_child(state: &WinApiState, dialog_hwnd: u64) -> u64 {
-    state.try_window_state().map_or(0, |ws| {
-        ws.windows
+    state.try_window_state().map_or(0, |window_state| {
+        window_state
+            .windows
             .iter()
             .find(|w| {
                 w.parent_handle == crate::handles::Hwnd::from(dialog_hwnd)
