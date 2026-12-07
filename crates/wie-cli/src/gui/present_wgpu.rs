@@ -14,7 +14,7 @@
 //! All wgpu calls are safe — no `unsafe` lives outside wie-cpu.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use wie_runtime::host::{IRect, SurfaceFrame};
@@ -112,23 +112,23 @@ pub(crate) enum PresentOutcome {
     NotDrawn { retry: bool },
 }
 
-/// wgpu/Metal present backend for one winit window.
+/// Device-wide wgpu state, created once and shared by every window.
 ///
-/// Owns an [`Arc<Window>`] (alongside the app's copy) so the `Surface` can be
-/// `'static` — wgpu keeps the raw window handle alive internally, avoiding a
-/// self-referential struct in `WieApp`.
-pub(crate) struct WgpuPresenter {
-    window: Arc<Window>,
+/// A wgpu [`wgpu::Device`] IS the Metal `MTLDevice` plus its command queue, and
+/// the blit shader, its bind-group layout, the sampler and the compiled
+/// pipeline are device-level objects. Building them per host window (which is
+/// what `init` did) duplicated all of it for every guest top-level: one more
+/// `MTLDevice`, one more shader compile, one more pipeline. This holds them
+/// once per process; [`WgpuPresenter`] keeps only the genuinely per-surface
+/// state.
+///
+/// The instance is restricted to the Metal backend (macOS-only policy). The two
+/// async requests block via `pollster` — wie-cli has no async runtime.
+pub(crate) struct SharedGpu {
     instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// Current surface configuration; width/height are updated on resize.
-    /// The pixel format is baked into this config and the pipeline.
-    config: wgpu::SurfaceConfiguration,
-    /// Fullscreen-triangle blit pipeline (layout from the explicit bind-group
-    /// layout below).
-    pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     /// Nearest clamp-to-edge sampler shared by every staging bind group.
     sampler: wgpu::Sampler,
@@ -136,6 +136,185 @@ pub(crate) struct WgpuPresenter {
     /// chain width/height are clamped to this so `surface.configure` can never
     /// fail validation on an absurd window size.
     max_tex_dim: u32,
+    /// Blit pipelines by surface format. A window on a display with different
+    /// colour handling can advertise a different format (that is what makes the
+    /// format per-surface), so the pipeline is cached per format instead of
+    /// assuming every window shares one.
+    pipelines: Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
+}
+
+impl SharedGpu {
+    /// Create the instance, adapter, device, and the device-level blit state.
+    ///
+    /// The adapter is requested without a `compatible_surface` hint: surfaces
+    /// belong to individual windows and this context outlives all of them. On
+    /// Metal the hint selects nothing — a Mac exposes exactly one adapter — and
+    /// `Surface::get_capabilities` still validates the pairing per window.
+    pub(crate) fn create() -> Result<Arc<Self>> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            display: None,
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .context("request wgpu adapter")?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            // Full device limits, NOT downlevel_defaults: that set caps
+            // `max_texture_dimension_2d` at 2048, which fails
+            // `surface.configure` validation for full-screen windows (e.g.
+            // 2094×1366 physical pixels on a 15" MacBook). The default set
+            // allows 8192 — plenty for any macOS display.
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .context("request wgpu device")?;
+        let max_tex_dim = device.limits().max_texture_dimension_2d;
+
+        // Validation errors (e.g. a mis-sized configure) otherwise translate
+        // into a panic via wgpu's default fatal handler. Log them instead — the
+        // present loop skips/reconfigures and keeps running.
+        device.on_uncaptured_error(Arc::new(|e| {
+            tracing::warn!(target: "wiegui", error = %e, "wgpu uncaptured error");
+        }));
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wie present blit layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wie present nearest sampler"),
+            // Nearest = identical scaling semantics to the CPU `stretch_nearest`.
+            // Clamp-to-edge: sampling past the last
+            // pixel row/column repeats the edge, matching a clamped blit.
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 0.0,
+            compare: None,
+            anisotropy_clamp: 1,
+            border_color: None,
+        });
+        Ok(Arc::new(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            bind_group_layout,
+            sampler,
+            max_tex_dim,
+            pipelines: Mutex::new(Vec::new()),
+        }))
+    }
+
+    /// The blit pipeline for `format`, compiled on first use and cached.
+    ///
+    /// A format cache rather than one pipeline: the target format is a surface
+    /// property, and every window's presenter draws with the pipeline built for
+    /// its own surface.
+    fn pipeline_for(&self, format: wgpu::TextureFormat) -> Result<wgpu::RenderPipeline> {
+        let mut pipelines = self
+            .pipelines
+            .lock()
+            .map_err(|_| anyhow::anyhow!("blit pipeline cache poisoned"))?;
+        if let Some((_, pipeline)) = pipelines.iter().find(|(cached, _)| *cached == format) {
+            return Ok(pipeline.clone());
+        }
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("wie present blit shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(BLIT_SHADER)),
+            });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("wie present blit pipeline layout"),
+                bind_group_layouts: &[Some(&self.bind_group_layout)],
+                immediate_size: 0,
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("wie present blit pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        // No blending: the shader outputs opaque colors.
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        pipelines.push((format, pipeline.clone()));
+        Ok(pipeline)
+    }
+}
+
+/// wgpu/Metal present backend for one winit window.
+///
+/// Owns an [`Arc<Window>`] (alongside the app's copy) so the `Surface` can be
+/// `'static` — wgpu keeps the raw window handle alive internally, avoiding a
+/// self-referential struct in `WieApp`.
+///
+/// Everything except `shared` is per-surface state. The device, queue, shader
+/// and sampler live in [`SharedGpu`]; `pipeline` is a clone of the shared
+/// pipeline for this surface's format (cheap, refcounted) kept here because
+/// every submit needs it.
+pub(crate) struct WgpuPresenter {
+    window: Arc<Window>,
+    shared: Arc<SharedGpu>,
+    surface: wgpu::Surface<'static>,
+    /// Current surface configuration; width/height are updated on resize.
+    /// The pixel format is baked into this config and the pipeline.
+    config: wgpu::SurfaceConfiguration,
+    /// Fullscreen-triangle blit pipeline (layout from the explicit bind-group
+    /// layout in [`SharedGpu`]).
+    pipeline: wgpu::RenderPipeline,
     /// Guest-frame staging texture (frame-sized), recreated on size change.
     staging: Option<StagingFrame>,
     /// Generation + size of the frame currently staged in `staging`. A present
@@ -164,55 +343,24 @@ pub(crate) struct WgpuPresenter {
 }
 
 impl WgpuPresenter {
-    /// Create the Metal instance, surface, device, and blit pipeline.
+    /// Create this window's surface, configure it, and bind the shared device
+    /// state to it.
     ///
-    /// The instance is restricted to the Metal backend (macOS-only policy).
-    /// The two async requests (adapter, device) block via `pollster` — wie-cli
-    /// has no async runtime.
-    pub(crate) fn init(window: Arc<Window>) -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::METAL,
-            flags: wgpu::InstanceFlags::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            backend_options: wgpu::BackendOptions::default(),
-            display: None,
-        });
+    /// The device, queue, shader, bind-group layout and sampler come from
+    /// `shared` ([`SharedGpu`]) — a window adds only what belongs to its own
+    /// surface. The adapter is not re-probed here, so a second window costs one
+    /// surface plus one pipeline lookup instead of a whole device.
+    pub(crate) fn init(window: Arc<Window>, shared: Arc<SharedGpu>) -> Result<Self> {
         // `Arc<Window>` implements HasWindowHandle + HasDisplayHandle (rwh_06),
         // so create_surface yields a 'static surface — the presenter owns a
         // window clone and wgpu keeps the handle alive internally.
-        let surface = instance
+        let surface = shared
+            .instance
             .create_surface(window.clone())
             .context("create wgpu surface")?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .context("request wgpu adapter")?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            // Full device limits, NOT downlevel_defaults: that set caps
-            // `max_texture_dimension_2d` at 2048, which fails
-            // `surface.configure` validation for full-screen windows (e.g.
-            // 2094×1366 physical pixels on a 15" MacBook). The default set
-            // allows 8192 — plenty for any macOS display.
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        }))
-        .context("request wgpu device")?;
-        let max_tex_dim = device.limits().max_texture_dimension_2d;
+        let max_tex_dim = shared.max_tex_dim;
 
-        // Validation errors (e.g. a mis-sized configure) otherwise translate
-        // into a panic via wgpu's default fatal handler. Log them instead —
-        // the present loop skips/reconfigures and keeps running.
-        device.on_uncaptured_error(Arc::new(|e| {
-            tracing::warn!(target: "wiegui", error = %e, "wgpu uncaptured error");
-        }));
-
-        let caps = surface.get_capabilities(&adapter);
+        let caps = surface.get_capabilities(&shared.adapter);
         let format = caps
             .formats
             .iter()
@@ -240,93 +388,16 @@ impl WgpuPresenter {
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
         };
-        surface.configure(&device, &config);
+        surface.configure(&shared.device, &config);
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("wie present blit shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(BLIT_SHADER)),
-        });
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("wie present blit layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("wie present blit pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("wie present nearest sampler"),
-            // Nearest = identical scaling semantics to the CPU `stretch_nearest`.
-            // Clamp-to-edge: sampling past the last
-            // pixel row/column repeats the edge, matching a clamped blit.
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            lod_min_clamp: 0.0,
-            lod_max_clamp: 0.0,
-            compare: None,
-            anisotropy_clamp: 1,
-            border_color: None,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("wie present blit pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // No blending: the shader outputs opaque colors.
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = shared.pipeline_for(format)?;
 
         Ok(Self {
             window,
-            instance,
+            shared,
             surface,
-            device,
-            queue,
             config,
             pipeline,
-            bind_group_layout,
-            sampler,
-            max_tex_dim,
             staging: None,
             last_uploaded: None,
             force_full: false,
@@ -339,10 +410,11 @@ impl WgpuPresenter {
     /// reconfigure it at the current window size.
     fn recreate_surface(&mut self) -> Result<()> {
         self.surface = self
+            .shared
             .instance
             .create_surface(self.window.clone())
             .context("recreate wgpu surface")?;
-        self.surface.configure(&self.device, &self.config);
+        self.surface.configure(&self.shared.device, &self.config);
         Ok(())
     }
 
@@ -351,9 +423,9 @@ impl WgpuPresenter {
     /// to the device's 2D texture limit so an absurd size can never trip
     /// `surface.configure` validation.
     pub(crate) fn resize(&mut self, width: u32, height: u32) {
-        self.config.width = width.max(1).min(self.max_tex_dim);
-        self.config.height = height.max(1).min(self.max_tex_dim);
-        self.surface.configure(&self.device, &self.config);
+        self.config.width = width.max(1).min(self.shared.max_tex_dim);
+        self.config.height = height.max(1).min(self.shared.max_tex_dim);
+        self.surface.configure(&self.shared.device, &self.config);
     }
 
     /// Upload `frame` (region or full) to the staging texture and blit it to
@@ -503,6 +575,7 @@ impl WgpuPresenter {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
+            .shared
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         if let Some(upload) = pending_upload {
@@ -569,10 +642,10 @@ impl WgpuPresenter {
             pass.set_bind_group(0, &staging_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.queue.submit(Some(encoder.finish()));
+        self.shared.queue.submit(Some(encoder.finish()));
         // wgpu 30 moved present from `SurfaceTexture::present()` to
         // `Queue::present(&self, stex)` — same operation.
-        self.queue.present(stex);
+        self.shared.queue.present(stex);
         Ok(PresentOutcome::Drawn)
     }
 
@@ -592,8 +665,7 @@ impl WgpuPresenter {
         region: Option<IRect>,
     ) -> Result<Option<PendingUpload>> {
         let Self {
-            device,
-            queue,
+            shared,
             upload,
             upload_scratch,
             ..
@@ -605,7 +677,7 @@ impl WgpuPresenter {
         let aligned = u32::try_from(COPY_BYTES_PER_ROW_ALIGNMENT).unwrap_or(256);
         let pitch = src.bytes_per_row.div_ceil(aligned).saturating_mul(aligned);
         let needed = u64::from(pitch).saturating_mul(u64::from(src.rows));
-        let slot = ensure_upload_buffer(device, queue, upload, needed)?;
+        let slot = ensure_upload_buffer(&shared.device, &shared.queue, upload, needed)?;
         {
             let mut view = slot
                 .buffer
@@ -667,7 +739,7 @@ impl WgpuPresenter {
     /// RGBA8 staging here would swap R/B: guest blue #0078D7 rendered as
     /// orange.)
     fn make_staging_frame(&self, width: u32, height: u32) -> Result<StagingFrame> {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = self.shared.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("wie guest frame staging"),
             size: wgpu::Extent3d {
                 width,
@@ -682,20 +754,23 @@ impl WgpuPresenter {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wie guest frame staging bind group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        let bind_group = self
+            .shared
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wie guest frame staging bind group"),
+                layout: &self.shared.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.shared.sampler),
+                    },
+                ],
+            });
         Ok(StagingFrame {
             width,
             height,

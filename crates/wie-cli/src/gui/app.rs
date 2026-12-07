@@ -513,7 +513,7 @@ impl WieApp {
             let window_runtime = WindowRuntime {
                 hwnd: Hwnd::from(hwnd),
                 window: window.clone(),
-                surface: init_present_backend(&window),
+                surface: init_present_backend(&window, &mut self.gpu),
                 last_presented: None,
                 pending_size: None,
                 last_resize: None,
@@ -693,6 +693,9 @@ pub(crate) type ParentWindowSlots = Arc<Mutex<HashMap<u64, Arc<Window>>>>;
 /// guest can hand the surface buffer back zero-copy on the next paint.
 type PresentBackend = crate::gui::present_wgpu::WgpuPresenter;
 
+/// Device-wide wgpu state shared by every window's [`PresentBackend`].
+type SharedGpu = crate::gui::present_wgpu::SharedGpu;
+
 /// Bounded redraw-retry budget for one window's present loop.
 ///
 /// The delay before the next present attempt after a `NotDrawn` skip, or
@@ -738,8 +741,22 @@ impl WindowRuntime {
 
 /// Initialize the wgpu present backend. wgpu init is expected to succeed on
 /// macOS (Metal backend); a failure here means the host cannot present at all.
-fn init_present_backend(window: &Arc<Window>) -> Option<PresentBackend> {
-    crate::gui::present_wgpu::WgpuPresenter::init(window.clone()).ok()
+fn init_present_backend(
+    window: &Arc<Window>,
+    gpu: &mut Option<Arc<SharedGpu>>,
+) -> Option<PresentBackend> {
+    // One device (one MTLDevice, one queue, one blit pipeline) for the whole
+    // process: a second top-level window reuses it and pays only for its own
+    // surface, staging texture and upload buffer.
+    let shared = match gpu.as_ref() {
+        Some(shared) => Arc::clone(shared),
+        None => {
+            let created = SharedGpu::create().ok()?;
+            *gpu = Some(Arc::clone(&created));
+            created
+        }
+    };
+    crate::gui::present_wgpu::WgpuPresenter::init(window.clone(), shared).ok()
 }
 
 /// Build the winit window attributes for the guest's first window.
@@ -779,6 +796,12 @@ struct WieApp {
     /// empty until the first frame creates the first window, then reconciled
     /// from the guest on every publish (see [`WieApp::reconcile_windows`]).
     windows: WindowRegistry,
+    /// The shared wgpu device every window presents through, created with the
+    /// first window. Owned here rather than per window so a surface and device
+    /// never outlive each other in the wrong order: the presenters are dropped
+    /// with `windows`, and this drop (which releases the Metal device) comes
+    /// after, when `WieApp` itself goes away.
+    gpu: Option<Arc<SharedGpu>>,
     /// Guest HWND of the primary (first-created) host window — the window
     /// that mirrors the guest's main window. Input events that are not yet
     /// per-window (keyboard, focus, and the mouse hit-test fallback — L2's
@@ -1437,6 +1460,7 @@ pub fn run_gui_windowed(
         handle: Some(handle),
         capture_stop: false,
         windows: WindowRegistry::new(),
+        gpu: None,
         primary_hwnd: None,
         pending_frame,
         window_slots,
