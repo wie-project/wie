@@ -154,7 +154,7 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     // cursor, which serves the guest seek/size acceleration) and still reach
     // the host handler? Then the slot bought *this* call nothing — every read is
     // a host read since the byte mirror was removed. See `readfile_slots`.
-    crate::kernel32::file_stages::count_read(slotted, bytes_to_read);
+    crate::kernel32::file_stages::count_read_file_call(slotted, bytes_to_read);
 
     if streaming {
         // One `open_files` lookup serves the whole streaming call: the borrow
@@ -187,13 +187,13 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
                 .get(&handle)
                 .cloned()
                 .or_else(|| {
-                    let f = crate::vfs::open_stream_cached(host).ok()?;
-                    state.file_io.cached_streams.insert(handle, f.clone());
-                    Some(f)
+                    let stream = crate::vfs::open_stream_cached(host).ok()?;
+                    state.file_io.cached_streams.insert(handle, stream.clone());
+                    Some(stream)
                 });
             // Read straight into guest memory when the destination is one mapped,
             // writable span. The old shape allocated `requested` bytes, let libc
-            // zero them, read into them, truncated to `n` and then copied the
+            // zero them, read into them, truncated to `bytes_read` and then copied the
             // result into the guest: three passes per chunk over a buffer whose
             // first memset was thrown away. `host_slice_mut` denies executable
             // spans (so no SMC invalidation is owed), and a span that is not
@@ -202,27 +202,32 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
             //
             // The probe and the use are two calls because the returned borrow must
             // end before the fallback can touch `engine` mutably again.
-            let direct = requested > 0 && engine.host_slice_mut(buffer_va, requested).is_some();
-            let n = if direct {
+            let can_read_directly =
+                requested > 0 && engine.host_slice_mut(buffer_va, requested).is_some();
+            let bytes_read = if can_read_directly {
                 let dst = engine
                     .host_slice_mut(buffer_va, requested)
                     .unwrap_or(&mut []);
                 read_into_host(&cached, Some(host), cursor_before, dst)
             } else {
                 let mut bounce = vec![0_u8; requested];
-                let n = read_into_host(&cached, Some(host), cursor_before, &mut bounce);
-                if n > 0 {
-                    let head = bounce.get(..n).context("ReadFile bounce bounds")?;
+                let bytes_read = read_into_host(&cached, Some(host), cursor_before, &mut bounce);
+                if bytes_read > 0 {
+                    let head = bounce.get(..bytes_read).context("ReadFile bounce bounds")?;
                     engine
                         .mem_write(buffer_va, head)
                         .context("failed to write ReadFile stream bytes")?;
                 }
-                n
+                bytes_read
             };
-            let cursor_after = cursor_before.saturating_add(u64::try_from(n).unwrap_or(0));
+            let cursor_after = cursor_before.saturating_add(u64::try_from(bytes_read).unwrap_or(0));
             open_file.cursor = cursor_after;
             if bytes_read_va != 0 {
-                write_guest_u32(engine, bytes_read_va, u32::try_from(n).unwrap_or(0))?;
+                write_guest_u32(
+                    engine,
+                    bytes_read_va,
+                    u32::try_from(bytes_read).unwrap_or(0),
+                )?;
             }
             (is_main, cursor_after)
         };
@@ -234,9 +239,9 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         // Buffered path: exe-flag strings are cloned before the single
         // mutable borrow so no extra hash lookups are needed inside.
         let is_exe_of = {
-            let p = &state.process;
-            let main_path = p.main_module_path.clone();
-            let main_name = p.main_module_file_name.clone();
+            let process = &state.process;
+            let main_path = process.main_module_path.clone();
+            let main_name = process.main_module_file_name.clone();
             move |pg: &str| {
                 paths_match_guest(pg, &main_path)
                     || guest_basename(pg).eq_ignore_ascii_case(&main_name)
@@ -417,12 +422,12 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
                 .get(&handle)
                 .cloned()
                 .or_else(|| {
-                    let f = crate::vfs::open_stream_cached(&host).ok()?;
-                    state.file_io.cached_streams.insert(handle, f.clone());
-                    Some(f)
+                    let stream = crate::vfs::open_stream_cached(&host).ok()?;
+                    state.file_io.cached_streams.insert(handle, stream.clone());
+                    Some(stream)
                 });
-            if let Some(ref f) = cached {
-                crate::vfs::cached_write_at(f, cursor_before, &data)
+            if let Some(ref stream) = cached {
+                crate::vfs::cached_write_at(stream, cursor_before, &data)
                     .map_err(|e| anyhow::anyhow!("host WriteFile (cached): {e}"))?;
             } else {
                 crate::vfs::host_write_at(&host, cursor_before, &data)
@@ -618,7 +623,7 @@ pub fn handle_backup_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         return ctx.finish(1);
     }
     let to_write_usize = usize::try_from(to_write).unwrap_or(0);
-    let ok = match state.file_io.open_files.get_mut(&handle) {
+    let is_written = match state.file_io.open_files.get_mut(&handle) {
         Some(file) => {
             let mut chunk = vec![0_u8; to_write_usize];
             engine.mem_read(buf, &mut chunk)?;
@@ -645,12 +650,12 @@ pub fn handle_backup_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         }
         None => false,
     };
-    if ok {
+    if is_written {
         // Push the new bytes/cursor into the guest-I/O arena before any guest read.
         let _ = crate::guest_io_host::sync_slot_from_host(engine, state, handle).ok();
     }
-    state.process.last_error = if ok { 0 } else { ERROR_INVALID_HANDLE };
-    ctx.finish(u64::from(ok))
+    state.process.last_error = if is_written { 0 } else { ERROR_INVALID_HANDLE };
+    ctx.finish(u64::from(is_written))
 }
 pub fn handle_flush_file_buffers(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;

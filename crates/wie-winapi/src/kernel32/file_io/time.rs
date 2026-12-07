@@ -292,11 +292,19 @@ pub fn handle_get_file_size(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 }
 pub fn handle_compare_file_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let a = engine.read_rcx()?;
-    let b = engine.read_rdx()?;
-    let ta = if a == 0 { 0 } else { read_u64(engine, a)? };
-    let tb = if b == 0 { 0 } else { read_u64(engine, b)? };
-    let cmp: i32 = match ta.cmp(&tb) {
+    let first_va = engine.read_rcx()?;
+    let second_va = engine.read_rdx()?;
+    let first_filetime = if first_va == 0 {
+        0
+    } else {
+        read_u64(engine, first_va)?
+    };
+    let second_filetime = if second_va == 0 {
+        0
+    } else {
+        read_u64(engine, second_va)?
+    };
+    let cmp: i32 = match first_filetime.cmp(&second_filetime) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -320,18 +328,18 @@ pub fn handle_local_file_time_to_file_time(
     // daylight dates, so the local↔UTC shift is the identity here by policy
     // rather than by omission. A guest that asks for its zone gets the same
     // answer this applies.
-    let t = read_u64(engine, local)?;
-    write_guest_u64(engine, file, t)?;
+    let filetime = read_u64(engine, local)?;
+    write_guest_u64(engine, file, filetime)?;
     ret_bool_true(engine, "LocalFileTimeToFileTime")
 }
 pub fn handle_file_time_to_dos_date_time(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let ft = engine.read_rcx()?;
+    let filetime_va = engine.read_rcx()?;
     let date_va = engine.read_rdx()?;
     let time_va = engine.read_r8()?;
-    if ft == 0 {
+    if filetime_va == 0 {
         return ret_u64(engine, 0, "FileTimeToDosDateTime");
     }
     // Fixed DOS date/time: 2026-07-19 12:00:00 → rough encoding.
@@ -353,11 +361,11 @@ pub fn handle_dos_date_time_to_file_time(
     let engine = &mut *ctx.engine;
     let _date = engine.read_rcx()?;
     let _time = engine.read_rdx()?;
-    let ft = engine.read_r8()?;
-    if ft == 0 {
+    let filetime_va = engine.read_r8()?;
+    if filetime_va == 0 {
         return ret_u64(engine, 0, "DosDateTimeToFileTime");
     }
-    write_guest_u64(engine, ft, FIXED_SYSTEM_FILETIME)?;
+    write_guest_u64(engine, filetime_va, FIXED_SYSTEM_FILETIME)?;
     ret_bool_true(engine, "DosDateTimeToFileTime")
 }
 

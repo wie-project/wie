@@ -4,9 +4,9 @@ use super::{
     INVALID_HANDLE_VALUE, LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result, WinApiHandlerResult,
     finish_create_file_create_only, handle_move_file_w, is_open_file_handle, low_u32,
     read_ansi_string_from_cpu, read_wide_string_from_cpu, resolve_full_windows_path, ret_bool_true,
-    ret_u64, stat_guest_path, temp_name_id_u32, write_fixed_dir_a, write_fixed_dir_w,
-    write_guest_u32, write_guest_u64, write_guest_utf16_units, write_mock_string_a,
-    write_mock_string_w,
+    ret_u64, stat_guest_path, temp_name_id_u32, write_capped_string_a, write_capped_string_w,
+    write_fixed_dir_a, write_fixed_dir_w, write_guest_u32, write_guest_u64,
+    write_guest_utf16_units,
 };
 use crate::guest_layout::FileAttributeData;
 use crate::guest_memory::with_typed_write;
@@ -160,13 +160,13 @@ fn get_compressed_file_size(
     };
     let cwd = state.file_io.cwd_utf8();
     let full = resolve_full_windows_path(&cwd, &path);
-    let st = stat_guest_path(state, &full);
-    if st.kind == crate::vfs::PathKind::NotFound {
+    let stat = stat_guest_path(state, &full);
+    if stat.kind == crate::vfs::PathKind::NotFound {
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return ctx.finish(INVALID_FILE_ATTRIBUTES);
     }
     state.process.last_error = 0;
-    ctx.finish(st.size)
+    ctx.finish(stat.size)
 }
 /// Handles `KERNEL32.dll!GetCompressedFileSizeA`.
 pub fn handle_get_compressed_file_size_a(
@@ -226,9 +226,9 @@ fn get_volume_information(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Wi
         .unwrap_or("Bottle")
         .to_owned();
     if wide {
-        write_mock_string_w(engine, state, &label, vol_name, vol_name_len)?;
+        write_capped_string_w(engine, state, &label, vol_name, vol_name_len)?;
     } else {
-        write_mock_string_a(engine, state, &label, vol_name, vol_name_len)?;
+        write_capped_string_a(engine, state, &label, vol_name, vol_name_len)?;
     }
 
     // Same fake volume serial the BY_HANDLE_FILE_INFORMATION path reports.
@@ -248,9 +248,9 @@ fn get_volume_information(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Wi
     let fs_name_written = if name_va == 0 {
         4
     } else if wide {
-        write_mock_string_w(engine, state, "NTFS", name_va, 16)?
+        write_capped_string_w(engine, state, "NTFS", name_va, 16)?
     } else {
-        write_mock_string_a(engine, state, "NTFS", name_va, 16)?
+        write_capped_string_a(engine, state, "NTFS", name_va, 16)?
     };
     if fs_len_va != 0 {
         let _unused = write_guest_u32(
@@ -323,14 +323,14 @@ pub fn handle_get_file_attributes_ex_w(
     let path = read_wide_string_from_cpu(engine, path_va, 1024)?;
     let cwd = state.file_io.cwd_utf8();
     let full = resolve_full_windows_path(&cwd, &path);
-    let st = stat_guest_path(state, &full);
-    if st.kind == crate::vfs::PathKind::NotFound {
+    let stat = stat_guest_path(state, &full);
+    if stat.kind == crate::vfs::PathKind::NotFound {
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return ctx.finish(0);
     }
     if info_va != 0 {
         with_typed_write::<FileAttributeData, _, _>(engine, info_va, |data| {
-            data.dw_file_attributes = st.attributes;
+            data.dw_file_attributes = stat.attributes;
             let ft_low = u32::try_from(FIXED_SYSTEM_FILETIME & 0xffff_ffff).unwrap_or(0);
             let ft_high = u32::try_from(FIXED_SYSTEM_FILETIME >> 32).unwrap_or(0);
             data.ft_creation_time_low = ft_low;
@@ -339,8 +339,8 @@ pub fn handle_get_file_attributes_ex_w(
             data.ft_last_access_time_high = ft_high;
             data.ft_last_write_time_low = ft_low;
             data.ft_last_write_time_high = ft_high;
-            data.n_file_size_high = u32::try_from(st.size >> 32).unwrap_or(0);
-            data.n_file_size_low = u32::try_from(st.size & 0xFFFF_FFFF).unwrap_or(0);
+            data.n_file_size_high = u32::try_from(stat.size >> 32).unwrap_or(0);
+            data.n_file_size_low = u32::try_from(stat.size & 0xFFFF_FFFF).unwrap_or(0);
             Ok(())
         })
         .context("failed to write WIN32_FILE_ATTRIBUTE_DATA")?;
@@ -360,14 +360,14 @@ pub fn handle_get_file_attributes_ex_a(
     let path = read_ansi_string_from_cpu(engine, path_va, 1024)?;
     let cwd = state.file_io.cwd_utf8();
     let full = resolve_full_windows_path(&cwd, &path);
-    let st = stat_guest_path(state, &full);
-    if st.kind == crate::vfs::PathKind::NotFound {
+    let stat = stat_guest_path(state, &full);
+    if stat.kind == crate::vfs::PathKind::NotFound {
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return ctx.finish(0);
     }
     if info_va != 0 {
         with_typed_write::<FileAttributeData, _, _>(engine, info_va, |data| {
-            data.dw_file_attributes = st.attributes;
+            data.dw_file_attributes = stat.attributes;
             let ft_low = u32::try_from(FIXED_SYSTEM_FILETIME & 0xffff_ffff).unwrap_or(0);
             let ft_high = u32::try_from(FIXED_SYSTEM_FILETIME >> 32).unwrap_or(0);
             data.ft_creation_time_low = ft_low;
@@ -376,8 +376,8 @@ pub fn handle_get_file_attributes_ex_a(
             data.ft_last_access_time_high = ft_high;
             data.ft_last_write_time_low = ft_low;
             data.ft_last_write_time_high = ft_high;
-            data.n_file_size_high = u32::try_from(st.size >> 32).unwrap_or(0);
-            data.n_file_size_low = u32::try_from(st.size & 0xFFFF_FFFF).unwrap_or(0);
+            data.n_file_size_high = u32::try_from(stat.size >> 32).unwrap_or(0);
+            data.n_file_size_low = u32::try_from(stat.size & 0xFFFF_FFFF).unwrap_or(0);
             Ok(())
         })
         .context("failed to write WIN32_FILE_ATTRIBUTE_DATA")?;
