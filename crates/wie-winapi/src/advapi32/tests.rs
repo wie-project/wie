@@ -1,28 +1,13 @@
 use super::*;
 use crate::registry::HKEY_CURRENT_USER;
 use crate::state::WinApiEnvironment;
+use crate::test_support::test_engine;
 use crate::{HandlerContext, WinApiState};
 use wie_cpu::{CpuEngine, IcedCpu};
 
-const STACK_VA: u64 = 0x100_0000;
-const STACK_SIZE: usize = 0x1_0000;
-// STACK_VA + STACK_SIZE - 0x100 (leave room for a dummy return address).
+// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
 const STACK_TOP: u64 = 0x100_FF00;
 const NOTEPAD_KEY: u64 = 0x100;
-
-/// Minimal engine for handler unit tests: maps guest pages with a valid
-/// return address on the stack (mirrors `state/tests.rs::test_engine`).
-fn test_engine() -> IcedCpu {
-    let mut cpu = IcedCpu::open_x86_64();
-    cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-        .expect("map test memory");
-    cpu.mem_map(STACK_VA, STACK_SIZE, wie_cpu::RwxPerms::ALL)
-        .expect("map test stack");
-    cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-        .expect("write return address");
-    cpu.write_rsp(STACK_TOP).ok();
-    cpu
-}
 
 fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
     cpu.write_rcx(rcx).ok();

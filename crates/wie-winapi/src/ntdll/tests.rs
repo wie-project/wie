@@ -5,21 +5,13 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::*;
-use crate::{
-    FileHandle, FindFileHandle, GuestHeap, GuestStdinMode, HeapState, KernelState, ModuleHandle,
-    ModuleState, ProcessState, RegistryKeyHandle, ResourceHandle, ThreadState, WinApiEnvironment,
-    WinApiState,
-};
-use ahash::HashMap;
-use ahash::HashMapExt;
-use std::sync::{Arc, Mutex};
+use crate::WinApiState;
 
-use crate::sync_obj::SyncState;
-use crate::vfs::VolumeConfig;
+use crate::test_support::{
+    test_engine, test_environment_with_process_heap, test_state_with_bump_heap,
+};
 use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
 
-const STACK_VA: u64 = 0x100_0000;
-const STACK_SIZE: usize = 0x1_0000;
 const STACK_TOP: u64 = 0x100_FF00;
 /// Guest base of the TEB the PEB tests bind as the engine's GS base.
 const PEB_TEB_BASE: u64 = wie_cpu::GS_BASE;
@@ -67,7 +59,11 @@ fn every_reported_export_dispatches() {
         engine
             .mem_write(STACK_TOP + 0x30, &0_u64.to_le_bytes())
             .expect("zero stack arg 6");
-        let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+        let mut ctx = HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        );
         let result = dispatch_ntdll(&mut ctx, name)
             .unwrap_or_else(|e| panic!("{name} dispatch errored: {e}"));
         assert!(result.is_some(), "{name} must be dispatched");
@@ -76,99 +72,13 @@ fn every_reported_export_dispatches() {
 
 // ─── Handler smoke tests ───────────────────────────────────────────────
 
-/// Minimal engine: guest pages, the heap-control page, and a stack with a
-/// valid return address.
-fn test_engine() -> IcedCpu {
-    let mut cpu = IcedCpu::open_x86_64();
-    cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-        .expect("map test memory");
-    cpu.mem_map(STACK_VA, STACK_SIZE, RwxPerms::ALL)
-        .expect("map test stack");
-    cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-        .expect("write return address");
-    cpu.write_rsp(STACK_TOP).ok();
-    cpu
-}
-
+/// The shared bump-heap state, with the guest environment block left empty:
+/// no test in this module reads it, and the handlers are handed their own
+/// `WinApiEnvironment` instead.
 fn test_state() -> WinApiState {
-    let heap = std::sync::Arc::new(std::sync::Mutex::new(GuestHeap::new(0x2000, 0x10000)));
-    heap.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .attach_guest_control(0x2000);
-    WinApiState {
-        display: crate::DisplayMetrics::default(),
-        heap_state: HeapState {
-            heap,
-            next_fls_index: 0,
-            fls_slots: Vec::new(),
-            guest_fls_table_va: 0,
-        },
-        file_io: crate::FileIoState {
-            executable_file_size: 0,
-            executable_file_bytes: Arc::new(Vec::new()),
-            version_blocks: ahash::HashMap::default(),
-            executable_file_cursor: 0,
-            next_find_handle: FindFileHandle::from(0),
-            find_handles: Vec::new(),
-            host_file_mounts: Vec::new(),
-            virtual_files: Vec::new(),
-            open_files: HashMap::new(),
-            next_file_handle: FileHandle::from(0),
-            next_resource_handle: ResourceHandle::from(0),
-            resources: Vec::new(),
-            current_directory_wide: Vec::new(),
-            bottle_root: None,
-            volumes: VolumeConfig::default(),
-            guest_file_data_next: 0,
-            guest_io: None,
-            stdin_bytes: Vec::new(),
-            stdin_cursor: 0,
-            stdin_mode: GuestStdinMode::InjectOnly,
-            cached_streams: HashMap::new(),
-        },
-        process: ProcessState {
-            last_error: 0,
-            next_registry_key_handle: RegistryKeyHandle::from(0),
-            registry_keys: Vec::new(),
-            main_module_file_name: String::new(),
-            main_module_path: String::new(),
-            main_module_host_dir: None,
-            error_mode: 0,
-            suspended_threads: HashMap::new(),
-            environment: Vec::new(),
-            main_module_dialogs: Vec::new(),
-            main_module_menus: Vec::new(),
-            main_module_strings: Vec::new(),
-            main_module_accelerators: Vec::new(),
-        },
-        kernel: KernelState {
-            threads: ThreadState::primary(),
-            sync: SyncState::new(),
-            seh_pending: HashMap::new(),
-        },
-        dll_states: crate::DllStateMap::new(),
-        message_queue: Arc::new(Mutex::new(crate::present::MessageQueue::default())),
-        module_state: ModuleState {
-            loaded_modules: HashMap::new(),
-            import_resolver: None,
-            get_proc_address_cache: HashMap::new(),
-            next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
-            host_exports: HashMap::new(),
-            lifecycle: Default::default(),
-        },
-    }
-}
-
-fn test_environment() -> WinApiEnvironment {
-    WinApiEnvironment {
-        image_base: 0,
-        command_line_a_ptr: 0,
-        command_line_w_ptr: 0,
-        environment_strings_w_ptr: 0,
-        module_file_name_a_ptr: 0,
-        module_file_name_w_ptr: 0,
-        process_heap_handle: 1,
-    }
+    let mut state = test_state_with_bump_heap();
+    state.process.environment.clear();
+    state
 }
 
 fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
@@ -181,7 +91,7 @@ fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
 
 /// Drive the ntdll string dispatch; panics unless a handler ran.
 fn dispatch(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> WinApiHandlerResult {
-    let mut ctx = HandlerContext::new(engine, test_environment(), state);
+    let mut ctx = HandlerContext::new(engine, test_environment_with_process_heap(), state);
     dispatch_ntdll(&mut ctx, name)
         .expect("ntdll dispatch must not error")
         .expect("export must be implemented")
@@ -471,7 +381,11 @@ fn rtl_critical_section_handlers_forward_to_kernel32() {
 fn unknown_ntdll_names_return_none() {
     let mut engine = test_engine();
     let mut state = test_state();
-    let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+    let mut ctx = HandlerContext::new(
+        &mut engine,
+        test_environment_with_process_heap(),
+        &mut state,
+    );
     let result = dispatch_ntdll(&mut ctx, "ntcreateprocess")
         .expect("dispatch must not error for unknown names");
     assert!(result.is_none());
