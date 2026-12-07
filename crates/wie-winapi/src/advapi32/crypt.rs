@@ -1,10 +1,16 @@
-//! Handles `CRYPT32.dll` — real cryptography via host entropy + hashing.
+//! The CryptoAPI CSP surface of `ADVAPI32.dll` — real cryptography via host
+//! entropy + hashing.
 //!
-//! Provider/hash handles are fake `u64`s from a private namespace; the hash
-//! values themselves are computed for real (SHA-1 / SHA-256 via the `sha1` /
-//! `sha2` crates) and `CryptGenRandom` draws from `/dev/urandom`.
-//! `Crypt32State` owns the handle tables and lives in a `DllStateMap` slot,
-//! heap-allocated on first load.
+//! `CryptAcquireContextA/W`, `CryptReleaseContext`, `CryptGenRandom`,
+//! `CryptCreateHash`, `CryptDestroyHash`, `CryptHashData` and
+//! `CryptGetHashParam` are `advapi32.dll` exports on Windows; Wine's
+//! `crypt32.dll` forwards them here. Provider/hash handles are fake `u64`s from
+//! a private namespace; the hash values themselves are computed for real
+//! (SHA-1 / SHA-256 via the `sha1` / `sha2` crates) and `CryptGenRandom` draws
+//! from `/dev/urandom`.
+//!
+//! [`CryptState`] owns the handle tables and lives in a `DllStateMap` slot,
+//! heap-allocated on first call.
 
 use std::fs::File;
 use std::io::Read;
@@ -48,7 +54,7 @@ struct HashCtx {
 
 /// Crypt provider / hash handle state, owned by this module.
 #[derive(Debug)]
-pub struct Crypt32State {
+pub struct CryptState {
     /// Fake `HCRYPTPROV` handles handed out by `CryptAcquireContext`.
     providers: HashMap<u64, ()>,
     /// Fake `HCRYPTHASH` handles → hash context.
@@ -57,7 +63,7 @@ pub struct Crypt32State {
     next_handle: u64,
 }
 
-impl Default for Crypt32State {
+impl Default for CryptState {
     fn default() -> Self {
         Self {
             providers: HashMap::new(),
@@ -67,7 +73,7 @@ impl Default for Crypt32State {
     }
 }
 
-impl Crypt32State {
+impl CryptState {
     /// Allocate a fresh fake provider handle.
     fn alloc_provider(&mut self) -> u64 {
         self.next_handle += 1;
@@ -91,55 +97,40 @@ impl Crypt32State {
     }
 }
 
-crate::soft_dispatch::soft_exports! {
-    ("cryptacquirecontexta", handle_crypt_acquire_context),
-    ("cryptacquirecontextw", handle_crypt_acquire_context),
-    ("cryptcreatehash", handle_crypt_create_hash),
-    ("cryptdestroyhash", handle_crypt_destroy_hash),
-    ("cryptgenrandom", handle_crypt_gen_random),
-    ("cryptgethashparam", handle_crypt_get_hash_param),
-    ("crypthashdata", handle_crypt_hash_data),
-    ("cryptreleasecontext", handle_crypt_release_context),
-}
-
-/// Dispatch a `CRYPT32.dll` export by name (case-insensitive).
-pub fn dispatch_crypt32(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 /// `BOOL CryptAcquireContextA/W(HCRYPTPROV *phProv, LPCSTR/LPCWSTR szContainer,
 /// LPCSTR/LPCWSTR szProvider, DWORD dwProvType, DWORD dwFlags)`
 ///
 /// Both wide and ANSI forms share this body: the container/provider strings are
 /// ignored and a fresh fake provider handle is written to `*phProv`.
-fn handle_crypt_acquire_context(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_crypt_acquire_context(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let ph_prov = engine.read_rcx()?;
     let _container = engine.read_rdx()?;
     let _provider = engine.read_r8()?;
     let _prov_type = engine.read_r9()?;
     let _flags = read_stack_u64(engine, 0x28)?;
-    let handle = ctx.state.crypt32().alloc_provider();
+    let handle = ctx.state.crypto().alloc_provider();
     engine.mem_write(ph_prov, &handle.to_le_bytes())?;
     ctx.finish(1)
 }
 
 /// `BOOL CryptReleaseContext(HCRYPTPROV hProv, DWORD dwFlags)`
-fn handle_crypt_release_context(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_crypt_release_context(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let h_prov = engine.read_rcx()?;
     let _flags = engine.read_rdx()?;
-    ctx.state.crypt32().providers.remove(&h_prov);
+    ctx.state.crypto().providers.remove(&h_prov);
     ctx.finish(1)
 }
 
 /// `BOOL CryptGenRandom(HCRYPTPROV hProv, DWORD dwLen, BYTE *pbBuffer)`
 ///
 /// Fills `pbBuffer` with `dwLen` bytes of real entropy from `/dev/urandom`.
-fn handle_crypt_gen_random(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_crypt_gen_random(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let _h_prov = engine.read_rcx()?;
     let dw_len_raw = engine.read_rdx()?;
@@ -158,7 +149,9 @@ fn handle_crypt_gen_random(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 /// DWORD dwFlags, HCRYPTHASH *phHash)`
 ///
 /// Maps `Algid` to a real hash algorithm; unknown ids fail with `NTE_BAD_ALGID`.
-fn handle_crypt_create_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_crypt_create_hash(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let _h_prov = engine.read_rcx()?;
     let algid = engine.read_rdx()?;
@@ -175,16 +168,18 @@ fn handle_crypt_create_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         }
     };
 
-    let handle = ctx.state.crypt32().alloc_hash(algorithm);
+    let handle = ctx.state.crypto().alloc_hash(algorithm);
     engine.mem_write(ph_hash, &handle.to_le_bytes())?;
     ctx.finish(1)
 }
 
 /// `BOOL CryptDestroyHash(HCRYPTHASH hHash)`
-fn handle_crypt_destroy_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_crypt_destroy_hash(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let h_hash = engine.read_rcx()?;
-    ctx.state.crypt32().hashes.remove(&h_hash);
+    ctx.state.crypto().hashes.remove(&h_hash);
     ctx.finish(1)
 }
 
@@ -192,7 +187,7 @@ fn handle_crypt_destroy_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 /// DWORD dwFlags)`
 ///
 /// Appends the guest bytes to the hash context's accumulated data.
-fn handle_crypt_hash_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_crypt_hash_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let h_hash = engine.read_rcx()?;
     let pb_data = engine.read_rdx()?;
@@ -206,7 +201,7 @@ fn handle_crypt_hash_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         let mut chunk = vec![0_u8; len];
         engine.mem_read(pb_data, &mut chunk)?;
         let found = {
-            let state = ctx.state.crypt32();
+            let state = ctx.state.crypto();
             if let Some(hash_ctx) = state.hashes.get_mut(&h_hash) {
                 hash_ctx.data.extend_from_slice(&chunk);
                 true
@@ -229,7 +224,9 @@ fn handle_crypt_hash_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 /// `min(digest_len, *pdwDataLen)` bytes into `pbData` (skipped when `pbData`
 /// is `NULL` — the length probe), and reports the full digest length in
 /// `*pdwDataLen`.
-fn handle_crypt_get_hash_param(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_crypt_get_hash_param(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let h_hash = engine.read_rcx()?;
     let dw_param = engine.read_rdx()?;
@@ -249,7 +246,7 @@ fn handle_crypt_get_hash_param(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 
     let digest: Option<Vec<u8>> = ctx
         .state
-        .crypt32()
+        .crypto()
         .hashes
         .get(&h_hash)
         .map(compute_digest)

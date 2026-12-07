@@ -8,6 +8,8 @@ use crate::guest_string::{
 use crate::{HandlerContext, RegistryKey, WinApiHandlerResult, WinApiState};
 use anyhow::{Context, Result};
 
+pub(crate) mod crypt;
+
 const ERROR_SUCCESS: u64 = 0;
 const ERROR_FILE_NOT_FOUND: u64 = 2;
 const ERROR_INVALID_HANDLE: u64 = 6;
@@ -31,10 +33,11 @@ enum PhkSource {
     Register,
 }
 
-/// Shared `RegCreateKeyEx*` body.
-fn reg_create_key_ex(
+/// Shared `RegCreateKeyEx*` / legacy `RegCreateKey*` body.
+fn reg_create_key(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
+    phk_source: PhkSource,
     api: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -47,15 +50,31 @@ fn reg_create_key_ex(
         .read_rdx()
         .with_context(|| format!("failed to read RDX for {api}"))?;
 
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api}"))?;
-
-    let phk_result_address = checked_address(rsp, 0x40, &format!("{api} phkResult"));
-    let disposition_address = checked_address(rsp, 0x48, &format!("{api} lpdwDisposition"));
-
-    let phk_result = read_u64(engine, phk_result_address)?;
-    let disposition_va = read_u64(engine, disposition_address)?;
+    // Only the Ex variants carry `lpdwDisposition`; the legacy pair stops at
+    // `phkResult`, which it holds in R8.
+    let (phk_result, disposition_va) = match phk_source {
+        PhkSource::Register => (
+            engine
+                .read_r8()
+                .with_context(|| format!("failed to read R8 for {api}"))?,
+            0,
+        ),
+        PhkSource::Stack => {
+            let rsp = engine
+                .read_rsp()
+                .with_context(|| format!("failed to read RSP for {api}"))?;
+            (
+                read_u64(
+                    engine,
+                    checked_address(rsp, 0x40, &format!("{api} phkResult")),
+                )?,
+                read_u64(
+                    engine,
+                    checked_address(rsp, 0x48, &format!("{api} lpdwDisposition")),
+                )?,
+            )
+        }
+    };
 
     let subkey = if wide {
         read_optional_utf16_string(engine, subkey_va)?
@@ -63,7 +82,7 @@ fn reg_create_key_ex(
         read_optional_ansi_string(engine, subkey_va)?
     };
 
-    // RegCreateKeyEx is the only entry point permitted to create a key.
+    // RegCreateKey* is the only entry point permitted to create a key.
     let (handle, disposition) = open_or_create_registry_key(state, parent_key, subkey, true)?
         .with_context(|| format!("{api}: allow_create is set, key must be created"))?;
 
@@ -80,12 +99,24 @@ fn reg_create_key_ex(
 
 /// Handles `ADVAPI32.dll!RegCreateKeyExA`.
 pub fn handle_reg_create_key_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    reg_create_key_ex(ctx, false, "RegCreateKeyExA")
+    reg_create_key(ctx, false, PhkSource::Stack, "RegCreateKeyExA")
 }
 
 /// Handles `ADVAPI32.dll!RegCreateKeyExW`.
 pub fn handle_reg_create_key_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    reg_create_key_ex(ctx, true, "RegCreateKeyExW")
+    reg_create_key(ctx, true, PhkSource::Stack, "RegCreateKeyExW")
+}
+
+/// Handles `ADVAPI32.dll!RegCreateKeyA` (legacy; ≡ RegCreateKeyExA with
+/// `KEY_WRITE` and no options).
+pub fn handle_reg_create_key_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    reg_create_key(ctx, false, PhkSource::Register, "RegCreateKeyA")
+}
+
+/// Handles `ADVAPI32.dll!RegCreateKeyW` (legacy; ≡ RegCreateKeyExW with
+/// `KEY_WRITE` and no options).
+pub fn handle_reg_create_key_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    reg_create_key(ctx, true, PhkSource::Register, "RegCreateKeyW")
 }
 
 /// Shared `RegOpenKeyEx*` / legacy `RegOpenKey*` body.
@@ -182,12 +213,24 @@ pub fn handle_reg_open_key_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 /// censused.
 pub(crate) const EXPORTS: &[&str] = &[
     "adjusttokenprivileges",
+    "cryptacquirecontexta",
+    "cryptacquirecontextw",
+    "cryptcreatehash",
+    "cryptdestroyhash",
+    "cryptgenrandom",
+    "cryptgethashparam",
+    "crypthashdata",
+    "cryptreleasecontext",
     "getfilesecuritya",
     "getfilesecurityw",
+    "getusernamea",
+    "getusernamew",
     "lookupprivilegevaluea",
     "lookupprivilegevaluew",
     "openprocesstoken",
+    "regcreatekeya",
     "regcreatekeyexw",
+    "regcreatekeyw",
     "regdeletekeya",
     "regdeletekeyw",
     "regdeletevaluew",
@@ -196,7 +239,10 @@ pub(crate) const EXPORTS: &[&str] = &[
     "regenumvaluea",
     "regenumvaluew",
     "regflushkey",
+    "reggetvaluew",
     "regopenkeyexw",
+    "regqueryvaluea",
+    "regqueryvaluew",
     "regsavekeya",
     "regsavekeyw",
     "setfilesecuritya",
@@ -212,7 +258,14 @@ pub fn dispatch_advapi32_extra(
     let n = name.to_ascii_lowercase();
     match n.as_str() {
         "regopenkeyexw" => Ok(Some(handle_reg_open_key_ex_w(ctx)?)),
+        // The legacy pair Wine's PE shell32 reaches for the explorer settings.
+        "reggetvaluew" => Ok(Some(handle_reg_get_value_w(ctx)?)),
+        "regqueryvaluew" => Ok(Some(handle_reg_query_value_w(ctx)?)),
+        "regqueryvaluea" => Ok(Some(handle_reg_query_value_a(ctx)?)),
         "regcreatekeyexw" => Ok(Some(handle_reg_create_key_ex_w(ctx)?)),
+        // The legacy pair Wine's PE code reaches from `kernelbase`.
+        "regcreatekeyw" => Ok(Some(handle_reg_create_key_w(ctx)?)),
+        "regcreatekeya" => Ok(Some(handle_reg_create_key_a(ctx)?)),
         "regenumkeyexw" | "regenumkeyexa" => Ok(Some(handle_reg_enum_key_ex(ctx)?)),
         "regenumvaluew" | "regenumvaluea" => Ok(Some(handle_reg_enum_value(ctx)?)),
         "regdeletevaluew" => Ok(Some(handle_reg_delete_value_w(ctx)?)),
@@ -220,12 +273,27 @@ pub fn dispatch_advapi32_extra(
         "regdeletekeya" => Ok(Some(handle_reg_delete_key_a(ctx)?)),
         "regflushkey" => Ok(Some(handle_reg_flush_key(ctx)?)),
         "regsavekeyw" | "regsavekeya" => Ok(Some(handle_reg_save_key(ctx)?)),
+        // The CryptoAPI CSP surface: Windows exports these from `advapi32.dll`,
+        // and Wine's `crypt32.dll` forwards them here, so the handlers live
+        // beside the registry ones in `crypt.rs`.
+        "cryptacquirecontexta" | "cryptacquirecontextw" => {
+            Ok(Some(crypt::handle_crypt_acquire_context(ctx)?))
+        }
+        "cryptreleasecontext" => Ok(Some(crypt::handle_crypt_release_context(ctx)?)),
+        "cryptgenrandom" => Ok(Some(crypt::handle_crypt_gen_random(ctx)?)),
+        "cryptcreatehash" => Ok(Some(crypt::handle_crypt_create_hash(ctx)?)),
+        "cryptdestroyhash" => Ok(Some(crypt::handle_crypt_destroy_hash(ctx)?)),
+        "crypthashdata" => Ok(Some(crypt::handle_crypt_hash_data(ctx)?)),
+        "cryptgethashparam" => Ok(Some(crypt::handle_crypt_get_hash_param(ctx)?)),
         "openprocesstoken" => Ok(Some(handle_open_process_token(ctx)?)),
         "adjusttokenprivileges" => Ok(Some(handle_adjust_token_privileges(ctx)?)),
         "lookupprivilegevaluew" | "lookupprivilegevaluea" => {
             Ok(Some(handle_lookup_privilege_value(ctx)?))
         }
         "systemfunction036" => Ok(Some(handle_system_function036(ctx)?)),
+        // `advapi32` only re-exports the identity getters; kernel32 serves them.
+        "getusernamew" => Ok(Some(crate::kernel32::handle_get_user_name_w(ctx)?)),
+        "getusernamea" => Ok(Some(crate::kernel32::handle_get_user_name_a(ctx)?)),
         "getfilesecurityw" | "getfilesecuritya" => Ok(Some(handle_get_file_security(ctx)?)),
         "setfilesecurityw" | "setfilesecuritya" => Ok(Some(handle_set_file_security(ctx)?)),
         "istextunicode" => Ok(Some(handle_istextunicode(ctx)?)),
@@ -392,6 +460,155 @@ fn return_bool(engine: &mut dyn wie_cpu::CpuEngine, ok: bool) -> Result<WinApiHa
     })
 }
 
+/// Shared legacy `RegQueryValueA/W` body.
+///
+/// The pre-Ex contract: the *default* (unnamed) value of `hKey`, optionally
+/// after resolving `lpSubKey` (open-only — a missing key is
+/// `ERROR_FILE_NOT_FOUND`), with `*lpcbData` counted in BYTES on the way in
+/// and out. Unlike the Ex pair, a short buffer truncates and succeeds rather
+/// than reporting `ERROR_MORE_DATA`.
+fn reg_query_value(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let key = engine
+        .read_rcx()
+        .with_context(|| format!("failed to read RCX for {api}"))?;
+    let subkey_va = engine
+        .read_rdx()
+        .with_context(|| format!("failed to read RDX for {api}"))?;
+    let data_va = engine
+        .read_r8()
+        .with_context(|| format!("failed to read R8 for {api}"))?;
+    let count_va = engine
+        .read_r9()
+        .with_context(|| format!("failed to read R9 for {api}"))?;
+    let subkey = if wide {
+        read_optional_utf16_string(engine, subkey_va)?
+    } else {
+        read_optional_ansi_string(engine, subkey_va)?
+    };
+    let state = &mut *ctx.state;
+    let key = if subkey.is_empty() {
+        key
+    } else {
+        match open_or_create_registry_key(state, key, subkey, false)? {
+            Some((handle, _disposition)) => handle,
+            None => {
+                if count_va != 0 {
+                    write_guest_u32(engine, count_va, 0)?;
+                }
+                return return_status(engine, ERROR_FILE_NOT_FOUND);
+            }
+        }
+    };
+    let Some(path) = registry_key_full_path(state, key) else {
+        return return_status(engine, ERROR_INVALID_HANDLE);
+    };
+    let root = state.file_io.bottle_root.clone();
+    let store = state.registry();
+    store.ensure_loaded(root.as_deref());
+    let Some(value) = store.get_value(&path, "") else {
+        if count_va != 0 {
+            write_guest_u32(engine, count_va, 0)?;
+        }
+        return return_status(engine, ERROR_FILE_NOT_FOUND);
+    };
+    let mut capacity = 0_usize;
+    if count_va != 0 {
+        let mut cb_buf = [0_u8; 4];
+        engine.mem_read(count_va, &mut cb_buf)?;
+        capacity = usize::try_from(u32::from_le_bytes(cb_buf)).unwrap_or(usize::MAX);
+    }
+    let copied = value.data.len().min(capacity);
+    if data_va != 0 {
+        if let Some(bytes) = value.data.get(..copied) {
+            engine.mem_write(data_va, bytes)?;
+        }
+    } else {
+        // A NULL buffer is a size probe: report the stored length.
+        if count_va != 0 {
+            let required = u32::try_from(value.data.len()).unwrap_or(u32::MAX);
+            write_guest_u32(engine, count_va, required)?;
+        }
+        return return_status(engine, ERROR_SUCCESS);
+    }
+    if count_va != 0 {
+        write_guest_u32(engine, count_va, u32::try_from(copied).unwrap_or(u32::MAX))?;
+    }
+    return_status(engine, ERROR_SUCCESS)
+}
+
+/// Handles `ADVAPI32.dll!RegQueryValueA`.
+pub fn handle_reg_query_value_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    reg_query_value(ctx, false, "RegQueryValueA")
+}
+
+/// Handles `ADVAPI32.dll!RegQueryValueW`.
+pub fn handle_reg_query_value_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    reg_query_value(ctx, true, "RegQueryValueW")
+}
+
+/// Handles `ADVAPI32.dll!RegGetValueW` — the open-and-query form:
+/// `RegOpenKeyEx` + `RegQueryValueEx` in one call.
+///
+/// Win64 ABI: 7 arguments, so `pdwType`/`pvData`/`pcbData` spill to
+/// `[rsp+0x28]`/`[rsp+0x30]`/`[rsp+0x38]`. The query itself is shared with
+/// `RegQueryValueExW` (buffer-size and `ERROR_MORE_DATA` semantics included).
+///
+/// `dwFlags`' type filter (`RRF_RT_*`) is not enforced: the store keeps one
+/// typed value per name, and `pdwType` reports what is stored, so a mismatched
+/// request is visible to the guest instead of silently answered with a
+/// different value. `RRF_ZEROONFAIL` is likewise not honored (it is a
+/// zero-on-failure convenience, not a value change).
+pub fn handle_reg_get_value_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let key = engine
+        .read_rcx()
+        .context("failed to read RCX for RegGetValueW")?;
+    let subkey_va = engine
+        .read_rdx()
+        .context("failed to read RDX for RegGetValueW")?;
+    let value_name_va = engine
+        .read_r8()
+        .context("failed to read R8 for RegGetValueW")?;
+    let _flags = engine
+        .read_r9()
+        .context("failed to read R9 for RegGetValueW")?;
+    let rsp = engine
+        .read_rsp()
+        .context("failed to read RSP for RegGetValueW")?;
+    let type_va = read_u64(engine, checked_address(rsp, 0x28, "RegGetValueW pdwType"))?;
+    let data_va = read_u64(engine, checked_address(rsp, 0x30, "RegGetValueW pvData"))?;
+    let cb_va = read_u64(engine, checked_address(rsp, 0x38, "RegGetValueW pcbData"))?;
+
+    let subkey = read_optional_utf16_string(engine, subkey_va)?;
+    let value_name = read_optional_utf16_string(engine, value_name_va)?;
+
+    // `hkey` + sub-key resolve through the same open path `RegOpenKeyExW` uses;
+    // an empty sub-key addresses `hkey` itself.
+    let handle = if subkey.is_empty() {
+        key
+    } else {
+        match open_or_create_registry_key(state, key, subkey, false)? {
+            Some((handle, _disposition)) => handle,
+            None => {
+                if cb_va != 0 {
+                    write_guest_u32(engine, cb_va, 0)?;
+                }
+                return return_status(engine, ERROR_FILE_NOT_FOUND);
+            }
+        }
+    };
+    let Some(path) = registry_key_full_path(state, handle) else {
+        return return_status(engine, ERROR_INVALID_HANDLE);
+    };
+    query_registry_value_at(engine, state, &path, &value_name, type_va, data_va, cb_va)
+}
+
 /// Handles `ADVAPI32.dll!RegQueryValueExA`.
 pub fn handle_reg_query_value_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -474,10 +691,26 @@ fn query_registry_value(
     let Some(path) = registry_key_full_path(state, key) else {
         return return_status(engine, ERROR_INVALID_HANDLE);
     };
+    query_registry_value_at(engine, state, &path, value_name, type_va, data_va, cb_va)
+}
+
+/// [`query_registry_value`]'s body, addressed by full registry path.
+///
+/// Split out for `RegGetValueW`, which resolves its key as `hkey` + an optional
+/// sub-key instead of through a handle.
+fn query_registry_value_at(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    path: &str,
+    value_name: &str,
+    type_va: u64,
+    data_va: u64,
+    cb_va: u64,
+) -> Result<WinApiHandlerResult> {
     let root = state.file_io.bottle_root.clone();
     let store = state.registry();
     store.ensure_loaded(root.as_deref());
-    let Some(value) = store.get_value(&path, value_name) else {
+    let Some(value) = store.get_value(path, value_name) else {
         // Real Windows zeroes *lpcbData when the value is missing.
         if cb_va != 0 {
             write_guest_u32(engine, cb_va, 0)?;
