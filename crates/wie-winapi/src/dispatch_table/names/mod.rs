@@ -387,10 +387,12 @@ mod tests {
             // from disk only, so a guest without it gets no toolbar, status
             // bar or image list rather than a WIE imitation.
             "comctl32.dll",
-            // The common dialogs are Wine's PE code as well — `GetOpenFileName`,
-            // `ChooseFont`, `FindText` and `PrintDlg` all run inside the guest
+            // The common dialogs are Wine's PE code as well — `ChooseFont`,
+            // `ChooseColor`, `FindText` and `PrintDlg` all run inside the guest
             // now, so `comdlg32` loads from disk only and a guest without it
-            // gets no common dialogs rather than WIE's imitation.
+            // gets no common dialogs rather than WIE's imitation. The open/save
+            // panels are the exception: `host_exports` serves those four exports
+            // host-side (native macOS panels) out of this same module.
             "comdlg32.dll",
             "Comdlg32.DLL",
         ] {

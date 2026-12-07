@@ -95,9 +95,12 @@ impl HostExportSite {
 
 /// Is `library!name` a guest-DLL export that a host handler serves?
 ///
-/// The registry is [`crate::sdl2`]'s export list today. Adding another guest
-/// module means adding another arm here — the mechanism itself (recording a
-/// site, planting the dispatch slot, falling through) is library-agnostic.
+/// The registry is [`crate::sdl2`]'s pixel movers plus [`crate::comdlg32`]'s
+/// open/save panels (the host half of Wine's `comdlg32.dll`, whose panels must
+/// be `NSOpenPanel`/`NSSavePanel` rather than guest-painted windows). Adding
+/// another guest module means adding another arm here — the mechanism itself
+/// (recording a site, planting the dispatch slot, falling through) is
+/// library-agnostic.
 ///
 /// `WIE_HOST_EXPORTS=0` (or the older `WIE_SDL2_NATIVE=0`) turns every host
 /// export off, which is the A/B switch: the same scene, twice, once with the
@@ -109,7 +112,7 @@ pub(crate) fn is_host_export(library: &str, name: &str) -> bool {
     if !enabled() {
         return false;
     }
-    crate::sdl2::is_host_export(library, name)
+    crate::sdl2::is_host_export(library, name) || crate::comdlg32::is_host_export(library, name)
 }
 
 /// Whether host exports are enabled at all (see [`is_host_export`]).

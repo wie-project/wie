@@ -146,6 +146,16 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // COMDLG32 open/save panels — the two exports of a *guest* module (Wine's
+    // `comdlg32.dll`) that are native panels on the host. Every other export of
+    // the module stays the module's own code, which is why `comdlg32.dll` is
+    // still not a WinAPI library: only the host-export seam (`host_exports`)
+    // routes these four names here.
+    if library.eq_ignore_ascii_case("comdlg32.dll")
+        && let Some(r) = crate::comdlg32::dispatch(ctx, name)?
+    {
+        return Ok(r);
+    }
     // ntdll Nt*/Rtl* surface (string dispatch, forwards to kernel32/ucrt).
     if library.eq_ignore_ascii_case("ntdll.dll")
         && let Some(r) = crate::ntdll::dispatch_ntdll(ctx, name)?
