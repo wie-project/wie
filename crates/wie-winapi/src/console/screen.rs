@@ -95,7 +95,7 @@ pub fn flush(buffer: &ScreenBuffer, previous: Option<&ScreenBuffer>) -> String {
     let full_repaint =
         previous.is_none_or(|prior| prior.width != buffer.width || prior.height != buffer.height);
 
-    let mut out = String::new();
+    let mut escape_output = String::new();
     let mut last_attributes: Option<u16> = None;
     // Where the terminal's cursor sits after everything emitted so far, so a
     // contiguous run does not re-emit a position for every cell.
@@ -105,7 +105,7 @@ pub fn flush(buffer: &ScreenBuffer, previous: Option<&ScreenBuffer>) -> String {
         // Home the cursor so the first frame starts from (0,0).
         // No \033[2J here — the alt screen starts empty, and the
         // clear would cause a visible blank frame before the content.
-        out.push_str("\u{1b}[H");
+        escape_output.push_str("\u{1b}[H");
     }
 
     for row in 0..buffer.height {
@@ -157,7 +157,7 @@ pub fn flush(buffer: &ScreenBuffer, previous: Option<&ScreenBuffer>) -> String {
 
             if cursor != Some((start_column, row)) {
                 // ANSI cursor addressing is 1-based, row first.
-                out.push_str(&format!(
+                escape_output.push_str(&format!(
                     "\u{1b}[{};{}H",
                     row.saturating_add(1),
                     start_column.saturating_add(1)
@@ -165,10 +165,10 @@ pub fn flush(buffer: &ScreenBuffer, previous: Option<&ScreenBuffer>) -> String {
             }
             let sgr = sgr_for(last_attributes, run_attributes);
             if !sgr.is_empty() {
-                out.push_str(&sgr);
+                escape_output.push_str(&sgr);
                 last_attributes = Some(run_attributes);
             }
-            out.push_str(&text);
+            escape_output.push_str(&text);
             cursor = Some((column, row));
         }
     }
@@ -178,12 +178,12 @@ pub fn flush(buffer: &ScreenBuffer, previous: Option<&ScreenBuffer>) -> String {
     // place, and so a visible caret sits where the user expects.
     let cursor_row = u16::try_from(buffer.cursor.y.max(0)).unwrap_or(0);
     let cursor_column = u16::try_from(buffer.cursor.x.max(0)).unwrap_or(0);
-    out.push_str(&format!(
+    escape_output.push_str(&format!(
         "\u{1b}[{};{}H",
         cursor_row.saturating_add(1),
         cursor_column.saturating_add(1)
     ));
-    out
+    escape_output
 }
 
 /// The character a cell renders as.

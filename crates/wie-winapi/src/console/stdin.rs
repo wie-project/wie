@@ -30,11 +30,11 @@ pub(crate) fn read_host_console_stdin_line(max_line: usize) -> Result<Option<Vec
     use std::io::Read;
 
     host_term::leave_raw();
-    let mut out = Vec::with_capacity(256);
+    let mut line_bytes = Vec::with_capacity(256);
     let mut byte = [0_u8; 1];
     let mut stdin = std::io::stdin().lock();
     loop {
-        if out.len() >= max_line {
+        if line_bytes.len() >= max_line {
             break;
         }
         match stdin.read(&mut byte) {
@@ -42,15 +42,15 @@ pub(crate) fn read_host_console_stdin_line(max_line: usize) -> Result<Option<Vec
             Ok(_) => {}
             Err(_) => return Err(()),
         }
-        out.push(byte[0]);
+        line_bytes.push(byte[0]);
         if byte[0] == b'\n' {
             break;
         }
     }
-    if out.is_empty() {
+    if line_bytes.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(out))
+        Ok(Some(line_bytes))
     }
 }
 
@@ -80,12 +80,12 @@ pub(crate) fn refill_stdin_from_host(
 pub(crate) fn refill_stdin_raw(file_io: &mut FileIoState) -> bool {
     /// Enough for several three-byte arrow-key sequences.
     const BURST: usize = 64;
-    let mut buf = [0_u8; BURST];
+    let mut read_buffer = [0_u8; BURST];
     if !host_term::poll_stdin_ready(-1) {
         return false;
     }
-    let read = host_term::read_stdin(&mut buf);
-    let Some(bytes) = buf.get(..read).filter(|bytes| !bytes.is_empty()) else {
+    let read = host_term::read_stdin(&mut read_buffer);
+    let Some(bytes) = read_buffer.get(..read).filter(|bytes| !bytes.is_empty()) else {
         return false;
     };
     file_io.stdin_bytes = bytes.to_vec();
