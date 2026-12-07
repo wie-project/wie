@@ -176,8 +176,8 @@ pub fn handle_leave_critical_section(ctx: &mut HandlerContext<'_>) -> Result<Win
             leave_critical_section_guest(engine, cs, state.kernel.threads.current_tid())?;
         if unlocked {
             // Wake one host waiter (if any) parked on this CS.
-            if let Some(q) = state.kernel.sync.cs_waiters.get(&cs) {
-                q.notify_one();
+            if let Some(waiters) = state.kernel.sync.cs_waiters.get(&cs) {
+                waiters.notify_one();
             }
         }
     }
@@ -202,7 +202,7 @@ pub(crate) fn try_enter_critical_section_guest(
     cs: u64,
     owner_tid: u32,
 ) -> Result<EnterCsResult> {
-    let me = u64::from(owner_tid);
+    let owner_id = u64::from(owner_tid);
 
     // Fast path: one soft-translate of the contiguous 16-byte field block
     // (LockCount/RecursionCount/OwningThread) — native field ops instead of
@@ -217,11 +217,11 @@ pub(crate) fn try_enter_critical_section_guest(
             let recursion = base.add(4) as *mut u32;
             let owner = base.add(8) as *mut u64;
             let owning = *owner;
-            if owning == 0 || owning == me {
+            if owning == 0 || owning == owner_id {
                 if owning == 0 {
                     *lock = 0;
                     *recursion = 1;
-                    *owner = me;
+                    *owner = owner_id;
                 } else {
                     *lock = (*lock).wrapping_add(1);
                     *recursion = (*recursion).wrapping_add(1);
@@ -238,10 +238,10 @@ pub(crate) fn try_enter_critical_section_guest(
     let owner_va = checked_address(cs, CS_OWNING_THREAD, "OwningThread");
 
     let owning = read_u64(engine, owner_va).unwrap_or(0);
-    let me = u64::from(owner_tid);
+    let owner_id = u64::from(owner_tid);
 
     // Unlocked or recursive re-enter by owner.
-    if owning == 0 || owning == me {
+    if owning == 0 || owning == owner_id {
         let recursion = if owning == 0 {
             1_u32
         } else {
@@ -256,7 +256,7 @@ pub(crate) fn try_enter_critical_section_guest(
         };
         write_guest_u32(engine, lock_va, lock_count)?;
         write_guest_u32(engine, recursion_va, recursion)?;
-        write_guest_u64(engine, owner_va, me)?;
+        write_guest_u64(engine, owner_va, owner_id)?;
         return Ok(EnterCsResult::Acquired);
     }
 
@@ -268,7 +268,7 @@ pub(crate) fn leave_critical_section_guest(
     cs: u64,
     owner_tid: u32,
 ) -> Result<bool> {
-    let me = u64::from(owner_tid);
+    let owner_id = u64::from(owner_tid);
 
     // Fast path: one soft-translate of the 16-byte field block (see enter).
     // SAFETY: host_span validated 16 writable bytes at `cs + 8`.
@@ -278,7 +278,7 @@ pub(crate) fn leave_critical_section_guest(
             let lock = base as *mut u32;
             let recursion = base.add(4) as *mut u32;
             let owner = base.add(8) as *mut u64;
-            if *owner != me {
+            if *owner != owner_id {
                 // Windows: leaving a CS you do not own is undefined; ignore.
                 return Ok(false);
             }
@@ -299,8 +299,8 @@ pub(crate) fn leave_critical_section_guest(
     let owner_va = checked_address(cs, CS_OWNING_THREAD, "OwningThread");
 
     let owning = read_u64(engine, owner_va).unwrap_or(0);
-    let me = u64::from(owner_tid);
-    if owning != me {
+    let owner_id = u64::from(owner_tid);
+    if owning != owner_id {
         // Windows: leaving a CS you do not own is undefined; ignore.
         return Ok(false);
     }
@@ -319,9 +319,9 @@ pub(crate) fn leave_critical_section_guest(
     }
 }
 pub(crate) fn read_guest_u32_cs(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Option<u32> {
-    let mut b = [0_u8; 4];
-    engine.mem_read(va, &mut b).ok()?;
-    Some(u32::from_le_bytes(b))
+    let mut bytes = [0_u8; 4];
+    engine.mem_read(va, &mut bytes).ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 pub fn handle_initialize_critical_section_and_spin_count(
     ctx: &mut HandlerContext<'_>,
@@ -500,8 +500,8 @@ pub fn handle_wait_for_multiple_objects(
 
     let mut handles = Vec::with_capacity(count_usize);
     for i in 0..count {
-        let ha = handles_va.wrapping_add(u64::from(i).wrapping_mul(8));
-        handles.push(read_u64(engine, ha)?);
+        let handle_va = handles_va.wrapping_add(u64::from(i).wrapping_mul(8));
+        handles.push(read_u64(engine, handle_va)?);
     }
 
     // Fast path: already satisfied (no host park).
@@ -975,7 +975,7 @@ pub(crate) fn handle_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
-    let ok = match state.kernel.sync.object(handle) {
+    let is_event = match state.kernel.sync.object(handle) {
         Some(crate::KernelObject::Event(e)) => {
             if false {
                 let signaled_before = e.state.lock().map_or(true, |guard| guard.signaled);
@@ -993,7 +993,7 @@ pub(crate) fn handle_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         }
         _ => false,
     };
-    if ok {
+    if is_event {
         state.process.last_error = 0;
         ctx.finish(1)
     } else {
@@ -1005,14 +1005,14 @@ pub(crate) fn handle_reset_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
-    let ok = match state.kernel.sync.object(handle) {
+    let is_event = match state.kernel.sync.object(handle) {
         Some(crate::KernelObject::Event(e)) => {
             e.reset();
             true
         }
         _ => false,
     };
-    if ok {
+    if is_event {
         state.process.last_error = 0;
         ctx.finish(1)
     } else {

@@ -27,15 +27,15 @@ fn read_utf16_unit_at(engine: &mut dyn wie_cpu::CpuEngine, va: u64, byte_off: u6
 /// Handles `KERNEL32.dll!lstrlenW`.
 pub fn handle_lstrlen_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let s = engine
+    let string_va = engine
         .read_rcx()
         .context("failed to read RCX for lstrlenW")?;
-    let return_value = if s == 0 {
+    let return_value = if string_va == 0 {
         0_u64
     } else {
         let mut len = 0_u64;
         loop {
-            if read_utf16_unit_at(engine, s, len.saturating_mul(2))? == 0 {
+            if read_utf16_unit_at(engine, string_va, len.saturating_mul(2))? == 0 {
                 break;
             }
             len = len.saturating_add(1);
@@ -541,11 +541,11 @@ pub fn handle_compare_string_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let engine = &mut *ctx.engine;
     let _locale = engine.read_rcx()?;
     let _flags = engine.read_rdx()?;
-    let s1_va = engine.read_r8()?;
-    let s1_len = engine.read_r9()?;
+    let first_va = engine.read_r8()?;
+    let first_len = engine.read_r9()?;
     // s2 and its length are the 5th and 6th arguments.
-    let s2_va = arg(engine, 4)?;
-    let s2_len = arg(engine, 5)?;
+    let second_va = arg(engine, 4)?;
+    let second_len = arg(engine, 5)?;
     let mut read = |va: u64, len: u64| -> Result<Vec<u8>> {
         let count = usize::try_from(len).unwrap_or(0);
         let mut out = vec![0_u8; count];
@@ -554,19 +554,19 @@ pub fn handle_compare_string_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         }
         Ok(out)
     };
-    let a = read(s1_va, s1_len)?;
-    let b = read(s2_va, s2_len)?;
-    ctx.finish(compare_result(a.cmp(&b)))
+    let first = read(first_va, first_len)?;
+    let second = read(second_va, second_len)?;
+    ctx.finish(compare_result(first.cmp(&second)))
 }
 /// Handles `KERNEL32.dll!CompareStringW` — binary UTF-16 unit comparison.
 pub fn handle_compare_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let _locale = engine.read_rcx()?;
     let _flags = engine.read_rdx()?;
-    let s1_va = engine.read_r8()?;
-    let s1_len = engine.read_r9()?;
-    let s2_va = arg(engine, 4)?;
-    let s2_len = arg(engine, 5)?;
+    let first_va = engine.read_r8()?;
+    let first_len = engine.read_r9()?;
+    let second_va = arg(engine, 4)?;
+    let second_len = arg(engine, 5)?;
     let mut read_units = |va: u64, len: u64| -> Result<Vec<u16>> {
         let count = usize::try_from(len).unwrap_or(0);
         let mut out = Vec::with_capacity(count);
@@ -576,9 +576,9 @@ pub fn handle_compare_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         }
         Ok(out)
     };
-    let a = read_units(s1_va, s1_len)?;
-    let b = read_units(s2_va, s2_len)?;
-    ctx.finish(compare_result(a.cmp(&b)))
+    let first = read_units(first_va, first_len)?;
+    let second = read_units(second_va, second_len)?;
+    ctx.finish(compare_result(first.cmp(&second)))
 }
 
 /// Three-way result as the signed `int` `lstrcmp*` returns.
@@ -639,7 +639,7 @@ fn read_counted_units(
 /// `lstrcmp`/`lstrcmpi` and `CompareStringOrdinal` share one comparison:
 /// code-unit ordinal, optionally with simple case folding (WIE has no collation
 /// tables, so ordinal is the whole model).
-fn compare_units(a: &[u16], b: &[u16], ignore_case: bool) -> std::cmp::Ordering {
+fn compare_units(first: &[u16], second: &[u16], ignore_case: bool) -> std::cmp::Ordering {
     if ignore_case {
         let fold = |units: &[u16]| -> Vec<u16> {
             units
@@ -661,9 +661,9 @@ fn compare_units(a: &[u16], b: &[u16], ignore_case: bool) -> std::cmp::Ordering 
                 })
                 .collect()
         };
-        fold(a).cmp(&fold(b))
+        fold(first).cmp(&fold(second))
     } else {
-        a.cmp(b)
+        first.cmp(second)
     }
 }
 
@@ -671,11 +671,11 @@ fn compare_units(a: &[u16], b: &[u16], ignore_case: bool) -> std::cmp::Ordering 
 /// as a signed `int`.
 pub fn handle_lstrcmp_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let a_va = engine.read_rcx()?;
-    let b_va = engine.read_rdx()?;
-    let a = read_wide_units(engine, a_va)?;
-    let b = read_wide_units(engine, b_va)?;
-    let ordering = compare_units(&a, &b, false);
+    let first_va = engine.read_rcx()?;
+    let second_va = engine.read_rdx()?;
+    let first = read_wide_units(engine, first_va)?;
+    let second = read_wide_units(engine, second_va)?;
+    let ordering = compare_units(&first, &second, false);
     ctx.finish(signed_result(ordering))
 }
 
@@ -684,29 +684,29 @@ pub fn handle_lstrcmp_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 /// other A APIs use.
 pub fn handle_lstrcmp_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let a_va = engine.read_rcx()?;
-    let b_va = engine.read_rdx()?;
+    let first_va = engine.read_rcx()?;
+    let second_va = engine.read_rdx()?;
     let cap = usize::try_from(MAX_LSTR_SCAN).unwrap_or(usize::MAX);
-    let a: Vec<u16> = read_guest_ansi_lossy(engine, a_va, cap)?
+    let first: Vec<u16> = read_guest_ansi_lossy(engine, first_va, cap)?
         .bytes()
         .map(u16::from)
         .collect();
-    let b: Vec<u16> = read_guest_ansi_lossy(engine, b_va, cap)?
+    let second: Vec<u16> = read_guest_ansi_lossy(engine, second_va, cap)?
         .bytes()
         .map(u16::from)
         .collect();
-    let ordering = compare_units(&a, &b, false);
+    let ordering = compare_units(&first, &second, false);
     ctx.finish(signed_result(ordering))
 }
 
 /// Handles `KERNEL32.dll!lstrcmpiW` — case-insensitive ordinal comparison.
 pub fn handle_lstrcmpi_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let a_va = engine.read_rcx()?;
-    let b_va = engine.read_rdx()?;
-    let a = read_wide_units(engine, a_va)?;
-    let b = read_wide_units(engine, b_va)?;
-    let ordering = compare_units(&a, &b, true);
+    let first_va = engine.read_rcx()?;
+    let second_va = engine.read_rdx()?;
+    let first = read_wide_units(engine, first_va)?;
+    let second = read_wide_units(engine, second_va)?;
+    let ordering = compare_units(&first, &second, true);
     ctx.finish(signed_result(ordering))
 }
 
@@ -715,12 +715,12 @@ pub fn handle_lstrcmpi_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 /// convention.
 pub fn handle_compare_string_ordinal(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let a_va = engine.read_rcx()?;
-    let a_count = low_i32(engine.read_rdx()?, "CompareStringOrdinal cchCount1")?;
-    let b_va = engine.read_r8()?;
-    let b_count = low_i32(engine.read_r9()?, "CompareStringOrdinal cchCount2")?;
+    let first_va = engine.read_rcx()?;
+    let first_count = low_i32(engine.read_rdx()?, "CompareStringOrdinal cchCount1")?;
+    let second_va = engine.read_r8()?;
+    let second_count = low_i32(engine.read_r9()?, "CompareStringOrdinal cchCount2")?;
     let ignore_case = arg(engine, 4)? != 0;
-    let a = read_counted_units(engine, a_va, a_count)?;
-    let b = read_counted_units(engine, b_va, b_count)?;
-    ctx.finish(cstr_result(compare_units(&a, &b, ignore_case)))
+    let first = read_counted_units(engine, first_va, first_count)?;
+    let second = read_counted_units(engine, second_va, second_count)?;
+    ctx.finish(cstr_result(compare_units(&first, &second, ignore_case)))
 }

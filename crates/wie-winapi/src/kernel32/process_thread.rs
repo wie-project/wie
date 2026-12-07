@@ -377,10 +377,10 @@ pub fn handle_suspend_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     state.process.last_error = 0;
     ctx.finish(u64::from(prev))
 }
-pub(crate) fn mt_create_thread_enabled() -> bool {
+pub(crate) fn is_create_thread_supported() -> bool {
     true
 }
-pub(crate) fn mt_max_worker_threads() -> u32 {
+pub(crate) fn max_worker_threads() -> u32 {
     DEFAULT_MT_MAX_THREADS
 }
 pub(crate) fn trunc_i32(reg: u64) -> i32 {
@@ -415,7 +415,7 @@ pub fn create_guest_thread(
     flags: u32,
     tid_out: u64,
 ) -> Result<u64> {
-    if !mt_create_thread_enabled() {
+    if !is_create_thread_supported() {
         state.process.last_error = ERROR_NOT_SUPPORTED_MT;
         return Ok(0);
     }
@@ -434,8 +434,8 @@ pub fn create_guest_thread(
         .saturating_sub(1)
         .saturating_add(state.kernel.sync.pending_spawns.len())
         .saturating_add(state.kernel.sync.suspended_spawns.len());
-    let max = usize::try_from(mt_max_worker_threads()).unwrap_or(64);
-    if live_workers >= max {
+    let max_workers = usize::try_from(max_worker_threads()).unwrap_or(64);
+    if live_workers >= max_workers {
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
         return Ok(0);
     }
@@ -624,8 +624,8 @@ fn split_command_line(line: &str) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
-        match c {
+        let ch = chars[i];
+        match ch {
             '"' => {
                 if in_quotes && chars.get(i + 1) == Some(&'"') {
                     // Escaped quote: `""` inside a quoted run → one literal `"`.
@@ -643,7 +643,7 @@ fn split_command_line(line: &str) -> Vec<String> {
                 i += 1;
             }
             _ => {
-                current.push(c);
+                current.push(ch);
                 i += 1;
             }
         }
@@ -745,7 +745,7 @@ fn finish_cmd_cls(
 ///   stores the spawn result.
 /// - **Re-entry** (the engine re-executes the fake API): take the pending
 ///   record, write `PROCESS_INFORMATION`, and return TRUE.
-fn create_process_common(
+fn create_process(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
     app_name_va: u64,
@@ -872,7 +872,7 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // semantics are accepted and ignored (documented emulator scope).
     let environment_va = arg(engine, 6)?;
     let process_information_va = arg(engine, 9)?;
-    create_process_common(
+    create_process(
         ctx,
         true,
         app_name_va,
@@ -892,7 +892,7 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let _thread_attrs = engine.read_r9()?;
     let environment_va = arg(engine, 6)?;
     let process_information_va = arg(engine, 9)?;
-    create_process_common(
+    create_process(
         ctx,
         false,
         app_name_va,
