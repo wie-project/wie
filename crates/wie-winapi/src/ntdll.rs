@@ -27,11 +27,16 @@ use crate::win64_args::arg;
 use crate::{HandlerContext, KernelHandle, WinApiHandlerResult};
 
 const STATUS_SUCCESS: u64 = 0;
+const STATUS_TIMEOUT: u64 = 0x0000_0102;
+const STATUS_UNSUCCESSFUL: u64 = 0xC000_0001;
+const STATUS_NOT_IMPLEMENTED: u64 = 0xC000_0002;
 const STATUS_INVALID_HANDLE: u64 = 0xC000_0008;
 const STATUS_INVALID_INFO_CLASS: u64 = 0xC000_0003;
 const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xC000_0004;
 const STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
 const STATUS_NO_MEMORY: u64 = 0xC000_0017;
+const STATUS_OBJECT_NAME_NOT_FOUND: u64 = 0xC000_0034;
+const STATUS_OBJECT_PATH_NOT_FOUND: u64 = 0xC000_003A;
 /// Mirrors `kernel32`'s private `FAKE_CURRENT_PROCESS_ID`.
 const FAKE_PROCESS_ID: u64 = 0x1234;
 /// `STATUS_DLL_NOT_FOUND` — no module of that name is loaded.
@@ -70,24 +75,40 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "__wine_dbg_header",
     "__wine_dbg_output",
     "__wine_dbg_strdup",
+    "_setjmp",
+    "_setjmpex",
     "_vsnprintf",
+    "longjmp",
     "ntallocatevirtualmemory",
+    "ntcanceliofileex",
     "ntclose",
+    "ntcreatekey",
     "ntdelayexecution",
     "ntfreevirtualmemory",
+    "ntfscontrolfile",
+    "ntopenkey",
     "ntprotectvirtualmemory",
+    "ntqueryinformationfile",
     "ntqueryinformationprocess",
+    "ntqueryinformationthread",
+    "ntqueryobject",
     "ntqueryperformancecounter",
     "ntquerysysteminformation",
     "ntquerysystemtime",
     "ntqueryvirtualmemory",
+    "ntreadfile",
+    "ntwritefile",
     "rtlallocateheap",
+    "rtlarebitsclear",
+    "rtlarebitsset",
     "rtlcapturecontext",
     "rtlclosehandle",
     "rtlcomparememory",
+    "rtlcomputecrc32",
     "rtlcopymemory",
     "rtlcreateunicodestringfromasciiz",
     "rtldeletecriticalsection",
+    "rtldospathtontpathname_u",
     "rtlentercriticalsection",
     "rtlfindexportedroutinebyname",
     "rtlfreeunicodestring",
@@ -95,17 +116,34 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "rtlgetcurrentpeb",
     "rtlgetcurrentthread",
     "rtlgetversion",
+    "rtlguidfromstring",
     "rtlimagedirectoryentrytodata",
     "rtlimagentheader",
     "rtlimagervatosection",
     "rtlimagervatova",
+    "rtlinitializebitmap",
     "rtlinitializecriticalsection",
     "rtlinitunicodestring",
+    "rtlipv6addresstostringexw",
+    "rtlipv6stringtoaddressw",
+    "rtliscurrentprocess",
+    "rtliscriticalsectionlockedbythread",
     "rtlleavecriticalsection",
+    "rtllookupfunctionentry",
     "rtlmovememory",
+    "rtlntstatustodoserror",
+    "rtlpctofileheader",
+    "rtlrandom",
     "rtlreallocateheap",
+    "rtlsetbits",
+    "rtltimetosecondssince1970",
+    "rtlunwind",
     "rtlunwindex",
+    "rtlvirtualunwind2",
+    "rtlwaitonaddress",
+    "rtlwakeaddresssingle",
     "rtlzeromemory",
+    "wine_get_host_version",
 ];
 
 /// Cold-path string dispatch for `ntdll.dll` exports.
@@ -159,6 +197,52 @@ pub fn dispatch_ntdll(
         // Windows exports these from ntdll (CRT teardown imports them there).
         "rtlcapturecontext" => Ok(Some(handle_rtl_capture_context(ctx)?)),
         "rtlunwindex" => Ok(Some(handle_rtl_unwind_ex(ctx)?)),
+        // The SEH trio lives in kernel32's own dispatch, which an ntdll import
+        // could not reach before; route the name to that one implementation.
+        "rtlunwind" => Ok(Some(crate::kernel32::handle_rtl_unwind(ctx)?)),
+        "rtllookupfunctionentry" => Ok(Some(crate::kernel32::handle_rtl_lookup_function_entry(
+            ctx,
+        )?)),
+        "rtlpctofileheader" => Ok(Some(crate::kernel32::handle_rtl_pc_to_file_header(ctx)?)),
+        "rtlvirtualunwind2" => Ok(Some(nt_io::handle_rtl_virtual_unwind2(ctx)?)),
+        // The NT key surface (combase / ole32) — WIE's registry behind an
+        // NTSTATUS return.
+        "ntcreatekey" => Ok(Some(registry::handle_nt_create_key(ctx)?)),
+        "ntopenkey" => Ok(Some(registry::handle_nt_open_key(ctx)?)),
+        // The NT file / thread / object calls: forwarded where a kernel32
+        // handler has the same semantics, `STATUS_NOT_IMPLEMENTED` otherwise.
+        "ntreadfile" => Ok(Some(nt_io::handle_nt_read_file(ctx)?)),
+        "ntwritefile" => Ok(Some(nt_io::handle_nt_write_file(ctx)?)),
+        "ntqueryinformationfile" => Ok(Some(nt_io::handle_nt_query_information_file(ctx)?)),
+        "ntfscontrolfile" => Ok(Some(nt_io::handle_nt_fs_control_file(ctx)?)),
+        "ntcanceliofileex" => Ok(Some(nt_io::handle_nt_cancel_io_file_ex(ctx)?)),
+        "ntqueryinformationthread" => Ok(Some(nt_io::handle_nt_query_information_thread(ctx)?)),
+        "ntqueryobject" => Ok(Some(nt_io::handle_nt_query_object(ctx)?)),
+        // The CRT / string / time helpers the Wine PE DLLs import.
+        "rtlntstatustodoserror" => Ok(Some(rtl::handle_rtl_nt_status_to_dos_error(ctx)?)),
+        "rtlinitializebitmap" => Ok(Some(rtl::handle_rtl_initialize_bit_map(ctx)?)),
+        "rtlsetbits" => Ok(Some(rtl::handle_rtl_set_bits(ctx)?)),
+        "rtlarebitsclear" => Ok(Some(rtl::handle_rtl_are_bits_clear(ctx)?)),
+        "rtlarebitsset" => Ok(Some(rtl::handle_rtl_are_bits_set(ctx)?)),
+        "rtltimetosecondssince1970" => Ok(Some(rtl::handle_rtl_time_to_seconds_since1970(ctx)?)),
+        "rtlcomputecrc32" => Ok(Some(rtl::handle_rtl_compute_crc32(ctx)?)),
+        "rtlrandom" => Ok(Some(rtl::handle_rtl_random(ctx)?)),
+        "rtlguidfromstring" => Ok(Some(rtl::handle_rtl_guid_from_string(ctx)?)),
+        "rtliscurrentprocess" => Ok(Some(rtl::handle_rtl_is_current_process(ctx)?)),
+        "rtliscriticalsectionlockedbythread" => Ok(Some(
+            rtl::handle_rtl_is_critical_section_locked_by_thread(ctx)?,
+        )),
+        "rtldospathtontpathname_u" => {
+            Ok(Some(rtl::handle_rtl_dos_path_name_to_nt_path_name_u(ctx)?))
+        }
+        "rtlipv6stringtoaddressw" => Ok(Some(rtl::handle_rtl_ipv6_string_to_address_w(ctx)?)),
+        "rtlipv6addresstostringexw" => Ok(Some(rtl::handle_rtl_ipv6_address_to_string_ex_w(ctx)?)),
+        "rtlwaitonaddress" => Ok(Some(rtl::handle_rtl_wait_on_address(ctx)?)),
+        "rtlwakeaddresssingle" => Ok(Some(rtl::handle_rtl_wake_address_single(ctx)?)),
+        "wine_get_host_version" => Ok(Some(rtl::handle_wine_get_host_version(ctx)?)),
+        // The CRT's non-local jump pair, against the x64 `_JUMP_BUFFER`.
+        "_setjmp" | "_setjmpex" => Ok(Some(rtl::handle_setjmp(ctx)?)),
+        "longjmp" => Ok(Some(rtl::handle_longjmp(ctx)?)),
         _ => Ok(None),
     }
 }
@@ -1049,6 +1133,9 @@ fn handle_rtl_get_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     ctx.finish(STATUS_SUCCESS)
 }
 
+mod nt_io;
+mod registry;
+mod rtl;
 mod wine;
 
 #[cfg(test)]

@@ -390,3 +390,656 @@ fn unknown_ntdll_names_return_none() {
         .expect("dispatch must not error for unknown names");
     assert!(result.is_none());
 }
+
+// ─── The NT key surface (combase / ole32) ──────────────────────────────
+
+/// Write a NUL-terminated UTF-16 string into guest memory.
+fn write_wide(engine: &mut IcedCpu, va: u64, text: &str) {
+    let mut bytes: Vec<u8> = Vec::new();
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    engine.mem_write(va, &bytes).expect("write wide string");
+}
+
+/// Build an `OBJECT_ATTRIBUTES` (x64, 48 bytes) at `attrs_va` whose
+/// `ObjectName` is a `UNICODE_STRING` at `attrs_va + 0x40` naming `path` from
+/// the widestring at `attrs_va + 0x140`.
+fn write_object_attributes(engine: &mut IcedCpu, attrs_va: u64, root: u64, path: &str) {
+    let string_va = attrs_va + 0x40;
+    let buffer_va = attrs_va + 0x140;
+    write_wide(engine, buffer_va, path);
+
+    let mut attrs = [0_u8; 48];
+    attrs[0..4].copy_from_slice(&48_u32.to_le_bytes()); // Length
+    attrs[8..16].copy_from_slice(&root.to_le_bytes()); // RootDirectory
+    attrs[16..24].copy_from_slice(&string_va.to_le_bytes()); // ObjectName
+    engine
+        .mem_write(attrs_va, &attrs)
+        .expect("write OBJECT_ATTRIBUTES");
+
+    let length = u16::try_from(path.encode_utf16().count() * 2).expect("path length");
+    let mut string = [0_u8; 16];
+    string[0..2].copy_from_slice(&length.to_le_bytes());
+    string[2..4].copy_from_slice(&length.saturating_add(2).to_le_bytes());
+    string[8..16].copy_from_slice(&buffer_va.to_le_bytes());
+    engine
+        .mem_write(string_va, &string)
+        .expect("write UNICODE_STRING");
+}
+
+/// The key-surface fixture: a session starts its registry handle counter at
+/// `0x7000_0000`, so the tests do too — otherwise the first allocated handle
+/// would be 0, which no real key handle is.
+fn key_state() -> WinApiState {
+    let mut state = test_state();
+    state.process.next_registry_key_handle = crate::RegistryKeyHandle::from(0x7000_0000);
+    state
+}
+
+/// One `NtCreateKey` / `NtOpenKey` call's inputs, so a test reads as the API
+/// call it models.
+struct KeyCall {
+    key_handle_va: u64,
+    attrs_va: u64,
+    disposition_va: u64,
+}
+
+const KEY_ATTRS: u64 = 0x8000;
+const KEY_HANDLE_OUT: u64 = 0x9000;
+const KEY_DISPOSITION_OUT: u64 = 0x9100;
+
+fn key_call() -> KeyCall {
+    KeyCall {
+        key_handle_va: KEY_HANDLE_OUT,
+        attrs_va: KEY_ATTRS,
+        disposition_va: KEY_DISPOSITION_OUT,
+    }
+}
+
+impl KeyCall {
+    /// Dispatch one of the two key entry points with this call's pointers in
+    /// the Win64 argument positions (`NtCreateKey`'s `Disposition` is the 7th
+    /// argument, so it rides in the stack slot at `rsp + 0x38`).
+    fn run(&self, engine: &mut IcedCpu, state: &mut WinApiState, api: &str) -> u64 {
+        write_regs(engine, self.key_handle_va, 0, self.attrs_va, 0);
+        engine
+            .mem_write(STACK_TOP + 0x38, &self.disposition_va.to_le_bytes())
+            .expect("stack arg 7");
+        dispatch(engine, state, api).return_value
+    }
+}
+
+#[test]
+fn nt_create_key_then_reopen_reports_both_dispositions() {
+    let mut engine = test_engine();
+    let mut state = key_state();
+    let call = key_call();
+    write_object_attributes(
+        &mut engine,
+        KEY_ATTRS,
+        0,
+        r"\Registry\Machine\Software\WIE Test",
+    );
+
+    // First create: a new key, whose handle resolves to the HKLM path.
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    let handle = read_guest_u64(&mut engine, KEY_HANDLE_OUT);
+    assert_ne!(handle, 0, "NtCreateKey wrote a key handle");
+    assert_eq!(
+        read_guest_u32(&mut engine, KEY_DISPOSITION_OUT),
+        1,
+        "REG_CREATED_NEW_KEY"
+    );
+    assert_eq!(
+        registry::key_path(&state, handle).as_deref(),
+        Some(r"HKLM\Software\WIE Test")
+    );
+
+    // Second create of the same path: the same handle, opened-existing.
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u64(&mut engine, KEY_HANDLE_OUT), handle);
+    assert_eq!(
+        read_guest_u32(&mut engine, KEY_DISPOSITION_OUT),
+        2,
+        "REG_OPENED_EXISTING_KEY"
+    );
+
+    // NtOpenKey finds it, and does not touch the disposition slot.
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u64(&mut engine, KEY_HANDLE_OUT), handle);
+}
+
+#[test]
+fn nt_open_key_missing_path_is_object_name_not_found() {
+    let mut engine = test_engine();
+    let mut state = key_state();
+    let call = key_call();
+    write_object_attributes(
+        &mut engine,
+        KEY_ATTRS,
+        0,
+        r"\Registry\Machine\Software\Absent",
+    );
+
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_OBJECT_NAME_NOT_FOUND
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, KEY_HANDLE_OUT),
+        0,
+        "the out slot is zeroed on failure"
+    );
+    // NtOpenKey never materializes a key, so a create then sees it as new.
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u32(&mut engine, KEY_DISPOSITION_OUT), 1);
+}
+
+#[test]
+fn nt_create_key_relative_to_a_root_directory_handle() {
+    let mut engine = test_engine();
+    let mut state = key_state();
+    let call = key_call();
+    write_object_attributes(
+        &mut engine,
+        KEY_ATTRS,
+        0,
+        r"\Registry\User\S-1-5-21-1-2-3\Software\WIE",
+    );
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    let parent = read_guest_u64(&mut engine, KEY_HANDLE_OUT);
+    assert_eq!(
+        registry::key_path(&state, parent).as_deref(),
+        Some(r"HKCU\Software\WIE"),
+        "the account SID collapses into HKCU"
+    );
+
+    // A relative create under that handle, then a relative open of it.
+    write_object_attributes(&mut engine, KEY_ATTRS, parent, "Child");
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    let child = read_guest_u64(&mut engine, KEY_HANDLE_OUT);
+    assert_eq!(
+        registry::key_path(&state, child).as_deref(),
+        Some(r"HKCU\Software\WIE\Child")
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, KEY_DISPOSITION_OUT),
+        1,
+        "REG_CREATED_NEW_KEY for the child"
+    );
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u64(&mut engine, KEY_HANDLE_OUT), child);
+
+    // A relative open under a handle that names no key is an invalid handle.
+    write_object_attributes(&mut engine, KEY_ATTRS, 0x1234_5678, "Ghost");
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_INVALID_HANDLE
+    );
+}
+
+#[test]
+fn nt_create_key_rejects_paths_outside_the_hive_namespace() {
+    let mut engine = test_engine();
+    let mut state = key_state();
+    let call = key_call();
+    write_object_attributes(&mut engine, KEY_ATTRS, 0, r"\Registry\A\Nope");
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_OBJECT_PATH_NOT_FOUND
+    );
+    // A bare hive root has no subkey: it opens as the root handle itself.
+    write_object_attributes(&mut engine, KEY_ATTRS, 0, r"\Registry\Machine");
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, KEY_HANDLE_OUT),
+        crate::registry::HKEY_LOCAL_MACHINE,
+        "the root constant is the handle"
+    );
+}
+
+// ─── The Rtl* helpers ──────────────────────────────────────────────────
+
+#[test]
+fn rtl_nt_status_to_dos_error_maps_the_common_codes() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    for (status, expected) in [
+        (0_u64, 0_u64),
+        (0xC000_0034, 2),
+        (0xC000_0008, 6),
+        (0xC000_000D, 87),
+        (0xC000_0017, 8),
+        (0xC000_0022, 5),
+        (0xC000_003A, 3),
+        (0xC000_0035, 183),
+        (0x8000_0005, 234),
+        (0xC000_0023, 122),
+        // No Win32 equivalent: the message-table miss code.
+        (0xC000_0135, 317),
+    ] {
+        write_regs(&mut engine, status, 0, 0, 0);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "rtlntstatustodoserror").return_value,
+            expected,
+            "status {status:#x}"
+        );
+    }
+}
+
+#[test]
+fn rtl_bitmap_trio_sets_tests_and_crosses_words() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let header: u64 = 0x7000;
+    let bits: u64 = 0x7100;
+
+    write_regs(&mut engine, header, bits, 64, 0);
+    dispatch(&mut engine, &mut state, "rtlinitializebitmap");
+    assert_eq!(read_guest_u32(&mut engine, header), 64, "SizeOfBitMap");
+    assert_eq!(read_guest_u64(&mut engine, header + 8), bits, "Buffer");
+
+    // Set five bits starting at 3: bits 3..8 of the first word.
+    write_regs(&mut engine, header, 3, 5, 0);
+    dispatch(&mut engine, &mut state, "rtlsetbits");
+    assert_eq!(
+        read_guest_u32(&mut engine, bits),
+        0b1111_1000,
+        "bits 3..=7 set"
+    );
+
+    write_regs(&mut engine, header, 3, 5, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsset").return_value,
+        1,
+        "the whole range is set"
+    );
+    write_regs(&mut engine, header, 3, 5, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsclear").return_value,
+        0
+    );
+    write_regs(&mut engine, header, 8, 1, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsclear").return_value,
+        1,
+        "bit 8 is untouched"
+    );
+
+    // A range that crosses the word boundary: bits 30..34.
+    write_regs(&mut engine, header, 30, 4, 0);
+    dispatch(&mut engine, &mut state, "rtlsetbits");
+    assert_eq!(
+        read_guest_u32(&mut engine, bits),
+        0b1111_1000 | 0b1100_0000_0000_0000_0000_0000_0000_0000
+    );
+    assert_eq!(read_guest_u32(&mut engine, bits + 4), 0b011, "bits 32..=33");
+    write_regs(&mut engine, header, 30, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsset").return_value,
+        1
+    );
+
+    // Past the end of the bitmap is neither all-set nor all-clear.
+    write_regs(&mut engine, header, 62, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsclear").return_value,
+        0
+    );
+}
+
+#[test]
+fn rtl_compute_crc32_matches_the_standard_vector() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    engine
+        .mem_write(0x7200, b"123456789")
+        .expect("write CRC input");
+
+    write_regs(&mut engine, 0, 0x7200, 9, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlcomputecrc32").return_value,
+        0xCBF4_3926,
+        "CRC-32 of 123456789 with a zero partial"
+    );
+
+    // Chaining two calls continues one CRC instead of restarting it.
+    write_regs(&mut engine, 0, 0x7200, 4, 0);
+    let partial = dispatch(&mut engine, &mut state, "rtlcomputecrc32").return_value;
+    write_regs(&mut engine, partial, 0x7204, 5, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlcomputecrc32").return_value,
+        0xCBF4_3926
+    );
+}
+
+#[test]
+fn rtl_time_to_seconds_since1970_round_trips() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let time_va: u64 = 0x7300;
+    let out_va: u64 = 0x7310;
+
+    // 2000-01-01T00:00:00Z is 946684800 seconds after the UNIX epoch.
+    let ticks = (946_684_800_i64 + 11_644_473_600) * 10_000_000;
+    engine
+        .mem_write(time_va, &ticks.to_le_bytes())
+        .expect("write FILETIME");
+    write_regs(&mut engine, time_va, out_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtltimetosecondssince1970").return_value,
+        1
+    );
+    assert_eq!(read_guest_u32(&mut engine, out_va), 946_684_800);
+
+    // Exactly the epoch is zero seconds, and one tick before it is a failure.
+    let epoch = 11_644_473_600_i64 * 10_000_000;
+    engine
+        .mem_write(time_va, &epoch.to_le_bytes())
+        .expect("write epoch");
+    write_regs(&mut engine, time_va, out_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtltimetosecondssince1970").return_value,
+        1
+    );
+    assert_eq!(read_guest_u32(&mut engine, out_va), 0);
+
+    engine
+        .mem_write(time_va, &(epoch - 1).to_le_bytes())
+        .expect("write pre-epoch");
+    write_regs(&mut engine, time_va, out_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtltimetosecondssince1970").return_value,
+        0,
+        "a time before 1970 cannot be converted"
+    );
+}
+
+#[test]
+fn rtl_guid_from_string_parses_braced_and_bare_forms() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let string_va: u64 = 0x7400;
+    let text_va: u64 = 0x7410;
+    let guid_va: u64 = 0x7500;
+    let expected: [u8; 16] = [
+        0x78, 0x56, 0x34, 0x12, // Data1
+        0xbc, 0x9a, // Data2
+        0xf0, 0xde, // Data3
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+    ];
+
+    for text in [
+        "{12345678-9abc-def0-1122-334455667788}",
+        "12345678-9abc-def0-1122-334455667788",
+    ] {
+        write_wide(&mut engine, text_va, text);
+        let length = u16::try_from(text.encode_utf16().count() * 2).expect("length");
+        let mut string = [0_u8; 16];
+        string[0..2].copy_from_slice(&length.to_le_bytes());
+        string[2..4].copy_from_slice(&length.saturating_add(2).to_le_bytes());
+        string[8..16].copy_from_slice(&text_va.to_le_bytes());
+        engine
+            .mem_write(string_va, &string)
+            .expect("write UNICODE_STRING");
+
+        write_regs(&mut engine, string_va, guid_va, 0, 0);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "rtlguidfromstring").return_value,
+            STATUS_SUCCESS,
+            "{text}"
+        );
+        let mut parsed = [0_u8; 16];
+        engine.mem_read(guid_va, &mut parsed).expect("read GUID");
+        assert_eq!(parsed, expected, "{text}");
+    }
+
+    // A malformed text is an invalid parameter, not a zeroed GUID.
+    write_wide(&mut engine, text_va, "not-a-guid");
+    let mut string = [0_u8; 16];
+    string[0..2].copy_from_slice(&20_u16.to_le_bytes());
+    string[8..16].copy_from_slice(&text_va.to_le_bytes());
+    engine
+        .mem_write(string_va, &string)
+        .expect("write UNICODE_STRING");
+    write_regs(&mut engine, string_va, guid_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlguidfromstring").return_value,
+        STATUS_INVALID_PARAMETER
+    );
+}
+
+#[test]
+fn rtl_dos_path_name_to_nt_path_name_u_prefixes_the_device_namespace() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let dos_va: u64 = 0x7600;
+    let nt_string_va: u64 = 0x7700;
+    let part_name_va: u64 = 0x7710;
+    // The guest heap allocates the widened copy, so its bump cursor must be live.
+    engine
+        .mem_write(HEAP_CTRL, &HEAP_CTRL.to_le_bytes())
+        .expect("seed heap bump cursor");
+    write_wide(&mut engine, dos_va, r"C:\Windows\system32\kernel32.dll");
+
+    write_regs(&mut engine, dos_va, nt_string_va, part_name_va, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtldospathtontpathname_u").return_value,
+        1
+    );
+    let expected = "\\??\\C:\\Windows\\system32\\kernel32.dll\0";
+    let length = read_guest_u32(&mut engine, nt_string_va) & 0xffff;
+    assert_eq!(
+        length,
+        u32::try_from(expected.encode_utf16().count() * 2 - 2).expect("length"),
+        "Length excludes the terminating NUL"
+    );
+    let buffer = read_guest_u64(&mut engine, nt_string_va + 8);
+    assert_ne!(buffer, 0, "Buffer is a fresh guest-heap block");
+    let mut text = vec![0_u8; usize::try_from(length).expect("length") + 2];
+    engine.mem_read(buffer, &mut text).expect("read NT path");
+    let wanted: Vec<u8> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(
+        text, wanted,
+        "the NT path is the device prefix plus the DOS path"
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, part_name_va),
+        0,
+        "a fully converted path leaves PartName NULL"
+    );
+}
+
+#[test]
+fn setjmp_and_longjmp_restore_the_saved_frame() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let buffer: u64 = 0x7800;
+    // A recognisable return address, so the resume target is unambiguous.
+    let return_address: u64 = 0x0030_0000;
+    engine
+        .mem_write(STACK_TOP, &return_address.to_le_bytes())
+        .expect("write return address");
+
+    let mut context = engine.snapshot_thread_context();
+    context.gpr[3] = 0xAAAA; // RBX
+    engine.restore_thread_context(&context);
+    write_regs(&mut engine, buffer, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "_setjmp").return_value,
+        0,
+        "_setjmp returns zero"
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, buffer + 0x10),
+        STACK_TOP + 8,
+        "the saved Rsp is the post-return stack pointer"
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, buffer + 0x50),
+        return_address,
+        "the saved Rip is this call's return address"
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, buffer + 0x08),
+        0xAAAA,
+        "Rbx is snapshotted"
+    );
+
+    // longjmp: resume at the saved Rip with the value in RAX and no stack pop.
+    write_regs(&mut engine, buffer, 7, 0, 0);
+    let result = dispatch(&mut engine, &mut state, "longjmp");
+    assert_eq!(result.return_value, 7);
+    assert_eq!(result.return_address, return_address);
+    assert_eq!(
+        engine.read_rip().expect("rip"),
+        return_address,
+        "execution resumes where _setjmp returns to"
+    );
+    assert_eq!(
+        engine.read_rsp().expect("rsp"),
+        STACK_TOP + 8,
+        "the saved stack pointer is restored"
+    );
+
+    // A zero value becomes 1, per the C standard.
+    write_regs(&mut engine, buffer, 0, 0, 0);
+    assert_eq!(dispatch(&mut engine, &mut state, "longjmp").return_value, 1);
+}
+
+#[test]
+fn rtl_random_advances_the_seed_in_place() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let seed_va: u64 = 0x7900;
+    engine
+        .mem_write(seed_va, &1_u32.to_le_bytes())
+        .expect("write seed");
+
+    write_regs(&mut engine, seed_va, 0, 0, 0);
+    let first = dispatch(&mut engine, &mut state, "rtlrandom").return_value;
+    assert_eq!(
+        read_guest_u32(&mut engine, seed_va),
+        69_070,
+        "seed = seed * 69069 + 1"
+    );
+    write_regs(&mut engine, seed_va, 0, 0, 0);
+    let second = dispatch(&mut engine, &mut state, "rtlrandom").return_value;
+    assert_ne!(first, second, "the sequence advances");
+    assert_eq!(
+        read_guest_u32(&mut engine, seed_va),
+        69_070_u32.wrapping_mul(69_069).wrapping_add(1)
+    );
+}
+
+#[test]
+fn rtl_wait_on_address_compares_and_reports_timeout() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let value_va: u64 = 0x7A00;
+    let compare_va: u64 = 0x7A10;
+
+    engine
+        .mem_write(value_va, &7_u32.to_le_bytes())
+        .expect("write value");
+    engine
+        .mem_write(compare_va, &9_u32.to_le_bytes())
+        .expect("write compare");
+
+    // Differing values: the caller is told to re-check, immediately.
+    write_regs(&mut engine, value_va, compare_va, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlwaitonaddress").return_value,
+        STATUS_SUCCESS
+    );
+
+    // Matching values with nobody to wake it: a timeout, never a fake success.
+    engine
+        .mem_write(compare_va, &7_u32.to_le_bytes())
+        .expect("write matching compare");
+    write_regs(&mut engine, value_va, compare_va, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlwaitonaddress").return_value,
+        STATUS_TIMEOUT
+    );
+
+    // RtlWakeAddressSingle is a void no-op with nothing queued.
+    write_regs(&mut engine, value_va, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlwakeaddresssingle").return_value,
+        0
+    );
+}
+
+#[test]
+fn rtl_is_current_process_and_critical_section_owner() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+
+    write_regs(&mut engine, u64::MAX, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtliscurrentprocess").return_value,
+        1,
+        "(HANDLE)-1 is the current process"
+    );
+    write_regs(&mut engine, 0x9999, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtliscurrentprocess").return_value,
+        0
+    );
+
+    let cs: u64 = 0x7B00;
+    let tid = u64::from(state.kernel.threads.current_tid());
+    engine
+        .mem_write(cs + 16, &tid.to_le_bytes())
+        .expect("OwningThread");
+    write_regs(&mut engine, cs, 0, 0, 0);
+    assert_eq!(
+        dispatch(
+            &mut engine,
+            &mut state,
+            "rtliscriticalsectionlockedbythread"
+        )
+        .return_value,
+        1
+    );
+    engine
+        .mem_write(cs + 16, &(tid + 1).to_le_bytes())
+        .expect("OwningThread");
+    write_regs(&mut engine, cs, 0, 0, 0);
+    assert_eq!(
+        dispatch(
+            &mut engine,
+            &mut state,
+            "rtliscriticalsectionlockedbythread"
+        )
+        .return_value,
+        0
+    );
+}
