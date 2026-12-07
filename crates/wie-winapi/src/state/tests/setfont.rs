@@ -47,12 +47,12 @@ fn test_wm_setfont_on_control_stores_and_getfont_returns() {
     write_regs(&mut engine, logfont_va, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("gdi32.dll", "CreateFontIndirectA")
         .expect("CreateFontIndirectA must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("CreateFontIndirectA must dispatch");
-    let font = crate::handles::Hfont::from(r.return_value);
+    let font = crate::handles::Hfont::from(dispatch_result.return_value);
     assert_ne!(
         font,
         crate::handles::Hfont::NULL,
@@ -76,7 +76,7 @@ fn test_wm_setfont_on_control_stores_and_getfont_returns() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
         .expect("edit window must exist");
     assert_eq!(
         window.font_handle, font,
@@ -123,13 +123,14 @@ fn test_def_window_proc_setfont_stores_and_getfont_returns() {
         0,
         0,
     );
-    let get = crate::user32::message::handle_def_window_proc_a(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
+    let get_font_result = crate::user32::message::handle_def_window_proc_a(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+    )
     .expect("DefWindowProcA must dispatch");
-    assert_eq!(get.return_value, 0, "WM_GETFONT must return 0 until set");
+    assert_eq!(
+        get_font_result.return_value, 0,
+        "WM_GETFONT must return 0 until set"
+    );
 
     // DefWindowProc(edit, WM_SETFONT, hfont, redraw=0).
     let font = state
@@ -143,14 +144,12 @@ fn test_def_window_proc_setfont_stores_and_getfont_returns() {
         0,
         0,
     );
-    let set = crate::user32::message::handle_def_window_proc_a(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
+    let set_font_result = crate::user32::message::handle_def_window_proc_a(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+    )
     .expect("DefWindowProcA must dispatch");
     assert_eq!(
-        set.return_value, 0,
+        set_font_result.return_value, 0,
         "DefWindowProc(WM_SETFONT) must return 0"
     );
 
@@ -163,14 +162,12 @@ fn test_def_window_proc_setfont_stores_and_getfont_returns() {
         0,
         0,
     );
-    let get = crate::user32::message::handle_def_window_proc_a(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
+    let get_font_result = crate::user32::message::handle_def_window_proc_a(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+    )
     .expect("DefWindowProcA must dispatch");
     assert_eq!(
-        get.return_value,
+        get_font_result.return_value,
         font.as_u64(),
         "DefWindowProc(WM_GETFONT) must return the stored HFONT"
     );
@@ -270,20 +267,20 @@ fn test_send_message_setfont_on_wndproc_less_window_stores_font() {
         1,
         0,
     );
-    let set = crate::user32::message::handle_send_message_a(&mut HandlerContext::new(
+    let set_font_result = crate::user32::message::handle_send_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("SendMessageA must dispatch");
-    assert_eq!(set.return_value, 0, "WM_SETFONT must return 0");
+    assert_eq!(set_font_result.return_value, 0, "WM_SETFONT must return 0");
     assert!(
         state
             .window_state()
             .windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
-            .is_some_and(|w| w.font_handle == font && w.invalidated),
+            .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
+            .is_some_and(|window| window.font_handle == font && window.invalidated),
         "SendMessage(WM_SETFONT, redraw=1) must store the font and invalidate"
     );
 
@@ -295,14 +292,14 @@ fn test_send_message_setfont_on_wndproc_less_window_stores_font() {
         0,
         0,
     );
-    let get = crate::user32::message::handle_send_message_a(&mut HandlerContext::new(
+    let get_font_result = crate::user32::message::handle_send_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("SendMessageA must dispatch");
     assert_eq!(
-        get.return_value,
+        get_font_result.return_value,
         font.as_u64(),
         "SendMessage(WM_GETFONT) must return the stored HFONT"
     );
@@ -331,12 +328,12 @@ fn push_32px_font(engine: &mut IcedCpu, state: &mut WinApiState) -> crate::handl
     write_regs(engine, logfont_va, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("gdi32.dll", "CreateFontIndirectA")
         .expect("CreateFontIndirectA must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(engine, test_environment(), state),
         id,
     )
     .expect("CreateFontIndirectA must dispatch");
-    let font = crate::handles::Hfont::from(r.return_value);
+    let font = crate::handles::Hfont::from(dispatch_result.return_value);
     assert_ne!(
         font,
         crate::handles::Hfont::NULL,
@@ -386,17 +383,17 @@ fn test_wm_setfont_stored_font_drives_edit_measurements() {
 
     // A 3-line-tall client (3 × the STORED line height): 3 rows fit at 32 px
     // where ~6 would fit at the 16 px default.
-    let ws = state.window_state();
-    if let Some(w) = ws
+    let window_state = state.window_state();
+    if let Some(window) = window_state
         .windows
         .iter_mut()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
     {
-        w.height = line_h.saturating_mul(3);
+        window.height = line_h.saturating_mul(3);
     }
 
     // EM_POSFROMCHAR: line 1's y is one STORED-font line height, not 16.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -406,7 +403,10 @@ fn test_wm_setfont_stored_font_drives_edit_measurements() {
     )
     .expect("posfromchar ok")
     .expect("some result");
-    assert_eq!(r, 1, "EM_POSFROMCHAR returns TRUE for a valid index");
+    assert_eq!(
+        control_result, 1,
+        "EM_POSFROMCHAR returns TRUE for a valid index"
+    );
     let mut bytes = [0_u8; 8];
     engine.mem_read(0x4000, &mut bytes).expect("read point");
     let y = i32::from_le_bytes(bytes[4..8].try_into().expect("y"));
@@ -495,12 +495,12 @@ fn test_lucida_console_fixed_pitch_resolves_to_monospace_through_edit() {
     write_regs(&mut engine, logfont_va, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("gdi32.dll", "CreateFontIndirectA")
         .expect("CreateFontIndirectA must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("CreateFontIndirectA must dispatch");
-    let font = crate::handles::Hfont::from(r.return_value);
+    let font = crate::handles::Hfont::from(dispatch_result.return_value);
     assert_ne!(
         font,
         crate::handles::Hfont::NULL,
@@ -570,7 +570,7 @@ fn test_wm_setfont_redraw_erases_background() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
         .expect("edit window must exist");
     assert_eq!(window.font_handle, font);
     assert!(
@@ -598,7 +598,7 @@ fn test_wm_setfont_redraw_erases_background() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
         .expect("edit window must exist");
     assert!(
         window.invalidated,

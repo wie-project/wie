@@ -86,7 +86,7 @@ fn write_wide_name(engine: &mut IcedCpu, text: &str) -> u64 {
 }
 
 /// Dispatch one kernel32 handler with `(rcx, rdx, r8)` and return RAX.
-fn call(
+fn dispatch_handler(
     engine: &mut IcedCpu,
     state: &mut WinApiState,
     handler: fn(&mut HandlerContext<'_>) -> Result<WinApiHandlerResult>,
@@ -107,7 +107,7 @@ fn assert_dialog_template_header(bytes: &[u8]) {
         "a dialog template is at least {DLGTEMPLATE_HEADER} bytes, got {}",
         bytes.len()
     );
-    let word = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+    let word = |offset: usize| u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
     // DLGTEMPLATEEX: dlgVer == 1 and signature == 0xFFFF.
     if word(0) == 1 && word(2) == 0xFFFF {
         assert!(
@@ -137,7 +137,7 @@ fn find_resource_w_reads_a_guest_dlls_own_dialog_template() {
     seed_resource_handles(&mut state);
 
     // FindResourceW(COMDLG32_hInstance, MAKEINTRESOURCE(1540), RT_DIALOG).
-    let handle = call(
+    let handle = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_find_resource_w,
@@ -148,7 +148,7 @@ fn find_resource_w_reads_a_guest_dlls_own_dialog_template() {
     assert_ne!(handle, 0, "the DLL's own dialog template must be found");
     assert_eq!(state.process.last_error, 0, "a hit clears the last error");
 
-    let loaded = call(
+    let loaded = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_load_resource,
@@ -156,7 +156,7 @@ fn find_resource_w_reads_a_guest_dlls_own_dialog_template() {
         handle,
         0,
     );
-    let size = call(
+    let size = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_sizeof_resource,
@@ -164,7 +164,7 @@ fn find_resource_w_reads_a_guest_dlls_own_dialog_template() {
         handle,
         0,
     );
-    let locked = call(
+    let locked = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_lock_resource,
@@ -201,7 +201,7 @@ fn find_resource_w_resolves_named_and_hash_names_and_reports_misses() {
 
     // A guest wide string names the same template.
     let name_va = write_wide_name(&mut engine, OPEN_FILE_NAME);
-    let by_name = call(
+    let by_name = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_find_resource_w,
@@ -213,7 +213,7 @@ fn find_resource_w_resolves_named_and_hash_names_and_reports_misses() {
 
     // The `#123` form of a string argument names the numeric id.
     let hash_va = write_wide_name(&mut engine, "#1540");
-    let by_hash = call(
+    let by_hash = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_find_resource_w,
@@ -225,7 +225,7 @@ fn find_resource_w_resolves_named_and_hash_names_and_reports_misses() {
 
     // A named template and a numeric one are different resources, but the
     // `#id` form must resolve to exactly what `MAKEINTRESOURCE(id)` does.
-    let by_id = call(
+    let by_id = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_find_resource_w,
@@ -233,7 +233,7 @@ fn find_resource_w_resolves_named_and_hash_names_and_reports_misses() {
         OPEN_FILE_ID,
         RT_DIALOG,
     );
-    let hash_size = call(
+    let hash_size = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_sizeof_resource,
@@ -241,7 +241,7 @@ fn find_resource_w_resolves_named_and_hash_names_and_reports_misses() {
         by_hash,
         0,
     );
-    let id_size = call(
+    let id_size = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_sizeof_resource,
@@ -253,7 +253,7 @@ fn find_resource_w_resolves_named_and_hash_names_and_reports_misses() {
         hash_size, id_size,
         "#{OPEN_FILE_ID} names id {OPEN_FILE_ID}"
     );
-    let name_size = call(
+    let name_size = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_sizeof_resource,
@@ -264,7 +264,7 @@ fn find_resource_w_resolves_named_and_hash_names_and_reports_misses() {
     assert!(name_size > 0, "{OPEN_FILE_NAME} has a size");
 
     // A name the type has no entry for: ERROR_RESOURCE_NAME_NOT_FOUND.
-    let missing_name = call(
+    let missing_name = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_find_resource_w,
@@ -277,7 +277,7 @@ fn find_resource_w_resolves_named_and_hash_names_and_reports_misses() {
 
     // A type the module has no directory for: ERROR_RESOURCE_TYPE_NOT_FOUND.
     // comdlg32 carries WINE_REGISTRY, 2, 3, 5, 6, 14, 16 and 24 only.
-    let missing_type = call(
+    let missing_type = dispatch_handler(
         &mut engine,
         &mut state,
         kernel32::handle_find_resource_w,

@@ -64,9 +64,22 @@ fn masks_for(format: u32) -> [u32; 4] {
 }
 
 /// Write a guest `SDL_PixelFormat`.
-fn write_format(engine: &mut IcedCpu, va: u64, format: u32, palette: u64, bpp: u8, bytes_pp: u8) {
+fn write_format(
+    engine: &mut IcedCpu,
+    va: u64,
+    format: u32,
+    palette: u64,
+    bits_per_pixel: u8,
+    bytes_per_pixel: u8,
+) {
     let masks = masks_for(format);
-    let fmt = crate::sdl2::surface::Format::from_masks(format, palette, bpp, bytes_pp, masks);
+    let fmt = crate::sdl2::surface::Format::from_masks(
+        format,
+        palette,
+        bits_per_pixel,
+        bytes_per_pixel,
+        masks,
+    );
     let mut bytes = [0_u8; crate::sdl2::surface::FORMAT_SIZE];
     bytes[0..4].copy_from_slice(&fmt.format.to_le_bytes());
     bytes[8..16].copy_from_slice(&fmt.palette.to_le_bytes());
@@ -151,14 +164,14 @@ fn write_blit_map(
     let mut bytes = [0_u8; crate::sdl2::surface::MAP_SIZE];
     bytes[0..8].copy_from_slice(&dst.to_le_bytes());
     bytes[8..12].copy_from_slice(&identity.to_le_bytes());
-    let info = 32_usize;
-    bytes[info + 16..info + 20].copy_from_slice(&src_pitch.to_le_bytes());
-    bytes[info + 40..info + 44].copy_from_slice(&dst_pitch.to_le_bytes());
-    bytes[info + 48..info + 56].copy_from_slice(&src_fmt.to_le_bytes());
-    bytes[info + 56..info + 64].copy_from_slice(&dst_fmt.to_le_bytes());
-    bytes[info + 64..info + 72].copy_from_slice(&table.to_le_bytes());
-    bytes[info + 72..info + 76].copy_from_slice(&flags.to_le_bytes());
-    bytes[info + 76..info + 80].copy_from_slice(&colorkey.to_le_bytes());
+    let info_offset = 32_usize;
+    bytes[info_offset + 16..info_offset + 20].copy_from_slice(&src_pitch.to_le_bytes());
+    bytes[info_offset + 40..info_offset + 44].copy_from_slice(&dst_pitch.to_le_bytes());
+    bytes[info_offset + 48..info_offset + 56].copy_from_slice(&src_fmt.to_le_bytes());
+    bytes[info_offset + 56..info_offset + 64].copy_from_slice(&dst_fmt.to_le_bytes());
+    bytes[info_offset + 64..info_offset + 72].copy_from_slice(&table.to_le_bytes());
+    bytes[info_offset + 72..info_offset + 76].copy_from_slice(&flags.to_le_bytes());
+    bytes[info_offset + 76..info_offset + 80].copy_from_slice(&colorkey.to_le_bytes());
     bytes[120..124].copy_from_slice(&palette_versions.0.to_le_bytes());
     bytes[124..128].copy_from_slice(&palette_versions.1.to_le_bytes());
     engine.mem_write(va, &bytes).expect("write blit map");
@@ -274,14 +287,14 @@ fn blit_expands_palette_straight_into_the_destination() {
         0
     );
 
-    let out = read_bytes(&mut engine, DST_PIXELS, 48);
+    let dst_bytes = read_bytes(&mut engine, DST_PIXELS, 48);
     for row in 0..3_usize {
         for column in 0..4_usize {
             let index = u32::try_from(row * 4 + column).unwrap_or(0);
             let expected = (0x0100_0000_u32 + index).to_le_bytes();
-            let at = row * 16 + column * 4;
+            let byte_offset = row * 16 + column * 4;
             assert_eq!(
-                &out[at..at + 4],
+                &dst_bytes[byte_offset..byte_offset + 4],
                 &expected,
                 "row {row} column {column} must be the table entry for index {index}"
             );
@@ -360,11 +373,11 @@ fn a_blit_wider_than_one_kilobyte_per_row_runs_natively() {
         )),
         0
     );
-    let out = read_bytes(&mut engine, DST_WIDE, W * H * 4);
+    let dst_bytes = read_bytes(&mut engine, DST_WIDE, W * H * 4);
     for index in [0_usize, 1, 1023, 1024, 1025, W - 1, W, W * H - 1] {
         let expected = (0x0100_0000_u32 + u32::from(src[index])).to_le_bytes();
         assert_eq!(
-            &out[index * 4..index * 4 + 4],
+            &dst_bytes[index * 4..index * 4 + 4],
             &expected,
             "pixel {index} of a {W}x{H} blit"
         );
@@ -406,13 +419,17 @@ fn blit_colour_key_skips_keyed_pixels() {
         0
     );
 
-    let out = read_bytes(&mut engine, DST_PIXELS, 48);
+    let dst_bytes = read_bytes(&mut engine, DST_PIXELS, 48);
     // Column 2 of every row is index 2 (6, 10 for lower rows) — only the exact
     // key value is skipped, so row 0 column 2 stays the fill byte.
-    assert_eq!(&out[8..12], &[0xEE; 4], "index 2 in row 0 must be skipped");
-    assert_eq!(&out[12..16], &0x0100_0003_u32.to_le_bytes());
+    assert_eq!(
+        &dst_bytes[8..12],
+        &[0xEE; 4],
+        "index 2 in row 0 must be skipped"
+    );
+    assert_eq!(&dst_bytes[12..16], &0x0100_0003_u32.to_le_bytes());
     // Row 1 column 2 is index 6, not the key: written.
-    assert_eq!(&out[16 + 8..16 + 12], &0x0100_0006_u32.to_le_bytes());
+    assert_eq!(&dst_bytes[16 + 8..16 + 12], &0x0100_0006_u32.to_le_bytes());
 }
 
 /// Identity blits are row copies that respect the surface pitches.
@@ -484,10 +501,18 @@ fn blit_identity_copies_rows_and_keeps_pitch_gaps() {
         0
     );
 
-    let out = read_bytes(&mut engine, DST_PIXELS, 40);
-    assert_eq!(&out[0..16], &src[16..32], "row 0 must be source row 1");
-    assert_eq!(&out[16..20], &[0xEE; 4], "the pitch gap must be untouched");
-    assert_eq!(&out[20..40], &[0xEE; 20], "row 1 must be untouched");
+    let dst_bytes = read_bytes(&mut engine, DST_PIXELS, 40);
+    assert_eq!(
+        &dst_bytes[0..16],
+        &src[16..32],
+        "row 0 must be source row 1"
+    );
+    assert_eq!(
+        &dst_bytes[16..20],
+        &[0xEE; 4],
+        "the pitch gap must be untouched"
+    );
+    assert_eq!(&dst_bytes[20..40], &[0xEE; 20], "row 1 must be untouched");
 }
 
 /// `SDL_FillRect` fills exactly the clipped rect, with SDL's 32bpp pattern.
@@ -525,17 +550,21 @@ fn fill_rect_writes_only_the_clipped_rect() {
         0
     );
 
-    let out = read_bytes(&mut engine, DST_PIXELS, 48);
+    let dst_bytes = read_bytes(&mut engine, DST_PIXELS, 48);
     let filled = 0x1122_3344_u32.to_le_bytes();
     for row in 0..3_usize {
         for column in 0..4_usize {
-            let at = row * 16 + column * 4;
-            let inside = (1..3).contains(&column) && (1..3).contains(&row);
-            if inside {
-                assert_eq!(&out[at..at + 4], &filled, "row {row} col {column}");
+            let byte_offset = row * 16 + column * 4;
+            let is_inside = (1..3).contains(&column) && (1..3).contains(&row);
+            if is_inside {
+                assert_eq!(
+                    &dst_bytes[byte_offset..byte_offset + 4],
+                    &filled,
+                    "row {row} col {column}"
+                );
             } else {
                 assert_eq!(
-                    &out[at..at + 4],
+                    &dst_bytes[byte_offset..byte_offset + 4],
                     &[0xEE; 4],
                     "outside the clip rect: row {row} col {column}"
                 );
@@ -577,9 +606,13 @@ fn fill_rect_with_null_rect_uses_the_clip_rect() {
         0
     );
 
-    let out = read_bytes(&mut engine, DST_PIXELS, 16);
-    assert_eq!(&out[0..8], &[0xEE; 8], "row 0 is outside the clip rect");
-    assert_eq!(&out[8..16], &[0xDD, 0xCC, 0xBB, 0xAA].repeat(2));
+    let dst_bytes = read_bytes(&mut engine, DST_PIXELS, 16);
+    assert_eq!(
+        &dst_bytes[0..8],
+        &[0xEE; 8],
+        "row 0 is outside the clip rect"
+    );
+    assert_eq!(&dst_bytes[8..16], &[0xDD, 0xCC, 0xBB, 0xAA].repeat(2));
 }
 
 /// Lock/unlock is the recursive counter and nothing else on a plain surface.
@@ -743,9 +776,9 @@ const MODULE_BODY: u64 = 0x8100;
 /// Lay out `48 FF 25 <disp32>` at [`EXPORT_STUB`] pointing at [`SLOT`], with
 /// `body` in the slot — the exact shape `arm` derives the slot from.
 fn write_export_trampoline(engine: &mut IcedCpu, body: u64) {
-    let disp = i32::try_from(SLOT - EXPORT_STUB - 7).expect("trampoline disp");
+    let displacement = i32::try_from(SLOT - EXPORT_STUB - 7).expect("trampoline disp");
     let mut stub = vec![0x48_u8, 0xff, 0x25];
-    stub.extend_from_slice(&disp.to_le_bytes());
+    stub.extend_from_slice(&displacement.to_le_bytes());
     engine.mem_write(EXPORT_STUB, &stub).expect("write stub");
     engine
         .mem_write(SLOT, &body.to_le_bytes())
@@ -822,9 +855,9 @@ fn a_module_call_through_the_dispatch_slot_reaches_the_host_handler() {
         "this blit is a palette expansion, so it must not have been declined"
     );
     // And it really did the work: palette-expanded pixels in the destination.
-    let out = read_bytes(&mut engine, DST_PIXELS, 48);
-    assert_eq!(&out[0..4], &0x0100_0000_u32.to_le_bytes());
-    assert_eq!(&out[44..48], &0x0100_000B_u32.to_le_bytes());
+    let dst_bytes = read_bytes(&mut engine, DST_PIXELS, 48);
+    assert_eq!(&dst_bytes[0..4], &0x0100_0000_u32.to_le_bytes());
+    assert_eq!(&dst_bytes[44..48], &0x0100_000B_u32.to_le_bytes());
 }
 
 /// A slot the module rewrites after we planted is re-armed, and the call falls
@@ -997,8 +1030,8 @@ fn reference_map_1_to_n(
                 pixel |=
                     (u32::from(channels[channel]) >> losses[channel]) << u32::from(shifts[channel]);
             }
-            for (byte, slot) in entry.iter_mut().enumerate() {
-                *slot = u8::try_from((pixel >> (8 * byte)) & 0xFF).unwrap_or(0);
+            for (byte_index, out_byte) in entry.iter_mut().enumerate() {
+                *out_byte = u8::try_from((pixel >> (8 * byte_index)) & 0xFF).unwrap_or(0);
             }
         }
         table[index * lane..(index + 1) * lane].copy_from_slice(&entry[..lane]);
@@ -1015,8 +1048,14 @@ const TABLE_FORMATS: [(u32, u8, u8); 5] = [
     (PIXELFORMAT_BGR24, 24, 3),
 ];
 
-fn format_of(format: u32, bits: u8, bytes: u8) -> crate::sdl2::surface::Format {
-    crate::sdl2::surface::Format::from_masks(format, 0, bits, bytes, masks_for(format))
+fn format_of(format: u32, bits_per_pixel: u8, bytes_per_pixel: u8) -> crate::sdl2::surface::Format {
+    crate::sdl2::surface::Format::from_masks(
+        format,
+        0,
+        bits_per_pixel,
+        bytes_per_pixel,
+        masks_for(format),
+    )
 }
 
 /// The rebuild must reproduce SDL's table word for word: all 256 entries, for
@@ -1030,12 +1069,19 @@ fn the_rebuilt_table_matches_map_1_to_n_entry_for_entry() {
         [200, 150, 100, 255],
     ];
     let colors = palette_colors();
-    for (format, bits, bytes) in TABLE_FORMATS {
-        let dst = format_of(format, bits, bytes);
+    for (format, bits_per_pixel, bytes_per_pixel) in TABLE_FORMATS {
+        let dst = format_of(format, bits_per_pixel, bytes_per_pixel);
         for mods in MODULATIONS {
             let mut engine = test_engine();
             write_format(&mut engine, SRC_FORMAT, PIXELFORMAT_INDEX8, PALETTE, 8, 1);
-            write_format(&mut engine, DST_FORMAT, format, 0, bits, bytes);
+            write_format(
+                &mut engine,
+                DST_FORMAT,
+                format,
+                0,
+                bits_per_pixel,
+                bytes_per_pixel,
+            );
             write_palette(&mut engine, PALETTE, 9, &colors);
             write_blit_map(
                 &mut engine,
@@ -1064,7 +1110,11 @@ fn the_rebuilt_table_matches_map_1_to_n_entry_for_entry() {
             .expect("the rebuild must not fail");
             assert!(rebuilt, "format {format:#010x} mods {mods:?} must rebuild");
 
-            let lane = if bytes == 3 { 4 } else { usize::from(bytes) };
+            let lane = if bytes_per_pixel == 3 {
+                4
+            } else {
+                usize::from(bytes_per_pixel)
+            };
             let expected = reference_map_1_to_n(&dst, &colors, mods);
             let got = read_bytes(&mut engine, LUT, 256 * lane);
             assert_eq!(
@@ -1171,13 +1221,13 @@ fn a_stale_source_palette_is_rebuilt_in_place_and_the_blit_runs_natively() {
         "the rebuild must happen in the guest's table, not in a copy"
     );
     // ... the blit read that table ...
-    let out = read_bytes(&mut engine, DST_PIXELS, 48);
+    let dst_bytes = read_bytes(&mut engine, DST_PIXELS, 48);
     for row in 0..3_usize {
         for column in 0..4_usize {
             let index = row * 4 + column;
-            let at = row * 16 + column * 4;
+            let byte_offset = row * 16 + column * 4;
             assert_eq!(
-                &out[at..at + 4],
+                &dst_bytes[byte_offset..byte_offset + 4],
                 &expected[index * 4..index * 4 + 4],
                 "row {row} column {column}: source index {index}"
             );
@@ -1453,28 +1503,28 @@ fn run_stretch(
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
-    bpp: usize,
+    bytes_per_pixel: usize,
     format: u32,
-    bits: u8,
+    bits_per_pixel: u8,
 ) {
     write_format(
         engine,
         SRC_FORMAT,
         format,
         0,
-        bits,
-        u8::try_from(bpp).unwrap(),
+        bits_per_pixel,
+        u8::try_from(bytes_per_pixel).unwrap(),
     );
     write_format(
         engine,
         DST_FORMAT,
         format,
         0,
-        bits,
-        u8::try_from(bpp).unwrap(),
+        bits_per_pixel,
+        u8::try_from(bytes_per_pixel).unwrap(),
     );
-    let src_pitch = i32::try_from(src_w * bpp).unwrap();
-    let dst_pitch = i32::try_from(dst_w * bpp).unwrap();
+    let src_pitch = i32::try_from(src_w * bytes_per_pixel).unwrap();
+    let dst_pitch = i32::try_from(dst_w * bytes_per_pixel).unwrap();
     write_surface(
         engine,
         SRC_SURFACE,
@@ -1527,7 +1577,7 @@ fn run_stretch(
 /// and for the ratios where a from-zero stepper silently shifts every column.
 #[test]
 fn a_nearest_stretch_reproduces_sdls_stepping() {
-    for (format, bits, bpp) in STRETCH_FORMATS {
+    for (format, bits_per_pixel, bytes_per_pixel) in STRETCH_FORMATS {
         for (src_w, src_h, dst_w, dst_h) in [
             (5, 4, 8, 7),
             (3, 2, 2, 3),
@@ -1543,9 +1593,9 @@ fn a_nearest_stretch_reproduces_sdls_stepping() {
                 src_h,
                 dst_w,
                 dst_h,
-                usize::from(bpp),
+                usize::from(bytes_per_pixel),
                 format,
-                bits,
+                bits_per_pixel,
             );
             let src_rect = 0x5100_u64;
             let dst_rect = 0x5110_u64;
@@ -1575,20 +1625,20 @@ fn a_nearest_stretch_reproduces_sdls_stepping() {
                 0
             );
 
-            let bpp = usize::from(bpp);
-            let source = read_bytes(&mut engine, SRC_PIXELS, src_w * bpp * src_h);
+            let bytes_per_pixel = usize::from(bytes_per_pixel);
+            let source = read_bytes(&mut engine, SRC_PIXELS, src_w * bytes_per_pixel * src_h);
             let expected = crate::sdl2::stretch::reference::nearest(
                 &source,
                 src_w,
                 src_h,
-                src_w * bpp,
+                src_w * bytes_per_pixel,
                 dst_w,
                 dst_h,
-                dst_w * bpp,
-                bpp,
+                dst_w * bytes_per_pixel,
+                bytes_per_pixel,
                 0xEE,
             );
-            let got = read_bytes(&mut engine, DST_PIXELS, dst_w * bpp * dst_h);
+            let got = read_bytes(&mut engine, DST_PIXELS, dst_w * bytes_per_pixel * dst_h);
             assert_eq!(
                 got, expected,
                 "format {format:#010x} {src_w}x{src_h} -> {dst_w}x{dst_h}: \
