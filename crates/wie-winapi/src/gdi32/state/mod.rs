@@ -63,12 +63,12 @@ fn handle_get_object_impl(
     let engine = &mut *ctx.engine;
     let object_handle = read_arg(engine, ArgReg::Rcx, api_name)?;
 
-    let buffer_size = read_arg(engine, ArgReg::Rdx, api_name)?;
+    let buffer_byte_len = read_arg(engine, ArgReg::Rdx, api_name)?;
 
     let object_buffer_va = read_arg(engine, ArgReg::R8, api_name)?;
 
     let can_write_bitmap =
-        object_handle != 0 && object_buffer_va != 0 && buffer_size >= BITMAP_STRUCT_SIZE;
+        object_handle != 0 && object_buffer_va != 0 && buffer_byte_len >= BITMAP_STRUCT_SIZE;
 
     let return_value = if object_buffer_va == 0 && object_handle != 0 {
         BITMAP_STRUCT_SIZE
@@ -118,8 +118,8 @@ const STOCK_DEFAULT_PALETTE: u64 = 15;
 /// Handles `GDI32.dll!GetStockObject` — returns predefined stock object handles.
 pub fn handle_get_stock_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let n_index = engine.read_rcx()? & 0xffff_ffff;
-    let handle = match n_index {
+    let stock_object_id = engine.read_rcx()? & 0xffff_ffff;
+    let handle = match stock_object_id {
         STOCK_WHITE_BRUSH => STOCK_WHITE_BRUSH_HANDLE,
         STOCK_LTGRAY_BRUSH => STOCK_LTGRAY_BRUSH_HANDLE,
         STOCK_GRAY_BRUSH => STOCK_GRAY_BRUSH_HANDLE,
@@ -233,7 +233,7 @@ fn handle_get_text_extent_point_32_impl(
 
     let size_va = read_arg(engine, ArgReg::R9, api_name)?;
 
-    let count = u32::try_from(character_count & u64::from(u32::MAX))
+    let char_count = u32::try_from(character_count & u64::from(u32::MAX))
         .unwrap_or(0)
         .min(4096);
 
@@ -241,10 +241,10 @@ fn handle_get_text_extent_point_32_impl(
     // same advances the rasterizer uses, including the CJK fallback), so the
     // extent always matches the drawn text. Height = ascent + descent.
     let (width, height) = state.with_font_engine(|state, font_engine| -> Result<(i32, i32)> {
-        let resolved = dc_resolved_font(state, device_context_handle, font_engine);
+        let resolved = resolve_dc_font(state, device_context_handle, font_engine);
         match resolved {
             Some((key, resolved)) => {
-                let chars = crate::gdi32::text::read_text_chars(engine, text_va, count, wide)?;
+                let chars = crate::gdi32::text::read_text_chars(engine, text_va, char_count, wide)?;
                 // No String round trip: the advance lane takes the raw code
                 // points directly (and reuses one cached lookup key across
                 // all characters — no per-char allocations).

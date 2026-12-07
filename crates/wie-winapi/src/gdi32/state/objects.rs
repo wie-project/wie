@@ -115,25 +115,25 @@ pub fn handle_create_dib_section(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         .div_ceil(4)
         .checked_mul(4)
         .context("CreateDIBSection stride align overflow")?;
-    let image_size = u64::from(stride)
+    let image_byte_len = u64::from(stride)
         .checked_mul(u64::from(height_abs))
         .context("CreateDIBSection image size overflow")?;
 
-    let bits_va = allocate_gdi_heap_block(engine, state, image_size.max(16));
+    let bits_va = allocate_gdi_heap_block(engine, state, image_byte_len.max(16));
     if bits_va == 0 {
         tracing::warn!(
             width_abs,
             height_abs,
             bit_count,
-            image_size,
+            image_byte_len,
             "CreateDIBSection heap allocation failed"
         );
         return ctx.finish(0);
     }
 
     // Zero the pixel buffer so guest reads are defined.
-    if image_size > 0 {
-        let zero = vec![0_u8; usize::try_from(image_size).unwrap_or(0)];
+    if image_byte_len > 0 {
+        let zero = vec![0_u8; usize::try_from(image_byte_len).unwrap_or(0)];
         if !zero.is_empty() {
             engine
                 .mem_write(bits_va, &zero)
@@ -162,7 +162,7 @@ pub fn handle_create_dib_section(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         bit_count: u16::try_from(bit_count).unwrap_or(0),
         stride: i32::try_from(stride).unwrap_or(i32::MAX),
         bits_va,
-        byte_len: image_size,
+        byte_len: image_byte_len,
     });
 
     tracing::debug!(
@@ -171,7 +171,7 @@ pub fn handle_create_dib_section(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         width_abs,
         height_signed,
         bit_count,
-        image_size,
+        image_byte_len,
         "CreateDIBSection"
     );
 
@@ -203,7 +203,7 @@ pub fn handle_create_compatible_bitmap(
 
 pub(crate) fn next_gdi_bitmap_handle(state: &mut WinApiState) -> Result<u64> {
     // Use bump-heap high bits as a cheap monotonic discriminator.
-    let live = u64::try_from(
+    let live_block_count = u64::try_from(
         state
             .heap_state
             .heap
@@ -219,7 +219,7 @@ pub(crate) fn next_gdi_bitmap_handle(state: &mut WinApiState) -> Result<u64> {
         .unwrap_or_else(|e| e.into_inner())
         .bump_cursor()
         >> 4)
-        .wrapping_add(live);
+        .wrapping_add(live_block_count);
     let handle = FAKE_GDI_BITMAP_HANDLE_BASE
         .checked_add(index)
         .context("GDI bitmap handle overflow")?;
@@ -385,7 +385,7 @@ fn handle_create_font_indirect_impl(
 /// A DC with no selected font (or an unknown DC/font) resolves the system
 /// default: sans-serif, 16 px, regular. Returns `None` only when the system
 /// font lookup itself fails.
-pub(crate) fn dc_resolved_font(
+pub(crate) fn resolve_dc_font(
     state: &WinApiState,
     dc_handle: u64,
     font_engine: &mut FontEngine,

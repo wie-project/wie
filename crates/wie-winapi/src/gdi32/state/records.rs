@@ -43,20 +43,20 @@ handle_newtype! {
     FontHandle
 }
 
-/// Allocates `size` bytes from the guest process heap for GDI object backing
+/// Allocates `byte_len` bytes from the guest process heap for GDI object backing
 /// buffers. `pub(super)` keeps it internal to the `state` module tree while
 /// letting `objects` reuse it for `CreateDIBSection`.
 pub(super) fn allocate_gdi_heap_block(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
-    size: u64,
+    byte_len: u64,
 ) -> u64 {
     state
         .heap_state
         .heap
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .alloc_coherent(engine, size)
+        .alloc_coherent(engine, byte_len)
 }
 
 /// What kind of device context a [`DcRecord`] represents.
@@ -190,12 +190,12 @@ impl PageCanvas {
     /// the canvas between job states.
     #[must_use]
     pub fn white(width: u32, height: u32) -> Self {
-        let count =
+        let pixel_count =
             usize::try_from(u64::from(width).saturating_mul(u64::from(height))).unwrap_or(0);
         Self {
             width,
             height,
-            pixels: vec![0x00FF_FFFF; count],
+            pixels: vec![0x00FF_FFFF; pixel_count],
         }
     }
 
@@ -704,23 +704,23 @@ mod tests {
     #[test]
     fn font_handle_allocator_is_disjoint_from_other_gdi_bases() {
         let mut gdi = crate::gdi32::GdiState::default();
-        let a = gdi.alloc_font(String::new(), 16, 400, false, 0);
-        let b = gdi.alloc_font("arial".to_owned(), 24, 700, true, 1);
-        assert_ne!(a, b);
+        let first_font = gdi.alloc_font(String::new(), 16, 400, false, 0);
+        let second_font = gdi.alloc_font("arial".to_owned(), 24, 700, true, 1);
+        assert_ne!(first_font, second_font);
         // Font handles live in 0x6850_0000; DC/bitmap/brush/pen bases are
         // 0x6810/0x6820/0x6830/0x6840 — disjoint by construction.
-        assert_eq!(a.as_u64() & 0xFFFF_0000, 0x6850_0000);
-        assert_eq!(b.as_u64() & 0xFFFF_0000, 0x6850_0000);
+        assert_eq!(first_font.as_u64() & 0xFFFF_0000, 0x6850_0000);
+        assert_eq!(second_font.as_u64() & 0xFFFF_0000, 0x6850_0000);
         assert_eq!(gdi.fonts.len(), 2);
-        assert!(gdi.find_font(a).is_some());
-        assert!(gdi.find_font(b).is_some());
-        let record = gdi.find_font(b).expect("font b exists");
+        assert!(gdi.find_font(first_font).is_some());
+        assert!(gdi.find_font(second_font).is_some());
+        let record = gdi.find_font(second_font).expect("font b exists");
         assert_eq!(record.weight, 700);
         assert!(record.italic);
         assert_eq!(record.charset, 1);
-        gdi.remove_font(a);
-        assert!(gdi.find_font(a).is_none());
-        assert!(gdi.find_font(b).is_some());
+        gdi.remove_font(first_font);
+        assert!(gdi.find_font(first_font).is_none());
+        assert!(gdi.find_font(second_font).is_some());
     }
 
     #[test]
