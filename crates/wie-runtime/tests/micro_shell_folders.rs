@@ -1,9 +1,10 @@
-//! SHELL32 micro-test: CSIDL folder mapping (SHGetSpecialFolderPathW),
-//! SHGetFileInfoW on a real guest file, and SHAddToRecentDocs no-crash.
+//! SHELL32 micro-test: the CSIDL folder map, `SHGetDesktopFolder`,
+//! `SHParseDisplayName` and `SHGetFileInfoW` through Wine's native
+//! `shell32.dll`.
 //!
 //! Binary from `make -C micro-exes shell_folders`. A missing binary fails the test (see `tests/common/mod.rs`).
-//! The micro runs under an override bottle (its SHGetFileInfoW target resolves
-//! inside `{root}/drive_c/Users/WIE/Documents`).
+//! The micro runs under an override bottle: the CSIDL answers come out of the
+//! bottle's seeded registry hive and its test file lives at the drive root.
 
 mod common;
 
