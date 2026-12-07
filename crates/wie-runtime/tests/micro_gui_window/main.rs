@@ -4,9 +4,9 @@
 //!
 //! The suite is split along its natural seams: shared pump/wait/ink helpers
 //! (`helpers`), the gui_*.exe micro-demos (`demo`), the control PEs
-//! (`controls`), the RNotepad scenarios (`notepad`), the RNotepad
-//! font/confirm/save dialog flows (`dialogs`), and the Edit → Go To
-//! line-jump flow (`goto`).
+//! (`controls`), the RNotepad scenarios (`notepad`), the Edit → Find flow
+//! through Wine's `comdlg32.dll` (`find_text`), and the Edit → Go To line-jump
+//! flow (`goto`).
 
 // Shared with the single-file integration tests next door: the guest-PE
 // resolvers live in one place so the "missing fixture is a failure" rule
@@ -18,8 +18,7 @@ mod common;
 mod capture;
 mod controls;
 mod demo;
-mod dialogs;
-mod find;
+mod find_text;
 mod goto;
 mod helpers;
 mod notepad;
