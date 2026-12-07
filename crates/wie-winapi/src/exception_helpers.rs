@@ -37,11 +37,11 @@ pub fn register_table(
 // ── Unwind code builders ───────────────────────────────────────────────
 
 /// `UWOP_PUSH_NONVOL(register)` — push a nonvolatile register.
-pub fn push_nonvol(reg: u8) -> UnwindCode {
+pub fn push_nonvol(register_index: u8) -> UnwindCode {
     UnwindCode {
         code_offset: 0,
         unwind_op: uwop::PUSH_NONVOL,
-        op_info: reg,
+        op_info: register_index,
     }
 }
 
@@ -56,8 +56,8 @@ pub fn alloc_small(n_bytes: u8) -> UnwindCode {
 }
 
 /// Set the prologue offset on a code entry. Returns `(offset, code)` for use with `unwind_info`.
-pub fn at(code: UnwindCode, off: u8) -> (u8, UnwindCode) {
-    (off, code)
+pub fn at(code: UnwindCode, offset: u8) -> (u8, UnwindCode) {
+    (offset, code)
 }
 
 // ── Unwind info builder ────────────────────────────────────────────────
@@ -82,20 +82,20 @@ pub fn unwind_info(
 
 /// Encode `UNWIND_INFO` + codes into a byte buffer as it would appear in `.xdata`.
 pub fn encode_unwind(info: &UnwindInfo, codes: &[(u8, UnwindCode)]) -> Vec<u8> {
-    let n = info.count_of_codes as usize;
-    let header_size = 4 + n * 2;
+    let code_count = info.count_of_codes as usize;
+    let header_size = 4 + code_count * 2;
     let padded = (header_size + 3) & !3;
-    let mut buf = vec![0u8; padded];
-    buf[0] = info.version | (info.flags << 3);
-    buf[1] = info.size_of_prolog;
-    buf[2] = info.count_of_codes;
-    buf[3] = info.frame_register | (info.frame_offset << 4);
-    for (i, (off, code)) in codes.iter().enumerate() {
+    let mut record_bytes = vec![0u8; padded];
+    record_bytes[0] = info.version | (info.flags << 3);
+    record_bytes[1] = info.size_of_prolog;
+    record_bytes[2] = info.count_of_codes;
+    record_bytes[3] = info.frame_register | (info.frame_offset << 4);
+    for (i, (offset, code)) in codes.iter().enumerate() {
         let pos = 4 + i * 2;
-        buf[pos] = *off;
-        buf[pos + 1] = code.unwind_op | (code.op_info << 4);
+        record_bytes[pos] = *offset;
+        record_bytes[pos + 1] = code.unwind_op | (code.op_info << 4);
     }
-    buf
+    record_bytes
 }
 
 // ── Guest memory simulator ─────────────────────────────────────────────
@@ -119,11 +119,11 @@ impl MemSim {
     }
 
     /// Write a u64 at the given VA.
-    pub fn write_u64(&mut self, va: u64, val: u64) {
+    pub fn write_u64(&mut self, va: u64, value: u64) {
         for (base, data) in &mut self.regions {
             if va >= *base && va + 8 <= *base + data.len() as u64 {
-                let off = (va - *base) as usize;
-                data[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                let offset = (va - *base) as usize;
+                data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
                 return;
             }
         }
@@ -133,8 +133,8 @@ impl MemSim {
     pub fn write_bytes(&mut self, va: u64, bytes: &[u8]) {
         for (base, data) in &mut self.regions {
             if va >= *base && va + bytes.len() as u64 <= *base + data.len() as u64 {
-                let off = (va - *base) as usize;
-                data[off..off + bytes.len()].copy_from_slice(bytes);
+                let offset = (va - *base) as usize;
+                data[offset..offset + bytes.len()].copy_from_slice(bytes);
                 return;
             }
         }
@@ -142,11 +142,15 @@ impl MemSim {
 
     /// Read from the simulated memory.  Returns `Err(ReadError::Unmapped)` if
     /// the VA lies outside every mapped region.
-    pub fn read(&self, va: u64, buf: &mut [u8]) -> Result<(), crate::exception::ReadError> {
+    pub fn read(
+        &self,
+        va: u64,
+        record_bytes: &mut [u8],
+    ) -> Result<(), crate::exception::ReadError> {
         for (base, data) in &self.regions {
-            if va >= *base && va + buf.len() as u64 <= *base + data.len() as u64 {
-                let off = (va - *base) as usize;
-                buf.copy_from_slice(&data[off..off + buf.len()]);
+            if va >= *base && va + record_bytes.len() as u64 <= *base + data.len() as u64 {
+                let offset = (va - *base) as usize;
+                record_bytes.copy_from_slice(&data[offset..offset + record_bytes.len()]);
                 return Ok(());
             }
         }
@@ -157,7 +161,7 @@ impl MemSim {
     pub fn reader(
         &self,
     ) -> impl FnMut(u64, &mut [u8]) -> Result<(), crate::exception::ReadError> + '_ {
-        |va, buf| self.read(va, buf)
+        |va, record_bytes| self.read(va, record_bytes)
     }
 }
 
@@ -174,14 +178,14 @@ pub fn unwind_ctx(rip: u64, rsp: u64) -> UnwindContext {
 }
 
 impl UnwindContext {
-    pub fn with_gpr(mut self, idx: usize, val: u64) -> Self {
-        self.gpr[idx] = val;
+    pub fn with_gpr(mut self, index: usize, value: u64) -> Self {
+        self.gpr[index] = value;
         self
     }
-    pub fn with_rbp(self, val: u64) -> Self {
-        self.with_gpr(Self::RBP, val)
+    pub fn with_rbp(self, value: u64) -> Self {
+        self.with_gpr(Self::RBP, value)
     }
-    pub fn with_rbx(self, val: u64) -> Self {
-        self.with_gpr(3, val)
+    pub fn with_rbx(self, value: u64) -> Self {
+        self.with_gpr(3, value)
     }
 }

@@ -48,8 +48,11 @@ pub fn virtual_unwind(
     read_mem(unwind_va.saturating_add(4), &mut codes_buf)?;
 
     // Helper: read a raw 2-byte slot at index `i` (not interpreted as UNWIND_CODE).
-    let raw_slot =
-        |i: usize| -> Option<[u8; 2]> { codes_buf.get(i * 2..i * 2 + 2).map(|b| [b[0], b[1]]) };
+    let raw_slot = |i: usize| -> Option<[u8; 2]> {
+        codes_buf
+            .get(i * 2..i * 2 + 2)
+            .map(|second_slot| [second_slot[0], second_slot[1]])
+    };
     let codes: Vec<UnwindCode> = (0..code_count)
         .filter_map(|i| UnwindCode::from_bytes(&codes_buf, i * 2))
         .collect();
@@ -64,30 +67,36 @@ pub fn virtual_unwind(
     if fp_reg == 0 {
         let mut scan_idx = 0;
         while scan_idx < codes.len() {
-            let c = &codes[scan_idx];
-            match c.unwind_op {
+            let code_entry = &codes[scan_idx];
+            match code_entry.unwind_op {
                 uwop::ALLOC_SMALL => {
-                    entry_rsp = entry_rsp.saturating_add(u64::from(c.op_info) * 8 + 8);
+                    entry_rsp = entry_rsp.saturating_add(u64::from(code_entry.op_info) * 8 + 8);
                     scan_idx += 1;
                 }
                 uwop::ALLOC_LARGE => {
-                    let size: u64 = if c.op_info == 0 {
+                    let size: u64 = if code_entry.op_info == 0 {
                         let slot = raw_slot(scan_idx + 1).unwrap_or([0, 0]);
                         u64::from(u16::from_le_bytes(slot)) * 8
                     } else {
-                        let a = raw_slot(scan_idx + 1).unwrap_or([0, 0]);
-                        let b = raw_slot(scan_idx + 2).unwrap_or([0, 0]);
-                        u64::from(u32::from_le_bytes([a[0], a[1], b[0], b[1]]))
+                        let first_slot = raw_slot(scan_idx + 1).unwrap_or([0, 0]);
+                        let second_slot = raw_slot(scan_idx + 2).unwrap_or([0, 0]);
+                        u64::from(u32::from_le_bytes([
+                            first_slot[0],
+                            first_slot[1],
+                            second_slot[0],
+                            second_slot[1],
+                        ]))
                     };
                     entry_rsp = entry_rsp.saturating_add(size);
-                    scan_idx += if c.op_info == 0 { 2 } else { 3 };
+                    scan_idx += if code_entry.op_info == 0 { 2 } else { 3 };
                 }
                 uwop::PUSH_NONVOL => {
                     entry_rsp = entry_rsp.saturating_add(8);
                     scan_idx += 1;
                 }
                 uwop::PUSH_MACHFRAME => {
-                    entry_rsp = entry_rsp.saturating_add(if c.op_info == 0 { 24 } else { 32 });
+                    entry_rsp =
+                        entry_rsp.saturating_add(if code_entry.op_info == 0 { 24 } else { 32 });
                     scan_idx += 1;
                 }
                 _ => {
@@ -111,10 +120,10 @@ pub fn virtual_unwind(
         let code = &codes[code_idx];
         match code.unwind_op {
             uwop::PUSH_NONVOL => {
-                let reg = usize::from(code.op_info);
+                let register_index = usize::from(code.op_info);
                 let mut val_buf = [0_u8; 8];
                 read_mem(rsp, &mut val_buf)?;
-                ctx.gpr[reg] = u64::from_le_bytes(val_buf);
+                ctx.gpr[register_index] = u64::from_le_bytes(val_buf);
                 rsp = rsp.saturating_add(8);
                 code_idx += 1;
             }
@@ -125,9 +134,14 @@ pub fn virtual_unwind(
                     u64::from(u16::from_le_bytes(slot)) * 8
                 } else {
                     // Next two raw slots form a 32-bit value.
-                    let a = raw_slot(code_idx + 1).unwrap_or([0, 0]);
-                    let b = raw_slot(code_idx + 2).unwrap_or([0, 0]);
-                    u64::from(u32::from_le_bytes([a[0], a[1], b[0], b[1]]))
+                    let first_slot = raw_slot(code_idx + 1).unwrap_or([0, 0]);
+                    let second_slot = raw_slot(code_idx + 2).unwrap_or([0, 0]);
+                    u64::from(u32::from_le_bytes([
+                        first_slot[0],
+                        first_slot[1],
+                        second_slot[0],
+                        second_slot[1],
+                    ]))
                 };
                 rsp = rsp.saturating_add(size);
                 code_idx += if code.op_info == 0 { 2 } else { 3 };
@@ -141,45 +155,55 @@ pub fn virtual_unwind(
                 code_idx += 1;
             }
             uwop::SAVE_NONVOL => {
-                let reg = usize::from(code.op_info);
+                let register_index = usize::from(code.op_info);
                 let slot = raw_slot(code_idx + 1).unwrap_or([0, 0]);
                 let offset = u64::from(u16::from_le_bytes(slot)) * 8;
                 let va = fp_rsp.saturating_add(offset);
                 let mut val_buf = [0_u8; 8];
                 read_mem(va, &mut val_buf)?;
-                ctx.gpr[reg] = u64::from_le_bytes(val_buf);
+                ctx.gpr[register_index] = u64::from_le_bytes(val_buf);
                 code_idx += 2;
             }
             uwop::SAVE_NONVOL_FAR => {
-                let reg = usize::from(code.op_info);
-                let a = raw_slot(code_idx + 1).unwrap_or([0, 0]);
-                let b = raw_slot(code_idx + 2).unwrap_or([0, 0]);
-                let offset = u64::from(u32::from_le_bytes([a[0], a[1], b[0], b[1]]));
+                let register_index = usize::from(code.op_info);
+                let first_slot = raw_slot(code_idx + 1).unwrap_or([0, 0]);
+                let second_slot = raw_slot(code_idx + 2).unwrap_or([0, 0]);
+                let offset = u64::from(u32::from_le_bytes([
+                    first_slot[0],
+                    first_slot[1],
+                    second_slot[0],
+                    second_slot[1],
+                ]));
                 let va = fp_rsp.saturating_add(offset);
                 let mut val_buf = [0_u8; 8];
                 read_mem(va, &mut val_buf)?;
-                ctx.gpr[reg] = u64::from_le_bytes(val_buf);
+                ctx.gpr[register_index] = u64::from_le_bytes(val_buf);
                 code_idx += 3;
             }
             uwop::SAVE_XMM128 => {
-                let reg = usize::from(code.op_info);
+                let register_index = usize::from(code.op_info);
                 let slot = raw_slot(code_idx + 1).unwrap_or([0, 0]);
                 let offset = u64::from(u16::from_le_bytes(slot)) * 16;
                 let va = fp_rsp.saturating_add(offset);
                 let mut val_buf = [0_u8; 16];
                 read_mem(va, &mut val_buf)?;
-                ctx.xmm[reg] = u128::from_le_bytes(val_buf);
+                ctx.xmm[register_index] = u128::from_le_bytes(val_buf);
                 code_idx += 2;
             }
             uwop::SAVE_XMM128_FAR => {
-                let reg = usize::from(code.op_info);
-                let a = raw_slot(code_idx + 1).unwrap_or([0, 0]);
-                let b = raw_slot(code_idx + 2).unwrap_or([0, 0]);
-                let offset = u64::from(u32::from_le_bytes([a[0], a[1], b[0], b[1]]));
+                let register_index = usize::from(code.op_info);
+                let first_slot = raw_slot(code_idx + 1).unwrap_or([0, 0]);
+                let second_slot = raw_slot(code_idx + 2).unwrap_or([0, 0]);
+                let offset = u64::from(u32::from_le_bytes([
+                    first_slot[0],
+                    first_slot[1],
+                    second_slot[0],
+                    second_slot[1],
+                ]));
                 let va = fp_rsp.saturating_add(offset);
                 let mut val_buf = [0_u8; 16];
                 read_mem(va, &mut val_buf)?;
-                ctx.xmm[reg] = u128::from_le_bytes(val_buf);
+                ctx.xmm[register_index] = u128::from_le_bytes(val_buf);
                 code_idx += 3;
             }
             uwop::PUSH_MACHFRAME => {
@@ -268,15 +292,15 @@ pub fn virtual_unwind(
 // ── LSDA helpers ───────────────────────────────────────────────────────
 
 fn read_uleb128(read_mem: &mut MemRead<'_>, cursor: &mut u64) -> Option<u64> {
-    let mut v = 0u64;
+    let mut value = 0u64;
     let mut shift = 0u32;
     loop {
-        let mut b = [0u8; 1];
-        read_mem(*cursor, &mut b).ok()?;
+        let mut raw_byte = [0u8; 1];
+        read_mem(*cursor, &mut raw_byte).ok()?;
         *cursor = cursor.saturating_add(1);
-        v |= u64::from(b[0] & 0x7f) << shift;
-        if b[0] & 0x80 == 0 {
-            return Some(v);
+        value |= u64::from(raw_byte[0] & 0x7f) << shift;
+        if raw_byte[0] & 0x80 == 0 {
+            return Some(value);
         }
         shift = shift.saturating_add(7);
         if shift > 56 {
@@ -286,19 +310,19 @@ fn read_uleb128(read_mem: &mut MemRead<'_>, cursor: &mut u64) -> Option<u64> {
 }
 
 fn read_sleb128(read_mem: &mut MemRead<'_>, cursor: &mut u64) -> Option<i64> {
-    let mut v = 0i64;
+    let mut value = 0i64;
     let mut shift = 0u32;
     let mut b = [0u8; 1];
     loop {
         read_mem(*cursor, &mut b).ok()?;
         *cursor = cursor.saturating_add(1);
-        v |= i64::from(b[0] & 0x7f) << shift;
+        value |= i64::from(b[0] & 0x7f) << shift;
         shift = shift.saturating_add(7);
         if b[0] & 0x80 == 0 {
             if shift < 64 && (b[0] & 0x40) != 0 {
-                v |= -1i64 << shift;
+                value |= -1i64 << shift;
             }
-            return Some(v);
+            return Some(value);
         }
         if shift > 56 {
             return None;
@@ -337,36 +361,36 @@ fn read_encoded_value(
     }
     let format = encoding & 0x0f;
     let storage = *cursor;
-    let raw = match format {
+    let encoded = match format {
         dw_eh_pe::ULEB128 => read_uleb128(read_mem, cursor)?,
         dw_eh_pe::SLEB128 => read_sleb128(read_mem, cursor)? as u64,
         f => {
-            let sz = dw_format_size(f)?;
-            let mut buf = [0u8; 8];
-            read_mem(*cursor, &mut buf[..sz as usize]).ok()?;
-            *cursor = cursor.saturating_add(sz);
-            let mut v = 0u64;
-            for (i, &byte) in buf.iter().take(sz as usize).enumerate() {
-                v |= u64::from(byte) << (i * 8);
+            let format_size = dw_format_size(f)?;
+            let mut scratch = [0u8; 8];
+            read_mem(*cursor, &mut scratch[..format_size as usize]).ok()?;
+            *cursor = cursor.saturating_add(format_size);
+            let mut value = 0u64;
+            for (i, &byte) in scratch.iter().take(format_size as usize).enumerate() {
+                value |= u64::from(byte) << (i * 8);
             }
             if is_signed_format(f) {
-                let bits = sz * 8;
+                let bits = format_size * 8;
                 let sign = 1u64 << (bits - 1);
-                if v & sign != 0 {
-                    v |= !((1u64 << bits) - 1);
+                if value & sign != 0 {
+                    value |= !((1u64 << bits) - 1);
                 }
             }
-            v
+            value
         }
     };
-    Some((raw, storage))
+    Some((encoded, storage))
 }
 
 /// Apply DW_EH_PE application + optional indirect to a raw encoded value.
 fn apply_encoding(
     read_mem: &mut MemRead<'_>,
     encoding: u8,
-    raw: u64,
+    encoded: u64,
     storage_va: u64,
     image_base: u64,
     func_start: u64,
@@ -376,23 +400,23 @@ fn apply_encoding(
         return Some(0);
     }
     // Zero raw value → null pointer (Itanium type-table catch-all, omit reloc).
-    if raw == 0 {
+    if encoded == 0 {
         return Some(0);
     }
-    let app = encoding & 0x70;
-    let mut addr = match app {
-        0x00 => raw, // absptr / absolute
-        dw_eh_pe::PCREL => storage_va.wrapping_add(raw),
-        dw_eh_pe::TEXTREL => image_base.wrapping_add(raw),
-        dw_eh_pe::DATAREL => data_base.wrapping_add(raw),
-        dw_eh_pe::FUNCREL => func_start.wrapping_add(raw),
-        dw_eh_pe::ALIGNED => raw, // rare; treat as absolute
-        _ => raw,
+    let application = encoding & 0x70;
+    let mut addr = match application {
+        0x00 => encoded, // absptr / absolute
+        dw_eh_pe::PCREL => storage_va.wrapping_add(encoded),
+        dw_eh_pe::TEXTREL => image_base.wrapping_add(encoded),
+        dw_eh_pe::DATAREL => data_base.wrapping_add(encoded),
+        dw_eh_pe::FUNCREL => func_start.wrapping_add(encoded),
+        dw_eh_pe::ALIGNED => encoded, // rare; treat as absolute
+        _ => encoded,
     };
     if encoding & dw_eh_pe::INDIRECT != 0 && addr != 0 {
-        let mut buf = [0u8; 8];
-        read_mem(addr, &mut buf).ok()?;
-        addr = u64::from_le_bytes(buf);
+        let mut scratch = [0u8; 8];
+        read_mem(addr, &mut scratch).ok()?;
+        addr = u64::from_le_bytes(scratch);
     }
     Some(addr)
 }
@@ -427,15 +451,15 @@ fn parse_lsda_header(
     let mut cursor = lsda_va;
 
     // LPStart encoding + value
-    let mut b1 = [0u8; 1];
-    read_mem(cursor, &mut b1).ok()?;
+    let mut raw_byte = [0u8; 1];
+    read_mem(cursor, &mut raw_byte).ok()?;
     cursor = cursor.saturating_add(1);
-    let lp_enc = b1[0];
+    let lp_enc = raw_byte[0];
     let mut lp_base = func_start;
     if lp_enc != dw_eh_pe::OMIT {
-        let (raw, storage) = read_encoded_value(read_mem, &mut cursor, lp_enc)?;
+        let (encoded, storage) = read_encoded_value(read_mem, &mut cursor, lp_enc)?;
         lp_base = apply_encoding(
-            read_mem, lp_enc, raw, storage, image_base, func_start, image_base,
+            read_mem, lp_enc, encoded, storage, image_base, func_start, image_base,
         )?;
         if lp_base == 0 {
             lp_base = func_start;
@@ -443,9 +467,9 @@ fn parse_lsda_header(
     }
 
     // TType encoding + base offset (ULEB128 from after the ULEB itself)
-    read_mem(cursor, &mut b1).ok()?;
+    read_mem(cursor, &mut raw_byte).ok()?;
     cursor = cursor.saturating_add(1);
-    let ttype_enc = b1[0];
+    let ttype_enc = raw_byte[0];
     let mut ttype_base = 0u64;
     if ttype_enc != dw_eh_pe::OMIT {
         let off = read_uleb128(read_mem, &mut cursor)?;
@@ -453,9 +477,9 @@ fn parse_lsda_header(
     }
 
     // Call-site encoding + table length
-    read_mem(cursor, &mut b1).ok()?;
+    read_mem(cursor, &mut raw_byte).ok()?;
     cursor = cursor.saturating_add(1);
-    let cs_enc = b1[0];
+    let cs_enc = raw_byte[0];
     let cs_len = read_uleb128(read_mem, &mut cursor)?;
     if cs_len == 0 {
         return None;
@@ -490,8 +514,8 @@ fn read_call_site(
     // Validate fixed-width format before reading four fields.
     let _sz = dw_format_size(format)?;
     let mut raw_at = |c: &mut u64| -> Option<u64> {
-        let (raw, _) = read_encoded_value(read_mem, c, format)?;
-        Some(raw)
+        let (encoded, _) = read_encoded_value(read_mem, c, format)?;
+        Some(encoded)
     };
     let start = raw_at(cursor)?;
     let len = raw_at(cursor)?;
@@ -526,7 +550,7 @@ pub fn find_landing_pad_ex(
     let pcs = [match_pc, control_pc];
 
     let format = cs_enc & 0x0f;
-    let abs = format == dw_eh_pe::ABSPTR;
+    let is_absolute = format == dw_eh_pe::ABSPTR;
     let mut cursor = cs_start;
 
     while cursor < cs_end {
@@ -536,7 +560,7 @@ pub fn find_landing_pad_ex(
             continue;
         }
 
-        let (rstart, rend) = if abs {
+        let (rstart, rend) = if is_absolute {
             (cs_s, cs_s.saturating_add(cs_len_v))
         } else {
             (
@@ -550,7 +574,7 @@ pub fn find_landing_pad_ex(
             continue;
         }
 
-        let landing_va = if abs {
+        let landing_va = if is_absolute {
             lp_raw
         } else {
             lp_base.saturating_add(lp_raw)
@@ -613,7 +637,7 @@ pub fn find_cleanup_landing_pad(
     let match_pc = control_pc.saturating_sub(1);
     let pcs = [match_pc, control_pc];
     let format = cs_enc & 0x0f;
-    let abs = format == dw_eh_pe::ABSPTR;
+    let is_absolute = format == dw_eh_pe::ABSPTR;
 
     let mut cursor = cs_start;
     while cursor < cs_end {
@@ -622,7 +646,7 @@ pub fn find_cleanup_landing_pad(
             // Only pure cleanups (action 0). Catch sites are handled in search.
             continue;
         }
-        let (rstart, rend) = if abs {
+        let (rstart, rend) = if is_absolute {
             (cs_s, cs_s.saturating_add(cs_len_v))
         } else {
             (
@@ -633,7 +657,7 @@ pub fn find_cleanup_landing_pad(
         if !pcs.iter().any(|&p| p >= rstart && p < rend) {
             continue;
         }
-        let landing_va = if abs {
+        let landing_va = if is_absolute {
             lp_raw
         } else {
             lp_base.saturating_add(lp_raw)
@@ -674,8 +698,8 @@ fn match_action(
     let mut catch_all: Option<i64> = None;
     let mut idx = action_index;
     for _ in 0..32 {
-        let rec = action_table.saturating_add(idx.saturating_sub(1));
-        let mut cursor = rec;
+        let record_va = action_table.saturating_add(idx.saturating_sub(1));
+        let mut cursor = record_va;
         let filter = read_sleb128(read_mem, &mut cursor)?;
         let next = read_sleb128(read_mem, &mut cursor)?;
 
@@ -717,9 +741,9 @@ fn match_action(
             break;
         }
         // `next` is a signed byte displacement from the start of the next field.
-        let mut c2 = rec;
-        let _f = read_sleb128(read_mem, &mut c2)?;
-        let disp_field = c2;
+        let mut scan_cursor = record_va;
+        let _f = read_sleb128(read_mem, &mut scan_cursor)?;
+        let disp_field = scan_cursor;
         let next_i = (disp_field as i64).saturating_add(next);
         if next_i <= 0 {
             break;
@@ -756,10 +780,10 @@ fn resolve_ttype(
     // Type table grows downward from ttype_base; entry N is at base - N*size.
     let slot = ttype_base.saturating_sub(index.saturating_mul(entry_size));
     let mut cursor = slot;
-    let (raw, storage) = read_encoded_value(read_mem, &mut cursor, ttype_enc & 0x0f)?;
+    let (encoded, storage) = read_encoded_value(read_mem, &mut cursor, ttype_enc & 0x0f)?;
     // Re-apply with full encoding (pcrel/indirect use storage = slot).
     apply_encoding(
-        read_mem, ttype_enc, raw, storage, image_base, func_start,
+        read_mem, ttype_enc, encoded, storage, image_base, func_start,
         image_base, // datarel base ≈ image base on PE
     )
 }

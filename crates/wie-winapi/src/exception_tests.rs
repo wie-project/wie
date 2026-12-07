@@ -25,28 +25,28 @@ mod tests {
 
     #[test]
     fn parse_one() {
-        let raw: [u8; 12] = [
+        let pdata_bytes: [u8; 12] = [
             0x00, 0x10, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
         ];
-        let e = parse_pdata(&raw);
-        assert_eq!(e.len(), 1);
-        assert_eq!(e[0].begin_address, 0x1000);
-        assert_eq!(e[0].end_address, 0x1100);
+        let pdata_entries = parse_pdata(&pdata_bytes);
+        assert_eq!(pdata_entries.len(), 1);
+        assert_eq!(pdata_entries[0].begin_address, 0x1000);
+        assert_eq!(pdata_entries[0].end_address, 0x1100);
     }
 
     #[test]
     fn parse_unsorted_input_keeps_order() {
         // .pdata from linker is pre-sorted.  We don't re-sort.
-        let mut raw = Vec::new();
-        for &(b, e, u) in &[
+        let mut pdata_bytes = Vec::new();
+        for &(begin, end, unwind_rva) in &[
             (0x2000u32, 0x2100u32, 0x3000u32),
             (0x1000u32, 0x1100u32, 0x4000u32),
         ] {
-            raw.extend_from_slice(&b.to_le_bytes());
-            raw.extend_from_slice(&e.to_le_bytes());
-            raw.extend_from_slice(&u.to_le_bytes());
+            pdata_bytes.extend_from_slice(&begin.to_le_bytes());
+            pdata_bytes.extend_from_slice(&end.to_le_bytes());
+            pdata_bytes.extend_from_slice(&unwind_rva.to_le_bytes());
         }
-        let entries = parse_pdata(&raw);
+        let entries = parse_pdata(&pdata_bytes);
         assert_eq!(entries.len(), 2);
         // In insertion order: (2000, 1000)
         assert_eq!(entries[0].begin_address, 0x2000);
@@ -57,14 +57,14 @@ mod tests {
 
     #[test]
     fn lookup_hit() {
-        let mut s = crate::sync_obj::SyncState::new();
-        let b = register_table(
-            &mut s,
+        let mut sync = crate::sync_obj::SyncState::new();
+        let table_base = register_table(
+            &mut sync,
             0x14000_0000,
             vec![runtime_function(0x1000, 0x1100, 0x2000)],
         );
-        let f = lookup_function_entry(&s, b + 0x1080).expect("hit");
-        assert_eq!(f.entry.begin_address, 0x1000);
+        let func_entry = lookup_function_entry(&sync, table_base + 0x1080).expect("hit");
+        assert_eq!(func_entry.entry.begin_address, 0x1000);
     }
 
     #[test]
@@ -98,11 +98,11 @@ mod tests {
     #[test]
     fn info_no_handler() {
         let raw: [u8; 4] = [0x01, 0x08, 0x02, 0x00];
-        let i = UnwindInfo::from_bytes(&raw, 0).expect("parse");
-        assert_eq!(i.version, 1);
-        assert_eq!(i.flags, 0);
-        assert_eq!(i.count_of_codes, 2);
-        assert_eq!(i.header_size(), 4 + 4);
+        let unwind_record = UnwindInfo::from_bytes(&raw, 0).expect("parse");
+        assert_eq!(unwind_record.version, 1);
+        assert_eq!(unwind_record.flags, 0);
+        assert_eq!(unwind_record.count_of_codes, 2);
+        assert_eq!(unwind_record.header_size(), 4 + 4);
     }
 
     #[test]
@@ -118,16 +118,16 @@ mod tests {
 
     #[test]
     fn unwind_leaf() {
-        let mut mem = MemSim::new();
-        mem.map(0x1000, 16);
-        mem.write_u64(0x1000, 0x401000);
+        let mut mem_sim = MemSim::new();
+        mem_sim.map(0x1000, 16);
+        mem_sim.write_u64(0x1000, 0x401000);
 
         let entry = runtime_function(0x1000, 0x1001, 0);
         let ctx = unwind_ctx(0x401000, 0x1000);
-        let r = virtual_unwind(&mut mem.reader(), 0, &entry, ctx).expect("unwind");
-        assert_eq!(r.ctx.rip, 0x401000);
-        assert_eq!(r.ctx.rsp, 0x1008);
-        assert!(r.handler_rva.is_none());
+        let unwound = virtual_unwind(&mut mem_sim.reader(), 0, &entry, ctx).expect("unwind");
+        assert_eq!(unwound.ctx.rip, 0x401000);
+        assert_eq!(unwound.ctx.rsp, 0x1008);
+        assert!(unwound.handler_rva.is_none());
     }
 
     #[test]
@@ -141,17 +141,17 @@ mod tests {
 
         // Stack layout (RSP=0x2000 after prologue):
         //   [0x2028] = return addr, [0x2020] = saved RBX
-        let mut mem = MemSim::new();
-        mem.map(0x2000, 0x100);
-        mem.map(0x6000, xdata.len());
-        mem.write_u64(0x2028, 0x401000);
-        mem.write_u64(0x2020, 0xDEAD_BEEF);
+        let mut mem_sim = MemSim::new();
+        mem_sim.map(0x2000, 0x100);
+        mem_sim.map(0x6000, xdata.len());
+        mem_sim.write_u64(0x2028, 0x401000);
+        mem_sim.write_u64(0x2020, 0xDEAD_BEEF);
         // Write xdata bytes into the simulated region.
-        mem.write_bytes(0x6000, &xdata);
+        mem_sim.write_bytes(0x6000, &xdata);
 
         let entry = runtime_function(0x1000, 0x1100, 0x6000);
         let ctx = unwind_ctx(0x401050, 0x2000);
-        let r = virtual_unwind(&mut mem.reader(), 0, &entry, ctx).expect("unwind");
+        let r = virtual_unwind(&mut mem_sim.reader(), 0, &entry, ctx).expect("unwind");
 
         assert_eq!(r.ctx.gpr[3], 0xDEAD_BEEF, "RBX restored");
         assert_eq!(r.ctx.rsp, 0x2030, "caller RSP");
@@ -161,9 +161,9 @@ mod tests {
 
     #[test]
     fn handler_flag_returns_handler_rva() {
-        let mut mem = MemSim::new();
-        mem.map(0x1000, 16);
-        mem.write_u64(0x1000, 0x401000);
+        let mut mem_sim = MemSim::new();
+        mem_sim.map(0x1000, 16);
+        mem_sim.write_u64(0x1000, 0x401000);
         let info = UnwindInfo {
             version: 1,
             flags: UnwindInfo::FLAG_EHANDLER,
@@ -174,18 +174,18 @@ mod tests {
         };
         let codes: [(u8, UnwindCode); 0] = [];
         let xdata = encode_unwind(&info, &codes);
-        mem.map(0x6000, xdata.len() + 8);
-        mem.write_bytes(0x6000, &xdata);
+        mem_sim.map(0x6000, xdata.len() + 8);
+        mem_sim.write_bytes(0x6000, &xdata);
         // handler_rva at +0, language_data at +4
-        mem.write_bytes(0x6000 + info.header_size() as u64, &0x3000u32.to_le_bytes());
-        mem.write_bytes(
+        mem_sim.write_bytes(0x6000 + info.header_size() as u64, &0x3000u32.to_le_bytes());
+        mem_sim.write_bytes(
             0x6000 + info.header_size() as u64 + 4,
             &0x4000u32.to_le_bytes(),
         );
 
         let entry = runtime_function(0x1000, 0x1100, 0x6000);
         let ctx = unwind_ctx(0x401050, 0x1000);
-        let r = virtual_unwind(&mut mem.reader(), 0, &entry, ctx).expect("unwind");
+        let r = virtual_unwind(&mut mem_sim.reader(), 0, &entry, ctx).expect("unwind");
         assert_eq!(r.handler_rva, Some(0x3000));
         assert_eq!(r.handler_data, Some(0x4000));
     }
@@ -209,53 +209,56 @@ mod tests {
         let inner_info = unwind_info(&inner_codes, 0, 8, 0, 0);
         let inner_xdata = encode_unwind(&inner_info, &inner_codes);
 
-        let mut mem = MemSim::new();
+        let mut mem_sim = MemSim::new();
         // Stack (high → low): [ret_to_main][saved RBX][outer frame 0x20][ret_to_outer][saved RBP][inner 0x10]
         // Inner RSP after prologue = 0x2000
         //   0x2000..0x2010 alloc, 0x2010 saved RBP, 0x2018 ret to outer
         // Outer after prologue would have been 0x2020:
         //   0x2020..0x2040 alloc, 0x2040 saved RBX, 0x2048 ret to main
-        mem.map(0x2000, 0x100);
-        mem.write_u64(0x2010, 0xBBBB); // saved RBP
-        mem.write_u64(0x2018, 0x401_100); // return to outer body
-        mem.write_u64(0x2040, 0xAAAA); // saved RBX
-        mem.write_u64(0x2048, 0x401_000); // return to main
+        mem_sim.map(0x2000, 0x100);
+        mem_sim.write_u64(0x2010, 0xBBBB); // saved RBP
+        mem_sim.write_u64(0x2018, 0x401_100); // return to outer body
+        mem_sim.write_u64(0x2040, 0xAAAA); // saved RBX
+        mem_sim.write_u64(0x2048, 0x401_000); // return to main
 
-        mem.map(0x6000, outer_xdata.len());
-        mem.write_bytes(0x6000, &outer_xdata);
-        mem.map(0x6100, inner_xdata.len());
-        mem.write_bytes(0x6100, &inner_xdata);
+        mem_sim.map(0x6000, outer_xdata.len());
+        mem_sim.write_bytes(0x6000, &outer_xdata);
+        mem_sim.map(0x6100, inner_xdata.len());
+        mem_sim.write_bytes(0x6100, &inner_xdata);
 
         let outer_entry = runtime_function(0x1000, 0x1100, 0x6000);
         let inner_entry = runtime_function(0x1200, 0x1300, 0x6100);
 
         let ctx = unwind_ctx(0x401_250, 0x2000);
-        let r1 = virtual_unwind(&mut mem.reader(), 0, &inner_entry, ctx).expect("inner");
-        assert_eq!(r1.ctx.gpr[5], 0xBBBB, "RBP restored from inner");
-        assert_eq!(r1.ctx.rip, 0x401_100);
-        assert_eq!(r1.ctx.rsp, 0x2020);
+        let inner_unwound =
+            virtual_unwind(&mut mem_sim.reader(), 0, &inner_entry, ctx).expect("inner");
+        assert_eq!(inner_unwound.ctx.gpr[5], 0xBBBB, "RBP restored from inner");
+        assert_eq!(inner_unwound.ctx.rip, 0x401_100);
+        assert_eq!(inner_unwound.ctx.rsp, 0x2020);
 
-        let r2 = virtual_unwind(&mut mem.reader(), 0, &outer_entry, r1.ctx).expect("outer");
-        assert_eq!(r2.ctx.gpr[3], 0xAAAA, "RBX restored from outer");
-        assert_eq!(r2.ctx.gpr[5], 0xBBBB, "RBP preserved");
-        assert_eq!(r2.ctx.rip, 0x401_000);
-        assert_eq!(r2.ctx.rsp, 0x2050);
+        let outer_unwound =
+            virtual_unwind(&mut mem_sim.reader(), 0, &outer_entry, inner_unwound.ctx)
+                .expect("outer");
+        assert_eq!(outer_unwound.ctx.gpr[3], 0xAAAA, "RBX restored from outer");
+        assert_eq!(outer_unwound.ctx.gpr[5], 0xBBBB, "RBP preserved");
+        assert_eq!(outer_unwound.ctx.rip, 0x401_000);
+        assert_eq!(outer_unwound.ctx.rsp, 0x2050);
     }
 
     #[test]
     fn language_data_candidates_dedup_paths() {
-        let c = language_data_candidates(0x14000_0000, 0x14000_5000, 0x20, None);
-        assert_eq!(c[0], 0x14000_0020); // image + rva
-        assert_eq!(c[1], 0x14000_5020); // unwind + full
+        let candidates = language_data_candidates(0x14000_0000, 0x14000_5000, 0x20, None);
+        assert_eq!(candidates[0], 0x14000_0020); // image + rva
+        assert_eq!(candidates[1], 0x14000_5020); // unwind + full
         // low16 collapses with full when high half is 0
-        assert_eq!(c.len(), 2);
+        assert_eq!(candidates.len(), 2);
     }
 
     #[test]
     fn language_data_candidates_prefers_embedded_lsda() {
-        let emb = 0x14000_5010u64;
-        let c = language_data_candidates(0x14000_0000, 0x14000_5000, 0x20, Some(emb));
-        assert_eq!(c[0], emb);
+        let embedded_lsda = 0x14000_5010u64;
+        let c = language_data_candidates(0x14000_0000, 0x14000_5000, 0x20, Some(embedded_lsda));
+        assert_eq!(c[0], embedded_lsda);
         assert!(c.contains(&0x14000_0020));
     }
 
@@ -279,16 +282,16 @@ mod tests {
             0x00, 0x00, 0x00, 0x00,
         ];
         let base = 0x2000u64;
-        let mut mem = MemSim::new();
-        mem.map(base, lsda.len() + 16);
-        mem.write_bytes(base, &lsda);
+        let mut mem_sim = MemSim::new();
+        mem_sim.map(base, lsda.len() + 16);
+        mem_sim.write_bytes(base, &lsda);
         let func = 0x1400_73e0u64;
         // Return address after call = func+0x3f → needs IP-1 to hit [0x3a,0x3f)
-        let mut r = mem.reader();
-        let m = find_landing_pad_ex(&mut r, base, 0x14000_0000, func, func + 0x3f, None)
+        let mut reader = mem_sim.reader();
+        let matched = find_landing_pad_ex(&mut reader, base, 0x14000_0000, func, func + 0x3f, None)
             .expect("landing pad");
-        assert_eq!(m.landing_pad, func + 0x3f);
-        assert_eq!(m.switch_value, 0);
+        assert_eq!(matched.landing_pad, func + 0x3f);
+        assert_eq!(matched.switch_value, 0);
     }
 
     #[test]
@@ -299,14 +302,15 @@ mod tests {
             0x3a, 0x05, 0x3b, 0x00, // site with cleanup lp, act=0
         ];
         let base = 0x3000u64;
-        let mut mem = MemSim::new();
-        mem.map(base, 32);
-        mem.write_bytes(base, &lsda);
+        let mut mem_sim = MemSim::new();
+        mem_sim.map(base, 32);
+        mem_sim.write_bytes(base, &lsda);
         let func = 0x1000u64;
-        let mut r = mem.reader();
+        let mut r = mem_sim.reader();
         assert!(find_landing_pad_ex(&mut r, base, 0, func, func + 0x3f, None).is_none());
-        let mut r = mem.reader();
-        let c = find_cleanup_landing_pad(&mut r, base, 0, func, func + 0x3f).expect("cleanup");
-        assert_eq!(c.landing_pad, func + 0x3b);
+        let mut r = mem_sim.reader();
+        let cleanup_pad =
+            find_cleanup_landing_pad(&mut r, base, 0, func, func + 0x3f).expect("cleanup");
+        assert_eq!(cleanup_pad.landing_pad, func + 0x3b);
     }
 }
