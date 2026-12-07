@@ -9,7 +9,9 @@
 //!
 //! * macOS-only — the *windowed presenter*: `app` (the winit
 //!   `ApplicationHandler`, its `input_events` / `native_dialog` submodules,
-//!   `present_wgpu`'s wgpu Metal surface, `menu_bar`'s muda/NSMenu bridge),
+//!   `present`'s two presenters — `present_wgpu`'s wgpu/Metal surface and
+//!   `present_layer`'s Core Animation IOSurface — and `menu_bar`'s
+//!   muda/NSMenu bridge),
 //!   plus `input` and `input_script`, the two modules that feed it. `input` is
 //!   the Win32 message/scale vocabulary translated *from* winit events;
 //!   `input_script` is the `--input-script` driver, which `--gui` requires and
@@ -59,6 +61,10 @@ pub mod input;
 pub mod input_script;
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod menu_bar;
+#[cfg(all(target_os = "macos", feature = "gui"))]
+pub mod present;
+#[cfg(all(target_os = "macos", feature = "gui"))]
+pub mod present_layer;
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod present_wgpu;
 pub mod print;
