@@ -3,12 +3,13 @@
 //! `SendDlgItemMessageA/W`, and the check-state trio
 //! `CheckDlgButton`/`IsDlgButtonChecked`/`CheckRadioButton`.
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::arg;
+use crate::win64_args::{ArgReg, read_arg};
 use anyhow::{Context, Result};
 
 use crate::user32::{
     HandlerContext, WinApiHandlerResult, WinApiState, WindowRecord, find_window_mut,
-    message::handle_send_message, read_arg_string, read_u64, write_guest_u32, write_out_string,
+    message::handle_send_message, read_arg_string, write_guest_u32, write_out_string,
 };
 
 /// Handles `USER32.dll!GetDlgItemA`.
@@ -284,11 +285,8 @@ fn send_dlg_item_message(
     let id_raw = read_arg(engine, ArgReg::Rdx, api_name)?;
     let message_raw = read_arg(engine, ArgReg::R8, api_name)?;
     let word_parameter = read_arg(engine, ArgReg::R9, api_name)?;
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let long_parameter = read_u64(engine, rsp.wrapping_add(0x28))
-        .with_context(|| format!("failed to read 5th arg for {api_name}"))?;
+    let long_parameter =
+        arg(engine, 4).with_context(|| format!("failed to read 5th arg for {api_name}"))?;
     let id = u16::try_from(id_raw & u64::from(u32::MAX)).unwrap_or(0);
 
     let child = get_dlg_item(state, dialog_hwnd, id);

@@ -11,8 +11,7 @@ use super::{
     Context, HandlerContext, Result, WinApiHandlerResult, read_guest_ansi_lossy,
     read_guest_utf16_lossy,
 };
-use crate::gdi32::{ArgReg, read_arg};
-use crate::guest_memory::read_u64;
+use crate::win64_args::{ArgReg, FIRST_STACK_ARG_INDEX, arg, read_arg};
 
 /// Cap for a `CharUpperW` in-place string read and a `wsprintfW` format read.
 const STRING_READ_MAX: usize = 4096;
@@ -152,9 +151,6 @@ fn wsprintf(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinAp
     }
     let first_vararg = read_arg(engine, ArgReg::R8, api)?;
     let second_vararg = read_arg(engine, ArgReg::R9, api)?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for wsprintf")?;
 
     let fmt = if wide {
         read_guest_utf16_lossy(engine, fmt_va, STRING_READ_MAX)
@@ -171,11 +167,8 @@ fn wsprintf(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinAp
             0 => first_vararg,
             1 => second_vararg,
             _ => {
-                let offset = vararg_slot
-                    .saturating_sub(2)
-                    .saturating_mul(8)
-                    .saturating_add(0x28);
-                read_u64(engine, rsp.wrapping_add(offset))?
+                let index = usize::try_from(vararg_slot.saturating_sub(2)).unwrap_or(0);
+                arg(engine, index.saturating_add(FIRST_STACK_ARG_INDEX))?
             }
         };
         vararg_slot = vararg_slot.saturating_add(1);

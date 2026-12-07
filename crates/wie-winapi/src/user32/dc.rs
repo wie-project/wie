@@ -3,8 +3,8 @@ use super::{
     write_guest_i32, write_guest_u32, write_guest_u64,
 };
 use crate::gdi32::DcKind;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::state::WindowFlags;
+use crate::win64_args::{ArgReg, read_arg};
 
 /// Handles `USER32.dll!GetDC`.
 pub fn handle_get_dc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
