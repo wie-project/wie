@@ -1,9 +1,10 @@
 use super::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    HandlerContext, Result, WinApiHandlerResult, read_stack_u64, ret_bool_true, ret_u64,
-    write_guest_u32, write_guest_u64,
+    HandlerContext, Result, WinApiHandlerResult, ret_bool_true, ret_u64, write_guest_u32,
+    write_guest_u64,
 };
-use crate::guest_memory::read_u64;
+use crate::win64_args::arg;
+
 use anyhow::Context;
 
 /// `MEM_COMMIT` (VirtualAlloc type bit).
@@ -36,11 +37,8 @@ pub fn handle_create_file_mapping_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let size_high = engine
         .read_r9()
         .context("failed to read R9 for CreateFileMappingW")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for CreateFileMappingW")?;
-    let size_low = read_u64(engine, rsp.wrapping_add(0x28))
-        .context("failed to read dwMaximumSizeLow for CreateFileMappingW")?;
+    let size_low =
+        arg(engine, 4).context("failed to read dwMaximumSizeLow for CreateFileMappingW")?;
 
     let Some(open_file) = state.file_io.open_files.get(&file_handle) else {
         state.process.last_error = ERROR_INVALID_HANDLE;
@@ -83,11 +81,8 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let offset_low = engine
         .read_r9()
         .context("failed to read R9 for MapViewOfFile")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for MapViewOfFile")?;
-    let num_bytes = read_u64(engine, rsp.wrapping_add(0x28))
-        .context("failed to read dwNumberOfBytesToMap for MapViewOfFile")?;
+    let num_bytes =
+        arg(engine, 4).context("failed to read dwNumberOfBytesToMap for MapViewOfFile")?;
 
     let Some(crate::KernelObject::FileMapping(mapping)) =
         state.kernel.sync.object(mapping_handle).cloned()
@@ -290,7 +285,7 @@ pub fn handle_read_process_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let base = engine.read_rdx()?;
     let buffer = engine.read_r8()?;
     let size = engine.read_r9()?;
-    let read_out = read_stack_u64(engine, 0x28)?;
+    let read_out = arg(engine, 4)?;
 
     if process != CURRENT_PROCESS_PSEUDO_HANDLE && process != CURRENT_PROCESS_ID {
         ctx.last_error()

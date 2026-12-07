@@ -2,8 +2,9 @@ use super::{
     Context, ERROR_INVALID_PARAMETER, HandlerContext, Result, TIME_ZONE_ID_INVALID,
     TIME_ZONE_ID_UNKNOWN, WinApiHandlerResult, checked_address, write_guest_u16, write_guest_u32,
 };
-use crate::guest_memory::{read_u16, read_u64};
+use crate::guest_memory::read_u16;
 use crate::guest_string::{read_utf16_lossy as read_guest_utf16_lossy, write_utf16_c_string};
+use crate::win64_args::arg;
 
 /// Handles `KERNEL32.dll!GetLocalTime`.
 pub fn handle_get_local_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -316,13 +317,10 @@ fn handle_get_time_date_format(
     let format_va = engine
         .read_r9()
         .with_context(|| format!("failed to read R9 for {api_name}"))?;
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let buffer_va = read_u64(engine, rsp.wrapping_add(0x28))
-        .with_context(|| format!("failed to read 5th arg for {api_name}"))?;
-    let buffer_len_raw = read_u64(engine, rsp.wrapping_add(0x30))
-        .with_context(|| format!("failed to read 6th arg for {api_name}"))?;
+    let buffer_va =
+        arg(engine, 4).with_context(|| format!("failed to read 5th arg for {api_name}"))?;
+    let buffer_len_raw =
+        arg(engine, 5).with_context(|| format!("failed to read 6th arg for {api_name}"))?;
 
     let locale = u32::try_from(locale_raw & u64::from(u32::MAX)).unwrap_or(0);
     let flags = u32::try_from(flags_raw & u64::from(u32::MAX)).unwrap_or(0);

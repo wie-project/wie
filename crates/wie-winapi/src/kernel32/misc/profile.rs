@@ -14,7 +14,7 @@
 
 use super::{Context, HandlerContext, Result, WinApiHandlerResult, WinApiState};
 use crate::guest_string::{read_arg_string, write_out_string};
-use crate::kernel32::read_stack_u64;
+use crate::win64_args::arg;
 
 /// Read `[app] key=value` out of an `.ini` document.
 ///
@@ -85,8 +85,8 @@ fn get_private_profile_string(
     let key_va = engine.read_rdx()?;
     let default_va = engine.read_r8()?;
     let buffer_va = engine.read_r9()?;
-    let size = read_stack_u64(engine, 0x28)?;
-    let file_va = read_stack_u64(engine, 0x30)?;
+    let size = arg(engine, 4)?;
+    let file_va = arg(engine, 5)?;
 
     let app = read_arg_string(engine, app_va, wide)
         .with_context(|| format!("{api} failed to read lpAppName"))?;
