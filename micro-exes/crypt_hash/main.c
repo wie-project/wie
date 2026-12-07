@@ -1,9 +1,12 @@
 /*
  * Micro-PE CRYPT32.1: real SHA-1 / SHA-256 hashing + host entropy.
  *
- * CRT-linked console program. Drives the host crypt32 handlers end to end:
+ * CRT-linked console program. Drives the host CryptoAPI handlers end to end:
  * acquire a provider, draw 16 bytes of entropy, hash "abc" with SHA-1
  * and SHA-256, and compare against the published test vectors.
+ *
+ * The CryptoAPI CSP entry points are advapi32.dll exports on Windows (Wine's
+ * crypt32.dll only forwards CryptAcquireContextU), so this links -ladvapi32.
  *
  * Exit codes:
  *   0 — ok

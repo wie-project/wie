@@ -474,17 +474,13 @@ $(OUT)/version_query.exe: version_query/main.c $(OUT)/version_query_res.o | $(OU
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ version_query/main.c $(OUT)/version_query_res.o -lkernel32 -lversion
 	@echo "built $@"
 
-# Crypto (CRYPT32.dll): CryptAcquireContext / CryptGenRandom / hash round-trip.
+# CryptoAPI CSP (ADVAPI32.dll): CryptAcquireContext / CryptGenRandom / hashing.
 #
-# The legacy CryptoAPI functions live in advapi32.dll on real Windows, but WIE
-# routes them under crypt32.dll (see dispatch_crypt32). A .def-built import lib
-# re-binds them to crypt32.dll so the PE imports match WIE's dispatch table.
-$(OUT)/libcrypt32api.a: crypt_hash/crypt32api.def | $(OUT)
-	$(DLLTOOL) -d crypt_hash/crypt32api.def -l $@ -D crypt32.dll
-	@echo "built $@"
-
-$(OUT)/crypt_hash.exe: crypt_hash/main.c $(OUT)/libcrypt32api.a | $(OUT)
-	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -L$(OUT) -lcrypt32api
+# `CryptAcquireContextA/W`, `CryptGenRandom` and the hash calls are advapi32.dll
+# exports on Windows (Wine's crypt32.dll only forwards `CryptAcquireContextU`),
+# so the micro imports them from advapi32 like any real program.
+$(OUT)/crypt_hash.exe: crypt_hash/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -ladvapi32
 	@echo "built $@"
 
 # Setup API (SETUPAPI.dll + CFGMGR32.dll): empty device enumeration.
