@@ -94,7 +94,7 @@ impl SoftApiTable {
             anyhow::bail!("soft API table exceeds encoding capacity");
         }
         let va = encode_unresolved(idx_u16);
-        let entry = make_entry(va, library.to_owned(), name.to_owned(), iat_slot_va);
+        let entry = fake_api_entry(va, library.to_owned(), name.to_owned(), iat_slot_va);
         rows.entries.push(entry.clone());
         rows.lookup.insert(key, idx_u16);
         Ok((va, entry))
@@ -144,7 +144,7 @@ pub(crate) struct ResolvedFakeApi {
     pub traits: WinApiTraits,
 }
 
-pub(crate) fn make_entry(
+pub(crate) fn fake_api_entry(
     fake_target_va: u64,
     library: String,
     name: String,
@@ -191,7 +191,7 @@ pub(crate) fn resolve_import_fake_va(
         let va = encode_export(id);
         return Ok((
             va,
-            make_entry(va, library.to_owned(), name.to_owned(), iat_slot_va),
+            fake_api_entry(va, library.to_owned(), name.to_owned(), iat_slot_va),
         ));
     }
     soft.intern(library, name, iat_slot_va)
@@ -200,7 +200,7 @@ pub(crate) fn resolve_import_fake_va(
 /// O(1) decode of a host-stop address into dispatch metadata.
 ///
 /// Hot-path classification (guest stub, noisy, exit process, …) is
-/// pre-computed by `make_entry` and embedded in `WinApiId::traits()` for Export
+/// pre-computed by `fake_api_entry` and embedded in `WinApiId::traits()` for Export
 /// entries — no need to re-classify guest stubs on the hot path.
 ///
 /// `library` and `name` borrow from [`winapi_id_export`]'s static strings for

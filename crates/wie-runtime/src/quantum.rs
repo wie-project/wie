@@ -811,7 +811,7 @@ impl<'a> QuantumCore<'a> {
     /// Read `process_dying` under the wait lock, releasing the lock before
     /// returning: `on_dying` re-acquires the same mutex and would
     /// self-deadlock if invoked while a guard were still held.
-    fn process_dying(winapi: &Arc<Mutex<WinApiState>>, stats: &LockWaitStats) -> bool {
+    fn is_process_dying(winapi: &Arc<Mutex<WinApiState>>, stats: &LockWaitStats) -> bool {
         let winapi_state = lock_wait(winapi, stats);
         winapi_state.is_process_dying()
     }
@@ -883,7 +883,7 @@ impl<'a> QuantumCore<'a> {
                 let winapi = self.winapi;
                 let stats = self.lock_wait_stats;
                 sleep_unless(sleep_park_duration(milliseconds), || {
-                    Self::process_dying(winapi, stats)
+                    Self::is_process_dying(winapi, stats)
                 });
                 Some(0)
             }
@@ -925,7 +925,7 @@ impl<'a> QuantumCore<'a> {
                     return wait_result;
                 }
                 drain();
-                if Self::process_dying(winapi, stats) {
+                if Self::is_process_dying(winapi, stats) {
                     on_dying();
                     return wie_winapi::port::WAIT_FAILED;
                 }
@@ -960,7 +960,7 @@ impl<'a> QuantumCore<'a> {
                     return wait_result;
                 }
                 drain();
-                if Self::process_dying(winapi, stats) {
+                if Self::is_process_dying(winapi, stats) {
                     on_dying();
                     return wie_winapi::port::WAIT_FAILED;
                 }

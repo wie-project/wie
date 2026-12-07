@@ -635,7 +635,7 @@ pub(crate) struct ProcessGuard<'a> {
 }
 
 impl ProcessGuard<'_> {
-    pub(crate) fn both(&mut self) -> (&mut dyn CpuEngine, &mut WinApiState) {
+    pub(crate) fn engine_and_state(&mut self) -> (&mut dyn CpuEngine, &mut WinApiState) {
         (&mut *self.eng, &mut *self.win)
     }
 }
@@ -653,7 +653,7 @@ impl ProcessResources {
         f: impl FnOnce(&mut dyn CpuEngine, &mut WinApiState) -> R,
     ) -> R {
         let mut guard = self.lock_pair();
-        let (e, w) = guard.both();
+        let (e, w) = guard.engine_and_state();
         f(e, w)
     }
 
@@ -757,7 +757,7 @@ impl ProcessResources {
     }
 
     pub(crate) fn join_workers(&mut self) {
-        join_workers_impl(
+        join_worker_threads(
             &self.shared_winapi,
             &mut self.worker_joins,
             &self.lock_wait_stats,
@@ -857,7 +857,7 @@ impl ProcessResources {
                 .name(format!("wie-guest-{tid}"))
                 .stack_size(STACK)
                 .spawn(move || {
-                    let mut engine = match source.open() {
+                    let mut engine = match source.into_engine() {
                         Ok(engine) => engine,
                         Err(error) => {
                             tracing::error!(
@@ -914,7 +914,7 @@ impl ProcessResources {
 
 // ── Join workers ───────────────────────────────────────────────────────
 
-fn join_workers_impl(
+fn join_worker_threads(
     winapi: &Arc<Mutex<WinApiState>>,
     joins: &mut Vec<JoinHandle<()>>,
     stats: &LockWaitStats,
@@ -1177,7 +1177,7 @@ enum WorkerEngine {
 }
 
 impl WorkerEngine {
-    fn open(self) -> Result<Box<dyn CpuEngine>, String> {
+    fn into_engine(self) -> Result<Box<dyn CpuEngine>, String> {
         match self {
             Self::Ready(engine) => Ok(engine),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
