@@ -63,21 +63,21 @@ fn scale_by_power_of_two(value: f64, mut exponent: f64) -> f64 {
         } else {
             exponent
         };
-        let out = value * factor;
+        let scaled = value * factor;
         // `0 * inf` makes x86's default NaN, sign bit set; the host's is not.
-        return if out.is_nan() && !value.is_nan() && !exponent.is_nan() {
+        return if scaled.is_nan() && !value.is_nan() && !exponent.is_nan() {
             -f64::NAN
         } else {
-            out
+            scaled
         };
     }
-    let mut out = value;
+    let mut scaled = value;
     for _ in 0..3 {
         let step = exponent.clamp(-969.0, 969.0);
         exponent -= step;
-        out *= f64::from_bits(((step as i64 + 1023) as u64) << 52);
+        scaled *= f64::from_bits(((step as i64 + 1023) as u64) << 52);
     }
-    out
+    scaled
 }
 
 /// The x87 `mem` operand's byte width (0 when the operand is not memory).
@@ -140,7 +140,7 @@ fn f80_to_f64(significand: u64, sign_exponent: u16) -> f64 {
     let kept = (wide >> dropped) as u64;
     let rest = wide & ((1_u128 << dropped) - 1);
     let half = 1_u128 << (dropped - 1);
-    let up = u64::from(rest > half || (rest == half && kept & 1 == 1));
+    let round_up = u64::from(rest > half || (rest == half && kept & 1 == 1));
     // For a normal result `kept` carries the integer bit, which adds the last
     // one to the exponent; a rounding carry goes up the same way.
     let base = if rebased >= 1 {
@@ -148,7 +148,7 @@ fn f80_to_f64(significand: u64, sign_exponent: u16) -> f64 {
     } else {
         0
     };
-    f64::from_bits(sign | (base + kept + up))
+    f64::from_bits(sign | (base + kept + round_up))
 }
 
 /// Read the memory operand as f64 (`fld`/`fadd m64` family).
@@ -266,7 +266,7 @@ enum Arith {
     Divr,
 }
 
-fn arith(kind: Arith, dst: f64, src: f64) -> f64 {
+fn apply_arith(kind: Arith, dst: f64, src: f64) -> f64 {
     match kind {
         Arith::Add => dst + src,
         Arith::Sub => dst - src,
@@ -288,7 +288,7 @@ fn apply_reg(regs: &mut RegFile, instr: &Instruction, kind: Arith, pop: bool) {
     } else {
         (i, regs.x87_st(0), regs.x87_st(i))
     };
-    let result = arith(kind, dst_v, src_v);
+    let result = apply_arith(kind, dst_v, src_v);
     regs.x87_set_st(dst_i, result);
     if pop {
         regs.x87_pop();
@@ -310,7 +310,7 @@ fn sti_index(instr: &Instruction) -> u8 {
 }
 
 /// Compare st(0) against `other` and set C0/C2/C3 (`fcom` semantics).
-fn compare(regs: &mut RegFile, other: f64) {
+fn compare_and_set_flags(regs: &mut RegFile, other: f64) {
     let a = regs.x87_st(0);
     let (c0, c2, c3) = if a < other {
         (true, false, false)
@@ -321,17 +321,17 @@ fn compare(regs: &mut RegFile, other: f64) {
     } else {
         (true, true, true) // unordered (NaN)
     };
-    let mut sw = regs.x87_sw & !(X87_C0 | X87_C2 | X87_C3);
+    let mut status_word = regs.x87_sw & !(X87_C0 | X87_C2 | X87_C3);
     if c0 {
-        sw |= X87_C0;
+        status_word |= X87_C0;
     }
     if c2 {
-        sw |= X87_C2;
+        status_word |= X87_C2;
     }
     if c3 {
-        sw |= X87_C3;
+        status_word |= X87_C3;
     }
-    regs.x87_sw = sw;
+    regs.x87_sw = status_word;
 }
 
 /// Shared mem/register/int-form arithmetic driver: mem forms write st(0)
@@ -361,7 +361,7 @@ fn exec_x87_arith(
             read_mem_f64(mem, regs, instr)?
         };
         let st0 = regs.x87_st(0);
-        regs.x87_set_st(0, arith(kind, st0, operand));
+        regs.x87_set_st(0, apply_arith(kind, st0, operand));
     } else {
         apply_reg(regs, instr, kind, pop);
     }
@@ -512,7 +512,7 @@ pub(crate) fn exec_x87(
             } else {
                 regs.x87_st(sti_index(instr))
             };
-            compare(regs, other);
+            compare_and_set_flags(regs, other);
             match instr.mnemonic() {
                 M::Fcomp | M::Ficomp | M::Fucomp => {
                     regs.x87_pop();
@@ -632,15 +632,15 @@ pub(crate) fn exec_x87(
                 rem = -f64::NAN;
             }
             regs.x87_set_st(0, rem);
-            let qi = (q as i64).unsigned_abs();
+            let quotient_abs = (q as i64).unsigned_abs();
             regs.x87_sw &= !(X87_C0 | X87_C1 | X87_C2 | X87_C3);
-            if qi & 1 != 0 {
+            if quotient_abs & 1 != 0 {
                 regs.x87_sw |= X87_C1;
             }
-            if qi & 2 != 0 {
+            if quotient_abs & 2 != 0 {
                 regs.x87_sw |= X87_C3;
             }
-            if qi & 4 != 0 {
+            if quotient_abs & 4 != 0 {
                 regs.x87_sw |= X87_C0;
             }
             true
@@ -717,8 +717,8 @@ pub(crate) fn exec_x87(
             };
             if take {
                 let idx = sti_index(instr);
-                let val = regs.x87_st(idx);
-                regs.x87_set_st(0, val);
+                let register_value = regs.x87_st(idx);
+                regs.x87_set_st(0, register_value);
             }
             true
         }

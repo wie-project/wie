@@ -32,9 +32,9 @@ pub(super) fn host_page_size() -> usize {
     *SIZE.get_or_init(|| {
         // SAFETY: sysconf(_SC_PAGESIZE) is thread-safe and returns a positive page size.
         #[expect(unsafe_code)]
-        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if n > 0 {
-            usize::try_from(n).unwrap_or(0x1000)
+        let sysconf_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if sysconf_page_size > 0 {
+            usize::try_from(sysconf_page_size).unwrap_or(0x1000)
         } else {
             0x1000
         }

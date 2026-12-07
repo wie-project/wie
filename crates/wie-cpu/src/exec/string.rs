@@ -57,7 +57,7 @@ impl StringOpKind {
     /// shares a mnemonic with the SSE scalar-double form. Only the string form
     /// reaches here, so it is classified as a 4-byte `Movs`.
     pub(crate) fn from_mnemonic(m: Mnemonic, size: u32) -> Option<(Self, u32)> {
-        let out = match m {
+        let decoded = match m {
             Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq => {
                 (Self::Stos, size)
             }
@@ -74,7 +74,7 @@ impl StringOpKind {
             }
             _ => return None,
         };
-        Some(out)
+        Some(decoded)
     }
 
     /// Encode for the `extern "C"` JIT helper ABI.
@@ -183,7 +183,7 @@ fn string_host_bulk_enabled() -> bool {
 /// # Safety
 /// `host` must point to `len` writable host bytes from [`GuestMemory::host_span`].
 #[expect(unsafe_code)]
-unsafe fn host_fill_pattern(host: *mut u8, len: usize, val: u64, size: usize) {
+unsafe fn host_fill_pattern(host: *mut u8, len: usize, pattern_word: u64, size: usize) {
     if size == 0 || len == 0 {
         return;
     }
@@ -191,11 +191,11 @@ unsafe fn host_fill_pattern(host: *mut u8, len: usize, val: u64, size: usize) {
         // SAFETY: caller guarantees `host`/`len` from soft-translated span.
         #[expect(unsafe_code)]
         unsafe {
-            std::ptr::write_bytes(host, u8::try_from(val & 0xff).unwrap_or(0), len);
+            std::ptr::write_bytes(host, u8::try_from(pattern_word & 0xff).unwrap_or(0), len);
         }
         return;
     }
-    let bytes = val.to_le_bytes();
+    let bytes = pattern_word.to_le_bytes();
     let pat = &bytes[..size.min(8)];
     let mut i = 0_usize;
     while i.saturating_add(size) <= len {
@@ -229,7 +229,7 @@ fn string_stos(
         return Ok(false);
     }
     let step = df_step(regs, size);
-    let val = regs.rax() & regs::size_mask(size);
+    let pattern = regs.rax() & regs::size_mask(size);
     if rep {
         let mut count = regs.rcx().min(REP_BULK_MAX);
         let mut rdi = regs.rdi();
@@ -252,7 +252,7 @@ fn string_stos(
                     // SAFETY: host_span checked SPC + contiguous host mapping.
                     #[expect(unsafe_code)]
                     unsafe {
-                        host_fill_pattern(host, byte_len, val, size);
+                        host_fill_pattern(host, byte_len, pattern, size);
                     }
                     let delta = if step > 0 {
                         byte_len_u
@@ -268,7 +268,7 @@ fn string_stos(
         // Forward DF: page-chunked mem.write with a repeated pattern.
         if step > 0 && count > 1 {
             let mut buf = vec![0_u8; 4096];
-            fill_pattern(&mut buf, val, size);
+            fill_pattern(&mut buf, pattern, size);
             let mut done_elems = 0_u64;
             while done_elems < count {
                 let remain_elems = count - done_elems;
@@ -283,7 +283,7 @@ fn string_stos(
                     drop(e);
                     regs.set_rdi(rdi);
                     regs.set_rcx(regs.rcx().saturating_sub(done_elems));
-                    write_mem_value(mem, rdi, val, size)?;
+                    write_mem_value(mem, rdi, pattern, size)?;
                     return Ok(false);
                 }
                 let elems = u64::try_from(aligned / size).unwrap_or(0);
@@ -295,7 +295,7 @@ fn string_stos(
             return Ok(done_elems > 0);
         }
         while count > 0 {
-            write_mem_value(mem, rdi, val, size)?;
+            write_mem_value(mem, rdi, pattern, size)?;
             rdi = rdi.wrapping_add(step as u64);
             count = count.saturating_sub(1);
             regs.set_rdi(rdi);
@@ -304,13 +304,13 @@ fn string_stos(
         return Ok(true);
     }
     let rdi = regs.rdi();
-    write_mem_value(mem, rdi, val, size)?;
+    write_mem_value(mem, rdi, pattern, size)?;
     regs.set_rdi(rdi.wrapping_add(step as u64));
     Ok(false)
 }
 
-fn fill_pattern(buf: &mut [u8], val: u64, size: usize) {
-    let bytes = val.to_le_bytes();
+fn fill_pattern(buf: &mut [u8], pattern_word: u64, size: usize) {
+    let bytes = pattern_word.to_le_bytes();
     let pat = &bytes[..size.min(8)];
     let mut i = 0;
     while i + size <= buf.len() {
