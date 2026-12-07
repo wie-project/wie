@@ -53,9 +53,9 @@ fn test_get_cursor_pos_default_without_host_push() {
         1
     );
     let read_i32 = |engine: &mut IcedCpu, addr: u64| -> i32 {
-        let mut b = [0_u8; 4];
-        engine.mem_read(addr, &mut b).expect("read POINT i32");
-        i32::from_le_bytes(b)
+        let mut bytes = [0_u8; 4];
+        engine.mem_read(addr, &mut bytes).expect("read POINT i32");
+        i32::from_le_bytes(bytes)
     };
     assert_eq!(read_i32(&mut engine, point_va), 0, "POINT.x fallback");
     assert_eq!(read_i32(&mut engine, point_va + 4), 0, "POINT.y fallback");
@@ -70,9 +70,9 @@ fn test_get_cursor_pos_returns_mirrored_position() {
     state.present().channel.push_cursor_pos(321, 234);
     let point_va = 0x4000_u64;
     let read_i32 = |engine: &mut IcedCpu, addr: u64| -> i32 {
-        let mut b = [0_u8; 4];
-        engine.mem_read(addr, &mut b).expect("read POINT i32");
-        i32::from_le_bytes(b)
+        let mut bytes = [0_u8; 4];
+        engine.mem_read(addr, &mut bytes).expect("read POINT i32");
+        i32::from_le_bytes(bytes)
     };
     for _ in 0..2 {
         write_regs(&mut engine, point_va, 0, 0, 0, STACK_TOP);
@@ -283,8 +283,8 @@ fn test_window_style_round_trips_and_reaches_the_mirror() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(HWND))
-        .map(|w| w.style);
+        .find(|window| window.handle == crate::handles::Hwnd::from(HWND))
+        .map(|window| window.style);
     assert_eq!(
         record_style,
         Some(WS_POPUP_VISIBLE),
@@ -293,8 +293,8 @@ fn test_window_style_round_trips_and_reaches_the_mirror() {
     let mirrored = state.present().channel.mirror_windows(|windows| {
         windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(HWND))
-            .map(|w| w.style)
+            .find(|window| window.handle == crate::handles::Hwnd::from(HWND))
+            .map(|window| window.style)
     });
     assert_eq!(
         mirrored,
@@ -349,8 +349,8 @@ fn test_set_window_long_w_writes_the_style() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(HWND))
-        .map(|w| w.style);
+        .find(|window| window.handle == crate::handles::Hwnd::from(HWND))
+        .map(|window| window.style);
     assert_eq!(
         style,
         Some(WS_POPUP_VISIBLE),
@@ -487,9 +487,9 @@ fn test_clip_cursor_round_trips_through_get_clip_cursor() {
     let display = state.display;
     let read_rect = |engine: &mut IcedCpu, addr: u64| -> (i32, i32, i32, i32) {
         let read_i32 = |engine: &mut IcedCpu, addr: u64| -> i32 {
-            let mut b = [0_u8; 4];
-            engine.mem_read(addr, &mut b).expect("read RECT i32");
-            i32::from_le_bytes(b)
+            let mut bytes = [0_u8; 4];
+            engine.mem_read(addr, &mut bytes).expect("read RECT i32");
+            i32::from_le_bytes(bytes)
         };
         (
             read_i32(engine, addr),
@@ -520,9 +520,9 @@ fn test_clip_cursor_round_trips_through_get_clip_cursor() {
     let clip_va = 0x4010_u64;
     for (offset, value) in [10_i32, 20, 300, 400].into_iter().enumerate() {
         #[allow(clippy::as_conversions)]
-        let at = clip_va + (offset as u64 * 4);
+        let field_va = clip_va + (offset as u64 * 4);
         engine
-            .mem_write(at, &value.to_le_bytes())
+            .mem_write(field_va, &value.to_le_bytes())
             .expect("write RECT");
     }
     write_regs(&mut engine, clip_va, 0, 0, 0, STACK_TOP);
@@ -592,14 +592,14 @@ fn test_enum_display_settings_a_returns_a_single_default_mode() {
         1
     );
     let read_u32 = |engine: &mut IcedCpu, addr: u64| -> u32 {
-        let mut b = [0_u8; 4];
-        engine.mem_read(addr, &mut b).expect("read DEVMODE u32");
-        u32::from_le_bytes(b)
+        let mut bytes = [0_u8; 4];
+        engine.mem_read(addr, &mut bytes).expect("read DEVMODE u32");
+        u32::from_le_bytes(bytes)
     };
     let read_u16 = |engine: &mut IcedCpu, addr: u64| -> u16 {
-        let mut b = [0_u8; 2];
-        engine.mem_read(addr, &mut b).expect("read DEVMODE u16");
-        u16::from_le_bytes(b)
+        let mut bytes = [0_u8; 2];
+        engine.mem_read(addr, &mut bytes).expect("read DEVMODE u16");
+        u16::from_le_bytes(bytes)
     };
     // Win64 DEVMODEA: CHAR name fields make every post-name offset 0x20 less
     // than DEVMODEW (dmSize @0x24 = 156, bits @0x68, width @0x6C, height @0x70,
@@ -673,9 +673,9 @@ fn test_enum_display_monitors_bridges_to_guest_callback() {
             // callers besides SDL may dereference it.
             let rect_va = request.word_parameter;
             let read_i32 = |engine: &mut IcedCpu, addr: u64| -> i32 {
-                let mut b = [0_u8; 4];
-                engine.mem_read(addr, &mut b).expect("read RECT i32");
-                i32::from_le_bytes(b)
+                let mut bytes = [0_u8; 4];
+                engine.mem_read(addr, &mut bytes).expect("read RECT i32");
+                i32::from_le_bytes(bytes)
             };
             assert_eq!(read_i32(&mut engine, rect_va), 0, "lprcMonitor.left");
             assert_eq!(read_i32(&mut engine, rect_va + 4), 0, "lprcMonitor.top");
@@ -1134,14 +1134,14 @@ fn test_get_message_wm_quit_bypasses_window_filter() {
         });
     // GetMessageA(msg_va, hWnd=0x5678 filter, min=0, max=0).
     write_regs(&mut engine, msg_va, 0x5678, 0, 0, 0x3000);
-    let r = user32::handle_get_message_a(&mut HandlerContext::new(
+    let get_message_result = user32::handle_get_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetMessageA");
     // GetMessage returns 0 (FALSE) for WM_QUIT regardless of the filter.
-    assert_eq!(r.return_value, 0);
+    assert_eq!(get_message_result.return_value, 0);
     // The returned MSG carries the WM_QUIT and its wParam.
     let mut bytes = [0_u8; 4];
     engine
@@ -1168,15 +1168,15 @@ fn test_get_message_dialog_filter_matches_descendants() {
     let owner = 0x6610_0001_u64;
     let dialog = 0x6610_0002_u64;
     let child = 0x6610_0003_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(owner),
         title: "Owner".to_owned(),
         width: 100,
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(dialog),
         parent_handle: crate::handles::Hwnd::from(owner),
         title: "Dialog".to_owned(),
@@ -1185,7 +1185,7 @@ fn test_get_message_dialog_filter_matches_descendants() {
         height: 60,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(child),
         parent_handle: crate::handles::Hwnd::from(dialog),
         control_kind: Some(crate::user32::controls::ControlClassKind::Button),
@@ -1215,13 +1215,13 @@ fn test_get_message_dialog_filter_matches_descendants() {
     // GetMessageA(msg_va, hWnd=dialog, min=0, max=0): the child's message
     // must match through the dialog's descendant rule.
     write_regs(&mut engine, msg_va, dialog, 0, 0, 0x3000);
-    let r = user32::handle_get_message_a(&mut HandlerContext::new(
+    let get_message_result = user32::handle_get_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetMessageA");
-    assert_eq!(r.return_value, 1);
+    assert_eq!(get_message_result.return_value, 1);
     let mut bytes = [0_u8; 8];
     engine.mem_read(msg_va, &mut bytes).expect("read MSG.hwnd");
     assert_eq!(u64::from_le_bytes(bytes), child);
@@ -1263,13 +1263,13 @@ fn test_empty_queue_yields_while_dialog_open_under_exit_on_idle() {
     // With no dialog open, ExitOnIdle still synthesizes WM_QUIT (regression
     // path) and GetMessage returns 0.
     state.lock_message_queue().dialog_depth = 0;
-    let r = user32::handle_get_message_a(&mut HandlerContext::new(
+    let get_message_result = user32::handle_get_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetMessageA");
-    assert_eq!(r.return_value, 0);
+    assert_eq!(get_message_result.return_value, 0);
 }
 
 #[test]
@@ -1281,13 +1281,13 @@ fn test_get_window_text_length_w_reports_text_length() {
     write_regs(&mut engine, user32::FAKE_WINDOW_HANDLE, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetWindowTextLengthW")
         .expect("GetWindowTextLengthW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetWindowTextLengthW must dispatch");
     assert_eq!(
-        r.return_value, 5,
+        dispatch_result.return_value, 5,
         "\"Hello\" is 5 UTF-16 units excluding the NUL"
     );
 }
@@ -1299,12 +1299,15 @@ fn test_get_window_text_length_w_empty_is_zero() {
     write_regs(&mut engine, user32::FAKE_WINDOW_HANDLE, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetWindowTextLengthW")
         .expect("GetWindowTextLengthW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetWindowTextLengthW must dispatch");
-    assert_eq!(r.return_value, 0, "empty title must report length 0");
+    assert_eq!(
+        dispatch_result.return_value, 0,
+        "empty title must report length 0"
+    );
 }
 
 #[test]
@@ -1314,12 +1317,15 @@ fn test_get_window_text_length_w_unknown_hwnd_is_zero() {
     write_regs(&mut engine, 0x1234, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetWindowTextLengthW")
         .expect("GetWindowTextLengthW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetWindowTextLengthW must dispatch");
-    assert_eq!(r.return_value, 0, "unknown hwnd must report length 0");
+    assert_eq!(
+        dispatch_result.return_value, 0,
+        "unknown hwnd must report length 0"
+    );
 }
 
 #[test]
@@ -1331,13 +1337,13 @@ fn test_get_window_text_length_a_matches_ascii() {
     write_regs(&mut engine, user32::FAKE_WINDOW_HANDLE, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetWindowTextLengthA")
         .expect("GetWindowTextLengthA must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetWindowTextLengthA must dispatch");
     assert_eq!(
-        r.return_value, 5,
+        dispatch_result.return_value, 5,
         "ASCII \"Hello\" is 5 ANSI chars excluding the NUL"
     );
 }
@@ -1352,13 +1358,13 @@ fn test_get_window_text_length_a_counts_cp1252_chars() {
     write_regs(&mut engine, user32::FAKE_WINDOW_HANDLE, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetWindowTextLengthA")
         .expect("GetWindowTextLengthA must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetWindowTextLengthA must dispatch");
     assert_eq!(
-        r.return_value, 4,
+        dispatch_result.return_value, 4,
         "\"café\" is 4 CP1252 chars, not 5 UTF-8 bytes"
     );
 }
@@ -1389,9 +1395,11 @@ fn test_get_monitor_info_w_reports_custom_display_metrics() {
         1
     );
     let read_i32 = |engine: &mut IcedCpu, addr: u64| -> i32 {
-        let mut b = [0_u8; 4];
-        engine.mem_read(addr, &mut b).expect("read MONITORINFO i32");
-        i32::from_le_bytes(b)
+        let mut bytes = [0_u8; 4];
+        engine
+            .mem_read(addr, &mut bytes)
+            .expect("read MONITORINFO i32");
+        i32::from_le_bytes(bytes)
     };
     // MONITORINFO at 0x4000: rcMonitor @+4..20, rcWork @+20..36, dwFlags @36.
     assert_eq!(read_i32(&mut engine, 0x4004), 0, "rcMonitor.left");
@@ -1454,9 +1462,9 @@ fn test_enum_display_settings_w_reports_custom_display_metrics() {
         1
     );
     let read_u32 = |engine: &mut IcedCpu, addr: u64| -> u32 {
-        let mut b = [0_u8; 4];
-        engine.mem_read(addr, &mut b).expect("read DEVMODE u32");
-        u32::from_le_bytes(b)
+        let mut bytes = [0_u8; 4];
+        engine.mem_read(addr, &mut bytes).expect("read DEVMODE u32");
+        u32::from_le_bytes(bytes)
     };
     assert_eq!(read_u32(&mut engine, 0x50AC), 1728, "dmPelsWidth");
     assert_eq!(read_u32(&mut engine, 0x50B0), 1117, "dmPelsHeight");
@@ -1554,11 +1562,11 @@ fn post_thread_message_w_routes_to_the_target_thread_queue() {
         peek_remove(&mut engine, &mut state, msg_va, 0).expect("worker PeekMessage"),
         1
     );
-    let mut b = [0_u8; 4];
+    let mut bytes = [0_u8; 4];
     engine
-        .mem_read(msg_va + 8, &mut b)
+        .mem_read(msg_va + 8, &mut bytes)
         .expect("read MSG.message");
-    assert_eq!(u32::from_le_bytes(b), 0x0100);
+    assert_eq!(u32::from_le_bytes(bytes), 0x0100);
     assert!(
         queued_for(&state, worker).is_empty(),
         "PM_REMOVE dequeued it"
@@ -1597,15 +1605,19 @@ fn post_message_routes_to_the_window_owning_thread_queue() {
         peek_remove(&mut engine, &mut state, msg_va, 0).expect("worker PeekMessage"),
         1
     );
-    let mut b = [0_u8; 4];
+    let mut bytes = [0_u8; 4];
     engine
-        .mem_read(msg_va + 8, &mut b)
+        .mem_read(msg_va + 8, &mut bytes)
         .expect("read MSG.message");
-    assert_eq!(u32::from_le_bytes(b), 0x0111, "WM_COMMAND");
+    assert_eq!(u32::from_le_bytes(bytes), 0x0111, "WM_COMMAND");
     engine
-        .mem_read(msg_va + 16, &mut b)
+        .mem_read(msg_va + 16, &mut bytes)
         .expect("read MSG.wParam");
-    assert_eq!(u32::from_le_bytes(b), 0x1234, "wParam survives the route");
+    assert_eq!(
+        u32::from_le_bytes(bytes),
+        0x1234,
+        "wParam survives the route"
+    );
 }
 
 /// A window with no recorded owner (never a real tid, e.g. a `Default`
@@ -1661,18 +1673,18 @@ fn get_message_only_dequeues_the_calling_thread_queue() {
 
     // Primary's GetMessage takes the primary message (wParam 0xAA)...
     write_regs(&mut engine, msg_va, 0, 0, 0, STACK_TOP);
-    let r = user32::handle_get_message_a(&mut HandlerContext::new(
+    let get_message_result = user32::handle_get_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("primary GetMessageA");
-    assert_eq!(r.return_value, 1);
-    let mut b = [0_u8; 4];
+    assert_eq!(get_message_result.return_value, 1);
+    let mut bytes = [0_u8; 4];
     engine
-        .mem_read(msg_va + 16, &mut b)
+        .mem_read(msg_va + 16, &mut bytes)
         .expect("read MSG.wParam");
-    assert_eq!(u32::from_le_bytes(b), 0xAA, "primary dequeued its own");
+    assert_eq!(u32::from_le_bytes(bytes), 0xAA, "primary dequeued its own");
     assert!(
         queued_for(&state, worker).len() == 1,
         "the worker message is untouched by the primary's GetMessage"
@@ -1681,17 +1693,17 @@ fn get_message_only_dequeues_the_calling_thread_queue() {
     // ...and the worker's GetMessage takes the worker one (wParam 0xBB).
     state.kernel.threads.activate(worker);
     write_regs(&mut engine, msg_va, 0, 0, 0, STACK_TOP);
-    let r = user32::handle_get_message_a(&mut HandlerContext::new(
+    let get_message_result = user32::handle_get_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("worker GetMessageA");
-    assert_eq!(r.return_value, 1);
+    assert_eq!(get_message_result.return_value, 1);
     engine
-        .mem_read(msg_va + 16, &mut b)
+        .mem_read(msg_va + 16, &mut bytes)
         .expect("read MSG.wParam");
-    assert_eq!(u32::from_le_bytes(b), 0xBB, "worker dequeued its own");
+    assert_eq!(u32::from_le_bytes(bytes), 0xBB, "worker dequeued its own");
     assert!(queued_for(&state, worker).is_empty());
 }
 
@@ -1738,20 +1750,31 @@ fn post_quit_message_targets_the_calling_thread_and_bypasses_filters() {
     // The owner thread's GetMessage sees it despite both filters.
     state.kernel.threads.activate(worker);
     write_regs(&mut engine, msg_va, 0xDEAD, 0x0700, 0x0800, STACK_TOP);
-    let r = user32::handle_get_message_a(&mut HandlerContext::new(
+    let get_message_result = user32::handle_get_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("worker GetMessageA");
-    assert_eq!(r.return_value, 0, "GetMessage reports WM_QUIT as FALSE");
-    let mut b = [0_u8; 4];
+    assert_eq!(
+        get_message_result.return_value, 0,
+        "GetMessage reports WM_QUIT as FALSE"
+    );
+    let mut bytes = [0_u8; 4];
     engine
-        .mem_read(msg_va + 8, &mut b)
+        .mem_read(msg_va + 8, &mut bytes)
         .expect("read MSG.message");
-    assert_eq!(u32::from_le_bytes(b), 0x12, "WM_QUIT bypassed the filters");
+    assert_eq!(
+        u32::from_le_bytes(bytes),
+        0x12,
+        "WM_QUIT bypassed the filters"
+    );
     engine
-        .mem_read(msg_va + 16, &mut b)
+        .mem_read(msg_va + 16, &mut bytes)
         .expect("read MSG.wParam");
-    assert_eq!(u32::from_le_bytes(b), 0x2A, "the quit exit code is intact");
+    assert_eq!(
+        u32::from_le_bytes(bytes),
+        0x2A,
+        "the quit exit code is intact"
+    );
 }
