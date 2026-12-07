@@ -100,7 +100,7 @@ fn stack_offset(index: usize) -> Result<u64> {
 /// that needs a narrower type truncates at the call site, where the argument's
 /// declared width is known.
 pub(crate) fn arg(engine: &mut dyn CpuEngine, index: usize) -> Result<u64> {
-    let reg = match index {
+    let arg_reg = match index {
         0 => ArgReg::Rcx,
         1 => ArgReg::Rdx,
         2 => ArgReg::R8,
@@ -114,8 +114,9 @@ pub(crate) fn arg(engine: &mut dyn CpuEngine, index: usize) -> Result<u64> {
                 .with_context(|| format!("failed to read argument {index} from the stack"));
         }
     };
-    reg.read(engine)
-        .with_context(|| format!("failed to read {} for argument {index}", reg.as_str()))
+    arg_reg
+        .read(engine)
+        .with_context(|| format!("failed to read {} for argument {index}", arg_reg.as_str()))
 }
 
 /// [`arg`] for one of the four register arguments, with `api_name` in the error
@@ -126,7 +127,7 @@ pub(crate) fn arg(engine: &mut dyn CpuEngine, index: usize) -> Result<u64> {
 /// wants its own argument name in the error wraps the call in `context`.
 ///
 /// The formatting is lazy — no allocation on the success path.
-pub(crate) fn read_arg(engine: &mut dyn CpuEngine, reg: ArgReg, api_name: &str) -> Result<u64> {
-    arg(engine, reg.index())
-        .with_context(|| format!("failed to read {} for {api_name}", reg.as_str()))
+pub(crate) fn read_arg(engine: &mut dyn CpuEngine, arg_reg: ArgReg, api_name: &str) -> Result<u64> {
+    arg(engine, arg_reg.index())
+        .with_context(|| format!("failed to read {} for {api_name}", arg_reg.as_str()))
 }

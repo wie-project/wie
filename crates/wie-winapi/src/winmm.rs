@@ -150,15 +150,15 @@ impl WinmmState {
     /// (see pump reentrancy rule) — remaining due timers will be returned on
     /// the next poll.
     pub fn pop_due_timers(&mut self, now_tick: u32) -> Vec<DueTimer> {
-        let mut due = Vec::new();
+        let mut due_timers = Vec::new();
         let mut index = 0;
         while index < self.timers.len() {
             let is_due = {
-                let rec = match self.timers.get(index) {
+                let stored_timer = match self.timers.get(index) {
                     Some(r) => r,
                     None => break,
                 };
-                is_due_tick(now_tick, rec.due_tick_ms)
+                is_due_tick(now_tick, stored_timer.due_tick_ms)
             };
             if is_due {
                 let periodic = self.timers.get(index).is_some_and(|r| r.periodic);
@@ -170,15 +170,15 @@ impl WinmmState {
                     .timers
                     .get(index)
                     .map_or(DueTimerKind::TimeEvent, |r| r.kind);
-                due.push(DueTimer {
+                due_timers.push(DueTimer {
                     handle,
                     callback_va,
                     user_data,
                     kind,
                 });
                 if periodic {
-                    if let Some(rec) = self.timers.get_mut(index) {
-                        rec.due_tick_ms = rec.due_tick_ms.wrapping_add(delay);
+                    if let Some(stored_timer) = self.timers.get_mut(index) {
+                        stored_timer.due_tick_ms = stored_timer.due_tick_ms.wrapping_add(delay);
                     }
                     index = index.saturating_add(1);
                 } else if index < self.timers.len() {
@@ -190,7 +190,7 @@ impl WinmmState {
                 index = index.saturating_add(1);
             }
         }
-        due
+        due_timers
     }
 
     /// Pop the next due timer, if any, for `now_tick`.
@@ -200,29 +200,29 @@ impl WinmmState {
     /// (one callback per boundary).
     pub fn pop_next_due_timer(&mut self, now_tick: u32) -> Option<DueTimer> {
         let mut due_index: Option<usize> = None;
-        for (idx, rec) in self.timers.iter().enumerate() {
-            if is_due_tick(now_tick, rec.due_tick_ms) {
+        for (idx, stored_timer) in self.timers.iter().enumerate() {
+            if is_due_tick(now_tick, stored_timer.due_tick_ms) {
                 due_index = Some(idx);
                 break;
             }
         }
         let idx = due_index?;
-        let rec = self.timers.get(idx)?.clone();
+        let stored_timer = self.timers.get(idx)?.clone();
         // Clone fields before mutation.
-        let due = DueTimer {
-            handle: rec.handle,
-            callback_va: rec.callback_va,
-            user_data: rec.user_data,
-            kind: rec.kind,
+        let due_timer = DueTimer {
+            handle: stored_timer.handle,
+            callback_va: stored_timer.callback_va,
+            user_data: stored_timer.user_data,
+            kind: stored_timer.kind,
         };
-        if rec.periodic {
+        if stored_timer.periodic {
             if let Some(slot) = self.timers.get_mut(idx) {
-                slot.due_tick_ms = slot.due_tick_ms.wrapping_add(rec.delay_ms);
+                slot.due_tick_ms = slot.due_tick_ms.wrapping_add(stored_timer.delay_ms);
             }
         } else if idx < self.timers.len() {
             self.timers.remove(idx);
         }
-        Some(due)
+        Some(due_timer)
     }
 }
 
@@ -661,8 +661,8 @@ fn ack_no_error(ctx: &mut HandlerContext<'_>, n_args: u32) -> Result<WinApiHandl
 /// The fake device needs no teardown; always `MMSYSERR_NOERROR`.
 pub fn handle_wave_out_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let state = &mut *ctx.state;
-    let hwo = ctx.engine.read_rcx()?;
-    state.winmm().reset_wave_out(hwo);
+    let wave_out = ctx.engine.read_rcx()?;
+    state.winmm().reset_wave_out(wave_out);
     ctx.finish(MMSYSERR_NOERROR)
 }
 
@@ -715,7 +715,7 @@ pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let hwo = engine
+    let wave_out = engine
         .read_rcx()
         .context("failed to read RCX for waveOutWrite")?;
     let header_va = engine
@@ -743,13 +743,13 @@ pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let data_va = u64::from_le_bytes(lp_bytes);
 
     // Sink the PCM (bounded) for verification / a future host audio backend.
-    let mut pcm = vec![0_u8; usize::try_from(u64::from(buffer_length)).unwrap_or(0)];
+    let mut pcm_buffer = vec![0_u8; usize::try_from(u64::from(buffer_length)).unwrap_or(0)];
     if data_va != 0 {
         engine
-            .mem_read(data_va, &mut pcm)
+            .mem_read(data_va, &mut pcm_buffer)
             .context("failed to read WAVEHDR.lpData contents")?;
     }
-    state.winmm().push_playback_bytes(&pcm);
+    state.winmm().push_playback_bytes(&pcm_buffer);
 
     // Mark the header DONE (and not INQUEUE) — the polling-guest contract.
     let mut flags_bytes = [0_u8; 4];
@@ -771,17 +771,20 @@ pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     // Window -> MM_WOM_DONE posted to the HWND, Event -> event set).
     if state
         .winmm()
-        .wave_out_record(hwo)
+        .wave_out_record(wave_out)
         .is_some_and(|(_, _, _, callback_kind)| {
             WaveOutCallbackKind::from_fdw_open(callback_kind) != WaveOutCallbackKind::Null
         })
     {
-        let format = state.winmm().wave_out_format(hwo).unwrap_or(WaveFormat {
-            channels: 2,
-            samples_per_sec: 44_100,
-            block_align: 4,
-            bits_per_sample: 16,
-        });
+        let format = state
+            .winmm()
+            .wave_out_format(wave_out)
+            .unwrap_or(WaveFormat {
+                channels: 2,
+                samples_per_sec: 44_100,
+                block_align: 4,
+                bits_per_sample: 16,
+            });
         let block_align = u64::from(format.block_align.max(1));
         let frames = u64::from(buffer_length) / block_align;
         let duration_ms =
@@ -789,7 +792,9 @@ pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
                 .unwrap_or(0);
         let now = u32::try_from(crate::kernel32::clock::tick_count_32() & u64::from(u32::MAX))
             .unwrap_or(0);
-        state.winmm().queue_wave_out_done(hwo, duration_ms, now);
+        state
+            .winmm()
+            .queue_wave_out_done(wave_out, duration_ms, now);
     }
 
     ctx.finish(MMSYSERR_NOERROR)
@@ -834,18 +839,18 @@ pub fn handle_wave_out_get_dev_caps_w(ctx: &mut HandlerContext<'_>) -> Result<Wi
     }
     // WAVEOUTCAPSW (84 bytes): wMid@0, wPid@2, vDriverVersion@4, dwFormats@8,
     // wChannels@12, wReserved1@14, dwSupport@16, wszPname[32]@20.
-    let mut buf = [0_u8; 84];
-    buf[8..12].copy_from_slice(&0xFFFF_u32.to_le_bytes()); // all WAVE_FORMAT_* bits
-    buf[12..14].copy_from_slice(&2_u16.to_le_bytes()); // stereo
+    let mut caps = [0_u8; 84];
+    caps[8..12].copy_from_slice(&0xFFFF_u32.to_le_bytes()); // all WAVE_FORMAT_* bits
+    caps[12..14].copy_from_slice(&2_u16.to_le_bytes()); // stereo
     let name = "WIE Virtual Audio";
     for (i, b) in name.encode_utf16().enumerate() {
-        let off = 20 + i * 2;
-        if off + 2 <= buf.len() {
-            buf[off..off + 2].copy_from_slice(&b.to_le_bytes());
+        let offset = 20 + i * 2;
+        if offset + 2 <= caps.len() {
+            caps[offset..offset + 2].copy_from_slice(&b.to_le_bytes());
         }
     }
     engine
-        .mem_write(caps_va, &buf)
+        .mem_write(caps_va, &caps)
         .context("failed to write WAVEOUTCAPSW")?;
     ctx.finish(MMSYSERR_NOERROR)
 }
@@ -887,7 +892,7 @@ fn mmsys_error_text(error_code: u64) -> &'static str {
 /// error text and write it with `write` (UTF-16 vs ANSI).
 fn get_error_text(
     ctx: &mut HandlerContext<'_>,
-    api: &str,
+    api_name: &str,
     write: fn(&mut dyn wie_cpu::CpuEngine, u64, usize, &str) -> anyhow::Result<usize>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -901,7 +906,7 @@ fn get_error_text(
             usize::try_from(text_len).unwrap_or(0),
             mmsys_error_text(error_code),
         )
-        .with_context(|| format!("failed to write {api} buffer"))?;
+        .with_context(|| format!("failed to write {api_name} buffer"))?;
     }
     ctx.finish(MMSYSERR_NOERROR)
 }
@@ -934,8 +939,8 @@ pub fn handle_midi_out_get_error_text_a(
 /// reset is a no-op like `waveOutWrite`.
 pub fn handle_wave_out_reset(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let state = &mut *ctx.state;
-    let hwo = ctx.engine.read_rcx()?;
-    state.winmm().reset_wave_out(hwo);
+    let wave_out = ctx.engine.read_rcx()?;
+    state.winmm().reset_wave_out(wave_out);
     ctx.finish(MMSYSERR_NOERROR)
 }
 
