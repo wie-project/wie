@@ -354,7 +354,7 @@ pub fn handle_get_module_file_name_w(ctx: &mut HandlerContext<'_>) -> Result<Win
 }
 /// Shared body of `LoadLibraryA` / `LoadLibraryW` — real DLL loading.
 fn load_library(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
-    crate::dll_lifecycle::lock(ctx)?;
+    crate::dll_lifecycle::acquire_loader_lock(ctx)?;
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let environment = ctx.environment;
@@ -563,7 +563,7 @@ fn lookup_export(
 pub fn handle_resolve_delay_loaded_api(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    crate::dll_lifecycle::lock(ctx)?;
+    crate::dll_lifecycle::acquire_loader_lock(ctx)?;
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let environment = ctx.environment;
@@ -668,7 +668,7 @@ pub fn handle_resolve_delay_loaded_api(
 /// The file handle is ignored; of the flags, only those that suppress
 /// `DllMain` have an effect.
 fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
-    crate::dll_lifecycle::lock(ctx)?;
+    crate::dll_lifecycle::acquire_loader_lock(ctx)?;
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let environment = ctx.environment;
