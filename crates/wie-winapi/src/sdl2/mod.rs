@@ -337,10 +337,10 @@ pub fn report_lines() -> Vec<String> {
             SHADOWED.load(Ordering::Relaxed)
         ));
     }
-    let rebuilt = TABLE_REBUILDS.load(Ordering::Relaxed);
-    if rebuilt > 0 {
+    let rebuilt_count = TABLE_REBUILDS.load(Ordering::Relaxed);
+    if rebuilt_count > 0 {
         lines.push(format!(
-            "sdl2_palette_tables: {rebuilt} rebuilt in place \
+            "sdl2_palette_tables: {rebuilt_count} rebuilt in place \
              (Map1toN reimplemented host-side; SDL's own rebuild skipped)"
         ));
     }

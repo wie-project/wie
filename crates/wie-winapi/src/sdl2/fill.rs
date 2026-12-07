@@ -78,7 +78,7 @@ fn fill_rect(
     let row_bytes = width * bpp;
     let row_stride = i64::from(surface.pitch);
     // `pixels = dst->pixels + rect->y * dst->pitch + rect->x * BytesPerPixel`
-    let start = i64::from(rect.y)
+    let rect_offset = i64::from(rect.y)
         .checked_mul(row_stride)
         .and_then(|y| {
             i64::from(rect.x)
@@ -88,7 +88,7 @@ fn fill_rect(
         .context("fill offset overflow")?;
     let base = surface
         .pixels
-        .checked_add_signed(start)
+        .checked_add_signed(rect_offset)
         .context("fill base address overflow")?;
     for row in 0..height {
         let delta = row_stride
@@ -169,9 +169,9 @@ fn fill_rects(
         // "Unsupported pixel format" for any other width.
         return Ok(None);
     };
-    for index in 0..count.max(0) {
+    for rect_index in 0..count.max(0) {
         let rect_va = rects_va
-            .checked_add(u64::try_from(index).unwrap_or(0) * 8)
+            .checked_add(u64::try_from(rect_index).unwrap_or(0) * 8)
             .context("fill rect list address overflow")?;
         let rect = read_rect(engine, rect_va)?;
         let Some(clipped) = intersect_rect(rect, surface.clip_rect) else {
