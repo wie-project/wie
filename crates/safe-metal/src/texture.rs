@@ -1,8 +1,38 @@
 //! Textures and pixel formats.
+//!
+//! Everything Metal would otherwise trust is checked here: dimensions against
+//! the Apple GPU limit, mip counts against the size of the base level, usage
+//! against storage mode, and every CPU copy against the region of the mip level
+//! it addresses.
+
+use std::ffi::c_void;
+use std::fmt;
+use std::ops::BitOr;
+use std::ptr::NonNull;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLPixelFormat, MTLTexture};
+use objc2_metal::{
+    MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLStorageMode, MTLTexture,
+    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+};
+
+use crate::device::Device;
+use crate::error::{Error, Result, check_range};
+
+/// The largest width or height a 2D texture may have on Apple Silicon.
+///
+/// The limit is Apple's: the *Metal Feature Set Tables* give a maximum 2D
+/// texture dimension of 16384 for the Apple7 and later GPU families, which is
+/// every Apple Silicon GPU. Array layers, 3D depth and cube faces have separate
+/// limits; none of them are used by a 2D renderer.
+pub const MAX_TEXTURE_DIMENSION_2D: u32 = 16384;
+
+/// The largest sample count a multisampled 2D texture may use on Apple Silicon.
+pub const MAX_SAMPLE_COUNT: u32 = 8;
+
+/// Width and height in pixels of one block of a block-compressed format.
+const BC_BLOCK: u32 = 4;
 
 /// The pixel formats this crate supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +74,351 @@ impl PixelFormat {
     pub fn has_stencil(self) -> bool {
         matches!(self, Self::Depth32FloatStencil8)
     }
+
+    /// Bytes in one pixel of an uncompressed format, `None` for a
+    /// block-compressed one.
+    ///
+    /// `Depth32FloatStencil8` reports 4 because its depth plane is one 32-bit
+    /// value per pixel; the 8-bit stencil is a separate aspect that a CPU copy
+    /// of the combined format does not address.
+    pub fn bytes_per_pixel(self) -> Option<u32> {
+        match self {
+            Self::Bgra8Unorm
+            | Self::Rgba8Unorm
+            | Self::Depth32Float
+            | Self::Depth32FloatStencil8 => Some(4),
+            Self::B5G6R5Unorm => Some(2),
+            Self::R8Unorm => Some(1),
+            Self::Bc1Rgba | Self::Bc2Rgba | Self::Bc3Rgba => None,
+        }
+    }
+
+    /// Bytes in one compressed block, `None` for an uncompressed format.
+    pub fn bytes_per_block(self) -> Option<u32> {
+        match self {
+            Self::Bc1Rgba => Some(8),
+            Self::Bc2Rgba | Self::Bc3Rgba => Some(16),
+            _ => None,
+        }
+    }
+
+    /// Width and height in pixels of one compressed block, `None` for an
+    /// uncompressed format.
+    ///
+    /// Every BC format this crate exposes uses 4x4 blocks.
+    pub fn block_dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Bc1Rgba | Self::Bc2Rgba | Self::Bc3Rgba => Some((BC_BLOCK, BC_BLOCK)),
+            _ => None,
+        }
+    }
+
+    /// Whether pixels are stored as compressed blocks.
+    pub fn is_compressed(self) -> bool {
+        self.bytes_per_block().is_some()
+    }
+
+    /// The narrowest row Metal accepts for `width` pixels of this format.
+    ///
+    /// A compressed row is a whole number of blocks: `width` is rounded up to
+    /// the block width and multiplied by the block size, so a 5-pixel-wide BC1
+    /// row still costs 16 bytes.
+    pub fn min_bytes_per_row(self, width: u32) -> u32 {
+        self.row_layout(width, 1).0
+    }
+
+    /// `(bytes per row, rows)` Metal reads or writes for a `width`×`height`
+    /// region of this format.
+    ///
+    /// For compressed formats the width rounds up to the block width and the
+    /// height to the block height, because a partial block still occupies a
+    /// whole block in memory.
+    fn row_layout(self, width: u32, height: u32) -> (u32, u32) {
+        match (self.block_dimensions(), self.bytes_per_block()) {
+            (Some((block_w, block_h)), Some(block_bytes)) => (
+                width.div_ceil(block_w).saturating_mul(block_bytes),
+                height.div_ceil(block_h),
+            ),
+            _ => (
+                width.saturating_mul(self.bytes_per_pixel().unwrap_or(0)),
+                height,
+            ),
+        }
+    }
+}
+
+/// Where a texture's memory lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StorageMode {
+    /// CPU and GPU both address the same memory; CPU copies are allowed.
+    Shared,
+    /// GPU-only memory. Faster for anything the CPU does not read back.
+    Private,
+    /// On-chip memory that exists only while a render pass is open. The texture
+    /// is unreadable and undefined between passes.
+    Memoryless,
+}
+
+/// What a texture may be used for, as a bit set.
+///
+/// Hand-written rather than pulled from a bitflags crate: the four combinations
+/// a D3D9/OpenGL-style renderer needs are all this crate will ever pass to
+/// Metal. The bit values match `MTLTextureUsage` so the conversion is a widen.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TextureUsage(u16);
+
+impl TextureUsage {
+    /// No usage declared. Metal validates this as "unknown" and infers it.
+    pub const NONE: Self = Self(0);
+    /// Read from a shader (texture sampling).
+    pub const SHADER_READ: Self = Self(0x0001);
+    /// Written from a shader (image store, compute write).
+    pub const SHADER_WRITE: Self = Self(0x0002);
+    /// Usable as a colour, depth or stencil render target.
+    pub const RENDER_TARGET: Self = Self(0x0004);
+    /// Usable as the source of a pixel-format view.
+    pub const PIXEL_FORMAT_VIEW: Self = Self(0x0010);
+
+    /// Whether every bit of `other` is present in `self`.
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether no usage bit is set.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Add `other`'s bits to this set.
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// The raw `MTLTextureUsage` bits.
+    pub fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// The matching Metal bit set.
+    pub(crate) fn to_mtl(self) -> MTLTextureUsage {
+        MTLTextureUsage::from_bits_truncate(usize::from(self.0))
+    }
+}
+
+impl BitOr for TextureUsage {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl fmt::Debug for TextureUsage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names = Vec::new();
+        for (flag, name) in [
+            (Self::SHADER_READ, "SHADER_READ"),
+            (Self::SHADER_WRITE, "SHADER_WRITE"),
+            (Self::RENDER_TARGET, "RENDER_TARGET"),
+            (Self::PIXEL_FORMAT_VIEW, "PIXEL_FORMAT_VIEW"),
+        ] {
+            if self.contains(flag) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            return f.write_str("TextureUsage(NONE)");
+        }
+        write!(f, "TextureUsage({})", names.join(" | "))
+    }
+}
+
+/// Everything [`Texture::new`] needs, with the checks that keep the numbers
+/// inside what Metal accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureDescriptor {
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    format: PixelFormat,
+    storage: StorageMode,
+    usage: TextureUsage,
+    sample_count: u32,
+}
+
+impl TextureDescriptor {
+    /// A single-level, single-sample, shared-storage texture readable from a
+    /// shader.
+    pub fn new(width: u32, height: u32, format: PixelFormat) -> Self {
+        Self {
+            width,
+            height,
+            mip_levels: 1,
+            format,
+            storage: StorageMode::Shared,
+            usage: TextureUsage::SHADER_READ,
+            sample_count: 1,
+        }
+    }
+
+    /// Number of mip levels, including the base level.
+    pub fn with_mip_levels(mut self, mip_levels: u32) -> Self {
+        self.mip_levels = mip_levels;
+        self
+    }
+
+    /// Where the texture's memory lives.
+    pub fn with_storage_mode(mut self, storage: StorageMode) -> Self {
+        self.storage = storage;
+        self
+    }
+
+    /// What the texture may be used for.
+    pub fn with_usage(mut self, usage: TextureUsage) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    /// Samples per pixel; 1 for a non-multisampled texture.
+    pub fn with_sample_count(mut self, sample_count: u32) -> Self {
+        self.sample_count = sample_count;
+        self
+    }
+
+    /// Width in pixels of mip level 0.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels of mip level 0.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Number of mip levels.
+    pub fn mip_levels(&self) -> u32 {
+        self.mip_levels
+    }
+
+    /// Pixel format.
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// Where the texture's memory lives.
+    pub fn storage_mode(&self) -> StorageMode {
+        self.storage
+    }
+
+    /// Declared usage bits.
+    pub fn usage(&self) -> TextureUsage {
+        self.usage
+    }
+
+    /// Samples per pixel.
+    pub fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// Check every field against Metal's documented limits.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a combination Metal would reject or
+    /// silently mis-handle, [`Error::Unsupported`] for a size above what Apple
+    /// Silicon GPUs accept.
+    pub fn validate(&self) -> Result<()> {
+        if self.width == 0 || self.height == 0 {
+            return Err(Error::InvalidArgument(
+                "texture width and height must be at least 1",
+            ));
+        }
+        if self.width > MAX_TEXTURE_DIMENSION_2D || self.height > MAX_TEXTURE_DIMENSION_2D {
+            return Err(Error::Unsupported(
+                "2D texture dimension exceeds the Apple GPU limit of 16384",
+            ));
+        }
+        if self.sample_count == 0
+            || self.sample_count > MAX_SAMPLE_COUNT
+            || !self.sample_count.is_power_of_two()
+        {
+            return Err(Error::InvalidArgument(
+                "texture sample count must be 1, 2, 4 or 8",
+            ));
+        }
+        let levels = max_mip_levels(self.width, self.height);
+        if self.mip_levels == 0 || self.mip_levels > levels {
+            return Err(Error::InvalidArgument(
+                "mip level count exceeds floor(log2(max(width, height))) + 1",
+            ));
+        }
+        if self.format.is_depth() && !self.usage.contains(TextureUsage::RENDER_TARGET) {
+            return Err(Error::InvalidArgument(
+                "depth and stencil formats need RENDER_TARGET usage",
+            ));
+        }
+        if self.storage == StorageMode::Memoryless {
+            if !self.usage.contains(TextureUsage::RENDER_TARGET) {
+                return Err(Error::InvalidArgument(
+                    "memoryless textures must be render targets",
+                ));
+            }
+            if self.usage.contains(TextureUsage::SHADER_READ) {
+                return Err(Error::InvalidArgument(
+                    "memoryless textures cannot be shader-read",
+                ));
+            }
+        }
+        if self.format.is_compressed() {
+            if self.storage == StorageMode::Memoryless {
+                return Err(Error::InvalidArgument(
+                    "block-compressed textures need shared or private storage",
+                ));
+            }
+            if self.sample_count > 1 {
+                return Err(Error::InvalidArgument(
+                    "block-compressed textures cannot be multisampled",
+                ));
+            }
+        }
+        if self.sample_count > 1 {
+            if self.mip_levels != 1 {
+                return Err(Error::InvalidArgument(
+                    "multisampled textures have exactly one mip level",
+                ));
+            }
+            if self.storage == StorageMode::Shared {
+                return Err(Error::InvalidArgument(
+                    "multisampled textures cannot use shared storage",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The largest mip level count `width`×`height` supports:
+/// `floor(log2(max(width, height))) + 1`.
+fn max_mip_levels(width: u32, height: u32) -> u32 {
+    let largest = width.max(height);
+    u32::BITS - largest.leading_zeros()
+}
+
+/// `value` rounded up to the next multiple of `multiple`.
+fn round_up(value: u32, multiple: u32) -> u32 {
+    if multiple <= 1 {
+        return value;
+    }
+    value.div_ceil(multiple).saturating_mul(multiple)
+}
+
+/// A `u32` as Metal's `NSUInteger`.
+///
+/// `usize` is 64-bit on every Apple target, so this cannot fail there; the
+/// checked conversion keeps a 32-bit target from truncating silently.
+fn ns(value: u32) -> Result<usize> {
+    usize::try_from(value).map_err(|_| Error::Unsupported("value does not fit in NSUInteger"))
 }
 
 /// A GPU texture. Size and format are cached so bounds checks need no Metal
@@ -54,9 +429,78 @@ pub struct Texture {
     pub(crate) height: u32,
     pub(crate) format: PixelFormat,
     pub(crate) mip_levels: u32,
+    /// Cached so CPU access to a GPU-only texture is rejected without asking
+    /// Metal.
+    pub(crate) storage: StorageMode,
 }
 
 impl Texture {
+    /// Create the texture `desc` describes.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`TextureDescriptor::validate`] reports, or
+    /// [`Error::Creation`] when Metal refuses the descriptor anyway.
+    #[expect(
+        unsafe_code,
+        reason = "MTLTextureDescriptor's dimension setters are unsafe in objc2-metal; the values they receive are validated above"
+    )]
+    pub fn new(device: &Device, desc: &TextureDescriptor) -> Result<Self> {
+        desc.validate()?;
+        let raw_desc = MTLTextureDescriptor::new();
+        raw_desc.setTextureType(texture_type(desc.sample_count));
+        raw_desc.setPixelFormat(desc.format.to_mtl());
+        raw_desc.setStorageMode(mtl_storage(desc.storage));
+        raw_desc.setUsage(desc.usage.to_mtl());
+        // SAFETY: `validate` bounded all four values to what Metal documents:
+        // dimensions 1..=16384, mip levels <= floor(log2(max(width, height)))+1,
+        // a sample count in {1, 2, 4, 8}. The setters are unsafe only because
+        // Metal trusts the numbers unchecked.
+        unsafe {
+            raw_desc.setWidth(ns(desc.width)?);
+            raw_desc.setHeight(ns(desc.height)?);
+            raw_desc.setMipmapLevelCount(ns(desc.mip_levels)?);
+            raw_desc.setSampleCount(ns(desc.sample_count)?);
+        }
+        let raw = device
+            .raw()
+            .newTextureWithDescriptor(&raw_desc)
+            .ok_or(Error::Creation("texture"))?;
+        Ok(Self {
+            raw,
+            width: desc.width,
+            height: desc.height,
+            format: desc.format,
+            mip_levels: desc.mip_levels,
+            storage: desc.storage,
+        })
+    }
+
+    /// Take ownership of an already-created Metal texture, caching what bounds
+    /// checks need.
+    ///
+    /// `width`, `height` and `format` must describe the texture Metal actually
+    /// created, or the checks built on them protect nothing. Sibling modules
+    /// call this after `newTextureWithDescriptor:`, which is the only other way
+    /// to obtain one.
+    pub(crate) fn wrap(
+        raw: Retained<ProtocolObject<dyn MTLTexture>>,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        mip_levels: u32,
+        storage: StorageMode,
+    ) -> Self {
+        Self {
+            raw,
+            width,
+            height,
+            format,
+            mip_levels,
+            storage,
+        }
+    }
+
     /// The underlying Metal object, for sibling modules.
     pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLTexture> {
         &self.raw
@@ -80,5 +524,571 @@ impl Texture {
     /// Number of mip levels.
     pub fn mip_levels(&self) -> u32 {
         self.mip_levels
+    }
+
+    /// Where this texture's memory lives.
+    pub fn storage_mode(&self) -> StorageMode {
+        self.storage
+    }
+
+    /// Whether the CPU can read and write this texture.
+    pub fn is_cpu_visible(&self) -> bool {
+        self.storage == StorageMode::Shared
+    }
+
+    /// Width and height in pixels of mip level `mip`, or `None` when the level
+    /// does not exist.
+    ///
+    /// Each level is half the previous one, rounded down, never smaller than 1.
+    pub fn mip_dimensions(&self, mip: u32) -> Option<(u32, u32)> {
+        if mip >= self.mip_levels {
+            return None;
+        }
+        Some(((self.width >> mip).max(1), (self.height >> mip).max(1)))
+    }
+
+    /// Copy `bytes` into a region of mip level `mip`.
+    ///
+    /// `bytes_per_row` is the distance between the start of consecutive rows in
+    /// `bytes`; it may exceed the format minimum. For a block-compressed format
+    /// it is the distance between block rows, and `x`, `y`, `width` and
+    /// `height` are in pixels with `x` and `y` on a block boundary.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfBounds`] when the region leaves its mip level or the slice
+    /// is too short for `bytes_per_row` rows, [`Error::InvalidArgument`] when
+    /// the texture is not shared-storage, the row stride is below the format
+    /// minimum, or a compressed region starts mid-block.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the argument list is the region Metal's replaceRegion takes"
+    )]
+    #[expect(
+        unsafe_code,
+        reason = "MTLTexture::replaceRegion is unsafe in objc2-metal; the region and slice are validated before the call"
+    )]
+    pub fn replace_region(
+        &self,
+        mip: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        bytes_per_row: u32,
+    ) -> Result<()> {
+        let region = self.check_region(
+            "texture upload",
+            mip,
+            x,
+            y,
+            width,
+            height,
+            bytes_per_row,
+            bytes.len(),
+        )?;
+        let Some(source) = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>()) else {
+            return Err(Error::InvalidArgument("texture upload buffer is empty"));
+        };
+        let level = ns(mip)?;
+        let stride = ns(bytes_per_row)?;
+        // SAFETY: `check_region` bounded the whole region to mip `level` and
+        // proved `bytes` holds `stride * rows` readable bytes, which is exactly
+        // the range `replaceRegion` copies from.
+        unsafe {
+            self.raw
+                .replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, level, source, stride);
+        }
+        Ok(())
+    }
+
+    /// Copy a region of mip level `mip` into `bytes`, using `bytes_per_row` as
+    /// the distance between consecutive rows of `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Texture::replace_region`], with the same region rules.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the argument list is the region Metal's getBytes takes"
+    )]
+    #[expect(
+        unsafe_code,
+        reason = "MTLTexture::getBytes is unsafe in objc2-metal; the region and slice are validated before the call"
+    )]
+    pub fn get_bytes(
+        &self,
+        mip: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        bytes: &mut [u8],
+        bytes_per_row: u32,
+    ) -> Result<()> {
+        let region = self.check_region(
+            "texture readback",
+            mip,
+            x,
+            y,
+            width,
+            height,
+            bytes_per_row,
+            bytes.len(),
+        )?;
+        let Some(destination) = NonNull::new(bytes.as_mut_ptr().cast::<c_void>()) else {
+            return Err(Error::InvalidArgument("texture readback buffer is empty"));
+        };
+        let level = ns(mip)?;
+        let stride = ns(bytes_per_row)?;
+        // SAFETY: `check_region` bounded the whole region to mip `level` and
+        // proved `bytes` holds `stride * rows` writable bytes, which is exactly
+        // the range `getBytes` writes.
+        unsafe {
+            self.raw.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                destination,
+                stride,
+                region,
+                level,
+            );
+        }
+        Ok(())
+    }
+
+    /// Validate a CPU copy region and describe it the way Metal wants it.
+    ///
+    /// Checks storage mode, the mip level, both region axes, the row stride and
+    /// the slice length, so the caller can hand the region straight to Metal.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a texture region is six scalars by definition, the same way Metal's own copy methods take them"
+    )]
+    fn check_region(
+        &self,
+        what: &'static str,
+        mip: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+        byte_len: usize,
+    ) -> Result<MTLRegion> {
+        if !self.is_cpu_visible() {
+            return Err(Error::InvalidArgument(
+                "only shared-storage textures are CPU-visible",
+            ));
+        }
+        let Some((mip_width, mip_height)) = self.mip_dimensions(mip) else {
+            return Err(Error::OutOfBounds {
+                what: "texture mip level",
+                start: u64::from(mip),
+                len: 1,
+                limit: u64::from(self.mip_levels),
+            });
+        };
+        if width == 0 || height == 0 {
+            return Err(Error::InvalidArgument(
+                "texture region must be at least 1x1",
+            ));
+        }
+        // A compressed region covers whole blocks, so a level whose size is not
+        // a multiple of the block size is addressed up to its covering blocks.
+        let (limit_width, limit_height, width, height) = match self.format.block_dimensions() {
+            Some((block_w, block_h)) => {
+                if !x.is_multiple_of(block_w) || !y.is_multiple_of(block_h) {
+                    return Err(Error::InvalidArgument(
+                        "compressed texture regions must start on a block boundary",
+                    ));
+                }
+                (
+                    round_up(mip_width, block_w),
+                    round_up(mip_height, block_h),
+                    round_up(width, block_w),
+                    round_up(height, block_h),
+                )
+            }
+            None => (mip_width, mip_height, width, height),
+        };
+        check_range(
+            "texture region x",
+            u64::from(x),
+            u64::from(width),
+            u64::from(limit_width),
+        )?;
+        check_range(
+            "texture region y",
+            u64::from(y),
+            u64::from(height),
+            u64::from(limit_height),
+        )?;
+        let row_bytes = self.format.min_bytes_per_row(width);
+        if bytes_per_row < row_bytes {
+            return Err(Error::InvalidArgument(
+                "bytes per row is below the format minimum for the region width",
+            ));
+        }
+        let rows = self.format.row_layout(width, height).1;
+        let needed = u64::from(bytes_per_row).saturating_mul(u64::from(rows));
+        check_range(what, 0, needed, u64::try_from(byte_len).unwrap_or(u64::MAX))?;
+        Ok(MTLRegion {
+            origin: MTLOrigin {
+                x: ns(x)?,
+                y: ns(y)?,
+                z: 0,
+            },
+            size: MTLSize {
+                width: ns(width)?,
+                height: ns(height)?,
+                depth: 1,
+            },
+        })
+    }
+}
+
+/// The Metal texture type for a sample count: multisampled 2D, or plain 2D.
+fn texture_type(sample_count: u32) -> MTLTextureType {
+    if sample_count > 1 {
+        MTLTextureType::Type2DMultisample
+    } else {
+        MTLTextureType::Type2D
+    }
+}
+
+/// The Metal storage mode matching `storage`.
+fn mtl_storage(storage: StorageMode) -> MTLStorageMode {
+    match storage {
+        StorageMode::Shared => MTLStorageMode::Shared,
+        StorageMode::Private => MTLStorageMode::Private,
+        StorageMode::Memoryless => MTLStorageMode::Memoryless,
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "objc2-metal's protocol objects carry no Send, so the documented thread safety of MTLTexture has to be asserted here"
+)]
+// SAFETY: Apple documents `MTLTexture` as safe to use from any thread, and this
+// type is a retained handle plus plain cached numbers — no interior mutability
+// of its own. Moving one between threads moves a reference count.
+unsafe impl Send for Texture {}
+
+#[expect(
+    unsafe_code,
+    reason = "objc2-metal's protocol objects carry no Sync, so the documented thread safety of MTLTexture has to be asserted here"
+)]
+// SAFETY: as above. Every method takes `&self` and either reads the cached
+// numbers or calls a documented thread-safe Metal method.
+unsafe impl Sync for Texture {}
+
+impl fmt::Debug for Texture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Texture")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("format", &self.format)
+            .field("mip_levels", &self.mip_levels)
+            .field("storage", &self.storage)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The system device, or `None` on a machine without Metal so the test can
+    /// skip instead of failing.
+    fn device() -> Option<Device> {
+        Device::system_default().ok()
+    }
+
+    #[test]
+    fn width_and_height_stay_inside_the_apple_gpu_limit() {
+        for (width, height) in [(0, 4), (4, 0)] {
+            assert!(
+                matches!(
+                    TextureDescriptor::new(width, height, PixelFormat::Bgra8Unorm).validate(),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{width}x{height} has no pixels"
+            );
+        }
+        assert!(matches!(
+            TextureDescriptor::new(MAX_TEXTURE_DIMENSION_2D + 1, 4, PixelFormat::Bgra8Unorm)
+                .validate(),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(
+            TextureDescriptor::new(MAX_TEXTURE_DIMENSION_2D, 4, PixelFormat::Bgra8Unorm)
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn mip_levels_are_capped_by_the_base_size() {
+        let levels = |count: u32| {
+            TextureDescriptor::new(64, 32, PixelFormat::Bgra8Unorm)
+                .with_mip_levels(count)
+                .validate()
+        };
+        // 64x32 supports floor(log2(64)) + 1 = 7 levels.
+        assert!(levels(1).is_ok());
+        assert!(levels(7).is_ok());
+        assert!(matches!(levels(8), Err(Error::InvalidArgument(_))));
+        assert!(matches!(levels(0), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn memoryless_needs_a_render_target_and_no_shader_read() {
+        let memoryless = |usage: TextureUsage| {
+            TextureDescriptor::new(16, 16, PixelFormat::Bgra8Unorm)
+                .with_storage_mode(StorageMode::Memoryless)
+                .with_usage(usage)
+                .validate()
+        };
+        assert!(matches!(
+            memoryless(TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            memoryless(TextureUsage::SHADER_WRITE),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(memoryless(TextureUsage::RENDER_TARGET).is_ok());
+    }
+
+    #[test]
+    fn depth_formats_need_render_target_usage() {
+        let depth = |usage: TextureUsage| {
+            TextureDescriptor::new(16, 16, PixelFormat::Depth32Float)
+                .with_usage(usage)
+                .validate()
+        };
+        assert!(matches!(
+            depth(TextureUsage::SHADER_READ),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(depth(TextureUsage::RENDER_TARGET).is_ok());
+        assert!(matches!(
+            TextureDescriptor::new(16, 16, PixelFormat::Depth32FloatStencil8)
+                .with_usage(TextureUsage::SHADER_WRITE)
+                .validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn sample_counts_are_restricted_to_the_apple_set() {
+        let samples = |count: u32| {
+            TextureDescriptor::new(16, 16, PixelFormat::Bgra8Unorm)
+                .with_storage_mode(StorageMode::Private)
+                .with_usage(TextureUsage::RENDER_TARGET)
+                .with_sample_count(count)
+                .validate()
+        };
+        assert!(samples(1).is_ok());
+        assert!(samples(2).is_ok());
+        assert!(samples(4).is_ok());
+        assert!(samples(8).is_ok());
+        assert!(matches!(samples(3), Err(Error::InvalidArgument(_))));
+        assert!(matches!(samples(16), Err(Error::InvalidArgument(_))));
+        assert!(matches!(samples(0), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn compressed_formats_reject_memoryless_and_multisampling() {
+        assert!(matches!(
+            TextureDescriptor::new(16, 16, PixelFormat::Bc1Rgba)
+                .with_storage_mode(StorageMode::Memoryless)
+                .with_usage(TextureUsage::RENDER_TARGET)
+                .validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            TextureDescriptor::new(16, 16, PixelFormat::Bc3Rgba)
+                .with_storage_mode(StorageMode::Private)
+                .with_usage(TextureUsage::RENDER_TARGET)
+                .with_sample_count(4)
+                .validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(
+            TextureDescriptor::new(16, 16, PixelFormat::Bc2Rgba)
+                .with_storage_mode(StorageMode::Shared)
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn row_layout_follows_the_pixel_format() {
+        assert_eq!(PixelFormat::Bgra8Unorm.min_bytes_per_row(7), 28);
+        assert_eq!(PixelFormat::Depth32Float.min_bytes_per_row(3), 12);
+        assert_eq!(PixelFormat::B5G6R5Unorm.min_bytes_per_row(3), 6);
+        assert_eq!(PixelFormat::R8Unorm.min_bytes_per_row(7), 7);
+        // 5 pixels of BC1 is two 8-byte blocks.
+        assert_eq!(PixelFormat::Bc1Rgba.min_bytes_per_row(5), 16);
+        assert_eq!(PixelFormat::Bc1Rgba.min_bytes_per_row(4), 8);
+        assert_eq!(PixelFormat::Bc3Rgba.bytes_per_block(), Some(16));
+        assert_eq!(PixelFormat::Bgra8Unorm.bytes_per_block(), None);
+        assert_eq!(PixelFormat::Bc1Rgba.bytes_per_pixel(), None);
+        assert!(PixelFormat::Bc1Rgba.is_compressed());
+        assert!(!PixelFormat::Rgba8Unorm.is_compressed());
+    }
+
+    #[test]
+    fn mip_dimensions_halve_down_to_one() {
+        let Some(device) = device() else {
+            return;
+        };
+        let texture = Texture::new(
+            &device,
+            &TextureDescriptor::new(8, 4, PixelFormat::Bgra8Unorm).with_mip_levels(4),
+        )
+        .expect("8x4 with four levels");
+        assert_eq!(texture.mip_dimensions(0), Some((8, 4)));
+        assert_eq!(texture.mip_dimensions(1), Some((4, 2)));
+        assert_eq!(texture.mip_dimensions(2), Some((2, 1)));
+        assert_eq!(texture.mip_dimensions(3), Some((1, 1)));
+        assert_eq!(texture.mip_dimensions(4), None);
+    }
+
+    #[test]
+    fn shared_texture_round_trips_a_region() {
+        let Some(device) = device() else {
+            return;
+        };
+        let texture = Texture::new(
+            &device,
+            &TextureDescriptor::new(8, 8, PixelFormat::Rgba8Unorm),
+        )
+        .expect("shared RGBA8 texture");
+        assert!(texture.is_cpu_visible());
+        assert_eq!(texture.storage_mode(), StorageMode::Shared);
+
+        let mut upload = vec![0u8; 4 * 16];
+        for (index, byte) in upload.iter_mut().enumerate() {
+            *byte = u8::try_from(index % 251 + 1).unwrap_or(0);
+        }
+        texture
+            .replace_region(0, 2, 2, 4, 4, &upload, 16)
+            .expect("a 4x4 corner of an 8x8 level fits");
+
+        let mut readback = vec![0u8; 8 * 32];
+        texture
+            .get_bytes(0, 0, 0, 8, 8, &mut readback, 32)
+            .expect("the whole base level");
+        for row in 0..4usize {
+            let source = &upload[row * 16..(row + 1) * 16];
+            let start = (row + 2) * 32 + 2 * 4;
+            assert_eq!(&readback[start..start + 16], source, "row {row}");
+        }
+        assert!(
+            readback[0..32].iter().all(|byte| *byte == 0),
+            "the untouched top row stays clear"
+        );
+    }
+
+    #[test]
+    fn compressed_region_must_start_on_a_block_boundary() {
+        let Some(device) = device() else {
+            return;
+        };
+        if !device.raw().supportsBCTextureCompression() {
+            return;
+        }
+        let Ok(texture) =
+            Texture::new(&device, &TextureDescriptor::new(8, 8, PixelFormat::Bc1Rgba))
+        else {
+            return;
+        };
+        // One 4x4 block of BC1 is 8 bytes, so a block row is 8 bytes.
+        texture
+            .replace_region(0, 0, 0, 4, 4, &[0x11; 8], 8)
+            .expect("the top-left block is block-aligned");
+        assert!(matches!(
+            texture.replace_region(0, 2, 0, 4, 4, &[0x11; 8], 8),
+            Err(Error::InvalidArgument(_))
+        ));
+        // A 2x2 region rounds up to one whole block.
+        texture
+            .replace_region(0, 4, 4, 2, 2, &[0x22; 8], 8)
+            .expect("a partial block rounds up");
+
+        let mut readback = [0u8; 8];
+        texture
+            .get_bytes(0, 0, 0, 4, 4, &mut readback, 8)
+            .expect("one block row");
+        assert_eq!(readback, [0x11; 8]);
+        texture
+            .get_bytes(0, 4, 4, 2, 2, &mut readback, 8)
+            .expect("the rounded block");
+        assert_eq!(readback, [0x22; 8]);
+    }
+
+    #[test]
+    fn region_bounds_and_slice_length_are_checked() {
+        let Some(device) = device() else {
+            return;
+        };
+        let texture = Texture::new(
+            &device,
+            &TextureDescriptor::new(4, 4, PixelFormat::Bgra8Unorm),
+        )
+        .expect("4x4 BGRA8 texture");
+        assert!(matches!(
+            texture.replace_region(0, 2, 0, 4, 4, &[0; 64], 16),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            texture.replace_region(0, 0, 2, 4, 4, &[0; 64], 16),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            texture.replace_region(0, 0, 0, 4, 4, &[0; 32], 16),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            texture.replace_region(1, 0, 0, 4, 4, &[0; 64], 16),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            texture.get_bytes(0, 0, 0, 4, 4, &mut [0; 32], 16),
+            Err(Error::OutOfBounds { .. })
+        ));
+        // A stride below the format minimum is an argument error, not a copy.
+        assert!(matches!(
+            texture.replace_region(0, 0, 0, 4, 4, &[0; 64], 8),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            texture.get_bytes(0, 0, 0, 0, 4, &mut [0; 64], 16),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn private_textures_refuse_cpu_access() {
+        let Some(device) = device() else {
+            return;
+        };
+        let texture = Texture::new(
+            &device,
+            &TextureDescriptor::new(4, 4, PixelFormat::Bgra8Unorm)
+                .with_storage_mode(StorageMode::Private),
+        )
+        .expect("private BGRA8 texture");
+        assert!(!texture.is_cpu_visible());
+        assert!(matches!(
+            texture.replace_region(0, 0, 0, 4, 4, &[0; 64], 16),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            texture.get_bytes(0, 0, 0, 4, 4, &mut [0; 64], 16),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }
