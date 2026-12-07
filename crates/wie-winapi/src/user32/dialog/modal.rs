@@ -241,6 +241,15 @@ pub fn handle_dialog_box_indirect_param_w(
     handle_create_dialog_indirect_param_impl(ctx, true, "DialogBoxIndirectParamW")
 }
 
+/// Handles `USER32.dll!DialogBoxIndirectParamA`'s host fallback — the ANSI
+/// sibling of [`handle_dialog_box_indirect_param_w`], with the same five Win64
+/// arguments and the guest proc bridged with the ANSI message contract.
+pub fn handle_dialog_box_indirect_param_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    handle_create_dialog_indirect_param_impl(ctx, false, "DialogBoxIndirectParamA")
+}
+
 /// Create the dialog window record plus one child per template item.
 ///
 /// The dialog is parented to the owner so it composites into the owner's

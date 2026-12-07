@@ -322,8 +322,8 @@ pub use api::{
 };
 pub use modal::{
     handle_create_dialog_indirect_param_a, handle_create_dialog_indirect_param_w,
-    handle_create_dialog_param_a, handle_create_dialog_param_w, handle_dialog_box_indirect_param_w,
-    handle_end_dialog,
+    handle_create_dialog_param_a, handle_create_dialog_param_w, handle_dialog_box_indirect_param_a,
+    handle_dialog_box_indirect_param_w, handle_end_dialog,
 };
 pub use proc::{
     handle_def_dlg_proc_a, handle_def_dlg_proc_w, handle_is_dialog_message_a,
