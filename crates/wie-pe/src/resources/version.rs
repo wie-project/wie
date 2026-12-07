@@ -412,15 +412,15 @@ fn node_head(block: &[u8], pos: usize, depth: usize, value_is_text: bool) -> Opt
     }
     // Key: NUL-terminated UTF-16 starting at +6.
     let key_start = pos.checked_add(NODE_KEY_OFFSET)?;
-    let mut p = key_start;
+    let mut cursor = key_start;
     let mut units = 0usize;
     loop {
-        if p >= end {
+        if cursor >= end {
             // No terminator inside the node: not a valid block.
             return None;
         }
-        let unit = read_u16_at(block, p)?;
-        p = p.checked_add(2)?;
+        let unit = read_u16_at(block, cursor)?;
+        cursor = cursor.checked_add(2)?;
         if unit == 0 {
             break;
         }
@@ -429,8 +429,8 @@ fn node_head(block: &[u8], pos: usize, depth: usize, value_is_text: bool) -> Opt
             return None;
         }
     }
-    let key_end = p.checked_sub(2)?;
-    let aligned = align4(p);
+    let key_end = cursor.checked_sub(2)?;
+    let aligned = align4(cursor);
     if aligned > end {
         return None;
     }
@@ -552,53 +552,53 @@ fn units_match_ignore_ascii_case(left: u16, right: u16) -> bool {
 }
 
 /// Round `v` up to the next 4-byte boundary (the `VS_VERSIONINFO` alignment).
-fn align4(v: usize) -> usize {
-    v.checked_add(3).map_or(v, |x| x & !3)
+fn align4(value: usize) -> usize {
+    value.checked_add(3).map_or(value, |x| x & !3)
 }
 
-/// Decode a UTF-16 value (NUL-terminated within `len` bytes) from `pos`.
-fn read_utf16_value(block: &[u8], pos: usize, len: usize) -> Option<String> {
-    let end = pos.checked_add(len)?;
+/// Decode a UTF-16 value (NUL-terminated within `byte_len` bytes) from `pos`.
+fn read_utf16_value(block: &[u8], pos: usize, byte_len: usize) -> Option<String> {
+    let end = pos.checked_add(byte_len)?;
     if end > block.len() {
         return None;
     }
-    let mut p = pos;
-    let mut len = 0usize;
-    while p < end {
-        let unit = read_u16_at(block, p)?;
-        p = p.checked_add(2)?;
+    let mut cursor = pos;
+    let mut unit_count = 0usize;
+    while cursor < end {
+        let unit = read_u16_at(block, cursor)?;
+        cursor = cursor.checked_add(2)?;
         if unit == 0 {
             break;
         }
-        len = len.checked_add(1)?;
-        if len > MAX_STRING_WORDS {
+        unit_count = unit_count.checked_add(1)?;
+        if unit_count > MAX_STRING_WORDS {
             return None;
         }
     }
-    let body = block.get(pos..pos.checked_add(len.checked_mul(2)?)?)?;
+    let body = block.get(pos..pos.checked_add(unit_count.checked_mul(2)?)?)?;
     Some(utf16_to_string(units_of(body)))
 }
 
 /// Decode a `Translation` value: consecutive `(language, codepage)` pairs,
 /// each packed as one little-endian `DWORD` (low 16 bits = language).
-fn decode_translation(block: &[u8], pos: usize, len: usize) -> Vec<(u16, u16)> {
+fn decode_translation(block: &[u8], pos: usize, byte_len: usize) -> Vec<(u16, u16)> {
     let mut out = Vec::new();
-    let Some(end) = pos.checked_add(len) else {
+    let Some(end) = pos.checked_add(byte_len) else {
         return out;
     };
     let end = end.min(block.len());
-    let mut p = pos;
-    while p.checked_add(4).is_some_and(|e| e <= end) {
-        let Some(word) = read_u32_at(block, p) else {
+    let mut cursor = pos;
+    while cursor.checked_add(4).is_some_and(|e| e <= end) {
+        let Some(word) = read_u32_at(block, cursor) else {
             break;
         };
         let lang = u16::try_from(word & 0xFFFF).unwrap_or(0);
         let codepage = u16::try_from((word >> 16) & 0xFFFF).unwrap_or(0);
         out.push((lang, codepage));
-        let Some(next) = p.checked_add(4) else {
+        let Some(next) = cursor.checked_add(4) else {
             break;
         };
-        p = next;
+        cursor = next;
     }
     out
 }
@@ -610,10 +610,10 @@ mod tests {
     use super::*;
 
     /// A UTF-16 NUL-terminated value region (what a string entry stores).
-    fn utf16_value(s: &str) -> Vec<u8> {
-        let mut v = Vec::new();
-        put_utf16(&mut v, s);
-        v
+    fn utf16_value(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        put_utf16(&mut bytes, text);
+        bytes
     }
 
     /// Pad `buf` to a 4-byte boundary (the `VS_VERSIONINFO` alignment).
@@ -860,25 +860,25 @@ mod tests {
     #[test]
     fn query_root_returns_fixed_info() {
         let block = sample_block();
-        let m = query_version_value(&block, "\\").expect("root query");
-        assert_eq!(m.len, FIXED_FILE_INFO_SIZE);
-        let fixed = FixedFileInfo::from_bytes(&block, m.offset).expect("decode at offset");
+        let queried = query_version_value(&block, "\\").expect("root query");
+        assert_eq!(queried.len, FIXED_FILE_INFO_SIZE);
+        let fixed = FixedFileInfo::from_bytes(&block, queried.offset).expect("decode at offset");
         assert_eq!(fixed.file_version_ms, 0x0001_0002);
     }
 
     #[test]
     fn query_string_table_paths() {
         let block = sample_block();
-        let m = query_version_value(&block, r"\StringFileInfo\040904b0\CompanyName")
+        let queried = query_version_value(&block, r"\StringFileInfo\040904b0\CompanyName")
             .expect("company name");
-        let text = read_utf16_value(&block, m.offset, m.len).expect("decode value");
+        let text = read_utf16_value(&block, queried.offset, queried.len).expect("decode value");
         assert_eq!(text, "WIE Test");
         // The value length covers the NUL (faithful VerQueryValueW len).
-        assert_eq!(m.len, utf16_value("WIE Test").len());
+        assert_eq!(queried.len, utf16_value("WIE Test").len());
 
-        let m = query_version_value(&block, r"\StringFileInfo\040904b0\FileVersion")
+        let queried = query_version_value(&block, r"\StringFileInfo\040904b0\FileVersion")
             .expect("file version");
-        let text = read_utf16_value(&block, m.offset, m.len).expect("decode value");
+        let text = read_utf16_value(&block, queried.offset, queried.len).expect("decode value");
         assert_eq!(text, "1.2.3.4");
     }
 
@@ -886,9 +886,9 @@ mod tests {
     fn query_is_case_insensitive_and_tolerates_lang_forms() {
         let block = sample_block();
         // Upper-case key and lang-codepage (the directory uses lowercase hex).
-        let m = query_version_value(&block, r"\STRINGFILEINFO\040904B0\COMPANYNAME")
+        let queried = query_version_value(&block, r"\STRINGFILEINFO\040904B0\COMPANYNAME")
             .expect("case-insensitive match");
-        let text = read_utf16_value(&block, m.offset, m.len).expect("decode value");
+        let text = read_utf16_value(&block, queried.offset, queried.len).expect("decode value");
         assert_eq!(text, "WIE Test");
         // The exact translation-pair form a caller builds from VarFileInfo.
         assert!(query_version_value(&block, r"\StringFileInfo\040904b0\FileVersion").is_some());
@@ -900,9 +900,10 @@ mod tests {
     #[test]
     fn query_var_file_info_translation() {
         let block = sample_block();
-        let m = query_version_value(&block, r"\VarFileInfo\Translation").expect("translation");
-        assert_eq!(m.len, 4);
-        let word = read_u32_at(&block, m.offset).expect("read pair");
+        let queried =
+            query_version_value(&block, r"\VarFileInfo\Translation").expect("translation");
+        assert_eq!(queried.len, 4);
+        let word = read_u32_at(&block, queried.offset).expect("read pair");
         assert_eq!(word, 0x04B0_0409);
     }
 
@@ -956,9 +957,9 @@ mod tests {
             Some(&string_info),
         );
 
-        let m = query_version_value(&root, r"\StringFileInfo\040904b0\café")
+        let queried = query_version_value(&root, r"\StringFileInfo\040904b0\café")
             .expect("non-ascii key matches");
-        assert_eq!(m.len, utf16_value("x").len());
+        assert_eq!(queried.len, utf16_value("x").len());
     }
 
     /// Parse an `RT_VERSION` resource out of a synthetic image with a resource
@@ -1044,10 +1045,11 @@ mod tests {
         assert_eq!(by_key("FileVersion"), "1.2.3.4");
         assert_eq!(info.translation, vec![(0x0409, 0x04B0)]);
         // The query walker reads the same real block.
-        let m = query_version_value(&resource.raw, r"\StringFileInfo\040904b0\FileVersion")
+        let queried = query_version_value(&resource.raw, r"\StringFileInfo\040904b0\FileVersion")
             .expect("query the real block");
-        assert_eq!(m.len, 16);
-        let text = read_utf16_value(&resource.raw, m.offset, m.len).expect("decode value");
+        assert_eq!(queried.len, 16);
+        let text =
+            read_utf16_value(&resource.raw, queried.offset, queried.len).expect("decode value");
         assert_eq!(text, "1.2.3.4");
     }
 

@@ -92,27 +92,27 @@ mod tests {
     /// `strings` fills slots from the start; the remaining slots get a zero
     /// length prefix (the empty string).
     fn string_block_body(strings: &[&str]) -> Vec<u8> {
-        let mut b = Vec::new();
+        let mut bytes = Vec::new();
         for s in strings {
             let units: Vec<u16> = s.encode_utf16().collect();
             put_u16(
-                &mut b,
+                &mut bytes,
                 u16::try_from(units.len()).expect("string length fits"),
             );
             for unit in units {
-                put_u16(&mut b, unit);
+                put_u16(&mut bytes, unit);
             }
         }
         for _ in strings.len()..STRING_BLOCK_SLOTS {
-            put_u16(&mut b, 0);
+            put_u16(&mut bytes, 0);
         }
-        b
+        bytes
     }
 
     #[test]
     fn parses_string_block_slots() {
-        let b = string_block_body(&["Untitled", "", "café — ✓"]);
-        let block = parse_string_block(0x2A, 0x0409, &b).expect("block");
+        let block_bytes = string_block_body(&["Untitled", "", "café — ✓"]);
+        let block = parse_string_block(0x2A, 0x0409, &block_bytes).expect("block");
         assert_eq!(block.block, 0x2A);
         assert_eq!(block.strings[0], "Untitled");
         assert_eq!(block.strings[1], "");
@@ -124,8 +124,8 @@ mod tests {
 
     #[test]
     fn empty_string_block_yields_empty_strings() {
-        let b = string_block_body(&[]);
-        let block = parse_string_block(7, 0x0409, &b).expect("block");
+        let block_bytes = string_block_body(&[]);
+        let block = parse_string_block(7, 0x0409, &block_bytes).expect("block");
         assert_eq!(block.block, 7);
         assert!(block.strings.iter().all(|s| s.is_empty()));
     }
@@ -134,11 +134,11 @@ mod tests {
     fn truncated_string_block_is_lenient() {
         // Length prefix claims 5 units but only 2 are present: the partial
         // slot and everything after it stay empty; the block still parses.
-        let mut b = Vec::new();
-        put_u16(&mut b, 5);
-        put_u16(&mut b, 0x0041); // 'A'
-        put_u16(&mut b, 0x0042); // 'B'
-        let block = parse_string_block(0, 0x0409, &b).expect("block");
+        let mut block_bytes = Vec::new();
+        put_u16(&mut block_bytes, 5);
+        put_u16(&mut block_bytes, 0x0041); // 'A'
+        put_u16(&mut block_bytes, 0x0042); // 'B'
+        let block = parse_string_block(0, 0x0409, &block_bytes).expect("block");
         assert!(block.strings.iter().all(|s| s.is_empty()));
         // A block with no length prefix at all is treated as absent.
         assert!(parse_string_block(0, 0x0409, &[]).is_none());
