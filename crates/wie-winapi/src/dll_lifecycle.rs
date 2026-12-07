@@ -78,14 +78,14 @@ pub struct DllLifecycle {
     /// Modules that called `DisableThreadLibraryCalls`.
     silent: HashSet<String>,
     /// Worker threads still owed their thread detach.
-    live_threads: HashSet<u32>,
+    live_threads: ahash::HashSet<u32>,
     /// Guest address of the loader lock, created on first use.
     lock_va: u64,
     /// Loads whose attach calls are running, by token.
-    loads: HashMap<u64, PendingLoad>,
+    loads: ahash::HashMap<u64, PendingLoad>,
     next_token: u64,
     /// Threads whose `ExitProcess` was already sent through the routine.
-    exit_requests: HashSet<u32>,
+    exit_requests: ahash::HashSet<u32>,
 }
 
 /// A `LoadLibrary` between its first attach call and its last.

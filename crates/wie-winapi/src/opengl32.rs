@@ -10,7 +10,7 @@
 //! Unknown exports are NOT silently succeeded — the dispatcher returns
 //! `Ok(None)` so the caller reports an unsupported API loudly.
 
-use std::collections::HashMap;
+use ahash::{HashMap, HashMapExt};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
