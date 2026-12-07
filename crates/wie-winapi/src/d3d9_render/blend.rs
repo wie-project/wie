@@ -289,9 +289,9 @@ pub(super) fn blend_fragment(dst: u32, src: u32, alpha: u8, frag: &FragmentState
     let [sr, sg, sb, _] = unpack_rgba(src).map(u32::from);
     let [dr, dg, db, _] = unpack_rgba(dst).map(u32::from);
     let channel = |src_ch: u32, dst_ch: u32| {
-        let sf = blend_factor(frag.src_blend, src_ch, dst_ch, src_alpha);
-        let df = blend_factor(frag.dest_blend, src_ch, dst_ch, src_alpha);
-        blend_channel(frag.blend_op, src_ch, dst_ch, sf, df)
+        let src_factor = blend_factor(frag.src_blend, src_ch, dst_ch, src_alpha);
+        let dest_factor = blend_factor(frag.dest_blend, src_ch, dst_ch, src_alpha);
+        blend_channel(frag.blend_op, src_ch, dst_ch, src_factor, dest_factor)
     };
     let r = channel(sr, dr);
     let g = channel(sg, dg);
@@ -364,19 +364,19 @@ pub fn fog_factor(frag: &FragmentState<'_>, mode: u32, z: f32) -> f32 {
 #[must_use]
 pub fn fog_blend(rgb: u32, fog: u32, factor: f32) -> u32 {
     let channel = |shift: u32| {
-        let pixel = f32::from(u8::try_from((rgb >> shift) & 0xFF).unwrap_or(0));
+        let color_ch = f32::from(u8::try_from((rgb >> shift) & 0xFF).unwrap_or(0));
         let fog_ch = f32::from(u8::try_from((fog >> shift) & 0xFF).unwrap_or(0));
-        (fog_ch * (1.0 - factor) + pixel * factor)
+        (fog_ch * (1.0 - factor) + color_ch * factor)
             .round()
             .clamp(0.0, 255.0) as u32
     };
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 #[must_use]
-pub(super) fn edge_inside(e: f32, dx: f32, dy: f32) -> bool {
+pub(super) fn edge_inside(edge_value: f32, dx: f32, dy: f32) -> bool {
     // Exact `== 0.0` is deliberate: the top-left rule only breaks ties for
     // pixels exactly on an edge (clippy's float_cmp exempts 0.0 literals).
-    e > 0.0 || (e == 0.0 && is_top_or_left_edge(dx, dy))
+    edge_value > 0.0 || (edge_value == 0.0 && is_top_or_left_edge(dx, dy))
 }
 /// Blend three `0xAARRGGBB` colors by barycentric weights → `0xAARRGGBB`
 /// (the alpha feeds the blend factors; the backbuffer masks it).
@@ -386,13 +386,20 @@ pub(super) fn edge_inside(e: f32, dx: f32, dy: f32) -> bool {
 /// `.round()` results are clamped to 0..255 before narrowing, so truncation
 /// and sign-loss are impossible.
 #[must_use]
-pub(super) fn blend_colors(wa: f32, ca: u32, wb: f32, cb: u32, wc: f32, cc: u32) -> u32 {
+pub(super) fn blend_colors(
+    weight_a: f32,
+    ca: u32,
+    weight_b: f32,
+    cb: u32,
+    weight_c: f32,
+    cc: u32,
+) -> u32 {
     let [ra, ga, ba, aa] = unpack_rgba(ca).map(f32::from);
     let [rb, gb, bb, ab] = unpack_rgba(cb).map(f32::from);
     let [rc, gc, bc, ac] = unpack_rgba(cc).map(f32::from);
-    let r = (wa * ra + wb * rb + wc * rc).round() as u32;
-    let g = (wa * ga + wb * gb + wc * gc).round() as u32;
-    let b = (wa * ba + wb * bb + wc * bc).round() as u32;
-    let a = (wa * aa + wb * ab + wc * ac).round() as u32;
+    let r = (weight_a * ra + weight_b * rb + weight_c * rc).round() as u32;
+    let g = (weight_a * ga + weight_b * gb + weight_c * gc).round() as u32;
+    let b = (weight_a * ba + weight_b * bb + weight_c * bc).round() as u32;
+    let a = (weight_a * aa + weight_b * ab + weight_c * ac).round() as u32;
     (a.min(255) << 24) | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
 }
