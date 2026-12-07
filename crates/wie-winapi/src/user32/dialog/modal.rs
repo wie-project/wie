@@ -1,10 +1,12 @@
 //! The modal dialog lifecycle.
 //!
-//! `CreateDialogParamA/W` resolves the `hInstance`+id template, builds the
-//! dialog window (parented to the owner so it composites into the owner's
-//! present surface) plus one child `WindowRecord` per template item, sends
-//! `WM_INITDIALOG` to the guest dialog proc through the callback bridge, and
-//! bumps the queue's dialog depth (via the shared [`ModalFrame::activate`]).
+//! `CreateDialogParamA/W` resolves the `hInstance`+id template,
+//! `CreateDialogIndirectParamA/W` parses the `lpTemplate` bytes out of guest
+//! memory, and both feed the same builder: the dialog window (parented to the
+//! owner so it composites into the owner's present surface) plus one child
+//! `WindowRecord` per template item, `WM_INITDIALOG` to the guest dialog proc
+//! through the callback bridge, and the queue's dialog depth bump (via the
+//! shared [`ModalFrame::activate`]).
 //!
 //! `EndDialog` writes the result into the fixed guest dialog-result slot,
 //! posts `WM_QUIT` (the stub's loop exits on it), removes the dialog subtree
@@ -23,7 +25,7 @@ use crate::user32::{
 };
 use wie_pe::resources::{DialogItemTemplate, DialogTemplate, ItemClass};
 
-use super::template::resolve_template;
+use super::template::{parse_guest_template, resolve_template};
 use super::{ModalFrame, ModalResult, finish_modal_without_frame};
 
 /// Handles `USER32.dll!CreateDialogParamA`.
@@ -41,8 +43,79 @@ fn handle_create_dialog_param_impl(
     unicode: bool,
     api_name: &str,
 ) -> Result<WinApiHandlerResult> {
+    let (instance_handle, template_value, parent_handle, dialog_proc, init_param) =
+        read_create_dialog_args(ctx, api_name)?;
+    let template = resolve_template(
+        ctx.state,
+        ctx.environment.image_base,
+        instance_handle,
+        template_value,
+    );
+    create_dialog_from_template(
+        ctx,
+        &template,
+        instance_handle,
+        parent_handle,
+        dialog_proc,
+        init_param,
+        unicode,
+    )
+}
+
+/// Handles `USER32.dll!CreateDialogIndirectParamA`.
+pub fn handle_create_dialog_indirect_param_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    handle_create_dialog_indirect_param_impl(ctx, false, "CreateDialogIndirectParamA")
+}
+/// Handles `USER32.dll!CreateDialogIndirectParamW`.
+pub fn handle_create_dialog_indirect_param_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    handle_create_dialog_indirect_param_impl(ctx, true, "CreateDialogIndirectParamW")
+}
+
+/// Shared `CreateDialogIndirectParamA/W` implementation: the same creation path
+/// as the `Param` pair, with the template parsed out of `lpTemplate` instead of
+/// resolved from `hInstance`+id.
+///
+/// Both A and W templates are Unicode on the wire; `unicode` only picks the
+/// message contract the guest dialog proc is bridged with (Wine's find dialog is
+/// created through the A entry point even from `FindTextW`).
+fn handle_create_dialog_indirect_param_impl(
+    ctx: &mut HandlerContext<'_>,
+    unicode: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
+    let (instance_handle, template_value, parent_handle, dialog_proc, init_param) =
+        read_create_dialog_args(ctx, api_name)?;
+    let Some(template) = parse_guest_template(ctx.engine, template_value)? else {
+        // A template that does not parse is a failed creation: no dialog, no
+        // WM_INITDIALOG (real Windows returns NULL).
+        return ctx.finish(0);
+    };
+    create_dialog_from_template(
+        ctx,
+        &template,
+        instance_handle,
+        parent_handle,
+        dialog_proc,
+        init_param,
+        unicode,
+    )
+}
+
+/// Read `CreateDialog*Param`'s five Win64 arguments:
+/// `rcx = hInstance, rdx = template, r8 = hWndParent, r9 = lpDialogFunc,
+/// [rsp+0x28] = dwInitParam`.
+///
+/// The `Param` and `IndirectParam` families have identical argument shapes
+/// (only the meaning of `rdx` differs), so both read them here.
+fn read_create_dialog_args(
+    ctx: &mut HandlerContext<'_>,
+    api_name: &str,
+) -> Result<(u64, u64, u64, u64, u64)> {
     let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
     let instance_handle = read_arg(engine, ArgReg::Rcx, api_name)?;
     let template_value = read_arg(engine, ArgReg::Rdx, api_name)?;
     let parent_handle = read_arg(engine, ArgReg::R8, api_name)?;
@@ -52,17 +125,37 @@ fn handle_create_dialog_param_impl(
         .with_context(|| format!("failed to read RSP for {api_name}"))?;
     let init_param = read_u64(engine, rsp.wrapping_add(0x28))
         .with_context(|| format!("failed to read 5th arg for {api_name}"))?;
-
-    let template = resolve_template(
-        state,
-        ctx.environment.image_base,
+    Ok((
         instance_handle,
         template_value,
-    );
+        parent_handle,
+        dialog_proc,
+        init_param,
+    ))
+}
+
+/// Build a dialog from an already-resolved template and hand it to the guest:
+/// the dialog window plus one control per item, the modal frame, the
+/// stale-result reset, and `WM_INITDIALOG` through the callback bridge.
+///
+/// Shared by `CreateDialogParamA/W` (template from `hInstance`+id) and
+/// `CreateDialogIndirectParamA/W` (template from guest memory) — the two
+/// differ only in where the template comes from.
+fn create_dialog_from_template(
+    ctx: &mut HandlerContext<'_>,
+    template: &DialogTemplate,
+    instance_handle: u64,
+    parent_handle: u64,
+    dialog_proc: u64,
+    init_param: u64,
+    unicode: bool,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
 
     let (dialog_hwnd, subtree) = build_dialog_window(
         state,
-        &template,
+        template,
         parent_handle,
         instance_handle,
         dialog_proc,
@@ -133,6 +226,21 @@ fn handle_create_dialog_param_impl(
         },
     }
     .into())
+}
+
+/// Handles `USER32.dll!DialogBoxIndirectParamW`'s host fallback.
+///
+/// The IAT is normally rewritten to the in-guest modal-loop stub
+/// (`wie-runtime/guest_stubs`), whose callee is `CreateDialogIndirectParamW`;
+/// this arm only runs for a guest that reaches the host stop anyway (the stub
+/// helper region was full). `DialogBoxIndirectParamW` and
+/// `CreateDialogIndirectParamW` share the same five Win64 arguments, so routing
+/// to the create machinery mirrors the real flow — minus the modal loop, which
+/// only the guest stub can run.
+pub fn handle_dialog_box_indirect_param_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    handle_create_dialog_indirect_param_impl(ctx, true, "DialogBoxIndirectParamW")
 }
 
 /// Create the dialog window record plus one child per template item.
@@ -302,34 +410,6 @@ pub fn handle_end_dialog(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
     let is_dialog = find_window(state, dialog_hwnd).is_some_and(|w| w.dialog_proc != 0);
     let return_value = if is_dialog {
-        // A closing interactive file dialog writes its chosen path back into
-        // the guest's OPENFILENAME buffer before the modal loop returns
-        // (GetOpenFileNameW's TRUE/FALSE is the EndDialog result). A closing
-        // font dialog writes the selection into the guest's LOGFONTW /
-        // CHOOSEFONTW instead — or, for an effects-toggle sentinel result,
-        // toggles the checkbox and keeps the dialog open (`None`). The
-        // effective result (0 when canceled) is what the loop returns to the
-        // guest.
-        let result = if crate::comdlg32::is_font_dialog_window(state, dialog_hwnd) {
-            let Some(font_result) =
-                crate::comdlg32::complete_font_dialog(engine, state, dialog_hwnd, result)
-                    .context("EndDialog: font-dialog write-back failed")?
-            else {
-                // Effects toggle: the dialog stays open — no result slot
-                // write, no WM_QUIT, no teardown. The stub's EndDialog call
-                // returns and the modal loop keeps pumping.
-                tracing::debug!(
-                    target: "wiegui",
-                    hwnd = dialog_hwnd,
-                    "EndDialog: font effects toggle (dialog stays open)"
-                );
-                return ctx.finish(1);
-            };
-            font_result
-        } else {
-            crate::comdlg32::complete_file_dialog(engine, state, dialog_hwnd, result)
-                .context("EndDialog: file-dialog write-back failed")?
-        };
         let result = u64::from(u32::try_from(result & u64::from(u32::MAX)).unwrap_or(0));
         tracing::info!(
             target: "wiegui",

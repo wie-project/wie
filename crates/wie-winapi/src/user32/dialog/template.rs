@@ -1,9 +1,18 @@
-//! Dialog template resolution: `hInstance`+id → `DialogTemplate`.
+//! Dialog template sources: `hInstance`+id → `DialogTemplate`, and a guest
+//! `lpTemplate` pointer → `DialogTemplate`.
 //!
 //! Only numeric ids are addressable by `DialogBoxParam`; a name pointer
 //! (high 16 bits nonzero) references a string-table template the parser does
 //! not resolve. A missing id synthesizes a default dialog (per the design:
 //! fallback only).
+//!
+//! The indirect pair (`CreateDialogIndirectParamA/W`) skips resource
+//! resolution entirely: `lpTemplate` points at the bytes themselves — Wine's
+//! `LockResource` pointer into its own `.rsrc` — so [`parse_guest_template`]
+//! reads a bounded prefix out of guest memory and hands it to the same
+//! `wie_pe` parser the resource walk uses.
+
+use anyhow::Result;
 
 use crate::user32::lang;
 use crate::user32::{WS_CLIPCHILDREN, WS_VISIBLE, WinApiState};
@@ -12,6 +21,30 @@ use wie_pe::resources::DialogTemplate;
 /// Synthesized fallback dialog size (pixels) when a template id is missing.
 const DEFAULT_DIALOG_CX: i32 = 300;
 const DEFAULT_DIALOG_CY: i32 = 200;
+
+/// Bounded read length for a guest template.
+///
+/// A `DLGTEMPLATE` carries no total length, so the parse is fed a prefix: the
+/// largest Windows dialog template is a few KB, and `wie_pe`'s parser turns a
+/// truncation into "malformed" (a failed creation, not a wrong dialog).
+const MAX_GUEST_TEMPLATE_BYTES: u64 = 1 << 16;
+
+/// Parse the `DLGTEMPLATE`/`DLGTEMPLATEEX` a guest pointer names.
+///
+/// `template_va` is `CreateDialogIndirectParam`'s `lpTemplate`. A template in
+/// guest memory has no resource id and no language level, so both come back
+/// `0` (`DialogTemplate::name`/`lang` are resolution metadata only).
+pub(crate) fn parse_guest_template(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    template_va: u64,
+) -> Result<Option<DialogTemplate>> {
+    if template_va == 0 {
+        return Ok(None);
+    }
+    let bytes =
+        crate::kernel32::module::read_guest_prefix(engine, template_va, MAX_GUEST_TEMPLATE_BYTES);
+    Ok(wie_pe::resources::parse_dialog_template(0, 0, &bytes))
+}
 
 /// Resolve the `hInstance`+id dialog template, synthesizing a default dialog
 /// (per the design: fallback only) when the id is missing or not addressable.
