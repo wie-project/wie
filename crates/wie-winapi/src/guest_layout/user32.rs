@@ -917,19 +917,19 @@ mod tests {
     fn wnd_class_ex_write_places_every_field_at_the_pinned_offsets() {
         let mut engine = test_engine_pages_only();
         let va = 0x7000_u64;
-        with_typed_write::<WndClassEx, _, _>(&mut engine, va, |wc| {
-            wc.cb_size = 80;
-            wc.style = 0x0000_0002;
-            wc.window_proc = 0x1111_2222_3333_4444;
-            wc.cb_cls_extra = 3;
-            wc.cb_wnd_extra = 4;
-            wc.instance_handle = 0x7000_0000_0000_1000;
-            wc.icon_handle = 0x6600_0001;
-            wc.cursor_handle = 0x6600_0002;
-            wc.background_brush = 0x6600_0507;
-            wc.menu_name = 0x201;
-            wc.class_name_ptr = 0x5000;
-            wc.small_icon_handle = 0x6600_0003;
+        with_typed_write::<WndClassEx, _, _>(&mut engine, va, |window_class| {
+            window_class.cb_size = 80;
+            window_class.style = 0x0000_0002;
+            window_class.window_proc = 0x1111_2222_3333_4444;
+            window_class.cb_cls_extra = 3;
+            window_class.cb_wnd_extra = 4;
+            window_class.instance_handle = 0x7000_0000_0000_1000;
+            window_class.icon_handle = 0x6600_0001;
+            window_class.cursor_handle = 0x6600_0002;
+            window_class.background_brush = 0x6600_0507;
+            window_class.menu_name = 0x201;
+            window_class.class_name_ptr = 0x5000;
+            window_class.small_icon_handle = 0x6600_0003;
             Ok(())
         })
         .expect("typed WNDCLASSEXW write");
@@ -968,10 +968,10 @@ mod tests {
         bytes[8..16].copy_from_slice(&0x0808_0808_0808_0808_u64.to_le_bytes());
         bytes[0x40..0x48].copy_from_slice(&0x5000_u64.to_le_bytes());
         engine.mem_write(va, &bytes).expect("write raw WNDCLASS");
-        with_typed_read::<WndClass, _, _>(&mut engine, va, |wc| {
-            assert_eq!(wc.style, 1);
-            assert_eq!(wc.window_proc, 0x0808_0808_0808_0808);
-            assert_eq!(wc.class_name_ptr, 0x5000);
+        with_typed_read::<WndClass, _, _>(&mut engine, va, |window_class| {
+            assert_eq!(window_class.style, 1);
+            assert_eq!(window_class.window_proc, 0x0808_0808_0808_0808);
+            assert_eq!(window_class.class_name_ptr, 0x5000);
             Ok(())
         })
         .expect("typed WNDCLASS read");
@@ -981,10 +981,10 @@ mod tests {
     fn wnd_class_write_zero_fills_padding_between_style_and_wndproc() {
         let mut engine = test_engine_pages_only();
         let va = 0x7200_u64;
-        with_typed_write::<WndClass, _, _>(&mut engine, va, |wc| {
-            wc.style = 7;
-            wc.window_proc = 0x1234_5678_9ABC_DEF0;
-            wc.class_name_ptr = 0x6000;
+        with_typed_write::<WndClass, _, _>(&mut engine, va, |window_class| {
+            window_class.style = 7;
+            window_class.window_proc = 0x1234_5678_9ABC_DEF0;
+            window_class.class_name_ptr = 0x6000;
             Ok(())
         })
         .expect("typed WNDCLASS write");
@@ -999,19 +999,19 @@ mod tests {
     fn create_struct_write_matches_hand_written_byte_pattern() {
         let mut engine = test_engine_pages_only();
         let va = 0x7300_u64;
-        with_typed_write::<CreateStruct, _, _>(&mut engine, va, |cs| {
-            cs.create_params = 0xAAAA;
-            cs.instance_handle = 0xBBBB;
-            cs.menu_handle = 0xCCCC;
-            cs.parent_handle = 0xDDDD;
-            cs.cy = 480;
-            cs.cx = 640;
-            cs.y = 20;
-            cs.x = 10;
-            cs.style = 0x10CF0000;
-            cs.name_ptr = 0x5000;
-            cs.class_ptr = 0x5100;
-            cs.extended_style = 0x0000_0100;
+        with_typed_write::<CreateStruct, _, _>(&mut engine, va, |create_struct| {
+            create_struct.create_params = 0xAAAA;
+            create_struct.instance_handle = 0xBBBB;
+            create_struct.menu_handle = 0xCCCC;
+            create_struct.parent_handle = 0xDDDD;
+            create_struct.cy = 480;
+            create_struct.cx = 640;
+            create_struct.y = 20;
+            create_struct.x = 10;
+            create_struct.style = 0x10CF0000;
+            create_struct.name_ptr = 0x5000;
+            create_struct.class_ptr = 0x5100;
+            create_struct.extended_style = 0x0000_0100;
             Ok(())
         })
         .expect("typed CREATESTRUCT write");

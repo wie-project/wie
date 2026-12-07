@@ -642,16 +642,16 @@ mod kernel32_lane_tests {
     fn file_attribute_data_write_and_read_back() {
         let mut engine = test_engine_pages_only();
         let (ft_low, ft_high) = fixed_filetime_parts();
-        with_typed_write::<FileAttributeData, _, _>(&mut engine, 0x9400, |data| {
-            data.dw_file_attributes = 0x10;
-            data.ft_creation_time_low = ft_low;
-            data.ft_creation_time_high = ft_high;
-            data.ft_last_access_time_low = ft_low;
-            data.ft_last_access_time_high = ft_high;
-            data.ft_last_write_time_low = ft_low;
-            data.ft_last_write_time_high = ft_high;
-            data.n_file_size_high = 0;
-            data.n_file_size_low = 1234;
+        with_typed_write::<FileAttributeData, _, _>(&mut engine, 0x9400, |attributes| {
+            attributes.dw_file_attributes = 0x10;
+            attributes.ft_creation_time_low = ft_low;
+            attributes.ft_creation_time_high = ft_high;
+            attributes.ft_last_access_time_low = ft_low;
+            attributes.ft_last_access_time_high = ft_high;
+            attributes.ft_last_write_time_low = ft_low;
+            attributes.ft_last_write_time_high = ft_high;
+            attributes.n_file_size_high = 0;
+            attributes.n_file_size_low = 1234;
             Ok(())
         })
         .expect("typed WIN32_FILE_ATTRIBUTE_DATA write");
@@ -663,12 +663,12 @@ mod kernel32_lane_tests {
         assert_eq!(&bytes[28..32], &0_u32.to_le_bytes());
         assert_eq!(&bytes[32..36], &1234_u32.to_le_bytes());
 
-        with_typed_read::<FileAttributeData, _, _>(&mut engine, 0x9400, |data| {
-            assert_eq!(data.dw_file_attributes, 0x10);
-            assert_eq!(data.ft_creation_time_low, ft_low);
-            assert_eq!(data.ft_creation_time_high, ft_high);
-            assert_eq!(data.ft_last_write_time_high, ft_high);
-            assert_eq!(data.n_file_size_low, 1234);
+        with_typed_read::<FileAttributeData, _, _>(&mut engine, 0x9400, |attributes| {
+            assert_eq!(attributes.dw_file_attributes, 0x10);
+            assert_eq!(attributes.ft_creation_time_low, ft_low);
+            assert_eq!(attributes.ft_creation_time_high, ft_high);
+            assert_eq!(attributes.ft_last_write_time_high, ft_high);
+            assert_eq!(attributes.n_file_size_low, 1234);
             Ok(())
         })
         .expect("typed WIN32_FILE_ATTRIBUTE_DATA read");
@@ -705,11 +705,11 @@ mod kernel32_lane_tests {
     #[test]
     fn process_information_write_matches_windows_layout() {
         let mut engine = test_engine_pages_only();
-        with_typed_write::<ProcessInformation, _, _>(&mut engine, 0x9700, |pi| {
-            pi.h_process = 0x1234_5678_9abc_def0;
-            pi.h_thread = 0x0fed_cba9_8765_4321;
-            pi.dw_process_id = 0x1235;
-            pi.dw_thread_id = 0x5678;
+        with_typed_write::<ProcessInformation, _, _>(&mut engine, 0x9700, |process_info| {
+            process_info.h_process = 0x1234_5678_9abc_def0;
+            process_info.h_thread = 0x0fed_cba9_8765_4321;
+            process_info.dw_process_id = 0x1235;
+            process_info.dw_thread_id = 0x5678;
             Ok(())
         })
         .expect("typed PROCESS_INFORMATION write");
@@ -739,15 +739,15 @@ mod kernel32_lane_tests {
     #[test]
     fn system_time_write_and_misaligned_stage_match_raw() {
         let mut engine = test_engine_pages_only();
-        with_typed_write::<SystemTime, _, _>(&mut engine, 0x9500, |st| {
-            st.w_year = 2026;
-            st.w_month = 7;
-            st.w_day_of_week = 4;
-            st.w_day = 9;
-            st.w_hour = 12;
-            st.w_minute = 30;
-            st.w_second = 45;
-            st.w_milliseconds = 100;
+        with_typed_write::<SystemTime, _, _>(&mut engine, 0x9500, |system_time| {
+            system_time.w_year = 2026;
+            system_time.w_month = 7;
+            system_time.w_day_of_week = 4;
+            system_time.w_day = 9;
+            system_time.w_hour = 12;
+            system_time.w_minute = 30;
+            system_time.w_second = 45;
+            system_time.w_milliseconds = 100;
             Ok(())
         })
         .expect("typed SYSTEMTIME write");
@@ -764,15 +764,15 @@ mod kernel32_lane_tests {
         // Odd guest address: the helper must stage into an aligned host
         // buffer and produce identical bytes.
         let mut staged_engine = test_engine_pages_only();
-        with_typed_write::<SystemTime, _, _>(&mut staged_engine, 0x9501, |st| {
-            st.w_year = 2026;
-            st.w_month = 7;
-            st.w_day_of_week = 4;
-            st.w_day = 9;
-            st.w_hour = 12;
-            st.w_minute = 30;
-            st.w_second = 45;
-            st.w_milliseconds = 100;
+        with_typed_write::<SystemTime, _, _>(&mut staged_engine, 0x9501, |system_time| {
+            system_time.w_year = 2026;
+            system_time.w_month = 7;
+            system_time.w_day_of_week = 4;
+            system_time.w_day = 9;
+            system_time.w_hour = 12;
+            system_time.w_minute = 30;
+            system_time.w_second = 45;
+            system_time.w_milliseconds = 100;
             Ok(())
         })
         .expect("staged SYSTEMTIME write");
