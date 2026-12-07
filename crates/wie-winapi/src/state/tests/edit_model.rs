@@ -27,9 +27,9 @@ fn test_edit_multiline_real_creation_enter_inserts_newline() {
         "Enter must insert \\n in a real-created multiline EDIT, got {:?}",
         control_text(&state, edit)
     );
-    let ui = control_ui(&state, edit);
+    let control = control_ui(&state, edit);
     assert_ne!(
-        ui.style_bits & crate::user32::controls::ES_MULTILINE,
+        control.style_bits & crate::user32::controls::ES_MULTILINE,
         0,
         "the seeded EDIT state must carry ES_MULTILINE from the creation style"
     );
@@ -100,7 +100,7 @@ fn test_edit_em_pos_from_char_uses_font_line_height() {
     )
     .expect("setsel ok")
     .expect("some result");
-    let ok = crate::user32::controls::dispatch_control_proc(
+    let pos_from_char_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -110,7 +110,10 @@ fn test_edit_em_pos_from_char_uses_font_line_height() {
     )
     .expect("posfromchar ok")
     .expect("some result");
-    assert_eq!(ok, 1, "EM_POSFROMCHAR returns TRUE for a valid index");
+    assert_eq!(
+        pos_from_char_result, 1,
+        "EM_POSFROMCHAR returns TRUE for a valid index"
+    );
     let mut bytes = [0_u8; 8];
     engine.mem_read(0x4000, &mut bytes).expect("read point");
     let x = i32::from_le_bytes(bytes[0..4].try_into().expect("x"));
@@ -118,12 +121,12 @@ fn test_edit_em_pos_from_char_uses_font_line_height() {
     assert_eq!(x, 0, "x stays 0 (per-glyph x is Task 2.5)");
     // The same 16 px default font the paint path resolves.
     let mut font_engine = std::mem::take(&mut state.gdi_state().font_engine);
-    let line_h = font_engine
+    let line_height = font_engine
         .resolve(&crate::gdi32::FontKey::default(), 16)
         .expect("resolve default font")
         .line_height();
     state.gdi_state().font_engine = font_engine;
-    assert_eq!(y, line_h, "line 1's y is one real line height");
+    assert_eq!(y, line_height, "line 1's y is one real line height");
 }
 
 #[test]
@@ -133,7 +136,7 @@ fn test_edit_em_modify_flags_round_trip() {
     let (_, edit) = push_edit_pair(&mut state);
 
     // Fresh edit is unmodified.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -143,7 +146,7 @@ fn test_edit_em_modify_flags_round_trip() {
     )
     .expect("getmodify ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
 
     // EM_SETMODIFY(1) → GETMODIFY 1; EM_SETMODIFY(0) → GETMODIFY 0.
     crate::user32::controls::dispatch_control_proc(
@@ -156,7 +159,7 @@ fn test_edit_em_modify_flags_round_trip() {
     )
     .expect("setmodify1 ok")
     .expect("some result");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -166,7 +169,7 @@ fn test_edit_em_modify_flags_round_trip() {
     )
     .expect("getmodify ok")
     .expect("some result");
-    assert_eq!(r, 1);
+    assert_eq!(control_result, 1);
     crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
@@ -177,7 +180,7 @@ fn test_edit_em_modify_flags_round_trip() {
     )
     .expect("setmodify0 ok")
     .expect("some result");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -187,7 +190,7 @@ fn test_edit_em_modify_flags_round_trip() {
     )
     .expect("getmodify ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
 
     // Typing sets the flag again.
     crate::user32::controls::dispatch_control_proc(
@@ -218,7 +221,7 @@ fn test_edit_em_get_handle_caches_and_invalidates() {
         .mem_write(0x2000, &0x2000_u64.to_le_bytes())
         .expect("guest heap bump cursor");
 
-    let first = crate::user32::controls::dispatch_control_proc(
+    let first_handle = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -228,17 +231,20 @@ fn test_edit_em_get_handle_caches_and_invalidates() {
     )
     .expect("gethandle ok")
     .expect("some result");
-    assert_ne!(first, 0, "EM_GETHANDLE returns a guest buffer");
+    assert_ne!(first_handle, 0, "EM_GETHANDLE returns a guest buffer");
     // ANSI: the handle points at "hello" + NUL.
-    let mut head = [0_u8; 6];
+    let mut handle_bytes = [0_u8; 6];
     engine
-        .mem_read(first, &mut head)
+        .mem_read(first_handle, &mut handle_bytes)
         .expect("read handle buffer");
-    assert_eq!(head, *b"hello\0", "handle buffer holds a copy of the text");
+    assert_eq!(
+        handle_bytes, *b"hello\0",
+        "handle buffer holds a copy of the text"
+    );
 
     // A second GETHANDLE with no intervening mutation reuses the cached
     // buffer instead of leaking a fresh allocation per call.
-    let again = crate::user32::controls::dispatch_control_proc(
+    let cached_handle = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -249,7 +255,7 @@ fn test_edit_em_get_handle_caches_and_invalidates() {
     .expect("gethandle again ok")
     .expect("some result");
     assert_eq!(
-        again, first,
+        cached_handle, first_handle,
         "repeat GETHANDLE without a text change must return the cached handle"
     );
 
@@ -265,7 +271,7 @@ fn test_edit_em_get_handle_caches_and_invalidates() {
         0,
     )
     .expect_err("typing delivers EN_CHANGE");
-    let fresh = crate::user32::controls::dispatch_control_proc(
+    let fresh_handle = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -275,12 +281,18 @@ fn test_edit_em_get_handle_caches_and_invalidates() {
     )
     .expect("gethandle after mutation ok")
     .expect("some result");
-    assert_ne!(fresh, first, "a mutation must invalidate the cached handle");
-    let mut head = [0_u8; 7];
+    assert_ne!(
+        fresh_handle, first_handle,
+        "a mutation must invalidate the cached handle"
+    );
+    let mut handle_bytes = [0_u8; 7];
     engine
-        .mem_read(fresh, &mut head)
+        .mem_read(fresh_handle, &mut handle_bytes)
         .expect("read fresh buffer");
-    assert_eq!(head, *b"helloX\0", "the fresh buffer holds the new text");
+    assert_eq!(
+        handle_bytes, *b"helloX\0",
+        "the fresh buffer holds the new text"
+    );
 
     // WM_SETTEXT also changes the text: the next GETHANDLE is fresh again.
     write_guest_ansi(&mut engine, 0x4000, "set");
@@ -294,7 +306,7 @@ fn test_edit_em_get_handle_caches_and_invalidates() {
     )
     .expect("settext ok")
     .expect("some result");
-    let after_settext = crate::user32::controls::dispatch_control_proc(
+    let settext_handle = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -305,14 +317,17 @@ fn test_edit_em_get_handle_caches_and_invalidates() {
     .expect("gethandle after settext ok")
     .expect("some result");
     assert_ne!(
-        after_settext, fresh,
+        settext_handle, fresh_handle,
         "WM_SETTEXT must invalidate the cached handle"
     );
-    let mut head = [0_u8; 4];
+    let mut handle_bytes = [0_u8; 4];
     engine
-        .mem_read(after_settext, &mut head)
+        .mem_read(settext_handle, &mut handle_bytes)
         .expect("read settext buffer");
-    assert_eq!(head, *b"set\0", "the buffer holds the WM_SETTEXT text");
+    assert_eq!(
+        handle_bytes, *b"set\0",
+        "the buffer holds the WM_SETTEXT text"
+    );
 }
 
 #[test]
@@ -333,7 +348,7 @@ fn test_edit_em_set_handle_adopts_guest_text() {
     .expect("setsel ok")
     .expect("some result");
     write_guest_ansi(&mut engine, 0x4000, "adopted");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -343,10 +358,13 @@ fn test_edit_em_set_handle_adopts_guest_text() {
     )
     .expect("sethandle ok")
     .expect("some result");
-    assert_eq!(r, 1, "EM_SETHANDLE returns TRUE");
+    assert_eq!(control_result, 1, "EM_SETHANDLE returns TRUE");
     assert_eq!(control_text(&state, edit), "adopted");
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.sel_start, ui.sel_end), (0, 0, 0));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.caret, control.sel_start, control.sel_end),
+        (0, 0, 0)
+    );
 
     // The adopted buffer becomes the cached GETHANDLE result (the text is
     // unchanged since the adoption, so no fresh allocation happens).
@@ -376,7 +394,7 @@ fn test_edit_em_settabstops_stores_stops() {
     engine
         .mem_write(0x4002, &8_u16.to_le_bytes())
         .expect("stop 1");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -386,11 +404,11 @@ fn test_edit_em_settabstops_stores_stops() {
     )
     .expect("settabstops ok")
     .expect("some result");
-    assert_eq!(r, 1, "EM_SETTABSTOPS returns TRUE");
+    assert_eq!(control_result, 1, "EM_SETTABSTOPS returns TRUE");
     assert_eq!(control_ui(&state, edit).tab_stops, vec![4, 8]);
 
     // wParam 0 resets to the default tab stops (the stored list clears).
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -400,7 +418,7 @@ fn test_edit_em_settabstops_stores_stops() {
     )
     .expect("settabstops reset ok")
     .expect("some result");
-    assert_eq!(r, 1);
+    assert_eq!(control_result, 1);
     assert_eq!(
         control_ui(&state, edit).tab_stops,
         Vec::<u16>::new(),
@@ -416,7 +434,7 @@ fn test_edit_em_posfromchar_basic_answer() {
 
     // Char 3 ('c') sits on line 1 → y = one REAL resolved-font line height
     // (the same 16 px default control font the paint path uses), x = 0.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -426,22 +444,22 @@ fn test_edit_em_posfromchar_basic_answer() {
     )
     .expect("posfromchar ok")
     .expect("some result");
-    assert_eq!(r, 1, "valid char returns TRUE");
+    assert_eq!(control_result, 1, "valid char returns TRUE");
     assert_eq!(read_test_i32(&mut engine, 0x4000), 0, "x is 0");
     let mut font_engine = std::mem::take(&mut state.gdi_state().font_engine);
-    let line_h = font_engine
+    let line_height = font_engine
         .resolve(&crate::gdi32::FontKey::default(), 16)
         .expect("resolve the default control font")
         .line_height();
     state.gdi_state().font_engine = font_engine;
     assert_eq!(
         read_test_i32(&mut engine, 0x4004),
-        line_h,
+        line_height,
         "y = line × the font's line height"
     );
 
     // Out-of-range char → FALSE.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -451,7 +469,7 @@ fn test_edit_em_posfromchar_basic_answer() {
     )
     .expect("posfromchar oob ok")
     .expect("some result");
-    assert_eq!(r, 0, "invalid char returns FALSE");
+    assert_eq!(control_result, 0, "invalid char returns FALSE");
 }
 
 #[test]
@@ -462,7 +480,7 @@ fn test_edit_em_selectiontype_basic_answers() {
     let (_, edit) = push_multiline_edit(&mut state, "ab\ncd");
 
     // No selection → SEL_EMPTY.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -472,7 +490,7 @@ fn test_edit_em_selectiontype_basic_answers() {
     )
     .expect("selectiontype ok")
     .expect("some result");
-    assert_eq!(r, SEL_EMPTY);
+    assert_eq!(control_result, SEL_EMPTY);
 
     // One char → SEL_TEXT.
     crate::user32::controls::dispatch_control_proc(
@@ -485,7 +503,7 @@ fn test_edit_em_selectiontype_basic_answers() {
     )
     .expect("setsel ok")
     .expect("some result");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -495,7 +513,7 @@ fn test_edit_em_selectiontype_basic_answers() {
     )
     .expect("selectiontype ok")
     .expect("some result");
-    assert_eq!(r, SEL_TEXT);
+    assert_eq!(control_result, SEL_TEXT);
 
     // Two chars on one line → SEL_TEXT | SEL_MULTICHAR.
     crate::user32::controls::dispatch_control_proc(
@@ -508,7 +526,7 @@ fn test_edit_em_selectiontype_basic_answers() {
     )
     .expect("setsel ok")
     .expect("some result");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -518,7 +536,7 @@ fn test_edit_em_selectiontype_basic_answers() {
     )
     .expect("selectiontype ok")
     .expect("some result");
-    assert_eq!(r, SEL_TEXT | SEL_MULTICHAR);
+    assert_eq!(control_result, SEL_TEXT | SEL_MULTICHAR);
 
     // "\nc" spans two lines' characters → SEL_TEXT | SEL_MULTICHAR |
     // SEL_MULTILINE (a selection ending exactly at a '\n' stays on that line).
@@ -532,7 +550,7 @@ fn test_edit_em_selectiontype_basic_answers() {
     )
     .expect("setsel ok")
     .expect("some result");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -542,5 +560,5 @@ fn test_edit_em_selectiontype_basic_answers() {
     )
     .expect("selectiontype ok")
     .expect("some result");
-    assert_eq!(r, SEL_TEXT | SEL_MULTICHAR | SEL_MULTILINE);
+    assert_eq!(control_result, SEL_TEXT | SEL_MULTICHAR | SEL_MULTILINE);
 }
