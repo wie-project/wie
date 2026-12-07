@@ -35,13 +35,11 @@ use std::path::{Path, PathBuf};
 /// (no PE/DLL payloads).
 ///
 /// Mirrors a fresh Windows install's system roots, program-file roots, shared
-/// `Public` tree, the `WIE` user profile (the [`shell32`] `SHGetFolderPath`
-/// `C:\Users\WIE` convention), and the scratch `Temp` root — so the
-/// path-returning APIs (`GetWindowsDirectory`, `GetSystemDirectory`,
-/// `GetTempPath`, `SHGetFolderPath`) point at directories that exist on the
-/// host. `App` is WIE's own install convention (bottle copy target).
-///
-/// [`shell32`]: crate::shell32
+/// `Public` tree, the `WIE` user profile (the `SHGetFolderPath` `C:\Users\WIE`
+/// convention), and the scratch `Temp` root — so the path-returning APIs
+/// (`GetWindowsDirectory`, `GetSystemDirectory`, `GetTempPath`,
+/// `SHGetFolderPath`) point at directories that exist on the host. `App` is
+/// WIE's own install convention (bottle copy target).
 pub const BOTTLE_SKELETON_DIRS: &[&str] = &[
     // WIE's own install convention (the `C:\Program Files\{name}` copy target
     // and the micro-suite's `C:\App` scratch).
@@ -187,18 +185,6 @@ pub fn guest_path_to_host(volumes: &VolumeConfig, guest_path: &str) -> Option<Ho
     // Work on separator-normalized form *without* collapsing `..` so escape
     // probes like `C:\App\..\..\etc\passwd` are rejected (legacy bottle rule).
     let sep_norm = normalize_windows_path_separators(trimmed);
-
-    // Consent-first: a pick-mount (registered by a native file-dialog accept
-    // — see the `pick_mount` module) binds the exact guest path to its
-    // consented host file, taking precedence over the volume roots. The
-    // symlink re-verify below is deliberately skipped: the mounted target IS
-    // the consent — living outside the bottle is the point of the mount.
-    if let Some(host) = super::pick_mount::resolve_pick_mount(&sep_norm) {
-        return Some(HostMap {
-            host,
-            drive: super::pick_mount::PICK_DRIVE,
-        });
-    }
 
     let drive = drive_letter(&sep_norm)?;
     let relative = relative_after_drive(&sep_norm, drive)?;
