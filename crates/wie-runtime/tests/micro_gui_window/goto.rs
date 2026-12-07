@@ -11,7 +11,9 @@
 //! guest's own menu tree (the same tree the macOS bar mirrors), so the host
 //! dispatch was never the breakage.
 
-use crate::helpers::{gui_suite_serialize, pump_until_windows_ready, real_exe};
+use crate::helpers::{
+    IDCANCEL, dialog_child, gui_suite_serialize, pump_until_windows_ready, real_exe,
+};
 
 /// The Go To dialog template (RT_DIALOG 0x207) is 165x50 DLUs → 330x100 px.
 /// `center_in_owner` centers it over the owner client, so its face rect in
@@ -357,12 +359,9 @@ fn goto_cancel_click_closes_dialog_on_first_click() {
     }
     assert_ne!(dialog_hwnd, 0, "CMD_GOTO must open a Dialog window");
 
-    let cancel_hwnd = session
-        .guest_windows_snapshot()
-        .iter()
-        .find(|(_, cls, title, _)| cls == "#128" && title == "Cancel")
-        .map(|(h, ..)| *h)
-        .unwrap_or(0);
+    // Locate Cancel by control id, not by caption: the guest localizes the
+    // button text ("Annuler" on a fr-FR host), never its id.
+    let cancel_hwnd = dialog_child(&handle, dialog_hwnd, IDCANCEL);
     assert_ne!(cancel_hwnd, 0, "the Go To dialog must have a Cancel button");
 
     // Leave a NARROW pending row band on the main EDIT while the dialog is
@@ -518,12 +517,7 @@ fn goto_cancel_click_closes_dialog_on_first_click() {
     }
     assert_ne!(dialog_hwnd, 0, "second CMD_GOTO must open a Dialog window");
 
-    let cancel_hwnd = session
-        .guest_windows_snapshot()
-        .iter()
-        .find(|(_, cls, title, _)| cls == "#128" && title == "Cancel")
-        .map(|(h, ..)| *h)
-        .unwrap_or(0);
+    let cancel_hwnd = dialog_child(&handle, dialog_hwnd, IDCANCEL);
     assert_ne!(
         cancel_hwnd, 0,
         "the second Go To dialog must have a Cancel button"

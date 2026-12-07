@@ -251,7 +251,7 @@ pub(crate) const DIALOG_OK_BUTTON_SAMPLE: (u32, u32) = (508, 368);
 
 /// Drive one of notepad's File commands on a live session and return the
 /// window records after the action settles (so the caller can assert on the
-/// resulting state: a FileDialog window for Open/SaveAs, the save prompt for
+/// resulting state: the save prompt for
 /// New on a dirty doc, etc.).
 pub(crate) fn pump_until_windows_ready(session: &mut wie_runtime::RuntimeSession) {
     use wie_runtime::EntryTraceTermination;
@@ -271,36 +271,6 @@ pub(crate) fn pump_until_windows_ready(session: &mut wie_runtime::RuntimeSession
             other => panic!("notepad stopped unexpectedly: {other:?}"),
         }
     }
-}
-
-/// Wait up to ~7.5 s for a window whose class equals `class` to appear.
-pub(crate) fn wait_for_window_class(
-    session: &mut wie_runtime::RuntimeSession,
-    handle: &wie_runtime::GuestHandle,
-    class: &str,
-) -> bool {
-    use wie_runtime::EntryTraceTermination;
-    for _ in 0..150 {
-        let summary = session.run_until_stop(1_000_000).expect("run");
-        if matches!(
-            summary.termination,
-            EntryTraceTermination::ExitProcess { .. }
-        ) {
-            return false;
-        }
-        if session
-            .guest_windows_snapshot()
-            .iter()
-            .any(|(_, cls, ..)| cls == class)
-        {
-            return true;
-        }
-        if let EntryTraceTermination::WaitingForMessage = summary.termination {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let _ = handle;
-    }
-    false
 }
 
 /// Count non-COLOR_WINDOW (non-white) pixels in the top band of the owner's
@@ -328,6 +298,19 @@ pub(crate) fn count_edit_ink(session: &wie_runtime::RuntimeSession, owner: u64) 
         }
     }
     ink
+}
+
+/// `IDCANCEL` — the Cancel button's control id (winuser.h).
+pub(crate) const IDCANCEL: u16 = 2;
+
+/// A dialog's child control by id (`GetDlgItem`'s lookup), or 0 when the
+/// dialog has no such child.
+///
+/// Locating a control by id instead of by caption is what keeps a test valid
+/// on a non-English host: the guest localizes button text, never ids
+/// (`docs/RUNBOOK.md`: never assert on localized guest text).
+pub(crate) fn dialog_child(handle: &wie_runtime::GuestHandle, dialog: u64, id: u16) -> u64 {
+    handle.dialog_item(dialog, id).unwrap_or(0)
 }
 
 /// A frame observed by a [`FrameWatcher`] that matched the watcher's
