@@ -4,11 +4,13 @@
 //! closes it on [`BlitEncoder::end`] or on drop, so an encoder cannot outlive the
 //! scope that created it. Every copy validates its ranges and regions on the CPU
 //! first: a byte range against [`Buffer::len`], a pixel region against the mip
-//! level's dimensions, and a row pitch against the pixel format's block size.
-//! BC formats are 4x4 blocks (8 bytes for BC1, 16 for BC2/BC3), so their
-//! regions must be block-aligned.
-
-use std::marker::PhantomData;
+//! level's dimensions, and a row pitch against the pixel format's block size —
+//! [`PixelFormat::min_bytes_per_row`] and [`PixelFormat::block_dimensions`], the
+//! same table [`Texture`] sizes its own copies with. BC formats are 4x4 blocks
+//! (8 bytes for BC1, 16 for BC2/BC3), so their regions must be block-aligned.
+//!
+//! The binding itself is safe to drop: Metal's command buffer retains what an
+//! encoder binds, and this crate never clears `retainedReferences`.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -16,7 +18,7 @@ use objc2_foundation::NSRange;
 use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLOrigin, MTLSize};
 
 use crate::buffer::Buffer;
-use crate::command::CommandBuffer;
+use crate::command::{CommandBuffer, EncoderGuard};
 use crate::error::{Error, Result, check_range};
 use crate::texture::{PixelFormat, Texture};
 
@@ -25,24 +27,28 @@ use crate::texture::{PixelFormat, Texture};
 pub struct BlitEncoder<'a> {
     raw: Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>,
     ended: bool,
-    /// The exclusive borrow of the command buffer, so no render or compute
-    /// encoder can be live at the same time.
-    _command_buffer: PhantomData<&'a mut CommandBuffer>,
+    /// The command buffer's encoder claim, held for as long as this encoder
+    /// exists so no render or compute encoder can be live at the same time, and
+    /// released after `endEncoding` (declaration order drops `raw` first).
+    _guard: EncoderGuard<'a>,
 }
 
 /// Open a blit encoder on `command_buffer`, unless Metal refuses to provide one.
-pub fn begin(command_buffer: &mut CommandBuffer) -> Result<BlitEncoder<'_>> {
-    // INTEGRATION: once command.rs grows `CommandBuffer::begin_encoder`, claim
-    // that guard here instead of creating the encoder from `raw()`, so the
-    // borrow this function already demands becomes an enforced encoder slot.
-    let raw = command_buffer
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when another encoder is already open on the
+/// command buffer, and [`Error::Creation`] when Metal returns no blit encoder.
+pub fn begin(command_buffer: &CommandBuffer) -> Result<BlitEncoder<'_>> {
+    let guard = command_buffer.begin_encoder()?;
+    let raw = guard
         .raw()
         .blitCommandEncoder()
         .ok_or(Error::Creation("blit command encoder"))?;
     Ok(BlitEncoder {
         raw,
         ended: false,
-        _command_buffer: PhantomData,
+        _guard: guard,
     })
 }
 
@@ -379,29 +385,14 @@ impl std::fmt::Debug for BlitEncoder<'_> {
     }
 }
 
-/// Bytes per block and the block edge in pixels for a pixel format.
-fn block_layout(format: PixelFormat) -> (u64, u64) {
-    match format {
-        PixelFormat::R8Unorm => (1, 1),
-        PixelFormat::B5G6R5Unorm => (2, 1),
-        PixelFormat::Bgra8Unorm | PixelFormat::Rgba8Unorm | PixelFormat::Depth32Float => (4, 1),
-        // A combined depth+stencil texel is one 8-byte unit for blit purposes.
-        PixelFormat::Depth32FloatStencil8 => (8, 1),
-        PixelFormat::Bc1Rgba => (8, 4),
-        PixelFormat::Bc2Rgba | PixelFormat::Bc3Rgba => (16, 4),
-    }
-}
-
 /// Bytes a row of `width` texels occupies in `format`.
+///
+/// The layout itself lives in [`crate::texture`], so a blit and a CPU texture
+/// copy can never disagree about how wide a row is.
 fn row_bytes(format: PixelFormat, width: u64) -> Result<u64> {
-    let (block_bytes, edge) = block_layout(format);
-    let blocks = width
-        .checked_add(edge - 1)
-        .and_then(|padded| padded.checked_div(edge))
-        .ok_or(Error::InvalidArgument("blit region width overflows"))?;
-    blocks
-        .checked_mul(block_bytes)
-        .ok_or(Error::InvalidArgument("blit row size overflows"))
+    let width = u32::try_from(width)
+        .map_err(|_| Error::Unsupported("blit region width exceeds 2^32 pixels"))?;
+    Ok(u64::from(format.min_bytes_per_row(width)))
 }
 
 /// Validate a pixel region against `texture`'s `mip` level.
@@ -422,16 +413,18 @@ fn check_region(
     let (level_width, level_height) = level_size(texture, mip);
     check_range(what, as_u64(origin.x), as_u64(size.width), level_width)?;
     check_range(what, as_u64(origin.y), as_u64(size.height), level_height)?;
-    let (_, edge) = block_layout(texture.pixel_format());
-    if edge > 1
-        && (!as_u64(origin.x).is_multiple_of(edge)
-            || !as_u64(origin.y).is_multiple_of(edge)
-            || !as_u64(size.width).is_multiple_of(edge)
-            || !as_u64(size.height).is_multiple_of(edge))
-    {
-        return Err(Error::InvalidArgument(
-            "compressed blit regions must be block-aligned",
-        ));
+    if let Some((edge_width, edge_height)) = texture.pixel_format().block_dimensions() {
+        let edge_width = u64::from(edge_width);
+        let edge_height = u64::from(edge_height);
+        if !as_u64(origin.x).is_multiple_of(edge_width)
+            || !as_u64(origin.y).is_multiple_of(edge_height)
+            || !as_u64(size.width).is_multiple_of(edge_width)
+            || !as_u64(size.height).is_multiple_of(edge_height)
+        {
+            return Err(Error::InvalidArgument(
+                "compressed blit regions must be block-aligned",
+            ));
+        }
     }
     Ok(())
 }
@@ -478,57 +471,38 @@ fn to_ns(value: u64) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use objc2_metal::{MTLCommandQueue, MTLDevice, MTLStorageMode, MTLTextureDescriptor};
-
     use super::*;
     use crate::buffer::StorageMode;
     use crate::device::Device;
+    use crate::texture::{StorageMode as TextureStorageMode, TextureDescriptor};
 
     fn device() -> Option<Device> {
         Device::system_default().ok()
     }
 
-    /// A command buffer to record into. command.rs has no constructors yet, so
-    /// the test builds its shell directly.
+    /// An uncommitted command buffer from a queue of `device`.
+    ///
+    /// The queue itself may be dropped: a committed buffer retains the queue it
+    /// was made from.
     fn command_buffer(device: &Device) -> Option<CommandBuffer> {
-        let queue = device.raw().newCommandQueue()?;
-        let raw = queue.commandBuffer()?;
-        Some(CommandBuffer { raw })
+        device.new_command_queue().ok()?.command_buffer().ok()
     }
 
     /// Commit and drain, returning whether Metal reported an error.
-    fn commit_ok(command_buffer: &CommandBuffer) -> bool {
-        command_buffer.raw().commit();
-        command_buffer.raw().waitUntilCompleted();
-        command_buffer.raw().error().is_none()
+    fn commit_ok(command_buffer: CommandBuffer) -> bool {
+        let committed = command_buffer.commit();
+        committed.wait_until_completed();
+        committed.error().is_none()
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "objc2 declares the 2D descriptor constructor unsafe"
-    )]
+    /// A shared-storage texture of `format`, using the real descriptor path.
     fn texture(device: &Device, width: u32, height: u32, format: PixelFormat) -> Option<Texture> {
-        let width_ns = usize::try_from(width).ok()?;
-        let height_ns = usize::try_from(height).ok()?;
-        // SAFETY: the descriptor is a local factory object; non-zero dimensions
-        // are all it documents as a requirement.
-        let descriptor = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                format.to_mtl(),
-                width_ns,
-                height_ns,
-                false,
-            )
-        };
-        descriptor.setStorageMode(MTLStorageMode::Shared);
-        let raw = device.raw().newTextureWithDescriptor(&descriptor)?;
-        Some(Texture {
-            raw,
-            width,
-            height,
-            format,
-            mip_levels: 1,
-        })
+        Texture::new(
+            device,
+            &TextureDescriptor::new(width, height, format)
+                .with_storage_mode(TextureStorageMode::Shared),
+        )
+        .ok()
     }
 
     const PIXELS: [u32; 16] = [
@@ -555,19 +529,19 @@ mod tests {
         let Some(device) = device() else {
             return;
         };
-        let Some(mut command_buffer) = command_buffer(&device) else {
+        let Some(command_buffer) = command_buffer(&device) else {
             return;
         };
         let src = Buffer::with_data(&device, &PIXELS, StorageMode::Shared).unwrap();
         let private = Buffer::new(&device, 64, StorageMode::Private).unwrap();
         let back = Buffer::new(&device, 64, StorageMode::Shared).unwrap();
-        let blit = begin(&mut command_buffer).unwrap();
+        let blit = begin(&command_buffer).unwrap();
         blit.copy_buffer_to_buffer(&src, 0, &private, 0, 64)
             .unwrap();
         blit.copy_buffer_to_buffer(&private, 0, &back, 0, 64)
             .unwrap();
         blit.end();
-        assert!(commit_ok(&command_buffer), "Metal reported a blit error");
+        assert!(commit_ok(command_buffer), "Metal reported a blit error");
         let mut out = [0u32; 16];
         back.read(0, &mut out).unwrap();
         assert_eq!(out, PIXELS);
@@ -578,12 +552,12 @@ mod tests {
         let Some(device) = device() else {
             return;
         };
-        let Some(mut command_buffer) = command_buffer(&device) else {
+        let Some(command_buffer) = command_buffer(&device) else {
             return;
         };
         let src = Buffer::new(&device, 64, StorageMode::Shared).unwrap();
         let dst = Buffer::new(&device, 64, StorageMode::Shared).unwrap();
-        let blit = begin(&mut command_buffer).unwrap();
+        let blit = begin(&command_buffer).unwrap();
         assert!(matches!(
             blit.copy_buffer_to_buffer(&src, 0, &dst, 0, 65),
             Err(Error::OutOfBounds { limit: 64, .. })
@@ -599,7 +573,7 @@ mod tests {
         let Some(device) = device() else {
             return;
         };
-        let Some(mut command_buffer) = command_buffer(&device) else {
+        let Some(command_buffer) = command_buffer(&device) else {
             return;
         };
         let Some(target) = texture(&device, 4, 4, PixelFormat::Bgra8Unorm) else {
@@ -613,13 +587,13 @@ mod tests {
             height: 4,
             depth: 1,
         };
-        let blit = begin(&mut command_buffer).unwrap();
+        let blit = begin(&command_buffer).unwrap();
         blit.copy_buffer_to_texture(&src, 0, 16, &target, 0, origin, size)
             .unwrap();
         blit.copy_texture_to_buffer(&target, 0, origin, size, &back, 0, 16)
             .unwrap();
         blit.end();
-        assert!(commit_ok(&command_buffer), "Metal reported a blit error");
+        assert!(commit_ok(command_buffer), "Metal reported a blit error");
         let mut out = [0u32; 16];
         back.read(0, &mut out).unwrap();
         assert_eq!(out, PIXELS);
@@ -630,7 +604,7 @@ mod tests {
         let Some(device) = device() else {
             return;
         };
-        let Some(mut command_buffer) = command_buffer(&device) else {
+        let Some(command_buffer) = command_buffer(&device) else {
             return;
         };
         let (Some(src), Some(dst)) = (
@@ -654,7 +628,7 @@ mod tests {
             height: 2,
             depth: 1,
         };
-        let blit = begin(&mut command_buffer).unwrap();
+        let blit = begin(&command_buffer).unwrap();
         blit.copy_buffer_to_texture(&source, 0, 16, &src, 0, zero, full)
             .unwrap();
         // Define every texel of the destination, so the untouched border is
@@ -666,7 +640,7 @@ mod tests {
         blit.copy_texture_to_buffer(&dst, 0, zero, full, &back, 0, 16)
             .unwrap();
         blit.end();
-        assert!(commit_ok(&command_buffer), "Metal reported a blit error");
+        assert!(commit_ok(command_buffer), "Metal reported a blit error");
         let mut out = [0u32; 16];
         back.read(0, &mut out).unwrap();
         assert_eq!(
@@ -682,14 +656,14 @@ mod tests {
         let Some(device) = device() else {
             return;
         };
-        let Some(mut command_buffer) = command_buffer(&device) else {
+        let Some(command_buffer) = command_buffer(&device) else {
             return;
         };
         let Some(target) = texture(&device, 4, 4, PixelFormat::Bgra8Unorm) else {
             return;
         };
         let src = Buffer::new(&device, 256, StorageMode::Shared).unwrap();
-        let blit = begin(&mut command_buffer).unwrap();
+        let blit = begin(&command_buffer).unwrap();
         let zero = MTLOrigin { x: 0, y: 0, z: 0 };
         // 8x8 does not fit a 4x4 level.
         let oversized = MTLSize {
@@ -728,18 +702,18 @@ mod tests {
         let Some(device) = device() else {
             return;
         };
-        let Some(mut command_buffer) = command_buffer(&device) else {
+        let Some(command_buffer) = command_buffer(&device) else {
             return;
         };
         let buffer = Buffer::new(&device, 16, StorageMode::Shared).unwrap();
-        let blit = begin(&mut command_buffer).unwrap();
+        let blit = begin(&command_buffer).unwrap();
         blit.fill_buffer(&buffer, 4, 8, 0xff).unwrap();
         assert!(matches!(
             blit.fill_buffer(&buffer, 8, 16, 0xff),
             Err(Error::OutOfBounds { .. })
         ));
         blit.end();
-        assert!(commit_ok(&command_buffer), "Metal reported a blit error");
+        assert!(commit_ok(command_buffer), "Metal reported a blit error");
         let mut out = [0u8; 16];
         buffer.read(0, &mut out).unwrap();
         assert_eq!(
@@ -755,13 +729,13 @@ mod tests {
         let Some(device) = device() else {
             return;
         };
-        let Some(mut command_buffer) = command_buffer(&device) else {
+        let Some(command_buffer) = command_buffer(&device) else {
             return;
         };
         let Some(single_level) = texture(&device, 4, 4, PixelFormat::Bgra8Unorm) else {
             return;
         };
-        let blit = begin(&mut command_buffer).unwrap();
+        let blit = begin(&command_buffer).unwrap();
         assert!(matches!(
             blit.generate_mipmaps(&single_level),
             Err(Error::InvalidArgument(_))
@@ -773,16 +747,16 @@ mod tests {
         let Some(device) = device() else {
             return;
         };
-        let Some(mut command_buffer) = command_buffer(&device) else {
+        let Some(command_buffer) = command_buffer(&device) else {
             return;
         };
         let src = Buffer::with_data(&device, &PIXELS, StorageMode::Shared).unwrap();
         let dst = Buffer::new(&device, 64, StorageMode::Shared).unwrap();
         {
-            let blit = begin(&mut command_buffer).unwrap();
+            let blit = begin(&command_buffer).unwrap();
             blit.copy_buffer_to_buffer(&src, 0, &dst, 0, 64).unwrap();
         }
-        assert!(commit_ok(&command_buffer), "Metal reported a blit error");
+        assert!(commit_ok(command_buffer), "Metal reported a blit error");
         let mut out = [0u32; 16];
         dst.read(0, &mut out).unwrap();
         assert_eq!(out, PIXELS);

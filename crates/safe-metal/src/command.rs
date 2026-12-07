@@ -82,6 +82,17 @@ pub struct CommandQueue {
 
 /// One batch of GPU work. Encoders are created from it; it is submitted with
 /// [`CommandBuffer::commit`].
+///
+/// # Retained resources
+///
+/// This crate relies on the command buffer retaining every resource an encoder
+/// binds: `retainedReferences` defaults to `true`, this crate creates buffers
+/// through the retaining `commandBuffer()` variant and never through
+/// `commandBufferWithUnretainedReferences()`, and nothing ever clears the flag.
+/// That is what lets [`crate::render::RenderEncoder::set_pipeline`],
+/// [`crate::render::RenderEncoder::set_vertex_buffer`] and the blit copies take
+/// `&T` instead of borrowing the resource for as long as the submission lives:
+/// dropping the Rust wrapper after binding leaves Metal's own reference.
 pub struct CommandBuffer {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     encoder_open: Cell<bool>,
@@ -149,11 +160,6 @@ impl CommandQueue {
     /// A label Metal shows in its debugger and in error reports.
     pub fn set_label(&self, label: &str) {
         self.raw.setLabel(Some(&NSString::from_str(label)));
-    }
-
-    /// The underlying Metal object, for sibling modules.
-    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
-        &self.raw
     }
 }
 
@@ -265,11 +271,6 @@ impl CommittedCommandBuffer {
         self.raw
             .error()
             .map(|error| Error::CommandBuffer(error.localizedDescription().to_string()))
-    }
-
-    /// The underlying Metal object, for sibling modules.
-    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLCommandBuffer> {
-        &self.raw
     }
 }
 
@@ -450,6 +451,21 @@ mod tests {
             "completion handler ran more than once"
         );
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn command_buffers_retain_what_encoders_bind() {
+        let Some(queue) = queue() else {
+            return;
+        };
+        let buffer = queue.command_buffer().expect("command buffer");
+        // render.rs and blit.rs take `&Buffer` / `&Texture` / `&Pipeline` and drop
+        // them while the pass is still recording. That is only sound because the
+        // command buffer holds its own reference to each bound resource.
+        assert!(
+            buffer.raw().retainedReferences(),
+            "the crate relies on retainedReferences staying true"
+        );
     }
 
     #[test]

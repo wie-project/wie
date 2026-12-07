@@ -2,10 +2,18 @@
 //!
 //! One [`StorageMode::Shared`] buffer holds `frames` equal regions. A renderer
 //! keeps `frames` in flight (see [`crate::command::FramesInFlight`]), calls
-//! [`RingBuffer::begin_frame`] with the slot whose GPU work has finished, and
+//! [`RingBuffer::begin_frame`] with the [`FrameSlot`] it just acquired, and
 //! bumps constant data into that slot's region for the frame it is recording.
-//! Reusing a slot only after its command buffer completed is what keeps a CPU
-//! write from racing a GPU read; see the [`crate::buffer`] module docs.
+//!
+//! Reusing a region only after its command buffer completed is what keeps a CPU
+//! write from racing a GPU read (see the [`crate::buffer`] module docs), and the
+//! slot is the proof of that: [`crate::command::FramesInFlight::acquire`] only
+//! hands out a slot
+//! whose previous frame has finished, so taking a slot rather than a bare index
+//! makes the write into a region a previous frame may still read unrepresentable.
+//! The slot must outlive the submission — keep it until
+//! [`FrameSlot::signal_on_completion`] has been called on the command buffer
+//! that reads this region, then let it drop.
 //!
 //! # Growth
 //!
@@ -21,6 +29,7 @@
 use bytemuck::Pod;
 
 use crate::buffer::{Buffer, StorageMode};
+use crate::command::FrameSlot;
 use crate::device::Device;
 use crate::error::{Error, Result};
 
@@ -80,11 +89,26 @@ impl RingBuffer {
         })
     }
 
-    /// Reset the ring to `slot`, the frame whose GPU work finished.
+    /// Reset the ring to the region of `slot`, the frame whose GPU work has
+    /// finished.
+    ///
+    /// Taking the [`FrameSlot`] rather than its index is what ties the write to
+    /// the frame: a slot only exists while [`crate::command::FramesInFlight`]
+    /// vouches that its previous use has drained, and the caller keeps it alive
+    /// until the new frame's command buffer completes
+    /// ([`FrameSlot::signal_on_completion`]). Nothing in this module can check
+    /// that the slot outlives the submission; that is the one part of the
+    /// contract left to the caller.
     ///
     /// Also releases buffers retired long enough ago that no in-flight command
     /// buffer can still reference them.
-    pub fn begin_frame(&mut self, slot: usize) -> Result<()> {
+    pub fn begin_frame(&mut self, slot: &FrameSlot) -> Result<()> {
+        self.begin_frame_index(slot.index())
+    }
+
+    /// `begin_frame` by index, for tests that exercise the range check and for
+    /// code that already holds a validated index.
+    fn begin_frame_index(&mut self, slot: usize) -> Result<()> {
         let frames = as_u64(self.frames)?;
         if as_u64(slot)? >= frames {
             return Err(Error::OutOfBounds {
@@ -244,9 +268,27 @@ fn as_usize(value: u64) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::FramesInFlight;
 
     fn device() -> Option<Device> {
         Device::system_default().ok()
+    }
+
+    /// Begin a frame on `index` of `ring`, through a real [`FrameSlot`].
+    ///
+    /// A `FramesInFlight` of `index + 1` slots hands them out in order, so this
+    /// acquires and drops its way up to the index the test wants while going
+    /// through the same API a renderer uses.
+    fn begin_frame(ring: &mut RingBuffer, index: usize) {
+        let frames = FramesInFlight::new(index + 1).expect("frames in flight");
+        let mut slot = frames.acquire();
+        for _ in 0..index {
+            drop(slot);
+            slot = frames.acquire();
+        }
+        assert_eq!(slot.index(), index);
+        ring.begin_frame(&slot)
+            .expect("the frame slot is inside the ring");
     }
 
     fn read_back(ring: &RingBuffer, alloc: RingAlloc) -> Vec<u8> {
@@ -261,7 +303,7 @@ mod tests {
             return;
         };
         let mut ring = RingBuffer::new(&device, 1024, 3).unwrap();
-        ring.begin_frame(0).unwrap();
+        begin_frame(&mut ring, 0);
         let first = ring.alloc(&[1u8; 4], 256).unwrap();
         let second = ring.alloc(&[2u8; 4], 256).unwrap();
         let third = ring.alloc(&[3u8; 4], 256).unwrap();
@@ -278,13 +320,13 @@ mod tests {
             return;
         };
         let mut ring = RingBuffer::new(&device, 1024, 3).unwrap();
-        ring.begin_frame(1).unwrap();
+        begin_frame(&mut ring, 1);
         let first = ring.alloc(&[9u8; 8], 256).unwrap();
         assert_eq!(first.offset, 1024);
-        ring.begin_frame(1).unwrap();
+        begin_frame(&mut ring, 1);
         let reused = ring.alloc(&[9u8; 8], 256).unwrap();
         assert_eq!(reused.offset, 1024);
-        ring.begin_frame(2).unwrap();
+        begin_frame(&mut ring, 2);
         let other_slot = ring.alloc(&[9u8; 8], 256).unwrap();
         assert_eq!(other_slot.offset, 2048);
     }
@@ -296,7 +338,7 @@ mod tests {
         };
         let mut ring = RingBuffer::new(&device, 256, 2).unwrap();
         assert_eq!(ring.buffer().len(), 512);
-        ring.begin_frame(0).unwrap();
+        begin_frame(&mut ring, 0);
         let small = ring.alloc(&[7u8; 16], 256).unwrap();
         assert_eq!(small.offset, 0);
         let big = ring.alloc(&[0u8; 512], 256).unwrap();
@@ -313,10 +355,10 @@ mod tests {
             return;
         };
         let mut ring = RingBuffer::new(&device, 256, 2).unwrap();
-        ring.begin_frame(0).unwrap();
+        begin_frame(&mut ring, 0);
         ring.alloc(&[0u8; 1024], 256).unwrap();
         let grown = ring.buffer().len();
-        ring.begin_frame(1).unwrap();
+        begin_frame(&mut ring, 1);
         ring.alloc(&[0u8; 8], 256).unwrap();
         assert_eq!(ring.buffer().len(), grown);
     }
@@ -327,8 +369,10 @@ mod tests {
             return;
         };
         let mut ring = RingBuffer::new(&device, 256, 2).unwrap();
+        // The index form is the only way to name a slot no `FramesInFlight`
+        // would hand out, which is why the range check stays.
         assert!(matches!(
-            ring.begin_frame(2),
+            ring.begin_frame_index(2),
             Err(Error::OutOfBounds { limit: 2, .. })
         ));
     }
@@ -339,7 +383,7 @@ mod tests {
             return;
         };
         let mut ring = RingBuffer::new(&device, 256, 2).unwrap();
-        ring.begin_frame(0).unwrap();
+        begin_frame(&mut ring, 0);
         assert!(matches!(
             ring.alloc(&[0u8; 4], 0),
             Err(Error::InvalidArgument(_))
