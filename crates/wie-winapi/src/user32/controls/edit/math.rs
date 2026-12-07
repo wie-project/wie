@@ -374,12 +374,15 @@ pub(super) struct EditScrollContext {
 /// and the wrap-aware visual row count.
 pub(super) fn edit_scroll_context(state: &mut WinApiState, hwnd: u64) -> Option<EditScrollContext> {
     let (client_height, text, style, width, caret) = {
-        let ws = state.window_state();
-        let w = ws
+        let window_state = state.window_state();
+        let w = window_state
             .windows
             .iter()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))?;
-        let caret = match ws.control_states.get(&crate::handles::Hwnd::from(hwnd)) {
+        let caret = match window_state
+            .control_states
+            .get(&crate::handles::Hwnd::from(hwnd))
+        {
             Some(ControlState::Edit { caret, .. }) => *caret,
             _ => 0,
         };

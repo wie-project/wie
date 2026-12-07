@@ -89,21 +89,23 @@ where
 /// glyph that is drawn at the click.
 fn edit_char_at_point(state: &mut WinApiState, hwnd: u64, x: i32, y: i32) -> Option<usize> {
     let (text, style, width, height, first_visible_line, first_visible_column, caret) = {
-        let ws = state.window_state();
-        let w = ws
+        let window_state = state.window_state();
+        let w = window_state
             .windows
             .iter()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))?;
-        let (first_visible_line, first_visible_column, caret) =
-            match ws.control_states.get(&crate::handles::Hwnd::from(hwnd)) {
-                Some(ControlState::Edit {
-                    first_visible_line,
-                    first_visible_column,
-                    caret,
-                    ..
-                }) => (*first_visible_line, *first_visible_column, *caret),
-                _ => (0, 0, 0),
-            };
+        let (first_visible_line, first_visible_column, caret) = match window_state
+            .control_states
+            .get(&crate::handles::Hwnd::from(hwnd))
+        {
+            Some(ControlState::Edit {
+                first_visible_line,
+                first_visible_column,
+                caret,
+                ..
+            }) => (*first_visible_line, *first_visible_column, *caret),
+            _ => (0, 0, 0),
+        };
         (
             w.control_text.clone(),
             w.style,
@@ -189,8 +191,8 @@ pub(super) fn edit_mouse_down(state: &mut WinApiState, hwnd: u64, x: i32, y: i32
         return;
     };
     let span = {
-        let ws = state.window_state();
-        let style = ws
+        let window_state = state.window_state();
+        let style = window_state
             .windows
             .iter()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -201,7 +203,7 @@ pub(super) fn edit_mouse_down(state: &mut WinApiState, hwnd: u64, x: i32, y: i32
             sel_end,
             goal_column,
             ..
-        } = edit_state_mut(&mut ws.control_states, hwnd, style)
+        } = edit_state_mut(&mut window_state.control_states, hwnd, style)
         else {
             return;
         };
@@ -317,7 +319,7 @@ pub(super) fn edit_mouse_move(state: &mut WinApiState, hwnd: u64, x: i32, y: i32
     if state.window_state().capture_window_handle != crate::handles::Hwnd::from(hwnd) {
         return false;
     }
-    if let Some(drag) = scrollbar_drag_of(state, hwnd) {
+    if let Some(drag) = current_scrollbar_drag(state, hwnd) {
         return edit_scrollbar_drag(state, hwnd, drag, x, y);
     }
     let Some(index) = edit_char_at_point(state, hwnd, x, y) else {
@@ -325,8 +327,8 @@ pub(super) fn edit_mouse_move(state: &mut WinApiState, hwnd: u64, x: i32, y: i32
     };
     let mut dirty_span: Option<(usize, usize)> = None;
     let changed = {
-        let ws = state.window_state();
-        let style = ws
+        let window_state = state.window_state();
+        let style = window_state
             .windows
             .iter()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -337,7 +339,7 @@ pub(super) fn edit_mouse_move(state: &mut WinApiState, hwnd: u64, x: i32, y: i32
             sel_end,
             goal_column,
             ..
-        } = edit_state_mut(&mut ws.control_states, hwnd, style)
+        } = edit_state_mut(&mut window_state.control_states, hwnd, style)
         else {
             return false;
         };
@@ -382,7 +384,7 @@ pub(super) fn edit_mouse_move(state: &mut WinApiState, hwnd: u64, x: i32, y: i32
 }
 
 /// The in-flight thumb drag of `hwnd`, if any.
-fn scrollbar_drag_of(state: &WinApiState, hwnd: u64) -> Option<ScrollDrag> {
+fn current_scrollbar_drag(state: &WinApiState, hwnd: u64) -> Option<ScrollDrag> {
     match control_state(state, hwnd) {
         Some(ControlState::Edit { scrollbar_drag, .. }) => *scrollbar_drag,
         _ => None,
@@ -503,8 +505,8 @@ pub(super) fn edit_mouse_dblclk(state: &mut WinApiState, hwnd: u64, x: i32, y: i
         return;
     };
     let span = {
-        let ws = state.window_state();
-        let Some(window) = ws
+        let window_state = state.window_state();
+        let Some(window) = window_state
             .windows
             .iter_mut()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -520,7 +522,7 @@ pub(super) fn edit_mouse_dblclk(state: &mut WinApiState, hwnd: u64, x: i32, y: i
             sel_end,
             goal_column,
             ..
-        } = edit_state_mut(&mut ws.control_states, hwnd, style)
+        } = edit_state_mut(&mut window_state.control_states, hwnd, style)
         else {
             return;
         };
