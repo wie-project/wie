@@ -3,7 +3,7 @@
 //! Manages per-window compositing surfaces and frame publishing so
 //! CreateDIBSection → SelectObject → BitBlt actually renders pixels.
 
-use ahash::HashMapExt;
+use ahash::{HashMapExt, HashSetExt};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -810,7 +810,7 @@ pub struct PresentState {
     /// already unions every write, and the pixel buffer stays in the surface
     /// until the drain, so the published frame is byte-identical to the
     /// per-call publishes it replaces.
-    pub(crate) pending_publishes: std::collections::HashSet<crate::handles::Hwnd>,
+    pub(crate) pending_publishes: ahash::HashSet<crate::handles::Hwnd>,
     /// Monotonic fingerprint of the guest's top-level window SET: bumped on
     /// every create/destroy of a parentless window (see
     /// [`Self::register_top_level`] / [`Self::unregister_top_level`]).
@@ -895,7 +895,7 @@ impl PresentState {
             publish_ns_last: 0,
             blit_copy_ns: 0,
             blit_copy_ns_last: 0,
-            pending_publishes: std::collections::HashSet::new(),
+            pending_publishes: ahash::HashSet::new(),
             windows_rev: 0,
             z_order: Vec::new(),
             z_rev: 0,
