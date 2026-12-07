@@ -886,8 +886,8 @@ impl GuestHandle {
         let Ok(mut state) = self.state.try_lock() else {
             return;
         };
-        let ws = state.window_state();
-        if let Some(window) = ws.windows.iter_mut().find(|w| w.handle == hwnd) {
+        let window_state = state.window_state();
+        if let Some(window) = window_state.windows.iter_mut().find(|w| w.handle == hwnd) {
             window.width = size.width;
             window.height = size.height;
             window.client_rect = (0, 0, window.width, window.height);
@@ -909,14 +909,14 @@ impl GuestHandle {
         let mut descendants: Vec<wie_winapi::port::Hwnd> = Vec::new();
         let mut frontier = vec![hwnd];
         while let Some(parent) = frontier.pop() {
-            for w in &ws.windows {
+            for w in &window_state.windows {
                 if w.parent_handle == parent {
                     descendants.push(w.handle);
                     frontier.push(w.handle);
                 }
             }
         }
-        for w in ws.windows.iter_mut() {
+        for w in window_state.windows.iter_mut() {
             if descendants.contains(&w.handle) {
                 w.invalidated = true;
             }
@@ -945,9 +945,9 @@ impl GuestHandle {
     #[must_use]
     pub fn take_host_geometry_request(&self) -> Option<(u64, i32, i32, i32, i32)> {
         let mut state = self.lock_state()?;
-        let ws = state.window_state();
-        let rect = ws.host_geometry_request.take()?;
-        let hwnd = ws.host_geometry_hwnd.take()?;
+        let window_state = state.window_state();
+        let rect = window_state.host_geometry_request.take()?;
+        let hwnd = window_state.host_geometry_hwnd.take()?;
         Some((hwnd, rect.0, rect.1, rect.2, rect.3))
     }
 }
