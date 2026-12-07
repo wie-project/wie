@@ -79,7 +79,7 @@ fn buffer_row_for_scanline(dib: &DibView, scanline: i64) -> Option<usize> {
 
 /// The image size in bytes (stride × |height|) — the `biSizeImage` value.
 #[must_use]
-fn image_size(dib: &DibView) -> u64 {
+fn image_byte_len(dib: &DibView) -> u64 {
     let h = u64::from(dib.height.unsigned_abs());
     u64::try_from(dib.stride.max(0))
         .unwrap_or(0)
@@ -98,7 +98,7 @@ fn write_bitmap_info_header(
     dib: &DibView,
     lpbi: u64,
 ) -> Result<()> {
-    let size = image_size(dib);
+    let image_bytes = image_byte_len(dib);
     with_typed_write::<BitmapInfoHeader, _, _>(engine, lpbi, |header| {
         header.bi_size = u32::try_from(std::mem::size_of::<BitmapInfoHeader>()).unwrap_or(0);
         header.bi_width = dib.width;
@@ -106,7 +106,7 @@ fn write_bitmap_info_header(
         header.bi_planes = 1;
         header.bi_bit_count = dib.bit_count;
         header.bi_compression = 0; // BI_RGB
-        header.bi_size_image = u32::try_from(size).unwrap_or(0);
+        header.bi_size_image = u32::try_from(image_bytes).unwrap_or(0);
         Ok(())
     })
     .context("failed to write GetDIBits BITMAPINFOHEADER")
@@ -114,7 +114,7 @@ fn write_bitmap_info_header(
 
 /// Copy `cLines` scan lines between a DIB buffer and a guest row buffer.
 ///
-/// `from_dib` selects the direction: `true` copies DIB → guest (`GetDIBits`),
+/// `is_dib_source` selects the direction: `true` copies DIB → guest (`GetDIBits`),
 /// `false` copies guest → DIB (`SetDIBits`). Scan lines are numbered from the
 /// top of the image and mapped through [`buffer_row_for_scanline`], so the
 /// copy honors the DIB's top-down / bottom-up orientation. Returns the number
@@ -126,15 +126,15 @@ fn copy_scan_lines(
     start: u32,
     c_lines: u32,
     buf_va: u64,
-    from_dib: bool,
+    is_dib_source: bool,
 ) -> Result<u64> {
     let bytes_per_row = row_bytes(dib);
     if bytes_per_row == 0 || buf_va == 0 {
         return Ok(0);
     }
     let stride = usize::try_from(dib.stride.max(0)).unwrap_or(0);
-    let mut row = vec![0_u8; bytes_per_row];
-    let mut copied = 0_u64;
+    let mut row_buffer = vec![0_u8; bytes_per_row];
+    let mut copied_lines = 0_u64;
     for i in 0..c_lines {
         let scanline = i64::from(start) + i64::from(i);
         let Some(buf_row) = buffer_row_for_scanline(dib, scanline) else {
@@ -151,20 +151,20 @@ fn copy_scan_lines(
             )
             .unwrap_or(0),
         );
-        if from_dib {
-            if engine.mem_read(dib_row_va, &mut row).is_err()
-                || engine.mem_write(buf_row_va, &row).is_err()
+        if is_dib_source {
+            if engine.mem_read(dib_row_va, &mut row_buffer).is_err()
+                || engine.mem_write(buf_row_va, &row_buffer).is_err()
             {
                 break;
             }
-        } else if engine.mem_read(buf_row_va, &mut row).is_err()
-            || engine.mem_write(dib_row_va, &row).is_err()
+        } else if engine.mem_read(buf_row_va, &mut row_buffer).is_err()
+            || engine.mem_write(dib_row_va, &row_buffer).is_err()
         {
             break;
         }
-        copied = copied.saturating_add(1);
+        copied_lines = copied_lines.saturating_add(1);
     }
-    Ok(copied)
+    Ok(copied_lines)
 }
 
 /// Read the shared 7-argument prologue of `GetDIBits` / `SetDIBits`.
@@ -355,17 +355,17 @@ fn blit_dib_region(
     if dst_cx <= 0 || dst_cy <= 0 || src_cx <= 0 || src_cy <= 0 {
         return;
     }
-    let sw = i32::try_from(surface_stride).unwrap_or(0).max(1);
-    let sh = i32::try_from(surface_h).unwrap_or(0).max(1);
+    let surface_w_i = i32::try_from(surface_stride).unwrap_or(0).max(1);
+    let surface_h_i = i32::try_from(surface_h).unwrap_or(0).max(1);
     // Clip the dest rect to the surface; the source origin shifts with it.
     // The clip width is bounded by the LOGICAL width of the surface, which
-    // callers track separately — here `sw` bounds only row indexing, so the
+    // callers track separately — here `surface_w_i` bounds only row indexing, so the
     // caller must pass a dest rect already clipped to the logical width (it
     // does: `dst_cx` comes from the guest call's dest extents).
     let clip_left = surface_x.max(0);
     let clip_top = surface_y.max(0);
-    let clip_right = surface_x.saturating_add(dst_cx).min(sw);
-    let clip_bottom = surface_y.saturating_add(dst_cy).min(sh);
+    let clip_right = surface_x.saturating_add(dst_cx).min(surface_w_i);
+    let clip_bottom = surface_y.saturating_add(dst_cy).min(surface_h_i);
     if clip_left >= clip_right || clip_top >= clip_bottom {
         return;
     }
@@ -377,19 +377,19 @@ fn blit_dib_region(
     let surf_stride_us = usize::try_from(surface_stride).unwrap_or(0);
     // The 1:1 32-bpp game-frame case converts whole rows with the SIMD
     // format pass instead of per-pixel math.
-    let fast_1to1 = bpp == 32 && dst_cx == src_cx && dst_cy == src_cy;
+    let is_fast_1to1 = bpp == 32 && dst_cx == src_cx && dst_cy == src_cy;
     let fast_src_start = usize::try_from(src_x.max(0)).unwrap_or(0).saturating_mul(4);
     let fast_copy_w = usize::try_from(clip_right - clip_left).unwrap_or(0);
     let fast_left_us = usize::try_from(clip_left).unwrap_or(0);
 
     // Row→dest writer shared by the zero-copy and fallback loops: samples the
     // source row (nearest neighbour) and writes the clipped dest columns.
-    let write_row = |row_bytes: &[u8], dy: i32, dest: &mut [u32]| {
+    let write_row = |src_row_bytes: &[u8], dy: i32, dest: &mut [u32]| {
         let dst_row_base = usize::try_from(dy)
             .unwrap_or(0)
             .saturating_mul(surf_stride_us);
-        if fast_1to1 {
-            let src_row = row_bytes
+        if is_fast_1to1 {
+            let src_row = src_row_bytes
                 .get(fast_src_start..fast_src_start.saturating_add(fast_copy_w.saturating_mul(4)));
             let dst_row = dest.get_mut(
                 dst_row_base.saturating_add(fast_left_us)
@@ -412,20 +412,22 @@ fn blit_dib_region(
             if sx < 0 || sx >= src_w_i {
                 continue;
             }
-            let byte = usize::try_from(sx).unwrap_or(0).saturating_mul(bpp_bytes);
-            let Some(src_slice) = row_bytes.get(byte..byte.saturating_add(bpp_bytes)) else {
+            let byte_offset = usize::try_from(sx).unwrap_or(0).saturating_mul(bpp_bytes);
+            let Some(src_slice) =
+                src_row_bytes.get(byte_offset..byte_offset.saturating_add(bpp_bytes))
+            else {
                 continue;
             };
             // 0x00RRGGBB for the present surface (mask_bgra, or manual for 24bpp).
-            let px = if bpp == 32 {
+            let pixel_value = if bpp == 32 {
                 u32::from_le_bytes(src_slice.try_into().unwrap_or([0, 0, 0, 0])) & 0x00FF_FFFF
             } else {
                 let (r, g, b) = (src_slice[2], src_slice[1], src_slice[0]);
                 (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
             };
-            let idx = dst_row_base.saturating_add(usize::try_from(dx).unwrap_or(0));
-            if let Some(slot) = dest.get_mut(idx) {
-                *slot = px;
+            let dest_index = dst_row_base.saturating_add(usize::try_from(dx).unwrap_or(0));
+            if let Some(slot) = dest.get_mut(dest_index) {
+                *slot = pixel_value;
             }
         }
     };
@@ -440,7 +442,7 @@ fn blit_dib_region(
     {
         for dy in clip_top..clip_bottom {
             let Some(buf_row) =
-                dib_row_offset(src_h_i, bottom_up, dy, surface_y, src_y, src_cy, dst_cy)
+                dib_buffer_row(src_h_i, bottom_up, dy, surface_y, src_y, src_cy, dst_cy)
             else {
                 continue;
             };
@@ -456,19 +458,19 @@ fn blit_dib_region(
         return;
     }
     // Fallback: non-contiguous buffer — one-row scratch, read per row.
-    let mut row = vec![0_u8; stride.max(1)];
+    let mut row_buffer = vec![0_u8; stride.max(1)];
     for dy in clip_top..clip_bottom {
         let Some(buf_row) =
-            dib_row_offset(src_h_i, bottom_up, dy, surface_y, src_y, src_cy, dst_cy)
+            dib_buffer_row(src_h_i, bottom_up, dy, surface_y, src_y, src_cy, dst_cy)
         else {
             continue;
         };
         let row_off = buf_row.saturating_mul(stride);
         let row_va = src_va.saturating_add(u64::try_from(row_off).unwrap_or(0));
-        if engine.mem_read(row_va, &mut row).is_err() {
+        if engine.mem_read(row_va, &mut row_buffer).is_err() {
             continue;
         }
-        write_row(&row, dy, dest);
+        write_row(&row_buffer, dy, dest);
     }
 }
 
@@ -476,7 +478,7 @@ fn blit_dib_region(
 /// row `dy` samples (nearest neighbour + bottom-up flip). `None` when
 /// off-image. Callers scale by the image's byte stride.
 #[allow(clippy::too_many_arguments)]
-fn dib_row_offset(
+fn dib_buffer_row(
     src_h_i: i32,
     bottom_up: bool,
     dy: i32,
@@ -528,18 +530,18 @@ fn publish_device_dib_blit(
     src_cx: i32,
     src_cy: i32,
 ) -> Result<bool> {
-    let Some(info) = resolve_dest_info(state, hdc) else {
+    let Some(dest_window) = resolve_dest_info(state, hdc) else {
         return Ok(false); // memory/screen DC — no host surface to paint
     };
     let Some((image_w, image_h, bottom_up, bpp)) = read_bmi_geometry(engine, lpbi)? else {
         return Ok(false);
     };
-    state.ensure_surface(info.hwnd, info.width, info.height);
-    let surface_x = dest_x.saturating_add(info.offset_x);
-    let surface_y = dest_y.saturating_add(info.offset_y);
+    state.ensure_surface(dest_window.hwnd, dest_window.width, dest_window.height);
+    let surface_x = dest_x.saturating_add(dest_window.offset_x);
+    let surface_y = dest_y.saturating_add(dest_window.offset_y);
     {
         let Some((dest, surface_stride)) = state
-            .surface_mut(info.hwnd)
+            .surface_mut(dest_window.hwnd)
             .map(|s| (&mut s.pixels[..], s.stride))
         else {
             return Ok(false);
@@ -547,7 +549,7 @@ fn publish_device_dib_blit(
         blit_dib_region(
             engine,
             surface_stride,
-            info.height,
+            dest_window.height,
             dest,
             bits_va,
             image_w,
@@ -566,15 +568,15 @@ fn publish_device_dib_blit(
     }
     // Report the clipped blit region as dirty so the deferred publish uploads
     // only the repainted area (under-marking would corrupt the GPU staging).
-    let dirty_w = i32::try_from(info.width).unwrap_or(0);
-    let dirty_h = i32::try_from(info.height).unwrap_or(0);
+    let dirty_w = i32::try_from(dest_window.width).unwrap_or(0);
+    let dirty_h = i32::try_from(dest_window.height).unwrap_or(0);
     let left = surface_x.clamp(0, dirty_w);
     let top = surface_y.clamp(0, dirty_h);
     let right = surface_x.saturating_add(dst_cx).clamp(0, dirty_w);
     let bottom = surface_y.saturating_add(dst_cy).clamp(0, dirty_h);
     if right > left && bottom > top {
         state.mark_dirty(
-            info.hwnd,
+            dest_window.hwnd,
             IRect {
                 left,
                 top,
@@ -583,7 +585,7 @@ fn publish_device_dib_blit(
             },
         );
     }
-    state.publish_deferred(info.hwnd);
+    state.publish_deferred(dest_window.hwnd);
     Ok(true)
 }
 

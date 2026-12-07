@@ -32,7 +32,7 @@ use crate::{
 };
 
 use super::font_system::{EnumFamilyMetrics, enum_family_metrics, system_family_names};
-use super::state::dc_resolved_font;
+use super::state::resolve_dc_font;
 
 /// `TRUETYPE_FONTTYPE` — the `FontType` reported for every fontdb face.
 const TRUETYPE_FONTTYPE: u32 = 4;
@@ -127,19 +127,19 @@ fn text_metrics_from_enum(metrics: &EnumFamilyMetrics, charset: u8) -> TextMetri
     }
 }
 
-/// Fill a fixed `[u16; N]` from `s`, NUL-terminated and truncated to fit.
-fn write_utf16_into<const N: usize>(dst: &mut [u16; N], s: &str) {
+/// Fill a fixed `[u16; N]` from `text`, NUL-terminated and truncated to fit.
+fn write_utf16_into<const N: usize>(dst: &mut [u16; N], text: &str) {
     for (slot, unit) in dst
         .iter_mut()
-        .zip(s.encode_utf16().take(N.saturating_sub(1)))
+        .zip(text.encode_utf16().take(N.saturating_sub(1)))
     {
         *slot = unit;
     }
 }
 
-/// Fill a fixed `[u8; N]` from `s` (Windows-1252), NUL-terminated/truncated.
-fn write_ansi_into<const N: usize>(dst: &mut [u8; N], s: &str) {
-    let bytes = encode_cp1252(s);
+/// Fill a fixed `[u8; N]` from `text` (Windows-1252), NUL-terminated/truncated.
+fn write_ansi_into<const N: usize>(dst: &mut [u8; N], text: &str) {
+    let bytes = encode_cp1252(text);
     for (slot, byte) in dst.iter_mut().zip(bytes.iter().take(N.saturating_sub(1))) {
         *slot = *byte;
     }
@@ -338,38 +338,38 @@ fn log_font_a_from_w(lf: &LogFontW) -> LogFontA {
     out
 }
 
-fn fill_text_metric_w(tm: &mut TextMetricW, m: &TextMetrics) {
-    tm.height = m.height;
-    tm.ascent = m.ascent;
-    tm.descent = m.descent;
-    tm.internal_leading = m.internal_leading;
-    tm.external_leading = m.external_leading;
-    tm.avg_char_width = m.avg_width;
-    tm.max_char_width = m.max_width;
-    tm.weight = m.weight;
+fn fill_text_metric_w(tm: &mut TextMetricW, metrics: &TextMetrics) {
+    tm.height = metrics.height;
+    tm.ascent = metrics.ascent;
+    tm.descent = metrics.descent;
+    tm.internal_leading = metrics.internal_leading;
+    tm.external_leading = metrics.external_leading;
+    tm.avg_char_width = metrics.avg_width;
+    tm.max_char_width = metrics.max_width;
+    tm.weight = metrics.weight;
     tm.overhang = 0;
     tm.digitized_aspect_x = 0;
     tm.digitized_aspect_y = 0;
-    tm.italic = u8::from(m.italic);
+    tm.italic = u8::from(metrics.italic);
     tm.pitch_and_family = 0x01; // TMPF_VECTOR
-    tm.charset = m.charset;
+    tm.charset = metrics.charset;
 }
 
-fn fill_text_metric_a(tm: &mut TextMetricA, m: &TextMetrics) {
-    tm.height = m.height;
-    tm.ascent = m.ascent;
-    tm.descent = m.descent;
-    tm.internal_leading = m.internal_leading;
-    tm.external_leading = m.external_leading;
-    tm.avg_char_width = m.avg_width;
-    tm.max_char_width = m.max_width;
-    tm.weight = m.weight;
+fn fill_text_metric_a(tm: &mut TextMetricA, metrics: &TextMetrics) {
+    tm.height = metrics.height;
+    tm.ascent = metrics.ascent;
+    tm.descent = metrics.descent;
+    tm.internal_leading = metrics.internal_leading;
+    tm.external_leading = metrics.external_leading;
+    tm.avg_char_width = metrics.avg_width;
+    tm.max_char_width = metrics.max_width;
+    tm.weight = metrics.weight;
     tm.overhang = 0;
     tm.digitized_aspect_x = 0;
     tm.digitized_aspect_y = 0;
-    tm.italic = u8::from(m.italic);
+    tm.italic = u8::from(metrics.italic);
     tm.pitch_and_family = 0x01; // TMPF_VECTOR
-    tm.charset = m.charset;
+    tm.charset = metrics.charset;
 }
 
 /// Shared enumeration driver: build the item list, register it, write the
@@ -423,9 +423,9 @@ fn start_enumeration(
 /// Advance the enumeration index to the next item, returning it (or `None`
 /// when the enumeration is complete). Pure — the caller writes the item to
 /// guest memory and issues the next callback.
-fn advance_index(e: &mut EnumerationState) -> Option<&EnumItem> {
-    e.index = e.index.saturating_add(1);
-    e.items.get(e.index)
+fn advance_index(enumeration: &mut EnumerationState) -> Option<&EnumItem> {
+    enumeration.index = enumeration.index.saturating_add(1);
+    enumeration.items.get(enumeration.index)
 }
 
 /// Advance a font enumeration to the next item (called by the runtime on each
@@ -604,7 +604,7 @@ fn get_glyph_outline(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
 
     let ch = char::from_u32(u32::try_from(uchar).unwrap_or(0)).unwrap_or('?');
     let glyph = state.with_font_engine(|state, font_engine| {
-        let resolved = dc_resolved_font(state, hdc, font_engine);
+        let resolved = resolve_dc_font(state, hdc, font_engine);
         resolved.as_ref().and_then(|(_, r)| r.glyph_outline(ch))
     });
     let Some(glyph) = glyph else {
@@ -612,8 +612,9 @@ fn get_glyph_outline(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     };
 
     let bitmap = build_glyph_bitmap(&glyph);
-    let metrics_size = u64::try_from(std::mem::size_of::<GlyphMetrics>()).unwrap_or(0);
-    let total = metrics_size.saturating_add(u64::try_from(bitmap.len()).unwrap_or(0));
+    let metrics_byte_len = u64::try_from(std::mem::size_of::<GlyphMetrics>()).unwrap_or(0);
+    let required_byte_len =
+        metrics_byte_len.saturating_add(u64::try_from(bitmap.len()).unwrap_or(0));
 
     if lpgm != 0 {
         with_typed_write::<GlyphMetrics, _, _>(engine, lpgm, |gm| {
@@ -629,7 +630,7 @@ fn get_glyph_outline(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     }
 
     if lpv_buffer != 0 {
-        if u64::from(cb_buffer) < total {
+        if u64::from(cb_buffer) < required_byte_len {
             return ctx.finish(GDI_ERROR);
         }
         write_bytes(engine, lpv_buffer, &bitmap).context("failed to write glyph bitmap")?;
@@ -637,7 +638,7 @@ fn get_glyph_outline(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
 
     // With a NULL buffer this is the required size; with a buffer it is the
     // number of bytes written.
-    ctx.finish(total)
+    ctx.finish(required_byte_len)
 }
 
 /// Handles `GDI32.dll!GetGlyphOutlineW`.
@@ -695,8 +696,8 @@ pub(crate) fn handle_add_font_resource_w(
     let state = &mut *ctx.state;
     let path_va = read_arg(engine, ArgReg::Rcx, "AddFontResourceW")?;
     let guest_path = read_guest_utf16_lossy(engine, path_va, 1024)?;
-    let ok = add_font_resource(state, &guest_path);
-    ctx.finish(u64::from(ok))
+    let is_loaded = add_font_resource(state, &guest_path);
+    ctx.finish(u64::from(is_loaded))
 }
 
 /// Handles `GDI32.dll!AddFontResourceA`.
@@ -707,8 +708,8 @@ pub(crate) fn handle_add_font_resource_a(
     let state = &mut *ctx.state;
     let path_va = read_arg(engine, ArgReg::Rcx, "AddFontResourceA")?;
     let guest_path = read_guest_ansi_lossy(engine, path_va, 1024)?;
-    let ok = add_font_resource(state, &guest_path);
-    ctx.finish(u64::from(ok))
+    let is_loaded = add_font_resource(state, &guest_path);
+    ctx.finish(u64::from(is_loaded))
 }
 
 /// Handles `GDI32.dll!RemoveFontResourceW`.
@@ -719,8 +720,8 @@ pub(crate) fn handle_remove_font_resource_w(
     let state = &mut *ctx.state;
     let path_va = read_arg(engine, ArgReg::Rcx, "RemoveFontResourceW")?;
     let guest_path = read_guest_utf16_lossy(engine, path_va, 1024)?;
-    let ok = remove_font_resource(state, &guest_path);
-    ctx.finish(u64::from(ok))
+    let was_removed = remove_font_resource(state, &guest_path);
+    ctx.finish(u64::from(was_removed))
 }
 
 /// Handles `GDI32.dll!RemoveFontResourceA`.
@@ -731,8 +732,8 @@ pub(crate) fn handle_remove_font_resource_a(
     let state = &mut *ctx.state;
     let path_va = read_arg(engine, ArgReg::Rcx, "RemoveFontResourceA")?;
     let guest_path = read_guest_ansi_lossy(engine, path_va, 1024)?;
-    let ok = remove_font_resource(state, &guest_path);
-    ctx.finish(u64::from(ok))
+    let was_removed = remove_font_resource(state, &guest_path);
+    ctx.finish(u64::from(was_removed))
 }
 
 #[cfg(test)]
@@ -770,20 +771,20 @@ mod tests {
         let mut enums = ENUMERATIONS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (_, e) = enums
+        let (_, enumeration) = enums
             .iter_mut()
-            .find(|(eid, _)| *eid == id)
+            .find(|(entry_id, _)| *entry_id == id)
             .expect("registered enumeration present");
 
         // First advance -> item B.
-        let next = advance_index(e).expect("item B present");
+        let next = advance_index(enumeration).expect("item B present");
         assert_eq!(next.full_name, "B");
         // Second advance -> item C.
-        let next = advance_index(e).expect("item C present");
+        let next = advance_index(enumeration).expect("item C present");
         assert_eq!(next.full_name, "C");
         // Third advance -> enumeration complete.
         assert!(
-            advance_index(e).is_none(),
+            advance_index(enumeration).is_none(),
             "must complete after the last item"
         );
     }
