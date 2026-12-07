@@ -2,15 +2,16 @@ use super::{
     Context, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, FAKE_DISK_CLUSTERS, FAKE_DISK_GIB,
     FAKE_STDIN_HANDLE, FIXED_SYSTEM_FILETIME, HandlerContext, INVALID_FILE_ATTRIBUTES,
     INVALID_HANDLE_VALUE, LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result, WinApiHandlerResult,
-    checked_address, finish_create_file_create_only, handle_move_file_w, is_open_file_handle,
-    low_u32, read_ansi_string_from_cpu, read_u64, read_wide_string_from_cpu,
-    resolve_full_windows_path, ret_bool_true, ret_u64, stat_guest_path, temp_name_id_u32,
-    write_fixed_dir_a, write_fixed_dir_w, write_guest_u32, write_guest_u64,
-    write_guest_utf16_units, write_mock_string_a, write_mock_string_w,
+    finish_create_file_create_only, handle_move_file_w, is_open_file_handle, low_u32,
+    read_ansi_string_from_cpu, read_wide_string_from_cpu, resolve_full_windows_path, ret_bool_true,
+    ret_u64, stat_guest_path, temp_name_id_u32, write_fixed_dir_a, write_fixed_dir_w,
+    write_guest_u32, write_guest_u64, write_guest_utf16_units, write_mock_string_a,
+    write_mock_string_w,
 };
 use crate::guest_layout::FileAttributeData;
 use crate::guest_memory::with_typed_write;
 use crate::kernel32::{ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION};
+use crate::win64_args::arg;
 
 pub fn handle_get_disk_free_space_ex_w(
     ctx: &mut HandlerContext<'_>,
@@ -37,11 +38,7 @@ pub fn handle_get_disk_free_space_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let spc = engine.read_rdx()?; // sectors per cluster
     let bps = engine.read_r8()?; // bytes per sector
     let free_clusters = engine.read_r9()?;
-    let rsp = engine.read_rsp()?;
-    let total_clusters = read_u64(
-        engine,
-        checked_address(rsp, 0x28, "GetDiskFreeSpaceW total"),
-    )?;
+    let total_clusters = arg(engine, 4).context("failed to read GetDiskFreeSpaceW total")?;
     if spc != 0 {
         write_guest_u32(engine, spc, 8)?;
     }
@@ -210,15 +207,14 @@ fn get_volume_information(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Wi
     let vol_name = engine.read_rdx()?;
     let vol_name_len = engine.read_r8()?;
     let serial_va = engine.read_r9()?;
-    let rsp = engine.read_rsp()?;
-    let max_comp_va = read_u64(engine, rsp.wrapping_add(0x28))
+    let max_comp_va = arg(engine, 4)
         .with_context(|| format!("failed to read lpMaximumComponentLength for {api}"))?;
-    let flags_va = read_u64(engine, rsp.wrapping_add(0x30))
-        .with_context(|| format!("failed to read lpFileSystemFlags for {api}"))?;
-    let name_va = read_u64(engine, rsp.wrapping_add(0x38))
+    let flags_va =
+        arg(engine, 5).with_context(|| format!("failed to read lpFileSystemFlags for {api}"))?;
+    let name_va = arg(engine, 6)
         .with_context(|| format!("failed to read lpFileSystemNameBuffer for {api}"))?;
-    let fs_len_va = read_u64(engine, rsp.wrapping_add(0x40))
-        .with_context(|| format!("failed to read nFileSystemNameSize for {api}"))?;
+    let fs_len_va =
+        arg(engine, 7).with_context(|| format!("failed to read nFileSystemNameSize for {api}"))?;
 
     // Derive volume label from the bottle root name, or use a default.
     let label = state

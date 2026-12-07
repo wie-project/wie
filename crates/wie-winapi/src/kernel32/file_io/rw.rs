@@ -1,11 +1,12 @@
 use crate::console::stdin::refill_stdin_from_host;
+use crate::win64_args::arg;
 
 use super::{
     Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_READ_FAULT, FAKE_STDERR_HANDLE,
     FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, HandlerContext, Result, WinApiHandlerResult,
     find_open_file, find_open_file_mut, guest_basename, is_main_module_path, is_open_file_handle,
     maybe_promote_open_file_to_streaming, paths_match_guest, persist_open_file_to_host,
-    read_stack_u64, write_guest_u32,
+    write_guest_u32,
 };
 
 pub(crate) fn is_console_output_handle(handle: u64) -> bool {
@@ -537,8 +538,8 @@ pub fn handle_backup_read(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let buf = engine.read_rdx()?;
     let to_read = engine.read_r8()?;
     let bytes_read_va = engine.read_r9()?;
-    let _context = read_stack_u64(engine, 0x28).unwrap_or(0);
-    let _secured = read_stack_u64(engine, 0x30).unwrap_or(0);
+    let _context = arg(engine, 4).unwrap_or(0);
+    let _secured = arg(engine, 5).unwrap_or(0);
     if bytes_read_va != 0 {
         write_guest_u32(engine, bytes_read_va, 0)?;
     }
@@ -580,8 +581,8 @@ pub fn handle_backup_seek(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let lo = engine.read_rdx()?;
     let hi = engine.read_r8()?;
     let lo_va = engine.read_r9()?;
-    let _hi_va = read_stack_u64(engine, 0x28).unwrap_or(0);
-    let _context = read_stack_u64(engine, 0x30).unwrap_or(0);
+    let _hi_va = arg(engine, 4).unwrap_or(0);
+    let _context = arg(engine, 5).unwrap_or(0);
     if let Some(file) = state.file_io.open_files.get_mut(&handle) {
         let offset = lo | (hi << 32);
         file.cursor = offset;
@@ -607,8 +608,8 @@ pub fn handle_backup_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let buf = engine.read_rdx()?;
     let to_write = engine.read_r8()?;
     let written_va = engine.read_r9()?;
-    let _context = read_stack_u64(engine, 0x28).unwrap_or(0);
-    let _secured = read_stack_u64(engine, 0x30).unwrap_or(0);
+    let _context = arg(engine, 4).unwrap_or(0);
+    let _secured = arg(engine, 5).unwrap_or(0);
     if written_va != 0 {
         write_guest_u32(engine, written_va, 0)?;
     }
