@@ -202,7 +202,7 @@ impl GuestStubKind {
 
     /// Whether this kind embeds a guest address from the runtime config.
     ///
-    /// When `true`, the cached `stub_kind` from `make_entry` (computed with
+    /// When `true`, the cached `stub_kind` from `fake_api_entry` (computed with
     /// `CLASSIFY_ONLY` — all VAs zero) must be re-derived with the real config
     /// before its body can be encoded.  Simple stubs (`VoidRet`, `ReturnZero`,
     /// …) never need re-classification.

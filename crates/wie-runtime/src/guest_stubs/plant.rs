@@ -11,7 +11,7 @@ use crate::guest_rewire::{clear_stop_bits, plant_jmp_abs64};
 ///
 /// Bitmap: bit=1 means "host must stop here", bit=0 means passthrough (guest stub).
 ///
-/// Uses the pre-computed `stub_kind` cached on each entry during `make_entry`
+/// Uses the pre-computed `stub_kind` cached on each entry during `fake_api_entry`
 /// — the kind variant is correct, but the embedded addresses (table_va, etc.)
 /// were set to zero (CLASSIFY_ONLY).  We re-classify only the entries that
 /// need real addresses: those whose kind embeds a VA (FlsGetValue, etc.).
@@ -33,7 +33,7 @@ pub(crate) fn plant_guest_stubs(
 
     for entry in entries {
         let kind = match &entry.stub_kind {
-            // Most stub kinds embed the VA in the kind itself (set in make_entry
+            // Most stub kinds embed the VA in the kind itself (set in fake_api_entry
             // with CLASSIFY_ONLY — VA is 0).  Re-classify only those that need
             // a real guest address from the config.
             Some(kind) if kind.needs_real_guest_addresses() => {

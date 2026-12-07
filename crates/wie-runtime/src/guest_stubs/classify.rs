@@ -12,7 +12,7 @@ use super::kind::GuestStubKind;
 /// Reads the hardware counter in guest code, so the guest's clock advances
 /// without a host stop — see the comment at its call sites for why that
 /// matters. `WIE_FIXED_CLOCK=1` keeps the frozen table reading at `slot`.
-fn clock_ms(cfg: &GuestStubConfig, slot: u64, wide: bool) -> GuestStubKind {
+fn clock_ms_stub(cfg: &GuestStubConfig, slot: u64, wide: bool) -> GuestStubKind {
     let slot_va = cfg.clock_table_va.saturating_add(slot);
     if wie_winapi::port::clock_is_fixed() {
         return if wide {
@@ -105,7 +105,7 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     }),
     // ── WINMM ──
     ("WINMM.dll", "timeGetTime", |cfg| {
-        clock_ms(cfg, CLOCK_TABLE_SLOT_TIME, false)
+        clock_ms_stub(cfg, CLOCK_TABLE_SLOT_TIME, false)
     }),
     // ── KERNEL32 / ntdll ──
     (NT_LIBRARY, "EncodePointer", |_| {
@@ -158,10 +158,10 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     // would busy-wait on `dt == 0` forever (the frozen-clock trap).
     // `WIE_FIXED_CLOCK=1` keeps the frozen table, which is what pins that.
     (NT_LIBRARY, "GetTickCount", |cfg| {
-        clock_ms(cfg, CLOCK_TABLE_SLOT_TICK, false)
+        clock_ms_stub(cfg, CLOCK_TABLE_SLOT_TICK, false)
     }),
     (NT_LIBRARY, "GetTickCount64", |cfg| {
-        clock_ms(cfg, CLOCK_TABLE_SLOT_TICK64, true)
+        clock_ms_stub(cfg, CLOCK_TABLE_SLOT_TICK64, true)
     }),
     (NT_LIBRARY, "GetSystemTimeAsFileTime", |cfg| {
         GuestStubKind::CopyU64FromVaToRcxPtr {
