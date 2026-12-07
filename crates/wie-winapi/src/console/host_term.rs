@@ -469,7 +469,7 @@ fn profile_sigint_gate() -> bool {
     {
         return forced;
     }
-    *PROFILE_SIGINT_GATE.get_or_init(|| false)
+    *PROFILE_SIGINT_GATE.get_or_init(|| std::env::var_os("WIE_RUNTIME_PROFILE").is_some())
 }
 
 /// True when profiling is armed (`WIE_RUNTIME_PROFILE` or

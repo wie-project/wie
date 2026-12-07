@@ -276,6 +276,7 @@ merely *mentions* a dead knob does not keep its row alive.
 | `WIE_D3D9_SCALE=2\|4\|8` | D3D9 render resolution divisor (upscaled on `Present`) |
 | `WIE_PRESENT_PACING_HZ` | Target frame rate cap for `Present` (e.g. `60`; unset = uncapped) |
 | `WIE_PRINT_TO=<dir>` | Redirect GDI `EndDoc` printed pages to `<dir>/page-N.bmp` |
+| `WIE_RUNTIME_PROFILE=1` | Runtime profile report to stderr on exit: `mem_backend`, wall/CPU%, host stops, `winapi_lock_wait:` when guest threads contend, JIT counters. While armed, **Ctrl+C** stops the session cleanly at the next quantum/API-stop boundary, dumps the report and exits 130; guest Ctrl+C delivery is suppressed while profiling |
 | `RUST_LOG` | Tracing filter (CLI defaults to `warn`) |
 
 > All internal JIT, VM, memory, and WinAPI performance switches and ablation flags were removed in favor of opinionated performant defaults (EL0 VM without software guards, 10 ms preemption slice, host arena reclaim, sticky JIT memory, block chaining, loop regions, bulk strings, capture stream, guest heap accelerator, and event-driven idle parking).
