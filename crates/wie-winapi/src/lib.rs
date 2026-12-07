@@ -66,6 +66,10 @@ pub mod shlwapi;
 // only public surface stays `port` (ADR-0006).
 mod host_exports;
 mod sdl2;
+// Host handlers for the two `comdlg32` exports that are native panels
+// (`GetOpenFileName`/`GetSaveFileName`, plus `CommDlgExtendedError`); the rest
+// of the module stays Wine's PE code.
+mod comdlg32;
 mod soft_dispatch;
 pub mod sync_obj;
 pub mod thread;
