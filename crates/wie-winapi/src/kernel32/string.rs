@@ -1,8 +1,8 @@
 use super::{
     ANSI_CODE_PAGE, C1_ALPHA, C1_BLANK, C1_CNTRL, C1_DIGIT, C1_LOWER, C1_PUNCT, C1_SPACE, C1_UPPER,
     C1_XDIGIT, CT_CTYPE1, Context, ERROR_INSUFFICIENT_BUFFER, HandlerContext, OEM_CODE_PAGE,
-    Result, WinApiHandlerResult, checked_address, read_u16, read_u64, write_guest_u16,
-    write_guest_u32,
+    Result, WinApiHandlerResult, checked_address, read_guest_ansi_lossy, read_u16, read_u64,
+    write_guest_u16, write_guest_u32,
 };
 use crate::user32::low_i32;
 
@@ -601,4 +601,149 @@ pub fn handle_compare_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let a = read_units(s1_va, s1_len)?;
     let b = read_units(s2_va, s2_len)?;
     ctx.finish(compare_result(a.cmp(&b)))
+}
+
+/// Three-way result as the signed `int` `lstrcmp*` returns.
+fn signed_result(ordering: std::cmp::Ordering) -> u64 {
+    let value: i32 = match ordering {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+    u64::from(value as u32)
+}
+
+/// `CSTR_LESS_THAN`, `CSTR_EQUAL`, `CSTR_GREATER_THAN` (`CompareStringOrdinal`).
+fn cstr_result(ordering: std::cmp::Ordering) -> u64 {
+    match ordering {
+        std::cmp::Ordering::Less => 1,
+        std::cmp::Ordering::Equal => 2,
+        std::cmp::Ordering::Greater => 3,
+    }
+}
+
+/// Read a NUL-terminated wide string as raw units (no lossy decoding: `lstrcmp`
+/// and friends compare code units, not characters).
+fn read_wide_units(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Result<Vec<u16>> {
+    let mut units = Vec::new();
+    if va == 0 {
+        return Ok(units);
+    }
+    for i in 0..MAX_LSTR_SCAN {
+        let unit = read_utf16_unit_at(engine, va, i.saturating_mul(2))?;
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    Ok(units)
+}
+
+/// Read `count` wide units, or a NUL-terminated string when `count` is negative
+/// (the `cchCount` convention of [`handle_compare_string_ordinal`]).
+fn read_counted_units(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    va: u64,
+    count: i32,
+) -> Result<Vec<u16>> {
+    if count < 0 {
+        return read_wide_units(engine, va);
+    }
+    let count = usize::try_from(count).unwrap_or(0);
+    let mut units = Vec::with_capacity(count);
+    for i in 0..count {
+        let byte_off = u64::try_from(i).unwrap_or(0).saturating_mul(2);
+        units.push(read_utf16_unit_at(engine, va, byte_off)?);
+    }
+    Ok(units)
+}
+
+/// `lstrcmp`/`lstrcmpi` and `CompareStringOrdinal` share one comparison:
+/// code-unit ordinal, optionally with simple case folding (WIE has no collation
+/// tables, so ordinal is the whole model).
+fn compare_units(a: &[u16], b: &[u16], ignore_case: bool) -> std::cmp::Ordering {
+    if ignore_case {
+        let fold = |units: &[u16]| -> Vec<u16> {
+            units
+                .iter()
+                .map(|&unit| {
+                    char::from_u32(u32::from(unit))
+                        .map(|c| {
+                            let mut lower = c.to_lowercase();
+                            match (lower.next(), lower.next()) {
+                                (Some(single), None)
+                                    if u32::from(single) <= u32::from(u16::MAX) =>
+                                {
+                                    u16::try_from(u32::from(single)).unwrap_or(unit)
+                                }
+                                _ => unit,
+                            }
+                        })
+                        .unwrap_or(unit)
+                })
+                .collect()
+        };
+        fold(a).cmp(&fold(b))
+    } else {
+        a.cmp(b)
+    }
+}
+
+/// Handles `KERNEL32.dll!lstrcmpW` — case-sensitive ordinal comparison, result
+/// as a signed `int`.
+pub fn handle_lstrcmp_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let a_va = engine.read_rcx()?;
+    let b_va = engine.read_rdx()?;
+    let a = read_wide_units(engine, a_va)?;
+    let b = read_wide_units(engine, b_va)?;
+    let ordering = compare_units(&a, &b, false);
+    ctx.finish(signed_result(ordering))
+}
+
+/// Handles `KERNEL32.dll!lstrcmpA` — the ANSI spelling of
+/// [`handle_lstrcmp_w`], comparing code units after the same cp1252 decode the
+/// other A APIs use.
+pub fn handle_lstrcmp_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let a_va = engine.read_rcx()?;
+    let b_va = engine.read_rdx()?;
+    let cap = usize::try_from(MAX_LSTR_SCAN).unwrap_or(usize::MAX);
+    let a: Vec<u16> = read_guest_ansi_lossy(engine, a_va, cap)?
+        .bytes()
+        .map(u16::from)
+        .collect();
+    let b: Vec<u16> = read_guest_ansi_lossy(engine, b_va, cap)?
+        .bytes()
+        .map(u16::from)
+        .collect();
+    let ordering = compare_units(&a, &b, false);
+    ctx.finish(signed_result(ordering))
+}
+
+/// Handles `KERNEL32.dll!lstrcmpiW` — case-insensitive ordinal comparison.
+pub fn handle_lstrcmpi_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let a_va = engine.read_rcx()?;
+    let b_va = engine.read_rdx()?;
+    let a = read_wide_units(engine, a_va)?;
+    let b = read_wide_units(engine, b_va)?;
+    let ordering = compare_units(&a, &b, true);
+    ctx.finish(signed_result(ordering))
+}
+
+/// Handles `KERNEL32.dll!CompareStringOrdinal(LPCWCH, int cchCount1, LPCWCH,
+/// int cchCount2, BOOL bIgnoreCase)` — `CSTR_*`, not the `CompareString` 1/2/3
+/// convention.
+pub fn handle_compare_string_ordinal(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let a_va = engine.read_rcx()?;
+    let a_count = low_i32(engine.read_rdx()?, "CompareStringOrdinal cchCount1")?;
+    let b_va = engine.read_r8()?;
+    let b_count = low_i32(engine.read_r9()?, "CompareStringOrdinal cchCount2")?;
+    let ignore_case = engine.read_rsp()?;
+    let ignore_case = read_u64(engine, ignore_case.wrapping_add(0x28))? != 0;
+    let a = read_counted_units(engine, a_va, a_count)?;
+    let b = read_counted_units(engine, b_va, b_count)?;
+    ctx.finish(cstr_result(compare_units(&a, &b, ignore_case)))
 }

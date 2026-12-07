@@ -7,7 +7,10 @@
 //! fallback the dense `WinApiId` table does not cover. These are the six
 //! notepad imports the import census flagged as unhandled; none are hot-path.
 
-use super::{Context, HandlerContext, Result, WinApiHandlerResult, read_guest_utf16_lossy};
+use super::{
+    Context, HandlerContext, Result, WinApiHandlerResult, read_guest_ansi_lossy,
+    read_guest_utf16_lossy,
+};
 use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_memory::read_u64;
 
@@ -36,6 +39,7 @@ pub(crate) fn dispatch_charfmt(
         "dialogboxparamw" => Ok(Some(super::handle_create_dialog_param_w(ctx)?)),
         "setprocessdefaultlayout" => Ok(Some(handle_set_process_default_layout(ctx)?)),
         "winhelpw" => Ok(Some(handle_win_help_w(ctx)?)),
+        "wsprintfa" => Ok(Some(handle_wsprintf_a(ctx)?)),
         "wsprintfw" => Ok(Some(handle_wsprintf_w(ctx)?)),
         _ => Ok(None),
     }
@@ -115,7 +119,17 @@ pub(crate) fn handle_win_help_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(1)
 }
 
-/// Handles `USER32.dll!wsprintfW` — the wide printf family's unbounded variant.
+/// Handles `USER32.dll!wsprintfA`.
+pub(crate) fn handle_wsprintf_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    wsprintf(ctx, false, "wsprintfA")
+}
+
+/// Handles `USER32.dll!wsprintfW`.
+pub(crate) fn handle_wsprintf_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    wsprintf(ctx, true, "wsprintfW")
+}
+
+/// Shared `wsprintfA` / `wsprintfW` body — the printf family's unbounded form.
 ///
 /// Win64 ABI: `rcx` = `lpOut`, `rdx` = `lpFmt`, then the varargs. With only two
 /// fixed arguments, the first two varargs ride in R8/R9 and the rest spill to
@@ -123,26 +137,31 @@ pub(crate) fn handle_win_help_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 /// built over the caller's frame would give (the ucrt `_vsnwprintf` reader
 /// walks that va_list; this walks the inline slots directly).
 ///
-/// Supported conversions: `%s` (a UTF-16 string pointer), `%d`/`%i`/`%u`/`%x`
-/// (32-bit values from one 8-byte vararg slot), the `%%` escape, and plain
-/// text. Width/precision/flags and `%c`/`%f` are deliberately unsupported
-/// (YAGNI — the census target is notepad's status-bar and find-dialog text).
-/// Returns the number of characters written, excluding the terminating NUL.
-pub(crate) fn handle_wsprintf_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+/// Supported conversions: `%s` (a string pointer in the variant's width),
+/// `%d`/`%i`/`%u`/`%x` (32-bit values from one 8-byte vararg slot), the `%%`
+/// escape, and plain text. Width/precision/flags and `%c`/`%f` are
+/// deliberately unsupported (YAGNI — the census target is notepad's status-bar
+/// and find-dialog text). Returns the number of characters written, excluding
+/// the terminating NUL.
+fn wsprintf(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let out_va = read_arg(engine, ArgReg::Rcx, "wsprintfW")?;
-    let fmt_va = read_arg(engine, ArgReg::Rdx, "wsprintfW")?;
+    let out_va = read_arg(engine, ArgReg::Rcx, api)?;
+    let fmt_va = read_arg(engine, ArgReg::Rdx, api)?;
     if out_va == 0 || fmt_va == 0 {
         return ctx.finish(0);
     }
-    let first_vararg = read_arg(engine, ArgReg::R8, "wsprintfW")?;
-    let second_vararg = read_arg(engine, ArgReg::R9, "wsprintfW")?;
+    let first_vararg = read_arg(engine, ArgReg::R8, api)?;
+    let second_vararg = read_arg(engine, ArgReg::R9, api)?;
     let rsp = engine
         .read_rsp()
-        .context("failed to read RSP for wsprintfW")?;
+        .context("failed to read RSP for wsprintf")?;
 
-    let fmt = read_guest_utf16_lossy(engine, fmt_va, STRING_READ_MAX)
-        .context("failed to read wsprintfW format")?;
+    let fmt = if wide {
+        read_guest_utf16_lossy(engine, fmt_va, STRING_READ_MAX)
+    } else {
+        read_guest_ansi_lossy(engine, fmt_va, STRING_READ_MAX)
+    }
+    .with_context(|| format!("failed to read {api} format"))?;
 
     let mut out: Vec<u16> = Vec::with_capacity(64);
     // Vararg cursor: slot 0/1 are R8/R9, slot 2+ are the caller's stack.
@@ -181,7 +200,12 @@ pub(crate) fn handle_wsprintf_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
             '%' => push_capped(&mut out, "%".encode_utf16()),
             's' => {
                 let ptr = next_vararg(engine)?;
-                let s = read_guest_utf16_lossy(engine, ptr, STRING_READ_MAX).unwrap_or_default();
+                let s = if wide {
+                    read_guest_utf16_lossy(engine, ptr, STRING_READ_MAX)
+                } else {
+                    read_guest_ansi_lossy(engine, ptr, STRING_READ_MAX)
+                }
+                .unwrap_or_default();
                 push_capped(&mut out, s.encode_utf16());
             }
             'd' | 'i' => {
@@ -218,8 +242,20 @@ pub(crate) fn handle_wsprintf_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 
     let mut written = out;
     written.push(0);
-    crate::guest_string::write_utf16_units(engine, out_va, &written)
-        .context("failed to write wsprintfW result")?;
+    if wide {
+        crate::guest_string::write_utf16_units(engine, out_va, &written)
+            .with_context(|| format!("failed to write {api} result"))?;
+    } else {
+        // The A variant writes the same code units as CP1252 bytes, with `?`
+        // for anything unmappable — the Windows ACP writer's rule.
+        let bytes: Vec<u8> = written
+            .iter()
+            .map(|unit| u8::try_from(*unit).unwrap_or(b'?'))
+            .collect();
+        engine
+            .mem_write(out_va, &bytes)
+            .with_context(|| format!("failed to write {api} result"))?;
+    }
     let count = u64::try_from(written.len().saturating_sub(1)).unwrap_or(0);
     ctx.finish(count)
 }
