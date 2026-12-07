@@ -9,15 +9,15 @@ use crate::d3d9_render::is_top_or_left_edge;
 
 /// GL depth compare against `func` (default `GL_LESS`).
 #[must_use]
-fn depth_pass(z: f32, existing: f32, func: u32) -> bool {
+fn depth_pass(z: f32, stored_depth: f32, func: u32) -> bool {
     match func {
         GL_NEVER => false,
-        GL_EQUAL => z == existing,
-        GL_NOTEQUAL => z != existing,
-        GL_LESS => z < existing,
-        GL_LEQUAL => z <= existing,
-        GL_GREATER => z > existing,
-        GL_GEQUAL => z >= existing,
+        GL_EQUAL => z == stored_depth,
+        GL_NOTEQUAL => z != stored_depth,
+        GL_LESS => z < stored_depth,
+        GL_LEQUAL => z <= stored_depth,
+        GL_GREATER => z > stored_depth,
+        GL_GEQUAL => z >= stored_depth,
         // GL_ALWAYS and unknown funcs always pass.
         _ => true,
     }
@@ -54,10 +54,10 @@ fn blend_fragment_gl(
     dst_factor: u32,
 ) -> u32 {
     let [dr, dg, db, da] = unpack_color(dst);
-    let channel = |src: f32, d: f32| {
-        let sf = blend_factor(src_factor, src, d, a, da);
-        let df = blend_factor(dst_factor, src, d, a, da);
-        (src * sf + d * df).clamp(0.0, 1.0)
+    let channel = |src: f32, dst_channel: f32| {
+        let sf = blend_factor(src_factor, src, dst_channel, a, da);
+        let df = blend_factor(dst_factor, src, dst_channel, a, da);
+        (src * sf + dst_channel * df).clamp(0.0, 1.0)
     };
     pack_color([
         channel(r, dr),
@@ -89,22 +89,22 @@ pub(super) fn write_fragment(
     if px < 0 || py < 0 {
         return;
     }
-    let w_i = i32::try_from(ctx.width).unwrap_or(0);
-    let h_i = i32::try_from(ctx.height).unwrap_or(0);
-    if px >= w_i || py >= h_i {
+    let fb_width = i32::try_from(ctx.width).unwrap_or(0);
+    let fb_height = i32::try_from(ctx.height).unwrap_or(0);
+    if px >= fb_width || py >= fb_height {
         return;
     }
     let index = usize::try_from(py)
         .unwrap_or(0)
         .saturating_mul(usize::try_from(ctx.width).unwrap_or(0))
         .saturating_add(usize::try_from(px).unwrap_or(0));
-    let pass = if ctx.depth_test {
+    let depth_ok = if ctx.depth_test {
         let existing = ctx.depth.get(index).copied().unwrap_or(1.0);
         depth_pass(z, existing, ctx.depth_func)
     } else {
         true
     };
-    if !pass {
+    if !depth_ok {
         return;
     }
     if ctx.depth_mask
@@ -188,23 +188,23 @@ fn run_active_fragment_shader(
     _v: f32,
     varyings: &[f32],
 ) -> Option<[f32; 4]> {
-    let program = ctx.program_active;
-    if program == 0 {
+    let program_id = ctx.program_active;
+    if program_id == 0 {
         return None;
     }
     // Cached index from gl_use_program; avoids a per-pixel linear scan.
     let prog = ctx
         .active_program_idx
         .and_then(|idx| ctx.programs.get(idx))
-        .filter(|p| p.id == program)?;
-    let fs = prog.fs.as_ref()?;
+        .filter(|p| p.id == program_id)?;
+    let fragment_shader = prog.fs.as_ref()?;
     let exec = super::glsl_exec::ProgramExec {
         uniforms: &prog.uniforms,
         uniform_index: &prog.uniform_index,
     };
     let out = super::glsl_exec::run_fragment_shader(
         &exec,
-        fs,
+        fragment_shader,
         super::glsl_exec::FsInputs {
             frag_coord: [px as f32 + 0.5, py as f32 + 0.5, z, 1.0],
             varyings,

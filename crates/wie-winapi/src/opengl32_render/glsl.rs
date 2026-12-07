@@ -174,22 +174,22 @@ enum Tok {
 /// Hand-written GLSL ES tokenizer (identifiers, numbers, operators).
 fn lex(source: &str) -> Result<Vec<Tok>, String> {
     let chars: Vec<char> = source.chars().collect();
-    let mut out = Vec::new();
+    let mut tokens = Vec::new();
     let mut i = 0_usize;
     while i < chars.len() {
-        let c = chars.get(i).copied().unwrap_or('\0');
-        if c.is_whitespace() {
+        let ch = chars.get(i).copied().unwrap_or('\0');
+        if ch.is_whitespace() {
             i = i.saturating_add(1);
             continue;
         }
-        if c == '/' && chars.get(i.saturating_add(1)).copied() == Some('/') {
+        if ch == '/' && chars.get(i.saturating_add(1)).copied() == Some('/') {
             while i < chars.len() && chars.get(i).copied().unwrap_or('\0') != '\n' {
                 i = i.saturating_add(1);
             }
             continue;
         }
-        if c == '/' && chars.get(i.saturating_add(1)).copied() == Some('*') {
-            let start = i;
+        if ch == '/' && chars.get(i.saturating_add(1)).copied() == Some('*') {
+            let start_index = i;
             i = i.saturating_add(2);
             let mut closed = false;
             while i.saturating_add(1) < chars.len() {
@@ -205,13 +205,13 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
             if !closed {
                 return Err(format!(
                     "line {}: unterminated block comment",
-                    line_of(chars.as_slice(), start)
+                    line_of(chars.as_slice(), start_index)
                 ));
             }
             continue;
         }
-        if c.is_ascii_alphabetic() || c == '_' {
-            let start = i;
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start_index = i;
             while i < chars.len()
                 && (chars
                     .get(i)
@@ -222,17 +222,17 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
             {
                 i = i.saturating_add(1);
             }
-            let text: String = chars.get(start..i).unwrap_or(&[]).iter().collect();
-            out.push(Tok::Ident(text));
+            let lexeme: String = chars.get(start_index..i).unwrap_or(&[]).iter().collect();
+            tokens.push(Tok::Ident(lexeme));
             continue;
         }
-        if c.is_ascii_digit()
-            || (c == '.'
+        if ch.is_ascii_digit()
+            || (ch == '.'
                 && chars
                     .get(i.saturating_add(1))
                     .is_some_and(|d| d.is_ascii_digit()))
         {
-            let start = i;
+            let start_index = i;
             while i < chars.len() && chars.get(i).copied().unwrap_or('\0').is_ascii_digit() {
                 i = i.saturating_add(1);
             }
@@ -254,52 +254,52 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                     i = i.saturating_add(1);
                 }
             }
-            let text: String = chars.get(start..i).unwrap_or(&[]).iter().collect();
+            let lexeme: String = chars.get(start_index..i).unwrap_or(&[]).iter().collect();
             if is_float {
-                let v = text.parse::<f32>().map_err(|_| {
+                let value = lexeme.parse::<f32>().map_err(|_| {
                     format!(
-                        "line {}: bad number {text}",
-                        line_of(chars.as_slice(), start)
+                        "line {}: bad number {lexeme}",
+                        line_of(chars.as_slice(), start_index)
                     )
                 })?;
-                out.push(Tok::Float(v));
+                tokens.push(Tok::Float(value));
             } else {
-                let v = text.parse::<i32>().map_err(|_| {
+                let value = lexeme.parse::<i32>().map_err(|_| {
                     format!(
-                        "line {}: bad number {text}",
-                        line_of(chars.as_slice(), start)
+                        "line {}: bad number {lexeme}",
+                        line_of(chars.as_slice(), start_index)
                     )
                 })?;
-                out.push(Tok::Int(v));
+                tokens.push(Tok::Int(value));
             }
             continue;
         }
         // Multi-char operators.
-        let two: String = chars
+        let two_char: String = chars
             .get(i..i.saturating_add(2).min(chars.len()))
             .unwrap_or(&[])
             .iter()
             .collect();
-        let sym = match two.as_str() {
+        let sym = match two_char.as_str() {
             "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" => {
                 i = i.saturating_add(2);
-                two
+                two_char
             }
             _ => {
-                let one = c.to_string();
+                let one_char = ch.to_string();
                 i = i.saturating_add(1);
-                one
+                one_char
             }
         };
-        out.push(Tok::Sym(sym));
+        tokens.push(Tok::Sym(sym));
     }
-    out.push(Tok::Eof);
-    Ok(out)
+    tokens.push(Tok::Eof);
+    Ok(tokens)
 }
 
-fn line_of(chars: &[char], index: usize) -> usize {
+fn line_of(chars: &[char], char_index: usize) -> usize {
     chars
-        .get(..index)
+        .get(..char_index)
         .unwrap_or(&[])
         .iter()
         .filter(|c| **c == '\n')
@@ -446,9 +446,9 @@ impl Parser {
     }
 
     fn next(&mut self) -> Tok {
-        let t = self.toks.get(self.pos).cloned().unwrap_or(Tok::Eof);
+        let tok = self.toks.get(self.pos).cloned().unwrap_or(Tok::Eof);
         self.pos = self.pos.saturating_add(1);
-        t
+        tok
     }
 
     fn expect_sym(&mut self, sym: &str) -> Result<(), String> {
@@ -458,13 +458,13 @@ impl Parser {
         } else {
             Err(format!(
                 "line {}: expected '{sym}', found {:?}",
-                self.line_of_peek(),
+                self.approx_line_of_peek(),
                 self.peek()
             ))
         }
     }
 
-    fn line_of_peek(&self) -> usize {
+    fn approx_line_of_peek(&self) -> usize {
         // The parser tracks an absolute offset; approximate with the token
         // index (the lexer already reported precise line numbers for lex
         // errors; parse errors report the token position).
@@ -482,9 +482,9 @@ impl Parser {
 
     /// Parse one top-level declaration: a function or a global variable
     /// (uniform/varying/attribute/const or plain global).
-    fn parse_top(
+    fn parse_top_level_decl(
         &mut self,
-        out: &mut Vec<FunctionDef>,
+        functions: &mut Vec<FunctionDef>,
         globals: &mut Vec<VarDecl>,
     ) -> Result<(), String> {
         let qual = self.parse_qualifier();
@@ -496,13 +496,13 @@ impl Parser {
             let mut params = Vec::new();
             if self.peek() != &Tok::Sym(")".to_owned()) {
                 loop {
-                    let pqual = self.parse_qualifier();
-                    let ptype = self.expect_ident("parameter type")?;
-                    let pname = self.expect_ident("parameter name")?;
+                    let param_qual = self.parse_qualifier();
+                    let param_type = self.expect_ident("parameter type")?;
+                    let param_name = self.expect_ident("parameter name")?;
                     params.push(VarDecl {
-                        qualifier: pqual,
-                        type_name: ptype,
-                        name: pname,
+                        qualifier: param_qual,
+                        type_name: param_type,
+                        name: param_name,
                         init: None,
                     });
                     if !self.eat_sym(",") {
@@ -519,7 +519,7 @@ impl Parser {
             self.expect_sym("{")?;
             let body = self.parse_block_until_rbrace()?;
             self.expect_sym("}")?;
-            out.push(FunctionDef {
+            functions.push(FunctionDef {
                 name,
                 params,
                 return_type: type_name,
@@ -548,7 +548,7 @@ impl Parser {
             Tok::Ident(n) => n.clone(),
             _ => return Qualifier::None,
         };
-        let q = match name.as_str() {
+        let qualifier = match name.as_str() {
             "attribute" => Qualifier::Attribute,
             "varying" => Qualifier::Varying,
             "uniform" => Qualifier::Uniform,
@@ -561,14 +561,14 @@ impl Parser {
             _ => return Qualifier::None,
         };
         self.next();
-        q
+        qualifier
     }
 
-    fn expect_ident(&mut self, what: &str) -> Result<String, String> {
+    fn expect_ident(&mut self, expected: &str) -> Result<String, String> {
         match self.next() {
-            Tok::Ident(n) => Ok(n),
+            Tok::Ident(ident) => Ok(ident),
             other => Err(format!(
-                "line {}: expected {what}, found {other:?}",
+                "line {}: expected {expected}, found {other:?}",
                 self.pos
             )),
         }
@@ -640,20 +640,20 @@ impl Parser {
                 }
                 _ => {
                     if is_type_keyword(kw) {
-                        let d = self.parse_var_decl()?;
+                        let decl = self.parse_var_decl()?;
                         self.expect_sym(";")?;
-                        Ok(Stmt::Decl(d))
+                        Ok(Stmt::Decl(decl))
                     } else {
                         // A bare qualifier before a type (e.g. `uniform float
                         // x;` inside a block) or an expression statement.
-                        let saved = self.pos;
+                        let saved_pos = self.pos;
                         let qual = self.parse_qualifier();
                         if qual != Qualifier::None && self.peek_ident_is_type() {
-                            let d = self.parse_var_decl_with_qual(qual)?;
+                            let decl = self.parse_var_decl_with_qual(qual)?;
                             self.expect_sym(";")?;
-                            Ok(Stmt::Decl(d))
+                            Ok(Stmt::Decl(decl))
                         } else {
-                            self.pos = saved;
+                            self.pos = saved_pos;
                             let e = self.parse_assign()?;
                             self.expect_sym(";")?;
                             Ok(Stmt::Expr(e))
@@ -717,14 +717,14 @@ impl Parser {
                 let value = if op == "=" {
                     value
                 } else {
-                    let bin = match op.as_str() {
+                    let bin_op = match op.as_str() {
                         "+=" => BinOp::Add,
                         "-=" => BinOp::Sub,
                         "*=" => BinOp::Mul,
                         _ => BinOp::Div,
                     };
                     Expr::Bin {
-                        op: bin,
+                        op: bin_op,
                         left: Box::new(Expr::Var(name.clone())),
                         right: Box::new(value),
                     }
@@ -891,8 +891,8 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.next() {
-            Tok::Float(v) => Ok(Expr::FloatLit(v)),
-            Tok::Int(v) => Ok(Expr::IntLit(v)),
+            Tok::Float(value) => Ok(Expr::FloatLit(value)),
+            Tok::Int(value) => Ok(Expr::IntLit(value)),
             Tok::Ident(name) => {
                 if name == "true" {
                     Ok(Expr::BoolLit(true))
@@ -963,26 +963,30 @@ struct TypeChecker<'a> {
 
 impl<'a> TypeChecker<'a> {
     fn typecheck(&mut self) -> Result<(), String> {
-        for (i, f) in self.parsed.functions.iter().enumerate() {
+        for (i, func) in self.parsed.functions.iter().enumerate() {
             if i == self.parsed.main {
                 continue;
             }
-            let ret = parse_type_name(&f.return_type).ok_or_else(|| {
+            let return_ty = parse_type_name(&func.return_type).ok_or_else(|| {
                 format!(
                     "function '{}' has unknown return type '{}'",
-                    f.name, f.return_type
+                    func.name, func.return_type
                 )
             })?;
-            let params = f
+            let params = func
                 .params
                 .iter()
-                .map(|p| {
-                    parse_type_name(&p.type_name).ok_or_else(|| {
-                        format!("parameter '{}' has unknown type '{}'", p.name, p.type_name)
+                .map(|param| {
+                    parse_type_name(&param.type_name).ok_or_else(|| {
+                        format!(
+                            "parameter '{}' has unknown type '{}'",
+                            param.name, param.type_name
+                        )
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            self.func_types.insert(f.name.clone(), (params, ret));
+            self.func_types
+                .insert(func.name.clone(), (params, return_ty));
         }
         let main = self
             .parsed
@@ -1002,43 +1006,43 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         stmts: &[Stmt],
         scopes: &mut Vec<HashMap<String, GlslType>>,
-        ret: &str,
+        ret_type: &str,
     ) -> Result<(), String> {
-        for s in stmts {
-            self.check_stmt(s, scopes, ret)?;
+        for stmt in stmts {
+            self.check_stmt(stmt, scopes, ret_type)?;
         }
         Ok(())
     }
 
     fn check_stmt(
         &mut self,
-        s: &Stmt,
+        stmt: &Stmt,
         scopes: &mut Vec<HashMap<String, GlslType>>,
-        ret: &str,
+        ret_type: &str,
     ) -> Result<(), String> {
-        match s {
+        match stmt {
             Stmt::Block(body) => {
                 scopes.push(HashMap::new());
-                let r = self.check_stmts(body, scopes, ret);
+                let result = self.check_stmts(body, scopes, ret_type);
                 scopes.pop();
-                r
+                result
             }
-            Stmt::Decl(d) => {
-                let t = parse_type_name(&d.type_name)
-                    .ok_or_else(|| format!("unknown type '{}'", d.type_name))?;
-                if let Some(init) = &d.init {
-                    let it = self.check_expr(init, scopes)?;
-                    if !assignable(t, it) {
+            Stmt::Decl(decl) => {
+                let declared_ty = parse_type_name(&decl.type_name)
+                    .ok_or_else(|| format!("unknown type '{}'", decl.type_name))?;
+                if let Some(init) = &decl.init {
+                    let init_ty = self.check_expr(init, scopes)?;
+                    if !is_assignable(declared_ty, init_ty) {
                         return Err(format!(
                             "cannot initialize '{}' ({} ) with {}",
-                            d.name,
-                            type_name_str(t),
-                            type_name_str(it)
+                            decl.name,
+                            type_display_name(declared_ty),
+                            type_display_name(init_ty)
                         ));
                     }
                 }
                 let slot = scopes.last_mut().ok_or("no scope")?;
-                slot.insert(d.name.clone(), t);
+                slot.insert(decl.name.clone(), declared_ty);
                 Ok(())
             }
             Stmt::Expr(e) => {
@@ -1046,13 +1050,13 @@ impl<'a> TypeChecker<'a> {
                 Ok(())
             }
             Stmt::If { cond, then, else_ } => {
-                let ct = self.check_expr(cond, scopes)?;
-                if ct != GlslType::Scalar(BaseType::Bool) {
+                let cond_ty = self.check_expr(cond, scopes)?;
+                if cond_ty != GlslType::Scalar(BaseType::Bool) {
                     return Err("if condition must be bool".to_owned());
                 }
-                self.check_stmt(then, scopes, ret)?;
+                self.check_stmt(then, scopes, ret_type)?;
                 if let Some(e) = else_ {
-                    self.check_stmt(e, scopes, ret)?;
+                    self.check_stmt(e, scopes, ret_type)?;
                 }
                 Ok(())
             }
@@ -1063,39 +1067,39 @@ impl<'a> TypeChecker<'a> {
                 body,
             } => {
                 scopes.push(HashMap::new());
-                let it = parse_type_name(&init.type_name)
+                let init_ty = parse_type_name(&init.type_name)
                     .ok_or_else(|| format!("unknown type '{}'", init.type_name))?;
-                if let Some(i) = &init.init {
-                    let iit = self.check_expr(i, scopes)?;
-                    if !assignable(it, iit) {
+                if let Some(init_expr) = &init.init {
+                    let init_val_ty = self.check_expr(init_expr, scopes)?;
+                    if !is_assignable(init_ty, init_val_ty) {
                         return Err("for-init type mismatch".to_owned());
                     }
                 }
                 let slot = scopes.last_mut().ok_or("no scope")?;
-                slot.insert(init.name.clone(), it);
-                let ct = self.check_expr(cond, scopes)?;
-                if ct != GlslType::Scalar(BaseType::Bool) {
+                slot.insert(init.name.clone(), init_ty);
+                let cond_ty = self.check_expr(cond, scopes)?;
+                if cond_ty != GlslType::Scalar(BaseType::Bool) {
                     return Err("for condition must be bool".to_owned());
                 }
                 self.check_expr(step, scopes)?;
-                let r = self.check_stmt(body, scopes, ret);
+                let result = self.check_stmt(body, scopes, ret_type);
                 scopes.pop();
-                r
+                result
             }
             Stmt::Return(e) => {
-                let rt = parse_type_name(ret).ok_or("unknown return type")?;
+                let return_ty = parse_type_name(ret_type).ok_or("unknown return type")?;
                 if let Some(e) = e {
-                    let et = self.check_expr(e, scopes)?;
-                    if !assignable(rt, et) {
+                    let return_expr_ty = self.check_expr(e, scopes)?;
+                    if !is_assignable(return_ty, return_expr_ty) {
                         return Err(format!(
                             "return type mismatch: {} vs {}",
-                            type_name_str(rt),
-                            type_name_str(et)
+                            type_display_name(return_ty),
+                            type_display_name(return_expr_ty)
                         ));
                     }
-                } else if rt != GlslType::Scalar(BaseType::Float) || ret != "void" {
+                } else if return_ty != GlslType::Scalar(BaseType::Float) || ret_type != "void" {
                     // `return;` only valid in void.
-                    if ret != "void" {
+                    if ret_type != "void" {
                         return Err("return; in non-void function".to_owned());
                     }
                 }
@@ -1114,50 +1118,50 @@ impl<'a> TypeChecker<'a> {
             Expr::IntLit(_) => Ok(GlslType::Scalar(BaseType::Int)),
             Expr::BoolLit(_) => Ok(GlslType::Scalar(BaseType::Bool)),
             Expr::Var(name) => {
-                if let Some(t) = self.resolve_var(name, scopes) {
-                    return Ok(t);
+                if let Some(expr_ty) = self.resolve_var(name, scopes) {
+                    return Ok(expr_ty);
                 }
                 Err(format!("unknown identifier '{name}'"))
             }
             Expr::Assign { name, value } => {
-                let t = self
+                let expr_ty = self
                     .resolve_var(name, scopes)
                     .ok_or_else(|| format!("unknown identifier '{name}'"))?;
-                let vt = self.check_expr(value, scopes)?;
-                if !assignable(t, vt) {
+                let value_ty = self.check_expr(value, scopes)?;
+                if !is_assignable(expr_ty, value_ty) {
                     return Err(format!(
                         "cannot assign {} to {}",
-                        type_name_str(vt),
-                        type_name_str(t)
+                        type_display_name(value_ty),
+                        type_display_name(expr_ty)
                     ));
                 }
-                self.check_builtin_write(name, &t)?;
-                Ok(t)
+                self.check_builtin_write(name, &expr_ty)?;
+                Ok(expr_ty)
             }
             Expr::Bin { op, left, right } => {
-                let lt = self.check_expr(left, scopes)?;
-                let rt = self.check_expr(right, scopes)?;
-                self.check_bin(*op, lt, rt)
+                let left_ty = self.check_expr(left, scopes)?;
+                let right_ty = self.check_expr(right, scopes)?;
+                self.check_binary_op(*op, left_ty, right_ty)
             }
             Expr::Un { op, e } => {
-                let t = self.check_expr(e, scopes)?;
+                let expr_ty = self.check_expr(e, scopes)?;
                 match op {
                     UnOp::Neg => {
                         if matches!(
-                            t,
+                            expr_ty,
                             GlslType::Scalar(BaseType::Float) | GlslType::Scalar(BaseType::Int)
-                        ) || matches!(t, GlslType::Vec(_, _))
+                        ) || matches!(expr_ty, GlslType::Vec(_, _))
                         {
-                            Ok(t)
+                            Ok(expr_ty)
                         } else {
                             Err("unary - on non-numeric".to_owned())
                         }
                     }
                     UnOp::Not => {
-                        if t == GlslType::Scalar(BaseType::Bool)
-                            || matches!(t, GlslType::Vec(BaseType::Bool, _))
+                        if expr_ty == GlslType::Scalar(BaseType::Bool)
+                            || matches!(expr_ty, GlslType::Vec(BaseType::Bool, _))
                         {
-                            Ok(t)
+                            Ok(expr_ty)
                         } else {
                             Err("unary ! on non-bool".to_owned())
                         }
@@ -1165,16 +1169,16 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Ternary { cond, yes, no } => {
-                let ct = self.check_expr(cond, scopes)?;
-                if ct != GlslType::Scalar(BaseType::Bool) {
+                let cond_ty = self.check_expr(cond, scopes)?;
+                if cond_ty != GlslType::Scalar(BaseType::Bool) {
                     return Err("ternary condition must be bool".to_owned());
                 }
-                let yt = self.check_expr(yes, scopes)?;
-                let nt = self.check_expr(no, scopes)?;
-                if yt != nt {
+                let yes_ty = self.check_expr(yes, scopes)?;
+                let no_ty = self.check_expr(no, scopes)?;
+                if yes_ty != no_ty {
                     return Err("ternary arms must have the same type".to_owned());
                 }
-                Ok(yt)
+                Ok(yes_ty)
             }
             Expr::Call { name, args } => {
                 // Builtin texture sampler: texture2D(sampler2D, vec2) → vec4.
@@ -1182,12 +1186,12 @@ impl<'a> TypeChecker<'a> {
                     if args.len() != 2 {
                         return Err("texture2D expects (sampler2D, vec2)".to_owned());
                     }
-                    let st = self.check_expr(&args[0], scopes)?;
-                    let ut = self.check_expr(&args[1], scopes)?;
-                    if st != GlslType::Scalar(BaseType::Sampler) {
+                    let sampler_ty = self.check_expr(&args[0], scopes)?;
+                    let coord_ty = self.check_expr(&args[1], scopes)?;
+                    if sampler_ty != GlslType::Scalar(BaseType::Sampler) {
                         return Err("texture2D first arg must be a sampler2D".to_owned());
                     }
-                    if ut != GlslType::Vec(BaseType::Float, 2) {
+                    if coord_ty != GlslType::Vec(BaseType::Float, 2) {
                         return Err("texture2D second arg must be a vec2".to_owned());
                     }
                     return Ok(GlslType::Vec(BaseType::Float, 4));
@@ -1204,29 +1208,29 @@ impl<'a> TypeChecker<'a> {
                         args.len()
                     ));
                 }
-                for (p, a) in params.iter().zip(args) {
-                    let at = self.check_expr(a, scopes)?;
-                    if !assignable(*p, at) {
+                for (param_ty, arg) in params.iter().zip(args) {
+                    let arg_ty = self.check_expr(arg, scopes)?;
+                    if !is_assignable(*param_ty, arg_ty) {
                         return Err(format!("argument type mismatch in '{name}'"));
                     }
                 }
                 Ok(ret)
             }
             Expr::Constructor { type_name, args } => {
-                let t = parse_type_name(type_name)
+                let expr_ty = parse_type_name(type_name)
                     .ok_or_else(|| format!("unknown constructor type '{type_name}'"))?;
                 let mut arg_types = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_types.push(self.check_expr(a, scopes)?);
+                for arg in args {
+                    arg_types.push(self.check_expr(arg, scopes)?);
                 }
-                self.check_constructor(t, &arg_types)?;
-                Ok(t)
+                self.check_constructor(expr_ty, &arg_types)?;
+                Ok(expr_ty)
             }
             Expr::Swizzle { base, mask } => {
-                let bt = self.check_expr(base, scopes)?;
-                self.check_swizzle(bt, mask)?;
-                let comps = u32::try_from(mask.len()).unwrap_or(0);
-                Ok(GlslType::Vec(BaseType::Float, comps))
+                let base_ty = self.check_expr(base, scopes)?;
+                self.check_swizzle(base_ty, mask)?;
+                let comp_count = u32::try_from(mask.len()).unwrap_or(0);
+                Ok(GlslType::Vec(BaseType::Float, comp_count))
             }
         }
     }
@@ -1234,12 +1238,12 @@ impl<'a> TypeChecker<'a> {
     fn resolve_var(&self, name: &str, scopes: &[HashMap<String, GlslType>]) -> Option<GlslType> {
         // Local scopes (innermost first).
         for scope in scopes.iter().rev() {
-            if let Some(t) = scope.get(name) {
-                return Some(*t);
+            if let Some(var_ty) = scope.get(name) {
+                return Some(*var_ty);
             }
         }
-        if let Some(t) = self.globals.get(name) {
-            return Some(*t);
+        if let Some(var_ty) = self.globals.get(name) {
+            return Some(*var_ty);
         }
         // Built-in attribute/input/output names.
         match name {
@@ -1264,51 +1268,70 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_builtin_write(&self, name: &str, t: &GlslType) -> Result<(), String> {
-        let expect = |what: &str, ok: bool| {
+    fn check_builtin_write(&self, name: &str, value_ty: &GlslType) -> Result<(), String> {
+        let expect = |builtin_name: &str, ok: bool| {
             if ok {
                 Ok(())
             } else {
-                Err(format!("{what} must be a vec4"))
+                Err(format!("{builtin_name} must be a vec4"))
             }
         };
         match name {
-            "gl_Position" => expect("gl_Position", *t == GlslType::Vec(BaseType::Float, 4)),
-            "gl_FragColor" => expect("gl_FragColor", *t == GlslType::Vec(BaseType::Float, 4)),
+            "gl_Position" => expect(
+                "gl_Position",
+                *value_ty == GlslType::Vec(BaseType::Float, 4),
+            ),
+            "gl_FragColor" => expect(
+                "gl_FragColor",
+                *value_ty == GlslType::Vec(BaseType::Float, 4),
+            ),
             _ => Ok(()),
         }
     }
 
-    fn check_bin(&self, op: BinOp, l: GlslType, r: GlslType) -> Result<GlslType, String> {
+    fn check_binary_op(
+        &self,
+        op: BinOp,
+        left_ty: GlslType,
+        right_ty: GlslType,
+    ) -> Result<GlslType, String> {
         use BinOp::*;
         match op {
             And | Or => {
-                if l == GlslType::Scalar(BaseType::Bool) && r == GlslType::Scalar(BaseType::Bool) {
+                if left_ty == GlslType::Scalar(BaseType::Bool)
+                    && right_ty == GlslType::Scalar(BaseType::Bool)
+                {
                     Ok(GlslType::Scalar(BaseType::Bool))
                 } else {
                     Err("&& / || require bool operands".to_owned())
                 }
             }
             Lt | Gt | Le | Ge => {
-                if self.numeric(l) && l == r {
+                if self.is_numeric(left_ty) && left_ty == right_ty {
                     Ok(GlslType::Scalar(BaseType::Bool))
                 } else {
                     Err("relational comparison requires matching numeric operands".to_owned())
                 }
             }
             Eq | Ne => {
-                if l == r {
+                if left_ty == right_ty {
                     Ok(GlslType::Scalar(BaseType::Bool))
                 } else {
                     Err("== / != require matching operands".to_owned())
                 }
             }
             Add | Sub | Div => {
-                if self.numeric(l) && self.numeric(r) && (l == r || l.is_scalar() || r.is_scalar())
+                if self.is_numeric(left_ty)
+                    && self.is_numeric(right_ty)
+                    && (left_ty == right_ty || left_ty.is_scalar() || right_ty.is_scalar())
                 {
                     // GLSL broadcast: scalar op vec/mat applies componentwise;
                     // the result takes the non-scalar side's type.
-                    Ok(if l.is_scalar() { r } else { l })
+                    Ok(if left_ty.is_scalar() {
+                        right_ty
+                    } else {
+                        left_ty
+                    })
                 } else {
                     Err("arithmetic requires matching numeric operands".to_owned())
                 }
@@ -1316,25 +1339,27 @@ impl<'a> TypeChecker<'a> {
             Mul => {
                 // scalar×any, vec×vec componentwise, mat×vec → vec, vec×mat → vec,
                 // mat×mat → mat.
-                if l == r {
-                    Ok(l)
-                } else if l.is_scalar() {
-                    Ok(r)
-                } else if r.is_scalar() {
-                    Ok(l)
+                if left_ty == right_ty {
+                    Ok(left_ty)
+                } else if left_ty.is_scalar() {
+                    Ok(right_ty)
+                } else if right_ty.is_scalar() {
+                    Ok(left_ty)
                 } else {
-                    let size = |t: GlslType| match t {
-                        GlslType::Mat(n) | GlslType::Vec(BaseType::Float, n) => Some(n),
+                    let size = |ty: GlslType| match ty {
+                        GlslType::Mat(left_comps) | GlslType::Vec(BaseType::Float, left_comps) => {
+                            Some(left_comps)
+                        }
                         _ => None,
                     };
-                    if let (Some(n), Some(m)) = (size(l), size(r))
-                        && n == m
+                    if let (Some(left_comps), Some(right_comps)) = (size(left_ty), size(right_ty))
+                        && left_comps == right_comps
                     {
                         // mat×vec and vec×mat both yield the vec (GLSL).
-                        match (l, r) {
-                            (GlslType::Mat(_), GlslType::Mat(_)) => Ok(l),
-                            (GlslType::Mat(_), GlslType::Vec(_, _)) => Ok(r),
-                            (GlslType::Vec(_, _), GlslType::Mat(_)) => Ok(l),
+                        match (left_ty, right_ty) {
+                            (GlslType::Mat(_), GlslType::Mat(_)) => Ok(left_ty),
+                            (GlslType::Mat(_), GlslType::Vec(_, _)) => Ok(right_ty),
+                            (GlslType::Vec(_, _), GlslType::Mat(_)) => Ok(left_ty),
                             _ => Err("incompatible * operands".to_owned()),
                         }
                     } else {
@@ -1345,34 +1370,34 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn numeric(&self, t: GlslType) -> bool {
+    fn is_numeric(&self, ty: GlslType) -> bool {
         matches!(
-            t,
+            ty,
             GlslType::Scalar(BaseType::Float) | GlslType::Scalar(BaseType::Int)
         ) || matches!(
-            t,
+            ty,
             GlslType::Vec(BaseType::Float, _) | GlslType::Vec(BaseType::Int, _)
-        ) || matches!(t, GlslType::Mat(_))
+        ) || matches!(ty, GlslType::Mat(_))
     }
 
-    fn check_constructor(&self, t: GlslType, arg_types: &[GlslType]) -> Result<(), String> {
+    fn check_constructor(&self, target_ty: GlslType, arg_types: &[GlslType]) -> Result<(), String> {
         // GLSL constructors accept any mix of scalars/vectors whose total
         // component count equals the target: vec4(vec2, f, f) = 2+1+1 = 4,
         // vec4(f, f, f, f) = 4, mat4(vec4×4) = 16, vec4(1.0) broadcast = 1.
-        let argc = arg_types.len();
-        let sum: usize = arg_types.iter().map(|at| at.components()).sum();
-        let ok = match t {
-            GlslType::Scalar(BaseType::Float) => argc == 1,
-            GlslType::Scalar(BaseType::Int) | GlslType::Scalar(BaseType::Bool) => argc == 1,
-            GlslType::Vec(_, n) => {
-                let n = usize::try_from(n).unwrap_or(0);
+        let arg_count = arg_types.len();
+        let total_comps: usize = arg_types.iter().map(|ty| ty.components()).sum();
+        let ok = match target_ty {
+            GlslType::Scalar(BaseType::Float) => arg_count == 1,
+            GlslType::Scalar(BaseType::Int) | GlslType::Scalar(BaseType::Bool) => arg_count == 1,
+            GlslType::Vec(_, dim) => {
+                let dim = usize::try_from(dim).unwrap_or(0);
                 // One scalar (broadcast) or one vector of equal size (subset
                 // copy); otherwise the component sum must equal N.
-                (argc == 1 && sum == 1) || sum == n
+                (arg_count == 1 && total_comps == 1) || total_comps == dim
             }
-            GlslType::Mat(n) => {
-                let n = usize::try_from(n).unwrap_or(0);
-                (argc == 1 && sum == 1) || sum == n * n
+            GlslType::Mat(dim) => {
+                let dim = usize::try_from(dim).unwrap_or(0);
+                (arg_count == 1 && total_comps == 1) || total_comps == dim * dim
             }
             GlslType::Scalar(BaseType::Sampler) => false,
         };
@@ -1381,14 +1406,14 @@ impl<'a> TypeChecker<'a> {
         } else {
             Err(format!(
                 "invalid constructor arity for {}",
-                type_name_str(t)
+                type_display_name(target_ty)
             ))
         }
     }
 
     fn check_swizzle(&self, base: GlslType, mask: &str) -> Result<(), String> {
-        let n = match base {
-            GlslType::Vec(_, n) => n,
+        let comp_count = match base {
+            GlslType::Vec(_, comp_count) => comp_count,
             GlslType::Scalar(BaseType::Float) => 1,
             _ => {
                 return Err("swizzle on non-vector".to_owned());
@@ -1397,15 +1422,15 @@ impl<'a> TypeChecker<'a> {
         if mask.is_empty() || mask.len() > 4 {
             return Err("swizzle mask length must be 1..4".to_owned());
         }
-        let valid = match n {
+        let valid = match comp_count {
             1 => "xrastpq",
             2 => "xyrastpq",
             _ => "xyzwrgbastpq",
         };
-        for c in mask.chars() {
-            if !valid.contains(c) {
+        for comp_char in mask.chars() {
+            if !valid.contains(comp_char) {
                 return Err(format!(
-                    "invalid swizzle component '{c}' for a {n}-component vector"
+                    "invalid swizzle component '{comp_char}' for a {comp_count}-component vector"
                 ));
             }
         }
@@ -1413,7 +1438,7 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
-fn assignable(target: GlslType, value: GlslType) -> bool {
+fn is_assignable(target: GlslType, value: GlslType) -> bool {
     // int → float widening is the only implicit conversion.
     if target == value {
         return true;
@@ -1421,17 +1446,17 @@ fn assignable(target: GlslType, value: GlslType) -> bool {
     target == GlslType::Scalar(BaseType::Float) && value == GlslType::Scalar(BaseType::Int)
 }
 
-fn type_name_str(t: GlslType) -> String {
-    match t {
+fn type_display_name(ty: GlslType) -> String {
+    match ty {
         GlslType::Scalar(BaseType::Float) => "float".to_owned(),
         GlslType::Scalar(BaseType::Int) => "int".to_owned(),
         GlslType::Scalar(BaseType::Bool) => "bool".to_owned(),
         GlslType::Scalar(BaseType::Sampler) => "sampler2D".to_owned(),
-        GlslType::Vec(BaseType::Float, n) => format!("vec{n}"),
-        GlslType::Vec(BaseType::Int, n) => format!("ivec{n}"),
+        GlslType::Vec(BaseType::Float, dim) => format!("vec{dim}"),
+        GlslType::Vec(BaseType::Int, dim) => format!("ivec{dim}"),
         GlslType::Vec(BaseType::Sampler, _) => "sampler2D".to_owned(),
-        GlslType::Vec(BaseType::Bool, n) => format!("bvec{n}"),
-        GlslType::Mat(n) => format!("mat{n}"),
+        GlslType::Vec(BaseType::Bool, dim) => format!("bvec{dim}"),
+        GlslType::Mat(dim) => format!("mat{dim}"),
     }
 }
 
@@ -1603,9 +1628,9 @@ pub(crate) fn gl_link_program(ctx: &mut GlCtx, program: u32) {
         return;
     };
     let attached: Vec<u32> = prog.attached.clone();
-    let vs_src = find_attached(&ctx.shaders, &attached, GL_VERTEX_SHADER);
-    let fs_src = find_attached(&ctx.shaders, &attached, GL_FRAGMENT_SHADER);
-    match link_stages(&ctx.shaders, &attached, vs_src, fs_src) {
+    let vs_index = attached_shader_index(&ctx.shaders, &attached, GL_VERTEX_SHADER);
+    let fs_index = attached_shader_index(&ctx.shaders, &attached, GL_FRAGMENT_SHADER);
+    match link_stages(&ctx.shaders, &attached, vs_index, fs_index) {
         Ok((vs, fs, uniforms, uniform_index, attribute_count)) => {
             prog.vs = vs;
             prog.fs = fs;
@@ -1622,7 +1647,7 @@ pub(crate) fn gl_link_program(ctx: &mut GlCtx, program: u32) {
     }
 }
 
-fn find_attached(shaders: &[ShaderObject], attached: &[u32], kind: u32) -> Option<usize> {
+fn attached_shader_index(shaders: &[ShaderObject], attached: &[u32], kind: u32) -> Option<usize> {
     attached.iter().find_map(|id| {
         shaders
             .iter()
@@ -1645,16 +1670,16 @@ type LinkedStages = (
 fn link_stages(
     shaders: &[ShaderObject],
     _attached: &[u32],
-    vs_src: Option<usize>,
-    fs_src: Option<usize>,
+    vs_index: Option<usize>,
+    fs_index: Option<usize>,
 ) -> Result<LinkedStages, String> {
     let mut uniforms: Vec<GlslVal> = Vec::new();
     let mut uniform_index = HashMap::new();
     let mut attribute_count = 0_usize;
 
-    let vs = if let Some(idx) = vs_src {
+    let vs = if let Some(shader_index) = vs_index {
         let parsed = shaders
-            .get(idx)
+            .get(shader_index)
             .and_then(|s| s.parsed.clone())
             .ok_or("vertex shader not compiled")?;
         validate_loop_bounds(&parsed)?;
@@ -1670,11 +1695,11 @@ fn link_stages(
         }
         attribute_count = parsed.attributes.len();
         let mut varying_slots = HashMap::new();
-        for (i, v) in parsed.varyings.iter().enumerate() {
+        for (i, varying_name) in parsed.varyings.iter().enumerate() {
             if i >= MAX_VARYINGS {
                 return Err(format!("link: more than {MAX_VARYINGS} varyings"));
             }
-            varying_slots.insert(v.clone(), i);
+            varying_slots.insert(varying_name.clone(), i);
         }
         for name in &parsed.uniforms {
             register_uniform(&mut uniforms, &mut uniform_index, name.clone(), 0.0);
@@ -1689,25 +1714,25 @@ fn link_stages(
         None
     };
 
-    let fs = if let Some(idx) = fs_src {
+    let fs = if let Some(shader_index) = fs_index {
         let parsed = shaders
-            .get(idx)
+            .get(shader_index)
             .and_then(|s| s.parsed.clone())
             .ok_or("fragment shader not compiled")?;
         validate_loop_bounds(&parsed)?;
         let mut varying_slots = HashMap::new();
-        for (i, v) in parsed.varyings.iter().enumerate() {
+        for (i, varying_name) in parsed.varyings.iter().enumerate() {
             if i >= MAX_VARYINGS {
                 return Err(format!("link: more than {MAX_VARYINGS} varyings"));
             }
-            varying_slots.insert(v.clone(), i);
+            varying_slots.insert(varying_name.clone(), i);
         }
         // FS varyings must exist in the VS (when a VS is present).
         if let Some(vs) = &vs {
-            for v in &parsed.varyings {
-                if !vs.varying_slots.contains_key(v) {
+            for varying_name in &parsed.varyings {
+                if !vs.varying_slots.contains_key(varying_name) {
                     return Err(format!(
-                        "link: fragment varying '{v}' not declared in the vertex shader"
+                        "link: fragment varying '{varying_name}' not declared in the vertex shader"
                     ));
                 }
             }
@@ -1750,37 +1775,37 @@ fn register_uniform(
 /// Scan the AST for `for` loops whose bound is not a compile-time constant —
 /// the documented subset only supports constant-bounded loops.
 fn validate_loop_bounds(parsed: &ParsedShader) -> Result<(), String> {
-    for f in &parsed.functions {
-        check_loop_bounds_stmt(&f.body)?;
+    for func in &parsed.functions {
+        check_loop_bounds_stmts(&func.body)?;
     }
     Ok(())
 }
 
-fn check_loop_bounds_stmt(stmts: &[Stmt]) -> Result<(), String> {
-    for s in stmts {
-        match s {
+fn check_loop_bounds_stmts(stmts: &[Stmt]) -> Result<(), String> {
+    for stmt in stmts {
+        match stmt {
             Stmt::For { cond, body, .. } => {
                 if !is_constant_expr(cond) {
                     return Err("link: for-loop bound must be a compile-time constant (dynamic loops are not supported)".to_owned());
                 }
                 match &**body {
-                    Stmt::Block(b) => check_loop_bounds_stmt(b)?,
-                    other => check_loop_bounds_stmt(std::slice::from_ref(other))?,
+                    Stmt::Block(block_stmts) => check_loop_bounds_stmts(block_stmts)?,
+                    other => check_loop_bounds_stmts(std::slice::from_ref(other))?,
                 }
             }
             Stmt::If { then, else_, .. } => {
                 match &**then {
-                    Stmt::Block(b) => check_loop_bounds_stmt(b)?,
-                    other => check_loop_bounds_stmt(std::slice::from_ref(other))?,
+                    Stmt::Block(block_stmts) => check_loop_bounds_stmts(block_stmts)?,
+                    other => check_loop_bounds_stmts(std::slice::from_ref(other))?,
                 }
                 if let Some(e) = else_ {
                     match &**e {
-                        Stmt::Block(b) => check_loop_bounds_stmt(b)?,
-                        other => check_loop_bounds_stmt(std::slice::from_ref(other))?,
+                        Stmt::Block(block_stmts) => check_loop_bounds_stmts(block_stmts)?,
+                        other => check_loop_bounds_stmts(std::slice::from_ref(other))?,
                     }
                 }
             }
-            Stmt::Block(body) => check_loop_bounds_stmt(body)?,
+            Stmt::Block(body) => check_loop_bounds_stmts(body)?,
             _ => {}
         }
     }
@@ -1934,23 +1959,25 @@ fn parse_shader(source: &str, kind: u32) -> Result<ParsedShader, String> {
     let mut functions = Vec::new();
     let mut globals = Vec::new();
     while parser.peek() != &Tok::Eof {
-        parser.parse_top(&mut functions, &mut globals)?;
+        parser.parse_top_level_decl(&mut functions, &mut globals)?;
     }
     let mut uniforms = Vec::new();
     let mut varyings = Vec::new();
     let mut varying_comps = HashMap::new();
     let mut attributes = Vec::new();
-    for g in &globals {
-        match g.qualifier {
-            Qualifier::Uniform => uniforms.push(g.name.clone()),
+    for global_decl in &globals {
+        match global_decl.qualifier {
+            Qualifier::Uniform => uniforms.push(global_decl.name.clone()),
             Qualifier::Varying => {
-                varyings.push(g.name.clone());
-                if let Some(t) = parse_type_name(&g.type_name) {
-                    varying_comps
-                        .insert(g.name.clone(), u32::try_from(t.components()).unwrap_or(0));
+                varyings.push(global_decl.name.clone());
+                if let Some(var_ty) = parse_type_name(&global_decl.type_name) {
+                    varying_comps.insert(
+                        global_decl.name.clone(),
+                        u32::try_from(var_ty.components()).unwrap_or(0),
+                    );
                 }
             }
-            Qualifier::Attribute => attributes.push(g.name.clone()),
+            Qualifier::Attribute => attributes.push(global_decl.name.clone()),
             _ => {}
         }
     }
@@ -1968,10 +1995,10 @@ fn parse_shader(source: &str, kind: u32) -> Result<ParsedShader, String> {
     };
     // Typecheck with the global symbol table.
     let mut globals_table = HashMap::new();
-    for g in &globals {
-        let t = parse_type_name(&g.type_name)
-            .ok_or_else(|| format!("unknown global type '{}'", g.type_name))?;
-        globals_table.insert(g.name.clone(), t);
+    for global_decl in &globals {
+        let var_ty = parse_type_name(&global_decl.type_name)
+            .ok_or_else(|| format!("unknown global type '{}'", global_decl.type_name))?;
+        globals_table.insert(global_decl.name.clone(), var_ty);
     }
     let mut checker = TypeChecker {
         parsed: &parsed,
