@@ -1,5 +1,7 @@
 //! Render pipeline states.
 
+use std::sync::Arc;
+
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
@@ -36,9 +38,14 @@ pub(crate) struct VertexFetch {
     pub(crate) fetch_end: u64,
 }
 
-/// A compiled render pipeline, with the metadata draw validation needs.
-pub struct RenderPipelineState {
-    pub(crate) raw: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+/// The immutable metadata draw validation needs from a render pipeline.
+///
+/// Kept behind an [`Arc`] so an encoder can hold what it validates against
+/// without borrowing the pipeline: a renderer that creates pipelines lazily
+/// into a cache, mid-pass, must stay free to mutate that cache. The refcount
+/// clone costs one atomic increment per pipeline switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PipelineInfo {
     /// Vertex-buffer slots the pipeline's vertex descriptor fetches from.
     pub(crate) vertex_fetches: Vec<VertexFetch>,
     /// Colour attachment formats, index = attachment index.
@@ -51,10 +58,21 @@ pub struct RenderPipelineState {
     pub(crate) sample_count: u32,
 }
 
+/// A compiled render pipeline, with the metadata draw validation needs.
+pub struct RenderPipelineState {
+    pub(crate) raw: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    info: Arc<PipelineInfo>,
+}
+
 impl RenderPipelineState {
     /// The underlying Metal object, for sibling modules.
     pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
         &self.raw
+    }
+
+    /// The validation metadata an encoder clones when it binds this pipeline.
+    pub(crate) fn info(&self) -> &Arc<PipelineInfo> {
+        &self.info
     }
 
     /// Compile `descriptor` on `device`.
@@ -71,28 +89,30 @@ impl RenderPipelineState {
             .map_err(|error| Error::Pipeline(error.localizedDescription().to_string()))?;
         Ok(Self {
             raw,
-            vertex_fetches: descriptor.vertex_fetches(),
-            color_formats: descriptor.color_formats(),
-            depth_format: descriptor.depth_format,
-            stencil_format: descriptor.stencil_format,
-            sample_count: descriptor.sample_count,
+            info: Arc::new(PipelineInfo {
+                vertex_fetches: descriptor.vertex_fetches(),
+                color_formats: descriptor.color_formats(),
+                depth_format: descriptor.depth_format,
+                stencil_format: descriptor.stencil_format,
+                sample_count: descriptor.sample_count,
+            }),
         })
     }
 
     /// The MSAA sample count the pipeline was built with.
     pub fn sample_count(&self) -> u32 {
-        self.sample_count
+        self.info.sample_count
     }
 }
 
 impl std::fmt::Debug for RenderPipelineState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RenderPipelineState")
-            .field("color_formats", &self.color_formats)
-            .field("depth_format", &self.depth_format)
-            .field("stencil_format", &self.stencil_format)
-            .field("sample_count", &self.sample_count)
-            .field("vertex_fetches", &self.vertex_fetches)
+            .field("color_formats", &self.info.color_formats)
+            .field("depth_format", &self.info.depth_format)
+            .field("stencil_format", &self.info.stencil_format)
+            .field("sample_count", &self.info.sample_count)
+            .field("vertex_fetches", &self.info.vertex_fetches)
             .finish_non_exhaustive()
     }
 }
@@ -1112,12 +1132,15 @@ fragment float4 flat_fragment() {
 
         let pipeline = RenderPipelineState::new(&device, &descriptor).expect("pipeline builds");
 
-        assert_eq!(pipeline.color_formats, vec![Some(PixelFormat::Bgra8Unorm)]);
-        assert_eq!(pipeline.depth_format, None);
-        assert_eq!(pipeline.stencil_format, None);
+        assert_eq!(
+            pipeline.info().color_formats,
+            vec![Some(PixelFormat::Bgra8Unorm)]
+        );
+        assert_eq!(pipeline.info().depth_format, None);
+        assert_eq!(pipeline.info().stencil_format, None);
         assert_eq!(pipeline.sample_count(), 1);
         assert_eq!(
-            pipeline.vertex_fetches,
+            pipeline.info().vertex_fetches,
             vec![
                 VertexFetch {
                     buffer_index: 0,
@@ -1148,8 +1171,11 @@ fragment float4 flat_fragment() {
                 .with_fragment_function(library.function("flat_fragment").expect("fragment"))
                 .with_depth_format(PixelFormat::Depth32Float);
         let pipeline = RenderPipelineState::new(&device, &descriptor).expect("depth-only pipeline");
-        assert_eq!(pipeline.depth_format, Some(PixelFormat::Depth32Float));
-        assert!(pipeline.color_formats.is_empty());
+        assert_eq!(
+            pipeline.info().depth_format,
+            Some(PixelFormat::Depth32Float)
+        );
+        assert!(pipeline.info().color_formats.is_empty());
     }
 
     #[test]

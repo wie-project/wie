@@ -3,18 +3,41 @@
 //! A pass is described by a [`RenderPassDescriptor`] (up to eight colour
 //! attachments, an optional depth attachment and an optional stencil
 //! attachment). [`begin`] validates that description — attachment sizes, mip
-//! levels, formats, sample counts — and only then asks Metal for an encoder.
+//! levels, formats, sample counts, `RENDER_TARGET` usage — and only then asks
+//! Metal for an encoder.
 //!
-//! The returned [`RenderEncoder`] borrows the command buffer mutably, so no
-//! second encoder can be opened and the buffer cannot be committed while the
-//! pass is recording; dropping it ends the encoding. Every draw is checked
-//! against the pipeline's vertex fetches and the buffers bound at those slots
-//! before it is issued, because Metal answers a bad draw by reading outside a
-//! resource or aborting the process rather than by returning an error.
+//! The returned [`RenderEncoder`] holds the command buffer's encoder claim for
+//! as long as it lives (see `CommandBuffer::begin_encoder`), so no second
+//! encoder can be opened and the buffer cannot be committed while
+//! the pass is recording; dropping it ends the encoding. Every draw is checked
+//! against the bound pipeline's vertex fetches and the buffers bound at those
+//! slots before it is issued, because Metal answers a bad draw by reading
+//! outside a resource or aborting the process rather than by returning an error.
+//!
+//! # No borrows of bound objects
+//!
+//! Nothing here borrows a pipeline, a buffer or a depth/stencil state for the
+//! encoder's lifetime. A renderer that creates pipelines lazily — `if !cache.
+//! contains_key(&key) { cache.insert(key, make_pipeline()?); }` in the middle of
+//! a pass — mutates that cache while the encoder is alive, and a borrow would
+//! forbid it. What the encoder keeps instead is:
+//!
+//! * an `Arc` clone of the bound pipeline's `PipelineInfo`, which is what draw
+//!   validation reads;
+//! * the address and byte length of each bound buffer, which is all the
+//!   redundant-binding check and the fetch bounds check need.
+//!
+//! Dropping the Rust wrapper after binding is safe because the command buffer
+//! retains every resource an encoder binds: `MTLCommandBuffer`'s
+//! `retainedReferences` property defaults to `true`, and this crate never sets
+//! it to `false`. The crate relies on that default; see
+//! [`RenderEncoder::set_vertex_buffer`] and
+//! [`RenderEncoder::set_vertex_texture`] for the two places that depend on it.
 
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use bytemuck::Pod;
 use objc2::rc::Retained;
@@ -22,17 +45,16 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode, MTLIndexType,
     MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLResource,
-    MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTriangleFillMode, MTLViewport,
-    MTLWinding,
+    MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTriangleFillMode, MTLViewport, MTLWinding,
 };
 
 use crate::buffer::Buffer;
-use crate::command::CommandBuffer;
+use crate::command::{CommandBuffer, EncoderGuard};
 use crate::depth_stencil::DepthStencilState;
 use crate::error::{Error, Result, check_range};
-use crate::pipeline::{RenderPipelineState, VertexFetch};
+use crate::pipeline::{PipelineInfo, RenderPipelineState, VertexFetch};
 use crate::sampler::SamplerState;
-use crate::texture::{PixelFormat, Texture};
+use crate::texture::{PixelFormat, Texture, TextureUsage};
 
 /// Colour attachments Metal allows in one render pass.
 const MAX_COLOR_ATTACHMENTS: usize = 8;
@@ -463,6 +485,10 @@ impl PassTarget {
 }
 
 /// Pixel size and sample count of `texture` at `level`.
+///
+/// The sample count comes from the texture's cached metadata, not from a live
+/// `sampleCount` call: a pass is described entirely by numbers the crate already
+/// checks.
 fn extent(texture: &Texture, level: u32) -> Result<(u32, u32, u32)> {
     if level >= texture.mip_levels.max(1) {
         return Err(Error::InvalidArgument(
@@ -474,11 +500,10 @@ fn extent(texture: &Texture, level: u32) -> Result<(u32, u32, u32)> {
     if texture.width == 0 || texture.height == 0 {
         return Err(Error::InvalidArgument("attachment texture has zero extent"));
     }
-    let sample_count = u32::try_from(texture.raw().sampleCount()).unwrap_or(0);
-    if sample_count == 0 {
+    if texture.sample_count == 0 {
         return Err(Error::InvalidArgument("attachment texture has no samples"));
     }
-    Ok((width, height, sample_count))
+    Ok((width, height, texture.sample_count))
 }
 
 impl RenderPassDescriptor<'_> {
@@ -501,6 +526,15 @@ impl RenderPassDescriptor<'_> {
                     "colour attachment uses a depth format",
                 ));
             }
+            if !attachment
+                .texture
+                .usage()
+                .contains(TextureUsage::RENDER_TARGET)
+            {
+                return Err(Error::InvalidArgument(
+                    "colour attachment texture was not created with RENDER_TARGET usage",
+                ));
+            }
             let (width, height, samples) = extent(attachment.texture, attachment.mip_level)?;
             target.fit(width, height, samples)?;
             if let Some(slot) = target.color_formats.get_mut(index) {
@@ -511,6 +545,11 @@ impl RenderPassDescriptor<'_> {
             if !depth.texture.format.is_depth() {
                 return Err(Error::InvalidArgument(
                     "depth attachment does not use a depth format",
+                ));
+            }
+            if !depth.texture.usage().contains(TextureUsage::RENDER_TARGET) {
+                return Err(Error::InvalidArgument(
+                    "depth attachment texture was not created with RENDER_TARGET usage",
                 ));
             }
             if depth.texture.format.has_stencil() && self.stencil.is_none() {
@@ -526,6 +565,15 @@ impl RenderPassDescriptor<'_> {
             if !stencil.texture.format.has_stencil() {
                 return Err(Error::InvalidArgument(
                     "stencil attachment has no stencil aspect",
+                ));
+            }
+            if !stencil
+                .texture
+                .usage()
+                .contains(TextureUsage::RENDER_TARGET)
+            {
+                return Err(Error::InvalidArgument(
+                    "stencil attachment texture was not created with RENDER_TARGET usage",
                 ));
             }
             if let Some(depth) = &self.depth
@@ -591,31 +639,33 @@ fn build_metal_descriptor(
 
 /// Start a render pass on `command_buffer`.
 ///
-/// The returned encoder borrows the command buffer mutably: no second encoder,
-/// no blit encoder and no `commit` while it is alive.
+/// The returned encoder holds the command buffer's encoder claim for as long as
+/// it lives: no second encoder, and no `commit` (which consumes the buffer while
+/// it is borrowed).
 ///
 /// # Errors
 ///
 /// [`Error::InvalidArgument`] when the description is inconsistent (no
 /// attachments, mismatched sizes or mip levels, a colour attachment with a
-/// depth format, a depth attachment without one, a stencil attachment without
-/// a stencil aspect), and [`Error::Creation`] when Metal refuses the encoder.
+/// depth format, an attachment without `RENDER_TARGET` usage, a depth attachment
+/// without one, a stencil attachment without a stencil aspect, another encoder
+/// already open), and [`Error::Creation`] when Metal refuses the encoder.
 pub fn begin<'a>(
-    command_buffer: &'a mut CommandBuffer,
+    command_buffer: &'a CommandBuffer,
     descriptor: &RenderPassDescriptor<'_>,
 ) -> Result<RenderEncoder<'a>> {
     let target = descriptor.validate()?;
     let metal = build_metal_descriptor(descriptor)?;
-    // INTEGRATION: claim `CommandBuffer::begin_encoder()` here once that guard
-    // lands, instead of reaching through `raw()`. The mutable borrow below is
-    // what keeps a second encoder and `commit` out of scope until then.
-    let raw = command_buffer
+    // The guard is held by the encoder, so the claim lasts exactly as long as
+    // the encoder does and is released after `endEncoding`.
+    let guard = command_buffer.begin_encoder()?;
+    let raw = guard
         .raw()
         .renderCommandEncoderWithDescriptor(&metal)
         .ok_or(Error::Creation("render command encoder"))?;
     Ok(RenderEncoder {
         raw: Some(raw),
-        _command_buffer: command_buffer,
+        _guard: guard,
         state: State {
             target,
             pipeline: None,
@@ -657,33 +707,60 @@ pub struct EncoderStats {
     pub redundant_skipped: u32,
 }
 
-/// What is bound at one buffer argument slot.
+/// What is bound at one buffer argument slot, tracked by identity and extent
+/// rather than by a borrow.
+///
+/// The address is the bound `MTLBuffer`'s, kept only for the redundant-binding
+/// check; nothing dereferences it. The command buffer retains the buffer itself
+/// (`retainedReferences` defaults to `true`), so the wrapper may be dropped while
+/// the pass is recording.
 #[derive(Clone, Copy, Default)]
-struct Slot<'a> {
-    buffer: Option<&'a Buffer>,
+struct Slot {
+    /// Address of the bound buffer, `None` when the slot is empty or holds
+    /// inline bytes.
+    buffer: Option<*const ()>,
+    /// Byte length of that buffer when it was bound.
+    len: u64,
+    /// Byte offset the slot was bound with.
     offset: u64,
     /// Set when the slot holds inline bytes, whose extent is the copy's length.
     inline_len: Option<u64>,
 }
 
-impl Slot<'_> {
+impl Slot {
     /// Offset and length a fetch through this slot may read.
     fn extent(&self) -> Option<(u64, u64)> {
         match self.buffer {
-            Some(buffer) => Some((self.offset, buffer.len)),
+            Some(_) => Some((self.offset, self.len)),
             None => self.inline_len.map(|len| (0, len)),
         }
     }
 }
 
+/// The address of an `MTLBuffer`, used as binding identity.
+fn buffer_address(buffer: &Buffer) -> *const () {
+    std::ptr::from_ref(buffer.raw()).cast::<()>()
+}
+
+/// The address of an `MTLDepthStencilState`, used as binding identity.
+fn depth_stencil_address(state: &DepthStencilState) -> *const () {
+    std::ptr::from_ref(state.raw()).cast::<()>()
+}
+
 /// Every bit of encoder state worth tracking, kept apart from `raw` so the
 /// encoder borrow and the state borrow are disjoint.
-struct State<'a> {
+///
+/// No field borrows a pipeline, a buffer or a depth/stencil state: the pipeline's
+/// metadata is an `Arc` clone and bindings are addresses, so the caller stays
+/// free to mutate whatever cache those objects came from.
+struct State {
     target: PassTarget,
-    pipeline: Option<&'a RenderPipelineState>,
-    depth_stencil: Option<&'a DepthStencilState>,
-    vertex: [Slot<'a>; MAX_BUFFER_SLOTS as usize],
-    fragment: [Slot<'a>; MAX_BUFFER_SLOTS as usize],
+    /// The bound pipeline's validation metadata, cloned from its `Arc`.
+    pipeline: Option<Arc<PipelineInfo>>,
+    /// Address of the bound depth/stencil state.
+    depth_stencil: Option<*const ()>,
+    vertex: [Slot; MAX_BUFFER_SLOTS as usize],
+    fragment: [Slot; MAX_BUFFER_SLOTS as usize],
     cull: CullMode,
     winding: Winding,
     fill: FillMode,
@@ -701,12 +778,13 @@ struct State<'a> {
 /// matches Apple's rule that an encoder belongs to the thread recording it.
 pub struct RenderEncoder<'a> {
     raw: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,
-    /// Held only to keep the command buffer mutably borrowed for `'a`.
-    _command_buffer: &'a mut CommandBuffer,
-    state: State<'a>,
+    /// The command buffer's encoder claim. Declared after `raw` so it drops
+    /// after `endEncoding` has run.
+    _guard: EncoderGuard<'a>,
+    state: State,
 }
 
-impl<'a> RenderEncoder<'a> {
+impl RenderEncoder<'_> {
     /// End the pass and report what it did.
     pub fn end(mut self) -> EncoderStats {
         self.finish();
@@ -730,7 +808,7 @@ impl<'a> RenderEncoder<'a> {
             .ok_or(Error::InvalidArgument("render encoder already ended"))
     }
 
-    fn parts(&mut self) -> Result<(&ProtocolObject<dyn MTLRenderCommandEncoder>, &mut State<'a>)> {
+    fn parts(&mut self) -> Result<(&ProtocolObject<dyn MTLRenderCommandEncoder>, &mut State)> {
         match self.raw.as_ref() {
             Some(raw) => Ok((raw, &mut self.state)),
             None => Err(Error::InvalidArgument("render encoder already ended")),
@@ -739,26 +817,33 @@ impl<'a> RenderEncoder<'a> {
 
     /// Bind a render pipeline whose formats and sample count match this pass.
     ///
-    /// The pipeline must outlive the pass: its vertex fetches are what every
-    /// draw is validated against, so they are borrowed rather than copied.
+    /// The pipeline need not outlive the pass: its validation metadata is a
+    /// cheap `Arc` clone and Metal's command buffer retains the state object
+    /// itself, so a pipeline created into a cache mid-pass can be bound and the
+    /// cache mutated again afterwards.
+    ///
+    /// Re-binding the pipeline that is already bound is skipped, which is what
+    /// [`EncoderStats::redundant_skipped`] counts.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] when the pipeline's colour, depth or stencil
     /// formats or its sample count differ from the pass attachments. Metal
     /// aborts the process for that mismatch, so it is rejected here.
-    pub fn set_pipeline(&mut self, pipeline: &'a RenderPipelineState) -> Result<()> {
+    pub fn set_pipeline(&mut self, pipeline: &RenderPipelineState) -> Result<()> {
         let (encoder, state) = self.parts()?;
+        let info = pipeline.info();
         if state
             .pipeline
-            .is_some_and(|current| std::ptr::eq(current, pipeline))
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, info))
         {
             bump(&mut state.stats.redundant_skipped);
             return Ok(());
         }
-        validate_pipeline(&state.target, pipeline)?;
+        validate_pipeline(&state.target, info)?;
         encoder.setRenderPipelineState(pipeline.raw());
-        state.pipeline = Some(pipeline);
+        state.pipeline = Some(Arc::clone(info));
         bump(&mut state.stats.pipeline_switches);
         Ok(())
     }
@@ -769,7 +854,7 @@ impl<'a> RenderEncoder<'a> {
     ///
     /// [`Error::InvalidArgument`] when `index` is not below Metal's 31 buffer
     /// slots, [`Error::OutOfBounds`] when `offset` is past the buffer's end.
-    pub fn set_vertex_buffer(&mut self, index: u32, buffer: &'a Buffer, offset: u64) -> Result<()> {
+    pub fn set_vertex_buffer(&mut self, index: u32, buffer: &Buffer, offset: u64) -> Result<()> {
         self.bind_buffer(Stage::Vertex, index, buffer, offset)
     }
 
@@ -778,12 +863,7 @@ impl<'a> RenderEncoder<'a> {
     /// # Errors
     ///
     /// As [`RenderEncoder::set_vertex_buffer`].
-    pub fn set_fragment_buffer(
-        &mut self,
-        index: u32,
-        buffer: &'a Buffer,
-        offset: u64,
-    ) -> Result<()> {
+    pub fn set_fragment_buffer(&mut self, index: u32, buffer: &Buffer, offset: u64) -> Result<()> {
         self.bind_buffer(Stage::Fragment, index, buffer, offset)
     }
 
@@ -795,7 +875,7 @@ impl<'a> RenderEncoder<'a> {
         &mut self,
         stage: Stage,
         index: u32,
-        buffer: &'a Buffer,
+        buffer: &Buffer,
         offset: u64,
     ) -> Result<()> {
         let (encoder, state) = self.parts()?;
@@ -808,20 +888,19 @@ impl<'a> RenderEncoder<'a> {
                 limit: buffer.len,
             });
         }
+        let address = buffer_address(buffer);
         let slots = stage.slots_mut(state);
         let slot = slots
             .get_mut(slot_index)
             .ok_or(Error::InvalidArgument("buffer argument index out of range"))?;
-        if slot.inline_len.is_none()
-            && slot.offset == offset
-            && slot.buffer.is_some_and(|bound| std::ptr::eq(bound, buffer))
-        {
+        if slot.inline_len.is_none() && slot.offset == offset && slot.buffer == Some(address) {
             bump(&mut state.stats.redundant_skipped);
             return Ok(());
         }
         // SAFETY: `slot_index` is below Metal's 31 buffer slots and `offset` was
-        // checked against the buffer length; the caller keeps `buffer` alive for
-        // as long as the encoder borrows it.
+        // checked against the buffer length. Metal's command buffer retains
+        // every bound resource (`retainedReferences` is true and never cleared),
+        // so the binding outlives this borrow of `buffer`.
         unsafe {
             match stage {
                 Stage::Vertex => encoder.setVertexBuffer_offset_atIndex(
@@ -836,7 +915,8 @@ impl<'a> RenderEncoder<'a> {
                 ),
             }
         }
-        slot.buffer = Some(buffer);
+        slot.buffer = Some(address);
+        slot.len = buffer.len;
         slot.offset = offset;
         slot.inline_len = None;
         Ok(())
@@ -1098,17 +1178,15 @@ impl<'a> RenderEncoder<'a> {
     /// here too. Binding the state that is already current is skipped
     /// entirely; that keeps the bias and reference values set since then, which
     /// is what callers mean by re-binding the same state.
-    pub fn set_depth_stencil_state(&mut self, state_ref: &'a DepthStencilState) -> Result<()> {
+    pub fn set_depth_stencil_state(&mut self, state_ref: &DepthStencilState) -> Result<()> {
         let (encoder, state) = self.parts()?;
-        if state
-            .depth_stencil
-            .is_some_and(|current| std::ptr::eq(current, state_ref))
-        {
+        let address = depth_stencil_address(state_ref);
+        if state.depth_stencil == Some(address) {
             bump(&mut state.stats.redundant_skipped);
             return Ok(());
         }
         encoder.setDepthStencilState(Some(state_ref.raw()));
-        state.depth_stencil = Some(state_ref);
+        state.depth_stencil = Some(address);
         state.depth_bias = (0.0, 0.0, 0.0);
         state.stencil_reference = (0, 0);
         Ok(())
@@ -1346,7 +1424,7 @@ enum Stage {
 }
 
 impl Stage {
-    fn slots_mut<'s, 'a>(self, state: &'s mut State<'a>) -> &'s mut [Slot<'a>] {
+    fn slots_mut(self, state: &mut State) -> &mut [Slot] {
         match self {
             Self::Vertex => &mut state.vertex,
             Self::Fragment => &mut state.fragment,
@@ -1377,18 +1455,16 @@ impl IndexRange {
     }
 }
 
-fn ready_pipeline<'a>(
-    pipeline: &Option<&'a RenderPipelineState>,
-) -> Result<&'a RenderPipelineState> {
+/// The bound pipeline's metadata, or the error a draw reports without one.
+fn ready_pipeline(pipeline: &Option<Arc<PipelineInfo>>) -> Result<&Arc<PipelineInfo>> {
     pipeline
         .as_ref()
-        .copied()
         .ok_or(Error::MissingBinding("render pipeline"))
 }
 
 /// Check that the pipeline agrees with the pass attachments Metal will bind it
 /// to.
-fn validate_pipeline(target: &PassTarget, pipeline: &RenderPipelineState) -> Result<()> {
+fn validate_pipeline(target: &PassTarget, pipeline: &PipelineInfo) -> Result<()> {
     if pipeline.sample_count != target.sample_count {
         return Err(Error::InvalidArgument(
             "pipeline sample count does not match the render pass",
@@ -1419,22 +1495,26 @@ fn validate_pipeline(target: &PassTarget, pipeline: &RenderPipelineState) -> Res
 /// Check that every fetch of `pipeline` reaches only bytes that are bound.
 fn check_fetches(
     fetches: &[VertexFetch],
-    slots: &[Slot<'_>],
+    slots: &[Slot],
     vertex_start: u64,
     vertex_count: u64,
     base_instance: u64,
     instance_count: u64,
 ) -> Result<()> {
     for fetch in fetches {
-        let slot = usize::try_from(fetch.buffer_index)
+        let index = u32::try_from(fetch.buffer_index).map_err(|_| {
+            Error::InvalidArgument("pipeline fetches from a buffer slot Metal does not have")
+        })?;
+        let slot = usize::try_from(index)
             .ok()
-            .and_then(|index| slots.get(index))
+            .and_then(|slot| slots.get(slot))
             .ok_or(Error::InvalidArgument(
                 "pipeline fetches from a buffer slot Metal does not have",
             ))?;
-        let (offset, len) = slot
-            .extent()
-            .ok_or(Error::MissingBinding("vertex fetch buffer"))?;
+        let (offset, len) = slot.extent().ok_or(Error::MissingBindingAt {
+            what: "vertex fetch buffer",
+            index,
+        })?;
         let (first, count) = if fetch.per_instance {
             (base_instance, instance_count)
         } else {
@@ -1473,7 +1553,7 @@ fn check_index_buffer(
 /// Check an indexed draw's vertex fetches and report the element count to use.
 fn check_indexed_vertices(
     fetches: &[VertexFetch],
-    slots: &[Slot<'_>],
+    slots: &[Slot],
     vertex_range: IndexRange,
     base_vertex: i32,
     base_instance: u64,
@@ -1566,7 +1646,8 @@ fn argument_index(index: u32, limit: u32, what: &'static str) -> Result<usize> {
 /// Copy `bytes` into a buffer whose address is four-byte aligned.
 fn aligned_copy(bytes: &[u8]) -> Vec<u32> {
     let mut words = vec![0_u32; bytes.len().div_ceil(4)];
-    if let Some(destination) = bytemuck::cast_slice_mut::<u32, u8>(&mut words).get_mut(..bytes.len())
+    if let Some(destination) =
+        bytemuck::cast_slice_mut::<u32, u8>(&mut words).get_mut(..bytes.len())
     {
         destination.copy_from_slice(bytes);
     }
@@ -1594,41 +1675,42 @@ fn bump(counter: &mut u32) {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
-
-    use objc2_foundation::NSString;
-    use objc2_metal::{
-        MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLLibrary, MTLOrigin,
-        MTLPixelFormat, MTLRegion, MTLRenderPipelineDescriptor, MTLResourceOptions, MTLSize,
-        MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
-    };
+    use std::collections::HashMap;
 
     use super::{
         ColorAttachment, ColorLoad, CullMode, IndexRange, IndexType, PrimitiveType,
         RenderPassDescriptor, begin,
     };
-    use crate::buffer::Buffer;
-    use crate::command::{CommandBuffer, CommandQueue};
+    use crate::blit;
+    use crate::buffer::{Buffer, StorageMode};
+    use crate::command::CommandBuffer;
     use crate::device::Device;
     use crate::error::Error;
-    use crate::pipeline::{RenderPipelineState, VertexFetch};
-    use crate::texture::{PixelFormat, Texture};
+    use crate::library::{CompileOptions, Library};
+    use crate::pipeline::{
+        ColorAttachment as PipelineColorAttachment, RenderPipelineDescriptor, RenderPipelineState,
+        VertexAttribute, VertexBufferLayout, VertexDescriptor, VertexFormat,
+    };
+    use crate::texture::{PixelFormat, Texture, TextureDescriptor, TextureUsage};
 
     const WIDTH: u32 = 4;
     const HEIGHT: u32 = 4;
     /// One BGRA8 pixel.
     const PIXEL: usize = 4;
+    /// Bytes between consecutive vertices: `packed_float2` position plus
+    /// `packed_float4` colour.
+    const STRIDE: u64 = 24;
 
-    /// A fullscreen triangle at the centre colour, fed from a vertex buffer of
-    /// `packed_float2` position plus `packed_float4` colour (stride 24).
+    /// A fullscreen triangle at the centre colour, read through a vertex
+    /// descriptor of `float2` position (attribute 0) and `float4` colour
+    /// (attribute 1).
     const SHADER: &str = r"
         #include <metal_stdlib>
         using namespace metal;
 
         struct VertexIn {
-            packed_float2 position;
-            packed_float4 color;
+            float2 position [[attribute(0)]];
+            float4 color [[attribute(1)]];
         };
 
         struct VertexOut {
@@ -1636,11 +1718,10 @@ mod tests {
             float4 color;
         };
 
-        vertex VertexOut vertex_main(uint vid [[vertex_id]],
-                                     const device VertexIn *vertices [[buffer(0)]]) {
+        vertex VertexOut vertex_main(VertexIn in [[stage_in]]) {
             VertexOut out;
-            out.position = float4(vertices[vid].position, 0.0, 1.0);
-            out.color = vertices[vid].color;
+            out.position = float4(in.position, 0.0, 1.0);
+            out.color = in.color;
             return out;
         }
 
@@ -1656,160 +1737,110 @@ mod tests {
         -1.0, 3.0, 1.0, 0.0, 0.0, 1.0,
     ];
 
-    /// The stride and fetch extent `SHADER` reads, in bytes.
-    const STRIDE: u64 = 24;
-
-    fn fetches() -> Vec<VertexFetch> {
-        vec![VertexFetch {
-            buffer_index: 0,
-            stride: STRIDE,
-            per_instance: false,
-            fetch_end: STRIDE,
-        }]
-    }
-
     struct TestGpu {
         device: Device,
-        queue: CommandQueue,
+        library: Library,
     }
 
     impl TestGpu {
         fn new() -> Option<Self> {
             let device = Device::system_default().ok()?;
-            let raw = device.raw().newCommandQueue()?;
-            Some(Self {
-                device,
-                queue: CommandQueue { raw },
-            })
+            let library = Library::from_source(&device, SHADER, &CompileOptions::default()).ok()?;
+            Some(Self { device, library })
         }
 
-        fn command_buffer(&self) -> Option<CommandBuffer> {
-            Some(CommandBuffer {
-                raw: self.queue.raw().commandBuffer()?,
-            })
+        /// An uncommitted command buffer. The queue is dropped on purpose: a
+        /// command buffer retains the queue it came from.
+        fn command_buffer(&self) -> CommandBuffer {
+            self.device
+                .new_command_queue()
+                .expect("a command queue")
+                .command_buffer()
+                .expect("a command buffer")
         }
 
-        fn submit(&self, command_buffer: &CommandBuffer) {
-            command_buffer.raw().commit();
-            command_buffer.raw().waitUntilCompleted();
+        fn submit(&self, command_buffer: CommandBuffer) {
+            let committed = command_buffer.commit();
+            committed.wait_until_completed();
             assert!(
-                command_buffer.raw().error().is_none(),
-                "the command buffer failed"
+                committed.error().is_none(),
+                "the command buffer failed: {:?}",
+                committed.error()
             );
         }
 
-        #[expect(unsafe_code, reason = "objc2-metal setters for a test texture")]
-        fn texture(&self, format: PixelFormat, width: u32, height: u32) -> Option<Texture> {
-            let descriptor = MTLTextureDescriptor::new();
-            descriptor.setTextureType(MTLTextureType::Type2D);
-            descriptor.setPixelFormat(format.to_mtl());
-            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-            descriptor.setStorageMode(MTLStorageMode::Shared);
-            // SAFETY: both extents are non-zero constants of this module.
-            unsafe {
-                descriptor.setWidth(usize::try_from(width).ok()?);
-                descriptor.setHeight(usize::try_from(height).ok()?);
-            }
-            let raw = self.device.raw().newTextureWithDescriptor(&descriptor)?;
-            Some(Texture {
-                raw,
-                width,
-                height,
-                format,
-                mip_levels: 1,
-            })
+        fn texture(&self, format: PixelFormat) -> Texture {
+            self.texture_with_size(format, WIDTH, HEIGHT)
         }
 
-        #[expect(unsafe_code, reason = "copying into a shared test buffer")]
-        fn buffer(&self, bytes: &[u8]) -> Option<Buffer> {
-            let len = bytes.len();
-            let raw = self
-                .device
-                .raw()
-                .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)?;
-            let destination = raw.contents().as_ptr().cast::<u8>();
-            // SAFETY: the buffer is `len` bytes of shared storage and `bytes` is
-            // `len` bytes long, so the copy stays inside both.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, len) };
-            Some(Buffer {
-                raw,
-                len: u64::try_from(len).ok()?,
-            })
+        fn texture_with_size(&self, format: PixelFormat, width: u32, height: u32) -> Texture {
+            Texture::new(
+                &self.device,
+                &TextureDescriptor::new(width, height, format)
+                    .with_usage(TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ),
+            )
+            .expect("a render target texture")
         }
 
-        #[expect(
-            unsafe_code,
-            reason = "objc2-metal colour attachment subscript for a test pipeline"
-        )]
-        fn pipeline(
-            &self,
-            metal: MTLPixelFormat,
-            shell: PixelFormat,
-        ) -> Option<RenderPipelineState> {
-            let library = self
-                .device
-                .raw()
-                .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
-                .ok()?;
-            let vertex = library.newFunctionWithName(&NSString::from_str("vertex_main"))?;
-            let fragment = library.newFunctionWithName(&NSString::from_str("fragment_main"))?;
-            let descriptor = MTLRenderPipelineDescriptor::new();
-            descriptor.setVertexFunction(Some(&vertex));
-            descriptor.setFragmentFunction(Some(&fragment));
-            let attachments = descriptor.colorAttachments();
-            // SAFETY: a render pipeline descriptor always has eight colour
-            // attachments, and index zero is one of them.
-            unsafe { attachments.objectAtIndexedSubscript(0) }.setPixelFormat(metal);
-            let raw = self
-                .device
-                .raw()
-                .newRenderPipelineStateWithDescriptor_error(&descriptor)
-                .ok()?;
-            Some(RenderPipelineState {
-                raw,
-                vertex_fetches: fetches(),
-                color_formats: vec![Some(shell)],
-                depth_format: None,
-                stencil_format: None,
-                sample_count: 1,
-            })
+        fn buffer(&self, bytes: &[u8]) -> Buffer {
+            Buffer::with_data(&self.device, bytes, StorageMode::Shared).expect("a shared buffer")
+        }
+
+        /// A pipeline writing colour attachment 0 as `format`, fed by the
+        /// vertex descriptor `SHADER` declares.
+        fn pipeline(&self, format: PixelFormat) -> RenderPipelineState {
+            let descriptor = RenderPipelineDescriptor::new(
+                self.library
+                    .function("vertex_main")
+                    .expect("vertex entry point"),
+            )
+            .with_fragment_function(
+                self.library
+                    .function("fragment_main")
+                    .expect("fragment entry point"),
+            )
+            .with_vertex_descriptor(
+                VertexDescriptor::new()
+                    .with_layout(VertexBufferLayout::new(0, STRIDE))
+                    .with_attribute(VertexAttribute::new(VertexFormat::Float2, 0, 0))
+                    .with_attribute(VertexAttribute::new(VertexFormat::Float4, 8, 0)),
+            )
+            .with_color_attachment(0, PipelineColorAttachment::new(format));
+            RenderPipelineState::new(&self.device, &descriptor).expect("a render pipeline")
         }
     }
 
-    #[expect(unsafe_code, reason = "getBytes writes into a CPU slice")]
-    fn read_pixels(texture: &Texture) -> Option<Vec<u8>> {
-        let width = usize::try_from(texture.width()).ok()?;
-        let height = usize::try_from(texture.height()).ok()?;
-        let row = width.checked_mul(PIXEL)?;
-        let mut pixels = vec![0_u8; row.checked_mul(height)?];
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: MTLSize {
-                width,
-                height,
-                depth: 1,
-            },
-        };
-        let pointer = NonNull::new(pixels.as_mut_ptr().cast::<c_void>())?;
-        // SAFETY: the slice is `row * height` bytes and the region describes
-        // exactly that many pixels of a shared texture.
-        unsafe {
-            texture
-                .raw()
-                .getBytes_bytesPerRow_fromRegion_mipmapLevel(pointer, row, region, 0);
-        }
-        Some(pixels)
+    /// Every pixel of a shared texture, row by row.
+    fn read_pixels(texture: &Texture) -> Vec<u8> {
+        let width = usize::try_from(texture.width()).expect("width fits usize");
+        let height = usize::try_from(texture.height()).expect("height fits usize");
+        let row = width * PIXEL;
+        let mut pixels = vec![0_u8; row * height];
+        texture
+            .get_bytes(
+                0,
+                0,
+                0,
+                texture.width(),
+                texture.height(),
+                &mut pixels,
+                u32::try_from(row).expect("row fits u32"),
+            )
+            .expect("readback");
+        pixels
     }
 
-    fn pixel(pixels: &[u8], x: u32, y: u32) -> Option<[u8; 4]> {
-        let width = usize::try_from(WIDTH).ok()?;
-        let offset = usize::try_from(y)
-            .ok()?
-            .checked_mul(width)?
-            .checked_add(usize::try_from(x).ok()?)?
-            .checked_mul(PIXEL)?;
-        let slice = pixels.get(offset..offset.checked_add(PIXEL)?)?;
-        <[u8; 4]>::try_from(slice).ok()
+    /// One BGRA8 pixel of a `WIDTH`-wide readback.
+    fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let offset = (usize::try_from(y).expect("y") * usize::try_from(WIDTH).expect("width")
+            + usize::try_from(x).expect("x"))
+            * PIXEL;
+        [
+            pixels[offset],
+            pixels[offset + 1],
+            pixels[offset + 2],
+            pixels[offset + 3],
+        ]
     }
 
     /// Clear to a colour whose channels land exactly on their byte values.
@@ -1834,16 +1865,14 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        begin(&mut command_buffer, &pass)
+        let command_buffer = gpu.command_buffer();
+        begin(&command_buffer, &pass)
             .expect("a render encoder")
             .end();
-        gpu.submit(&command_buffer);
-        let pixels = read_pixels(&texture).expect("readback");
+        gpu.submit(command_buffer);
+        let pixels = read_pixels(&texture);
         let expected = [187, 68, 17, 255];
         assert_eq!(pixels.len(), (WIDTH * HEIGHT) as usize * PIXEL);
         for (index, chunk) in pixels.as_chunks::<PIXEL>().0.iter().enumerate() {
@@ -1856,20 +1885,13 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
-        let Some(vertices) = gpu.buffer(bytemuck::cast_slice(&TRIANGLE)) else {
-            return;
-        };
-        let Some(pipeline) = gpu.pipeline(MTLPixelFormat::BGRA8Unorm, PixelFormat::Bgra8Unorm)
-        else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
+        let command_buffer = gpu.command_buffer();
         {
-            let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+            let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
             encoder.set_pipeline(&pipeline).expect("pipeline");
             encoder
                 .set_vertex_buffer(0, &vertices, 0)
@@ -1879,10 +1901,31 @@ mod tests {
                 .expect("draw");
             assert_eq!(encoder.end().draws, 1);
         }
-        gpu.submit(&command_buffer);
-        let pixels = read_pixels(&texture).expect("readback");
-        let centre = pixel(&pixels, WIDTH / 2, HEIGHT / 2).expect("centre pixel");
+        gpu.submit(command_buffer);
+        let pixels = read_pixels(&texture);
+        let centre = pixel(&pixels, WIDTH / 2, HEIGHT / 2);
         assert_eq!(centre, [0, 0, 255, 255], "the centre pixel is red");
+    }
+
+    #[test]
+    fn a_second_encoder_on_one_command_buffer_is_rejected() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let pass = clear_pass(&texture);
+        let command_buffer = gpu.command_buffer();
+        let encoder = begin(&command_buffer, &pass).expect("a render encoder");
+        let error = blit::begin(&command_buffer)
+            .expect_err("a blit encoder cannot nest under a render encoder");
+        assert_eq!(
+            error,
+            Error::InvalidArgument("a command buffer holds one encoder at a time")
+        );
+        drop(encoder);
+        blit::begin(&command_buffer)
+            .expect("the render encoder released its claim on drop")
+            .end();
     }
 
     #[test]
@@ -1890,12 +1933,10 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         let error = encoder
             .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
             .expect_err("no pipeline is bound");
@@ -1903,25 +1944,26 @@ mod tests {
     }
 
     #[test]
-    fn draw_without_a_vertex_buffer_is_a_missing_binding() {
+    fn draw_without_a_vertex_buffer_reports_the_slot() {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
-        let Some(pipeline) = gpu.pipeline(MTLPixelFormat::BGRA8Unorm, PixelFormat::Bgra8Unorm)
-        else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         encoder.set_pipeline(&pipeline).expect("pipeline");
         let error = encoder
             .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
             .expect_err("no vertex buffer is bound");
-        assert_eq!(error, Error::MissingBinding("vertex fetch buffer"));
+        assert_eq!(
+            error,
+            Error::MissingBindingAt {
+                what: "vertex fetch buffer",
+                index: 0,
+            }
+        );
     }
 
     #[test]
@@ -1929,19 +1971,12 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
-        let Some(vertices) = gpu.buffer(bytemuck::cast_slice(&TRIANGLE)) else {
-            return;
-        };
-        let Some(pipeline) = gpu.pipeline(MTLPixelFormat::BGRA8Unorm, PixelFormat::Bgra8Unorm)
-        else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         encoder.set_pipeline(&pipeline).expect("pipeline");
         encoder
             .set_vertex_buffer(0, &vertices, 0)
@@ -1965,22 +2000,13 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
-        let Some(vertices) = gpu.buffer(bytemuck::cast_slice(&TRIANGLE)) else {
-            return;
-        };
-        let Some(indices) = gpu.buffer(&[0, 0, 1, 0, 2, 0]) else {
-            return;
-        };
-        let Some(pipeline) = gpu.pipeline(MTLPixelFormat::BGRA8Unorm, PixelFormat::Bgra8Unorm)
-        else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let indices = gpu.buffer(&[0, 0, 1, 0, 2, 0]);
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         encoder.set_pipeline(&pipeline).expect("pipeline");
         encoder
             .set_vertex_buffer(0, &vertices, 0)
@@ -2010,22 +2036,13 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
-        let Some(vertices) = gpu.buffer(bytemuck::cast_slice(&TRIANGLE)) else {
-            return;
-        };
-        let Some(indices) = gpu.buffer(&[0, 0, 1, 0, 2, 0]) else {
-            return;
-        };
-        let Some(pipeline) = gpu.pipeline(MTLPixelFormat::BGRA8Unorm, PixelFormat::Bgra8Unorm)
-        else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let indices = gpu.buffer(&[0, 0, 1, 0, 2, 0]);
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         encoder.set_pipeline(&pipeline).expect("pipeline");
         encoder
             .set_vertex_buffer(0, &vertices, 0)
@@ -2061,23 +2078,14 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
-        let Some(vertices) = gpu.buffer(bytemuck::cast_slice(&TRIANGLE)) else {
-            return;
-        };
-        let Some(indices) = gpu.buffer(&[0, 0, 1, 0, 2, 0]) else {
-            return;
-        };
-        let Some(pipeline) = gpu.pipeline(MTLPixelFormat::BGRA8Unorm, PixelFormat::Bgra8Unorm)
-        else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let indices = gpu.buffer(&[0, 0, 1, 0, 2, 0]);
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
+        let command_buffer = gpu.command_buffer();
         {
-            let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+            let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
             encoder.set_pipeline(&pipeline).expect("pipeline");
             encoder
                 .set_vertex_buffer(0, &vertices, 0)
@@ -2096,9 +2104,9 @@ mod tests {
                 .expect("indexed draw");
             assert_eq!(encoder.end().draws, 1);
         }
-        gpu.submit(&command_buffer);
-        let pixels = read_pixels(&texture).expect("readback");
-        let centre = pixel(&pixels, WIDTH / 2, HEIGHT / 2).expect("centre pixel");
+        gpu.submit(command_buffer);
+        let pixels = read_pixels(&texture);
+        let centre = pixel(&pixels, WIDTH / 2, HEIGHT / 2);
         assert_eq!(centre, [0, 0, 255, 255], "the centre pixel is red");
     }
 
@@ -2107,16 +2115,11 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
-        let Some(pipeline) = gpu.pipeline(MTLPixelFormat::RGBA8Unorm, PixelFormat::Rgba8Unorm)
-        else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let pipeline = gpu.pipeline(PixelFormat::Rgba8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         let error = encoder
             .set_pipeline(&pipeline)
             .expect_err("an RGBA8 pipeline cannot write a BGRA8 attachment");
@@ -2131,12 +2134,10 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         let error = encoder
             .set_vertex_bytes(0, &[0_u8; 4097])
             .expect_err("4097 bytes is past Metal's 4 KB limit");
@@ -2154,16 +2155,11 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
-        let Some(pipeline) = gpu.pipeline(MTLPixelFormat::BGRA8Unorm, PixelFormat::Bgra8Unorm)
-        else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         encoder.set_pipeline(&pipeline).expect("pipeline");
         encoder.set_pipeline(&pipeline).expect("the same pipeline");
         let stats = encoder.end();
@@ -2172,13 +2168,102 @@ mod tests {
     }
 
     #[test]
+    fn rebinding_the_same_vertex_buffer_is_skipped() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let pass = clear_pass(&texture);
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
+        encoder
+            .set_vertex_buffer(0, &vertices, 0)
+            .expect("vertex buffer");
+        encoder
+            .set_vertex_buffer(0, &vertices, 0)
+            .expect("the same binding");
+        // The second call compares the buffer's address and offset, so it is
+        // skipped without Metal seeing it.
+        assert_eq!(encoder.stats().redundant_skipped, 1);
+    }
+
+    #[test]
+    fn pipeline_created_after_begin_is_usable_from_a_cache() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let mut cache: HashMap<PixelFormat, RenderPipelineState> = HashMap::new();
+
+        let pass = clear_pass(&texture);
+        let first = gpu.command_buffer();
+        {
+            let mut encoder = begin(&first, &pass).expect("a render encoder");
+            // Inserting into the cache while the pass is recording is exactly
+            // what an encoder borrowing the pipeline would have forbidden.
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                cache.entry(PixelFormat::Bgra8Unorm)
+            {
+                slot.insert(gpu.pipeline(PixelFormat::Bgra8Unorm));
+            }
+            encoder
+                .set_pipeline(
+                    cache
+                        .get(&PixelFormat::Bgra8Unorm)
+                        .expect("cached pipeline"),
+                )
+                .expect("pipeline");
+            encoder
+                .set_vertex_buffer(0, &vertices, 0)
+                .expect("vertex buffer");
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .expect("draw");
+            assert_eq!(encoder.end().draws, 1);
+        }
+        gpu.submit(first);
+
+        // The pipeline outlives the pass that first bound it, so a second pass
+        // can reuse the cached entry and still validate its draws.
+        let pass = clear_pass(&texture);
+        let second = gpu.command_buffer();
+        {
+            let mut encoder = begin(&second, &pass).expect("a render encoder");
+            encoder
+                .set_pipeline(
+                    cache
+                        .get(&PixelFormat::Bgra8Unorm)
+                        .expect("cached pipeline"),
+                )
+                .expect("pipeline");
+            encoder
+                .set_vertex_buffer(0, &vertices, 0)
+                .expect("vertex buffer");
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .expect("draw");
+            assert_eq!(encoder.end().draws, 1);
+        }
+        gpu.submit(second);
+
+        let pixels = read_pixels(&texture);
+        assert_eq!(
+            pixel(&pixels, WIDTH / 2, HEIGHT / 2),
+            [0, 0, 255, 255],
+            "both draws landed the vertex colour"
+        );
+    }
+
+    #[test]
     fn pass_without_attachments_is_invalid() {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
         let pass = RenderPassDescriptor::new();
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let error = begin(&mut command_buffer, &pass).expect_err("a pass needs an attachment");
+        let command_buffer = gpu.command_buffer();
+        let error = begin(&command_buffer, &pass).expect_err("a pass needs an attachment");
         assert_eq!(
             error,
             Error::InvalidArgument("a render pass needs at least one attachment")
@@ -2190,17 +2275,13 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
-        let Some(small) = gpu.texture(PixelFormat::Bgra8Unorm, 2, 2) else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let small = gpu.texture_with_size(PixelFormat::Bgra8Unorm, 2, 2);
         let mut pass = clear_pass(&texture);
         pass.push_color(ColorAttachment::new(&small))
             .expect("a second colour attachment");
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let error = begin(&mut command_buffer, &pass).expect_err("the sizes differ");
+        let command_buffer = gpu.command_buffer();
+        let error = begin(&command_buffer, &pass).expect_err("the sizes differ");
         assert_eq!(
             error,
             Error::InvalidArgument("render pass attachments differ in size")
@@ -2212,17 +2293,40 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(depth) = gpu.texture(PixelFormat::Depth32Float, WIDTH, HEIGHT) else {
-            return;
-        };
+        let depth = gpu.texture(PixelFormat::Depth32Float);
         let mut pass = RenderPassDescriptor::new();
         pass.push_color(ColorAttachment::new(&depth))
             .expect("a colour attachment");
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let error = begin(&mut command_buffer, &pass).expect_err("a depth format cannot be colour");
+        let command_buffer = gpu.command_buffer();
+        let error = begin(&command_buffer, &pass).expect_err("a depth format cannot be colour");
         assert_eq!(
             error,
             Error::InvalidArgument("colour attachment uses a depth format")
+        );
+    }
+
+    #[test]
+    fn attachment_without_render_target_usage_is_invalid() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        // The default descriptor asks for SHADER_READ only.
+        let texture = Texture::new(
+            &gpu.device,
+            &TextureDescriptor::new(WIDTH, HEIGHT, PixelFormat::Bgra8Unorm),
+        )
+        .expect("a sampleable texture");
+        assert!(!texture.usage().contains(TextureUsage::RENDER_TARGET));
+
+        let pass = clear_pass(&texture);
+        let command_buffer = gpu.command_buffer();
+        let error =
+            begin(&command_buffer, &pass).expect_err("a sampleable texture cannot be a target");
+        assert_eq!(
+            error,
+            Error::InvalidArgument(
+                "colour attachment texture was not created with RENDER_TARGET usage"
+            )
         );
     }
 
@@ -2231,12 +2335,10 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         encoder.set_cull_mode(CullMode::None).expect("cull mode");
         encoder
             .set_scissor(0, 0, WIDTH, HEIGHT)
@@ -2257,12 +2359,10 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         encoder
             .set_scissor(1, 1, 4096, 4096)
             .expect("clamped scissor");
@@ -2278,12 +2378,10 @@ mod tests {
         let Some(gpu) = TestGpu::new() else {
             return;
         };
-        let Some(texture) = gpu.texture(PixelFormat::Bgra8Unorm, WIDTH, HEIGHT) else {
-            return;
-        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
         let pass = clear_pass(&texture);
-        let mut command_buffer = gpu.command_buffer().expect("a command buffer");
-        let mut encoder = begin(&mut command_buffer, &pass).expect("a render encoder");
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
         encoder
             .draw_primitives(PrimitiveType::Triangle, 0, 0, 1, 0)
             .expect("zero vertices is a no-op without a pipeline");

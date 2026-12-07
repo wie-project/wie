@@ -421,8 +421,8 @@ fn ns(value: u32) -> Result<usize> {
     usize::try_from(value).map_err(|_| Error::Unsupported("value does not fit in NSUInteger"))
 }
 
-/// A GPU texture. Size and format are cached so bounds checks need no Metal
-/// call.
+/// A GPU texture. Size, format and usage are cached so bounds checks and
+/// attachment validation need no Metal call.
 pub struct Texture {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLTexture>>,
     pub(crate) width: u32,
@@ -432,6 +432,12 @@ pub struct Texture {
     /// Cached so CPU access to a GPU-only texture is rejected without asking
     /// Metal.
     pub(crate) storage: StorageMode,
+    /// Cached so a render pass learns the sample count without a live
+    /// `sampleCount` call.
+    pub(crate) sample_count: u32,
+    /// Cached so a render target can be checked for `RENDER_TARGET` usage
+    /// before Metal sees it.
+    pub(crate) usage: TextureUsage,
 }
 
 impl Texture {
@@ -473,16 +479,23 @@ impl Texture {
             format: desc.format,
             mip_levels: desc.mip_levels,
             storage: desc.storage,
+            sample_count: desc.sample_count,
+            usage: desc.usage,
         })
     }
 
     /// Take ownership of an already-created Metal texture, caching what bounds
     /// checks need.
     ///
-    /// `width`, `height` and `format` must describe the texture Metal actually
-    /// created, or the checks built on them protect nothing. Sibling modules
-    /// call this after `newTextureWithDescriptor:`, which is the only other way
+    /// `width`, `height`, `format`, `sample_count` and `usage` must describe the
+    /// texture Metal actually created, or the checks built on them protect
+    /// nothing. Sibling modules call this after
+    /// `newTextureWithDescriptor_iosurface_plane`, which is the only other way
     /// to obtain one.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per cached descriptor field; they are what the checks read"
+    )]
     pub(crate) fn wrap(
         raw: Retained<ProtocolObject<dyn MTLTexture>>,
         width: u32,
@@ -490,6 +503,8 @@ impl Texture {
         format: PixelFormat,
         mip_levels: u32,
         storage: StorageMode,
+        sample_count: u32,
+        usage: TextureUsage,
     ) -> Self {
         Self {
             raw,
@@ -498,6 +513,8 @@ impl Texture {
             format,
             mip_levels,
             storage,
+            sample_count,
+            usage,
         }
     }
 
@@ -529,6 +546,20 @@ impl Texture {
     /// Where this texture's memory lives.
     pub fn storage_mode(&self) -> StorageMode {
         self.storage
+    }
+
+    /// Samples per pixel: 1 for a non-multisampled texture.
+    pub fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// The usage bits the texture was created with.
+    ///
+    /// A render pass rejects an attachment whose texture does not carry
+    /// [`TextureUsage::RENDER_TARGET`], because Metal otherwise answers the
+    /// mismatch by aborting the process.
+    pub fn usage(&self) -> TextureUsage {
+        self.usage
     }
 
     /// Whether the CPU can read and write this texture.
@@ -790,6 +821,8 @@ impl fmt::Debug for Texture {
             .field("format", &self.format)
             .field("mip_levels", &self.mip_levels)
             .field("storage", &self.storage)
+            .field("sample_count", &self.sample_count)
+            .field("usage", &self.usage)
             .finish_non_exhaustive()
     }
 }
