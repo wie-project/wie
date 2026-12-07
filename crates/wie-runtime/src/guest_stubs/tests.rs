@@ -214,14 +214,14 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
     let cfg = GuestStubConfig::from_layout(&crate::memory::DEFAULT_LAYOUT);
     let base = cfg.clock_table_va;
     assert_ne!(base, 0, "clock table must live at a real guest VA");
-    let ms = wie_cpu::counter_scale(1000).0;
+    let ms_multiplier = wie_cpu::counter_scale(1000).0;
 
     let tick =
         classify_guest_stub("KERNEL32.dll", "GetTickCount", &cfg).expect("GetTickCount classifies");
     assert_eq!(
         tick,
         GuestStubKind::ClockMsFromCounter {
-            multiplier: ms,
+            multiplier: ms_multiplier,
             wide: false,
         }
     );
@@ -231,7 +231,7 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
     assert_eq!(
         tick64,
         GuestStubKind::ClockMsFromCounter {
-            multiplier: ms,
+            multiplier: ms_multiplier,
             wide: true,
         }
     );
@@ -241,7 +241,7 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
     assert_eq!(
         time,
         GuestStubKind::ClockMsFromCounter {
-            multiplier: ms,
+            multiplier: ms_multiplier,
             wide: false,
         }
     );
@@ -265,10 +265,10 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
         );
     }
 
-    let ft = classify_guest_stub("KERNEL32.dll", "GetSystemTimeAsFileTime", &cfg)
+    let filetime_stub = classify_guest_stub("KERNEL32.dll", "GetSystemTimeAsFileTime", &cfg)
         .expect("GetSystemTimeAsFileTime classifies");
     assert_eq!(
-        ft,
+        filetime_stub,
         GuestStubKind::CopyU64FromVaToRcxPtr {
             slot_va: base.saturating_add(CLOCK_TABLE_SLOT_FILETIME),
         }
@@ -283,7 +283,7 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
         }
     );
 
-    for kind in [ft, qpf] {
+    for kind in [filetime_stub, qpf] {
         assert!(
             kind.needs_real_guest_addresses(),
             "{kind:?} embeds the table VA and must be re-derived at plant time"

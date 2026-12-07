@@ -220,12 +220,12 @@ pub(crate) fn resolve_fake_api_at(address: u64, soft: &SoftApiTable) -> Option<R
             })
         }
         FakeVa::Unresolved(index) => {
-            let e = soft.get(index)?;
+            let entry = soft.get(index)?;
             Some(ResolvedFakeApi {
-                library: Cow::Owned(e.library.to_string()),
-                name: Cow::Owned(e.name.to_string()),
-                winapi_id: e.winapi_id,
-                traits: e.traits,
+                library: Cow::Owned(entry.library.to_string()),
+                name: Cow::Owned(entry.name.to_string()),
+                winapi_id: entry.winapi_id,
+                traits: entry.traits,
             })
         }
         FakeVa::Com { iface, method } => resolve_com(iface, method),
