@@ -21,8 +21,9 @@ use crate::kernel32::{
     handle_enter_critical_section, handle_heap_alloc, handle_heap_free, handle_heap_realloc,
     handle_initialize_critical_section, handle_leave_critical_section, handle_rtl_capture_context,
     handle_rtl_unwind_ex, handle_sleep, is_open_file_handle, persist_open_file_to_host,
-    read_stack_u64, read_wide_string_from_cpu, sync_open_bytes_to_virtual,
+    read_wide_string_from_cpu, sync_open_bytes_to_virtual,
 };
+use crate::win64_args::arg;
 use crate::{HandlerContext, KernelHandle, WinApiHandlerResult};
 
 const STATUS_SUCCESS: u64 = 0;
@@ -225,7 +226,7 @@ fn handle_nt_query_information_process(
     let info_class = engine.read_rdx()?;
     let info_va = engine.read_r8()?;
     let info_len = engine.read_r9()?;
-    let return_len_va = read_stack_u64(engine, 0x28)?;
+    let return_len_va = arg(engine, 4)?;
 
     if info_class != 0 {
         return ctx.finish(STATUS_INVALID_INFO_CLASS);
@@ -352,8 +353,8 @@ fn handle_nt_allocate_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<Win
     let base_ptr = engine.read_rdx()?;
     let _zero_bits = engine.read_r8()?;
     let size_ptr = engine.read_r9()?;
-    let alloc_type_raw = read_stack_u64(engine, 0x28)?;
-    let protect_raw = read_stack_u64(engine, 0x30)?;
+    let alloc_type_raw = arg(engine, 4)?;
+    let protect_raw = arg(engine, 5)?;
 
     if base_ptr == 0 || size_ptr == 0 {
         return ctx.finish(STATUS_INVALID_PARAMETER);
@@ -384,7 +385,7 @@ fn handle_nt_free_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let _process_handle = engine.read_rcx()?;
     let base_ptr = engine.read_rdx()?;
     let size_ptr = engine.read_r9()?;
-    let free_type_raw = read_stack_u64(engine, 0x28)?;
+    let free_type_raw = arg(engine, 4)?;
 
     if base_ptr == 0 || size_ptr == 0 {
         return ctx.finish(STATUS_INVALID_PARAMETER);
@@ -411,8 +412,8 @@ fn handle_nt_protect_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let _process_handle = engine.read_rcx()?;
     let base_ptr = engine.read_rdx()?;
     let size_ptr = engine.read_r9()?;
-    let new_protect_raw = read_stack_u64(engine, 0x28)?;
-    let old_protect_ptr = read_stack_u64(engine, 0x30)?;
+    let new_protect_raw = arg(engine, 4)?;
+    let old_protect_ptr = arg(engine, 5)?;
 
     if base_ptr == 0 || size_ptr == 0 {
         return ctx.finish(STATUS_INVALID_PARAMETER);
@@ -455,8 +456,8 @@ fn handle_nt_query_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let address = engine.read_rdx()?;
     let info_class = engine.read_r8()?;
     let info_va = engine.read_r9()?;
-    let info_len = read_stack_u64(engine, 0x28)?;
-    let return_len_va = read_stack_u64(engine, 0x30)?;
+    let info_len = arg(engine, 4)?;
+    let return_len_va = arg(engine, 5)?;
 
     if info_class == MEMORY_WINE_UNIX_FUNCS {
         if info_va == 0 || info_len != UNIXLIB_HANDLE_SIZE {

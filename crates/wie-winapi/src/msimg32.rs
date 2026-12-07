@@ -4,9 +4,11 @@
 
 use anyhow::{Context, Result};
 
-use crate::gdi32::{ArgReg, clip_blit_rect, read_arg};
-use crate::guest_memory::{checked_address, read_i32, read_u16, read_u32, read_u64, read_uint_at};
+use crate::gdi32::clip_blit_rect;
+use crate::guest_memory::{checked_address, read_i32, read_u16, read_u32};
+use crate::kernel32::low_u32;
 use crate::user32::low_i32;
+use crate::win64_args::{ArgReg, arg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 /// `BLENDFUNCTION.AlphaFormat` bit: honor the source's per-pixel alpha.
@@ -300,12 +302,10 @@ impl BltPixelOp {
 /// by the destination rect; the source rect offset is honored. Returns FALSE
 /// (0) when either HDC does not resolve to a 32-bpp DIB surface.
 fn handle_alpha_blend(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    blit_dib_to_dib(ctx, "AlphaBlend", &ALPHABLEND_NAMES, |engine, rsp| {
-        let blend_bytes = read_uint_at::<4>(
-            engine,
-            checked_address(rsp, 0x58, "AlphaBlend BLENDFUNCTION"),
-        )
-        .context("failed to read AlphaBlend BLENDFUNCTION")?;
+    blit_dib_to_dib(ctx, "AlphaBlend", &ALPHABLEND_NAMES, |engine| {
+        let blend_bytes = low_u32(arg(engine, 10)?, "AlphaBlend BLENDFUNCTION")
+            .context("failed to read AlphaBlend BLENDFUNCTION")?
+            .to_le_bytes();
         // BLENDFUNCTION layout: { BlendOp, BlendFlags, SourceConstantAlpha,
         // AlphaFormat } — the AlphaFormat byte selects per-pixel alpha.
         let const_alpha = u32::from(blend_bytes.get(2).copied().unwrap_or(0));
@@ -325,23 +325,15 @@ fn handle_alpha_blend(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 /// is copied with an opaque alpha (the color key, not alpha, decides
 /// transparency — matching real GDI, which ignores the source alpha here).
 fn handle_transparent_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    blit_dib_to_dib(
-        ctx,
-        "TransparentBlt",
-        &TRANSPARENTBLT_NAMES,
-        |engine, rsp| {
-            let cr_transparent = read_u32(
-                engine,
-                checked_address(rsp, 0x58, "TransparentBlt crTransparent"),
-            )
+    blit_dib_to_dib(ctx, "TransparentBlt", &TRANSPARENTBLT_NAMES, |engine| {
+        let cr_transparent = low_u32(arg(engine, 10)?, "TransparentBlt crTransparent")
             .context("failed to read TransparentBlt crTransparent")?;
-            // COLORREF is 0x00RRGGBB; the DIB pixel's low 24 bits are the
-            // same fields.
-            Ok(BltPixelOp::ColorKey {
-                key: cr_transparent & 0x00FF_FFFF,
-            })
-        },
-    )
+        // COLORREF is 0x00RRGGBB; the DIB pixel's low 24 bits are the
+        // same fields.
+        Ok(BltPixelOp::ColorKey {
+            key: cr_transparent & 0x00FF_FFFF,
+        })
+    })
 }
 
 /// Shared `AlphaBlend`/`TransparentBlt` body.
@@ -354,7 +346,7 @@ fn blit_dib_to_dib(
     ctx: &mut HandlerContext<'_>,
     api_name: &'static str,
     names: &BltArgNames,
-    read_pixel_op: impl FnOnce(&mut dyn wie_cpu::CpuEngine, u64) -> Result<BltPixelOp>,
+    read_pixel_op: impl FnOnce(&mut dyn wie_cpu::CpuEngine) -> Result<BltPixelOp>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -362,25 +354,21 @@ fn blit_dib_to_dib(
     let x_dst = low_i32(read_arg(engine, ArgReg::Rdx, api_name)?, "blit xDst")?;
     let y_dst = low_i32(read_arg(engine, ArgReg::R8, api_name)?, "blit yDst")?;
     let w_dst = low_i32(read_arg(engine, ArgReg::R9, api_name)?, "blit wDst")?;
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let h_dst = read_i32(engine, checked_address(rsp, 0x28, names.h_dst))
+    let h_dst = low_i32(arg(engine, 4)?, names.h_dst)
         .with_context(|| format!("failed to read {}", names.h_dst))?;
-    let hdc_src = read_u64(engine, checked_address(rsp, 0x30, names.hdc_src))
-        .with_context(|| format!("failed to read {}", names.hdc_src))?;
-    let x_src = read_i32(engine, checked_address(rsp, 0x38, names.x_src))
+    let hdc_src = arg(engine, 5).with_context(|| format!("failed to read {}", names.hdc_src))?;
+    let x_src = low_i32(arg(engine, 6)?, names.x_src)
         .with_context(|| format!("failed to read {}", names.x_src))?;
-    let y_src = read_i32(engine, checked_address(rsp, 0x40, names.y_src))
+    let y_src = low_i32(arg(engine, 7)?, names.y_src)
         .with_context(|| format!("failed to read {}", names.y_src))?;
     // wSrc/hSrc are ignored: the source and destination rects have the same
     // size by contract, so the destination size drives the copy.
-    let _w_src = read_i32(engine, checked_address(rsp, 0x48, names.w_src))
+    let _w_src = low_i32(arg(engine, 8)?, names.w_src)
         .with_context(|| format!("failed to read {}", names.w_src))?;
-    let _h_src = read_i32(engine, checked_address(rsp, 0x50, names.h_src))
+    let _h_src = low_i32(arg(engine, 9)?, names.h_src)
         .with_context(|| format!("failed to read {}", names.h_src))?;
     // The 11th argument differs per handler and yields its pixel operation.
-    let op = read_pixel_op(engine, rsp)?;
+    let op = read_pixel_op(engine)?;
 
     let Some(src) = resolve_dib_surface(state, hdc_src) else {
         tracing::debug!("{api_name}: invalid source HDC");
@@ -531,12 +519,9 @@ fn handle_gradient_fill(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         "GradientFill nVertex",
     )?;
     let p_mesh = read_arg(engine, ArgReg::R9, "GradientFill")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for GradientFill")?;
-    let n_mesh = read_i32(engine, checked_address(rsp, 0x28, "GradientFill nMesh"))
+    let n_mesh = low_i32(arg(engine, 4)?, "GradientFill nMesh")
         .context("failed to read GradientFill nMesh")?;
-    let ul_mode = read_u32(engine, checked_address(rsp, 0x30, "GradientFill ulMode"))
+    let ul_mode = low_u32(arg(engine, 5)?, "GradientFill ulMode")
         .context("failed to read GradientFill ulMode")?;
 
     let horizontal = match ul_mode {
