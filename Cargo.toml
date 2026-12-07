@@ -5,6 +5,7 @@ members = [
     "crates/wie-winapi",
     "crates/wie-cli",
     "crates/wie-cpu",
+    "crates/safe-metal",
 ]
 resolver = "2"
 

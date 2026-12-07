@@ -1,0 +1,25 @@
+[package]
+name = "safe-metal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Safe, higher-level Rust bindings over objc2-metal for rendering on Apple Silicon"
+readme = "README.md"
+keywords = ["metal", "graphics", "gpu", "macos", "apple"]
+categories = ["api-bindings", "graphics", "os::macos-apis", "rendering::graphics-api"]
+publish = false
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSError", "NSString", "NSArray"] }
+objc2-metal = { version = "0.3", features = ["block2", "dispatch2", "objc2-io-surface", "objc2-core-foundation"] }
+objc2-io-surface = "0.3"
+objc2-core-foundation = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+bytemuck = "1.25"
