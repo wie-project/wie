@@ -415,7 +415,7 @@ $(OUT)/ucrt_coverage.exe: ucrt_coverage/main.c | $(OUT)
 	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
 	@echo "built $@"
 
-gui_exes: $(OUT)/gui_blit.exe $(OUT)/gui_menu.exe $(OUT)/gui_text.exe $(OUT)/gui_control.exe $(OUT)/gui_edit.exe $(OUT)/gui_dialog.exe $(OUT)/gui_d3d9.exe $(OUT)/gui_demo.exe
+gui_exes: $(OUT)/gui_blit.exe $(OUT)/gui_menu.exe $(OUT)/gui_text.exe $(OUT)/gui_control.exe $(OUT)/gui_edit.exe $(OUT)/gui_dialog.exe $(OUT)/gui_d3d9.exe $(OUT)/gui_d3d9_tex.exe $(OUT)/gui_d3d9_depth.exe $(OUT)/gui_demo.exe
 
 GUI_CFLAGS   := -O1 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables
 GUI_LDFLAGS  := -nostdlib -Wl,--subsystem,windows -Wl,--entry,entry
@@ -462,6 +462,17 @@ $(OUT)/gui_demo.exe: gui_demo/main.c $(OUT)/gui_demo_res.o | $(OUT)
 	@echo "built $@"
 
 $(OUT)/gui_d3d9.exe: gui_d3d9/main.c | $(OUT)
+	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
+	@echo "built $@"
+
+# Phase-3 GPU-path fixtures: fixed-function draws only (textured/blended/alpha-
+# tested quads, and depth-tested triangles), so `WIE_D3D9=gpu` renders them
+# entirely on the GPU instead of falling back for a shader draw.
+$(OUT)/gui_d3d9_tex.exe: gui_d3d9_tex/main.c | $(OUT)
+	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
+	@echo "built $@"
+
+$(OUT)/gui_d3d9_depth.exe: gui_d3d9_depth/main.c | $(OUT)
 	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
 	@echo "built $@"
 
