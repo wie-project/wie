@@ -19,7 +19,7 @@ pub(crate) use anyhow::{Context, Result};
 pub(crate) use std::path::Path;
 pub(crate) use std::sync::OnceLock;
 
-const FIXED_SYSTEM_FILETIME: u64 = 133_485_408_000_000_000;
+pub(crate) const FIXED_SYSTEM_FILETIME: u64 = 133_485_408_000_000_000;
 pub(crate) const FAKE_CURRENT_PROCESS_ID: u64 = 0x1234;
 const FIXED_TICK_COUNT: u64 = 12_345;
 const FIXED_PERFORMANCE_COUNTER: u64 = 1_000_000;

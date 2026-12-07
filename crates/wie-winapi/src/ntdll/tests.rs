@@ -1043,3 +1043,250 @@ fn rtl_is_current_process_and_critical_section_owner() {
         0
     );
 }
+
+// ─── NtQueryInformationFile / NtFsControlFile / NtQueryObject ──────────
+
+const FILE_HANDLE: u64 = 0x40;
+const IO_STATUS: u64 = 0xA000;
+const INFO_OUT: u64 = 0xA100;
+
+/// A state with one 5000-byte open file at `C:\dir\a.txt`, cursor at 7.
+fn file_state() -> WinApiState {
+    let mut state = test_state();
+    state.file_io.open_files.insert(
+        FILE_HANDLE,
+        crate::OpenGuestFile {
+            handle: FILE_HANDLE,
+            path: std::sync::Arc::from(r"C:\dir\a.txt"),
+            bytes: vec![0_u8; 5000],
+            cursor: 7,
+            host_path: None,
+            streaming: false,
+            guest_slot_index: None,
+            host_dirty: false,
+            delete_on_close: false,
+        },
+    );
+    state
+}
+
+/// Call an API whose fifth argument sits in the first stack slot.
+fn call5(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    api: &str,
+    regs: [u64; 4],
+    arg5: u64,
+) -> u64 {
+    write_regs(engine, regs[0], regs[1], regs[2], regs[3]);
+    engine
+        .mem_write(STACK_TOP + 0x28, &arg5.to_le_bytes())
+        .expect("write stack arg 5");
+    dispatch(engine, state, api).return_value
+}
+
+fn query_file(engine: &mut IcedCpu, state: &mut WinApiState, len: u64, class: u64) -> u64 {
+    call5(
+        engine,
+        state,
+        "ntqueryinformationfile",
+        [FILE_HANDLE, IO_STATUS, INFO_OUT, len],
+        class,
+    )
+}
+
+#[test]
+fn nt_query_information_file_reports_standard_and_position() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    assert_eq!(query_file(&mut engine, &mut state, 24, 5), STATUS_SUCCESS);
+    assert_eq!(
+        read_guest_u64(&mut engine, INFO_OUT),
+        8192,
+        "AllocationSize"
+    );
+    assert_eq!(read_guest_u64(&mut engine, INFO_OUT + 8), 5000, "EndOfFile");
+    assert_eq!(
+        read_guest_u32(&mut engine, INFO_OUT + 16),
+        1,
+        "NumberOfLinks"
+    );
+    assert_eq!(read_guest_u32(&mut engine, IO_STATUS), 0);
+    assert_eq!(
+        read_guest_u64(&mut engine, IO_STATUS + 8),
+        24,
+        "Information"
+    );
+
+    assert_eq!(query_file(&mut engine, &mut state, 8, 14), STATUS_SUCCESS);
+    assert_eq!(read_guest_u64(&mut engine, INFO_OUT), 7);
+
+    assert_eq!(query_file(&mut engine, &mut state, 40, 4), STATUS_SUCCESS);
+    assert_eq!(
+        read_guest_u32(&mut engine, INFO_OUT + 32),
+        0x20,
+        "FILE_ATTRIBUTE_ARCHIVE"
+    );
+}
+
+#[test]
+fn nt_query_information_file_names_the_file_without_its_drive() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    let name: Vec<u8> = r"\dir\a.txt"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+
+    assert_eq!(query_file(&mut engine, &mut state, 256, 9), STATUS_SUCCESS);
+    assert_eq!(read_guest_u32(&mut engine, INFO_OUT), 20);
+    let mut got = vec![0_u8; name.len()];
+    engine.mem_read(INFO_OUT + 4, &mut got).expect("read name");
+    assert_eq!(got, name);
+
+    // Too short for the name: the length is still the full one.
+    assert_eq!(query_file(&mut engine, &mut state, 8, 9), 0x8000_0005);
+    assert_eq!(read_guest_u32(&mut engine, INFO_OUT), 20);
+    assert_eq!(read_guest_u64(&mut engine, IO_STATUS + 8), 8);
+
+    // FILE_ALL_INFORMATION carries the same name at @96.
+    assert_eq!(query_file(&mut engine, &mut state, 256, 18), STATUS_SUCCESS);
+    assert_eq!(
+        read_guest_u64(&mut engine, INFO_OUT + 48),
+        5000,
+        "Standard.EndOfFile"
+    );
+    assert_eq!(read_guest_u64(&mut engine, INFO_OUT + 80), 7, "Position");
+    assert_eq!(
+        read_guest_u32(&mut engine, INFO_OUT + 96),
+        20,
+        "FileNameLength"
+    );
+}
+
+#[test]
+fn nt_query_information_file_rejects_bad_handle_class_and_length() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    assert_eq!(
+        query_file(&mut engine, &mut state, 23, 5),
+        STATUS_INFO_LENGTH_MISMATCH
+    );
+    assert_eq!(
+        query_file(&mut engine, &mut state, 64, 1),
+        STATUS_INVALID_INFO_CLASS
+    );
+    let status = call5(
+        &mut engine,
+        &mut state,
+        "ntqueryinformationfile",
+        [0x99, IO_STATUS, INFO_OUT, 64],
+        5,
+    );
+    assert_eq!(status, STATUS_INVALID_HANDLE);
+    assert_eq!(
+        u64::from(read_guest_u32(&mut engine, IO_STATUS)),
+        STATUS_INVALID_HANDLE
+    );
+}
+
+#[test]
+fn nt_fs_control_file_answers_like_a_disk_file_system() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    let fs_control = |engine: &mut IcedCpu, state: &mut WinApiState, handle: u64, code: u64| {
+        write_regs(engine, handle, 0, 0, 0);
+        engine
+            .mem_write(STACK_TOP + 0x28, &IO_STATUS.to_le_bytes())
+            .expect("io status");
+        engine
+            .mem_write(STACK_TOP + 0x30, &code.to_le_bytes())
+            .expect("code");
+        dispatch(engine, state, "ntfscontrolfile").return_value
+    };
+    assert_eq!(
+        fs_control(&mut engine, &mut state, FILE_HANDLE, 0x0009_00A8),
+        0xC000_0275
+    );
+    // FSCTL_PIPE_TRANSCEIVE on a disk file.
+    assert_eq!(
+        fs_control(&mut engine, &mut state, FILE_HANDLE, 0x0011_C017),
+        0xC000_0010
+    );
+    assert_eq!(
+        fs_control(&mut engine, &mut state, 0x99, 0x0011_C017),
+        STATUS_INVALID_HANDLE
+    );
+}
+
+#[test]
+fn nt_query_object_reports_type_and_name() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    let return_len = 0xA800;
+    let query = |engine: &mut IcedCpu, state: &mut WinApiState, handle: u64, class: u64| {
+        call5(
+            engine,
+            state,
+            "ntqueryobject",
+            [handle, class, INFO_OUT, 512],
+            return_len,
+        )
+    };
+    let read_unicode = |engine: &mut IcedCpu| -> String {
+        let length = read_guest_u32(engine, INFO_OUT) & 0xFFFF;
+        let buffer = read_guest_u64(engine, INFO_OUT + 8);
+        let mut bytes = vec![0_u8; usize::try_from(length).unwrap()];
+        engine.mem_read(buffer, &mut bytes).expect("read string");
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        String::from_utf16(&units).unwrap()
+    };
+
+    assert_eq!(
+        query(&mut engine, &mut state, FILE_HANDLE, 2),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_unicode(&mut engine), "File");
+    assert_eq!(
+        query(&mut engine, &mut state, FILE_HANDLE, 1),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        read_unicode(&mut engine),
+        r"\Device\HarddiskVolume1\dir\a.txt"
+    );
+    assert_eq!(query(&mut engine, &mut state, u64::MAX, 2), STATUS_SUCCESS);
+    assert_eq!(read_unicode(&mut engine), "Process");
+    assert_eq!(
+        query(&mut engine, &mut state, u64::MAX - 1, 0),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u32(&mut engine, return_len), 56);
+
+    // Unnamed object: empty UNICODE_STRING, NULL buffer.
+    assert_eq!(query(&mut engine, &mut state, u64::MAX, 1), STATUS_SUCCESS);
+    assert_eq!(read_guest_u32(&mut engine, INFO_OUT), 0);
+    assert_eq!(read_guest_u64(&mut engine, INFO_OUT + 8), 0);
+
+    assert_eq!(
+        query(&mut engine, &mut state, 0x99, 2),
+        STATUS_INVALID_HANDLE
+    );
+    assert_eq!(
+        query(&mut engine, &mut state, FILE_HANDLE, 3),
+        STATUS_INVALID_INFO_CLASS
+    );
+    // Too small: ReturnLength still says how much is needed.
+    write_regs(&mut engine, FILE_HANDLE, 0, INFO_OUT, 8);
+    engine
+        .mem_write(STACK_TOP + 0x28, &return_len.to_le_bytes())
+        .expect("ret len");
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntqueryobject").return_value,
+        STATUS_INFO_LENGTH_MISMATCH
+    );
+    assert_eq!(read_guest_u32(&mut engine, return_len), 56);
+}

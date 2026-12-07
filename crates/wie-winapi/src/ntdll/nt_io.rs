@@ -1,12 +1,11 @@
 //! The `Nt*` file / thread / object calls Wine's DLLs import from ntdll, and
 //! the one Rtl helper (`RtlVirtualUnwind2`) with no separate contract.
 //!
-//! Each one either forwards to the kernel32 handler whose semantics it shares —
-//! `NtReadFile`/`NtWriteFile` are `ReadFile`/`WriteFile`, `NtCancelIoFileEx` is
-//! `CancelIo` — or answers `STATUS_NOT_IMPLEMENTED`, an honest NTSTATUS failure
-//! the caller handles. Nothing here reports a success it did not perform: the
-//! `IO_STATUS_BLOCK` of a not-implemented call carries that status, never
-//! `STATUS_SUCCESS` with zero bytes behind it.
+//! `NtReadFile`/`NtWriteFile` forward to `ReadFile`/`WriteFile` and
+//! `NtCancelIoFileEx` to `CancelIo`; the query calls answer from WIE's own
+//! open-file record and handle tables. Nothing here reports a success it did
+//! not perform: an unsupported class or code gets the NTSTATUS a real file
+//! system would return, never `STATUS_SUCCESS` with zero bytes behind it.
 
 use anyhow::{Context, Result};
 
@@ -15,6 +14,7 @@ use super::{
     STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
 use crate::guest_memory::{write_u32 as write_guest_u32, write_u64 as write_guest_u64};
+use crate::kernel32::{find_open_file, is_open_file_handle};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -146,37 +146,294 @@ fn fill_io_status(
     .context("failed to write IO_STATUS_BLOCK.Status")
 }
 
+/// `FILE_INFORMATION_CLASS` values [`handle_nt_query_information_file`]
+/// answers.
+const FILE_BASIC_INFORMATION: u64 = 4;
+const FILE_STANDARD_INFORMATION: u64 = 5;
+const FILE_INTERNAL_INFORMATION: u64 = 6;
+const FILE_NAME_INFORMATION: u64 = 9;
+const FILE_POSITION_INFORMATION: u64 = 14;
+const FILE_MODE_INFORMATION: u64 = 16;
+const FILE_ALL_INFORMATION: u64 = 18;
+const FILE_NETWORK_OPEN_INFORMATION: u64 = 34;
+const FILE_ATTRIBUTE_TAG_INFORMATION: u64 = 35;
+
+/// `sizeof(FILE_BASIC_INFORMATION)`: four `LARGE_INTEGER` times, then
+/// `FileAttributes` @32, padded to 8.
+const FILE_BASIC_SIZE: usize = 40;
+/// `sizeof(FILE_STANDARD_INFORMATION)`: `AllocationSize` @0, `EndOfFile` @8,
+/// `NumberOfLinks` @16, `DeletePending` @20, `Directory` @21, padded to 8.
+const FILE_STANDARD_SIZE: usize = 24;
+/// `FILE_ALL_INFORMATION` offsets: Basic @0, Standard @40, Internal @64,
+/// Ea @72, Access @76, Position @80, Mode @88, Alignment @92, Name @96.
+const FILE_ALL_STANDARD: usize = 40;
+const FILE_ALL_INTERNAL: usize = 64;
+const FILE_ALL_POSITION: usize = 80;
+const FILE_ALL_MODE: usize = 88;
+const FILE_ALL_NAME: usize = 96;
+/// `sizeof(FILE_ALL_INFORMATION)` with its one-`WCHAR` name tail, padded to 8.
+const FILE_ALL_MIN_SIZE: usize = 104;
+/// `sizeof(FILE_NETWORK_OPEN_INFORMATION)`: four times, `AllocationSize` @32,
+/// `EndOfFile` @40, `FileAttributes` @48, padded to 8.
+const FILE_NETWORK_OPEN_SIZE: usize = 56;
+/// `FILE_SYNCHRONOUS_IO_NONALERT`: every WIE file handle is synchronous.
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+/// The cluster size `AllocationSize` rounds up to.
+const CLUSTER_SIZE: u64 = 4096;
+/// `STATUS_BUFFER_OVERFLOW`: a warning, not an error — the fixed part was
+/// written and the variable-length name was truncated to fit.
+const STATUS_BUFFER_OVERFLOW: u64 = 0x8000_0005;
+/// `STATUS_INVALID_DEVICE_REQUEST`: the file system does not handle this
+/// control code.
+const STATUS_INVALID_DEVICE_REQUEST: u64 = 0xC000_0010;
+/// `STATUS_NOT_A_REPARSE_POINT`: what `FSCTL_GET_REPARSE_POINT` answers for an
+/// ordinary file.
+const STATUS_NOT_A_REPARSE_POINT: u64 = 0xC000_0275;
+/// `FSCTL_GET_REPARSE_POINT`.
+const FSCTL_GET_REPARSE_POINT: u64 = 0x0009_00A8;
+
+/// What `NtQueryInformationFile` reports about an open file, gathered once so
+/// every class reads the same values. Times and attributes match
+/// `GetFileInformationByHandle`, so the Win32 and NT views of a handle agree.
+struct FileFacts {
+    size: u64,
+    cursor: u64,
+    /// The path without its drive, as `FileNameInformation` spells it.
+    name_utf16: Vec<u8>,
+}
+
+impl FileFacts {
+    fn allocation_size(&self) -> u64 {
+        self.size
+            .div_ceil(CLUSTER_SIZE)
+            .saturating_mul(CLUSTER_SIZE)
+    }
+
+    /// `FILE_BASIC_INFORMATION` into `out[0..40]`.
+    fn write_basic(&self, out: &mut [u8]) {
+        let time = crate::kernel32::FIXED_SYSTEM_FILETIME.to_le_bytes();
+        for slot in 0..4 {
+            put(out, slot * 8, &time);
+        }
+        put(out, 32, &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes());
+    }
+
+    /// `FILE_STANDARD_INFORMATION` into `out[0..24]`.
+    fn write_standard(&self, out: &mut [u8]) {
+        put(out, 0, &self.allocation_size().to_le_bytes());
+        put(out, 8, &self.size.to_le_bytes());
+        put(out, 16, &1_u32.to_le_bytes()); // NumberOfLinks
+    }
+
+    /// `FILE_NAME_INFORMATION` into `out`: the byte length at @0, then as many
+    /// name bytes as fit. Returns the bytes used and whether the name fit.
+    fn write_name(&self, out: &mut [u8]) -> (usize, bool) {
+        let full = u32::try_from(self.name_utf16.len()).unwrap_or(u32::MAX);
+        put(out, 0, &full.to_le_bytes());
+        let room = out.len().saturating_sub(4);
+        let copied = room.min(self.name_utf16.len()) & !1;
+        put(out, 4, self.name_utf16.get(..copied).unwrap_or_default());
+        (4 + copied, copied == self.name_utf16.len())
+    }
+}
+
+/// Copy `bytes` into `out` at `offset`, ignoring what does not fit; every
+/// caller sizes `out` first, so nothing is dropped in practice.
+fn put(out: &mut [u8], offset: usize, bytes: &[u8]) {
+    if let Some(slot) = out.get_mut(offset..offset.saturating_add(bytes.len())) {
+        slot.copy_from_slice(bytes);
+    }
+}
+
+/// `C:\dir\file` → `\dir\file`: NT file names are relative to the volume,
+/// without the drive.
+fn volume_relative(path: &str) -> &str {
+    if path.as_bytes().get(1) == Some(&b':') {
+        path.get(2..).unwrap_or_default()
+    } else {
+        path
+    }
+}
+
+/// UTF-16LE bytes of `text`, the encoding every NT string field uses.
+fn utf16_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
 /// Handles `NtQueryInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID
 /// FileInformation, ULONG Length, FILE_INFORMATION_CLASS)`.
 ///
-/// No class is answered: every `FILE_*_INFORMATION` layout describes an NT file
-/// object, while WIE's model keeps a path plus an open-file record. Filling one
-/// with fabricated fields would be silently wrong, so the status says
-/// not-implemented and the caller falls back to the Win32 API it also has.
+/// Answers the classes the CRTs and the Win32 layer ask for — basic, standard,
+/// internal, name, position, mode, all, network-open and attribute-tag — from
+/// the open-file record, with the same times and attributes
+/// `GetFileInformationByHandle` reports. Other classes are
+/// `STATUS_INVALID_INFO_CLASS`, like a file system that does not support them.
 pub(super) fn handle_nt_query_information_file(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _handle = engine.read_rcx()?;
+    let handle = engine.read_rcx()?;
     let io_status_va = engine.read_rdx()?;
-    fill_io_status(engine, io_status_va, STATUS_NOT_IMPLEMENTED)?;
-    ctx.finish(STATUS_NOT_IMPLEMENTED)
+    let info_va = engine.read_r8()?;
+    let info_len = usize::try_from(engine.read_r9()? & u64::from(u32::MAX)).unwrap_or(0);
+    let info_class = arg(engine, 4)? & u64::from(u32::MAX);
+
+    let Some(open_file) = find_open_file(ctx.state, handle) else {
+        fill_io_status(engine, io_status_va, STATUS_INVALID_HANDLE)?;
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    let facts = FileFacts {
+        size: open_file.size(),
+        cursor: open_file.cursor,
+        name_utf16: utf16_bytes(volume_relative(&open_file.path)),
+    };
+
+    let fixed_size = match info_class {
+        FILE_BASIC_INFORMATION => FILE_BASIC_SIZE,
+        FILE_STANDARD_INFORMATION => FILE_STANDARD_SIZE,
+        FILE_INTERNAL_INFORMATION | FILE_POSITION_INFORMATION | FILE_ATTRIBUTE_TAG_INFORMATION => 8,
+        FILE_MODE_INFORMATION => 4,
+        FILE_NAME_INFORMATION => 4,
+        FILE_ALL_INFORMATION => FILE_ALL_MIN_SIZE,
+        FILE_NETWORK_OPEN_INFORMATION => FILE_NETWORK_OPEN_SIZE,
+        _ => {
+            fill_io_status(engine, io_status_va, STATUS_INVALID_INFO_CLASS)?;
+            return ctx.finish(STATUS_INVALID_INFO_CLASS);
+        }
+    };
+    if info_va == 0 || info_len < fixed_size {
+        fill_io_status(engine, io_status_va, STATUS_INFO_LENGTH_MISMATCH)?;
+        return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
+    }
+
+    // The name classes fill up to the caller's length; the rest are fixed.
+    let name_len = facts.name_utf16.len();
+    let out_len = match info_class {
+        FILE_NAME_INFORMATION => info_len.min(4 + name_len).max(fixed_size),
+        FILE_ALL_INFORMATION => info_len.min(FILE_ALL_NAME + 4 + name_len).max(fixed_size),
+        _ => fixed_size,
+    };
+    let mut out = vec![0_u8; out_len];
+    let mut status = STATUS_SUCCESS;
+    let written = match info_class {
+        FILE_BASIC_INFORMATION => {
+            facts.write_basic(&mut out);
+            FILE_BASIC_SIZE
+        }
+        FILE_STANDARD_INFORMATION => {
+            facts.write_standard(&mut out);
+            FILE_STANDARD_SIZE
+        }
+        // IndexNumber: unique per open file, which the handle already is.
+        FILE_INTERNAL_INFORMATION => {
+            put(&mut out, 0, &handle.to_le_bytes());
+            8
+        }
+        FILE_POSITION_INFORMATION => {
+            put(&mut out, 0, &facts.cursor.to_le_bytes());
+            8
+        }
+        FILE_MODE_INFORMATION => {
+            put(&mut out, 0, &FILE_SYNCHRONOUS_IO_NONALERT.to_le_bytes());
+            4
+        }
+        // FileAttributes, then ReparseTag 0: no WIE file is a reparse point.
+        FILE_ATTRIBUTE_TAG_INFORMATION => {
+            put(
+                &mut out,
+                0,
+                &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes(),
+            );
+            8
+        }
+        FILE_NETWORK_OPEN_INFORMATION => {
+            let time = crate::kernel32::FIXED_SYSTEM_FILETIME.to_le_bytes();
+            for slot in 0..4 {
+                put(&mut out, slot * 8, &time);
+            }
+            put(&mut out, 32, &facts.allocation_size().to_le_bytes());
+            put(&mut out, 40, &facts.size.to_le_bytes());
+            put(
+                &mut out,
+                48,
+                &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes(),
+            );
+            FILE_NETWORK_OPEN_SIZE
+        }
+        FILE_NAME_INFORMATION => {
+            let (used, complete) = facts.write_name(&mut out);
+            if !complete {
+                status = STATUS_BUFFER_OVERFLOW;
+            }
+            used
+        }
+        FILE_ALL_INFORMATION => {
+            facts.write_basic(&mut out);
+            if let Some(tail) = out.get_mut(FILE_ALL_STANDARD..) {
+                facts.write_standard(tail);
+            }
+            put(&mut out, FILE_ALL_INTERNAL, &handle.to_le_bytes());
+            // EaSize @72 and AccessFlags @76 stay 0: WIE keeps neither.
+            put(&mut out, FILE_ALL_POSITION, &facts.cursor.to_le_bytes());
+            put(
+                &mut out,
+                FILE_ALL_MODE,
+                &FILE_SYNCHRONOUS_IO_NONALERT.to_le_bytes(),
+            );
+            // AlignmentRequirement @92 stays FILE_BYTE_ALIGNMENT (0).
+            let (used, complete) = out
+                .get_mut(FILE_ALL_NAME..)
+                .map_or((0, false), |tail| facts.write_name(tail));
+            if !complete {
+                status = STATUS_BUFFER_OVERFLOW;
+            }
+            FILE_ALL_NAME + used
+        }
+        _ => 0,
+    };
+    let written = written.min(out.len());
+    engine
+        .mem_write(info_va, out.get(..written).unwrap_or_default())
+        .context("failed to write NtQueryInformationFile output")?;
+    if io_status_va != 0 {
+        write_guest_u64(
+            engine,
+            io_status_va.wrapping_add(IO_STATUS_INFORMATION),
+            u64::try_from(written).unwrap_or(0),
+        )?;
+    }
+    fill_io_status(engine, io_status_va, status)?;
+    ctx.finish(status)
 }
 
-/// Handles `NtFsControlFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID,
-/// PIO_STATUS_BLOCK, ULONG FsControlCode, ...)`.
+/// Handles `NtFsControlFile(HANDLE, HANDLE Event, PIO_APC_ROUTINE, PVOID,
+/// PIO_STATUS_BLOCK, ULONG FsControlCode, PVOID InputBuffer, ULONG
+/// InputBufferLength, PVOID OutputBuffer, ULONG OutputBufferLength)`.
 ///
-/// rpcrt4 is the only importer, and its codes are named-pipe transaction and
-/// read-mode IOCTLs. WIE has no pipe object, and no `DeviceIoControl` forward
-/// would be the same call, so this reports `STATUS_NOT_IMPLEMENTED`.
+/// Answers the way a disk file system does for the handles WIE has, all of
+/// which are ordinary files: `FSCTL_GET_REPARSE_POINT` is
+/// `STATUS_NOT_A_REPARSE_POINT`, and every other code — including rpcrt4's
+/// named-pipe transceive / wait codes, which a disk file does not accept — is
+/// `STATUS_INVALID_DEVICE_REQUEST`.
 pub(super) fn handle_nt_fs_control_file(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _handle = engine.read_rcx()?;
+    let handle = engine.read_rcx()?;
     let io_status_va = arg(engine, 4)?;
-    fill_io_status(engine, io_status_va, STATUS_NOT_IMPLEMENTED)?;
-    ctx.finish(STATUS_NOT_IMPLEMENTED)
+    let control_code = arg(engine, 5)? & u64::from(u32::MAX);
+    let status = if !is_open_file_handle(ctx.state, handle) {
+        STATUS_INVALID_HANDLE
+    } else if control_code == FSCTL_GET_REPARSE_POINT {
+        STATUS_NOT_A_REPARSE_POINT
+    } else {
+        STATUS_INVALID_DEVICE_REQUEST
+    };
+    if io_status_va != 0 {
+        write_guest_u64(engine, io_status_va.wrapping_add(IO_STATUS_INFORMATION), 0)?;
+    }
+    fill_io_status(engine, io_status_va, status)?;
+    ctx.finish(status)
 }
 
 /// Handles `NtCancelIoFileEx(HANDLE FileHandle, PIO_STATUS_BLOCK
@@ -256,20 +513,176 @@ pub(super) fn handle_nt_query_information_thread(
     ctx.finish(STATUS_SUCCESS)
 }
 
+/// `OBJECT_INFORMATION_CLASS` values [`handle_nt_query_object`] answers.
+const OBJECT_BASIC_INFORMATION: u64 = 0;
+const OBJECT_NAME_INFORMATION: u64 = 1;
+const OBJECT_TYPE_INFORMATION: u64 = 2;
+const OBJECT_HANDLE_FLAG_INFORMATION: u64 = 4;
+/// `sizeof(OBJECT_BASIC_INFORMATION)`: `Attributes` @0, `GrantedAccess` @4,
+/// `HandleCount` @8, `PointerCount` @12, pool and info-length counters, then
+/// `CreateTime` @48.
+const OBJECT_BASIC_SIZE: usize = 56;
+/// `sizeof(UNICODE_STRING)` on x64: `Length` @0, `MaximumLength` @2, `Buffer` @8.
+const UNICODE_STRING_SIZE: usize = 16;
+/// `sizeof(OBJECT_TYPE_INFORMATION)` on x64, before the type-name characters.
+const OBJECT_TYPE_SIZE: usize = 104;
+/// `ValidAccessMask` @84 inside `OBJECT_TYPE_INFORMATION`.
+const OBJECT_TYPE_VALID_ACCESS: usize = 84;
+/// `sizeof(OBJECT_HANDLE_FLAG_INFORMATION)`: `Inherit`, `ProtectFromClose`.
+const OBJECT_HANDLE_FLAG_SIZE: usize = 2;
+/// `(HANDLE)-1`, the current-process pseudo handle.
+const CURRENT_PROCESS_PSEUDO_HANDLE: u64 = u64::MAX;
+
+/// What `NtQueryObject` can say about a handle: its NT type name, the
+/// `ValidAccessMask` of that type, and, for files, its object-manager name.
+struct ObjectFacts {
+    type_name: &'static str,
+    valid_access: u32,
+    name: Option<String>,
+}
+
+/// Classify a handle by the table that owns it. `None` is a handle no WIE
+/// table knows, which the caller reports as `STATUS_INVALID_HANDLE`.
+fn object_facts(state: &crate::WinApiState, handle: u64) -> Option<ObjectFacts> {
+    use crate::kernel32::{FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE};
+    use crate::sync_obj::KernelObject;
+
+    // `*_ALL_ACCESS` of each type, which is what the handles WIE hands out grant.
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
+    const THREAD_ALL_ACCESS: u32 = 0x001F_FFFF;
+    const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+    const SEMAPHORE_ALL_ACCESS: u32 = 0x001F_0003;
+    const SECTION_ALL_ACCESS: u32 = 0x000F_001F;
+    let facts = |type_name, valid_access| ObjectFacts {
+        type_name,
+        valid_access,
+        name: None,
+    };
+
+    if let Some(open_file) = find_open_file(state, handle) {
+        return Some(ObjectFacts {
+            name: Some(format!(
+                r"\Device\HarddiskVolume1{}",
+                volume_relative(&open_file.path)
+            )),
+            ..facts("File", FILE_ALL_ACCESS)
+        });
+    }
+    match handle {
+        CURRENT_PROCESS_PSEUDO_HANDLE => return Some(facts("Process", PROCESS_ALL_ACCESS)),
+        CURRENT_THREAD_PSEUDO_HANDLE => return Some(facts("Thread", THREAD_ALL_ACCESS)),
+        // Console handles are `\Device\ConDrv` file objects since Windows 8.
+        FAKE_STDIN_HANDLE | FAKE_STDOUT_HANDLE | FAKE_STDERR_HANDLE => {
+            return Some(facts("File", FILE_ALL_ACCESS));
+        }
+        _ => {}
+    }
+    let object = state
+        .kernel
+        .sync
+        .objects
+        .get(&crate::KernelHandle::from(handle))?;
+    Some(match object {
+        KernelObject::Thread(_) => facts("Thread", THREAD_ALL_ACCESS),
+        KernelObject::Event(_) => facts("Event", EVENT_ALL_ACCESS),
+        KernelObject::Semaphore(_) => facts("Semaphore", SEMAPHORE_ALL_ACCESS),
+        KernelObject::FileMapping(_) => facts("Section", SECTION_ALL_ACCESS),
+        // A change-notification handle is a directory file object.
+        KernelObject::DirectoryWatch(_) => facts("File", FILE_ALL_ACCESS),
+        KernelObject::Process(_) => facts("Process", PROCESS_ALL_ACCESS),
+    })
+}
+
+/// Write a `UNICODE_STRING` header at `out[offset..]` whose characters follow
+/// at `buffer_va`, then append those characters at `out[text_offset..]`.
+fn put_unicode_string(
+    out: &mut [u8],
+    offset: usize,
+    buffer_va: u64,
+    text_offset: usize,
+    text: &[u8],
+) {
+    let length = u16::try_from(text.len()).unwrap_or(u16::MAX);
+    put(out, offset, &length.to_le_bytes());
+    // MaximumLength counts the terminating NUL, which `out` already holds as 0.
+    put(out, offset + 2, &length.saturating_add(2).to_le_bytes());
+    put(out, offset + 8, &buffer_va.to_le_bytes());
+    put(out, text_offset, text);
+}
+
 /// Handles `NtQueryObject(HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG,
-/// PULONG)`.
+/// PULONG ReturnLength)`.
 ///
-/// Every answerable class describes a real NT object's name, type or quota
-/// counters; WIE's handles are integers into per-subsystem tables with none of
-/// that, so this reports `STATUS_NOT_IMPLEMENTED` rather than a zeroed struct a
-/// debugger would read as a valid object.
+/// Answers basic, name, type and handle-flag information for every handle
+/// kind WIE hands out — files, console handles, the process and thread pseudo
+/// handles, and the kernel objects in the sync table — classified by the
+/// table that owns it. Files are named `\Device\HarddiskVolume1\…`; other
+/// objects are anonymous in WIE, so their name is the empty string, as for
+/// any unnamed NT object. `ObjectTypesInformation` (3) would enumerate the
+/// whole object manager, so it is `STATUS_INVALID_INFO_CLASS`.
 pub(super) fn handle_nt_query_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _handle = engine.read_rcx()?;
-    let _info_class = engine.read_rdx()?;
-    let _info_va = engine.read_r8()?;
-    let _info_len = engine.read_r9()?;
-    ctx.finish(STATUS_NOT_IMPLEMENTED)
+    let handle = engine.read_rcx()?;
+    let info_class = engine.read_rdx()? & u64::from(u32::MAX);
+    let info_va = engine.read_r8()?;
+    let info_len = usize::try_from(engine.read_r9()? & u64::from(u32::MAX)).unwrap_or(0);
+    let return_len_va = arg(engine, 4)?;
+
+    let Some(facts) = object_facts(ctx.state, handle) else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+
+    let mut out = match info_class {
+        OBJECT_BASIC_INFORMATION => {
+            let mut out = vec![0_u8; OBJECT_BASIC_SIZE];
+            put(&mut out, 4, &facts.valid_access.to_le_bytes()); // GrantedAccess
+            put(&mut out, 8, &1_u32.to_le_bytes()); // HandleCount
+            put(&mut out, 12, &1_u32.to_le_bytes()); // PointerCount
+            out
+        }
+        OBJECT_NAME_INFORMATION => {
+            let text = utf16_bytes(facts.name.as_deref().unwrap_or_default());
+            // Unnamed objects return an empty UNICODE_STRING with a NULL buffer.
+            let mut out =
+                vec![0_u8; UNICODE_STRING_SIZE + if text.is_empty() { 0 } else { text.len() + 2 }];
+            if !text.is_empty() {
+                let text_va = info_va.wrapping_add(UNICODE_STRING_SIZE as u64);
+                put_unicode_string(&mut out, 0, text_va, UNICODE_STRING_SIZE, &text);
+            }
+            out
+        }
+        OBJECT_TYPE_INFORMATION => {
+            let text = utf16_bytes(facts.type_name);
+            let mut out = vec![0_u8; OBJECT_TYPE_SIZE + text.len() + 2];
+            let text_va = info_va.wrapping_add(OBJECT_TYPE_SIZE as u64);
+            put_unicode_string(&mut out, 0, text_va, OBJECT_TYPE_SIZE, &text);
+            put(&mut out, 16, &1_u32.to_le_bytes()); // TotalNumberOfObjects
+            put(&mut out, 20, &1_u32.to_le_bytes()); // TotalNumberOfHandles
+            put(
+                &mut out,
+                OBJECT_TYPE_VALID_ACCESS,
+                &facts.valid_access.to_le_bytes(),
+            );
+            out
+        }
+        // Neither inheritable nor protected from close: WIE tracks neither.
+        OBJECT_HANDLE_FLAG_INFORMATION => vec![0_u8; OBJECT_HANDLE_FLAG_SIZE],
+        _ => return ctx.finish(STATUS_INVALID_INFO_CLASS),
+    };
+
+    let needed = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    if return_len_va != 0 {
+        write_guest_u32(engine, return_len_va, needed)?;
+    }
+    if info_va == 0 || info_len < out.len() {
+        return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
+    }
+    out.truncate(info_len);
+    engine
+        .mem_write(info_va, &out)
+        .context("failed to write NtQueryObject output")?;
+    ctx.finish(STATUS_SUCCESS)
 }
 
 /// Handles `RtlVirtualUnwind2` — the unwind step `msvcr110`/`msvcr120` import.
