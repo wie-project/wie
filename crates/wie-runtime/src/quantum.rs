@@ -1211,6 +1211,7 @@ mod tests {
             ),
             layout: DEFAULT_LAYOUT,
             stop_bitmap: Arc::<[u8]>::from(Vec::<u8>::new()),
+            stop_signal: winapi_state.stop_signal(),
             primary_tid: GuestTid(wie_winapi::port::PRIMARY_THREAD_ID),
             static_dll_mains: Vec::new(),
         };

@@ -450,11 +450,16 @@ impl super::RuntimeSession {
             static_dll_mains,
             ..
         } = init;
+        // The process-wide stop request lives on the WinAPI state (raised by the
+        // process exit) and is installed on every engine: take it before the
+        // state moves behind its mutex.
+        let stop_signal = winapi_state.stop_signal();
         let config = ProcessConfig {
             soft_apis,
             environment,
             layout,
             stop_bitmap,
+            stop_signal,
             primary_tid: GuestTid::PRIMARY,
             static_dll_mains,
         };
@@ -1172,6 +1177,9 @@ impl super::RuntimeSession {
         let executable_file_bytes = pe_bytes.clone();
 
         let mut winapi_state = default_winapi_state(&layout, executable_file_bytes, &process)?;
+        // The state owns the process-wide stop request (the exit raises it); the
+        // engines poll it to leave guest code at their interrupt checkpoint.
+        engine.install_stop_signal(winapi_state.stop_signal());
         // Session-level heap shard: clone the Arc inside WinApiState so the
         // global `WinApiState` mutex and the heap mutex are distinct locks.
         let heap = winapi_state.heap_arc();

@@ -524,6 +524,10 @@ pub(crate) struct ProcessConfig {
     pub layout: RuntimeMemoryLayout,
     /// Bitmap marking which fake-API VAs stop the host vs pass through.
     pub stop_bitmap: Arc<[u8]>,
+    /// Process-wide request that every engine leave guest code, installed on
+    /// each engine next to `stop_bitmap`. Raised by the process exit; see
+    /// [`wie_cpu::StopSignal`].
+    pub stop_signal: wie_cpu::StopSignal,
     /// Guest thread id of the primary (entry-point) thread.
     pub primary_tid: GuestTid,
     /// Statically-loaded guest DLLs awaiting `DllMain(PROCESS_ATTACH)`, in
@@ -1287,6 +1291,9 @@ fn run_worker(
         finish_tid(&winapi_state, tid, 1);
         return engine;
     }
+    // The process exit raises this to get this thread out of guest code; see
+    // `wie_cpu::StopSignal`.
+    engine.install_stop_signal(config.stop_signal.clone());
 
     // Load initial thread context set by CreateThread.
     {
@@ -1527,6 +1534,7 @@ mod tests {
             // Fake-API window bitmap: worker hook install validates its size
             // against the 4 MiB window before the worker can run a quantum.
             stop_bitmap: Arc::<[u8]>::from(vec![0_u8; DEFAULT_LAYOUT.fake_api.size / 8]),
+            stop_signal: winapi_state.stop_signal(),
             primary_tid: GuestTid(wie_winapi::port::PRIMARY_THREAD_ID),
             static_dll_mains: Vec::new(),
         };
