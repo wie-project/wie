@@ -165,7 +165,7 @@ pub(crate) fn resolve_or_load_dll(
                 return fake_handle;
             }
         }
-        crate::kernel32::load_stages::note_missing();
+        crate::kernel32::load_stages::note_module_not_found();
         state.process.last_error = ERROR_MOD_NOT_FOUND;
         return 0;
     };
@@ -189,7 +189,7 @@ pub(crate) fn resolve_or_load_dll(
                 return fake_handle;
             }
         }
-        crate::kernel32::load_stages::note_missing();
+        crate::kernel32::load_stages::note_module_not_found();
         state.process.last_error = ERROR_MOD_NOT_FOUND;
         return 0;
     };
@@ -248,7 +248,7 @@ pub(crate) fn resolve_or_load_dll(
                     crate::dispatch_table::DllLoadPolicy::NativeOnly
                 ) && crate::dll_lifecycle::loaded_key(state, dep).is_none()
                 {
-                    crate::kernel32::load_stages::note_missing();
+                    crate::kernel32::load_stages::note_module_not_found();
                     state.process.last_error = ERROR_MOD_NOT_FOUND;
                     return 0;
                 }
@@ -730,7 +730,7 @@ enum GuestKey {
 }
 
 impl GuestKey {
-    fn key(&self) -> ResourceKey<'_> {
+    fn to_resource_key(&self) -> ResourceKey<'_> {
         match self {
             Self::Id(id) => ResourceKey::Id(*id),
             Self::Name(name) => ResourceKey::Name(name),
@@ -880,7 +880,12 @@ fn find_resource(
         return ctx.finish(0);
     };
 
-    let location = match find_module_resource(engine, image_base, type_key.key(), name_key.key()) {
+    let location = match find_module_resource(
+        engine,
+        image_base,
+        type_key.to_resource_key(),
+        name_key.to_resource_key(),
+    ) {
         Ok(location) => location,
         Err(missing) => {
             state.process.last_error = match missing {
@@ -1224,7 +1229,7 @@ fn main_module_image(state: &WinApiState, image_base: u64) -> (u64, u64) {
 /// Windows' load order starts with the process image and appends each DLL as it
 /// is mapped; `dbghelp` relies on that to report the main module as the first
 /// symbol module.
-fn process_module_images(
+fn record_module_images(
     state: &WinApiState,
     environment: crate::WinApiEnvironment,
 ) -> Vec<ModuleImage> {
@@ -1254,7 +1259,7 @@ fn module_image_by_handle(
     if handle == 0 {
         return None;
     }
-    process_module_images(state, environment)
+    record_module_images(state, environment)
         .into_iter()
         .find(|image| image.0 == handle)
         .or_else(|| {
@@ -1323,7 +1328,7 @@ pub fn handle_enum_process_modules_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
     // 64-bit process has none.
     let wants_64bit = filter == 0 || filter & LIST_MODULES_64BIT != 0;
     let images: Vec<ModuleImage> = if wants_64bit {
-        process_module_images(state, environment)
+        record_module_images(state, environment)
     } else {
         Vec::new()
     };

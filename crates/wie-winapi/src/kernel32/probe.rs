@@ -3,7 +3,7 @@
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// True when the string at `RCX` faults before its NUL or `RDX` characters.
-fn is_bad_string(ctx: &mut HandlerContext<'_>, width: usize) -> anyhow::Result<bool> {
+fn is_string_unreadable(ctx: &mut HandlerContext<'_>, unit_bytes: usize) -> anyhow::Result<bool> {
     let mut address = ctx.engine.read_rcx()?;
     let limit = ctx.engine.read_rdx()?;
     if limit == 0 {
@@ -13,10 +13,10 @@ fn is_bad_string(ctx: &mut HandlerContext<'_>, width: usize) -> anyhow::Result<b
         return Ok(true);
     }
     let mut unit = [0_u8; 2];
-    let Some(unit) = unit.get_mut(..width) else {
+    let Some(unit) = unit.get_mut(..unit_bytes) else {
         return Ok(true);
     };
-    let step = u64::try_from(width).unwrap_or(1);
+    let step = u64::try_from(unit_bytes).unwrap_or(1);
     for _ in 0..limit {
         if ctx.engine.mem_read(address, unit).is_err() {
             return Ok(true);
@@ -32,15 +32,15 @@ fn is_bad_string(ctx: &mut HandlerContext<'_>, width: usize) -> anyhow::Result<b
 pub fn handle_is_bad_string_ptr_a(
     ctx: &mut HandlerContext<'_>,
 ) -> anyhow::Result<WinApiHandlerResult> {
-    let bad = is_bad_string(ctx, 1)?;
-    ctx.finish(u64::from(bad))
+    let is_bad = is_string_unreadable(ctx, 1)?;
+    ctx.finish(u64::from(is_bad))
 }
 
 pub fn handle_is_bad_string_ptr_w(
     ctx: &mut HandlerContext<'_>,
 ) -> anyhow::Result<WinApiHandlerResult> {
-    let bad = is_bad_string(ctx, 2)?;
-    ctx.finish(u64::from(bad))
+    let is_bad = is_string_unreadable(ctx, 2)?;
+    ctx.finish(u64::from(is_bad))
 }
 
 /// `VerifyConsoleIoHandle`: always false, which makes Wine's CRT use

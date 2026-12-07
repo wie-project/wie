@@ -617,8 +617,8 @@ pub fn dispatch_kernel32_extra(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lowercase_name = name.to_ascii_lowercase();
+    match lowercase_name.as_str() {
         "virtualalloc" => Ok(Some(handle_virtual_alloc(ctx)?)),
         "virtualfree" => Ok(Some(handle_virtual_free(ctx)?)),
         "virtualprotect" => Ok(Some(handle_virtual_protect(ctx)?)),
@@ -935,7 +935,9 @@ pub fn dispatch_kernel32_extra(
         "getlocaleinfow" => Ok(Some(handle_get_locale_info_w(ctx)?)),
         // Console surface: the hot calls have their own arms above; the rest
         // live in `console` so this match does not grow a fourth screenful.
-        _ => crate::console::api::dispatch_console_extra(&mut ctx.console(), n.as_str()),
+        _ => {
+            crate::console::api::dispatch_console_extra(&mut ctx.console(), lowercase_name.as_str())
+        }
     }
 }
 
