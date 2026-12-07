@@ -459,7 +459,7 @@ impl WgpuPresenter {
             .as_ref()
             .is_none_or(|s| s.width != frame_w || s.height != frame_h)
         {
-            self.staging = Some(self.make_staging(frame_w, frame_h)?);
+            self.staging = Some(self.make_staging_frame(frame_w, frame_h)?);
             self.force_full = true;
         }
         // Clone the two handles (wgpu handles are refcounted) so the upload
@@ -666,7 +666,7 @@ impl WgpuPresenter {
     /// upload stays valid and the R channel receives the guest's R. (An
     /// RGBA8 staging here would swap R/B: guest blue #0078D7 rendered as
     /// orange.)
-    fn make_staging(&self, width: u32, height: u32) -> Result<StagingFrame> {
+    fn make_staging_frame(&self, width: u32, height: u32) -> Result<StagingFrame> {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("wie guest frame staging"),
             size: wgpu::Extent3d {
