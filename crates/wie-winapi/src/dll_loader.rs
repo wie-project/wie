@@ -612,12 +612,14 @@ pub fn resolve_dll_path(
 /// Apply PE base relocations when a DLL is loaded at a different base than
 /// its preferred ImageBase.
 ///
-/// `image_bytes` is a mutable view of the loaded image (already in guest
-/// memory or a local buffer). `pe_bytes` is the raw file bytes (for reading
-/// the relocation directory from file offsets).
+/// `pe_bytes` is the raw file bytes: both the relocation directory and the
+/// original slot values come from file offsets, so no part of the loaded image
+/// has to be read back. `image_len` is the mapped `SizeOfImage`; a fixup that
+/// falls past it is dropped, because a malformed file must not patch memory
+/// outside its own image. `patch` receives each relocated slot — 4 or 8 bytes
+/// at an image offset — and writes it wherever the image lives.
 ///
 /// `delta` = actual_base - preferred_base. Zero means no relocation needed.
-/// `image_base_actual` is the absolute VA where the image was loaded.
 ///
 /// ## Supported relocation types (PE64/x64)
 /// - `IMAGE_REL_BASED_ABSOLUTE` (0): no-op alignment padding
@@ -628,8 +630,9 @@ pub fn resolve_dll_path(
 pub fn apply_relocations(
     pe: &goblin::pe::PE<'_>,
     pe_bytes: &[u8],
-    image_bytes: &mut [u8],
+    image_len: usize,
     delta: i64,
+    patch: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
 ) -> Result<()> {
     if delta == 0 {
         return Ok(()); // Loaded at preferred base — no relocation needed.
@@ -726,13 +729,10 @@ pub fn apply_relocations(
                     let original = read_i32_le(pe_bytes, target_file_off);
                     let adjusted = original.wrapping_add(i32::try_from(delta).unwrap_or(0));
                     let image_off = usize::try_from(target_rva).unwrap_or(0);
-                    if image_off.saturating_add(4) > image_bytes.len() {
+                    if image_off.saturating_add(4) > image_len {
                         continue;
                     }
-                    image_bytes
-                        .get_mut(image_off..image_off.wrapping_add(4))
-                        .unwrap_or(&mut [])
-                        .copy_from_slice(&adjusted.to_le_bytes());
+                    patch(image_off, &adjusted.to_le_bytes())?;
                 }
                 10 => {
                     // IMAGE_REL_BASED_DIR64 — 64-bit delta (8-byte field).
@@ -745,13 +745,10 @@ pub fn apply_relocations(
                     let original = read_i64_le(pe_bytes, target_file_off);
                     let adjusted = original.wrapping_add(delta);
                     let image_off = usize::try_from(target_rva).unwrap_or(0);
-                    if image_off.saturating_add(8) > image_bytes.len() {
+                    if image_off.saturating_add(8) > image_len {
                         continue;
                     }
-                    image_bytes
-                        .get_mut(image_off..image_off.wrapping_add(8))
-                        .unwrap_or(&mut [])
-                        .copy_from_slice(&adjusted.to_le_bytes());
+                    patch(image_off, &adjusted.to_le_bytes())?;
                 }
                 _ => {
                     bail!("unsupported relocation type {type_} at RVA {target_rva:#x}");
@@ -974,16 +971,23 @@ pub fn load_dll(
         }
     }
 
-    // Step 5: Apply relocations if needed.
+    // Step 5: Apply relocations if needed. The fixups are 4- and 8-byte slots
+    // whose original values come from the file, so they go straight into guest
+    // memory: staging the image through a local buffer cost a `SizeOfImage`
+    // allocation plus a full read-back and write-back (9.2 MiB for
+    // `shell32.dll`) to patch a couple of thousand slots.
     if delta != 0 {
-        let mut image_buf = vec![0_u8; size_of_image];
-        engine
-            .mem_read(image_base, &mut image_buf)
-            .context("failed to read back DLL image for relocation")?;
-        apply_relocations(&pe, &pe_bytes, &mut image_buf, delta)?;
-        engine
-            .mem_write(image_base, &image_buf)
-            .context("failed to write relocated DLL image")?;
+        apply_relocations(
+            &pe,
+            &pe_bytes,
+            size_of_image,
+            delta,
+            &mut |image_off, patched| {
+                engine
+                    .mem_write(image_base.wrapping_add(image_off as u64), patched)
+                    .context("failed to write relocated DLL slot")
+            },
+        )?;
     }
 
     // Step 6: Resolve imports.
@@ -1596,7 +1600,13 @@ mod relocation_tests {
     fn relocate(bytes: &[u8]) -> Result<()> {
         let pe = goblin::pe::PE::parse(bytes).expect("the synthetic image must parse");
         let mut image = bytes.to_vec();
-        apply_relocations(&pe, bytes, &mut image, 0x1000)
+        let image_len = image.len();
+        apply_relocations(&pe, bytes, image_len, 0x1000, &mut |off, patched| {
+            if let Some(slot) = image.get_mut(off..off.wrapping_add(patched.len())) {
+                slot.copy_from_slice(patched);
+            }
+            Ok(())
+        })
     }
 
     #[test]
