@@ -57,7 +57,8 @@ impl IoSurface {
     ///
     /// [`Error::InvalidArgument`] for a zero size or a format an IOSurface
     /// cannot back, [`Error::Unsupported`] above the Apple GPU limit, and
-    /// [`Error::Creation`] when `IOSurfaceCreate` refuses the properties.
+    /// [`Error::IoSurface`] when `IOSurfaceCreate` refuses the properties or
+    /// hands back less memory than the geometry needs.
     #[expect(
         unsafe_code,
         reason = "the kIOSurface* property keys are extern statics, so reading them needs an unsafe block"
@@ -122,19 +123,23 @@ impl IoSurface {
         // per row and pixel format — and all of them are integers in the ranges
         // it accepts, which is what its untyped dictionary parameter needs.
         let raw = unsafe { IOSurfaceRef::new(properties) }
-            .ok_or(Error::Creation("IOSurface of the requested geometry"))?;
+            .ok_or(Error::IoSurface("IOSurfaceCreate refused the properties"))?;
         let actual_row = u32::try_from(raw.bytes_per_row())
             .map_err(|_| Error::Unsupported("IOSurface row length exceeds u32"))?;
         // The framework may pad but must never hand back a surface too small for
         // the rows the guards expose.
         if raw.width() < ns(width)? || raw.height() < ns(height)? || actual_row < row_len {
-            return Err(Error::Creation("IOSurface with the requested geometry"));
+            return Err(Error::IoSurface(
+                "IOSurface is smaller than the geometry asked for",
+            ));
         }
         let needed = usize::try_from(actual_row)
             .unwrap_or(usize::MAX)
             .saturating_mul(ns(height)?);
         if raw.alloc_size() < needed {
-            return Err(Error::Creation("IOSurface with the requested geometry"));
+            return Err(Error::IoSurface(
+                "IOSurface allocation is smaller than its rows",
+            ));
         }
         Ok(Self {
             raw,
@@ -180,8 +185,8 @@ impl IoSurface {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when the surface already has a guard alive or
-    /// the kernel refuses the lock.
+    /// [`Error::IoSurface`] when the surface already has a guard alive or the
+    /// kernel refuses the lock.
     pub fn lock_read(&self) -> Result<IoSurfaceReadGuard<'_>> {
         self.lock(IOSurfaceLockOptions::ReadOnly)?;
         Ok(IoSurfaceReadGuard { surface: self })
@@ -224,9 +229,7 @@ impl IoSurface {
     )]
     fn lock(&self, options: IOSurfaceLockOptions) -> Result<()> {
         if self.locked.swap(true, Ordering::Acquire) {
-            return Err(Error::InvalidArgument(
-                "the IOSurface already has a live guard",
-            ));
+            return Err(Error::IoSurface("the surface already has a live guard"));
         }
         // SAFETY: a null seed pointer means "no seed out", the surface is live,
         // and the option word is one of the two this crate ever passes.
@@ -235,7 +238,7 @@ impl IoSurface {
             Ok(())
         } else {
             self.locked.store(false, Ordering::Release);
-            Err(Error::InvalidArgument("IOSurfaceLock refused the lock"))
+            Err(Error::IoSurface("IOSurfaceLock refused the lock"))
         }
     }
 
@@ -393,6 +396,8 @@ pub fn texture_from(device: &Device, surface: &IoSurface, usage: TextureUsage) -
         surface.format,
         1,
         StorageMode::Shared,
+        1,
+        usage,
     ))
 }
 
@@ -517,10 +522,7 @@ mod tests {
             return;
         };
         let guard = surface.lock_write().expect("write lock");
-        assert!(matches!(
-            surface.lock_read(),
-            Err(Error::InvalidArgument(_))
-        ));
+        assert!(matches!(surface.lock_read(), Err(Error::IoSurface(_))));
         drop(guard);
         assert!(surface.lock_read().is_ok(), "the lock is released on drop");
     }

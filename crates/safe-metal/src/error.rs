@@ -28,6 +28,20 @@ pub enum Error {
     InvalidArgument(&'static str),
     /// A required binding (pipeline, buffer, texture) is missing at draw time.
     MissingBinding(&'static str),
+    /// A binding is missing at the indexed slot a draw reads it from; holds the
+    /// slot so the caller can name the one buffer it forgot.
+    MissingBindingAt {
+        /// What was being fetched (e.g. "vertex fetch buffer").
+        what: &'static str,
+        /// The argument index the fetch reads from.
+        index: u32,
+    },
+    /// A shading-language entry point is not in the library; holds its name.
+    MissingFunction(String),
+    /// An IOSurface operation failed; holds what it was. Kept apart from
+    /// [`Error::Creation`] so a Core Video problem is not reported as a Metal
+    /// one.
+    IoSurface(&'static str),
     /// The Metal shading-language compiler rejected the source; holds its log.
     Compile(String),
     /// Building a pipeline or other state object failed; holds Metal's message.
@@ -54,6 +68,11 @@ impl fmt::Display for Error {
             ),
             Self::InvalidArgument(why) => write!(f, "invalid argument: {why}"),
             Self::MissingBinding(what) => write!(f, "missing binding: {what}"),
+            Self::MissingBindingAt { what, index } => {
+                write!(f, "missing binding: {what} at index {index}")
+            }
+            Self::MissingFunction(name) => write!(f, "no shader function named {name:?}"),
+            Self::IoSurface(what) => write!(f, "IOSurface: {what}"),
             Self::Compile(log) => write!(f, "shader compilation failed: {log}"),
             Self::Pipeline(msg) => write!(f, "pipeline creation failed: {msg}"),
             Self::CommandBuffer(msg) => write!(f, "command buffer failed: {msg}"),

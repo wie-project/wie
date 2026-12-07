@@ -23,11 +23,6 @@ pub struct Function {
 }
 
 impl Library {
-    /// The underlying Metal object, for sibling modules.
-    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLLibrary> {
-        &self.raw
-    }
-
     /// Compile `msl` for `device`.
     ///
     /// The source is handed to Metal's own compiler, so a rejected program is
@@ -49,17 +44,17 @@ impl Library {
     /// Look up an entry point by name.
     ///
     /// Names come from the shading language, so they are compared as UTF-8
-    /// strings; a name that is not in the library is [`Error::MissingBinding`]
-    /// rather than a Metal assertion.
+    /// strings; a name that is not in the library is [`Error::MissingFunction`]
+    /// carrying that name rather than a Metal assertion.
     pub fn function(&self, name: &str) -> Result<Function> {
         if name.is_empty() {
             return Err(Error::InvalidArgument("empty shader function name"));
         }
-        let name = NSString::from_str(name);
+        let key = NSString::from_str(name);
         self.raw
-            .newFunctionWithName(&name)
+            .newFunctionWithName(&key)
             .map(|raw| Function { raw })
-            .ok_or(Error::MissingBinding("shader function"))
+            .ok_or_else(|| Error::MissingFunction(name.to_string()))
     }
 
     /// Every entry point name in the library, in Metal's order.
@@ -437,7 +432,7 @@ fragment float4 frag() { return float4(0.0, 0.0, 1.0, 1.0); }
         let error = library
             .function("not_there")
             .expect_err("no such entry point");
-        assert_eq!(error, Error::MissingBinding("shader function"));
+        assert_eq!(error, Error::MissingFunction("not_there".to_string()));
         assert_eq!(
             library.function("").expect_err("empty name"),
             Error::InvalidArgument("empty shader function name")
