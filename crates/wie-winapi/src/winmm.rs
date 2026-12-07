@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 
 use crate::guest_memory::write_u64 as write_guest_u64;
+use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// `timeSetEvent` handles start here and count up — never 0, the documented
@@ -504,11 +505,11 @@ pub fn handle_time_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
     let delay_ms = u32::try_from(delay_raw).context("timeSetEvent delay does not fit u32")?;
 
-    // 5th Win64 arg `fuEvent` at [rsp+0x28] (like PeekMessage's wRemoveMsg).
-    let flags = engine
-        .read_rsp()
+    // 5th Win64 arg `fuEvent` (like PeekMessage's wRemoveMsg); an unreadable
+    // slot degrades to the one-shot default.
+    let flags = arg(engine, 4)
         .ok()
-        .and_then(|rsp| crate::guest_memory::read_u32(engine, rsp.wrapping_add(0x28)).ok())
+        .and_then(|raw| u32::try_from(raw & 0xffff_ffff).ok())
         .unwrap_or(TIME_ONESHOT);
     let periodic = (flags & TIME_PERIODIC) != 0;
 
@@ -584,8 +585,8 @@ pub fn handle_wave_out_open(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         .context("failed to read R9 for waveOutOpen")?;
     // fdwOpen (5th) and dwInstance (6th) are stack arguments; a missing or
     // unreadable slot degrades to CALLBACK_NULL / instance 0.
-    let fdw_open = read_stack_arg(engine, 0x28).unwrap_or(0);
-    let dw_instance = read_stack_arg(engine, 0x30).unwrap_or(0);
+    let fdw_open = arg(engine, 4).unwrap_or(0);
+    let dw_instance = arg(engine, 5).unwrap_or(0);
 
     if phwo == 0 {
         return ctx.finish(MMSYSERR_INVALPARAM);
@@ -612,17 +613,6 @@ pub fn handle_wave_out_open(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     write_guest_u64(engine, phwo, WAVE_OUT_HANDLE).context("failed to write wave-out handle")?;
 
     ctx.finish(MMSYSERR_NOERROR)
-}
-
-/// Read the 5th (stack) argument of a Win64 call: `[rsp + 0x28]` at handler
-/// entry. `None` when the slot cannot be read (the caller degrades).
-fn read_stack_arg(engine: &mut dyn wie_cpu::CpuEngine, offset: u64) -> Option<u64> {
-    let rsp = engine.read_rsp().ok()?;
-    let mut bytes = [0_u8; 8];
-    engine
-        .mem_read(rsp.saturating_add(offset), &mut bytes)
-        .ok()?;
-    Some(u64::from_le_bytes(bytes))
 }
 
 /// Parse a guest `WAVEFORMATEX` (18 bytes). `None` when the pointer is NULL

@@ -30,7 +30,8 @@ use anyhow::{Context, Result};
 use crate::guest_memory::{
     read_i32, read_u16, read_u32, read_u64, write_u16, write_u32, write_u64,
 };
-use crate::kernel32::{low_u32, read_ansi_string_from_cpu, read_stack_u64};
+use crate::kernel32::{low_u32, read_ansi_string_from_cpu};
+use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 /// `AF_INET` (ws2def.h).
@@ -796,7 +797,7 @@ fn handle_setsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     let _level = engine.read_rdx()?;
     let _optname = engine.read_r8()?;
     let optval_va = engine.read_r9()?;
-    let optlen = low_u32(read_stack_u64(engine, 0x28)?, "setsockopt optlen")?;
+    let optlen = low_u32(arg(engine, 4)?, "setsockopt optlen")?;
     let probe_len = usize::try_from(optlen).unwrap_or(0).min(64);
     let mut dummy = vec![0_u8; probe_len];
     if optval_va != 0 && !dummy.is_empty() {
@@ -824,7 +825,7 @@ fn handle_getsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     let _level = engine.read_rdx()?;
     let _optname = engine.read_r8()?;
     let optval_va = engine.read_r9()?;
-    let optlen_va = read_stack_u64(engine, 0x28)?;
+    let optlen_va = arg(engine, 4)?;
     let exists = {
         let ws2 = state.ws2();
         ws2.sockets.contains_key(&s)
@@ -894,7 +895,7 @@ fn handle_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let readfds_va = engine.read_rdx()?;
     let writefds_va = engine.read_r8()?;
     let _exceptfds_va = engine.read_r9()?;
-    let timeout_va = read_stack_u64(engine, 0x28)?;
+    let timeout_va = arg(engine, 4)?;
 
     let read_candidates = read_fd_set(engine, readfds_va)?;
     let write_candidates = read_fd_set(engine, writefds_va)?;
