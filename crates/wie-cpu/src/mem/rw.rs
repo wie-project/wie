@@ -271,34 +271,34 @@ impl super::GuestMemory {
         if guest_base != guest_base_last {
             return None;
         }
-        let host_base_u = self.backend.arena_host_base_for_va(address)?;
-        if host_base_u == 0 {
+        let host_base = self.backend.arena_host_base_for_va(address)?;
+        if host_base == 0 {
             return None;
         }
-        let off = address.checked_sub(guest_base)?;
-        let off_usize = usize::try_from(off).ok()?;
+        let arena_offset = address.checked_sub(guest_base)?;
+        let arena_offset_usize = usize::try_from(arena_offset).ok()?;
         if self.generation() != gen_start {
             return None;
         }
         // SAFETY: SPC passed; start and last byte share one arena; soft translate.
         #[expect(unsafe_code)] // host base address → data pointer
-        Some(unsafe { (host_base_u as *mut u8).add(off_usize) })
+        Some(unsafe { (host_base as *mut u8).add(arena_offset_usize) })
     }
 
     /// Fetch a full 4 KiB executable page in one permission check, for the VM
     /// translator's per-page instruction cache. Returns `false` if any byte of
     /// the page lacks execute permission or is unmapped.
-    pub(crate) fn fetch_exec_page(&self, page_va: u64, out: &mut [u8; 4096]) -> bool {
+    pub(crate) fn fetch_exec_page(&self, page_va: u64, page_bytes: &mut [u8; 4096]) -> bool {
         if self
             .pages
-            .check_access(page_va, out.len(), protect::AccessKind::Execute)
+            .check_access(page_va, page_bytes.len(), protect::AccessKind::Execute)
             .is_err()
         {
             return false;
         }
         self.backend
-            .fetch_into(page_va, out)
-            .is_ok_and(|got| got == out.len())
+            .fetch_into(page_va, page_bytes)
+            .is_ok_and(|got| got == page_bytes.len())
     }
 
     /// Instruction fetch into a small stack buffer after SPC (execute permission).
@@ -397,18 +397,18 @@ impl super::GuestMemory {
     }
 
     fn page_protect_meta(&self, page_key: u64) -> Option<PageProtectMeta> {
-        let run = self.pages.lookup(page_key)?;
-        if run.state != PageState::Committed {
+        let page_run = self.pages.lookup(page_key)?;
+        if page_run.state != PageState::Committed {
             return None;
         }
-        let allow_r = run.protect.allows_read();
-        let allow_x = run.protect.allows_execute();
+        let allow_r = page_run.protect.allows_read();
+        let allow_x = page_run.protect.allows_execute();
         // W-on-X: writes are denied to *compiled* code on executable pages so
         // stores cannot silently SMC under sticky/pin/TLB without going through
         // `GuestMemory::write`. This is the fast-store capability, not the
         // page's permission — `check_access` (i.e. `write`) still allows an
         // RWX page. See `mem::protect` module docs.
-        let allow_w = run.protect.allows_soft_store();
+        let allow_w = page_run.protect.allows_soft_store();
         // NOACCESS / no usable rights → no TLB entry.
         // Keep RX pages installable for data reads (allow_r).
         if !allow_r && !allow_w && !allow_x {
@@ -426,21 +426,21 @@ impl super::GuestMemory {
         let Some(end) = address.checked_add(u64::try_from(len).unwrap_or(u64::MAX)) else {
             return true;
         };
-        let mut page = address >> backend::PAGE_SHIFT;
-        let last = end.saturating_sub(1) >> backend::PAGE_SHIFT;
-        while page <= last {
-            if let Some(run) = self.pages.lookup(page) {
-                if run.state == PageState::Committed && run.protect.allows_execute() {
+        let mut page_key = address >> backend::PAGE_SHIFT;
+        let last_page_key = end.saturating_sub(1) >> backend::PAGE_SHIFT;
+        while page_key <= last_page_key {
+            if let Some(page_run) = self.pages.lookup(page_key) {
+                if page_run.state == PageState::Committed && page_run.protect.allows_execute() {
                     return true;
                 }
-                let next = run.end_page;
-                if next <= page {
-                    page = page.saturating_add(1);
+                let next_page_key = page_run.end_page;
+                if next_page_key <= page_key {
+                    page_key = page_key.saturating_add(1);
                 } else {
-                    page = next;
+                    page_key = next_page_key;
                 }
             } else {
-                page = page.saturating_add(1);
+                page_key = page_key.saturating_add(1);
             }
         }
         false

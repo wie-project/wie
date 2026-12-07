@@ -14,12 +14,12 @@ fn page_table_walk_matches_map() {
     let mut mem = GuestMemory::new();
     mem.map(0x10_0000, 0x2000, crate::RwxPerms::ALL)
         .expect("map");
-    let k = page_key(0x10_0000);
-    let p = mem.page_data_ptr_walk(k).expect("walk");
-    assert!(!p.is_null());
-    let p2 = mem.page_data_ptr(k).expect("hash");
-    assert_eq!(p, p2);
-    assert!(mem.page_data_ptr_walk(k + 100).is_none());
+    let key = page_key(0x10_0000);
+    let page_ptr = mem.page_data_ptr_walk(key).expect("walk");
+    assert!(!page_ptr.is_null());
+    let hashed_page_ptr = mem.page_data_ptr(key).expect("hash");
+    assert_eq!(page_ptr, hashed_page_ptr);
+    assert!(mem.page_data_ptr_walk(key + 100).is_none());
 }
 
 #[test]
@@ -28,8 +28,8 @@ fn page_table_high_va() {
     let base = 0x0000_7fff_0000_0000_u64;
     mem.map(base, 0x1000, crate::RwxPerms::ALL)
         .expect("map high");
-    let k = page_key(base);
-    assert!(mem.page_data_ptr_walk(k).is_some());
+    let key = page_key(base);
+    assert!(mem.page_data_ptr_walk(key).is_some());
 }
 
 #[test]
@@ -119,11 +119,13 @@ fn mmap_backend_host_base_on_register() {
         0x1_0000,
         crate::RwxPerms::ALL,
     ));
-    let r = mem.find_region(0x2000_0800).expect("found");
-    let hb = r.host_base.expect("host_base should be filled from arena");
-    assert_ne!(hb, 0);
-    let p = mem.page_data_ptr_walk(0x2000_0800 >> 12).expect("page");
-    assert!(!p.is_null());
+    let region = mem.find_region(0x2000_0800).expect("found");
+    let host_base = region
+        .host_base
+        .expect("host_base should be filled from arena");
+    assert_ne!(host_base, 0);
+    let page_ptr = mem.page_data_ptr_walk(0x2000_0800 >> 12).expect("page");
+    assert!(!page_ptr.is_null());
     assert_eq!(mem.backend_name(), "mmap");
 }
 
@@ -132,10 +134,10 @@ fn mmap_page_ptr_walk() {
     let mut mem = GuestMemory::new();
     mem.map(0x10_0000, 0x2000, crate::RwxPerms::ALL)
         .expect("map");
-    let k = page_key(0x10_0000);
-    let p = mem.page_data_ptr_walk(k).expect("walk");
-    let p2 = mem.page_data_ptr(k).expect("ptr");
-    assert_eq!(p, p2);
+    let key = page_key(0x10_0000);
+    let page_ptr = mem.page_data_ptr_walk(key).expect("walk");
+    let hashed_page_ptr = mem.page_data_ptr(key).expect("ptr");
+    assert_eq!(page_ptr, hashed_page_ptr);
 }
 
 #[test]
@@ -172,23 +174,23 @@ fn page_tlb_entry_tags_ro_and_bumps_gen_on_protect() {
     let mut mem = GuestMemory::new();
     mem.map(0x50_0000, 0x1000, crate::RwxPerms::ALL)
         .expect("map RWX");
-    let k = page_key(0x50_0000);
-    let e0 = mem.page_tlb_entry(k).expect("tlb entry");
+    let key = page_key(0x50_0000);
+    let entry_before = mem.page_tlb_entry(key).expect("tlb entry");
     // RWX → soft-translate R only (no W on X).
-    assert!(e0.allow_r && !e0.allow_w);
-    let g0 = e0.generation;
-    assert!(g0 >= 1);
+    assert!(entry_before.allow_r && !entry_before.allow_w);
+    let generation_before = entry_before.generation;
+    assert!(generation_before >= 1);
 
     let old = mem
         .virtual_protect(0x50_0000, 0x1000, protect::PAGE_READONLY)
         .expect("protect RO");
     assert_eq!(old, protect::PAGE_EXECUTE_READWRITE);
-    assert!(mem.generation() > g0);
+    assert!(mem.generation() > generation_before);
 
-    let e1 = mem.page_tlb_entry(k).expect("tlb after protect");
-    assert!(e1.allow_r);
-    assert!(!e1.allow_w);
-    assert_eq!(e1.generation, mem.generation());
+    let entry_after = mem.page_tlb_entry(key).expect("tlb after protect");
+    assert!(entry_after.allow_r);
+    assert!(!entry_after.allow_w);
+    assert_eq!(entry_after.generation, mem.generation());
     assert!(mem.write(0x50_0000, &[0xcc]).is_err());
 }
 
@@ -197,13 +199,13 @@ fn page_tlb_entry_rw_allows_w_rx_denies_w() {
     let mut mem = GuestMemory::new();
     mem.map(0x52_0000, 0x1000, crate::RwxPerms::READ_WRITE)
         .expect("map RW");
-    let e = mem.page_tlb_entry(page_key(0x52_0000)).expect("rw");
-    assert!(e.allow_r && e.allow_w);
+    let entry_rw = mem.page_tlb_entry(page_key(0x52_0000)).expect("rw");
+    assert!(entry_rw.allow_r && entry_rw.allow_w);
 
     mem.map(0x53_0000, 0x1000, crate::RwxPerms::new(true, false, true))
         .expect("map RX");
-    let e2 = mem.page_tlb_entry(page_key(0x53_0000)).expect("rx");
-    assert!(e2.allow_r && !e2.allow_w);
+    let entry_rx = mem.page_tlb_entry(page_key(0x53_0000)).expect("rx");
+    assert!(entry_rx.allow_r && !entry_rx.allow_w);
 }
 
 #[test]
@@ -228,9 +230,9 @@ fn region_pin_requires_host_base_and_intersects_protect() {
         0x1_0000,
         crate::RwxPerms::ALL,
     ));
-    let r = mem.find_region(0x2000_0800).expect("region").clone();
+    let region = mem.find_region(0x2000_0800).expect("region").clone();
     // Map used ALL (RWX) — pin is R-only when any page is X.
-    let pin = mem.region_pin(&r).expect("pin");
+    let pin = mem.region_pin(&region).expect("pin");
     assert_eq!(pin.guest_base, 0x2000_0000);
     assert_eq!(pin.guest_end, 0x2001_0000);
     assert!(!pin.host_base.is_null());
@@ -240,13 +242,13 @@ fn region_pin_requires_host_base_and_intersects_protect() {
     // Pure RW stack: W soft-translate allowed.
     mem.virtual_protect(0x2000_0000, 0x1_0000, protect::PAGE_READWRITE)
         .expect("protect whole stack RW");
-    let pin_rw = mem.region_pin(&r).expect("pin RW");
+    let pin_rw = mem.region_pin(&region).expect("pin RW");
     assert!(pin_rw.allow_r && pin_rw.allow_w);
 
     // Mixed protect: one RO page → allow_w false (conservative).
     mem.virtual_protect(0x2000_1000, 0x1000, protect::PAGE_READONLY)
         .expect("protect one page RO");
-    let pin2 = mem.region_pin(&r).expect("pin after protect");
+    let pin2 = mem.region_pin(&region).expect("pin after protect");
     assert!(pin2.allow_r);
     assert!(!pin2.allow_w);
     assert!(pin2.generation > pin.generation);
@@ -263,9 +265,9 @@ fn region_pin_disabled_without_host_base() {
         0x1000,
         crate::RwxPerms::ALL,
     ));
-    let r = mem.find_region(0x2000_0000).expect("region").clone();
-    assert!(r.host_base.is_none());
-    assert!(mem.region_pin(&r).is_none());
+    let region = mem.find_region(0x2000_0000).expect("region").clone();
+    assert!(region.host_base.is_none());
+    assert!(mem.region_pin(&region).is_none());
 }
 
 #[test]
@@ -274,14 +276,14 @@ fn host_span_single_page() {
     // Pure RW data — host-span write allowed (not executable).
     mem.map(0x40_0000, 0x2000, crate::RwxPerms::READ_WRITE)
         .expect("map");
-    let p = mem
+    let page_ptr = mem
         .host_span(0x40_0100, 64, true)
         .expect("single-page host span");
-    assert!(!p.is_null());
+    assert!(!page_ptr.is_null());
     // SAFETY: span is live for this test.
     #[expect(unsafe_code)]
     unsafe {
-        std::ptr::write_bytes(p, 0x5a, 64);
+        std::ptr::write_bytes(page_ptr, 0x5a, 64);
     }
     let mut buf = [0_u8; 64];
     mem.read(0x40_0100, &mut buf).expect("read back");
@@ -294,14 +296,14 @@ fn host_span_multi_page_mmap() {
     mem.map(0x50_0000, 0x3000, crate::RwxPerms::READ_WRITE)
         .expect("map");
     let len = 0x2000_usize;
-    let p = mem
+    let page_ptr = mem
         .host_span(0x50_0800, len, true)
         .expect("arena multi-page span");
-    assert!(!p.is_null());
+    assert!(!page_ptr.is_null());
     // SAFETY: span is live for this test.
     #[expect(unsafe_code)]
     unsafe {
-        std::ptr::write_bytes(p, 0xa5, len);
+        std::ptr::write_bytes(page_ptr, 0xa5, len);
     }
     let mut buf = vec![0_u8; len];
     mem.read(0x50_0800, &mut buf).expect("read");
@@ -347,9 +349,9 @@ fn region_pin_disabled_when_gap_in_range() {
     ));
     // host_base may be set from first map only covering part of region —
     // pin must still reject the free middle page.
-    let r = mem.find_region(0x3000_0000).expect("region").clone();
-    if r.host_base.is_some() {
-        assert!(mem.region_pin(&r).is_none(), "gap must disable pin");
+    let region = mem.find_region(0x3000_0000).expect("region").clone();
+    if region.host_base.is_some() {
+        assert!(mem.region_pin(&region).is_none(), "gap must disable pin");
     }
 }
 
@@ -395,8 +397,8 @@ fn spc_readonly_on_mmap() {
         "backend {}",
         mem.backend_name()
     );
-    let mut b = [0_u8; 1];
-    mem.read(0x60_0000, &mut b).expect("read");
+    let mut bytes = [0_u8; 1];
+    mem.read(0x60_0000, &mut bytes).expect("read");
 }
 
 #[test]
@@ -420,10 +422,10 @@ fn virtual_alloc_reserve_commit_islands() {
     // Reserved: no guest access.
     assert!(mem.read(base, &mut [0_u8; 1]).is_err());
     // Commit two 4K islands.
-    let c0 = mem
+    let commit0_base = mem
         .virtual_alloc(base, 0x1000, MEM_COMMIT, protect::PAGE_READWRITE)
         .expect("commit0");
-    assert_eq!(c0, base);
+    assert_eq!(commit0_base, base);
     let island = base + 0x8000;
     mem.virtual_alloc(island, 0x1000, MEM_COMMIT, protect::PAGE_READWRITE)
         .expect("commit1");
@@ -432,10 +434,10 @@ fn virtual_alloc_reserve_commit_islands() {
     // Gap still reserved.
     assert!(mem.read(base + 0x1000, &mut [0_u8; 1]).is_err());
     // Host base stable across commits (same arena).
-    let hb0 = mem.backend.arena_host_base_for_va(base);
-    let hb1 = mem.backend.arena_host_base_for_va(island);
-    assert_eq!(hb0, hb1);
-    assert!(hb0.is_some());
+    let base_host = mem.backend.arena_host_base_for_va(base);
+    let island_host = mem.backend.arena_host_base_for_va(island);
+    assert_eq!(base_host, island_host);
+    assert!(base_host.is_some());
 }
 
 #[test]
@@ -460,8 +462,8 @@ fn virtual_alloc_commit_null_implies_reserve() {
         .virtual_alloc(0, 0x300_000, MEM_COMMIT, protect::PAGE_READWRITE)
         .expect("commit-only NULL");
     assert_ne!(base, 0);
-    let mut b = [0_u8; 4];
-    mem.read(base, &mut b).expect("committed readable");
+    let mut bytes = [0_u8; 4];
+    mem.read(base, &mut bytes).expect("committed readable");
 }
 
 #[test]
@@ -478,9 +480,9 @@ fn virtual_alloc_recommit_ok() {
     mem.write(base, &[1, 2, 3, 4]).expect("w");
     mem.virtual_alloc(base, 0x1000, MEM_COMMIT, protect::PAGE_READWRITE)
         .expect("recommit");
-    let mut b = [0_u8; 4];
-    mem.read(base, &mut b).expect("r");
-    assert_eq!(b, [1, 2, 3, 4]);
+    let mut bytes = [0_u8; 4];
+    mem.read(base, &mut bytes).expect("r");
+    assert_eq!(bytes, [1, 2, 3, 4]);
 }
 
 #[test]
