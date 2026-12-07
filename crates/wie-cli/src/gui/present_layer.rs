@@ -189,13 +189,22 @@ impl LayerPresenter {
     fn present_inner(&mut self, frame: SurfaceFrame) -> Result<PresentOutcome> {
         let SurfaceFrame {
             width: frame_w_raw,
-            stride,
+            stride: frame_stride,
             height: frame_h_raw,
             pixels,
             background_color: _,
             region,
             generation,
+            gpu,
         } = frame;
+        // This path copies bytes into an IOSurface, so a guest GPU frame pays
+        // the readback here — once per render, cached on the target. The wgpu
+        // presenter samples the texture instead and never reads back. A
+        // readback has no pitch padding: `stride == width`.
+        let (pixels, stride) = match gpu {
+            Some(target) => (target.readback().unwrap_or_default(), frame_w_raw),
+            None => (pixels, frame_stride),
+        };
         let frame_w = frame_w_raw.max(1);
         let frame_h = frame_h_raw.max(1);
         // A fresh surface set is blank, so the first write into each one must

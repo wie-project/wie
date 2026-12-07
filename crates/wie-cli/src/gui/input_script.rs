@@ -320,12 +320,14 @@ fn execute_real_steps(handle: &GuestHandle, hwnd: u64, steps: &[ScriptStep]) {
                     }
                 };
                 let mut writer = std::io::BufWriter::new(file);
+                // A guest GPU frame has no CPU pixels until they are asked for.
+                let pixels = frame.cpu_pixels();
                 if let Err(error) = crate::bmp::write_bmp(
                     &mut writer,
                     frame.width,
                     frame.height,
                     frame.stride,
-                    &frame.pixels,
+                    &pixels,
                 ) {
                     tracing::warn!(target: "wiegui", "snapshot bmp {path}: {error}");
                     continue;
