@@ -174,7 +174,7 @@ fn synthesize_wm_paint_skips_hidden_invalidated_windows() {
     // WM_QUIT and mask what the synthesizer did or did not queue).
     state.window_state().message_queue_idle_policy = MessageQueueIdlePolicy::YieldOnIdle;
     let top = 0x6610_0101_u64;
-    let hidden = 0x6610_0102_u64;
+    let hidden_hwnd = 0x6610_0102_u64;
     state.window_state().windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(top),
         visible: true,
@@ -183,7 +183,7 @@ fn synthesize_wm_paint_skips_hidden_invalidated_windows() {
         ..Default::default()
     });
     state.window_state().windows.push(WindowRecord {
-        handle: crate::handles::Hwnd::from(hidden),
+        handle: crate::handles::Hwnd::from(hidden_hwnd),
         parent_handle: crate::handles::Hwnd::from(top),
         control_kind: Some(crate::user32::controls::ControlClassKind::StatusBar),
         // Hidden, but invalidated: the invalidation predates the hide.
@@ -195,13 +195,13 @@ fn synthesize_wm_paint_skips_hidden_invalidated_windows() {
     // GetMessageA on the empty queue synthesizes idle messages (WM_PAINT for
     // the first invalidated window). A hidden window must not be selected.
     write_regs(&mut engine, 0x3000, 0, 0, 0, 0x3000);
-    let result = crate::user32::handle_get_message_a(&mut HandlerContext::new(
+    let get_message_result = crate::user32::handle_get_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ));
     assert!(
-        result.is_err(),
+        get_message_result.is_err(),
         "an empty queue with only hidden invalidated windows must yield"
     );
     // No WM_PAINT (and no WM_ERASEBKGND) was queued for the hidden window.
@@ -224,8 +224,8 @@ fn synthesize_wm_paint_skips_hidden_invalidated_windows() {
             .window_state()
             .windows
             .iter()
-            .find(|w| w.handle.as_u64() == hidden)
-            .is_some_and(|w| w.invalidated),
+            .find(|window| window.handle.as_u64() == hidden_hwnd)
+            .is_some_and(|window| window.invalidated),
         "the hidden window's invalidation survives the skipped synthesis"
     );
 }
@@ -256,14 +256,14 @@ fn synthesize_wm_paint_selects_visible_invalidated_windows() {
     });
 
     write_regs(&mut engine, 0x3000, 0, 0, 0, 0x3000);
-    let result = crate::user32::handle_get_message_a(&mut HandlerContext::new(
+    let get_message_result = crate::user32::handle_get_message_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetMessageA must deliver the synthesized WM_PAINT");
     assert_eq!(
-        result.return_value, 1,
+        get_message_result.return_value, 1,
         "GetMessage returns 1 for a delivered paint"
     );
     let mut bytes = [0_u8; 4];
@@ -281,8 +281,8 @@ fn synthesize_wm_paint_selects_visible_invalidated_windows() {
             .window_state()
             .windows
             .iter()
-            .find(|w| w.handle.as_u64() == child)
-            .is_some_and(|w| !w.invalidated),
+            .find(|window| window.handle.as_u64() == child)
+            .is_some_and(|window| !window.invalidated),
         "the synthesized window's invalidation is consumed"
     );
 }

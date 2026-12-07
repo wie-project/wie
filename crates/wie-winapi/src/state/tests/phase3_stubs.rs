@@ -91,8 +91,8 @@ fn test_winmm_no_device_paths() {
 fn test_winmm_wave_out_get_dev_caps_w_writes_struct() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let caps = 0x3000_u64;
-    write_regs(&mut engine, 0, caps, 84, 0, 0);
+    let caps_va = 0x3000_u64;
+    write_regs(&mut engine, 0, caps_va, 84, 0, 0);
     assert_eq!(
         dispatch_named!(
             winmm::dispatch_winmm_extra,
@@ -102,17 +102,17 @@ fn test_winmm_wave_out_get_dev_caps_w_writes_struct() {
         ),
         0
     );
-    let mut b = [0_u8; 84];
-    engine.mem_read(caps, &mut b).expect("caps");
-    let channels = u16::from_le_bytes([b[12], b[13]]);
+    let mut caps_bytes = [0_u8; 84];
+    engine.mem_read(caps_va, &mut caps_bytes).expect("caps");
+    let channels = u16::from_le_bytes([caps_bytes[12], caps_bytes[13]]);
     assert_eq!(channels, 2, "stereo fake device");
     let name = String::from_utf16_lossy(
-        b[20..]
+        caps_bytes[20..]
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .take_while(|&u| u != 0)
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .take_while(|&code_unit| code_unit != 0)
             .collect::<Vec<u16>>()
             .as_slice(),
     );
