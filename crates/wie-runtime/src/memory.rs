@@ -99,7 +99,10 @@ pub struct RuntimeMemoryLayout {
     // ── per-process regions ──────────────────────────────────────────────
     /// Guest stack.
     pub stack: LayoutRegion,
-    /// Fake low TEB/TIB page for initial GS-relative CRT reads.
+    /// Fake low TEB/TIB region for initial GS-relative CRT reads.
+    ///
+    /// A full `TEB_PAGE_SIZE` (two pages): upper x64 TEB fields — `TlsSlots`
+    /// at `0x1480`, `ReservedForOle` at `0x1758` — are what Wine DLLs read.
     pub teb_low: LayoutRegion,
     /// Pool of distinct per-thread TEB pages for guest workers (`CreateThread`).
     ///
@@ -108,6 +111,14 @@ pub struct RuntimeMemoryLayout {
     /// keeps `teb_low` (the fixed `GS_BASE` page); this region backs every
     /// worker so their GS-relative state never aliases the primary's.
     pub worker_tebs: LayoutRegion,
+    /// The process PEB page: `PEB`, its `PEB_LDR_DATA` and the
+    /// `RTL_USER_PROCESS_PARAMETERS`.
+    ///
+    /// Its own page, as on Windows: the x64 PEB runs to `0x7b0`
+    /// (`CloudFileFlags` at `0x7a8` is the last field a reader touches), so it
+    /// no longer fits in a spare slot of the TEB page without aliasing
+    /// `TlsSlots`. Every thread's `TEB.ProcessEnvironmentBlock` points here.
+    pub peb: LayoutRegion,
     /// Environment string / module path data page.
     pub env_data: LayoutRegion,
     /// Fake resource data blob.
@@ -267,23 +278,35 @@ impl RuntimeMemoryLayout {
                 name: "teb",
                 kind: RegionKind::Teb,
                 base: wie_cpu::GS_BASE,
-                size: 0x1000,
+                size: wie_cpu::guest_layout::TEB_PAGE_SIZE,
                 perms: RwxPerms::READ_WRITE,
             },
-            // 64 pages — one per concurrent worker, matching the 64-thread cap
-            // (`DEFAULT_MT_MAX_THREADS`). Exited workers return their page to
-            // the pool (free list), so sequential spawn/join cycles reuse pages.
+            // 64 TEBs — one per concurrent worker, matching the 64-thread cap
+            // (`DEFAULT_MT_MAX_THREADS`). Exited workers return their TEB to
+            // the pool (free list), so sequential spawn/join cycles reuse them.
             worker_tebs: LayoutRegion {
                 name: "worker_tebs",
                 kind: RegionKind::Teb,
                 base: 0x0000_7000_0040_C000,
-                size: 0x0001_0000,
+                size: 64 * wie_cpu::guest_layout::TEB_PAGE_SIZE,
                 perms: RwxPerms::READ_WRITE,
             },
             env_data: LayoutRegion {
                 name: "env",
                 kind: RegionKind::Env,
                 base: 0x0000_0000_3000_0000,
+                size: 0x1000,
+                perms: RwxPerms::READ_WRITE,
+            },
+            // Immediately above the primary TEB (its two pages end at
+            // `GS_BASE + TEB_PAGE_SIZE`), so the TEB and the PEB it points at
+            // stay one neighbourhood. Layout inside the page lives in session
+            // init: PEB at +0, `PEB_LDR_DATA` at +0x800, process parameters at
+            // +0x900.
+            peb: LayoutRegion {
+                name: "peb",
+                kind: RegionKind::Other,
+                base: 0x0000_0000_7EFD_2000,
                 size: 0x1000,
                 perms: RwxPerms::READ_WRITE,
             },
@@ -337,7 +360,7 @@ impl RuntimeMemoryLayout {
     /// [`Self::validate`] checks pairwise. The PE image is runtime-known and
     /// added by [`Self::validate_with_image`].
     #[must_use]
-    pub const fn regions(&self) -> [LayoutRegion; 18] {
+    pub const fn regions(&self) -> [LayoutRegion; 19] {
         [
             self.fake_api,
             self.fast_api_stub,
@@ -352,6 +375,7 @@ impl RuntimeMemoryLayout {
             self.clock_table,
             self.stack,
             self.teb_low,
+            self.peb,
             self.worker_tebs,
             self.env_data,
             self.resource_data,
@@ -501,6 +525,25 @@ const _: () = assert!(
 const _: () = assert!(
     RuntimeMemoryLayout::default().teb_low.base == wie_cpu::GS_BASE,
     "teb_low must sit at the fixed GS_BASE (primary TEB address)"
+);
+
+/// Compile-time gate: the primary TEB region is exactly one whole TEB
+/// (`TEB_PAGE_SIZE`). `PerThreadTeb::init` zero-fills that much at `GS_BASE`,
+/// and shrinking the region below it would unmap upper TEB fields that Wine
+/// DLLs read (`TlsSlots` at `0x1480`, `ReservedForOle` at `0x1758`).
+const _: () = assert!(
+    RuntimeMemoryLayout::default().teb_low.size == wie_cpu::guest_layout::TEB_PAGE_SIZE,
+    "teb_low must map a whole TEB (wie_cpu::guest_layout::TEB_PAGE_SIZE)"
+);
+
+/// Compile-time gate: the PEB page sits directly above the primary TEB, one
+/// page of its own. The session writes the PEB there and every
+/// `TEB.ProcessEnvironmentBlock` points at it; the x64 PEB only fits a page
+/// that the TEB's own fields do not share.
+const _: () = assert!(
+    RuntimeMemoryLayout::default().peb.base == wie_cpu::GS_BASE + 0x2000
+        && RuntimeMemoryLayout::default().peb.size == 0x1000,
+    "peb must be one page directly above the primary TEB (GS_BASE + 0x2000)"
 );
 
 /// Compile-time gate: the worker TEB pool must not contain the primary TEB

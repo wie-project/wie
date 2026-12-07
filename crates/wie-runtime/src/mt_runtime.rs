@@ -790,9 +790,9 @@ impl ProcessResources {
         let lock_wait_stats = Arc::clone(&self.lock_wait_stats);
         let worker_time = Arc::clone(&self.worker_time);
         let worker_teb_pool = Arc::clone(&self.worker_teb_pool);
-        // Every worker TEB points at the one process PEB, which lives in the
-        // spare upper half of the primary TEB page (see session init).
-        let peb_va = self.layout().teb_low.base.wrapping_add(0x800);
+        // Every worker TEB points at the one process PEB, which has its own
+        // page above the primary TEB (see session init).
+        let peb_va = self.layout().peb.base;
 
         for spawn in spawns {
             let tid = spawn.tid;
@@ -1587,8 +1587,7 @@ mod tests {
             "TEB.StackLimit is this worker's stack base"
         );
         assert_eq!(
-            teb_a.peb,
-            DEFAULT_LAYOUT.teb_low.base + 0x800,
+            teb_a.peb, DEFAULT_LAYOUT.peb.base,
             "every TEB points at the process PEB"
         );
         assert_eq!(teb_a.last_error, 0, "fresh TEB starts with zero last-error");
