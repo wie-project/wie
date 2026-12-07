@@ -40,12 +40,12 @@ fn from_f64x2(lanes: [f64; 2]) -> u128 {
 }
 
 fn round_f32(x: f32, mode: u8, mxcsr: u32) -> f32 {
-    let rc = if mode & 4 != 0 {
+    let rounding = if mode & 4 != 0 {
         ((mxcsr >> 13) & 3) as u8
     } else {
         mode & 3
     };
-    match rc {
+    match rounding {
         0 => x.round_ties_even(),
         1 => x.floor(),
         2 => x.ceil(),
@@ -54,12 +54,12 @@ fn round_f32(x: f32, mode: u8, mxcsr: u32) -> f32 {
 }
 
 fn round_f64(x: f64, mode: u8, mxcsr: u32) -> f64 {
-    let rc = if mode & 4 != 0 {
+    let rounding = if mode & 4 != 0 {
         ((mxcsr >> 13) & 3) as u8
     } else {
         mode & 3
     };
-    match rc {
+    match rounding {
         0 => x.round_ties_even(),
         1 => x.floor(),
         2 => x.ceil(),
@@ -671,7 +671,7 @@ fn exec_pmov_ext(
     let src_bytes = (lanes * src_bits) / 8;
     let src = read_sse_op(mem, regs, instr, 1, src_bytes)?;
     let src_mask = (1_u64 << src_bits) - 1;
-    let mut out = 0_u128;
+    let mut packed = 0_u128;
     for i in 0..lanes {
         let raw = ((src >> (i * src_bits)) as u64) & src_mask;
         let ext: u64 = if signed {
@@ -685,9 +685,9 @@ fn exec_pmov_ext(
         } else {
             (1_u64 << dst_bits) - 1
         };
-        out |= u128::from(ext & dst_mask) << (i * dst_bits);
+        packed |= u128::from(ext & dst_mask) << (i * dst_bits);
     }
-    write_sse_op(mem, regs, instr, 0, out, XMM_BYTES, false)
+    write_sse_op(mem, regs, instr, 0, packed, XMM_BYTES, false)
 }
 
 fn exec_pextr(
@@ -709,14 +709,14 @@ fn exec_pextr(
     } else {
         (1_u64 << bits) - 1
     };
-    let val = ((src >> (idx * bits)) as u64) & mask;
+    let value = ((src >> (idx * bits)) as u64) & mask;
     if instr.op0_kind() == OpKind::Memory {
         let addr = effective_address(regs, instr)?;
-        write_mem_value(mem, addr, val, bytes)
+        write_mem_value(mem, addr, value, bytes)
     } else {
         // Writing to a 32-bit/64-bit GPR zero-extends the extracted lane.
         let reg = instr.op0_register();
-        regs.set_gpr(reg.full_register().number(), val);
+        regs.set_gpr(reg.full_register().number(), value);
         Ok(())
     }
 }
@@ -747,8 +747,8 @@ fn exec_pinsr(
         (1_u128 << bits) - 1
     };
     let shift = idx * bits;
-    let out = (dst & !(mask << shift)) | ((u128::from(raw) & mask) << shift);
-    write_sse_op(mem, regs, instr, 0, out, XMM_BYTES, false)
+    let inserted = (dst & !(mask << shift)) | ((u128::from(raw) & mask) << shift);
+    write_sse_op(mem, regs, instr, 0, inserted, XMM_BYTES, false)
 }
 
 /// SSE4.2 packed string compare (`pcmpestri`/`pcmpestrm`/`pcmpistri`/`pcmpistrm`).
@@ -791,33 +791,33 @@ pub(super) fn exec_pcmpstr(
     );
     let (len_a, len_b): (usize, usize) = if explicit {
         // Explicit lengths in EAX / EDX (or RAX / RDX with REX.W), absolute value clamped to `lanes`.
-        let la = (regs.rax() as i32).unsigned_abs() as usize;
-        let lb = (regs.rdx() as i32).unsigned_abs() as usize;
-        (la.min(lanes), lb.min(lanes))
+        let raw_len_a = (regs.rax() as i32).unsigned_abs() as usize;
+        let raw_len_b = (regs.rdx() as i32).unsigned_abs() as usize;
+        (raw_len_a.min(lanes), raw_len_b.min(lanes))
     } else {
-        let mut la = lanes;
-        let mut lb = lanes;
+        let mut raw_len_a = lanes;
+        let mut raw_len_b = lanes;
         for i in 0..lanes {
-            if la == lanes && elem(a, i) == 0 {
-                la = i;
+            if raw_len_a == lanes && elem(a, i) == 0 {
+                raw_len_a = i;
             }
-            if lb == lanes && elem(b, i) == 0 {
-                lb = i;
+            if raw_len_b == lanes && elem(b, i) == 0 {
+                raw_len_b = i;
             }
         }
-        (la, lb)
+        (raw_len_a, raw_len_b)
     };
 
     // Compute IntRes1 according to aggregation mode.
-    let mut res1: u32 = 0;
+    let mut intermediate_result: u32 = 0;
     match agg {
         // Equal any
         0 => {
             for j in 0..len_b {
-                let bv = elem(b, j);
+                let b_elem = elem(b, j);
                 for i in 0..len_a {
-                    if elem(a, i) == bv {
-                        res1 |= 1 << j;
+                    if elem(a, i) == b_elem {
+                        intermediate_result |= 1 << j;
                         break;
                     }
                 }
@@ -827,10 +827,10 @@ pub(super) fn exec_pcmpstr(
         1 => {
             let pairs = len_a / 2;
             for j in 0..len_b {
-                let bv = elem(b, j);
+                let b_elem = elem(b, j);
                 for p in 0..pairs {
-                    if bv >= elem(a, 2 * p) && bv <= elem(a, 2 * p + 1) {
-                        res1 |= 1 << j;
+                    if b_elem >= elem(a, 2 * p) && b_elem <= elem(a, 2 * p + 1) {
+                        intermediate_result |= 1 << j;
                         break;
                     }
                 }
@@ -839,15 +839,15 @@ pub(super) fn exec_pcmpstr(
         // Equal each
         2 => {
             for j in 0..lanes {
-                let va = j < len_a;
-                let vb = j < len_b;
-                let eq = match (va, vb) {
+                let a_in_range = j < len_a;
+                let b_in_range = j < len_b;
+                let lanes_equal = match (a_in_range, b_in_range) {
                     (false, false) => true,
                     (true, true) => elem(a, j) == elem(b, j),
                     _ => false,
                 };
-                if eq {
-                    res1 |= 1 << j;
+                if lanes_equal {
+                    intermediate_result |= 1 << j;
                 }
             }
         }
@@ -866,7 +866,7 @@ pub(super) fn exec_pcmpstr(
                     }
                 }
                 if matched && (j < len_b || len_a == 0) {
-                    res1 |= 1 << j;
+                    intermediate_result |= 1 << j;
                 }
             }
         }
@@ -879,10 +879,10 @@ pub(super) fn exec_pcmpstr(
     } else {
         (1_u32 << len_b) - 1
     };
-    let res2 = match polarity {
-        0 | 2 => res1 & all_mask,
-        1 => (!res1) & all_mask,
-        _ => (res1 ^ valid_b_mask) & all_mask,
+    let final_result = match polarity {
+        0 | 2 => intermediate_result & all_mask,
+        1 => (!intermediate_result) & all_mask,
+        _ => (intermediate_result ^ valid_b_mask) & all_mask,
     };
 
     let returns_index = matches!(
@@ -890,33 +890,33 @@ pub(super) fn exec_pcmpstr(
         Mnemonic::Pcmpestri | Mnemonic::Pcmpistri | Mnemonic::Vpcmpestri | Mnemonic::Vpcmpistri
     );
     if returns_index {
-        let idx = if res2 == 0 {
+        let idx = if final_result == 0 {
             lanes as u64
         } else if output_sel {
-            u64::from(31 - res2.leading_zeros())
+            u64::from(31 - final_result.leading_zeros())
         } else {
-            u64::from(res2.trailing_zeros())
+            u64::from(final_result.trailing_zeros())
         };
         regs.set_rcx(idx);
     } else if output_sel {
         // Expanded byte/word mask in XMM0.
-        let mut xmm0 = 0_u128;
+        let mut expanded_mask = 0_u128;
         let width = if word { 16 } else { 8 };
         let fill = if word { 0xffff_u128 } else { 0xff_u128 };
         for i in 0..lanes {
-            if (res2 >> i) & 1 != 0 {
-                xmm0 |= fill << (i * width);
+            if (final_result >> i) & 1 != 0 {
+                expanded_mask |= fill << (i * width);
             }
         }
-        regs.set_xmm_at(0, xmm0);
+        regs.set_xmm_at(0, expanded_mask);
     } else {
-        regs.set_xmm_at(0, u128::from(res2));
+        regs.set_xmm_at(0, u128::from(final_result));
     }
 
-    regs.set_flag(Rflags::CF, res2 != 0);
+    regs.set_flag(Rflags::CF, final_result != 0);
     regs.set_flag(Rflags::ZF, len_b < lanes);
     regs.set_flag(Rflags::SF, len_a < lanes);
-    regs.set_flag(Rflags::OF, res2 & 1 != 0);
+    regs.set_flag(Rflags::OF, final_result & 1 != 0);
     regs.set_flag(Rflags::AF, false);
     regs.set_flag(Rflags::PF, false);
     // A VEX write to `xmm0` clears the upper half of `ymm0`.

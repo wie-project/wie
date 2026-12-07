@@ -1221,17 +1221,17 @@ fn exec_bmi_pdep(
     let size = op_size_bytes(instr, 0)?;
     let width_mask = regs::size_mask(size);
     let mut src = read_op(mem, regs, instr, 1)? & width_mask;
-    let mut m = read_op(mem, regs, instr, 2)? & width_mask;
-    let mut out = 0_u64;
-    while m != 0 {
-        let lowest = m.isolate_lowest_one();
+    let mut mask = read_op(mem, regs, instr, 2)? & width_mask;
+    let mut deposited = 0_u64;
+    while mask != 0 {
+        let lowest = mask.isolate_lowest_one();
         if src & 1 != 0 {
-            out |= lowest;
+            deposited |= lowest;
         }
         src >>= 1;
-        m &= m - 1;
+        mask &= mask - 1;
     }
-    write_op(mem, regs, instr, 0, out)?;
+    write_op(mem, regs, instr, 0, deposited)?;
     Ok(())
 }
 
@@ -1244,18 +1244,18 @@ fn exec_bmi_pext(
     let size = op_size_bytes(instr, 0)?;
     let width_mask = regs::size_mask(size);
     let src = read_op(mem, regs, instr, 1)? & width_mask;
-    let mut m = read_op(mem, regs, instr, 2)? & width_mask;
-    let mut out = 0_u64;
+    let mut mask = read_op(mem, regs, instr, 2)? & width_mask;
+    let mut extracted = 0_u64;
     let mut bit = 1_u64;
-    while m != 0 {
-        let lowest = m.isolate_lowest_one();
+    while mask != 0 {
+        let lowest = mask.isolate_lowest_one();
         if src & lowest != 0 {
-            out |= bit;
+            extracted |= bit;
         }
         bit <<= 1;
-        m &= m - 1;
+        mask &= mask - 1;
     }
-    write_op(mem, regs, instr, 0, out)?;
+    write_op(mem, regs, instr, 0, extracted)?;
     Ok(())
 }
 
@@ -1516,15 +1516,15 @@ fn exec_shift(
             ShiftKind::Sar => false,
             ShiftKind::Rol => ((result >> width.saturating_sub(1)) ^ (result & 1)) != 0,
             ShiftKind::Ror => {
-                let b1 = (result >> width.saturating_sub(1)) & 1;
-                let b2 = (result >> width.saturating_sub(2)) & 1;
-                b1 != b2
+                let top_bit = (result >> width.saturating_sub(1)) & 1;
+                let next_bit = (result >> width.saturating_sub(2)) & 1;
+                top_bit != next_bit
             }
             ShiftKind::Rcl => (u64::from(cf) ^ ((result >> width.saturating_sub(1)) & 1)) != 0,
             ShiftKind::Rcr => {
-                let b1 = (result >> width.saturating_sub(1)) & 1;
-                let b2 = (result >> width.saturating_sub(2)) & 1;
-                b1 != b2
+                let top_bit = (result >> width.saturating_sub(1)) & 1;
+                let next_bit = (result >> width.saturating_sub(2)) & 1;
+                top_bit != next_bit
             }
         };
         regs.set_flag(Rflags::OF, of);
@@ -1570,13 +1570,13 @@ fn exec_ret(
     regs: &mut RegFile,
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
-    let ret = pop_n(mem, regs, 8)?;
+    let return_address = pop_n(mem, regs, 8)?;
     // ret imm16: pop then add imm to RSP
     if instr.op_count() >= 1 && instr.op0_kind() == OpKind::Immediate16 {
         let imm = instr.immediate(0);
         regs.set_rsp(regs.rsp().wrapping_add(imm));
     }
-    regs.rip = ret;
+    regs.rip = return_address;
     Ok(())
 }
 
@@ -1590,9 +1590,9 @@ fn exec_xchg(
     regs: &mut RegFile,
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
-    let k0 = instr.op0_kind();
-    let k1 = instr.op1_kind();
-    if k0 != OpKind::Memory && k1 != OpKind::Memory {
+    let kind0 = instr.op0_kind();
+    let kind1 = instr.op1_kind();
+    if kind0 != OpKind::Memory && kind1 != OpKind::Memory {
         let a = read_op(mem, regs, instr, 0)?;
         let b = read_op(mem, regs, instr, 1)?;
         write_op(mem, regs, instr, 0, b)?;
@@ -1601,7 +1601,11 @@ fn exec_xchg(
     }
 
     // mem,reg / reg,mem — one atomic exchange against the memory operand.
-    let (mem_op, reg_op) = if k0 == OpKind::Memory { (0, 1) } else { (1, 0) };
+    let (mem_op, reg_op) = if kind0 == OpKind::Memory {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
     let size = op_size_bytes(instr, mem_op)?;
     let addr = effective_address(regs, instr)?;
     let mask = regs::size_mask(size);
@@ -2053,9 +2057,9 @@ fn push_n(
 
 fn pop_n(mem: &GuestMemory, regs: &mut RegFile, size: usize) -> Result<u64, StepExecError> {
     let rsp = regs.rsp();
-    let val = read_mem_value(mem, rsp, size)?;
+    let popped = read_mem_value(mem, rsp, size)?;
     regs.set_rsp(rsp.wrapping_add(u64::try_from(size).unwrap_or(8)));
-    Ok(val)
+    Ok(popped)
 }
 
 fn pop64(mem: &GuestMemory, regs: &mut RegFile) -> Result<u64, StepExecError> {
@@ -2142,7 +2146,7 @@ fn op_size_bytes(instr: &Instruction, op: u32) -> Result<usize, StepExecError> {
 }
 
 fn memory_op_size(instr: &Instruction) -> Result<usize, StepExecError> {
-    let sz = match instr.memory_size() {
+    let size = match instr.memory_size() {
         MemorySize::UInt8 | MemorySize::Int8 => 1,
         MemorySize::UInt16 | MemorySize::Int16 => 2,
         MemorySize::UInt32 | MemorySize::Int32 => 4,
@@ -2162,7 +2166,7 @@ fn memory_op_size(instr: &Instruction) -> Result<usize, StepExecError> {
             ))));
         }
     };
-    Ok(sz)
+    Ok(size)
 }
 
 pub(crate) fn effective_address(regs: &RegFile, instr: &Instruction) -> Result<u64, StepExecError> {
