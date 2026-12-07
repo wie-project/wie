@@ -4,7 +4,7 @@
 //! inside the pipeline fns, so the handlers are uniform with the stage-1 set.
 
 use super::*;
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 
 /// `void glEnableClientState(GLenum array)`.
 pub(super) fn handle_gl_enable_client_state(

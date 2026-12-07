@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 
 /// The stub's single pixel-format index (`wglChoosePixelFormat` / describe).
 const STUB_PIXEL_FORMAT: u32 = 1;

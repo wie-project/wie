@@ -3,7 +3,7 @@
 //! `render::glsl` object store.
 
 use super::*;
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, arg, read_arg};
 
 /// `GLuint glCreateShader(GLenum type)`.
 pub(super) fn handle_gl_create_shader(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -362,7 +362,7 @@ pub(super) fn handle_gl_uniform4f(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let b = read_xmm_f32(engine, 2).context("failed to read XMM2 for glUniform4f")?;
     let c = read_xmm_f32(engine, 3).context("failed to read XMM3 for glUniform4f")?;
     // The 4th float rides the stack (XMM3 holds the 3rd).
-    let d_raw = crate::d3d9::read_stack_argument(engine, 0x28, "glUniform4f v3")?;
+    let d_raw = arg(engine, 4).context("failed to read glUniform4f v3")?;
     let d = f32::from_bits(u32::try_from(d_raw & u64::from(u32::MAX)).unwrap_or(0));
     with_current_gl(|gl_ctx| {
         render::glsl::gl_uniform_set(gl_ctx, location, render::glsl::GlslVal::V4([a, b, c, d]))
