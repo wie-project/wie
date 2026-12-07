@@ -84,7 +84,7 @@ flowchart LR
 | --- | --- |
 | `wie-pe` | PE64 parse + resource parsing (dialogs, menus, strings) |
 | `wie-cpu` | Hypervisor VM translator, Cranelift JIT, iced interpreter; guest memory (mmap arenas, TLB, software perms) |
-| `wie-winapi` | Windows API handlers (KERNEL32/USER32/GDI32/D3D9/comdlg32), guest heap, bottle VFS, SEH |
+| `wie-winapi` | Windows API handlers (KERNEL32/USER32/GDI32/D3D9), guest heap, bottle VFS, SEH |
 | `wie-runtime` | `RuntimeSession`: PE load, fake-API hooks, guest stubs, the run loop, threading |
 | `wie-cli` | `inspect` / `run` / `trace`; the winit/wgpu GUI host, native dialogs |
 
