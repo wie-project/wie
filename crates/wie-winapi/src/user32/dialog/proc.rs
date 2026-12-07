@@ -5,7 +5,7 @@
 //! `WS_TABSTOP` children and Enter / Esc → `WM_COMMAND(IDOK/IDCANCEL)` to
 //! the dialog proc.
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 use anyhow::{Context, Result};
 
 use crate::OuterReturn;

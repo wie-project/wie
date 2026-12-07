@@ -13,16 +13,17 @@
 //! — the per-site tail — and hands the shared bookkeeping (depth down,
 //! activation/focus restore, owner invalidation) to [`ModalFrame::finish`].
 
+use crate::win64_args::arg;
 use anyhow::{Context, Result};
 
 use crate::OuterReturn;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::user32::{
     BS_DEFPUSHBUTTON, CreateWindowRequest, GuestCallbackRequest, HandlerContext, WM_INITDIALOG,
     WM_QUIT, WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP, WS_VISIBLE, WinApiControlSignal,
     WinApiHandlerResult, WinApiState, WindowClassIdentifier, controls::ControlClassKind,
-    create_window_record, find_window, find_window_mut, read_u64, window_client_size,
+    create_window_record, find_window, find_window_mut, window_client_size,
 };
+use crate::win64_args::{ArgReg, read_arg};
 use wie_pe::resources::{DialogItemTemplate, DialogTemplate, ItemClass};
 
 use super::template::{parse_guest_template, resolve_template};
@@ -120,11 +121,8 @@ fn read_create_dialog_args(
     let template_value = read_arg(engine, ArgReg::Rdx, api_name)?;
     let parent_handle = read_arg(engine, ArgReg::R8, api_name)?;
     let dialog_proc = read_arg(engine, ArgReg::R9, api_name)?;
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let init_param = read_u64(engine, rsp.wrapping_add(0x28))
-        .with_context(|| format!("failed to read 5th arg for {api_name}"))?;
+    let init_param =
+        arg(engine, 4).with_context(|| format!("failed to read 5th arg for {api_name}"))?;
     Ok((
         instance_handle,
         template_value,
