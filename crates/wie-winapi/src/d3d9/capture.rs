@@ -1120,6 +1120,7 @@ mod tests {
                 data: Arc::clone(&vertices),
                 locked_va: 0,
                 ref_count: 1,
+                gpu_version: 0,
             },
         );
         state.d3d9().d3d9_buffers.insert(
@@ -1133,6 +1134,7 @@ mod tests {
                 data: Arc::clone(&indices),
                 locked_va: 0,
                 ref_count: 1,
+                gpu_version: 0,
             },
         );
         (vertices, indices)
@@ -1257,6 +1259,7 @@ mod tests {
                 locked_va: 0,
                 locked_level: 0,
                 locked_rect: None,
+                gpu_version: 0,
             },
         );
         state.d3d9().d3d9_texture_bindings[0] = TEXTURE_VA;

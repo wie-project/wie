@@ -27,8 +27,9 @@ mod blend;
 mod buffer;
 pub(crate) mod capture;
 mod device;
+pub(crate) use device::gpu_target;
 mod draw;
-mod raster;
+pub(crate) mod raster;
 mod shader;
 mod texture;
 
