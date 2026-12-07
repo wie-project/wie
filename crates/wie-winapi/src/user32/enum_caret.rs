@@ -7,7 +7,7 @@
 //! fallback the dense `WinApiId` table does not cover. All handlers here are
 //! the "universal but partial" Tier-2 surface; none are hot-path APIs.
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 use std::sync::Mutex;
 
 use super::{

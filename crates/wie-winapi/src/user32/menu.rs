@@ -4,10 +4,10 @@ use super::{
     write_guest_utf16_c_string, write_typed_copy,
 };
 use crate::HandlerContext;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::MenuItemInfo;
 use crate::handles::{Hmenu, Hwnd};
 use crate::kernel32::low_u32;
+use crate::win64_args::{ArgReg, read_arg};
 use wie_pe::resources::{MenuItemTemplate, MenuTemplate};
 
 /// One fake USER32 menu: its handle and the ordered item list. A `Popup`

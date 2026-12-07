@@ -3,9 +3,9 @@ use super::{
     Context, HandlerContext, Result, TME_CANCEL, TME_HOVER, TME_LEAVE, WinApiHandlerResult,
     read_guest_bytes, with_typed_read, with_typed_write, write_guest_bytes,
 };
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::{TrackMouseEvent, WinPoint, WinRect};
 use crate::state::{MOUSE_BUTTON_SLOTS, WinApiState, mouse_button_bit};
+use crate::win64_args::{ArgReg, read_arg};
 use std::ops::Deref;
 
 /// Handles `USER32.dll!GetAsyncKeyState`.
