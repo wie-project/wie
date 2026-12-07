@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 use anyhow::{Context, Result};
 
 use super::{

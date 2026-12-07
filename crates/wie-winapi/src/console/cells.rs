@@ -10,6 +10,7 @@
 //! point takes a [`ConsoleCall`], so the compiler refuses any reach outside the
 //! console capability.
 
+use crate::win64_args::arg;
 use anyhow::Context;
 
 use crate::capability::{ConsoleAccess, ConsoleCall};
@@ -29,17 +30,6 @@ const CHAR_INFO_SIZE: usize = 4;
 
 /// Cap on a single cell operation, so a bogus length cannot allocate wildly.
 const MAX_CELLS: usize = 4 * 1024 * 1024;
-
-/// Read a stack-passed argument.
-///
-/// The Win64 ABI puts the 5th argument at `RSP + 0x28` on entry: 0x20 of shadow
-/// space plus the 8-byte return address.
-fn stack_arg(cx: &mut ConsoleCall<'_>, index: usize, api: &str) -> Result<u64> {
-    let rsp = cx.engine.read_rsp().with_context(|| format!("{api} RSP"))?;
-    let offset = 0x28_u64.saturating_add((u64::try_from(index).unwrap_or(0)).saturating_mul(8));
-    let address = crate::kernel32::checked_address(rsp, offset, api);
-    crate::kernel32::read_u64(cx.engine, address)
-}
 
 /// Resolve an output handle to a screen-buffer handle.
 ///
@@ -220,7 +210,7 @@ fn fill_console_output(
         "FillConsoleOutput length",
     )?;
     let start = Coord::from_packed(cx.engine.read_r9().context("FillConsoleOutput R9")?);
-    let written_va = stack_arg(cx, 0, api)?;
+    let written_va = arg(cx.engine, 4)?;
 
     let Some(buffer_handle) = buffer_handle_for(cx.state, handle) else {
         return ret_invalid_handle(cx, api);
@@ -348,7 +338,7 @@ fn write_console_output(cx: &mut ConsoleCall<'_>, wide: bool) -> Result<WinApiHa
     let source_va = cx.engine.read_rdx().context("WriteConsoleOutput RDX")?;
     let source_size = Coord::from_packed(cx.engine.read_r8().context("WriteConsoleOutput R8")?);
     let source_origin = Coord::from_packed(cx.engine.read_r9().context("WriteConsoleOutput R9")?);
-    let region_va = stack_arg(cx, 0, api)?;
+    let region_va = arg(cx.engine, 4)?;
 
     let Some(buffer_handle) = buffer_handle_for(cx.state, handle) else {
         return ret_invalid_handle(cx, api);
@@ -478,7 +468,7 @@ fn write_console_output_run(
         "WriteConsoleOutputRun length",
     )?;
     let start = Coord::from_packed(cx.engine.read_r9().context("WriteConsoleOutputRun R9")?);
-    let written_va = stack_arg(cx, 0, api)?;
+    let written_va = arg(cx.engine, 4)?;
 
     let Some(buffer_handle) = buffer_handle_for(cx.state, handle) else {
         return ret_invalid_handle(cx, api);
@@ -583,7 +573,7 @@ fn read_console_output_run(
         "ReadConsoleOutputRun length",
     )?;
     let start = Coord::from_packed(cx.engine.read_r9().context("ReadConsoleOutputRun R9")?);
-    let read_va = stack_arg(cx, 0, api)?;
+    let read_va = arg(cx.engine, 4)?;
 
     let Some(buffer_handle) = buffer_handle_for(cx.state, handle) else {
         return ret_invalid_handle(cx, api);
@@ -660,7 +650,7 @@ fn read_console_output(cx: &mut ConsoleCall<'_>, wide: bool) -> Result<WinApiHan
     let dest_va = cx.engine.read_rdx().context("ReadConsoleOutput RDX")?;
     let dest_size = Coord::from_packed(cx.engine.read_r8().context("ReadConsoleOutput R8")?);
     let dest_origin = Coord::from_packed(cx.engine.read_r9().context("ReadConsoleOutput R9")?);
-    let region_va = stack_arg(cx, 0, api)?;
+    let region_va = arg(cx.engine, 4)?;
 
     let Some(buffer_handle) = buffer_handle_for(cx.state, handle) else {
         return ret_invalid_handle(cx, api);
@@ -771,7 +761,7 @@ fn scroll_console_screen_buffer(
     let scroll_va = cx.engine.read_rdx().context("ScrollConsole RDX")?;
     let clip_va = cx.engine.read_r8().context("ScrollConsole R8")?;
     let destination = Coord::from_packed(cx.engine.read_r9().context("ScrollConsole R9")?);
-    let fill_va = stack_arg(cx, 0, api)?;
+    let fill_va = arg(cx.engine, 4)?;
 
     let Some(buffer_handle) = buffer_handle_for(cx.state, handle) else {
         return ret_invalid_handle(cx, api);

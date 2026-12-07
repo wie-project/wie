@@ -2,12 +2,11 @@ use anyhow::{Context, Result};
 
 use super::texture::allocate_surface_object;
 use super::{
-    D3D_OK, D3DERR_INVALIDCALL, D3DFMT_D16, D3DFMT_D24S8, DepthStencilRecord,
-    MAX_TEXTURE_DIMENSION, read_stack_argument,
+    D3D_OK, D3DERR_INVALIDCALL, D3DFMT_D16, D3DFMT_D24S8, DepthStencilRecord, MAX_TEXTURE_DIMENSION,
 };
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_memory::{write_u32 as write_guest_u32, write_u64 as write_guest_u64};
 use crate::kernel32::low_u32;
+use crate::win64_args::{ArgReg, arg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 // ── blend + depth handlers ──────────────────────────────────────────────
@@ -55,13 +54,15 @@ pub fn handle_create_depth_stencil_surface(
     let width_raw = read_arg(engine, ArgReg::Rdx, "CreateDepthStencilSurface")?;
     let height_raw = read_arg(engine, ArgReg::R8, "CreateDepthStencilSurface")?;
     let format_raw = read_arg(engine, ArgReg::R9, "CreateDepthStencilSurface")?;
-    let _multi_sample = read_stack_argument(engine, 0x28, "CreateDepthStencilSurface MultiSample")?;
+    let _multi_sample =
+        arg(engine, 4).context("failed to read CreateDepthStencilSurface MultiSample")?;
     let _multi_sample_quality =
-        read_stack_argument(engine, 0x30, "CreateDepthStencilSurface MultiSampleQuality")?;
-    let _discard = read_stack_argument(engine, 0x38, "CreateDepthStencilSurface Discard")?;
-    let pp_surface = read_stack_argument(engine, 0x40, "CreateDepthStencilSurface ppSurface")?;
+        arg(engine, 5).context("failed to read CreateDepthStencilSurface MultiSampleQuality")?;
+    let _discard = arg(engine, 6).context("failed to read CreateDepthStencilSurface Discard")?;
+    let pp_surface =
+        arg(engine, 7).context("failed to read CreateDepthStencilSurface ppSurface")?;
     let _shared_handle =
-        read_stack_argument(engine, 0x48, "CreateDepthStencilSurface pSharedHandle")?;
+        arg(engine, 8).context("failed to read CreateDepthStencilSurface pSharedHandle")?;
 
     let width = low_u32(width_raw, "CreateDepthStencilSurface width")?;
     let height = low_u32(height_raw, "CreateDepthStencilSurface height")?;
