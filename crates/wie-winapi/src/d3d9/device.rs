@@ -272,6 +272,10 @@ pub fn handle_device_release(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             // it (a published frame may still hold it, which is why the target
             // is reference-counted rather than borrowed).
             state.d3d9().d3d9_gpu_target = None;
+            // The GPU renderer's pipelines and cached GPU buffers/textures are
+            // this device's too, and its cached buffer handles name records
+            // teardown just cleared.
+            state.d3d9().d3d9_gpu_renderer = None;
         }
 
         u64::from(remaining_references)
@@ -361,11 +365,16 @@ fn clear_rects(
 /// `None` when this host has no GPU device (`crate::gpu::shared_gpu`) or the
 /// target cannot be created — the caller then keeps its CPU path, which is why
 /// `WIE_D3D9=gpu` on a host without Metal still runs.
-fn gpu_target(
+pub(crate) fn gpu_target(
     state: &mut WinApiState,
     width: u32,
     height: u32,
 ) -> Option<std::sync::Arc<crate::gpu::RenderTarget>> {
+    if state.d3d9().d3d9_gpu_disabled {
+        // An unsupported draw already moved this device to the CPU renderer
+        // (`gpu::d3d9::fall_back`); nothing may put it back on the GPU.
+        return None;
+    }
     if let Some(target) = state.d3d9().d3d9_gpu_target.as_ref()
         && target.matches(width, height)
     {
@@ -554,13 +563,15 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     let color = low_u32(color_raw, "Clear color")?;
     let color_0rgb = color & D3DCOLOR_RGB_MASK;
 
-    if clear_target && super::gpu_mode() && state.d3d9().d3d9_render_target == 0 {
+    if super::gpu_mode() && state.d3d9().d3d9_render_target == 0 && (clear_target || clear_depth) {
         // WIE_D3D9=gpu: the colour clear runs as a render pass into the
-        // device's offscreen render target, which `Present` publishes. The CPU
-        // backbuffer is deliberately not touched — it is not the frame any
-        // more, so filling it would be work nobody reads. A bound render target
-        // (`SetRenderTarget`) keeps the CPU path: those surfaces are read back
-        // through `LockRect` and are not what this phase put on the GPU.
+        // device's offscreen render target, which `Present` publishes, and the
+        // depth clear empties the depth texture the draws test against. The CPU
+        // backbuffer and the CPU depth surface are deliberately not touched —
+        // they are not the frame any more, so filling them would be work nobody
+        // reads. A bound render target (`SetRenderTarget`) keeps the CPU path:
+        // those surfaces are read back through `LockRect` and are not what this
+        // phase put on the GPU.
         let (width, height) = (
             state.d3d9().d3d9_backbuffer_width,
             state.d3d9().d3d9_backbuffer_height,
@@ -569,16 +580,21 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
             && height > 0
             && let Some(target) = gpu_target(state, width, height)
         {
-            let rects = clear_rects(engine, rects_va, rect_count);
-            target.clear(color_0rgb, &rects);
-            state.d3d9().d3d9_dirty = None;
-            tracing::debug!(
-                target: "wiegui",
-                width,
-                height,
-                rects = rects.len(),
-                "D3D9 Clear on the GPU"
-            );
+            if clear_target {
+                let rects = clear_rects(engine, rects_va, rect_count);
+                target.clear(color_0rgb, &rects);
+                state.d3d9().d3d9_dirty = None;
+                tracing::debug!(
+                    target: "wiegui",
+                    width,
+                    height,
+                    rects = rects.len(),
+                    "D3D9 Clear on the GPU"
+                );
+            }
+            if clear_depth {
+                crate::gpu::d3d9::clear_depth(state, &target, z_value);
+            }
             return ctx.finish(D3D_OK);
         }
     }

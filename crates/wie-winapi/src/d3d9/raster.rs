@@ -171,7 +171,11 @@ pub(crate) fn primitive_groups(
 
 /// Read index `index_position` from a raw index buffer (`index_size_bytes` = 2 for INDEX16, 4 for
 /// INDEX32).
-fn read_index(bytes: &[u8], index_position: usize, index_size_bytes: usize) -> Option<usize> {
+pub(crate) fn read_index(
+    bytes: &[u8],
+    index_position: usize,
+    index_size_bytes: usize,
+) -> Option<usize> {
     let start = index_position.checked_mul(index_size_bytes)?;
     let end = start.checked_add(index_size_bytes)?;
     let raw = bytes.get(start..end)?;
@@ -987,8 +991,60 @@ pub(crate) fn draw_vertex_stream_host(
     index_offset: usize,
     vertex_base: i64,
 ) -> Result<()> {
+    draw_vertex_stream_host_in(
+        state,
+        data,
+        layout,
+        stride,
+        primitive_type,
+        primitive_count,
+        indices,
+        index_offset,
+        vertex_base,
+        None,
+    )
+}
+
+/// [`draw_vertex_stream_host`] with the guest buffer object the stream came from.
+///
+/// `stream` is what lets the GPU path cache the buffer's bytes on the device
+/// (`gpu::d3d9`); the CPU path ignores it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_vertex_stream_host_in(
+    state: &mut WinApiState,
+    data: &[u8],
+    layout: &FvfLayout,
+    stride: usize,
+    primitive_type: u64,
+    primitive_count: u64,
+    indices: Option<(&[u8], usize)>,
+    index_offset: usize,
+    vertex_base: i64,
+    stream: Option<crate::gpu::d3d9::StreamTag>,
+) -> Result<()> {
     if data.is_empty() || stride == 0 {
         return Ok(());
+    }
+    // WIE_D3D9=gpu: triangles, the fixed-function state and stage-0 textures run
+    // on the GPU. `NotArmed` keeps the existing CPU path untouched; an
+    // unsupported draw moves the device back to the CPU renderer first, so the
+    // rasterizer below continues from the frame the GPU had produced.
+    if crate::d3d9::gpu_mode() {
+        let request = crate::gpu::d3d9::DrawRequest {
+            data,
+            layout: *layout,
+            stride,
+            primitive_type,
+            primitive_count,
+            indices,
+            index_offset,
+            vertex_base,
+            stream,
+        };
+        match crate::gpu::d3d9::try_draw(state, &request) {
+            crate::gpu::d3d9::GpuDraw::Handled => return Ok(()),
+            crate::gpu::d3d9::GpuDraw::NotArmed | crate::gpu::d3d9::GpuDraw::Unsupported => {}
+        }
     }
     let groups = primitive_groups(primitive_type, primitive_count)?;
     if groups.is_empty() {

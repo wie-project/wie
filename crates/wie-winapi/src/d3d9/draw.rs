@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 
 use super::buffer::BufferKind;
 use super::capture::StreamBytes;
-use super::raster::{draw_vertex_stream, draw_vertex_stream_host, primitive_vertex_count};
+use super::raster::{draw_vertex_stream, draw_vertex_stream_host_in};
 use super::{D3D_OK, D3DERR_INVALIDCALL, D3DFMT_INDEX32};
 use crate::WinApiState;
 use crate::d3d9_render::parse_fvf;
@@ -137,7 +137,6 @@ pub(super) fn draw_buffer_form_common(
             usize::try_from(stream_base).unwrap_or(usize::MAX),
         )
     };
-    let vertex_count = primitive_vertex_count(primitive_type, primitive_count).unwrap_or(0);
 
     let (index_data, index_size_bytes, index_offset, vertex_base) = match indexed {
         Some((base_vertex_index, start_index)) => {
@@ -195,12 +194,17 @@ pub(super) fn draw_buffer_form_common(
         return Ok(D3D_OK);
     }
 
-    draw_vertex_stream_host(
+    // The buffer object's identity lets the GPU path cache its bytes on the
+    // device; `stream_base` is where this draw's vertex data starts inside it.
+    let stream_tag = crate::gpu::d3d9::StreamTag {
+        handle: stream_va,
+        byte_offset: usize::try_from(stream_base).unwrap_or(usize::MAX),
+    };
+    draw_vertex_stream_host_in(
         state,
         stream.as_slice(),
         &layout,
         stride,
-        vertex_count,
         primitive_type,
         primitive_count,
         index_data
@@ -208,6 +212,7 @@ pub(super) fn draw_buffer_form_common(
             .map(|bytes| (bytes.as_slice(), index_size_bytes)),
         index_offset,
         vertex_base,
+        Some(stream_tag),
     )?;
     Ok(D3D_OK)
 }
