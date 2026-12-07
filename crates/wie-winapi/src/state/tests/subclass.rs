@@ -20,7 +20,7 @@ const GUEST_SUBCLASS: u64 = 0x0000_0000_1400_1000;
 
 /// Install a guest subclass on `hwnd` through the real SetWindowLongPtrW
 /// handler; returns the previous `GWLP_WNDPROC` value the handler reported.
-fn subclass_edit(engine: &mut IcedCpu, state: &mut WinApiState, hwnd: u64) -> u64 {
+fn install_edit_subclass(engine: &mut IcedCpu, state: &mut WinApiState, hwnd: u64) -> u64 {
     write_regs(engine, hwnd, GWLP_WNDPROC_RAW, GUEST_SUBCLASS, 0, 0);
     user32::handle_set_window_long_ptr_w(&mut HandlerContext::new(engine, default_env(), state))
         .expect("set subclass")
@@ -55,7 +55,7 @@ fn test_edit_subclass_setwindowlongptr_returns_original_and_stores() {
     // host-default marker (0) — that is what notepad's EDIT_WndProc stores
     // and passes back to CallWindowProcW.
     assert_eq!(
-        subclass_edit(&mut engine, &mut state, edit),
+        install_edit_subclass(&mut engine, &mut state, edit),
         0,
         "the original host-default marker is returned"
     );
@@ -77,7 +77,7 @@ fn test_edit_subclass_setwindowlongptr_returns_original_and_stores() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
         .expect("edit record");
     assert_eq!(window.subclass_original_wndproc, 0);
 }
@@ -87,7 +87,7 @@ fn test_edit_subclass_wm_char_bridges_to_guest_subclass_first() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let (_, edit) = push_multiline_edit(&mut state, "hello");
-    subclass_edit(&mut engine, &mut state, edit);
+    install_edit_subclass(&mut engine, &mut state, edit);
 
     // A WM_CHAR to the subclassed EDIT must bridge to the guest subclass
     // FIRST (the notepad star path) — the host default must not run, so the
@@ -128,7 +128,7 @@ fn test_edit_subclass_wm_keydown_bridges_to_guest_subclass_first() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let (_, edit) = push_multiline_edit(&mut state, "hello");
-    subclass_edit(&mut engine, &mut state, edit);
+    install_edit_subclass(&mut engine, &mut state, edit);
 
     // Arrow-key navigation (the status-bar Ln/Col path) also reaches the
     // subclass before the host sees it.
@@ -154,8 +154,8 @@ fn test_edit_subclass_wm_keydown_bridges_to_guest_subclass_first() {
         ),
         "WM_KEYDOWN must bridge to the guest subclass, got {signal:?}"
     );
-    let caret = control_ui(&state, edit);
-    assert_eq!(caret.caret, 0, "the host caret move must not run");
+    let control = control_ui(&state, edit);
+    assert_eq!(control.caret, 0, "the host caret move must not run");
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn test_edit_subclass_send_bridges_to_the_subclass_first() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let (_, edit) = push_multiline_edit(&mut state, "ab\ncd");
-    subclass_edit(&mut engine, &mut state, edit);
+    install_edit_subclass(&mut engine, &mut state, edit);
 
     // A SEND to a subclassed control enters the subclass proc, exactly as a
     // posted message does: subclassing REPLACES the window proc, so every
@@ -209,23 +209,21 @@ fn test_edit_subclass_send_bridges_to_the_subclass_first() {
     // edit handle.
     let mut stock_engine = test_engine();
     let mut stock_state = default_winapi_state();
-    let (_, stock) = push_multiline_edit(&mut stock_state, "ab\ncd");
+    let (_, stock_edit) = push_multiline_edit(&mut stock_state, "ab\ncd");
     write_regs(
         &mut stock_engine,
-        stock,
+        stock_edit,
         u64::from(crate::user32::EM_GETLINECOUNT),
         0,
         0,
         0,
     );
-    let lines = crate::user32::message::handle_send_message_w(&mut HandlerContext::new(
-        &mut stock_engine,
-        default_env(),
-        &mut stock_state,
-    ))
+    let send_message_result = crate::user32::message::handle_send_message_w(
+        &mut HandlerContext::new(&mut stock_engine, default_env(), &mut stock_state),
+    )
     .expect("a stock control is dispatched in-process");
     assert_eq!(
-        lines.return_value, 2,
+        send_message_result.return_value, 2,
         "SendMessageW returns the host control dispatch's LRESULT"
     );
 }
@@ -251,7 +249,7 @@ fn test_edit_subclass_callwindowproc_runs_host_default_dispatch() {
     .expect("setfont handled")
     .expect("some result");
 
-    subclass_edit(&mut engine, &mut state, edit);
+    install_edit_subclass(&mut engine, &mut state, edit);
 
     // The subclass's CallWindowProcW(hEdit, <original marker>, WM_GETFONT)
     // runs the HOST default control dispatch and returns its LRESULT.
@@ -304,7 +302,7 @@ fn test_edit_unsubclass_restores_host_dispatch() {
     let mut state = default_winapi_state();
     let (_, edit) = push_multiline_edit(&mut state, "hello");
 
-    assert_eq!(subclass_edit(&mut engine, &mut state, edit), 0);
+    assert_eq!(install_edit_subclass(&mut engine, &mut state, edit), 0);
     let result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,

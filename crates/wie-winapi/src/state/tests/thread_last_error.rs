@@ -17,28 +17,34 @@ use wie_cpu::guest_layout::{TEB_LAST_ERROR_OFFSET, TEB_LAST_ERROR_VA};
 /// `GS_BASE` (the last-error slot lives at `GS_BASE + 0x68`) needs an explicit
 /// map for the publication helpers to reach it.
 fn engine_with_teb() -> IcedCpu {
-    let mut cpu = test_engine();
-    cpu.mem_map(wie_cpu::GS_BASE, 0x1000, wie_cpu::RwxPerms::ALL)
+    let mut engine = test_engine();
+    engine
+        .mem_map(wie_cpu::GS_BASE, 0x1000, wie_cpu::RwxPerms::ALL)
         .expect("map primary guest TEB page");
-    cpu
+    engine
 }
 
 /// An engine bound to a PRIVATE TEB page at `teb_va` — the exact binding a
 /// worker gets at spawn (`PerThreadTeb` page + `CpuEngine::set_gs_base`).
 fn engine_bound_to(teb_va: u64) -> IcedCpu {
-    let mut cpu = test_engine();
-    cpu.mem_map(teb_va, 0x1000, wie_cpu::RwxPerms::ALL)
+    let mut engine = test_engine();
+    engine
+        .mem_map(teb_va, 0x1000, wie_cpu::RwxPerms::ALL)
         .expect("map worker guest TEB page");
-    cpu.set_gs_base(teb_va);
-    cpu
+    engine.set_gs_base(teb_va);
+    engine
 }
 
 /// Read the last-error slot of the TEB page THIS engine is bound to.
-fn read_teb_last_error(cpu: &mut IcedCpu) -> u32 {
-    let mut bytes = [0_u8; 4];
-    cpu.mem_read(cpu.gs_base() + TEB_LAST_ERROR_OFFSET, &mut bytes)
+fn read_teb_last_error(engine: &mut IcedCpu) -> u32 {
+    let mut last_error_bytes = [0_u8; 4];
+    engine
+        .mem_read(
+            engine.gs_base() + TEB_LAST_ERROR_OFFSET,
+            &mut last_error_bytes,
+        )
         .expect("read engine TEB last-error slot");
-    u32::from_le_bytes(bytes)
+    u32::from_le_bytes(last_error_bytes)
 }
 
 /// Host-side isolation of the per-thread slots: each `GuestThread` keeps its
@@ -191,13 +197,13 @@ fn set_last_error_handler_publishes_for_the_active_thread() {
     assert_eq!(state.kernel.threads.active.last_error, 456);
 
     // The engine TEB slot and the active slot now feed the GetLastError handler.
-    let r = kernel32::handle_get_last_error(&mut HandlerContext::new(
+    let get_last_error_result = kernel32::handle_get_last_error(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetLastError");
-    assert_eq!(r.return_value, 456);
+    assert_eq!(get_last_error_result.return_value, 456);
 }
 
 /// Handler error propagation: a failing handler writes `process.last_error`;
@@ -226,11 +232,11 @@ fn handler_error_propagates_to_the_active_engine_teb() {
     assert_eq!(state.kernel.threads.active.last_error, 6);
 
     // And the per-thread slot feeds the next GetLastError dispatch.
-    let r = kernel32::handle_get_last_error(&mut HandlerContext::new(
+    let get_last_error_result = kernel32::handle_get_last_error(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetLastError");
-    assert_eq!(r.return_value, 6);
+    assert_eq!(get_last_error_result.return_value, 6);
 }
