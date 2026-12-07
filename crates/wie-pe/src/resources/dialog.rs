@@ -1,10 +1,14 @@
 //! `RT_DIALOG` template parsing.
 //!
-//! Parses the standard `DLGTEMPLATE`/`DLGITEMTEMPLATE` layouts (winuser.h),
-//! skips `DLGTEMPLATEEX`, and converts dialog units to pixels. Also owns the
-//! template structs shared by the whole resource module (`PixelRect`,
-//! `ItemClass`) and the dialog field decoders (`parse_item_class`,
-//! `read_optional_text`).
+//! Parses both the standard `DLGTEMPLATE`/`DLGITEMTEMPLATE` layouts
+//! (winuser.h) and the extended `DLGTEMPLATEEX`/`DLGITEMTEMPLATEEX` pair, and
+//! converts dialog units to pixels. Also owns the template structs shared by
+//! the whole resource module (`PixelRect`, `ItemClass`) and the dialog field
+//! decoders (`parse_item_class`, `read_optional_text`).
+//!
+//! [`parse_dialog_template`] is public because `user32!CreateDialogIndirectParam`
+//! hands a template that lives in *guest memory*, not in a mapped image: the
+//! same byte layout, reached through a pointer instead of the resource tree.
 
 use crate::PeSectionMap;
 
@@ -197,11 +201,11 @@ pub fn parse_dialogs(image: &[u8], sections: &[PeSectionMap]) -> Vec<DialogTempl
 /// extended `DLGTEMPLATEEX` (`dlgVer=1`, signature `0xFFFF` — the format
 /// `DIALOGEX`/`windres` emit). Malformed templates (items running past the
 /// byte slice) are treated as absent.
-pub(crate) fn parse_dialog_template(
-    template_id: u16,
-    lang: u16,
-    bytes: &[u8],
-) -> Option<DialogTemplate> {
+///
+/// The bytes are the same whether they come from a mapped `.rsrc` section or
+/// from guest memory behind `CreateDialogIndirectParam`'s `lpTemplate`; only
+/// `template_id`/`lang` are resource-tree metadata (0 for a raw template).
+pub fn parse_dialog_template(template_id: u16, lang: u16, bytes: &[u8]) -> Option<DialogTemplate> {
     let word0 = read_u16_at(bytes, 0)?;
     let word1 = read_u16_at(bytes, 2)?;
 
@@ -725,6 +729,79 @@ mod tests {
         assert_eq!(item.title, "");
         assert_eq!((item.x, item.y, item.cx, item.cy), (5, 5, 50, 14));
         assert_eq!(item.pixel_rect.cx, 100);
+    }
+
+    /// A `DS_SHELLFONT` `DIALOGEX` blob — the form Wine's own resources use:
+    /// the style carries `DS_SHELLFONT` (DS_SETFONT | DS_FSHELL) rather than
+    /// bare `DS_SETFONT`, so the parser has to test the bit, not the value, and
+    /// the extended font block is `pointSize, weight, italic, charset` before
+    /// the face. Items are DWORD-aligned between the font block and each other.
+    #[test]
+    fn parses_shellfont_dialogex_blob() {
+        let mut b = Vec::new();
+        put_u16(&mut b, 1); // dlgVer
+        put_u16(&mut b, 0xFFFF); // signature
+        put_u32(&mut b, 0); // helpID
+        put_u32(&mut b, 0x0001_0100); // exStyle: WS_EX_LEFT | WS_EX_WINDOWEDGE
+        put_u32(&mut b, 0x1044_00C0); // WS_POPUP|WS_CAPTION|DS_MODALFRAME|DS_SHELLFONT
+        put_u16(&mut b, 2); // cDlgItems
+        put_u16(&mut b, 36);
+        put_u16(&mut b, 24);
+        put_u16(&mut b, 276);
+        put_u16(&mut b, 62);
+        put_u16(&mut b, 0); // menu: absent
+        put_u16(&mut b, 0); // class: absent (ordinal 0 = the dialog class)
+        put_utf16(&mut b, "Find");
+        put_u16(&mut b, 8); // pointSize
+        put_u16(&mut b, 400); // weight: FW_NORMAL
+        put_u16(&mut b, 0x0100); // italic = 0, charset = DEFAULT_CHARSET
+        put_utf16(&mut b, "MS Shell Dlg");
+        while b.len() & 3 != 0 {
+            b.push(0);
+        }
+        // Item 1: STATIC label, id 0xFFFF, class ordinal 0x82.
+        put_u32(&mut b, 0); // helpID
+        put_u32(&mut b, 0); // exStyle
+        put_u32(&mut b, 0x5002_0000); // WS_CHILD|WS_VISIBLE|SS_LEFT
+        put_u16(&mut b, 5);
+        put_u16(&mut b, 6);
+        put_u16(&mut b, 90);
+        put_u16(&mut b, 9);
+        put_u32(&mut b, 0xFFFF); // DWORD id
+        put_u16(&mut b, 0xFFFF);
+        put_u16(&mut b, 0x0082); // STATIC
+        put_utf16(&mut b, "Find What:");
+        put_u16(&mut b, 0); // creation data size
+        while b.len() & 3 != 0 {
+            b.push(0);
+        }
+        // Item 2: EDIT field, id 0x480, class ordinal 0x81.
+        put_u32(&mut b, 0); // helpID
+        put_u32(&mut b, 0); // exStyle
+        put_u32(&mut b, 0x5083_0080); // WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL
+        put_u16(&mut b, 5);
+        put_u16(&mut b, 17);
+        put_u16(&mut b, 200);
+        put_u16(&mut b, 14);
+        put_u32(&mut b, 0x480); // DWORD id
+        put_u16(&mut b, 0xFFFF);
+        put_u16(&mut b, 0x0081); // EDIT
+        put_utf16(&mut b, "");
+        put_u16(&mut b, 0); // creation data size
+
+        let t = parse_dialog_template(0, 0, &b).expect("shellfont template");
+        assert_eq!(t.style, 0x1044_00C0);
+        assert_eq!(t.ex_style, 0x0001_0100);
+        assert_eq!((t.x, t.y, t.cx, t.cy), (36, 24, 276, 62));
+        assert_eq!(t.title, "Find");
+        // DS_SHELLFONT still implies a font block.
+        assert_eq!(t.font_point, Some(8));
+        assert_eq!(t.font_face.as_deref(), Some("MS Shell Dlg"));
+        assert_eq!(t.items.len(), 2);
+        assert_eq!(t.items[0].class, ItemClass::Static);
+        assert_eq!(t.items[0].title, "Find What:");
+        assert_eq!(t.items[1].class, ItemClass::Edit);
+        assert_eq!(t.items[1].id, 0x480);
     }
 
     #[test]

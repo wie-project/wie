@@ -174,6 +174,105 @@ fn truncated_resource_tree_is_not_fatal() {
     assert!(wie_pe::resources::parse_dialogs(&image, &sections).is_empty());
 }
 
+/// A real, third-party `.rsrc`: the `RT_DIALOG` templates out of Wine's PE
+/// `comdlg32.dll` (fetched into the gitignored `guest-dlls/wine/`, so the test
+/// skips when it is absent).
+///
+/// Wine builds its common dialogs from these bytes at run time
+/// (`FindResourceW`+`LockResource` then `CreateDialogIndirectParam`), which
+/// makes them the shape the host has to parse: `DS_SHELLFONT`, a font block,
+/// ordinal control classes (0x80 BUTTON / 0x81 EDIT / 0x82 STATIC), and one
+/// template per language at every id. The Find dialog (id 1540) is the one
+/// `FindTextW` hands to `CreateDialogIndirectParamA`.
+#[test]
+fn parses_wine_comdlg32_dialog_templates() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guest-dlls/wine/comdlg32.dll");
+    let Ok(bytes) = std::fs::read(&path) else {
+        eprintln!(
+            "SKIP parses_wine_comdlg32_dialog_templates: {} is absent \
+             (guest DLLs are fetched, not checked in)",
+            path.display()
+        );
+        return;
+    };
+    let Ok(plan) = wie_pe::pe_map_plan_from_bytes(&bytes) else {
+        eprintln!("SKIP parses_wine_comdlg32_dialog_templates: not a PE");
+        return;
+    };
+    let dialogs = wie_pe::resources::parse_dialogs(&bytes, &plan.sections);
+    // One template per (id, language): the file carries ~45 languages for each
+    // of its 14 dialogs.
+    assert!(
+        dialogs.len() > 20,
+        "expected every language block of comdlg32's RT_DIALOG table, got {}",
+        dialogs.len()
+    );
+
+    // The named templates (CHOOSE_COLOR, OPEN_FILE, …) have no numeric id.
+    // CHOOSE_COLOR is the widest at 27 controls, so a parsed named template
+    // with 27 items proves the named branch of the tree walk works.
+    assert!(
+        dialogs
+            .iter()
+            .any(|dialog| dialog.name == 0 && dialog.items.len() == 27),
+        "a named template (CHOOSE_COLOR, 27 controls) must parse"
+    );
+
+    // The Find dialog as `FindTextW` loads it: id 1540, en-US block (the
+    // neutral 0x0001 block right next to it carries a translated copy, which is
+    // why the language, not the caption, selects it).
+    let find = dialogs
+        .iter()
+        .find(|dialog| dialog.name == 1540 && dialog.lang == 0x0409)
+        .unwrap_or_else(|| {
+            panic!(
+                "template 1540 must have an en-US block; ids present: {:?}",
+                dialogs.iter().map(|dialog| dialog.name).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(find.title, "Find");
+    assert_eq!(find.items.len(), 10, "the Find dialog's control count");
+    assert_eq!(
+        (find.x, find.y, find.cx, find.cy),
+        (36, 24, 276, 62),
+        "the Find dialog rect in dialog units"
+    );
+    assert_eq!(
+        find.pixel_rect,
+        PixelRect {
+            x: 72,
+            y: 48,
+            cx: 552,
+            cy: 124,
+        },
+        "DLUs convert at 2 px per unit"
+    );
+    assert_eq!(find.font_point, Some(8));
+    assert_eq!(find.font_face.as_deref(), Some("MS Shell Dlg"));
+    // DS_SHELLFONT | WS_POPUP | WS_CAPTION | DS_MODALFRAME.
+    assert_eq!(find.style, 0x80C8_00C0);
+
+    // Ordinal classes: STATIC label, EDIT field, then eight BUTTONs.
+    assert_eq!(find.items[0].class, ItemClass::Static);
+    assert_eq!(find.items[0].title, "Fi&nd What:");
+    assert_eq!(find.items[1].class, ItemClass::Edit);
+    assert_eq!(
+        find.items
+            .iter()
+            .filter(|item| item.class == ItemClass::Button)
+            .count(),
+        8,
+        "the Find dialog's button count"
+    );
+    // The Cancel button's control id, the one a caller ends the dialog with.
+    assert!(
+        find.items
+            .iter()
+            .any(|item| item.class == ItemClass::Button && item.id == 2),
+        "the Find dialog carries an id-2 (IDCANCEL) button"
+    );
+}
+
 /// Sanity-check the fixture toolchain path used by `parses_windres_dialog_fixture`.
 #[test]
 fn fixture_sources_are_present() {
