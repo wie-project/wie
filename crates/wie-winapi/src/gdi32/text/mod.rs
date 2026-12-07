@@ -1267,7 +1267,7 @@ mod tests {
     }
 
     /// LIVE-symptom repro: ChooseFontW toggling Strikeout/Underline writes
-    /// the LOGFONT flags (the comdlg32 write-back tests prove that seam), but
+    /// the LOGFONT flags (the GDI font-selection tests prove that seam), but
     /// the drawn text showed NO effect. The broken seam is the render path:
     /// CreateFontIndirectW must capture `lfUnderline`/`lfStrikeOut` into the
     /// font record, the FontKey must carry them, and the rasterizer must
