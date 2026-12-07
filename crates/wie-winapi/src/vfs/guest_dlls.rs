@@ -37,6 +37,90 @@ const DEFAULT_BASE_URL: &str = "https://github.com/wie-project/wie/releases/down
 /// `guest-dlls/wine` folder; the release must carry those exact bytes.
 pub const GUEST_DLLS: &[GuestDll] = &[
     dll(
+        "bcrypt.dll",
+        157_145,
+        "5cfaa146f7f0f22e95c2f2ff225c791d815892708d6c3b63bd96ac3d2d0e6ead",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "bcryptprimitives.dll",
+        41_321,
+        "52c6110e579627bd1fe095a4b66143d0ba57ed37d7409340c4815341c00cd340",
+        &[],
+    ),
+    dll(
+        "cabinet.dll",
+        166_405,
+        "da6cb0f581a7ce665f51d0096accf804adc6822a2c66365bbc9b42ee18b9c05b",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "combase.dll",
+        736_280,
+        "adb100777221f9b9558b6bebcd8f3337ce374d817262d64bd7c1db2b94b96d4d",
+        &["ole32.dll", "rpcrt4.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "comctl32.dll",
+        1_631_344,
+        "97d90c494f67ec565158b2e679645f57638b3626493cd523cd220daed39a0890",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "comdlg32.dll",
+        1_459_448,
+        "a53d063765b639322908a2710a07d3bade127da8eb3f7a4185449ac20c0b8e92",
+        &["comctl32.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "coml2.dll",
+        333_606,
+        "821578b5fefebfeea14e02e4bde0823784197001943d57cbc7eab409ba4b05e7",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "concrt140.dll",
+        309_962,
+        "201e05793d04d63d6bbba2acd968e5355d9ab21660a3cef6cd59c8ae6266d6f2",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "crypt32.dll",
+        1_151_533,
+        "e880fe69b3b242ac81e345899f39b29eaab8d7dee89e9fd4e7c9443c1666c9ee",
+        &["bcrypt.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "dbghelp.dll",
+        752_728,
+        "aa83a790c6ebfc8b09ae70a0e5252ce492ee5ec56c35e7b76646b6697631bb16",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "dwmapi.dll",
+        86_686,
+        "63a6549beb890ef44b89dac12dd0768f92f0ad962cb335c434d00e92123ab3de",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "hid.dll",
+        95_591,
+        "0c99fd0bc74fcb2dcdce3f6605f65dc25018756c8055b903e718f4ad11c76df7",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "imagehlp.dll",
+        136_459,
+        "e8dca8ccd96b6bf9b926f4969f185de18405dee1c52dddb8cf4fcadd83044462",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "msimg32.dll",
+        51_383,
+        "c58ca76959d421faebd6d66b99c8952908a11a8b928078091831abf8e4d9eb09",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "msvcp100.dll",
         1_637_652,
         "0062b9600861a32a8e61570953f15d1e15fc9083196ec4012d719a16cd529ebf",
@@ -59,6 +143,30 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         1_719_200,
         "82b9745e9db42e808472d08dd65825ff054949a3673659e26b8bf2e215c2eb3f",
         &["ucrtbase.dll", "vcruntime140.dll"],
+    ),
+    dll(
+        "msvcp140_1.dll",
+        64_826,
+        "c2ab049fe411b98e39660ebc0d4d465450dc71d7e18638a18e374b639ffafebb",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "msvcp140_2.dll",
+        55_178,
+        "51f2305e3c92a60b9d730234a882ae7d7e3e327f7d66bce9ba9b1de12f680226",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "msvcp140_atomic_wait.dll",
+        75_246,
+        "68a968473cb0a99878cd47d63e17c9bd10c7b7d33ea42406d152933292c428c3",
+        &["msvcp140.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "msvcp140_codecvt_ids.dll",
+        32_174,
+        "ac72b4e2dd9c9486a35643a3df32350f3d081bc0609ead35d946be91dd5f4fdf",
+        &[],
     ),
     dll(
         "msvcp71.dll",
@@ -97,10 +205,77 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &[],
     ),
     dll(
+        "ole32.dll",
+        1_432_036,
+        "0f1dbf032c4ebb0e56c8738c08746eb1180b063acf3c143d82b9664043774c32",
+        &["combase.dll", "coml2.dll", "rpcrt4.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "oleaut32.dll",
+        1_231_121,
+        "e08de6112998d6716759978b11b0f29492e93cc58eb2e973e748ee4e683ba710",
+        &["ole32.dll", "rpcrt4.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "propsys.dll",
+        451_242,
+        "144b70e22f5933353d8194024c238a0be62e6c575be4c867299835cad52f3532",
+        &["ole32.dll", "oleaut32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "rpcrt4.dll",
+        1_137_446,
+        "ca75126d81fd501c7a73b8204472f083b69a262434b9f3c7d764b1a5e464608a",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "shcore.dll",
+        183_960,
+        "09e7b522c0c0fc451d4f1db004e629126412bf00d6afc2c3cc005782d98d6583",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "shell32.dll",
+        10_541_327,
+        "e8c673d07d1d1c41fddd6f3854290ceef5589bc2be7bc6c7ae32da65a69031f5",
+        &["shlwapi.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "shlwapi.dll",
+        819_658,
+        "84ff72f423b943afa1e42b771e31ccf1936025b142949b29b4d56df486593312",
+        &["shcore.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "ucrtbase.dll",
         1_418_926,
         "47c13acd81b3c1d80e0a36c6b295e7f52ac238a31f0ad70b09bc015d4e707ef8",
         &[],
+    ),
+    dll(
+        "urlmon.dll",
+        1_022_623,
+        "1ac1c807a545025897bc6da9b5261ed5e886077cc6d239f9a414f6c560473f3e",
+        &[
+            "ole32.dll",
+            "oleaut32.dll",
+            "rpcrt4.dll",
+            "shell32.dll",
+            "shlwapi.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "uxtheme.dll",
+        334_388,
+        "b990bfc09bef108246d278d9876ed731c061ad773767ea150c72b99230fc5d6e",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "vcomp140.dll",
+        118_774,
+        "4ac4e12739f269e6c45b4ba0adccae55efdf27d5dd66d8d3e232428b5622c7da",
+        &["ucrtbase.dll"],
     ),
     dll(
         "vcruntime140.dll",
@@ -113,6 +288,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         85_602,
         "0b6960a8386921b2708b48b3dc2f4ddc778ff983e7f41b4c0c5e63a3a3615412",
         &["ucrtbase.dll", "vcruntime140.dll"],
+    ),
+    dll(
+        "version.dll",
+        76_253,
+        "cc5eb16249370f21a4d57372b258518386b60aa5b37455d779d64fb5fae5d296",
+        &["ucrtbase.dll"],
     ),
 ];
 

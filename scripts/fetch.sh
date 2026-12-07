@@ -31,6 +31,15 @@ FREEDOOM_VERSION=0.13.0
 WINE_VERSION=11.0.0.0~bookworm-1
 WINE_SHA256=e9c3d15171cd8d3bb164d742cdab7af43c0159dd8a91cd7ef237c7e5c8259675
 WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
+  concrt140 msvcp140_1 msvcp140_2 msvcp140_atomic_wait msvcp140_codecvt_ids
+  vcomp140
+  msimg32 hid cabinet version bcrypt bcryptprimitives dwmapi
+  shcore shlwapi
+  rpcrt4 coml2 combase propsys oleaut32 ole32
+  comctl32 comdlg32
+  urlmon uxtheme shell32
+  dbghelp imagehlp
+  crypt32
   msvcr71 msvcp71 msvcr100 msvcp100 msvcr110 msvcp110 msvcr120 msvcp120)
 
 usage() {
