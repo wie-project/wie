@@ -156,6 +156,16 @@ pub struct D3D9State {
     pub(crate) d3d9_capture_rt_seen: ahash::HashSet<u64>,
     /// Depth-stencil surfaces the render thread holds a copy of.
     pub(crate) d3d9_capture_depth_seen: ahash::HashSet<u64>,
+    // ── GPU render path (`WIE_D3D9=gpu`, `crate::gpu`) ────────────────────
+    /// This device's offscreen render target, when the GPU path is armed.
+    ///
+    /// `None` on the CPU path (the default) and until the first `Clear`/
+    /// `Present` creates it. Held here rather than in a per-window registry
+    /// because a D3D9 device renders into exactly one window
+    /// (`d3d9_present_hwnd`), so the device's target IS that window's target;
+    /// a published frame clones the `Arc`, so a frame outlives a device
+    /// release without keeping the device alive.
+    pub(crate) d3d9_gpu_target: Option<std::sync::Arc<crate::gpu::RenderTarget>>,
 }
 
 impl Default for D3D9State {
@@ -213,6 +223,7 @@ impl Default for D3D9State {
             d3d9_capture_emu_dirty_rt: ahash::HashSet::default(),
             d3d9_capture_rt_seen: ahash::HashSet::default(),
             d3d9_capture_depth_seen: ahash::HashSet::default(),
+            d3d9_gpu_target: None,
         }
     }
 }

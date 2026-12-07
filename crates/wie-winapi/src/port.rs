@@ -215,6 +215,15 @@ pub use crate::present::{
     MirrorWindow, PresentChannel, SurfaceFrame, frame_timing_enabled, set_frame_timing_enabled,
     spawn_capture_streamer,
 };
+// The GPU device and the offscreen render targets guest renderers draw into
+// (`WIE_D3D9=gpu`, phase 3/4). Published because the device is process-wide and
+// the host presenter must present on the SAME one: `SharedGpu` builds its
+// surface, its blit pipeline and its bind groups on `shared_gpu()`'s device
+// instead of creating a second `MTLDevice`, and a GPU frame is a
+// `RenderTarget` the presenter samples directly. `wgpu` is a real dependency of
+// this crate's `gpu` module, so the types the host names (`RenderTarget`,
+// `GpuDevice`) are the same crate version its own gated `wgpu` edge unifies to.
+pub use crate::gpu::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
 pub use crate::state::{
     FileDialogFilter, FileDialogPick, FileDialogRequest, MessageQueueIdlePolicy, PrintJobBridge,
     QueuedWindowMessage, WindowFlags, WindowRecord,

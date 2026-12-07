@@ -950,6 +950,7 @@ mod tests {
             background_color: 0x00FF_FFFF,
             region: None,
             generation: 0,
+            gpu: None,
         }
     }
 
