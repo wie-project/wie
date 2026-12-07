@@ -21,8 +21,8 @@
 
 use anyhow::Result;
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_string::{encode_cp1252, read_ansi_lossy, read_utf16_lossy, write_utf16_units};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// Cap for a guest path argument, in units. Same 32 KiB window the `Path*`

@@ -19,9 +19,9 @@ use super::{
     WM_SYSKEYDOWN, WinApiHandlerResult, WinApiState, make_command_wparam, with_typed_read,
 };
 use crate::HandlerContext;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::handles::{Haccel, Hwnd};
 use crate::state::KeyboardState;
+use crate::win64_args::{ArgReg, read_arg};
 use wie_pe::resources::AccelEntry;
 
 /// `ACCEL` `fFlags` bits (winuser.h).

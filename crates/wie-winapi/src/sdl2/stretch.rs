@@ -54,8 +54,8 @@ use anyhow::{Context, Result};
 use wie_cpu::CpuEngine;
 
 use super::surface::{Rect, Surface, read_format, read_rect, read_surface};
-use super::{Decline, arg, declined, note_decline, note_shadow_shadowed};
-use crate::gdi32::ArgReg;
+use super::{Decline, declined, note_decline, note_shadow_shadowed};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// A resolved nearest-neighbour stretch: everything the loop needs, already
@@ -416,10 +416,10 @@ fn gather_row_into(
 /// SDL_Surface *dst, const SDL_Rect *dstrect)`.
 pub(crate) fn handle_soft_stretch(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let src_va = arg(engine, ArgReg::Rcx, "SDL_SoftStretch")?;
-    let srcrect_va = arg(engine, ArgReg::Rdx, "SDL_SoftStretch")?;
-    let dst_va = arg(engine, ArgReg::R8, "SDL_SoftStretch")?;
-    let dstrect_va = arg(engine, ArgReg::R9, "SDL_SoftStretch")?;
+    let src_va = read_arg(engine, ArgReg::Rcx, "SDL_SoftStretch")?;
+    let srcrect_va = read_arg(engine, ArgReg::Rdx, "SDL_SoftStretch")?;
+    let dst_va = read_arg(engine, ArgReg::R8, "SDL_SoftStretch")?;
+    let dstrect_va = read_arg(engine, ArgReg::R9, "SDL_SoftStretch")?;
     let Some(src) = read_surface(engine, src_va)? else {
         note_decline(Decline::NullArgument);
         return declined(ctx, "SDL_SoftStretch");
