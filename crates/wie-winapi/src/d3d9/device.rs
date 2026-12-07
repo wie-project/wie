@@ -19,7 +19,7 @@ use super::raster::{
 use super::{
     D3D_OK, D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DERR_INVALIDCALL, D3DFMT_INDEX16, D3DFMT_INDEX32,
     D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, IDIRECT3D9_OBJECT_OFFSET,
-    IDIRECT3DDEVICE9_OBJECT_OFFSET, MAX_TEXTURE_DIMENSION, read_stack_argument,
+    IDIRECT3DDEVICE9_OBJECT_OFFSET, MAX_TEXTURE_DIMENSION,
 };
 use crate::d3d9_render::{
     D3DCOLOR_RGB_MASK, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHAFUNC, D3DRS_ALPHAREF,
@@ -32,9 +32,9 @@ use crate::d3d9_render::{
     D3dCmpFunc, D3dZBufferType, RenderState, TextureStageState, mat4_mul, parse_fvf,
 };
 use crate::fake_va::D3d9Iface;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_memory::{write_u32 as write_guest_u32, write_u64 as write_guest_u64};
 use crate::kernel32::low_u32;
+use crate::win64_args::{ArgReg, arg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 /// Handles `IDirect3DDevice9::SetFVF`.
@@ -435,9 +435,9 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     let count_raw = read_arg(engine, ArgReg::Rdx, "IDirect3DDevice9::Clear")?;
     let rects_va = read_arg(engine, ArgReg::R8, "IDirect3DDevice9::Clear")?;
     let flags_raw = read_arg(engine, ArgReg::R9, "IDirect3DDevice9::Clear")?;
-    let color_raw = read_stack_argument(engine, 0x28, "IDirect3DDevice9::Clear Color")?;
-    let z_raw = read_stack_argument(engine, 0x30, "IDirect3DDevice9::Clear Z")?;
-    let _stencil = read_stack_argument(engine, 0x38, "IDirect3DDevice9::Clear Stencil")?;
+    let color_raw = arg(engine, 4).context("failed to read IDirect3DDevice9::Clear Color")?;
+    let z_raw = arg(engine, 5).context("failed to read IDirect3DDevice9::Clear Z")?;
+    let _stencil = arg(engine, 6).context("failed to read IDirect3DDevice9::Clear Stencil")?;
 
     let flags = low_u32(flags_raw, "IDirect3DDevice9::Clear flags")?;
     let clear_target = flags & D3DCLEAR_TARGET != 0;
@@ -858,7 +858,8 @@ pub fn handle_draw_primitive_up(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let primitive_type = read_arg(engine, ArgReg::Rdx, "DrawPrimitiveUP")?;
     let primitive_count = read_arg(engine, ArgReg::R8, "DrawPrimitiveUP")?;
     let data_va = read_arg(engine, ArgReg::R9, "DrawPrimitiveUP")?;
-    let stride_raw = read_stack_argument(engine, 0x28, "DrawPrimitiveUP VertexStreamZeroStride")?;
+    let stride_raw =
+        arg(engine, 4).context("failed to read DrawPrimitiveUP VertexStreamZeroStride")?;
 
     let vertex_count = primitive_vertex_count(primitive_type, primitive_count).unwrap_or(0);
     let return_value = handle_draw_up_common(
@@ -886,17 +887,14 @@ pub fn handle_draw_indexed_primitive_up(
     let _min_vertex_index = read_arg(engine, ArgReg::R8, "DrawIndexedPrimitiveUP")?;
     let num_vertices_raw = read_arg(engine, ArgReg::R9, "DrawIndexedPrimitiveUP")?;
     let primitive_count =
-        read_stack_argument(engine, 0x28, "DrawIndexedPrimitiveUP PrimitiveCount")?;
-    let index_va = read_stack_argument(engine, 0x30, "DrawIndexedPrimitiveUP pIndexData")?;
+        arg(engine, 4).context("failed to read DrawIndexedPrimitiveUP PrimitiveCount")?;
+    let index_va = arg(engine, 5).context("failed to read DrawIndexedPrimitiveUP pIndexData")?;
     let index_format_raw =
-        read_stack_argument(engine, 0x38, "DrawIndexedPrimitiveUP IndexDataFormat")?;
+        arg(engine, 6).context("failed to read DrawIndexedPrimitiveUP IndexDataFormat")?;
     let data_va =
-        read_stack_argument(engine, 0x40, "DrawIndexedPrimitiveUP pVertexStreamZeroData")?;
-    let stride_raw = read_stack_argument(
-        engine,
-        0x48,
-        "DrawIndexedPrimitiveUP VertexStreamZeroStride",
-    )?;
+        arg(engine, 7).context("failed to read DrawIndexedPrimitiveUP pVertexStreamZeroData")?;
+    let stride_raw =
+        arg(engine, 8).context("failed to read DrawIndexedPrimitiveUP VertexStreamZeroStride")?;
 
     let num_vertices = usize::try_from(num_vertices_raw & u64::from(u32::MAX))
         .context("DrawIndexedPrimitiveUP vertex count does not fit usize")?;
@@ -953,9 +951,11 @@ pub fn handle_draw_indexed_primitive(ctx: &mut HandlerContext<'_>) -> Result<Win
     let primitive_type = read_arg(engine, ArgReg::Rdx, "DrawIndexedPrimitive")?;
     let base_vertex_index = read_arg(engine, ArgReg::R8, "DrawIndexedPrimitive")?;
     let _min_vertex_index = read_arg(engine, ArgReg::R9, "DrawIndexedPrimitive")?;
-    let _num_vertices = read_stack_argument(engine, 0x28, "DrawIndexedPrimitive NumVertices")?;
-    let start_index = read_stack_argument(engine, 0x30, "DrawIndexedPrimitive StartIndex")?;
-    let primitive_count = read_stack_argument(engine, 0x38, "DrawIndexedPrimitive PrimitiveCount")?;
+    let _num_vertices =
+        arg(engine, 4).context("failed to read DrawIndexedPrimitive NumVertices")?;
+    let start_index = arg(engine, 5).context("failed to read DrawIndexedPrimitive StartIndex")?;
+    let primitive_count =
+        arg(engine, 6).context("failed to read DrawIndexedPrimitive PrimitiveCount")?;
 
     // The indexed form's index stream offsets into the index buffer, so the
     // vertex offset is not the start-vertex slot (which the non-indexed form
@@ -983,7 +983,7 @@ pub fn handle_set_stream_source(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let stream_number = read_arg(engine, ArgReg::Rdx, "SetStreamSource")?;
     let stream_data = read_arg(engine, ArgReg::R8, "SetStreamSource")?;
     let offset_in_bytes = read_arg(engine, ArgReg::R9, "SetStreamSource")?;
-    let stride_raw = read_stack_argument(engine, 0x28, "SetStreamSource Stride")?;
+    let stride_raw = arg(engine, 4).context("failed to read SetStreamSource Stride")?;
 
     let known_buffer = stream_data == 0
         || state
@@ -1018,7 +1018,7 @@ pub fn handle_get_stream_source(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let stream_number = read_arg(engine, ArgReg::Rdx, "GetStreamSource")?;
     let pp_stream_data = read_arg(engine, ArgReg::R8, "GetStreamSource")?;
     let p_offset = read_arg(engine, ArgReg::R9, "GetStreamSource")?;
-    let p_stride = read_stack_argument(engine, 0x28, "GetStreamSource pStride")?;
+    let p_stride = arg(engine, 4).context("failed to read GetStreamSource pStride")?;
 
     let (stream_va, offset, stride) = if stream_number == 0 {
         let d3d = state.d3d9();
@@ -1151,9 +1151,10 @@ fn create_buffer_impl(
             "CreateVertexBuffer pSharedHandle",
         ),
     };
-    let pool_raw = read_stack_argument(engine, 0x28, pool_arg)?;
-    let pp_buffer = read_stack_argument(engine, 0x30, pp_buffer_arg)?;
-    let _shared_handle = read_stack_argument(engine, 0x38, shared_handle_arg)?;
+    let pool_raw = arg(engine, 4).with_context(|| format!("failed to read {pool_arg}"))?;
+    let pp_buffer = arg(engine, 5).with_context(|| format!("failed to read {pp_buffer_arg}"))?;
+    let _shared_handle =
+        arg(engine, 6).with_context(|| format!("failed to read {shared_handle_arg}"))?;
 
     let length = low_u32(length_raw, "buffer length")?;
     let usage = low_u32(usage_raw, "buffer usage")?;
@@ -1201,12 +1202,13 @@ pub fn handle_create_render_target(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let width_raw = read_arg(engine, ArgReg::Rdx, "CreateRenderTarget")?;
     let height_raw = read_arg(engine, ArgReg::R8, "CreateRenderTarget")?;
     let format_raw = read_arg(engine, ArgReg::R9, "CreateRenderTarget")?;
-    let multi_sample = read_stack_argument(engine, 0x28, "CreateRenderTarget MultiSample")?;
+    let multi_sample = arg(engine, 4).context("failed to read CreateRenderTarget MultiSample")?;
     let _multi_sample_quality =
-        read_stack_argument(engine, 0x30, "CreateRenderTarget MultiSampleQuality")?;
-    let _lockable = read_stack_argument(engine, 0x38, "CreateRenderTarget Lockable")?;
-    let pp_surface = read_stack_argument(engine, 0x40, "CreateRenderTarget ppSurface")?;
-    let _shared_handle = read_stack_argument(engine, 0x48, "CreateRenderTarget pSharedHandle")?;
+        arg(engine, 5).context("failed to read CreateRenderTarget MultiSampleQuality")?;
+    let _lockable = arg(engine, 6).context("failed to read CreateRenderTarget Lockable")?;
+    let pp_surface = arg(engine, 7).context("failed to read CreateRenderTarget ppSurface")?;
+    let _shared_handle =
+        arg(engine, 8).context("failed to read CreateRenderTarget pSharedHandle")?;
 
     let width = low_u32(width_raw, "CreateRenderTarget width")?;
     let height = low_u32(height_raw, "CreateRenderTarget height")?;

@@ -7,8 +7,8 @@ use crate::guest_memory::{read_u32, write_u64 as write_guest_u64};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::texture::fill_com_vtable;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::kernel32::low_u32;
+use crate::win64_args::{ArgReg, read_arg};
 
 // ── shader objects ─────────────────────────────────────────────────────
 //

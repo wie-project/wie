@@ -10,7 +10,7 @@
 //! (ops recorded instead of inline rasterization, replayed by the capture
 //! render thread in `present/stream.rs`) in [`capture`].
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, arg, read_arg};
 use anyhow::{Context, Result};
 
 use crate::fake_va::{
@@ -517,22 +517,6 @@ pub(crate) fn allocate_direct3d_block(
         .alloc_coherent(engine, size)
 }
 
-pub(crate) fn read_stack_argument(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    offset: u64,
-    argument_name: &str,
-) -> Result<u64> {
-    let stack_pointer = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {argument_name}"))?;
-
-    let argument_address = stack_pointer
-        .checked_add(offset)
-        .with_context(|| format!("{argument_name} stack address overflow"))?;
-
-    read_u64(engine, argument_address)
-}
-
 fn normalize_presentation_parameters(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
@@ -663,19 +647,13 @@ pub fn handle_create_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let focus_window = read_arg(engine, ArgReg::R9, "IDirect3D9::CreateDevice")?;
 
     let behavior_flags_raw =
-        read_stack_argument(engine, 0x28, "IDirect3D9::CreateDevice BehaviorFlags")?;
+        arg(engine, 4).context("failed to read IDirect3D9::CreateDevice BehaviorFlags")?;
 
-    let presentation_parameters_address = read_stack_argument(
-        engine,
-        0x30,
-        "IDirect3D9::CreateDevice pPresentationParameters",
-    )?;
+    let presentation_parameters_address = arg(engine, 5)
+        .context("failed to read IDirect3D9::CreateDevice pPresentationParameters")?;
 
-    let returned_device_address = read_stack_argument(
-        engine,
-        0x38,
-        "IDirect3D9::CreateDevice ppReturnedDeviceInterface",
-    )?;
+    let returned_device_address = arg(engine, 6)
+        .context("failed to read IDirect3D9::CreateDevice ppReturnedDeviceInterface")?;
 
     let behavior_flags_low = behavior_flags_raw & u64::from(u32::MAX);
 
