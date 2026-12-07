@@ -67,17 +67,17 @@ impl MemoryBasicInformation {
     /// Pack into the 48-byte guest `MEMORY_BASIC_INFORMATION` layout (x64).
     #[must_use]
     pub fn to_bytes(self) -> [u8; 48] {
-        let mut mbi = [0_u8; 48];
-        mbi[0..8].copy_from_slice(&self.base_address.to_le_bytes());
-        mbi[8..16].copy_from_slice(&self.allocation_base.to_le_bytes());
-        mbi[16..20].copy_from_slice(&self.allocation_protect.to_le_bytes());
+        let mut bytes = [0_u8; 48];
+        bytes[0..8].copy_from_slice(&self.base_address.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.allocation_base.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.allocation_protect.to_le_bytes());
         // 20..24: padding / PartitionId
-        mbi[24..32].copy_from_slice(&self.region_size.to_le_bytes());
-        mbi[32..36].copy_from_slice(&self.state.to_le_bytes());
-        mbi[36..40].copy_from_slice(&self.protect.to_le_bytes());
-        mbi[40..44].copy_from_slice(&self.type_.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.region_size.to_le_bytes());
+        bytes[32..36].copy_from_slice(&self.state.to_le_bytes());
+        bytes[36..40].copy_from_slice(&self.protect.to_le_bytes());
+        bytes[40..44].copy_from_slice(&self.type_.to_le_bytes());
         // 44..48: padding
-        mbi
+        bytes
     }
 }
 
@@ -129,9 +129,9 @@ impl FastTlb {
     }
 
     #[inline]
-    fn lookup(&self, page_key: u64, cur_gen: u64) -> Option<PageTlbEntry> {
+    fn lookup(&self, page_key: u64, current_generation: u64) -> Option<PageTlbEntry> {
         let slot = &self.slots[Self::idx(page_key)];
-        if slot.page_key == page_key && slot.tlbg == cur_gen {
+        if slot.page_key == page_key && slot.tlbg == current_generation {
             // Single bounds check: slot tag == page_key already validated.
             let host = slot.host_u64 as *mut u8;
             if host.is_null() {
@@ -222,18 +222,22 @@ impl GuestMemory {
     #[allow(dead_code)]
     pub(crate) fn fast_translate(&self, va: u64, write: bool) -> Option<*mut u8> {
         let page_key = va >> 12;
-        let cur_gen = self.generation.load(Ordering::Acquire);
-        let entry = self.fast_tlb.read().ok()?.lookup(page_key, cur_gen)?;
+        let current_generation = self.generation.load(Ordering::Acquire);
+        let entry = self
+            .fast_tlb
+            .read()
+            .ok()?
+            .lookup(page_key, current_generation)?;
         if write && !entry.allow_w {
             return None;
         }
         if !write && !entry.allow_r {
             return None;
         }
-        let off = usize::try_from(va & 0xFFF).ok()?;
+        let page_offset = usize::try_from(va & 0xFFF).ok()?;
         // SAFETY: host is page base, offset < PAGE_SIZE.
         #[expect(unsafe_code)]
-        Some(unsafe { entry.host.add(off) })
+        Some(unsafe { entry.host.add(page_offset) })
     }
 
     /// Host page behind `va`, and whether the guest may write it.
@@ -247,15 +251,15 @@ impl GuestMemory {
     /// cannot express read-suppression, so the guest sees them as readable.
     #[must_use]
     pub(crate) fn page_host(&self, va: u64) -> Option<(usize, bool)> {
-        let page = va >> 12;
-        let host = self.backend.page_data_ptr_walk(page)?;
-        let run = self.pages.lookup(page)?;
+        let page_key = va >> 12;
+        let host = self.backend.page_data_ptr_walk(page_key)?;
+        let page_run = self.pages.lookup(page_key)?;
         // `PAGE_NOACCESS` has host memory and no right to it. Every other
         // protection lets x86 read, execute-only included.
-        if run.state != PageState::Committed || run.protect.rwx() == 0 {
+        if page_run.state != PageState::Committed || page_run.protect.rwx() == 0 {
             return None;
         }
-        let writable = run.protect.rwx() & crate::perm::WRITE as u8 != 0;
+        let writable = page_run.protect.rwx() & crate::perm::WRITE as u8 != 0;
         Some((host as usize, writable))
     }
 

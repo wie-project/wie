@@ -47,8 +47,8 @@ impl PageState {
 /// Independent of the Windows `PAGE_*` numbering so the cache layout does not
 /// have to widen if a protection with a large constant is ever added.
 #[inline]
-fn protect_to_slot(p: PageProtect) -> u8 {
-    match p {
+fn protect_to_slot(protect: PageProtect) -> u8 {
+    match protect {
         PageProtect::NoAccess => 0,
         PageProtect::ReadOnly => 1,
         PageProtect::ReadWrite => 2,
@@ -85,12 +85,12 @@ fn pack_cache(run: PageRun) -> u64 {
     if run.start_page >> 24 != 0 || len == 0 || len >> 24 != 0 {
         return 0;
     }
-    let mut v: u64 = 1; // valid
-    v |= (run.state.to_bits() & 0b11) << 1;
-    v |= (u64::from(protect_to_slot(run.protect)) & 0xff) << 3;
-    v |= (run.start_page & 0xff_ffff) << 11;
-    v |= (len & 0xff_ffff) << 35;
-    v
+    let mut packed: u64 = 1; // valid
+    packed |= (run.state.to_bits() & 0b11) << 1;
+    packed |= (u64::from(protect_to_slot(run.protect)) & 0xff) << 3;
+    packed |= (run.start_page & 0xff_ffff) << 11;
+    packed |= (len & 0xff_ffff) << 35;
+    packed
 }
 
 #[inline]
@@ -98,17 +98,17 @@ fn cache_hit(packed: u64, page_key: u64) -> Option<PageRun> {
     if packed & 1 == 0 {
         return None;
     }
-    let start = (packed >> 11) & 0xff_ffff;
+    let first_page = (packed >> 11) & 0xff_ffff;
     let len = (packed >> 35) & 0xff_ffff;
-    let end = start.saturating_add(len);
-    if page_key < start || page_key >= end {
+    let last_page = first_page.saturating_add(len);
+    if page_key < first_page || page_key >= last_page {
         return None;
     }
     let state = PageState::from_bits(packed >> 1);
     let protect = protect_from_slot(u8::try_from((packed >> 3) & 0xff).unwrap_or(0))?;
     Some(PageRun {
-        start_page: start,
-        end_page: end,
+        start_page: first_page,
+        end_page: last_page,
         state,
         protect,
     })
@@ -488,106 +488,125 @@ mod tests {
 
     #[test]
     fn set_and_lookup_committed() {
-        let mut m = PageMap::new();
-        m.set_range(0x1000, 0x2000, PageState::Committed, PageProtect::ReadWrite)
+        let mut page_map = PageMap::new();
+        page_map
+            .set_range(0x1000, 0x2000, PageState::Committed, PageProtect::ReadWrite)
             .expect("set");
-        let r = m.lookup(0x1000 >> 12).expect("run");
-        assert_eq!(r.state, PageState::Committed);
-        assert_eq!(r.protect, PageProtect::ReadWrite);
-        assert_eq!(r.page_count(), 2);
-        assert!(m.lookup(0x3000 >> 12).is_none());
+        let page_run = page_map.lookup(0x1000 >> 12).expect("run");
+        assert_eq!(page_run.state, PageState::Committed);
+        assert_eq!(page_run.protect, PageProtect::ReadWrite);
+        assert_eq!(page_run.page_count(), 2);
+        assert!(page_map.lookup(0x3000 >> 12).is_none());
     }
 
     #[test]
     fn merge_adjacent_same_protect() {
-        let mut m = PageMap::new();
-        m.set_range(0x1000, 0x1000, PageState::Committed, PageProtect::ReadOnly)
+        let mut page_map = PageMap::new();
+        page_map
+            .set_range(0x1000, 0x1000, PageState::Committed, PageProtect::ReadOnly)
             .expect("a");
-        m.set_range(0x2000, 0x1000, PageState::Committed, PageProtect::ReadOnly)
+        page_map
+            .set_range(0x2000, 0x1000, PageState::Committed, PageProtect::ReadOnly)
             .expect("b");
-        assert_eq!(m.run_count(), 1);
-        let r = m.lookup(0x1000 >> 12).expect("run");
-        assert_eq!(r.end_page - r.start_page, 2);
+        assert_eq!(page_map.run_count(), 1);
+        let page_run = page_map.lookup(0x1000 >> 12).expect("run");
+        assert_eq!(page_run.end_page - page_run.start_page, 2);
     }
 
     #[test]
     fn split_on_protect_change() {
-        let mut m = PageMap::new();
-        m.set_range(0x1000, 0x3000, PageState::Committed, PageProtect::ReadWrite)
+        let mut page_map = PageMap::new();
+        page_map
+            .set_range(0x1000, 0x3000, PageState::Committed, PageProtect::ReadWrite)
             .expect("set");
-        m.set_range(0x2000, 0x1000, PageState::Committed, PageProtect::ReadOnly)
+        page_map
+            .set_range(0x2000, 0x1000, PageState::Committed, PageProtect::ReadOnly)
             .expect("mid");
-        assert_eq!(m.run_count(), 3);
+        assert_eq!(page_map.run_count(), 3);
         assert_eq!(
-            m.lookup(0x1000 >> 12).expect("l").protect,
+            page_map.lookup(0x1000 >> 12).expect("l").protect,
             PageProtect::ReadWrite
         );
         assert_eq!(
-            m.lookup(0x2000 >> 12).expect("m").protect,
+            page_map.lookup(0x2000 >> 12).expect("m").protect,
             PageProtect::ReadOnly
         );
         assert_eq!(
-            m.lookup(0x3000 >> 12).expect("r").protect,
+            page_map.lookup(0x3000 >> 12).expect("r").protect,
             PageProtect::ReadWrite
         );
     }
 
     #[test]
     fn free_removes_range() {
-        let mut m = PageMap::new();
-        m.set_range(0x1000, 0x3000, PageState::Committed, PageProtect::ReadWrite)
+        let mut page_map = PageMap::new();
+        page_map
+            .set_range(0x1000, 0x3000, PageState::Committed, PageProtect::ReadWrite)
             .expect("set");
-        m.set_range(0x2000, 0x1000, PageState::Free, PageProtect::NoAccess)
+        page_map
+            .set_range(0x2000, 0x1000, PageState::Free, PageProtect::NoAccess)
             .expect("free");
-        assert!(m.lookup(0x2000 >> 12).is_none());
-        assert!(m.lookup(0x1000 >> 12).is_some());
-        assert!(m.lookup(0x3000 >> 12).is_some());
+        assert!(page_map.lookup(0x2000 >> 12).is_none());
+        assert!(page_map.lookup(0x1000 >> 12).is_some());
+        assert!(page_map.lookup(0x3000 >> 12).is_some());
     }
 
     #[test]
     fn check_access_ro_write_fails() {
-        let mut m = PageMap::new();
-        m.set_range(0x1000, 0x1000, PageState::Committed, PageProtect::ReadOnly)
+        let mut page_map = PageMap::new();
+        page_map
+            .set_range(0x1000, 0x1000, PageState::Committed, PageProtect::ReadOnly)
             .expect("set");
-        assert!(m.check_access(0x1000, 8, AccessKind::Read).is_ok());
-        assert!(m.check_access(0x1000, 8, AccessKind::Write).is_err());
-        assert!(m.check_access(0x1000, 8, AccessKind::Execute).is_err());
+        assert!(page_map.check_access(0x1000, 8, AccessKind::Read).is_ok());
+        assert!(page_map.check_access(0x1000, 8, AccessKind::Write).is_err());
+        assert!(
+            page_map
+                .check_access(0x1000, 8, AccessKind::Execute)
+                .is_err()
+        );
     }
 
     #[test]
     fn check_access_rx_fetch_ok() {
-        let mut m = PageMap::new();
-        m.set_range(
-            0x1000,
-            0x1000,
-            PageState::Committed,
-            PageProtect::ExecuteRead,
-        )
-        .expect("set");
-        assert!(m.check_access(0x1000, 15, AccessKind::Execute).is_ok());
-        assert!(m.check_access(0x1000, 8, AccessKind::Write).is_err());
+        let mut page_map = PageMap::new();
+        page_map
+            .set_range(
+                0x1000,
+                0x1000,
+                PageState::Committed,
+                PageProtect::ExecuteRead,
+            )
+            .expect("set");
+        assert!(
+            page_map
+                .check_access(0x1000, 15, AccessKind::Execute)
+                .is_ok()
+        );
+        assert!(page_map.check_access(0x1000, 8, AccessKind::Write).is_err());
     }
 
     #[test]
     fn check_access_reserved_denied() {
-        let mut m = PageMap::new();
-        m.set_range(0x1000, 0x1000, PageState::Reserved, PageProtect::NoAccess)
+        let mut page_map = PageMap::new();
+        page_map
+            .set_range(0x1000, 0x1000, PageState::Reserved, PageProtect::NoAccess)
             .expect("set");
-        assert!(m.check_access(0x1000, 1, AccessKind::Read).is_err());
+        assert!(page_map.check_access(0x1000, 1, AccessKind::Read).is_err());
     }
 
     #[test]
     fn check_access_cross_page_all_or_nothing() {
-        let mut m = PageMap::new();
-        m.set_range(
-            0x1000,
-            0x1000,
-            PageState::Committed,
-            PageProtect::ExecuteReadWrite,
-        )
-        .expect("a");
+        let mut page_map = PageMap::new();
+        page_map
+            .set_range(
+                0x1000,
+                0x1000,
+                PageState::Committed,
+                PageProtect::ExecuteReadWrite,
+            )
+            .expect("a");
         // Second page unmapped — spanning write must fail entirely.
-        let err = m
+        let err = page_map
             .check_access(0x1ffc, 8, AccessKind::Write)
             .expect_err("should fail");
         let msg = err.to_string();
@@ -596,9 +615,12 @@ mod tests {
 
     #[test]
     fn check_access_cross_page_ok_when_both_committed() {
-        let mut m = PageMap::new();
-        m.set_range(0x1000, 0x2000, PageState::Committed, PageProtect::ReadWrite)
+        let mut page_map = PageMap::new();
+        page_map
+            .set_range(0x1000, 0x2000, PageState::Committed, PageProtect::ReadWrite)
             .expect("set");
-        m.check_access(0x1ffc, 8, AccessKind::Write).expect("ok");
+        page_map
+            .check_access(0x1ffc, 8, AccessKind::Write)
+            .expect("ok");
     }
 }

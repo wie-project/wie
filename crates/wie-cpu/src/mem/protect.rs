@@ -248,42 +248,42 @@ mod tests {
 
     #[test]
     fn rwx_all_roundtrips_to_erw() {
-        let p = PageProtect::from_rwx(RwxPerms::ALL);
-        assert_eq!(p, PageProtect::ExecuteReadWrite);
-        assert!(p.allows_read() && p.allows_write() && p.allows_execute());
-        assert_eq!(p.to_rwx(), RwxPerms::ALL);
+        let protect = PageProtect::from_rwx(RwxPerms::ALL);
+        assert_eq!(protect, PageProtect::ExecuteReadWrite);
+        assert!(protect.allows_read() && protect.allows_write() && protect.allows_execute());
+        assert_eq!(protect.to_rwx(), RwxPerms::ALL);
     }
 
     #[test]
     fn readonly_denies_write_and_exec() {
-        let p = PageProtect::from_rwx(RwxPerms::READ);
-        assert_eq!(p, PageProtect::ReadOnly);
-        assert!(p.allows_read());
-        assert!(!p.allows_write());
-        assert!(!p.allows_execute());
+        let protect = PageProtect::from_rwx(RwxPerms::READ);
+        assert_eq!(protect, PageProtect::ReadOnly);
+        assert!(protect.allows_read());
+        assert!(!protect.allows_write());
+        assert!(!protect.allows_execute());
     }
 
     #[test]
     fn execute_read_allows_fetch_not_write() {
-        let p = PageProtect::from_rwx(RwxPerms::new(true, false, true));
-        assert_eq!(p, PageProtect::ExecuteRead);
-        assert!(p.allows(AccessKind::Read));
-        assert!(p.allows(AccessKind::Execute));
-        assert!(!p.allows(AccessKind::Write));
+        let protect = PageProtect::from_rwx(RwxPerms::new(true, false, true));
+        assert_eq!(protect, PageProtect::ExecuteRead);
+        assert!(protect.allows(AccessKind::Read));
+        assert!(protect.allows(AccessKind::Execute));
+        assert!(!protect.allows(AccessKind::Write));
     }
 
     #[test]
     fn execute_only_allows_fetch_not_data_read() {
-        let p = PageProtect::Execute;
-        assert!(p.allows_execute());
-        assert!(!p.allows_read());
-        assert!(!p.allows_write());
+        let protect = PageProtect::Execute;
+        assert!(protect.allows_execute());
+        assert!(!protect.allows_read());
+        assert!(!protect.allows_write());
     }
 
     /// Every variant survives the guest-ABI round trip.
     #[test]
     fn win32_roundtrips() {
-        for p in [
+        for protect in [
             PageProtect::NoAccess,
             PageProtect::ReadOnly,
             PageProtect::ReadWrite,
@@ -291,7 +291,11 @@ mod tests {
             PageProtect::ExecuteRead,
             PageProtect::ExecuteReadWrite,
         ] {
-            assert_eq!(PageProtect::from_win32(p.to_win32()), Some(p), "{p:?}");
+            assert_eq!(
+                PageProtect::from_win32(protect.to_win32()),
+                Some(protect),
+                "{protect:?}"
+            );
         }
         assert_eq!(PageProtect::from_win32(0), None);
         assert_eq!(PageProtect::from_win32(0x1234), None);
@@ -329,12 +333,16 @@ mod tests {
             (AccessKind::Write, 2),
             (AccessKind::Execute, 4),
         ];
-        for &(p, read, write, exec) in &table {
-            assert_eq!(p.allows_read(), read, "{p:?}.allows_read");
-            assert_eq!(p.allows_write(), write, "{p:?}.allows_write");
-            assert_eq!(p.allows_execute(), exec, "{p:?}.allows_execute");
+        for &(protect, read, write, exec) in &table {
+            assert_eq!(protect.allows_read(), read, "{protect:?}.allows_read");
+            assert_eq!(protect.allows_write(), write, "{protect:?}.allows_write");
+            assert_eq!(protect.allows_execute(), exec, "{protect:?}.allows_execute");
             for &(kind, bit) in &kinds {
-                assert_eq!(p.allows(kind), p.rwx() & bit != 0, "{p:?}.allows({kind:?})");
+                assert_eq!(
+                    protect.allows(kind),
+                    protect.rwx() & bit != 0,
+                    "{protect:?}.allows({kind:?})"
+                );
             }
         }
     }
@@ -363,14 +371,14 @@ mod tests {
             PageProtect::ExecuteRead,
             PageProtect::ExecuteReadWrite,
         ];
-        for p in all {
-            if p.allows_execute() {
-                assert!(!p.allows_soft_store(), "{p:?} must deny W-on-X");
+        for protect in all {
+            if protect.allows_execute() {
+                assert!(!protect.allows_soft_store(), "{protect:?} must deny W-on-X");
             } else {
                 assert_eq!(
-                    p.allows_soft_store(),
-                    p.allows_write(),
-                    "{p:?} non-execute must equal allows_write()"
+                    protect.allows_soft_store(),
+                    protect.allows_write(),
+                    "{protect:?} non-execute must equal allows_write()"
                 );
             }
         }
@@ -399,7 +407,7 @@ mod tests {
             (perm::READ | perm::WRITE | perm::EXEC) as u8
         );
         // Bit positions match `crate::perm`, so `rwx()` agrees with `to_rwx`.
-        for p in [
+        for protect in [
             PageProtect::NoAccess,
             PageProtect::ReadOnly,
             PageProtect::ReadWrite,
@@ -407,7 +415,11 @@ mod tests {
             PageProtect::ExecuteRead,
             PageProtect::ExecuteReadWrite,
         ] {
-            assert_eq!(u32::from(p.rwx()), p.to_rwx().bits(), "{p:?}");
+            assert_eq!(
+                u32::from(protect.rwx()),
+                protect.to_rwx().bits(),
+                "{protect:?}"
+            );
         }
     }
 }
