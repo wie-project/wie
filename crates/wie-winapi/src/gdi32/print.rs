@@ -40,8 +40,8 @@ use super::state::{
 ///
 /// Any driver name produces a print DC with the default pick (US Letter,
 /// portrait, 1 copy) — generic-app support (RNotepad never calls this; its
-/// print DC comes from `PrintDlgW` with `PD_RETURNDC`, wired by the comdlg32
-/// lane). `lpszDevice` / `lpszOutput` / `lpInitData` are ignored in P1a.
+/// print DC comes from a guest `PrintDlg` result, which lands here as a
+/// `CreateDCW`). `lpszDevice` / `lpszOutput` / `lpInitData` are ignored in P1a.
 pub fn handle_create_dc_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;

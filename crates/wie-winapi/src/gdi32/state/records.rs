@@ -68,8 +68,7 @@ pub enum DcKind {
     Memory,
     /// DC obtained via GetDC(NULL) — the screen.
     Screen,
-    /// A print DC from `CreateDCW` (or from `PrintDlgW` with `PD_RETURNDC`
-    /// once the comdlg32 lane wires it). The page canvas lives in a
+    /// A print DC from `CreateDCW`. The page canvas lives in a
     /// [`PrintJob`] in `GdiState::print_jobs`, keyed by this DC's handle —
     /// the `Hdc` payload mirrors the record's own handle so kind-only checks
     /// (`GetDeviceCaps`, `DeleteDC`) never need a second lookup.
@@ -225,10 +224,9 @@ pub struct PrintJob {
     /// The print DC's handle (== the `DcKind::Print` payload).
     pub dc: Hdc,
     /// P1a: always 0. Reserved for the `PRINTDLG.hDC` identity that produced
-    /// this job once the comdlg32 lane wires `PrintDlgW`.
+    /// this job.
     pub print_info_id: u32,
-    /// P1a: always `None`. Reserved for the page-setup pick once
-    /// `PageSetupDlgW` lands.
+    /// P1a: always `None`. Reserved for a page-setup pick.
     pub pick: Option<u32>,
     /// Paper size in device px (`PHYSICALWIDTH`, `PHYSICALHEIGHT` — the
     /// canvas matches these exactly).
