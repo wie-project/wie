@@ -7,7 +7,7 @@
 //! session journaling, the host bridges, and child-process spawns.
 
 use super::RuntimeProfile;
-use super::callback::{GuestCallbackCompletion, PendingGuestCallback};
+use super::callback::{CallbackKind, GuestCallbackCompletion, PendingGuestCallback};
 use super::journal_api_return;
 use crate::hooks::ResolvedFakeApi;
 use crate::quantum::{QuantumCore, QuantumHooks, Step};
@@ -21,8 +21,8 @@ use std::time::Instant;
 use wie_cpu::CpuError;
 use wie_winapi::port::{
     DLL_PROCESS_ATTACH, DueTimer, DueTimerKind, GuestCallbackRequest, HostParkReason,
-    StaticDllMain, WOM_DONE, WaveOutCallbackKind, WinApiControlSignal, WinApiState,
-    prepare_dll_main_call,
+    InitOnceCallbackRequest, OuterReturn, StaticDllMain, WOM_DONE, WaveOutCallbackKind,
+    WinApiControlSignal, WinApiState, prepare_dll_main_call,
 };
 
 /// `process_dying` read through the port, as a plain fn so the three park loops
@@ -265,12 +265,10 @@ impl<'a> SessionPumpHooks<'a> {
 
         self.pending_callbacks.push(PendingGuestCallback {
             dispatch_rsp,
-            request,
             outer_library,
             outer_name,
             outer_fake_va,
-            outer_return: request.outer_return,
-            enumeration_id: None,
+            kind: CallbackKind::OneShot { request },
         });
 
         Ok(())
@@ -306,12 +304,41 @@ impl<'a> SessionPumpHooks<'a> {
 
         self.pending_callbacks.push(PendingGuestCallback {
             dispatch_rsp,
-            request,
             outer_library,
             outer_name,
             outer_fake_va,
-            outer_return: request.outer_return,
-            enumeration_id: Some(enumeration_id),
+            kind: CallbackKind::Enumeration {
+                request,
+                id: enumeration_id,
+            },
+        });
+
+        Ok(())
+    }
+
+    /// Begins the guest `INIT_ONCE_FN` of an `InitOnceExecuteOnce` slow path.
+    ///
+    /// One-shot: the callback runs once and its BOOL completes the outer API
+    /// (see [`CallbackKind::InitOnce`]), so there is no continuation.
+    fn begin_guest_init_once_callback(
+        &mut self,
+        core: &mut QuantumCore<'_>,
+        request: InitOnceCallbackRequest,
+        outer_library: Arc<str>,
+        outer_name: Arc<str>,
+        outer_fake_va: u64,
+    ) -> Result<()> {
+        let trampoline = core.layout().callback_return_trampoline_va;
+        let dispatch_rsp = core.with_locked(|engine, _| {
+            crate::guest_callback::install_guest_init_once_frame(engine, &request, trampoline)
+        })?;
+
+        self.pending_callbacks.push(PendingGuestCallback {
+            dispatch_rsp,
+            outer_library,
+            outer_name,
+            outer_fake_va,
+            kind: CallbackKind::InitOnce(request),
         });
 
         Ok(())
@@ -336,9 +363,12 @@ impl<'a> SessionPumpHooks<'a> {
 
         // Full-iteration continuation: while the callback returns non-zero and
         // more items remain, re-enter with the next item instead of completing
-        // the outer API. One-shot callers (EnumWindows, WndProc dispatch) have
-        // `enumeration_id == None` and always fall through to completion.
-        if let Some(enumeration_id) = pending.enumeration_id
+        // the outer API. One-shot callers (EnumWindows, WndProc dispatch, an
+        // `INIT_ONCE_FN`) are not enumerations and always fall through to
+        // completion.
+        if let CallbackKind::Enumeration {
+            id: enumeration_id, ..
+        } = pending.kind
             && lresult != 0
         {
             let next = core.with_locked(|engine, winapi_state| {
@@ -369,22 +399,25 @@ impl<'a> SessionPumpHooks<'a> {
         }
 
         let (return_value, return_address) = core.with_locked(|engine, _| {
-            crate::guest_callback::finish_guest_callback(
-                engine,
-                pending.dispatch_rsp,
-                pending.outer_return,
-            )
+            // An `INIT_ONCE_FN` has no fixed return: its BOOL both completes (or
+            // resets) the guest `INIT_ONCE` word and is what the outer API
+            // returns, so the completion happens here, still under the lock.
+            let outer_return = match pending.kind {
+                CallbackKind::InitOnce(request) => OuterReturn::Fixed(
+                    wie_winapi::port::complete_init_once(engine, request, lresult)?,
+                ),
+                kind => kind.outer_return(),
+            };
+            crate::guest_callback::finish_guest_callback(engine, pending.dispatch_rsp, outer_return)
         })?;
 
         tracing::debug!(
             outer_library = %pending.outer_library.as_ref(),
             outer_name = %pending.outer_name.as_ref(),
-            callback = pending.request.callback_address,
-            hwnd = pending.request.window_handle,
-            message = pending.request.message,
+            callback = pending.kind.callback_address(),
             return_value,
             resume = return_address,
-            "completed guest window callback"
+            "completed guest callback"
         );
 
         Ok(GuestCallbackCompletion {
@@ -1101,22 +1134,33 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         }
                         Ok(Step::Next)
                     }
-                    Ok(WinApiControlSignal::FileDialogBridgeRequested { request }) => Ok(self
-                        .dispatch_native_bridge(
+                    Ok(WinApiControlSignal::InitOnceCallbackRequested { request }) => {
+                        self.charged_api = self.charged_api.saturating_add(1);
+                        drop(guard);
+                        let outer_library = self.intern_api_name(resolved.library.as_ref());
+                        let outer_name = self.intern_api_name(resolved.name.as_ref());
+                        self.events.push(EntryTraceEvent {
+                            index: api_index,
+                            library: Arc::clone(&outer_library),
+                            name: Arc::clone(&outer_name),
+                            fake_target_va: hook_address,
+                            handled: true,
+                            return_value: None,
+                            return_address: None,
+                        });
+                        if let Err(error) = self.begin_guest_init_once_callback(
                             core,
-                            guard,
-                            |st| st.window_state().file_dialog_bridge.take(),
-                            |bridge| bridge.and_then(|hook| hook(&request)),
-                            |st, bridge, picked| {
-                                let window_state = st.window_state();
-                                window_state.file_dialog_bridge = bridge;
-                                if let Some(pending) =
-                                    window_state.pending_native_file_dialog.as_mut()
-                                {
-                                    pending.pick = picked;
-                                }
-                            },
-                        )),
+                            request,
+                            outer_library,
+                            outer_name,
+                            hook_address,
+                        ) {
+                            return Ok(Step::Stop(EntryTraceTermination::RuntimeStop(format!(
+                                "failed to begin InitOnce callback: {error}"
+                            ))));
+                        }
+                        Ok(Step::Next)
+                    }
                     Ok(WinApiControlSignal::MessageBoxBridgeRequested { request }) => Ok(self
                         .dispatch_native_bridge(
                             core,
@@ -1131,38 +1175,6 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                 st.present().message_box_bridge = bridge;
                                 if let Some(pending) =
                                     st.window_state().pending_native_message_box.as_mut()
-                                {
-                                    pending.pick = picked;
-                                }
-                            },
-                        )),
-                    Ok(WinApiControlSignal::PrintDialogBridgeRequested { request }) => Ok(self
-                        .dispatch_native_bridge(
-                            core,
-                            guard,
-                            |st| st.window_state().print_dialog_bridge.take(),
-                            |bridge| bridge.and_then(|hook| hook(&request)),
-                            |st, bridge, picked| {
-                                let window_state = st.window_state();
-                                window_state.print_dialog_bridge = bridge;
-                                if let Some(pending) =
-                                    window_state.pending_native_print_dialog.as_mut()
-                                {
-                                    pending.pick = picked;
-                                }
-                            },
-                        )),
-                    Ok(WinApiControlSignal::PageSetupBridgeRequested { request }) => Ok(self
-                        .dispatch_native_bridge(
-                            core,
-                            guard,
-                            |st| st.window_state().page_setup_dialog_bridge.take(),
-                            |bridge| bridge.and_then(|hook| hook(&request)),
-                            |st, bridge, picked| {
-                                let window_state = st.window_state();
-                                window_state.page_setup_dialog_bridge = bridge;
-                                if let Some(pending) =
-                                    window_state.pending_native_page_setup.as_mut()
                                 {
                                     pending.pick = picked;
                                 }
