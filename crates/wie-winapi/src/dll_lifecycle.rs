@@ -209,47 +209,47 @@ pub(crate) fn disable_thread_calls(state: &mut WinApiState, value: u64) -> bool 
 
 /// Take the loader lock for the current thread. While another holds it the
 /// handler parks and is run again, so call this before any side effect.
-pub(crate) fn lock(ctx: &mut HandlerContext<'_>) -> Result<()> {
-    let cs = loader_lock(ctx.engine, ctx.state)?;
+pub(crate) fn acquire_loader_lock(ctx: &mut HandlerContext<'_>) -> Result<()> {
+    let loader_guard = loader_lock_va(ctx.engine, ctx.state)?;
     let tid = ctx.state.kernel.threads.current_tid();
-    match try_enter_critical_section_guest(ctx.engine, cs, tid)? {
+    match try_enter_critical_section_guest(ctx.engine, loader_guard, tid)? {
         EnterCsResult::Acquired => Ok(()),
         EnterCsResult::NeedPark => Err(crate::WinApiControlSignal::HostPark {
-            reason: crate::HostParkReason::CriticalSection { cs },
+            reason: crate::HostParkReason::CriticalSection { cs: loader_guard },
         }
         .into()),
     }
 }
 
 /// Give back one hold of the loader lock.
-fn unlock(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<()> {
-    let cs = loader_lock(engine, state)?;
+fn release_loader_lock(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<()> {
+    let loader_guard = loader_lock_va(engine, state)?;
     let tid = state.kernel.threads.current_tid();
-    if leave_critical_section_guest(engine, cs, tid)?
-        && let Some(waiters) = state.kernel.sync.cs_waiters.get(&cs)
+    if leave_critical_section_guest(engine, loader_guard, tid)?
+        && let Some(waiters) = state.kernel.sync.cs_waiters.get(&loader_guard)
     {
         waiters.notify_one();
     }
     Ok(())
 }
 
-fn loader_lock(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<u64> {
+fn loader_lock_va(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<u64> {
     if state.module_state.lifecycle.lock_va == 0 {
-        let cs = engine
+        let loader_guard = engine
             .virtual_alloc(0, 0x1000, MEM_COMMIT_RESERVE, PAGE_READWRITE)
             .context("failed to allocate the loader lock")?;
-        write_critical_section_unlocked(engine, cs, 0)?;
-        state.module_state.lifecycle.lock_va = cs;
+        write_critical_section_unlocked(engine, loader_guard, 0)?;
+        state.module_state.lifecycle.lock_va = loader_guard;
     }
     Ok(state.module_state.lifecycle.lock_va)
 }
 
 /// The routine row that gives the loader lock back.
-fn unlock_call(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<Call> {
-    let cs = loader_lock(engine, state)?;
+fn leave_loader_lock_call(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<Call> {
+    let loader_guard = loader_lock_va(engine, state)?;
     Ok(Call::new(
         host_api(state, "LeaveCriticalSection")?,
-        [cs, 0, 0, 0],
+        [loader_guard, 0, 0, 0],
     ))
 }
 
@@ -261,10 +261,10 @@ fn run_locked(
     result: u64,
 ) -> Result<WinApiHandlerResult> {
     if calls.is_empty() {
-        unlock(ctx.engine, ctx.state)?;
+        release_loader_lock(ctx.engine, ctx.state)?;
         return ctx.finish(result);
     }
-    calls.push(unlock_call(ctx.engine, ctx.state)?);
+    calls.push(leave_loader_lock_call(ctx.engine, ctx.state)?);
     tail_call(ctx, &calls, result, OnFailure::default())
 }
 
@@ -325,7 +325,7 @@ pub(crate) fn finish_load_as(
 pub(crate) fn handle_loaded(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let token = ctx.engine.read_rcx()?;
     ctx.state.module_state.lifecycle.loads.remove(&token);
-    unlock(ctx.engine, ctx.state)?;
+    release_loader_lock(ctx.engine, ctx.state)?;
     ctx.finish(0)
 }
 
@@ -350,13 +350,13 @@ pub(crate) fn handle_load_failed(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         .lifecycle
         .attached
         .retain(|name| !never_called.contains(&name));
-    let calls = release(ctx, &load.module)?;
+    let calls = release_module(ctx, &load.module)?;
     run_locked(ctx, calls, 0)
 }
 
 /// Drop one `LoadLibrary` reference of `name` and unload what nothing keeps.
 /// Returns the calls that finish the unload.
-fn release(ctx: &mut HandlerContext<'_>, name: &str) -> Result<Vec<Call>> {
+fn release_module(ctx: &mut HandlerContext<'_>, name: &str) -> Result<Vec<Call>> {
     if let Some(module) = ctx.state.module_state.loaded_modules.get_mut(name) {
         module.ref_count = module.ref_count.saturating_sub(1);
     }
@@ -436,8 +436,8 @@ pub(crate) fn free_library(
     let Some(name) = key_of_handle(ctx.state, value) else {
         return ctx.finish(1);
     };
-    lock(ctx)?;
-    let calls = release(ctx, &name)?;
+    acquire_loader_lock(ctx)?;
+    let calls = release_module(ctx, &name)?;
     run_locked(ctx, calls, 1)
 }
 
@@ -447,12 +447,12 @@ pub(crate) fn free_library_and_exit_thread(
     value: u64,
     code: u64,
 ) -> Result<WinApiHandlerResult> {
-    lock(ctx)?;
+    acquire_loader_lock(ctx)?;
     let mut calls = match key_of_handle(ctx.state, value) {
-        Some(name) => release(ctx, &name)?,
+        Some(name) => release_module(ctx, &name)?,
         None => Vec::new(),
     };
-    calls.push(unlock_call(ctx.engine, ctx.state)?);
+    calls.push(leave_loader_lock_call(ctx.engine, ctx.state)?);
     calls.push(Call::new(
         host_api(ctx.state, "ExitThread")?,
         [code, 0, 0, 0],
@@ -489,11 +489,14 @@ fn thread_notification(
     state: &mut WinApiState,
     operation: &str,
 ) -> Result<Vec<Call>> {
-    let cs = loader_lock(engine, state)?;
+    let loader_guard = loader_lock_va(engine, state)?;
     Ok(vec![
-        Call::new(host_api(state, "EnterCriticalSection")?, [cs, 0, 0, 0]),
+        Call::new(
+            host_api(state, "EnterCriticalSection")?,
+            [loader_guard, 0, 0, 0],
+        ),
         Call::new(host_api(state, operation)?, [0; 4]),
-        unlock_call(engine, state)?,
+        leave_loader_lock_call(engine, state)?,
     ])
 }
 
@@ -513,7 +516,7 @@ pub fn thread_started(engine: &mut dyn CpuEngine, state: &mut WinApiState, tid: 
         ..Call::new(start, [parameter, 0, 0, 0])
     });
     let stack = engine.read_rsp()?;
-    enter(engine, state, stack, &calls, 0, OnFailure::default())
+    enter_call_table(engine, state, stack, &calls, 0, OnFailure::default())
 }
 
 /// A worker's start routine returned to `sentinel` with its result in RAX.
@@ -537,7 +540,7 @@ pub fn thread_returned(
         .checked_sub(8)
         .context("thread stack underflow")?;
     engine.mem_write(stack, &sentinel.to_le_bytes())?;
-    enter(engine, state, stack, &calls, result, OnFailure::default())?;
+    enter_call_table(engine, state, stack, &calls, result, OnFailure::default())?;
     Ok(true)
 }
 
@@ -590,15 +593,18 @@ pub fn process_exiting(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> R
         return Ok(false);
     }
     let code = engine.read_rcx()?;
-    let cs = loader_lock(engine, state)?;
+    let loader_guard = loader_lock_va(engine, state)?;
     // The lock is never given back: nothing loads or notifies after this.
     let calls = [
-        Call::new(host_api(state, "EnterCriticalSection")?, [cs, 0, 0, 0]),
+        Call::new(
+            host_api(state, "EnterCriticalSection")?,
+            [loader_guard, 0, 0, 0],
+        ),
         Call::new(host_api(state, PROCESS_DETACH_OP)?, [0; 4]),
         Call::new(host_api(state, "ExitProcess")?, [code, 0, 0, 0]),
     ];
     let stack = engine.read_rsp()?;
-    enter(engine, state, stack, &calls, 0, OnFailure::default())?;
+    enter_call_table(engine, state, stack, &calls, 0, OnFailure::default())?;
     Ok(true)
 }
 
@@ -673,7 +679,7 @@ pub(crate) fn pthread_exiting(
         .checked_sub(8)
         .context("thread stack underflow")?;
     engine.mem_write(stack, &0_u64.to_le_bytes())?;
-    enter(engine, state, stack, &calls, 0, OnFailure::default())?;
+    enter_call_table(engine, state, stack, &calls, 0, OnFailure::default())?;
     Ok(Some(WinApiHandlerResult {
         return_address: engine.read_rip()?,
         return_value: 0,
@@ -699,7 +705,7 @@ fn tail_call(
     failure: OnFailure,
 ) -> Result<WinApiHandlerResult> {
     let stack = ctx.engine.read_rsp()?;
-    enter(ctx.engine, ctx.state, stack, calls, result, failure)?;
+    enter_call_table(ctx.engine, ctx.state, stack, calls, result, failure)?;
     Ok(WinApiHandlerResult {
         return_address: ctx.engine.read_rip()?,
         return_value: result,
@@ -708,7 +714,7 @@ fn tail_call(
 
 /// Lay the table below `stack`, which holds the return address and is 8 modulo
 /// 16 as at any function entry, and point the CPU at the routine.
-fn enter(
+fn enter_call_table(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
     stack: u64,
@@ -716,7 +722,7 @@ fn enter(
     result: u64,
     failure: OnFailure,
 ) -> Result<()> {
-    let routine = routine(engine, state)?;
+    let loader_routine_va = loader_routine_va(engine, state)?;
     let rows = u64::try_from(calls.len()).context("DLL call count")? + 1;
     // 8 modulo 16, so the frame base is aligned for the calls.
     let size = (TABLE + rows * ENTRY_SIZE).next_multiple_of(16) + 8;
@@ -724,39 +730,39 @@ fn enter(
         .checked_sub(size)
         .context("DLL call frame underflow")?;
     let mut bytes = vec![0_u8; usize::try_from(size).context("DLL call frame size")?];
-    let mut put = |offset: u64, value: u64| -> Result<()> {
-        let at = usize::try_from(offset)?;
+    let mut write_frame_word = |offset: u64, value: u64| -> Result<()> {
+        let byte_offset = usize::try_from(offset)?;
         bytes
-            .get_mut(at..at + 8)
+            .get_mut(byte_offset..byte_offset + 8)
             .context("DLL call frame bounds")?
             .copy_from_slice(&value.to_le_bytes());
         Ok(())
     };
-    put(FRAME_SIZE, size)?;
-    put(RESULT, result)?;
-    put(TOKEN, failure.token)?;
-    put(ON_FAILURE, failure.target)?;
+    write_frame_word(FRAME_SIZE, size)?;
+    write_frame_word(RESULT, result)?;
+    write_frame_word(TOKEN, failure.token)?;
+    write_frame_word(ON_FAILURE, failure.target)?;
     let mut row = TABLE;
     for call in calls {
-        put(row, call.target)?;
+        write_frame_word(row, call.target)?;
         for (index, argument) in (1_u64..).zip(call.args) {
-            put(row + index * 8, argument)?;
+            write_frame_word(row + index * 8, argument)?;
         }
-        put(row + 40, call.flags)?;
+        write_frame_word(row + 40, call.flags)?;
         row += ENTRY_SIZE;
     }
     engine.mem_write(frame, &bytes)?;
     engine.write_rsp(frame)?;
-    engine.write_rip(routine)?;
+    engine.write_rip(loader_routine_va)?;
     Ok(())
 }
 
 /// The routine's address, planting it on first use.
-fn routine(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<u64> {
+fn loader_routine_va(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<u64> {
     if state.module_state.lifecycle.routine_va != 0 {
         return Ok(state.module_state.lifecycle.routine_va);
     }
-    let code = encode()?;
+    let code = encode_call_routine()?;
     let address = engine
         .virtual_alloc(0, code.len(), MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE)
         .context("failed to allocate the DLL call routine")?;
@@ -779,7 +785,7 @@ fn routine(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<u64> {
 ///         mov dword gs:[last error], 1114 ; xor eax, eax
 /// exit: mov rbx, [rsp+38h] ; add rsp, [rsp+28h] ; ret
 /// ```
-fn encode() -> Result<Vec<u8>> {
+fn encode_call_routine() -> Result<Vec<u8>> {
     let mut code = vec![0x48, 0x89, 0x5c, 0x24, 0x38, 0x48, 0x8d, 0x5c, 0x24, 0x48];
     let next = code.len();
     code.extend_from_slice(&[0x48, 0x8b, 0x03, 0x48, 0x85, 0xc0, 0x74, 0]);

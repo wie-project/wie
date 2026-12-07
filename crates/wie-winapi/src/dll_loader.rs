@@ -160,34 +160,34 @@ pub struct StaticDllMain {
 
 /// Read a u32 from a slice at a given offset (little-endian).
 /// Caller MUST verify `off + 4 <= buf.len()`.
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+fn read_u32_le(slice: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([slice[at], slice[at + 1], slice[at + 2], slice[at + 3]])
 }
 
 /// Read a u16 from a slice at a given offset (little-endian).
 /// Caller MUST verify `off + 2 <= buf.len()`.
-fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
+fn read_u16_le(slice: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([slice[at], slice[at + 1]])
 }
 
 /// Read an i32 from a slice at a given offset (little-endian).
 /// Caller MUST verify `off + 4 <= buf.len()`.
-fn read_i32_le(buf: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+fn read_i32_le(slice: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes([slice[at], slice[at + 1], slice[at + 2], slice[at + 3]])
 }
 
 /// Read an i64 from a slice at a given offset (little-endian).
 /// Caller MUST verify `off + 8 <= buf.len()`.
-fn read_i64_le(buf: &[u8], off: usize) -> i64 {
+fn read_i64_le(slice: &[u8], at: usize) -> i64 {
     i64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
+        slice[at],
+        slice[at + 1],
+        slice[at + 2],
+        slice[at + 3],
+        slice[at + 4],
+        slice[at + 5],
+        slice[at + 6],
+        slice[at + 7],
     ])
 }
 
@@ -261,9 +261,12 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
     // from the file (each entry is an RVA or 0 for unused/forwarder).
     let address_table: Vec<u64> = (0..num_functions)
         .map(|i| {
-            let i_u32 = u32::try_from(i).unwrap_or(0);
-            let entry_file_off =
-                rva_to_file_offset(pe, address_table_rva.wrapping_add(i_u32.wrapping_mul(4))).ok();
+            let entry_index = u32::try_from(i).unwrap_or(0);
+            let entry_file_off = rva_to_file_offset(
+                pe,
+                address_table_rva.wrapping_add(entry_index.wrapping_mul(4)),
+            )
+            .ok();
             match entry_file_off {
                 Some(off) if off.saturating_add(4) <= pe_bytes.len() => {
                     u64::from(read_u32_le(pe_bytes, off))
@@ -289,12 +292,18 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
 
     // Read name-pointer table entries.
     for i in 0..num_names {
-        let i_u32 = u32::try_from(i).unwrap_or(0);
+        let entry_index = u32::try_from(i).unwrap_or(0);
         // Read ordinal entry: AddressOfNameOrdinals is an array of u16.
-        let ordinal_file_off =
-            rva_to_file_offset(pe, ordinal_table_rva.wrapping_add(i_u32.wrapping_mul(2))).ok();
-        let name_ptr_file_off =
-            rva_to_file_offset(pe, name_pointer_rva.wrapping_add(i_u32.wrapping_mul(4))).ok();
+        let ordinal_file_off = rva_to_file_offset(
+            pe,
+            ordinal_table_rva.wrapping_add(entry_index.wrapping_mul(2)),
+        )
+        .ok();
+        let name_ptr_file_off = rva_to_file_offset(
+            pe,
+            name_pointer_rva.wrapping_add(entry_index.wrapping_mul(4)),
+        )
+        .ok();
 
         if let (Some(ord_off), Some(np_off)) = (ordinal_file_off, name_ptr_file_off) {
             if ord_off.saturating_add(2) > pe_bytes.len()
@@ -414,8 +423,8 @@ pub(crate) fn normalize_dll_name(name: &str) -> String {
 /// beside the executable were found only by the last-resort host fallback.
 fn guest_parent_dir(path: &str) -> Option<&str> {
     let clean = path.trim().trim_matches('"');
-    let cut = clean.rfind(['\\', '/'])?;
-    Some(&clean[..cut])
+    let separator_index = clean.rfind(['\\', '/'])?;
+    Some(&clean[..separator_index])
 }
 
 fn search_directories(
@@ -1106,7 +1115,7 @@ fn host_export_override(
     // Slot 0: the fake entry's `iat_slot_va` is trace metadata only, and this
     // path resolves before the caller patches the slot.
     let fake_va = fake_resolve(library, name, 0)?;
-    crate::host_exports::record(engine, state, library, name, fake_va);
+    crate::host_exports::record_export_site(engine, state, library, name, fake_va);
     Ok(Some(fake_va))
 }
 
@@ -1441,22 +1450,22 @@ mod cache_tests {
     use std::path::PathBuf;
 
     /// A bottle whose `drive_c/App` directory exists, unique per test thread.
-    fn temp_bottle(tag: &str) -> (PathBuf, VolumeConfig) {
+    fn temp_bottle(label: &str) -> (PathBuf, VolumeConfig) {
         let thread = std::thread::current()
             .name()
             .unwrap_or("unnamed")
             .to_owned();
         let bottle = std::env::temp_dir().join(format!(
-            "wie-dllcache-{tag}-{}-{thread}",
+            "wie-dllcache-{label}-{}-{thread}",
             std::process::id()
         ));
-        let app = bottle.join("drive_c/App");
-        std::fs::create_dir_all(&app).expect("mkdir bottle App");
+        let app_dir = bottle.join("drive_c/App");
+        std::fs::create_dir_all(&app_dir).expect("mkdir bottle App");
         let volumes = VolumeConfig {
             bottle_root: Some(bottle.clone()),
             drive_d_root: None,
         };
-        (app, volumes)
+        (app_dir, volumes)
     }
 
     /// The cache returns exactly what recomputing would.
@@ -1569,9 +1578,9 @@ mod relocation_tests {
 
         bytes[optional..optional + 2].copy_from_slice(&PE32_PLUS_MAGIC.to_le_bytes());
         bytes[optional + 108..optional + 112].copy_from_slice(&DATA_DIRECTORY_COUNT.to_le_bytes());
-        let dir = optional + 112 + BASE_RELOCATION_TABLE_INDEX * 8;
-        bytes[dir..dir + 4].copy_from_slice(&reloc_dir.0.to_le_bytes());
-        bytes[dir + 4..dir + 8].copy_from_slice(&reloc_dir.1.to_le_bytes());
+        let dir_offset = optional + 112 + BASE_RELOCATION_TABLE_INDEX * 8;
+        bytes[dir_offset..dir_offset + 4].copy_from_slice(&reloc_dir.0.to_le_bytes());
+        bytes[dir_offset + 4..dir_offset + 8].copy_from_slice(&reloc_dir.1.to_le_bytes());
 
         let section = optional + OPTIONAL_HEADER_SIZE;
         bytes[section..section + 5].copy_from_slice(b".text");
@@ -1598,12 +1607,15 @@ mod relocation_tests {
 
     #[test]
     fn a_stripped_image_is_still_refused() {
-        let err = relocate(&synthetic_pe(
+        let relocate_error = relocate(&synthetic_pe(
             IMAGE_FILE_DLL | IMAGE_FILE_RELOCS_STRIPPED,
             (0, 0),
         ))
         .expect_err("a stripped image cannot be relocated");
-        assert!(err.to_string().contains("relocations stripped"), "{err}");
+        assert!(
+            relocate_error.to_string().contains("relocations stripped"),
+            "{relocate_error}"
+        );
     }
 }
 
