@@ -52,25 +52,25 @@ pub fn unicode_to_cp1252_byte(ch: char) -> Option<u8> {
 /// Decode ACP/Windows-1252 bytes to a Rust UTF-8 string.
 #[must_use]
 pub fn decode_acp(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+    let mut decoded = String::with_capacity(bytes.len());
     for &b in bytes {
         if let Some(ch) = char::from_u32(u32::from(cp1252_byte_to_u16(b))) {
-            out.push(ch);
+            decoded.push(ch);
         } else {
-            out.push('\u{FFFD}');
+            decoded.push('\u{FFFD}');
         }
     }
-    out
+    decoded
 }
 
 /// Encode a Rust string to ACP/Windows-1252 bytes (unmappable → `?`).
 #[must_use]
 pub fn encode_acp(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len());
+    let mut encoded = Vec::with_capacity(text.len());
     for ch in text.chars() {
-        out.push(unicode_to_cp1252_byte(ch).unwrap_or(b'?'));
+        encoded.push(unicode_to_cp1252_byte(ch).unwrap_or(b'?'));
     }
-    out
+    encoded
 }
 
 /// Decode guest ANSI string bytes, preferring UTF-8 (WIE's A-string
@@ -119,8 +119,8 @@ pub fn wide_to_multibyte(code_page: u32, units: &[u16]) -> Option<Vec<u8>> {
         0 | CP_ACP => encode_acp(&text), // CP_ACP == 1252
         CP_OEMCP | 1 | 2 | 3 => text
             .chars()
-            .map(|c| {
-                let cp = u32::from(c);
+            .map(|character| {
+                let cp = u32::from(character);
                 if cp <= 0xFF {
                     u8::try_from(cp).unwrap_or(b'?')
                 } else {

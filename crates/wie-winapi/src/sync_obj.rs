@@ -179,7 +179,7 @@ impl SyncState {
     pub fn register_thread(&mut self, tid: u32, ctx: ThreadContext) -> (u64, Arc<ThreadObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
-        let obj = Arc::new(ThreadObject {
+        let object = Arc::new(ThreadObject {
             tid,
             handle: handle_u64,
             exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
@@ -189,15 +189,15 @@ impl SyncState {
         });
         self.thread_cpu.insert(tid, ctx);
         self.objects
-            .insert(handle, KernelObject::Thread(Arc::clone(&obj)));
-        (handle_u64, obj)
+            .insert(handle, KernelObject::Thread(Arc::clone(&object)));
+        (handle_u64, object)
     }
 
     /// Register a Win32 event object.
     pub fn register_event(&mut self, manual_reset: bool, initial: bool) -> (u64, Arc<EventObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
-        let obj = Arc::new(EventObject {
+        let object = Arc::new(EventObject {
             handle: handle_u64,
             manual_reset,
             state: Mutex::new(EventInner { signaled: initial }),
@@ -205,8 +205,8 @@ impl SyncState {
             waiters: WaiterRegistry::default(),
         });
         self.objects
-            .insert(handle, KernelObject::Event(Arc::clone(&obj)));
-        (handle_u64, obj)
+            .insert(handle, KernelObject::Event(Arc::clone(&object)));
+        (handle_u64, object)
     }
 
     /// Register a Win32 semaphore (`CreateSemaphore*`).
@@ -219,7 +219,7 @@ impl SyncState {
         let handle_u64 = handle.as_u64();
         let initial = initial_count.clamp(0, maximum_count.max(0));
         let maximum = maximum_count.max(1);
-        let obj = Arc::new(SemaphoreObject {
+        let object = Arc::new(SemaphoreObject {
             handle: handle_u64,
             maximum,
             state: Mutex::new(SemaphoreInner { count: initial }),
@@ -227,8 +227,8 @@ impl SyncState {
             waiters: WaiterRegistry::default(),
         });
         self.objects
-            .insert(handle, KernelObject::Semaphore(Arc::clone(&obj)));
-        (handle_u64, obj)
+            .insert(handle, KernelObject::Semaphore(Arc::clone(&object)));
+        (handle_u64, object)
     }
 
     /// Register a file mapping (`CreateFileMappingW`).
@@ -243,14 +243,14 @@ impl SyncState {
     ) -> (u64, Arc<FileMappingObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
-        let obj = Arc::new(FileMappingObject {
+        let object = Arc::new(FileMappingObject {
             handle: handle_u64,
             guest_path,
             size,
         });
         self.objects
-            .insert(handle, KernelObject::FileMapping(Arc::clone(&obj)));
-        (handle_u64, obj)
+            .insert(handle, KernelObject::FileMapping(Arc::clone(&object)));
+        (handle_u64, object)
     }
 
     /// Register a directory change notification object
@@ -268,11 +268,11 @@ impl SyncState {
     ) -> (u64, Arc<DirectoryWatchObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
-        let obj = Arc::new(DirectoryWatchObject::new(guest_path, host_path));
-        obj.mask.store(mask, Ordering::Release);
+        let object = Arc::new(DirectoryWatchObject::new(guest_path, host_path));
+        object.mask.store(mask, Ordering::Release);
         self.objects
-            .insert(handle, KernelObject::DirectoryWatch(Arc::clone(&obj)));
-        (handle_u64, obj)
+            .insert(handle, KernelObject::DirectoryWatch(Arc::clone(&object)));
+        (handle_u64, object)
     }
 
     /// Register a child-process object for guest pid; returns (handle, Arc
@@ -281,7 +281,7 @@ impl SyncState {
     pub fn register_process(&mut self, pid: u32) -> (u64, Arc<ProcessObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
-        let obj = Arc::new(ProcessObject {
+        let object = Arc::new(ProcessObject {
             handle: handle_u64,
             pid,
             exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
@@ -291,8 +291,8 @@ impl SyncState {
         });
         self.process_by_pid.insert(pid, handle_u64);
         self.objects
-            .insert(handle, KernelObject::Process(Arc::clone(&obj)));
-        (handle_u64, obj)
+            .insert(handle, KernelObject::Process(Arc::clone(&object)));
+        (handle_u64, object)
     }
 
     /// Register a detached thread object with NO guest CPU-context slot.
@@ -306,7 +306,7 @@ impl SyncState {
     pub fn register_detached_thread(&mut self, tid: u32) -> (u64, Arc<ThreadObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
-        let obj = Arc::new(ThreadObject {
+        let object = Arc::new(ThreadObject {
             tid,
             handle: handle_u64,
             exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
@@ -315,8 +315,8 @@ impl SyncState {
             waiters: WaiterRegistry::default(),
         });
         self.objects
-            .insert(handle, KernelObject::Thread(Arc::clone(&obj)));
-        (handle_u64, obj)
+            .insert(handle, KernelObject::Thread(Arc::clone(&object)));
+        (handle_u64, object)
     }
 
     /// Look up a thread object by handle.
@@ -437,8 +437,8 @@ impl SyncState {
         for queue in self.cs_waiters.values() {
             queue.notify_all();
         }
-        for obj in self.objects.values() {
-            match obj {
+        for object in self.objects.values() {
+            match object {
                 KernelObject::Event(event) => event.set(),
                 KernelObject::Semaphore(semaphore) => semaphore.notify_all(),
                 KernelObject::Thread(thread) => {
@@ -489,8 +489,8 @@ impl SyncState {
 
     /// Finish the guest thread object whose TID is `tid` (if registered).
     pub fn finish_thread_object(&self, tid: u32, code: u32) {
-        for obj in self.objects.values() {
-            if let KernelObject::Thread(thread) = obj
+        for object in self.objects.values() {
+            if let KernelObject::Thread(thread) = object
                 && thread.tid == tid
             {
                 thread.finish(code);
@@ -925,14 +925,14 @@ impl SemaphoreObject {
         let Ok(mut g) = self.state.lock() else {
             return None;
         };
-        let prev = g.count;
-        let new = prev.checked_add(release_count)?;
-        if new > self.maximum {
+        let previous_count = g.count;
+        let new_count = previous_count.checked_add(release_count)?;
+        if new_count > self.maximum {
             return None;
         }
-        g.count = new;
+        g.count = new_count;
         // Wake waiters proportional to units released (notify_all is safe).
-        if prev == 0 {
+        if previous_count == 0 {
             self.cv.notify_all();
         } else {
             for _ in 0..release_count.min(16) {
@@ -943,7 +943,7 @@ impl SemaphoreObject {
         // ReleaseSemaphore(n): token to ALL registered waiters — losers
         // re-check the count and re-park (hints-never-data).
         self.waiters.wake_all(Wake::Shutdown);
-        Some(prev)
+        Some(previous_count)
     }
 
     /// Wake all waiters during process teardown (does not change count semantics for dying).
@@ -1384,11 +1384,11 @@ impl SyncState {
 
     /// Build wait targets for a handle list; `None` if any handle is invalid.
     pub fn wait_targets(&self, handles: &[u64]) -> Option<Vec<WaitTarget>> {
-        let mut out = Vec::with_capacity(handles.len());
+        let mut targets = Vec::with_capacity(handles.len());
         for &h in handles {
-            out.push(self.wait_target(h)?);
+            targets.push(self.wait_target(h)?);
         }
-        Some(out)
+        Some(targets)
     }
 }
 
