@@ -1,12 +1,12 @@
 //! Class-registry handlers: RegisterClass/UnregisterClass, ValidateRect,
 //! SetWindowLong, GetWindowDC (split from `message.rs`).
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::WndClass;
 use crate::user32::{
     FAKE_DEVICE_CONTEXT_HANDLE, HandlerContext, Result, WinApiHandlerResult, WindowClassRecord,
     read_guest_ansi_lossy, read_guest_utf16_lossy, register_window_class, with_typed_read,
 };
+use crate::win64_args::{ArgReg, read_arg};
 use anyhow::Context as _;
 
 /// Handles `USER32.dll!RegisterClassA`.

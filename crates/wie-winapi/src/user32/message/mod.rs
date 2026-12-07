@@ -11,13 +11,14 @@ use super::{
     WM_MDICREATE, WM_PAINT, WM_QUIT, WM_SETFONT, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WinApiControlSignal, WinApiHandlerResult, WinApiState, WinMsg,
     create_mdi_child_from_struct, dispatch_control_proc, find_window, find_window_mut,
-    is_known_window, read_u32, with_typed_read, write_message_structure,
+    is_known_window, with_typed_read, write_message_structure,
 };
 use crate::OuterReturn;
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::kernel32::low_u32;
 use crate::state::WindowFlags;
+use crate::win64_args::arg;
+use crate::win64_args::{ArgReg, read_arg};
 
 mod class;
 mod synth;
@@ -42,10 +43,10 @@ pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
     let maximum_message_raw = read_arg(engine, ArgReg::R9, "PeekMessageA")?;
 
-    let w_remove_msg = engine
-        .read_rsp()
-        .ok()
-        .and_then(|rsp| read_u32(engine, rsp.wrapping_add(0x28)).ok())
+    // wRemoveMsg is the 5th argument; an unreadable slot degrades to 0
+    // (`PM_NOREMOVE`).
+    let w_remove_msg = arg(engine, 4)
+        .map(|raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0))
         .unwrap_or(0);
 
     let minimum_message = low_u32(minimum_message_raw, "PeekMessageA minimum message")?;
