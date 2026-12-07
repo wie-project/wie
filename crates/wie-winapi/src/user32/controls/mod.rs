@@ -101,7 +101,7 @@ use paint::{button_invalidate_pressed, label_reset_invalid_full, paint_control};
 /// `UndoSnapshot` is the type of the public `ControlState::Edit::undo_snapshot`
 /// field, so it must be reachable at the same visibility as the enum.
 pub use edit::UndoSnapshot;
-pub(crate) use paint::label_invalidate_text_change;
+pub(crate) use paint::invalidate_label_on_text_change;
 // The EDIT dispatch arms live in `edit::messages` (`dispatch_edit_message`);
 // `controls` only keeps the cross-cutting call sites: the generic WM_LBUTTONUP
 // arm ends an EDIT's drag session, and the WM_SETFONT / WM_SETTEXT arms reset
@@ -634,7 +634,7 @@ impl ControlState {
 /// The check state of `hwnd` (`BM_GETCHECK`'s store); `BST_UNCHECKED` for
 /// anything without button state.
 #[must_use]
-pub(crate) fn button_check(state: &WinApiState, hwnd: u64) -> u8 {
+pub(crate) fn button_check_state(state: &WinApiState, hwnd: u64) -> u8 {
     match control_state(state, hwnd) {
         Some(ControlState::Button { checked, .. }) => *checked,
         _ => BST_UNCHECKED,
@@ -647,7 +647,7 @@ pub(crate) fn button_check(state: &WinApiState, hwnd: u64) -> u8 {
 /// The ONE writer behind `BM_SETCHECK`, `CheckDlgButton` and
 /// `CheckRadioButton`: a radio's siblings are cleared by the caller
 /// (`CheckRadioButton`), never here.
-pub(crate) fn set_button_check(state: &mut WinApiState, hwnd: u64, value: u8) {
+pub(crate) fn set_button_check_state(state: &mut WinApiState, hwnd: u64, value: u8) {
     if let ControlState::Button { checked, .. } = control_state_mut(state, hwnd) {
         *checked = value;
     }
@@ -671,7 +671,7 @@ fn button_auto_toggle(state: &mut WinApiState, hwnd: u64) {
     let Some((style, parent)) = find_window(state, hwnd).map(|w| (w.style, w.parent_handle)) else {
         return;
     };
-    let current = button_check(state, hwnd);
+    let current = button_check_state(state, hwnd);
     match style & BS_TYPE_MASK {
         BS_AUTOCHECKBOX => {
             let next = if current == BST_UNCHECKED {
@@ -679,7 +679,7 @@ fn button_auto_toggle(state: &mut WinApiState, hwnd: u64) {
             } else {
                 BST_UNCHECKED
             };
-            set_button_check(state, hwnd, next);
+            set_button_check_state(state, hwnd, next);
         }
         BS_AUTO3STATE => {
             let next = match current {
@@ -687,7 +687,7 @@ fn button_auto_toggle(state: &mut WinApiState, hwnd: u64) {
                 c if c == super::BST_CHECKED => super::BST_INDETERMINATE,
                 _ => BST_UNCHECKED,
             };
-            set_button_check(state, hwnd, next);
+            set_button_check_state(state, hwnd, next);
         }
         BS_AUTORADIOBUTTON => {
             let siblings: Vec<u64> = state
@@ -702,9 +702,9 @@ fn button_auto_toggle(state: &mut WinApiState, hwnd: u64) {
                 .map(|w| w.handle.as_u64())
                 .collect();
             for sibling in siblings {
-                set_button_check(state, sibling, BST_UNCHECKED);
+                set_button_check_state(state, sibling, BST_UNCHECKED);
             }
-            set_button_check(state, hwnd, super::BST_CHECKED);
+            set_button_check_state(state, hwnd, super::BST_CHECKED);
         }
         _ => {}
     }
@@ -1035,13 +1035,13 @@ impl ControlClassKind {
                 // wParam IS the state (BST_UNCHECKED/CHECKED/INDETERMINATE); a
                 // wider value is not one of the three, so it stores unchecked.
                 let requested = u8::try_from(word_parameter).unwrap_or(BST_UNCHECKED);
-                set_button_check(state, hwnd, requested);
+                set_button_check_state(state, hwnd, requested);
                 Ok(Some(0))
             }
             // BM_GETCHECK: the stored check state (BST_UNCHECKED when the
             // window has no button state).
             (ControlClassKind::Button, WinMsg::BM_GETCHECK) => {
-                Ok(Some(u64::from(button_check(state, hwnd))))
+                Ok(Some(u64::from(button_check_state(state, hwnd))))
             }
             // BM_GETSTATE: BST_PUSHED | BST_FOCUS (winuser.h state bits).
             (ControlClassKind::Button, WinMsg::BM_GETSTATE) => {
@@ -1168,7 +1168,7 @@ impl ControlClassKind {
                     // A label caption change narrows the next paint to the
                     // caption rect (the face/border are unchanged).
                     Some(ControlClassKind::Button | ControlClassKind::Static) => {
-                        label_invalidate_text_change(state, hwnd, &old_text, &text)
+                        invalidate_label_on_text_change(state, hwnd, &old_text, &text)
                     }
                     _ => {}
                 }
@@ -1418,8 +1418,9 @@ fn control_text_length(text: &str, unicode: bool) -> u64 {
 fn window_text(state: &WinApiState, hwnd: u64) -> String {
     state
         .try_window_state()
-        .and_then(|ws| {
-            ws.windows
+        .and_then(|window_state| {
+            window_state
+                .windows
                 .iter()
                 .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
         })
@@ -1463,9 +1464,11 @@ fn control_state_mut(state: &mut WinApiState, hwnd: u64) -> &mut ControlState {
 }
 /// Read-only per-window control UI state.
 fn control_state(state: &WinApiState, hwnd: u64) -> Option<&ControlState> {
-    state
-        .try_window_state()
-        .and_then(|ws| ws.control_states.get(&crate::handles::Hwnd::from(hwnd)))
+    state.try_window_state().and_then(|window_state| {
+        window_state
+            .control_states
+            .get(&crate::handles::Hwnd::from(hwnd))
+    })
 }
 
 /// The item list of a LISTBOX/COMBOBOX state (empty for other kinds).

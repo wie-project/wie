@@ -404,7 +404,11 @@ pub(super) fn pending_label_invalid(
 ) -> crate::user32::controls::LabelInvalidation {
     let control = state
         .try_window_state()
-        .and_then(|ws| ws.control_states.get(&crate::handles::Hwnd::from(hwnd)))
+        .and_then(|window_state| {
+            window_state
+                .control_states
+                .get(&crate::handles::Hwnd::from(hwnd))
+        })
         .expect("the control state is seeded by its first message");
     match control {
         crate::user32::controls::ControlState::Button { invalidation, .. }
