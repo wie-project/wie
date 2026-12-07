@@ -36,7 +36,7 @@ on `feat/vm-translator`.
 | `vm:` counters in the `WIE_RUNTIME_PROFILE` report (`320e56a`) | VM boundary counters no longer need `WIE_VM_STATS=1` (`run_ns` still gated — see `VmStats`) |
 | Slice deadlines in translated code (vtimer, `arm_slice`) | an exit-less loop is interruptible again: Ctrl+C on a `for(;;){}` guest lands in **0.13 s** (was a hang needing `kill -9`); `long_loop` unchanged at ~109 ms, 2 slices. It also got DOOM Retro its first frame — see [where-time-goes.md](where-time-goes.md) |
 | Adaptive acquisition of the shared WinAPI lock (`lock_timed`) | `mt_stress` lock wait **9.84 → 0.83–1.11 ms**, wall **26.9 → 19–20 ms** (5 runs), presenter wait unchanged at 0.00 |
-| Headless link line: `gui` cargo feature (`a4452f8`) | headless `otool -L` 16 frameworks → 3; `wie --help` −1.1 ms; **gui is ON by default** — the opt-out is `--no-default-features` |
+| Headless link line: `gui` cargo feature (`a4452f8`) | headless `otool -L` 16 frameworks → 3; `wie --help` −1.1 ms. **Reverted 2026-12-07**: WIE always ships the GUI, so the feature and the headless build were removed |
 
 Skipped or rejected, with the reason:
 
@@ -91,9 +91,9 @@ libSystem-only floor binary takes ~4.9 ms, so our unique tax was ~2-4 ms. The
 dlopen-shim idea was wrong twice over: the AppKit call sites are objc2-based
 (not manual `extern "C"`), and the frameworks enter the link line through
 winit/muda/rfd/wgpu's own `#[link]` attributes. What landed instead is a
-`gui` cargo feature — **on by default** — that gates the windowed subtree and
-the native panel bridges; the headless opt-out is
-`cargo build -p wie-cli --no-default-features`.
+`gui` cargo feature that gated the windowed subtree and the native panel
+bridges. It was removed on 2026-12-07: WIE is not meant to exist without its
+GUI, so every macOS build links the frameworks and pays this spawn tax.
 
 Measured on this macOS 26 build (dyld now preloads ~600 images — Metal
 included — into *every* process, so our link only uniquely forced ~40):

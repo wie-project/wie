@@ -580,12 +580,6 @@ run_step() {
     fmt)           cargo fmt --all --check --manifest-path "$ROOT/Cargo.toml" ;;
     clippy)
         cargo clippy --workspace --all-targets --manifest-path "$ROOT/Cargo.toml"
-        # wie-cli's `gui` cargo feature (winit/wgpu presenter + the AppKit
-        # panel bridges) is ON by default, so the workspace pass above already
-        # lints the gated code. The headless build (`--no-default-features`)
-        # is the other supported config — lint it too, or the `#[cfg]` halves
-        # that only compile without the feature would silently rot.
-        cargo clippy -p wie-cli --all-targets --no-default-features --manifest-path "$ROOT/Cargo.toml"
         ;;
     guest-dlls)    "$ROOT/scripts/fetch.sh" wine ;;
     micro-exes)    make -C "$ROOT/micro-exes" ;;
