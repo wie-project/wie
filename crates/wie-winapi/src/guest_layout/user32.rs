@@ -904,15 +904,8 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::guest_memory::{with_typed_read, with_typed_write};
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
-
-    /// Minimal engine with mapped guest memory for view round-trips.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Read the raw guest bytes at `va` (bypasses the typed views).
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
@@ -922,7 +915,7 @@ mod tests {
     }
     #[test]
     fn wnd_class_ex_write_places_every_field_at_the_pinned_offsets() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7000_u64;
         with_typed_write::<WndClassEx, _, _>(&mut engine, va, |wc| {
             wc.cb_size = 80;
@@ -967,7 +960,7 @@ mod tests {
     fn wnd_class_read_preserves_guest_padding_bytes() {
         // WNDCLASS has 4 implicit pad bytes between style and lpfnWndProc.
         // A read view must surface the guest's bytes unchanged.
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7100_u64;
         let mut bytes = vec![0_u8; 72];
         bytes[0..4].copy_from_slice(&0x0000_0001_u32.to_le_bytes());
@@ -986,7 +979,7 @@ mod tests {
 
     #[test]
     fn wnd_class_write_zero_fills_padding_between_style_and_wndproc() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7200_u64;
         with_typed_write::<WndClass, _, _>(&mut engine, va, |wc| {
             wc.style = 7;
@@ -1004,7 +997,7 @@ mod tests {
 
     #[test]
     fn create_struct_write_matches_hand_written_byte_pattern() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7300_u64;
         with_typed_write::<CreateStruct, _, _>(&mut engine, va, |cs| {
             cs.create_params = 0xAAAA;
@@ -1043,7 +1036,7 @@ mod tests {
 
     #[test]
     fn rect_and_point_read_write_round_trip_and_stage() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         // WinRect write/read round trip at an aligned address.
         with_typed_write::<WinRect, _, _>(&mut engine, 0x7400, |rect| {
             rect.left = -5;
@@ -1077,7 +1070,7 @@ mod tests {
 
     #[test]
     fn menu_item_info_write_preserves_pads_and_all_fields() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7600_u64;
         with_typed_write::<MenuItemInfo, _, _>(&mut engine, va, |info| {
             info.cb_size = 80;
@@ -1105,7 +1098,7 @@ mod tests {
 
     #[test]
     fn track_mouse_event_read_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7700_u64;
         let mut bytes = vec![0_u8; 24];
         bytes[0..4].copy_from_slice(&24_u32.to_le_bytes());
@@ -1132,7 +1125,7 @@ mod tests {
     /// (see CLAUDE.md), so every offset is asserted against the raw bytes.
     #[test]
     fn raw_input_keyboard_record_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7400_u64;
         // sizeof(RAWINPUTHEADER)=24 + sizeof(RAWKEYBOARD)=16 = 40 packed bytes.
         with_typed_write::<RawInputHeader, _, _>(&mut engine, va, |header| {
@@ -1173,7 +1166,7 @@ mod tests {
     /// is ULONG-aligned, so it starts at +4 and not at +2.
     #[test]
     fn raw_input_mouse_record_places_the_button_union_at_offset_four() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7500_u64;
         with_typed_write::<RawInputHeader, _, _>(&mut engine, va, |header| {
             header.device_type = RIM_TYPE_MOUSE;
@@ -1214,7 +1207,7 @@ mod tests {
     /// `GetRawInputDeviceList`/`GetRawInputDeviceInfo` write.
     #[test]
     fn raw_input_device_structs_match_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7600_u64;
         with_typed_write::<RawInputDevice, _, _>(&mut engine, va, |device| {
             device.usage_page = HID_USAGE_PAGE_GENERIC;
@@ -1273,7 +1266,7 @@ mod tests {
     /// keyboard it wrote through `GetRawInputData`.
     #[test]
     fn raw_input_fixed_blob_places_the_payload_union_at_offset_24() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7700_u64;
         with_typed_write::<RawInput, _, _>(&mut engine, va, |input| {
             input.header.device_type = RIM_TYPE_HID;

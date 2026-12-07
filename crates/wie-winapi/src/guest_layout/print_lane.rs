@@ -60,15 +60,8 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::guest_memory::{with_typed_read, with_typed_write};
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
-
-    /// Minimal engine with mapped guest memory for view round-trips.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Read the raw guest bytes at `va` (bypasses the typed views).
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
@@ -79,7 +72,7 @@ mod tests {
 
     #[test]
     fn doc_info_w_round_trip_pins_padding_and_pointer_offsets() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7100_u64;
         with_typed_write::<DocInfoW, _, _>(&mut engine, va, |docinfo| {
             docinfo.cb_size = 40;
