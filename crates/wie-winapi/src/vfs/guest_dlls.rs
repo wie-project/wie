@@ -426,7 +426,7 @@ fn seed_cached(system32: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     for (dll, path) in &cached {
-        install(&system32.join(dll.name), &std::fs::read(path)?)?;
+        install_from_file(path, &system32.join(dll.name))?;
     }
     install(&stamp, stamp_text.as_bytes())
 }
@@ -435,11 +435,10 @@ fn seed_from_dir(source: &Path, system32: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
         let target = system32.join(entry.file_name());
-        let bytes = std::fs::read(entry.path())?;
-        if holds_exactly(&target, &bytes) {
+        if paths_hold_exactly(&target, &entry.path()) {
             continue;
         }
-        install(&target, &bytes)?;
+        install_from_file(&entry.path(), &target)?;
     }
     // The next run without the override restores the cached set.
     match std::fs::remove_file(system32.join(STAMP_FILE)) {
@@ -451,28 +450,38 @@ fn seed_from_dir(source: &Path, system32: &Path) -> std::io::Result<()> {
 /// Bytes read per step when checking whether a seeded DLL is unchanged.
 const SEED_COMPARE_CHUNK: usize = 64 * 1024;
 
-/// Whether `path` holds exactly `bytes`.
+/// Whether the file at `target` holds exactly the bytes of the file at
+/// `source`.
 ///
-/// Compares in fixed chunks rather than reading the target whole: the source
-/// bytes are already in memory, so a second full copy of a 10 MB DLL — held
-/// beside the first one — would only answer "unchanged?".
-fn holds_exactly(path: &Path, bytes: &[u8]) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
+/// Compares in fixed chunks, never whole: `system32` holds several 10 MB DLLs,
+/// and reading a pair of them into memory to answer one bit would cost what
+/// mapping them avoids.
+fn paths_hold_exactly(target: &Path, source: &Path) -> bool {
+    let (Ok(target), Ok(source)) = (std::fs::File::open(target), std::fs::File::open(source))
+    else {
         return false;
     };
-    let mut reader = std::io::BufReader::new(file);
-    let mut buffer = vec![0_u8; SEED_COMPARE_CHUNK];
-    for expected in bytes.chunks(SEED_COMPARE_CHUNK) {
-        let Some(chunk) = buffer.get_mut(..expected.len()) else {
+    let mut target = std::io::BufReader::new(target);
+    let mut source = std::io::BufReader::new(source);
+    let mut expected = vec![0_u8; SEED_COMPARE_CHUNK];
+    let mut found = vec![0_u8; SEED_COMPARE_CHUNK];
+    loop {
+        let Ok(read) = source.read(&mut expected) else {
             return false;
         };
-        if reader.read_exact(chunk).is_err() || *chunk != *expected {
+        if read == 0 {
+            break;
+        }
+        let (Some(expected), Some(found)) = (expected.get(..read), found.get_mut(..read)) else {
+            return false;
+        };
+        if target.read_exact(found).is_err() || *found != *expected {
             return false;
         }
     }
     // Same bytes so far, and not one more: a longer target still differs.
     let mut probe = [0_u8; 1];
-    reader.read(&mut probe).is_ok_and(|read| read == 0)
+    target.read(&mut probe).is_ok_and(|read| read == 0)
 }
 
 /// Write beside the target and rename: another session may be mapping the old
@@ -480,6 +489,15 @@ fn holds_exactly(path: &Path, bytes: &[u8]) -> bool {
 fn install(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let staged = target.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&staged, bytes)?;
+    std::fs::rename(&staged, target)
+}
+
+/// Copy `source` over `target` through the same stage-and-rename, streaming the
+/// bytes: a whole-file `Vec` per seeded DLL would leave its pages behind in the
+/// malloc zone.
+fn install_from_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    let staged = target.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::copy(source, &staged)?;
     std::fs::rename(&staged, target)
 }
 
@@ -519,23 +537,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wie-holds-exactly-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("probe.dll");
+        let other = dir.join("seed.dll");
         std::fs::write(&path, b"abc").expect("write probe");
-        assert!(holds_exactly(&path, b"abc"));
-        assert!(!holds_exactly(&path, b"abd"));
-        assert!(
-            !holds_exactly(&path, b"ab"),
-            "a target with a byte to spare differs"
-        );
-        assert!(
-            !holds_exactly(&path, b"abcd"),
-            "a target that ends early differs"
-        );
-        assert!(!holds_exactly(&dir.join("absent.dll"), b"abc"));
+        let compare = |bytes: &[u8]| {
+            std::fs::write(&other, bytes).expect("write seed");
+            paths_hold_exactly(&path, &other)
+        };
+        assert!(compare(b"abc"));
+        assert!(!compare(b"abd"));
+        assert!(!compare(b"ab"), "a target with a byte to spare differs");
+        assert!(!compare(b"abcd"), "a target that ends early differs");
+        assert!(!paths_hold_exactly(&dir.join("absent.dll"), &other));
+        assert!(!paths_hold_exactly(&path, &dir.join("absent.dll")));
         // Across the chunk boundary, where a naive prefix compare would stop.
         let big = vec![7_u8; SEED_COMPARE_CHUNK + 5];
         std::fs::write(&path, &big).expect("write big probe");
-        assert!(holds_exactly(&path, &big));
-        assert!(!holds_exactly(&path, &big[..SEED_COMPARE_CHUNK]));
+        assert!(compare(&big));
+        assert!(!compare(&big[..SEED_COMPARE_CHUNK]));
         std::fs::remove_dir_all(&dir).expect("clean temp dir");
     }
 
