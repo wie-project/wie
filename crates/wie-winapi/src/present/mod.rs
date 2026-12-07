@@ -347,6 +347,11 @@ struct ChannelInner {
     z_rev: u64,
     /// Mirror of `PresentState::windows_rev`.
     windows_rev: u64,
+    /// HWNDs the guest made GPU-class — a D3D9 device or a current WGL context
+    /// is bound to them (see [`PresentChannel::mark_gpu_class`]). Written by
+    /// the guest thread, read by the host presenter to pick that window's
+    /// present backend; dropped with the window.
+    gpu_class: ahash::HashSet<crate::handles::Hwnd>,
     /// Presenter-side present wall-time accumulators (written by the host
     /// presenter, read by the profile dump).
     present_ns: u128,
@@ -363,6 +368,7 @@ impl PresentChannel {
                 z_order: Vec::new(),
                 z_rev: 0,
                 windows_rev: 0,
+                gpu_class: ahash::HashSet::new(),
                 present_ns: 0,
                 present_ns_last: 0,
             }),
@@ -706,6 +712,33 @@ impl PresentChannel {
     #[must_use]
     pub fn windows_rev(&self) -> u64 {
         self.lock_inner().windows_rev
+    }
+
+    /// Mark `window` GPU-class: the guest bound a D3D9 device or a current WGL
+    /// context to it, so a host that can render on the GPU may move this
+    /// window's presenter there.
+    ///
+    /// Guest side, on the documented `WinApiState` → channel order. The set
+    /// lives on the channel rather than in [`PresentState`] for the reason
+    /// `spare_buffers` does: the host presenter is the only reader and must
+    /// never wait on the big lock a guest handler holds. Idempotent — a guest
+    /// that recreates its device re-marks the same window.
+    pub fn mark_gpu_class(&self, window: crate::handles::Hwnd) {
+        let mut inner = self.lock_inner();
+        inner.gpu_class.insert(window);
+    }
+
+    /// Drop `window`'s GPU-class mark — the window was destroyed, so the mark
+    /// must not outlive it (a later window could reuse the handle value).
+    pub(crate) fn clear_gpu_class(&self, window: crate::handles::Hwnd) {
+        let mut inner = self.lock_inner();
+        inner.gpu_class.remove(&window);
+    }
+
+    /// Whether [`Self::mark_gpu_class`] was called for `window`.
+    #[must_use]
+    pub fn is_gpu_class(&self, window: crate::handles::Hwnd) -> bool {
+        self.lock_inner().gpu_class.contains(&window)
     }
 
     /// The mirrored z-order revision.
@@ -1393,6 +1426,20 @@ impl PresentState {
             .sync_z(self.z_rev, &self.z_order, self.windows_rev);
     }
 
+    /// Mark `hwnd` GPU-class: the guest bound a D3D9 device or a current WGL
+    /// context to it.
+    ///
+    /// This is the signal the host presenter selects on — a window with a GPU
+    /// client is the one whose frames a GPU presenter should carry. The mark
+    /// itself changes nothing about the CPU frame path (the device and GL
+    /// renderers still rasterize as they did); it only travels to the host
+    /// through the [`PresentChannel`] mirror, so the presenter can read it
+    /// without the big lock. Called by `d3d9::handle_create_device` and
+    /// `opengl32_wgl::handle_wgl_make_current`.
+    pub fn mark_gpu_class(&mut self, hwnd: crate::handles::Hwnd) {
+        self.channel.mark_gpu_class(hwnd);
+    }
+
     /// Register a newly created top-level window at the TOP of the z-order.
     ///
     /// Bumps BOTH revisions: the window-set revision (the presenter
@@ -1426,6 +1473,9 @@ impl PresentState {
         // surface) or leak its entries.
         self.revisions.content_rev.remove(&hwnd);
         self.revisions.last_published_rev.remove(&hwnd);
+        // The GPU-class mark belongs to the window's lifetime: a destroyed
+        // handle must not keep presenting on the GPU path.
+        self.channel.clear_gpu_class(hwnd);
         self.sync_channel_z();
     }
 

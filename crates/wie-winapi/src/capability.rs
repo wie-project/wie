@@ -319,6 +319,15 @@ pub trait PresentAccess {
     /// Top-level handles in back-to-front z-order.
     fn top_level_z_order(&mut self) -> &[Hwnd];
 
+    /// Mark `window` GPU-class: the guest bound a D3D9 device or made a WGL
+    /// context current on it, so the host may present this window on the GPU.
+    ///
+    /// Nothing the guest can observe changes — the device and GL handlers keep
+    /// rasterizing on the CPU exactly as they did. The mark only travels to the
+    /// host presenter (through the [`crate::present::PresentChannel`] mirror),
+    /// which uses it to pick the window's present backend.
+    fn mark_gpu_class(&mut self, window: Hwnd);
+
     /// Invoke the host presenter's wake callback, if one is registered.
     fn wake_presenter(&mut self);
 }
@@ -396,6 +405,10 @@ impl PresentAccess for WinApiState {
 
     fn top_level_z_order(&mut self) -> &[Hwnd] {
         self.present().z_order.as_slice()
+    }
+
+    fn mark_gpu_class(&mut self, window: Hwnd) {
+        self.present().mark_gpu_class(window);
     }
 
     fn wake_presenter(&mut self) {
