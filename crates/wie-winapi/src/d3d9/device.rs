@@ -268,6 +268,10 @@ pub fn handle_device_release(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             state.d3d9().d3d9_capture_emu_dirty_rt.clear();
             state.d3d9().d3d9_capture_rt_seen.clear();
             state.d3d9().d3d9_capture_depth_seen.clear();
+            // The GPU render target belongs to the device that rendered into
+            // it (a published frame may still hold it, which is why the target
+            // is reference-counted rather than borrowed).
+            state.d3d9().d3d9_gpu_target = None;
         }
 
         u64::from(remaining_references)
@@ -313,6 +317,78 @@ pub fn handle_direct3d9_release(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 
     ctx.finish(return_value)
 }
+
+/// The `Clear` rect list as the guest described it — read once, shared by the
+/// capture stream and the GPU path (the CPU path fills as it walks the rects).
+///
+/// A rect block the guest cannot read yields no rects, which every caller
+/// already treats as "clear nothing listed" rather than "clear everything".
+fn clear_rects(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    rects_va: u64,
+    rect_count: usize,
+) -> Vec<crate::gdi32::IRect> {
+    let mut rects: Vec<crate::gdi32::IRect> = Vec::new();
+    if rects_va == 0 || rect_count == 0 {
+        return rects;
+    }
+    let mut rect_bytes = vec![0_u8; rect_count.saturating_mul(16)];
+    if engine.mem_read(rects_va, &mut rect_bytes).is_err() {
+        return rects;
+    }
+    for chunk in rect_bytes.chunks(16).take(rect_count) {
+        let i32_at = |offset: usize| {
+            i32::from_le_bytes(
+                chunk
+                    .get(offset..offset.saturating_add(4))
+                    .and_then(|s| s.try_into().ok())
+                    .unwrap_or([0; 4]),
+            )
+        };
+        rects.push(crate::gdi32::IRect {
+            left: i32_at(0),
+            top: i32_at(4),
+            right: i32_at(8),
+            bottom: i32_at(12),
+        });
+    }
+    rects
+}
+
+/// The device's GPU render target at `width`×`height`, created on first use and
+/// recreated after a resize.
+///
+/// `None` when this host has no GPU device (`crate::gpu::shared_gpu`) or the
+/// target cannot be created — the caller then keeps its CPU path, which is why
+/// `WIE_D3D9=gpu` on a host without Metal still runs.
+fn gpu_target(
+    state: &mut WinApiState,
+    width: u32,
+    height: u32,
+) -> Option<std::sync::Arc<crate::gpu::RenderTarget>> {
+    if let Some(target) = state.d3d9().d3d9_gpu_target.as_ref()
+        && target.matches(width, height)
+    {
+        return Some(std::sync::Arc::clone(target));
+    }
+    let device = crate::gpu::shared_gpu()?;
+    match crate::gpu::RenderTarget::new(device, width, height) {
+        Ok(target) => {
+            let target = std::sync::Arc::new(target);
+            state.d3d9().d3d9_gpu_target = Some(std::sync::Arc::clone(&target));
+            Some(target)
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "wiegui",
+                %error,
+                "D3D9: no GPU render target; this device stays on the CPU path"
+            );
+            None
+        }
+    }
+}
+
 /// Handles `IDirect3DDevice9::Present` (vtable slot 17).
 ///
 /// Publishes the backbuffer through `PresentState` as a `SurfaceFrame` — the
@@ -346,6 +422,26 @@ pub fn handle_present(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
             d3d.d3d9_present_hwnd,
         )
     };
+    if super::gpu_mode()
+        && backbuffer_width > 0
+        && backbuffer_height > 0
+        && hwnd != crate::handles::Hwnd::NULL
+        && let Some(target) = gpu_target(state, backbuffer_width, backbuffer_height)
+    {
+        // WIE_D3D9=gpu: publish the device's render target — the texture the
+        // GPU `Clear` (and, in phase 3, the draws) wrote — instead of blitting
+        // a CPU backbuffer into the window surface. The presenter samples it
+        // directly; a consumer that needs bytes reads it back.
+        tracing::debug!(
+            target: "wiegui",
+            hwnd = hwnd.as_u64(),
+            width = target.width(),
+            height = target.height(),
+            "D3D9 Present on the GPU"
+        );
+        state.present().publish_gpu_frame(hwnd, target);
+        return ctx.finish(D3D_OK);
+    }
     if state.present().channel.capture_enabled() {
         // Wave 2 slice 2: the capture path — flush the recorded op stream to
         // the capture render thread (which replays it into its own backbuffer
@@ -458,31 +554,43 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     let color = low_u32(color_raw, "Clear color")?;
     let color_0rgb = color & D3DCOLOR_RGB_MASK;
 
+    if clear_target && super::gpu_mode() && state.d3d9().d3d9_render_target == 0 {
+        // WIE_D3D9=gpu: the colour clear runs as a render pass into the
+        // device's offscreen render target, which `Present` publishes. The CPU
+        // backbuffer is deliberately not touched — it is not the frame any
+        // more, so filling it would be work nobody reads. A bound render target
+        // (`SetRenderTarget`) keeps the CPU path: those surfaces are read back
+        // through `LockRect` and are not what this phase put on the GPU.
+        let (width, height) = (
+            state.d3d9().d3d9_backbuffer_width,
+            state.d3d9().d3d9_backbuffer_height,
+        );
+        if width > 0
+            && height > 0
+            && let Some(target) = gpu_target(state, width, height)
+        {
+            let rects = clear_rects(engine, rects_va, rect_count);
+            target.clear(color_0rgb, &rects);
+            state.d3d9().d3d9_dirty = None;
+            tracing::debug!(
+                target: "wiegui",
+                width,
+                height,
+                rects = rects.len(),
+                "D3D9 Clear on the GPU"
+            );
+            return ctx.finish(D3D_OK);
+        }
+    }
+
     if super::capture::capture_enabled(state) {
         // Wave 2: record the clear as a self-contained op — the capture
         // render thread performs the fills into its own target copies.
-        let mut rects: Vec<crate::gdi32::IRect> = Vec::new();
-        if clear_target && rects_va != 0 && rect_count > 0 {
-            let mut rect_bytes = vec![0_u8; rect_count.saturating_mul(16)];
-            if engine.mem_read(rects_va, &mut rect_bytes).is_ok() {
-                for chunk in rect_bytes.chunks(16).take(rect_count) {
-                    let i32_at = |offset: usize| {
-                        i32::from_le_bytes(
-                            chunk
-                                .get(offset..offset.saturating_add(4))
-                                .and_then(|s| s.try_into().ok())
-                                .unwrap_or([0; 4]),
-                        )
-                    };
-                    rects.push(crate::gdi32::IRect {
-                        left: i32_at(0),
-                        top: i32_at(4),
-                        right: i32_at(8),
-                        bottom: i32_at(12),
-                    });
-                }
-            }
-        }
+        let rects = if clear_target && rects_va != 0 && rect_count > 0 {
+            clear_rects(engine, rects_va, rect_count)
+        } else {
+            Vec::new()
+        };
         let (target, depth_stencil) = {
             let d3d = state.d3d9();
             (d3d.d3d9_render_target, d3d.d3d9_depth_stencil)

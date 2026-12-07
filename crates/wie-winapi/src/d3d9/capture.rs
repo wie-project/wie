@@ -289,7 +289,16 @@ pub(crate) struct CaptureHandback {
 /// Whether the capture pipeline is live for this session (the render thread
 /// spawned and the gate flipped). Every record/flush site checks this first —
 /// when false, the legacy synchronous raster path runs unchanged.
+///
+/// `WIE_D3D9=gpu` also reads false: the capture stream exists to move the CPU
+/// replay off the emulator thread and publish its result, and under the GPU knob
+/// the guest renderer owns the published frame. Leaving it armed would record
+/// ops for a flush that never comes (the GPU `Present` publishes the texture
+/// instead), growing the stream without bound.
 pub(crate) fn capture_enabled(state: &mut WinApiState) -> bool {
+    if super::gpu_mode() {
+        return false;
+    }
     state.present().channel.capture_enabled()
 }
 

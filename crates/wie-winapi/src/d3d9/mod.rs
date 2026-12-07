@@ -578,6 +578,51 @@ fn d3d9_render_scale() -> u32 {
         .map_or(1, |s| s.next_power_of_two().clamp(1, MAX_SCALE))
 }
 
+/// Whether the D3D9 frame path runs on the GPU (`WIE_D3D9=gpu`).
+///
+/// `cpu` (the default) is the software rasterizer: `Clear` and `Draw*` write
+/// the host 0RGB backbuffer and `Present` blits it into the window's surface.
+/// `gpu` puts the same `Clear` and `Present` on the process-wide wgpu device
+/// ([`crate::gpu`]): the clear is a render pass into the window's offscreen
+/// render target and `Present` publishes that texture, which the host presenter
+/// blits straight to the drawable with no CPU readback.
+///
+/// **Draws are not covered yet** — the shader stages land in phase 3 — so a
+/// guest that draws under `gpu` presents its clear colour only. That is why the
+/// default stays `cpu`: the CPU path is the complete renderer until the GPU one
+/// is. Read once per process; an unknown value warns and stays on the CPU.
+pub(crate) fn gpu_mode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let armed = gpu_mode_from_value(std::env::var("WIE_D3D9").ok().as_deref());
+        if armed {
+            tracing::info!(
+                target: "wiegui",
+                "D3D9: WIE_D3D9=gpu — Clear and Present run on the GPU"
+            );
+        }
+        armed
+    })
+}
+
+/// [`gpu_mode`] over an already-read value, so the knob's parsing is a pure
+/// function of the string (the RUNBOOK row is the contract, and a unit test can
+/// state the whole mapping).
+fn gpu_mode_from_value(value: Option<&str>) -> bool {
+    match value {
+        None | Some("cpu") => false,
+        Some("gpu") => true,
+        Some(other) => {
+            tracing::warn!(
+                target: "wiegui",
+                value = other,
+                "WIE_D3D9: unknown value, using cpu"
+            );
+            false
+        }
+    }
+}
+
 /// Initialize the P3 software-render device state from the (already
 /// normalized) presentation parameters: backbuffer size, present window, and
 /// the default identity transforms + full-backbuffer viewport.
@@ -750,4 +795,24 @@ pub fn handle_create_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     };
 
     ctx.finish(return_value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gpu_mode_from_value;
+
+    /// The whole `WIE_D3D9` mapping: unset and the explicit `cpu` are the
+    /// software path (the default), `gpu` arms the GPU path, and a mistyped
+    /// value must not silently measure the other renderer — it warns and stays
+    /// on the CPU.
+    #[test]
+    fn d3d9_knob_parses_to_the_frame_path() {
+        assert!(!gpu_mode_from_value(None), "default is the CPU path");
+        assert!(!gpu_mode_from_value(Some("cpu")));
+        assert!(gpu_mode_from_value(Some("gpu")));
+        assert!(
+            !gpu_mode_from_value(Some("metal")),
+            "an unknown value falls back to the documented default"
+        );
+    }
 }
