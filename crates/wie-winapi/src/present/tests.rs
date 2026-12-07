@@ -232,6 +232,7 @@ fn empty_frame() -> SurfaceFrame {
         background_color: DEFAULT_BACKGROUND_COLOR,
         region: None,
         generation: 0,
+        gpu: None,
     }
 }
 

@@ -142,6 +142,9 @@ pub struct SurfaceFrame {
     /// Pixel height.
     pub height: u32,
     /// 0RGB pixel data, top-down, `stride * height` words (padding included).
+    ///
+    /// EMPTY when [`Self::gpu`] carries the frame: a GPU frame has no CPU copy
+    /// until a consumer asks for one ([`Self::cpu_pixels`]).
     pub pixels: Arc<Vec<u32>>,
     /// 0RGB background color of the owning window, recorded by the erase
     /// machinery (the class-brush color; `COLOR_WINDOW`-white by default).
@@ -169,6 +172,15 @@ pub struct SurfaceFrame {
     /// forces them to keep the previous Arc alive as a reference, which pins a
     /// full frame buffer and defeats the zero-copy hand-back.
     pub generation: u64,
+    /// The GPU texture holding this frame, when a GPU-class renderer drew it.
+    ///
+    /// `None` on every CPU path, where [`Self::pixels`] carries the frame. When
+    /// set, the pixels live in an offscreen render target (`wie_winapi::gpu`)
+    /// at the renderer's own resolution and the host presenter blits the
+    /// texture straight to the drawable — no CPU readback, no upload. A
+    /// consumer that needs bytes calls [`Self::cpu_pixels`], which reads the
+    /// texture back once per render.
+    pub gpu: Option<Arc<crate::gpu::RenderTarget>>,
 }
 
 impl SurfaceFrame {
@@ -186,6 +198,25 @@ impl SurfaceFrame {
             .saturating_mul(stride)
             .saturating_add(usize::try_from(x).unwrap_or(0));
         self.pixels.get(pixel_index).copied()
+    }
+
+    /// This frame's pixels as a CPU buffer, reading a GPU frame back.
+    ///
+    /// The consumers that genuinely need bytes — the Core Animation presenter,
+    /// `--screenshot`, the frame-capture hash — call this; the wgpu presenter
+    /// samples [`Self::gpu`]'s texture and never does. A CPU frame is one
+    /// refcount bump. A GPU frame reads its texture back once per render (the
+    /// result is cached on the target), so two consumers in one redraw share
+    /// one readback instead of two.
+    ///
+    /// An empty buffer when the readback itself failed (it is logged) — the
+    /// caller then writes/skips rather than treating a black frame as content.
+    #[must_use]
+    pub fn cpu_pixels(&self) -> Arc<Vec<u32>> {
+        match &self.gpu {
+            Some(target) => target.readback().unwrap_or_default(),
+            None => Arc::clone(&self.pixels),
+        }
     }
 }
 
@@ -1300,7 +1331,61 @@ impl PresentState {
             background_color,
             generation: self.generation,
             region,
+            gpu: None,
         };
+        self.emit_frame(hwnd, frame);
+    }
+
+    /// Publish a frame whose pixels live in a GPU render target.
+    ///
+    /// The GPU counterpart of [`Self::publish`]: the frame carries the texture
+    /// and an EMPTY pixel buffer, and everything else — the generation, the
+    /// record slot, the channel mirror, the wake gate, the window's background
+    /// colour — is the same path, which is what keeps the presenter's
+    /// per-window skip, the capture hash and the readback consumers working
+    /// unchanged. The renderer's resolution is the frame's, so the presenter
+    /// nearest-scales it into the window exactly as it does a CPU frame that
+    /// was stretched into the surface.
+    ///
+    /// Called from the D3D9 `Present` handler under `WIE_D3D9=gpu`; a GPU-class
+    /// renderer that never presents publishes nothing, the same as a CPU one.
+    pub(crate) fn publish_gpu_frame(
+        &mut self,
+        hwnd: crate::handles::Hwnd,
+        target: Arc<crate::gpu::RenderTarget>,
+    ) {
+        let background_color = self
+            .background_colors
+            .get(&hwnd)
+            .copied()
+            .unwrap_or(DEFAULT_BACKGROUND_COLOR);
+        self.generation = self.generation.wrapping_add(1);
+        tracing::debug!(
+            target: "wiegui",
+            hwnd = hwnd.as_u64(),
+            width = target.width(),
+            height = target.height(),
+            generation = self.generation,
+            "gpu frame published"
+        );
+        let frame = SurfaceFrame {
+            width: target.width(),
+            stride: target.width(),
+            height: target.height(),
+            pixels: Arc::new(Vec::new()),
+            background_color,
+            generation: self.generation,
+            region: None,
+            gpu: Some(target),
+        };
+        self.emit_frame(hwnd, frame);
+    }
+
+    /// Hand `frame` to every consumer of a published frame: the record slot,
+    /// the published map (the zero-copy hand-back source) and the host channel,
+    /// then fire the wake when the gate allows it. Shared by the CPU and GPU
+    /// publish paths so the two can never diverge on wake semantics.
+    fn emit_frame(&mut self, hwnd: crate::handles::Hwnd, frame: SurfaceFrame) {
         if let Some(record) = self.record.as_mut() {
             // The record slot holds the most recent frame only and is
             // overwritten on every publish; it is never mutated or read by the
@@ -1317,8 +1402,12 @@ impl PresentState {
         let old = self.published.insert(hwnd, frame);
         // Reclaim the previous published buffer if the host has released it —
         // a spare for the next `ensure_surface` so the hand-back never clones.
+        // A GPU frame's buffer is empty, so `try_unwrap` takes the (empty) Vec
+        // and the spare pool sees a zero-length buffer, which `ensure_surface`
+        // resizes on first use.
         if let Some(old_frame) = old
             && let Ok(reclaimed_pixels) = Arc::try_unwrap(old_frame.pixels)
+            && !reclaimed_pixels.is_empty()
         {
             self.channel.store_spare(hwnd, reclaimed_pixels);
         }
@@ -1332,6 +1421,7 @@ impl PresentState {
         let (old_slot, should_wake) = self.channel.publish_frame(hwnd, channel_frame);
         if let Some(old_slot) = old_slot
             && let Ok(reclaimed_pixels) = Arc::try_unwrap(old_slot.pixels)
+            && !reclaimed_pixels.is_empty()
         {
             self.channel.store_spare(hwnd, reclaimed_pixels);
         }
