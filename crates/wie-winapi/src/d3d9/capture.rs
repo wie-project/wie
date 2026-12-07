@@ -494,9 +494,12 @@ pub(crate) fn record_draw_up(
         return; // size overflow — the legacy path aborts with no pixels too
     };
     let index_info = if index_count > 0 && index_va != 0 {
-        let size = usize::from(index_format == crate::d3d9::D3DFMT_INDEX32).saturating_mul(4)
+        let index_size_bytes = usize::from(index_format == crate::d3d9::D3DFMT_INDEX32)
+            .saturating_mul(4)
             + usize::from(index_format != crate::d3d9::D3DFMT_INDEX32).saturating_mul(2);
-        index_count.checked_mul(size).map(|bytes| (size, bytes))
+        index_count
+            .checked_mul(index_size_bytes)
+            .map(|bytes| (index_size_bytes, bytes))
     } else {
         None
     };
@@ -504,15 +507,15 @@ pub(crate) fn record_draw_up(
     if engine.mem_read(data_va, &mut data).is_err() {
         return; // unmapped guest memory: skip the draw, no pixels
     }
-    let indices = index_info.and_then(|(size, index_bytes)| {
+    let indices = index_info.and_then(|(index_size_bytes, index_bytes)| {
         let mut bytes = vec![0_u8; index_bytes];
         match engine.mem_read(index_va, &mut bytes) {
-            Ok(()) => Some((bytes, size)),
+            Ok(()) => Some((bytes, index_size_bytes)),
             Err(_) => None,
         }
     });
-    let (indices, index_size) = match indices {
-        Some((bytes, size)) => (Some(Arc::new(bytes)), size),
+    let (indices, index_size_bytes) = match indices {
+        Some((bytes, index_size_bytes)) => (Some(Arc::new(bytes)), index_size_bytes),
         None => (None, 0),
     };
     let draw = build_captured_draw(
@@ -523,7 +526,7 @@ pub(crate) fn record_draw_up(
         primitive_type,
         primitive_count,
         indices,
-        index_size,
+        index_size_bytes,
         0,
         0,
     );
@@ -817,33 +820,34 @@ impl ReplayTargets {
     /// owned copies are taken (unwrapping the `Arc` when the emu thread no
     /// longer shares it, cloning otherwise).
     pub(crate) fn apply_flush(&mut self, flush: &CaptureFlush) {
-        let needed = usize::try_from(flush.bb_w.checked_mul(flush.bb_h).unwrap_or(0)).unwrap_or(0);
-        if self.backbuffer.len() != needed {
+        let texel_count =
+            usize::try_from(flush.bb_w.checked_mul(flush.bb_h).unwrap_or(0)).unwrap_or(0);
+        if self.backbuffer.len() != texel_count {
             // A dimension change resets the frame (the legacy CreateDevice
             // zero-fills the backbuffer too).
-            self.backbuffer = vec![0_u32; needed];
+            self.backbuffer = vec![0_u32; texel_count];
         }
         self.bb_w = flush.bb_w;
         self.bb_h = flush.bb_h;
         self.touched_rts.clear();
         for (va, width, height, pixels) in &flush.rt_inputs {
-            let needed = usize::try_from(width.checked_mul(*height).unwrap_or(0)).unwrap_or(0);
+            let texel_count = usize::try_from(width.checked_mul(*height).unwrap_or(0)).unwrap_or(0);
             let texels = match Arc::try_unwrap(Arc::clone(pixels)) {
                 Ok(vec) => vec,
                 Err(shared) => (*shared).clone(),
             };
-            if texels.len() != needed {
+            if texels.len() != texel_count {
                 continue; // stale input for a target whose dims no longer match
             }
             self.rts.insert(*va, (*width, *height, texels));
         }
         for (va, width, height, depth) in &flush.depth_inputs {
-            let needed = usize::try_from(width.checked_mul(*height).unwrap_or(0)).unwrap_or(0);
+            let texel_count = usize::try_from(width.checked_mul(*height).unwrap_or(0)).unwrap_or(0);
             let texels = match Arc::try_unwrap(Arc::clone(depth)) {
                 Ok(vec) => vec,
                 Err(shared) => (*shared).clone(),
             };
-            if texels.len() != needed {
+            if texels.len() != texel_count {
                 continue;
             }
             self.depths.insert(*va, (*width, *height, texels));
@@ -890,11 +894,11 @@ impl ReplayTargets {
         let Some((width, height, texels)) = self.resolve_color_output(clear.rt) else {
             return;
         };
-        let needed = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
-        if texels.len() != needed {
+        let texel_count = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
+        if texels.len() != texel_count {
             // The legacy Clear re-allocates the target filled with the clear
             // color when its buffer size is stale; mirror that.
-            *texels = vec![clear.color; needed];
+            *texels = vec![clear.color; texel_count];
             return;
         }
         if clear.rects.is_empty() {

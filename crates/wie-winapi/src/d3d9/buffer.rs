@@ -118,7 +118,7 @@ fn allocate_buffer_object(
     state: &mut WinApiState,
     iface: D3d9Iface,
 ) -> Result<u64> {
-    let (size, count, object_offset) = match iface {
+    let (allocation_bytes, method_count, object_offset) = match iface {
         D3d9Iface::VertexBuffer9 => (
             IDIRECT3DVERTEXBUFFER9_ALLOCATION_SIZE,
             IDIRECT3DVERTEXBUFFER9_METHOD_COUNT,
@@ -130,11 +130,12 @@ fn allocate_buffer_object(
             IDIRECT3DINDEXBUFFER9_OBJECT_OFFSET,
         ),
     };
-    let vtable_address = allocate_direct3d_block(engine, state, size, "IDirect3DBuffer9");
+    let vtable_address =
+        allocate_direct3d_block(engine, state, allocation_bytes, "IDirect3DBuffer9");
     if vtable_address == 0 {
         return Ok(0);
     }
-    fill_com_vtable(engine, vtable_address, iface, count)?;
+    fill_com_vtable(engine, vtable_address, iface, method_count)?;
     let object_address = vtable_address
         .checked_add(object_offset)
         .context("IDirect3DBuffer9 object address overflow")?;
@@ -297,14 +298,14 @@ fn buffer_lock_common(
     if record.locked_va != 0 || args.ppb_data == 0 {
         return Ok(D3DERR_INVALIDCALL); // double lock / null output
     }
-    let size = record.size;
-    let lock_size = if args.size == 0 {
-        size.saturating_sub(args.offset)
+    let byte_len = record.size;
+    let lock_byte_len = if args.size == 0 {
+        byte_len.saturating_sub(args.offset)
     } else {
         args.size
     };
     // The locked range must lie inside the buffer (offset + size ≤ size).
-    if args.offset > size || lock_size > size.saturating_sub(args.offset) {
+    if args.offset > byte_len || lock_byte_len > byte_len.saturating_sub(args.offset) {
         return Ok(D3DERR_INVALIDCALL);
     }
 
@@ -313,7 +314,7 @@ fn buffer_lock_common(
         .heap
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .alloc_coherent(engine, u64::from(size));
+        .alloc_coherent(engine, u64::from(byte_len));
     if block == 0 {
         return Ok(D3DERR_INVALIDCALL); // allocation failed
     }
@@ -337,11 +338,11 @@ fn buffer_unlock_common(
         return Ok(D3DERR_INVALIDCALL);
     };
     let locked_va = record.locked_va;
-    let size = usize::try_from(record.size).unwrap_or(0);
+    let byte_len = usize::try_from(record.size).unwrap_or(0);
     if locked_va == 0 {
         return Ok(D3DERR_INVALIDCALL); // not locked
     }
-    let mut bytes = vec![0_u8; size];
+    let mut bytes = vec![0_u8; byte_len];
     if engine.mem_read(locked_va, &mut bytes).is_ok()
         && let Some(record) = state.d3d9().d3d9_buffers.get_mut(&this_pointer)
         && record.data.len() == bytes.len()

@@ -20,10 +20,10 @@ pub fn handle_get_render_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let _this_pointer = read_arg(engine, ArgReg::Rcx, "GetRenderState")?;
-    let state_raw = read_arg(engine, ArgReg::Rdx, "GetRenderState")?;
+    let state_id_raw = read_arg(engine, ArgReg::Rdx, "GetRenderState")?;
     let p_value = read_arg(engine, ArgReg::R8, "GetRenderState")?;
 
-    let state_id = low_u32(state_raw, "GetRenderState state identifier")?;
+    let state_id = low_u32(state_id_raw, "GetRenderState state identifier")?;
     if p_value != 0 {
         let d3d = state.d3d9();
         let value = match d3d.d3d9_render_state.value_of(state_id) {
@@ -80,7 +80,8 @@ pub fn handle_create_depth_stencil_surface(
         if object == 0 {
             D3DERR_INVALIDCALL
         } else {
-            let depth_count = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
+            let depth_texel_count =
+                usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
             state.d3d9().d3d9_depth_surfaces.insert(
                 object,
                 DepthStencilRecord {
@@ -88,7 +89,7 @@ pub fn handle_create_depth_stencil_surface(
                     width,
                     height,
                     format,
-                    depth: std::sync::Arc::new(vec![1.0; depth_count]),
+                    depth: std::sync::Arc::new(vec![1.0; depth_texel_count]),
                 },
             );
             write_guest_u64(engine, pp_surface, object)
