@@ -121,182 +121,187 @@ fn write_heap_alloc_impl(
 ) -> Result<()> {
     // RCX = hHeap, RDX = flags, R8 = size
     // Preserve: RBX, RBP, RSI, RDI (Win64 non-volatile)
-    let mut c = Vec::new();
-    c.extend_from_slice(&[0x53, 0x55, 0x56, 0x57]); // push rbx,rbp,rsi,rdi
+    let mut code_bytes = Vec::new();
+    code_bytes.extend_from_slice(&[0x53, 0x55, 0x56, 0x57]); // push rbx,rbp,rsi,rdi
 
     // Save args: r10=heap, r11=flags, use r8 size later as eax
-    c.extend_from_slice(&[0x49, 0x89, 0xca]); // mov r10, rcx
-    c.extend_from_slice(&[0x49, 0x89, 0xd3]); // mov r11, rdx
+    code_bytes.extend_from_slice(&[0x49, 0x89, 0xca]); // mov r10, rcx
+    code_bytes.extend_from_slice(&[0x49, 0x89, 0xd3]); // mov r11, rdx
 
     // if heap != process_heap_handle → fallback
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&config.process_heap_handle.to_le_bytes());
-    c.extend_from_slice(&[0x4c, 0x39, 0xd0]); // cmp rax, r10
-    let jne_fb1 = c.len();
-    c.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]); // jne fallback
+    code_bytes.extend_from_slice(&[0x48, 0xb8]);
+    code_bytes.extend_from_slice(&config.process_heap_handle.to_le_bytes());
+    code_bytes.extend_from_slice(&[0x4c, 0x39, 0xd0]); // cmp rax, r10
+    let jne_fb1 = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]); // jne fallback
 
     // size == 0 → allocate the minimum block. `HeapAlloc(h, 0, 0)` returns a
     // freeable pointer on Windows, and the host `GuestHeap` does the same, so a
     // NULL here would be a silent divergence the guest can see.
-    c.extend_from_slice(&[0x4d, 0x85, 0xc0]); // test r8, r8
-    let jnz_sized = c.len();
-    c.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]); // jnz sized
-    c.extend_from_slice(&[0x41, 0xb8, 0x01, 0x00, 0x00, 0x00]); // mov r8d, 1
-    let sized = c.len();
+    code_bytes.extend_from_slice(&[0x4d, 0x85, 0xc0]); // test r8, r8
+    let jnz_sized = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]); // jnz sized
+    code_bytes.extend_from_slice(&[0x41, 0xb8, 0x01, 0x00, 0x00, 0x00]); // mov r8d, 1
+    let sized = code_bytes.len();
 
     // rbx = rounded size (max(size,1) then class)
-    c.extend_from_slice(&[0x4c, 0x89, 0xc3]); // mov rbx, r8
+    code_bytes.extend_from_slice(&[0x4c, 0x89, 0xc3]); // mov rbx, r8
     // if size > LARGE_THRESHOLD → fallback (host handles large)
-    c.extend_from_slice(&[0x48, 0x81, 0xfb]);
-    c.extend_from_slice(&(LARGE_THRESHOLD as u32).to_le_bytes());
-    let ja_large = c.len();
-    c.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]); // ja fallback
+    code_bytes.extend_from_slice(&[0x48, 0x81, 0xfb]);
+    code_bytes.extend_from_slice(&(LARGE_THRESHOLD as u32).to_le_bytes());
+    let ja_large = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]); // ja fallback
 
     // Round up to size class into rbx; class index into ebp.
     // Use jbe rel32 — the unrolled table is larger than rel8 range.
     let mut class_jcc_sites: Vec<(usize, usize)> = Vec::new(); // (imm_at, class_i)
     let mut set_sites: Vec<usize> = Vec::new();
     for (i, &sz) in SIZE_CLASSES.iter().enumerate() {
-        c.extend_from_slice(&[0x49, 0x81, 0xf8]); // cmp r8, imm32
-        c.extend_from_slice(&(sz as u32).to_le_bytes());
-        let jbe = c.len();
-        c.extend_from_slice(&[0x0f, 0x86, 0, 0, 0, 0]); // jbe rel32 set_i
+        code_bytes.extend_from_slice(&[0x49, 0x81, 0xf8]); // cmp r8, imm32
+        code_bytes.extend_from_slice(&(sz as u32).to_le_bytes());
+        let jbe = code_bytes.len();
+        code_bytes.extend_from_slice(&[0x0f, 0x86, 0, 0, 0, 0]); // jbe rel32 set_i
         class_jcc_sites.push((jbe + 2, i));
     }
-    let ja_no_class = c.len();
-    c.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp fallback
+    let ja_no_class = code_bytes.len();
+    code_bytes.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp fallback
 
     let mut set_labels = [0_usize; HEAP_SIZE_CLASS_COUNT];
     for (i, &sz) in SIZE_CLASSES.iter().enumerate() {
         if let Some(slot) = set_labels.get_mut(i) {
-            *slot = c.len();
+            *slot = code_bytes.len();
         }
-        c.extend_from_slice(&[0xbb]);
-        c.extend_from_slice(&(sz as u32).to_le_bytes()); // mov ebx, class_size
-        c.extend_from_slice(&[0xbd]);
-        c.extend_from_slice(&(i as u32).to_le_bytes()); // mov ebp, class_index
-        let jmp_done = c.len();
-        c.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp rounded_done
+        code_bytes.extend_from_slice(&[0xbb]);
+        code_bytes.extend_from_slice(&(sz as u32).to_le_bytes()); // mov ebx, class_size
+        code_bytes.extend_from_slice(&[0xbd]);
+        code_bytes.extend_from_slice(&(i as u32).to_le_bytes()); // mov ebp, class_index
+        let jmp_done = code_bytes.len();
+        code_bytes.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp rounded_done
         set_sites.push(jmp_done);
     }
     for (imm_at, i) in &class_jcc_sites {
         if let Some(&target) = set_labels.get(*i) {
-            patch_rel32(&mut c, *imm_at, *imm_at + 4, target);
+            patch_rel32(&mut code_bytes, *imm_at, *imm_at + 4, target);
         }
     }
 
-    let rounded_done = c.len();
+    let rounded_done = code_bytes.len();
     for jmp in &set_sites {
-        patch_rel32(&mut c, jmp + 1, jmp + 5, rounded_done);
+        patch_rel32(&mut code_bytes, jmp + 1, jmp + 5, rounded_done);
     }
 
     // rbp/ctrl: mov rsi, ctrl_va
-    c.extend_from_slice(&[0x48, 0xbe]);
-    c.extend_from_slice(&config.ctrl_va.to_le_bytes());
+    code_bytes.extend_from_slice(&[0x48, 0xbe]);
+    code_bytes.extend_from_slice(&config.ctrl_va.to_le_bytes());
     // Acquire spinlock at [rsi + HEAP_LOCK_OFFSET] so concurrent guest threads
     // cannot race on the freelist heads or bump cursor.
-    emit_spin_acquire(&mut c);
+    emit_spin_acquire(&mut code_bytes);
 
     // head = freelist[class] at ctrl+8+ebp*8
-    c.extend_from_slice(&[0x48, 0x89, 0xe8]); // mov rax, rbp
-    c.extend_from_slice(&[0x48, 0xc1, 0xe0, 0x03]); // shl rax, 3
-    c.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x06, 0x08]); // mov rcx, [rsi+rax+8]
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0xe8]); // mov rax, rbp
+    code_bytes.extend_from_slice(&[0x48, 0xc1, 0xe0, 0x03]); // shl rax, 3
+    code_bytes.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x06, 0x08]); // mov rcx, [rsi+rax+8]
     // if head == 0 → bump
-    c.extend_from_slice(&[0x48, 0x85, 0xc9]); // test rcx, rcx
-    let jz_bump = c.len();
-    c.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]); // jz bump
+    code_bytes.extend_from_slice(&[0x48, 0x85, 0xc9]); // test rcx, rcx
+    let jz_bump = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]); // jz bump
 
     // Validate head ∈ [heap_base, heap_end) before dereferencing.
-    c.extend_from_slice(&[0x48, 0xba]);
-    c.extend_from_slice(&config.heap_base.to_le_bytes());
-    c.extend_from_slice(&[0x48, 0x39, 0xd1]); // cmp rcx, base
-    let jb_bad_head = c.len();
-    c.extend_from_slice(&[0x0f, 0x82, 0, 0, 0, 0]); // jb bump (corrupt head)
-    c.extend_from_slice(&[0x48, 0xba]);
-    c.extend_from_slice(&config.heap_end.to_le_bytes());
-    c.extend_from_slice(&[0x48, 0x39, 0xd1]); // cmp rcx, end
-    let jae_bad_head = c.len();
-    c.extend_from_slice(&[0x0f, 0x83, 0, 0, 0, 0]); // jae bump
+    code_bytes.extend_from_slice(&[0x48, 0xba]);
+    code_bytes.extend_from_slice(&config.heap_base.to_le_bytes());
+    code_bytes.extend_from_slice(&[0x48, 0x39, 0xd1]); // cmp rcx, base
+    let jb_bad_head = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x82, 0, 0, 0, 0]); // jb bump (corrupt head)
+    code_bytes.extend_from_slice(&[0x48, 0xba]);
+    code_bytes.extend_from_slice(&config.heap_end.to_le_bytes());
+    code_bytes.extend_from_slice(&[0x48, 0x39, 0xd1]); // cmp rcx, end
+    let jae_bad_head = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x83, 0, 0, 0, 0]); // jae bump
 
     // pop freelist: next = [head]; freelist[class]=next; rdi=head
-    c.extend_from_slice(&[0x48, 0x8b, 0x11]); // mov rdx, [rcx]
-    c.extend_from_slice(&[0x48, 0x89, 0x54, 0x06, 0x08]); // mov [rsi+rax+8], rdx
-    c.extend_from_slice(&[0x48, 0x89, 0xcf]); // mov rdi, rcx
+    code_bytes.extend_from_slice(&[0x48, 0x8b, 0x11]); // mov rdx, [rcx]
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0x54, 0x06, 0x08]); // mov [rsi+rax+8], rdx
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0xcf]); // mov rdi, rcx
     // ensure header size
-    c.extend_from_slice(&[0x48, 0x89, 0x5f, 0xf8]); // mov [rdi-8], rbx
-    emit_spin_release(&mut c);
-    let jmp_ret = c.len();
-    c.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp ret_pos
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0x5f, 0xf8]); // mov [rdi-8], rbx
+    emit_spin_release(&mut code_bytes);
+    let jmp_ret = code_bytes.len();
+    code_bytes.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp ret_pos
 
     // bump path
-    let bump_pos = c.len();
+    let bump_pos = code_bytes.len();
     // rax = bump = [rsi]
-    c.extend_from_slice(&[0x48, 0x8b, 0x06]); // mov rax, [rsi]
+    code_bytes.extend_from_slice(&[0x48, 0x8b, 0x06]); // mov rax, [rsi]
     // payload = align16(bump + 8)
-    c.extend_from_slice(&[0x48, 0x83, 0xc0, 0x08]); // add rax, 8
-    c.extend_from_slice(&[0x48, 0x83, 0xc0, 0x0f]); // add rax, 15
-    c.extend_from_slice(&[0x48, 0x83, 0xe0, 0xf0]); // and rax, ~15
-    c.extend_from_slice(&[0x48, 0x89, 0xc7]); // mov rdi, rax  ; payload
+    code_bytes.extend_from_slice(&[0x48, 0x83, 0xc0, 0x08]); // add rax, 8
+    code_bytes.extend_from_slice(&[0x48, 0x83, 0xc0, 0x0f]); // add rax, 15
+    code_bytes.extend_from_slice(&[0x48, 0x83, 0xe0, 0xf0]); // and rax, ~15
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0xc7]); // mov rdi, rax  ; payload
     // end = payload + rounded
-    c.extend_from_slice(&[0x48, 0x89, 0xf9]); // mov rcx, rdi
-    c.extend_from_slice(&[0x48, 0x01, 0xd9]); // add rcx, rbx
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0xf9]); // mov rcx, rdi
+    code_bytes.extend_from_slice(&[0x48, 0x01, 0xd9]); // add rcx, rbx
     // if end > heap_end → release lock and fallback (OOM)
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&config.heap_end.to_le_bytes());
-    c.extend_from_slice(&[0x48, 0x39, 0xc1]); // cmp rcx, heap_end
-    let ja_oom = c.len();
-    c.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]); // ja oom_unlock
+    code_bytes.extend_from_slice(&[0x48, 0xb8]);
+    code_bytes.extend_from_slice(&config.heap_end.to_le_bytes());
+    code_bytes.extend_from_slice(&[0x48, 0x39, 0xc1]); // cmp rcx, heap_end
+    let ja_oom = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]); // ja oom_unlock
     // write bump = end
-    c.extend_from_slice(&[0x48, 0x89, 0x0e]); // mov [rsi], rcx
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0x0e]); // mov [rsi], rcx
     // write size header
-    c.extend_from_slice(&[0x48, 0x89, 0x5f, 0xf8]); // mov [rdi-8], rbx
-    emit_spin_release(&mut c);
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0x5f, 0xf8]); // mov [rdi-8], rbx
+    emit_spin_release(&mut code_bytes);
 
     // Zero payload when HEAP_ZERO_MEMORY (0x08) is set (outside the lock).
     // `rbx` is a size-class multiple of 16 (>= 16), so qword `rep stosq` is exact.
-    let ret_pos = c.len();
-    c.extend_from_slice(&[0x41, 0xf6, 0xc3, 0x08]); // test r11b, 0x08
-    let jz_no_zero = c.len();
-    c.extend_from_slice(&[0x74, 0]); // jz no_zero
-    c.extend_from_slice(&[0x48, 0x89, 0xfa]); // mov rdx, rdi
-    c.extend_from_slice(&[0x48, 0x89, 0xd9]); // mov rcx, rbx
-    c.extend_from_slice(&[0x48, 0xc1, 0xe9, 0x03]); // shr rcx, 3
-    c.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
-    c.extend_from_slice(&[0xfc]); // cld
-    c.extend_from_slice(&[0xf3, 0x48, 0xab]); // rep stosq
-    c.extend_from_slice(&[0x48, 0x89, 0xd7]); // mov rdi, rdx
-    let no_zero = c.len();
-    c[jz_no_zero + 1] = (no_zero - (jz_no_zero + 2)) as u8;
+    let ret_pos = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x41, 0xf6, 0xc3, 0x08]); // test r11b, 0x08
+    let jz_no_zero = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x74, 0]); // jz no_zero
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0xfa]); // mov rdx, rdi
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0xd9]); // mov rcx, rbx
+    code_bytes.extend_from_slice(&[0x48, 0xc1, 0xe9, 0x03]); // shr rcx, 3
+    code_bytes.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
+    code_bytes.extend_from_slice(&[0xfc]); // cld
+    code_bytes.extend_from_slice(&[0xf3, 0x48, 0xab]); // rep stosq
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0xd7]); // mov rdi, rdx
+    let no_zero = code_bytes.len();
+    code_bytes[jz_no_zero + 1] = (no_zero - (jz_no_zero + 2)) as u8;
 
-    c.extend_from_slice(&[0x48, 0x89, 0xf8]); // mov rax, rdi
-    c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]); // pop; ret
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0xf8]); // mov rax, rdi
+    code_bytes.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]); // pop; ret
 
-    let oom_unlock = c.len();
-    emit_spin_release(&mut c);
+    let oom_unlock = code_bytes.len();
+    emit_spin_release(&mut code_bytes);
 
-    let fallback = c.len();
-    c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b]); // pop
-    c.extend_from_slice(&[0x4c, 0x89, 0xd1]); // mov rcx, r10
-    c.extend_from_slice(&[0x4c, 0x89, 0xda]); // mov rdx, r11
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&config.alloc_fallback_va.to_le_bytes());
-    c.extend_from_slice(&[0xff, 0xe0]);
+    let fallback = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b]); // pop
+    code_bytes.extend_from_slice(&[0x4c, 0x89, 0xd1]); // mov rcx, r10
+    code_bytes.extend_from_slice(&[0x4c, 0x89, 0xda]); // mov rdx, r11
+    code_bytes.extend_from_slice(&[0x48, 0xb8]);
+    code_bytes.extend_from_slice(&config.alloc_fallback_va.to_le_bytes());
+    code_bytes.extend_from_slice(&[0xff, 0xe0]);
 
-    patch_rel32(&mut c, jne_fb1 + 2, jne_fb1 + 6, fallback);
-    patch_rel32(&mut c, jnz_sized + 2, jnz_sized + 6, sized);
-    patch_rel32(&mut c, ja_large + 2, ja_large + 6, fallback);
-    patch_rel32(&mut c, ja_no_class + 1, ja_no_class + 5, fallback);
-    patch_rel32(&mut c, jz_bump + 2, jz_bump + 6, bump_pos);
-    patch_rel32(&mut c, jb_bad_head + 2, jb_bad_head + 6, bump_pos);
-    patch_rel32(&mut c, jae_bad_head + 2, jae_bad_head + 6, bump_pos);
-    patch_rel32(&mut c, jmp_ret + 1, jmp_ret + 5, ret_pos);
-    patch_rel32(&mut c, ja_oom + 2, ja_oom + 6, oom_unlock);
+    patch_rel32(&mut code_bytes, jne_fb1 + 2, jne_fb1 + 6, fallback);
+    patch_rel32(&mut code_bytes, jnz_sized + 2, jnz_sized + 6, sized);
+    patch_rel32(&mut code_bytes, ja_large + 2, ja_large + 6, fallback);
+    patch_rel32(&mut code_bytes, ja_no_class + 1, ja_no_class + 5, fallback);
+    patch_rel32(&mut code_bytes, jz_bump + 2, jz_bump + 6, bump_pos);
+    patch_rel32(&mut code_bytes, jb_bad_head + 2, jb_bad_head + 6, bump_pos);
+    patch_rel32(
+        &mut code_bytes,
+        jae_bad_head + 2,
+        jae_bad_head + 6,
+        bump_pos,
+    );
+    patch_rel32(&mut code_bytes, jmp_ret + 1, jmp_ret + 5, ret_pos);
+    patch_rel32(&mut code_bytes, ja_oom + 2, ja_oom + 6, oom_unlock);
 
     engine
-        .mem_write(config.alloc_impl_va, &c)
+        .mem_write(config.alloc_impl_va, &code_bytes)
         .context("failed to write guest HeapAlloc impl")?;
-    if c.len() >= 0x400 {
-        anyhow::bail!("HeapAlloc guest impl too large: {} bytes", c.len());
+    if code_bytes.len() >= 0x400 {
+        anyhow::bail!("HeapAlloc guest impl too large: {} bytes", code_bytes.len());
     }
     Ok(())
 }
@@ -306,91 +311,91 @@ fn write_heap_free_impl(
     config: &GuestHeapAccelConfig,
 ) -> Result<()> {
     // RCX=hHeap, RDX=flags, R8=mem — r8 kept intact for host fallback.
-    let mut c = Vec::new();
-    c.extend_from_slice(&[0x53, 0x55, 0x56, 0x57]); // push rbx,rbp,rsi,rdi
-    c.extend_from_slice(&[0x49, 0x89, 0xca]); // r10=heap
-    c.extend_from_slice(&[0x49, 0x89, 0xd3]); // r11=flags
-    c.extend_from_slice(&[0x4c, 0x89, 0xc7]); // rdi=mem
+    let mut code_bytes = Vec::new();
+    code_bytes.extend_from_slice(&[0x53, 0x55, 0x56, 0x57]); // push rbx,rbp,rsi,rdi
+    code_bytes.extend_from_slice(&[0x49, 0x89, 0xca]); // r10=heap
+    code_bytes.extend_from_slice(&[0x49, 0x89, 0xd3]); // r11=flags
+    code_bytes.extend_from_slice(&[0x4c, 0x89, 0xc7]); // rdi=mem
 
-    c.extend_from_slice(&[0x48, 0x85, 0xff]); // test rdi,rdi
-    let jz_ok = c.len();
-    c.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]); // jz success
+    code_bytes.extend_from_slice(&[0x48, 0x85, 0xff]); // test rdi,rdi
+    let jz_ok = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]); // jz success
 
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&config.process_heap_handle.to_le_bytes());
-    c.extend_from_slice(&[0x4c, 0x39, 0xd0]); // cmp rax, r10
-    let jne_fb = c.len();
-    c.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+    code_bytes.extend_from_slice(&[0x48, 0xb8]);
+    code_bytes.extend_from_slice(&config.process_heap_handle.to_le_bytes());
+    code_bytes.extend_from_slice(&[0x4c, 0x39, 0xd0]); // cmp rax, r10
+    let jne_fb = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
 
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&config.heap_base.to_le_bytes());
-    c.extend_from_slice(&[0x48, 0x39, 0xc7]); // cmp rdi, base
-    let jb_fb = c.len();
-    c.extend_from_slice(&[0x0f, 0x82, 0, 0, 0, 0]);
+    code_bytes.extend_from_slice(&[0x48, 0xb8]);
+    code_bytes.extend_from_slice(&config.heap_base.to_le_bytes());
+    code_bytes.extend_from_slice(&[0x48, 0x39, 0xc7]); // cmp rdi, base
+    let jb_fb = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x82, 0, 0, 0, 0]);
 
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&config.heap_end.to_le_bytes());
-    c.extend_from_slice(&[0x48, 0x39, 0xc7]);
-    let jae_fb = c.len();
-    c.extend_from_slice(&[0x0f, 0x83, 0, 0, 0, 0]);
+    code_bytes.extend_from_slice(&[0x48, 0xb8]);
+    code_bytes.extend_from_slice(&config.heap_end.to_le_bytes());
+    code_bytes.extend_from_slice(&[0x48, 0x39, 0xc7]);
+    let jae_fb = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x83, 0, 0, 0, 0]);
 
-    c.extend_from_slice(&[0x48, 0x8b, 0x5f, 0xf8]); // rbx = [rdi-8] size
-    c.extend_from_slice(&[0x48, 0x85, 0xdb]);
-    let jz_fb = c.len();
-    c.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]);
-    c.extend_from_slice(&[0x48, 0x81, 0xfb]);
-    c.extend_from_slice(&(LARGE_THRESHOLD as u32).to_le_bytes());
-    let ja_fb = c.len();
-    c.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]);
+    code_bytes.extend_from_slice(&[0x48, 0x8b, 0x5f, 0xf8]); // rbx = [rdi-8] size
+    code_bytes.extend_from_slice(&[0x48, 0x85, 0xdb]);
+    let jz_fb = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]);
+    code_bytes.extend_from_slice(&[0x48, 0x81, 0xfb]);
+    code_bytes.extend_from_slice(&(LARGE_THRESHOLD as u32).to_le_bytes());
+    let ja_fb = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]);
 
     // Exact size-class match only (je) — refuse free of non-heap headers.
     let mut jbes: Vec<(usize, usize)> = Vec::new();
     for (i, &sz) in SIZE_CLASSES.iter().enumerate() {
-        c.extend_from_slice(&[0x48, 0x81, 0xfb]);
-        c.extend_from_slice(&(sz as u32).to_le_bytes());
-        let je = c.len();
-        c.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]); // je rel32
+        code_bytes.extend_from_slice(&[0x48, 0x81, 0xfb]);
+        code_bytes.extend_from_slice(&(sz as u32).to_le_bytes());
+        let je = code_bytes.len();
+        code_bytes.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]); // je rel32
         jbes.push((je + 2, i));
     }
-    let jmp_fb2 = c.len();
-    c.extend_from_slice(&[0xe9, 0, 0, 0, 0]);
+    let jmp_fb2 = code_bytes.len();
+    code_bytes.extend_from_slice(&[0xe9, 0, 0, 0, 0]);
 
     let mut setc = [0_usize; HEAP_SIZE_CLASS_COUNT];
     let mut jmp_push = Vec::new();
     for (i, slot) in setc.iter_mut().enumerate() {
-        *slot = c.len();
-        c.extend_from_slice(&[0xbd]);
-        c.extend_from_slice(&(u32::try_from(i).unwrap_or(0)).to_le_bytes());
-        let j = c.len();
-        c.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp push_free rel32
+        *slot = code_bytes.len();
+        code_bytes.extend_from_slice(&[0xbd]);
+        code_bytes.extend_from_slice(&(u32::try_from(i).unwrap_or(0)).to_le_bytes());
+        let j = code_bytes.len();
+        code_bytes.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp push_free rel32
         jmp_push.push(j);
     }
     for (imm, i) in &jbes {
         if let Some(&target) = setc.get(*i) {
-            patch_rel32(&mut c, *imm, *imm + 4, target);
+            patch_rel32(&mut code_bytes, *imm, *imm + 4, target);
         }
     }
 
-    let push_free = c.len();
+    let push_free = code_bytes.len();
     for j in &jmp_push {
-        patch_rel32(&mut c, j + 1, j + 5, push_free);
+        patch_rel32(&mut code_bytes, j + 1, j + 5, push_free);
     }
 
-    c.extend_from_slice(&[0x48, 0xbe]);
-    c.extend_from_slice(&config.ctrl_va.to_le_bytes());
-    emit_spin_acquire(&mut c);
-    c.extend_from_slice(&[0x48, 0x89, 0xe8]); // mov rax, rbp
-    c.extend_from_slice(&[0x48, 0xc1, 0xe0, 0x03]); // shl rax, 3
-    c.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x06, 0x08]); // mov rcx, [rsi+rax+8]
-    c.extend_from_slice(&[0x48, 0x89, 0x0f]); // mov [rdi], rcx
-    c.extend_from_slice(&[0x48, 0x89, 0x7c, 0x06, 0x08]); // mov [rsi+rax+8], rdi
+    code_bytes.extend_from_slice(&[0x48, 0xbe]);
+    code_bytes.extend_from_slice(&config.ctrl_va.to_le_bytes());
+    emit_spin_acquire(&mut code_bytes);
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0xe8]); // mov rax, rbp
+    code_bytes.extend_from_slice(&[0x48, 0xc1, 0xe0, 0x03]); // shl rax, 3
+    code_bytes.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x06, 0x08]); // mov rcx, [rsi+rax+8]
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0x0f]); // mov [rdi], rcx
+    code_bytes.extend_from_slice(&[0x48, 0x89, 0x7c, 0x06, 0x08]); // mov [rsi+rax+8], rdi
     // Zero size header so a second free (or host free_coherent) sees double-free.
-    c.extend_from_slice(&[0x48, 0xc7, 0x47, 0xf8, 0x00, 0x00, 0x00, 0x00]); // mov qword [rdi-8], 0
-    emit_spin_release(&mut c);
+    code_bytes.extend_from_slice(&[0x48, 0xc7, 0x47, 0xf8, 0x00, 0x00, 0x00, 0x00]); // mov qword [rdi-8], 0
+    emit_spin_release(&mut code_bytes);
 
-    let success = c.len();
-    c.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
-    c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]);
+    let success = code_bytes.len();
+    code_bytes.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
+    code_bytes.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]);
 
     // A zeroed size header is this block's freed marker ([rdi-8] is written in
     // the push path above and by the allocator), so a second free of the same
@@ -398,63 +403,63 @@ fn write_heap_free_impl(
     // returns FALSE, and the host handler this stub stands in for does the
     // same — it cannot be left to the fallback, because the fallback heap has
     // no record of a block this stub allocated and would accept the double free.
-    let double_free = c.len();
-    c.extend_from_slice(&[0xb8]);
-    c.extend_from_slice(&wie_winapi::port::ERROR_INVALID_HANDLE.to_le_bytes()); // mov eax, err
-    c.extend_from_slice(&[0x65, 0x89, 0x04, 0x25]); // mov [gs:disp32], eax
-    c.extend_from_slice(
+    let double_free = code_bytes.len();
+    code_bytes.extend_from_slice(&[0xb8]);
+    code_bytes.extend_from_slice(&wie_winapi::port::ERROR_INVALID_HANDLE.to_le_bytes()); // mov eax, err
+    code_bytes.extend_from_slice(&[0x65, 0x89, 0x04, 0x25]); // mov [gs:disp32], eax
+    code_bytes.extend_from_slice(
         &u32::try_from(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET)
             .unwrap_or(0)
             .to_le_bytes(),
     );
-    c.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
-    c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]);
+    code_bytes.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
+    code_bytes.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b, 0xc3]);
 
-    let fallback = c.len();
-    c.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b]);
-    c.extend_from_slice(&[0x4c, 0x89, 0xd1]); // rcx = heap
-    c.extend_from_slice(&[0x4c, 0x89, 0xda]); // rdx = flags
+    let fallback = code_bytes.len();
+    code_bytes.extend_from_slice(&[0x5f, 0x5e, 0x5d, 0x5b]);
+    code_bytes.extend_from_slice(&[0x4c, 0x89, 0xd1]); // rcx = heap
+    code_bytes.extend_from_slice(&[0x4c, 0x89, 0xda]); // rdx = flags
     // r8 still original mem
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&config.free_fallback_va.to_le_bytes());
-    c.extend_from_slice(&[0xff, 0xe0]);
+    code_bytes.extend_from_slice(&[0x48, 0xb8]);
+    code_bytes.extend_from_slice(&config.free_fallback_va.to_le_bytes());
+    code_bytes.extend_from_slice(&[0xff, 0xe0]);
 
-    patch_rel32(&mut c, jz_ok + 2, jz_ok + 6, success);
-    patch_rel32(&mut c, jne_fb + 2, jne_fb + 6, fallback);
-    patch_rel32(&mut c, jb_fb + 2, jb_fb + 6, fallback);
-    patch_rel32(&mut c, jae_fb + 2, jae_fb + 6, fallback);
-    patch_rel32(&mut c, jz_fb + 2, jz_fb + 6, double_free);
-    patch_rel32(&mut c, ja_fb + 2, ja_fb + 6, fallback);
-    patch_rel32(&mut c, jmp_fb2 + 1, jmp_fb2 + 5, fallback);
+    patch_rel32(&mut code_bytes, jz_ok + 2, jz_ok + 6, success);
+    patch_rel32(&mut code_bytes, jne_fb + 2, jne_fb + 6, fallback);
+    patch_rel32(&mut code_bytes, jb_fb + 2, jb_fb + 6, fallback);
+    patch_rel32(&mut code_bytes, jae_fb + 2, jae_fb + 6, fallback);
+    patch_rel32(&mut code_bytes, jz_fb + 2, jz_fb + 6, double_free);
+    patch_rel32(&mut code_bytes, ja_fb + 2, ja_fb + 6, fallback);
+    patch_rel32(&mut code_bytes, jmp_fb2 + 1, jmp_fb2 + 5, fallback);
 
     engine
-        .mem_write(config.free_impl_va, &c)
+        .mem_write(config.free_impl_va, &code_bytes)
         .context("failed to write guest HeapFree impl")?;
-    if c.len() >= 0x400 {
-        anyhow::bail!("HeapFree guest impl too large: {} bytes", c.len());
+    if code_bytes.len() >= 0x400 {
+        anyhow::bail!("HeapFree guest impl too large: {} bytes", code_bytes.len());
     }
     Ok(())
 }
 
 /// Emit a spinlock acquire on `[rsi + HEAP_LOCK_OFFSET]` (clobbers `eax`).
-fn emit_spin_acquire(c: &mut Vec<u8>) {
-    let loop_start = c.len();
-    c.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
-    c.extend_from_slice(&[0x87, 0x86]); // xchg [rsi + disp32], eax (implicitly locked)
-    c.extend_from_slice(&HEAP_LOCK_OFFSET.to_le_bytes());
-    c.extend_from_slice(&[0x85, 0xc0]); // test eax, eax
-    c.extend_from_slice(&[0x74, 0x04]); // jz +4 (past pause + jmp)
-    c.extend_from_slice(&[0xf3, 0x90]); // pause
+fn emit_spin_acquire(code_bytes: &mut Vec<u8>) {
+    let loop_start = code_bytes.len();
+    code_bytes.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    code_bytes.extend_from_slice(&[0x87, 0x86]); // xchg [rsi + disp32], eax (implicitly locked)
+    code_bytes.extend_from_slice(&HEAP_LOCK_OFFSET.to_le_bytes());
+    code_bytes.extend_from_slice(&[0x85, 0xc0]); // test eax, eax
+    code_bytes.extend_from_slice(&[0x74, 0x04]); // jz +4 (past pause + jmp)
+    code_bytes.extend_from_slice(&[0xf3, 0x90]); // pause
     // The loop back to `loop_start` spans a fixed handful of bytes (mov, xchg,
     // test, jz, pause, jmp), so the displacement always fits rel8 — the same
     // hand-computed patch as the `jz` above, and no fallible conversion.
-    let jmp_back = loop_start as i32 - (c.len() as i32 + 2);
-    c.extend_from_slice(&[0xeb, (jmp_back as i8) as u8]); // jmp loop_start
+    let jmp_back = loop_start as i32 - (code_bytes.len() as i32 + 2);
+    code_bytes.extend_from_slice(&[0xeb, (jmp_back as i8) as u8]); // jmp loop_start
 }
 
 /// Emit a spinlock release on `[rsi + HEAP_LOCK_OFFSET]`.
-fn emit_spin_release(c: &mut Vec<u8>) {
-    c.extend_from_slice(&[0xc7, 0x86]); // mov dword ptr [rsi + disp32], 0
-    c.extend_from_slice(&HEAP_LOCK_OFFSET.to_le_bytes());
-    c.extend_from_slice(&0_u32.to_le_bytes());
+fn emit_spin_release(code_bytes: &mut Vec<u8>) {
+    code_bytes.extend_from_slice(&[0xc7, 0x86]); // mov dword ptr [rsi + disp32], 0
+    code_bytes.extend_from_slice(&HEAP_LOCK_OFFSET.to_le_bytes());
+    code_bytes.extend_from_slice(&0_u32.to_le_bytes());
 }
