@@ -113,9 +113,11 @@ Three findings from the guard that shape the derivation:
    contract. It is exempt **by name**, and `the_blocking_probe_skip_list_stays_minimal`
    caps the skip list at 4 rows. A blanket per-probe timeout was rejected — it
    would swallow a genuine hang in any future handler.
-3. **`comdlg32.dll`, `d3d9.dll`, `version.dll` are dense-only** with no soft
-   census, while `wininet`/`urlmon`/`ntdll`/`opengl32` keep theirs in-module.
-   Both are now explicit named sets rather than silent gaps.
+3. **`d3d9.dll` and `version.dll` are dense-only** with no soft census, while
+   `wininet`/`urlmon`/`ntdll`/`opengl32` keep theirs in-module. Both are now
+   explicit named sets rather than silent gaps. (`comdlg32.dll` was the third
+   dense-only set until Wine's PE common dialogs replaced the builtin module
+   and its rows went with it.)
 
 ## Implementation status (2026-11-23)
 

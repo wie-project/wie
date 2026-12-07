@@ -138,6 +138,14 @@ for `window_state`, its documented exclusion list. Counted per cluster:
 | `dinput` | 7 | its own slot | same |
 | `pthread` | 1 | `kernel.threads` | no kernel capability |
 
+**Status note (2026-12): `WindowDialogAccess` is gone with its last caller.** The
+builtin common dialogs were the trait's only user, and Wine's PE `comdlg32.dll`
+replaced them: `crates/wie-winapi/src/comdlg32/` and the trait in `capability.rs`
+were deleted together, the eight wide panel builders with them, and the budget
+fell `408` → `400`. The rows below that name `comdlg32` are the measurements the
+decision was made on, kept as the record of why the trait existed; the
+last-error alias remains as described.
+
 Two consequences of that table are worth stating plainly:
 
 1. **The single largest blocker is the last-error alias.** 138 of the 476 bindings
