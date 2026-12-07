@@ -15,30 +15,15 @@ use std::sync::{Arc, Mutex};
 
 use crate::guest_heap::GuestHeap;
 use crate::sync_obj::SyncState;
+use crate::test_support::{test_engine, test_environment};
 use crate::thread::{PRIMARY_THREAD_ID, ThreadState};
 use crate::vfs::VolumeConfig;
 use crate::{
     advapi32, d3d9, dll_loader, gdi32, imm32, kernel32, present, setupapi, user32, winhttp, winmm,
 };
 
-const STACK_VA: u64 = 0x100_0000;
-const STACK_SIZE: usize = 0x1_0000;
-// STACK_VA + STACK_SIZE - 0x100 (leave room for a dummy return address).
+// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
 const STACK_TOP: u64 = 0x100_FF00;
-
-/// Minimal engine for handler unit tests: maps guest pages with a valid return address on the stack.
-fn test_engine() -> IcedCpu {
-    let mut cpu = IcedCpu::open_x86_64();
-    cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-        .expect("map test memory");
-    cpu.mem_map(STACK_VA, STACK_SIZE, wie_cpu::RwxPerms::ALL)
-        .expect("map test stack");
-    // Write a dummy return address — every handler calls return_from_win64_api which reads it.
-    cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-        .expect("write return address");
-    cpu.write_rsp(STACK_TOP).ok();
-    cpu
-}
 
 fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) {
     cpu.write_rcx(rcx).ok();
@@ -171,19 +156,6 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             host_exports: HashMap::new(),
             lifecycle: Default::default(),
         },
-    }
-}
-
-/// All-zero environment for handlers that don't read it.
-fn test_environment() -> WinApiEnvironment {
-    WinApiEnvironment {
-        image_base: 0,
-        command_line_a_ptr: 0,
-        command_line_w_ptr: 0,
-        environment_strings_w_ptr: 0,
-        module_file_name_a_ptr: 0,
-        module_file_name_w_ptr: 0,
-        process_heap_handle: 0,
     }
 }
 

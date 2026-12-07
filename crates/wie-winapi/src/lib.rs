@@ -93,6 +93,8 @@ pub use wake::{ThreadInbox, Wake, WakeHub};
 mod exception_helpers;
 #[cfg(test)]
 mod exception_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub use fake_va::{
     ComIface, ComMethod, D3d9Iface, DInput8Iface, Device9Method, Direct3D9Method, FAKE_API_BASE,
     FAKE_API_SIZE, FakeVa, IndexBuffer9Method, PixelShader9Method, SPECIAL_CALLBACK_RETURN,
