@@ -42,17 +42,13 @@
 //! window (docs/perf-backlog.md §1). winit/muda/rfd/objc2-*/wgpu carry their
 //! own eager `#[link]` attributes, so only removing them from the dependency
 //! graph drops the frameworks — a dlopen shim around our own call sites
-//! cannot. The default build has `--gui` and the native print/page-setup/file
-//! panels; the headless surface (screenshot, find/font dialogs, policy
-//! stubs) works in both builds.
+//! cannot. The default build has `--gui` and the native print operation; the
+//! headless surface (screenshot, print-to-BMP) works in both builds.
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod app;
 pub mod arg_preflight;
 pub mod capture;
-pub mod file_dialog;
-pub mod find_dialog;
-pub mod font_dialog;
 pub mod headless;
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub mod identity;

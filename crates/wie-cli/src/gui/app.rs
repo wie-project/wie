@@ -35,7 +35,6 @@ mod native_dialog;
 #[cfg(target_os = "macos")]
 use native_dialog::order_window_front;
 #[cfg(target_os = "macos")]
-pub(crate) use native_dialog::resolve_dialog_parent;
 #[cfg(target_os = "macos")]
 use native_dialog::show_ns_alert;
 
@@ -1250,7 +1249,6 @@ pub fn run_gui_windowed(
     // fills each slot when its window is created. Clone for the guest
     // thread; the original moves into `WieApp`.
     let window_slots: ParentWindowSlots = Arc::new(Mutex::new(HashMap::new()));
-    let window_slots_guest = window_slots.clone();
 
     let handle_rx = {
         let (tx, rx) = mpsc::channel::<GuestHandle>();
@@ -1268,28 +1266,9 @@ pub fn run_gui_windowed(
                     session_options,
                 ) {
                     Ok(mut session) => {
-                        // Interactive file dialogs: GetOpenFileNameW /
-                        // GetSaveFileNameW build the host dialog (path EDIT +
-                        // directory LISTBOX + OK/Cancel) and run its in-guest
-                        // modal loop instead of returning a scripted answer.
-                        crate::gui::file_dialog::enable_interactive_file_dialogs(&mut session);
-                        // FindTextW / ReplaceTextW are modeless and always
-                        // enabled (see gui/find_dialog.rs); this call pins the
-                        // wiring point next to the file dialog's.
-                        crate::gui::find_dialog::enable_interactive_find_dialogs(&mut session);
-                        // ChooseFontW builds the host font dialog (family +
-                        // size + effects + OK/Cancel) and runs the file
-                        // dialog's in-guest modal loop.
-                        crate::gui::font_dialog::enable_interactive_font_dialogs(&mut session);
-                        // PrintDlgW shows the native macOS print panel (the
-                        // OS-equivalent of Windows' print dialog) when the
-                        // bridge is registered; headless runs keep Cancel.
-                        crate::gui::print::enable_interactive_print_dialogs(&mut session);
-                        // PageSetupDlgW shows the native macOS page-layout
-                        // panel (the OS-equivalent of Windows' Page Setup
-                        // dialog) when the bridge is registered; headless
-                        // runs keep Cancel.
-                        crate::gui::print::enable_interactive_page_setup_dialogs(&mut session);
+                        // The common dialogs (open/save, font, find, print,
+                        // page setup) are the guest's own `comdlg32.dll`, so
+                        // the GUI has no policy to set for them any more.
                         let handle = session.guest_handle();
 
                         // Wave 2: the D3D9 Draw*/Clear handlers record ops
@@ -1326,52 +1305,15 @@ pub fn run_gui_windowed(
                             }));
                         }
 
-                        // Native file dialogs: GetOpenFileName / GetSaveFileName
-                        // show the real macOS Open/Save panel (rfd NSOpenPanel/
-                        // NSSavePanel) instead of the in-app emulated dialog —
-                        // the OS-equivalent of Windows' common dialogs. The
-                        // guest thread blocks in the bridge until the user
-                        // picks; a pick outside the bottle cancels at accept.
+                        // Native print operations: EndDoc hands the completed
+                        // pages to a real NSPrintOperation (printer / "Save as
+                        // PDF") instead of writing the WIE_PRINT_TO BMP oracle.
+                        // The guest thread blocks until the operation finishes;
+                        // its success flag is the EndDoc return value. The
+                        // operation shows the system print panel, which is where
+                        // the user picks the destination and its options.
                         #[cfg(target_os = "macos")]
-                        crate::gui::file_dialog::register_native_file_dialog_bridge(
-                            &handle,
-                            window_slots_guest.clone(),
-                        );
-
-                        // Native print dialogs: PrintDlgW shows the real macOS
-                        // print panel (NSPrintPanel) instead of returning a
-                        // scripted cancel — the OS-equivalent of Windows'
-                        // PrintDlg. The guest thread blocks in the bridge until
-                        // the user picks; the pick's NSPrintInfo is registered
-                        // in the session-scoped id-table (the EndDoc print
-                        // operation consumes the entry — both bridges share
-                        // ONE table so the panel's settings survive to the
-                        // operation).
-                        #[cfg(target_os = "macos")]
-                        {
-                            let print_info_table = crate::gui::print::PrintInfoTable::default();
-                            crate::gui::print::register_native_print_dialog_bridge(
-                                &handle,
-                                print_info_table.clone(),
-                            );
-                            // Native print operations: EndDoc hands the
-                            // completed pages to a real NSPrintOperation
-                            // (printer / "Save as PDF" — the user's destination
-                            // from the panel) instead of writing the
-                            // WIE_PRINT_TO BMP oracle. The guest thread blocks
-                            // until the operation finishes; its success flag is
-                            // the EndDoc return value.
-                            crate::gui::print::register_native_print_job_bridge(
-                                &handle,
-                                print_info_table,
-                            );
-                            // Native page setup: PageSetupDlgW shows the real
-                            // macOS page-layout panel (NSPageLayout) instead
-                            // of returning a scripted cancel. No id-table —
-                            // the pick's paper/orientation reach the later
-                            // PrintDlgW panel through the guest DEVMODE.
-                            crate::gui::print::register_native_page_setup_dialog_bridge(&handle);
-                        }
+                        crate::gui::print::register_native_print_job_bridge(&handle);
 
                         // Register the native-alert MessageBox bridge. The
                         // MessageBoxA/W handlers never call this directly:
