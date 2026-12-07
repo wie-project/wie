@@ -70,14 +70,22 @@ sequenceDiagram
 
 `CreateDialogParamA/W` resolves the template (`resolve_template` → `wie-pe`'s `DLGTEMPLATEEX` walker), builds the dialog window + children, and seeds the subtree invalidated. `paint_dialog` fills `DIALOG_BG` (0xF0F0F0) clipped around direct children and strokes a 1 px border. `EndDialog` writes the result to a guest memory slot, posts `WM_QUIT` (the in-guest `DialogBoxParam` stub loop reads the slot), removes the subtree, and invalidates the owner with `ERASE_BACKGROUND` so the next cycle erases the dialog region.
 
-The **common dialogs** are not host-side at all any more: `comdlg32.dll` is Wine's PE
-build, so `GetOpenFileName`, `ChooseFont`, `FindText`/`ReplaceText` and `PrintDlg`
-run as guest code that builds its dialogs through `CreateDialogIndirectParam*` and
-paints them through the same dialog machinery every other dialog uses.
+Most **common dialogs** are not host-side: `comdlg32.dll` is Wine's PE build, so
+`ChooseFont`, `ChooseColor`, `FindText`/`ReplaceText` and `PrintDlg` run as guest code
+that builds its dialogs through `CreateDialogIndirectParam*` and paints them through
+the same dialog machinery every other dialog uses.
+
+`GetOpenFileNameA/W` and `GetSaveFileNameA/W` are the exception, and they go through
+the **guest-DLL host-export seam** (`wie-winapi`'s `host_exports`): the module is still
+mapped from disk and every other export still resolves to Wine's code, but those four
+names (plus `CommDlgExtendedError`) resolve to host handlers that open a native
+`NSOpenPanel`/`NSSavePanel` through the rfd bridge and write the pick back into the
+guest's `OPENFILENAME`.
 
 ## Native bridges
 
-- **rfd** (Open/Save/MessageBox): bridged via `ParentWindowSlots` — a shared map the guest thread fills before the winit window exists, the host loop completes. The guest thread blocks in the bridge; the result returns synchronously. No async machinery.
+- **rfd** (Open/Save panels): bridged via `ParentWindowSlots` — a shared map the guest thread fills before the winit window exists, the host loop completes. The guest thread blocks in the bridge; the result returns synchronously. No async machinery. The panel is parented to the focused (or primary) winit window and starts in the guest's initial directory mapped through the bottle; a pick outside `C:`/`D:` is mounted as a single-file host mount under `Z:\pick<N>\`.
+- **MessageBox**: our own `NSAlert` (never rfd's message dialog — it takes the legacy `CFUserNotificationDisplayAlert` path whenever it has no parent, which is exactly a window being torn down).
 - **muda**: the guest menu tree mirrors into the macOS menu bar; menu events decode back to guest item ids and post `WM_COMMAND`.
 - **Font/Print/Page Setup**: native panels via the same slot bridge, feeding the font/print state handlers.
 

@@ -15,7 +15,7 @@ The capability matrix, performance numbers, and the roadmap — the long-form co
 | **Multithreading** | ✅ | 1:1 threads, critical sections, events, semaphores, Interlocked, TLS |
 | **GUI windows** | ✅ | Real macOS windows, WM_SIZE/PAINT/COMMAND, focus, capture |
 | **Controls** | ✅ | BUTTON / STATIC / EDIT (caret, selection, row-level repaints) / LISTBOX / COMBOBOX / status bar |
-| **Dialogs** | ✅ | RT_DIALOG parsing; the common dialogs (Open/Save, Find, Font, Print, Page Setup) are Wine's `comdlg32.dll` running in the guest; confirmations use a native macOS alert |
+| **Dialogs** | ✅ | RT_DIALOG parsing; the Find/Font/Color/Print/Page Setup dialogs are Wine's `comdlg32.dll` running in the guest, while the Open/Save panels and confirmations are native macOS panels |
 | **Menus** | ✅ | Guest menu bars mirrored into the **macOS top bar** |
 | **Printing** | ✅ | File→Print ends in the **macOS print panel** (printer or Save as PDF) |
 | **File access** | ✅ | Global app-data bottle by default; Open/Save dialogs read and write **anywhere on your Mac** |

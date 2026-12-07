@@ -65,10 +65,11 @@ and `SetProcessDefaultLayout`.
 
 ## Common dialogs
 
-`comdlg32.dll` is no longer a WIE module: Wine 11.0's PE build runs in the guest, so
-`GetOpenFileName`, `GetSaveFileName`, `ChooseFont`, `ChooseColor`, `FindText`,
-`ReplaceText`, `PrintDlg` and `PageSetupDlg` are guest code. Their dialogs come from
-Wine's own embedded resources, which needs the resource boundary listed below.
+`comdlg32.dll` is not a WIE module: Wine 11.0's PE build runs in the guest, so
+`ChooseFont`, `ChooseColor`, `FindText`, `ReplaceText`, `PrintDlg` and `PageSetupDlg`
+are guest code, and their dialogs come from Wine's own embedded resources, which needs
+the resource boundary listed below. `GetOpenFileName`/`GetSaveFileName` are the two
+exceptions — host handlers open native macOS panels (see `docs/architecture/gui.md`).
 
 What that boundary still wants, in the order a dialog hits it:
 
