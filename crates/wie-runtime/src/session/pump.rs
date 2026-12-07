@@ -1182,6 +1182,28 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                 }
                             },
                         )),
+                    Ok(WinApiControlSignal::FileDialogBridgeRequested { request }) => {
+                        // The request is plain data (paths, a name, filters);
+                        // the pick comes back through the pending record the
+                        // handler left behind, exactly like the MessageBox
+                        // alert's chosen id.
+                        Ok(self.dispatch_native_bridge(
+                            core,
+                            guard,
+                            |winapi_state| winapi_state.present().file_dialog_bridge.take(),
+                            |bridge| bridge.and_then(|hook| hook(&request)),
+                            |winapi_state, bridge, picked| {
+                                winapi_state.present().file_dialog_bridge = bridge;
+                                if let Some(pending) = winapi_state
+                                    .window_state()
+                                    .pending_native_file_dialog
+                                    .as_mut()
+                                {
+                                    pending.pick = picked;
+                                }
+                            },
+                        ))
+                    }
                     Ok(WinApiControlSignal::PrintJobBridgeRequested { request }) => {
                         // The request is moved in BY VALUE (the ~34 MB page
                         // canvases travel straight into the native pipeline —

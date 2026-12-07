@@ -839,6 +839,26 @@ impl GuestHandle {
         }
     }
 
+    /// Set the host open/save file-panel bridge — called by the `comdlg32`
+    /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` handlers with the parsed
+    /// `OPENFILENAME`; the returned pick is written into the guest struct and
+    /// becomes the API's TRUE/FALSE.
+    ///
+    /// Mirrors [`Self::set_message_box_bridge`]: the GUI presenter registers
+    /// the native-panel callback here once at startup. The handlers never call
+    /// it directly — they return
+    /// [`wie_winapi::WinApiControlSignal::FileDialogBridgeRequested`] and the
+    /// runtime runs this callback WITHOUT the shared state lock (the winit
+    /// event loop needs that lock to service frame events while the panel is
+    /// up), then the handler's re-entry writes the pick back. When no bridge is
+    /// registered the handlers answer "cancelled" (FALSE,
+    /// `CommDlgExtendedError() == 0`), so headless runs and `trace` never hang.
+    pub fn set_file_dialog_bridge(&self, cb: wie_winapi::port::FileDialogBridge) {
+        if let Some(mut state) = self.lock_state() {
+            state.present().file_dialog_bridge = Some(cb);
+        }
+    }
+
     /// Store a host-side file drop (winit `DroppedFile`) as the guest drop
     /// list and return the fake `HDROP` the caller posts as the `WM_DROPFILES`
     /// `wParam`.
