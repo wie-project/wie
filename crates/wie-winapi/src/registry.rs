@@ -232,36 +232,39 @@ fn seed_user_shell_folders(values: &mut HashMap<String, Vec<RegistryValue>>) {
 /// 8-byte magic: `WIE` + `HKCV` + version `1`.
 const HIVE_MAGIC: &[u8; 8] = b"WIEHKCV1";
 
-fn push_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn push_u32(encoded: &mut Vec<u8>, value: u32) {
+    encoded.extend_from_slice(&value.to_le_bytes());
 }
 
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    push_u32(out, u32::try_from(bytes.len()).unwrap_or(u32::MAX));
-    out.extend_from_slice(bytes);
+fn push_bytes(encoded: &mut Vec<u8>, bytes: &[u8]) {
+    push_u32(encoded, u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+    encoded.extend_from_slice(bytes);
 }
 
-fn push_string(out: &mut Vec<u8>, value: &str) {
-    push_bytes(out, value.as_bytes());
+fn push_string(encoded: &mut Vec<u8>, value: &str) {
+    push_bytes(encoded, value.as_bytes());
 }
 
 fn serialize_hive(values: &HashMap<String, Vec<RegistryValue>>) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(HIVE_MAGIC);
-    push_u32(&mut out, u32::try_from(values.len()).unwrap_or(u32::MAX));
+    let mut encoded = Vec::new();
+    encoded.extend_from_slice(HIVE_MAGIC);
+    push_u32(
+        &mut encoded,
+        u32::try_from(values.len()).unwrap_or(u32::MAX),
+    );
     for (path, key_values) in values {
-        push_string(&mut out, path);
+        push_string(&mut encoded, path);
         push_u32(
-            &mut out,
+            &mut encoded,
             u32::try_from(key_values.len()).unwrap_or(u32::MAX),
         );
         for value in key_values {
-            push_string(&mut out, &value.name);
-            push_u32(&mut out, value.value_type);
-            push_bytes(&mut out, &value.data);
+            push_string(&mut encoded, &value.name);
+            push_u32(&mut encoded, value.value_type);
+            push_bytes(&mut encoded, &value.data);
         }
     }
-    out
+    encoded
 }
 
 /// Read a 4-byte little-endian length-prefixed slice, advancing the cursor.
@@ -282,8 +285,8 @@ fn take_bytes<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Option<&'a
 fn take_string(bytes: &[u8], cursor: &mut usize) -> Result<String> {
     let len = usize::try_from(take_u32(bytes, cursor).context("hive: truncated string length")?)
         .unwrap_or(0);
-    let raw = take_bytes(bytes, cursor, len).context("hive: truncated string body")?;
-    Ok(String::from_utf8_lossy(raw).into_owned())
+    let body_bytes = take_bytes(bytes, cursor, len).context("hive: truncated string body")?;
+    Ok(String::from_utf8_lossy(body_bytes).into_owned())
 }
 
 fn deserialize_hive(bytes: &[u8]) -> Result<HashMap<String, Vec<RegistryValue>>> {

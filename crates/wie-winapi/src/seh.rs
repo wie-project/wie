@@ -129,25 +129,25 @@ fn read_raise_exception_payload(engine: &mut dyn wie_cpu::CpuEngine) -> Result<T
 
     // Path A: standard WinAPI — RCX is the exception code (32-bit value).
     if rcx == u64::from(GCC_EXCEPTION_CODE) {
-        let exc = read_arg_slot(engine, r9, 0).unwrap_or(0);
+        let record_va = read_arg_slot(engine, r9, 0).unwrap_or(0);
         tracing::debug!(
-            exc = format_args!("{exc:#x}"),
+            record_va = format_args!("{record_va:#x}"),
             n = r8,
             "seh GCC RaiseException (WinAPI args)"
         );
         return Ok(ThrowPayload {
-            exception_object: exc,
+            exception_object: record_va,
             throw_info: 0,
             gcc_throw: true,
         });
     }
     if rcx == u64::from(MSVC_EXCEPTION_CODE) {
         // Guest CRT may call RaiseException(0xE06D7363, flags, 3, &info).
-        let obj = read_arg_slot(engine, r9, 1).unwrap_or(0);
-        let ti = read_arg_slot(engine, r9, 2).unwrap_or(0);
+        let object_va = read_arg_slot(engine, r9, 1).unwrap_or(0);
+        let type_info_va = read_arg_slot(engine, r9, 2).unwrap_or(0);
         // Some layouts put magic in [0], object in [1], ThrowInfo in [2].
-        let (exception_object, throw_info) = if ti != 0 {
-            (obj, ti)
+        let (exception_object, throw_info) = if type_info_va != 0 {
+            (object_va, type_info_va)
         } else {
             // Fallback: [0]=obj [1]=throwinfo
             (
@@ -169,26 +169,33 @@ fn read_raise_exception_payload(engine: &mut dyn wie_cpu::CpuEngine) -> Result<T
         if engine.mem_read(rcx, &mut code_buf).is_ok() {
             let code = u32::from_le_bytes(code_buf);
             if code == GCC_EXCEPTION_CODE {
-                let mut info0 = [0u8; 8];
+                let mut arg0_bytes = [0u8; 8];
                 // ExceptionInformation[0] at +32
-                if engine.mem_read(rcx.saturating_add(32), &mut info0).is_ok() {
-                    let exc = u64::from_le_bytes(info0);
+                if engine
+                    .mem_read(rcx.saturating_add(32), &mut arg0_bytes)
+                    .is_ok()
+                {
+                    let record_va = u64::from_le_bytes(arg0_bytes);
                     return Ok(ThrowPayload {
-                        exception_object: exc,
+                        exception_object: record_va,
                         throw_info: 0,
                         gcc_throw: true,
                     });
                 }
             }
             if code == MSVC_EXCEPTION_CODE {
-                let mut info1 = [0u8; 8];
-                let mut info2 = [0u8; 8];
-                if engine.mem_read(rcx.saturating_add(40), &mut info1).is_ok()
-                    && engine.mem_read(rcx.saturating_add(48), &mut info2).is_ok()
+                let mut arg1_bytes = [0u8; 8];
+                let mut arg2_bytes = [0u8; 8];
+                if engine
+                    .mem_read(rcx.saturating_add(40), &mut arg1_bytes)
+                    .is_ok()
+                    && engine
+                        .mem_read(rcx.saturating_add(48), &mut arg2_bytes)
+                        .is_ok()
                 {
                     return Ok(ThrowPayload {
-                        exception_object: u64::from_le_bytes(info1),
-                        throw_info: u64::from_le_bytes(info2),
+                        exception_object: u64::from_le_bytes(arg1_bytes),
+                        throw_info: u64::from_le_bytes(arg2_bytes),
                         gcc_throw: false,
                     });
                 }
@@ -203,11 +210,14 @@ fn read_arg_slot(engine: &mut dyn wie_cpu::CpuEngine, args_base: u64, index: u64
     if args_base == 0 {
         return None;
     }
-    let mut buf = [0u8; 8];
+    let mut scratch = [0u8; 8];
     engine
-        .mem_read(args_base.saturating_add(index.saturating_mul(8)), &mut buf)
+        .mem_read(
+            args_base.saturating_add(index.saturating_mul(8)),
+            &mut scratch,
+        )
         .ok()?;
-    Some(u64::from_le_bytes(buf))
+    Some(u64::from_le_bytes(scratch))
 }
 
 /// Read `std::type_info*` from a GCC `__cxa_exception` given its `_Unwind_Exception*`.
@@ -216,10 +226,14 @@ fn gcc_thrown_typeinfo_from_mem(read_mem: &mut MemRead<'_>, unwind_exception: u6
         return None;
     }
     let type_slot = unwind_exception.saturating_sub(GCC_TYPEINFO_FROM_UNWIND_HDR);
-    let mut buf = [0u8; 8];
-    read_mem(type_slot, &mut buf).ok()?;
-    let ti = u64::from_le_bytes(buf);
-    if ti == 0 { None } else { Some(ti) }
+    let mut scratch = [0u8; 8];
+    read_mem(type_slot, &mut scratch).ok()?;
+    let type_info_va = u64::from_le_bytes(scratch);
+    if type_info_va == 0 {
+        None
+    } else {
+        Some(type_info_va)
+    }
 }
 
 /// Dispatch with an optional C++ throw payload (MSVC path).
@@ -276,15 +290,15 @@ pub fn dispatch_hardware_fault(
     //   param[0] = 0 (read) or 1 (write)
     //   param[1] = faulting address
     let rec_va = throw_rsp.saturating_sub(128);
-    let mut rec = [0u8; 80];
-    rec[0..4].copy_from_slice(&exception_code.to_le_bytes());
-    rec[4..8].copy_from_slice(&1_u32.to_le_bytes()); // noncontinuable
-    rec[8..16].copy_from_slice(&0_u64.to_le_bytes()); // no chain
-    rec[16..24].copy_from_slice(&fault_address.to_le_bytes());
-    rec[24..28].copy_from_slice(&2_u32.to_le_bytes()); // NumberParameters
-    rec[32..40].copy_from_slice(&0_u64.to_le_bytes()); // param[0] = 0 (read)
-    rec[40..48].copy_from_slice(&fault_address.to_le_bytes()); // param[1] = addr
-    drop(engine.mem_write(rec_va, &rec));
+    let mut record = [0u8; 80];
+    record[0..4].copy_from_slice(&exception_code.to_le_bytes());
+    record[4..8].copy_from_slice(&1_u32.to_le_bytes()); // noncontinuable
+    record[8..16].copy_from_slice(&0_u64.to_le_bytes()); // no chain
+    record[16..24].copy_from_slice(&fault_address.to_le_bytes());
+    record[24..28].copy_from_slice(&2_u32.to_le_bytes()); // NumberParameters
+    record[32..40].copy_from_slice(&0_u64.to_le_bytes()); // param[0] = 0 (read)
+    record[40..48].copy_from_slice(&fault_address.to_le_bytes()); // param[1] = addr
+    drop(engine.mem_write(rec_va, &record));
 
     // Build an empty ThrowPayload — no C++ type info for hardware faults.
     // The __except filter is matched by `adjectives & 8 != 0` (frame handler).
@@ -395,9 +409,9 @@ pub fn forced_unwind_to(
         if target_frame_rsp.is_some_and(|r| frame.rsp == r) {
             break;
         }
-        let mut read = |va: u64, buf: &mut [u8]| {
+        let mut read = |va: u64, scratch: &mut [u8]| {
             engine
-                .mem_read(va, buf)
+                .mem_read(va, scratch)
                 .map_err(|_e| exception::ReadError::Unmapped)
         };
         let (unwound, _) = unwind_one(&mut read, state, &frame)?;
@@ -450,9 +464,9 @@ fn search_and_plan(
     throw_rsp: u64,
     payload: ThrowPayload,
 ) -> Result<(HandlerFound, Vec<SehStep>)> {
-    let mut read = |va: u64, buf: &mut [u8]| {
+    let mut read = |va: u64, scratch: &mut [u8]| {
         engine
-            .mem_read(va, buf)
+            .mem_read(va, scratch)
             .map_err(|_e| exception::ReadError::Unmapped)
     };
     let mut frame = new_ctx(throw_rip, throw_rsp, tctx);
@@ -592,7 +606,7 @@ fn search_and_plan(
     tracing::warn!(
         throw_rip,
         frames = MAX_FRAMES,
-        obj = payload.exception_object,
+        object_va = payload.exception_object,
         gcc = payload.gcc_throw,
         "seh: no handler found"
     );
@@ -618,7 +632,7 @@ fn begin_or_finish(
 ) -> Result<WinApiHandlerResult> {
     // Append terminal transfer step.
     if let Some(msvc) = handler.msvc {
-        let obj = handler.exception_object.unwrap_or(0);
+        let object_va = handler.exception_object.unwrap_or(0);
         action_steps.push(SehStep::MsvcCatch {
             handler: handler.landing_pad,
             establisher: handler.catch_ctx.rsp,
@@ -626,7 +640,7 @@ fn begin_or_finish(
             gpr: handler.catch_ctx.gpr,
             xmm: handler.catch_ctx.xmm,
             catch: msvc,
-            exception_object: obj,
+            exception_object: object_va,
             image_base: handler.image_base,
             throw_info: payload.throw_info,
         });
@@ -755,18 +769,18 @@ fn run_next_step(
             engine.restore_thread_context(&tctx);
             engine.write_rip(rip)?;
             engine.write_rsp(rsp)?;
-            if let Some(exc) = rax {
+            if let Some(record_va) = rax {
                 // Personality normally sets `__cxa_exception.adjustedPtr` to the
                 // (possibly base-adjusted) thrown object before entering the pad.
-                let object = exc.saturating_add(GCC_OBJECT_FROM_UNWIND_HDR);
-                let adj_slot = exc.saturating_sub(GCC_ADJUSTED_PTR_FROM_UNWIND_HDR);
+                let object = record_va.saturating_add(GCC_OBJECT_FROM_UNWIND_HDR);
+                let adj_slot = record_va.saturating_sub(GCC_ADJUSTED_PTR_FROM_UNWIND_HDR);
                 if let Err(e) = engine.mem_write(adj_slot, &object.to_le_bytes()) {
                     tracing::warn!(
                         slot = format_args!("{adj_slot:#x}"),
                         "seh GCC adjustedPtr write failed: {e}"
                     );
                 }
-                engine.write_rax(exc)?;
+                engine.write_rax(record_va)?;
             }
             if let Some(sv) = rdx {
                 engine.write_rdx(sv)?;
@@ -831,15 +845,15 @@ fn place_msvc_catch_object(
             .map_err(|e| anyhow::anyhow!("MSVC catch object (ref) write at {slot:#x}: {e}"))?;
         tracing::debug!(
             slot = format_args!("{slot:#x}"),
-            obj = format_args!("{exception_object:#x}"),
+            object_va = format_args!("{exception_object:#x}"),
             "seh MSVC catch object pointer placed"
         );
         return Ok(());
     }
 
-    let mut read = |va: u64, buf: &mut [u8]| {
+    let mut read = |va: u64, scratch: &mut [u8]| {
         engine
-            .mem_read(va, buf)
+            .mem_read(va, scratch)
             .map_err(|_e| exception::ReadError::Unmapped)
     };
     let size = msvc_eh::throw_object_size(&mut read, image_base, throw_info).unwrap_or(0);
@@ -850,12 +864,12 @@ fn place_msvc_catch_object(
         0
     };
     if copy_len > 0 {
-        let mut buf = vec![0u8; copy_len];
+        let mut scratch = vec![0u8; copy_len];
         engine
-            .mem_read(exception_object, &mut buf)
+            .mem_read(exception_object, &mut scratch)
             .map_err(|e| anyhow::anyhow!("MSVC catch object read: {e}"))?;
         engine
-            .mem_write(slot, &buf)
+            .mem_write(slot, &scratch)
             .map_err(|e| anyhow::anyhow!("MSVC catch object (value) write at {slot:#x}: {e}"))?;
     } else {
         engine
@@ -883,15 +897,15 @@ fn unwind_one(
     current: &UnwindContext,
 ) -> Result<(Unwound, Option<u32>)> {
     let Some(entry) = exception::lookup_function_entry(&state.kernel.sync, current.rip) else {
-        let mut buf = [0u8; 8];
-        read_mem(current.rsp, &mut buf).map_err(|e| {
+        let mut scratch = [0u8; 8];
+        read_mem(current.rsp, &mut scratch).map_err(|e| {
             anyhow::anyhow!(
                 "leaf unwind: stack unreadable at {:#x} ({e:?})",
                 current.rsp
             )
         })?;
         let caller = UnwindContext {
-            rip: u64::from_le_bytes(buf),
+            rip: u64::from_le_bytes(scratch),
             rsp: current.rsp.saturating_add(8),
             gpr: current.gpr,
             xmm: current.xmm,
@@ -1061,11 +1075,11 @@ fn resolve_landing_pad(
     //   filter == 1 (EXCEPTION_EXECUTE_HANDLER) → always match (like __except(1))
     //   filter > 1 → RVA of filter function (not yet supported)
     for &cand in &candidates {
-        let mut buf = [0u8; 4];
-        if read_mem(cand, &mut buf).is_err() {
+        let mut scratch = [0u8; 4];
+        if read_mem(cand, &mut scratch).is_err() {
             continue;
         }
-        let count = u32::from_le_bytes(buf);
+        let count = u32::from_le_bytes(scratch);
         if count == 0 || count > 64 {
             continue;
         }

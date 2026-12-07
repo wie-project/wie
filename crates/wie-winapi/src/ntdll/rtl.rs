@@ -158,12 +158,12 @@ pub(super) fn handle_rtl_set_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         let mut word = read_u32(engine, word_va)?;
         // `take` is 32 only when `bit_in_word` is 0, where the shift below
         // would overflow; `u32::MAX` covers exactly that case.
-        let run = if take >= 32 {
+        let run_len = if take >= 32 {
             u32::MAX
         } else {
             ((1_u32 << take) - 1) << bit_in_word
         };
-        word |= run;
+        word |= run_len;
         crate::guest_memory::write_u32(engine, word_va, word)?;
         index = index.saturating_add(take);
     }
@@ -177,7 +177,7 @@ pub(super) fn handle_rtl_are_bits_clear(
     let header = ctx.engine.read_rcx()?;
     let start = ctx.engine.read_rdx()?;
     let count = ctx.engine.read_r8()?;
-    let clear = are_bits(&mut *ctx.engine, header, start, count, false)?;
+    let clear = are_all_bits_set(&mut *ctx.engine, header, start, count, false)?;
     ctx.finish(u64::from(clear))
 }
 
@@ -186,8 +186,8 @@ pub(super) fn handle_rtl_are_bits_set(ctx: &mut HandlerContext<'_>) -> Result<Wi
     let header = ctx.engine.read_rcx()?;
     let start = ctx.engine.read_rdx()?;
     let count = ctx.engine.read_r8()?;
-    let set = are_bits(&mut *ctx.engine, header, start, count, true)?;
-    ctx.finish(u64::from(set))
+    let bits_set = are_all_bits_set(&mut *ctx.engine, header, start, count, true)?;
+    ctx.finish(u64::from(bits_set))
 }
 
 /// Read an `RTL_BITMAP` header into `(buffer, size_bits)`.
@@ -205,7 +205,7 @@ fn read_bit_map(engine: &mut dyn wie_cpu::CpuEngine, header: u64) -> Result<(u64
 /// True when every bit of `[start, start + count)` already equals `want_set`.
 /// A range past the end of the bitmap is not "all set"/"all clear" — Windows
 /// answers FALSE.
-fn are_bits(
+fn are_all_bits_set(
     engine: &mut dyn wie_cpu::CpuEngine,
     header: u64,
     start: u64,
@@ -226,12 +226,12 @@ fn are_bits(
         let word_va = buffer.wrapping_add((index / 32).wrapping_mul(4));
         let take = (32 - bit_in_word).min(end - index);
         let word = read_u32(engine, word_va)?;
-        let run = if take >= 32 {
+        let run_len = if take >= 32 {
             u32::MAX
         } else {
             ((1_u32 << take) - 1) << bit_in_word
         };
-        if want_set != (word & run == run) {
+        if want_set != (word & run_len == run_len) {
             return Ok(false);
         }
         index = index.saturating_add(take);
@@ -251,8 +251,9 @@ pub(super) fn handle_rtl_time_to_seconds_since1970(
     if time_va == 0 {
         return ctx.finish(0);
     }
-    let raw = read_u64(engine, time_va).context("failed to read RtlTimeToSecondsSince1970 Time")?;
-    let ticks = i64::from_le_bytes(raw.to_le_bytes());
+    let time_value =
+        read_u64(engine, time_va).context("failed to read RtlTimeToSecondsSince1970 Time")?;
+    let ticks = i64::from_le_bytes(time_value.to_le_bytes());
     if ticks <= 0 {
         return ctx.finish(0);
     }
@@ -693,23 +694,23 @@ pub(super) fn handle_setjmp(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let rip = read_u64(engine, rsp).context("failed to read the _setjmp return address")?;
 
     let mut state = [0_u8; JUMP_BUFFER_SIZE];
-    put_field(&mut state, JMP_RBX, &snapshot.gpr[GPR_RBX].to_le_bytes());
-    put_field(&mut state, JMP_RSP, &rsp.wrapping_add(8).to_le_bytes());
-    put_field(&mut state, JMP_RBP, &snapshot.gpr[GPR_RBP].to_le_bytes());
-    put_field(&mut state, JMP_RSI, &snapshot.gpr[GPR_RSI].to_le_bytes());
-    put_field(&mut state, JMP_RDI, &snapshot.gpr[GPR_RDI].to_le_bytes());
+    write_jump_field(&mut state, JMP_RBX, &snapshot.gpr[GPR_RBX].to_le_bytes());
+    write_jump_field(&mut state, JMP_RSP, &rsp.wrapping_add(8).to_le_bytes());
+    write_jump_field(&mut state, JMP_RBP, &snapshot.gpr[GPR_RBP].to_le_bytes());
+    write_jump_field(&mut state, JMP_RSI, &snapshot.gpr[GPR_RSI].to_le_bytes());
+    write_jump_field(&mut state, JMP_RDI, &snapshot.gpr[GPR_RDI].to_le_bytes());
     for register in 0..4_usize {
         let offset = JMP_R12.saturating_add(u64::try_from(register).unwrap_or(0) * 8);
         let value = snapshot.gpr.get(GPR_R12 + register).copied().unwrap_or(0);
-        put_field(&mut state, offset, &value.to_le_bytes());
+        write_jump_field(&mut state, offset, &value.to_le_bytes());
     }
-    put_field(&mut state, JMP_RIP, &rip.to_le_bytes());
-    put_field(&mut state, JMP_MXCSR, &snapshot.mxcsr.to_le_bytes());
-    put_field(&mut state, JMP_FPCSR, &snapshot.x87_cw.to_le_bytes());
+    write_jump_field(&mut state, JMP_RIP, &rip.to_le_bytes());
+    write_jump_field(&mut state, JMP_MXCSR, &snapshot.mxcsr.to_le_bytes());
+    write_jump_field(&mut state, JMP_FPCSR, &snapshot.x87_cw.to_le_bytes());
     for register in 6..16_usize {
         let offset = JMP_XMM6.saturating_add(u64::try_from(register - 6).unwrap_or(0) * 16);
         let value = snapshot.xmm.get(register).copied().unwrap_or(0);
-        put_field(&mut state, offset, &value.to_le_bytes());
+        write_jump_field(&mut state, offset, &value.to_le_bytes());
     }
     engine
         .mem_write(buffer, &state)
@@ -737,7 +738,7 @@ pub(super) fn handle_longjmp(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     engine
         .mem_read(buffer, &mut frame)
         .context("failed to read the _JUMP_BUFFER")?;
-    let rip = get_field(&frame, JMP_RIP);
+    let rip = read_jump_field(&frame, JMP_RIP);
     if rip == 0 {
         return ctx.finish(0);
     }
@@ -755,22 +756,22 @@ pub(super) fn handle_longjmp(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         (GPR_R12 + 3, JMP_R12 + 24),
     ] {
         if let Some(slot) = restore.gpr.get_mut(destination) {
-            *slot = get_field(&frame, source);
+            *slot = read_jump_field(&frame, source);
         }
     }
     if let Some(slot) = restore.gpr.get_mut(GPR_RAX) {
         *slot = if value == 0 { 1 } else { value };
     }
     restore.rip = rip;
-    if let Some(bytes) = get_field_bytes::<4>(&frame, JMP_MXCSR) {
+    if let Some(bytes) = read_jump_field_bytes::<4>(&frame, JMP_MXCSR) {
         restore.mxcsr = u32::from_le_bytes(bytes);
     }
-    if let Some(bytes) = get_field_bytes::<2>(&frame, JMP_FPCSR) {
+    if let Some(bytes) = read_jump_field_bytes::<2>(&frame, JMP_FPCSR) {
         restore.x87_cw = u16::from_le_bytes(bytes);
     }
     for register in 6..16_usize {
         let offset = JMP_XMM6.saturating_add(u64::try_from(register - 6).unwrap_or(0) * 16);
-        if let Some(bytes) = get_field_bytes::<16>(&frame, offset)
+        if let Some(bytes) = read_jump_field_bytes::<16>(&frame, offset)
             && let Some(destination) = restore.xmm.get_mut(register)
         {
             *destination = u128::from_le_bytes(bytes);
@@ -789,7 +790,7 @@ pub(super) fn handle_longjmp(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
 /// Write one little-endian field of the `_JUMP_BUFFER`; an offset that does not
 /// fit is ignored, which keeps the layout constants from needing a panic path.
-fn put_field(buffer: &mut [u8; JUMP_BUFFER_SIZE], offset: u64, value: &[u8]) {
+fn write_jump_field(buffer: &mut [u8; JUMP_BUFFER_SIZE], offset: u64, value: &[u8]) {
     let start = usize::try_from(offset).unwrap_or(usize::MAX);
     if let Some(end) = start.checked_add(value.len())
         && let Some(slot) = buffer.get_mut(start..end)
@@ -800,12 +801,12 @@ fn put_field(buffer: &mut [u8; JUMP_BUFFER_SIZE], offset: u64, value: &[u8]) {
 
 /// Read one 8-byte field of the `_JUMP_BUFFER` (`0` when the offset is outside
 /// it, which no layout constant is).
-fn get_field(buffer: &[u8; JUMP_BUFFER_SIZE], offset: u64) -> u64 {
-    get_field_bytes::<8>(buffer, offset).map_or(0, u64::from_le_bytes)
+fn read_jump_field(buffer: &[u8; JUMP_BUFFER_SIZE], offset: u64) -> u64 {
+    read_jump_field_bytes::<8>(buffer, offset).map_or(0, u64::from_le_bytes)
 }
 
 /// Read an `N`-byte field of the `_JUMP_BUFFER`.
-fn get_field_bytes<const N: usize>(
+fn read_jump_field_bytes<const N: usize>(
     buffer: &[u8; JUMP_BUFFER_SIZE],
     offset: u64,
 ) -> Option<[u8; N]> {
