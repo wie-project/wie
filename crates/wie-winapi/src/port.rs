@@ -107,9 +107,10 @@
 // This is the ~twelve-name surface ADR-0006 measured first; it is the one part
 // of the boundary that was never in doubt.
 pub use crate::dispatch_table::{
-    DllLoadPolicy, WINAPI_ID_COUNT, WinApiId, WinApiTraits, dispatch_winapi, dispatch_winapi_id,
-    dll_load_policy, is_hybrid_user_mode_library, is_winapi_implemented, is_winapi_library,
-    parse_dll_overrides, prefers_native_dll, resolve_winapi_id, winapi_id_export,
+    DllLoadPolicy, WINAPI_ID_COUNT, WinApiId, WinApiTraits, builtin_export_library,
+    dispatch_winapi, dispatch_winapi_id, dll_load_policy, is_hybrid_user_mode_library,
+    is_winapi_implemented, is_winapi_library, parse_dll_overrides, prefers_native_dll,
+    resolve_winapi_id, winapi_id_export,
 };
 pub use crate::dynamic_apis::PREPLANTED_SOFT_APIS;
 // Guest-DLL host-export counters, rendered as `WIE_RUNTIME_PROFILE` report
@@ -147,8 +148,8 @@ pub fn handler_stage_report_lines() -> Vec<String> {
 // runtime for host work).
 pub use crate::kernel32::WinApiHandlerResult;
 pub use crate::state::{
-    GuestCallbackRequest, HandlerContext, HostParkReason, OuterReturn, WinApiControlSignal,
-    WinApiEnvironment, WinApiState,
+    GuestCallbackRequest, HandlerContext, HostParkReason, InitOnceCallbackRequest, OuterReturn,
+    WinApiControlSignal, WinApiEnvironment, WinApiState,
 };
 
 // ── §3 State types a session constructs or names ───────────────────────────
@@ -204,7 +205,6 @@ pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration};
 // All of these were reached as `wie_winapi::present::` / `::user32::` /
 // `::gdi32::` before ADR-0006; they are re-exported here so the module path is
 // no longer public API.
-pub use crate::comdlg32::{FONT_DLG_STRIKEOUT_ID, FONT_DLG_UNDERLINE_ID};
 pub use crate::gdi32::IRect;
 pub use crate::handles::{Hmenu, Hwnd};
 // The frame decisions a guest's `GWL_STYLE` bits imply (`WS_CAPTION` →
@@ -216,9 +216,7 @@ pub use crate::present::{
     spawn_capture_streamer,
 };
 pub use crate::state::{
-    FileDialogBridge, FileDialogPolicy, FontDialogPolicy, MessageQueueIdlePolicy,
-    PageSetupDialogBridge, PageSetupDialogPolicy, PrintDialogBridge, PrintDialogPolicy,
-    PrintJobBridge, QueuedWindowMessage, WindowFlags, WindowRecord,
+    MessageQueueIdlePolicy, PrintJobBridge, QueuedWindowMessage, WindowFlags, WindowRecord,
 };
 pub use crate::user32::FrameStyle;
 pub use crate::user32::dragdrop::FAKE_HDROP;
@@ -244,6 +242,7 @@ pub use crate::gdi32::enumerate::advance_enumeration;
 pub use crate::host_facts::prefetch_host_facts;
 pub use crate::kernel32::ERROR_INVALID_HANDLE;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
+pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::{
     mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
 };

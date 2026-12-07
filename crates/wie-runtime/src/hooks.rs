@@ -6,8 +6,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, PoisonError, RwLock};
 use wie_winapi::port::{
-    ComIface, ComMethod, FakeVa, WinApiId, WinApiTraits, decode_fake_va, encode_export,
-    encode_unresolved, resolve_winapi_id, winapi_id_export,
+    ComIface, ComMethod, FakeVa, WinApiId, WinApiTraits, builtin_export_library, decode_fake_va,
+    encode_export, encode_unresolved, resolve_winapi_id, winapi_id_export,
 };
 
 /// Runtime fake API dispatch entry (IAT soft slots + trace metadata).
@@ -187,6 +187,7 @@ pub(crate) fn resolve_import_fake_va(
     iat_slot_va: u64,
     soft: &mut SoftApiTable,
 ) -> Result<(u64, RuntimeFakeApiEntry)> {
+    let library = builtin_export_library(library, name);
     if let Some(id) = resolve_winapi_id(library, name) {
         let va = encode_export(id);
         return Ok((
