@@ -78,7 +78,7 @@ impl MmapArena {
     ///
     /// `mmap` always requests `PROT_READ | PROT_WRITE`; guest rights are never
     /// expressed here (see [`crate::mem::protect`]).
-    pub(super) fn map_new(guest_base: u64, size: usize) -> Result<Self, CpuError> {
+    pub(super) fn new_mapping(guest_base: u64, size: usize) -> Result<Self, CpuError> {
         if size == 0 {
             return Err(CpuError::Message("mmap arena size 0".into()));
         }
@@ -245,34 +245,34 @@ impl ArenaSet {
         if arenas.is_empty() {
             return None;
         }
-        let mut lo = 0_usize;
-        let mut hi = arenas.len();
-        while lo < hi {
-            let mid = lo.saturating_add(hi.saturating_sub(lo) >> 1);
-            let Some(a) = arenas.get(mid) else {
+        let mut scan_lo = 0_usize;
+        let mut scan_hi = arenas.len();
+        while scan_lo < scan_hi {
+            let scan_mid = scan_lo.saturating_add(scan_hi.saturating_sub(scan_lo) >> 1);
+            let Some(a) = arenas.get(scan_mid) else {
                 break;
             };
             if a.guest_base() <= va {
-                lo = mid.saturating_add(1);
+                scan_lo = scan_mid.saturating_add(1);
             } else {
-                hi = mid;
+                scan_hi = scan_mid;
             }
         }
-        lo.checked_sub(1)
+        scan_lo.checked_sub(1)
     }
 
     /// Arena containing `va`, copied out under the read guard.
     pub(super) fn find_va(&self, va: u64) -> Option<ArenaView> {
         let arenas = self.read_arenas();
-        let i = Self::candidate_index(&arenas, va)?;
-        let a = arenas.get(i)?;
-        if !a.contains_va(va) {
+        let arena_index = Self::candidate_index(&arenas, va)?;
+        let arena = arenas.get(arena_index)?;
+        if !arena.contains_va(va) {
             return None;
         }
         Some(ArenaView {
-            guest_base: a.guest_base(),
-            size: a.size(),
-            host: a.host(),
+            guest_base: arena.guest_base(),
+            size: arena.size(),
+            host: arena.host(),
         })
     }
 
@@ -327,12 +327,12 @@ impl ArenaSet {
     /// looked up from `frame_guest`.
     pub(super) fn frame_host_prot(&self, frame_guest: u64) -> Option<i32> {
         let arenas = self.read_arenas();
-        let i = Self::candidate_index(&arenas, frame_guest)?;
-        let a = arenas.get(i)?;
-        if !a.contains_va(frame_guest) {
+        let arena_index = Self::candidate_index(&arenas, frame_guest)?;
+        let arena = arenas.get(arena_index)?;
+        if !arena.contains_va(frame_guest) {
             return None;
         }
-        a.host_prot.get(&frame_guest).copied()
+        arena.host_prot.get(&frame_guest).copied()
     }
 
     /// True when every host frame in `[address, end)` is at the `mmap` default
@@ -357,11 +357,11 @@ impl ArenaSet {
         if end <= address {
             return true;
         }
-        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        let default_host_prot = libc::PROT_READ | libc::PROT_WRITE;
         let host_ps = {
-            let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if n > 0 {
-                u64::try_from(n).unwrap_or(PAGE_SIZE)
+            let sysconf_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sysconf_page_size > 0 {
+                u64::try_from(sysconf_page_size).unwrap_or(PAGE_SIZE)
             } else {
                 PAGE_SIZE
             }
@@ -398,19 +398,25 @@ impl ArenaSet {
             // every frame of it is default RW — the portion is answered without
             // touching any frame.
             if !arena.host_prot.is_empty() {
-                let hi = arena_end.min(end);
-                let mut fva = va;
-                while fva < hi {
-                    let off = fva - base;
-                    let frame_guest = base.saturating_add(align_down(off, host_ps));
-                    if arena.host_prot.get(&frame_guest).copied().unwrap_or(rw) != rw {
+                let scan_end = arena_end.min(end);
+                let mut frame_guest_va = va;
+                while frame_guest_va < scan_end {
+                    let frame_offset = frame_guest_va - base;
+                    let frame_guest = base.saturating_add(align_down(frame_offset, host_ps));
+                    if arena
+                        .host_prot
+                        .get(&frame_guest)
+                        .copied()
+                        .unwrap_or(default_host_prot)
+                        != default_host_prot
+                    {
                         return false;
                     }
                     let next = frame_guest.saturating_add(host_ps);
-                    if next <= fva {
+                    if next <= frame_guest_va {
                         return false;
                     }
-                    fva = next;
+                    frame_guest_va = next;
                 }
             }
             va = arena_end.min(end);
@@ -425,11 +431,11 @@ impl ArenaSet {
         if arena.host().is_null() {
             return None;
         }
-        let off = usize::try_from(va.saturating_sub(arena.guest_base())).ok()?;
-        if off >= arena.size() {
+        let arena_offset = usize::try_from(va.saturating_sub(arena.guest_base())).ok()?;
+        if arena_offset >= arena.size() {
             return None;
         }
-        Some(unsafe { arena.host().add(off) })
+        Some(unsafe { arena.host().add(arena_offset) })
     }
 
     /// Host base of the arena that contains `va` (arena start), if any.
@@ -475,8 +481,8 @@ impl ArenaSet {
         if arena.host().is_null() {
             return None;
         }
-        let off = address.saturating_sub(arena.guest_base());
-        let off_usize = usize::try_from(off).ok()?;
+        let arena_offset = address.saturating_sub(arena.guest_base());
+        let off_usize = usize::try_from(arena_offset).ok()?;
         if off_usize >= arena.size() {
             return None;
         }
@@ -537,10 +543,10 @@ impl ArenaSet {
             // re-taken per page (not held across the call) so a long write never
             // blocks the data path of another guest thread for its whole span.
             let mut arenas = self.write_arenas();
-            let i = Self::candidate_index(&arenas, va)
+            let arena_index = Self::candidate_index(&arenas, va)
                 .ok_or_else(|| CpuError::Message(format!("mem_write unmapped {va:#x}")))?;
             let arena = arenas
-                .get_mut(i)
+                .get_mut(arena_index)
                 .ok_or_else(|| CpuError::Message(format!("mem_write unmapped {va:#x}")))?;
             if !arena.contains_va(va) {
                 return Err(CpuError::Message(format!("mem_write unmapped {va:#x}")));
@@ -600,7 +606,7 @@ impl ArenaSet {
         // iterate every page for the 512 MiB heap and shadow (~530K
         // page iterations total).
         if !self.any_overlap(address, end) {
-            let arena = MmapArena::map_new(address, size)?;
+            let arena = MmapArena::new_mapping(address, size)?;
             self.insert(arena)?;
             return Ok(());
         }
@@ -615,7 +621,7 @@ impl ArenaSet {
                     let run_size = usize::try_from(page_va.saturating_sub(start))
                         .map_err(|_| CpuError::Message("mmap arena run size overflow".into()))?;
                     if run_size > 0 {
-                        let arena = MmapArena::map_new(start, run_size)?;
+                        let arena = MmapArena::new_mapping(start, run_size)?;
                         self.insert(arena)?;
                     }
                 }
@@ -628,7 +634,7 @@ impl ArenaSet {
             let run_size = usize::try_from(end.saturating_sub(start))
                 .map_err(|_| CpuError::Message("mmap arena run size overflow".into()))?;
             if run_size > 0 {
-                let arena = MmapArena::map_new(start, run_size)?;
+                let arena = MmapArena::new_mapping(start, run_size)?;
                 self.insert(arena)?;
             }
         }
@@ -680,21 +686,24 @@ impl ArenaSet {
         if arena.host().is_null() {
             return Ok(());
         }
-        let off = address.saturating_sub(arena.guest_base());
-        let off_usize = usize::try_from(off).map_err(|_| ())?;
+        let arena_offset = address.saturating_sub(arena.guest_base());
+        let arena_offset_usize = usize::try_from(arena_offset).map_err(|_| ())?;
         // Host base is host-page aligned; require offset multiple of host page size.
         let host_ps = {
-            let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if n > 0 {
-                usize::try_from(n).unwrap_or(0x1000)
+            let sysconf_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sysconf_page_size > 0 {
+                usize::try_from(sysconf_page_size).unwrap_or(0x1000)
             } else {
                 0x1000
             }
         };
-        if host_ps == 0 || !off_usize.is_multiple_of(host_ps) || !size.is_multiple_of(host_ps) {
+        if host_ps == 0
+            || !arena_offset_usize.is_multiple_of(host_ps)
+            || !size.is_multiple_of(host_ps)
+        {
             return Ok(()); // skip non-aligned (SPC remains the oracle)
         }
-        if off_usize.saturating_add(size) > arena.size() {
+        if arena_offset_usize.saturating_add(size) > arena.size() {
             return Ok(());
         }
         // Skip the syscall when this frame already carries the requested host
@@ -715,8 +724,9 @@ impl ArenaSet {
             return Ok(());
         }
         // SAFETY: host came from mmap of arena.size; offset+size host-page aligned in arena.
-        let rc = unsafe { libc::mprotect(arena.host().add(off_usize).cast(), size, prot) };
-        if rc != 0 {
+        let mprotect_result =
+            unsafe { libc::mprotect(arena.host().add(arena_offset_usize).cast(), size, prot) };
+        if mprotect_result != 0 {
             return Err(()); // host state unchanged — retry on the next sync
         }
         arena.host_prot.insert(address, prot);
@@ -905,9 +915,9 @@ mod tests {
         let mut buf = [0_u8; 8];
         set.read(0x10_0ff0, &mut buf).expect("read");
         assert_eq!(buf, [1, 2, 3, 4, 5, 6, 7, 8]);
-        let p0 = set.page_data_ptr(0x10_0000 >> 12).expect("p0");
-        let p1 = set.page_data_ptr(0x10_1000 >> 12).expect("p1");
-        assert_eq!(p1 as usize - p0 as usize, PAGE_SIZE_USIZE);
+        let page0_ptr = set.page_data_ptr(0x10_0000 >> 12).expect("p0");
+        let page1_ptr = set.page_data_ptr(0x10_1000 >> 12).expect("p1");
+        assert_eq!(page1_ptr as usize - page0_ptr as usize, PAGE_SIZE_USIZE);
     }
 
     /// `MEM_DECOMMIT` must read back as zeros for the WHOLE range, including
