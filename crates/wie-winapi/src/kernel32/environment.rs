@@ -17,7 +17,7 @@ const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const MAX_ENV_CHARS: usize = 32 * 1024;
 
 /// Look up a variable, matching case-insensitively as Windows does.
-fn lookup(ctx: &HandlerContext<'_>, name: &str) -> Option<String> {
+fn find_environment_variable(ctx: &HandlerContext<'_>, name: &str) -> Option<String> {
     ctx.state
         .process
         .environment
@@ -27,7 +27,7 @@ fn lookup(ctx: &HandlerContext<'_>, name: &str) -> Option<String> {
 }
 
 /// Insert, replace, or (with `None`) delete a variable.
-fn assign(ctx: &mut HandlerContext<'_>, name: &str, value: Option<&str>) {
+fn set_environment_entry(ctx: &mut HandlerContext<'_>, name: &str, value: Option<&str>) {
     let existing = ctx
         .state
         .process
@@ -90,7 +90,7 @@ fn get_environment_variable(
     };
     tracing::debug!(target: "wie_env", api, name, "GetEnvironmentVariable");
 
-    let Some(value) = lookup(ctx, &name) else {
+    let Some(value) = find_environment_variable(ctx, &name) else {
         ctx.state.process.last_error = ERROR_ENVVAR_NOT_FOUND;
         return ret_u64(ctx.engine, 0, api);
     };
@@ -174,7 +174,7 @@ fn set_environment_variable(
         Some(read_guest_ansi_lossy(ctx.engine, value_va, MAX_ENV_CHARS)?)
     };
 
-    assign(ctx, &name, value.as_deref());
+    set_environment_entry(ctx, &name, value.as_deref());
     ctx.state.process.last_error = 0;
     ret_u64(ctx.engine, 1, api)
 }
@@ -195,7 +195,7 @@ pub fn handle_set_environment_variable_a(
 ///
 /// An unmatched `%` and an unknown variable are both left verbatim, which is
 /// what Windows does — `50%` in a string survives expansion unchanged.
-fn expand(ctx: &HandlerContext<'_>, input: &str) -> String {
+fn expand_variables(ctx: &HandlerContext<'_>, input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(open) = rest.find('%') {
@@ -204,7 +204,7 @@ fn expand(ctx: &HandlerContext<'_>, input: &str) -> String {
         let tail = after_open.get(1..).unwrap_or("");
         if let Some(close) = tail.find('%') {
             let name = tail.get(..close).unwrap_or("");
-            if let Some(value) = lookup(ctx, name) {
+            if let Some(value) = find_environment_variable(ctx, name) {
                 out.push_str(&value);
             } else {
                 // Unknown name: keep the original `%NAME%` text.
@@ -261,7 +261,7 @@ fn expand_environment_strings(
     } else {
         read_guest_ansi_lossy(ctx.engine, src_va, MAX_ENV_CHARS)?
     };
-    let expanded = expand(ctx, &source);
+    let expanded = expand_variables(ctx, &source);
 
     let chars = if wide {
         expanded.encode_utf16().count()
