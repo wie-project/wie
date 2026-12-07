@@ -85,9 +85,9 @@ pub(crate) fn spawn_render_thread(
             body();
         });
     match spawned {
-        Ok(join) => {
+        Ok(join_handle) => {
             RENDER_THREADS_SPAWNED.fetch_add(1, Ordering::Relaxed);
-            Some(join)
+            Some(join_handle)
         }
         Err(_refused) => {
             RENDER_THREADS_LIVE.fetch_sub(1, Ordering::Relaxed);
@@ -181,11 +181,11 @@ impl SurfaceFrame {
             return None;
         }
         let stride = usize::try_from(self.stride).unwrap_or(0);
-        let idx = usize::try_from(y)
+        let pixel_index = usize::try_from(y)
             .unwrap_or(0)
             .saturating_mul(stride)
             .saturating_add(usize::try_from(x).unwrap_or(0));
-        self.pixels.get(idx).copied()
+        self.pixels.get(pixel_index).copied()
     }
 }
 
@@ -595,8 +595,8 @@ impl PresentChannel {
             self.first_frame_rev.fetch_add(1, Ordering::Release);
         }
         let prev_seq = self.published_seq.fetch_add(1, Ordering::Relaxed);
-        let taken = self.taken_seq.load(Ordering::Relaxed);
-        (prev, is_first_for_hwnd || taken >= prev_seq)
+        let taken_seq = self.taken_seq.load(Ordering::Relaxed);
+        (prev, is_first_for_hwnd || taken_seq >= prev_seq)
     }
 
     /// Whether at least one frame has been published for `hwnd`.
@@ -969,7 +969,7 @@ impl PresentState {
         full_repaint: bool,
     ) {
         let stride = surface_stride(width);
-        let needed = usize::try_from(stride.checked_mul(height).unwrap_or(0)).unwrap_or(0);
+        let pixel_count = usize::try_from(stride.checked_mul(height).unwrap_or(0)).unwrap_or(0);
         // B1 double-buffer hand-back: a prior publish moved the painted buffer
         // into the published Arc, leaving the surface empty. Hand the buffer
         // back as the next paint base so the composite keeps accumulating
@@ -1025,23 +1025,23 @@ impl PresentState {
                     // irrelevant. The allocation still comes from the spare
                     // pool, so this stays zero-alloc.
                     if let Some(mut spare) = self.channel.take_spare(hwnd) {
-                        spare.resize(needed, 0);
+                        spare.resize(pixel_count, 0);
                         if !full_repaint {
                             let src = &shared[..];
-                            if let Some(dst) = spare.get_mut(0..src.len().min(needed)) {
+                            if let Some(dst) = spare.get_mut(0..src.len().min(pixel_count)) {
                                 dst.copy_from_slice(&src[..dst.len()]);
                             }
                         }
                         spare
                     } else if full_repaint {
                         self.hand_back_full_repaint = self.hand_back_full_repaint.saturating_add(1);
-                        vec![0u32; needed]
+                        vec![0u32; pixel_count]
                     } else {
                         self.hand_back_clone = self.hand_back_clone.saturating_add(1);
-                        if needed < 1024 * 1024 {
+                        if pixel_count < 1024 * 1024 {
                             shared.to_vec()
                         } else {
-                            vec![0u32; needed]
+                            vec![0u32; pixel_count]
                         }
                     }
                 }
@@ -1055,7 +1055,7 @@ impl PresentState {
             // new surface has no previous frame to hand back. The F2
             // erase-before-clear machinery repaints it before the first
             // publish, so the zeros never reach the host.
-            pixels: vec![0u32; needed],
+            pixels: vec![0u32; pixel_count],
             // A new surface's content is unknown — the whole frame uploads.
             dirty: None,
         });
@@ -1075,13 +1075,13 @@ impl PresentState {
             entry.width = width;
             entry.stride = stride;
             entry.height = height;
-            entry.pixels.resize(needed, 0);
+            entry.pixels.resize(pixel_count, 0);
             // Content is unknown at the new mapping — full upload.
             entry.dirty = None;
-        } else if entry.pixels.len() < needed {
+        } else if entry.pixels.len() < pixel_count {
             // Same dimensions but the buffer is too small (length normally
             // tracks width*height); grow zeroed — the new tail is unknown.
-            entry.pixels.resize(needed, 0);
+            entry.pixels.resize(pixel_count, 0);
             entry.dirty = None;
         }
     }
@@ -1204,11 +1204,11 @@ impl PresentState {
         // bottom-right) of the published frame.
         if self.generation.is_multiple_of(32) {
             let w = usize::try_from(width).unwrap_or(1).max(1);
-            let stride_us = usize::try_from(stride).unwrap_or(w).max(w);
+            let stride_pixels = usize::try_from(stride).unwrap_or(w).max(w);
             let h = usize::try_from(height).unwrap_or(1).max(1);
             let px = |x: usize, y: usize| -> u32 {
                 pixels
-                    .get(y.wrapping_mul(stride_us).wrapping_add(x))
+                    .get(y.wrapping_mul(stride_pixels).wrapping_add(x))
                     .copied()
                     .unwrap_or(0xDEAD_BEEF)
             };
@@ -1258,9 +1258,9 @@ impl PresentState {
         // Reclaim the previous published buffer if the host has released it —
         // a spare for the next `ensure_surface` so the hand-back never clones.
         if let Some(old_frame) = old
-            && let Ok(vec) = Arc::try_unwrap(old_frame.pixels)
+            && let Ok(reclaimed_pixels) = Arc::try_unwrap(old_frame.pixels)
         {
-            self.channel.store_spare(hwnd, vec);
+            self.channel.store_spare(hwnd, reclaimed_pixels);
         }
         // Mirror the frame into the host channel (latest-wins slot) and decide
         // the wake. The gate fires only when the host has drained every
@@ -1271,9 +1271,9 @@ impl PresentState {
         // fresh frame.
         let (old_slot, should_wake) = self.channel.publish_frame(hwnd, channel_frame);
         if let Some(old_slot) = old_slot
-            && let Ok(vec) = Arc::try_unwrap(old_slot.pixels)
+            && let Ok(reclaimed_pixels) = Arc::try_unwrap(old_slot.pixels)
         {
-            self.channel.store_spare(hwnd, vec);
+            self.channel.store_spare(hwnd, reclaimed_pixels);
         }
         if should_wake && let Some(wake) = &self.wake {
             wake();
@@ -1388,9 +1388,9 @@ impl PresentState {
     /// actually tracked. The guest `DestroyWindow` handler calls this for
     /// parentless windows at the same site it wakes the presenter.
     pub fn unregister_top_level(&mut self, hwnd: crate::handles::Hwnd) {
-        let len = self.z_order.len();
+        let old_len = self.z_order.len();
         self.z_order.retain(|h| *h != hwnd);
-        if self.z_order.len() != len {
+        if self.z_order.len() != old_len {
             self.z_rev = self.z_rev.wrapping_add(1);
         }
         self.windows_rev = self.windows_rev.wrapping_add(1);

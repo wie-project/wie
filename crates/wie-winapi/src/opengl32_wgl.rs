@@ -210,8 +210,8 @@ pub(crate) fn handle_wgl_swap_buffers(ctx: &mut HandlerContext<'_>) -> Result<Wi
     // Take the pooled surface Vec out (pointer move, no copy), hand its
     // mutable slice to the GL present as render target, then restore it.
     let (logical_w, h, padded_w) = {
-        let s = state.surface(hwnd).expect("surface ensured");
-        (s.width, s.height, s.stride)
+        let surface = state.surface(hwnd).expect("surface ensured");
+        (surface.width, surface.height, surface.stride)
     };
     let mut pooled = std::mem::take(&mut state.surface_mut(hwnd).expect("surface ensured").pixels);
     let did_blit = with_current_gl(|gl_ctx| {
