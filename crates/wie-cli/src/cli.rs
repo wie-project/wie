@@ -375,16 +375,9 @@ pub fn run_entry(
             {
                 bail!("input script not found: {}", script.display());
             }
-            // The winit/wgpu presenter is macOS-only and behind the crate's
-            // `gui` feature (`gui::app` is gated in `gui/mod.rs`, winit/wgpu
-            // and the AppKit panel deps behind the same feature in
-            // Cargo.toml). Builds without it (non-macOS, and the default
-            // headless macOS build — the frameworks must stay off the link
-            // line, see docs/perf-backlog.md §1) keep the flag so the surface
-            // and its help text do not move, but reject it with an
-            // explanation instead of failing to link or reporting an unknown
-            // flag.
-            #[cfg(all(target_os = "macos", feature = "gui"))]
+            // The window presenter is macOS-only; off macOS the flag stays in
+            // the surface but is rejected with an explanation.
+            #[cfg(target_os = "macos")]
             {
                 let script = gui::input_script::script_path(input_script.as_deref());
                 let capture = screenshot_on_frame
@@ -400,13 +393,11 @@ pub fn run_entry(
                     capture,
                 );
             }
-            #[cfg(not(all(target_os = "macos", feature = "gui")))]
+            #[cfg(not(target_os = "macos"))]
             bail!(
-                "--gui needs the macOS window presenter (winit + wgpu/Metal and the \
-                 AppKit panel bridges), which this build does not link; rebuild with \
-                 `cargo build -p wie-cli` (the gui feature is on by default) or \
-                 `--features gui`, or use --screenshot <file.bmp> for a headless \
-                 render, or --console / --persistent for a message-loop run"
+                "--gui needs the macOS window presenter, which exists only on macOS; \
+                 use --screenshot <file.bmp> for a headless render, or --console / \
+                 --persistent for a message-loop run"
             );
         }
         if let Some(out_path) = screenshot {

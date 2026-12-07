@@ -25,7 +25,7 @@ use super::app::ParentWindowSlots;
 /// Must run before the guest executes (right after the session is created, next
 /// to the MessageBox and print bridges), so the bridge exists before the first
 /// `GetOpenFileName` call reaches the handler.
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub fn register_native_file_dialog_bridge(handle: &GuestHandle, window_slots: ParentWindowSlots) {
     let panel_handle = handle.clone();
     handle.set_file_dialog_bridge(Box::new(move |request| {
@@ -40,7 +40,7 @@ pub fn register_native_file_dialog_bridge(handle: &GuestHandle, window_slots: Pa
 /// guest window) next and any live host window last. `None` when no host window
 /// exists yet (a panel opened before the first frame): rfd then shows it as its
 /// own window, which is what Windows does for a dialog with no owner.
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 fn resolve_panel_parent(
     handle: &GuestHandle,
     window_slots: &ParentWindowSlots,
@@ -61,7 +61,7 @@ fn resolve_panel_parent(
 /// semantics. The panel is parented to the focused (or primary) winit window
 /// when one exists, starts in the guest directory mapped through the bottle,
 /// and carries the guest's filter groups as macOS file types.
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 fn show_native_file_dialog(
     request: &wie_runtime::host::FileDialogRequest,
     handle: &GuestHandle,

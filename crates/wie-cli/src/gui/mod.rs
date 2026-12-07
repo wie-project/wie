@@ -35,36 +35,30 @@
 //! per-item `#[cfg]` behind a portable no-op stub; that predates this split
 //! and was left alone.
 //!
-//! FEATURE GATING, on top of the platform split: the macOS windowed subtree
-//! and the native panel bridges live behind the crate's `gui` cargo feature
-//! (default ON — see `Cargo.toml`). The opt-out is the headless build
-//! (`cargo build -p wie-cli --no-default-features`): it must not link
-//! AppKit/QuartzCore/Metal/Carbon, because dyld loads the linked chain eagerly
-//! on every spawn (~40 uniquely-loaded dylibs) for guests that never open a
-//! window (docs/perf-backlog.md §1). winit/muda/rfd/objc2-*/wgpu carry their
-//! own eager `#[link]` attributes, so only removing them from the dependency
-//! graph drops the frameworks — a dlopen shim around our own call sites
-//! cannot. The default build has `--gui` and the native print operation; the
-//! headless surface (screenshot, print-to-BMP) works in both builds.
+//! The macOS windowed subtree and the native panel bridges are always built on
+//! macOS: WIE has no headless build. Off macOS (the non-macOS compile check)
+//! they are compiled out by `target_os`; the headless surface (screenshot,
+//! print-to-BMP) builds everywhere.
 
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod app;
 pub mod arg_preflight;
 pub mod capture;
+#[cfg(target_os = "macos")]
 pub mod file_dialog;
 pub mod headless;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod identity;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod input;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod input_script;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod menu_bar;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod present;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod present_layer;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod present_wgpu;
 pub mod print;
