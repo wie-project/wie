@@ -153,8 +153,8 @@ fn finish_wsa_error(
 }
 
 /// Map a host `io::Error` to the closest Winsock code.
-fn wsa_error_from_io(err: &std::io::Error) -> u32 {
-    match err.kind() {
+fn wsa_error_from_io(io_error: &std::io::Error) -> u32 {
+    match io_error.kind() {
         std::io::ErrorKind::ConnectionRefused => WSAECONNREFUSED,
         std::io::ErrorKind::ConnectionReset => WSAECONNRESET,
         std::io::ErrorKind::ConnectionAborted => WSAECONNABORTED,
@@ -276,8 +276,8 @@ fn read_select_timeout(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Result<O
 /// [`Ws2State::pending_accepts`] and served by the next `accept` call. Both
 /// are restored to blocking mode after the probe. Unknown handles and
 /// genuine errors report "not ready" — the app's own call surfaces them.
-fn socket_readable(ws2: &mut Ws2State, handle: u64) -> bool {
-    let Some(slot) = ws2.sockets.get_mut(&handle) else {
+fn socket_readable(winsock: &mut Ws2State, handle: u64) -> bool {
+    let Some(slot) = winsock.sockets.get_mut(&handle) else {
         return false;
     };
     match slot {
@@ -297,7 +297,11 @@ fn socket_readable(ws2: &mut Ws2State, handle: u64) -> bool {
             }
             let readable = match listener.accept() {
                 Ok((stream, _peer)) => {
-                    ws2.pending_accepts.entry(handle).or_default().push(stream);
+                    winsock
+                        .pending_accepts
+                        .entry(handle)
+                        .or_default()
+                        .push(stream);
                     true
                 }
                 Err(_) => false,
@@ -315,8 +319,8 @@ fn socket_readable(ws2: &mut Ws2State, handle: u64) -> bool {
 /// reports a shutdown/closed stream as not-ready and everything else as
 /// ready — TCP send buffers are normally available and a true check needs
 /// host `poll(2)`, which this crate denies (no FFI).
-fn socket_writable(ws2: &mut Ws2State, handle: u64) -> bool {
-    let Some(slot) = ws2.sockets.get_mut(&handle) else {
+fn socket_writable(winsock: &mut Ws2State, handle: u64) -> bool {
+    let Some(slot) = winsock.sockets.get_mut(&handle) else {
         return false;
     };
     match slot {
@@ -437,13 +441,13 @@ fn handle_wsasetlasterror(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 fn handle_socket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let af = low_u32(engine.read_rcx()?, "socket af")?;
-    let ty = low_u32(engine.read_rdx()?, "socket type")?;
+    let address_family = low_u32(engine.read_rcx()?, "socket af")?;
+    let socket_type = low_u32(engine.read_rdx()?, "socket type")?;
     let proto = low_u32(engine.read_r8()?, "socket protocol")?;
-    if af != u32::from(AF_INET) {
+    if address_family != u32::from(AF_INET) {
         return finish_wsa_error(engine, state, WSAEAFNOSUPPORT);
     }
-    if ty != u32::try_from(SOCK_STREAM).unwrap_or(0) {
+    if socket_type != u32::try_from(SOCK_STREAM).unwrap_or(0) {
         return finish_wsa_error(engine, state, WSAESOCKTNOSUPPORT);
     }
     // A non-zero protocol must be TCP for a stream socket.
@@ -451,8 +455,8 @@ fn handle_socket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
         return finish_wsa_error(engine, state, WSAEPROTONOSUPPORT);
     }
     let handle = {
-        let ws2 = state.ws2();
-        ws2.insert_socket(HostSocket::Unbound)
+        let winsock = state.ws2();
+        winsock.insert_socket(HostSocket::Unbound)
     };
     finish(engine, handle)
 }
@@ -461,11 +465,11 @@ fn handle_socket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 fn handle_closesocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let (value, err) = {
-        let ws2 = state.ws2();
-        let removed = ws2.sockets.remove(&s).is_some();
-        ws2.pending_accepts.remove(&s);
+        let winsock = state.ws2();
+        let removed = winsock.sockets.remove(&socket).is_some();
+        winsock.pending_accepts.remove(&socket);
         if removed {
             (0, 0)
         } else {
@@ -485,15 +489,15 @@ fn handle_closesocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 fn handle_bind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let name_va = engine.read_rdx()?;
     let namelen = engine.read_r8()?;
     let Some(addr) = read_guest_sockaddr(engine, name_va, namelen)? else {
         return finish_wsa_error(engine, state, WSAEINVAL);
     };
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
                 HostSocket::Unbound => match TcpListener::bind(SocketAddr::V4(addr)) {
                     Ok(listener) => {
@@ -518,11 +522,11 @@ fn handle_bind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 fn handle_listen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let _backlog = engine.read_rdx()?;
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
                 HostSocket::TcpListener(_) => (0, 0),
                 HostSocket::Unbound | HostSocket::TcpStream(_) => (SOCKET_ERROR, WSAEINVAL),
@@ -543,21 +547,21 @@ fn handle_listen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let addr_va = engine.read_rdx()?;
     let addrlen_va = engine.read_r8()?;
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
             Some(HostSocket::TcpListener(listener)) => {
-                let pending = ws2
+                let pending = winsock
                     .pending_accepts
-                    .get_mut(&s)
+                    .get_mut(&socket)
                     .and_then(|queue| queue.pop());
                 match pending {
                     Some(stream) => {
                         let peer = stream.peer_addr().ok();
-                        let handle = ws2.insert_socket(HostSocket::TcpStream(stream));
+                        let handle = winsock.insert_socket(HostSocket::TcpStream(stream));
                         if let Some(SocketAddr::V4(peer_v4)) = peer {
                             write_guest_sockaddr(engine, addr_va, addrlen_va, peer_v4)?;
                         }
@@ -565,7 +569,7 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
                     }
                     None => match listener.accept() {
                         Ok((stream, SocketAddr::V4(peer))) => {
-                            let handle = ws2.insert_socket(HostSocket::TcpStream(stream));
+                            let handle = winsock.insert_socket(HostSocket::TcpStream(stream));
                             write_guest_sockaddr(engine, addr_va, addrlen_va, peer)?;
                             (handle, 0)
                         }
@@ -590,15 +594,15 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let name_va = engine.read_rdx()?;
     let namelen = engine.read_r8()?;
     let Some(addr) = read_guest_sockaddr(engine, name_va, namelen)? else {
         return finish_wsa_error(engine, state, WSAEINVAL);
     };
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
                 HostSocket::Unbound => match TcpStream::connect(SocketAddr::V4(addr)) {
                     Ok(stream) => {
@@ -626,7 +630,7 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 fn handle_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let buf_va = engine.read_rdx()?;
     let len = low_u32(engine.read_r8()?, "send len")?;
     let _flags = engine.read_r9()?;
@@ -637,10 +641,10 @@ fn handle_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let mut bytes = vec![0_u8; len_usize];
     engine.mem_read(buf_va, &mut bytes)?;
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
             Some(HostSocket::TcpStream(stream)) => match stream.write(&bytes) {
-                Ok(n) => (u64::try_from(n).unwrap_or(0), 0),
+                Ok(transferred) => (u64::try_from(transferred).unwrap_or(0), 0),
                 Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
             },
             _ => (SOCKET_ERROR, WSAENOTSOCK),
@@ -656,7 +660,7 @@ fn handle_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 fn handle_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let buf_va = engine.read_rdx()?;
     let len = low_u32(engine.read_r8()?, "recv len")?;
     let _flags = engine.read_r9()?;
@@ -666,14 +670,16 @@ fn handle_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     }
     let mut bytes = vec![0_u8; len_usize];
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
             Some(HostSocket::TcpStream(stream)) => match stream.read(&mut bytes) {
                 Ok(0) => (0, 0), // graceful peer close → recv returns 0
-                Ok(n) => {
-                    let written = bytes.get(..n).context("recv slice out of range")?;
+                Ok(transferred) => {
+                    let written = bytes
+                        .get(..transferred)
+                        .context("recv slice out of range")?;
                     engine.mem_write(buf_va, written)?;
-                    (u64::try_from(n).unwrap_or(0), 0)
+                    (u64::try_from(transferred).unwrap_or(0), 0)
                 }
                 Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
             },
@@ -690,12 +696,12 @@ fn handle_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 fn handle_getsockname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let name_va = engine.read_rdx()?;
     let namelen_va = engine.read_r8()?;
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
                 HostSocket::TcpListener(listener) => match listener.local_addr() {
                     Ok(SocketAddr::V4(addr)) => {
@@ -728,12 +734,12 @@ fn handle_getsockname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 fn handle_getpeername(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let name_va = engine.read_rdx()?;
     let namelen_va = engine.read_r8()?;
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
             Some(HostSocket::TcpStream(stream)) => match stream.peer_addr() {
                 Ok(SocketAddr::V4(addr)) => {
                     write_guest_sockaddr(engine, name_va, namelen_va, addr)?;
@@ -759,18 +765,18 @@ fn handle_getpeername(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 fn handle_shutdown(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
-    let how = low_u32(engine.read_rdx()?, "shutdown how")?;
-    let how = match how {
+    let socket = engine.read_rcx()?;
+    let shutdown_how = low_u32(engine.read_rdx()?, "shutdown how")?;
+    let shutdown_how = match shutdown_how {
         0 => Shutdown::Read,
         1 => Shutdown::Write,
         2 => Shutdown::Both,
         _ => return finish_wsa_error(engine, state, WSAEINVAL),
     };
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
-            Some(HostSocket::TcpStream(stream)) => match stream.shutdown(how) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
+            Some(HostSocket::TcpStream(stream)) => match stream.shutdown(shutdown_how) {
                 Ok(()) => (0, 0),
                 Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
             },
@@ -793,7 +799,7 @@ fn handle_shutdown(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
 fn handle_setsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let _level = engine.read_rdx()?;
     let _optname = engine.read_r8()?;
     let optval_va = engine.read_r9()?;
@@ -804,8 +810,8 @@ fn handle_setsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
         engine.mem_read(optval_va, &mut dummy)?;
     }
     let exists = {
-        let ws2 = state.ws2();
-        ws2.sockets.contains_key(&s)
+        let winsock = state.ws2();
+        winsock.sockets.contains_key(&socket)
     };
     if !exists {
         return finish_wsa_error(engine, state, WSAENOTSOCK);
@@ -821,14 +827,14 @@ fn handle_setsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
 fn handle_getsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
+    let socket = engine.read_rcx()?;
     let _level = engine.read_rdx()?;
     let _optname = engine.read_r8()?;
     let optval_va = engine.read_r9()?;
     let optlen_va = arg(engine, 4)?;
     let exists = {
-        let ws2 = state.ws2();
-        ws2.sockets.contains_key(&s)
+        let winsock = state.ws2();
+        winsock.sockets.contains_key(&socket)
     };
     if !exists {
         return finish_wsa_error(engine, state, WSAENOTSOCK);
@@ -849,16 +855,16 @@ fn handle_getsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
 fn handle_ioctlsocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let s = engine.read_rcx()?;
-    let cmd = low_u32(engine.read_rdx()?, "ioctlsocket cmd")?;
+    let socket = engine.read_rcx()?;
+    let ioctl_command = low_u32(engine.read_rdx()?, "ioctlsocket cmd")?;
     let argp_va = engine.read_r8()?;
-    if (cmd != FIONBIO_32 && cmd != FIONBIO_64) || argp_va == 0 {
+    if (ioctl_command != FIONBIO_32 && ioctl_command != FIONBIO_64) || argp_va == 0 {
         return finish_wsa_error(engine, state, WSAEINVAL);
     }
     let enable = read_u32(engine, argp_va)? != 0;
     let (value, err) = {
-        let ws2 = state.ws2();
-        match ws2.sockets.get_mut(&s) {
+        let winsock = state.ws2();
+        match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
                 HostSocket::TcpStream(stream) => match stream.set_nonblocking(enable) {
                     Ok(()) => (0, 0),
@@ -905,24 +911,24 @@ fn handle_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let ready_reads;
     let ready_writes;
     loop {
-        let (rr, rw) = {
-            let ws2 = state.ws2();
+        let (read_ready, write_ready) = {
+            let winsock = state.ws2();
             (
                 read_candidates
                     .iter()
                     .copied()
-                    .filter(|h| socket_readable(ws2, *h))
+                    .filter(|h| socket_readable(winsock, *h))
                     .collect::<Vec<u64>>(),
                 write_candidates
                     .iter()
                     .copied()
-                    .filter(|h| socket_writable(ws2, *h))
+                    .filter(|h| socket_writable(winsock, *h))
                     .collect::<Vec<u64>>(),
             )
         };
-        if !rr.is_empty() || !rw.is_empty() {
-            ready_reads = rr;
-            ready_writes = rw;
+        if !read_ready.is_empty() || !write_ready.is_empty() {
+            ready_reads = read_ready;
+            ready_writes = write_ready;
             break;
         }
         match deadline {
@@ -1171,20 +1177,26 @@ fn handle_gethostbyname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 fn handle_inet_addr(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let cp_va = engine.read_rcx()?;
-    let cp = read_ansi_string_from_cpu(engine, cp_va, 64)?;
-    let mut parts = cp.split('.');
-    let a = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let b = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let c = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let d = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let quad_text = read_ansi_string_from_cpu(engine, cp_va, 64)?;
+    let mut parts = quad_text.split('.');
+    let first_octet = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let second_octet = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let third_octet = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let fourth_octet = parts.next().and_then(|s| s.parse::<u32>().ok());
     let trailing = parts.next();
-    let (Some(a), Some(b), Some(c), Some(d), None) = (a, b, c, d, trailing) else {
+    let (Some(first_octet), Some(second_octet), Some(third_octet), Some(fourth_octet), None) = (
+        first_octet,
+        second_octet,
+        third_octet,
+        fourth_octet,
+        trailing,
+    ) else {
         return finish(engine, u64::MAX);
     };
-    if a > 255 || b > 255 || c > 255 || d > 255 {
+    if first_octet > 255 || second_octet > 255 || third_octet > 255 || fourth_octet > 255 {
         return finish(engine, u64::MAX);
     }
-    let value = a | (b << 8) | (c << 16) | (d << 24);
+    let value = first_octet | (second_octet << 8) | (third_octet << 16) | (fourth_octet << 24);
     finish(engine, u64::from(value))
 }
 
@@ -1196,37 +1208,37 @@ fn handle_inet_ntoa(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     let state = &mut *ctx.state;
     // The 4-byte struct travels in the low 32 bits of RCX; on the LE guest
     // its byte order equals the address octets in order.
-    let raw = low_u32(engine.read_rcx()?, "inet_ntoa in")?;
-    let text = Ipv4Addr::from(raw.to_le_bytes()).to_string();
-    let mut buf = {
-        let ws2 = state.ws2();
-        ws2.ntoa_buf
+    let in_addr_raw = low_u32(engine.read_rcx()?, "inet_ntoa in")?;
+    let text = Ipv4Addr::from(in_addr_raw.to_le_bytes()).to_string();
+    let mut buffer = {
+        let winsock = state.ws2();
+        winsock.ntoa_buf
     };
-    if buf == 0 {
-        buf = state
+    if buffer == 0 {
+        buffer = state
             .heap_state
             .heap
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .alloc_coherent(engine, 16);
-        let ws2 = state.ws2();
-        ws2.ntoa_buf = buf;
+        let winsock = state.ws2();
+        winsock.ntoa_buf = buffer;
     }
-    if buf == 0 {
+    if buffer == 0 {
         return finish(engine, 0); // NULL — no heap for the static buffer
     }
     let mut bytes = Vec::with_capacity(text.len().saturating_add(1));
     bytes.extend_from_slice(text.as_bytes());
     bytes.push(0);
-    engine.mem_write(buf, &bytes)?;
-    finish(engine, buf)
+    engine.mem_write(buffer, &bytes)?;
+    finish(engine, buffer)
 }
 
 /// `u_short htons(u_short hostshort)` — host → network byte order.
 fn handle_htons(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let v = low_u32(engine.read_rcx()?, "htons hostshort")?;
-    let swapped = u16::try_from(v & 0xffff).unwrap_or(0).swap_bytes();
+    let host_short = low_u32(engine.read_rcx()?, "htons hostshort")?;
+    let swapped = u16::try_from(host_short & 0xffff).unwrap_or(0).swap_bytes();
     finish(engine, u64::from(swapped))
 }
 
