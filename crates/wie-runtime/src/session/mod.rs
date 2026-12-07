@@ -342,42 +342,6 @@ impl RuntimeSession {
         self.pending_callbacks.len()
     }
 
-    /// Configures the next common file dialog outcome (`GetOpenFileName` / `GetSaveFileName`).
-    pub fn set_file_dialog_policy(&mut self, policy: wie_winapi::port::FileDialogPolicy) {
-        self.process
-            .with_mut(|_, s| s.window_state().file_dialog_policy = policy);
-    }
-
-    /// Configures the next common font dialog outcome (`ChooseFontW`).
-    pub fn set_font_dialog_policy(&mut self, policy: wie_winapi::port::FontDialogPolicy) {
-        self.process
-            .with_mut(|_, s| s.window_state().font_dialog_policy = policy);
-    }
-
-    /// Configures the next common print dialog outcome (`PrintDlgW`).
-    pub fn set_print_dialog_policy(&mut self, policy: wie_winapi::port::PrintDialogPolicy) {
-        self.process
-            .with_mut(|_, s| s.window_state().print_dialog_policy = policy);
-    }
-
-    /// Configures the next common page-setup dialog outcome (`PageSetupDlgW`).
-    pub fn set_page_setup_dialog_policy(
-        &mut self,
-        policy: wie_winapi::port::PageSetupDialogPolicy,
-    ) {
-        self.process
-            .with_mut(|_, s| s.window_state().page_setup_dialog_policy = policy);
-    }
-
-    /// Returns the last path accepted by a simulated file dialog.
-    #[must_use]
-    pub fn last_file_dialog_path(&self) -> Option<String> {
-        self.process.with_winapi_ref(|st| {
-            st.try_window_state()
-                .and_then(|ws| ws.last_file_dialog_path.clone())
-        })
-    }
-
     /// Mounts a host file so the guest can open it via `CreateFile*` under `guest_path`.
     pub fn mount_host_file(
         &mut self,
