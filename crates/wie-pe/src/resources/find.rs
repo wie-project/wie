@@ -9,7 +9,7 @@
 //!
 //! # Input
 //!
-//! [`ResourceSection::of_headers`] locates the one section that holds the
+//! [`ResourceSection::from_headers`] locates the one section that holds the
 //! resource tree from the first bytes of a mapped image (DOS header, NT
 //! headers, section table), so a host that keeps the image mapped — WIE's
 //! loader does — reads that section and hands it to [`find`] without
@@ -148,7 +148,7 @@ impl ResourceSection {
     /// which the PE format page-aligns. `None` when the image declares no
     /// resource directory or the headers do not reach the section table.
     #[must_use]
-    pub fn of_headers(image_headers: &[u8]) -> Option<Self> {
+    pub fn from_headers(image_headers: &[u8]) -> Option<Self> {
         let root_rva = pe_resource_directory(image_headers)?;
         if root_rva == 0 {
             return None;

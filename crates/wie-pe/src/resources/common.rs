@@ -122,7 +122,7 @@ struct ResourceDir {
 /// the extent every directory entry must lie inside.
 ///
 /// One value per image, so a caller that wants several resource types
-/// ([`Self::parse_type`] called repeatedly, or [`parse_all`]) resolves the
+/// ([`Self::parse_type`] called repeatedly, or [`parse_resource_bundle`]) resolves the
 /// optional header and the section table once instead of once per type.
 pub(crate) struct ResourceTree<'a> {
     image: &'a [u8],
@@ -373,7 +373,7 @@ pub struct ResourceBundle {
 /// `sections` is the section map (see [`crate::PeMapPlan::sections`]). An image
 /// with no resource directory yields four empty tables.
 #[must_use]
-pub fn parse_all(image: &[u8], sections: &[PeSectionMap]) -> ResourceBundle {
+pub fn parse_resource_bundle(image: &[u8], sections: &[PeSectionMap]) -> ResourceBundle {
     let Some(tree) = ResourceTree::new(image, sections) else {
         return ResourceBundle {
             dialogs: Vec::new(),

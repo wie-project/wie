@@ -15,7 +15,7 @@
 use anyhow::{Result, bail};
 use clap::Parser;
 use std::io::Write as _;
-use wie_cli::{Cli, run_command, version_text_if_requested};
+use wie_cli::{Cli, run_command, version_text_from_argv};
 
 fn main() -> Result<()> {
     let env_filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".to_owned());
@@ -30,7 +30,7 @@ fn main() -> Result<()> {
     // derived. `wie_cli::VERSION_TEXT` carries the measurement that says this
     // is worth four lines, and that nothing larger is worth building.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if let Some(version) = version_text_if_requested(&argv) {
+    if let Some(version) = version_text_from_argv(&argv) {
         // A closed pipe (`wie --version | head -0`) is not an error: clap's own
         // version path ignores the write failure too, so the exit code stays 0.
         drop(std::io::stdout().write_all(version.as_bytes()));
