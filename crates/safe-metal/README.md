@@ -130,9 +130,29 @@ synchronises a CPU write against a GPU read.
 * **Pipeline against pass.** Colour, depth and stencil formats and the sample
   count must match the attachments Metal will bind them to, because a mismatch
   aborts the process instead of returning an error.
+* **Pipeline against shader reflection.** Every active `[[stage_in]]` attribute
+  the vertex function declares is reflected out of Metal and checked before the
+  pipeline is created: the vertex descriptor must carry an attribute at that
+  index, and its format's component kind must be one the shader type can read —
+  float, half and normalized-integer formats feed `float`/`half` inputs,
+  unnormalized integer formats feed an integer input of the same signedness.
+  A mismatch is [`Error::VertexFormatMismatch`] (or
+  [`Error::MissingVertexAttribute`]) naming the attribute, instead of an opaque
+  Metal pipeline error or a silently mis-decoded fetch.
 * **Draws against bindings.** Every vertex fetch a pipeline reads must land in a
   buffer bound at that slot; vertex, index, texture and sampler indices must be
   in Metal's argument ranges; index offsets must be aligned to the index size.
+* **Index ranges that match the index list.** `render::IndexRange` has no
+  checked constructor from two arbitrary numbers. It comes from
+  `IndexRange::of_u16`/`of_u32` over the CPU-side list the caller is about to
+  upload, from `draw_indexed_primitives_scan` over a `Shared` index buffer, or
+  from `RingBuffer::alloc_indices_u16`/`alloc_indices_u32`, which upload the
+  indices and return the range for exactly those bytes. `IndexRange::from_raw`
+  is `unsafe`, and its `# Safety` section is the promise the bounds check
+  relies on.
+* **Block-compressed regions.** A BC region must start on a block boundary and
+  cover whole blocks; row pitches and buffer sizes are counted in block rows,
+  not pixel rows, for both CPU copies and blits.
 * **Encoder exclusivity.** One encoder per command buffer at a time, and no
   `commit` while one is open: both follow from ownership, not from a runtime
   flag alone.
@@ -145,11 +165,15 @@ synchronises a CPU write against a GPU read.
 * **Shader-side out-of-bounds access.** The crate cannot read Metal shading
   language. A shader that indexes past a buffer, samples outside a texture array
   or writes outside its attachment is a GPU-side fault the CPU never sees.
-* **`IndexRange` honesty.** `draw_indexed_primitives` takes the smallest and
-  largest vertex index in the index list and trusts them; that is what makes
-  bounds-checking an indexed draw O(1) instead of a scan. A range that understates
-  the real one is unchecked — use `draw_indexed_primitives_scan` when the range
-  is not known, which reads the indices back on the CPU.
+* **A stale `IndexRange`.** `draw_indexed_primitives` bounds every vertex fetch
+  by the range it is given instead of scanning the index list, which is what
+  makes bounds-checking an indexed draw O(1). The range is only as good as the
+  bytes behind it: writing different indices into the index buffer *after* the
+  range was computed leaves a range that understates the list, and that is not
+  detected. `RingBuffer::alloc_indices_u16`/`alloc_indices_u32` produce the
+  range and the uploaded bytes together, so they cannot diverge; recompute the
+  range whenever the buffer's contents change, or use
+  `draw_indexed_primitives_scan`.
 * **Slot lifetime across a submission.** Keep the `FrameSlot` alive until
   `signal_on_completion` has been called on the command buffer that reads that
   region. Dropping it early releases the region to a later frame while the GPU is
@@ -164,9 +188,11 @@ synchronises a CPU write against a GPU read.
 
 ### `unsafe`
 
-No public function in this crate is `unsafe`. Every `unsafe` block is internal
-and carries an `#[expect(unsafe_code, reason = …)]` plus a `// SAFETY:` note
-naming the invariant the checks above establish. `Buffer`, `Texture` and
+Exactly one public item is `unsafe`: `render::IndexRange::from_raw`, which states
+a vertex range for index data the CPU cannot read, and carries the `# Safety`
+section that says what the caller promises. Everything else is safe, and every
+`unsafe` block is internal with an `#[expect(unsafe_code, reason = …)]` plus a
+`// SAFETY:` note naming the invariant the checks above establish. `Buffer`, `Texture` and
 `IoSurface` carry `unsafe impl Send`/`Sync` because `objc2-metal` does not
 provide them for `MTLResource`; each impl cites Apple's thread-safety
 documentation and states which synchronisation is *not* part of the guarantee.
@@ -177,4 +203,7 @@ The crate's tests run against a real Metal device and skip when the machine has
 none: `cargo nextest run -p safe-metal` covers the modules,
 `crates/safe-metal/tests/integration.rs` covers the paths that cross modules —
 an IOSurface render target fed from a ring buffer, a textured quad, a memoryless
-depth attachment, and a blit readback of a private render target.
+depth attachment, a blit readback of a private render target, and a BC1 texture
+uploaded through `replace_region` and sampled by a shader. Tests that need GPU
+features skip when the device lacks them; the block-compressed ones are guarded
+by `Device::supports_bc_texture_compression`.

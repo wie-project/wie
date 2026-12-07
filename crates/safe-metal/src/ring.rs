@@ -32,6 +32,7 @@ use crate::buffer::{Buffer, StorageMode};
 use crate::command::FrameSlot;
 use crate::device::Device;
 use crate::error::{Error, Result};
+use crate::render::IndexRange;
 
 /// Where one allocation landed: bind `ring.buffer()` at `offset` for `len`
 /// bytes.
@@ -126,12 +127,16 @@ impl RingBuffer {
         Ok(())
     }
 
-    /// Copy `data` into the current region, starting at the next offset that is
-    /// a multiple of `align`, and describe where it landed.
+    /// Copy `data` into the current region, starting at the next offset whose
+    /// position *in the buffer* is a multiple of `align`, and describe where it
+    /// landed.
     ///
     /// `align` must be a non-zero power of two; Metal wants 256 for constant
     /// buffers, and the ring does not silently round up to that because vertex
-    /// and index data do not need it.
+    /// and index data do not need it. The alignment is on
+    /// [`RingAlloc::offset`], not on the offset inside the region: a region
+    /// starts at `slot * region_bytes`, which need not be a multiple of
+    /// `align`, and it is the absolute offset that reaches Metal.
     pub fn alloc<T: Pod>(&mut self, data: &[T], align: u64) -> Result<RingAlloc> {
         if align == 0 || !align.is_power_of_two() {
             return Err(Error::InvalidArgument(
@@ -140,10 +145,10 @@ impl RingBuffer {
         }
         let bytes = bytemuck::cast_slice(data);
         let len = as_u64(bytes.len())?;
-        let mut offset = round_up(self.used, align)?;
+        let mut offset = self.aligned_offset(align)?;
         while !fits(offset, len, self.region_bytes) {
             self.grow(align, len)?;
-            offset = round_up(self.used, align)?;
+            offset = self.aligned_offset(align)?;
         }
         let end = offset
             .checked_add(len)
@@ -162,10 +167,53 @@ impl RingBuffer {
         Ok(landed)
     }
 
+    /// Upload a 16-bit index list into the current region and return where it
+    /// landed together with the vertex range it names.
+    ///
+    /// This is the pairing that cannot go stale: the range is computed from the
+    /// same bytes the allocation holds, so a draw that binds
+    /// [`RingAlloc::offset`] of this allocation cannot state a range the buffer
+    /// does not honour. Feed both to
+    /// [`RenderEncoder::draw_indexed_primitives`](crate::render::RenderEncoder::draw_indexed_primitives).
+    ///
+    /// Metal requires an index buffer offset that is a multiple of the index
+    /// size, which is the alignment the allocation uses.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `indices` is empty, plus what
+    /// [`RingBuffer::alloc`] reports.
+    pub fn alloc_indices_u16(&mut self, indices: &[u16]) -> Result<(RingAlloc, IndexRange)> {
+        let range = IndexRange::of_u16(indices)?;
+        let alloc = self.alloc(indices, as_u64(align_of::<u16>())?)?;
+        Ok((alloc, range))
+    }
+
+    /// Upload a 32-bit index list into the current region and return where it
+    /// landed together with the vertex range it names.
+    ///
+    /// As [`RingBuffer::alloc_indices_u16`], for 32-bit indices.
+    pub fn alloc_indices_u32(&mut self, indices: &[u32]) -> Result<(RingAlloc, IndexRange)> {
+        let range = IndexRange::of_u32(indices)?;
+        let alloc = self.alloc(indices, as_u64(align_of::<u32>())?)?;
+        Ok((alloc, range))
+    }
+
     /// The buffer every allocation points into. Bind it together with
     /// [`RingAlloc::offset`].
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
+    }
+
+    /// Where an allocation aligned to `align` may start: the first byte at or
+    /// after the region cursor whose offset in the buffer is a multiple of
+    /// `align`.
+    fn aligned_offset(&self, align: u64) -> Result<u64> {
+        let start = self.region_start(self.region_bytes)?;
+        let absolute = start
+            .checked_add(self.used)
+            .ok_or_else(|| overflow(start, self.used))?;
+        Ok(round_up(absolute, align)?.saturating_sub(start))
     }
 
     /// Double the region size until `offset + len` fits, then move to a new
@@ -390,6 +438,58 @@ mod tests {
         ));
         assert!(matches!(
             ring.alloc(&[0u8; 4], 3),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn allocation_aligns_the_offset_in_the_buffer_not_the_region() {
+        let Some(device) = device() else {
+            return;
+        };
+        // Ten bytes per region, so region 1 starts at byte 10 — not a multiple
+        // of the four-byte alignment an index allocation asks for.
+        let mut ring = RingBuffer::new(&device, 10, 2).unwrap();
+        begin_frame(&mut ring, 1);
+        let alloc = ring.alloc(&[0u32; 1], 4).unwrap();
+        assert_eq!(alloc.offset, 12, "the offset Metal sees is aligned");
+        assert_eq!(alloc.offset % 4, 0);
+    }
+
+    #[test]
+    fn index_allocations_pair_the_range_with_the_bytes() {
+        let Some(device) = device() else {
+            return;
+        };
+        let mut ring = RingBuffer::new(&device, 256, 2).unwrap();
+        begin_frame(&mut ring, 0);
+
+        let indices: [u16; 3] = [2, 0, 1];
+        let (u16_alloc, u16_range) = ring.alloc_indices_u16(&indices).unwrap();
+        assert_eq!((u16_range.min(), u16_range.max()), (0, 2));
+        assert_eq!(u16_alloc.len, 6);
+        assert_eq!(u16_alloc.offset % 2, 0);
+        assert_eq!(
+            read_back(&ring, u16_alloc),
+            bytemuck::cast_slice::<u16, u8>(&indices)
+        );
+
+        let wide: [u32; 2] = [9, 5];
+        let (u32_alloc, u32_range) = ring.alloc_indices_u32(&wide).unwrap();
+        assert_eq!((u32_range.min(), u32_range.max()), (5, 9));
+        assert_eq!(u32_alloc.len, 8);
+        assert_eq!(u32_alloc.offset % 4, 0);
+        assert_eq!(
+            read_back(&ring, u32_alloc),
+            bytemuck::cast_slice::<u32, u8>(&wide)
+        );
+
+        assert!(matches!(
+            ring.alloc_indices_u16(&[]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ring.alloc_indices_u32(&[]),
             Err(Error::InvalidArgument(_))
         ));
     }

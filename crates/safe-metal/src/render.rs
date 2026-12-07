@@ -1289,10 +1289,22 @@ impl RenderEncoder<'_> {
     /// Draw with indices read from `index_buffer`.
     ///
     /// `vertex_range` is the smallest and largest vertex index in the index
-    /// list, which the caller already knows when it builds the list; it is what
-    /// lets the vertex fetches be bounds-checked without reading the indices on
-    /// the CPU. [`RenderEncoder::draw_indexed_primitives_scan`] computes it
-    /// instead, at the cost of an O(n) pass over the buffer.
+    /// list, and it is what lets the vertex fetches be bounds-checked without
+    /// reading the indices on the CPU. See [`IndexRange`] for the ways to
+    /// obtain one: [`IndexRange::of_u16`] / [`IndexRange::of_u32`] from the
+    /// list the caller builds, or a ring allocation that uploads the indices
+    /// and returns their range together
+    /// ([`RingBuffer::alloc_indices_u16`](crate::ring::RingBuffer::alloc_indices_u16),
+    /// [`RingBuffer::alloc_indices_u32`](crate::ring::RingBuffer::alloc_indices_u32)).
+    /// [`RenderEncoder::draw_indexed_primitives_scan`] computes it from the
+    /// buffer instead, at the cost of an O(n) pass over it.
+    ///
+    /// The check is only as good as the range: indices written into
+    /// `index_buffer` *after* the range was computed make it stale, and a
+    /// stale range that understates the list is not caught here. Uploading and
+    /// computing in one step through a ring allocation is what keeps the two
+    /// from diverging; recompute the range whenever the buffer's contents
+    /// change.
     ///
     /// A zero index or instance count is a no-op.
     ///
@@ -1359,7 +1371,8 @@ impl RenderEncoder<'_> {
     ///
     /// Slower than passing an [`IndexRange`] the caller already knows: this
     /// reads every index once before the draw, and needs a `Shared` index
-    /// buffer.
+    /// buffer. What the scan buys is a range that matches what is in the
+    /// buffer at draw time, rather than one computed before the upload.
     ///
     /// # Errors
     ///
@@ -1433,26 +1446,106 @@ impl Stage {
 }
 
 /// The range of vertex indices one indexed draw reaches.
+///
+/// A range is a promise about data the CPU does not read at draw time: draw
+/// validation bounds every vertex fetch by [`IndexRange::max`] instead of
+/// scanning the index list, which is what keeps an indexed draw O(1). The
+/// promise is therefore only as good as the way the range was obtained, and the
+/// fields are private so that every way of making one is listed here:
+///
+/// * [`IndexRange::of_u16`] and [`IndexRange::of_u32`], computed from the same
+///   CPU-side index list the caller is about to upload. A renderer that builds
+///   its index list on the CPU gets the range for free from that pass.
+/// * [`RenderEncoder::draw_indexed_primitives_scan`], which reads the indices
+///   back from a `Shared` index buffer.
+/// * [`RingBuffer::alloc_indices_u16`](crate::ring::RingBuffer::alloc_indices_u16)
+///   and
+///   [`RingBuffer::alloc_indices_u32`](crate::ring::RingBuffer::alloc_indices_u32),
+///   which upload the list and return the range for those exact bytes, so the
+///   two cannot diverge.
+///
+/// [`IndexRange::from_raw`] is the escape hatch for an index list that is
+/// already on the GPU and cannot be read back on the CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexRange {
     /// Smallest vertex index in the index list.
-    pub min: u32,
+    min: u32,
     /// Largest vertex index in the index list.
-    pub max: u32,
+    max: u32,
 }
 
 impl IndexRange {
-    /// A range spanning `min..=max`.
+    /// The range named by `indices`, read on the CPU.
+    ///
+    /// O(n) in the index count, over a list the renderer already built: the
+    /// range is derived from the same indices that are about to be uploaded, so
+    /// it costs no readback and no GPU-side scan of the index buffer.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when `min > max`.
-    pub fn new(min: u32, max: u32) -> Result<Self> {
-        if min > max {
-            return Err(Error::InvalidArgument("index range is empty"));
-        }
+    /// [`Error::InvalidArgument`] when `indices` is empty: a draw of zero
+    /// indices reaches no vertex, and a range over nothing would have to state
+    /// bounds it cannot derive.
+    pub fn of_u16(indices: &[u16]) -> Result<Self> {
+        let min = indices.iter().copied().min().ok_or_else(empty_indices)?;
+        let max = indices.iter().copied().max().ok_or_else(empty_indices)?;
+        Ok(Self {
+            min: u32::from(min),
+            max: u32::from(max),
+        })
+    }
+
+    /// The range named by `indices`, read on the CPU.
+    ///
+    /// As [`IndexRange::of_u16`], for 32-bit indices.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `indices` is empty.
+    pub fn of_u32(indices: &[u32]) -> Result<Self> {
+        let min = indices.iter().copied().min().ok_or_else(empty_indices)?;
+        let max = indices.iter().copied().max().ok_or_else(empty_indices)?;
         Ok(Self { min, max })
     }
+
+    /// A range stated by the caller, for an index list the CPU cannot read.
+    ///
+    /// # Safety
+    ///
+    /// Every index the draw reads from the index buffer must be within
+    /// `min..=max`, `min` must not be greater than `max`, and no `base_vertex`
+    /// the draw passes may make the smallest reached vertex negative. Draw
+    /// validation trusts these three facts: an understated range lets the GPU
+    /// fetch vertices before `min` or past `max`, outside the bytes bound at
+    /// that vertex slot.
+    ///
+    /// Prefer [`IndexRange::of_u16`], [`IndexRange::of_u32`], or
+    /// [`RingBuffer::alloc_indices_u16`](crate::ring::RingBuffer::alloc_indices_u16)
+    /// and
+    /// [`RingBuffer::alloc_indices_u32`](crate::ring::RingBuffer::alloc_indices_u32),
+    /// which cannot state a wrong range.
+    #[expect(
+        unsafe_code,
+        reason = "stating a range for an index list the CPU cannot read is the caller's promise"
+    )]
+    pub unsafe fn from_raw(min: u32, max: u32) -> Self {
+        Self { min, max }
+    }
+
+    /// Smallest vertex index the draw reaches.
+    pub fn min(self) -> u32 {
+        self.min
+    }
+
+    /// Largest vertex index the draw reaches.
+    pub fn max(self) -> u32 {
+        self.max
+    }
+}
+
+/// The error both index-scanning constructors report for an empty list.
+fn empty_indices() -> Error {
+    Error::InvalidArgument("an index range needs at least one index")
 }
 
 /// The bound pipeline's metadata, or the error a draw reports without one.
@@ -1683,7 +1776,7 @@ mod tests {
     };
     use crate::blit;
     use crate::buffer::{Buffer, StorageMode};
-    use crate::command::CommandBuffer;
+    use crate::command::{CommandBuffer, FramesInFlight};
     use crate::device::Device;
     use crate::error::Error;
     use crate::library::{CompileOptions, Library};
@@ -1691,6 +1784,7 @@ mod tests {
         ColorAttachment as PipelineColorAttachment, RenderPipelineDescriptor, RenderPipelineState,
         VertexAttribute, VertexBufferLayout, VertexDescriptor, VertexFormat,
     };
+    use crate::ring::RingBuffer;
     use crate::texture::{PixelFormat, Texture, TextureDescriptor, TextureUsage};
 
     const WIDTH: u32 = 4;
@@ -1996,6 +2090,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the only way to state a range without an index list is the raw constructor"
+    )]
     fn misaligned_index_offset_is_invalid() {
         let Some(gpu) = TestGpu::new() else {
             return;
@@ -2011,7 +2109,8 @@ mod tests {
         encoder
             .set_vertex_buffer(0, &vertices, 0)
             .expect("vertex buffer");
-        let range = IndexRange::new(0, 2).expect("a vertex range");
+        // SAFETY: the buffer holds exactly the indices 0, 1, 2 below.
+        let range = unsafe { IndexRange::from_raw(0, 2) };
         let error = encoder
             .draw_indexed_primitives(
                 PrimitiveType::Triangle,
@@ -2032,6 +2131,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the test states a deliberately wrong range, which no checked constructor allows"
+    )]
     fn index_range_past_the_vertex_buffer_is_out_of_bounds() {
         let Some(gpu) = TestGpu::new() else {
             return;
@@ -2047,7 +2150,9 @@ mod tests {
         encoder
             .set_vertex_buffer(0, &vertices, 0)
             .expect("vertex buffer");
-        let range = IndexRange::new(0, 10).expect("a vertex range");
+        // SAFETY: this range is *not* honest about the three indices the
+        // buffer holds; the draw is expected to reject it, not to issue it.
+        let range = unsafe { IndexRange::from_raw(0, 10) };
         let error = encoder
             .draw_indexed_primitives(
                 PrimitiveType::Triangle,
@@ -2370,6 +2475,104 @@ mod tests {
             encoder.stats().redundant_skipped,
             0,
             "1,1,3,3 is not the default"
+        );
+    }
+
+    #[test]
+    fn index_range_comes_from_the_index_list() {
+        // Deliberately unordered: the range is the min and the max, not the
+        // ends of the list.
+        assert_eq!(
+            IndexRange::of_u16(&[2, 0, 1]).map(|range| (range.min(), range.max())),
+            Ok((0, 2))
+        );
+        assert_eq!(
+            IndexRange::of_u32(&[7, 9, 8, 9]).map(|range| (range.min(), range.max())),
+            Ok((7, 9))
+        );
+        assert_eq!(
+            IndexRange::of_u16(&[4]).map(|range| (range.min(), range.max())),
+            Ok((4, 4))
+        );
+        assert_eq!(
+            IndexRange::of_u32(&[u32::MAX]).map(|range| (range.min(), range.max())),
+            Ok((u32::MAX, u32::MAX))
+        );
+        assert_eq!(
+            IndexRange::of_u16(&[]),
+            Err(Error::InvalidArgument(
+                "an index range needs at least one index"
+            ))
+        );
+        assert_eq!(
+            IndexRange::of_u32(&[]),
+            Err(Error::InvalidArgument(
+                "an index range needs at least one index"
+            ))
+        );
+    }
+
+    #[test]
+    fn ring_allocated_indices_draw_a_triangle() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
+
+        // One frame in flight, so the slot the ring writes into is the slot the
+        // command buffer reads from.
+        let frames = FramesInFlight::new(1).expect("one frame in flight");
+        let mut slot = frames.acquire();
+        let mut ring = RingBuffer::new(&gpu.device, 256, 1).expect("a one-frame ring");
+        ring.begin_frame(&slot).expect("the acquired slot");
+        let indices: [u16; 3] = [0, 1, 2];
+        let (alloc, range) = ring
+            .alloc_indices_u16(&indices)
+            .expect("the indices fit the ring");
+        assert_eq!((range.min(), range.max()), (0, 2));
+        assert_eq!(alloc.len, 6, "three 16-bit indices");
+
+        // What the ring uploaded is what the range describes.
+        let mut uploaded = [0u8; 6];
+        ring.buffer()
+            .read(alloc.offset, &mut uploaded)
+            .expect("a readback of the ring region");
+        assert_eq!(&uploaded[..], bytemuck::cast_slice::<u16, u8>(&indices));
+
+        let pass = clear_pass(&texture);
+        let command_buffer = gpu.command_buffer();
+        {
+            let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
+            encoder.set_pipeline(&pipeline).expect("pipeline");
+            encoder
+                .set_vertex_buffer(0, &vertices, 0)
+                .expect("vertex buffer");
+            encoder
+                .draw_indexed_primitives(
+                    PrimitiveType::Triangle,
+                    3,
+                    IndexType::U16,
+                    ring.buffer(),
+                    alloc.offset,
+                    range,
+                    1,
+                    0,
+                    0,
+                )
+                .expect("an indexed draw from the ring");
+            assert_eq!(encoder.end().draws, 1);
+        }
+        slot.signal_on_completion(&command_buffer);
+        gpu.submit(command_buffer);
+        drop(slot);
+
+        let pixels = read_pixels(&texture);
+        assert_eq!(
+            pixel(&pixels, WIDTH / 2, HEIGHT / 2),
+            [0, 0, 255, 255],
+            "the centre pixel is red"
         );
     }
 
