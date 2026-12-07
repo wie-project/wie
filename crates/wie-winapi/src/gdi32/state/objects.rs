@@ -1,18 +1,16 @@
+use crate::win64_args::arg;
 use anyhow::{Context, Result};
 
-use crate::gdi32::{
-    ArgReg, FontEngine, FontKey, ResolvedFont, fontdb_weight_for, height_px_from_lf, read_arg,
-};
+use crate::gdi32::{FontEngine, FontKey, ResolvedFont, fontdb_weight_for, height_px_from_lf};
 use crate::guest_layout::{BitmapInfoHeader, LogFontA, LogFontW};
-use crate::guest_memory::{
-    checked_address, read_u32, read_u64, with_typed_read, write_u64 as write_guest_u64,
-};
+use crate::guest_memory::{with_typed_read, write_u64 as write_guest_u64};
 use crate::guest_string::{
     decode_ansi_lossy, decode_utf16_lossy, read_ansi_lossy as read_guest_ansi_lossy,
     read_utf16_lossy as read_guest_utf16_lossy,
 };
 use crate::handles::Hdc;
 use crate::user32::low_i32;
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::FAKE_GDI_BITMAP_HANDLE_BASE;
@@ -252,22 +250,18 @@ fn handle_create_font_impl(
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let height_raw = read_arg(engine, ArgReg::Rcx, api_name)?;
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    // Stack args are 8-byte slots; arg 5 (`cWeight`) lives at [rsp+0x28].
-    let weight_raw = read_u32(engine, checked_address(rsp, 0x28, "cWeight"))
+    // Arg 4 (`cWeight`) is the first stack slot, then bItalic, iCharSet and
+    // iPitchAndFamily at their ABI indices.
+    let weight_raw = low_u32(arg(engine, 4)?, "cWeight")
         .with_context(|| format!("failed to read {api_name} cWeight"))?;
-    let italic_raw = read_u32(engine, checked_address(rsp, 0x30, "bItalic"))
+    let italic_raw = low_u32(arg(engine, 5)?, "bItalic")
         .with_context(|| format!("failed to read {api_name} bItalic"))?;
-    // arg 9 (`iCharSet`) at [rsp+0x48].
-    let charset_raw = read_u32(engine, checked_address(rsp, 0x48, "iCharSet"))
+    let charset_raw = low_u32(arg(engine, 8)?, "iCharSet")
         .with_context(|| format!("failed to read {api_name} iCharSet"))?;
-    // arg 13 (`iPitchAndFamily`) at [rsp+0x68]; low byte is the pitch hint.
-    let pitch_and_family = read_u32(engine, checked_address(rsp, 0x68, "iPitchAndFamily"))
+    let pitch_and_family = low_u32(arg(engine, 12)?, "iPitchAndFamily")
         .with_context(|| format!("failed to read {api_name} iPitchAndFamily"))?;
-    let face_name_va = read_u64(engine, checked_address(rsp, 0x70, "pszFaceName"))
-        .with_context(|| format!("failed to read {api_name} pszFaceName"))?;
+    let face_name_va =
+        arg(engine, 13).with_context(|| format!("failed to read {api_name} pszFaceName"))?;
 
     let face_name = if wide {
         read_guest_utf16_lossy(engine, face_name_va, 64)

@@ -6,7 +6,7 @@
 use anyhow::Result;
 
 use crate::gdi32::finish_after_discarding;
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 crate::soft_dispatch::soft_exports! {

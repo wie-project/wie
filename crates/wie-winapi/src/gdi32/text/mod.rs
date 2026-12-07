@@ -7,16 +7,18 @@
 //! have no backing store and are skipped.
 
 use crate::capability::PresentAccess;
+use crate::win64_args::arg;
 use anyhow::{Context, Result};
 
 use crate::color::unpack_rgb;
 use crate::gdi32::state::dc_resolved_font;
-use crate::gdi32::{ArgReg, FontEngine, FontKey, IRect, ResolvedFont, read_arg};
+use crate::gdi32::{FontEngine, FontKey, IRect, ResolvedFont};
 use crate::guest_layout::Rect;
-use crate::guest_memory::{checked_address, read_u32, read_u64, with_typed_read, with_typed_write};
+use crate::guest_memory::{with_typed_read, with_typed_write};
 use crate::guest_string::{read_ansi_bytes as read_guest_ansi_bytes, read_utf16_lossy};
 use crate::kernel32::low_u32;
 use crate::user32::{low_i32, window_client_size};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState, gdi32::DcKind};
 
 mod runs;
@@ -475,10 +477,7 @@ fn handle_text_out_impl(
     let y = low_i32(read_arg(engine, ArgReg::R8, api_name)?, api_name)?;
     let text_va = read_arg(engine, ArgReg::R9, api_name)?;
     // `cchString` is the 5th argument — first stack slot.
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let cch = read_u32(engine, checked_address(rsp, 0x28, "cchString"))
+    let cch = low_u32(arg(engine, 4)?, "cchString")
         .with_context(|| format!("failed to read {api_name} cchString"))?;
 
     if cch != 0 {
@@ -550,15 +549,9 @@ pub fn handle_ext_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let y = low_i32(read_arg(engine, ArgReg::R8, "ExtTextOutW")?, "ExtTextOutW")?;
     let options_raw = read_arg(engine, ArgReg::R9, "ExtTextOutW")?;
     let options = low_u32(options_raw, "ExtTextOutW options")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for ExtTextOutW")?;
-    let rect_va = read_u64(engine, checked_address(rsp, 0x28, "lprect"))
-        .context("failed to read ExtTextOutW lprect")?;
-    let text_va = read_u64(engine, checked_address(rsp, 0x30, "lpString"))
-        .context("failed to read ExtTextOutW lpString")?;
-    let cch = read_u32(engine, checked_address(rsp, 0x38, "cch"))
-        .context("failed to read ExtTextOutW cch")?;
+    let rect_va = arg(engine, 4).context("failed to read ExtTextOutW lprect")?;
+    let text_va = arg(engine, 5).context("failed to read ExtTextOutW lpString")?;
+    let cch = low_u32(arg(engine, 6)?, "cch").context("failed to read ExtTextOutW cch")?;
 
     let mut clip = None;
     if options & (ETO_OPAQUE | ETO_CLIPPED) != 0 && rect_va != 0 {
@@ -667,10 +660,7 @@ fn handle_draw_text_impl(
     let cch_raw = read_arg(engine, ArgReg::R8, api_name)?;
     let rect_va = read_arg(engine, ArgReg::R9, api_name)?;
     // `format` is the 5th argument — first stack slot.
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let format = read_u32(engine, checked_address(rsp, 0x28, "format"))
+    let format = low_u32(arg(engine, 4)?, "format")
         .with_context(|| format!("failed to read {api_name} format"))?;
 
     let return_value = if rect_va != 0 {
