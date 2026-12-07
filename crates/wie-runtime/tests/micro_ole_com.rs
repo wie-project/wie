@@ -7,8 +7,9 @@ mod common;
 use common::micro_exe;
 
 /// CoInitializeEx / CoCreateGuid / StringFromCLSID↔CLSIDFromString /
-/// SafeArray create→access→get-element→bounds→destroy, all through the
-/// ole32 + oleaut32 handlers (see micro-exes/ole_com/main.c for exit codes).
+/// SafeArray create→access→get-element→bounds→destroy, all served by Wine's
+/// own `ole32.dll` / `oleaut32.dll` PE code inside the VM (see
+/// micro-exes/ole_com/main.c for exit codes).
 #[test]
 fn ole_com_guid_string_safearray_roundtrip() {
     let Some(path) = micro_exe("ole_com.exe") else {

@@ -1,8 +1,8 @@
 //! CRYPT32 micro-test: SHA-1 + SHA-256 hash round-trip (freestanding PE64).
 //!
-//! `crypt_hash.exe` drives the host crypt32 handlers end to end: acquire a
-//! provider, draw 16 bytes of entropy, hash "abc" with both algorithms and
-//! compare against the published test vectors. Binary from
+//! `crypt_hash.exe` drives the host CryptoAPI (`advapi32`) handlers end to end:
+//! acquire a provider, draw 16 bytes of entropy, hash "abc" with both
+//! algorithms and compare against the published test vectors. Binary from
 //! `make -C micro-exes crypt_hash`. A missing binary fails the test (see `tests/common/mod.rs`).
 
 mod common;
