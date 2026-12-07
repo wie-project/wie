@@ -58,23 +58,6 @@ pub(crate) fn open_or_create_guest_path(
     let bottle_dir =
         crate::vfs::guest_path_to_host(&state.file_io.volumes, &full_path).map(|m| m.host);
 
-    // The dialog-accept chain hands the guest a `Z:\pick{N}\{name}` path; log
-    // the entry and its mount resolution so a repro shows whether the mount
-    // lookup itself failed (a `mount_resolved_to = None` here is the
-    // open-side failure). Paths on every other drive are uninteresting.
-    let is_pick_mount = full_path
-        .chars()
-        .next()
-        .is_some_and(|drive| drive.eq_ignore_ascii_case(&crate::vfs::pick_mount::PICK_DRIVE))
-        && full_path.get(1..2) == Some(":");
-    if is_pick_mount {
-        tracing::info!(
-            guest_path = %full_path,
-            mount_resolved_to = ?bottle_dir,
-            "CreateFile on a pick-mount path"
-        );
-    }
-
     let existed = guest_path_exists(state, &full_path);
 
     match creation_disposition {
