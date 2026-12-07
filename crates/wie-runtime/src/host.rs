@@ -58,6 +58,11 @@ pub use wie_winapi::port::{
     is_winapi_implemented, post_raw_keyboard_event, post_raw_mouse_event, seed_default_skeleton,
 };
 
+// The process-wide GPU device and the guest render targets, published for the
+// same reason: the host presenter must present on the device the guest renders
+// with (`shared_gpu`), and a GPU frame reaches it as a `RenderTarget`.
+pub use wie_winapi::port::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
+
 // The guest DLL store: the pins, the cache and its verified writer. The CLI
 // owns the download and its progress display; what it may store, and where,
 // is decided here.

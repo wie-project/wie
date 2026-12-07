@@ -1,8 +1,21 @@
 //! wgpu (Metal) present backend.
 //!
-//! The guest thread publishes [`SurfaceFrame`]s (0RGB u32, top-down); this
-//! module uploads them to a persistent staging texture and blits to the
-//! window's CAMetalLayer-backed surface.
+//! The guest thread publishes [`SurfaceFrame`]s; this module blits one to the
+//! window's CAMetalLayer-backed surface. Where the pixels come from is the
+//! frame's business:
+//!
+//! * a **CPU frame** (`frame.gpu == None`) is 0RGB u32 top-down pixels, which
+//!   are uploaded to a persistent staging texture (region-sized when the frame
+//!   carries a dirty region) before the blit;
+//! * a **GPU frame** (`frame.gpu == Some(target)`) is a texture a guest renderer
+//!   drew into on the process-wide device ([`shared_gpu`]) — the blit samples
+//!   it directly, with no upload and no readback. That is the whole point of
+//!   the GPU path: the guest's render target IS the presented frame.
+//!
+//! The device is not this module's: it lives in `wie_winapi`'s `gpu` module so
+//! guest rendering and presenting share one `MTLDevice`. [`SharedGpu`] keeps
+//! only the presenter's own device-level objects (bind-group layout, sampler,
+//! blit pipelines).
 //!
 //! Why a blit pass instead of `write_texture` straight into the surface?
 //! Guest pixels are 0RGB with the alpha byte ALWAYS 0. wgpu honors alpha, so a
@@ -17,12 +30,37 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use wie_runtime::host::{IRect, SurfaceFrame};
+use wie_runtime::host::{GpuDevice, IRect, RenderTarget, SurfaceFrame, shared_gpu};
 use winit::window::Window;
 
 /// `PresentOutcome` lives in [`super::present`] because both presenters report
 /// through it; this module is one of its two users.
 use super::present::PresentOutcome;
+
+/// The bind group that lets the blit pipeline sample `target`'s texture.
+///
+/// Free (rather than a method) so the device-level test below can build the
+/// same group the presenter builds and run the same pipeline against an
+/// offscreen "drawable": that is the only way to prove the guest-texture blit
+/// without a window server.
+fn guest_frame_bind_group(shared: &SharedGpu, target: &RenderTarget) -> wgpu::BindGroup {
+    shared
+        .device()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wie guest frame bind group"),
+            layout: &shared.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(target.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&shared.sampler),
+                },
+            ],
+        })
+}
 
 /// Fullscreen-triangle blit: sample the staging texture and write opaque RGB.
 ///
@@ -102,30 +140,21 @@ struct PendingUpload {
     height: u32,
 }
 
-/// Device-wide wgpu state, created once and shared by every window.
+/// Device-wide present state, created once and shared by every window.
 ///
-/// A wgpu [`wgpu::Device`] IS the Metal `MTLDevice` plus its command queue, and
-/// the blit shader, its bind-group layout, the sampler and the compiled
-/// pipeline are device-level objects. Building them per host window (which is
-/// what `init` did) duplicated all of it for every guest top-level: one more
-/// `MTLDevice`, one more shader compile, one more pipeline. This holds them
-/// once per process; [`WgpuPresenter`] keeps only the genuinely per-surface
-/// state.
-///
-/// The instance is restricted to the Metal backend (macOS-only policy). The two
-/// async requests block via `pollster` — wie-cli has no async runtime.
+/// The **device itself is not created here any more**: it lives in
+/// `wie_winapi`'s `gpu` module (`wie_runtime::host::shared_gpu`) because the
+/// guest renderers draw with it too — one `MTLDevice` for the whole process,
+/// whichever side asks first. This type owns only what is the *presenter's*:
+/// the blit bind-group layout, the sampler, and the compiled blit pipelines,
+/// which are device-level objects built once per process and reused by every
+/// window's [`WgpuPresenter`].
 pub(crate) struct SharedGpu {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    /// The process-wide device, borrowed from the session's GPU layer.
+    device_state: Arc<GpuDevice>,
     bind_group_layout: wgpu::BindGroupLayout,
     /// Nearest clamp-to-edge sampler shared by every staging bind group.
     sampler: wgpu::Sampler,
-    /// `max_texture_dimension_2d` of the requested device limits — the swap
-    /// chain width/height are clamped to this so `surface.configure` can never
-    /// fail validation on an absurd window size.
-    max_tex_dim: u32,
     /// Blit pipelines by surface format. A window on a display with different
     /// colour handling can advertise a different format (that is what makes the
     /// format per-surface), so the pipeline is cached per format instead of
@@ -134,48 +163,16 @@ pub(crate) struct SharedGpu {
 }
 
 impl SharedGpu {
-    /// Create the instance, adapter, device, and the device-level blit state.
+    /// Build the presenter-side objects on the process-wide device.
     ///
-    /// The adapter is requested without a `compatible_surface` hint: surfaces
-    /// belong to individual windows and this context outlives all of them. On
-    /// Metal the hint selects nothing — a Mac exposes exactly one adapter — and
-    /// `Surface::get_capabilities` still validates the pairing per window.
+    /// The device, queue and adapter come from
+    /// [`wie_runtime::host::shared_gpu`] — the same `MTLDevice` a guest
+    /// renderer draws with, so a GPU frame's texture needs no device-to-device
+    /// copy. `None` when this host has no GPU at all: the caller then presents
+    /// nothing rather than inventing a second device.
     pub(crate) fn create() -> Result<Arc<Self>> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::METAL,
-            flags: wgpu::InstanceFlags::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            backend_options: wgpu::BackendOptions::default(),
-            display: None,
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .context("request wgpu adapter")?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            // Full device limits, NOT downlevel_defaults: that set caps
-            // `max_texture_dimension_2d` at 2048, which fails
-            // `surface.configure` validation for full-screen windows (e.g.
-            // 2094×1366 physical pixels on a 15" MacBook). The default set
-            // allows 8192 — plenty for any macOS display.
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        }))
-        .context("request wgpu device")?;
-        let max_tex_dim = device.limits().max_texture_dimension_2d;
-
-        // Validation errors (e.g. a mis-sized configure) otherwise translate
-        // into a panic via wgpu's default fatal handler. Log them instead — the
-        // present loop skips/reconfigures and keeps running.
-        device.on_uncaptured_error(Arc::new(|e| {
-            tracing::warn!(target: "wiegui", error = %e, "wgpu uncaptured error");
-        }));
-
+        let device_state = shared_gpu().context("no shared wgpu device")?;
+        let device = device_state.device();
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("wie present blit layout"),
             entries: &[
@@ -215,15 +212,38 @@ impl SharedGpu {
             border_color: None,
         });
         Ok(Arc::new(Self {
-            instance,
-            adapter,
-            device,
-            queue,
+            device_state,
             bind_group_layout,
             sampler,
-            max_tex_dim,
             pipelines: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// The process-wide device.
+    fn device(&self) -> &wgpu::Device {
+        self.device_state.device()
+    }
+
+    /// Its queue — the presenter's upload, blit and present all go through it.
+    fn queue(&self) -> &wgpu::Queue {
+        self.device_state.queue()
+    }
+
+    /// The instance a window surface is created from.
+    fn instance(&self) -> &wgpu::Instance {
+        self.device_state.instance()
+    }
+
+    /// The adapter a surface's capabilities are queried against.
+    fn adapter(&self) -> &wgpu::Adapter {
+        self.device_state.adapter()
+    }
+
+    /// `max_texture_dimension_2d` — the swap chain width/height are clamped to
+    /// it so `surface.configure` can never fail validation on an absurd window
+    /// size.
+    fn max_tex_dim(&self) -> u32 {
+        self.device_state.max_texture_dimension_2d()
     }
 
     /// The blit pipeline for `format`, compiled on first use and cached.
@@ -240,20 +260,20 @@ impl SharedGpu {
             return Ok(pipeline.clone());
         }
         let shader = self
-            .device
+            .device()
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("wie present blit shader"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(BLIT_SHADER)),
             });
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("wie present blit pipeline layout"),
-                bind_group_layouts: &[Some(&self.bind_group_layout)],
-                immediate_size: 0,
-            });
+        let pipeline_layout =
+            self.device()
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("wie present blit pipeline layout"),
+                    bind_group_layouts: &[Some(&self.bind_group_layout)],
+                    immediate_size: 0,
+                });
         let pipeline = self
-            .device
+            .device()
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("wie present blit pipeline"),
                 layout: Some(&pipeline_layout),
@@ -330,6 +350,14 @@ pub(crate) struct WgpuPresenter {
     upload_scratch: Vec<u8>,
     /// Persistent GPU-side frame upload buffer (see [`UploadBuffer`]).
     upload: Option<UploadBuffer>,
+    /// The guest render target this presenter last built a bind group for, and
+    /// that bind group. A target changes only when the guest's render size
+    /// changes, so the steady state is one `Arc::ptr_eq` per frame.
+    gpu_frame: Option<(Arc<RenderTarget>, wgpu::BindGroup)>,
+    /// Set once the guest GPU frame path has been logged at info — a
+    /// `RUST_LOG=wiegui=info` run states which path presented, once per window,
+    /// instead of once per frame.
+    logged_gpu_frame: bool,
 }
 
 impl WgpuPresenter {
@@ -345,12 +373,12 @@ impl WgpuPresenter {
         // so create_surface yields a 'static surface — the presenter owns a
         // window clone and wgpu keeps the handle alive internally.
         let surface = shared
-            .instance
+            .instance()
             .create_surface(window.clone())
             .context("create wgpu surface")?;
-        let max_tex_dim = shared.max_tex_dim;
+        let max_tex_dim = shared.max_tex_dim();
 
-        let caps = surface.get_capabilities(&shared.adapter);
+        let caps = surface.get_capabilities(shared.adapter());
         let format = caps
             .formats
             .iter()
@@ -378,7 +406,7 @@ impl WgpuPresenter {
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
         };
-        surface.configure(&shared.device, &config);
+        surface.configure(shared.device(), &config);
 
         let pipeline = shared.pipeline_for(format)?;
 
@@ -393,6 +421,8 @@ impl WgpuPresenter {
             force_full: false,
             upload_scratch: Vec::new(),
             upload: None,
+            gpu_frame: None,
+            logged_gpu_frame: false,
         })
     }
 
@@ -401,10 +431,10 @@ impl WgpuPresenter {
     fn recreate_surface(&mut self) -> Result<()> {
         self.surface = self
             .shared
-            .instance
+            .instance()
             .create_surface(self.window.clone())
             .context("recreate wgpu surface")?;
-        self.surface.configure(&self.shared.device, &self.config);
+        self.surface.configure(self.shared.device(), &self.config);
         Ok(())
     }
 
@@ -413,9 +443,9 @@ impl WgpuPresenter {
     /// to the device's 2D texture limit so an absurd size can never trip
     /// `surface.configure` validation.
     pub(crate) fn resize(&mut self, width: u32, height: u32) {
-        self.config.width = width.max(1).min(self.shared.max_tex_dim);
-        self.config.height = height.max(1).min(self.shared.max_tex_dim);
-        self.surface.configure(&self.shared.device, &self.config);
+        self.config.width = width.max(1).min(self.shared.max_tex_dim());
+        self.config.height = height.max(1).min(self.shared.max_tex_dim());
+        self.surface.configure(self.shared.device(), &self.config);
     }
 
     /// Upload `frame` (region or full) to the staging texture and blit it to
@@ -442,6 +472,21 @@ impl WgpuPresenter {
         window_w: u32,
         window_h: u32,
     ) -> Result<PresentOutcome> {
+        // Which source this window presents, stated once at info — before the
+        // surface acquire, because a window whose drawable is unavailable
+        // (`Timeout`/`Occluded`) still takes this path and a reader diagnosing
+        // that must be able to tell it apart from the CPU upload path.
+        if !self.logged_gpu_frame
+            && let Some(target) = frame.gpu.as_ref()
+        {
+            self.logged_gpu_frame = true;
+            tracing::info!(
+                target: "wiegui",
+                width = target.width(),
+                height = target.height(),
+                "present path: guest GPU texture (no readback, no upload)"
+            );
+        }
         // Generation-gap fallback: a frame whose present did NOT draw (acquire
         // skip, or an upload error) leaves the staging possibly missing that
         // frame's delta. The next frame's region is relative to the previous
@@ -477,6 +522,7 @@ impl WgpuPresenter {
             background_color,
             region,
             generation,
+            gpu,
         } = frame;
         let frame_w = frame_w_raw.max(1);
         let frame_h = frame_h_raw.max(1);
@@ -513,6 +559,18 @@ impl WgpuPresenter {
                 return Ok(PresentOutcome::NotDrawn { retry: false });
             }
         };
+
+        // A GPU frame needs no staging at all: the guest rendered straight into
+        // a `Bgra8Unorm` texture (the format this pipeline samples), so the blit
+        // pass below binds that texture and draws. No upload, no region
+        // bookkeeping (`last_uploaded`/`force_full` describe the staging
+        // texture, which this frame never touches), no CPU readback — the whole
+        // point of the GPU path.
+        if let Some(target) = gpu {
+            let bind_group = self.gpu_frame_bind_group(&target);
+            self.blit(stex, bind_group, background_color, None);
+            return Ok(PresentOutcome::Drawn);
+        }
 
         // Recreate the staging texture when the guest frame size changed. A
         // fresh texture is blank — the upload must cover it fully.
@@ -561,14 +619,35 @@ impl WgpuPresenter {
         }
         drop(pixels);
 
+        let upload = pending_upload
+            .as_ref()
+            .map(|upload| (staging_texture.clone(), upload));
+        self.blit(stex, staging_bind_group, background_color, upload);
+        Ok(PresentOutcome::Drawn)
+    }
+
+    /// Blit `bind_group`'s texture (nearest-scaled) onto `stex`, after the
+    /// staging copy when this is a CPU frame.
+    ///
+    /// One pass for both sources: the sampling contract is identical, so the
+    /// only difference between a guest GPU texture and the presenter's own
+    /// staging texture is where the pixels came from — and the optional
+    /// `copy_buffer_to_texture` that puts them there.
+    fn blit(
+        &self,
+        stex: wgpu::SurfaceTexture,
+        bind_group: wgpu::BindGroup,
+        background_color: u32,
+        upload: Option<(wgpu::Texture, &PendingUpload)>,
+    ) {
         let view = stex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .shared
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        if let Some(upload) = pending_upload {
+        if let Some((staging_texture, upload)) = upload {
             encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &upload.buffer,
@@ -629,14 +708,29 @@ impl WgpuPresenter {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &staging_bind_group, &[]);
+            pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.shared.queue.submit(Some(encoder.finish()));
+        self.shared.queue().submit(Some(encoder.finish()));
         // wgpu 30 moved present from `SurfaceTexture::present()` to
         // `Queue::present(&self, stex)` — same operation.
-        self.shared.queue.present(stex);
-        Ok(PresentOutcome::Drawn)
+        self.shared.queue().present(stex);
+    }
+
+    /// The bind group that samples `target`'s texture, created once per target.
+    ///
+    /// Cached by `Arc` identity: a target is replaced only when the guest's
+    /// render size changes, so the steady state costs one pointer compare per
+    /// frame instead of a bind group per frame.
+    fn gpu_frame_bind_group(&mut self, target: &Arc<RenderTarget>) -> wgpu::BindGroup {
+        if let Some((cached, group)) = self.gpu_frame.as_ref()
+            && Arc::ptr_eq(cached, target)
+        {
+            return group.clone();
+        }
+        let group = guest_frame_bind_group(&self.shared, target);
+        self.gpu_frame = Some((Arc::clone(target), group.clone()));
+        group
     }
 
     /// Write `region` (None = the whole frame) of `pixels` into the persistent
@@ -667,7 +761,7 @@ impl WgpuPresenter {
         let aligned = u32::try_from(COPY_BYTES_PER_ROW_ALIGNMENT).unwrap_or(256);
         let pitch = src.bytes_per_row.div_ceil(aligned).saturating_mul(aligned);
         let needed = u64::from(pitch).saturating_mul(u64::from(src.rows));
-        let slot = ensure_upload_buffer(&shared.device, &shared.queue, upload, needed)?;
+        let slot = ensure_upload_buffer(shared.device(), shared.queue(), upload, needed)?;
         {
             let mut view = slot
                 .buffer
@@ -729,24 +823,27 @@ impl WgpuPresenter {
     /// RGBA8 staging here would swap R/B: guest blue #0078D7 rendered as
     /// orange.)
     fn make_staging_frame(&self, width: u32, height: u32) -> Result<StagingFrame> {
-        let texture = self.shared.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("wie guest frame staging"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let texture = self
+            .shared
+            .device()
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("wie guest frame staging"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self
             .shared
-            .device
+            .device()
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("wie guest frame staging bind group"),
                 layout: &self.shared.bind_group_layout,
@@ -1219,6 +1316,159 @@ mod tests {
             &bytes[missing..missing + 4],
             &[0, 0, 0, 0],
             "rows past the buffer are left zeroed, not read"
+        );
+    }
+
+    /// The guest-texture blit, proven without a window: the SAME pipeline, the
+    /// SAME bind group and the SAME shader the presenter uses, drawn into an
+    /// offscreen texture instead of a drawable. A 0RGB clear colour rendered
+    /// into a [`RenderTarget`] must come out of the blit unchanged — one
+    /// texel-for-texel pass is what "no readback, no upload" has to mean.
+    ///
+    /// Skips (rather than fails) when the host has no GPU: `shared_gpu()` is
+    /// `None` on a non-Apple target, where this module is compiled out anyway.
+    #[test]
+    fn the_blit_samples_a_guest_render_target_unchanged() {
+        use wie_runtime::host::shared_gpu;
+
+        let Some(device_state) = shared_gpu() else {
+            return;
+        };
+        let shared = match super::SharedGpu::create() {
+            Ok(shared) => shared,
+            Err(_) => return,
+        };
+        const SIZE: u32 = 8;
+        const CLEAR_0RGB: u32 = 0x00C8_1020;
+        let target =
+            wie_runtime::host::RenderTarget::new(std::sync::Arc::clone(&device_state), SIZE, SIZE)
+                .expect("render target");
+        target.clear(CLEAR_0RGB, &[]);
+
+        // The "drawable": offscreen, so a test can read it back.
+        let output = shared.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("blit test output"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = super::guest_frame_bind_group(&shared, &target);
+        let pipeline = shared
+            .pipeline_for(wgpu::TextureFormat::Bgra8Unorm)
+            .expect("blit pipeline");
+        let mut encoder = shared
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blit test pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // Clear to black first: anything non-black in the
+                        // result was drawn by the blit.
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        // A texture→buffer copy needs a 256-aligned row pitch, so the row is
+        // padded and the assertions below walk it row by row.
+        let pitch = super::COPY_BYTES_PER_ROW_ALIGNMENT as u32;
+        let readback = shared.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("blit test readback"),
+            size: u64::from(pitch) * u64::from(SIZE),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &output,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(SIZE),
+                },
+            },
+            wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        shared.queue().submit(Some(encoder.finish()));
+        let mapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&mapped);
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                flag.store(result.is_ok(), std::sync::atomic::Ordering::SeqCst);
+            });
+        assert!(
+            shared
+                .device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .is_ok(),
+            "the blit submission must complete"
+        );
+        assert!(
+            mapped.load(std::sync::atomic::Ordering::SeqCst),
+            "the readback buffer must map"
+        );
+        let words: Vec<u32> = {
+            let view = readback.slice(..).get_mapped_range().expect("mapped range");
+            let row_bytes = usize::try_from(SIZE * 4).unwrap_or(0);
+            let pitch_bytes = usize::try_from(pitch).unwrap_or(0);
+            (0..usize::try_from(SIZE).unwrap_or(0))
+                .flat_map(|row| {
+                    let start = row * pitch_bytes;
+                    let row_view = view.get(start..start + row_bytes).expect("row in range");
+                    row_view
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|texel| {
+                            u32::from_ne_bytes([texel[0], texel[1], texel[2], texel[3]])
+                                & 0x00FF_FFFF
+                        })
+                        .collect::<Vec<u32>>()
+                })
+                .collect()
+        };
+        readback.unmap();
+        assert_eq!(words.len(), usize::try_from(SIZE * SIZE).unwrap_or(0));
+        assert!(
+            words.iter().all(|&pixel| pixel == CLEAR_0RGB),
+            "every blitted texel must carry the guest's clear colour, got {:08x?}",
+            &words[..words.len().min(8)]
         );
     }
 }

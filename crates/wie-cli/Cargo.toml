@@ -46,13 +46,16 @@ wie-runtime = { path = "../wie-runtime" }
 # so gating keeps non-macOS builds clean. Its internal objc2 0.6.x line is
 # separate from winit's 0.5.2 and muda does not re-export objc2 types.
 #
-# wgpu (Metal backend) + pollster power the P4a present path (present_wgpu.rs).
+# wgpu (Metal backend) powers the P4a present path (present_wgpu.rs).
 # macOS-only policy: the "metal" feature is a no-op on non-Apple targets, so
-# like muda these are target-gated to keep non-macOS builds clean. pollster
-# blocks on the async adapter/device requests (no runtime in wie-cli). bytemuck
-# provides the u32→u8 pixel-buffer view for write_texture (wgpu 30 removed its
-# own `util::cast_slice`; bytemuck is wgpu's own replacement and already in the
-# tree as a wgpu dependency).
+# like muda this is target-gated to keep non-macOS builds clean. The DEVICE is
+# not created here any more — `wie-winapi`'s `gpu` module owns the one
+# process-wide device (`wie_runtime::host::shared_gpu`) and this edge exists to
+# name the same wgpu types the session publishes; the version matches that
+# crate's entry, so cargo unifies them into one crate instance. bytemuck
+# provides the u32→u8 pixel-buffer view for the staging upload (wgpu 30 removed
+# its own `util::cast_slice`; bytemuck is wgpu's own replacement and already in
+# the tree as a wgpu dependency).
 [target.'cfg(target_os = "macos")'.dependencies]
 # winit 0.30 selects exactly one platform backend behind a cargo feature.
 # default-features are the X11/Wayland backends (Linux-only) — enabling them
@@ -146,7 +149,6 @@ objc2-foundation = { version = "0.2", default-features = false, features = [
     "NSValue",
 ] }
 wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
-pollster = "1.0"
 bytemuck = "1"
 # PNG decode for the executable's own icon (gui/identity.rs): Windows icons
 # above 48 px ship a PNG-compressed RT_ICON entry, and wie-pe hands that payload
