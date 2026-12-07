@@ -559,12 +559,12 @@ mod tests {
         for y in 0..height {
             for x in 0..width {
                 let index = usize::try_from(y * width + x).expect("fits");
-                let a = alpha.get(index).copied().unwrap_or(0xFF);
+                let alpha_byte = alpha.get(index).copied().unwrap_or(0xFF);
                 dib.extend_from_slice(&[
                     u8::try_from(x * 16).expect("fits"),
                     u8::try_from(y * 16).expect("fits"),
                     255,
-                    a,
+                    alpha_byte,
                 ]);
             }
         }

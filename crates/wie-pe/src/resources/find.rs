@@ -249,12 +249,12 @@ impl<'a> Walker<'a> {
 
     /// The `(Name, OffsetToData)` pair of entry `index`, named entries first.
     fn entry(&self, dir_off: usize, index: usize) -> Option<(u32, u32)> {
-        let at = dir_off
+        let entry_off = dir_off
             .checked_add(DIR_HEADER_SIZE)?
             .checked_add(index.checked_mul(DIR_ENTRY_SIZE)?)?;
         Some((
-            read_u32_at(self.bytes, at)?,
-            read_u32_at(self.bytes, at.checked_add(ENTRY_DATA_OFF)?)?,
+            read_u32_at(self.bytes, entry_off)?,
+            read_u32_at(self.bytes, entry_off.checked_add(ENTRY_DATA_OFF)?)?,
         ))
     }
 
@@ -294,14 +294,14 @@ impl<'a> Walker<'a> {
             return None;
         }
         let off = self.target(name_field)?;
-        let len = usize::from(read_u16_at(self.bytes, off)?);
-        if len > MAX_STRING_WORDS {
+        let unit_count = usize::from(read_u16_at(self.bytes, off)?);
+        if unit_count > MAX_STRING_WORDS {
             return None;
         }
         let start = off.checked_add(DIR_STRING_PREFIX)?;
         let body = self
             .bytes
-            .get(start..start.checked_add(len.checked_mul(2)?)?)?;
+            .get(start..start.checked_add(unit_count.checked_mul(2)?)?)?;
         Some(utf16_to_string(units_of(body)))
     }
 
@@ -482,8 +482,8 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, lang)| {
-                let at = DATA_OFF + u32::try_from(index).expect("index") * 16;
-                (u32::from(*lang), at - ROOT_OFF)
+                let data_off = DATA_OFF + u32::try_from(index).expect("index") * 16;
+                (u32::from(*lang), data_off - ROOT_OFF)
             })
             .collect();
         push_dir(&mut buf, 0, &lang_entries);
