@@ -127,11 +127,11 @@ pub struct FragmentState<'a> {
 /// mode) saturates into `[0, size-1]`. `size` is at least 1.
 #[must_use]
 fn address_index(index: i32, size: u32, address: u32) -> i32 {
-    let size_i = i32::try_from(size).unwrap_or(0).max(1);
+    let size_i32 = i32::try_from(size).unwrap_or(0).max(1);
     if address == D3DTADDRESS_WRAP {
-        ((index % size_i) + size_i) % size_i
+        ((index % size_i32) + size_i32) % size_i32
     } else {
-        index.max(0).min(size_i - 1)
+        index.max(0).min(size_i32 - 1)
     }
 }
 /// Map a normalized texture coordinate to a texel index for point sampling.
@@ -235,9 +235,9 @@ pub(super) fn sample_texture_mip(stage: &TextureStage<'_>, u: f32, v: f32, lod: 
         let lower = clamped.floor() as u32;
         let upper = (lower + 1).min(count - 1);
         let frac = clamped - lower as f32;
-        let a = sample_at_level(stage, lower, u, v, lod);
-        let b = sample_at_level(stage, upper, u, v, lod);
-        lerp_texel(a, b, frac)
+        let lower_texel = sample_at_level(stage, lower, u, v, lod);
+        let upper_texel = sample_at_level(stage, upper, u, v, lod);
+        lerp_texel(lower_texel, upper_texel, frac)
     } else {
         let level = (clamped.round() as u32).min(count - 1);
         sample_at_level(stage, level, u, v, lod)
@@ -280,11 +280,11 @@ fn lerp_texel(a: u32, b: u32, frac: f32) -> u32 {
         (x + (y - x) * frac).round() as u8
     };
     let channel = |v: u32, shift: u32| u8::try_from((v >> shift) & 0xFF).unwrap_or(0);
-    let r = mix(channel(a, 16), channel(b, 16));
-    let g = mix(channel(a, 8), channel(b, 8));
-    let bl = mix(channel(a, 0), channel(b, 0));
-    let al = mix(channel(a, 24), channel(b, 24));
-    (u32::from(al) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(bl)
+    let red = mix(channel(a, 16), channel(b, 16));
+    let green = mix(channel(a, 8), channel(b, 8));
+    let blue = mix(channel(a, 0), channel(b, 0));
+    let alpha = mix(channel(a, 24), channel(b, 24));
+    (u32::from(alpha) << 24) | (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue)
 }
 /// Resolve a `D3DTA_*` color argument to an `0xAARRGGBB` value.
 #[must_use]
@@ -306,10 +306,12 @@ pub(super) fn eval_color_op(op: u32, arg1: u32, arg2: u32) -> u32 {
         D3DTOP_SELECTARG2 => arg2 & D3DCOLOR_RGB_MASK,
         D3DTOP_MODULATE => {
             // Alpha byte dropped, so unpack RGB only.
-            let [ar, ag, ab, _] = unpack_rgba(arg1);
-            let [br, bg, bb, _] = unpack_rgba(arg2);
+            let [arg1_r, arg1_g, arg1_b, _] = unpack_rgba(arg1);
+            let [arg2_r, arg2_g, arg2_b, _] = unpack_rgba(arg2);
             let channel = |a: u8, b: u8| u32::from(a).saturating_mul(u32::from(b)) >> 8;
-            (channel(ar, br) << 16) | (channel(ag, bg) << 8) | channel(ab, bb)
+            (channel(arg1_r, arg2_r) << 16)
+                | (channel(arg1_g, arg2_g) << 8)
+                | channel(arg1_b, arg2_b)
         }
         _ => arg1 & D3DCOLOR_RGB_MASK,
     }
@@ -320,14 +322,15 @@ pub(super) fn eval_color_op(op: u32, arg1: u32, arg2: u32) -> u32 {
 /// `SELECTARG1` (documented — the common subset policy).
 #[must_use]
 pub(super) fn eval_alpha_op(op: u32, arg1: u32, arg2: u32) -> u8 {
-    let a1 = alpha_byte(arg1);
-    let a2 = alpha_byte(arg2);
+    let arg1_alpha = alpha_byte(arg1);
+    let arg2_alpha = alpha_byte(arg2);
     match op {
-        D3DTOP_SELECTARG2 => a2,
+        D3DTOP_SELECTARG2 => arg2_alpha,
         D3DTOP_MODULATE => {
-            u8::try_from(u32::from(a1).saturating_mul(u32::from(a2)) >> 8).unwrap_or(0)
+            u8::try_from(u32::from(arg1_alpha).saturating_mul(u32::from(arg2_alpha)) >> 8)
+                .unwrap_or(0)
         }
         // SELECTARG1 and unknown ops both yield arg1.
-        _ => a1,
+        _ => arg1_alpha,
     }
 }

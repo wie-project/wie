@@ -2,7 +2,7 @@
 
 use super::flow::{BlockState, FlowMap, FlowState, compare};
 use super::operand::{
-    comp, comp_opt, read_operand, read_operand_i32, read_three, read_two, write_operand,
+    component, int_component, read_operand, read_operand_i32, read_three, read_two, write_operand,
 };
 use super::sample::{TextureStage, sample_texture};
 use crate::color::unpack_rgba_unit;
@@ -152,7 +152,7 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
             break;
         }
         // Predication: the instruction runs only while p0.x != 0.
-        if instr.predicated && comp(regs.pred, 0) == 0.0 {
+        if instr.predicated && component(regs.pred, 0) == 0.0 {
             pc = pc.saturating_add(1);
             continue;
         }
@@ -224,8 +224,12 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
                 if let Some(dst) = &instr.dst
                     && let Some(src) = instr.srcs.first()
                 {
-                    let r = 1.0 / comp(read_operand(&regs, src), 0);
-                    write_operand(&mut regs, dst, [r, r, r, r]);
+                    let reciprocal = 1.0 / component(read_operand(&regs, src), 0);
+                    write_operand(
+                        &mut regs,
+                        dst,
+                        [reciprocal, reciprocal, reciprocal, reciprocal],
+                    );
                 }
                 None
             }
@@ -233,24 +237,28 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
                 if let Some(dst) = &instr.dst
                     && let Some(src) = instr.srcs.first()
                 {
-                    let r = 1.0 / comp(read_operand(&regs, src), 0).abs().sqrt();
-                    write_operand(&mut regs, dst, [r, r, r, r]);
+                    let reciprocal = 1.0 / component(read_operand(&regs, src), 0).abs().sqrt();
+                    write_operand(
+                        &mut regs,
+                        dst,
+                        [reciprocal, reciprocal, reciprocal, reciprocal],
+                    );
                 }
                 None
             }
             PsOp::Dp3 => {
                 if let Some(dst) = &instr.dst {
                     let [a, b] = read_two(&regs, &instr.srcs);
-                    let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-                    write_operand(&mut regs, dst, [d, d, d, d]);
+                    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                    write_operand(&mut regs, dst, [dot, dot, dot, dot]);
                 }
                 None
             }
             PsOp::Dp4 => {
                 if let Some(dst) = &instr.dst {
                     let [a, b] = read_two(&regs, &instr.srcs);
-                    let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-                    write_operand(&mut regs, dst, [d, d, d, d]);
+                    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+                    write_operand(&mut regs, dst, [dot, dot, dot, dot]);
                 }
                 None
             }
@@ -384,8 +392,8 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
             PsOp::Dp2Add => {
                 if let Some(dst) = &instr.dst {
                     let [a, b, c] = read_three(&regs, &instr.srcs);
-                    let s = a[0] * b[0] + a[1] * b[1] + comp(c, 0);
-                    write_operand(&mut regs, dst, [s, s, s, s]);
+                    let dot = a[0] * b[0] + a[1] * b[1] + component(c, 0);
+                    write_operand(&mut regs, dst, [dot, dot, dot, dot]);
                 }
                 None
             }
@@ -452,12 +460,12 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
                 let cond = instr
                     .dst
                     .as_ref()
-                    .is_some_and(|op| comp(read_operand(&regs, op), 0) != 0.0);
+                    .is_some_and(|op| component(read_operand(&regs, op), 0) != 0.0);
                 if cond { None } else { flow.branch_target(pc) }
             }
             PsOp::Ifc => {
                 let [a, b] = read_two(&regs, &instr.srcs);
-                if compare(comp(a, 0), comp(b, 0), instr.control) {
+                if compare(component(a, 0), component(b, 0), instr.control) {
                     None
                 } else {
                     flow.branch_target(pc)
@@ -470,15 +478,15 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
                     && let Some(end) = flow.loop_end(pc)
                 {
                     let spec = read_operand_i32(&regs, src);
-                    let a_l = comp_opt(spec, 0);
-                    let a_u = comp_opt(spec, 1).max(1);
-                    let a_d = comp_opt(spec, 2);
-                    regs.loop_regs[0] = a_l;
+                    let initial_value = int_component(spec, 0);
+                    let iteration_count = int_component(spec, 1).max(1);
+                    let loop_step = int_component(spec, 2);
+                    regs.loop_regs[0] = initial_value;
                     state.blocks.push(BlockState::Loop {
                         reg: dst.reg_num,
-                        value: a_l,
-                        remaining: a_u,
-                        step: a_d,
+                        value: initial_value,
+                        remaining: iteration_count,
+                        step: loop_step,
                         start: pc,
                         end,
                     });
@@ -511,7 +519,7 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
                 if let (Some(dst), Some(src)) = (&instr.dst, instr.srcs.first())
                     && let Some(end) = flow.rep_end(pc)
                 {
-                    let count = comp_opt(read_operand_i32(&regs, src), 0).max(1);
+                    let count = int_component(read_operand_i32(&regs, src), 0).max(1);
                     regs.loop_regs[usize::from(dst.reg_num)] = count;
                     state.blocks.push(BlockState::Rep {
                         remaining: count,
@@ -541,7 +549,7 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
             PsOp::Break => break_from(&mut state.blocks),
             PsOp::BreakC => {
                 let [a, b] = read_two(&regs, &instr.srcs);
-                if compare(comp(a, 0), comp(b, 0), instr.control) {
+                if compare(component(a, 0), component(b, 0), instr.control) {
                     break_from(&mut state.blocks)
                 } else {
                     None
@@ -551,7 +559,7 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
                 let pred = instr
                     .srcs
                     .first()
-                    .map_or(0.0, |op| comp(read_operand(&regs, op), 0));
+                    .map_or(0.0, |op| component(read_operand(&regs, op), 0));
                 if pred != 0.0 {
                     break_from(&mut state.blocks)
                 } else {
@@ -575,7 +583,7 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
                 let should_call = instr
                     .srcs
                     .get(1)
-                    .is_some_and(|op| comp(read_operand(&regs, op), 0) != 0.0);
+                    .is_some_and(|op| component(read_operand(&regs, op), 0) != 0.0);
                 if should_call {
                     let label = instr
                         .srcs
@@ -597,22 +605,22 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
                 if let Some(dst) = &instr.dst {
                     let [a, b] = read_two(&regs, &instr.srcs);
                     let result = [
-                        if compare(comp(a, 0), comp(b, 0), instr.control) {
+                        if compare(component(a, 0), component(b, 0), instr.control) {
                             1.0
                         } else {
                             0.0
                         },
-                        if compare(comp(a, 1), comp(b, 1), instr.control) {
+                        if compare(component(a, 1), component(b, 1), instr.control) {
                             1.0
                         } else {
                             0.0
                         },
-                        if compare(comp(a, 2), comp(b, 2), instr.control) {
+                        if compare(component(a, 2), component(b, 2), instr.control) {
                             1.0
                         } else {
                             0.0
                         },
-                        if compare(comp(a, 3), comp(b, 3), instr.control) {
+                        if compare(component(a, 3), component(b, 3), instr.control) {
                             1.0
                         } else {
                             0.0
@@ -665,11 +673,13 @@ pub fn pixel_shader_color_to_0rgb(oc0: [f32; 4]) -> u32 {
         let rounded = (v * 255.0).round().clamp(0.0, 255.0);
         rounded as u32
     };
-    (channel(comp(oc0, 0)) << 16) | (channel(comp(oc0, 1)) << 8) | channel(comp(oc0, 2))
+    (channel(component(oc0, 0)) << 16)
+        | (channel(component(oc0, 1)) << 8)
+        | channel(component(oc0, 2))
 }
 /// Convert the shader's `oC0` alpha (0..1) to the blend-stage alpha byte.
 #[must_use]
 pub fn pixel_shader_alpha_to_u8(oc0: [f32; 4]) -> u8 {
-    let a = (comp(oc0, 3) * 255.0).round().clamp(0.0, 255.0);
+    let a = (component(oc0, 3) * 255.0).round().clamp(0.0, 255.0);
     a as u8
 }
