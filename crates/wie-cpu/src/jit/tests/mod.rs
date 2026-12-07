@@ -32,6 +32,7 @@ mod real_guest_blocks;
 mod refill_tlb_tests;
 mod region_emit_tests;
 mod simd_parity_tests;
+mod stop_signal_tests;
 mod strlen_repro;
 mod testb_high_byte;
 mod tier0_diff_tests;
