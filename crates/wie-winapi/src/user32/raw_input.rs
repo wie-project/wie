@@ -124,7 +124,7 @@ use super::{
     with_typed_write, write_guest_ansi_c_string, write_guest_bytes, write_guest_u32,
     write_guest_utf16_c_string,
 };
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, arg, read_arg};
 
 /// The guest-visible RawInput layouts and constants live with every other
 /// guest struct in `crate::guest_layout` (their const-assert drift tables and
@@ -672,16 +672,6 @@ fn registration_covers(device: &RawInputDevice, hwnd: u64, usage_page: u16, usag
     device.target_window == hwnd
         && device.usage_page == usage_page
         && (device.flags & RIDEV_PAGEONLY != 0 || device.usage == usage)
-}
-
-/// Read the 5th Win64 stack argument (`[RSP+0x28]` at handler entry), the slot
-/// the `cbSizeHeader` argument of `GetRawInputData` / `GetRawInputBuffer`
-/// arrives in.
-fn stack_arg5(engine: &mut dyn wie_cpu::CpuEngine) -> Result<u64> {
-    let rsp = engine.read_rsp()?;
-    let mut bytes = [0_u8; 8];
-    engine.mem_read(rsp.wrapping_add(0x28), &mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
 }
 
 /// Low 32 bits of a Win64 register as a `u32` argument.
@@ -1518,7 +1508,7 @@ pub fn handle_get_raw_input_buffer(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let engine = &mut *ctx.engine;
     let data_va = read_arg(engine, ArgReg::Rcx, "GetRawInputBuffer")?;
     let size_va = read_arg(engine, ArgReg::Rdx, "GetRawInputBuffer")?;
-    let header_size = arg_u32(stack_arg5(engine)?, "cbSizeHeader")?;
+    let header_size = arg_u32(arg(engine, 4)?, "cbSizeHeader")?;
 
     if size_va == 0 || header_size != RAW_INPUT_HEADER_SIZE {
         ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
@@ -1591,7 +1581,7 @@ pub fn handle_get_raw_input_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     )?;
     let data_va = read_arg(engine, ArgReg::R8, "GetRawInputData")?;
     let size_va = read_arg(engine, ArgReg::R9, "GetRawInputData")?;
-    let header_size = arg_u32(stack_arg5(engine)?, "cbSizeHeader")?;
+    let header_size = arg_u32(arg(engine, 4)?, "cbSizeHeader")?;
 
     if raw_va == 0 || size_va == 0 || header_size != RAW_INPUT_HEADER_SIZE {
         ctx.state.process.last_error = ERROR_INVALID_PARAMETER;

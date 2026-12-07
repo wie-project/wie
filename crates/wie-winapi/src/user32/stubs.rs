@@ -4,9 +4,9 @@
 
 use super::{Context, HandlerContext, Result, WinApiHandlerResult, low_i32};
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::WinPoint;
 use crate::guest_memory::write_u32;
+use crate::win64_args::{ArgReg, read_arg};
 use zerocopy::IntoBytes;
 
 /// Win32 `ERROR_INVALID_PARAMETER` (raw-input probes return it).
