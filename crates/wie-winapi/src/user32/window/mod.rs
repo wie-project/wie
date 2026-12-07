@@ -9,11 +9,11 @@
 //! the window-lookup helpers live in [`class`].
 
 use super::{
-    Context, HandlerContext, Result, WinApiHandlerResult, with_typed_write,
+    Context, HandlerContext, Result, WinApiHandlerResult, read_u32, with_typed_write,
     write_guest_ansi_c_string, write_guest_utf16_c_string,
 };
 use crate::gdi32::{ArgReg, read_arg};
-use crate::guest_layout::WinRect;
+use crate::guest_layout::{WinRect, WinWindowInfo};
 
 mod class;
 mod create;
@@ -96,6 +96,81 @@ pub fn handle_get_window_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let return_value = u64::from(success);
 
     ctx.finish(return_value)
+}
+/// `sizeof(WINDOWINFO)` on Win64 — the `cbSize` a caller must pass.
+const WINDOWINFO_LENGTH: u32 = core::mem::size_of::<WinWindowInfo>() as u32;
+
+/// Handles `USER32.dll!GetWindowInfo` — fill a `WINDOWINFO` from the window
+/// record.
+///
+/// `cbSize` must be `sizeof(WINDOWINFO)` (0x3C on Win64); anything else is a
+/// caller bug Windows reports as FALSE, and faking a fill would leave the
+/// guest reading fields the old ABI laid out elsewhere. `rcWindow`/`rcClient`
+/// are in screen coordinates: the record's origin plus its (client) extent —
+/// WIE does not render a separate non-client frame, so the two coincide except
+/// for windows that track a distinct client size (dialogs and controls).
+///
+/// The border metrics report 0: there is no frame border to report in this
+/// coordinate model, and Wine's common dialogs only use them to align a
+/// preview against the client rect.
+pub fn handle_get_window_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let window_handle = read_arg(engine, ArgReg::Rcx, "GetWindowInfo")?;
+    let info_va = read_arg(engine, ArgReg::Rdx, "GetWindowInfo")?;
+    if info_va == 0 {
+        return ctx.finish(0);
+    }
+    // Copy the record out: the window borrow ends here, so the activation
+    // read below can take the state again.
+    let Some((handle, window_x, window_y, window_w, window_h, client_w, client_h, style, ex_style)) =
+        find_window(state, window_handle).map(|window| {
+            (
+                window.handle,
+                window.x,
+                window.y,
+                window.width,
+                window.height,
+                window.client_rect.2,
+                window.client_rect.3,
+                window.style,
+                window.extended_style,
+            )
+        })
+    else {
+        return ctx.finish(0);
+    };
+    let cb_size = read_u32(engine, info_va).context("failed to read WINDOWINFO.cbSize")?;
+    if cb_size != WINDOWINFO_LENGTH {
+        return ctx.finish(0);
+    }
+    // WS_ACTIVECAPTION (winuser.h 0x0001): "the window is currently active".
+    let active = state.window_state().active_window_handle == handle;
+
+    with_typed_write::<WinWindowInfo, _, _>(engine, info_va, |info| {
+        // The write zero-fills the struct; keep cbSize so a reused WINDOWINFO
+        // passes the size check on the next call.
+        info.cb_size = WINDOWINFO_LENGTH;
+        info.rc_window = WinRect {
+            left: window_x,
+            top: window_y,
+            right: window_x.saturating_add(window_w),
+            bottom: window_y.saturating_add(window_h),
+        };
+        info.rc_client = WinRect {
+            left: window_x,
+            top: window_y,
+            right: window_x.saturating_add(if client_w > 0 { client_w } else { window_w }),
+            bottom: window_y.saturating_add(if client_h > 0 { client_h } else { window_h }),
+        };
+        info.style = style;
+        info.ex_style = ex_style;
+        info.window_status = u32::from(active);
+        Ok(())
+    })
+    .context("failed to write WINDOWINFO")?;
+
+    ctx.finish(1)
 }
 /// `USER_DEFAULT_SCREEN_DPI` (shellscalingapi.h) — the DPI of a 100% display.
 const USER_DEFAULT_SCREEN_DPI: u64 = 96;

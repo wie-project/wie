@@ -249,6 +249,74 @@ pub(crate) struct WinRect {
     pub(crate) bottom: i32,
 }
 
+/// Win64 `WINDOWINFO` (winuser.h): `DWORD cbSize` @0x00, `RECT rcWindow`
+/// @0x04, `RECT rcClient` @0x14, `DWORD dwStyle` @0x24, `DWORD dwExStyle`
+/// @0x28, `DWORD dwWindowStatus` @0x2C, `UINT cxWindowBorders` @0x30,
+/// `UINT cyWindowBorders` @0x34, `ATOM atomWindowType` @0x38, `WORD
+/// wCreatorVersion` @0x3A — 60 bytes, align 4.
+#[derive(Debug, Clone, Copy, KnownLayout, Immutable, FromBytes, IntoBytes)]
+#[repr(C)]
+pub(crate) struct WinWindowInfo {
+    pub(crate) cb_size: u32,
+    pub(crate) rc_window: WinRect,
+    pub(crate) rc_client: WinRect,
+    pub(crate) style: u32,
+    pub(crate) ex_style: u32,
+    pub(crate) window_status: u32,
+    pub(crate) cx_window_borders: u32,
+    pub(crate) cy_window_borders: u32,
+    pub(crate) atom_window_type: u16,
+    pub(crate) creator_version: u16,
+}
+
+/// Compile-time layout check for [`WinWindowInfo`].
+const _: () = {
+    assert!(
+        core::mem::size_of::<WinWindowInfo>() == 0x3C,
+        "WINDOWINFO must be 0x3C bytes on Win64"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, cb_size) == 0x00,
+        "cbSize @0x00"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, rc_window) == 0x04,
+        "rcWindow @0x04"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, rc_client) == 0x14,
+        "rcClient @0x14"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, style) == 0x24,
+        "dwStyle @0x24"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, ex_style) == 0x28,
+        "dwExStyle @0x28"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, window_status) == 0x2C,
+        "dwWindowStatus @0x2C"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, cx_window_borders) == 0x30,
+        "cxWindowBorders @0x30"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, cy_window_borders) == 0x34,
+        "cyWindowBorders @0x34"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, atom_window_type) == 0x38,
+        "atomWindowType @0x38"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, creator_version) == 0x3A,
+        "wCreatorVersion @0x3A"
+    );
+};
+
 /// Compile-time layout check for [`WinRect`].
 const _: () = {
     assert!(
