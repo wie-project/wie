@@ -63,9 +63,10 @@ fn create_window_ex_w_full(
     }
     let id = crate::resolve_winapi_id("user32.dll", "CreateWindowExW")
         .expect("CreateWindowExW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(&mut HandlerContext::new(engine, default_env(), state), id)
-        .expect("CreateWindowExW must dispatch");
-    r.return_value
+    let dispatch_result =
+        crate::dispatch_winapi_id(&mut HandlerContext::new(engine, default_env(), state), id)
+            .expect("CreateWindowExW must dispatch");
+    dispatch_result.return_value
 }
 
 /// The Win64 stack arguments of `CreateWindowExW`, at [rsp+0x28..0x60].
@@ -109,7 +110,7 @@ fn guest_caret_col(engine: &mut IcedCpu, state: &mut WinApiState, edit: u64) -> 
     )
     .expect("linefromchar ok")
     .expect("some result");
-    let ich_raw = crate::user32::controls::dispatch_control_proc(
+    let line_index_result = crate::user32::controls::dispatch_control_proc(
         engine,
         state,
         edit,
@@ -120,7 +121,7 @@ fn guest_caret_col(engine: &mut IcedCpu, state: &mut WinApiState, edit: u64) -> 
     .expect("lineindex ok")
     .expect("some result");
     let ich = i64::from(i32::from_le_bytes(
-        u32::try_from(ich_raw & 0xFFFF_FFFF)
+        u32::try_from(line_index_result & 0xFFFF_FFFF)
             .unwrap_or(0)
             .to_le_bytes(),
     ));
@@ -187,7 +188,7 @@ fn test_rnotepad_edit_live_sequence() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
         .expect("edit record exists");
     assert_eq!(
         window.style, RN_EDIT_STYLE_WRAP,
@@ -216,7 +217,7 @@ fn test_rnotepad_edit_live_sequence() {
             .window_state()
             .windows
             .iter_mut()
-            .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
+            .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
         {
             window.visible = true;
             window.invalidated = true;
@@ -244,9 +245,9 @@ fn test_rnotepad_edit_live_sequence() {
         );
     }
     assert_eq!(control_text(&state, edit), "abc");
-    let ui = control_ui(&state, edit);
+    let control = control_ui(&state, edit);
     assert_eq!(
-        (ui.caret, ui.sel_start, ui.sel_end),
+        (control.caret, control.sel_start, control.sel_end),
         (3, 3, 3),
         "caret after typing abc"
     );
@@ -301,13 +302,13 @@ fn test_rnotepad_edit_live_sequence() {
     )
     .expect("up ok")
     .expect("some result");
-    let ui = control_ui(&state, edit);
+    let control = control_ui(&state, edit);
     assert_eq!(
-        ui.sel_start, ui.sel_end,
+        control.sel_start, control.sel_end,
         "a plain click must not leave a drag selection"
     );
     assert!(
-        ui.caret <= control_text(&state, edit).chars().count(),
+        control.caret <= control_text(&state, edit).chars().count(),
         "the click caret must stay inside the text"
     );
     let col = guest_caret_col(&mut engine, &mut state, edit);
@@ -336,8 +337,8 @@ fn test_rnotepad_edit_live_sequence() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
-        .map_or((0, 0), |w| (w.x, w.y));
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
+        .map_or((0, 0), |window| (window.x, window.y));
     let frame_width = usize::try_from(frame.width).unwrap_or(0);
     let mut ink_rows: Vec<i32> = Vec::new();
     for y in edit_y.saturating_add(2)..edit_y.saturating_add(300) {

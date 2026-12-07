@@ -9,8 +9,9 @@ fn char_cell_left(state: &mut WinApiState, hwnd: u64, index: usize) -> i32 {
     let text = control_text(state, hwnd);
     let mut font_engine = std::mem::take(&mut state.gdi_state().font_engine);
     let default_key = crate::gdi32::FontKey::default();
-    let resolved = font_engine.resolve(&default_key, 16).expect("default font");
-    let x = 2_i32.saturating_add(font_engine.text_advance(&resolved, &default_key, &text, index));
+    let resolved_font = font_engine.resolve(&default_key, 16).expect("default font");
+    let x =
+        2_i32.saturating_add(font_engine.text_advance(&resolved_font, &default_key, &text, index));
     state.gdi_state().font_engine = font_engine;
     x
 }
@@ -20,30 +21,36 @@ fn char_cell_left(state: &mut WinApiState, hwnd: u64, index: usize) -> i32 {
 /// so dispatch-level assertions track the paint exactly. `wrap` must match
 /// the fixture's style (single-line edits: false; the ES_MULTILINE fixture
 /// without WS_HSCROLL wraps).
-fn edit_char_at(state: &mut WinApiState, hwnd: u64, x: i32, y: i32, wrap: bool) -> usize {
+fn char_index_at_client_point(
+    state: &mut WinApiState,
+    hwnd: u64,
+    x: i32,
+    y: i32,
+    wrap: bool,
+) -> usize {
     use crate::user32::controls::HitTestLayout;
     use crate::user32::controls::edit_char_index_at_point;
     let (text, width) = {
-        let ws = state.try_window_state().expect("window state");
-        let w = ws
+        let window_state = state.try_window_state().expect("window state");
+        let window = window_state
             .windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
+            .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
             .expect("edit record");
-        (w.control_text.clone(), w.width)
+        (window.control_text.clone(), window.width)
     };
     let mut font_engine = std::mem::take(&mut state.gdi_state().font_engine);
     let default_key = crate::gdi32::FontKey::default();
-    let resolved = font_engine.resolve(&default_key, 16).expect("default font");
-    let line_h = resolved.line_height();
-    let advance = &mut |ch: char| font_engine.char_advance(&resolved, &default_key, ch);
+    let resolved_font = font_engine.resolve(&default_key, 16).expect("default font");
+    let font_line_height = resolved_font.line_height();
+    let advance = &mut |ch: char| font_engine.char_advance(&resolved_font, &default_key, ch);
     let index = edit_char_index_at_point(
         &text,
         x,
         y,
         &HitTestLayout {
             wrap_width: width.saturating_sub(4),
-            line_height: line_h,
+            line_height: font_line_height,
             first_visible: 0,
             wrap,
             alignment: 0,
@@ -130,8 +137,8 @@ fn test_edit_mouse_down_places_caret_and_captures() {
     let (_, edit) = push_edit_pair(&mut state); // "hello", width 120, single-line
 
     let (x, y) = (20_i32, 10_i32);
-    let expected = edit_char_at(&mut state, edit, x, y, false);
-    let r = dispatch_mouse(
+    let expected = char_index_at_client_point(&mut state, edit, x, y, false);
+    let control_result = dispatch_mouse(
         &mut engine,
         &mut state,
         edit,
@@ -139,15 +146,15 @@ fn test_edit_mouse_down_places_caret_and_captures() {
         u16::try_from(x).unwrap_or(0),
         u16::try_from(y).unwrap_or(0),
     );
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
 
-    let ui = control_ui(&state, edit);
+    let control = control_ui(&state, edit);
     assert_eq!(
-        (ui.caret, ui.sel_start, ui.sel_end),
+        (control.caret, control.sel_start, control.sel_end),
         (expected, expected, expected),
         "a click must collapse the selection at the hit-tested char"
     );
-    assert!(ui.focused, "a click focuses the edit");
+    assert!(control.focused, "a click focuses the edit");
     assert_eq!(
         state.window_state().capture_window_handle,
         crate::handles::Hwnd::from(edit),
@@ -172,8 +179,11 @@ fn test_edit_mouse_drag_extends_selection_from_anchor() {
         down_x,
         y,
     );
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.sel_start, ui.sel_end), (2, 2, 2));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.caret, control.sel_start, control.sel_end),
+        (2, 2, 2)
+    );
 
     // Drag right to char 5: selection [anchor, current], caret at current.
     let x5 = u16::try_from(char_cell_left(&mut state, edit, 5)).unwrap_or(0);
@@ -185,8 +195,11 @@ fn test_edit_mouse_drag_extends_selection_from_anchor() {
         x5,
         y,
     );
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (2, 5, 5));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (2, 5, 5)
+    );
 
     // Drag back past the anchor to char 1: the anchor stays at 2.
     let x1 = u16::try_from(char_cell_left(&mut state, edit, 1)).unwrap_or(0);
@@ -198,8 +211,11 @@ fn test_edit_mouse_drag_extends_selection_from_anchor() {
         x1,
         y,
     );
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (1, 2, 1));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (1, 2, 1)
+    );
 
     // ...and forward again to char 4: still anchored at 2.
     let x4 = u16::try_from(char_cell_left(&mut state, edit, 4)).unwrap_or(0);
@@ -211,8 +227,11 @@ fn test_edit_mouse_drag_extends_selection_from_anchor() {
         x4,
         y,
     );
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (2, 4, 4));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (2, 4, 4)
+    );
 
     // Release: the capture drops, the selection stays finalized, and the
     // completed click delivers EN_VSCROLL to the parent.
@@ -222,8 +241,8 @@ fn test_edit_mouse_drag_extends_selection_from_anchor() {
         crate::handles::Hwnd::NULL,
         "button-up must release the edit's mouse capture"
     );
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end), (2, 4));
+    let control = control_ui(&state, edit);
+    assert_eq!((control.sel_start, control.sel_end), (2, 4));
 
     // A hover move after the release must not touch the selection.
     let x3 = u16::try_from(char_cell_left(&mut state, edit, 3)).unwrap_or(0);
@@ -235,8 +254,12 @@ fn test_edit_mouse_drag_extends_selection_from_anchor() {
         x3,
         y,
     );
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end), (2, 4), "hover must not select");
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end),
+        (2, 4),
+        "hover must not select"
+    );
 }
 
 #[test]
@@ -248,7 +271,7 @@ fn test_edit_mouse_dblclk_selects_whitespace_word() {
         .window_state()
         .windows
         .iter_mut()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
         .expect("edit record")
         .control_text = "hello world foo".to_owned();
 
@@ -263,9 +286,9 @@ fn test_edit_mouse_dblclk_selects_whitespace_word() {
         x,
         10,
     );
-    let ui = control_ui(&state, edit);
+    let control = control_ui(&state, edit);
     assert_eq!(
-        (ui.sel_start, ui.sel_end, ui.caret),
+        (control.sel_start, control.sel_end, control.caret),
         (6, 11, 11),
         "double-click must select the whole word under the click"
     );
@@ -285,9 +308,9 @@ fn test_edit_mouse_dblclk_selects_whitespace_word() {
         x,
         10,
     );
-    let ui = control_ui(&state, edit);
+    let control = control_ui(&state, edit);
     assert_eq!(
-        (ui.sel_start, ui.sel_end),
+        (control.sel_start, control.sel_end),
         (5, 5),
         "a double-click on whitespace must not select a word"
     );
@@ -298,37 +321,38 @@ fn test_edit_mouse_click_in_wrapped_text_selects_the_visual_row() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let (_, edit) = push_multiline_edit(&mut state, &"m".repeat(40)); // wraps
-    let line_h = {
+    let line_height = {
         let mut font_engine = std::mem::take(&mut state.gdi_state().font_engine);
-        let line_h = font_engine
+        let line_height = font_engine
             .resolve(&crate::gdi32::FontKey::default(), 16)
             .map_or(16, |f| f.line_height());
         state.gdi_state().font_engine = font_engine;
-        line_h
+        line_height
     };
 
     // A click in the SECOND visual row (below the first wrap row) must land
     // on a later char than the same x in the first row.
     let x = 5_i32;
-    let first_row = edit_char_at(&mut state, edit, x, line_h / 2, true);
-    let second_row = edit_char_at(&mut state, edit, x, line_h + line_h / 2, true);
+    let first_row = char_index_at_client_point(&mut state, edit, x, line_height / 2, true);
+    let second_row =
+        char_index_at_client_point(&mut state, edit, x, line_height + line_height / 2, true);
     assert!(
         second_row > first_row,
         "the wrapped second row must hold later chars ({second_row} > {first_row})"
     );
 
-    let r = dispatch_mouse(
+    let control_result = dispatch_mouse(
         &mut engine,
         &mut state,
         edit,
         crate::user32::wm::WinMsg::WM_LBUTTONDOWN.as_u32(),
         u16::try_from(x).unwrap_or(0),
-        u16::try_from(line_h + line_h / 2).unwrap_or(0),
+        u16::try_from(line_height + line_height / 2).unwrap_or(0),
     );
-    assert_eq!(r, 0);
-    let ui = control_ui(&state, edit);
+    assert_eq!(control_result, 0);
+    let control = control_ui(&state, edit);
     assert_eq!(
-        (ui.caret, ui.sel_start, ui.sel_end),
+        (control.caret, control.sel_start, control.sel_end),
         (second_row, second_row, second_row),
         "the click caret must land on the hit-tested visual-row char"
     );
@@ -338,20 +362,20 @@ fn test_edit_mouse_click_in_wrapped_text_selects_the_visual_row() {
 /// strip: the partial strip is the only in-client region that maps to a row
 /// past the viewport (the first pixels of the row after the last visible one),
 /// so a click there exercises the click→scroll-caret handoff.
-fn set_edit_viewport_with_partial_strip(
+fn set_viewport_with_partial_strip(
     state: &mut WinApiState,
     hwnd: u64,
     visible: usize,
     partial: i32,
 ) {
     set_edit_visible_rows(state, hwnd, visible);
-    let ws = state.window_state();
-    if let Some(w) = ws
+    let window_state = state.window_state();
+    if let Some(window) = window_state
         .windows
         .iter_mut()
-        .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
+        .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
     {
-        w.height = w.height.saturating_add(partial);
+        window.height = window.height.saturating_add(partial);
     }
 }
 
@@ -363,12 +387,12 @@ fn test_edit_mouse_click_scrolls_caret_row_into_view() {
     // 3 full rows + a 4 px partial strip: a click in the strip's first pixel
     // lands on visual row 3 (off-screen) and must scroll it onto the last
     // visible row.
-    set_edit_viewport_with_partial_strip(&mut state, edit, 3, 4);
+    set_viewport_with_partial_strip(&mut state, edit, 3, 4);
     let height = state
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
         .expect("edit record")
         .height;
     let y = u16::try_from(height.saturating_sub(4)).unwrap_or(0);
@@ -381,13 +405,13 @@ fn test_edit_mouse_click_scrolls_caret_row_into_view() {
         4,
         y,
     );
-    let ui = control_ui(&state, edit);
+    let control = control_ui(&state, edit);
     assert_eq!(
-        ui.first_visible_line, 1,
+        control.first_visible_line, 1,
         "a click on the off-viewport row must scroll it into view"
     );
     assert_eq!(
-        (ui.caret, ui.sel_start, ui.sel_end),
+        (control.caret, control.sel_start, control.sel_end),
         (15, 15, 15),
         "the click caret lands at the start of the clicked row ('dddd')"
     );
@@ -398,12 +422,12 @@ fn test_edit_mouse_dblclk_scrolls_word_row_into_view() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let (_, edit) = push_multiline_edit(&mut state, "aaaa\nbbbb\ncccc\ndddd\neeee\nffff");
-    set_edit_viewport_with_partial_strip(&mut state, edit, 3, 4);
+    set_viewport_with_partial_strip(&mut state, edit, 3, 4);
     let height = state
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
         .expect("edit record")
         .height;
     let y = u16::try_from(height.saturating_sub(4)).unwrap_or(0);
@@ -416,13 +440,13 @@ fn test_edit_mouse_dblclk_scrolls_word_row_into_view() {
         4,
         y,
     );
-    let ui = control_ui(&state, edit);
+    let control = control_ui(&state, edit);
     assert_eq!(
-        ui.first_visible_line, 1,
+        control.first_visible_line, 1,
         "a double-click on the off-viewport row must scroll the word into view"
     );
     assert_eq!(
-        (ui.sel_start, ui.sel_end, ui.caret),
+        (control.sel_start, control.sel_end, control.caret),
         (15, 19, 19),
         "the double-click selects the whole off-screen word"
     );
