@@ -110,6 +110,10 @@ pub struct SyncState {
     pub(crate) exit_code: Option<u32>,
     /// Threads currently inside a guest quantum.
     pub(crate) guest_running: Arc<AtomicUsize>,
+    /// Asks every CPU engine to leave guest code at its next checkpoint. Set
+    /// while the process exit waits for the other threads; see
+    /// [`wie_cpu::StopSignal`].
+    pub(crate) stop_signal: wie_cpu::StopSignal,
     /// Per-module function tables (image_base → sorted Vec of RuntimeFunction).
     /// Used by `RtlLookupFunctionEntry` to find unwind info for a given RIP.
     /// Seeded by the runtime at session init (`parse_pdata`).
@@ -157,6 +161,7 @@ impl SyncState {
             exit_owner: None,
             exit_code: None,
             guest_running: Arc::new(AtomicUsize::new(0)),
+            stop_signal: wie_cpu::StopSignal::new(),
             function_tables: HashMap::new(),
             process_by_pid: HashMap::new(),
             next_child_pid: FIRST_CHILD_PID,
@@ -420,6 +425,24 @@ impl SyncState {
     #[must_use]
     pub fn guest_running(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.guest_running)
+    }
+
+    /// The signal the CPU engines poll to leave guest code (the runtime installs
+    /// it on every engine; this state owns it so the process-exit path can raise
+    /// it without reaching the engines).
+    #[must_use]
+    pub fn stop_signal(&self) -> wie_cpu::StopSignal {
+        self.stop_signal.clone()
+    }
+
+    /// Ask every engine to end its current quantum at its next checkpoint.
+    ///
+    /// The cooperative stop is otherwise only observed at a quantum boundary,
+    /// which is up to `instruction_budget` guest instructions away — seconds on
+    /// the non-preempting backends. That is too late for the process exit, which
+    /// may not run the detach notifications while a peer still executes.
+    pub(crate) fn request_guest_stop(&self) {
+        self.stop_signal.request();
     }
 
     /// `ExitProcess` has been requested; workers must stop.

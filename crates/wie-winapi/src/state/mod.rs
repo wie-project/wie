@@ -1212,6 +1212,15 @@ impl WinApiState {
         self.kernel.sync.exit_code()
     }
 
+    /// The process-wide signal every CPU engine polls to leave guest code.
+    ///
+    /// The runtime takes it once at session init and installs it on the primary
+    /// and on every worker engine; `&self` because that is all init holds.
+    #[must_use]
+    pub fn stop_signal(&self) -> wie_cpu::StopSignal {
+        self.kernel.sync.stop_signal()
+    }
+
     /// Whether `ExitProcess` has been requested.
     ///
     /// On `WinApiState` rather than on the [`Self::scheduler`] handle because

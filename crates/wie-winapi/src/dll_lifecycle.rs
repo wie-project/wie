@@ -54,8 +54,12 @@ const LOAD_FAILED_OP: &str = "__wie_dll_load_failed";
 const PROCESS_DETACH_OP: &str = "__wie_dll_process_detach";
 const PTHREAD_FINISH_OP: &str = "__wie_dll_pthread_finish";
 
-/// How long a process exit waits for the other threads to leave guest code. A
-/// quantum is far shorter; this only bounds a thread that never ends one.
+/// How long a process exit waits for the other threads to leave guest code.
+///
+/// The request this wait raises ends a peer's quantum at the engine's next
+/// checkpoint — `wie_cpu::STOP_POLL_INSNS` instructions, milliseconds even on the
+/// debug dispatcher — so the bound only covers a thread that never reaches one
+/// (a native self-loop the JIT does not return from).
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Offsets from the frame base.
@@ -622,7 +626,12 @@ pub(crate) fn handle_process_detach(ctx: &mut HandlerContext<'_>) -> Result<WinA
         > 0
         && waited < STOP_TIMEOUT
     {
-        // Runs again once the quanta in flight have had time to end.
+        // Tell every engine to leave guest code, then run again once the quanta
+        // in flight have ended. Raising the signal is what makes that "once"
+        // soon: without it this wait only ends when a peer's quantum does, i.e.
+        // up to `instruction_budget` instructions away, which the non-preempting
+        // backends turn into seconds.
+        ctx.state.kernel.sync.request_guest_stop();
         return Err(crate::WinApiControlSignal::HostPark {
             reason: crate::HostParkReason::PthreadWait,
         }
