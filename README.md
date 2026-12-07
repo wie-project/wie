@@ -40,7 +40,7 @@ brew install wie-project/wie/wie
 
 File operations just work — no setup. Guest `C:\` maps to a per-user app-data bottle (`~/Library/Application Support/WIE/bottle/`), created on demand; `--root` overrides it. Files you pick in the native Open/Save panels are read and written **in place** on your Mac.
 
-See [What works today](docs/status.md) for the full capability matrix, performance numbers, and the roadmap.
+See [What works today](https://github.com/wie-project/wie/wiki/status) for the full capability matrix, performance numbers, and the roadmap.
 
 ## How it works
 
@@ -92,11 +92,11 @@ flowchart LR
 
 | Doc | Topic |
 | --- | --- |
-| [Status](docs/status.md) | Capability matrix, performance, roadmap |
-| [Next](docs/next.md) | What is missing next |
-| [Architecture](docs/architecture/) | Crate-by-crate deep dive (pe, cpu & memory, winapi, GUI, D3D9, runtime) |
-| [Runbook](docs/RUNBOOK.md) | Debugging playbook + all environment knobs |
-| [Missing handlers](docs/missing-winapi-handlers.md) | WinAPI surface gaps |
+| [Status](https://github.com/wie-project/wie/wiki/status) | Capability matrix, performance, roadmap |
+| [Next](https://github.com/wie-project/wie/wiki/next) | What is missing next |
+| [Architecture](https://github.com/wie-project/wie/wiki/Architecture) | Crate-by-crate deep dive (pe, cpu & memory, winapi, GUI, D3D9, runtime) |
+| [Runbook](RUNBOOK.md) | Debugging playbook + all environment knobs |
+| [Missing handlers](https://github.com/wie-project/wie/wiki/missing-winapi-handlers) | WinAPI surface gaps |
 | [Real-app runbooks](docs/real_exes/7zip.md) | 7-Zip, 2048, Snake workflows |
 
 ## Contributing

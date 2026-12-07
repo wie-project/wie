@@ -30,7 +30,7 @@ One-page playbook for regressions after the foundational work and the **great cl
 | TLB Neon issues on aarch64 | `WIE_TLB_NEON=0` |
 | Host mprotect noise / faults | `WIE_MPROTECT=0` (SPC still enforces) |
 | Heap freelist suspicion | `WIE_GUEST_HEAP=0` (host freelist only; the guest bump/size-class path is the default) |
-| Hang on Wait / CS under MT | See [`docs/architecture/runtime.md`](architecture/runtime.md) (threading model); `ExitProcess` wakes waiters; check peer never signals |
+| Hang on Wait / CS under MT | See [runtime](https://github.com/wie-project/wie/wiki/runtime) (threading model); `ExitProcess` wakes waiters; check peer never signals |
 | `CreateThread` fails | Unset `WIE_MT=0`; raise `WIE_MT_MAX_THREADS` (default 64) |
 | Interlocked wrong | Expect host atomics via soft-translate; try `WIE_CPU=iced` |
 | Guest hangs / livelocks in a spinlock (`pthread_spin_lock`, `CRITICAL_SECTION` spin, `Interlocked*` loop), or a lock word reads `0` ("held") with no holder | **No kill switch exists for this class of bug, and `WIE_CPU=iced` does not help.** Implicitly-locked instruction semantics (`XCHG`/`CMPXCHG` with a memory operand are locked on x86-64 *without* a `LOCK` prefix) are part of the instruction contract, not a disableable subsystem: both backends execute them and there is no knob that turns atomicity off, because non-atomic execution is simply wrong. Bisect by reading the lock word directly (`[word] == 0` while every thread is spinning ⇒ corrupt, not contended). Other likely causes to rule out first: a lost `SignalObject`/event (see the `Wait` row above), or a host `Interlocked*` handler bug in `wie-winapi` — those *are* kill-switchable. |
@@ -39,7 +39,7 @@ One-page playbook for regressions after the foundational work and the **great cl
 | Tests fail with `missing guest fixture: …/micro-exes/out/*.exe` | Not an emulator bug — the untracked fixture is absent. `make -C micro-exes` (needs `brew install mingw-w64`) |
 | Tests fail with `missing real guest fixture: …/real_exes/notepad.exe` | Not an emulator bug — the untracked RNotepad build is absent. `./scripts/fetch.sh notepad` (`--list` for 7za / 2048 / doomretro / freedoom) |
 | `./scripts/run-micro-suite.sh` goes quiet and never exits, stuck right after `--- run console_hello.exe ---` | It is blocked on inherited **stdin**, not on the guest: the console fixture reads input. Backgrounding or piping the suite (from an agent, a CI job, `nohup`) needs `</dev/null`. Run it in the foreground, or as `./scripts/run-micro-suite.sh all </dev/null` |
-| A test "passes" suspiciously fast (<0.1 s) in `micro_gui_window` | Vacuous-pass smell. It means the guest fixture was missing and the test returned early. Both fixture trees are gitignored; see [docs/TESTING.md](TESTING.md#prerequisites--the-guest-fixtures-must-exist) |
+| A test "passes" suspiciously fast (<0.1 s) in `micro_gui_window` | Vacuous-pass smell. It means the guest fixture was missing and the test returned early. Both fixture trees are gitignored; see [Testing](https://github.com/wie-project/wie/wiki/TESTING#prerequisites--the-guest-fixtures-must-exist) |
 | Guest menus / dialogs / strings come out in a language you did not ask for | Expected by design: WIE mirrors the HOST UI language into guest resource selection (`AppleLanguages[0]` on macOS), so a German macOS gets a German notepad. Pin it with `WIE_UI_LANGID=en-US` (or `LC_ALL`/`LANG`) — see the knob table. **Never assert on localized guest text in a test**: menu titles, accelerators and the status-bar Ln/Col string are all localized, so only command *ids* are locale-independent. |
 
 ## Regression matrix
@@ -372,9 +372,9 @@ unmappable and passes through.
 
 | Topic | Doc |
 | ----- | --- |
-| Guest fixtures (`micro-exes/out/`, `real_exes/`) and the "missing guest = failure" rule | [`docs/TESTING.md`](TESTING.md#prerequisites--the-guest-fixtures-must-exist) |
-| Multithreading | [`docs/architecture/runtime.md`](architecture/runtime.md) (threading model) |
-| Live progress log | [`../.slim/deepwork/gui-implementation.md`](../.slim/deepwork/gui-implementation.md) |
+| Guest fixtures (`micro-exes/out/`, `real_exes/`) and the "missing guest = failure" rule | [Testing](https://github.com/wie-project/wie/wiki/TESTING#prerequisites--the-guest-fixtures-must-exist) |
+| Multithreading | [runtime](https://github.com/wie-project/wie/wiki/runtime) (threading model) |
+| Live progress log | `.slim/deepwork/gui-implementation.md` (local, gitignored) |
 
 ## Non-goals of this sheet
 

@@ -338,7 +338,7 @@ check_winapi_port() {
   if [[ -n "$hits" ]]; then
     echo "wie-runtime pokes a WinApiState field directly (use the port accessor instead):"
     printf '%s\n' "$hits" | sed 's/^/  /'
-    echo "  accessor table: docs/adr/0006-winapi-port-module.md / crates/wie-winapi/src/port.rs"
+    echo "  accessor table: https://github.com/wie-project/wie/wiki/0006-winapi-port-module / crates/wie-winapi/src/port.rs"
     fail=1
   fi
 
@@ -545,7 +545,7 @@ check_perf_budget() {
   if awk "BEGIN {exit !($rmedian > $LONG_LOOP_MAX)}"; then
     echo "perf budget violated: long_loop median ${rmedian}s > ${LONG_LOOP_MAX}s on two runs"
     echo "  host is still loaded if the load average is high — check before"
-    echo "  treating this as a code regression; see docs/RUNBOOK.md."
+    echo "  treating this as a code regression; see RUNBOOK.md."
     return 1
   fi
   echo "perf budget ok on re-measure (${rmedian}s) — the first reading was host noise"

@@ -3,7 +3,7 @@
 //! # Why this exists
 //!
 //! The knobs are **kill-switches for bisecting**, not configuration. See the
-//! "Environment knobs (full table)" section of `docs/RUNBOOK.md`: the workflow
+//! "Environment knobs (full table)" section of `RUNBOOK.md`: the workflow
 //! is "suspect the JIT → `WIE_CPU=iced`", "string helper looks wrong →
 //! `WIE_STRING_BULK=0`". That workflow needs the variables to be settable *from
 //! the shell, at any moment, with no recompile*, so they must stay ambient
@@ -16,7 +16,7 @@
 //! What this module *does* buy is greppability. Before it existed the complete
 //! read set was scattered across `memory.rs`, `mt_runtime.rs`, `guest_*.rs`,
 //! `session/init.rs`, `session/mod.rs` and `trace.rs`, each doing a bare
-//! `std::env::var` inline. `docs/RUNBOOK.md`'s knob table drifted as a result.
+//! `std::env::var` inline. `RUNBOOK.md`'s knob table drifted as a result.
 //! Now the set is one list, and `tests/runbook_knobs.rs` asserts the table
 //! against it.
 //!
