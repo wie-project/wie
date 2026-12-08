@@ -5,8 +5,9 @@ use anyhow::Result;
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 use wie_winapi::port::{
-    ComIface, ComMethod, FakeVa, WinApiId, WinApiTraits, builtin_export_library, decode_fake_va,
-    encode_export, encode_unresolved, resolve_winapi_id, winapi_id_export,
+    ComIface, ComMethod, FakeVa, WinApiId, WinApiTraits, builtin_export_library, decode_ext_com,
+    decode_fake_va, encode_export, encode_unresolved, ext_com_library_and_prefix,
+    ext_com_method_name, resolve_winapi_id, winapi_id_export,
 };
 
 /// Runtime fake API dispatch entry (IAT soft slots + trace metadata).
@@ -207,6 +208,11 @@ pub(crate) fn resolve_import_fake_va(
 /// the Export/Alias path — zero allocation on every stop.  The Unresolved path
 /// converts the soft-table `Arc<str>` to an owned `String` (far less common).
 pub(crate) fn resolve_fake_api_at(address: u64, soft: &SoftApiTable) -> Option<ResolvedFakeApi> {
+    // The extended-COM window shares one host-stop range with the dense window
+    // but no encoding, so it is tried first and decided entirely by address.
+    if let Some(ext) = resolve_ext_com(address) {
+        return Some(ext);
+    }
     let decoded = decode_fake_va(address)?;
     let _ = address; // available for future trace correlation
     match decoded {
@@ -242,6 +248,28 @@ pub(crate) fn resolve_fake_api_at(address: u64, soft: &SoftApiTable) -> Option<R
 fn resolve_com(iface: ComIface, method: ComMethod) -> Option<ResolvedFakeApi> {
     let name = method.name(iface);
     let library = iface.library();
+    let winapi_id = resolve_winapi_id(library, name.as_ref());
+    let traits = winapi_id.map(WinApiId::traits).unwrap_or_default();
+    Some(ResolvedFakeApi {
+        library: Cow::Borrowed(library),
+        name,
+        winapi_id,
+        traits,
+    })
+}
+
+/// Resolve an extended-COM stop (`COM_EXT_BASE` window) to the
+/// `(library, method-name)` pair runtime dispatch routes it under.
+///
+/// The interface id picks the library and the name stem; the name carries that
+/// id in hex, so two interfaces of one family differ at every slot
+/// (`QueryInterface` exists on all of them). An id no stack owns resolves to
+/// `None` — the session then reports an unresolved stop rather than dispatching
+/// a Tier 5 call to a handler that cannot exist.
+fn resolve_ext_com(address: u64) -> Option<ResolvedFakeApi> {
+    let (iface, slot) = decode_ext_com(address)?;
+    let name = ext_com_method_name(iface, slot)?;
+    let (library, _prefix) = ext_com_library_and_prefix(iface)?;
     let winapi_id = resolve_winapi_id(library, name.as_ref());
     let traits = winapi_id.map(WinApiId::traits).unwrap_or_default();
     Some(ResolvedFakeApi {
@@ -389,6 +417,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every extended-COM window address must land on a host stop and resolve to
+    /// `(library, "Iface::SlotNNN")` for dispatch.
+    ///
+    /// Two properties, both load-bearing: the address lies inside the single
+    /// host-stop range the runtime installs (otherwise the guest executes zero
+    /// bytes there and corrupts the heap), and `resolve_fake_api_at` turns it
+    /// into the pair `dispatch_winapi` needs. A Tier 5 interface that stopped
+    /// resolving would surface as "unsupported WinAPI call" at run time.
+    #[test]
+    fn extended_com_stops_trap_and_resolve_to_their_library() {
+        use wie_winapi::port::{COM_EXT_BASE, COM_EXT_SIZE, EXT_COM_D3D11_BASE, encode_ext_com};
+
+        let window = crate::memory::DEFAULT_LAYOUT.fake_api;
+        assert_eq!(
+            window.base, COM_EXT_BASE,
+            "the host-stop range starts at the extended-COM base"
+        );
+        assert!(
+            window.contains(COM_EXT_BASE),
+            "the extended window is inside the host-stop range, so its calls trap"
+        );
+        assert!(
+            window.contains(COM_EXT_BASE + COM_EXT_SIZE as u64 - 16),
+            "the last extended slot traps too"
+        );
+        assert!(
+            crate::memory::DEFAULT_LAYOUT.fake_api_end() >= COM_EXT_BASE + COM_EXT_SIZE as u64 - 1,
+            "the installed hook range covers the whole extended window"
+        );
+
+        let soft = SoftApiTable::default();
+        // Slot 3 is QueryInterface on every interface, so it is the case that
+        // proves the name carries the interface id.
+        let va = encode_ext_com(EXT_COM_D3D11_BASE, 3);
+        let resolved = resolve_fake_api_at(va, &soft).expect("an extended COM stop must resolve");
+        assert_eq!(resolved.library.as_ref(), "d3d11.dll");
+        assert_eq!(resolved.name.as_ref(), "ID3D11_0100::Slot003");
+        assert_eq!(
+            resolved.winapi_id, None,
+            "Tier 5 methods have no dense WinApiId; they dispatch by (library, name)"
+        );
+
+        let neighbour = resolve_fake_api_at(encode_ext_com(EXT_COM_D3D11_BASE + 1, 3), &soft)
+            .expect("the neighbouring interface resolves too");
+        assert_ne!(
+            neighbour.name, resolved.name,
+            "two interfaces of one family must not share a dispatch name"
+        );
+
+        // An id no stack owns is an unresolved stop, not a wrong dispatch.
+        assert!(resolve_fake_api_at(encode_ext_com(0x0FFF, 0), &soft).is_none());
+        assert!(resolve_fake_api_at(encode_ext_com(0x0000, 0), &soft).is_none());
+    }
+
+    /// The dense paths must be untouched by the extended window: exports and
+    /// dense COM (host-builtin and D3D9) still resolve exactly as before, and an
+    /// address never decodes as both.
+    #[test]
+    fn extended_com_does_not_change_dense_resolution() {
+        use wie_winapi::port::{
+            ComIface, ComMethod, EXT_COM_D2D1_BASE, decode_ext_com, encode_export, encode_ext_com,
+        };
+
+        let soft = SoftApiTable::default();
+        let export = resolve_fake_api_at(encode_export(WinApiId::Kernel32Readfile), &soft)
+            .expect("a dense export still resolves");
+        assert_eq!(export.winapi_id, Some(WinApiId::Kernel32Readfile));
+        assert!(decode_ext_com(encode_export(WinApiId::Kernel32Readfile)).is_none());
+
+        // Iface byte 1 is `IDirect3DDevice9`; slot 57 is `SetRenderState`.
+        let device = ComIface::from_byte(1);
+        let resolved = resolve_com(device, ComMethod::decode(device, 57))
+            .expect("a D3D9 COM stop still resolves");
+        assert_eq!(resolved.library.as_ref(), "D3D9.dll");
+        assert_eq!(resolved.name.as_ref(), "IDirect3DDevice9::SetRenderState");
+
+        // …and the extended decoder leaves that same dense address alone.
+        let ext = encode_ext_com(EXT_COM_D2D1_BASE, 6);
+        assert!(
+            decode_fake_va(ext).is_none(),
+            "extended slots are not dense"
+        );
+        assert_eq!(decode_ext_com(ext), Some((EXT_COM_D2D1_BASE, 6)));
     }
 
     /// `SDL_DIRECTINPUT_ENABLED=0` must stay in the guest environment block.

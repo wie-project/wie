@@ -118,10 +118,12 @@ pub use crate::dynamic_apis::PREPLANTED_SOFT_APIS;
 // numbers are the only way to tell "the interception never fired" from "it
 // fired and declined every case" — a distinction frame counts cannot make.
 pub use crate::fake_va::{
-    ComIface, ComMethod, DInput8Iface, DirectInput8Method, DirectInputDevice8Method, FAKE_API_BASE,
-    FAKE_API_SIZE, FakeVa, callback_return_trampoline_va, decode as decode_fake_va,
-    dll_main_return_trampoline_va, encode_alias, encode_export, encode_unresolved,
-    seh_continue_trampoline_va,
+    COM_EXT_BASE, COM_EXT_SIZE, ComIface, ComMethod, DInput8Iface, DirectInput8Method,
+    DirectInputDevice8Method, EXT_COM_CLR_BASE, EXT_COM_D2D1_BASE, EXT_COM_D3D10_BASE,
+    EXT_COM_D3D11_BASE, EXT_COM_D3D12_BASE, EXT_COM_WINRT_BASE, FAKE_API_BASE, FAKE_API_SIZE,
+    FakeVa, callback_return_trampoline_va, decode as decode_fake_va, decode_ext_com,
+    dll_main_return_trampoline_va, encode_alias, encode_export, encode_ext_com, encode_unresolved,
+    ext_com_library_and_prefix, ext_com_method_name, seh_continue_trampoline_va,
 };
 pub use crate::sdl2::report_lines as sdl2_host_export_report_lines;
 
