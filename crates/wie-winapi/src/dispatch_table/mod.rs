@@ -308,6 +308,25 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // D3D11 — device/resource/context COM layer executed on Metal (`d3d11.dll`).
+    // Its `ID3D11*` vtable slots arrive here too, because `fake_va` routes the
+    // whole extended-COM D3D11 window to this library.
+    if library.eq_ignore_ascii_case("d3d11.dll")
+        && let Some(r) = crate::d3d11::dispatch_d3d11(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // D3D10 / 10.1 / 10core — the same surface as a thin façade over D3D11.
+    // The three DLL names share one module: `d3d10_1.dll` and `d3d10core.dll` are
+    // the 10.1 runtime and its core entry point, and a `ID3D10*` vtable slot
+    // routes to `d3d10.dll` from `fake_va`.
+    if (library.eq_ignore_ascii_case("d3d10.dll")
+        || library.eq_ignore_ascii_case("d3d10_1.dll")
+        || library.eq_ignore_ascii_case("d3d10core.dll"))
+        && let Some(r) = crate::d3d10::dispatch_d3d10(ctx, name)?
+    {
+        return Ok(r);
+    }
     // DWRITE — DirectWrite font collection and text layout (Tier 4).
     if library.eq_ignore_ascii_case("dwrite.dll")
         && let Some(r) = crate::dwrite::dispatch_dwrite(ctx, name)?

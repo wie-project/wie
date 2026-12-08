@@ -1,0 +1,477 @@
+//! `d3d11.dll`: the Direct3D 11 device, its resources and its contexts, on top
+//! of `safe-metal` and [`crate::gpu::shader`].
+//!
+//! # What this module is
+//!
+//! | file | responsibility |
+//! |---|---|
+//! | this module | the extended-COM interface ids, the D3D constants a handler compares against, the slot router, and the export census |
+//! | [`state`] | the live objects: resources with their CPU mirror, views, shaders, pipeline states, queries, devices and contexts |
+//! | [`device`] | `D3D11CreateDevice*` and the `ID3D11Device` slots, including `Create*Shader` (DXBC → MSL) |
+//! | [`context`] | `ID3D11DeviceContext` / `ID3D11CommandList`: bindings, draws, dispatch, `Map`/`Unmap`, copies, queries |
+//! | [`render`] | the GPU replay: pipeline caches and the two-phase submit |
+//! | [`encode`] | the encoder half of the replay: passes, draws, dispatches, blits |
+//! | [`formats`] | the D3D → Metal enumerations both halves of the replay share |
+//!
+//! # Where the objects live on the guest side
+//!
+//! Every COM object is an extended-COM vtable in
+//! [`EXT_COM_D3D11_BASE`]`..=0x01FF`, which
+//! [`crate::fake_va::ext_com_library_and_prefix`] already routes to
+//! `"d3d11.dll"` with `"ID3D11_{iface:04X}::Slot{slot:03}"` names. The hex id in
+//! the name is what makes two interfaces of the family distinguishable at the
+//! same slot — `QueryInterface` exists on all of them — so the router matches on
+//! the id and only then on the slot.
+//!
+//! # Execution model
+//!
+//! The immediate context submits each command to Metal as the guest issues it;
+//! a deferred context records the same [`state::Command`] values without
+//! submitting, and `FinishCommandList` / `ExecuteCommandList` move them between
+//! contexts. One implementation covers both, which is the point: a command list
+//! replays through exactly the path an immediate draw takes.
+//!
+//! Rendering happens on the swap chain's [`crate::gpu::RenderTarget`] when the
+//! bound attachment is a backbuffer (resolved by [`crate::dxgi`] at `GetBuffer`
+//! time) and on an offscreen Metal texture otherwise.
+//!
+//! # Deliberate limits
+//!
+//! * Geometry, hull and domain shaders are created and can be bound, but macOS
+//!   Metal has no tessellation: the front end refuses their bytecode, so a draw
+//!   through one is a no-op and the refusal is logged once.
+//! * MSAA is not modelled: a texture is created at one sample and
+//!   `ResolveSubresource` copies instead of resolving.
+//! * Copies and `Map`/`Unmap` are applied to the resource's CPU mirror, which is
+//!   the source of truth the GPU copy is uploaded from (`safe-metal`'s
+//!   texture-to-texture blit needs `objc2-metal` types this crate cannot name).
+//! * A draw whose vertex shader's inputs are not `v0..vN` gets no Metal vertex
+//!   layout and is skipped rather than mis-bound.
+
+mod commands;
+mod context;
+mod device;
+mod encode;
+mod formats;
+mod render;
+mod resources;
+pub(crate) mod state;
+
+#[cfg(test)]
+mod test_blob;
+#[cfg(test)]
+mod tests;
+
+pub use state::D3d11State;
+
+pub(crate) use context::dispatch_context;
+pub(crate) use device::{
+    dispatch_device, handle_create_device, handle_create_device_and_swap_chain,
+    handle_create_d3d11_device_from_dxgi_device, handle_create_d3d11_surface_from_dxgi_surface,
+    handle_core_create_device, handle_core_create_layered_device, handle_core_get_layered_device_size,
+    handle_core_register_layers, handle_d3d11_on_12_create_device,
+};
+pub(crate) use device::create_backbuffer_texture;
+pub(crate) use device::{CreateDeviceArgs, create_device_inner as device_create_inner};
+
+use anyhow::Result;
+
+use crate::fake_va::{
+    EXT_COM_D3D11_BASE,
+};
+use crate::host_com::alloc_ext_com_object;
+use crate::win64_args::{ArgReg, read_arg};
+use crate::{HandlerContext, WinApiHandlerResult};
+
+// ── HRESULTs ────────────────────────────────────────────────────────────
+//
+// D3D11 answers HRESULTs. Named here because every handler below returns one,
+// and because the D3D11 error space (`DXGI_ERROR_*`, `E_FAIL`, the
+// `D3DERR_INVALIDCALL` a debug layer reports) is not Win32 error codes.
+
+/// `S_OK`.
+pub(crate) const S_OK: u64 = 0x0000_0000;
+/// `E_NOTIMPL`.
+pub(crate) const E_NOTIMPL: u64 = 0x8000_4001;
+/// `E_NOINTERFACE`.
+pub(crate) const E_NOINTERFACE: u64 = 0x8000_4002;
+/// `E_POINTER`.
+pub(crate) const E_POINTER: u64 = 0x8000_4003;
+/// `E_FAIL`.
+pub(crate) const E_FAIL: u64 = 0x8000_4005;
+/// `E_INVALIDARG`.
+pub(crate) const E_INVALIDARG: u64 = 0x8007_0057;
+/// `E_OUTOFMEMORY`.
+pub(crate) const E_OUTOFMEMORY: u64 = 0x8007_000E;
+/// `DXGI_ERROR_INVALID_CALL`.
+pub(crate) const DXGI_ERROR_INVALID_CALL: u64 = 0x887A_0001;
+/// `DXGI_ERROR_UNSUPPORTED`.
+pub(crate) const DXGI_ERROR_UNSUPPORTED: u64 = 0x887A_0004;
+
+// ── Feature levels ──────────────────────────────────────────────────────
+
+/// `D3D_FEATURE_LEVEL_11_1`.
+pub(crate) const FEATURE_LEVEL_11_1: u32 = 0xB100;
+/// `D3D_FEATURE_LEVEL_11_0`.
+pub(crate) const FEATURE_LEVEL_11_0: u32 = 0xB000;
+/// `D3D_FEATURE_LEVEL_10_1`.
+pub(crate) const FEATURE_LEVEL_10_1: u32 = 0xA100;
+/// `D3D_FEATURE_LEVEL_10_0`.
+pub(crate) const FEATURE_LEVEL_10_0: u32 = 0xA000;
+/// `D3D_FEATURE_LEVEL_9_3`.
+pub(crate) const FEATURE_LEVEL_9_3: u32 = 0x9300;
+/// `D3D_FEATURE_LEVEL_9_2`.
+pub(crate) const FEATURE_LEVEL_9_2: u32 = 0x9200;
+/// `D3D_FEATURE_LEVEL_9_1`.
+pub(crate) const FEATURE_LEVEL_9_1: u32 = 0x9100;
+
+/// The feature level WIE reports: what Metal on Apple silicon actually offers.
+///
+/// `11_1` is the floor D3D11's own documentation puts on compute-shader UAVs at
+/// every shader stage, and it is what this device implements.
+pub(crate) const FEATURE_LEVEL: u32 = FEATURE_LEVEL_11_1;
+
+// ── D3D11 constants ─────────────────────────────────────────────────────
+
+/// `D3D11_SDK_VERSION`.
+pub(crate) const SDK_VERSION: u32 = 7;
+/// `D3D_DRIVER_TYPE_HARDWARE`.
+pub(crate) const DRIVER_TYPE_HARDWARE: u32 = 1;
+/// `D3D_DRIVER_TYPE_UNKNOWN`.
+pub(crate) const DRIVER_TYPE_UNKNOWN: u32 = 0;
+/// `D3D11_CREATE_DEVICE_DEBUG`.
+pub(crate) const CREATE_DEVICE_DEBUG: u32 = 2;
+/// `D3D11_CREATE_DEVICE_SINGLETHREADED`.
+pub(crate) const CREATE_DEVICE_SINGLETHREADED: u32 = 0x20;
+/// `D3D11_USAGE_DEFAULT`.
+pub(crate) const USAGE_DEFAULT: u32 = 0;
+/// `D3D11_USAGE_DYNAMIC`.
+pub(crate) const USAGE_DYNAMIC: u32 = 2;
+/// `D3D11_USAGE_STAGING`.
+pub(crate) const USAGE_STAGING: u32 = 3;
+/// `D3D11_MAP_READ`.
+pub(crate) const MAP_READ: u32 = 1;
+/// `D3D11_MAP_WRITE`.
+pub(crate) const MAP_WRITE: u32 = 2;
+/// `DXGI_FORMAT_UNKNOWN`.
+pub(crate) const FORMAT_UNKNOWN: u32 = 0;
+
+/// The `IDXGIObject` / `IUnknown` slots every object answers before its own.
+pub(crate) const IUNKNOWN_SLOTS: u8 = 3;
+
+/// The `ID3D11DeviceChild` slots every device child answers after `IUnknown`.
+pub(crate) const DEVICE_CHILD_SLOTS: u8 = 4;
+
+/// The `ID3D11Resource` slots every resource answers after `ID3D11DeviceChild`.
+pub(crate) const RESOURCE_SLOTS: u8 = 3;
+
+// ── Extended-COM interface ids ──────────────────────────────────────────
+//
+// One id per interface, all offsets from `EXT_COM_D3D11_BASE` so the family
+// layout is visible at a glance and a new interface takes the next free id.
+
+/// `ID3D11Device` (with the `…1` … `…5` ladder answering the same object).
+pub(crate) const IFACE_DEVICE: u16 = EXT_COM_D3D11_BASE;
+/// `ID3D11DeviceContext` (with its own `…1` … `…4` ladder).
+pub(crate) const IFACE_DEVICE_CONTEXT: u16 = EXT_COM_D3D11_BASE + 0x01;
+/// `ID3D11Buffer`.
+pub(crate) const IFACE_BUFFER: u16 = EXT_COM_D3D11_BASE + 0x02;
+/// `ID3D11Texture1D`.
+pub(crate) const IFACE_TEXTURE_1D: u16 = EXT_COM_D3D11_BASE + 0x03;
+/// `ID3D11Texture2D`.
+pub(crate) const IFACE_TEXTURE_2D: u16 = EXT_COM_D3D11_BASE + 0x04;
+/// `ID3D11Texture3D`.
+pub(crate) const IFACE_TEXTURE_3D: u16 = EXT_COM_D3D11_BASE + 0x05;
+/// `ID3D11ShaderResourceView`.
+pub(crate) const IFACE_SHADER_RESOURCE_VIEW: u16 = EXT_COM_D3D11_BASE + 0x06;
+/// `ID3D11RenderTargetView`.
+pub(crate) const IFACE_RENDER_TARGET_VIEW: u16 = EXT_COM_D3D11_BASE + 0x07;
+/// `ID3D11DepthStencilView`.
+pub(crate) const IFACE_DEPTH_STENCIL_VIEW: u16 = EXT_COM_D3D11_BASE + 0x08;
+/// `ID3D11UnorderedAccessView`.
+pub(crate) const IFACE_UNORDERED_ACCESS_VIEW: u16 = EXT_COM_D3D11_BASE + 0x09;
+/// `ID3D11InputLayout`.
+pub(crate) const IFACE_INPUT_LAYOUT: u16 = EXT_COM_D3D11_BASE + 0x0A;
+/// `ID3D11VertexShader`.
+pub(crate) const IFACE_VERTEX_SHADER: u16 = EXT_COM_D3D11_BASE + 0x0B;
+/// `ID3D11PixelShader`.
+pub(crate) const IFACE_PIXEL_SHADER: u16 = EXT_COM_D3D11_BASE + 0x0C;
+/// `ID3D11GeometryShader`.
+pub(crate) const IFACE_GEOMETRY_SHADER: u16 = EXT_COM_D3D11_BASE + 0x0D;
+/// `ID3D11HullShader`.
+pub(crate) const IFACE_HULL_SHADER: u16 = EXT_COM_D3D11_BASE + 0x0E;
+/// `ID3D11DomainShader`.
+pub(crate) const IFACE_DOMAIN_SHADER: u16 = EXT_COM_D3D11_BASE + 0x0F;
+/// `ID3D11ComputeShader`.
+pub(crate) const IFACE_COMPUTE_SHADER: u16 = EXT_COM_D3D11_BASE + 0x10;
+/// `ID3D11BlendState`.
+pub(crate) const IFACE_BLEND_STATE: u16 = EXT_COM_D3D11_BASE + 0x11;
+/// `ID3D11DepthStencilState`.
+pub(crate) const IFACE_DEPTH_STENCIL_STATE: u16 = EXT_COM_D3D11_BASE + 0x12;
+/// `ID3D11RasterizerState`.
+pub(crate) const IFACE_RASTERIZER_STATE: u16 = EXT_COM_D3D11_BASE + 0x13;
+/// `ID3D11SamplerState`.
+pub(crate) const IFACE_SAMPLER_STATE: u16 = EXT_COM_D3D11_BASE + 0x14;
+/// `ID3D11Query`.
+pub(crate) const IFACE_QUERY: u16 = EXT_COM_D3D11_BASE + 0x15;
+/// `ID3D11Predicate`.
+pub(crate) const IFACE_PREDICATE: u16 = EXT_COM_D3D11_BASE + 0x16;
+/// `ID3D11CommandList`.
+pub(crate) const IFACE_COMMAND_LIST: u16 = EXT_COM_D3D11_BASE + 0x17;
+/// `ID3D11ClassLinkage`.
+pub(crate) const IFACE_CLASS_LINKAGE: u16 = EXT_COM_D3D11_BASE + 0x18;
+
+// ── Vtable sizes ────────────────────────────────────────────────────────
+//
+// A vtable only has to cover the slots a handler answers; a slot past it is
+// unreachable rather than wrong. These are the documented interface sizes.
+
+/// `ID3D11Device`: `IUnknown` + 40 methods.
+pub(crate) const DEVICE_SLOTS: u8 = 43;
+/// `ID3D11DeviceContext`: `IUnknown` + 105 methods.
+pub(crate) const CONTEXT_SLOTS: u8 = 108;
+/// `ID3D11Buffer`: `IUnknown` + `DeviceChild` + `Resource` + `GetDesc`.
+pub(crate) const BUFFER_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS + RESOURCE_SLOTS + 1;
+/// `ID3D11Texture*`: as a buffer, with `GetDesc`.
+pub(crate) const TEXTURE_SLOTS: u8 = BUFFER_SLOTS;
+/// `ID3D11*View`: `IUnknown` + `DeviceChild` + `GetDesc`.
+pub(crate) const VIEW_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS + 1;
+/// `ID3D11InputLayout`: no extra methods.
+pub(crate) const INPUT_LAYOUT_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS;
+/// `ID3D11*Shader`: no extra methods.
+pub(crate) const SHADER_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS;
+/// `ID3D11*State`: `GetDesc` only.
+pub(crate) const STATE_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS + 1;
+/// `ID3D11Query` / `ID3D11Predicate`.
+pub(crate) const QUERY_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS + RESOURCE_SLOTS + 1;
+/// `ID3D11CommandList`: `IUnknown` + `DeviceChild` + `GetContextFlags`.
+pub(crate) const COMMAND_LIST_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS + 1;
+/// `ID3D11ClassLinkage`: no extra methods.
+pub(crate) const CLASS_LINKAGE_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS;
+
+/// The interface ids this module hands out, with the vtable size of each.
+///
+/// One table so a `QueryInterface` for a related interface and the object a
+/// creation call allocates can never disagree about the size.
+pub(crate) const IFACE_SLOTS: &[(u16, u8)] = &[
+    (IFACE_DEVICE, DEVICE_SLOTS),
+    (IFACE_DEVICE_CONTEXT, CONTEXT_SLOTS),
+    (IFACE_BUFFER, BUFFER_SLOTS),
+    (IFACE_TEXTURE_1D, TEXTURE_SLOTS),
+    (IFACE_TEXTURE_2D, TEXTURE_SLOTS),
+    (IFACE_TEXTURE_3D, TEXTURE_SLOTS),
+    (IFACE_SHADER_RESOURCE_VIEW, VIEW_SLOTS),
+    (IFACE_RENDER_TARGET_VIEW, VIEW_SLOTS),
+    (IFACE_DEPTH_STENCIL_VIEW, VIEW_SLOTS),
+    (IFACE_UNORDERED_ACCESS_VIEW, VIEW_SLOTS),
+    (IFACE_INPUT_LAYOUT, INPUT_LAYOUT_SLOTS),
+    (IFACE_VERTEX_SHADER, SHADER_SLOTS),
+    (IFACE_PIXEL_SHADER, SHADER_SLOTS),
+    (IFACE_GEOMETRY_SHADER, SHADER_SLOTS),
+    (IFACE_HULL_SHADER, SHADER_SLOTS),
+    (IFACE_DOMAIN_SHADER, SHADER_SLOTS),
+    (IFACE_COMPUTE_SHADER, SHADER_SLOTS),
+    (IFACE_BLEND_STATE, STATE_SLOTS),
+    (IFACE_DEPTH_STENCIL_STATE, STATE_SLOTS),
+    (IFACE_RASTERIZER_STATE, STATE_SLOTS),
+    (IFACE_SAMPLER_STATE, STATE_SLOTS),
+    (IFACE_QUERY, QUERY_SLOTS),
+    (IFACE_PREDICATE, QUERY_SLOTS),
+    (IFACE_COMMAND_LIST, COMMAND_LIST_SLOTS),
+    (IFACE_CLASS_LINKAGE, CLASS_LINKAGE_SLOTS),
+    (device::IFACE_DXGI_DEVICE, device::DXGI_DEVICE_SLOTS),
+];
+
+/// The vtable size of `iface`, or `None` for an id this module does not own.
+pub(crate) fn iface_slots(iface: u16) -> Option<u8> {
+    IFACE_SLOTS
+        .iter()
+        .find(|(entry, _)| *entry == iface)
+        .map(|(_, slots)| *slots)
+}
+
+/// Allocate a `d3d11.dll` COM object for `iface` and register its first
+/// reference.
+///
+/// `Ok(None)` when the guest heap refused the block, which the caller reports as
+/// `E_OUTOFMEMORY`.
+pub(crate) fn alloc_object(
+    ctx: &mut HandlerContext<'_>,
+    iface: u16,
+) -> Result<Option<u64>> {
+    let Some(slots) = iface_slots(iface) else {
+        return Ok(None);
+    };
+    let object = alloc_ext_com_object(&mut *ctx.engine, ctx.state, iface, slots)?;
+    if object == 0 {
+        return Ok(None);
+    }
+    Ok(Some(object))
+}
+
+/// Hand an allocated object to the guest through `out`.
+pub(crate) fn hand_out(
+    ctx: &mut HandlerContext<'_>,
+    object: Option<u64>,
+    out: u64,
+) -> Result<WinApiHandlerResult> {
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let Some(object) = object else {
+        return ctx.finish(E_OUTOFMEMORY);
+    };
+    crate::guest_memory::write_u64(&mut *ctx.engine, out, object)?;
+    ctx.finish(S_OK)
+}
+
+/// Split `"ID3D11_0100::Slot003"` into `(0x0100, 3)`.
+///
+/// The name shape is [`crate::fake_va::ext_com_method_name`]'s, so this is the
+/// inverse of the encoder rather than a second convention.
+pub(crate) fn parse_slot(name: &str) -> Option<(u16, u8)> {
+    let (prefix, rest) = name.split_once("::Slot")?;
+    let hex = prefix.strip_prefix("ID3D11_")?;
+    let iface = u16::from_str_radix(hex, 16).ok()?;
+    let slot = rest.parse::<u8>().ok()?;
+    Some((iface, slot))
+}
+
+/// The `IUnknown` and `ID3D11DeviceChild` slots every D3D11 object shares.
+///
+/// `Ok(None)` means "not one of those slots — the caller's own match decides".
+/// The interface id is only used to recognise the one cross-stack query a D3D11
+/// guest actually makes: `ID3D11Device::QueryInterface(IID_IDXGIDevice)`.
+pub(crate) fn dispatch_child_slots(
+    ctx: &mut HandlerContext<'_>,
+    slot: u8,
+    interface: u16,
+) -> Result<Option<WinApiHandlerResult>> {
+    let this = ctx.engine.read_rcx()?;
+    match slot {
+        // 0: QueryInterface(this, riid, ppvObject)
+        0 => {
+            let riid = ctx.engine.read_rdx()?;
+            let ppv = ctx.engine.read_r8()?;
+            if ppv == 0 {
+                return Ok(Some(ctx.finish(E_POINTER)?));
+            }
+            let mut iid = [0_u8; 16];
+            if riid != 0 {
+                crate::guest_memory::read_bytes(&mut *ctx.engine, riid, &mut iid)?;
+            }
+            // Every object answers `IUnknown`, and a device additionally answers
+            // `IDXGIDevice` with a device-façade object whose `GetAdapter` works.
+            // Any other IID is `E_NOINTERFACE`: WIE's tables are keyed by
+            // interface id, not by GUID, so claiming to answer an id it cannot
+            // name would hand the guest a pointer it cannot call.
+            let wants_unknown = riid == 0 || iid == crate::host_com::IID_IUNKNOWN;
+            if wants_unknown {
+                ctx.state.d3d11().add_ref(this);
+                crate::guest_memory::write_u64(&mut *ctx.engine, ppv, this)?;
+                return Ok(Some(ctx.finish(S_OK)?));
+            }
+            if interface == IFACE_DEVICE && iid == device::IID_IDXGI_DEVICE {
+                let object = device::create_dxgi_device(ctx)?;
+                return Ok(Some(hand_out(ctx, object, ppv)?));
+            }
+            crate::guest_memory::write_u64(&mut *ctx.engine, ppv, 0)?;
+            Ok(Some(ctx.finish(E_NOINTERFACE)?))
+        }
+        // 1: AddRef
+        1 => {
+            let refs = ctx.state.d3d11().add_ref(this);
+            Ok(Some(ctx.finish(u64::from(refs))?))
+        }
+        // 2: Release
+        2 => {
+            let refs = ctx.state.d3d11().release(this);
+            Ok(Some(ctx.finish(u64::from(refs))?))
+        }
+        // 3: GetDevice(this, ppDevice)
+        3 => {
+            let ppv = ctx.engine.read_rdx()?;
+            if ppv == 0 {
+                return Ok(Some(ctx.finish(E_POINTER)?));
+            }
+            let device = ctx.state.d3d11().device_of(this);
+            crate::guest_memory::write_u64(&mut *ctx.engine, ppv, device)?;
+            Ok(Some(ctx.finish(S_OK)?))
+        }
+        // 4: GetPrivateData — nothing in WIE stores a private-data blob.
+        4 => Ok(Some(ctx.finish(DXGI_ERROR_INVALID_CALL)?)),
+        // 5: SetPrivateData, 6: SetPrivateDataInterface — accepted and dropped.
+        5 | 6 => Ok(Some(ctx.finish(S_OK)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Dispatch a `d3d11.dll` name.
+///
+/// Handles both shapes a guest reaches this module through: an export name, and
+/// an extended-COM vtable slot (whose name `wie-runtime` builds from the stop
+/// address, so it never appears in an import table).
+pub fn dispatch_d3d11(
+    ctx: &mut HandlerContext<'_>,
+    name: &str,
+) -> Result<Option<WinApiHandlerResult>> {
+    let Some((iface, slot)) = parse_slot(name) else {
+        return dispatch_export(ctx, name);
+    };
+    if !(EXT_COM_D3D11_BASE..=0x01FF).contains(&iface) {
+        // Another stack's interface: report "not here" so the runtime names the
+        // DLL that owns it instead of dispatching a call to nothing.
+        return Ok(None);
+    }
+    let result = match iface {
+        IFACE_DEVICE => device::dispatch_device(ctx, slot)?,
+        IFACE_DEVICE_CONTEXT => context::dispatch_context(ctx, slot)?,
+        IFACE_COMMAND_LIST => context::dispatch_command_list(ctx, slot)?,
+        _ if device::IFACE_DXGI_DEVICE == iface => device::dispatch_dxgi_device(ctx, slot)?,
+        _ => {
+            let Some(result) = dispatch_child_slots(ctx, slot, iface)? else {
+                let object = device::dispatch_object(ctx, iface, slot)?;
+                return Ok(Some(object));
+            };
+            result
+        }
+    };
+    Ok(Some(result))
+}
+
+crate::soft_dispatch::soft_exports! {
+    ("d3d11createdevice", handle_create_device),
+    ("d3d11createdeviceandswapchain", handle_create_device_and_swap_chain),
+    ("d3d11corecreatedevice", handle_core_create_device),
+    ("d3d11corecreatelayereddevice", handle_core_create_layered_device),
+    ("d3d11coregetlayereddevicesize", handle_core_get_layered_device_size),
+    ("d3d11coreregisterlayers", handle_core_register_layers),
+    ("d3d11on12createdevice", handle_d3d11_on_12_create_device),
+    ("createdirect3d11devicefromdxgidevice", handle_create_d3d11_device_from_dxgi_device),
+    ("createdirect3d11surfacefromdxgisurface", handle_create_d3d11_surface_from_dxgi_surface),
+}
+
+/// Read a guest argument by index, checked through the one place that knows the
+/// Win64 argument layout.
+pub(crate) fn argument(ctx: &mut HandlerContext<'_>, index: usize) -> Result<u64> {
+    let register = match index {
+        0 => ArgReg::Rcx,
+        1 => ArgReg::Rdx,
+        2 => ArgReg::R8,
+        _ => ArgReg::R9,
+    };
+    if index < 4 {
+        return read_arg(&mut *ctx.engine, register, "d3d11");
+    }
+    crate::win64_args::arg(&mut *ctx.engine, index)
+}
+
+/// Dispatch one of `d3d11.dll`'s exports, or `Ok(None)` for a name this module
+/// does not answer.
+fn dispatch_export(
+    ctx: &mut HandlerContext<'_>,
+    name: &str,
+) -> Result<Option<WinApiHandlerResult>> {
+    let folded = name.to_ascii_lowercase();
+    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, folded.as_str())
+}

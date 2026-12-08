@@ -1,0 +1,622 @@
+//! Tests for the `d3d11.dll` layer: device and resource creation, `Map`/`Unmap`,
+//! DXBC shader creation, the GPU replay (clear, draw, dispatch), and deferred
+//! command lists.
+//!
+//! The handler-level tests drive `dispatch_d3d11` with the guest registers a
+//! Win64 call would carry, exactly as `wie-runtime` does, so the argument
+//! decoding, the extended-COM routing and the return value are all under test.
+//! The GPU assertions are skipped when the host has no Metal device: on such a
+//! host the layer still answers every call, it simply drops the draws, which is
+//! the documented headless behaviour.
+
+use wie_cpu::{CpuEngine, IcedCpu};
+
+use super::state::ResourceKind;
+use super::test_blob;
+use super::*;
+use crate::WinApiState;
+use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+
+/// Guest scratch area, above the fixture heap window (`0x2000..0x10000`) and
+/// inside the fixture's mapped pages.
+const SCRATCH: u64 = 0x1_0000;
+/// The handler-entry `RSP` `crate::test_support` seeds.
+const STACK_TOP: u64 = 0x100_FF00;
+/// Offset of the first stack-passed argument from `RSP` at handler entry.
+const FIRST_STACK_ARG: u64 = 0x28;
+/// The guest-heap control block's address, whose first qword is the bump cursor.
+const HEAP_CTRL: u64 = 0x2000;
+
+/// A test fixture: an engine with a stack, guest pages, a seeded heap cursor, and
+/// the matching state.
+struct Fixture {
+    engine: IcedCpu,
+    state: WinApiState,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut engine = test_engine();
+        engine
+            .mem_write(HEAP_CTRL, &HEAP_CTRL.to_le_bytes())
+            .expect("seed the heap bump cursor");
+        Self {
+            engine,
+            state: test_state_with_bump_heap(),
+        }
+    }
+
+    /// Dispatch one name with `args` in the Win64 argument locations.
+    fn call(&mut self, name: &str, args: &[u64]) -> u64 {
+        let register = |index: usize| args.get(index).copied().unwrap_or(0);
+        self.engine.write_rcx(register(0)).expect("write rcx");
+        self.engine.write_rdx(register(1)).expect("write rdx");
+        self.engine.write_r8(register(2)).expect("write r8");
+        self.engine.write_r9(register(3)).expect("write r9");
+        self.engine.write_rsp(STACK_TOP).expect("reset rsp");
+        self.engine
+            .mem_write(STACK_TOP, &0_u64.to_le_bytes())
+            .expect("write the return address");
+        for (spilled, value) in args.iter().skip(4).enumerate() {
+            let address = STACK_TOP + FIRST_STACK_ARG + (spilled as u64) * 8;
+            self.engine
+                .mem_write(address, &value.to_le_bytes())
+                .expect("write a spilled argument");
+        }
+        dispatch_d3d11(
+            &mut HandlerContext::new(&mut self.engine, test_environment(), &mut self.state),
+            name,
+        )
+        .unwrap_or_else(|error| panic!("dispatch {name}: {error}"))
+        .unwrap_or_else(|| panic!("handler {name} is missing"))
+        .return_value
+    }
+
+    fn write_u32(&mut self, address: u64, value: u32) {
+        self.engine
+            .mem_write(address, &value.to_le_bytes())
+            .expect("write u32");
+    }
+
+    fn write_u64(&mut self, address: u64, value: u64) {
+        self.engine
+            .mem_write(address, &value.to_le_bytes())
+            .expect("write u64");
+    }
+
+    fn read_u64(&mut self, address: u64) -> u64 {
+        let mut bytes = [0_u8; 8];
+        self.engine.mem_read(address, &mut bytes).expect("read u64");
+        u64::from_le_bytes(bytes)
+    }
+
+    #[allow(dead_code)]
+    fn read_bytes(&mut self, address: u64, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0_u8; len];
+        self.engine
+            .mem_read(address, &mut bytes)
+            .expect("read bytes");
+        bytes
+    }
+
+    /// `D3D11CreateDevice`, returning `(device, context)`.
+    fn create_device(&mut self) -> (u64, u64) {
+        let levels = SCRATCH + 0x100;
+        self.write_u32(levels, FEATURE_LEVEL_11_0);
+        let status = self.call(
+            "d3d11createdevice",
+            &[0, 1, 0, 0, levels, 1, u64::from(SDK_VERSION), SCRATCH, SCRATCH + 8, SCRATCH + 16],
+        );
+        assert_eq!(status, S_OK, "D3D11CreateDevice must succeed");
+        let level = {
+            let mut bytes = [0_u8; 4];
+            self.engine
+                .mem_read(SCRATCH + 8, &mut bytes)
+                .expect("read the feature level");
+            u32::from_le_bytes(bytes)
+        };
+        assert_eq!(level, FEATURE_LEVEL_11_0, "the requested level is reported");
+        (self.read_u64(SCRATCH), self.read_u64(SCRATCH + 16))
+    }
+
+    /// A buffer object, optionally carried into being by initial data.
+    fn create_buffer(&mut self, bytes: u32, bind: u32, initial: Option<&[u8]>) -> u64 {
+        let desc = SCRATCH + 0x200;
+        self.write_u32(desc, bytes);
+        self.write_u32(desc + 4, USAGE_DEFAULT);
+        self.write_u32(desc + 8, bind);
+        self.write_u32(desc + 12, 0);
+        self.write_u32(desc + 16, 0);
+        self.write_u32(desc + 20, 0);
+        let data = SCRATCH + 0x300;
+        let initial_block = match initial {
+            Some(contents) => {
+                self.engine
+                    .mem_write(data, contents)
+                    .expect("write the initial data");
+                let block = SCRATCH + 0x400;
+                self.write_u64(block, data);
+                self.write_u32(block + 8, 0);
+                self.write_u32(block + 12, 0);
+                block
+            }
+            None => 0,
+        };
+        let (device, _) = (self.read_u64(SCRATCH), 0);
+        let status = self.call(
+            "ID3D11_0100::Slot003",
+            &[device, desc, initial_block, SCRATCH + 0x18],
+        );
+        assert_eq!(status, S_OK, "CreateBuffer must succeed");
+        self.read_u64(SCRATCH + 0x18)
+    }
+
+    /// A render-target-capable 2D texture, returning its object.
+    fn create_render_target_texture(&mut self, width: u32, height: u32) -> u64 {
+        let desc = SCRATCH + 0x500;
+        self.write_u32(desc, width);
+        self.write_u32(desc + 4, height);
+        self.write_u32(desc + 8, 1);
+        self.write_u32(desc + 12, 1);
+        self.write_u32(desc + 16, FORMAT_R8G8B8A8_UNORM);
+        self.write_u32(desc + 20, 1);
+        self.write_u32(desc + 24, 0);
+        self.write_u32(desc + 28, USAGE_DEFAULT);
+        // D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE.
+        self.write_u32(desc + 32, 0x20 | 0x08);
+        self.write_u32(desc + 36, 0);
+        self.write_u32(desc + 40, 0);
+        let device = self.read_u64(SCRATCH);
+        let status = self.call("ID3D11_0100::Slot005", &[device, desc, 0, SCRATCH + 0x18]);
+        assert_eq!(status, S_OK, "CreateTexture2D must succeed");
+        self.read_u64(SCRATCH + 0x18)
+    }
+}
+
+/// `DXGI_FORMAT_R8G8B8A8_UNORM`.
+const FORMAT_R8G8B8A8_UNORM: u32 = 28;
+/// `D3D11_BIND_CONSTANT_BUFFER`.
+const BIND_CONSTANT_BUFFER: u32 = 0x04;
+
+#[test]
+fn device_creation_answers_a_feature_level_and_an_immediate_context() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    assert_ne!(device, 0, "the device object is handed out");
+    assert_ne!(context, 0, "the immediate context is handed out");
+    // GetFeatureLevel.
+    let level = fixture.call("ID3D11_0100::Slot037", &[device]);
+    assert_eq!(level, u64::from(FEATURE_LEVEL_11_0));
+    // GetImmediateContext returns the same context the creation call made.
+    let status = fixture.call("ID3D11_0100::Slot040", &[device, SCRATCH + 0x20]);
+    assert_eq!(status, S_OK);
+    assert_eq!(fixture.read_u64(SCRATCH + 0x20), context);
+    // A device with no adapter still reports the 11_1 feature level.
+    assert_eq!(FEATURE_LEVEL, FEATURE_LEVEL_11_1);
+}
+
+#[test]
+fn device_creation_rejects_a_wrong_sdk_version() {
+    let mut fixture = Fixture::new();
+    let status = fixture.call(
+        "d3d11createdevice",
+        &[0, 1, 0, 0, 0, 0, 99, SCRATCH, SCRATCH + 8, SCRATCH + 16],
+    );
+    assert_eq!(status, E_INVALIDARG, "the SDK version is checked");
+}
+
+#[test]
+fn buffer_creation_carries_the_guest_bytes_into_the_mirror() {
+    let mut fixture = Fixture::new();
+    fixture.create_device();
+    let contents = [1_u8, 2, 3, 4, 5, 6, 7, 8];
+    let buffer = fixture.create_buffer(8, 0, Some(&contents));
+    assert_ne!(buffer, 0);
+    let record = fixture
+        .state
+        .d3d11()
+        .resource(buffer)
+        .expect("the buffer record");
+    assert_eq!(record.kind, ResourceKind::Buffer);
+    assert_eq!(record.width, 8);
+    assert_eq!(record.bytes, contents, "the initial data reached the mirror");
+}
+
+#[test]
+fn map_and_unmap_round_trip_through_the_guest_block() {
+    let mut fixture = Fixture::new();
+    fixture.create_device();
+    let buffer = fixture.create_buffer(16, 0, None);
+    let context = fixture.read_u64(SCRATCH + 16);
+    // D3D11_MAP_WRITE (2): a writable mapping.
+    let status = fixture.call(
+        "ID3D11_0101::Slot014",
+        &[context, buffer, 0, 2, SCRATCH + 0x600],
+    );
+    assert_eq!(status, S_OK, "Map must succeed");
+    let block = fixture.read_u64(SCRATCH + 0x600);
+    assert_ne!(block, 0, "Map hands out a guest block");
+    let pitch = {
+        let mut bytes = [0_u8; 4];
+        fixture
+            .engine
+            .mem_read(SCRATCH + 0x600 + 8, &mut bytes)
+            .expect("read the row pitch");
+        u32::from_le_bytes(bytes)
+    };
+    assert_eq!(pitch, 16, "a buffer's row pitch is its byte width");
+    // The guest writes through the pointer, then unmaps.
+    fixture
+        .engine
+        .mem_write(block, &[0xAA_u8; 16])
+        .expect("write through the mapped pointer");
+    let status = fixture.call("ID3D11_0101::Slot015", &[context, buffer, 0]);
+    assert_eq!(status, S_OK, "Unmap must succeed");
+    let bytes = fixture
+        .state
+        .d3d11()
+        .resource(buffer)
+        .map(|record| record.bytes.clone())
+        .expect("the buffer record");
+    assert_eq!(bytes, [0xAA_u8; 16], "Unmap copied the guest block back");
+}
+
+#[test]
+fn update_subresource_writes_the_mirror() {
+    let mut fixture = Fixture::new();
+    fixture.create_device();
+    let buffer = fixture.create_buffer(8, 0, None);
+    let source = SCRATCH + 0x700;
+    fixture
+        .engine
+        .mem_write(source, &[9_u8; 8])
+        .expect("write the update source");
+    let context = fixture.read_u64(SCRATCH + 16);
+    // UpdateSubresource(resource, 0, data, row_pitch, depth_pitch).
+    let status = fixture.call(
+        "ID3D11_0101::Slot048",
+        &[context, buffer, 0, source, 8, 8],
+    );
+    assert_eq!(status, S_OK);
+    let bytes = fixture
+        .state
+        .d3d11()
+        .resource(buffer)
+        .map(|record| record.bytes.clone())
+        .expect("the buffer record");
+    assert_eq!(bytes, [9_u8; 8]);
+}
+
+#[test]
+fn a_dxbc_vertex_shader_is_translated_at_creation() {
+    let mut fixture = Fixture::new();
+    let (device, _) = fixture.create_device();
+    let bytecode = test_blob::vertex_shader();
+    let address = SCRATCH + 0x800;
+    fixture
+        .engine
+        .mem_write(address, &bytecode)
+        .expect("write the shader bytecode");
+    // CreateVertexShader(bytecode, length, linkage, out) — argument 3 is R9.
+    let status = fixture.call(
+        "ID3D11_0100::Slot012",
+        &[device, address, bytecode.len() as u64, 0, 0, SCRATCH + 0x18],
+    );
+    assert_eq!(status, S_OK, "CreateVertexShader must succeed");
+    let shader = fixture.read_u64(SCRATCH + 0x18);
+    let program = fixture
+        .state
+        .d3d11()
+        .shader(shader)
+        .and_then(|record| record.program.as_ref())
+        .expect("the vertex shader translated to Metal source");
+    assert!(
+        program.msl_source.contains("vertex"),
+        "the translated source declares a vertex function"
+    );
+    assert!(
+        program
+            .bindings
+            .constant_buffers
+            .iter()
+            .any(|entry| entry.register == 0),
+        "cb0 is bound at the Metal slot the replay uses"
+    );
+}
+
+#[test]
+fn a_refused_shader_still_creates_an_object() {
+    let mut fixture = Fixture::new();
+    let (device, _) = fixture.create_device();
+    // Not a DXBC container: the front end refuses it, and the object exists so
+    // the guest's `Release` bookkeeping still balances.
+    let garbage = [0x11_u8; 32];
+    let address = SCRATCH + 0x900;
+    fixture
+        .engine
+        .mem_write(address, &garbage)
+        .expect("write the garbage bytecode");
+    let status = fixture.call(
+        "ID3D11_0100::Slot012",
+        &[device, address, garbage.len() as u64, 0, 0, SCRATCH + 0x18],
+    );
+    assert_eq!(status, S_OK);
+    let shader = fixture.read_u64(SCRATCH + 0x18);
+    let record = fixture
+        .state
+        .d3d11()
+        .shader(shader)
+        .expect("the shader object exists");
+    assert!(record.program.is_none(), "the refusal is recorded, not hidden");
+}
+
+#[test]
+fn clear_draw_and_dispatch_reach_the_gpu_replay() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let target = fixture.create_render_target_texture(64, 64);
+    // CreateRenderTargetView(resource, NULL desc, out).
+    let status = fixture.call("ID3D11_0100::Slot009", &[device, target, 0, SCRATCH + 0x28]);
+    assert_eq!(status, S_OK, "CreateRenderTargetView must succeed");
+    let view = fixture.read_u64(SCRATCH + 0x28);
+    // A vertex shader, a pixel shader and an input layout for the draw.
+    let vertex = test_blob::vertex_shader();
+    let pixel = test_blob::pixel_shader();
+    let vertex_address = SCRATCH + 0xA00;
+    let pixel_address = SCRATCH + 0xC00;
+    fixture
+        .engine
+        .mem_write(vertex_address, &vertex)
+        .expect("write the vertex bytecode");
+    fixture
+        .engine
+        .mem_write(pixel_address, &pixel)
+        .expect("write the pixel bytecode");
+    let status = fixture.call(
+        "ID3D11_0100::Slot012",
+        &[device, vertex_address, vertex.len() as u64, 0, 0, SCRATCH + 0x30],
+    );
+    assert_eq!(status, S_OK);
+    let status = fixture.call(
+        "ID3D11_0100::Slot015",
+        &[device, pixel_address, pixel.len() as u64, 0, 0, SCRATCH + 0x38],
+    );
+    assert_eq!(status, S_OK);
+    let vertex_shader = fixture.read_u64(SCRATCH + 0x30);
+    let pixel_shader = fixture.read_u64(SCRATCH + 0x38);
+    // An input layout: one R32G32B32_FLOAT POSITION at slot 0, offset 0.
+    let elements = SCRATCH + 0xE00;
+    let semantic = SCRATCH + 0xE80;
+    fixture
+        .engine
+        .mem_write(semantic, b"POSITION\0")
+        .expect("write the semantic");
+    fixture.write_u64(elements, semantic);
+    fixture.write_u32(elements + 8, 0);
+    fixture.write_u32(elements + 12, 6);
+    fixture.write_u32(elements + 16, 0);
+    fixture.write_u32(elements + 20, 0);
+    fixture.write_u32(elements + 24, 0);
+    fixture.write_u32(elements + 28, 0);
+    let status = fixture.call(
+        "ID3D11_0100::Slot011",
+        &[device, elements, 1, vertex_address, vertex.len() as u64, SCRATCH + 0x40],
+    );
+    assert_eq!(status, S_OK, "CreateInputLayout must succeed");
+    let layout = fixture.read_u64(SCRATCH + 0x40);
+    // Three float3 vertices, and a constant buffer for cb0.
+    let vertices: [f32; 9] = [0.0, 0.5, 0.0, 0.5, -0.5, 0.0, -0.5, -0.5, 0.0];
+    let mut vertex_bytes = Vec::new();
+    for value in vertices {
+        vertex_bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let vertex_buffer = fixture.create_buffer(36, 0, Some(&vertex_bytes));
+    let constant_buffer = fixture.create_buffer(64, BIND_CONSTANT_BUFFER, None);
+    // Bind the pipeline state.
+    fixture.call("ID3D11_0101::Slot017", &[context, layout]);
+    let strides = SCRATCH + 0xF00;
+    let offsets = SCRATCH + 0xF08;
+    fixture.write_u32(strides, 12);
+    fixture.write_u32(offsets, 0);
+    let buffers = SCRATCH + 0xF10;
+    fixture.write_u64(buffers, vertex_buffer);
+    fixture.call("ID3D11_0101::Slot018", &[context, 0, 1, buffers, strides, offsets]);
+    fixture.call("ID3D11_0101::Slot024", &[context, 4]);
+    fixture.call("ID3D11_0101::Slot011", &[context, vertex_shader]);
+    fixture.call("ID3D11_0101::Slot009", &[context, pixel_shader]);
+    let cbuffers = SCRATCH + 0xF20;
+    fixture.write_u64(cbuffers, constant_buffer);
+    fixture.call("ID3D11_0101::Slot007", &[context, 0, 1, cbuffers]);
+    fixture.call("ID3D11_0101::Slot016", &[context, 0, 1, cbuffers]);
+    fixture.write_u64(SCRATCH + 0xF30, view);
+    fixture.call("ID3D11_0101::Slot033", &[context, 1, SCRATCH + 0xF30, 0]);
+    // A viewport covering the target, then a clear and a draw.
+    let viewport = SCRATCH + 0xF40;
+    fixture.write_u32(viewport, 0);
+    fixture.write_u32(viewport + 4, 0);
+    fixture.write_u32(viewport + 8, 64);
+    fixture.write_u32(viewport + 12, 64);
+    fixture.write_u32(viewport + 16, 0);
+    fixture.write_u32(viewport + 20, 0x3F80_0000);
+    fixture.call("ID3D11_0101::Slot044", &[context, 1, viewport]);
+    let colour = SCRATCH + 0xF60;
+    fixture.write_u32(colour, 0);
+    fixture.write_u32(colour + 4, 0);
+    fixture.write_u32(colour + 8, 0x3F80_0000);
+    fixture.write_u32(colour + 12, 0x3F80_0000);
+    assert_eq!(fixture.call("ID3D11_0101::Slot050", &[context, view, colour]), 0);
+    assert_eq!(
+        fixture.call("ID3D11_0101::Slot013", &[context, 3, 0]),
+        0,
+        "Draw must succeed"
+    );
+    // The replay compiled one pipeline for the draw.
+    if crate::gpu::gpu_device_created() {
+        let renderer = fixture
+            .state
+            .d3d11()
+            .take_renderer()
+            .expect("the GPU replay exists after a draw");
+        assert!(
+            renderer.pipeline_count() >= 1,
+            "the draw compiled a render pipeline"
+        );
+        fixture.state.d3d11().restore_renderer(renderer);
+    }
+    // A compute dispatch on the same context.
+    let compute = test_blob::compute_shader();
+    let compute_address = SCRATCH + 0x1000;
+    fixture
+        .engine
+        .mem_write(compute_address, &compute)
+        .expect("write the compute bytecode");
+    let status = fixture.call(
+        "ID3D11_0100::Slot018",
+        &[device, compute_address, compute.len() as u64, 0, 0, SCRATCH + 0x48],
+    );
+    assert_eq!(status, S_OK, "CreateComputeShader must succeed");
+    let compute_shader = fixture.read_u64(SCRATCH + 0x48);
+    assert_eq!(
+        fixture.call("ID3D11_0101::Slot067", &[context, compute_shader]),
+        0
+    );
+    // The `dcl_thread_group 8, 8, 1` size survives translation.
+    let threads = fixture
+        .state
+        .d3d11()
+        .shader(compute_shader)
+        .and_then(|record| record.threads_per_group);
+    assert_eq!(threads, Some((8, 8, 1)));
+    assert_eq!(fixture.call("ID3D11_0101::Slot041", &[context, 2, 2, 1]), 0);
+}
+
+#[test]
+fn a_deferred_context_records_until_execute_command_list() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let target = fixture.create_render_target_texture(32, 32);
+    fixture.call("ID3D11_0100::Slot009", &[device, target, 0, SCRATCH + 0x28]);
+    let view = fixture.read_u64(SCRATCH + 0x28);
+    // CreateDeferredContext(0, out).
+    let status = fixture.call("ID3D11_0100::Slot027", &[device, 0, SCRATCH + 0x50]);
+    assert_eq!(status, S_OK, "CreateDeferredContext must succeed");
+    let deferred = fixture.read_u64(SCRATCH + 0x50);
+    let colour = SCRATCH + 0x60;
+    fixture.write_u32(colour, 0);
+    fixture.write_u32(colour + 4, 0x3F80_0000);
+    fixture.write_u32(colour + 8, 0);
+    fixture.write_u32(colour + 12, 0x3F80_0000);
+    // Clear on the deferred context: recorded, not submitted.
+    assert_eq!(fixture.call("ID3D11_0101::Slot050", &[deferred, view, colour]), 0);
+    let recorded = fixture
+        .state
+        .d3d11()
+        .context(deferred)
+        .map(|record| record.recorded.len());
+    assert_eq!(recorded, Some(1), "the clear was recorded, not submitted");
+    assert!(
+        fixture.state.d3d11().take_renderer().is_none(),
+        "a deferred clear reaches no GPU"
+    );
+    // FinishCommandList(RestoreDeferredContextState, out).
+    assert_eq!(fixture.call("ID3D11_0101::Slot106", &[deferred, 0, SCRATCH + 0x58]), 0);
+    let list = fixture.read_u64(SCRATCH + 0x58);
+    assert_ne!(list, 0, "a command list object is handed out");
+    assert!(
+        fixture
+            .state
+            .d3d11()
+            .command_list(list)
+            .is_some_and(|commands| commands.len() == 1),
+        "the list holds the recorded clear"
+    );
+    // ExecuteCommandList on the immediate context submits it.
+    assert_eq!(fixture.call("ID3D11_0101::Slot058", &[context, list, 1]), 0);
+    if crate::gpu::gpu_device_created() {
+        assert!(
+            fixture.state.d3d11().take_renderer().is_some(),
+            "executing the list reached the GPU replay"
+        );
+    }
+}
+
+#[test]
+fn check_format_support_answers_the_formats_the_factories_accept() {
+    let mut fixture = Fixture::new();
+    let (device, _) = fixture.create_device();
+    let status = fixture.call(
+        "ID3D11_0100::Slot029",
+        &[device, u64::from(FORMAT_R8G8B8A8_UNORM), SCRATCH + 0x20],
+    );
+    assert_eq!(status, S_OK);
+    let support = {
+        let mut bytes = [0_u8; 4];
+        fixture
+            .engine
+            .mem_read(SCRATCH + 0x20, &mut bytes)
+            .expect("read the support flags");
+        u32::from_le_bytes(bytes)
+    };
+    assert!(support & 0x20 != 0, "the format is a render target");
+    // A format WIE does not model is an invalid argument, not a lie.
+    let status = fixture.call(
+        "ID3D11_0100::Slot029",
+        &[device, 0xDEAD, SCRATCH + 0x20],
+    );
+    assert_eq!(status, E_INVALIDARG);
+}
+
+#[test]
+fn the_export_census_and_the_slot_table_agree() {
+    let expected: &[&str] = &[
+        "d3d11createdevice",
+        "d3d11createdeviceandswapchain",
+        "d3d11corecreatedevice",
+        "d3d11corecreatelayereddevice",
+        "d3d11coregetlayereddevicesize",
+        "d3d11coreregisterlayers",
+        "d3d11on12createdevice",
+        "createdirect3d11devicefromdxgidevice",
+        "createdirect3d11surfacefromdxgisurface",
+    ];
+    assert_eq!(EXPORTS, expected);
+    for (iface, slots) in IFACE_SLOTS {
+        assert!(*slots >= 3, "every vtable answers the three IUnknown slots");
+        assert!(
+            (crate::fake_va::EXT_COM_D3D11_BASE..=0x01FF).contains(iface),
+            "interface {iface:#06x} rides the D3D11 extended-COM block"
+        );
+        // The router must know the interface and name it.
+        assert!(crate::fake_va::ext_com_method_name(*iface, 3).is_some());
+    }
+    assert_eq!(parse_slot("ID3D11_0100::Slot003"), Some((IFACE_DEVICE, 3)));
+    assert_eq!(parse_slot("ID3D11_9999::Slot003"), Some((0x9999, 3)));
+    assert_eq!(parse_slot("createdevice"), None);
+}
+
+#[test]
+fn a_device_query_interfaces_idxgidevice() {
+    let mut fixture = Fixture::new();
+    let (device, _) = fixture.create_device();
+    let iid = SCRATCH + 0x80;
+    fixture
+        .engine
+        .mem_write(iid, &super::device::IID_IDXGI_DEVICE)
+        .expect("write IID_IDXGIDevice");
+    let status = fixture.call("ID3D11_0100::Slot000", &[device, iid, SCRATCH + 0x88]);
+    assert_eq!(status, S_OK, "a device answers QueryInterface(IDXGIDevice)");
+    let dxgi_device = fixture.read_u64(SCRATCH + 0x88);
+    assert_ne!(dxgi_device, 0);
+    // Its GetAdapter hands out an adapter object.
+    let status = fixture.call("ID3D11_0119::Slot007", &[dxgi_device, SCRATCH + 0x90]);
+    assert_eq!(status, S_OK);
+    assert_ne!(fixture.read_u64(SCRATCH + 0x90), 0);
+    // An IID the module cannot name is refused rather than faked.
+    fixture
+        .engine
+        .mem_write(iid, &[0x5A_u8; 16])
+        .expect("write an unknown IID");
+    let status = fixture.call("ID3D11_0100::Slot000", &[device, iid, SCRATCH + 0x98]);
+    assert_eq!(status, E_NOINTERFACE);
+    assert_eq!(fixture.read_u64(SCRATCH + 0x98), 0);
+}

@@ -240,6 +240,11 @@ fn dispatch_soft(
         // `d2d1` is one entry point for both its twelve exports and its
         // `ID2D1_*` vtable slots; the census only carries the exports.
         "d2d1.dll" => e(crate::d2d1::dispatch_d2d1(ctx, name)),
+        // The D3D11 stack and the D3D10 façade over it. Their vtable slots are
+        // not in any census (they are not exports), so only the export names
+        // arrive here.
+        "d3d11.dll" => e(crate::d3d11::dispatch_d3d11(ctx, name)),
+        "d3d10.dll" | "d3d10_1.dll" | "d3d10core.dll" => e(crate::d3d10::dispatch_d3d10(ctx, name)),
         "winmm.dll" => e(crate::winmm::dispatch_winmm_extra(ctx, name)),
         "advapi32.dll" => e(crate::advapi32::dispatch_advapi32_extra(ctx, name)),
         "ws2_32.dll" => e(crate::ws2_32::dispatch_ws2(ctx, name)),

@@ -117,6 +117,10 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "fusion.dll"
             | "winmm.dll"
             | "d3d9.dll"
+            | "d3d11.dll"
+            | "d3d10.dll"
+            | "d3d10_1.dll"
+            | "d3d10core.dll"
             | "shlwapi.dll"
             | "version.dll"
             | "ws2_32.dll"
@@ -411,6 +415,8 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "opencl.dll" => crate::opencl::EXPORTS.contains(&n),
         lib if lib.starts_with("d3dcompiler_") => crate::d3dcompiler::EXPORTS.contains(&n),
         "dxgi.dll" => crate::dxgi::EXPORTS.contains(&n),
+        "d3d11.dll" => crate::d3d11::EXPORTS.contains(&n),
+        "d3d10.dll" | "d3d10_1.dll" | "d3d10core.dll" => crate::d3d10::EXPORTS.contains(&n),
         "dwrite.dll" => crate::dwrite::EXPORTS.contains(&n),
         "d2d1.dll" => crate::d2d1::EXPORTS.contains(&n),
         lib if lib.starts_with("xaudio2_")
@@ -447,6 +453,10 @@ pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
     ("mscorwks.dll", crate::clr::RUNTIME_EXPORTS),
     ("clr.dll", crate::clr::RUNTIME_EXPORTS),
     ("fusion.dll", crate::clr::FUSION_EXPORTS),
+    ("d3d11.dll", crate::d3d11::EXPORTS),
+    ("d3d10.dll", crate::d3d10::EXPORTS),
+    ("d3d10_1.dll", crate::d3d10::EXPORTS),
+    ("d3d10core.dll", crate::d3d10::EXPORTS),
     ("winmm.dll", crate::winmm::EXPORTS),
     ("advapi32.dll", crate::advapi32::EXPORTS),
     ("kernel32.dll", crate::kernel32::EXPORTS),

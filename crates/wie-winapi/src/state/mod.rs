@@ -222,6 +222,11 @@ pub enum DllId {
     /// D3D12 objects, descriptors, pipelines and recorded command lists
     /// (`d3d12.dll`, `d3d12core.dll`).
     D3D12,
+    /// Direct3D 11 device/resource/context COM tables (`d3d11.dll`).
+    D3D11,
+    /// Direct3D 10 / 10.1 device facade over D3D11 (`d3d10.dll`,
+    /// `d3d10_1.dll`, `d3d10core.dll`).
+    D3D10,
 }
 
 impl DllId {
@@ -309,6 +314,8 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Winrt => (36, "winrt"),
         DllId::D3D12 => (37, "d3d12"),
         DllId::D2D1 => (38, "d2d1"),
+        DllId::D3D11 => (39, "d3d11"),
+        DllId::D3D10 => (40, "d3d10"),
     }
 }
 
@@ -958,6 +965,26 @@ impl WinApiState {
     pub fn winrt(&mut self) -> &mut crate::winrt::WinrtState {
         self.dll_states
             .get_or_init::<crate::winrt::WinrtState>(DllId::Winrt)
+    }
+
+    /// Mutable access to Direct3D 11 state (`d3d11.dll`).
+    pub fn d3d11(&mut self) -> &mut crate::d3d11::D3d11State {
+        self.dll_states
+            .get_or_init::<crate::d3d11::D3d11State>(DllId::D3D11)
+    }
+
+    /// Direct3D 11 state when the guest already created a device, without
+    /// creating the slot — the probe a boundary uses when it must not allocate.
+    pub fn try_d3d11(&mut self) -> Option<&mut crate::d3d11::D3d11State> {
+        self.dll_states
+            .get_mut::<crate::d3d11::D3d11State>(DllId::D3D11)
+    }
+
+    /// Mutable access to Direct3D 10 state (`d3d10.dll` / `d3d10_1.dll` /
+    /// `d3d10core.dll`).
+    pub fn d3d10(&mut self) -> &mut crate::d3d10::D3d10State {
+        self.dll_states
+            .get_or_init::<crate::d3d10::D3d10State>(DllId::D3D10)
     }
 
     /// Mutable access to DirectComposition visual tree state (`dcomp.dll`).

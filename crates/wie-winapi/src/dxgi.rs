@@ -43,6 +43,8 @@ use crate::guest_memory::{
 use crate::guest_string::write_utf16_c_string;
 use crate::host_com::{IID_IUNKNOWN, alloc_host_com_object, parse_com_slot};
 use crate::kernel32::low_u32;
+use crate::gpu::{RenderTarget, shared_gpu};
+use crate::WinApiState;
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -458,6 +460,13 @@ impl SurfaceRecord {
 pub struct DxgiState {
     refcounts: HashMap<u64, u32>,
     swap_chains: HashMap<u64, SwapChainRecord>,
+    /// The offscreen render target each swap chain presents from.
+    ///
+    /// A chain owns one [`crate::gpu::RenderTarget`] created the first time a
+    /// guest asks for a buffer (or presents), at the chain's own size; a resize
+    /// replaces it. `None` on a host with no Metal device, which is what makes
+    /// `Present` fall back to counting frames without publishing one.
+    swap_chain_targets: HashMap<u64, std::sync::Arc<RenderTarget>>,
     surfaces: HashMap<u64, SurfaceRecord>,
     /// `MakeWindowAssociation`'s `HWND`, reported back by `GetWindowAssociation`.
     window_association: u64,
@@ -485,6 +494,7 @@ impl DxgiState {
             // can no longer reach the object, so its rectangle and its mapped
             // block are dead weight.
             self.swap_chains.remove(&object);
+            self.swap_chain_targets.remove(&object);
             self.surfaces.remove(&object);
         }
         left
@@ -1349,6 +1359,150 @@ fn dispatch_output(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
     }
 }
 
+// ── Rendering and presentation ─────────────────────────────────────────────
+//
+// A swap chain owns an offscreen target (`crate::gpu::RenderTarget`) created at
+// its own size. `GetBuffer` hands out a D3D11 texture viewed onto that target
+// when the guest asks for one, so a D3D11 device can create a render-target
+// view on the backbuffer and draw the frame `Present` publishes; a guest that
+// asks for an `IDXGISurface` gets the CPU-mappable surface it always did.
+//
+// `Present` publishes the target's finished surface through `crate::present`:
+// the host presenter sets that `IOSurface` as its layer's contents with no CPU
+// copy, and the frame-capture hash reads it back only when it needs bytes.
+
+/// Test hook (and the type of `ID3D11Texture2D`) = `{6F15AAF2-D208-4E89-9AB4-489535D34F9C}`.
+///
+/// A `GUID` in memory is `{ u32, u16, u16, u8[8] }` little-endian. This is the one
+/// D3D11 interface id `GetBuffer` has to recognise: a guest that passes it wants
+/// a real `ID3D11Texture2D` back, not an `IDXGISurface`.
+const IID_ID3D11_TEXTURE2D: [u8; 16] = [
+    0xF2, 0xAA, 0x15, 0x6F, 0x08, 0xD2, 0x89, 0x4E, 0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C,
+];
+
+/// The render target of `chain`, created at the chain's size on first use.
+///
+/// `None` on a host without Metal, or when the chain's size is not one the
+/// device accepts — both of which leave the chain presenting nothing rather than
+/// presenting garbage.
+pub(crate) fn ensure_target(
+    state: &mut WinApiState,
+    chain: u64,
+) -> Option<std::sync::Arc<RenderTarget>> {
+    let (width, height) = state
+        .dxgi()
+        .swap_chains
+        .get(&chain)
+        .map(|record| (record.width.max(1), record.height.max(1)))?;
+    let existing = state
+        .dxgi()
+        .swap_chain_targets
+        .get(&chain)
+        .filter(|target| target.matches(width, height))
+        .map(std::sync::Arc::clone);
+    if let Some(target) = existing {
+        return Some(target);
+    }
+    let device = shared_gpu()?;
+    match RenderTarget::new(device, width, height) {
+        Ok(target) => {
+            let target = std::sync::Arc::new(target);
+            state
+                .dxgi()
+                .swap_chain_targets
+                .insert(chain, std::sync::Arc::clone(&target));
+            Some(target)
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "wiegui",
+                %error,
+                chain,
+                width,
+                height,
+                "DXGI: no render target for this swap chain"
+            );
+            None
+        }
+    }
+}
+
+/// The render target a chain already has, without creating one.
+fn existing_target(state: &mut WinApiState, chain: u64) -> Option<std::sync::Arc<RenderTarget>> {
+    state
+        .dxgi()
+        .swap_chain_targets
+        .get(&chain)
+        .map(std::sync::Arc::clone)
+}
+
+/// Allocate an `IDXGIAdapter` object — the one adapter a device's
+/// `IDXGIDevice::GetAdapter` hands out.
+pub(crate) fn create_adapter_object(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<Option<u64>> {
+    alloc_object(ctx, HostComIface::DxgiAdapter, ADAPTER_SLOTS)
+}
+
+/// The body of `D3D11CreateDeviceAndSwapChain`'s swap chain: a chain against a
+/// device this process just created.
+pub(crate) fn create_swap_chain_for_device(
+    ctx: &mut HandlerContext<'_>,
+    description: u64,
+    device: u64,
+    out: u64,
+) -> Result<WinApiHandlerResult> {
+    let record = read_swap_chain_desc(ctx, description, device)?;
+    create_swap_chain(ctx, record, out)
+}
+
+/// `IDXGISwapChain::Present`: publish the backbuffer's finished frame.
+///
+/// A chain with no window (a composition chain), with no target, or with nothing
+/// rendered yet publishes nothing — the presenter keeps the frame it had rather
+/// than showing a black one. The present counter still advances, because
+/// `GetLastPresentCount` is what a guest uses to pace itself.
+fn publish_swap_chain_frame(
+    ctx: &mut HandlerContext<'_>,
+    chain: u64,
+) -> Result<WinApiHandlerResult> {
+    let Some(target) = existing_target(ctx.state, chain) else {
+        return ctx.finish(S_OK);
+    };
+    let hwnd = ctx
+        .state
+        .dxgi()
+        .swap_chains
+        .get(&chain)
+        .map_or(0, |record| record.hwnd);
+    if hwnd == 0 {
+        return ctx.finish(S_OK);
+    }
+    if target.presented_surface().is_none() {
+        // Nothing has been rendered into the chain yet: there is no surface the
+        // GPU has finished with, so there is no frame to hand over.
+        tracing::trace!(
+            target: "wiegui",
+            chain,
+            "DXGI Present with no finished frame"
+        );
+        return ctx.finish(S_OK);
+    }
+    let hwnd = crate::handles::Hwnd::from(hwnd);
+    ctx.state
+        .present()
+        .publish_gpu_frame(hwnd, std::sync::Arc::clone(&target));
+    tracing::debug!(
+        target: "wiegui",
+        chain,
+        hwnd = hwnd.as_u64(),
+        width = target.width(),
+        height = target.height(),
+        "DXGI Present published a GPU frame"
+    );
+    ctx.finish(S_OK)
+}
+
 // ── IDXGISwapChain ─────────────────────────────────────────────────────────
 
 /// `IDXGISwapChain` / `IDXGISwapChain1` (29 slots).
@@ -1389,7 +1543,8 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
             };
             chain.present_count = chain.present_count.saturating_add(1);
             ctx.state.dxgi().swap_chains.insert(this, chain);
-            ctx.finish(S_OK)
+            ctx.state.present().channel.record_d3d9_present();
+            publish_swap_chain_frame(ctx, this)
         }
         // 9: GetBuffer(this, Buffer, riid, ppSurface)
         9 => {
@@ -1413,6 +1568,15 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
             else {
                 return ctx.finish(DXGI_ERROR_INVALID_CALL);
             };
+            // A guest that asked for an `ID3D11Texture2D` gets the real thing:
+            // a texture whose texels are the chain's render target, which is
+            // what makes `CreateRenderTargetView` + `Draw` + `Present` one path.
+            if riid != 0 && read_iid(ctx, riid)? == IID_ID3D11_TEXTURE2D {
+                let Some(target) = ensure_target(ctx.state, this) else {
+                    return ctx.finish(DXGI_ERROR_INVALID_CALL);
+                };
+                return crate::d3d11::create_backbuffer_texture(ctx, index, target, ppv);
+            }
             let surface = alloc_object(ctx, HostComIface::DxgiSurface, SURFACE_SLOTS)?;
             if let Some(surface) = surface {
                 ctx.state.dxgi().surfaces.insert(
@@ -1542,6 +1706,11 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
                 chain.format = format;
             }
             ctx.state.dxgi().swap_chains.insert(this, chain);
+            // The old target is the wrong size now: drop it, so the next
+            // `GetBuffer` or `Present` creates one that matches. A published
+            // frame may still hold the old target, which is why it is
+            // reference-counted rather than freed here.
+            ctx.state.dxgi().swap_chain_targets.remove(&this);
             ctx.finish(S_OK)
         }
         // 14: ResizeTarget(this, pNewTargetParameters) — the target is the

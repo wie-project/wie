@@ -33,6 +33,11 @@ pub mod color;
 pub mod console;
 pub mod crt;
 pub mod ctapi32;
+// Direct3D 10 / 10.1 / 10core: a thin device facade over the D3D11 stack.
+pub mod d3d10;
+// Direct3D 11: device, resources and the immediate/deferred context, executed
+// on `safe-metal` through `gpu::shader`'s DXBC/DXIL front end.
+pub mod d3d11;
 /// Direct3D 12 and `d3d12core.dll` on `safe-metal` + the DXBC/DXIL front ends.
 pub mod d3d12;
 pub mod d3d9;
