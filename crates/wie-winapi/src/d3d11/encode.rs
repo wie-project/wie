@@ -13,16 +13,16 @@ use safe_metal::blit;
 use safe_metal::command::CommandBuffer;
 use safe_metal::compute::ComputeEncoder;
 use safe_metal::render::{
-    ColorAttachment as PassColorAttachment, ColorLoad, DepthAttachment, DepthLoad,
-    RenderEncoder, RenderPassDescriptor, StoreAction, begin,
+    ColorAttachment as PassColorAttachment, ColorLoad, DepthAttachment, DepthLoad, RenderEncoder,
+    RenderPassDescriptor, StoreAction, begin,
 };
 use safe_metal::texture::Texture;
 
 use super::formats::{cull_mode, fill_mode, index_type, primitive, winding};
 use super::render::Renderer;
 use super::state::{
-    Bindings, BlendDesc, Command, D3d11State, DepthStencilDesc, DrawArgs, RasterizerDesc,
-    SamplerDesc, StateDesc, ViewKind, STAGES,
+    Bindings, BlendDesc, Command, D3d11State, DepthStencilDesc, DrawArgs, RasterizerDesc, STAGES,
+    SamplerDesc, StateDesc, ViewKind,
 };
 use crate::gpu::{RenderTarget, stats};
 
@@ -262,7 +262,10 @@ impl Renderer {
         // A pass already open on this attachment cannot retroactively clear it,
         // so it is closed first and the clear becomes the next pass's load.
         end_pass(pass);
-        let key = PassKey { color: view, depth: 0 };
+        let key = PassKey {
+            color: view,
+            depth: 0,
+        };
         let load = ColorLoad::Clear {
             red: color[0],
             green: color[1],
@@ -705,14 +708,18 @@ impl Renderer {
         encoder
             .set_blend_color(bindings.blend_factor)
             .map_err(|error| format!("blend colour: {error}"))?;
-        let viewport = bindings.viewports.first().copied().unwrap_or(super::state::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: 1.0,
-            height: 1.0,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        });
+        let viewport = bindings
+            .viewports
+            .first()
+            .copied()
+            .unwrap_or(super::state::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            });
         encoder
             .set_viewport(
                 f64::from(viewport.x),

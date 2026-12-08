@@ -105,7 +105,18 @@ impl Fixture {
         self.write_u32(levels, FEATURE_LEVEL_11_0);
         let status = self.call(
             "d3d11createdevice",
-            &[0, 1, 0, 0, levels, 1, u64::from(SDK_VERSION), SCRATCH, SCRATCH + 8, SCRATCH + 16],
+            &[
+                0,
+                1,
+                0,
+                0,
+                levels,
+                1,
+                u64::from(SDK_VERSION),
+                SCRATCH,
+                SCRATCH + 8,
+                SCRATCH + 16,
+            ],
         );
         assert_eq!(status, S_OK, "D3D11CreateDevice must succeed");
         let level = {
@@ -219,7 +230,10 @@ fn buffer_creation_carries_the_guest_bytes_into_the_mirror() {
         .expect("the buffer record");
     assert_eq!(record.kind, ResourceKind::Buffer);
     assert_eq!(record.width, 8);
-    assert_eq!(record.bytes, contents, "the initial data reached the mirror");
+    assert_eq!(
+        record.bytes, contents,
+        "the initial data reached the mirror"
+    );
 }
 
 #[test]
@@ -273,10 +287,7 @@ fn update_subresource_writes_the_mirror() {
         .expect("write the update source");
     let context = fixture.read_u64(SCRATCH + 16);
     // UpdateSubresource(resource, 0, data, row_pitch, depth_pitch).
-    let status = fixture.call(
-        "ID3D11_0101::Slot048",
-        &[context, buffer, 0, source, 8, 8],
-    );
+    let status = fixture.call("ID3D11_0101::Slot048", &[context, buffer, 0, source, 8, 8]);
     assert_eq!(status, S_OK);
     let bytes = fixture
         .state
@@ -347,7 +358,10 @@ fn a_refused_shader_still_creates_an_object() {
         .d3d11()
         .shader(shader)
         .expect("the shader object exists");
-    assert!(record.program.is_none(), "the refusal is recorded, not hidden");
+    assert!(
+        record.program.is_none(),
+        "the refusal is recorded, not hidden"
+    );
 }
 
 #[test]
@@ -374,12 +388,26 @@ fn clear_draw_and_dispatch_reach_the_gpu_replay() {
         .expect("write the pixel bytecode");
     let status = fixture.call(
         "ID3D11_0100::Slot012",
-        &[device, vertex_address, vertex.len() as u64, 0, 0, SCRATCH + 0x30],
+        &[
+            device,
+            vertex_address,
+            vertex.len() as u64,
+            0,
+            0,
+            SCRATCH + 0x30,
+        ],
     );
     assert_eq!(status, S_OK);
     let status = fixture.call(
         "ID3D11_0100::Slot015",
-        &[device, pixel_address, pixel.len() as u64, 0, 0, SCRATCH + 0x38],
+        &[
+            device,
+            pixel_address,
+            pixel.len() as u64,
+            0,
+            0,
+            SCRATCH + 0x38,
+        ],
     );
     assert_eq!(status, S_OK);
     let vertex_shader = fixture.read_u64(SCRATCH + 0x30);
@@ -400,7 +428,14 @@ fn clear_draw_and_dispatch_reach_the_gpu_replay() {
     fixture.write_u32(elements + 28, 0);
     let status = fixture.call(
         "ID3D11_0100::Slot011",
-        &[device, elements, 1, vertex_address, vertex.len() as u64, SCRATCH + 0x40],
+        &[
+            device,
+            elements,
+            1,
+            vertex_address,
+            vertex.len() as u64,
+            SCRATCH + 0x40,
+        ],
     );
     assert_eq!(status, S_OK, "CreateInputLayout must succeed");
     let layout = fixture.read_u64(SCRATCH + 0x40);
@@ -420,7 +455,10 @@ fn clear_draw_and_dispatch_reach_the_gpu_replay() {
     fixture.write_u32(offsets, 0);
     let buffers = SCRATCH + 0xF10;
     fixture.write_u64(buffers, vertex_buffer);
-    fixture.call("ID3D11_0101::Slot018", &[context, 0, 1, buffers, strides, offsets]);
+    fixture.call(
+        "ID3D11_0101::Slot018",
+        &[context, 0, 1, buffers, strides, offsets],
+    );
     fixture.call("ID3D11_0101::Slot024", &[context, 4]);
     fixture.call("ID3D11_0101::Slot011", &[context, vertex_shader]);
     fixture.call("ID3D11_0101::Slot009", &[context, pixel_shader]);
@@ -444,7 +482,10 @@ fn clear_draw_and_dispatch_reach_the_gpu_replay() {
     fixture.write_u32(colour + 4, 0);
     fixture.write_u32(colour + 8, 0x3F80_0000);
     fixture.write_u32(colour + 12, 0x3F80_0000);
-    assert_eq!(fixture.call("ID3D11_0101::Slot050", &[context, view, colour]), 0);
+    assert_eq!(
+        fixture.call("ID3D11_0101::Slot050", &[context, view, colour]),
+        0
+    );
     assert_eq!(
         fixture.call("ID3D11_0101::Slot013", &[context, 3, 0]),
         0,
@@ -472,7 +513,14 @@ fn clear_draw_and_dispatch_reach_the_gpu_replay() {
         .expect("write the compute bytecode");
     let status = fixture.call(
         "ID3D11_0100::Slot018",
-        &[device, compute_address, compute.len() as u64, 0, 0, SCRATCH + 0x48],
+        &[
+            device,
+            compute_address,
+            compute.len() as u64,
+            0,
+            0,
+            SCRATCH + 0x48,
+        ],
     );
     assert_eq!(status, S_OK, "CreateComputeShader must succeed");
     let compute_shader = fixture.read_u64(SCRATCH + 0x48);
@@ -507,7 +555,10 @@ fn a_deferred_context_records_until_execute_command_list() {
     fixture.write_u32(colour + 8, 0);
     fixture.write_u32(colour + 12, 0x3F80_0000);
     // Clear on the deferred context: recorded, not submitted.
-    assert_eq!(fixture.call("ID3D11_0101::Slot050", &[deferred, view, colour]), 0);
+    assert_eq!(
+        fixture.call("ID3D11_0101::Slot050", &[deferred, view, colour]),
+        0
+    );
     let recorded = fixture
         .state
         .d3d11()
@@ -519,7 +570,10 @@ fn a_deferred_context_records_until_execute_command_list() {
         "a deferred clear reaches no GPU"
     );
     // FinishCommandList(RestoreDeferredContextState, out).
-    assert_eq!(fixture.call("ID3D11_0101::Slot106", &[deferred, 0, SCRATCH + 0x58]), 0);
+    assert_eq!(
+        fixture.call("ID3D11_0101::Slot106", &[deferred, 0, SCRATCH + 0x58]),
+        0
+    );
     let list = fixture.read_u64(SCRATCH + 0x58);
     assert_ne!(list, 0, "a command list object is handed out");
     assert!(
@@ -559,10 +613,7 @@ fn check_format_support_answers_the_formats_the_factories_accept() {
     };
     assert!(support & 0x20 != 0, "the format is a render target");
     // A format WIE does not model is an invalid argument, not a lie.
-    let status = fixture.call(
-        "ID3D11_0100::Slot029",
-        &[device, 0xDEAD, SCRATCH + 0x20],
-    );
+    let status = fixture.call("ID3D11_0100::Slot029", &[device, 0xDEAD, SCRATCH + 0x20]);
     assert_eq!(status, E_INVALIDARG);
 }
 

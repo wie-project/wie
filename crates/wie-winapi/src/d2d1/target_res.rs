@@ -32,7 +32,11 @@ pub(super) fn create_solid_brush_slot(
     if out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let factory = ctx.state.d2d1().render_target(this).map_or(0, |rt| rt.factory);
+    let factory = ctx
+        .state
+        .d2d1()
+        .render_target(this)
+        .map_or(0, |rt| rt.factory);
     let address = create_solid(ctx, factory, color)?;
     write_u64(&mut *ctx.engine, out, address)?;
     ctx.finish(if address == 0 { E_OUTOFMEMORY } else { S_OK })
@@ -73,7 +77,11 @@ pub(super) fn create_stop_collection_slot(
             },
         });
     }
-    let factory = ctx.state.d2d1().render_target(this).map_or(0, |rt| rt.factory);
+    let factory = ctx
+        .state
+        .d2d1()
+        .render_target(this)
+        .map_or(0, |rt| rt.factory);
     let created = create_stop_collection(ctx, factory, stops, EXTEND_MODE_CLAMP)?;
     write_u64(&mut *ctx.engine, out, created)?;
     ctx.finish(if created == 0 { E_OUTOFMEMORY } else { S_OK })
@@ -98,7 +106,11 @@ pub(super) fn create_linear_brush_slot(
         .stop_collection(collection)
         .map(|record| record.sorted())
         .unwrap_or_default();
-    let factory = ctx.state.d2d1().render_target(this).map_or(0, |rt| rt.factory);
+    let factory = ctx
+        .state
+        .d2d1()
+        .render_target(this)
+        .map_or(0, |rt| rt.factory);
     let created = create_linear(
         ctx,
         factory,
@@ -130,7 +142,11 @@ pub(super) fn create_radial_brush_slot(
         .stop_collection(collection)
         .map(|record| record.sorted())
         .unwrap_or_default();
-    let factory = ctx.state.d2d1().render_target(this).map_or(0, |rt| rt.factory);
+    let factory = ctx
+        .state
+        .d2d1()
+        .render_target(this)
+        .map_or(0, |rt| rt.factory);
     let created = create_radial(
         ctx,
         factory,
@@ -167,7 +183,11 @@ pub(super) fn create_bitmap_brush_slot(
         }
         (values[0], values[1], values[2])
     };
-    let factory = ctx.state.d2d1().render_target(this).map_or(0, |rt| rt.factory);
+    let factory = ctx
+        .state
+        .d2d1()
+        .render_target(this)
+        .map_or(0, |rt| rt.factory);
     let created = create_bitmap_brush(ctx, factory, bitmap, extend_x, extend_y, interpolation)?;
     write_u64(&mut *ctx.engine, out, created)?;
     ctx.finish(if created == 0 { E_OUTOFMEMORY } else { S_OK })
@@ -199,10 +219,11 @@ pub(super) fn create_bitmap_slot(
         .min(MAX_BITMAP_PIXELS);
     let mut pixels = vec![0_u32; pixel_count];
     if source != 0 && pitch > 0 {
-        let row_bytes = usize::try_from(width.saturating_mul(4)).unwrap_or(0).min(pitch as usize);
+        let row_bytes = usize::try_from(width.saturating_mul(4))
+            .unwrap_or(0)
+            .min(pitch as usize);
         for row in 0..height {
-            let address = source
-                .saturating_add(u64::from(row).saturating_mul(u64::from(pitch)));
+            let address = source.saturating_add(u64::from(row).saturating_mul(u64::from(pitch)));
             let start = (row as usize).saturating_mul(width as usize);
             if start >= pixels.len() {
                 break;
@@ -225,7 +246,11 @@ pub(super) fn create_bitmap_slot(
         let values = super::read_f32s::<2>(&mut *ctx.engine, properties.saturating_add(8))?;
         (values[0], values[1])
     };
-    let factory = ctx.state.d2d1().render_target(this).map_or(0, |rt| rt.factory);
+    let factory = ctx
+        .state
+        .d2d1()
+        .render_target(this)
+        .map_or(0, |rt| rt.factory);
     let created = create_bitmap(ctx, iface, factory, width, height, dpi_x, dpi_y, pixels)?;
     write_u64(&mut *ctx.engine, out, created)?;
     ctx.finish(if created == 0 { E_OUTOFMEMORY } else { S_OK })
@@ -273,12 +298,7 @@ pub(super) fn push_clip(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinAp
         super::Point::new(rect.right, rect.bottom).transform(&device),
         super::Point::new(rect.left, rect.bottom).transform(&device),
     ];
-    let mut clip = (
-        i32::MAX,
-        i32::MAX,
-        i32::MIN,
-        i32::MIN,
-    );
+    let mut clip = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for corner in corners {
         clip = (
             clip.0.min(corner.x.floor() as i32),

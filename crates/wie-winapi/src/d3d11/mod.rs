@@ -65,20 +65,18 @@ mod tests;
 pub use state::D3d11State;
 
 pub(crate) use context::dispatch_context;
-pub(crate) use device::{
-    dispatch_device, handle_create_device, handle_create_device_and_swap_chain,
-    handle_create_d3d11_device_from_dxgi_device, handle_create_d3d11_surface_from_dxgi_surface,
-    handle_core_create_device, handle_core_create_layered_device, handle_core_get_layered_device_size,
-    handle_core_register_layers, handle_d3d11_on_12_create_device,
-};
 pub(crate) use device::create_backbuffer_texture;
 pub(crate) use device::{CreateDeviceArgs, create_device_inner as device_create_inner};
+pub(crate) use device::{
+    dispatch_device, handle_core_create_device, handle_core_create_layered_device,
+    handle_core_get_layered_device_size, handle_core_register_layers,
+    handle_create_d3d11_device_from_dxgi_device, handle_create_d3d11_surface_from_dxgi_surface,
+    handle_create_device, handle_create_device_and_swap_chain, handle_d3d11_on_12_create_device,
+};
 
 use anyhow::Result;
 
-use crate::fake_va::{
-    EXT_COM_D3D11_BASE,
-};
+use crate::fake_va::EXT_COM_D3D11_BASE;
 use crate::host_com::alloc_ext_com_object;
 use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -295,10 +293,7 @@ pub(crate) fn iface_slots(iface: u16) -> Option<u8> {
 ///
 /// `Ok(None)` when the guest heap refused the block, which the caller reports as
 /// `E_OUTOFMEMORY`.
-pub(crate) fn alloc_object(
-    ctx: &mut HandlerContext<'_>,
-    iface: u16,
-) -> Result<Option<u64>> {
+pub(crate) fn alloc_object(ctx: &mut HandlerContext<'_>, iface: u16) -> Result<Option<u64>> {
     let Some(slots) = iface_slots(iface) else {
         return Ok(None);
     };

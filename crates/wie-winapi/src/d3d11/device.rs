@@ -23,25 +23,25 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use super::resources::{
+    VIEW_DESC_DIMENSION, VIEW_DESC_FORMAT, create_buffer, create_input_layout, create_query,
+    create_shader, create_state, create_texture, create_view, write_buffer_like_desc,
+};
 use super::state::{DeviceRecord, ResourceKind, ResourceRecord, ShaderKind, ViewKind};
 use super::{
-    CREATE_DEVICE_DEBUG, CREATE_DEVICE_SINGLETHREADED, DXGI_ERROR_INVALID_CALL,
-    DXGI_ERROR_UNSUPPORTED, DRIVER_TYPE_HARDWARE, DRIVER_TYPE_UNKNOWN, E_FAIL, E_INVALIDARG,
-    E_NOTIMPL,
-    E_OUTOFMEMORY, E_POINTER, FEATURE_LEVEL, FEATURE_LEVEL_10_0, FEATURE_LEVEL_10_1,
-    FEATURE_LEVEL_11_0, FEATURE_LEVEL_11_1, FEATURE_LEVEL_9_1, FEATURE_LEVEL_9_2, FEATURE_LEVEL_9_3,
-    FORMAT_UNKNOWN, IFACE_BUFFER, IFACE_CLASS_LINKAGE, IFACE_DEPTH_STENCIL_VIEW, IFACE_DEVICE,
-    IFACE_PREDICATE, IFACE_QUERY, IFACE_RENDER_TARGET_VIEW, IFACE_SHADER_RESOURCE_VIEW, IFACE_TEXTURE_1D, IFACE_TEXTURE_2D,
-    IFACE_TEXTURE_3D, IFACE_UNORDERED_ACCESS_VIEW, SDK_VERSION, S_OK, USAGE_DEFAULT, alloc_object,
+    CREATE_DEVICE_DEBUG, CREATE_DEVICE_SINGLETHREADED, DRIVER_TYPE_HARDWARE, DRIVER_TYPE_UNKNOWN,
+    DXGI_ERROR_INVALID_CALL, DXGI_ERROR_UNSUPPORTED, E_FAIL, E_INVALIDARG, E_NOTIMPL,
+    E_OUTOFMEMORY, E_POINTER, FEATURE_LEVEL, FEATURE_LEVEL_9_1, FEATURE_LEVEL_9_2,
+    FEATURE_LEVEL_9_3, FEATURE_LEVEL_10_0, FEATURE_LEVEL_10_1, FEATURE_LEVEL_11_0,
+    FEATURE_LEVEL_11_1, FORMAT_UNKNOWN, IFACE_BUFFER, IFACE_CLASS_LINKAGE,
+    IFACE_DEPTH_STENCIL_VIEW, IFACE_DEVICE, IFACE_PREDICATE, IFACE_QUERY, IFACE_RENDER_TARGET_VIEW,
+    IFACE_SHADER_RESOURCE_VIEW, IFACE_TEXTURE_1D, IFACE_TEXTURE_2D, IFACE_TEXTURE_3D,
+    IFACE_UNORDERED_ACCESS_VIEW, S_OK, SDK_VERSION, USAGE_DEFAULT, alloc_object,
     dispatch_child_slots, hand_out,
 };
 use crate::gpu::RenderTarget;
 use crate::guest_memory::{read_u32, read_u64, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
-use super::resources::{
-    VIEW_DESC_DIMENSION, VIEW_DESC_FORMAT, create_buffer, create_input_layout, create_query,
-    create_shader, create_state, create_texture, create_view, write_buffer_like_desc,
-};
 
 /// `D3D11_CREATE_DEVICE_*` flags WIE accepts.
 const CREATE_DEVICE_ACCEPTED: u32 =
@@ -440,7 +440,11 @@ pub(crate) fn dispatch_device(
             let Some(object) = alloc_object(ctx, IFACE_CLASS_LINKAGE)? else {
                 return ctx.finish(E_OUTOFMEMORY);
             };
-            crate::guest_memory::write_u64(&mut *ctx.engine, if out == 0 { 0 } else { out }, object)?;
+            crate::guest_memory::write_u64(
+                &mut *ctx.engine,
+                if out == 0 { 0 } else { out },
+                object,
+            )?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
@@ -532,9 +536,11 @@ pub(crate) fn dispatch_device(
         // 40: GetImmediateContext(this, ppImmediateContext)
         40 => {
             let out = ctx.engine.read_rdx()?;
-            let context = ctx.state.d3d11().device(this).map_or(0, |device| {
-                device.immediate_context
-            });
+            let context = ctx
+                .state
+                .d3d11()
+                .device(this)
+                .map_or(0, |device| device.immediate_context);
             if context == 0 {
                 return ctx.finish(E_FAIL);
             }
@@ -641,11 +647,7 @@ pub(crate) fn dispatch_object(
                         out + VIEW_DESC_FORMAT,
                         record.format,
                     )?;
-                    crate::guest_memory::write_u32(
-                        &mut *ctx.engine,
-                        out + VIEW_DESC_DIMENSION,
-                        3,
-                    )?;
+                    crate::guest_memory::write_u32(&mut *ctx.engine, out + VIEW_DESC_DIMENSION, 3)?;
                     ctx.finish(S_OK)?
                 }
                 _ => ctx.finish(E_POINTER)?,

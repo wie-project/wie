@@ -34,13 +34,13 @@ use super::target_res::{
     create_radial_brush_slot, create_solid_brush_slot, create_stop_collection_slot, dispatch_misc,
     push_clip, push_layer,
 };
-use crate::guest_memory::write_u64;
 use super::{
     D2DERR_WRONG_STATE, D2DObject, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
     IFACE_BITMAP_RENDER_TARGET, IFACE_DC_RENDER_TARGET, IFACE_DEVICE_CONTEXT,
-    IFACE_HWND_RENDER_TARGET, IFACE_RENDER_TARGET, Matrix, S_OK, f32_arg,
-    matrix_arg, ptr_arg, read_color, slots, u32_arg, write_f32s, write_matrix,
+    IFACE_HWND_RENDER_TARGET, IFACE_RENDER_TARGET, Matrix, S_OK, f32_arg, matrix_arg, ptr_arg,
+    read_color, slots, u32_arg, write_f32s, write_matrix,
 };
+use crate::guest_memory::write_u64;
 
 /// The DPI a DIP is one pixel at.
 pub(crate) const DIP_BASELINE_DPI: f32 = 96.0;
@@ -235,7 +235,11 @@ impl RenderTargetRecord {
             return None;
         }
         self.pixels
-            .get((y as usize).saturating_mul(self.width as usize).saturating_add(x as usize))
+            .get(
+                (y as usize)
+                    .saturating_mul(self.width as usize)
+                    .saturating_add(x as usize),
+            )
             .copied()
     }
 
@@ -379,7 +383,6 @@ impl RenderTargetRecord {
             }
         }
     }
-
 }
 
 /// Publish a finished `HWND` frame into the window's present surface.
@@ -449,7 +452,11 @@ pub(crate) fn dispatch(
         // 3: GetFactory(this, factory)
         slots::GET_FACTORY => {
             let out = ptr_arg(ctx, 1)?;
-            let factory = ctx.state.d2d1().render_target(this).map_or(0, |rt| rt.factory);
+            let factory = ctx
+                .state
+                .d2d1()
+                .render_target(this)
+                .map_or(0, |rt| rt.factory);
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
@@ -589,7 +596,11 @@ pub(crate) fn dispatch(
         slots::END_DRAW => end_draw(ctx, this),
         slots::GET_PIXEL_FORMAT => {
             let out = ptr_arg(ctx, 1)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out, super::brush::DXGI_FORMAT_B8G8R8A8_UNORM)?;
+            crate::guest_memory::write_u32(
+                &mut *ctx.engine,
+                out,
+                super::brush::DXGI_FORMAT_B8G8R8A8_UNORM,
+            )?;
             crate::guest_memory::write_u32(
                 &mut *ctx.engine,
                 out.saturating_add(4),
@@ -617,19 +628,25 @@ pub(crate) fn dispatch(
                 .state
                 .d2d1()
                 .render_target(this)
-                .map_or((DIP_BASELINE_DPI, DIP_BASELINE_DPI), |rt| (rt.dpi_x, rt.dpi_y));
+                .map_or((DIP_BASELINE_DPI, DIP_BASELINE_DPI), |rt| {
+                    (rt.dpi_x, rt.dpi_y)
+                });
             write_f32s(&mut *ctx.engine, x_out, &[dpi_x])?;
             write_f32s(&mut *ctx.engine, y_out, &[dpi_y])?;
             ctx.finish(S_OK)
         }
         slots::GET_SIZE => {
             let out = ptr_arg(ctx, 1)?;
-            let (width, height) = ctx.state.d2d1().render_target(this).map_or((0.0, 0.0), |rt| {
-                (
-                    rt.width as f32 * DIP_BASELINE_DPI / rt.dpi_x,
-                    rt.height as f32 * DIP_BASELINE_DPI / rt.dpi_y,
-                )
-            });
+            let (width, height) = ctx
+                .state
+                .d2d1()
+                .render_target(this)
+                .map_or((0.0, 0.0), |rt| {
+                    (
+                        rt.width as f32 * DIP_BASELINE_DPI / rt.dpi_x,
+                        rt.height as f32 * DIP_BASELINE_DPI / rt.dpi_y,
+                    )
+                });
             write_f32s(&mut *ctx.engine, out, &[width, height])?;
             ctx.finish(S_OK)
         }
@@ -716,7 +733,11 @@ fn dispatch_derived(
                     Some(rt) => (rt.width, rt.height, rt.pixel_snapshot()),
                     None => (0, 0, Vec::new()),
                 };
-                let factory = ctx.state.d2d1().render_target(this).map_or(0, |rt| rt.factory);
+                let factory = ctx
+                    .state
+                    .d2d1()
+                    .render_target(this)
+                    .map_or(0, |rt| rt.factory);
                 create_bitmap(
                     ctx,
                     super::IFACE_BITMAP,
@@ -820,9 +841,11 @@ fn end_draw(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResu
     }
     // Publishing takes the present state, so the target's pixels are copied out
     // first and the object-table borrow ends before the present lane is touched.
-    let frame = ctx.state.d2d1().render_target(this).map(|rt| {
-        (rt.kind, rt.width, rt.height, rt.pixel_snapshot())
-    });
+    let frame = ctx
+        .state
+        .d2d1()
+        .render_target(this)
+        .map(|rt| (rt.kind, rt.width, rt.height, rt.pixel_snapshot()));
     if let Some((TargetKind::Hwnd(hwnd), width, height, pixels)) = frame
         && hwnd != 0
     {
@@ -830,4 +853,3 @@ fn end_draw(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResu
     }
     ctx.finish(S_OK)
 }
-

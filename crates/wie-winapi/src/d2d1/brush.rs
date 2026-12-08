@@ -14,11 +14,10 @@ use crate::guest_memory::{read_bytes, write_u32};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::{
-    D2DObject, E_INVALIDARG, E_NOTIMPL, E_POINTER, IFACE_BITMAP, IFACE_BITMAP1,
-    IFACE_BITMAP_BRUSH, IFACE_GRADIENT_STOP_COLLECTION, IFACE_LINEAR_GRADIENT_BRUSH,
-    IFACE_RADIAL_GRADIENT_BRUSH, IFACE_SOLID_COLOR_BRUSH, Matrix, Point, S_OK, alloc_object,
-    color_arg, f32_arg, matrix_arg, point_arg, ptr_arg, read_point, u32_arg, write_f32s,
-    write_matrix, write_point,
+    D2DObject, E_INVALIDARG, E_NOTIMPL, E_POINTER, IFACE_BITMAP, IFACE_BITMAP_BRUSH, IFACE_BITMAP1,
+    IFACE_GRADIENT_STOP_COLLECTION, IFACE_LINEAR_GRADIENT_BRUSH, IFACE_RADIAL_GRADIENT_BRUSH,
+    IFACE_SOLID_COLOR_BRUSH, Matrix, Point, S_OK, alloc_object, color_arg, f32_arg, matrix_arg,
+    point_arg, ptr_arg, read_point, u32_arg, write_f32s, write_matrix, write_point,
 };
 
 /// `DXGI_FORMAT_B8G8R8A8_UNORM` — the pixel format of a Direct2D target and of
@@ -64,7 +63,11 @@ impl StopCollectionRecord {
     #[must_use]
     pub(crate) fn sorted(&self) -> Vec<GradientStop> {
         let mut stops = self.stops.clone();
-        stops.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap_or(std::cmp::Ordering::Equal));
+        stops.sort_by(|a, b| {
+            a.position
+                .partial_cmp(&b.position)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         stops
     }
 }
@@ -232,7 +235,11 @@ pub(crate) fn sample_stops(stops: &[GradientStop], t: f32, opacity: f32) -> u32 
     let Some(first) = stops.first() else {
         return 0;
     };
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if t <= first.position {
         return first.color.scaled_alpha(opacity).to_argb();
     }
@@ -251,11 +258,7 @@ pub(crate) fn sample_stops(stops: &[GradientStop], t: f32, opacity: f32) -> u32 
             } else {
                 (t - a.position) / span
             };
-            return a
-                .color
-                .lerp(b.color, local)
-                .scaled_alpha(opacity)
-                .to_argb();
+            return a.color.lerp(b.color, local).scaled_alpha(opacity).to_argb();
         }
     }
     last.color.scaled_alpha(opacity).to_argb()
@@ -384,7 +387,11 @@ fn dispatch_brush(
         }
         // 5: GetOpacity(this, opacity)
         5 => {
-            let extra = ctx.state.d2d1().brush(this).map_or(1.0, BrushRecord::opacity);
+            let extra = ctx
+                .state
+                .d2d1()
+                .brush(this)
+                .map_or(1.0, BrushRecord::opacity);
             let out = ptr_arg(ctx, 1)?;
             write_f32s(&mut *ctx.engine, out, &[extra])?;
             ctx.finish(S_OK)
@@ -425,7 +432,11 @@ fn dispatch_brush(
 }
 
 /// `ID2D1SolidColorBrush`'s `SetColor` / `GetColor`.
-fn dispatch_solid(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<WinApiHandlerResult> {
+fn dispatch_solid(
+    ctx: &mut HandlerContext<'_>,
+    this: u64,
+    slot: u8,
+) -> Result<WinApiHandlerResult> {
     match slot {
         // 8: SetColor(this, color)
         8 => {
@@ -450,13 +461,21 @@ fn dispatch_solid(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<W
 }
 
 /// `ID2D1LinearGradientBrush` slots 8..=12.
-fn dispatch_linear(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<WinApiHandlerResult> {
+fn dispatch_linear(
+    ctx: &mut HandlerContext<'_>,
+    this: u64,
+    slot: u8,
+) -> Result<WinApiHandlerResult> {
     match slot {
         // 8: GetStartPoint
         8 | 10 => {
             let value = match ctx.state.d2d1().brush(this) {
                 Some(BrushRecord::Linear { start, end, .. }) => {
-                    if slot == 8 { *start } else { *end }
+                    if slot == 8 {
+                        *start
+                    } else {
+                        *end
+                    }
                 }
                 _ => Point::default(),
             };
@@ -478,7 +497,11 @@ fn dispatch_linear(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<
         }
         // 12: GetGradientStopCollection
         12 => {
-            let collection = ctx.state.d2d1().brush(this).map_or(0, BrushRecord::collection);
+            let collection = ctx
+                .state
+                .d2d1()
+                .brush(this)
+                .map_or(0, BrushRecord::collection);
             let out = ptr_arg(ctx, 1)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
@@ -491,7 +514,11 @@ fn dispatch_linear(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<
 }
 
 /// `ID2D1RadialGradientBrush` slots 8..=16.
-fn dispatch_radial(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<WinApiHandlerResult> {
+fn dispatch_radial(
+    ctx: &mut HandlerContext<'_>,
+    this: u64,
+    slot: u8,
+) -> Result<WinApiHandlerResult> {
     match slot {
         // 8/10/12/14: GetCenter, GetGradientOriginOffset, GetRadiusX/GetRadiusY
         8 | 10 => {
@@ -501,7 +528,11 @@ fn dispatch_radial(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<
                     origin_offset,
                     ..
                 }) => {
-                    if slot == 8 { *center } else { *origin_offset }
+                    if slot == 8 {
+                        *center
+                    } else {
+                        *origin_offset
+                    }
                 }
                 _ => Point::default(),
             };
@@ -514,7 +545,11 @@ fn dispatch_radial(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<
                 Some(BrushRecord::Radial {
                     radius_x, radius_y, ..
                 }) => {
-                    if slot == 12 { *radius_x } else { *radius_y }
+                    if slot == 12 {
+                        *radius_x
+                    } else {
+                        *radius_y
+                    }
                 }
                 _ => 0.0,
             };
@@ -556,7 +591,11 @@ fn dispatch_radial(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<
         }
         // 16: GetGradientStopCollection
         16 => {
-            let collection = ctx.state.d2d1().brush(this).map_or(0, BrushRecord::collection);
+            let collection = ctx
+                .state
+                .d2d1()
+                .brush(this)
+                .map_or(0, BrushRecord::collection);
             let out = ptr_arg(ctx, 1)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
@@ -596,9 +635,7 @@ fn dispatch_bitmap_brush(
         // 11: SetBitmap(this, bitmap)
         11 => {
             let bitmap = ptr_arg(ctx, 1)?;
-            if let Some(BrushRecord::Bitmap {
-                bitmap: slot, ..
-            }) = ctx.state.d2d1().brush_mut(this)
+            if let Some(BrushRecord::Bitmap { bitmap: slot, .. }) = ctx.state.d2d1().brush_mut(this)
             {
                 *slot = bitmap;
             }
@@ -726,7 +763,11 @@ fn dispatch_bitmap(
                     out.saturating_add(4),
                     ALPHA_MODE_PREMULTIPLIED,
                 )?;
-                write_f32s(&mut *ctx.engine, out.saturating_add(8), &[record.dpi_x, record.dpi_y])?;
+                write_f32s(
+                    &mut *ctx.engine,
+                    out.saturating_add(8),
+                    &[record.dpi_x, record.dpi_y],
+                )?;
             }
             ctx.finish(S_OK)
         }
@@ -763,7 +804,13 @@ fn copy_from_bitmap(
             values[3] as i64,
         )
     };
-    blit_into(ctx, this, dest_point, (source.0, source.1, &source.2), (left, top, right, bottom))
+    blit_into(
+        ctx,
+        this,
+        dest_point,
+        (source.0, source.1, &source.2),
+        (left, top, right, bottom),
+    )
 }
 
 /// `CopyFromRenderTarget`: the same blit, with the render target's own buffer
@@ -796,7 +843,13 @@ fn copy_from_render_target(
             values[3] as i64,
         )
     };
-    blit_into(ctx, this, dest_point, (width, height, &pixels), (left, top, right, bottom))
+    blit_into(
+        ctx,
+        this,
+        dest_point,
+        (width, height, &pixels),
+        (left, top, right, bottom),
+    )
 }
 
 /// `CopyFromMemory`: upload guest texels into a rectangle of this bitmap.
@@ -834,10 +887,8 @@ fn copy_from_memory(
         let mut bytes = vec![0_u8; row_bytes];
         read_bytes(&mut *ctx.engine, source, &mut bytes).context("bitmap upload")?;
         for column in 0..width {
-            let index = usize::try_from(
-                (top + row) * i64::from(record.width) + (left + column),
-            )
-            .unwrap_or(usize::MAX);
+            let index = usize::try_from((top + row) * i64::from(record.width) + (left + column))
+                .unwrap_or(usize::MAX);
             let start = usize::try_from(column * 4).unwrap_or(0);
             let mut word = [0_u8; 4];
             word.copy_from_slice(&bytes[start..start + 4]);
@@ -1021,6 +1072,3 @@ pub(crate) fn create_stop_collection(
         D2DObject::StopCollection(record),
     )
 }
-
-
-

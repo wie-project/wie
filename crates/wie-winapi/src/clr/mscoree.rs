@@ -37,17 +37,17 @@
 //! into the console stream and a P/Invoke into a `dispatch_winapi` call on the
 //! guest CPU. Nothing here re-implements IL semantics.
 
-use anyhow::{Context as _, Result};
 use crate::guest_memory::{read_bytes, write_u32, write_u64};
 use crate::host_com::alloc_ext_com_object;
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
+use anyhow::{Context as _, Result};
 
 use super::runner::{run_entry_point, run_managed_method};
 use super::{
     CLASS_E_CLASSNOTAVAILABLE, CLSID_CLR_META_HOST, CLSID_CLR_RUNTIME_HOST, CLSID_COR_RUNTIME_HOST,
-    COR_RUNTIME_HOST_SLOTS, ClrObjectKind, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
-    E_OUTOFMEMORY, E_POINTER, IID_ICLR_META_HOST, IID_ICLR_RUNTIME_HOST, IID_ICLR_RUNTIME_INFO, IID_IUNKNOWN,
+    COR_RUNTIME_HOST_SLOTS, ClrObjectKind, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY,
+    E_POINTER, IID_ICLR_META_HOST, IID_ICLR_RUNTIME_HOST, IID_ICLR_RUNTIME_INFO, IID_IUNKNOWN,
     META_HOST_SLOTS, RUNTIME_DIRECTORY, RUNTIME_HOST_SLOTS, RUNTIME_INFO_SLOTS, S_OK, wide_units,
     write_wide_units,
 };
@@ -399,12 +399,8 @@ fn handle_get_requested_runtime_info(ctx: &mut HandlerContext<'_>) -> Result<Win
     // Both buffers are filled before the result is judged: a caller that sized
     // one of them short still learns both required lengths.
     let version_hr = write_wide_units(&mut *ctx.engine, &version_units, version_out, cch_version)?;
-    let directory_hr = write_wide_units(
-        &mut *ctx.engine,
-        &directory_units,
-        directory,
-        cch_directory,
-    )?;
+    let directory_hr =
+        write_wide_units(&mut *ctx.engine, &directory_units, directory, cch_directory)?;
     if version_hr != S_OK || directory_hr != S_OK {
         return ctx.finish(super::E_INSUFFICIENT_BUFFER);
     }
@@ -830,14 +826,7 @@ fn execute_in_default_app_domain(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let name = std::path::Path::new(&path)
         .file_name()
         .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
-    let value = run_managed_method(
-        ctx,
-        &bytes,
-        &name,
-        &type_name,
-        &method_name,
-        &argument_text,
-    )?;
+    let value = run_managed_method(ctx, &bytes, &name, &type_name, &method_name, &argument_text)?;
     if result_ptr != 0 {
         write_u32(&mut *ctx.engine, result_ptr, value)?;
     }

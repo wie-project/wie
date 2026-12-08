@@ -8,13 +8,13 @@
 use anyhow::Result;
 
 use crate::guest_memory::{read_bytes, write_u32};
-use crate::win64_args::{read_arg, ArgReg};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::path::{
     DEFAULT_TOLERANCE, FILL_MODE_ALTERNATE, FILL_MODE_WINDING, Figure, PathData, Segment,
-    bounds_of, contour_figure, contours_length, filled_area, flatten_path, point_at_length,
-    point_near_contours, rectangle_figure, rounded_rectangle_figure, ellipse_figure,
+    bounds_of, contour_figure, contours_length, ellipse_figure, filled_area, flatten_path,
+    point_at_length, point_near_contours, rectangle_figure, rounded_rectangle_figure,
 };
 use super::tessellate::{StrokeStyleRecord, point_in_contours, stroke_outline};
 use super::{
@@ -111,7 +111,6 @@ impl GeometryRecord {
             }
         }
     }
-
 }
 
 // ── sinks ──────────────────────────────────────────────────────────────────
@@ -202,7 +201,12 @@ pub(crate) fn arc_to_cubics(
     let coefficient = if denominator <= f32::EPSILON {
         0.0
     } else {
-        (numerator / denominator).sqrt() * if sweep_clockwise == large_arc { -1.0 } else { 1.0 }
+        (numerator / denominator).sqrt()
+            * if sweep_clockwise == large_arc {
+                -1.0
+            } else {
+                1.0
+            }
     };
     let cx1 = coefficient * rx * y1 / ry;
     let cy1 = -coefficient * ry * x1 / rx;
@@ -294,7 +298,8 @@ pub(crate) fn dispatch(
             let Some(path) = geometry_path(ctx, this) else {
                 return ctx.finish(E_INVALIDARG);
             };
-            let outline = stroke_outline(&path.transformed(&world), &style, stroke_width, tolerance);
+            let outline =
+                stroke_outline(&path.transformed(&world), &style, stroke_width, tolerance);
             let contours = flatten_path(&outline, tolerance);
             write_rect(&mut *ctx.engine, out, bounds_of(&contours))?;
             ctx.finish(S_OK)
@@ -315,7 +320,8 @@ pub(crate) fn dispatch(
             let Some(path) = geometry_path(ctx, this) else {
                 return ctx.finish(E_INVALIDARG);
             };
-            let outline = stroke_outline(&path.transformed(&world), &style, stroke_width, tolerance);
+            let outline =
+                stroke_outline(&path.transformed(&world), &style, stroke_width, tolerance);
             let contours = flatten_path(&outline, tolerance);
             let contains = point_in_contours(&contours, point, FILL_MODE_WINDING)
                 || point_near_contours(&contours, point, stroke_width.abs() * 0.5);
@@ -391,7 +397,8 @@ pub(crate) fn dispatch(
             let Some(path) = geometry_path(ctx, this) else {
                 return ctx.finish(E_INVALIDARG);
             };
-            let outline = stroke_outline(&path.transformed(&world), &style, stroke_width, tolerance);
+            let outline =
+                stroke_outline(&path.transformed(&world), &style, stroke_width, tolerance);
             write_path_to_sink(ctx, sink, outline)
         }
         // 12: Outline(this, worldTransform, flatteningTolerance, geometrySink)
@@ -451,7 +458,11 @@ fn dispatch_shape_slot(
                     _ => (Rect::default(), 0.0, 0.0),
                 };
             write_rect(&mut *ctx.engine, out, rect)?;
-            write_f32s(&mut *ctx.engine, out.saturating_add(16), &[radius_x, radius_y])?;
+            write_f32s(
+                &mut *ctx.engine,
+                out.saturating_add(16),
+                &[radius_x, radius_y],
+            )?;
             ctx.finish(S_OK)
         }
         // ID2D1EllipseGeometry::GetEllipse(this, ellipse)
@@ -467,7 +478,11 @@ fn dispatch_shape_slot(
                     _ => (Point::default(), 0.0, 0.0),
                 };
             write_point(&mut *ctx.engine, out, center)?;
-            write_f32s(&mut *ctx.engine, out.saturating_add(8), &[radius_x, radius_y])?;
+            write_f32s(
+                &mut *ctx.engine,
+                out.saturating_add(8),
+                &[radius_x, radius_y],
+            )?;
             ctx.finish(S_OK)
         }
         // ID2D1PathGeometry::GetSegmentCount(this, count)
@@ -788,7 +803,10 @@ pub(crate) fn stroke_style_of(ctx: &mut HandlerContext<'_>, address: u64) -> Str
 
 /// A geometry's path, cloned out of the object table.
 pub(crate) fn geometry_path(ctx: &mut HandlerContext<'_>, address: u64) -> Option<PathData> {
-    ctx.state.d2d1().geometry(address).map(GeometryRecord::to_path)
+    ctx.state
+        .d2d1()
+        .geometry(address)
+        .map(GeometryRecord::to_path)
 }
 
 /// Read an optional world transform slot: a null pointer means identity, which
@@ -832,4 +850,3 @@ fn write_path_to_sink(
     sink.closed = false;
     ctx.finish(S_OK)
 }
-

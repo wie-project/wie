@@ -14,15 +14,16 @@ use crate::test_support::{test_engine, test_state_with_bump_heap};
 use super::brush::{GradientStop, sample_stops};
 use super::gpu_backend;
 use super::path::{
-    FILL_MODE_ALTERNATE, FILL_MODE_WINDING, PathData, Segment, Figure, flatten_path, filled_area,
-    contours_length, point_at_length, rectangle_figure, ellipse_figure, rounded_rectangle_figure,
+    FILL_MODE_ALTERNATE, FILL_MODE_WINDING, Figure, PathData, Segment, contours_length,
+    ellipse_figure, filled_area, flatten_path, point_at_length, rectangle_figure,
+    rounded_rectangle_figure,
 };
 use super::tessellate::{
     StrokeStyleRecord, ear_clip, fill_span_triangles, point_in_contours, stroke_outline,
 };
 use super::{
-    Color, Matrix, Point, Rect, D2DObject, IFACE_DEVICE_CONTEXT, IFACE_FACTORY, IFACE_FACTORY1,
-    IFACE_GEOMETRY_SINK, IFACE_PATH_GEOMETRY,
+    Color, D2DObject, IFACE_DEVICE_CONTEXT, IFACE_FACTORY, IFACE_FACTORY1, IFACE_GEOMETRY_SINK,
+    IFACE_PATH_GEOMETRY, Matrix, Point, Rect,
 };
 
 /// A guest address inside the fixture's mapped pages, used as scratch.
@@ -111,7 +112,9 @@ impl Fixture {
         engine.write_rsp(0x100_FF00).ok();
         for (index, value) in args.iter().enumerate().skip(4) {
             let slot = 0x100_FF00 + 0x28 + 8 * (index as u64 - 4);
-            engine.mem_write(slot, &value.to_le_bytes()).expect("stack argument");
+            engine
+                .mem_write(slot, &value.to_le_bytes())
+                .expect("stack argument");
         }
         if !floats.is_empty() {
             let mut snapshot = engine.snapshot_thread_context();
@@ -130,7 +133,13 @@ impl Fixture {
     }
 
     /// Dispatch a vtable slot on interface `iface`.
-    fn call_iface(&mut self, iface: u16, slot: u8, args: &[u64], floats: &[f32]) -> Result<u64, String> {
+    fn call_iface(
+        &mut self,
+        iface: u16,
+        slot: u8,
+        args: &[u64],
+        floats: &[f32],
+    ) -> Result<u64, String> {
         let name = format!("ID2D1_{iface:04X}::Slot{slot:03}");
         self.call(&name, args, floats)
     }
@@ -224,15 +233,14 @@ fn make_rotate_matrix_rotates_about_its_center() {
     let centre = SCRATCH;
     let out = SCRATCH + 0x100;
     fixture
-        .call(
-            "d2d1makerotatematrix",
-            &[0, centre, out],
-            &[90.0],
-        )
+        .call("d2d1makerotatematrix", &[0, centre, out], &[90.0])
         .expect("rotate matrix");
     let mut matrix = [0.0_f32; 6];
     let mut bytes = [0_u8; 24];
-    fixture.engine.mem_read(out, &mut bytes).expect("read matrix");
+    fixture
+        .engine
+        .mem_read(out, &mut bytes)
+        .expect("read matrix");
     for (index, slot) in matrix.iter_mut().enumerate() {
         let start = index * 4;
         let mut word = [0_u8; 4];
@@ -260,7 +268,10 @@ fn make_skew_matrix_shears_about_its_center() {
         .call("d2d1makeskewmatrix", &[0, 0, centre, out], &[45.0, 0.0])
         .expect("skew matrix");
     let mut bytes = [0_u8; 24];
-    fixture.engine.mem_read(out, &mut bytes).expect("read matrix");
+    fixture
+        .engine
+        .mem_read(out, &mut bytes)
+        .expect("read matrix");
     let mut matrix = [0.0_f32; 6];
     for (index, slot) in matrix.iter_mut().enumerate() {
         let start = index * 4;
@@ -335,7 +346,11 @@ fn the_scalar_exports_answer_their_mathematics() {
     let sin_out = SCRATCH;
     let cos_out = SCRATCH + 0x10;
     fixture
-        .call("d2d1sincos", &[0, sin_out, cos_out], &[std::f32::consts::FRAC_PI_2])
+        .call(
+            "d2d1sincos",
+            &[0, sin_out, cos_out],
+            &[std::f32::consts::FRAC_PI_2],
+        )
         .expect("sin cos");
     let mut bytes = [0_u8; 4];
     fixture.engine.mem_read(sin_out, &mut bytes).expect("sin");
@@ -448,7 +463,10 @@ fn ear_clipping_triangulates_a_square_into_two_triangles() {
         .iter()
         .map(|[a, b, c]| ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() * 0.5)
         .sum();
-    assert!((area - 100.0).abs() < 1e-3, "the triangles tile the square: {area}");
+    assert!(
+        (area - 100.0).abs() < 1e-3,
+        "the triangles tile the square: {area}"
+    );
 }
 
 #[test]
@@ -482,9 +500,17 @@ fn fill_spans_resolve_the_winding_and_even_odd_rules() {
         !point_in_contours(&hole, Point::new(10.0, 10.0), FILL_MODE_WINDING),
         "an oppositely wound ring cancels"
     );
-    assert!(point_in_contours(&hole, Point::new(1.0, 10.0), FILL_MODE_WINDING));
+    assert!(point_in_contours(
+        &hole,
+        Point::new(1.0, 10.0),
+        FILL_MODE_WINDING
+    ));
     // Alternating ignores winding entirely: the overlap is a hole either way.
-    assert!(!point_in_contours(&hole, Point::new(10.0, 10.0), FILL_MODE_ALTERNATE));
+    assert!(!point_in_contours(
+        &hole,
+        Point::new(10.0, 10.0),
+        FILL_MODE_ALTERNATE
+    ));
 
     let triangles = fill_span_triangles(&hole, FILL_MODE_WINDING, 1.0);
     assert!(!triangles.is_empty(), "the region tessellates");
@@ -512,10 +538,22 @@ fn stroke_expansion_covers_the_stroke_width() {
     assert!(!contours.is_empty(), "the stroke expands to contour pieces");
     // The stroke is four pixels wide, so a point 1.9 above the centreline is
     // inside it and 2.1 is not.
-    assert!(point_in_contours(&contours, Point::new(10.0, 1.9), FILL_MODE_WINDING));
-    assert!(!point_in_contours(&contours, Point::new(10.0, 2.1), FILL_MODE_WINDING));
+    assert!(point_in_contours(
+        &contours,
+        Point::new(10.0, 1.9),
+        FILL_MODE_WINDING
+    ));
+    assert!(!point_in_contours(
+        &contours,
+        Point::new(10.0, 2.1),
+        FILL_MODE_WINDING
+    ));
     // Past the end cap (flat by default) nothing is covered.
-    assert!(!point_in_contours(&contours, Point::new(21.0, 0.0), FILL_MODE_WINDING));
+    assert!(!point_in_contours(
+        &contours,
+        Point::new(21.0, 0.0),
+        FILL_MODE_WINDING
+    ));
 
     // A round cap extends the stroke by half its width.
     let round = StrokeStyleRecord {
@@ -605,10 +643,19 @@ fn gradient_stops_interpolate_and_extend() {
     let middle = sample_stops(&stops, 0.5, 1.0);
     let red = (middle >> 16) & 0xFF;
     let blue = middle & 0xFF;
-    assert!(red.abs_diff(blue) <= 1, "halfway is half red, half blue: {middle:#010x}");
+    assert!(
+        red.abs_diff(blue) <= 1,
+        "halfway is half red, half blue: {middle:#010x}"
+    );
     // Out of range clamps to the end stop rather than wrapping.
-    assert_eq!(sample_stops(&stops, -2.0, 1.0), sample_stops(&stops, 0.0, 1.0));
-    assert_eq!(sample_stops(&stops, 3.0, 1.0), sample_stops(&stops, 1.0, 1.0));
+    assert_eq!(
+        sample_stops(&stops, -2.0, 1.0),
+        sample_stops(&stops, 0.0, 1.0)
+    );
+    assert_eq!(
+        sample_stops(&stops, 3.0, 1.0),
+        sample_stops(&stops, 1.0, 1.0)
+    );
     // Opacity scales the alpha, which premultiplies every channel. 255 * 0.5
     // rounds up to 128, not down to 127.
     let translucent = sample_stops(&stops, 0.0, 0.5);
@@ -633,7 +680,10 @@ fn create_factory_hands_back_a_live_factory() {
         .mem_read(out, &mut [0_u8; 8])
         .expect("read out");
     let mut bytes = [0_u8; 8];
-    fixture.engine.mem_read(out, &mut bytes).expect("read object");
+    fixture
+        .engine
+        .mem_read(out, &mut bytes)
+        .expect("read object");
     let factory = u64::from_le_bytes(bytes);
     assert_ne!(factory, 0);
     assert_eq!(fixture.state.d2d1().iface(factory), Some(IFACE_FACTORY));
@@ -696,7 +746,10 @@ fn a_factory1_is_created_for_its_iid_and_a_device_comes_from_it() {
             .expect("create device"),
         0
     );
-    fixture.engine.mem_read(device_out, &mut bytes).expect("read");
+    fixture
+        .engine
+        .mem_read(device_out, &mut bytes)
+        .expect("read");
     let device = u64::from_le_bytes(bytes);
     assert_ne!(device, 0);
     assert_eq!(
@@ -711,7 +764,10 @@ fn a_factory1_is_created_for_its_iid_and_a_device_comes_from_it() {
             .expect("create device context"),
         0
     );
-    fixture.engine.mem_read(context_out, &mut bytes).expect("read");
+    fixture
+        .engine
+        .mem_read(context_out, &mut bytes)
+        .expect("read");
     let context = u64::from_le_bytes(bytes);
     assert_eq!(
         fixture.state.d2d1().iface(context),
@@ -740,12 +796,12 @@ fn a_path_geometry_built_through_its_sink_measures_itself() {
             .expect("create path"),
         0
     );
-    fixture.engine.mem_read(geometry_out, &mut bytes).expect("read");
+    fixture
+        .engine
+        .mem_read(geometry_out, &mut bytes)
+        .expect("read");
     let path = u64::from_le_bytes(bytes);
-    assert_eq!(
-        fixture.state.d2d1().iface(path),
-        Some(IFACE_PATH_GEOMETRY)
-    );
+    assert_eq!(fixture.state.d2d1().iface(path), Some(IFACE_PATH_GEOMETRY));
 
     // Slot 19: Open, which hands back one of this module's sinks.
     let sink_out = SCRATCH + 0x300;
@@ -824,7 +880,10 @@ fn a_path_geometry_built_through_its_sink_measures_itself() {
         )
         .expect("fill contains");
     let mut value = [0_u8; 4];
-    fixture.engine.mem_read(contains_out, &mut value).expect("read");
+    fixture
+        .engine
+        .mem_read(contains_out, &mut value)
+        .expect("read");
     assert_eq!(u32::from_le_bytes(value), 1);
     fixture.write(&super::point_bytes(Point::new(15.0, 5.0)));
     fixture
@@ -836,7 +895,10 @@ fn a_path_geometry_built_through_its_sink_measures_itself() {
             &[0.25],
         )
         .expect("fill contains");
-    fixture.engine.mem_read(contains_out, &mut value).expect("read");
+    fixture
+        .engine
+        .mem_read(contains_out, &mut value)
+        .expect("read");
     assert_eq!(u32::from_le_bytes(value), 0);
 
     // GetBounds (slot 4) reports the square.
@@ -845,7 +907,10 @@ fn a_path_geometry_built_through_its_sink_measures_itself() {
         .call_on(path, IFACE_PATH_GEOMETRY, 4, &[0, bounds_out], &[])
         .expect("bounds");
     let mut bounds = [0_u8; 16];
-    fixture.engine.mem_read(bounds_out, &mut bounds).expect("read");
+    fixture
+        .engine
+        .mem_read(bounds_out, &mut bounds)
+        .expect("read");
     let mut values = [0.0_f32; 4];
     for (index, slot) in values.iter_mut().enumerate() {
         let start = index * 4;
@@ -884,7 +949,10 @@ fn a_rectangle_geometry_reports_the_rect_it_was_built_with() {
             .expect("create rectangle"),
         0
     );
-    fixture.engine.mem_read(geometry_out, &mut bytes).expect("read");
+    fixture
+        .engine
+        .mem_read(geometry_out, &mut bytes)
+        .expect("read");
     let geometry = u64::from_le_bytes(bytes);
     assert_eq!(
         fixture.state.d2d1().iface(geometry),
@@ -894,7 +962,13 @@ fn a_rectangle_geometry_reports_the_rect_it_was_built_with() {
     // ComputeArea over the rectangle.
     let area_out = SCRATCH + 0x300;
     fixture
-        .call_on(geometry, super::IFACE_RECTANGLE_GEOMETRY, 8, &[0, 0, area_out], &[])
+        .call_on(
+            geometry,
+            super::IFACE_RECTANGLE_GEOMETRY,
+            8,
+            &[0, 0, area_out],
+            &[],
+        )
         .expect("area");
     let mut area = [0_u8; 4];
     fixture.engine.mem_read(area_out, &mut area).expect("read");

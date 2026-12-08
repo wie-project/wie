@@ -34,7 +34,6 @@
 //! and refuses rather than half-compiles), and the geometry-shader stream-output
 //! variant (macOS Metal has no counterpart).
 
-
 use ahash::HashMap;
 use anyhow::Result;
 
@@ -252,8 +251,8 @@ pub(crate) fn handle_create_device(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 /// `HRESULT D3D10CreateDevice1(...)` — the 10.1 entry point, which takes the
 /// hardware feature level the guest wants explicitly.
 pub(crate) fn handle_create_device1(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let feature_level = u32::try_from(crate::win64_args::arg(&mut *ctx.engine, 4)? & 0xffff_ffff)
-        .unwrap_or(0);
+    let feature_level =
+        u32::try_from(crate::win64_args::arg(&mut *ctx.engine, 4)? & 0xffff_ffff).unwrap_or(0);
     let out = crate::win64_args::arg(&mut *ctx.engine, 6)?;
     create_device(ctx, feature_level, out, true)
 }
@@ -272,8 +271,8 @@ pub(crate) fn handle_create_device_and_swap_chain(
 pub(crate) fn handle_create_device_and_swap_chain1(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let feature_level = u32::try_from(crate::win64_args::arg(&mut *ctx.engine, 4)? & 0xffff_ffff)
-        .unwrap_or(0);
+    let feature_level =
+        u32::try_from(crate::win64_args::arg(&mut *ctx.engine, 4)? & 0xffff_ffff).unwrap_or(0);
     let description = crate::win64_args::arg(&mut *ctx.engine, 7)?;
     let chain_out = crate::win64_args::arg(&mut *ctx.engine, 8)?;
     let device_out = crate::win64_args::arg(&mut *ctx.engine, 9)?;
@@ -286,8 +285,8 @@ pub(crate) fn handle_create_device_and_swap_chain1(
 pub(crate) fn handle_core_create_device(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let feature_level = u32::try_from(crate::win64_args::arg(&mut *ctx.engine, 3)? & 0xffff_ffff)
-        .unwrap_or(0);
+    let feature_level =
+        u32::try_from(crate::win64_args::arg(&mut *ctx.engine, 3)? & 0xffff_ffff).unwrap_or(0);
     let out = crate::win64_args::arg(&mut *ctx.engine, 4)?;
     create_device(ctx, feature_level, out, true)
 }
@@ -318,7 +317,11 @@ fn create_device_object(
     let Some(record) = create_backing_device(ctx, feature_level)? else {
         return Ok(E_OUTOFMEMORY);
     };
-    let iface = if device_1 { IFACE_DEVICE_1 } else { IFACE_DEVICE };
+    let iface = if device_1 {
+        IFACE_DEVICE_1
+    } else {
+        IFACE_DEVICE
+    };
     let object = alloc_ext_com_object(&mut *ctx.engine, ctx.state, iface, DEVICE_SLOTS)?;
     if object == 0 {
         return Ok(E_OUTOFMEMORY);
@@ -549,7 +552,11 @@ pub(crate) fn handle_create_blob(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     if pointer == 0 {
         return ctx.finish(E_OUTOFMEMORY);
     }
-    write_bytes(&mut *ctx.engine, pointer, &vec![0_u8; usize::try_from(bytes).unwrap_or(0)])?;
+    write_bytes(
+        &mut *ctx.engine,
+        pointer,
+        &vec![0_u8; usize::try_from(bytes).unwrap_or(0)],
+    )?;
     let object = alloc_ext_com_object(&mut *ctx.engine, ctx.state, IFACE_BLOB, BLOB_SLOTS)?;
     if object == 0 {
         return ctx.finish(E_OUTOFMEMORY);

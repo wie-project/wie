@@ -21,9 +21,7 @@ use crate::guest_string::read_utf16_lossy;
 use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::gpu_backend::{DrawOp, Paint};
-use super::{
-    E_INVALIDARG, Matrix, Point, S_OK, point_arg, ptr_arg, rect_arg, u32_arg,
-};
+use super::{E_INVALIDARG, Matrix, Point, S_OK, point_arg, ptr_arg, rect_arg, u32_arg};
 
 /// Line height as a multiple of the font size — DirectWrite's default
 /// single-spacing ratio, which is what a text layout's `GetMetrics` reports.
@@ -40,8 +38,12 @@ pub(crate) fn draw_text(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinAp
     let text = if string == 0 {
         String::new()
     } else {
-        read_utf16_lossy(&mut *ctx.engine, string, usize::try_from(length).unwrap_or(0))
-            .unwrap_or_default()
+        read_utf16_lossy(
+            &mut *ctx.engine,
+            string,
+            usize::try_from(length).unwrap_or(0),
+        )
+        .unwrap_or_default()
     };
     let Some(format) = ctx.state.dwrite().d2d_text_format(format_address) else {
         return ctx.finish(E_INVALIDARG);
@@ -77,7 +79,14 @@ pub(crate) fn draw_text_layout(
         let pen = Point::new(origin.x, origin.y + baseline);
         let mut cursor = pen;
         for character in line.chars() {
-            cursor.x += emit_character(&snapshot.format, character, cursor, &device, &paint, &mut ops);
+            cursor.x += emit_character(
+                &snapshot.format,
+                character,
+                cursor,
+                &device,
+                &paint,
+                &mut ops,
+            );
         }
     }
     if let Some(target) = ctx.state.d2d1().render_target_mut(this) {
@@ -165,7 +174,10 @@ fn layout_string(
         }
         // `DWRITE_TEXT_ALIGNMENT`: 0 leading, 1 trailing, 2 center. Measuring
         // the line first is what lets the pen start at the aligned edge.
-        let measured: f32 = line.chars().map(|character| advance_of(format, character)).sum();
+        let measured: f32 = line
+            .chars()
+            .map(|character| advance_of(format, character))
+            .sum();
         let mut cursor = Point::new(
             pen.x
                 + match format.text_alignment {
@@ -180,12 +192,8 @@ fn layout_string(
                 cursor.x += format.font_size * 2.0;
                 continue;
             }
-            let advance =
-                emit_character(format, character, cursor, &device, &paint, ops);
-            if wrap_right.is_finite()
-                && cursor.x + advance > wrap_right
-                && cursor.x > pen.x
-            {
+            let advance = emit_character(format, character, cursor, &device, &paint, ops);
+            if wrap_right.is_finite() && cursor.x + advance > wrap_right && cursor.x > pen.x {
                 // A soft wrap: the line box advances and the pen returns to the
                 // block's left edge.
                 cursor.y += line_height;
@@ -335,10 +343,7 @@ fn resample_mask(
 /// UINT16* glyphIndices, const FLOAT* glyphAdvances, const D2D1_GLYPH_OFFSET*
 /// glyphOffsets, UINT32 glyphCount, BOOL isSideways, BOOL bidiLevel}` — 48
 /// bytes.
-fn read_glyph_run(
-    ctx: &mut HandlerContext<'_>,
-    address: u64,
-) -> Result<(Vec<u16>, Vec<f32>)> {
+fn read_glyph_run(ctx: &mut HandlerContext<'_>, address: u64) -> Result<(Vec<u16>, Vec<f32>)> {
     if address == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -372,6 +377,3 @@ fn read_glyph_run(
 /// The brush argument index `DrawText` and `DrawGlyphRun` disagree about, kept
 /// named so the two call sites read as the ABI they are.
 const _: () = ();
-
-
-

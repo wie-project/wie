@@ -37,6 +37,9 @@ pub mod ctapi32;
 pub mod d3d10;
 // Direct3D 11: device, resources and the immediate/deferred context, executed
 // on `safe-metal` through `gpu::shader`'s DXBC/DXIL front end.
+/// `d2d1.dll` — Direct2D 1.1: factories, geometries, brushes, render targets,
+/// the effect graph and GPU-accelerated 2D rendering on `safe-metal`.
+pub mod d2d1;
 pub mod d3d11;
 /// Direct3D 12 and `d3d12core.dll` on `safe-metal` + the DXBC/DXIL front ends.
 pub mod d3d12;
@@ -45,9 +48,6 @@ pub mod d3d9_render;
 pub mod d3d9_shader;
 pub mod d3dcompiler;
 pub mod dcomp;
-/// `d2d1.dll` — Direct2D 1.1: factories, geometries, brushes, render targets,
-/// the effect graph and GPU-accelerated 2D rendering on `safe-metal`.
-pub mod d2d1;
 pub mod device_stubs;
 pub mod dinput;
 pub mod dll_lifecycle;

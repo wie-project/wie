@@ -19,7 +19,9 @@ use safe_metal::pipeline::{
     RenderPipelineDescriptor, VertexFormat,
 };
 use safe_metal::render::{FillMode, IndexType};
-use safe_metal::sampler::{AddressMode, CompareFunction as SamplerCompare, Filter, MipFilter, SamplerDescriptor};
+use safe_metal::sampler::{
+    AddressMode, CompareFunction as SamplerCompare, Filter, MipFilter, SamplerDescriptor,
+};
 use safe_metal::texture::{PixelFormat, TextureUsage};
 
 use super::encode::PipelineKey;

@@ -177,7 +177,6 @@ impl Paint {
             _ => None,
         }
     }
-
 }
 
 /// Multiply a premultiplied colour by an 8-bit coverage/alpha.
@@ -310,9 +309,8 @@ pub(crate) fn point_in_triangle(point: Point, triangle: &[Point; 3]) -> bool {
         return false;
     }
     let sign = if area > 0.0 { 1.0 } else { -1.0 };
-    let edge = |p: Point, q: Point| {
-        ((q.x - p.x) * (point.y - p.y) - (q.y - p.y) * (point.x - p.x)) * sign
-    };
+    let edge =
+        |p: Point, q: Point| ((q.x - p.x) * (point.y - p.y) - (q.y - p.y) * (point.x - p.x)) * sign;
     edge(a, b) >= 0.0 && edge(b, c) >= 0.0 && edge(c, a) >= 0.0
 }
 
@@ -475,7 +473,9 @@ mod metal {
     use safe_metal::sampler::{AddressMode, Filter, MipFilter, SamplerDescriptor, SamplerState};
     use safe_metal::texture::{PixelFormat, StorageMode, Texture, TextureDescriptor, TextureUsage};
 
-    use super::{DrawOp, Paint, SHADER_SOURCE, STOP_TABLE_LEN, source_over_blend, stop_table_bytes};
+    use super::{
+        DrawOp, Paint, SHADER_SOURCE, STOP_TABLE_LEN, source_over_blend, stop_table_bytes,
+    };
     use crate::gpu::GpuDevice;
 
     /// The per-draw uniform block the shaders read (`D2DParams`).
@@ -592,7 +592,6 @@ mod metal {
             })
         }
 
-
         /// Draw `ops` into the surface, uploading `base` first and reading the
         /// result back into it.
         ///
@@ -612,8 +611,8 @@ mod metal {
                 let mut pass = RenderPassDescriptor::new();
                 pass.push_color(PassColorAttachment::new(&self.texture).with_load(ColorLoad::Load))
                     .map_err(|error| format!("colour attachment: {error}"))?;
-                let mut encoder =
-                    begin(&command_buffer, &pass).map_err(|error| format!("render pass: {error}"))?;
+                let mut encoder = begin(&command_buffer, &pass)
+                    .map_err(|error| format!("render pass: {error}"))?;
                 for op in ops {
                     self.draw(&mut encoder, op)?;
                 }
@@ -774,14 +773,7 @@ mod metal {
                 Paint::Solid(_) => None,
                 Paint::Linear { .. } | Paint::Radial { .. } => {
                     let bytes = stop_table_bytes(paint.stops().unwrap_or(&[]));
-                    make_texture(
-                        raw,
-                        STOP_TABLE_LEN,
-                        1,
-                        PixelFormat::Bgra8Unorm,
-                        &bytes,
-                    )
-                    .ok()
+                    make_texture(raw, STOP_TABLE_LEN, 1, PixelFormat::Bgra8Unorm, &bytes).ok()
                 }
                 Paint::Bitmap {
                     width,
@@ -885,5 +877,4 @@ impl GpuTarget {
             Err("no Metal device on this host".to_string())
         }
     }
-
 }

@@ -42,18 +42,20 @@ use safe_metal::buffer::{Buffer, StorageMode as BufferStorage};
 use safe_metal::compute::ComputePipeline;
 use safe_metal::depth_stencil::{DepthStencilDescriptor, DepthStencilState};
 use safe_metal::library::{CompileOptions, Function, FunctionKind, Library};
-use safe_metal::pipeline::{RenderPipelineState, VertexAttribute, VertexBufferLayout, VertexDescriptor};
+use safe_metal::pipeline::{
+    RenderPipelineState, VertexAttribute, VertexBufferLayout, VertexDescriptor,
+};
 use safe_metal::sampler::{SamplerDescriptor, SamplerState};
-use safe_metal::texture::{PixelFormat, StorageMode as TextureStorage, Texture, TextureDescriptor, TextureUsage};
+use safe_metal::texture::{
+    PixelFormat, StorageMode as TextureStorage, Texture, TextureDescriptor, TextureUsage,
+};
 
 use super::encode::PipelineKey;
 use super::formats::{
     blend_attachment, pixel_format, render_pipeline_descriptor, sampler_descriptor, texture_usage,
     topology_class, vertex_format,
 };
-use super::state::{
-    Bindings, Command, D3d11State, ResourceKind, SamplerDesc, StateDesc,
-};
+use super::state::{Bindings, Command, D3d11State, ResourceKind, SamplerDesc, StateDesc};
 use crate::gpu::{GpuDevice, stats};
 
 /// The entry point of `library` that runs at `kind`.
@@ -70,9 +72,7 @@ fn stage_function(library: &Library, kind: FunctionKind) -> Result<Function, Str
             return Ok(function);
         }
     }
-    Err(format!(
-        "the translated shader has no {kind:?} entry point"
-    ))
+    Err(format!("the translated shader has no {kind:?} entry point"))
 }
 
 /// A cached GPU buffer: the object plus the CPU-write version it holds.
@@ -161,7 +161,11 @@ impl Renderer {
     ///
     /// A no-op when there is nothing to replay, which is what keeps a guest that
     /// only binds state from paying for a submission.
-    pub(crate) fn submit(&mut self, commands: &[Command], state: &D3d11State) -> Result<(), String> {
+    pub(crate) fn submit(
+        &mut self,
+        commands: &[Command],
+        state: &D3d11State,
+    ) -> Result<(), String> {
         if commands.is_empty() {
             return Ok(());
         }
@@ -328,13 +332,14 @@ impl Renderer {
             let Some(format) = pixel_format(record.format) else {
                 return Ok(());
             };
-            let descriptor = TextureDescriptor::new(record.width.max(1), record.height.max(1), format)
-                .with_mip_levels(record.mip_levels.max(1))
-                .with_sample_count(record.sample_count.max(1))
-                // Shared so `replace_region` can upload the CPU mirror; every
-                // format WIE models here is uncompressed, which Shared accepts.
-                .with_storage_mode(TextureStorage::Shared)
-                .with_usage(texture_usage(record.bind));
+            let descriptor =
+                TextureDescriptor::new(record.width.max(1), record.height.max(1), format)
+                    .with_mip_levels(record.mip_levels.max(1))
+                    .with_sample_count(record.sample_count.max(1))
+                    // Shared so `replace_region` can upload the CPU mirror; every
+                    // format WIE models here is uncompressed, which Shared accepts.
+                    .with_storage_mode(TextureStorage::Shared)
+                    .with_usage(texture_usage(record.bind));
             let texture = Texture::new(self.device.device(), &descriptor)
                 .map_err(|error| format!("texture {object:#x} creation: {error}"))?;
             self.textures.insert(
@@ -368,10 +373,15 @@ impl Renderer {
             }
             // A refusal is a region/format mismatch the pipeline would reject
             // anyway; report it and keep the previous texels.
-            if let Err(error) = cached
-                .texture
-                .replace_region(mip, 0, 0, width, height, bytes, record.row_pitch(mip))
-            {
+            if let Err(error) = cached.texture.replace_region(
+                mip,
+                0,
+                0,
+                width,
+                height,
+                bytes,
+                record.row_pitch(mip),
+            ) {
                 tracing::debug!(
                     target: "wiegui",
                     %error,
@@ -402,7 +412,11 @@ impl Renderer {
 
     /// The `PipelineKey` a draw resolves to, or `None` when the draw cannot
     /// reach Metal (no shader pair, or no colour attachment).
-    pub(crate) fn pipeline_key(&self, bindings: &Bindings, state: &D3d11State) -> Option<PipelineKey> {
+    pub(crate) fn pipeline_key(
+        &self,
+        bindings: &Bindings,
+        state: &D3d11State,
+    ) -> Option<PipelineKey> {
         let vertex_shader = bindings.shaders[0]?;
         let pixel_shader = bindings.shaders[1]?;
         let color_view = *bindings.render_targets.first()?;
@@ -482,12 +496,18 @@ impl Renderer {
         // the prelude, so handing both to one `MTLLibrary` would redefine its
         // helper types. A descriptor's functions may come from different
         // libraries, and each `MTLFunction` keeps its library alive.
-        let vertex_library =
-            Library::from_source(self.device.device(), &vertex_program.msl_source, &CompileOptions::default())
-                .map_err(|error| format!("vertex shader compile: {error}"))?;
-        let pixel_library =
-            Library::from_source(self.device.device(), &pixel_program.msl_source, &CompileOptions::default())
-                .map_err(|error| format!("pixel shader compile: {error}"))?;
+        let vertex_library = Library::from_source(
+            self.device.device(),
+            &vertex_program.msl_source,
+            &CompileOptions::default(),
+        )
+        .map_err(|error| format!("vertex shader compile: {error}"))?;
+        let pixel_library = Library::from_source(
+            self.device.device(),
+            &pixel_program.msl_source,
+            &CompileOptions::default(),
+        )
+        .map_err(|error| format!("pixel shader compile: {error}"))?;
         let vertex_function = stage_function(&vertex_library, FunctionKind::Vertex)?;
         let pixel_function = stage_function(&pixel_library, FunctionKind::Fragment)?;
         let mut descriptor = render_pipeline_descriptor(vertex_function, pixel_function, &key);
@@ -592,16 +612,18 @@ impl Renderer {
 
     /// The GPU buffer a bind site uses, or the zero placeholder.
     pub(crate) fn bound_buffer(&self, object: u64) -> Arc<Buffer> {
-        self.buffers
-            .get(&object)
-            .map_or_else(|| Arc::clone(&self.zero), |cached| Arc::clone(&cached.buffer))
+        self.buffers.get(&object).map_or_else(
+            || Arc::clone(&self.zero),
+            |cached| Arc::clone(&cached.buffer),
+        )
     }
 
     /// The GPU texture a bind site uses, or the white placeholder.
     pub(crate) fn bound_texture(&self, object: u64) -> Arc<Texture> {
-        self.textures
-            .get(&object)
-            .map_or_else(|| Arc::clone(&self.white), |cached| Arc::clone(&cached.texture))
+        self.textures.get(&object).map_or_else(
+            || Arc::clone(&self.white),
+            |cached| Arc::clone(&cached.texture),
+        )
     }
 
     /// Create and cache the sampler a bind site names.
@@ -621,9 +643,7 @@ impl Renderer {
 
     /// The cached sampler for a description, or the default one.
     pub(crate) fn sampler_for(&self, desc: SamplerDesc) -> &SamplerState {
-        self.samplers
-            .get(&desc)
-            .unwrap_or(&self.default_sampler)
+        self.samplers.get(&desc).unwrap_or(&self.default_sampler)
     }
 
     /// The depth-stencil state for a description, creating it on first use.

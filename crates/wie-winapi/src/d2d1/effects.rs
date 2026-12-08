@@ -33,8 +33,8 @@ use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::gpu_backend;
 use super::{
-    D2DObject, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_EFFECT, IFACE_IMAGE,
-    Rect, S_OK, alloc_object, ptr_arg, u32_arg, write_f32s,
+    D2DObject, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_EFFECT, IFACE_IMAGE, Rect, S_OK,
+    alloc_object, ptr_arg, u32_arg, write_f32s,
 };
 
 /// `CLSID_D2D1ColorMatrix`.
@@ -209,10 +209,7 @@ impl EffectRecord {
     /// The value of property `index`, or an empty slice.
     #[must_use]
     pub(crate) fn property(&self, index: usize) -> &[f32] {
-        self.properties
-            .get(index)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.properties.get(index).map(Vec::as_slice).unwrap_or(&[])
     }
 }
 
@@ -232,7 +229,11 @@ impl EffectImage {
             return 0;
         }
         self.pixels
-            .get((y as usize).saturating_mul(self.width as usize).saturating_add(x as usize))
+            .get(
+                (y as usize)
+                    .saturating_mul(self.width as usize)
+                    .saturating_add(x as usize),
+            )
             .copied()
             .unwrap_or(0)
     }
@@ -294,9 +295,18 @@ fn render_effect(
 ) -> Option<EffectImage> {
     let (kind, inputs, properties) = {
         let record = ctx.state.d2d1().effect(address)?;
-        (record.kind, record.inputs.clone(), record.properties.clone())
+        (
+            record.kind,
+            record.inputs.clone(),
+            record.properties.clone(),
+        )
     };
-    let first = render_image_inner(ctx, inputs.first().copied().unwrap_or(0), depth + 1, visited);
+    let first = render_image_inner(
+        ctx,
+        inputs.first().copied().unwrap_or(0),
+        depth + 1,
+        visited,
+    );
     let second = render_image_inner(ctx, inputs.get(1).copied().unwrap_or(0), depth + 1, visited);
     let size = first
         .as_ref()
@@ -333,12 +343,8 @@ fn evaluate(
     second: Option<&EffectImage>,
     size: (u32, u32),
 ) -> cpu::Image {
-    let property = |index: usize| -> &[f32] {
-        properties
-            .get(index)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    };
+    let property =
+        |index: usize| -> &[f32] { properties.get(index).map(Vec::as_slice).unwrap_or(&[]) };
     let scalar = |index: usize, fallback: f32| -> f32 {
         property(index).first().copied().unwrap_or(fallback)
     };
@@ -431,8 +437,9 @@ fn evaluate(
             let mut pixels = vec![0_u32; (width as usize).saturating_mul(height as usize)];
             for y in 0..height as i64 {
                 for x in 0..width as i64 {
-                    let source_index =
-                        (y as usize).saturating_mul(width as usize).saturating_add(x as usize);
+                    let source_index = (y as usize)
+                        .saturating_mul(width as usize)
+                        .saturating_add(x as usize);
                     let alpha = blurred.get(source_index).copied().unwrap_or(0) >> 24;
                     if alpha == 0 {
                         continue;
@@ -603,7 +610,11 @@ fn evaluate(
             let left = rect.first().copied().unwrap_or(0.0).max(0.0) as u32;
             let top = rect.get(1).copied().unwrap_or(0.0).max(0.0) as u32;
             let right = rect.get(2).copied().unwrap_or(source.width as f32).max(0.0) as u32;
-            let bottom = rect.get(3).copied().unwrap_or(source.height as f32).max(0.0) as u32;
+            let bottom = rect
+                .get(3)
+                .copied()
+                .unwrap_or(source.height as f32)
+                .max(0.0) as u32;
             let width = right.saturating_sub(left).min(source.width);
             let height = bottom.saturating_sub(top).min(source.height);
             let mut pixels = vec![0_u32; (width as usize).saturating_mul(height as usize)];
@@ -647,7 +658,10 @@ fn evaluate(
                             .saturating_mul(width as usize)
                             .saturating_add(x as usize),
                     ) {
-                        *slot = source.pixel(source_x.min(source.width.saturating_sub(1)), source_y.min(source.height.saturating_sub(1)));
+                        *slot = source.pixel(
+                            source_x.min(source.width.saturating_sub(1)),
+                            source_y.min(source.height.saturating_sub(1)),
+                        );
                     }
                 }
             }
@@ -728,7 +742,8 @@ fn blur(source: &EffectImage, standard_deviation: f32) -> Vec<u32> {
             let mut accum = [0.0_f32; 4];
             for (index, weight) in kernel.iter().enumerate() {
                 let offset = index as i64 - radius;
-                let sample_x = (x as i64 + offset).clamp(0, i64::from(width).saturating_sub(1)) as u32;
+                let sample_x =
+                    (x as i64 + offset).clamp(0, i64::from(width).saturating_sub(1)) as u32;
                 let channels = unpack(source.pixel(sample_x, y));
                 for channel in 0..4 {
                     accum[channel] += channels[channel] * weight;
@@ -749,7 +764,8 @@ fn blur(source: &EffectImage, standard_deviation: f32) -> Vec<u32> {
             let mut accum = [0.0_f32; 4];
             for (index, weight) in kernel.iter().enumerate() {
                 let offset = index as i64 - radius;
-                let sample_y = (y as i64 + offset).clamp(0, i64::from(height).saturating_sub(1)) as u32;
+                let sample_y =
+                    (y as i64 + offset).clamp(0, i64::from(height).saturating_sub(1)) as u32;
                 let sample_index = (sample_y as usize)
                     .saturating_mul(width as usize)
                     .saturating_add(x as usize);
@@ -824,7 +840,11 @@ pub(crate) fn dispatch(
         // 3: GetPropertyCount(this, count)
         3 => {
             let out = ptr_arg(ctx, 1)?;
-            let count = ctx.state.d2d1().effect(this).map_or(0, |e| e.kind.property_count());
+            let count = ctx
+                .state
+                .d2d1()
+                .effect(this)
+                .map_or(0, |e| e.kind.property_count());
             write_u32(&mut *ctx.engine, out, count)?;
             ctx.finish(S_OK)
         }
@@ -833,11 +853,7 @@ pub(crate) fn dispatch(
             let _index = u32_arg(ctx, 1)?;
             let buffer = ptr_arg(ctx, 2)?;
             let count_address = ptr_arg(ctx, 3)?;
-            let name = ctx
-                .state
-                .d2d1()
-                .effect(this)
-                .map_or("", |e| e.kind.name());
+            let name = ctx.state.d2d1().effect(this).map_or("", |e| e.kind.name());
             write_wide(ctx, buffer, count_address, name)
         }
         // 5: GetPropertyNameLength(this, index, length)
@@ -928,7 +944,9 @@ pub(crate) fn dispatch(
                 while effect.inputs.len() < usize::try_from(count).unwrap_or(0).min(2) {
                     effect.inputs.push(0);
                 }
-                effect.inputs.truncate(usize::try_from(count).unwrap_or(0).clamp(1, 2));
+                effect
+                    .inputs
+                    .truncate(usize::try_from(count).unwrap_or(0).clamp(1, 2));
             }
             ctx.finish(S_OK)
         }
@@ -1047,12 +1065,3 @@ fn write_wide(
     }
     ctx.finish(S_OK)
 }
-
-
-
-
-
-
-
-
-

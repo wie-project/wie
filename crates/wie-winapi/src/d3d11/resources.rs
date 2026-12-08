@@ -27,10 +27,9 @@ use super::{
     E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, FORMAT_UNKNOWN, IFACE_BLEND_STATE, IFACE_BUFFER,
     IFACE_COMPUTE_SHADER, IFACE_DEPTH_STENCIL_STATE, IFACE_DEPTH_STENCIL_VIEW, IFACE_DOMAIN_SHADER,
     IFACE_GEOMETRY_SHADER, IFACE_HULL_SHADER, IFACE_INPUT_LAYOUT, IFACE_PIXEL_SHADER,
-    IFACE_RASTERIZER_STATE, IFACE_RENDER_TARGET_VIEW,
-    IFACE_SAMPLER_STATE, IFACE_SHADER_RESOURCE_VIEW, IFACE_TEXTURE_1D, IFACE_TEXTURE_2D,
-    IFACE_TEXTURE_3D, IFACE_UNORDERED_ACCESS_VIEW, IFACE_VERTEX_SHADER, S_OK, USAGE_DEFAULT,
-    alloc_object,
+    IFACE_RASTERIZER_STATE, IFACE_RENDER_TARGET_VIEW, IFACE_SAMPLER_STATE,
+    IFACE_SHADER_RESOURCE_VIEW, IFACE_TEXTURE_1D, IFACE_TEXTURE_2D, IFACE_TEXTURE_3D,
+    IFACE_UNORDERED_ACCESS_VIEW, IFACE_VERTEX_SHADER, S_OK, USAGE_DEFAULT, alloc_object,
 };
 use crate::gpu::shader::{TranslateOptions, translate_shader_to_msl};
 use crate::guest_memory::{read_bytes, read_i32, read_u32, read_u64, write_u64};
@@ -172,10 +171,7 @@ pub(super) fn create_buffer(
         mip_levels: 1,
         array_size: 1,
         sample_count: 1,
-        byte_stride: read_u32(
-            &mut *ctx.engine,
-            description + BUFFER_DESC_STRUCTURE_STRIDE,
-        )?,
+        byte_stride: read_u32(&mut *ctx.engine, description + BUFFER_DESC_STRUCTURE_STRIDE)?,
         bytes: vec![0_u8; usize::try_from(byte_width).unwrap_or(0)],
         version: 1,
         swap_chain: None,
@@ -222,8 +218,10 @@ pub(super) fn create_texture(
     match kind {
         ResourceKind::Texture1D => {
             record.width = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_WIDTH)?;
-            record.mip_levels = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_MIP_LEVELS)?;
-            record.array_size = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_ARRAY_SIZE)?;
+            record.mip_levels =
+                read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_MIP_LEVELS)?;
+            record.array_size =
+                read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_ARRAY_SIZE)?;
             record.format = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_FORMAT)?;
             record.usage = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_USAGE)?;
             record.bind = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_BIND_FLAGS)?;
@@ -234,7 +232,8 @@ pub(super) fn create_texture(
             record.width = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_WIDTH)?;
             record.height = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_HEIGHT)?;
             record.depth = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_DEPTH)?;
-            record.mip_levels = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_MIP_LEVELS)?;
+            record.mip_levels =
+                read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_MIP_LEVELS)?;
             record.format = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_FORMAT)?;
             record.usage = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_USAGE)?;
             record.bind = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_BIND_FLAGS)?;
@@ -244,8 +243,10 @@ pub(super) fn create_texture(
         _ => {
             record.width = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_WIDTH)?;
             record.height = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_HEIGHT)?;
-            record.mip_levels = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_MIP_LEVELS)?;
-            record.array_size = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_ARRAY_SIZE)?;
+            record.mip_levels =
+                read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_MIP_LEVELS)?;
+            record.array_size =
+                read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_ARRAY_SIZE)?;
             record.format = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_FORMAT)?;
             record.sample_count =
                 read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_SAMPLE_COUNT)?;
@@ -580,10 +581,7 @@ pub(super) fn create_state(
             comparison: read_u32(&mut *ctx.engine, description + SAMPLER_DESC_COMPARISON)?,
             min_lod: read_f32(&mut *ctx.engine, description + SAMPLER_DESC_MIN_LOD)?,
             max_lod: read_f32(&mut *ctx.engine, description + SAMPLER_DESC_MAX_LOD)?,
-            max_anisotropy: read_u32(
-                &mut *ctx.engine,
-                description + SAMPLER_DESC_MAX_ANISOTROPY,
-            )?,
+            max_anisotropy: read_u32(&mut *ctx.engine, description + SAMPLER_DESC_MAX_ANISOTROPY)?,
         }),
     };
     let iface = match slot {
@@ -617,7 +615,9 @@ pub(super) fn create_query(
     let Some(object) = alloc_object(ctx, iface)? else {
         return ctx.finish(E_OUTOFMEMORY);
     };
-    ctx.state.d3d11().insert_query(object, QueryRecord { kind, data: 0 });
+    ctx.state
+        .d3d11()
+        .insert_query(object, QueryRecord { kind, data: 0 });
     write_u64(&mut *ctx.engine, out, object)?;
     ctx.finish(S_OK)
 }

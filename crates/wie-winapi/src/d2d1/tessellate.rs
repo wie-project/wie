@@ -13,12 +13,12 @@
 //! a nonzero fill covers exactly the stroke, by emitting one convex piece per
 //! segment, per join and per cap, all wound the same way.
 
+use super::Point;
 use super::path::{
     CAP_ROUND, CAP_SQUARE, CAP_TRIANGLE, DEFAULT_TOLERANCE, FILL_MODE_ALTERNATE, FILL_MODE_WINDING,
     Figure, JOIN_BEVEL, JOIN_MITER, JOIN_ROUND, PathData, Segment, apply_dashes, contour_area,
     contour_figure, dash_pattern, flatten_figure, normalize_tolerance,
 };
-use super::Point;
 
 /// One tessellated triangle.
 pub(crate) type Triangle = [Point; 3];
@@ -72,7 +72,9 @@ pub(crate) fn ear_clip(contour: &[Point]) -> Vec<Triangle> {
                 other != previous
                     && other != current
                     && other != next
-                    && ring.get(other).is_some_and(|p| point_in_triangle(*p, a, b, c))
+                    && ring
+                        .get(other)
+                        .is_some_and(|p| point_in_triangle(*p, a, b, c))
             });
             if blocked {
                 continue;
@@ -132,7 +134,11 @@ fn point_in_triangle(p: Point, a: Point, b: Point, c: Point) -> bool {
 /// hole. `band` is the band height in the points' own space; a quarter pixel
 /// gives the GPU path sub-pixel edges without a stencil pass.
 #[must_use]
-pub(crate) fn fill_span_triangles(contours: &[Vec<Point>], fill_mode: u32, band: f32) -> Vec<Triangle> {
+pub(crate) fn fill_span_triangles(
+    contours: &[Vec<Point>],
+    fill_mode: u32,
+    band: f32,
+) -> Vec<Triangle> {
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     for point in contours.iter().flatten() {
@@ -193,7 +199,10 @@ pub(crate) fn scanline_crossings(contours: &[Vec<Point>], y: f32, fill_mode: u32
             let Some(&a) = contour.get(index) else {
                 continue;
             };
-            let b = contour.get((index + 1) % contour.len()).copied().unwrap_or(a);
+            let b = contour
+                .get((index + 1) % contour.len())
+                .copied()
+                .unwrap_or(a);
             // The half-open rule (`a.y <= y < b.y`) counts a vertex sitting
             // exactly on the scanline once, not twice.
             if (a.y <= y) == (b.y <= y) {
@@ -244,7 +253,10 @@ pub(crate) fn winding_at(contours: &[Vec<Point>], point: Point) -> i32 {
             let Some(&a) = contour.get(index) else {
                 continue;
             };
-            let b = contour.get((index + 1) % contour.len()).copied().unwrap_or(a);
+            let b = contour
+                .get((index + 1) % contour.len())
+                .copied()
+                .unwrap_or(a);
             if (a.y <= point.y) == (b.y <= point.y) {
                 continue;
             }
@@ -274,7 +286,10 @@ pub(crate) fn even_odd_at(contours: &[Vec<Point>], point: Point) -> bool {
             let Some(&a) = contour.get(index) else {
                 continue;
             };
-            let b = contour.get((index + 1) % contour.len()).copied().unwrap_or(a);
+            let b = contour
+                .get((index + 1) % contour.len())
+                .copied()
+                .unwrap_or(a);
             if (a.y > point.y) == (b.y > point.y) {
                 continue;
             }
@@ -368,17 +383,26 @@ pub(crate) fn stroke_outline(
         let runs = if dash.is_empty() {
             vec![(polyline.clone(), figure.closed)]
         } else {
-            apply_dashes(&polyline, &dash, width.abs(), style.dash_offset, figure.closed)
-                .into_iter()
-                .map(|run| (run, false))
-                .collect()
+            apply_dashes(
+                &polyline,
+                &dash,
+                width.abs(),
+                style.dash_offset,
+                figure.closed,
+            )
+            .into_iter()
+            .map(|run| (run, false))
+            .collect()
         };
         for (points, closed) in runs {
             stroke_polyline(&points, closed, half, style, &mut contours);
         }
     }
     PathData {
-        figures: contours.iter().map(|contour| contour_figure(contour)).collect(),
+        figures: contours
+            .iter()
+            .map(|contour| contour_figure(contour))
+            .collect(),
         fill_mode: FILL_MODE_WINDING,
     }
 }
@@ -582,7 +606,6 @@ fn ring(points: Vec<Point>) -> Vec<Point> {
         points
     }
 }
-
 
 /// A single-segment figure, used when a caller wants a line as a path.
 #[must_use]

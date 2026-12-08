@@ -59,7 +59,6 @@ pub(crate) struct Rect {
 }
 
 impl Rect {
-
     /// Width, never negative.
     #[must_use]
     pub(crate) fn width(self) -> f32 {
@@ -72,7 +71,6 @@ impl Rect {
         (self.bottom - self.top).max(0.0)
     }
 
-
     /// The smallest rectangle containing both.
     #[must_use]
     pub(crate) fn union(self, other: Self) -> Self {
@@ -83,8 +81,6 @@ impl Rect {
             bottom: self.bottom.max(other.bottom),
         }
     }
-
-
 }
 
 /// A `D2D1_MATRIX_3X2_F`: row-major `m11 m12 m21 m22 dx dy`.
@@ -285,11 +281,7 @@ pub(crate) fn write_f32s_bytes(values: &[f32]) -> Vec<u8> {
 }
 
 /// Write `values` as consecutive little-endian `f32` values at `address`.
-pub(crate) fn write_f32s(
-    engine: &mut dyn CpuEngine,
-    address: u64,
-    values: &[f32],
-) -> Result<()> {
+pub(crate) fn write_f32s(engine: &mut dyn CpuEngine, address: u64, values: &[f32]) -> Result<()> {
     if address == 0 {
         return Ok(());
     }
@@ -316,7 +308,6 @@ pub(crate) fn read_rect(engine: &mut dyn CpuEngine, address: u64) -> Result<Rect
         bottom,
     })
 }
-
 
 /// Read a `D2D1_MATRIX_3X2_F` at `address`.
 pub(crate) fn read_matrix(engine: &mut dyn CpuEngine, address: u64) -> Result<Matrix> {
@@ -348,12 +339,10 @@ pub(crate) fn write_matrix(engine: &mut dyn CpuEngine, address: u64, matrix: Mat
     write_f32s(engine, address, &matrix.0)
 }
 
-
 /// Write a `D2D1_COLOR_F` at `address`.
 pub(crate) fn write_color(engine: &mut dyn CpuEngine, address: u64, color: Color) -> Result<()> {
     write_f32s(engine, address, &[color.r, color.g, color.b, color.a])
 }
-
 
 // ── argument-shaped guest readers ──────────────────────────────────────────
 //
@@ -393,7 +382,6 @@ pub(crate) fn f32s_arg<const N: usize>(
     let address = ptr_arg(ctx, index)?;
     read_f32s::<N>(&mut *ctx.engine, address)
 }
-
 
 // ── test-only byte encoders ────────────────────────────────────────────────
 //
@@ -483,7 +471,8 @@ pub(crate) fn finish_floats(
     for (register, pair) in values.chunks(2).enumerate() {
         let low = pair.first().copied().unwrap_or(0.0);
         let high = pair.get(1).copied().unwrap_or(0.0);
-        let packed = u128::from(u64::from(low.to_bits())) | (u128::from(u64::from(high.to_bits())) << 32);
+        let packed =
+            u128::from(u64::from(low.to_bits())) | (u128::from(u64::from(high.to_bits())) << 32);
         if let Some(slot) = snapshot.xmm.get_mut(register) {
             *slot = packed;
         }
@@ -491,5 +480,3 @@ pub(crate) fn finish_floats(
     ctx.engine.restore_thread_context(&snapshot);
     ctx.finish(S_OK)
 }
-
-

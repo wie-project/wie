@@ -73,10 +73,7 @@ impl Fixture {
 
 /// `D3D10CreateDevice(adapter, driver_type, software, flags, sdk_version, out)`.
 fn create_device(fixture: &mut Fixture) -> u64 {
-    let status = fixture.call(
-        "d3d10createdevice",
-        &[0, 1, 0, 0, 29, SCRATCH],
-    );
+    let status = fixture.call("d3d10createdevice", &[0, 1, 0, 0, 29, SCRATCH]);
     assert_eq!(status, S_OK, "D3D10CreateDevice must succeed");
     let device = fixture.read_u64(SCRATCH);
     assert_ne!(device, 0);
@@ -150,7 +147,10 @@ fn resource_creation_forwards_to_the_d3d11_device() {
     let status = fixture.call("ID3D10_0200::Slot003", &[device, desc, 0, SCRATCH + 8]);
     assert_eq!(status, 0, "CreateBuffer forwards through the façade");
     let buffer = fixture.read_u64(SCRATCH + 8);
-    assert!(fixture.state.d3d11().is_live(buffer), "the buffer is a D3D11 object");
+    assert!(
+        fixture.state.d3d11().is_live(buffer),
+        "the buffer is a D3D11 object"
+    );
 }
 
 #[test]
@@ -177,14 +177,20 @@ fn state_block_masks_are_self_consistent() {
     assert_eq!(fixture.call("d3d10stateblockmaskdisableall", &[mask]), S_OK);
     let bytes = {
         let mut bytes = vec![0_u8; usize::try_from(size.min(64)).unwrap_or(0)];
-        fixture.engine.mem_read(mask, &mut bytes).expect("read the mask");
+        fixture
+            .engine
+            .mem_read(mask, &mut bytes)
+            .expect("read the mask");
         bytes
     };
     assert!(bytes.iter().all(|byte| *byte == 0), "DisableAll zeroes it");
     assert_eq!(fixture.call("d3d10stateblockmaskenableall", &[mask]), S_OK);
     let bytes = {
         let mut bytes = vec![0_u8; usize::try_from(size.min(64)).unwrap_or(0)];
-        fixture.engine.mem_read(mask, &mut bytes).expect("read the mask");
+        fixture
+            .engine
+            .mem_read(mask, &mut bytes)
+            .expect("read the mask");
         bytes
     };
     assert!(bytes.iter().all(|byte| *byte == 0xFF), "EnableAll fills it");
@@ -215,7 +221,10 @@ fn the_unmodelled_pieces_report_not_implemented() {
 #[test]
 fn parse_slot_reads_the_extended_com_name() {
     assert_eq!(parse_slot("ID3D10_0200::Slot003"), Some((IFACE_DEVICE, 3)));
-    assert_eq!(parse_slot("ID3D10_0201::Slot000"), Some((IFACE_DEVICE_1, 0)));
+    assert_eq!(
+        parse_slot("ID3D10_0201::Slot000"),
+        Some((IFACE_DEVICE_1, 0))
+    );
     assert_eq!(parse_slot("createdevice"), None);
     assert_eq!(
         crate::fake_va::ext_com_method_name(IFACE_DEVICE, 3).as_deref(),

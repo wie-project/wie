@@ -61,17 +61,17 @@ pub(super) fn handle_map(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     }
     // The guest writes through a guest block; the mirror is what `Unmap` copies
     // back out of it, so the block is the guest's own working copy.
-    let Some((length, pitch, depth_pitch)) = ctx.state.d3d11().resource(resource).and_then(|record| {
-        let (start, len) = record.subresource_range(subresource)?;
-        let _ = start;
-        Some((
-            len,
-            record.map_row_pitch(),
-            record
-                .map_row_pitch()
-                .saturating_mul(record.row_count(0)),
-        ))
-    }) else {
+    let Some((length, pitch, depth_pitch)) =
+        ctx.state.d3d11().resource(resource).and_then(|record| {
+            let (start, len) = record.subresource_range(subresource)?;
+            let _ = start;
+            Some((
+                len,
+                record.map_row_pitch(),
+                record.map_row_pitch().saturating_mul(record.row_count(0)),
+            ))
+        })
+    else {
         return ctx.finish(E_INVALIDARG);
     };
     let block = ctx
@@ -116,7 +116,11 @@ pub(super) fn handle_map(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 pub(super) fn handle_unmap(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let resource = ctx.engine.read_rdx()?;
     let subresource = low(ctx.engine.read_r8()?);
-    let Some(mapped) = ctx.state.d3d11().resource(resource).and_then(|record| record.mapped)
+    let Some(mapped) = ctx
+        .state
+        .d3d11()
+        .resource(resource)
+        .and_then(|record| record.mapped)
     else {
         // Unmapping a resource that was never mapped is a guest bug D3D ignores.
         return ctx.finish(0);
@@ -159,7 +163,8 @@ pub(super) fn update_subresource(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let source_pitch = usize::try_from(row_pitch).unwrap_or(0).max(row_bytes);
     let mut staged = vec![0_u8; rows.saturating_mul(row_bytes)];
     for row in 0..rows {
-        let source = data.saturating_add(u64::try_from(row.saturating_mul(source_pitch)).unwrap_or(0));
+        let source =
+            data.saturating_add(u64::try_from(row.saturating_mul(source_pitch)).unwrap_or(0));
         let target = row.saturating_mul(row_bytes);
         let Some(slice) = staged.get_mut(target..target.saturating_add(row_bytes)) else {
             break;
@@ -236,30 +241,41 @@ pub(super) fn copy_mirror(
     else {
         return ctx.finish(E_INVALIDARG);
     };
-    let Some((width, height, pitch, rows)) = ctx.state.d3d11().resource(destination).map(|record| {
-        (
-            record.width,
-            record.height,
-            record.row_pitch(0),
-            record.row_count(0),
-        )
-    }) else {
+    let Some((width, height, pitch, rows)) =
+        ctx.state.d3d11().resource(destination).map(|record| {
+            (
+                record.width,
+                record.height,
+                record.row_pitch(0),
+                record.row_count(0),
+            )
+        })
+    else {
         return ctx.finish(E_INVALIDARG);
     };
     let (left, top, right, bottom) = region.unwrap_or((0, 0, width, height));
     let bytes_per_texel = usize::try_from(pitch / width.max(1)).unwrap_or(4).max(1);
     let source_pitch = usize::try_from(pitch).unwrap_or(0);
-    let mut staged = vec![0_u8; usize::try_from(pitch).unwrap_or(0) * usize::try_from(rows).unwrap_or(0)];
+    let mut staged =
+        vec![0_u8; usize::try_from(pitch).unwrap_or(0) * usize::try_from(rows).unwrap_or(0)];
     for row in top..bottom.min(rows) {
         for column in left..right.min(width) {
             let source_index = usize::try_from(row)
                 .unwrap_or(0)
                 .saturating_mul(source_pitch)
-                .saturating_add(usize::try_from(column).unwrap_or(0).saturating_mul(bytes_per_texel));
+                .saturating_add(
+                    usize::try_from(column)
+                        .unwrap_or(0)
+                        .saturating_mul(bytes_per_texel),
+                );
             let target_index = usize::try_from(row)
                 .unwrap_or(0)
                 .saturating_mul(source_pitch)
-                .saturating_add(usize::try_from(column).unwrap_or(0).saturating_mul(bytes_per_texel));
+                .saturating_add(
+                    usize::try_from(column)
+                        .unwrap_or(0)
+                        .saturating_mul(bytes_per_texel),
+                );
             let Some(source_texel) =
                 source_bytes.get(source_index..source_index.saturating_add(bytes_per_texel))
             else {

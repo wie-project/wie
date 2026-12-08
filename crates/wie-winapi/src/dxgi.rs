@@ -36,15 +36,15 @@ use ahash::HashMap;
 use anyhow::Result;
 use wie_cpu::CpuEngine;
 
+use crate::WinApiState;
 use crate::fake_va::HostComIface;
+use crate::gpu::{RenderTarget, shared_gpu};
 use crate::guest_memory::{
     read_bytes, read_u32, read_u64, write_bytes, write_i32, write_u32, write_u64,
 };
 use crate::guest_string::write_utf16_c_string;
 use crate::host_com::{IID_IUNKNOWN, alloc_host_com_object, parse_com_slot};
 use crate::kernel32::low_u32;
-use crate::gpu::{RenderTarget, shared_gpu};
-use crate::WinApiState;
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -1438,9 +1438,7 @@ fn existing_target(state: &mut WinApiState, chain: u64) -> Option<std::sync::Arc
 
 /// Allocate an `IDXGIAdapter` object — the one adapter a device's
 /// `IDXGIDevice::GetAdapter` hands out.
-pub(crate) fn create_adapter_object(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<Option<u64>> {
+pub(crate) fn create_adapter_object(ctx: &mut HandlerContext<'_>) -> Result<Option<u64>> {
     alloc_object(ctx, HostComIface::DxgiAdapter, ADAPTER_SLOTS)
 }
 

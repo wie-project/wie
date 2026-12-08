@@ -18,8 +18,7 @@ use super::path::{FILL_MODE_ALTERNATE, PathData, flatten_path};
 use super::render_target::{DIP_BASELINE_DPI, RenderTargetRecord};
 use super::tessellate::{StrokeStyleRecord, fill_span_triangles, stroke_outline};
 use super::{
-    E_INVALIDARG, Matrix, Point, Rect,
-    S_OK, f32_arg, ptr_arg, read_point, read_rect, rect_arg,
+    E_INVALIDARG, Matrix, Point, Rect, S_OK, f32_arg, ptr_arg, read_point, read_rect, rect_arg,
 };
 
 /// Tessellation band height in device pixels: a quarter pixel gives a fill an
@@ -90,7 +89,9 @@ pub(crate) fn paint_for(
         BrushRecord::Solid { color, .. } => {
             Some(Paint::Solid(color.scaled_alpha(opacity).to_argb()))
         }
-        BrushRecord::Linear { start, end, stops, .. } => {
+        BrushRecord::Linear {
+            start, end, stops, ..
+        } => {
             let combined = device.mul(brush_transform);
             Some(Paint::Linear {
                 start: start.transform(&combined),
@@ -242,7 +243,9 @@ pub(crate) fn draw_rounded(
         return ctx.finish(E_INVALIDARG);
     };
     let path = PathData {
-        figures: vec![super::path::rounded_rectangle_figure(rect, radii[0], radii[1])],
+        figures: vec![super::path::rounded_rectangle_figure(
+            rect, radii[0], radii[1],
+        )],
         fill_mode: FILL_MODE_ALTERNATE,
     };
     let triangles = if fill {
@@ -399,7 +402,11 @@ pub(crate) fn draw_bitmap(ctx: &mut HandlerContext<'_>, this: u64) -> Result<Win
         extend: super::brush::EXTEND_MODE_CLAMP,
         pixels,
     };
-    let triangles = fill_triangles(&rect_path(destination), &device, super::path::DEFAULT_TOLERANCE);
+    let triangles = fill_triangles(
+        &rect_path(destination),
+        &device,
+        super::path::DEFAULT_TOLERANCE,
+    );
     record(ctx, this, triangles, paint);
     ctx.finish(S_OK)
 }
@@ -438,9 +445,3 @@ pub(crate) fn draw_image(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinA
     record(ctx, this, triangles, paint);
     ctx.finish(S_OK)
 }
-
-
-
-
-
-

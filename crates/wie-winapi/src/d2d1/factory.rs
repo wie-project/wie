@@ -10,12 +10,12 @@ use super::geometry::{GeometryKind, GeometryRecord};
 use super::render_target::RenderTargetRecord;
 use super::tessellate::StrokeStyleRecord;
 use super::{
-    D2DObject, DEVICE_SLOTS, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
-    IFACE_DEVICE, IFACE_DEVICE_CONTEXT, IFACE_ELLIPSE_GEOMETRY, IFACE_FACTORY1,
-    IFACE_GEOMETRY_GROUP, IFACE_PATH_GEOMETRY, IFACE_RECTANGLE_GEOMETRY,
-    IFACE_ROUNDED_RECTANGLE_GEOMETRY, IFACE_STROKE_STYLE, IFACE_STROKE_STYLE1,
-    IFACE_TRANSFORMED_GEOMETRY, Matrix, Point, Rect, S_OK, alloc_object, f32_arg, matrix_arg,
-    ptr_arg, read_f32s, read_matrix, read_rect, rect_arg, u32_arg, write_object_out,
+    D2DObject, DEVICE_SLOTS, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_DEVICE,
+    IFACE_DEVICE_CONTEXT, IFACE_ELLIPSE_GEOMETRY, IFACE_FACTORY1, IFACE_GEOMETRY_GROUP,
+    IFACE_PATH_GEOMETRY, IFACE_RECTANGLE_GEOMETRY, IFACE_ROUNDED_RECTANGLE_GEOMETRY,
+    IFACE_STROKE_STYLE, IFACE_STROKE_STYLE1, IFACE_TRANSFORMED_GEOMETRY, Matrix, Point, Rect, S_OK,
+    alloc_object, f32_arg, matrix_arg, ptr_arg, read_f32s, read_matrix, read_rect, rect_arg,
+    u32_arg, write_object_out,
 };
 
 /// The factory's own settings — nothing a guest can observe beyond the interface

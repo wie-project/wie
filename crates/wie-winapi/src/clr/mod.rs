@@ -183,7 +183,8 @@ pub(crate) fn read_wide(engine: &mut dyn CpuEngine, address: u64) -> Result<Stri
     if address == 0 {
         return Ok(String::new());
     }
-    crate::guest_string::read_utf16_lossy(engine, address, MAX_WIDE_UNITS).context("guest wide string")
+    crate::guest_string::read_utf16_lossy(engine, address, MAX_WIDE_UNITS)
+        .context("guest wide string")
 }
 
 // ── Extended-COM interface ids ──────────────────────────────────────────

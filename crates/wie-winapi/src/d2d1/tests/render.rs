@@ -39,12 +39,21 @@ fn begin_draw_clear_and_fill_rectangle_land_the_expected_pixels() {
     fixture.write(&color_bytes(Color::from_rgba8(255, 0, 0, 255)));
     assert_eq!(
         fixture
-            .call_on(target, IFACE_RENDER_TARGET, 8, &[SCRATCH, 0, brush_out], &[])
+            .call_on(
+                target,
+                IFACE_RENDER_TARGET,
+                8,
+                &[SCRATCH, 0, brush_out],
+                &[]
+            )
             .expect("create solid brush"),
         0
     );
     let mut bytes = [0_u8; 8];
-    fixture.engine.mem_read(brush_out, &mut bytes).expect("read");
+    fixture
+        .engine
+        .mem_read(brush_out, &mut bytes)
+        .expect("read");
     let brush = u64::from_le_bytes(bytes);
     assert!(matches!(
         fixture.state.d2d1().get(brush),
@@ -113,10 +122,19 @@ fn fill_geometry_and_anti_aliasing_produce_partial_coverage() {
     let brush_out = SCRATCH + 0x100;
     fixture.write(&color_bytes(Color::WHITE));
     fixture
-        .call_on(target, IFACE_RENDER_TARGET, 8, &[SCRATCH, 0, brush_out], &[])
+        .call_on(
+            target,
+            IFACE_RENDER_TARGET,
+            8,
+            &[SCRATCH, 0, brush_out],
+            &[],
+        )
         .expect("brush");
     let mut bytes = [0_u8; 8];
-    fixture.engine.mem_read(brush_out, &mut bytes).expect("read");
+    fixture
+        .engine
+        .mem_read(brush_out, &mut bytes)
+        .expect("read");
     let brush = u64::from_le_bytes(bytes);
 
     assert_eq!(
@@ -171,10 +189,19 @@ fn a_layer_composites_its_draws_with_group_opacity() {
     let brush_out = SCRATCH + 0x200;
     fixture.write(&color_bytes(Color::WHITE));
     fixture
-        .call_on(target, IFACE_RENDER_TARGET, 8, &[SCRATCH, 0, brush_out], &[])
+        .call_on(
+            target,
+            IFACE_RENDER_TARGET,
+            8,
+            &[SCRATCH, 0, brush_out],
+            &[],
+        )
         .expect("brush");
     let mut bytes = [0_u8; 8];
-    fixture.engine.mem_read(brush_out, &mut bytes).expect("read");
+    fixture
+        .engine
+        .mem_read(brush_out, &mut bytes)
+        .expect("read");
     let brush = u64::from_le_bytes(bytes);
     fixture.write_rect(Rect {
         left: 0.0,
@@ -221,10 +248,19 @@ fn a_clip_confines_a_fill_to_its_rectangle() {
     let brush_out = SCRATCH + 0x100;
     fixture.write(&color_bytes(Color::WHITE));
     fixture
-        .call_on(target, IFACE_RENDER_TARGET, 8, &[SCRATCH, 0, brush_out], &[])
+        .call_on(
+            target,
+            IFACE_RENDER_TARGET,
+            8,
+            &[SCRATCH, 0, brush_out],
+            &[],
+        )
         .expect("brush");
     let mut bytes = [0_u8; 8];
-    fixture.engine.mem_read(brush_out, &mut bytes).expect("read");
+    fixture
+        .engine
+        .mem_read(brush_out, &mut bytes)
+        .expect("read");
     let brush = u64::from_le_bytes(bytes);
     fixture.write_rect(Rect {
         left: 0.0,
@@ -285,7 +321,10 @@ fn a_gradient_brush_varies_across_the_fill() {
         0
     );
     let mut object = [0_u8; 8];
-    fixture.engine.mem_read(collection_out, &mut object).expect("read");
+    fixture
+        .engine
+        .mem_read(collection_out, &mut object)
+        .expect("read");
     let collection = u64::from_le_bytes(object);
 
     // Start (0,0) to end (16,0).
@@ -308,7 +347,10 @@ fn a_gradient_brush_varies_across_the_fill() {
             .expect("linear brush"),
         0
     );
-    fixture.engine.mem_read(brush_out, &mut object).expect("read");
+    fixture
+        .engine
+        .mem_read(brush_out, &mut object)
+        .expect("read");
     let brush = u64::from_le_bytes(object);
 
     fixture.write_rect(Rect {
@@ -355,10 +397,19 @@ fn draw_text_lays_glyphs_down_at_the_layout_origin() {
     let brush_out = SCRATCH + 0x300;
     fixture.write(&color_bytes(Color::WHITE));
     fixture
-        .call_on(target, IFACE_RENDER_TARGET, 8, &[SCRATCH, 0, brush_out], &[])
+        .call_on(
+            target,
+            IFACE_RENDER_TARGET,
+            8,
+            &[SCRATCH, 0, brush_out],
+            &[],
+        )
         .expect("brush");
     let mut object = [0_u8; 8];
-    fixture.engine.mem_read(brush_out, &mut object).expect("read");
+    fixture
+        .engine
+        .mem_read(brush_out, &mut object)
+        .expect("read");
     let brush = u64::from_le_bytes(object);
 
     let rect_ptr = SCRATCH;
@@ -401,7 +452,8 @@ fn the_flood_and_blur_effects_chain_through_the_dag() {
     let mut fixture = Fixture::new();
     // A flood of opaque white, then a Gaussian blur of it.
     let flood = 0x6000_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Flood);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Flood);
     record.properties[0] = vec![1.0, 1.0, 1.0, 1.0];
     fixture
         .state
@@ -409,7 +461,8 @@ fn the_flood_and_blur_effects_chain_through_the_dag() {
         .insert(flood, D2DObject::Effect(Box::new(record)));
 
     let blur = 0x6100_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::GaussianBlur);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::GaussianBlur);
     record.properties[0] = vec![2.0, 2.0];
     record.inputs[0] = flood;
     fixture
@@ -430,7 +483,8 @@ fn the_flood_and_blur_effects_chain_through_the_dag() {
 fn the_color_matrix_effect_rewrites_channels() {
     let mut fixture = Fixture::new();
     let source = 0x6200_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Flood);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Flood);
     record.properties[0] = vec![1.0, 0.0, 0.0, 1.0];
     fixture
         .state
@@ -439,7 +493,8 @@ fn the_color_matrix_effect_rewrites_channels() {
 
     // Swap red and blue by permuting the matrix's rows.
     let matrix = 0x6300_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::ColorMatrix);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::ColorMatrix);
     record.properties[0] = vec![
         0.0, 0.0, 1.0, 0.0, 0.0, // r = b
         0.0, 1.0, 0.0, 0.0, 0.0, // g = g
@@ -466,7 +521,8 @@ fn crop_scale_opacity_composite_and_affine_transform_behave() {
     // A 4x4 opaque green flood, cropped to 2x2.
     let mut fixture = Fixture::new();
     let source = 0x6400_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Flood);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Flood);
     record.properties[0] = vec![0.0, 1.0, 0.0, 1.0];
     fixture
         .state
@@ -474,7 +530,8 @@ fn crop_scale_opacity_composite_and_affine_transform_behave() {
         .insert(source, D2DObject::Effect(Box::new(record)));
 
     let crop = 0x6500_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Crop);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Crop);
     record.properties[0] = vec![0.0, 0.0, 2.0, 2.0];
     record.inputs[0] = source;
     fixture
@@ -490,7 +547,8 @@ fn crop_scale_opacity_composite_and_affine_transform_behave() {
 
     // Scale by two.
     let scale = 0x6600_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Scale);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Scale);
     record.properties[0] = vec![2.0, 2.0];
     record.inputs[0] = crop;
     fixture
@@ -506,7 +564,8 @@ fn crop_scale_opacity_composite_and_affine_transform_behave() {
 
     // Opacity at one half.
     let opacity = 0x6700_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Opacity);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Opacity);
     record.properties[0] = vec![0.5];
     record.inputs[0] = source;
     fixture
@@ -516,14 +575,16 @@ fn crop_scale_opacity_composite_and_affine_transform_behave() {
     {
         let mut ctx =
             HandlerContext::new(&mut fixture.engine, test_environment(), &mut fixture.state);
-        let image = crate::d2d1::effects::render_image(&mut ctx, opacity).expect("opacity evaluates");
+        let image =
+            crate::d2d1::effects::render_image(&mut ctx, opacity).expect("opacity evaluates");
         let alpha = (image.pixel(0, 0) >> 24) & 0xFF;
         assert!(alpha.abs_diff(127) <= 2, "half opacity: {alpha}");
     }
 
     // Composite source-over against a transparent destination keeps the source.
     let composite = 0x6800_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Composite);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Composite);
     record.inputs[0] = source;
     fixture
         .state
@@ -532,13 +593,15 @@ fn crop_scale_opacity_composite_and_affine_transform_behave() {
     {
         let mut ctx =
             HandlerContext::new(&mut fixture.engine, test_environment(), &mut fixture.state);
-        let image = crate::d2d1::effects::render_image(&mut ctx, composite).expect("composite evaluates");
+        let image =
+            crate::d2d1::effects::render_image(&mut ctx, composite).expect("composite evaluates");
         assert_eq!(image.pixel(0, 0) >> 24 & 0xFF, 0xFF, "the source survives");
     }
 
     // A 2D affine transform translates the image.
     let affine = 0x6900_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::AffineTransform);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::AffineTransform);
     record.properties[0] = vec![1.0, 0.0, 0.0, 1.0, 2.0, 0.0];
     record.inputs[0] = source;
     fixture
@@ -547,7 +610,11 @@ fn crop_scale_opacity_composite_and_affine_transform_behave() {
         .insert(affine, D2DObject::Effect(Box::new(record)));
     let mut ctx = HandlerContext::new(&mut fixture.engine, test_environment(), &mut fixture.state);
     let image = crate::d2d1::effects::render_image(&mut ctx, affine).expect("affine evaluates");
-    assert_eq!(image.pixel(0, 0), 0, "the first column is the translated gap");
+    assert_eq!(
+        image.pixel(0, 0),
+        0,
+        "the first column is the translated gap"
+    );
     assert_ne!(image.pixel(2, 0), 0, "the image moved right by two");
 }
 
@@ -555,7 +622,8 @@ fn crop_scale_opacity_composite_and_affine_transform_behave() {
 fn an_effect_cycle_is_cut_rather_than_recursing_forever() {
     let mut fixture = Fixture::new();
     let effect = 0x6A00_u64;
-    let mut record = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::GaussianBlur);
+    let mut record =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::GaussianBlur);
     record.inputs[0] = effect;
     fixture
         .state
@@ -624,7 +692,8 @@ fn draw_image_renders_the_effect_into_the_target() {
         .d2d1()
         .insert(target, D2DObject::RenderTarget(Box::new(record)));
     let flood = 0x4400_u64;
-    let mut effect = crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Flood);
+    let mut effect =
+        crate::d2d1::effects::EffectRecord::new(crate::d2d1::effects::EffectKind::Flood);
     effect.properties[0] = vec![1.0, 0.0, 0.0, 1.0];
     fixture
         .state
@@ -657,7 +726,12 @@ fn draw_image_renders_the_effect_into_the_target() {
     assert_eq!((pixel >> 24) & 0xFF, 0xFF, "and opaque");
     // The GPU path and the CPU path agree on the result.
     if gpu_backend::gpu_available() {
-        assert!(record.pixels().iter().all(|texel| *texel & 0x00FF_FFFF == 0x00FF_0000));
+        assert!(
+            record
+                .pixels()
+                .iter()
+                .all(|texel| *texel & 0x00FF_FFFF == 0x00FF_0000)
+        );
     }
 }
 
@@ -736,4 +810,3 @@ fn the_stop_table_matches_the_sampler() {
     let middle = table[(gpu_backend::STOP_TABLE_LEN as usize / 2) * 4];
     assert!(middle.abs_diff(128) <= 2, "{middle}");
 }
-

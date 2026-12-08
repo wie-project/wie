@@ -93,7 +93,9 @@ impl Figure {
     /// The point the next appended segment starts from.
     #[must_use]
     pub(crate) fn current_point(&self) -> Point {
-        self.segments.last().map_or(self.start, |segment| segment.end())
+        self.segments
+            .last()
+            .map_or(self.start, |segment| segment.end())
     }
 
     /// This figure under `matrix`.
@@ -441,7 +443,10 @@ pub(crate) fn contour_area(contour: &[Point]) -> f32 {
         let Some(&a) = contour.get(index) else {
             continue;
         };
-        let b = contour.get((index + 1) % contour.len()).copied().unwrap_or(a);
+        let b = contour
+            .get((index + 1) % contour.len())
+            .copied()
+            .unwrap_or(a);
         doubled += a.x * b.y - b.x * a.y;
     }
     doubled * 0.5

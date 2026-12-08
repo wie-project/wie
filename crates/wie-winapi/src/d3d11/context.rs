@@ -25,13 +25,15 @@
 
 use anyhow::Result;
 
+use super::commands::{
+    copy_resource, copy_subresource_region, execute_command_list, finish_async,
+    finish_command_list, get_data, handle_map, handle_unmap, resolve_subresource,
+    update_subresource,
+};
 use super::state::{Bindings, Command, DrawArgs, Scissor, Viewport};
 use super::{E_INVALIDARG, E_NOTIMPL, E_POINTER, IFACE_COMMAND_LIST, dispatch_child_slots};
 use crate::guest_memory::{read_u32, read_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
-use super::commands::{
-    handle_map, handle_unmap, update_subresource, copy_resource, copy_subresource_region, resolve_subresource, execute_command_list, finish_command_list, finish_async, get_data,
-};
 
 /// A `D3D11_VIEWPORT`: `TopLeftX`, `TopLeftY`, `Width`, `Height`, `MinDepth`,
 /// `MaxDepth` — 24 bytes, no padding.
@@ -256,7 +258,11 @@ fn binding_array(bindings: &mut Bindings, stage: usize, kind: BindKind) -> &mut 
 
 /// `*SetConstantBuffers` / `*SetShaderResources` / `*SetSamplers`, which share
 /// one argument shape: `(start slot, count, pointer to an object array)`.
-fn set_buffers(ctx: &mut HandlerContext<'_>, stage: usize, kind: BindKind) -> Result<WinApiHandlerResult> {
+fn set_buffers(
+    ctx: &mut HandlerContext<'_>,
+    stage: usize,
+    kind: BindKind,
+) -> Result<WinApiHandlerResult> {
     set_resources(ctx, stage, kind)
 }
 
@@ -313,7 +319,9 @@ fn set_samplers(ctx: &mut HandlerContext<'_>, stage: usize) -> Result<WinApiHand
 fn set_vertex_buffers(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     let start = usize::try_from(ctx.engine.read_rdx()? & 0xffff_ffff).unwrap_or(0);
-    let count = usize::try_from(ctx.engine.read_r8()? & 0xffff_ffff).unwrap_or(0).min(32);
+    let count = usize::try_from(ctx.engine.read_r8()? & 0xffff_ffff)
+        .unwrap_or(0)
+        .min(32);
     let buffers = ctx.engine.read_r9()?;
     let strides = super::argument(ctx, 4)?;
     let offsets = super::argument(ctx, 5)?;
@@ -322,7 +330,10 @@ fn set_vertex_buffers(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         let stride_address = strides.saturating_add(u64::try_from(index).unwrap_or(0) * 4);
         let offset_address = offsets.saturating_add(u64::try_from(index).unwrap_or(0) * 4);
         decoded.push((
-            read_u64(&mut *ctx.engine, buffers.saturating_add(u64::try_from(index).unwrap_or(0) * 8))?,
+            read_u64(
+                &mut *ctx.engine,
+                buffers.saturating_add(u64::try_from(index).unwrap_or(0) * 8),
+            )?,
             read_u32(&mut *ctx.engine, stride_address)?,
             read_u32(&mut *ctx.engine, offset_address)?,
         ));
@@ -347,7 +358,9 @@ fn set_vertex_buffers(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 /// `OMSetRenderTargets`.
 fn set_render_targets(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
-    let count = usize::try_from(ctx.engine.read_rdx()? & 0xffff_ffff).unwrap_or(0).min(8);
+    let count = usize::try_from(ctx.engine.read_rdx()? & 0xffff_ffff)
+        .unwrap_or(0)
+        .min(8);
     let views = ctx.engine.read_r8()?;
     let depth = ctx.engine.read_r9()?;
     let mut decoded = Vec::with_capacity(count);
@@ -366,11 +379,15 @@ fn set_render_targets(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 /// guest's own state is read in; the two halves write different arrays.
 fn set_render_targets_and_uavs(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
-    let count = usize::try_from(ctx.engine.read_rdx()? & 0xffff_ffff).unwrap_or(0).min(8);
+    let count = usize::try_from(ctx.engine.read_rdx()? & 0xffff_ffff)
+        .unwrap_or(0)
+        .min(8);
     let views = ctx.engine.read_r8()?;
     let depth = ctx.engine.read_r9()?;
     let uav_start = usize::try_from(super::argument(ctx, 4)? & 0xffff_ffff).unwrap_or(0);
-    let uav_count = usize::try_from(super::argument(ctx, 5)? & 0xffff_ffff).unwrap_or(0).min(8);
+    let uav_count = usize::try_from(super::argument(ctx, 5)? & 0xffff_ffff)
+        .unwrap_or(0)
+        .min(8);
     let uavs = super::argument(ctx, 6)?;
     let mut decoded = Vec::with_capacity(count);
     for index in 0..count {
@@ -438,7 +455,9 @@ fn apply_render_targets(
 fn set_unordered_access(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     let start = usize::try_from(ctx.engine.read_rdx()? & 0xffff_ffff).unwrap_or(0);
-    let count = usize::try_from(ctx.engine.read_r8()? & 0xffff_ffff).unwrap_or(0).min(8);
+    let count = usize::try_from(ctx.engine.read_r8()? & 0xffff_ffff)
+        .unwrap_or(0)
+        .min(8);
     let views = ctx.engine.read_r9()?;
     let mut decoded = Vec::with_capacity(count);
     for index in 0..count {
@@ -467,12 +486,16 @@ fn set_unordered_access(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 /// `RSSetViewports`.
 fn set_viewports(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
-    let count = usize::try_from(ctx.engine.read_rdx()? & 0xffff_ffff).unwrap_or(0).min(16);
+    let count = usize::try_from(ctx.engine.read_rdx()? & 0xffff_ffff)
+        .unwrap_or(0)
+        .min(16);
     let viewports = ctx.engine.read_r8()?;
     let mut decoded = Vec::with_capacity(count);
     for index in 0..count {
         let base = viewports.saturating_add(
-            u64::try_from(index).unwrap_or(0).saturating_mul(VIEWPORT_SIZE),
+            u64::try_from(index)
+                .unwrap_or(0)
+                .saturating_mul(VIEWPORT_SIZE),
         );
         decoded.push(Viewport {
             x: f32::from_bits(read_u32(&mut *ctx.engine, base + VIEWPORT_TOP_LEFT_X)?),
@@ -666,7 +689,10 @@ fn clear_unordered_access(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     if let Some(resource) = resource
         && let Some(record) = ctx.state.d3d11().resource_mut(resource)
     {
-        let pattern = words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+        let pattern = words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<u8>>();
         if !pattern.is_empty() {
             let empty = record.bytes.is_empty();
             let len = record.bytes.len();
@@ -794,4 +820,3 @@ pub(crate) fn dispatch_command_list(
 pub(super) fn low(value: u64) -> u32 {
     u32::try_from(value & 0xffff_ffff).unwrap_or(0)
 }
-
