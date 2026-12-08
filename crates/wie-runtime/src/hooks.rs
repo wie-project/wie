@@ -1,13 +1,12 @@
 //! Fake API registration and dense VA decode for the runtime hook range.
 
-use ahash::HashMap;
+use ahash::{HashMap, HashSet, HashSetExt};
 use anyhow::Result;
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use wie_winapi::port::{
-    ComIface, ComMethod, FakeVa, WinApiId, WinApiTraits, decode_fake_va, encode_export,
-    encode_unresolved, resolve_winapi_id, winapi_id_export,
+    ComIface, ComMethod, FakeVa, WinApiId, WinApiTraits, builtin_export_library, decode_fake_va,
+    encode_export, encode_unresolved, resolve_winapi_id, winapi_id_export,
 };
 
 /// Runtime fake API dispatch entry (IAT soft slots + trace metadata).
@@ -41,27 +40,36 @@ pub struct RuntimeFakeApiEntry {
 ///
 /// Init cost was O(n²) in import count (linear scan for every intern call);
 /// on large mingw / MSVC CRT bundles this was a measurable startup drag.
+///
+/// A clone is a handle to the same table: the `LoadLibrary` resolver interns
+/// names while the dispatcher decodes their slots, so both must see one.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SoftApiTable {
+    rows: Arc<RwLock<SoftRows>>,
+}
+
+#[derive(Debug, Default)]
+struct SoftRows {
     entries: Vec<RuntimeFakeApiEntry>,
     /// Lowercase `(library, name)` → index into `entries`.
     ///
-    /// Only used by [`Self::intern`]; the enum-of-callers path reads through
-    /// [`Self::get`] by dense index, so lookups on the hot handler path stay
-    /// O(1) without touching this map.
+    /// Only used by [`SoftApiTable::intern`]; stops are decoded by dense index.
     lookup: HashMap<SoftApiKey, u16>,
 }
 
 impl SoftApiTable {
-    /// Look up a soft entry by dense index (O(1) on the handler path).
+    /// Look up a soft entry by dense index.
     #[must_use]
-    pub(crate) fn get(&self, index: u16) -> Option<&RuntimeFakeApiEntry> {
-        self.entries.get(index as usize)
+    pub(crate) fn get(&self, index: u16) -> Option<RuntimeFakeApiEntry> {
+        let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
+        rows.entries.get(usize::from(index)).cloned()
     }
 
+    /// Every entry interned so far.
     #[must_use]
-    pub(crate) fn as_slice(&self) -> &[RuntimeFakeApiEntry] {
-        &self.entries
+    pub(crate) fn snapshot(&self) -> Vec<RuntimeFakeApiEntry> {
+        let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
+        rows.entries.clone()
     }
 
     /// Intern `(library, name)` → encoded VA (stable across duplicates).
@@ -72,22 +80,23 @@ impl SoftApiTable {
         iat_slot_va: u64,
     ) -> Result<(u64, RuntimeFakeApiEntry)> {
         let key = SoftApiKey::new(library, name);
-        if let Some(&idx) = self.lookup.get(&key)
-            && let Some(existing) = self.entries.get(usize::from(idx))
+        let mut rows = self.rows.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&idx) = rows.lookup.get(&key)
+            && let Some(existing) = rows.entries.get(usize::from(idx))
         {
             return Ok((existing.fake_target_va, existing.clone()));
         }
 
-        let idx = self.entries.len();
+        let idx = rows.entries.len();
         let idx_u16 =
             u16::try_from(idx).map_err(|_| anyhow::anyhow!("soft API table exceeds 32767"))?;
         if idx_u16 >= 0x8000 {
             anyhow::bail!("soft API table exceeds encoding capacity");
         }
         let va = encode_unresolved(idx_u16);
-        let entry = make_entry(va, library.to_owned(), name.to_owned(), iat_slot_va);
-        self.entries.push(entry.clone());
-        self.lookup.insert(key, idx_u16);
+        let entry = fake_api_entry(va, library.to_owned(), name.to_owned(), iat_slot_va);
+        rows.entries.push(entry.clone());
+        rows.lookup.insert(key, idx_u16);
         Ok((va, entry))
     }
 }
@@ -135,7 +144,7 @@ pub(crate) struct ResolvedFakeApi {
     pub traits: WinApiTraits,
 }
 
-pub(crate) fn make_entry(
+pub(crate) fn fake_api_entry(
     fake_target_va: u64,
     library: String,
     name: String,
@@ -143,13 +152,8 @@ pub(crate) fn make_entry(
 ) -> RuntimeFakeApiEntry {
     let winapi_id = resolve_winapi_id(&library, &name);
     let mut traits = winapi_id.map(WinApiId::traits).unwrap_or_default();
-    // ExitProcess / CRT exit: handled specially in the session loop.
-    if (library.eq_ignore_ascii_case("KERNEL32.dll") && name.eq_ignore_ascii_case("ExitProcess"))
-        || (wie_winapi::port::is_ucrt_library(&library)
-            && (name.eq_ignore_ascii_case("exit")
-                || name.eq_ignore_ascii_case("_exit")
-                || name.eq_ignore_ascii_case("abort")))
-    {
+    // ExitProcess: handled specially in the session loop.
+    if library.eq_ignore_ascii_case("KERNEL32.dll") && name.eq_ignore_ascii_case("ExitProcess") {
         traits = WinApiTraits::EMPTY.with_exit_process();
     }
     // Align traits with planted guest stubs even if WinApiId map is incomplete.
@@ -182,11 +186,12 @@ pub(crate) fn resolve_import_fake_va(
     iat_slot_va: u64,
     soft: &mut SoftApiTable,
 ) -> Result<(u64, RuntimeFakeApiEntry)> {
+    let library = builtin_export_library(library, name);
     if let Some(id) = resolve_winapi_id(library, name) {
         let va = encode_export(id);
         return Ok((
             va,
-            make_entry(va, library.to_owned(), name.to_owned(), iat_slot_va),
+            fake_api_entry(va, library.to_owned(), name.to_owned(), iat_slot_va),
         ));
     }
     soft.intern(library, name, iat_slot_va)
@@ -195,7 +200,7 @@ pub(crate) fn resolve_import_fake_va(
 /// O(1) decode of a host-stop address into dispatch metadata.
 ///
 /// Hot-path classification (guest stub, noisy, exit process, …) is
-/// pre-computed by `make_entry` and embedded in `WinApiId::traits()` for Export
+/// pre-computed by `fake_api_entry` and embedded in `WinApiId::traits()` for Export
 /// entries — no need to re-classify guest stubs on the hot path.
 ///
 /// `library` and `name` borrow from [`winapi_id_export`]'s static strings for
@@ -215,12 +220,12 @@ pub(crate) fn resolve_fake_api_at(address: u64, soft: &SoftApiTable) -> Option<R
             })
         }
         FakeVa::Unresolved(index) => {
-            let e = soft.get(index)?;
+            let entry = soft.get(index)?;
             Some(ResolvedFakeApi {
-                library: Cow::Owned(e.library.to_string()),
-                name: Cow::Owned(e.name.to_string()),
-                winapi_id: e.winapi_id,
-                traits: e.traits,
+                library: Cow::Owned(entry.library.to_string()),
+                name: Cow::Owned(entry.name.to_string()),
+                winapi_id: entry.winapi_id,
+                traits: entry.traits,
             })
         }
         FakeVa::Com { iface, method } => resolve_com(iface, method),
@@ -254,7 +259,8 @@ pub(crate) fn collect_stub_entries(
     iat_entries: &[RuntimeFakeApiEntry],
     soft: &SoftApiTable,
 ) -> Vec<RuntimeFakeApiEntry> {
-    let soft_len = soft.as_slice().len();
+    let soft = soft.snapshot();
+    let soft_len = soft.len();
     let mut seen = HashSet::with_capacity(iat_entries.len().max(soft_len));
     let mut out = Vec::with_capacity(iat_entries.len().max(soft_len));
 
@@ -262,7 +268,7 @@ pub(crate) fn collect_stub_entries(
         seen.insert(e.fake_target_va);
         out.push(e.clone());
     }
-    for e in soft.as_slice() {
+    for e in &soft {
         if seen.insert(e.fake_target_va) {
             out.push(e.clone());
         }

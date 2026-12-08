@@ -19,9 +19,9 @@ use super::{
     WM_SYSKEYDOWN, WinApiHandlerResult, WinApiState, make_command_wparam, with_typed_read,
 };
 use crate::HandlerContext;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::handles::{Haccel, Hwnd};
 use crate::state::KeyboardState;
+use crate::win64_args::{ArgReg, read_arg};
 use wie_pe::resources::AccelEntry;
 
 /// `ACCEL` `fFlags` bits (winuser.h).
@@ -161,11 +161,12 @@ pub fn handle_destroy_accelerator_table(
     let state = &mut *ctx.state;
     let accel_handle = read_arg(engine, ArgReg::Rcx, "DestroyAcceleratorTable")?;
 
-    let ws = state.window_state();
-    let before = ws.accel_tables.len();
-    ws.accel_tables
+    let window_state = state.window_state();
+    let before = window_state.accel_tables.len();
+    window_state
+        .accel_tables
         .retain(|record| record.handle != accel_handle);
-    let return_value = u64::from(ws.accel_tables.len() != before);
+    let return_value = u64::from(window_state.accel_tables.len() != before);
 
     ctx.finish(return_value)
 }
@@ -218,7 +219,9 @@ fn handle_translate_accelerator_impl(
     // runtime invariant (`window_state()` get_or_init's it on demand).
     // Host keyboard writes (set_key_state) reach the guest array here.
     state.drain_key_writes();
-    let keyboard: Option<&KeyboardState> = state.try_window_state().map(|ws| &ws.keyboard_state);
+    let keyboard: Option<&KeyboardState> = state
+        .try_window_state()
+        .map(|window_state| &window_state.keyboard_state);
     let command_id: Option<u16> = state
         .process
         .main_module_accelerators

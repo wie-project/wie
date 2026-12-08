@@ -29,73 +29,27 @@ pub(crate) use blit::resolve_32bpp_dib;
 pub(crate) use pixel::clip_blit_rect;
 
 // ── Shared CPU argument marshalling ─────────────────────────────────────
+//
+// The Win64 argument layout itself lives in [`crate::win64_args`], the one
+// module every handler reads its arguments through.
 
+use crate::win64_args::arg;
 use anyhow::{Context, Result};
-use wie_cpu::CpuEngine;
-
-/// A Win64 integer-argument register (`RCX`, `RDX`, `R8`, `R9`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ArgReg {
-    /// First integer argument.
-    Rcx,
-    /// Second integer argument.
-    Rdx,
-    /// Third integer argument.
-    R8,
-    /// Fourth integer argument.
-    R9,
-}
-
-impl ArgReg {
-    /// The register's ABI name as it appears in handler error context strings.
-    #[must_use]
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Rcx => "RCX",
-            Self::Rdx => "RDX",
-            Self::R8 => "R8",
-            Self::R9 => "R9",
-        }
-    }
-}
-
-/// Read one integer-argument register from the CPU engine.
-fn read_reg(engine: &mut dyn CpuEngine, reg: ArgReg) -> Result<u64> {
-    Ok(match reg {
-        ArgReg::Rcx => engine.read_rcx()?,
-        ArgReg::Rdx => engine.read_rdx()?,
-        ArgReg::R8 => engine.read_r8()?,
-        ArgReg::R9 => engine.read_r9()?,
-    })
-}
-
-/// Read a Win64 integer argument register, wrapping failures in an
-/// `{api_name}`-scoping context (shared by the USER32/GDI32/D3D9/OpenGL32
-/// handler modules).
-///
-/// The formatting is lazy — no allocation on the success path.
-pub(crate) fn read_arg(engine: &mut dyn CpuEngine, reg: ArgReg, api_name: &str) -> Result<u64> {
-    read_reg(engine, reg).with_context(|| format!("failed to read {} for {api_name}", reg.as_str()))
-}
 
 /// Shared tail for benign no-op stub handlers: read and discard the first
-/// `n_args` integer arguments (so unread-register state is still validated),
-/// then finish with `retval`.
+/// `arg_count` integer arguments (so unread-register state is still validated),
+/// then finish with `return_value`.
 pub(crate) fn finish_after_discarding(
     ctx: &mut crate::HandlerContext<'_>,
-    n_args: usize,
-    retval: u64,
+    arg_count: usize,
+    return_value: u64,
 ) -> Result<crate::WinApiHandlerResult> {
-    for (index, reg) in [ArgReg::Rcx, ArgReg::Rdx, ArgReg::R8, ArgReg::R9]
-        .into_iter()
-        .enumerate()
-    {
-        if index >= n_args {
-            break;
-        }
-        read_reg(ctx.engine, reg)?;
+    // Register arguments only, exactly as before: a stub that claims more than
+    // four arguments has nothing to validate in a stack slot it never uses.
+    for index in 0..arg_count.min(4) {
+        arg(ctx.engine, index)?;
     }
-    ctx.finish(retval)
+    ctx.finish(return_value)
 }
 
 /// The `gdi32.dll` soft export census — the single list behind
@@ -113,11 +67,15 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createbitmap",
     "createellipticrgn",
     "createpalette",
+    "createpatternbrush",
     "createpolygonrgn",
     "createrectrgn",
     "describepixelformat",
     "enumfontfamiliesexa",
     "enumfontfamiliesexw",
+    "gdialphablend",
+    "gdigradientfill",
+    "gditransparentblt",
     "getdevicegammaramp",
     "getdibits",
     "geticmprofilew",
@@ -142,8 +100,8 @@ pub fn dispatch_gdi32_extra(
     ctx: &mut crate::HandlerContext<'_>,
     name: &str,
 ) -> anyhow::Result<Option<crate::WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lower_name = name.to_ascii_lowercase();
+    match lower_name.as_str() {
         "getdibits" => Ok(Some(dib::handle_get_dib_bits(ctx)?)),
         "setdibits" => Ok(Some(dib::handle_set_dib_bits(ctx)?)),
         "setdibitstodevice" => Ok(Some(dib::handle_set_dib_bits_to_device(ctx)?)),
@@ -178,9 +136,17 @@ pub fn dispatch_gdi32_extra(
         "describepixelformat" => Ok(Some(handle_describe_pixel_format(ctx)?)),
         "swapbuffers" => Ok(Some(handle_swap_buffers(ctx)?)),
         "createbitmap" => Ok(Some(handle_create_bitmap(ctx)?)),
+        "createpatternbrush" => Ok(Some(handle_create_pattern_brush(ctx)?)),
         "setdevicegammaramp" => Ok(Some(handle_set_device_gamma_ramp(ctx)?)),
         "getdevicegammaramp" => Ok(Some(handle_get_device_gamma_ramp(ctx)?)),
         "geticmprofilew" => Ok(Some(handle_get_icm_profile_w(ctx)?)),
+        // The three MSIMG32 exports are GDI32's in real Windows, and Wine's
+        // `msimg32.dll` is a forwarder to exactly these names: a guest that
+        // loads it reaches the forward target, so the compositing that
+        // `crate::msimg32` already does must answer here too.
+        "gdialphablend" => crate::msimg32::dispatch_msimg32(ctx, "alphablend"),
+        "gdigradientfill" => crate::msimg32::dispatch_msimg32(ctx, "gradientfill"),
+        "gditransparentblt" => crate::msimg32::dispatch_msimg32(ctx, "transparentblt"),
         _ => Ok(None),
     }
 }
@@ -232,7 +198,7 @@ pub fn handle_create_bitmap(
     let height = engine.read_rdx()?;
     let _planes = engine.read_r8()?;
     let _bits_per_pixel = engine.read_r9()?;
-    let _bits = engine.read_rsp()?.wrapping_add(0x28); // lpvBits on the stack
+    let _bits = arg(engine, 4).context("failed to read lpvBits")?;
     let handle = if width == 0 || height == 0 {
         0
     } else {

@@ -1,28 +1,13 @@
 use super::*;
 use crate::registry::HKEY_CURRENT_USER;
 use crate::state::WinApiEnvironment;
+use crate::test_support::test_engine;
 use crate::{HandlerContext, WinApiState};
 use wie_cpu::{CpuEngine, IcedCpu};
 
-const STACK_VA: u64 = 0x100_0000;
-const STACK_SIZE: usize = 0x1_0000;
-// STACK_VA + STACK_SIZE - 0x100 (leave room for a dummy return address).
+// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
 const STACK_TOP: u64 = 0x100_FF00;
 const NOTEPAD_KEY: u64 = 0x100;
-
-/// Minimal engine for handler unit tests: maps guest pages with a valid
-/// return address on the stack (mirrors `state/tests.rs::test_engine`).
-fn test_engine() -> IcedCpu {
-    let mut cpu = IcedCpu::open_x86_64();
-    cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-        .expect("map test memory");
-    cpu.mem_map(STACK_VA, STACK_SIZE, wie_cpu::RwxPerms::ALL)
-        .expect("map test stack");
-    cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-        .expect("write return address");
-    cpu.write_rsp(STACK_TOP).ok();
-    cpu
-}
 
 fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
     cpu.write_rcx(rcx).ok();
@@ -93,9 +78,9 @@ fn run_set_value_w(
 ) -> u64 {
     write_regs(engine, NOTEPAD_KEY, name_va, 0, u64::from(value_type));
     write_stack_args(engine, data_va, u64::from(cb_data));
-    let r = handle_reg_set_value_ex_w(&mut HandlerContext::new(engine, test_env(), state))
+    let result = handle_reg_set_value_ex_w(&mut HandlerContext::new(engine, test_env(), state))
         .expect("RegSetValueExW handler");
-    r.return_value
+    result.return_value
 }
 
 fn run_query_value_w(
@@ -108,9 +93,9 @@ fn run_query_value_w(
 ) -> u64 {
     write_regs(engine, NOTEPAD_KEY, name_va, 0, type_va);
     write_stack_args(engine, data_va, cb_va);
-    let r = handle_reg_query_value_ex_w(&mut HandlerContext::new(engine, test_env(), state))
+    let result = handle_reg_query_value_ex_w(&mut HandlerContext::new(engine, test_env(), state))
         .expect("RegQueryValueExW handler");
-    r.return_value
+    result.return_value
 }
 
 fn read_u32_at(engine: &mut IcedCpu, addr: u64) -> u32 {
@@ -243,13 +228,13 @@ fn test_set_query_ansi_variant_round_trip() {
     // RegSetValueExA(hKey, "searchString", 0, REG_SZ, data, 8)
     write_regs(&mut engine, NOTEPAD_KEY, name_va, 0, u64::from(1_u32));
     write_stack_args(&mut engine, data_va, 8);
-    let r = handle_reg_set_value_ex_a(&mut HandlerContext::new(
+    let result = handle_reg_set_value_ex_a(&mut HandlerContext::new(
         &mut engine,
         test_env(),
         &mut state,
     ))
     .expect("RegSetValueExA handler");
-    assert_eq!(r.return_value, 0);
+    assert_eq!(result.return_value, 0);
 
     // Query via W (value names are store-wide; encoding only affects the call).
     let wname_va = 0x5100;
@@ -287,21 +272,21 @@ fn test_delete_value_then_missing() {
     let ansi_name_va = 0x5200;
     write_ansi(&mut engine, ansi_name_va, "fWrap");
     write_regs(&mut engine, NOTEPAD_KEY, ansi_name_va, 0, 0);
-    let r = handle_reg_delete_value_a(&mut HandlerContext::new(
+    let result = handle_reg_delete_value_a(&mut HandlerContext::new(
         &mut engine,
         test_env(),
         &mut state,
     ))
     .expect("RegDeleteValueA handler");
-    assert_eq!(r.return_value, 0); // ERROR_SUCCESS
+    assert_eq!(result.return_value, 0); // ERROR_SUCCESS
 
-    let r = handle_reg_delete_value_a(&mut HandlerContext::new(
+    let result = handle_reg_delete_value_a(&mut HandlerContext::new(
         &mut engine,
         test_env(),
         &mut state,
     ))
     .expect("RegDeleteValueA handler");
-    assert_eq!(r.return_value, 2); // ERROR_FILE_NOT_FOUND
+    assert_eq!(result.return_value, 2); // ERROR_FILE_NOT_FOUND
 }
 
 #[test]
@@ -318,13 +303,13 @@ fn test_unknown_key_returns_invalid_handle() {
     // Handle 0x999 does not exist.
     write_regs(&mut engine, 0x999, name_va, 0, u64::from(4_u32));
     write_stack_args(&mut engine, data_va, 4);
-    let r = handle_reg_set_value_ex_w(&mut HandlerContext::new(
+    let result = handle_reg_set_value_ex_w(&mut HandlerContext::new(
         &mut engine,
         test_env(),
         &mut state,
     ))
     .expect("RegSetValueExW handler");
-    assert_eq!(r.return_value, 6); // ERROR_INVALID_HANDLE
+    assert_eq!(result.return_value, 6); // ERROR_INVALID_HANDLE
 }
 
 #[test]
@@ -401,13 +386,13 @@ fn test_nested_key_handles_share_value_path() {
     // Set through the nested handle.
     write_regs(&mut engine, 0x201, name_va, 0, u64::from(4_u32));
     write_stack_args(&mut engine, data_va, 4);
-    let r = handle_reg_set_value_ex_w(&mut HandlerContext::new(
+    let result = handle_reg_set_value_ex_w(&mut HandlerContext::new(
         &mut engine,
         test_env(),
         &mut state,
     ))
     .expect("RegSetValueExW handler");
-    assert_eq!(r.return_value, 0);
+    assert_eq!(result.return_value, 0);
 
     // Query through the directly-opened handle: same path, same value.
     let type_va = 0x4300;
@@ -418,12 +403,12 @@ fn test_nested_key_handles_share_value_path() {
         .expect("write capacity");
     write_regs(&mut engine, 0x202, name_va, 0, type_va);
     write_stack_args(&mut engine, query_buf, cb_va);
-    let r = handle_reg_query_value_ex_w(&mut HandlerContext::new(
+    let result = handle_reg_query_value_ex_w(&mut HandlerContext::new(
         &mut engine,
         test_env(),
         &mut state,
     ))
     .expect("RegQueryValueExW handler");
-    assert_eq!(r.return_value, 0);
+    assert_eq!(result.return_value, 0);
     assert_eq!(read_u32_at(&mut engine, query_buf), 1);
 }

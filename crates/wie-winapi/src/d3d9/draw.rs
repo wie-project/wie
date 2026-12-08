@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 
 use super::buffer::BufferKind;
 use super::capture::StreamBytes;
-use super::raster::{draw_vertex_stream, draw_vertex_stream_host, primitive_vertex_count};
+use super::raster::{draw_vertex_stream, draw_vertex_stream_host_in};
 use super::{D3D_OK, D3DERR_INVALIDCALL, D3DFMT_INDEX32};
 use crate::WinApiState;
 use crate::d3d9_render::parse_fvf;
@@ -137,9 +137,8 @@ pub(super) fn draw_buffer_form_common(
             usize::try_from(stream_base).unwrap_or(usize::MAX),
         )
     };
-    let vertex_count = primitive_vertex_count(primitive_type, primitive_count).unwrap_or(0);
 
-    let (index_data, index_size, index_offset, vertex_base) = match indexed {
+    let (index_data, index_size_bytes, index_offset, vertex_base) = match indexed {
         Some((base_vertex_index, start_index)) => {
             let index_va = state.d3d9().d3d9_index_buffer_va;
             if index_va == 0 {
@@ -153,11 +152,11 @@ pub(super) fn draw_buffer_form_common(
                 let BufferKind::Index { format } = index_record.kind else {
                     return Ok(D3DERR_INVALIDCALL);
                 };
-                let index_size =
+                let index_size_bytes =
                     usize::try_from(if format == D3DFMT_INDEX32 { 4 } else { 2 }).unwrap_or(2);
                 // The whole index buffer, shared; `StartIndex` travels
                 // separately as `index_offset` (unchanged semantics).
-                (std::sync::Arc::clone(&index_record.data), index_size)
+                (std::sync::Arc::clone(&index_record.data), index_size_bytes)
             };
             // BaseVertexIndex is a signed INT: bit 31 is the sign.
             let base_vertex = i64::try_from(base_vertex_index & u64::from(u32::MAX)).unwrap_or(0);
@@ -166,8 +165,13 @@ pub(super) fn draw_buffer_form_common(
             } else {
                 base_vertex
             };
-            let start = usize::try_from(start_index & u64::from(u32::MAX)).unwrap_or(0);
-            (Some(index_bytes.0), index_bytes.1, start, base_vertex)
+            let index_offset = usize::try_from(start_index & u64::from(u32::MAX)).unwrap_or(0);
+            (
+                Some(index_bytes.0),
+                index_bytes.1,
+                index_offset,
+                base_vertex,
+            )
         }
         None => (None, 0, 0, 0),
     };
@@ -183,26 +187,32 @@ pub(super) fn draw_buffer_form_common(
             primitive_type,
             primitive_count,
             index_data,
-            index_size,
+            index_size_bytes,
             index_offset,
             vertex_base,
         );
         return Ok(D3D_OK);
     }
 
-    draw_vertex_stream_host(
+    // The buffer object's identity lets the GPU path cache its bytes on the
+    // device; `stream_base` is where this draw's vertex data starts inside it.
+    let stream_tag = crate::gpu::d3d9::StreamTag {
+        handle: stream_va,
+        byte_offset: usize::try_from(stream_base).unwrap_or(usize::MAX),
+    };
+    draw_vertex_stream_host_in(
         state,
         stream.as_slice(),
         &layout,
         stride,
-        vertex_count,
         primitive_type,
         primitive_count,
         index_data
             .as_ref()
-            .map(|bytes| (bytes.as_slice(), index_size)),
+            .map(|bytes| (bytes.as_slice(), index_size_bytes)),
         index_offset,
         vertex_base,
+        Some(stream_tag),
     )?;
     Ok(D3D_OK)
 }

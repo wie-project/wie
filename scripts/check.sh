@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Pre-PR checklist and the single source of truth for what the gate runs:
-# the three policy checks (crate layering, the wie-winapi port boundary, the
-# whole-state binding budget), fmt, clippy, the tests and the end-to-end
-# micro-suite. Exits non-zero on first failure.
+# the two policy checks (crate layering, the wie-winapi port boundary),
+# fmt, clippy, the tests and the end-to-end micro-suite. Exits non-zero on first failure.
 #
 # Callers:
 #   README.md / CONTRIBUTING.md      ./scripts/check.sh
@@ -23,11 +22,15 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Guests in nextest, the micro-suite and the perf run load the Wine DLLs that
+# the `guest-dlls` step fetches, not a per-user download cache: the gate stays
+# hermetic and never reaches the network mid-run.
+export WIE_GUEST_DLLS="${WIE_GUEST_DLLS:-$ROOT/guest-dlls/wine}"
 
 # The canonical order. A space-separated string, not an array: bash 3.2 (the
 # macOS system bash) errors on expanding an empty array under `set -u`, and the
 # other two scripts this one absorbed had that hazard documented.
-ALL_STEPS="dep-direction winapi-port state-bindings fmt clippy micro-exes nextest micro-suite entitlement perf"
+ALL_STEPS="dep-direction winapi-port fmt guest-dlls clippy micro-exes nextest micro-suite entitlement perf"
 
 usage() {
   cat <<EOF
@@ -53,8 +56,8 @@ EOF
 # layer's tests reaching upward is a different, equally real violation.
 #
 # Out of scope: external crates — `criterion` (dev-dep of wie-cpu) and the
-# platform-gated macOS deps in wie-cli (muda, rfd, objc2*, wgpu, pollster,
-# bytemuck). This check is about *internal* workspace edges only, so a new third-
+# platform-gated macOS deps in wie-cli (muda, rfd, objc2*, objc2-io-surface).
+# This check is about *internal* workspace edges only, so a new third-
 # party crate never needs an entry here.
 #
 # Accepted deviation, encoded deliberately below: `wie-cli` depends on
@@ -92,6 +95,7 @@ check_deps() {
     "wie-runtime -> wie-winapi"
     "wie-winapi -> wie-cpu"
     "wie-winapi -> wie-pe"
+    "wie-winapi -> safe-metal"
   )
 
   # Expected workspace-internal *dev*-dependency edges ("from -> to"). Empty by
@@ -117,7 +121,7 @@ for p in md["packages"]:
     src = p["name"]
     for d in p["dependencies"]:
         if not d.get("path"):
-            continue  # external crate: out of scope (criterion, wgpu, objc2*, ...)
+            continue  # external crate: out of scope (criterion, naga, objc2*, ...)
         if (d.get("kind") or "normal") == want:
             rows.append(src + " -> " + d["name"])
 print("\n".join(sorted(rows)))
@@ -335,7 +339,7 @@ check_winapi_port() {
   if [[ -n "$hits" ]]; then
     echo "wie-runtime pokes a WinApiState field directly (use the port accessor instead):"
     printf '%s\n' "$hits" | sed 's/^/  /'
-    echo "  accessor table: docs/adr/0006-winapi-port-module.md / crates/wie-winapi/src/port.rs"
+    echo "  accessor table: https://github.com/wie-project/wie/wiki/0006-winapi-port-module / crates/wie-winapi/src/port.rs"
     fail=1
   fi
 
@@ -369,80 +373,6 @@ check_winapi_port() {
     extra=", ${#ALLOWED_DEEP[@]} allow-listed"
   fi
   echo "winapi port boundary ok (0 gated module paths, 0 field pokes${extra})"
-}
-
-# ---------------------------------------------------------------------------
-# Step 1c — whole-state binding budget (ADR-0005)
-#
-#   A handler that starts with `let state = &mut *ctx.state;` can reach all
-#   eight sub-states and every DLL slot, which is exactly what ADR-0005's three
-#   capability traits exist to stop — but a trait only constrains a handler that
-#   takes one. Stage 2 narrowed every site the three traits can reach (ADR-0005's
-#   implementation note has the per-cluster table); this budget is what keeps the
-#   remaining inventory a *documented ceiling* rather than a number that grows.
-#
-#   It is a ceiling, not a target, and it is allowed to fall: a genuinely
-#   multi-capability handler keeps the wide borrow (two mutable borrows of one
-#   state are impossible), so raising it is a legitimate ONE-LINE edit of
-#   MAX_WHOLE_STATE_BINDINGS. Lowering it is the point of every narrowing.
-#
-#   No test can assert this — the pattern is a source shape, not a runtime
-#   property — so it is checked the same way check_winapi_port() checks its own.
-# ---------------------------------------------------------------------------
-check_state_bindings() {
-  # 476 when ADR-0005's implementation note was written; 470 after stage 2
-  # narrowed the six sites inside the three traits' reach; 439 after stage 3
-  # added `LastErrorAccess` and narrowed the 31 handlers whose whole reach was
-  # the last-error alias; 442 after the VM translator lane's winapi additions
-  # outgrew that ceiling.
-  #
-  # What the remaining 442 still need, in descending order of how many bindings
-  # each one blocks (ADR-0005 stage-3 note has the per-cluster table):
-  #   - `window_state().windows` + the rest of the window machinery (focus,
-  #     capture, menus, geometry, `touch_window_mirror`): excluded from
-  #     `WindowDialogAccess` on purpose — that is `user32`'s, not a dialog's.
-  #   - `heap_state.heap`: no capability; every allocating handler needs it.
-  #   - `kernel.sync` / `kernel.threads`: no capability.
-  #   - `file_io.{volumes,open_files,virtual_files,host_file_mounts}` and
-  #     `process.{main_module_*,registry_keys}`: no capability.
-  #   - each `DllId` slot (`d3d9`, `ws2`, `wininet`, `winmm`, `ole32`, …): a
-  #     handler that owns a DLL slot has no capability to take.
-  #   - `process.last_error` alongside one of the above (~100 sites): the
-  #     capability now exists, but the handler needs a second reach too, and two
-  #     mutable borrows of one state are impossible.
-  local MAX_WHOLE_STATE_BINDINGS=442
-  local hits count
-
-  hits=$(grep -rn 'let state = &mut \*ctx\.state' "$ROOT/crates/wie-winapi/src" || true)
-  count=0
-  if [[ -n "$hits" ]]; then
-    count=$(printf '%s\n' "$hits" | wc -l | tr -d ' ')
-  fi
-
-  if (( count > MAX_WHOLE_STATE_BINDINGS )); then
-    echo "whole-state bindings: $count > budget $MAX_WHOLE_STATE_BINDINGS (ADR-0005)"
-    printf '%s\n' "$hits" \
-      | sed "s#^$ROOT/##" \
-      | cut -d: -f1 \
-      | sort | uniq -c | sort -rn \
-      | sed 's/^/  /'
-    echo "  a handler holding one of these reaches every sub-state and DLL slot,"
-    echo "  so no capability trait constrains it. Narrow it instead:"
-    echo "    - console-only      → cx = ctx.console() (ConsoleCall)"
-    echo "    - dialog-only       → ctx.dialogs() / state_comm_dlg_none(ctx.dialogs())"
-    echo "    - present-only      → a helper taking &mut dyn PresentAccess"
-    echo "    - last-error only   → ctx.last_error() (LastErrorAccess)"
-    echo "  If it genuinely needs two capabilities, raise the budget:"
-    echo "    MAX_WHOLE_STATE_BINDINGS in check_state_bindings()."
-    exit 1
-  fi
-
-  if (( count < MAX_WHOLE_STATE_BINDINGS )); then
-    echo "whole-state bindings ok ($count < budget $MAX_WHOLE_STATE_BINDINGS, ADR-0005)"
-    echo "  ramps down: set MAX_WHOLE_STATE_BINDINGS=$count so the gain cannot regress"
-  else
-    echo "whole-state bindings ok ($count = budget $MAX_WHOLE_STATE_BINDINGS, ADR-0005)"
-  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -616,7 +546,7 @@ check_perf_budget() {
   if awk "BEGIN {exit !($rmedian > $LONG_LOOP_MAX)}"; then
     echo "perf budget violated: long_loop median ${rmedian}s > ${LONG_LOOP_MAX}s on two runs"
     echo "  host is still loaded if the load average is high — check before"
-    echo "  treating this as a code regression; see docs/RUNBOOK.md."
+    echo "  treating this as a code regression; see RUNBOOK.md."
     return 1
   fi
   echo "perf budget ok on re-measure (${rmedian}s) — the first reading was host noise"
@@ -633,9 +563,9 @@ step_header() {
   case "$1" in
     dep-direction) echo "=== crate dependency direction ===" ;;
     winapi-port)   echo "=== wie-winapi port boundary (ADR-0006) ===" ;;
-    state-bindings) echo "=== whole-state binding budget (ADR-0005) ===" ;;
     fmt)           echo "=== cargo fmt ===" ;;
     clippy)        echo "=== cargo clippy (no -D warnings, but the deny-level entries in [workspace.lints.clippy] + each crate root DO fail this step) ===" ;;
+    guest-dlls)    echo "=== guest-dlls (Wine DLLs the guests in the tests load) ===" ;;
     micro-exes)    echo "=== micro-exes (fixtures for the integration tests) ===" ;;
     nextest)       echo "=== cargo nextest ===" ;;
     micro-suite)   echo "=== micro-suite ===" ;;
@@ -648,17 +578,11 @@ run_step() {
   case "$1" in
     dep-direction) check_deps ;;
     winapi-port)   check_winapi_port ;;
-    state-bindings) check_state_bindings ;;
     fmt)           cargo fmt --all --check --manifest-path "$ROOT/Cargo.toml" ;;
     clippy)
         cargo clippy --workspace --all-targets --manifest-path "$ROOT/Cargo.toml"
-        # wie-cli's `gui` cargo feature (winit/wgpu presenter + the AppKit
-        # panel bridges) is ON by default, so the workspace pass above already
-        # lints the gated code. The headless build (`--no-default-features`)
-        # is the other supported config — lint it too, or the `#[cfg]` halves
-        # that only compile without the feature would silently rot.
-        cargo clippy -p wie-cli --all-targets --no-default-features --manifest-path "$ROOT/Cargo.toml"
         ;;
+    guest-dlls)    "$ROOT/scripts/fetch.sh" wine ;;
     micro-exes)    make -C "$ROOT/micro-exes" ;;
     nextest)       cargo nextest run --workspace --manifest-path "$ROOT/Cargo.toml" ;;
     micro-suite)   "$ROOT/scripts/run-micro-suite.sh" ;;

@@ -51,22 +51,26 @@ fn test_reg_enum_key_ex() {
         parent: 0x100,
         subkey: "Nested".into(),
     });
-    let name_buf = 0x4000;
+    let name_va = 0x4000;
     let name_len_va = 0x5000;
-    let name_len: u32 = 32;
-    engine.mem_write(name_len_va, &name_len.to_le_bytes()).ok();
-    // RegEnumKeyExW(hKey=0x100, dwIndex=0, lpName=name_buf, lpcchName=name_len_va, ...)
-    write_regs(&mut engine, 0x100, 0, name_buf, name_len_va, STACK_TOP);
-    let r = {
+    let name_char_count: u32 = 32;
+    engine
+        .mem_write(name_len_va, &name_char_count.to_le_bytes())
+        .ok();
+    // RegEnumKeyExW(hKey=0x100, dwIndex=0, lpName=name_va, lpcchName=name_len_va, ...)
+    write_regs(&mut engine, 0x100, 0, name_va, name_len_va, STACK_TOP);
+    let dispatch_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         advapi32::dispatch_advapi32_extra(&mut ctx, "RegEnumKeyExW")
     }
     .expect("dispatch")
     .expect("handled");
-    assert_eq!(r.return_value, 0); // ERROR_SUCCESS
-    let mut len_out = [0_u8; 4];
-    engine.mem_read(name_len_va, &mut len_out).ok();
-    assert_eq!(u32::from_le_bytes(len_out), 6); // "Nested" length
+    assert_eq!(dispatch_result.return_value, 0); // ERROR_SUCCESS
+    let mut name_char_count_bytes = [0_u8; 4];
+    engine
+        .mem_read(name_len_va, &mut name_char_count_bytes)
+        .ok();
+    assert_eq!(u32::from_le_bytes(name_char_count_bytes), 6); // "Nested" length
 }
 
 #[test]
@@ -74,34 +78,41 @@ fn test_reg_enum_value_returns_no_more() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0x100, 0, 0x4000, 0x5000, STACK_TOP);
-    let r = {
+    let dispatch_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         advapi32::dispatch_advapi32_extra(&mut ctx, "RegEnumValueW")
     }
     .expect("dispatch")
     .expect("handled");
-    assert_eq!(r.return_value, 259); // ERROR_NO_MORE_ITEMS
+    assert_eq!(dispatch_result.return_value, 259); // ERROR_NO_MORE_ITEMS
 }
 
 /// The real `HKEY_CURRENT_USER` constant the guest bakes into its call site.
 const HKEY_CURRENT_USER: u64 = 0x8000_0001;
 
 /// Run `RegOpenKeyA/W` through the full dispatch path (names.rs → dense id → arm).
-fn reg_open_key(library: &str, name: &str, state: &mut WinApiState, engine: &mut IcedCpu) -> u64 {
+fn dispatch_reg_call(
+    library: &str,
+    name: &str,
+    state: &mut WinApiState,
+    engine: &mut IcedCpu,
+) -> u64 {
     let id = crate::resolve_winapi_id(library, name).expect("must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(engine, test_environment(), state),
         id,
     )
     .expect("RegOpenKey must dispatch");
-    r.return_value
+    dispatch_result.return_value
 }
 
 /// Read an 8-byte guest value (the `phkResult` handle output).
 fn read_guest_handle(engine: &mut IcedCpu, addr: u64) -> u64 {
-    let mut buf = [0_u8; 8];
-    engine.mem_read(addr, &mut buf).expect("read guest handle");
-    u64::from_le_bytes(buf)
+    let mut handle_bytes = [0_u8; 8];
+    engine
+        .mem_read(addr, &mut handle_bytes)
+        .expect("read guest handle");
+    u64::from_le_bytes(handle_bytes)
 }
 
 #[test]
@@ -122,7 +133,7 @@ fn test_reg_open_key_w_opens_existing_key() {
         .expect("write sentinel phkResult");
     // RegOpenKeyW(hKey=HKCU, lpSubKey=subkey_va, phkResult=phk_va)
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, phk_va, 0, 0);
-    let status = reg_open_key("advapi32.dll", "RegOpenKeyW", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegOpenKeyW", &mut state, &mut engine);
     assert_eq!(status, 0); // ERROR_SUCCESS
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0x100);
 }
@@ -138,7 +149,7 @@ fn test_reg_open_key_w_missing_returns_file_not_found() {
         .mem_write(phk_va, &0xDEAD_BEEF_u64.to_le_bytes())
         .expect("write sentinel phkResult");
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, phk_va, 0, 0);
-    let status = reg_open_key("advapi32.dll", "RegOpenKeyW", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegOpenKeyW", &mut state, &mut engine);
     assert_eq!(status, 2); // ERROR_FILE_NOT_FOUND
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0);
     // Open-only: the missing key must not be materialized by the legacy pair.
@@ -162,7 +173,7 @@ fn test_reg_open_key_a_matches_w() {
         .expect("write sentinel phkResult");
     // RegOpenKeyA(hKey=HKCU, lpSubKey=subkey_va, phkResult=phk_va)
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, phk_va, 0, 0);
-    let status = reg_open_key("advapi32.dll", "RegOpenKeyA", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegOpenKeyA", &mut state, &mut engine);
     assert_eq!(status, 0); // ERROR_SUCCESS
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0x100);
     // ANSI missing path mirrors the W variant.
@@ -180,7 +191,7 @@ fn test_reg_open_key_a_matches_w() {
         0,
         0,
     );
-    let status = reg_open_key("advapi32.dll", "RegOpenKeyA", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegOpenKeyA", &mut state, &mut engine);
     assert_eq!(status, 2); // ERROR_FILE_NOT_FOUND
     assert_eq!(read_guest_handle(&mut engine, missing_phk), 0);
 }
@@ -204,7 +215,7 @@ fn test_reg_open_key_ex_a_missing_returns_file_not_found_and_does_not_create() {
         .expect("write sentinel phkResult");
     // RegOpenKeyExA(hKey=HKCU, lpSubKey=subkey_va, ulOptions=0, samDesired=0, phkResult=[rsp+0x28])
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, 0, 0, 0);
-    let status = reg_open_key("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
     assert_eq!(status, 2); // ERROR_FILE_NOT_FOUND
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0);
     // The key must not be materialized: a second open on the same path fails
@@ -215,7 +226,7 @@ fn test_reg_open_key_ex_a_missing_returns_file_not_found_and_does_not_create() {
         .expect("write sentinel phkResult");
     // Re-arm the registers: the first dispatch clobbers them on return.
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, 0, 0, 0);
-    let status = reg_open_key("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
     assert_eq!(status, 2); // ERROR_FILE_NOT_FOUND
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0);
     assert!(state.process.registry_keys.is_empty());
@@ -237,13 +248,13 @@ fn test_reg_open_key_ex_w_missing_returns_file_not_found() {
         .mem_write(phk_va, &0xDEAD_BEEF_u64.to_le_bytes())
         .expect("write sentinel phkResult");
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, 0, 0, 0);
-    let r = {
+    let dispatch_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         advapi32::dispatch_advapi32_extra(&mut ctx, "RegOpenKeyExW")
     }
     .expect("dispatch")
     .expect("handled");
-    assert_eq!(r.return_value, 2); // ERROR_FILE_NOT_FOUND
+    assert_eq!(dispatch_result.return_value, 2); // ERROR_FILE_NOT_FOUND
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0);
     assert!(state.process.registry_keys.is_empty());
 }
@@ -268,7 +279,7 @@ fn test_reg_open_key_ex_a_opens_existing_key() {
         .mem_write(phk_va, &0xDEAD_BEEF_u64.to_le_bytes())
         .expect("write sentinel phkResult");
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, 0, 0, 0);
-    let status = reg_open_key("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
     assert_eq!(status, 0); // ERROR_SUCCESS
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0x100);
 }
@@ -301,7 +312,7 @@ fn test_reg_open_key_ex_a_abi_offset_is_rsp_plus_0x28() {
         .mem_write(phk_va, &0xDEAD_BEEF_u64.to_le_bytes())
         .expect("write sentinel phkResult");
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, 0, 0, 0);
-    let status = reg_open_key("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
     assert_eq!(status, 0); // ERROR_SUCCESS — read the correct [rsp+0x28] slot
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0x100);
 }
@@ -333,26 +344,26 @@ fn test_reg_create_key_ex_a_creates_missing_key() {
         .mem_write(STACK_TOP + 0x48, &u64::to_le_bytes(disposition_va))
         .expect("write lpdwDisposition arg");
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, 0, 0, 0);
-    let status = reg_open_key("advapi32.dll", "RegCreateKeyExA", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegCreateKeyExA", &mut state, &mut engine);
     assert_eq!(status, 0); // ERROR_SUCCESS
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0x101);
-    let mut disp = [0_u8; 4];
+    let mut disposition_bytes = [0_u8; 4];
     engine
-        .mem_read(disposition_va, &mut disp)
+        .mem_read(disposition_va, &mut disposition_bytes)
         .expect("read disposition");
-    assert_eq!(u32::from_le_bytes(disp), 1); // REG_CREATED_NEW_KEY
+    assert_eq!(u32::from_le_bytes(disposition_bytes), 1); // REG_CREATED_NEW_KEY
     // The previously-missing path now opens with the created handle.
-    let open_phk = 0x3200;
+    let open_phk_va = 0x3200;
     engine
-        .mem_write(STACK_TOP + 0x28, &u64::to_le_bytes(open_phk))
+        .mem_write(STACK_TOP + 0x28, &u64::to_le_bytes(open_phk_va))
         .expect("write phkResult arg");
     engine
-        .mem_write(open_phk, &0xDEAD_BEEF_u64.to_le_bytes())
+        .mem_write(open_phk_va, &0xDEAD_BEEF_u64.to_le_bytes())
         .expect("write sentinel phkResult");
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, 0, 0, 0);
-    let status = reg_open_key("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
+    let status = dispatch_reg_call("advapi32.dll", "RegOpenKeyExA", &mut state, &mut engine);
     assert_eq!(status, 0); // ERROR_SUCCESS
-    assert_eq!(read_guest_handle(&mut engine, open_phk), 0x101);
+    assert_eq!(read_guest_handle(&mut engine, open_phk_va), 0x101);
 }
 
 /// W-variant parity for the create path (soft dispatch, what notepad uses).
@@ -377,17 +388,17 @@ fn test_reg_create_key_ex_w_creates_missing_key() {
         .mem_write(STACK_TOP + 0x48, &u64::to_le_bytes(disposition_va))
         .expect("write lpdwDisposition arg");
     write_regs(&mut engine, HKEY_CURRENT_USER, subkey_va, 0, 0, 0);
-    let r = {
+    let dispatch_result = {
         let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
         advapi32::dispatch_advapi32_extra(&mut ctx, "RegCreateKeyExW")
     }
     .expect("dispatch")
     .expect("handled");
-    assert_eq!(r.return_value, 0); // ERROR_SUCCESS
+    assert_eq!(dispatch_result.return_value, 0); // ERROR_SUCCESS
     assert_eq!(read_guest_handle(&mut engine, phk_va), 0x101);
-    let mut disp = [0_u8; 4];
+    let mut disposition_bytes = [0_u8; 4];
     engine
-        .mem_read(disposition_va, &mut disp)
+        .mem_read(disposition_va, &mut disposition_bytes)
         .expect("read disposition");
-    assert_eq!(u32::from_le_bytes(disp), 1); // REG_CREATED_NEW_KEY
+    assert_eq!(u32::from_le_bytes(disposition_bytes), 1); // REG_CREATED_NEW_KEY
 }

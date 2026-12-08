@@ -24,15 +24,13 @@ pub mod bottle;
 mod capability;
 pub mod clipboard;
 pub mod color;
-pub mod comctl32;
-pub mod comdlg32;
 pub mod console;
-pub mod crypt32;
+pub mod crt;
 pub mod d3d9;
 pub mod d3d9_render;
 pub mod d3d9_shader;
-pub mod dbghelp;
 pub mod dinput;
+pub mod dll_lifecycle;
 pub mod dll_loader;
 pub mod dynamic_apis;
 pub mod pthread;
@@ -41,6 +39,10 @@ pub use dynamic_apis::{DYNAMIC_FAKE_APIS, PREPLANTED_SOFT_APIS, resolve_get_proc
 pub mod exception;
 pub mod fake_va;
 pub mod gdi32;
+/// The process-wide Metal device and the offscreen render targets guest
+/// renderers draw into (D3D9 today, OpenGL next). Lazily created: a guest that
+/// never renders on the GPU never creates a Metal device.
+pub mod gpu;
 pub mod guest_heap;
 pub mod guest_io_host;
 mod guest_layout;
@@ -57,29 +59,29 @@ pub mod mingw_dispatch;
 pub mod msimg32;
 pub mod msvc_eh;
 pub mod ntdll;
-pub mod ole32;
-pub mod oleaut32;
 pub mod opengl32;
 pub mod present;
 mod registry;
 pub mod seh;
 pub mod setupapi;
-pub mod shell32;
+pub mod shlwapi;
 // Guest-DLL export override mechanism (host handlers for a guest module's
 // exports) and the SDL2 pixel movers it serves. Both are crate-internal: the
 // only public surface stays `port` (ADR-0006).
 mod host_exports;
 mod sdl2;
+// Host handlers for the two `comdlg32` exports that are native panels
+// (`GetOpenFileName`/`GetSaveFileName`, plus `CommDlgExtendedError`); the rest
+// of the module stays Wine's PE code.
+mod comdlg32;
 mod soft_dispatch;
 pub mod sync_obj;
 pub mod thread;
-pub mod ucrt;
-pub mod urlmon;
 pub mod user32;
-pub mod uxtheme;
 pub mod version;
 pub mod vfs;
 pub mod wake;
+mod win64_args;
 pub mod winhttp;
 pub mod wininet;
 pub mod winmm;
@@ -100,6 +102,8 @@ pub use wake::{ThreadInbox, Wake, WakeHub};
 mod exception_helpers;
 #[cfg(test)]
 mod exception_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub use fake_va::{
     ComIface, ComMethod, D3d9Iface, DInput8Iface, Device9Method, Direct3D9Method, FAKE_API_BASE,
     FAKE_API_SIZE, FakeVa, IndexBuffer9Method, PixelShader9Method, SPECIAL_CALLBACK_RETURN,
@@ -131,11 +135,7 @@ mod state;
 pub mod port;
 // `wie-cli`'s remaining root-level needs. Everything else from `state` is
 // crate-visible only; see `port`.
-pub use state::{
-    DisplayMetrics, FileDialogPick, FileDialogPolicy, FileDialogRequest, FontDialogPolicy,
-    MessageQueueIdlePolicy, PageSetupDialogPick, PageSetupDialogPolicy, PageSetupDialogRequest,
-    PrintDialogPick, PrintDialogPolicy, PrintDialogRequest, PrintJobRequest,
-};
+pub use state::{DisplayMetrics, MessageQueueIdlePolicy, PrintJobRequest};
 // Crate-internal shorthand (`crate::WinApiState`, …). Not part of the published
 // surface — `pub(crate)`, so a cross-crate name here fails to resolve. Only the
 // names this crate's own modules reach through the root are listed; everything
@@ -143,18 +143,17 @@ pub use state::{
 pub(crate) use state::{
     DllId, FileHandle, FindFileHandle, FindHandle, FlsSlot, GetProcAddressCacheEntry,
     GlobalAtomRecord, GuestCallbackRequest, GuestStdinMode, HandlerContext, HostFileMount,
-    HostParkReason, ModuleHandle, OpenGuestFile, OuterReturn, QueuedWindowMessage, RegistryKey,
-    RegistryKeyHandle, ResourceHandle, ResourceRecord, TimerRecord, VirtualGuestFile,
-    WinApiControlSignal, WinApiEnvironment, WinApiState, WindowClassRecord, WindowRecord,
-    WindowsHookRecord, pthread_return_trampoline_va,
+    HostParkReason, InitOnceCallbackRequest, ModuleHandle, OpenGuestFile, OuterReturn,
+    QueuedWindowMessage, RegistryKey, RegistryKeyHandle, ResourceHandle, ResourceRecord,
+    TimerRecord, VirtualGuestFile, WinApiControlSignal, WinApiEnvironment, WinApiState,
+    WindowClassRecord, WindowRecord, WindowsHookRecord, pthread_return_trampoline_va,
 };
 // Test-only: the shared fixtures below build a whole `WinApiState` by struct
 // literal, so the in-crate `#[cfg(test)]` blocks name these. Test builds only —
 // nothing here ships, and nothing outside the crate can see it.
 #[cfg(test)]
 pub(crate) use state::{
-    DEFAULT_ENVIRONMENT, DllStateMap, FileDialogBridge, FileIoState, HeapState, KernelState,
-    ModuleState, PageSetupDialogBridge, PrintDialogBridge, PrintJobBridge, ProcessState,
+    DllStateMap, FileIoState, HeapState, KernelState, ModuleState, PrintJobBridge, ProcessState,
 };
 
 mod dispatch_table;

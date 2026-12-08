@@ -3,13 +3,13 @@ use super::{
     FAKE_IMAGE_HANDLE, HandlerContext, IDCANCEL, IDOK, ModalResult, NativePanelCtx,
     NativePanelKind, Result, TimerRecord, WinApiHandlerResult, WinApiState, WindowClassRecord,
     WindowsHookRecord, checked_address, dispatch_control_proc_host_default, low_i32,
-    read_guest_ansi_lossy, read_guest_utf16_lossy, read_i32, read_u64, register_window_class,
+    read_guest_ansi_lossy, read_guest_utf16_lossy, read_i32, register_window_class,
     with_typed_read, write_out_string,
 };
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::WndClassEx;
 use crate::kernel32::low_u32;
 use crate::state::{MessageBoxRequest, PendingNativeMessageBox};
+use crate::win64_args::{ArgReg, arg, read_arg};
 use crate::{GuestCallbackRequest, OuterReturn, WinApiControlSignal};
 
 /// Handles `USER32.dll!LoadIconA`.
@@ -83,18 +83,18 @@ fn decode_name_or_resource(
 }
 /// Handles `USER32.dll!RegisterClassExW`.
 pub fn handle_register_class_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    register_class_ex_impl(ctx, true)
+    register_class_ex(ctx, true)
 }
 /// Handles `USER32.dll!RegisterClassExA`.
 pub fn handle_register_class_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    register_class_ex_impl(ctx, false)
+    register_class_ex(ctx, false)
 }
 
 /// Shared `RegisterClassExA/W` implementation.
 ///
 /// Win64 ABI: `rcx` = `lpwcx` (guest `WNDCLASSEX`). Both variants share the
 /// struct layout; only the pointed-to strings differ in encoding.
-fn register_class_ex_impl(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+fn register_class_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let api_name = if wide {
@@ -833,15 +833,8 @@ fn handle_call_window_proc_impl(
     let window_handle = read_arg(engine, ArgReg::Rdx, api_name)?;
     let message_raw = read_arg(engine, ArgReg::R8, api_name)?;
     let word_parameter = read_arg(engine, ArgReg::R9, api_name)?;
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let long_parameter = read_u64(
-        engine,
-        rsp.checked_add(0x28)
-            .with_context(|| format!("{api_name}: lParam address overflow"))?,
-    )
-    .with_context(|| format!("failed to read {api_name} lParam"))?;
+    let long_parameter =
+        arg(engine, 4).with_context(|| format!("failed to read {api_name} lParam"))?;
 
     // Only the low 32 bits carry the message id.
     let message = low_u32(message_raw, "CallWindowProc message")?;

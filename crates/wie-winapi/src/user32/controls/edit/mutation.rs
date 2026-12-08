@@ -28,8 +28,8 @@ pub(super) fn edit_char(state: &mut WinApiState, hwnd: u64, char_code: u64) -> b
     let ch = u32::try_from(char_code & 0xFFFF).unwrap_or(0);
     // Phase 1: mutate the text (the window/control-state borrows end here).
     let (changed, edit_start, crossed_lines) = {
-        let ws = state.window_state();
-        let Some(window) = ws
+        let window_state = state.window_state();
+        let Some(window) = window_state
             .windows
             .iter_mut()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -48,7 +48,7 @@ pub(super) fn edit_char(state: &mut WinApiState, hwnd: u64, char_code: u64) -> b
             handle_buffer,
             undo_snapshot,
             ..
-        } = edit_state_mut(&mut ws.control_states, hwnd, style)
+        } = edit_state_mut(&mut window_state.control_states, hwnd, style)
         else {
             return false;
         };

@@ -5,22 +5,16 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::*;
-use crate::{
-    FileHandle, FindFileHandle, GuestHeap, GuestStdinMode, HeapState, KernelState, ModuleHandle,
-    ModuleState, ProcessState, RegistryKeyHandle, ResourceHandle, ThreadState, WinApiEnvironment,
-    WinApiState,
-};
-use ahash::HashMap;
-use ahash::HashMapExt;
-use std::sync::{Arc, Mutex};
+use crate::WinApiState;
 
-use crate::sync_obj::SyncState;
-use crate::vfs::VolumeConfig;
+use crate::test_support::{
+    test_engine, test_environment_with_process_heap, test_state_with_bump_heap,
+};
 use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
 
-const STACK_VA: u64 = 0x100_0000;
-const STACK_SIZE: usize = 0x1_0000;
 const STACK_TOP: u64 = 0x100_FF00;
+/// Guest base of the TEB the PEB tests bind as the engine's GS base.
+const PEB_TEB_BASE: u64 = wie_cpu::GS_BASE;
 const HEAP_CTRL: u64 = 0x2000;
 
 // ─── Dispatch-census guard ────────────────────────────────────────────
@@ -65,7 +59,11 @@ fn every_reported_export_dispatches() {
         engine
             .mem_write(STACK_TOP + 0x30, &0_u64.to_le_bytes())
             .expect("zero stack arg 6");
-        let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+        let mut ctx = HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        );
         let result = dispatch_ntdll(&mut ctx, name)
             .unwrap_or_else(|e| panic!("{name} dispatch errored: {e}"));
         assert!(result.is_some(), "{name} must be dispatched");
@@ -74,100 +72,13 @@ fn every_reported_export_dispatches() {
 
 // ─── Handler smoke tests ───────────────────────────────────────────────
 
-/// Minimal engine: guest pages, the heap-control page, and a stack with a
-/// valid return address.
-fn test_engine() -> IcedCpu {
-    let mut cpu = IcedCpu::open_x86_64();
-    cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-        .expect("map test memory");
-    cpu.mem_map(STACK_VA, STACK_SIZE, RwxPerms::ALL)
-        .expect("map test stack");
-    cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-        .expect("write return address");
-    cpu.write_rsp(STACK_TOP).ok();
-    cpu
-}
-
+/// The shared bump-heap state, with the guest environment block left empty:
+/// no test in this module reads it, and the handlers are handed their own
+/// `WinApiEnvironment` instead.
 fn test_state() -> WinApiState {
-    let heap = std::sync::Arc::new(std::sync::Mutex::new(GuestHeap::new(0x2000, 0x10000)));
-    heap.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .attach_guest_control(0x2000);
-    WinApiState {
-        display: crate::DisplayMetrics::default(),
-        heap_state: HeapState {
-            heap,
-            next_fls_index: 0,
-            fls_slots: Vec::new(),
-            guest_fls_table_va: 0,
-        },
-        file_io: crate::FileIoState {
-            executable_file_size: 0,
-            executable_file_bytes: Arc::new(Vec::new()),
-            version_blocks: ahash::HashMap::default(),
-            executable_file_cursor: 0,
-            next_find_handle: FindFileHandle::from(0),
-            find_handles: Vec::new(),
-            host_file_mounts: Vec::new(),
-            virtual_files: Vec::new(),
-            open_files: HashMap::new(),
-            next_file_handle: FileHandle::from(0),
-            next_resource_handle: ResourceHandle::from(0),
-            resources: Vec::new(),
-            current_directory_wide: Vec::new(),
-            bottle_root: None,
-            volumes: VolumeConfig::default(),
-            guest_file_data_next: 0,
-            guest_io: None,
-            stdin_bytes: Vec::new(),
-            stdin_cursor: 0,
-            stdin_mode: GuestStdinMode::InjectOnly,
-            ucrt_files: HashMap::new(),
-            ucrt_next_file_va: 0x0000_0000_6900_0000,
-            cached_streams: HashMap::new(),
-        },
-        process: ProcessState {
-            last_error: 0,
-            next_registry_key_handle: RegistryKeyHandle::from(0),
-            registry_keys: Vec::new(),
-            main_module_file_name: String::new(),
-            main_module_path: String::new(),
-            main_module_host_dir: None,
-            error_mode: 0,
-            suspended_threads: HashMap::new(),
-            environment: Vec::new(),
-            main_module_dialogs: Vec::new(),
-            main_module_menus: Vec::new(),
-            main_module_strings: Vec::new(),
-            main_module_accelerators: Vec::new(),
-        },
-        kernel: KernelState {
-            threads: ThreadState::primary(),
-            sync: SyncState::new(),
-            seh_pending: HashMap::new(),
-        },
-        dll_states: crate::DllStateMap::new(),
-        message_queue: Arc::new(Mutex::new(crate::present::MessageQueue::default())),
-        module_state: ModuleState {
-            loaded_modules: HashMap::new(),
-            import_resolver: None,
-            get_proc_address_cache: HashMap::new(),
-            next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
-            host_exports: HashMap::new(),
-        },
-    }
-}
-
-fn test_environment() -> WinApiEnvironment {
-    WinApiEnvironment {
-        image_base: 0,
-        command_line_a_ptr: 0,
-        command_line_w_ptr: 0,
-        environment_strings_w_ptr: 0,
-        module_file_name_a_ptr: 0,
-        module_file_name_w_ptr: 0,
-        process_heap_handle: 1,
-    }
+    let mut state = test_state_with_bump_heap();
+    state.process.environment.clear();
+    state
 }
 
 fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
@@ -180,7 +91,7 @@ fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
 
 /// Drive the ntdll string dispatch; panics unless a handler ran.
 fn dispatch(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> WinApiHandlerResult {
-    let mut ctx = HandlerContext::new(engine, test_environment(), state);
+    let mut ctx = HandlerContext::new(engine, test_environment_with_process_heap(), state);
     dispatch_ntdll(&mut ctx, name)
         .expect("ntdll dispatch must not error")
         .expect("export must be implemented")
@@ -211,6 +122,24 @@ fn nt_query_information_process_writes_pbi() {
         .expect("stack arg 5");
     write_regs(&mut engine, 0, 0, out_va, 48); // handle, class 0, buffer, len
 
+    // A mapped TEB whose `ProcessEnvironmentBlock` points at the session PEB:
+    // `PebBaseAddress` must report that pointer, not a fixed address.
+    let peb_va: u64 = 0x0000_0000_7EFD_2000;
+    engine
+        .mem_map(
+            PEB_TEB_BASE,
+            wie_cpu::guest_layout::TEB_PAGE_SIZE,
+            RwxPerms::ALL,
+        )
+        .expect("map primary TEB");
+    engine
+        .mem_write(
+            PEB_TEB_BASE + wie_cpu::guest_layout::TEB_PEB_OFFSET,
+            &peb_va.to_le_bytes(),
+        )
+        .expect("write TEB.ProcessEnvironmentBlock");
+    engine.set_gs_base(PEB_TEB_BASE);
+
     let result = dispatch(&mut engine, &mut state, "ntqueryinformationprocess");
     assert_eq!(result.return_value, STATUS_SUCCESS);
     let mut buf = [0_u8; 48];
@@ -220,7 +149,11 @@ fn nt_query_information_process_writes_pbi() {
         259,
         "ExitStatus = STILL_ACTIVE"
     );
-    assert_eq!(u64::from_le_bytes(buf[8..16].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+        peb_va,
+        "PebBaseAddress = TEB.ProcessEnvironmentBlock"
+    );
     assert_eq!(
         u64::from_le_bytes(buf[16..24].try_into().unwrap()),
         1,
@@ -448,8 +381,1029 @@ fn rtl_critical_section_handlers_forward_to_kernel32() {
 fn unknown_ntdll_names_return_none() {
     let mut engine = test_engine();
     let mut state = test_state();
-    let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+    let mut ctx = HandlerContext::new(
+        &mut engine,
+        test_environment_with_process_heap(),
+        &mut state,
+    );
     let result = dispatch_ntdll(&mut ctx, "ntcreateprocess")
         .expect("dispatch must not error for unknown names");
     assert!(result.is_none());
+}
+
+// ─── The NT key surface (combase / ole32) ──────────────────────────────
+
+/// Write a NUL-terminated UTF-16 string into guest memory.
+fn write_wide(engine: &mut IcedCpu, va: u64, text: &str) {
+    let mut bytes: Vec<u8> = Vec::new();
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    engine.mem_write(va, &bytes).expect("write wide string");
+}
+
+/// Build an `OBJECT_ATTRIBUTES` (x64, 48 bytes) at `attrs_va` whose
+/// `ObjectName` is a `UNICODE_STRING` at `attrs_va + 0x40` naming `path` from
+/// the widestring at `attrs_va + 0x140`.
+fn write_object_attributes(engine: &mut IcedCpu, attrs_va: u64, root: u64, path: &str) {
+    let string_va = attrs_va + 0x40;
+    let buffer_va = attrs_va + 0x140;
+    write_wide(engine, buffer_va, path);
+
+    let mut attrs = [0_u8; 48];
+    attrs[0..4].copy_from_slice(&48_u32.to_le_bytes()); // Length
+    attrs[8..16].copy_from_slice(&root.to_le_bytes()); // RootDirectory
+    attrs[16..24].copy_from_slice(&string_va.to_le_bytes()); // ObjectName
+    engine
+        .mem_write(attrs_va, &attrs)
+        .expect("write OBJECT_ATTRIBUTES");
+
+    let length = u16::try_from(path.encode_utf16().count() * 2).expect("path length");
+    let mut string = [0_u8; 16];
+    string[0..2].copy_from_slice(&length.to_le_bytes());
+    string[2..4].copy_from_slice(&length.saturating_add(2).to_le_bytes());
+    string[8..16].copy_from_slice(&buffer_va.to_le_bytes());
+    engine
+        .mem_write(string_va, &string)
+        .expect("write UNICODE_STRING");
+}
+
+/// The key-surface fixture: a session starts its registry handle counter at
+/// `0x7000_0000`, so the tests do too — otherwise the first allocated handle
+/// would be 0, which no real key handle is.
+fn key_state() -> WinApiState {
+    let mut state = test_state();
+    state.process.next_registry_key_handle = crate::RegistryKeyHandle::from(0x7000_0000);
+    state
+}
+
+/// One `NtCreateKey` / `NtOpenKey` call's inputs, so a test reads as the API
+/// call it models.
+struct KeyCall {
+    key_handle_va: u64,
+    attrs_va: u64,
+    disposition_va: u64,
+}
+
+const KEY_ATTRS: u64 = 0x8000;
+const KEY_HANDLE_OUT: u64 = 0x9000;
+const KEY_DISPOSITION_OUT: u64 = 0x9100;
+
+fn key_call() -> KeyCall {
+    KeyCall {
+        key_handle_va: KEY_HANDLE_OUT,
+        attrs_va: KEY_ATTRS,
+        disposition_va: KEY_DISPOSITION_OUT,
+    }
+}
+
+impl KeyCall {
+    /// Dispatch one of the two key entry points with this call's pointers in
+    /// the Win64 argument positions (`NtCreateKey`'s `Disposition` is the 7th
+    /// argument, so it rides in the stack slot at `rsp + 0x38`).
+    fn run(&self, engine: &mut IcedCpu, state: &mut WinApiState, api: &str) -> u64 {
+        write_regs(engine, self.key_handle_va, 0, self.attrs_va, 0);
+        engine
+            .mem_write(STACK_TOP + 0x38, &self.disposition_va.to_le_bytes())
+            .expect("stack arg 7");
+        dispatch(engine, state, api).return_value
+    }
+}
+
+#[test]
+fn nt_create_key_then_reopen_reports_both_dispositions() {
+    let mut engine = test_engine();
+    let mut state = key_state();
+    let call = key_call();
+    write_object_attributes(
+        &mut engine,
+        KEY_ATTRS,
+        0,
+        r"\Registry\Machine\Software\WIE Test",
+    );
+
+    // First create: a new key, whose handle resolves to the HKLM path.
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    let handle = read_guest_u64(&mut engine, KEY_HANDLE_OUT);
+    assert_ne!(handle, 0, "NtCreateKey wrote a key handle");
+    assert_eq!(
+        read_guest_u32(&mut engine, KEY_DISPOSITION_OUT),
+        1,
+        "REG_CREATED_NEW_KEY"
+    );
+    assert_eq!(
+        registry::key_path(&state, handle).as_deref(),
+        Some(r"HKLM\Software\WIE Test")
+    );
+
+    // Second create of the same path: the same handle, opened-existing.
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u64(&mut engine, KEY_HANDLE_OUT), handle);
+    assert_eq!(
+        read_guest_u32(&mut engine, KEY_DISPOSITION_OUT),
+        2,
+        "REG_OPENED_EXISTING_KEY"
+    );
+
+    // NtOpenKey finds it, and does not touch the disposition slot.
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u64(&mut engine, KEY_HANDLE_OUT), handle);
+}
+
+#[test]
+fn nt_open_key_missing_path_is_object_name_not_found() {
+    let mut engine = test_engine();
+    let mut state = key_state();
+    let call = key_call();
+    write_object_attributes(
+        &mut engine,
+        KEY_ATTRS,
+        0,
+        r"\Registry\Machine\Software\Absent",
+    );
+
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_OBJECT_NAME_NOT_FOUND
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, KEY_HANDLE_OUT),
+        0,
+        "the out slot is zeroed on failure"
+    );
+    // NtOpenKey never materializes a key, so a create then sees it as new.
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u32(&mut engine, KEY_DISPOSITION_OUT), 1);
+}
+
+#[test]
+fn nt_create_key_relative_to_a_root_directory_handle() {
+    let mut engine = test_engine();
+    let mut state = key_state();
+    let call = key_call();
+    write_object_attributes(
+        &mut engine,
+        KEY_ATTRS,
+        0,
+        r"\Registry\User\S-1-5-21-1-2-3\Software\WIE",
+    );
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    let parent = read_guest_u64(&mut engine, KEY_HANDLE_OUT);
+    assert_eq!(
+        registry::key_path(&state, parent).as_deref(),
+        Some(r"HKCU\Software\WIE"),
+        "the account SID collapses into HKCU"
+    );
+
+    // A relative create under that handle, then a relative open of it.
+    write_object_attributes(&mut engine, KEY_ATTRS, parent, "Child");
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    let child = read_guest_u64(&mut engine, KEY_HANDLE_OUT);
+    assert_eq!(
+        registry::key_path(&state, child).as_deref(),
+        Some(r"HKCU\Software\WIE\Child")
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, KEY_DISPOSITION_OUT),
+        1,
+        "REG_CREATED_NEW_KEY for the child"
+    );
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u64(&mut engine, KEY_HANDLE_OUT), child);
+
+    // A relative open under a handle that names no key is an invalid handle.
+    write_object_attributes(&mut engine, KEY_ATTRS, 0x1234_5678, "Ghost");
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_INVALID_HANDLE
+    );
+}
+
+#[test]
+fn nt_create_key_rejects_paths_outside_the_hive_namespace() {
+    let mut engine = test_engine();
+    let mut state = key_state();
+    let call = key_call();
+    write_object_attributes(&mut engine, KEY_ATTRS, 0, r"\Registry\A\Nope");
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_OBJECT_PATH_NOT_FOUND
+    );
+    // A bare hive root has no subkey: it opens as the root handle itself.
+    write_object_attributes(&mut engine, KEY_ATTRS, 0, r"\Registry\Machine");
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, KEY_HANDLE_OUT),
+        crate::registry::HKEY_LOCAL_MACHINE,
+        "the root constant is the handle"
+    );
+}
+
+// ─── The Rtl* helpers ──────────────────────────────────────────────────
+
+#[test]
+fn rtl_nt_status_to_dos_error_maps_the_common_codes() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    for (status, expected) in [
+        (0_u64, 0_u64),
+        (0xC000_0034, 2),
+        (0xC000_0008, 6),
+        (0xC000_000D, 87),
+        (0xC000_0017, 8),
+        (0xC000_0022, 5),
+        (0xC000_003A, 3),
+        (0xC000_0035, 183),
+        (0x8000_0005, 234),
+        (0xC000_0023, 122),
+        // No Win32 equivalent: the message-table miss code.
+        (0xC000_0135, 317),
+    ] {
+        write_regs(&mut engine, status, 0, 0, 0);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "rtlntstatustodoserror").return_value,
+            expected,
+            "status {status:#x}"
+        );
+    }
+}
+
+#[test]
+fn rtl_bitmap_trio_sets_tests_and_crosses_words() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let header: u64 = 0x7000;
+    let bits: u64 = 0x7100;
+
+    write_regs(&mut engine, header, bits, 64, 0);
+    dispatch(&mut engine, &mut state, "rtlinitializebitmap");
+    assert_eq!(read_guest_u32(&mut engine, header), 64, "SizeOfBitMap");
+    assert_eq!(read_guest_u64(&mut engine, header + 8), bits, "Buffer");
+
+    // Set five bits starting at 3: bits 3..8 of the first word.
+    write_regs(&mut engine, header, 3, 5, 0);
+    dispatch(&mut engine, &mut state, "rtlsetbits");
+    assert_eq!(
+        read_guest_u32(&mut engine, bits),
+        0b1111_1000,
+        "bits 3..=7 set"
+    );
+
+    write_regs(&mut engine, header, 3, 5, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsset").return_value,
+        1,
+        "the whole range is set"
+    );
+    write_regs(&mut engine, header, 3, 5, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsclear").return_value,
+        0
+    );
+    write_regs(&mut engine, header, 8, 1, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsclear").return_value,
+        1,
+        "bit 8 is untouched"
+    );
+
+    // A range that crosses the word boundary: bits 30..34.
+    write_regs(&mut engine, header, 30, 4, 0);
+    dispatch(&mut engine, &mut state, "rtlsetbits");
+    assert_eq!(
+        read_guest_u32(&mut engine, bits),
+        0b1111_1000 | 0b1100_0000_0000_0000_0000_0000_0000_0000
+    );
+    assert_eq!(read_guest_u32(&mut engine, bits + 4), 0b011, "bits 32..=33");
+    write_regs(&mut engine, header, 30, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsset").return_value,
+        1
+    );
+
+    // Past the end of the bitmap is neither all-set nor all-clear.
+    write_regs(&mut engine, header, 62, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsclear").return_value,
+        0
+    );
+}
+
+#[test]
+fn rtl_compute_crc32_matches_the_standard_vector() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    engine
+        .mem_write(0x7200, b"123456789")
+        .expect("write CRC input");
+
+    write_regs(&mut engine, 0, 0x7200, 9, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlcomputecrc32").return_value,
+        0xCBF4_3926,
+        "CRC-32 of 123456789 with a zero partial"
+    );
+
+    // Chaining two calls continues one CRC instead of restarting it.
+    write_regs(&mut engine, 0, 0x7200, 4, 0);
+    let partial = dispatch(&mut engine, &mut state, "rtlcomputecrc32").return_value;
+    write_regs(&mut engine, partial, 0x7204, 5, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlcomputecrc32").return_value,
+        0xCBF4_3926
+    );
+}
+
+#[test]
+fn rtl_time_to_seconds_since1970_round_trips() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let time_va: u64 = 0x7300;
+    let out_va: u64 = 0x7310;
+
+    // 2000-01-01T00:00:00Z is 946684800 seconds after the UNIX epoch.
+    let ticks = (946_684_800_i64 + 11_644_473_600) * 10_000_000;
+    engine
+        .mem_write(time_va, &ticks.to_le_bytes())
+        .expect("write FILETIME");
+    write_regs(&mut engine, time_va, out_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtltimetosecondssince1970").return_value,
+        1
+    );
+    assert_eq!(read_guest_u32(&mut engine, out_va), 946_684_800);
+
+    // Exactly the epoch is zero seconds, and one tick before it is a failure.
+    let epoch = 11_644_473_600_i64 * 10_000_000;
+    engine
+        .mem_write(time_va, &epoch.to_le_bytes())
+        .expect("write epoch");
+    write_regs(&mut engine, time_va, out_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtltimetosecondssince1970").return_value,
+        1
+    );
+    assert_eq!(read_guest_u32(&mut engine, out_va), 0);
+
+    engine
+        .mem_write(time_va, &(epoch - 1).to_le_bytes())
+        .expect("write pre-epoch");
+    write_regs(&mut engine, time_va, out_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtltimetosecondssince1970").return_value,
+        0,
+        "a time before 1970 cannot be converted"
+    );
+}
+
+#[test]
+fn rtl_guid_from_string_parses_braced_and_bare_forms() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let string_va: u64 = 0x7400;
+    let text_va: u64 = 0x7410;
+    let guid_va: u64 = 0x7500;
+    let expected: [u8; 16] = [
+        0x78, 0x56, 0x34, 0x12, // Data1
+        0xbc, 0x9a, // Data2
+        0xf0, 0xde, // Data3
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+    ];
+
+    for text in [
+        "{12345678-9abc-def0-1122-334455667788}",
+        "12345678-9abc-def0-1122-334455667788",
+    ] {
+        write_wide(&mut engine, text_va, text);
+        let length = u16::try_from(text.encode_utf16().count() * 2).expect("length");
+        let mut string = [0_u8; 16];
+        string[0..2].copy_from_slice(&length.to_le_bytes());
+        string[2..4].copy_from_slice(&length.saturating_add(2).to_le_bytes());
+        string[8..16].copy_from_slice(&text_va.to_le_bytes());
+        engine
+            .mem_write(string_va, &string)
+            .expect("write UNICODE_STRING");
+
+        write_regs(&mut engine, string_va, guid_va, 0, 0);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "rtlguidfromstring").return_value,
+            STATUS_SUCCESS,
+            "{text}"
+        );
+        let mut parsed = [0_u8; 16];
+        engine.mem_read(guid_va, &mut parsed).expect("read GUID");
+        assert_eq!(parsed, expected, "{text}");
+    }
+
+    // A malformed text is an invalid parameter, not a zeroed GUID.
+    write_wide(&mut engine, text_va, "not-a-guid");
+    let mut string = [0_u8; 16];
+    string[0..2].copy_from_slice(&20_u16.to_le_bytes());
+    string[8..16].copy_from_slice(&text_va.to_le_bytes());
+    engine
+        .mem_write(string_va, &string)
+        .expect("write UNICODE_STRING");
+    write_regs(&mut engine, string_va, guid_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlguidfromstring").return_value,
+        STATUS_INVALID_PARAMETER
+    );
+}
+
+#[test]
+fn rtl_dos_path_name_to_nt_path_name_u_prefixes_the_device_namespace() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let dos_va: u64 = 0x7600;
+    let nt_string_va: u64 = 0x7700;
+    let part_name_va: u64 = 0x7710;
+    // The guest heap allocates the widened copy, so its bump cursor must be live.
+    engine
+        .mem_write(HEAP_CTRL, &HEAP_CTRL.to_le_bytes())
+        .expect("seed heap bump cursor");
+    write_wide(&mut engine, dos_va, r"C:\Windows\system32\kernel32.dll");
+
+    write_regs(&mut engine, dos_va, nt_string_va, part_name_va, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtldospathtontpathname_u").return_value,
+        1
+    );
+    let expected = "\\??\\C:\\Windows\\system32\\kernel32.dll\0";
+    let length = read_guest_u32(&mut engine, nt_string_va) & 0xffff;
+    assert_eq!(
+        length,
+        u32::try_from(expected.encode_utf16().count() * 2 - 2).expect("length"),
+        "Length excludes the terminating NUL"
+    );
+    let buffer = read_guest_u64(&mut engine, nt_string_va + 8);
+    assert_ne!(buffer, 0, "Buffer is a fresh guest-heap block");
+    let mut text = vec![0_u8; usize::try_from(length).expect("length") + 2];
+    engine.mem_read(buffer, &mut text).expect("read NT path");
+    let wanted: Vec<u8> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(
+        text, wanted,
+        "the NT path is the device prefix plus the DOS path"
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, part_name_va),
+        0,
+        "a fully converted path leaves PartName NULL"
+    );
+}
+
+#[test]
+fn setjmp_and_longjmp_restore_the_saved_frame() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let buffer: u64 = 0x7800;
+    // A recognisable return address, so the resume target is unambiguous.
+    let return_address: u64 = 0x0030_0000;
+    engine
+        .mem_write(STACK_TOP, &return_address.to_le_bytes())
+        .expect("write return address");
+
+    let mut context = engine.snapshot_thread_context();
+    context.gpr[3] = 0xAAAA; // RBX
+    engine.restore_thread_context(&context);
+    write_regs(&mut engine, buffer, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "_setjmp").return_value,
+        0,
+        "_setjmp returns zero"
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, buffer + 0x10),
+        STACK_TOP + 8,
+        "the saved Rsp is the post-return stack pointer"
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, buffer + 0x50),
+        return_address,
+        "the saved Rip is this call's return address"
+    );
+    assert_eq!(
+        read_guest_u64(&mut engine, buffer + 0x08),
+        0xAAAA,
+        "Rbx is snapshotted"
+    );
+
+    // longjmp: resume at the saved Rip with the value in RAX and no stack pop.
+    write_regs(&mut engine, buffer, 7, 0, 0);
+    let result = dispatch(&mut engine, &mut state, "longjmp");
+    assert_eq!(result.return_value, 7);
+    assert_eq!(result.return_address, return_address);
+    assert_eq!(
+        engine.read_rip().expect("rip"),
+        return_address,
+        "execution resumes where _setjmp returns to"
+    );
+    assert_eq!(
+        engine.read_rsp().expect("rsp"),
+        STACK_TOP + 8,
+        "the saved stack pointer is restored"
+    );
+
+    // A zero value becomes 1, per the C standard.
+    write_regs(&mut engine, buffer, 0, 0, 0);
+    assert_eq!(dispatch(&mut engine, &mut state, "longjmp").return_value, 1);
+}
+
+#[test]
+fn rtl_random_advances_the_seed_in_place() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let seed_va: u64 = 0x7900;
+    engine
+        .mem_write(seed_va, &1_u32.to_le_bytes())
+        .expect("write seed");
+
+    write_regs(&mut engine, seed_va, 0, 0, 0);
+    let first = dispatch(&mut engine, &mut state, "rtlrandom").return_value;
+    assert_eq!(
+        read_guest_u32(&mut engine, seed_va),
+        69_070,
+        "seed = seed * 69069 + 1"
+    );
+    write_regs(&mut engine, seed_va, 0, 0, 0);
+    let second = dispatch(&mut engine, &mut state, "rtlrandom").return_value;
+    assert_ne!(first, second, "the sequence advances");
+    assert_eq!(
+        read_guest_u32(&mut engine, seed_va),
+        69_070_u32.wrapping_mul(69_069).wrapping_add(1)
+    );
+}
+
+#[test]
+fn rtl_wait_on_address_compares_and_reports_timeout() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let value_va: u64 = 0x7A00;
+    let compare_va: u64 = 0x7A10;
+
+    engine
+        .mem_write(value_va, &7_u32.to_le_bytes())
+        .expect("write value");
+    engine
+        .mem_write(compare_va, &9_u32.to_le_bytes())
+        .expect("write compare");
+
+    // Differing values: the caller is told to re-check, immediately.
+    write_regs(&mut engine, value_va, compare_va, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlwaitonaddress").return_value,
+        STATUS_SUCCESS
+    );
+
+    // Matching values with nobody to wake it: a timeout, never a fake success.
+    engine
+        .mem_write(compare_va, &7_u32.to_le_bytes())
+        .expect("write matching compare");
+    write_regs(&mut engine, value_va, compare_va, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlwaitonaddress").return_value,
+        STATUS_TIMEOUT
+    );
+
+    // RtlWakeAddressSingle is a void no-op with nothing queued.
+    write_regs(&mut engine, value_va, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlwakeaddresssingle").return_value,
+        0
+    );
+}
+
+#[test]
+fn rtl_is_current_process_and_critical_section_owner() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+
+    write_regs(&mut engine, u64::MAX, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtliscurrentprocess").return_value,
+        1,
+        "(HANDLE)-1 is the current process"
+    );
+    write_regs(&mut engine, 0x9999, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtliscurrentprocess").return_value,
+        0
+    );
+
+    let cs: u64 = 0x7B00;
+    let tid = u64::from(state.kernel.threads.current_tid());
+    engine
+        .mem_write(cs + 16, &tid.to_le_bytes())
+        .expect("OwningThread");
+    write_regs(&mut engine, cs, 0, 0, 0);
+    assert_eq!(
+        dispatch(
+            &mut engine,
+            &mut state,
+            "rtliscriticalsectionlockedbythread"
+        )
+        .return_value,
+        1
+    );
+    engine
+        .mem_write(cs + 16, &(tid + 1).to_le_bytes())
+        .expect("OwningThread");
+    write_regs(&mut engine, cs, 0, 0, 0);
+    assert_eq!(
+        dispatch(
+            &mut engine,
+            &mut state,
+            "rtliscriticalsectionlockedbythread"
+        )
+        .return_value,
+        0
+    );
+}
+
+// ─── NtQueryInformationFile / NtFsControlFile / NtQueryObject ──────────
+
+const FILE_HANDLE: u64 = 0x40;
+const IO_STATUS: u64 = 0xA000;
+const INFO_OUT: u64 = 0xA100;
+
+/// A state with one 5000-byte open file at `C:\dir\a.txt`, cursor at 7.
+fn file_state() -> WinApiState {
+    let mut state = test_state();
+    state.file_io.open_files.insert(
+        FILE_HANDLE,
+        crate::OpenGuestFile {
+            handle: FILE_HANDLE,
+            path: std::sync::Arc::from(r"C:\dir\a.txt"),
+            bytes: vec![0_u8; 5000],
+            cursor: 7,
+            host_path: None,
+            streaming: false,
+            guest_slot_index: None,
+            host_dirty: false,
+            delete_on_close: false,
+        },
+    );
+    state
+}
+
+/// Call an API whose fifth argument sits in the first stack slot.
+fn call5(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    api: &str,
+    regs: [u64; 4],
+    arg5: u64,
+) -> u64 {
+    write_regs(engine, regs[0], regs[1], regs[2], regs[3]);
+    engine
+        .mem_write(STACK_TOP + 0x28, &arg5.to_le_bytes())
+        .expect("write stack arg 5");
+    dispatch(engine, state, api).return_value
+}
+
+fn query_file(engine: &mut IcedCpu, state: &mut WinApiState, len: u64, class: u64) -> u64 {
+    call5(
+        engine,
+        state,
+        "ntqueryinformationfile",
+        [FILE_HANDLE, IO_STATUS, INFO_OUT, len],
+        class,
+    )
+}
+
+#[test]
+fn nt_query_information_file_reports_standard_and_position() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    assert_eq!(query_file(&mut engine, &mut state, 24, 5), STATUS_SUCCESS);
+    assert_eq!(
+        read_guest_u64(&mut engine, INFO_OUT),
+        8192,
+        "AllocationSize"
+    );
+    assert_eq!(read_guest_u64(&mut engine, INFO_OUT + 8), 5000, "EndOfFile");
+    assert_eq!(
+        read_guest_u32(&mut engine, INFO_OUT + 16),
+        1,
+        "NumberOfLinks"
+    );
+    assert_eq!(read_guest_u32(&mut engine, IO_STATUS), 0);
+    assert_eq!(
+        read_guest_u64(&mut engine, IO_STATUS + 8),
+        24,
+        "Information"
+    );
+
+    assert_eq!(query_file(&mut engine, &mut state, 8, 14), STATUS_SUCCESS);
+    assert_eq!(read_guest_u64(&mut engine, INFO_OUT), 7);
+
+    assert_eq!(query_file(&mut engine, &mut state, 40, 4), STATUS_SUCCESS);
+    assert_eq!(
+        read_guest_u32(&mut engine, INFO_OUT + 32),
+        0x20,
+        "FILE_ATTRIBUTE_ARCHIVE"
+    );
+}
+
+#[test]
+fn nt_query_information_file_names_the_file_without_its_drive() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    let name: Vec<u8> = r"\dir\a.txt"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+
+    assert_eq!(query_file(&mut engine, &mut state, 256, 9), STATUS_SUCCESS);
+    assert_eq!(read_guest_u32(&mut engine, INFO_OUT), 20);
+    let mut got = vec![0_u8; name.len()];
+    engine.mem_read(INFO_OUT + 4, &mut got).expect("read name");
+    assert_eq!(got, name);
+
+    // Too short for the name: the length is still the full one.
+    assert_eq!(query_file(&mut engine, &mut state, 8, 9), 0x8000_0005);
+    assert_eq!(read_guest_u32(&mut engine, INFO_OUT), 20);
+    assert_eq!(read_guest_u64(&mut engine, IO_STATUS + 8), 8);
+
+    // FILE_ALL_INFORMATION carries the same name at @96.
+    assert_eq!(query_file(&mut engine, &mut state, 256, 18), STATUS_SUCCESS);
+    assert_eq!(
+        read_guest_u64(&mut engine, INFO_OUT + 48),
+        5000,
+        "Standard.EndOfFile"
+    );
+    assert_eq!(read_guest_u64(&mut engine, INFO_OUT + 80), 7, "Position");
+    assert_eq!(
+        read_guest_u32(&mut engine, INFO_OUT + 96),
+        20,
+        "FileNameLength"
+    );
+}
+
+#[test]
+fn nt_query_information_file_rejects_bad_handle_class_and_length() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    assert_eq!(
+        query_file(&mut engine, &mut state, 23, 5),
+        STATUS_INFO_LENGTH_MISMATCH
+    );
+    assert_eq!(
+        query_file(&mut engine, &mut state, 64, 1),
+        STATUS_INVALID_INFO_CLASS
+    );
+    let status = call5(
+        &mut engine,
+        &mut state,
+        "ntqueryinformationfile",
+        [0x99, IO_STATUS, INFO_OUT, 64],
+        5,
+    );
+    assert_eq!(status, STATUS_INVALID_HANDLE);
+    assert_eq!(
+        u64::from(read_guest_u32(&mut engine, IO_STATUS)),
+        STATUS_INVALID_HANDLE
+    );
+}
+
+#[test]
+fn nt_fs_control_file_answers_like_a_disk_file_system() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    let fs_control = |engine: &mut IcedCpu, state: &mut WinApiState, handle: u64, code: u64| {
+        write_regs(engine, handle, 0, 0, 0);
+        engine
+            .mem_write(STACK_TOP + 0x28, &IO_STATUS.to_le_bytes())
+            .expect("io status");
+        engine
+            .mem_write(STACK_TOP + 0x30, &code.to_le_bytes())
+            .expect("code");
+        dispatch(engine, state, "ntfscontrolfile").return_value
+    };
+    assert_eq!(
+        fs_control(&mut engine, &mut state, FILE_HANDLE, 0x0009_00A8),
+        0xC000_0275
+    );
+    // FSCTL_PIPE_TRANSCEIVE on a disk file.
+    assert_eq!(
+        fs_control(&mut engine, &mut state, FILE_HANDLE, 0x0011_C017),
+        0xC000_0010
+    );
+    assert_eq!(
+        fs_control(&mut engine, &mut state, 0x99, 0x0011_C017),
+        STATUS_INVALID_HANDLE
+    );
+}
+
+#[test]
+fn nt_query_object_reports_type_and_name() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    let return_len = 0xA800;
+    let query = |engine: &mut IcedCpu, state: &mut WinApiState, handle: u64, class: u64| {
+        call5(
+            engine,
+            state,
+            "ntqueryobject",
+            [handle, class, INFO_OUT, 512],
+            return_len,
+        )
+    };
+    let read_unicode = |engine: &mut IcedCpu| -> String {
+        let length = read_guest_u32(engine, INFO_OUT) & 0xFFFF;
+        let buffer = read_guest_u64(engine, INFO_OUT + 8);
+        let mut bytes = vec![0_u8; usize::try_from(length).unwrap()];
+        engine.mem_read(buffer, &mut bytes).expect("read string");
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        String::from_utf16(&units).unwrap()
+    };
+
+    assert_eq!(
+        query(&mut engine, &mut state, FILE_HANDLE, 2),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_unicode(&mut engine), "File");
+    assert_eq!(
+        query(&mut engine, &mut state, FILE_HANDLE, 1),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        read_unicode(&mut engine),
+        r"\Device\HarddiskVolume1\dir\a.txt"
+    );
+    assert_eq!(query(&mut engine, &mut state, u64::MAX, 2), STATUS_SUCCESS);
+    assert_eq!(read_unicode(&mut engine), "Process");
+    assert_eq!(
+        query(&mut engine, &mut state, u64::MAX - 1, 0),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u32(&mut engine, return_len), 56);
+
+    // Unnamed object: empty UNICODE_STRING, NULL buffer.
+    assert_eq!(query(&mut engine, &mut state, u64::MAX, 1), STATUS_SUCCESS);
+    assert_eq!(read_guest_u32(&mut engine, INFO_OUT), 0);
+    assert_eq!(read_guest_u64(&mut engine, INFO_OUT + 8), 0);
+
+    assert_eq!(
+        query(&mut engine, &mut state, 0x99, 2),
+        STATUS_INVALID_HANDLE
+    );
+    assert_eq!(
+        query(&mut engine, &mut state, FILE_HANDLE, 3),
+        STATUS_INVALID_INFO_CLASS
+    );
+    // Too small: ReturnLength still says how much is needed.
+    write_regs(&mut engine, FILE_HANDLE, 0, INFO_OUT, 8);
+    engine
+        .mem_write(STACK_TOP + 0x28, &return_len.to_le_bytes())
+        .expect("ret len");
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntqueryobject").return_value,
+        STATUS_INFO_LENGTH_MISMATCH
+    );
+    assert_eq!(read_guest_u32(&mut engine, return_len), 56);
+}
+
+// ─── `__wine_dbg_*` ───────────────────────────────────────────────────
+//
+// Wine's own PE modules emit one diagnostic as two host stops — the header
+// (class, channel, function) and then the body — and the class/channel prefix
+// Wine prints from the header has to survive between them.
+
+/// Guest layout of `struct __wine_debug_channel`: a flags byte followed by the
+/// NUL-terminated 15-byte channel name.
+const DBG_CHANNEL_VA: u64 = 0x5400;
+/// Guest copy of the `function` name a header carries.
+const DBG_FUNCTION_VA: u64 = 0x5450;
+/// Guest copy of the message body `__wine_dbg_output` receives.
+const DBG_TEXT_VA: u64 = 0x5500;
+
+/// `WINE_DECLARE_DEBUG_CHANNEL`'s static initializer: every class set plus the
+/// `__WINE_DBCL_INIT` lazy-init bit, which is what lets the first message
+/// through the macro's inline `flags & (1 << class)` gate.
+fn write_dbg_channel(engine: &mut IcedCpu, name: &str) {
+    let mut bytes = vec![0xff_u8];
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    engine
+        .mem_write(DBG_CHANNEL_VA, &bytes)
+        .expect("write debug channel");
+}
+
+#[test]
+fn wine_dbg_header_parks_its_prefix_for_the_next_message() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    write_dbg_channel(&mut engine, "ole");
+    engine
+        .mem_write(DBG_FUNCTION_VA, b"CoUninitialize\0")
+        .expect("write function name");
+
+    // `__wine_dbg_header(__WINE_DBCL_ERR, &__wine_dbch_ole, __func__)`.
+    write_regs(&mut engine, 1, DBG_CHANNEL_VA, DBG_FUNCTION_VA, 0);
+    let header = dispatch(&mut engine, &mut state, "__wine_dbg_header");
+    assert_eq!(header.return_value, 0, "ERR is an enabled class");
+    assert_eq!(
+        read_guest_u32(&mut engine, DBG_CHANNEL_VA) & 0xff,
+        3,
+        "the channel byte becomes the real FIXME|ERR set"
+    );
+    assert_eq!(
+        state
+            .kernel
+            .wine_dbg_prefix
+            .get(&state.current_tid())
+            .map(String::as_str),
+        Some("err:ole:CoUninitialize ")
+    );
+
+    // The body follows in the same host stop pair, and consumes the prefix.
+    let text = "Mismatched CoUninitialize\n";
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    engine.mem_write(DBG_TEXT_VA, &bytes).expect("write body");
+    write_regs(&mut engine, DBG_TEXT_VA, 0, 0, 0);
+    let output = dispatch(&mut engine, &mut state, "__wine_dbg_output");
+    assert_eq!(
+        output.return_value, 26,
+        "length of the body without its NUL"
+    );
+    assert!(
+        !state
+            .kernel
+            .wine_dbg_prefix
+            .contains_key(&state.current_tid()),
+        "the prefix is spent on the message it opened"
+    );
+
+    // A body with no header (WINE_MESSAGE) is passed through unprefixed: it
+    // simply finds no pending prefix and adds none.
+    let standalone = dispatch(&mut engine, &mut state, "__wine_dbg_output");
+    assert_eq!(standalone.return_value, 26);
+}
+
+#[test]
+fn wine_dbg_header_drops_the_classes_wie_leaves_off() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    write_dbg_channel(&mut engine, "ole");
+    engine
+        .mem_write(DBG_FUNCTION_VA, b"CoUninitialize\0")
+        .expect("write function name");
+
+    // WARN (2) and TRACE (3) are off in `ENABLED_CLASSES`, so the header
+    // answers -1 and the guest skips the body entirely.
+    for class in [2_u64, 3] {
+        write_regs(&mut engine, class, DBG_CHANNEL_VA, DBG_FUNCTION_VA, 0);
+        let header = dispatch(&mut engine, &mut state, "__wine_dbg_header");
+        assert_eq!(header.return_value, u64::from(u32::MAX), "class {class}");
+        assert!(
+            !state
+                .kernel
+                .wine_dbg_prefix
+                .contains_key(&state.current_tid()),
+            "no prefix for a dropped class {class}"
+        );
+    }
+
+    // A NULL function name is legal (`wine_dbg_log` nulls it for the `\1`
+    // no-prefix marker), and a NULL channel must not be dereferenced.
+    write_regs(&mut engine, 0, 0, 0, 0);
+    let header = dispatch(&mut engine, &mut state, "__wine_dbg_header");
+    assert_eq!(header.return_value, 0);
+    assert_eq!(
+        state
+            .kernel
+            .wine_dbg_prefix
+            .get(&state.current_tid())
+            .map(String::as_str),
+        Some("fixme ")
+    );
 }

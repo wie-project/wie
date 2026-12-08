@@ -19,8 +19,8 @@ fn test_d3d9_render_state_typed_round_trip() {
     };
     // GetRenderState(this, state, &out) returns the typed value.
     let get = |engine: &mut IcedCpu, state: &mut WinApiState, state_id: u32| -> u32 {
-        let out = 0x7400_u64;
-        write_regs(engine, 1, u64::from(state_id), out, 0, 0);
+        let out_va = 0x7400_u64;
+        write_regs(engine, 1, u64::from(state_id), out_va, 0, 0);
         assert_return_value!(
             d3d9::handle_get_render_state(&mut HandlerContext::new(
                 engine,
@@ -31,20 +31,20 @@ fn test_d3d9_render_state_typed_round_trip() {
         );
         let mut bytes = [0_u8; 4];
         engine
-            .mem_read(out, &mut bytes)
+            .mem_read(out_va, &mut bytes)
             .expect("read GetRenderState output");
         u32::from_le_bytes(bytes)
     };
 
     // The D3D9 fixed-function defaults match the fragment-stage fallbacks.
-    let rs = state.d3d9();
-    assert!(!rs.d3d9_render_state.alpha_blend_enable);
-    assert!(rs.d3d9_render_state.z_write_enable);
-    assert_eq!(rs.d3d9_render_state.z_enable.as_u32(), 0);
-    assert_eq!(rs.d3d9_render_state.z_func.as_u32(), 4);
-    assert_eq!(rs.d3d9_render_state.src_blend.as_u32(), 2);
-    assert_eq!(rs.d3d9_render_state.dest_blend.as_u32(), 1);
-    assert_eq!(rs.d3d9_render_state.blend_op.as_u32(), 1);
+    let d3d = state.d3d9();
+    assert!(!d3d.d3d9_render_state.alpha_blend_enable);
+    assert!(d3d.d3d9_render_state.z_write_enable);
+    assert_eq!(d3d.d3d9_render_state.z_enable.as_u32(), 0);
+    assert_eq!(d3d.d3d9_render_state.z_func.as_u32(), 4);
+    assert_eq!(d3d.d3d9_render_state.src_blend.as_u32(), 2);
+    assert_eq!(d3d.d3d9_render_state.dest_blend.as_u32(), 1);
+    assert_eq!(d3d.d3d9_render_state.blend_op.as_u32(), 1);
 
     // Set + struct check for every supported D3DRS_*.
     set(
@@ -84,14 +84,14 @@ fn test_d3d9_render_state_typed_round_trip() {
         crate::d3d9_render::D3DRS_ZWRITEENABLE,
         0,
     );
-    let rs = state.d3d9();
-    assert!(rs.d3d9_render_state.alpha_blend_enable);
-    assert!(!rs.d3d9_render_state.z_write_enable);
-    assert_eq!(rs.d3d9_render_state.z_enable.as_u32(), 1);
-    assert_eq!(rs.d3d9_render_state.z_func.as_u32(), 4);
-    assert_eq!(rs.d3d9_render_state.src_blend.as_u32(), 5);
-    assert_eq!(rs.d3d9_render_state.dest_blend.as_u32(), 6);
-    assert_eq!(rs.d3d9_render_state.blend_op.as_u32(), 1);
+    let d3d = state.d3d9();
+    assert!(d3d.d3d9_render_state.alpha_blend_enable);
+    assert!(!d3d.d3d9_render_state.z_write_enable);
+    assert_eq!(d3d.d3d9_render_state.z_enable.as_u32(), 1);
+    assert_eq!(d3d.d3d9_render_state.z_func.as_u32(), 4);
+    assert_eq!(d3d.d3d9_render_state.src_blend.as_u32(), 5);
+    assert_eq!(d3d.d3d9_render_state.dest_blend.as_u32(), 6);
+    assert_eq!(d3d.d3d9_render_state.blend_op.as_u32(), 1);
 
     // GetRenderState round-trips each supported state.
     assert_eq!(
@@ -186,8 +186,8 @@ fn test_d3d9_fog_alpha_scissor_render_state_round_trip() {
         );
     };
     let get = |engine: &mut IcedCpu, state: &mut WinApiState, state_id: u32| -> u32 {
-        let out = 0x7400_u64;
-        write_regs(engine, 1, u64::from(state_id), out, 0, 0);
+        let out_va = 0x7400_u64;
+        write_regs(engine, 1, u64::from(state_id), out_va, 0, 0);
         assert_return_value!(
             d3d9::handle_get_render_state(&mut HandlerContext::new(
                 engine,
@@ -198,7 +198,7 @@ fn test_d3d9_fog_alpha_scissor_render_state_round_trip() {
         );
         let mut bytes = [0_u8; 4];
         engine
-            .mem_read(out, &mut bytes)
+            .mem_read(out_va, &mut bytes)
             .expect("read GetRenderState output");
         u32::from_le_bytes(bytes)
     };
@@ -268,18 +268,18 @@ fn test_d3d9_fog_alpha_scissor_render_state_round_trip() {
     assert_eq!(get(&mut engine, &mut state, D3DRS_SCISSORTESTENABLE), 1);
 
     // The typed struct mirrors the round-trip (the fragment stage reads it).
-    let rs = state.d3d9().d3d9_render_state;
-    assert!(rs.fog_enable);
-    assert_eq!(rs.fog_color, 0x00FF_FF00);
-    assert_eq!(rs.fog_start.to_bits(), 0.25_f32.to_bits());
-    assert_eq!(rs.fog_end.to_bits(), 0.75_f32.to_bits());
-    assert_eq!(rs.fog_density.to_bits(), 0.5_f32.to_bits());
-    assert_eq!(rs.fog_table_mode, D3DFOG_LINEAR);
-    assert_eq!(rs.fog_vertex_mode, D3DFOG_LINEAR);
-    assert!(rs.alpha_test_enable);
-    assert_eq!(rs.alpha_func.as_u32(), D3DCMP_GREATER);
-    assert_eq!(rs.alpha_ref, 0x40);
-    assert!(rs.scissor_test_enable);
+    let render_state = state.d3d9().d3d9_render_state;
+    assert!(render_state.fog_enable);
+    assert_eq!(render_state.fog_color, 0x00FF_FF00);
+    assert_eq!(render_state.fog_start.to_bits(), 0.25_f32.to_bits());
+    assert_eq!(render_state.fog_end.to_bits(), 0.75_f32.to_bits());
+    assert_eq!(render_state.fog_density.to_bits(), 0.5_f32.to_bits());
+    assert_eq!(render_state.fog_table_mode, D3DFOG_LINEAR);
+    assert_eq!(render_state.fog_vertex_mode, D3DFOG_LINEAR);
+    assert!(render_state.alpha_test_enable);
+    assert_eq!(render_state.alpha_func.as_u32(), D3DCMP_GREATER);
+    assert_eq!(render_state.alpha_ref, 0x40);
+    assert!(render_state.scissor_test_enable);
 
     // Validation: out-of-range values fail for the new states too.
     for (state_id, bad) in [
@@ -331,20 +331,20 @@ fn test_d3d9_get_and_multiply_transform() {
             .expect("write matrix element");
     }
     let read_matrix = |engine: &mut IcedCpu, va: u64| -> [f32; 16] {
-        let mut out = [0.0_f32; 16];
+        let mut matrix = [0.0_f32; 16];
         let mut bytes = [0_u8; 64];
         engine
             .mem_read(va, &mut bytes)
             .expect("read D3DMATRIX output");
-        for (index, slot) in out.iter_mut().enumerate() {
+        for (index, slot) in matrix.iter_mut().enumerate() {
             let start = index.saturating_mul(4);
             let raw: [u8; 4] = bytes
                 .get(start..start.saturating_add(4))
-                .and_then(|s| s.try_into().ok())
+                .and_then(|slice| slice.try_into().ok())
                 .unwrap_or([0; 4]);
             *slot = f32::from_le_bytes(raw);
         }
-        out
+        matrix
     };
 
     // MultiplyTransform(WORLD, M) — the world starts at identity, so the
@@ -466,11 +466,11 @@ fn test_d3d9_set_scissor_rect() {
     let mut state = default_winapi_state();
     // A RECT {10, 20, 130, 140} (4 x i32) at 0x6000.
     let rect_va = 0x6000_u64;
-    for (i, v) in [10_i32, 20, 130, 140].iter().enumerate() {
+    for (i, field_value) in [10_i32, 20, 130, 140].iter().enumerate() {
         engine
             .mem_write(
                 rect_va + u64::try_from(i).unwrap_or(0) * 4,
-                &v.to_le_bytes(),
+                &field_value.to_le_bytes(),
             )
             .expect("write RECT field");
     }
@@ -518,7 +518,7 @@ fn test_d3d9_stage_state_typed_round_trip() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     // SetTextureStageState(this, stage=0, slot, value) via the register ABI.
-    let set_tss = |engine: &mut IcedCpu, state: &mut WinApiState, slot: u32, value: u32| {
+    let set_stage_state = |engine: &mut IcedCpu, state: &mut WinApiState, slot: u32, value: u32| {
         write_regs(engine, 1, 0, u64::from(slot), u64::from(value), 0);
         assert_return_value!(
             d3d9::handle_set_texture_stage_state(&mut HandlerContext::new(
@@ -530,20 +530,21 @@ fn test_d3d9_stage_state_typed_round_trip() {
         );
     };
     // SetSamplerState(this, sampler=0, slot, value) via the register ABI.
-    let set_samp = |engine: &mut IcedCpu, state: &mut WinApiState, slot: u32, value: u32| {
-        write_regs(engine, 1, 0, u64::from(slot), u64::from(value), 0);
-        assert_return_value!(
-            d3d9::handle_set_sampler_state(&mut HandlerContext::new(
-                engine,
-                test_environment(),
-                state
-            )),
-            0
-        );
-    };
-    let get_tss = |engine: &mut IcedCpu, state: &mut WinApiState, slot: u32| -> u32 {
-        let out = 0x7400_u64;
-        write_regs(engine, 1, 0, u64::from(slot), out, 0);
+    let set_sampler_state =
+        |engine: &mut IcedCpu, state: &mut WinApiState, slot: u32, value: u32| {
+            write_regs(engine, 1, 0, u64::from(slot), u64::from(value), 0);
+            assert_return_value!(
+                d3d9::handle_set_sampler_state(&mut HandlerContext::new(
+                    engine,
+                    test_environment(),
+                    state
+                )),
+                0
+            );
+        };
+    let get_stage_state = |engine: &mut IcedCpu, state: &mut WinApiState, slot: u32| -> u32 {
+        let out_va = 0x7400_u64;
+        write_regs(engine, 1, 0, u64::from(slot), out_va, 0);
         assert_return_value!(
             d3d9::handle_get_texture_stage_state(&mut HandlerContext::new(
                 engine,
@@ -554,13 +555,13 @@ fn test_d3d9_stage_state_typed_round_trip() {
         );
         let mut bytes = [0_u8; 4];
         engine
-            .mem_read(out, &mut bytes)
+            .mem_read(out_va, &mut bytes)
             .expect("read GetTextureStageState output");
         u32::from_le_bytes(bytes)
     };
-    let get_samp = |engine: &mut IcedCpu, state: &mut WinApiState, slot: u32| -> u32 {
-        let out = 0x7400_u64;
-        write_regs(engine, 1, 0, u64::from(slot), out, 0);
+    let get_sampler_state = |engine: &mut IcedCpu, state: &mut WinApiState, slot: u32| -> u32 {
+        let out_va = 0x7400_u64;
+        write_regs(engine, 1, 0, u64::from(slot), out_va, 0);
         assert_return_value!(
             d3d9::handle_get_sampler_state(&mut HandlerContext::new(
                 engine,
@@ -571,7 +572,7 @@ fn test_d3d9_stage_state_typed_round_trip() {
         );
         let mut bytes = [0_u8; 4];
         engine
-            .mem_read(out, &mut bytes)
+            .mem_read(out_va, &mut bytes)
             .expect("read GetSamplerState output");
         u32::from_le_bytes(bytes)
     };
@@ -587,43 +588,43 @@ fn test_d3d9_stage_state_typed_round_trip() {
     assert_eq!(stage.address_u, crate::d3d9_render::D3DTADDRESS_WRAP);
 
     // Set TSS slots → typed fields.
-    set_tss(
+    set_stage_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DTSS_COLOROP,
         crate::d3d9_render::D3DTOP_SELECTARG1,
     );
-    set_tss(
+    set_stage_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DTSS_COLORARG1,
         crate::d3d9_render::D3DTA_TEXTURE,
     );
-    set_tss(
+    set_stage_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DTSS_COLORARG2,
         crate::d3d9_render::D3DTA_DIFFUSE,
     );
-    set_tss(
+    set_stage_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DTSS_ALPHAOP,
         crate::d3d9_render::D3DTOP_MODULATE,
     );
-    set_tss(
+    set_stage_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DTSS_ALPHAARG1,
         crate::d3d9_render::D3DTA_TEXTURE,
     );
-    set_tss(
+    set_stage_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DTSS_ALPHAARG2,
         crate::d3d9_render::D3DTA_DIFFUSE,
     );
-    set_tss(
+    set_stage_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DTSS_TEXCOORDINDEX,
@@ -643,19 +644,19 @@ fn test_d3d9_stage_state_typed_round_trip() {
     assert_eq!(stage.tex_coord_index, 3);
 
     // Set sampler slots → typed fields (D3DSAMP_* namespace).
-    set_samp(
+    set_sampler_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DSAMP_MAGFILTER,
         crate::d3d9_render::D3DTEXF_LINEAR,
     );
-    set_samp(
+    set_sampler_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DSAMP_ADDRESSU,
         crate::d3d9_render::D3DTADDRESS_CLAMP,
     );
-    set_samp(
+    set_sampler_state(
         &mut engine,
         &mut state,
         crate::d3d9_render::D3DSAMP_ADDRESSV,
@@ -672,11 +673,11 @@ fn test_d3d9_stage_state_typed_round_trip() {
 
     // Get* round-trips the typed slots.
     assert_eq!(
-        get_tss(&mut engine, &mut state, crate::d3d9_render::D3DTSS_COLOROP),
+        get_stage_state(&mut engine, &mut state, crate::d3d9_render::D3DTSS_COLOROP),
         crate::d3d9_render::D3DTOP_SELECTARG1
     );
     assert_eq!(
-        get_tss(
+        get_stage_state(
             &mut engine,
             &mut state,
             crate::d3d9_render::D3DTSS_COLORARG2
@@ -684,7 +685,7 @@ fn test_d3d9_stage_state_typed_round_trip() {
         crate::d3d9_render::D3DTA_DIFFUSE
     );
     assert_eq!(
-        get_samp(
+        get_sampler_state(
             &mut engine,
             &mut state,
             crate::d3d9_render::D3DSAMP_MAGFILTER
@@ -692,7 +693,7 @@ fn test_d3d9_stage_state_typed_round_trip() {
         crate::d3d9_render::D3DTEXF_LINEAR
     );
     assert_eq!(
-        get_samp(
+        get_sampler_state(
             &mut engine,
             &mut state,
             crate::d3d9_render::D3DSAMP_ADDRESSU
@@ -701,15 +702,15 @@ fn test_d3d9_stage_state_typed_round_trip() {
     );
 
     // Unmodeled slots are preserved verbatim for the Get* round-trips.
-    set_tss(&mut engine, &mut state, 99, 0xAB);
-    set_samp(&mut engine, &mut state, 88, 0xCD);
-    assert_eq!(get_tss(&mut engine, &mut state, 99), 0xAB);
-    assert_eq!(get_samp(&mut engine, &mut state, 88), 0xCD);
+    set_stage_state(&mut engine, &mut state, 99, 0xAB);
+    set_sampler_state(&mut engine, &mut state, 88, 0xCD);
+    assert_eq!(get_stage_state(&mut engine, &mut state, 99), 0xAB);
+    assert_eq!(get_sampler_state(&mut engine, &mut state, 88), 0xCD);
     // The two namespaces stay separate despite the colliding constants:
     // TSS slot 1 is COLOROP (set to SELECTARG1 above), sampler slot 1 is
     // ADDRESSU (set to CLAMP above).
     assert_eq!(
-        get_tss(
+        get_stage_state(
             &mut engine,
             &mut state,
             crate::d3d9_render::D3DSAMP_ADDRESSU
@@ -717,7 +718,7 @@ fn test_d3d9_stage_state_typed_round_trip() {
         crate::d3d9_render::D3DTOP_SELECTARG1
     );
     assert_eq!(
-        get_samp(&mut engine, &mut state, crate::d3d9_render::D3DTSS_COLOROP),
+        get_sampler_state(&mut engine, &mut state, crate::d3d9_render::D3DTSS_COLOROP),
         crate::d3d9_render::D3DTADDRESS_CLAMP
     );
 }
@@ -756,15 +757,33 @@ fn test_d3d9_set_get_stream_source_null() {
         )),
         0
     );
-    let mut out = [0_u8; 8];
-    engine.mem_read(pp_data, &mut out).expect("read buffer");
-    assert_eq!(u64::from_le_bytes(out), 0, "stream 0 NULL → buffer VA 0");
-    let mut off = [0_u8; 4];
-    engine.mem_read(p_offset, &mut off).expect("read offset");
-    assert_eq!(u32::from_le_bytes(off), 0, "stream 0 NULL → offset 0");
-    let mut strd = [0_u8; 4];
-    engine.mem_read(p_stride, &mut strd).expect("read stride");
-    assert_eq!(u32::from_le_bytes(strd), 0, "stream 0 NULL → stride 0");
+    let mut buffer_va_bytes = [0_u8; 8];
+    engine
+        .mem_read(pp_data, &mut buffer_va_bytes)
+        .expect("read buffer");
+    assert_eq!(
+        u64::from_le_bytes(buffer_va_bytes),
+        0,
+        "stream 0 NULL → buffer VA 0"
+    );
+    let mut offset_bytes = [0_u8; 4];
+    engine
+        .mem_read(p_offset, &mut offset_bytes)
+        .expect("read offset");
+    assert_eq!(
+        u32::from_le_bytes(offset_bytes),
+        0,
+        "stream 0 NULL → offset 0"
+    );
+    let mut stride_bytes = [0_u8; 4];
+    engine
+        .mem_read(p_stride, &mut stride_bytes)
+        .expect("read stride");
+    assert_eq!(
+        u32::from_le_bytes(stride_bytes),
+        0,
+        "stream 0 NULL → stride 0"
+    );
 }
 
 /// SetIndices(NULL) + GetIndices returns NULL.
@@ -793,12 +812,12 @@ fn test_d3d9_set_get_indices_null() {
         )),
         0
     );
-    let mut out = [0_u8; 8];
+    let mut returned_ptr_bytes = [0_u8; 8];
     engine
-        .mem_read(pp_index, &mut out)
+        .mem_read(pp_index, &mut returned_ptr_bytes)
         .expect("read index buffer");
     assert_eq!(
-        u64::from_le_bytes(out),
+        u64::from_le_bytes(returned_ptr_bytes),
         0,
         "SetIndices(NULL) → GetIndices returns NULL"
     );
@@ -832,10 +851,12 @@ fn test_d3d9_set_get_vertex_shader_slot_null() {
         )),
         0
     );
-    let mut out = [0_u8; 8];
-    engine.mem_read(pp_shader, &mut out).expect("read shader");
+    let mut returned_ptr_bytes = [0_u8; 8];
+    engine
+        .mem_read(pp_shader, &mut returned_ptr_bytes)
+        .expect("read shader");
     assert_eq!(
-        u64::from_le_bytes(out),
+        u64::from_le_bytes(returned_ptr_bytes),
         0,
         "SetVertexShader(NULL) → GetVertexShader returns NULL"
     );
@@ -867,10 +888,12 @@ fn test_d3d9_set_get_pixel_shader_slot_null() {
         )),
         0
     );
-    let mut out = [0_u8; 8];
-    engine.mem_read(pp_shader, &mut out).expect("read shader");
+    let mut returned_ptr_bytes = [0_u8; 8];
+    engine
+        .mem_read(pp_shader, &mut returned_ptr_bytes)
+        .expect("read shader");
     assert_eq!(
-        u64::from_le_bytes(out),
+        u64::from_le_bytes(returned_ptr_bytes),
         0,
         "SetPixelShader(NULL) → GetPixelShader returns NULL"
     );
@@ -887,11 +910,11 @@ fn test_d3d9_set_get_pixel_shader_constant_f_round_trip() {
     // Write {1.0, 2.0, 3.0, 4.0} at register 5 via SetPixelShaderConstantF.
     let data_va = 0x6000_u64;
     let values: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
-    for (i, v) in values.iter().enumerate() {
+    for (i, value) in values.iter().enumerate() {
         engine
             .mem_write(
                 data_va + u64::try_from(i).unwrap_or(0) * 4,
-                &v.to_le_bytes(),
+                &value.to_le_bytes(),
             )
             .expect("write constant");
     }
@@ -917,15 +940,15 @@ fn test_d3d9_set_get_pixel_shader_constant_f_round_trip() {
         0
     );
 
-    let mut out = [0_u8; 16];
+    let mut constant_bytes = [0_u8; 16];
     engine
-        .mem_read(out_va, &mut out)
+        .mem_read(out_va, &mut constant_bytes)
         .expect("read constants back");
     let retrieved: [f32; 4] = [
-        f32::from_le_bytes(out[0..4].try_into().unwrap_or([0; 4])),
-        f32::from_le_bytes(out[4..8].try_into().unwrap_or([0; 4])),
-        f32::from_le_bytes(out[8..12].try_into().unwrap_or([0; 4])),
-        f32::from_le_bytes(out[12..16].try_into().unwrap_or([0; 4])),
+        f32::from_le_bytes(constant_bytes[0..4].try_into().unwrap_or([0; 4])),
+        f32::from_le_bytes(constant_bytes[4..8].try_into().unwrap_or([0; 4])),
+        f32::from_le_bytes(constant_bytes[8..12].try_into().unwrap_or([0; 4])),
+        f32::from_le_bytes(constant_bytes[12..16].try_into().unwrap_or([0; 4])),
     ];
     assert_eq!(
         retrieved, values,
@@ -942,14 +965,14 @@ fn test_d3d9_set_get_vertex_shader_constant_f_round_trip() {
     // Write two float4s starting at register 10.
     let data_va = 0x6000_u64;
     let values: [[f32; 4]; 2] = [[1.0, 2.0, 3.0, 4.0], [-1.0, 0.5, 0.0, 1.0]];
-    for (reg, vec) in values.iter().enumerate() {
-        for (i, v) in vec.iter().enumerate() {
+    for (register_index, float4) in values.iter().enumerate() {
+        for (i, value) in float4.iter().enumerate() {
             engine
                 .mem_write(
                     data_va
-                        + u64::try_from(reg).unwrap_or(0) * 16
+                        + u64::try_from(register_index).unwrap_or(0) * 16
                         + u64::try_from(i).unwrap_or(0) * 4,
-                    &v.to_le_bytes(),
+                    &value.to_le_bytes(),
                 )
                 .expect("write constant");
         }
@@ -976,15 +999,15 @@ fn test_d3d9_set_get_vertex_shader_constant_f_round_trip() {
         0
     );
 
-    let mut out = [0_u8; 16];
+    let mut constant_bytes = [0_u8; 16];
     engine
-        .mem_read(out_va, &mut out)
+        .mem_read(out_va, &mut constant_bytes)
         .expect("read constants back");
     let retrieved: [f32; 4] = [
-        f32::from_le_bytes(out[0..4].try_into().unwrap_or([0; 4])),
-        f32::from_le_bytes(out[4..8].try_into().unwrap_or([0; 4])),
-        f32::from_le_bytes(out[8..12].try_into().unwrap_or([0; 4])),
-        f32::from_le_bytes(out[12..16].try_into().unwrap_or([0; 4])),
+        f32::from_le_bytes(constant_bytes[0..4].try_into().unwrap_or([0; 4])),
+        f32::from_le_bytes(constant_bytes[4..8].try_into().unwrap_or([0; 4])),
+        f32::from_le_bytes(constant_bytes[8..12].try_into().unwrap_or([0; 4])),
+        f32::from_le_bytes(constant_bytes[12..16].try_into().unwrap_or([0; 4])),
     ];
     assert_eq!(
         retrieved, values[1],

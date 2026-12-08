@@ -14,6 +14,9 @@
 # Build from source
 cargo build -p wie-cli --release
 
+# The Wine runtime DLLs guests need are downloaded on the first run that needs
+# them (with a progress line per DLL); `wie dlls fetch` gets them all ahead of time.
+
 # Or install the prebuilt binary with Homebrew
 brew tap wie-project/wie
 brew install wie-project/wie/wie
@@ -37,7 +40,7 @@ brew install wie-project/wie/wie
 
 File operations just work — no setup. Guest `C:\` maps to a per-user app-data bottle (`~/Library/Application Support/WIE/bottle/`), created on demand; `--root` overrides it. Files you pick in the native Open/Save panels are read and written **in place** on your Mac.
 
-See [What works today](docs/status.md) for the full capability matrix, performance numbers, and the roadmap.
+See [What works today](https://github.com/wie-project/wie/wiki/status) for the full capability matrix, performance numbers, and the roadmap.
 
 ## How it works
 
@@ -54,7 +57,7 @@ flowchart TD
     end
     subgraph host world
         H1["GuestMemory: mmap arenas,<br/>soft-translate, software perms"]
-        H2["WinApiState + winit/wgpu GUI"]
+        H2["WinApiState + winit/Metal GUI"]
     end
     PE --> T1
     T1 --> IMPORTS
@@ -81,19 +84,19 @@ flowchart LR
 | --- | --- |
 | `wie-pe` | PE64 parse + resource parsing (dialogs, menus, strings) |
 | `wie-cpu` | Hypervisor VM translator, Cranelift JIT, iced interpreter; guest memory (mmap arenas, TLB, software perms) |
-| `wie-winapi` | Windows API handlers (KERNEL32/USER32/GDI32/D3D9/comdlg32), guest heap, bottle VFS, SEH |
+| `wie-winapi` | Windows API handlers (KERNEL32/USER32/GDI32/D3D9), guest heap, bottle VFS, SEH |
 | `wie-runtime` | `RuntimeSession`: PE load, fake-API hooks, guest stubs, the run loop, threading |
-| `wie-cli` | `inspect` / `run` / `trace`; the winit/wgpu GUI host, native dialogs |
+| `wie-cli` | `inspect` / `run` / `trace`; the winit/Metal GUI host, native dialogs |
 
 ## Docs
 
 | Doc | Topic |
 | --- | --- |
-| [Status](docs/status.md) | Capability matrix, performance, roadmap |
-| [Next](docs/next.md) | What is missing next |
-| [Architecture](docs/architecture/) | Crate-by-crate deep dive (pe, cpu & memory, winapi, GUI, D3D9, runtime) |
-| [Runbook](docs/RUNBOOK.md) | Debugging playbook + all environment knobs |
-| [Missing handlers](docs/missing-winapi-handlers.md) | WinAPI surface gaps |
+| [Status](https://github.com/wie-project/wie/wiki/status) | Capability matrix, performance, roadmap |
+| [Next](https://github.com/wie-project/wie/wiki/next) | What is missing next |
+| [Architecture](https://github.com/wie-project/wie/wiki/Architecture) | Crate-by-crate deep dive (pe, cpu & memory, winapi, GUI, D3D9, runtime) |
+| [Runbook](RUNBOOK.md) | Debugging playbook + all environment knobs |
+| [Missing handlers](https://github.com/wie-project/wie/wiki/missing-winapi-handlers) | WinAPI surface gaps |
 | [Real-app runbooks](docs/real_exes/7zip.md) | 7-Zip, 2048, Snake workflows |
 
 ## Contributing

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use wie_cpu::CpuEngine;
-use wie_winapi::port::{GuestCallbackRequest, OuterReturn};
+use wie_winapi::port::{GuestCallbackRequest, InitOnceCallbackRequest, OuterReturn};
 
 /// Set up Win64 frame + args and transfer control to a guest WndProc.
 ///
@@ -131,6 +131,38 @@ fn write_callback_frame(
         .context("failed to set RIP for guest callback")?;
 
     Ok(())
+}
+
+/// Set up a Win64 frame + args for a guest `INIT_ONCE_FN` callback.
+///
+/// The callback ABI is `(PINIT_ONCE, PVOID Parameter, PVOID *Context)` in
+/// RCX/RDX/R8, and every one of the three is a full 64-bit pointer — which is
+/// why [`crate::session::pump`] routes it through its own request type instead
+/// of the WndProc packing. R9 is unused and zeroed by the shared frame writer.
+///
+/// Returns the outer API `RSP` (to restore on trampoline return), like
+/// [`install_guest_callback_frame`].
+pub(crate) fn install_guest_init_once_frame(
+    engine: &mut dyn CpuEngine,
+    request: &InitOnceCallbackRequest,
+    trampoline: u64,
+) -> Result<u64> {
+    let dispatch_rsp = engine
+        .read_rsp()
+        .context("failed to read RSP before InitOnce callback")?;
+    write_callback_frame(
+        engine,
+        trampoline,
+        dispatch_rsp,
+        [
+            request.init_once_va,
+            request.parameter,
+            request.context_out_va,
+            0,
+        ],
+        request.callback_address,
+    )?;
+    Ok(dispatch_rsp)
 }
 
 /// CreateWindowEx returns the HWND unless WM_CREATE returned -1.

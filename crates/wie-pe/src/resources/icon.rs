@@ -363,7 +363,7 @@ pub fn decode_dib_to_rgba(bytes: &[u8]) -> Option<RgbaImage> {
             let [red, green, blue] = dib_rgb(xor, xor_row, x, bit_count, palette)?;
             let alpha = if has_alpha {
                 dib_alpha32(xor, xor_row, x)?
-            } else if mask_transparent(mask, mask_row, x) {
+            } else if is_mask_transparent(mask, mask_row, x) {
                 0
             } else {
                 0xFF
@@ -440,7 +440,7 @@ fn dib_alpha32(xor: &[u8], row: usize, x: usize) -> Option<u8> {
 /// A **set** bit means transparent: GDI ANDs the mask with the destination, so
 /// `1` leaves the background and `0` lets the icon colour through. A missing
 /// mask (truncated resource) is treated as fully opaque.
-fn mask_transparent(mask: Option<&[u8]>, row: usize, x: usize) -> bool {
+fn is_mask_transparent(mask: Option<&[u8]>, row: usize, x: usize) -> bool {
     match mask {
         None => false,
         Some(bytes) => match row.checked_add(x / 8).and_then(|pos| bytes.get(pos)) {
@@ -559,12 +559,12 @@ mod tests {
         for y in 0..height {
             for x in 0..width {
                 let index = usize::try_from(y * width + x).expect("fits");
-                let a = alpha.get(index).copied().unwrap_or(0xFF);
+                let alpha_byte = alpha.get(index).copied().unwrap_or(0xFF);
                 dib.extend_from_slice(&[
                     u8::try_from(x * 16).expect("fits"),
                     u8::try_from(y * 16).expect("fits"),
                     255,
-                    a,
+                    alpha_byte,
                 ]);
             }
         }

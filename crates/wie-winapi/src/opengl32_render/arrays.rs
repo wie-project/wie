@@ -212,28 +212,28 @@ fn component_bytes(type_: u32) -> u32 {
 /// Fetch one vertex's components from a client array; `None` when the array
 /// is disabled or its backing memory cannot be read (the vertex is dropped).
 fn fetch_components(
-    arr: &ClientArray,
+    array: &ClientArray,
     index: u32,
     read: GuestRead<'_>,
     buffers: &[BufferObject],
 ) -> Option<Vec<f32>> {
-    if !arr.enabled || arr.size == 0 {
+    if !array.enabled || array.size == 0 {
         return None;
     }
-    let type_size = component_bytes(arr.type_);
-    if type_size == 0 {
+    let component_size = component_bytes(array.type_);
+    if component_size == 0 {
         return None;
     }
-    let comps = usize::try_from(arr.size).unwrap_or(0);
-    let effective_stride = if arr.stride == 0 {
-        arr.size.saturating_mul(type_size)
+    let component_count = usize::try_from(array.size).unwrap_or(0);
+    let effective_stride = if array.stride == 0 {
+        array.size.saturating_mul(component_size)
     } else {
-        arr.stride
+        array.stride
     };
-    let row_bytes = comps.saturating_mul(usize::try_from(type_size).unwrap_or(0));
+    let row_bytes = component_count.saturating_mul(usize::try_from(component_size).unwrap_or(0));
     let row_offset = u64::from(index).saturating_mul(u64::from(effective_stride));
     let mut row = vec![0_u8; row_bytes];
-    let ok = match arr.source {
+    let read_ok = match array.source {
         ArraySource::Guest(va) => read(va.saturating_add(row_offset), &mut row),
         ArraySource::Vbo { id, offset } => {
             let bytes = buffer_bytes(buffers, id)?;
@@ -244,15 +244,15 @@ fn fetch_components(
             true
         }
     };
-    if !ok {
+    if !read_ok {
         return None;
     }
-    let mut out = Vec::with_capacity(comps);
-    for c in 0..comps {
-        let off = c.saturating_mul(usize::try_from(type_size).unwrap_or(0));
-        out.push(parse_component(&row, off, arr.type_)?);
+    let mut components = Vec::with_capacity(component_count);
+    for component_index in 0..component_count {
+        let off = component_index.saturating_mul(usize::try_from(component_size).unwrap_or(0));
+        components.push(parse_component(&row, off, array.type_)?);
     }
-    Some(out)
+    Some(components)
 }
 
 /// Parse one component at `off` into `f32` (byte colors normalize to 0..1).

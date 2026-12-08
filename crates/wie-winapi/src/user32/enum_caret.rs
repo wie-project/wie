@@ -7,7 +7,7 @@
 //! fallback the dense `WinApiId` table does not cover. All handlers here are
 //! the "universal but partial" Tier-2 surface; none are hot-path APIs.
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 use std::sync::Mutex;
 
 use super::{
@@ -42,8 +42,8 @@ pub(crate) fn dispatch_enum_caret(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lowercase_name = name.to_ascii_lowercase();
+    match lowercase_name.as_str() {
         "enumwindows" => Ok(Some(handle_enum_windows(ctx)?)),
         "enumchildwindows" => Ok(Some(handle_enum_child_windows(ctx)?)),
         "findwindowa" => Ok(Some(handle_find_window_a(ctx)?)),

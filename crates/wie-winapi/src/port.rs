@@ -107,9 +107,10 @@
 // This is the ~twelve-name surface ADR-0006 measured first; it is the one part
 // of the boundary that was never in doubt.
 pub use crate::dispatch_table::{
-    DllLoadPolicy, WINAPI_ID_COUNT, WinApiId, WinApiTraits, dispatch_winapi, dispatch_winapi_id,
-    dll_load_policy, is_hybrid_user_mode_library, is_winapi_implemented, is_winapi_library,
-    parse_dll_overrides, prefers_native_dll, resolve_winapi_id, winapi_id_export,
+    DllLoadPolicy, WINAPI_ID_COUNT, WinApiId, WinApiTraits, builtin_export_library,
+    dispatch_winapi, dispatch_winapi_id, dll_load_policy, is_hybrid_user_mode_library,
+    is_winapi_implemented, is_winapi_library, parse_dll_overrides, prefers_native_dll,
+    resolve_winapi_id, winapi_id_export,
 };
 pub use crate::dynamic_apis::PREPLANTED_SOFT_APIS;
 // Guest-DLL host-export counters, rendered as `WIE_RUNTIME_PROFILE` report
@@ -132,6 +133,18 @@ pub use crate::kernel32::load_stages::report_lines as load_library_report_lines;
 /// One entry point so the runtime profile needs a single line for all of them:
 /// each new attribution adds a stage set, not another edit in `profile.rs`.
 #[must_use]
+/// The GPU path's counters (`WIE_D3D9=gpu`): frames, draws, encoders, command
+/// buffers, pipeline switches, redundant bindings skipped, pipelines compiled and
+/// the ring bytes a frame costs.
+///
+/// Empty when nothing on this run touched the GPU, so a GDI-only guest gains no
+/// line. Published from here rather than read from `gpu` by the runtime for the
+/// same reason the stage counters are: the profile dump names one module, and a
+/// counter nobody can find is a counter nobody reads.
+pub fn gpu_stats_report_lines() -> Vec<String> {
+    crate::gpu::stats::report_lines()
+}
+
 pub fn handler_stage_report_lines() -> Vec<String> {
     let mut lines = crate::kernel32::load_stages::report_lines();
     lines.extend(crate::gdi32::blit_stages::report_lines());
@@ -147,8 +160,8 @@ pub fn handler_stage_report_lines() -> Vec<String> {
 // runtime for host work).
 pub use crate::kernel32::WinApiHandlerResult;
 pub use crate::state::{
-    GuestCallbackRequest, HandlerContext, HostParkReason, OuterReturn, WinApiControlSignal,
-    WinApiEnvironment, WinApiState,
+    GuestCallbackRequest, HandlerContext, HostParkReason, InitOnceCallbackRequest, OuterReturn,
+    WinApiControlSignal, WinApiEnvironment, WinApiState,
 };
 
 // ── §3 State types a session constructs or names ───────────────────────────
@@ -204,21 +217,26 @@ pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration};
 // All of these were reached as `wie_winapi::present::` / `::user32::` /
 // `::gdi32::` before ADR-0006; they are re-exported here so the module path is
 // no longer public API.
-pub use crate::comdlg32::{FONT_DLG_STRIKEOUT_ID, FONT_DLG_UNDERLINE_ID};
 pub use crate::gdi32::IRect;
 pub use crate::handles::{Hmenu, Hwnd};
 // The frame decisions a guest's `GWL_STYLE` bits imply (`WS_CAPTION` →
 // `decorated`, `WS_THICKFRAME` → `resizable`). Published so the presenter can
 // mirror the guest's chrome without naming a winuser.h constant itself.
 pub use crate::present::{
-    CaptureStreamerHandle, MessageBoxBridge, MessageQueue, MessageSignal, MirrorWindow,
-    PresentChannel, SurfaceFrame, frame_timing_enabled, set_frame_timing_enabled,
+    CaptureStreamerHandle, FileDialogBridge, MessageBoxBridge, MessageQueue, MessageSignal,
+    MirrorWindow, PresentChannel, SurfaceFrame, frame_timing_enabled, set_frame_timing_enabled,
     spawn_capture_streamer,
 };
+// The GPU device and the offscreen render targets guest renderers draw into
+// (`WIE_D3D9=gpu`). Published because the device is process-wide and the host
+// presenter must present on the SAME one: a GPU frame is a `RenderTarget` whose
+// IOSurface the layer presenter sets as layer contents directly, with no CPU
+// readback. The types the host names (`RenderTarget`, `GpuDevice`) are plain
+// `safe-metal` wrappers, so naming them adds no dependency to the host.
+pub use crate::gpu::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
 pub use crate::state::{
-    FileDialogBridge, FileDialogPolicy, FontDialogPolicy, MessageQueueIdlePolicy,
-    PageSetupDialogBridge, PageSetupDialogPolicy, PrintDialogBridge, PrintDialogPolicy,
-    PrintJobBridge, QueuedWindowMessage, WindowFlags, WindowRecord,
+    FileDialogFilter, FileDialogPick, FileDialogRequest, MessageQueueIdlePolicy, PrintJobBridge,
+    QueuedWindowMessage, WindowFlags, WindowRecord,
 };
 pub use crate::user32::FrameStyle;
 pub use crate::user32::dragdrop::FAKE_HDROP;
@@ -239,17 +257,21 @@ pub use crate::bottle::{bottle_root_from_env, drive_d_from_env};
 pub use crate::console::{
     request_host_stop, request_profile_stop, take_ctrlc_for_profile_stop, take_host_stop,
 };
-pub use crate::exception::{RuntimeFunction, parse_pdata};
+pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
 pub use crate::host_facts::prefetch_host_facts;
 pub use crate::kernel32::ERROR_INVALID_HANDLE;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
+pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::{
     mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
 };
 pub use crate::pthread::take_park;
 pub use crate::seh::{continue_pending, dispatch_hardware_fault};
-pub use crate::ucrt::{crt_data_import_va, is_ucrt_library};
+pub use crate::vfs::{
+    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
+    guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
+};
 pub use crate::vfs::{
     VolumeConfig, effective_bottle_root, guest_parent, guest_path_to_host, host_path_to_guest,
     seed_default_skeleton,
@@ -303,6 +325,17 @@ impl<'a> Scheduler<'a> {
     /// `ExitProcess` has been requested; workers must stop.
     pub fn mark_process_dying(&mut self) {
         self.inner.mark_process_dying();
+    }
+
+    /// Record the exit code a worker passed to `ExitProcess`.
+    pub fn set_exit_code(&mut self, code: u32) {
+        self.inner.set_exit_code(code);
+    }
+
+    /// Counter of threads inside a guest quantum.
+    #[must_use]
+    pub fn guest_running(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.inner.guest_running()
     }
 
     /// Wake every blocked waiter — CS queues and every waitable kernel object.

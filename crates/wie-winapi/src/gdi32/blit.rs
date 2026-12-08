@@ -1,10 +1,11 @@
+use crate::win64_args::arg;
 use anyhow::{Context, Result};
 
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::Rect;
-use crate::guest_memory::{checked_address, read_i32, read_u64, with_typed_read};
+use crate::guest_memory::with_typed_read;
 use crate::user32::WS_CLIPCHILDREN;
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{
     HandlerContext, WinApiHandlerResult, WinApiState, WindowRecord, gdi32::DcKind,
     gdi32::pixel::clip_blit_rect, gdi32::state::brush_color, user32::low_i32,
@@ -166,23 +167,23 @@ pub(crate) fn subtract_rect(rects: Vec<IRect>, child: IRect) -> Vec<IRect> {
 /// blending a (0,0,0,0) origin into a write would widen the region to the
 /// surface's top-left).
 #[must_use]
-pub(crate) fn union_rect(a: IRect, b: IRect) -> IRect {
+pub(crate) fn union_rect(lhs: IRect, rhs: IRect) -> IRect {
     IRect {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
+        left: lhs.left.min(rhs.left),
+        top: lhs.top.min(rhs.top),
+        right: lhs.right.max(rhs.right),
+        bottom: lhs.bottom.max(rhs.bottom),
     }
 }
 
 /// The overlap of two rects (empty when they do not overlap).
 #[must_use]
-pub(crate) fn intersect_rect(a: IRect, b: IRect) -> IRect {
+pub(crate) fn intersect_rect(lhs: IRect, rhs: IRect) -> IRect {
     IRect {
-        left: a.left.max(b.left),
-        top: a.top.max(b.top),
-        right: a.right.min(b.right),
-        bottom: a.bottom.min(b.bottom),
+        left: lhs.left.max(rhs.left),
+        top: lhs.top.max(rhs.top),
+        right: lhs.right.min(rhs.right),
+        bottom: lhs.bottom.min(rhs.bottom),
     }
 }
 
@@ -287,15 +288,15 @@ pub(crate) fn resolve_dest_info(state: &mut WinApiState, dc_handle: u64) -> Opti
 /// so a parent repaint cannot erase its children.
 fn dest_rects(
     state: &mut WinApiState,
-    info: &ResolvedWindow,
+    dest_window: &ResolvedWindow,
     x: i32,
     y: i32,
     cx: i32,
     cy: i32,
 ) -> Vec<IRect> {
-    let dest_w = i32::try_from(info.dc_w).unwrap_or(i32::MAX);
-    let dest_h = i32::try_from(info.dc_h).unwrap_or(i32::MAX);
-    let Some((dx, dy, _sx, _sy, cw, ch)) =
+    let dest_w = i32::try_from(dest_window.dc_w).unwrap_or(i32::MAX);
+    let dest_h = i32::try_from(dest_window.dc_h).unwrap_or(i32::MAX);
+    let Some((dx, dy, _sx, _sy, clip_w, clip_h)) =
         clip_blit_rect(dest_w, dest_h, i32::MAX, i32::MAX, x, y, x, y, cx, cy)
     else {
         return Vec::new();
@@ -303,21 +304,21 @@ fn dest_rects(
     let mut rects = vec![IRect {
         left: dx,
         top: dy,
-        right: dx.saturating_add(cw),
-        bottom: dy.saturating_add(ch),
+        right: dx.saturating_add(clip_w),
+        bottom: dy.saturating_add(clip_h),
     }];
     let dc_style = state
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == info.dc_window)
+        .find(|w| w.handle == dest_window.dc_window)
         .map_or(0, |w| w.style);
     if dc_style & WS_CLIPCHILDREN != 0 {
         let children: Vec<IRect> = state
             .window_state()
             .windows
             .iter()
-            .filter(|w| w.parent_handle == info.dc_window && w.visible)
+            .filter(|w| w.parent_handle == dest_window.dc_window && w.visible)
             .map(|w| IRect::from_xywh(w.x, w.y, w.width, w.height))
             .collect();
         for child in children {
@@ -436,9 +437,9 @@ fn blit_row(
         return;
     }
 
-    let ch = usize::try_from(height).unwrap_or(0);
-    let stride = usize::try_from(src_stride).unwrap_or(0);
-    if ch == 0 || row_bytes > stride {
+    let row_count = usize::try_from(height).unwrap_or(0);
+    let src_stride_us = usize::try_from(src_stride).unwrap_or(0);
+    if row_count == 0 || row_bytes > src_stride_us {
         return; // malformed source; skip rather than over-read
     }
 
@@ -457,25 +458,25 @@ fn blit_row(
         src_h_us
             .saturating_sub(1)
             .saturating_sub(src_y_us)
-            .saturating_sub(ch.saturating_sub(1))
+            .saturating_sub(row_count.saturating_sub(1))
     };
     let span_va = src_va
-        .saturating_add(u64::try_from(span_first.saturating_mul(stride)).unwrap_or(0))
+        .saturating_add(u64::try_from(span_first.saturating_mul(src_stride_us)).unwrap_or(0))
         .saturating_add(u64::try_from(src_x_us.saturating_mul(4)).unwrap_or(0));
-    let span_len = ch.saturating_mul(stride);
+    let span_len = row_count.saturating_mul(src_stride_us);
 
     // Zero-copy fast path: when the span is contiguous within one arena,
     // `host_slice` borrows it directly without a guest→scratch copy.
     // Otherwise fall back to a chunked scratch copy (≈64 rows / ~500 KB)
     // to keep the working set in L2 instead of pulling the full ~8 MB.
     if let Some(host_slice) = engine.host_slice(span_va, span_len) {
-        for row in 0..ch {
+        for row in 0..row_count {
             let span_row = if top_down {
                 row
             } else {
-                ch.saturating_sub(1).saturating_sub(row)
+                row_count.saturating_sub(1).saturating_sub(row)
             };
-            let src_off = span_row.saturating_mul(stride);
+            let src_off = span_row.saturating_mul(src_stride_us);
             let Some(row_slice) = host_slice.get(src_off..src_off.saturating_add(row_bytes)) else {
                 return;
             };
@@ -495,15 +496,20 @@ fn blit_row(
     // Chunked fallback for spans crossing an arena boundary.
     const CHUNK_ROWS: usize = 64;
     let mut chunk_start = 0_usize;
-    while chunk_start < ch {
-        let chunk_ch = (ch.saturating_sub(chunk_start)).min(CHUNK_ROWS);
+    while chunk_start < row_count {
+        let chunk_ch = (row_count.saturating_sub(chunk_start)).min(CHUNK_ROWS);
         let chunk_span_va = if top_down {
-            span_va.saturating_add(u64::try_from(chunk_start.saturating_mul(stride)).unwrap_or(0))
+            span_va.saturating_add(
+                u64::try_from(chunk_start.saturating_mul(src_stride_us)).unwrap_or(0),
+            )
         } else {
-            let guest_off = ch.saturating_sub(chunk_start).saturating_sub(chunk_ch);
-            span_va.saturating_add(u64::try_from(guest_off.saturating_mul(stride)).unwrap_or(0))
+            let guest_off = row_count
+                .saturating_sub(chunk_start)
+                .saturating_sub(chunk_ch);
+            span_va
+                .saturating_add(u64::try_from(guest_off.saturating_mul(src_stride_us)).unwrap_or(0))
         };
-        let chunk_span_len = chunk_ch.saturating_mul(stride);
+        let chunk_span_len = chunk_ch.saturating_mul(src_stride_us);
         let mut failed = false;
         with_blit_scratch(chunk_span_len, |scratch| {
             if engine.mem_read(chunk_span_va, scratch).is_err() {
@@ -513,14 +519,14 @@ fn blit_row(
             for row_in_chunk in 0..chunk_ch {
                 let row = chunk_start.saturating_add(row_in_chunk);
                 let scratch_off = if top_down {
-                    row_in_chunk.saturating_mul(stride)
+                    row_in_chunk.saturating_mul(src_stride_us)
                 } else {
                     // Guest rows within the chunk are sequential; dest rows
                     // are reversed, so offset counts from the chunk's end.
                     chunk_ch
                         .saturating_sub(1)
                         .saturating_sub(row_in_chunk)
-                        .saturating_mul(stride)
+                        .saturating_mul(src_stride_us)
                 };
                 let Some(row_slice) =
                     scratch.get(scratch_off..scratch_off.saturating_add(row_bytes))
@@ -622,17 +628,11 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let x = low_i32(read_arg(engine, ArgReg::Rdx, "BitBlt")?, "BitBlt x")?;
     let y = low_i32(read_arg(engine, ArgReg::R8, "BitBlt")?, "BitBlt y")?;
     let cx = low_i32(read_arg(engine, ArgReg::R9, "BitBlt")?, "BitBlt cx")?;
-    let rsp = engine.read_rsp().context("failed to read RSP for BitBlt")?;
-    let cy = read_i32(engine, checked_address(rsp, 0x28, "BitBlt cy"))
-        .context("failed to read BitBlt cy")?;
-    let hdc_src = read_u64(engine, checked_address(rsp, 0x30, "BitBlt hdcSrc"))
-        .context("failed to read BitBlt hdcSrc")?;
-    let x1 = read_i32(engine, checked_address(rsp, 0x38, "BitBlt x1"))
-        .context("failed to read BitBlt x1")?;
-    let y1 = read_i32(engine, checked_address(rsp, 0x40, "BitBlt y1"))
-        .context("failed to read BitBlt y1")?;
-    let rop_raw = read_i32(engine, checked_address(rsp, 0x48, "BitBlt rop"))
-        .context("failed to read BitBlt rop")?;
+    let cy = low_i32(arg(engine, 4)?, "BitBlt cy").context("failed to read BitBlt cy")?;
+    let hdc_src = arg(engine, 5).context("failed to read BitBlt hdcSrc")?;
+    let x1 = low_i32(arg(engine, 6)?, "BitBlt x1").context("failed to read BitBlt x1")?;
+    let y1 = low_i32(arg(engine, 7)?, "BitBlt y1").context("failed to read BitBlt y1")?;
+    let rop_raw = low_i32(arg(engine, 8)?, "BitBlt rop").context("failed to read BitBlt rop")?;
     // ROP is a DWORD; a negative value is an unsupported code either way.
     let rop = u32::try_from(rop_raw).unwrap_or(0);
 
@@ -646,15 +646,15 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     // BLACKNESS / WHITENESS: solid fill, no source needed.
     if rop == BLACKNESS || rop == WHITENESS {
         let color = if rop == BLACKNESS { 0 } else { 0x00FF_FFFF };
-        if let Some(info) = resolve_dest_info(state, hdc_dst) {
-            for rect in dest_rects(state, &info, x, y, cx, cy) {
+        if let Some(dest_window) = resolve_dest_info(state, hdc_dst) {
+            for rect in dest_rects(state, &dest_window, x, y, cx, cy) {
                 fill_rect_surface(
                     state,
-                    info.hwnd,
-                    info.width,
-                    info.height,
-                    rect.left.saturating_add(info.offset_x),
-                    rect.top.saturating_add(info.offset_y),
+                    dest_window.hwnd,
+                    dest_window.width,
+                    dest_window.height,
+                    rect.left.saturating_add(dest_window.offset_x),
+                    rect.top.saturating_add(dest_window.offset_y),
                     rect.width(),
                     rect.height(),
                     color,
@@ -684,16 +684,16 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     };
     let dest_resolved =
         crate::gdi32::blit_stages::timed_resolve_dst(|| resolve_dest_info(state, hdc_dst));
-    let Some(info) = dest_resolved else {
+    let Some(dest_window) = dest_resolved else {
         crate::gdi32::blit_stages::note_nothing("no destination info for the DC");
         return ctx.finish(1);
     };
 
     // Clip. Window sizes beyond i32::MAX (unreachable for real screens)
     // saturate positive instead of wrapping negative like the old `as`.
-    let dest_w_i = i32::try_from(info.dc_w).unwrap_or(i32::MAX);
-    let dest_h_i = i32::try_from(info.dc_h).unwrap_or(i32::MAX);
-    let Some((dx, dy, sx, sy, cw, ch)) =
+    let dest_w_i = i32::try_from(dest_window.dc_w).unwrap_or(i32::MAX);
+    let dest_h_i = i32::try_from(dest_window.dc_h).unwrap_or(i32::MAX);
+    let Some((dx, dy, sx, sy, clip_w, clip_h)) =
         clip_blit_rect(dest_w_i, dest_h_i, src_w, src_h, x, y, x1, y1, cx, cy)
     else {
         return ctx.finish(1);
@@ -704,21 +704,21 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let mut rects = vec![IRect {
         left: dx,
         top: dy,
-        right: dx.saturating_add(cw),
-        bottom: dy.saturating_add(ch),
+        right: dx.saturating_add(clip_w),
+        bottom: dy.saturating_add(clip_h),
     }];
     let dc_style = state
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == info.dc_window)
+        .find(|w| w.handle == dest_window.dc_window)
         .map_or(0, |w| w.style);
     if dc_style & WS_CLIPCHILDREN != 0 {
         let children: Vec<IRect> = state
             .window_state()
             .windows
             .iter()
-            .filter(|w| w.parent_handle == info.dc_window && w.visible)
+            .filter(|w| w.parent_handle == dest_window.dc_window && w.visible)
             .map(|w| IRect::from_xywh(w.x, w.y, w.width, w.height))
             .collect();
         for child in children {
@@ -739,7 +739,7 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     // Skipping the copy only pays when a spare is actually recycled, which is a
     // property of the presenter, not of the blit.
     crate::gdi32::blit_stages::timed_ensure_surface(|| {
-        state.ensure_surface(info.hwnd, info.width, info.height);
+        state.ensure_surface(dest_window.hwnd, dest_window.width, dest_window.height);
     });
 
     // B9(c): time the mask copy (copy ①) — only when frame timing is enabled.
@@ -751,27 +751,27 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     {
         use std::cell::Cell;
         thread_local!(static BLIT_N: Cell<u64> = const { Cell::new(0) });
-        let n = BLIT_N.with(|c| c.replace(c.get().wrapping_add(1)));
-        if n.is_multiple_of(512) {
-            let mut px = |px_x: i32, px_y: i32| -> u32 {
+        let blit_count = BLIT_N.with(|c| c.replace(c.get().wrapping_add(1)));
+        if blit_count.is_multiple_of(512) {
+            let mut read_source_pixel = |pixel_x: i32, pixel_y: i32| -> u32 {
                 let va = src_va
-                    .wrapping_add(i64::from(px_y).wrapping_mul(i64::from(src_stride)) as u64)
-                    .wrapping_add(i64::from(px_x).wrapping_mul(4) as u64);
-                let mut b = [0_u8; 4];
-                if engine.mem_read(va, &mut b).is_ok() {
-                    u32::from_le_bytes(b)
+                    .wrapping_add(i64::from(pixel_y).wrapping_mul(i64::from(src_stride)) as u64)
+                    .wrapping_add(i64::from(pixel_x).wrapping_mul(4) as u64);
+                let mut pixel_bytes = [0_u8; 4];
+                if engine.mem_read(va, &mut pixel_bytes).is_ok() {
+                    u32::from_le_bytes(pixel_bytes)
                 } else {
                     0xDEAD_BEEF
                 }
             };
-            let mid_x = sx + cw / 2;
-            let mid_y = sy + ch / 2;
+            let mid_x = sx + clip_w / 2;
+            let mid_y = sy + clip_h / 2;
             tracing::debug!(
                 target: "wie_gdi",
-                n,
-                tl = format_args!("0x{:08x}", px(sx, sy)),
-                mid = format_args!("0x{:08x}", px(mid_x, mid_y)),
-                br = format_args!("0x{:08x}", px(sx + cw - 1, sy + ch - 1)),
+                blit_count,
+                tl = format_args!("0x{:08x}", read_source_pixel(sx, sy)),
+                mid = format_args!("0x{:08x}", read_source_pixel(mid_x, mid_y)),
+                br = format_args!("0x{:08x}", read_source_pixel(sx + clip_w - 1, sy + clip_h - 1)),
                 "BitBlt source pixels"
             );
         }
@@ -779,10 +779,10 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 
     // Blit rows: scope the dest borrow so we can re-borrow state for publish.
     let copied = crate::gdi32::blit_stages::timed_rows(|| {
-        // The dest pitch is the surface stride (64-padded); `info.width` is
+        // The dest pitch is the surface stride (64-padded); `dest_window.width` is
         // the LOGICAL width and must not be used to index rows.
         let (dest, dest_stride) = state
-            .surface_mut(info.hwnd)
+            .surface_mut(dest_window.hwnd)
             .map(|s| (&mut s.pixels[..], s.stride))
             .unwrap_or((&mut [][..], 0));
         if dest.is_empty() {
@@ -798,8 +798,8 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
             // Each piece keeps its alignment to the source DIB.
             let piece_src_x = sx.saturating_add(rect.left.saturating_sub(dx));
             let piece_src_y = sy.saturating_add(rect.top.saturating_sub(dy));
-            let surface_x = rect.left.saturating_add(info.offset_x);
-            let surface_y = rect.top.saturating_add(info.offset_y);
+            let surface_x = rect.left.saturating_add(dest_window.offset_x);
+            let surface_y = rect.top.saturating_add(dest_window.offset_y);
             blit_row(
                 engine,
                 src_va,
@@ -827,15 +827,15 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     // next publish uploads only it. Over-marking a row `blit_row` skipped is
     // safe; under-marking is what would corrupt the GPU staging.
     {
-        let dirty = rects.iter().fold(None::<IRect>, |acc, r| {
-            if r.width() <= 0 || r.height() <= 0 {
+        let dirty = rects.iter().fold(None::<IRect>, |acc, rect| {
+            if rect.width() <= 0 || rect.height() <= 0 {
                 return acc;
             }
             let piece = IRect {
-                left: r.left.saturating_add(info.offset_x),
-                top: r.top.saturating_add(info.offset_y),
-                right: r.right.saturating_add(info.offset_x),
-                bottom: r.bottom.saturating_add(info.offset_y),
+                left: rect.left.saturating_add(dest_window.offset_x),
+                top: rect.top.saturating_add(dest_window.offset_y),
+                right: rect.right.saturating_add(dest_window.offset_x),
+                bottom: rect.bottom.saturating_add(dest_window.offset_y),
             };
             Some(match acc {
                 None => piece,
@@ -844,7 +844,7 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         });
         crate::gdi32::blit_stages::timed_publish(|| {
             if let Some(dirty) = dirty {
-                state.mark_dirty(info.hwnd, dirty);
+                state.mark_dirty(dest_window.hwnd, dirty);
             }
         });
     }
@@ -857,7 +857,7 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     // full cycle). The surface buffer stays put and the dirty accumulator
     // keeps unioning until the drain, so the published frame is the
     // fully-painted composite with the union region.
-    crate::gdi32::blit_stages::timed_publish(|| state.publish_deferred(info.hwnd));
+    crate::gdi32::blit_stages::timed_publish(|| state.publish_deferred(dest_window.hwnd));
 
     ctx.finish(1)
 }
@@ -881,11 +881,8 @@ pub fn handle_pat_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let x = low_i32(read_arg(engine, ArgReg::Rdx, "PatBlt")?, "PatBlt x")?;
     let y = low_i32(read_arg(engine, ArgReg::R8, "PatBlt")?, "PatBlt y")?;
     let cx = low_i32(read_arg(engine, ArgReg::R9, "PatBlt")?, "PatBlt cx")?;
-    let rsp = engine.read_rsp().context("failed to read RSP for PatBlt")?;
-    let cy = read_i32(engine, checked_address(rsp, 0x28, "PatBlt cy"))
-        .context("failed to read PatBlt cy")?;
-    let _rop = read_i32(engine, checked_address(rsp, 0x30, "PatBlt rop"))
-        .context("failed to read PatBlt rop")?;
+    let cy = low_i32(arg(engine, 4)?, "PatBlt cy").context("failed to read PatBlt cy")?;
+    let _rop = low_i32(arg(engine, 5)?, "PatBlt rop").context("failed to read PatBlt rop")?;
 
     // A DC's default brush is WHITE_BRUSH, mirroring real GDI.
     let selected_brush = state
@@ -897,16 +894,16 @@ pub fn handle_pat_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         ));
 
     if let Some(color) = brush_color(state, selected_brush)
-        && let Some(info) = resolve_dest_info(state, hdc)
+        && let Some(dest_window) = resolve_dest_info(state, hdc)
     {
-        for rect in dest_rects(state, &info, x, y, cx, cy) {
+        for rect in dest_rects(state, &dest_window, x, y, cx, cy) {
             fill_rect_surface(
                 state,
-                info.hwnd,
-                info.width,
-                info.height,
-                rect.left.saturating_add(info.offset_x),
-                rect.top.saturating_add(info.offset_y),
+                dest_window.hwnd,
+                dest_window.width,
+                dest_window.height,
+                rect.left.saturating_add(dest_window.offset_x),
+                rect.top.saturating_add(dest_window.offset_y),
                 rect.width(),
                 rect.height(),
                 color,
@@ -934,11 +931,11 @@ pub fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         .context("failed to read RECT")?;
 
         if let Some(color) = brush_color(state, crate::handles::Hbrush::from(brush))
-            && let Some(info) = resolve_dest_info(state, hdc)
+            && let Some(dest_window) = resolve_dest_info(state, hdc)
         {
             for rect in dest_rects(
                 state,
-                &info,
+                &dest_window,
                 left,
                 top,
                 right.saturating_sub(left),
@@ -946,11 +943,11 @@ pub fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
             ) {
                 fill_rect_surface(
                     state,
-                    info.hwnd,
-                    info.width,
-                    info.height,
-                    rect.left.saturating_add(info.offset_x),
-                    rect.top.saturating_add(info.offset_y),
+                    dest_window.hwnd,
+                    dest_window.width,
+                    dest_window.height,
+                    rect.left.saturating_add(dest_window.offset_x),
+                    rect.top.saturating_add(dest_window.offset_y),
                     rect.width(),
                     rect.height(),
                     color,

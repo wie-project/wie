@@ -4,8 +4,8 @@ use super::*;
 fn push_listbox(state: &mut WinApiState) -> (u64, u64) {
     let parent = 0x6610_0013_u64;
     let listbox = 0x6610_0014_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(parent),
         window_proc: 0x7000_0000,
         title: "Parent".to_owned(),
@@ -13,7 +13,7 @@ fn push_listbox(state: &mut WinApiState) -> (u64, u64) {
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(listbox),
         parent_handle: crate::handles::Hwnd::from(parent),
         control_kind: Some(crate::user32::controls::ControlClassKind::ListBox),
@@ -54,7 +54,7 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
     seed_listbox(&mut engine, &mut state, listbox);
 
     // Fresh listbox: no selection.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         listbox,
@@ -64,7 +64,11 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
     )
     .expect("getcursel ok")
     .expect("some result");
-    assert_eq!(r, u64::MAX, "LB_GETCURSEL = LB_ERR without a selection");
+    assert_eq!(
+        control_result,
+        u64::MAX,
+        "LB_GETCURSEL = LB_ERR without a selection"
+    );
 
     // LB_SETCURSEL(1) selects the second item and delivers LBN_SELCHANGE.
     let result = crate::user32::controls::dispatch_control_proc(
@@ -92,7 +96,7 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
     );
 
     // Now LB_GETCURSEL = 1.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         listbox,
@@ -102,10 +106,10 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
     )
     .expect("getcursel ok")
     .expect("some result");
-    assert_eq!(r, 1);
+    assert_eq!(control_result, 1);
 
     // Re-selecting the same index does not re-notify (returns 0).
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         listbox,
@@ -115,10 +119,10 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
     )
     .expect("same setcursel ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
 
     // Out-of-range index → LB_ERR, selection unchanged.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         listbox,
@@ -128,7 +132,11 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
     )
     .expect("out-of-range ok")
     .expect("some result");
-    assert_eq!(r, u64::MAX, "out-of-range LB_SETCURSEL returns LB_ERR");
+    assert_eq!(
+        control_result,
+        u64::MAX,
+        "out-of-range LB_SETCURSEL returns LB_ERR"
+    );
     assert_eq!(control_ui(&state, listbox).sel_index, 1);
 
     // LB_SETCURSEL(-1) clears the selection.
@@ -141,7 +149,7 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
         0,
     )
     .expect_err("clearing the selection delivers LBN_SELCHANGE");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         listbox,
@@ -151,7 +159,11 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
     )
     .expect("getcursel ok")
     .expect("some result");
-    assert_eq!(r, u64::MAX, "cleared selection reads back as LB_ERR");
+    assert_eq!(
+        control_result,
+        u64::MAX,
+        "cleared selection reads back as LB_ERR"
+    );
 }
 
 #[test]
@@ -187,7 +199,7 @@ fn test_listbox_click_selects_item_and_notifies() {
     assert_eq!(control_ui(&state, listbox).sel_index, 1);
 
     // Clicking the same row again does NOT re-notify.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         listbox,
@@ -197,21 +209,21 @@ fn test_listbox_click_selects_item_and_notifies() {
     )
     .expect("same click ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
 
     // A click below the items (y = 60) selects nothing.
-    let below = u64::from(2_u16) | (u64::from(60_u16) << 16);
-    let r = crate::user32::controls::dispatch_control_proc(
+    let below_lparam = u64::from(2_u16) | (u64::from(60_u16) << 16);
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         listbox,
         crate::user32::WM_LBUTTONDOWN,
         0,
-        below,
+        below_lparam,
     )
     .expect("below items ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
     assert_eq!(
         control_ui(&state, listbox).sel_index,
         1,
@@ -241,7 +253,7 @@ fn test_listbox_paint_highlights_selected_row() {
         .window_state()
         .windows
         .iter_mut()
-        .find(|w| w.handle == crate::handles::Hwnd::from(listbox))
+        .find(|window| window.handle == crate::handles::Hwnd::from(listbox))
         .expect("listbox record")
         .parent_handle = crate::handles::Hwnd::from(top);
     // Position the listbox at (10, 10) so the item rows land on known
@@ -250,7 +262,7 @@ fn test_listbox_paint_highlights_selected_row() {
         .window_state()
         .windows
         .iter_mut()
-        .find(|w| w.handle == crate::handles::Hwnd::from(listbox))
+        .find(|window| window.handle == crate::handles::Hwnd::from(listbox))
         .expect("listbox record");
     listbox_record.x = 10;
     listbox_record.y = 10;
@@ -302,8 +314,8 @@ use crate::gdi32::IRect;
 fn push_listbox_paint_pair(state: &mut WinApiState) -> (u64, u64) {
     let top = 0x6610_0051_u64;
     let listbox = 0x6610_0052_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(top),
         window_proc: 0x7000_0000,
         title: "Top".to_owned(),
@@ -312,7 +324,7 @@ fn push_listbox_paint_pair(state: &mut WinApiState) -> (u64, u64) {
         height: 140,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(listbox),
         parent_handle: crate::handles::Hwnd::from(top),
         x: 10,
@@ -329,7 +341,7 @@ fn push_listbox_paint_pair(state: &mut WinApiState) -> (u64, u64) {
 
 /// Seed `count` items into a listbox through LB_ADDSTRING (ANSI strings at
 /// successive guest VAs).
-fn seed_listbox_n(engine: &mut IcedCpu, state: &mut WinApiState, listbox: u64, count: usize) {
+fn seed_listbox_items(engine: &mut IcedCpu, state: &mut WinApiState, listbox: u64, count: usize) {
     for i in 0..count {
         let va = 0x4000_u64.saturating_add(u64::try_from(i).unwrap_or(0).saturating_mul(0x100));
         let item = format!("item {i}");
@@ -351,7 +363,7 @@ fn seed_listbox_n(engine: &mut IcedCpu, state: &mut WinApiState, listbox: u64, c
 
 /// The listbox paint's resolved row pitch — the same `window_font_resolution`
 /// fallback the paint path uses, so assertions track the painted rows.
-fn listbox_line_height_of(state: &mut WinApiState, hwnd: u64) -> i32 {
+fn listbox_line_height(state: &mut WinApiState, hwnd: u64) -> i32 {
     let mut font_engine = std::mem::take(&mut state.gdi_state().font_engine);
     let default_key = crate::gdi32::FontKey::default();
     let line_h = match crate::gdi32::window_font_resolution(state, hwnd, &mut font_engine) {
@@ -368,7 +380,7 @@ fn listbox_line_height_of(state: &mut WinApiState, hwnd: u64) -> i32 {
 /// `push_listbox_paint_pair` fixture — rows `0..visible` at the resolved line
 /// height, clamped to the 100 px client, offset by (10, 10).
 fn listbox_viewport_band(state: &mut WinApiState, listbox: u64) -> IRect {
-    let line_h = listbox_line_height_of(state, listbox);
+    let line_h = listbox_line_height(state, listbox);
     let visible = i32::try_from(
         usize::try_from(100_i32.saturating_div(line_h.max(1)))
             .unwrap_or(0)
@@ -421,7 +433,7 @@ fn test_listbox_first_paint_reports_the_full_control_rect() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let (top, listbox) = push_listbox_paint_pair(&mut state);
-    seed_listbox_n(&mut engine, &mut state, listbox, 12);
+    seed_listbox_items(&mut engine, &mut state, listbox, 12);
 
     crate::user32::controls::dispatch_control_proc(
         &mut engine,
@@ -454,7 +466,7 @@ fn test_listbox_scroll_paints_only_the_viewport_band() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let (top, listbox) = push_listbox_paint_pair(&mut state);
-    seed_listbox_n(&mut engine, &mut state, listbox, 12);
+    seed_listbox_items(&mut engine, &mut state, listbox, 12);
 
     // First paint (full); capture the frame at first_visible 0.
     crate::user32::controls::dispatch_control_proc(
@@ -522,7 +534,7 @@ fn test_listbox_selection_paints_only_the_highlight_rows() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let (top, listbox) = push_listbox_paint_pair(&mut state);
-    seed_listbox_n(&mut engine, &mut state, listbox, 12);
+    seed_listbox_items(&mut engine, &mut state, listbox, 12);
 
     // First paint (full) with no selection.
     crate::user32::controls::dispatch_control_proc(
@@ -538,7 +550,7 @@ fn test_listbox_selection_paints_only_the_highlight_rows() {
     state.present().drain_pending_publishes();
 
     // Select item 0: the mark is row 0 alone (nothing selected before).
-    let line_h = listbox_line_height_of(&mut state, listbox);
+    let line_h = listbox_line_height(&mut state, listbox);
     let select = |engine: &mut IcedCpu, state: &mut WinApiState, index: u64| {
         let result = crate::user32::controls::dispatch_control_proc(
             engine,
@@ -691,8 +703,8 @@ fn test_invalidate_rect_partial_publish_region() {
             .window_state()
             .windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
-            .is_some_and(|w| w.invalidated),
+            .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
+            .is_some_and(|window| window.invalidated),
         "InvalidateRect must still set the WM_PAINT synthesis flag"
     );
 

@@ -56,48 +56,48 @@ impl super::GuestMemory {
         if arena_base != arena_base_last {
             return None;
         }
-        let host_arena_u = self.backend.arena_host_base_for_va(guest_base)?;
-        if host_arena_u == 0 {
+        let host_arena_base = self.backend.arena_host_base_for_va(guest_base)?;
+        if host_arena_base == 0 {
             return None;
         }
-        let off = guest_base.checked_sub(arena_base)?;
-        let host_u = host_arena_u.checked_add(off)?;
+        let arena_offset = guest_base.checked_sub(arena_base)?;
+        let host_address = host_arena_base.checked_add(arena_offset)?;
         // SAFETY: host is arena soft-translate of guest_base; pin is non-owning
         // and invalidated via generation / invalidate_tlb on unmap.
-        let host_base = host_u as *mut u8;
+        let host_base = host_address as *mut u8;
         if host_base.is_null() {
             return None;
         }
 
         let first_page = guest_base >> backend::PAGE_SHIFT;
         let last_page = guest_end.saturating_sub(1) >> backend::PAGE_SHIFT;
-        let mut page = first_page;
+        let mut page_key = first_page;
         let mut allow_r = true;
         let mut allow_w = true;
-        let mut saw = false;
-        while page <= last_page {
-            let run = self.pages.lookup(page)?;
-            if run.state != PageState::Committed {
+        let mut saw_page = false;
+        while page_key <= last_page {
+            let page_run = self.pages.lookup(page_key)?;
+            if page_run.state != PageState::Committed {
                 return None;
             }
             // Gap inside the span (lookup jumped past a free hole).
-            if page < run.start_page || page >= run.end_page {
+            if page_key < page_run.start_page || page_key >= page_run.end_page {
                 return None;
             }
-            allow_r &= run.protect.allows_read();
+            allow_r &= page_run.protect.allows_read();
             // W-on-X (see `PageProtect::allows_soft_store`): never soft-translate
             // writes onto executable pages, so SMC always hits
             // `GuestMemory::write` + code-invalidate drain. A pin that loses
             // `allow_w` this way is a fast-path miss, not a permission denial.
-            allow_w &= run.protect.allows_soft_store();
-            saw = true;
-            let next = run.end_page;
-            if next <= page {
+            allow_w &= page_run.protect.allows_soft_store();
+            saw_page = true;
+            let next_page_key = page_run.end_page;
+            if next_page_key <= page_key {
                 return None;
             }
-            page = next;
+            page_key = next_page_key;
         }
-        if !saw || (!allow_r && !allow_w) {
+        if !saw_page || (!allow_r && !allow_w) {
             return None;
         }
         Some(RegionPinInfo {
@@ -115,45 +115,48 @@ impl super::GuestMemory {
         if end <= base {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let mut page = base >> backend::PAGE_SHIFT;
-        let last = end.saturating_sub(1) >> backend::PAGE_SHIFT;
-        while page <= last {
-            let Some(run) = self.pages.lookup(page) else {
-                page = page.saturating_add(1);
+        let mut runs = Vec::new();
+        let mut page_key = base >> backend::PAGE_SHIFT;
+        let last_page_key = end.saturating_sub(1) >> backend::PAGE_SHIFT;
+        while page_key <= last_page_key {
+            let Some(page_run) = self.pages.lookup(page_key) else {
+                page_key = page_key.saturating_add(1);
                 continue;
             };
-            if run.state != PageState::Committed {
-                page = run.end_page.max(page.saturating_add(1));
+            if page_run.state != PageState::Committed {
+                page_key = page_run.end_page.max(page_key.saturating_add(1));
                 continue;
             }
             // Clip run to the requested span.
-            let start_p = run.start_page.max(page).max(base >> backend::PAGE_SHIFT);
-            let end_p = run.end_page.min(last.saturating_add(1));
-            if end_p > start_p {
-                let g0 = start_p.saturating_mul(backend::PAGE_SIZE).max(base);
-                let g1 = end_p.saturating_mul(backend::PAGE_SIZE).min(end);
-                if g1 > g0 {
-                    out.push((g0, g1));
+            let start_page = page_run
+                .start_page
+                .max(page_key)
+                .max(base >> backend::PAGE_SHIFT);
+            let end_page = page_run.end_page.min(last_page_key.saturating_add(1));
+            if end_page > start_page {
+                let guest_start = start_page.saturating_mul(backend::PAGE_SIZE).max(base);
+                let guest_end = end_page.saturating_mul(backend::PAGE_SIZE).min(end);
+                if guest_end > guest_start {
+                    runs.push((guest_start, guest_end));
                 }
             }
-            let next = run.end_page;
-            if next <= page {
-                page = page.saturating_add(1);
+            let next_page_key = page_run.end_page;
+            if next_page_key <= page_key {
+                page_key = page_key.saturating_add(1);
             } else {
-                page = next;
+                page_key = next_page_key;
             }
         }
         // Merge adjacent (same-protect runs may already be separate PageRuns).
-        out.sort_by_key(|&(a, _)| a);
+        runs.sort_by_key(|&(span_start, _)| span_start);
         let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (a, b) in out {
-            if let Some(last) = merged.last_mut()
-                && last.1 == a
+        for (span_start, span_end) in runs {
+            if let Some(previous) = merged.last_mut()
+                && previous.1 == span_start
             {
-                last.1 = b;
+                previous.1 = span_end;
             } else {
-                merged.push((a, b));
+                merged.push((span_start, span_end));
             }
         }
         merged
@@ -184,7 +187,7 @@ impl super::GuestMemory {
     /// **largest live RW heaps/VA must fill early slots**.
     #[must_use]
     pub(crate) fn jit_region_pins(&self) -> [Option<RegionPinInfo>; JIT_REGION_PIN_SLOTS] {
-        let mut out = [None; JIT_REGION_PIN_SLOTS];
+        let mut pins = [None; JIT_REGION_PIN_SLOTS];
         let mut chosen_spans: Vec<(u64, u64)> = Vec::new();
 
         // Slot 0: stack (super-path + hot locals).
@@ -194,7 +197,7 @@ impl super::GuestMemory {
             .and_then(|r| self.region_pin(r))
         {
             chosen_spans.push((pin.guest_base, pin.guest_end));
-            out[0] = Some(pin);
+            pins[0] = Some(pin);
         }
 
         // Data candidates: all named heaps + private VAD runs that are not
@@ -254,12 +257,12 @@ impl super::GuestMemory {
                 continue;
             }
             chosen_spans.push((pin.guest_base, pin.guest_end));
-            if let Some(slot_ref) = out.get_mut(slot) {
-                *slot_ref = Some(pin);
+            if let Some(pin_slot) = pins.get_mut(slot) {
+                *pin_slot = Some(pin);
             }
             slot = slot.saturating_add(1);
         }
-        out
+        pins
     }
 
     /// Map `[address, address+size)` with Unicorn-style `perms` (r/w/x).

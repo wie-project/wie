@@ -12,6 +12,8 @@ use wie_cpu::guest_layout::{
     HEAP_PAYLOAD_ALIGN,
 };
 
+use crate::guest_memory::{read_u64, write_u64};
+
 /// Size-class ladder + large threshold, shared with the JIT `malloc`/`free`
 /// helpers and the in-guest heap accelerator. Single home:
 /// [`wie_cpu::guest_layout`].
@@ -65,16 +67,6 @@ impl GuestHeap {
         self.guest_ctrl_va = Some(ctrl_va);
     }
 
-    fn read_u64(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Option<u64> {
-        let mut b = [0_u8; 8];
-        engine.mem_read(va, &mut b).ok()?;
-        Some(u64::from_le_bytes(b))
-    }
-
-    fn write_u64(engine: &mut dyn wie_cpu::CpuEngine, va: u64, value: u64) {
-        drop(engine.mem_write(va, &value.to_le_bytes()));
-    }
-
     fn head_va(ctrl: u64, class: usize) -> u64 {
         let class_u64 = u64::try_from(class).unwrap_or(0);
         ctrl.wrapping_add(HEAP_CTRL_HEAD_BASE)
@@ -86,7 +78,7 @@ impl GuestHeap {
         let Some(ctrl) = self.guest_ctrl_va else {
             return;
         };
-        if let Some(bump) = Self::read_u64(engine, ctrl.wrapping_add(HEAP_CTRL_BUMP_OFFSET)) {
+        if let Ok(bump) = read_u64(engine, ctrl.wrapping_add(HEAP_CTRL_BUMP_OFFSET)) {
             self.bump = bump;
         }
     }
@@ -95,7 +87,11 @@ impl GuestHeap {
         let Some(ctrl) = self.guest_ctrl_va else {
             return;
         };
-        Self::write_u64(engine, ctrl.wrapping_add(HEAP_CTRL_BUMP_OFFSET), self.bump);
+        drop(write_u64(
+            engine,
+            ctrl.wrapping_add(HEAP_CTRL_BUMP_OFFSET),
+            self.bump,
+        ));
     }
 
     /// High-water mark used by GDI handle generators (not a free cursor).
@@ -192,15 +188,19 @@ impl GuestHeap {
 
         if rounded <= LARGE_THRESHOLD {
             let class = size_class_index(rounded);
-            let hva = Self::head_va(ctrl, class);
-            if let Some(head) = Self::read_u64(engine, hva)
+            let header_va = Self::head_va(ctrl, class);
+            if let Some(head) = read_u64(engine, header_va).ok()
                 && head != 0
                 && head >= self.base
                 && head < self.end
             {
-                let next = Self::read_u64(engine, head).unwrap_or(0);
-                Self::write_u64(engine, hva, next);
-                Self::write_u64(engine, head.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), rounded);
+                let next = read_u64(engine, head).unwrap_or(0);
+                drop(write_u64(engine, header_va, next));
+                drop(write_u64(
+                    engine,
+                    head.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+                    rounded,
+                ));
                 self.live.insert(head, rounded);
                 return (head, false);
             }
@@ -208,7 +208,11 @@ impl GuestHeap {
             self.sync_bump_from_guest(engine);
             let addr = self.bump_alloc(rounded);
             if addr != 0 {
-                Self::write_u64(engine, addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), rounded);
+                drop(write_u64(
+                    engine,
+                    addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+                    rounded,
+                ));
                 self.sync_bump_to_guest(engine);
             }
             return (addr, true);
@@ -219,7 +223,11 @@ impl GuestHeap {
         let (addr, virgin) = self.alloc_virgin(size);
         if addr != 0 {
             if let Some(sz) = self.live.get(&addr).copied() {
-                Self::write_u64(engine, addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), sz);
+                drop(write_u64(
+                    engine,
+                    addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+                    sz,
+                ));
             }
             self.sync_bump_to_guest(engine);
         }
@@ -264,7 +272,7 @@ impl GuestHeap {
         // Zeroed header after a prior free → double-free / unknown → false.
         if address >= self.base
             && address < self.end
-            && let Some(size) = Self::read_u64(engine, address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE))
+            && let Some(size) = read_u64(engine, address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE)).ok()
             && size != 0
         {
             return self.free_known_block(engine, ctrl, address, size);
@@ -285,12 +293,16 @@ impl GuestHeap {
             self.large_free.push(LargeFreeBlock { address, size });
         } else {
             let class = size_class_index(size);
-            let hva = Self::head_va(ctrl, class);
-            let old_head = Self::read_u64(engine, hva).unwrap_or(0);
-            Self::write_u64(engine, address, old_head);
-            Self::write_u64(engine, hva, address);
+            let header_va = Self::head_va(ctrl, class);
+            let old_head = read_u64(engine, header_va).unwrap_or(0);
+            drop(write_u64(engine, address, old_head));
+            drop(write_u64(engine, header_va, address));
         }
-        Self::write_u64(engine, address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE), 0);
+        drop(write_u64(
+            engine,
+            address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+            0,
+        ));
         true
     }
 
@@ -329,15 +341,19 @@ impl GuestHeap {
     ///
     /// Shared fallback for `HeapReAlloc`, CRT `realloc`, and `HeapSize` — all
     /// must size blocks the in-guest JIT helpers allocated (host table miss).
-    pub fn size_from_header(&self, engine: &mut dyn wie_cpu::CpuEngine, ptr: u64) -> Option<u64> {
-        if let Some(size) = self.live.get(&ptr) {
+    pub fn size_from_header(
+        &self,
+        engine: &mut dyn wie_cpu::CpuEngine,
+        block_va: u64,
+    ) -> Option<u64> {
+        if let Some(size) = self.live.get(&block_va) {
             return Some(*size);
         }
         // Below the header there is no room for a length field at all.
-        if ptr < HEAP_BLOCK_HEADER_SIZE {
+        if block_va < HEAP_BLOCK_HEADER_SIZE {
             return None;
         }
-        Self::read_u64(engine, ptr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE))
+        read_u64(engine, block_va.wrapping_sub(HEAP_BLOCK_HEADER_SIZE)).ok()
     }
 
     /// Realloc shared by `HeapReAlloc` and CRT `realloc`: try in-place first;
@@ -350,26 +366,26 @@ impl GuestHeap {
     pub fn realloc_coherent(
         &mut self,
         engine: &mut dyn wie_cpu::CpuEngine,
-        ptr: u64,
+        block_va: u64,
         new_size: u64,
     ) -> anyhow::Result<(u64, u64)> {
-        if let Some(same) = self.try_realloc_in_place(ptr, new_size) {
-            let old_size = self.size_of(ptr).unwrap_or(new_size);
+        if let Some(same) = self.try_realloc_in_place(block_va, new_size) {
+            let old_size = self.size_of(block_va).unwrap_or(new_size);
             return Ok((same, old_size));
         }
-        let old_size = self.size_from_header(engine, ptr).unwrap_or(0);
+        let old_size = self.size_from_header(engine, block_va).unwrap_or(0);
         let new_addr = self.alloc_coherent(engine, new_size);
         if new_addr == 0 {
             return Ok((0, old_size));
         }
         let copy_len = usize::try_from(old_size.min(new_size)).unwrap_or(0);
-        if copy_len > 0 && !engine.mem_copy(new_addr, ptr, copy_len) {
+        if copy_len > 0 && !engine.mem_copy(new_addr, block_va, copy_len) {
             // Bounce buffer when the engine cannot bulk-copy.
             let mut bytes = vec![0_u8; copy_len];
-            engine.mem_read(ptr, &mut bytes)?;
+            engine.mem_read(block_va, &mut bytes)?;
             engine.mem_write(new_addr, &bytes)?;
         }
-        let _ = self.free_coherent(engine, ptr);
+        let _ = self.free_coherent(engine, block_va);
         Ok((new_addr, old_size))
     }
 
@@ -442,16 +458,16 @@ mod tests {
     #[test]
     fn freelist_reuses_blocks() {
         let mut heap = GuestHeap::new(0x1000, 0x1000 + 1024 * 1024);
-        let a = heap.alloc(32);
-        let b = heap.alloc(32);
-        assert_ne!(a, 0);
-        assert_ne!(b, 0);
-        assert_ne!(a, b);
-        assert!(heap.free(a));
-        let c = heap.alloc(32);
-        assert_eq!(c, a, "freed 32-byte block must be reused");
-        assert!(heap.free(b));
-        assert!(heap.free(c));
+        let first = heap.alloc(32);
+        let second = heap.alloc(32);
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
+        assert!(heap.free(first));
+        let third = heap.alloc(32);
+        assert_eq!(third, first, "freed 32-byte block must be reused");
+        assert!(heap.free(second));
+        assert!(heap.free(third));
         assert_eq!(heap.live_count(), 0);
     }
 
@@ -477,9 +493,9 @@ mod tests {
     #[test]
     fn size_of_tracks_allocation() {
         let mut heap = GuestHeap::new(0x1000, 0x1000 + 64 * 1024);
-        let a = heap.alloc(100);
-        assert_eq!(heap.size_of(a), Some(128)); // rounded to class
-        heap.free(a);
-        assert_eq!(heap.size_of(a), None);
+        let allocated = heap.alloc(100);
+        assert_eq!(heap.size_of(allocated), Some(128)); // rounded to class
+        heap.free(allocated);
+        assert_eq!(heap.size_of(allocated), None);
     }
 }

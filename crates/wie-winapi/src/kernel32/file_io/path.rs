@@ -1,11 +1,12 @@
 use super::{
     Context, DUPLICATE_CLOSE_SOURCE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DRIVE,
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, HandlerContext,
-    PATH_ARG_MAX, Result, WinApiHandlerResult, WinApiState, checked_address,
-    get_user_profile_dir_impl, read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16,
-    read_wide_string_from_cpu, write_guest_u64, write_guest_utf16_units,
+    PATH_ARG_MAX, Result, WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir,
+    read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_wide_string_from_cpu,
+    write_guest_u64, write_guest_utf16_units,
 };
 use crate::capability::LastErrorAccess;
+use crate::win64_args::arg;
 
 /// Handles `KERNEL32.dll!GetCurrentDirectoryW`.
 ///
@@ -125,11 +126,11 @@ fn handle_mock_long_short_path_impl(
     };
 
     // Engine and capability in one call: two disjoint reborrows of `ctx`'s
-    // fields, which is what `write_mock_string_*`'s narrowed parameter asks for.
+    // fields, which is what `write_capped_string_*`'s narrowed parameter asks for.
     let written = if wide {
-        write_mock_string_w(&mut *ctx.engine, &mut *ctx.state, &path, dst, dst_len)?
+        write_capped_string_w(&mut *ctx.engine, &mut *ctx.state, &path, dst, dst_len)?
     } else {
-        write_mock_string_a(&mut *ctx.engine, &mut *ctx.state, &path, dst, dst_len)?
+        write_capped_string_a(&mut *ctx.engine, &mut *ctx.state, &path, dst, dst_len)?
     };
     ctx.finish(written)
 }
@@ -157,7 +158,7 @@ pub fn handle_get_user_profile_directory_w(
     let _h_profile = engine.read_rcx()?;
     let name_va = engine.read_rdx()?;
     let size_va = engine.read_r8()?;
-    get_user_profile_dir_impl(ctx, name_va, size_va, true)
+    get_user_profile_dir(ctx, name_va, size_va, true)
 }
 /// Handles `KERNEL32.dll!GetUserProfileDirectoryA` — return profile path from bottle/env.
 pub fn handle_get_user_profile_directory_a(
@@ -167,7 +168,7 @@ pub fn handle_get_user_profile_directory_a(
     let _h_profile = engine.read_rcx()?;
     let name_va = engine.read_rdx()?;
     let size_va = engine.read_r8()?;
-    get_user_profile_dir_impl(ctx, name_va, size_va, false)
+    get_user_profile_dir(ctx, name_va, size_va, false)
 }
 pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -184,18 +185,12 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
     let _target_proc = engine.read_r8()?;
     let target_handle_va = engine.read_r9()?;
 
-    // Read dwOptions from the guest stack to honour DUPLICATE_CLOSE_SOURCE.
-    let rsp = engine.read_rsp()?;
-    let mut opt_bytes = [0_u8; 4];
-    let close_source = if engine
-        .mem_read(rsp.wrapping_add(0x38), &mut opt_bytes)
-        .is_ok()
-    {
-        let opts = u32::from_le_bytes(opt_bytes);
+    // `dwOptions` is the 7th argument; an unreadable slot degrades to
+    // "no close-source".
+    let close_source = arg(engine, 6).is_ok_and(|raw| {
+        let opts = u32::try_from(raw & 0xffff_ffff).unwrap_or(0);
         (opts & DUPLICATE_CLOSE_SOURCE) != 0
-    } else {
-        false
-    };
+    });
 
     // Resolve pseudohandles to real kernel objects.
     // Windows: (HANDLE)-1 = GetCurrentProcess, (HANDLE)-2 = GetCurrentThread.
@@ -620,10 +615,10 @@ pub(crate) fn copy_path_w_to_guest_buffer(
 /// Write a NUL-terminated ANSI string into a guest buffer at `out_va` with
 /// room for `out_cap` bytes.  Returns the number of characters written
 /// (excluding NUL), or 0 with `ERROR_INSUFFICIENT_BUFFER` on truncation.
-pub(crate) fn write_mock_string_a(
+pub(crate) fn write_capped_string_a(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut dyn LastErrorAccess,
-    s: &str,
+    text: &str,
     out_va: u64,
     out_cap: u64,
 ) -> Result<u64> {
@@ -631,7 +626,7 @@ pub(crate) fn write_mock_string_a(
         state.set_process_last_error(ERROR_INSUFFICIENT_BUFFER);
         return Ok(0);
     }
-    let encoded = crate::vfs::encode_acp(s);
+    let encoded = crate::vfs::encode_acp(text);
     let needed = encoded.len(); // bytes (excluding NUL)
     let cap = usize::try_from(out_cap).unwrap_or(0);
     if cap < needed.saturating_add(1) {
@@ -648,10 +643,10 @@ pub(crate) fn write_mock_string_a(
 /// Write a NUL-terminated UTF-16 string into a guest buffer at `out_va` with
 /// room for `out_cap` WCHARs.  Returns the number of characters written
 /// (excluding NUL), or 0 with `ERROR_INSUFFICIENT_BUFFER` on truncation.
-pub(crate) fn write_mock_string_w(
+pub(crate) fn write_capped_string_w(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut dyn LastErrorAccess,
-    s: &str,
+    text: &str,
     out_va: u64,
     out_cap: u64,
 ) -> Result<u64> {
@@ -659,7 +654,7 @@ pub(crate) fn write_mock_string_w(
         state.set_process_last_error(ERROR_INSUFFICIENT_BUFFER);
         return Ok(0);
     }
-    let units: Vec<u16> = s.encode_utf16().collect();
+    let units: Vec<u16> = text.encode_utf16().collect();
     let needed = units.len();
     let cap = usize::try_from(out_cap).unwrap_or(0);
     if cap < needed.saturating_add(1) {
@@ -743,29 +738,15 @@ mod path_resolve_tests {
 mod cwd_tests {
     use super::*;
     use crate::state::{FileIoState, WinApiEnvironment};
+    use crate::test_support::test_engine;
     use crate::vfs::VolumeConfig;
     use crate::{HandlerContext, WinApiState};
     use std::path::PathBuf;
     use wie_cpu::{CpuEngine, IcedCpu};
 
-    const STACK_VA: u64 = 0x100_0000;
-    const STACK_SIZE: usize = 0x1_0000;
     const STACK_TOP: u64 = 0x100_FF00;
     const STR_BUF: u64 = 0x6000; // guest string buffer (path in / result out)
     const OUT_BUF: u64 = 0x6400; // guest GetCurrentDirectory result buffer
-
-    /// Minimal engine for handler unit tests (mirrors `state/tests.rs`).
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, STACK_SIZE, wie_cpu::RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
 
     fn test_env() -> WinApiEnvironment {
         WinApiEnvironment {
@@ -848,17 +829,17 @@ mod cwd_tests {
         dir
     }
 
-    fn write_utf16(cpu: &mut IcedCpu, addr: u64, s: &str) {
+    fn write_utf16(cpu: &mut IcedCpu, addr: u64, text: &str) {
         let mut bytes = Vec::new();
-        for unit in s.encode_utf16() {
+        for unit in text.encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
         bytes.extend_from_slice(&0_u16.to_le_bytes());
         cpu.mem_write(addr, &bytes).expect("write utf16 string");
     }
 
-    fn write_ansi(cpu: &mut IcedCpu, addr: u64, s: &str) {
-        let mut bytes = s.as_bytes().to_vec();
+    fn write_ansi(cpu: &mut IcedCpu, addr: u64, text: &str) {
+        let mut bytes = text.as_bytes().to_vec();
         bytes.push(0);
         cpu.mem_write(addr, &bytes).expect("write ansi string");
     }
@@ -895,18 +876,20 @@ mod cwd_tests {
     fn run_set_w(cpu: &mut IcedCpu, state: &mut WinApiState, path_va: u64) -> u64 {
         cpu.write_rcx(path_va).ok();
         cpu.write_rsp(STACK_TOP).ok();
-        let r = handle_set_current_directory_w(&mut HandlerContext::new(cpu, test_env(), state))
-            .expect("SetCurrentDirectoryW handler");
-        r.return_value
+        let result =
+            handle_set_current_directory_w(&mut HandlerContext::new(cpu, test_env(), state))
+                .expect("SetCurrentDirectoryW handler");
+        result.return_value
     }
 
     fn run_get_w(cpu: &mut IcedCpu, state: &mut WinApiState, buf_len: u64, buf_va: u64) -> u64 {
         cpu.write_rcx(buf_len).ok();
         cpu.write_rdx(buf_va).ok();
         cpu.write_rsp(STACK_TOP).ok();
-        let r = handle_get_current_directory_w(&mut HandlerContext::new(cpu, test_env(), state))
-            .expect("GetCurrentDirectoryW handler");
-        r.return_value
+        let result =
+            handle_get_current_directory_w(&mut HandlerContext::new(cpu, test_env(), state))
+                .expect("GetCurrentDirectoryW handler");
+        result.return_value
     }
 
     fn stored_cwd(state: &WinApiState) -> String {
@@ -1088,39 +1071,39 @@ mod cwd_tests {
         write_ansi(&mut cpu, STR_BUF, r"C:\App");
         cpu.write_rcx(STR_BUF).ok();
         cpu.write_rsp(STACK_TOP).ok();
-        let r = handle_set_current_directory_a(&mut HandlerContext::new(
+        let result = handle_set_current_directory_a(&mut HandlerContext::new(
             &mut cpu,
             test_env(),
             &mut state,
         ))
         .expect("SetCurrentDirectoryA handler");
-        assert_eq!(r.return_value, 1);
+        assert_eq!(result.return_value, 1);
         assert_eq!(state.process.last_error, 0);
 
         // Too-small ANSI buffer → required size + ERROR_INSUFFICIENT_BUFFER.
         cpu.write_rcx(3).ok();
         cpu.write_rdx(OUT_BUF).ok();
         cpu.write_rsp(STACK_TOP).ok();
-        let r = handle_get_current_directory_a(&mut HandlerContext::new(
+        let result = handle_get_current_directory_a(&mut HandlerContext::new(
             &mut cpu,
             test_env(),
             &mut state,
         ))
         .expect("GetCurrentDirectoryA handler");
-        assert_eq!(r.return_value, 7);
+        assert_eq!(result.return_value, 7);
         assert_eq!(state.process.last_error, 122);
 
         // Adequate ANSI buffer round-trips the stored cwd.
         cpu.write_rcx(64).ok();
         cpu.write_rdx(OUT_BUF).ok();
         cpu.write_rsp(STACK_TOP).ok();
-        let r = handle_get_current_directory_a(&mut HandlerContext::new(
+        let result = handle_get_current_directory_a(&mut HandlerContext::new(
             &mut cpu,
             test_env(),
             &mut state,
         ))
         .expect("GetCurrentDirectoryA handler");
-        assert_eq!(r.return_value, 6);
+        assert_eq!(result.return_value, 6);
         assert_eq!(read_ansi(&mut cpu, OUT_BUF), r"C:\App");
         assert_eq!(state.process.last_error, 0);
     }

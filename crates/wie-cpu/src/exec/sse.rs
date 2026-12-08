@@ -51,10 +51,10 @@ pub(super) fn exec_sse_mov(
     nbytes: usize,
     scalar_merge: bool,
 ) -> Result<(), StepExecError> {
-    let val = read_sse_op(mem, regs, instr, 1, nbytes)?;
+    let value = read_sse_op(mem, regs, instr, 1, nbytes)?;
     // `movss`/`movsd` merge only between registers: a load clears the rest.
     let scalar_merge = scalar_merge && instr.op_kind(1) == OpKind::Register;
-    write_sse_op(mem, regs, instr, 0, val, nbytes, scalar_merge)
+    write_sse_op(mem, regs, instr, 0, value, nbytes, scalar_merge)
 }
 
 pub(super) fn exec_sse_bitwise(
@@ -303,23 +303,23 @@ pub(super) fn exec_sse_packed_fp(
 ) -> Result<(), StepExecError> {
     let a = read_sse_op(mem, regs, instr, 0, 16)?;
     let b = read_sse_op(mem, regs, instr, 1, 16)?;
-    let mut out = 0_u128;
+    let mut packed = 0_u128;
     if is_f64 {
         for i in 0..F64_LANES {
             let shift = i * usize::try_from(QWORD_BITS).unwrap_or(0);
             let fa = f64::from_bits(((a >> shift) & u128::from(u64::MAX)) as u64);
             let fb = f64::from_bits(((b >> shift) & u128::from(u64::MAX)) as u64);
-            out |= u128::from(fp64(op, fa, fb).to_bits()) << shift;
+            packed |= u128::from(fp64(op, fa, fb).to_bits()) << shift;
         }
     } else {
         for i in 0..F32_LANES {
             let shift = i * usize::try_from(DWORD_BITS).unwrap_or(0);
             let fa = f32::from_bits(((a >> shift) & 0xffff_ffff) as u32);
             let fb = f32::from_bits(((b >> shift) & 0xffff_ffff) as u32);
-            out |= u128::from(fp32(op, fa, fb).to_bits()) << shift;
+            packed |= u128::from(fp32(op, fa, fb).to_bits()) << shift;
         }
     }
-    write_sse_op(mem, regs, instr, 0, out, 16, false)
+    write_sse_op(mem, regs, instr, 0, packed, 16, false)
 }
 
 pub(super) fn exec_sse_movq(
@@ -453,8 +453,8 @@ pub(super) fn exec_sse_movlpd(
         regs.write_xmm(instr.op_register(0), new)?;
     } else {
         // Store: write the low quadword of the source XMM to m64.
-        let val = regs.read_xmm(instr.op_register(1))? as u64;
-        write_sse_op(mem, regs, instr, 0, u128::from(val), QWORD_BYTES, false)?;
+        let value = regs.read_xmm(instr.op_register(1))? as u64;
+        write_sse_op(mem, regs, instr, 0, u128::from(value), QWORD_BYTES, false)?;
     }
     Ok(())
 }
@@ -519,10 +519,10 @@ pub(super) fn exec_sse_pshufd(
 ) -> Result<(), StepExecError> {
     let dst = instr.op_register(0);
     let src_val = read_sse_op(mem, regs, instr, 1, XMM_BYTES)?;
-    let imm8 = instr.immediate(2) as u8;
+    let imm = instr.immediate(2) as u8;
     let mut result: u128 = 0;
     for i in 0..F32_LANES {
-        let src_lane = ((imm8 >> (i * 2)) & 3) as usize;
+        let src_lane = ((imm >> (i * 2)) & 3) as usize;
         let lane = ((src_val >> (src_lane * 32)) & 0xffff_ffff) as u32;
         result |= u128::from(lane) << (i * 32);
     }
@@ -545,11 +545,11 @@ pub(super) fn exec_sse_shufpd(
     let dst = instr.op_register(0);
     let src1 = regs.read_xmm(dst)?;
     let src2 = read_sse_op(mem, regs, instr, 1, 16)?;
-    let imm8 = instr.immediate(2) as u8;
+    let imm = instr.immediate(2) as u8;
     // Bit 0 picks a half of the destination for the low result, bit 1 a half
     // of the source for the high result.
-    let low = (src1 >> (u32::from(imm8 & 1) * 64)) as u64;
-    let high = (src2 >> (u32::from((imm8 >> 1) & 1) * 64)) as u64;
+    let low = (src1 >> (u32::from(imm & 1) * 64)) as u64;
+    let high = (src2 >> (u32::from((imm >> 1) & 1) * 64)) as u64;
     regs.write_xmm(dst, u128::from(low) | (u128::from(high) << 64))?;
     Ok(())
 }
@@ -563,11 +563,11 @@ pub(super) fn exec_sse_misc(
 ) -> Result<(), StepExecError> {
     let a = read_sse_op(mem, regs, instr, 0, XMM_BYTES)?;
     let b = read_sse_op(mem, regs, instr, 1, XMM_BYTES)?;
-    let result = sse_misc_u128(instr.mnemonic(), a, b, instr);
+    let result = sse_minmax_avg_unpack_shuf(instr.mnemonic(), a, b, instr);
     write_sse_op(mem, regs, instr, 0, result, XMM_BYTES, false)
 }
 
-fn sse_misc_u128(mnemonic: Mnemonic, a: u128, b: u128, instr: &Instruction) -> u128 {
+fn sse_minmax_avg_unpack_shuf(mnemonic: Mnemonic, a: u128, b: u128, instr: &Instruction) -> u128 {
     let lanes = |bits: u32, f: &dyn Fn(u64, u64) -> u64| {
         let lo = sse_lane_binop(a as u64, b as u64, bits, f);
         let hi = sse_lane_binop((a >> 64) as u64, (b >> 64) as u64, bits, f);
@@ -606,7 +606,7 @@ pub(super) fn exec_sse_pshuflw_hw(
 ) -> Result<(), StepExecError> {
     let dst = instr.op_register(0);
     let src_val = read_sse_op(mem, regs, instr, 1, XMM_BYTES)?;
-    let imm8 = instr.immediate(2) as u8;
+    let imm = instr.immediate(2) as u8;
     let low = instr.mnemonic() == Mnemonic::Pshuflw;
     // The untouched half (high words for pshuflw, low words for pshufhw) is
     // copied verbatim; only the other four words are permuted.
@@ -617,7 +617,7 @@ pub(super) fn exec_sse_pshuflw_hw(
     };
     let base = if low { 0 } else { F32_LANES };
     for i in 0..F32_LANES {
-        let src_lane = ((imm8 >> (i * 2)) & 3) as usize;
+        let src_lane = ((imm >> (i * 2)) & 3) as usize;
         let from = if low { src_lane } else { F32_LANES + src_lane };
         let word = ((src_val >> (from * 16)) & 0xffff) as u16;
         result |= u128::from(word) << ((base + i) * 16);
@@ -778,27 +778,29 @@ pub(super) fn exec_sse_shift(
     let a = read_sse_op(mem, regs, instr, 0, XMM_BYTES)?;
     let count = match instr.op_kind(1) {
         OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 => {
-            let c = u64::from(instr.immediate(1) as u8);
+            let raw_count = u64::from(instr.immediate(1) as u8);
             let width = match op {
                 SseShiftOp::Psllw | SseShiftOp::Psrlw | SseShiftOp::Psraw => WORD_BITS,
                 SseShiftOp::Pslld | SseShiftOp::Psrld | SseShiftOp::Psrad => DWORD_BITS,
                 SseShiftOp::Psllq | SseShiftOp::Psrlq => QWORD_BITS,
             };
             let splat = match width {
-                WORD_BITS => c * SPLAT_WORD,
-                DWORD_BITS => c * SPLAT_DWORD,
-                _ => c,
+                WORD_BITS => raw_count * SPLAT_WORD,
+                DWORD_BITS => raw_count * SPLAT_DWORD,
+                _ => raw_count,
             };
             u128::from(splat) | (u128::from(splat) << 64)
         }
         // A register or memory count is one number, the low 64 bits, applied
         // to every lane. Anything past 255 behaves like 255.
         _ => {
-            let c = (read_sse_op(mem, regs, instr, 1, XMM_BYTES)? as u64).min(0xff);
+            let raw_count = (read_sse_op(mem, regs, instr, 1, XMM_BYTES)? as u64).min(0xff);
             let splat = match op {
-                SseShiftOp::Psllw | SseShiftOp::Psrlw | SseShiftOp::Psraw => c * SPLAT_WORD,
-                SseShiftOp::Pslld | SseShiftOp::Psrld | SseShiftOp::Psrad => c * SPLAT_DWORD,
-                SseShiftOp::Psllq | SseShiftOp::Psrlq => c,
+                SseShiftOp::Psllw | SseShiftOp::Psrlw | SseShiftOp::Psraw => raw_count * SPLAT_WORD,
+                SseShiftOp::Pslld | SseShiftOp::Psrld | SseShiftOp::Psrad => {
+                    raw_count * SPLAT_DWORD
+                }
+                SseShiftOp::Psllq | SseShiftOp::Psrlq => raw_count,
             };
             u128::from(splat) | (u128::from(splat) << 64)
         }
@@ -946,18 +948,18 @@ pub(super) fn exec_sse_cvt_gpr_to_fp(
 ) -> Result<(), StepExecError> {
     let is_double = instr.mnemonic() == Mnemonic::Cvtsi2sd;
     // 64-bit when the source is r64 or m64 (memory width is authoritative).
-    let is64 = match instr.op1_kind() {
+    let is_64bit = match instr.op1_kind() {
         OpKind::Memory => instr.memory_size().size() == 8,
         _ => instr.op_register(1).size() == 8,
     };
     let src = if instr.op1_kind() == OpKind::Memory {
         let addr = effective_address(regs, instr)?;
-        let w = if is64 { QWORD_BYTES } else { DWORD_BYTES };
+        let w = if is_64bit { QWORD_BYTES } else { DWORD_BYTES };
         read_mem_value(mem, addr, w)?
     } else {
         regs.read_reg(instr.op_register(1))?
     };
-    let op = match (is_double, is64) {
+    let op = match (is_double, is_64bit) {
         (false, false) => SseCvtOp::Cvtsi2ss32,
         (false, true) => SseCvtOp::Cvtsi2ss64,
         (true, false) => SseCvtOp::Cvtsi2sd32,
@@ -976,10 +978,10 @@ pub(super) fn exec_sse_cvt_fp_to_gpr(
 ) -> Result<(), StepExecError> {
     let is_double = matches!(instr.mnemonic(), Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si);
     let trunc = matches!(instr.mnemonic(), Mnemonic::Cvttss2si | Mnemonic::Cvttsd2si);
-    let is64 = instr.op_register(0).size() == 8;
+    let is_64bit = instr.op_register(0).size() == 8;
     let nbytes = scalar_fp_bytes(is_double);
     let a = read_sse_op(mem, regs, instr, 1, nbytes)?;
-    let op = match (is_double, is64, trunc) {
+    let op = match (is_double, is_64bit, trunc) {
         (false, false, true) => SseCvtOp::Cvttss2si32,
         (false, false, false) => SseCvtOp::Cvtss2si32,
         (false, true, true) => SseCvtOp::Cvttss2si64,
@@ -1020,9 +1022,9 @@ pub(super) fn exec_sse_cvtdq2pd(
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
     let src = read_sse_op(mem, regs, instr, 1, QWORD_BYTES)?;
-    let d0 = f64::from(src as u32 as i32);
-    let d1 = f64::from(((src >> DWORD_BITS) as u32) as i32);
-    let r = u128::from(d0.to_bits()) | (u128::from(d1.to_bits()) << QWORD_BITS);
+    let lo = f64::from(src as u32 as i32);
+    let hi = f64::from(((src >> DWORD_BITS) as u32) as i32);
+    let r = u128::from(lo.to_bits()) | (u128::from(hi.to_bits()) << QWORD_BITS);
     write_sse_op(mem, regs, instr, 0, r, XMM_BYTES, false)
 }
 
@@ -1035,9 +1037,9 @@ pub(super) fn exec_sse_cvtps2pd(
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
     let src = read_sse_op(mem, regs, instr, 1, QWORD_BYTES)?;
-    let f0 = f64::from(f32::from_bits(src as u32));
-    let f1 = f64::from(f32::from_bits((src >> DWORD_BITS) as u32));
-    let r = u128::from(f0.to_bits()) | (u128::from(f1.to_bits()) << QWORD_BITS);
+    let lo = f64::from(f32::from_bits(src as u32));
+    let hi = f64::from(f32::from_bits((src >> DWORD_BITS) as u32));
+    let r = u128::from(lo.to_bits()) | (u128::from(hi.to_bits()) << QWORD_BITS);
     write_sse_op(mem, regs, instr, 0, r, XMM_BYTES, false)
 }
 
@@ -1169,8 +1171,8 @@ fn sign_extend_bits(v: u64, bits: u32) -> i64 {
     if bits >= 64 {
         v as i64
     } else {
-        let sh = 64 - bits;
-        ((v << sh) as i64) >> sh
+        let shift = 64 - bits;
+        ((v << shift) as i64) >> shift
     }
 }
 
@@ -1181,14 +1183,14 @@ where
 {
     let lanes = QWORD_BITS / bits;
     let mask = u64_mask(bits);
-    let mut out = 0_u64;
+    let mut packed = 0_u64;
     for i in 0..lanes {
-        let sh = i * bits;
-        let x = (a >> sh) & mask;
-        let y = (b >> sh) & mask;
-        out |= (f(x, y) & mask) << sh;
+        let shift = i * bits;
+        let x = (a >> shift) & mask;
+        let y = (b >> shift) & mask;
+        packed |= (f(x, y) & mask) << shift;
     }
-    out
+    packed
 }
 
 /// Apply `f` lane-wise where lane `i` of `count` is that lane's shift amount.
@@ -1339,14 +1341,14 @@ fn sse_punpck_half(a: u64, b: u64, bits: u32, high: bool) -> u64 {
     let lanes = (64 / bits) / 2;
     let mask = u64_mask(bits);
     let src_shift = if high { lanes } else { 0 };
-    let mut out = 0_u64;
+    let mut packed = 0_u64;
     for i in 0..lanes {
         let x = (a >> ((src_shift + i) * bits)) & mask;
         let y = (b >> ((src_shift + i) * bits)) & mask;
-        out |= x << (2 * i * bits);
-        out |= y << ((2 * i + 1) * bits);
+        packed |= x << (2 * i * bits);
+        packed |= y << ((2 * i + 1) * bits);
     }
-    out
+    packed
 }
 
 /// One u64 half of a packed shift. `count` holds per-lane counts (the JIT
@@ -1409,11 +1411,11 @@ pub(crate) fn sse_shift_half(op: SseShiftOp, a: u64, count: u64) -> u64 {
 
 /// Byte-index from a pshufb control byte (low nibble selects the table byte;
 /// bit 7 means the result byte is 0).
-fn pshufb_src_index(mi: u8) -> Option<u32> {
-    if mi & 0x80 != 0 {
+fn pshufb_src_index(mask_byte: u8) -> Option<u32> {
+    if mask_byte & 0x80 != 0 {
         None
     } else {
-        Some(u32::from(mi & 0x0f))
+        Some(u32::from(mask_byte & 0x0f))
     }
 }
 
@@ -1421,32 +1423,32 @@ fn pshufb_src_index(mi: u8) -> Option<u32> {
 pub(crate) fn sse_pshufb_lo(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> u64 {
     let table = [a_lo, a_hi];
     let mask = [b_lo, b_hi];
-    let mut out = 0_u64;
+    let mut packed = 0_u64;
     for i in 0..8 {
-        let mi = ((mask[i / 8] >> ((i % 8) * 8)) & 0xff) as u8;
-        let byte = match pshufb_src_index(mi) {
+        let mask_byte = ((mask[i / 8] >> ((i % 8) * 8)) & 0xff) as u8;
+        let byte = match pshufb_src_index(mask_byte) {
             Some(j) => ((table[usize::try_from(j / 8).unwrap_or(0)] >> ((j % 8) * 8)) & 0xff) as u8,
             None => 0,
         };
-        out |= u64::from(byte) << (i * 8);
+        packed |= u64::from(byte) << (i * 8);
     }
-    out
+    packed
 }
 
 /// Result bytes 8..16 of `pshufb table, mask`.
 pub(crate) fn sse_pshufb_hi(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> u64 {
     let table = [a_lo, a_hi];
     let mask = [b_lo, b_hi];
-    let mut out = 0_u64;
+    let mut packed = 0_u64;
     for i in 8..16 {
-        let mi = ((mask[i / 8] >> ((i % 8) * 8)) & 0xff) as u8;
-        let byte = match pshufb_src_index(mi) {
+        let mask_byte = ((mask[i / 8] >> ((i % 8) * 8)) & 0xff) as u8;
+        let byte = match pshufb_src_index(mask_byte) {
             Some(j) => ((table[usize::try_from(j / 8).unwrap_or(0)] >> ((j % 8) * 8)) & 0xff) as u8,
             None => 0,
         };
-        out |= u64::from(byte) << ((i - 8) * 8);
+        packed |= u64::from(byte) << ((i - 8) * 8);
     }
-    out
+    packed
 }
 
 /// x86 MINSS/MINPS semantics: if either operand is NaN the source (`b`) wins
@@ -1499,17 +1501,17 @@ pub(crate) fn sse_fp_binop(op: SseFpBinOp, a: u64, b: u64) -> u64 {
     match op {
         SseFpBinOp::Minps | SseFpBinOp::Maxps => {
             let want_min = op == SseFpBinOp::Minps;
-            let f0 = sse_fp_minmax32(
+            let lo = sse_fp_minmax32(
                 f32::from_bits((a & DWORD_MASK) as u32),
                 f32::from_bits((b & DWORD_MASK) as u32),
                 want_min,
             );
-            let f1 = sse_fp_minmax32(
+            let hi = sse_fp_minmax32(
                 f32::from_bits(((a >> DWORD_BITS) & DWORD_MASK) as u32),
                 f32::from_bits(((b >> DWORD_BITS) & DWORD_MASK) as u32),
                 want_min,
             );
-            u64::from(f0.to_bits()) | (u64::from(f1.to_bits()) << DWORD_BITS)
+            u64::from(lo.to_bits()) | (u64::from(hi.to_bits()) << DWORD_BITS)
         }
         SseFpBinOp::Minpd | SseFpBinOp::Maxpd => sse_fp_minmax64(
             f64::from_bits(a),
@@ -1607,21 +1609,21 @@ pub(crate) fn sse_cvt(op: SseCvtOp, a: u64) -> u64 {
         SseCvtOp::Cvttsd2si64 => f64_to_i64_trunc(f64::from_bits(a)) as u64,
         SseCvtOp::Cvtsd2si64 => f64_to_i64_round(f64::from_bits(a)) as u64,
         SseCvtOp::Cvtps2dq => {
-            let d0 = f32_to_i32_round(f32::from_bits((a & DWORD_MASK) as u32)) as u32;
-            let d1 =
+            let low_dword = f32_to_i32_round(f32::from_bits((a & DWORD_MASK) as u32)) as u32;
+            let high_dword =
                 f32_to_i32_round(f32::from_bits(((a >> DWORD_BITS) & DWORD_MASK) as u32)) as u32;
-            u64::from(d0) | (u64::from(d1) << DWORD_BITS)
+            u64::from(low_dword) | (u64::from(high_dword) << DWORD_BITS)
         }
         SseCvtOp::Cvttps2dq => {
-            let d0 = f32_to_i32_trunc(f32::from_bits((a & DWORD_MASK) as u32)) as u32;
-            let d1 =
+            let low_dword = f32_to_i32_trunc(f32::from_bits((a & DWORD_MASK) as u32)) as u32;
+            let high_dword =
                 f32_to_i32_trunc(f32::from_bits(((a >> DWORD_BITS) & DWORD_MASK) as u32)) as u32;
-            u64::from(d0) | (u64::from(d1) << DWORD_BITS)
+            u64::from(low_dword) | (u64::from(high_dword) << DWORD_BITS)
         }
         SseCvtOp::Cvtdq2ps => {
-            let f0 = (a as u32 as i32) as f32;
-            let f1 = ((a >> DWORD_BITS) as u32 as i32) as f32;
-            u64::from(f0.to_bits()) | (u64::from(f1.to_bits()) << DWORD_BITS)
+            let low_float = (a as u32 as i32) as f32;
+            let high_float = ((a >> DWORD_BITS) as u32 as i32) as f32;
+            u64::from(low_float.to_bits()) | (u64::from(high_float.to_bits()) << DWORD_BITS)
         }
         // One f64 lane (the 64-bit input half) → i32 dword, MXCSR round-nearest.
         SseCvtOp::Cvtpd2dq => u64::from(f64_to_i32_round(f64::from_bits(a)) as u32),

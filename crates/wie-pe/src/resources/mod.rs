@@ -16,7 +16,8 @@
 //!
 //! The shared resource-tree walk lives in `common`; each resource type is
 //! parsed by its own submodule (`dialog`, `menu`, `string`, `accel`,
-//! `version`, `icon`). The
+//! `version`, `icon`). `find` answers *where* a resource's bytes are — the
+//! directory walk behind `FindResourceA/W` — instead of parsing them. The
 //! public API is re-exported here unchanged.
 //!
 //! # Template layout notes
@@ -29,7 +30,9 @@
 //!   `dlgVer = 1, signature = 0, helpID` (28 bytes).
 //!
 //! Both are detected and parsed. `DLGTEMPLATEEX` (`dlgVer = 1`,
-//! `signature = 0xFFFF`) is not parsed — it is skipped with a comment.
+//! `signature = 0xFFFF`, the `DIALOGEX` form) is parsed too, with its
+//! `helpID`/`exStyle`/`style` header order and its point-size + weight +
+//! italic + charset font block.
 //!
 //! Dialog units (DLUs) convert to pixels at the standard `GetDialogBaseUnits`
 //! 8×16 font: `px = dlu * base / 4` on the x axis and `dlu * base / 8` on the
@@ -39,16 +42,19 @@
 mod accel;
 pub(crate) mod common;
 mod dialog;
+mod find;
 pub(crate) mod icon;
 mod menu;
 mod string;
 pub(crate) mod version;
 
 pub use accel::{AccelEntry, AccelTemplate, parse_accelerators};
-pub use common::{ResourceBundle, parse_all};
+pub use common::{ResourceBundle, parse_resource_bundle};
 pub use dialog::{
-    DialogItemTemplate, DialogTemplate, ItemClass, PixelRect, dlu_to_px, parse_dialogs,
+    DialogItemTemplate, DialogTemplate, ItemClass, PixelRect, dlu_to_px, parse_dialog_template,
+    parse_dialogs,
 };
+pub use find::{ResourceKey, ResourceLocation, ResourceMissing, ResourceSection, find};
 pub use icon::{
     IconData, IconGroup, IconGroupEntry, IconImage, RgbaImage, choose_group_entry,
     decode_dib_to_rgba, decode_icon, decode_icon_group, parse_pe_icon_groups, parse_pe_icons,

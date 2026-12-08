@@ -24,8 +24,9 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 
-use crate::gdi32::{ArgReg, read_arg};
-use crate::guest_memory::{read_u32, write_u32 as write_guest_u32};
+use crate::guest_memory::write_u32 as write_guest_u32;
+use crate::kernel32::low_u32;
+use crate::win64_args::{ArgReg, arg, read_arg};
 use crate::{
     GuestCallbackRequest, HandlerContext, OuterReturn, WinApiControlSignal, WinApiHandlerResult,
     WinApiState,
@@ -117,13 +118,8 @@ pub(crate) fn dispatch_enumerate_device(
     let dev_type = read_arg(engine, ArgReg::Rdx, "EnumDevices")?;
     let callback = read_arg(engine, ArgReg::R8, "EnumDevices")?;
     let context = read_arg(engine, ArgReg::R9, "EnumDevices")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for EnumDevices")?;
-    let flags_address = rsp
-        .checked_add(0x28)
-        .context("EnumDevices dwFlags address overflow")?;
-    let flags = read_u32(engine, flags_address).context("failed to read EnumDevices dwFlags")?;
+    let flags = low_u32(arg(engine, 4)?, "EnumDevices dwFlags")
+        .context("failed to read EnumDevices dwFlags")?;
 
     // A NULL callback is invalid per the Win32 contract; fail soft with
     // success rather than bridging into a null pointer.

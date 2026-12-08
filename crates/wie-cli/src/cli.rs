@@ -35,7 +35,7 @@ const TRACE_MAX_API_DEFAULT: usize = 1_000;
 #[command(long_about = "\
 Generic PE64 userspace emulator CLI.\n\
 \n\
-Commands: inspect | run | trace | bottle.\n\
+Commands: inspect | run | trace | bottle | dlls.\n\
 run modes: micro (default, until ExitProcess) | --persistent | --console | --gui | --screenshot.\n\
 CPU backend: WIE_CPU=vm (default) | jit | iced.\n\
 Guest memory: mmap arenas only (soft translate).\n\
@@ -95,7 +95,7 @@ pub struct RunArgs {
     pub console: bool,
 
     /// Native windowed GUI run: guest windows render in a macOS window
-    /// (winit + wgpu/Metal), the loop yields on idle, and guest menu bar
+    /// (winit + Metal), the loop yields on idle, and guest menu bar
     /// and dialogs are bridged to native UI.
     #[arg(long)]
     pub gui: bool,
@@ -205,6 +205,29 @@ pub enum Command {
         #[command(subcommand)]
         command: BottleCommand,
     },
+
+    /// Guest runtime DLLs (Wine's C/C++ runtimes): fetched into a cache on
+    /// the first run that needs them, or ahead of time with `dlls fetch`.
+    Dlls {
+        #[command(subcommand)]
+        command: DllsCommand,
+    },
+}
+
+/// Guest DLL cache management (`Dlls` subcommand surface).
+#[derive(Debug, Subcommand)]
+pub enum DllsCommand {
+    /// Download and verify guest DLLs into the cache (default: all of them).
+    Fetch {
+        /// DLLs to fetch, e.g. `msvcp140.dll` (default: every pinned DLL).
+        names: Vec<String>,
+        /// Download again even when a verified copy is cached.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// List the pinned guest DLLs and whether each is cached.
+    List,
 }
 
 /// Named-bottle management (`Bottle` subcommand surface).
@@ -352,16 +375,9 @@ pub fn run_entry(
             {
                 bail!("input script not found: {}", script.display());
             }
-            // The winit/wgpu presenter is macOS-only and behind the crate's
-            // `gui` feature (`gui::app` is gated in `gui/mod.rs`, winit/wgpu
-            // and the AppKit panel deps behind the same feature in
-            // Cargo.toml). Builds without it (non-macOS, and the default
-            // headless macOS build — the frameworks must stay off the link
-            // line, see docs/perf-backlog.md §1) keep the flag so the surface
-            // and its help text do not move, but reject it with an
-            // explanation instead of failing to link or reporting an unknown
-            // flag.
-            #[cfg(all(target_os = "macos", feature = "gui"))]
+            // The window presenter is macOS-only; off macOS the flag stays in
+            // the surface but is rejected with an explanation.
+            #[cfg(target_os = "macos")]
             {
                 let script = gui::input_script::script_path(input_script.as_deref());
                 let capture = screenshot_on_frame
@@ -377,13 +393,11 @@ pub fn run_entry(
                     capture,
                 );
             }
-            #[cfg(not(all(target_os = "macos", feature = "gui")))]
+            #[cfg(not(target_os = "macos"))]
             bail!(
-                "--gui needs the macOS window presenter (winit + wgpu/Metal and the \
-                 AppKit panel bridges), which this build does not link; rebuild with \
-                 `cargo build -p wie-cli` (the gui feature is on by default) or \
-                 `--features gui`, or use --screenshot <file.bmp> for a headless \
-                 render, or --console / --persistent for a message-loop run"
+                "--gui needs the macOS window presenter, which exists only on macOS; \
+                 use --screenshot <file.bmp> for a headless render, or --console / \
+                 --persistent for a message-loop run"
             );
         }
         if let Some(out_path) = screenshot {
@@ -534,6 +548,10 @@ pub fn run_command(command: Command) -> Result<()> {
             commands::entry_trace(&path, max_api)?;
         }
         Command::Bottle { command } => commands::bottle(command)?,
+        Command::Dlls { command } => match command {
+            DllsCommand::Fetch { names, force } => commands::dlls_fetch(&names, force)?,
+            DllsCommand::List => commands::dlls_list()?,
+        },
     }
     Ok(())
 }
@@ -583,7 +601,7 @@ pub const VERSION_TEXT: &str = concat!("wie ", env!("CARGO_PKG_VERSION"), "\n");
 /// prints the version (exit 0), and resolves `wie --version --help` its own
 /// way; short-circuiting on `argv[1]` alone would change both results.
 #[must_use]
-pub fn version_text_if_requested(argv: &[OsString]) -> Option<&'static str> {
+pub fn version_text_from_argv(argv: &[OsString]) -> Option<&'static str> {
     let [_program, token] = argv else {
         return None;
     };
@@ -592,7 +610,7 @@ pub fn version_text_if_requested(argv: &[OsString]) -> Option<&'static str> {
 
 #[cfg(test)]
 mod version_fast_path_tests {
-    use super::{Cli, VERSION_TEXT, version_text_if_requested};
+    use super::{Cli, VERSION_TEXT, version_text_from_argv};
     use clap::CommandFactory;
     use std::ffi::OsString;
 
@@ -629,7 +647,7 @@ mod version_fast_path_tests {
         ];
         for (argv, want) in cases {
             assert_eq!(
-                version_text_if_requested(&os(argv)).is_some(),
+                version_text_from_argv(&os(argv)).is_some(),
                 *want,
                 "{argv:?}"
             );

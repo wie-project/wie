@@ -48,6 +48,8 @@
 //!   half, which the guest may not touch; the immediate names the access.
 //! - [`EXIT_DIVIDE`]: `x16` holds the address of a `div`/`idiv` that would have
 //!   raised `#DE`; the immediate says which of the three cases it was.
+//! - [`EXIT_ILLEGAL`]: `x16` holds the address of a `ud2`, which raises
+//!   `#UD`. Nothing of it has run.
 //! - On a fault in the guard pages around the shadow stack, reset `sp` to a
 //!   slot holding a guest address of `u64::MAX`, and retry.
 //! - Flushing the code cache must also clear the table and the shadow stack.
@@ -152,6 +154,9 @@ pub const EXIT_INVALID_ACCESS: u16 = 3;
 /// reason: bits 4-5 are 1 for a zero divisor, 2 for an unsigned quotient that
 /// does not fit and 3 for a signed one.
 pub const EXIT_DIVIDE: u16 = 4;
+
+/// `hvc` immediate: a `ud2` at `x16`, the guest's `STATUS_ILLEGAL_INSTRUCTION`.
+pub const EXIT_ILLEGAL: u16 = 5;
 
 /// The `hvc` immediate for an [`EXIT_DIVIDE`] exit.
 #[must_use]

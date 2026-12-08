@@ -54,12 +54,20 @@ pub(super) fn render_run(
         return Ok(None);
     }
 
-    let (tw, th) = target.dimensions();
-    let tw_i = i32::try_from(tw).unwrap_or(i32::MAX);
-    let th_i = i32::try_from(th).unwrap_or(i32::MAX);
+    let (target_w, target_h) = target.dimensions();
+    let target_w_i = i32::try_from(target_w).unwrap_or(i32::MAX);
+    let target_h_i = i32::try_from(target_h).unwrap_or(i32::MAX);
 
     // Clip the band to the target and (optionally) to the caller's rect.
-    let Some(band) = clip_run_band(x, y, total_advance, line_height, tw_i, th_i, clip) else {
+    let Some(band) = clip_run_band(
+        x,
+        y,
+        total_advance,
+        line_height,
+        target_w_i,
+        target_h_i,
+        clip,
+    ) else {
         return Ok(None);
     };
     let (x0, y0, x1, y1) = (band.left, band.top, band.right, band.bottom);
@@ -79,22 +87,22 @@ pub(super) fn render_run(
         )?;
     }
 
-    let span = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
+    let band_width = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
     let x0_us = usize::try_from(x0).unwrap_or(0);
     // Accumulate each glyph's coverage into the row's alpha buffer row by
     // row (0 = transparent), then blend the run color over the canvas.
     for row in y0..y1 {
-        let mut row_alphas: Vec<u8> = vec![0; span];
+        let mut row_alphas: Vec<u8> = vec![0; band_width];
         let mut pen_x = x;
         for (glyph, _ch) in &glyphs {
             // Fake bold: re-draw the glyph one pixel right (foreground only).
-            let passes = if resolved.fake_bold { 2 } else { 1 };
-            for pass in 0..passes {
-                let offset = pass;
+            let pass_count = if resolved.fake_bold { 2 } else { 1 };
+            for pass in 0..pass_count {
+                let pixel_offset = pass;
                 blend_glyph_row(
                     &mut row_alphas,
                     glyph,
-                    pen_x.saturating_add(offset),
+                    pen_x.saturating_add(pixel_offset),
                     baseline,
                     row,
                     x0,
@@ -112,8 +120,8 @@ pub(super) fn render_run(
     // font metrics like Windows' otmfsStrikeoutPos/otmfsUnderlinePos — strike
     // ~45% of the ascent above the baseline (through the cap height),
     // underline just below it — both ~5% of the em thick.
-    if (key.strike_out || key.underline) && span > 0 {
-        let stroke_alphas = vec![255_u8; span];
+    if (key.strike_out || key.underline) && band_width > 0 {
+        let stroke_alphas = vec![255_u8; band_width];
         let stroke_thickness = resolved.height_px.div_euclid(20).max(1);
         let stroke = |target: &mut TextTarget<'_>,
                       row_start: i32,
@@ -156,26 +164,29 @@ fn blend_glyph_row(
     x0_us: usize,
 ) {
     let glyph_top = baseline.saturating_add(glyph.top);
-    let r = row.saturating_sub(glyph_top);
-    if r < 0 || r >= glyph.height {
+    let glyph_row = row.saturating_sub(glyph_top);
+    if glyph_row < 0 || glyph_row >= glyph.height {
         return;
     }
     let width_us = usize::try_from(glyph.width).unwrap_or(0);
-    let row_start = usize::try_from(r).unwrap_or(0).saturating_mul(width_us);
+    let row_start = usize::try_from(glyph_row)
+        .unwrap_or(0)
+        .saturating_mul(width_us);
     let ink_left = pen_x.saturating_add(glyph.left);
-    for c in 0..width_us {
+    for column in 0..width_us {
         let alpha = *glyph
             .coverage
-            .get(row_start.saturating_add(c))
+            .get(row_start.saturating_add(column))
             .unwrap_or(&0);
         if alpha == 0 {
             continue;
         }
-        let px = ink_left.saturating_add(i32::try_from(c).unwrap_or(0));
-        if px < x0 {
+        let pixel_x = ink_left.saturating_add(i32::try_from(column).unwrap_or(0));
+        if pixel_x < x0 {
             continue;
         }
-        let Some(slot) = row_pixels.get_mut(usize::try_from(px).unwrap_or(0).saturating_sub(x0_us))
+        let Some(slot) =
+            row_pixels.get_mut(usize::try_from(pixel_x).unwrap_or(0).saturating_sub(x0_us))
         else {
             continue;
         };
@@ -194,20 +205,20 @@ pub(super) fn fill_rect(
     cy: i32,
     color: u32,
 ) -> Result<()> {
-    let (tw, th) = target.dimensions();
-    let tw_i = i32::try_from(tw).unwrap_or(i32::MAX);
-    let th_i = i32::try_from(th).unwrap_or(i32::MAX);
+    let (target_w, target_h) = target.dimensions();
+    let target_w_i = i32::try_from(target_w).unwrap_or(i32::MAX);
+    let target_h_i = i32::try_from(target_h).unwrap_or(i32::MAX);
     let x0 = x.max(0);
     let y0 = y.max(0);
-    let x1 = x.saturating_add(cx).min(tw_i);
-    let y1 = y.saturating_add(cy).min(th_i);
+    let x1 = x.saturating_add(cx).min(target_w_i);
+    let y1 = y.saturating_add(cy).min(target_h_i);
     if x1 <= x0 || y1 <= y0 {
         return Ok(());
     }
-    let span = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
+    let band_width = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
     // Uniform opaque fill: every pixel gets alpha 255, so the row blend
     // replaces each canvas pixel with the fill color.
-    let row_alphas = vec![255_u8; span];
+    let row_alphas = vec![255_u8; band_width];
     for row in y0..y1 {
         target.write_row(engine, row, x0, x1, color, &row_alphas)?;
     }

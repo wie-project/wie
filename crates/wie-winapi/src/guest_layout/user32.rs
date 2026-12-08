@@ -249,6 +249,74 @@ pub(crate) struct WinRect {
     pub(crate) bottom: i32,
 }
 
+/// Win64 `WINDOWINFO` (winuser.h): `DWORD cbSize` @0x00, `RECT rcWindow`
+/// @0x04, `RECT rcClient` @0x14, `DWORD dwStyle` @0x24, `DWORD dwExStyle`
+/// @0x28, `DWORD dwWindowStatus` @0x2C, `UINT cxWindowBorders` @0x30,
+/// `UINT cyWindowBorders` @0x34, `ATOM atomWindowType` @0x38, `WORD
+/// wCreatorVersion` @0x3A — 60 bytes, align 4.
+#[derive(Debug, Clone, Copy, KnownLayout, Immutable, FromBytes, IntoBytes)]
+#[repr(C)]
+pub(crate) struct WinWindowInfo {
+    pub(crate) cb_size: u32,
+    pub(crate) rc_window: WinRect,
+    pub(crate) rc_client: WinRect,
+    pub(crate) style: u32,
+    pub(crate) ex_style: u32,
+    pub(crate) window_status: u32,
+    pub(crate) cx_window_borders: u32,
+    pub(crate) cy_window_borders: u32,
+    pub(crate) atom_window_type: u16,
+    pub(crate) creator_version: u16,
+}
+
+/// Compile-time layout check for [`WinWindowInfo`].
+const _: () = {
+    assert!(
+        core::mem::size_of::<WinWindowInfo>() == 0x3C,
+        "WINDOWINFO must be 0x3C bytes on Win64"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, cb_size) == 0x00,
+        "cbSize @0x00"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, rc_window) == 0x04,
+        "rcWindow @0x04"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, rc_client) == 0x14,
+        "rcClient @0x14"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, style) == 0x24,
+        "dwStyle @0x24"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, ex_style) == 0x28,
+        "dwExStyle @0x28"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, window_status) == 0x2C,
+        "dwWindowStatus @0x2C"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, cx_window_borders) == 0x30,
+        "cxWindowBorders @0x30"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, cy_window_borders) == 0x34,
+        "cyWindowBorders @0x34"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, atom_window_type) == 0x38,
+        "atomWindowType @0x38"
+    );
+    assert!(
+        core::mem::offset_of!(WinWindowInfo, creator_version) == 0x3A,
+        "wCreatorVersion @0x3A"
+    );
+};
+
 /// Compile-time layout check for [`WinRect`].
 const _: () = {
     assert!(
@@ -836,15 +904,8 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::guest_memory::{with_typed_read, with_typed_write};
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
-
-    /// Minimal engine with mapped guest memory for view round-trips.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Read the raw guest bytes at `va` (bypasses the typed views).
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
@@ -854,21 +915,21 @@ mod tests {
     }
     #[test]
     fn wnd_class_ex_write_places_every_field_at_the_pinned_offsets() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7000_u64;
-        with_typed_write::<WndClassEx, _, _>(&mut engine, va, |wc| {
-            wc.cb_size = 80;
-            wc.style = 0x0000_0002;
-            wc.window_proc = 0x1111_2222_3333_4444;
-            wc.cb_cls_extra = 3;
-            wc.cb_wnd_extra = 4;
-            wc.instance_handle = 0x7000_0000_0000_1000;
-            wc.icon_handle = 0x6600_0001;
-            wc.cursor_handle = 0x6600_0002;
-            wc.background_brush = 0x6600_0507;
-            wc.menu_name = 0x201;
-            wc.class_name_ptr = 0x5000;
-            wc.small_icon_handle = 0x6600_0003;
+        with_typed_write::<WndClassEx, _, _>(&mut engine, va, |window_class| {
+            window_class.cb_size = 80;
+            window_class.style = 0x0000_0002;
+            window_class.window_proc = 0x1111_2222_3333_4444;
+            window_class.cb_cls_extra = 3;
+            window_class.cb_wnd_extra = 4;
+            window_class.instance_handle = 0x7000_0000_0000_1000;
+            window_class.icon_handle = 0x6600_0001;
+            window_class.cursor_handle = 0x6600_0002;
+            window_class.background_brush = 0x6600_0507;
+            window_class.menu_name = 0x201;
+            window_class.class_name_ptr = 0x5000;
+            window_class.small_icon_handle = 0x6600_0003;
             Ok(())
         })
         .expect("typed WNDCLASSEXW write");
@@ -899,7 +960,7 @@ mod tests {
     fn wnd_class_read_preserves_guest_padding_bytes() {
         // WNDCLASS has 4 implicit pad bytes between style and lpfnWndProc.
         // A read view must surface the guest's bytes unchanged.
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7100_u64;
         let mut bytes = vec![0_u8; 72];
         bytes[0..4].copy_from_slice(&0x0000_0001_u32.to_le_bytes());
@@ -907,10 +968,10 @@ mod tests {
         bytes[8..16].copy_from_slice(&0x0808_0808_0808_0808_u64.to_le_bytes());
         bytes[0x40..0x48].copy_from_slice(&0x5000_u64.to_le_bytes());
         engine.mem_write(va, &bytes).expect("write raw WNDCLASS");
-        with_typed_read::<WndClass, _, _>(&mut engine, va, |wc| {
-            assert_eq!(wc.style, 1);
-            assert_eq!(wc.window_proc, 0x0808_0808_0808_0808);
-            assert_eq!(wc.class_name_ptr, 0x5000);
+        with_typed_read::<WndClass, _, _>(&mut engine, va, |window_class| {
+            assert_eq!(window_class.style, 1);
+            assert_eq!(window_class.window_proc, 0x0808_0808_0808_0808);
+            assert_eq!(window_class.class_name_ptr, 0x5000);
             Ok(())
         })
         .expect("typed WNDCLASS read");
@@ -918,12 +979,12 @@ mod tests {
 
     #[test]
     fn wnd_class_write_zero_fills_padding_between_style_and_wndproc() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7200_u64;
-        with_typed_write::<WndClass, _, _>(&mut engine, va, |wc| {
-            wc.style = 7;
-            wc.window_proc = 0x1234_5678_9ABC_DEF0;
-            wc.class_name_ptr = 0x6000;
+        with_typed_write::<WndClass, _, _>(&mut engine, va, |window_class| {
+            window_class.style = 7;
+            window_class.window_proc = 0x1234_5678_9ABC_DEF0;
+            window_class.class_name_ptr = 0x6000;
             Ok(())
         })
         .expect("typed WNDCLASS write");
@@ -936,21 +997,21 @@ mod tests {
 
     #[test]
     fn create_struct_write_matches_hand_written_byte_pattern() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7300_u64;
-        with_typed_write::<CreateStruct, _, _>(&mut engine, va, |cs| {
-            cs.create_params = 0xAAAA;
-            cs.instance_handle = 0xBBBB;
-            cs.menu_handle = 0xCCCC;
-            cs.parent_handle = 0xDDDD;
-            cs.cy = 480;
-            cs.cx = 640;
-            cs.y = 20;
-            cs.x = 10;
-            cs.style = 0x10CF0000;
-            cs.name_ptr = 0x5000;
-            cs.class_ptr = 0x5100;
-            cs.extended_style = 0x0000_0100;
+        with_typed_write::<CreateStruct, _, _>(&mut engine, va, |create_struct| {
+            create_struct.create_params = 0xAAAA;
+            create_struct.instance_handle = 0xBBBB;
+            create_struct.menu_handle = 0xCCCC;
+            create_struct.parent_handle = 0xDDDD;
+            create_struct.cy = 480;
+            create_struct.cx = 640;
+            create_struct.y = 20;
+            create_struct.x = 10;
+            create_struct.style = 0x10CF0000;
+            create_struct.name_ptr = 0x5000;
+            create_struct.class_ptr = 0x5100;
+            create_struct.extended_style = 0x0000_0100;
             Ok(())
         })
         .expect("typed CREATESTRUCT write");
@@ -975,7 +1036,7 @@ mod tests {
 
     #[test]
     fn rect_and_point_read_write_round_trip_and_stage() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         // WinRect write/read round trip at an aligned address.
         with_typed_write::<WinRect, _, _>(&mut engine, 0x7400, |rect| {
             rect.left = -5;
@@ -1009,7 +1070,7 @@ mod tests {
 
     #[test]
     fn menu_item_info_write_preserves_pads_and_all_fields() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7600_u64;
         with_typed_write::<MenuItemInfo, _, _>(&mut engine, va, |info| {
             info.cb_size = 80;
@@ -1037,7 +1098,7 @@ mod tests {
 
     #[test]
     fn track_mouse_event_read_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7700_u64;
         let mut bytes = vec![0_u8; 24];
         bytes[0..4].copy_from_slice(&24_u32.to_le_bytes());
@@ -1064,7 +1125,7 @@ mod tests {
     /// (see CLAUDE.md), so every offset is asserted against the raw bytes.
     #[test]
     fn raw_input_keyboard_record_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7400_u64;
         // sizeof(RAWINPUTHEADER)=24 + sizeof(RAWKEYBOARD)=16 = 40 packed bytes.
         with_typed_write::<RawInputHeader, _, _>(&mut engine, va, |header| {
@@ -1105,7 +1166,7 @@ mod tests {
     /// is ULONG-aligned, so it starts at +4 and not at +2.
     #[test]
     fn raw_input_mouse_record_places_the_button_union_at_offset_four() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7500_u64;
         with_typed_write::<RawInputHeader, _, _>(&mut engine, va, |header| {
             header.device_type = RIM_TYPE_MOUSE;
@@ -1146,7 +1207,7 @@ mod tests {
     /// `GetRawInputDeviceList`/`GetRawInputDeviceInfo` write.
     #[test]
     fn raw_input_device_structs_match_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7600_u64;
         with_typed_write::<RawInputDevice, _, _>(&mut engine, va, |device| {
             device.usage_page = HID_USAGE_PAGE_GENERIC;
@@ -1205,7 +1266,7 @@ mod tests {
     /// keyboard it wrote through `GetRawInputData`.
     #[test]
     fn raw_input_fixed_blob_places_the_payload_union_at_offset_24() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7700_u64;
         with_typed_write::<RawInput, _, _>(&mut engine, va, |input| {
             input.header.device_type = RIM_TYPE_HID;

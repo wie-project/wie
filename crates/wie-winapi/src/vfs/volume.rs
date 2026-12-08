@@ -35,13 +35,11 @@ use std::path::{Path, PathBuf};
 /// (no PE/DLL payloads).
 ///
 /// Mirrors a fresh Windows install's system roots, program-file roots, shared
-/// `Public` tree, the `WIE` user profile (the [`shell32`] `SHGetFolderPath`
-/// `C:\Users\WIE` convention), and the scratch `Temp` root — so the
-/// path-returning APIs (`GetWindowsDirectory`, `GetSystemDirectory`,
-/// `GetTempPath`, `SHGetFolderPath`) point at directories that exist on the
-/// host. `App` is WIE's own install convention (bottle copy target).
-///
-/// [`shell32`]: crate::shell32
+/// `Public` tree, the `WIE` user profile (the `SHGetFolderPath` `C:\Users\WIE`
+/// convention), and the scratch `Temp` root — so the path-returning APIs
+/// (`GetWindowsDirectory`, `GetSystemDirectory`, `GetTempPath`,
+/// `SHGetFolderPath`) point at directories that exist on the host. `App` is
+/// WIE's own install convention (bottle copy target).
 pub const BOTTLE_SKELETON_DIRS: &[&str] = &[
     // WIE's own install convention (the `C:\Program Files\{name}` copy target
     // and the micro-suite's `C:\App` scratch).
@@ -188,18 +186,6 @@ pub fn guest_path_to_host(volumes: &VolumeConfig, guest_path: &str) -> Option<Ho
     // probes like `C:\App\..\..\etc\passwd` are rejected (legacy bottle rule).
     let sep_norm = normalize_windows_path_separators(trimmed);
 
-    // Consent-first: a pick-mount (registered by a native file-dialog accept
-    // — see the `pick_mount` module) binds the exact guest path to its
-    // consented host file, taking precedence over the volume roots. The
-    // symlink re-verify below is deliberately skipped: the mounted target IS
-    // the consent — living outside the bottle is the point of the mount.
-    if let Some(host) = super::pick_mount::resolve_pick_mount(&sep_norm) {
-        return Some(HostMap {
-            host,
-            drive: super::pick_mount::PICK_DRIVE,
-        });
-    }
-
     let drive = drive_letter(&sep_norm)?;
     let relative = relative_after_drive(&sep_norm, drive)?;
 
@@ -288,19 +274,19 @@ pub fn confine_guest_path(volumes: &VolumeConfig, guest_path: &str) -> Option<St
     // escape and rejects the path (fail-closed) instead of clamping.
     let components = collapse_windows_components(relative, true)?;
 
-    let mut out = String::with_capacity(relative.len() + 3);
-    out.push(drive);
-    out.push(':');
-    out.push('\\');
+    let mut guest_path = String::with_capacity(relative.len() + 3);
+    guest_path.push(drive);
+    guest_path.push(':');
+    guest_path.push('\\');
     for component in components {
-        out.push_str(&component);
-        out.push('\\');
+        guest_path.push_str(&component);
+        guest_path.push('\\');
     }
     // The drive root `C:\` (length 3) keeps its trailing separator.
-    if out.len() > 3 && out.ends_with('\\') {
-        out.pop();
+    if guest_path.len() > 3 && guest_path.ends_with('\\') {
+        guest_path.pop();
     }
-    Some(out)
+    Some(guest_path)
 }
 
 /// Map a host path to the guest-visible Windows path (`C:\…` / `D:\…`).
@@ -347,43 +333,28 @@ pub fn bottle_root_from_env() -> Option<PathBuf> {
 /// - otherwise path
 #[must_use]
 pub fn drive_d_from_env() -> Option<PathBuf> {
-    let val = std::env::var_os("WIE_DRIVE_D")?;
-    if val.is_empty() {
+    let setting = std::env::var_os("WIE_DRIVE_D")?;
+    if setting.is_empty() {
         return None;
     }
-    if val == "auto" {
+    if setting == "auto" {
         return std::env::current_dir().ok();
     }
-    Some(PathBuf::from(val))
+    Some(PathBuf::from(setting))
 }
 
-/// Seed the default Windows folder skeleton under a bottle's `drive_c`.
+/// Seed the default Windows folder skeleton and the guest DLLs under a bottle.
 ///
 /// Runs when a bottle's drive is first materialized (the session start seeds
-/// the effective root). Idempotent: `create_dir_all` makes re-runs — a
-/// re-seeded session, or a bottle that file ops already created — no-ops.
-/// Creates only directories; the skeleton carries no PE/DLL payloads.
-/// Built-in clean-room x86-64 pure user-mode CRT PE64 (`ucrtbase.dll`), seeded
-/// into `C:\Windows\System32` when absent so hot CRT calls execute natively
-/// inside the VM rather than crossing into host stubs.
-const BUILTIN_UCRTBASE_DLL: &[u8] = include_bytes!("../../../../guest-dlls/out/ucrtbase.dll");
-
+/// the effective root). Idempotent, so a re-seeded session, or a bottle that
+/// file ops already created, is a no-op.
 pub fn seed_default_skeleton(bottle_root: &Path) -> std::io::Result<()> {
     let drive_c = bottle_root.join("drive_c");
     for rel in BOTTLE_SKELETON_DIRS {
         let path = drive_c.join(rel);
         std::fs::create_dir_all(&path)?;
     }
-    let ucrt_path = drive_c.join("Windows/System32/ucrtbase.dll");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&ucrt_path)
-    {
-        use std::io::Write;
-        drop(file.write_all(BUILTIN_UCRTBASE_DLL));
-    }
-    Ok(())
+    super::guest_dlls::seed(&drive_c.join("Windows/System32"))
 }
 
 /// GetDriveType values (Microsoft Learn).

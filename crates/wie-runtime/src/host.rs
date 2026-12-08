@@ -51,23 +51,31 @@
 // pass-through: the CLI named it as `wie_winapi::…`, it now names it as
 // `wie_runtime::host::…`.
 pub use wie_winapi::port::{
-    Dimension, DisplayMetrics, FileDialogPolicy, FontDialogPolicy, FrameStyle, Hwnd, IRect,
-    MessageQueueIdlePolicy, PageSetupDialogPolicy, PrintDialogPolicy, RawInputPost, RawMouseButton,
-    RawMouseReport, SurfaceFrame, VolumeConfig, WinMsg, bottle_root_from_env, drive_d_from_env,
-    guest_path_to_host, host_path_to_guest, is_legacy_keyboard_input_excluded,
-    is_legacy_mouse_input_excluded, is_winapi_implemented, post_raw_keyboard_event,
-    post_raw_mouse_event, seed_default_skeleton,
+    Dimension, DisplayMetrics, FileDialogFilter, FileDialogPick, FileDialogRequest, FrameStyle,
+    Hwnd, IRect, MessageQueueIdlePolicy, RawInputPost, RawMouseButton, RawMouseReport,
+    SurfaceFrame, VolumeConfig, WinMsg, bottle_root_from_env, drive_d_from_env, guest_path_to_host,
+    host_path_to_guest, is_legacy_keyboard_input_excluded, is_legacy_mouse_input_excluded,
+    is_winapi_implemented, post_raw_keyboard_event, post_raw_mouse_event, seed_default_skeleton,
 };
 
-// The dialog bridges hand the host plain-data request/pick payloads (Rust
-// types with no guest-visible layout), so the host callback signature — not
-// the emulator — decides their shape. `port` publishes the three policies;
-// these payloads are reachable through the crate root. Putting them here, not
-// widening `port`, keeps the published surface unchanged.
-pub use wie_winapi::{
-    FileDialogPick, FileDialogRequest, PageSetupDialogPick, PageSetupDialogRequest,
-    PrintDialogPick, PrintDialogRequest, PrintJobRequest, global_bottle_root,
+// The process-wide GPU device and the guest render targets, published for the
+// same reason: the host presenter must present on the device the guest renders
+// with (`shared_gpu`), and a GPU frame reaches it as a `RenderTarget`.
+pub use wie_winapi::port::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
+
+// The guest DLL store: the pins, the cache and its verified writer. The CLI
+// owns the download and its progress display; what it may store, and where,
+// is decided here.
+pub use wie_winapi::port::{
+    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
+    guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
 };
+
+// The print-job bridge hands the host a plain-data payload (a Rust type with no
+// guest-visible layout), so the host callback signature — not the emulator —
+// decides its shape. It is reachable through the crate root rather than
+// `port`, which keeps the published surface unchanged.
+pub use wie_winapi::{PrintJobRequest, global_bottle_root};
 
 // Host path policy the CLI applies to its own arguments before a session
 // exists (`--gui` argv preflight, `--bottle` drive probing) and the terminal

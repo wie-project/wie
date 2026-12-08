@@ -1,22 +1,24 @@
-//! Modal dialog machinery: `CreateDialogParamA/W`, `EndDialog`,
-//! `IsDialogMessageA/W`, `GetDlgItem*`, `SetDlgItemText*`, `DefDlgProc*`.
+//! Modal dialog machinery: `CreateDialogParamA/W`,
+//! `CreateDialogIndirectParamA/W`, `EndDialog`, `IsDialogMessageA/W`,
+//! `GetDlgItem*`, `SetDlgItemText*`, `DefDlgProc*`.
 //!
 //! The modal loop itself runs in-guest as a `GuestStubKind::DialogBoxParam`
 //! stub (see `wie-runtime/src/guest_stubs.rs`); every piece of dialog logic
 //! lives here on the host, split by concern:
 //!
 //! * [`template`] — `hInstance`+id template resolution (with the synthesized
-//!   fallback when the id is missing).
+//!   fallback when the id is missing) and the `lpTemplate`-in-guest-memory
+//!   parse the indirect pair uses.
 //! * [`modal`] — the modal lifecycle: dialog window/child construction and
 //!   `EndDialog` teardown.
 //! * [`proc`] — the dialog-proc surface: `IsDialogMessage` keyboard routing
 //!   and `DefDlgProc`.
-//! * [`api`] — the `GetDlgItem*` / `SetDlgItemText*` / `SendDlgItemMessageW`
+//! * [`api`] — the `GetDlgItem*` / `SetDlgItemText*` / `SendDlgItemMessageA/W`
 //!   accessors.
 //! * [`paint`] — face + border painting into the owner surface.
 //!
 //! Deferred (documented in the structural-tier design): mnemonics, arrow-key
-//! navigation, `WM_GETDLGCODE`-driven navigation, `DLGTEMPLATEEX`.
+//! navigation, `WM_GETDLGCODE`-driven navigation.
 
 use crate::OuterReturn;
 use crate::handles::Hwnd;
@@ -312,11 +314,17 @@ fn invalidate_subtree(state: &mut WinApiState, hwnd: Hwnd) {
 }
 
 pub use api::{
-    handle_get_dlg_item_a, handle_get_dlg_item_int, handle_get_dlg_item_text_a,
-    handle_get_dlg_item_text_w, handle_get_dlg_item_w, handle_send_dlg_item_message_w,
-    handle_set_dlg_item_int, handle_set_dlg_item_text_a, handle_set_dlg_item_text_w,
+    handle_check_dlg_button, handle_check_radio_button, handle_get_dlg_item_a,
+    handle_get_dlg_item_int, handle_get_dlg_item_text_a, handle_get_dlg_item_text_w,
+    handle_get_dlg_item_w, handle_is_dlg_button_checked, handle_send_dlg_item_message_a,
+    handle_send_dlg_item_message_w, handle_set_dlg_item_int, handle_set_dlg_item_text_a,
+    handle_set_dlg_item_text_w,
 };
-pub use modal::{handle_create_dialog_param_a, handle_create_dialog_param_w, handle_end_dialog};
+pub use modal::{
+    handle_create_dialog_indirect_param_a, handle_create_dialog_indirect_param_w,
+    handle_create_dialog_param_a, handle_create_dialog_param_w, handle_dialog_box_indirect_param_a,
+    handle_dialog_box_indirect_param_w, handle_end_dialog,
+};
 pub use proc::{
     handle_def_dlg_proc_a, handle_def_dlg_proc_w, handle_is_dialog_message_a,
     handle_is_dialog_message_w,

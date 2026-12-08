@@ -72,9 +72,9 @@ fn test_edit_pgup_pgdn_keydown_delivers_en_vscroll_to_parent() {
     let (parent, edit) = push_multiline_edit(&mut state, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
     // An 80 px tall control gives a 5-line page (the 16 px default line
     // height) — the same fixture as the PgUp/PgDn caret-movement test.
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.height = 80;
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.height = 80;
         }
     }
 
@@ -138,8 +138,8 @@ fn test_edit_pgup_pgdn_keydown_delivers_en_vscroll_to_parent() {
         crate::user32::VK_PRIOR,
         0,
     );
-    let value = noop_result.expect("no-op PgUp at the top must not notify");
-    assert_eq!(value, Some(0), "a no-op page key answers 0 silently");
+    let answer = noop_result.expect("no-op PgUp at the top must not notify");
+    assert_eq!(answer, Some(0), "a no-op page key answers 0 silently");
     assert_eq!(
         control_ui(&state, edit).caret,
         0,
@@ -213,7 +213,7 @@ fn test_edit_caret_blink_timer_toggles_caret_phase() {
 
     // A WM_TIMER with a different id is not the caret timer: not the edit's
     // business (falls through, no state change).
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -222,7 +222,10 @@ fn test_edit_caret_blink_timer_toggles_caret_phase() {
         0,
     )
     .expect("other timer ok");
-    assert_eq!(r, None, "an unknown timer id must not touch the edit");
+    assert_eq!(
+        control_result, None,
+        "an unknown timer id must not touch the edit"
+    );
 
     // Losing focus disarms the timer and clears the focus flag (the paint
     // already skips the caret while unfocused).
@@ -253,10 +256,11 @@ fn test_edit_caret_blink_timer_toggles_caret_phase() {
 /// The visual row where the last paint drew `hwnd`'s caret bar (the
 /// `ControlState::Edit::last_caret_drawn_row` surface record).
 fn edit_caret_drawn_row(state: &WinApiState, hwnd: u64) -> Option<usize> {
-    match state
-        .try_window_state()
-        .and_then(|ws| ws.control_states.get(&crate::handles::Hwnd::from(hwnd)))
-    {
+    match state.try_window_state().and_then(|window_state| {
+        window_state
+            .control_states
+            .get(&crate::handles::Hwnd::from(hwnd))
+    }) {
         Some(crate::user32::controls::ControlState::Edit {
             last_caret_drawn_row,
             ..
@@ -309,8 +313,8 @@ fn test_edit_blink_tick_invalidates_last_drawn_and_current_caret_rows() {
     // `a` of "gamma") after that paint and no repaint followed, so the bar
     // is still on the surface at row 0 while the caret lives on row 2.
     {
-        let ws = state.window_state();
-        let crate::user32::controls::ControlState::Edit { caret, .. } = ws
+        let window_state = state.window_state();
+        let crate::user32::controls::ControlState::Edit { caret, .. } = window_state
             .control_states
             .get_mut(&crate::handles::Hwnd::from(edit))
             .expect("edit state")
@@ -388,7 +392,7 @@ fn test_edit_caret_move_with_blink_off_covers_old_and_new_rows() {
     // notification reaches the parent: with no guest WndProc in this
     // fixture it resolves to a silent Ok (a guest-proc parent would
     // deliver a control signal instead).
-    let moved = crate::user32::controls::dispatch_control_proc(
+    let move_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -396,7 +400,7 @@ fn test_edit_caret_move_with_blink_off_covers_old_and_new_rows() {
         crate::user32::VK_DOWN,
         0,
     );
-    assert!(moved.is_ok(), "VK_DOWN must be handled by the edit");
+    assert!(move_result.is_ok(), "VK_DOWN must be handled by the edit");
     assert_eq!(
         control_ui(&state, edit).caret,
         6,
@@ -614,9 +618,9 @@ fn test_edit_typing_at_bottom_autoscrolls_caret_into_view() {
     // 5 visible rows in an 80 px client (the 16 px default line height):
     // typing on line 9 (char 18) must bring the caret into view instead of
     // leaving it off-screen below the last visible row.
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.height = 80;
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.height = 80;
         }
     }
     crate::user32::controls::dispatch_control_proc(

@@ -34,8 +34,22 @@ pub const TEB_SELF_OFFSET: u64 = 0x30;
 /// Offset of `TEB.ProcessEnvironmentBlock` (every TEB points at the one PEB).
 pub const TEB_PEB_OFFSET: u64 = 0x60;
 
-/// Size of one per-thread TEB page (Windows x64: a full page per TEB).
-pub const TEB_PAGE_SIZE: usize = 0x1000;
+/// Offset of WIE's per-thread TLS slots, in the top of the TEB's first page.
+/// Windows keeps `TlsSlots` at `0x1480`; WIE's own table stays at `0xE00`, in
+/// the part of the first page no other TEB field WIE writes uses.
+pub const TEB_TLS_SLOTS_OFFSET: u64 = 0xE00;
+
+/// TLS indices held in the TEB; higher ones stay on the host.
+pub const TEB_TLS_SLOT_COUNT: u64 = 64;
+
+const _: () = assert!(TEB_TLS_SLOTS_OFFSET + TEB_TLS_SLOT_COUNT * 8 <= 0x1000);
+
+/// Size of one per-thread TEB region: two pages.
+///
+/// The x64 TEB runs past the first page — `TlsSlots` at `0x1480` and
+/// `ReservedForOle` at `0x1758` are fields Wine DLLs read — so a one-page TEB
+/// faults on any of them.
+pub const TEB_PAGE_SIZE: usize = 0x2000;
 
 // ── CRT data page ────────────────────────────────────────────────────
 
@@ -113,7 +127,7 @@ const _: () = assert!(TEB_STACK_BASE_OFFSET == 0x08);
 const _: () = assert!(TEB_STACK_LIMIT_OFFSET == 0x10);
 const _: () = assert!(TEB_SELF_OFFSET == 0x30);
 const _: () = assert!(TEB_PEB_OFFSET == 0x60);
-const _: () = assert!(TEB_PAGE_SIZE == 0x1000);
+const _: () = assert!(TEB_PAGE_SIZE == 0x2000);
 // Field offsets are strictly ordered and each is a distinct slot in the page.
 const _: () = assert!(TEB_STACK_BASE_OFFSET < TEB_STACK_LIMIT_OFFSET);
 const _: () = assert!(TEB_STACK_LIMIT_OFFSET < TEB_SELF_OFFSET);
@@ -172,7 +186,7 @@ mod tests {
         assert_eq!(TEB_STACK_LIMIT_OFFSET, 0x10);
         assert_eq!(TEB_SELF_OFFSET, 0x30);
         assert_eq!(TEB_PEB_OFFSET, 0x60);
-        assert_eq!(TEB_PAGE_SIZE, 0x1000);
+        assert_eq!(TEB_PAGE_SIZE, 0x2000);
     }
 
     /// CRT data page: every named slot lands at the offset the runtime session,

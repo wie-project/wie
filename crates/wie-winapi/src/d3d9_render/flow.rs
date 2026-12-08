@@ -90,12 +90,12 @@ impl FlowMap {
     /// and the interpreters treat those as "end the shader".
     #[must_use]
     pub(super) fn build(instructions: &[PsInstruction]) -> Self {
-        let len = instructions.len();
+        let instruction_count = instructions.len();
         let mut map = FlowMap {
-            branch_else: vec![None; len],
-            else_endif: vec![None; len],
-            loop_end: vec![None; len],
-            rep_end: vec![None; len],
+            branch_else: vec![None; instruction_count],
+            else_endif: vec![None; instruction_count],
+            loop_end: vec![None; instruction_count],
+            rep_end: vec![None; instruction_count],
             label_pc: ahash::HashMap::new(),
         };
         // A branch entry tracks (if_pc, else_pc) so an `endif` can resolve

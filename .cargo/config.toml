@@ -2,6 +2,10 @@
 
 [env]
 RUST_BACKTRACE = "1"
+# Tests (and `cargo run`) load the checkout's Wine DLLs from
+# `./scripts/fetch.sh wine`, never the per-user download cache. Installed
+# binaries are unaffected: this only reaches processes cargo spawns.
+WIE_GUEST_DLLS = { value = "guest-dlls/wine", relative = true }
 
 # Signs `wie` with the hypervisor entitlement as part of linking it.
 [target.aarch64-apple-darwin]

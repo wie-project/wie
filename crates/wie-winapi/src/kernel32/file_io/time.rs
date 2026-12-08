@@ -292,11 +292,19 @@ pub fn handle_get_file_size(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 }
 pub fn handle_compare_file_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let a = engine.read_rcx()?;
-    let b = engine.read_rdx()?;
-    let ta = if a == 0 { 0 } else { read_u64(engine, a)? };
-    let tb = if b == 0 { 0 } else { read_u64(engine, b)? };
-    let cmp: i32 = match ta.cmp(&tb) {
+    let first_va = engine.read_rcx()?;
+    let second_va = engine.read_rdx()?;
+    let first_filetime = if first_va == 0 {
+        0
+    } else {
+        read_u64(engine, first_va)?
+    };
+    let second_filetime = if second_va == 0 {
+        0
+    } else {
+        read_u64(engine, second_va)?
+    };
+    let cmp: i32 = match first_filetime.cmp(&second_filetime) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -320,18 +328,18 @@ pub fn handle_local_file_time_to_file_time(
     // daylight dates, so the local↔UTC shift is the identity here by policy
     // rather than by omission. A guest that asks for its zone gets the same
     // answer this applies.
-    let t = read_u64(engine, local)?;
-    write_guest_u64(engine, file, t)?;
+    let filetime = read_u64(engine, local)?;
+    write_guest_u64(engine, file, filetime)?;
     ret_bool_true(engine, "LocalFileTimeToFileTime")
 }
 pub fn handle_file_time_to_dos_date_time(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let ft = engine.read_rcx()?;
+    let filetime_va = engine.read_rcx()?;
     let date_va = engine.read_rdx()?;
     let time_va = engine.read_r8()?;
-    if ft == 0 {
+    if filetime_va == 0 {
         return ret_u64(engine, 0, "FileTimeToDosDateTime");
     }
     // Fixed DOS date/time: 2026-07-19 12:00:00 → rough encoding.
@@ -353,31 +361,25 @@ pub fn handle_dos_date_time_to_file_time(
     let engine = &mut *ctx.engine;
     let _date = engine.read_rcx()?;
     let _time = engine.read_rdx()?;
-    let ft = engine.read_r8()?;
-    if ft == 0 {
+    let filetime_va = engine.read_r8()?;
+    if filetime_va == 0 {
         return ret_u64(engine, 0, "DosDateTimeToFileTime");
     }
-    write_guest_u64(engine, ft, FIXED_SYSTEM_FILETIME)?;
+    write_guest_u64(engine, filetime_va, FIXED_SYSTEM_FILETIME)?;
     ret_bool_true(engine, "DosDateTimeToFileTime")
 }
 
 #[cfg(test)]
 mod tests {
     use super::write_file_time_as_system_time;
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Where the SYSTEMTIME lands in the test guest's mapped page.
     const SYSTEM_TIME_VA: u64 = 0x3000;
     /// 2024-01-01T00:00:00Z — the FILETIME the VFS reports for every file
     /// (`FIXED_SYSTEM_FILETIME`), i.e. what an archive listing formats.
     const FIXED_FILETIME: u64 = 133_485_408_000_000_000;
-
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
 
     fn read_system_time(cpu: &mut IcedCpu) -> [u16; 8] {
         let mut bytes = [0_u8; 16];
@@ -398,7 +400,7 @@ mod tests {
     /// date while the archive's stored timestamps were correct.
     #[test]
     fn converts_the_input_instant_not_a_constant() {
-        let mut cpu = test_engine();
+        let mut cpu = test_engine_pages_only();
 
         assert!(
             write_file_time_as_system_time(&mut cpu, SYSTEM_TIME_VA, FIXED_FILETIME)
@@ -430,7 +432,7 @@ mod tests {
     /// `false` into `ERROR_INVALID_PARAMETER`.
     #[test]
     fn refuses_an_unrepresentable_instant_and_writes_nothing() {
-        let mut cpu = test_engine();
+        let mut cpu = test_engine_pages_only();
         cpu.mem_write(SYSTEM_TIME_VA, &[0xAA_u8; 16])
             .expect("seed SYSTEMTIME");
 

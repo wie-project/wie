@@ -59,8 +59,8 @@ fn test_d3d9_texture_lock_unlock_round_trip() {
     assert_ne!(surface_va, 0, "GetSurfaceLevel must return a surface");
 
     // LockRect → D3DLOCKED_RECT { Pitch, pBits } at 0x7200; write texels.
-    let locked_rect = 0x7200_u64;
-    write_regs(&mut engine, surface_va, locked_rect, 0, 0, 0);
+    let locked_rect_va = 0x7200_u64;
+    write_regs(&mut engine, surface_va, locked_rect_va, 0, 0, 0);
     assert_return_value!(
         d3d9::handle_surface_lock_rect(&mut HandlerContext::new(
             &mut engine,
@@ -71,12 +71,12 @@ fn test_d3d9_texture_lock_unlock_round_trip() {
     );
     let mut pitch_bytes = [0_u8; 4];
     engine
-        .mem_read(locked_rect, &mut pitch_bytes)
+        .mem_read(locked_rect_va, &mut pitch_bytes)
         .expect("read pitch");
     assert_eq!(u32::from_le_bytes(pitch_bytes), 8, "2x2 pitch must be 8");
     let mut bits_bytes = [0_u8; 8];
     engine
-        .mem_read(locked_rect + 8, &mut bits_bytes)
+        .mem_read(locked_rect_va + 8, &mut bits_bytes)
         .expect("read pBits");
     let p_bits = u64::from_le_bytes(bits_bytes);
     assert_ne!(p_bits, 0, "LockRect must hand out a guest block");
@@ -227,8 +227,8 @@ fn test_d3d9_mip_chain_selects_level_surface_and_texels() {
 
     // LockRect the level-1 surface → pitch is 2x4 = 8; write two magenta
     // texels; UnlockRect must land them in mip_levels[0].pixels, NOT level 0.
-    let locked_rect = 0x7200_u64;
-    write_regs(&mut engine, surface_va, locked_rect, 0, 0, 0);
+    let locked_rect_va = 0x7200_u64;
+    write_regs(&mut engine, surface_va, locked_rect_va, 0, 0, 0);
     assert_return_value!(
         d3d9::handle_surface_lock_rect(&mut HandlerContext::new(
             &mut engine,
@@ -239,12 +239,12 @@ fn test_d3d9_mip_chain_selects_level_surface_and_texels() {
     );
     let mut pitch_bytes = [0_u8; 4];
     engine
-        .mem_read(locked_rect, &mut pitch_bytes)
+        .mem_read(locked_rect_va, &mut pitch_bytes)
         .expect("read pitch");
     assert_eq!(u32::from_le_bytes(pitch_bytes), 8, "2x2 pitch must be 8");
     let mut bits_bytes = [0_u8; 8];
     engine
-        .mem_read(locked_rect + 8, &mut bits_bytes)
+        .mem_read(locked_rect_va + 8, &mut bits_bytes)
         .expect("read pBits");
     let p_bits = u64::from_le_bytes(bits_bytes);
     engine
@@ -278,9 +278,12 @@ fn test_d3d9_vertex_shader_int_bool_constant_round_trip() {
 
     // SetVertexShaderConstantI(0, data, 1) with an int4 (1,2,3,4).
     let data_i = 0x7000_u64;
-    for (i, v) in [1_i32, 2, 3, 4].iter().enumerate() {
+    for (i, value) in [1_i32, 2, 3, 4].iter().enumerate() {
         engine
-            .mem_write(data_i + u64::try_from(i).unwrap_or(0) * 4, &v.to_le_bytes())
+            .mem_write(
+                data_i + u64::try_from(i).unwrap_or(0) * 4,
+                &value.to_le_bytes(),
+            )
             .expect("write int constant");
     }
     write_regs(&mut engine, 1, 0, data_i, 1, 0);
@@ -309,12 +312,12 @@ fn test_d3d9_vertex_shader_int_bool_constant_round_trip() {
         )),
         0
     );
-    let mut back = [0_u8; 16];
+    let mut constant_bytes = [0_u8; 16];
     engine
-        .mem_read(out_i, &mut back)
+        .mem_read(out_i, &mut constant_bytes)
         .expect("read int constants");
     assert_eq!(
-        back,
+        constant_bytes,
         [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0],
         "GetVertexShaderConstantI must round-trip the int4"
     );
@@ -409,16 +412,16 @@ fn test_d3d9_texture_unlock_with_rect() {
 
     // Lock only the top-left texel: RECT {0,0,1,1} at 0x7400.
     let rect_va = 0x7400_u64;
-    for (i, v) in [0_i32, 0, 1, 1].iter().enumerate() {
+    for (i, field_value) in [0_i32, 0, 1, 1].iter().enumerate() {
         engine
             .mem_write(
                 rect_va + u64::try_from(i).unwrap_or(0) * 4,
-                &v.to_le_bytes(),
+                &field_value.to_le_bytes(),
             )
             .expect("write rect field");
     }
-    let locked_rect = 0x7200_u64;
-    write_regs(&mut engine, surface_va, locked_rect, rect_va, 0, 0);
+    let locked_rect_va = 0x7200_u64;
+    write_regs(&mut engine, surface_va, locked_rect_va, rect_va, 0, 0);
     assert_return_value!(
         d3d9::handle_surface_lock_rect(&mut HandlerContext::new(
             &mut engine,
@@ -429,7 +432,7 @@ fn test_d3d9_texture_unlock_with_rect() {
     );
     let mut bits_bytes = [0_u8; 8];
     engine
-        .mem_read(locked_rect + 8, &mut bits_bytes)
+        .mem_read(locked_rect_va + 8, &mut bits_bytes)
         .expect("read pBits");
     let p_bits = u64::from_le_bytes(bits_bytes);
     // The rect's pBits points at the rect top-left (the block start).
@@ -521,9 +524,12 @@ fn test_d3d9_vertex_buffer_lifecycle_lock_desc_round_trip() {
     let p_data = u64::from_le_bytes(data_bytes);
     assert_ne!(p_data, 0, "Lock must hand out a guest block");
     // Write one XYZRHW vertex (16 bytes) + diffuse (red) at the locked block.
-    for (i, v) in [1.0_f32, 2.0, 0.5, 1.0].iter().enumerate() {
+    for (i, component) in [1.0_f32, 2.0, 0.5, 1.0].iter().enumerate() {
         engine
-            .mem_write(p_data + u64::try_from(i).unwrap_or(0) * 4, &v.to_le_bytes())
+            .mem_write(
+                p_data + u64::try_from(i).unwrap_or(0) * 4,
+                &component.to_le_bytes(),
+            )
             .expect("write vertex position");
     }
     engine
@@ -689,16 +695,19 @@ fn test_d3d9_buffer_form_draw_indexed_primitive() {
         .mem_read(pp_vdata, &mut vdata_bytes)
         .expect("read vdata");
     let vdata = u64::from_le_bytes(vdata_bytes);
-    let verts = [
+    let vertices = [
         (0.0_f32, 0.0_f32, 0.5_f32, 1.0_f32, 0xFF00_FFFF_u32), // cyan
         (3.0_f32, 0.0_f32, 0.5_f32, 1.0_f32, 0xFF00_FFFF_u32),
         (0.0_f32, 2.0_f32, 0.5_f32, 1.0_f32, 0xFF00_FFFF_u32),
     ];
-    for (i, (x, y, z, rhw, color)) in verts.iter().enumerate() {
+    for (i, (x, y, z, rhw, color)) in vertices.iter().enumerate() {
         let base = vdata + u64::try_from(i).unwrap_or(0) * 20;
-        for (j, v) in [x, y, z, rhw].iter().enumerate() {
+        for (j, component) in [x, y, z, rhw].iter().enumerate() {
             engine
-                .mem_write(base + u64::try_from(j).unwrap_or(0) * 4, &v.to_le_bytes())
+                .mem_write(
+                    base + u64::try_from(j).unwrap_or(0) * 4,
+                    &component.to_le_bytes(),
+                )
                 .expect("write vertex");
         }
         engine
@@ -749,11 +758,11 @@ fn test_d3d9_buffer_form_draw_indexed_primitive() {
         .mem_read(pp_idata, &mut idata_bytes)
         .expect("read idata");
     let idata = u64::from_le_bytes(idata_bytes);
-    for (i, idx) in [0_u16, 1, 2].iter().enumerate() {
+    for (i, index_value) in [0_u16, 1, 2].iter().enumerate() {
         engine
             .mem_write(
                 idata + u64::try_from(i).unwrap_or(0) * 2,
-                &idx.to_le_bytes(),
+                &index_value.to_le_bytes(),
             )
             .expect("write index");
     }
@@ -791,9 +800,9 @@ fn test_d3d9_buffer_form_draw_indexed_primitive() {
 
     // The L2 round-trip getters return the bound objects.
     let out_vb = 0x7700_u64;
-    let out_off = 0x7780_u64;
+    let out_offset = 0x7780_u64;
     let out_stride = 0x7800_u64;
-    write_regs(&mut engine, 1, 0, out_vb, out_off, 0);
+    write_regs(&mut engine, 1, 0, out_vb, out_offset, 0);
     engine
         .mem_write(STACK_TOP + 0x28, &out_stride.to_le_bytes())
         .expect("write pStride");
@@ -811,7 +820,7 @@ fn test_d3d9_buffer_form_draw_indexed_primitive() {
         .expect("read vb out");
     assert_eq!(u64::from_le_bytes(out_bytes), vb);
     engine
-        .mem_read(out_off, &mut out_bytes)
+        .mem_read(out_offset, &mut out_bytes)
         .expect("read offset out");
     assert_eq!(u64::from_le_bytes(out_bytes), 0);
     engine
@@ -856,12 +865,12 @@ fn test_d3d9_buffer_form_draw_indexed_primitive() {
     // The cyan right triangle (0,0)(3,0)(0,2) covers the pixel centers
     // (0.5,0.5), (1.5,0.5), (0.5,1.5) — the hypotenuse x = 3 − 1.5y cuts the
     // rest of the 4x3 grid out; the outside stays cleared.
-    let idx =
+    let pixel_index =
         |x: u32, y: u32| usize::try_from(y).unwrap_or(0) * 4 + usize::try_from(x).unwrap_or(0);
-    let back = &state.d3d9().d3d9_backbuffer;
+    let backbuffer = &state.d3d9().d3d9_backbuffer;
     for (x, y) in [(0, 0), (1, 0), (0, 1)] {
         assert_eq!(
-            back.get(idx(x, y)).copied(),
+            backbuffer.get(pixel_index(x, y)).copied(),
             Some(0x0000_FFFF),
             "buffer-form draw must fill ({x},{y}) cyan"
         );
@@ -877,7 +886,7 @@ fn test_d3d9_buffer_form_draw_indexed_primitive() {
         (3, 2),
     ] {
         assert_eq!(
-            back.get(idx(x, y)).copied(),
+            backbuffer.get(pixel_index(x, y)).copied(),
             Some(0),
             "outside the triangle at ({x},{y}) stays cleared"
         );

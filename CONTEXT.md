@@ -13,4 +13,6 @@ Glossary only. No implementation detail, no spec, no scratch pad.
 | **Allocation** | Any host heap `malloc`/`Vec` grow/`Arc` alloc/`HashMap` resize after steady state (after first `Publish` + `generation` stabilize). |
 | **Copy** | Any `memcpy`/`copy_from_slice`/padded repack that duplicates pixel bytes outside `Paint`. `Publish` moves must be swaps, not copies. |
 | **Vblank coalescing** | Latest-wins per-HWND queue where multiple `Publish`es between two `Present`s collapse into one `Frame` via region union (Q5/C). |
+| **Inner loop** | Edit → build → test cycle, always in the debug profile (`target/debug/wie`, `run-micro-suite.sh --debug`). Release is reserved for perf measurement and the final gate. |
+| **Parallel sweep** | `run-micro-suite.sh all --debug -j N`: every micro-exe runs concurrently in its own temp bottle. The default way to run micro-exes; serial runs only for single-exe debugging. |
 | **Direct register hand-off** | Block-to-block keeps live guest GPRs/`rflags` in native regs (`x19–x28`/`x14`); `JitCtx` spills only on dispatcher miss/host stop/SMC (Q8/C). |

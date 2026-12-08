@@ -14,9 +14,9 @@ LDFLAGS  := -nostdlib -Wl,--subsystem,console -Wl,--entry,entry
 # Ordinary CRT-linked apps (independent-style): full toolchain defaults.
 CRT_CFLAGS := -O2
 
-.PHONY: all clean heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths sib_copy mt_contention mt_worker_fault mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child mbwc_lasterror istextunicode
+.PHONY: all clean heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths sib_copy mt_contention mt_worker_fault mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench
 
-all: heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths mt_contention mt_worker_fault mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child mbwc_lasterror istextunicode
+all: heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths mt_contention mt_worker_fault mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -50,6 +50,10 @@ sib_copy: $(OUT)/sib_copy.exe
 mt_contention: $(OUT)/mt_contention.exe
 mt_atomics: $(OUT)/mt_atomics.exe
 mt_cas128: $(OUT)/mt_cas128.exe
+cpu_rare_int: $(OUT)/cpu_rare_int.exe
+cpu_rare_sys: $(OUT)/cpu_rare_sys.exe
+cpu_rare_x87: $(OUT)/cpu_rare_x87.exe
+cpu_rare_simd: $(OUT)/cpu_rare_simd.exe
 mt_worker_fault: $(OUT)/mt_worker_fault.exe
 console_hello: $(OUT)/console_hello.exe
 console_cells: $(OUT)/console_cells.exe
@@ -202,6 +206,27 @@ $(OUT)/mt_cas128.exe: mt_cas128/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
 
+# Rarer instruction forms, checked against written-out results. Loops stay loops
+# (no `memset` call to link) and scalar code is not vectorised into the forms
+# under test.
+RARE_CFLAGS := $(CFLAGS) -fno-tree-loop-distribute-patterns -fno-tree-vectorize
+
+$(OUT)/cpu_rare_int.exe: cpu_rare_int/main.c | $(OUT)
+	$(MINGW_CC) $(RARE_CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/cpu_rare_sys.exe: cpu_rare_sys/main.c | $(OUT)
+	$(MINGW_CC) $(RARE_CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/cpu_rare_x87.exe: cpu_rare_x87/main.c | $(OUT)
+	$(MINGW_CC) $(RARE_CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/cpu_rare_simd.exe: cpu_rare_simd/main.c | $(OUT)
+	$(MINGW_CC) $(RARE_CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
 # A worker dies on an invalid access while the primary exits 0 (the false green
 # `trace.rs` now reports as a RuntimeStop).
 $(OUT)/mt_worker_fault.exe: mt_worker_fault/main.c | $(OUT)
@@ -274,7 +299,13 @@ DLL_TEST_EXES := \
   $(OUT)/dll_ordinal.exe \
   $(OUT)/dll_refcount.exe \
   $(OUT)/dll_multi_dll.exe \
-  $(OUT)/dll_static_import.exe
+  $(OUT)/dll_static_import.exe \
+  $(OUT)/dll_runtime_crt.exe \
+  $(OUT)/dll_lifecycle.exe \
+  $(OUT)/dll_lifecycle_worker.exe \
+  $(OUT)/dll_pthread_notify.exe \
+  $(OUT)/mt_worker_exit.exe \
+  $(OUT)/mt_worker_exit_wait.exe
 
 dll_tests: $(DLL_BASIC_OBJS) $(DLL_ORDINAL_OBJS) $(DLL_MATH_OBJS) $(DLL_STATIC_OBJS) $(DLL_TEST_EXES)
 
@@ -310,6 +341,56 @@ $(OUT)/dll_multi_dll.exe: dll_tests/multi_dll/main.c $(OUT)/dll_basic_funcs.dll 
 	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
 
+$(OUT)/dll_crt_funcs.dll: dll_tests/runtime_crt/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -o $@ $<
+	@echo "built $@"
+
+$(OUT)/dll_runtime_crt.exe: dll_tests/runtime_crt/main.c $(OUT)/dll_crt_funcs.dll | $(OUT)
+	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_notify_funcs.dll: dll_tests/lifecycle/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -nostdlib -Wl,--entry,DllMain -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_quiet_funcs.dll: dll_tests/lifecycle/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -DQUIET -nostdlib -Wl,--entry,DllMain -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_refuses_funcs.dll: dll_tests/lifecycle/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -DFAILS -nostdlib -Wl,--entry,DllMain -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_exits_funcs.dll: dll_tests/lifecycle/dll.c | $(OUT)
+	$(MINGW_CC) $(DLL_CFLAGS) -DEXITS -nostdlib -Wl,--entry,DllMain -o $@ $< -lkernel32
+	@echo "built $@"
+
+LIFECYCLE_DLLS := $(addprefix $(OUT)/dll_,$(addsuffix _funcs.dll,notify quiet refuses exits crt))
+
+$(OUT)/dll_lifecycle.exe: dll_tests/lifecycle/main.c $(LIFECYCLE_DLLS) | $(OUT)
+	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_lifecycle_worker.exe: dll_tests/lifecycle/main.c $(LIFECYCLE_DLLS) | $(OUT)
+	$(MINGW_CC) $(DLL_EXE_CFLAGS) -DWORKER_EXITS $(DLL_EXE_LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/dll_pthread_notify.exe: dll_tests/pthread_notify/main.c $(OUT)/dll_notify_funcs.dll | $(OUT)
+	$(MINGW_CC) $(DLL_EXE_CFLAGS) $(DLL_EXE_LDFLAGS) -o $@ $< -Wl,-Bdynamic -lpthread -lkernel32
+	@echo "built $@"
+
+# A worker's ExitProcess ends the process with its code, whatever the main
+# thread is doing.
+MT_EXIT_CFLAGS := -O2 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -nostdlib -Wl,--subsystem,console -Wl,--entry,entry
+
+$(OUT)/mt_worker_exit.exe: mt_worker_exit/main.c | $(OUT)
+	$(MINGW_CC) $(MT_EXIT_CFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/mt_worker_exit_wait.exe: mt_worker_exit/main.c | $(OUT)
+	$(MINGW_CC) $(MT_EXIT_CFLAGS) -DWAITS -o $@ $< -lkernel32
+	@echo "built $@"
+
 # Static-import test: the exe links an import lib (dlltool from a .def), so its
 # IAT statically imports `add` — resolved by WIE's pass-2 guest-DLL loader at
 # process init, with no LoadLibrary/GetProcAddress in guest code. The DLL entry
@@ -334,7 +415,9 @@ $(OUT)/ucrt_coverage.exe: ucrt_coverage/main.c | $(OUT)
 	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
 	@echo "built $@"
 
-gui_exes: $(OUT)/gui_blit.exe $(OUT)/gui_menu.exe $(OUT)/gui_text.exe $(OUT)/gui_control.exe $(OUT)/gui_edit.exe $(OUT)/gui_dialog.exe $(OUT)/gui_d3d9.exe $(OUT)/gui_demo.exe
+gui_d3d9_bench: $(OUT)/gui_d3d9_bench.exe
+
+gui_exes: $(OUT)/gui_blit.exe $(OUT)/gui_menu.exe $(OUT)/gui_text.exe $(OUT)/gui_control.exe $(OUT)/gui_edit.exe $(OUT)/gui_dialog.exe $(OUT)/gui_d3d9.exe $(OUT)/gui_d3d9_tex.exe $(OUT)/gui_d3d9_depth.exe $(OUT)/gui_d3d9_shader.exe $(OUT)/gui_demo.exe
 
 GUI_CFLAGS   := -O1 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables
 GUI_LDFLAGS  := -nostdlib -Wl,--subsystem,windows -Wl,--entry,entry
@@ -384,6 +467,34 @@ $(OUT)/gui_d3d9.exe: gui_d3d9/main.c | $(OUT)
 	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
 	@echo "built $@"
 
+# Phase-3 GPU-path fixtures: fixed-function draws only (textured/blended/alpha-
+# tested quads, and depth-tested triangles), so `WIE_D3D9=gpu` renders them
+# entirely on the GPU instead of falling back for a shader draw.
+$(OUT)/gui_d3d9_tex.exe: gui_d3d9_tex/main.c | $(OUT)
+	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
+	@echo "built $@"
+
+$(OUT)/gui_d3d9_depth.exe: gui_d3d9_depth/main.c | $(OUT)
+	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
+	@echo "built $@"
+
+# The programmable fixture: a vs_2_0 + three ps_2_0 shaders shipped as
+# pre-assembled bytecode arrays (there is no d3dx/fxc for the mingw guests), so
+# `WIE_D3D9=gpu` has to translate the bytecode to WGSL instead of falling back.
+$(OUT)/gui_d3d9_shader.exe: gui_d3d9_shader/main.c | $(OUT)
+	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
+	@echo "built $@"
+
+# Draw-throughput fixture: in `all` so it builds with everything else, but not a
+# correctness oracle — it renders a window in a bare loop and asserts nothing, so
+# the suite skips running it. Time it by hand:
+#   make -C micro-exes gui_d3d9_bench
+#   WIE_D3D9=gpu WIE_D3D9_BENCH_FRAMES=300 ./target/release/wie run \
+#       --screenshot /tmp/b.bmp micro-exes/out/gui_d3d9_bench.exe
+$(OUT)/gui_d3d9_bench.exe: gui_d3d9_bench/main.c | $(OUT)
+	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS) -ld3d9
+	@echo "built $@"
+
 # Version API (version.dll): the RT_VERSION resource comes from windres.
 $(OUT)/version_query_res.o: version_query/version.rc | $(OUT)
 	$(WINDRES) version_query/version.rc -o $@
@@ -393,17 +504,13 @@ $(OUT)/version_query.exe: version_query/main.c $(OUT)/version_query_res.o | $(OU
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ version_query/main.c $(OUT)/version_query_res.o -lkernel32 -lversion
 	@echo "built $@"
 
-# Crypto (CRYPT32.dll): CryptAcquireContext / CryptGenRandom / hash round-trip.
+# CryptoAPI CSP (ADVAPI32.dll): CryptAcquireContext / CryptGenRandom / hashing.
 #
-# The legacy CryptoAPI functions live in advapi32.dll on real Windows, but WIE
-# routes them under crypt32.dll (see dispatch_crypt32). A .def-built import lib
-# re-binds them to crypt32.dll so the PE imports match WIE's dispatch table.
-$(OUT)/libcrypt32api.a: crypt_hash/crypt32api.def | $(OUT)
-	$(DLLTOOL) -d crypt_hash/crypt32api.def -l $@ -D crypt32.dll
-	@echo "built $@"
-
-$(OUT)/crypt_hash.exe: crypt_hash/main.c $(OUT)/libcrypt32api.a | $(OUT)
-	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -L$(OUT) -lcrypt32api
+# `CryptAcquireContextA/W`, `CryptGenRandom` and the hash calls are advapi32.dll
+# exports on Windows (Wine's crypt32.dll only forwards `CryptAcquireContextU`),
+# so the micro imports them from advapi32 like any real program.
+$(OUT)/crypt_hash.exe: crypt_hash/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -ladvapi32
 	@echo "built $@"
 
 # Setup API (SETUPAPI.dll + CFGMGR32.dll): empty device enumeration.

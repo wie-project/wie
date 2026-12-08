@@ -1051,8 +1051,13 @@ mod lock_split_tests {
     /// not in `compile_from_kind_shared`, so a direct call would pair my spans
     /// against a zero.
     #[test]
-    #[ignore = "runtime profile env knob removed"]
     fn one_compile_hold_is_inside_compile_us() {
+        // SAFETY: this test owns its process (nextest runs one per test), so no
+        // other thread observes the environment and the gate is read once.
+        #[expect(unsafe_code, reason = "setting an env var is unsafe in edition 2024")]
+        unsafe {
+            std::env::set_var("WIE_RUNTIME_PROFILE", "1");
+        }
         let mut cpu = super::super::JitCpu::open_x86_64();
         const BASE: u64 = 0x10d0_0000;
         cpu.virtual_alloc(

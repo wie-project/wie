@@ -103,13 +103,13 @@ fn test_get_stock_object_white_brush() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
-    let r = gdi32::handle_get_stock_object(&mut HandlerContext::new(
+    let stock_object_result = gdi32::handle_get_stock_object(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetStockObject(WHITE_BRUSH)");
-    assert!(r.return_value != 0);
+    assert!(stock_object_result.return_value != 0);
 }
 
 #[test]
@@ -167,13 +167,13 @@ fn test_get_object_w_size_query_returns_bitmap_size_and_buffer_is_filled() {
 
 /// Create a memory DC and return its HDC through the real handler.
 fn create_memory_dc(engine: &mut IcedCpu, state: &mut WinApiState) -> u64 {
-    let r = crate::gdi32::handle_create_compatible_dc(&mut HandlerContext::new(
+    let create_dc_result = crate::gdi32::handle_create_compatible_dc(&mut HandlerContext::new(
         engine,
         test_environment(),
         state,
     ))
     .expect("CreateCompatibleDC must succeed");
-    r.return_value
+    create_dc_result.return_value
 }
 
 /// Read `len` guest bytes at `addr` into a Vec (avoids slice-typed buffers).
@@ -192,13 +192,13 @@ fn test_get_text_metrics_a_writes_textmetrica_byte_layout() {
     let hdc = create_memory_dc(&mut engine, &mut state);
     let metrics_va = 0x4000_u64;
     write_regs(&mut engine, hdc, metrics_va, 0, 0, 0);
-    let r = crate::gdi32::handle_get_text_metrics_a(&mut HandlerContext::new(
+    let text_metrics_result = crate::gdi32::handle_get_text_metrics_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetTextMetricsA must dispatch");
-    assert_eq!(r.return_value, 1);
+    assert_eq!(text_metrics_result.return_value, 1);
 
     let bytes = read_guest_bytes(&mut engine, metrics_va, 56);
     let height = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -222,13 +222,13 @@ fn test_get_text_metrics_w_writes_textmetricw_byte_layout() {
     let hdc = create_memory_dc(&mut engine, &mut state);
     let metrics_va = 0x4000_u64;
     write_regs(&mut engine, hdc, metrics_va, 0, 0, 0);
-    let r = crate::gdi32::handle_get_text_metrics_w(&mut HandlerContext::new(
+    let text_metrics_result = crate::gdi32::handle_get_text_metrics_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("GetTextMetricsW must dispatch");
-    assert_eq!(r.return_value, 1);
+    assert_eq!(text_metrics_result.return_value, 1);
 
     let bytes = read_guest_bytes(&mut engine, metrics_va, 60);
     let height = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -421,23 +421,27 @@ fn test_set_dib_bits_to_device_publishes_to_window_surface() {
     assert_ne!(hdc, 0, "GetDC returns a window DC");
 
     // 4×4 top-down 32-bpp source at 0x5000, BITMAPINFO header at 0x6000.
-    let src_px = |row: u32, col: u32| -> u32 {
+    let pack_pixel = |row: u32, col: u32| -> u32 {
         0xFF00_0000 | (row << 16) | (col << 8) // BGRA: B=0, G=col, R=row, A=0xFF
     };
-    let mut src = Vec::new();
+    let mut source_pixels = Vec::new();
     for row in 0..4_u32 {
         for col in 0..4_u32 {
-            src.extend_from_slice(&src_px(row, col).to_le_bytes());
+            source_pixels.extend_from_slice(&pack_pixel(row, col).to_le_bytes());
         }
     }
-    engine.mem_write(0x5000, &src).expect("write source pixels");
-    let mut bmi = [0_u8; 40];
-    bmi[0..4].copy_from_slice(&40_u32.to_le_bytes()); // biSize
-    bmi[4..8].copy_from_slice(&4_i32.to_le_bytes()); // biWidth
-    bmi[8..12].copy_from_slice(&(-4_i32).to_le_bytes()); // biHeight (top-down)
-    bmi[12..14].copy_from_slice(&1_u16.to_le_bytes()); // biPlanes
-    bmi[14..16].copy_from_slice(&32_u16.to_le_bytes()); // biBitCount
-    engine.mem_write(0x6000, &bmi).expect("write BITMAPINFO");
+    engine
+        .mem_write(0x5000, &source_pixels)
+        .expect("write source pixels");
+    let mut bitmap_info_bytes = [0_u8; 40];
+    bitmap_info_bytes[0..4].copy_from_slice(&40_u32.to_le_bytes()); // biSize
+    bitmap_info_bytes[4..8].copy_from_slice(&4_i32.to_le_bytes()); // biWidth
+    bitmap_info_bytes[8..12].copy_from_slice(&(-4_i32).to_le_bytes()); // biHeight (top-down)
+    bitmap_info_bytes[12..14].copy_from_slice(&1_u16.to_le_bytes()); // biPlanes
+    bitmap_info_bytes[14..16].copy_from_slice(&32_u16.to_le_bytes()); // biBitCount
+    engine
+        .mem_write(0x6000, &bitmap_info_bytes)
+        .expect("write BITMAPINFO");
 
     // SetDIBitsToDevice(hdc, 0, 0, w=4, h=4, 0, 0, StartScan=0, cLines=4,
     //                  lpvBits=0x5000, lpbmi=0x6000, ColorUse=0).
@@ -466,33 +470,36 @@ fn test_set_dib_bits_to_device_publishes_to_window_surface() {
     engine
         .mem_write(STACK_TOP + 0x60, &0_u32.to_le_bytes())
         .ok(); // ColorUse
-    let r = gdi32::handle_set_dib_bits_to_device(&mut HandlerContext::new(
+    let set_dib_bits_result = gdi32::handle_set_dib_bits_to_device(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("SetDIBitsToDevice");
-    assert_eq!(r.return_value, 4, "reports cLines scan lines");
+    assert_eq!(
+        set_dib_bits_result.return_value, 4,
+        "reports cLines scan lines"
+    );
 
     // A surface exists for the top-level window, the blit landed, and a
     // deferred publish was registered.
-    let hwnd_h = crate::handles::Hwnd::from(hwnd);
-    let surf = state
+    let window_handle = crate::handles::Hwnd::from(hwnd);
+    let surface = state
         .present()
         .surfaces
-        .get(&hwnd_h)
+        .get(&window_handle)
         .expect("window present surface exists");
-    assert_eq!(surf.width, 320, "surface width");
-    assert_eq!(surf.height, 240, "surface height");
-    assert_eq!(surf.pixels[0], 0x0000_0000, "row0 col0 (R=0,G=0)");
-    assert_eq!(surf.pixels[1], 0x0000_0100, "row0 col1 (G=1)");
+    assert_eq!(surface.width, 320, "surface width");
+    assert_eq!(surface.height, 240, "surface height");
+    assert_eq!(surface.pixels[0], 0x0000_0000, "row0 col0 (R=0,G=0)");
+    assert_eq!(surface.pixels[1], 0x0000_0100, "row0 col1 (G=1)");
     assert_eq!(
-        surf.pixels[320], 0x0001_0000,
+        surface.pixels[320], 0x0001_0000,
         "row1 col0 (R=1) (row stride = 320)"
     );
-    let _ = surf;
+    let _ = surface;
     assert!(
-        state.present().pending_publishes.contains(&hwnd_h),
+        state.present().pending_publishes.contains(&window_handle),
         "SetDIBitsToDevice defers a publish for the window"
     );
     assert!(
@@ -527,13 +534,16 @@ fn test_set_dib_bits_to_device_to_memory_dc_does_not_publish() {
     engine
         .mem_write(STACK_TOP + 0x50, &0x5000_u64.to_le_bytes())
         .ok(); // lpvBits
-    let r = gdi32::handle_set_dib_bits_to_device(&mut HandlerContext::new(
+    let set_dib_bits_result = gdi32::handle_set_dib_bits_to_device(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("SetDIBitsToDevice");
-    assert_eq!(r.return_value, 64, "reports cLines scan lines");
+    assert_eq!(
+        set_dib_bits_result.return_value, 64,
+        "reports cLines scan lines"
+    );
     assert!(
         state.present().pending_publishes.is_empty(),
         "no publish for a non-window DC"

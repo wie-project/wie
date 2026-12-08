@@ -39,32 +39,6 @@ wie-pe = { path = "../wie-pe" }
 # the edge itself is a policy decision recorded in `EXPECTED_EDGES`).
 wie-runtime = { path = "../wie-runtime" }
 
-# The windowed macOS presenter and the native panel bridges, behind ONE
-# feature that is ON by default: `cargo build -p wie-cli` links AppKit and
-# runs `--gui` like it always has. The opt-out is the headless build
-# (`cargo build -p wie-cli --release --no-default-features`): it drops the
-# AppKit/QuartzCore/Metal/Carbon chain from the link line (otool -L: 16
-# frameworks → 3), which dyld would otherwise load eagerly on every spawn —
-# the spawn-tax item in docs/perf-backlog.md §1 (measured: ~1 ms per spawn on
-# this macOS 26 build, where dyld already preloads ~600 images — Metal
-# included — into every process, so the GUI link only uniquely added ~40).
-# Perf sweeps and CI that care about the last millisecond build headless;
-# everything else builds with the default.
-[features]
-default = ["gui"]
-gui = [
-    "dep:winit",
-    "dep:muda",
-    "dep:rfd",
-    "dep:objc2",
-    "dep:objc2-app-kit",
-    "dep:objc2-foundation",
-    "dep:wgpu",
-    "dep:pollster",
-    "dep:bytemuck",
-    "dep:png",
-]
-
 # macOS application menu bar (guest window menu -> top bar). muda is a safe
 # wrapper over AppKit — no hand-written objc2 lives in this crate anymore.
 # macOS-only dep: muda 0.19.3 with default-features disabled has no Linux
@@ -72,30 +46,28 @@ gui = [
 # so gating keeps non-macOS builds clean. Its internal objc2 0.6.x line is
 # separate from winit's 0.5.2 and muda does not re-export objc2 types.
 #
-# wgpu (Metal backend) + pollster power the P4a present path (present_wgpu.rs).
-# macOS-only policy: the "metal" feature is a no-op on non-Apple targets, so
-# like muda these are target-gated to keep non-macOS builds clean. pollster
-# blocks on the async adapter/device requests (no runtime in wie-cli). bytemuck
-# provides the u32→u8 pixel-buffer view for write_texture (wgpu 30 removed its
-# own `util::cast_slice`; bytemuck is wgpu's own replacement and already in the
-# tree as a wgpu dependency).
+# There is no GPU dependency here on purpose: the guest renderers draw through
+# `safe-metal` inside `wie-winapi`, and this crate only ever hands an
+# `IOSurface` to Core Animation. A GPU frame arrives as one of those surfaces
+# ([`wie_runtime::host::SurfaceFrame::gpu`]), so the presenter needs no device,
+# no queue and no graphics API of its own.
 [target.'cfg(target_os = "macos")'.dependencies]
 # winit 0.30 selects exactly one platform backend behind a cargo feature.
 # default-features are the X11/Wayland backends (Linux-only) — enabling them
 # would pull x11-dl, wayland-*, sctk, calloop into the feature graph and
 # lockfile. The macOS backend, by contrast, is UNCONDITIONAL (not a feature),
-# so `["rwh_06"]` — which is only the raw-window-handle version wgpu needs to
-# build a surface from winit's Window — is enough here and nowhere else.
+# so `["rwh_06"]` — the raw-window-handle version this crate's AppKit bridges
+# take a window through — is enough here and nowhere else.
 # That is exactly why this entry must be target-gated rather than shared:
 # off-Apple, winit 0.30 finds no platform feature and fails its own build
 #     error: The platform you're compiling for is not supported by winit
 # The gate keeps it out of the non-Apple dependency graph entirely.
-winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }
-muda = { version = "0.19.3", optional = true, default-features = false, features = [] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+muda = { version = "0.19.3", default-features = false, features = [] }
 # Native alerts for MessageBoxA/W. default-features off: the defaults are
 # Linux-only extras (wayland + xdg-portal) that only pollute the lockfile and
 # feature graph; the macOS backend (objc2-app-kit + block2) is unconditional.
-rfd = { version = "0.17", optional = true, default-features = false }
+rfd = { version = "0.17", default-features = false }
 # Guest z-order mirroring: winit 0.30 exposes no window-ordering API, so the
 # Frame handler calls AppKit's NSWindow orderFront directly on the winit
 # window's NSView (see `order_window_front` in gui/app.rs). Already a
@@ -128,9 +100,41 @@ rfd = { version = "0.17", optional = true, default-features = false }
 # RT_GROUP_ICON (`setApplicationIconImage:`) — the AppKit API for that chrome.
 # The feature is already on transitively (winit 0.30 lists it); naming it here
 # keeps this crate's direct edge explicit and does not add a package.
-objc2-app-kit = { version = "0.2", optional = true, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile"] }
-objc2 = { version = "0.5", optional = true, default-features = false, features = ["std", "alloc"] }
-objc2-foundation = { version = "0.2", optional = true, default-features = false, features = [
+# `objc2-quartz-core` (not a feature flag of ours — it turns on NSView's
+# `layer`/`setLayer` accessors, which is how the IOSurface presenter in
+# `gui/present_layer.rs` reaches the view's CALayer).
+objc2-app-kit = { version = "0.2", features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "objc2-quartz-core"] }
+# Core Animation for the IOSurface present path (`gui/present_layer.rs`): the
+# CALayer whose `contents` is the guest frame, plus CATransaction to publish it
+# without an implicit animation. Already in Cargo.lock at 0.2.2 through
+# objc2-app-kit 0.2 — the same objc2 0.5 line, so NSView::layer() hands back
+# exactly this CALayer type.
+objc2-quartz-core = { version = "0.2", features = ["CALayer", "CATransaction"] }
+# IOSurface: the CPU-written pixel buffer the layer shows instead of a Metal
+# drawable. Only the C bindings are used (IOSurfaceRef: create, lock/unlock,
+# bytes-per-row), so the `objc2` feature stays OFF and no second objc2 major
+# enters the type system — the surface reaches the 0.5-family CALayer as a raw
+# `contents` pointer.
+objc2-io-surface = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "libc",
+    "IOSurfaceRef",
+    "IOSurfaceTypes",
+    "objc2-core-foundation",
+] }
+# The CoreFoundation half of IOSurfaceCreate's property dictionary (CFNumber /
+# CFString / CFDictionary) that objc2-io-surface's bindings take. Its `objc2`
+# feature is off for the same reason.
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2 = { version = "0.5", default-features = false, features = ["std", "alloc"] }
+objc2-foundation = { version = "0.2", default-features = false, features = [
     "dispatch",
     "NSDictionary",
     "NSGeometry",
@@ -139,12 +143,9 @@ objc2-foundation = { version = "0.2", optional = true, default-features = false,
     "NSThread",
     "NSValue",
 ] }
-wgpu = { version = "30", optional = true, default-features = false, features = ["metal", "wgsl"] }
-pollster = { version = "1.0", optional = true }
-bytemuck = { version = "1", optional = true }
 # PNG decode for the executable's own icon (gui/identity.rs): Windows icons
 # above 48 px ship a PNG-compressed RT_ICON entry, and wie-pe hands that payload
 # through undecoded so the shared PE crate needs no inflate implementation.
 # Already in Cargo.lock at this exact version — muda 0.19.3 (also macOS-only)
 # depends on it — so this edge adds no package and no new download.
-png = { version = "0.18", optional = true }
+png = "0.18"

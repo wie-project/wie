@@ -195,8 +195,8 @@ thread_local! {
 fn decode_slot_index(rip: u64) -> usize {
     // Fold in high and mid bits so nearby RIPs (single-instruction advance)
     // spread across the cache instead of colliding on the same slot.
-    let x = rip ^ (rip >> 12) ^ (rip >> 28);
-    (x as usize) & (DECODE_CACHE_SLOTS - 1)
+    let hash = rip ^ (rip >> 12) ^ (rip >> 28);
+    (hash as usize) & (DECODE_CACHE_SLOTS - 1)
 }
 
 /// Look up (or fill) a cached iced decode at `rip`. Returns `(instruction, length)`.

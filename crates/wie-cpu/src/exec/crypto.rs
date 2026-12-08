@@ -52,10 +52,10 @@ const INV_SBOX: [u8; 256] = [
 ];
 
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-    let mut p = 0_u8;
+    let mut product = 0_u8;
     for _ in 0..8 {
         if b & 1 != 0 {
-            p ^= a;
+            product ^= a;
         }
         let hi = a & 0x80;
         a <<= 1;
@@ -64,47 +64,47 @@ fn gf_mul(mut a: u8, mut b: u8) -> u8 {
         }
         b >>= 1;
     }
-    p
+    product
 }
 
-fn shift_rows(s: [u8; 16]) -> [u8; 16] {
+fn shift_rows(state: [u8; 16]) -> [u8; 16] {
     [
-        s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12], s[1],
-        s[6], s[11],
+        state[0], state[5], state[10], state[15], state[4], state[9], state[14], state[3],
+        state[8], state[13], state[2], state[7], state[12], state[1], state[6], state[11],
     ]
 }
 
-fn inv_shift_rows(s: [u8; 16]) -> [u8; 16] {
+fn inv_shift_rows(state: [u8; 16]) -> [u8; 16] {
     [
-        s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12], s[9],
-        s[6], s[3],
+        state[0], state[13], state[10], state[7], state[4], state[1], state[14], state[11],
+        state[8], state[5], state[2], state[15], state[12], state[9], state[6], state[3],
     ]
 }
 
-fn mix_columns(s: [u8; 16]) -> [u8; 16] {
-    let mut out = [0_u8; 16];
-    for c in 0..4 {
-        let i = c * 4;
-        let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-        out[i] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
-        out[i + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
-        out[i + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
-        out[i + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
+fn mix_columns(state: [u8; 16]) -> [u8; 16] {
+    let mut mixed = [0_u8; 16];
+    for column in 0..4 {
+        let i = column * 4;
+        let (a0, a1, a2, a3) = (state[i], state[i + 1], state[i + 2], state[i + 3]);
+        mixed[i] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
+        mixed[i + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
+        mixed[i + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
+        mixed[i + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
     }
-    out
+    mixed
 }
 
-fn inv_mix_columns(s: [u8; 16]) -> [u8; 16] {
-    let mut out = [0_u8; 16];
-    for c in 0..4 {
-        let i = c * 4;
-        let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-        out[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
-        out[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
-        out[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
-        out[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+fn inv_mix_columns(state: [u8; 16]) -> [u8; 16] {
+    let mut mixed = [0_u8; 16];
+    for column in 0..4 {
+        let i = column * 4;
+        let (a0, a1, a2, a3) = (state[i], state[i + 1], state[i + 2], state[i + 3]);
+        mixed[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+        mixed[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+        mixed[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+        mixed[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
     }
-    out
+    mixed
 }
 
 fn sub_word(w: u32) -> u32 {
@@ -161,15 +161,15 @@ pub(super) fn try_exec(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let mut b = shift_rows(state.to_le_bytes());
-            for x in &mut b {
+            let mut state_bytes = shift_rows(state.to_le_bytes());
+            for x in &mut state_bytes {
                 *x = SBOX[usize::from(*x)];
             }
             if instr.mnemonic() == M::Aesenc {
-                b = mix_columns(b);
+                state_bytes = mix_columns(state_bytes);
             }
-            let out = u128::from_le_bytes(b) ^ key;
-            write_sse_op(mem, regs, instr, 0, out, XMM_BYTES, false)
+            let packed = u128::from_le_bytes(state_bytes) ^ key;
+            write_sse_op(mem, regs, instr, 0, packed, XMM_BYTES, false)
         }
         M::Aesdec | M::Aesdeclast => {
             let state = match read_sse_op(mem, regs, instr, 0, XMM_BYTES) {
@@ -180,15 +180,15 @@ pub(super) fn try_exec(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let mut b = inv_shift_rows(state.to_le_bytes());
-            for x in &mut b {
+            let mut state_bytes = inv_shift_rows(state.to_le_bytes());
+            for x in &mut state_bytes {
                 *x = INV_SBOX[usize::from(*x)];
             }
             if instr.mnemonic() == M::Aesdec {
-                b = inv_mix_columns(b);
+                state_bytes = inv_mix_columns(state_bytes);
             }
-            let out = u128::from_le_bytes(b) ^ key;
-            write_sse_op(mem, regs, instr, 0, out, XMM_BYTES, false)
+            let packed = u128::from_le_bytes(state_bytes) ^ key;
+            write_sse_op(mem, regs, instr, 0, packed, XMM_BYTES, false)
         }
         M::Aesimc => {
             let src = match read_sse_op(mem, regs, instr, 1, XMM_BYTES) {
@@ -204,11 +204,11 @@ pub(super) fn try_exec(
                 Err(e) => return Some(Err(e)),
             };
             let rcon = u32::from(instr.immediate8());
-            let w = as_u32x4(src);
-            let s1 = sub_word(w[1]);
-            let s3 = sub_word(w[3]);
-            let out = from_u32x4([s1, s1.rotate_right(8) ^ rcon, s3, s3.rotate_right(8) ^ rcon]);
-            write_sse_op(mem, regs, instr, 0, out, XMM_BYTES, false)
+            let words = as_u32x4(src);
+            let s1 = sub_word(words[1]);
+            let s3 = sub_word(words[3]);
+            let packed = from_u32x4([s1, s1.rotate_right(8) ^ rcon, s3, s3.rotate_right(8) ^ rcon]);
+            write_sse_op(mem, regs, instr, 0, packed, XMM_BYTES, false)
         }
         M::Pclmulqdq => {
             let a = match read_sse_op(mem, regs, instr, 0, XMM_BYTES) {
@@ -241,16 +241,16 @@ pub(super) fn try_exec(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let d = as_u32x4(dst);
-            let s = as_u32x4(src);
+            let dst_words = as_u32x4(dst);
+            let src_words = as_u32x4(src);
             let sig0 = |x: u32| x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
-            let out = from_u32x4([
-                d[0].wrapping_add(sig0(d[1])),
-                d[1].wrapping_add(sig0(d[2])),
-                d[2].wrapping_add(sig0(d[3])),
-                d[3].wrapping_add(sig0(s[0])),
+            let packed = from_u32x4([
+                dst_words[0].wrapping_add(sig0(dst_words[1])),
+                dst_words[1].wrapping_add(sig0(dst_words[2])),
+                dst_words[2].wrapping_add(sig0(dst_words[3])),
+                dst_words[3].wrapping_add(sig0(src_words[0])),
             ]);
-            write_sse_op(mem, regs, instr, 0, out, XMM_BYTES, false)
+            write_sse_op(mem, regs, instr, 0, packed, XMM_BYTES, false)
         }
         M::Sha256msg2 => {
             let dst = match read_sse_op(mem, regs, instr, 0, XMM_BYTES) {
@@ -261,13 +261,13 @@ pub(super) fn try_exec(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let d = as_u32x4(dst);
-            let s = as_u32x4(src);
+            let dst_words = as_u32x4(dst);
+            let src_words = as_u32x4(src);
             let sig1 = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
-            let w0 = d[0].wrapping_add(sig1(s[2]));
-            let w1 = d[1].wrapping_add(sig1(s[3]));
-            let w2 = d[2].wrapping_add(sig1(w0));
-            let w3 = d[3].wrapping_add(sig1(w1));
+            let w0 = dst_words[0].wrapping_add(sig1(src_words[2]));
+            let w1 = dst_words[1].wrapping_add(sig1(src_words[3]));
+            let w2 = dst_words[2].wrapping_add(sig1(w0));
+            let w3 = dst_words[3].wrapping_add(sig1(w1));
             write_sse_op(
                 mem,
                 regs,
@@ -288,11 +288,13 @@ pub(super) fn try_exec(
                 Err(e) => return Some(Err(e)),
             };
             let wk = as_u32x4(regs.xmm_at(0));
-            let d = as_u32x4(dst);
-            let s = as_u32x4(src);
+            let dst_words = as_u32x4(dst);
+            let src_words = as_u32x4(src);
             // Intel SDM layout: src = [F, E, B, A], dst = [H, G, D, C] (lane 3..0).
-            let (mut a, mut b, mut c, mut d_v) = (s[3], s[2], d[3], d[2]);
-            let (mut e, mut f, mut g, mut h) = (s[1], s[0], d[1], d[0]);
+            let (mut a, mut b, mut c, mut d_v) =
+                (src_words[3], src_words[2], dst_words[3], dst_words[2]);
+            let (mut e, mut f, mut g, mut h) =
+                (src_words[1], src_words[0], dst_words[1], dst_words[0]);
             let ch = |x: u32, y: u32, z: u32| (x & y) ^ (!x & z);
             let maj = |x: u32, y: u32, z: u32| (x & y) ^ (x & z) ^ (y & z);
             let s0 = |x: u32| x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22);
@@ -331,10 +333,10 @@ pub(super) fn try_exec(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let d = as_u32x4(dst);
-            let mut s = as_u32x4(src);
-            s[3] = s[3].wrapping_add(d[3].rotate_left(30));
-            write_sse_op(mem, regs, instr, 0, from_u32x4(s), XMM_BYTES, false)
+            let dst_words = as_u32x4(dst);
+            let mut src_words = as_u32x4(src);
+            src_words[3] = src_words[3].wrapping_add(dst_words[3].rotate_left(30));
+            write_sse_op(mem, regs, instr, 0, from_u32x4(src_words), XMM_BYTES, false)
         }
         M::Sha1msg1 => {
             let dst = match read_sse_op(mem, regs, instr, 0, XMM_BYTES) {
@@ -345,10 +347,15 @@ pub(super) fn try_exec(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let d = as_u32x4(dst);
-            let s = as_u32x4(src);
-            let out = from_u32x4([d[0] ^ s[2], d[1] ^ s[3], d[2] ^ d[0], d[3] ^ d[1]]);
-            write_sse_op(mem, regs, instr, 0, out, XMM_BYTES, false)
+            let dst_words = as_u32x4(dst);
+            let src_words = as_u32x4(src);
+            let packed = from_u32x4([
+                dst_words[0] ^ src_words[2],
+                dst_words[1] ^ src_words[3],
+                dst_words[2] ^ dst_words[0],
+                dst_words[3] ^ dst_words[1],
+            ]);
+            write_sse_op(mem, regs, instr, 0, packed, XMM_BYTES, false)
         }
         M::Sha1msg2 => {
             let dst = match read_sse_op(mem, regs, instr, 0, XMM_BYTES) {
@@ -359,12 +366,12 @@ pub(super) fn try_exec(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let d = as_u32x4(dst);
-            let s = as_u32x4(src);
-            let w13 = (d[3] ^ s[2]).rotate_left(1);
-            let w14 = (d[2] ^ s[1]).rotate_left(1);
-            let w15 = (d[1] ^ s[0]).rotate_left(1);
-            let w16 = (d[0] ^ w13).rotate_left(1);
+            let dst_words = as_u32x4(dst);
+            let src_words = as_u32x4(src);
+            let w13 = (dst_words[3] ^ src_words[2]).rotate_left(1);
+            let w14 = (dst_words[2] ^ src_words[1]).rotate_left(1);
+            let w15 = (dst_words[1] ^ src_words[0]).rotate_left(1);
+            let w16 = (dst_words[0] ^ w13).rotate_left(1);
             write_sse_op(
                 mem,
                 regs,
@@ -385,9 +392,10 @@ pub(super) fn try_exec(
                 Err(e) => return Some(Err(e)),
             };
             let func = instr.immediate8() & 3;
-            let d = as_u32x4(dst);
+            let dst_words = as_u32x4(dst);
             let w = as_u32x4(src);
-            let (mut a, mut b, mut c, mut d_v) = (d[3], d[2], d[1], d[0]);
+            let (mut a, mut b, mut c, mut d_v) =
+                (dst_words[3], dst_words[2], dst_words[1], dst_words[0]);
             let mut e = 0_u32;
             let k: u32 = match func {
                 0 => 0x5A82_7999,

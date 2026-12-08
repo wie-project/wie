@@ -77,9 +77,9 @@ fn test_d3d9_clear_fills_whole_backbuffer() {
         )),
         0
     );
-    let back = &state.d3d9().d3d9_backbuffer;
-    assert_eq!(back.len(), 12);
-    for (index, pixel) in back.iter().enumerate() {
+    let backbuffer = &state.d3d9().d3d9_backbuffer;
+    assert_eq!(backbuffer.len(), 12);
+    for (index, pixel) in backbuffer.iter().enumerate() {
         assert_eq!(
             *pixel, 0x00_C8_00_00,
             "backbuffer pixel {index} must be the clear color (0RGB)"
@@ -104,11 +104,11 @@ fn test_d3d9_clear_fills_only_requested_rects() {
     }
     // One D3DRECT {1,1,3,3} at 0x6000.
     let rect_va = 0x6000_u64;
-    for (i, v) in [1_i32, 1, 3, 3].iter().enumerate() {
+    for (i, field_value) in [1_i32, 1, 3, 3].iter().enumerate() {
         engine
             .mem_write(
                 rect_va + u64::try_from(i).unwrap_or(0) * 4,
-                &v.to_le_bytes(),
+                &field_value.to_le_bytes(),
             )
             .expect("write rect field");
     }
@@ -124,25 +124,25 @@ fn test_d3d9_clear_fills_only_requested_rects() {
         )),
         0
     );
-    let back = &state.d3d9().d3d9_backbuffer;
-    // Row y, column x → back[y * 4 + x].
+    let backbuffer = &state.d3d9().d3d9_backbuffer;
+    // Row y, column x → backbuffer[y * 4 + x].
     assert_eq!(
-        back.first().copied(),
+        backbuffer.first().copied(),
         Some(0),
         "outside rect stays unchanged"
     );
     assert_eq!(
-        back.get(4 + 2).copied(),
+        backbuffer.get(4 + 2).copied(),
         Some(0x00_00_00_FF),
         "inside rect filled"
     );
     assert_eq!(
-        back.get(8 + 2).copied(),
+        backbuffer.get(8 + 2).copied(),
         Some(0x00_00_00_FF),
         "inside rect filled"
     );
     assert_eq!(
-        back.get(4).copied(),
+        backbuffer.get(4).copied(),
         Some(0),
         "outside rect stays unchanged"
     );
@@ -236,9 +236,12 @@ fn test_d3d9_set_transform_and_viewport_state() {
 
     // SetViewport: D3DVIEWPORT9 {X,Y,Width,Height,MinZ,MaxZ} at 0x6400.
     let vp_va = 0x6400_u64;
-    for (i, v) in [4_u32, 5, 100, 50].iter().enumerate() {
+    for (i, field_value) in [4_u32, 5, 100, 50].iter().enumerate() {
         engine
-            .mem_write(vp_va + u64::try_from(i).unwrap_or(0) * 4, &v.to_le_bytes())
+            .mem_write(
+                vp_va + u64::try_from(i).unwrap_or(0) * 4,
+                &field_value.to_le_bytes(),
+            )
             .expect("write viewport field");
     }
     engine
@@ -273,12 +276,18 @@ fn test_d3d9_set_transform_and_viewport_state() {
         )),
         0
     );
-    let mut out = [0_u8; 24];
+    let mut viewport_bytes = [0_u8; 24];
     engine
-        .mem_read(out_va, &mut out)
+        .mem_read(out_va, &mut viewport_bytes)
         .expect("read viewport out");
-    assert_eq!(u32::from_le_bytes(out[0..4].try_into().expect("x")), 4);
-    assert_eq!(u32::from_le_bytes(out[8..12].try_into().expect("w")), 100);
+    assert_eq!(
+        u32::from_le_bytes(viewport_bytes[0..4].try_into().expect("x")),
+        4
+    );
+    assert_eq!(
+        u32::from_le_bytes(viewport_bytes[8..12].try_into().expect("w")),
+        100
+    );
 }
 
 #[test]
@@ -362,19 +371,20 @@ fn test_d3d9_draw_primitive_up_rasterizes_triangle() {
     // The triangle spans the bottom-left half (bounded by the diagonal
     // from (0,0) to (16,16)): inside pixels are colored, outside pixels
     // keep the clear red.
-    let back = &state.d3d9().d3d9_backbuffer;
-    let pixel = |x: u32, y: u32| {
-        back.get(usize::try_from(y).unwrap_or(0) * 16 + usize::try_from(x).unwrap_or(0))
+    let backbuffer = &state.d3d9().d3d9_backbuffer;
+    let pixel_at = |x: u32, y: u32| {
+        backbuffer
+            .get(usize::try_from(y).unwrap_or(0) * 16 + usize::try_from(x).unwrap_or(0))
             .copied()
     };
     assert_eq!(
-        pixel(14, 1),
+        pixel_at(14, 1),
         Some(0x00_C8_00_00),
         "pixels above the diagonal keep the clear color"
     );
-    let red_channel = (pixel(1, 14).unwrap_or(0) >> 16) & 0xFF;
-    let green_channel = (pixel(14, 14).unwrap_or(0) >> 8) & 0xFF;
-    let blue_channel = pixel(1, 1).unwrap_or(0) & 0xFF;
+    let red_channel = (pixel_at(1, 14).unwrap_or(0) >> 16) & 0xFF;
+    let green_channel = (pixel_at(14, 14).unwrap_or(0) >> 8) & 0xFF;
+    let blue_channel = pixel_at(1, 1).unwrap_or(0) & 0xFF;
     assert!(red_channel > 0xB0, "bottom-left corner red-dominant");
     assert!(green_channel > 0xB0, "bottom-right corner green-dominant");
     assert!(blue_channel > 0xB0, "top-left corner blue-dominant");
@@ -536,13 +546,13 @@ fn test_d3d9_create_render_target_allocates_surface() {
     assert!(record.pixels.iter().all(|&p| p == 0), "RT starts zeroed");
 
     // A multisample request above NONE is the honest D3DERR_INVALIDCALL.
-    let pp2 = 0x7100_u64;
+    let second_pp_surface = 0x7100_u64;
     write_regs(&mut engine, 1, 4, 4, u64::from(D3DFMT_A8R8G8B8), 0);
     engine
         .mem_write(STACK_TOP + 0x28, &4_u32.to_le_bytes())
         .expect("write MultiSample=4");
     engine
-        .mem_write(STACK_TOP + 0x40, &pp2.to_le_bytes())
+        .mem_write(STACK_TOP + 0x40, &second_pp_surface.to_le_bytes())
         .expect("write ppSurface");
     assert_return_value!(
         d3d9::handle_create_render_target(&mut HandlerContext::new(
@@ -552,11 +562,15 @@ fn test_d3d9_create_render_target_allocates_surface() {
         )),
         0x8876_086c_u64
     );
-    let mut cleared = [0_u8; 8];
+    let mut failed_surface_bytes = [0_u8; 8];
     engine
-        .mem_read(pp2, &mut cleared)
+        .mem_read(second_pp_surface, &mut failed_surface_bytes)
         .expect("read failed surface ptr");
-    assert_eq!(u64::from_le_bytes(cleared), 0, "failed Create writes NULL");
+    assert_eq!(
+        u64::from_le_bytes(failed_surface_bytes),
+        0,
+        "failed Create writes NULL"
+    );
 }
 
 /// SetRenderTarget(0, rt) binds; GetRenderTarget(0) round-trips; NULL
@@ -807,21 +821,21 @@ fn test_d3d9_clear_and_draw_route_to_bound_render_target() {
         .pixels
         .clone();
     let back_pixels = state.d3d9().d3d9_backbuffer.clone();
-    let rt_pixel = |x: u32, y: u32| {
+    let rt_pixel_at = |x: u32, y: u32| {
         rt_pixels
             .get(usize::try_from(y).unwrap_or(0) * 8 + usize::try_from(x).unwrap_or(0))
             .copied()
     };
     assert!(
-        (rt_pixel(1, 7).unwrap_or(0) >> 16) & 0xFF > 0xB0,
+        (rt_pixel_at(1, 7).unwrap_or(0) >> 16) & 0xFF > 0xB0,
         "bottom-left corner of the RT is red-dominant (triangle red vertex)"
     );
     assert!(
-        (rt_pixel(7, 7).unwrap_or(0) >> 8) & 0xFF > 0xB0,
+        (rt_pixel_at(7, 7).unwrap_or(0) >> 8) & 0xFF > 0xB0,
         "bottom-right corner of the RT is green-dominant (triangle green vertex)"
     );
     assert!(
-        (rt_pixel(1, 1).unwrap_or(0) & 0xFF) > 0xB0,
+        (rt_pixel_at(1, 1).unwrap_or(0) & 0xFF) > 0xB0,
         "top-left corner of the RT is blue-dominant (triangle blue vertex)"
     );
     assert!(
@@ -883,8 +897,8 @@ fn test_d3d9_render_target_lock_unlock_round_trip() {
     let rt_va = u64::from_le_bytes(surf_bytes);
 
     // LockRect → pitch 16, pBits; write a texel; UnlockRect lands it.
-    let locked_rect = 0x7200_u64;
-    write_regs(&mut engine, rt_va, locked_rect, 0, 0, 0);
+    let locked_rect_va = 0x7200_u64;
+    write_regs(&mut engine, rt_va, locked_rect_va, 0, 0, 0);
     assert_return_value!(
         d3d9::handle_surface_lock_rect(&mut HandlerContext::new(
             &mut engine,
@@ -895,12 +909,12 @@ fn test_d3d9_render_target_lock_unlock_round_trip() {
     );
     let mut pitch_bytes = [0_u8; 4];
     engine
-        .mem_read(locked_rect, &mut pitch_bytes)
+        .mem_read(locked_rect_va, &mut pitch_bytes)
         .expect("read pitch");
     assert_eq!(u32::from_le_bytes(pitch_bytes), 16, "4x4 pitch must be 16");
     let mut bits_bytes = [0_u8; 8];
     engine
-        .mem_read(locked_rect + 8, &mut bits_bytes)
+        .mem_read(locked_rect_va + 8, &mut bits_bytes)
         .expect("read pBits");
     let p_bits = u64::from_le_bytes(bits_bytes);
     engine
@@ -1095,19 +1109,20 @@ fn test_d3d9_draw_primitive_triangle() {
     );
 
     // Pixel checks mirror the DrawPrimitiveUP test.
-    let back = &state.d3d9().d3d9_backbuffer;
-    let pixel = |x: u32, y: u32| {
-        back.get(usize::try_from(y).unwrap_or(0) * 16 + usize::try_from(x).unwrap_or(0))
+    let backbuffer = &state.d3d9().d3d9_backbuffer;
+    let pixel_at = |x: u32, y: u32| {
+        backbuffer
+            .get(usize::try_from(y).unwrap_or(0) * 16 + usize::try_from(x).unwrap_or(0))
             .copied()
     };
     assert_eq!(
-        pixel(14, 1),
+        pixel_at(14, 1),
         Some(0x00_C8_00_00),
         "pixels above diagonal keep clear color"
     );
-    let red_channel = (pixel(1, 14).unwrap_or(0) >> 16) & 0xFF;
-    let green_channel = (pixel(14, 14).unwrap_or(0) >> 8) & 0xFF;
-    let blue_channel = pixel(1, 1).unwrap_or(0) & 0xFF;
+    let red_channel = (pixel_at(1, 14).unwrap_or(0) >> 16) & 0xFF;
+    let green_channel = (pixel_at(14, 14).unwrap_or(0) >> 8) & 0xFF;
+    let blue_channel = pixel_at(1, 1).unwrap_or(0) & 0xFF;
     assert!(
         red_channel > 0xB0,
         "bottom-left corner red-dominant ({red_channel:#x})"

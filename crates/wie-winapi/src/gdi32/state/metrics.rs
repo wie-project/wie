@@ -5,9 +5,9 @@ use crate::guest_memory::with_typed_write;
 use crate::handles::Hdc;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
-use super::objects::dc_resolved_font;
-use crate::gdi32::{ArgReg, read_arg};
+use super::objects::resolve_dc_font;
 use crate::kernel32::low_u32;
+use crate::win64_args::{ArgReg, read_arg};
 
 /// Round an `f32` px metric to an `i32`.
 fn round_i32(value: f32) -> i32 {
@@ -35,7 +35,7 @@ struct TextMetrics {
 /// can never disagree.
 fn resolve_text_metrics(state: &mut WinApiState, hdc: u64) -> TextMetrics {
     let (resolved, charset, bold, italic) = state.with_font_engine(|state, font_engine| {
-        let resolved = dc_resolved_font(state, hdc, font_engine);
+        let resolved = resolve_dc_font(state, hdc, font_engine);
         match resolved {
             Some((key, resolved)) => {
                 let charset = state
@@ -112,7 +112,7 @@ pub fn handle_get_text_metrics_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 
     let success = metrics_va != 0;
     if success {
-        let m = resolve_text_metrics(state, hdc);
+        let metrics = resolve_text_metrics(state, hdc);
         // System fonts are vector (variable-pitch); TMPF_VECTOR = 0x01.
         let pitch_and_family: u8 = 0x01;
 
@@ -121,20 +121,20 @@ pub fn handle_get_text_metrics_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         // digitized-aspect fields read as zero exactly like the old
         // per-field writes left them.
         with_typed_write::<TextMetricA, _, _>(engine, metrics_va, |tm| {
-            tm.height = m.height;
-            tm.ascent = m.ascent;
-            tm.descent = m.descent;
-            tm.internal_leading = m.internal_leading;
-            tm.external_leading = m.external_leading;
-            tm.avg_char_width = m.avg_width;
-            tm.max_char_width = m.max_width;
-            tm.weight = m.weight;
+            tm.height = metrics.height;
+            tm.ascent = metrics.ascent;
+            tm.descent = metrics.descent;
+            tm.internal_leading = metrics.internal_leading;
+            tm.external_leading = metrics.external_leading;
+            tm.avg_char_width = metrics.avg_width;
+            tm.max_char_width = metrics.max_width;
+            tm.weight = metrics.weight;
             tm.overhang = 0;
             tm.digitized_aspect_x = 0;
             tm.digitized_aspect_y = 0;
-            tm.italic = u8::from(m.italic);
+            tm.italic = u8::from(metrics.italic);
             tm.pitch_and_family = pitch_and_family;
-            tm.charset = m.charset;
+            tm.charset = metrics.charset;
             Ok(())
         })
         .context("failed to write TEXTMETRICA")?;
@@ -158,7 +158,7 @@ pub fn handle_get_text_metrics_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 
     let success = metrics_va != 0;
     if success {
-        let m = resolve_text_metrics(state, hdc);
+        let metrics = resolve_text_metrics(state, hdc);
         // System fonts are vector (variable-pitch); TMPF_VECTOR = 0x01.
         let pitch_and_family: u8 = 0x01;
 
@@ -166,20 +166,20 @@ pub fn handle_get_text_metrics_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         // The char fields widen to WCHAR (44..51) and the flags shift to
         // 52..56 — the layout verified by the TextMetricW const-assert table.
         with_typed_write::<TextMetricW, _, _>(engine, metrics_va, |tm| {
-            tm.height = m.height;
-            tm.ascent = m.ascent;
-            tm.descent = m.descent;
-            tm.internal_leading = m.internal_leading;
-            tm.external_leading = m.external_leading;
-            tm.avg_char_width = m.avg_width;
-            tm.max_char_width = m.max_width;
-            tm.weight = m.weight;
+            tm.height = metrics.height;
+            tm.ascent = metrics.ascent;
+            tm.descent = metrics.descent;
+            tm.internal_leading = metrics.internal_leading;
+            tm.external_leading = metrics.external_leading;
+            tm.avg_char_width = metrics.avg_width;
+            tm.max_char_width = metrics.max_width;
+            tm.weight = metrics.weight;
             tm.overhang = 0;
             tm.digitized_aspect_x = 0;
             tm.digitized_aspect_y = 0;
-            tm.italic = u8::from(m.italic);
+            tm.italic = u8::from(metrics.italic);
             tm.pitch_and_family = pitch_and_family;
-            tm.charset = m.charset;
+            tm.charset = metrics.charset;
             Ok(())
         })
         .context("failed to write TEXTMETRICW")?;

@@ -1,29 +1,29 @@
 //! Class-registry handlers: RegisterClass/UnregisterClass, ValidateRect,
 //! SetWindowLong, GetWindowDC (split from `message.rs`).
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::WndClass;
 use crate::user32::{
     FAKE_DEVICE_CONTEXT_HANDLE, HandlerContext, Result, WinApiHandlerResult, WindowClassRecord,
     read_guest_ansi_lossy, read_guest_utf16_lossy, register_window_class, with_typed_read,
 };
+use crate::win64_args::{ArgReg, read_arg};
 use anyhow::Context as _;
 
 /// Handles `USER32.dll!RegisterClassA`.
 pub fn handle_register_class_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    register_class_impl(ctx, false)
+    register_class(ctx, false)
 }
 
 /// Handles `USER32.dll!RegisterClassW`.
 pub fn handle_register_class_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    register_class_impl(ctx, true)
+    register_class(ctx, true)
 }
 
 /// Shared `RegisterClassA/W` implementation.
 ///
 /// Win64 ABI: `rcx` = `lpwcx` (guest `WNDCLASS`). The struct layout is shared
 /// by both variants; only the pointed-to strings differ in encoding.
-fn register_class_impl(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+fn register_class(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let api_name = if wide {

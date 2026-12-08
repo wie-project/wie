@@ -71,7 +71,7 @@ pub(super) const ES_RIGHT: u32 = 0x0002;
 /// The EDIT control's state, seeded on demand. Only reachable from the
 /// `(Edit, _)` dispatch arms, so the seed kind is always `Edit`. Takes the
 /// `control_states` field (not the whole `WindowState`) so callers can hold a
-/// `window` borrow from `ws.windows` at the same time (disjoint fields). The
+/// `window` borrow from `window_state.windows` at the same time (disjoint fields). The
 /// seed captures the window's creation style into `style_bits` — and RE-captures
 /// it on every touch, because a window's creation style never changes, so the
 /// refresh is a no-op for a correct seed while healing a state that was first
@@ -95,19 +95,20 @@ pub(super) fn edit_state_mut(
 /// first touched. Centralizes the style lookup so the EM_* setters that do not
 /// otherwise hold the window record read it exactly once.
 pub(super) fn edit_state_for_window(state: &mut WinApiState, hwnd: u64) -> &mut ControlState {
-    let ws = state.window_state();
-    let style = ws
+    let window_state = state.window_state();
+    let style = window_state
         .windows
         .iter()
         .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
         .map_or(0, |w| w.style);
-    edit_state_mut(&mut ws.control_states, hwnd, style)
+    edit_state_mut(&mut window_state.control_states, hwnd, style)
 }
 
 /// The control text of `hwnd`, when it is a known window.
 pub(super) fn edit_text(state: &WinApiState, hwnd: u64) -> Option<&str> {
-    state.try_window_state().and_then(|ws| {
-        ws.windows
+    state.try_window_state().and_then(|window_state| {
+        window_state
+            .windows
             .iter()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
             .map(|w| w.control_text.as_str())

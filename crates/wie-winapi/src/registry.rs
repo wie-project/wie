@@ -55,6 +55,10 @@ impl RegistryState {
     /// Load the hive file once per session. A missing file (fresh bottle) or a
     /// corrupt one starts the session with an empty store; the guest then uses
     /// its built-in defaults, matching a fresh Windows profile.
+    ///
+    /// A store that loaded without [`USER_SHELL_FOLDERS`] gets the profile
+    /// defaults written in, so a bottle created before they existed behaves
+    /// like a fresh one.
     pub fn ensure_loaded(&mut self, root: Option<&Path>) {
         if self.loaded {
             return;
@@ -62,16 +66,26 @@ impl RegistryState {
         self.loaded = true;
         let Some(root) = root else { return };
         let path = hive_file_path(root);
-        let Ok(bytes) = std::fs::read(&path) else {
-            return;
-        };
-        match deserialize_hive(&bytes) {
-            Ok(values) => self.values = values,
+        match std::fs::read(&path) {
+            Ok(bytes) => match deserialize_hive(&bytes) {
+                Ok(values) => self.values = values,
+                Err(err) => tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "registry hive load failed; starting with an empty store"
+                ),
+            },
+            // A fresh bottle: the defaults below are the only write.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => tracing::warn!(
                 path = %path.display(),
                 %err,
-                "registry hive load failed; starting with an empty store"
+                "registry hive read failed; starting with an empty store"
             ),
+        }
+        if !self.values.contains_key(USER_SHELL_FOLDERS) {
+            seed_user_shell_folders(&mut self.values);
+            self.persist(Some(root));
         }
     }
 
@@ -178,39 +192,79 @@ fn hive_file_path(root: &Path) -> PathBuf {
     root.join("registry").join("hive.dat")
 }
 
+/// The key Wine's PE `shell32.dll` answers `SHGetFolderPathW` out of.
+const USER_SHELL_FOLDERS: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+
+/// `REG_SZ` (winnt.h).
+const REG_SZ: u32 = 1;
+
+/// The profile folders a bottle starts with.
+///
+/// Every path is one the seeded skeleton ([`crate::vfs::BOTTLE_SKELETON_DIRS`])
+/// creates, and they are `REG_SZ` rather than `REG_EXPAND_SZ`: a literal path
+/// needs no environment expansion before the shell can hand it to a guest.
+const PROFILE_FOLDERS: &[(&str, &str)] = &[
+    ("AppData", r"C:\Users\WIE\AppData\Roaming"),
+    ("Contacts", r"C:\Users\WIE\Contacts"),
+    ("Desktop", r"C:\Users\WIE\Desktop"),
+    ("Favorites", r"C:\Users\WIE\Favorites"),
+    ("Links", r"C:\Users\WIE\Links"),
+    ("Local AppData", r"C:\Users\WIE\AppData\Local"),
+    ("My Music", r"C:\Users\WIE\Music"),
+    ("My Pictures", r"C:\Users\WIE\Pictures"),
+    ("My Video", r"C:\Users\WIE\Videos"),
+    ("Personal", r"C:\Users\WIE\Documents"),
+    ("Searches", r"C:\Users\WIE\Searches"),
+    ("Templates", r"C:\Users\WIE\Templates"),
+];
+
+/// Install [`PROFILE_FOLDERS`] under [`USER_SHELL_FOLDERS`].
+fn seed_user_shell_folders(values: &mut HashMap<String, Vec<RegistryValue>>) {
+    let entry = values.entry(USER_SHELL_FOLDERS.to_owned()).or_default();
+    for (name, path) in PROFILE_FOLDERS {
+        let mut data: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        data.extend_from_slice(&0_u16.to_le_bytes());
+        entry.push(RegistryValue::new((*name).to_owned(), REG_SZ, data));
+    }
+}
+
 /// 8-byte magic: `WIE` + `HKCV` + version `1`.
 const HIVE_MAGIC: &[u8; 8] = b"WIEHKCV1";
 
-fn push_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn push_u32(encoded: &mut Vec<u8>, value: u32) {
+    encoded.extend_from_slice(&value.to_le_bytes());
 }
 
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    push_u32(out, u32::try_from(bytes.len()).unwrap_or(u32::MAX));
-    out.extend_from_slice(bytes);
+fn push_bytes(encoded: &mut Vec<u8>, bytes: &[u8]) {
+    push_u32(encoded, u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+    encoded.extend_from_slice(bytes);
 }
 
-fn push_string(out: &mut Vec<u8>, value: &str) {
-    push_bytes(out, value.as_bytes());
+fn push_string(encoded: &mut Vec<u8>, value: &str) {
+    push_bytes(encoded, value.as_bytes());
 }
 
 fn serialize_hive(values: &HashMap<String, Vec<RegistryValue>>) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(HIVE_MAGIC);
-    push_u32(&mut out, u32::try_from(values.len()).unwrap_or(u32::MAX));
+    let mut encoded = Vec::new();
+    encoded.extend_from_slice(HIVE_MAGIC);
+    push_u32(
+        &mut encoded,
+        u32::try_from(values.len()).unwrap_or(u32::MAX),
+    );
     for (path, key_values) in values {
-        push_string(&mut out, path);
+        push_string(&mut encoded, path);
         push_u32(
-            &mut out,
+            &mut encoded,
             u32::try_from(key_values.len()).unwrap_or(u32::MAX),
         );
         for value in key_values {
-            push_string(&mut out, &value.name);
-            push_u32(&mut out, value.value_type);
-            push_bytes(&mut out, &value.data);
+            push_string(&mut encoded, &value.name);
+            push_u32(&mut encoded, value.value_type);
+            push_bytes(&mut encoded, &value.data);
         }
     }
-    out
+    encoded
 }
 
 /// Read a 4-byte little-endian length-prefixed slice, advancing the cursor.
@@ -231,8 +285,8 @@ fn take_bytes<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Option<&'a
 fn take_string(bytes: &[u8], cursor: &mut usize) -> Result<String> {
     let len = usize::try_from(take_u32(bytes, cursor).context("hive: truncated string length")?)
         .unwrap_or(0);
-    let raw = take_bytes(bytes, cursor, len).context("hive: truncated string body")?;
-    Ok(String::from_utf8_lossy(raw).into_owned())
+    let body_bytes = take_bytes(bytes, cursor, len).context("hive: truncated string body")?;
+    Ok(String::from_utf8_lossy(body_bytes).into_owned())
 }
 
 fn deserialize_hive(bytes: &[u8]) -> Result<HashMap<String, Vec<RegistryValue>>> {
@@ -366,12 +420,23 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_loads_empty_without_error() {
+    fn missing_file_seeds_only_the_profile_folders() {
         let root = std::env::temp_dir().join("wie_registry_test_missing");
         std::fs::remove_dir_all(&root).ok();
         let mut store = RegistryState::default();
         store.ensure_loaded(Some(&root));
-        assert!(store.values.is_empty());
+        // A missing hive file is not an error: the bottle starts with the
+        // profile folders a fresh Windows profile has, and nothing else.
+        assert_eq!(store.values.len(), 1);
+        let folders = store
+            .values
+            .get(USER_SHELL_FOLDERS)
+            .expect("seeded shell folders");
+        assert_eq!(folders.len(), PROFILE_FOLDERS.len());
+        assert!(
+            hive_file_path(&root).exists(),
+            "the seeded defaults are written through"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

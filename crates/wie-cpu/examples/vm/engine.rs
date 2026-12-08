@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use wie_cpu::a64::{
-    EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, decode_divide,
+    EXIT_DIVIDE, EXIT_ILLEGAL, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, decode_divide,
     decode_invalid_access, table_slot, translate,
 };
 
@@ -149,6 +149,9 @@ impl Engine {
                         3 => "idiv overflow".to_string(),
                         _ => "div overflow".to_string(),
                     });
+                }
+                Exit::Call(EXIT_ILLEGAL, ip) => {
+                    return Err(format!("illegal instruction at {ip:#x}"));
                 }
                 Exit::Call(code, _) => return Err(format!("unknown exit {code}")),
                 // The harness never arms a slice (the vtimer starts disabled).

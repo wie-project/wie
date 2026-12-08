@@ -1,4 +1,4 @@
-//! `docs/RUNBOOK.md`'s knob table must equal the set of knobs the code reads.
+//! `RUNBOOK.md`'s knob table must equal the set of knobs the code reads.
 //!
 //! # Why
 //!
@@ -239,7 +239,7 @@ fn report(label: &str, left: &BTreeSet<String>, right: &BTreeSet<String>) -> Str
 fn runbook_knob_table_matches_the_knobs_the_code_reads() {
     let root = repo_root();
     let live = live_knobs(&root);
-    let documented = documented_knobs(&read(&root.join("docs/RUNBOOK.md")));
+    let documented = documented_knobs(&read(&root.join("RUNBOOK.md")));
 
     // Every knob the code reads is documented. This is the direction a reader
     // depends on: greping the table for the knob you just added must find it.
@@ -266,7 +266,7 @@ fn runbook_knob_table_matches_the_knobs_the_code_reads() {
 
 #[test]
 fn removed_knobs_are_not_listed_as_live() {
-    let runbook = read(&repo_root().join("docs/RUNBOOK.md"));
+    let runbook = read(&repo_root().join("RUNBOOK.md"));
     let documented = documented_knobs(&runbook);
     let live = live_knobs(&repo_root());
 
@@ -309,7 +309,7 @@ fn removed_knobs_are_not_listed_as_live() {
 /// in prose where a reader will actually look.
 #[test]
 fn removed_jit_knobs_are_documented_in_prose() {
-    let runbook = read(&repo_root().join("docs/RUNBOOK.md"));
+    let runbook = read(&repo_root().join("RUNBOOK.md"));
     // The three removed JIT knobs are still mentioned in prose as gone.
     for name in ["WIE_JIT_DIRECT_REGS", "WIE_JIT_TAILCHAIN", "WIE_JIT_VERIFY"] {
         assert!(

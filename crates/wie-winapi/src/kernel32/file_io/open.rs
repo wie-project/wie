@@ -58,23 +58,6 @@ pub(crate) fn open_or_create_guest_path(
     let bottle_dir =
         crate::vfs::guest_path_to_host(&state.file_io.volumes, &full_path).map(|m| m.host);
 
-    // The dialog-accept chain hands the guest a `Z:\pick{N}\{name}` path; log
-    // the entry and its mount resolution so a repro shows whether the mount
-    // lookup itself failed (a `mount_resolved_to = None` here is the
-    // open-side failure). Paths on every other drive are uninteresting.
-    let is_pick_mount = full_path
-        .chars()
-        .next()
-        .is_some_and(|drive| drive.eq_ignore_ascii_case(&crate::vfs::pick_mount::PICK_DRIVE))
-        && full_path.get(1..2) == Some(":");
-    if is_pick_mount {
-        tracing::info!(
-            guest_path = %full_path,
-            mount_resolved_to = ?bottle_dir,
-            "CreateFile on a pick-mount path"
-        );
-    }
-
     let existed = guest_path_exists(state, &full_path);
 
     match creation_disposition {
@@ -260,25 +243,6 @@ fn resolve_guest_file_bytes_inner(state: &WinApiState, guest_path: &str) -> Resu
     }
 
     anyhow::bail!("guest file not found: {guest_path}")
-}
-pub(crate) fn read_create_file_stack_u32(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    offset: u64,
-) -> Result<u32> {
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for CreateFile stack arg")?;
-
-    let address = rsp
-        .checked_add(offset)
-        .context("CreateFile stack arg address overflow")?;
-
-    let mut bytes = [0_u8; 4];
-    engine
-        .mem_read(address, &mut bytes)
-        .context("failed to read CreateFile stack arg")?;
-
-    Ok(u32::from_le_bytes(bytes))
 }
 pub(crate) fn allocate_open_file(
     state: &mut WinApiState,

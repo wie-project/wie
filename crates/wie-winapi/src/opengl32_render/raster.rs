@@ -71,8 +71,8 @@ pub(super) struct SpanParams {
     pub linear: bool,
 }
 
-pub(super) fn rasterize_point(ctx: &mut GlCtx, s: GlScreenVertex) {
-    let [r, g, b, a] = unpack_color(s.color);
+pub(super) fn rasterize_point(ctx: &mut GlCtx, vertex: GlScreenVertex) {
+    let [r, g, b, a] = unpack_color(vertex.color);
     let linear = ctx
         .textures
         .iter()
@@ -80,32 +80,32 @@ pub(super) fn rasterize_point(ctx: &mut GlCtx, s: GlScreenVertex) {
         .is_some_and(|t| t.mag_filter == GL_LINEAR);
     write_fragment(
         ctx,
-        s.x.floor() as i32,
-        s.y.floor() as i32,
-        s.z,
+        vertex.x.floor() as i32,
+        vertex.y.floor() as i32,
+        vertex.z,
         r,
         g,
         b,
         a,
-        s.u,
-        s.v,
+        vertex.u,
+        vertex.v,
         linear,
-        &s.varyings,
+        &vertex.varyings,
     );
 }
 
 /// 1-pixel DDA line with per-pixel interpolated attributes.
-pub(super) fn rasterize_line(ctx: &mut GlCtx, a: GlScreenVertex, b: GlScreenVertex) {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let span = dx.abs().max(dy.abs());
-    if span < 0.5 {
-        rasterize_point(ctx, a);
+pub(super) fn rasterize_line(ctx: &mut GlCtx, start: GlScreenVertex, end: GlScreenVertex) {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let max_delta = dx.abs().max(dy.abs());
+    if max_delta < 0.5 {
+        rasterize_point(ctx, start);
         return;
     }
-    let steps = span.ceil() as i32;
-    let [ar, ag, ab, aa] = unpack_color(a.color);
-    let [br, bg, bb, ba] = unpack_color(b.color);
+    let steps = max_delta.ceil() as i32;
+    let [ar, ag, ab, aa] = unpack_color(start.color);
+    let [br, bg, bb, ba] = unpack_color(end.color);
     let linear = ctx
         .textures
         .iter()
@@ -115,21 +115,21 @@ pub(super) fn rasterize_line(ctx: &mut GlCtx, a: GlScreenVertex, b: GlScreenVert
         let t = i as f32 / steps as f32;
         let mut varyings = [0.0_f32; MAX_VARYING_FLOATS];
         for (slot, dst) in varyings.iter_mut().enumerate() {
-            let av = a.varyings.get(slot).copied().unwrap_or(0.0);
-            let bv = b.varyings.get(slot).copied().unwrap_or(0.0);
-            *dst = av + (bv - av) * t;
+            let start_varying = start.varyings.get(slot).copied().unwrap_or(0.0);
+            let end_varying = end.varyings.get(slot).copied().unwrap_or(0.0);
+            *dst = start_varying + (end_varying - start_varying) * t;
         }
         write_fragment(
             ctx,
-            (a.x + dx * t).floor() as i32,
-            (a.y + dy * t).floor() as i32,
-            a.z + (b.z - a.z) * t,
+            (start.x + dx * t).floor() as i32,
+            (start.y + dy * t).floor() as i32,
+            start.z + (end.z - start.z) * t,
             ar + (br - ar) * t,
             ag + (bg - ag) * t,
             ab + (bb - ab) * t,
             aa + (ba - aa) * t,
-            a.u + (b.u - a.u) * t,
-            a.v + (b.v - a.v) * t,
+            start.u + (end.u - start.u) * t,
+            start.v + (end.v - start.v) * t,
             linear,
             &varyings,
         );
@@ -146,33 +146,37 @@ pub(super) fn rasterize_triangle(
     b: GlScreenVertex,
     c: GlScreenVertex,
 ) {
-    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    if area == 0.0 {
+    let double_area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if double_area == 0.0 {
         return;
     }
     // Normalize the winding so the interior lies on the left of every edge.
-    let (a, b, c) = if area < 0.0 { (a, c, b) } else { (a, b, c) };
+    let (a, b, c) = if double_area < 0.0 {
+        (a, c, b)
+    } else {
+        (a, b, c)
+    };
     let min_x = a.x.min(b.x).min(c.x).floor() as i32;
     let max_x = a.x.max(b.x).max(c.x).ceil() as i32;
     let min_y = a.y.min(b.y).min(c.y).floor() as i32;
     let max_y = a.y.max(b.y).max(c.y).ceil() as i32;
-    let w_i = i32::try_from(ctx.width).unwrap_or(0);
-    let h_i = i32::try_from(ctx.height).unwrap_or(0);
+    let width_i32 = i32::try_from(ctx.width).unwrap_or(0);
+    let height_i32 = i32::try_from(ctx.height).unwrap_or(0);
     let x0 = min_x.max(0);
     let y0 = min_y.max(0);
-    let x1 = max_x.min(w_i);
-    let y1 = max_y.min(h_i);
+    let x1 = max_x.min(width_i32);
+    let y1 = max_y.min(height_i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let sp = span_params(ctx, a, b, c);
+    let params = span_params(ctx, a, b, c);
     #[cfg(target_arch = "aarch64")]
     {
-        spans_neon(ctx, &sp, x0, x1, y0, y1);
+        spans_neon(ctx, &params, x0, x1, y0, y1);
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        spans_scalar(ctx, &sp, x0, x1, y0, y1);
+        spans_scalar(ctx, &params, x0, x1, y0, y1);
     }
 }
 
@@ -226,26 +230,26 @@ fn span_params(ctx: &GlCtx, a: GlScreenVertex, b: GlScreenVertex, c: GlScreenVer
 /// fill, bit-exact with the NEON walk. Also compiled on aarch64 as the
 /// pixel-equivalence oracle (`raster_neon_matches_scalar_*`).
 #[cfg_attr(all(target_arch = "aarch64", not(test)), expect(dead_code))]
-fn spans_scalar(ctx: &mut GlCtx, sp: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i32) {
+fn spans_scalar(ctx: &mut GlCtx, span: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i32) {
     for py in y0..y1 {
         for px in x0..x1 {
-            span_pixel_scalar(ctx, sp, px, py);
+            span_pixel_scalar(ctx, span, px, py);
         }
     }
 }
 
 /// One pixel of the scalar span walk: edge tests, barycentric interpolation,
 /// and the full fragment stage via [`write_fragment`].
-fn span_pixel_scalar(ctx: &mut GlCtx, sp: &SpanParams, px: i32, py: i32) {
-    let (a, b, c) = (&sp.a, &sp.b, &sp.c);
+fn span_pixel_scalar(ctx: &mut GlCtx, span: &SpanParams, px: i32, py: i32) {
+    let (a, b, c) = (&span.a, &span.b, &span.c);
     let cx = px as f32 + 0.5;
     let cy = py as f32 + 0.5;
-    let e_ab = sp.dx_ab * (cy - a.y) - sp.dy_ab * (cx - a.x);
-    let e_bc = sp.dx_bc * (cy - b.y) - sp.dy_bc * (cx - b.x);
-    let e_ca = sp.dx_ca * (cy - c.y) - sp.dy_ca * (cx - c.x);
-    let inside = edge_inside(e_ab, sp.dx_ab, sp.dy_ab)
-        && edge_inside(e_bc, sp.dx_bc, sp.dy_bc)
-        && edge_inside(e_ca, sp.dx_ca, sp.dy_ca);
+    let e_ab = span.dx_ab * (cy - a.y) - span.dy_ab * (cx - a.x);
+    let e_bc = span.dx_bc * (cy - b.y) - span.dy_bc * (cx - b.x);
+    let e_ca = span.dx_ca * (cy - c.y) - span.dy_ca * (cx - c.x);
+    let inside = edge_inside(e_ab, span.dx_ab, span.dy_ab)
+        && edge_inside(e_bc, span.dx_bc, span.dy_bc)
+        && edge_inside(e_ca, span.dx_ca, span.dy_ca);
     if !inside {
         return;
     }
@@ -256,7 +260,7 @@ fn span_pixel_scalar(ctx: &mut GlCtx, sp: &SpanParams, px: i32, py: i32) {
     let wa = e_bc / sum;
     let wb = e_ca / sum;
     let wc = e_ab / sum;
-    let (ia, ib, ic) = (sp.ia, sp.ib, sp.ic);
+    let (ia, ib, ic) = (span.ia, span.ib, span.ic);
     let iw = wa * ia + wb * ib + wc * ic;
     let interp = |attr_a: f32, attr_b: f32, attr_c: f32| {
         if iw != 0.0 {
@@ -267,14 +271,14 @@ fn span_pixel_scalar(ctx: &mut GlCtx, sp: &SpanParams, px: i32, py: i32) {
     };
     let mut varyings = [0.0_f32; MAX_VARYING_FLOATS];
     for (slot, dst) in varyings.iter_mut().enumerate() {
-        let av = a.varyings.get(slot).copied().unwrap_or(0.0);
-        let bv = b.varyings.get(slot).copied().unwrap_or(0.0);
-        let cv = c.varyings.get(slot).copied().unwrap_or(0.0);
-        *dst = interp(av, bv, cv);
+        let a_varying = a.varyings.get(slot).copied().unwrap_or(0.0);
+        let b_varying = b.varyings.get(slot).copied().unwrap_or(0.0);
+        let c_varying = c.varyings.get(slot).copied().unwrap_or(0.0);
+        *dst = interp(a_varying, b_varying, c_varying);
     }
-    let [ar, ag, ab, aa] = sp.col_a;
-    let [br, bg, bb, ba] = sp.col_b;
-    let [cr, cg, cb, ca] = sp.col_c;
+    let [ar, ag, ab, aa] = span.col_a;
+    let [br, bg, bb, ba] = span.col_b;
+    let [cr, cg, cb, ca] = span.col_c;
     write_fragment(
         ctx,
         px,
@@ -286,7 +290,7 @@ fn span_pixel_scalar(ctx: &mut GlCtx, sp: &SpanParams, px: i32, py: i32) {
         interp(aa, ba, ca),
         interp(a.u, b.u, c.u),
         interp(a.v, b.v, c.v),
-        sp.linear,
+        span.linear,
         &varyings,
     );
 }
@@ -300,60 +304,60 @@ fn span_pixel_scalar(ctx: &mut GlCtx, sp: &SpanParams, px: i32, py: i32) {
 /// `write_fragment` minus the bounds/depth stages this walk runs itself.
 #[cfg(target_arch = "aarch64")]
 #[expect(unsafe_code)]
-fn spans_neon(ctx: &mut GlCtx, sp: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i32) {
+fn spans_neon(ctx: &mut GlCtx, span: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i32) {
     use neon::{interp_attr4, pack_colors4, span_chunk};
     let width = ctx.width;
     let shader_active = ctx.program_active != 0;
     // The fully-vectorized tail needs no per-pixel fragment decisions.
-    let ffp_fast = !shader_active && !ctx.texture_2d && !ctx.blend;
+    let ffp_fast_path = !shader_active && !ctx.texture_2d && !ctx.blend;
     for py in y0..y1 {
         let cy = py as f32 + 0.5;
-        let row = usize::try_from(py)
+        let row_start = usize::try_from(py)
             .unwrap_or(0)
             .saturating_mul(usize::try_from(width).unwrap_or(0));
         let mut px = x0;
         while px + 4 <= x1 {
-            let base = row + usize::try_from(px).unwrap_or(0);
+            let pixel_base = row_start + usize::try_from(px).unwrap_or(0);
             // In-bounds by the span clamp: base+3 < width·height.
             let mut existing = [1.0_f32; 4];
             if ctx.depth_test {
-                existing.copy_from_slice(&ctx.depth[base..base + 4]);
+                existing.copy_from_slice(&ctx.depth[pixel_base..pixel_base + 4]);
             }
             // SAFETY: NEON is baseline on aarch64; the depth slice read is
             // in-bounds by the span clamp.
             let chunk =
-                unsafe { span_chunk(sp, px, cy, &existing, ctx.depth_test, ctx.depth_func) };
+                unsafe { span_chunk(span, px, cy, &existing, ctx.depth_test, ctx.depth_func) };
             // A fragment reaches the depth write only when inside AND
             // passing (the scalar path returns before the write otherwise).
-            let active = chunk.inside & chunk.depth_pass;
-            if ctx.depth_mask && active != 0 {
+            let active_mask = chunk.inside & chunk.depth_pass;
+            if ctx.depth_mask && active_mask != 0 {
                 for (k, z) in chunk.z.iter().enumerate() {
-                    if active & (1 << k) != 0
-                        && let Some(slot) = ctx.depth.get_mut(base + k)
+                    if active_mask & (1 << k) != 0
+                        && let Some(slot) = ctx.depth.get_mut(pixel_base + k)
                     {
                         *slot = *z;
                     }
                 }
             }
-            if active == 0 {
+            if active_mask == 0 {
                 px += 4;
                 continue;
             }
-            if ffp_fast {
+            if ffp_fast_path {
                 // SAFETY: pure-value NEON arithmetic.
                 let (r4, g4, b4, a4) = unsafe {
                     (
-                        interp_attr4(sp, &chunk, sp.col_a[0], sp.col_b[0], sp.col_c[0]),
-                        interp_attr4(sp, &chunk, sp.col_a[1], sp.col_b[1], sp.col_c[1]),
-                        interp_attr4(sp, &chunk, sp.col_a[2], sp.col_b[2], sp.col_c[2]),
-                        interp_attr4(sp, &chunk, sp.col_a[3], sp.col_b[3], sp.col_c[3]),
+                        interp_attr4(span, &chunk, span.col_a[0], span.col_b[0], span.col_c[0]),
+                        interp_attr4(span, &chunk, span.col_a[1], span.col_b[1], span.col_c[1]),
+                        interp_attr4(span, &chunk, span.col_a[2], span.col_b[2], span.col_c[2]),
+                        interp_attr4(span, &chunk, span.col_a[3], span.col_b[3], span.col_c[3]),
                     )
                 };
                 // SAFETY: pure-value NEON arithmetic.
                 let colors = unsafe { pack_colors4(&r4, &g4, &b4, &a4) };
                 for (k, color) in colors.iter().enumerate() {
-                    if active & (1 << k) != 0
-                        && let Some(pixel) = ctx.backbuffer.get_mut(base + k)
+                    if active_mask & (1 << k) != 0
+                        && let Some(pixel) = ctx.backbuffer.get_mut(pixel_base + k)
                     {
                         *pixel = *color;
                     }
@@ -366,16 +370,25 @@ fn spans_neon(ctx: &mut GlCtx, sp: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i
                 // or when texture/blend stages run.
                 let mut varyings = [[0.0_f32; MAX_VARYING_FLOATS]; 4];
                 if shader_active {
-                    for (slot, vs) in
-                        sp.a.varyings
-                            .iter()
-                            .zip(sp.b.varyings.iter())
-                            .zip(sp.c.varyings.iter())
-                            .map(|((&va, &vb), &vc)| (va, vb, vc))
-                            .enumerate()
+                    for (slot, varying_triple) in span
+                        .a
+                        .varyings
+                        .iter()
+                        .zip(span.b.varyings.iter())
+                        .zip(span.c.varyings.iter())
+                        .map(|((&va, &vb), &vc)| (va, vb, vc))
+                        .enumerate()
                     {
                         // SAFETY: pure-value NEON arithmetic.
-                        let v4 = unsafe { interp_attr4(sp, &chunk, vs.0, vs.1, vs.2) };
+                        let v4 = unsafe {
+                            interp_attr4(
+                                span,
+                                &chunk,
+                                varying_triple.0,
+                                varying_triple.1,
+                                varying_triple.2,
+                            )
+                        };
                         for (k, lane) in v4.iter().enumerate() {
                             varyings[k][slot] = *lane;
                         }
@@ -384,19 +397,19 @@ fn spans_neon(ctx: &mut GlCtx, sp: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i
                 // SAFETY: pure-value NEON arithmetic.
                 let (r4, g4, b4, a4, u4, v4) = unsafe {
                     (
-                        interp_attr4(sp, &chunk, sp.col_a[0], sp.col_b[0], sp.col_c[0]),
-                        interp_attr4(sp, &chunk, sp.col_a[1], sp.col_b[1], sp.col_c[1]),
-                        interp_attr4(sp, &chunk, sp.col_a[2], sp.col_b[2], sp.col_c[2]),
-                        interp_attr4(sp, &chunk, sp.col_a[3], sp.col_b[3], sp.col_c[3]),
-                        interp_attr4(sp, &chunk, sp.a.u, sp.b.u, sp.c.u),
-                        interp_attr4(sp, &chunk, sp.a.v, sp.b.v, sp.c.v),
+                        interp_attr4(span, &chunk, span.col_a[0], span.col_b[0], span.col_c[0]),
+                        interp_attr4(span, &chunk, span.col_a[1], span.col_b[1], span.col_c[1]),
+                        interp_attr4(span, &chunk, span.col_a[2], span.col_b[2], span.col_c[2]),
+                        interp_attr4(span, &chunk, span.col_a[3], span.col_b[3], span.col_c[3]),
+                        interp_attr4(span, &chunk, span.a.u, span.b.u, span.c.u),
+                        interp_attr4(span, &chunk, span.a.v, span.b.v, span.c.v),
                     )
                 };
                 for k in 0..4 {
-                    if active & (1 << k) != 0 {
+                    if active_mask & (1 << k) != 0 {
                         shade_and_store(
                             ctx,
-                            base + k,
+                            pixel_base + k,
                             px + k as i32,
                             py,
                             chunk.z[k],
@@ -406,7 +419,7 @@ fn spans_neon(ctx: &mut GlCtx, sp: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i
                             a4[k],
                             u4[k],
                             v4[k],
-                            sp.linear,
+                            span.linear,
                             &varyings[k],
                         );
                     }
@@ -415,22 +428,22 @@ fn spans_neon(ctx: &mut GlCtx, sp: &SpanParams, x0: i32, x1: i32, y0: i32, y1: i
             px += 4;
         }
         for px in px..x1 {
-            span_pixel_scalar(ctx, sp, px, py);
+            span_pixel_scalar(ctx, span, px, py);
         }
     }
 }
 
 /// Convert to the d3d9 screen-vertex shape (the shared footprint helper).
 #[must_use]
-fn to_d3d(v: GlScreenVertex) -> ScreenVertex {
+fn to_d3d(vertex: GlScreenVertex) -> ScreenVertex {
     ScreenVertex {
-        x: v.x,
-        y: v.y,
-        z: v.z,
-        w: v.w,
-        color: v.color,
-        u: v.u,
-        v: v.v,
+        x: vertex.x,
+        y: vertex.y,
+        z: vertex.z,
+        w: vertex.w,
+        color: vertex.color,
+        u: vertex.u,
+        v: vertex.v,
     }
 }
 

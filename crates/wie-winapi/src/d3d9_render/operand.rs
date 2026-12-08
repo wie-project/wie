@@ -52,12 +52,28 @@ pub(super) trait ShaderRegisters {
             return;
         };
         let [x, y, z, w] = value;
-        let [ox, oy, oz, ow] = *target;
+        let [old_x, old_y, old_z, old_w] = *target;
         *target = [
-            if mask & D3DSP_WRITEMASK_0 != 0 { x } else { ox },
-            if mask & D3DSP_WRITEMASK_1 != 0 { y } else { oy },
-            if mask & D3DSP_WRITEMASK_2 != 0 { z } else { oz },
-            if mask & D3DSP_WRITEMASK_3 != 0 { w } else { ow },
+            if mask & D3DSP_WRITEMASK_0 != 0 {
+                x
+            } else {
+                old_x
+            },
+            if mask & D3DSP_WRITEMASK_1 != 0 {
+                y
+            } else {
+                old_y
+            },
+            if mask & D3DSP_WRITEMASK_2 != 0 {
+                z
+            } else {
+                old_z
+            },
+            if mask & D3DSP_WRITEMASK_3 != 0 {
+                w
+            } else {
+                old_w
+            },
         ];
     }
 }
@@ -65,13 +81,13 @@ pub(super) trait ShaderRegisters {
 /// Read the `i`-th component without indexing syntax (repo lint).
 #[inline]
 #[must_use]
-pub(super) fn comp(value: [f32; 4], i: usize) -> f32 {
+pub(super) fn component(value: [f32; 4], i: usize) -> f32 {
     value.get(i).copied().unwrap_or(0.0)
 }
 
 /// Read the `i`-th component of a raw integer value.
 #[must_use]
-pub(super) fn comp_opt(value: [i32; 4], i: usize) -> i32 {
+pub(super) fn int_component(value: [i32; 4], i: usize) -> i32 {
     value.get(i).copied().unwrap_or(0)
 }
 
@@ -113,10 +129,10 @@ pub(super) fn apply_src_mod(value: [f32; 4], src_mod: u8) -> [f32; 4] {
 #[must_use]
 pub(super) fn apply_swizzle(value: [f32; 4], swizzle: [u8; 4]) -> [f32; 4] {
     [
-        comp(value, usize::from(swizzle[0])),
-        comp(value, usize::from(swizzle[1])),
-        comp(value, usize::from(swizzle[2])),
-        comp(value, usize::from(swizzle[3])),
+        component(value, usize::from(swizzle[0])),
+        component(value, usize::from(swizzle[1])),
+        component(value, usize::from(swizzle[2])),
+        component(value, usize::from(swizzle[3])),
     ]
 }
 
@@ -137,20 +153,20 @@ pub(super) fn read_operand_i32<R: ShaderRegisters>(regs: &R, op: &Operand) -> [i
     let index = regs.effective_index(op);
     if op.reg_type == RegType::Loop {
         let raw = regs.fetch_i32(index);
-        let sw = op.swizzle;
+        let swizzle = op.swizzle;
         [
-            comp_opt(raw, usize::from(sw[0])),
-            comp_opt(raw, usize::from(sw[1])),
-            comp_opt(raw, usize::from(sw[2])),
-            comp_opt(raw, usize::from(sw[3])),
+            int_component(raw, usize::from(swizzle[0])),
+            int_component(raw, usize::from(swizzle[1])),
+            int_component(raw, usize::from(swizzle[2])),
+            int_component(raw, usize::from(swizzle[3])),
         ]
     } else {
         let value = read_operand(regs, op);
         [
-            comp(value, 0).trunc() as i32,
-            comp(value, 1).trunc() as i32,
-            comp(value, 2).trunc() as i32,
-            comp(value, 3).trunc() as i32,
+            component(value, 0).trunc() as i32,
+            component(value, 1).trunc() as i32,
+            component(value, 2).trunc() as i32,
+            component(value, 3).trunc() as i32,
         ]
     }
 }

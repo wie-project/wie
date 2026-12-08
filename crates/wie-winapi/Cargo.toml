@@ -20,10 +20,29 @@ notify = { version = "7", features = ["macos_kqueue"] }
 dirs = "6"
 sha1 = "0.10"
 sha2 = "0.10"
+# Guest DLLs are mapped, not read: no whole-file heap copy (10 MB for shell32) per load.
+memmap2 = "0.9"
 
 wie-cpu = { path = "../wie-cpu" }
 goblin.workspace = true
 wie-pe = { path = "../wie-pe" }
+
+# WGSL → MSL translation for the D3D9 renderer (`src/gpu/d3d9/msl.rs`). naga is
+# a pure-Rust translator, so the host keeps its no-C-dependency property
+# (`cargo tree --workspace -i cc` stays empty) and every Metal call stays inside
+# safe-metal. `wgsl-in` parses what `gpu::d3d9::wgsl` generates, `msl-out` writes
+# the Metal shading language safe-metal's `Library::from_source` compiles; the
+# bounds-check policies on that output are the reason it is naga and not a
+# hand-written text rewriter. Version 30 is the line wgpu used to pull, so it is
+# already in Cargo.lock.
+naga = { version = "30", features = ["wgsl-in", "msl-out"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The GPU a guest renderer draws into (`src/gpu`): the process-wide Metal device
+# and the offscreen render targets. Target-gated because safe-metal is empty
+# everywhere else — the `gpu` module's types stay defined on every target (a
+# published frame has one GPU payload type) but only macOS can create one.
+safe-metal = { path = "../safe-metal" }
 
 [lints]
 workspace = true

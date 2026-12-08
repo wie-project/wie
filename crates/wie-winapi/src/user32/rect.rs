@@ -1,6 +1,6 @@
 //! USER32 rectangle helpers — pure rect math.
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 use anyhow::{Context, Result};
 
 use crate::guest_layout::WinRect;

@@ -128,30 +128,30 @@ pub fn set_mouse_reporting(enabled: bool) {
 /// - `WINDOW_BUFFER_SIZE_RECORD`: `dwSize` COORD at 4
 #[must_use]
 pub fn encode_record(record: InputRecord) -> [u8; INPUT_RECORD_SIZE] {
-    let mut out = [0_u8; INPUT_RECORD_SIZE];
+    let mut record_bytes = [0_u8; INPUT_RECORD_SIZE];
     match record {
         InputRecord::Key(event) => {
-            put_u16(&mut out, 0, KEY_EVENT);
-            put_u32(&mut out, 4, u32::from(event.key_down));
-            put_u16(&mut out, 8, event.repeat_count);
-            put_u16(&mut out, 10, event.virtual_key_code);
-            put_u16(&mut out, 12, event.virtual_scan_code);
-            put_u16(&mut out, 14, event.unit);
-            put_u32(&mut out, 16, event.control_key_state);
+            put_u16(&mut record_bytes, 0, KEY_EVENT);
+            put_u32(&mut record_bytes, 4, u32::from(event.key_down));
+            put_u16(&mut record_bytes, 8, event.repeat_count);
+            put_u16(&mut record_bytes, 10, event.virtual_key_code);
+            put_u16(&mut record_bytes, 12, event.virtual_scan_code);
+            put_u16(&mut record_bytes, 14, event.unit);
+            put_u32(&mut record_bytes, 16, event.control_key_state);
         }
         InputRecord::Mouse(event) => {
-            put_u16(&mut out, 0, MOUSE_EVENT);
-            put_u32(&mut out, 4, event.position.to_packed());
-            put_u32(&mut out, 8, event.button_state);
-            put_u32(&mut out, 12, event.control_key_state);
-            put_u32(&mut out, 16, event.event_flags);
+            put_u16(&mut record_bytes, 0, MOUSE_EVENT);
+            put_u32(&mut record_bytes, 4, event.position.to_packed());
+            put_u32(&mut record_bytes, 8, event.button_state);
+            put_u32(&mut record_bytes, 12, event.control_key_state);
+            put_u32(&mut record_bytes, 16, event.event_flags);
         }
         InputRecord::WindowBufferSize(size) => {
-            put_u16(&mut out, 0, WINDOW_BUFFER_SIZE_EVENT);
-            put_u32(&mut out, 4, size.to_packed());
+            put_u16(&mut record_bytes, 0, WINDOW_BUFFER_SIZE_EVENT);
+            put_u32(&mut record_bytes, 4, size.to_packed());
         }
     }
-    out
+    record_bytes
 }
 
 fn put_u16(buffer: &mut [u8; INPUT_RECORD_SIZE], offset: usize, value: u16) {

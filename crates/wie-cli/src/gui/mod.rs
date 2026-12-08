@@ -1,4 +1,4 @@
-//! Cross-thread GUI presenter: winit window + wgpu (Metal) surface.
+//! Cross-thread GUI presenter: a winit window and a Core Animation surface.
 //!
 //! The modules are public so the GUI bridges (the print/page-setup panels, the
 //! dialog hooks, the headless screenshot entry) can be driven — and tested —
@@ -9,7 +9,8 @@
 //!
 //! * macOS-only — the *windowed presenter*: `app` (the winit
 //!   `ApplicationHandler`, its `input_events` / `native_dialog` submodules,
-//!   `present_wgpu`'s wgpu Metal surface, `menu_bar`'s muda/NSMenu bridge),
+//!   `present`'s Core Animation IOSurface presenter — and `menu_bar`'s
+//!   muda/NSMenu bridge),
 //!   plus `input` and `input_script`, the two modules that feed it. `input` is
 //!   the Win32 message/scale vocabulary translated *from* winit events;
 //!   `input_script` is the `--input-script` driver, which `--gui` requires and
@@ -19,7 +20,7 @@
 //!   build free of the ~50 dead-code warnings that gating `app` alone would
 //!   leave behind. None of them has a non-Apple implementation — not
 //!   "unfinished", absent by design — and gating at the `mod` declaration keeps
-//!   winit/wgpu/muda out of a non-macOS dependency graph entirely.
+//!   winit/muda out of a non-macOS dependency graph entirely.
 //!
 //! * portable — the *guest-visible* GUI surface: [`arg_preflight`],
 //!   [`find_dialog`], [`font_dialog`], [`headless`], [`file_dialog`],
@@ -33,35 +34,28 @@
 //! per-item `#[cfg]` behind a portable no-op stub; that predates this split
 //! and was left alone.
 //!
-//! FEATURE GATING, on top of the platform split: the macOS windowed subtree
-//! and the native panel bridges live behind the crate's `gui` cargo feature
-//! (default ON — see `Cargo.toml`). The opt-out is the headless build
-//! (`cargo build -p wie-cli --no-default-features`): it must not link
-//! AppKit/QuartzCore/Metal/Carbon, because dyld loads the linked chain eagerly
-//! on every spawn (~40 uniquely-loaded dylibs) for guests that never open a
-//! window (docs/perf-backlog.md §1). winit/muda/rfd/objc2-*/wgpu carry their
-//! own eager `#[link]` attributes, so only removing them from the dependency
-//! graph drops the frameworks — a dlopen shim around our own call sites
-//! cannot. The default build has `--gui` and the native print/page-setup/file
-//! panels; the headless surface (screenshot, find/font dialogs, policy
-//! stubs) works in both builds.
+//! The macOS windowed subtree and the native panel bridges are always built on
+//! macOS: WIE has no headless build. Off macOS (the non-macOS compile check)
+//! they are compiled out by `target_os`; the headless surface (screenshot,
+//! print-to-BMP) builds everywhere.
 
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod app;
 pub mod arg_preflight;
 pub mod capture;
+#[cfg(target_os = "macos")]
 pub mod file_dialog;
-pub mod find_dialog;
-pub mod font_dialog;
 pub mod headless;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod identity;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod input;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod input_script;
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 pub mod menu_bar;
-#[cfg(all(target_os = "macos", feature = "gui"))]
-pub mod present_wgpu;
+#[cfg(target_os = "macos")]
+pub mod present;
+#[cfg(target_os = "macos")]
+pub mod present_layer;
 pub mod print;

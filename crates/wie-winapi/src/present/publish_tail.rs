@@ -17,9 +17,9 @@ pub(crate) fn blit_frame_into(
 ) {
     if frame_width == dst_width && frame_height == dst_height {
         if dst_stride == dst_width {
-            let n = dst.len().min(frame.len());
-            if let (Some(d), Some(s)) = (dst.get_mut(..n), frame.get(..n)) {
-                d.copy_from_slice(s);
+            let common_len = dst.len().min(frame.len());
+            if let (Some(dst), Some(src)) = (dst.get_mut(..common_len), frame.get(..common_len)) {
+                dst.copy_from_slice(src);
             }
         } else {
             // Pitched destination: copy each logical row at its stride.
@@ -29,13 +29,13 @@ pub(crate) fn blit_frame_into(
             for row in 0..height {
                 let src_start = row.saturating_mul(width);
                 let dst_start = row.saturating_mul(stride);
-                let (Some(src), Some(d)) = (
+                let (Some(src), Some(dst)) = (
                     frame.get(src_start..src_start.saturating_add(width)),
                     dst.get_mut(dst_start..dst_start.saturating_add(width)),
                 ) else {
                     break;
                 };
-                d.copy_from_slice(src);
+                dst.copy_from_slice(src);
             }
         }
     } else {

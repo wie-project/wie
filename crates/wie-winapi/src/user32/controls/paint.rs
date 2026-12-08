@@ -40,16 +40,21 @@ use crate::user32::{
     write_guest_utf16_c_string,
 };
 
-/// The direct child of `top` on the ancestor chain of `w` — the window in
-/// `top`'s immediate child list that is `w` itself (when `w` is a direct
-/// child) or the ancestor of `w` at that level. `None` when `w` is not in
-/// `top`'s subtree (a different surface, or an orphan).
-fn z_child_of(windows: &[crate::WindowRecord], top: u64, w: u64) -> Option<u64> {
-    let mut current = w;
+/// The direct child of `top_handle` on the ancestor chain of `handle` — the
+/// window in `top_handle`'s immediate child list that is `handle` itself
+/// (when `handle` is a direct child) or the ancestor of `handle` at that
+/// level. `None` when `handle` is not in `top_handle`'s subtree (a
+/// different surface, or an orphan).
+fn direct_child_ancestor(
+    windows: &[crate::WindowRecord],
+    top_handle: u64,
+    handle: u64,
+) -> Option<u64> {
+    let mut current = handle;
     loop {
         let window = windows.iter().find(|win| win.handle.as_u64() == current)?;
         let parent = window.parent_handle.as_u64();
-        if parent == top {
+        if parent == top_handle {
             return Some(current);
         }
         if parent == 0 || parent == current {
@@ -59,10 +64,15 @@ fn z_child_of(windows: &[crate::WindowRecord], top: u64, w: u64) -> Option<u64> 
     }
 }
 
-/// The position of `w` inside `top`'s surface (accumulated child offsets).
-fn surface_position_of(windows: &[crate::WindowRecord], top: u64, w: u64) -> (i32, i32) {
+/// The position of `handle` inside `top_handle`'s surface (accumulated child
+/// offsets).
+fn position_in_surface(
+    windows: &[crate::WindowRecord],
+    top_handle: u64,
+    handle: u64,
+) -> (i32, i32) {
     let (mut x, mut y) = (0_i32, 0_i32);
-    let mut current = w;
+    let mut current = handle;
     loop {
         let Some(window) = windows.iter().find(|win| win.handle.as_u64() == current) else {
             return (x, y);
@@ -70,7 +80,7 @@ fn surface_position_of(windows: &[crate::WindowRecord], top: u64, w: u64) -> (i3
         x = x.saturating_add(window.x);
         y = y.saturating_add(window.y);
         let parent = window.parent_handle.as_u64();
-        if parent == top {
+        if parent == top_handle {
             return (x, y);
         }
         if parent == 0 || parent == current {
@@ -96,11 +106,11 @@ fn surface_position_of(windows: &[crate::WindowRecord], top: u64, w: u64) -> (i3
 /// below it) or its descendant (paints on top of it, own paint) — neither is
 /// a clip for the painter.
 pub(crate) fn above_window_rects(state: &WinApiState, top_hwnd: u64, dc_window: u64) -> Vec<IRect> {
-    let Some(ws) = state.try_window_state() else {
+    let Some(window_state) = state.try_window_state() else {
         return Vec::new();
     };
-    let windows = &ws.windows;
-    let Some(dc_zchild) = z_child_of(windows, top_hwnd, dc_window) else {
+    let windows = &window_state.windows;
+    let Some(dc_zchild) = direct_child_ancestor(windows, top_hwnd, dc_window) else {
         return Vec::new();
     };
     let Some(dc_zindex) = windows.iter().position(|w| w.handle.as_u64() == dc_zchild) else {
@@ -111,7 +121,7 @@ pub(crate) fn above_window_rects(state: &WinApiState, top_hwnd: u64, dc_window: 
         if !window.visible || window.handle.as_u64() == dc_window {
             continue;
         }
-        let Some(zchild) = z_child_of(windows, top_hwnd, window.handle.as_u64()) else {
+        let Some(zchild) = direct_child_ancestor(windows, top_hwnd, window.handle.as_u64()) else {
             continue;
         };
         if zchild == dc_zchild {
@@ -125,7 +135,7 @@ pub(crate) fn above_window_rects(state: &WinApiState, top_hwnd: u64, dc_window: 
         if !above {
             continue;
         }
-        let (x, y) = surface_position_of(windows, top_hwnd, window.handle.as_u64());
+        let (x, y) = position_in_surface(windows, top_hwnd, window.handle.as_u64());
         clip.push(IRect::from_xywh(x, y, window.width, window.height));
     }
     clip
@@ -801,7 +811,7 @@ pub(super) fn button_invalidate_pressed(state: &mut WinApiState, hwnd: u64) {
 ///
 /// `pub(crate)` (not `pub(super)` like the other helpers): the SetWindowText
 /// handlers in `user32::window` call it outside the control dispatch.
-pub(crate) fn label_invalidate_text_change(
+pub(crate) fn invalidate_label_on_text_change(
     state: &mut WinApiState,
     hwnd: u64,
     old_text: &str,
@@ -979,20 +989,20 @@ mod tests {
     /// min/max), including a rect that extends past the other.
     #[test]
     fn union_rect_covers_both_inputs() {
-        let a = IRect {
+        let first = IRect {
             left: 10,
             top: 20,
             right: 30,
             bottom: 40,
         };
-        let b = IRect {
+        let second = IRect {
             left: 25,
             top: 35,
             right: 60,
             bottom: 50,
         };
         assert_eq!(
-            union_rect(a, b),
+            union_rect(first, second),
             IRect {
                 left: 10,
                 top: 20,

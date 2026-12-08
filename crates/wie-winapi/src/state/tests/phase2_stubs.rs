@@ -6,7 +6,7 @@ use super::*;
 use crate::user32::write_guest_u32;
 
 /// Dispatch one kernel32 API through the extra-dispatch table.
-fn dispatch_k32(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
+fn dispatch_kernel32(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
     let mut ctx = HandlerContext::new(engine, default_env(), state);
     kernel32::dispatch_kernel32_extra(&mut ctx, name)
         .expect("dispatch must succeed")
@@ -15,7 +15,7 @@ fn dispatch_k32(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u6
 }
 
 /// Dispatch one user32 API through the extra-dispatch table.
-fn dispatch_u32(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
+fn dispatch_user32(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
     let mut ctx = HandlerContext::new(engine, default_env(), state);
     user32::dispatch_user32_extra(&mut ctx, name)
         .expect("dispatch must succeed")
@@ -29,13 +29,21 @@ fn test_initialize_critical_section_ex_writes_spin_count() {
     let mut state = default_winapi_state();
     let cs = 0x3000_u64;
     write_regs(&mut engine, cs, 0x1000, 0, 0, 0);
-    dispatch_k32(&mut engine, &mut state, "InitializeCriticalSectionEx");
-    let mut spin = [0_u8; 8];
-    engine.mem_read(cs + 0x20, &mut spin).expect("spin count");
-    assert_eq!(u64::from_le_bytes(spin), 0x1000);
-    let mut lock = [0_u8; 4];
-    engine.mem_read(cs + 8, &mut lock).expect("lock count");
-    assert_eq!(u32::from_le_bytes(lock), u32::MAX, "unlocked = -1");
+    dispatch_kernel32(&mut engine, &mut state, "InitializeCriticalSectionEx");
+    let mut spin_count_bytes = [0_u8; 8];
+    engine
+        .mem_read(cs + 0x20, &mut spin_count_bytes)
+        .expect("spin count");
+    assert_eq!(u64::from_le_bytes(spin_count_bytes), 0x1000);
+    let mut lock_count_bytes = [0_u8; 4];
+    engine
+        .mem_read(cs + 8, &mut lock_count_bytes)
+        .expect("lock count");
+    assert_eq!(
+        u32::from_le_bytes(lock_count_bytes),
+        u32::MAX,
+        "unlocked = -1"
+    );
 }
 
 #[test]
@@ -44,16 +52,19 @@ fn test_try_enter_critical_section_acquires_when_free() {
     let mut state = default_winapi_state();
     let cs = 0x3000_u64;
     write_regs(&mut engine, cs, 0, 0, 0, 0);
-    dispatch_k32(&mut engine, &mut state, "InitializeCriticalSectionEx");
+    dispatch_kernel32(&mut engine, &mut state, "InitializeCriticalSectionEx");
     write_regs(&mut engine, cs, 0, 0, 0, 0);
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "TryEnterCriticalSection"),
+        dispatch_kernel32(&mut engine, &mut state, "TryEnterCriticalSection"),
         1
     );
     // Owned by the current thread now.
-    let mut owner = [0_u8; 8];
-    engine.mem_read(cs + 16, &mut owner).expect("owner");
-    assert_eq!(u64::from_le_bytes(owner), u64::from(PRIMARY_THREAD_ID));
+    let mut owner_bytes = [0_u8; 8];
+    engine.mem_read(cs + 16, &mut owner_bytes).expect("owner");
+    assert_eq!(
+        u64::from_le_bytes(owner_bytes),
+        u64::from(PRIMARY_THREAD_ID)
+    );
 }
 
 #[test]
@@ -62,14 +73,14 @@ fn test_try_enter_critical_section_fails_when_owned_by_other() {
     let mut state = default_winapi_state();
     let cs = 0x3000_u64;
     write_regs(&mut engine, cs, 0, 0, 0, 0);
-    dispatch_k32(&mut engine, &mut state, "InitializeCriticalSectionEx");
+    dispatch_kernel32(&mut engine, &mut state, "InitializeCriticalSectionEx");
     // Simulate another thread owning it: write OwningThread = 0x999.
     engine
         .mem_write(cs + 16, &0x999_u64.to_le_bytes())
         .expect("owner");
     write_regs(&mut engine, cs, 0, 0, 0, 0);
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "TryEnterCriticalSection"),
+        dispatch_kernel32(&mut engine, &mut state, "TryEnterCriticalSection"),
         0,
         "contended lock must not be acquired"
     );
@@ -80,7 +91,7 @@ fn test_create_mutex_a_and_release_mutex_round_trip() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0, 0, 0, 0, 0);
-    let handle = dispatch_k32(&mut engine, &mut state, "CreateMutexA");
+    let handle = dispatch_kernel32(&mut engine, &mut state, "CreateMutexA");
     assert_ne!(handle, 0, "mutex handle must be non-NULL");
     // A freshly created mutex is signaled (waitable).
     let sem = match state.kernel.sync.object(handle) {
@@ -93,8 +104,14 @@ fn test_create_mutex_a_and_release_mutex_round_trip() {
     assert_eq!(wait, crate::WAIT_OBJECT_0);
     // ReleaseMutex succeeds and re-signals.
     write_regs(&mut engine, handle, 0, 0, 0, 0);
-    assert_eq!(dispatch_k32(&mut engine, &mut state, "ReleaseMutex"), 1);
-    assert_eq!(dispatch_k32(&mut engine, &mut state, "ReleaseMutex"), 1);
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "ReleaseMutex"),
+        1
+    );
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "ReleaseMutex"),
+        1
+    );
 }
 
 #[test]
@@ -108,18 +125,20 @@ fn test_slist_head_init_and_flush() {
         .expect("head");
     write_regs(&mut engine, head, 0, 0, 0, 0);
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "InterlockedFlushSList"),
+        dispatch_kernel32(&mut engine, &mut state, "InterlockedFlushSList"),
         0x1230,
         "flush returns the masked first element"
     );
-    let mut cleared = [0_u8; 16];
-    engine.mem_read(head, &mut cleared).expect("cleared head");
-    assert_eq!(cleared, [0_u8; 16], "header reset to empty");
+    let mut head_bytes = [0_u8; 16];
+    engine
+        .mem_read(head, &mut head_bytes)
+        .expect("cleared head");
+    assert_eq!(head_bytes, [0_u8; 16], "header reset to empty");
 
     write_regs(&mut engine, head, 0, 0, 0, 0);
-    dispatch_k32(&mut engine, &mut state, "InitializeSListHead");
-    engine.mem_read(head, &mut cleared).expect("zeroed head");
-    assert_eq!(cleared, [0_u8; 16]);
+    dispatch_kernel32(&mut engine, &mut state, "InitializeSListHead");
+    engine.mem_read(head, &mut head_bytes).expect("zeroed head");
+    assert_eq!(head_bytes, [0_u8; 16]);
 }
 
 #[test]
@@ -128,7 +147,7 @@ fn test_get_process_id_pseudohandle_returns_current_pid() {
     let mut state = default_winapi_state();
     write_regs(&mut engine, u64::MAX, 0, 0, 0, 0);
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "GetProcessId"),
+        dispatch_kernel32(&mut engine, &mut state, "GetProcessId"),
         crate::kernel32::FAKE_CURRENT_PROCESS_ID
     );
 }
@@ -138,18 +157,21 @@ fn test_trivial_kernel32_constants() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0, 0, 0, 0, 0);
-    assert_eq!(dispatch_k32(&mut engine, &mut state, "SetStdHandle"), 1);
-    assert_eq!(dispatch_k32(&mut engine, &mut state, "CancelIo"), 1);
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "SetThreadExecutionState"),
+        dispatch_kernel32(&mut engine, &mut state, "SetStdHandle"),
+        1
+    );
+    assert_eq!(dispatch_kernel32(&mut engine, &mut state, "CancelIo"), 1);
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "SetThreadExecutionState"),
         0
     );
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "SetThreadPriority"),
+        dispatch_kernel32(&mut engine, &mut state, "SetThreadPriority"),
         1
     );
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "UnhandledExceptionFilter"),
+        dispatch_kernel32(&mut engine, &mut state, "UnhandledExceptionFilter"),
         0
     );
 }
@@ -160,7 +182,7 @@ fn test_ver_set_condition_mask_packs_condition() {
     let mut state = default_winapi_state();
     // VerSetConditionMask(mask=0, TypeBitMask=1 /*VER_MAJORVERSION*/, Condition=3 /*VER_GREATER_EQUAL*/)
     write_regs(&mut engine, 0, 1, 3, 0, 0);
-    let mask = dispatch_k32(&mut engine, &mut state, "VerSetConditionMask");
+    let mask = dispatch_kernel32(&mut engine, &mut state, "VerSetConditionMask");
     assert_eq!(mask & 0b11, 0b11, "condition 3 packed into type-1 pair");
     assert_eq!(mask >> 2, 0, "no other type bits touched");
 }
@@ -171,27 +193,31 @@ fn test_verify_version_info_w_matches_guest_os() {
     let mut state = default_winapi_state();
     let info = 0x3000_u64;
     // OSVERSIONINFOEXW: size=284, major=10, minor=0, build=19045, platform=2.
-    let mut b = [0_u8; 0x14];
-    b[0..4].copy_from_slice(&284_u32.to_le_bytes());
-    b[4..8].copy_from_slice(&10_u32.to_le_bytes());
-    b[8..12].copy_from_slice(&0_u32.to_le_bytes());
-    b[12..16].copy_from_slice(&19045_u32.to_le_bytes());
-    b[16..20].copy_from_slice(&2_u32.to_le_bytes());
-    engine.mem_write(info, &b).expect("write OSVERSIONINFOEXW");
+    let mut version_info_bytes = [0_u8; 0x14];
+    version_info_bytes[0..4].copy_from_slice(&284_u32.to_le_bytes());
+    version_info_bytes[4..8].copy_from_slice(&10_u32.to_le_bytes());
+    version_info_bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
+    version_info_bytes[12..16].copy_from_slice(&19045_u32.to_le_bytes());
+    version_info_bytes[16..20].copy_from_slice(&2_u32.to_le_bytes());
+    engine
+        .mem_write(info, &version_info_bytes)
+        .expect("write OSVERSIONINFOEXW");
     // Condition mask: VER_MAJORVERSION(1)=VER_GREATER_EQUAL(3) → bits 0-1 = 3;
     // VER_MINORVERSION(2)=VER_GREATER_EQUAL(3) → bits 2-3 = 3.
     write_regs(&mut engine, info, 0x3, 0b1111, 0, 0);
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "VerifyVersionInfoW"),
+        dispatch_kernel32(&mut engine, &mut state, "VerifyVersionInfoW"),
         1,
         "guest OS 10.0.19045 satisfies >= 10.0"
     );
     // A version requirement of 11.0 must fail.
-    b[4..8].copy_from_slice(&11_u32.to_le_bytes());
-    engine.mem_write(info, &b).expect("rewrite version");
+    version_info_bytes[4..8].copy_from_slice(&11_u32.to_le_bytes());
+    engine
+        .mem_write(info, &version_info_bytes)
+        .expect("rewrite version");
     write_regs(&mut engine, info, 0x3, 0b1111, 0, 0);
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "VerifyVersionInfoW"),
+        dispatch_kernel32(&mut engine, &mut state, "VerifyVersionInfoW"),
         0
     );
 }
@@ -203,13 +229,15 @@ fn test_get_system_power_status_on_ac_no_battery() {
     let status = 0x3000_u64;
     write_regs(&mut engine, status, 0, 0, 0, 0);
     assert_eq!(
-        dispatch_k32(&mut engine, &mut state, "GetSystemPowerStatus"),
+        dispatch_kernel32(&mut engine, &mut state, "GetSystemPowerStatus"),
         1
     );
-    let mut b = [0_u8; 12];
-    engine.mem_read(status, &mut b).expect("power status");
-    assert_eq!(b[0], 1, "AC line");
-    assert_eq!(b[1], 0x80, "no battery");
+    let mut status_bytes = [0_u8; 12];
+    engine
+        .mem_read(status, &mut status_bytes)
+        .expect("power status");
+    assert_eq!(status_bytes[0], 1, "AC line");
+    assert_eq!(status_bytes[1], 0x80, "no battery");
 }
 
 // ── user32 batch ───────────────────────────────────────────────────────────
@@ -218,40 +246,40 @@ fn test_get_system_power_status_on_ac_no_battery() {
 fn test_intersect_rect_math() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let out = 0x3000_u64;
-    let r1 = 0x3100_u64;
-    let r2 = 0x3200_u64;
+    let out_va = 0x3000_u64;
+    let rect1_va = 0x3100_u64;
+    let rect2_va = 0x3200_u64;
     // r1 = (0,0,100,100), r2 = (50,50,150,150)
-    let mut b = [0_u8; 16];
-    for (i, v) in [0_i32, 0, 100, 100].iter().enumerate() {
-        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    let mut rect_bytes = [0_u8; 16];
+    for (i, field_value) in [0_i32, 0, 100, 100].iter().enumerate() {
+        rect_bytes[i * 4..i * 4 + 4].copy_from_slice(&field_value.to_le_bytes());
     }
-    engine.mem_write(r1, &b).expect("r1");
-    for (i, v) in [50_i32, 50, 150, 150].iter().enumerate() {
-        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    engine.mem_write(rect1_va, &rect_bytes).expect("r1");
+    for (i, field_value) in [50_i32, 50, 150, 150].iter().enumerate() {
+        rect_bytes[i * 4..i * 4 + 4].copy_from_slice(&field_value.to_le_bytes());
     }
-    engine.mem_write(r2, &b).expect("r2");
-    write_regs(&mut engine, out, r1, r2, 0, 0);
+    engine.mem_write(rect2_va, &rect_bytes).expect("r2");
+    write_regs(&mut engine, out_va, rect1_va, rect2_va, 0, 0);
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "IntersectRect"),
+        dispatch_user32(&mut engine, &mut state, "IntersectRect"),
         1,
         "overlapping rects intersect"
     );
-    let mut res = [0_i32; 4];
-    engine.mem_read(out, &mut b).expect("result");
-    for (i, chunk) in b.chunks(4).enumerate() {
-        res[i] = i32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+    let mut intersection = [0_i32; 4];
+    engine.mem_read(out_va, &mut rect_bytes).expect("result");
+    for (i, chunk) in rect_bytes.chunks(4).enumerate() {
+        intersection[i] = i32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
     }
-    assert_eq!(res, [50, 50, 100, 100]);
+    assert_eq!(intersection, [50, 50, 100, 100]);
     // Disjoint rects: FALSE, result untouched.
-    engine.mem_write(r1, &b).expect("r1 kept");
-    for (i, v) in [200_i32, 200, 300, 300].iter().enumerate() {
-        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    engine.mem_write(rect1_va, &rect_bytes).expect("r1 kept");
+    for (i, field_value) in [200_i32, 200, 300, 300].iter().enumerate() {
+        rect_bytes[i * 4..i * 4 + 4].copy_from_slice(&field_value.to_le_bytes());
     }
-    engine.mem_write(r2, &b).expect("r2 moved");
-    write_regs(&mut engine, out, r1, r2, 0, 0);
+    engine.mem_write(rect2_va, &rect_bytes).expect("r2 moved");
+    write_regs(&mut engine, out_va, rect1_va, rect2_va, 0, 0);
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "IntersectRect"),
+        dispatch_user32(&mut engine, &mut state, "IntersectRect"),
         0,
         "disjoint rects do not intersect"
     );
@@ -261,23 +289,23 @@ fn test_intersect_rect_math() {
 fn test_pt_in_rect_math() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let rect = 0x3000_u64;
-    let mut b = [0_u8; 16];
-    for (i, v) in [10_i32, 20, 110, 120].iter().enumerate() {
-        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    let rect_va = 0x3000_u64;
+    let mut rect_bytes = [0_u8; 16];
+    for (i, field_value) in [10_i32, 20, 110, 120].iter().enumerate() {
+        rect_bytes[i * 4..i * 4 + 4].copy_from_slice(&field_value.to_le_bytes());
     }
-    engine.mem_write(rect, &b).expect("rect");
-    write_regs(&mut engine, rect, 50, 70, 0, 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "PtInRect"), 1);
-    write_regs(&mut engine, rect, 5, 70, 0, 0);
+    engine.mem_write(rect_va, &rect_bytes).expect("rect");
+    write_regs(&mut engine, rect_va, 50, 70, 0, 0);
+    assert_eq!(dispatch_user32(&mut engine, &mut state, "PtInRect"), 1);
+    write_regs(&mut engine, rect_va, 5, 70, 0, 0);
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "PtInRect"),
+        dispatch_user32(&mut engine, &mut state, "PtInRect"),
         0,
         "left of rect"
     );
-    write_regs(&mut engine, rect, 110, 70, 0, 0);
+    write_regs(&mut engine, rect_va, 110, 70, 0, 0);
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "PtInRect"),
+        dispatch_user32(&mut engine, &mut state, "PtInRect"),
         0,
         "right edge exclusive"
     );
@@ -289,42 +317,54 @@ fn test_trivial_user32_constants() {
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0, 0, 0, 0, 0);
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "AttachThreadInput"),
+        dispatch_user32(&mut engine, &mut state, "AttachThreadInput"),
         1
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetDoubleClickTime"),
+        dispatch_user32(&mut engine, &mut state, "GetDoubleClickTime"),
         500
     );
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "GetMessageTime"), 0);
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetMessageExtraInfo"),
+        dispatch_user32(&mut engine, &mut state, "GetMessageTime"),
         0
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetKeyboardLayout"),
+        dispatch_user32(&mut engine, &mut state, "GetMessageExtraInfo"),
         0
     );
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "SetCursorPos"), 1);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "WaitForInputIdle"), 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "RegisterHotKey"), 1);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "UnregisterHotKey"), 1);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "GetKeyboardLayout"),
+        0
+    );
+    assert_eq!(dispatch_user32(&mut engine, &mut state, "SetCursorPos"), 1);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "WaitForInputIdle"),
+        0
+    );
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "RegisterHotKey"),
+        1
+    );
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "UnregisterHotKey"),
+        1
+    );
     // `uiNumDevices == 0` is a no-op success on Windows: registering nothing
     // always succeeds, so the pre-synthesis "always FALSE" pin is gone. The
     // "no devices, fall back to WM_MOUSE*" behaviour it encoded no longer
     // applies — see `test_register_raw_input_devices_round_trips`.
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "RegisterRawInputDevices"),
+        dispatch_user32(&mut engine, &mut state, "RegisterRawInputDevices"),
         1,
         "uiNumDevices == 0 is a successful no-op"
     );
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "keybd_event"), 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "ToUnicode"), 0);
+    assert_eq!(dispatch_user32(&mut engine, &mut state, "keybd_event"), 0);
+    assert_eq!(dispatch_user32(&mut engine, &mut state, "ToUnicode"), 0);
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "SetLayeredWindowAttributes"),
+        dispatch_user32(&mut engine, &mut state, "SetLayeredWindowAttributes"),
         1
     );
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "SetWindowRgn"), 1);
+    assert_eq!(dispatch_user32(&mut engine, &mut state, "SetWindowRgn"), 1);
 }
 
 #[test]
@@ -336,17 +376,20 @@ fn test_window_props_round_trip() {
     write_guest_ansi(&mut engine, name_va, "SDL_WindowData");
     // GetProp before SetProp → NULL.
     write_regs(&mut engine, hwnd, name_va, 0, 0, 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "GetPropW"), 0);
+    assert_eq!(dispatch_user32(&mut engine, &mut state, "GetPropW"), 0);
     // SetProp stores the value.
     write_regs(&mut engine, hwnd, name_va, 0xABCD, 0, 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "SetPropW"), 1);
+    assert_eq!(dispatch_user32(&mut engine, &mut state, "SetPropW"), 1);
     write_regs(&mut engine, hwnd, name_va, 0, 0, 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "GetPropW"), 0xABCD);
+    assert_eq!(dispatch_user32(&mut engine, &mut state, "GetPropW"), 0xABCD);
     // RemoveProp returns the value and clears it.
     write_regs(&mut engine, hwnd, name_va, 0, 0, 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "RemovePropW"), 0xABCD);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "RemovePropW"),
+        0xABCD
+    );
     write_regs(&mut engine, hwnd, name_va, 0, 0, 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "GetPropW"), 0);
+    assert_eq!(dispatch_user32(&mut engine, &mut state, "GetPropW"), 0);
 }
 /// Serializes the raw-input tests below.
 ///
@@ -395,7 +438,7 @@ fn test_raw_input_device_list_reports_synthesized_devices() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRawInputDeviceList"),
+        dispatch_user32(&mut engine, &mut state, "GetRawInputDeviceList"),
         0,
         "NULL list reports the count instead of the entries"
     );
@@ -412,7 +455,7 @@ fn test_raw_input_device_list_reports_synthesized_devices() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRawInputDeviceList"),
+        dispatch_user32(&mut engine, &mut state, "GetRawInputDeviceList"),
         2,
         "two synthesized devices"
     );
@@ -480,7 +523,7 @@ fn test_register_raw_input_devices_round_trips() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "RegisterRawInputDevices"),
+        dispatch_user32(&mut engine, &mut state, "RegisterRawInputDevices"),
         1
     );
 
@@ -494,7 +537,7 @@ fn test_register_raw_input_devices_round_trips() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
+        dispatch_user32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
         0
     );
 
@@ -502,7 +545,7 @@ fn test_register_raw_input_devices_round_trips() {
     write_guest_u32(&mut engine, count_va, 8).expect("write guest u32");
     write_regs(&mut engine, out_va, count_va, 8, 0, 0);
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
+        dispatch_user32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
         0,
         "cbSize must be sizeof(RAWINPUTDEVICE)"
     );
@@ -518,7 +561,7 @@ fn test_register_raw_input_devices_round_trips() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
+        dispatch_user32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
         0,
         "short buffer reports the needed count"
     );
@@ -535,34 +578,34 @@ fn test_register_raw_input_devices_round_trips() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
+        dispatch_user32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
         2
     );
     assert_eq!(read_guest_u32_test(&mut engine, count_va), 2);
     assert_eq!(read_guest_u16_test(&mut engine, out_va), 1, "usUsagePage");
     assert_eq!(read_guest_u16_test(&mut engine, out_va + 2), 6, "usUsage");
-    let mut flags = [0_u8; 4];
+    let mut flags_bytes = [0_u8; 4];
     engine
-        .mem_read(out_va + 4, &mut flags)
+        .mem_read(out_va + 4, &mut flags_bytes)
         .expect("read dwFlags");
-    assert_eq!(u32::from_le_bytes(flags), 0);
-    let mut target = [0_u8; 8];
+    assert_eq!(u32::from_le_bytes(flags_bytes), 0);
+    let mut hwnd_target_bytes = [0_u8; 8];
     engine
-        .mem_read(out_va + 8, &mut target)
+        .mem_read(out_va + 8, &mut hwnd_target_bytes)
         .expect("read hwndTarget");
-    assert_eq!(u64::from_le_bytes(target), hwnd);
+    assert_eq!(u64::from_le_bytes(hwnd_target_bytes), hwnd);
     assert_eq!(read_guest_u16_test(&mut engine, out_va + 16), 1, "2nd page");
     assert_eq!(
         read_guest_u16_test(&mut engine, out_va + 18),
         2,
         "2nd usage"
     );
-    let mut flags2 = [0_u8; 4];
+    let mut second_flags_bytes = [0_u8; 4];
     engine
-        .mem_read(out_va + 16 + 4, &mut flags2)
+        .mem_read(out_va + 16 + 4, &mut second_flags_bytes)
         .expect("read 2nd dwFlags");
     assert_eq!(
-        u32::from_le_bytes(flags2),
+        u32::from_le_bytes(second_flags_bytes),
         user32::raw_input::RIDEV_EXCLUDE,
         "RIDEV_EXCLUDE survives the round trip"
     );
@@ -582,7 +625,7 @@ fn test_register_raw_input_devices_round_trips() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "RegisterRawInputDevices"),
+        dispatch_user32(&mut engine, &mut state, "RegisterRawInputDevices"),
         1
     );
     write_guest_u32(&mut engine, count_va, 8).expect("write guest u32");
@@ -595,7 +638,7 @@ fn test_register_raw_input_devices_round_trips() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
+        dispatch_user32(&mut engine, &mut state, "GetRegisteredRawInputDevices"),
         1,
         "only the keyboard registration survives RIDEV_REMOVE"
     );
@@ -608,10 +651,14 @@ fn test_register_raw_input_devices_round_trips() {
 #[test]
 fn test_pageonly_registration_covers_every_usage_on_the_page() {
     let _guard = raw_input_test_guard();
-    let raw = user32::raw_input::raw_input_state();
-    raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let raw_input_state = user32::raw_input::raw_input_state();
+    raw_input_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let hwnd = 0x99_u64;
-    raw.lock()
+    raw_input_state
+        .lock()
         .unwrap_or_else(|e| e.into_inner())
         .register(user32::raw_input::RawInputDevice {
             usage_page: 1,
@@ -619,19 +666,19 @@ fn test_pageonly_registration_covers_every_usage_on_the_page() {
             flags: user32::raw_input::RIDEV_PAGEONLY,
             target_window: hwnd,
         });
-    let raw = user32::raw_input::raw_input_state();
+    let raw_input_state = user32::raw_input::raw_input_state();
     // Scope the guard: `guard_is_excluded` locks `raw` itself, and
     // std::sync::Mutex is not reentrant, so holding `guard` across that call
     // self-deadlocks.
     {
-        let guard = raw.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = raw_input_state.lock().unwrap_or_else(|e| e.into_inner());
         assert!(guard.is_registered(hwnd, 1, 6), "keyboard on the page");
         assert!(guard.is_registered(hwnd, 1, 2), "mouse on the page");
         assert!(!guard.is_registered(hwnd, 2, 6), "another page");
     }
     // The pageonly mask must not leak into a real device class.
     assert!(
-        !guard_is_excluded(raw, hwnd, 1, 6),
+        !guard_is_excluded(raw_input_state, hwnd, 1, 6),
         "RIDEV_PAGEONLY alone is not RIDEV_EXCLUDE"
     );
 }
@@ -641,10 +688,14 @@ fn test_pageonly_registration_covers_every_usage_on_the_page() {
 #[test]
 fn test_exclude_registration_suppresses_legacy_messages() {
     let _guard = raw_input_test_guard();
-    let raw = user32::raw_input::raw_input_state();
-    raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let raw_input_state = user32::raw_input::raw_input_state();
+    raw_input_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let hwnd = 0x77_u64;
-    raw.lock()
+    raw_input_state
+        .lock()
         .unwrap_or_else(|e| e.into_inner())
         .register(user32::raw_input::RawInputDevice {
             usage_page: 1,
@@ -652,9 +703,12 @@ fn test_exclude_registration_suppresses_legacy_messages() {
             flags: user32::raw_input::RIDEV_EXCLUDE,
             target_window: hwnd,
         });
-    let raw = user32::raw_input::raw_input_state();
-    assert!(guard_is_excluded(raw, hwnd, 1, 2));
-    assert!(!guard_is_excluded(raw, hwnd, 1, 6), "only the mouse class");
+    let raw_input_state = user32::raw_input::raw_input_state();
+    assert!(guard_is_excluded(raw_input_state, hwnd, 1, 2));
+    assert!(
+        !guard_is_excluded(raw_input_state, hwnd, 1, 6),
+        "only the mouse class"
+    );
 }
 
 /// `GetRawInputData` sizes first, refuses an undersized buffer, then copies —
@@ -672,8 +726,8 @@ fn test_get_raw_input_data_sizes_then_copies() {
     let out_va = 0x5000_u64;
     let record_va = 0x6000_u64;
     write_regs(&mut engine, record_va, 0, 0, 0, 0);
-    let r = dispatch_def_raw_input_buffer(&mut engine, &mut state, 0, &size_va);
-    assert_eq!(r, 0, "no records yet");
+    let dispatch_result = dispatch_def_raw_input_buffer(&mut engine, &mut state, 0, &size_va);
+    assert_eq!(dispatch_result, 0, "no records yet");
 
     // Synthesize one keyboard record, then place the packed bytes in guest
     // memory exactly as the WM_INPUT lane will — hRawInput is that address.
@@ -744,22 +798,24 @@ fn test_get_raw_input_data_sizes_then_copies() {
         crate::guest_layout::RAW_INPUT_KEYBOARD_RECORD_SIZE,
         "the size slot reports what was copied"
     );
-    let mut out = [0_u8; 40];
-    engine.mem_read(out_va, &mut out).expect("read RAWINPUT");
+    let mut raw_input_bytes = [0_u8; 40];
+    engine
+        .mem_read(out_va, &mut raw_input_bytes)
+        .expect("read RAWINPUT");
     assert_eq!(
-        u32::from_le_bytes(out[0..4].try_into().unwrap_or([0; 4])),
+        u32::from_le_bytes(raw_input_bytes[0..4].try_into().unwrap_or([0; 4])),
         1
     );
     assert_eq!(
-        u32::from_le_bytes(out[4..8].try_into().unwrap_or([0; 4])),
+        u32::from_le_bytes(raw_input_bytes[4..8].try_into().unwrap_or([0; 4])),
         40
     );
     assert_eq!(
-        u16::from_le_bytes(out[24..26].try_into().unwrap_or([0; 2])),
+        u16::from_le_bytes(raw_input_bytes[24..26].try_into().unwrap_or([0; 2])),
         0x1E
     );
     assert_eq!(
-        u16::from_le_bytes(out[30..32].try_into().unwrap_or([0; 2])),
+        u16::from_le_bytes(raw_input_bytes[30..32].try_into().unwrap_or([0; 2])),
         0x41
     );
 }
@@ -772,22 +828,29 @@ fn test_get_raw_input_buffer_packs_records_back_to_back() {
     let _guard = raw_input_test_guard();
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let raw = user32::raw_input::raw_input_state();
-    raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    raw.lock().unwrap_or_else(|e| e.into_inner()).enqueue_mouse(
-        0x1234,
-        user32::raw_input::RawMouse {
-            mouse_flags: crate::guest_layout::MOUSE_MOVE_RELATIVE,
-            _flags_pad: [0; 2],
-            button_flags: 0,
-            button_data: 0,
-            raw_buttons: 0,
-            last_x: 5,
-            last_y: -5,
-            extra_information: 0,
-        },
-    );
-    raw.lock()
+    let raw_input_state = user32::raw_input::raw_input_state();
+    raw_input_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    raw_input_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .enqueue_mouse(
+            0x1234,
+            user32::raw_input::RawMouse {
+                mouse_flags: crate::guest_layout::MOUSE_MOVE_RELATIVE,
+                _flags_pad: [0; 2],
+                button_flags: 0,
+                button_data: 0,
+                raw_buttons: 0,
+                last_x: 5,
+                last_y: -5,
+                extra_information: 0,
+            },
+        );
+    raw_input_state
+        .lock()
         .unwrap_or_else(|e| e.into_inner())
         .enqueue_keyboard(
             0x1234,
@@ -853,15 +916,17 @@ fn test_get_raw_input_buffer_packs_records_back_to_back() {
         2,
         "two records returned"
     );
-    let mut out = [0_u8; 88];
+    let mut packed_records = [0_u8; 88];
     engine
-        .mem_read(out_va, &mut out)
+        .mem_read(out_va, &mut packed_records)
         .expect("read packed buffer");
-    let word = |r: &[u8], at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap_or([0; 4]));
-    assert_eq!(word(&out, 0), 0, "record 0 dwType = mouse");
-    assert_eq!(word(&out, 4), 48, "record 0 dwSize = 48");
-    assert_eq!(word(&out, 48), 1, "record 1 dwType = keyboard");
-    assert_eq!(word(&out, 52), 40, "record 1 dwSize = 40");
+    let word = |bytes: &[u8], offset: usize| {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]))
+    };
+    assert_eq!(word(&packed_records, 0), 0, "record 0 dwType = mouse");
+    assert_eq!(word(&packed_records, 4), 48, "record 0 dwSize = 48");
+    assert_eq!(word(&packed_records, 48), 1, "record 1 dwType = keyboard");
+    assert_eq!(word(&packed_records, 52), 40, "record 1 dwSize = 40");
     assert_eq!(
         read_guest_u32_test(&mut engine, size_va),
         88,
@@ -907,7 +972,7 @@ fn test_get_raw_input_device_info_reports_size_then_writes() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
+        dispatch_user32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
         0
     );
     let needed = read_guest_u32_test(&mut engine, size_va);
@@ -924,7 +989,7 @@ fn test_get_raw_input_device_info_reports_size_then_writes() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
+        dispatch_user32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
         0
     );
     assert_eq!(state.process.last_error, 122, "ERROR_INSUFFICIENT_BUFFER");
@@ -940,7 +1005,7 @@ fn test_get_raw_input_device_info_reports_size_then_writes() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
+        dispatch_user32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
         u64::from(needed - 1),
         "characters copied, NUL excluded"
     );
@@ -962,7 +1027,7 @@ fn test_get_raw_input_device_info_reports_size_then_writes() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
+        dispatch_user32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
         u64::from(user32::raw_input::RID_DEVICE_INFO_SIZE)
     );
     assert_eq!(
@@ -995,7 +1060,7 @@ fn test_get_raw_input_device_info_reports_size_then_writes() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRawInputDeviceInfoW"),
+        dispatch_user32(&mut engine, &mut state, "GetRawInputDeviceInfoW"),
         u64::from(needed - 1)
     );
 
@@ -1010,7 +1075,7 @@ fn test_get_raw_input_device_info_reports_size_then_writes() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
+        dispatch_user32(&mut engine, &mut state, "GetRawInputDeviceInfoA"),
         0
     );
     assert_eq!(state.process.last_error, 87, "ERROR_INVALID_PARAMETER");
@@ -1021,9 +1086,12 @@ fn test_get_raw_input_device_info_reports_size_then_writes() {
 #[test]
 fn test_take_pending_for_window_returns_only_that_windows_records() {
     let _guard = raw_input_test_guard();
-    let raw = user32::raw_input::raw_input_state();
-    raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let kbd = user32::raw_input::RawKeyboard {
+    let raw_input_state = user32::raw_input::raw_input_state();
+    raw_input_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let keyboard_record = user32::raw_input::RawKeyboard {
         make_code: 0x1E,
         flags: crate::guest_layout::RI_KEY_MAKE,
         reserved: 0,
@@ -1032,12 +1100,12 @@ fn test_take_pending_for_window_returns_only_that_windows_records() {
         extra_information: 0,
     };
     {
-        let mut guard = raw.lock().unwrap_or_else(|e| e.into_inner());
-        guard.enqueue_keyboard(0xAAAA, kbd);
-        guard.enqueue_keyboard(0xBBBB, kbd);
+        let mut guard = raw_input_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.enqueue_keyboard(0xAAAA, keyboard_record);
+        guard.enqueue_keyboard(0xBBBB, keyboard_record);
     }
-    let raw = user32::raw_input::raw_input_state();
-    let mut guard = raw.lock().unwrap_or_else(|e| e.into_inner());
+    let raw_input_state = user32::raw_input::raw_input_state();
+    let mut guard = raw_input_state.lock().unwrap_or_else(|e| e.into_inner());
     let taken = guard.take_pending_for_window(0xAAAA);
     assert_eq!(taken.len(), 1, "only 0xAAAA's record");
     assert_eq!(taken.first().map(|r| r.target), Some(0xAAAA));
@@ -1061,9 +1129,15 @@ fn test_def_raw_input_proc_without_a_guest_proc_returns_zero() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0, 0, 0, 0, 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "DefRawInputProc"), 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "DefRawInputProc"),
+        0
+    );
     write_regs(&mut engine, 0x5000, 3, 0, 0, 0);
-    assert_eq!(dispatch_u32(&mut engine, &mut state, "DefRawInputProc"), 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "DefRawInputProc"),
+        0
+    );
 }
 
 /// The public façade the later host-delivery lane calls: enqueue synthesized
@@ -1072,11 +1146,14 @@ fn test_def_raw_input_proc_without_a_guest_proc_returns_zero() {
 #[test]
 fn test_drain_raw_input_for_window_hands_the_lane_packed_records() {
     let _guard = raw_input_test_guard();
-    let raw = user32::raw_input::raw_input_state();
-    raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let raw_input_state = user32::raw_input::raw_input_state();
+    raw_input_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let hwnd = 0x4242_u64;
     // Registered through the public entry point a guest uses.
-    let mut guard = raw.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = raw_input_state.lock().unwrap_or_else(|e| e.into_inner());
     guard.register(user32::raw_input::RawInputDevice {
         usage_page: 1,
         usage: 6,
@@ -1095,17 +1172,27 @@ fn test_drain_raw_input_for_window_hands_the_lane_packed_records() {
 
     let drained = user32::raw_input::drain_raw_input_for_window(hwnd);
     assert_eq!(drained.len(), 2, "only 0x4242's two records");
-    let kbd = drained.first().expect("keyboard record");
-    assert_eq!(kbd.target, hwnd);
-    assert_eq!(kbd.device_type, 1, "RIM_TYPEKEYBOARD");
-    assert_eq!(kbd.device, user32::raw_input::SYNTHESIZED_KEYBOARD_DEVICE,);
-    assert_eq!(kbd.wparam_code, 0, "RIM_INPUT for a focused window");
-    assert_eq!(kbd.message(), 0x00FF, "WM_INPUT");
+    let keyboard_record = drained.first().expect("keyboard record");
+    assert_eq!(keyboard_record.target, hwnd);
+    assert_eq!(keyboard_record.device_type, 1, "RIM_TYPEKEYBOARD");
     assert_eq!(
-        kbd.record_size(),
+        keyboard_record.device,
+        user32::raw_input::SYNTHESIZED_KEYBOARD_DEVICE,
+    );
+    assert_eq!(
+        keyboard_record.wparam_code, 0,
+        "RIM_INPUT for a focused window"
+    );
+    assert_eq!(keyboard_record.message(), 0x00FF, "WM_INPUT");
+    assert_eq!(
+        keyboard_record.record_size(),
         crate::guest_layout::RAW_INPUT_KEYBOARD_RECORD_SIZE
     );
-    assert_eq!(kbd.bytes.len(), 40, "24 header + 16 keyboard, unpadded");
+    assert_eq!(
+        keyboard_record.bytes.len(),
+        40,
+        "24 header + 16 keyboard, unpadded"
+    );
     let mouse = drained.get(1).expect("mouse record");
     assert_eq!(mouse.device_type, 0, "RIM_TYPEMOUSE");
     assert_eq!(mouse.bytes.len(), 48, "24 header + 24 mouse, unpadded");
@@ -1172,7 +1259,7 @@ fn test_host_input_event_becomes_a_wm_input_the_guest_can_read_back() {
         0,
     );
     assert_eq!(
-        dispatch_u32(&mut engine, &mut state, "RegisterRawInputDevices"),
+        dispatch_user32(&mut engine, &mut state, "RegisterRawInputDevices"),
         1
     );
 
@@ -1227,8 +1314,10 @@ fn test_host_input_event_becomes_a_wm_input_the_guest_can_read_back() {
         engine.mem_read(out_va, &mut bytes).expect("read RAWINPUT");
         bytes
     };
-    let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or([0; 4]));
-    let short = |at: usize| u16::from_le_bytes(record[at..at + 2].try_into().unwrap_or([0; 2]));
+    let word =
+        |offset: usize| u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap_or([0; 4]));
+    let short =
+        |offset: usize| u16::from_le_bytes(record[offset..offset + 2].try_into().unwrap_or([0; 2]));
     assert_eq!(word(0), 1, "header.dwType = RIM_TYPEKEYBOARD");
     assert_eq!(word(4), 40, "header.dwSize = the packed record size");
     assert_eq!(
@@ -1324,8 +1413,11 @@ fn test_raw_keyboard_record_carries_scan_code_and_e0_flag() {
     use crate::user32::raw_input::{
         RawInputPayload, post_raw_keyboard_event, register_raw_input_class,
     };
-    let raw = user32::raw_input::raw_input_state();
-    raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let raw_input_state = user32::raw_input::raw_input_state();
+    raw_input_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let hwnd = 0x7300_u64;
     register_raw_input_class(hwnd, 1, 6, 0);
 
@@ -1341,7 +1433,7 @@ fn test_raw_keyboard_record_carries_scan_code_and_e0_flag() {
         let posts = post_raw_keyboard_event(hwnd, Some(hwnd), Some(hwnd), vkey, pressed, message);
         assert_eq!(posts.len(), 1, "one WM_INPUT for vkey {vkey:#04x}");
 
-        let records = raw
+        let records = raw_input_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take_all_buffered();
@@ -1364,7 +1456,10 @@ fn test_raw_keyboard_record_carries_scan_code_and_e0_flag() {
     // `test_get_raw_input_data_rejects_an_unknown_hrawinput` pins the FIRST
     // `HRAWINPUT` as never handed out — a handle this test left behind would
     // resolve there instead of failing.
-    raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    raw_input_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// A window that never registered gets no `WM_INPUT` at all, and a
@@ -1508,37 +1603,46 @@ fn test_wm_input_records_chain_in_a_get_raw_input_buffer_fill() {
         2,
         "both records returned"
     );
-    let mut out = [0_u8; 96];
-    engine.mem_read(out_va, &mut out).expect("read the buffer");
-    let word = |r: &[u8], at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap_or([0; 4]));
-    let short =
-        |r: &[u8], at: usize| u16::from_le_bytes(r[at..at + 2].try_into().unwrap_or([0; 2]));
-    assert_eq!(word(&out, 0), 0, "record 0 dwType = mouse");
-    assert_eq!(word(&out, 4), 48, "record 0 dwSize");
+    let mut record_bytes = [0_u8; 96];
+    engine
+        .mem_read(out_va, &mut record_bytes)
+        .expect("read the buffer");
+    let word = |bytes: &[u8], offset: usize| {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]))
+    };
+    let short = |bytes: &[u8], offset: usize| {
+        u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap_or([0; 2]))
+    };
+    assert_eq!(word(&record_bytes, 0), 0, "record 0 dwType = mouse");
+    assert_eq!(word(&record_bytes, 4), 48, "record 0 dwSize");
     // NEXTRAWINPUTBLOCK: RAWINPUT_ALIGN(0 + 48) == 48, i.e. no padding.
-    assert_eq!(word(&out, 48), 0, "record 1 dwType at +48");
-    assert_eq!(word(&out, 52), 48, "record 1 dwSize");
-    assert_eq!(short(&out, 24), 0, "record 0 usFlags = MOUSE_MOVE_RELATIVE");
+    assert_eq!(word(&record_bytes, 48), 0, "record 1 dwType at +48");
+    assert_eq!(word(&record_bytes, 52), 48, "record 1 dwSize");
     assert_eq!(
-        i32::from_le_bytes(out[36..40].try_into().unwrap_or([0; 4])),
+        short(&record_bytes, 24),
+        0,
+        "record 0 usFlags = MOUSE_MOVE_RELATIVE"
+    );
+    assert_eq!(
+        i32::from_le_bytes(record_bytes[36..40].try_into().unwrap_or([0; 4])),
         3,
         "record 0 lLastX = the movement delta"
     );
     assert_eq!(
-        short(&out, 72),
+        short(&record_bytes, 72),
         1,
         "MOUSE_MOVE_ABSOLUTE for a button report"
     );
-    assert_eq!(short(&out, 76), 8, "RI_MOUSE_RIGHT_BUTTON_UP");
+    assert_eq!(short(&record_bytes, 76), 8, "RI_MOUSE_RIGHT_BUTTON_UP");
     assert_eq!(
-        i32::from_le_bytes(out[84..88].try_into().unwrap_or([0; 4])),
+        i32::from_le_bytes(record_bytes[84..88].try_into().unwrap_or([0; 4])),
         7,
         "record 1 lLastX"
     );
     // RAWMOUSE lLastY is +16 in the payload (winuser.h:6314), i.e. +40 from the
     // record's own base, and record 1 starts at +48.
     assert_eq!(
-        i32::from_le_bytes(out[88..92].try_into().unwrap_or([0; 4])),
+        i32::from_le_bytes(record_bytes[88..92].try_into().unwrap_or([0; 4])),
         9,
         "record 1 lLastY"
     );
@@ -1700,12 +1804,13 @@ fn write_stack_arg5(engine: &mut IcedCpu, value: u32) {
 
 /// Whether `hwnd` excluded the (usage_page, usage) class from legacy messages.
 fn guard_is_excluded(
-    raw: &std::sync::Mutex<user32::raw_input::RawInputState>,
+    raw_input_state: &std::sync::Mutex<user32::raw_input::RawInputState>,
     hwnd: u64,
     usage_page: u16,
     usage: u16,
 ) -> bool {
-    raw.lock()
+    raw_input_state
+        .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_excluded(hwnd, usage_page, usage)
 }
@@ -1744,16 +1849,16 @@ fn dispatch_get_raw_input_data(engine: &mut IcedCpu, state: &mut WinApiState) ->
 
 /// Read a guest u32 at `addr` (test-side mirror of `read_guest_u32`).
 fn read_guest_u32_test(engine: &mut IcedCpu, addr: u64) -> u32 {
-    let mut b = [0_u8; 4];
-    engine.mem_read(addr, &mut b).expect("read guest u32");
-    u32::from_le_bytes(b)
+    let mut bytes = [0_u8; 4];
+    engine.mem_read(addr, &mut bytes).expect("read guest u32");
+    u32::from_le_bytes(bytes)
 }
 
 /// Read a guest u16 at `addr`.
 fn read_guest_u16_test(engine: &mut IcedCpu, addr: u64) -> u16 {
-    let mut b = [0_u8; 2];
-    engine.mem_read(addr, &mut b).expect("read guest u16");
-    u16::from_le_bytes(b)
+    let mut bytes = [0_u8; 2];
+    engine.mem_read(addr, &mut bytes).expect("read guest u16");
+    u16::from_le_bytes(bytes)
 }
 
 /// `EnumDisplaySettingsW` writes the Win64 `DEVMODEW` fields at the real
@@ -1768,13 +1873,13 @@ fn test_enum_display_settings_w_writes_real_devmodew_offsets() {
     let mode_va = 0x7000_u64;
     // rcx=device (ignored), rdx=mode 0, r8=mode_va.
     write_regs(&mut engine, 0, 0, mode_va, 0, 0);
-    let r = user32::handle_enum_display_settings_w(&mut HandlerContext::new(
+    let settings_result = user32::handle_enum_display_settings_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("EnumDisplaySettingsW must dispatch");
-    assert_eq!(r.return_value, 1, "mode 0 enumerates");
+    assert_eq!(settings_result.return_value, 1, "mode 0 enumerates");
 
     assert_eq!(
         read_guest_u16_test(&mut engine, mode_va + 0x44),
@@ -1804,24 +1909,27 @@ fn test_enum_display_settings_w_writes_real_devmodew_offsets() {
 
     // ENUM_CURRENT_SETTINGS (-1) reports the same desktop mode.
     write_regs(&mut engine, 0, u64::from(u32::MAX), mode_va, 0, 0);
-    let r = user32::handle_enum_display_settings_w(&mut HandlerContext::new(
+    let settings_result = user32::handle_enum_display_settings_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("EnumDisplaySettingsW (current) must dispatch");
-    assert_eq!(r.return_value, 1, "ENUM_CURRENT_SETTINGS enumerates");
+    assert_eq!(
+        settings_result.return_value, 1,
+        "ENUM_CURRENT_SETTINGS enumerates"
+    );
     assert_eq!(read_guest_u32_test(&mut engine, mode_va + 0xAC), 1920);
 
     // Any other mode is the exhausted end of the enumeration.
     write_regs(&mut engine, 0, 5, mode_va, 0, 0);
-    let r = user32::handle_enum_display_settings_w(&mut HandlerContext::new(
+    let settings_result = user32::handle_enum_display_settings_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("EnumDisplaySettingsW (mode 5) must dispatch");
-    assert_eq!(r.return_value, 0, "mode 5 is past the end");
+    assert_eq!(settings_result.return_value, 0, "mode 5 is past the end");
 }
 
 /// `EnumDisplaySettingsA` writes the Win64 `DEVMODEA` fields (the ANSI struct's
@@ -1834,13 +1942,13 @@ fn test_enum_display_settings_a_writes_real_devmodea_offsets() {
     let mut state = default_winapi_state();
     let mode_va = 0x7000_u64;
     write_regs(&mut engine, 0, 0, mode_va, 0, 0);
-    let r = user32::handle_enum_display_settings_a(&mut HandlerContext::new(
+    let settings_result = user32::handle_enum_display_settings_a(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
     ))
     .expect("EnumDisplaySettingsA must dispatch");
-    assert_eq!(r.return_value, 1, "mode 0 enumerates");
+    assert_eq!(settings_result.return_value, 1, "mode 0 enumerates");
 
     assert_eq!(
         read_guest_u16_test(&mut engine, mode_va + 0x24),

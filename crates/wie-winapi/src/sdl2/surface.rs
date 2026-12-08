@@ -148,13 +148,13 @@ pub(super) fn read_rect(engine: &mut dyn CpuEngine, va: u64) -> Result<Rect> {
     engine
         .mem_read(va, &mut bytes)
         .context("failed to read a guest SDL_Rect")?;
-    let word =
+    let dword =
         |at: usize| i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     Ok(Rect {
-        x: word(0),
-        y: word(4),
-        w: word(8),
-        h: word(12),
+        x: dword(0),
+        y: dword(4),
+        w: dword(8),
+        h: dword(12),
     })
 }
 
@@ -338,7 +338,7 @@ pub(super) fn read_surface(engine: &mut dyn CpuEngine, va: u64) -> Result<Option
     engine
         .mem_read(va, &mut bytes)
         .context("failed to read a guest SDL_Surface")?;
-    let word = |off: u64| -> u64 {
+    let qword = |off: u64| -> u64 {
         let at = off as usize;
         u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))
     };
@@ -349,7 +349,7 @@ pub(super) fn read_surface(engine: &mut dyn CpuEngine, va: u64) -> Result<Option
     Ok(Some(Surface {
         va,
         flags: dword(SURFACE_FLAGS),
-        format_va: word(SURFACE_FORMAT),
+        format_va: qword(SURFACE_FORMAT),
         w: i32::from_le_bytes(
             bytes[SURFACE_W as usize..SURFACE_W as usize + 4]
                 .try_into()
@@ -365,7 +365,7 @@ pub(super) fn read_surface(engine: &mut dyn CpuEngine, va: u64) -> Result<Option
                 .try_into()
                 .unwrap_or([0; 4]),
         ),
-        pixels: word(SURFACE_PIXELS),
+        pixels: qword(SURFACE_PIXELS),
         locked: i32::from_le_bytes(
             bytes[SURFACE_LOCKED as usize..SURFACE_LOCKED as usize + 4]
                 .try_into()
@@ -389,7 +389,7 @@ pub(super) fn read_surface(engine: &mut dyn CpuEngine, va: u64) -> Result<Option
                 h: int(12),
             }
         },
-        map_va: word(SURFACE_MAP),
+        map_va: qword(SURFACE_MAP),
     }))
 }
 
@@ -457,7 +457,7 @@ pub(super) fn read_blit_map(engine: &mut dyn CpuEngine, map_va: u64) -> Result<O
     engine
         .mem_read(map_va, &mut bytes)
         .context("failed to read a guest SDL_BlitMap")?;
-    let word = |off: u64| -> u64 {
+    let qword = |off: u64| -> u64 {
         let at = usize::try_from(off).unwrap_or(0);
         u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))
     };
@@ -468,13 +468,13 @@ pub(super) fn read_blit_map(engine: &mut dyn CpuEngine, map_va: u64) -> Result<O
     let info = MAP_INFO;
     Ok(Some(BlitMap {
         va: map_va,
-        dst: word(MAP_DST),
+        dst: qword(MAP_DST),
         identity: i32::from_le_bytes(dword(MAP_IDENTITY).to_le_bytes()),
-        src_fmt: word(info + 48),
-        dst_fmt: word(info + 56),
+        src_fmt: qword(info + 48),
+        dst_fmt: qword(info + 56),
         src_pitch: i32::from_le_bytes(dword(info + 16).to_le_bytes()),
         dst_pitch: i32::from_le_bytes(dword(info + 40).to_le_bytes()),
-        table: word(info + 64),
+        table: qword(info + 64),
         flags: i32::from_le_bytes(dword(info + 72).to_le_bytes()),
         colorkey: dword(info + 76),
         r: bytes[usize::try_from(info + 80).unwrap_or(0)],

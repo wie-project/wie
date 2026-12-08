@@ -28,7 +28,27 @@ pub struct DllExports {
     pub ordinal_base: u16,
     /// Total number of export entries.
     pub export_count: u16,
+    /// Exports that another module serves.
+    pub forwards: Vec<ExportForward>,
 }
+
+/// One forwarded export: the PE entry names `module.function` (or
+/// `module.#ordinal`) in place of an address.
+#[derive(Debug, Clone)]
+pub struct ExportForward {
+    /// Export name, absent for an ordinal-only export.
+    pub name: Option<String>,
+    /// Ordinal, already offset by the ordinal base.
+    pub ordinal: u16,
+    /// The forwarder string.
+    pub target: String,
+}
+
+/// Windows aligns image bases to 64 KiB.
+const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
+
+/// `IMAGE_FILE_RELOCS_STRIPPED`: the image may only load at its preferred base.
+const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 
 /// Base address for real loaded module handles (above fake handle range).
 pub const REAL_MODULE_HANDLE_BASE: u64 = 0x0000_0000_6f00_0000;
@@ -74,8 +94,16 @@ pub struct LoadedModule {
 impl LoadedModule {
     /// Look up an export by name, returning the absolute guest VA.
     ///
-    /// Exports are stored with lowercase keys (Windows PE convention).
+    /// Exports are stored with lowercase keys (Windows PE convention). A
+    /// by-ordinal import carries no name, so the PE readers spell it
+    /// `ORDINAL <n>` (decimal in [`crate::dll_loader`], `0x`-prefixed hex from
+    /// the delay-load thunk); that spelling resolves through the ordinal table
+    /// instead. Wine's `comdlg32` imports the shell32 PIDL helpers this way, so
+    /// without it those slots keep the soft placeholder and stop the guest.
     pub fn get_export_va(&self, name: &str) -> Option<u64> {
+        if let Some(ordinal) = ordinal_export_name(name) {
+            return self.get_export_va_by_ordinal(ordinal);
+        }
         let rva = self
             .exports_by_name
             .get(&name.to_ascii_lowercase())
@@ -97,6 +125,23 @@ impl LoadedModule {
     }
 }
 
+/// The ordinal an `ORDINAL <n>` export-lookup name spells, in either
+/// spelling the PE readers produce (decimal, or `0x`-prefixed hex).
+fn ordinal_export_name(name: &str) -> Option<u16> {
+    const PREFIX: usize = "ordinal ".len();
+    if !name.get(..PREFIX)?.eq_ignore_ascii_case("ordinal ") {
+        return None;
+    }
+    let digits = name.get(PREFIX..)?.trim();
+    match digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        Some(hex) => u16::from_str_radix(hex, 16).ok(),
+        None => digits.parse().ok(),
+    }
+}
+
 /// One statically-loaded guest DLL awaiting `DllMain(PROCESS_ATTACH)` before
 /// the exe entry point runs.
 ///
@@ -115,34 +160,34 @@ pub struct StaticDllMain {
 
 /// Read a u32 from a slice at a given offset (little-endian).
 /// Caller MUST verify `off + 4 <= buf.len()`.
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+fn read_u32_le(slice: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([slice[at], slice[at + 1], slice[at + 2], slice[at + 3]])
 }
 
 /// Read a u16 from a slice at a given offset (little-endian).
 /// Caller MUST verify `off + 2 <= buf.len()`.
-fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
+fn read_u16_le(slice: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([slice[at], slice[at + 1]])
 }
 
 /// Read an i32 from a slice at a given offset (little-endian).
 /// Caller MUST verify `off + 4 <= buf.len()`.
-fn read_i32_le(buf: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+fn read_i32_le(slice: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes([slice[at], slice[at + 1], slice[at + 2], slice[at + 3]])
 }
 
 /// Read an i64 from a slice at a given offset (little-endian).
 /// Caller MUST verify `off + 8 <= buf.len()`.
-fn read_i64_le(buf: &[u8], off: usize) -> i64 {
+fn read_i64_le(slice: &[u8], at: usize) -> i64 {
     i64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
+        slice[at],
+        slice[at + 1],
+        slice[at + 2],
+        slice[at + 3],
+        slice[at + 4],
+        slice[at + 5],
+        slice[at + 6],
+        slice[at + 7],
     ])
 }
 
@@ -208,41 +253,57 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
 
     // Compute the export directory's RVA range to detect forwarders.
     // A forwarder has an RVA that points into the export directory itself
-    // (where the forwarder string lives). We zero those out so callers
-    // can treat RVA 0 as "unresolvable".
+    // (where the forwarder string lives). The address maps are zeroed for
+    // those; `forwards` records them for the loader to resolve.
     let export_dir_end = u64::from(export_rva).saturating_add(u64::from(export_dir.size));
 
     // Build the address table in host memory by reading 4-byte RVA entries
     // from the file (each entry is an RVA or 0 for unused/forwarder).
     let address_table: Vec<u64> = (0..num_functions)
         .map(|i| {
-            let i_u32 = u32::try_from(i).unwrap_or(0);
-            let entry_file_off =
-                rva_to_file_offset(pe, address_table_rva.wrapping_add(i_u32.wrapping_mul(4))).ok();
-            let rva = match entry_file_off {
+            let entry_index = u32::try_from(i).unwrap_or(0);
+            let entry_file_off = rva_to_file_offset(
+                pe,
+                address_table_rva.wrapping_add(entry_index.wrapping_mul(4)),
+            )
+            .ok();
+            match entry_file_off {
                 Some(off) if off.saturating_add(4) <= pe_bytes.len() => {
                     u64::from(read_u32_le(pe_bytes, off))
                 }
                 _ => 0,
-            };
-            // If the RVA falls within the export directory, it's a forwarder
-            // string, not a real export address.
-            if rva != 0 && rva >= u64::from(export_rva) && rva < export_dir_end {
-                0
-            } else {
-                rva
             }
         })
         .collect();
+    let is_forward = |rva: u64| rva >= u64::from(export_rva) && rva < export_dir_end;
+    let forward_target = |index: usize| {
+        let rva = address_table
+            .get(index)
+            .copied()
+            .filter(|&rva| is_forward(rva))?;
+        let offset = rva_to_file_offset(pe, u32::try_from(rva).ok()?).ok()?;
+        let text = pe_bytes.get(offset..)?;
+        let end = text.iter().position(|&byte| byte == 0)?;
+        std::str::from_utf8(text.get(..end)?)
+            .ok()
+            .map(str::to_owned)
+    };
+    let mut forwards = Vec::new();
 
     // Read name-pointer table entries.
     for i in 0..num_names {
-        let i_u32 = u32::try_from(i).unwrap_or(0);
+        let entry_index = u32::try_from(i).unwrap_or(0);
         // Read ordinal entry: AddressOfNameOrdinals is an array of u16.
-        let ordinal_file_off =
-            rva_to_file_offset(pe, ordinal_table_rva.wrapping_add(i_u32.wrapping_mul(2))).ok();
-        let name_ptr_file_off =
-            rva_to_file_offset(pe, name_pointer_rva.wrapping_add(i_u32.wrapping_mul(4))).ok();
+        let ordinal_file_off = rva_to_file_offset(
+            pe,
+            ordinal_table_rva.wrapping_add(entry_index.wrapping_mul(2)),
+        )
+        .ok();
+        let name_ptr_file_off = rva_to_file_offset(
+            pe,
+            name_pointer_rva.wrapping_add(entry_index.wrapping_mul(4)),
+        )
+        .ok();
 
         if let (Some(ord_off), Some(np_off)) = (ordinal_file_off, name_ptr_file_off) {
             if ord_off.saturating_add(2) > pe_bytes.len()
@@ -256,10 +317,11 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
             let ordinal = u16::try_from(ordinal_base)
                 .unwrap_or(0)
                 .wrapping_add(ordinal_idx);
-            let function_rva = address_table
+            let address = address_table
                 .get(usize::from(ordinal_idx))
                 .copied()
                 .unwrap_or(0);
+            let function_rva = if is_forward(address) { 0 } else { address };
 
             // Read the export name (C string at name_rva in file).
             if let Ok(name_off) = rva_to_file_offset(pe, u32::try_from(name_rva).unwrap_or(0)) {
@@ -269,20 +331,35 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
                 if !name_bytes.is_empty()
                     && let Ok(name) = std::str::from_utf8(name_bytes)
                 {
-                    // Only store non-zero RVAs (forwarders and unused
-                    // slots are stored as 0 and excluded here).
+                    if let Some(target) = forward_target(usize::from(ordinal_idx)) {
+                        forwards.push(ExportForward {
+                            name: Some(name.to_owned()),
+                            ordinal,
+                            target,
+                        });
+                    }
+                    // Forwarders and unused slots are 0 and excluded here.
                     if function_rva != 0 {
                         by_name.insert(name.to_ascii_lowercase(), function_rva);
                     }
                 }
             }
-
-            // Only store non-zero function RVAs for ordinal lookup
-            // (forwarders are stored with RVA 0 and handled separately).
-            if function_rva != 0 {
-                by_ordinal.insert(ordinal, function_rva);
-            }
         }
+    }
+
+    // The ordinal map covers EVERY ordinal, not just the named ones: Wine's
+    // `comctl32.dll` exports its MRU entry points (`#151`–`#157`, the ones
+    // `SHAddToRecentDocs` delay-loads) by ordinal alone, and an ordinal import
+    // must resolve against them. Forwarders are stored with RVA 0 and handled
+    // separately, so only real addresses are inserted.
+    for (index, address) in address_table.iter().enumerate() {
+        if *address == 0 || is_forward(*address) {
+            continue;
+        }
+        let ordinal = u16::try_from(ordinal_base)
+            .unwrap_or(0)
+            .wrapping_add(u16::try_from(index).unwrap_or(0));
+        by_ordinal.insert(ordinal, *address);
     }
 
     Ok(DllExports {
@@ -290,21 +367,16 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
         by_ordinal,
         ordinal_base: u16::try_from(ordinal_base).unwrap_or(0),
         export_count: u16::try_from(num_functions).unwrap_or(0),
+        forwards,
     })
 }
 
-/// Map Windows CRT API-sets and legacy CRT names to `ucrtbase.dll` when no
-/// dedicated file with the exact name exists on disk.
-fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
+/// Map the CRT API-sets, which have no file of their own, to `ucrtbase.dll`.
+pub(crate) fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
     if normalized_name == "ucrtbase.dll" {
         return None;
     }
-    if normalized_name.starts_with("api-ms-win-crt-")
-        || normalized_name == "ucrtbased.dll"
-        || normalized_name == "msvcrt.dll"
-        || normalized_name.starts_with("msvcr1")
-        || normalized_name.starts_with("vcruntime140")
-    {
+    if normalized_name.starts_with("api-ms-win-crt-") || normalized_name == "ucrtbased.dll" {
         Some("ucrtbase.dll")
     } else {
         None
@@ -351,8 +423,8 @@ pub(crate) fn normalize_dll_name(name: &str) -> String {
 /// beside the executable were found only by the last-resort host fallback.
 fn guest_parent_dir(path: &str) -> Option<&str> {
     let clean = path.trim().trim_matches('"');
-    let cut = clean.rfind(['\\', '/'])?;
-    Some(&clean[..cut])
+    let separator_index = clean.rfind(['\\', '/'])?;
+    Some(&clean[..separator_index])
 }
 
 fn search_directories(
@@ -398,11 +470,10 @@ fn search_directories(
 
 /// What [`search_directories_cached`]'s answer depends on.
 ///
-/// Every input `search_directories` reads: the executable's guest path, both
+/// Every input `search_directories` reads: the executable's guest path and both
 /// volume roots (the `C:` root falls back to the global app-data bottle, which
-/// is process-constant), and the pick-mount generation, because
-/// `guest_path_to_host` consults that registry before the volume roots.
-type SearchDirsKey = (String, Option<PathBuf>, Option<PathBuf>, u64);
+/// is process-constant).
+type SearchDirsKey = (String, Option<PathBuf>, Option<PathBuf>);
 
 /// The last computed search-directory list and the key it was computed for.
 ///
@@ -433,12 +504,10 @@ fn search_directories_cached(
     // Compare against the stored key without building a new one: allocating the
     // key here would put back three allocations per call, and allocations are
     // most of what this stage is. A new key is only built on a miss.
-    let generation = crate::vfs::pick_mount::generation();
     if let Some((cached_key, dirs)) = cache.as_ref()
         && cached_key.0 == main_module_path
         && cached_key.1 == volumes.bottle_root
         && cached_key.2 == volumes.drive_d_root
-        && cached_key.3 == generation
     {
         return Arc::clone(dirs);
     }
@@ -448,7 +517,6 @@ fn search_directories_cached(
             main_module_path.to_owned(),
             volumes.bottle_root.clone(),
             volumes.drive_d_root.clone(),
-            generation,
         ),
         Arc::clone(&dirs),
     ));
@@ -529,18 +597,29 @@ pub fn resolve_dll_path(
         }
     }
 
+    // The pre-run fetch covers import tables only; a runtime DLL reached
+    // through LoadLibrary alone can still be missing from the cache.
+    if let Some(dll) = crate::vfs::managed_guest_dll(&search_name) {
+        tracing::warn!(
+            "{} is not in the guest DLL cache; run `wie dlls fetch {}`",
+            dll.name,
+            dll.name
+        );
+    }
     None
 }
 
 /// Apply PE base relocations when a DLL is loaded at a different base than
 /// its preferred ImageBase.
 ///
-/// `image_bytes` is a mutable view of the loaded image (already in guest
-/// memory or a local buffer). `pe_bytes` is the raw file bytes (for reading
-/// the relocation directory from file offsets).
+/// `pe_bytes` is the raw file bytes: both the relocation directory and the
+/// original slot values come from file offsets, so no part of the loaded image
+/// has to be read back. `image_len` is the mapped `SizeOfImage`; a fixup that
+/// falls past it is dropped, because a malformed file must not patch memory
+/// outside its own image. `patch` receives each relocated slot — 4 or 8 bytes
+/// at an image offset — and writes it wherever the image lives.
 ///
 /// `delta` = actual_base - preferred_base. Zero means no relocation needed.
-/// `image_base_actual` is the absolute VA where the image was loaded.
 ///
 /// ## Supported relocation types (PE64/x64)
 /// - `IMAGE_REL_BASED_ABSOLUTE` (0): no-op alignment padding
@@ -551,8 +630,9 @@ pub fn resolve_dll_path(
 pub fn apply_relocations(
     pe: &goblin::pe::PE<'_>,
     pe_bytes: &[u8],
-    image_bytes: &mut [u8],
+    image_len: usize,
     delta: i64,
+    patch: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
 ) -> Result<()> {
     if delta == 0 {
         return Ok(()); // Loaded at preferred base — no relocation needed.
@@ -565,11 +645,18 @@ pub fn apply_relocations(
     let reloc_dir = header
         .data_directories
         .get_base_relocation_table()
-        .context("no base relocation directory")?;
-
-    if reloc_dir.virtual_address == 0 || reloc_dir.size == 0 {
-        bail!("DLL has no relocation table; cannot load at a different base");
-    }
+        .filter(|dir| dir.virtual_address != 0 && dir.size != 0);
+    let Some(reloc_dir) = reloc_dir else {
+        // An absent or empty relocation directory means 0 fixups: an image
+        // whose code and data are all RIP-relative needs none, so the linker
+        // emits no `.reloc` and leaves IMAGE_FILE_RELOCS_STRIPPED clear — the
+        // image *is* relocatable, there is simply nothing to patch. A stripped
+        // image is the one that has to stay at its preferred base.
+        if pe.header.coff_header.characteristics & IMAGE_FILE_RELOCS_STRIPPED != 0 {
+            bail!("DLL has relocations stripped; cannot load at a different base");
+        }
+        return Ok(());
+    };
 
     // Map the relocation data from file offsets.
     let reloc_offset = rva_to_file_offset(pe, reloc_dir.virtual_address)
@@ -642,13 +729,10 @@ pub fn apply_relocations(
                     let original = read_i32_le(pe_bytes, target_file_off);
                     let adjusted = original.wrapping_add(i32::try_from(delta).unwrap_or(0));
                     let image_off = usize::try_from(target_rva).unwrap_or(0);
-                    if image_off.saturating_add(4) > image_bytes.len() {
+                    if image_off.saturating_add(4) > image_len {
                         continue;
                     }
-                    image_bytes
-                        .get_mut(image_off..image_off.wrapping_add(4))
-                        .unwrap_or(&mut [])
-                        .copy_from_slice(&adjusted.to_le_bytes());
+                    patch(image_off, &adjusted.to_le_bytes())?;
                 }
                 10 => {
                     // IMAGE_REL_BASED_DIR64 — 64-bit delta (8-byte field).
@@ -661,13 +745,10 @@ pub fn apply_relocations(
                     let original = read_i64_le(pe_bytes, target_file_off);
                     let adjusted = original.wrapping_add(delta);
                     let image_off = usize::try_from(target_rva).unwrap_or(0);
-                    if image_off.saturating_add(8) > image_bytes.len() {
+                    if image_off.saturating_add(8) > image_len {
                         continue;
                     }
-                    image_bytes
-                        .get_mut(image_off..image_off.wrapping_add(8))
-                        .unwrap_or(&mut [])
-                        .copy_from_slice(&adjusted.to_le_bytes());
+                    patch(image_off, &adjusted.to_le_bytes())?;
                 }
                 _ => {
                     bail!("unsupported relocation type {type_} at RVA {target_rva:#x}");
@@ -693,6 +774,8 @@ pub struct DllLoadResult {
     pub image_base: u64,
     /// Names of DLLs this module depends on (for recursive loading).
     pub dependencies: Vec<String>,
+    /// Exports still to be resolved by [`bind_forwards`].
+    pub forwards: Vec<ExportForward>,
     /// Section map plan with final protects, as applied to the loaded image.
     ///
     /// Callers that patch IAT slots after [`load_dll`] returns (static
@@ -761,10 +844,39 @@ pub fn apply_pe_section_protects(
     Ok(())
 }
 
+/// Map a guest PE file read-only.
+///
+/// Reading the file into a `Vec` and freeing it after the sections are copied
+/// looks free but is not: macOS keeps the freed pages dirty in the malloc zone
+/// for the life of the process, and `shell32.dll` alone is 10 MB — the whole
+/// measured `MALLOC_SMALL` footprint. A mapping's pages stay clean and
+/// file-backed, and the kernel can drop them under pressure.
+///
+/// The caller parses and copies sections out of the bytes and then drops the
+/// mapping; nothing outlives the load (unwind tables and resource lookups read
+/// guest memory, not the file).
+#[expect(
+    unsafe_code,
+    reason = "one `Mmap::map` call, which the compiler requires to vouch for: \
+              the mapping aliases the file, so a concurrent truncation leaves \
+              the tail unmapped and touching it raises SIGBUS. Guest DLLs are \
+              written only by seeding, before any load, so the emulator has no \
+              such concurrent writer"
+)]
+fn map_pe_file(path: &std::path::Path) -> Result<memmap2::Mmap> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open DLL: {}", path.display()))?;
+    // SAFETY: `file` is opened read-only and stays open across the call; the
+    // mapping is read-only (`Mmap`, not `MmapMut`), and no guest DLL is
+    // truncated while a session is loading it (see the reason above).
+    unsafe { memmap2::Mmap::map(&file) }
+        .with_context(|| format!("failed to map DLL: {}", path.display()))
+}
+
 /// Load a PE DLL file from the host path into guest memory.
 ///
 /// ## Steps performed
-/// 1. Read and parse the PE DLL file.
+/// 1. Map and parse the PE DLL file.
 /// 2. Generate a unique module handle.
 /// 3. Map guest memory for the image (temporary RWX).
 /// 4. Copy headers and sections into guest memory.
@@ -783,10 +895,12 @@ pub fn load_dll(
     guest_path: &str,
     resolve_import: &mut dyn FnMut(&str, &str, u64) -> Result<u64>,
 ) -> Result<DllLoadResult> {
-    // Step 1: Read and parse.
-    let pe_bytes = std::fs::read(host_path)
-        .with_context(|| format!("failed to read DLL: {}", host_path.display()))?;
-    let pe = goblin::pe::PE::parse(&pe_bytes).context("failed to parse PE DLL")?;
+    // Step 1: Map and parse. The mapping is dropped when this function
+    // returns, after the last read of the bytes (the unwind-table install):
+    // nothing else keeps the file's contents alive.
+    let pe_mapping = map_pe_file(host_path)?;
+    let pe_bytes: &[u8] = &pe_mapping;
+    let pe = goblin::pe::PE::parse(pe_bytes).context("failed to parse PE DLL")?;
 
     if !pe.is_64 {
         bail!("expected PE64 DLL, got PE32");
@@ -795,23 +909,22 @@ pub fn load_dll(
     // One parse feeds identity, the map plan, the imports and the exports:
     // every helper below has a `_from_parsed` form, and the `_from_bytes` ones
     // used to re-parse the same DLL up to four times per load.
-    let identity = wie_pe::pe_identity_from_parsed(&pe, host_path, &pe_bytes)
+    let identity = wie_pe::pe_identity_from_parsed(&pe, host_path, pe_bytes)
         .context("failed to parse PE identity")?;
     let preferred_base = identity.image_base;
     let size_of_image =
         usize::try_from(identity.size_of_image).context("size_of_image does not fit usize")?;
     let entry_rva = identity.entry_rva;
 
-    // Step 2: Allocate a module handle.
+    // Step 2: Allocate a module handle. The handle doubles as the alternative
+    // image base, so handles are spaced by the image they may have to hold.
     let handle = state.module_state.next_module_handle.as_u64();
-    state.module_state.next_module_handle = crate::ModuleHandle::from(
-        state
-            .module_state
-            .next_module_handle
-            .as_u64()
-            .checked_add(0x1000)
-            .context("module handle overflow")?,
-    );
+    let span = u64::try_from(size_of_image)
+        .context("size_of_image does not fit u64")?
+        .max(1)
+        .next_multiple_of(ALLOCATION_GRANULARITY);
+    state.module_state.next_module_handle =
+        crate::ModuleHandle::from(handle.checked_add(span).context("module handle overflow")?);
 
     // Step 3: Map guest memory. Try preferred base first.
     let load_base = preferred_base;
@@ -844,7 +957,7 @@ pub fn load_dll(
 
     // Step 4: Build the map plan for section protections.
     let map_plan =
-        wie_pe::pe_map_plan_from_parsed(&pe, &pe_bytes).context("failed to build DLL map plan")?;
+        wie_pe::pe_map_plan_from_parsed(&pe, pe_bytes).context("failed to build DLL map plan")?;
 
     // Write headers to guest memory.
     let header_size = usize::try_from(identity.size_of_headers)
@@ -889,20 +1002,27 @@ pub fn load_dll(
         }
     }
 
-    // Step 5: Apply relocations if needed.
+    // Step 5: Apply relocations if needed. The fixups are 4- and 8-byte slots
+    // whose original values come from the file, so they go straight into guest
+    // memory: staging the image through a local buffer cost a `SizeOfImage`
+    // allocation plus a full read-back and write-back (9.2 MiB for
+    // `shell32.dll`) to patch a couple of thousand slots.
     if delta != 0 {
-        let mut image_buf = vec![0_u8; size_of_image];
-        engine
-            .mem_read(image_base, &mut image_buf)
-            .context("failed to read back DLL image for relocation")?;
-        apply_relocations(&pe, &pe_bytes, &mut image_buf, delta)?;
-        engine
-            .mem_write(image_base, &image_buf)
-            .context("failed to write relocated DLL image")?;
+        apply_relocations(
+            &pe,
+            pe_bytes,
+            size_of_image,
+            delta,
+            &mut |image_off, patched| {
+                engine
+                    .mem_write(image_base.wrapping_add(image_off as u64), patched)
+                    .context("failed to write relocated DLL slot")
+            },
+        )?;
     }
 
     // Step 6: Resolve imports.
-    let imports = wie_pe::inspect_pe_imports_from_parsed(&pe, &pe_bytes)
+    let imports = wie_pe::inspect_pe_imports_from_parsed(&pe, pe_bytes)
         .context("failed to parse DLL imports")?;
     let mut dependencies: Vec<String> = Vec::new();
     let mut seen_libs: HashSet<String> = HashSet::new();
@@ -910,13 +1030,7 @@ pub fn load_dll(
     for import in &imports {
         let lib_lower = import.library.to_ascii_lowercase();
         if seen_libs.insert(lib_lower) {
-            // Skip API-set / UCRT DLLs from recursive dependency loading.
-            // These virtual DLLs (api-ms-win-crt-*, ucrtbase.dll, msvcrt.dll)
-            // don't exist on disk — their functions are resolved individually
-            // by the import resolver above and don't need module loading.
-            if !crate::ucrt::is_ucrt_library(&import.library) {
-                dependencies.push(import.library.clone());
-            }
+            dependencies.push(import.library.clone());
         }
 
         let name = if import.name.is_empty() {
@@ -934,7 +1048,7 @@ pub fn load_dll(
     }
 
     // Step 7: Parse exports.
-    let exports = parse_dll_exports(&pe, &pe_bytes).context("failed to parse DLL exports")?;
+    let exports = parse_dll_exports(&pe, pe_bytes).context("failed to parse DLL exports")?;
 
     let module_name = host_path
         .file_name()
@@ -950,13 +1064,14 @@ pub fn load_dll(
         name: module_name.clone(),
         guest_path: guest_path.to_owned(),
         host_path: host_path.to_owned(),
-        ref_count: 1,
+        // References count `LoadLibrary` calls; a dependency holds none.
+        ref_count: 0,
         static_dependency: false,
         exports_by_name: exports.by_name,
         exports_by_ordinal: exports.by_ordinal,
         ordinal_base: exports.ordinal_base,
         export_count: exports.export_count,
-        dialogs: wie_pe::resources::parse_dialogs(&pe_bytes, &map_plan.sections),
+        dialogs: wie_pe::resources::parse_dialogs(pe_bytes, &map_plan.sections),
     };
 
     state
@@ -968,10 +1083,16 @@ pub fn load_dll(
     apply_pe_section_protects(engine, &map_plan, image_base)
         .context("failed to apply DLL section protects")?;
 
+    // Register this module's unwind table: a C++ throw raised inside the DLL
+    // (the CRT's `_CxxThrowException`) has to unwind through its own frames
+    // before it can reach the guest's catch handler.
+    crate::exception::install_image_unwind_table(state, image_base, &map_plan.sections, pe_bytes);
+
     Ok(DllLoadResult {
         module,
         image_base,
         dependencies,
+        forwards: exports.forwards,
         map_plan,
     })
 }
@@ -1034,8 +1155,132 @@ fn host_export_override(
     // Slot 0: the fake entry's `iat_slot_va` is trace metadata only, and this
     // path resolves before the caller patches the slot.
     let fake_va = fake_resolve(library, name, 0)?;
-    crate::host_exports::record(engine, state, library, name, fake_va);
+    crate::host_exports::record_export_site(engine, state, library, name, fake_va);
     Ok(Some(fake_va))
+}
+
+/// Resolve the forwarded exports of a freshly loaded module, so static imports
+/// and `GetProcAddress` find them like any other.
+///
+/// A forward to a runtime or guest DLL loads that module; one to a host library
+/// resolves through `fake_resolve`. An unresolvable forward stays missing.
+pub(crate) fn bind_forwards(
+    engine: &mut dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    result: &DllLoadResult,
+    fake_resolve: &mut dyn FnMut(&str, &str, u64) -> anyhow::Result<u64>,
+    static_dll_mains: &mut Vec<StaticDllMain>,
+) -> Result<()> {
+    for forward in &result.forwards {
+        let Some((module, function)) = forward.target.rsplit_once('.') else {
+            continue;
+        };
+        let library = normalize_dll_name(&format!("{module}.dll"));
+        let function = function
+            .strip_prefix('#')
+            .map_or_else(|| function.to_owned(), |n| format!("ORDINAL {n}"));
+        let address = if crate::dispatch_table::prefers_native_dll(&library) {
+            resolve_static_guest_import(
+                engine,
+                state,
+                &library,
+                &function,
+                fake_resolve,
+                static_dll_mains,
+            )?
+        } else {
+            Some(fake_resolve(&library, &function, 0)?)
+        };
+        let Some(address) = address else {
+            continue;
+        };
+        let Some(loaded) = state
+            .module_state
+            .loaded_modules
+            .get_mut(&result.module.name)
+        else {
+            continue;
+        };
+        // Export maps hold offsets from the module base; a target in another
+        // module is one that wraps.
+        let offset = address.wrapping_sub(loaded.image_base);
+        if let Some(name) = &forward.name {
+            loaded
+                .exports_by_name
+                .insert(name.to_ascii_lowercase(), offset);
+        }
+        loaded.exports_by_ordinal.insert(forward.ordinal, offset);
+    }
+    Ok(())
+}
+
+/// Point the guest-DLL imports of a freshly loaded module at the exports they
+/// name, loading the dependencies as needed.
+///
+/// `slots` spans the IAT entries of `imports`. `load_dll` has already applied
+/// the section protects (the IAT is READONLY), so the span is relaxed, patched
+/// and re-protected. A failed nested load keeps that slot's placeholder: the
+/// parent still loads and its own exports remain usable.
+pub(crate) fn bind_guest_imports(
+    engine: &mut dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    result: &DllLoadResult,
+    nested: Vec<(String, String, u64)>,
+    slots: std::ops::Range<u64>,
+    fake_resolve: &mut dyn FnMut(&str, &str, u64) -> anyhow::Result<u64>,
+    static_dll_mains: &mut Vec<StaticDllMain>,
+) -> Result<()> {
+    let slot_span = slots.end.saturating_sub(slots.start);
+    engine
+        .virtual_protect(
+            slots.start,
+            usize::try_from(slot_span).context("nested IAT span too large")?,
+            wie_cpu::protect::PAGE_READWRITE,
+        )
+        .context("failed to relax nested IAT span for static import patching")?;
+
+    let patch_result = (|| -> Result<()> {
+        for (lib, imp, slot) in nested {
+            match resolve_static_guest_import(
+                engine,
+                state,
+                &lib,
+                &imp,
+                fake_resolve,
+                static_dll_mains,
+            ) {
+                Ok(Some(va)) => {
+                    engine.mem_write(slot, &va.to_le_bytes()).with_context(|| {
+                        format!("failed to patch nested static import {lib}!{imp}")
+                    })?;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        target: "wiegui",
+                        lib, imp,
+                        error = %format!("{e:#}"),
+                        "nested static guest import load failed; keeping placeholder"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })();
+    let restored = apply_pe_section_protects(engine, &result.map_plan, result.image_base)
+        .context("failed to re-apply DLL section protects after nested static patching");
+    if let Err(patch_err) = patch_result {
+        if let Err(restore_err) = restored {
+            tracing::warn!(
+                target: "wiegui",
+                error = %format!("{restore_err:#}"),
+                "failed to restore DLL section protects after nested patch error"
+            );
+        }
+        return Err(patch_err);
+    }
+    restored?;
+    Ok(())
 }
 
 pub fn resolve_static_guest_import(
@@ -1119,18 +1364,7 @@ pub fn resolve_static_guest_import(
     })
     .with_context(|| format!("failed to load guest DLL {}", host.display()))?;
 
-    // Static (IAT) dependency: pinned against FreeLibrary for the process
-    // lifetime, and DllMain(PROCESS_ATTACH) runs before the exe entry.
-    if let Some(stored) = state.module_state.loaded_modules.get_mut(&norm) {
-        stored.static_dependency = true;
-    }
-    if result.module.entry_rva != 0 {
-        static_dll_mains.push(StaticDllMain {
-            image_base: result.image_base,
-            entry_rva: result.module.entry_rva,
-            name: result.module.name.clone(),
-        });
-    }
+    bind_forwards(engine, state, &result, fake_resolve, static_dll_mains)?;
 
     tracing::info!(
         target: "wiegui",
@@ -1140,69 +1374,31 @@ pub fn resolve_static_guest_import(
         "loaded static guest DLL"
     );
 
-    // Resolve the loaded DLL's own guest-DLL imports. `load_dll` already
-    // applied the DLL's section protects (IAT is READONLY), so relax the
-    // nested-slot span, patch, then re-apply the protects. A failed nested
-    // load keeps that slot's placeholder — the parent DLL still loads and its
-    // own exports remain usable. The protects restore is unconditional: a
-    // failed patch write must not leave the IAT span relaxed.
     if let (Some(first_slot), Some(last_slot)) = (nested_first, nested_last) {
-        let slot_span = last_slot.saturating_sub(first_slot);
-        engine
-            .virtual_protect(
-                first_slot,
-                usize::try_from(slot_span).context("nested IAT span too large")?,
-                wie_cpu::protect::PAGE_READWRITE,
-            )
-            .context("failed to relax nested IAT span for static import patching")?;
-
-        let patch_result = (|| -> Result<()> {
-            for (lib, imp, slot) in nested {
-                match resolve_static_guest_import(
-                    engine,
-                    state,
-                    &lib,
-                    &imp,
-                    fake_resolve,
-                    static_dll_mains,
-                ) {
-                    Ok(Some(va)) => {
-                        engine.mem_write(slot, &va.to_le_bytes()).with_context(|| {
-                            format!("failed to patch nested static import {lib}!{imp}")
-                        })?;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "wiegui",
-                            lib, imp,
-                            error = %format!("{e:#}"),
-                            "nested static guest import load failed; keeping placeholder"
-                        );
-                    }
-                }
-            }
-            Ok(())
-        })();
-        let restored = apply_pe_section_protects(engine, &result.map_plan, result.image_base)
-            .context("failed to re-apply DLL section protects after nested static patching");
-        if let Err(patch_err) = patch_result {
-            if let Err(restore_err) = restored {
-                tracing::warn!(
-                    target: "wiegui",
-                    error = %format!("{restore_err:#}"),
-                    "failed to restore DLL section protects after nested patch error"
-                );
-            }
-            return Err(patch_err);
-        }
-        restored?;
+        bind_guest_imports(
+            engine,
+            state,
+            &result,
+            nested,
+            first_slot..last_slot,
+            fake_resolve,
+            static_dll_mains,
+        )?;
     }
+
+    crate::dll_lifecycle::record_dependencies(state, &result);
+    // Queued after the dependencies, so theirs run first.
+    crate::dll_lifecycle::queue_attach(state, &result, static_dll_mains);
 
     if let Some(fake_va) = host_export_override(engine, state, library, name, fake_resolve)? {
         return Ok(Some(fake_va));
     }
-    Ok(result.module.get_export_va(name))
+    // The registered module, not `result.module`: forwards were bound into it.
+    Ok(state
+        .module_state
+        .loaded_modules
+        .get(&result.module.name)
+        .and_then(|module| module.get_export_va(name)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,22 +1490,22 @@ mod cache_tests {
     use std::path::PathBuf;
 
     /// A bottle whose `drive_c/App` directory exists, unique per test thread.
-    fn temp_bottle(tag: &str) -> (PathBuf, VolumeConfig) {
+    fn temp_bottle(label: &str) -> (PathBuf, VolumeConfig) {
         let thread = std::thread::current()
             .name()
             .unwrap_or("unnamed")
             .to_owned();
         let bottle = std::env::temp_dir().join(format!(
-            "wie-dllcache-{tag}-{}-{thread}",
+            "wie-dllcache-{label}-{}-{thread}",
             std::process::id()
         ));
-        let app = bottle.join("drive_c/App");
-        std::fs::create_dir_all(&app).expect("mkdir bottle App");
+        let app_dir = bottle.join("drive_c/App");
+        std::fs::create_dir_all(&app_dir).expect("mkdir bottle App");
         let volumes = VolumeConfig {
             bottle_root: Some(bottle.clone()),
             drive_d_root: None,
         };
-        (app, volumes)
+        (app_dir, volumes)
     }
 
     /// The cache returns exactly what recomputing would.
@@ -1379,5 +1575,122 @@ mod cache_tests {
             Some(app.join("plugin.dll")),
             "a DLL created between two lookups must be found by the second"
         );
+    }
+}
+
+#[cfg(test)]
+mod relocation_tests {
+    //! The relocation gate. A DLL whose code and data are all RIP-relative
+    //! ships no base relocation directory at all — 0 fixups, so it loads
+    //! anywhere. Only a genuinely stripped image must stay at its preferred
+    //! base. `msvcp140_codecvt_ids.dll` is the real case.
+
+    use super::{IMAGE_FILE_RELOCS_STRIPPED, apply_relocations};
+    use anyhow::Result;
+
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    const PE32_PLUS_MAGIC: u16 = 0x020b;
+    /// Offset of the PE header: past the DOS stub, which goblin requires to be
+    /// non-empty.
+    const PE_HEADER_OFFSET: usize = 0x80;
+    const COFF_HEADER_SIZE: usize = 20;
+    /// Standard fields + PE32+ windows fields + 16 data directories.
+    const OPTIONAL_HEADER_SIZE: usize = 0xf0;
+    const DATA_DIRECTORY_COUNT: u32 = 16;
+    const BASE_RELOCATION_TABLE_INDEX: usize = 5;
+    const SECTION_HEADER_SIZE: usize = 40;
+
+    /// A minimal one-section PE32+ image whose base relocation directory reads
+    /// `reloc_dir = (virtual_address, size)`.
+    fn synthetic_pe(characteristics: u16, reloc_dir: (u32, u32)) -> Vec<u8> {
+        let coff = PE_HEADER_OFFSET + 4; // "PE\0\0", then the COFF header
+        let optional = coff + COFF_HEADER_SIZE;
+        let mut bytes = vec![0_u8; optional + OPTIONAL_HEADER_SIZE + SECTION_HEADER_SIZE];
+
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&(PE_HEADER_OFFSET as u32).to_le_bytes());
+        bytes[PE_HEADER_OFFSET..coff].copy_from_slice(b"PE\0\0");
+        bytes[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        bytes[coff + 2..coff + 4].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&(OPTIONAL_HEADER_SIZE as u16).to_le_bytes());
+        bytes[coff + 18..coff + 20].copy_from_slice(&characteristics.to_le_bytes());
+
+        bytes[optional..optional + 2].copy_from_slice(&PE32_PLUS_MAGIC.to_le_bytes());
+        bytes[optional + 108..optional + 112].copy_from_slice(&DATA_DIRECTORY_COUNT.to_le_bytes());
+        let dir_offset = optional + 112 + BASE_RELOCATION_TABLE_INDEX * 8;
+        bytes[dir_offset..dir_offset + 4].copy_from_slice(&reloc_dir.0.to_le_bytes());
+        bytes[dir_offset + 4..dir_offset + 8].copy_from_slice(&reloc_dir.1.to_le_bytes());
+
+        let section = optional + OPTIONAL_HEADER_SIZE;
+        bytes[section..section + 5].copy_from_slice(b".text");
+        bytes
+    }
+
+    /// Relocate the synthetic image away from whatever base it claims.
+    fn relocate(bytes: &[u8]) -> Result<()> {
+        let pe = goblin::pe::PE::parse(bytes).expect("the synthetic image must parse");
+        let mut image = bytes.to_vec();
+        let image_len = image.len();
+        apply_relocations(&pe, bytes, image_len, 0x1000, &mut |off, patched| {
+            if let Some(slot) = image.get_mut(off..off.wrapping_add(patched.len())) {
+                slot.copy_from_slice(patched);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_absent_relocation_directory_loads_at_any_base() {
+        // No `.reloc` and RELOCS_STRIPPED clear: nothing to fix up, so the
+        // image is free to move. This is the `codecvt_ids` shape.
+        assert!(relocate(&synthetic_pe(IMAGE_FILE_DLL, (0, 0))).is_ok());
+        // A directory that is present but empty reaches the code by a different
+        // door — goblin only drops the all-zero entry — and must answer the
+        // same.
+        assert!(relocate(&synthetic_pe(IMAGE_FILE_DLL, (0x1000, 0))).is_ok());
+    }
+
+    #[test]
+    fn a_stripped_image_is_still_refused() {
+        let relocate_error = relocate(&synthetic_pe(
+            IMAGE_FILE_DLL | IMAGE_FILE_RELOCS_STRIPPED,
+            (0, 0),
+        ))
+        .expect_err("a stripped image cannot be relocated");
+        assert!(
+            relocate_error.to_string().contains("relocations stripped"),
+            "{relocate_error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod export_name_tests {
+    //! The `ORDINAL <n>` export-lookup spelling: a by-ordinal import reaches
+    //! the loader with no name at all, and both PE readers that build the
+    //! spelling have to resolve through the ordinal table instead of the name
+    //! table. Wine's `comdlg32` imports the shell32 PIDL helpers this way.
+
+    use super::ordinal_export_name;
+
+    #[test]
+    fn both_spellings_resolve_to_the_ordinal() {
+        // `dll_loader`'s own import walk.
+        assert_eq!(ordinal_export_name("ORDINAL 153"), Some(153));
+        // The delay-load thunk spells it in hex.
+        assert_eq!(ordinal_export_name("ORDINAL 0x99"), Some(153));
+        // Case-insensitive, as every other export lookup here is.
+        assert_eq!(ordinal_export_name("ordinal 17"), Some(17));
+    }
+
+    #[test]
+    fn a_real_export_name_is_not_an_ordinal() {
+        assert_eq!(ordinal_export_name("ILGetNext"), None);
+        assert_eq!(ordinal_export_name("ORDINAL"), None);
+        assert_eq!(ordinal_export_name("ORDINAL "), None);
+        assert_eq!(ordinal_export_name("ORDINAL nope"), None);
+        // Out of the u16 ordinal space.
+        assert_eq!(ordinal_export_name("ORDINAL 70000"), None);
     }
 }

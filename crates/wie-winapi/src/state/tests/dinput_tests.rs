@@ -126,11 +126,11 @@ fn create_direct_input(engine: &mut IcedCpu, state: &mut WinApiState) -> u64 {
         ),
         0 // DI_OK
     );
-    let mut raw = [0_u8; 8];
+    let mut pointer_bytes = [0_u8; 8];
     engine
-        .mem_read(0x5000, &mut raw)
+        .mem_read(0x5000, &mut pointer_bytes)
         .expect("read the IDirectInput8 pointer");
-    u64::from_le_bytes(raw)
+    u64::from_le_bytes(pointer_bytes)
 }
 
 /// Call one `IDirectInput8::Xxx` vtable stop through the real dispatch path,
@@ -195,11 +195,11 @@ fn create_device(
         .expect("seed the CreateDevice out-pointer");
     let hr = call_object(engine, state, this, 0x6000, 0x5100, 0, "CreateDevice");
     assert_eq!(hr, 0, "CreateDevice must succeed for {class:?}");
-    let mut raw = [0_u8; 8];
+    let mut pointer_bytes = [0_u8; 8];
     engine
-        .mem_read(0x5100, &mut raw)
+        .mem_read(0x5100, &mut pointer_bytes)
         .expect("read the device pointer");
-    u64::from_le_bytes(raw)
+    u64::from_le_bytes(pointer_bytes)
 }
 
 // ── 1. The DLL is a WinAPI library and its export reaches a real handler ──
@@ -388,12 +388,12 @@ fn create_device_for_an_unsupported_class_fails_honestly() {
         hr, 0x8007_0057,
         "DIERR_INVALIDPARAM for a device class WIE does not have"
     );
-    let mut raw = [0_u8; 8];
+    let mut pointer_bytes = [0_u8; 8];
     engine
-        .mem_read(0x5100, &mut raw)
+        .mem_read(0x5100, &mut pointer_bytes)
         .expect("read the out-pointer");
     assert_eq!(
-        u64::from_le_bytes(raw),
+        u64::from_le_bytes(pointer_bytes),
         0,
         "a failed CreateDevice must null the out-pointer, not leave the canary"
     );
@@ -504,15 +504,15 @@ fn get_device_state_reports_pressed_keys_as_dideviceobjectdata() {
 
     let u32_at = |bytes: &[u8], record: usize, field: usize| -> u32 {
         let base = record * 24 + field;
-        let mut raw = [0_u8; 4];
-        raw.copy_from_slice(&bytes[base..base + 4]);
-        u32::from_le_bytes(raw)
+        let mut field_bytes = [0_u8; 4];
+        field_bytes.copy_from_slice(&bytes[base..base + 4]);
+        u32::from_le_bytes(field_bytes)
     };
     let u64_at = |bytes: &[u8], record: usize, field: usize| -> u64 {
         let base = record * 24 + field;
-        let mut raw = [0_u8; 8];
-        raw.copy_from_slice(&bytes[base..base + 8]);
-        u64::from_le_bytes(raw)
+        let mut field_bytes = [0_u8; 8];
+        field_bytes.copy_from_slice(&bytes[base..base + 8]);
+        u64::from_le_bytes(field_bytes)
     };
 
     // Record N describes the object at `dwOfs = N * 4` — the guest's own
@@ -673,17 +673,33 @@ fn get_device_state_mouse_axes_are_relative_and_consumed() {
             .expect("read the mouse report");
         // Record 1 is lX @0x00, record 2 is lY @0x04 (the guest's declared
         // offsets, echoed into dwOfs).
-        let read = |record: usize, field: usize| -> i32 {
+        let read_field = |record: usize, field: usize| -> i32 {
             let base = record * 24 + field;
-            let mut raw = [0_u8; 4];
-            raw.copy_from_slice(&report[base..base + 4]);
-            i32::from_le_bytes(raw)
+            let mut field_bytes = [0_u8; 4];
+            field_bytes.copy_from_slice(&report[base..base + 4]);
+            i32::from_le_bytes(field_bytes)
         };
-        assert_eq!(read(1, 0x00), 0, "record 1's dwOfs is lX's offset 0x00");
-        assert_eq!(read(2, 0x00), 4, "record 2's dwOfs is lY's offset 0x04");
-        assert_eq!(read(3, 0x00), 8, "record 3's dwOfs is lZ's offset 0x08");
-        assert_eq!(read(4, 0x00), 12, "record 4's dwOfs is rgbButtons' 0x0C");
-        (read(1, 0x04), read(2, 0x04))
+        assert_eq!(
+            read_field(1, 0x00),
+            0,
+            "record 1's dwOfs is lX's offset 0x00"
+        );
+        assert_eq!(
+            read_field(2, 0x00),
+            4,
+            "record 2's dwOfs is lY's offset 0x04"
+        );
+        assert_eq!(
+            read_field(3, 0x00),
+            8,
+            "record 3's dwOfs is lZ's offset 0x08"
+        );
+        assert_eq!(
+            read_field(4, 0x00),
+            12,
+            "record 4's dwOfs is rgbButtons' 0x0C"
+        );
+        (read_field(1, 0x04), read_field(2, 0x04))
     };
 
     // The host publishes an absolute cursor position; the first report has no
@@ -969,11 +985,11 @@ fn enumeration_signal(error: &anyhow::Error) -> (u64, u64) {
 
 /// `DIDEVICEINSTANCEA::dwDevType` at its mingw `dinput.h:443-455` offset.
 fn device_type_at(engine: &mut IcedCpu, va: u64) -> u32 {
-    let mut raw = [0_u8; 4];
+    let mut type_bytes = [0_u8; 4];
     engine
-        .mem_read(va + 0x24, &mut raw)
+        .mem_read(va + 0x24, &mut type_bytes)
         .expect("read DIDEVICEINSTANCE::dwDevType");
-    u32::from_le_bytes(raw)
+    u32::from_le_bytes(type_bytes)
 }
 
 // ── 5. The honest-failure surface ────────────────────────────────────────
@@ -1229,9 +1245,9 @@ fn get_capabilities_reports_the_real_shape() {
             .mem_read(0xC000, &mut caps)
             .expect("read the DIDEVCAPS");
         let u32_at = |offset: usize| -> u32 {
-            let mut raw = [0_u8; 4];
-            raw.copy_from_slice(&caps[offset..offset + 4]);
-            u32::from_le_bytes(raw)
+            let mut field_bytes = [0_u8; 4];
+            field_bytes.copy_from_slice(&caps[offset..offset + 4]);
+            u32::from_le_bytes(field_bytes)
         };
         assert_eq!(u32_at(0x00), 44, "dwSize @0x00 is echoed back");
         assert_eq!(u32_at(0x08), class.dev_type(), "dwDevType @0x08");
@@ -1287,9 +1303,9 @@ fn get_capabilities_counts_the_mouse_wheel_as_a_third_axis() {
         engine
             .mem_read(0xC000, &mut caps)
             .expect("read the DIDEVCAPS");
-        let mut dw_axes = [0_u8; 4];
-        dw_axes.copy_from_slice(&caps[0x0C..0x10]);
-        u32::from_le_bytes(dw_axes)
+        let mut axis_count_bytes = [0_u8; 4];
+        axis_count_bytes.copy_from_slice(&caps[0x0C..0x10]);
+        u32::from_le_bytes(axis_count_bytes)
     };
 
     assert_eq!(
@@ -1387,11 +1403,15 @@ fn query_interface_answers_only_iid_iunknown() {
         0,
         "IID_IUnknown: DI_OK"
     );
-    let mut raw = [0_u8; 8];
+    let mut pointer_bytes = [0_u8; 8];
     engine
-        .mem_read(0x5100, &mut raw)
+        .mem_read(0x5100, &mut pointer_bytes)
         .expect("read the out-pointer");
-    assert_eq!(u64::from_le_bytes(raw), object, "IID_IUnknown aliases self");
+    assert_eq!(
+        u64::from_le_bytes(pointer_bytes),
+        object,
+        "IID_IUnknown aliases self"
+    );
 
     engine
         .mem_write(0x6000, &IID_SOMETHING_ELSE)
@@ -1413,10 +1433,10 @@ fn query_interface_answers_only_iid_iunknown() {
         "an unknown IID is E_NOINTERFACE"
     );
     engine
-        .mem_read(0x5100, &mut raw)
+        .mem_read(0x5100, &mut pointer_bytes)
         .expect("read the out-pointer");
     assert_eq!(
-        u64::from_le_bytes(raw),
+        u64::from_le_bytes(pointer_bytes),
         0,
         "a failed QI must null the out-pointer"
     );
@@ -1606,17 +1626,17 @@ fn read_mouse_z_and_buttons(engine: &mut IcedCpu) -> (i32, [u8; 8]) {
         .expect("read the mouse report");
     let data_at = |record: usize| -> u32 {
         let base = record * 24 + 0x04;
-        let mut raw = [0_u8; 4];
-        raw.copy_from_slice(&report[base..base + 4]);
-        u32::from_le_bytes(raw)
+        let mut field_bytes = [0_u8; 4];
+        field_bytes.copy_from_slice(&report[base..base + 4]);
+        u32::from_le_bytes(field_bytes)
     };
-    let z = i32::from_le_bytes(data_at(3).to_le_bytes());
+    let z_axis = i32::from_le_bytes(data_at(3).to_le_bytes());
     let button_word = data_at(4).to_le_bytes();
     let mut buttons = [0_u8; 8];
     for (slot, byte) in buttons.iter_mut().zip(button_word) {
         *slot = byte;
     }
-    (z, buttons)
+    (z_axis, buttons)
 }
 
 /// The eight `DIMOUSESTATE2::rgbButtons` bytes of one mouse report, read the
@@ -1636,9 +1656,9 @@ fn read_mouse_buttons2(engine: &mut IcedCpu) -> [u8; 8] {
         .expect("read the mouse report");
     let dw_data = |record: usize| -> [u8; 4] {
         let base = record * 24 + 0x04;
-        let mut raw = [0_u8; 4];
-        raw.copy_from_slice(&report[base..base + 4]);
-        raw
+        let mut field_bytes = [0_u8; 4];
+        field_bytes.copy_from_slice(&report[base..base + 4]);
+        field_bytes
     };
     let mut buttons = [0_u8; 8];
     for (slot, byte) in buttons[..4].iter_mut().zip(dw_data(4)) {
@@ -1710,7 +1730,7 @@ fn get_device_state_mouse_reports_host_buttons_and_wheel() {
     );
 
     // Nothing pressed, nothing scrolled: the honest all-up report.
-    let read = |engine: &mut IcedCpu, state: &mut WinApiState| -> (i32, [u8; 8]) {
+    let read_report = |engine: &mut IcedCpu, state: &mut WinApiState| -> (i32, [u8; 8]) {
         assert_eq!(
             call_device(engine, state, device, 16, 0xC000, 0, "GetDeviceState"),
             0,
@@ -1719,14 +1739,14 @@ fn get_device_state_mouse_reports_host_buttons_and_wheel() {
         read_mouse_z_and_buttons(engine)
     };
 
-    let (z, buttons) = read(&mut engine, &mut state);
+    let (z, buttons) = read_report(&mut engine, &mut state);
     assert_eq!(z, 0, "an untouched wheel reads 0");
     assert_eq!(buttons, [0_u8; 8], "no button reads down before a press");
 
     // Press the left button: the host pushes the MK_* mask through the mirror
     // (channel-only, no big lock) exactly as the winit handler does.
     state.present().channel.push_mouse_buttons(MK_LBUTTON);
-    let (z, buttons) = read(&mut engine, &mut state);
+    let (z, buttons) = read_report(&mut engine, &mut state);
     assert_eq!(
         &buttons[..4],
         &[0x80, 0, 0, 0],
@@ -1735,7 +1755,7 @@ fn get_device_state_mouse_reports_host_buttons_and_wheel() {
     assert_eq!(z, 0, "a press does not move the wheel");
     // Buttons are LEVEL state, unlike the wheel: a second read with no new
     // host event must still report the press.
-    let (_, buttons) = read(&mut engine, &mut state);
+    let (_, buttons) = read_report(&mut engine, &mut state);
     assert_eq!(
         &buttons[..4],
         &[0x80, 0, 0, 0],
@@ -1747,14 +1767,14 @@ fn get_device_state_mouse_reports_host_buttons_and_wheel() {
         .present()
         .channel
         .push_mouse_buttons(MK_LBUTTON | MK_MBUTTON);
-    let (_, buttons) = read(&mut engine, &mut state);
+    let (_, buttons) = read_report(&mut engine, &mut state);
     assert_eq!(
         &buttons[..4],
         &[0x80, 0, 0x80, 0],
         "the middle button is rgbButtons[2], not the MK bit's low bit"
     );
     state.present().channel.push_mouse_buttons(0);
-    let (_, buttons) = read(&mut engine, &mut state);
+    let (_, buttons) = read_report(&mut engine, &mut state);
     assert_eq!(buttons, [0_u8; 8], "releasing every button reads all-up");
 
     // Wheel: two whole notches down (negative) accumulate into one lZ, and the
@@ -1764,13 +1784,13 @@ fn get_device_state_mouse_reports_host_buttons_and_wheel() {
     // A horizontal notch has no DIMOUSESTATE field, but it still arrives here
     // and must not leak into lZ.
     state.present().channel.push_wheel_notches(true, 5);
-    let (z, _) = read(&mut engine, &mut state);
+    let (z, _) = read_report(&mut engine, &mut state);
     assert_eq!(
         z,
         -2 * WHEEL_DELTA,
         "two notches down accumulate into one lZ of -240, horizontal excluded"
     );
-    let (z, _) = read(&mut engine, &mut state);
+    let (z, _) = read_report(&mut engine, &mut state);
     assert_eq!(
         z, 0,
         "lZ is consumed on read, so a poll loop sees each notch once"

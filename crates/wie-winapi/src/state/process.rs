@@ -111,8 +111,6 @@ pub struct FileIoState {
     pub stdin_bytes: Vec<u8>,
     pub stdin_cursor: usize,
     pub stdin_mode: GuestStdinMode,
-    pub ucrt_files: HashMap<u64, u64>,
-    pub ucrt_next_file_va: u64,
     /// Cached open `File` handles for streaming host-backed guest files.
     ///
     /// Keyed by the guest-visible file handle. Populated lazily on the first
@@ -199,6 +197,8 @@ pub struct ModuleState {
     /// the build dispatches exports through a writable pointer, that slot.
     /// See [`crate::host_exports`].
     pub(crate) host_exports: ahash::HashMap<String, crate::host_exports::HostExportSite>,
+    /// Notifications, dependencies and unloading of the loaded modules.
+    pub(crate) lifecycle: crate::dll_lifecycle::DllLifecycle,
 }
 
 #[derive(Debug, Clone)]
@@ -266,101 +266,6 @@ pub struct GuestIoRuntimeConfig {
     pub file_data_base: u64,
     /// Size in bytes of the file-content mirror arena.
     pub file_data_size: usize,
-}
-
-/// Host-side decision for `GetOpenFileName` / `GetSaveFileName`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum FileDialogPolicy {
-    #[default]
-    /// Simulate the user cancelling the dialog (`return FALSE`).
-    Cancel,
-
-    /// Simulate the user accepting `path` (`return TRUE` and fill `lpstrFile`).
-    Accept {
-        /// Absolute or relative Windows-style path written into the dialog buffer.
-        path: String,
-    },
-
-    /// No scripted decision: show the host file dialog.
-    ///
-    /// When the GUI presenter also registers a native file-dialog bridge
-    /// (`GuestHandle::set_file_dialog_bridge`), the dialog is the OS panel
-    /// (macOS NSOpenPanel/NSSavePanel via rfd) and the handler writes the
-    /// pick straight back into the `OPENFILENAME` buffer. Without a bridge,
-    /// `GetOpenFileName` / `GetSaveFileName` build the file-dialog window from
-    /// the existing EDIT / LISTBOX / BUTTON controls and run its modal message
-    /// loop in-guest (the same mechanism `DialogBoxParam` uses), so the guest
-    /// stays responsive while a user picks a path. Registered by the GUI
-    /// presenter at session start; headless runs keep [`Self::Cancel`] so a
-    /// guest can never hang on a dialog nobody can click.
-    Interactive,
-}
-
-/// Host-side decision for `ChooseFontW`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum FontDialogPolicy {
-    #[default]
-    /// Simulate the user cancelling the dialog (`return FALSE`).
-    Cancel,
-
-    /// Show the host font dialog.
-    ///
-    /// `ChooseFontW` builds the font-dialog window (family LISTBOX, size
-    /// LISTBOX, Strikeout/Underline effects, OK/Cancel) and runs the same
-    /// in-guest modal loop the file dialog uses, so the guest stays
-    /// responsive while the user picks a font. Registered by the GUI
-    /// presenter at session start; headless runs keep [`Self::Cancel`] so a
-    /// guest can never hang on a dialog nobody can click.
-    Interactive,
-}
-
-/// Host-side decision for `PrintDlgW`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum PrintDialogPolicy {
-    #[default]
-    /// Simulate the user cancelling the dialog (`return FALSE`).
-    ///
-    /// No `hDC` / `hDevMode` / `hDevNames` write-back happens (the `PRINTDLG`
-    /// struct is untouched), exactly like a user pressing Cancel on the real
-    /// dialog. Headless runs and `trace` keep this default so a guest can
-    /// never hang on a print panel nobody can click.
-    Cancel,
-
-    /// Show the host print dialog.
-    ///
-    /// `PrintDlgW` returns
-    /// [`crate::WinApiControlSignal::PrintDialogBridgeRequested`] and the
-    /// runtime runs the registered [`crate::PrintDialogBridge`] (the native
-    /// macOS NSPrintPanel, registered by the GUI presenter) on the guest
-    /// thread; the re-entry allocates the print DC (`PD_RETURNDC`) and writes
-    /// `hDC` / `nCopies` / `hDevMode` / `hDevNames` back into the guest
-    /// `PRINTDLG`. When no bridge is registered the handler cancels (a guest
-    /// must never hang).
-    Interactive,
-}
-
-/// Host-side decision for `PageSetupDlgW`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum PageSetupDialogPolicy {
-    #[default]
-    /// Simulate the user cancelling the dialog (`return FALSE`).
-    ///
-    /// No `ptPaperSize` / `hDevMode` / `hDevNames` write-back happens (the
-    /// `PAGESETUPDLG` struct is untouched), exactly like a user pressing
-    /// Cancel on the real dialog. Headless runs and `trace` keep this default
-    /// so a guest can never hang on a page-layout panel nobody can click.
-    Cancel,
-
-    /// Show the host page-setup dialog.
-    ///
-    /// `PageSetupDlgW` returns
-    /// [`crate::WinApiControlSignal::PageSetupBridgeRequested`] and the
-    /// runtime runs the registered [`crate::PageSetupDialogBridge`] (the
-    /// native macOS NSPageLayout panel, registered by the GUI presenter) on
-    /// the guest thread; the re-entry writes `ptPaperSize` / `hDevMode` /
-    /// `hDevNames` back into the guest `PAGESETUPDLG`. When no bridge is
-    /// registered the handler cancels (a guest must never hang).
-    Interactive,
 }
 
 /// One host file exposed to the guest under one or more Windows paths.

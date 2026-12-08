@@ -207,25 +207,28 @@ fn not_found() -> PathStat {
 }
 
 fn is_drive_root(path: &str) -> bool {
-    let p = path.trim_end_matches(['\\', '/']);
-    let b = p.as_bytes();
-    b.len() == 2 && b.get(1) == Some(&b':') && b.first().is_some_and(u8::is_ascii_alphabetic)
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let path_bytes = trimmed.as_bytes();
+    path_bytes.len() == 2
+        && path_bytes.get(1) == Some(&b':')
+        && path_bytes.first().is_some_and(u8::is_ascii_alphabetic)
 }
 
 fn is_synthetic_dir(ctx: &ResolveCtx<'_>, path: &str) -> bool {
     let trimmed = path.trim_end_matches(['\\', '/']);
-    for d in ctx.synthetic_dirs {
-        if paths_equal_ci(trimmed, d) {
+    for synthetic_dir in ctx.synthetic_dirs {
+        if paths_equal_ci(trimmed, synthetic_dir) {
             return true;
         }
     }
     // Prefix of any synthetic path that is a directory component chain.
     // e.g. C:\Users, C:\Users\WIE, C:\Windows
     let lower = trimmed.to_ascii_lowercase();
-    for d in ctx.synthetic_dirs {
-        let dl = d.trim_end_matches('\\').to_ascii_lowercase();
-        if dl.starts_with(&lower)
-            && (dl.len() == lower.len() || dl.as_bytes().get(lower.len()) == Some(&b'\\'))
+    for synthetic_dir in ctx.synthetic_dirs {
+        let lowered_dir = synthetic_dir.trim_end_matches('\\').to_ascii_lowercase();
+        if lowered_dir.starts_with(&lower)
+            && (lowered_dir.len() == lower.len()
+                || lowered_dir.as_bytes().get(lower.len()) == Some(&b'\\'))
         {
             return true;
         }
@@ -263,8 +266,8 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
     let mut entries = Vec::new();
 
     // Always include . and .. for real/synthetic dirs that exist.
-    let st = stat_path(ctx, dir_path);
-    if st.kind != PathKind::Directory {
+    let dir_stat = stat_path(ctx, dir_path);
+    if dir_stat.kind != PathKind::Directory {
         return entries;
     }
 
@@ -343,15 +346,15 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
 
     // Child synthetic dirs one level below.
     let dir_lower = dir_norm.to_ascii_lowercase();
-    for d in ctx.synthetic_dirs {
-        let dl = d.trim_end_matches('\\').to_ascii_lowercase();
-        if let Some(rest) = dl.strip_prefix(&dir_lower) {
+    for synthetic_dir in ctx.synthetic_dirs {
+        let lowered_dir = synthetic_dir.trim_end_matches('\\').to_ascii_lowercase();
+        if let Some(rest) = lowered_dir.strip_prefix(&dir_lower) {
             let rest = rest.trim_start_matches('\\');
             if rest.is_empty() {
                 continue;
             }
             if !rest.contains('\\') {
-                let name = guest_basename(d).to_owned();
+                let name = guest_basename(synthetic_dir).to_owned();
                 if !entries.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
                     entries.push(DirEntry {
                         name,
@@ -429,25 +432,25 @@ pub fn copy_host(from: &Path, to: &Path) -> std::io::Result<u64> {
 ///
 /// Prefer [`cached_read_at`] on `Arc<Mutex<File>>` for hot loops — the one-shot
 /// form pays an `open` + `close` per call.
-pub fn host_read_at(path: &Path, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut f = File::open(path)?;
-    f.seek(SeekFrom::Start(offset))?;
-    f.read(buf)
+pub fn host_read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read(buffer)
 }
 
 /// Streamed write at offset (extends file as needed).
 ///
 /// Prefer [`cached_write_at`] on `Arc<Mutex<File>>` for hot loops.
-pub fn host_write_at(path: &Path, offset: u64, data: &[u8]) -> std::io::Result<()> {
+pub fn host_write_at(path: &Path, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
     // Writes can extend the file, so the cached size/kind is now stale.
     bump_fs_epoch();
-    let mut f = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)?;
-    f.seek(SeekFrom::Start(offset))?;
-    f.write_all(data)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(bytes)?;
     Ok(())
 }
 
@@ -458,33 +461,33 @@ pub fn host_write_at(path: &Path, offset: u64, data: &[u8]) -> std::io::Result<(
 /// drop it on `CloseHandle`. First call pays `File::open`; subsequent calls
 /// are free besides a mutex acquisition and a `seek`.
 pub fn open_stream_cached(path: &Path) -> std::io::Result<std::sync::Arc<std::sync::Mutex<File>>> {
-    let f = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)?;
-    Ok(std::sync::Arc::new(std::sync::Mutex::new(f)))
+    Ok(std::sync::Arc::new(std::sync::Mutex::new(file)))
 }
 
 /// Read at `offset` from a cached streaming file. Returns bytes read.
 pub fn cached_read_at(
     file: &std::sync::Arc<std::sync::Mutex<File>>,
     offset: u64,
-    buf: &mut [u8],
+    buffer: &mut [u8],
 ) -> std::io::Result<usize> {
     let mut guard = file
         .lock()
         .map_err(|_| std::io::Error::other("cached stream mutex poisoned"))?;
     guard.seek(SeekFrom::Start(offset))?;
-    guard.read(buf)
+    guard.read(buffer)
 }
 
-/// Write `data` at `offset` to a cached streaming file.
+/// Write `bytes` at `offset` to a cached streaming file.
 pub fn cached_write_at(
     file: &std::sync::Arc<std::sync::Mutex<File>>,
     offset: u64,
-    data: &[u8],
+    bytes: &[u8],
 ) -> std::io::Result<()> {
     // May extend the file — invalidate cached stats.
     bump_fs_epoch();
@@ -492,7 +495,7 @@ pub fn cached_write_at(
         .lock()
         .map_err(|_| std::io::Error::other("cached stream mutex poisoned"))?;
     guard.seek(SeekFrom::Start(offset))?;
-    guard.write_all(data)
+    guard.write_all(bytes)
 }
 
 /// File length via the shared stat cache (avoids a bare `metadata` syscall).
@@ -506,8 +509,8 @@ pub fn host_file_len(path: &Path) -> std::io::Result<u64> {
 
 pub fn host_set_len(path: &Path, len: u64) -> std::io::Result<()> {
     bump_fs_epoch();
-    let f = OpenOptions::new().write(true).open(path)?;
-    f.set_len(len)
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(len)
 }
 
 /// Default synthetic directory list for Win10 skeleton probes.

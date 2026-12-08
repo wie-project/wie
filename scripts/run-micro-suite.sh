@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run micro-EXE test gates by category. Exit non-zero on first failure.
-# Usage: ./run-micro-suite.sh [category] [--matrix] [--short]
+# Usage: ./run-micro-suite.sh [category] [--matrix] [--short] [--debug] [-j N]
 #        ./run-micro-suite.sh exe <name> [-- args...]   # one guest only
 #   category: all (default), cpp_exes, seh_exes, dll_tests, console_tests,
 #             pthread_tests, exe
@@ -19,6 +19,11 @@
 #             WIE_GUEST_ENV). Fixtures that do not implement it ignore it,
 #             so this is safe for a whole category; the pass/fail rule and
 #             the assertions are unchanged. Env equivalent: WIE_SUITE_SHORT=1.
+#   --debug:  use/build target/debug/wie instead of target/release/wie (avoids
+#             fat-LTO release rebuilds during inner-loop development).
+#   -j N:     run `all` exes with up to N parallel workers, each in an isolated
+#             temp bottle (default: CPU count; env WIE_SUITE_JOBS; -j 1 for
+#             sequential output).
 #
 # The `all` category is DATA-DRIVEN: it runs every *.exe in micro-exes/out/
 # applying per-exe overrides from the tables below. A new micro exe is
@@ -30,11 +35,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CLI="${CLI:-$ROOT/target/release/wie}"
+CLI="${CLI:-}"
+BUILD_PROFILE="release"
 # Empty means the emulator's own default backend.
 CPU="${WIE_CPU:-}"
+DEFAULT_JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+JOBS="${WIE_SUITE_JOBS:-$DEFAULT_JOBS}"
 
-usage() { sed -n '2,29p' "$0"; }
+usage() { sed -n '2,34p' "$0"; }
 
 CATEGORY="all"
 MATRIX=0
@@ -44,12 +52,32 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --matrix) MATRIX=1 ;;
     --short) SHORT=1 ;;
+    --debug) BUILD_PROFILE="debug" ;;
+    -j|--jobs)
+      if [[ $# -lt 2 || ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "run-micro-suite: $1 requires a positive integer" >&2
+        exit 2
+      fi
+      JOBS="$2"
+      shift
+      ;;
+    -j[1-9]*)
+      JOBS="${1#-j}"
+      if [[ ! "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "run-micro-suite: -j requires a positive integer" >&2
+        exit 2
+      fi
+      ;;
     -h|--help) usage; exit 0 ;;
     -*) echo "run-micro-suite: unknown option: $1" >&2; usage >&2; exit 2 ;;
     *) POS+=("$1") ;;
   esac
   shift
 done
+
+if [[ -z "$CLI" ]]; then
+  CLI="$ROOT/target/$BUILD_PROFILE/wie"
+fi
 
 CATEGORY="${POS[0]:-all}"
 ONLY_EXE=""
@@ -72,6 +100,14 @@ elif [[ "${#POS[@]}" -gt 1 ]]; then
   usage >&2
   exit 2
 fi
+case "$CATEGORY" in
+  all|exe|cpp_exes|seh_exes|dll_tests|console_tests|pthread_tests) ;;
+  *)
+    echo "run-micro-suite: unknown category: $CATEGORY" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
 
 # Short mode is a GUEST-environment switch, so it travels through
 # WIE_GUEST_ENV (the runtime's injection hook) rather than the host env —
@@ -91,9 +127,20 @@ fi
 # `wie_cpu`/`wiegui`/`wie_runtime` — the full target path keeps the noise out.)
 export RUST_LOG="${RUST_LOG:-wie::commands::run=debug}"
 
+# Run against the checkout's Wine DLLs (`./scripts/fetch.sh wine`) when they are
+# there, so the suite never downloads into the per-user cache mid-run.
+if [[ -z "${WIE_GUEST_DLLS:-}" && -f "$ROOT/guest-dlls/wine/ucrtbase.dll" ]]; then
+  export WIE_GUEST_DLLS="$ROOT/guest-dlls/wine"
+fi
+
 if [[ ! -x "$CLI" ]]; then
-  echo "building wie (release)…"
-  cargo build -p wie-cli --release --manifest-path "$ROOT/Cargo.toml"
+  if [[ "$BUILD_PROFILE" == "debug" ]]; then
+    echo "building wie (debug)…"
+    cargo build -p wie-cli --manifest-path "$ROOT/Cargo.toml"
+  else
+    echo "building wie (release)…"
+    cargo build -p wie-cli --release --manifest-path "$ROOT/Cargo.toml"
+  fi
 fi
 
 run_suite() {
@@ -164,7 +211,11 @@ run_suite() {
     # GUI pump demos: persistent message loops, exercised with full window
     # semantics by the wie-runtime::micro_gui_window integration tests instead
     # (a CLI run here would just hit the slice watchdog).
-    "gui_blit.exe" "gui_control.exe" "gui_d3d9.exe" "gui_demo.exe"
+    "gui_blit.exe" "gui_control.exe" "gui_d3d9.exe" "gui_d3d9_tex.exe"
+    "gui_d3d9_depth.exe" "gui_demo.exe"
+    # Draw-throughput fixture: renders a window in a bare loop for N frames and
+    # asserts nothing; timed by hand (`make -C micro-exes gui_d3d9_bench`).
+    "gui_d3d9_bench.exe"
     "gui_dialog.exe" "gui_edit.exe" "gui_menu.exe" "gui_text.exe"
     "notepad_smoke.exe"
     # Need outbound network / a live HTTP peer; environment-dependent.
@@ -172,6 +223,10 @@ run_suite() {
     # Spawn CHILD half of the CreateProcess pair — validated indirectly by
     # spawn_child.exe, which stages and supervises it inside a bottle.
     "child_proc.exe"
+    # Instruction-gap targets: forms the backends do not run yet, each check
+    # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
+    # drop its entry here once it exits 0.
+    "cpu_rare_int.exe" "cpu_rare_sys.exe" "cpu_rare_x87.exe" "cpu_rare_simd.exe"
   )
   if [[ -n "${WIE_SKIP_LONG_LOOP:-}" ]]; then
     SKIP_EXES+=("long_loop.exe")
@@ -201,8 +256,142 @@ run_suite() {
     return 1
   }
 
+  run_one_all_exe() {
+    local exe="$1"
+    local name="${exe##*/}"
+    local args iso_root
+    case "$name" in
+      spawn_child.exe)
+        # CreateProcess pair: stage child + parent in one bottle (the child
+        # embeds the compile-time path C:\child_proc.exe); parent waits and
+        # checks exit 42.
+        SPAWN_ROOT="$(mktemp -d)"
+        mkdir -p "$SPAWN_ROOT/drive_c"
+        cp "$OUT/child_proc.exe" "$SPAWN_ROOT/drive_c/child_proc.exe"
+        run_bottle_n2 "$exe" "$SPAWN_ROOT" </dev/null
+        rm -rf "$SPAWN_ROOT"
+        ;;
+      modules.exe)
+        # Requires guest identity C:\App\modules.exe: stage into a temp
+        # bottle and run the IN-BOTTLE copy so host_path_to_guest remaps the
+        # module path through drive_c (plain `run` keeps C:\modules.exe →
+        # guest exit 3).
+        MODULES_ROOT="$(mktemp -d)"
+        mkdir -p "$MODULES_ROOT/drive_c/App"
+        cp "$OUT/modules.exe" "$MODULES_ROOT/drive_c/App/"
+        run_bottle_n2 "$MODULES_ROOT/drive_c/App/modules.exe" "$MODULES_ROOT" </dev/null
+        rm -rf "$MODULES_ROOT"
+        ;;
+      msvcrt_gaps.exe)
+        # fgetwc/getc consume injected console stdin ("AB"); without it the
+        # first fgetwc hits EOF → guest exit 1. The full behavioural gate
+        # lives in crates/wie-runtime/tests/micro_msvcrt_gaps.rs.
+        STDIN_FIX="$(mktemp)"
+        iso_root="$(mktemp -d)"
+        printf 'AB' >"$STDIN_FIX"
+        run_one "$exe" --root "$iso_root" --stdin "$STDIN_FIX" </dev/null
+        rm -rf "$STDIN_FIX" "$iso_root"
+        ;;
+      read_file.exe)
+        # Reads C:\App\n2_in.txt ("hello-n2", OPEN_EXISTING): stage the
+        # fixture into a temp bottle (original N2 contract).
+        N2IN_ROOT="$(mktemp -d)"
+        mkdir -p "$N2IN_ROOT/drive_c/App"
+        printf 'hello-n2' >"$N2IN_ROOT/drive_c/App/n2_in.txt"
+        run_bottle_n2 "$exe" "$N2IN_ROOT" </dev/null
+        rm -rf "$N2IN_ROOT"
+        ;;
+      vfs_roundtrip.exe)
+        # D:↔C: UTF-8 round-trip: needs a bottle (copy target) plus a
+        # --drive-d bridge with the staged fixture; verify both outputs on
+        # the host side (byte-identical copy; stamped, Unicode output).
+        VFS_BOTTLE="$(mktemp -d)"
+        VFS_DRIVE_D="$(mktemp -d)"
+        mkdir -p "$VFS_BOTTLE/drive_c/App"
+        FIXTURE="$ROOT/micro-exes/vfs_roundtrip/fixture_utf8.txt"
+        cp "$FIXTURE" "$VFS_DRIVE_D/vfs_in.txt"
+        run_bottle_n2 "$exe" "$VFS_BOTTLE" --drive-d "$VFS_DRIVE_D" </dev/null
+        if [[ ! -f "$VFS_BOTTLE/drive_c/App/vfs_copy.txt" ]]; then
+          echo "FAIL: vfs_copy.txt not created in bottle" >&2
+          rm -rf "$VFS_BOTTLE" "$VFS_DRIVE_D"
+          return 1
+        fi
+        if ! cmp -s "$FIXTURE" "$VFS_BOTTLE/drive_c/App/vfs_copy.txt"; then
+          echo "FAIL: bottle copy is not byte-identical to fixture" >&2
+          rm -rf "$VFS_BOTTLE" "$VFS_DRIVE_D"
+          return 1
+        fi
+        if [[ ! -f "$VFS_DRIVE_D/vfs_out.txt" ]]; then
+          echo "FAIL: vfs_out.txt not written back to host D:" >&2
+          rm -rf "$VFS_BOTTLE" "$VFS_DRIVE_D"
+          return 1
+        fi
+        if ! grep -q -e '---WIE_VFS---' "$VFS_DRIVE_D/vfs_out.txt"; then
+          echo "FAIL: vfs_out.txt missing stamp" >&2
+          rm -rf "$VFS_BOTTLE" "$VFS_DRIVE_D"
+          return 1
+        fi
+        if ! grep -q 'Привет' "$VFS_DRIVE_D/vfs_out.txt"; then
+          echo "FAIL: Russian missing in host output" >&2
+          rm -rf "$VFS_BOTTLE" "$VFS_DRIVE_D"
+          return 1
+        fi
+        if ! grep -q '你好' "$VFS_DRIVE_D/vfs_out.txt"; then
+          echo "FAIL: Chinese missing in host output" >&2
+          rm -rf "$VFS_BOTTLE" "$VFS_DRIVE_D"
+          return 1
+        fi
+        rm -rf "$VFS_BOTTLE" "$VFS_DRIVE_D"
+        ;;
+      write_file.exe)
+        # Writes C:\App\n2_out.txt through the VFS; verify the host-side
+        # file actually landed with the expected content (guest exit 0 alone
+        # would not prove the write left the emulator).
+        N2OUT_ROOT="$(mktemp -d)"
+        mkdir -p "$N2OUT_ROOT/drive_c/App"
+        run_bottle_n2 "$exe" "$N2OUT_ROOT" </dev/null
+        if [[ ! -f "$N2OUT_ROOT/drive_c/App/n2_out.txt" ]]; then
+          echo "FAIL: n2_out.txt not created on host" >&2
+          rm -rf "$N2OUT_ROOT"
+          return 1
+        fi
+        if ! grep -q 'WIE_N2' "$N2OUT_ROOT/drive_c/App/n2_out.txt"; then
+          echo "FAIL: n2_out.txt content mismatch" >&2
+          rm -rf "$N2OUT_ROOT"
+          return 1
+        fi
+        rm -rf "$N2OUT_ROOT"
+        ;;
+      dll_lifecycle*.exe)
+        # Twenty load/unload cycles with the CRT cost more stops than the cap.
+        iso_root="$(mktemp -d)"
+        run_one "$exe" --root "$iso_root" --app-dir "$OUT" --max-api 100000 </dev/null
+        rm -rf "$iso_root"
+        ;;
+      dll_*.exe)
+        # DLL tests load their sibling *_funcs.dll files by bare name, so the
+        # whole out/ folder is named explicitly with --app-dir (the default
+        # `wie run` staging copies only the exe itself).
+        iso_root="$(mktemp -d)"
+        run_one "$exe" --root "$iso_root" --app-dir "$OUT" </dev/null
+        rm -rf "$iso_root"
+        ;;
+      *)
+        iso_root="$(mktemp -d)"
+        args="$(extra_args_for "$name")"
+        if [[ -n "$args" ]]; then
+          run_one "$exe" --root "$iso_root" $args </dev/null
+        else
+          run_one "$exe" --root "$iso_root" </dev/null
+        fi
+        rm -rf "$iso_root"
+        ;;
+    esac
+  }
+
   run_all_exes() {
-    local exe name args
+    local exe name
+    local -a queue=()
     shopt -s nullglob
     for exe in "$OUT"/*.exe; do
       name="${exe##*/}"
@@ -210,116 +399,61 @@ run_suite() {
         echo "--- skip $name (see SKIP_EXES) ---"
         continue
       fi
-      case "$name" in
-        spawn_child.exe)
-          # CreateProcess pair: stage child + parent in one bottle (the child
-          # embeds the compile-time path C:\child_proc.exe); parent waits and
-          # checks exit 42.
-          SPAWN_ROOT="$(mktemp -d)"
-          mkdir -p "$SPAWN_ROOT/drive_c"
-          cp "$OUT/child_proc.exe" "$SPAWN_ROOT/drive_c/child_proc.exe"
-          run_bottle_n2 "$exe" "$SPAWN_ROOT"
-          rm -rf "$SPAWN_ROOT"
-          ;;
-        modules.exe)
-          # Requires guest identity C:\App\modules.exe: stage into a temp
-          # bottle and run the IN-BOTTLE copy so host_path_to_guest remaps the
-          # module path through drive_c (plain `run` keeps C:\modules.exe →
-          # guest exit 3).
-          MODULES_ROOT="$(mktemp -d)"
-          mkdir -p "$MODULES_ROOT/drive_c/App"
-          cp "$OUT/modules.exe" "$MODULES_ROOT/drive_c/App/"
-          run_bottle_n2 "$MODULES_ROOT/drive_c/App/modules.exe" "$MODULES_ROOT"
-          rm -rf "$MODULES_ROOT"
-          ;;
-        msvcrt_gaps.exe)
-          # fgetwc/getc consume injected console stdin ("AB"); without it the
-          # first fgetwc hits EOF → guest exit 1. The full behavioural gate
-          # lives in crates/wie-runtime/tests/micro_msvcrt_gaps.rs.
-          STDIN_FIX="$(mktemp)"
-          printf 'AB' >"$STDIN_FIX"
-          run_one "$exe" --stdin "$STDIN_FIX"
-          rm -f "$STDIN_FIX"
-          ;;
-        read_file.exe)
-          # Reads C:\App\n2_in.txt ("hello-n2", OPEN_EXISTING): stage the
-          # fixture into a temp bottle (original N2 contract).
-          N2IN_ROOT="$(mktemp -d)"
-          mkdir -p "$N2IN_ROOT/drive_c/App"
-          printf 'hello-n2' >"$N2IN_ROOT/drive_c/App/n2_in.txt"
-          run_bottle_n2 "$exe" "$N2IN_ROOT"
-          rm -rf "$N2IN_ROOT"
-          ;;
-        vfs_roundtrip.exe)
-          # D:↔C: UTF-8 round-trip: needs a bottle (copy target) plus a
-          # --drive-d bridge with the staged fixture; verify both outputs on
-          # the host side (byte-identical copy; stamped, Unicode output).
-          VFS_BOTTLE="$(mktemp -d)"
-          VFS_DRIVE_D="$(mktemp -d)"
-          mkdir -p "$VFS_BOTTLE/drive_c/App"
-          FIXTURE="$ROOT/micro-exes/vfs_roundtrip/fixture_utf8.txt"
-          cp "$FIXTURE" "$VFS_DRIVE_D/vfs_in.txt"
-          run_bottle_n2 "$exe" "$VFS_BOTTLE" --drive-d "$VFS_DRIVE_D"
-          if [[ ! -f "$VFS_BOTTLE/drive_c/App/vfs_copy.txt" ]]; then
-            echo "FAIL: vfs_copy.txt not created in bottle" >&2
-            exit 1
-          fi
-          if ! cmp -s "$FIXTURE" "$VFS_BOTTLE/drive_c/App/vfs_copy.txt"; then
-            echo "FAIL: bottle copy is not byte-identical to fixture" >&2
-            exit 1
-          fi
-          if [[ ! -f "$VFS_DRIVE_D/vfs_out.txt" ]]; then
-            echo "FAIL: vfs_out.txt not written back to host D:" >&2
-            exit 1
-          fi
-          if ! grep -q -e '---WIE_VFS---' "$VFS_DRIVE_D/vfs_out.txt"; then
-            echo "FAIL: vfs_out.txt missing stamp" >&2
-            exit 1
-          fi
-          if ! grep -q 'Привет' "$VFS_DRIVE_D/vfs_out.txt"; then
-            echo "FAIL: Russian missing in host output" >&2
-            exit 1
-          fi
-          if ! grep -q '你好' "$VFS_DRIVE_D/vfs_out.txt"; then
-            echo "FAIL: Chinese missing in host output" >&2
-            exit 1
-          fi
-          rm -rf "$VFS_BOTTLE" "$VFS_DRIVE_D"
-          ;;
-        write_file.exe)
-          # Writes C:\App\n2_out.txt through the VFS; verify the host-side
-          # file actually landed with the expected content (guest exit 0 alone
-          # would not prove the write left the emulator).
-          N2OUT_ROOT="$(mktemp -d)"
-          mkdir -p "$N2OUT_ROOT/drive_c/App"
-          run_bottle_n2 "$exe" "$N2OUT_ROOT"
-          if [[ ! -f "$N2OUT_ROOT/drive_c/App/n2_out.txt" ]]; then
-            echo "FAIL: n2_out.txt not created on host" >&2
-            exit 1
-          fi
-          if ! grep -q 'WIE_N2' "$N2OUT_ROOT/drive_c/App/n2_out.txt"; then
-            echo "FAIL: n2_out.txt content mismatch" >&2
-            exit 1
-          fi
-          rm -rf "$N2OUT_ROOT"
-          ;;
-        dll_*.exe)
-          # DLL tests load their sibling *_funcs.dll files by bare name, so the
-          # whole out/ folder is named explicitly with --app-dir (the default
-          # `wie run` staging copies only the exe itself).
-          run_one "$exe" --app-dir "$OUT"
-          ;;
-        *)
-          args="$(extra_args_for "$name")"
-          if [[ -n "$args" ]]; then
-            run_one "$exe" $args
-          else
-            run_one "$exe"
-          fi
-          ;;
-      esac
+      queue+=("$exe")
     done
     shopt -u nullglob
+
+    if [[ "$JOBS" -le 1 ]]; then
+      for exe in "${queue[@]}"; do
+        run_one_all_exe "$exe"
+      done
+      return
+    fi
+
+    # Parallel sweep: each exe runs in its own isolated temp bottle; FIFO wait
+    # stays compatible with macOS bash 3.2 (no `wait -n`).
+    local log_dir
+    log_dir="$(mktemp -d)"
+    local -a pids=() names=() logs=() failed=()
+    local i pid nm lf rc
+    echo "--- running ${#queue[@]} exes with -j ${JOBS} ---"
+    for exe in "${queue[@]}"; do
+      name="${exe##*/}"
+      lf="$log_dir/$name.log"
+      ( run_one_all_exe "$exe" ) >"$lf" 2>&1 &
+      pids+=("$!")
+      names+=("$name")
+      logs+=("$lf")
+      if [[ "${#pids[@]}" -ge "$JOBS" ]]; then
+        pid="${pids[0]}"
+        nm="${names[0]}"
+        lf="${logs[0]}"
+        pids=("${pids[@]:1}")
+        names=("${names[@]:1}")
+        logs=("${logs[@]:1}")
+        rc=0
+        wait "$pid" || rc=$?
+        if [[ "$rc" -ne 0 ]]; then
+          echo "FAIL: $nm (exit $rc)" >&2
+          cat "$lf" >&2
+          failed+=("$nm")
+        fi
+      fi
+    done
+    for i in "${!pids[@]}"; do
+      rc=0
+      wait "${pids[$i]}" || rc=$?
+      if [[ "$rc" -ne 0 ]]; then
+        echo "FAIL: ${names[$i]} (exit $rc)" >&2
+        cat "${logs[$i]}" >&2
+        failed+=("${names[$i]}")
+      fi
+    done
+    rm -rf "$log_dir"
+    if [[ "${#failed[@]}" -gt 0 ]]; then
+      echo "=== micro-suite (all): ${#failed[@]} failed: ${failed[*]} ===" >&2
+      return 1
+    fi
   }
 
   if [[ "$CATEGORY" == "all" ]]; then
@@ -386,7 +520,7 @@ run_suite() {
     # Same --app-dir staging as the `all` sweep.
     shopt -s nullglob
     for exe in "$OUT"/dll_*.exe; do
-      [ -f "$exe" ] && run_one "$exe" --app-dir "$OUT"
+      [ -f "$exe" ] && run_one "$exe" --app-dir "$OUT" --max-api 100000
     done
     shopt -u nullglob
   fi

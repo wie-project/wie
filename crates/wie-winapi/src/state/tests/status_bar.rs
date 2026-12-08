@@ -1,193 +1,5 @@
-//! Comctl32 status-bar tests: STATUSCLASSNAMEW creation, SB_SETPARTS / SB_SETTEXTW / SB_GETTEXTW, and the part-paint paths.
+//! User32 status-bar tests: `STATUSCLASSNAMEW` windows, SB_SETPARTS / SB_SETTEXTW / SB_GETTEXTW, and the part-paint paths.
 use super::*;
-
-// --- Comctl32 ---
-
-#[test]
-fn test_init_common_controls() {
-    let mut engine = test_engine();
-    let mut state = default_winapi_state();
-    assert_return_value!(
-        comctl32::handle_init_common_controls(&mut HandlerContext::new(
-            &mut engine,
-            test_environment(),
-            &mut state
-        )),
-        1
-    );
-}
-
-/// Push a pre-existing parent window record (the child created by
-/// `CreateStatusWindowA/W` must link to it through `parent_handle`).
-fn push_status_parent(state: &mut WinApiState) -> u64 {
-    let parent = 0x6610_0001_u64;
-    state.window_state().windows.push(crate::WindowRecord {
-        handle: crate::handles::Hwnd::from(parent),
-        title: "Parent".to_owned(),
-        ..Default::default()
-    });
-    parent
-}
-
-#[test]
-fn test_create_status_window_w_creates_status_bar_child() {
-    // Full dispatch path: name resolution (names.rs) → dense id → handler arm.
-    let mut engine = test_engine();
-    let mut state = default_winapi_state();
-    let parent = push_status_parent(&mut state);
-    let text_addr = 0x5000;
-    write_guest_utf16(&mut engine, text_addr, "Ready");
-    // rcx = style, rdx = LPCWSTR text, r8 = hwndParent, r9 = wID.
-    write_regs(
-        &mut engine,
-        u64::from(user32::WS_CHILD | user32::WS_VISIBLE),
-        text_addr,
-        parent,
-        1,
-        STACK_TOP,
-    );
-    engine
-        .mem_write(STACK_TOP, &0x1234_5678_u64.to_le_bytes())
-        .expect("write sentinel return address");
-    let id = crate::resolve_winapi_id("comctl32.dll", "CreateStatusWindowW")
-        .expect("CreateStatusWindowW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
-        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
-        id,
-    )
-    .expect("CreateStatusWindowW must dispatch");
-    assert_eq!(
-        r.return_address, 0x1234_5678,
-        "handler must return past the call"
-    );
-    assert_ne!(
-        r.return_value, 0,
-        "CreateStatusWindowW must return a nonzero HWND"
-    );
-    let window = state
-        .window_state()
-        .windows
-        .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(r.return_value))
-        .expect("created status bar must have a window record");
-    assert_eq!(
-        window.class_name, "msctls_statusbar32",
-        "STATUSCLASSNAMEW must be the window class"
-    );
-    assert_eq!(
-        window.control_kind,
-        Some(crate::user32::controls::ControlClassKind::StatusBar),
-        "status bar must be a recognized built-in control class"
-    );
-    assert_eq!(window.control_text, "Ready", "text must round trip");
-    assert_ne!(
-        window.style & user32::WS_CHILD,
-        0,
-        "CreateStatusWindowW must force WS_CHILD"
-    );
-    assert_eq!(window.menu_handle, 1, "wID becomes the child-window id");
-}
-
-#[test]
-fn test_create_status_window_w_parents_to_hwnd_parent() {
-    // The parent link must resolve through the window-state machinery: the
-    // created status bar's parent_handle identifies the hwndParent record.
-    let mut engine = test_engine();
-    let mut state = default_winapi_state();
-    let parent = push_status_parent(&mut state);
-    let text_addr = 0x5000;
-    write_guest_utf16(&mut engine, text_addr, "Ready");
-    write_regs(
-        &mut engine,
-        u64::from(user32::WS_CHILD | user32::WS_VISIBLE),
-        text_addr,
-        parent,
-        2,
-        STACK_TOP,
-    );
-    let id = crate::resolve_winapi_id("comctl32.dll", "CreateStatusWindowW")
-        .expect("CreateStatusWindowW must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
-        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
-        id,
-    )
-    .expect("CreateStatusWindowW must dispatch");
-    let window = state
-        .window_state()
-        .windows
-        .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(r.return_value))
-        .expect("created status bar must have a window record");
-    let parent_handle = window.parent_handle;
-    assert_eq!(
-        parent_handle,
-        crate::handles::Hwnd::from(parent),
-        "status bar must be parented to hwndParent"
-    );
-    // The parent link resolves back to the parent's window record.
-    assert!(
-        state
-            .window_state()
-            .windows
-            .iter()
-            .any(|w| w.handle == parent_handle),
-        "parent_handle must name an existing window record"
-    );
-}
-
-#[test]
-fn test_create_status_window_a_mirrors_with_ansi_text() {
-    // ANSI variant: same create path, text read as a byte string.
-    let mut engine = test_engine();
-    let mut state = default_winapi_state();
-    let parent = push_status_parent(&mut state);
-    let text_addr = 0x5000;
-    write_guest_ansi(&mut engine, text_addr, "Ready");
-    write_regs(
-        &mut engine,
-        u64::from(user32::WS_CHILD | user32::WS_VISIBLE),
-        text_addr,
-        parent,
-        3,
-        STACK_TOP,
-    );
-    engine
-        .mem_write(STACK_TOP, &0x1234_5678_u64.to_le_bytes())
-        .expect("write sentinel return address");
-    let id = crate::resolve_winapi_id("comctl32.dll", "CreateStatusWindowA")
-        .expect("CreateStatusWindowA must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
-        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
-        id,
-    )
-    .expect("CreateStatusWindowA must dispatch");
-    assert_eq!(
-        r.return_address, 0x1234_5678,
-        "handler must return past the call"
-    );
-    assert_ne!(
-        r.return_value, 0,
-        "CreateStatusWindowA must return a nonzero HWND"
-    );
-    let window = state
-        .window_state()
-        .windows
-        .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(r.return_value))
-        .expect("created status bar must have a window record");
-    assert_eq!(window.class_name, "msctls_statusbar32");
-    assert_eq!(window.control_text, "Ready", "ANSI text must round trip");
-    assert_eq!(
-        window.parent_handle,
-        crate::handles::Hwnd::from(parent),
-        "ANSI variant must parent to hwndParent"
-    );
-    assert_ne!(
-        window.style & user32::WS_CHILD,
-        0,
-        "CreateStatusWindowA must force WS_CHILD"
-    );
-}
 
 // ── Task 3.1: STATUSCLASSNAMEW status bar + SB_* messages ───────────────
 
@@ -197,8 +9,8 @@ fn test_create_status_window_a_mirrors_with_ansi_text() {
 fn push_status_bar_pair(state: &mut WinApiState) -> (u64, u64) {
     let top = 0x6610_0031_u64;
     let bar = 0x6610_0032_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(top),
         title: "Top".to_owned(),
         visible: true,
@@ -206,7 +18,7 @@ fn push_status_bar_pair(state: &mut WinApiState) -> (u64, u64) {
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(bar),
         parent_handle: crate::handles::Hwnd::from(top),
         control_kind: Some(crate::user32::controls::ControlClassKind::StatusBar),
@@ -245,25 +57,25 @@ fn test_status_bar_class_name_resolves_to_host_class() {
 /// Write `parts` as a guest int array at `addr` (the SB_SETPARTS lParam).
 fn write_guest_int_array(engine: &mut IcedCpu, addr: u64, parts: &[i32], addr_name: &str) {
     for (index, part) in parts.iter().enumerate() {
-        let off = u64::try_from(index.saturating_mul(4)).unwrap_or(0);
+        let byte_offset = u64::try_from(index.saturating_mul(4)).unwrap_or(0);
         engine
-            .mem_write(addr.saturating_add(off), &part.to_le_bytes())
+            .mem_write(addr.saturating_add(byte_offset), &part.to_le_bytes())
             .expect(addr_name);
     }
 }
 
 /// Read a guest int array of `count` entries at `addr`.
 fn read_guest_int_array(engine: &mut IcedCpu, addr: u64, count: usize) -> Vec<i32> {
-    let mut out = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(count);
     for index in 0..count {
-        let off = u64::try_from(index.saturating_mul(4)).unwrap_or(0);
+        let byte_offset = u64::try_from(index.saturating_mul(4)).unwrap_or(0);
         let mut bytes = [0_u8; 4];
         engine
-            .mem_read(addr.saturating_add(off), &mut bytes)
+            .mem_read(addr.saturating_add(byte_offset), &mut bytes)
             .expect("read guest int array");
-        out.push(i32::from_le_bytes(bytes));
+        values.push(i32::from_le_bytes(bytes));
     }
-    out
+    values
 }
 
 #[test]
@@ -275,7 +87,7 @@ fn test_status_bar_sb_setparts_stores_widths_and_getparts_returns_count() {
     // SB_SETPARTS(3, [80, 160, -1]): -1 = extend to the right edge.
     let parts_addr = 0x6000;
     write_guest_int_array(&mut engine, parts_addr, &[80, 160, -1], "write parts");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         bar,
@@ -285,18 +97,18 @@ fn test_status_bar_sb_setparts_stores_widths_and_getparts_returns_count() {
     )
     .expect("setparts handled")
     .expect("some result");
-    assert_eq!(r, 1, "SB_SETPARTS must return TRUE");
+    assert_eq!(control_result, 1, "SB_SETPARTS must return TRUE");
 
-    let ui = control_ui(&state, bar);
+    let control = control_ui(&state, bar);
     assert_eq!(
-        ui.part_rights,
+        control.part_rights,
         vec![80, 160, -1],
         "SB_SETPARTS must store the part right-edge widths"
     );
 
     // SB_GETPARTS(4, buffer): copies the stored widths and returns the count.
     let get_addr = 0x6100;
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         bar,
@@ -306,7 +118,7 @@ fn test_status_bar_sb_setparts_stores_widths_and_getparts_returns_count() {
     )
     .expect("getparts handled")
     .expect("some result");
-    assert_eq!(r, 3, "SB_GETPARTS must return the part count");
+    assert_eq!(control_result, 3, "SB_GETPARTS must return the part count");
     assert_eq!(
         read_guest_int_array(&mut engine, get_addr, 3),
         vec![80, 160, -1],
@@ -322,7 +134,7 @@ fn test_status_bar_sb_settextw_stores_part_text_and_ignores_flags() {
 
     let text_addr = 0x6000;
     write_guest_utf16(&mut engine, text_addr, "Ln 1, Col 1");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         bar,
@@ -332,7 +144,7 @@ fn test_status_bar_sb_settextw_stores_part_text_and_ignores_flags() {
     )
     .expect("settext ok")
     .expect("some result");
-    assert_eq!(r, 1, "SB_SETTEXTW must return TRUE");
+    assert_eq!(control_result, 1, "SB_SETTEXTW must return TRUE");
 
     write_guest_utf16(&mut engine, text_addr, "CRLF");
     crate::user32::controls::dispatch_control_proc(
@@ -360,9 +172,9 @@ fn test_status_bar_sb_settextw_stores_part_text_and_ignores_flags() {
     .expect("settext2 ok")
     .expect("some result");
 
-    let ui = control_ui(&state, bar);
+    let control = control_ui(&state, bar);
     assert_eq!(
-        ui.part_texts,
+        control.part_texts,
         vec!["Ln 1, Col 1", "CRLF", "UTF-8"],
         "SB_SETTEXTW must store one text per part"
     );
@@ -402,7 +214,7 @@ fn test_status_bar_sb_gettextw_and_gettextlengthw_round_trip() {
 
     // SB_GETTEXTW(0, buffer): copies the text, returns the char count.
     let get_addr = 0x6100;
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         bar,
@@ -412,7 +224,7 @@ fn test_status_bar_sb_gettextw_and_gettextlengthw_round_trip() {
     )
     .expect("gettext ok")
     .expect("some result");
-    assert_eq!(r, 11, "SB_GETTEXTW must return the char count");
+    assert_eq!(control_result, 11, "SB_GETTEXTW must return the char count");
     assert_eq!(
         read_guest_utf16_raw(&mut engine, get_addr, 64),
         "Ln 1, Col 1",
@@ -483,7 +295,7 @@ fn test_status_bar_paint_draws_parts_with_client_edge_and_text() {
         .expect("published frame")
         .clone();
     assert_eq!((frame.width, frame.height), (200, 100));
-    let px = |col: i32, row: i32| -> u32 {
+    let pixel_at = |col: i32, row: i32| -> u32 {
         let idx = (usize::try_from(row).unwrap_or(0) * usize::try_from(frame.stride).unwrap_or(0))
             .saturating_add(usize::try_from(col).unwrap_or(0));
         frame.pixels.get(idx).copied().unwrap_or(0)
@@ -491,17 +303,25 @@ fn test_status_bar_paint_draws_parts_with_client_edge_and_text() {
 
     // The strip sits at the bottom (y 76..100): BTNFACE fill with a light
     // client edge on top and the shadow edge at the bottom.
-    assert_eq!(px(10, 77), 0x00F0_F0F0, "BTNFACE inside the strip");
-    assert_eq!(px(10, 76), 0x00FF_FFFF, "light client edge on the top");
-    assert_eq!(px(10, 99), 0x00A0_A0A0, "shadow edge at the bottom");
+    assert_eq!(pixel_at(10, 77), 0x00F0_F0F0, "BTNFACE inside the strip");
+    assert_eq!(
+        pixel_at(10, 76),
+        0x00FF_FFFF,
+        "light client edge on the top"
+    );
+    assert_eq!(pixel_at(10, 99), 0x00A0_A0A0, "shadow edge at the bottom");
 
     // The text is inset below the border: no ink on the edge rows.
-    assert_eq!(px(180, 76), 0x00FF_FFFF, "no text ink on the top edge");
+    assert_eq!(
+        pixel_at(180, 76),
+        0x00FF_FFFF,
+        "no text ink on the top edge"
+    );
 
     // Non-face ink in the strip interior (rows 78..98), per part cell.
     let ink_in = |range: std::ops::Range<i32>| -> usize {
         range
-            .filter(|col| (78..98).any(|row| px(*col, row) != 0x00F0_F0F0))
+            .filter(|col| (78..98).any(|row| pixel_at(*col, row) != 0x00F0_F0F0))
             .count()
     };
     assert_eq!(ink_in(10..80), 0, "an empty part stays the plain strip");
@@ -547,7 +367,7 @@ fn test_status_bar_paint_draws_part_separator_grooves() {
         .get(&crate::handles::Hwnd::from(top))
         .expect("published frame")
         .clone();
-    let px = |col: i32, row: i32| -> u32 {
+    let pixel_at = |col: i32, row: i32| -> u32 {
         let idx = (usize::try_from(row).unwrap_or(0) * usize::try_from(frame.stride).unwrap_or(0))
             .saturating_add(usize::try_from(col).unwrap_or(0));
         frame.pixels.get(idx).copied().unwrap_or(0)
@@ -555,31 +375,63 @@ fn test_status_bar_paint_draws_part_separator_grooves() {
 
     // Each part boundary (except after the last part) carries the sunken
     // groove: a BTNSHADOW line at the boundary with BTNHIGHLIGHT adjacent.
-    assert_eq!(px(80, 90), 0x00A0_A0A0, "groove shadow at boundary 80");
-    assert_eq!(px(81, 90), 0x00FF_FFFF, "groove highlight right of 80");
-    assert_eq!(px(160, 90), 0x00A0_A0A0, "groove shadow at boundary 160");
-    assert_eq!(px(161, 90), 0x00FF_FFFF, "groove highlight right of 160");
+    assert_eq!(
+        pixel_at(80, 90),
+        0x00A0_A0A0,
+        "groove shadow at boundary 80"
+    );
+    assert_eq!(
+        pixel_at(81, 90),
+        0x00FF_FFFF,
+        "groove highlight right of 80"
+    );
+    assert_eq!(
+        pixel_at(160, 90),
+        0x00A0_A0A0,
+        "groove shadow at boundary 160"
+    );
+    assert_eq!(
+        pixel_at(161, 90),
+        0x00FF_FFFF,
+        "groove highlight right of 160"
+    );
 
     // The last part runs to the strip's right edge: no right separator.
-    assert_eq!(px(199, 90), 0x00F0_F0F0, "no separator after the last part");
+    assert_eq!(
+        pixel_at(199, 90),
+        0x00F0_F0F0,
+        "no separator after the last part"
+    );
 
     // The groove spans only the interior rows (77..98), so its corners join
     // the top highlight and bottom shadow lines cleanly.
     assert_eq!(
-        px(80, 76),
+        pixel_at(80, 76),
         0x00FF_FFFF,
         "top edge continues over the groove"
     );
-    assert_eq!(px(80, 77), 0x00A0_A0A0, "groove starts below the top edge");
-    assert_eq!(px(80, 98), 0x00A0_A0A0, "groove ends above the bottom edge");
     assert_eq!(
-        px(80, 99),
+        pixel_at(80, 77),
+        0x00A0_A0A0,
+        "groove starts below the top edge"
+    );
+    assert_eq!(
+        pixel_at(80, 98),
+        0x00A0_A0A0,
+        "groove ends above the bottom edge"
+    );
+    assert_eq!(
+        pixel_at(80, 99),
         0x00A0_A0A0,
         "bottom edge continues over the groove"
     );
 
     // Between-part columns away from the grooves stay the plain face.
-    assert_eq!(px(120, 90), 0x00F0_F0F0, "part 1 interior stays BTNFACE");
+    assert_eq!(
+        pixel_at(120, 90),
+        0x00F0_F0F0,
+        "part 1 interior stays BTNFACE"
+    );
 }
 
 /// Regression: View > Status Bar — a HIDDEN control must not paint.
@@ -822,11 +674,11 @@ fn test_status_bar_no_font_fixed_cell_fits_full_part_text() {
     let (top, bar) = push_status_bar_pair(&mut state);
     // Widen to a real notepad default; the bar keeps the fixture's 24 px
     // height and bottom-strip placement.
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(top)
-            || w.handle == crate::handles::Hwnd::from(bar)
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(top)
+            || window.handle == crate::handles::Hwnd::from(bar)
         {
-            w.width = 640;
+            window.width = 640;
         }
     }
     // The guest's DIALOG_StatusBarAlignParts output for W = 640: part 1's
@@ -948,12 +800,12 @@ fn test_status_bar_measurement_matches_paint_font_when_selected() {
     write_regs(&mut engine, logfont_va, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("gdi32.dll", "CreateFontIndirectA")
         .expect("CreateFontIndirectA must resolve");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("CreateFontIndirectA must dispatch");
-    let font = r.return_value;
+    let font = dispatch_result.return_value;
     assert_ne!(font, 0, "CreateFontIndirectA must return an HFONT");
 
     crate::user32::controls::dispatch_control_proc(
@@ -971,12 +823,12 @@ fn test_status_bar_measurement_matches_paint_font_when_selected() {
     // font into it the way a real app does.
     write_regs(&mut engine, bar, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetDC").expect("GetDC must resolve");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetDC must dispatch");
-    let dc = r.return_value;
+    let dc = dispatch_result.return_value;
     assert_ne!(dc, 0, "GetDC must return an HDC");
     write_regs(&mut engine, dc, font, 0, 0, 0);
     let id =
@@ -996,12 +848,12 @@ fn test_status_bar_measurement_matches_paint_font_when_selected() {
     write_regs(&mut engine, dc, text_addr, count, size_addr, 0);
     let id = crate::resolve_winapi_id("gdi32.dll", "GetTextExtentPoint32W")
         .expect("GetTextExtentPoint32W must resolve");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetTextExtentPoint32W must dispatch");
-    assert_ne!(r.return_value, 0, "extent must succeed");
+    assert_ne!(dispatch_result.return_value, 0, "extent must succeed");
     let mut bytes = [0_u8; 8];
     engine.mem_read(size_addr, &mut bytes).expect("read size");
     let measured_w = i32::from_le_bytes(bytes[0..4].try_into().expect("cx"));
@@ -1024,8 +876,8 @@ fn test_status_bar_wm_size_sizes_and_positions_bar_in_parent() {
     let mut state = default_winapi_state();
     let top = 0x6610_0041_u64;
     let bar = 0x6610_0042_u64;
-    let ws = state.window_state();
-    ws.windows.push(WindowRecord {
+    let window_state = state.window_state();
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(top),
         title: "Top".to_owned(),
         visible: true,
@@ -1033,7 +885,7 @@ fn test_status_bar_wm_size_sizes_and_positions_bar_in_parent() {
         height: 100,
         ..Default::default()
     });
-    ws.windows.push(WindowRecord {
+    window_state.windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(bar),
         parent_handle: crate::handles::Hwnd::from(top),
         control_kind: Some(crate::user32::controls::ControlClassKind::StatusBar),
@@ -1069,7 +921,7 @@ fn test_status_bar_wm_size_sizes_and_positions_bar_in_parent() {
         .window_state()
         .windows
         .iter()
-        .find(|w| w.handle == crate::handles::Hwnd::from(bar))
+        .find(|window| window.handle == crate::handles::Hwnd::from(bar))
         .expect("bar record");
     assert_eq!(window.width, 200, "the bar spans the parent width");
     assert_eq!(
@@ -1103,15 +955,15 @@ fn test_hide_child_invalidates_owner_with_erase() {
     write_regs(&mut engine, bar, 0, 0, 0, 0);
     dispatch_user32(&mut engine, &mut state, "ShowWindow");
 
-    let ws = state.window_state();
-    let bar_record = ws
+    let window_state = state.window_state();
+    let bar_record = window_state
         .windows
         .iter()
         .find(|window| window.handle == crate::handles::Hwnd::from(bar))
         .expect("status bar record");
     assert!(!bar_record.visible, "the bar is hidden");
 
-    let top_record = ws
+    let top_record = window_state
         .windows
         .iter()
         .find(|window| window.handle == crate::handles::Hwnd::from(top))

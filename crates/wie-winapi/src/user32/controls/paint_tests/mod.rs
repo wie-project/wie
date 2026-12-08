@@ -44,7 +44,8 @@ use crate::WinApiState;
 use crate::gdi32::IRect;
 use crate::present::SurfaceFrame;
 use crate::state::tests::winapi_state_default_with_bump_heap;
-use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+use crate::test_support::test_engine;
+use wie_cpu::CpuEngine;
 
 mod button_face;
 mod combo_box;
@@ -52,11 +53,6 @@ mod dirty_rect;
 mod edit_band;
 mod listbox_rows;
 mod status_bar_paint;
-
-const STACK_VA: u64 = 0x100_0000;
-const STACK_SIZE: usize = 0x_0001_0000;
-/// `STACK_VA + STACK_SIZE - 0x100` — room for a dummy return address.
-const STACK_TOP: u64 = 0x100_FF00;
 
 /// A guest address the tests write ANSI item strings at (inside the mapped
 /// 0x1000 page `test_engine` creates, well clear of the stack).
@@ -83,21 +79,6 @@ pub(super) const INK: u32 = 0x0000_0000;
 /// A colour no control painter emits. Written into the surface by
 /// [`sentinel`] so "which pixels did the repaint overwrite?" is answerable.
 pub(super) const SENTINEL: u32 = 0x00FF_00FF;
-
-/// Minimal engine: guest pages (for the item-string writes) plus a stack with
-/// a valid return address — every handler ends in `return_from_win64_api`,
-/// which pops from it.
-pub(super) fn test_engine() -> IcedCpu {
-    let mut cpu = IcedCpu::open_x86_64();
-    cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-        .expect("map test memory");
-    cpu.mem_map(STACK_VA, STACK_SIZE, RwxPerms::ALL)
-        .expect("map test stack");
-    cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-        .expect("write return address");
-    cpu.write_rsp(STACK_TOP).ok();
-    cpu
-}
 
 /// The crate's shared test state (the bump-heap-seeded variant).
 pub(super) fn test_state() -> WinApiState {
@@ -423,7 +404,11 @@ pub(super) fn pending_label_invalid(
 ) -> crate::user32::controls::LabelInvalidation {
     let control = state
         .try_window_state()
-        .and_then(|ws| ws.control_states.get(&crate::handles::Hwnd::from(hwnd)))
+        .and_then(|window_state| {
+            window_state
+                .control_states
+                .get(&crate::handles::Hwnd::from(hwnd))
+        })
         .expect("the control state is seeded by its first message");
     match control {
         crate::user32::controls::ControlState::Button { invalidation, .. }

@@ -6,16 +6,18 @@ use super::{
     PF_NX_ENABLED, PF_RDTSC_INSTRUCTION_AVAILABLE, PF_SSE3_INSTRUCTIONS_AVAILABLE,
     PF_XMMI_INSTRUCTIONS_AVAILABLE, PF_XMMI64_INSTRUCTIONS_AVAILABLE, Result, TIME_ZONE_ID_INVALID,
     TIME_ZONE_ID_UNKNOWN, WinApiHandlerResult, WinApiState, checked_address, low_u32,
-    read_guest_ansi_lossy, read_guest_utf16_lossy, ret_bool_true, ret_u64, write_guest_u16,
-    write_guest_u32, write_guest_u64, write_mock_string_a, write_mock_string_w,
+    read_guest_ansi_lossy, read_guest_utf16_lossy, ret_bool_true, ret_u64, write_capped_string_a,
+    write_capped_string_w, write_guest_u16, write_guest_u32, write_guest_u64,
 };
 use crate::user32::lang::ui_language;
 use crate::user32::low_i32;
 
 pub use identity::*;
+pub use profile::*;
 pub use time::*;
 
 mod identity;
+mod profile;
 mod time;
 
 /// Resolve the host computer and DNS names now, on the calling thread.
@@ -31,31 +33,33 @@ pub(crate) fn prefetch_host_names() {
     identity::dns_hostname();
 }
 
-pub(crate) fn packed_get_version() -> u64 {
-    // Low byte major, next minor, high word build; bit 31 set ⇒ Windows NT family.
-    let packed = GUEST_OS_MAJOR | (GUEST_OS_MINOR << 8) | (GUEST_OS_BUILD << 16) | 0x8000_0000;
+pub(crate) fn packed_version() -> u64 {
+    // Low byte major, next minor, high word build. The high bit of the high
+    // word is the WINDOWS 9x marker — clear on the NT family — so it stays
+    // clear here: Wine's PE code (and plenty of real code) tests
+    // `GetVersion() >= 0x8000_0000` to pick its Win9x branch, and shell32's
+    // pidl walk recurses forever inside that branch.
+    let packed = GUEST_OS_MAJOR | (GUEST_OS_MINOR << 8) | (GUEST_OS_BUILD << 16);
     u64::from(packed)
 }
 /// Handles `KERNEL32.dll!GetVersion` (legacy packed DWORD).
 pub fn handle_get_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let return_value = packed_get_version();
+    let return_value = packed_version();
     ctx.finish(return_value)
 }
-/// Handles `KERNEL32.dll!GetVersionExA`.
-pub fn handle_get_version_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let version_info_va = engine
-        .read_rcx()
-        .context("failed to read RCX for GetVersionExA")?;
+/// Fill an `OSVERSIONINFO{A,W}` / `OSVERSIONINFOEXW` / `RTL_OSVERSIONINFO*` at
+/// `info_va`: the numeric fields, then every byte the caller's declared
+/// `dwOSVersionInfoSize` covers past them (zeroed — WIE reports no service
+/// pack). All of those structs put the fields at the same offsets.
+pub(crate) fn fill_version_info(engine: &mut dyn wie_cpu::CpuEngine, info_va: u64) -> Result<()> {
+    /// `sizeof(OSVERSIONINFOEXW)` — the largest of the three.
+    const EX_SIZE: u32 = 284;
+    /// Offset of `szCSDVersion`.
+    const TEXT_OFFSET: u32 = 20;
 
-    if version_info_va == 0 {
-        return ctx.finish(0);
-    }
-
-    let major_version = GUEST_OS_MAJOR;
-    let minor_version = GUEST_OS_MINOR;
-    let build_number = GUEST_OS_BUILD;
-    let platform_id = GUEST_OS_PLATFORM_NT;
+    let size = crate::guest_memory::read_u32(engine, info_va)?.min(EX_SIZE);
+    let tail = vec![0_u8; usize::try_from(size.saturating_sub(TEXT_OFFSET))?];
+    engine.mem_write(info_va + u64::from(TEXT_OFFSET), &tail)?;
 
     // OSVERSIONINFOA:
     // DWORD dwOSVersionInfoSize; offset 0
@@ -63,17 +67,36 @@ pub fn handle_get_version_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // DWORD dwMinorVersion;      offset 8
     // DWORD dwBuildNumber;       offset 12
     // DWORD dwPlatformId;        offset 16
-    let major_version_address = checked_address(version_info_va, 4, "dwMajorVersion");
-    let minor_version_address = checked_address(version_info_va, 8, "dwMinorVersion");
-    let build_number_address = checked_address(version_info_va, 12, "dwBuildNumber");
-    let platform_id_address = checked_address(version_info_va, 16, "dwPlatformId");
+    let major_version_address = checked_address(info_va, 4, "dwMajorVersion");
+    let minor_version_address = checked_address(info_va, 8, "dwMinorVersion");
+    let build_number_address = checked_address(info_va, 12, "dwBuildNumber");
+    let platform_id_address = checked_address(info_va, 16, "dwPlatformId");
 
-    write_guest_u32(engine, major_version_address, major_version)?;
-    write_guest_u32(engine, minor_version_address, minor_version)?;
-    write_guest_u32(engine, build_number_address, build_number)?;
-    write_guest_u32(engine, platform_id_address, platform_id)?;
+    write_guest_u32(engine, major_version_address, GUEST_OS_MAJOR)?;
+    write_guest_u32(engine, minor_version_address, GUEST_OS_MINOR)?;
+    write_guest_u32(engine, build_number_address, GUEST_OS_BUILD)?;
+    write_guest_u32(engine, platform_id_address, GUEST_OS_PLATFORM_NT)
+}
+/// Handles `KERNEL32.dll!GetVersionExA`.
+pub fn handle_get_version_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let version_info_va = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for GetVersionExA")?;
+
+    if version_info_va == 0 {
+        return ctx.finish(0);
+    }
+
+    fill_version_info(ctx.engine, version_info_va)?;
 
     ctx.finish(1)
+}
+/// Handles `KERNEL32.dll!GetVersionExW` — the same fill as `GetVersionExA`
+/// (the numeric fields sit at the same offsets; the wide `szCSDVersion` comes
+/// out as the same zeroed tail).
+pub fn handle_get_version_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_get_version_ex_a(ctx)
 }
 /// Handles `KERNEL32.dll!GetCommandLineA`.
 pub fn handle_get_command_line_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -120,8 +143,8 @@ pub(crate) fn publish_fls_slot(
     if table == 0 || index >= 256 {
         return;
     }
-    let va = table.saturating_add(u64::from(index).saturating_mul(8));
-    drop(engine.mem_write(va, &value.to_le_bytes()));
+    let slot_va = table.saturating_add(u64::from(index).saturating_mul(8));
+    drop(engine.mem_write(slot_va, &value.to_le_bytes()));
 }
 /// Handles `KERNEL32.dll!FlsAlloc`.
 pub fn handle_fls_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -549,6 +572,14 @@ pub(crate) fn handle_rtl_unwind_ex(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     };
     crate::seh::forced_unwind_to(engine, state, target_ip, target_frame_rsp, return_value)
 }
+/// Guest VA of the running thread's TEB slot for `index`, when it has one. The
+/// slot is then the only copy: the in-guest `TlsGetValue` stub reads it.
+fn teb_tls_slot(engine: &dyn wie_cpu::CpuEngine, index: usize) -> Option<u64> {
+    use wie_cpu::guest_layout::{TEB_TLS_SLOT_COUNT, TEB_TLS_SLOTS_OFFSET};
+    let index = u64::try_from(index).ok()?;
+    (index < TEB_TLS_SLOT_COUNT).then(|| engine.gs_base() + TEB_TLS_SLOTS_OFFSET + index * 8)
+}
+
 pub(crate) fn handle_tls_get_value(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -561,14 +592,17 @@ pub(crate) fn handle_tls_get_value(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         return ctx.finish(0);
     }
     state.kernel.threads.grow_active_tls_to_process_count();
-    let value = state
-        .kernel
-        .threads
-        .active
-        .tls_values
-        .get(idx)
-        .copied()
-        .unwrap_or(0);
+    let value = match teb_tls_slot(engine, idx) {
+        Some(slot) => crate::guest_memory::read_u64(engine, slot)?,
+        None => state
+            .kernel
+            .threads
+            .active
+            .tls_values
+            .get(idx)
+            .copied()
+            .unwrap_or(0),
+    };
     state.process.last_error = 0;
     ctx.finish(value)
 }
@@ -584,6 +618,11 @@ pub(crate) fn handle_tls_set_value(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         return ctx.finish(0);
     }
     state.kernel.threads.grow_active_tls_to_process_count();
+    if let Some(slot) = teb_tls_slot(engine, idx) {
+        engine.mem_write(slot, &value.to_le_bytes())?;
+        state.process.last_error = 0;
+        return ctx.finish(1);
+    }
     if let Some(slot) = state.kernel.threads.active.tls_values.get_mut(idx) {
         *slot = value;
         state.process.last_error = 0;
@@ -608,7 +647,12 @@ pub(crate) fn handle_tls_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let index = usize::try_from(index_raw).unwrap_or(usize::MAX);
     // Clear active thread value; index remains allocated (Windows does not reuse
     // TLS indices after TlsFree in a way micros depend on — zero is enough).
-    if let Some(slot) = state.kernel.threads.active.tls_values.get_mut(index) {
+    let allocated = usize::try_from(state.kernel.threads.tls_index_count).unwrap_or(0);
+    if index < allocated
+        && let Some(slot) = teb_tls_slot(engine, index)
+    {
+        engine.mem_write(slot, &0_u64.to_le_bytes())?;
+    } else if let Some(slot) = state.kernel.threads.active.tls_values.get_mut(index) {
         *slot = 0;
     }
     state.process.last_error = 0;
@@ -643,11 +687,20 @@ pub fn handle_sleep(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
 
     ctx.finish(return_value)
 }
+/// `GlobalAlloc` / `LocalAlloc` backing store: a guest-heap block, or 0 on OOM.
+///
+/// A zero-byte request still yields a distinct live handle, as on Windows — the
+/// heap itself returns 0 for size 0, so the same `size == 0 -> 1` rule
+/// `HeapAlloc` applies lives here. Wine's `ole32!clipbrd_create` opens the OLE
+/// clipboard with `GlobalAlloc(GMEM_MOVEABLE | GMEM_SHARE, 0)` and treats a
+/// NULL handle as out of memory, failing `OleSetClipboard` with
+/// `CO_E_NOTINITIALIZED` for the rest of the session.
 pub(crate) fn allocate_fake_heap_block(
     engine: &mut dyn wie_cpu::CpuEngine,
     heap: &std::sync::Arc<std::sync::Mutex<crate::GuestHeap>>,
     size: u64,
 ) -> u64 {
+    let size = if size == 0 { 1 } else { size };
     heap.lock()
         .unwrap_or_else(|e| e.into_inner())
         .alloc_coherent(engine, size)
@@ -807,6 +860,38 @@ pub fn handle_get_locale_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
 }
 
+/// Handles `KERNEL32.dll!GetLocaleInfoW` — the UTF-16 spelling of
+/// [`handle_get_locale_info_a`], answering the same two `LCType` queries.
+pub fn handle_get_locale_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _locale = engine.read_rcx()?; // LCID: 0 = user default
+    let lc_type_raw = engine.read_rdx()?;
+    let buffer_va = engine.read_r8()?;
+    let buffer_len = low_u32(engine.read_r9()?, "GetLocaleInfoW buffer size")?;
+
+    let lc_type = lc_type_raw & 0xFFFF;
+    const LOCALE_SISO639LANGNAME: u64 = 0x0059;
+    const LOCALE_SISO3166CTRYNAME: u64 = 0x005A;
+    let answer: &str = match lc_type {
+        LOCALE_SISO639LANGNAME => "en",
+        LOCALE_SISO3166CTRYNAME => "US",
+        _ => "",
+    };
+    if buffer_va == 0 {
+        // The size probe form: report the required length in WCHARs, NUL included.
+        return ctx
+            .finish(u64::try_from(answer.encode_utf16().count().saturating_add(1)).unwrap_or(0));
+    }
+    let copied = crate::guest_string::write_utf16_c_string(
+        engine,
+        buffer_va,
+        usize::try_from(buffer_len).unwrap_or(0),
+        answer,
+    )
+    .context("failed to write GetLocaleInfoW buffer")?;
+    ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
+}
+
 /// Handles `KERNEL32.dll!VerSetConditionMask`.
 ///
 /// Packs the 2-bit `VER_*` condition code into `ConditionMask` for every type
@@ -873,10 +958,10 @@ pub fn handle_verify_version_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
     if type_mask & 0x8 != 0 {
         results.push(cmp(GUEST_OS_PLATFORM_NT, field(16), cond_for(3)));
     }
-    let ok = if results.is_empty() {
+    let all_conditions_met = if results.is_empty() {
         true
     } else {
         results.iter().all(|&r| r)
     };
-    ctx.finish(u64::from(ok))
+    ctx.finish(u64::from(all_conditions_met))
 }

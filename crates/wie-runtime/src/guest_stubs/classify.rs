@@ -6,17 +6,13 @@ use super::config::{
     FAKE_DESKTOP_WINDOW, FAKE_SYSCOLOR_BRUSH_BASE, GuestStubConfig, LANG_EN_US, METRICS_COUNT,
 };
 use super::kind::GuestStubKind;
-use wie_cpu::guest_layout::{
-    CRT_ACMDLN_PTR_SLOT, CRT_ARGC_SLOT, CRT_ARGV_PTR_SLOT, CRT_COMMODE_SLOT, CRT_ENVIRON_PTR_SLOT,
-    CRT_FMODE_SLOT,
-};
 
 /// The monotonic-clock stub: `GetTickCount`/`timeGetTime`/`GetTickCount64`.
 ///
 /// Reads the hardware counter in guest code, so the guest's clock advances
 /// without a host stop — see the comment at its call sites for why that
 /// matters. `WIE_FIXED_CLOCK=1` keeps the frozen table reading at `slot`.
-fn clock_ms(cfg: &GuestStubConfig, slot: u64, wide: bool) -> GuestStubKind {
+fn clock_ms_stub(cfg: &GuestStubConfig, slot: u64, wide: bool) -> GuestStubKind {
     let slot_va = cfg.clock_table_va.saturating_add(slot);
     if wie_winapi::port::clock_is_fixed() {
         return if wide {
@@ -33,14 +29,6 @@ fn clock_ms(cfg: &GuestStubConfig, slot: u64, wide: bool) -> GuestStubKind {
 
 /// Guest FLS table slot count (index 0..N-1 accelerated).
 pub(super) const GUEST_FLS_SLOT_COUNT: u32 = 256;
-
-/// Marker library for the UCRT group in [`CLASSIFY_TABLE`].
-///
-/// `is_ucrt_library` matches many names (`api-ms-win-crt-*.dll`,
-/// `ucrtbase.dll`, `msvcrt.dll`), so the table cannot use a literal. An
-/// unmatched UCRT name falls out of the scan with `None` — the original
-/// chain's early return, never falling through to other groups.
-const UCRT_LIBRARY: &str = "<ucrt>";
 
 /// Marker library for the KERNEL32/ntdll group, whose names match either
 /// library (case-insensitively).
@@ -60,55 +48,6 @@ type StubKindBuilder = fn(&GuestStubConfig) -> GuestStubKind;
 /// KERNEL32-OR-ntdll guard), and the table order preserves the chain's
 /// precedence.
 static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
-    // ── UCRT pure helpers (still no host-stop) ──
-    (UCRT_LIBRARY, "__acrt_iob_func", |_| {
-        GuestStubKind::AcrtIobFunc
-    }),
-    // `_initterm` / `_initterm_e` must invoke guest constructor tables.
-    (UCRT_LIBRARY, "_initterm", |_| GuestStubKind::Initterm),
-    (UCRT_LIBRARY, "_initterm_e", |_| GuestStubKind::InittermE),
-    // No-op / fixed-success CRT init (host handlers only returned 0).
-    (UCRT_LIBRARY, "fflush", |_| GuestStubKind::ReturnZero),
-    (UCRT_LIBRARY, "setvbuf", |_| GuestStubKind::ReturnZero),
-    (UCRT_LIBRARY, "_crt_atexit", |_| GuestStubKind::ReturnZero),
-    (UCRT_LIBRARY, "_set_invalid_parameter_handler", |_| {
-        GuestStubKind::ReturnZero
-    }),
-    (UCRT_LIBRARY, "_set_app_type", |_| GuestStubKind::ReturnZero),
-    (UCRT_LIBRARY, "_set_new_mode", |_| GuestStubKind::ReturnZero),
-    (UCRT_LIBRARY, "_configure_narrow_argv", |_| {
-        GuestStubKind::ReturnZero
-    }),
-    (UCRT_LIBRARY, "_initialize_narrow_environment", |_| {
-        GuestStubKind::ReturnZero
-    }),
-    (UCRT_LIBRARY, "__setusermatherr", |_| {
-        GuestStubKind::ReturnZero
-    }),
-    (UCRT_LIBRARY, "_configthreadlocale", |_| {
-        GuestStubKind::ReturnZero
-    }),
-    (UCRT_LIBRARY, "_cexit", |_| GuestStubKind::ReturnZero),
-    (UCRT_LIBRARY, "signal", |_| GuestStubKind::ReturnZero),
-    // CRT pointer slots in the guest UCRT data page.
-    (UCRT_LIBRARY, "__p__environ", |_| {
-        GuestStubKind::ReturnImm64(CRT_ENVIRON_PTR_SLOT)
-    }),
-    (UCRT_LIBRARY, "__p___argv", |_| {
-        GuestStubKind::ReturnImm64(CRT_ARGV_PTR_SLOT)
-    }),
-    (UCRT_LIBRARY, "__p___argc", |_| {
-        GuestStubKind::ReturnImm64(CRT_ARGC_SLOT)
-    }),
-    (UCRT_LIBRARY, "__p__commode", |_| {
-        GuestStubKind::ReturnImm64(CRT_COMMODE_SLOT)
-    }),
-    (UCRT_LIBRARY, "__p__fmode", |_| {
-        GuestStubKind::ReturnImm64(CRT_FMODE_SLOT)
-    }),
-    (UCRT_LIBRARY, "__p__acmdln", |_| {
-        GuestStubKind::ReturnImm64(CRT_ACMDLN_PTR_SLOT)
-    }),
     // ── USER32 pure queries (fixed guest desktop environment) ──
     ("USER32.dll", "GetSystemMetrics", |cfg| {
         GuestStubKind::LoadU32FromTable {
@@ -135,7 +74,7 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     }),
     ("USER32.dll", "DialogBoxParamA", |cfg| {
         GuestStubKind::DialogBoxParam {
-            create_dialog_param_va: cfg.create_dialog_param_a_va,
+            create_dialog_va: cfg.create_dialog_param_a_va,
             get_message_va: cfg.get_message_a_va,
             is_dialog_message_va: cfg.is_dialog_message_a_va,
             dispatch_message_va: cfg.dispatch_message_a_va,
@@ -144,7 +83,20 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     }),
     ("USER32.dll", "DialogBoxParamW", |cfg| {
         GuestStubKind::DialogBoxParam {
-            create_dialog_param_va: cfg.create_dialog_param_w_va,
+            create_dialog_va: cfg.create_dialog_param_w_va,
+            get_message_va: cfg.get_message_a_va,
+            is_dialog_message_va: cfg.is_dialog_message_a_va,
+            dispatch_message_va: cfg.dispatch_message_a_va,
+            dialog_result_va: cfg.dialog_result_va,
+        }
+    }),
+    // Wine's common dialogs (ChooseColor/ChooseFont/GetOpenFileName) build
+    // their template with FindResource/LoadResource/LockResource and hand the
+    // locked POINTER to DialogBoxIndirectParamW: same five arguments, same
+    // modal loop, only the create callee differs.
+    ("USER32.dll", "DialogBoxIndirectParamW", |cfg| {
+        GuestStubKind::DialogBoxParam {
+            create_dialog_va: cfg.create_dialog_indirect_param_w_va,
             get_message_va: cfg.get_message_a_va,
             is_dialog_message_va: cfg.is_dialog_message_a_va,
             dispatch_message_va: cfg.dispatch_message_a_va,
@@ -153,7 +105,7 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     }),
     // ── WINMM ──
     ("WINMM.dll", "timeGetTime", |cfg| {
-        clock_ms(cfg, CLOCK_TABLE_SLOT_TIME, false)
+        clock_ms_stub(cfg, CLOCK_TABLE_SLOT_TIME, false)
     }),
     // ── KERNEL32 / ntdll ──
     (NT_LIBRARY, "EncodePointer", |_| {
@@ -169,6 +121,13 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     (NT_LIBRARY, "GetLastError", |_| GuestStubKind::LoadLastError),
     (NT_LIBRARY, "SetLastError", |_| {
         GuestStubKind::StoreLastError
+    }),
+    ("KERNEL32.dll", "TlsGetValue", |_| {
+        GuestStubKind::TlsGetValue {
+            fallback_va: wie_winapi::port::encode_alias(
+                wie_winapi::port::WinApiId::Kernel32Tlsgetvalue,
+            ),
+        }
     }),
     (NT_LIBRARY, "FlsGetValue", |cfg| {
         GuestStubKind::FlsGetValue {
@@ -199,10 +158,10 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     // would busy-wait on `dt == 0` forever (the frozen-clock trap).
     // `WIE_FIXED_CLOCK=1` keeps the frozen table, which is what pins that.
     (NT_LIBRARY, "GetTickCount", |cfg| {
-        clock_ms(cfg, CLOCK_TABLE_SLOT_TICK, false)
+        clock_ms_stub(cfg, CLOCK_TABLE_SLOT_TICK, false)
     }),
     (NT_LIBRARY, "GetTickCount64", |cfg| {
-        clock_ms(cfg, CLOCK_TABLE_SLOT_TICK64, true)
+        clock_ms_stub(cfg, CLOCK_TABLE_SLOT_TICK64, true)
     }),
     (NT_LIBRARY, "GetSystemTimeAsFileTime", |cfg| {
         GuestStubKind::CopyU64FromVaToRcxPtr {
@@ -274,16 +233,11 @@ pub(crate) fn classify_guest_stub(
     name: &str,
     cfg: &GuestStubConfig,
 ) -> Option<GuestStubKind> {
-    // Pre-computed group membership mirrors the original chain's guards:
-    // the UCRT branch used `is_ucrt_library` and the last branch accepted
-    // either KERNEL32.dll or ntdll.dll (case-insensitive).
-    let is_ucrt = wie_winapi::port::is_ucrt_library(library);
     let is_nt =
         library.eq_ignore_ascii_case("KERNEL32.dll") || library.eq_ignore_ascii_case("ntdll.dll");
 
     for &(lib, export, builder) in CLASSIFY_TABLE {
         let lib_matches = match lib {
-            UCRT_LIBRARY => is_ucrt,
             NT_LIBRARY => is_nt,
             _ => library.eq_ignore_ascii_case(lib),
         };
@@ -322,7 +276,6 @@ mod tests {
             // Marker libraries stand in for predicate-based groups, so
             // classify with a representative real library name.
             let classify_lib = match lib {
-                UCRT_LIBRARY => "ucrtbase.dll",
                 NT_LIBRARY => "KERNEL32.dll",
                 _ => lib,
             };
@@ -341,12 +294,8 @@ mod tests {
     #[test]
     fn classify_table_groups_are_exclusive() {
         let cfg = GuestStubConfig::CLASSIFY_ONLY;
-        // UCRT-only name: classifies under a UCRT library…
-        assert!(classify_guest_stub("ucrtbase.dll", "_cexit", &cfg).is_some());
-        // …and NOT under KERNEL32.dll (the original chain returned early).
-        assert!(classify_guest_stub("KERNEL32.dll", "_cexit", &cfg).is_none());
-        // KERNEL32-only name: not under a UCRT library.
-        assert!(classify_guest_stub("ucrtbase.dll", "GetTickCount", &cfg).is_none());
+        // A USER32 name never classifies under the NT group.
+        assert!(classify_guest_stub("KERNEL32.dll", "GetSysColor", &cfg).is_none());
         // The NT group matches ntdll.dll too.
         assert_eq!(
             classify_guest_stub("ntdll.dll", "EncodePointer", &cfg),

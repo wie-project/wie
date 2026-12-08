@@ -25,6 +25,7 @@
 //! retries the drain. Workers can therefore run (and create the watched file)
 //! while the primary waits.
 
+use crate::win64_args::arg;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -32,7 +33,7 @@ use std::sync::atomic::Ordering;
 use super::{
     Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, HandlerContext,
     INVALID_HANDLE_VALUE, Result, WinApiHandlerResult, WinApiState, checked_address,
-    guest_dir_exists, low_u32, paths_match_guest, read_ansi_string_from_cpu, read_stack_u64,
+    guest_dir_exists, low_u32, paths_match_guest, read_ansi_string_from_cpu,
     read_wide_string_from_cpu, resolve_full_windows_path, write_guest_u32,
 };
 use crate::guest_layout::FileNotifyInformation;
@@ -152,13 +153,10 @@ pub fn handle_read_directory_changes_w(
     let watch_subtree = engine.read_r9()? != 0;
     // Win64 stack args: dwNotifyFilter @0x28, lpBytesReturned @0x30,
     // lpOverlapped @0x38, lpCompletionRoutine @0x40.
-    let filter = low_u32(
-        read_stack_u64(engine, 0x28)?,
-        "ReadDirectoryChangesW notify filter",
-    )?;
-    let bytes_returned_va = read_stack_u64(engine, 0x30)?;
-    let overlapped = read_stack_u64(engine, 0x38)?;
-    let completion_routine = read_stack_u64(engine, 0x40)?;
+    let filter = low_u32(arg(engine, 4)?, "ReadDirectoryChangesW notify filter")?;
+    let bytes_returned_va = arg(engine, 5)?;
+    let overlapped = arg(engine, 6)?;
+    let completion_routine = arg(engine, 7)?;
 
     // Documented divergence: no overlapped I/O; the async forms fail fast.
     if overlapped != 0 || completion_routine != 0 {
@@ -506,15 +504,8 @@ fn start_watching_if_needed(obj: &Arc<DirectoryWatchObject>, recursive: bool) ->
 #[allow(clippy::expect_used)]
 mod watch_tests {
     use super::*;
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
-
-    /// Minimal engine with mapped guest memory for drain round-trips.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
         let mut bytes = vec![0_u8; len];
@@ -549,7 +540,7 @@ mod watch_tests {
 
     #[test]
     fn drain_chains_records_with_next_entry_offset() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let obj = watch_obj();
         obj.push(FileNotifyRecord {
             action: FILE_ACTION_ADDED,
@@ -600,7 +591,7 @@ mod watch_tests {
 
     #[test]
     fn drain_restores_records_when_buffer_too_small() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let obj = watch_obj();
         obj.push(FileNotifyRecord {
             action: FILE_ACTION_ADDED,
@@ -619,7 +610,7 @@ mod watch_tests {
 
     #[test]
     fn drain_empty_returns_zero_written() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let obj = watch_obj();
         let written = drain_into_guest(&mut engine, &obj, 0x9000, 64)
             .expect("drain")

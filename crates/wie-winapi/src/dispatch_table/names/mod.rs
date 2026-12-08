@@ -24,6 +24,37 @@ pub fn resolve_winapi_id(library: &str, name: &str) -> Option<WinApiId> {
     None
 }
 
+/// The builtin DLLs whose exports Windows moved into `kernelbase.dll`, in the
+/// order they are searched.
+const KERNELBASE_BUILTINS: &[&str] = &[
+    "kernel32.dll",
+    "advapi32.dll",
+    "version.dll",
+    "shlwapi.dll",
+    "ntdll.dll",
+];
+
+/// The builtin library that serves `library!name`.
+///
+/// `kernelbase.dll` has no handlers of its own, but Wine's PE DLLs import it
+/// directly. Its exports go to the first of [`KERNELBASE_BUILTINS`] that
+/// implements the name; one that none implements stays on `kernelbase.dll`, so
+/// the stop names the import the guest asked for. Any other library is
+/// returned unchanged.
+#[must_use]
+pub fn builtin_export_library<'a>(library: &'a str, name: &str) -> &'a str {
+    if !(library.eq_ignore_ascii_case("kernelbase.dll")
+        || library.eq_ignore_ascii_case("kernelbase"))
+    {
+        return library;
+    }
+    KERNELBASE_BUILTINS
+        .iter()
+        .copied()
+        .find(|builtin| is_winapi_implemented(builtin, name))
+        .unwrap_or(library)
+}
+
 /// Reverse lookup: dense id → (`library`, `export`) as stored in the name table.
 ///
 /// Names are lowercase (as in the generated rows). Returns the first row for
@@ -47,9 +78,6 @@ pub fn winapi_id_export(id: WinApiId) -> Option<(&'static str, &'static str)> {
 /// guest DLL (SDL2.dll, libogg-0.dll, …) eligible for static loading.
 #[must_use]
 pub fn is_winapi_library(library: &str) -> bool {
-    if crate::ucrt::is_ucrt_library(library) {
-        return true;
-    }
     let lower = library.to_ascii_lowercase();
     let lower = lower.as_str();
     // Dense dispatch-table DLLs, string-dispatch DLLs, virtual API-set
@@ -58,35 +86,27 @@ pub fn is_winapi_library(library: &str) -> bool {
     matches!(
         lower,
         "kernel32.dll"
+            | "kernelbase.dll"
             | "advapi32.dll"
             | "user32.dll"
-            | "comctl32.dll"
-            | "comdlg32.dll"
             | "gdi32.dll"
-            | "uxtheme.dll"
             | "winmm.dll"
             | "d3d9.dll"
-            | "shell32.dll"
+            | "shlwapi.dll"
             | "version.dll"
-            | "ole32.dll"
-            | "oleaut32.dll"
             | "ws2_32.dll"
-            | "crypt32.dll"
             | "msimg32.dll"
             | "imm32.dll"
             | "setupapi.dll"
             | "cfgmgr32.dll"
-            | "dbghelp.dll"
-            | "imagehlp.dll"
             | "wininet.dll"
-            | "urlmon.dll"
             | "ntdll.dll"
             | "opengl32.dll"
             | "winhttp.dll"
             | "dinput8.dll"
     ) || lower.starts_with("libwinpthread")
         || lower.starts_with("libstdc++")
-        || lower.starts_with("api-ms-win-")
+        || (lower.starts_with("api-ms-win-") && !crate::crt::is_ucrt_library(lower))
 }
 
 /// How WIE resolves a DLL under the hybrid boundary: native PE code inside the
@@ -123,28 +143,33 @@ impl DllLoadPolicy {
 /// provided beside the exe or in `C:\Windows\System32`.
 #[must_use]
 pub fn is_hybrid_user_mode_library(library: &str) -> bool {
-    if crate::ucrt::is_ucrt_library(library) {
+    if crate::crt::is_ucrt_library(library) {
         return true;
     }
     let lower = normalize_override_key(library);
     let lower = lower.as_str();
     matches!(
         lower,
-        "comctl32.dll"
-            | "comdlg32.dll"
-            | "ole32.dll"
-            | "oleaut32.dll"
-            | "crypt32.dll"
-            | "dbghelp.dll"
-            | "imagehlp.dll"
-            | "version.dll"
-            | "urlmon.dll"
+        "version.dll"
+            | "msimg32.dll"
+            | "hid.dll"
+            | "cabinet.dll"
+            | "bcrypt.dll"
+            | "bcryptprimitives.dll"
+            | "dwmapi.dll"
+            | "shcore.dll"
+            | "shlwapi.dll"
+            | "rpcrt4.dll"
+            | "coml2.dll"
+            | "combase.dll"
+            | "propsys.dll"
     ) || lower.starts_with("libwinpthread")
         || lower.starts_with("libstdc++")
         || lower.starts_with("libgcc_s")
         || lower.starts_with("vcruntime")
         || lower.starts_with("msvcp")
         || lower.starts_with("concrt")
+        || lower.starts_with("vcomp")
 }
 
 fn normalize_override_key(raw: &str) -> String {
@@ -216,7 +241,7 @@ fn env_dll_overrides() -> &'static [(String, DllLoadPolicy)] {
 /// Effective [`DllLoadPolicy`] for `library`, consulting `WIE_DLL_OVERRIDES`
 /// first and then the three-tier hybrid default:
 /// - OS-boundary DLLs (`kernel32`, `ntdll`, `user32`, `gdi32`, `ws2_32`, …): `BuiltinOnly`
-/// - Pure user-mode/runtime DLLs (`ucrtbase`, `vcruntime`, `comctl32`, `ole32`, …): `NativeThenBuiltin`
+/// - Pure user-mode/runtime DLLs (`ucrtbase`, `vcruntime`, `propsys`, …): `NativeThenBuiltin`
 /// - Application/third-party DLLs: `NativeOnly`
 #[must_use]
 pub fn dll_load_policy(library: &str) -> DllLoadPolicy {
@@ -257,39 +282,25 @@ pub fn prefers_native_dll(library: &str) -> bool {
     dll_load_policy(library).prefers_native()
 }
 pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
+    let library = builtin_export_library(library, name);
     if resolve_winapi_id(library, name).is_some() {
         return true;
-    }
-    // Soft UCRT / msvcrt path (string dispatch, not dense WinApiId).
-    if crate::ucrt::is_ucrt_library(library) {
-        if crate::ucrt::crt_data_import_va(name).is_some() {
-            return true;
-        }
-        let n = name.to_ascii_lowercase();
-        return crate::ucrt::EXPORTS.contains(&n.as_str());
     }
     let n = name.to_ascii_lowercase();
     let n = n.as_str();
     match library.to_ascii_lowercase().as_str() {
-        "ole32.dll" => crate::ole32::EXPORTS.contains(&n),
-        "shell32.dll" => crate::shell32::EXPORTS.contains(&n),
-        "oleaut32.dll" => crate::oleaut32::EXPORTS.contains(&n),
+        "shlwapi.dll" => crate::shlwapi::EXPORTS.contains(&n),
         "user32.dll" => crate::user32::EXPORTS.contains(&n),
         "gdi32.dll" => crate::gdi32::EXPORTS.contains(&n),
-        "comctl32.dll" => crate::comctl32::EXPORTS.contains(&n),
         "winmm.dll" => crate::winmm::EXPORTS.contains(&n),
         "advapi32.dll" => crate::advapi32::EXPORTS.contains(&n),
         "kernel32.dll" => crate::kernel32::EXPORTS.contains(&n),
         "ws2_32.dll" => crate::ws2_32::EXPORTS.contains(&n),
-        "crypt32.dll" => crate::crypt32::EXPORTS.contains(&n),
         "msimg32.dll" => crate::msimg32::EXPORTS.contains(&n),
         "imm32.dll" => crate::imm32::EXPORTS.contains(&n),
-        "uxtheme.dll" => crate::uxtheme::EXPORTS.contains(&n),
         "setupapi.dll" | "cfgmgr32.dll" => crate::setupapi::EXPORTS.contains(&n),
-        "dbghelp.dll" | "imagehlp.dll" => crate::dbghelp::EXPORTS.contains(&n),
         "wininet.dll" => crate::wininet::is_export(n),
         "winhttp.dll" => crate::winhttp::EXPORTS.contains(&n),
-        "urlmon.dll" => crate::urlmon::is_export(n),
         "ntdll.dll" => crate::ntdll::is_export(n),
         "opengl32.dll" => crate::opengl32::is_export(n),
         "dinput8.dll" => crate::dinput::EXPORTS.contains(&n),
@@ -307,26 +318,18 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
 /// that are supposed to claim it.
 #[cfg(test)]
 pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
-    ("ucrtbase.dll", crate::ucrt::EXPORTS),
-    ("ole32.dll", crate::ole32::EXPORTS),
-    ("shell32.dll", crate::shell32::EXPORTS),
-    ("oleaut32.dll", crate::oleaut32::EXPORTS),
+    ("shlwapi.dll", crate::shlwapi::EXPORTS),
     ("user32.dll", crate::user32::EXPORTS),
     ("gdi32.dll", crate::gdi32::EXPORTS),
-    ("comctl32.dll", crate::comctl32::EXPORTS),
     ("winmm.dll", crate::winmm::EXPORTS),
     ("advapi32.dll", crate::advapi32::EXPORTS),
     ("kernel32.dll", crate::kernel32::EXPORTS),
     ("ws2_32.dll", crate::ws2_32::EXPORTS),
-    ("crypt32.dll", crate::crypt32::EXPORTS),
     ("msimg32.dll", crate::msimg32::EXPORTS),
     ("imm32.dll", crate::imm32::EXPORTS),
-    ("uxtheme.dll", crate::uxtheme::EXPORTS),
     ("winhttp.dll", crate::winhttp::EXPORTS),
     ("setupapi.dll", crate::setupapi::EXPORTS),
     ("cfgmgr32.dll", crate::setupapi::EXPORTS),
-    ("dbghelp.dll", crate::dbghelp::EXPORTS),
-    ("imagehlp.dll", crate::dbghelp::EXPORTS),
     ("dinput8.dll", crate::dinput::EXPORTS),
 ];
 
@@ -336,15 +339,13 @@ mod tests {
 
     #[test]
     fn winapi_library_classification_keeps_guest_dlls_out() {
-        // Dense table, string dispatch, UCRT family, mingw runtime, API sets.
+        // Dense table, string dispatch, mingw runtime.
         for lib in [
             "KERNEL32.dll",
             "kernel32.dll",
             "USER32.dll",
             "gdi32.dll",
             "winmm.dll",
-            "ole32.dll",
-            "oleaut32.dll",
             "ws2_32.dll",
             "ntdll.dll",
             "opengl32.dll",
@@ -352,14 +353,8 @@ mod tests {
             "d3d9.dll",
             "setupapi.dll",
             "cfgmgr32.dll",
-            "dbghelp.dll",
-            "imagehlp.dll",
             "wininet.dll",
-            "urlmon.dll",
             "winhttp.dll",
-            "msvcrt.dll",
-            "ucrtbase.dll",
-            "api-ms-win-crt-runtime-l1-1-0.dll",
             "libwinpthread-1.dll",
             "libstdc++-6.dll",
         ] {
@@ -373,7 +368,33 @@ mod tests {
             "libopus-0.dll",
             "dll_static_import_funcs.dll",
             "my_plugin.dll",
+            // The runtimes are Wine's guest DLLs.
+            "msvcrt.dll",
+            "ucrtbase.dll",
+            "api-ms-win-crt-runtime-l1-1-0.dll",
             "LIBOGG-0.DLL",
+            // The COM/OLE stack is Wine's guest code (no builtin fallback).
+            "ole32.dll",
+            "oleaut32.dll",
+            // Visual styles are Wine's PE code: WIE keeps no stub for them, so
+            // `uxtheme` loads from disk only.
+            "uxtheme.dll",
+            // URL handling is Wine's `urlmon` PE DLL (`CreateUri`,
+            // `CoInternetParseUrl`, `URLDownloadToFile`); there is no host
+            // fallback.
+            "urlmon.dll",
+            // The common controls are Wine's PE code too: `comctl32` loads
+            // from disk only, so a guest without it gets no toolbar, status
+            // bar or image list rather than a WIE imitation.
+            "comctl32.dll",
+            // The common dialogs are Wine's PE code as well — `ChooseFont`,
+            // `ChooseColor`, `FindText` and `PrintDlg` all run inside the guest
+            // now, so `comdlg32` loads from disk only and a guest without it
+            // gets no common dialogs rather than WIE's imitation. The open/save
+            // panels are the exception: `host_exports` serves those four exports
+            // host-side (native macOS panels) out of this same module.
+            "comdlg32.dll",
+            "Comdlg32.DLL",
         ] {
             assert!(
                 !is_winapi_library(lib),
@@ -406,35 +427,20 @@ mod tests {
         }
         // String-dispatch DLLs without dense rows (dispatch_winapi arms).
         for lib in [
-            "ole32.dll",
-            "oleaut32.dll",
             "ws2_32.dll",
-            "crypt32.dll",
             "msimg32.dll",
             "imm32.dll",
             "setupapi.dll",
             "cfgmgr32.dll",
-            "dbghelp.dll",
-            "imagehlp.dll",
             "wininet.dll",
-            "urlmon.dll",
             "ntdll.dll",
             "opengl32.dll",
             "winhttp.dll",
         ] {
             assert!(is_winapi_library(lib), "{lib} must classify as WinAPI");
         }
-        // UCRT family (is_winapi_library delegates to is_ucrt_library) and
-        // the mingw runtime DLLs.
-        for lib in [
-            "msvcrt.dll",
-            "msvcr140.dll",
-            "msvcp140.dll",
-            "ucrtbase.dll",
-            "api-ms-win-crt-runtime-l1-1-0.dll",
-            "libwinpthread-1.dll",
-            "libstdc++-6.dll",
-        ] {
+        // The mingw runtime DLLs.
+        for lib in ["libwinpthread-1.dll", "libstdc++-6.dll"] {
             assert!(is_winapi_library(lib), "{lib} must classify as WinAPI");
         }
     }
@@ -490,11 +496,6 @@ mod tests {
     fn expected_export(id: WinApiId) -> (String, String) {
         // Historical exceptions: the stored row deviates from the identifier.
         let exception = match id {
-            WinApiId::Comctl32Ordinal17 => Some(("comctl32.dll", "ordinal 17")),
-            WinApiId::Comctl32ImagelistCreate => Some(("comctl32.dll", "imagelist_create")),
-            WinApiId::Comctl32ImagelistAddmasked => Some(("comctl32.dll", "imagelist_addmasked")),
-            WinApiId::Comctl32ImagelistSetbkcolor => Some(("comctl32.dll", "imagelist_setbkcolor")),
-            WinApiId::Comctl32ImagelistDestroy => Some(("comctl32.dll", "imagelist_destroy")),
             WinApiId::Kernel32Removefirectoryw => Some(("kernel32.dll", "removedirectoryw")),
             WinApiId::Kernel32Removefirectorya => Some(("kernel32.dll", "removedirectorya")),
             WinApiId::User32Validateirect => Some(("user32.dll", "validaterect")),
@@ -509,8 +510,8 @@ mod tests {
         // General rule: strip the DLL prefix, lowercase the suffix, and insert
         // `::` at the camel-case boundary of a D3D9 interface method.
         const DLL_PREFIXES: &[&str] = &[
-            "Kernel32", "User32", "Gdi32", "Advapi32", "Comctl32", "Comdlg32", "Shell32",
-            "Uxtheme", "Winmm", "D3d9", "Version",
+            "Kernel32", "User32", "Gdi32", "Advapi32", "Comctl32", "Shell32", "Uxtheme", "Winmm",
+            "D3d9", "Version",
         ];
         let debug = format!("{id:?}");
         let (prefix, suffix) = DLL_PREFIXES
@@ -532,6 +533,36 @@ mod tests {
             None => suffix.to_ascii_lowercase(),
         };
         (library, name)
+    }
+
+    #[test]
+    fn kernelbase_exports_resolve_to_the_builtin_that_serves_them() {
+        assert_eq!(
+            builtin_export_library("KERNELBASE.dll", "GetModuleHandleW"),
+            "kernel32.dll"
+        );
+        assert_eq!(
+            builtin_export_library("kernelbase.dll", "RegOpenKeyExW"),
+            "advapi32.dll"
+        );
+        assert_eq!(
+            builtin_export_library("kernelbase.dll", "GetFileVersionInfoW"),
+            "version.dll"
+        );
+        assert_eq!(
+            builtin_export_library("kernelbase.dll", "NoSuchExport"),
+            "kernelbase.dll"
+        );
+        assert_eq!(
+            builtin_export_library("user32.dll", "GetModuleHandleW"),
+            "user32.dll"
+        );
+        assert!(is_winapi_implemented("kernelbase.dll", "GetModuleHandleW"));
+        assert!(!is_winapi_implemented("kernelbase.dll", "NoSuchExport"));
+        assert_eq!(
+            dll_load_policy_with_overrides("kernelbase.dll", &[]),
+            DllLoadPolicy::BuiltinOnly
+        );
     }
 
     #[test]
@@ -561,11 +592,6 @@ mod tests {
             "msvcp140.dll",
             "libstdc++-6.dll",
             "libwinpthread-1.dll",
-            "comctl32.dll",
-            "ole32.dll",
-            "oleaut32.dll",
-            "crypt32.dll",
-            "dbghelp.dll",
         ] {
             assert_eq!(
                 dll_load_policy_with_overrides(lib, &[]),
@@ -573,12 +599,115 @@ mod tests {
                 "{lib} must default to NativeThenBuiltin"
             );
         }
-        // Tier 3: application / third-party DLLs load native only.
-        for lib in ["SDL2.dll", "zlib1.dll", "shlwapi.dll"] {
+        // Tier 3: application / third-party DLLs load native only. The COM/OLE
+        // stack joined this tier once Wine's `ole32`/`oleaut32` PE DLLs
+        // replaced WIE's builtin stubs, `uxtheme` with Wine's 11.0 build of it,
+        // and `comctl32` with Wine's common controls — there is no host
+        // fallback for any of them any more.
+        for lib in [
+            "SDL2.dll",
+            "zlib1.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "OLE32.DLL",
+            "uxtheme.dll",
+            "urlmon.dll",
+            "comctl32.dll",
+            "comdlg32.dll",
+            // The debug helpers are Wine's PE code as well: `dbghelp` reads the
+            // PEB, the loader data and the module list of a live target, and
+            // `imagehlp` is its sibling PE export set.
+            "dbghelp.dll",
+            "imagehlp.dll",
+            // `crypt32` is Wine's PE code too; its CryptoAPI CSP entry points
+            // forward to `advapi32`, which is where WIE serves them.
+            "crypt32.dll",
+        ] {
             assert_eq!(
                 dll_load_policy_with_overrides(lib, &[]),
                 DllLoadPolicy::NativeOnly,
                 "{lib} must default to NativeOnly"
+            );
+        }
+    }
+
+    /// The MSVC C++17/20 runtime split, the Concurrency Runtime and the OpenMP
+    /// runtime are Wine PE DLLs, not OS-boundary DLLs: each prefers the guest
+    /// copy and falls back to WIE's host exports.
+    #[test]
+    fn msvc_cxx_and_concurrency_runtime_dlls_are_hybrid() {
+        for lib in [
+            "concrt140.dll",
+            "msvcp140_1.dll",
+            "msvcp140_2.dll",
+            "msvcp140_atomic_wait.dll",
+            "msvcp140_codecvt_ids.dll",
+            "vcomp140.dll",
+            "VCOMP140.DLL",
+        ] {
+            assert_eq!(
+                dll_load_policy_with_overrides(lib, &[]),
+                DllLoadPolicy::NativeThenBuiltin,
+                "{lib} must default to NativeThenBuiltin"
+            );
+        }
+    }
+
+    #[test]
+    fn tier_two_leaf_dlls_are_hybrid() {
+        // Pure user-mode leaf DLLs: Wine's PE builds run inside the VM, and
+        // WIE's host exports cover the ones a program reaches without a guest
+        // copy present.
+        for lib in [
+            "msimg32.dll",
+            "hid.dll",
+            "cabinet.dll",
+            "version.dll",
+            "bcrypt.dll",
+            "bcryptprimitives.dll",
+            "dwmapi.dll",
+        ] {
+            assert_eq!(
+                dll_load_policy_with_overrides(lib, &[]),
+                DllLoadPolicy::NativeThenBuiltin,
+                "{lib} must default to NativeThenBuiltin"
+            );
+        }
+    }
+
+    /// The shell utility layer (`shcore`, `shlwapi`) is user-mode code, not an
+    /// OS boundary: Wine's PE builds run inside the VM and WIE has no host
+    /// exports for them, so a missing guest copy is a load failure rather than
+    /// a silent fallback.
+    #[test]
+    fn shell_utility_dlls_are_hybrid() {
+        for lib in ["shcore.dll", "shlwapi.dll", "SHLWAPI.DLL"] {
+            assert_eq!(
+                dll_load_policy_with_overrides(lib, &[]),
+                DllLoadPolicy::NativeThenBuiltin,
+                "{lib} must default to NativeThenBuiltin"
+            );
+        }
+    }
+
+    /// The COM/OLE foundation below `ole32`/`oleaut32` (`rpcrt4`, `coml2`,
+    /// `combase`, `propsys`) is user-mode code: Wine's PE builds run inside the
+    /// VM, and WIE has no host exports for them, so a missing guest copy is a
+    /// load failure rather than a silent fallback.
+    #[test]
+    fn com_ole_foundation_stack_is_hybrid() {
+        for lib in [
+            "rpcrt4.dll",
+            "coml2.dll",
+            "combase.dll",
+            "propsys.dll",
+            "COMBase.DLL",
+            "PROPSYS.DLL",
+        ] {
+            assert_eq!(
+                dll_load_policy_with_overrides(lib, &[]),
+                DllLoadPolicy::NativeThenBuiltin,
+                "{lib} must default to NativeThenBuiltin"
             );
         }
     }

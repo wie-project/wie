@@ -3,7 +3,6 @@
 
 use super::class::{find_window, find_window_mut};
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::{WinPoint, WinRect};
 use crate::state::WindowFlags;
 use crate::user32::{
@@ -14,8 +13,9 @@ use crate::user32::{
     COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, Context, FAKE_DESKTOP_WINDOW_HANDLE, FAKE_PROCESS_ID,
     FAKE_SYSTEM_COLOR_BRUSH_BASE, FAKE_THREAD_ID, FAKE_WINDOW_HANDLE, HandlerContext, Result,
     WinApiHandlerResult, WinApiState, WindowPlacement, is_known_window, low_i32, read_u32,
-    read_u64, window_client_size, with_typed_read, with_typed_write, write_guest_u32,
+    window_client_size, with_typed_read, with_typed_write, write_guest_u32,
 };
+use crate::win64_args::{ArgReg, arg, read_arg};
 
 /// Handles `USER32.dll!GetClientRect`.
 pub fn handle_get_client_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -198,15 +198,7 @@ pub fn handle_set_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
 
     let right_raw = read_arg(engine, ArgReg::R9, "SetRect")?;
 
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for SetRect")?;
-
-    let bottom_address = rsp
-        .checked_add(0x28)
-        .context("SetRect bottom argument address overflow")?;
-
-    let bottom_raw = read_u64(engine, bottom_address)?;
+    let bottom_raw = arg(engine, 4).context("failed to read SetRect bottom")?;
 
     let success = rect_va != 0;
 
@@ -634,12 +626,12 @@ pub fn handle_set_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         // `GuestHandle::take_host_geometry_request` (wie-runtime session
         // window layer).
         if geometry_changed {
-            let ws = state.window_state();
-            ws.host_geometry_request = Some((left, top, width, height));
+            let window_state = state.window_state();
+            window_state.host_geometry_request = Some((left, top, width, height));
             // Tag the request with the hwnd it was applied to, so the host
             // can route the move to the matching winit window (multi-window
             // presentation).
-            ws.host_geometry_hwnd = Some(window_handle);
+            window_state.host_geometry_hwnd = Some(window_handle);
             state.wake_presenter();
         }
     }
@@ -657,134 +649,33 @@ mod tests {
     };
 
     use crate::user32::read_i32;
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+    use wie_cpu::{CpuEngine, IcedCpu};
 
-    use ahash::HashMap;
-    use ahash::HashMapExt;
-    use std::sync::{Arc, Mutex};
-
-    use crate::guest_heap::GuestHeap;
-    use crate::present::MessageQueue;
-    use crate::sync_obj::SyncState;
-    use crate::thread::ThreadState;
     use crate::user32::{
         CreateWindowRequest, WS_CHILD, WindowClassIdentifier, controls, create_window_record,
         handle_create_window_ex_a, handle_destroy_window, handle_move_window,
         handle_set_window_pos,
     };
-    use crate::vfs::VolumeConfig;
-    use crate::{
-        DllStateMap, FileIoState, GuestStdinMode, HandlerContext, HeapState, KernelState,
-        ModuleState, ProcessState, WinApiEnvironment, WinApiState,
-    };
 
-    const STACK_VA: u64 = 0x100_0000;
-    const STACK_SIZE: usize = 0x1_0000;
-    // STACK_VA + STACK_SIZE - 0x100 (leave room for a dummy return address).
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{HandlerContext, WinApiState};
+
+    // 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
     const STACK_TOP: u64 = 0x100_FF00;
     /// A writable buffer address inside the mapped test memory (RECT writes).
     const RECT_BUF: u64 = 0x3000;
     /// Built-in EDIT control class (resolves to `ControlClassKind::Edit`).
     const EDIT_CLASS: &str = "Edit";
 
-    /// Minimal engine for handler unit tests: maps guest pages and a stack
-    /// with a valid return address (`return_from_win64_api` reads it).
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, STACK_SIZE, RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
-
-    fn test_environment() -> WinApiEnvironment {
-        WinApiEnvironment {
-            image_base: 0,
-            command_line_a_ptr: 0,
-            command_line_w_ptr: 0,
-            environment_strings_w_ptr: 0,
-            module_file_name_a_ptr: 0,
-            module_file_name_w_ptr: 0,
-            process_heap_handle: 0,
-        }
-    }
-
     /// Zero-heavy default state; the geometry handlers only touch the window
     /// records and the message queue.
+    /// The shared bump-heap state, with the guest environment block left empty:
+    /// no test in this module reads it, and the handlers are handed their own
+    /// `WinApiEnvironment` instead.
     fn test_state() -> WinApiState {
-        let heap = std::sync::Arc::new(std::sync::Mutex::new(GuestHeap::new(0x2000, 0x10000)));
-        heap.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .attach_guest_control(0x2000);
-        WinApiState {
-            display: crate::DisplayMetrics::default(),
-            heap_state: HeapState {
-                heap,
-                next_fls_index: 0,
-                fls_slots: Vec::new(),
-                guest_fls_table_va: 0,
-            },
-            file_io: FileIoState {
-                executable_file_size: 0,
-                executable_file_bytes: Arc::new(Vec::new()),
-                version_blocks: ahash::HashMap::default(),
-                executable_file_cursor: 0,
-                next_find_handle: crate::FindFileHandle::from(0),
-                find_handles: Vec::new(),
-                host_file_mounts: Vec::new(),
-                virtual_files: Vec::new(),
-                open_files: HashMap::new(),
-                next_file_handle: crate::FileHandle::from(0),
-                next_resource_handle: crate::ResourceHandle::from(0),
-                resources: Vec::new(),
-                current_directory_wide: Vec::new(),
-                bottle_root: None,
-                volumes: VolumeConfig::default(),
-                guest_file_data_next: 0,
-                guest_io: None,
-                stdin_bytes: Vec::new(),
-                stdin_cursor: 0,
-                stdin_mode: GuestStdinMode::InjectOnly,
-                ucrt_files: HashMap::new(),
-                ucrt_next_file_va: 0x0000_0000_6900_0000,
-                cached_streams: HashMap::new(),
-            },
-            process: ProcessState {
-                last_error: 0,
-                next_registry_key_handle: crate::RegistryKeyHandle::from(0),
-                registry_keys: Vec::new(),
-                main_module_file_name: String::new(),
-                main_module_path: String::new(),
-                main_module_host_dir: None,
-                error_mode: 0,
-                suspended_threads: HashMap::new(),
-                environment: Vec::new(),
-                main_module_dialogs: Vec::new(),
-                main_module_menus: Vec::new(),
-                main_module_strings: Vec::new(),
-                main_module_accelerators: Vec::new(),
-            },
-            kernel: KernelState {
-                threads: ThreadState::primary(),
-                sync: SyncState::new(),
-                seh_pending: HashMap::new(),
-            },
-            dll_states: DllStateMap::new(),
-            message_queue: Arc::new(Mutex::new(MessageQueue::default())),
-            module_state: ModuleState {
-                loaded_modules: HashMap::new(),
-                import_resolver: None,
-                get_proc_address_cache: HashMap::new(),
-                next_module_handle: crate::ModuleHandle::from(
-                    crate::dll_loader::REAL_MODULE_HANDLE_BASE,
-                ),
-                host_exports: ahash::HashMap::new(),
-            },
-        }
+        let mut state = test_state_with_bump_heap();
+        state.process.environment.clear();
+        state
     }
 
     /// Create a WS_CHILD window record (child windows skip class-menu
@@ -972,14 +863,14 @@ mod tests {
         engine.write_rcx(RECT_BUF).ok();
         engine.write_rdx(0).ok(); // style (unused)
         engine.write_r8(0).ok(); // hasMenu = FALSE
-        let ret = handle_adjust_window_rect(&mut HandlerContext::new(
+        let adjust_result = handle_adjust_window_rect(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             &mut state,
         ))
         .expect("AdjustWindowRect handler")
         .return_value;
-        assert_eq!(ret, 1, "a valid rect returns TRUE");
+        assert_eq!(adjust_result, 1, "a valid rect returns TRUE");
         assert_eq!(read_i32(&mut engine, RECT_BUF).unwrap(), 2, "left - frame");
         assert_eq!(
             read_i32(&mut engine, RECT_BUF + 4).unwrap(),
@@ -1002,14 +893,14 @@ mod tests {
         engine.write_rcx(RECT_BUF).ok();
         engine.write_rdx(0).ok();
         engine.write_r8(1).ok(); // hasMenu = TRUE
-        let ret = handle_adjust_window_rect(&mut HandlerContext::new(
+        let adjust_result = handle_adjust_window_rect(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             &mut state,
         ))
         .expect("AdjustWindowRect handler")
         .return_value;
-        assert_eq!(ret, 1);
+        assert_eq!(adjust_result, 1);
         assert_eq!(
             read_i32(&mut engine, RECT_BUF + 4).unwrap(),
             -31,
@@ -1026,9 +917,9 @@ mod tests {
         let mut state = test_state();
         let hwnd = push_child_window(&mut state, "MoveWindowChild", 64, 32);
 
-        let ret = run_move_window(&mut engine, &mut state, (hwnd, 0, 0, 320, 480, 1));
+        let move_result = run_move_window(&mut engine, &mut state, (hwnd, 0, 0, 320, 480, 1));
 
-        assert_eq!(ret, 1, "MoveWindow on a known window returns TRUE");
+        assert_eq!(move_result, 1, "MoveWindow on a known window returns TRUE");
         let window = record(&state, hwnd);
         assert_eq!((window.x, window.y), (0, 0));
         assert_eq!((window.width, window.height), (320, 480));
@@ -1142,8 +1033,8 @@ mod tests {
         // Notepad's pattern: an EDIT child created small, then sized by
         // MoveWindow from the WM_SIZE handler.
         let edit = push_child_window(&mut state, EDIT_CLASS, 64, 32);
-        let ret = run_move_window(&mut engine, &mut state, (edit, 0, 0, 320, 480, 1));
-        assert_eq!(ret, 1);
+        let move_result = run_move_window(&mut engine, &mut state, (edit, 0, 0, 320, 480, 1));
+        assert_eq!(move_result, 1);
 
         let window = record(&state, edit);
         assert_eq!((window.width, window.height), (320, 480));
@@ -1179,13 +1070,13 @@ mod tests {
         let mut engine = test_engine();
         let mut state = test_state();
 
-        let ret = run_move_window(
+        let move_result = run_move_window(
             &mut engine,
             &mut state,
             (FAKE_WINDOW_HANDLE, 10, 20, 640, 480, 1),
         );
 
-        assert_eq!(ret, 1, "MoveWindow on the fake window returns TRUE");
+        assert_eq!(move_result, 1, "MoveWindow on the fake window returns TRUE");
         let window = state.window_state();
         assert_eq!(
             (
@@ -1257,14 +1148,17 @@ mod tests {
         // Destroy the topmost (second) window through the handler.
         engine.write_rcx(second).ok();
         engine.write_rsp(STACK_TOP).ok();
-        let ret = handle_destroy_window(&mut HandlerContext::new(
+        let destroy_result = handle_destroy_window(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             &mut state,
         ))
         .expect("DestroyWindow handler")
         .return_value;
-        assert_eq!(ret, 1, "DestroyWindow of a known window returns TRUE");
+        assert_eq!(
+            destroy_result, 1,
+            "DestroyWindow of a known window returns TRUE"
+        );
 
         assert_eq!(
             state.present().windows_rev,
@@ -1304,21 +1198,21 @@ mod tests {
     fn set_window_pos_reorders_the_guest_z_order() {
         let mut engine = test_engine();
         let mut state = test_state();
-        let a = create_window_via_handler(&mut engine, &mut state, 0);
-        let b = create_window_via_handler(&mut engine, &mut state, 0);
-        let c = create_window_via_handler(&mut engine, &mut state, 0);
-        assert_eq!(z_order(&mut state), vec![a, b, c]);
+        let first = create_window_via_handler(&mut engine, &mut state, 0);
+        let second = create_window_via_handler(&mut engine, &mut state, 0);
+        let third = create_window_via_handler(&mut engine, &mut state, 0);
+        assert_eq!(z_order(&mut state), vec![first, second, third]);
         let z_rev_before = state.present().z_rev;
 
         // HWND_TOP (0): bring the backmost window to the front.
         assert_eq!(
-            run_set_window_pos(&mut engine, &mut state, a, 0, 0),
+            run_set_window_pos(&mut engine, &mut state, first, 0, 0),
             1,
             "SetWindowPos returns TRUE"
         );
         assert_eq!(
             z_order(&mut state),
-            vec![b, c, a],
+            vec![second, third, first],
             "HWND_TOP moves the window to the top of the z-order"
         );
         assert_eq!(
@@ -1328,19 +1222,19 @@ mod tests {
         );
 
         // HWND_BOTTOM (1): send the topmost window to the back.
-        run_set_window_pos(&mut engine, &mut state, a, 1, 0);
+        run_set_window_pos(&mut engine, &mut state, first, 1, 0);
         assert_eq!(
             z_order(&mut state),
-            vec![a, b, c],
+            vec![first, second, third],
             "HWND_BOTTOM moves the window to the back of the z-order"
         );
 
         // SWP_NOZORDER (0x0004): the caller said "do not change z-order".
         let rev = state.present().z_rev;
-        run_set_window_pos(&mut engine, &mut state, b, 0, 0x0004);
+        run_set_window_pos(&mut engine, &mut state, second, 0, 0x0004);
         assert_eq!(
             z_order(&mut state),
-            vec![a, b, c],
+            vec![first, second, third],
             "SWP_NOZORDER leaves the z-order untouched"
         );
         assert_eq!(
@@ -1351,16 +1245,16 @@ mod tests {
 
         // HWND_TOPMOST (-1) / HWND_NOTOPMOST (-2) map to top / bottom
         // (topmost style is not tracked — minimal model).
-        run_set_window_pos(&mut engine, &mut state, c, 0xFFFF_FFFF_FFFF_FFFF, 0);
+        run_set_window_pos(&mut engine, &mut state, third, 0xFFFF_FFFF_FFFF_FFFF, 0);
         assert_eq!(
             z_order(&mut state),
-            vec![a, b, c],
+            vec![first, second, third],
             "HWND_TOPMOST reads as top"
         );
-        run_set_window_pos(&mut engine, &mut state, c, 0xFFFF_FFFF_FFFF_FFFE, 0);
+        run_set_window_pos(&mut engine, &mut state, third, 0xFFFF_FFFF_FFFF_FFFE, 0);
         assert_eq!(
             z_order(&mut state),
-            vec![c, a, b],
+            vec![third, first, second],
             "HWND_NOTOPMOST reads as bottom"
         );
     }

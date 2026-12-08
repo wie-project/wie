@@ -40,12 +40,15 @@ fn test_load_accelerators_w_returns_cached_handle() {
     // MAKEINTRESOURCEW(0x100): hinst = image base, low word = table id.
     let image_base = default_env().image_base;
     write_regs(&mut engine, image_base, 0x100, 0, 0, 0);
-    let first = dispatch_user32(&mut engine, &mut state, "LoadAcceleratorsW");
-    assert_ne!(first, 0, "known table id must return a nonzero HACCEL");
+    let first_haccel = dispatch_user32(&mut engine, &mut state, "LoadAcceleratorsW");
+    assert_ne!(
+        first_haccel, 0,
+        "known table id must return a nonzero HACCEL"
+    );
     write_regs(&mut engine, image_base, 0x100, 0, 0, 0);
-    let second = dispatch_user32(&mut engine, &mut state, "LoadAcceleratorsW");
+    let second_haccel = dispatch_user32(&mut engine, &mut state, "LoadAcceleratorsW");
     assert_eq!(
-        first, second,
+        first_haccel, second_haccel,
         "the same table id must return the same HACCEL"
     );
 }
@@ -94,8 +97,8 @@ fn test_translate_accelerator_w_posts_wm_command() {
     state.window_state().keyboard_state.set(0x11, 0x80);
 
     write_regs(&mut engine, hwnd, haccel, msg_va, 0, 0);
-    let translated = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorW");
-    assert_eq!(translated, 1, "matching VK + Ctrl must translate");
+    let translate_result = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorW");
+    assert_eq!(translate_result, 1, "matching VK + Ctrl must translate");
 
     let queue = state
         .message_queue
@@ -142,8 +145,8 @@ fn test_translate_accelerator_w_no_match_posts_nothing() {
     engine.mem_write(msg_va, &msg).expect("write MSG struct");
 
     write_regs(&mut engine, hwnd, haccel, msg_va, 0, 0);
-    let translated = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorW");
-    assert_eq!(translated, 0, "Ctrl-up must not translate");
+    let translate_result = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorW");
+    assert_eq!(translate_result, 0, "Ctrl-up must not translate");
     assert_eq!(
         state
             .lock_message_queue()
@@ -182,8 +185,8 @@ fn test_translate_accelerator_w_plain_char() {
     engine.mem_write(msg_va, &msg).expect("write MSG struct");
 
     write_regs(&mut engine, hwnd, haccel, msg_va, 0, 0);
-    let translated = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorW");
-    assert_eq!(translated, 1, "plain-char match must translate");
+    let translate_result = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorW");
+    assert_eq!(translate_result, 1, "plain-char match must translate");
     let queue = state
         .message_queue
         .lock()
@@ -225,8 +228,11 @@ fn test_translate_accelerator_a_mirrors_w() {
     engine.mem_write(msg_va, &msg).expect("write MSG struct");
 
     write_regs(&mut engine, hwnd, haccel, msg_va, 0, 0);
-    let translated = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorA");
-    assert_eq!(translated, 1, "Shift+O must translate via the A variant");
+    let translate_result = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorA");
+    assert_eq!(
+        translate_result, 1,
+        "Shift+O must translate via the A variant"
+    );
     let queue = state
         .message_queue
         .lock()
@@ -256,8 +262,11 @@ fn test_translate_accelerator_w_unknown_haccel_is_false() {
         0,
         0,
     );
-    let translated = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorW");
-    assert_eq!(translated, 0, "an unallocated HACCEL must not translate");
+    let translate_result = dispatch_user32(&mut engine, &mut state, "TranslateAcceleratorW");
+    assert_eq!(
+        translate_result, 0,
+        "an unallocated HACCEL must not translate"
+    );
 }
 
 #[test]
@@ -267,19 +276,28 @@ fn test_destroy_accelerator_table_frees_and_reloads_fresh() {
     push_accel_tables(&mut state);
     let image_base = default_env().image_base;
     write_regs(&mut engine, image_base, 0x100, 0, 0, 0);
-    let first = dispatch_user32(&mut engine, &mut state, "LoadAcceleratorsW");
-    assert_ne!(first, 0, "known table id must return a nonzero HACCEL");
+    let first_haccel = dispatch_user32(&mut engine, &mut state, "LoadAcceleratorsW");
+    assert_ne!(
+        first_haccel, 0,
+        "known table id must return a nonzero HACCEL"
+    );
 
-    write_regs(&mut engine, first, 0, 0, 0, 0);
-    let destroyed = dispatch_user32(&mut engine, &mut state, "DestroyAcceleratorTable");
-    assert_eq!(destroyed, 1, "a loaded HACCEL must destroy successfully");
+    write_regs(&mut engine, first_haccel, 0, 0, 0, 0);
+    let destroy_result = dispatch_user32(&mut engine, &mut state, "DestroyAcceleratorTable");
+    assert_eq!(
+        destroy_result, 1,
+        "a loaded HACCEL must destroy successfully"
+    );
 
     // The freed (module, id) pair must allocate a fresh handle on reload.
     write_regs(&mut engine, image_base, 0x100, 0, 0, 0);
-    let reloaded = dispatch_user32(&mut engine, &mut state, "LoadAcceleratorsW");
-    assert_ne!(reloaded, 0, "reload of a freed table must still succeed");
+    let reloaded_haccel = dispatch_user32(&mut engine, &mut state, "LoadAcceleratorsW");
     assert_ne!(
-        reloaded, first,
+        reloaded_haccel, 0,
+        "reload of a freed table must still succeed"
+    );
+    assert_ne!(
+        reloaded_haccel, first_haccel,
         "a destroyed table must not return the stale HACCEL"
     );
 }
@@ -290,6 +308,6 @@ fn test_destroy_accelerator_table_unknown_handle_is_false() {
     let mut state = default_winapi_state();
     // No table was ever loaded, so any handle is unknown.
     write_regs(&mut engine, 0x0000_0000_6640_00FF, 0, 0, 0, 0);
-    let destroyed = dispatch_user32(&mut engine, &mut state, "DestroyAcceleratorTable");
-    assert_eq!(destroyed, 0, "an unallocated HACCEL must not destroy");
+    let destroy_result = dispatch_user32(&mut engine, &mut state, "DestroyAcceleratorTable");
+    assert_eq!(destroy_result, 0, "an unallocated HACCEL must not destroy");
 }

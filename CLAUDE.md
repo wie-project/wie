@@ -8,12 +8,17 @@ WIE emulates 64-bit Windows user-mode PE binaries on macOS Apple Silicon. Guest 
 
 ## Commands
 
+**Iteration rules (agents and subagents):**
+- Iterate in **debug**: `cargo build -p wie-cli`, `./target/debug/wie …`, `./scripts/run-micro-suite.sh <cat> --debug`. Release (fat LTO) only for perf numbers (`long_loop` budget) and the final pre-PR gate.
+- Run micro-exes **in parallel**: `./scripts/run-micro-suite.sh all --debug -j "$(sysctl -n hw.ncpu)"` (each exe gets an isolated temp bottle; `-j` applies to the `all` sweep, `WIE_SUITE_JOBS` sets the default). Never loop over exes serially by hand.
+- Tests that load guest DLLs: `WIE_GUEST_DLLS=$PWD/guest-dlls/wine cargo nextest run -p <crate> …` (nextest already runs tests in parallel).
+
 ```bash
 # Build the CLI (release is what the test suite and perf numbers assume)
 cargo build -p wie-cli --release
 
 # Pre-PR gate — ten steps, in this order:
-#   dep-direction winapi-port state-bindings fmt clippy micro-exes nextest micro-suite entitlement perf
+#   dep-direction winapi-port fmt guest-dlls clippy micro-exes nextest micro-suite entitlement perf
 # `./scripts/check.sh --list` prints them; `--only <step>` runs one.
 ./scripts/check.sh
 
@@ -43,7 +48,7 @@ Building `micro-exes/` requires the mingw cross-compiler: `x86_64-w64-mingw32-gc
 
 ### Debugging / bisecting
 
-Prefer kill-switch env vars over deep debugging first — `docs/RUNBOOK.md` maps symptoms to switches. Key ones: `WIE_CPU=iced` (rule out JIT miscompile), `WIE_JIT_MEM=slow` (helper-only memory), `WIE_JIT_CHAIN=0`, `WIE_STRING_BULK=0`, `WIE_JIT_SIMD=0`, `WIE_MPROTECT=0`. `WIE_RUNTIME_PROFILE=1` prints wall/CPU%, host-stop counts, and JIT counters; while it is armed, Ctrl+C stops the session cleanly, dumps the report to stderr, and exits 130. The full knob table is in docs/RUNBOOK.md.
+Prefer kill-switch env vars over deep debugging first — `RUNBOOK.md` maps symptoms to switches. Key ones: `WIE_CPU=iced` (rule out JIT miscompile), `WIE_JIT_MEM=slow` (helper-only memory), `WIE_JIT_CHAIN=0`, `WIE_STRING_BULK=0`, `WIE_JIT_SIMD=0`, `WIE_MPROTECT=0`. `WIE_RUNTIME_PROFILE=1` prints wall/CPU%, host-stop counts, and JIT counters; while it is armed, Ctrl+C stops the session cleanly, dumps the report to stderr, and exits 130. The full knob table is in RUNBOOK.md.
 
 ## Lint policy (read the enforcement note before quoting any rule as a gate)
 
@@ -120,7 +125,7 @@ legal everywhere.
 
 **The whole machine-checked set, in one place:** `cargo fmt --check`, the
 crate-dependency-direction check, the `winapi-port`
-boundary check, the whole-state binding budget, the `long_loop` timing budget,
+boundary check, the `long_loop` timing budget,
 the RUNBOOK-knob equality test, the rustc lints above, and the clippy entries in
 this section. Everything else in this file is convention.
 
@@ -147,24 +152,34 @@ counts in-crate test modules too (`jit/tests/**`, `mem/tests.rs`):
 | --- | --- | --- | --- |
 | `wie-cpu` | **145** | 23 | Yes — `unsafe_code = "deny"`, re-permitted per file (`#![allow(unsafe_code)]` in the 10 JIT/memory files) or per item (`#[expect(unsafe_code)]`, 36) |
 | `wie-cli` | 43 | 3 | Yes — all annotated (`#[expect(unsafe_code)]`) |
-| `wie-winapi` | 17 | 4 | Yes — all annotated (`#[expect(unsafe_code)]`, one `#[allow]`) |
+| `wie-winapi` | **33** | 6 | Yes — all annotated (`#[expect(unsafe_code)]`, one `#[allow]`) |
 | `wie-pe` | 0 | 0 | n/a |
 | `wie-runtime` | 0 | 0 | n/a |
+| `safe-metal` | **62** | 10 | Yes — all annotated (`#[expect(unsafe_code, reason)]`) |
 
 `wie-cpu` is the largest concentration and the one the project treats as the
 legitimate home for `unsafe`; the biggest single files are
 `jit/trampolines.rs` 38, `jit/lower/mem.rs` 19, `mem/arena.rs` 16,
 `jit/fast_api.rs` 13, `jit/lower/tlb.rs` 10. `wie-cli`'s 43 are `gui/print.rs`
 36, `gui/app/native_dialog.rs` 5, `commands/run.rs` 2 — almost entirely macOS
-AppKit FFI for the print and page-setup panels. `wie-winapi`'s 17 are
-`console/host_term.rs` 9, `kernel32/sync.rs` 6, `ucrt/stdio.rs` 1,
-`dispatch_table/mod.rs` 1. (`gui/menu_bar.rs` and `gui/present_wgpu.rs` mention
-the word `unsafe` only in doc comments asserting they contain none.)
+AppKit FFI for the print and page-setup panels. `wie-winapi`'s 33 are
+`console/host_term.rs` 10, `opengl32_render/neon.rs` 10, `kernel32/sync.rs` 6,
+`opengl32_render/raster.rs` 5, `dispatch_table/mod.rs` 1, `dll_loader.rs` 1
+(that one maps a DLL with `memmap2` rather than reading it whole).
+(`gui/menu_bar.rs` mentions the word `unsafe` only in doc comments asserting it
+contains none.) `safe-metal`'s 62 are
+`render.rs` 13, `iosurface.rs` 12, `pipeline.rs` 10, `texture.rs` 9,
+`library.rs` 5, `buffer.rs` 5, `blit.rs` 4, `sampler.rs` 2, `depth_stencil.rs` 2,
+`command.rs` 2 — every one of them an objc2 call whose unchecked argument or raw
+pointer is established by a CPU-side check directly above it, or one of the
+`unsafe impl Send/Sync` pairs that let a `Retained`-holding wrapper cross a
+thread (`MTLDevice` objects are documented thread-safe); `lib.rs` mentions the
+word only in prose docs.
 
 Recount with, from the repo root:
 
 ```bash
-for c in wie-cpu wie-cli wie-winapi wie-pe wie-runtime; do
+for c in wie-cpu wie-cli wie-winapi wie-pe wie-runtime safe-metal; do
   printf '%s: ' "$c"
   grep -rnE '\bunsafe\b' "crates/$c/src" --include='*.rs' 2>/dev/null |
     awk -F: '{ line=$0; sub(/^[^:]*:[0-9]*:/, "", line);
@@ -175,7 +190,7 @@ done
 
 ## Architecture
 
-Five workspace crates with a linear dependency flow: `wie-pe` → `wie-cpu` → `wie-winapi` → `wie-runtime` → `wie-cli`.
+Six workspace crates: a linear dependency flow, `wie-pe` → `wie-cpu` → `wie-winapi` → `wie-runtime` → `wie-cli`, plus a standalone leaf with no internal edges at all.
 
 | Crate | Role |
 | --- | --- |
@@ -184,6 +199,7 @@ Five workspace crates with a linear dependency flow: `wie-pe` → `wie-cpu` → 
 | `wie-winapi` | KERNEL32/UCRT/USER32/GDI32/… handlers, dense `WinApiId` dispatch, guest heap (24 size classes), VFS/bottle path mapping, sync objects, SEH/MSVC C++ EH |
 | `wie-runtime` | `RuntimeSession`: PE load, region layout, fake-API hooks, in-guest stubs and accelerators, run loop, TEB last-error, multithread runtime |
 | `wie-cli` | Three commands: `inspect` / `run` / `trace` |
+| `safe-metal` | Safe, higher-level Metal bindings (buffers, textures, IOSurfaces, pipelines, render and blit encoders, frame pacing) for rendering on Apple Silicon. Depends on no `wie-*` crate; `wie-winapi` depends on it, target-gated to macOS, so every Metal `unsafe` in the emulator's GPU path lives here |
 
 ### Execution flow
 
@@ -198,14 +214,14 @@ Five workspace crates with a linear dependency flow: `wie-pe` → `wie-cpu` → 
 - **Threading is 1:1**: each guest thread gets its own CPU engine on its own host thread. JIT threads share only the compiled-code cache; WinAPI state sits behind a shared mutex that parked threads (WaitFor*, contended CS) must drop.
 - **Adding a *dense* API is one row.** `dispatch_table` is a directory, not a file: `dispatch_table/decl.rs` declares the whole surface through the `winapi_ids!` macro (defined `decl.rs:35`, invoked `decl.rs:92`), which emits the `WinApiId` enum, the hot-path `dispatch_winapi_id` match arm, **and** the `(library, export, id)` name rows from a single row. A compile-time assertion (`decl.rs:82-88`) pins the counts at 510 variants / 512 discriminants (two historical holes) / 511 name rows. Fake-VA encoding is *derived* from the id — `encode_export(id)` — so there is no manual fake-VA registration step. Adding an API = one `winapi_ids!` row + the handler function, in the right DLL module. (There is no `dispatch_table.rs`; point at `dispatch_table/decl.rs`.)
 - **Adding a *soft* (string-dispatch) API is single-source for 11 of 19 modules, and hand-kept for the other 8.** No census list lives in `dispatch_table/names/mod.rs` any more: each dispatch module owns a `pub(crate) const EXPORTS` beside the match it describes, and `names/mod.rs` (368 lines) keeps only the lookups (`is_winapi_library`, `is_winapi_implemented`, `resolve_winapi_id`, `winapi_id_export`) plus the test-only `SOFT_EXPORT_CENSUS` table that walks them.
-  - **Single-source (11 modules, 135 names):** `winmm` 36, `ws2_32` 26, `dbghelp` 14, `setupapi` 12, `shell32` 11, `imm32` 11, `winhttp` 9, `crypt32` 8, `uxtheme` 4, `msimg32` 3, `dinput8` 1. Each declares one `soft_exports!` row list (`soft_dispatch.rs`), and the macro expands it into **both** the `DISPATCH` table and `EXPORTS`. A row is dispatched and advertised or neither, so a missing row is a compile error, not a stale report. Adding a soft API here = one row + the handler.
+  - **Single-source (10 modules, 121 names):** `winmm` 36, `ws2_32` 26, `setupapi` 12, `shell32` 11, `imm32` 11, `winhttp` 9, `crypt32` 8, `uxtheme` 4, `msimg32` 3, `dinput8` 1. Each declares one `soft_exports!` row list (`soft_dispatch.rs`), and the macro expands it into **both** the `DISPATCH` table and `EXPORTS`. A row is dispatched and advertised or neither, so a missing row is a compile error, not a stale report. Adding a soft API here = one row + the handler.
   - **Hand-kept subset (8 modules, 515 names):** `kernel32` 192, `ucrt` 154, `user32` 66, `oleaut32` 28, `gdi32` 25, `ole32` 22, `advapi32` 21, `comctl32` 7. Their dispatch accepts names that must stay out of the census — `IDataObject::*` vtable slots, `ordinal N`, `var*` aliases, `createprocess*`, `enumfont*`, UCRT's four non-censused callables, and `user32`'s three sub-dispatchers — so `dispatch ⊆ census` is unstateable there and the reason is stated at each list. Adding a soft API here = the handler, the dispatch arm, **and** the census row, and only the first two are enforced.
   - **The asymmetric failure mode is the reason the census exists at all.** Forget a **dispatch arm** and the guest hard-fails at `bail!("unsupported WinAPI call: {library}!{name}")` (`dispatch_table/mod.rs:208`); forget a **census row** and nothing breaks at runtime — it only silently degrades `wie inspect` output, because `is_winapi_implemented` is not consulted on the production dispatch path. `dispatch_table/census_tests.rs` drives real dispatch for every censused name and is the only thing that ties the two together.
   - Outside either shape: `is_winapi_library` (27 DLLs), `PREPLANTED_SOFT_APIS` (156 rows, `dynamic_apis.rs`) and `DYNAMIC_FAKE_APIS` (22 rows) where **order is ABI** and the lists are append-only by construction, plus the four module-own lists `ntdll` 27, `urlmon` 4, `wininet` 17, `opengl32`.
 - **Guest filesystem is a bottle**: guest `C:\…` maps to `{root}/drive_c/…` (`--root` / `WIE_ROOT`); optional `D:` host bridge via `--drive-d`. Path logic lives in `wie-winapi/src/vfs/` and `bottle.rs`.
 - Struct layouts returned to guests must match real Windows exactly — a wrong `WIN32_FIND_DATA` field offset once sent 7-Zip into infinite recursion. Verify offsets against Windows SDK headers, not sibling structs.
-- Performance regressions count as failures for PRs (CONTRIBUTING.md): re-check micro-suite timing, e.g. `long_loop` ≈ 0.40–0.55 s release JIT under the default `WIE_JIT_OPT=none` (~0.28–0.36 s with `WIE_JIT_OPT=speed`). The default is `none` because compile cost dominates real guests; see `docs/status.md` for the measured matrix.
+- Performance regressions count as failures for PRs (CONTRIBUTING.md): re-check micro-suite timing, e.g. `long_loop` ≈ 0.40–0.55 s release JIT under the default `WIE_JIT_OPT=none` (~0.28–0.36 s with `WIE_JIT_OPT=speed`). The default is `none` because compile cost dominates real guests; see the Status wiki page (https://github.com/wie-project/wie/wiki/status) for the measured matrix.
 
 ### Docs
 
-`docs/RUNBOOK.md` is the symptom → kill-switch playbook + full knob table. The implemented GUI/GPU architecture is documented in `docs/architecture/` (`gui.md`, `d3d9.md`, plus the README). `.slim/deepwork/gui-implementation.md` is a gitignored local worklog (see `.gitignore:6`) — it is not in the repo, so do not cite it as a source.
+`RUNBOOK.md` (repo root) is the symptom → kill-switch playbook + full knob table; `runbook_knobs.rs` gates it. Everything else that lived in `docs/` is on the wiki (https://github.com/wie-project/wie/wiki): status, next, testing, perf notes, ADRs, and the architecture pages (`Architecture`, `gui`, `d3d9`, …). `.slim/deepwork/gui-implementation.md` is a gitignored local worklog (see `.gitignore:6`) — it is not in the repo, so do not cite it as a source.

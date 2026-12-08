@@ -44,23 +44,6 @@ pub const PREPLANTED_SOFT_APIS: &[DynamicFakeApi] = fake_api_table![
     ("KERNEL32.dll", "InterlockedExchange64"),
     ("KERNEL32.dll", "InterlockedCompareExchange64"),
     ("KERNEL32.dll", "InterlockedExchangeAdd64"),
-    // IDataObject vtable slots (OLE clipboard). Order IS the vtable ABI
-    // (slot index = position, per the Windows IDataObject layout), appended
-    // after the Interlocked* family — append only. The guest vtable builder
-    // in `ole32.rs` re-discovers the index by position, so the names must
-    // match `ole32::IDATAOBJECT_METHODS` exactly.
-    ("OLE32.dll", "IDataObject::QueryInterface"),
-    ("OLE32.dll", "IDataObject::AddRef"),
-    ("OLE32.dll", "IDataObject::Release"),
-    ("OLE32.dll", "IDataObject::GetData"),
-    ("OLE32.dll", "IDataObject::GetDataHere"),
-    ("OLE32.dll", "IDataObject::QueryGetData"),
-    ("OLE32.dll", "IDataObject::GetCanonicalFormatEtc"),
-    ("OLE32.dll", "IDataObject::SetData"),
-    ("OLE32.dll", "IDataObject::EnumFormatEtc"),
-    ("OLE32.dll", "IDataObject::DAdvise"),
-    ("OLE32.dll", "IDataObject::DUnadvise"),
-    ("OLE32.dll", "IDataObject::EnumDAdvise"),
     // opengl32 WGL + gl* exports — the same names as
     // `opengl32::OPENGL32_EXPORT_NAMES` (the dispatch census). `wglGetProcAddress`
     // encodes these by position (append only — the order is the ABI), and the
@@ -200,6 +183,24 @@ pub const PREPLANTED_SOFT_APIS: &[DynamicFakeApi] = fake_api_table![
     ("opengl32.dll", "gluniform1i"),
     ("opengl32.dll", "gluniformmatrix4fv"),
     ("opengl32.dll", "glactivetexture"),
+    // The indirect dialog box's modal loop must be planted at session init,
+    // before any guest DLL is loaded: planting walks the preplanted rows plus
+    // the MAIN module's imports, and Wine's `comdlg32.dll` imports this from a
+    // DLL loaded later. Preplanting pins a soft VA the DLL's IAT resolves to,
+    // so `wie-runtime`'s stub classification (guest_stubs) can write the loop
+    // body there. Nothing else may resolve to this index, hence the append.
+    ("USER32.dll", "DialogBoxIndirectParamW"),
+    // Wine's own PE modules link `libs/winecrt0/debug.c`, whose shims resolve
+    // `__wine_dbg_*` with `GetProcAddress(ntdll, …)` on the first diagnostic and
+    // fall back to `fwrite(stderr)` when that answers NULL. Preplanting the four
+    // names is what keeps those messages on the `wine_dbg` tracing channel — and
+    // off the guest's stderr — for every module carrying the shim (combase,
+    // ole32, shell32, …), not just the CRTs, whose IAT imports already intern
+    // them. Append-only, like every row above.
+    ("ntdll.dll", "__wine_dbg_get_channel_flags"),
+    ("ntdll.dll", "__wine_dbg_header"),
+    ("ntdll.dll", "__wine_dbg_output"),
+    ("ntdll.dll", "__wine_dbg_strdup"),
 ];
 
 /// Dynamic exports resolvable via `GetProcAddress` (generic PE64 + legacy apps).
@@ -226,7 +227,6 @@ pub const DYNAMIC_FAKE_APIS: &[DynamicFakeApi] = fake_api_table![
     ("USER32.dll", "GetSystemMetricsForDpi"),
     ("USER32.dll", "AdjustWindowRectExForDpi"),
     ("COMCTL32.dll", "InitCommonControlsEx"),
-    ("UXTHEME.dll", "SetWindowTheme"),
     ("D3D9.dll", "Direct3DCreate9"),
     // dinput8.dll also exports `DirectInput8Create` by ORDINAL 1 only (no
     // named export in the PE), so `GetProcAddress(dinput8, "DirectInput8Create")`
@@ -384,6 +384,31 @@ mod tests {
                 .unwrap_or(0),
             );
             assert!(va >= crate::fake_va::FAKE_API_BASE);
+        }
+    }
+
+    /// The four `__wine_dbg_*` rows must answer `GetProcAddress` with the soft
+    /// slot they were planted at: `libs/winecrt0/debug.c` resolves them with
+    /// `GetProcAddress(ntdll, …)` and falls back to writing on the guest's
+    /// `stderr` when that returns NULL.
+    #[test]
+    fn wine_dbg_exports_resolve_to_their_preplanted_soft_slots() {
+        for name in [
+            "__wine_dbg_get_channel_flags",
+            "__wine_dbg_header",
+            "__wine_dbg_output",
+            "__wine_dbg_strdup",
+        ] {
+            let index = PREPLANTED_SOFT_APIS
+                .iter()
+                .position(|e| e.library.eq_ignore_ascii_case("ntdll.dll") && e.name == name)
+                .expect("row must be preplanted");
+            let index = u16::try_from(index).expect("soft index fits u16");
+            assert_eq!(
+                resolve_get_proc_address(name),
+                Some(encode_unresolved(index)),
+                "{name} must resolve to its planted slot"
+            );
         }
     }
 

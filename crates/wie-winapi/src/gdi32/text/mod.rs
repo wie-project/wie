@@ -7,16 +7,18 @@
 //! have no backing store and are skipped.
 
 use crate::capability::PresentAccess;
+use crate::win64_args::arg;
 use anyhow::{Context, Result};
 
 use crate::color::unpack_rgb;
-use crate::gdi32::state::dc_resolved_font;
-use crate::gdi32::{ArgReg, FontEngine, FontKey, IRect, ResolvedFont, read_arg};
+use crate::gdi32::state::resolve_dc_font;
+use crate::gdi32::{FontEngine, FontKey, IRect, ResolvedFont};
 use crate::guest_layout::Rect;
-use crate::guest_memory::{checked_address, read_u32, read_u64, with_typed_read, with_typed_write};
+use crate::guest_memory::{with_typed_read, with_typed_write};
 use crate::guest_string::{read_ansi_bytes as read_guest_ansi_bytes, read_utf16_lossy};
 use crate::kernel32::low_u32;
 use crate::user32::{low_i32, window_client_size};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState, gdi32::DcKind};
 
 mod runs;
@@ -117,7 +119,7 @@ impl TextTarget<'_> {
                 } else {
                     height.saturating_sub(1).saturating_sub(visual)
                 };
-                let start = bits_va
+                let row_start = bits_va
                     .saturating_add(u64::from(guest_row).saturating_mul(u64::from(*stride)))
                     .saturating_add(u64::try_from(x0).unwrap_or(0).saturating_mul(4));
                 let byte_len = usize::try_from(x1.saturating_sub(x0))
@@ -127,12 +129,12 @@ impl TextTarget<'_> {
                     return Ok(());
                 }
                 // Read-modify-write the row so TRANSPARENT leaves pixels alone.
-                let mut buf = vec![0_u8; byte_len];
-                if engine.mem_read(start, &mut buf).is_err() {
+                let mut row_bytes = vec![0_u8; byte_len];
+                if engine.mem_read(row_start, &mut row_bytes).is_err() {
                     return Ok(()); // unmapped row — nothing to draw
                 }
-                blend_row_dib(&mut buf, fg, alphas);
-                engine.mem_write(start, &buf)?;
+                blend_row_dib(&mut row_bytes, fg, alphas);
+                engine.mem_write(row_start, &row_bytes)?;
             }
             Self::Surface {
                 pixels: surf,
@@ -140,12 +142,13 @@ impl TextTarget<'_> {
                 ..
             } => {
                 let row_w = usize::try_from(*stride).unwrap_or(0);
-                let start = usize::try_from(visual_row)
+                let row_start = usize::try_from(visual_row)
                     .unwrap_or(0)
                     .saturating_mul(row_w)
                     .saturating_add(usize::try_from(x0).unwrap_or(0));
-                let len = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
-                let Some(dst) = surf.get_mut(start..start.saturating_add(len)) else {
+                let pixel_count = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
+                let Some(dst) = surf.get_mut(row_start..row_start.saturating_add(pixel_count))
+                else {
                     return Ok(());
                 };
                 blend_row_surface(dst, fg, alphas);
@@ -156,12 +159,13 @@ impl TextTarget<'_> {
                 height: _,
             } => {
                 let row_w = usize::try_from(*width).unwrap_or(0);
-                let start = usize::try_from(visual_row)
+                let row_start = usize::try_from(visual_row)
                     .unwrap_or(0)
                     .saturating_mul(row_w)
                     .saturating_add(usize::try_from(x0).unwrap_or(0));
-                let len = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
-                let Some(dst) = surf.get_mut(start..start.saturating_add(len)) else {
+                let pixel_count = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
+                let Some(dst) = surf.get_mut(row_start..row_start.saturating_add(pixel_count))
+                else {
                     return Ok(());
                 };
                 blend_row_surface(dst, fg, alphas);
@@ -241,11 +245,11 @@ fn blend_row_surface(dst: &mut [u32], fg: u32, alphas: &[u8]) {
 /// Same math as `blend_row_surface`, byte-sliced because the guest DIB is a
 /// byte buffer. The u32 read/write per 4-byte slot keeps this a straight
 /// read-modify-write (no intermediate row copy).
-fn blend_row_dib(buf: &mut [u8], fg: u32, alphas: &[u8]) {
-    let n = alphas.len().min(buf.len() / 4);
+fn blend_row_dib(dib_row_bytes: &mut [u8], fg: u32, alphas: &[u8]) {
+    let pixel_count = alphas.len().min(dib_row_bytes.len() / 4);
     let [fr, fg_g, fb, _] = unpack_rgb(fg);
     let opaque = fg & 0x00FF_FFFF;
-    for (slot, &alpha) in buf[..n.saturating_mul(4)]
+    for (slot, &alpha) in dib_row_bytes[..pixel_count.saturating_mul(4)]
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
@@ -382,8 +386,8 @@ fn mark_surface_dirty(
 
 /// Map a Unicode code point to a `char` (surrogates and non-characters → the
 /// space glyph behavior).
-fn char_for_code_point(ch: u32) -> char {
-    char::from_u32(ch).unwrap_or(' ')
+fn char_for_code_point(code_point: u32) -> char {
+    char::from_u32(code_point).unwrap_or(' ')
 }
 
 /// Round an `f32` px metric to an `i32`.
@@ -413,11 +417,11 @@ fn clip_run_band(
     let mut y0 = y.max(0);
     let mut x1 = x.saturating_add(total_advance).min(target_w);
     let mut y1 = y.saturating_add(line_height).min(target_h);
-    if let Some((cl, ct, cr, cb)) = clip {
-        x0 = x0.max(cl);
-        y0 = y0.max(ct);
-        x1 = x1.min(cr);
-        y1 = y1.min(cb);
+    if let Some((clip_left, clip_top, clip_right, clip_bottom)) = clip {
+        x0 = x0.max(clip_left);
+        y0 = y0.max(clip_top);
+        x1 = x1.min(clip_right);
+        y1 = y1.min(clip_bottom);
     }
     if x1 <= x0 || y1 <= y0 {
         return None;
@@ -448,11 +452,11 @@ pub(crate) fn read_text_chars(
         let text = read_utf16_lossy(engine, ptr, count_us)?;
         Ok(text.chars().map(u32::from).collect())
     } else {
-        let bytes = read_guest_ansi_bytes(engine, ptr, count_us)?;
+        let ansi_bytes = read_guest_ansi_bytes(engine, ptr, count_us)?;
         // UTF-8-first like the other A-string readers, so a multi-byte
         // UTF-8 literal rasterizes as one glyph per char, not one glyph
         // per byte (which rendered `—` as `â€"`).
-        Ok(crate::vfs::decode_ansi_utf8_first(&bytes)
+        Ok(crate::vfs::decode_ansi_utf8_first(&ansi_bytes)
             .chars()
             .map(u32::from)
             .collect())
@@ -475,10 +479,7 @@ fn handle_text_out_impl(
     let y = low_i32(read_arg(engine, ArgReg::R8, api_name)?, api_name)?;
     let text_va = read_arg(engine, ArgReg::R9, api_name)?;
     // `cchString` is the 5th argument — first stack slot.
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let cch = read_u32(engine, checked_address(rsp, 0x28, "cchString"))
+    let cch = low_u32(arg(engine, 4)?, "cchString")
         .with_context(|| format!("failed to read {api_name} cchString"))?;
 
     if cch != 0 {
@@ -489,7 +490,7 @@ fn handle_text_out_impl(
             // below can coexist; `with_font_engine` puts it back when the
             // render is done.
             let rendered: Result<()> = state.with_font_engine(|state, font_engine| {
-                let resolved = dc_resolved_font(state, hdc, font_engine);
+                let resolved = resolve_dc_font(state, hdc, font_engine);
                 if let Some((key, resolved)) = resolved {
                     match resolve_text_target(state, hdc) {
                         Some(ResolvedTextTarget {
@@ -550,15 +551,9 @@ pub fn handle_ext_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let y = low_i32(read_arg(engine, ArgReg::R8, "ExtTextOutW")?, "ExtTextOutW")?;
     let options_raw = read_arg(engine, ArgReg::R9, "ExtTextOutW")?;
     let options = low_u32(options_raw, "ExtTextOutW options")?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for ExtTextOutW")?;
-    let rect_va = read_u64(engine, checked_address(rsp, 0x28, "lprect"))
-        .context("failed to read ExtTextOutW lprect")?;
-    let text_va = read_u64(engine, checked_address(rsp, 0x30, "lpString"))
-        .context("failed to read ExtTextOutW lpString")?;
-    let cch = read_u32(engine, checked_address(rsp, 0x38, "cch"))
-        .context("failed to read ExtTextOutW cch")?;
+    let rect_va = arg(engine, 4).context("failed to read ExtTextOutW lprect")?;
+    let text_va = arg(engine, 5).context("failed to read ExtTextOutW lpString")?;
+    let cch = low_u32(arg(engine, 6)?, "cch").context("failed to read ExtTextOutW cch")?;
 
     let mut clip = None;
     if options & (ETO_OPAQUE | ETO_CLIPPED) != 0 && rect_va != 0 {
@@ -576,13 +571,17 @@ pub fn handle_ext_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
                 // The fill is clipped to the surface dims inside `fill_rect`;
                 // mirror that clip so the marked rect is the exact written
                 // region (over-marking is safe, under-marking corrupts).
-                let (tw, th) = target.dimensions();
-                let tw_i = i32::try_from(tw).unwrap_or(i32::MAX);
-                let th_i = i32::try_from(th).unwrap_or(i32::MAX);
+                let (target_w, target_h) = target.dimensions();
+                let target_w_i = i32::try_from(target_w).unwrap_or(i32::MAX);
+                let target_h_i = i32::try_from(target_h).unwrap_or(i32::MAX);
                 let x0 = left.max(0);
                 let y0 = top.max(0);
-                let x1 = left.saturating_add(right.saturating_sub(left)).min(tw_i);
-                let y1 = top.saturating_add(bottom.saturating_sub(top)).min(th_i);
+                let x1 = left
+                    .saturating_add(right.saturating_sub(left))
+                    .min(target_w_i);
+                let y1 = top
+                    .saturating_add(bottom.saturating_sub(top))
+                    .min(target_h_i);
                 fill_rect(
                     engine,
                     &mut target,
@@ -614,7 +613,7 @@ pub fn handle_ext_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         let attrs = dc_text_attrs(state, hdc);
         if !chars.is_empty() {
             let rendered: Result<()> = state.with_font_engine(|state, font_engine| {
-                let resolved = dc_resolved_font(state, hdc, font_engine);
+                let resolved = resolve_dc_font(state, hdc, font_engine);
                 if let Some((key, resolved)) = resolved {
                     match resolve_text_target(state, hdc) {
                         Some(ResolvedTextTarget {
@@ -667,10 +666,7 @@ fn handle_draw_text_impl(
     let cch_raw = read_arg(engine, ArgReg::R8, api_name)?;
     let rect_va = read_arg(engine, ArgReg::R9, api_name)?;
     // `format` is the 5th argument — first stack slot.
-    let rsp = engine
-        .read_rsp()
-        .with_context(|| format!("failed to read RSP for {api_name}"))?;
-    let format = read_u32(engine, checked_address(rsp, 0x28, "format"))
+    let format = low_u32(arg(engine, 4)?, "format")
         .with_context(|| format!("failed to read {api_name} format"))?;
 
     let return_value = if rect_va != 0 {
@@ -691,7 +687,7 @@ fn handle_draw_text_impl(
 
         let attrs = dc_text_attrs(state, hdc);
         let (line_h, text_w) = state.with_font_engine(|state, font_engine| {
-            let resolved_font = dc_resolved_font(state, hdc, font_engine);
+            let resolved_font = resolve_dc_font(state, hdc, font_engine);
             match &resolved_font {
                 Some((key, resolved)) => {
                     // One advance pass over the raw code points: no per-char
@@ -739,7 +735,7 @@ fn handle_draw_text_impl(
             };
             if !chars.is_empty() {
                 let rendered: Result<()> = state.with_font_engine(|state, font_engine| {
-                    if let Some((key, resolved)) = dc_resolved_font(state, hdc, font_engine) {
+                    if let Some((key, resolved)) = resolve_dc_font(state, hdc, font_engine) {
                         match resolve_text_target(state, hdc) {
                             Some(ResolvedTextTarget {
                                 mut target,
@@ -851,21 +847,21 @@ mod tests {
     use super::{blend_pixel, blend_row_dib, blend_row_surface, clip_run_band, handle_text_out_w};
     use crate::gdi32::IRect;
 
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     use std::sync::{Arc, Mutex};
 
     use crate::handles::Hdc;
     use crate::present::MessageQueue;
     use crate::sync_obj::SyncState;
+    use crate::test_support::{test_engine, test_environment};
     use crate::thread::ThreadState;
     use crate::vfs::VolumeConfig;
     use crate::{
         DllStateMap, FileIoState, GuestStdinMode, HandlerContext, HeapState, KernelState,
-        ModuleState, ProcessState, WinApiEnvironment, WinApiState,
+        ModuleState, ProcessState, WinApiState,
     };
 
-    const STACK_VA: u64 = 0x100_0000;
     const STACK_TOP: u64 = 0x100_FF00;
 
     /// The dirty rect for a window-DC text run must equal the run's clipped
@@ -944,17 +940,19 @@ mod tests {
                 blend_pixel(dst, fg, alpha)
             }
         };
-        let mut state = 0x5EED_0DD5_u32;
-        let lcg = |s: &mut u32| -> u32 {
-            *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *s
+        let mut seed = 0x5EED_0DD5_u32;
+        let lcg = |seed: &mut u32| -> u32 {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *seed
         };
         for _ in 0..2000 {
-            let n = usize::try_from(lcg(&mut state) % 129).unwrap_or(0);
-            let fg = lcg(&mut state) & 0x00FF_FFFF;
-            let mut dst: Vec<u32> = (0..n).map(|_| lcg(&mut state) & 0x00FF_FFFF).collect();
-            let mut alphas: Vec<u8> = (0..n)
-                .map(|_| u8::try_from(lcg(&mut state) & 0xFF).unwrap_or(0))
+            let pixel_count = usize::try_from(lcg(&mut seed) % 129).unwrap_or(0);
+            let fg = lcg(&mut seed) & 0x00FF_FFFF;
+            let mut dst: Vec<u32> = (0..pixel_count)
+                .map(|_| lcg(&mut seed) & 0x00FF_FFFF)
+                .collect();
+            let mut alphas: Vec<u8> = (0..pixel_count)
+                .map(|_| u8::try_from(lcg(&mut seed) & 0xFF).unwrap_or(0))
                 .collect();
             // Pin the boundary alphas into every row.
             if let Some(slot) = alphas.first_mut() {
@@ -963,12 +961,15 @@ mod tests {
             if let Some(slot) = alphas.get_mut(1) {
                 *slot = 255;
             }
-            let mut want = dst.clone();
+            let mut expected = dst.clone();
             for (i, &alpha) in alphas.iter().enumerate() {
-                want[i] = reference(want[i], fg, alpha);
+                expected[i] = reference(expected[i], fg, alpha);
             }
             blend_row_surface(&mut dst, fg, &alphas);
-            assert_eq!(dst, want, "surface blend diverged from scalar reference");
+            assert_eq!(
+                dst, expected,
+                "surface blend diverged from scalar reference"
+            );
         }
     }
 
@@ -977,9 +978,9 @@ mod tests {
     /// alphas, including the 0/255 boundaries.
     #[test]
     fn dib_blend_rows_match_scalar_reference() {
-        let lcg = |s: &mut u32| -> u32 {
-            *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *s
+        let lcg = |seed: &mut u32| -> u32 {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *seed
         };
         // The original write_row Dib semantics per 4-byte BGRA slot.
         let reference = |slot: &[u8], fg: u32, alpha: u8| -> [u8; 4] {
@@ -991,15 +992,15 @@ mod tests {
             let [b, g, r, _] = blended.to_le_bytes();
             [b, g, r, 0xFF]
         };
-        let mut state = 0xD1B_5EED_u32;
+        let mut seed = 0xD1B_5EED_u32;
         for _ in 0..2000 {
-            let n = usize::try_from(lcg(&mut state) % 129).unwrap_or(0);
-            let fg = lcg(&mut state) & 0x00FF_FFFF;
-            let mut buf: Vec<u8> = (0..n.saturating_mul(4))
-                .map(|_| u8::try_from(lcg(&mut state) & 0xFF).unwrap_or(0))
+            let pixel_count = usize::try_from(lcg(&mut seed) % 129).unwrap_or(0);
+            let fg = lcg(&mut seed) & 0x00FF_FFFF;
+            let mut buf: Vec<u8> = (0..pixel_count.saturating_mul(4))
+                .map(|_| u8::try_from(lcg(&mut seed) & 0xFF).unwrap_or(0))
                 .collect();
-            let mut alphas: Vec<u8> = (0..n)
-                .map(|_| u8::try_from(lcg(&mut state) & 0xFF).unwrap_or(0))
+            let mut alphas: Vec<u8> = (0..pixel_count)
+                .map(|_| u8::try_from(lcg(&mut seed) & 0xFF).unwrap_or(0))
                 .collect();
             if let Some(slot) = alphas.first_mut() {
                 *slot = 0;
@@ -1007,14 +1008,19 @@ mod tests {
             if let Some(slot) = alphas.get_mut(1) {
                 *slot = 255;
             }
-            let mut want = buf.clone();
+            let mut expected = buf.clone();
             for (i, &alpha) in alphas.iter().enumerate() {
-                let off = i.saturating_mul(4);
-                let out = reference(&want[off..off.saturating_add(4)], fg, alpha);
-                want[off..off.saturating_add(4)].copy_from_slice(&out);
+                let byte_offset = i.saturating_mul(4);
+                let blended_bytes = reference(
+                    &expected[byte_offset..byte_offset.saturating_add(4)],
+                    fg,
+                    alpha,
+                );
+                expected[byte_offset..byte_offset.saturating_add(4)]
+                    .copy_from_slice(&blended_bytes);
             }
             blend_row_dib(&mut buf, fg, &alphas);
-            assert_eq!(buf, want, "DIB blend diverged from scalar reference");
+            assert_eq!(buf, expected, "DIB blend diverged from scalar reference");
         }
     }
 
@@ -1022,20 +1028,6 @@ mod tests {
     // The print arm drives the real handlers — CreateDCW → StartDocW →
     // StartPage → TextOutW — and asserts the rasterized glyphs land in the
     // job's active PageCanvas. Scaffolding mirrors the print.rs test module.
-
-    /// Minimal engine: maps guest pages and a stack with a valid return
-    /// address (`return_from_win64_api` pops it).
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, 0x1_0000, RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
 
     fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
         cpu.write_rcx(rcx).ok();
@@ -1060,25 +1052,13 @@ mod tests {
             .expect("write u64");
     }
 
-    fn write_utf16(cpu: &mut IcedCpu, addr: u64, s: &str) {
+    fn write_utf16(cpu: &mut IcedCpu, addr: u64, text: &str) {
         let mut bytes = Vec::new();
-        for unit in s.encode_utf16() {
+        for unit in text.encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
         bytes.extend_from_slice(&0_u16.to_le_bytes());
         cpu.mem_write(addr, &bytes).expect("write utf16 string");
-    }
-
-    fn test_environment() -> WinApiEnvironment {
-        WinApiEnvironment {
-            image_base: 0,
-            command_line_a_ptr: 0,
-            command_line_w_ptr: 0,
-            environment_strings_w_ptr: 0,
-            module_file_name_a_ptr: 0,
-            module_file_name_w_ptr: 0,
-            process_heap_handle: 0,
-        }
     }
 
     /// Minimal state: the print + text handlers only touch the GDI slot
@@ -1115,8 +1095,6 @@ mod tests {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                ucrt_files: ahash::HashMap::default(),
-                ucrt_next_file_va: 0x0000_0000_6900_0000,
                 cached_streams: ahash::HashMap::default(),
             },
             process: ProcessState {
@@ -1138,6 +1116,7 @@ mod tests {
                 threads: ThreadState::primary(),
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::default(),
+                wine_dbg_prefix: ahash::HashMap::default(),
             },
             dll_states: DllStateMap::new(),
             message_queue: Arc::new(Mutex::new(MessageQueue::default())),
@@ -1149,6 +1128,7 @@ mod tests {
                     crate::dll_loader::REAL_MODULE_HANDLE_BASE,
                 ),
                 host_exports: ahash::HashMap::default(),
+                lifecycle: Default::default(),
             },
         }
     }
@@ -1239,7 +1219,7 @@ mod tests {
     /// yields 0; each strike/underline stroke yields 1.
     fn solid_row_count(state: &mut WinApiState, hdc: u64, x: i32, y: i32, text: &str) -> usize {
         let (advance, line_height) = state.with_font_engine(|state, font_engine| {
-            let (key, resolved) = crate::gdi32::state::dc_resolved_font(state, hdc, font_engine)
+            let (key, resolved) = crate::gdi32::state::resolve_dc_font(state, hdc, font_engine)
                 .expect("the DC's font resolves");
             let advance = font_engine.text_advance(&resolved, &key, text, text.chars().count());
             (advance, resolved.line_height())
@@ -1252,23 +1232,23 @@ mod tests {
         let x_us = usize::try_from(x).unwrap_or(0);
         let adv_us = usize::try_from(advance).unwrap_or(0);
         let width_us = usize::try_from(canvas.width).unwrap_or(0);
-        let mut count = 0_usize;
+        let mut solid_rows = 0_usize;
         for row in y..y.saturating_add(line_height) {
             if row < 0 {
                 continue;
             }
             let row_idx = usize::try_from(row).unwrap_or(0);
-            let start = row_idx.saturating_mul(width_us).saturating_add(x_us);
-            let run = &canvas.pixels[start..start.saturating_add(adv_us)];
+            let row_start = row_idx.saturating_mul(width_us).saturating_add(x_us);
+            let run = &canvas.pixels[row_start..row_start.saturating_add(adv_us)];
             if run.iter().all(|&p| p != 0x00FF_FFFF) {
-                count = count.saturating_add(1);
+                solid_rows = solid_rows.saturating_add(1);
             }
         }
-        count
+        solid_rows
     }
 
     /// LIVE-symptom repro: ChooseFontW toggling Strikeout/Underline writes
-    /// the LOGFONT flags (the comdlg32 write-back tests prove that seam), but
+    /// the LOGFONT flags (the GDI font-selection tests prove that seam), but
     /// the drawn text showed NO effect. The broken seam is the render path:
     /// CreateFontIndirectW must capture `lfUnderline`/`lfStrikeOut` into the
     /// font record, the FontKey must carry them, and the rasterizer must
@@ -1363,7 +1343,7 @@ mod tests {
         // resolved font's metrics exactly as the rasterizer positions them —
         // must be solid ink across the run's whole advance.
         let (strike_top, underline_top, advance) = state.with_font_engine(|state, font_engine| {
-            let (key, resolved) = crate::gdi32::state::dc_resolved_font(state, hdc, font_engine)
+            let (key, resolved) = crate::gdi32::state::resolve_dc_font(state, hdc, font_engine)
                 .expect("effect font resolves");
             let baseline = 400_i32.saturating_add(super::round_i32(resolved.ascent));
             let advance = font_engine.text_advance(&resolved, &key, "Hello print", 11);

@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 
 /// The stub's single pixel-format index (`wglChoosePixelFormat` / describe).
 const STUB_PIXEL_FORMAT: u32 = 1;
@@ -69,6 +69,10 @@ pub(super) fn handle_wgl_make_current(ctx: &mut HandlerContext<'_>) -> Result<Wi
             && let Some(resolved) = crate::gdi32::resolve_dest_info(state, hdc)
         {
             render::gl_ensure_framebuffer(gl_ctx, resolved.width, resolved.height);
+            // A GL context is now current on this window's DC, so the window is
+            // GPU-class: the host may present it on the GPU (the frame itself
+            // still comes from the CPU rasterizer).
+            state.mark_gpu_class(resolved.hwnd);
         }
     }
     ctx.finish(1)
@@ -210,8 +214,8 @@ pub(crate) fn handle_wgl_swap_buffers(ctx: &mut HandlerContext<'_>) -> Result<Wi
     // Take the pooled surface Vec out (pointer move, no copy), hand its
     // mutable slice to the GL present as render target, then restore it.
     let (logical_w, h, padded_w) = {
-        let s = state.surface(hwnd).expect("surface ensured");
-        (s.width, s.height, s.stride)
+        let surface = state.surface(hwnd).expect("surface ensured");
+        (surface.width, surface.height, surface.stride)
     };
     let mut pooled = std::mem::take(&mut state.surface_mut(hwnd).expect("surface ensured").pixels);
     let did_blit = with_current_gl(|gl_ctx| {

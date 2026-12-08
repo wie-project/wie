@@ -149,12 +149,12 @@ impl ThreadState {
         if self.next_tid == 0 {
             self.next_tid = FIRST_WORKER_TID;
         }
-        let mut gt = GuestThread::with_tid(tid);
+        let mut guest_thread = GuestThread::with_tid(tid);
         let need = usize::try_from(self.tls_index_count).unwrap_or(0);
-        if gt.tls_values.len() < need {
-            gt.tls_values.resize(need, 0);
+        if guest_thread.tls_values.len() < need {
+            guest_thread.tls_values.resize(need, 0);
         }
-        self.by_tid.insert(tid, gt);
+        self.by_tid.insert(tid, guest_thread);
         tid
     }
 
@@ -175,13 +175,13 @@ impl ThreadState {
     /// Load `tid` into `active` (before running that guest thread).
     pub fn activate(&mut self, tid: u32) {
         self.save_active();
-        if let Some(gt) = self.by_tid.get(&tid).cloned() {
-            self.active = gt;
+        if let Some(guest_thread) = self.by_tid.get(&tid).cloned() {
+            self.active = guest_thread;
         } else {
-            let mut gt = GuestThread::with_tid(tid);
+            let mut guest_thread = GuestThread::with_tid(tid);
             let need = usize::try_from(self.tls_index_count).unwrap_or(0);
-            gt.tls_values.resize(need, 0);
-            self.active = gt;
+            guest_thread.tls_values.resize(need, 0);
+            self.active = guest_thread;
         }
         self.grow_active_tls_to_process_count();
     }

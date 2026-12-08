@@ -3,7 +3,7 @@
 //! Manages per-window compositing surfaces and frame publishing so
 //! CreateDIBSection → SelectObject → BitBlt actually renders pixels.
 
-use ahash::HashMapExt;
+use ahash::{HashMapExt, HashSetExt};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,9 +85,9 @@ pub(crate) fn spawn_render_thread(
             body();
         });
     match spawned {
-        Ok(join) => {
+        Ok(join_handle) => {
             RENDER_THREADS_SPAWNED.fetch_add(1, Ordering::Relaxed);
-            Some(join)
+            Some(join_handle)
         }
         Err(_refused) => {
             RENDER_THREADS_LIVE.fetch_sub(1, Ordering::Relaxed);
@@ -112,17 +112,12 @@ pub(crate) const DEFAULT_BACKGROUND_COLOR: u32 = 0x00FF_FFFF;
 
 /// The row pitch (in pixels) of a surface of logical `width`.
 ///
-/// It is exactly `width`. ADR-0001 padded it to a 64-pixel multiple so that
-/// `stride * 4` would be a multiple of wgpu's `COPY_BYTES_PER_ROW_ALIGNMENT`
-/// (256) and the presenter could borrow the pixel buffer for
-/// `Queue::write_texture`. That premise does not hold: `write_texture` requires
-/// no such alignment (`wgpu-core-30.0.0/src/device/queue.rs:888-895`, "alignment
-/// not required for buffer offset or bytes per row"), and on Metal
-/// `buffer_copy_pitch` is 4 (`wgpu-hal-30.0.0/src/metal/adapter.rs:1498`). The
-/// presenter now borrows at the frame's own pitch, so padding bought nothing
-/// and cost: every tight-stride row copy in the blit, stream and GL present
-/// paths only runs when `stride != width`. The `WIE_SURFACE_PAD` knob is gone
-/// with the premise.
+/// It is exactly `width`. ADR-0001 padded it to a 64-pixel multiple so a
+/// texture upload would be aligned; no consumer needs that alignment (a Metal
+/// texture upload takes the frame's own pitch), so padding bought nothing and
+/// cost: every tight-stride row copy in the blit, stream and GL present paths
+/// only runs when `stride != width`. The `WIE_SURFACE_PAD` knob is gone with the
+/// premise.
 #[must_use]
 pub fn surface_stride(width: u32) -> u32 {
     width
@@ -142,6 +137,9 @@ pub struct SurfaceFrame {
     /// Pixel height.
     pub height: u32,
     /// 0RGB pixel data, top-down, `stride * height` words (padding included).
+    ///
+    /// EMPTY when [`Self::gpu`] carries the frame: a GPU frame has no CPU copy
+    /// until a consumer asks for one ([`Self::cpu_pixels`]).
     pub pixels: Arc<Vec<u32>>,
     /// 0RGB background color of the owning window, recorded by the erase
     /// machinery (the class-brush color; `COLOR_WINDOW`-white by default).
@@ -169,6 +167,15 @@ pub struct SurfaceFrame {
     /// forces them to keep the previous Arc alive as a reference, which pins a
     /// full frame buffer and defeats the zero-copy hand-back.
     pub generation: u64,
+    /// The GPU texture holding this frame, when a GPU-class renderer drew it.
+    ///
+    /// `None` on every CPU path, where [`Self::pixels`] carries the frame. When
+    /// set, the pixels live in an offscreen render target (`wie_winapi::gpu`)
+    /// at the renderer's own resolution and the host presenter blits the
+    /// texture straight to the drawable — no CPU readback, no upload. A
+    /// consumer that needs bytes calls [`Self::cpu_pixels`], which reads the
+    /// texture back once per render.
+    pub gpu: Option<Arc<crate::gpu::RenderTarget>>,
 }
 
 impl SurfaceFrame {
@@ -181,11 +188,30 @@ impl SurfaceFrame {
             return None;
         }
         let stride = usize::try_from(self.stride).unwrap_or(0);
-        let idx = usize::try_from(y)
+        let pixel_index = usize::try_from(y)
             .unwrap_or(0)
             .saturating_mul(stride)
             .saturating_add(usize::try_from(x).unwrap_or(0));
-        self.pixels.get(idx).copied()
+        self.pixels.get(pixel_index).copied()
+    }
+
+    /// This frame's pixels as a CPU buffer, reading a GPU frame back.
+    ///
+    /// The consumers that genuinely need bytes — the Core Animation presenter,
+    /// `--screenshot`, the frame-capture hash — call this; the layer presenter
+    /// takes [`Self::gpu`]'s surface and never does. A CPU frame is one
+    /// refcount bump. A GPU frame reads its texture back once per render (the
+    /// result is cached on the target), so two consumers in one redraw share
+    /// one readback instead of two.
+    ///
+    /// An empty buffer when the readback itself failed (it is logged) — the
+    /// caller then writes/skips rather than treating a black frame as content.
+    #[must_use]
+    pub fn cpu_pixels(&self) -> Arc<Vec<u32>> {
+        match &self.gpu {
+            Some(target) => target.readback().unwrap_or_default(),
+            None => Arc::clone(&self.pixels),
+        }
     }
 }
 
@@ -226,6 +252,17 @@ pub struct WindowSurface {
 /// Registered by the GUI presenter via `GuestHandle::set_message_box_bridge`;
 /// invoked by the `MessageBoxA/W` handlers on the guest thread.
 pub type MessageBoxBridge = Box<dyn Fn(&str, &str, u32) -> i32 + Send>;
+
+/// Host file-panel callback: `(request)` -> the pick (`None` = cancel).
+///
+/// Registered by the GUI presenter via
+/// `GuestHandle::set_file_dialog_bridge`; invoked by the `comdlg32`
+/// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` handlers on the guest thread,
+/// which park until the panel is dismissed — dialog semantics, the same seam
+/// as [`MessageBoxBridge`]. The request is a plain-data payload so the host
+/// callback shape, not the emulator, decides what a panel needs.
+pub type FileDialogBridge =
+    Box<dyn Fn(&crate::state::FileDialogRequest) -> Option<crate::state::FileDialogPick> + Send>;
 
 /// Monotonic per-top-level content fingerprint for the pull-based repaint
 /// latch: bumped by [`PresentState::request_paint`] on every visible-state
@@ -336,6 +373,11 @@ struct ChannelInner {
     z_rev: u64,
     /// Mirror of `PresentState::windows_rev`.
     windows_rev: u64,
+    /// HWNDs the guest made GPU-class — a D3D9 device or a current WGL context
+    /// is bound to them (see [`PresentChannel::mark_gpu_class`]). Written by
+    /// the guest thread, read by the host presenter to pick that window's
+    /// present backend; dropped with the window.
+    gpu_class: ahash::HashSet<crate::handles::Hwnd>,
     /// Presenter-side present wall-time accumulators (written by the host
     /// presenter, read by the profile dump).
     present_ns: u128,
@@ -352,6 +394,7 @@ impl PresentChannel {
                 z_order: Vec::new(),
                 z_rev: 0,
                 windows_rev: 0,
+                gpu_class: ahash::HashSet::new(),
                 present_ns: 0,
                 present_ns_last: 0,
             }),
@@ -595,8 +638,8 @@ impl PresentChannel {
             self.first_frame_rev.fetch_add(1, Ordering::Release);
         }
         let prev_seq = self.published_seq.fetch_add(1, Ordering::Relaxed);
-        let taken = self.taken_seq.load(Ordering::Relaxed);
-        (prev, is_first_for_hwnd || taken >= prev_seq)
+        let taken_seq = self.taken_seq.load(Ordering::Relaxed);
+        (prev, is_first_for_hwnd || taken_seq >= prev_seq)
     }
 
     /// Whether at least one frame has been published for `hwnd`.
@@ -697,6 +740,33 @@ impl PresentChannel {
         self.lock_inner().windows_rev
     }
 
+    /// Mark `window` GPU-class: the guest bound a D3D9 device or a current WGL
+    /// context to it, so a host that can render on the GPU may move this
+    /// window's presenter there.
+    ///
+    /// Guest side, on the documented `WinApiState` → channel order. The set
+    /// lives on the channel rather than in [`PresentState`] for the reason
+    /// `spare_buffers` does: the host presenter is the only reader and must
+    /// never wait on the big lock a guest handler holds. Idempotent — a guest
+    /// that recreates its device re-marks the same window.
+    pub fn mark_gpu_class(&self, window: crate::handles::Hwnd) {
+        let mut inner = self.lock_inner();
+        inner.gpu_class.insert(window);
+    }
+
+    /// Drop `window`'s GPU-class mark — the window was destroyed, so the mark
+    /// must not outlive it (a later window could reuse the handle value).
+    pub(crate) fn clear_gpu_class(&self, window: crate::handles::Hwnd) {
+        let mut inner = self.lock_inner();
+        inner.gpu_class.remove(&window);
+    }
+
+    /// Whether [`Self::mark_gpu_class`] was called for `window`.
+    #[must_use]
+    pub fn is_gpu_class(&self, window: crate::handles::Hwnd) -> bool {
+        self.lock_inner().gpu_class.contains(&window)
+    }
+
     /// The mirrored z-order revision.
     #[must_use]
     pub fn z_rev(&self) -> u64 {
@@ -774,6 +844,17 @@ pub struct PresentState {
     /// console-echo + IDOK fallback so no guest ever hangs. Mirrors `wake`:
     /// the host stores the callback here and the winapi layer invokes it.
     pub message_box_bridge: Option<MessageBoxBridge>,
+    /// Optional host open/save file-panel bridge, registered by the GUI
+    /// presenter via `GuestHandle::set_file_dialog_bridge`.
+    ///
+    /// When set, the `comdlg32` file-dialog handlers hand it the parsed
+    /// `OPENFILENAME` (initial directory, default name, filters, multi-select)
+    /// and write its pick back into the guest struct. The bridge runs on the
+    /// guest thread and blocks until the native panel is dismissed. When unset
+    /// (headless runs, `trace`, a plain `run`) the handlers answer "cancelled"
+    /// — FALSE with `CommDlgExtendedError() == 0` — so no guest ever hangs on a
+    /// missing host panel.
+    pub file_dialog_bridge: Option<FileDialogBridge>,
     /// Signal for headless mode.
     pub(crate) record: Option<Box<SurfaceFrame>>,
     /// B9: number of published frames (frame timing enabled only).
@@ -810,7 +891,7 @@ pub struct PresentState {
     /// already unions every write, and the pixel buffer stays in the surface
     /// until the drain, so the published frame is byte-identical to the
     /// per-call publishes it replaces.
-    pub(crate) pending_publishes: std::collections::HashSet<crate::handles::Hwnd>,
+    pub(crate) pending_publishes: ahash::HashSet<crate::handles::Hwnd>,
     /// Monotonic fingerprint of the guest's top-level window SET: bumped on
     /// every create/destroy of a parentless window (see
     /// [`Self::register_top_level`] / [`Self::unregister_top_level`]).
@@ -853,6 +934,10 @@ impl std::fmt::Debug for PresentState {
                 "message_box_bridge_is_set",
                 &self.message_box_bridge.is_some(),
             )
+            .field(
+                "file_dialog_bridge_is_set",
+                &self.file_dialog_bridge.is_some(),
+            )
             .field("record_is_set", &self.record.is_some())
             .field("frames_published", &self.frames_published)
             .field("hand_back_unwrap", &self.hand_back_unwrap)
@@ -886,6 +971,7 @@ impl PresentState {
             wake: None,
             background_colors: ahash::HashMap::new(),
             message_box_bridge: None,
+            file_dialog_bridge: None,
             record: None,
             frames_published: 0,
             hand_back_unwrap: 0,
@@ -895,7 +981,7 @@ impl PresentState {
             publish_ns_last: 0,
             blit_copy_ns: 0,
             blit_copy_ns_last: 0,
-            pending_publishes: std::collections::HashSet::new(),
+            pending_publishes: ahash::HashSet::new(),
             windows_rev: 0,
             z_order: Vec::new(),
             z_rev: 0,
@@ -969,7 +1055,7 @@ impl PresentState {
         full_repaint: bool,
     ) {
         let stride = surface_stride(width);
-        let needed = usize::try_from(stride.checked_mul(height).unwrap_or(0)).unwrap_or(0);
+        let pixel_count = usize::try_from(stride.checked_mul(height).unwrap_or(0)).unwrap_or(0);
         // B1 double-buffer hand-back: a prior publish moved the painted buffer
         // into the published Arc, leaving the surface empty. Hand the buffer
         // back as the next paint base so the composite keeps accumulating
@@ -1025,23 +1111,23 @@ impl PresentState {
                     // irrelevant. The allocation still comes from the spare
                     // pool, so this stays zero-alloc.
                     if let Some(mut spare) = self.channel.take_spare(hwnd) {
-                        spare.resize(needed, 0);
+                        spare.resize(pixel_count, 0);
                         if !full_repaint {
                             let src = &shared[..];
-                            if let Some(dst) = spare.get_mut(0..src.len().min(needed)) {
+                            if let Some(dst) = spare.get_mut(0..src.len().min(pixel_count)) {
                                 dst.copy_from_slice(&src[..dst.len()]);
                             }
                         }
                         spare
                     } else if full_repaint {
                         self.hand_back_full_repaint = self.hand_back_full_repaint.saturating_add(1);
-                        vec![0u32; needed]
+                        vec![0u32; pixel_count]
                     } else {
                         self.hand_back_clone = self.hand_back_clone.saturating_add(1);
-                        if needed < 1024 * 1024 {
+                        if pixel_count < 1024 * 1024 {
                             shared.to_vec()
                         } else {
-                            vec![0u32; needed]
+                            vec![0u32; pixel_count]
                         }
                     }
                 }
@@ -1055,7 +1141,7 @@ impl PresentState {
             // new surface has no previous frame to hand back. The F2
             // erase-before-clear machinery repaints it before the first
             // publish, so the zeros never reach the host.
-            pixels: vec![0u32; needed],
+            pixels: vec![0u32; pixel_count],
             // A new surface's content is unknown — the whole frame uploads.
             dirty: None,
         });
@@ -1075,13 +1161,13 @@ impl PresentState {
             entry.width = width;
             entry.stride = stride;
             entry.height = height;
-            entry.pixels.resize(needed, 0);
+            entry.pixels.resize(pixel_count, 0);
             // Content is unknown at the new mapping — full upload.
             entry.dirty = None;
-        } else if entry.pixels.len() < needed {
+        } else if entry.pixels.len() < pixel_count {
             // Same dimensions but the buffer is too small (length normally
             // tracks width*height); grow zeroed — the new tail is unknown.
-            entry.pixels.resize(needed, 0);
+            entry.pixels.resize(pixel_count, 0);
             entry.dirty = None;
         }
     }
@@ -1204,11 +1290,11 @@ impl PresentState {
         // bottom-right) of the published frame.
         if self.generation.is_multiple_of(32) {
             let w = usize::try_from(width).unwrap_or(1).max(1);
-            let stride_us = usize::try_from(stride).unwrap_or(w).max(w);
+            let stride_pixels = usize::try_from(stride).unwrap_or(w).max(w);
             let h = usize::try_from(height).unwrap_or(1).max(1);
             let px = |x: usize, y: usize| -> u32 {
                 pixels
-                    .get(y.wrapping_mul(stride_us).wrapping_add(x))
+                    .get(y.wrapping_mul(stride_pixels).wrapping_add(x))
                     .copied()
                     .unwrap_or(0xDEAD_BEEF)
             };
@@ -1240,7 +1326,61 @@ impl PresentState {
             background_color,
             generation: self.generation,
             region,
+            gpu: None,
         };
+        self.emit_frame(hwnd, frame);
+    }
+
+    /// Publish a frame whose pixels live in a GPU render target.
+    ///
+    /// The GPU counterpart of [`Self::publish`]: the frame carries the texture
+    /// and an EMPTY pixel buffer, and everything else — the generation, the
+    /// record slot, the channel mirror, the wake gate, the window's background
+    /// colour — is the same path, which is what keeps the presenter's
+    /// per-window skip, the capture hash and the readback consumers working
+    /// unchanged. The renderer's resolution is the frame's, so the presenter
+    /// nearest-scales it into the window exactly as it does a CPU frame that
+    /// was stretched into the surface.
+    ///
+    /// Called from the D3D9 `Present` handler under `WIE_D3D9=gpu`; a GPU-class
+    /// renderer that never presents publishes nothing, the same as a CPU one.
+    pub(crate) fn publish_gpu_frame(
+        &mut self,
+        hwnd: crate::handles::Hwnd,
+        target: Arc<crate::gpu::RenderTarget>,
+    ) {
+        let background_color = self
+            .background_colors
+            .get(&hwnd)
+            .copied()
+            .unwrap_or(DEFAULT_BACKGROUND_COLOR);
+        self.generation = self.generation.wrapping_add(1);
+        tracing::debug!(
+            target: "wiegui",
+            hwnd = hwnd.as_u64(),
+            width = target.width(),
+            height = target.height(),
+            generation = self.generation,
+            "gpu frame published"
+        );
+        let frame = SurfaceFrame {
+            width: target.width(),
+            stride: target.width(),
+            height: target.height(),
+            pixels: Arc::new(Vec::new()),
+            background_color,
+            generation: self.generation,
+            region: None,
+            gpu: Some(target),
+        };
+        self.emit_frame(hwnd, frame);
+    }
+
+    /// Hand `frame` to every consumer of a published frame: the record slot,
+    /// the published map (the zero-copy hand-back source) and the host channel,
+    /// then fire the wake when the gate allows it. Shared by the CPU and GPU
+    /// publish paths so the two can never diverge on wake semantics.
+    fn emit_frame(&mut self, hwnd: crate::handles::Hwnd, frame: SurfaceFrame) {
         if let Some(record) = self.record.as_mut() {
             // The record slot holds the most recent frame only and is
             // overwritten on every publish; it is never mutated or read by the
@@ -1257,10 +1397,14 @@ impl PresentState {
         let old = self.published.insert(hwnd, frame);
         // Reclaim the previous published buffer if the host has released it —
         // a spare for the next `ensure_surface` so the hand-back never clones.
+        // A GPU frame's buffer is empty, so `try_unwrap` takes the (empty) Vec
+        // and the spare pool sees a zero-length buffer, which `ensure_surface`
+        // resizes on first use.
         if let Some(old_frame) = old
-            && let Ok(vec) = Arc::try_unwrap(old_frame.pixels)
+            && let Ok(reclaimed_pixels) = Arc::try_unwrap(old_frame.pixels)
+            && !reclaimed_pixels.is_empty()
         {
-            self.channel.store_spare(hwnd, vec);
+            self.channel.store_spare(hwnd, reclaimed_pixels);
         }
         // Mirror the frame into the host channel (latest-wins slot) and decide
         // the wake. The gate fires only when the host has drained every
@@ -1271,9 +1415,10 @@ impl PresentState {
         // fresh frame.
         let (old_slot, should_wake) = self.channel.publish_frame(hwnd, channel_frame);
         if let Some(old_slot) = old_slot
-            && let Ok(vec) = Arc::try_unwrap(old_slot.pixels)
+            && let Ok(reclaimed_pixels) = Arc::try_unwrap(old_slot.pixels)
+            && !reclaimed_pixels.is_empty()
         {
-            self.channel.store_spare(hwnd, vec);
+            self.channel.store_spare(hwnd, reclaimed_pixels);
         }
         if should_wake && let Some(wake) = &self.wake {
             wake();
@@ -1366,6 +1511,20 @@ impl PresentState {
             .sync_z(self.z_rev, &self.z_order, self.windows_rev);
     }
 
+    /// Mark `hwnd` GPU-class: the guest bound a D3D9 device or a current WGL
+    /// context to it.
+    ///
+    /// This is the signal the host presenter selects on — a window with a GPU
+    /// client is the one whose frames a GPU presenter should carry. The mark
+    /// itself changes nothing about the CPU frame path (the device and GL
+    /// renderers still rasterize as they did); it only travels to the host
+    /// through the [`PresentChannel`] mirror, so the presenter can read it
+    /// without the big lock. Called by `d3d9::handle_create_device` and
+    /// `opengl32_wgl::handle_wgl_make_current`.
+    pub fn mark_gpu_class(&mut self, hwnd: crate::handles::Hwnd) {
+        self.channel.mark_gpu_class(hwnd);
+    }
+
     /// Register a newly created top-level window at the TOP of the z-order.
     ///
     /// Bumps BOTH revisions: the window-set revision (the presenter
@@ -1388,9 +1547,9 @@ impl PresentState {
     /// actually tracked. The guest `DestroyWindow` handler calls this for
     /// parentless windows at the same site it wakes the presenter.
     pub fn unregister_top_level(&mut self, hwnd: crate::handles::Hwnd) {
-        let len = self.z_order.len();
+        let old_len = self.z_order.len();
         self.z_order.retain(|h| *h != hwnd);
-        if self.z_order.len() != len {
+        if self.z_order.len() != old_len {
             self.z_rev = self.z_rev.wrapping_add(1);
         }
         self.windows_rev = self.windows_rev.wrapping_add(1);
@@ -1399,6 +1558,9 @@ impl PresentState {
         // surface) or leak its entries.
         self.revisions.content_rev.remove(&hwnd);
         self.revisions.last_published_rev.remove(&hwnd);
+        // The GPU-class mark belongs to the window's lifetime: a destroyed
+        // handle must not keep presenting on the GPU path.
+        self.channel.clear_gpu_class(hwnd);
         self.sync_channel_z();
     }
 

@@ -30,7 +30,7 @@ pub(crate) fn write_bmp<W: Write>(
     // `width * height` four-byte writes, i.e. 1 780 121 `write(2)` calls for a
     // 1710x1041 frame, because two of the three call sites hand this function a
     // raw `File` rather than a `BufWriter`. That was ~507 ms of a GUI launch
-    // spent outside the emulation session, and none of it in wgpu or Metal.
+    // spent outside the emulation session, and none of it in Metal.
     let mut out = Vec::with_capacity(usize::try_from(file_size).unwrap_or(0));
 
     // BITMAPFILEHEADER (14 bytes).
@@ -268,10 +268,10 @@ mod tests {
         for y in 0..h {
             let row = off_bits + y * w * 4;
             for x in 0..w {
-                let p = row + x * 4;
-                let b = u32::from(original[p]);
-                let g = u32::from(original[p + 1]);
-                let r = u32::from(original[p + 2]);
+                let pixel_off = row + x * 4;
+                let b = u32::from(original[pixel_off]);
+                let g = u32::from(original[pixel_off + 1]);
+                let r = u32::from(original[pixel_off + 2]);
                 pixels[(h - 1 - y) * w + x] = (r << 16) | (g << 8) | b;
             }
         }

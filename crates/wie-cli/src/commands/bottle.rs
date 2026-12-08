@@ -456,8 +456,8 @@ mod tests {
     /// The counter keeps the tag unique within this process; the shared RAII
     /// helper removes the dir on drop.
     fn temp_dir() -> crate::test_support::TempDir {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        crate::test_support::TempDir::new(&format!("bottle-test-{n}"))
+        let tag = COUNTER.fetch_add(1, Ordering::Relaxed);
+        crate::test_support::TempDir::new(&format!("bottle-test-{tag}"))
     }
 
     #[test]
@@ -576,6 +576,8 @@ mod tests {
     fn info_reports_path_and_size() {
         let dir = temp_dir();
         create(&dir, "apps").unwrap();
+        // A new bottle already holds the seeded guest DLLs.
+        let seeded = dir_size(&bottle_root(&dir, "apps"));
         // A 10-byte file inside drive_c, and a 20-byte file in a subdir.
         let drive_c = drive_c_dir(&bottle_root(&dir, "apps"));
         fs::write(drive_c.join("hello.txt"), b"0123456789").unwrap();
@@ -586,7 +588,7 @@ mod tests {
         )
         .unwrap();
         let root = bottle_root(&dir, "apps");
-        assert_eq!(dir_size(&root), 30);
+        assert_eq!(dir_size(&root), seeded + 30);
     }
 
     #[cfg(unix)]
@@ -595,13 +597,14 @@ mod tests {
         let dir = temp_dir();
         create(&dir, "links").unwrap();
         let root = bottle_root(&dir, "links");
+        let seeded = dir_size(&root);
         let real = root.join("real.txt");
         fs::write(&real, b"12345").unwrap();
         // A symlink to the file and a loop back to the bottle root itself:
         // neither may be followed (the loop would previously stack-overflow).
         std::os::unix::fs::symlink(&real, root.join("file-link")).unwrap();
         std::os::unix::fs::symlink(&root, root.join("root-loop")).unwrap();
-        assert_eq!(dir_size(&root), 5);
+        assert_eq!(dir_size(&root), seeded + 5);
     }
 
     #[test]

@@ -15,17 +15,17 @@ pub(crate) fn build_stub_data_page(display: wie_winapi::port::DisplayMetrics) ->
     let mut page = vec![0_u8; 0x500 + CWD_BLOB_SIZE];
     // Metrics
     for i in 0..METRICS_COUNT {
-        let v =
+        let metric_value =
             u32::try_from(fake_system_metric(u64::try_from(i).unwrap_or(0), &display)).unwrap_or(0);
         let off = i * 4;
-        page[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        page[off..off + 4].copy_from_slice(&metric_value.to_le_bytes());
     }
     // Colors at OFFSET_COLORS
     let color_base = OFFSET_COLORS as usize;
     for i in 0..COLOR_COUNT {
-        let v = fake_sys_color(i as u64) as u32;
+        let color_value = fake_sys_color(i as u64) as u32;
         let off = color_base + i * 4;
-        page[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        page[off..off + 4].copy_from_slice(&color_value.to_le_bytes());
     }
     // cwd blob starts empty (char_count = 0); session fills after process identity.
     page

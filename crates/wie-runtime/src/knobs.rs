@@ -3,7 +3,7 @@
 //! # Why this exists
 //!
 //! The knobs are **kill-switches for bisecting**, not configuration. See the
-//! "Environment knobs (full table)" section of `docs/RUNBOOK.md`: the workflow
+//! "Environment knobs (full table)" section of `RUNBOOK.md`: the workflow
 //! is "suspect the JIT → `WIE_CPU=iced`", "string helper looks wrong →
 //! `WIE_STRING_BULK=0`". That workflow needs the variables to be settable *from
 //! the shell, at any moment, with no recompile*, so they must stay ambient
@@ -16,7 +16,7 @@
 //! What this module *does* buy is greppability. Before it existed the complete
 //! read set was scattered across `memory.rs`, `mt_runtime.rs`, `guest_*.rs`,
 //! `session/init.rs`, `session/mod.rs` and `trace.rs`, each doing a bare
-//! `std::env::var` inline. `docs/RUNBOOK.md`'s knob table drifted as a result.
+//! `std::env::var` inline. `RUNBOOK.md`'s knob table drifted as a result.
 //! Now the set is one list, and `tests/runbook_knobs.rs` asserts the table
 //! against it.
 //!
@@ -104,8 +104,16 @@ pub(crate) fn api_journal_path() -> Option<&'static str> {
     None
 }
 
+/// `WIE_RUNTIME_PROFILE` — arm the runtime profile report (wall/CPU%, host
+/// stops, JIT counters, `mem_backend`).
+///
+/// Read **once**, during session construction in
+/// [`crate::session::RuntimeSession::from_init`], because arming the gate also
+/// calls `wie_winapi::present::set_frame_timing_enabled(true)`. Arming it later
+/// than that would leave the first frames untimed; arming it earlier is not
+/// possible without reading the variable before the session exists.
 pub(crate) fn runtime_profile() -> bool {
-    false
+    std::env::var_os("WIE_RUNTIME_PROFILE").is_some()
 }
 
 #[cfg(test)]

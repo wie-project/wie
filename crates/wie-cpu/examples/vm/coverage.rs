@@ -129,12 +129,11 @@ pub(crate) fn run(paths: &[String]) -> Result<(), String> {
     for (code, (count, example)) in &list {
         println!("{count:7}  {code:28} {example}");
     }
-    // x87 forms nothing runs: not fallbacks, but the next guests to crash.
-    let mut x87: Vec<_> = absent.iter().filter(|(c, _)| c.starts_with('F')).collect();
-    x87.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-    if !x87.is_empty() {
-        let list: Vec<String> = x87.iter().map(|(c, n)| format!("{c}={n}")).collect();
-        println!("x87 on no backend: {}", list.join(" "));
+    // Forms nothing runs: not fallbacks, but the next guests to crash.
+    let mut none: Vec<_> = absent.iter().collect();
+    none.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    for (code, count) in none {
+        println!("{count:7}  {code:28} (no backend)");
     }
     Ok(())
 }

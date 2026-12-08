@@ -4,11 +4,11 @@
 
 use super::class::find_window_mut;
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
+use crate::kernel32::low_u32;
 use crate::user32::{
-    Context, FAKE_WINDOW_HANDLE, HandlerContext, Result, WinApiHandlerResult, low_i32, read_u32,
-    read_u64,
+    Context, FAKE_WINDOW_HANDLE, HandlerContext, Result, WinApiHandlerResult, low_i32,
 };
+use crate::win64_args::{ArgReg, arg, read_arg};
 
 /// Handles `USER32.dll!MoveWindow`.
 pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -22,20 +22,8 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
     let width_raw = read_arg(engine, ArgReg::R9, "MoveWindow")?;
 
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for MoveWindow")?;
-
-    let height_arg_address = rsp
-        .checked_add(0x28)
-        .context("MoveWindow height argument address overflow")?;
-
-    let repaint_arg_address = rsp
-        .checked_add(0x30)
-        .context("MoveWindow repaint argument address overflow")?;
-
-    let height_raw = read_u64(engine, height_arg_address)?;
-    let repaint_raw = read_u64(engine, repaint_arg_address)?;
+    let height_raw = arg(engine, 4).context("failed to read MoveWindow height")?;
+    let repaint_raw = arg(engine, 5).context("failed to read MoveWindow repaint")?;
 
     let x = low_i32(x_raw, "MoveWindow x")?;
     let y = low_i32(y_raw, "MoveWindow y")?;
@@ -110,14 +98,9 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let _x = read_arg(engine, ArgReg::R8, "SetWindowPos")?;
     let _y = read_arg(engine, ArgReg::R9, "SetWindowPos")?;
 
-    // Remaining Win64 arguments are cx, cy and flags on the stack.
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for SetWindowPos")?;
-    let flags_address = rsp
-        .checked_add(0x38)
-        .context("SetWindowPos flags address overflow")?;
-    let flags = read_u32(engine, flags_address).context("failed to read SetWindowPos flags")?;
+    // cx, cy and flags spill to the stack; only flags is consulted.
+    let flags = low_u32(arg(engine, 6)?, "SetWindowPos flags")
+        .context("failed to read SetWindowPos flags")?;
 
     // SWP_NOZORDER (0x0004): the caller explicitly leaves the z-order alone.
     if flags & SWP_NOZORDER == 0 {

@@ -29,6 +29,8 @@
 // renaming would obscure the d3d9types.h source, so the lint is expected.
 #![expect(non_upper_case_globals)]
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 
 /// Version-tag for pixel shaders (`D3DPS_VERSION` tag bits).
@@ -279,6 +281,25 @@ pub struct ShaderRecord {
     pub bytecode: Vec<u32>,
     /// Tokenized form (parsed at `Create*Shader` time).
     pub parsed: ParsedShader,
+    /// The GPU translation, when `WIE_D3D9=gpu` armed it at `Create*Shader`
+    /// time (the `cpu` default leaves it `None` and pays nothing).
+    pub program: Option<ShaderProgram>,
+}
+
+/// One created shader's GPU translation.
+///
+/// The body is a self-contained WGSL section — a register-file struct plus the
+/// entry function — that `gpu::d3d9::wgsl` wraps in the fixed-function affixes.
+/// It depends on the bytecode alone, never on render state, which is why it is
+/// generated once here instead of per draw.
+#[derive(Debug, Clone)]
+pub struct ShaderProgram {
+    /// Content hash of the bytecode: the pipeline cache key (never 0, which
+    /// means "no shader bound").
+    pub hash: u64,
+    /// The translated WGSL, or why the GPU path cannot run this shader (the
+    /// device then falls back to the CPU renderer with one `WARN`).
+    pub body: Result<Arc<str>, &'static str>,
 }
 
 /// Register-file selector of one operand.
@@ -661,12 +682,14 @@ fn parse_instruction(_kind: ShaderKind, tokens: &[u32]) -> Result<(PsInstruction
     };
     // A predicated instruction carries the predicate operand ahead of its
     // normal dst/src operands.
-    let pred_operands = usize::from(predicated);
-    let total = payload_len
+    let predicate_token_count = usize::from(predicated);
+    let token_count = payload_len
         .checked_add(1)
-        .and_then(|t| t.checked_add(pred_operands))
+        .and_then(|t| t.checked_add(predicate_token_count))
         .context("instruction length overflow")?;
-    let payload = tokens.get(1..total).context("operand runs past bytecode")?;
+    let payload = tokens
+        .get(1..token_count)
+        .context("operand runs past bytecode")?;
 
     if predicated {
         let predicate = payload
@@ -680,9 +703,9 @@ fn parse_instruction(_kind: ShaderKind, tokens: &[u32]) -> Result<(PsInstruction
     }
 
     // Map to the executable op + validate structure.
-    let decode_operand = |idx: usize| -> Result<Operand> {
+    let decode_operand = |operand_index: usize| -> Result<Operand> {
         payload
-            .get(idx.saturating_add(pred_operands))
+            .get(operand_index.saturating_add(predicate_token_count))
             .copied()
             .map(parse_operand)
             .context("missing operand token")
@@ -807,7 +830,7 @@ fn parse_instruction(_kind: ShaderKind, tokens: &[u32]) -> Result<(PsInstruction
             predicated,
             end,
         },
-        total,
+        token_count,
     ))
 }
 
@@ -827,32 +850,33 @@ pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
     let mut constants = Vec::new();
     let mut bool_constants = Vec::new();
     let mut int_constants = Vec::new();
-    let mut pos = 1_usize;
+    let mut cursor = 1_usize;
     let mut saw_end = false;
-    while pos < bytecode.len() {
+    while cursor < bytecode.len() {
         let token = *bytecode
-            .get(pos)
+            .get(cursor)
             .context("instruction token past end of bytecode")?;
         let opcode = token & OPCODE_FIELD_MASK;
         if opcode == D3DSIO_COMMENT {
-            let payload =
+            let comment_token_count =
                 usize::try_from((token & COMMENTSIZE_FIELD_MASK) >> COMMENTSIZE_FIELD_SHIFT)
                     .context("comment size does not fit usize")?;
-            pos = pos
+            cursor = cursor
                 .checked_add(1)
-                .and_then(|p| p.checked_add(payload))
+                .and_then(|p| p.checked_add(comment_token_count))
                 .context("comment payload past end of bytecode")?;
             continue;
         }
-        let (instr, consumed) = parse_instruction(kind, bytecode.get(pos..).unwrap_or(&[]))?;
+        let (instr, consumed) = parse_instruction(kind, bytecode.get(cursor..).unwrap_or(&[]))?;
         if let PsOp::Def = instr.op {
             let dst = instr.dst.context("def instruction missing destination")?;
             // The four float DWORDs sit right after the operand token.
             let value = bytecode
                 .get(
-                    pos.checked_add(2)
+                    cursor
+                        .checked_add(2)
                         .context("def float payload start overflow")?
-                        ..pos
+                        ..cursor
                             .checked_add(6)
                             .context("def float payload end overflow")?,
                 )
@@ -866,7 +890,11 @@ pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
             let dst = instr.dst.context("defb instruction missing destination")?;
             // A defb carries one boolean DWORD (TRUE/FALSE) after the operand.
             let value = bytecode
-                .get(pos.checked_add(2).context("defb payload start overflow")?)
+                .get(
+                    cursor
+                        .checked_add(2)
+                        .context("defb payload start overflow")?,
+                )
                 .copied()
                 .context("defb boolean payload missing")?;
             bool_constants.push((u32::from(dst.reg_num), value != 0));
@@ -875,7 +903,11 @@ pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
             let dst = instr.dst.context("defi instruction missing destination")?;
             // A defi carries one signed-int DWORD after the operand.
             let value = bytecode
-                .get(pos.checked_add(2).context("defi payload start overflow")?)
+                .get(
+                    cursor
+                        .checked_add(2)
+                        .context("defi payload start overflow")?,
+                )
                 .copied()
                 .context("defi int payload missing")?;
             int_constants.push((
@@ -885,7 +917,7 @@ pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
         }
         saw_end = instr.end;
         instructions.push(instr);
-        pos = pos
+        cursor = cursor
             .checked_add(consumed)
             .context("instruction stream position overflow")?;
         if saw_end {
@@ -1000,21 +1032,21 @@ mod tests {
             | (0x03u32 << (16 + 2))  // out.y <- in.w
             | (0x02u32 << (16 + 4))  // out.z <- in.z
             | (0x03u32 << (16 + 6)); // out.w <- in.w
-        let op = parse_operand(token);
-        assert_eq!(op.reg_type, RegType::Const);
-        assert_eq!(op.reg_num, 0);
-        assert_eq!(op.src_mod, D3DSPSM_NEG);
-        assert_eq!(op.swizzle, [1, 3, 2, 3]);
+        let operand = parse_operand(token);
+        assert_eq!(operand.reg_type, RegType::Const);
+        assert_eq!(operand.reg_num, 0);
+        assert_eq!(operand.src_mod, D3DSPSM_NEG);
+        assert_eq!(operand.swizzle, [1, 3, 2, 3]);
     }
 
     #[test]
     fn tokenizer_decodes_saturate_destination_modifier() {
         // dst operand: TEMP r0 with SATURATE + .xy write mask.
         let token = u32::from(D3DSPDM_SATURATE) << D3DSP_DSTMOD_SHIFT | 0x3 << 16;
-        let op = parse_operand(token);
-        assert_eq!(op.reg_type, RegType::Temp);
-        assert_eq!(op.dst_mod, D3DSPDM_SATURATE);
-        assert_eq!(op.write_mask, 0x3);
+        let operand = parse_operand(token);
+        assert_eq!(operand.reg_type, RegType::Temp);
+        assert_eq!(operand.dst_mod, D3DSPDM_SATURATE);
+        assert_eq!(operand.write_mask, 0x3);
     }
 
     #[test]
@@ -1244,10 +1276,10 @@ mod tests {
     fn tokenizer_decodes_relative_and_predicate_operands() {
         // A relative source (bit 13) on the CONST file.
         let token = 0x20E4_2000 | 0x0000_0007; // c[a0.x + 7]
-        let op = parse_operand(token);
-        assert!(op.relative);
-        assert_eq!(op.reg_type, RegType::Const);
-        assert_eq!(op.reg_num, 7);
+        let operand = parse_operand(token);
+        assert!(operand.relative);
+        assert_eq!(operand.reg_type, RegType::Const);
+        assert_eq!(operand.reg_num, 7);
         // A predicate register operand (PREDICATE = 19).
         let pred = parse_operand(0x3000_1000);
         assert_eq!(pred.reg_type, RegType::Predicate);

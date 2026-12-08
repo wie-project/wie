@@ -1,4 +1,4 @@
-//! Host message-box bridge tests: MessageBoxA/W through the registered bridge, plus the ShellAboutW route through the same two-entry flow.
+//! Host message-box bridge tests: MessageBoxA/W through the registered bridge.
 use super::*;
 
 // --- MessageBox (host bridge) ---
@@ -7,7 +7,7 @@ use super::*;
 /// mb_type)` call and answers with the canned Win32 id.
 fn register_message_box_bridge(
     state: &mut WinApiState,
-    canned: i32,
+    canned_id: i32,
     captured: Arc<Mutex<Vec<(String, String, u32)>>>,
 ) {
     state.present().message_box_bridge = Some(Box::new(move |caption, text, mb_type| {
@@ -15,7 +15,7 @@ fn register_message_box_bridge(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((caption.to_owned(), text.to_owned(), mb_type));
-        canned
+        canned_id
     }));
 }
 
@@ -32,11 +32,11 @@ fn register_message_box_bridge(
 fn dispatch_message_box_with_bridge(
     engine: &mut IcedCpu,
     state: &mut WinApiState,
-    api: fn(&mut HandlerContext<'_>) -> anyhow::Result<kernel32::WinApiHandlerResult>,
+    handler: fn(&mut HandlerContext<'_>) -> anyhow::Result<kernel32::WinApiHandlerResult>,
 ) -> anyhow::Result<kernel32::WinApiHandlerResult> {
-    let first = api(&mut HandlerContext::new(engine, test_environment(), state))
+    let first_entry_error = handler(&mut HandlerContext::new(engine, test_environment(), state))
         .expect_err("the first entry parks the guest for the host alert");
-    let signal = first
+    let signal = first_entry_error
         .downcast_ref::<WinApiControlSignal>()
         .expect("a control signal");
     let WinApiControlSignal::MessageBoxBridgeRequested { request } = signal else {
@@ -49,16 +49,16 @@ fn dispatch_message_box_with_bridge(
         .message_box_bridge
         .take()
         .expect("bridge registered");
-    let picked = bridge(&request.caption, &request.text, request.message_box_type);
+    let picked_id = bridge(&request.caption, &request.text, request.message_box_type);
     state.present().message_box_bridge = Some(bridge);
     state
         .window_state()
         .pending_native_message_box
         .as_mut()
         .expect("pending session recorded")
-        .pick = Some(picked);
+        .pick = Some(picked_id);
     // Re-entry: the handler returns the chosen id to the guest.
-    api(&mut HandlerContext::new(engine, test_environment(), state))
+    handler(&mut HandlerContext::new(engine, test_environment(), state))
 }
 
 /// `MessageBoxW` decodes UTF-16 args, forwards them to the registered bridge
@@ -76,10 +76,14 @@ fn test_message_box_w_calls_registered_bridge_with_decoded_args() {
     // MB_YESNO | MB_ICONQUESTION = 0x4 | 0x20.
     write_regs(&mut engine, 0, 0x6000, 0x7000, 0x24, 0);
 
-    let r = dispatch_message_box_with_bridge(&mut engine, &mut state, user32::handle_message_box_w)
-        .expect("MessageBoxW must dispatch");
+    let message_box_result =
+        dispatch_message_box_with_bridge(&mut engine, &mut state, user32::handle_message_box_w)
+            .expect("MessageBoxW must dispatch");
 
-    assert_eq!(r.return_value, 6, "the bridge's id must reach the guest");
+    assert_eq!(
+        message_box_result.return_value, 6,
+        "the bridge's id must reach the guest"
+    );
     let calls = captured.lock().expect("bridge capture lock");
     assert_eq!(calls.len(), 1, "the bridge must be called exactly once");
     assert_eq!(calls[0].0, "notepad", "caption decoded from UTF-16");
@@ -102,10 +106,14 @@ fn test_message_box_a_decodes_ansi_and_calls_bridge() {
     write_guest_ansi(&mut engine, 0x7000, "editor");
     write_regs(&mut engine, 0, 0x6000, 0x7000, 0x1, 0); // MB_OKCANCEL
 
-    let r = dispatch_message_box_with_bridge(&mut engine, &mut state, user32::handle_message_box_a)
-        .expect("MessageBoxA must dispatch");
+    let message_box_result =
+        dispatch_message_box_with_bridge(&mut engine, &mut state, user32::handle_message_box_a)
+            .expect("MessageBoxA must dispatch");
 
-    assert_eq!(r.return_value, 2, "the bridge's id must reach the guest");
+    assert_eq!(
+        message_box_result.return_value, 2,
+        "the bridge's id must reach the guest"
+    );
     let calls = captured.lock().expect("bridge capture lock");
     assert_eq!(calls.len(), 1, "the bridge must be called exactly once");
     assert_eq!(calls[0].0, "editor", "caption decoded from ANSI");
@@ -130,21 +138,21 @@ fn test_message_box_flag_sets_pass_through_and_results_map_to_ids() {
         (0x30, 1, user32::IDOK),     // MB_ICONWARNING
         (0x40, 1, user32::IDOK),     // MB_ICONINFORMATION
     ];
-    for &(mb_type, canned, expected) in cases {
+    for &(mb_type, canned_id, expected) in cases {
         let mut engine = test_engine();
         let mut state = default_winapi_state();
         let captured = Arc::new(Mutex::new(Vec::<(String, String, u32)>::new()));
-        register_message_box_bridge(&mut state, canned, Arc::clone(&captured));
+        register_message_box_bridge(&mut state, canned_id, Arc::clone(&captured));
         write_guest_utf16(&mut engine, 0x6000, "text");
         write_guest_utf16(&mut engine, 0x7000, "caption");
         write_regs(&mut engine, 0, 0x6000, 0x7000, u64::from(mb_type), 0);
 
-        let r =
+        let message_box_result =
             dispatch_message_box_with_bridge(&mut engine, &mut state, user32::handle_message_box_w)
                 .expect("MessageBoxW must dispatch");
 
         assert_eq!(
-            r.return_value, expected,
+            message_box_result.return_value, expected,
             "mb_type {mb_type:#06x} must surface the bridge's id"
         );
         let calls = captured.lock().expect("bridge capture lock");
@@ -166,7 +174,7 @@ fn test_message_box_without_bridge_falls_back_to_idok() {
     write_guest_utf16(&mut engine, 0x7000, "caption");
     write_regs(&mut engine, 0, 0x6000, 0x7000, 0x4, 0);
 
-    let r = user32::handle_message_box_w(&mut HandlerContext::new(
+    let message_box_result = user32::handle_message_box_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
         &mut state,
@@ -174,62 +182,8 @@ fn test_message_box_without_bridge_falls_back_to_idok() {
     .expect("MessageBoxW must dispatch without a bridge");
 
     assert_eq!(
-        r.return_value,
+        message_box_result.return_value,
         user32::IDOK,
         "headless fallback returns IDOK"
-    );
-}
-
-// --- ShellAboutW (the same host message-box bridge) ---
-
-/// `ShellAboutW` (shell32) routes through the SAME two-entry message-box
-/// bridge flow as `MessageBoxA/W`: the first entry records the pending box
-/// and returns [`WinApiControlSignal::MessageBoxBridgeRequested`]; the
-/// runtime runs the bridge WITHOUT the shared lock; the re-entry resolves the
-/// pick (IDOK for the OK-style About box) and returns TRUE.
-#[test]
-fn test_shell_about_w_routes_through_message_box_bridge() {
-    let mut engine = test_engine();
-    let mut state = default_winapi_state();
-    let captured = Arc::new(Mutex::new(Vec::<(String, String, u32)>::new()));
-    register_message_box_bridge(&mut state, 1, Arc::clone(&captured)); // IDOK
-    write_guest_utf16(&mut engine, 0x6000, "Notepad Authors");
-    write_guest_utf16(&mut engine, 0x7000, "Notepad");
-    // ShellAboutW(hwnd, szAppName, szOtherStuff, hIcon).
-    write_regs(&mut engine, 0, 0x7000, 0x6000, 0, 0);
-
-    let r =
-        dispatch_message_box_with_bridge(&mut engine, &mut state, shell32::handle_shell_about_w)
-            .expect("ShellAboutW must dispatch");
-
-    assert_eq!(r.return_value, 1, "ShellAboutW returns TRUE (IDOK)");
-    let calls = captured.lock().expect("bridge capture lock");
-    assert_eq!(calls.len(), 1, "the bridge must be called exactly once");
-    assert_eq!(calls[0].0, "Notepad", "szAppName is the caption");
-    assert_eq!(calls[0].1, "Notepad Authors", "szOtherStuff is the text");
-    assert_eq!(calls[0].2, 0, "ShellAboutW is an MB_OK alert");
-}
-
-/// No bridge registered (headless runs, `trace`): ShellAboutW echoes to the
-/// host console and auto-returns TRUE so the guest never hangs.
-#[test]
-fn test_shell_about_w_without_bridge_falls_back_to_true() {
-    let mut engine = test_engine();
-    let mut state = default_winapi_state();
-    write_guest_utf16(&mut engine, 0x6000, "Notepad Authors");
-    write_guest_utf16(&mut engine, 0x7000, "Notepad");
-    write_regs(&mut engine, 0, 0x7000, 0x6000, 0, 0);
-
-    let r = shell32::handle_shell_about_w(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
-    .expect("ShellAboutW must dispatch without a bridge");
-
-    assert_eq!(r.return_value, 1, "headless fallback returns TRUE");
-    assert!(
-        state.window_state().pending_native_message_box.is_none(),
-        "no pending box was recorded without a bridge"
     );
 }

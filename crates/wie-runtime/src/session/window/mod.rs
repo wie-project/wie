@@ -130,6 +130,18 @@ impl GuestHandle {
         self.present_channel.first_frame_rev()
     }
 
+    /// Whether `hwnd` is GPU-class — the guest created a D3D9 device or made a
+    /// WGL context current on it (see `PresentAccess::mark_gpu_class`).
+    ///
+    /// Channel-only, like [`Self::windows_rev`]: the presenter asks per redraw
+    /// and must never wait on the big `WinApiState` lock a guest handler holds.
+    /// The mark is dropped with the window, so a stale handle reads `false`.
+    #[must_use]
+    pub fn gpu_class(&self, hwnd: u64) -> bool {
+        self.present_channel
+            .is_gpu_class(wie_winapi::port::Hwnd::from(hwnd))
+    }
+
     /// Frames published but not yet taken — the presenter re-arms its redraw
     /// when this is nonzero after a take (closing the publish gate's one
     /// race). Lock-free.
@@ -183,6 +195,18 @@ impl GuestHandle {
     pub fn status_bar_part_text(&self, hwnd: u64, part: usize) -> Option<String> {
         let state = self.lock_state()?;
         state.try_window_state()?.status_bar_part_text(hwnd, part)
+    }
+
+    /// The child control of `dialog` whose id is `id` (`GetDlgItem`'s lookup).
+    ///
+    /// Read by the GUI micro-tests so a test can find a dialog button by its
+    /// `IDOK`/`IDCANCEL` id instead of by a caption the guest localizes. Same
+    /// locking note as [`Self::edit_selection`]: test-only observation accessor,
+    /// so it takes the big lock rather than mirroring the record.
+    #[must_use]
+    pub fn dialog_item(&self, dialog: u64, id: u16) -> Option<u64> {
+        let state = self.lock_state()?;
+        state.try_window_state()?.dialog_child(dialog, id)
     }
 
     /// Whether frame timing instrumentation is active (lock-free gate).
@@ -758,66 +782,12 @@ impl GuestHandle {
         tree
     }
 
-    /// Set the host file-dialog bridge — called by the `GetOpenFileNameA/W`
-    /// / `GetSaveFileNameA/W` handlers (under [`wie_winapi::FileDialogPolicy::Interactive`])
-    /// with the request built from the guest's `OPENFILENAME`; the returned
-    /// pick's HOST path is written back into the guest buffer.
-    ///
-    /// Mirrors [`Self::set_message_box_bridge`]: the GUI presenter registers
-    /// the native-panel callback (rfd NSOpenPanel/NSSavePanel) here once at
-    /// startup, and the guest thread invokes it from the handler. The callback
-    /// blocks until the user picks (the guest thread parks inside the
-    /// handler), which is dialog semantics. The handler confines the returned
-    /// host path to a guest volume at accept — a pick outside the bottle
-    /// cancels. When no bridge is registered the handlers keep the in-app
-    /// emulated dialog, so headless runs and `trace` never hang.
-    pub fn set_file_dialog_bridge(&self, cb: wie_winapi::port::FileDialogBridge) {
-        if let Some(mut state) = self.lock_state() {
-            state.window_state().file_dialog_bridge = Some(cb);
-        }
-    }
-
-    /// Set the host print-dialog bridge — called by the `PrintDlgW` handler
-    /// (under [`wie_winapi::PrintDialogPolicy::Interactive`]) with the
-    /// request seeded from the guest's `PRINTDLG`/DEVMODE; the returned
-    /// pick's settings are written back into the guest `PRINTDLG`.
-    ///
-    /// Mirrors [`Self::set_file_dialog_bridge`]: the GUI presenter registers
-    /// the native-panel callback (macOS NSPrintPanel) here once at startup,
-    /// and the guest thread invokes it from the handler. The callback blocks
-    /// until the user picks (the guest thread parks inside the handler),
-    /// which is dialog semantics. When no bridge is registered the handler
-    /// cancels, so headless runs and `trace` never hang.
-    pub fn set_print_dialog_bridge(&self, cb: wie_winapi::port::PrintDialogBridge) {
-        if let Some(mut state) = self.lock_state() {
-            state.window_state().print_dialog_bridge = Some(cb);
-        }
-    }
-
-    /// Set the host page-setup bridge — called by the `PageSetupDlgW` handler
-    /// (under [`wie_winapi::PageSetupDialogPolicy::Interactive`]) with the
-    /// request seeded from the guest's `PAGESETUPDLG`/DEVMODE; the returned
-    /// pick's paper/orientation are written back into the guest
-    /// `PAGESETUPDLG`.
-    ///
-    /// Mirrors [`Self::set_print_dialog_bridge`]: the GUI presenter registers
-    /// the native-panel callback (macOS NSPageLayout) here once at startup,
-    /// and the guest thread invokes it from the handler. The callback blocks
-    /// until the user picks (the guest thread parks inside the handler),
-    /// which is dialog semantics. When no bridge is registered the handler
-    /// cancels, so headless runs and `trace` never hang.
-    pub fn set_page_setup_dialog_bridge(&self, cb: wie_winapi::port::PageSetupDialogBridge) {
-        if let Some(mut state) = self.lock_state() {
-            state.window_state().page_setup_dialog_bridge = Some(cb);
-        }
-    }
-
     /// Set the host print-operation bridge — called by the gdi32 `EndDoc`
     /// handler (with the completed [`wie_winapi::PrintJobRequest`], pages
     /// moved in) to run the native print pipeline (macOS NSPrintOperation);
     /// the returned success flag becomes the `EndDoc` return value.
     ///
-    /// Mirrors [`Self::set_print_dialog_bridge`]: the GUI presenter registers
+    /// The GUI presenter registers
     /// the native-operation callback here once at startup, and the guest
     /// thread invokes it from the handler. The callback blocks until the
     /// operation finishes (the guest thread parks inside the handler), which
@@ -881,6 +851,26 @@ impl GuestHandle {
         }
     }
 
+    /// Set the host open/save file-panel bridge — called by the `comdlg32`
+    /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` handlers with the parsed
+    /// `OPENFILENAME`; the returned pick is written into the guest struct and
+    /// becomes the API's TRUE/FALSE.
+    ///
+    /// Mirrors [`Self::set_message_box_bridge`]: the GUI presenter registers
+    /// the native-panel callback here once at startup. The handlers never call
+    /// it directly — they return
+    /// [`wie_winapi::WinApiControlSignal::FileDialogBridgeRequested`] and the
+    /// runtime runs this callback WITHOUT the shared state lock (the winit
+    /// event loop needs that lock to service frame events while the panel is
+    /// up), then the handler's re-entry writes the pick back. When no bridge is
+    /// registered the handlers answer "cancelled" (FALSE,
+    /// `CommDlgExtendedError() == 0`), so headless runs and `trace` never hang.
+    pub fn set_file_dialog_bridge(&self, cb: wie_winapi::port::FileDialogBridge) {
+        if let Some(mut state) = self.lock_state() {
+            state.present().file_dialog_bridge = Some(cb);
+        }
+    }
+
     /// Store a host-side file drop (winit `DroppedFile`) as the guest drop
     /// list and return the fake `HDROP` the caller posts as the `WM_DROPFILES`
     /// `wParam`.
@@ -928,8 +918,8 @@ impl GuestHandle {
         let Ok(mut state) = self.state.try_lock() else {
             return;
         };
-        let ws = state.window_state();
-        if let Some(window) = ws.windows.iter_mut().find(|w| w.handle == hwnd) {
+        let window_state = state.window_state();
+        if let Some(window) = window_state.windows.iter_mut().find(|w| w.handle == hwnd) {
             window.width = size.width;
             window.height = size.height;
             window.client_rect = (0, 0, window.width, window.height);
@@ -951,14 +941,14 @@ impl GuestHandle {
         let mut descendants: Vec<wie_winapi::port::Hwnd> = Vec::new();
         let mut frontier = vec![hwnd];
         while let Some(parent) = frontier.pop() {
-            for w in &ws.windows {
+            for w in &window_state.windows {
                 if w.parent_handle == parent {
                     descendants.push(w.handle);
                     frontier.push(w.handle);
                 }
             }
         }
-        for w in ws.windows.iter_mut() {
+        for w in window_state.windows.iter_mut() {
             if descendants.contains(&w.handle) {
                 w.invalidated = true;
             }
@@ -987,9 +977,9 @@ impl GuestHandle {
     #[must_use]
     pub fn take_host_geometry_request(&self) -> Option<(u64, i32, i32, i32, i32)> {
         let mut state = self.lock_state()?;
-        let ws = state.window_state();
-        let rect = ws.host_geometry_request.take()?;
-        let hwnd = ws.host_geometry_hwnd.take()?;
+        let window_state = state.window_state();
+        let rect = window_state.host_geometry_request.take()?;
+        let hwnd = window_state.host_geometry_hwnd.take()?;
         Some((hwnd, rect.0, rect.1, rect.2, rect.3))
     }
 }

@@ -2,12 +2,11 @@ use anyhow::{Context, Result};
 
 use super::texture::allocate_surface_object;
 use super::{
-    D3D_OK, D3DERR_INVALIDCALL, D3DFMT_D16, D3DFMT_D24S8, DepthStencilRecord,
-    MAX_TEXTURE_DIMENSION, read_stack_argument,
+    D3D_OK, D3DERR_INVALIDCALL, D3DFMT_D16, D3DFMT_D24S8, DepthStencilRecord, MAX_TEXTURE_DIMENSION,
 };
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_memory::{write_u32 as write_guest_u32, write_u64 as write_guest_u64};
 use crate::kernel32::low_u32;
+use crate::win64_args::{ArgReg, arg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 // ── blend + depth handlers ──────────────────────────────────────────────
@@ -21,10 +20,10 @@ pub fn handle_get_render_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let _this_pointer = read_arg(engine, ArgReg::Rcx, "GetRenderState")?;
-    let state_raw = read_arg(engine, ArgReg::Rdx, "GetRenderState")?;
+    let state_id_raw = read_arg(engine, ArgReg::Rdx, "GetRenderState")?;
     let p_value = read_arg(engine, ArgReg::R8, "GetRenderState")?;
 
-    let state_id = low_u32(state_raw, "GetRenderState state identifier")?;
+    let state_id = low_u32(state_id_raw, "GetRenderState state identifier")?;
     if p_value != 0 {
         let d3d = state.d3d9();
         let value = match d3d.d3d9_render_state.value_of(state_id) {
@@ -55,13 +54,15 @@ pub fn handle_create_depth_stencil_surface(
     let width_raw = read_arg(engine, ArgReg::Rdx, "CreateDepthStencilSurface")?;
     let height_raw = read_arg(engine, ArgReg::R8, "CreateDepthStencilSurface")?;
     let format_raw = read_arg(engine, ArgReg::R9, "CreateDepthStencilSurface")?;
-    let _multi_sample = read_stack_argument(engine, 0x28, "CreateDepthStencilSurface MultiSample")?;
+    let _multi_sample =
+        arg(engine, 4).context("failed to read CreateDepthStencilSurface MultiSample")?;
     let _multi_sample_quality =
-        read_stack_argument(engine, 0x30, "CreateDepthStencilSurface MultiSampleQuality")?;
-    let _discard = read_stack_argument(engine, 0x38, "CreateDepthStencilSurface Discard")?;
-    let pp_surface = read_stack_argument(engine, 0x40, "CreateDepthStencilSurface ppSurface")?;
+        arg(engine, 5).context("failed to read CreateDepthStencilSurface MultiSampleQuality")?;
+    let _discard = arg(engine, 6).context("failed to read CreateDepthStencilSurface Discard")?;
+    let pp_surface =
+        arg(engine, 7).context("failed to read CreateDepthStencilSurface ppSurface")?;
     let _shared_handle =
-        read_stack_argument(engine, 0x48, "CreateDepthStencilSurface pSharedHandle")?;
+        arg(engine, 8).context("failed to read CreateDepthStencilSurface pSharedHandle")?;
 
     let width = low_u32(width_raw, "CreateDepthStencilSurface width")?;
     let height = low_u32(height_raw, "CreateDepthStencilSurface height")?;
@@ -79,7 +80,8 @@ pub fn handle_create_depth_stencil_surface(
         if object == 0 {
             D3DERR_INVALIDCALL
         } else {
-            let depth_count = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
+            let depth_texel_count =
+                usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
             state.d3d9().d3d9_depth_surfaces.insert(
                 object,
                 DepthStencilRecord {
@@ -87,7 +89,7 @@ pub fn handle_create_depth_stencil_surface(
                     width,
                     height,
                     format,
-                    depth: std::sync::Arc::new(vec![1.0; depth_count]),
+                    depth: std::sync::Arc::new(vec![1.0; depth_texel_count]),
                 },
             );
             write_guest_u64(engine, pp_surface, object)

@@ -43,8 +43,8 @@ pub(super) fn edit_move_caret(state: &mut WinApiState, hwnd: u64, vk: u64) -> bo
     // below, independent of the dirty span's row mapping and of `caret_on`.
     let mut moved_from: Option<usize> = None;
     let moved = (|| {
-        let ws = state.window_state();
-        let Some(window) = ws
+        let window_state = state.window_state();
+        let Some(window) = window_state
             .windows
             .iter_mut()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -70,7 +70,7 @@ pub(super) fn edit_move_caret(state: &mut WinApiState, hwnd: u64, vk: u64) -> bo
             style_bits,
             goal_column,
             ..
-        } = edit_state_mut(&mut ws.control_states, hwnd, style)
+        } = edit_state_mut(&mut window_state.control_states, hwnd, style)
         else {
             return false;
         };
@@ -221,8 +221,8 @@ fn caret_navigation_target(
 pub(super) fn edit_delete_at_caret(state: &mut WinApiState, hwnd: u64) -> bool {
     // Phase 1: mutate the text (the window/control-state borrows end here).
     let (changed, edit_start, crossed_lines) = {
-        let ws = state.window_state();
-        let Some(window) = ws
+        let window_state = state.window_state();
+        let Some(window) = window_state
             .windows
             .iter_mut()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -240,7 +240,7 @@ pub(super) fn edit_delete_at_caret(state: &mut WinApiState, hwnd: u64) -> bool {
             handle_buffer,
             undo_snapshot,
             ..
-        } = edit_state_mut(&mut ws.control_states, hwnd, style)
+        } = edit_state_mut(&mut window_state.control_states, hwnd, style)
         else {
             return false;
         };
@@ -303,8 +303,8 @@ pub(super) fn edit_delete_at_caret(state: &mut WinApiState, hwnd: u64) -> bool {
 /// text", so `(0, -1)` selects everything; the caret lands at the end edge.
 pub(crate) fn edit_set_selection(state: &mut WinApiState, hwnd: u64, start: i32, end: i32) {
     let span = {
-        let ws = state.window_state();
-        let Some(window) = ws
+        let window_state = state.window_state();
+        let Some(window) = window_state
             .windows
             .iter_mut()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -317,7 +317,7 @@ pub(crate) fn edit_set_selection(state: &mut WinApiState, hwnd: u64, start: i32,
             sel_start,
             sel_end,
             ..
-        } = edit_state_mut(&mut ws.control_states, hwnd, style)
+        } = edit_state_mut(&mut window_state.control_states, hwnd, style)
         else {
             return;
         };
@@ -512,8 +512,9 @@ pub(super) fn edit_get_line(
 /// Whether the Shift key is held, per the guest keyboard state.
 #[must_use]
 fn shift_is_down(state: &WinApiState) -> bool {
-    state.try_window_state().is_some_and(|ws| {
-        ws.keyboard_state
+    state.try_window_state().is_some_and(|window_state| {
+        window_state
+            .keyboard_state
             .get(usize::try_from(VK_SHIFT).unwrap_or(0))
             & KEY_STATE_DOWN
             != 0
@@ -523,8 +524,9 @@ fn shift_is_down(state: &WinApiState) -> bool {
 /// Whether the Ctrl key is held, per the guest keyboard state.
 #[must_use]
 pub(super) fn ctrl_is_down(state: &WinApiState) -> bool {
-    state.try_window_state().is_some_and(|ws| {
-        ws.keyboard_state
+    state.try_window_state().is_some_and(|window_state| {
+        window_state
+            .keyboard_state
             .get(usize::try_from(VK_CONTROL).unwrap_or(0))
             & KEY_STATE_DOWN
             != 0

@@ -166,24 +166,24 @@ mod tests {
 
     #[test]
     fn find_region_by_va() {
-        let mut t = RegionTable::new();
-        t.register(GuestRegion::new(
+        let mut table = RegionTable::new();
+        table.register(GuestRegion::new(
             "stack",
             RegionKind::Stack,
             0x2000_0000,
             0x1_0000,
             crate::RwxPerms::ALL,
         ));
-        t.register(GuestRegion::new(
+        table.register(GuestRegion::new(
             "heap",
             RegionKind::Heap,
             0x1_6000_0000,
             0x100_0000,
             crate::RwxPerms::ALL,
         ));
-        assert_eq!(t.find(0x2000_1000).expect("stack").name, "stack");
-        assert_eq!(t.find(0x1_6000_0040).expect("heap").name, "heap");
-        assert!(t.find(0x1000).is_none());
-        assert_eq!(t.by_name("stack").expect("name").base, 0x2000_0000);
+        assert_eq!(table.find(0x2000_1000).expect("stack").name, "stack");
+        assert_eq!(table.find(0x1_6000_0040).expect("heap").name, "heap");
+        assert!(table.find(0x1000).is_none());
+        assert_eq!(table.by_name("stack").expect("name").base, 0x2000_0000);
     }
 }

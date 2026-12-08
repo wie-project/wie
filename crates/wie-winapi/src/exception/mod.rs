@@ -28,11 +28,26 @@ impl RuntimeFunction {
 
     /// Read one entry from a byte slice at `offset`.
     pub fn from_bytes(bytes: &[u8], offset: usize) -> Option<Self> {
-        let b = bytes.get(offset..offset + 12)?;
+        let field_bytes = bytes.get(offset..offset + 12)?;
         Some(Self {
-            begin_address: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            end_address: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-            unwind_data: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            begin_address: u32::from_le_bytes([
+                field_bytes[0],
+                field_bytes[1],
+                field_bytes[2],
+                field_bytes[3],
+            ]),
+            end_address: u32::from_le_bytes([
+                field_bytes[4],
+                field_bytes[5],
+                field_bytes[6],
+                field_bytes[7],
+            ]),
+            unwind_data: u32::from_le_bytes([
+                field_bytes[8],
+                field_bytes[9],
+                field_bytes[10],
+                field_bytes[11],
+            ]),
         })
     }
 
@@ -91,14 +106,14 @@ impl UnwindInfo {
 
     /// Read from bytes at `offset`.
     pub fn from_bytes(bytes: &[u8], offset: usize) -> Option<Self> {
-        let b = bytes.get(offset..offset + 4)?;
+        let field_bytes = bytes.get(offset..offset + 4)?;
         Some(Self {
-            version: b[0] & 0x07,
-            flags: b[0] >> 3,
-            size_of_prolog: b[1],
-            count_of_codes: b[2],
-            frame_register: b[3] & 0x0F,
-            frame_offset: (b[3] >> 4) & 0x0F,
+            version: field_bytes[0] & 0x07,
+            flags: field_bytes[0] >> 3,
+            size_of_prolog: field_bytes[1],
+            count_of_codes: field_bytes[2],
+            frame_register: field_bytes[3] & 0x0F,
+            frame_offset: (field_bytes[3] >> 4) & 0x0F,
         })
     }
 
@@ -138,11 +153,11 @@ impl UnwindCode {
     pub const SIZE: usize = 2;
 
     pub fn from_bytes(bytes: &[u8], offset: usize) -> Option<Self> {
-        let b = bytes.get(offset..offset + 2)?;
+        let field_bytes = bytes.get(offset..offset + 2)?;
         Some(Self {
-            code_offset: b[0],
-            unwind_op: b[1] & 0x0F,
-            op_info: (b[1] >> 4) & 0x0F,
+            code_offset: field_bytes[0],
+            unwind_op: field_bytes[1] & 0x0F,
+            op_info: (field_bytes[1] >> 4) & 0x0F,
         })
     }
 }
@@ -242,6 +257,37 @@ pub fn parse_pdata(bytes: &[u8]) -> Vec<RuntimeFunction> {
     entries
 }
 
+/// Parse and register the `.pdata` table of one mapped image.
+///
+/// Every image that can appear on a guest stack needs its own table, not just
+/// the main executable: a C++ throw raised inside a DLL (the CRT's
+/// `_CxxThrowException`) unwinds through that DLL's frames before the guest's
+/// `catch` is reachable.
+pub fn install_image_unwind_table(
+    state: &mut crate::WinApiState,
+    image_base: u64,
+    sections: &[wie_pe::PeSectionMap],
+    pe_bytes: &[u8],
+) {
+    let Some(pdata) = sections.iter().find(|s| s.name.starts_with(".pdata")) else {
+        return;
+    };
+    let off = usize::try_from(pdata.pointer_to_raw_data).unwrap_or(0);
+    let raw_len = usize::try_from(pdata.size_of_raw_data).unwrap_or(0);
+    if off == 0 || raw_len == 0 {
+        return;
+    }
+    let Some(raw) = pe_bytes.get(off..off.saturating_add(raw_len)) else {
+        return;
+    };
+    let entries = parse_pdata(raw);
+    if !entries.is_empty() {
+        state
+            .scheduler()
+            .install_function_table(image_base, entries);
+    }
+}
+
 // ── Unwind context ─────────────────────────────────────────────────────
 
 /// Simplified register context for stack unwinding.
@@ -301,19 +347,19 @@ pub fn language_data_candidates(
     exception_data_va: Option<u64>,
 ) -> Vec<u64> {
     let full = u64::from(language_data);
-    let mut out = Vec::with_capacity(4);
+    let mut candidates = Vec::with_capacity(4);
     let push = |v: &mut Vec<u64>, x: u64| {
         if x != 0 && !v.contains(&x) {
             v.push(x);
         }
     };
     if let Some(ed) = exception_data_va {
-        push(&mut out, ed);
+        push(&mut candidates, ed);
     }
-    push(&mut out, image_base.saturating_add(full));
-    push(&mut out, unwind_va.saturating_add(full));
-    push(&mut out, unwind_va.saturating_add(full & 0xffff));
-    out
+    push(&mut candidates, image_base.saturating_add(full));
+    push(&mut candidates, unwind_va.saturating_add(full));
+    push(&mut candidates, unwind_va.saturating_add(full & 0xffff));
+    candidates
 }
 
 mod dwarf;

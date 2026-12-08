@@ -61,11 +61,35 @@ pub fn handle_initialize_critical_section(
     // void return; RAX is unused but cleared for determinism.
     ctx.finish(0)
 }
+/// `RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO` (winnt.h).
+const CS_FORCE_DEBUG_INFO: u64 = 0x1000_0000;
+/// `sizeof(RTL_CRITICAL_SECTION_DEBUG)` on x64.
+const CS_DEBUG_INFO_SIZE: usize = 0x30;
+
+/// Allocate the debug block a caller forced: Wine's CRT stores each lock's name
+/// in its `Spare` field without checking the pointer. `DeleteCriticalSection`
+/// does not free it, because nothing tells it apart from a guest-owned block.
+fn attach_critical_section_debug_info(ctx: &mut HandlerContext<'_>, cs: u64) -> Result<()> {
+    let block = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(ctx.engine, CS_DEBUG_INFO_SIZE as u64);
+    if block == 0 {
+        return Ok(());
+    }
+    ctx.engine.mem_write(block, &[0_u8; CS_DEBUG_INFO_SIZE])?;
+    // `CriticalSection` back-pointer at +0x08; `DebugInfo` is the first field.
+    ctx.engine.mem_write(block + 8, &cs.to_le_bytes())?;
+    ctx.engine.mem_write(cs, &block.to_le_bytes())?;
+    Ok(())
+}
+
 /// Handles `KERNEL32.dll!InitializeCriticalSectionEx`.
 ///
 /// Same state as `InitializeCriticalSectionAndSpinCount`: the `dwSpinCount`
-/// goes into `RTL_CRITICAL_SECTION.SpinCount`; `dwFlags` (0 or
-/// `CRITICAL_SECTION_NO_DEBUG_INFO`) is accepted and ignored.
+/// goes into `RTL_CRITICAL_SECTION.SpinCount`. Of `dwFlags`, only
+/// `RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO` has an effect.
 pub fn handle_initialize_critical_section_ex(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -76,12 +100,15 @@ pub fn handle_initialize_critical_section_ex(
     let spin_count = engine
         .read_rdx()
         .context("failed to read RDX for InitializeCriticalSectionEx")?;
-    let _flags = engine
+    let flags = engine
         .read_r8()
         .context("failed to read R8 for InitializeCriticalSectionEx")?;
 
     if critical_section_va != 0 {
         write_critical_section_unlocked(engine, critical_section_va, spin_count)?;
+        if flags & CS_FORCE_DEBUG_INFO != 0 {
+            attach_critical_section_debug_info(ctx, critical_section_va)?;
+        }
     }
 
     ctx.finish(1)
@@ -116,8 +143,15 @@ pub fn handle_enter_critical_section(ctx: &mut HandlerContext<'_>) -> Result<Win
         .context("failed to read RCX for EnterCriticalSection")?;
 
     if cs != 0 {
-        match try_enter_critical_section_guest(engine, cs, state.kernel.threads.current_tid())? {
+        let tid = state.kernel.threads.current_tid();
+        match try_enter_critical_section_guest(engine, cs, tid)? {
             EnterCsResult::Acquired => {}
+            // The other threads are stopped for good while the process exits:
+            // a lock one of them held would never be released.
+            EnterCsResult::NeedPark if state.kernel.sync.exits_process(tid) => {
+                write_critical_section_unlocked(engine, cs, 0)?;
+                let _acquired = try_enter_critical_section_guest(engine, cs, tid)?;
+            }
             EnterCsResult::NeedPark => {
                 return Err(crate::WinApiControlSignal::HostPark {
                     reason: crate::HostParkReason::CriticalSection { cs },
@@ -142,8 +176,8 @@ pub fn handle_leave_critical_section(ctx: &mut HandlerContext<'_>) -> Result<Win
             leave_critical_section_guest(engine, cs, state.kernel.threads.current_tid())?;
         if unlocked {
             // Wake one host waiter (if any) parked on this CS.
-            if let Some(q) = state.kernel.sync.cs_waiters.get(&cs) {
-                q.notify_one();
+            if let Some(waiters) = state.kernel.sync.cs_waiters.get(&cs) {
+                waiters.notify_one();
             }
         }
     }
@@ -168,7 +202,7 @@ pub(crate) fn try_enter_critical_section_guest(
     cs: u64,
     owner_tid: u32,
 ) -> Result<EnterCsResult> {
-    let me = u64::from(owner_tid);
+    let owner_id = u64::from(owner_tid);
 
     // Fast path: one soft-translate of the contiguous 16-byte field block
     // (LockCount/RecursionCount/OwningThread) — native field ops instead of
@@ -183,11 +217,11 @@ pub(crate) fn try_enter_critical_section_guest(
             let recursion = base.add(4) as *mut u32;
             let owner = base.add(8) as *mut u64;
             let owning = *owner;
-            if owning == 0 || owning == me {
+            if owning == 0 || owning == owner_id {
                 if owning == 0 {
                     *lock = 0;
                     *recursion = 1;
-                    *owner = me;
+                    *owner = owner_id;
                 } else {
                     *lock = (*lock).wrapping_add(1);
                     *recursion = (*recursion).wrapping_add(1);
@@ -204,10 +238,10 @@ pub(crate) fn try_enter_critical_section_guest(
     let owner_va = checked_address(cs, CS_OWNING_THREAD, "OwningThread");
 
     let owning = read_u64(engine, owner_va).unwrap_or(0);
-    let me = u64::from(owner_tid);
+    let owner_id = u64::from(owner_tid);
 
     // Unlocked or recursive re-enter by owner.
-    if owning == 0 || owning == me {
+    if owning == 0 || owning == owner_id {
         let recursion = if owning == 0 {
             1_u32
         } else {
@@ -222,7 +256,7 @@ pub(crate) fn try_enter_critical_section_guest(
         };
         write_guest_u32(engine, lock_va, lock_count)?;
         write_guest_u32(engine, recursion_va, recursion)?;
-        write_guest_u64(engine, owner_va, me)?;
+        write_guest_u64(engine, owner_va, owner_id)?;
         return Ok(EnterCsResult::Acquired);
     }
 
@@ -234,7 +268,7 @@ pub(crate) fn leave_critical_section_guest(
     cs: u64,
     owner_tid: u32,
 ) -> Result<bool> {
-    let me = u64::from(owner_tid);
+    let owner_id = u64::from(owner_tid);
 
     // Fast path: one soft-translate of the 16-byte field block (see enter).
     // SAFETY: host_span validated 16 writable bytes at `cs + 8`.
@@ -244,7 +278,7 @@ pub(crate) fn leave_critical_section_guest(
             let lock = base as *mut u32;
             let recursion = base.add(4) as *mut u32;
             let owner = base.add(8) as *mut u64;
-            if *owner != me {
+            if *owner != owner_id {
                 // Windows: leaving a CS you do not own is undefined; ignore.
                 return Ok(false);
             }
@@ -265,8 +299,8 @@ pub(crate) fn leave_critical_section_guest(
     let owner_va = checked_address(cs, CS_OWNING_THREAD, "OwningThread");
 
     let owning = read_u64(engine, owner_va).unwrap_or(0);
-    let me = u64::from(owner_tid);
-    if owning != me {
+    let owner_id = u64::from(owner_tid);
+    if owning != owner_id {
         // Windows: leaving a CS you do not own is undefined; ignore.
         return Ok(false);
     }
@@ -285,9 +319,9 @@ pub(crate) fn leave_critical_section_guest(
     }
 }
 pub(crate) fn read_guest_u32_cs(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Option<u32> {
-    let mut b = [0_u8; 4];
-    engine.mem_read(va, &mut b).ok()?;
-    Some(u32::from_le_bytes(b))
+    let mut bytes = [0_u8; 4];
+    engine.mem_read(va, &mut bytes).ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 pub fn handle_initialize_critical_section_and_spin_count(
     ctx: &mut HandlerContext<'_>,
@@ -466,8 +500,8 @@ pub fn handle_wait_for_multiple_objects(
 
     let mut handles = Vec::with_capacity(count_usize);
     for i in 0..count {
-        let ha = handles_va.wrapping_add(u64::from(i).wrapping_mul(8));
-        handles.push(read_u64(engine, ha)?);
+        let handle_va = handles_va.wrapping_add(u64::from(i).wrapping_mul(8));
+        handles.push(read_u64(engine, handle_va)?);
     }
 
     // Fast path: already satisfied (no host park).
@@ -941,7 +975,7 @@ pub(crate) fn handle_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
-    let ok = match state.kernel.sync.object(handle) {
+    let is_event = match state.kernel.sync.object(handle) {
         Some(crate::KernelObject::Event(e)) => {
             if false {
                 let signaled_before = e.state.lock().map_or(true, |guard| guard.signaled);
@@ -959,7 +993,7 @@ pub(crate) fn handle_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         }
         _ => false,
     };
-    if ok {
+    if is_event {
         state.process.last_error = 0;
         ctx.finish(1)
     } else {
@@ -971,14 +1005,14 @@ pub(crate) fn handle_reset_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
-    let ok = match state.kernel.sync.object(handle) {
+    let is_event = match state.kernel.sync.object(handle) {
         Some(crate::KernelObject::Event(e)) => {
             e.reset();
             true
         }
         _ => false,
     };
-    if ok {
+    if is_event {
         state.process.last_error = 0;
         ctx.finish(1)
     } else {

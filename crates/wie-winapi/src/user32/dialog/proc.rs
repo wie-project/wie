@@ -5,7 +5,7 @@
 //! `WS_TABSTOP` children and Enter / Esc → `WM_COMMAND(IDOK/IDCANCEL)` to
 //! the dialog proc.
 
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, read_arg};
 use anyhow::{Context, Result};
 
 use crate::OuterReturn;
@@ -53,12 +53,7 @@ fn handle_is_dialog_message_impl(
         .filter(|w| w.dialog_proc != 0)
         .map_or((0, false), |w| (w.dialog_proc, w.dialog_unicode));
 
-    // Host-owned modeless dialogs (comdlg32 Find/Replace) have no guest
-    // dialog proc, but their buttons still answer Enter/Escape — the command
-    // is handled host-side instead of bridged.
-    let host_find_dialog = crate::comdlg32::is_find_dialog_window(state, dialog_hwnd);
-
-    if (dialog_proc == 0 && !host_find_dialog) || message_address == 0 {
+    if dialog_proc == 0 || message_address == 0 {
         // Not a dialog (or no message): caller continues normal dispatch.
         return ctx.finish(0);
     }
@@ -114,20 +109,6 @@ fn handle_is_dialog_message_impl(
             // The button's control id (stored in its menu_handle) is the
             // WM_COMMAND id the dialog proc sees — identical to a click.
             let id = find_window(state, button_hwnd).map_or(0, |w| w.menu_handle) & 0xFFFF;
-            if host_find_dialog {
-                // A host find-dialog button commands the host dialog (which
-                // posts FINDMSGSTRING), not the guest; the message is
-                // consumed and IsDialogMessage completes with TRUE.
-                crate::comdlg32::handle_find_dialog_command(
-                    engine,
-                    state,
-                    dialog_hwnd,
-                    make_command_wparam(id, BN_CLICKED),
-                    button_hwnd,
-                )
-                .context("host find dialog Enter command failed")?;
-                return ctx.finish(1);
-            }
             // Consumed: the caller's DispatchMessage must not see the message.
             // The guest dialog proc runs synchronously (WM_COMMAND may call
             // EndDialog), then IsDialogMessage completes with TRUE.
@@ -151,19 +132,6 @@ fn handle_is_dialog_message_impl(
                 id,
                 "IsDialogMessage: Enter/Esc command"
             );
-            if host_find_dialog {
-                // Escape on a host find dialog is its Cancel button: the host
-                // dialog posts FR_DIALOGTERM and tears itself down.
-                crate::comdlg32::handle_find_dialog_command(
-                    engine,
-                    state,
-                    dialog_hwnd,
-                    make_command_wparam(id, BN_CLICKED),
-                    0,
-                )
-                .context("host find dialog Escape command failed")?;
-                return ctx.finish(1);
-            }
             // Consumed: the caller's DispatchMessage must not see the message.
             // The guest dialog proc runs synchronously (WM_COMMAND may call
             // EndDialog), then IsDialogMessage completes with TRUE.
@@ -251,8 +219,8 @@ fn advance_dialog_focus(
 /// control.
 #[must_use]
 fn default_push_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
-    let ws = state.try_window_state()?;
-    let default: Vec<crate::handles::Hwnd> = ws
+    let window_state = state.try_window_state()?;
+    let default: Vec<crate::handles::Hwnd> = window_state
         .windows
         .iter()
         .filter(|w| {
@@ -261,7 +229,8 @@ fn default_push_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
                 && w.control_kind == Some(ControlClassKind::Button)
         })
         .filter(|w| {
-            ws.control_states
+            window_state
+                .control_states
                 .get(&w.handle)
                 .is_some_and(ControlState::is_default_push)
         })
@@ -291,8 +260,9 @@ fn focused_dialog_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
 
 /// Whether the Shift key is held (per the guest keyboard state).
 fn vk_is_shift_down(state: &WinApiState) -> bool {
-    state.try_window_state().is_some_and(|ws| {
-        ws.keyboard_state
+    state.try_window_state().is_some_and(|window_state| {
+        window_state
+            .keyboard_state
             .get(usize::try_from(VK_SHIFT).unwrap_or(0))
             & KEY_STATE_DOWN
             != 0

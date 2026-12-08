@@ -10,10 +10,7 @@
 
 use std::sync::Arc;
 
-use wie_runtime::GuestHandle;
 use winit::window::Window;
-
-use super::ParentWindowSlots;
 
 /// Win32 `MB_*` flag bits (the low nibble of `MB_ICONMASK`/`MB_TYPEMASK` picks
 /// the button set; the next nibble the icon). The rfd bridge receives the raw
@@ -145,31 +142,6 @@ pub(super) fn show_ns_alert(caption: &str, text: &str, mb_type: u32) -> i32 {
             IDCANCEL
         }
     })
-}
-
-/// Resolve the winit window a native dialog (MessageBox, file panel) should
-/// parent to.
-///
-/// The FOCUSED window's top-level is the natural parent — a MessageBox raised
-/// while a second top-level is active parents to THAT window, not the first
-/// one (the per-window-slot fix). Falls back to the primary window (the
-/// first guest window), then to any live host window. `None` when no host
-/// window exists yet (the bridge runs before the first frame — rfd then uses
-/// its unparented fallback).
-#[cfg(target_os = "macos")]
-pub(crate) fn resolve_dialog_parent(
-    handle: &GuestHandle,
-    slots: &ParentWindowSlots,
-) -> Option<Arc<Window>> {
-    let preferred = handle
-        .focused_top_level()
-        .or_else(|| handle.first_guest_window_handle());
-    let Ok(map) = slots.lock() else {
-        return None;
-    };
-    preferred
-        .and_then(|hwnd| map.get(&hwnd).cloned())
-        .or_else(|| map.values().next().cloned())
 }
 
 /// Bring `window`'s NSWindow to the front of its window level.

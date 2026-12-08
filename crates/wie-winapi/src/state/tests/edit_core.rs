@@ -8,7 +8,7 @@ fn test_edit_em_setsel_getsel_packing() {
     let (_, edit) = push_edit_pair(&mut state);
 
     // EM_SETSEL(2, 4) → selection [2, 4), caret at the end edge (4).
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -18,12 +18,15 @@ fn test_edit_em_setsel_getsel_packing() {
     )
     .expect("setsel ok")
     .expect("some result");
-    assert_eq!(r, 1, "EM_SETSEL returns TRUE");
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (2, 4, 4));
+    assert_eq!(control_result, 1, "EM_SETSEL returns TRUE");
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (2, 4, 4)
+    );
 
     // EM_GETSEL (no pointers) returns MAKELONG(start, end) = 2 | 4 << 16.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -33,7 +36,10 @@ fn test_edit_em_setsel_getsel_packing() {
     )
     .expect("getsel ok")
     .expect("some result");
-    assert_eq!(r, 0x0004_0002, "EM_GETSEL packs MAKELONG(start, end)");
+    assert_eq!(
+        control_result, 0x0004_0002,
+        "EM_GETSEL packs MAKELONG(start, end)"
+    );
 }
 
 #[test]
@@ -53,7 +59,7 @@ fn test_edit_em_setsel_negative_selects_all() {
     )
     .expect("setsel ok")
     .expect("some result");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -63,7 +69,7 @@ fn test_edit_em_setsel_negative_selects_all() {
     )
     .expect("getsel ok")
     .expect("some result");
-    assert_eq!(r, 0x0005_0000, "select-all = MAKELONG(0, 5)");
+    assert_eq!(control_result, 0x0005_0000, "select-all = MAKELONG(0, 5)");
 }
 
 #[test]
@@ -93,16 +99,22 @@ fn test_edit_em_getsel_writes_output_pointers() {
     )
     .expect("getsel ok")
     .expect("some result");
-    let mut start = [0u8; 4];
-    let mut end = [0u8; 4];
-    engine.mem_read(0x3000, &mut start).expect("read start");
-    engine.mem_read(0x3004, &mut end).expect("read end");
+    let mut start_bytes = [0u8; 4];
+    let mut end_bytes = [0u8; 4];
+    engine
+        .mem_read(0x3000, &mut start_bytes)
+        .expect("read start");
+    engine.mem_read(0x3004, &mut end_bytes).expect("read end");
     assert_eq!(
-        u32::from_le_bytes(start),
+        u32::from_le_bytes(start_bytes),
         1,
         "wParam pointer receives start"
     );
-    assert_eq!(u32::from_le_bytes(end), 3, "lParam pointer receives end");
+    assert_eq!(
+        u32::from_le_bytes(end_bytes),
+        3,
+        "lParam pointer receives end"
+    );
 }
 
 #[test]
@@ -139,7 +151,7 @@ fn test_edit_wm_char_inserts_at_caret() {
     assert_eq!(control_ui(&state, edit).caret, 7);
 
     // Enter does not change the text and delivers nothing.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -149,7 +161,7 @@ fn test_edit_wm_char_inserts_at_caret() {
     )
     .expect("enter ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
     assert_eq!(control_text(&state, edit), "XhelloY");
 }
 
@@ -196,8 +208,11 @@ fn test_edit_char_replaces_selection_and_delivers_en_change() {
     );
 
     assert_eq!(control_text(&state, edit), "hXo");
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.sel_start, ui.sel_end), (2, 2, 2));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.caret, control.sel_start, control.sel_end),
+        (2, 2, 2)
+    );
 }
 
 #[test]
@@ -238,7 +253,7 @@ fn test_edit_backspace_and_delete_at_caret() {
 
     // Delete past the end: no text change, no notification.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_END);
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -248,7 +263,7 @@ fn test_edit_backspace_and_delete_at_caret() {
     )
     .expect("delete at end ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
     assert_eq!(control_text(&state, edit), "hlo");
 }
 
@@ -285,25 +300,37 @@ fn test_edit_shift_arrow_extends_selection() {
     // End (no shift) → caret 5, no selection; then hold Shift.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_END);
     assert_eq!(control_ui(&state, edit).caret, 5);
-    let held = state.window_state().keyboard_state.get(0x10) | 0x80;
-    state.window_state().keyboard_state.set(0x10, held); // VK_SHIFT held
+    let shift_state = state.window_state().keyboard_state.get(0x10) | 0x80;
+    state.window_state().keyboard_state.set(0x10, shift_state); // VK_SHIFT held
 
     // Shift+Left selects the last char: [4, 5), caret 4.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_LEFT);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (4, 5, 4));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (4, 5, 4)
+    );
 
     // Shift+Left again extends: [3, 5), caret 3.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_LEFT);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (3, 5, 3));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (3, 5, 3)
+    );
 
     // Release Shift; Right collapses the selection and moves the caret.
-    let released = state.window_state().keyboard_state.get(0x10) & !0x80;
-    state.window_state().keyboard_state.set(0x10, released);
+    let shift_released = state.window_state().keyboard_state.get(0x10) & !0x80;
+    state
+        .window_state()
+        .keyboard_state
+        .set(0x10, shift_released);
     press_key(&mut engine, &mut state, edit, crate::user32::VK_RIGHT);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (4, 4, 4));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (4, 4, 4)
+    );
 }
 
 // ── Task 2.3: multiline EDIT keyboard navigation (vertical moves, line-aware
@@ -319,16 +346,16 @@ fn test_edit_multiline_up_down_moves_between_lines() {
     press_key(&mut engine, &mut state, edit, crate::user32::VK_RIGHT);
     assert_eq!(control_ui(&state, edit).caret, 1);
     press_key(&mut engine, &mut state, edit, crate::user32::VK_DOWN);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.goal_column), (4, Some(1)));
+    let control = control_ui(&state, edit);
+    assert_eq!((control.caret, control.goal_column), (4, Some(1)));
     // VK_UP returns to the same column on line 0.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_UP);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.goal_column), (1, Some(1)));
+    let control = control_ui(&state, edit);
+    assert_eq!((control.caret, control.goal_column), (1, Some(1)));
     // Horizontal movement clears the goal column.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_RIGHT);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.goal_column), (2, None));
+    let control = control_ui(&state, edit);
+    assert_eq!((control.caret, control.goal_column), (2, None));
 }
 
 #[test]
@@ -359,8 +386,8 @@ fn test_edit_multiline_up_down_column_memory() {
     assert_eq!(control_ui(&state, edit).caret, 5);
     // Down again on the long line: the remembered column 3 → caret 6 + 3 = 9.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_DOWN);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.goal_column), (9, Some(3)));
+    let control = control_ui(&state, edit);
+    assert_eq!((control.caret, control.goal_column), (9, Some(3)));
 }
 
 #[test]
@@ -406,9 +433,9 @@ fn test_edit_multiline_pgup_pgdn_move_a_page() {
     let (_, edit) = push_multiline_edit(&mut state, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
     // The page heuristic is the client height / 16 px default line height;
     // an 80 px tall control gives a 5-line page.
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.height = 80;
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.height = 80;
         }
     }
     // PgDn from line 0 → line 5 (char index 10); PgDn again clamps to the
@@ -446,30 +473,48 @@ fn test_edit_shift_up_down_extends_selection_across_lines() {
     // Shift+Down: caret 5 (line 1, col 2) → line 2, goal 2 → caret 8,
     // selection [5, 8).
     press_key(&mut engine, &mut state, edit, crate::user32::VK_DOWN);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (5, 8, 8));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (5, 8, 8)
+    );
     // Shift+Up back to the anchor collapses the selection.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_UP);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (5, 5, 5));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (5, 5, 5)
+    );
     // Shift+Up again extends upward across the line break: [2, 5), caret 2.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_UP);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (2, 5, 2));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (2, 5, 2)
+    );
     // Shift+Down returns the caret to the anchor (5) and collapses the
     // selection — Windows EDIT anchor semantics, not a re-extension.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_DOWN);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (5, 5, 5));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (5, 5, 5)
+    );
     // Shift+Down again extends downward from the anchor across the break.
     press_key(&mut engine, &mut state, edit, crate::user32::VK_DOWN);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (5, 8, 8));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (5, 8, 8)
+    );
     // Release Shift: Up collapses the selection and moves the caret.
     state.window_state().keyboard_state.set(0x10, 0);
     press_key(&mut engine, &mut state, edit, crate::user32::VK_UP);
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end, ui.caret), (5, 5, 5));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.sel_start, control.sel_end, control.caret),
+        (5, 5, 5)
+    );
 }
 
 #[test]
@@ -488,8 +533,11 @@ fn test_edit_single_line_vertical_keys_noop() {
         press_key(&mut engine, &mut state, edit, vk);
         assert_eq!(control_ui(&state, edit).caret, 0);
     }
-    let ui = control_ui(&state, edit);
-    assert_eq!(ui.goal_column, None, "single-line edits never set a goal");
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        control.goal_column, None,
+        "single-line edits never set a goal"
+    );
     press_key(&mut engine, &mut state, edit, crate::user32::VK_END);
     assert_eq!(control_ui(&state, edit).caret, 5);
     press_key(&mut engine, &mut state, edit, crate::user32::VK_HOME);
@@ -520,7 +568,7 @@ fn test_edit_wm_char_enter_multiline_inserts_newline() {
 
     // The single-line EDIT keeps the historical no-op.
     let (_, single) = push_edit_pair(&mut state);
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         single,
@@ -530,7 +578,7 @@ fn test_edit_wm_char_enter_multiline_inserts_newline() {
     )
     .expect("single-line enter ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
     assert_eq!(control_text(&state, single), "hello");
 }
 
@@ -541,7 +589,7 @@ fn test_edit_em_limitext_caps_insertion() {
     let (_, edit) = push_edit_pair(&mut state); // "hello", len 5
 
     // EM_LIMITTEXT(5) == the current length: typing at the cap is a no-op.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -551,7 +599,7 @@ fn test_edit_em_limitext_caps_insertion() {
     )
     .expect("limitext ok")
     .expect("some result");
-    assert_eq!(r, 1, "EM_LIMITTEXT returns TRUE");
+    assert_eq!(control_result, 1, "EM_LIMITTEXT returns TRUE");
     assert_eq!(control_ui(&state, edit).limit, 5);
     assert_eq!(
         crate::user32::controls::dispatch_control_proc(
@@ -568,7 +616,7 @@ fn test_edit_em_limitext_caps_insertion() {
     );
 
     press_key(&mut engine, &mut state, edit, crate::user32::VK_END);
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -578,7 +626,10 @@ fn test_edit_em_limitext_caps_insertion() {
     )
     .expect("at-cap typing ok")
     .expect("some result");
-    assert_eq!(r, 0, "insertion beyond the limit must be ignored");
+    assert_eq!(
+        control_result, 0,
+        "insertion beyond the limit must be ignored"
+    );
     assert_eq!(control_text(&state, edit), "hello");
     assert!(
         !control_ui(&state, edit).modified,
@@ -633,7 +684,7 @@ fn test_edit_em_line_messages_on_multiline_text() {
     let (_, edit) = push_multiline_edit(&mut state, "ab\ncd");
 
     // EM_GETLINECOUNT: '\n' separates lines; "ab\ncd" has 2.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -643,23 +694,23 @@ fn test_edit_em_line_messages_on_multiline_text() {
     )
     .expect("linecount ok")
     .expect("some result");
-    assert_eq!(r, 2);
+    assert_eq!(control_result, 2);
 
     // Windows semantics: an empty multiline edit still reports 1 line. Uses a
     // push_edit_pair edit (0x6610_0012) so it does not collide with the
     // fixture's fixed multiline handle.
     let (_, empty_edit) = push_edit_pair(&mut state);
     {
-        let ws = state.window_state();
-        let window = ws
+        let window_state = state.window_state();
+        let window = window_state
             .windows
             .iter_mut()
-            .find(|w| w.handle == crate::handles::Hwnd::from(empty_edit))
+            .find(|window| window.handle == crate::handles::Hwnd::from(empty_edit))
             .expect("empty edit window");
         window.style |= crate::user32::controls::ES_MULTILINE;
         window.control_text = "".to_owned();
     }
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         empty_edit,
@@ -669,11 +720,14 @@ fn test_edit_em_line_messages_on_multiline_text() {
     )
     .expect("empty linecount ok")
     .expect("some result");
-    assert_eq!(r, 1, "an empty multiline edit has one (empty) line");
+    assert_eq!(
+        control_result, 1,
+        "an empty multiline edit has one (empty) line"
+    );
 
     // EM_LINEFROMCHAR: '\n' belongs to the line it terminates.
     for (index, expected) in [(0_u64, 0_u64), (2, 0), (3, 1), (4, 1)] {
-        let r = crate::user32::controls::dispatch_control_proc(
+        let control_result = crate::user32::controls::dispatch_control_proc(
             &mut engine,
             &mut state,
             edit,
@@ -683,11 +737,11 @@ fn test_edit_em_line_messages_on_multiline_text() {
         )
         .expect("linefromchar ok")
         .expect("some result");
-        assert_eq!(r, expected, "LINEFROMCHAR({index})");
+        assert_eq!(control_result, expected, "LINEFROMCHAR({index})");
     }
 
     // EM_LINEINDEX: the char index of each line start; -1 out of range.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -697,8 +751,8 @@ fn test_edit_em_line_messages_on_multiline_text() {
     )
     .expect("lineindex0 ok")
     .expect("some result");
-    assert_eq!(r, 0);
-    let r = crate::user32::controls::dispatch_control_proc(
+    assert_eq!(control_result, 0);
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -708,8 +762,8 @@ fn test_edit_em_line_messages_on_multiline_text() {
     )
     .expect("lineindex1 ok")
     .expect("some result");
-    assert_eq!(r, 3, "line 1 starts after \"ab\" + the '\n'");
-    let r = crate::user32::controls::dispatch_control_proc(
+    assert_eq!(control_result, 3, "line 1 starts after \"ab\" + the '\n'");
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -719,11 +773,11 @@ fn test_edit_em_line_messages_on_multiline_text() {
     )
     .expect("lineindex2 ok")
     .expect("some result");
-    assert_eq!(r, u64::MAX, "out-of-range line returns -1");
+    assert_eq!(control_result, u64::MAX, "out-of-range line returns -1");
 
     // EM_LINELENGTH: chars in the line, excluding its '\n'.
     for (index, expected) in [(0_u64, 2_u64), (3, 2)] {
-        let r = crate::user32::controls::dispatch_control_proc(
+        let control_result = crate::user32::controls::dispatch_control_proc(
             &mut engine,
             &mut state,
             edit,
@@ -733,10 +787,10 @@ fn test_edit_em_line_messages_on_multiline_text() {
         )
         .expect("linelength ok")
         .expect("some result");
-        assert_eq!(r, expected, "LINELENGTH({index})");
+        assert_eq!(control_result, expected, "LINELENGTH({index})");
     }
     // wParam == -1: the length of the caret's line (caret starts at 0).
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -746,14 +800,14 @@ fn test_edit_em_line_messages_on_multiline_text() {
     )
     .expect("linelength caret ok")
     .expect("some result");
-    assert_eq!(r, 2, "LINELENGTH(-1) uses the caret's line");
+    assert_eq!(control_result, 2, "LINELENGTH(-1) uses the caret's line");
 
     // EM_GETLINE: the buffer's first WORD is the capacity (incl. the NUL);
     // the copy strips the line's '\n' and NUL-terminates.
     engine
         .mem_write(0x4000, &64_u16.to_le_bytes())
         .expect("line buffer capacity");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -763,14 +817,19 @@ fn test_edit_em_line_messages_on_multiline_text() {
     )
     .expect("getline0 ok")
     .expect("some result");
-    assert_eq!(r, 2, "EM_GETLINE returns the char count");
-    let mut line0 = [0_u8; 4];
-    engine.mem_read(0x4000, &mut line0).expect("read line 0");
-    assert_eq!(line0, *b"ab\0\0", "line 0 copies \"ab\" without the EOL");
+    assert_eq!(control_result, 2, "EM_GETLINE returns the char count");
+    let mut line0_bytes = [0_u8; 4];
+    engine
+        .mem_read(0x4000, &mut line0_bytes)
+        .expect("read line 0");
+    assert_eq!(
+        line0_bytes, *b"ab\0\0",
+        "line 0 copies \"ab\" without the EOL"
+    );
     engine
         .mem_write(0x4000, &64_u16.to_le_bytes())
         .expect("line buffer capacity");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -780,15 +839,20 @@ fn test_edit_em_line_messages_on_multiline_text() {
     )
     .expect("getline1 ok")
     .expect("some result");
-    assert_eq!(r, 2);
-    let mut line1 = [0_u8; 4];
-    engine.mem_read(0x4000, &mut line1).expect("read line 1");
-    assert_eq!(line1, *b"cd\0\0", "line 1 copies \"cd\" without the EOL");
+    assert_eq!(control_result, 2);
+    let mut line1_bytes = [0_u8; 4];
+    engine
+        .mem_read(0x4000, &mut line1_bytes)
+        .expect("read line 1");
+    assert_eq!(
+        line1_bytes, *b"cd\0\0",
+        "line 1 copies \"cd\" without the EOL"
+    );
     // Out-of-range line → 0.
     engine
         .mem_write(0x4000, &64_u16.to_le_bytes())
         .expect("line buffer capacity");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -798,7 +862,7 @@ fn test_edit_em_line_messages_on_multiline_text() {
     )
     .expect("getline7 ok")
     .expect("some result");
-    assert_eq!(r, 0, "out-of-range line copies nothing");
+    assert_eq!(control_result, 0, "out-of-range line copies nothing");
 }
 
 #[test]
@@ -842,8 +906,11 @@ fn test_edit_em_replacesel_replaces_selection_and_fires_en_change() {
     );
 
     assert_eq!(control_text(&state, edit), "hXYo");
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.sel_start, ui.sel_end), (3, 3, 3));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.caret, control.sel_start, control.sel_end),
+        (3, 3, 3)
+    );
 }
 
 #[test]
@@ -852,7 +919,7 @@ fn test_edit_em_scrollcaret_updates_first_visible_line() {
     let mut state = default_winapi_state();
     let (_, edit) = push_multiline_edit(&mut state, "ab\ncd\nef");
 
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -862,7 +929,7 @@ fn test_edit_em_scrollcaret_updates_first_visible_line() {
     )
     .expect("firstvisible ok")
     .expect("some result");
-    assert_eq!(r, 0, "fresh edit starts at the first line");
+    assert_eq!(control_result, 0, "fresh edit starts at the first line");
 
     // Caret to line 2 ('e', char index 6), then EM_SCROLLCARET brings that
     // line into view.
@@ -876,7 +943,7 @@ fn test_edit_em_scrollcaret_updates_first_visible_line() {
     )
     .expect("setsel ok")
     .expect("some result");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -886,9 +953,9 @@ fn test_edit_em_scrollcaret_updates_first_visible_line() {
     )
     .expect("scrollcaret ok")
     .expect("some result");
-    assert_eq!(r, 1, "EM_SCROLLCARET returns TRUE");
+    assert_eq!(control_result, 1, "EM_SCROLLCARET returns TRUE");
     assert_eq!(control_ui(&state, edit).first_visible_line, 2);
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -898,5 +965,5 @@ fn test_edit_em_scrollcaret_updates_first_visible_line() {
     )
     .expect("firstvisible ok")
     .expect("some result");
-    assert_eq!(r, 2);
+    assert_eq!(control_result, 2);
 }

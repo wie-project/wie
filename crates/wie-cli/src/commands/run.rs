@@ -274,6 +274,8 @@ pub struct PreparedRun {
 pub fn prepare_run(path: &Path, setup: RunSetup<'_>) -> Result<PreparedRun> {
     let volumes = resolve_volume_config(setup.bottle_root, setup.drive_d_root);
     let staged = stage_run_source(path, &volumes, setup.stage)?;
+    // After staging, so the closure walk sees the DLLs staged beside the exe.
+    super::ensure_guest_dlls(&staged.run_path)?;
     let bottle_root = volumes.bottle_root.clone();
     let drive_d_root = volumes.drive_d_root.clone();
     Ok(PreparedRun {

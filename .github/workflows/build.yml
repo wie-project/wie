@@ -44,7 +44,7 @@ jobs:
         run: ./scripts/check.sh --only entitlement
 
       - name: Package the binary
-        run: tar czf wie-macos-arm64.tar.gz -C target/release wie
+        run: tar czf wie-macos-arm64.tar.gz -C target/release wie -C "$GITHUB_WORKSPACE" THIRD_PARTY.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

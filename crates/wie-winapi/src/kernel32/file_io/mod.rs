@@ -8,8 +8,8 @@ use super::{
     FILE_TYPE_UNKNOWN, FIXED_SYSTEM_FILETIME, FindHandle, HandlerContext, INVALID_FILE_ATTRIBUTES,
     INVALID_HANDLE_VALUE, INVALID_SET_FILE_POINTER, LOGICAL_DRIVE_TCHARS, OPEN_ALWAYS,
     OPEN_EXISTING, OpenGuestFile, Path, Result, TRUNCATE_EXISTING, WinApiHandlerResult,
-    WinApiState, checked_address, get_user_profile_dir_impl, is_main_module_path, low_u32,
-    read_ansi_string_from_cpu, read_guest_utf16_lossy, read_stack_u64, read_u16, read_u64,
+    WinApiState, checked_address, get_user_profile_dir, is_main_module_path, low_u32,
+    read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_u64,
     read_wide_string_from_cpu, ret_bool_true, ret_u64, write_guest_u16, write_guest_u32,
     write_guest_u64, write_guest_utf16_units,
 };
@@ -18,6 +18,7 @@ use crate::guest_layout::{
     FIND_DATA_W_ALT_NAME_OFFSET, FindDataHeader,
 };
 use crate::guest_memory::with_typed_write;
+use crate::win64_args::arg;
 
 pub use dir::*;
 pub use open::*;
@@ -204,11 +205,22 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
             .context("failed to read CreateFile file name")?
     };
 
-    // 5th arg (CreationDisposition) lives at [RSP+0x28] at Win64 API entry,
-    // 6th (FlagsAndAttributes) at [RSP+0x30].
-    let creation_disposition =
-        read_create_file_stack_u32(ctx.engine, 0x28).map_or(OPEN_EXISTING, u64::from);
-    let flags_and_attributes = read_create_file_stack_u32(ctx.engine, 0x30).unwrap_or(0);
+    // 5th argument is CreationDisposition, 6th is FlagsAndAttributes; an
+    // unreadable slot degrades to the documented default.
+    let creation_disposition = arg(ctx.engine, 4).map_or(OPEN_EXISTING, |raw| {
+        u64::from(u32::try_from(raw & 0xffff_ffff).unwrap_or(0))
+    });
+    let flags_and_attributes =
+        arg(ctx.engine, 5).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
+
+    // The console devices are the standard handles; Wine's `_getch` and
+    // `_kbhit` open `CONIN$` by name.
+    if file_name.eq_ignore_ascii_case("CONIN$") {
+        return ctx.finish(FAKE_STDIN_HANDLE);
+    }
+    if file_name.eq_ignore_ascii_case("CONOUT$") {
+        return ctx.finish(FAKE_STDOUT_HANDLE);
+    }
 
     let return_value = finish_create_file(
         ctx.engine,
@@ -468,19 +480,24 @@ pub fn handle_set_end_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let handle = engine.read_rcx()?;
     let return_value = if is_open_file_handle(state, handle) {
         let (streaming, host, cursor, path) = {
-            let f = find_open_file(state, handle).context("open file vanished")?;
-            (f.streaming, f.host_path.clone(), f.cursor, f.path.clone())
+            let open_file = find_open_file(state, handle).context("open file vanished")?;
+            (
+                open_file.streaming,
+                open_file.host_path.clone(),
+                open_file.cursor,
+                open_file.path.clone(),
+            )
         };
         if streaming {
             if let Some(host) = host {
                 drop(crate::vfs::host_set_len(&host, cursor));
             }
         } else {
-            if let Some(f) = find_open_file_mut(state, handle) {
+            if let Some(open_file) = find_open_file_mut(state, handle) {
                 let len = usize::try_from(cursor).unwrap_or(0);
-                f.bytes.resize(len, 0);
+                open_file.bytes.resize(len, 0);
                 // Buffered bytes mutated: the host file no longer matches them.
-                f.host_dirty = true;
+                open_file.host_dirty = true;
             }
             sync_open_bytes_to_virtual(state, &path, handle);
             persist_open_file_to_host(state, handle);
@@ -523,15 +540,15 @@ pub(crate) fn file_attributes_for_path(state: &WinApiState, path: &str) -> u64 {
         synthetic_dirs: crate::vfs::DEFAULT_SYNTHETIC_DIRS,
     };
 
-    let st = crate::vfs::stat_path(&ctx, normalized);
-    match st.kind {
+    let stat = crate::vfs::stat_path(&ctx, normalized);
+    match stat.kind {
         crate::vfs::PathKind::NotFound => INVALID_FILE_ATTRIBUTES,
-        crate::vfs::PathKind::Directory => u64::from(st.attributes),
+        crate::vfs::PathKind::Directory => u64::from(stat.attributes),
         crate::vfs::PathKind::File => {
             if ctx.path_is_main_module(normalized) {
                 FILE_ATTRIBUTE_ARCHIVE
             } else {
-                u64::from(st.attributes).max(FILE_ATTRIBUTE_ARCHIVE)
+                u64::from(stat.attributes).max(FILE_ATTRIBUTE_ARCHIVE)
             }
         }
     }
@@ -576,7 +593,7 @@ pub(crate) fn collect_find_entries(
 /// 36 dwReserved0 / 40 dwReserved1
 /// 44 cFileName[MAX_PATH]
 /// ```
-pub(crate) fn write_find_data_common(
+pub(crate) fn write_find_data(
     engine: &mut dyn wie_cpu::CpuEngine,
     find_data_va: u64,
     attributes: u32,
@@ -616,7 +633,7 @@ pub(crate) fn write_find_data_w(
     attributes: u32,
     file_size: u64,
 ) -> Result<()> {
-    write_find_data_common(engine, find_data_va, attributes, file_size)?;
+    write_find_data(engine, find_data_va, attributes, file_size)?;
 
     if find_data_va == 0 {
         return Ok(());
@@ -656,7 +673,7 @@ pub(crate) fn write_find_data_a(
     attributes: u32,
     file_size: u64,
 ) -> Result<()> {
-    write_find_data_common(engine, find_data_va, attributes, file_size)?;
+    write_find_data(engine, find_data_va, attributes, file_size)?;
 
     if find_data_va == 0 {
         return Ok(());
@@ -977,17 +994,19 @@ pub(crate) fn write_fixed_dir_w(
     dir: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let buffer_len = engine.read_rcx()?;
-    let buffer_va = engine.read_rdx()?;
+    // `GetWindowsDirectoryW`/`GetSystemDirectoryW` take `(lpBuffer, uSize)` —
+    // the reverse of `GetTempPathW`'s `(nBufferLength, lpBuffer)`.
+    let buffer_va = engine.read_rcx()?;
+    let buffer_len = engine.read_rdx()?;
     let units: Vec<u16> = dir.encode_utf16().collect();
     let required = u64::try_from(units.len().saturating_add(1)).unwrap_or(0);
     let return_value = if buffer_va == 0 || buffer_len < required {
         required
     } else {
-        let mut t = units;
-        t.push(0);
-        write_guest_utf16_units(engine, buffer_va, &t)?;
-        u64::try_from(t.len().saturating_sub(1)).unwrap_or(0)
+        let mut units_with_nul = units;
+        units_with_nul.push(0);
+        write_guest_utf16_units(engine, buffer_va, &units_with_nul)?;
+        u64::try_from(units_with_nul.len().saturating_sub(1)).unwrap_or(0)
     };
     ctx.finish(return_value)
 }
@@ -997,8 +1016,9 @@ pub(crate) fn write_fixed_dir_a(
     dir: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let buffer_len = engine.read_rcx()?;
-    let buffer_va = engine.read_rdx()?;
+    // `(lpBuffer, uSize)` — see `write_fixed_dir_w`.
+    let buffer_va = engine.read_rcx()?;
+    let buffer_len = engine.read_rdx()?;
     let bytes = crate::vfs::encode_acp(dir);
     let required = u64::try_from(bytes.len().saturating_add(1)).unwrap_or(0);
     let return_value = if buffer_va == 0 || buffer_len < required {

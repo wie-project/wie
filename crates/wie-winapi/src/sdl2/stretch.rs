@@ -54,8 +54,8 @@ use anyhow::{Context, Result};
 use wie_cpu::CpuEngine;
 
 use super::surface::{Rect, Surface, read_format, read_rect, read_surface};
-use super::{Decline, arg, declined, note_decline, note_shadow_shadowed};
-use crate::gdi32::ArgReg;
+use super::{Decline, declined, note_decline, note_shadow_shadowed};
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// A resolved nearest-neighbour stretch: everything the loop needs, already
@@ -91,7 +91,13 @@ impl Stretch {
 
 /// Resolve the rects and validate that the stretch is addressable and lands
 /// inside both surfaces. `None` means "let the guest do it".
-fn plan(src: &Surface, srcrect: Rect, dst: &Surface, dstrect: Rect, bpp: u8) -> Option<Stretch> {
+fn compute_stretch_plan(
+    src: &Surface,
+    srcrect: Rect,
+    dst: &Surface,
+    dstrect: Rect,
+    bpp: u8,
+) -> Option<Stretch> {
     if dstrect.w <= 0 || dstrect.h <= 0 {
         return None;
     }
@@ -151,13 +157,13 @@ fn plan(src: &Surface, srcrect: Rect, dst: &Surface, dstrect: Rect, bpp: u8) -> 
 }
 
 /// Run the stretch, writing straight into the destination surface.
-fn run(engine: &mut dyn CpuEngine, stretch: &Stretch) -> Result<()> {
+fn run_stretch(engine: &mut dyn CpuEngine, stretch: &Stretch) -> Result<()> {
     let bpp = usize::try_from(stretch.bpp).context("stretch bpp out of range")?;
     let dst_w = usize::try_from(stretch.dst_w).context("stretch width out of range")?;
     let dst_h = usize::try_from(stretch.dst_h).context("stretch height out of range")?;
     let src_w = usize::try_from(stretch.src_w).context("stretch width out of range")?;
-    let src_row_bytes = usize::try_from(stretch.src_pitch).context("stretch pitch out of range")?;
-    let dst_row_bytes = usize::try_from(stretch.dst_pitch).context("stretch pitch out of range")?;
+    let src_pitch = usize::try_from(stretch.src_pitch).context("stretch pitch out of range")?;
+    let dst_pitch = usize::try_from(stretch.dst_pitch).context("stretch pitch out of range")?;
     let incy = stretch.incy();
     let mut posy = incy / 2;
     let mut src_row = vec![0_u8; src_w * bpp];
@@ -166,7 +172,7 @@ fn run(engine: &mut dyn CpuEngine, stretch: &Stretch) -> Result<()> {
         posy += incy;
         let src_va = stretch
             .src
-            .checked_add(u64::try_from(srcy * src_row_bytes).context("stretch source offset")?)
+            .checked_add(u64::try_from(srcy * src_pitch).context("stretch source offset")?)
             .context("stretch source address overflow")?;
         // One row of source, then a per-pixel gather into the destination row:
         // the sampled indices only ever move forward, so a straight walk is all
@@ -176,18 +182,18 @@ fn run(engine: &mut dyn CpuEngine, stretch: &Stretch) -> Result<()> {
             .context("failed to read a guest stretch source row")?;
         let dst_va = stretch
             .dst
-            .checked_add(u64::try_from(row * dst_row_bytes).context("stretch dest offset")?)
+            .checked_add(u64::try_from(row * dst_pitch).context("stretch dest offset")?)
             .context("stretch destination address overflow")?;
-        let row_bytes = dst_w * bpp;
+        let row_content_bytes = dst_w * bpp;
         // The destination row is the buffer the presenter reads: gather into it
         // directly. A row that is not one host span (it crosses two arenas)
         // falls back to staging, which is a straight overwrite — every byte of
         // the row is written, so nothing has to be read back first.
-        if let Some(dst_row) = engine.host_slice_mut(dst_va, row_bytes) {
+        if let Some(dst_row) = engine.host_slice_mut(dst_va, row_content_bytes) {
             gather_row(stretch, &src_row, dst_row)?;
             continue;
         }
-        let mut staged = vec![0_u8; row_bytes];
+        let mut staged = vec![0_u8; row_content_bytes];
         gather_row(stretch, &src_row, &mut staged)?;
         engine
             .mem_write(dst_va, &staged)
@@ -203,12 +209,12 @@ fn gather_row(stretch: &Stretch, src_row: &[u8], dst_row: &mut [u8]) -> Result<(
     let incx = stretch.incx();
     let mut posx = incx / 2;
     for target in dst_row.chunks_mut(bpp) {
-        let index = usize::try_from(posx >> 16).context("stretch column index")?;
+        let src_column = usize::try_from(posx >> 16).context("stretch column index")?;
         posx += incx;
-        let at = index * bpp;
-        // `plan` proved this in range; the check keeps a future caller from
+        let byte_offset = src_column * bpp;
+        // `compute_stretch_plan` proved this in range; the check keeps a future caller from
         // turning a wrong plan into a slice panic.
-        let Some(source) = src_row.get(at..at + bpp) else {
+        let Some(source) = src_row.get(byte_offset..byte_offset + bpp) else {
             anyhow::bail!("stretch sampled outside its source row");
         };
         target.copy_from_slice(source);
@@ -258,7 +264,7 @@ mod shadow {
     static SHADOW: Mutex<Option<Shadow>> = Mutex::new(None);
 
     /// Run `f` with the shadow state (creating it on first use).
-    pub(super) fn with<R>(f: impl FnOnce(&mut Shadow) -> R) -> R {
+    pub(super) fn with_state<R>(f: impl FnOnce(&mut Shadow) -> R) -> R {
         let mut guard = match SHADOW.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -274,7 +280,7 @@ mod shadow {
 
     /// The report line, or `None` while nothing has been compared.
     pub(super) fn report_line() -> Option<String> {
-        with(|state| {
+        with_state(|state| {
             if state.rows_compared == 0 && state.rows_mismatched == 0 {
                 return None;
             }
@@ -299,7 +305,7 @@ mod shadow {
 /// Runs before this call touches anything, so the region still holds the
 /// previous call's output.
 fn compare_shadow(engine: &mut dyn CpuEngine, stretch: &Stretch) {
-    shadow::with(|state| {
+    shadow::with_state(|state| {
         let Some(pending) = state.pending.take() else {
             return;
         };
@@ -313,39 +319,46 @@ fn compare_shadow(engine: &mut dyn CpuEngine, stretch: &Stretch) {
         }
         let bpp = usize::try_from(stretch.bpp).unwrap_or(1);
         let row_bytes = pending.width * bpp;
-        let mut row = vec![0_u8; row_bytes];
-        for index in 0..pending.height {
-            let dst_va = match u64::try_from(index)
+        let mut row_number = vec![0_u8; row_bytes];
+        for row_index in 0..pending.height {
+            let dst_va = match u64::try_from(row_index)
                 .ok()
-                .and_then(|row| row.checked_mul(u64::try_from(pending.pitch).ok()?))
+                .and_then(|row_number| row_number.checked_mul(u64::try_from(pending.pitch).ok()?))
                 .and_then(|offset| pending.dst.checked_add(offset))
             {
                 Some(va) => va,
                 None => return,
             };
-            if engine.mem_read(dst_va, &mut row).is_err() {
+            if engine.mem_read(dst_va, &mut row_number).is_err() {
                 return;
             }
-            let at = index * row_bytes;
-            let Some(expected_row) = pending.expected.get(at..at + row_bytes) else {
+            let byte_offset = row_index * row_bytes;
+            let Some(expected_row) = pending.expected.get(byte_offset..byte_offset + row_bytes)
+            else {
                 return;
             };
             state.rows_compared = state.rows_compared.saturating_add(1);
-            if row == expected_row {
+            if row_number == expected_row {
                 continue;
             }
             state.rows_mismatched = state.rows_mismatched.saturating_add(1);
             if state.first_mismatch.is_none() {
                 for x in 0..pending.width {
-                    let at = x * bpp;
-                    if row[at..at + bpp] != expected_row[at..at + bpp] {
-                        let word = |bytes: &[u8]| {
-                            let mut w = [0_u8; 4];
-                            w[..bpp.min(4)].copy_from_slice(&bytes[..bpp.min(4)]);
-                            u32::from_le_bytes(w)
+                    let byte_offset = x * bpp;
+                    if row_number[byte_offset..byte_offset + bpp]
+                        != expected_row[byte_offset..byte_offset + bpp]
+                    {
+                        let read_u32 = |bytes: &[u8]| {
+                            let mut le_bytes = [0_u8; 4];
+                            le_bytes[..bpp.min(4)].copy_from_slice(&bytes[..bpp.min(4)]);
+                            u32::from_le_bytes(le_bytes)
                         };
-                        state.first_mismatch =
-                            Some((index, x, word(&expected_row[at..]), word(&row[at..])));
+                        state.first_mismatch = Some((
+                            row_index,
+                            x,
+                            read_u32(&expected_row[byte_offset..]),
+                            read_u32(&row_number[byte_offset..]),
+                        ));
                         break;
                     }
                 }
@@ -362,10 +375,10 @@ fn stash_shadow(engine: &mut dyn CpuEngine, stretch: &Stretch) -> Result<()> {
     let pitch = usize::try_from(stretch.dst_pitch).context("stretch pitch out of range")?;
     let row_bytes = width * bpp;
     let mut expected = vec![0_u8; row_bytes * height];
-    for (index, row) in expected.chunks_mut(row_bytes).enumerate() {
-        gather_row_into(engine, stretch, index, row)?;
+    for (row_index, row) in expected.chunks_mut(row_bytes).enumerate() {
+        gather_row_into(engine, stretch, row_index, row)?;
     }
-    shadow::with(|state| {
+    shadow::with_state(|state| {
         state.pending = Some(shadow::Pending {
             dst: stretch.dst,
             pitch,
@@ -381,7 +394,7 @@ fn stash_shadow(engine: &mut dyn CpuEngine, stretch: &Stretch) -> Result<()> {
 fn gather_row_into(
     engine: &mut dyn CpuEngine,
     stretch: &Stretch,
-    row: usize,
+    row_index: usize,
     dst_row: &mut [u8],
 ) -> Result<()> {
     let bpp = usize::try_from(stretch.bpp).context("stretch bpp out of range")?;
@@ -389,7 +402,7 @@ fn gather_row_into(
     let src_pitch = usize::try_from(stretch.src_pitch).context("stretch pitch out of range")?;
     let incx = stretch.incx();
     let incy = stretch.incy();
-    let posy = incy / 2 + incy * u64::try_from(row).context("stretch row")?;
+    let posy = incy / 2 + incy * u64::try_from(row_index).context("stretch row")?;
     let srcy = usize::try_from(posy >> 16).context("stretch row index")?;
     let mut src_row = vec![0_u8; src_w * bpp];
     let src_va = stretch
@@ -401,10 +414,10 @@ fn gather_row_into(
         .context("failed to read a guest stretch source row")?;
     let mut posx = incx / 2;
     for target in dst_row.chunks_mut(bpp) {
-        let index = usize::try_from(posx >> 16).context("stretch column index")?;
+        let src_column = usize::try_from(posx >> 16).context("stretch column index")?;
         posx += incx;
-        let at = index * bpp;
-        let Some(source) = src_row.get(at..at + bpp) else {
+        let byte_offset = src_column * bpp;
+        let Some(source) = src_row.get(byte_offset..byte_offset + bpp) else {
             anyhow::bail!("stretch sampled outside its source row");
         };
         target.copy_from_slice(source);
@@ -416,10 +429,10 @@ fn gather_row_into(
 /// SDL_Surface *dst, const SDL_Rect *dstrect)`.
 pub(crate) fn handle_soft_stretch(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let src_va = arg(engine, ArgReg::Rcx, "SDL_SoftStretch")?;
-    let srcrect_va = arg(engine, ArgReg::Rdx, "SDL_SoftStretch")?;
-    let dst_va = arg(engine, ArgReg::R8, "SDL_SoftStretch")?;
-    let dstrect_va = arg(engine, ArgReg::R9, "SDL_SoftStretch")?;
+    let src_va = read_arg(engine, ArgReg::Rcx, "SDL_SoftStretch")?;
+    let srcrect_va = read_arg(engine, ArgReg::Rdx, "SDL_SoftStretch")?;
+    let dst_va = read_arg(engine, ArgReg::R8, "SDL_SoftStretch")?;
+    let dstrect_va = read_arg(engine, ArgReg::R9, "SDL_SoftStretch")?;
     let Some(src) = read_surface(engine, src_va)? else {
         note_decline(Decline::NullArgument);
         return declined(ctx, "SDL_SoftStretch");
@@ -476,7 +489,7 @@ pub(crate) fn handle_soft_stretch(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         note_decline(Decline::StretchTooLarge);
         return declined(ctx, "SDL_SoftStretch");
     }
-    let Some(stretch) = plan(&src, srcrect, &dst, dstrect, bpp) else {
+    let Some(stretch) = compute_stretch_plan(&src, srcrect, &dst, dstrect, bpp) else {
         note_decline(Decline::Geometry);
         return declined(ctx, "SDL_SoftStretch");
     };
@@ -491,7 +504,7 @@ pub(crate) fn handle_soft_stretch(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         note_shadow_shadowed();
         return declined(ctx, "SDL_SoftStretch");
     }
-    run(engine, &stretch)?;
+    run_stretch(engine, &stretch)?;
     ctx.finish(0)
 }
 

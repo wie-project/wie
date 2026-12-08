@@ -136,18 +136,18 @@ mod tests {
 
     #[test]
     fn page_ptrs_are_contiguous() {
-        let mut b = MmapArenaBackend::new();
-        b.map(0x40_0000, 0x2000, 7).expect("map");
-        let p0 = b.page_data_ptr_walk(0x40_0000 >> 12).expect("p0");
-        let p1 = b.page_data_ptr_walk(0x40_1000 >> 12).expect("p1");
-        assert_eq!(p1 as usize - p0 as usize, PAGE_SIZE_USIZE);
+        let mut backend = MmapArenaBackend::new();
+        backend.map(0x40_0000, 0x2000, 7).expect("map");
+        let page0_ptr = backend.page_data_ptr_walk(0x40_0000 >> 12).expect("p0");
+        let page1_ptr = backend.page_data_ptr_walk(0x40_1000 >> 12).expect("p1");
+        assert_eq!(page1_ptr as usize - page0_ptr as usize, PAGE_SIZE_USIZE);
         // Write via raw page base + offset must be visible through read.
         // SAFETY: p0 is a live mapped page base; offset 0x10 in-page.
         unsafe {
-            std::ptr::write(p0.add(0x10), 0xAB);
+            std::ptr::write(page0_ptr.add(0x10), 0xAB);
         }
         let mut byte = [0_u8; 1];
-        b.read(0x40_0010, &mut byte).expect("read");
+        backend.read(0x40_0010, &mut byte).expect("read");
         assert_eq!(byte[0], 0xAB);
     }
 }

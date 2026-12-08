@@ -13,6 +13,7 @@ use strum::IntoEnumIterator;
 use wie_cpu::CpuEngine;
 use wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET;
 
+use crate::clipboard::ClipboardStore;
 use crate::console;
 use crate::gdi32;
 use crate::present;
@@ -29,7 +30,7 @@ mod window;
 
 // `pub(crate)` so the shared test fixtures (`winapi_state_default` and its
 // heap-seeded variant) are reachable from the `#[cfg(test)]` blocks in
-// non-test modules (version.rs, ole_clipboard.rs, kernel32/file_io/path.rs,
+// non-test modules (version.rs, kernel32/file_io/path.rs,
 // advapi32/tests.rs). Test-only, so it does not ship.
 #[cfg(test)]
 pub(crate) mod tests;
@@ -42,35 +43,40 @@ pub use window::*;
 /// Shared fake-handle newtype template (ADR-003): a zero-cost `u64` wrapper
 /// with the conversion accessors used by the handle allocators. Handlers keep
 /// raw `u64` registers; the typed store converts at the boundary.
+///
+/// One invocation declares one or more types, each an optional doc comment
+/// followed by the type name.
 macro_rules! handle_newtype {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[repr(transparent)]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-        pub struct $name(u64);
+    ($($(#[$doc:meta])* $name:ident)+) => {
+        $(
+            $(#[$doc])*
+            #[repr(transparent)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+            pub struct $name(u64);
 
-        impl $name {
-            /// The `NULL` handle (`0`).
-            pub const NULL: Self = Self(0);
+            impl $name {
+                /// The `NULL` handle (`0`).
+                pub const NULL: Self = Self(0);
 
-            /// Escape point: the raw handle value (return values, …).
-            #[must_use]
-            pub const fn as_u64(self) -> u64 {
-                self.0
+                /// Escape point: the raw handle value (return values, …).
+                #[must_use]
+                pub const fn as_u64(self) -> u64 {
+                    self.0
+                }
             }
-        }
 
-        impl From<u64> for $name {
-            fn from(value: u64) -> Self {
-                Self(value)
+            impl From<u64> for $name {
+                fn from(value: u64) -> Self {
+                    Self(value)
+                }
             }
-        }
 
-        impl From<$name> for u64 {
-            fn from(value: $name) -> Self {
-                value.0
+            impl From<$name> for u64 {
+                fn from(value: $name) -> Self {
+                    value.0
+                }
             }
-        }
+        )+
     };
 }
 pub(crate) use handle_newtype;
@@ -114,6 +120,14 @@ pub struct KernelState {
     /// the second thread later found nothing in the slot and unwound past its
     /// own catch (see `cpp_threads` micro). Per-TID storage isolates them.
     pub seh_pending: ahash::HashMap<u32, seh::SehPending>,
+    /// Per-thread `__wine_dbg_header` prefix awaiting its message body, keyed
+    /// by guest TID.
+    ///
+    /// Wine emits one diagnostic as two host stops — the header (class,
+    /// channel, function) and then the body — so the text has to survive
+    /// between them. Keyed by TID for the same reason [`Self::seh_pending`]
+    /// is: two guest threads logging at once would otherwise swap prefixes.
+    pub wine_dbg_prefix: ahash::HashMap<u32, String>,
 }
 
 /// Identifies a slot in [`DllStateMap`]. One variant per emulated DLL
@@ -137,7 +151,7 @@ pub enum DllId {
     Pthread,
     Gdi,
     Present,
-    /// The process clipboard (CF_TEXT only; Task 2.6).
+    /// The process clipboard: the CF_TEXT mirror plus the full format store.
     Clipboard,
     /// The host-side registry hive (HKCU value storage; Task 5.1).
     Registry,
@@ -145,10 +159,8 @@ pub enum DllId {
     DragDrop,
     /// Winsock socket table (`WS2_32.dll` — guest `SOCKET` → host socket).
     Ws2,
-    /// Crypto provider/hash handles (`CRYPT32.dll`).
-    Crypt32,
-    /// COM class registration table (`OLE32.dll` — CLSID → class factory).
-    Ole32,
+    /// CryptoAPI provider/hash handles (`ADVAPI32.dll` CSP surface).
+    Advapi32,
     /// Timer/audio handle tables (`WINMM.dll` — timeSetEvent, waveOut).
     Winmm,
     /// Internet/HTTP handle tables (`WININET.dll` — HINTERNET sessions).
@@ -215,12 +227,11 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Registry => (7, "registry"),
         DllId::DragDrop => (8, "dragdrop"),
         DllId::Ws2 => (9, "ws2"),
-        DllId::Crypt32 => (10, "crypt32"),
-        DllId::Ole32 => (11, "ole32"),
-        DllId::Winmm => (12, "winmm"),
-        DllId::Wininet => (13, "wininet"),
-        DllId::Winhttp => (14, "winhttp"),
-        DllId::DInput8 => (15, "dinput8"),
+        DllId::Advapi32 => (10, "advapi32"),
+        DllId::Winmm => (11, "winmm"),
+        DllId::Wininet => (12, "wininet"),
+        DllId::Winhttp => (13, "winhttp"),
+        DllId::DInput8 => (14, "dinput8"),
     }
 }
 
@@ -303,7 +314,7 @@ impl DllStateMap {
     }
 }
 
-/// The process clipboard (CF_TEXT only for this milestone; Task 2.6).
+/// The process clipboard.
 ///
 /// The clipboard is process-global but MUTABLE (`WM_COPY`/`WM_CUT` write it,
 /// `WM_CLEAR` empties it), so it lives in a shared state slot — the
@@ -312,9 +323,14 @@ impl DllStateMap {
 /// YAGNI for the notepad milestone: the host `String` satisfies the
 /// guest-visible contract (WM_COPY → WM_PASTE / `IsClipboardFormatAvailable`
 /// within the process) and cross-app paste can follow.
+///
+/// Two halves: `text` is the CF_TEXT mirror the edit control writes, and
+/// [`Self::store`] is the full USER32 format store (registered formats, raw
+/// payloads, OpenClipboard control state).
 #[derive(Debug, Clone, Default)]
 pub struct ClipboardState {
     text: Option<String>,
+    store: ClipboardStore,
 }
 
 impl ClipboardState {
@@ -338,6 +354,11 @@ impl ClipboardState {
     /// Empty the clipboard (`WM_CLEAR` empties it like Windows' edit control).
     pub fn clear(&mut self) {
         self.text = None;
+    }
+
+    /// The format store behind the USER32 clipboard API family.
+    pub fn store(&mut self) -> &mut ClipboardStore {
+        &mut self.store
     }
 }
 
@@ -472,17 +493,17 @@ impl WinApiState {
     /// at spawn — so a peer thread's stub write can never race this read.
     pub fn absorb_guest_last_error(&mut self, engine: &mut dyn CpuEngine) {
         let teb_va = engine.gs_base();
-        let mut teb_err = [0_u8; 4];
+        let mut last_error_bytes = [0_u8; 4];
         if engine
-            .mem_read(teb_va + TEB_LAST_ERROR_OFFSET, &mut teb_err)
+            .mem_read(teb_va + TEB_LAST_ERROR_OFFSET, &mut last_error_bytes)
             .is_err()
         {
             // Best-effort: the TEB page is always mapped for the real layout.
             return;
         }
-        let value = u32::from_le_bytes(teb_err);
-        self.kernel.threads.active.last_error = value;
-        self.process.last_error = value;
+        let guest_error = u32::from_le_bytes(last_error_bytes);
+        self.kernel.threads.active.last_error = guest_error;
+        self.process.last_error = guest_error;
     }
 
     /// Publish the ACTIVE thread's last-error into the ACTIVE engine's
@@ -501,11 +522,11 @@ impl WinApiState {
     pub fn publish_last_error_to_guest(&mut self, engine: &mut dyn CpuEngine) {
         let threads = &mut self.kernel.threads;
         threads.active.last_error = self.process.last_error;
-        let value = threads.active.last_error;
+        let last_error = threads.active.last_error;
         let teb_va = engine.gs_base();
-        let bytes = value.to_le_bytes();
+        let last_error_bytes = last_error.to_le_bytes();
         // Best-effort: the TEB page is always mapped for the real layout.
-        drop(engine.mem_write(teb_va + TEB_LAST_ERROR_OFFSET, &bytes));
+        drop(engine.mem_write(teb_va + TEB_LAST_ERROR_OFFSET, &last_error_bytes));
     }
 
     /// Flush buffered Stream-mode console output to the host terminal.
@@ -557,8 +578,9 @@ impl WinApiState {
     #[must_use]
     pub fn window_owner_tid(&self, window_handle: crate::handles::Hwnd) -> Option<u32> {
         self.try_window_state()
-            .and_then(|ws| {
-                ws.windows
+            .and_then(|window_state| {
+                window_state
+                    .windows
                     .iter()
                     .find(|window| window.handle == window_handle)
             })
@@ -658,7 +680,7 @@ impl WinApiState {
             .get_or_init::<present::PresentState>(DllId::Present)
     }
 
-    /// Mutable access to the process clipboard (CF_TEXT only).
+    /// Mutable access to the process clipboard (CF_TEXT mirror + format store).
     pub fn clipboard(&mut self) -> &mut ClipboardState {
         self.dll_states
             .get_or_init::<ClipboardState>(DllId::Clipboard)
@@ -687,18 +709,11 @@ impl WinApiState {
             .get_or_init::<crate::ws2_32::Ws2State>(DllId::Ws2)
     }
 
-    /// Mutable access to the crypto handle tables. Lazy: allocated on first
-    /// `CRYPT32` call.
-    pub fn crypt32(&mut self) -> &mut crate::crypt32::Crypt32State {
+    /// Mutable access to the CryptoAPI provider/hash handle tables. Lazy:
+    /// allocated on the first `Crypt*` call.
+    pub fn crypto(&mut self) -> &mut crate::advapi32::crypt::CryptState {
         self.dll_states
-            .get_or_init::<crate::crypt32::Crypt32State>(DllId::Crypt32)
-    }
-
-    /// Mutable access to the COM class-registration table. Lazy: allocated
-    /// on first `OLE32` call.
-    pub fn ole32(&mut self) -> &mut crate::ole32::OleState {
-        self.dll_states
-            .get_or_init::<crate::ole32::OleState>(DllId::Ole32)
+            .get_or_init::<crate::advapi32::crypt::CryptState>(DllId::Advapi32)
     }
 
     /// Mutable access to the WINMM timer/audio handle tables. Lazy:
@@ -799,10 +814,10 @@ impl WinApiState {
     /// tracking per record, focus, capture, and the menu-dirty gate. The
     /// projection rebuild runs only after a mutation site bumped the rev.
     pub fn sync_window_mirror_if_dirty(&mut self) {
-        let dirty = self
-            .try_window_state()
-            .is_some_and(|ws| ws.window_mirror_rev != ws.window_mirror_synced_rev);
-        if !dirty {
+        let mirror_dirty = self.try_window_state().is_some_and(|window_state| {
+            window_state.window_mirror_rev != window_state.window_mirror_synced_rev
+        });
+        if !mirror_dirty {
             return;
         }
         self.sync_window_mirror();
@@ -811,32 +826,32 @@ impl WinApiState {
     /// Unconditionally rebuild the presenter-side window mirror from the
     /// current window state (see [`Self::sync_window_mirror_if_dirty`]).
     pub fn sync_window_mirror(&mut self) {
-        let Some(ws) = self.try_window_state() else {
+        let Some(window_state) = self.try_window_state() else {
             return;
         };
-        let windows: Vec<present::MirrorWindow> = ws
+        let windows: Vec<present::MirrorWindow> = window_state
             .windows
             .iter()
-            .map(|w| present::MirrorWindow {
-                handle: w.handle,
-                parent: w.parent_handle,
-                x: w.x,
-                y: w.y,
-                width: w.width,
-                height: w.height,
-                visible: w.visible,
-                title: w.title.clone(),
-                menu_handle: w.menu_handle,
-                mouse_tracking: w.mouse_tracking,
-                style: w.style,
+            .map(|window| present::MirrorWindow {
+                handle: window.handle,
+                parent: window.parent_handle,
+                x: window.x,
+                y: window.y,
+                width: window.width,
+                height: window.height,
+                visible: window.visible,
+                title: window.title.clone(),
+                menu_handle: window.menu_handle,
+                mouse_tracking: window.mouse_tracking,
+                style: window.style,
             })
             .collect();
         let (focus, capture, menu_dirty) = (
-            ws.focus_window_handle,
-            ws.capture_window_handle,
-            ws.menu_dirty,
+            window_state.focus_window_handle,
+            window_state.capture_window_handle,
+            window_state.menu_dirty,
         );
-        let synced_rev = ws.window_mirror_rev;
+        let synced_rev = window_state.window_mirror_rev;
         // The pointer flag lives on the guest threads, not in the window
         // records — composed here so the presenter reads one plain bool.
         let cursor_hidden = self.cursor_hidden();
@@ -847,8 +862,8 @@ impl WinApiState {
             menu_dirty,
             cursor_hidden,
         );
-        if let Some(ws) = self.try_window_state_mut() {
-            ws.window_mirror_synced_rev = synced_rev;
+        if let Some(window_state) = self.try_window_state_mut() {
+            window_state.window_mirror_synced_rev = synced_rev;
         }
     }
 
@@ -861,9 +876,9 @@ impl WinApiState {
         if writes.is_empty() {
             return;
         }
-        let ws = self.window_state();
+        let window_state = self.window_state();
         for (vk, pressed) in writes {
-            if let Some(key) = ws.keyboard_state.get_mut(usize::from(vk)) {
+            if let Some(key) = window_state.keyboard_state.get_mut(usize::from(vk)) {
                 if pressed {
                     *key |= 0x80;
                 } else {
@@ -981,6 +996,14 @@ impl WinApiState {
     }
 
     /// Install the guest VA of the FLS value table (`TlsAlloc`/`FlsAlloc` use it).
+    /// Pin every loaded module against `FreeLibrary`: called once the exe's
+    /// static dependencies are in, whose IAT slots point into them.
+    pub fn pin_loaded_modules(&mut self) {
+        for module in self.module_state.loaded_modules.values_mut() {
+            module.static_dependency = true;
+        }
+    }
+
     pub fn set_guest_fls_table_va(&mut self, table_va: u64) {
         self.heap_state.guest_fls_table_va = table_va;
     }
@@ -1177,6 +1200,27 @@ impl WinApiState {
         crate::port::Scheduler::new(&mut self.kernel.sync)
     }
 
+    /// Whether `tid` must stop because another thread is exiting the process.
+    #[must_use]
+    pub fn is_thread_stopping(&self, tid: u32) -> bool {
+        self.kernel.sync.stops_thread(tid)
+    }
+
+    /// The exit code a worker passed to `ExitProcess`, if one did.
+    #[must_use]
+    pub fn worker_exit_code(&self) -> Option<u32> {
+        self.kernel.sync.exit_code()
+    }
+
+    /// The process-wide signal every CPU engine polls to leave guest code.
+    ///
+    /// The runtime takes it once at session init and installs it on the primary
+    /// and on every worker engine; `&self` because that is all init holds.
+    #[must_use]
+    pub fn stop_signal(&self) -> wie_cpu::StopSignal {
+        self.kernel.sync.stop_signal()
+    }
+
     /// Whether `ExitProcess` has been requested.
     ///
     /// On `WinApiState` rather than on the [`Self::scheduler`] handle because
@@ -1309,6 +1353,7 @@ impl WinApiState {
                 threads: ThreadState::primary(),
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::new(),
+                wine_dbg_prefix: ahash::HashMap::new(),
             },
             file_io: FileIoState {
                 executable_file_size,
@@ -1331,8 +1376,6 @@ impl WinApiState {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                ucrt_files: ahash::HashMap::new(),
-                ucrt_next_file_va: 0x0000_0000_6900_0000,
                 cached_streams: ahash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
@@ -1343,6 +1386,7 @@ impl WinApiState {
                 get_proc_address_cache: ahash::HashMap::with_capacity(64),
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
                 host_exports: ahash::HashMap::new(),
+                lifecycle: Default::default(),
             },
         })
     }
@@ -1386,6 +1430,7 @@ impl WinApiState {
                 threads: ThreadState::primary(),
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::new(),
+                wine_dbg_prefix: ahash::HashMap::new(),
             },
             file_io: FileIoState {
                 executable_file_size: 0,
@@ -1408,8 +1453,6 @@ impl WinApiState {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                ucrt_files: ahash::HashMap::new(),
-                ucrt_next_file_va: 0x0000_0000_6900_0000,
                 cached_streams: ahash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
@@ -1420,6 +1463,7 @@ impl WinApiState {
                 get_proc_address_cache: ahash::HashMap::new(),
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
                 host_exports: ahash::HashMap::new(),
+                lifecycle: Default::default(),
             },
         }
     }
@@ -1477,19 +1521,6 @@ impl<'a> HandlerContext<'a> {
             engine: &mut *self.engine,
             state: &mut *self.state,
         }
-    }
-
-    /// The common-dialog capability: the dialog session plumbing `comdlg32`
-    /// needs off `WindowState`, and nothing else (ADR-0005).
-    ///
-    /// A plain `&mut dyn` rather than a context struct like
-    /// [`Self::console`], because no `comdlg32` handler is dialog-only: each one
-    /// also builds or writes guest windows, which is `user32`'s machinery and
-    /// stays on `state`. Handlers therefore bind `ctx.state` and pass it to the
-    /// capability-typed helpers below it, and *those* are what the compiler
-    /// holds to the dialog surface.
-    pub fn dialogs(&mut self) -> &mut dyn crate::capability::WindowDialogAccess {
-        self.state
     }
 
     /// The last-error capability: read and write the process last-error alias,

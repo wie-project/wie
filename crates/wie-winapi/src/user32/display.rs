@@ -4,8 +4,8 @@ use super::{
     checked_address, write_guest_fixed_ansi, write_guest_fixed_utf16, write_guest_i32,
     write_guest_u32,
 };
-use crate::gdi32::{ArgReg, read_arg};
 use crate::state::DisplayMetrics;
+use crate::win64_args::{ArgReg, read_arg};
 
 pub(crate) fn write_monitor_info(
     engine: &mut dyn wie_cpu::CpuEngine,

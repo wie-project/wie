@@ -95,9 +95,12 @@ impl HostExportSite {
 
 /// Is `library!name` a guest-DLL export that a host handler serves?
 ///
-/// The registry is [`crate::sdl2`]'s export list today. Adding another guest
-/// module means adding another arm here — the mechanism itself (recording a
-/// site, planting the dispatch slot, falling through) is library-agnostic.
+/// The registry is [`crate::sdl2`]'s pixel movers plus [`crate::comdlg32`]'s
+/// open/save panels (the host half of Wine's `comdlg32.dll`, whose panels must
+/// be `NSOpenPanel`/`NSSavePanel` rather than guest-painted windows). Adding
+/// another guest module means adding another arm here — the mechanism itself
+/// (recording a site, planting the dispatch slot, falling through) is
+/// library-agnostic.
 ///
 /// `WIE_HOST_EXPORTS=0` (or the older `WIE_SDL2_NATIVE=0`) turns every host
 /// export off, which is the A/B switch: the same scene, twice, once with the
@@ -109,7 +112,7 @@ pub(crate) fn is_host_export(library: &str, name: &str) -> bool {
     if !enabled() {
         return false;
     }
-    crate::sdl2::is_host_export(library, name)
+    crate::sdl2::is_host_export(library, name) || crate::comdlg32::is_host_export(library, name)
 }
 
 /// Whether host exports are enabled at all (see [`is_host_export`]).
@@ -141,16 +144,16 @@ fn knob_value(value: Option<&str>) -> bool {
 }
 
 /// Table key for one guest-module export (`"sdl2.dll!sdl_fillrect"`).
-fn key(library: &str, name: &str) -> String {
-    let mut out = String::with_capacity(library.len() + name.len() + 1);
+fn export_table_key(library: &str, name: &str) -> String {
+    let mut key_text = String::with_capacity(library.len() + name.len() + 1);
     for c in library.chars() {
-        out.push(c.to_ascii_lowercase());
+        key_text.push(c.to_ascii_lowercase());
     }
-    out.push('!');
+    key_text.push('!');
     for c in name.chars() {
-        out.push(c.to_ascii_lowercase());
+        key_text.push(c.to_ascii_lowercase());
     }
-    out
+    key_text
 }
 
 /// Remember that the host serves `library!name`, and try to arm its slot.
@@ -161,7 +164,7 @@ fn key(library: &str, name: &str) -> String {
 ///
 /// Arming here is best-effort: SDL2's one-time init may rewrite the slot
 /// afterwards, and [`arm_and_fall_through`] re-arms on the next call.
-pub(crate) fn record(
+pub(crate) fn record_export_site(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
     library: &str,
@@ -184,11 +187,11 @@ pub(crate) fn record(
         slot_va: 0,
         slot_original: 0,
     };
-    arm(engine, &mut site);
+    arm_slot(engine, &mut site);
     state
         .module_state
         .host_exports
-        .insert(key(library, name), site);
+        .insert(export_table_key(library, name), site);
 }
 
 /// Resolve `library!name` to the fake VA a host handler dispatches on, using
@@ -208,7 +211,11 @@ pub(crate) fn resolve_fake_va(
     library: &str,
     name: &str,
 ) -> Result<Option<u64>> {
-    if let Some(site) = state.module_state.host_exports.get(&key(library, name)) {
+    if let Some(site) = state
+        .module_state
+        .host_exports
+        .get(&export_table_key(library, name))
+    {
         return Ok(Some(site.fake_va));
     }
     // `resolve` takes `&mut self`; cloning the handle keeps `state` free for
@@ -219,7 +226,7 @@ pub(crate) fn resolve_fake_va(
     let fake_va = resolver
         .resolve(library, name, 0)
         .context("failed to resolve a host-export fake VA")?;
-    record(engine, state, library, name, fake_va);
+    record_export_site(engine, state, library, name, fake_va);
     Ok(Some(fake_va))
 }
 
@@ -237,8 +244,8 @@ pub(crate) fn arm_and_fall_through(
     library: &str,
     name: &str,
 ) -> Result<u64> {
-    let k = key(library, name);
-    let Some(mut site) = state.module_state.host_exports.get(&k).copied() else {
+    let cache_key = export_table_key(library, name);
+    let Some(mut site) = state.module_state.host_exports.get(&cache_key).copied() else {
         anyhow::bail!("host export {library}!{name} was never resolved; no fall-through target");
     };
     // Re-read the slot: SDL2's one-time dynapi init (and an SDL_DYNAMIC_API
@@ -251,7 +258,10 @@ pub(crate) fn arm_and_fall_through(
         site.slot_original = current;
         write_u64(engine, site.slot_va, site.fake_va)
             .context("failed to re-arm a guest export dispatch slot")?;
-        state.module_state.host_exports.insert(k.clone(), site);
+        state
+            .module_state
+            .host_exports
+            .insert(cache_key.clone(), site);
     }
     if site.slot_va == 0 {
         return Ok(site.export_va);
@@ -314,7 +324,7 @@ fn find_module<'a>(
 /// applied, a data field, a non-trampoline export) is left alone. That check
 /// is what makes this safe on a build whose exports are plain function bodies:
 /// there is no slot to find, so nothing is written.
-fn arm(engine: &mut dyn CpuEngine, site: &mut HostExportSite) {
+fn arm_slot(engine: &mut dyn CpuEngine, site: &mut HostExportSite) {
     if site.slot_va == 0
         && let Some(slot_va) = derive_slot(engine, site.export_va)
         && slot_va != 0
@@ -380,11 +390,11 @@ pub(crate) fn record_for_test(
         slot_va: 0,
         slot_original: 0,
     };
-    arm(engine, &mut site);
+    arm_slot(engine, &mut site);
     state
         .module_state
         .host_exports
-        .insert(key(library, name), site);
+        .insert(export_table_key(library, name), site);
 }
 
 #[cfg(test)]

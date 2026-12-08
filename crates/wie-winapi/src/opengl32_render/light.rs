@@ -94,41 +94,42 @@ impl Default for LightState {
 impl GlCtx {
     /// `glEnable(GL_LIGHTi)` / `glDisable` — sets the light's enabled flag.
     pub(crate) fn set_light_enabled(&mut self, light: u32, enabled: bool) {
-        let index = usize::try_from(light.wrapping_sub(GL_LIGHT0)).unwrap_or(usize::MAX);
-        if let Some(slot) = self.lights.get_mut(index) {
+        let slot_index = usize::try_from(light.wrapping_sub(GL_LIGHT0)).unwrap_or(usize::MAX);
+        if let Some(slot) = self.lights.get_mut(slot_index) {
             slot.enabled = enabled;
         }
     }
 
     /// `glLightfv(light, pname, params)` — params is 1 or 4 floats.
     pub(crate) fn light_fv(&mut self, light: u32, pname: u32, params: &[f32]) {
-        let p = four(params);
+        let params4 = first_four_params(params);
         if !gl_capture(
             self,
             ListOp::LightFv {
                 light,
                 pname,
-                params: p,
+                params: params4,
             },
         ) {
             return;
         }
-        let params = p.as_slice();
+        let params = params4.as_slice();
         let index = usize::try_from(light.wrapping_sub(GL_LIGHT0)).unwrap_or(usize::MAX);
         let Some(slot) = self.lights.get_mut(index) else {
             self.set_error(GL_INVALID_ENUM);
             return;
         };
         match pname {
-            GL_AMBIENT => slot.ambient = four(params),
-            GL_DIFFUSE => slot.diffuse = four(params),
-            GL_SPECULAR => slot.specular = four(params),
+            GL_AMBIENT => slot.ambient = first_four_params(params),
+            GL_DIFFUSE => slot.diffuse = first_four_params(params),
+            GL_SPECULAR => slot.specular = first_four_params(params),
             GL_POSITION => {
                 // Transform by the CURRENT modelview: the light position is
                 // fixed in eye space for the frame's lighting.
                 let mv = self.modelview_stack.last().copied().unwrap_or(IDENTITY);
-                let p = four(params);
-                let transformed = transform_point([p[0], p[1], p[2], p[3]], &mv);
+                let params4 = first_four_params(params);
+                let transformed =
+                    transform_point([params4[0], params4[1], params4[2], params4[3]], &mv);
                 slot.position = transformed;
             }
             GL_CONSTANT_ATTENUATION => {
@@ -146,16 +147,22 @@ impl GlCtx {
 
     /// `glLightModelfv(pname, params)` — ambient (4f) / two-side (1f).
     pub(crate) fn light_model_fv(&mut self, pname: u32, params: &[f32]) {
-        let p = four(params);
-        if !gl_capture(self, ListOp::LightModelFv { pname, params: p }) {
+        let params4 = first_four_params(params);
+        if !gl_capture(
+            self,
+            ListOp::LightModelFv {
+                pname,
+                params: params4,
+            },
+        ) {
             return;
         }
-        let params = p.as_slice();
+        let params = params4.as_slice();
         match pname {
-            GL_LIGHT_MODEL_AMBIENT => self.light_model_ambient = four(params),
+            GL_LIGHT_MODEL_AMBIENT => self.light_model_ambient = first_four_params(params),
             GL_LIGHT_MODEL_TWO_SIDE => {
-                let on = params.first().copied().unwrap_or(0.0) != 0.0;
-                if on {
+                let is_two_side = params.first().copied().unwrap_or(0.0) != 0.0;
+                if is_two_side {
                     // Accepted but ignored: back faces use the same material.
                     tracing::debug!(target: "wiegui", "glLightModel: TWO_SIDE accepted-and-ignored");
                 }
@@ -166,13 +173,13 @@ impl GlCtx {
 
     /// `glMaterialfv(face, pname, params)` — 4-float material components.
     pub(crate) fn material_fv(&mut self, face: u32, pname: u32, params: &[f32]) {
-        let p = four(params);
+        let params4 = first_four_params(params);
         if !gl_capture(
             self,
             ListOp::MaterialFv {
                 face,
                 pname,
-                params: p,
+                params: params4,
             },
         ) {
             return;
@@ -182,10 +189,10 @@ impl GlCtx {
             return;
         }
         match pname {
-            GL_AMBIENT => self.material_ambient = four(params),
-            GL_DIFFUSE => self.material_diffuse = four(params),
-            GL_SPECULAR => self.material_specular = four(params),
-            GL_EMISSION => self.material_emission = four(params),
+            GL_AMBIENT => self.material_ambient = first_four_params(params),
+            GL_DIFFUSE => self.material_diffuse = first_four_params(params),
+            GL_SPECULAR => self.material_specular = first_four_params(params),
+            GL_EMISSION => self.material_emission = first_four_params(params),
             _ => self.set_error(GL_INVALID_ENUM),
         }
     }
@@ -213,26 +220,31 @@ impl GlCtx {
     /// lit color's alpha is the material's alpha). When `GL_LIGHTING` is off
     /// this returns the caller's unlit color unchanged.
     #[must_use]
-    pub(crate) fn lit_color(&self, pos: [f32; 4], normal: [f32; 3], base: [f32; 4]) -> [f32; 4] {
+    pub(crate) fn lit_color(
+        &self,
+        pos: [f32; 4],
+        normal: [f32; 3],
+        unlit_color: [f32; 4],
+    ) -> [f32; 4] {
         if !self.lighting {
-            return base;
+            return unlit_color;
         }
         let mv = self.modelview_stack.last().copied().unwrap_or(IDENTITY);
         let eye = transform_point([pos[0], pos[1], pos[2], 1.0], &mv);
-        let n = normalize3x3(transform_normal(normal, &mv));
+        let eye_normal = normalize3(transform_normal(normal, &mv));
         let mut color = self.material_emission;
         let ambient_model = self.light_model_ambient;
         for (i, c) in color.iter_mut().enumerate() {
             *c += ambient_model[i] * self.material_ambient[i];
         }
-        let mut light_on = false;
+        let mut any_light_enabled = false;
         for light in &self.lights {
             if !light.enabled {
                 continue;
             }
-            light_on = true;
+            any_light_enabled = true;
             // Direction FROM the vertex TO the light + the distance.
-            let (lx, ly, lz, dir_len) = if light.position[3] == 0.0 {
+            let (lx, ly, lz, light_dist) = if light.position[3] == 0.0 {
                 // Directional: the position is the direction to the light.
                 let (x, y, z) = (light.position[0], light.position[1], light.position[2]);
                 let len = (x * x + y * y + z * z).sqrt();
@@ -242,30 +254,31 @@ impl GlCtx {
                 let vx = light.position[0] - eye[0];
                 let vy = light.position[1] - eye[1];
                 let vz = light.position[2] - eye[2];
-                let d = (vx * vx + vy * vy + vz * vz).sqrt();
-                if d < 1.0e-6 {
-                    (vx, vy, vz, d.max(1.0e-6))
+                let dist = (vx * vx + vy * vy + vz * vz).sqrt();
+                if dist < 1.0e-6 {
+                    (vx, vy, vz, dist.max(1.0e-6))
                 } else {
-                    (vx / d, vy / d, vz / d, d)
+                    (vx / dist, vy / dist, vz / dist, dist)
                 }
             };
-            let ndotl = (n[0] * lx + n[1] * ly + n[2] * lz).max(0.0);
-            let atten = if dir_len.is_infinite() {
+            let ndotl = (eye_normal[0] * lx + eye_normal[1] * ly + eye_normal[2] * lz).max(0.0);
+            let attenuation = if light_dist.is_infinite() {
                 1.0
             } else {
-                let d = dir_len;
+                let dist = light_dist;
                 let denom = light.constant_attenuation
-                    + light.linear_attenuation * d
-                    + light.quadratic_attenuation * d * d;
+                    + light.linear_attenuation * dist
+                    + light.quadratic_attenuation * dist * dist;
                 if denom < 1.0e-6 { 1.0 } else { 1.0 / denom }
             };
             // Specular: H = normalize(L + V), V = eye → vertex.
             let (vx, vy, vz) = (-eye[0], -eye[1], -eye[2]);
-            let vlen = (vx * vx + vy * vy + vz * vz).sqrt().max(1.0e-6);
-            let (vx, vy, vz) = (vx / vlen, vy / vlen, vz / vlen);
+            let view_len = (vx * vx + vy * vy + vz * vz).sqrt().max(1.0e-6);
+            let (vx, vy, vz) = (vx / view_len, vy / view_len, vz / view_len);
             let (hx, hy, hz) = (lx + vx, ly + vy, lz + vz);
-            let hlen = (hx * hx + hy * hy + hz * hz).sqrt().max(1.0e-6);
-            let ndoth = ((n[0] * hx + n[1] * hy + n[2] * hz) / hlen).max(0.0);
+            let half_len = (hx * hx + hy * hy + hz * hz).sqrt().max(1.0e-6);
+            let ndoth = ((eye_normal[0] * hx + eye_normal[1] * hy + eye_normal[2] * hz) / half_len)
+                .max(0.0);
             let spec_factor = if self.material_shininess > 0.0 && ndotl > 0.0 {
                 ndoth.powf(self.material_shininess)
             } else {
@@ -278,10 +291,10 @@ impl GlCtx {
                 *c += light.specular[i] * self.material_specular[i] * spec_factor;
             }
             for (i, c) in color.iter_mut().enumerate() {
-                *c += atten * contrib[i];
+                *c += attenuation * contrib[i];
             }
         }
-        let _ = light_on; // reserved: emission-only fallback for no lights
+        let _ = any_light_enabled; // reserved: emission-only fallback for no lights
         color[0] = color[0].clamp(0.0, 1.0);
         color[1] = color[1].clamp(0.0, 1.0);
         color[2] = color[2].clamp(0.0, 1.0);
@@ -292,7 +305,7 @@ impl GlCtx {
 
 /// First four params (missing → the GL default for the pname's alpha is 1).
 #[must_use]
-fn four(params: &[f32]) -> [f32; 4] {
+fn first_four_params(params: &[f32]) -> [f32; 4] {
     let get = |i: usize| {
         params
             .get(i)
@@ -304,7 +317,7 @@ fn four(params: &[f32]) -> [f32; 4] {
 
 /// Transform a normal by the inverse-transpose of the modelview upper 3×3.
 #[must_use]
-fn transform_normal(n: [f32; 3], mv: &Mat4) -> [f32; 3] {
+fn transform_normal(normal: [f32; 3], mv: &Mat4) -> [f32; 3] {
     // Upper 3×3 of the column-major modelview: M[r][c] = m[c*4+r].
     let m00 = mv[0];
     let m01 = mv[4];
@@ -331,9 +344,9 @@ fn transform_normal(n: [f32; 3], mv: &Mat4) -> [f32; 3] {
         // Singular (e.g. a degenerate projection folded in): fall back to
         // the plain upper 3×3 (normalized downstream).
         return [
-            m00 * n[0] + m01 * n[1] + m02 * n[2],
-            m10 * n[0] + m11 * n[1] + m12 * n[2],
-            m20 * n[0] + m21 * n[1] + m22 * n[2],
+            m00 * normal[0] + m01 * normal[1] + m02 * normal[2],
+            m10 * normal[0] + m11 * normal[1] + m12 * normal[2],
+            m20 * normal[0] + m21 * normal[1] + m22 * normal[2],
         ];
     }
     let inv_det = 1.0 / det;
@@ -348,19 +361,19 @@ fn transform_normal(n: [f32; 3], mv: &Mat4) -> [f32; 3] {
     let c21 = (b * g - a * h) * inv_det;
     let c22 = (a * e - b * d) * inv_det;
     [
-        c00 * n[0] + c01 * n[1] + c02 * n[2],
-        c10 * n[0] + c11 * n[1] + c12 * n[2],
-        c20 * n[0] + c21 * n[1] + c22 * n[2],
+        c00 * normal[0] + c01 * normal[1] + c02 * normal[2],
+        c10 * normal[0] + c11 * normal[1] + c12 * normal[2],
+        c20 * normal[0] + c21 * normal[1] + c22 * normal[2],
     ]
 }
 
 /// Normalize a 3-vector (zero vector stays zero).
 #[must_use]
-fn normalize3x3(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+fn normalize3(vec3: [f32; 3]) -> [f32; 3] {
+    let len = (vec3[0] * vec3[0] + vec3[1] * vec3[1] + vec3[2] * vec3[2]).sqrt();
     if len < 1.0e-6 {
-        v
+        vec3
     } else {
-        [v[0] / len, v[1] / len, v[2] / len]
+        [vec3[0] / len, vec3[1] / len, vec3[2] / len]
     }
 }

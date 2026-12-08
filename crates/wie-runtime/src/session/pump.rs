@@ -7,7 +7,7 @@
 //! session journaling, the host bridges, and child-process spawns.
 
 use super::RuntimeProfile;
-use super::callback::{GuestCallbackCompletion, PendingGuestCallback};
+use super::callback::{CallbackKind, GuestCallbackCompletion, PendingGuestCallback};
 use super::journal_api_return;
 use crate::hooks::ResolvedFakeApi;
 use crate::quantum::{QuantumCore, QuantumHooks, Step};
@@ -21,8 +21,8 @@ use std::time::Instant;
 use wie_cpu::CpuError;
 use wie_winapi::port::{
     DLL_PROCESS_ATTACH, DueTimer, DueTimerKind, GuestCallbackRequest, HostParkReason,
-    StaticDllMain, WOM_DONE, WaveOutCallbackKind, WinApiControlSignal, WinApiState,
-    prepare_dll_main_call,
+    InitOnceCallbackRequest, OuterReturn, StaticDllMain, WOM_DONE, WaveOutCallbackKind,
+    WinApiControlSignal, WinApiState, prepare_dll_main_call,
 };
 
 /// `process_dying` read through the port, as a plain fn so the three park loops
@@ -212,13 +212,13 @@ impl<'a> SessionPumpHooks<'a> {
     /// on the primary engine without the WinAPI lock.
     fn publish_last_error_to_guest(&mut self, core: &mut QuantumCore<'_>) {
         let primary_tid = self.primary_tid;
-        core.with_locked(|engine, st| {
-            if st.active_tid() != primary_tid {
-                st.activate_thread(primary_tid);
+        core.with_locked(|engine, winapi_state| {
+            if winapi_state.active_tid() != primary_tid {
+                winapi_state.activate_thread(primary_tid);
             }
             wie_winapi::port::bind_current_tid(primary_tid);
-            st.absorb_guest_last_error(engine);
-            st.publish_last_error_to_guest(engine);
+            winapi_state.absorb_guest_last_error(engine);
+            winapi_state.publish_last_error_to_guest(engine);
         });
     }
 
@@ -265,12 +265,10 @@ impl<'a> SessionPumpHooks<'a> {
 
         self.pending_callbacks.push(PendingGuestCallback {
             dispatch_rsp,
-            request,
             outer_library,
             outer_name,
             outer_fake_va,
-            outer_return: request.outer_return,
-            enumeration_id: None,
+            kind: CallbackKind::OneShot { request },
         });
 
         Ok(())
@@ -306,12 +304,41 @@ impl<'a> SessionPumpHooks<'a> {
 
         self.pending_callbacks.push(PendingGuestCallback {
             dispatch_rsp,
-            request,
             outer_library,
             outer_name,
             outer_fake_va,
-            outer_return: request.outer_return,
-            enumeration_id: Some(enumeration_id),
+            kind: CallbackKind::Enumeration {
+                request,
+                id: enumeration_id,
+            },
+        });
+
+        Ok(())
+    }
+
+    /// Begins the guest `INIT_ONCE_FN` of an `InitOnceExecuteOnce` slow path.
+    ///
+    /// One-shot: the callback runs once and its BOOL completes the outer API
+    /// (see [`CallbackKind::InitOnce`]), so there is no continuation.
+    fn begin_guest_init_once_callback(
+        &mut self,
+        core: &mut QuantumCore<'_>,
+        request: InitOnceCallbackRequest,
+        outer_library: Arc<str>,
+        outer_name: Arc<str>,
+        outer_fake_va: u64,
+    ) -> Result<()> {
+        let trampoline = core.layout().callback_return_trampoline_va;
+        let dispatch_rsp = core.with_locked(|engine, _| {
+            crate::guest_callback::install_guest_init_once_frame(engine, &request, trampoline)
+        })?;
+
+        self.pending_callbacks.push(PendingGuestCallback {
+            dispatch_rsp,
+            outer_library,
+            outer_name,
+            outer_fake_va,
+            kind: CallbackKind::InitOnce(request),
         });
 
         Ok(())
@@ -336,9 +363,12 @@ impl<'a> SessionPumpHooks<'a> {
 
         // Full-iteration continuation: while the callback returns non-zero and
         // more items remain, re-enter with the next item instead of completing
-        // the outer API. One-shot callers (EnumWindows, WndProc dispatch) have
-        // `enumeration_id == None` and always fall through to completion.
-        if let Some(enumeration_id) = pending.enumeration_id
+        // the outer API. One-shot callers (EnumWindows, WndProc dispatch, an
+        // `INIT_ONCE_FN`) are not enumerations and always fall through to
+        // completion.
+        if let CallbackKind::Enumeration {
+            id: enumeration_id, ..
+        } = pending.kind
             && lresult != 0
         {
             let next = core.with_locked(|engine, winapi_state| {
@@ -369,22 +399,25 @@ impl<'a> SessionPumpHooks<'a> {
         }
 
         let (return_value, return_address) = core.with_locked(|engine, _| {
-            crate::guest_callback::finish_guest_callback(
-                engine,
-                pending.dispatch_rsp,
-                pending.outer_return,
-            )
+            // An `INIT_ONCE_FN` has no fixed return: its BOOL both completes (or
+            // resets) the guest `INIT_ONCE` word and is what the outer API
+            // returns, so the completion happens here, still under the lock.
+            let outer_return = match pending.kind {
+                CallbackKind::InitOnce(request) => OuterReturn::Fixed(
+                    wie_winapi::port::complete_init_once(engine, request, lresult)?,
+                ),
+                kind => kind.outer_return(),
+            };
+            crate::guest_callback::finish_guest_callback(engine, pending.dispatch_rsp, outer_return)
         })?;
 
         tracing::debug!(
             outer_library = %pending.outer_library.as_ref(),
             outer_name = %pending.outer_name.as_ref(),
-            callback = pending.request.callback_address,
-            hwnd = pending.request.window_handle,
-            message = pending.request.message,
+            callback = pending.kind.callback_address(),
             return_value,
             resume = return_address,
-            "completed guest window callback"
+            "completed guest callback"
         );
 
         Ok(GuestCallbackCompletion {
@@ -398,6 +431,24 @@ impl<'a> SessionPumpHooks<'a> {
 }
 
 impl QuantumHooks for SessionPumpHooks<'_> {
+    fn on_activated(
+        &mut self,
+        _core: &mut QuantumCore<'_>,
+        winapi_state: &mut WinApiState,
+    ) -> Result<Option<Step>> {
+        // A worker called `ExitProcess`: the primary runs no more guest code
+        // and ends the session with that code once the worker has finished.
+        if let Some(code) = winapi_state.worker_exit_code() {
+            return Ok(Some(Step::Stop(EntryTraceTermination::ExitProcess {
+                code,
+            })));
+        }
+        if winapi_state.is_thread_stopping(winapi_state.active_tid()) {
+            return Ok(Some(Step::Park(HostParkReason::PthreadWait)));
+        }
+        Ok(None)
+    }
+
     fn prepare_quantum(&mut self, core: &mut QuantumCore<'_>) -> Result<usize> {
         let index = *self.next_api_index;
         *self.next_api_index = self
@@ -763,6 +814,16 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             }
         }
 
+        // A worker is exiting the process: this call is never dispatched, and
+        // the next activation parks the primary.
+        if guard.is_thread_stopping(guard.active_tid()) {
+            return Ok(Step::Next);
+        }
+        if resolved.traits.exit_process()
+            && wie_winapi::dll_lifecycle::process_exiting(core.engine(), &mut guard)?
+        {
+            return Ok(Step::Next);
+        }
         if resolved.traits.exit_process() {
             let handler_t0 = self.profile_enabled.then(Instant::now);
             let exit_code_raw = core
@@ -856,8 +917,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             // stop).
             let handler_t0 = self.profile_enabled.then(Instant::now);
             {
-                let st = &mut *guard;
-                core.run_handler(st, resolved)?;
+                let winapi_state = &mut *guard;
+                core.run_handler(winapi_state, resolved)?;
             }
             if let Some(t0) = handler_t0 {
                 self.profile
@@ -1073,73 +1134,76 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         }
                         Ok(Step::Next)
                     }
-                    Ok(WinApiControlSignal::FileDialogBridgeRequested { request }) => Ok(self
-                        .dispatch_native_bridge(
+                    Ok(WinApiControlSignal::InitOnceCallbackRequested { request }) => {
+                        self.charged_api = self.charged_api.saturating_add(1);
+                        drop(guard);
+                        let outer_library = self.intern_api_name(resolved.library.as_ref());
+                        let outer_name = self.intern_api_name(resolved.name.as_ref());
+                        self.events.push(EntryTraceEvent {
+                            index: api_index,
+                            library: Arc::clone(&outer_library),
+                            name: Arc::clone(&outer_name),
+                            fake_target_va: hook_address,
+                            handled: true,
+                            return_value: None,
+                            return_address: None,
+                        });
+                        if let Err(error) = self.begin_guest_init_once_callback(
                             core,
-                            guard,
-                            |st| st.window_state().file_dialog_bridge.take(),
-                            |bridge| bridge.and_then(|hook| hook(&request)),
-                            |st, bridge, picked| {
-                                let window_state = st.window_state();
-                                window_state.file_dialog_bridge = bridge;
-                                if let Some(pending) =
-                                    window_state.pending_native_file_dialog.as_mut()
-                                {
-                                    pending.pick = picked;
-                                }
-                            },
-                        )),
+                            request,
+                            outer_library,
+                            outer_name,
+                            hook_address,
+                        ) {
+                            return Ok(Step::Stop(EntryTraceTermination::RuntimeStop(format!(
+                                "failed to begin InitOnce callback: {error}"
+                            ))));
+                        }
+                        Ok(Step::Next)
+                    }
                     Ok(WinApiControlSignal::MessageBoxBridgeRequested { request }) => Ok(self
                         .dispatch_native_bridge(
                             core,
                             guard,
-                            |st| st.present().message_box_bridge.take(),
+                            |winapi_state| winapi_state.present().message_box_bridge.take(),
                             |bridge| {
                                 bridge.map(|hook| {
                                     hook(&request.caption, &request.text, request.message_box_type)
                                 })
                             },
-                            |st, bridge, picked| {
-                                st.present().message_box_bridge = bridge;
-                                if let Some(pending) =
-                                    st.window_state().pending_native_message_box.as_mut()
+                            |winapi_state, bridge, picked| {
+                                winapi_state.present().message_box_bridge = bridge;
+                                if let Some(pending) = winapi_state
+                                    .window_state()
+                                    .pending_native_message_box
+                                    .as_mut()
                                 {
                                     pending.pick = picked;
                                 }
                             },
                         )),
-                    Ok(WinApiControlSignal::PrintDialogBridgeRequested { request }) => Ok(self
-                        .dispatch_native_bridge(
+                    Ok(WinApiControlSignal::FileDialogBridgeRequested { request }) => {
+                        // The request is plain data (paths, a name, filters);
+                        // the pick comes back through the pending record the
+                        // handler left behind, exactly like the MessageBox
+                        // alert's chosen id.
+                        Ok(self.dispatch_native_bridge(
                             core,
                             guard,
-                            |st| st.window_state().print_dialog_bridge.take(),
+                            |winapi_state| winapi_state.present().file_dialog_bridge.take(),
                             |bridge| bridge.and_then(|hook| hook(&request)),
-                            |st, bridge, picked| {
-                                let window_state = st.window_state();
-                                window_state.print_dialog_bridge = bridge;
-                                if let Some(pending) =
-                                    window_state.pending_native_print_dialog.as_mut()
+                            |winapi_state, bridge, picked| {
+                                winapi_state.present().file_dialog_bridge = bridge;
+                                if let Some(pending) = winapi_state
+                                    .window_state()
+                                    .pending_native_file_dialog
+                                    .as_mut()
                                 {
                                     pending.pick = picked;
                                 }
                             },
-                        )),
-                    Ok(WinApiControlSignal::PageSetupBridgeRequested { request }) => Ok(self
-                        .dispatch_native_bridge(
-                            core,
-                            guard,
-                            |st| st.window_state().page_setup_dialog_bridge.take(),
-                            |bridge| bridge.and_then(|hook| hook(&request)),
-                            |st, bridge, picked| {
-                                let window_state = st.window_state();
-                                window_state.page_setup_dialog_bridge = bridge;
-                                if let Some(pending) =
-                                    window_state.pending_native_page_setup.as_mut()
-                                {
-                                    pending.pick = picked;
-                                }
-                            },
-                        )),
+                        ))
+                    }
                     Ok(WinApiControlSignal::PrintJobBridgeRequested { request }) => {
                         // The request is moved in BY VALUE (the ~34 MB page
                         // canvases travel straight into the native pipeline —
@@ -1147,10 +1211,10 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         Ok(self.dispatch_native_bridge(
                             core,
                             guard,
-                            |st| st.window_state().print_job_bridge.take(),
+                            |winapi_state| winapi_state.window_state().print_job_bridge.take(),
                             |bridge| bridge.map(|hook| hook(request)),
-                            |st, bridge, succeeded| {
-                                let window_state = st.window_state();
+                            |winapi_state, bridge, succeeded| {
+                                let window_state = winapi_state.window_state();
                                 window_state.print_job_bridge = bridge;
                                 if let Some(pending) =
                                     window_state.pending_native_print_job.as_mut()
@@ -1182,10 +1246,10 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         // lock is held so the child sees the same C:\ / D:\
                         // mapping.
                         let (bottle_root, drive_d_root) = {
-                            let st = &mut *guard;
+                            let winapi_state = &mut *guard;
                             (
-                                st.volumes().bottle_root.clone(),
-                                st.volumes().drive_d_root.clone(),
+                                winapi_state.volumes().bottle_root.clone(),
+                                winapi_state.volumes().drive_d_root.clone(),
                             )
                         };
                         drop(guard);
@@ -1211,12 +1275,14 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         // (hProcess, hThread, dwProcessId, dwThreadId).
                         let spawn_outcome: Option<(u64, u64, u32, u32)> = match build {
                             Ok(mut child) => {
-                                let pid =
-                                    core.with_locked(|_, st| st.scheduler().alloc_child_pid());
-                                let (h_process, proc_obj) =
-                                    core.with_locked(|_, st| st.scheduler().register_process(pid));
-                                let (h_thread, thread_obj) = core.with_locked(|_, st| {
-                                    st.scheduler().register_detached_thread(pid)
+                                let pid = core.with_locked(|_, winapi_state| {
+                                    winapi_state.scheduler().alloc_child_pid()
+                                });
+                                let (h_process, proc_obj) = core.with_locked(|_, winapi_state| {
+                                    winapi_state.scheduler().register_process(pid)
+                                });
+                                let (h_thread, thread_obj) = core.with_locked(|_, winapi_state| {
+                                    winapi_state.scheduler().register_detached_thread(pid)
                                 });
                                 let spawned = std::thread::Builder::new()
                                     .name(format!("wie-child-{pid}"))
@@ -1261,10 +1327,10 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                             error = %error,
                                             "failed to spawn child host thread"
                                         );
-                                        core.with_locked(|_, st| {
-                                            st.scheduler().remove_object(h_process);
-                                            st.scheduler().remove_object(h_thread);
-                                            st.scheduler().forget_process(pid);
+                                        core.with_locked(|_, winapi_state| {
+                                            winapi_state.scheduler().remove_object(h_process);
+                                            winapi_state.scheduler().remove_object(h_thread);
+                                            winapi_state.scheduler().forget_process(pid);
                                         });
                                         None
                                     }
@@ -1544,16 +1610,16 @@ impl super::RuntimeSession {
                             // Clone queue under lock, park **without** process
                             // locks so the CS owner can Leave and wake us.
                             let t0 = Instant::now();
-                            let q = self
-                                .process
-                                .with_mut(|_, st| wie_winapi::port::resolve_cs_queue(st, cs));
-                            q.park_brief();
+                            let queue = self.process.with_mut(|_, winapi_state| {
+                                wie_winapi::port::resolve_cs_queue(winapi_state, cs)
+                            });
+                            queue.park_brief();
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             // Retry Enter: per-thread engine keeps primary
                             // regs; only restore TLS.
-                            self.process.with_mut(|_eng, st| {
-                                st.activate_thread(primary_tid);
+                            self.process.with_mut(|_eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
                             });
                             wie_winapi::port::bind_current_tid(primary_tid);
                             // Do not charge API index again — undo increment.
@@ -1564,8 +1630,8 @@ impl super::RuntimeSession {
                             // locks so workers can ExitThread / SetEvent /
                             // CreateThread.
                             drop(self.process.drain_spawns());
-                            let target = self.process.with_mut(|_, st| {
-                                wie_winapi::port::resolve_wait_target(st, handle)
+                            let target = self.process.with_mut(|_, winapi_state| {
+                                wie_winapi::port::resolve_wait_target(winapi_state, handle)
                             });
                             // Event-driven infinite wait (Painpoint 1):
                             // register on the object's waiter registry FIRST,
@@ -1613,14 +1679,18 @@ impl super::RuntimeSession {
                                             )
                                             .unwrap_or(0);
                                             let bound = {
-                                                let next = self.process.with_winapi_ref(|st| {
-                                                    st.winmm_ref()
-                                                        .and_then(|w| w.next_due_in_ms(now))
-                                                });
-                                                let period = self.process.with_winapi_ref(|st| {
-                                                    st.winmm_ref()
-                                                        .map_or(0, |w| w.timer_period_ms())
-                                                });
+                                                let next =
+                                                    self.process.with_winapi_ref(|winapi_state| {
+                                                        winapi_state
+                                                            .winmm_ref()
+                                                            .and_then(|w| w.next_due_in_ms(now))
+                                                    });
+                                                let period =
+                                                    self.process.with_winapi_ref(|winapi_state| {
+                                                        winapi_state
+                                                            .winmm_ref()
+                                                            .map_or(0, |w| w.timer_period_ms())
+                                                    });
                                                 let base = next.unwrap_or(50);
                                                 base.min(if period > 0 { period } else { 50 })
                                                     .max(1)
@@ -1629,14 +1699,17 @@ impl super::RuntimeSession {
                                                 None,
                                                 std::time::Duration::from_millis(u64::from(bound)),
                                             );
-                                            let due = self.process.with_winapi_ref(|st| {
-                                                let now2 = u32::try_from(
-                                                    wie_winapi::port::tick_count_32()
-                                                        & u64::from(u32::MAX),
-                                                )
-                                                .unwrap_or(0);
-                                                st.winmm_ref().is_some_and(|w| w.peek_due(now2))
-                                            });
+                                            let due =
+                                                self.process.with_winapi_ref(|winapi_state| {
+                                                    let now2 = u32::try_from(
+                                                        wie_winapi::port::tick_count_32()
+                                                            & u64::from(u32::MAX),
+                                                    )
+                                                    .unwrap_or(0);
+                                                    winapi_state
+                                                        .winmm_ref()
+                                                        .is_some_and(|w| w.peek_due(now2))
+                                                });
                                             if due {
                                                 timer_wake = true;
                                                 break;
@@ -1653,8 +1726,8 @@ impl super::RuntimeSession {
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             if !timer_wake {
-                                self.process.with_mut(|eng, st| {
-                                    st.activate_thread(primary_tid);
+                                self.process.with_mut(|eng, winapi_state| {
+                                    winapi_state.activate_thread(primary_tid);
                                     wie_winapi::port::bind_current_tid(primary_tid);
                                     let _ =
                                         eng.return_from_win64_api(u64::from(result)).map_err(|e| {
@@ -1679,9 +1752,9 @@ impl super::RuntimeSession {
                             // or the process starts dying — then re-enter the
                             // idempotent handler.
                             let t0 = Instant::now();
-                            let park = self
-                                .process
-                                .with_mut(|_, st| wie_winapi::port::take_park(st, primary_tid));
+                            let park = self.process.with_mut(|_, winapi_state| {
+                                wie_winapi::port::take_park(winapi_state, primary_tid)
+                            });
                             match park {
                                 Some(park) => {
                                     let deadline = Instant::now() + park.slice;
@@ -1728,11 +1801,14 @@ impl super::RuntimeSession {
                             // park, not after it: sleep is the guest giving up
                             // the CPU, so a spawn waiting on it may as well run.
                             drop(self.process.drain_spawns());
-                            std::thread::sleep(wie_winapi::port::sleep_park_duration(milliseconds));
+                            crate::quantum::sleep_unless(
+                                wie_winapi::port::sleep_park_duration(milliseconds),
+                                || self.process.with_winapi_ref(winapi_is_dying),
+                            );
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            self.process.with_mut(|eng, st| {
-                                st.activate_thread(primary_tid);
+                            self.process.with_mut(|eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
                                 wie_winapi::port::bind_current_tid(primary_tid);
                                 let _ = eng.return_from_win64_api(0).map_err(|e| {
                                     tracing::error!("guest stack corrupted on sleep park: {e}")
@@ -1745,15 +1821,15 @@ impl super::RuntimeSession {
                         }
                         HostParkReason::WaitMultiple => {
                             drop(self.process.drain_spawns());
-                            let req = self
-                                .process
-                                .with_mut(|_, st| st.scheduler().take_multi_wait(primary_tid));
+                            let req = self.process.with_mut(|_, winapi_state| {
+                                winapi_state.scheduler().take_multi_wait(primary_tid)
+                            });
                             let t0 = Instant::now();
                             let result = match req {
                                 Some(req) => {
-                                    let targets = self
-                                        .process
-                                        .with_mut(|_, st| st.wait_targets(&req.handles));
+                                    let targets = self.process.with_mut(|_, winapi_state| {
+                                        winapi_state.wait_targets(&req.handles)
+                                    });
                                     match targets {
                                         Some(targets) => {
                                             if req.timeout_ms == wie_winapi::port::INFINITE {
@@ -1808,8 +1884,8 @@ impl super::RuntimeSession {
                             };
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            self.process.with_mut(|eng, st| {
-                                st.activate_thread(primary_tid);
+                            self.process.with_mut(|eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
                                 wie_winapi::port::bind_current_tid(primary_tid);
                                 let _ = eng.return_from_win64_api(u64::from(result)).map_err(|e| {
                                     tracing::error!("guest stack corrupted on wait park: {e}")

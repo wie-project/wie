@@ -506,14 +506,8 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::guest_memory::with_typed_write;
+    use crate::test_support::test_engine_pages_only;
     use wie_cpu::{CpuEngine, IcedCpu};
-
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
 
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
         let mut bytes = vec![0_u8; len];
@@ -540,7 +534,7 @@ mod tests {
     /// view.
     #[test]
     fn di_device_object_data_write_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7400_u64;
         with_typed_write::<DiDeviceObjectData, _, _>(&mut engine, va, |dod| {
             dod.offset = 0x0C;
@@ -574,7 +568,7 @@ mod tests {
     /// it is at 0x18, not the 0x14 a 32-bit build would use.
     #[test]
     fn di_data_format_read_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7500_u64;
         let mut bytes = vec![0_u8; 32];
         bytes[0x00..0x04].copy_from_slice(&32_u32.to_le_bytes());
@@ -587,15 +581,19 @@ mod tests {
             .mem_write(va, &bytes)
             .expect("write raw DIDATAFORMAT");
 
-        crate::guest_memory::with_typed_read::<DiDataFormat, _, _>(&mut engine, va, |df| {
-            assert_eq!(df.size, 32, "dwSize @0x00");
-            assert_eq!(df.object_size, 16, "dwObjSize @0x04");
-            assert_eq!(df.flags, 0xC0, "dwFlags @0x08");
-            assert_eq!(df.data_size, 16, "dwDataSize @0x0C");
-            assert_eq!(df.num_objects, 4, "dwNumObjs @0x10");
-            assert_eq!(df.objects, 0x7600, "rgodf @0x18");
-            Ok(())
-        })
+        crate::guest_memory::with_typed_read::<DiDataFormat, _, _>(
+            &mut engine,
+            va,
+            |data_format| {
+                assert_eq!(data_format.size, 32, "dwSize @0x00");
+                assert_eq!(data_format.object_size, 16, "dwObjSize @0x04");
+                assert_eq!(data_format.flags, 0xC0, "dwFlags @0x08");
+                assert_eq!(data_format.data_size, 16, "dwDataSize @0x0C");
+                assert_eq!(data_format.num_objects, 4, "dwNumObjs @0x10");
+                assert_eq!(data_format.objects, 0x7600, "rgodf @0x18");
+                Ok(())
+            },
+        )
         .expect("typed DIDATAFORMAT read");
     }
 
@@ -605,7 +603,7 @@ mod tests {
     /// `dwAxes` at the wrong stride would mis-detect the device class.
     #[test]
     fn di_dev_caps_write_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7700_u64;
         with_typed_write::<DiDevCaps, _, _>(&mut engine, va, |caps| {
             caps.size = 44;
@@ -635,21 +633,21 @@ mod tests {
     /// 0x24 are the two offsets a guest's device-class check depends on.
     #[test]
     fn di_device_instance_write_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7800_u64;
         let product_guid = {
             let mut g = [0_u8; 16];
             g[0..4].copy_from_slice(&0xA426_D2D6_u32.to_le_bytes());
             g
         };
-        with_typed_write::<DiDeviceInstance, _, _>(&mut engine, va, |di| {
-            di.size = 580;
-            di.guid_product = product_guid;
-            di.device_type = 0x1202;
-            di.instance_name[0..5].copy_from_slice(b"WIE  ");
-            di.product_name[0..3].copy_from_slice(b"MSE");
-            di.usage_page = 0x0002;
-            di.usage = 0x0002;
+        with_typed_write::<DiDeviceInstance, _, _>(&mut engine, va, |device_instance| {
+            device_instance.size = 580;
+            device_instance.guid_product = product_guid;
+            device_instance.device_type = 0x1202;
+            device_instance.instance_name[0..5].copy_from_slice(b"WIE  ");
+            device_instance.product_name[0..3].copy_from_slice(b"MSE");
+            device_instance.usage_page = 0x0002;
+            device_instance.usage = 0x0002;
             Ok(())
         })
         .expect("typed DIDEVICEINSTANCEA write");
@@ -669,13 +667,13 @@ mod tests {
     /// button loop depends on; `DIMOUSESTATE2` shares it.
     #[test]
     fn di_mouse_state_write_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x7900_u64;
-        with_typed_write::<DiMouseState, _, _>(&mut engine, va, |ms| {
-            ms.x = -3;
-            ms.y = 7;
-            ms.z = 0;
-            ms.buttons = [0x80, 0x00, 0x80, 0x00];
+        with_typed_write::<DiMouseState, _, _>(&mut engine, va, |mouse_state| {
+            mouse_state.x = -3;
+            mouse_state.y = 7;
+            mouse_state.z = 0;
+            mouse_state.buttons = [0x80, 0x00, 0x80, 0x00];
             Ok(())
         })
         .expect("typed DIMOUSESTATE write");

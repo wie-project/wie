@@ -53,6 +53,7 @@ fn read_or_peek(cx: &mut ConsoleCall<'_>, api: &str, consume: bool) -> Result<Wi
     if handle != crate::kernel32::FAKE_STDIN_HANDLE {
         return ret_invalid_handle(cx, api);
     }
+    cx.state.flush_console();
     pump::ensure_input_ready(cx.state.console());
 
     let capacity = usize::try_from(length)
@@ -139,6 +140,7 @@ pub fn handle_get_number_of_console_input_events(
     if handle != crate::kernel32::FAKE_STDIN_HANDLE || count_va == 0 {
         return ret_invalid_handle(cx, "GetNumberOfConsoleInputEvents");
     }
+    cx.state.flush_console();
     pump::ensure_input_ready(cx.state.console());
     let _ = pump::pump(cx.state.console(), 0);
     let count = u32::try_from(cx.state.console().pending_input.len()).unwrap_or(u32::MAX);

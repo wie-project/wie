@@ -59,17 +59,17 @@ pub(super) fn cond_wake(
     state: &mut WinApiState,
     all: bool,
 ) -> Result<WinApiHandlerResult> {
-    let cv = engine.read_rcx()?;
-    let Some(id) = cond_id(engine, state, cv) else {
+    let cond_va = engine.read_rcx()?;
+    let Some(id) = cond_id(engine, state, cond_va) else {
         return ret_int(engine, EINVAL);
     };
-    if let Some(c) = state.pthread().conds.get_mut(&id) {
+    if let Some(cond_state) = state.pthread().conds.get_mut(&id) {
         if all {
-            c.signal_all();
+            cond_state.signal_all();
         } else {
-            c.signal_one();
+            cond_state.signal_one();
         }
-        c.queue.wake();
+        cond_state.queue.wake();
     }
     ret_int(engine, 0)
 }
@@ -104,15 +104,15 @@ pub(super) fn cond_wait(
                 .is_some_and(|c| c.is_signaled(me));
             let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
             if !signaled && !expired {
-                let Some(c) = state.pthread().conds.get(&cond) else {
+                let Some(cond_state) = state.pthread().conds.get(&cond) else {
                     state.pthread().pending.remove(&tid);
                     return ret_int(engine, EINVAL);
                 };
-                let queue = Arc::clone(&c.queue);
+                let queue = Arc::clone(&cond_state.queue);
                 return Err(park_on(state, &queue, slice_until(deadline)));
             }
-            if let Some(c) = state.pthread().conds.get_mut(&cond) {
-                c.remove(me);
+            if let Some(cond_state) = state.pthread().conds.get_mut(&cond) {
+                cond_state.remove(me);
             }
             let result = if signaled { 0 } else { ETIMEDOUT };
             state.pthread().pending.insert(
@@ -135,17 +135,22 @@ pub(super) fn cond_wait(
 
         // Phase 1: fresh call — release the mutex and register as a waiter.
         _ => {
-            let cv = engine.read_rcx()?;
-            let m = engine.read_rdx()?;
-            let ts = engine.read_r8()?;
+            let cond_va = engine.read_rcx()?;
+            let mutex_va = engine.read_rdx()?;
+            let timespec_va = engine.read_r8()?;
             let deadline = match source {
                 DeadlineSource::None => None,
-                DeadlineSource::Absolute { bits64 } => absolute_deadline(engine, ts, bits64),
-                DeadlineSource::Relative { bits64 } => relative_deadline(engine, ts, bits64),
+                DeadlineSource::Absolute { bits64 } => {
+                    absolute_deadline(engine, timespec_va, bits64)
+                }
+                DeadlineSource::Relative { bits64 } => {
+                    relative_deadline(engine, timespec_va, bits64)
+                }
             };
-            let (Some(cond), Some(mutex)) =
-                (cond_id(engine, state, cv), mutex_id(engine, state, m))
-            else {
+            let (Some(cond), Some(mutex)) = (
+                cond_id(engine, state, cond_va),
+                mutex_id(engine, state, mutex_va),
+            ) else {
                 return ret_int(engine, EINVAL);
             };
             let Some(mx) = state.pthread().mutexes.get_mut(&mutex) else {
@@ -157,14 +162,14 @@ pub(super) fn cond_wait(
             };
             mx.queue.wake();
 
-            let Some(c) = state.pthread().conds.get_mut(&cond) else {
+            let Some(cond_state) = state.pthread().conds.get_mut(&cond) else {
                 return ret_int(engine, EINVAL);
             };
-            c.waiters.push(CondWaiter {
+            cond_state.waiters.push(CondWaiter {
                 pt: me,
                 signaled: false,
             });
-            let queue = Arc::clone(&c.queue);
+            let queue = Arc::clone(&cond_state.queue);
             state.pthread().pending.insert(
                 tid,
                 PtPending::CondWait {

@@ -3,20 +3,17 @@ use super::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
     FAKE_CURRENT_PROCESS_ID, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
     PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET, WORKER_STACK_REGION_BASE,
-    WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, checked_address,
-    read_create_file_stack_u32, read_u64, write_guest_u32, write_guest_u64,
+    WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, checked_address, write_guest_u16,
+    write_guest_u32, write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
 use crate::guest_memory::with_typed_write;
 use crate::guest_string::read_arg_string;
+use crate::win64_args::arg;
 
 /// Byte size of `STARTUPINFO{A,W}` (both variants share the Win64 layout).
 const STARTUPINFO_CB: u32 = 104;
-/// Win64 stack offset of `CreateProcess`'s `lpEnvironment` argument.
-const CREATE_PROCESS_ENV_STACK_OFFSET: u64 = 0x38;
-/// Win64 stack offset of `CreateProcess`'s `lpProcessInformation` argument.
-const CREATE_PROCESS_PROCESS_INFO_STACK_OFFSET: u64 = 0x50;
 
 /// Write the Win64 `STARTUPINFO{A,W}` struct (both variants are
 /// layout-identical: the ANSI character pointers are still 8 bytes).
@@ -139,11 +136,7 @@ pub fn handle_get_process_times(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let creation = engine.read_rdx().context("GetProcessTimes RDX")?;
     let exit_t = engine.read_r8().context("GetProcessTimes R8")?;
     let kernel = engine.read_r9().context("GetProcessTimes R9")?;
-    let rsp = engine.read_rsp().context("GetProcessTimes RSP")?;
-    let user = read_u64(
-        engine,
-        checked_address(rsp, 0x28, "GetProcessTimes lpUserTime"),
-    )?;
+    let user = arg(engine, 4).context("failed to read GetProcessTimes lpUserTime")?;
     // Fixed synthetic times (100-ns ticks).
     if creation != 0 {
         write_guest_u64(engine, creation, FIXED_SYSTEM_FILETIME)?;
@@ -181,6 +174,46 @@ pub fn handle_set_process_affinity_mask(
     let _process = engine.read_rcx()?;
     let _mask = engine.read_rdx()?;
     ret_bool_true(engine, "SetProcessAffinityMask")
+}
+/// `IMAGE_FILE_MACHINE_UNKNOWN` — "this process is not WOW64". `IsWow64Process2`
+/// reports it for `wProcessMachine` on a native 64-bit process.
+const IMAGE_FILE_MACHINE_UNKNOWN: u16 = 0;
+/// `IMAGE_FILE_MACHINE_AMD64` — the native machine of the emulated host.
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+
+/// Handles `KERNEL32.dll!IsWow64Process`.
+///
+/// WIE emulates one architecture: a 64-bit AMD64 process is never a 32-bit
+/// process running under WOW64, so `*lpWow64Process` is FALSE and the call
+/// succeeds. Wine's `dbghelp` asks this before it decides which PEB layout to
+/// read (`PEB32` vs `PEB64`), so a FALSE answer keeps it on the 64-bit path.
+pub fn handle_is_wow64_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process = engine.read_rcx()?;
+    let wow64_out = engine.read_rdx()?;
+    if wow64_out != 0 {
+        write_guest_u32(engine, wow64_out, 0)?;
+    }
+    ret_bool_true(engine, "IsWow64Process")
+}
+
+/// Handles `KERNEL32.dll!IsWow64Process2` — `*wProcessMachine` is
+/// `IMAGE_FILE_MACHINE_UNKNOWN` (not emulated) and `*wNativeMachine` is the
+/// process's own machine, `IMAGE_FILE_MACHINE_AMD64`.
+pub fn handle_is_wow64_process2(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process = engine.read_rcx()?;
+    let process_machine_out = engine.read_rdx()?;
+    let native_machine_out = engine.read_r8()?;
+    // `USHORT` out-params: a 32-bit store here would clobber the two bytes
+    // after them (Wine's `dbghelp` keeps its module-count variable there).
+    if process_machine_out != 0 {
+        write_guest_u16(engine, process_machine_out, IMAGE_FILE_MACHINE_UNKNOWN)?;
+    }
+    if native_machine_out != 0 {
+        write_guest_u16(engine, native_machine_out, IMAGE_FILE_MACHINE_AMD64)?;
+    }
+    ret_bool_true(engine, "IsWow64Process2")
 }
 pub fn handle_set_thread_affinity_mask(
     ctx: &mut HandlerContext<'_>,
@@ -344,10 +377,10 @@ pub fn handle_suspend_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     state.process.last_error = 0;
     ctx.finish(u64::from(prev))
 }
-pub(crate) fn mt_create_thread_enabled() -> bool {
+pub(crate) fn is_create_thread_supported() -> bool {
     true
 }
-pub(crate) fn mt_max_worker_threads() -> u32 {
+pub(crate) fn max_worker_threads() -> u32 {
     DEFAULT_MT_MAX_THREADS
 }
 pub(crate) fn trunc_i32(reg: u64) -> i32 {
@@ -367,8 +400,8 @@ pub(crate) fn handle_create_thread(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let stack_size_raw = engine.read_rdx()?;
     let start = engine.read_r8()?;
     let param = engine.read_r9()?;
-    let flags = read_create_file_stack_u32(engine, 0x28).unwrap_or(0);
-    let tid_out = read_stack_u64(engine, 0x30).unwrap_or(0);
+    let flags = arg(engine, 4).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
+    let tid_out = arg(engine, 5).unwrap_or(0);
 
     let handle = create_guest_thread(engine, state, stack_size_raw, start, param, flags, tid_out)?;
     ctx.finish(handle)
@@ -382,7 +415,7 @@ pub fn create_guest_thread(
     flags: u32,
     tid_out: u64,
 ) -> Result<u64> {
-    if !mt_create_thread_enabled() {
+    if !is_create_thread_supported() {
         state.process.last_error = ERROR_NOT_SUPPORTED_MT;
         return Ok(0);
     }
@@ -401,8 +434,8 @@ pub fn create_guest_thread(
         .saturating_sub(1)
         .saturating_add(state.kernel.sync.pending_spawns.len())
         .saturating_add(state.kernel.sync.suspended_spawns.len());
-    let max = usize::try_from(mt_max_worker_threads()).unwrap_or(64);
-    if live_workers >= max {
+    let max_workers = usize::try_from(max_worker_threads()).unwrap_or(64);
+    if live_workers >= max_workers {
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
         return Ok(0);
     }
@@ -504,21 +537,14 @@ pub fn create_guest_thread(
     state.process.last_error = 0;
     Ok(handle)
 }
-pub(crate) fn read_stack_u64(engine: &mut dyn wie_cpu::CpuEngine, offset: u64) -> Result<u64> {
-    let rsp = engine.read_rsp()?;
-    let address = rsp
-        .checked_add(offset)
-        .context("stack arg address overflow")?;
-    let mut bytes = [0_u8; 8];
-    engine.mem_read(address, &mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
 pub(crate) fn handle_exit_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let code_raw = engine.read_rcx()?;
+    let code_raw = ctx.engine.read_rcx()?;
     let code = u32::try_from(code_raw & u64::from(u32::MAX)).unwrap_or(0);
-    let tid = state.kernel.threads.current_tid();
+    let tid = ctx.state.kernel.threads.current_tid();
+    if let Some(detaching) = crate::dll_lifecycle::thread_exiting(ctx, tid, code)? {
+        return Ok(detaching);
+    }
+    let state = &mut *ctx.state;
     // Find thread object by tid.
     for obj in state.kernel.sync.objects.values() {
         if let crate::KernelObject::Thread(t) = obj
@@ -598,8 +624,8 @@ fn split_command_line(line: &str) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
-        match c {
+        let ch = chars[i];
+        match ch {
             '"' => {
                 if in_quotes && chars.get(i + 1) == Some(&'"') {
                     // Escaped quote: `""` inside a quoted run → one literal `"`.
@@ -617,7 +643,7 @@ fn split_command_line(line: &str) -> Vec<String> {
                 i += 1;
             }
             _ => {
-                current.push(c);
+                current.push(ch);
                 i += 1;
             }
         }
@@ -667,6 +693,44 @@ fn write_process_information(
     .context("failed to write PROCESS_INFORMATION")
 }
 
+/// Whether this spawn is `cmd /c cls`, which a CRT's `system("cls")` runs.
+///
+/// WIE ships no `cmd.exe`, so this one command runs on the host.
+fn is_cmd_cls(module: &str, args: &[String]) -> bool {
+    let base = module.rsplit(['\\', '/']).next().unwrap_or(module);
+    (base.eq_ignore_ascii_case("cmd") || base.eq_ignore_ascii_case("cmd.exe"))
+        && matches!(args, [flag, command]
+            if flag.eq_ignore_ascii_case("/c") && command.eq_ignore_ascii_case("cls"))
+}
+
+/// Clear the screen and hand back an already-finished child process.
+fn finish_cmd_cls(
+    ctx: &mut HandlerContext<'_>,
+    process_information_va: u64,
+) -> Result<WinApiHandlerResult> {
+    /// Outside the range real child pids are drawn from.
+    const CLS_PID: u32 = 0xFFFF_FFF0;
+    // Held until the next frame boundary, so the clear and the frame drawn
+    // after it reach the terminal in one write and the cursor never shows
+    // between them.
+    ctx.state.flush_console();
+    crate::console::api::emit_text_from_bytes(&mut *ctx.state, b"\x1b[H\x1b[2J");
+    let (process, process_object) = ctx.state.kernel.sync.register_process(CLS_PID);
+    let (thread, thread_object) = ctx.state.kernel.sync.register_detached_thread(CLS_PID);
+    process_object.finish(0);
+    thread_object.finish(0);
+    write_process_information(
+        ctx.engine,
+        process_information_va,
+        process,
+        thread,
+        CLS_PID,
+        CLS_PID,
+    )?;
+    ctx.state.process.last_error = 0;
+    ctx.finish(1)
+}
+
 /// Shared `CreateProcessW` / `CreateProcessA` body.
 ///
 /// The handler runs in TWO entries around the spawn, mirroring the
@@ -681,7 +745,7 @@ fn write_process_information(
 ///   stores the spawn result.
 /// - **Re-entry** (the engine re-executes the fake API): take the pending
 ///   record, write `PROCESS_INFORMATION`, and return TRUE.
-fn create_process_common(
+fn create_process(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
     app_name_va: u64,
@@ -756,6 +820,10 @@ fn create_process_common(
         return ctx.finish(0);
     };
 
+    if is_cmd_cls(&app_guest_path, &tokens) {
+        return finish_cmd_cls(ctx, process_information_va);
+    }
+
     let qualified = qualify_child_guest_path(&app_guest_path);
     let Some(mapped) = crate::vfs::guest_path_to_host(&state.file_io.volumes, &qualified) else {
         state.process.last_error = ERROR_FILE_NOT_FOUND;
@@ -802,9 +870,9 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // @0x30, lpEnvironment @0x38, lpCurrentDirectory @0x40, lpStartupInfo
     // @0x48, lpProcessInformation @0x50. Attributes/flags/current-directory
     // semantics are accepted and ignored (documented emulator scope).
-    let environment_va = read_stack_u64(engine, CREATE_PROCESS_ENV_STACK_OFFSET)?;
-    let process_information_va = read_stack_u64(engine, CREATE_PROCESS_PROCESS_INFO_STACK_OFFSET)?;
-    create_process_common(
+    let environment_va = arg(engine, 6)?;
+    let process_information_va = arg(engine, 9)?;
+    create_process(
         ctx,
         true,
         app_name_va,
@@ -822,9 +890,9 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let command_line_va = engine.read_rdx()?;
     let _proc_attrs = engine.read_r8()?;
     let _thread_attrs = engine.read_r9()?;
-    let environment_va = read_stack_u64(engine, CREATE_PROCESS_ENV_STACK_OFFSET)?;
-    let process_information_va = read_stack_u64(engine, CREATE_PROCESS_PROCESS_INFO_STACK_OFFSET)?;
-    create_process_common(
+    let environment_va = arg(engine, 6)?;
+    let process_information_va = arg(engine, 9)?;
+    create_process(
         ctx,
         false,
         app_name_va,

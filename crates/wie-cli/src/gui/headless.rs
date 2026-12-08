@@ -73,13 +73,15 @@ pub fn run_screenshot(
         if let Some(frame) = handle.take_frame(hwnd) {
             let w = frame.width;
             let h = frame.height;
+            // A guest GPU frame has no CPU pixels until they are asked for.
+            let pixels = frame.cpu_pixels();
             write_bmp(
                 std::fs::File::create(out_path)
                     .with_context(|| format!("create {}", out_path.display()))?,
                 w,
                 h,
                 frame.stride,
-                &frame.pixels,
+                &pixels,
             )?;
             tracing::info!("wrote screenshot {} ({}x{})", out_path.display(), w, h);
         } else {

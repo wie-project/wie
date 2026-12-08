@@ -27,15 +27,15 @@ fn window_menu_items_cache_invalidates_on_dirty() {
     let menu_handle = 0x0000_0000_6620_0000_u64;
     let submenu = 0x0000_0000_6620_0001_u64;
     {
-        let ws = winapi_state.window_state();
-        ws.menus.push(MenuRecord {
+        let window_state = winapi_state.window_state();
+        window_state.menus.push(MenuRecord {
             handle: wie_winapi::port::Hmenu::from(menu_handle),
             items: vec![MenuEntry::Popup {
                 text: "File".to_owned(),
                 submenu: wie_winapi::port::Hmenu::from(submenu),
             }],
         });
-        ws.menus.push(MenuRecord {
+        window_state.menus.push(MenuRecord {
             handle: wie_winapi::port::Hmenu::from(submenu),
             items: vec![
                 MenuEntry::Item {
@@ -53,7 +53,7 @@ fn window_menu_items_cache_invalidates_on_dirty() {
                 },
             ],
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(0x100),
             menu_handle,
             ..Default::default()
@@ -94,8 +94,8 @@ fn window_menu_items_cache_invalidates_on_dirty() {
     // Mutate through the guest-facing state and dirty the tree.
     {
         let mut state = handle.state.lock().expect("lock state");
-        let ws = state.window_state();
-        let submenu_record = ws
+        let window_state = state.window_state();
+        let submenu_record = window_state
             .menus
             .iter_mut()
             .find(|m| m.handle == wie_winapi::port::Hmenu::from(submenu))
@@ -106,7 +106,7 @@ fn window_menu_items_cache_invalidates_on_dirty() {
             enabled: true,
             checked: false,
         });
-        ws.menu_dirty = true;
+        window_state.menu_dirty = true;
         state.sync_window_mirror();
     }
     let second = handle.window_menu_items();
@@ -135,8 +135,8 @@ fn menu_node_state_reflects_guest_enable_check_mutations() {
             .expect("winapi state");
     let menu_handle = 0x0000_0000_6620_0000_u64;
     {
-        let ws = winapi_state.window_state();
-        ws.menus.push(MenuRecord {
+        let window_state = winapi_state.window_state();
+        window_state.menus.push(MenuRecord {
             handle: wie_winapi::port::Hmenu::from(menu_handle),
             items: vec![MenuEntry::Item {
                 id: 100,
@@ -145,7 +145,7 @@ fn menu_node_state_reflects_guest_enable_check_mutations() {
                 checked: false,
             }],
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(0x100),
             menu_handle,
             ..Default::default()
@@ -176,8 +176,8 @@ fn menu_node_state_reflects_guest_enable_check_mutations() {
     // native tree, exactly what the user32 handler's mutate_item does.
     {
         let mut state = handle.state.lock().expect("lock state");
-        let ws = state.window_state();
-        let record = ws
+        let window_state = state.window_state();
+        let record = window_state
             .menus
             .iter_mut()
             .find(|m| m.handle == wie_winapi::port::Hmenu::from(menu_handle))
@@ -185,7 +185,7 @@ fn menu_node_state_reflects_guest_enable_check_mutations() {
         if let Some(MenuEntry::Item { enabled, .. }) = record.items.first_mut() {
             *enabled = false;
         }
-        ws.menu_dirty = true;
+        window_state.menu_dirty = true;
         state.sync_window_mirror();
     }
     let greyed = handle.window_menu_items();
@@ -197,8 +197,8 @@ fn menu_node_state_reflects_guest_enable_check_mutations() {
     // CheckMenuItem(MF_CHECKED|MF_BYCOMMAND) — checks the item.
     {
         let mut state = handle.state.lock().expect("lock state");
-        let ws = state.window_state();
-        let record = ws
+        let window_state = state.window_state();
+        let record = window_state
             .menus
             .iter_mut()
             .find(|m| m.handle == wie_winapi::port::Hmenu::from(menu_handle))
@@ -210,7 +210,7 @@ fn menu_node_state_reflects_guest_enable_check_mutations() {
             *enabled = false;
             *checked = true;
         }
-        ws.menu_dirty = true;
+        window_state.menu_dirty = true;
         state.sync_window_mirror();
     }
     let checked = handle.window_menu_items();
@@ -244,8 +244,8 @@ fn window_menu_items_prefers_the_focused_windows_menu() {
     let b_edit = 0x201_u64;
     let c = 0x300_u64;
     {
-        let ws = winapi_state.window_state();
-        ws.menus.push(MenuRecord {
+        let window_state = winapi_state.window_state();
+        window_state.menus.push(MenuRecord {
             handle: wie_winapi::port::Hmenu::from(menu_a),
             items: vec![MenuEntry::Item {
                 id: 1,
@@ -254,7 +254,7 @@ fn window_menu_items_prefers_the_focused_windows_menu() {
                 checked: false,
             }],
         });
-        ws.menus.push(MenuRecord {
+        window_state.menus.push(MenuRecord {
             handle: wie_winapi::port::Hmenu::from(menu_b),
             items: vec![MenuEntry::Item {
                 id: 2,
@@ -263,26 +263,26 @@ fn window_menu_items_prefers_the_focused_windows_menu() {
                 checked: false,
             }],
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(a),
             menu_handle: menu_a,
             ..Default::default()
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(b),
             menu_handle: menu_b,
             ..Default::default()
         });
         // B's EDIT: its menu_handle slot holds the CHILD ID (5), not a
         // menu — the selection must not mistake it for one.
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(b_edit),
             parent_handle: wie_winapi::port::Hwnd::from(b),
             menu_handle: 5,
             ..Default::default()
         });
         // A top-level with no menu at all.
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(c),
             ..Default::default()
         });
@@ -368,9 +368,9 @@ fn take_host_geometry_request_reads_and_clears_the_pending_slot() {
         crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
             .expect("winapi state");
     {
-        let ws = winapi_state.window_state();
-        ws.host_geometry_request = Some((20, 30, 200, 100));
-        ws.host_geometry_hwnd = Some(0x200);
+        let window_state = winapi_state.window_state();
+        window_state.host_geometry_request = Some((20, 30, 200, 100));
+        window_state.host_geometry_hwnd = Some(0x200);
     }
     let __state_arc = Arc::new(Mutex::new(winapi_state));
     let __present_channel = {
@@ -421,15 +421,15 @@ fn window_at_in_hit_tests_the_named_top_level_subtree() {
     let b = 0x200_u64;
     let b_edit = 0x201_u64;
     {
-        let ws = winapi_state.window_state();
+        let window_state = winapi_state.window_state();
         // Top-level A (the main window) with a button at (10, 10, 120x40).
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(a),
             width: 360,
             height: 140,
             ..Default::default()
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(a_button),
             parent_handle: wie_winapi::port::Hwnd::from(a),
             x: 10,
@@ -440,13 +440,13 @@ fn window_at_in_hit_tests_the_named_top_level_subtree() {
             ..Default::default()
         });
         // Top-level B (a dialog) with an edit at (5, 5, 50x50).
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(b),
             width: 200,
             height: 200,
             ..Default::default()
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(b_edit),
             parent_handle: wie_winapi::port::Hwnd::from(b),
             x: 5,
@@ -523,12 +523,12 @@ fn focus_window_reflects_the_guest_focus_handle() {
         crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
             .expect("winapi state");
     {
-        let ws = winapi_state.window_state();
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        let window_state = winapi_state.window_state();
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(0x201),
             ..Default::default()
         });
-        ws.focus_window_handle = wie_winapi::port::Hwnd::from(0x201);
+        window_state.focus_window_handle = wie_winapi::port::Hwnd::from(0x201);
         winapi_state.sync_window_mirror();
     }
     let __state_arc = Arc::new(Mutex::new(winapi_state));
@@ -583,9 +583,9 @@ fn visible_top_level_window_skips_the_hidden_sdl_helper() {
     let real = 0x302_u64;
     let child = 0x303_u64;
     {
-        let ws = winapi_state.window_state();
+        let window_state = winapi_state.window_state();
         // SDL's input catcher: parentless, created first, never shown.
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(helper),
             class_name: "SDLHelperWindowInputCatcher".to_owned(),
             width: 640,
@@ -593,14 +593,14 @@ fn visible_top_level_window_skips_the_hidden_sdl_helper() {
             ..Default::default()
         });
         // The window the guest actually shows (and the presenter draws).
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(real),
             class_name: "SDL_app".to_owned(),
             visible: true,
             ..Default::default()
         });
         // A visible child is not a keyboard target of its own.
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(child),
             parent_handle: wie_winapi::port::Hwnd::from(real),
             visible: true,
@@ -664,19 +664,19 @@ fn focused_top_level_ascends_to_the_parentless_ancestor() {
     let dialog = 0x200_u64;
     let dialog_button = 0x201_u64;
     {
-        let ws = winapi_state.window_state();
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        let window_state = winapi_state.window_state();
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(main),
             ..Default::default()
         });
         // The modal dialog is a CHILD of the owner (it composites into
         // the owner's surface), and the button is a child of the dialog.
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(dialog),
             parent_handle: wie_winapi::port::Hwnd::from(main),
             ..Default::default()
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(dialog_button),
             parent_handle: wie_winapi::port::Hwnd::from(dialog),
             ..Default::default()
@@ -753,14 +753,14 @@ fn resize_window_erases_background_of_the_resized_window() {
     let top = 0x100_u64;
     let child = 0x101_u64;
     {
-        let ws = winapi_state.window_state();
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        let window_state = winapi_state.window_state();
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(top),
             width: 640,
             height: 420,
             ..Default::default()
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(child),
             parent_handle: wie_winapi::port::Hwnd::from(top),
             ..Default::default()
@@ -784,8 +784,8 @@ fn resize_window_erases_background_of_the_resized_window() {
     handle.resize_window(Hwnd::from(top), Dimension::new(800, 600));
 
     let mut state = handle.state.lock().expect("lock state");
-    let ws = state.window_state();
-    let top_record = ws
+    let window_state = state.window_state();
+    let top_record = window_state
         .windows
         .iter()
         .find(|w| w.handle == wie_winapi::port::Hwnd::from(top))
@@ -806,7 +806,7 @@ fn resize_window_erases_background_of_the_resized_window() {
         "the resized window must request a class-brush erase (the DIB was \
          reallocated zeroed — without the erase the background stays black)"
     );
-    let child_record = ws
+    let child_record = window_state
         .windows
         .iter()
         .find(|w| w.handle == wie_winapi::port::Hwnd::from(child))
@@ -1094,8 +1094,8 @@ fn handle_with_seeded_mirror() -> (GuestHandle, u64, u64) {
     let a_button = 0x101_u64;
     let menu_handle = 0x0000_0000_6620_0042_u64;
     {
-        let ws = winapi_state.window_state();
-        ws.menus.push(MenuRecord {
+        let window_state = winapi_state.window_state();
+        window_state.menus.push(MenuRecord {
             handle: wie_winapi::port::Hmenu::from(menu_handle),
             items: vec![MenuEntry::Item {
                 id: 7,
@@ -1104,7 +1104,7 @@ fn handle_with_seeded_mirror() -> (GuestHandle, u64, u64) {
                 checked: false,
             }],
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(a),
             menu_handle,
             width: 360,
@@ -1114,7 +1114,7 @@ fn handle_with_seeded_mirror() -> (GuestHandle, u64, u64) {
             style: 0x10CF_0000,
             ..Default::default()
         });
-        ws.windows.push(wie_winapi::port::WindowRecord {
+        window_state.windows.push(wie_winapi::port::WindowRecord {
             handle: wie_winapi::port::Hwnd::from(a_button),
             parent_handle: wie_winapi::port::Hwnd::from(a),
             x: 10,
@@ -1124,7 +1124,7 @@ fn handle_with_seeded_mirror() -> (GuestHandle, u64, u64) {
             visible: true,
             ..Default::default()
         });
-        ws.focus_window_handle = wie_winapi::port::Hwnd::from(a);
+        window_state.focus_window_handle = wie_winapi::port::Hwnd::from(a);
         winapi_state.sync_window_mirror();
     }
     let __state_arc = Arc::new(Mutex::new(winapi_state));

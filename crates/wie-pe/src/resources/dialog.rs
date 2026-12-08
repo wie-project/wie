@@ -1,10 +1,14 @@
 //! `RT_DIALOG` template parsing.
 //!
-//! Parses the standard `DLGTEMPLATE`/`DLGITEMTEMPLATE` layouts (winuser.h),
-//! skips `DLGTEMPLATEEX`, and converts dialog units to pixels. Also owns the
-//! template structs shared by the whole resource module (`PixelRect`,
-//! `ItemClass`) and the dialog field decoders (`parse_item_class`,
-//! `read_optional_text`).
+//! Parses both the standard `DLGTEMPLATE`/`DLGITEMTEMPLATE` layouts
+//! (winuser.h) and the extended `DLGTEMPLATEEX`/`DLGITEMTEMPLATEEX` pair, and
+//! converts dialog units to pixels. Also owns the template structs shared by
+//! the whole resource module (`PixelRect`, `ItemClass`) and the dialog field
+//! decoders (`parse_item_class`, `read_optional_text`).
+//!
+//! [`parse_dialog_template`] is public because `user32!CreateDialogIndirectParam`
+//! hands a template that lives in *guest memory*, not in a mapped image: the
+//! same byte layout, reached through a pointer instead of the resource tree.
 
 use crate::PeSectionMap;
 
@@ -197,11 +201,11 @@ pub fn parse_dialogs(image: &[u8], sections: &[PeSectionMap]) -> Vec<DialogTempl
 /// extended `DLGTEMPLATEEX` (`dlgVer=1`, signature `0xFFFF` — the format
 /// `DIALOGEX`/`windres` emit). Malformed templates (items running past the
 /// byte slice) are treated as absent.
-pub(crate) fn parse_dialog_template(
-    template_id: u16,
-    lang: u16,
-    bytes: &[u8],
-) -> Option<DialogTemplate> {
+///
+/// The bytes are the same whether they come from a mapped `.rsrc` section or
+/// from guest memory behind `CreateDialogIndirectParam`'s `lpTemplate`; only
+/// `template_id`/`lang` are resource-tree metadata (0 for a raw template).
+pub fn parse_dialog_template(template_id: u16, lang: u16, bytes: &[u8]) -> Option<DialogTemplate> {
     let word0 = read_u16_at(bytes, 0)?;
     let word1 = read_u16_at(bytes, 2)?;
 
@@ -228,30 +232,30 @@ pub(crate) fn parse_dialog_template(
     let y = read_i16_at(bytes, pos.checked_add(4)?)?;
     let cx = read_i16_at(bytes, pos.checked_add(6)?)?;
     let cy = read_i16_at(bytes, pos.checked_add(8)?)?;
-    let mut p = pos.checked_add(10)?;
+    let mut cursor = pos.checked_add(10)?;
 
     // Menu, class, title: each an ordinal (0xFFFF + id) or a UTF-16 string.
-    let (_menu, next) = read_optional_text(bytes, p)?;
-    p = next;
-    let (_class, next) = read_optional_text(bytes, p)?;
-    p = next;
-    let (title, next) = read_optional_text(bytes, p)?;
-    p = next;
+    let (_menu, next) = read_optional_text(bytes, cursor)?;
+    cursor = next;
+    let (_class, next) = read_optional_text(bytes, cursor)?;
+    cursor = next;
+    let (title, next) = read_optional_text(bytes, cursor)?;
+    cursor = next;
 
     // DS_SETFONT: WORD point size + UTF-16 face (no charset word in the
     // standard template — that exists only in DLGTEMPLATEEX).
     let mut font_point = None;
     let mut font_face = None;
     if style.contains(WindowStyle::DS_SETFONT) {
-        font_point = Some(read_u16_at(bytes, p)?);
-        let (face, next) = read_utf16_string(bytes, p.checked_add(2)?, None)?;
+        font_point = Some(read_u16_at(bytes, cursor)?);
+        let (face, next) = read_utf16_string(bytes, cursor.checked_add(2)?, None)?;
         font_face = Some(face);
-        p = next;
+        cursor = next;
     }
 
     // Items are DWORD-aligned relative to the start of the template. The
     // count is in the template header, so the vector is sized once.
-    let mut item_pos = p;
+    let mut item_pos = cursor;
     let mut items = Vec::with_capacity(usize::try_from(item_count).unwrap_or(0));
     for _ in 0..item_count {
         item_pos = align4(item_pos)?;
@@ -295,28 +299,28 @@ fn parse_dialog_template_ex(template_id: u16, lang: u16, bytes: &[u8]) -> Option
     let y = read_i16_at(bytes, 20)?;
     let cx = read_i16_at(bytes, 22)?;
     let cy = read_i16_at(bytes, 24)?;
-    let mut p = 26;
+    let mut cursor = 26;
 
-    let (_menu, next) = read_optional_text(bytes, p)?;
-    p = next;
-    let (_class, next) = read_optional_text(bytes, p)?;
-    p = next;
-    let (title, next) = read_optional_text(bytes, p)?;
-    p = next;
+    let (_menu, next) = read_optional_text(bytes, cursor)?;
+    cursor = next;
+    let (_class, next) = read_optional_text(bytes, cursor)?;
+    cursor = next;
+    let (title, next) = read_optional_text(bytes, cursor)?;
+    cursor = next;
 
     // DS_SETFONT: the extended template carries pointSize + weight (u16s),
     // italic + charset (u8s), then the NUL-terminated typeface string.
     let mut font_point = None;
     let mut font_face = None;
     if style.contains(WindowStyle::DS_SETFONT) {
-        font_point = Some(read_u16_at(bytes, p)?);
-        let (face, next) = read_utf16_string(bytes, p.checked_add(6)?, None)?;
+        font_point = Some(read_u16_at(bytes, cursor)?);
+        let (face, next) = read_utf16_string(bytes, cursor.checked_add(6)?, None)?;
         font_face = Some(face);
-        p = next;
+        cursor = next;
     }
 
     // Items are DWORD-aligned relative to the start of the template.
-    let mut item_pos = p;
+    let mut item_pos = cursor;
     let mut items = Vec::with_capacity(usize::try_from(item_count).unwrap_or(0));
     for _ in 0..item_count {
         item_pos = align4(item_pos)?;
@@ -352,14 +356,14 @@ fn parse_dialog_item(bytes: &[u8], pos: usize) -> Option<(DialogItemTemplate, us
     let cx = read_i16_at(bytes, pos.checked_add(12)?)?;
     let cy = read_i16_at(bytes, pos.checked_add(14)?)?;
     let id = read_u16_at(bytes, pos.checked_add(16)?)?;
-    let mut p = pos.checked_add(18)?;
+    let mut cursor = pos.checked_add(18)?;
 
-    let (class, next) = parse_item_class(bytes, p)?;
-    p = next;
-    let (title, next) = read_optional_text(bytes, p)?;
-    p = next;
-    let creation_data_size = read_u16_at(bytes, p)?;
-    p = p
+    let (class, next) = parse_item_class(bytes, cursor)?;
+    cursor = next;
+    let (title, next) = read_optional_text(bytes, cursor)?;
+    cursor = next;
+    let creation_data_size = read_u16_at(bytes, cursor)?;
+    cursor = cursor
         .checked_add(2)?
         .checked_add(usize::from(creation_data_size))?;
 
@@ -376,7 +380,7 @@ fn parse_dialog_item(bytes: &[u8], pos: usize) -> Option<(DialogItemTemplate, us
             title,
             pixel_rect: PixelRect::from_dlu(x, y, cx, cy),
         },
-        p,
+        cursor,
     ))
 }
 
@@ -399,14 +403,14 @@ fn parse_dialog_item_ex(bytes: &[u8], pos: usize) -> Option<(DialogItemTemplate,
     // ids through WM_COMMAND's 16-bit low word, so truncation matches the
     // emulated surface (ids beyond 0xFFFF are not addressable by the guest).
     let id = u16::try_from(read_u32_at(bytes, pos.checked_add(20)?)?).unwrap_or(0);
-    let mut p = pos.checked_add(24)?;
+    let mut cursor = pos.checked_add(24)?;
 
-    let (class, next) = parse_item_class(bytes, p)?;
-    p = next;
-    let (title, next) = read_optional_text(bytes, p)?;
-    p = next;
-    let creation_data_size = read_u16_at(bytes, p)?;
-    p = p
+    let (class, next) = parse_item_class(bytes, cursor)?;
+    cursor = next;
+    let (title, next) = read_optional_text(bytes, cursor)?;
+    cursor = next;
+    let creation_data_size = read_u16_at(bytes, cursor)?;
+    cursor = cursor
         .checked_add(2)?
         .checked_add(usize::from(creation_data_size))?;
 
@@ -423,7 +427,7 @@ fn parse_dialog_item_ex(bytes: &[u8], pos: usize) -> Option<(DialogItemTemplate,
             title,
             pixel_rect: PixelRect::from_dlu(x, y, cx, cy),
         },
-        p,
+        cursor,
     ))
 }
 
@@ -595,45 +599,48 @@ mod tests {
 
     #[test]
     fn parses_windres_style_template() {
-        let mut b = Vec::new();
-        put_u32(&mut b, 0x80C0_0040); // style: WS_POPUP|WS_CAPTION|DS_SETFONT
-        put_u32(&mut b, 0); // exStyle
-        put_u16(&mut b, 1); // one item
-        put_u16(&mut b, 10);
-        put_u16(&mut b, 20);
-        put_u16(&mut b, 100);
-        put_u16(&mut b, 40);
-        put_u16(&mut b, 0); // menu: absent
-        put_u16(&mut b, 0); // class: absent
-        put_utf16(&mut b, "Hi");
-        put_u16(&mut b, 8); // point size
-        put_utf16(&mut b, "Arial");
-        while b.len() & 3 != 0 {
-            b.push(0);
+        let mut block_bytes = Vec::new();
+        put_u32(&mut block_bytes, 0x80C0_0040); // style: WS_POPUP|WS_CAPTION|DS_SETFONT
+        put_u32(&mut block_bytes, 0); // exStyle
+        put_u16(&mut block_bytes, 1); // one item
+        put_u16(&mut block_bytes, 10);
+        put_u16(&mut block_bytes, 20);
+        put_u16(&mut block_bytes, 100);
+        put_u16(&mut block_bytes, 40);
+        put_u16(&mut block_bytes, 0); // menu: absent
+        put_u16(&mut block_bytes, 0); // class: absent
+        put_utf16(&mut block_bytes, "Hi");
+        put_u16(&mut block_bytes, 8); // point size
+        put_utf16(&mut block_bytes, "Arial");
+        while block_bytes.len() & 3 != 0 {
+            block_bytes.push(0);
         }
         // Item: BUTTON "OK" at (5, 5, 50, 14), id 7.
-        put_u32(&mut b, 0x5000_0000); // WS_CHILD|WS_VISIBLE
-        put_u32(&mut b, 0);
-        put_u16(&mut b, 5);
-        put_u16(&mut b, 5);
-        put_u16(&mut b, 50);
-        put_u16(&mut b, 14);
-        put_u16(&mut b, 7);
-        put_u16(&mut b, 0xFFFF);
-        put_u16(&mut b, 0x0080); // BUTTON
-        put_utf16(&mut b, "OK");
-        put_u16(&mut b, 0); // creation data size
+        put_u32(&mut block_bytes, 0x5000_0000); // WS_CHILD|WS_VISIBLE
+        put_u32(&mut block_bytes, 0);
+        put_u16(&mut block_bytes, 5);
+        put_u16(&mut block_bytes, 5);
+        put_u16(&mut block_bytes, 50);
+        put_u16(&mut block_bytes, 14);
+        put_u16(&mut block_bytes, 7);
+        put_u16(&mut block_bytes, 0xFFFF);
+        put_u16(&mut block_bytes, 0x0080); // BUTTON
+        put_utf16(&mut block_bytes, "OK");
+        put_u16(&mut block_bytes, 0); // creation data size
 
-        let t = parse_dialog_template(42, 0x0409, &b).expect("template");
-        assert_eq!(t.name, 42);
-        assert_eq!(t.style, 0x80C0_0040);
-        assert_eq!((t.x, t.y, t.cx, t.cy), (10, 20, 100, 40));
-        assert_eq!(t.pixel_rect.cx, 200);
-        assert_eq!(t.title, "Hi");
-        assert_eq!(t.font_point, Some(8));
-        assert_eq!(t.font_face.as_deref(), Some("Arial"));
-        assert_eq!(t.items.len(), 1);
-        let item = &t.items[0];
+        let template = parse_dialog_template(42, 0x0409, &block_bytes).expect("template");
+        assert_eq!(template.name, 42);
+        assert_eq!(template.style, 0x80C0_0040);
+        assert_eq!(
+            (template.x, template.y, template.cx, template.cy),
+            (10, 20, 100, 40)
+        );
+        assert_eq!(template.pixel_rect.cx, 200);
+        assert_eq!(template.title, "Hi");
+        assert_eq!(template.font_point, Some(8));
+        assert_eq!(template.font_face.as_deref(), Some("Arial"));
+        assert_eq!(template.items.len(), 1);
+        let item = &template.items[0];
         assert_eq!(item.id, 7);
         assert_eq!(item.class, ItemClass::Button);
         assert_eq!(item.title, "OK");
@@ -644,29 +651,29 @@ mod tests {
     #[test]
     fn parses_msdn_variant_header() {
         // dlgVer=1, signature=0, helpID, exStyle, style, then the same tail.
-        let mut b = Vec::new();
-        put_u16(&mut b, 1);
-        put_u16(&mut b, 0);
-        put_u32(&mut b, 0); // helpID
-        put_u32(&mut b, 0); // exStyle
-        put_u32(&mut b, 0x40); // DS_SETFONT
-        put_u16(&mut b, 0); // no items
-        put_u16(&mut b, 1);
-        put_u16(&mut b, 2);
-        put_u16(&mut b, 3);
-        put_u16(&mut b, 4);
-        put_u16(&mut b, 0); // menu
-        put_u16(&mut b, 0); // class
-        put_utf16(&mut b, "T");
-        put_u16(&mut b, 8); // point
-        put_utf16(&mut b, "A");
+        let mut block_bytes = Vec::new();
+        put_u16(&mut block_bytes, 1);
+        put_u16(&mut block_bytes, 0);
+        put_u32(&mut block_bytes, 0); // helpID
+        put_u32(&mut block_bytes, 0); // exStyle
+        put_u32(&mut block_bytes, 0x40); // DS_SETFONT
+        put_u16(&mut block_bytes, 0); // no items
+        put_u16(&mut block_bytes, 1);
+        put_u16(&mut block_bytes, 2);
+        put_u16(&mut block_bytes, 3);
+        put_u16(&mut block_bytes, 4);
+        put_u16(&mut block_bytes, 0); // menu
+        put_u16(&mut block_bytes, 0); // class
+        put_utf16(&mut block_bytes, "T");
+        put_u16(&mut block_bytes, 8); // point
+        put_utf16(&mut block_bytes, "A");
 
-        let t = parse_dialog_template(7, 0x0409, &b).expect("msdn variant");
-        assert_eq!(t.name, 7);
-        assert_eq!(t.title, "T");
-        assert_eq!(t.font_point, Some(8));
-        assert_eq!(t.font_face.as_deref(), Some("A"));
-        assert!(t.items.is_empty());
+        let template = parse_dialog_template(7, 0x0409, &block_bytes).expect("msdn variant");
+        assert_eq!(template.name, 7);
+        assert_eq!(template.title, "T");
+        assert_eq!(template.font_point, Some(8));
+        assert_eq!(template.font_face.as_deref(), Some("A"));
+        assert!(template.items.is_empty());
     }
 
     #[test]
@@ -675,51 +682,54 @@ mod tests {
         // 0xFFFF, helpID, exStyle, style (DS_SETFONT), cDlgItems, x/y/cx/cy,
         // then packed menu/class/title, the extended font block
         // (pointSize + weight + italic + charset), then DWORD-aligned items.
-        let mut b = Vec::new();
-        put_u16(&mut b, 1); // dlgVer
-        put_u16(&mut b, 0xFFFF); // signature
-        put_u32(&mut b, 0); // helpID
-        put_u32(&mut b, 0); // exStyle
-        put_u32(&mut b, 0x80C0_0040); // WS_POPUP|WS_CAPTION|DS_SETFONT
-        put_u16(&mut b, 1); // cDlgItems
-        put_u16(&mut b, 10);
-        put_u16(&mut b, 20);
-        put_u16(&mut b, 100);
-        put_u16(&mut b, 40);
-        put_u16(&mut b, 0); // menu: absent
-        put_u16(&mut b, 0); // class: absent
-        put_utf16(&mut b, "Hi");
-        put_u16(&mut b, 8); // pointSize
-        put_u16(&mut b, 400); // weight (FW_NORMAL)
-        put_u16(&mut b, 0x0100); // italic=0, charset=DEFAULT_CHARSET(1)
-        put_utf16(&mut b, "Arial");
-        while b.len() & 3 != 0 {
-            b.push(0);
+        let mut block_bytes = Vec::new();
+        put_u16(&mut block_bytes, 1); // dlgVer
+        put_u16(&mut block_bytes, 0xFFFF); // signature
+        put_u32(&mut block_bytes, 0); // helpID
+        put_u32(&mut block_bytes, 0); // exStyle
+        put_u32(&mut block_bytes, 0x80C0_0040); // WS_POPUP|WS_CAPTION|DS_SETFONT
+        put_u16(&mut block_bytes, 1); // cDlgItems
+        put_u16(&mut block_bytes, 10);
+        put_u16(&mut block_bytes, 20);
+        put_u16(&mut block_bytes, 100);
+        put_u16(&mut block_bytes, 40);
+        put_u16(&mut block_bytes, 0); // menu: absent
+        put_u16(&mut block_bytes, 0); // class: absent
+        put_utf16(&mut block_bytes, "Hi");
+        put_u16(&mut block_bytes, 8); // pointSize
+        put_u16(&mut block_bytes, 400); // weight (FW_NORMAL)
+        put_u16(&mut block_bytes, 0x0100); // italic=0, charset=DEFAULT_CHARSET(1)
+        put_utf16(&mut block_bytes, "Arial");
+        while block_bytes.len() & 3 != 0 {
+            block_bytes.push(0);
         }
         // Item: EDIT at (5, 5, 50, 14), id 0x208, helpID 7.
-        put_u32(&mut b, 7); // item helpID
-        put_u32(&mut b, 0); // exStyle
-        put_u32(&mut b, 0x5000_0080); // WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL
-        put_u16(&mut b, 5);
-        put_u16(&mut b, 5);
-        put_u16(&mut b, 50);
-        put_u16(&mut b, 14);
-        put_u32(&mut b, 0x208); // DWORD id
-        put_u16(&mut b, 0xFFFF);
-        put_u16(&mut b, 0x0081); // EDIT
-        put_utf16(&mut b, "");
-        put_u16(&mut b, 0); // creation data size
+        put_u32(&mut block_bytes, 7); // item helpID
+        put_u32(&mut block_bytes, 0); // exStyle
+        put_u32(&mut block_bytes, 0x5000_0080); // WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL
+        put_u16(&mut block_bytes, 5);
+        put_u16(&mut block_bytes, 5);
+        put_u16(&mut block_bytes, 50);
+        put_u16(&mut block_bytes, 14);
+        put_u32(&mut block_bytes, 0x208); // DWORD id
+        put_u16(&mut block_bytes, 0xFFFF);
+        put_u16(&mut block_bytes, 0x0081); // EDIT
+        put_utf16(&mut block_bytes, "");
+        put_u16(&mut block_bytes, 0); // creation data size
 
-        let t = parse_dialog_template(0x207, 0x0409, &b).expect("template");
-        assert_eq!(t.name, 0x207);
-        assert_eq!(t.style, 0x80C0_0040);
-        assert_eq!((t.x, t.y, t.cx, t.cy), (10, 20, 100, 40));
-        assert_eq!(t.pixel_rect.cx, 200);
-        assert_eq!(t.title, "Hi");
-        assert_eq!(t.font_point, Some(8));
-        assert_eq!(t.font_face.as_deref(), Some("Arial"));
-        assert_eq!(t.items.len(), 1);
-        let item = &t.items[0];
+        let template = parse_dialog_template(0x207, 0x0409, &block_bytes).expect("template");
+        assert_eq!(template.name, 0x207);
+        assert_eq!(template.style, 0x80C0_0040);
+        assert_eq!(
+            (template.x, template.y, template.cx, template.cy),
+            (10, 20, 100, 40)
+        );
+        assert_eq!(template.pixel_rect.cx, 200);
+        assert_eq!(template.title, "Hi");
+        assert_eq!(template.font_point, Some(8));
+        assert_eq!(template.font_face.as_deref(), Some("Arial"));
+        assert_eq!(template.items.len(), 1);
+        let item = &template.items[0];
         assert_eq!(item.id, 0x208);
         assert_eq!(item.class, ItemClass::Edit);
         assert_eq!(item.title, "");
@@ -727,31 +737,107 @@ mod tests {
         assert_eq!(item.pixel_rect.cx, 100);
     }
 
+    /// A `DS_SHELLFONT` `DIALOGEX` blob — the form Wine's own resources use:
+    /// the style carries `DS_SHELLFONT` (DS_SETFONT | DS_FSHELL) rather than
+    /// bare `DS_SETFONT`, so the parser has to test the bit, not the value, and
+    /// the extended font block is `pointSize, weight, italic, charset` before
+    /// the face. Items are DWORD-aligned between the font block and each other.
+    #[test]
+    fn parses_shellfont_dialogex_blob() {
+        let mut block_bytes = Vec::new();
+        put_u16(&mut block_bytes, 1); // dlgVer
+        put_u16(&mut block_bytes, 0xFFFF); // signature
+        put_u32(&mut block_bytes, 0); // helpID
+        put_u32(&mut block_bytes, 0x0001_0100); // exStyle: WS_EX_LEFT | WS_EX_WINDOWEDGE
+        put_u32(&mut block_bytes, 0x1044_00C0); // WS_POPUP|WS_CAPTION|DS_MODALFRAME|DS_SHELLFONT
+        put_u16(&mut block_bytes, 2); // cDlgItems
+        put_u16(&mut block_bytes, 36);
+        put_u16(&mut block_bytes, 24);
+        put_u16(&mut block_bytes, 276);
+        put_u16(&mut block_bytes, 62);
+        put_u16(&mut block_bytes, 0); // menu: absent
+        put_u16(&mut block_bytes, 0); // class: absent (ordinal 0 = the dialog class)
+        put_utf16(&mut block_bytes, "Find");
+        put_u16(&mut block_bytes, 8); // pointSize
+        put_u16(&mut block_bytes, 400); // weight: FW_NORMAL
+        put_u16(&mut block_bytes, 0x0100); // italic = 0, charset = DEFAULT_CHARSET
+        put_utf16(&mut block_bytes, "MS Shell Dlg");
+        while block_bytes.len() & 3 != 0 {
+            block_bytes.push(0);
+        }
+        // Item 1: STATIC label, id 0xFFFF, class ordinal 0x82.
+        put_u32(&mut block_bytes, 0); // helpID
+        put_u32(&mut block_bytes, 0); // exStyle
+        put_u32(&mut block_bytes, 0x5002_0000); // WS_CHILD|WS_VISIBLE|SS_LEFT
+        put_u16(&mut block_bytes, 5);
+        put_u16(&mut block_bytes, 6);
+        put_u16(&mut block_bytes, 90);
+        put_u16(&mut block_bytes, 9);
+        put_u32(&mut block_bytes, 0xFFFF); // DWORD id
+        put_u16(&mut block_bytes, 0xFFFF);
+        put_u16(&mut block_bytes, 0x0082); // STATIC
+        put_utf16(&mut block_bytes, "Find What:");
+        put_u16(&mut block_bytes, 0); // creation data size
+        while block_bytes.len() & 3 != 0 {
+            block_bytes.push(0);
+        }
+        // Item 2: EDIT field, id 0x480, class ordinal 0x81.
+        put_u32(&mut block_bytes, 0); // helpID
+        put_u32(&mut block_bytes, 0); // exStyle
+        put_u32(&mut block_bytes, 0x5083_0080); // WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL
+        put_u16(&mut block_bytes, 5);
+        put_u16(&mut block_bytes, 17);
+        put_u16(&mut block_bytes, 200);
+        put_u16(&mut block_bytes, 14);
+        put_u32(&mut block_bytes, 0x480); // DWORD id
+        put_u16(&mut block_bytes, 0xFFFF);
+        put_u16(&mut block_bytes, 0x0081); // EDIT
+        put_utf16(&mut block_bytes, "");
+        put_u16(&mut block_bytes, 0); // creation data size
+
+        let template = parse_dialog_template(0, 0, &block_bytes).expect("shellfont template");
+        assert_eq!(template.style, 0x1044_00C0);
+        assert_eq!(template.ex_style, 0x0001_0100);
+        assert_eq!(
+            (template.x, template.y, template.cx, template.cy),
+            (36, 24, 276, 62)
+        );
+        assert_eq!(template.title, "Find");
+        // DS_SHELLFONT still implies a font block.
+        assert_eq!(template.font_point, Some(8));
+        assert_eq!(template.font_face.as_deref(), Some("MS Shell Dlg"));
+        assert_eq!(template.items.len(), 2);
+        assert_eq!(template.items[0].class, ItemClass::Static);
+        assert_eq!(template.items[0].title, "Find What:");
+        assert_eq!(template.items[1].class, ItemClass::Edit);
+        assert_eq!(template.items[1].id, 0x480);
+    }
+
     #[test]
     fn truncated_template_is_not_fatal() {
         // Header claims 3 items but the bytes end after the header.
-        let mut b = Vec::new();
-        put_u32(&mut b, 0x80C0_0000);
-        put_u32(&mut b, 0);
-        put_u16(&mut b, 3);
-        put_u16(&mut b, 0);
-        put_u16(&mut b, 0);
-        put_u16(&mut b, 0);
-        put_u16(&mut b, 0);
-        assert!(parse_dialog_template(1, 0x0409, &b).is_none());
+        let mut block_bytes = Vec::new();
+        put_u32(&mut block_bytes, 0x80C0_0000);
+        put_u32(&mut block_bytes, 0);
+        put_u16(&mut block_bytes, 3);
+        put_u16(&mut block_bytes, 0);
+        put_u16(&mut block_bytes, 0);
+        put_u16(&mut block_bytes, 0);
+        put_u16(&mut block_bytes, 0);
+        assert!(parse_dialog_template(1, 0x0409, &block_bytes).is_none());
     }
 
     #[test]
     fn truncated_dlg_template_ex_is_not_fatal() {
         // EX header claims 1 item but the bytes end inside the header.
-        let mut b = Vec::new();
-        put_u16(&mut b, 1); // dlgVer
-        put_u16(&mut b, 0xFFFF); // signature
-        put_u32(&mut b, 0); // helpID
-        put_u32(&mut b, 0); // exStyle
-        put_u32(&mut b, 0x80C0_0000);
-        put_u16(&mut b, 1); // cDlgItems
-        assert!(parse_dialog_template(1, 0x0409, &b).is_none());
+        let mut block_bytes = Vec::new();
+        put_u16(&mut block_bytes, 1); // dlgVer
+        put_u16(&mut block_bytes, 0xFFFF); // signature
+        put_u32(&mut block_bytes, 0); // helpID
+        put_u32(&mut block_bytes, 0); // exStyle
+        put_u32(&mut block_bytes, 0x80C0_0000);
+        put_u16(&mut block_bytes, 1); // cDlgItems
+        assert!(parse_dialog_template(1, 0x0409, &block_bytes).is_none());
     }
 
     /// Walk a complete synthetic resource tree end-to-end (no real PE).
@@ -837,14 +923,14 @@ mod tests {
 
         let dialogs = parse_dialogs(&image, &sections);
         assert_eq!(dialogs.len(), 1);
-        let d = &dialogs[0];
-        assert_eq!(d.name, 100);
-        assert_eq!(d.title, "Dlg");
-        assert_eq!((d.cx, d.cy), (160, 60));
-        assert!(d.font_point.is_none());
-        assert_eq!(d.items.len(), 1);
-        assert_eq!(d.items[0].class, ItemClass::Static);
-        assert_eq!(d.items[0].id, 3);
+        let dialog = &dialogs[0];
+        assert_eq!(dialog.name, 100);
+        assert_eq!(dialog.title, "Dlg");
+        assert_eq!((dialog.cx, dialog.cy), (160, 60));
+        assert!(dialog.font_point.is_none());
+        assert_eq!(dialog.items.len(), 1);
+        assert_eq!(dialog.items[0].class, ItemClass::Static);
+        assert_eq!(dialog.items[0].id, 3);
     }
 
     #[test]

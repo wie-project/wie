@@ -21,18 +21,18 @@ use std::path::{Path, PathBuf};
 /// Strip `\\?\` / `//?/` extended prefix when present.
 #[must_use]
 pub fn strip_extended_prefix(path: &str) -> &str {
-    let p = path.trim();
-    if let Some(rest) = p.strip_prefix(r"\\?\") {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
         return rest;
     }
-    if let Some(rest) = p.strip_prefix("//?/") {
+    if let Some(rest) = trimmed.strip_prefix("//?/") {
         return rest;
     }
     // `\\?\UNC\server\share` left as-is for now (not bottle-mapped).
-    if p.strip_prefix(r"\\?\UNC\").is_some() {
-        return p;
+    if trimmed.strip_prefix(r"\\?\UNC\").is_some() {
+        return trimmed;
     }
-    p
+    trimmed
 }
 
 #[must_use]
@@ -47,11 +47,11 @@ pub fn normalize_windows_path_separators_cow(path: &str) -> std::borrow::Cow<'_,
     if path.bytes().all(|b| b != b'/') {
         return std::borrow::Cow::Borrowed(path);
     }
-    let mut out = String::with_capacity(path.len());
+    let mut converted = String::with_capacity(path.len());
     for character in path.chars() {
-        out.push(if character == '/' { '\\' } else { character });
+        converted.push(if character == '/' { '\\' } else { character });
     }
-    std::borrow::Cow::Owned(out)
+    std::borrow::Cow::Owned(converted)
 }
 
 #[must_use]
@@ -174,11 +174,11 @@ pub fn resolve_full_windows_path(current_directory: &str, input_path: &str) -> S
 }
 
 fn looks_like_drive_relative(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 2
-        && b.get(1) == Some(&b':')
-        && b.first().is_some_and(u8::is_ascii_alphabetic)
-        && b.get(2).is_none_or(|c| *c != b'\\')
+    let path_bytes = path.as_bytes();
+    path_bytes.len() >= 2
+        && path_bytes.get(1) == Some(&b':')
+        && path_bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && path_bytes.get(2).is_none_or(|c| *c != b'\\')
 }
 
 /// Case-insensitive full path equality (ASCII fold).
@@ -189,13 +189,13 @@ fn looks_like_drive_relative(path: &str) -> bool {
 /// path stays correct because `normalize_windows_path_components` on an
 /// already-normalised input returns the input verbatim.
 #[must_use]
-pub fn paths_equal_ci(a: &str, b: &str) -> bool {
-    if is_already_normalised(a) && is_already_normalised(b) {
-        return a.eq_ignore_ascii_case(b);
+pub fn paths_equal_ci(left: &str, right: &str) -> bool {
+    if is_already_normalised(left) && is_already_normalised(right) {
+        return left.eq_ignore_ascii_case(right);
     }
-    let norm_a = normalize_windows_path_components(a);
-    let norm_b = normalize_windows_path_components(b);
-    norm_a.eq_ignore_ascii_case(&norm_b)
+    let norm_left = normalize_windows_path_components(left);
+    let norm_right = normalize_windows_path_components(right);
+    norm_left.eq_ignore_ascii_case(&norm_right)
 }
 
 #[inline]
@@ -315,46 +315,49 @@ pub fn wildcard_match(pattern: &str, name: &str) -> bool {
 }
 
 fn match_glob_bytes(pat: &[u8], text: &[u8]) -> bool {
-    let mut pi = 0_usize;
-    let mut ti = 0_usize;
+    let mut pattern_index = 0_usize;
+    let mut text_index = 0_usize;
     let mut star_pattern_pos: Option<usize> = None;
     let mut star_text_pos = 0_usize;
-    while ti < text.len() {
-        let pat_b = pat.get(pi).copied();
-        let text_b = text.get(ti).copied();
+    while text_index < text.len() {
+        let pat_b = pat.get(pattern_index).copied();
+        let text_b = text.get(text_index).copied();
         let matches = match (pat_b, text_b) {
             (Some(b'?'), Some(_)) => true,
-            (Some(p), Some(t)) => p.eq_ignore_ascii_case(&t),
+            (Some(pattern_byte), Some(text_byte)) => pattern_byte.eq_ignore_ascii_case(&text_byte),
             _ => false,
         };
         if matches {
-            pi = pi.saturating_add(1);
-            ti = ti.saturating_add(1);
+            pattern_index = pattern_index.saturating_add(1);
+            text_index = text_index.saturating_add(1);
         } else if pat_b == Some(b'*') {
-            star_pattern_pos = Some(pi);
-            star_text_pos = ti;
-            pi = pi.saturating_add(1);
+            star_pattern_pos = Some(pattern_index);
+            star_text_pos = text_index;
+            pattern_index = pattern_index.saturating_add(1);
         } else if let Some(star_pattern_pos) = star_pattern_pos {
-            pi = star_pattern_pos.saturating_add(1);
+            pattern_index = star_pattern_pos.saturating_add(1);
             star_text_pos = star_text_pos.saturating_add(1);
-            ti = star_text_pos;
+            text_index = star_text_pos;
         } else {
             return false;
         }
     }
-    while pat.get(pi) == Some(&b'*') {
-        pi = pi.saturating_add(1);
+    while pat.get(pattern_index) == Some(&b'*') {
+        pattern_index = pattern_index.saturating_add(1);
     }
-    pi == pat.len()
+    pattern_index == pat.len()
 }
 
 /// Drive letter from `C:\…` form, uppercase, if any.
 #[must_use]
 pub fn drive_letter(path: &str) -> Option<char> {
     let norm = normalize_windows_path_separators(path);
-    let b = norm.as_bytes();
-    if b.len() >= 2 && b.get(1) == Some(&b':') && b.first().is_some_and(u8::is_ascii_alphabetic) {
-        let letter = char::from(*b.first()?);
+    let path_bytes = norm.as_bytes();
+    if path_bytes.len() >= 2
+        && path_bytes.get(1) == Some(&b':')
+        && path_bytes.first().is_some_and(u8::is_ascii_alphabetic)
+    {
+        let letter = char::from(*path_bytes.first()?);
         Some(letter.to_ascii_uppercase())
     } else {
         None
@@ -408,11 +411,11 @@ pub fn canonicalize_host_target(path: &Path) -> PathBuf {
     loop {
         match std::fs::canonicalize(probe) {
             Ok(canonical) => {
-                let mut out = canonical;
+                let mut resolved = canonical;
                 for component in tail.iter().rev() {
-                    out.push(component);
+                    resolved.push(component);
                 }
-                return out;
+                return resolved;
             }
             Err(_) => {
                 let Some(parent) = probe.parent() else {
@@ -436,21 +439,21 @@ pub fn canonicalize_host_target(path: &Path) -> PathBuf {
 /// Build `{drive}:\<rel>` with backslash separators, collapsing the empty
 /// relative path to the drive root (`C:\`).
 pub(crate) fn guest_path_from_relative(drive: char, relative: &Path) -> String {
-    let mut out = String::new();
-    out.push(drive);
-    out.push_str(":\\");
+    let mut guest_path = String::new();
+    guest_path.push(drive);
+    guest_path.push_str(":\\");
     for component in relative.components() {
         if let std::path::Component::Normal(part) = component {
-            out.push_str(&part.to_string_lossy());
-            out.push('\\');
+            guest_path.push_str(&part.to_string_lossy());
+            guest_path.push('\\');
         }
     }
     // Strip the trailing separator so `C:\dir` (not `C:\dir\`); the drive
     // root `C:\` (length 3) keeps it.
-    if out.len() > 3 && out.ends_with('\\') {
-        out.pop();
+    if guest_path.len() > 3 && guest_path.ends_with('\\') {
+        guest_path.pop();
     }
-    out
+    guest_path
 }
 
 #[cfg(test)]

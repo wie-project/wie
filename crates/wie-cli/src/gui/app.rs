@@ -35,7 +35,6 @@ mod native_dialog;
 #[cfg(target_os = "macos")]
 use native_dialog::order_window_front;
 #[cfg(target_os = "macos")]
-pub(crate) use native_dialog::resolve_dialog_parent;
 #[cfg(target_os = "macos")]
 use native_dialog::show_ns_alert;
 
@@ -67,7 +66,7 @@ pub enum WieEvent {
 impl WieApp {
     /// Win32 MK_* flags for mouse-message wParam: pressed buttons plus
     /// held Shift/Ctrl (Windows sends these to let apps interpret clicks).
-    fn mk_flags(&self) -> u16 {
+    fn mouse_key_flags(&self) -> u16 {
         let mut mk = self.mouse_buttons;
         if self.modifiers.shift_key() {
             mk |= input::MK_SHIFT;
@@ -111,10 +110,10 @@ impl WieApp {
     /// The last cursor position as integer client coordinates in LOGICAL
     /// 96-DPI pixels (for MSG.pt).
     fn cursor_pos_i32(&self) -> (i32, i32) {
-        let sf = self.scale_factor();
+        let scale_factor = self.scale_factor();
         (
-            input::physical_to_logical(self.cursor_pos.0.max(0.0), sf) as i32,
-            input::physical_to_logical(self.cursor_pos.1.max(0.0), sf) as i32,
+            input::physical_to_logical(self.cursor_pos.0.max(0.0), scale_factor) as i32,
+            input::physical_to_logical(self.cursor_pos.1.max(0.0), scale_factor) as i32,
         )
     }
 
@@ -219,27 +218,31 @@ impl WieApp {
         // Apply to the winit window mirroring the request's hwnd; fall back
         // to the primary window when that hwnd isn't registered (a
         // SetWindowPlacement on a child/owned window has no host entry).
-        let Some(rt) = self
+        let Some(window_runtime) = self
             .windows
             .values()
-            .find(|rt| rt.hwnd.as_u64() == hwnd)
+            .find(|window_runtime| window_runtime.hwnd.as_u64() == hwnd)
             .or_else(|| self.primary_runtime())
         else {
             return;
         };
-        let sf = rt.scale_factor;
-        rt.window.set_outer_position(PhysicalPosition::new(
-            input::logical_to_physical(x as f64, sf),
-            input::logical_to_physical(y as f64, sf),
-        ));
+        let scale_factor = window_runtime.scale_factor;
+        window_runtime
+            .window
+            .set_outer_position(PhysicalPosition::new(
+                input::logical_to_physical(x as f64, scale_factor),
+                input::logical_to_physical(y as f64, scale_factor),
+            ));
         // winit 0.30 removed set_inner_size; request_inner_size is its
         // replacement (same Into<Size> contract as with_inner_size at
         // creation, so the guest's logical size must be scaled to physical
         // here). The returned actual size is informational — the winit
         // Resized event carries the settle.
-        let _ = rt.window.request_inner_size(PhysicalSize::new(
-            input::logical_to_physical(width.max(MIN_GUEST_WINDOW_SIZE) as f64, sf) as u32,
-            input::logical_to_physical(height.max(MIN_GUEST_WINDOW_SIZE) as f64, sf) as u32,
+        let _ = window_runtime.window.request_inner_size(PhysicalSize::new(
+            input::logical_to_physical(width.max(MIN_GUEST_WINDOW_SIZE) as f64, scale_factor)
+                as u32,
+            input::logical_to_physical(height.max(MIN_GUEST_WINDOW_SIZE) as f64, scale_factor)
+                as u32,
         ));
     }
 
@@ -507,10 +510,10 @@ impl WieApp {
                 resizable = frame.resizable,
                 "created host window"
             );
-            let rt = WindowRuntime {
+            let window_runtime = WindowRuntime {
                 hwnd: Hwnd::from(hwnd),
                 window: window.clone(),
-                surface: init_present_backend(&window),
+                surface: PresentBackend::init(&window),
                 last_presented: None,
                 pending_size: None,
                 last_resize: None,
@@ -525,7 +528,7 @@ impl WieApp {
                 fullscreen,
             };
             if is_first {
-                self.primary_hwnd = Some(rt.hwnd);
+                self.primary_hwnd = Some(window_runtime.hwnd);
                 // Re-apply the Dock tile once the first window is on screen:
                 // on macOS an unbundled CLI process may only register its Dock
                 // tile after launch/first window presentation.
@@ -538,7 +541,7 @@ impl WieApp {
                 hwnd = hwnd,
                 "created host window for guest top-level"
             );
-            self.windows.insert(id, rt);
+            self.windows.insert(id, window_runtime);
         }
     }
 }
@@ -606,7 +609,7 @@ struct WindowRuntime {
     /// Guest HWND this window mirrors.
     hwnd: Hwnd,
     window: Arc<Window>,
-    /// The wgpu (Metal) present backend, created at window construction.
+    /// The Core Animation present backend, created at window construction.
     surface: Option<PresentBackend>,
     /// Publish generation + window size of the last frame actually presented.
     /// A frame carrying the same generation at the same size is byte-identical
@@ -684,11 +687,13 @@ type WindowRegistry = HashMap<WindowId, WindowRuntime>;
 /// the event-loop thread, so the mutex is a read-mostly lock.
 pub(crate) type ParentWindowSlots = Arc<Mutex<HashMap<u64, Arc<Window>>>>;
 
-/// The wgpu (Metal) present backend for a window, created at window
-/// construction. The guest frame is uploaded to a staging texture and blitted
-/// to the swapchain; the pixel Arc is dropped right after the upload so the
-/// guest can hand the surface buffer back zero-copy on the next paint.
-type PresentBackend = crate::gui::present_wgpu::WgpuPresenter;
+/// The present backend for a window, created at window construction: the Core
+/// Animation IOSurface layer (see [`crate::gui::present`]). It scales the guest
+/// frame to the window itself, and drops the pixel Arc right after the copy so
+/// the guest can hand the surface buffer back zero-copy on the next paint. A
+/// frame a GPU renderer drew arrives as an IOSurface and is published as it
+/// stands.
+type PresentBackend = crate::gui::present::PresentBackend;
 
 /// Bounded redraw-retry budget for one window's present loop.
 ///
@@ -731,12 +736,6 @@ impl WindowRuntime {
         self.retry_at = None;
         self.occluded_retries = 0;
     }
-}
-
-/// Initialize the wgpu present backend. wgpu init is expected to succeed on
-/// macOS (Metal backend); a failure here means the host cannot present at all.
-fn init_present_backend(window: &Arc<Window>) -> Option<PresentBackend> {
-    crate::gui::present_wgpu::WgpuPresenter::init(window.clone()).ok()
 }
 
 /// Build the winit window attributes for the guest's first window.
@@ -1250,7 +1249,10 @@ pub fn run_gui_windowed(
     // fills each slot when its window is created. Clone for the guest
     // thread; the original moves into `WieApp`.
     let window_slots: ParentWindowSlots = Arc::new(Mutex::new(HashMap::new()));
-    let window_slots_guest = window_slots.clone();
+    // ... and the guest thread gets its own handle to the same map: the native
+    // panel bridges (registered there, before any window exists) read the
+    // focused window's slot to parent their panel.
+    let window_slots_guest = Arc::clone(&window_slots);
 
     let handle_rx = {
         let (tx, rx) = mpsc::channel::<GuestHandle>();
@@ -1268,28 +1270,9 @@ pub fn run_gui_windowed(
                     session_options,
                 ) {
                     Ok(mut session) => {
-                        // Interactive file dialogs: GetOpenFileNameW /
-                        // GetSaveFileNameW build the host dialog (path EDIT +
-                        // directory LISTBOX + OK/Cancel) and run its in-guest
-                        // modal loop instead of returning a scripted answer.
-                        crate::gui::file_dialog::enable_interactive_file_dialogs(&mut session);
-                        // FindTextW / ReplaceTextW are modeless and always
-                        // enabled (see gui/find_dialog.rs); this call pins the
-                        // wiring point next to the file dialog's.
-                        crate::gui::find_dialog::enable_interactive_find_dialogs(&mut session);
-                        // ChooseFontW builds the host font dialog (family +
-                        // size + effects + OK/Cancel) and runs the file
-                        // dialog's in-guest modal loop.
-                        crate::gui::font_dialog::enable_interactive_font_dialogs(&mut session);
-                        // PrintDlgW shows the native macOS print panel (the
-                        // OS-equivalent of Windows' print dialog) when the
-                        // bridge is registered; headless runs keep Cancel.
-                        crate::gui::print::enable_interactive_print_dialogs(&mut session);
-                        // PageSetupDlgW shows the native macOS page-layout
-                        // panel (the OS-equivalent of Windows' Page Setup
-                        // dialog) when the bridge is registered; headless
-                        // runs keep Cancel.
-                        crate::gui::print::enable_interactive_page_setup_dialogs(&mut session);
+                        // The font, find and page-setup dialogs are the guest's
+                        // own `comdlg32.dll`; only the open/save panels (below)
+                        // and the MessageBox alert are native.
                         let handle = session.guest_handle();
 
                         // Wave 2: the D3D9 Draw*/Clear handlers record ops
@@ -1326,52 +1309,27 @@ pub fn run_gui_windowed(
                             }));
                         }
 
-                        // Native file dialogs: GetOpenFileName / GetSaveFileName
-                        // show the real macOS Open/Save panel (rfd NSOpenPanel/
-                        // NSSavePanel) instead of the in-app emulated dialog —
-                        // the OS-equivalent of Windows' common dialogs. The
-                        // guest thread blocks in the bridge until the user
-                        // picks; a pick outside the bottle cancels at accept.
+                        // Native print operations: EndDoc hands the completed
+                        // pages to a real NSPrintOperation (printer / "Save as
+                        // PDF") instead of writing the WIE_PRINT_TO BMP oracle.
+                        // The guest thread blocks until the operation finishes;
+                        // its success flag is the EndDoc return value. The
+                        // operation shows the system print panel, which is where
+                        // the user picks the destination and its options.
                         #[cfg(target_os = "macos")]
+                        crate::gui::print::register_native_print_job_bridge(&handle);
+
+                        // The open/save panels (`GetOpenFileNameA/W`,
+                        // `GetSaveFileNameA/W`) are real macOS
+                        // NSOpenPanel/NSSavePanel dialogs rather than Wine's
+                        // in-guest Explorer windows: the `comdlg32` handlers
+                        // park the guest on this bridge, which blocks until
+                        // the panel is dismissed, and the handler's re-entry
+                        // writes the pick into the guest's `OPENFILENAME`.
                         crate::gui::file_dialog::register_native_file_dialog_bridge(
                             &handle,
-                            window_slots_guest.clone(),
+                            Arc::clone(&window_slots_guest),
                         );
-
-                        // Native print dialogs: PrintDlgW shows the real macOS
-                        // print panel (NSPrintPanel) instead of returning a
-                        // scripted cancel — the OS-equivalent of Windows'
-                        // PrintDlg. The guest thread blocks in the bridge until
-                        // the user picks; the pick's NSPrintInfo is registered
-                        // in the session-scoped id-table (the EndDoc print
-                        // operation consumes the entry — both bridges share
-                        // ONE table so the panel's settings survive to the
-                        // operation).
-                        #[cfg(target_os = "macos")]
-                        {
-                            let print_info_table = crate::gui::print::PrintInfoTable::default();
-                            crate::gui::print::register_native_print_dialog_bridge(
-                                &handle,
-                                print_info_table.clone(),
-                            );
-                            // Native print operations: EndDoc hands the
-                            // completed pages to a real NSPrintOperation
-                            // (printer / "Save as PDF" — the user's destination
-                            // from the panel) instead of writing the
-                            // WIE_PRINT_TO BMP oracle. The guest thread blocks
-                            // until the operation finishes; its success flag is
-                            // the EndDoc return value.
-                            crate::gui::print::register_native_print_job_bridge(
-                                &handle,
-                                print_info_table,
-                            );
-                            // Native page setup: PageSetupDlgW shows the real
-                            // macOS page-layout panel (NSPageLayout) instead
-                            // of returning a scripted cancel. No id-table —
-                            // the pick's paper/orientation reach the later
-                            // PrintDlgW panel through the guest DEVMODE.
-                            crate::gui::print::register_native_page_setup_dialog_bridge(&handle);
-                        }
 
                         // Register the native-alert MessageBox bridge. The
                         // MessageBoxA/W handlers never call this directly:

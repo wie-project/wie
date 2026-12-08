@@ -100,9 +100,9 @@ struct Interp<'a> {
 }
 
 impl<'a> Interp<'a> {
-    fn run_main(&mut self, main: usize) {
+    fn run_main(&mut self, main_index: usize) {
         self.push_scope();
-        self.exec_fn_body(main, &[]);
+        self.exec_fn_body(main_index, &[]);
         // Ignore a pending return value — main returns void.
     }
 
@@ -179,24 +179,24 @@ impl<'a> Interp<'a> {
             let Some(inputs) = self.fs_inputs.as_ref() else {
                 return GlslVal::V4([0.0; 4]);
             };
-            let comps = self
+            let comp_count = self
                 .varying_comps
                 .get(name)
                 .copied()
                 .map_or(4, |c| c.clamp(1, 4));
-            let mut v = [0.0_f32; 4];
-            for (i, dst) in v.iter_mut().enumerate() {
-                if i < usize::try_from(comps).unwrap_or(0)
+            let mut comp_values = [0.0_f32; 4];
+            for (i, dst) in comp_values.iter_mut().enumerate() {
+                if i < usize::try_from(comp_count).unwrap_or(0)
                     && let Some(src) = inputs.varyings.get(base.saturating_add(i))
                 {
                     *dst = *src;
                 }
             }
-            return match comps {
-                1 => GlslVal::F32(v[0]),
-                2 => GlslVal::V2([v[0], v[1]]),
-                3 => GlslVal::V3([v[0], v[1], v[2]]),
-                _ => GlslVal::V4(v),
+            return match comp_count {
+                1 => GlslVal::F32(comp_values[0]),
+                2 => GlslVal::V2([comp_values[0], comp_values[1]]),
+                3 => GlslVal::V3([comp_values[0], comp_values[1], comp_values[2]]),
+                _ => GlslVal::V4(comp_values),
             };
         }
         match name {
@@ -217,18 +217,18 @@ impl<'a> Interp<'a> {
         }
         match self.kind {
             GL_VERTEX_SHADER => match name {
-                "gl_Position" => self.vs_out.position = as_v4(value),
+                "gl_Position" => self.vs_out.position = as_vec4(value),
                 "gl_FrontColor" => {
-                    self.vs_out.front_color = as_v4(value);
+                    self.vs_out.front_color = as_vec4(value);
                     self.vs_out.wrote_front_color = true;
                 }
                 _ => {
                     if let Some(slot) = self.varying_slots.get(name) {
                         let base = slot.saturating_mul(4);
-                        let comps = value.float_comps();
-                        let v = as_v4(value);
-                        for (i, comp) in v.iter().enumerate() {
-                            if i < usize::try_from(comps).unwrap_or(0)
+                        let comp_count = value.float_comps();
+                        let comp_values = as_vec4(value);
+                        for (i, comp) in comp_values.iter().enumerate() {
+                            if i < usize::try_from(comp_count).unwrap_or(0)
                                 && let Some(dst) =
                                     self.vs_out.varyings.get_mut(base.saturating_add(i))
                             {
@@ -241,22 +241,22 @@ impl<'a> Interp<'a> {
                 }
             },
             _ => match name {
-                "gl_FragColor" => self.fs_out.color = as_v4(value),
+                "gl_FragColor" => self.fs_out.color = as_vec4(value),
                 _ => self.set_local(name, value),
             },
         }
     }
 
     fn exec_fn_body(&mut self, index: usize, args: &[GlslVal]) {
-        let Some(f) = self.functions.get(index) else {
+        let Some(func) = self.functions.get(index) else {
             return;
         };
         self.call_depth = self.call_depth.saturating_add(1);
         self.push_scope();
-        for (p, a) in f.params.iter().zip(args) {
-            self.set_local(&p.name, *a);
+        for (param, arg) in func.params.iter().zip(args) {
+            self.set_local(&param.name, *arg);
         }
-        for stmt in &f.body {
+        for stmt in &func.body {
             if self.returned {
                 break;
             }
@@ -270,8 +270,8 @@ impl<'a> Interp<'a> {
         self.functions.iter().position(|f| f.name == name)
     }
 
-    fn exec_stmt(&mut self, s: &'a Stmt) {
-        match s {
+    fn exec_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
             Stmt::Block(body) => {
                 self.push_scope();
                 for stmt in body {
@@ -282,19 +282,19 @@ impl<'a> Interp<'a> {
                 }
                 self.pop_scope();
             }
-            Stmt::Decl(d) => {
-                let value = d
+            Stmt::Decl(decl) => {
+                let value = decl
                     .init
                     .as_ref()
-                    .map_or_else(|| default_val(&d.type_name), |e| self.eval(e));
-                self.set_local(&d.name, value);
+                    .map_or_else(|| default_value(&decl.type_name), |e| self.eval(e));
+                self.set_local(&decl.name, value);
             }
             Stmt::Expr(e) => {
                 let _ = self.eval(e);
             }
             Stmt::If { cond, then, else_ } => {
-                let c = self.eval(cond);
-                if truthy(c) {
+                let cond_value = self.eval(cond);
+                if truthy(cond_value) {
                     self.exec_stmt(then);
                 } else if let Some(e) = else_ {
                     self.exec_stmt(e);
@@ -309,7 +309,7 @@ impl<'a> Interp<'a> {
                 let init_val = init
                     .init
                     .as_ref()
-                    .map_or_else(|| default_val(&init.type_name), |e| self.eval(e));
+                    .map_or_else(|| default_value(&init.type_name), |e| self.eval(e));
                 self.push_scope();
                 self.set_local(&init.name, init_val);
                 let mut guard = 0_u32;
@@ -335,14 +335,14 @@ impl<'a> Interp<'a> {
 
     fn eval(&mut self, e: &'a Expr) -> GlslVal {
         match e {
-            Expr::FloatLit(v) => GlslVal::F32(*v),
-            Expr::IntLit(v) => GlslVal::F32(*v as f32),
+            Expr::FloatLit(operand) => GlslVal::F32(*operand),
+            Expr::IntLit(operand) => GlslVal::F32(*operand as f32),
             Expr::BoolLit(b) => GlslVal::Bool(*b),
             Expr::Var(name) => self.read_var(name),
             Expr::Assign { name, value } => {
-                let v = self.eval(value);
-                self.write_var(name, v);
-                v
+                let operand = self.eval(value);
+                self.write_var(name, operand);
+                operand
             }
             Expr::Bin { op, left, right } => {
                 // Short-circuit the logical operators.
@@ -361,15 +361,15 @@ impl<'a> Interp<'a> {
                     }
                     _ => {}
                 }
-                let l = self.eval(left);
-                let r = self.eval(right);
-                bin_eval(*op, l, r)
+                let lhs = self.eval(left);
+                let rhs = self.eval(right);
+                eval_binary_op(*op, lhs, rhs)
             }
             Expr::Un { op, e } => {
-                let v = self.eval(e);
+                let operand = self.eval(e);
                 match op {
-                    UnOp::Neg => val_neg(v),
-                    UnOp::Not => match v {
+                    UnOp::Neg => negate_value(operand),
+                    UnOp::Not => match operand {
                         GlslVal::Bool(b) => GlslVal::Bool(!b),
                         other => other,
                     },
@@ -388,31 +388,33 @@ impl<'a> Interp<'a> {
                 // malloc per call node per pixel. Same left-to-right
                 // evaluation order as the collect it replaces.
                 if args.len() <= 8 {
-                    let mut buf = [GlslVal::F32(0.0); 8];
-                    for (slot, a) in args.iter().enumerate() {
-                        buf[slot] = self.eval(a);
+                    let mut arg_values = [GlslVal::F32(0.0); 8];
+                    for (arg_index, arg_expr) in args.iter().enumerate() {
+                        arg_values[arg_index] = self.eval(arg_expr);
                     }
-                    self.call_function(name, &buf[..args.len()])
+                    self.call_function(name, &arg_values[..args.len()])
                 } else {
-                    let values: Vec<GlslVal> = args.iter().map(|a| self.eval(a)).collect();
+                    let values: Vec<GlslVal> =
+                        args.iter().map(|arg_expr| self.eval(arg_expr)).collect();
                     self.call_function(name, &values)
                 }
             }
             Expr::Constructor { type_name, args } => {
                 if args.len() <= 8 {
-                    let mut buf = [GlslVal::F32(0.0); 8];
-                    for (slot, a) in args.iter().enumerate() {
-                        buf[slot] = self.eval(a);
+                    let mut arg_values = [GlslVal::F32(0.0); 8];
+                    for (arg_index, arg_expr) in args.iter().enumerate() {
+                        arg_values[arg_index] = self.eval(arg_expr);
                     }
-                    construct(type_name, &buf[..args.len()])
+                    construct(type_name, &arg_values[..args.len()])
                 } else {
-                    let values: Vec<GlslVal> = args.iter().map(|a| self.eval(a)).collect();
+                    let values: Vec<GlslVal> =
+                        args.iter().map(|arg_expr| self.eval(arg_expr)).collect();
                     construct(type_name, &values)
                 }
             }
             Expr::Swizzle { base, mask } => {
-                let v = self.eval(base);
-                swizzle(v, mask)
+                let operand = self.eval(base);
+                swizzle(operand, mask)
             }
         }
     }
@@ -421,7 +423,7 @@ impl<'a> Interp<'a> {
         if name == "texture2D" {
             return self.texture2d(args);
         }
-        let Some(index) = self.find_function(name) else {
+        let Some(function_index) = self.find_function(name) else {
             return GlslVal::F32(0.0); // defensive; the typecheck rejects unknown calls
         };
         if self.call_depth >= 64 {
@@ -432,7 +434,7 @@ impl<'a> Interp<'a> {
         let saved_value = self.return_value;
         self.returned = false;
         self.return_value = None;
-        self.exec_fn_body(index, args);
+        self.exec_fn_body(function_index, args);
         let result = self.return_value.take().unwrap_or(GlslVal::F32(0.0));
         self.returned = saved_returned;
         self.return_value = saved_value;
@@ -449,15 +451,15 @@ impl<'a> Interp<'a> {
             None => return GlslVal::V4([0.0; 4]),
         };
         let unit = usize::try_from(*unit).unwrap_or(usize::MAX);
-        let name = inputs.texture_units.get(unit).copied().unwrap_or(0);
-        let Some(idx) = inputs.texture_index.get(&name) else {
+        let texture_id = inputs.texture_units.get(unit).copied().unwrap_or(0);
+        let Some(idx) = inputs.texture_index.get(&texture_id) else {
             return GlslVal::V4([0.0, 0.0, 0.0, 1.0]);
         };
         let Some(tex) = inputs.textures.get(*idx).filter(|t| !t.pixels.is_empty()) else {
             return GlslVal::V4([0.0, 0.0, 0.0, 1.0]);
         };
-        let linear = tex.mag_filter == 0x2601; // GL_LINEAR
-        let rgba = super::sample::sample_texel(tex, uv[0], uv[1], linear);
+        let is_linear = tex.mag_filter == 0x2601; // GL_LINEAR
+        let rgba = super::sample::sample_texel(tex, uv[0], uv[1], is_linear);
         GlslVal::V4(rgba)
     }
 }
@@ -516,7 +518,7 @@ pub(crate) fn run_fragment_shader(
 
 /// The default value for a declared type (uninitialized locals are 0).
 #[must_use]
-fn default_val(type_name: &str) -> GlslVal {
+fn default_value(type_name: &str) -> GlslVal {
     match type_name {
         "float" | "int" => GlslVal::F32(0.0),
         "bool" => GlslVal::Bool(false),
@@ -538,7 +540,7 @@ fn truthy(v: GlslVal) -> bool {
 
 /// Extract the float components of a value as a 4-vector (padded).
 #[must_use]
-fn as_v4(v: GlslVal) -> [f32; 4] {
+fn as_vec4(v: GlslVal) -> [f32; 4] {
     match v {
         GlslVal::F32(a) => [a, 0.0, 0.0, 1.0],
         GlslVal::V2(a) => [a[0], a[1], 0.0, 1.0],
@@ -550,7 +552,7 @@ fn as_v4(v: GlslVal) -> [f32; 4] {
 }
 
 #[must_use]
-fn val_neg(v: GlslVal) -> GlslVal {
+fn negate_value(v: GlslVal) -> GlslVal {
     match v {
         GlslVal::F32(a) => GlslVal::F32(-a),
         GlslVal::V2(a) => GlslVal::V2([-a[0], -a[1]]),
@@ -562,7 +564,7 @@ fn val_neg(v: GlslVal) -> GlslVal {
 
 /// Componentwise binary op for matching-shape numeric values.
 #[must_use]
-fn bin_eval(op: BinOp, l: GlslVal, r: GlslVal) -> GlslVal {
+fn eval_binary_op(op: BinOp, lhs: GlslVal, rhs: GlslVal) -> GlslVal {
     use BinOp::*;
     let f = |a: f32, b: f32| -> f32 {
         match op {
@@ -598,7 +600,7 @@ fn bin_eval(op: BinOp, l: GlslVal, r: GlslVal) -> GlslVal {
     };
     // Scalar comparisons → bool.
     if matches!(op, Lt | Gt | Le | Ge | Eq | Ne) {
-        return match (l, r) {
+        return match (lhs, rhs) {
             (GlslVal::F32(a), GlslVal::F32(b)) => GlslVal::Bool(comp_bool(a, b)),
             (GlslVal::Bool(a), GlslVal::Bool(b)) => match op {
                 Eq => GlslVal::Bool(a == b),
@@ -622,7 +624,7 @@ fn bin_eval(op: BinOp, l: GlslVal, r: GlslVal) -> GlslVal {
             _ => GlslVal::Bool(false),
         };
     }
-    match (l, r) {
+    match (lhs, rhs) {
         (GlslVal::F32(a), GlslVal::F32(b)) => GlslVal::F32(f(a, b)),
         (GlslVal::V2(a), GlslVal::V2(b)) => GlslVal::V2([f(a[0], b[0]), f(a[1], b[1])]),
         (GlslVal::V3(a), GlslVal::V3(b)) => {
@@ -644,21 +646,21 @@ fn bin_eval(op: BinOp, l: GlslVal, r: GlslVal) -> GlslVal {
             GlslVal::V4([f(a[0], b), f(a[1], b), f(a[2], b), f(a[3], b)])
         }
         // Matrices.
-        (GlslVal::Mat2(a), GlslVal::Mat2(b)) => GlslVal::Mat2(copy4(mat_mul::<2>(&a, &b))),
-        (GlslVal::Mat3(a), GlslVal::Mat3(b)) => GlslVal::Mat3(copy9(mat_mul::<3>(&a, &b))),
-        (GlslVal::Mat4(a), GlslVal::Mat4(b)) => GlslVal::Mat4(copy16(mat_mul::<4>(&a, &b))),
+        (GlslVal::Mat2(a), GlslVal::Mat2(b)) => GlslVal::Mat2(to_array4(mat_mul::<2>(&a, &b))),
+        (GlslVal::Mat3(a), GlslVal::Mat3(b)) => GlslVal::Mat3(to_array9(mat_mul::<3>(&a, &b))),
+        (GlslVal::Mat4(a), GlslVal::Mat4(b)) => GlslVal::Mat4(to_array16(mat_mul::<4>(&a, &b))),
         (GlslVal::Mat2(a), GlslVal::V2(b)) => GlslVal::V2(mat_vec::<2>(&a, &b)),
         (GlslVal::V2(a), GlslVal::Mat2(b)) => GlslVal::V2(vec_mat::<2>(&a, &b)),
         (GlslVal::Mat3(a), GlslVal::V3(b)) => GlslVal::V3(mat_vec::<3>(&a, &b)),
         (GlslVal::V3(a), GlslVal::Mat3(b)) => GlslVal::V3(vec_mat::<3>(&a, &b)),
         (GlslVal::Mat4(a), GlslVal::V4(b)) => GlslVal::V4(mat_vec::<4>(&a, &b)),
         (GlslVal::V4(a), GlslVal::Mat4(b)) => GlslVal::V4(vec_mat::<4>(&a, &b)),
-        (GlslVal::F32(a), GlslVal::Mat2(b)) => GlslVal::Mat2(copy4(scale_mat::<2>(&b, a))),
-        (GlslVal::F32(a), GlslVal::Mat3(b)) => GlslVal::Mat3(copy9(scale_mat::<3>(&b, a))),
-        (GlslVal::F32(a), GlslVal::Mat4(b)) => GlslVal::Mat4(copy16(scale_mat::<4>(&b, a))),
-        (GlslVal::Mat2(a), GlslVal::F32(b)) => GlslVal::Mat2(copy4(scale_mat::<2>(&a, b))),
-        (GlslVal::Mat3(a), GlslVal::F32(b)) => GlslVal::Mat3(copy9(scale_mat::<3>(&a, b))),
-        (GlslVal::Mat4(a), GlslVal::F32(b)) => GlslVal::Mat4(copy16(scale_mat::<4>(&a, b))),
+        (GlslVal::F32(a), GlslVal::Mat2(b)) => GlslVal::Mat2(to_array4(scale_mat::<2>(&b, a))),
+        (GlslVal::F32(a), GlslVal::Mat3(b)) => GlslVal::Mat3(to_array9(scale_mat::<3>(&b, a))),
+        (GlslVal::F32(a), GlslVal::Mat4(b)) => GlslVal::Mat4(to_array16(scale_mat::<4>(&b, a))),
+        (GlslVal::Mat2(a), GlslVal::F32(b)) => GlslVal::Mat2(to_array4(scale_mat::<2>(&a, b))),
+        (GlslVal::Mat3(a), GlslVal::F32(b)) => GlslVal::Mat3(to_array9(scale_mat::<3>(&a, b))),
+        (GlslVal::Mat4(a), GlslVal::F32(b)) => GlslVal::Mat4(to_array16(scale_mat::<4>(&a, b))),
         (GlslVal::Bool(a), GlslVal::Bool(b)) => match op {
             Eq => GlslVal::Bool(a == b),
             _ => GlslVal::Bool(a != b),
@@ -706,14 +708,14 @@ fn vec_mat<const N: usize>(v: &[f32], m: &[f32]) -> [f32; N] {
 /// Column-major N×N matrix product (returns a plain Vec — the callers
 /// copy into their fixed-size matrix arrays).
 #[must_use]
-fn mat_mul<const N: usize>(a: &[f32], b: &[f32]) -> Vec<f32> {
+fn mat_mul<const N: usize>(lhs: &[f32], rhs: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0_f32; N * N];
     for i in 0..N {
         for j in 0..N {
             let mut sum = 0.0_f32;
             for k in 0..N {
-                let a_ik = a.get(k * N + i).copied().unwrap_or(0.0);
-                let b_kj = b.get(j * N + k).copied().unwrap_or(0.0);
+                let a_ik = lhs.get(k * N + i).copied().unwrap_or(0.0);
+                let b_kj = rhs.get(j * N + k).copied().unwrap_or(0.0);
                 sum += a_ik * b_kj;
             }
             if let Some(slot) = out.get_mut(j * N + i) {
@@ -726,10 +728,10 @@ fn mat_mul<const N: usize>(a: &[f32], b: &[f32]) -> Vec<f32> {
 
 /// Column-major N×N matrix scaled by a scalar.
 #[must_use]
-fn scale_mat<const N: usize>(m: &[f32], s: f32) -> Vec<f32> {
+fn scale_mat<const N: usize>(m: &[f32], factor: f32) -> Vec<f32> {
     let mut out = vec![0.0_f32; N * N];
     for (i, slot) in out.iter_mut().enumerate() {
-        *slot = m.get(i).copied().unwrap_or(0.0) * s;
+        *slot = m.get(i).copied().unwrap_or(0.0) * factor;
     }
     out
 }
@@ -737,8 +739,8 @@ fn scale_mat<const N: usize>(m: &[f32], s: f32) -> Vec<f32> {
 /// Swizzle a value (`xyzw`/`rgba`/`stpq` masks, 1..4 components).
 #[must_use]
 fn swizzle(v: GlslVal, mask: &str) -> GlslVal {
-    let src: [f32; 4] = as_v4(v);
-    let idx = |c: char| -> usize {
+    let src: [f32; 4] = as_vec4(v);
+    let component_index = |c: char| -> usize {
         match c {
             'x' | 'r' | 's' => 0,
             'y' | 'g' | 't' => 1,
@@ -746,13 +748,13 @@ fn swizzle(v: GlslVal, mask: &str) -> GlslVal {
             _ => 3,
         }
     };
-    let comps = mask.len().min(4);
+    let comp_count = mask.len().min(4);
     let pick = |i: usize| {
-        src.get(idx(mask.chars().nth(i).unwrap_or('x')))
+        src.get(component_index(mask.chars().nth(i).unwrap_or('x')))
             .copied()
             .unwrap_or(0.0)
     };
-    match comps {
+    match comp_count {
         1 => GlslVal::F32(pick(0)),
         2 => GlslVal::V2([pick(0), pick(1)]),
         3 => GlslVal::V3([pick(0), pick(1), pick(2)]),
@@ -776,8 +778,12 @@ fn construct(type_name: &str, args: &[GlslVal]) -> GlslVal {
         return construct_mat(n, args);
     }
     match type_name {
-        "float" => args.first().map_or(GlslVal::F32(0.0), |a| scalar_float(*a)),
-        "int" => args.first().map_or(GlslVal::F32(0.0), |a| scalar_float(*a)),
+        "float" => args
+            .first()
+            .map_or(GlslVal::F32(0.0), |a| to_scalar_float(*a)),
+        "int" => args
+            .first()
+            .map_or(GlslVal::F32(0.0), |a| to_scalar_float(*a)),
         "bool" => GlslVal::Bool(args.first().is_some_and(|a| truthy(*a))),
         _ => GlslVal::F32(0.0),
     }
@@ -786,8 +792,8 @@ fn construct(type_name: &str, args: &[GlslVal]) -> GlslVal {
 /// Flatten the args into float components (scalars + vector comps).
 fn flatten(args: &[GlslVal]) -> Vec<f32> {
     let mut out = Vec::new();
-    for a in args {
-        match a {
+    for arg in args {
+        match arg {
             GlslVal::F32(x) => out.push(*x),
             GlslVal::V2(x) => out.extend_from_slice(x),
             GlslVal::V3(x) => out.extend_from_slice(x),
@@ -801,18 +807,18 @@ fn flatten(args: &[GlslVal]) -> Vec<f32> {
 
 #[must_use]
 fn construct_vec(n: u32, args: &[GlslVal]) -> GlslVal {
-    let comps = flatten(args);
+    let floats = flatten(args);
     let n = usize::try_from(n).unwrap_or(0);
-    let mut v = [0.0_f32; 4];
+    let mut comp_values = [0.0_f32; 4];
     for i in 0..n {
-        if let Some(slot) = v.get_mut(i) {
-            *slot = comps.get(i).copied().unwrap_or(0.0);
+        if let Some(slot) = comp_values.get_mut(i) {
+            *slot = floats.get(i).copied().unwrap_or(0.0);
         }
     }
     match n {
-        2 => GlslVal::V2([v[0], v[1]]),
-        3 => GlslVal::V3([v[0], v[1], v[2]]),
-        _ => GlslVal::V4(v),
+        2 => GlslVal::V2([comp_values[0], comp_values[1]]),
+        3 => GlslVal::V3([comp_values[0], comp_values[1], comp_values[2]]),
+        _ => GlslVal::V4(comp_values),
     }
 }
 
@@ -821,15 +827,15 @@ fn construct_mat(n: u32, args: &[GlslVal]) -> GlslVal {
     let n = usize::try_from(n).unwrap_or(0);
     // Diagonal from a single scalar.
     if args.len() == 1
-        && let Some(GlslVal::F32(s)) = args.first()
+        && let Some(GlslVal::F32(diagonal)) = args.first()
     {
         let mut m = vec![0.0_f32; n * n];
         for i in 0..n {
             if let Some(slot) = m.get_mut(i * n + i) {
-                *slot = *s;
+                *slot = *diagonal;
             }
         }
-        return mat_val(n, &m);
+        return mat_from_floats(n, &m);
     }
     // Embed a (n-1) matrix.
     if args.len() == 1
@@ -837,48 +843,48 @@ fn construct_mat(n: u32, args: &[GlslVal]) -> GlslVal {
         && n == 3
     {
         let mut out = vec![0.0_f32; 9];
-        for c in 0..2 {
-            for r in 0..2 {
-                if let Some(slot) = out.get_mut(c * 3 + r) {
-                    *slot = m.get(c * 2 + r).copied().unwrap_or(0.0);
+        for col in 0..2 {
+            for row in 0..2 {
+                if let Some(slot) = out.get_mut(col * 3 + row) {
+                    *slot = m.get(col * 2 + row).copied().unwrap_or(0.0);
                 }
             }
         }
         if let Some(slot) = out.get_mut(8) {
             *slot = 1.0;
         }
-        return mat_val(3, &out);
+        return mat_from_floats(3, &out);
     }
     if args.len() == 1
         && let Some(GlslVal::Mat3(m)) = args.first()
         && n == 4
     {
         let mut out = vec![0.0_f32; 16];
-        for c in 0..3 {
-            for r in 0..3 {
-                if let Some(slot) = out.get_mut(c * 4 + r) {
-                    *slot = m.get(c * 3 + r).copied().unwrap_or(0.0);
+        for col in 0..3 {
+            for row in 0..3 {
+                if let Some(slot) = out.get_mut(col * 4 + row) {
+                    *slot = m.get(col * 3 + row).copied().unwrap_or(0.0);
                 }
             }
         }
         if let Some(slot) = out.get_mut(15) {
             *slot = 1.0;
         }
-        return mat_val(4, &out);
+        return mat_from_floats(4, &out);
     }
     // N² floats → column-major fill.
-    let comps = flatten(args);
+    let floats = flatten(args);
     let mut m = vec![0.0_f32; n * n];
     for i in 0..n * n {
         if let Some(slot) = m.get_mut(i) {
-            *slot = comps.get(i).copied().unwrap_or(0.0);
+            *slot = floats.get(i).copied().unwrap_or(0.0);
         }
     }
-    mat_val(n, &m)
+    mat_from_floats(n, &m)
 }
 
-fn mat_val(n: usize, m: &[f32]) -> GlslVal {
-    match n {
+fn mat_from_floats(dim: usize, m: &[f32]) -> GlslVal {
+    match dim {
         2 => {
             let mut out = [0.0_f32; 4];
             out.copy_from_slice(m.get(..4).unwrap_or(&[]));
@@ -897,7 +903,7 @@ fn mat_val(n: usize, m: &[f32]) -> GlslVal {
     }
 }
 
-fn scalar_float(v: GlslVal) -> GlslVal {
+fn to_scalar_float(v: GlslVal) -> GlslVal {
     match v {
         GlslVal::F32(x) => GlslVal::F32(x),
         GlslVal::Bool(b) => GlslVal::F32(f32::from(b)),
@@ -908,19 +914,19 @@ fn scalar_float(v: GlslVal) -> GlslVal {
     }
 }
 
-fn copy4(v: Vec<f32>) -> [f32; 4] {
+fn to_array4(v: Vec<f32>) -> [f32; 4] {
     let mut out = [0.0_f32; 4];
     out.copy_from_slice(v.get(..4).unwrap_or(&[]));
     out
 }
 
-fn copy9(v: Vec<f32>) -> [f32; 9] {
+fn to_array9(v: Vec<f32>) -> [f32; 9] {
     let mut out = [0.0_f32; 9];
     out.copy_from_slice(v.get(..9).unwrap_or(&[]));
     out
 }
 
-fn copy16(v: Vec<f32>) -> [f32; 16] {
+fn to_array16(v: Vec<f32>) -> [f32; 16] {
     let mut out = [0.0_f32; 16];
     out.copy_from_slice(v.get(..16).unwrap_or(&[]));
     out

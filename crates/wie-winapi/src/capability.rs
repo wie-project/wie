@@ -59,11 +59,7 @@ use crate::console::ConsoleState;
 use crate::gdi32::IRect;
 use crate::handles::Hwnd;
 use crate::present::WindowSurface;
-use crate::state::{
-    FileDialogPolicy, FileDialogSession, FontDialogPolicy, FontDialogSession,
-    PageSetupDialogPolicy, PendingNativeFileDialog, PendingNativePageSetup,
-    PendingNativePrintDialog, PrintDialogPolicy, WinApiState,
-};
+use crate::state::WinApiState;
 
 // ── Last error ─────────────────────────────────────────────────────────────
 
@@ -148,10 +144,7 @@ impl LastErrorAccess for WinApiState {
 /// [`FileIoState`](crate::state::FileIoState) — a file-I/O struct — while every
 /// reader of it is a console call. Naming the operations the console performs on
 /// it is narrower than handing out `&mut FileIoState`, which is what the
-/// unmigrated code did. Stage 2 added the character-level ones
-/// ([`Self::stdin_read_char`], [`Self::stdin_is_live_host`]) for `ucrt`'s
-/// `getchar`/`fgets`, and gave [`Self::stdin_refill`] a `max_line` parameter so
-/// each caller keeps its own buffering policy.
+/// unmigrated code did.
 pub trait ConsoleAccess: LastErrorAccess {
     /// The console's own state. Lazily allocated on first call.
     ///
@@ -178,31 +171,7 @@ pub trait ConsoleAccess: LastErrorAccess {
     ///
     /// `Ok(false)` is host EOF, `Err(())` a read failure — the two are
     /// distinguished because `ReadConsole` reports them differently.
-    ///
-    /// `max_line` is the caller's buffering policy and is spelled at the call
-    /// site because there are two of them: `ReadConsole`/`ReadFile` use
-    /// [`MAX_HOST_STDIN_LINE`](crate::console::stdin::MAX_HOST_STDIN_LINE),
-    /// the `ucrt` line reader 4 KiB. Folding one policy into the verb would
-    /// have changed the other caller's behaviour.
     fn stdin_refill(&mut self, max_line: usize) -> Result<bool, ()>;
-
-    /// One character with `getchar` semantics — the buffered byte, one line
-    /// refilled from the host, or `None` for EOF.
-    ///
-    /// A verb rather than a pair of `stdin_bytes`/`stdin_cursor` accessors: the
-    /// console reads the buffer a *line* at a time (`getchar` consumes the
-    /// first byte and discards the rest up to `\n`), and that rule is the
-    /// console's, not the caller's. `ucrt`'s `getchar` is the only caller and
-    /// it asks for exactly one character, so one verb is the whole need.
-    fn stdin_read_char(&mut self) -> Option<u8>;
-
-    /// Whether the guest's stdin is served live from the host (`LiveHost`)
-    /// rather than only from the injected buffer (`InjectOnly`).
-    ///
-    /// A predicate, not `file_io.stdin_mode`: the line reader asks this one
-    /// question before deciding to block on the host at all, and it must not be
-    /// able to set the mode.
-    fn stdin_is_live_host(&self) -> bool;
 
     /// Take up to `capacity` bytes from the console stdin buffer, advancing it.
     fn stdin_take(&mut self, capacity: usize) -> Vec<u8>;
@@ -231,26 +200,18 @@ impl ConsoleAccess for WinApiState {
         crate::console::stdin::refill_stdin_from_host(&mut self.file_io, max_line)
     }
 
-    fn stdin_is_live_host(&self) -> bool {
-        self.file_io.stdin_mode == crate::GuestStdinMode::LiveHost
-    }
-
     fn stdin_take(&mut self, capacity: usize) -> Vec<u8> {
-        let io = &mut self.file_io;
-        let cursor = io.stdin_cursor;
-        let available = io.stdin_bytes.get(cursor..).unwrap_or(&[]);
+        let io_state = &mut self.file_io;
+        let cursor = io_state.stdin_cursor;
+        let available = io_state.stdin_bytes.get(cursor..).unwrap_or(&[]);
         let take = available.len().min(capacity);
         let chunk: Vec<u8> = available.get(..take).unwrap_or(&[]).to_vec();
-        io.stdin_cursor = cursor.saturating_add(take);
+        io_state.stdin_cursor = cursor.saturating_add(take);
         chunk
     }
 
     fn flush_console(&mut self) {
         WinApiState::flush_console(self);
-    }
-
-    fn stdin_read_char(&mut self) -> Option<u8> {
-        crate::console::stdin::read_char(&mut self.file_io)
     }
 }
 
@@ -275,207 +236,12 @@ pub struct ConsoleCall<'a> {
     pub state: &'a mut dyn ConsoleAccess,
 }
 
-// ── Window dialogs ─────────────────────────────────────────────────────────
-
-/// The dialog plumbing `comdlg32` needs off `WindowState`, and nothing else.
-///
-/// `comdlg32` reached `WindowState` 146 times when ADR-0005 was written and 171
-/// (non-comment) when stage 2 re-measured it. Almost none of that is window machinery — it is dialog
-/// session state that happens to live in `WindowState`: which policy the host
-/// set, the in-flight session, the guest VA of the planted modal loop, the
-/// common-dialog extended error. Those become named accessors here.
-///
-/// What is deliberately absent, because it belongs to `user32` and not to a
-/// dialog: `windows`, `focus_window_handle`, `capture_window_handle`,
-/// `control_states`, `registered_messages`, `modal_frames`,
-/// `window_mirror_rev`. A dialog that truly needs those is doing window work
-/// and should say so.
-///
-/// The two host bridges follow the same rule at a finer grain:
-/// `file_dialog_bridge` is reachable only as
-/// [`WindowDialogAccess::has_native_file_dialog_bridge`] (the handler's single
-/// question), and `print_dialog_bridge` is not reachable at all.
-pub trait WindowDialogAccess {
-    /// The common-dialog extended error last reported by a common dialog.
-    fn comm_dlg_extended_error(&mut self) -> u32;
-
-    /// Overwrite the common-dialog extended error.
-    fn set_comm_dlg_extended_error(&mut self, error: u32);
-
-    /// Host-side decision for `GetOpenFileName`/`GetSaveFileName`.
-    fn file_dialog_policy(&mut self) -> FileDialogPolicy;
-
-    /// Whether the host registered a native file-dialog bridge (the macOS panel
-    /// behind `GuestHandle::set_file_dialog_bridge`).
-    ///
-    /// A yes/no verb rather than the `file_dialog_bridge` field: the handler
-    /// asks whether to take the bridge flow and must not be able to reach the
-    /// host closure behind it. `print_dialog_bridge` is deliberately NOT
-    /// exposed this way — the print panel is driven through
-    /// [`Self::take_pending_native_print_dialog`] and the modal-panel plumbing
-    /// that stays on `WindowState`, so `PrintDlgW` is a wide handler.
-    fn has_native_file_dialog_bridge(&mut self) -> bool;
-
-    /// Record (or clear) the last selected file-dialog path.
-    fn set_last_file_dialog_path(&mut self, path: Option<String>);
-
-    /// The in-flight interactive file dialog, if one is open.
-    fn file_dialog(&mut self) -> Option<&FileDialogSession>;
-
-    /// Open or close the interactive file dialog.
-    fn set_file_dialog(&mut self, session: Option<FileDialogSession>);
-
-    /// Take the parked native file-dialog request, if the guest is parked.
-    fn take_pending_native_file_dialog(&mut self) -> Option<PendingNativeFileDialog>;
-
-    /// Park a native file-dialog request.
-    fn set_pending_native_file_dialog(&mut self, pending: Option<PendingNativeFileDialog>);
-
-    /// Guest VA of the planted file-dialog modal-loop body.
-    fn file_dialog_loop_va(&mut self) -> u64;
-
-    /// Guest VA of the planted file-dialog proc stub.
-    fn file_dialog_proc_va(&mut self) -> u64;
-
-    /// Host-side decision for `ChooseFontW`.
-    fn font_dialog_policy(&mut self) -> FontDialogPolicy;
-
-    /// The in-flight modal font dialog, if one is open.
-    fn font_dialog(&mut self) -> Option<&FontDialogSession>;
-
-    /// The in-flight modal font dialog, mutably, if one is open — the effects
-    /// toggle flips the session's own checkbox state and keeps the dialog open.
-    fn font_dialog_mut(&mut self) -> Option<&mut FontDialogSession>;
-
-    /// Open or close the modal font dialog.
-    fn set_font_dialog(&mut self, session: Option<FontDialogSession>);
-
-    /// Host-side decision for `PrintDlgW`.
-    fn print_dialog_policy(&mut self) -> PrintDialogPolicy;
-
-    /// Take the parked native print-dialog request.
-    fn take_pending_native_print_dialog(&mut self) -> Option<PendingNativePrintDialog>;
-
-    /// Park a native print-dialog request.
-    fn set_pending_native_print_dialog(&mut self, pending: Option<PendingNativePrintDialog>);
-
-    /// Host-side decision for `PageSetupDlgW`.
-    fn page_setup_dialog_policy(&mut self) -> PageSetupDialogPolicy;
-
-    /// Take the parked native page-setup request.
-    fn take_pending_native_page_setup(&mut self) -> Option<PendingNativePageSetup>;
-
-    /// Park a native page-setup request.
-    fn set_pending_native_page_setup(&mut self, pending: Option<PendingNativePageSetup>);
-
-    /// Next host `NSPrintInfo` id-table key (`PrintDlgW` hands one out).
-    fn next_print_info_id(&mut self) -> u32;
-
-    /// Advance the host `NSPrintInfo` id-table key.
-    fn set_next_print_info_id(&mut self, id: u32);
-}
-
-impl WindowDialogAccess for WinApiState {
-    fn comm_dlg_extended_error(&mut self) -> u32 {
-        self.window_state().comm_dlg_extended_error
-    }
-
-    fn set_comm_dlg_extended_error(&mut self, error: u32) {
-        self.window_state().comm_dlg_extended_error = error;
-    }
-
-    fn file_dialog_policy(&mut self) -> FileDialogPolicy {
-        self.window_state().file_dialog_policy.clone()
-    }
-
-    fn has_native_file_dialog_bridge(&mut self) -> bool {
-        self.try_window_state()
-            .is_some_and(|ws| ws.file_dialog_bridge.is_some())
-    }
-
-    fn set_last_file_dialog_path(&mut self, path: Option<String>) {
-        self.window_state().last_file_dialog_path = path;
-    }
-
-    fn file_dialog(&mut self) -> Option<&FileDialogSession> {
-        self.window_state().file_dialog.as_ref()
-    }
-
-    fn set_file_dialog(&mut self, session: Option<FileDialogSession>) {
-        self.window_state().file_dialog = session;
-    }
-
-    fn take_pending_native_file_dialog(&mut self) -> Option<PendingNativeFileDialog> {
-        self.window_state().pending_native_file_dialog.take()
-    }
-
-    fn set_pending_native_file_dialog(&mut self, pending: Option<PendingNativeFileDialog>) {
-        self.window_state().pending_native_file_dialog = pending;
-    }
-
-    fn file_dialog_loop_va(&mut self) -> u64 {
-        self.window_state().file_dialog_loop_va
-    }
-
-    fn file_dialog_proc_va(&mut self) -> u64 {
-        self.window_state().file_dialog_proc_va
-    }
-
-    fn font_dialog_policy(&mut self) -> FontDialogPolicy {
-        self.window_state().font_dialog_policy.clone()
-    }
-
-    fn font_dialog(&mut self) -> Option<&FontDialogSession> {
-        self.window_state().font_dialog.as_ref()
-    }
-
-    fn font_dialog_mut(&mut self) -> Option<&mut FontDialogSession> {
-        self.window_state().font_dialog.as_mut()
-    }
-
-    fn set_font_dialog(&mut self, session: Option<FontDialogSession>) {
-        self.window_state().font_dialog = session;
-    }
-
-    fn print_dialog_policy(&mut self) -> PrintDialogPolicy {
-        self.window_state().print_dialog_policy.clone()
-    }
-
-    fn take_pending_native_print_dialog(&mut self) -> Option<PendingNativePrintDialog> {
-        self.window_state().pending_native_print_dialog.take()
-    }
-
-    fn set_pending_native_print_dialog(&mut self, pending: Option<PendingNativePrintDialog>) {
-        self.window_state().pending_native_print_dialog = pending;
-    }
-
-    fn page_setup_dialog_policy(&mut self) -> PageSetupDialogPolicy {
-        self.window_state().page_setup_dialog_policy.clone()
-    }
-
-    fn take_pending_native_page_setup(&mut self) -> Option<PendingNativePageSetup> {
-        self.window_state().pending_native_page_setup.take()
-    }
-
-    fn set_pending_native_page_setup(&mut self, pending: Option<PendingNativePageSetup>) {
-        self.window_state().pending_native_page_setup = pending;
-    }
-
-    fn next_print_info_id(&mut self) -> u32 {
-        self.window_state().next_print_info_id
-    }
-
-    fn set_next_print_info_id(&mut self, id: u32) {
-        self.window_state().next_print_info_id = id;
-    }
-}
-
 // ── Presenter ──────────────────────────────────────────────────────────────
 
 /// The presenter verbs a paint or frame handler needs, and nothing else.
 ///
 /// Outside `state/` and `present/` the crate reached `PresentState` 55 times
-/// (user32 20, gdi32 16, d3d9 10, opengl32_wgl 8, shell32 1). Every one is a
+/// (user32 20, gdi32 16, d3d9 10, opengl32_wgl 8). Every one is a
 /// verb — publish this window, mark this region dirty, hand me the surface to
 /// paint into — so the capability is a verb list rather than a struct.
 ///
@@ -488,9 +254,8 @@ impl WindowDialogAccess for WinApiState {
 /// accessor would be dead code), which is why present narrowing happens at
 /// helper signatures — see `user32::window::geom_ops::apply_z_order`.
 ///
-/// The gap that leaves is measured rather than assumed: ADR-0005's stage-2 note
-/// counts whole-state bindings per cluster, and
-/// `scripts/check.sh --only state-bindings` fails if that count rises.
+/// ADR-0005's stage-2 note counts the whole-state bindings that gap leaves, per
+/// cluster.
 ///
 /// Every method takes `&mut self` even where it only reads: the presenter slot
 /// is lazily allocated, so `PresentState::windows_rev()` through a `&self`
@@ -553,6 +318,15 @@ pub trait PresentAccess {
 
     /// Top-level handles in back-to-front z-order.
     fn top_level_z_order(&mut self) -> &[Hwnd];
+
+    /// Mark `window` GPU-class: the guest bound a D3D9 device or made a WGL
+    /// context current on it, so the host may present this window on the GPU.
+    ///
+    /// Nothing the guest can observe changes — the device and GL handlers keep
+    /// rasterizing on the CPU exactly as they did. The mark only travels to the
+    /// host presenter (through the [`crate::present::PresentChannel`] mirror),
+    /// which uses it to pick the window's present backend.
+    fn mark_gpu_class(&mut self, window: Hwnd);
 
     /// Invoke the host presenter's wake callback, if one is registered.
     fn wake_presenter(&mut self);
@@ -631,6 +405,10 @@ impl PresentAccess for WinApiState {
 
     fn top_level_z_order(&mut self) -> &[Hwnd] {
         self.present().z_order.as_slice()
+    }
+
+    fn mark_gpu_class(&mut self, window: Hwnd) {
+        self.present().mark_gpu_class(window);
     }
 
     fn wake_presenter(&mut self) {

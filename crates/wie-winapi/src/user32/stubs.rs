@@ -4,8 +4,9 @@
 
 use super::{Context, HandlerContext, Result, WinApiHandlerResult, low_i32};
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
+use crate::guest_layout::WinPoint;
 use crate::guest_memory::write_u32;
+use crate::win64_args::{ArgReg, read_arg};
 use zerocopy::IntoBytes;
 
 /// Win32 `ERROR_INVALID_PARAMETER` (raw-input probes return it).
@@ -67,17 +68,6 @@ pub fn handle_create_icon_from_resource(
 pub fn handle_create_icon_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _icon_info = ctx.engine.read_rcx()?;
     ctx.finish(0)
-}
-/// Handles `USER32.dll!DialogBoxIndirectParamW` — no indirect dialog templates
-/// are supported; returns `-1` (Windows' "could not create the dialog box").
-pub fn handle_dialog_box_indirect_param_w(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let _instance = ctx.engine.read_rcx()?;
-    let _template = ctx.engine.read_rdx()?;
-    let _parent = ctx.engine.read_r8()?;
-    let _dialog_proc = ctx.engine.read_r9()?;
-    ctx.finish(u64::from(u32::MAX)) // -1
 }
 /// Handles `USER32.dll!EnumDisplaySettingsW`.
 ///
@@ -253,13 +243,62 @@ pub fn handle_get_message_extra_info(ctx: &mut HandlerContext<'_>) -> Result<Win
 pub fn handle_get_message_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(0)
 }
+/// Resolve a `SetProp` / `GetProp` / `RemoveProp` property name.
+///
+/// The name is either a pointer to a NUL-terminated string or — the form
+/// `uxtheme.dll` uses to tag a window with its theme — an atom in the low 16
+/// bits (`MAKEINTATOM`), which resolves through the shared atom table exactly
+/// as user32's own property store does. Without this branch an atom would be
+/// dereferenced as a pointer and the read would fault.
+///
+/// `wide` picks the string width the caller's variant uses; the atom branch is
+/// width-independent, so an A call and a W call naming the same atom address
+/// the same property.
+fn prop_name(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut crate::WinApiState,
+    name_va: u64,
+    wide: bool,
+) -> Result<String> {
+    // Atoms live below the smallest possible user-mode allocation.
+    const ATOM_LIMIT: u64 = 0x1_0000;
+    if name_va < ATOM_LIMIT {
+        let atom = u16::try_from(name_va).unwrap_or(0);
+        return Ok(state
+            .window_state()
+            .global_atoms
+            .iter()
+            .find(|record| record.atom == atom)
+            .map(|record| record.name.clone())
+            .unwrap_or_else(|| format!("#{atom}")));
+    }
+    if wide {
+        super::read_guest_utf16_lossy(engine, name_va, 256)
+    } else {
+        super::read_guest_ansi_lossy(engine, name_va, 256)
+    }
+}
+
+/// Handles `USER32.dll!GetPropA`.
+pub fn handle_get_prop_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_prop(ctx, false, "GetPropA")
+}
 /// Handles `USER32.dll!GetPropW`.
 pub fn handle_get_prop_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_prop(ctx, true, "GetPropW")
+}
+/// Shared `GetPropA/W`: the stored value, or 0 when the window has no such
+/// property.
+fn get_prop(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let hwnd = read_arg(engine, ArgReg::Rcx, "GetPropW")?;
-    let name_va = read_arg(engine, ArgReg::Rdx, "GetPropW")?;
-    let name = super::read_guest_utf16_lossy(engine, name_va, 256)?;
+    let hwnd = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let name_va = read_arg(engine, ArgReg::Rdx, api_name)?;
+    let name = prop_name(engine, state, name_va, wide)?;
     let value = state
         .window_state()
         .window_props
@@ -276,6 +315,14 @@ pub fn handle_get_update_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let _erase = ctx.engine.read_r8()?;
     ctx.finish(0)
 }
+/// Handles `USER32.dll!GetWindowLongA` — same value as `GetWindowLongPtrA`.
+///
+/// The ANSI variant is not a notepad import: it is what Wine's `shell32.dll`
+/// calls from `DragAcceptFiles`, and the guest dies on the call if the host
+/// does not answer it.
+pub fn handle_get_window_long_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    crate::user32::window::handle_get_window_long_ptr_a(ctx)
+}
 /// Handles `USER32.dll!GetWindowLongW` — same value as `GetWindowLongPtrW`.
 pub fn handle_get_window_long_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     crate::user32::window::handle_get_window_long_ptr_w(ctx)
@@ -291,10 +338,12 @@ pub fn handle_intersect_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         return ctx.finish(0);
     }
     let mut rect = |va: u64| -> Result<[i32; 4]> {
-        let mut b = [0_u8; 16];
-        engine.mem_read(va, &mut b).context("failed to read RECT")?;
+        let mut rect_bytes = [0_u8; 16];
+        engine
+            .mem_read(va, &mut rect_bytes)
+            .context("failed to read RECT")?;
         let mut out = [0_i32; 4];
-        for (i, chunk) in b.chunks(4).enumerate() {
+        for (i, chunk) in rect_bytes.chunks(4).enumerate() {
             out[i] = i32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
         }
         Ok(out)
@@ -378,15 +427,15 @@ pub fn handle_pt_in_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let rect_va = read_arg(engine, ArgReg::Rcx, "PtInRect")?;
     let x = low_i32(engine.read_rdx()?, "PtInRect x")?;
     let y = low_i32(engine.read_r8()?, "PtInRect y")?;
-    let mut b = [0_u8; 16];
+    let mut rect_bytes = [0_u8; 16];
     engine
-        .mem_read(rect_va, &mut b)
+        .mem_read(rect_va, &mut rect_bytes)
         .context("failed to read RECT")?;
-    let mut r = [0_i32; 4];
-    for (i, chunk) in b.chunks(4).enumerate() {
-        r[i] = i32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+    let mut rect_edges = [0_i32; 4];
+    for (i, chunk) in rect_bytes.chunks(4).enumerate() {
+        rect_edges[i] = i32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
     }
-    let inside = x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+    let inside = x >= rect_edges[0] && x < rect_edges[2] && y >= rect_edges[1] && y < rect_edges[3];
     ctx.finish(u64::from(inside))
 }
 /// Handles `USER32.dll!RegisterDeviceNotificationW` — no device notifications.
@@ -408,11 +457,23 @@ pub fn handle_register_hot_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 }
 /// Handles `USER32.dll!RemovePropW`.
 pub fn handle_remove_prop_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    remove_prop(ctx, true, "RemovePropW")
+}
+/// Handles `USER32.dll!RemovePropA`.
+pub fn handle_remove_prop_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    remove_prop(ctx, false, "RemovePropA")
+}
+/// Shared `RemovePropA/W`: the removed value, or 0 when absent.
+fn remove_prop(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let hwnd = read_arg(engine, ArgReg::Rcx, "RemovePropW")?;
-    let name_va = read_arg(engine, ArgReg::Rdx, "RemovePropW")?;
-    let name = super::read_guest_utf16_lossy(engine, name_va, 256)?;
+    let hwnd = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let name_va = read_arg(engine, ArgReg::Rdx, api_name)?;
+    let name = prop_name(engine, state, name_va, wide)?;
     let props = &mut state.window_state().window_props;
     let idx = props.iter().position(|(h, n, _)| *h == hwnd && *n == name);
     match idx {
@@ -441,12 +502,24 @@ pub fn handle_set_layered_window_attributes(
 }
 /// Handles `USER32.dll!SetPropW`.
 pub fn handle_set_prop_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    set_prop(ctx, true, "SetPropW")
+}
+/// Handles `USER32.dll!SetPropA`.
+pub fn handle_set_prop_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    set_prop(ctx, false, "SetPropA")
+}
+/// Shared `SetPropA/W`: TRUE on success (the store never fails).
+fn set_prop(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let hwnd = read_arg(engine, ArgReg::Rcx, "SetPropW")?;
-    let name_va = read_arg(engine, ArgReg::Rdx, "SetPropW")?;
-    let value = read_arg(engine, ArgReg::R8, "SetPropW")?;
-    let name = super::read_guest_utf16_lossy(engine, name_va, 256)?;
+    let hwnd = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let name_va = read_arg(engine, ArgReg::Rdx, api_name)?;
+    let value = read_arg(engine, ArgReg::R8, api_name)?;
+    let name = prop_name(engine, state, name_va, wide)?;
     let props = &mut state.window_state().window_props;
     match props.iter_mut().find(|(h, n, _)| *h == hwnd && *n == name) {
         Some(slot) => slot.2 = value,
@@ -483,13 +556,13 @@ pub fn handle_system_parameters_info_impl(
     match action {
         SPI_GETWORKAREA if value_va != 0 => {
             // Full-monitor work area (no emulated taskbar).
-            let mut b = [0_u8; 16];
-            b[0..4].copy_from_slice(&0_i32.to_le_bytes());
-            b[4..8].copy_from_slice(&0_i32.to_le_bytes());
-            b[8..12].copy_from_slice(&display.width.to_le_bytes());
-            b[12..16].copy_from_slice(&display.height.to_le_bytes());
+            let mut rect_bytes = [0_u8; 16];
+            rect_bytes[0..4].copy_from_slice(&0_i32.to_le_bytes());
+            rect_bytes[4..8].copy_from_slice(&0_i32.to_le_bytes());
+            rect_bytes[8..12].copy_from_slice(&display.width.to_le_bytes());
+            rect_bytes[12..16].copy_from_slice(&display.height.to_le_bytes());
             engine
-                .mem_write(value_va, &b)
+                .mem_write(value_va, &rect_bytes)
                 .context("failed to write SPI work area")?;
             ctx.finish(1)
         }
@@ -551,4 +624,108 @@ pub fn handle_wait_for_input_idle(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let _process = ctx.engine.read_rcx()?;
     let _timeout = ctx.engine.read_rdx()?;
     ctx.finish(0)
+}
+/// Handles `USER32.dll!RegisterUserApiHook` — S_OK, no hook installed.
+///
+/// The hook is the theming API layer `uxtheme.dll` registers on a process that
+/// wants visual styles. WIE's window painting is host-side, so there is nothing
+/// to install and `uxtheme` falls back to its classic path.
+pub fn handle_register_user_api_hook(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _instance = ctx.engine.read_rcx()?;
+    let _hook = ctx.engine.read_rdx()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!UnregisterUserApiHook` — S_OK (no hook to remove).
+pub fn handle_unregister_user_api_hook(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!SetSysColors` — TRUE; the system palette stays host-side.
+pub fn handle_set_sys_colors(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _count = ctx.engine.read_rcx()?;
+    let _elements = ctx.engine.read_rdx()?;
+    let _colors = ctx.engine.read_r8()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!GetDpiForSystem` — the 100% DPI
+/// (`USER_DEFAULT_SCREEN_DPI`), matching `GetDpiForWindow`.
+pub fn handle_get_dpi_for_system(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(96)
+}
+
+/// Handles `USER32.dll!SetThreadDpiAwarenessContext` — no per-thread DPI
+/// awareness; returns the previous context, which is NULL because none was ever
+/// set.
+pub fn handle_set_thread_dpi_awareness_context(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _context = ctx.engine.read_rcx()?;
+    ctx.finish(0)
+}
+
+/// Screen origin of `hwnd`'s client area: child windows store their position
+/// relative to the parent, so the origin is the sum up the parent chain. NULL
+/// (the desktop) and unknown handles are the screen origin.
+fn window_screen_origin(state: &mut crate::WinApiState, hwnd: u64) -> (i32, i32) {
+    let (mut x, mut y) = (0_i32, 0_i32);
+    let mut current = hwnd;
+    // Bounded walk: a corrupted parent cycle must not hang the host.
+    for _ in 0..64 {
+        let Some((wx, wy, parent)) =
+            super::find_window(state, current).map(|w| (w.x, w.y, w.parent_handle.as_u64()))
+        else {
+            break;
+        };
+        x = x.saturating_add(wx);
+        y = y.saturating_add(wy);
+        if parent == 0 || parent == current {
+            break;
+        }
+        current = parent;
+    }
+    (x, y)
+}
+
+/// Handles `USER32.dll!MapWindowPoints` — translate `cPoints` POINTs (a RECT is
+/// two) from `hWndFrom`'s client space to `hWndTo`'s.
+///
+/// Returns `MAKELONG(dx, dy)` as Windows does; that is 0 when the two origins
+/// coincide, which callers must already tolerate on real Windows.
+pub fn handle_map_window_points(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let from_window = read_arg(engine, ArgReg::Rcx, "MapWindowPoints")?;
+    let to_window = read_arg(engine, ArgReg::Rdx, "MapWindowPoints")?;
+    let points_va = read_arg(engine, ArgReg::R8, "MapWindowPoints")?;
+    let count =
+        u32::try_from(read_arg(engine, ArgReg::R9, "MapWindowPoints")? & 0xFFFF_FFFF).unwrap_or(0);
+    let (from_x, from_y) = window_screen_origin(state, from_window);
+    let (to_x, to_y) = window_screen_origin(state, to_window);
+    let dx = from_x.saturating_sub(to_x);
+    let dy = from_y.saturating_sub(to_y);
+    if points_va != 0 && (dx != 0 || dy != 0) {
+        for index in 0..u64::from(count) {
+            let point_va = points_va.saturating_add(index.saturating_mul(8));
+            // Read then write: the typed write zero-fills the struct first.
+            let (x, y) =
+                crate::guest_memory::with_typed_read::<WinPoint, _, _>(engine, point_va, |point| {
+                    Ok((point.x, point.y))
+                })
+                .context("failed to read POINT for MapWindowPoints")?;
+            crate::guest_memory::with_typed_write::<WinPoint, _, _>(engine, point_va, |point| {
+                point.x = x.saturating_add(dx);
+                point.y = y.saturating_add(dy);
+                Ok(())
+            })
+            .context("failed to write POINT for MapWindowPoints")?;
+        }
+    }
+    // MAKELONG(LOWORD(dx), LOWORD(dy)); the truncation to 16 bits is the API.
+    let low = u64::from(dx.to_le_bytes()[0]) | (u64::from(dx.to_le_bytes()[1]) << 8);
+    let high = u64::from(dy.to_le_bytes()[0]) | (u64::from(dy.to_le_bytes()[1]) << 8);
+    ctx.finish(low | (high << 16))
 }

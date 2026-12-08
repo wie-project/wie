@@ -137,8 +137,11 @@ fn test_edit_em_undo_restores_text_caret_and_selection() {
     )
     .expect_err("char delivers EN_CHANGE");
     assert_eq!(control_text(&state, edit), "hXo");
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.sel_start, ui.sel_end), (2, 2, 2));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.caret, control.sel_start, control.sel_end),
+        (2, 2, 2)
+    );
 
     // EM_UNDO reverts the single operation: text, caret AND selection all
     // return to the pre-mutation state ("hello", caret 4, selection [1,4)).
@@ -152,12 +155,15 @@ fn test_edit_em_undo_restores_text_caret_and_selection() {
     )
     .expect_err("undo delivers EN_CHANGE");
     assert_eq!(control_text(&state, edit), "hello");
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.sel_start, ui.sel_end), (4, 1, 4));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.caret, control.sel_start, control.sel_end),
+        (4, 1, 4)
+    );
 
     // Single-level buffer: the undo consumed the snapshot, so a second
     // EM_UNDO does nothing (no redo) and EM_CANUNDO is false again.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -167,7 +173,10 @@ fn test_edit_em_undo_restores_text_caret_and_selection() {
     )
     .expect("second undo ok")
     .expect("some result");
-    assert_eq!(r, 0, "EM_UNDO with an empty buffer returns FALSE");
+    assert_eq!(
+        control_result, 0,
+        "EM_UNDO with an empty buffer returns FALSE"
+    );
     assert_eq!(control_text(&state, edit), "hello");
     assert_eq!(can_undo(&mut engine, &mut state, edit), 0);
 }
@@ -340,7 +349,7 @@ fn test_edit_wm_copy_stores_selection_on_clipboard() {
     assert!(!state.clipboard().has_text());
 
     // WM_COPY without a selection is a no-op.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -350,7 +359,7 @@ fn test_edit_wm_copy_stores_selection_on_clipboard() {
     )
     .expect("copy ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
     assert!(!state.clipboard().has_text());
 
     // Select "ell" [1,4) and copy → the clipboard holds "ell".
@@ -364,7 +373,7 @@ fn test_edit_wm_copy_stores_selection_on_clipboard() {
     )
     .expect("setsel ok")
     .expect("some result");
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -374,13 +383,13 @@ fn test_edit_wm_copy_stores_selection_on_clipboard() {
     )
     .expect("copy ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
     assert_eq!(state.clipboard().text(), Some("ell"));
 
     // Copy does not change the text or the selection.
     assert_eq!(control_text(&state, edit), "hello");
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.sel_start, ui.sel_end), (1, 4));
+    let control = control_ui(&state, edit);
+    assert_eq!((control.sel_start, control.sel_end), (1, 4));
 }
 
 #[test]
@@ -447,8 +456,11 @@ fn test_edit_wm_paste_inserts_clipboard_text_replacing_selection() {
     )
     .expect_err("paste delivers EN_CHANGE");
     assert_eq!(control_text(&state, edit), "hhelloohello");
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.sel_start, ui.sel_end), (6, 6, 6));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.caret, control.sel_start, control.sel_end),
+        (6, 6, 6)
+    );
 }
 
 #[test]
@@ -458,7 +470,7 @@ fn test_edit_wm_paste_empty_clipboard_is_noop() {
     let (_, edit) = push_edit_pair(&mut state);
 
     // Fresh session: nothing on the clipboard, so paste changes nothing.
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -468,7 +480,7 @@ fn test_edit_wm_paste_empty_clipboard_is_noop() {
     )
     .expect("paste ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
     assert_eq!(control_text(&state, edit), "hello");
     assert_eq!(
         can_undo(&mut engine, &mut state, edit),
@@ -506,8 +518,11 @@ fn test_edit_wm_cut_copies_and_deletes() {
     .expect_err("cut delivers EN_CHANGE");
     assert_eq!(state.clipboard().text(), Some("ell"));
     assert_eq!(control_text(&state, edit), "ho");
-    let ui = control_ui(&state, edit);
-    assert_eq!((ui.caret, ui.sel_start, ui.sel_end), (1, 1, 1));
+    let control = control_ui(&state, edit);
+    assert_eq!(
+        (control.caret, control.sel_start, control.sel_end),
+        (1, 1, 1)
+    );
 
     // The cut is a mutation: EM_UNDO restores the pre-cut state.
     crate::user32::controls::dispatch_control_proc(
@@ -581,7 +596,7 @@ fn test_edit_wm_clear_deletes_without_writing_clipboard() {
     );
 
     // Clearing with no selection is a no-op (no text change, no notify).
-    let r = crate::user32::controls::dispatch_control_proc(
+    let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         edit,
@@ -591,7 +606,7 @@ fn test_edit_wm_clear_deletes_without_writing_clipboard() {
     )
     .expect("clear ok")
     .expect("some result");
-    assert_eq!(r, 0);
+    assert_eq!(control_result, 0);
     assert_eq!(control_text(&state, edit), "ho");
 }
 

@@ -45,7 +45,7 @@ use crate::gui::input;
 // Whether a present actually drew its frame — the RedrawRequested arm records
 // the frame as presented ONLY when it reached the screen (a skipped present
 // must stay retryable).
-use crate::gui::present_wgpu::PresentOutcome;
+use crate::gui::present::PresentOutcome;
 
 /// The message for a left-button press: WM_LBUTTONDBLCLK when it lands on the
 /// SAME target window within the double-click time window AND the double-click
@@ -245,13 +245,12 @@ impl WieApp {
                 // point where "the Nth published frame" is a frame rather than
                 // a wake.
                 if let Some(frame) = frame.as_ref() {
+                    // The hash/identity test needs bytes, so a guest GPU frame
+                    // is read back here (once per render, cached on the
+                    // target); a CPU frame hands its Arc over.
                     let captured = self.capture.as_mut().is_some_and(|capture| {
-                        capture.observe_frame(
-                            frame.width,
-                            frame.height,
-                            frame.stride,
-                            &frame.pixels,
-                        )
+                        let pixels = frame.cpu_pixels();
+                        capture.observe_frame(frame.width, frame.height, frame.stride, &pixels)
                     });
                     if captured {
                         // Stop the guest the way Ctrl+C does, so the run
@@ -280,8 +279,8 @@ impl WieApp {
                 }
                 if let Some(frame) = frame {
                     let (dst_w, dst_h) = {
-                        let s = rt.window.inner_size();
-                        (s.width.max(1), s.height.max(1))
+                        let size = rt.window.inner_size();
+                        (size.width.max(1), size.height.max(1))
                     };
                     // Skip redundant presents, per window. A frame whose
                     // publish generation matches the last presented one (this
@@ -308,11 +307,10 @@ impl WieApp {
                     } else {
                         None
                     };
-                    // wgpu path — no CPU copy; the blit pass nearest-scales via
-                    // the sampler when the window size differs from the frame
-                    // size (identical nearest semantics to stretch_nearest).
-                    // The frame is moved so the present backend can drop the
-                    // pixel Arc right after the staging upload; snapshot the
+                    // The backend scales the frame to the window itself, via
+                    // `kCAFilterNearest` — identical nearest semantics to
+                    // stretch_nearest. The frame is moved so the backend can
+                    // drop the pixel Arc right after the copy; snapshot the
                     // generation (for the skip) and the pixels Arc (to recycle
                     // the buffer) BEFORE the move.
                     let frame_generation = frame.generation;
@@ -321,7 +319,7 @@ impl WieApp {
                         match presenter.present(frame, dst_w, dst_h) {
                             Ok(outcome) => outcome,
                             Err(e) => {
-                                tracing::error!(target: "wiegui", error = %e, "wgpu present failed");
+                                tracing::error!(target: "wiegui", error = %e, "present failed");
                                 PresentOutcome::NotDrawn { retry: false }
                             }
                         }
@@ -381,7 +379,7 @@ impl WieApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x.max(0.0), position.y.max(0.0));
-                let mk = self.mk_flags();
+                let mk = self.mouse_key_flags();
                 // Route to the topmost child of the EVENT window under the
                 // cursor (window_at_in roots at the event window's hwnd).
                 let (target, rx, ry) =
@@ -507,7 +505,7 @@ impl WieApp {
                     }
                     _ => return,
                 };
-                let mk = self.mk_flags();
+                let mk = self.mouse_key_flags();
                 // Synthesized RAWMOUSE for the same press/release, at the
                 // client-relative position the legacy lParam carries.
                 handle.post_raw_mouse_button(
@@ -566,7 +564,7 @@ impl WieApp {
                 // Windows mouse produces. A zero notch pushes nothing.
                 handle.push_wheel_notches(false, notch_y);
                 handle.push_wheel_notches(true, notch_x);
-                let mk = self.mk_flags();
+                let mk = self.mouse_key_flags();
                 // WM_MOUSEWHEEL/HWHEEL go to the FOCUS window, not the window
                 // under the cursor (DefWindowProc then bubbles them up the
                 // parent chain) — a multiline EDIT keeps scrolling while the
@@ -712,9 +710,9 @@ impl WieApp {
                 let Some(rt) = self.windows.get_mut(&window_id) else {
                     return;
                 };
-                // Keep the wgpu swapchain matching the window's physical
-                // size. This is purely the host surface — the guest-visible
-                // WM_SIZE bookkeeping below is untouched.
+                // Keep the layer sized to the window's physical size. This is
+                // purely the host surface — the guest-visible WM_SIZE
+                // bookkeeping below is untouched.
                 if let Some(presenter) = rt.surface.as_mut() {
                     presenter.resize(size.width.max(1), size.height.max(1));
                 }

@@ -31,85 +31,89 @@ pub(super) fn dispatch(
     state: &mut WinApiState,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let r = match name {
+    let handler_result = match name {
         // ── mutex ──────────────────────────────────────────────────────
         "pthread_mutex_init" => mutex_init(engine, state)?,
         "pthread_mutex_destroy" => mutex_destroy(engine, state)?,
         "pthread_mutex_lock" => mutex_lock(engine, state, None, false)?,
         "pthread_mutex_trylock" => mutex_lock(engine, state, None, true)?,
         "pthread_mutex_timedlock" | "pthread_mutex_timedlock64" => {
-            let ts = engine.read_rdx()?;
-            let deadline = absolute_deadline(engine, ts, true);
+            let timespec_va = engine.read_rdx()?;
+            let deadline = absolute_deadline(engine, timespec_va, true);
             mutex_lock(engine, state, deadline, false)?
         }
         "pthread_mutex_timedlock32" => {
-            let ts = engine.read_rdx()?;
-            let deadline = absolute_deadline(engine, ts, false);
+            let timespec_va = engine.read_rdx()?;
+            let deadline = absolute_deadline(engine, timespec_va, false);
             mutex_lock(engine, state, deadline, false)?
         }
         "pthread_mutex_unlock" => mutex_unlock(engine, state)?,
 
         // ── mutex attributes (a 4-byte bitfield in the guest) ──────────
         "pthread_mutexattr_init" => {
-            let a = engine.read_rcx()?;
-            if a == 0 {
+            let attr_va = engine.read_rcx()?;
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_u32(engine, a, 0);
+                write_u32(engine, attr_va, 0);
                 ret_int(engine, 0)?
             }
         }
         "pthread_mutexattr_destroy" => {
-            let a = engine.read_rcx()?;
-            if a == 0 {
+            let attr_va = engine.read_rcx()?;
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_u32(engine, a, 0);
+                write_u32(engine, attr_va, 0);
                 ret_int(engine, 0)?
             }
         }
         "pthread_mutexattr_settype" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let kind = trunc_i32(engine.read_rdx()?);
-            if a == 0 || !matches!(kind, MUTEX_NORMAL | MUTEX_ERRORCHECK | MUTEX_RECURSIVE) {
+            if attr_va == 0 || !matches!(kind, MUTEX_NORMAL | MUTEX_ERRORCHECK | MUTEX_RECURSIVE) {
                 ret_int(engine, EINVAL)?
             } else {
-                let cur = read_u32(engine, a);
-                write_u32(engine, a, (cur & !0x3) | kind.cast_unsigned());
+                let current_bits = read_u32(engine, attr_va);
+                write_u32(
+                    engine,
+                    attr_va,
+                    (current_bits & !0x3) | kind.cast_unsigned(),
+                );
                 ret_int(engine, 0)?
             }
         }
         "pthread_mutexattr_gettype" => {
-            let a = engine.read_rcx()?;
-            let out = engine.read_rdx()?;
-            if a == 0 || out == 0 {
+            let attr_va = engine.read_rcx()?;
+            let out_va = engine.read_rdx()?;
+            if attr_va == 0 || out_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let val = read_u32(engine, a) & 0x3;
-                write_u32(engine, out, val);
+                let kind_bits = read_u32(engine, attr_va) & 0x3;
+                write_u32(engine, out_va, kind_bits);
                 ret_int(engine, 0)?
             }
         }
         "pthread_mutexattr_setpshared" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let shared = trunc_i32(engine.read_rdx()?);
-            if a == 0 {
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let cur = read_u32(engine, a);
+                let current_bits = read_u32(engine, attr_va);
                 let bit = if shared == PROCESS_SHARED { 0x4 } else { 0 };
-                write_u32(engine, a, (cur & !0x4) | bit);
+                write_u32(engine, attr_va, (current_bits & !0x4) | bit);
                 ret_int(engine, 0)?
             }
         }
         "pthread_mutexattr_getpshared" => {
-            let a = engine.read_rcx()?;
-            let out = engine.read_rdx()?;
-            if a == 0 || out == 0 {
+            let attr_va = engine.read_rcx()?;
+            let out_va = engine.read_rdx()?;
+            if attr_va == 0 || out_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let shared = i32::from(read_u32(engine, a) & 0x4 != 0);
-                write_i32(engine, out, shared);
+                let shared = i32::from(read_u32(engine, attr_va) & 0x4 != 0);
+                write_i32(engine, out_va, shared);
                 ret_int(engine, 0)?
             }
         }
@@ -119,8 +123,8 @@ pub(super) fn dispatch(
             ret_int(engine, if proto == 0 { 0 } else { super::ENOTSUP })?
         }
         "pthread_mutexattr_getprotocol" => {
-            let rdx = engine.read_rdx()?;
-            write_i32(engine, rdx, 0);
+            let value_out_va = engine.read_rdx()?;
+            write_i32(engine, value_out_va, 0);
             ret_int(engine, 0)?
         }
         "pthread_mutexattr_setprioceiling" | "pthread_mutexattr_getprioceiling" => {
@@ -129,19 +133,19 @@ pub(super) fn dispatch(
 
         // ── condition variable ─────────────────────────────────────────
         "pthread_cond_init" => {
-            let cv = engine.read_rcx()?;
-            if cv == 0 {
+            let cond_va = engine.read_rcx()?;
+            if cond_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
                 let id = state.pthread().alloc_id();
                 state.pthread().conds.insert(id, PtCond::new());
-                write_u64(engine, cv, id);
+                write_u64(engine, cond_va, id);
                 ret_int(engine, 0)?
             }
         }
         "pthread_cond_destroy" => {
-            let cv = engine.read_rcx()?;
-            match cond_id(engine, state, cv) {
+            let cond_va = engine.read_rcx()?;
+            match cond_id(engine, state, cond_va) {
                 None => ret_int(engine, EINVAL)?,
                 Some(id) => {
                     if state
@@ -153,7 +157,7 @@ pub(super) fn dispatch(
                         ret_int(engine, EBUSY)?
                     } else {
                         state.pthread().conds.remove(&id);
-                        write_u64(engine, cv, 0);
+                        write_u64(engine, cond_va, 0);
                         ret_int(engine, 0)?
                     }
                 }
@@ -177,58 +181,58 @@ pub(super) fn dispatch(
 
         // ── condition variable attributes ──────────────────────────────
         "pthread_condattr_init" | "pthread_condattr_destroy" => {
-            let a = engine.read_rcx()?;
-            if a == 0 {
+            let attr_va = engine.read_rcx()?;
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_u32(engine, a, 0);
+                write_u32(engine, attr_va, 0);
                 ret_int(engine, 0)?
             }
         }
         "pthread_condattr_setpshared" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let shared = trunc_i32(engine.read_rdx()?);
-            if a == 0 {
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_i32(engine, a, shared);
+                write_i32(engine, attr_va, shared);
                 ret_int(engine, 0)?
             }
         }
         "pthread_condattr_getpshared" => {
-            let a = engine.read_rcx()?;
-            let out = engine.read_rdx()?;
-            if a == 0 || out == 0 {
+            let attr_va = engine.read_rcx()?;
+            let out_va = engine.read_rdx()?;
+            if attr_va == 0 || out_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let v = read_u32(engine, a);
-                write_u32(engine, out, v);
+                let attr_word = read_u32(engine, attr_va);
+                write_u32(engine, out_va, attr_word);
                 ret_int(engine, 0)?
             }
         }
         // Both clocks are served from the same host time source.
         "pthread_condattr_setclock" => ret_int(engine, 0)?,
         "pthread_condattr_getclock" => {
-            let rdx = engine.read_rdx()?;
-            write_i32(engine, rdx, 0);
+            let value_out_va = engine.read_rdx()?;
+            write_i32(engine, value_out_va, 0);
             ret_int(engine, 0)?
         }
 
         // ── rwlock ─────────────────────────────────────────────────────
         "pthread_rwlock_init" => {
-            let l = engine.read_rcx()?;
-            if l == 0 {
+            let lock_va = engine.read_rcx()?;
+            if lock_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
                 let id = state.pthread().alloc_id();
                 state.pthread().rwlocks.insert(id, PtRwLock::new());
-                write_u64(engine, l, id);
+                write_u64(engine, lock_va, id);
                 ret_int(engine, 0)?
             }
         }
         "pthread_rwlock_destroy" => {
-            let l = engine.read_rcx()?;
-            match rwlock_id(engine, state, l) {
+            let lock_va = engine.read_rcx()?;
+            match rwlock_id(engine, state, lock_va) {
                 None => ret_int(engine, EINVAL)?,
                 Some(id) => {
                     if state
@@ -240,7 +244,7 @@ pub(super) fn dispatch(
                         ret_int(engine, EBUSY)?
                     } else {
                         state.pthread().rwlocks.remove(&id);
-                        write_u64(engine, l, 0);
+                        write_u64(engine, lock_va, 0);
                         ret_int(engine, 0)?
                     }
                 }
@@ -251,77 +255,77 @@ pub(super) fn dispatch(
         "pthread_rwlock_wrlock" => rwlock_acquire(engine, state, true, None, false)?,
         "pthread_rwlock_trywrlock" => rwlock_acquire(engine, state, true, None, true)?,
         "pthread_rwlock_timedrdlock" | "pthread_rwlock_timedrdlock64" => {
-            let ts = engine.read_rdx()?;
-            let d = absolute_deadline(engine, ts, true);
-            rwlock_acquire(engine, state, false, d, false)?
+            let timespec_va = engine.read_rdx()?;
+            let deadline = absolute_deadline(engine, timespec_va, true);
+            rwlock_acquire(engine, state, false, deadline, false)?
         }
         "pthread_rwlock_timedrdlock32" => {
-            let ts = engine.read_rdx()?;
-            let d = absolute_deadline(engine, ts, false);
-            rwlock_acquire(engine, state, false, d, false)?
+            let timespec_va = engine.read_rdx()?;
+            let deadline = absolute_deadline(engine, timespec_va, false);
+            rwlock_acquire(engine, state, false, deadline, false)?
         }
         "pthread_rwlock_timedwrlock" | "pthread_rwlock_timedwrlock64" => {
-            let ts = engine.read_rdx()?;
-            let d = absolute_deadline(engine, ts, true);
-            rwlock_acquire(engine, state, true, d, false)?
+            let timespec_va = engine.read_rdx()?;
+            let deadline = absolute_deadline(engine, timespec_va, true);
+            rwlock_acquire(engine, state, true, deadline, false)?
         }
         "pthread_rwlock_timedwrlock32" => {
-            let ts = engine.read_rdx()?;
-            let d = absolute_deadline(engine, ts, false);
-            rwlock_acquire(engine, state, true, d, false)?
+            let timespec_va = engine.read_rdx()?;
+            let deadline = absolute_deadline(engine, timespec_va, false);
+            rwlock_acquire(engine, state, true, deadline, false)?
         }
         "pthread_rwlock_unlock" => rwlock_unlock(engine, state)?,
 
         "pthread_rwlockattr_init" | "pthread_rwlockattr_destroy" => {
-            let a = engine.read_rcx()?;
-            if a == 0 {
+            let attr_va = engine.read_rcx()?;
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_u32(engine, a, 0);
+                write_u32(engine, attr_va, 0);
                 ret_int(engine, 0)?
             }
         }
         "pthread_rwlockattr_setpshared" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let shared = trunc_i32(engine.read_rdx()?);
-            if a == 0 {
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_i32(engine, a, shared);
+                write_i32(engine, attr_va, shared);
                 ret_int(engine, 0)?
             }
         }
         "pthread_rwlockattr_getpshared" => {
-            let a = engine.read_rcx()?;
-            let out = engine.read_rdx()?;
-            if a == 0 || out == 0 {
+            let attr_va = engine.read_rcx()?;
+            let out_va = engine.read_rdx()?;
+            if attr_va == 0 || out_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let v = read_u32(engine, a);
-                write_u32(engine, out, v);
+                let attr_word = read_u32(engine, attr_va);
+                write_u32(engine, out_va, attr_word);
                 ret_int(engine, 0)?
             }
         }
 
         // ── spinlock ───────────────────────────────────────────────────
         "pthread_spin_init" => {
-            let l = engine.read_rcx()?;
-            if l == 0 {
+            let lock_va = engine.read_rcx()?;
+            if lock_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
                 let id = state.pthread().alloc_id();
                 state.pthread().spins.insert(id, PtSpin::new());
-                write_u64(engine, l, id);
+                write_u64(engine, lock_va, id);
                 ret_int(engine, 0)?
             }
         }
         "pthread_spin_destroy" => {
-            let l = engine.read_rcx()?;
-            match spin_id(engine, state, l) {
+            let lock_va = engine.read_rcx()?;
+            match spin_id(engine, state, lock_va) {
                 None => ret_int(engine, EINVAL)?,
                 Some(id) => {
                     state.pthread().spins.remove(&id);
-                    write_u64(engine, l, 0);
+                    write_u64(engine, lock_va, 0);
                     ret_int(engine, 0)?
                 }
             }
@@ -358,32 +362,32 @@ pub(super) fn dispatch(
         }
         "pthread_barrier_wait" => barrier_wait(engine, state)?,
         "pthread_barrierattr_init" | "pthread_barrierattr_destroy" => {
-            let a = engine.read_rcx()?;
-            if a == 0 {
+            let attr_va = engine.read_rcx()?;
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_u64(engine, a, 0);
+                write_u64(engine, attr_va, 0);
                 ret_int(engine, 0)?
             }
         }
         "pthread_barrierattr_setpshared" => {
-            let a = engine.read_rcx()?;
+            let attr_va = engine.read_rcx()?;
             let shared = engine.read_rdx()?;
-            if a == 0 {
+            if attr_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                write_u64(engine, a, shared);
+                write_u64(engine, attr_va, shared);
                 ret_int(engine, 0)?
             }
         }
         "pthread_barrierattr_getpshared" => {
-            let a = engine.read_rcx()?;
-            let out = engine.read_rdx()?;
-            if a == 0 || out == 0 {
+            let attr_va = engine.read_rcx()?;
+            let out_va = engine.read_rdx()?;
+            if attr_va == 0 || out_va == 0 {
                 ret_int(engine, EINVAL)?
             } else {
-                let v = u32::try_from(read_u64(engine, a) & 0xffff_ffff).unwrap_or(0);
-                write_u32(engine, out, v);
+                let attr_word = u32::try_from(read_u64(engine, attr_va) & 0xffff_ffff).unwrap_or(0);
+                write_u32(engine, out_va, attr_word);
                 ret_int(engine, 0)?
             }
         }
@@ -394,28 +398,28 @@ pub(super) fn dispatch(
         "sem_wait" => sem_wait(engine, state, None, false)?,
         "sem_trywait" => sem_wait(engine, state, None, true)?,
         "sem_timedwait" | "sem_timedwait64" => {
-            let ts = engine.read_rdx()?;
-            let d = absolute_deadline(engine, ts, true);
-            sem_wait(engine, state, d, false)?
+            let timespec_va = engine.read_rdx()?;
+            let deadline = absolute_deadline(engine, timespec_va, true);
+            sem_wait(engine, state, deadline, false)?
         }
         "sem_timedwait32" => {
-            let ts = engine.read_rdx()?;
-            let d = absolute_deadline(engine, ts, false);
-            sem_wait(engine, state, d, false)?
+            let timespec_va = engine.read_rdx()?;
+            let deadline = absolute_deadline(engine, timespec_va, false);
+            sem_wait(engine, state, deadline, false)?
         }
         "sem_post" => sem_post(engine, state, 1)?,
         "sem_post_multiple" => {
-            let n = trunc_i32(engine.read_rdx()?);
-            sem_post(engine, state, n)?
+            let release_count = trunc_i32(engine.read_rdx()?);
+            sem_post(engine, state, release_count)?
         }
         "sem_getvalue" => {
-            let s = engine.read_rcx()?;
-            let out = engine.read_rdx()?;
-            match sem_lookup(engine, state, s) {
+            let sem_va = engine.read_rcx()?;
+            let out_va = engine.read_rdx()?;
+            match sem_lookup(engine, state, sem_va) {
                 None => ret_errno(engine, EINVAL)?,
                 Some(id) => {
-                    let v = state.pthread().sems.get(&id).map_or(0, |x| x.count);
-                    write_i32(engine, out, v);
+                    let sem_count = state.pthread().sems.get(&id).map_or(0, |x| x.count);
+                    write_i32(engine, out_va, sem_count);
                     ret_int(engine, 0)?
                 }
             }
@@ -426,7 +430,7 @@ pub(super) fn dispatch(
 
         _ => return Ok(None),
     };
-    Ok(Some(r))
+    Ok(Some(handler_result))
 }
 
 // ── Handle resolution ──────────────────────────────────────────────────
@@ -509,9 +513,9 @@ fn sem_lookup(engine: &mut dyn CpuEngine, state: &mut WinApiState, va: u64) -> O
 
 /// `pthread_mutex_init(m, attr)`.
 fn mutex_init(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiHandlerResult> {
-    let m = engine.read_rcx()?;
+    let mutex_va = engine.read_rcx()?;
     let attr = engine.read_rdx()?;
-    if m == 0 {
+    if mutex_va == 0 {
         return ret_int(engine, EINVAL);
     }
     let kind = if attr == 0 {
@@ -521,7 +525,7 @@ fn mutex_init(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<Win
     };
     let id = state.pthread().alloc_id();
     state.pthread().mutexes.insert(id, PtMutex::new(kind));
-    write_u64(engine, m, id);
+    write_u64(engine, mutex_va, id);
     ret_int(engine, 0)
 }
 
@@ -530,11 +534,11 @@ fn mutex_destroy(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
 ) -> Result<WinApiHandlerResult> {
-    let m = engine.read_rcx()?;
-    if m == 0 {
+    let mutex_va = engine.read_rcx()?;
+    if mutex_va == 0 {
         return ret_int(engine, EINVAL);
     }
-    let word = read_u64(engine, m);
+    let word = read_u64(engine, mutex_va);
     // Destroying a never-locked static initialiser is a no-op, not an error.
     if !is_pt_id(word) {
         return ret_int(
@@ -551,7 +555,7 @@ fn mutex_destroy(
         Some(mx) if mx.is_held() => ret_int(engine, EBUSY),
         Some(_) => {
             state.pthread().mutexes.remove(&word);
-            write_u64(engine, m, 0);
+            write_u64(engine, mutex_va, 0);
             ret_int(engine, 0)
         }
     }
@@ -564,8 +568,8 @@ fn mutex_lock(
     deadline: Option<Instant>,
     try_only: bool,
 ) -> Result<WinApiHandlerResult> {
-    let m = engine.read_rcx()?;
-    let Some(id) = mutex_id(engine, state, m) else {
+    let mutex_va = engine.read_rcx()?;
+    let Some(id) = mutex_id(engine, state, mutex_va) else {
         return ret_int(engine, EINVAL);
     };
     let me = self_pt(engine, state);
@@ -595,8 +599,8 @@ fn mutex_unlock(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
 ) -> Result<WinApiHandlerResult> {
-    let m = engine.read_rcx()?;
-    let Some(id) = mutex_id(engine, state, m) else {
+    let mutex_va = engine.read_rcx()?;
+    let Some(id) = mutex_id(engine, state, mutex_va) else {
         return ret_int(engine, EINVAL);
     };
     let me = self_pt(engine, state);
@@ -623,8 +627,8 @@ fn rwlock_acquire(
     deadline: Option<Instant>,
     try_only: bool,
 ) -> Result<WinApiHandlerResult> {
-    let l = engine.read_rcx()?;
-    let Some(id) = rwlock_id(engine, state, l) else {
+    let lock_va = engine.read_rcx()?;
+    let Some(id) = rwlock_id(engine, state, lock_va) else {
         return ret_int(engine, EINVAL);
     };
     let me = self_pt(engine, state);
@@ -656,8 +660,8 @@ fn rwlock_unlock(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
 ) -> Result<WinApiHandlerResult> {
-    let l = engine.read_rcx()?;
-    let Some(id) = rwlock_id(engine, state, l) else {
+    let lock_va = engine.read_rcx()?;
+    let Some(id) = rwlock_id(engine, state, lock_va) else {
         return ret_int(engine, EINVAL);
     };
     let me = self_pt(engine, state);
@@ -681,8 +685,8 @@ fn spin_lock(
     state: &mut WinApiState,
     try_only: bool,
 ) -> Result<WinApiHandlerResult> {
-    let l = engine.read_rcx()?;
-    let Some(id) = spin_id(engine, state, l) else {
+    let lock_va = engine.read_rcx()?;
+    let Some(id) = spin_id(engine, state, lock_va) else {
         return ret_int(engine, EINVAL);
     };
     let me = self_pt(engine, state);
@@ -702,8 +706,8 @@ fn spin_lock(
 
 /// `pthread_spin_unlock(l)`.
 fn spin_unlock(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiHandlerResult> {
-    let l = engine.read_rcx()?;
-    let Some(id) = spin_id(engine, state, l) else {
+    let lock_va = engine.read_rcx()?;
+    let Some(id) = spin_id(engine, state, lock_va) else {
         return ret_int(engine, EINVAL);
     };
     let me = self_pt(engine, state);
@@ -779,28 +783,28 @@ fn barrier_wait(
 
 /// `sem_init(sem, pshared, value)`.
 fn sem_init(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiHandlerResult> {
-    let s = engine.read_rcx()?;
+    let sem_va = engine.read_rcx()?;
     let value = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
     let Ok(count) = i32::try_from(value) else {
         return ret_errno(engine, EINVAL);
     };
-    if s == 0 {
+    if sem_va == 0 {
         return ret_errno(engine, EINVAL);
     }
     let id = state.pthread().alloc_id();
     state.pthread().sems.insert(id, PtSem::new(count, None));
-    write_u64(engine, s, id);
+    write_u64(engine, sem_va, id);
     ret_int(engine, 0)
 }
 
 /// `sem_destroy(sem)`.
 fn sem_destroy(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiHandlerResult> {
-    let s = engine.read_rcx()?;
-    let Some(id) = sem_lookup(engine, state, s) else {
+    let sem_va = engine.read_rcx()?;
+    let Some(id) = sem_lookup(engine, state, sem_va) else {
         return ret_errno(engine, EINVAL);
     };
     state.pthread().sems.remove(&id);
-    write_u64(engine, s, 0);
+    write_u64(engine, sem_va, 0);
     ret_int(engine, 0)
 }
 
@@ -814,8 +818,8 @@ fn sem_wait(
     if let Some(r) = cancellation_point(engine, state)? {
         return Ok(r);
     }
-    let s = engine.read_rcx()?;
-    let Some(id) = sem_lookup(engine, state, s) else {
+    let sem_va = engine.read_rcx()?;
+    let Some(id) = sem_lookup(engine, state, sem_va) else {
         return ret_errno(engine, EINVAL);
     };
     let Some(sem) = state.pthread().sems.get_mut(&id) else {

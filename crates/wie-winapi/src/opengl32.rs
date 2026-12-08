@@ -10,16 +10,16 @@
 //! Unknown exports are NOT silently succeeded — the dispatcher returns
 //! `Ok(None)` so the caller reports an unsupported API loudly.
 
-use std::collections::HashMap;
+use ahash::{HashMap, HashMapExt};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 
 use crate::gdi32::resolve_dest_info;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_memory::{write_u16, write_u32};
 use crate::kernel32::low_u32;
 use crate::state::WinApiState;
+use crate::win64_args::{ArgReg, arg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// Fake `HGLRC` handle base — clear of every other handle namespace.
@@ -54,8 +54,8 @@ mod glsl_handlers;
 /// current-context pairing.
 ///
 /// Module-global (`LazyLock`) — the same shared-mutable-state seam as
-/// `comctl32::IMAGE_LISTS`: `WindowState` cannot grow (its fields are owned
-/// by the state module), and the GL state needs no per-session lifetime.
+/// `vfs::pick_mount::PICK_MOUNTS`: `WindowState` cannot grow (its fields are
+/// owned by the state module), and the GL state needs no per-session lifetime.
 #[derive(Debug)]
 struct GlState {
     /// Live fake `HGLRC` handles, each with its own pipeline state.
@@ -146,13 +146,14 @@ fn read_xmm_double_f32(engine: &mut dyn wie_cpu::CpuEngine, slot: usize) -> Resu
 }
 
 /// Read one `GLdouble` from a stack argument slot (the 5th+ float args of a
-/// 6-arg GL call, e.g. `glOrtho`'s near/far — stack doubles).
+/// 6-arg GL call, e.g. `glOrtho`'s near/far — stack doubles). `index` is the
+/// zero-based Win64 argument index, as [`crate::win64_args::arg`] takes it.
 fn read_stack_double_f32(
     engine: &mut dyn wie_cpu::CpuEngine,
-    offset: u64,
+    index: usize,
     name: &str,
 ) -> Result<f32> {
-    let raw = crate::d3d9::read_stack_argument(engine, offset, name)?;
+    let raw = arg(engine, index).with_context(|| format!("failed to read {name}"))?;
     Ok(f64::from_bits(raw) as f32)
 }
 
@@ -184,11 +185,11 @@ fn read_guest_mat4(
 ) -> Option<crate::d3d9_render::Mat4> {
     let mut bytes = [0_u8; 64];
     engine.mem_read(va, &mut bytes).ok()?;
-    let mut m = [0.0_f32; 16];
-    for (i, slot) in m.iter_mut().enumerate() {
+    let mut mat = [0.0_f32; 16];
+    for (i, slot) in mat.iter_mut().enumerate() {
         *slot = read_f32_from(&bytes, i.saturating_mul(4));
     }
-    Some(m)
+    Some(mat)
 }
 
 /// Handler signature shared by every `opengl32.dll` export.
@@ -358,8 +359,11 @@ pub fn dispatch_opengl32(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    let Some((_, handler)) = OPENGL32_DISPATCH.iter().find(|(key, _)| *key == n.as_str()) else {
+    let lower_name = name.to_ascii_lowercase();
+    let Some((_, handler)) = OPENGL32_DISPATCH
+        .iter()
+        .find(|(key, _)| *key == lower_name.as_str())
+    else {
         // Unknown export — bail loudly instead of faking success.
         return Ok(None);
     };
@@ -371,8 +375,10 @@ pub fn dispatch_opengl32(
 /// Reads the single [`OPENGL32_DISPATCH`] table, so it can never drift from
 /// the dispatch match.
 pub fn is_export(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    OPENGL32_DISPATCH.iter().any(|(key, _)| *key == n.as_str())
+    let lower_name = name.to_ascii_lowercase();
+    OPENGL32_DISPATCH
+        .iter()
+        .any(|(key, _)| *key == lower_name.as_str())
 }
 
 // The WGL handlers live in the `wgl` submodule.
@@ -390,8 +396,8 @@ fn handle_gl_clear_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
 fn handle_gl_clear_depth(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let d = read_xmm_double_f32(engine, 0).context("failed to read XMM0 for glClearDepth")?;
-    with_current_gl(|c| render::gl_clear_depth(c, d));
+    let depth = read_xmm_double_f32(engine, 0).context("failed to read XMM0 for glClearDepth")?;
+    with_current_gl(|c| render::gl_clear_depth(c, depth));
     ctx.finish(0)
 }
 
@@ -659,8 +665,8 @@ fn handle_gl_load_identity(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 fn handle_gl_load_matrixf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let va = read_arg(engine, ArgReg::Rcx, "glLoadMatrixf")?;
-    if let Some(m) = read_guest_mat4(engine, va) {
-        with_current_gl(|c| render::gl_load_matrix(c, &m));
+    if let Some(mat) = read_guest_mat4(engine, va) {
+        with_current_gl(|c| render::gl_load_matrix(c, &mat));
     }
     ctx.finish(0)
 }
@@ -668,8 +674,8 @@ fn handle_gl_load_matrixf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 fn handle_gl_mult_matrixf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let va = read_arg(engine, ArgReg::Rcx, "glMultMatrixf")?;
-    if let Some(m) = read_guest_mat4(engine, va) {
-        with_current_gl(|c| render::gl_mult_matrix(c, &m));
+    if let Some(mat) = read_guest_mat4(engine, va) {
+        with_current_gl(|c| render::gl_mult_matrix(c, &mat));
     }
     ctx.finish(0)
 }
@@ -683,8 +689,8 @@ fn handle_gl_ortho(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     let r = read_xmm_double_f32(engine, 1).context("failed to read XMM1 for glOrtho")?;
     let b = read_xmm_double_f32(engine, 2).context("failed to read XMM2 for glOrtho")?;
     let t = read_xmm_double_f32(engine, 3).context("failed to read XMM3 for glOrtho")?;
-    let n = read_stack_double_f32(engine, 0x28, "glOrtho near")?;
-    let f = read_stack_double_f32(engine, 0x30, "glOrtho far")?;
+    let n = read_stack_double_f32(engine, 4, "glOrtho near")?;
+    let f = read_stack_double_f32(engine, 5, "glOrtho far")?;
     with_current_gl(|c| render::gl_ortho(c, l, r, b, t, n, f));
     ctx.finish(0)
 }
@@ -697,8 +703,8 @@ fn handle_gl_frustum(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     let r = read_xmm_double_f32(engine, 1).context("failed to read XMM1 for glFrustum")?;
     let b = read_xmm_double_f32(engine, 2).context("failed to read XMM2 for glFrustum")?;
     let t = read_xmm_double_f32(engine, 3).context("failed to read XMM3 for glFrustum")?;
-    let n = read_stack_double_f32(engine, 0x28, "glFrustum near")?;
-    let f = read_stack_double_f32(engine, 0x30, "glFrustum far")?;
+    let n = read_stack_double_f32(engine, 4, "glFrustum near")?;
+    let f = read_stack_double_f32(engine, 5, "glFrustum far")?;
     with_current_gl(|c| render::gl_frustum(c, l, r, b, t, n, f));
     ctx.finish(0)
 }
@@ -893,22 +899,22 @@ fn handle_gl_tex_image_2d(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         "glTexImage2D width",
     )?;
     let height = low_u32(
-        crate::d3d9::read_stack_argument(engine, 0x28, "glTexImage2D height")?,
+        arg(engine, 4).context("failed to read glTexImage2D height")?,
         "glTexImage2D height",
     )?;
     let border = low_u32(
-        crate::d3d9::read_stack_argument(engine, 0x30, "glTexImage2D border")?,
+        arg(engine, 5).context("failed to read glTexImage2D border")?,
         "glTexImage2D border",
     )?;
     let format = low_u32(
-        crate::d3d9::read_stack_argument(engine, 0x38, "glTexImage2D format")?,
+        arg(engine, 6).context("failed to read glTexImage2D format")?,
         "glTexImage2D format",
     )?;
     let pixel_type = low_u32(
-        crate::d3d9::read_stack_argument(engine, 0x40, "glTexImage2D type")?,
+        arg(engine, 7).context("failed to read glTexImage2D type")?,
         "glTexImage2D type",
     )?;
-    let pixels_va = crate::d3d9::read_stack_argument(engine, 0x48, "glTexImage2D pixels")?;
+    let pixels_va = arg(engine, 8).context("failed to read glTexImage2D pixels")?;
     // The byte span depends on the format + unpack alignment; peek the
     // alignment, read the span, then upload.
     let alignment = with_current_gl(|c| c.unpack_alignment).unwrap_or(4);
@@ -926,9 +932,9 @@ fn handle_gl_tex_image_2d(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     );
     let row_bytes = bytes_per_pixel.saturating_mul(width);
     let row_stride = row_bytes.div_ceil(alignment).saturating_mul(alignment);
-    let needed = row_stride.saturating_mul(height);
-    let mut bytes = vec![0_u8; needed];
-    let readable = pixels_va != 0 && engine.mem_read(pixels_va, &mut bytes).is_ok();
+    let byte_len = row_stride.saturating_mul(height);
+    let mut bytes = vec![0_u8; byte_len];
+    let is_readable = pixels_va != 0 && engine.mem_read(pixels_va, &mut bytes).is_ok();
     with_current_gl(|c| {
         render::gl_tex_image_2d(
             c,
@@ -940,7 +946,7 @@ fn handle_gl_tex_image_2d(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
             border,
             format,
             pixel_type,
-            if readable {
+            if is_readable {
                 Some(bytes.as_slice())
             } else {
                 None
@@ -1026,14 +1032,14 @@ fn handle_gl_read_pixels(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let width = low_i32(read_arg(engine, ArgReg::R8, "glReadPixels")?);
     let height = low_i32(read_arg(engine, ArgReg::R9, "glReadPixels")?);
     let format = low_u32(
-        crate::d3d9::read_stack_argument(engine, 0x28, "glReadPixels format")?,
+        arg(engine, 4).context("failed to read glReadPixels format")?,
         "glReadPixels format",
     )?;
     let pixel_type = low_u32(
-        crate::d3d9::read_stack_argument(engine, 0x30, "glReadPixels type")?,
+        arg(engine, 5).context("failed to read glReadPixels type")?,
         "glReadPixels type",
     )?;
-    let pixels_va = crate::d3d9::read_stack_argument(engine, 0x38, "glReadPixels pixels")?;
+    let pixels_va = arg(engine, 6).context("failed to read glReadPixels pixels")?;
     if pixels_va != 0 {
         let bytes =
             with_current_gl(|c| render::gl_read_pixels(c, x, y, width, height, format, pixel_type))

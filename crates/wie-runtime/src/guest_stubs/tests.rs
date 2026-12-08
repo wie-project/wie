@@ -59,7 +59,7 @@ fn get_cwd_stub_encodes_and_patches_rel8() {
 fn dialog_box_stub_encodes_modal_loop() {
     let cfg = GuestStubConfig::from_layout(&crate::memory::DEFAULT_LAYOUT);
     let body = GuestStubKind::DialogBoxParam {
-        create_dialog_param_va: cfg.create_dialog_param_a_va,
+        create_dialog_va: cfg.create_dialog_param_a_va,
         get_message_va: cfg.get_message_a_va,
         is_dialog_message_va: cfg.is_dialog_message_a_va,
         dispatch_message_va: cfg.dispatch_message_a_va,
@@ -95,7 +95,7 @@ fn dialog_box_stub_forwards_init_param_at_the_callee_read_offset() {
     // faulted on `s_pGotoData->iLine` in WM_INITDIALOG.
     let cfg = GuestStubConfig::from_layout(&crate::memory::DEFAULT_LAYOUT);
     let body = GuestStubKind::DialogBoxParam {
-        create_dialog_param_va: cfg.create_dialog_param_a_va,
+        create_dialog_va: cfg.create_dialog_param_a_va,
         get_message_va: cfg.get_message_a_va,
         is_dialog_message_va: cfg.is_dialog_message_a_va,
         dispatch_message_va: cfg.dispatch_message_a_va,
@@ -214,14 +214,14 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
     let cfg = GuestStubConfig::from_layout(&crate::memory::DEFAULT_LAYOUT);
     let base = cfg.clock_table_va;
     assert_ne!(base, 0, "clock table must live at a real guest VA");
-    let ms = wie_cpu::counter_scale(1000).0;
+    let ms_multiplier = wie_cpu::counter_scale(1000).0;
 
     let tick =
         classify_guest_stub("KERNEL32.dll", "GetTickCount", &cfg).expect("GetTickCount classifies");
     assert_eq!(
         tick,
         GuestStubKind::ClockMsFromCounter {
-            multiplier: ms,
+            multiplier: ms_multiplier,
             wide: false,
         }
     );
@@ -231,7 +231,7 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
     assert_eq!(
         tick64,
         GuestStubKind::ClockMsFromCounter {
-            multiplier: ms,
+            multiplier: ms_multiplier,
             wide: true,
         }
     );
@@ -241,7 +241,7 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
     assert_eq!(
         time,
         GuestStubKind::ClockMsFromCounter {
-            multiplier: ms,
+            multiplier: ms_multiplier,
             wide: false,
         }
     );
@@ -265,10 +265,10 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
         );
     }
 
-    let ft = classify_guest_stub("KERNEL32.dll", "GetSystemTimeAsFileTime", &cfg)
+    let filetime_stub = classify_guest_stub("KERNEL32.dll", "GetSystemTimeAsFileTime", &cfg)
         .expect("GetSystemTimeAsFileTime classifies");
     assert_eq!(
-        ft,
+        filetime_stub,
         GuestStubKind::CopyU64FromVaToRcxPtr {
             slot_va: base.saturating_add(CLOCK_TABLE_SLOT_FILETIME),
         }
@@ -283,7 +283,7 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
         }
     );
 
-    for kind in [ft, qpf] {
+    for kind in [filetime_stub, qpf] {
         assert!(
             kind.needs_real_guest_addresses(),
             "{kind:?} embeds the table VA and must be re-derived at plant time"
@@ -359,37 +359,6 @@ fn every_stub_needing_real_addresses_is_listed() {
     // Every (library, name) pair that `classify_guest_stub` can return `Some` for.
     // When a new stub is added to `classify_guest_stub`, add it here too.
     let stubs: &[(&str, &str)] = &[
-        // UCRT / CRT
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__acrt_iob_func"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm_e"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "fflush"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "setvbuf"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_crt_atexit"),
-        (
-            "api-ms-win-crt-runtime-l1-1-0.dll",
-            "_set_invalid_parameter_handler",
-        ),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_set_app_type"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_set_new_mode"),
-        (
-            "api-ms-win-crt-runtime-l1-1-0.dll",
-            "_configure_narrow_argv",
-        ),
-        (
-            "api-ms-win-crt-runtime-l1-1-0.dll",
-            "_initialize_narrow_environment",
-        ),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__setusermatherr"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_configthreadlocale"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_cexit"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "signal"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p__environ"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p___argv"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p___argc"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p__commode"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p__fmode"),
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "__p__acmdln"),
         // USER32
         ("USER32.dll", "GetSystemMetrics"),
         ("USER32.dll", "GetSysColor"),
@@ -397,6 +366,7 @@ fn every_stub_needing_real_addresses_is_listed() {
         ("USER32.dll", "GetDesktopWindow"),
         ("USER32.dll", "DialogBoxParamA"),
         ("USER32.dll", "DialogBoxParamW"),
+        ("USER32.dll", "DialogBoxIndirectParamW"),
         // KERNEL32 / ntdll
         ("KERNEL32.dll", "EncodePointer"),
         ("KERNEL32.dll", "DecodePointer"),
@@ -457,92 +427,4 @@ fn every_stub_needing_real_addresses_is_listed() {
             }
         }
     }
-}
-
-#[test]
-fn file_dialog_loop_stub_encodes_modal_loop() {
-    let cfg = GuestStubConfig::from_layout(&crate::memory::DEFAULT_LAYOUT);
-    let mut buf = Vec::new();
-    let mut ctx = StubCtx::new(&mut buf, &cfg);
-    ctx.encode_file_dialog_loop();
-    let body = buf;
-    assert!(body.len() > 80, "loop too short: {}", body.len());
-    assert!(body.len() < 200, "loop too long: {}", body.len());
-    assert_eq!(*body.last().unwrap(), 0xc3, "ends in ret");
-    // The loop must preserve the callback's dialog HWND (rcx → [rsp+0x20]).
-    let save_hwnd = [0x48, 0x89, 0x4c, 0x24, 0x20];
-    assert!(
-        body.windows(save_hwnd.len()).any(|w| w == save_hwnd),
-        "loop must save the callback dialog hwnd"
-    );
-    // It must load the result via `mov eax, [rax]` after `mov rax, imm64`.
-    let load = [0x8b, 0x00];
-    assert!(
-        body.windows(load.len()).any(|w| w == load),
-        "loop must return the dialog-result slot"
-    );
-}
-
-#[test]
-fn file_dialog_proc_stub_encodes_end_dialog_decision() {
-    let end_dialog_va = 0x0000_7000_0000_2d80;
-    let body = encode_file_dialog_proc(end_dialog_va);
-    assert!(body.len() > 30, "proc stub too short: {}", body.len());
-    assert_eq!(*body.last().unwrap(), 0xc3);
-    // The stub must embed the EndDialog fake VA (`mov rax, imm64`).
-    let mut needle = Vec::new();
-    needle.extend_from_slice(&[0x48, 0xb8]);
-    needle.extend_from_slice(&end_dialog_va.to_le_bytes());
-    assert!(
-        body.windows(needle.len()).any(|w| w == needle.as_slice()),
-        "proc stub must call EndDialog"
-    );
-    // WM_COMMAND low-word compare for IDOK (cmp eax, 1) and IDCANCEL (cmp eax, 2).
-    assert!(
-        body.windows(3).any(|w| w == [0x83, 0xf8, 0x01]),
-        "proc stub must recognize IDOK"
-    );
-    assert!(
-        body.windows(3).any(|w| w == [0x83, 0xf8, 0x02]),
-        "proc stub must recognize IDCANCEL"
-    );
-}
-
-/// The shared file/font dialog proc stub's IDOK branch must JUMP to the
-/// EndDialog block, not fall through into the Strikeout sentinel branch.
-///
-/// Regression: the OK branch ended in `mov edx, 1` with no jump, so execution
-/// continued into `.strikeout` (`mov edx, strikeout_id`), overwriting the
-/// result — the font dialog's OK button then toggled Strikeout instead of
-/// closing (ghost-modal: the first File→Exit after "OK" was eaten by the
-/// still-open modal loop).
-#[test]
-fn file_dialog_proc_stub_ok_branch_jumps_to_close() {
-    let body = encode_file_dialog_proc(0x0000_7000_0000_2d80);
-    // `mov edx, 1` — the IDOK result load (imm32 = 1 is unique in the body).
-    let ok_load = [0xba, 0x01, 0x00, 0x00, 0x00];
-    let found = body
-        .windows(ok_load.len())
-        .enumerate()
-        .find(|(_, w)| *w == ok_load)
-        .map(|(i, _)| i)
-        .expect("IDOK branch must load result 1 into edx");
-    assert_eq!(
-        body.get(found + 5),
-        Some(&0xeb),
-        "IDOK branch must jump after `mov edx, 1` — a fall-through would run \
-         the Strikeout branch and overwrite the result"
-    );
-    // The short-jump target must be the EndDialog block (`.close` starts with
-    // `sub rsp, 0x28`), not the strikeout load.
-    let rel8 = i8::from_le_bytes([body[found + 6]]);
-    let target = i64::try_from(found + 7)
-        .unwrap_or(0)
-        .saturating_add(i64::from(rel8));
-    let target = usize::try_from(target).expect("jump target in bounds");
-    assert_eq!(
-        body.get(target..target + 4),
-        Some(&[0x48, 0x83, 0xec, 0x28][..]),
-        "IDOK jump must land on the EndDialog call block"
-    );
 }

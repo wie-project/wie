@@ -181,38 +181,38 @@ mod tests {
     /// `popup` selects the no-`mtID` layout (`option`, then title string);
     /// otherwise the entry is `option`, `id`, then text.
     fn menu_entry(popup: bool, option: u16, id: u16, text: &str) -> Vec<u8> {
-        let mut b = Vec::new();
-        put_u16(&mut b, option);
+        let mut block_bytes = Vec::new();
+        put_u16(&mut block_bytes, option);
         if !popup {
-            put_u16(&mut b, id);
+            put_u16(&mut block_bytes, id);
         }
-        put_utf16(&mut b, text);
-        b
+        put_utf16(&mut block_bytes, text);
+        block_bytes
     }
 
     #[test]
     fn parses_classic_menu_template() {
         // windres layout: zero DWORD header, then packed entries.
-        let mut b = Vec::new();
-        put_u32(&mut b, 0); // header
+        let mut block_bytes = Vec::new();
+        put_u32(&mut block_bytes, 0); // header
         // "&File" popup (MF_POPUP, no MF_END — more popups follow).
-        b.extend(menu_entry(true, 0x0010, 0, "&File"));
-        b.extend(menu_entry(false, 0x0000, 0x0100, "&New\tCtrl+N"));
-        b.extend(menu_entry(false, 0x0000, 0x0103, "Save &As..."));
+        block_bytes.extend(menu_entry(true, 0x0010, 0, "&File"));
+        block_bytes.extend(menu_entry(false, 0x0000, 0x0100, "&New\tCtrl+N"));
+        block_bytes.extend(menu_entry(false, 0x0000, 0x0103, "Save &As..."));
         // Separator: windres emits option 0 + empty string, no MF_SEPARATOR.
-        b.extend(menu_entry(false, 0x0000, 0x0000, ""));
+        block_bytes.extend(menu_entry(false, 0x0000, 0x0000, ""));
         // Last File entry: MF_END (0x80) terminates the popup body.
-        b.extend(menu_entry(false, 0x0080, 0x0108, "E&xit"));
+        block_bytes.extend(menu_entry(false, 0x0080, 0x0108, "E&xit"));
         // "&Edit" popup with MF_END: the bar's last entry.
-        b.extend(menu_entry(true, 0x0090, 0, "&Edit"));
-        b.extend(menu_entry(false, 0x0000, 0x0110, "&Undo\tCtrl+Z"));
-        b.extend(menu_entry(false, 0x0080, 0x0117, "Time/&Date\tF5"));
+        block_bytes.extend(menu_entry(true, 0x0090, 0, "&Edit"));
+        block_bytes.extend(menu_entry(false, 0x0000, 0x0110, "&Undo\tCtrl+Z"));
+        block_bytes.extend(menu_entry(false, 0x0080, 0x0117, "Time/&Date\tF5"));
 
-        let m = parse_menu_template(0x201, 0x0409, &b).expect("template");
-        assert_eq!(m.id, 0x201);
-        assert_eq!(m.items.len(), 2);
+        let menu = parse_menu_template(0x201, 0x0409, &block_bytes).expect("template");
+        assert_eq!(menu.id, 0x201);
+        assert_eq!(menu.items.len(), 2);
 
-        let file = &m.items[0];
+        let file = &menu.items[0];
         assert_eq!(
             file.flags & MenuFlags::POPUP.bits(),
             MenuFlags::POPUP.bits()
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(file.sub[3].text.as_deref(), Some("E&xit"));
         assert_ne!(file.sub[3].flags & MenuFlags::END.bits(), 0);
 
-        let edit = &m.items[1];
+        let edit = &menu.items[1];
         assert_ne!(edit.flags & MenuFlags::END.bits(), 0);
         assert_eq!(edit.text.as_deref(), Some("&Edit"));
         assert_eq!(edit.sub.len(), 2);
@@ -244,14 +244,14 @@ mod tests {
     #[test]
     fn parses_menu_separator_with_flag() {
         // Some toolchains emit MF_SEPARATOR (0x800) explicitly.
-        let mut b = Vec::new();
-        put_u32(&mut b, 0); // header
-        b.extend(menu_entry(true, 0x0090, 0, "&File"));
-        b.extend(menu_entry(false, 0x0800, 0, ""));
-        b.extend(menu_entry(false, 0x0080, 7, "Item"));
+        let mut block_bytes = Vec::new();
+        put_u32(&mut block_bytes, 0); // header
+        block_bytes.extend(menu_entry(true, 0x0090, 0, "&File"));
+        block_bytes.extend(menu_entry(false, 0x0800, 0, ""));
+        block_bytes.extend(menu_entry(false, 0x0080, 7, "Item"));
 
-        let m = parse_menu_template(9, 0x0409, &b).expect("template");
-        let file = &m.items[0];
+        let menu = parse_menu_template(9, 0x0409, &block_bytes).expect("template");
+        let file = &menu.items[0];
         assert_eq!(file.sub.len(), 2);
         assert_eq!(file.sub[0].text, None);
         assert_ne!(file.sub[0].flags & MenuFlags::SEPARATOR.bits(), 0);
@@ -262,24 +262,24 @@ mod tests {
     #[test]
     fn menu_without_header_is_accepted() {
         // No leading zero DWORD: entries start immediately.
-        let mut b = Vec::new();
-        b.extend(menu_entry(true, 0x0010, 0, "&File"));
-        b.extend(menu_entry(false, 0x0080, 3, "E&xit"));
+        let mut block_bytes = Vec::new();
+        block_bytes.extend(menu_entry(true, 0x0010, 0, "&File"));
+        block_bytes.extend(menu_entry(false, 0x0080, 3, "E&xit"));
 
-        let m = parse_menu_template(1, 0x0409, &b).expect("template");
-        assert_eq!(m.items.len(), 1);
-        assert_eq!(m.items[0].sub.len(), 1);
-        assert_eq!(m.items[0].sub[0].id, 3);
+        let menu = parse_menu_template(1, 0x0409, &block_bytes).expect("template");
+        assert_eq!(menu.items.len(), 1);
+        assert_eq!(menu.items[0].sub.len(), 1);
+        assert_eq!(menu.items[0].sub[0].id, 3);
     }
 
     #[test]
     fn truncated_menu_template_is_not_fatal() {
         // Popup body never closes (no MF_END, bytes end inside it).
-        let mut b = Vec::new();
-        put_u32(&mut b, 0);
-        b.extend(menu_entry(true, 0x0090, 0, "&File"));
-        b.extend(menu_entry(false, 0x0000, 1, "A"));
-        assert!(parse_menu_template(1, 0x0409, &b).is_none());
+        let mut block_bytes = Vec::new();
+        put_u32(&mut block_bytes, 0);
+        block_bytes.extend(menu_entry(true, 0x0090, 0, "&File"));
+        block_bytes.extend(menu_entry(false, 0x0000, 1, "A"));
+        assert!(parse_menu_template(1, 0x0409, &block_bytes).is_none());
         // Missing bytes entirely.
         assert!(parse_menu_template(1, 0x0409, &[]).is_none());
     }
@@ -344,13 +344,16 @@ mod tests {
 
         let menus = parse_menus(&image, &sections);
         assert_eq!(menus.len(), 1);
-        let m = &menus[0];
-        assert_eq!(m.id, 0x201);
-        assert_eq!(m.items.len(), 1);
-        assert_eq!(m.items[0].text.as_deref(), Some("&File"));
-        assert_eq!(m.items[0].sub.len(), 1);
-        assert_eq!(m.items[0].sub[0].id, 0x0123);
-        assert_eq!(m.items[0].sub[0].text.as_deref(), Some("&Go To...\tCtrl+G"));
+        let menu = &menus[0];
+        assert_eq!(menu.id, 0x201);
+        assert_eq!(menu.items.len(), 1);
+        assert_eq!(menu.items[0].text.as_deref(), Some("&File"));
+        assert_eq!(menu.items[0].sub.len(), 1);
+        assert_eq!(menu.items[0].sub[0].id, 0x0123);
+        assert_eq!(
+            menu.items[0].sub[0].text.as_deref(),
+            Some("&Go To...\tCtrl+G")
+        );
     }
 
     #[test]

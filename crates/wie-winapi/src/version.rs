@@ -28,9 +28,10 @@
 
 use anyhow::{Context, Result};
 
+use crate::win64_args::arg;
 use crate::{
     HandlerContext, WinApiHandlerResult, WinApiState,
-    kernel32::{self, read_ansi_string_from_cpu, read_stack_u64, read_wide_string_from_cpu},
+    kernel32::{self, read_ansi_string_from_cpu, read_wide_string_from_cpu},
 };
 
 /// Win32 `ERROR_FILE_NOT_FOUND`.
@@ -156,8 +157,8 @@ fn locate_target<'a>(state: &'a WinApiState, full_path: &str) -> Option<Target<'
             return Some(Target::Memory(&virtual_file.bytes));
         }
     }
-    let map = crate::vfs::guest_path_to_host(&state.file_io.volumes, full_path)?;
-    Some(Target::Host(map.host))
+    let mapped = crate::vfs::guest_path_to_host(&state.file_io.volumes, full_path)?;
+    Some(Target::Host(mapped.host))
 }
 
 /// Read the whole guest file `full_path`; `None` = not found.
@@ -298,7 +299,7 @@ fn finish_version_info(
     data_len: u64,
     data_va: u64,
 ) -> Result<WinApiHandlerResult> {
-    let (ok, last_error) = match load_version_block(state, full_path)? {
+    let (accepted, last_error) = match load_version_block(state, full_path)? {
         VersionFileOutcome::NotFound => (0, ERROR_FILE_NOT_FOUND),
         VersionFileOutcome::NoVersionResource => (0, ERROR_RESOURCE_DATA_NOT_FOUND),
         VersionFileOutcome::Block(raw) => {
@@ -314,11 +315,11 @@ fn finish_version_info(
     };
     state.process.last_error = last_error;
     let return_address = engine
-        .return_from_win64_api(ok)
+        .return_from_win64_api(accepted)
         .context("failed to return from GetFileVersionInfo")?;
     Ok(WinApiHandlerResult {
         return_address,
-        return_value: ok,
+        return_value: accepted,
     })
 }
 
@@ -330,7 +331,7 @@ fn finish_ver_query_value(
     buffer_out: u64,
     len_out: u64,
 ) -> Result<WinApiHandlerResult> {
-    let ok = if block_va == 0 || buffer_out == 0 || len_out == 0 {
+    let accepted = if block_va == 0 || buffer_out == 0 || len_out == 0 {
         0
     } else {
         match read_version_block_from_guest(engine, block_va)? {
@@ -354,11 +355,11 @@ fn finish_ver_query_value(
         }
     };
     let return_address = engine
-        .return_from_win64_api(ok)
+        .return_from_win64_api(accepted)
         .context("failed to return from VerQueryValue")?;
     Ok(WinApiHandlerResult {
         return_address,
-        return_value: ok,
+        return_value: accepted,
     })
 }
 
@@ -533,13 +534,13 @@ fn write_dir_out(
         // Nothing to report back.
         return Ok(0);
     }
-    let cap = usize::try_from(u64::from(kernel32::read_u32(engine, len_va)?))
+    let capacity = usize::try_from(u64::from(kernel32::read_u32(engine, len_va)?))
         .context("directory capacity does not fit usize")?;
     let needed = dir.encode_utf16().count();
     let written = if buf_va == 0 {
         0
     } else {
-        crate::guest_string::write_utf16_c_string(engine, buf_va, cap, dir)?
+        crate::guest_string::write_utf16_c_string(engine, buf_va, capacity, dir)?
     };
     let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
     kernel32::write_guest_u32(engine, len_va, needed_u32)?;
@@ -602,12 +603,12 @@ impl StringEncoding {
         self,
         engine: &mut dyn wie_cpu::CpuEngine,
         va: u64,
-        cap: usize,
+        capacity: usize,
         text: &str,
     ) -> Result<usize> {
         match self {
-            Self::Wide => crate::guest_string::write_utf16_c_string(engine, va, cap, text),
-            Self::Ansi => crate::guest_string::write_ansi_c_string(engine, va, cap, text),
+            Self::Wide => crate::guest_string::write_utf16_c_string(engine, va, capacity, text),
+            Self::Ansi => crate::guest_string::write_ansi_c_string(engine, va, capacity, text),
         }
     }
 }
@@ -621,18 +622,18 @@ fn resolve_guest_path(state: &WinApiState, path: &str) -> String {
 /// Shared `GetFileVersionInfoSize*` body (`api` names the variant for errors).
 fn get_file_version_info_size(
     ctx: &mut HandlerContext<'_>,
-    enc: StringEncoding,
-    api: &str,
+    encoding: StringEncoding,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let file_va = engine
         .read_rcx()
-        .with_context(|| format!("failed to read RCX for {api}"))?;
+        .with_context(|| format!("failed to read RCX for {api_name}"))?;
     let handle_va = engine
         .read_rdx()
-        .with_context(|| format!("failed to read RDX for {api}"))?;
-    let path = enc.read_string(engine, file_va, 1024)?;
+        .with_context(|| format!("failed to read RDX for {api_name}"))?;
+    let path = encoding.read_string(engine, file_va, 1024)?;
     let full_path = resolve_guest_path(state, &path);
     finish_version_size(engine, state, &full_path, handle_va)
 }
@@ -654,27 +655,27 @@ pub fn handle_get_file_version_info_size_a(
 /// Shared `GetFileVersionInfoSizeEx*` body.
 fn get_file_version_info_size_ex(
     ctx: &mut HandlerContext<'_>,
-    enc: StringEncoding,
-    api: &str,
+    encoding: StringEncoding,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let flags = kernel32::low_u32(
         engine
             .read_rcx()
-            .with_context(|| format!("failed to read RCX for {api}"))?,
-        &format!("{api} dwFlags"),
+            .with_context(|| format!("failed to read RCX for {api_name}"))?,
+        &format!("{api_name} dwFlags"),
     )?;
     if !validate_ver_get_flags(flags, state) {
-        return return_zero(engine, api);
+        return finish_zero(engine, api_name);
     }
     let file_va = engine
         .read_rdx()
-        .with_context(|| format!("failed to read RDX for {api}"))?;
+        .with_context(|| format!("failed to read RDX for {api_name}"))?;
     let handle_va = engine
         .read_r8()
-        .with_context(|| format!("failed to read R8 for {api}"))?;
-    let path = enc.read_string(engine, file_va, 1024)?;
+        .with_context(|| format!("failed to read R8 for {api_name}"))?;
+    let path = encoding.read_string(engine, file_va, 1024)?;
     let full_path = resolve_guest_path(state, &path);
     finish_version_size(engine, state, &full_path, handle_va)
 }
@@ -696,24 +697,24 @@ pub fn handle_get_file_version_info_size_ex_a(
 /// Shared `GetFileVersionInfo*` body.
 fn get_file_version_info(
     ctx: &mut HandlerContext<'_>,
-    enc: StringEncoding,
-    api: &str,
+    encoding: StringEncoding,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let file_va = engine
         .read_rcx()
-        .with_context(|| format!("failed to read RCX for {api}"))?;
+        .with_context(|| format!("failed to read RCX for {api_name}"))?;
     let _handle = engine
         .read_rdx()
-        .with_context(|| format!("failed to read RDX for {api}"))?;
+        .with_context(|| format!("failed to read RDX for {api_name}"))?;
     let data_len = engine
         .read_r8()
-        .with_context(|| format!("failed to read R8 for {api}"))?;
+        .with_context(|| format!("failed to read R8 for {api_name}"))?;
     let data_va = engine
         .read_r9()
-        .with_context(|| format!("failed to read R9 for {api}"))?;
-    let path = enc.read_string(engine, file_va, 1024)?;
+        .with_context(|| format!("failed to read R9 for {api_name}"))?;
+    let path = encoding.read_string(engine, file_va, 1024)?;
     let full_path = resolve_guest_path(state, &path);
     finish_version_info(engine, state, &full_path, data_len, data_va)
 }
@@ -731,31 +732,31 @@ pub fn handle_get_file_version_info_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
 /// Shared `GetFileVersionInfoEx*` body.
 fn get_file_version_info_ex(
     ctx: &mut HandlerContext<'_>,
-    enc: StringEncoding,
-    api: &str,
+    encoding: StringEncoding,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let flags = kernel32::low_u32(
         engine
             .read_rcx()
-            .with_context(|| format!("failed to read RCX for {api}"))?,
-        &format!("{api} dwFlags"),
+            .with_context(|| format!("failed to read RCX for {api_name}"))?,
+        &format!("{api_name} dwFlags"),
     )?;
     if !validate_ver_get_flags(flags, state) {
-        return return_zero(engine, api);
+        return finish_zero(engine, api_name);
     }
     let file_va = engine
         .read_rdx()
-        .with_context(|| format!("failed to read RDX for {api}"))?;
+        .with_context(|| format!("failed to read RDX for {api_name}"))?;
     let _handle = engine
         .read_r8()
-        .with_context(|| format!("failed to read R8 for {api}"))?;
+        .with_context(|| format!("failed to read R8 for {api_name}"))?;
     let data_len = engine
         .read_r9()
-        .with_context(|| format!("failed to read R9 for {api}"))?;
-    let data_va = read_stack_u64(engine, 0x28)?; // 5th arg
-    let path = enc.read_string(engine, file_va, 1024)?;
+        .with_context(|| format!("failed to read R9 for {api_name}"))?;
+    let data_va = arg(engine, 4)?; // 5th arg
+    let path = encoding.read_string(engine, file_va, 1024)?;
     let full_path = resolve_guest_path(state, &path);
     finish_version_info(engine, state, &full_path, data_len, data_va)
 }
@@ -777,23 +778,23 @@ pub fn handle_get_file_version_info_ex_a(
 /// Shared `VerQueryValue*` body.
 fn ver_query_value(
     ctx: &mut HandlerContext<'_>,
-    enc: StringEncoding,
-    api: &str,
+    encoding: StringEncoding,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let block_va = engine
         .read_rcx()
-        .with_context(|| format!("failed to read RCX for {api}"))?;
+        .with_context(|| format!("failed to read RCX for {api_name}"))?;
     let path_va = engine
         .read_rdx()
-        .with_context(|| format!("failed to read RDX for {api}"))?;
+        .with_context(|| format!("failed to read RDX for {api_name}"))?;
     let buffer_out = engine
         .read_r8()
-        .with_context(|| format!("failed to read R8 for {api}"))?;
+        .with_context(|| format!("failed to read R8 for {api_name}"))?;
     let len_out = engine
         .read_r9()
-        .with_context(|| format!("failed to read R9 for {api}"))?;
-    let path = enc.read_string(engine, path_va, 1024)?;
+        .with_context(|| format!("failed to read R9 for {api_name}"))?;
+    let path = encoding.read_string(engine, path_va, 1024)?;
     finish_ver_query_value(engine, block_va, &path, buffer_out, len_out)
 }
 
@@ -832,16 +833,16 @@ pub fn handle_get_file_version_info_by_handle_w(
         .context("failed to read R9 for GetFileVersionInfoByHandleW")?;
     let Some(bytes) = read_open_handle_bytes(state, handle) else {
         state.process.last_error = ERROR_FILE_NOT_FOUND;
-        return return_zero(engine, "GetFileVersionInfoByHandleW");
+        return finish_zero(engine, "GetFileVersionInfoByHandleW");
     };
     // Same read as `load_version_block`; this handler used to carry its own
     // copy of the parse-and-walk.
     let Some(raw) = version_block_of(&bytes) else {
         state.process.last_error = ERROR_RESOURCE_DATA_NOT_FOUND;
-        return return_zero(engine, "GetFileVersionInfoByHandleW");
+        return finish_zero(engine, "GetFileVersionInfoByHandleW");
     };
     let raw_len = u64::try_from(raw.len()).unwrap_or(0);
-    let ok = if data_va == 0 || raw_len > data_len {
+    let accepted = if data_va == 0 || raw_len > data_len {
         state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
         0
     } else {
@@ -850,7 +851,7 @@ pub fn handle_get_file_version_info_by_handle_w(
         state.process.last_error = 0;
         1
     };
-    ctx.finish(ok)
+    ctx.finish(accepted)
 }
 
 /// Handles `VERSION.dll!GetFileVersionInfoByHandleA` (identical body).
@@ -863,29 +864,29 @@ pub fn handle_get_file_version_info_by_handle_a(
 /// Shared `VerLanguageName*` body.
 fn ver_language_name(
     ctx: &mut HandlerContext<'_>,
-    enc: StringEncoding,
-    api: &str,
+    encoding: StringEncoding,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let lang = kernel32::low_u32(
         engine
             .read_rcx()
-            .with_context(|| format!("failed to read RCX for {api}"))?,
-        &format!("{api} wLang"),
+            .with_context(|| format!("failed to read RCX for {api_name}"))?,
+        &format!("{api_name} wLang"),
     )?;
-    let buf = engine
+    let buffer = engine
         .read_rdx()
-        .with_context(|| format!("failed to read RDX for {api}"))?;
+        .with_context(|| format!("failed to read RDX for {api_name}"))?;
     let cch = engine
         .read_r8()
-        .with_context(|| format!("failed to read R8 for {api}"))?;
+        .with_context(|| format!("failed to read R8 for {api_name}"))?;
     let name = ver_language_name_for_langid(lang);
     let cch_usize =
-        usize::try_from(cch).with_context(|| format!("{api} cch does not fit usize"))?;
-    let _written = enc.write_c_string(engine, buf, cch_usize, &name)?;
+        usize::try_from(cch).with_context(|| format!("{api_name} cch does not fit usize"))?;
+    let _written = encoding.write_c_string(engine, buffer, cch_usize, &name)?;
     // The full encoded length excluding NUL — the "required size" contract
     // even when a small buffer truncated the write.
-    ctx.finish(u64::try_from(enc.encoded_len(&name)).unwrap_or(0))
+    ctx.finish(u64::try_from(encoding.encoded_len(&name)).unwrap_or(0))
 }
 
 /// Handles `VERSION.dll!VerLanguageNameW`.
@@ -901,22 +902,22 @@ pub fn handle_ver_language_name_a(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 /// Shared `VerFindFile*` body.
 fn ver_find_file(
     ctx: &mut HandlerContext<'_>,
-    enc: StringEncoding,
-    api: &str,
+    encoding: StringEncoding,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let _flags = engine
         .read_rcx()
-        .with_context(|| format!("failed to read RCX for {api}"))?;
+        .with_context(|| format!("failed to read RCX for {api_name}"))?;
     let file_va = engine
         .read_rdx()
-        .with_context(|| format!("failed to read RDX for {api}"))?;
-    let cur_dir_va = read_stack_u64(engine, 0x28)?;
-    let cur_dir_len_va = read_stack_u64(engine, 0x30)?;
-    let dest_dir_va = read_stack_u64(engine, 0x38)?;
-    let dest_dir_len_va = read_stack_u64(engine, 0x40)?;
-    let file = enc.read_string(engine, file_va, 1024)?;
+        .with_context(|| format!("failed to read RDX for {api_name}"))?;
+    let cur_dir_va = arg(engine, 4)?;
+    let cur_dir_len_va = arg(engine, 5)?;
+    let dest_dir_va = arg(engine, 6)?;
+    let dest_dir_len_va = arg(engine, 7)?;
+    let file = encoding.read_string(engine, file_va, 1024)?;
     let (mut flags, located) = find_file_dirs(state, &file);
     // Report the located directory; the dest dir is a Windows-versioning
     // concept WIE does not model, so it stays empty (documented above).
@@ -963,44 +964,44 @@ fn install_file(
 /// dir, then report the temp file (the destination itself).
 fn ver_install_file(
     ctx: &mut HandlerContext<'_>,
-    enc: StringEncoding,
-    api: &str,
+    encoding: StringEncoding,
+    api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let _flags = engine
         .read_rcx()
-        .with_context(|| format!("failed to read RCX for {api}"))?;
+        .with_context(|| format!("failed to read RCX for {api_name}"))?;
     let src_file_va = engine
         .read_rdx()
-        .with_context(|| format!("failed to read RDX for {api}"))?;
+        .with_context(|| format!("failed to read RDX for {api_name}"))?;
     let dest_file_va = engine
         .read_r8()
-        .with_context(|| format!("failed to read R8 for {api}"))?;
+        .with_context(|| format!("failed to read R8 for {api_name}"))?;
     let src_dir_va = engine
         .read_r9()
-        .with_context(|| format!("failed to read R9 for {api}"))?;
-    let dest_dir_va = read_stack_u64(engine, 0x28)?;
-    let tmp_file_va = read_stack_u64(engine, 0x38)?;
-    let tmp_file_len_va = read_stack_u64(engine, 0x40)?;
-    let src_file = enc.read_string(engine, src_file_va, 1024)?;
-    let dest_file = enc.read_string(engine, dest_file_va, 1024)?;
-    let src_dir = enc.read_string(engine, src_dir_va, 1024)?;
-    let dest_dir = enc.read_string(engine, dest_dir_va, 1024)?;
+        .with_context(|| format!("failed to read R9 for {api_name}"))?;
+    let dest_dir_va = arg(engine, 4)?;
+    let tmp_file_va = arg(engine, 6)?;
+    let tmp_file_len_va = arg(engine, 7)?;
+    let src_file = encoding.read_string(engine, src_file_va, 1024)?;
+    let dest_file = encoding.read_string(engine, dest_file_va, 1024)?;
+    let src_dir = encoding.read_string(engine, src_dir_va, 1024)?;
+    let dest_dir = encoding.read_string(engine, dest_dir_va, 1024)?;
     let mut flags = install_file(state, &src_dir, &src_file, &dest_dir, &dest_file)?;
     // The temp file is the destination file itself (WIE copies in place —
     // there is no two-phase temp-then-rename dance to report).
-    let cap = if tmp_file_len_va == 0 {
+    let capacity = if tmp_file_len_va == 0 {
         0
     } else {
         usize::try_from(u64::from(kernel32::read_u32(engine, tmp_file_len_va)?))
-            .with_context(|| format!("{api} temp length does not fit usize"))?
+            .with_context(|| format!("{api_name} temp length does not fit usize"))?
     };
-    let needed = enc.encoded_len(&dest_file);
+    let needed = encoding.encoded_len(&dest_file);
     let written = if tmp_file_va == 0 {
         0
     } else {
-        enc.write_c_string(engine, tmp_file_va, cap, &dest_file)?
+        encoding.write_c_string(engine, tmp_file_va, capacity, &dest_file)?
     };
     if tmp_file_len_va != 0 {
         kernel32::write_guest_u32(
@@ -1026,10 +1027,10 @@ pub fn handle_ver_install_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 }
 
 /// Return 0 with the current last-error already set.
-fn return_zero(engine: &mut dyn wie_cpu::CpuEngine, api: &str) -> Result<WinApiHandlerResult> {
+fn finish_zero(engine: &mut dyn wie_cpu::CpuEngine, api_name: &str) -> Result<WinApiHandlerResult> {
     let return_address = engine
         .return_from_win64_api(0)
-        .with_context(|| format!("failed to return from {api}"))?;
+        .with_context(|| format!("failed to return from {api_name}"))?;
     Ok(WinApiHandlerResult {
         return_address,
         return_value: 0,

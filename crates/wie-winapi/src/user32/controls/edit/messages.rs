@@ -344,21 +344,22 @@ pub(crate) fn dispatch_edit_message(
         // (RNotepad's DoOpenFile sends (WPARAM)hBuffer in wParam; reading
         // lParam instead would see 0 and silently keep the edit empty).
         WinMsg::EM_SETHANDLE => {
-            let ok = edit_set_handle(engine, unicode, state, hwnd, word_parameter)?;
-            Ok(Some(u64::from(ok)))
+            let succeeded = edit_set_handle(engine, unicode, state, hwnd, word_parameter)?;
+            Ok(Some(u64::from(succeeded)))
         }
         // EM_SETTABSTOPS: wParam = stop count, lParam = u16 array in dialog
         // units (0 = default stops).
         WinMsg::EM_SETTABSTOPS => {
-            let ok = edit_set_tab_stops(engine, state, hwnd, word_parameter, long_parameter)?;
-            Ok(Some(u64::from(ok)))
+            let succeeded =
+                edit_set_tab_stops(engine, state, hwnd, word_parameter, long_parameter)?;
+            Ok(Some(u64::from(succeeded)))
         }
         // EM_POSFROMCHAR: wParam = char index, lParam = POINT* (client
         // coords). Basic answer — the stored-font metrics resolve the row y.
         WinMsg::EM_POSFROMCHAR => {
             let index = low_i32(word_parameter, "EM_POSFROMCHAR index")?;
-            let ok = edit_pos_from_char(engine, state, hwnd, index, long_parameter)?;
-            Ok(Some(u64::from(ok)))
+            let succeeded = edit_pos_from_char(engine, state, hwnd, index, long_parameter)?;
+            Ok(Some(u64::from(succeeded)))
         }
         // EM_SELECTIONTYPE: the SEL_* bitmask of the current selection.
         WinMsg::EM_SELECTIONTYPE => Ok(Some(edit_selection_type(state, hwnd))),
@@ -448,8 +449,8 @@ pub(super) fn edit_replace_selection(
 fn edit_replace_selection_with(state: &mut WinApiState, hwnd: u64, replacement: &str) -> bool {
     // Phase 1: mutate the text (the window/control-state borrows end here).
     let (changed, edit_start, crossed_lines) = {
-        let ws = state.window_state();
-        let Some(window) = ws
+        let window_state = state.window_state();
+        let Some(window) = window_state
             .windows
             .iter_mut()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -467,7 +468,7 @@ fn edit_replace_selection_with(state: &mut WinApiState, hwnd: u64, replacement: 
             handle_buffer,
             undo_snapshot,
             ..
-        } = edit_state_mut(&mut ws.control_states, hwnd, style)
+        } = edit_state_mut(&mut window_state.control_states, hwnd, style)
         else {
             return false;
         };
@@ -518,8 +519,8 @@ pub(super) fn edit_can_undo(state: &WinApiState, hwnd: u64) -> bool {
 /// empty — there is no redo).
 pub(super) fn edit_undo(state: &mut WinApiState, hwnd: u64) -> bool {
     let restored = {
-        let ws = state.window_state();
-        let Some(window) = ws
+        let window_state = state.window_state();
+        let Some(window) = window_state
             .windows
             .iter_mut()
             .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -536,7 +537,7 @@ pub(super) fn edit_undo(state: &mut WinApiState, hwnd: u64) -> bool {
             handle_buffer,
             undo_snapshot,
             ..
-        } = edit_state_mut(&mut ws.control_states, hwnd, style)
+        } = edit_state_mut(&mut window_state.control_states, hwnd, style)
         else {
             return false;
         };
@@ -578,9 +579,10 @@ pub(super) fn edit_empty_undo_buffer(state: &mut WinApiState, hwnd: u64) {
 /// text, so WM_UNDO never reverts past program-set text. No-op when no Edit
 /// state exists yet (a fresh control has no snapshot to drop).
 pub(crate) fn edit_clear_undo_buffer(state: &mut WinApiState, hwnd: u64) {
-    let ws = state.window_state();
-    if let Some(ControlState::Edit { undo_snapshot, .. }) =
-        ws.control_states.get_mut(&crate::handles::Hwnd::from(hwnd))
+    let window_state = state.window_state();
+    if let Some(ControlState::Edit { undo_snapshot, .. }) = window_state
+        .control_states
+        .get_mut(&crate::handles::Hwnd::from(hwnd))
     {
         *undo_snapshot = None;
     }
@@ -789,9 +791,10 @@ pub(super) fn edit_set_modify(state: &mut WinApiState, hwnd: u64, value: u64) {
 /// bypassed the `replace_range` paths (WM_SETTEXT). No-op when no Edit state
 /// exists yet (a fresh control has no buffer to stale).
 pub(crate) fn edit_invalidate_text_buffer(state: &mut WinApiState, hwnd: u64) {
-    let ws = state.window_state();
-    if let Some(ControlState::Edit { handle_buffer, .. }) =
-        ws.control_states.get_mut(&crate::handles::Hwnd::from(hwnd))
+    let window_state = state.window_state();
+    if let Some(ControlState::Edit { handle_buffer, .. }) = window_state
+        .control_states
+        .get_mut(&crate::handles::Hwnd::from(hwnd))
     {
         *handle_buffer = 0;
     }
@@ -869,8 +872,8 @@ pub(super) fn edit_set_handle(
     } else {
         read_guest_ansi_lossy(engine, buffer, MAX_GUEST_TEXT)?
     };
-    let ws = state.window_state();
-    let Some(window) = ws
+    let window_state = state.window_state();
+    let Some(window) = window_state
         .windows
         .iter_mut()
         .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
@@ -885,7 +888,7 @@ pub(super) fn edit_set_handle(
         goal_column,
         handle_buffer,
         ..
-    } = edit_state_mut(&mut ws.control_states, hwnd, style)
+    } = edit_state_mut(&mut window_state.control_states, hwnd, style)
     else {
         return Ok(false);
     };

@@ -1,34 +1,53 @@
 /*
- * SHELL32 micro-PE: CSIDL folder mapping + SHGetFileInfo on a real guest file.
+ * SHELL32 micro-PE: the CSIDL folder map and the shell namespace, served by
+ * Wine's native shell32.dll (WIE loads it as a guest PE, `NativeOnly`).
  *
- * CRT-linked console program. Exercises the shell32 handlers in
- * crates/wie-winapi/src/shell32.rs:
  *   1. SHGetSpecialFolderPathW(CSIDL_PERSONAL) → TRUE, non-empty path
  *   2. SHGetSpecialFolderPathW(CSIDL_APPDATA)  → TRUE
- *   3. SHGetFileInfoW on C:\Users\WIE\Documents\shell_test.txt (created
- *      first) → non-zero, FILE_ATTRIBUTE_NORMAL set, display name non-empty
- *   4. SHAddToRecentDocs(SHARD_PATHW) — must not crash
+ *   3. SHGetDesktopFolder → S_OK / non-NULL (the namespace root)
+ *   4. SHParseDisplayName on a real guest file → S_OK / non-NULL pidl
+ *   5. SHGetFileInfoW(SHGFI_DISPLAYNAME) on that file → non-zero,
+ *      szDisplayName carries the file name
+ *   6. SHGetFolderPathW(CSIDL_PERSONAL) → S_OK, the seeded profile path
+ *
+ * Not covered yet, and why (docs/missing-winapi-handlers.md has the detail):
+ *
+ *   - SHGetFileInfoW with SHGFI_ATTRIBUTES, and any *nested* path: Wine's pidl
+ *     walk never returns (it rebinds the desktop folder forever —
+ *     `GetFileAttributesW`, `.ShellClassInfo` desktop.ini, `BindToObject`,
+ *     repeat), so neither the SFGAO_* half of the info block nor a profile
+ *     path is asserted. The file therefore lives at the drive root.
+ *   - SHAddToRecentDocs: shell32 delay-loads comctl32's MRU ordinals, whose
+ *     list persistence reaches `ntdll!NtCreateKey`, which the host does not
+ *     serve yet.
  *
  * Exit codes:
  *   0  — ok
  *   1  — SHGetSpecialFolderPathW(CSIDL_PERSONAL) failed or empty
  *   2  — SHGetSpecialFolderPathW(CSIDL_APPDATA) failed
- *   3  — SHGetFileInfoW failed (returned 0) or no FILE_ATTRIBUTE_NORMAL
- *   4  — SHGetFileInfoW returned an empty display name
- *   5  — (reserved) SHAddToRecentDocs crashed
+ *   3  — create/write of the test file failed
+ *   4  — SHGetDesktopFolder failed
+ *   5  — SHParseDisplayName failed
+ *   6  — SHGetFileInfoW failed or returned no display name
+ *   7  — SHGetFolderPathW failed or returned the wrong path
  */
 
 #include <windows.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <stdio.h>
 #include <string.h>
 
 int main(void) {
     WCHAR personal[MAX_PATH];
     WCHAR appdata[MAX_PATH];
+    WCHAR folder_path[MAX_PATH];
     WCHAR path[MAX_PATH];
     SHFILEINFOW sfi;
+    IShellFolder *desktop = NULL;
+    PIDLIST_ABSOLUTE pidl = NULL;
+    HRESULT hr;
     HANDLE h;
     DWORD written;
 
@@ -54,11 +73,8 @@ int main(void) {
     }
     printf("  ok: %ls\n", appdata);
 
-    printf("shell_folders: create test file in Documents...\n");
-    /* The seed skeleton already provides Documents; ignore ERROR_ALREADY_EXISTS. */
-    CreateDirectoryW(L"C:\\Users\\WIE\\Documents", NULL);
-    wcscpy(path, personal);
-    wcscat(path, L"\\shell_test.txt");
+    printf("shell_folders: create test file in the drive root...\n");
+    wcscpy(path, L"C:\\shell_test.txt");
     h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         printf("  FAILED (CreateFileW)\n");
@@ -71,29 +87,58 @@ int main(void) {
     }
     CloseHandle(h);
 
-    printf("shell_folders: SHGetFileInfoW(%ls)...\n", path);
-    if (!SHGetFileInfoW(path, 0, &sfi, sizeof(sfi), SHGFI_DISPLAYNAME | SHGFI_ATTRIBUTES)) {
+    printf("shell_folders: SHGetDesktopFolder...\n");
+    hr = SHGetDesktopFolder(&desktop);
+    if (FAILED(hr) || !desktop) {
+        printf("  FAILED (hr=0x%08lx)\n", (unsigned long)hr);
+        DeleteFileW(path);
+        return 4;
+    }
+    printf("  ok: hr=0x%08lx\n", (unsigned long)hr);
+    desktop->lpVtbl->Release(desktop);
+
+    printf("shell_folders: SHParseDisplayName(%ls)...\n", path);
+    hr = SHParseDisplayName(path, NULL, &pidl, 0, NULL);
+    if (FAILED(hr) || !pidl) {
+        printf("  FAILED (hr=0x%08lx)\n", (unsigned long)hr);
+        DeleteFileW(path);
+        return 5;
+    }
+    printf("  ok: hr=0x%08lx\n", (unsigned long)hr);
+    ILFree(pidl);
+
+    printf("shell_folders: SHGetFileInfoW(SHGFI_DISPLAYNAME)...\n");
+    memset(&sfi, 0, sizeof(sfi));
+    if (!SHGetFileInfoW(path, 0, &sfi, sizeof(sfi), SHGFI_DISPLAYNAME)) {
         printf("  FAILED (returned 0)\n");
         DeleteFileW(path);
-        return 3;
-    }
-    if ((sfi.dwAttributes & FILE_ATTRIBUTE_NORMAL) == 0) {
-        printf("  FAILED (FILE_ATTRIBUTE_NORMAL not set, got 0x%lx)\n",
-               (unsigned long)sfi.dwAttributes);
-        DeleteFileW(path);
-        return 3;
+        return 6;
     }
     if (sfi.szDisplayName[0] == L'\0') {
         printf("  FAILED (empty display name)\n");
         DeleteFileW(path);
-        return 4;
+        return 6;
     }
-    printf("  ok: name=%ls attributes=0x%lx\n", sfi.szDisplayName,
-           (unsigned long)sfi.dwAttributes);
+    if (wcscmp(sfi.szDisplayName, L"shell_test.txt") != 0) {
+        printf("  FAILED (display name %ls)\n", sfi.szDisplayName);
+        DeleteFileW(path);
+        return 6;
+    }
+    printf("  ok: name=%ls\n", sfi.szDisplayName);
 
-    printf("shell_folders: SHAddToRecentDocs(SHARD_PATHW)...\n");
-    SHAddToRecentDocs(SHARD_PATHW, path);
-    printf("  ok\n");
+    printf("shell_folders: SHGetFolderPathW(CSIDL_PERSONAL)...\n");
+    hr = SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, folder_path);
+    if (FAILED(hr)) {
+        printf("  FAILED (hr=0x%08lx)\n", (unsigned long)hr);
+        DeleteFileW(path);
+        return 7;
+    }
+    if (wcscmp(folder_path, personal) != 0) {
+        printf("  FAILED (path %ls)\n", folder_path);
+        DeleteFileW(path);
+        return 7;
+    }
+    printf("  ok: hr=0x%08lx path=%ls\n", (unsigned long)hr, folder_path);
 
     DeleteFileW(path);
     printf("shell_folders: done\n");

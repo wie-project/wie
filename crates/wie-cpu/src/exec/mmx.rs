@@ -95,12 +95,12 @@ fn exec_mmx(
     let m = instr.mnemonic();
     match m {
         M::Movd => {
-            let v = read_mm_op(mem, regs, instr, 1, 4)? & 0xffff_ffff;
-            write_mm_op(mem, regs, instr, 0, v, 4)
+            let value = read_mm_op(mem, regs, instr, 1, 4)? & 0xffff_ffff;
+            write_mm_op(mem, regs, instr, 0, value, 4)
         }
         M::Movq | M::Movntq => {
-            let v = read_mm_op(mem, regs, instr, 1, 8)?;
-            write_mm_op(mem, regs, instr, 0, v, 8)
+            let value = read_mm_op(mem, regs, instr, 1, 8)?;
+            write_mm_op(mem, regs, instr, 0, value, 8)
         }
         M::Pand => binary_mm(mem, regs, instr, |a, b| a & b),
         M::Pandn => binary_mm(mem, regs, instr, |a, b| (!a) & b),
@@ -187,11 +187,11 @@ fn exec_mmx(
             u64::from(a as u32) * u64::from(b as u32)
         }),
         M::Pmaddwd => binary_mm(mem, regs, instr, |a, b| {
-            let p0 = i32::from(a as i16) * i32::from(b as i16)
+            let sum_lo = i32::from(a as i16) * i32::from(b as i16)
                 + i32::from((a >> 16) as i16) * i32::from((b >> 16) as i16);
-            let p1 = i32::from((a >> 32) as i16) * i32::from((b >> 32) as i16)
+            let sum_hi = i32::from((a >> 32) as i16) * i32::from((b >> 32) as i16)
                 + i32::from((a >> 48) as i16) * i32::from((b >> 48) as i16);
-            u64::from(p0 as u32) | (u64::from(p1 as u32) << 32)
+            u64::from(sum_lo as u32) | (u64::from(sum_hi as u32) << 32)
         }),
         M::Pavgb => binary_mm(mem, regs, instr, |a, b| {
             lanes8(a, b, |x, y| ((u16::from(x) + u16::from(y) + 1) >> 1) as u8)
@@ -214,21 +214,21 @@ fn exec_mmx(
             } else {
                 read_mm_op(mem, regs, instr, 1, 8)?
             };
-            let out = if count >= 16 {
+            let packed = if count >= 16 {
                 if m == M::Psraw {
                     lanes16(a, 0, |x, _| if (x as i16) < 0 { 0xffff } else { 0 })
                 } else {
                     0
                 }
             } else {
-                let s = count as u32;
+                let shift_amount = count as u32;
                 lanes16(a, 0, |x, _| match m {
-                    M::Psllw => x << s,
-                    M::Psrlw => x >> s,
-                    _ => ((x as i16) >> s) as u16,
+                    M::Psllw => x << shift_amount,
+                    M::Psrlw => x >> shift_amount,
+                    _ => ((x as i16) >> shift_amount) as u16,
                 })
             };
-            write_mm_op(mem, regs, instr, 0, out, 8)
+            write_mm_op(mem, regs, instr, 0, packed, 8)
         }
         M::Pslld | M::Psrld | M::Psrad => {
             let a = read_mm_op(mem, regs, instr, 0, 8)?;
@@ -237,21 +237,21 @@ fn exec_mmx(
             } else {
                 read_mm_op(mem, regs, instr, 1, 8)?
             };
-            let out = if count >= 32 {
+            let packed = if count >= 32 {
                 if m == M::Psrad {
                     lanes32(a, 0, |x, _| if (x as i32) < 0 { 0xffff_ffff } else { 0 })
                 } else {
                     0
                 }
             } else {
-                let s = count as u32;
+                let shift_amount = count as u32;
                 lanes32(a, 0, |x, _| match m {
-                    M::Pslld => x << s,
-                    M::Psrld => x >> s,
-                    _ => ((x as i32) >> s) as u32,
+                    M::Pslld => x << shift_amount,
+                    M::Psrld => x >> shift_amount,
+                    _ => ((x as i32) >> shift_amount) as u32,
                 })
             };
-            write_mm_op(mem, regs, instr, 0, out, 8)
+            write_mm_op(mem, regs, instr, 0, packed, 8)
         }
         M::Psllq | M::Psrlq => {
             let a = read_mm_op(mem, regs, instr, 0, 8)?;
@@ -260,35 +260,35 @@ fn exec_mmx(
             } else {
                 read_mm_op(mem, regs, instr, 1, 8)?
             };
-            let out = if count >= 64 {
+            let packed = if count >= 64 {
                 0
             } else if m == M::Psllq {
                 a << (count as u32)
             } else {
                 a >> (count as u32)
             };
-            write_mm_op(mem, regs, instr, 0, out, 8)
+            write_mm_op(mem, regs, instr, 0, packed, 8)
         }
         M::Punpcklbw | M::Punpckhbw => binary_mm(mem, regs, instr, |a, b| {
             let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
             let base = if m == M::Punpckhbw { 4 } else { 0 };
-            let mut out = [0_u8; 8];
+            let mut packed = [0_u8; 8];
             for i in 0..4 {
-                out[2 * i] = ab[base + i];
-                out[2 * i + 1] = bb[base + i];
+                packed[2 * i] = ab[base + i];
+                packed[2 * i + 1] = bb[base + i];
             }
-            u64::from_le_bytes(out)
+            u64::from_le_bytes(packed)
         }),
         M::Punpcklwd | M::Punpckhwd => binary_mm(mem, regs, instr, |a, b| {
             let base = if m == M::Punpckhwd { 2 } else { 0 };
-            let mut out = 0_u64;
+            let mut packed = 0_u64;
             for i in 0..2 {
                 let x = (a >> ((base + i) * 16)) as u16;
                 let y = (b >> ((base + i) * 16)) as u16;
-                out |= u64::from(x) << (i * 32);
-                out |= u64::from(y) << (i * 32 + 16);
+                packed |= u64::from(x) << (i * 32);
+                packed |= u64::from(y) << (i * 32 + 16);
             }
-            out
+            packed
         }),
         M::Punpckldq | M::Punpckhdq => binary_mm(mem, regs, instr, |a, b| {
             let shift = if m == M::Punpckhdq { 32 } else { 0 };
@@ -297,38 +297,42 @@ fn exec_mmx(
             u64::from(x) | (u64::from(y) << 32)
         }),
         M::Packsswb | M::Packuswb => binary_mm(mem, regs, instr, |a, b| {
-            let mut out = [0_u8; 8];
+            let mut packed = [0_u8; 8];
             for i in 0..4 {
                 let x = ((a >> (i * 16)) as u16) as i16;
                 let y = ((b >> (i * 16)) as u16) as i16;
                 if m == M::Packsswb {
-                    out[i] = x.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8 as u8;
-                    out[i + 4] = y.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8 as u8;
+                    packed[i] = x.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8 as u8;
+                    packed[i + 4] = y.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8 as u8;
                 } else {
-                    out[i] = x.clamp(0, i16::from(u8::MAX)) as u8;
-                    out[i + 4] = y.clamp(0, i16::from(u8::MAX)) as u8;
+                    packed[i] = x.clamp(0, i16::from(u8::MAX)) as u8;
+                    packed[i + 4] = y.clamp(0, i16::from(u8::MAX)) as u8;
                 }
             }
-            u64::from_le_bytes(out)
+            u64::from_le_bytes(packed)
         }),
         M::Packssdw => binary_mm(mem, regs, instr, |a, b| {
-            let sat = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16;
-            let w0 = sat(a as i32);
-            let w1 = sat((a >> 32) as i32);
-            let w2 = sat(b as i32);
-            let w3 = sat((b >> 32) as i32);
-            u64::from(w0) | (u64::from(w1) << 16) | (u64::from(w2) << 32) | (u64::from(w3) << 48)
+            let sat =
+                |value: i32| value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16;
+            let word0 = sat(a as i32);
+            let word1 = sat((a >> 32) as i32);
+            let word2 = sat(b as i32);
+            let word3 = sat((b >> 32) as i32);
+            u64::from(word0)
+                | (u64::from(word1) << 16)
+                | (u64::from(word2) << 32)
+                | (u64::from(word3) << 48)
         }),
         M::Pshufw => {
             let src = read_mm_op(mem, regs, instr, 1, 8)?;
             let imm = instr.immediate8();
-            let mut out = 0_u64;
+            let mut packed = 0_u64;
             for i in 0..4 {
                 let sel = usize::from((imm >> (i * 2)) & 3);
                 let w = (src >> (sel * 16)) as u16;
-                out |= u64::from(w) << (i * 16);
+                packed |= u64::from(w) << (i * 16);
             }
-            write_mm_op(mem, regs, instr, 0, out, 8)
+            write_mm_op(mem, regs, instr, 0, packed, 8)
         }
         M::Pmovmskb => {
             let src = read_mm_op(mem, regs, instr, 1, 8)?;
@@ -362,22 +366,22 @@ fn exec_mmx(
         }
         M::Pinsrw => {
             let dst = read_mm_op(mem, regs, instr, 0, 8)?;
-            let val = read_mm_op(mem, regs, instr, 1, 2)? & 0xffff;
+            let word = read_mm_op(mem, regs, instr, 1, 2)? & 0xffff;
             let idx = usize::from(instr.immediate8() & 3) * 16;
-            let out = (dst & !(0xffff_u64 << idx)) | (val << idx);
-            write_mm_op(mem, regs, instr, 0, out, 8)
+            let packed = (dst & !(0xffff_u64 << idx)) | (word << idx);
+            write_mm_op(mem, regs, instr, 0, packed, 8)
         }
         M::Pshufb => binary_mm(mem, regs, instr, |a, b| {
             let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
-            let mut out = [0_u8; 8];
+            let mut packed = [0_u8; 8];
             for i in 0..8 {
-                out[i] = if bb[i] & 0x80 != 0 {
+                packed[i] = if bb[i] & 0x80 != 0 {
                     0
                 } else {
                     ab[usize::from(bb[i] & 7)]
                 };
             }
-            u64::from_le_bytes(out)
+            u64::from_le_bytes(packed)
         }),
         M::Palignr => {
             let imm = usize::from(instr.immediate8());
@@ -385,27 +389,27 @@ fn exec_mmx(
                 let mut buf = [0_u8; 16];
                 buf[..8].copy_from_slice(&src.to_le_bytes());
                 buf[8..].copy_from_slice(&dst.to_le_bytes());
-                let mut out = [0_u8; 8];
-                for (i, slot) in out.iter_mut().enumerate() {
+                let mut packed = [0_u8; 8];
+                for (i, slot) in packed.iter_mut().enumerate() {
                     *slot = buf.get(imm + i).copied().unwrap_or(0);
                 }
-                u64::from_le_bytes(out)
+                u64::from_le_bytes(packed)
             })
         }
         M::Pabsb => {
-            let v = read_mm_op(mem, regs, instr, 1, 8)?;
-            let out = lanes8(v, 0, |x, _| (x as i8).unsigned_abs());
-            write_mm_op(mem, regs, instr, 0, out, 8)
+            let value = read_mm_op(mem, regs, instr, 1, 8)?;
+            let packed = lanes8(value, 0, |x, _| (x as i8).unsigned_abs());
+            write_mm_op(mem, regs, instr, 0, packed, 8)
         }
         M::Pabsw => {
-            let v = read_mm_op(mem, regs, instr, 1, 8)?;
-            let out = lanes16(v, 0, |x, _| (x as i16).unsigned_abs());
-            write_mm_op(mem, regs, instr, 0, out, 8)
+            let value = read_mm_op(mem, regs, instr, 1, 8)?;
+            let packed = lanes16(value, 0, |x, _| (x as i16).unsigned_abs());
+            write_mm_op(mem, regs, instr, 0, packed, 8)
         }
         M::Pabsd => {
-            let v = read_mm_op(mem, regs, instr, 1, 8)?;
-            let out = lanes32(v, 0, |x, _| (x as i32).unsigned_abs());
-            write_mm_op(mem, regs, instr, 0, out, 8)
+            let value = read_mm_op(mem, regs, instr, 1, 8)?;
+            let packed = lanes32(value, 0, |x, _| (x as i32).unsigned_abs());
+            write_mm_op(mem, regs, instr, 0, packed, 8)
         }
         _ => Err(StepExecError::Cpu(crate::CpuError::Message(format!(
             "unsupported MMX instruction {m:?} at {:#x}",
@@ -427,20 +431,20 @@ fn binary_mm(
 
 fn lanes8(a: u64, b: u64, f: impl Fn(u8, u8) -> u8) -> u64 {
     let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
-    let mut out = [0_u8; 8];
+    let mut packed = [0_u8; 8];
     for i in 0..8 {
-        out[i] = f(ab[i], bb[i]);
+        packed[i] = f(ab[i], bb[i]);
     }
-    u64::from_le_bytes(out)
+    u64::from_le_bytes(packed)
 }
 
 fn lanes16(a: u64, b: u64, f: impl Fn(u16, u16) -> u16) -> u64 {
-    let mut out = 0_u64;
+    let mut packed = 0_u64;
     for i in 0..4 {
         let r = f((a >> (i * 16)) as u16, (b >> (i * 16)) as u16);
-        out |= u64::from(r) << (i * 16);
+        packed |= u64::from(r) << (i * 16);
     }
-    out
+    packed
 }
 
 fn lanes32(a: u64, b: u64, f: impl Fn(u32, u32) -> u32) -> u64 {

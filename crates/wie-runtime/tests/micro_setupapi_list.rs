@@ -12,7 +12,7 @@ fn setupapi_enumeration_returns_empty_list() {
     let Some(path) = micro_exe("setupapi_list.exe") else {
         return; // fixture absent: already reported (see tests/common/mod.rs)
     };
-    let summary = wie_runtime::run_micro_exe(&path, 256).expect("run_micro_exe");
+    let summary = wie_runtime::run_micro_exe(&path, 4_096).expect("run_micro_exe");
     assert_eq!(
         summary.exit_code,
         Some(0),

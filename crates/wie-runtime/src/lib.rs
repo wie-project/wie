@@ -48,6 +48,5 @@ pub use trace::{
 };
 pub use wie_cpu::{CpuEngine, CpuError, IcedCpu, JitCpu, active_backend_name};
 pub use wie_winapi::port::{
-    FileDialogPolicy, IdleContext, IdlePolicy, ScanCode, Side, scan_code, scan_code_for_side,
-    virtual_key,
+    IdleContext, IdlePolicy, ScanCode, Side, scan_code, scan_code_for_side, virtual_key,
 };

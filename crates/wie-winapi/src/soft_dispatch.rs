@@ -6,11 +6,10 @@
 //! that place is a single row list: `soft_exports!` expands each row into both
 //! the dispatch table and the `EXPORTS` census, so a name cannot be dispatched
 //! without being advertised — and cannot be advertised without being
-//! dispatched. They are the same rows. This is the shape `urlmon` and
-//! `opengl32` already had; the eight soft DLLs whose dispatch also accepts
-//! names that must stay out of the census (`IDataObject::*` slots, `ordinal N`,
-//! `enumfont*` aliases, …) keep a hand-written list instead, with the reason
-//! stated at that list.
+//! dispatched. They are the same rows. This is the shape `opengl32` already had;
+//! the soft DLLs whose dispatch also accepts
+//! names that must stay out of the census (`ordinal N`, `enumfont*` aliases, …)
+//! keep a hand-written list instead, with the reason stated at that list.
 //!
 //! Cold path only. Lookup is a linear scan, which is what every soft dispatcher
 //! already did; the dense `WinApiId` table owns the hot APIs.
@@ -32,8 +31,11 @@ pub(crate) fn dispatch_soft_table(
     table: &'static [(&'static str, SoftHandler)],
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    let Some((_, handler)) = table.iter().find(|(export, _)| *export == n.as_str()) else {
+    let folded_name = name.to_ascii_lowercase();
+    let Some((_, handler)) = table
+        .iter()
+        .find(|(export, _)| *export == folded_name.as_str())
+    else {
         return Ok(None);
     };
     handler(ctx).map(Some)

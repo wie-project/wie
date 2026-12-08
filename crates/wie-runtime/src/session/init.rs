@@ -1,7 +1,6 @@
 //! PE load and region-layout setup for a `RuntimeSession`.
 
 use super::SessionOptions;
-use super::materialize_crt_argv;
 use super::types::{GuestStackPtr, GuestTid, GuestVa};
 use crate::hooks::{
     RuntimeFakeApiEntry, SoftApiTable, collect_stub_entries, resolve_import_fake_va,
@@ -346,6 +345,50 @@ fn read_pe_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Byte width of an x64 `PEB_LDR_DATA` (`Length`, as `LdrpInitializeProcess`
+/// reports it).
+const PEB_LDR_DATA_SIZE: usize = 0x58;
+
+/// Offsets of the three `LIST_ENTRY` heads inside `PEB_LDR_DATA` (x64):
+/// in-load-order, in-memory-order, in-initialization-order.
+const PEB_LDR_LIST_OFFSETS: [usize; 3] = [0x10, 0x20, 0x30];
+
+/// Write a `PEB_LDR_DATA` — the structure `PEB.Ldr` points at — with its three
+/// module lists empty.
+///
+/// An empty list is self-linked: `Flink == Blink == &head`. That is exactly
+/// what a process with no elements looks like to a walker, so a guest that
+/// follows `Ldr->InLoadOrderModuleList` always terminates on the head instead
+/// of dereferencing NULL or a stale pointer. WIE keeps the authoritative module
+/// table host-side (`EnumProcessModulesEx`, `GetModuleHandle`), so nothing is
+/// linked here — the block exists to make the PEB internally consistent, which
+/// is what a guest probing it (`dbghelp` reads PEB and ProcessParameters to
+/// decide whether it has a live target) needs.
+fn write_peb_ldr_data(engine: &mut dyn wie_cpu::CpuEngine, ldr_va: u64) -> Result<()> {
+    let mut ldr = [0_u8; PEB_LDR_DATA_SIZE];
+    let length = u32::try_from(PEB_LDR_DATA_SIZE).context("PEB_LDR_DATA length")?;
+    ldr.get_mut(..4)
+        .context("PEB_LDR_DATA Length slot")?
+        .copy_from_slice(&length.to_le_bytes());
+    // `Initialized`: the lists below are valid from this write onward.
+    if let Some(initialized) = ldr.get_mut(4) {
+        *initialized = 1;
+    }
+    for head in PEB_LDR_LIST_OFFSETS {
+        let head_va = ldr_va.wrapping_add(u64::try_from(head).context("LDR list offset")?);
+        let self_link = head_va.to_le_bytes();
+        ldr.get_mut(head..head.saturating_add(8))
+            .context("PEB_LDR_DATA Flink slot")?
+            .copy_from_slice(&self_link);
+        ldr.get_mut(head.saturating_add(8)..head.saturating_add(16))
+            .context("PEB_LDR_DATA Blink slot")?
+            .copy_from_slice(&self_link);
+    }
+    engine
+        .mem_write(ldr_va, &ldr)
+        .context("failed to write fake PEB_LDR_DATA")
+}
+
 impl super::RuntimeSession {
     fn from_init(init: SessionInit) -> Result<Self> {
         let profile_enabled = crate::knobs::runtime_profile();
@@ -407,11 +450,16 @@ impl super::RuntimeSession {
             static_dll_mains,
             ..
         } = init;
+        // The process-wide stop request lives on the WinAPI state (raised by the
+        // process exit) and is installed on every engine: take it before the
+        // state moves behind its mutex.
+        let stop_signal = winapi_state.stop_signal();
         let config = ProcessConfig {
             soft_apis,
             environment,
             layout,
             stop_bitmap,
+            stop_signal,
             primary_tid: GuestTid::PRIMARY,
             static_dll_mains,
         };
@@ -598,20 +646,6 @@ impl super::RuntimeSession {
                         deferred_last_slot =
                             Some(deferred_last_slot.map_or(slot_end, |last| last.max(slot_end)));
                     }
-                    // Legacy msvcrt data imports: IAT must hold the variable address,
-                    // not a callable fake VA (guest loads through the slot).
-                    if wie_winapi::port::is_ucrt_library(&import.library)
-                        && let Some(data_va) = wie_winapi::port::crt_data_import_va(&name)
-                    {
-                        let entry = crate::hooks::make_entry(
-                            data_va,
-                            import.library.clone(),
-                            name,
-                            import.iat_slot_va,
-                        );
-                        iat_entries.push(entry);
-                        return Ok(data_va);
-                    }
                     let (va, entry) = resolve_import_fake_va(
                         &import.library,
                         &name,
@@ -728,24 +762,6 @@ impl super::RuntimeSession {
             .context("failed to write guest stub data page")?;
 
         let stub_cfg = crate::guest_stubs::GuestStubConfig::from_layout(&layout);
-
-        // Plant the file-dialog modal-loop + dialog-proc stub bodies into the
-        // (now executable) stub data page. The comdlg32 `GetOpenFileName` /
-        // `GetSaveFileName` handler runs the modal loop via a guest callback
-        // and bridges WM_COMMAND/WM_CLOSE to the proc stub, which ends the
-        // dialog; both are pure guest code with fixed fake-VA callees.
-        let mut file_dialog_loop = Vec::new();
-        let mut stub_ctx = crate::guest_stubs::StubCtx::new(&mut file_dialog_loop, &stub_cfg);
-        stub_ctx.encode_file_dialog_loop();
-        engine
-            .mem_write(stub_cfg.file_dialog_loop_va, &file_dialog_loop)
-            .context("failed to write file-dialog modal-loop body")?;
-        let file_dialog_proc = crate::guest_stubs::encode_file_dialog_proc(
-            wie_winapi::port::encode_export(wie_winapi::port::WinApiId::User32Enddialog),
-        );
-        engine
-            .mem_write(stub_cfg.file_dialog_proc_va, &file_dialog_proc)
-            .context("failed to write file-dialog proc stub")?;
 
         // Host-written guest clock table. Written once here (frozen values
         // under `WIE_FIXED_CLOCK=1`), then refreshed every host stop so the
@@ -910,9 +926,17 @@ impl super::RuntimeSession {
             )
             .context("failed to map fake low TEB page")?;
 
-        // Per-thread TEB pages for guest workers (`CreateThread`). The pages
-        // stay mapped for the session; the worker pool re-initializes a page
-        // (zero-fill + standard fields) before handing it to a new worker.
+        engine
+            .mem_map(
+                layout.peb.base,
+                layout.peb.size,
+                wie_cpu::RwxPerms::READ_WRITE,
+            )
+            .context("failed to map fake PEB page")?;
+
+        // Per-thread TEBs for guest workers (`CreateThread`). They stay mapped
+        // for the session; the worker pool re-initializes a TEB (zero-fill +
+        // standard fields) before handing it to a new worker.
         engine
             .mem_map(
                 layout.worker_tebs.base,
@@ -923,16 +947,20 @@ impl super::RuntimeSession {
 
         let stack_limit = layout.stack.base;
 
-        // Primary TEB page: one 4 KiB page at GS_BASE (a compile-time gate in
-        // `crate::memory` pins `teb_low.base == GS_BASE`). The field layout
-        // and write order are canonicalized in `wie_cpu::teb` /
-        // `guest_layout`; per-thread TEBs for workers are a later phase once
-        // CpuEngine grows a per-engine GS-base API. The PEB pointer lives in
-        // the spare upper half of the TEB page, so TEB→PEB→ProcessParameters
-        // walks (e.g. the UCRT `_get_app_type` check that reads PP->Flags bit
-        // 31) return well-defined values instead of dereferencing a NULL PEB.
-        let fake_peb_va = layout.teb_low.base.wrapping_add(0x800);
-        let fake_pp_va = layout.teb_low.base.wrapping_add(0x900);
+        // Primary TEB: a whole `TEB_PAGE_SIZE` (two pages) at GS_BASE, since
+        // Wine DLLs read upper x64 fields (`TlsSlots` at `0x1480`). Compile-time
+        // gates in `crate::memory` pin `teb_low.base == GS_BASE` and
+        // `teb_low.size == TEB_PAGE_SIZE`. The field layout and write order are
+        // canonicalized in `wie_cpu::teb` / `guest_layout`.
+        //
+        // The PEB has a page of its own (`layout.peb`, directly above the TEB),
+        // so TEB→PEB→ProcessParameters walks (e.g. the UCRT `_get_app_type`
+        // check that reads PP->Flags bit 31) return well-defined values instead
+        // of dereferencing a NULL PEB. Page layout: PEB at +0, `PEB_LDR_DATA`
+        // at +0x800, process parameters at +0x900 — the PEB itself runs to
+        // `0x7b0`, so nothing else fits between.
+        let fake_peb_va = layout.peb.base;
+        let fake_pp_va = layout.peb.base.wrapping_add(0x900);
         let primary_teb = wie_cpu::PerThreadTeb::primary();
         let teb_init = wie_cpu::TebInit {
             stack_top,
@@ -960,6 +988,25 @@ impl super::RuntimeSession {
                 &layout.process_heap.base.to_le_bytes(),
             )
             .context("failed to write fake PEB ProcessHeap")?;
+        // PEB.CloudFileFlags (0x7a8) — the last field of the x64 PEB, and the
+        // one Wine's `dbghelp` abuses: `check_live_target` reads it as the
+        // address of the Wine loader's debug info and gives up on a live target
+        // when it is zero. WIE has no Wine ELF loader to point at, and the
+        // value is only dereferenced when the debuggee's environment defines
+        // `WINELOADER` (WIE's never does), so a nonzero address that resolves
+        // to this page — no ELF or Mach-O header there — leaves `dbghelp` on
+        // its `empty_loader_ops` path: no ELF symbols, module list from
+        // `EnumProcessModulesEx`.
+        engine
+            .mem_write(fake_peb_va.wrapping_add(0x7a8), &fake_peb_va.to_le_bytes())
+            .context("failed to write fake PEB CloudFileFlags")?;
+        // PEB.Ldr (0x18) → the `PEB_LDR_DATA` in the same page, at +0x800:
+        // past the end of the PEB struct and below the process parameters.
+        let fake_ldr_va = fake_peb_va.wrapping_add(0x800);
+        write_peb_ldr_data(&mut *engine, fake_ldr_va)?;
+        engine
+            .mem_write(fake_peb_va.wrapping_add(0x18), &fake_ldr_va.to_le_bytes())
+            .context("failed to write fake PEB Ldr")?;
         // RTL_USER_PROCESS_PARAMETERS.Flags (0x8) = 0: the UCRT app-type
         // check reads bit 31 and takes the normal (desktop) path.
         engine
@@ -973,20 +1020,6 @@ impl super::RuntimeSession {
                 wie_cpu::RwxPerms::READ_WRITE,
             )
             .context("failed to map entry environment data memory")?;
-
-        // Guest page for UCRT FILE* cookies / CRT pointer slots (ucrt module).
-        engine
-            .mem_map(super::CRT_GUEST_BASE, 0x1000, wie_cpu::RwxPerms::READ_WRITE)
-            .context("failed to map guest UCRT data page")?;
-        // Pre-init CRT pointer slots (filled fully after process identity is known).
-        {
-            engine.mem_write(super::CRT_ENVIRON_PTR_SLOT, &0_u64.to_le_bytes())?; // environ ptr
-            engine.mem_write(super::CRT_ARGV_PTR_SLOT, &0_u64.to_le_bytes())?; // argv ptr (set below)
-            engine.mem_write(super::CRT_ARGC_SLOT, &1_u32.to_le_bytes())?; // argc (set below)
-            engine.mem_write(super::CRT_COMMODE_SLOT, &0_u32.to_le_bytes())?; // commode
-            engine.mem_write(super::CRT_FMODE_SLOT, &0_u32.to_le_bytes())?; // fmode
-            engine.mem_write(super::CRT_ACMDLN_PTR_SLOT, &0_u64.to_le_bytes())?; // acmdln (set below)
-        }
 
         let command_line_a_ptr = layout
             .env_data
@@ -1017,7 +1050,7 @@ impl super::RuntimeSession {
             .base
             .checked_add(0x800)
             .context("entry module file name W pointer overflow")?;
-        t_phase = phase("teb+crt+env-addrs", t_phase);
+        t_phase = phase("teb+env-addrs", t_phase);
 
         // Effective volume roots: explicit session options win, else `WIE_ROOT`
         // / `WIE_DRIVE_D`, else the global app-data bottle. The identity is
@@ -1075,14 +1108,7 @@ impl super::RuntimeSession {
             &process.current_directory,
         )?;
 
-        // UCRT argc/argv/acmdln for CRT-linked and __p__* guest stubs.
-        materialize_crt_argv(
-            engine.as_mut(),
-            &process.module_file_name,
-            &options.guest_args,
-            command_line_a_ptr,
-        )?;
-        t_phase = phase("identity-strings+crt-argv", t_phase);
+        t_phase = phase("identity-strings", t_phase);
 
         let environment_strings_w = build_default_environment_strings_w()?;
 
@@ -1151,6 +1177,9 @@ impl super::RuntimeSession {
         let executable_file_bytes = pe_bytes.clone();
 
         let mut winapi_state = default_winapi_state(&layout, executable_file_bytes, &process)?;
+        // The state owns the process-wide stop request (the exit raises it); the
+        // engines poll it to leave guest code at their interrupt checkpoint.
+        engine.install_stop_signal(winapi_state.stop_signal());
         // Session-level heap shard: clone the Arc inside WinApiState so the
         // global `WinApiState` mutex and the heap mutex are distinct locks.
         let heap = winapi_state.heap_arc();
@@ -1183,25 +1212,13 @@ impl super::RuntimeSession {
 
         // Register .pdata function table for C++ exception handling.
         // RtlLookupFunctionEntry needs this to find unwind info by RIP.
-        if let Some(pdata) = pe_map_plan
-            .sections
-            .iter()
-            .find(|s| s.name.starts_with(".pdata"))
-        {
-            let off = usize::try_from(pdata.pointer_to_raw_data).unwrap_or(0);
-            let sz = usize::try_from(pdata.size_of_raw_data).unwrap_or(0);
-            if off > 0
-                && sz > 0
-                && let Some(raw) = pe_bytes.get(off..off.saturating_add(sz))
-            {
-                let entries = wie_winapi::port::parse_pdata(raw);
-                if !entries.is_empty() {
-                    winapi_state
-                        .scheduler()
-                        .install_function_table(image_summary.image_base, entries);
-                }
-            }
-        }
+        // Guest DLLs register theirs in `load_dll`.
+        wie_winapi::port::install_image_unwind_table(
+            &mut winapi_state,
+            image_summary.image_base,
+            &pe_map_plan.sections,
+            &pe_bytes,
+        );
 
         winapi_state.window_state().message_queue_idle_policy = idle_policy;
         // Main-module templates: the EXE does not go through `load_dll`, so its
@@ -1211,7 +1228,7 @@ impl super::RuntimeSession {
         // the string blocks and `LoadAcceleratorsA/W` against the tables.
         // One descent for all four: each `parse_*` call re-resolved the
         // optional header, the section table and the root directory.
-        let resources = wie_pe::resources::parse_all(&pe_bytes, &pe_map_plan.sections);
+        let resources = wie_pe::resources::parse_resource_bundle(&pe_bytes, &pe_map_plan.sections);
         winapi_state.set_main_module_resources(
             resources.dialogs,
             resources.menus,
@@ -1223,12 +1240,6 @@ impl super::RuntimeSession {
         engine
             .mem_write(stub_cfg.dialog_result_va, &0_u32.to_le_bytes())
             .context("failed to zero the guest dialog result slot")?;
-        // Interactive file-dialog machinery: the planted modal-loop + proc stub
-        // bodies. `GetOpenFileName`/`GetSaveFileName` under
-        // `FileDialogPolicy::Interactive` run the loop via a guest callback and
-        // the EndDialog write-back; zero when the runtime did not plant them.
-        winapi_state.window_state().file_dialog_loop_va = stub_cfg.file_dialog_loop_va;
-        winapi_state.window_state().file_dialog_proc_va = stub_cfg.file_dialog_proc_va;
         winapi_state.attach_guest_io(
             wie_winapi::port::GuestIoRuntimeConfig {
                 table_va: guest_io_config.table_va,
@@ -1252,7 +1263,7 @@ impl super::RuntimeSession {
 
         // Set the import resolver for dynamic DLL loading.
         {
-            let mut soft = soft_apis.clone();
+            let mut soft = soft_apis.clone(); // a handle to the same table
             winapi_state.install_import_resolver(wie_winapi::port::ImportResolver::new(Box::new(
                 move |lib, name, slot| {
                     let (va, _entry) =
@@ -1360,6 +1371,7 @@ impl super::RuntimeSession {
             }
             restored?;
         }
+        winapi_state.pin_loaded_modules();
 
         let mut session = Self::from_init(SessionInit::new(
             engine,

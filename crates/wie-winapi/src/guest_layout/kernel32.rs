@@ -444,16 +444,8 @@ const _: () = {
 mod kernel32_lane_tests {
     use super::*;
     use crate::guest_memory::{with_typed_read, with_typed_write};
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
-
-    /// Minimal engine with mapped guest memory for view round-trips. Each
-    /// test builds a fresh engine, so VAs may repeat across tests.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Read the raw guest bytes at `va` (bypasses the typed views).
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
@@ -474,7 +466,7 @@ mod kernel32_lane_tests {
 
     #[test]
     fn find_data_header_write_zero_fills_reserved_fields() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let (ft_low, ft_high) = fixed_filetime_parts();
         with_typed_write::<FindDataHeader, _, _>(&mut engine, 0x9000, |header| {
             header.dw_file_attributes = 0x20;
@@ -506,7 +498,7 @@ mod kernel32_lane_tests {
 
     #[test]
     fn find_data_header_read_view_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let mut bytes = vec![0_u8; 44];
         bytes[0..4].copy_from_slice(&0x10_u32.to_le_bytes());
         bytes[4..8].copy_from_slice(&7_u32.to_le_bytes());
@@ -541,7 +533,7 @@ mod kernel32_lane_tests {
         // 0xAA so untouched tail bytes are observable (the old code only
         // wrote the name + NUL and one alternate-name NUL, leaving the rest
         // as caller garbage — this test pins that semantics).
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         engine
             .mem_write(0x9100, &[0xAA_u8; 592])
             .expect("prefill WIN32_FIND_DATAW");
@@ -583,7 +575,7 @@ mod kernel32_lane_tests {
     fn startup_info_write_matches_get_startup_info_semantics() {
         // Mirror of the state/tests.rs GetStartupInfoW assertions: cb = 104,
         // dwFlags = 0, wShowWindow = 1, everything else zeroed.
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         engine
             .mem_write(0x9200, &[0xAA_u8; 104])
             .expect("prefill STARTUPINFO");
@@ -612,7 +604,7 @@ mod kernel32_lane_tests {
 
     #[test]
     fn by_handle_file_information_write_matches_hand_written_pattern() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let (ft_low, ft_high) = fixed_filetime_parts();
         with_typed_write::<ByHandleFileInformation, _, _>(&mut engine, 0x9300, |info| {
             info.dw_file_attributes = 0x20;
@@ -648,18 +640,18 @@ mod kernel32_lane_tests {
 
     #[test]
     fn file_attribute_data_write_and_read_back() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let (ft_low, ft_high) = fixed_filetime_parts();
-        with_typed_write::<FileAttributeData, _, _>(&mut engine, 0x9400, |data| {
-            data.dw_file_attributes = 0x10;
-            data.ft_creation_time_low = ft_low;
-            data.ft_creation_time_high = ft_high;
-            data.ft_last_access_time_low = ft_low;
-            data.ft_last_access_time_high = ft_high;
-            data.ft_last_write_time_low = ft_low;
-            data.ft_last_write_time_high = ft_high;
-            data.n_file_size_high = 0;
-            data.n_file_size_low = 1234;
+        with_typed_write::<FileAttributeData, _, _>(&mut engine, 0x9400, |attributes| {
+            attributes.dw_file_attributes = 0x10;
+            attributes.ft_creation_time_low = ft_low;
+            attributes.ft_creation_time_high = ft_high;
+            attributes.ft_last_access_time_low = ft_low;
+            attributes.ft_last_access_time_high = ft_high;
+            attributes.ft_last_write_time_low = ft_low;
+            attributes.ft_last_write_time_high = ft_high;
+            attributes.n_file_size_high = 0;
+            attributes.n_file_size_low = 1234;
             Ok(())
         })
         .expect("typed WIN32_FILE_ATTRIBUTE_DATA write");
@@ -671,12 +663,12 @@ mod kernel32_lane_tests {
         assert_eq!(&bytes[28..32], &0_u32.to_le_bytes());
         assert_eq!(&bytes[32..36], &1234_u32.to_le_bytes());
 
-        with_typed_read::<FileAttributeData, _, _>(&mut engine, 0x9400, |data| {
-            assert_eq!(data.dw_file_attributes, 0x10);
-            assert_eq!(data.ft_creation_time_low, ft_low);
-            assert_eq!(data.ft_creation_time_high, ft_high);
-            assert_eq!(data.ft_last_write_time_high, ft_high);
-            assert_eq!(data.n_file_size_low, 1234);
+        with_typed_read::<FileAttributeData, _, _>(&mut engine, 0x9400, |attributes| {
+            assert_eq!(attributes.dw_file_attributes, 0x10);
+            assert_eq!(attributes.ft_creation_time_low, ft_low);
+            assert_eq!(attributes.ft_creation_time_high, ft_high);
+            assert_eq!(attributes.ft_last_write_time_high, ft_high);
+            assert_eq!(attributes.n_file_size_low, 1234);
             Ok(())
         })
         .expect("typed WIN32_FILE_ATTRIBUTE_DATA read");
@@ -684,7 +676,7 @@ mod kernel32_lane_tests {
 
     #[test]
     fn file_notify_information_header_write_and_read_back() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         with_typed_write::<FileNotifyInformation, _, _>(&mut engine, 0x9600, |record| {
             record.next_entry_offset = 20;
             record.action = crate::sync_obj::FILE_ACTION_ADDED;
@@ -712,12 +704,12 @@ mod kernel32_lane_tests {
 
     #[test]
     fn process_information_write_matches_windows_layout() {
-        let mut engine = test_engine();
-        with_typed_write::<ProcessInformation, _, _>(&mut engine, 0x9700, |pi| {
-            pi.h_process = 0x1234_5678_9abc_def0;
-            pi.h_thread = 0x0fed_cba9_8765_4321;
-            pi.dw_process_id = 0x1235;
-            pi.dw_thread_id = 0x5678;
+        let mut engine = test_engine_pages_only();
+        with_typed_write::<ProcessInformation, _, _>(&mut engine, 0x9700, |process_info| {
+            process_info.h_process = 0x1234_5678_9abc_def0;
+            process_info.h_thread = 0x0fed_cba9_8765_4321;
+            process_info.dw_process_id = 0x1235;
+            process_info.dw_thread_id = 0x5678;
             Ok(())
         })
         .expect("typed PROCESS_INFORMATION write");
@@ -746,16 +738,16 @@ mod kernel32_lane_tests {
 
     #[test]
     fn system_time_write_and_misaligned_stage_match_raw() {
-        let mut engine = test_engine();
-        with_typed_write::<SystemTime, _, _>(&mut engine, 0x9500, |st| {
-            st.w_year = 2026;
-            st.w_month = 7;
-            st.w_day_of_week = 4;
-            st.w_day = 9;
-            st.w_hour = 12;
-            st.w_minute = 30;
-            st.w_second = 45;
-            st.w_milliseconds = 100;
+        let mut engine = test_engine_pages_only();
+        with_typed_write::<SystemTime, _, _>(&mut engine, 0x9500, |system_time| {
+            system_time.w_year = 2026;
+            system_time.w_month = 7;
+            system_time.w_day_of_week = 4;
+            system_time.w_day = 9;
+            system_time.w_hour = 12;
+            system_time.w_minute = 30;
+            system_time.w_second = 45;
+            system_time.w_milliseconds = 100;
             Ok(())
         })
         .expect("typed SYSTEMTIME write");
@@ -771,16 +763,16 @@ mod kernel32_lane_tests {
 
         // Odd guest address: the helper must stage into an aligned host
         // buffer and produce identical bytes.
-        let mut staged_engine = test_engine();
-        with_typed_write::<SystemTime, _, _>(&mut staged_engine, 0x9501, |st| {
-            st.w_year = 2026;
-            st.w_month = 7;
-            st.w_day_of_week = 4;
-            st.w_day = 9;
-            st.w_hour = 12;
-            st.w_minute = 30;
-            st.w_second = 45;
-            st.w_milliseconds = 100;
+        let mut staged_engine = test_engine_pages_only();
+        with_typed_write::<SystemTime, _, _>(&mut staged_engine, 0x9501, |system_time| {
+            system_time.w_year = 2026;
+            system_time.w_month = 7;
+            system_time.w_day_of_week = 4;
+            system_time.w_day = 9;
+            system_time.w_hour = 12;
+            system_time.w_minute = 30;
+            system_time.w_second = 45;
+            system_time.w_milliseconds = 100;
             Ok(())
         })
         .expect("staged SYSTEMTIME write");

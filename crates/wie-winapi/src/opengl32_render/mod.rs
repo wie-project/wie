@@ -375,7 +375,7 @@ impl GlCtx {
 }
 
 /// Top of the current matrix stack (mutable).
-fn current_matrix(ctx: &mut GlCtx) -> &mut Vec<Mat4> {
+fn current_matrix_stack(ctx: &mut GlCtx) -> &mut Vec<Mat4> {
     match ctx.matrix_mode {
         GL_PROJECTION => &mut ctx.projection_stack,
         GL_TEXTURE => &mut ctx.texture_stack,
@@ -384,7 +384,7 @@ fn current_matrix(ctx: &mut GlCtx) -> &mut Vec<Mat4> {
 }
 
 /// Top of the current matrix stack (shared).
-fn current_matrix_ref(ctx: &GlCtx) -> &[Mat4] {
+fn current_matrix_stack_ref(ctx: &GlCtx) -> &[Mat4] {
     match ctx.matrix_mode {
         GL_PROJECTION => &ctx.projection_stack,
         GL_TEXTURE => &ctx.texture_stack,
@@ -397,14 +397,14 @@ use crate::color::{pack_rgba_unit, unpack_rgba, unpack_rgba_unit};
 
 /// Pack RGBA (0..1) to `0xAARRGGBB` (rounded, clamped).
 #[must_use]
-fn pack_color(c: [f32; 4]) -> u32 {
-    pack_rgba_unit(c)
+fn pack_color(rgba: [f32; 4]) -> u32 {
+    pack_rgba_unit(rgba)
 }
 
 /// Unpack `0xAARRGGBB` to RGBA (0..1).
 #[must_use]
-fn unpack_color(c: u32) -> [f32; 4] {
-    unpack_rgba_unit(c)
+fn unpack_color(packed: u32) -> [f32; 4] {
+    unpack_rgba_unit(packed)
 }
 // ── Transform + primitive emission ──────────────────────────────────────
 
@@ -428,8 +428,8 @@ pub(crate) struct GlClipVertex {
 /// current-value path; `gl_Position` + varyings out); otherwise the
 /// fixed-function modelview × projection transform applies.
 fn clip_vertex(ctx: &GlCtx, v: &GlVertex) -> GlClipVertex {
-    let (pos, color, u, v2, varyings) = if let Some(prog) = active_program(ctx) {
-        if let Some(vs) = &prog.vs {
+    let (pos, color, u, tex_v, varyings) = if let Some(prog) = active_program(ctx) {
+        if let Some(vertex_shader) = &prog.vs {
             let mv = ctx.modelview_stack.last().copied().unwrap_or(IDENTITY);
             let proj = ctx.projection_stack.last().copied().unwrap_or(IDENTITY);
             let exec = glsl_exec::ProgramExec {
@@ -438,7 +438,7 @@ fn clip_vertex(ctx: &GlCtx, v: &GlVertex) -> GlClipVertex {
             };
             let out = glsl_exec::run_vertex_shader(
                 &exec,
-                vs,
+                vertex_shader,
                 glsl_exec::VsInputs {
                     pos: v.pos,
                     color: v.color,
@@ -463,7 +463,7 @@ fn clip_vertex(ctx: &GlCtx, v: &GlVertex) -> GlClipVertex {
         pos,
         color,
         u,
-        v: v2,
+        v: tex_v,
         varyings,
     }
 }
@@ -480,8 +480,8 @@ fn ffp_clip(
     // GL applies the modelview FIRST, then the projection: `mat4_mul(a, b)`
     // composes "apply a then b" (the d3d9 row-vector convention the helpers
     // share), so the combined matrix is mv·proj, not proj·mv.
-    let combined = mat4_mul(&mv, &proj);
-    let pos = transform_point(v.pos, &combined);
+    let mvp = mat4_mul(&mv, &proj);
+    let pos = transform_point(v.pos, &mvp);
     let tc = transform_point(v.tex, &tex_m);
     (
         pos,
@@ -562,51 +562,51 @@ fn gl_clip_polygon_near(verts: &[GlClipVertex]) -> Vec<GlClipVertex> {
 }
 
 #[must_use]
-fn near_intersect(a: GlClipVertex, b: GlClipVertex) -> GlClipVertex {
-    let wa = a.pos[3];
-    let wb = b.pos[3];
-    let t = (wa - NEAR_CLIP_W) / (wa - wb);
-    let lerp = |x: f32, y: f32| x + (y - x) * t;
+fn near_intersect(edge_start: GlClipVertex, edge_end: GlClipVertex) -> GlClipVertex {
+    let wa = edge_start.pos[3];
+    let wb = edge_end.pos[3];
+    let edge_t = (wa - NEAR_CLIP_W) / (wa - wb);
+    let lerp = |x: f32, y: f32| x + (y - x) * edge_t;
     let mut varyings = [0.0_f32; glsl::MAX_VARYING_FLOATS];
     for (i, slot) in varyings.iter_mut().enumerate() {
-        let av = a.varyings.get(i).copied().unwrap_or(0.0);
-        let bv = b.varyings.get(i).copied().unwrap_or(0.0);
+        let av = edge_start.varyings.get(i).copied().unwrap_or(0.0);
+        let bv = edge_end.varyings.get(i).copied().unwrap_or(0.0);
         *slot = lerp(av, bv);
     }
     GlClipVertex {
         pos: [
-            lerp(a.pos[0], b.pos[0]),
-            lerp(a.pos[1], b.pos[1]),
-            lerp(a.pos[2], b.pos[2]),
+            lerp(edge_start.pos[0], edge_end.pos[0]),
+            lerp(edge_start.pos[1], edge_end.pos[1]),
+            lerp(edge_start.pos[2], edge_end.pos[2]),
             NEAR_CLIP_W,
         ],
-        color: lerp_color_packed(a.color, b.color, t),
-        u: lerp(a.u, b.u),
-        v: lerp(a.v, b.v),
+        color: lerp_color_packed(edge_start.color, edge_end.color, edge_t),
+        u: lerp(edge_start.u, edge_end.u),
+        v: lerp(edge_start.v, edge_end.v),
         varyings,
     }
 }
 
 /// Packed-color lerp for the clip edge.
 #[must_use]
-fn lerp_color_packed(a: u32, b: u32, t: f32) -> u32 {
+fn lerp_color_packed(color_a: u32, color_b: u32, frac: f32) -> u32 {
     let mix = |x: u8, y: u8| {
         let x = f32::from(x);
         let y = f32::from(y);
-        (x + (y - x) * t).round() as u8
+        (x + (y - x) * frac).round() as u8
     };
     let ch = |v: u32, shift: u32| u8::try_from((v >> shift) & 0xFF).unwrap_or(0);
-    let r = mix(ch(a, 16), ch(b, 16));
-    let g = mix(ch(a, 8), ch(b, 8));
-    let bl = mix(ch(a, 0), ch(b, 0));
-    let al = mix(ch(a, 24), ch(b, 24));
+    let r = mix(ch(color_a, 16), ch(color_b, 16));
+    let g = mix(ch(color_a, 8), ch(color_b, 8));
+    let bl = mix(ch(color_a, 0), ch(color_b, 0));
+    let al = mix(ch(color_a, 24), ch(color_b, 24));
     (u32::from(al) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(bl)
 }
 
 /// Map a clipped vertex to a screen vertex (viewport transform + varyings).
 #[must_use]
-fn gl_screen_from_clip(v: &GlClipVertex, vp: &Viewport) -> Option<raster::GlScreenVertex> {
-    let (x, y, z, w) = clip_to_viewport(v.pos, vp)?;
+fn gl_screen_from_clip(v: &GlClipVertex, viewport: &Viewport) -> Option<raster::GlScreenVertex> {
+    let (x, y, z, w) = clip_to_viewport(v.pos, viewport)?;
     Some(raster::GlScreenVertex {
         x,
         y,
@@ -626,15 +626,15 @@ fn draw_clip_vertices(ctx: &mut GlCtx, verts: &[GlClipVertex]) {
     if ctx.width == 0 || ctx.height == 0 || verts.is_empty() {
         return;
     }
-    let vp = gl_viewport_info(ctx);
-    if vp.width == 0 || vp.height == 0 {
+    let viewport = gl_viewport_info(ctx);
+    if viewport.width == 0 || viewport.height == 0 {
         return;
     }
     match verts.len() {
         1 => {
             if let Some(v) = verts.first()
                 && v.pos[3] > NEAR_CLIP_W
-                && let Some(s) = gl_screen_from_clip(v, &vp)
+                && let Some(s) = gl_screen_from_clip(v, &viewport)
             {
                 raster::rasterize_point(ctx, s);
             }
@@ -642,12 +642,12 @@ fn draw_clip_vertices(ctx: &mut GlCtx, verts: &[GlClipVertex]) {
         2 => {
             let clipped = gl_clip_polygon_near(verts);
             if clipped.len() == 2
-                && let (Some(sa), Some(sb)) = (
-                    gl_screen_from_clip(&clipped[0], &vp),
-                    gl_screen_from_clip(&clipped[1], &vp),
+                && let (Some(screen_a), Some(screen_b)) = (
+                    gl_screen_from_clip(&clipped[0], &viewport),
+                    gl_screen_from_clip(&clipped[1], &viewport),
                 )
             {
-                raster::rasterize_line(ctx, sa, sb);
+                raster::rasterize_line(ctx, screen_a, screen_b);
             }
         }
         _ => {
@@ -658,38 +658,38 @@ fn draw_clip_vertices(ctx: &mut GlCtx, verts: &[GlClipVertex]) {
             match ctx.polygon_mode {
                 GL_POINT => {
                     for v in &clipped {
-                        if let Some(s) = gl_screen_from_clip(v, &vp) {
+                        if let Some(s) = gl_screen_from_clip(v, &viewport) {
                             raster::rasterize_point(ctx, s);
                         }
                     }
                 }
                 GL_LINE => {
                     for pair in clipped.windows(2) {
-                        if let (Some(sa), Some(sb)) = (
-                            gl_screen_from_clip(&pair[0], &vp),
-                            gl_screen_from_clip(&pair[1], &vp),
+                        if let (Some(screen_a), Some(screen_b)) = (
+                            gl_screen_from_clip(&pair[0], &viewport),
+                            gl_screen_from_clip(&pair[1], &viewport),
                         ) {
-                            raster::rasterize_line(ctx, sa, sb);
+                            raster::rasterize_line(ctx, screen_a, screen_b);
                         }
                     }
                     if clipped.len() > 2
                         && let (Some(first_v), Some(last_v)) = (clipped.first(), clipped.last())
-                        && let (Some(sa), Some(sb)) = (
-                            gl_screen_from_clip(first_v, &vp),
-                            gl_screen_from_clip(last_v, &vp),
+                        && let (Some(screen_a), Some(screen_b)) = (
+                            gl_screen_from_clip(first_v, &viewport),
+                            gl_screen_from_clip(last_v, &viewport),
                         )
                     {
-                        raster::rasterize_line(ctx, sa, sb);
+                        raster::rasterize_line(ctx, screen_a, screen_b);
                     }
                 }
                 _ => {
                     for pair in clipped.get(1..).unwrap_or(&[]).windows(2) {
-                        if let (Some(sa), Some(sb), Some(sc)) = (
-                            gl_screen_from_clip(&first, &vp),
-                            gl_screen_from_clip(&pair[0], &vp),
-                            gl_screen_from_clip(&pair[1], &vp),
+                        if let (Some(screen_a), Some(screen_b), Some(screen_c)) = (
+                            gl_screen_from_clip(&first, &viewport),
+                            gl_screen_from_clip(&pair[0], &viewport),
+                            gl_screen_from_clip(&pair[1], &viewport),
                         ) {
-                            raster::rasterize_triangle(ctx, sa, sb, sc);
+                            raster::rasterize_triangle(ctx, screen_a, screen_b, screen_c);
                         }
                     }
                 }
@@ -772,7 +772,7 @@ pub(crate) fn gl_shade_model(ctx: &mut GlCtx, mode: u32) {
 /// core for `glEnd` (immediate mode) and the array draws. `GL_FLAT` shades
 /// the whole primitive with the first vertex's color.
 pub(super) fn draw_gl_vertices(ctx: &mut GlCtx, mode: u32, verts: &[GlVertex]) {
-    let clip: Vec<GlClipVertex> = if ctx.shade_model == GL_FLAT {
+    let clip_verts: Vec<GlClipVertex> = if ctx.shade_model == GL_FLAT {
         let first_color = verts.first().map_or([1.0; 4], |v| v.color);
         verts
             .iter()
@@ -789,43 +789,43 @@ pub(super) fn draw_gl_vertices(ctx: &mut GlCtx, mode: u32, verts: &[GlVertex]) {
     };
     match mode {
         GL_POINTS => {
-            for v in &clip {
+            for v in &clip_verts {
                 draw_clip_vertices(ctx, std::slice::from_ref(v));
             }
         }
         GL_LINES => {
-            for pair in clip.as_chunks::<2>().0 {
+            for pair in clip_verts.as_chunks::<2>().0 {
                 draw_clip_vertices(ctx, pair);
             }
         }
         GL_LINE_STRIP => {
-            for pair in clip.windows(2) {
+            for pair in clip_verts.windows(2) {
                 draw_clip_vertices(ctx, pair);
             }
         }
         GL_LINE_LOOP => {
-            for pair in clip.windows(2) {
+            for pair in clip_verts.windows(2) {
                 draw_clip_vertices(ctx, pair);
             }
-            if clip.len() >= 2
-                && let (Some(first), Some(last)) = (clip.first(), clip.last())
+            if clip_verts.len() >= 2
+                && let (Some(first), Some(last)) = (clip_verts.first(), clip_verts.last())
             {
                 draw_clip_vertices(ctx, &[*first, *last]);
             }
         }
         GL_TRIANGLES => {
-            for tri in clip.as_chunks::<3>().0 {
+            for tri in clip_verts.as_chunks::<3>().0 {
                 draw_clip_vertices(ctx, tri);
             }
         }
         GL_TRIANGLE_STRIP => {
-            for tri in clip.windows(3) {
+            for tri in clip_verts.windows(3) {
                 draw_clip_vertices(ctx, tri);
             }
         }
         GL_TRIANGLE_FAN | GL_POLYGON => {
-            for pair in clip.get(1..).unwrap_or(&[]).windows(2) {
-                if let Some(first) = clip.first()
+            for pair in clip_verts.get(1..).unwrap_or(&[]).windows(2) {
+                if let Some(first) = clip_verts.first()
                     && let (Some(b), Some(c)) = (pair.first(), pair.get(1))
                 {
                     draw_clip_vertices(ctx, &[*first, *b, *c]);
@@ -833,7 +833,7 @@ pub(super) fn draw_gl_vertices(ctx: &mut GlCtx, mode: u32, verts: &[GlVertex]) {
             }
         }
         GL_QUADS => {
-            for quad in clip.as_chunks::<4>().0 {
+            for quad in clip_verts.as_chunks::<4>().0 {
                 let [a, b, c, d] = *quad;
                 draw_clip_vertices(ctx, &[a, b, c]);
                 draw_clip_vertices(ctx, &[a, c, d]);
@@ -841,12 +841,12 @@ pub(super) fn draw_gl_vertices(ctx: &mut GlCtx, mode: u32, verts: &[GlVertex]) {
         }
         GL_QUAD_STRIP => {
             let mut i = 0_usize;
-            while i.saturating_add(3) < clip.len() {
+            while i.saturating_add(3) < clip_verts.len() {
                 if let (Some(a), Some(b), Some(c), Some(d)) = (
-                    clip.get(i),
-                    clip.get(i.saturating_add(1)),
-                    clip.get(i.saturating_add(3)),
-                    clip.get(i.saturating_add(2)),
+                    clip_verts.get(i),
+                    clip_verts.get(i.saturating_add(1)),
+                    clip_verts.get(i.saturating_add(3)),
+                    clip_verts.get(i.saturating_add(2)),
                 ) {
                     draw_clip_vertices(ctx, &[*a, *b, *c]);
                     draw_clip_vertices(ctx, &[*a, *c, *d]);
@@ -881,8 +881,8 @@ pub(crate) fn gl_color_ub(ctx: &mut GlCtx, r: u8, g: u8, b: u8, a: u8) {
     if !gl_capture(ctx, ListOp::ColorUb(r, g, b, a)) {
         return;
     }
-    let ch = |v: u8| f32::from(v) / 255.0;
-    ctx.current_color = [ch(r), ch(g), ch(b), ch(a)];
+    let to_unit = |v: u8| f32::from(v) / 255.0;
+    ctx.current_color = [to_unit(r), to_unit(g), to_unit(b), to_unit(a)];
 }
 
 pub(crate) fn gl_tex_coord(ctx: &mut GlCtx, s: f32, t: f32, r: f32, q: f32) {
@@ -896,8 +896,8 @@ pub(crate) fn gl_clear_color(ctx: &mut GlCtx, r: f32, g: f32, b: f32, a: f32) {
     ctx.clear_color = [r, g, b, a];
 }
 
-pub(crate) fn gl_clear_depth(ctx: &mut GlCtx, d: f32) {
-    ctx.clear_depth = d;
+pub(crate) fn gl_clear_depth(ctx: &mut GlCtx, depth: f32) {
+    ctx.clear_depth = depth;
 }
 
 pub(crate) fn gl_clear(ctx: &mut GlCtx, mask: u32) {
@@ -927,7 +927,7 @@ pub(crate) fn gl_load_identity(ctx: &mut GlCtx) {
     if !gl_capture(ctx, ListOp::LoadIdentity) {
         return;
     }
-    if let Some(top) = current_matrix(ctx).last_mut() {
+    if let Some(top) = current_matrix_stack(ctx).last_mut() {
         *top = IDENTITY;
     }
 }
@@ -936,7 +936,7 @@ pub(crate) fn gl_load_matrix(ctx: &mut GlCtx, m: &Mat4) {
     if !gl_capture(ctx, ListOp::LoadMatrix(*m)) {
         return;
     }
-    if let Some(top) = current_matrix(ctx).last_mut() {
+    if let Some(top) = current_matrix_stack(ctx).last_mut() {
         *top = *m;
     }
 }
@@ -945,7 +945,7 @@ pub(crate) fn gl_mult_matrix(ctx: &mut GlCtx, m: &Mat4) {
     if !gl_capture(ctx, ListOp::MultMatrix(*m)) {
         return;
     }
-    if let Some(top) = current_matrix(ctx).last_mut() {
+    if let Some(top) = current_matrix_stack(ctx).last_mut() {
         *top = mat4_mul(top, m);
     }
 }
@@ -989,13 +989,13 @@ pub(crate) fn gl_push_matrix(ctx: &mut GlCtx) {
     if !gl_capture(ctx, ListOp::PushMatrix) {
         return;
     }
-    let full = current_matrix_ref(ctx).len() >= MAX_MATRIX_DEPTH;
-    if full {
+    let is_full = current_matrix_stack_ref(ctx).len() >= MAX_MATRIX_DEPTH;
+    if is_full {
         ctx.set_error(GL_INVALID_OPERATION);
         return;
     }
-    if let Some(top) = current_matrix(ctx).last().copied() {
-        current_matrix(ctx).push(top);
+    if let Some(top) = current_matrix_stack(ctx).last().copied() {
+        current_matrix_stack(ctx).push(top);
     }
 }
 
@@ -1003,12 +1003,12 @@ pub(crate) fn gl_pop_matrix(ctx: &mut GlCtx) {
     if !gl_capture(ctx, ListOp::PopMatrix) {
         return;
     }
-    let single = current_matrix_ref(ctx).len() <= 1;
-    if single {
+    let is_single_entry = current_matrix_stack_ref(ctx).len() <= 1;
+    if is_single_entry {
         ctx.set_error(GL_INVALID_OPERATION);
         return;
     }
-    current_matrix(ctx).pop();
+    current_matrix_stack(ctx).pop();
 }
 
 pub(crate) fn gl_viewport(ctx: &mut GlCtx, x: i32, y: i32, w: i32, h: i32) {
@@ -1064,9 +1064,9 @@ pub(crate) fn gl_blend_func(ctx: &mut GlCtx, src: u32, dst: u32) {
 }
 
 #[must_use]
-fn is_blend_factor(f: u32) -> bool {
+fn is_blend_factor(factor: u32) -> bool {
     matches!(
-        f,
+        factor,
         GL_ZERO
             | GL_ONE
             | GL_SRC_COLOR
@@ -1135,8 +1135,8 @@ impl GlCtx {
     /// per-pixel linear scan in `texture2d`.
     fn rebuild_texture_index(&mut self) {
         self.texture_index.clear();
-        for (idx, t) in self.textures.iter().enumerate() {
-            self.texture_index.insert(t.id, idx);
+        for (idx, texture) in self.textures.iter().enumerate() {
+            self.texture_index.insert(texture.id, idx);
         }
     }
 }
@@ -1316,14 +1316,14 @@ pub(crate) fn gl_tex_image_2d(
         .saturating_mul(usize::try_from(width).unwrap_or(0));
     let alignment = usize::try_from(ctx.unpack_alignment).unwrap_or(4).max(1);
     let row_stride = row_bytes.div_ceil(alignment).saturating_mul(alignment);
-    let needed = row_stride.saturating_mul(usize::try_from(height).unwrap_or(0));
+    let bytes_needed = row_stride.saturating_mul(usize::try_from(height).unwrap_or(0));
     if let Some(bytes) = pixels
-        && bytes.len() < needed
+        && bytes.len() < bytes_needed
     {
         ctx.set_error(GL_INVALID_VALUE);
         return;
     }
-    let mut texels = Vec::with_capacity(needed);
+    let mut texels = Vec::with_capacity(bytes_needed);
     // GL uploads row 0 = the BOTTOM row; store top-down so the sampler and
     // the backbuffer agree.
     for stored_row in 0..height {
@@ -1332,7 +1332,7 @@ pub(crate) fn gl_tex_image_2d(
             .unwrap_or(0)
             .saturating_mul(row_stride);
         for col in 0..width {
-            let off = row_start.saturating_add(
+            let byte_offset = row_start.saturating_add(
                 usize::try_from(col)
                     .unwrap_or(0)
                     .saturating_mul(usize::try_from(bytes_per_pixel).unwrap_or(0)),
@@ -1340,22 +1340,22 @@ pub(crate) fn gl_tex_image_2d(
             let get = |i: usize| pixels.and_then(|b| b.get(i)).copied().unwrap_or(0);
             let (r, g, b, a) = match format {
                 GL_RGBA => (
-                    get(off),
-                    get(off.saturating_add(1)),
-                    get(off.saturating_add(2)),
-                    get(off.saturating_add(3)),
+                    get(byte_offset),
+                    get(byte_offset.saturating_add(1)),
+                    get(byte_offset.saturating_add(2)),
+                    get(byte_offset.saturating_add(3)),
                 ),
                 GL_RGB => (
-                    get(off),
-                    get(off.saturating_add(1)),
-                    get(off.saturating_add(2)),
+                    get(byte_offset),
+                    get(byte_offset.saturating_add(1)),
+                    get(byte_offset.saturating_add(2)),
                     255,
                 ),
                 GL_LUMINANCE => {
-                    let l = get(off);
-                    (l, l, l, 255)
+                    let luminance = get(byte_offset);
+                    (luminance, luminance, luminance, 255)
                 }
-                _ => (0, 0, 0, get(off)),
+                _ => (0, 0, 0, get(byte_offset)),
             };
             texels.push(
                 (u32::from(a) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
@@ -1474,7 +1474,7 @@ pub(crate) fn gl_read_pixels(
     }
     let fb_w = i32::try_from(ctx.width).unwrap_or(0);
     let fb_h = i32::try_from(ctx.height).unwrap_or(0);
-    let mut out = Vec::with_capacity(
+    let mut rgba_bytes = Vec::with_capacity(
         usize::try_from(width.saturating_mul(height))
             .unwrap_or(0)
             .saturating_mul(4),
@@ -1483,22 +1483,22 @@ pub(crate) fn gl_read_pixels(
         // GL y is from the bottom; the backbuffer is top-down.
         let src_row = fb_h.saturating_sub(y.saturating_add(row)).saturating_sub(1);
         for col in 0..width {
-            let sx = x.saturating_add(col);
-            let pixel = if sx >= 0 && sx < fb_w && src_row >= 0 && src_row < fb_h {
+            let src_x = x.saturating_add(col);
+            let pixel = if src_x >= 0 && src_x < fb_w && src_row >= 0 && src_row < fb_h {
                 let index = usize::try_from(src_row)
                     .unwrap_or(0)
                     .saturating_mul(usize::try_from(ctx.width).unwrap_or(0))
-                    .saturating_add(usize::try_from(sx).unwrap_or(0));
+                    .saturating_add(usize::try_from(src_x).unwrap_or(0));
                 ctx.backbuffer.get(index).copied().unwrap_or(0)
             } else {
                 0
             };
             // glReadPixels hands back RGBA byte order, which is the unpack
             // order directly.
-            out.extend_from_slice(&unpack_rgba(pixel));
+            rgba_bytes.extend_from_slice(&unpack_rgba(pixel));
         }
     }
-    out
+    rgba_bytes
 }
 
 /// Size the context's framebuffer (backbuffer + depth) to `width` × `height`,
@@ -1513,9 +1513,9 @@ pub(crate) fn gl_ensure_framebuffer(ctx: &mut GlCtx, width: u32, height: u32) {
     }
     ctx.width = width;
     ctx.height = height;
-    let needed = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
-    ctx.backbuffer = vec![0; needed];
-    ctx.depth = vec![ctx.clear_depth; needed];
+    let pixel_count = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
+    ctx.backbuffer = vec![0; pixel_count];
+    ctx.depth = vec![ctx.clear_depth; pixel_count];
 }
 
 /// Snapshot the rendered backbuffer as a 0RGB frame for the present path,
@@ -1550,24 +1550,24 @@ pub(crate) fn gl_frame_into(
         return false;
     }
     gl_ensure_framebuffer(ctx, surface_w, surface_h);
-    let fw = ctx.width;
-    let fh = ctx.height;
-    if fw == 0 || fh == 0 {
+    let framebuffer_w = ctx.width;
+    let framebuffer_h = ctx.height;
+    if framebuffer_w == 0 || framebuffer_h == 0 {
         return false;
     }
-    if fw == logical_w && fh == height {
+    if framebuffer_w == logical_w && framebuffer_h == height {
         // 1:1 — one NEON mask pass per row, straight into the padded stride.
         // This is the same conversion `mask_bgra_to_0rgb` does for the software
         // present path; the hand-rolled per-pixel scalar loop it replaces was
         // ~2 M bounds-checked iterations at 1080p.
-        let src_stride = usize::try_from(fw).unwrap_or(0);
+        let src_stride = usize::try_from(framebuffer_w).unwrap_or(0);
         let dst_stride = usize::try_from(padded_w).unwrap_or(0);
-        let width = usize::try_from(logical_w).unwrap_or(0);
+        let row_len = usize::try_from(logical_w).unwrap_or(0);
         for y in 0..usize::try_from(height).unwrap_or(0) {
             let (Some(src_row), Some(dst_row)) = (
                 ctx.backbuffer
-                    .get(y * src_stride..(y * src_stride).saturating_add(width)),
-                dst.get_mut(y * dst_stride..(y * dst_stride).saturating_add(width)),
+                    .get(y * src_stride..(y * src_stride).saturating_add(row_len)),
+                dst.get_mut(y * dst_stride..(y * dst_stride).saturating_add(row_len)),
             ) else {
                 continue;
             };
@@ -1582,8 +1582,8 @@ pub(crate) fn gl_frame_into(
             dst,
             padded_w,
             &ctx.backbuffer,
-            fw,
-            fh,
+            framebuffer_w,
+            framebuffer_h,
             logical_w,
             height,
         );

@@ -260,13 +260,13 @@ pub fn clip_to_viewport(c: [f32; 4], vp: &Viewport) -> Option<(f32, f32, f32, f3
     if w <= 0.0 {
         return None;
     }
-    let nx = c[0] / w;
-    let ny = c[1] / w;
-    let nz = c[2] / w;
-    let sx = vp.x as f32 + (nx + 1.0) * 0.5 * vp.width as f32;
-    let sy = vp.y as f32 + (1.0 - ny) * 0.5 * vp.height as f32;
-    let sz = vp.min_z + (nz.clamp(-1.0, 1.0) + 1.0) * 0.5 * (vp.max_z - vp.min_z);
-    Some((sx, sy, sz, w))
+    let ndc_x = c[0] / w;
+    let ndc_y = c[1] / w;
+    let ndc_z = c[2] / w;
+    let screen_x = vp.x as f32 + (ndc_x + 1.0) * 0.5 * vp.width as f32;
+    let screen_y = vp.y as f32 + (1.0 - ndc_y) * 0.5 * vp.height as f32;
+    let screen_z = vp.min_z + (ndc_z.clamp(-1.0, 1.0) + 1.0) * 0.5 * (vp.max_z - vp.min_z);
+    Some((screen_x, screen_y, screen_z, w))
 }
 
 /// Map a clip-space vertex to screen pixels only (the x/y of
@@ -335,9 +335,9 @@ pub fn clip_polygon_near(vertices: &[ClipVertex]) -> Vec<ClipVertex> {
 /// (`w = NEAR_CLIP_W`), carrying every attribute with the same parameter.
 #[must_use]
 fn near_intersect(a: ClipVertex, b: ClipVertex) -> ClipVertex {
-    let wa = a.pos[3];
-    let wb = b.pos[3];
-    let t = (wa - NEAR_CLIP_W) / (wa - wb);
+    let start_w = a.pos[3];
+    let end_w = b.pos[3];
+    let t = (start_w - NEAR_CLIP_W) / (start_w - end_w);
     let pos = [
         a.pos[0] + (b.pos[0] - a.pos[0]) * t,
         a.pos[1] + (b.pos[1] - a.pos[1]) * t,

@@ -31,6 +31,10 @@ pub struct IcedCpu {
     rip_trace_i: usize,
     rip_trace_n: usize,
     iced_steps: u64,
+    /// Process-wide "leave guest code" request the run loop polls at its
+    /// interrupt checkpoint (see [`crate::StopSignal`]). `None` until the
+    /// runtime installs it.
+    stop_signal: Option<crate::StopSignal>,
 }
 
 /// `WIE_ICED_REGS=1` with `WIE_REGS_RIPS=<file>` (one hex rip per line) dumps
@@ -73,6 +77,7 @@ impl IcedCpu {
             rip_trace_i: 0,
             rip_trace_n: 0,
             iced_steps: 0,
+            stop_signal: None,
         }
     }
 
@@ -87,6 +92,7 @@ impl IcedCpu {
             rip_trace_i: 0,
             rip_trace_n: 0,
             iced_steps: 0,
+            stop_signal: None,
         }
     }
 
@@ -102,6 +108,7 @@ impl IcedCpu {
             rip_trace_i: 0,
             rip_trace_n: 0,
             iced_steps: 0,
+            stop_signal: None,
         }
     }
 
@@ -316,6 +323,10 @@ impl CpuEngine for IcedCpu {
         Ok(())
     }
 
+    fn install_stop_signal(&mut self, stop_signal: crate::StopSignal) {
+        self.stop_signal = Some(stop_signal);
+    }
+
     fn run_until_stop(
         &mut self,
         begin: u64,
@@ -329,7 +340,20 @@ impl CpuEngine for IcedCpu {
         let budget = if count == 0 { 100_000_000_usize } else { count };
 
         let mut executed = 0_usize;
+        // Interrupt checkpoint (see `crate::StopSignal`): one counter compare
+        // per instruction, one atomic load per `STOP_POLL_INSNS`.
+        let mut poll_at = crate::STOP_POLL_INSNS;
         while executed < budget {
+            if executed >= poll_at {
+                poll_at = executed.saturating_add(crate::STOP_POLL_INSNS);
+                if self
+                    .stop_signal
+                    .as_ref()
+                    .is_some_and(crate::StopSignal::is_requested)
+                {
+                    break;
+                }
+            }
             if until != 0 && self.regs.rip == until {
                 break;
             }

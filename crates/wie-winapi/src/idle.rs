@@ -79,8 +79,8 @@ pub fn idle_sleep_cap_ms() -> u64 {
 /// Duration for `Sleep(requested_ms)` under park policy (after cap).
 #[must_use]
 pub fn sleep_park_duration(requested_ms: u64) -> Duration {
-    let ms = requested_ms.min(idle_sleep_cap_ms());
-    Duration::from_millis(ms)
+    let sleep_ms = requested_ms.min(idle_sleep_cap_ms());
+    Duration::from_millis(sleep_ms)
 }
 
 /// Park the host thread for a Sleep request when policy allows.
@@ -143,8 +143,8 @@ mod tests {
 
     #[test]
     fn sleep_park_duration_respects_cap_helper() {
-        let d = sleep_park_duration(u64::MAX);
-        assert!(d <= Duration::from_millis(idle_sleep_cap_ms()));
+        let park_duration = sleep_park_duration(u64::MAX);
+        assert!(park_duration <= Duration::from_millis(idle_sleep_cap_ms()));
     }
 
     #[test]

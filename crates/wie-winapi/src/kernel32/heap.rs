@@ -1,7 +1,8 @@
 use super::{
     Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, GlobalAtomRecord, HEAP_SIZE_FAILURE,
     HEAP_ZERO_MEMORY, HandlerContext, Result, WinApiHandlerResult, allocate_fake_heap_block,
-    read_ansi_string_from_cpu, ret_bool_true, ret_u64,
+    read_ansi_string_from_cpu, read_guest_utf16_lossy, ret_bool_true, ret_u64,
+    write_guest_utf16_units,
 };
 
 /// Handles `KERNEL32.dll!HeapAlloc`.
@@ -51,13 +52,13 @@ pub fn handle_heap_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let _flags = ctx.engine.read_rdx()?;
     let memory = ctx.engine.read_r8()?;
 
-    let ok = if memory == 0 {
+    let freed = if memory == 0 {
         true
     } else {
         let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
         heap.free_coherent(ctx.engine, memory)
     };
-    let return_value = if ok {
+    let return_value = if freed {
         1
     } else {
         ctx.state.process.last_error = ERROR_INVALID_HANDLE;
@@ -125,6 +126,23 @@ pub fn handle_heap_create(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
     ctx.finish(process_heap_handle)
 }
+/// Handles `KERNEL32.dll!HeapDestroy`.
+///
+/// `HeapCreate` answers with the one process-heap handle (WIE has a single
+/// guest heap), so a destroy cannot free anything without taking the process
+/// heap with it. The handle is validated and the release is a no-op — which is
+/// what a CRT that creates a scratch heap around one allocation observes.
+pub fn handle_heap_destroy(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let heap_handle = ctx.engine.read_rcx()?;
+    if heap_handle == 0 {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    }
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(1)
+}
+
 /// Handles `KERNEL32.dll!HeapSetInformation`.
 pub fn handle_heap_set_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -222,9 +240,9 @@ pub fn handle_global_memory_status_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
     }
     // Read dwLength from guest (caller must set it); we fill the rest.
     let length = {
-        let mut b = [0_u8; 4];
-        engine.mem_read(ptr, &mut b)?;
-        u32::from_le_bytes(b)
+        let mut length_bytes = [0_u8; 4];
+        engine.mem_read(ptr, &mut length_bytes)?;
+        u32::from_le_bytes(length_bytes)
     };
     if length < 64 {
         return ret_u64(engine, 0, "GlobalMemoryStatusEx");
@@ -429,6 +447,84 @@ pub fn handle_global_size(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
     ctx.finish(return_value)
 }
+/// Handles `KERNEL32.dll!GlobalFlags` — the `GMEM_*` status word for a block.
+///
+/// Only `GMEM_LOCKCOUNT` (`0x00FF`) is meaningful for WIE's fixed heap: handles
+/// are direct pointers with no movable-block machinery, so a live block reports
+/// a lock count of 1 (the always-locked state `GlobalLock`'s liveness check
+/// models) and a dead one reports 0. `GMEM_DISCARDABLE` (`0x0100`) and
+/// `GMEM_DISCARDED` (`0x4000`) are never set.
+pub fn handle_global_flags(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let memory = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for GlobalFlags")?;
+
+    let is_live = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_live(memory);
+    let lock_count = if is_live { 1_u64 } else { 0 };
+
+    ctx.finish(lock_count)
+}
+/// Handles `KERNEL32.dll!GlobalReAlloc` — `(hMem, dwBytes, uFlags)`.
+///
+/// The block is reallocated in place through the guest heap and freed when
+/// `dwBytes` is 0, mirroring `HeapReAlloc`; `GMEM_ZEROINIT` (`0x40`) zeroes the
+/// grown tail. WIE's heap has no movable blocks, so `GMEM_MOVEABLE` cannot fail
+/// to move and is otherwise ignored — the returned handle is always a usable
+/// pointer, which is what every caller does with it.
+pub fn handle_global_realloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const GMEM_ZEROINIT: u64 = 0x0040;
+
+    let memory = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for GlobalReAlloc")?;
+    let new_size = ctx
+        .engine
+        .read_rdx()
+        .context("failed to read RDX for GlobalReAlloc")?;
+    let flags = ctx
+        .engine
+        .read_r8()
+        .context("failed to read R8 for GlobalReAlloc")?;
+
+    let return_value = if memory == 0 {
+        0
+    } else if new_size == 0 {
+        let freed = ctx
+            .heap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free_coherent(ctx.engine, memory);
+        // GlobalReAlloc(ptr, 0, _) frees and reports the original handle as
+        // the failure value only when the free failed.
+        if freed { 0 } else { memory }
+    } else {
+        let (new_addr, zero_tail) = {
+            let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+            let old_size = heap.size_of(memory).unwrap_or(0);
+            let (new_addr, _) = heap.realloc_coherent(ctx.engine, memory, new_size)?;
+            let zero_tail = ((flags & GMEM_ZEROINIT) != 0 && new_addr != 0 && new_size > old_size)
+                .then(|| (new_addr.wrapping_add(old_size), new_size - old_size));
+            (new_addr, zero_tail)
+        };
+        if let Some((start, tail_len)) = zero_tail {
+            let len = usize::try_from(tail_len).unwrap_or(0);
+            if len > 0 && !ctx.engine.mem_fill(start, 0, len) {
+                let zeros = vec![0_u8; len];
+                ctx.engine.mem_write(start, &zeros)?;
+            }
+        }
+        // A failed realloc reports the original handle, which is still live.
+        if new_addr == 0 { memory } else { new_addr }
+    };
+
+    ctx.finish(return_value)
+}
 /// Handles `KERNEL32.dll!GlobalAddAtomA`.
 pub fn handle_global_add_atom_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -444,10 +540,7 @@ pub fn handle_global_add_atom_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         let name = read_ansi_string_from_cpu(engine, name_va, 255)
             .context("failed to read GlobalAddAtomA name")?;
 
-        if name.is_empty() {
-            state.process.last_error = ERROR_INVALID_PARAMETER;
-            0
-        } else if let Some(existing) = state
+        if let Some(existing) = state
             .window_state()
             .global_atoms
             .iter()
@@ -511,6 +604,124 @@ pub fn handle_global_delete_atom(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     ctx.finish(return_value)
 }
 
+/// Handles `KERNEL32.dll!GlobalAddAtomW`.
+///
+/// Same table as [`handle_global_add_atom_a`]: one atom namespace, so an atom
+/// added as ANSI resolves by its wide name too.
+pub fn handle_global_add_atom_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let name_va = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for GlobalAddAtomW")?;
+    if name_va == 0 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let name = read_guest_utf16_lossy(ctx.engine, name_va, 255)
+        .context("failed to read GlobalAddAtomW name")?;
+    let atom = add_atom(ctx.state, name).context("GlobalAddAtomW")?;
+    ctx.finish(atom)
+}
+
+/// Handles `KERNEL32.dll!AddAtomW` — the per-process atom table.
+///
+/// WIE keeps a single atom table: local and global atoms are the same objects
+/// to every guest in the suite, and one table keeps `GetAtomNameW` total.
+pub fn handle_add_atom_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let name_va = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for AddAtomW")?;
+    if name_va == 0 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let name =
+        read_guest_utf16_lossy(ctx.engine, name_va, 255).context("failed to read AddAtomW name")?;
+    let atom = add_atom(ctx.state, name).context("AddAtomW")?;
+    ctx.finish(atom)
+}
+
+/// Handles `KERNEL32.dll!GetAtomNameW(ATOM nAtom, LPWSTR lpBuffer, int nSize)`.
+///
+/// Writes `nSize - 1` units plus a terminator and returns the full name length,
+/// or 0 with `ERROR_INVALID_PARAMETER` for an unknown atom.
+pub fn handle_get_atom_name_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let atom_raw = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for GetAtomNameW")?;
+    let buffer = ctx
+        .engine
+        .read_rdx()
+        .context("failed to read RDX for GetAtomNameW")?;
+    let size = ctx
+        .engine
+        .read_r8()
+        .context("failed to read R8 for GetAtomNameW")?;
+
+    let atom = u16::try_from(atom_raw & u64::from(u16::MAX))
+        .context("GetAtomNameW atom does not fit u16")?;
+    let name = ctx
+        .state
+        .window_state()
+        .global_atoms
+        .iter()
+        .find(|record| record.atom == atom)
+        .map(|record| record.name.clone());
+
+    let Some(name) = name else {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    };
+
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let capacity = usize::try_from(size)
+        .unwrap_or(0)
+        .saturating_sub(1)
+        .min(units.len());
+    let mut out = units.get(..capacity).unwrap_or(&[]).to_vec();
+    out.push(0);
+    if buffer != 0 {
+        write_guest_utf16_units(ctx.engine, buffer, &out)
+            .context("failed to write GetAtomNameW buffer")?;
+    }
+    ctx.state.process.last_error = 0;
+    let full_len = u64::try_from(units.len()).context("atom name length exceeds a u64")?;
+    ctx.finish(full_len)
+}
+
+/// Register `name` in the shared atom table, returning its atom.
+///
+/// Re-adding an existing name returns the existing atom, as Windows does. The
+/// empty string is a valid atom name (`uxtheme` uses one to tag a window with
+/// the default theme), so only a NULL pointer is an error, which the callers
+/// check before calling here.
+fn add_atom(state: &mut super::WinApiState, name: String) -> Result<u64> {
+    if let Some(existing) = state
+        .window_state()
+        .global_atoms
+        .iter()
+        .find(|record| record.name.eq_ignore_ascii_case(&name))
+        .cloned()
+    {
+        state.process.last_error = 0;
+        return Ok(u64::from(existing.atom));
+    }
+    let atom = state.window_state().next_global_atom;
+    state.window_state().next_global_atom = state
+        .window_state()
+        .next_global_atom
+        .checked_add(1)
+        .context("atom identifier overflow")?;
+    state
+        .window_state()
+        .global_atoms
+        .push(GlobalAtomRecord { atom, name });
+    state.process.last_error = 0;
+    Ok(u64::from(atom))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -522,6 +733,7 @@ pub fn handle_global_delete_atom(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 mod tests {
     use super::*;
     use crate::sync_obj::SyncState;
+    use crate::test_support::{test_engine, test_environment_with_process_heap, test_state};
     use crate::vfs::VolumeConfig;
     use crate::{
         FileHandle, FindFileHandle, GuestHeap, GuestStdinMode, HeapState, KernelState,
@@ -533,106 +745,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
 
-    const STACK_VA: u64 = 0x100_0000;
-    const STACK_SIZE: usize = 0x1_0000;
     const STACK_TOP: u64 = 0x100_FF00;
-
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, STACK_SIZE, RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
-
-    fn test_state() -> WinApiState {
-        WinApiState {
-            display: crate::DisplayMetrics::default(),
-            heap_state: HeapState {
-                heap: std::sync::Arc::new(std::sync::Mutex::new(
-                    crate::guest_heap::GuestHeap::new(0x2000, 0x10000),
-                )),
-                next_fls_index: 0,
-                fls_slots: Vec::new(),
-                guest_fls_table_va: 0,
-            },
-            file_io: crate::FileIoState {
-                executable_file_size: 0,
-                executable_file_bytes: std::sync::Arc::new(Vec::new()),
-                version_blocks: ahash::HashMap::default(),
-                executable_file_cursor: 0,
-                next_find_handle: FindFileHandle::from(0),
-                find_handles: Vec::new(),
-                host_file_mounts: Vec::new(),
-                virtual_files: Vec::new(),
-                open_files: HashMap::new(),
-                next_file_handle: FileHandle::from(0),
-                next_resource_handle: ResourceHandle::from(0),
-                resources: Vec::new(),
-                current_directory_wide: Vec::new(),
-                bottle_root: None,
-                volumes: VolumeConfig::default(),
-                guest_file_data_next: 0,
-                guest_io: None,
-                stdin_bytes: Vec::new(),
-                stdin_cursor: 0,
-                stdin_mode: GuestStdinMode::InjectOnly,
-                ucrt_files: HashMap::new(),
-                ucrt_next_file_va: 0x0000_0000_6900_0000,
-                cached_streams: HashMap::new(),
-            },
-            process: ProcessState {
-                last_error: 0,
-                next_registry_key_handle: RegistryKeyHandle::from(0),
-                registry_keys: Vec::new(),
-                main_module_file_name: String::new(),
-                main_module_path: String::new(),
-                main_module_host_dir: None,
-                error_mode: 0,
-                suspended_threads: HashMap::new(),
-                environment: crate::DEFAULT_ENVIRONMENT
-                    .iter()
-                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                    .collect(),
-                main_module_dialogs: Vec::new(),
-                main_module_menus: Vec::new(),
-                main_module_strings: Vec::new(),
-                main_module_accelerators: Vec::new(),
-            },
-            kernel: KernelState {
-                threads: ThreadState::primary(),
-                sync: SyncState::new(),
-                seh_pending: HashMap::new(),
-            },
-            dll_states: crate::DllStateMap::new(),
-            message_queue: std::sync::Arc::new(std::sync::Mutex::new(
-                crate::present::MessageQueue::default(),
-            )),
-            module_state: ModuleState {
-                loaded_modules: HashMap::new(),
-                import_resolver: None,
-                get_proc_address_cache: HashMap::new(),
-                next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
-                host_exports: ahash::HashMap::new(),
-            },
-        }
-    }
-
-    fn test_environment() -> WinApiEnvironment {
-        WinApiEnvironment {
-            image_base: 0,
-            command_line_a_ptr: 0,
-            command_line_w_ptr: 0,
-            environment_strings_w_ptr: 0,
-            module_file_name_a_ptr: 0,
-            module_file_name_w_ptr: 0,
-            process_heap_handle: 1,
-        }
-    }
 
     fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
         cpu.write_rcx(rcx).ok();
@@ -660,9 +773,12 @@ mod tests {
             .mem_write(0x2000, &0x2000_u64.to_le_bytes())
             .expect("write heap bump cursor");
         write_regs(engine, 0, size, 0, 0);
-        let result =
-            handle_local_alloc(&mut HandlerContext::new(engine, test_environment(), state))
-                .expect("LocalAlloc should succeed");
+        let result = handle_local_alloc(&mut HandlerContext::new(
+            engine,
+            test_environment_with_process_heap(),
+            state,
+        ))
+        .expect("LocalAlloc should succeed");
         result.return_value
     }
 
@@ -677,7 +793,7 @@ mod tests {
         write_regs(&mut engine, handle, 0, 0, 0);
         let result = handle_local_lock(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("LocalLock should succeed");
@@ -687,7 +803,7 @@ mod tests {
         write_regs(&mut engine, handle, 0, 0, 0);
         let result = handle_local_unlock(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("LocalUnlock should succeed");
@@ -702,7 +818,7 @@ mod tests {
         write_regs(&mut engine, 0, 0, 0, 0);
         let result = handle_local_lock(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("LocalLock should succeed");
@@ -720,7 +836,7 @@ mod tests {
         write_regs(&mut engine, handle, 0, 0, 0);
         handle_local_free(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("LocalFree should succeed");
@@ -728,7 +844,7 @@ mod tests {
         write_regs(&mut engine, handle, 0, 0, 0);
         let result = handle_local_lock(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("LocalLock should succeed");
@@ -743,7 +859,7 @@ mod tests {
         write_regs(&mut engine, 0xdead_beef, 0, 0, 0);
         let result = handle_local_unlock(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("LocalUnlock should succeed");
@@ -764,7 +880,7 @@ mod tests {
         write_regs(&mut engine, handle, 0, 0, 0);
         let locked = handle_local_lock(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("LocalLock should succeed")
@@ -775,7 +891,7 @@ mod tests {
         write_regs(&mut engine, handle, 0, 0, 0);
         let unlocked = handle_local_unlock(&mut HandlerContext::new(
             &mut engine,
-            test_environment(),
+            test_environment_with_process_heap(),
             &mut state,
         ))
         .expect("LocalUnlock should succeed")

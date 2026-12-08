@@ -72,8 +72,8 @@ fn depth_test_hides_occluded_triangle() {
     gl_clear_color(&mut ctx, 0.0, 0.0, 0.0, 1.0);
     gl_clear(&mut ctx, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     gl_enable(&mut ctx, GL_DEPTH_TEST);
-    let tri = |ctx: &mut GlCtx, z: f32, c: [f32; 4]| {
-        gl_color(ctx, c[0], c[1], c[2], c[3]);
+    let tri = |ctx: &mut GlCtx, z: f32, color: [f32; 4]| {
+        gl_color(ctx, color[0], color[1], color[2], color[3]);
         gl_begin(ctx, GL_TRIANGLES);
         gl_vertex(ctx, -1.0, -1.0, z, 1.0);
         gl_vertex(ctx, 1.0, -1.0, z, 1.0);
@@ -88,14 +88,14 @@ fn depth_test_hides_occluded_triangle() {
         0xFF_00_FF_00,
         "far triangle must fail GL_LESS"
     );
-    let d = ctx
+    let depth = ctx
         .depth
         .get(16_usize.saturating_mul(32).saturating_add(16))
         .copied()
         .unwrap_or(-1.0);
     assert!(
-        (d - 0.1).abs() < 1.0e-6,
-        "depth holds the near value, got {d}"
+        (depth - 0.1).abs() < 1.0e-6,
+        "depth holds the near value, got {depth}"
     );
 }
 
@@ -303,18 +303,18 @@ impl FakeGuest {
         }
     }
 
-    fn read(&self, va: u64, buf: &mut [u8]) -> bool {
+    fn read(&self, va: u64, dst: &mut [u8]) -> bool {
         let start = usize::try_from(va).unwrap_or(usize::MAX);
-        let end = start.saturating_add(buf.len());
+        let end = start.saturating_add(dst.len());
         let Some(slice) = self.mem.get(start..end) else {
             return false;
         };
-        buf.copy_from_slice(slice);
+        dst.copy_from_slice(slice);
         true
     }
 }
 
-fn f32s(values: &[f32]) -> Vec<u8> {
+fn f32_le_bytes(values: &[f32]) -> Vec<u8> {
     let mut out = Vec::new();
     for v in values {
         out.extend_from_slice(&v.to_le_bytes());
@@ -322,7 +322,7 @@ fn f32s(values: &[f32]) -> Vec<u8> {
     out
 }
 
-fn u16s(values: &[u16]) -> Vec<u8> {
+fn u16_le_bytes(values: &[u16]) -> Vec<u8> {
     let mut out = Vec::new();
     for v in values {
         out.extend_from_slice(&v.to_le_bytes());
@@ -338,7 +338,7 @@ fn draw_arrays_pulls_client_vertices() {
     gl_clear_color(&mut ctx, 0.0, 0.0, 0.0, 1.0);
     gl_clear(&mut ctx, GL_COLOR_BUFFER_BIT);
     gl_color(&mut ctx, 1.0, 1.0, 0.0, 1.0);
-    let guest = FakeGuest::new(&f32s(&[-0.5, 0.5, 0.5, 0.5, -0.5, -0.5]));
+    let guest = FakeGuest::new(&f32_le_bytes(&[-0.5, 0.5, 0.5, 0.5, -0.5, -0.5]));
     a::gl_vertex_pointer(&mut ctx, 2, a::GL_FLOAT, 0, 0);
     a::client_state(&mut ctx, a::GL_VERTEX_ARRAY, true);
     a::gl_draw_arrays(&mut ctx, GL_TRIANGLES, 0, 3, &mut |va, buf| {
@@ -366,8 +366,8 @@ fn draw_elements_uses_vbo_and_index_buffer() {
     gl_clear(&mut ctx, GL_COLOR_BUFFER_BIT);
     gl_color(&mut ctx, 0.0, 1.0, 1.0, 1.0);
     // Quad NDC (-0.5,-0.5)..(0.5,0.5) → screen (8,24),(24,24),(24,8),(8,8).
-    let vertices = f32s(&[-0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5]);
-    let indices = u16s(&[0, 1, 2, 0, 2, 3]);
+    let vertices = f32_le_bytes(&[-0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5]);
+    let indices = u16_le_bytes(&[0, 1, 2, 0, 2, 3]);
     // Data at nonzero guest VAs (0 is GL's NULL upload pointer).
     let mut mem = vec![0_u8; 64];
     mem.extend_from_slice(&vertices);
@@ -404,8 +404,12 @@ fn draw_elements_uses_vbo_and_index_buffer() {
     );
     assert_eq!(pixel(&ctx, 16, 16), 0xFF_00_FF_FF, "VBO quad center");
     assert_eq!(pixel(&ctx, 4, 28), 0xFF_00_00_00, "outside the VBO quad");
-    let (ab, eb) = a::buffer_bindings(&ctx);
-    assert_eq!((ab, eb), (1, 2), "bindings round-trip");
+    let (array_buffer_binding, element_buffer_binding) = a::buffer_bindings(&ctx);
+    assert_eq!(
+        (array_buffer_binding, element_buffer_binding),
+        (1, 2),
+        "bindings round-trip"
+    );
 }
 
 /// A compiled display list replays identically to the direct draw.
@@ -703,11 +707,11 @@ fn varying_interpolates_across_triangle() {
     gl_end(&mut ctx);
     // Centroid pixel (13,13), barycentric (80,88,88)/256 → uv = (108,148)/256
     // → r = 108, g = 148·255/256 = 147.4 → 147 (0x93); b = 0; a = 1.
-    let c = pixel(&ctx, 13, 13);
+    let centroid_pixel = pixel(&ctx, 13, 13);
     assert_eq!(
-        c & 0xFF_FF_FF_00,
+        centroid_pixel & 0xFF_FF_FF_00,
         0xFF_6C_93_00,
-        "centroid uv = barycentric mix (got 0x{c:08x})"
+        "centroid uv = barycentric mix (got 0x{centroid_pixel:08x})"
     );
     // Near the (0.25,0.25) vertex, both channels must be BELOW the centroid
     // (the uv gradient runs toward the clear-dark corner) and covered.
@@ -747,9 +751,9 @@ fn texture2d_in_fragment_shader_samples_texel() {
     glsl::gl_attach_shader(&mut ctx, prog, fs);
     glsl::gl_link_program(&mut ctx, prog);
     glsl::gl_use_program(&mut ctx, prog);
-    let loc = glsl::gl_get_uniform_location(&ctx, prog, "u_tex");
-    assert!(loc >= 0, "sampler uniform resolves");
-    glsl::gl_uniform_set(&mut ctx, loc, glsl::GlslVal::Sampler(0));
+    let uniform_location = glsl::gl_get_uniform_location(&ctx, prog, "u_tex");
+    assert!(uniform_location >= 0, "sampler uniform resolves");
+    glsl::gl_uniform_set(&mut ctx, uniform_location, glsl::GlslVal::Sampler(0));
     // Full-viewport quad; the FS samples (0.25,0.25) → bottom-left texel red.
     gl_begin(&mut ctx, GL_QUADS);
     gl_vertex(&mut ctx, -1.0, -1.0, 0.0, 1.0);
@@ -771,15 +775,15 @@ fn shader_compile_error_reports_log() {
     glsl::gl_shader_source(&mut ctx, vs, "void main() { gl_Position = gl_Vertex; }");
     glsl::gl_compile_shader(&mut ctx, vs);
     assert_eq!(glsl::gl_shader_compile_status(&ctx, vs), 1, "VS compiles");
-    let bad = glsl::gl_create_shader(&mut ctx, glsl::GL_FRAGMENT_SHADER);
-    glsl::gl_shader_source(&mut ctx, bad, "void main() { gl_FragColor = nope; }");
-    glsl::gl_compile_shader(&mut ctx, bad);
+    let bad_shader = glsl::gl_create_shader(&mut ctx, glsl::GL_FRAGMENT_SHADER);
+    glsl::gl_shader_source(&mut ctx, bad_shader, "void main() { gl_FragColor = nope; }");
+    glsl::gl_compile_shader(&mut ctx, bad_shader);
     assert_eq!(
-        glsl::gl_shader_compile_status(&ctx, bad),
+        glsl::gl_shader_compile_status(&ctx, bad_shader),
         0,
         "undeclared identifier fails compile"
     );
-    let log = glsl::gl_shader_info_log(&ctx, bad);
+    let log = glsl::gl_shader_info_log(&ctx, bad_shader);
     assert!(!log.is_empty(), "info log reports the error");
     assert!(
         log.contains("unknown identifier") || log.contains("line"),
@@ -812,13 +816,13 @@ fn uniform_matrix4fv_affects_position() {
     glsl::gl_attach_shader(&mut ctx, prog, fs);
     glsl::gl_link_program(&mut ctx, prog);
     glsl::gl_use_program(&mut ctx, prog);
-    let loc = glsl::gl_get_uniform_location(&ctx, prog, "u_mvp");
-    assert!(loc >= 0, "mvp uniform resolves");
+    let uniform_location = glsl::gl_get_uniform_location(&ctx, prog, "u_mvp");
+    assert!(uniform_location >= 0, "mvp uniform resolves");
     // Identity first: the triangle sits at the ortho center.
     let identity = [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
-    glsl::gl_uniform_set(&mut ctx, loc, glsl::GlslVal::Mat4(identity));
+    glsl::gl_uniform_set(&mut ctx, uniform_location, glsl::GlslVal::Mat4(identity));
     gl_begin(&mut ctx, GL_TRIANGLES);
     gl_vertex(&mut ctx, -0.5, 0.5, 0.0, 1.0);
     gl_vertex(&mut ctx, 0.5, 0.5, 0.0, 1.0);
@@ -834,7 +838,7 @@ fn uniform_matrix4fv_affects_position() {
     let translated = [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 1.0,
     ];
-    glsl::gl_uniform_set(&mut ctx, loc, glsl::GlslVal::Mat4(translated));
+    glsl::gl_uniform_set(&mut ctx, uniform_location, glsl::GlslVal::Mat4(translated));
     gl_begin(&mut ctx, GL_TRIANGLES);
     gl_vertex(&mut ctx, -0.5, 0.5, 0.0, 1.0);
     gl_vertex(&mut ctx, 0.5, 0.5, 0.0, 1.0);

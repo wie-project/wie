@@ -159,11 +159,11 @@ impl VadTable {
 
     /// Remove node by allocation base; returns the removed node.
     pub fn remove_base(&mut self, allocation_base: u64) -> Option<VadNode> {
-        let i = self
+        let node_index = self
             .nodes
             .iter()
             .position(|n| n.allocation_base == allocation_base)?;
-        Some(self.nodes.remove(i))
+        Some(self.nodes.remove(node_index))
     }
 
     /// True if `[base, base+size)` overlaps any VAD.
@@ -216,13 +216,13 @@ impl VadTable {
             return false;
         }
         let end = base.saturating_add(size);
-        let mut page = base >> super::backend::PAGE_SHIFT;
-        let last = end >> super::backend::PAGE_SHIFT;
-        while page < last {
-            if is_page_busy(page) {
+        let mut page_key = base >> super::backend::PAGE_SHIFT;
+        let last_page_key = end >> super::backend::PAGE_SHIFT;
+        while page_key < last_page_key {
+            if is_page_busy(page_key) {
                 return false;
             }
-            page = page.saturating_add(1);
+            page_key = page_key.saturating_add(1);
         }
         true
     }
@@ -230,24 +230,24 @@ impl VadTable {
 
 /// Round `x` down to multiple of `gran`.
 #[must_use]
-pub fn align_down(x: u64, gran: u64) -> u64 {
-    if gran == 0 {
-        return x;
+pub fn align_down(value: u64, granularity: u64) -> u64 {
+    if granularity == 0 {
+        return value;
     }
-    x / gran * gran
+    value / granularity * granularity
 }
 
 /// Round `x` up to multiple of `gran` (saturating).
 #[must_use]
-pub fn align_up(x: u64, gran: u64) -> u64 {
-    if gran == 0 {
-        return x;
+pub fn align_up(value: u64, granularity: u64) -> u64 {
+    if granularity == 0 {
+        return value;
     }
-    let rem = x % gran;
+    let rem = value % granularity;
     if rem == 0 {
-        x
+        value
     } else {
-        x.saturating_add(gran.saturating_sub(rem))
+        value.saturating_add(granularity.saturating_sub(rem))
     }
 }
 
@@ -273,10 +273,10 @@ pub fn win32_from_cpu_error(err: &CpuError) -> Option<u32> {
     match err {
         CpuError::Win32(code, _) => Some(*code),
         other => {
-            let s = other.to_string();
-            let rest = s.strip_prefix("win32(")?;
-            let (num, _) = rest.split_once(')')?;
-            num.parse().ok()
+            let rendered = other.to_string();
+            let after_prefix = rendered.strip_prefix("win32(")?;
+            let (digits, _) = after_prefix.split_once(')')?;
+            digits.parse().ok()
         }
     }
 }
@@ -288,39 +288,42 @@ mod tests {
 
     #[test]
     fn insert_and_find() {
-        let mut t = VadTable::new();
-        t.insert(VadNode {
-            allocation_base: 0x1_0000,
-            size: 0x1_0000,
-            allocation_protect: crate::mem::protect::PageProtect::ReadWrite,
-            mem_type: MemType::Private,
-            owns_host: true,
-        })
-        .expect("insert");
-        assert!(t.find(0x1_0800).is_some());
-        assert!(t.find(0x2_0000).is_none());
-    }
-
-    #[test]
-    fn overlap_rejected() {
-        let mut t = VadTable::new();
-        t.insert(VadNode {
-            allocation_base: 0x1_0000,
-            size: 0x2_0000,
-            allocation_protect: crate::mem::protect::PageProtect::ReadWrite,
-            mem_type: MemType::Private,
-            owns_host: true,
-        })
-        .expect("a");
-        assert!(
-            t.insert(VadNode {
-                allocation_base: 0x2_0000,
+        let mut table = VadTable::new();
+        table
+            .insert(VadNode {
+                allocation_base: 0x1_0000,
                 size: 0x1_0000,
                 allocation_protect: crate::mem::protect::PageProtect::ReadWrite,
                 mem_type: MemType::Private,
                 owns_host: true,
             })
-            .is_err()
+            .expect("insert");
+        assert!(table.find(0x1_0800).is_some());
+        assert!(table.find(0x2_0000).is_none());
+    }
+
+    #[test]
+    fn overlap_rejected() {
+        let mut table = VadTable::new();
+        table
+            .insert(VadNode {
+                allocation_base: 0x1_0000,
+                size: 0x2_0000,
+                allocation_protect: crate::mem::protect::PageProtect::ReadWrite,
+                mem_type: MemType::Private,
+                owns_host: true,
+            })
+            .expect("a");
+        assert!(
+            table
+                .insert(VadNode {
+                    allocation_base: 0x2_0000,
+                    size: 0x1_0000,
+                    allocation_protect: crate::mem::protect::PageProtect::ReadWrite,
+                    mem_type: MemType::Private,
+                    owns_host: true,
+                })
+                .is_err()
         );
     }
 
@@ -333,16 +336,17 @@ mod tests {
 
     #[test]
     fn find_free_skips_busy() {
-        let mut t = VadTable::new();
-        t.insert(VadNode {
-            allocation_base: 0x0000_0001_0000_0000,
-            size: 0x1_0000,
-            allocation_protect: crate::mem::protect::PageProtect::ReadWrite,
-            mem_type: MemType::Private,
-            owns_host: true,
-        })
-        .expect("insert");
-        let hole = t.find_free_region(0x1_0000, &|_| false).expect("hole");
+        let mut table = VadTable::new();
+        table
+            .insert(VadNode {
+                allocation_base: 0x0000_0001_0000_0000,
+                size: 0x1_0000,
+                allocation_protect: crate::mem::protect::PageProtect::ReadWrite,
+                mem_type: MemType::Private,
+                owns_host: true,
+            })
+            .expect("insert");
+        let hole = table.find_free_region(0x1_0000, &|_| false).expect("hole");
         assert!(hole >= 0x0000_0001_0001_0000);
     }
 }

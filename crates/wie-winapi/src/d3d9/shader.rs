@@ -7,8 +7,8 @@ use crate::guest_memory::{read_u32, write_u64 as write_guest_u64};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::texture::fill_com_vtable;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::kernel32::low_u32;
+use crate::win64_args::{ArgReg, read_arg};
 
 // ── shader objects ─────────────────────────────────────────────────────
 //
@@ -54,12 +54,12 @@ fn read_shader_bytecode(engine: &mut dyn wie_cpu::CpuEngine, bytecode_va: u64) -
             break;
         }
         if opcode == crate::d3d9_shader::D3DSIO_COMMENT {
-            let payload = usize::try_from(
+            let comment_token_count = usize::try_from(
                 (token & crate::d3d9_shader::COMMENTSIZE_FIELD_MASK)
                     >> crate::d3d9_shader::COMMENTSIZE_FIELD_SHIFT,
             )
             .context("comment payload too large")?;
-            for _ in 0..payload {
+            for _ in 0..comment_token_count {
                 if tokens.len() >= MAX_TOKENS {
                     anyhow::bail!("shader exceeds {MAX_TOKENS} tokens");
                 }
@@ -124,7 +124,7 @@ fn allocate_shader_object(
 /// malformed bytecode or shaders whose opcodes the interpreter cannot
 /// execute (`D3DERR_INVALIDCALL` — the full instruction set is not yet implemented).
 pub fn handle_create_pixel_shader(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    create_shader_impl(ctx, ShaderKind::Pixel, D3d9Iface::PixelShader9)
+    create_shader(ctx, ShaderKind::Pixel, D3d9Iface::PixelShader9)
 }
 
 /// Handles `IDirect3DDevice9::CreateVertexShader` (vtable slot 91).
@@ -133,14 +133,14 @@ pub fn handle_create_pixel_shader(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 /// executes; the advanced ops (`m4x4`/`dst`/`lit`/`pow`/… and all flow
 /// control) parse but are rejected with `D3DERR_INVALIDCALL` until L5.
 pub fn handle_create_vertex_shader(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    create_shader_impl(ctx, ShaderKind::Vertex, D3d9Iface::VertexShader9)
+    create_shader(ctx, ShaderKind::Vertex, D3d9Iface::VertexShader9)
 }
 
 /// Shared `CreatePixelShader`/`CreateVertexShader` body: `rcx` = this,
 /// `rdx` = bytecode, `r8` = output pointer. The parsed shader is stored and
 /// its `def*` constants seed the device constant banks for the shader's
 /// stage (see [`seed_constant_banks`]).
-fn create_shader_impl(
+fn create_shader(
     ctx: &mut HandlerContext<'_>,
     kind: ShaderKind,
     iface: D3d9Iface,
@@ -167,6 +167,10 @@ fn create_shader_impl(
                 if object == 0 {
                     D3DERR_INVALIDCALL
                 } else {
+                    // `WIE_D3D9=gpu` translates here, once per shader object;
+                    // the `cpu` default leaves `program` empty and pays nothing.
+                    let program = crate::d3d9::gpu_mode()
+                        .then(|| crate::gpu::d3d9::shader_program(&bytecode, &parsed));
                     state.d3d9().d3d9_shaders.insert(
                         object,
                         ShaderRecord {
@@ -174,6 +178,7 @@ fn create_shader_impl(
                             kind,
                             bytecode,
                             parsed,
+                            program,
                         },
                     );
                     seed_constant_banks(state, object, kind);

@@ -112,8 +112,8 @@ mod imp {
     pub(crate) fn is_tty() -> bool {
         // SAFETY: `isatty` reads only the fd number and never touches memory.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::isatty(libc::STDIN_FILENO) };
-        rc == 1
+        let libc_ret = unsafe { libc::isatty(libc::STDIN_FILENO) };
+        libc_ret == 1
     }
 
     /// Current terminal size as `(columns, rows)`.
@@ -131,8 +131,8 @@ mod imp {
         // SAFETY: `TIOCGWINSZ` writes exactly one `winsize` through the pointer,
         // which points at a live local for the duration of the call.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) };
-        if rc != 0 || size.ws_col == 0 || size.ws_row == 0 {
+        let libc_ret = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) };
+        if libc_ret != 0 || size.ws_col == 0 || size.ws_row == 0 {
             return (FALLBACK_COLUMNS, FALLBACK_ROWS);
         }
         (size.ws_col, size.ws_row)
@@ -167,8 +167,8 @@ mod imp {
         // SAFETY: `tcgetattr` fully initialises the struct on success; we only
         // call `assume_init` after checking the return code.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::tcgetattr(libc::STDIN_FILENO, raw.as_mut_ptr()) };
-        if rc != 0 {
+        let libc_ret = unsafe { libc::tcgetattr(libc::STDIN_FILENO, raw.as_mut_ptr()) };
+        if libc_ret != 0 {
             return None;
         }
         // SAFETY: `tcgetattr` returned success, so the struct is initialised.
@@ -182,8 +182,8 @@ mod imp {
         // SAFETY: `settings` points at a live, fully initialised `termios`;
         // `tcsetattr` copies from it and does not retain the pointer.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, settings) };
-        rc == 0
+        let libc_ret = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, settings) };
+        libc_ret == 0
     }
 
     /// Switch the host terminal into cbreak mode.
@@ -241,13 +241,22 @@ mod imp {
     ///
     /// Idempotent: safe to call from the exit hook after an explicit restore.
     pub(crate) fn restore_now() {
-        if !RAW_ACTIVE.swap(false, Ordering::SeqCst) {
+        if !RAW_ACTIVE.load(Ordering::SeqCst) {
             return;
         }
         // Clear the screen and show the cursor so no gameboard content
         // remains visible after the emulated process terminates.
         crate::console::host_term::write_stdout(b"\x1b[2J\x1b[H");
         crate::console::screen::set_cursor_visible(true);
+        leave_raw();
+    }
+
+    /// Restore the saved terminal attributes, leaving the screen as it is: the
+    /// guest keeps running and wants cooked input for a line read.
+    pub(crate) fn leave_raw() {
+        if !RAW_ACTIVE.swap(false, Ordering::SeqCst) {
+            return;
+        }
         let saved = match SAVED_TERMIOS.lock() {
             Ok(guard) => *guard,
             // A poisoned lock means a thread panicked mid-update; the snapshot
@@ -275,8 +284,8 @@ mod imp {
         // SAFETY: one-element array described by the count argument; `poll`
         // writes back only `revents` on the live local.
         #[expect(unsafe_code)]
-        let rc = unsafe { libc::poll(&raw mut fds, 1, timeout_ms) };
-        rc > 0 && (fds.revents & libc::POLLIN) != 0
+        let libc_ret = unsafe { libc::poll(&raw mut fds, 1, timeout_ms) };
+        libc_ret > 0 && (fds.revents & libc::POLLIN) != 0
     }
 
     /// Read whatever stdin has buffered, returning the byte count.
@@ -314,6 +323,7 @@ mod imp {
         false
     }
     pub(crate) fn restore_now() {}
+    pub(crate) fn leave_raw() {}
     pub(crate) fn poll_stdin_ready(_timeout_ms: i32) -> bool {
         false
     }
@@ -324,7 +334,9 @@ mod imp {
 
 // `poll_stdin_ready` / `read_stdin` are consumed by the Tier 2 input decoder.
 #[allow(unused_imports)]
-pub(crate) use imp::{enter_raw, is_tty, poll_stdin_ready, read_stdin, restore_now, window_size};
+pub(crate) use imp::{
+    enter_raw, is_tty, leave_raw, poll_stdin_ready, read_stdin, restore_now, window_size,
+};
 
 /// Take the pending-resize flag, clearing it.
 ///
@@ -457,7 +469,7 @@ fn profile_sigint_gate() -> bool {
     {
         return forced;
     }
-    *PROFILE_SIGINT_GATE.get_or_init(|| false)
+    *PROFILE_SIGINT_GATE.get_or_init(|| std::env::var_os("WIE_RUNTIME_PROFILE").is_some())
 }
 
 /// True when profiling is armed (`WIE_RUNTIME_PROFILE` or
@@ -487,16 +499,48 @@ pub(crate) fn raw_active() -> bool {
 
 /// Write bytes to host stdout, bypassing `std::io`'s buffer and lock.
 ///
-/// Shares [`crate::ucrt::write_all_fd`] so console output keeps a single write
+/// Shares [`write_all_fd`] so console output keeps a single write
 /// path: buffering here would reorder guest `printf` against cell rendering,
 /// and Rust's buffers are not flushed when the guest terminates the process.
 pub(crate) fn write_stdout(bytes: &[u8]) {
     #[cfg(unix)]
-    crate::ucrt::write_all_fd(libc::STDOUT_FILENO, bytes);
+    write_all_fd(libc::STDOUT_FILENO, bytes);
     #[cfg(not(unix))]
     {
         use std::io::Write;
         drop(std::io::stdout().write_all(bytes));
+    }
+}
+
+/// Write the full buffer to `fd`, retrying EINTR; give up on other errors.
+///
+/// Deliberately raw rather than `std::io::Stdout`: that would take a reentrant
+/// lock and buffer on every guest `fwrite`, and Rust's buffers are not flushed
+/// when the guest's `ExitProcess` terminates the host process, which would lose
+/// trailing output. This is the single console-write path for the crate.
+#[cfg(unix)]
+pub(crate) fn write_all_fd(fd: libc::c_int, bytes: &[u8]) {
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        let Some(chunk) = bytes.get(offset..) else {
+            break;
+        };
+        // SAFETY: `chunk` is a valid contiguous slice; write does not retain the pointer.
+        // Hot path: avoid `std::io` mutex on every guest `fwrite` to stdout/stderr.
+        #[expect(unsafe_code)]
+        let written =
+            unsafe { libc::write(fd, chunk.as_ptr().cast::<libc::c_void>(), chunk.len()) };
+        if written < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if written == 0 {
+            break;
+        }
+        offset = offset.saturating_add(usize::try_from(written).unwrap_or(0));
     }
 }
 

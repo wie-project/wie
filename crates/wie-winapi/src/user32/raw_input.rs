@@ -124,7 +124,7 @@ use super::{
     with_typed_write, write_guest_ansi_c_string, write_guest_bytes, write_guest_u32,
     write_guest_utf16_c_string,
 };
-use crate::gdi32::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, arg, read_arg};
 
 /// The guest-visible RawInput layouts and constants live with every other
 /// guest struct in `crate::guest_layout` (their const-assert drift tables and
@@ -674,16 +674,6 @@ fn registration_covers(device: &RawInputDevice, hwnd: u64, usage_page: u16, usag
         && (device.flags & RIDEV_PAGEONLY != 0 || device.usage == usage)
 }
 
-/// Read the 5th Win64 stack argument (`[RSP+0x28]` at handler entry), the slot
-/// the `cbSizeHeader` argument of `GetRawInputData` / `GetRawInputBuffer`
-/// arrives in.
-fn stack_arg5(engine: &mut dyn wie_cpu::CpuEngine) -> Result<u64> {
-    let rsp = engine.read_rsp()?;
-    let mut bytes = [0_u8; 8];
-    engine.mem_read(rsp.wrapping_add(0x28), &mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
 /// Low 32 bits of a Win64 register as a `u32` argument.
 fn arg_u32(value: u64, name: &str) -> Result<u32> {
     u32::try_from(value & u64::from(u32::MAX)).with_context(|| format!("{name} does not fit u32"))
@@ -964,13 +954,13 @@ pub enum RawMouseButton {
 }
 
 impl RawMouseButton {
-    /// The `RAWMOUSE.usButtonFlags` bit for a press (`down`) or release.
-    fn flag(self, down: bool) -> u16 {
+    /// The `RAWMOUSE.usButtonFlags` bit for a press (`is_down`) or release.
+    fn button_flag(self, is_down: bool) -> u16 {
         use crate::guest_layout::{
             RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
             RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
         };
-        match (self, down) {
+        match (self, is_down) {
             (Self::Left, true) => RI_MOUSE_LEFT_BUTTON_DOWN,
             (Self::Left, false) => RI_MOUSE_LEFT_BUTTON_UP,
             (Self::Right, true) => RI_MOUSE_RIGHT_BUTTON_DOWN,
@@ -1034,7 +1024,7 @@ impl RawMouseReport {
             Self::Movement { dx, dy } => (crate::guest_layout::MOUSE_MOVE_RELATIVE, 0, 0, dx, dy),
             Self::Button { button, down, x, y } => (
                 crate::guest_layout::MOUSE_MOVE_ABSOLUTE,
-                button.flag(down),
+                button.button_flag(down),
                 0,
                 x,
                 y,
@@ -1246,8 +1236,8 @@ pub(crate) fn dispatch_raw_input(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lowercase_name = name.to_ascii_lowercase();
+    match lowercase_name.as_str() {
         "registerrawinputdevices" => Ok(Some(handle_register_raw_input_devices(ctx)?)),
         "getregisteredrawinputdevices" => Ok(Some(handle_get_registered_raw_input_devices(ctx)?)),
         "getrawinputdevicelist" => Ok(Some(handle_get_raw_input_device_list(ctx)?)),
@@ -1518,7 +1508,7 @@ pub fn handle_get_raw_input_buffer(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let engine = &mut *ctx.engine;
     let data_va = read_arg(engine, ArgReg::Rcx, "GetRawInputBuffer")?;
     let size_va = read_arg(engine, ArgReg::Rdx, "GetRawInputBuffer")?;
-    let header_size = arg_u32(stack_arg5(engine)?, "cbSizeHeader")?;
+    let header_size = arg_u32(arg(engine, 4)?, "cbSizeHeader")?;
 
     if size_va == 0 || header_size != RAW_INPUT_HEADER_SIZE {
         ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
@@ -1591,7 +1581,7 @@ pub fn handle_get_raw_input_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     )?;
     let data_va = read_arg(engine, ArgReg::R8, "GetRawInputData")?;
     let size_va = read_arg(engine, ArgReg::R9, "GetRawInputData")?;
-    let header_size = arg_u32(stack_arg5(engine)?, "cbSizeHeader")?;
+    let header_size = arg_u32(arg(engine, 4)?, "cbSizeHeader")?;
 
     if raw_va == 0 || size_va == 0 || header_size != RAW_INPUT_HEADER_SIZE {
         ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
@@ -1646,14 +1636,14 @@ pub fn handle_get_raw_input_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         return ctx.finish(u64::from(u32::MAX));
     }
 
-    let copy = usize::try_from(needed).unwrap_or(0);
+    let copy_len = usize::try_from(needed).unwrap_or(0);
     let bytes = match delivered {
         Some(record) => record
             .bytes
-            .get(..copy)
+            .get(..copy_len)
             .map_or_else(Vec::new, <[u8]>::to_vec),
         None => {
-            let mut bytes = vec![0_u8; copy];
+            let mut bytes = vec![0_u8; copy_len];
             read_guest_bytes(engine, raw_va, &mut bytes)
                 .context("failed to read the GetRawInputData record")?;
             bytes

@@ -670,15 +670,8 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::guest_memory::{with_typed_read, with_typed_write};
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
-
-    /// Minimal engine with mapped guest memory for view round-trips.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Read the raw guest bytes at `va` (bypasses the typed views).
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
@@ -695,14 +688,14 @@ mod tests {
 
     #[test]
     fn text_metric_a_write_places_flags_at_44_through_52() {
-        let mut engine = test_engine();
-        with_typed_write::<TextMetricA, _, _>(&mut engine, TM_A_VA, |tm| {
-            tm.height = 16;
-            tm.ascent = 12;
-            tm.descent = 4;
-            tm.weight = 700;
-            tm.italic = 1;
-            tm.charset = 1;
+        let mut engine = test_engine_pages_only();
+        with_typed_write::<TextMetricA, _, _>(&mut engine, TM_A_VA, |text_metric| {
+            text_metric.height = 16;
+            text_metric.ascent = 12;
+            text_metric.descent = 4;
+            text_metric.weight = 700;
+            text_metric.italic = 1;
+            text_metric.charset = 1;
             Ok(())
         })
         .expect("typed TEXTMETRICA write");
@@ -719,13 +712,13 @@ mod tests {
 
     #[test]
     fn text_metric_w_write_places_wchars_at_44_and_flags_at_52() {
-        let mut engine = test_engine();
-        with_typed_write::<TextMetricW, _, _>(&mut engine, TM_W_VA, |tm| {
-            tm.height = 16;
-            tm.first_char = 0x41;
-            tm.italic = 1;
-            tm.pitch_and_family = 1;
-            tm.charset = 0;
+        let mut engine = test_engine_pages_only();
+        with_typed_write::<TextMetricW, _, _>(&mut engine, TM_W_VA, |text_metric| {
+            text_metric.height = 16;
+            text_metric.first_char = 0x41;
+            text_metric.italic = 1;
+            text_metric.pitch_and_family = 1;
+            text_metric.charset = 0;
             Ok(())
         })
         .expect("typed TEXTMETRICW write");
@@ -749,7 +742,7 @@ mod tests {
 
     #[test]
     fn log_font_a_read_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let mut bytes = vec![0_u8; 60];
         bytes[0..4].copy_from_slice(&(-13_i32).to_le_bytes()); // lfHeight
         bytes[16..20].copy_from_slice(&700_i32.to_le_bytes()); // lfWeight
@@ -760,13 +753,13 @@ mod tests {
         engine
             .mem_write(LF_A_VA, &bytes)
             .expect("write raw LOGFONTA");
-        with_typed_read::<LogFontA, _, _>(&mut engine, LF_A_VA, |lf| {
-            assert_eq!(lf.height, -13);
-            assert_eq!(lf.weight, 700);
-            assert_eq!(lf.italic, 1);
-            assert_eq!(lf.charset, 1);
-            assert_eq!(lf.pitch_and_family, 0x01);
-            assert_eq!(&lf.face_name[..11], b"Courier New", "face name bytes");
+        with_typed_read::<LogFontA, _, _>(&mut engine, LF_A_VA, |log_font| {
+            assert_eq!(log_font.height, -13);
+            assert_eq!(log_font.weight, 700);
+            assert_eq!(log_font.italic, 1);
+            assert_eq!(log_font.charset, 1);
+            assert_eq!(log_font.pitch_and_family, 0x01);
+            assert_eq!(&log_font.face_name[..11], b"Courier New", "face name bytes");
             Ok(())
         })
         .expect("typed LOGFONTA read");
@@ -774,7 +767,7 @@ mod tests {
 
     #[test]
     fn log_font_w_read_preserves_utf16_face_name() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let mut bytes = vec![0_u8; 92];
         bytes[0..4].copy_from_slice(&(-16_i32).to_le_bytes()); // lfHeight
         bytes[16..20].copy_from_slice(&400_i32.to_le_bytes()); // lfWeight
@@ -784,12 +777,12 @@ mod tests {
         engine
             .mem_write(LF_W_VA, &bytes)
             .expect("write raw LOGFONTW");
-        with_typed_read::<LogFontW, _, _>(&mut engine, LF_W_VA, |lf| {
-            assert_eq!(lf.height, -16);
-            assert_eq!(lf.weight, 400);
-            assert_eq!(lf.face_name[0], u16::from(b'S'));
-            assert_eq!(lf.face_name[3], u16::from(b'o'));
-            assert_eq!(lf.face_name[5], 0, "NUL terminator unit");
+        with_typed_read::<LogFontW, _, _>(&mut engine, LF_W_VA, |log_font| {
+            assert_eq!(log_font.height, -16);
+            assert_eq!(log_font.weight, 400);
+            assert_eq!(log_font.face_name[0], u16::from(b'S'));
+            assert_eq!(log_font.face_name[3], u16::from(b'o'));
+            assert_eq!(log_font.face_name[5], 0, "NUL terminator unit");
             Ok(())
         })
         .expect("typed LOGFONTW read");
@@ -797,7 +790,7 @@ mod tests {
 
     #[test]
     fn rect_and_size_round_trip_through_views() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         with_typed_write::<Rect, _, _>(&mut engine, 0x6400, |rect| {
             rect.left = -5;
             rect.top = 2;
@@ -828,7 +821,7 @@ mod tests {
 
     #[test]
     fn bitmap_write_zero_fills_the_word_pad_and_keeps_pointer_offset() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         with_typed_write::<Bitmap, _, _>(&mut engine, 0x6600, |bitmap| {
             bitmap.bm_width = 16;
             bitmap.bm_height = 16;
@@ -849,7 +842,7 @@ mod tests {
 
     #[test]
     fn bitmap_info_header_read_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let mut bytes = vec![0_u8; 40];
         bytes[0..4].copy_from_slice(&40_u32.to_le_bytes()); // biSize
         bytes[4..8].copy_from_slice(&320_i32.to_le_bytes()); // biWidth

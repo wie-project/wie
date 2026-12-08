@@ -18,10 +18,11 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 
 use crate::gdi32::blit::{IRect, intersect_rect, subtract_rect};
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::Rect;
 use crate::guest_memory::{checked_address, read_i32, with_typed_write};
 use crate::user32::low_i32;
+use crate::win64_args::arg;
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// Region handles start here — disjoint from every other GDI handle range.
@@ -73,7 +74,7 @@ fn lock_regions() -> std::sync::MutexGuard<'static, RegionTable> {
 
 /// The region-kind code for a rect list (what `CombineRgn` returns).
 #[must_use]
-fn classify(rects: &[IRect]) -> i32 {
+fn region_kind(rects: &[IRect]) -> i32 {
     match rects.len() {
         0 => NULLREGION,
         1 => SIMPLEREGION,
@@ -102,10 +103,10 @@ fn bounding_box(rects: &[IRect]) -> Option<(i32, i32, i32, i32)> {
 /// intersection formula; overlapping pieces may remain, which is fine for the
 /// bounding box `GetRgnBox` reports).
 #[must_use]
-fn and_lists(a: &[IRect], b: &[IRect]) -> Vec<IRect> {
+fn and_lists(a_rects: &[IRect], b_rects: &[IRect]) -> Vec<IRect> {
     let mut out = Vec::new();
-    for rect_a in a {
-        for rect_b in b {
+    for rect_a in a_rects {
+        for rect_b in b_rects {
             let hit = intersect_rect(*rect_a, *rect_b);
             if hit.width() > 0 && hit.height() > 0 {
                 out.push(hit);
@@ -118,18 +119,18 @@ fn and_lists(a: &[IRect], b: &[IRect]) -> Vec<IRect> {
 /// Rect-list OR: A followed by B (KISS — overlapping pieces are kept; the
 /// bounding box stays exact, which is all `GetRgnBox` needs).
 #[must_use]
-fn or_lists(a: &[IRect], b: &[IRect]) -> Vec<IRect> {
-    let mut out = Vec::with_capacity(a.len().saturating_add(b.len()));
-    out.extend_from_slice(a);
-    out.extend_from_slice(b);
+fn or_lists(a_rects: &[IRect], b_rects: &[IRect]) -> Vec<IRect> {
+    let mut out = Vec::with_capacity(a_rects.len().saturating_add(b_rects.len()));
+    out.extend_from_slice(a_rects);
+    out.extend_from_slice(b_rects);
     out
 }
 
 /// Rect-list DIFF: A with each B rect subtracted (exact decomposition).
 #[must_use]
-fn diff_lists(a: &[IRect], b: &[IRect]) -> Vec<IRect> {
-    let mut out = a.to_vec();
-    for rect_b in b {
+fn diff_lists(a_rects: &[IRect], b_rects: &[IRect]) -> Vec<IRect> {
+    let mut out = a_rects.to_vec();
+    for rect_b in b_rects {
         out = subtract_rect(out, *rect_b);
     }
     out
@@ -239,13 +240,13 @@ pub fn handle_create_polygon_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     if ppt == 0 || c_points <= 0 {
         return ctx.finish(0);
     }
-    let n = u32::try_from(c_points).unwrap_or(0).min(MAX_POLYGON_POINTS);
+    let point_count = u32::try_from(c_points).unwrap_or(0).min(MAX_POLYGON_POINTS);
 
     let mut left = i32::MAX;
     let mut top = i32::MAX;
     let mut right = i32::MIN;
     let mut bottom = i32::MIN;
-    for i in 0..n {
+    for i in 0..point_count {
         let point_va = checked_address(
             ppt,
             u64::from(i).saturating_mul(8),
@@ -319,7 +320,7 @@ pub fn handle_combine_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
             return ctx.finish(ERROR);
         }
     };
-    let kind = classify(&result);
+    let kind = region_kind(&result);
     let Some(dst) = table
         .regions
         .iter_mut()
@@ -354,10 +355,7 @@ pub fn handle_set_rect_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         read_arg(engine, ArgReg::R9, "SetRectRgn")?,
         "SetRectRgn right",
     )?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for SetRectRgn")?;
-    let bottom = read_i32(engine, checked_address(rsp, 0x28, "SetRectRgn bottom"))
+    let bottom = low_i32(arg(engine, 4)?, "SetRectRgn bottom")
         .context("failed to read SetRectRgn bottom")?;
 
     let mut table = lock_regions();

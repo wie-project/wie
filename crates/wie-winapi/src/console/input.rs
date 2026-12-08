@@ -91,7 +91,7 @@ enum Step {
 /// in a TUI would appear to do nothing until the next keystroke.
 #[must_use]
 pub fn decode(bytes: &[u8], more_coming: bool) -> (Vec<InputRecord>, usize) {
-    let mut out = Vec::new();
+    let mut decoded = Vec::new();
     let mut offset = 0_usize;
 
     while offset < bytes.len() {
@@ -102,13 +102,13 @@ pub fn decode(bytes: &[u8], more_coming: bool) -> (Vec<InputRecord>, usize) {
                     // Defensive: a zero-width step would spin forever.
                     break;
                 }
-                out.extend(records);
+                decoded.extend(records);
                 offset = offset.saturating_add(used);
             }
             Step::Incomplete => break,
         }
     }
-    (out, offset)
+    (decoded, offset)
 }
 
 /// Decode the single event at the head of `bytes`.

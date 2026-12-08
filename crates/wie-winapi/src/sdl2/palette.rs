@@ -58,7 +58,7 @@ use super::surface::{BlitMap, Format, MAX_PALETTE_COLORS, read_palette_colors};
 
 /// Table stride for one destination pixel: `Map1toN` rounds 3 up to 4.
 #[must_use]
-fn lane(dst_bytes_per_pixel: u8) -> usize {
+fn table_stride(dst_bytes_per_pixel: u8) -> usize {
     if dst_bytes_per_pixel == 3 {
         4
     } else {
@@ -69,7 +69,7 @@ fn lane(dst_bytes_per_pixel: u8) -> usize {
 /// One table entry, exactly as SDL's `ASSEMBLE_RGBA` writes it.
 ///
 /// The returned array is the entry's bytes in guest order (little endian, WIE's
-/// only target); only `lane()` bytes of it are meaningful.
+/// only target); only `table_stride()` bytes of it are meaningful.
 fn assemble_rgba(bytes_per_pixel: u8, fmt: &Format, r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
     // SDL guarantees `loss <= 8` and `shift < 32`; the masks keep a corrupt
     // format from panicking in a shift.
@@ -163,7 +163,7 @@ pub(super) fn rebuild_table(
     if palette.ncolors == 0 || palette.ncolors > MAX_PALETTE_COLORS {
         return Ok(false);
     }
-    let stride = lane(dst_fmt.bytes_per_pixel);
+    let stride = table_stride(dst_fmt.bytes_per_pixel);
     let mods = Mods {
         r: map.r,
         g: map.g,
@@ -331,9 +331,9 @@ mod tests {
     /// entries; both facts are load-bearing for the in-place rebuild.
     #[test]
     fn the_table_stride_rounds_three_up_to_four() {
-        assert_eq!(lane(1), 1);
-        assert_eq!(lane(2), 2);
-        assert_eq!(lane(3), 4);
-        assert_eq!(lane(4), 4);
+        assert_eq!(table_stride(1), 1);
+        assert_eq!(table_stride(2), 2);
+        assert_eq!(table_stride(3), 4);
+        assert_eq!(table_stride(4), 4);
     }
 }

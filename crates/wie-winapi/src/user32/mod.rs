@@ -221,6 +221,13 @@ pub(crate) const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
 pub(crate) const BST_PUSHED: u64 = 0x0004;
 /// Button state bit reported by `BM_GETSTATE`: the button has keyboard focus.
 pub(crate) const BST_FOCUS: u64 = 0x0008;
+/// Button check state (`BM_GETCHECK`/`BM_SETCHECK`, `IsDlgButtonChecked`): not
+/// checked.
+pub(crate) const BST_UNCHECKED: u8 = 0x0000;
+/// Button check state: checked.
+pub(crate) const BST_CHECKED: u8 = 0x0001;
+/// Button check state: indeterminate (`BS_3STATE` / `BS_AUTO3STATE` only).
+pub(crate) const BST_INDETERMINATE: u8 = 0x0002;
 /// Button messages: `BM_GETSTATE` (read pressed/focus state); `u32` aliases
 /// survive only for the lib tests — the dispatch matches these via `WinMsg`.
 #[cfg(test)]
@@ -664,14 +671,16 @@ pub(crate) fn find_window_class<'a>(
     identifier: &WindowClassIdentifier,
     unicode: bool,
 ) -> Option<&'a WindowClassRecord> {
-    let ws = state.try_window_state()?;
-    ws.window_classes
+    let window_state = state.try_window_state()?;
+    window_state
+        .window_classes
         .iter()
         .find(|record| {
             record.unicode == unicode && window_class_identifier_matches(record, identifier)
         })
         .or_else(|| {
-            ws.window_classes
+            window_state
+                .window_classes
                 .iter()
                 .find(|record| window_class_identifier_matches(record, identifier))
         })
@@ -923,6 +932,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "attachthreadinput",
     "bringwindowtotop",
     "changedisplaysettingsexw",
+    "checkdlgbutton",
+    "checkradiobutton",
     "charprevexa",
     "charupperw",
     "copyimage",
@@ -931,6 +942,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createiconindirect",
     "defrawinputproc",
     "destroycaret",
+    "dialogboxindirectparama",
     "dialogboxindirectparamw",
     "dialogboxparamw",
     "drawicona",
@@ -946,10 +958,12 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getcaretpos",
     "getclassinfoexw",
     "getclipboardsequencenumber",
+    "getdpiforsystem",
     "getdoubleclicktime",
     "getkeyboardlayout",
     "getmessageextrainfo",
     "getmessagetime",
+    "getpropa",
     "getpropw",
     "getrawinputbuffer",
     "getrawinputdata",
@@ -958,10 +972,14 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getrawinputdevicelist",
     "getregisteredrawinputdevices",
     "getupdaterect",
+    "getwindowinfo",
+    "getwindowlonga",
     "getwindowlongw",
     "hidecaret",
     "intersectrect",
+    "isdlgbuttonchecked",
     "keybd_event",
+    "mapwindowpoints",
     "mapvirtualkeyw",
     "monitorfromrect",
     "msgwaitformultipleobjects",
@@ -970,18 +988,25 @@ pub(crate) const EXPORTS: &[&str] = &[
     "registerdevicenotificationw",
     "registerhotkey",
     "registerrawinputdevices",
+    "registeruserapihook",
+    "removepropa",
     "removepropw",
     "setcaretpos",
     "setcursorpos",
     "setlayeredwindowattributes",
     "setprocessdefaultlayout",
+    "senddlgitemmessagea",
+    "setpropa",
     "setpropw",
+    "setsyscolors",
+    "setthreaddpiawarenesscontext",
     "setwindowrgn",
     "showcaret",
     "systemparametersinfoa",
     "systemparametersinfow",
     "tounicode",
     "unregisterdevicenotification",
+    "unregisteruserapihook",
     "unregisterhotkey",
     "waitforinputidle",
     "winhelpw",
@@ -1004,28 +1029,43 @@ pub fn dispatch_user32_extra(
     if let Some(result) = raw_input::dispatch_raw_input(ctx, name)? {
         return Ok(Some(result));
     }
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
+    let lowercase_name = name.to_ascii_lowercase();
+    match lowercase_name.as_str() {
         "attachthreadinput" => Ok(Some(stubs::handle_attach_thread_input(ctx)?)),
         "bringwindowtotop" => Ok(Some(stubs::handle_bring_window_to_top(ctx)?)),
         "changedisplaysettingsexw" => Ok(Some(stubs::handle_change_display_settings_ex_w(ctx)?)),
+        "checkdlgbutton" => Ok(Some(dialog::handle_check_dlg_button(ctx)?)),
+        "checkradiobutton" => Ok(Some(dialog::handle_check_radio_button(ctx)?)),
         "copyimage" => Ok(Some(stubs::handle_copy_image(ctx)?)),
         "createiconfromresource" => Ok(Some(stubs::handle_create_icon_from_resource(ctx)?)),
         "createiconindirect" => Ok(Some(stubs::handle_create_icon_indirect(ctx)?)),
-        "dialogboxindirectparamw" => Ok(Some(stubs::handle_dialog_box_indirect_param_w(ctx)?)),
+        "dialogboxindirectparama" => Ok(Some(dialog::handle_dialog_box_indirect_param_a(ctx)?)),
+        "dialogboxindirectparamw" => Ok(Some(dialog::handle_dialog_box_indirect_param_w(ctx)?)),
         "enumdisplaysettingsa" => Ok(Some(stubs::handle_enum_display_settings_a(ctx)?)),
         "enumdisplaysettingsw" => Ok(Some(stubs::handle_enum_display_settings_w(ctx)?)),
         "flashwindowex" => Ok(Some(stubs::handle_flash_window_ex(ctx)?)),
         "getclassinfoexw" => Ok(Some(stubs::handle_get_class_info_ex_w(ctx)?)),
         "getclipboardsequencenumber" => Ok(Some(stubs::handle_get_clipboard_sequence_number(ctx)?)),
         "getdoubleclicktime" => Ok(Some(stubs::handle_get_double_click_time(ctx)?)),
+        "getdpiforsystem" => Ok(Some(stubs::handle_get_dpi_for_system(ctx)?)),
+        "mapwindowpoints" => Ok(Some(stubs::handle_map_window_points(ctx)?)),
+        "registeruserapihook" => Ok(Some(stubs::handle_register_user_api_hook(ctx)?)),
+        "unregisteruserapihook" => Ok(Some(stubs::handle_unregister_user_api_hook(ctx)?)),
+        "setsyscolors" => Ok(Some(stubs::handle_set_sys_colors(ctx)?)),
+        "setthreaddpiawarenesscontext" => {
+            Ok(Some(stubs::handle_set_thread_dpi_awareness_context(ctx)?))
+        }
         "getkeyboardlayout" => Ok(Some(stubs::handle_get_keyboard_layout(ctx)?)),
         "getmessageextrainfo" => Ok(Some(stubs::handle_get_message_extra_info(ctx)?)),
         "getmessagetime" => Ok(Some(stubs::handle_get_message_time(ctx)?)),
+        "getpropa" => Ok(Some(stubs::handle_get_prop_a(ctx)?)),
         "getpropw" => Ok(Some(stubs::handle_get_prop_w(ctx)?)),
         "getupdaterect" => Ok(Some(stubs::handle_get_update_rect(ctx)?)),
+        "getwindowinfo" => Ok(Some(window::handle_get_window_info(ctx)?)),
+        "getwindowlonga" => Ok(Some(stubs::handle_get_window_long_a(ctx)?)),
         "getwindowlongw" => Ok(Some(stubs::handle_get_window_long_w(ctx)?)),
         "intersectrect" => Ok(Some(stubs::handle_intersect_rect(ctx)?)),
+        "isdlgbuttonchecked" => Ok(Some(dialog::handle_is_dlg_button_checked(ctx)?)),
         "keybd_event" => Ok(Some(stubs::handle_keybd_event(ctx)?)),
         "mapvirtualkeyw" => Ok(Some(stubs::handle_map_virtual_key_w(ctx)?)),
         "monitorfromrect" => Ok(Some(display::handle_monitor_from_rect(ctx)?)),
@@ -1036,9 +1076,12 @@ pub fn dispatch_user32_extra(
             Ok(Some(stubs::handle_register_device_notification_w(ctx)?))
         }
         "registerhotkey" => Ok(Some(stubs::handle_register_hot_key(ctx)?)),
+        "removepropa" => Ok(Some(stubs::handle_remove_prop_a(ctx)?)),
         "removepropw" => Ok(Some(stubs::handle_remove_prop_w(ctx)?)),
         "setcursorpos" => Ok(Some(stubs::handle_set_cursor_pos(ctx)?)),
         "setlayeredwindowattributes" => Ok(Some(stubs::handle_set_layered_window_attributes(ctx)?)),
+        "senddlgitemmessagea" => Ok(Some(dialog::handle_send_dlg_item_message_a(ctx)?)),
+        "setpropa" => Ok(Some(stubs::handle_set_prop_a(ctx)?)),
         "setpropw" => Ok(Some(stubs::handle_set_prop_w(ctx)?)),
         "setwindowrgn" => Ok(Some(stubs::handle_set_window_rgn(ctx)?)),
         "systemparametersinfoa" => Ok(Some(stubs::handle_system_parameters_info_a(ctx)?)),

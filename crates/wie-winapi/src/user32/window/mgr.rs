@@ -4,13 +4,13 @@
 use super::class::{find_window, find_window_mut};
 use crate::OuterReturn;
 use crate::capability::PresentAccess;
-use crate::gdi32::{ArgReg, read_arg};
 use crate::state::WindowFlags;
 use crate::user32::{
     FAKE_WINDOW_HANDLE, GWLP_WNDPROC_RAW, GuestCallbackRequest, HandlerContext, Result, WM_DESTROY,
     WM_KILLFOCUS, WM_PAINT, WM_SETFOCUS, WinApiControlSignal, WinApiHandlerResult, WinApiState,
     dispatch_control_proc, get_window_long_ptr_value, is_known_window,
 };
+use crate::win64_args::{ArgReg, read_arg};
 
 /// Handles `USER32.dll!IsWindow`.
 pub fn handle_is_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

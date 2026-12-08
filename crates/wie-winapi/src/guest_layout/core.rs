@@ -129,17 +129,10 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::guest_memory::{with_typed_read, with_typed_write};
-    use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
+    use crate::test_support::test_engine_pages_only;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     const MSG_VA: u64 = 0x4000;
-
-    /// Minimal engine with mapped guest memory for view round-trips.
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, RwxPerms::ALL)
-            .expect("map test memory");
-        cpu
-    }
 
     /// Read the raw guest bytes at `va` (bypasses the typed views).
     fn raw_bytes(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
@@ -149,7 +142,7 @@ mod tests {
     }
     #[test]
     fn msg_write_view_zero_fills_padding_and_unset_fields() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         with_typed_write::<Msg, _, _>(&mut engine, MSG_VA, |msg| {
             // Deliberately leave wparam/lparam/time/pt/l_private unset: the
             // view starts zeroed (GetStartupInfo semantics).
@@ -167,7 +160,7 @@ mod tests {
 
     #[test]
     fn msg_write_view_matches_hand_written_byte_pattern() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         with_typed_write::<Msg, _, _>(&mut engine, MSG_VA, |msg| {
             msg.hwnd = 0x1111_2222_3333_4444;
             msg.message = 0x0F;
@@ -196,7 +189,7 @@ mod tests {
 
     #[test]
     fn msg_read_view_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         // Write a raw MSG with nonzero padding: the read view must preserve
         // guest bytes exactly (reads do not zero-fill).
         let mut bytes = vec![0_u8; 48];
@@ -231,7 +224,7 @@ mod tests {
     fn msg_misaligned_guest_va_stages_instead_of_erroring() {
         // An odd address cannot be borrowed in place (align 8): the helper
         // must stage into an aligned host buffer and produce identical bytes.
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let odd_va = MSG_VA + 1;
         with_typed_write::<Msg, _, _>(&mut engine, odd_va, |msg| {
             msg.hwnd = 0x1234_5678_9ABC_DEF0;
@@ -258,7 +251,7 @@ mod tests {
 
     #[test]
     fn window_placement_write_zero_fills_points_and_flags() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x5000_u64;
         with_typed_write::<WindowPlacement, _, _>(&mut engine, va, |placement| {
             placement.length = 44;
@@ -283,7 +276,7 @@ mod tests {
 
     #[test]
     fn window_placement_read_view_matches_raw_guest_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let va = 0x5000_u64;
         let mut bytes = vec![0_u8; 44];
         bytes[0..4].copy_from_slice(&44_u32.to_le_bytes());
@@ -317,7 +310,7 @@ mod tests {
 
     #[test]
     fn window_placement_misaligned_stage_read_preserves_bytes() {
-        let mut engine = test_engine();
+        let mut engine = test_engine_pages_only();
         let odd_va = 0x5000_u64 + 1;
         let mut bytes = vec![0_u8; 44];
         bytes[0..4].copy_from_slice(&44_u32.to_le_bytes());

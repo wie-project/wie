@@ -5,9 +5,9 @@ use super::*;
 
 /// Push a known window record with placement geometry and return its handle.
 fn push_geometry_window(state: &mut WinApiState) -> u64 {
-    let handle = 0x6610_1000_u64;
+    let hwnd = 0x6610_1000_u64;
     state.window_state().windows.push(crate::WindowRecord {
-        handle: crate::handles::Hwnd::from(handle),
+        handle: crate::handles::Hwnd::from(hwnd),
         title: "Placement".to_owned(),
         x: 40,
         y: 50,
@@ -16,7 +16,7 @@ fn push_geometry_window(state: &mut WinApiState) -> u64 {
         visible: true,
         ..Default::default()
     });
-    handle
+    hwnd
 }
 
 /// Read a guest u32 at `addr` (test helper mirroring `read_guest_u32`).
@@ -67,12 +67,12 @@ fn dispatch_set_window_placement(
     write_regs(engine, hwnd, placement_va, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "SetWindowPlacement")
         .expect("SetWindowPlacement must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(engine, test_environment(), state),
         id,
     )
     .expect("SetWindowPlacement must dispatch");
-    r.return_value
+    dispatch_result.return_value
 }
 
 #[test]
@@ -85,12 +85,15 @@ fn test_get_window_placement_fills_struct() {
     write_regs(&mut engine, hwnd, placement_va, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetWindowPlacement")
         .expect("GetWindowPlacement must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetWindowPlacement must dispatch");
-    assert_eq!(r.return_value, 1, "known hwnd must return TRUE");
+    assert_eq!(
+        dispatch_result.return_value, 1,
+        "known hwnd must return TRUE"
+    );
 
     // WINDOWPLACEMENT (x64): UINT length @0, UINT flags @4, UINT showCmd @8,
     // POINT ptMinPosition @12, POINT ptMaxPosition @20, RECT rcNormalPosition @28.
@@ -135,22 +138,25 @@ fn test_get_window_placement_fills_struct() {
 fn test_get_window_placement_hidden_window_reports_sw_hide() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let handle = 0x6610_1000_u64;
+    let hwnd = 0x6610_1000_u64;
     state.window_state().windows.push(crate::WindowRecord {
-        handle: crate::handles::Hwnd::from(handle),
+        handle: crate::handles::Hwnd::from(hwnd),
         visible: false,
         ..Default::default()
     });
     let placement_va = 0x4000_u64;
-    write_regs(&mut engine, handle, placement_va, 0, 0, 0);
+    write_regs(&mut engine, hwnd, placement_va, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetWindowPlacement")
         .expect("GetWindowPlacement must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetWindowPlacement must dispatch");
-    assert_eq!(r.return_value, 1, "known hwnd must return TRUE");
+    assert_eq!(
+        dispatch_result.return_value, 1,
+        "known hwnd must return TRUE"
+    );
     assert_eq!(
         read_test_u32(&mut engine, placement_va + 8),
         0,
@@ -165,12 +171,15 @@ fn test_get_window_placement_unknown_hwnd_is_false() {
     write_regs(&mut engine, 0x1234, 0x4000, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetWindowPlacement")
         .expect("GetWindowPlacement must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetWindowPlacement must dispatch");
-    assert_eq!(r.return_value, 0, "unknown hwnd must return FALSE");
+    assert_eq!(
+        dispatch_result.return_value, 0,
+        "unknown hwnd must return FALSE"
+    );
 }
 
 #[test]
@@ -184,13 +193,13 @@ fn test_get_window_placement_null_ptr_is_false() {
     write_regs(&mut engine, hwnd, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "GetWindowPlacement")
         .expect("GetWindowPlacement must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("GetWindowPlacement must dispatch");
     assert_eq!(
-        r.return_value, 0,
+        dispatch_result.return_value, 0,
         "NULL placement pointer must return FALSE"
     );
 }
@@ -233,12 +242,15 @@ fn test_set_window_placement_stores_placement() {
     write_regs(&mut engine, hwnd, placement_va, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "SetWindowPlacement")
         .expect("SetWindowPlacement must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("SetWindowPlacement must dispatch");
-    assert_eq!(r.return_value, 1, "known hwnd must return TRUE");
+    assert_eq!(
+        dispatch_result.return_value, 1,
+        "known hwnd must return TRUE"
+    );
 
     let window = state
         .window_state()
@@ -277,12 +289,15 @@ fn test_set_window_placement_sw_hide_hides_window() {
     write_regs(&mut engine, hwnd, placement_va, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "SetWindowPlacement")
         .expect("SetWindowPlacement must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("SetWindowPlacement must dispatch");
-    assert_eq!(r.return_value, 1, "known hwnd must return TRUE");
+    assert_eq!(
+        dispatch_result.return_value, 1,
+        "known hwnd must return TRUE"
+    );
     let window = state
         .window_state()
         .windows
@@ -420,12 +435,15 @@ fn test_set_window_placement_short_length_is_false() {
     write_regs(&mut engine, hwnd, placement_va, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "SetWindowPlacement")
         .expect("SetWindowPlacement must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("SetWindowPlacement must dispatch");
-    assert_eq!(r.return_value, 0, "length < 44 must return FALSE");
+    assert_eq!(
+        dispatch_result.return_value, 0,
+        "length < 44 must return FALSE"
+    );
     let window = state
         .window_state()
         .windows
@@ -446,12 +464,15 @@ fn test_set_window_placement_unknown_hwnd_is_false() {
     write_regs(&mut engine, 0x1234, placement_va, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "SetWindowPlacement")
         .expect("SetWindowPlacement must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(
+    let dispatch_result = crate::dispatch_winapi_id(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         id,
     )
     .expect("SetWindowPlacement must dispatch");
-    assert_eq!(r.return_value, 0, "unknown hwnd must return FALSE");
+    assert_eq!(
+        dispatch_result.return_value, 0,
+        "unknown hwnd must return FALSE"
+    );
 }
 
 #[test]
@@ -574,9 +595,10 @@ fn destroy_window(engine: &mut IcedCpu, state: &mut WinApiState, hwnd: u64) -> u
     write_regs(engine, hwnd, 0, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "DestroyWindow")
         .expect("DestroyWindow must resolve to a WinApiId");
-    let r = crate::dispatch_winapi_id(&mut HandlerContext::new(engine, default_env(), state), id)
-        .expect("DestroyWindow must dispatch");
-    r.return_value
+    let dispatch_result =
+        crate::dispatch_winapi_id(&mut HandlerContext::new(engine, default_env(), state), id)
+            .expect("DestroyWindow must dispatch");
+    dispatch_result.return_value
 }
 
 #[test]
@@ -618,7 +640,7 @@ fn test_destroy_window_top_level_requests_host_sync() {
             .window_state()
             .windows
             .iter()
-            .any(|w| w.handle == crate::handles::Hwnd::from(top)),
+            .any(|window| window.handle == crate::handles::Hwnd::from(top)),
         "the top-level record must be removed"
     );
 }
@@ -679,7 +701,7 @@ fn test_destroy_window_child_does_not_request_host_sync() {
             .window_state()
             .windows
             .iter()
-            .any(|w| w.handle == crate::handles::Hwnd::from(child)),
+            .any(|window| window.handle == crate::handles::Hwnd::from(child)),
         "the child record must be removed"
     );
 }

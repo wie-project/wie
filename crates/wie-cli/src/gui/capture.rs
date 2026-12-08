@@ -76,7 +76,7 @@ impl FrameCapture {
         stride: u32,
         pixels: &Arc<Vec<u32>>,
     ) -> bool {
-        if self.written || !self.count(pixels) {
+        if self.written || !self.count_published_frame(pixels) {
             return false;
         }
         self.written = true;
@@ -99,7 +99,7 @@ impl FrameCapture {
     }
 
     /// Count one published frame by buffer identity; `true` at the target.
-    fn count(&mut self, pixels: &Arc<Vec<u32>>) -> bool {
+    fn count_published_frame(&mut self, pixels: &Arc<Vec<u32>>) -> bool {
         if self
             .last
             .as_ref()
@@ -127,17 +127,23 @@ mod tests {
         let second = Arc::new(vec![4_u32, 5, 6]);
         // Three redraws over the same buffer: one publish.
         assert!(
-            !capture.count(&first),
+            !capture.count_published_frame(&first),
             "the first publish is not the target"
         );
-        assert!(!capture.count(&first), "a re-wake must not count again");
-        assert!(!capture.count(&first));
+        assert!(
+            !capture.count_published_frame(&first),
+            "a re-wake must not count again"
+        );
+        assert!(!capture.count_published_frame(&first));
         assert_eq!(capture.seen, 1, "three redraws, one published frame");
         // The second publish is the target.
-        assert!(capture.count(&second), "the second publish is the target");
+        assert!(
+            capture.count_published_frame(&second),
+            "the second publish is the target"
+        );
         assert_eq!(capture.seen, 2);
         // A publish after the target keeps counting but never re-fires.
-        assert!(!capture.count(&Arc::new(vec![7_u32])));
+        assert!(!capture.count_published_frame(&Arc::new(vec![7_u32])));
         assert_eq!(capture.seen, 3);
     }
 
@@ -146,7 +152,7 @@ mod tests {
     #[test]
     fn a_zero_frame_index_means_the_first_frame() {
         let mut capture = FrameCapture::new(PathBuf::from("/dev/null"), 0);
-        assert!(capture.count(&Arc::new(vec![0_u32])));
+        assert!(capture.count_published_frame(&Arc::new(vec![0_u32])));
         assert_eq!(capture.target, 1);
     }
 

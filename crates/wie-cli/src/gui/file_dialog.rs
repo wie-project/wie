@@ -1,94 +1,88 @@
-//! Interactive file-dialog integration (host side).
+//! Interactive open/save file dialogs (host side).
 //!
-//! `GetOpenFileNameW` / `GetSaveFileNameW` (comdlg32) are implemented in
-//! `wie-winapi`: under [`FileDialogPolicy::Interactive`] the handler either
-//! calls the native file-dialog bridge registered here (a real macOS
-//! NSOpenPanel/NSSavePanel via rfd — the OS-equivalent of Windows' common
-//! dialogs) or, when no bridge is registered, builds the in-app "FileDialog"
-//! window from the existing EDIT / LISTBOX / BUTTON controls and runs its
-//! modal message loop in-guest (the same mechanism `DialogBoxParam` uses).
-//! The in-app fallback renders through the normal paint pipeline on the wgpu
-//! surface; the bridge path shows the native panel instead.
+//! Wine's `comdlg32.dll` owns every other common dialog, but the open/save
+//! panels are native macOS panels: WIE serves `GetOpenFileNameA/W` and
+//! `GetSaveFileNameA/W` itself (`wie-winapi`'s `comdlg32` module) and this
+//! module is the GUI integration point that registers the rfd
+//! `NSOpenPanel`/`NSSavePanel` bridge on a `--gui` session.
 //!
-//! This module is the GUI integration point: it registers the interactive
-//! policy on the runtime session so `gui::app::run_gui_windowed` (macOS-only)
-//! enables the dialog exactly when a real window is on screen, and — on
-//! macOS, where rfd lives — registers the native bridge. Headless runs and
-//! `trace` keep the default [`FileDialogPolicy::Cancel`] policy and never open
-//! a dialog.
+//! The guest thread parks inside the bridge until the user picks, which is
+//! dialog semantics — the same seam as the MessageBox alert — and the handler's
+//! re-entry writes the pick back into the guest's `OPENFILENAME`. Headless runs
+//! and `trace` register no bridge, so those handlers answer "cancelled" instead
+//! of hanging.
+//!
+//! Path translation is not done here: the pick is a host path, and `wie-winapi`
+//! maps it back to `C:\…`/`D:\…` (mounting an out-of-volume pick as a single
+//! host file) when it writes the result.
 
-use wie_runtime::RuntimeSession;
-// The pick/request types exist only for the native half; the no-feature stub
-// below keeps the policy setter callable without rfd/AppKit on the link line.
-use wie_runtime::host::FileDialogPolicy;
-#[cfg(all(target_os = "macos", feature = "gui"))]
-use wie_runtime::host::{FileDialogPick, FileDialogRequest};
+use wie_runtime::GuestHandle;
 
-/// Enable interactive file dialogs on a GUI session.
+use super::app::ParentWindowSlots;
+
+/// Register the native open/save panel bridge on a GUI session.
 ///
-/// `GetOpenFileName`/`GetSaveFileName` then either show the native panel (when
-/// the bridge is registered) or build the host file dialog (path EDIT +
-/// directory LISTBOX + OK/Cancel) instead of returning a scripted policy
-/// answer. Must run before the guest executes — call it right after the
-/// session is created, before `run_windowed`.
-pub fn enable_interactive_file_dialogs(session: &mut RuntimeSession) {
-    session.set_file_dialog_policy(FileDialogPolicy::Interactive);
+/// Must run before the guest executes (right after the session is created, next
+/// to the MessageBox and print bridges), so the bridge exists before the first
+/// `GetOpenFileName` call reaches the handler.
+#[cfg(target_os = "macos")]
+pub fn register_native_file_dialog_bridge(handle: &GuestHandle, window_slots: ParentWindowSlots) {
+    let panel_handle = handle.clone();
+    handle.set_file_dialog_bridge(Box::new(move |request| {
+        show_native_file_dialog(request, &panel_handle, &window_slots)
+    }));
 }
 
-/// Shared per-top-level parent slots: the native-panel bridge (registered on
-/// the guest thread BEFORE any window exists) reads the FOCUSED (or primary)
-/// window's slot to parent its rfd panel; `WieApp` fills each slot when its
-/// window is created.
-#[cfg(all(target_os = "macos", feature = "gui"))]
-type WindowSlot = super::app::ParentWindowSlots;
-
-/// Register the native macOS file-panel bridge (rfd) on a GUI session.
+/// Resolve the winit window the panel should parent to.
 ///
-/// With a bridge registered, `GetOpenFileName`/`GetSaveFileName` under
-/// [`FileDialogPolicy::Interactive`] show a real NSOpenPanel/NSSavePanel: the
-/// guest thread blocks inside the bridge until the user picks (dialog
-/// semantics, the same seam as the MessageBox bridge), then the handler
-/// writes the pick back into the `OPENFILENAME` buffer — confining it to a
-/// guest volume at accept, so a pick outside the bottle cancels. The panel
-/// starts in the guest directory mapped into the bottle and is parented to
-/// the focused/primary winit window once it exists (`window_slots`). Sessions
-/// that never register a bridge keep the in-app emulated dialog (headless
-/// runs, `trace`).
-#[cfg(all(target_os = "macos", feature = "gui"))]
-pub fn register_native_file_dialog_bridge(
-    handle: &wie_runtime::GuestHandle,
-    window_slots: WindowSlot,
-) {
-    handle.set_file_dialog_bridge(Box::new({
-        let handle = handle.clone();
-        move |request| show_native_file_dialog(request, &handle, &window_slots)
-    }));
+/// The FOCUSED window's top-level is the natural parent — a panel raised from a
+/// second top-level belongs to THAT window — with the primary window (the first
+/// guest window) next and any live host window last. `None` when no host window
+/// exists yet (a panel opened before the first frame): rfd then shows it as its
+/// own window, which is what Windows does for a dialog with no owner.
+#[cfg(target_os = "macos")]
+fn resolve_panel_parent(
+    handle: &GuestHandle,
+    window_slots: &ParentWindowSlots,
+) -> Option<std::sync::Arc<winit::window::Window>> {
+    let preferred = handle
+        .focused_top_level()
+        .or_else(|| handle.first_guest_window_handle());
+    let map = window_slots.lock().ok()?;
+    preferred
+        .and_then(|hwnd| map.get(&hwnd).cloned())
+        .or_else(|| map.values().next().cloned())
 }
 
 /// Show one native file panel from the bridge callback.
 ///
 /// Runs on the guest thread; rfd dispatches the panel to the main thread and
-/// blocks until the user dismisses it (the same dispatch the MessageBox
-/// bridge uses), so the guest parks with correct dialog semantics.
-#[cfg(all(target_os = "macos", feature = "gui"))]
+/// blocks until the user dismisses it, so the guest parks with correct dialog
+/// semantics. The panel is parented to the focused (or primary) winit window
+/// when one exists, starts in the guest directory mapped through the bottle,
+/// and carries the guest's filter groups as macOS file types.
+#[cfg(target_os = "macos")]
 fn show_native_file_dialog(
-    request: &FileDialogRequest,
-    handle: &wie_runtime::GuestHandle,
-    window_slots: &WindowSlot,
-) -> Option<FileDialogPick> {
+    request: &wie_runtime::host::FileDialogRequest,
+    handle: &GuestHandle,
+    window_slots: &ParentWindowSlots,
+) -> Option<wie_runtime::host::FileDialogPick> {
     let mut dialog = rfd::FileDialog::new();
-    if let Some(parent) = super::app::resolve_dialog_parent(handle, window_slots) {
+    if let Some(parent) = resolve_panel_parent(handle, window_slots) {
         dialog = dialog.set_parent(parent.as_ref());
     }
     if let Some(directory) = &request.initial_host_dir {
         dialog = dialog.set_directory(directory);
     }
     if let Some(file_name) = &request.default_file_name {
-        dialog = dialog.set_file_name(file_name.clone());
+        dialog = dialog.set_file_name(file_name);
     }
-    // The comdlg32 parse already validated simple `*.ext` globs; rfd wants
-    // bare extensions ("txt") — what macOS's allowed-file-types needs. A
-    // complex guest filter never reaches this point (the parse drops it).
+    if !request.title.is_empty() {
+        dialog = dialog.set_title(&request.title);
+    }
+    // The comdlg32 parse already kept only simple `*.ext` globs; rfd wants bare
+    // extensions ("txt"), which is what an `NSOpenPanel`'s allowed file types
+    // are. A group with no usable extension was dropped upstream.
     for filter in &request.filters {
         let extensions: Vec<String> = filter
             .patterns
@@ -96,14 +90,31 @@ fn show_native_file_dialog(
             .filter_map(|pattern| pattern.strip_prefix("*.").map(str::to_owned))
             .collect();
         if !extensions.is_empty() {
-            dialog = dialog.add_filter(filter.name.clone(), &extensions);
+            dialog = dialog.add_filter(&filter.name, &extensions);
         }
     }
+
     let picked = if request.is_save {
-        // NSSavePanel confirms overwriting an existing file natively.
-        dialog.save_file()
+        // NSSavePanel confirms replacing an existing file natively
+        // (`OFN_OVERWRITEPROMPT`), and a save may name a file that does not
+        // exist yet.
+        dialog.save_file().into_iter().collect::<Vec<_>>()
+    } else if request.allow_multiple {
+        // `OFN_ALLOWMULTISELECT`: the guest wants Explorer's multi-NUL form,
+        // which the handler builds from however many paths come back.
+        dialog.pick_files().unwrap_or_default()
     } else {
-        dialog.pick_file()
+        dialog.pick_file().into_iter().collect::<Vec<_>>()
     };
-    picked.map(|host_path| FileDialogPick { host_path })
+
+    if picked.is_empty() {
+        tracing::info!(save = request.is_save, "native file panel cancelled");
+        return None;
+    }
+    tracing::info!(
+        save = request.is_save,
+        paths = ?picked,
+        "native file panel picked"
+    );
+    Some(wie_runtime::host::FileDialogPick { host_paths: picked })
 }

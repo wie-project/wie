@@ -635,19 +635,19 @@ impl RuntimeProfile {
                 j.mem.store_calls
             ));
             // General JIT decision + compile-timing diagnostics.
-            let p = &j.profile;
-            if p.compile_us > 0 {
+            let profile = &j.profile;
+            if profile.compile_us > 0 {
                 lines.push(format!(
                     "jit_profile: compile_us={} eager={} hot={} bg_enq={} bg_hit={} bg_to={} inline={} iced_fb={} never={}",
-                    p.compile_us,
-                    p.eager_compiles,
-                    p.hot_compiles,
-                    p.bg_enqueues,
-                    p.bg_wait_hits,
-                    p.bg_wait_timeouts,
-                    p.inline_compiles,
-                    p.iced_fallbacks,
-                    p.never_marks
+                    profile.compile_us,
+                    profile.eager_compiles,
+                    profile.hot_compiles,
+                    profile.bg_enqueues,
+                    profile.bg_wait_hits,
+                    profile.bg_wait_timeouts,
+                    profile.inline_compiles,
+                    profile.iced_fallbacks,
+                    profile.never_marks
                 ));
                 // Compile-cost model input: wall µs per compile, grouped by block
                 // instruction count. Bucket `i` covers `[2^i, 2^(i+1))`
@@ -658,13 +658,13 @@ impl RuntimeProfile {
                 // cross-engine merge, so a multithreaded guest reports one
                 // engine's share.
                 let cost_model = (0..wie_cpu::PROFILE_BUCKETS)
-                    .filter(|&i| p.compile_by_insns.count(i) > 0)
+                    .filter(|&i| profile.compile_by_insns.count(i) > 0)
                     .map(|i| {
                         format!(
                             "{}:{}/{}",
                             1_u64 << i,
-                            p.compile_by_insns.total_us(i),
-                            p.compile_by_insns.count(i)
+                            profile.compile_by_insns.total_us(i),
+                            profile.compile_by_insns.count(i)
                         )
                     })
                     .collect::<Vec<_>>();
@@ -715,6 +715,10 @@ impl RuntimeProfile {
                 self.capture_ns() as f64 / 1e6,
                 self.capture_ns_last() as f64 / 1e6,
             ));
+            // The GPU path's own counters (`WIE_D3D9=gpu`): frames, draws,
+            // encoders and the rest of what one frame cost. Inside this gate
+            // because they are frame counters; empty when nothing used the GPU.
+            lines.extend(wie_winapi::port::gpu_stats_report_lines());
             // Wave 4 coverage metric: instructions the interpreter executed
             // as partial no-ops (unimplemented mnemonics, degrade-not-die).
             lines.push(format!("degraded_insns={}", wie_cpu::degraded_insn_count()));

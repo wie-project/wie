@@ -66,8 +66,8 @@ pub(super) fn exec_push(
     regs: &mut RegFile,
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
-    let val = read_op(mem, regs, instr, 0)?;
-    push_n(mem, regs, val, stack_operand_size(instr))
+    let value = read_op(mem, regs, instr, 0)?;
+    push_n(mem, regs, value, stack_operand_size(instr))
 }
 
 pub(super) fn exec_pop(
@@ -76,8 +76,8 @@ pub(super) fn exec_pop(
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
     let size = stack_operand_size(instr);
-    let val = pop_n(mem, regs, size)?;
-    write_op(mem, regs, instr, 0, val)
+    let value = pop_n(mem, regs, size)?;
+    write_op(mem, regs, instr, 0, value)
 }
 
 pub(super) fn exec_arith(
@@ -338,8 +338,8 @@ pub(super) fn exec_div(
                         "idiv overflow".into(),
                     )));
                 }
-                let ax = u64::from(u16::from(r as u8) << 8 | u16::from(q as u8));
-                regs.write_reg(Register::AX, ax)?;
+                let ax_value = u64::from(u16::from(r as u8) << 8 | u16::from(q as u8));
+                regs.write_reg(Register::AX, ax_value)?;
             } else {
                 let q = dividend / divisor;
                 let r = dividend % divisor;
@@ -507,11 +507,11 @@ pub(super) fn exec_bit(
             let size = instr.op_register(0).size();
             let bits = size.saturating_mul(8);
             let idx = (bit_offset as u32) % u32::try_from(bits).unwrap_or(64);
-            let val = read_op(mem, regs, instr, 0)? & regs::size_mask(size);
+            let value = read_op(mem, regs, instr, 0)? & regs::size_mask(size);
             let mask = 1_u64 << idx;
-            regs.set_flag(Rflags::CF, (val & mask) != 0);
+            regs.set_flag(Rflags::CF, (value & mask) != 0);
             if !matches!(op, BitOp::Bt) {
-                write_op(mem, regs, instr, 0, bit_update(val, op, mask))?;
+                write_op(mem, regs, instr, 0, bit_update(value, op, mask))?;
             }
         }
         OpKind::Memory => {
@@ -552,17 +552,17 @@ pub(super) fn exec_bit(
             // and an unlocked BTX needs no ordering, so both keep the plain
             // load/store pair.
             let locked = writes && instr.has_lock_prefix();
-            let val = if locked {
+            let value = if locked {
                 atomic_rmw(mem, addr, size, |old| bit_update(old, op, mask))?
             } else {
                 read_mem_value(mem, addr, size)?
             };
-            regs.set_flag(Rflags::CF, (val & mask) != 0);
+            regs.set_flag(Rflags::CF, (value & mask) != 0);
             // The locked path already stored the new operand inside `atomic_rmw`; a
             // second, unordered store here would be a plain write racing the very
             // RMW that was just taken.
             if writes && !locked {
-                write_mem_value(mem, addr, bit_update(val, op, mask), size)?;
+                write_mem_value(mem, addr, bit_update(value, op, mask), size)?;
             }
         }
         other => {

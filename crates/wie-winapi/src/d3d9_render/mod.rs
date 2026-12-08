@@ -565,12 +565,12 @@ pub fn rasterize_triangle(
                 (aw.v * (cw.y - bw.y) + bw.v * (aw.y - cw.y) + cw.v * (bw.y - aw.y)) / area_abs;
             let dv_dy =
                 (aw.v * (bw.x - cw.x) + bw.v * (cw.x - aw.x) + cw.v * (aw.x - bw.x)) / area_abs;
-            let w0 = stage.width as f32;
-            let h0 = stage.height as f32;
-            let footprint = (du_dx.abs() * w0)
-                .max(du_dy.abs() * w0)
-                .max(dv_dx.abs() * h0)
-                .max(dv_dy.abs() * h0);
+            let level0_width = stage.width as f32;
+            let level0_height = stage.height as f32;
+            let footprint = (du_dx.abs() * level0_width)
+                .max(du_dy.abs() * level0_width)
+                .max(dv_dx.abs() * level0_height)
+                .max(dv_dy.abs() * level0_height);
             footprint.max(MIN_MIP_FOOTPRINT).log2()
         } else {
             0.0
@@ -583,12 +583,12 @@ pub fn rasterize_triangle(
     let max_x = a.x.max(b.x).max(c.x).ceil() as i32;
     let min_y = a.y.min(b.y).min(c.y).floor() as i32;
     let max_y = a.y.max(b.y).max(c.y).ceil() as i32;
-    let w_i = i32::try_from(width).unwrap_or(i32::MAX);
-    let h_i = i32::try_from(height).unwrap_or(i32::MAX);
+    let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
+    let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
     let x0 = min_x.max(0);
     let y0 = min_y.max(0);
-    let x1 = max_x.min(w_i);
-    let y1 = max_y.min(h_i);
+    let x1 = max_x.min(width_i32);
+    let y1 = max_y.min(height_i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -597,7 +597,7 @@ pub fn rasterize_triangle(
     let depth_testing = frag.z_enable != 0 && frag.z_enable != D3DZB_USEW;
     let depth_writing = frag.z_enable != 0 && frag.z_write != 0;
     let blending = frag.alpha_blend != 0;
-    let width_us = usize::try_from(width).unwrap_or(0);
+    let width_px = usize::try_from(width).unwrap_or(0);
     // P5b NEON fast paths (byte-identical; the D3D9_RESTING_FRAME_HASH gate
     // proves gui_d3d9's flat/blended quads hit them without changing pixels):
     // - `fast_blend`: SRCALPHA/INVSRCALPHA/ADD → `blend_0rgb_4x` over runs of
@@ -668,16 +668,16 @@ pub fn rasterize_triangle(
             if !inside {
                 continue;
             }
-            let sum = e_ab + e_bc + e_ca;
-            if sum == 0.0 {
+            let edge_sum = e_ab + e_bc + e_ca;
+            if edge_sum == 0.0 {
                 continue;
             }
-            let wa = e_bc / sum;
-            let wb = e_ca / sum;
-            let wc = e_ab / sum;
+            let weight_a = e_bc / edge_sum;
+            let weight_b = e_ca / edge_sum;
+            let weight_c = e_ab / edge_sum;
             let index = usize::try_from(py)
                 .unwrap_or(0)
-                .saturating_mul(width_us)
+                .saturating_mul(width_px)
                 .saturating_add(usize::try_from(px).unwrap_or(0));
 
             // Perspective-correct depth + attributes: interpolate
@@ -687,15 +687,18 @@ pub fn rasterize_triangle(
             // XYZRHW w=1.0 or an orthographic projection). The transform
             // paths guarantee w > 0 (near-plane rejection); a direct
             // rasterize_triangle caller passing w <= 0 falls back to affine.
-            let ia = if a.w > 0.0 { 1.0 / a.w } else { 1.0 };
-            let ib = if b.w > 0.0 { 1.0 / b.w } else { 1.0 };
-            let ic = if c.w > 0.0 { 1.0 / c.w } else { 1.0 };
-            let iw = wa * ia + wb * ib + wc * ic;
+            let inv_w_a = if a.w > 0.0 { 1.0 / a.w } else { 1.0 };
+            let inv_w_b = if b.w > 0.0 { 1.0 / b.w } else { 1.0 };
+            let inv_w_c = if c.w > 0.0 { 1.0 / c.w } else { 1.0 };
+            let inv_w = weight_a * inv_w_a + weight_b * inv_w_b + weight_c * inv_w_c;
             let perspective = |attr_a: f32, attr_b: f32, attr_c: f32| {
-                if iw != 0.0 {
-                    (wa * attr_a * ia + wb * attr_b * ib + wc * attr_c * ic) / iw
+                if inv_w != 0.0 {
+                    (weight_a * attr_a * inv_w_a
+                        + weight_b * attr_b * inv_w_b
+                        + weight_c * attr_c * inv_w_c)
+                        / inv_w
                 } else {
-                    wa * attr_a + wb * attr_b + wc * attr_c
+                    weight_a * attr_a + weight_b * attr_b + weight_c * attr_c
                 }
             };
             // Depth test + write (before the color write, per pixel).
@@ -713,7 +716,8 @@ pub fn rasterize_triangle(
             let (rgb, alpha) = if flat_fill {
                 (flat_color, flat_alpha)
             } else {
-                let gcolor = blend_colors(wa, a.color, wb, b.color, wc, c.color);
+                let diffuse_color =
+                    blend_colors(weight_a, a.color, weight_b, b.color, weight_c, c.color);
                 let u = perspective(a.u, b.u, c.u);
                 let v = perspective(a.v, b.v, c.v);
                 match ps {
@@ -722,7 +726,7 @@ pub fn rasterize_triangle(
                         // affine-interpolated texture coordinate set 0. The
                         // shader's oC0 feeds the blend stage like the FFP result.
                         let input = PsFragmentInput {
-                            v0: color_to_float4(gcolor),
+                            v0: color_to_float4(diffuse_color),
                             v1: [0.0; 4],
                             t0: [u, v, 0.0, 1.0],
                         };
@@ -738,15 +742,15 @@ pub fn rasterize_triangle(
                     None => match tex {
                         Some(stage) if stage.color_op != D3DTOP_DISABLE => {
                             let texel = sample_texture_mip(stage, u, v, lod);
-                            let arg1 = stage_arg(stage.color_arg1, texel, gcolor);
-                            let arg2 = stage_arg(stage.color_arg2, texel, gcolor);
+                            let arg1 = stage_arg(stage.color_arg1, texel, diffuse_color);
+                            let arg2 = stage_arg(stage.color_arg2, texel, diffuse_color);
                             let rgb = eval_color_op(stage.color_op, arg1, arg2);
-                            let alpha_arg1 = stage_arg(stage.alpha_arg1, texel, gcolor);
-                            let alpha_arg2 = stage_arg(stage.alpha_arg2, texel, gcolor);
+                            let alpha_arg1 = stage_arg(stage.alpha_arg1, texel, diffuse_color);
+                            let alpha_arg2 = stage_arg(stage.alpha_arg2, texel, diffuse_color);
                             let alpha = eval_alpha_op(stage.alpha_op, alpha_arg1, alpha_arg2);
                             (rgb, alpha)
                         }
-                        _ => (gcolor & D3DCOLOR_RGB_MASK, alpha_byte(gcolor)),
+                        _ => (diffuse_color & D3DCOLOR_RGB_MASK, alpha_byte(diffuse_color)),
                     },
                 }
             };
@@ -765,7 +769,7 @@ pub fn rasterize_triangle(
                 let factor = if frag.fog_table_mode != D3DFOG_NONE {
                     fog_factor(frag, frag.fog_table_mode, z)
                 } else {
-                    wa * fog_fa + wb * fog_fb + wc * fog_fc
+                    weight_a * fog_fa + weight_b * fog_fb + weight_c * fog_fc
                 };
                 fog_blend(rgb, frag.fog_color & D3DCOLOR_RGB_MASK, factor)
             } else {
@@ -864,18 +868,18 @@ fn flush_pixel_batch(
     rgb: &[u32; 4],
     alpha: [u8; 4],
     indices: &[usize; 4],
-    n: usize,
+    pixel_count: usize,
     fast_blend: bool,
     flat_fill: bool,
     flat_color: u32,
     blending: bool,
     frag: &FragmentState<'_>,
 ) {
-    if n == 0 {
+    if pixel_count == 0 {
         return;
     }
     let base = indices.first().copied().unwrap_or(0);
-    let contiguous = n == 4
+    let contiguous = pixel_count == 4
         && indices.get(1).copied().unwrap_or(0) == base.saturating_add(1)
         && indices.get(2).copied().unwrap_or(0) == base.saturating_add(2)
         && indices.get(3).copied().unwrap_or(0) == base.saturating_add(3);
@@ -903,9 +907,9 @@ fn flush_pixel_batch(
         return;
     }
     // Scalar fallback — identical to the pre-batch write path.
-    for i in 0..n {
+    for i in 0..pixel_count {
         let index = indices.get(i).copied().unwrap_or(0);
-        let c = if blending {
+        let color = if blending {
             let dst = backbuffer.get(index).copied().unwrap_or(0);
             blend_fragment(
                 dst,
@@ -917,7 +921,7 @@ fn flush_pixel_batch(
             rgb.get(i).copied().unwrap_or(0)
         };
         if let Some(pixel) = backbuffer.get_mut(index) {
-            *pixel = c;
+            *pixel = color;
         }
     }
 }
@@ -1001,7 +1005,7 @@ pub fn rasterize_point(
     backbuffer: &mut [u32],
     width: u32,
     height: u32,
-    v: ScreenVertex,
+    vertex: ScreenVertex,
     point_size: f32,
     tex: Option<&TextureStage<'_>>,
     ps: Option<&PsProgram<'_>>,
@@ -1009,16 +1013,16 @@ pub fn rasterize_point(
     dirty: &mut Option<IRect>,
 ) {
     let half = point_size.max(1.0) * 0.5;
-    let left = (v.x - half).floor() as i32;
-    let top = (v.y - half).floor() as i32;
-    let right = (v.x + half).ceil() as i32;
-    let bottom = (v.y + half).ceil() as i32;
-    let w_i = i32::try_from(width).unwrap_or(i32::MAX);
-    let h_i = i32::try_from(height).unwrap_or(i32::MAX);
+    let left = (vertex.x - half).floor() as i32;
+    let top = (vertex.y - half).floor() as i32;
+    let right = (vertex.x + half).ceil() as i32;
+    let bottom = (vertex.y + half).ceil() as i32;
+    let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
+    let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
     let x0 = left.max(0);
     let y0 = top.max(0);
-    let x1 = right.min(w_i);
-    let y1 = bottom.min(h_i);
+    let x1 = right.min(width_i32);
+    let y1 = bottom.min(height_i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -1031,22 +1035,37 @@ pub fn rasterize_point(
             bottom: y1,
         },
     );
-    let width_us = usize::try_from(width).unwrap_or(0);
+    let width_px = usize::try_from(width).unwrap_or(0);
     for py in y0..y1 {
         for px in x0..x1 {
             let cx = px as f32 + PIXEL_CENTER;
             let cy = py as f32 + PIXEL_CENTER;
             // Half-open right/bottom: a size-1 point at a half-integer vertex
             // covers exactly the pixel containing the vertex.
-            if cx < v.x - half || cx >= v.x + half || cy < v.y - half || cy >= v.y + half {
+            if cx < vertex.x - half
+                || cx >= vertex.x + half
+                || cy < vertex.y - half
+                || cy >= vertex.y + half
+            {
                 continue;
             }
             let index = usize::try_from(py)
                 .unwrap_or(0)
-                .saturating_mul(width_us)
+                .saturating_mul(width_px)
                 .saturating_add(usize::try_from(px).unwrap_or(0));
             shade_fragment(
-                backbuffer, index, px, py, v.color, v.u, v.v, v.z, 0.0, tex, ps, frag,
+                backbuffer,
+                index,
+                px,
+                py,
+                vertex.color,
+                vertex.u,
+                vertex.v,
+                vertex.z,
+                0.0,
+                tex,
+                ps,
+                frag,
             );
         }
     }
@@ -1079,12 +1098,12 @@ pub fn rasterize_line(
     let max_x = a.x.max(b.x).ceil() as i32;
     let min_y = a.y.min(b.y).floor() as i32;
     let max_y = a.y.max(b.y).ceil() as i32;
-    let w_i = i32::try_from(width).unwrap_or(i32::MAX);
-    let h_i = i32::try_from(height).unwrap_or(i32::MAX);
+    let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
+    let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
     let x0 = min_x.max(0);
     let y0 = min_y.max(0);
-    let x1 = max_x.min(w_i);
-    let y1 = max_y.min(h_i);
+    let x1 = max_x.min(width_i32);
+    let y1 = max_y.min(height_i32);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -1110,9 +1129,9 @@ pub fn rasterize_line(
         _ => 0.0,
     };
     // Perspective-correct line interpolation (the triangle-path rule).
-    let ia = if a.w > 0.0 { 1.0 / a.w } else { 1.0 };
-    let ib = if b.w > 0.0 { 1.0 / b.w } else { 1.0 };
-    let width_us = usize::try_from(width).unwrap_or(0);
+    let inv_w_a = if a.w > 0.0 { 1.0 / a.w } else { 1.0 };
+    let inv_w_b = if b.w > 0.0 { 1.0 / b.w } else { 1.0 };
+    let width_px = usize::try_from(width).unwrap_or(0);
     for py in y0..y1 {
         for px in x0..x1 {
             let cx = px as f32 + PIXEL_CENTER;
@@ -1130,17 +1149,17 @@ pub fn rasterize_line(
             if dist2 > PIXEL_CENTER * PIXEL_CENTER {
                 continue;
             }
-            let iw = (1.0 - t) * ia + t * ib;
+            let inv_w = (1.0 - t) * inv_w_a + t * inv_w_b;
             let interp = |va: f32, vb: f32| {
-                if iw != 0.0 {
-                    ((1.0 - t) * va * ia + t * vb * ib) / iw
+                if inv_w != 0.0 {
+                    ((1.0 - t) * va * inv_w_a + t * vb * inv_w_b) / inv_w
                 } else {
                     (1.0 - t) * va + t * vb
                 }
             };
             let index = usize::try_from(py)
                 .unwrap_or(0)
-                .saturating_mul(width_us)
+                .saturating_mul(width_px)
                 .saturating_add(usize::try_from(px).unwrap_or(0));
             shade_fragment(
                 backbuffer,
@@ -1172,7 +1191,7 @@ fn shade_fragment(
     index: usize,
     px: i32,
     py: i32,
-    gcolor: u32,
+    diffuse_color: u32,
     u: f32,
     v: f32,
     z: f32,
@@ -1203,7 +1222,7 @@ fn shade_fragment(
         Some(program) => {
             // Pixel shader path (the triangle path's v0/t0 wiring).
             let input = PsFragmentInput {
-                v0: color_to_float4(gcolor),
+                v0: color_to_float4(diffuse_color),
                 v1: [0.0; 4],
                 t0: [u, v, 0.0, 1.0],
             };
@@ -1219,14 +1238,14 @@ fn shade_fragment(
         None => match tex {
             Some(stage) if stage.color_op != D3DTOP_DISABLE => {
                 let texel = sample_texture_mip(stage, u, v, lod);
-                let arg1 = stage_arg(stage.color_arg1, texel, gcolor);
-                let arg2 = stage_arg(stage.color_arg2, texel, gcolor);
+                let arg1 = stage_arg(stage.color_arg1, texel, diffuse_color);
+                let arg2 = stage_arg(stage.color_arg2, texel, diffuse_color);
                 let rgb = eval_color_op(stage.color_op, arg1, arg2);
-                let alpha_arg1 = stage_arg(stage.alpha_arg1, texel, gcolor);
-                let alpha_arg2 = stage_arg(stage.alpha_arg2, texel, gcolor);
+                let alpha_arg1 = stage_arg(stage.alpha_arg1, texel, diffuse_color);
+                let alpha_arg2 = stage_arg(stage.alpha_arg2, texel, diffuse_color);
                 (rgb, eval_alpha_op(stage.alpha_op, alpha_arg1, alpha_arg2))
             }
-            _ => (gcolor & D3DCOLOR_RGB_MASK, alpha_byte(gcolor)),
+            _ => (diffuse_color & D3DCOLOR_RGB_MASK, alpha_byte(diffuse_color)),
         },
     };
     // L3 alpha test, then fog, before the write (the triangle-path order).

@@ -24,11 +24,11 @@
 use anyhow::{Context, Result};
 use wie_cpu::CpuEngine;
 
+use super::declined;
 use super::surface::{
     SURFACE_CLIP_RECT, Surface, intersect_rect, read_format, read_rect, read_surface,
 };
-use super::{arg, declined};
-use crate::gdi32::ArgReg;
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// The byte pattern SDL replicates across a row for one destination pixel
@@ -78,7 +78,7 @@ fn fill_rect(
     let row_bytes = width * bpp;
     let row_stride = i64::from(surface.pitch);
     // `pixels = dst->pixels + rect->y * dst->pitch + rect->x * BytesPerPixel`
-    let start = i64::from(rect.y)
+    let rect_offset = i64::from(rect.y)
         .checked_mul(row_stride)
         .and_then(|y| {
             i64::from(rect.x)
@@ -88,7 +88,7 @@ fn fill_rect(
         .context("fill offset overflow")?;
     let base = surface
         .pixels
-        .checked_add_signed(start)
+        .checked_add_signed(rect_offset)
         .context("fill base address overflow")?;
     for row in 0..height {
         let delta = row_stride
@@ -169,9 +169,9 @@ fn fill_rects(
         // "Unsupported pixel format" for any other width.
         return Ok(None);
     };
-    for index in 0..count.max(0) {
+    for rect_index in 0..count.max(0) {
         let rect_va = rects_va
-            .checked_add(u64::try_from(index).unwrap_or(0) * 8)
+            .checked_add(u64::try_from(rect_index).unwrap_or(0) * 8)
             .context("fill rect list address overflow")?;
         let rect = read_rect(engine, rect_va)?;
         let Some(clipped) = intersect_rect(rect, surface.clip_rect) else {
@@ -185,9 +185,9 @@ fn fill_rects(
 /// `int SDL_FillRect(SDL_Surface *dst, const SDL_Rect *rect, Uint32 color)`.
 pub(crate) fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let dst_va = arg(engine, ArgReg::Rcx, "SDL_FillRect")?;
-    let rect_va = arg(engine, ArgReg::Rdx, "SDL_FillRect")?;
-    let color = arg(engine, ArgReg::R8, "SDL_FillRect")? as u32;
+    let dst_va = read_arg(engine, ArgReg::Rcx, "SDL_FillRect")?;
+    let rect_va = read_arg(engine, ArgReg::Rdx, "SDL_FillRect")?;
+    let color = read_arg(engine, ArgReg::R8, "SDL_FillRect")? as u32;
 
     let Some(surface) = read_surface(engine, dst_va)? else {
         // `SDL_InvalidParamError("SDL_FillRect(): dst")`.
@@ -218,10 +218,10 @@ pub(crate) fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 /// Uint32 color)`.
 pub(crate) fn handle_fill_rects(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let dst_va = arg(engine, ArgReg::Rcx, "SDL_FillRects")?;
-    let rects_va = arg(engine, ArgReg::Rdx, "SDL_FillRects")?;
-    let count = arg(engine, ArgReg::R8, "SDL_FillRects")? as u32 as i32;
-    let color = arg(engine, ArgReg::R9, "SDL_FillRects")? as u32;
+    let dst_va = read_arg(engine, ArgReg::Rcx, "SDL_FillRects")?;
+    let rects_va = read_arg(engine, ArgReg::Rdx, "SDL_FillRects")?;
+    let count = read_arg(engine, ArgReg::R8, "SDL_FillRects")? as u32 as i32;
+    let color = read_arg(engine, ArgReg::R9, "SDL_FillRects")? as u32;
 
     let Some(surface) = read_surface(engine, dst_va)? else {
         // `SDL_InvalidParamError("SDL_FillRects(): dst")`.

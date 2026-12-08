@@ -278,12 +278,14 @@ impl ScreenBuffer {
         let copy_cols = usize::from(width.min(self.width));
         for row in 0..copy_rows {
             for col in 0..copy_cols {
-                let from = row
+                let source_index = row
                     .saturating_mul(usize::from(self.width))
                     .saturating_add(col);
-                let to = row.saturating_mul(usize::from(width)).saturating_add(col);
-                if let (Some(cell), Some(slot)) = (self.cells.get(from).copied(), next.get_mut(to))
-                {
+                let target_index = row.saturating_mul(usize::from(width)).saturating_add(col);
+                if let (Some(cell), Some(slot)) = (
+                    self.cells.get(source_index).copied(),
+                    next.get_mut(target_index),
+                ) {
                     *slot = cell;
                 }
             }

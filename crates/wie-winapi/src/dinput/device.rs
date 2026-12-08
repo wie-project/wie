@@ -15,13 +15,13 @@ use std::ops::Deref;
 
 use zerocopy::IntoBytes;
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::{
     DiDataFormat, DiDevCaps, DiDeviceInstance, DiDeviceObjectData, DiMouseState2,
     DiObjectDataFormat,
 };
 use crate::guest_memory::{read_u32, with_typed_read, with_typed_write};
 use crate::state::MOUSE_BUTTON_SLOTS;
+use crate::win64_args::{ArgReg, read_arg};
 
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
@@ -452,7 +452,7 @@ fn get_device_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
                     .saturating_mul(u64::from(OBJECT_DATA_SIZE)),
             )
             .context("DIDEVICEOBJECTDATA address overflow")?;
-        let data = DiDeviceObjectData {
+        let object_data = DiDeviceObjectData {
             offset: object.offset,
             data: word_at(&report, object.offset),
             timestamp,
@@ -460,7 +460,7 @@ fn get_device_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
             app_data: 0,
         };
         with_typed_write::<DiDeviceObjectData, _, _>(engine, entry_va, |entry| {
-            *entry = data;
+            *entry = object_data;
             Ok(())
         })
         .context("failed to write DIDEVICEOBJECTDATA")?;
@@ -566,10 +566,10 @@ const WHEEL_DELTA: i32 = 120;
 /// [`MOUSE_BUTTON_SLOTS`], the one table that also carries the `VK_*` codes
 /// `GetKeyState` / `GetAsyncKeyState` / `GetKeyboardState` project, so the two
 /// spellings of "which button is down" cannot drift apart.
-fn mouse_buttons(mk: u16) -> [u8; 8] {
+fn mouse_buttons(button_mask: u16) -> [u8; 8] {
     let mut buttons = [0_u8; 8];
     for (_, bit, index) in MOUSE_BUTTON_SLOTS {
-        if mk & bit == 0 {
+        if button_mask & bit == 0 {
             continue;
         }
         if let Some(slot) = buttons.get_mut(index) {

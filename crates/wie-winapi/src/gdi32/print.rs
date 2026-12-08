@@ -21,14 +21,15 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use crate::gdi32::{ArgReg, read_arg};
 use crate::guest_layout::DocInfoW;
-use crate::guest_memory::{checked_address, read_i32, with_typed_read};
+use crate::guest_memory::with_typed_read;
 use crate::guest_string::{
     read_ansi_lossy as read_guest_ansi_lossy, read_utf16_lossy as read_guest_utf16_lossy,
 };
 use crate::handles::{Hbrush, Hdc, Hpen};
 use crate::user32::low_i32;
+use crate::win64_args::arg;
+use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::state::{
@@ -40,8 +41,8 @@ use super::state::{
 ///
 /// Any driver name produces a print DC with the default pick (US Letter,
 /// portrait, 1 copy) — generic-app support (RNotepad never calls this; its
-/// print DC comes from `PrintDlgW` with `PD_RETURNDC`, wired by the comdlg32
-/// lane). `lpszDevice` / `lpszOutput` / `lpInitData` are ignored in P1a.
+/// print DC comes from a guest `PrintDlg` result, which lands here as a
+/// `CreateDCW`). `lpszDevice` / `lpszOutput` / `lpInitData` are ignored in P1a.
 pub fn handle_create_dc_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -303,11 +304,8 @@ pub fn handle_rectangle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         read_arg(engine, ArgReg::R9, "Rectangle")?,
         "Rectangle right",
     )?;
-    let rsp = engine
-        .read_rsp()
-        .context("failed to read RSP for Rectangle")?;
-    let bottom = read_i32(engine, checked_address(rsp, 0x28, "Rectangle bottom"))
-        .context("failed to read Rectangle bottom")?;
+    let bottom =
+        low_i32(arg(engine, 4)?, "Rectangle bottom").context("failed to read Rectangle bottom")?;
 
     let dc_handle = Hdc::from(hdc);
     // Resolve pen/brush BEFORE the job borrow so the two &mut accesses stay
@@ -367,25 +365,25 @@ fn draw_rect_canvas(
     if let Some(color) = fill {
         for y in y0..y1 {
             for x in x0..x1 {
-                set_px(canvas, x, y, color);
+                set_pixel(canvas, x, y, color);
             }
         }
     }
 
     if let Some(color) = stroke {
         for x in x0..x1 {
-            set_px(canvas, x, y0, color);
-            set_px(canvas, x, y1 - 1, color);
+            set_pixel(canvas, x, y0, color);
+            set_pixel(canvas, x, y1 - 1, color);
         }
         for y in y0..y1 {
-            set_px(canvas, x0, y, color);
-            set_px(canvas, x1 - 1, y, color);
+            set_pixel(canvas, x0, y, color);
+            set_pixel(canvas, x1 - 1, y, color);
         }
     }
 }
 
 /// Set `(x, y)` to `color` when in bounds (tolerates partially-clipped rects).
-fn set_px(canvas: &mut PageCanvas, x: i64, y: i64, color: u32) {
+fn set_pixel(canvas: &mut PageCanvas, x: i64, y: i64, color: u32) {
     let Ok(x) = u32::try_from(x) else {
         return;
     };
@@ -404,7 +402,7 @@ fn set_px(canvas: &mut PageCanvas, x: i64, y: i64, color: u32) {
 /// P1b. When `WIE_PRINT_TO` is unset the pages are dropped with an info log.
 /// Per-page failures are logged, not fatal.
 fn write_pages_bmp(dc: Hdc, doc_name: &str, pages: &[PageCanvas]) {
-    let dir = match std::env::var("WIE_PRINT_TO") {
+    let output_dir = match std::env::var("WIE_PRINT_TO") {
         Ok(dir) => PathBuf::from(dir),
         Err(_) => {
             tracing::info!(
@@ -417,7 +415,7 @@ fn write_pages_bmp(dc: Hdc, doc_name: &str, pages: &[PageCanvas]) {
         }
     };
     for (i, page) in pages.iter().enumerate() {
-        let path = dir.join(format!("page-{}.bmp", i + 1));
+        let path = output_dir.join(format!("page-{}.bmp", i + 1));
         match write_bmp(&path, page) {
             Ok(()) => tracing::info!(path = %path.display(), "EndDoc: wrote print page"),
             Err(err) => {
@@ -448,47 +446,51 @@ fn write_bmp(path: &std::path::Path, page: &PageCanvas) -> Result<()> {
         .and_then(|n| n.checked_add(pixel_bytes))
         .context("BMP file size overflow")?;
 
-    let mut data = Vec::with_capacity(usize::try_from(file_size).unwrap_or(0));
+    let mut file_bytes = Vec::with_capacity(usize::try_from(file_size).unwrap_or(0));
     // BITMAPFILEHEADER (14 bytes).
-    data.extend_from_slice(&0x4D42_u16.to_le_bytes()); // "BM"
-    data.extend_from_slice(&u32::try_from(file_size).unwrap_or(0).to_le_bytes()); // bfSize
-    data.extend_from_slice(&0_u16.to_le_bytes()); // bfReserved1
-    data.extend_from_slice(&0_u16.to_le_bytes()); // bfReserved2
-    data.extend_from_slice(&54_u32.to_le_bytes()); // bfOffBits
+    file_bytes.extend_from_slice(&0x4D42_u16.to_le_bytes()); // "BM"
+    file_bytes.extend_from_slice(&u32::try_from(file_size).unwrap_or(0).to_le_bytes()); // bfSize
+    file_bytes.extend_from_slice(&0_u16.to_le_bytes()); // bfReserved1
+    file_bytes.extend_from_slice(&0_u16.to_le_bytes()); // bfReserved2
+    file_bytes.extend_from_slice(&54_u32.to_le_bytes()); // bfOffBits
     // BITMAPINFOHEADER (40 bytes).
-    data.extend_from_slice(&40_u32.to_le_bytes()); // biSize
-    data.extend_from_slice(&u32::try_from(width).unwrap_or(0).to_le_bytes()); // biWidth
-    data.extend_from_slice(&u32::try_from(height).unwrap_or(0).to_le_bytes()); // biHeight
-    data.extend_from_slice(&1_u16.to_le_bytes()); // biPlanes
-    data.extend_from_slice(&24_u16.to_le_bytes()); // biBitCount
-    data.extend_from_slice(&0_u32.to_le_bytes()); // biCompression (BI_RGB)
-    data.extend_from_slice(&u32::try_from(pixel_bytes).unwrap_or(0).to_le_bytes()); // biSizeImage
-    data.extend_from_slice(&0_i32.to_le_bytes()); // biXPelsPerMeter
-    data.extend_from_slice(&0_i32.to_le_bytes()); // biYPelsPerMeter
-    data.extend_from_slice(&0_u32.to_le_bytes()); // biClrUsed
-    data.extend_from_slice(&0_u32.to_le_bytes()); // biClrImportant
+    file_bytes.extend_from_slice(&40_u32.to_le_bytes()); // biSize
+    file_bytes.extend_from_slice(&u32::try_from(width).unwrap_or(0).to_le_bytes()); // biWidth
+    file_bytes.extend_from_slice(&u32::try_from(height).unwrap_or(0).to_le_bytes()); // biHeight
+    file_bytes.extend_from_slice(&1_u16.to_le_bytes()); // biPlanes
+    file_bytes.extend_from_slice(&24_u16.to_le_bytes()); // biBitCount
+    file_bytes.extend_from_slice(&0_u32.to_le_bytes()); // biCompression (BI_RGB)
+    file_bytes.extend_from_slice(&u32::try_from(pixel_bytes).unwrap_or(0).to_le_bytes()); // biSizeImage
+    file_bytes.extend_from_slice(&0_i32.to_le_bytes()); // biXPelsPerMeter
+    file_bytes.extend_from_slice(&0_i32.to_le_bytes()); // biYPelsPerMeter
+    file_bytes.extend_from_slice(&0_u32.to_le_bytes()); // biClrUsed
+    file_bytes.extend_from_slice(&0_u32.to_le_bytes()); // biClrImportant
 
     // Bottom-up rows: file row 0 is the LAST canvas row (top-down → flip).
-    let pad = u32::try_from(row_padded - row_bytes).unwrap_or(0);
-    let mut row = Vec::with_capacity(usize::try_from(row_padded).unwrap_or(0));
+    let row_pad_bytes = u32::try_from(row_padded - row_bytes).unwrap_or(0);
+    let mut padded_row = Vec::with_capacity(usize::try_from(row_padded).unwrap_or(0));
     let mut y = page.height;
     while y > 0 {
         y -= 1;
-        row.clear();
-        let base = u64::from(y).saturating_mul(width);
+        padded_row.clear();
+        let row_base = u64::from(y).saturating_mul(width);
         for x in 0..page.width {
-            let idx = usize::try_from(base + u64::from(x)).unwrap_or(0);
-            let px = page.pixels.get(idx).copied().unwrap_or(0x00FF_FFFF);
-            row.push(u8::try_from((px >> 16) & 0xFF).unwrap_or(0)); // B
-            row.push(u8::try_from((px >> 8) & 0xFF).unwrap_or(0)); // G
-            row.push(u8::try_from(px & 0xFF).unwrap_or(0)); // R
+            let pixel_index = usize::try_from(row_base + u64::from(x)).unwrap_or(0);
+            let pixel_value = page.pixels.get(pixel_index).copied().unwrap_or(0x00FF_FFFF);
+            padded_row.push(u8::try_from((pixel_value >> 16) & 0xFF).unwrap_or(0)); // B
+            padded_row.push(u8::try_from((pixel_value >> 8) & 0xFF).unwrap_or(0)); // G
+            padded_row.push(u8::try_from(pixel_value & 0xFF).unwrap_or(0)); // R
         }
-        row.extend(std::iter::repeat_n(0_u8, usize::try_from(pad).unwrap_or(0)));
-        data.extend_from_slice(&row);
+        padded_row.extend(std::iter::repeat_n(
+            0_u8,
+            usize::try_from(row_pad_bytes).unwrap_or(0),
+        ));
+        file_bytes.extend_from_slice(&padded_row);
     }
 
     let mut file = std::fs::File::create(path).context("failed to create BMP file")?;
-    file.write_all(&data).context("failed to write BMP file")?;
+    file.write_all(&file_bytes)
+        .context("failed to write BMP file")?;
     Ok(())
 }
 
@@ -510,32 +512,21 @@ mod tests {
     use crate::handles::{Hbrush, Hdc, Hpen};
     use crate::state::{
         DEFAULT_ENVIRONMENT, DllStateMap, HeapState, KernelState, ModuleState, ProcessState,
-        WinApiControlSignal, WinApiEnvironment, WinApiState,
+        WinApiControlSignal, WinApiState,
     };
     use crate::sync_obj::SyncState;
     use crate::thread::ThreadState;
     use crate::user32::handle_inflate_rect;
     use crate::{HandlerContext, WinApiHandlerResult, present};
 
+    use crate::test_support::{test_engine, test_environment};
+
     use super::{
         handle_abort_doc, handle_create_dc_w, handle_end_doc, handle_end_page, handle_set_map_mode,
         handle_start_doc_w, handle_start_page,
     };
 
-    const STACK_VA: u64 = 0x100_0000;
     const STACK_TOP: u64 = 0x100_FF00;
-
-    fn test_engine() -> IcedCpu {
-        let mut cpu = IcedCpu::open_x86_64();
-        cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::ALL)
-            .expect("map test memory");
-        cpu.mem_map(STACK_VA, 0x1_0000, wie_cpu::RwxPerms::ALL)
-            .expect("map test stack");
-        cpu.mem_write(STACK_TOP, &0_u64.to_le_bytes())
-            .expect("write return address");
-        cpu.write_rsp(STACK_TOP).ok();
-        cpu
-    }
 
     fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
         cpu.write_rcx(rcx).ok();
@@ -555,25 +546,13 @@ mod tests {
             .expect("write 6th stack arg");
     }
 
-    fn write_utf16(cpu: &mut IcedCpu, addr: u64, s: &str) {
+    fn write_utf16(cpu: &mut IcedCpu, addr: u64, text: &str) {
         let mut bytes = Vec::new();
-        for unit in s.encode_utf16() {
+        for unit in text.encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
         bytes.extend_from_slice(&0_u16.to_le_bytes());
         cpu.mem_write(addr, &bytes).expect("write utf16 string");
-    }
-
-    fn test_environment() -> WinApiEnvironment {
-        WinApiEnvironment {
-            image_base: 0,
-            command_line_a_ptr: 0,
-            command_line_w_ptr: 0,
-            environment_strings_w_ptr: 0,
-            module_file_name_a_ptr: 0,
-            module_file_name_w_ptr: 0,
-            process_heap_handle: 0,
-        }
     }
 
     /// Default state with a bump heap covering [0x2000, 0x10000).
@@ -609,8 +588,6 @@ mod tests {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: crate::GuestStdinMode::InjectOnly,
-                ucrt_files: ahash::HashMap::default(),
-                ucrt_next_file_va: 0x0000_0000_6900_0000,
                 cached_streams: ahash::HashMap::default(),
             },
             process: ProcessState {
@@ -635,6 +612,7 @@ mod tests {
                 threads: ThreadState::primary(),
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::default(),
+                wine_dbg_prefix: ahash::HashMap::default(),
             },
             dll_states: DllStateMap::new(),
             message_queue: Arc::new(Mutex::new(present::MessageQueue::default())),
@@ -646,6 +624,7 @@ mod tests {
                     crate::dll_loader::REAL_MODULE_HANDLE_BASE,
                 ),
                 host_exports: ahash::HashMap::default(),
+                lifecycle: Default::default(),
             },
         }
     }
@@ -1162,7 +1141,7 @@ mod tests {
             .expect("current page")
     }
 
-    fn px(canvas: &crate::gdi32::state::PageCanvas, x: u32, y: u32) -> u32 {
+    fn pixel_at(canvas: &crate::gdi32::state::PageCanvas, x: u32, y: u32) -> u32 {
         canvas
             .pixels
             .get(usize::try_from(u64::from(y) * u64::from(canvas.width) + u64::from(x)).unwrap())
@@ -1194,16 +1173,20 @@ mod tests {
             .current
             .as_ref()
             .unwrap();
-        assert_eq!(px(canvas, 100, 100), 0, "top-left border = BLACK_PEN");
-        assert_eq!(px(canvas, 399, 299), 0, "bottom-right border");
+        assert_eq!(pixel_at(canvas, 100, 100), 0, "top-left border = BLACK_PEN");
+        assert_eq!(pixel_at(canvas, 399, 299), 0, "bottom-right border");
         assert_eq!(
-            px(canvas, 200, 200),
+            pixel_at(canvas, 200, 200),
             0x00FF_FFFF,
             "interior stays white (NULL_BRUSH)"
         );
-        assert_eq!(px(canvas, 0, 0), 0x00FF_FFFF, "outside the rect untouched");
-        assert_eq!(px(canvas, 100, 150), 0, "left edge");
-        assert_eq!(px(canvas, 250, 100), 0, "top edge");
+        assert_eq!(
+            pixel_at(canvas, 0, 0),
+            0x00FF_FFFF,
+            "outside the rect untouched"
+        );
+        assert_eq!(pixel_at(canvas, 100, 150), 0, "left edge");
+        assert_eq!(pixel_at(canvas, 250, 100), 0, "top edge");
     }
 
     /// GetStockObject(pen_stock) + GetStockObject(brush_stock), then
@@ -1260,7 +1243,7 @@ mod tests {
                 .current
                 .as_ref()
                 .unwrap();
-            assert_eq!(px(canvas, 10, 10), 0x00FF_FFFF, "WHITE_PEN border");
+            assert_eq!(pixel_at(canvas, 10, 10), 0x00FF_FFFF, "WHITE_PEN border");
         }
 
         // NULL_PEN → no stroke at all.
@@ -1285,7 +1268,7 @@ mod tests {
                 .as_ref()
                 .unwrap();
             assert_eq!(
-                px(canvas, 5, 5),
+                pixel_at(canvas, 5, 5),
                 0x00FF_FFFF,
                 "NULL_PEN leaves the pixel white"
             );
@@ -1312,7 +1295,7 @@ mod tests {
                 .current
                 .as_ref()
                 .unwrap();
-            assert_eq!(px(canvas, 20, 20), 0x0000_FF00, "live pen color");
+            assert_eq!(pixel_at(canvas, 20, 20), 0x0000_FF00, "live pen color");
         }
     }
 
@@ -1339,9 +1322,9 @@ mod tests {
             .current
             .as_ref()
             .unwrap();
-        assert_eq!(px(canvas, 0, 0), 0, "clipped corner still stroked");
+        assert_eq!(pixel_at(canvas, 0, 0), 0, "clipped corner still stroked");
         assert_eq!(
-            px(canvas, 99, 99),
+            pixel_at(canvas, 99, 99),
             0,
             "clipped bottom-right of the 100×100 rect"
         );

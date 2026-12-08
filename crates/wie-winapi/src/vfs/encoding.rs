@@ -8,6 +8,8 @@ pub const CP_ACP: u32 = 1252;
 /// OEM code page returned by `GetOEMCP`.
 pub const CP_OEMCP: u32 = 437;
 /// UTF-8 code page.
+/// US-ASCII: Wine's CRT converts its "C" locale tables through it.
+const CP_US_ASCII: u32 = 20127;
 pub const CP_UTF8: u32 = 65001;
 /// UTF-16LE code page (`WideCharToMultiByte` / `MultiByteToWideChar`).
 pub const CP_UTF16: u32 = 1200;
@@ -50,25 +52,25 @@ pub fn unicode_to_cp1252_byte(ch: char) -> Option<u8> {
 /// Decode ACP/Windows-1252 bytes to a Rust UTF-8 string.
 #[must_use]
 pub fn decode_acp(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+    let mut decoded = String::with_capacity(bytes.len());
     for &b in bytes {
         if let Some(ch) = char::from_u32(u32::from(cp1252_byte_to_u16(b))) {
-            out.push(ch);
+            decoded.push(ch);
         } else {
-            out.push('\u{FFFD}');
+            decoded.push('\u{FFFD}');
         }
     }
-    out
+    decoded
 }
 
 /// Encode a Rust string to ACP/Windows-1252 bytes (unmappable → `?`).
 #[must_use]
 pub fn encode_acp(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len());
+    let mut encoded = Vec::with_capacity(text.len());
     for ch in text.chars() {
-        out.push(unicode_to_cp1252_byte(ch).unwrap_or(b'?'));
+        encoded.push(unicode_to_cp1252_byte(ch).unwrap_or(b'?'));
     }
-    out
+    encoded
 }
 
 /// Decode guest ANSI string bytes, preferring UTF-8 (WIE's A-string
@@ -92,6 +94,7 @@ pub fn multibyte_to_wide(code_page: u32, bytes: &[u8]) -> Vec<u16> {
     match code_page {
         CP_ACP => bytes.iter().map(|&b| cp1252_byte_to_u16(b)).collect(), // 1252
         0 | 1 | 2 | 3 | CP_OEMCP => bytes.iter().map(|&b| u16::from(b)).collect(),
+        CP_US_ASCII => bytes.iter().map(|&b| u16::from(b & 0x7f)).collect(),
         CP_UTF8 => match std::str::from_utf8(bytes) {
             Ok(s) => s.encode_utf16().collect(),
             Err(_) => String::from_utf8_lossy(bytes).encode_utf16().collect(),
@@ -116,14 +119,18 @@ pub fn wide_to_multibyte(code_page: u32, units: &[u16]) -> Option<Vec<u8>> {
         0 | CP_ACP => encode_acp(&text), // CP_ACP == 1252
         CP_OEMCP | 1 | 2 | 3 => text
             .chars()
-            .map(|c| {
-                let cp = u32::from(c);
+            .map(|character| {
+                let cp = u32::from(character);
                 if cp <= 0xFF {
                     u8::try_from(cp).unwrap_or(b'?')
                 } else {
                     b'?'
                 }
             })
+            .collect(),
+        CP_US_ASCII => text
+            .chars()
+            .map(|c| u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(b'?'))
             .collect(),
         // UTF-8 and unknown pages: emit UTF-8 bytes (matches prior host path).
         _ => text.into_bytes(),

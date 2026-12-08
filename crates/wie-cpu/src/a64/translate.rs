@@ -15,7 +15,7 @@ use super::asm::{self, Logic, Size};
 #[cfg(test)]
 use super::flags::live_shadow_flags;
 use super::flags::{LiveFlags, SHADOW_BIT, analyze_flags, condition};
-use super::{EXIT_LOOKUP, EXIT_UNSUPPORTED, TABLE_BITS, invalid_access};
+use super::{EXIT_ILLEGAL, EXIT_LOOKUP, EXIT_UNSUPPORTED, TABLE_BITS, invalid_access};
 
 pub(super) const RSP: u32 = 4;
 /// Scratch: effective address, and the operand of every exit.
@@ -496,6 +496,7 @@ impl Emitter {
             Mnemonic::Div => self.divide(instr, false)?,
             Mnemonic::Idiv => self.divide(instr, true)?,
             Mnemonic::Cmpxchg => self.cmpxchg(instr, flags_live)?,
+            Mnemonic::Cmpxchg16b => self.cmpxchg16b(instr, flags_live)?,
             Mnemonic::Lea => self.load_address(instr)?,
             Mnemonic::Push => self.push(instr)?,
             Mnemonic::Pop => self.pop(instr)?,
@@ -605,6 +606,13 @@ impl Emitter {
             Mnemonic::Ret if instr.op_count() == 1 && instr.op0_kind() == OpKind::Immediate16 => {
                 self.ret(u32::from(instr.immediate16()));
             }
+            // Raised where it stands, so the guest's handlers see its address.
+            Mnemonic::Ud2 => self.exit(EXIT_ILLEGAL, instr.ip()),
+            Mnemonic::Loop
+            | Mnemonic::Loope
+            | Mnemonic::Loopne
+            | Mnemonic::Jrcxz
+            | Mnemonic::Jecxz => self.counted_branch(instr)?,
             _ if instr.is_jcc_short_or_near() => {
                 let cond = condition(instr.condition_code()).ok_or_else(|| unsupported(instr))?;
                 self.branch(asm::b_cond(cond), instr.near_branch_target());
@@ -1096,6 +1104,54 @@ mod tests {
         // and no backend runs it.
         let code = unit(&[0x0f, 0x05, 0xc3]);
         assert!(code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+    }
+
+    #[test]
+    fn cmpxchg16b_is_one_caspal_that_keeps_the_other_flags() {
+        // `lock cmpxchg16b [rcx]; ret` — `ret` reads every flag, so N, C and V
+        // are restored around the ZF computation.
+        let code = unit(&[0xf0, 0x48, 0x0f, 0xc7, 0x09, 0xc3]);
+        assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+        assert!(code.contains(&asm::compare_swap_pair(ADDR, TAIL, AUX)));
+        assert!(code.contains(&asm::rmif(AUX, 28, 0b1011)));
+    }
+
+    #[test]
+    fn ud2_raises_where_it_stands() {
+        let code = unit(&[0x90, 0x0f, 0x0b]);
+        assert!(code.contains(&crate::a64::trap(EXIT_ILLEGAL)));
+        assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+    }
+
+    #[test]
+    fn rarer_integer_forms_are_translated() {
+        for (name, bytes) in [
+            ("lahf", &[0x9f, 0xc3][..]),
+            ("sahf", &[0x9e, 0xc3]),
+            ("xlat", &[0xd7, 0xc3]),
+            ("enter 0x20,0", &[0xc8, 0x20, 0x00, 0x00, 0xc3]),
+            ("mov eax,ds", &[0x8c, 0xd8, 0xc3]),
+            ("mov word [rsi],cs", &[0x8c, 0x0e, 0xc3]),
+            ("prefetch [rsi]", &[0x0f, 0x0d, 0x06, 0xc3]),
+            ("loop", &[0xe2, 0xfe, 0xc3]),
+            ("loope", &[0xe1, 0xfe, 0xc3]),
+            ("loopne", &[0xe0, 0xfe, 0xc3]),
+            ("jrcxz", &[0xe3, 0x00, 0xc3]),
+            ("jecxz", &[0x67, 0xe3, 0x00, 0xc3]),
+        ] {
+            let code = unit(bytes);
+            assert!(
+                !code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)),
+                "{name}"
+            );
+        }
+        // Nested frames and a 32-bit count are not.
+        for bytes in [
+            &[0xc8, 0x20, 0x00, 0x01, 0xc3][..],
+            &[0x67, 0xe2, 0xfd, 0xc3],
+        ] {
+            assert!(unit(bytes).contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+        }
     }
 
     #[test]

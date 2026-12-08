@@ -5,7 +5,7 @@
 //! Operands are read zero-extended into scratch registers, computed on, and
 //! written back last, so a refused store faults with nothing changed.
 
-use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Code, ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use super::asm::{self, Atomic, Bitfield, Cond, Logic, Size, ZR};
 use super::divide_error;
@@ -28,9 +28,19 @@ const U: u32 = 19;
 const RAX: u32 = 0;
 const RCX: u32 = 1;
 const RDX: u32 = 2;
+const RBX: u32 = 3;
 const RBP: u32 = 5;
 const RSI: u32 = 6;
 const RDI: u32 = 7;
+
+const AL: Operand = Operand {
+    place: Place::Register(RAX, false),
+    width: 8,
+};
+const AH: Operand = Operand {
+    place: Place::Register(RAX, true),
+    width: 8,
+};
 
 const C_BIT: u32 = 0b0010;
 const V_BIT: u32 = 0b0001;
@@ -303,6 +313,34 @@ impl Emitter {
         self.op(asm::cset(into, Cond::Lo));
     }
 
+    /// `loop`, `loope`, `loopne`, `jrcxz` and `jecxz` on a 64-bit address
+    /// size. The count moves without the flags, which `loope`/`loopne` read.
+    pub(super) fn counted_branch(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+        let target = instr.near_branch_target();
+        match instr.code() {
+            Code::Jrcxz_rel8_64 => self.branch(asm::cbz(RCX), target),
+            Code::Jecxz_rel8_64 => self.branch(asm::cbz_sized(false, RCX), target),
+            Code::Loop_rel8_64_RCX => {
+                self.sub_imm(RCX, RCX, 1);
+                self.branch(asm::cbnz(RCX), target);
+            }
+            code @ (Code::Loope_rel8_64_RCX | Code::Loopne_rel8_64_RCX) => {
+                self.sub_imm(RCX, RCX, 1);
+                // Out of the loop when `ZF` says so, whatever the count.
+                let out = if code == Code::Loope_rel8_64_RCX {
+                    Cond::Ne
+                } else {
+                    Cond::Eq
+                };
+                let skip = self.forward(asm::b_cond(out));
+                self.branch(asm::cbnz(RCX), target);
+                self.land(instr, skip)?;
+            }
+            _ => return Err(unsupported(instr)),
+        }
+        Ok(())
+    }
+
     // ── the dispatch ─────────────────────────────────────────────────────
 
     /// `Err` when the instruction is not one of these.
@@ -318,6 +356,22 @@ impl Emitter {
                 self.general_alu(instr, flags_live)
             }
             M::Inc | M::Dec | M::Neg | M::Not => self.general_unary(instr, flags_live),
+            // `mov r/m, sreg`: x64 Windows runs with fixed selectors, and no
+            // guest has a reason to load its own.
+            M::Mov
+                if instr.op1_kind() == OpKind::Register
+                    && instr.op1_register().is_segment_register() =>
+            {
+                let selector = match instr.op1_register() {
+                    Register::CS => 0x33,
+                    Register::FS => 0x53,
+                    _ => 0x2b,
+                };
+                let to = self.operand(instr, 0)?;
+                self.imm(A, selector);
+                self.write(to, A);
+                Ok(())
+            }
             M::Mov => {
                 let to = self.operand(instr, 0)?;
                 // The source before the address of a memory destination: both
@@ -429,6 +483,45 @@ impl Emitter {
                 self.set_rflags(A);
                 Ok(())
             }
+            M::Lahf => {
+                self.rflags(A);
+                self.write(AH, A);
+                Ok(())
+            }
+            M::Sahf => {
+                // `SF ZF AF PF CF` from `ah`; `OF` and `DF` stay.
+                self.rflags(A);
+                self.op(asm::bitfield(true, Bitfield::Unsigned, B, RAX, 8, 15));
+                self.op(asm::bitfield(true, Bitfield::Insert, A, B, 0, 7));
+                self.set_rflags(A);
+                Ok(())
+            }
+            M::Xlatb => {
+                // Not `[ebx + al]`, nor one off `fs`/`gs`.
+                if instr.memory_base() != Register::RBX || instr.segment_prefix() != Register::None
+                {
+                    return Err(unsupported(instr));
+                }
+                self.zero_extend(PTR, RAX, 8);
+                self.op(asm::add_sub(true, false, false, PTR, PTR, RBX, 0));
+                self.access(&at_pointer(), Size::B, true, A);
+                self.write(AL, A);
+                Ok(())
+            }
+            // `enter n, 0`: `push rbp; mov rbp, rsp; sub rsp, n`. Nested
+            // frames copy display pointers, and no compiler emits them.
+            M::Enter => {
+                if instr.code() != Code::Enterq_imm16_imm8 || instr.immediate8_2nd() != 0 {
+                    return Err(unsupported(instr));
+                }
+                // The frame pointer in `A`: `access` clobbers `T`.
+                self.sub_imm(A, RSP, 8);
+                self.access(&memory_at(A), Size::X, false, RBP);
+                self.op(asm::mov(true, RBP, A));
+                self.imm(U, u64::from(instr.immediate16()));
+                self.op(asm::add_sub(true, true, false, RSP, A, U, 0));
+                Ok(())
+            }
             M::Leave => {
                 // The load first: a fault leaves `rsp` alone.
                 self.access(&memory_at(RBP), Size::X, true, A);
@@ -467,7 +560,8 @@ impl Emitter {
             | M::Prefetcht1
             | M::Prefetcht2
             | M::Prefetchw
-            | M::Prefetchwt1 => Ok(()),
+            | M::Prefetchwt1
+            | M::Prefetch => Ok(()),
             M::Mul | M::Imul | M::Div | M::Idiv => self.general_multiply_divide(instr, flags_live),
             M::Lodsb
             | M::Lodsw

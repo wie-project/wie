@@ -93,13 +93,13 @@ pub(crate) fn fill_backbuffer_rect(
 /// real since L4: a point list uses one vertex per point, a line list two per
 /// line, a line strip `count + 1`.
 pub(crate) fn primitive_vertex_count(primitive_type: u64, primitive_count: u64) -> Option<usize> {
-    let count = usize::try_from(primitive_count & u64::from(u32::MAX)).unwrap_or(0);
+    let primitives = usize::try_from(primitive_count & u64::from(u32::MAX)).unwrap_or(0);
     match u32::try_from(primitive_type & u64::from(u32::MAX)).unwrap_or(u32::MAX) {
-        D3DPT_POINTLIST => Some(count),
-        D3DPT_LINELIST => count.checked_mul(2),
-        D3DPT_LINESTRIP => count.checked_add(1),
-        D3DPT_TRIANGLELIST => count.checked_mul(3),
-        D3DPT_TRIANGLESTRIP | D3DPT_TRIANGLEFAN => count.checked_add(2),
+        D3DPT_POINTLIST => Some(primitives),
+        D3DPT_LINELIST => primitives.checked_mul(2),
+        D3DPT_LINESTRIP => primitives.checked_add(1),
+        D3DPT_TRIANGLELIST => primitives.checked_mul(3),
+        D3DPT_TRIANGLESTRIP | D3DPT_TRIANGLEFAN => primitives.checked_add(2),
         _ => Some(0),
     }
 }
@@ -131,12 +131,12 @@ pub(crate) fn primitive_groups(
     primitive_type: u64,
     primitive_count: u64,
 ) -> Result<PrimitiveGroups> {
-    let count = usize::try_from(primitive_count & u64::from(u32::MAX))
+    let primitives = usize::try_from(primitive_count & u64::from(u32::MAX))
         .context("primitive count does not fit usize")?;
     match u32::try_from(primitive_type & u64::from(u32::MAX)).unwrap_or(u32::MAX) {
-        D3DPT_POINTLIST => Ok(PrimitiveGroups::Points((0..count).collect())),
+        D3DPT_POINTLIST => Ok(PrimitiveGroups::Points((0..primitives).collect())),
         D3DPT_LINELIST => Ok(PrimitiveGroups::Lines(
-            (0..count)
+            (0..primitives)
                 .map(|i| {
                     let base = i.saturating_mul(2);
                     (base, base.saturating_add(1))
@@ -144,10 +144,10 @@ pub(crate) fn primitive_groups(
                 .collect(),
         )),
         D3DPT_LINESTRIP => Ok(PrimitiveGroups::Lines(
-            (0..count).map(|i| (i, i.saturating_add(1))).collect(),
+            (0..primitives).map(|i| (i, i.saturating_add(1))).collect(),
         )),
         D3DPT_TRIANGLELIST => Ok(PrimitiveGroups::Triangles(
-            (0..count)
+            (0..primitives)
                 .map(|i| {
                     let base = i.saturating_mul(3);
                     (base, base.saturating_add(1), base.saturating_add(2))
@@ -155,12 +155,12 @@ pub(crate) fn primitive_groups(
                 .collect(),
         )),
         D3DPT_TRIANGLESTRIP => Ok(PrimitiveGroups::Triangles(
-            (0..count)
+            (0..primitives)
                 .map(|i| (i, i.saturating_add(1), i.saturating_add(2)))
                 .collect(),
         )),
         D3DPT_TRIANGLEFAN => Ok(PrimitiveGroups::Triangles(
-            (0..count)
+            (0..primitives)
                 .map(|i| (0, i.saturating_add(1), i.saturating_add(2)))
                 .collect(),
         )),
@@ -169,13 +169,17 @@ pub(crate) fn primitive_groups(
     }
 }
 
-/// Read index `n` from a raw index buffer (`size` = 2 for INDEX16, 4 for
+/// Read index `index_position` from a raw index buffer (`index_size_bytes` = 2 for INDEX16, 4 for
 /// INDEX32).
-fn read_index(bytes: &[u8], n: usize, size: usize) -> Option<usize> {
-    let start = n.checked_mul(size)?;
-    let end = start.checked_add(size)?;
+pub(crate) fn read_index(
+    bytes: &[u8],
+    index_position: usize,
+    index_size_bytes: usize,
+) -> Option<usize> {
+    let start = index_position.checked_mul(index_size_bytes)?;
+    let end = start.checked_add(index_size_bytes)?;
     let raw = bytes.get(start..end)?;
-    if size == 4 {
+    if index_size_bytes == 4 {
         let word: [u8; 4] = raw.try_into().ok()?;
         usize::try_from(u32::from_le_bytes(word)).ok()
     } else {
@@ -201,7 +205,9 @@ fn indexed_vertex(
     vertex_index: usize,
 ) -> Option<GuestVertex> {
     let index = match indices {
-        Some((bytes, size, offset)) => read_index(bytes, offset.checked_add(vertex_index)?, size)?,
+        Some((bytes, index_size_bytes, offset)) => {
+            read_index(bytes, offset.checked_add(vertex_index)?, index_size_bytes)?
+        }
         None => vertex_index,
     };
     let resolved = i64::try_from(index).ok()?.checked_add(vertex_base)?;
@@ -352,16 +358,16 @@ fn resolve_ps_samplers<'a>(
 /// program borrows only that field (the caller holds the backbuffer mutably
 /// below).
 fn resolve_vs_program<'a>(
-    current: u64,
+    shader_handle: u64,
     shaders: &'a ahash::HashMap<u64, crate::d3d9_shader::ShaderRecord>,
     constants: [[f32; 4]; crate::d3d9_shader::VS_CONST_COUNT],
     int_constants: [[i32; 4]; VS_INT_CONST_COUNT],
     bool_constants: [bool; VS_BOOL_CONST_COUNT],
 ) -> Option<VsProgram<'a>> {
-    if current == 0 {
+    if shader_handle == 0 {
         return None;
     }
-    shaders.get(&current).and_then(|record| {
+    shaders.get(&shader_handle).and_then(|record| {
         (record.kind == ShaderKind::Vertex).then(|| VsProgram {
             instructions: &record.parsed.instructions,
             constants,
@@ -374,8 +380,12 @@ fn resolve_vs_program<'a>(
 /// Run the bound vertex shader on one FVF-decoded vertex and return its
 /// clip-space output with the interpolated attributes (the caller clips and
 /// viewport-transforms).
-fn vs_vertex_to_clip(program: &VsProgram<'_>, v: &GuestVertex, layout: &FvfLayout) -> ClipVertex {
-    let input = vs_input_from_vertex(v, layout);
+fn vs_vertex_to_clip(
+    program: &VsProgram<'_>,
+    vertex: &GuestVertex,
+    layout: &FvfLayout,
+) -> ClipVertex {
+    let input = vs_input_from_vertex(vertex, layout);
     let out = run_vertex_shader(program, &input);
     ClipVertex {
         pos: out.pos,
@@ -398,7 +408,7 @@ enum TransformedVertex {
 }
 
 fn transform_vertex(
-    v: &GuestVertex,
+    vertex: &GuestVertex,
     pre_transformed: bool,
     matrix: &Mat4,
     viewport: &Viewport,
@@ -406,30 +416,30 @@ fn transform_vertex(
     layout: &FvfLayout,
 ) -> TransformedVertex {
     if let Some(program) = vs_program {
-        TransformedVertex::Clip(vs_vertex_to_clip(program, v, layout))
+        TransformedVertex::Clip(vs_vertex_to_clip(program, vertex, layout))
     } else if pre_transformed {
         TransformedVertex::Screen(ScreenVertex {
-            x: v.x,
-            y: v.y,
-            z: viewport.min_z + v.z.clamp(0.0, 1.0) * (viewport.max_z - viewport.min_z),
+            x: vertex.x,
+            y: vertex.y,
+            z: viewport.min_z + vertex.z.clamp(0.0, 1.0) * (viewport.max_z - viewport.min_z),
             w: 1.0,
-            color: v.color,
-            u: v.u,
-            v: v.v,
+            color: vertex.color,
+            u: vertex.u,
+            v: vertex.v,
         })
     } else {
         TransformedVertex::Clip(ClipVertex {
-            pos: transform_point([v.x, v.y, v.z, v.w], matrix),
-            color: v.color,
-            u: v.u,
-            v: v.v,
+            pos: transform_point([vertex.x, vertex.y, vertex.z, vertex.w], matrix),
+            color: vertex.color,
+            u: vertex.u,
+            v: vertex.v,
         })
     }
 }
 
 /// Map a clip-space vertex to screen (`None` only for the defensive
 /// `w <= 0` guard — the near-plane clip keeps `w > 0`).
-fn clip_to_screen_vertex(cv: &ClipVertex, viewport: &Viewport) -> Option<ScreenVertex> {
+fn clip_vertex_to_screen(cv: &ClipVertex, viewport: &Viewport) -> Option<ScreenVertex> {
     screen_from_clip(cv, viewport)
 }
 
@@ -540,7 +550,7 @@ pub(crate) fn rasterize_frame(frame: &mut RasterFrame<'_>) {
                     // A point is either fully in front (draw) or behind
                     // (skip) — clipping a point would only drop it.
                     TransformedVertex::Clip(cv) => {
-                        if let Some(sv) = clip_to_screen_vertex(&cv, viewport) {
+                        if let Some(sv) = clip_vertex_to_screen(&cv, viewport) {
                             rasterize_point(
                                 output,
                                 *width,
@@ -585,8 +595,8 @@ pub(crate) fn rasterize_frame(frame: &mut RasterFrame<'_>) {
                         let clipped = clip_polygon_near(&[a, b]);
                         if clipped.len() == 2 {
                             let (Some(a), Some(b)) = (
-                                clip_to_screen_vertex(&clipped[0], viewport),
-                                clip_to_screen_vertex(&clipped[1], viewport),
+                                clip_vertex_to_screen(&clipped[0], viewport),
+                                clip_vertex_to_screen(&clipped[1], viewport),
                             ) else {
                                 continue;
                             };
@@ -648,9 +658,9 @@ pub(crate) fn rasterize_frame(frame: &mut RasterFrame<'_>) {
                         if let Some(first) = clipped.first() {
                             for pair in clipped.get(1..).unwrap_or(&[]).windows(2) {
                                 let (Some(a), Some(b), Some(c)) = (
-                                    clip_to_screen_vertex(first, viewport),
-                                    clip_to_screen_vertex(&pair[0], viewport),
-                                    clip_to_screen_vertex(&pair[1], viewport),
+                                    clip_vertex_to_screen(first, viewport),
+                                    clip_vertex_to_screen(&pair[0], viewport),
+                                    clip_vertex_to_screen(&pair[1], viewport),
                                 ) else {
                                     continue;
                                 };
@@ -717,12 +727,12 @@ pub(crate) fn rasterize_vertex_stream(
     indices: Option<(&[u8], usize, usize)>,
     vertex_base: i64,
 ) {
-    let (bb_width, bb_height) = (
+    let (backbuffer_width, backbuffer_height) = (
         state.d3d9().d3d9_backbuffer_width,
         state.d3d9().d3d9_backbuffer_height,
     );
-    let rt = state.d3d9().d3d9_render_target;
-    if rt != 0 && !state.d3d9().d3d9_render_targets.contains_key(&rt) {
+    let target = state.d3d9().d3d9_render_target;
+    if target != 0 && !state.d3d9().d3d9_render_targets.contains_key(&target) {
         return; // stale RT binding — nothing to draw into
     }
     if groups.is_empty() {
@@ -730,12 +740,12 @@ pub(crate) fn rasterize_vertex_stream(
     }
     // L6 output target: a bound render target redirects every draw into its
     // own texel buffer; otherwise the implicit backbuffer receives the frame.
-    let (width, height): (u32, u32) = if rt == 0 {
-        (bb_width, bb_height)
+    let (width, height): (u32, u32) = if target == 0 {
+        (backbuffer_width, backbuffer_height)
     } else {
         let d3d = state.d3d9();
         d3d.d3d9_render_targets
-            .get(&rt)
+            .get(&target)
             .map_or((0, 0), |record| (record.width, record.height))
     };
     if width == 0 || height == 0 {
@@ -829,12 +839,12 @@ pub(crate) fn rasterize_vertex_stream(
     // L6: resolve the color output buffer once — the bound render target's
     // texels when one is set, else the implicit backbuffer. Field-level
     // borrows keep `frag` (depth surfaces) and the output disjoint.
-    let output: &mut [u32] = if rt == 0 {
+    let output: &mut [u32] = if target == 0 {
         &mut d3d.d3d9_backbuffer
     } else {
         match d3d
             .d3d9_render_targets
-            .get_mut(&rt)
+            .get_mut(&target)
             .map(|record| Arc::make_mut(&mut record.pixels))
         {
             Some(pixels) => pixels.as_mut_slice(),
@@ -903,12 +913,12 @@ pub(crate) fn draw_vertex_stream(
     // Q9/C: per-Device9 tiled scratch + vertex scratch — reused allocations,
     // not per-draw vec![].
     let index_info = if index_count > 0 && index_va != 0 {
-        let size = usize::try_from(if index_format == D3DFMT_INDEX32 { 4 } else { 2 })
+        let index_size_bytes = usize::try_from(if index_format == D3DFMT_INDEX32 { 4 } else { 2 })
             .context("index size does not fit usize")?;
         let index_bytes = index_count
-            .checked_mul(size)
+            .checked_mul(index_size_bytes)
             .context("index buffer size overflow")?;
-        Some((size, index_bytes))
+        Some((index_size_bytes, index_bytes))
     } else {
         None
     };
@@ -924,7 +934,7 @@ pub(crate) fn draw_vertex_stream(
         state.d3d9().d3d9_vertex_scratch = scratch;
         return Ok(());
     }
-    let (data_slice, indices) = if let Some((size, index_bytes)) = index_info {
+    let (data_slice, indices) = if let Some((index_size_bytes, index_bytes)) = index_info {
         if engine
             .mem_read(index_va, &mut scratch[data_bytes..data_bytes + index_bytes])
             .is_err()
@@ -935,14 +945,14 @@ pub(crate) fn draw_vertex_stream(
         // Slices borrow from `scratch` (owned locally, not via `state`, so the
         // later `draw_vertex_stream_host` borrow of `state` does not alias).
         let data_slice: &[u8] = &scratch[..data_bytes];
-        let idx_slice: &[u8] = &scratch[data_bytes..data_bytes + index_bytes];
-        (data_slice, Some((idx_slice, size)))
+        let index_slice: &[u8] = &scratch[data_bytes..data_bytes + index_bytes];
+        (data_slice, Some((index_slice, index_size_bytes)))
     } else {
         let data_slice: &[u8] = &scratch[..data_bytes];
         (data_slice, None)
     };
     // Call the host raster with slices borrowed from the reused scratch.
-    let res = draw_vertex_stream_host(
+    let draw_result = draw_vertex_stream_host(
         state,
         data_slice,
         layout,
@@ -956,7 +966,7 @@ pub(crate) fn draw_vertex_stream(
     );
     // Restore the scratch Vec with its capacity retained for the next draw.
     state.d3d9().d3d9_vertex_scratch = scratch;
-    res
+    draw_result
 }
 /// Rasterize a host-side vertex pool (+ optional host index data) — the
 /// buffer-form draw path (`DrawPrimitive`/`DrawIndexedPrimitive`).
@@ -981,8 +991,60 @@ pub(crate) fn draw_vertex_stream_host(
     index_offset: usize,
     vertex_base: i64,
 ) -> Result<()> {
+    draw_vertex_stream_host_in(
+        state,
+        data,
+        layout,
+        stride,
+        primitive_type,
+        primitive_count,
+        indices,
+        index_offset,
+        vertex_base,
+        None,
+    )
+}
+
+/// [`draw_vertex_stream_host`] with the guest buffer object the stream came from.
+///
+/// `stream` is what lets the GPU path cache the buffer's bytes on the device
+/// (`gpu::d3d9`); the CPU path ignores it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_vertex_stream_host_in(
+    state: &mut WinApiState,
+    data: &[u8],
+    layout: &FvfLayout,
+    stride: usize,
+    primitive_type: u64,
+    primitive_count: u64,
+    indices: Option<(&[u8], usize)>,
+    index_offset: usize,
+    vertex_base: i64,
+    stream: Option<crate::gpu::d3d9::StreamTag>,
+) -> Result<()> {
     if data.is_empty() || stride == 0 {
         return Ok(());
+    }
+    // WIE_D3D9=gpu: triangles, the fixed-function state and stage-0 textures run
+    // on the GPU. `NotArmed` keeps the existing CPU path untouched; an
+    // unsupported draw moves the device back to the CPU renderer first, so the
+    // rasterizer below continues from the frame the GPU had produced.
+    if crate::d3d9::gpu_mode() {
+        let request = crate::gpu::d3d9::DrawRequest {
+            data,
+            layout: *layout,
+            stride,
+            primitive_type,
+            primitive_count,
+            indices,
+            index_offset,
+            vertex_base,
+            stream,
+        };
+        match crate::gpu::d3d9::try_draw(state, &request) {
+            crate::gpu::d3d9::GpuDraw::Handled => return Ok(()),
+            crate::gpu::d3d9::GpuDraw::NotArmed | crate::gpu::d3d9::GpuDraw::Unsupported => {}
+        }
     }
     let groups = primitive_groups(primitive_type, primitive_count)?;
     if groups.is_empty() {
@@ -994,7 +1056,7 @@ pub(crate) fn draw_vertex_stream_host(
         layout,
         stride,
         &groups,
-        indices.map(|(bytes, size)| (bytes, size, index_offset)),
+        indices.map(|(bytes, index_size_bytes)| (bytes, index_size_bytes, index_offset)),
         vertex_base,
     );
     Ok(())

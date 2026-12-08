@@ -6,55 +6,6 @@ use crate::vfs;
 use ahash::HashMapExt;
 
 use super::input::KeyboardState;
-use super::process::{
-    FileDialogPolicy, FontDialogPolicy, PageSetupDialogPolicy, PrintDialogPolicy,
-};
-
-/// A parsed `OPENFILENAME.lpstrFilter` group: a display name and its extension
-/// globs (`"Text Documents"` → `["*.txt"]`).
-///
-/// Only simple `*.ext` globs survive the comdlg32 parse — a wrong native
-/// filter grays out every file on macOS, which is worse than showing all
-/// files, so anything complex is dropped wholesale.
-#[derive(Debug, Clone)]
-pub struct FileDialogFilter {
-    /// The filter's display name (rfd shows it on Windows/Linux only).
-    pub name: String,
-    /// Simple `*.ext` globs, e.g. `*.txt`.
-    pub patterns: Vec<String>,
-}
-
-/// One host file-dialog invocation: everything the native panel starts from.
-///
-/// Built by the comdlg32 handler from the guest's `OPENFILENAME`; consumed by
-/// the host bridge registered via `GuestHandle::set_file_dialog_bridge`.
-#[derive(Debug, Clone)]
-pub struct FileDialogRequest {
-    /// Host directory the panel starts in — the guest's initial directory
-    /// mapped into the bottle (`C:\…` → `{root}/drive_c/…`). `None` when no
-    /// guest-visible directory maps (the panel picks its own default).
-    pub initial_host_dir: Option<std::path::PathBuf>,
-    /// The `lpstrFile` basename, seeding the panel's name field (a save panel
-    /// proposes it as the default file name).
-    pub default_file_name: Option<String>,
-    /// Whether this is a Save panel (`GetSaveFileName`): the host shows an
-    /// NSSavePanel, whose overwrite confirmation is native.
-    pub is_save: bool,
-    /// Best-effort parse of the guest's `lpstrFilter` (empty when complex or
-    /// absent — the panel then shows every file).
-    pub filters: Vec<FileDialogFilter>,
-}
-
-/// A successful native file-dialog pick: the selected HOST path.
-///
-/// The comdlg32 handler maps it back into a guest-visible path at accept and
-/// refuses (cancel) any pick outside the bottle — the guest filesystem cannot
-/// see the file otherwise.
-#[derive(Debug, Clone)]
-pub struct FileDialogPick {
-    /// The host path the user picked in the native panel.
-    pub host_path: std::path::PathBuf,
-}
 
 /// One host MessageBox invocation: everything the native alert starts from.
 ///
@@ -95,207 +46,81 @@ pub struct PendingNativeMessageBox {
     pub(crate) frame: Option<ModalFrame>,
 }
 
-/// One in-flight NATIVE (host-panel) file dialog.
+/// One filter group of an `OPENFILENAME.lpstrFilter` list, ready for a native
+/// panel: the guest's own display name plus its patterns.
 ///
-/// The `GetOpenFileName`/`GetSaveFileName` handler records this on its first
-/// entry (state lock held) and returns
+/// `patterns` holds the guest's `*.ext` globs, not bare extensions — the host
+/// bridge is the one that knows what its panel wants (rfd takes bare
+/// extensions), and keeping the guest's spelling here means the parse is
+/// testable on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDialogFilter {
+    /// The guest-visible filter name (`Text files`).
+    pub name: String,
+    /// The guest's patterns for this group (`*.txt`, `*.log`).
+    pub patterns: Vec<String>,
+}
+
+/// One host file-panel invocation: everything the native open/save panel needs.
+///
+/// Built by the `comdlg32` handlers from `OPENFILENAME`; consumed by the host
+/// bridge registered via `GuestHandle::set_file_dialog_bridge`.
+#[derive(Debug, Clone)]
+pub struct FileDialogRequest {
+    /// Host directory the panel opens in (the guest's initial directory mapped
+    /// through the bottle, so the panel starts where the guest would).
+    pub initial_host_dir: Option<std::path::PathBuf>,
+    /// File name to pre-fill (the basename of the guest's `lpstrFile`).
+    pub default_file_name: Option<String>,
+    /// `lpstrTitle`, or `""` for the panel's own default caption.
+    pub title: String,
+    /// `GetSaveFileName` (a save panel) rather than `GetOpenFileName`.
+    pub is_save: bool,
+    /// `OFN_ALLOWMULTISELECT`: the panel may return more than one path.
+    pub allow_multiple: bool,
+    /// `lpstrFilter` groups, in guest order; empty means "all files".
+    pub filters: Vec<FileDialogFilter>,
+}
+
+/// What the host panel returned: the picked host paths (empty = cancelled).
+///
+/// Many paths is not an anomaly — it is what `OFN_ALLOWMULTISELECT` asks for,
+/// and the handler turns that into the Explorer multi-NUL result form.
+#[derive(Debug, Clone, Default)]
+pub struct FileDialogPick {
+    /// Host paths the user picked, in panel order.
+    pub host_paths: Vec<std::path::PathBuf>,
+}
+
+/// One in-flight NATIVE file panel: the guest is parked in
+/// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` while the host panel is up.
+///
+/// The handlers record this on their first entry (state lock held) and return
 /// [`WinApiControlSignal::FileDialogBridgeRequested`]; the runtime then runs
 /// the bridge WITHOUT the shared lock (the winit event loop needs that lock
 /// while the panel is up — holding it across the modal session deadlocks into
 /// the beachball) and stores the pick back here. The engine re-executes the
-/// fake API, the handler re-enters, takes this record, and writes the pick
-/// into the guest `OPENFILENAME` buffer.
+/// fake API, the handler re-enters, writes the pick into the `OPENFILENAME`
+/// and returns TRUE/FALSE to the guest.
 #[derive(Debug, Clone)]
 pub struct PendingNativeFileDialog {
-    /// Guest VA of the `OPENFILENAME` structure.
-    pub ofn_ptr: u64,
-    /// `OPENFILENAME.lpstrFile` buffer VA.
-    pub file_buffer_ptr: u64,
-    /// `OPENFILENAME.nMaxFile` (buffer capacity in TCHARs).
-    pub max_file: u32,
-    /// `OPENFILENAME.lpstrFileTitle` buffer VA (0 = none).
-    pub file_title_ptr: u64,
-    /// `OPENFILENAME.nMaxFileTitle`.
-    pub max_file_title: u32,
-    /// Whether the W (UTF-16) variant is in use.
-    pub unicode: bool,
-    /// The bridge's pick (the runtime records it; `None` = user cancelled or
-    /// the bridge vanished mid-call).
+    /// Guest VA of the caller's `OPENFILENAME` (the write-back target).
+    pub(crate) ofn_ptr: u64,
+    /// The A/W variant of the call (string encoding of the write-back).
+    pub(crate) unicode: bool,
+    /// `GetSaveFileName` rather than `GetOpenFileName` (save semantics at
+    /// accept: the pick may name a file that does not exist yet).
+    pub(crate) save: bool,
+    /// What the host panel answered. `None` = the bridge never answered (it
+    /// vanished mid-call — a racing teardown must not hang the guest), which
+    /// reads as a cancel.
     pub pick: Option<FileDialogPick>,
     /// The modal frame opened at the first entry
-    /// (`crate::user32::dialog::open_native_panel`), finished by
-    /// `finish_native_panel` on the re-entry.
+    /// (`crate::user32::dialog::NativePanelCtx::open`), finished on the
+    /// re-entry — the panel is a modal session too, and while the guest is
+    /// parked the queue must stay modal.
     pub(crate) frame: Option<ModalFrame>,
 }
-
-/// One in-flight NATIVE (host-panel) print dialog.
-///
-/// The `PrintDlgW` handler records this on its first entry (state lock held)
-/// and returns [`WinApiControlSignal::PrintDialogBridgeRequested`]; the
-/// runtime then runs the bridge WITHOUT the shared lock (the winit event loop
-/// needs that lock while the panel is up — holding it across the modal
-/// session deadlocks into the beachball) and stores the pick back here. The
-/// engine re-executes the fake API, the handler re-enters, takes this record,
-/// allocates the print DC and writes the pick back into the guest `PRINTDLG`.
-#[derive(Debug, Clone)]
-pub struct PendingNativePrintDialog {
-    /// Guest VA of the `PRINTDLG` structure.
-    pub print_dlg_ptr: u64,
-    /// The input `PRINTDLG.hDevMode` (`HGLOBAL` — a guest VA under the
-    /// GMEM_FIXED semantics; 0 = none, the DEVMODE is then freshly allocated).
-    pub h_dev_mode_in: u64,
-    /// The input `PRINTDLG.hDevNames` (0 = none, the DEVNAMES is freshly
-    /// allocated).
-    pub h_dev_names_in: u64,
-    /// The `PRINTDLG.Flags` word verbatim (the re-entry checks `PD_RETURNDC`).
-    pub flags: u32,
-    /// The id the re-entry stores on the print job (the host `NSPrintInfo`
-    /// table key).
-    pub print_info_id: u64,
-    /// The bridge's pick (the runtime records it; `None` = user cancelled or
-    /// the bridge vanished mid-call).
-    pub pick: Option<PrintDialogPick>,
-    /// The modal frame opened at the first entry
-    /// (`crate::user32::dialog::open_native_panel`), finished by
-    /// `finish_native_panel` on the re-entry.
-    pub(crate) frame: Option<ModalFrame>,
-}
-
-/// One in-flight NATIVE (host-panel) page-setup dialog.
-///
-/// The `PageSetupDlgW` handler records this on its first entry (state lock
-/// held) and returns [`WinApiControlSignal::PageSetupBridgeRequested`]; the
-/// runtime then runs the bridge WITHOUT the shared lock (the winit event loop
-/// needs that lock while the panel is up — holding it across the modal
-/// session deadlocks into the beachball) and stores the pick back here. The
-/// engine re-executes the fake API, the handler re-enters, takes this record,
-/// and writes the pick back into the guest `PAGESETUPDLG`.
-#[derive(Debug, Clone)]
-pub struct PendingNativePageSetup {
-    /// Guest VA of the `PAGESETUPDLG` structure.
-    pub page_setup_dlg_ptr: u64,
-    /// The input `PAGESETUPDLG.hDevMode` (`HGLOBAL` — a guest VA under the
-    /// GMEM_FIXED semantics; 0 = none, the DEVMODE is then freshly allocated).
-    pub h_dev_mode_in: u64,
-    /// The input `PAGESETUPDLG.hDevNames` (0 = none, the DEVNAMES is freshly
-    /// allocated).
-    pub h_dev_names_in: u64,
-    /// The `PAGESETUPDLG.Flags` word verbatim (the re-entry uses it for the
-    /// `ptPaperSize` unit conversion — `PSD_INTHOUSANDTHSOFINCHES`).
-    pub flags: u32,
-    /// The bridge's pick (the runtime records it; `None` = user cancelled or
-    /// the bridge vanished mid-call).
-    pub pick: Option<PageSetupDialogPick>,
-    /// The modal frame opened at the first entry
-    /// (`crate::user32::dialog::open_native_panel`), finished by
-    /// `finish_native_panel` on the re-entry.
-    pub(crate) frame: Option<ModalFrame>,
-}
-
-/// Host file-dialog callback: `(request) → pick, or `None` (user cancelled)`.
-///
-/// Registered by the GUI presenter via `GuestHandle::set_file_dialog_bridge`;
-/// invoked by the `GetOpenFileNameA/W` / `GetSaveFileNameA/W` handlers on the
-/// guest thread, which blocks until the native panel closes (dialog
-/// semantics — the same seam as the MessageBox bridge).
-pub type FileDialogBridge = Box<dyn Fn(&FileDialogRequest) -> Option<FileDialogPick> + Send>;
-
-/// One host print-dialog invocation: everything the native panel starts from.
-///
-/// Built by the comdlg32 `PrintDlgW` handler from the guest `PRINTDLG` +
-/// DEVMODE; consumed by the host bridge registered via
-/// `GuestHandle::set_print_dialog_bridge`.
-#[derive(Debug, Clone, Copy)]
-pub struct PrintDialogRequest {
-    /// The initial paper size in millimetres — from the guest DEVMODE
-    /// (`dmPaperWidth`/`dmPaperLength`) or the US Letter default when the
-    /// guest passed no DEVMODE.
-    pub paper_size_mm: (u32, u32),
-    /// The initial `dmOrientation` value (1 = `DMORIENT_PORTRAIT`,
-    /// 2 = `DMORIENT_LANDSCAPE`); 0 when the guest passed no DEVMODE.
-    pub orientation: u16,
-    /// The initial `dmCopies` value (1 when the guest passed no DEVMODE).
-    pub copies: u16,
-    /// The initial `dmColor` value (1 = `DMCOLOR_MONOCHROME`, 2 = `DMCOLOR_COLOR`).
-    pub color: u16,
-    /// The id the handler will store on the print job. The bridge registers
-    /// the user's resulting `NSPrintInfo` under this key in the host-side
-    /// id-table (see the wie-cli `gui/print` module); P3's EndDoc handoff
-    /// consumes the entry.
-    pub print_info_id: u64,
-}
-
-/// The native print panel's pick: the print settings the user chose.
-///
-/// Plain data so the bridge never leaks AppKit types into this crate. The
-/// `NSPrintInfo` itself lives in the host-side id-table under
-/// [`PrintDialogRequest::print_info_id`] for the P3 print handoff.
-#[derive(Debug, Clone, Copy)]
-pub struct PrintDialogPick {
-    /// Paper size in millimetres (`width`, `height`).
-    pub paper_size_mm: (u32, u32),
-    /// The `dmOrientation` value (1 = portrait, 2 = landscape).
-    pub orientation: u16,
-    /// Number of copies (written back into `PRINTDLG.nCopies` and
-    /// `DEVMODE.dmCopies`; the guest's copy loop reads `nCopies`).
-    pub copies: u16,
-    /// The `dmColor` value (1 = monochrome, 2 = color). The macOS panel has
-    /// no color toggle, so the pick carries the seed value through unchanged.
-    pub color: u16,
-    /// The host `NSPrintInfo` table key (see [`PrintDialogRequest`]).
-    pub print_info_id: u64,
-}
-
-/// Host print-dialog callback: `(request) → pick, or `None` (user cancelled)`.
-///
-/// Registered by the GUI presenter via `GuestHandle::set_print_dialog_bridge`;
-/// invoked by the comdlg32 `PrintDlgW` handler on the guest thread, which
-/// blocks until the native panel closes (dialog semantics — the same seam as
-/// the file-dialog and MessageBox bridges).
-pub type PrintDialogBridge = Box<dyn Fn(&PrintDialogRequest) -> Option<PrintDialogPick> + Send>;
-
-/// One host page-setup invocation: everything the native page-layout panel
-/// starts from.
-///
-/// Built by the comdlg32 `PageSetupDlgW` handler from the guest `PAGESETUPDLG` +
-/// DEVMODE; consumed by the host bridge registered via
-/// `GuestHandle::set_page_setup_dialog_bridge`.
-#[derive(Debug, Clone, Copy)]
-pub struct PageSetupDialogRequest {
-    /// The initial paper size in millimetres — from the guest DEVMODE
-    /// (`dmPaperWidth`/`dmPaperLength`) or the US Letter default when the
-    /// guest passed no DEVMODE.
-    pub paper_size_mm: (u32, u32),
-    /// The initial `dmOrientation` value (1 = `DMORIENT_PORTRAIT`,
-    /// 2 = `DMORIENT_LANDSCAPE`); 0 when the guest passed no DEVMODE.
-    pub orientation: u16,
-}
-
-/// The native page-layout panel's pick: the paper/orientation the user chose.
-///
-/// Plain data so the bridge never leaks AppKit types into this crate. The
-/// margins are NOT part of the pick — NSPageLayout has no margin UI, so
-/// `rtMargin` passes through unchanged (the documented deviation). The
-/// settings reach the LATER `PrintDlgW` panel through the guest DEVMODE: the
-/// handler writes this pick into `hDevMode`, the guest stores the handle, and
-/// `PrintDlgW` seeds its panel from that DEVMODE — the same chain as real
-/// Windows, so no host-side id-table is involved here.
-#[derive(Debug, Clone, Copy)]
-pub struct PageSetupDialogPick {
-    /// Paper size in millimetres (`width`, `height`).
-    pub paper_size_mm: (u32, u32),
-    /// The `dmOrientation` value (1 = portrait, 2 = landscape).
-    pub orientation: u16,
-}
-
-/// Host page-setup callback: `(request) → pick, or `None` (user cancelled)`.
-///
-/// Registered by the GUI presenter via `GuestHandle::set_page_setup_dialog_bridge`;
-/// invoked by the comdlg32 `PageSetupDlgW` handler on the guest thread, which
-/// blocks until the native panel closes (dialog semantics — the same seam as
-/// the print-dialog and file-dialog bridges).
-pub type PageSetupDialogBridge =
-    Box<dyn Fn(&PageSetupDialogRequest) -> Option<PageSetupDialogPick> + Send>;
 
 /// A completed print document handed to the host for NATIVE printing.
 ///
@@ -347,122 +172,6 @@ pub struct PendingNativePrintJob {
     pub success: Option<bool>,
 }
 
-/// One in-flight interactive file dialog (`GetOpenFileName` / `GetSaveFileName`).
-///
-/// Created by the comdlg32 handler when [`FileDialogPolicy::Interactive`] is
-/// set: it builds the file-dialog window + controls and stores everything the
-/// write-back needs here. Consumed by the `EndDialog` handler when the dialog
-/// closes — the chosen path is written into the guest's `OPENFILENAME` buffer
-/// there, before the modal loop returns to the caller. `None` when no file
-/// dialog is open.
-#[derive(Debug, Clone)]
-pub struct FileDialogSession {
-    /// The file-dialog window handle (a "FileDialog"-class window carrying the
-    /// file-dialog proc stub as its `dialog_proc`).
-    pub dialog_hwnd: u64,
-    /// The single-line EDIT child holding the typed path.
-    pub edit_hwnd: u64,
-    /// Guest VA of the `OPENFILENAME` structure.
-    pub ofn_ptr: u64,
-    /// `OPENFILENAME.lpstrFile` buffer VA.
-    pub file_buffer_ptr: u64,
-    /// `OPENFILENAME.nMaxFile` (buffer capacity in TCHARs).
-    pub max_file: u32,
-    /// `OPENFILENAME.lpstrFileTitle` buffer VA (0 = none).
-    pub file_title_ptr: u64,
-    /// `OPENFILENAME.nMaxFileTitle`.
-    pub max_file_title: u32,
-    /// Whether the W (UTF-16) variant is in use.
-    pub unicode: bool,
-    /// Guest directory the dialog lists (Windows style, e.g. `C:\work`).
-    pub initial_dir: String,
-    /// `OPENFILENAME.lpstrDefExt`, appended when the typed name has no dot.
-    pub default_extension: Option<String>,
-}
-
-/// One in-flight host-owned modeless Find/Replace dialog
-/// (`FindTextW` / `ReplaceTextW`, comdlg32).
-///
-/// Unlike the modal file dialog, the find dialog never runs an in-guest loop:
-/// the guest's main loop keeps pumping (modeless), so the dialog is just a
-/// window whose controls dispatch host-side — button clicks are handled in
-/// `comdlg32::handle_find_dialog_command`, which writes the user's choices
-/// back into the guest `FINDREPLACE` struct and posts `FINDMSGSTRING` to the
-/// owner window. `None`-free: `WindowState::find_dialogs` is a `Vec` because
-/// a guest may hold a Find and a Replace dialog open at once.
-#[derive(Debug, Clone)]
-pub struct FindDialogSession {
-    /// The find-dialog window handle (a "FindDialog"-class window).
-    pub dialog_hwnd: u64,
-    /// Guest VA of the `FINDREPLACE` structure — the `FINDMSGSTRING` lParam.
-    pub fr_ptr: u64,
-    /// `FINDREPLACE.hwndOwner` — the window `FINDMSGSTRING` is posted to.
-    pub owner_hwnd: u64,
-    /// Guest VA of `FINDREPLACE.lpstrFindWhat` (the search-string buffer).
-    pub find_what_ptr: u64,
-    /// `FINDREPLACE.wFindWhatLen` (buffer capacity in UTF-16 units).
-    pub find_what_len: u32,
-    /// Guest VA of `FINDREPLACE.lpstrReplaceWith` (0 in find mode).
-    pub replace_with_ptr: u64,
-    /// `FINDREPLACE.wReplaceWithLen`.
-    pub replace_with_len: u32,
-    /// The find-what EDIT control (seeded from `lpstrFindWhat`).
-    pub find_edit_hwnd: u64,
-    /// The replace-with EDIT control (0 in find mode).
-    pub replace_edit_hwnd: u64,
-    /// The "Match case" checkbox button.
-    pub match_case_hwnd: u64,
-    /// The "Match whole word" checkbox button.
-    pub whole_word_hwnd: u64,
-    /// Host-side checkbox state, mirrored into `FINDREPLACE.Flags` on submit.
-    pub match_case_checked: bool,
-    /// Host-side checkbox state, mirrored into `FINDREPLACE.Flags` on submit.
-    pub whole_word_checked: bool,
-    /// Whether this is a Replace dialog (`ReplaceTextW`) vs a Find dialog.
-    pub replace_mode: bool,
-}
-
-/// One in-flight modal font dialog (`ChooseFontW`).
-///
-/// Created by the comdlg32 handler when [`FontDialogPolicy::Interactive`] is
-/// set: it builds the font-dialog window (family LISTBOX, size LISTBOX,
-/// Strikeout/Underline effects buttons, OK/Cancel) and runs the file dialog's
-/// in-guest modal loop. The `EndDialog` handler writes the selection back
-/// into the guest `LOGFONTW` (via `lpLogFont`) and the `CHOOSEFONTW` fields;
-/// the effects buttons close through the shared dialog-proc stub with sentinel
-/// results, which this session translates into checkbox toggles (the dialog
-/// stays open). `None` when no font dialog is open.
-#[derive(Debug, Clone)]
-pub struct FontDialogSession {
-    /// The font-dialog window handle (a "FontDialog"-class window carrying the
-    /// file-dialog proc stub as its `dialog_proc`).
-    pub dialog_hwnd: u64,
-    /// Guest VA of the `CHOOSEFONTW` structure.
-    pub cf_ptr: u64,
-    /// Guest VA of the `LOGFONTW` the selection is written back into.
-    pub log_font_ptr: u64,
-    /// Guest `CHOOSEFONTW.rgbColors` (preserved; no color picker).
-    pub rgb_colors: u32,
-    /// Guest `CHOOSEFONTW.Flags`, preserved and OR'ed with `CF_SCREENFONTS`.
-    pub flags: u32,
-    /// The family LISTBOX control.
-    pub family_list_hwnd: u64,
-    /// The size LISTBOX control.
-    pub size_list_hwnd: u64,
-    /// The Strikeout effects button (`[x]` / `[ ]` caption carries the state).
-    pub strikeout_hwnd: u64,
-    /// The Underline effects button.
-    pub underline_hwnd: u64,
-    /// Host-side Strikeout toggle state.
-    pub strikeout_checked: bool,
-    /// Host-side Underline toggle state.
-    pub underline_checked: bool,
-    /// Selected family (seeded from the guest `LOGFONTW.lfFaceName`).
-    pub selected_family: String,
-    /// Selected point size in tenths of points (seeded from `lfHeight`).
-    pub selected_point_size: i32,
-}
-
 /// Window, UI, and input state.
 ///
 /// Fields are `pub(crate)` except the ones the runtime reads directly through
@@ -477,8 +186,6 @@ pub struct WindowState {
     /// Per-window property list (`SetPropW`/`GetPropW`/`RemovePropW`):
     /// `(hwnd, name, value)`.
     pub(crate) window_props: Vec<(u64, String, u64)>,
-    pub(crate) image_list_counts: Vec<(u64, u64)>,
-    pub(crate) image_list_background_colors: Vec<(u64, u32)>,
     pub(crate) window_visible: bool,
     pub(crate) window_enabled: bool,
     pub(crate) active_window_handle: crate::handles::Hwnd,
@@ -558,64 +265,21 @@ pub struct WindowState {
     /// Per-window UI state for built-in controls (pressed/focus/items).
     pub(crate) control_states:
         ahash::HashMap<crate::handles::Hwnd, crate::user32::controls::ControlState>,
-    pub file_dialog_policy: FileDialogPolicy,
-    pub last_file_dialog_path: Option<String>,
-    /// In-flight interactive file dialog, when [`FileDialogPolicy::Interactive`]
-    /// is set and a dialog is open. See [`FileDialogSession`].
-    pub file_dialog: Option<FileDialogSession>,
-    /// Optional host native file-dialog bridge, registered by the GUI
-    /// presenter via `GuestHandle::set_file_dialog_bridge`.
-    ///
-    /// When set, `GetOpenFileName`/`GetSaveFileName` under
-    /// [`FileDialogPolicy::Interactive`] call it with the request and write
-    /// its pick back into the `OPENFILENAME` buffer (a pick outside the
-    /// bottle cancels). When unset the handlers keep the in-app emulated
-    /// dialog, so headless runs and `trace` never see a native panel.
-    /// Mirrors the MessageBox bridge seam (`present::message_box_bridge`).
-    pub file_dialog_bridge: Option<FileDialogBridge>,
-    /// In-flight native file dialog: the guest is parked in
-    /// `GetOpenFileName`/`GetSaveFileName` while the host panel is up. See
-    /// [`PendingNativeFileDialog`].
-    pub pending_native_file_dialog: Option<PendingNativeFileDialog>,
     /// In-flight native MessageBox: the guest is parked in `MessageBoxA/W`
     /// while the host alert is up. See [`PendingNativeMessageBox`].
     pub pending_native_message_box: Option<PendingNativeMessageBox>,
-    /// Host-side decision for `ChooseFontW` (Interactive shows the host font
-    /// dialog; Cancel returns FALSE without one).
-    pub font_dialog_policy: FontDialogPolicy,
-    /// In-flight modal font dialog, when [`FontDialogPolicy::Interactive`] is
-    /// set and a dialog is open. See [`FontDialogSession`].
-    pub font_dialog: Option<FontDialogSession>,
-    /// Host-side decision for `PrintDlgW` (Interactive shows the host print
-    /// panel via the bridge; Cancel returns FALSE without one).
-    pub print_dialog_policy: PrintDialogPolicy,
-    /// Optional host native print-dialog bridge, registered by the GUI
-    /// presenter via `GuestHandle::set_print_dialog_bridge`.
+    /// In-flight native file panel: the guest is parked in
+    /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` while the host panel is up.
+    /// See [`PendingNativeFileDialog`].
+    pub pending_native_file_dialog: Option<PendingNativeFileDialog>,
+    /// The `CommDlgExtendedError()` value the host file-panel handlers report.
     ///
-    /// When set, `PrintDlgW` under [`PrintDialogPolicy::Interactive`] calls it
-    /// with the request (seeded from the guest DEVMODE) and writes its pick
-    /// back into the `PRINTDLG` (`hDC` / `nCopies` / `hDevMode` / `hDevNames`).
-    /// When unset the handler cancels, so headless runs and `trace` never see
-    /// a native panel. Mirrors the file-dialog bridge seam.
-    pub print_dialog_bridge: Option<PrintDialogBridge>,
-    /// In-flight native print dialog: the guest is parked in `PrintDlgW`
-    /// while the host panel is up. See [`PendingNativePrintDialog`].
-    pub pending_native_print_dialog: Option<PendingNativePrintDialog>,
-    /// Host-side decision for `PageSetupDlgW` (Interactive shows the host
-    /// page-layout panel via the bridge; Cancel returns FALSE without one).
-    pub page_setup_dialog_policy: PageSetupDialogPolicy,
-    /// Optional host native page-setup bridge, registered by the GUI
-    /// presenter via `GuestHandle::set_page_setup_dialog_bridge`.
-    ///
-    /// When set, `PageSetupDlgW` under [`PageSetupDialogPolicy::Interactive`]
-    /// calls it with the request (seeded from the guest DEVMODE) and writes
-    /// its pick back into the `PAGESETUPDLG` (`ptPaperSize` / `hDevMode` /
-    /// `hDevNames`). When unset the handler cancels, so headless runs and
-    /// `trace` never see a native panel. Mirrors the print-dialog bridge seam.
-    pub page_setup_dialog_bridge: Option<PageSetupDialogBridge>,
-    /// In-flight native page-setup dialog: the guest is parked in
-    /// `PageSetupDlgW` while the host panel is up. See [`PendingNativePageSetup`].
-    pub pending_native_page_setup: Option<PendingNativePageSetup>,
+    /// Served host-side (the guest's `comdlg32.dll` is Wine's PE code, so its
+    /// own error slot would answer a different call's error), which is why the
+    /// slot lives here rather than in the guest module. `CDERR_NONE` — the
+    /// value the crate starts at — is also the documented "the user
+    /// cancelled".
+    pub(crate) comm_dlg_extended_error: u32,
     /// Optional host native print-operation bridge, registered by the GUI
     /// presenter via `GuestHandle::set_print_job_bridge`.
     ///
@@ -628,23 +292,6 @@ pub struct WindowState {
     /// In-flight native print job: the guest is parked in `EndDoc` while the
     /// host NSPrintOperation runs. See [`PendingNativePrintJob`].
     pub pending_native_print_job: Option<PendingNativePrintJob>,
-    /// Next host `NSPrintInfo` id-table key (the handler assigns it; the
-    /// bridge registers the user's `NSPrintInfo` under it). Starts at 1 and
-    /// wraps to 1 on overflow — the wie-cli table is keyed by `u64`.
-    pub(crate) next_print_info_id: u32,
-    /// All in-flight host-owned modeless Find/Replace dialogs (FindTextW /
-    /// ReplaceTextW). See [`FindDialogSession`]. Multiple dialogs can be open
-    /// at once (a guest may show Find and Replace together).
-    pub find_dialogs: Vec<FindDialogSession>,
-    /// Guest VA of the planted file-dialog modal-loop body (set by session
-    /// init alongside `dialog_result_va`). Zero when the dialog machinery is
-    /// absent, in which case `Interactive` falls back to `Cancel`.
-    pub file_dialog_loop_va: u64,
-    /// Guest VA of the planted file-dialog proc stub — the window's
-    /// `dialog_proc`, which turns `WM_COMMAND(IDOK/IDCANCEL)` / `WM_CLOSE`
-    /// into an `EndDialog` call.
-    pub file_dialog_proc_va: u64,
-    pub(crate) comm_dlg_extended_error: u32,
     pub(crate) next_menu_handle: crate::handles::Hmenu,
     /// All fake USER32 accelerator tables loaded by `LoadAcceleratorsA/W`;
     /// keyed by handle. The parsed entries live on
@@ -784,8 +431,25 @@ impl WindowState {
     pub fn control_text(&self, hwnd: u64) -> Option<&str> {
         self.windows
             .iter()
-            .find(|w| w.handle == crate::handles::Hwnd::from(hwnd))
-            .map(|w| w.control_text.as_str())
+            .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
+            .map(|window| window.control_text.as_str())
+    }
+
+    /// The child control of `dialog_hwnd` whose id is `id` — `GetDlgItem`'s
+    /// lookup.
+    ///
+    /// A dialog child carries its control id in `menu_handle` (see
+    /// `create_window_record`), so this is the one place that relation is
+    /// written down; the handler and the micro-tests' id-based lookups share it.
+    #[must_use]
+    pub fn dialog_child(&self, dialog_hwnd: u64, id: u16) -> Option<u64> {
+        self.windows
+            .iter()
+            .find(|window| {
+                window.parent_handle == crate::handles::Hwnd::from(dialog_hwnd)
+                    && window.menu_handle == u64::from(id)
+            })
+            .map(|window| window.handle.as_u64())
     }
 }
 
@@ -805,8 +469,6 @@ impl Default for WindowState {
             next_timer_id: 1,
             window_long_ptr_values: Vec::new(),
             window_props: Vec::new(),
-            image_list_counts: Vec::new(),
-            image_list_background_colors: Vec::new(),
             window_visible: false,
             window_enabled: false,
             active_window_handle: crate::handles::Hwnd::NULL,
@@ -831,27 +493,11 @@ impl Default for WindowState {
             window_classes: Vec::new(),
             windows: Vec::new(),
             control_states: ahash::HashMap::new(),
-            file_dialog_policy: FileDialogPolicy::default(),
-            last_file_dialog_path: None,
-            file_dialog: None,
-            file_dialog_bridge: None,
-            pending_native_file_dialog: None,
             pending_native_message_box: None,
-            font_dialog_policy: FontDialogPolicy::default(),
-            font_dialog: None,
-            print_dialog_policy: PrintDialogPolicy::default(),
-            print_dialog_bridge: None,
-            pending_native_print_dialog: None,
-            page_setup_dialog_policy: PageSetupDialogPolicy::default(),
-            page_setup_dialog_bridge: None,
-            pending_native_page_setup: None,
+            pending_native_file_dialog: None,
+            comm_dlg_extended_error: 0,
             print_job_bridge: None,
             pending_native_print_job: None,
-            next_print_info_id: 1,
-            find_dialogs: Vec::new(),
-            file_dialog_loop_va: 0,
-            file_dialog_proc_va: 0,
-            comm_dlg_extended_error: 0,
             menus: Vec::new(),
             menu_dirty: false,
             window_mirror_rev: 0,
@@ -929,12 +575,6 @@ impl WindowFlags {
     pub const PRESSED: Self = Self(1 << 5);
     /// Keyboard focus tracking shared by every control kind.
     pub const FOCUSED: Self = Self(1 << 6);
-    /// The window registered as a drop target via `DragAcceptFiles`.
-    ///
-    /// Only the registration flag is stored here; the actual drop path
-    /// (`WM_DROPFILES` + `DragQueryFileA/W`) is not wired yet.
-    pub const DROP_ACCEPTED: Self = Self(1 << 7);
-
     /// Whether `flag` is set.
     pub const fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -1145,6 +785,32 @@ impl GuestCallbackRequest {
     }
 }
 
+/// One `kernel32!InitOnceExecuteOnce` slow-path callback.
+///
+/// The `INIT_ONCE` word is the only place the state lives (low 2 bits: `0`
+/// uninitialized, `1` in progress, `2` complete; the rest is the 4-byte-aligned
+/// `Context`). WIE therefore carries nothing host-side across the callback: the
+/// runtime installs the frame from this request and hands the callback's BOOL
+/// back to [`crate::kernel32::complete_init_once`], which folds the result into
+/// the guest word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitOnceCallbackRequest {
+    /// Guest address of the `INIT_ONCE_FN` (RCX receives `init_once_va`).
+    pub callback_address: u64,
+
+    /// The `PINIT_ONCE` the guest passed (RCX on entry).
+    pub init_once_va: u64,
+
+    /// The `Parameter` the guest passed (RDX on entry).
+    pub parameter: u64,
+
+    /// The caller's `Context` out-parameter, also handed to the callback as its
+    /// `Context` slot (R8 on entry) — Windows passes the caller's pointer
+    /// through, so `0` means the callback sees a null `Context` and there is
+    /// nothing to write back.
+    pub context_out_va: u64,
+}
+
 /// A queued fake USER32 message.
 #[derive(Debug, Clone)]
 pub struct QueuedWindowMessage {
@@ -1215,19 +881,23 @@ pub struct TimerRecord {
     pub next_fire: std::time::Instant,
 }
 
-/// Fake resource record.
+/// One `FindResource*` hit: the handle the guest holds and where the bytes of
+/// that resource live in the module's mapped image.
 #[derive(Debug, Clone)]
 pub struct ResourceRecord {
-    /// Fake resource handle.
+    /// Resource handle returned by `FindResourceA/W`.
     pub handle: u64,
 
-    /// Fake loaded resource handle.
+    /// Loaded-resource handle returned by `LoadResource` — the same value as
+    /// [`Self::data_ptr`], because on Win64 the `HGLOBAL` *is* the resource's
+    /// address (Microsoft Learn).
     pub loaded_handle: u64,
 
-    /// Pointer to fake resource bytes.
+    /// Guest address of the resource's bytes (`image_base + data RVA`), a
+    /// pointer into the mapped image rather than a copy.
     pub data_ptr: u64,
 
-    /// Resource size.
+    /// Resource size from its `IMAGE_RESOURCE_DATA_ENTRY` (`SizeofResource`).
     pub size: u32,
 }
 
@@ -1328,16 +998,20 @@ pub enum WinApiControlSignal {
         enumeration_id: u64,
     },
 
-    /// `GetOpenFileName`/`GetSaveFileName` wants the host file panel shown.
+    /// `InitOnceExecuteOnce` took the slow path and must run the guest
+    /// `INIT_ONCE_FN` before it can return.
     ///
-    /// The runtime drops the shared state lock for the whole panel session
-    /// (the winit event loop needs that lock to service frame events while
-    /// the panel is up) and runs the registered [`FileDialogBridge`] on the
-    /// guest thread, then the handler's re-entry writes the pick back.
-    #[error("host file dialog bridge requested")]
-    FileDialogBridgeRequested {
-        /// Everything the native panel starts from.
-        request: FileDialogRequest,
+    /// Distinct from [`WinApiControlSignal::GuestCallbackRequested`] because the
+    /// callback ABI is `(PINIT_ONCE, PVOID Parameter, PVOID *Context)` in
+    /// RCX/RDX/R8 — the WndProc bridge truncates RDX to 32 bits, which would
+    /// corrupt the 64-bit `Parameter`. The handler has already stored the
+    /// in-progress state and zeroed the context slot; the runtime runs the
+    /// callback once and folds its BOOL into the word through
+    /// [`crate::kernel32::complete_init_once`].
+    #[error("guest InitOnce callback requested: {request:?}")]
+    InitOnceCallbackRequested {
+        /// The pending `INIT_ONCE_FN` call.
+        request: InitOnceCallbackRequest,
     },
 
     /// `MessageBoxA/W` wants the host alert shown.
@@ -1353,30 +1027,19 @@ pub enum WinApiControlSignal {
         request: MessageBoxRequest,
     },
 
-    /// `PrintDlgW` wants the host print panel shown.
+    /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` want the host file panel
+    /// shown.
     ///
     /// The runtime drops the shared state lock for the whole panel session
-    /// (the winit event loop needs that lock to service frame events while
-    /// the panel is up) and runs the registered [`PrintDialogBridge`] on the
-    /// guest thread, then the handler's re-entry allocates the print DC and
-    /// writes the pick back into the guest `PRINTDLG`.
-    #[error("host print dialog bridge requested")]
-    PrintDialogBridgeRequested {
-        /// Everything the native panel starts from.
-        request: PrintDialogRequest,
-    },
-
-    /// `PageSetupDlgW` wants the host page-layout panel shown.
-    ///
-    /// The runtime drops the shared state lock for the whole panel session
-    /// (the winit event loop needs that lock to service frame events while
-    /// the panel is up) and runs the registered [`PageSetupDialogBridge`] on
-    /// the guest thread, then the handler's re-entry writes the pick back into
-    /// the guest `PAGESETUPDLG`.
-    #[error("host page-setup dialog bridge requested")]
-    PageSetupBridgeRequested {
-        /// Everything the native panel starts from.
-        request: PageSetupDialogRequest,
+    /// (the winit event loop needs that lock to service frame events while the
+    /// panel is up) and runs the registered
+    /// [`crate::present::FileDialogBridge`] on the guest thread, then the
+    /// handler's re-entry writes the pick into the `OPENFILENAME` and returns
+    /// TRUE/FALSE.
+    #[error("host file dialog bridge requested")]
+    FileDialogBridgeRequested {
+        /// Everything the host panel starts from.
+        request: FileDialogRequest,
     },
 
     /// `EndDoc` wants the host native print operation run.

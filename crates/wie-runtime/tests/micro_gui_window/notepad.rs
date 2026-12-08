@@ -766,7 +766,7 @@ fn new_resets_status_bar_line_col_to_one() {
 /// `request_paint` latch bump) would make the host's redraw present the
 /// pre-toggle frame, with no follow-up wake to correct it — the stale strip
 /// stays until the next input. The host presenter itself is not headlessly
-/// testable (it needs a real wgpu/winit window), so this pins the
+/// testable (it needs a real winit window), so this pins the
 /// wake/publish half of the protocol the presenter consumes.
 #[test]
 fn status_bar_toggle_wakes_with_its_publish() {

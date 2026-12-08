@@ -231,7 +231,7 @@ pub(crate) fn gl_call_lists(
     lists_va: u64,
     read: GuestRead<'_>,
 ) {
-    let width = match list_type {
+    let id_byte_len = match list_type {
         GL_UNSIGNED_BYTE => 1,
         GL_UNSIGNED_SHORT => 2,
         GL_INT | GL_UNSIGNED_INT => 4,
@@ -241,23 +241,23 @@ pub(crate) fn gl_call_lists(
         }
     };
     let count = usize::try_from(n).unwrap_or(0);
-    let mut bytes = vec![0_u8; count.saturating_mul(usize::try_from(width).unwrap_or(0))];
+    let mut bytes = vec![0_u8; count.saturating_mul(usize::try_from(id_byte_len).unwrap_or(0))];
     if !read(lists_va, &mut bytes) {
         return;
     }
     for j in 0..count {
-        let off = j.saturating_mul(usize::try_from(width).unwrap_or(0));
-        let id = match width {
-            1 => u32::from(bytes.get(off).copied().unwrap_or(0)),
+        let byte_offset = j.saturating_mul(usize::try_from(id_byte_len).unwrap_or(0));
+        let id = match id_byte_len {
+            1 => u32::from(bytes.get(byte_offset).copied().unwrap_or(0)),
             2 => u32::from(u16::from_le_bytes(
                 bytes
-                    .get(off..off.saturating_add(2))
+                    .get(byte_offset..byte_offset.saturating_add(2))
                     .and_then(|s| s.try_into().ok())
                     .unwrap_or([0; 2]),
             )),
             _ => u32::from_le_bytes(
                 bytes
-                    .get(off..off.saturating_add(4))
+                    .get(byte_offset..byte_offset.saturating_add(4))
                     .and_then(|s| s.try_into().ok())
                     .unwrap_or([0; 4]),
             ),
@@ -281,10 +281,10 @@ fn replay_op(ctx: &mut GlCtx, op: &ListOp, read: GuestRead<'_>) {
         ListOp::LoadIdentity => gl_load_identity(ctx),
         ListOp::LoadMatrix(m) => gl_load_matrix(ctx, m),
         ListOp::MultMatrix(m) => gl_mult_matrix(ctx, m),
-        ListOp::Ortho(l1, r, b, t, n, f) => gl_ortho(ctx, *l1, *r, *b, *t, *n, *f),
-        ListOp::Frustum(l1, r, b, t, n, f) => gl_frustum(ctx, *l1, *r, *b, *t, *n, *f),
+        ListOp::Ortho(left, r, b, t, n, f) => gl_ortho(ctx, *left, *r, *b, *t, *n, *f),
+        ListOp::Frustum(left, r, b, t, n, f) => gl_frustum(ctx, *left, *r, *b, *t, *n, *f),
         ListOp::Translate(x, y, z) => gl_translate(ctx, *x, *y, *z),
-        ListOp::Rotate(a1, x, y, z) => gl_rotate(ctx, *a1, *x, *y, *z),
+        ListOp::Rotate(angle, x, y, z) => gl_rotate(ctx, *angle, *x, *y, *z),
         ListOp::Scale(x, y, z) => gl_scale(ctx, *x, *y, *z),
         ListOp::PushMatrix => gl_push_matrix(ctx),
         ListOp::PopMatrix => gl_pop_matrix(ctx),

@@ -417,7 +417,7 @@ fn test_edit_paint_draws_caret_and_selection_in_ancestor_surface() {
         .pixels
         .iter()
         .zip(focused_frame.pixels.iter())
-        .filter(|(u, f)| *u != *f)
+        .filter(|(unfocused_px, focused_px)| *unfocused_px != *focused_px)
         .count();
     assert!(diffs > 0, "losing focus must change the painted pixels");
 }
@@ -433,7 +433,7 @@ fn test_edit_paint_empty_text_draws_caret_at_start() {
         .window_state()
         .windows
         .iter_mut()
-        .find(|w| w.handle == crate::handles::Hwnd::from(edit))
+        .find(|window| window.handle == crate::handles::Hwnd::from(edit))
         .expect("edit record")
         .control_text
         .clear();
@@ -469,14 +469,22 @@ fn test_edit_paint_empty_text_draws_caret_at_start() {
     // The edit sits at (10, 10), 60x20 in the 200x100 surface; text starts
     // at offset_x + 2 = 12. The caret is the 1 px black bar at column 12;
     // column 13 must stay the COLOR_WINDOW fill — no glyphs.
-    let px = |col: i32, row: i32| {
+    let pixel_at = |col: i32, row: i32| {
         let idx = (usize::try_from(row).unwrap_or(0) * frame.stride as usize)
             .saturating_add(usize::try_from(col).unwrap_or(0));
         frame.pixels[idx]
     };
     let mid = 10_i32.saturating_add(20 / 2); // vertical middle of the edit
-    assert_eq!(px(12, mid), 0x0000_0000, "caret bar at the text start");
-    assert_eq!(px(13, mid), 0x00FF_FFFF, "no glyphs next to the caret");
+    assert_eq!(
+        pixel_at(12, mid),
+        0x0000_0000,
+        "caret bar at the text start"
+    );
+    assert_eq!(
+        pixel_at(13, mid),
+        0x00FF_FFFF,
+        "no glyphs next to the caret"
+    );
 }
 
 #[test]
@@ -531,9 +539,9 @@ fn test_edit_multiline_first_paint_renders_rows_from_the_top() {
     )
     .expect("create edit")
     .0;
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.control_text = "first line\nsecond line".to_owned();
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.control_text = "first line\nsecond line".to_owned();
         }
     }
 
@@ -673,9 +681,9 @@ fn test_edit_wm_hscroll_moves_first_visible_column() {
     let (_, edit) = push_multiline_edit(&mut state, "abcdefghijklmnopqrstuvwxyz");
     // Make the edit wrap-OFF: set WS_HSCROLL (the flag notepad's wrap-off
     // edit carries).
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.style |= WS_HSCROLL;
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.style |= WS_HSCROLL;
         }
     }
 
@@ -740,9 +748,9 @@ fn test_edit_wm_hscroll_moves_first_visible_column() {
     )
     .expect("create wrap edit")
     .0;
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(wrap_edit) {
-            w.control_text = "abcdefghijklmnopqrstuvwxyz".to_owned();
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(wrap_edit) {
+            window.control_text = "abcdefghijklmnopqrstuvwxyz".to_owned();
         }
     }
     let wparam = u64::from(SB_RIGHT) | (u64::from(999_u16) << 16);
@@ -810,27 +818,27 @@ fn test_edit_scrollbar_chrome_painted_in_gutter() {
     )
     .expect("create edit")
     .0;
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.control_text = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9".to_owned();
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.control_text = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9".to_owned();
         }
     }
     // Size the client to EXACTLY 5 rows of the resolved default font, so the
     // thumb geometry is deterministic (track = height, thumb = track × 5/10).
-    let line_h = {
+    let line_height = {
         let mut font_engine = std::mem::take(&mut state.gdi_state().font_engine);
-        let line_h = font_engine
+        let line_height = font_engine
             .resolve(&crate::gdi32::FontKey::default(), 16)
             .expect("default font")
             .line_height();
         state.gdi_state().font_engine = font_engine;
-        line_h
+        line_height
     };
-    let track = line_h.saturating_mul(5);
+    let track = line_height.saturating_mul(5);
     let thumb = track.saturating_div(2);
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.height = track;
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.height = track;
         }
     }
 
@@ -852,7 +860,7 @@ fn test_edit_scrollbar_chrome_painted_in_gutter() {
         .expect("published frame")
         .clone();
     let frame_width = usize::try_from(frame.stride).unwrap_or(0);
-    let px = |col: i32, row: i32| {
+    let pixel_at = |col: i32, row: i32| {
         let idx = (usize::try_from(row).unwrap_or(0))
             .saturating_mul(frame_width)
             .saturating_add(usize::try_from(col).unwrap_or(0));
@@ -861,38 +869,38 @@ fn test_edit_scrollbar_chrome_painted_in_gutter() {
     // The edit is 80 px wide at x=10: the gutter spans x [73, 90) (80 − 17).
     // Interior gutter pixel (clear of the 1 px track edges and the border).
     assert_eq!(
-        px(80, 10 + thumb + 2),
+        pixel_at(80, 10 + thumb + 2),
         Some(0x00F0_F0F0),
         "the gutter interior is BTNFACE"
     );
     assert_eq!(
-        px(73, 10 + 5),
+        pixel_at(73, 10 + 5),
         Some(0x00FF_FFFF),
         "the gutter's left edge is BTNHIGHLIGHT"
     );
     assert_eq!(
-        px(89, 10 + 5),
+        pixel_at(89, 10 + 5),
         Some(0x00A0_A0A0),
         "the gutter's right edge is BTNSHADOW"
     );
     // Thumb: track = height, 10 rows total, 5 visible → thumb = track/2 at
     // the top (first_visible_line 0); its bottom shadow edge at 10 + thumb − 1.
     assert_eq!(
-        px(80, 10 + thumb - 1),
+        pixel_at(80, 10 + thumb - 1),
         Some(0x00A0_A0A0),
         "the thumb's bottom edge is BTNSHADOW"
     );
     assert_eq!(
-        px(80, 10 + thumb - 4),
+        pixel_at(80, 10 + thumb - 4),
         Some(0x00F0_F0F0),
         "the thumb face is BTNFACE"
     );
 
     // Auto-hide: a 2-line text in the same viewport shows no gutter — the
     // right edge stays the COLOR_WINDOW fill.
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.control_text = "ab\ncd".to_owned();
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.control_text = "ab\ncd".to_owned();
         }
     }
     crate::user32::controls::dispatch_control_proc(
@@ -913,14 +921,14 @@ fn test_edit_scrollbar_chrome_painted_in_gutter() {
         .expect("published frame")
         .clone();
     let frame_width = usize::try_from(frame.stride).unwrap_or(0);
-    let px = |col: i32, row: i32| {
+    let pixel_at = |col: i32, row: i32| {
         let idx = (usize::try_from(row).unwrap_or(0))
             .saturating_mul(frame_width)
             .saturating_add(usize::try_from(col).unwrap_or(0));
         frame.pixels.get(idx).copied()
     };
     assert_eq!(
-        px(80, 10 + thumb + 2),
+        pixel_at(80, 10 + thumb + 2),
         Some(0x00FF_FFFF),
         "no gutter when the content fits"
     );
@@ -932,28 +940,28 @@ fn test_edit_scrollbar_track_click_pages_and_thumb_drags() {
     let mut state = default_winapi_state();
     let (_, edit) = push_multiline_edit(&mut state, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
     // WS_VSCROLL: the chrome shows only when the style asks for it.
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.style |= 0x0020_0000; // WS_VSCROLL
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.style |= 0x0020_0000; // WS_VSCROLL
         }
     }
     // Size the client to EXACTLY 5 rows of the resolved default font, so the
     // track/thumb geometry is deterministic: 10 rows total, 5 visible → thumb
     // = track/2 at the top (first_visible_line 0).
-    let line_h = {
+    let line_height = {
         let mut font_engine = std::mem::take(&mut state.gdi_state().font_engine);
-        let line_h = font_engine
+        let line_height = font_engine
             .resolve(&crate::gdi32::FontKey::default(), 16)
             .expect("default font")
             .line_height();
         state.gdi_state().font_engine = font_engine;
-        line_h
+        line_height
     };
-    let track = line_h.saturating_mul(5);
+    let track = line_height.saturating_mul(5);
     let thumb = track.saturating_div(2);
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.height = track;
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.height = track;
         }
     }
     // A click in the track BELOW the thumb pages down by the visible count.
@@ -1087,9 +1095,9 @@ fn test_edit_es_center_first_paint_centers_text() {
     )
     .expect("create edit")
     .0;
-    for w in &mut state.window_state().windows {
-        if w.handle == crate::handles::Hwnd::from(edit) {
-            w.control_text = "ab".to_owned();
+    for window in &mut state.window_state().windows {
+        if window.handle == crate::handles::Hwnd::from(edit) {
+            window.control_text = "ab".to_owned();
         }
     }
     crate::user32::controls::dispatch_control_proc(

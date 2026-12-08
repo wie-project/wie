@@ -12,8 +12,8 @@
 //!    panic. `NtCreateProcess` / `NtCreateUserProcess` stay unimplemented
 //!    (kernel process creation is a non-goal).
 
+use wie_winapi::crt::is_ucrt_library;
 use wie_winapi::is_winapi_implemented;
-use wie_winapi::ucrt::is_ucrt_library;
 
 /// Representative `api-ms-win-crt-*` families (SDK api-set names).
 ///
@@ -41,18 +41,18 @@ const CRT_FAMILIES: &[(&str, &str)] = &[
     ("api-ms-win-crt-misc-l1-1-0.dll", "fopen"),
 ];
 
-/// Every CRT family classifies as a UCRT library and resolves a callable
-/// export through the name-based dispatch namespace.
+/// Every CRT family classifies as a runtime library and none is implemented on
+/// the host: the guest DLL serves it.
 #[test]
-fn crt_families_are_classified_and_dispatch_by_name() {
+fn crt_families_are_classified_and_left_to_the_guest_dll() {
     for (dll, probe) in CRT_FAMILIES {
         assert!(
             is_ucrt_library(dll),
-            "{dll} must classify as a UCRT library"
+            "{dll} must classify as a runtime library"
         );
         assert!(
-            is_winapi_implemented(dll, probe),
-            "{dll}!{probe} must resolve through the UCRT name dispatch"
+            !is_winapi_implemented(dll, probe),
+            "{dll}!{probe} must not resolve to a host handler"
         );
     }
 }
@@ -72,14 +72,6 @@ fn non_crt_api_sets_and_unimplemented_exports_fail_gracefully() {
             "{dll}!{name} must stay unresolved"
         );
     }
-    assert!(!is_winapi_implemented(
-        "api-ms-win-crt-math-l1-1-0.dll",
-        "sqrt"
-    ));
-    assert!(!is_winapi_implemented(
-        "api-ms-win-crt-filesystem-l1-1-0.dll",
-        "_mkdir"
-    ));
     assert!(!is_winapi_implemented("ntdll.dll", "ntcreateprocess"));
 }
 
