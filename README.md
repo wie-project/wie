@@ -17,14 +17,7 @@ Only 64-bit user-mode PE64 binaries are supported; 32-bit binaries and full Wind
 
 ## Quick start
 
-Install with Homebrew:
-
-```bash
-brew tap wie-project/wie
-brew install wie-project/wie/wie
-```
-
-Or build from source on Apple Silicon macOS with Rust 1.97 or newer:
+Download a prebuilt Apple Silicon binary from [GitHub Releases](https://github.com/wie-project/wie/releases), or build from source on Apple Silicon macOS with Rust 1.97 or newer:
 
 ```bash
 cargo build -p wie-cli --release
