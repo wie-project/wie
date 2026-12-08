@@ -32,15 +32,23 @@ WINE_VERSION=11.0.0.0~bookworm-1
 WINE_SHA256=e9c3d15171cd8d3bb164d742cdab7af43c0159dd8a91cd7ef237c7e5c8259675
 WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
   concrt140 msvcp140_1 msvcp140_2 msvcp140_atomic_wait msvcp140_codecvt_ids
-  vcomp140
+  vcomp140 vcomp vcomp100 vcomp110 vcomp120
   msimg32 hid cabinet version bcrypt bcryptprimitives dwmapi
   shcore shlwapi
   rpcrt4 coml2 combase propsys oleaut32 ole32
   comctl32 comdlg32
   urlmon uxtheme shell32
   dbghelp imagehlp
-  crypt32
-  msvcr71 msvcp71 msvcr100 msvcp100 msvcr110 msvcp110 msvcr120 msvcp120)
+  crypt32 wintrust ncrypt rsaenh cryptnet cryptui
+  psapi userenv wtsapi32 powrprof rstrtmgr mpr pdh wevtapi credui normaliz lz32
+  setupapi
+  gdiplus windowscodecs usp10 riched20 msftedit mlang t2embed
+  oleacc oledlg olepro32 hlink xmllite msxml3 msxml6
+  xinput1_3 xinput1_4 xinput9_1_0
+  atl atl80 atl90 atl100 atl110
+  msacm32 msvfw32 avifil32
+  scrrun jscript vbscript
+  msvcr71 msvcp71 msvcr80 msvcp80 msvcr90 msvcp90 msvcr100 msvcp100 msvcr110 msvcp110 msvcr120 msvcp120 msvcp60)
 
 usage() {
   # The comment block above, minus the shebang and the `set -eu` line that ends

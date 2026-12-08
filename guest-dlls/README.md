@@ -1,10 +1,10 @@
 # Guest DLLs
 
-`wine/` holds the 42 Windows system DLLs that WIE loads into guests (the C and
-C++ runtimes, COM, the shell and common-control libraries, and their
-dependencies). They are unmodified Wine 11.0 PE builds, committed so that what
-runs inside a guest is visible in the repository rather than downloaded at
-build time.
+`wine/` holds the 96 Windows system DLLs that WIE loads into guests (the C and
+C++ runtimes, COM, the shell and common-control libraries, 2D imaging/text,
+crypto/trust, XML/scripting, input/multimedia, and their dependencies). They are
+unmodified Wine 11.0 PE builds, committed so that what runs inside a guest is
+visible in the repository rather than downloaded at build time.
 
 ## Where they come from
 
