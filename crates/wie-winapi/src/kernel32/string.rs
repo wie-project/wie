@@ -710,6 +710,26 @@ pub fn handle_lstrcmpi_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     ctx.finish(signed_result(ordering))
 }
 
+/// Handles `KERNEL32.dll!lstrcmpiA` — the ANSI spelling of
+/// [`handle_lstrcmpi_w`]: the same case-insensitive comparison over the bytes
+/// of each string, decoded exactly as `lstrcmpA` decodes them.
+pub fn handle_lstrcmpi_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let first_va = engine.read_rcx()?;
+    let second_va = engine.read_rdx()?;
+    let cap = usize::try_from(MAX_LSTR_SCAN).unwrap_or(usize::MAX);
+    let first: Vec<u16> = read_guest_ansi_lossy(engine, first_va, cap)?
+        .bytes()
+        .map(u16::from)
+        .collect();
+    let second: Vec<u16> = read_guest_ansi_lossy(engine, second_va, cap)?
+        .bytes()
+        .map(u16::from)
+        .collect();
+    let ordering = compare_units(&first, &second, true);
+    ctx.finish(signed_result(ordering))
+}
+
 /// Handles `KERNEL32.dll!CompareStringOrdinal(LPCWCH, int cchCount1, LPCWCH,
 /// int cchCount2, BOOL bIgnoreCase)` — `CSTR_*`, not the `CompareString` 1/2/3
 /// convention.
@@ -723,4 +743,57 @@ pub fn handle_compare_string_ordinal(ctx: &mut HandlerContext<'_>) -> Result<Win
     let first = read_counted_units(engine, first_va, first_count)?;
     let second = read_counted_units(engine, second_va, second_count)?;
     ctx.finish(cstr_result(compare_units(&first, &second, ignore_case)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use wie_cpu::CpuEngine;
+
+    /// Guest addresses for the two lstrcmpiA arguments.
+    const FIRST_VA: u64 = 0x3000;
+    const SECOND_VA: u64 = 0x4000;
+
+    fn write_ansi(engine: &mut wie_cpu::IcedCpu, address: u64, text: &str) {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        engine.mem_write(address, &bytes).expect("write string");
+    }
+
+    fn write_regs(engine: &mut wie_cpu::IcedCpu, rcx: u64, rdx: u64) {
+        engine.write_rcx(rcx).ok();
+        engine.write_rdx(rdx).ok();
+    }
+
+    /// lstrcmpiA is the case-insensitive ordinal comparison of the two byte
+    /// strings, and reports a signed `int` in RAX.
+    #[test]
+    fn lstrcmpi_a_compares_an_ansi_strings_case_insensitively() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_ansi(&mut engine, FIRST_VA, "Driver");
+        write_ansi(&mut engine, SECOND_VA, "driver");
+        write_regs(&mut engine, FIRST_VA, SECOND_VA);
+
+        let equal = crate::kernel32::handle_lstrcmpi_a(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("lstrcmpiA");
+        assert_eq!(equal.return_value, 0, "the case difference is not an order");
+
+        write_ansi(&mut engine, SECOND_VA, "driven");
+        let ordered = crate::kernel32::handle_lstrcmpi_a(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("lstrcmpiA");
+        assert_eq!(
+            ordered.return_value, 1,
+            "a longer string that shares its prefix sorts greater"
+        );
+    }
 }

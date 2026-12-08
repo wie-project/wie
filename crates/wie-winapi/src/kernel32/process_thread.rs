@@ -105,6 +105,76 @@ pub fn handle_get_current_process(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 
     ctx.finish(return_value)
 }
+/// Session id WIE reports: one interactive session, the console.
+const FAKE_SESSION_ID: u32 = 1;
+
+/// Handles `KERNEL32.dll!ProcessIdToSessionId`.
+///
+/// WIE runs a single guest process in a single session, so any PID it hands out
+/// maps to session 1. The NT service session (0) is never the caller's.
+pub fn handle_process_id_to_session_id(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process_id = engine.read_rcx()?;
+    let session_va = engine.read_rdx()?;
+    if session_va == 0 {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    write_guest_u32(engine, session_va, FAKE_SESSION_ID)?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(1)
+}
+/// Timer resolution reported by `GetSystemTimeAdjustment`: 15625000 hundred-ns
+/// units per second, i.e. the 15.625 ms tick of the default system clock.
+const SYSTEM_TIME_ADJUSTMENT: u32 = 156_250;
+
+/// Handles `KERNEL32.dll!GetSystemTimeAdjustment`.
+///
+/// Both the adjustment and the increment are the full 15.625 ms tick and the
+/// flag says adjustments are disabled — the state of a process that never
+/// called `timeBeginPeriod`, and the one that makes a caller derive a sane
+/// `GetTickCount` resolution.
+pub fn handle_get_system_time_adjustment(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let adjustment_va = engine.read_rcx()?;
+    let increment_va = engine.read_rdx()?;
+    let disabled_va = engine.read_r8()?;
+    if adjustment_va != 0 {
+        write_guest_u32(engine, adjustment_va, SYSTEM_TIME_ADJUSTMENT)?;
+    }
+    if increment_va != 0 {
+        write_guest_u32(engine, increment_va, SYSTEM_TIME_ADJUSTMENT)?;
+    }
+    if disabled_va != 0 {
+        write_guest_u32(engine, disabled_va, 1)?;
+    }
+    ctx.finish(1)
+}
+/// Handles `KERNEL32.dll!GetCurrentProcessorNumber` — always CPU 0.
+///
+/// WIE executes guest threads on host threads it owns and does not pin them, so
+/// there is no meaningful processor number to report; 0 is always a valid index
+/// for a caller that sizes a per-CPU array from `GetSystemInfo`.
+pub fn handle_get_current_processor_number(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+/// Handles `KERNEL32.dll!FlushProcessWriteBuffers`.
+///
+/// Guest memory is shared host memory, so there is no write buffer to flush and
+/// nothing to wait for; the call is the documented no-op it is on a
+/// single-processor machine.
+pub fn handle_flush_process_write_buffers(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
 pub(crate) fn ret_bool_true(
     engine: &mut dyn wie_cpu::CpuEngine,
     api: &str,

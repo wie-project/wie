@@ -1315,23 +1315,45 @@ fn module_image_path(
 /// `LIST_MODULES_32BIT` alone asks for WOW64 modules, of which a 64-bit process
 /// has none.
 pub fn handle_enum_process_modules_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let environment = ctx.environment;
-    let engine = &mut *ctx.engine;
-    let state = &*ctx.state;
-    let _process = engine.read_rcx()?;
-    let modules_va = engine.read_rdx()?;
-    let cb = engine.read_r8()? & 0xffff_ffff;
-    let needed_va = engine.read_r9()?;
-    let filter = arg(engine, 4)? & 0xffff_ffff;
+    let value = {
+        let environment = ctx.environment;
+        let engine = &mut *ctx.engine;
+        let state = &mut *ctx.state;
+        let _process = engine.read_rcx()?;
+        let modules_va = engine.read_rdx()?;
+        let cb = engine.read_r8()? & 0xffff_ffff;
+        let needed_va = engine.read_r9()?;
+        let filter = arg(engine, 4)? & 0xffff_ffff;
 
-    // `LIST_MODULES_32BIT` alone (0x01) asks for WOW64 modules, of which a
-    // 64-bit process has none.
-    let wants_64bit = filter == 0 || filter & LIST_MODULES_64BIT != 0;
-    let images: Vec<ModuleImage> = if wants_64bit {
-        record_module_images(state, environment)
-    } else {
-        Vec::new()
+        // `LIST_MODULES_32BIT` alone (0x01) asks for WOW64 modules, of which a
+        // 64-bit process has none.
+        let wants_64bit = filter == 0 || filter & LIST_MODULES_64BIT != 0;
+        let images: Vec<ModuleImage> = if wants_64bit {
+            record_module_images(state, environment)
+        } else {
+            Vec::new()
+        };
+        write_module_handle_list(engine, state, &images, modules_va, cb, needed_va)?
     };
+    ctx.finish(value)
+}
+
+/// Write `images` into the caller's `HMODULE` array under the documented
+/// buffer contract, returning the `BOOL` the caller reports.
+///
+/// A buffer too small for the whole list fails with `ERROR_INSUFFICIENT_BUFFER`
+/// *after* the needed size is reported, which is how a caller that starts with
+/// `alloc = 256` (dbghelp's `load_and_grow_modules`) learns to grow. Shared by
+/// `EnumProcessModulesEx` and `K32EnumProcessModules`, whose only difference is
+/// which list the caller asks for.
+fn write_module_handle_list(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    images: &[ModuleImage],
+    modules_va: u64,
+    cb: u64,
+    needed_va: u64,
+) -> Result<u64> {
     let needed = u64::try_from(images.len())
         .unwrap_or(u64::MAX)
         .saturating_mul(8);
@@ -1342,21 +1364,387 @@ pub fn handle_enum_process_modules_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
     // half gets N, the same as Windows.
     let capacity = if modules_va == 0 { 0 } else { cb / 8 * 8 };
     if needed > capacity {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return ctx.finish(0);
+        state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return Ok(0);
     }
     if modules_va != 0 && needed != 0 {
         let mut bytes = Vec::with_capacity(usize::try_from(needed).unwrap_or(0));
-        for image in &images {
+        for image in images {
             bytes.extend_from_slice(&image.0.to_le_bytes());
         }
         engine
             .mem_write(modules_va, &bytes)
-            .context("failed to write EnumProcessModulesEx module list")?;
+            .context("failed to write the process module list")?;
     }
-    ctx.last_error().set_process_last_error(0);
+    state.process.last_error = 0;
+    Ok(1)
+}
+
+/// Handles `KERNEL32.dll!K32EnumProcessModules` — the `psapi` spelling Wine's
+/// PE `psapi.dll` forwards here.
+///
+/// Equivalent to `EnumProcessModulesEx` with `LIST_MODULES_ALL`: the process's
+/// own modules, main image first.
+pub fn handle_k32_enum_process_modules(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let value = {
+        let environment = ctx.environment;
+        let engine = &mut *ctx.engine;
+        let state = &mut *ctx.state;
+        let _process = engine.read_rcx()?;
+        let modules_va = engine.read_rdx()?;
+        let cb = engine.read_r8()? & 0xffff_ffff;
+        let needed_va = engine.read_r9()?;
+        let images = record_module_images(state, environment);
+        write_module_handle_list(engine, state, &images, modules_va, cb, needed_va)?
+    };
+    ctx.finish(value)
+}
+
+/// Handles `KERNEL32.dll!K32EnumProcesses` — one PID, the current process.
+///
+/// WIE runs a single guest process; a caller that sized its array for exactly
+/// one PID (the documented probe: `cb` of one `DWORD`) gets it.
+pub fn handle_k32_enum_processes(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let value = {
+        let engine = &mut *ctx.engine;
+        let state = &mut *ctx.state;
+        let processes_va = engine.read_rcx()?;
+        let cb = engine.read_rdx()? & 0xffff_ffff;
+        let needed_va = engine.read_r8()?;
+
+        /// One `DWORD` of PIDs: the current process alone.
+        const NEEDED: u64 = 4;
+        if needed_va != 0 {
+            write_guest_u64(engine, needed_va, NEEDED)?;
+        }
+        if cb < NEEDED {
+            state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+            return ctx.finish(0);
+        }
+        if processes_va != 0 {
+            let pid = u32::try_from(super::FAKE_CURRENT_PROCESS_ID & 0xffff_ffff).unwrap_or(0);
+            engine
+                .mem_write(processes_va, &pid.to_le_bytes())
+                .context("failed to write the process id list")?;
+        }
+        state.process.last_error = 0;
+        1
+    };
+    ctx.finish(value)
+}
+
+/// Handles `KERNEL32.dll!K32GetModuleFileNameExA` — the ANSI spelling of
+/// [`handle_get_module_file_name_ex_w`], same truncation contract.
+pub fn handle_k32_get_module_file_name_ex_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let environment = ctx.environment;
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let _process = engine.read_rcx()?;
+    let handle = engine.read_rdx()?;
+    let buffer_va = engine.read_r8()?;
+    let buffer_len = engine.read_r9()?;
+
+    let Some(path) = module_image_path(state, environment, handle) else {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    };
+    if buffer_va == 0 || buffer_len == 0 {
+        state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return ctx.finish(0);
+    }
+    let capacity = usize::try_from(buffer_len).unwrap_or(usize::MAX);
+    let written = crate::guest_string::write_ansi_c_string(engine, buffer_va, capacity, &path)?;
+    let truncated = crate::vfs::encode_acp(&path).len() >= capacity;
+    state.process.last_error = if truncated {
+        ERROR_INSUFFICIENT_BUFFER
+    } else {
+        0
+    };
+    let return_value = if truncated {
+        buffer_len
+    } else {
+        u64::try_from(written).unwrap_or(0)
+    };
+    ctx.finish(return_value)
+}
+
+/// Handles `KERNEL32.dll!K32GetProcessImageFileNameA`.
+///
+/// `psapi` reports a device-form path (`\Device\HarddiskVolume1\…`); WIE has no
+/// device namespace, so the guest path of the process image stands in — what
+/// every caller does with it is reopen the file or compare a suffix.
+pub fn handle_k32_get_process_image_file_name_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    get_process_image_file_name(ctx, false)
+}
+
+/// Handles `KERNEL32.dll!K32GetProcessImageFileNameW` — the wide spelling of
+/// [`handle_k32_get_process_image_file_name_a`].
+pub fn handle_k32_get_process_image_file_name_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    get_process_image_file_name(ctx, true)
+}
+
+/// Shared body of `K32GetProcessImageFileNameA` / `…W`.
+fn get_process_image_file_name(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+) -> Result<WinApiHandlerResult> {
+    let environment = ctx.environment;
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let _process = engine.read_rcx()?;
+    let buffer_va = engine.read_rdx()?;
+    let buffer_len = engine.read_r8()?;
+
+    let path = module_image_path(state, environment, environment.image_base)
+        .unwrap_or_else(|| state.process.main_module_path.clone());
+    if buffer_va == 0 || buffer_len == 0 || path.is_empty() {
+        state.process.last_error = if path.is_empty() {
+            ERROR_INVALID_PARAMETER
+        } else {
+            ERROR_INSUFFICIENT_BUFFER
+        };
+        return ctx.finish(0);
+    }
+    let capacity = usize::try_from(buffer_len).unwrap_or(usize::MAX);
+    let content = if wide {
+        path.encode_utf16().count()
+    } else {
+        crate::vfs::encode_acp(&path).len()
+    };
+    if content >= capacity {
+        state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return ctx.finish(0);
+    }
+    let written = if wide {
+        crate::guest_string::write_utf16_c_string(engine, buffer_va, capacity, &path)?
+    } else {
+        crate::guest_string::write_ansi_c_string(engine, buffer_va, capacity, &path)?
+    };
+    state.process.last_error = 0;
+    ctx.finish(u64::try_from(written).unwrap_or(0))
+}
+
+/// Handles `K32GetModuleBaseNameA` / `K32GetModuleBaseNameW` — the file-name
+/// portion of `hModule`'s guest path.
+fn get_module_base_name(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+) -> Result<WinApiHandlerResult> {
+    let environment = ctx.environment;
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let _process = engine.read_rcx()?;
+    let handle = engine.read_rdx()?;
+    let buffer_va = engine.read_r8()?;
+    let buffer_len = engine.read_r9()?;
+
+    let Some(path) = module_image_path(state, environment, handle) else {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    };
+    let base_name = crate::vfs::guest_basename(&path).to_owned();
+    if buffer_va == 0 || buffer_len == 0 {
+        state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return ctx.finish(0);
+    }
+    let capacity = usize::try_from(buffer_len).unwrap_or(usize::MAX);
+    let content = if wide {
+        base_name.encode_utf16().count()
+    } else {
+        crate::vfs::encode_acp(&base_name).len()
+    };
+    let written = if wide {
+        crate::guest_string::write_utf16_c_string(engine, buffer_va, capacity, &base_name)?
+    } else {
+        crate::guest_string::write_ansi_c_string(engine, buffer_va, capacity, &base_name)?
+    };
+    // The documented truncation: the buffer holds `nSize - 1` characters plus
+    // the NUL and the return value is `nSize`.
+    let truncated = content >= capacity;
+    state.process.last_error = if truncated {
+        ERROR_INSUFFICIENT_BUFFER
+    } else {
+        0
+    };
+    let return_value = if truncated {
+        buffer_len
+    } else {
+        u64::try_from(written).unwrap_or(0)
+    };
+    ctx.finish(return_value)
+}
+
+/// Handles `KERNEL32.dll!K32GetModuleBaseNameA`.
+pub fn handle_k32_get_module_base_name_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    get_module_base_name(ctx, false)
+}
+
+/// Handles `KERNEL32.dll!K32GetModuleBaseNameW`.
+pub fn handle_k32_get_module_base_name_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    get_module_base_name(ctx, true)
+}
+
+/// Byte width of an x64 `PROCESS_MEMORY_COUNTERS`.
+const PROCESS_MEMORY_COUNTERS_SIZE: u64 = 72;
+
+/// Reported `WorkingSetSize` — a plausible resident set for a guest process.
+const FAKE_WORKING_SET_BYTES: u64 = 48 * 1024 * 1024;
+/// Reported `PagefileUsage` — commit charge, above the resident set.
+const FAKE_PAGEFILE_USAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Reported `PageFaultCount`.
+const FAKE_PAGE_FAULT_COUNT: u32 = 12_345;
+
+/// Handles `KERNEL32.dll!K32GetProcessMemoryInfo`.
+///
+/// WIE has no per-process accounting, so the counters are the plausible fixed
+/// ones a task manager needs to render a bar: non-zero working set and commit,
+/// page file peaks at the current values. `cb` must cover the whole x64
+/// `PROCESS_MEMORY_COUNTERS`, as Windows requires.
+pub fn handle_k32_get_process_memory_info(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let _process = engine.read_rcx()?;
+    let counters_va = engine.read_rdx()?;
+    let cb = engine.read_r8()?;
+
+    if counters_va == 0 || cb < PROCESS_MEMORY_COUNTERS_SIZE {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    // PROCESS_MEMORY_COUNTERS (x64):
+    //   DWORD  cb;                           +0
+    //   DWORD  PageFaultCount;               +4
+    //   SIZE_T PeakWorkingSetSize;           +8
+    //   SIZE_T WorkingSetSize;               +16
+    //   SIZE_T QuotaPeakPagedPoolUsage;      +24
+    //   SIZE_T QuotaPagedPoolUsage;          +32
+    //   SIZE_T QuotaPeakNonPagedPoolUsage;   +40
+    //   SIZE_T QuotaNonPagedPoolUsage;       +48
+    //   SIZE_T PagefileUsage;                +56
+    //   SIZE_T PeakPagefileUsage;            +64
+    let mut counters = [0_u8; PROCESS_MEMORY_COUNTERS_SIZE as usize];
+    counters[0..4].copy_from_slice(
+        &u32::try_from(PROCESS_MEMORY_COUNTERS_SIZE)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    counters[4..8].copy_from_slice(&FAKE_PAGE_FAULT_COUNT.to_le_bytes());
+    for offset in [8_usize, 16] {
+        counters[offset..offset + 8].copy_from_slice(&FAKE_WORKING_SET_BYTES.to_le_bytes());
+    }
+    for offset in [24_usize, 32] {
+        counters[offset..offset + 8].copy_from_slice(&(128 * 1024_u64).to_le_bytes());
+    }
+    for offset in [40_usize, 48] {
+        counters[offset..offset + 8].copy_from_slice(&(16 * 1024_u64).to_le_bytes());
+    }
+    for offset in [56_usize, 64] {
+        counters[offset..offset + 8].copy_from_slice(&FAKE_PAGEFILE_USAGE_BYTES.to_le_bytes());
+    }
+    engine
+        .mem_write(counters_va, &counters)
+        .context("failed to write PROCESS_MEMORY_COUNTERS")?;
+    state.process.last_error = 0;
     ctx.finish(1)
+}
+
+/// Byte width of an x64 `PERFORMANCE_INFORMATION`.
+const PERFORMANCE_INFORMATION_SIZE: u64 = 104;
+
+/// Handles `KERNEL32.dll!K32GetPerformanceInfo`.
+///
+/// The system-wide counterpart of [`handle_k32_get_process_memory_info`]: page
+/// counts derived from the same fixed 4 KiB page the memory-status handlers
+/// report, so a guest that cross-checks the two sees one consistent machine.
+pub fn handle_k32_get_performance_info(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let info_va = engine.read_rcx()?;
+    let cb = engine.read_rdx()?;
+
+    if info_va == 0 || cb < PERFORMANCE_INFORMATION_SIZE {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    /// `dwPageSize` — the same 4 KiB page the memory-status handlers report.
+    const PAGE_SIZE: u64 = 4096;
+    /// `PhysicalTotal` in pages: 8 GiB of RAM.
+    const PHYSICAL_PAGES: u64 = 8 * 1024 * 1024 * 1024 / PAGE_SIZE;
+    /// `PhysicalAvailable` in pages: three quarters of it.
+    const AVAILABLE_PAGES: u64 = PHYSICAL_PAGES / 4 * 3;
+
+    // PERFORMANCE_INFORMATION (x64):
+    //   DWORD  cb;                 +0
+    //   SIZE_T CommitTotal;        +8
+    //   SIZE_T CommitLimit;        +16
+    //   SIZE_T CommitPeak;         +24
+    //   SIZE_T PhysicalTotal;      +32
+    //   SIZE_T PhysicalAvailable;  +40
+    //   SIZE_T SystemCache;        +48
+    //   SIZE_T KernelTotal;        +56
+    //   SIZE_T KernelPaged;        +64
+    //   SIZE_T KernelNonpaged;     +72
+    //   SIZE_T PageSize;           +80
+    //   DWORD  PageCount;          +88
+    //   DWORD  HandleCount;        +92
+    //   DWORD  ProcessCount;       +96
+    //   DWORD  ThreadCount;        +100
+    let mut info = [0_u8; PERFORMANCE_INFORMATION_SIZE as usize];
+    info[0..4].copy_from_slice(
+        &u32::try_from(PERFORMANCE_INFORMATION_SIZE)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    let sizes: [(usize, u64); 7] = [
+        (8, 1_048_576),
+        (16, PHYSICAL_PAGES / 2),
+        (24, 1_048_576),
+        (32, PHYSICAL_PAGES),
+        (40, AVAILABLE_PAGES),
+        (48, 65_536),
+        (56, 131_072),
+    ];
+    for (offset, value) in sizes {
+        info[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, value) in [(64_usize, 98_304_u64), (72, 32_768), (80, PAGE_SIZE)] {
+        info[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    info[88..92].copy_from_slice(&u32::try_from(PHYSICAL_PAGES).unwrap_or(u32::MAX).to_le_bytes());
+    info[92..96].copy_from_slice(&256_u32.to_le_bytes());
+    info[96..100].copy_from_slice(&1_u32.to_le_bytes());
+    info[100..104].copy_from_slice(&1_u32.to_le_bytes());
+    engine
+        .mem_write(info_va, &info)
+        .context("failed to write PERFORMANCE_INFORMATION")?;
+    state.process.last_error = 0;
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!FreeResource`.
+///
+/// Obsolete since 32-bit Windows and documented as returning `NULL` on success;
+/// WIE's `LoadResource` hands out the resource's own address rather than a
+/// reference-counted handle, so there is nothing to release.
+pub fn handle_free_resource(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _handle = ctx.engine.read_rcx()?;
+    ctx.finish(0)
 }
 
 /// Handles `KERNEL32.dll!GetModuleInformation` and its `K32` alias.
@@ -1584,6 +1972,185 @@ pub fn handle_enum_resource_names_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
 #[cfg(test)]
 mod tests {
     use super::resolve_windows_dll_path;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::WinApiEnvironment;
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    /// Guest buffer the psapi handler tests write into.
+    const BUFFER_VA: u64 = 0x3000;
+
+    fn write_regs(engine: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
+        engine.write_rcx(rcx).ok();
+        engine.write_rdx(rdx).ok();
+        engine.write_r8(r8).ok();
+        engine.write_r9(r9).ok();
+    }
+
+    fn read_u32_guest(engine: &mut IcedCpu, address: u64, offset: u64) -> u32 {
+        let mut bytes = [0_u8; 4];
+        engine
+            .mem_read(address.saturating_add(offset), &mut bytes)
+            .expect("read u32");
+        u32::from_le_bytes(bytes)
+    }
+
+    fn read_u64_guest(engine: &mut IcedCpu, address: u64, offset: u64) -> u64 {
+        let mut bytes = [0_u8; 8];
+        engine
+            .mem_read(address.saturating_add(offset), &mut bytes)
+            .expect("read u64");
+        u64::from_le_bytes(bytes)
+    }
+
+    fn environment_with_image_base(image_base: u64) -> WinApiEnvironment {
+        WinApiEnvironment {
+            image_base,
+            ..test_environment()
+        }
+    }
+
+    #[test]
+    fn k32_enum_processes_reports_the_current_pid() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        // Array of one DWORD at BUFFER_VA, cbNeeded at BUFFER_VA + 8.
+        write_regs(&mut engine, BUFFER_VA, 4, BUFFER_VA + 8, 0);
+        let result = crate::kernel32::handle_k32_enum_processes(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("K32EnumProcesses");
+
+        assert_eq!(result.return_value, 1);
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 0),
+            u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID).expect("pid fits u32")
+        );
+        assert_eq!(read_u64_guest(&mut engine, BUFFER_VA, 8), 4);
+        assert_eq!(state.process.last_error, 0);
+    }
+
+    #[test]
+    fn k32_enum_processes_refuses_a_buffer_shorter_than_one_pid() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_regs(&mut engine, BUFFER_VA, 0, BUFFER_VA + 8, 0);
+        let result = crate::kernel32::handle_k32_enum_processes(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("K32EnumProcesses");
+
+        assert_eq!(result.return_value, 0);
+        assert_eq!(read_u64_guest(&mut engine, BUFFER_VA, 8), 4);
+        assert_eq!(state.process.last_error, 122, "ERROR_INSUFFICIENT_BUFFER");
+    }
+
+    #[test]
+    fn k32_enum_process_modules_starts_with_the_main_image() {
+        const IMAGE_BASE: u64 = 0x1_4000_0000;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        // Room for one HMODULE; cbNeeded at BUFFER_VA + 8.
+        write_regs(&mut engine, 0, BUFFER_VA, 8, BUFFER_VA + 8);
+        let result =
+            crate::kernel32::handle_k32_enum_process_modules(&mut crate::HandlerContext::new(
+                &mut engine,
+                environment_with_image_base(IMAGE_BASE),
+                &mut state,
+            ))
+            .expect("K32EnumProcessModules");
+
+        assert_eq!(result.return_value, 1);
+        assert_eq!(read_u64_guest(&mut engine, BUFFER_VA, 0), IMAGE_BASE);
+        assert_eq!(
+            read_u64_guest(&mut engine, BUFFER_VA, 8),
+            8,
+            "no guest DLLs are loaded, so the main image is the whole list"
+        );
+        assert_eq!(state.process.last_error, 0);
+    }
+
+    #[test]
+    fn k32_get_process_memory_info_fills_non_zero_counters() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_regs(&mut engine, u64::MAX, BUFFER_VA, 72, 0);
+        let result =
+            crate::kernel32::handle_k32_get_process_memory_info(&mut crate::HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("K32GetProcessMemoryInfo");
+
+        assert_eq!(result.return_value, 1);
+        assert_eq!(read_u32_guest(&mut engine, BUFFER_VA, 0), 72, "cb");
+        assert_eq!(read_u64_guest(&mut engine, BUFFER_VA, 16), 48 * 1024 * 1024);
+        assert_eq!(read_u64_guest(&mut engine, BUFFER_VA, 56), 64 * 1024 * 1024);
+        assert_eq!(state.process.last_error, 0);
+    }
+
+    #[test]
+    fn k32_get_process_memory_info_requires_the_full_struct() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_regs(&mut engine, u64::MAX, BUFFER_VA, 8, 0);
+        let result =
+            crate::kernel32::handle_k32_get_process_memory_info(&mut crate::HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("K32GetProcessMemoryInfo");
+
+        assert_eq!(result.return_value, 0);
+        assert_eq!(state.process.last_error, 87, "ERROR_INVALID_PARAMETER");
+    }
+
+    #[test]
+    fn k32_get_performance_info_reports_one_process_and_a_page_size() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_regs(&mut engine, BUFFER_VA, 104, 0, 0);
+        let result =
+            crate::kernel32::handle_k32_get_performance_info(&mut crate::HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("K32GetPerformanceInfo");
+
+        assert_eq!(result.return_value, 1);
+        assert_eq!(read_u32_guest(&mut engine, BUFFER_VA, 0), 104, "cb");
+        assert_eq!(read_u64_guest(&mut engine, BUFFER_VA, 80), 4096, "PageSize");
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 96),
+            1,
+            "one guest process"
+        );
+        assert!(
+            read_u64_guest(&mut engine, BUFFER_VA, 40)
+                < read_u64_guest(&mut engine, BUFFER_VA, 32),
+            "available physical memory is below the total"
+        );
+    }
+
+    #[test]
+    fn free_resource_succeeds_with_null() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_regs(&mut engine, 0x1234_5678, 0, 0, 0);
+        let result = crate::kernel32::handle_free_resource(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("FreeResource");
+        assert_eq!(result.return_value, 0, "NULL is success for FreeResource");
+    }
 
     #[test]
     fn dll_path_derives_from_main_module_dir() {

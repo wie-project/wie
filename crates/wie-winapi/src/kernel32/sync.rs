@@ -323,6 +323,210 @@ pub(crate) fn read_guest_u32_cs(engine: &mut dyn wie_cpu::CpuEngine, va: u64) ->
     engine.mem_read(va, &mut bytes).ok()?;
     Some(u32::from_le_bytes(bytes))
 }
+
+// ── Slim reader/writer locks ────────────────────────────────────────────────
+//
+// A guest `SRWLOCK` is one pointer-sized word. Windows packs the owner pointer
+// and a waiter count into it; WIE keeps only the owner (0 = free, otherwise the
+// guest TID that holds it), which is all the handlers need: the owner makes a
+// recursive acquire and `TryAcquire` agree with a real lock, and a word of 0 is
+// the state a guest that only ever zero-initialises its lock sees.
+//
+// Contention blocks. The handler cannot spin — it runs under the process state
+// lock, so the holder could never run its `Release` — and instead reports
+// [`crate::HostParkReason::CriticalSection`], which parks the host thread on the
+// wait queue of that address exactly as a contended critical section does, then
+// re-enters this handler to retry.
+
+/// Owner word of a guest `SRWLOCK`.
+fn srw_owner(engine: &mut dyn wie_cpu::CpuEngine, lock_va: u64) -> Result<u64> {
+    read_u64(engine, lock_va).context("failed to read SRWLOCK owner")
+}
+
+/// Take `lock_va` for `owner_id`, reporting whether it is now held by the
+/// caller.
+///
+/// A lock already held by `owner_id` counts as acquired: `SRWLOCK` exclusion is
+/// not recursive, but a guest that re-enters its own exclusive lock would
+/// otherwise deadlock, and Windows' own `AcquireSRWLockExclusive` on an owned
+/// lock is undefined rather than diagnosable.
+fn srw_try_acquire(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    owner_id: u64,
+) -> Result<bool> {
+    if lock_va == 0 {
+        return Ok(true);
+    }
+    // Fast path: an 8-byte-aligned host span makes this a real host atomic, so
+    // two guest threads on two host threads cannot both win the word.
+    if lock_va.is_multiple_of(8)
+        && let Some(host) = engine.host_span(lock_va, 8, true)
+    {
+        // SAFETY: host_span validated 8 writable bytes at an 8-byte-aligned
+        // guest address, and soft-translate preserves the offset, so the host
+        // pointer is aligned for AtomicU64. It stays valid while the engine is
+        // borrowed exclusively here (same contract as `interlocked_i64`).
+        #[expect(unsafe_code)]
+        let atom = unsafe { &*(host.cast::<std::sync::atomic::AtomicU64>()) };
+        let current = atom.load(std::sync::atomic::Ordering::Acquire);
+        if current == 0 {
+            if atom
+                .compare_exchange(
+                    0,
+                    owner_id,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        return Ok(current == owner_id);
+    }
+
+    let current = srw_owner(engine, lock_va)?;
+    if current == 0 {
+        write_guest_u64(engine, lock_va, owner_id)?;
+        return Ok(true);
+    }
+    Ok(current == owner_id)
+}
+
+/// Release `lock_va` if `owner_id` holds it; `true` when the word went free.
+///
+/// A release from a thread that does not own the lock is ignored rather than
+/// clearing another thread's ownership — Windows calls that undefined, and
+/// silently unlocking would corrupt the mutual exclusion instead.
+fn srw_release(engine: &mut dyn wie_cpu::CpuEngine, lock_va: u64, owner_id: u64) -> Result<bool> {
+    if lock_va == 0 {
+        return Ok(false);
+    }
+    if srw_owner(engine, lock_va)? != owner_id {
+        return Ok(false);
+    }
+    write_guest_u64(engine, lock_va, 0)?;
+    Ok(true)
+}
+
+/// Handles `KERNEL32.dll!AcquireSRWLockExclusive`.
+pub fn handle_acquire_srw_lock_exclusive(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &*ctx.state;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for AcquireSRWLockExclusive")?;
+    let owner_id = u64::from(state.kernel.threads.current_tid());
+
+    if srw_try_acquire(engine, lock_va, owner_id)? {
+        return ctx.finish(0);
+    }
+    Err(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::CriticalSection { cs: lock_va },
+    }
+    .into())
+}
+
+/// Handles `KERNEL32.dll!TryAcquireSRWLockExclusive` — 1 when the lock was
+/// taken, 0 when another thread holds it. Never parks.
+pub fn handle_try_acquire_srw_lock_exclusive(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &*ctx.state;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for TryAcquireSRWLockExclusive")?;
+    let owner_id = u64::from(state.kernel.threads.current_tid());
+    let acquired = srw_try_acquire(engine, lock_va, owner_id)?;
+    ctx.finish(u64::from(acquired))
+}
+
+/// Handles `KERNEL32.dll!ReleaseSRWLockExclusive`.
+pub fn handle_release_srw_lock_exclusive(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for ReleaseSRWLockExclusive")?;
+    let owner_id = u64::from(state.kernel.threads.current_tid());
+
+    if srw_release(engine, lock_va, owner_id)? {
+        // Wake one acquirer parked on this address, the same queue a
+        // contended critical section parks on (see `srw_try_acquire`).
+        if let Some(waiters) = state.kernel.sync.cs_waiters.get(&lock_va) {
+            waiters.notify_one();
+        }
+    }
+    ctx.finish(0)
+}
+
+// ── Condition variables ─────────────────────────────────────────────────────
+//
+// A guest `CONDITION_VARIABLE` is one pointer-sized word that WIE never sets:
+// with no guest thread able to sleep indefinitely, a wait returns immediately.
+// The word is still zeroed on initialize, because a guest that reuses a stack
+// slot without initializing would otherwise see whatever was there.
+
+/// Handles `KERNEL32.dll!InitializeConditionVariable` — zero the word.
+pub fn handle_initialize_condition_variable(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let variable_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InitializeConditionVariable")?;
+    if variable_va != 0 {
+        engine
+            .mem_write(variable_va, &0_u64.to_le_bytes())
+            .context("failed to zero CONDITION_VARIABLE")?;
+    }
+    ctx.finish(0)
+}
+
+/// Handles `KERNEL32.dll!WakeAllConditionVariable`.
+///
+/// Nothing waits: [`handle_sleep_condition_variable_cs`] returns immediately, so
+/// there is no sleeper to wake. A caller that signals in a loop still makes
+/// progress, because each of its own waits returns success.
+pub fn handle_wake_all_condition_variable(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _variable = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for WakeAllConditionVariable")?;
+    ctx.finish(0)
+}
+
+/// Handles `KERNEL32.dll!SleepConditionVariableCS`.
+///
+/// The wait is the zero-length one: `WAIT_OBJECT_0`, the code for "woken by a
+/// signal", which every documented caller loops on by re-testing its predicate.
+/// The critical section is therefore never released and re-acquired around the
+/// call — only a thread that actually blocks needs it released.
+pub fn handle_sleep_condition_variable_cs(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _variable = engine
+        .read_rcx()
+        .context("failed to read RCX for SleepConditionVariableCS")?;
+    let _critical_section = engine
+        .read_rdx()
+        .context("failed to read RDX for SleepConditionVariableCS")?;
+    let _timeout_ms = engine
+        .read_r8()
+        .context("failed to read R8 for SleepConditionVariableCS")?;
+    ctx.finish(u64::from(crate::WAIT_OBJECT_0))
+}
+
 pub fn handle_initialize_critical_section_and_spin_count(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -1052,5 +1256,133 @@ pub(crate) fn handle_flush_instruction_cache(
             ctx.last_error().set_process_last_error(last_error);
             ctx.finish(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use wie_cpu::CpuEngine;
+
+    /// Guest address of the 8-byte `SRWLOCK` / `CONDITION_VARIABLE`.
+    const LOCK_VA: u64 = 0x3000;
+
+    fn write_regs(engine: &mut wie_cpu::IcedCpu, rcx: u64, rdx: u64, r8: u64) {
+        engine.write_rcx(rcx).ok();
+        engine.write_rdx(rdx).ok();
+        engine.write_r8(r8).ok();
+    }
+
+    fn read_lock(engine: &mut wie_cpu::IcedCpu) -> u64 {
+        let mut bytes = [0_u8; 8];
+        engine.mem_read(LOCK_VA, &mut bytes).expect("read lock");
+        u64::from_le_bytes(bytes)
+    }
+
+    /// The exclusive lock is one owner word: acquire records the caller's TID,
+    /// release clears it, and a second acquire after release succeeds again.
+    #[test]
+    fn srw_lock_exclusive_round_trips_the_owner_word() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let tid = u64::from(state.kernel.threads.current_tid());
+
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        crate::kernel32::handle_acquire_srw_lock_exclusive(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("AcquireSRWLockExclusive");
+        assert_eq!(read_lock(&mut engine), tid, "the caller owns the lock");
+
+        // Re-entering the lock already held by the caller does not park.
+        crate::kernel32::handle_acquire_srw_lock_exclusive(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("recursive AcquireSRWLockExclusive");
+
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        crate::kernel32::handle_release_srw_lock_exclusive(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("ReleaseSRWLockExclusive");
+        assert_eq!(read_lock(&mut engine), 0, "the word is free again");
+
+        let acquired =
+            crate::kernel32::handle_try_acquire_srw_lock_exclusive(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("TryAcquireSRWLockExclusive");
+        assert_eq!(acquired.return_value, 1);
+        assert_eq!(read_lock(&mut engine), tid);
+    }
+
+    /// A lock held by another thread is not silently stolen: `TryAcquire`
+    /// reports 0 and leaves the owner word alone.
+    #[test]
+    fn try_acquire_reports_a_lock_held_by_another_thread() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(LOCK_VA, &0x9999_u64.to_le_bytes())
+            .expect("seed a foreign owner");
+
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        let acquired =
+            crate::kernel32::handle_try_acquire_srw_lock_exclusive(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("TryAcquireSRWLockExclusive");
+
+        assert_eq!(acquired.return_value, 0);
+        assert_eq!(read_lock(&mut engine), 0x9999);
+    }
+
+    /// The condition variable is a word the handlers zero and never set; a
+    /// wait completes immediately with `WAIT_OBJECT_0` rather than blocking.
+    #[test]
+    fn condition_variable_initialize_and_wait_complete_immediately() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(LOCK_VA, &0xdead_beef_u64.to_le_bytes())
+            .expect("seed a dirty condition variable");
+
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        crate::kernel32::handle_initialize_condition_variable(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("InitializeConditionVariable");
+        assert_eq!(read_lock(&mut engine), 0);
+
+        // SleepConditionVariableCS(cv, cs, INFINITE) returns "signaled".
+        write_regs(&mut engine, LOCK_VA, 0x4000, 0xffff_ffff);
+        let waited = crate::kernel32::handle_sleep_condition_variable_cs(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("SleepConditionVariableCS");
+        assert_eq!(waited.return_value, u64::from(crate::WAIT_OBJECT_0));
+
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        crate::kernel32::handle_wake_all_condition_variable(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("WakeAllConditionVariable");
     }
 }

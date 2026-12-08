@@ -1,6 +1,7 @@
 use super::{
     Context, ERROR_INVALID_PARAMETER, HandlerContext, Result, TIME_ZONE_ID_INVALID,
     TIME_ZONE_ID_UNKNOWN, WinApiHandlerResult, checked_address, write_guest_u16, write_guest_u32,
+    write_guest_u64,
 };
 use crate::guest_memory::read_u16;
 use crate::guest_string::{read_utf16_lossy as read_guest_utf16_lossy, write_utf16_c_string};
@@ -366,6 +367,118 @@ fn handle_get_time_date_format(
     ctx.finish(return_value)
 }
 
+/// Days since 1970-01-01 for a civil date — Hinnant's `days_from_civil`, the
+/// exact inverse of the `civil_from_days` step in [`filetime_to_system_time`].
+///
+/// Integer-only on purpose: jumping through a floating-point Julian day loses
+/// the sub-second bound the FILETIME contract guarantees.
+#[must_use]
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Days in `month` of `year`, Gregorian.
+#[must_use]
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Seconds from 1601-01-01 to 1970-01-01 — the offset between the `FILETIME`
+/// epoch and the UNIX one.
+const FILETIME_UNIX_EPOCH_SECONDS: i64 = 11_644_473_600;
+/// `FILETIME` ticks per second (100-ns units).
+const FILETIME_TICKS_PER_SECOND: i64 = 10_000_000;
+/// `FILETIME` ticks per millisecond.
+const FILETIME_TICKS_PER_MILLISECOND: i64 = 10_000;
+
+/// Convert the eight `WORD` fields of a `SYSTEMTIME` (`wYear`, `wMonth`,
+/// `wDayOfWeek`, `wDay`, `wHour`, `wMinute`, `wSecond`, `wMilliseconds`) to a
+/// `FILETIME`: 100-ns units since 1601-01-01 UTC.
+///
+/// `wDayOfWeek` is redundant and ignored, as on Windows — the weekday follows
+/// from the date. `None` for a field Windows rejects (a month outside 1–12, a
+/// day past the month's length, a time past 23:59:59.999, a year outside the
+/// 1601–30827 range a `FILETIME` spans) rather than clamping: the caller
+/// reports `ERROR_INVALID_PARAMETER`, which is what `SystemTimeToFileTime`
+/// documents.
+#[must_use]
+pub(crate) fn system_time_to_filetime(fields: [u16; 8]) -> Option<u64> {
+    let [year, month, _day_of_week, day, hour, minute, second, milliseconds] = fields;
+    let (year, month, day) = (i64::from(year), i64::from(month), i64::from(day));
+    let (hour, minute, second, milliseconds) = (
+        i64::from(hour),
+        i64::from(minute),
+        i64::from(second),
+        i64::from(milliseconds),
+    );
+    if !(1601..=30_827).contains(&year)
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..60).contains(&second)
+        || !(0..1000).contains(&milliseconds)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let unix_seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?;
+    let ticks = unix_seconds
+        .checked_add(FILETIME_UNIX_EPOCH_SECONDS)?
+        .checked_mul(FILETIME_TICKS_PER_SECOND)?
+        .checked_add(milliseconds.checked_mul(FILETIME_TICKS_PER_MILLISECOND)?)?;
+    u64::try_from(ticks).ok()
+}
+
+/// Handles `KERNEL32.dll!SystemTimeToFileTime`.
+///
+/// The inverse of `FileTimeToSystemTime`; round-tripping a `SYSTEMTIME`
+/// through both lands on the same instant.
+pub fn handle_system_time_to_file_time(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let system_time_va = engine.read_rcx()?;
+    let file_time_va = engine.read_rdx()?;
+
+    if system_time_va == 0 || file_time_va == 0 {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    // SYSTEMTIME field offsets (winbase.h): eight WORDs, 16 bytes.
+    let mut fields = [0_u16; 8];
+    for (index, field) in fields.iter_mut().enumerate() {
+        let offset = u64::try_from(index).unwrap_or(0).saturating_mul(2);
+        *field = read_u16(engine, checked_address(system_time_va, offset, "SYSTEMTIME"))?;
+    }
+    let Some(file_time) = system_time_to_filetime(fields) else {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    };
+    write_guest_u64(engine, file_time_va, file_time)?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(1)
+}
+
 /// Read the `SYSTEMTIME` fields the format engine needs.
 fn read_system_time(engine: &mut dyn wie_cpu::CpuEngine, system_time_va: u64) -> Result<TimeParts> {
     Ok(TimeParts {
@@ -601,5 +714,60 @@ mod tests {
             filetime_to_system_time(0),
             Some([1601, 1, 1, 1, 0, 0, 0, 0])
         );
+    }
+
+    /// `SystemTimeToFileTime` is the exact inverse of `FileTimeToSystemTime`:
+    /// a SYSTEMTIME that survives the round trip must land on the same
+    /// instant, and the known FILETIMEs pin the epoch offset itself.
+    #[test]
+    fn system_time_to_filetime_is_the_inverse_of_the_filetime_conversion() {
+        // 1601-01-01T00:00:00Z is tick 0.
+        assert_eq!(
+            system_time_to_filetime([1601, 1, 1, 1, 0, 0, 0, 0]),
+            Some(0)
+        );
+        // The UNIX epoch is 11 644 473 600 s of FILETIME ticks.
+        let epoch = 11_644_473_600_u64.saturating_mul(10_000_000);
+        assert_eq!(
+            system_time_to_filetime([1970, 1, 4, 1, 0, 0, 0, 0]),
+            Some(epoch)
+        );
+        assert_eq!(
+            system_time_to_filetime([2024, 1, 1, 1, 0, 0, 0, 0]),
+            Some(crate::kernel32::FIXED_SYSTEM_FILETIME)
+        );
+        // 2026-07-09T14:05:03.500Z: the sub-second part is 10 000 ticks per ms.
+        let filetime = 11_644_473_600_u64
+            .saturating_add(1_783_605_903)
+            .saturating_mul(10_000_000)
+            .saturating_add(5_000_000);
+        assert_eq!(
+            system_time_to_filetime([2026, 7, 4, 9, 14, 5, 3, 500]),
+            Some(filetime)
+        );
+        // Round trip every field back out of the FILETIME.
+        assert_eq!(
+            filetime_to_system_time(filetime),
+            Some([2026, 7, 4, 9, 14, 5, 3, 500])
+        );
+    }
+
+    #[test]
+    fn system_time_to_filetime_rejects_the_fields_windows_rejects() {
+        // A day past the month's length, in a non-leap and a leap year.
+        assert_eq!(system_time_to_filetime([2023, 2, 3, 29, 0, 0, 0, 0]), None);
+        assert!(system_time_to_filetime([2024, 2, 4, 29, 0, 0, 0, 0]).is_some());
+        assert_eq!(system_time_to_filetime([2024, 4, 1, 31, 0, 0, 0, 0]), None);
+        // Out-of-range times and calendar fields.
+        assert_eq!(system_time_to_filetime([2024, 1, 1, 1, 24, 0, 0, 0]), None);
+        assert_eq!(system_time_to_filetime([2024, 1, 1, 1, 0, 60, 0, 0]), None);
+        assert_eq!(system_time_to_filetime([2024, 1, 1, 1, 0, 0, 60, 0]), None);
+        assert_eq!(system_time_to_filetime([2024, 1, 1, 1, 0, 0, 0, 1000]), None);
+        assert_eq!(system_time_to_filetime([2024, 13, 1, 1, 0, 0, 0, 0]), None);
+        assert_eq!(system_time_to_filetime([2024, 0, 1, 1, 0, 0, 0, 0]), None);
+        assert_eq!(system_time_to_filetime([2024, 1, 1, 0, 0, 0, 0, 0]), None);
+        // The FILETIME window itself: 1600 and past 30827 are not representable.
+        assert_eq!(system_time_to_filetime([1600, 12, 6, 31, 0, 0, 0, 0]), None);
+        assert_eq!(system_time_to_filetime([30_828, 1, 1, 1, 0, 0, 0, 0]), None);
     }
 }
