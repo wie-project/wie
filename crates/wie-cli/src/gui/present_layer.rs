@@ -2,7 +2,9 @@
 //!
 //! The guest thread publishes [`SurfaceFrame`]s (0RGB u32, top-down); this
 //! module CPU-copies them into IOSurfaces and hands the newest one to the
-//! window server as a CALayer's `contents`. The window server composites the
+//! window server as a CALayer's `contents`. A frame a GPU renderer drew is
+//! already an IOSurface (`SurfaceFrame::gpu`), so that one is published as it
+//! stands — no copy — once its command buffer finished. The window server composites the
 //! surface directly: there is no `MTLDevice`, no command queue and no drawable
 //! pool, which is what the Metal path costs ~90 MB of "Owned physical footprint
 //! (unmapped) (graphics)" for while a window draws.
@@ -26,14 +28,14 @@
 //! predecessor never reached it) the whole frame is written instead: the pixel
 //! buffer always carries the full frame, so the region is a pure optimization,
 //! never a correctness dependency. [`LayerPresenter::force_full`] widens that to
-//! the generation-gap case, exactly as the wgpu presenter does.
+//! the generation-gap case.
 //!
 //! # Fidelity
 //!
 //! `contentsGravity = kCAGravityResize` stretches the surface across the
 //! layer's bounds (the guest frame is LOGICAL pixels and the layer covers the
 //! window), and `minificationFilter`/`magnificationFilter = kCAFilterNearest`
-//! match the wgpu blit sampler, so a Retina window shows each guest pixel as an
+//! match the guest pixel grid one-to-one, so a Retina window shows each guest pixel as an
 //! exact N×N block instead of a resampled blur.
 
 use std::sync::Arc;
@@ -78,8 +80,7 @@ const BYTES_PER_PIXEL: i32 = 4;
 /// fully transparent window (measured: a blank white view). `'BGRX'`, which
 /// would make the fourth byte don't-care, is not accepted by the compositor at
 /// all — measured, same blank window — so [`OPAQUE_ALPHA`] is OR-ed into every
-/// word instead. [`super::present_wgpu`] documents the same trap for its blit
-/// shader, which forces `alpha = 1.0`.
+/// word instead. The GPU render target forces its alpha the same way.
 const PIXEL_FORMAT_BGRA: i32 = 0x4247_5241;
 
 /// The alpha byte an opaque pixel word needs (guest frames are 0RGB).
@@ -168,8 +169,7 @@ impl LayerPresenter {
     /// Copy `frame` into a free surface and publish it.
     ///
     /// `window_w/h` is the client area in PHYSICAL pixels; the layer is sized
-    /// from the view itself, so they are only carried for symmetry with the
-    /// wgpu presenter's signature.
+    /// from the view itself, so both are ignored.
     pub(crate) fn present(
         &mut self,
         frame: SurfaceFrame,
@@ -197,14 +197,21 @@ impl LayerPresenter {
             generation,
             gpu,
         } = frame;
-        // This path copies bytes into an IOSurface, so a guest GPU frame pays
-        // the readback here — once per render, cached on the target. The wgpu
-        // presenter samples the texture instead and never reads back. A
-        // readback has no pitch padding: `stride == width`.
-        let (pixels, stride) = match gpu {
-            Some(target) => (target.readback().unwrap_or_default(), frame_w_raw),
-            None => (pixels, frame_stride),
-        };
+        // A GPU frame already lives in an `IOSurface` the guest renderer drew
+        // into, and the target only hands one over once its command buffer
+        // finished — so publishing it is a `contents` swap, not a copy. The CPU
+        // surfaces this presenter rotates are untouched by it, which is why the
+        // next CPU frame has to cover a whole surface.
+        if let Some(target) = gpu {
+            self.force_full = true;
+            self.front = None;
+            let outcome = publish_surface(&self.layer, &target);
+            if matches!(outcome, Ok(PresentOutcome::Drawn)) {
+                self.last_published = Some(generation);
+            }
+            return outcome;
+        }
+        let (pixels, stride) = (pixels, frame_stride);
         let frame_w = frame_w_raw.max(1);
         let frame_h = frame_h_raw.max(1);
         // A fresh surface set is blank, so the first write into each one must
@@ -398,27 +405,12 @@ impl LayerPresenter {
         copy_into_surface(&slot.surface, pixels, stride, frame_w, frame_h, region)
     }
 
-    /// Point `layer.contents` at surface `index`, inside a transaction with
-    /// implicit actions disabled so a contents swap never animates.
-    #[expect(
-        unsafe_code,
-        reason = "CALayer::setContents takes an untyped object pointer, and the IOSurface it must be given is a CoreFoundation object rather than an objc2 0.5 type"
-    )]
+    /// Point `layer.contents` at surface `index`.
     fn publish(&mut self, index: usize) -> Result<()> {
         let Some(slot) = self.surfaces.get(index) else {
             bail!("layer present: surface {index} does not exist");
         };
-        // SAFETY: an IOSurfaceRef is a CoreFoundation object and a reference to
-        // it is the pointer `contents` documents for a CoreVideo/IOSurface
-        // image. The reference only has to outlive the call — the layer retains
-        // the object itself, and `slot` lives past the call anyway.
-        let contents = unsafe { &*std::ptr::from_ref(&*slot.surface).cast::<AnyObject>() };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        // SAFETY: `contents` is the live IOSurface above; `setContents` is the
-        // documented way to publish a surface-backed image on a CALayer.
-        unsafe { self.layer.setContents(Some(contents)) };
-        CATransaction::commit();
+        set_contents(&self.layer, &slot.surface);
         Ok(())
     }
 
@@ -448,6 +440,46 @@ impl LayerPresenter {
     }
 }
 
+/// Point `layer.contents` at a GPU render target's newest finished surface.
+///
+/// The surface is the one the guest renderer's command buffer wrote, and
+/// `presented_surface` waits for that completion before returning it, so the
+/// compositor can never be handed a half-rendered frame. It is the target's own
+/// `IOSurface`, so there is no copy — the layer retains the surface itself for as
+/// long as it is on screen.
+fn publish_surface(
+    layer: &CALayer,
+    target: &wie_runtime::host::RenderTarget,
+) -> Result<PresentOutcome> {
+    let Some(surface) = target.presented_surface() else {
+        // No frame has ever finished on the GPU (or the last one failed): keep
+        // whatever is on screen rather than publishing a blank surface.
+        return Ok(PresentOutcome::NotDrawn { retry: true });
+    };
+    set_contents(layer, surface.as_raw());
+    Ok(PresentOutcome::Drawn)
+}
+
+/// Set a CALayer's `contents` to an IOSurface, inside a transaction with implicit
+/// actions disabled so the swap never animates.
+#[expect(
+    unsafe_code,
+    reason = "CALayer::setContents takes an untyped object pointer, and the IOSurface it must be given is a CoreFoundation object rather than an objc2 0.5 type"
+)]
+fn set_contents(layer: &CALayer, surface: &objc2_io_surface::IOSurfaceRef) {
+    // SAFETY: an IOSurfaceRef is a CoreFoundation object and a reference to it is
+    // the pointer `contents` documents for a CoreVideo/IOSurface image. The
+    // caller keeps the surface alive (the render target owns it, and this layer
+    // retains it as well).
+    let contents = unsafe { &*std::ptr::from_ref(surface).cast::<AnyObject>() };
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    // SAFETY: `contents` is the live IOSurface above; `setContents` is the
+    // documented way to publish a surface-backed image on a CALayer.
+    unsafe { layer.setContents(Some(contents)) };
+    CATransaction::commit();
+}
+
 /// A rectangle of the guest frame, in frame pixels (already clipped).
 #[derive(Debug, Clone, Copy)]
 struct Region {
@@ -460,7 +492,7 @@ struct Region {
 /// Clip a published dirty rect to a `frame_w`×`frame_h` frame.
 ///
 /// The winapi side clips before publishing, but a malformed rect must not write
-/// outside the surface — this is the same defensive clip `present_wgpu` applies.
+/// outside the surface, so the region is clipped again here.
 #[must_use]
 fn clip_region(region: IRect, frame_w: u32, frame_h: u32) -> Region {
     let frame_w_i = i32::try_from(frame_w).unwrap_or(i32::MAX);
@@ -505,8 +537,7 @@ fn view_of(window: &Window) -> Result<&objc2_app_kit::NSView> {
 fn attach_frame_layer(window: &Arc<Window>) -> Result<Retained<CALayer>> {
     let layer = CALayer::new();
     // The layer shows a stretched image of the guest surface: fill it rather
-    // than letterbox it (`kCAGravityResize` is what the wgpu blit's fullscreen
-    // triangle does with its staging texture).
+    // than letterbox it.
     // SAFETY: `kCAGravityResize` is Core Animation's own immutable NSString
     // constant.
     layer.setContentsGravity(unsafe { kCAGravityResize });
@@ -647,7 +678,7 @@ fn copy_into_surface(
         // An autovectorized word-at-a-time copy that also sets the alpha byte:
         // a plain memcpy would carry the guest's 0RGB alpha (0) into the
         // surface, and the layer would composite as fully transparent — the
-        // same reason the wgpu blit shader forces `alpha = 1.0`.
+        // same reason the GPU path's shader forces `alpha = 1.0`.
         for (slot, word) in target.iter_mut().zip(source.iter()) {
             *slot = *word | OPAQUE_ALPHA;
         }

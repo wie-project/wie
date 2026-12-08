@@ -46,23 +46,18 @@ wie-runtime = { path = "../wie-runtime" }
 # so gating keeps non-macOS builds clean. Its internal objc2 0.6.x line is
 # separate from winit's 0.5.2 and muda does not re-export objc2 types.
 #
-# wgpu (Metal backend) powers the P4a present path (present_wgpu.rs).
-# macOS-only policy: the "metal" feature is a no-op on non-Apple targets, so
-# like muda this is target-gated to keep non-macOS builds clean. The DEVICE is
-# not created here any more — `wie-winapi`'s `gpu` module owns the one
-# process-wide device (`wie_runtime::host::shared_gpu`) and this edge exists to
-# name the same wgpu types the session publishes; the version matches that
-# crate's entry, so cargo unifies them into one crate instance. bytemuck
-# provides the u32→u8 pixel-buffer view for the staging upload (wgpu 30 removed
-# its own `util::cast_slice`; bytemuck is wgpu's own replacement and already in
-# the tree as a wgpu dependency).
+# There is no GPU dependency here on purpose: the guest renderers draw through
+# `safe-metal` inside `wie-winapi`, and this crate only ever hands an
+# `IOSurface` to Core Animation. A GPU frame arrives as one of those surfaces
+# ([`wie_runtime::host::SurfaceFrame::gpu`]), so the presenter needs no device,
+# no queue and no graphics API of its own.
 [target.'cfg(target_os = "macos")'.dependencies]
 # winit 0.30 selects exactly one platform backend behind a cargo feature.
 # default-features are the X11/Wayland backends (Linux-only) — enabling them
 # would pull x11-dl, wayland-*, sctk, calloop into the feature graph and
 # lockfile. The macOS backend, by contrast, is UNCONDITIONAL (not a feature),
-# so `["rwh_06"]` — which is only the raw-window-handle version wgpu needs to
-# build a surface from winit's Window — is enough here and nowhere else.
+# so `["rwh_06"]` — the raw-window-handle version this crate's AppKit bridges
+# take a window through — is enough here and nowhere else.
 # That is exactly why this entry must be target-gated rather than shared:
 # off-Apple, winit 0.30 finds no platform feature and fails its own build
 #     error: The platform you're compiling for is not supported by winit
@@ -148,8 +143,6 @@ objc2-foundation = { version = "0.2", default-features = false, features = [
     "NSThread",
     "NSValue",
 ] }
-wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
-bytemuck = "1"
 # PNG decode for the executable's own icon (gui/identity.rs): Windows icons
 # above 48 px ship a PNG-compressed RT_ICON entry, and wie-pe hands that payload
 # through undecoded so the shared PE crate needs no inflate implementation.

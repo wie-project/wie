@@ -1,4 +1,4 @@
-//! Cross-thread GUI presenter: winit window + wgpu (Metal) surface.
+//! Cross-thread GUI presenter: a winit window and a Core Animation surface.
 //!
 //! The modules are public so the GUI bridges (the print/page-setup panels, the
 //! dialog hooks, the headless screenshot entry) can be driven — and tested —
@@ -9,8 +9,7 @@
 //!
 //! * macOS-only — the *windowed presenter*: `app` (the winit
 //!   `ApplicationHandler`, its `input_events` / `native_dialog` submodules,
-//!   `present`'s two presenters — `present_wgpu`'s wgpu/Metal surface and
-//!   `present_layer`'s Core Animation IOSurface — and `menu_bar`'s
+//!   `present`'s Core Animation IOSurface presenter — and `menu_bar`'s
 //!   muda/NSMenu bridge),
 //!   plus `input` and `input_script`, the two modules that feed it. `input` is
 //!   the Win32 message/scale vocabulary translated *from* winit events;
@@ -21,7 +20,7 @@
 //!   build free of the ~50 dead-code warnings that gating `app` alone would
 //!   leave behind. None of them has a non-Apple implementation — not
 //!   "unfinished", absent by design — and gating at the `mod` declaration keeps
-//!   winit/wgpu/muda out of a non-macOS dependency graph entirely.
+//!   winit/muda out of a non-macOS dependency graph entirely.
 //!
 //! * portable — the *guest-visible* GUI surface: [`arg_preflight`],
 //!   [`find_dialog`], [`font_dialog`], [`headless`], [`file_dialog`],
@@ -59,6 +58,4 @@ pub mod menu_bar;
 pub mod present;
 #[cfg(target_os = "macos")]
 pub mod present_layer;
-#[cfg(target_os = "macos")]
-pub mod present_wgpu;
 pub mod print;

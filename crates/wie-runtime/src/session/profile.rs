@@ -715,6 +715,10 @@ impl RuntimeProfile {
                 self.capture_ns() as f64 / 1e6,
                 self.capture_ns_last() as f64 / 1e6,
             ));
+            // The GPU path's own counters (`WIE_D3D9=gpu`): frames, draws,
+            // encoders and the rest of what one frame cost. Inside this gate
+            // because they are frame counters; empty when nothing used the GPU.
+            lines.extend(wie_winapi::port::gpu_stats_report_lines());
             // Wave 4 coverage metric: instructions the interpreter executed
             // as partial no-ops (unimplemented mnemonics, degrade-not-die).
             lines.push(format!("degraded_insns={}", wie_cpu::degraded_insn_count()));

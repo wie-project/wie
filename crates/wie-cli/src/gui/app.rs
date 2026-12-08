@@ -513,7 +513,7 @@ impl WieApp {
             let window_runtime = WindowRuntime {
                 hwnd: Hwnd::from(hwnd),
                 window: window.clone(),
-                surface: init_present_backend(&window, &mut self.gpu, self.present_policy),
+                surface: PresentBackend::init(&window),
                 last_presented: None,
                 pending_size: None,
                 last_resize: None,
@@ -609,7 +609,7 @@ struct WindowRuntime {
     /// Guest HWND this window mirrors.
     hwnd: Hwnd,
     window: Arc<Window>,
-    /// The wgpu (Metal) present backend, created at window construction.
+    /// The Core Animation present backend, created at window construction.
     surface: Option<PresentBackend>,
     /// Publish generation + window size of the last frame actually presented.
     /// A frame carrying the same generation at the same size is byte-identical
@@ -688,22 +688,12 @@ type WindowRegistry = HashMap<WindowId, WindowRuntime>;
 pub(crate) type ParentWindowSlots = Arc<Mutex<HashMap<u64, Arc<Window>>>>;
 
 /// The present backend for a window, created at window construction: the Core
-/// Animation IOSurface layer (see [`crate::gui::present`]), moved to wgpu
-/// (Metal) once the guest makes the window GPU-class, or pinned by
-/// `WIE_PRESENT=layer` / `WIE_PRESENT=wgpu`. Both take the guest frame and
-/// scale it to the window themselves; the pixel Arc is dropped right after the
-/// copy so the guest can hand the surface buffer back zero-copy on the next
-/// paint.
+/// Animation IOSurface layer (see [`crate::gui::present`]). It scales the guest
+/// frame to the window itself, and drops the pixel Arc right after the copy so
+/// the guest can hand the surface buffer back zero-copy on the next paint. A
+/// frame a GPU renderer drew arrives as an IOSurface and is published as it
+/// stands.
 type PresentBackend = crate::gui::present::PresentBackend;
-
-/// What `WIE_PRESENT` asks for, read once per process (see
-/// [`crate::gui::present::PresentPolicy`]). Every window starts from this: under
-/// `auto` a window is on the layer path until the guest makes it GPU-class, and
-/// `layer` / `wgpu` pin all windows to one backend.
-type PresentPolicy = crate::gui::present::PresentPolicy;
-
-/// Device-wide wgpu state shared by every window's [`PresentBackend`].
-type SharedGpu = crate::gui::present_wgpu::SharedGpu;
 
 /// Bounded redraw-retry budget for one window's present loop.
 ///
@@ -746,37 +736,6 @@ impl WindowRuntime {
         self.retry_at = None;
         self.occluded_retries = 0;
     }
-
-    /// Swap this window's presenter if its selection changed — the per-window
-    /// GPU-class switch (`WIE_PRESENT=auto`). Returns whether it swapped.
-    ///
-    /// `gpu_class` is the guest's mark for this HWND (a D3D9 device or a WGL
-    /// context bound to it). The rule itself lives in
-    /// [`crate::gui::present`]; this only feeds it the window and the shared
-    /// device.
-    fn reselect_backend(
-        &mut self,
-        policy: PresentPolicy,
-        gpu_class: bool,
-        gpu: &mut Option<Arc<SharedGpu>>,
-    ) -> bool {
-        self.surface
-            .as_mut()
-            .is_some_and(|surface| surface.reselect(&self.window, gpu, policy, gpu_class))
-    }
-}
-
-/// Initialize the presenter a window starts on (`WIE_PRESENT`, `auto`).
-///
-/// The choice, the shared Metal device and the layer presenter's construction
-/// all live in [`crate::gui::present`]; a failure here means the host cannot
-/// present at all.
-fn init_present_backend(
-    window: &Arc<Window>,
-    gpu: &mut Option<Arc<SharedGpu>>,
-    policy: PresentPolicy,
-) -> Option<PresentBackend> {
-    PresentBackend::init(window, gpu, policy)
 }
 
 /// Build the winit window attributes for the guest's first window.
@@ -816,17 +775,6 @@ struct WieApp {
     /// empty until the first frame creates the first window, then reconciled
     /// from the guest on every publish (see [`WieApp::reconcile_windows`]).
     windows: WindowRegistry,
-    /// The shared wgpu device every window presents through, created with the
-    /// first window that needs one — `WIE_PRESENT=wgpu`, or the first
-    /// GPU-class swap under `auto`. Owned here rather than per window so a
-    /// surface and device never outlive each other in the wrong order: the
-    /// presenters are dropped with `windows`, and this drop (which releases the
-    /// Metal device) comes after, when `WieApp` itself goes away.
-    gpu: Option<Arc<SharedGpu>>,
-    /// `WIE_PRESENT` as read at startup ([`PresentPolicy::from_env`] in
-    /// [`crate::gui::present`]): one read per process, so every window of a run
-    /// selects from the same knob value.
-    present_policy: PresentPolicy,
     /// Guest HWND of the primary (first-created) host window — the window
     /// that mirrors the guest's main window. Input events that are not yet
     /// per-window (keyboard, focus, and the mouse hit-test fallback — L2's
@@ -1485,8 +1433,6 @@ pub fn run_gui_windowed(
         handle: Some(handle),
         capture_stop: false,
         windows: WindowRegistry::new(),
-        gpu: None,
-        present_policy: PresentPolicy::from_env(),
         primary_hwnd: None,
         pending_frame,
         window_slots,

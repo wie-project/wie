@@ -95,7 +95,7 @@ pub struct RunArgs {
     pub console: bool,
 
     /// Native windowed GUI run: guest windows render in a macOS window
-    /// (winit + wgpu/Metal), the loop yields on idle, and guest menu bar
+    /// (winit + Metal), the loop yields on idle, and guest menu bar
     /// and dialogs are bridged to native UI.
     #[arg(long)]
     pub gui: bool,

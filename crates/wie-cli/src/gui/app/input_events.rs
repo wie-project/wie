@@ -230,21 +230,6 @@ impl WieApp {
                 let Some(rt) = self.windows.get_mut(&window_id) else {
                     return;
                 };
-                // Per-window presenter selection: the guest creating a D3D9
-                // device or making a WGL context current on this window marks
-                // it GPU-class, and the presenter moves off the layer path on
-                // the next redraw. A swap invalidates the generation+size skip
-                // below, so this very frame draws on the new presenter instead
-                // of leaving the freshly created surface blank.
-                let gpu_class = handle.gpu_class(rt.hwnd.as_u64());
-                if rt.reselect_backend(self.present_policy, gpu_class, &mut self.gpu) {
-                    tracing::info!(
-                        target: "wiegui",
-                        hwnd = rt.hwnd.as_u64(),
-                        "present backend: layer -> wgpu (GPU-class window)"
-                    );
-                    rt.last_presented = None;
-                }
                 let frame = handle.take_frame(rt.hwnd.as_u64());
                 // The wake gate fires only when the host had drained every
                 // earlier publish — a publish landing while frames were still
@@ -322,9 +307,8 @@ impl WieApp {
                     } else {
                         None
                     };
-                    // The backend scales the frame to the window itself: the
-                    // wgpu blit nearest-scales via its sampler, the layer path
-                    // via `kCAFilterNearest` — identical nearest semantics to
+                    // The backend scales the frame to the window itself, via
+                    // `kCAFilterNearest` — identical nearest semantics to
                     // stretch_nearest. The frame is moved so the backend can
                     // drop the pixel Arc right after the copy; snapshot the
                     // generation (for the skip) and the pixels Arc (to recycle
@@ -726,9 +710,9 @@ impl WieApp {
                 let Some(rt) = self.windows.get_mut(&window_id) else {
                     return;
                 };
-                // Keep the wgpu swapchain matching the window's physical
-                // size. This is purely the host surface — the guest-visible
-                // WM_SIZE bookkeeping below is untouched.
+                // Keep the layer sized to the window's physical size. This is
+                // purely the host surface — the guest-visible WM_SIZE
+                // bookkeeping below is untouched.
                 if let Some(presenter) = rt.surface.as_mut() {
                     presenter.resize(size.width.max(1), size.height.max(1));
                 }
