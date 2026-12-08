@@ -1534,10 +1534,7 @@ fn get_process_image_file_name(
 
 /// Handles `K32GetModuleBaseNameA` / `K32GetModuleBaseNameW` — the file-name
 /// portion of `hModule`'s guest path.
-fn get_module_base_name(
-    ctx: &mut HandlerContext<'_>,
-    wide: bool,
-) -> Result<WinApiHandlerResult> {
+fn get_module_base_name(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let environment = ctx.environment;
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -1726,7 +1723,11 @@ pub fn handle_k32_get_performance_info(
     for (offset, value) in [(64_usize, 98_304_u64), (72, 32_768), (80, PAGE_SIZE)] {
         info[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
-    info[88..92].copy_from_slice(&u32::try_from(PHYSICAL_PAGES).unwrap_or(u32::MAX).to_le_bytes());
+    info[88..92].copy_from_slice(
+        &u32::try_from(PHYSICAL_PAGES)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
     info[92..96].copy_from_slice(&256_u32.to_le_bytes());
     info[96..100].copy_from_slice(&1_u32.to_le_bytes());
     info[100..104].copy_from_slice(&1_u32.to_le_bytes());
@@ -1972,8 +1973,8 @@ pub fn handle_enum_resource_names_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
 #[cfg(test)]
 mod tests {
     use super::resolve_windows_dll_path;
-    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use crate::WinApiEnvironment;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Guest buffer the psapi handler tests write into.
@@ -2078,13 +2079,10 @@ mod tests {
         let mut engine = test_engine();
         let mut state = test_state_with_bump_heap();
         write_regs(&mut engine, u64::MAX, BUFFER_VA, 72, 0);
-        let result =
-            crate::kernel32::handle_k32_get_process_memory_info(&mut crate::HandlerContext::new(
-                &mut engine,
-                test_environment(),
-                &mut state,
-            ))
-            .expect("K32GetProcessMemoryInfo");
+        let result = crate::kernel32::handle_k32_get_process_memory_info(
+            &mut crate::HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("K32GetProcessMemoryInfo");
 
         assert_eq!(result.return_value, 1);
         assert_eq!(read_u32_guest(&mut engine, BUFFER_VA, 0), 72, "cb");
@@ -2098,13 +2096,10 @@ mod tests {
         let mut engine = test_engine();
         let mut state = test_state_with_bump_heap();
         write_regs(&mut engine, u64::MAX, BUFFER_VA, 8, 0);
-        let result =
-            crate::kernel32::handle_k32_get_process_memory_info(&mut crate::HandlerContext::new(
-                &mut engine,
-                test_environment(),
-                &mut state,
-            ))
-            .expect("K32GetProcessMemoryInfo");
+        let result = crate::kernel32::handle_k32_get_process_memory_info(
+            &mut crate::HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("K32GetProcessMemoryInfo");
 
         assert_eq!(result.return_value, 0);
         assert_eq!(state.process.last_error, 87, "ERROR_INVALID_PARAMETER");
@@ -2115,13 +2110,10 @@ mod tests {
         let mut engine = test_engine();
         let mut state = test_state_with_bump_heap();
         write_regs(&mut engine, BUFFER_VA, 104, 0, 0);
-        let result =
-            crate::kernel32::handle_k32_get_performance_info(&mut crate::HandlerContext::new(
-                &mut engine,
-                test_environment(),
-                &mut state,
-            ))
-            .expect("K32GetPerformanceInfo");
+        let result = crate::kernel32::handle_k32_get_performance_info(
+            &mut crate::HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("K32GetPerformanceInfo");
 
         assert_eq!(result.return_value, 1);
         assert_eq!(read_u32_guest(&mut engine, BUFFER_VA, 0), 104, "cb");
@@ -2132,8 +2124,7 @@ mod tests {
             "one guest process"
         );
         assert!(
-            read_u64_guest(&mut engine, BUFFER_VA, 40)
-                < read_u64_guest(&mut engine, BUFFER_VA, 32),
+            read_u64_guest(&mut engine, BUFFER_VA, 40) < read_u64_guest(&mut engine, BUFFER_VA, 32),
             "available physical memory is below the total"
         );
     }

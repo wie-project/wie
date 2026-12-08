@@ -173,7 +173,7 @@ mod tests {
     use super::handle_window_from_dc;
     use crate::gdi32::DcKind;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
-    use crate::{HandlerContext, WinApiState, WinApiHandlerResult, WindowRecord};
+    use crate::{HandlerContext, WinApiHandlerResult, WinApiState, WindowRecord};
     use wie_cpu::{CpuEngine, IcedCpu};
 
     /// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).

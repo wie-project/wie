@@ -184,7 +184,11 @@ impl IdnTransform {
 /// — a wide source and a wide destination — and all three answer the same
 /// length convention: the destination character count excluding the
 /// terminator, with `ERROR_INSUFFICIENT_BUFFER` when it does not fit.
-fn idn_to(ctx: &mut HandlerContext<'_>, transform: IdnTransform, api: &str) -> Result<WinApiHandlerResult> {
+fn idn_to(
+    ctx: &mut HandlerContext<'_>,
+    transform: IdnTransform,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let _flags = engine.read_rcx()?;
     let source_va = engine.read_rdx()?;
@@ -217,10 +221,12 @@ pub fn handle_idn_to_unicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 }
 
 /// Handles `NORMALIZ.dll!IdnToNameprepUnicode`.
-pub fn handle_idn_to_nameprep_unicode(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    idn_to(ctx, IdnTransform::Nameprep, "IdnToNameprepUnicode cchUnicodeChar")
+pub fn handle_idn_to_nameprep_unicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    idn_to(
+        ctx,
+        IdnTransform::Nameprep,
+        "IdnToNameprepUnicode cchUnicodeChar",
+    )
 }
 
 #[cfg(test)]
@@ -242,7 +248,9 @@ mod tests {
         for unit in text.encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
-        engine.mem_write(address, &bytes).expect("write wide string");
+        engine
+            .mem_write(address, &bytes)
+            .expect("write wide string");
     }
 
     fn read_units(engine: &mut dyn CpuEngine, address: u64, units: usize) -> Vec<u16> {
@@ -283,25 +291,23 @@ mod tests {
         // Size query: no destination, no length.
         write_regs(&mut engine, NORMALIZATION_C, SOURCE_VA, u64::MAX, 0);
         write_stack_arg(&mut engine, 0);
-        let query =
-            handle_normalize_string(&mut HandlerContext::new(
-                &mut engine,
-                test_environment(),
-                &mut state,
-            ))
-            .expect("NormalizeString query");
+        let query = handle_normalize_string(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("NormalizeString query");
         assert_eq!(query.return_value, 5, "four units plus the terminator");
 
         // Copy with room for exactly that.
         write_regs(&mut engine, NORMALIZATION_C, SOURCE_VA, u64::MAX, DEST_VA);
         write_stack_arg(&mut engine, 5);
-        let copied =
-            handle_normalize_string(&mut HandlerContext::new(
-                &mut engine,
-                test_environment(),
-                &mut state,
-            ))
-            .expect("NormalizeString copy");
+        let copied = handle_normalize_string(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("NormalizeString copy");
         assert_eq!(copied.return_value, 4);
         assert_eq!(
             read_units(&mut engine, DEST_VA, 5),
@@ -381,7 +387,18 @@ mod tests {
         assert_eq!(converted.return_value, 9, "the source had nine units");
         assert_eq!(
             read_units(&mut engine, DEST_VA, 10),
-            vec![b'b'.into(), b'?'.into(), b'c'.into(), b'h'.into(), b'e'.into(), b'r'.into(), b'.'.into(), b'd'.into(), b'e'.into(), 0]
+            vec![
+                b'b'.into(),
+                b'?'.into(),
+                b'c'.into(),
+                b'h'.into(),
+                b'e'.into(),
+                b'r'.into(),
+                b'.'.into(),
+                b'd'.into(),
+                b'e'.into(),
+                0
+            ]
         );
     }
 
@@ -413,9 +430,7 @@ mod tests {
         assert_eq!(nameprep.return_value, 11);
         assert_eq!(
             read_units(&mut engine, DEST_VA, 11),
-            "example.com"
-                .encode_utf16()
-                .collect::<Vec<u16>>()
+            "example.com".encode_utf16().collect::<Vec<u16>>()
         );
     }
 }

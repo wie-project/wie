@@ -14,12 +14,12 @@
 //! (`lpFileName == NULL`, which on NT maps through `IniFileMapping`), which
 //! reads as a missing file and therefore yields the caller's default.
 
-use super::{Context, ERROR_INVALID_PARAMETER, HandlerContext, Result, WinApiHandlerResult, WinApiState};
-use crate::guest_string::{read_arg_string, write_out_string};
-use crate::win64_args::arg;
-use crate::kernel32::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_PATH_NOT_FOUND, resolve_full_windows_path,
+use super::{
+    Context, ERROR_INVALID_PARAMETER, HandlerContext, Result, WinApiHandlerResult, WinApiState,
 };
+use crate::guest_string::{read_arg_string, write_out_string};
+use crate::kernel32::{ERROR_INSUFFICIENT_BUFFER, ERROR_PATH_NOT_FOUND, resolve_full_windows_path};
+use crate::win64_args::arg;
 
 /// Section name of an `.ini` header line, if `line` is one.
 fn ini_section_name(line: &str) -> Option<&str> {
@@ -233,18 +233,17 @@ fn get_private_profile_section(
     for line in &lines {
         let line_characters = u64::try_from(line.len()).unwrap_or(0) / unit_bytes;
         // The final terminator needs one character of its own.
-        if characters
-            .saturating_add(line_characters)
-            .saturating_add(1)
-            > size
-        {
+        if characters.saturating_add(line_characters).saturating_add(1) > size {
             complete = false;
             break;
         }
         characters = characters.saturating_add(line_characters);
         payload.extend_from_slice(line);
     }
-    payload.extend(std::iter::repeat_n(0_u8, usize::try_from(unit_bytes).unwrap_or(1)));
+    payload.extend(std::iter::repeat_n(
+        0_u8,
+        usize::try_from(unit_bytes).unwrap_or(1),
+    ));
 
     engine
         .mem_write(buffer_va, &payload)
@@ -525,11 +524,9 @@ mod tests {
         write_wide(&mut engine, FILE_VA, r"C:\app.ini");
         write_regs(&mut engine, APP_VA, BUFFER_VA, 256, FILE_VA);
 
-        let result = crate::kernel32::handle_get_private_profile_section_w(&mut HandlerContext::new(
-            &mut engine,
-            test_environment(),
-            &mut state,
-        ))
+        let result = crate::kernel32::handle_get_private_profile_section_w(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
         .expect("GetPrivateProfileSectionW");
 
         // "wav=1\0mid=2\0\0": the count excludes only the extra closing NUL,
@@ -562,11 +559,9 @@ mod tests {
         // Room for "wav=1\0" plus the closing NUL, not for "mid=2".
         write_regs(&mut engine, APP_VA, BUFFER_VA, 7, FILE_VA);
 
-        let result = crate::kernel32::handle_get_private_profile_section_w(&mut HandlerContext::new(
-            &mut engine,
-            test_environment(),
-            &mut state,
-        ))
+        let result = crate::kernel32::handle_get_private_profile_section_w(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
         .expect("GetPrivateProfileSectionW");
 
         assert_eq!(result.return_value, 5, "nSize - 2 is the truncation answer");
@@ -592,11 +587,9 @@ mod tests {
             .expect("write ANSI file name");
         write_regs(&mut engine, APP_VA, BUFFER_VA, 64, FILE_VA);
 
-        let result = crate::kernel32::handle_get_private_profile_section_a(&mut HandlerContext::new(
-            &mut engine,
-            test_environment(),
-            &mut state,
-        ))
+        let result = crate::kernel32::handle_get_private_profile_section_a(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
         .expect("GetPrivateProfileSectionA");
 
         // "dev=0\0\0" minus the closing NUL leaves 6 one-byte characters.
@@ -626,13 +619,10 @@ mod tests {
         write_wide(&mut engine, STRING_VA + 0x100, "mid");
         write_regs(&mut engine, APP_VA, STRING_VA + 0x100, STRING_VA, FILE_VA);
 
-        let result =
-            crate::kernel32::handle_write_private_profile_string_w(&mut HandlerContext::new(
-                &mut engine,
-                test_environment(),
-                &mut state,
-            ))
-            .expect("WritePrivateProfileStringW");
+        let result = crate::kernel32::handle_write_private_profile_string_w(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("WritePrivateProfileStringW");
 
         assert_eq!(result.return_value, 1);
         assert_eq!(

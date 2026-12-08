@@ -104,7 +104,13 @@ fn char_case(
             .with_context(|| format!("failed to read {api_name} string"))?;
         let converted: String = text
             .chars()
-            .map(|c| if upper { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() })
+            .map(|c| {
+                if upper {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
             .collect();
         let mut units: Vec<u16> = converted.encode_utf16().collect();
         units.push(0);
@@ -516,7 +522,12 @@ mod tests {
     fn char_lower_w_lowercases_a_string_in_place() {
         let mut engine = test_engine();
         write_utf16(&mut engine, TEXT_BUF, "AbC!");
-        let value = call(&mut engine, [TEXT_BUF, 0, 0, 0], [0, 0], handle_char_lower_w);
+        let value = call(
+            &mut engine,
+            [TEXT_BUF, 0, 0, 0],
+            [0, 0],
+            handle_char_lower_w,
+        );
         assert_eq!(value, TEXT_BUF, "the string form returns lpsz");
         assert_eq!(read_utf16(&mut engine, TEXT_BUF, 8), "abc!");
     }
@@ -537,7 +548,12 @@ mod tests {
 
         let mut engine = test_engine();
         write_ansi(&mut engine, TEXT_BUF, "AbC!");
-        let value = call(&mut engine, [TEXT_BUF, 0, 0, 0], [0, 0], handle_char_lower_a);
+        let value = call(
+            &mut engine,
+            [TEXT_BUF, 0, 0, 0],
+            [0, 0],
+            handle_char_lower_a,
+        );
         assert_eq!(value, TEXT_BUF);
         assert_eq!(read_ansi(&mut engine, TEXT_BUF, 8), "abc!");
     }
@@ -559,7 +575,12 @@ mod tests {
 
         let mut engine = test_engine();
         write_utf16(&mut engine, TEXT_BUF, "aBc!");
-        let value = call(&mut engine, [TEXT_BUF, 0, 0, 0], [0, 0], handle_char_upper_w);
+        let value = call(
+            &mut engine,
+            [TEXT_BUF, 0, 0, 0],
+            [0, 0],
+            handle_char_upper_w,
+        );
         assert_eq!(value, TEXT_BUF);
         assert_eq!(read_utf16(&mut engine, TEXT_BUF, 8), "ABC!");
     }
@@ -631,6 +652,9 @@ mod tests {
             read_ansi(&mut engine, OUT_BUF, 64),
             "-1|4294967295|7fffffff|7FFFFFFF"
         );
-        assert_eq!(value, u64::try_from("-1|4294967295|7fffffff|7FFFFFFF".len()).unwrap_or(0));
+        assert_eq!(
+            value,
+            u64::try_from("-1|4294967295|7fffffff|7FFFFFFF".len()).unwrap_or(0)
+        );
     }
 }

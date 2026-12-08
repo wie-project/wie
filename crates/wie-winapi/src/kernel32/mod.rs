@@ -684,12 +684,8 @@ pub fn dispatch_kernel32_extra(
         "k32enumprocesses" => Ok(Some(handle_k32_enum_processes(ctx)?)),
         "k32getmodulebasenamea" => Ok(Some(handle_k32_get_module_base_name_a(ctx)?)),
         "k32getmodulebasenamew" => Ok(Some(handle_k32_get_module_base_name_w(ctx)?)),
-        "k32getprocessimagefilenamea" => {
-            Ok(Some(handle_k32_get_process_image_file_name_a(ctx)?))
-        }
-        "k32getprocessimagefilenamew" => {
-            Ok(Some(handle_k32_get_process_image_file_name_w(ctx)?))
-        }
+        "k32getprocessimagefilenamea" => Ok(Some(handle_k32_get_process_image_file_name_a(ctx)?)),
+        "k32getprocessimagefilenamew" => Ok(Some(handle_k32_get_process_image_file_name_w(ctx)?)),
         "k32getprocessmemoryinfo" => Ok(Some(handle_k32_get_process_memory_info(ctx)?)),
         "k32getperformanceinfo" => Ok(Some(handle_k32_get_performance_info(ctx)?)),
         "freeresource" => Ok(Some(handle_free_resource(ctx)?)),

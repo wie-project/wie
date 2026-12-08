@@ -1223,10 +1223,7 @@ mod tests {
             return;
         }
         let imports = inspect_pe_imports(&path).expect("import-less DLL must inspect");
-        assert!(
-            imports.is_empty(),
-            "expected 0 imports, got {imports:?}"
-        );
+        assert!(imports.is_empty(), "expected 0 imports, got {imports:?}");
     }
 
     #[test]

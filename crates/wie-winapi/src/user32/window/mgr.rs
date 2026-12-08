@@ -97,8 +97,8 @@ pub fn handle_get_ancestor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let window_handle = read_arg(engine, ArgReg::Rcx, "GetAncestor")?;
     let flags = read_arg(engine, ArgReg::Rdx, "GetAncestor")?;
 
-    let Some(parent) = find_window(state, window_handle)
-        .map(|window| window.parent_handle.as_u64())
+    let Some(parent) =
+        find_window(state, window_handle).map(|window| window.parent_handle.as_u64())
     else {
         return ctx.finish(0);
     };
@@ -114,8 +114,8 @@ pub fn handle_get_ancestor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
                     break;
                 }
                 top = current;
-                current = find_window(state, current)
-                    .map_or(0, |window| window.parent_handle.as_u64());
+                current =
+                    find_window(state, current).map_or(0, |window| window.parent_handle.as_u64());
             }
             top
         }
@@ -663,7 +663,10 @@ mod tests {
     fn get_ancestor_answers_null_for_unknown_windows_and_flags() {
         let mut engine = test_engine();
         let mut state = test_state();
-        assert_eq!(get_ancestor(&mut engine, &mut state, 0xDEAD_BEEF, GA_ROOT), 0);
+        assert_eq!(
+            get_ancestor(&mut engine, &mut state, 0xDEAD_BEEF, GA_ROOT),
+            0
+        );
         assert_eq!(get_ancestor(&mut engine, &mut state, GRANDCHILD, 4), 0);
     }
 
@@ -674,13 +677,12 @@ mod tests {
         for hwnd in [ROOT, CHILD, GRANDCHILD] {
             engine.write_rcx(hwnd).expect("rcx");
             engine.write_rsp(STACK_TOP).expect("rsp");
-            let result: WinApiHandlerResult =
-                handle_is_window_unicode(&mut HandlerContext::new(
-                    &mut engine,
-                    test_environment(),
-                    &mut state,
-                ))
-                .expect("IsWindowUnicode handler should succeed");
+            let result: WinApiHandlerResult = handle_is_window_unicode(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("IsWindowUnicode handler should succeed");
             assert_eq!(result.return_value, 1, "hwnd {hwnd:#x} is a known window");
         }
 

@@ -289,7 +289,6 @@ pub(crate) fn finish_copy_file(
     1
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

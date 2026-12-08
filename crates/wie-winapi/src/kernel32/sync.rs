@@ -1314,13 +1314,10 @@ mod tests {
         .expect("ReleaseSRWLockExclusive");
         assert_eq!(read_lock(&mut engine), 0, "the word is free again");
 
-        let acquired =
-            crate::kernel32::handle_try_acquire_srw_lock_exclusive(&mut HandlerContext::new(
-                &mut engine,
-                test_environment(),
-                &mut state,
-            ))
-            .expect("TryAcquireSRWLockExclusive");
+        let acquired = crate::kernel32::handle_try_acquire_srw_lock_exclusive(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("TryAcquireSRWLockExclusive");
         assert_eq!(acquired.return_value, 1);
         assert_eq!(read_lock(&mut engine), tid);
     }
@@ -1336,13 +1333,10 @@ mod tests {
             .expect("seed a foreign owner");
 
         write_regs(&mut engine, LOCK_VA, 0, 0);
-        let acquired =
-            crate::kernel32::handle_try_acquire_srw_lock_exclusive(&mut HandlerContext::new(
-                &mut engine,
-                test_environment(),
-                &mut state,
-            ))
-            .expect("TryAcquireSRWLockExclusive");
+        let acquired = crate::kernel32::handle_try_acquire_srw_lock_exclusive(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("TryAcquireSRWLockExclusive");
 
         assert_eq!(acquired.return_value, 0);
         assert_eq!(read_lock(&mut engine), 0x9999);

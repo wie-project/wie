@@ -415,7 +415,16 @@ const FILETIME_TICKS_PER_MILLISECOND: i64 = 10_000;
 /// documents.
 #[must_use]
 pub(crate) fn system_time_to_filetime(fields: [u16; 8]) -> Option<u64> {
-    let [year, month, _day_of_week, day, hour, minute, second, milliseconds] = fields;
+    let [
+        year,
+        month,
+        _day_of_week,
+        day,
+        hour,
+        minute,
+        second,
+        milliseconds,
+    ] = fields;
     let (year, month, day) = (i64::from(year), i64::from(month), i64::from(day));
     let (hour, minute, second, milliseconds) = (
         i64::from(hour),
@@ -467,7 +476,10 @@ pub fn handle_system_time_to_file_time(
     let mut fields = [0_u16; 8];
     for (index, field) in fields.iter_mut().enumerate() {
         let offset = u64::try_from(index).unwrap_or(0).saturating_mul(2);
-        *field = read_u16(engine, checked_address(system_time_va, offset, "SYSTEMTIME"))?;
+        *field = read_u16(
+            engine,
+            checked_address(system_time_va, offset, "SYSTEMTIME"),
+        )?;
     }
     let Some(file_time) = system_time_to_filetime(fields) else {
         ctx.last_error()
@@ -762,7 +774,10 @@ mod tests {
         assert_eq!(system_time_to_filetime([2024, 1, 1, 1, 24, 0, 0, 0]), None);
         assert_eq!(system_time_to_filetime([2024, 1, 1, 1, 0, 60, 0, 0]), None);
         assert_eq!(system_time_to_filetime([2024, 1, 1, 1, 0, 0, 60, 0]), None);
-        assert_eq!(system_time_to_filetime([2024, 1, 1, 1, 0, 0, 0, 1000]), None);
+        assert_eq!(
+            system_time_to_filetime([2024, 1, 1, 1, 0, 0, 0, 1000]),
+            None
+        );
         assert_eq!(system_time_to_filetime([2024, 13, 1, 1, 0, 0, 0, 0]), None);
         assert_eq!(system_time_to_filetime([2024, 0, 1, 1, 0, 0, 0, 0]), None);
         assert_eq!(system_time_to_filetime([2024, 1, 1, 0, 0, 0, 0, 0]), None);
