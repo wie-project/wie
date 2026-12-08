@@ -64,6 +64,66 @@ pub fn handle_get_parent(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
     ctx.finish(return_value)
 }
+/// Handles `USER32.dll!IsWindowUnicode` — TRUE for any window this runtime
+/// knows, FALSE for anything else.
+///
+/// Every dispatch path here is width-agnostic: message payloads are converted
+/// at the API boundary, not per window class, so a known window answers TRUE
+/// whichever `RegisterClass`/`CreateWindowEx` variant created it.
+pub fn handle_is_window_unicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let window_handle = read_arg(engine, ArgReg::Rcx, "IsWindowUnicode")?;
+
+    let return_value = u64::from(is_known_window(state, window_handle));
+
+    ctx.finish(return_value)
+}
+/// `GA_PARENT` / `GA_ROOT` / `GA_ROOTOWNER` (winuser.h).
+const GA_PARENT: u64 = 1;
+const GA_ROOT: u64 = 2;
+const GA_ROOTOWNER: u64 = 3;
+
+/// Handles `USER32.dll!GetAncestor`.
+///
+/// Win64 ABI: `rcx` = `hwnd`, `rdx` = `gaFlags`. `GA_PARENT` answers the direct
+/// parent; `GA_ROOT` and `GA_ROOTOWNER` walk to the top of the chain.
+/// [`crate::WindowRecord`] keeps a single link (`parent_handle`, documented as
+/// "parent or owner"), so the two grand-ancestor flags share that walk. An
+/// unknown window — or an undocumented flag — answers NULL, as on Windows.
+pub fn handle_get_ancestor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let window_handle = read_arg(engine, ArgReg::Rcx, "GetAncestor")?;
+    let flags = read_arg(engine, ArgReg::Rdx, "GetAncestor")?;
+
+    let Some(parent) = find_window(state, window_handle)
+        .map(|window| window.parent_handle.as_u64())
+    else {
+        return ctx.finish(0);
+    };
+
+    let ancestor = match flags {
+        GA_PARENT => parent,
+        GA_ROOT | GA_ROOTOWNER => {
+            let mut top = window_handle;
+            let mut current = parent;
+            // Bounded walk: a corrupted parent cycle must not hang the host.
+            for _ in 0..64 {
+                if current == 0 || current == top {
+                    break;
+                }
+                top = current;
+                current = find_window(state, current)
+                    .map_or(0, |window| window.parent_handle.as_u64());
+            }
+            top
+        }
+        _ => 0,
+    };
+
+    ctx.finish(ancestor)
+}
 /// Handles `USER32.dll!GetActiveWindow`.
 pub fn handle_get_active_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let state = &mut *ctx.state;
@@ -520,4 +580,118 @@ pub fn handle_destroy_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         },
     }
     .into())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::{handle_get_ancestor, handle_is_window_unicode};
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{HandlerContext, WinApiHandlerResult, WinApiState, WindowRecord};
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    /// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
+    const STACK_TOP: u64 = 0x100_FF00;
+    /// A root → child → grandchild chain of fake HWNDs.
+    const ROOT: u64 = 0x6610_0020;
+    const CHILD: u64 = 0x6610_0021;
+    const GRANDCHILD: u64 = 0x6610_0022;
+
+    /// `GA_PARENT` / `GA_ROOT` / `GA_ROOTOWNER` as a guest spells them.
+    const GA_PARENT: u64 = 1;
+    const GA_ROOT: u64 = 2;
+    const GA_ROOTOWNER: u64 = 3;
+
+    fn push_window(state: &mut WinApiState, handle: u64, parent: u64) {
+        state.window_state().windows.push(WindowRecord {
+            handle: crate::handles::Hwnd::from(handle),
+            parent_handle: crate::handles::Hwnd::from(parent),
+            title: "window".to_owned(),
+            ..Default::default()
+        });
+    }
+
+    /// The root → child → grandchild fixture.
+    fn test_state() -> WinApiState {
+        let mut state = test_state_with_bump_heap();
+        push_window(&mut state, ROOT, 0);
+        push_window(&mut state, CHILD, ROOT);
+        push_window(&mut state, GRANDCHILD, CHILD);
+        state
+    }
+
+    fn get_ancestor(engine: &mut IcedCpu, state: &mut WinApiState, hwnd: u64, flags: u64) -> u64 {
+        engine.write_rcx(hwnd).expect("rcx");
+        engine.write_rdx(flags).expect("rdx");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        let result: WinApiHandlerResult =
+            handle_get_ancestor(&mut HandlerContext::new(engine, test_environment(), state))
+                .expect("GetAncestor handler should succeed");
+        result.return_value
+    }
+
+    #[test]
+    fn get_ancestor_walks_the_parent_chain() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        assert_eq!(
+            get_ancestor(&mut engine, &mut state, GRANDCHILD, GA_PARENT),
+            CHILD,
+            "GA_PARENT is the direct parent"
+        );
+        assert_eq!(
+            get_ancestor(&mut engine, &mut state, GRANDCHILD, GA_ROOT),
+            ROOT,
+            "GA_ROOT skips every intermediate parent"
+        );
+        assert_eq!(
+            get_ancestor(&mut engine, &mut state, GRANDCHILD, GA_ROOTOWNER),
+            ROOT,
+            "the owner link is the same field here"
+        );
+    }
+
+    #[test]
+    fn get_ancestor_of_a_root_is_itself() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        assert_eq!(get_ancestor(&mut engine, &mut state, ROOT, GA_ROOT), ROOT);
+        assert_eq!(get_ancestor(&mut engine, &mut state, ROOT, GA_PARENT), 0);
+    }
+
+    #[test]
+    fn get_ancestor_answers_null_for_unknown_windows_and_flags() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        assert_eq!(get_ancestor(&mut engine, &mut state, 0xDEAD_BEEF, GA_ROOT), 0);
+        assert_eq!(get_ancestor(&mut engine, &mut state, GRANDCHILD, 4), 0);
+    }
+
+    #[test]
+    fn is_window_unicode_answers_for_known_windows_only() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        for hwnd in [ROOT, CHILD, GRANDCHILD] {
+            engine.write_rcx(hwnd).expect("rcx");
+            engine.write_rsp(STACK_TOP).expect("rsp");
+            let result: WinApiHandlerResult =
+                handle_is_window_unicode(&mut HandlerContext::new(
+                    &mut engine,
+                    test_environment(),
+                    &mut state,
+                ))
+                .expect("IsWindowUnicode handler should succeed");
+            assert_eq!(result.return_value, 1, "hwnd {hwnd:#x} is a known window");
+        }
+
+        engine.write_rcx(0xDEAD_BEEF).expect("rcx");
+        let unknown = handle_is_window_unicode(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("IsWindowUnicode handler should succeed")
+        .return_value;
+        assert_eq!(unknown, 0, "an unknown handle answers FALSE");
+    }
 }

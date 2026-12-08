@@ -144,3 +144,85 @@ pub fn handle_scroll_dc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 
     ctx.finish(1)
 }
+/// Handles `USER32.dll!WindowFromDC` — the window whose DC this is, or NULL.
+///
+/// Only `DcKind::Window` is bound to a window; memory, screen and print DCs
+/// are windowless and answer NULL. The record's own window is the answer, not
+/// the top-level ancestor `blit::resolve_dest_info` composites into: Windows
+/// reports the window the DC was obtained for, child or not.
+pub fn handle_window_from_dc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let dc_handle = read_arg(engine, ArgReg::Rcx, "WindowFromDC")?;
+
+    let window_handle = state
+        .gdi_state()
+        .find_dc(crate::handles::Hdc::from(dc_handle))
+        .and_then(|dc| match dc.kind {
+            DcKind::Window(window) => Some(window.as_u64()),
+            DcKind::Memory | DcKind::Screen | DcKind::Print(_) => None,
+        })
+        .unwrap_or(0);
+
+    ctx.finish(window_handle)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::handle_window_from_dc;
+    use crate::gdi32::DcKind;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{HandlerContext, WinApiState, WinApiHandlerResult, WindowRecord};
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    /// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
+    const STACK_TOP: u64 = 0x100_FF00;
+    const HWND: u64 = 0x6610_0001;
+
+    fn test_state() -> WinApiState {
+        let mut state = test_state_with_bump_heap();
+        state.window_state().windows.push(WindowRecord {
+            handle: crate::handles::Hwnd::from(HWND),
+            title: "Parent".to_owned(),
+            ..Default::default()
+        });
+        state
+    }
+
+    fn window_from_dc(engine: &mut IcedCpu, state: &mut WinApiState, dc: u64) -> u64 {
+        engine.write_rcx(dc).expect("rcx");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        let result: WinApiHandlerResult =
+            handle_window_from_dc(&mut HandlerContext::new(engine, test_environment(), state))
+                .expect("WindowFromDC handler should succeed");
+        result.return_value
+    }
+
+    #[test]
+    fn window_from_dc_resolves_a_window_dc() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let dc = state
+            .gdi_state()
+            .alloc_dc(DcKind::Window(crate::handles::Hwnd::from(HWND)));
+        assert_eq!(window_from_dc(&mut engine, &mut state, dc.as_u64()), HWND);
+    }
+
+    #[test]
+    fn window_from_dc_answers_null_for_windowless_dcs() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let memory_dc = state.gdi_state().alloc_dc(DcKind::Memory);
+        assert_eq!(
+            window_from_dc(&mut engine, &mut state, memory_dc.as_u64()),
+            0,
+            "a memory DC has no window"
+        );
+        assert_eq!(
+            window_from_dc(&mut engine, &mut state, 0xDEAD_BEEF),
+            0,
+            "an unknown DC handle has no window"
+        );
+    }
+}

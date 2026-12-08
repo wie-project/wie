@@ -386,6 +386,19 @@ pub fn handle_msg_wait_for_multiple_objects(
 ) -> Result<WinApiHandlerResult> {
     crate::kernel32::handle_wait_for_multiple_objects(ctx)
 }
+/// Handles `USER32.dll!MsgWaitForMultipleObjectsEx`.
+///
+/// Its first four arguments sit exactly where `MsgWaitForMultipleObjects` puts
+/// them — `nCount`, `pHandles`, `dwMilliseconds`, `dwWakeMask` — and only the
+/// fifth (`dwFlags`, a stack argument) is extra, so this is the same wait. The
+/// wake mask and the `MWMO_*` flags decide WHICH message interrupts the wait;
+/// this runtime never wakes a parked wait on a message (see the arm above), so
+/// they are read and ignored, and the answer matches that arm by construction.
+pub fn handle_msg_wait_for_multiple_objects_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    crate::user32::handle_msg_wait_for_multiple_objects(ctx)
+}
 /// Handles `USER32.dll!PostThreadMessageW` — posts to the target thread's own
 /// message queue (`NULL` HWND: a thread message, so no window owner applies).
 ///
@@ -728,4 +741,68 @@ pub fn handle_map_window_points(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let low = u64::from(dx.to_le_bytes()[0]) | (u64::from(dx.to_le_bytes()[1]) << 8);
     let high = u64::from(dy.to_le_bytes()[0]) | (u64::from(dy.to_le_bytes()[1]) << 8);
     ctx.finish(low | (high << 16))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::handle_msg_wait_for_multiple_objects_ex;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{HandlerContext, WinApiState};
+    use wie_cpu::CpuEngine;
+
+    /// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
+    const STACK_TOP: u64 = 0x100_FF00;
+    /// Where the one-element handle array lives, inside the mapped test pages.
+    const HANDLES_BUF: u64 = 0x3000;
+
+    /// `WAIT_OBJECT_0` and `WAIT_TIMEOUT` as the guest receives them.
+    const WAIT_OBJECT_0: u64 = 0;
+    const WAIT_TIMEOUT: u64 = 258;
+
+    /// Run `MsgWaitForMultipleObjectsEx(1, &event, dwMilliseconds, dwWakeMask,
+    /// dwFlags)` and return its answer.
+    fn wait_on_event(state: &mut WinApiState, event: u64, timeout_ms: u64) -> u64 {
+        let mut engine = test_engine();
+        engine
+            .mem_write(HANDLES_BUF, &event.to_le_bytes())
+            .expect("write handle array");
+        engine.write_rcx(1).expect("nCount");
+        engine.write_rdx(HANDLES_BUF).expect("pHandles");
+        engine.write_r8(timeout_ms).expect("dwMilliseconds");
+        engine.write_r9(0).expect("dwWakeMask");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        engine
+            .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
+            .expect("dwFlags");
+        handle_msg_wait_for_multiple_objects_ex(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            state,
+        ))
+        .expect("MsgWaitForMultipleObjectsEx handler should succeed")
+        .return_value
+    }
+
+    #[test]
+    fn msg_wait_for_multiple_objects_ex_returns_a_signaled_event() {
+        let mut state = test_state_with_bump_heap();
+        let (event, _object) = state.kernel.sync.register_event(true, true);
+        assert_eq!(
+            wait_on_event(&mut state, event, 0),
+            WAIT_OBJECT_0,
+            "a signaled event wins over the zero timeout"
+        );
+    }
+
+    #[test]
+    fn msg_wait_for_multiple_objects_ex_times_out_on_an_unsignaled_event() {
+        let mut state = test_state_with_bump_heap();
+        let (event, _object) = state.kernel.sync.register_event(true, false);
+        assert_eq!(
+            wait_on_event(&mut state, event, 0),
+            WAIT_TIMEOUT,
+            "a zero timeout on an unsignaled event is WAIT_TIMEOUT"
+        );
+    }
 }

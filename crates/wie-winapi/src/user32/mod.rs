@@ -934,7 +934,10 @@ pub(crate) const EXPORTS: &[&str] = &[
     "changedisplaysettingsexw",
     "checkdlgbutton",
     "checkradiobutton",
+    "charlowera",
+    "charlowerw",
     "charprevexa",
+    "charupperbuffw",
     "charupperw",
     "copyimage",
     "createcaret",
@@ -955,6 +958,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "findwindowa",
     "findwindoww",
     "flashwindowex",
+    "getancestor",
     "getcaretpos",
     "getclassinfoexw",
     "getclipboardsequencenumber",
@@ -978,11 +982,13 @@ pub(crate) const EXPORTS: &[&str] = &[
     "hidecaret",
     "intersectrect",
     "isdlgbuttonchecked",
+    "iswindowunicode",
     "keybd_event",
     "mapwindowpoints",
     "mapvirtualkeyw",
     "monitorfromrect",
     "msgwaitformultipleobjects",
+    "msgwaitformultipleobjectsex",
     "postthreadmessagew",
     "ptinrect",
     "registerdevicenotificationw",
@@ -1005,11 +1011,14 @@ pub(crate) const EXPORTS: &[&str] = &[
     "systemparametersinfoa",
     "systemparametersinfow",
     "tounicode",
+    "unionrect",
     "unregisterdevicenotification",
     "unregisteruserapihook",
     "unregisterhotkey",
     "waitforinputidle",
+    "windowfromdc",
     "winhelpw",
+    "wsprintfa",
     "wsprintfw",
 ];
 
@@ -1044,6 +1053,7 @@ pub fn dispatch_user32_extra(
         "enumdisplaysettingsa" => Ok(Some(stubs::handle_enum_display_settings_a(ctx)?)),
         "enumdisplaysettingsw" => Ok(Some(stubs::handle_enum_display_settings_w(ctx)?)),
         "flashwindowex" => Ok(Some(stubs::handle_flash_window_ex(ctx)?)),
+        "getancestor" => Ok(Some(window::handle_get_ancestor(ctx)?)),
         "getclassinfoexw" => Ok(Some(stubs::handle_get_class_info_ex_w(ctx)?)),
         "getclipboardsequencenumber" => Ok(Some(stubs::handle_get_clipboard_sequence_number(ctx)?)),
         "getdoubleclicktime" => Ok(Some(stubs::handle_get_double_click_time(ctx)?)),
@@ -1066,10 +1076,14 @@ pub fn dispatch_user32_extra(
         "getwindowlongw" => Ok(Some(stubs::handle_get_window_long_w(ctx)?)),
         "intersectrect" => Ok(Some(stubs::handle_intersect_rect(ctx)?)),
         "isdlgbuttonchecked" => Ok(Some(dialog::handle_is_dlg_button_checked(ctx)?)),
+        "iswindowunicode" => Ok(Some(window::handle_is_window_unicode(ctx)?)),
         "keybd_event" => Ok(Some(stubs::handle_keybd_event(ctx)?)),
         "mapvirtualkeyw" => Ok(Some(stubs::handle_map_virtual_key_w(ctx)?)),
         "monitorfromrect" => Ok(Some(display::handle_monitor_from_rect(ctx)?)),
         "msgwaitformultipleobjects" => Ok(Some(stubs::handle_msg_wait_for_multiple_objects(ctx)?)),
+        "msgwaitformultipleobjectsex" => {
+            Ok(Some(stubs::handle_msg_wait_for_multiple_objects_ex(ctx)?))
+        }
         "postthreadmessagew" => Ok(Some(stubs::handle_post_thread_message_w(ctx)?)),
         "ptinrect" => Ok(Some(stubs::handle_pt_in_rect(ctx)?)),
         "registerdevicenotificationw" => {
@@ -1087,11 +1101,13 @@ pub fn dispatch_user32_extra(
         "systemparametersinfoa" => Ok(Some(stubs::handle_system_parameters_info_a(ctx)?)),
         "systemparametersinfow" => Ok(Some(stubs::handle_system_parameters_info_w(ctx)?)),
         "tounicode" => Ok(Some(stubs::handle_to_unicode(ctx)?)),
+        "unionrect" => Ok(Some(rect::handle_union_rect(ctx)?)),
         "unregisterdevicenotification" => {
             Ok(Some(stubs::handle_unregister_device_notification(ctx)?))
         }
         "unregisterhotkey" => Ok(Some(stubs::handle_unregister_hot_key(ctx)?)),
         "waitforinputidle" => Ok(Some(stubs::handle_wait_for_input_idle(ctx)?)),
+        "windowfromdc" => Ok(Some(dc::handle_window_from_dc(ctx)?)),
         _ => charfmt::dispatch_charfmt(ctx, name),
     }
 }
