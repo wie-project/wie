@@ -1,4 +1,4 @@
-//! GPU-side synchronization (`MTLSharedEvent`).
+//! GPU-side synchronization: `MTLSharedEvent`, `MTLEvent` and `MTLFence`.
 //!
 //! A [`SharedEvent`] is a 64-bit counter the GPU can signal and wait on. A
 //! command buffer that waits for a value does not start the commands after the
@@ -23,12 +23,26 @@
 //! be the ones a later submission actually reaches. Which writes a signal
 //! publishes is also the caller's decision: a signal orders, it does not
 //! invalidate caches by itself.
+//!
+//! # Three kinds of ordering
+//!
+//! | Type | Scope | CPU-visible |
+//! | --- | --- | --- |
+//! | [`SharedEvent`] | across queues, and across devices through a shareable handle | yes |
+//! | [`Event`] | across queues on one device | no |
+//! | [`Fence`] | between encoders of one command buffer | no |
+//!
+//! Use a [`Fence`] when two encoders of the same command buffer touch the same
+//! resource and Metal's automatic hazard tracking is off, which is what a
+//! D3D12 barrier maps to. Use an [`Event`] when two queues must be ordered,
+//! which is what a D3D12 fence with no CPU wait maps to, and a [`SharedEvent`]
+//! when the CPU has to observe the value too.
 
 use std::fmt;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLEvent, MTLSharedEvent};
+use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLEvent, MTLFence, MTLSharedEvent};
 
 use crate::command::CommandBuffer;
 use crate::device::Device;
@@ -105,6 +119,81 @@ impl fmt::Debug for SharedEvent {
     }
 }
 
+/// A GPU-side fence (`MTLFence`).
+///
+/// A fence orders the work of two encoders that share one command buffer: the
+/// encoder that updates it publishes everything it has encoded so far, and an
+/// encoder that waits on it does not run until that point is reached. That is
+/// the primitive a D3D12 barrier with no CPU involvement maps to.
+///
+/// A fence carries no value, so it cannot order two command buffers (see
+/// [`Event`]) and the CPU cannot observe it (see [`SharedEvent`]).
+pub struct Fence {
+    raw: Retained<ProtocolObject<dyn MTLFence>>,
+}
+
+impl Fence {
+    /// A new fence on `device`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Creation`] when Metal returns no fence.
+    pub fn new(device: &Device) -> Result<Self> {
+        device
+            .raw()
+            .newFence()
+            .map(|raw| Self { raw })
+            .ok_or(Error::Creation("fence"))
+    }
+
+    /// The underlying Metal object, for the encoder methods.
+    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLFence> {
+        &self.raw
+    }
+}
+
+impl fmt::Debug for Fence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fence").finish_non_exhaustive()
+    }
+}
+
+/// A GPU-side event (`MTLEvent`): a timeline two queues can signal and wait on.
+///
+/// This is the device-local counterpart of [`SharedEvent`]. The difference that
+/// matters is who can see the value: nothing outside the GPU can read an
+/// `MTLEvent`, so a CPU wait needs a [`SharedEvent`], while ordering two queues
+/// on one device needs no more than this.
+pub struct Event {
+    raw: Retained<ProtocolObject<dyn MTLEvent>>,
+}
+
+impl Event {
+    /// A new event on `device`, signalable at any value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Creation`] when Metal returns no event.
+    pub fn new(device: &Device) -> Result<Self> {
+        device
+            .raw()
+            .newEvent()
+            .map(|raw| Self { raw })
+            .ok_or(Error::Creation("event"))
+    }
+
+    /// The underlying Metal object, for the command-buffer methods.
+    fn raw(&self) -> &ProtocolObject<dyn MTLEvent> {
+        &self.raw
+    }
+}
+
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Event").finish_non_exhaustive()
+    }
+}
+
 impl CommandBuffer {
     /// Record a signal of `event` to `value`.
     ///
@@ -135,6 +224,31 @@ impl CommandBuffer {
         self.check_no_open_encoder("encodeWaitForEvent needs a buffer with no open encoder")?;
         let event: &ProtocolObject<dyn MTLEvent> = event.raw().as_ref();
         self.raw().encodeWaitForEvent_value(event, value);
+        Ok(())
+    }
+
+    /// Record a signal of `event` to `value`, for a device-local [`Event`].
+    ///
+    /// Same rule and same effect as [`CommandBuffer::encode_signal_event`]; the
+    /// only difference is that the value is not readable outside the GPU.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when an encoder is open on this buffer.
+    pub fn encode_signal(&self, event: &Event, value: u64) -> Result<()> {
+        self.check_no_open_encoder("encodeSignalEvent needs a buffer with no open encoder")?;
+        self.raw().encodeSignalEvent_value(event.raw(), value);
+        Ok(())
+    }
+
+    /// Record a wait for a device-local [`Event`] to reach `value`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when an encoder is open on this buffer.
+    pub fn encode_wait(&self, event: &Event, value: u64) -> Result<()> {
+        self.check_no_open_encoder("encodeWaitForEvent needs a buffer with no open encoder")?;
+        self.raw().encodeWaitForEvent_value(event.raw(), value);
         Ok(())
     }
 }
@@ -256,5 +370,72 @@ mod tests {
             buffer.encode_signal_event(&event, 1).is_ok(),
             "the event commands are still refused after the encoder ended"
         );
+    }
+
+    #[test]
+    fn fence_and_event_are_send_and_sync() {
+        assert_send_sync::<Fence>();
+        assert_send_sync::<Event>();
+    }
+
+    #[test]
+    fn a_fence_and_an_event_are_created_on_the_device() {
+        let Some(device) = device() else {
+            return;
+        };
+        Fence::new(&device).expect("a fence");
+        Event::new(&device).expect("an event");
+    }
+
+    #[test]
+    fn a_gpu_signal_on_a_plain_event_reaches_a_later_wait() {
+        let Some(device) = device() else {
+            return;
+        };
+        let queue = device.new_command_queue().expect("command queue");
+        let event = Event::new(&device).expect("event");
+
+        // First submission signals 7.
+        let first = queue.command_buffer().expect("command buffer");
+        first.encode_signal(&event, 7).expect("encode a signal");
+        let first = first.commit();
+        assert_eq!(
+            first.wait_until_completed(),
+            CompletionStatus::Completed,
+            "the signaling buffer did not complete"
+        );
+
+        // Second submission waits for 7 and then signals 8, so reaching 8 proves
+        // the wait was satisfied rather than skipped.
+        let second = queue.command_buffer().expect("command buffer");
+        second.encode_wait(&event, 7).expect("encode a wait");
+        second.encode_signal(&event, 8).expect("encode a signal");
+        let second = second.commit();
+        second.wait_until_completed();
+        assert!(
+            second.error().is_none(),
+            "the waiting buffer failed: {:?}",
+            second.error()
+        );
+    }
+
+    #[test]
+    fn a_plain_event_sequence_is_refused_while_an_encoder_is_open() {
+        let Some(device) = device() else {
+            return;
+        };
+        let queue = device.new_command_queue().expect("command queue");
+        let event = Event::new(&device).expect("event");
+        let buffer = queue.command_buffer().expect("command buffer");
+        let encoder = buffer.compute_encoder().expect("compute encoder");
+        assert!(matches!(
+            buffer.encode_signal(&event, 1),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            buffer.encode_wait(&event, 1),
+            Err(Error::InvalidArgument(_))
+        ));
+        encoder.end();
     }
 }

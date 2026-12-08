@@ -17,6 +17,7 @@ use crate::device::Device;
 use crate::error::{Error, Result, check_range};
 use crate::library::Function;
 use crate::render::{aligned_copy, alignment_ok};
+use crate::sync::Fence;
 use crate::texture::Texture;
 
 /// Metal's documented limit for `setBytes:length:atIndex:`.
@@ -133,6 +134,17 @@ impl CommandBuffer {
 }
 
 impl ComputeEncoder<'_> {
+    /// The underlying Metal object, or an error once the pass has ended.
+    ///
+    /// Sibling modules (`argument`, `query`) record on the same encoder through
+    /// this, so that the ended check happens in one place.
+    pub(crate) fn raw_encoder(&self) -> Result<&ProtocolObject<dyn MTLComputeCommandEncoder>> {
+        if self.ended {
+            return Err(Error::InvalidArgument("compute encoder already ended"));
+        }
+        Ok(&self.raw)
+    }
+
     /// Bind `pipeline` for subsequent dispatches.
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
         self.raw.setComputePipelineState(&pipeline.raw);
@@ -339,6 +351,31 @@ impl ComputeEncoder<'_> {
     /// Insert a compute memory barrier covering buffer writes.
     pub fn memory_barrier_buffers(&mut self) {
         self.raw.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+
+    /// Publish everything this pass has encoded so far to any encoder that
+    /// waits on `fence`.
+    ///
+    /// This is the barrier half of a D3D12 resource barrier for a compute
+    /// queue: a dispatch recorded before the update is ordered before whatever
+    /// an encoder that waits on the same fence records after it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the pass has already ended.
+    pub fn update_fence(&mut self, fence: &Fence) -> Result<()> {
+        self.raw_encoder()?.updateFence(fence.raw());
+        Ok(())
+    }
+
+    /// Hold everything this pass encodes from here until `fence` is updated.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the pass has already ended.
+    pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<()> {
+        self.raw_encoder()?.waitForFence(fence.raw());
+        Ok(())
     }
 
     /// Explicitly finish encoding this compute pass.

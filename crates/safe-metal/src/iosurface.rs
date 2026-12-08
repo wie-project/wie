@@ -23,7 +23,9 @@ use objc2_metal::{MTLDevice, MTLStorageMode, MTLTextureDescriptor, MTLTextureTyp
 
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::texture::{MAX_TEXTURE_DIMENSION_2D, PixelFormat, StorageMode, Texture, TextureUsage};
+use crate::texture::{
+    MAX_TEXTURE_DIMENSION_2D, PixelFormat, StorageMode, Texture, TextureDescriptor, TextureUsage,
+};
 
 /// Bytes in one pixel of the formats an IOSurface can back.
 const BYTES_PER_ELEMENT: u32 = 4;
@@ -410,13 +412,9 @@ pub fn texture_from(device: &Device, surface: &IoSurface, usage: TextureUsage) -
         .ok_or(Error::Creation("texture on an IOSurface"))?;
     Ok(Texture::wrap(
         raw,
-        surface.width,
-        surface.height,
-        surface.format,
-        1,
-        StorageMode::Shared,
-        1,
-        usage,
+        &TextureDescriptor::new(surface.width, surface.height, surface.format)
+            .with_storage_mode(StorageMode::Shared)
+            .with_usage(usage),
     ))
 }
 

@@ -7,11 +7,12 @@
 
 use std::ffi::c_void;
 use std::fmt;
-use std::ops::BitOr;
+use std::ops::{BitOr, Range};
 use std::ptr::NonNull;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLStorageMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
@@ -24,9 +25,16 @@ use crate::error::{Error, Result, check_range};
 ///
 /// The limit is Apple's: the *Metal Feature Set Tables* give a maximum 2D
 /// texture dimension of 16384 for the Apple7 and later GPU families, which is
-/// every Apple Silicon GPU. Array layers, 3D depth and cube faces have separate
-/// limits; none of them are used by a 2D renderer.
+/// every Apple Silicon GPU.
 pub const MAX_TEXTURE_DIMENSION_2D: u32 = 16384;
+
+/// The largest width, height or depth a 3D texture may have on Apple Silicon.
+pub const MAX_TEXTURE_DIMENSION_3D: u32 = 2048;
+
+/// The largest array length a texture may have on Apple Silicon.
+///
+/// For a cube or cube-array texture this is the number of *faces*, six per cube.
+pub const MAX_TEXTURE_ARRAY_LENGTH: u32 = 2048;
 
 /// The largest sample count a multisampled 2D texture may use on Apple Silicon.
 pub const MAX_SAMPLE_COUNT: u32 = 8;
@@ -34,7 +42,15 @@ pub const MAX_SAMPLE_COUNT: u32 = 8;
 /// Width and height in pixels of one block of a block-compressed format.
 const BC_BLOCK: u32 = 4;
 
+/// Faces in one cube of a cube or cube-array texture.
+const CUBE_FACES: u32 = 6;
+
 /// The pixel formats this crate supports.
+///
+/// The set is what a D3D9/11/12 and D2D1 front end can be asked for: the
+/// renderable and samplable 8-bit layouts, the floating-point and integer
+/// render targets those APIs expose, the BC1-BC7 compressed families a texture
+/// upload can arrive in, and the depth and stencil planes of a depth buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PixelFormat {
@@ -42,6 +58,35 @@ pub enum PixelFormat {
     Rgba8Unorm,
     R8Unorm,
     B5G6R5Unorm,
+    /// `RGBA8Unorm` decoded as sRGB on read and encoded on write.
+    Rgba8UnormSrgb,
+    /// `Bgra8Unorm` decoded as sRGB on read and encoded on write.
+    Bgra8UnormSrgb,
+    R16Float,
+    Rg16Float,
+    Rgba16Float,
+    R32Float,
+    Rg32Float,
+    Rgba32Float,
+    R8Uint,
+    R8Sint,
+    R16Uint,
+    R16Sint,
+    R32Uint,
+    R32Sint,
+    Rg32Uint,
+    Rg32Sint,
+    Rgba32Uint,
+    Rgba32Sint,
+    Rgb10a2Unorm,
+    Rg11b10Float,
+    Bc4RUnorm,
+    Bc5RgUnorm,
+    Bc6HFloat,
+    Bc7RgbaUnorm,
+    Bc7RgbaUnormSrgb,
+    Depth16Unorm,
+    Stencil8,
     Depth32Float,
     Depth32FloatStencil8,
     Bc1Rgba,
@@ -57,6 +102,33 @@ impl PixelFormat {
             Self::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
             Self::R8Unorm => MTLPixelFormat::R8Unorm,
             Self::B5G6R5Unorm => MTLPixelFormat::B5G6R5Unorm,
+            Self::Rgba8UnormSrgb => MTLPixelFormat::RGBA8Unorm_sRGB,
+            Self::Bgra8UnormSrgb => MTLPixelFormat::BGRA8Unorm_sRGB,
+            Self::R16Float => MTLPixelFormat::R16Float,
+            Self::Rg16Float => MTLPixelFormat::RG16Float,
+            Self::Rgba16Float => MTLPixelFormat::RGBA16Float,
+            Self::R32Float => MTLPixelFormat::R32Float,
+            Self::Rg32Float => MTLPixelFormat::RG32Float,
+            Self::Rgba32Float => MTLPixelFormat::RGBA32Float,
+            Self::R8Uint => MTLPixelFormat::R8Uint,
+            Self::R8Sint => MTLPixelFormat::R8Sint,
+            Self::R16Uint => MTLPixelFormat::R16Uint,
+            Self::R16Sint => MTLPixelFormat::R16Sint,
+            Self::R32Uint => MTLPixelFormat::R32Uint,
+            Self::R32Sint => MTLPixelFormat::R32Sint,
+            Self::Rg32Uint => MTLPixelFormat::RG32Uint,
+            Self::Rg32Sint => MTLPixelFormat::RG32Sint,
+            Self::Rgba32Uint => MTLPixelFormat::RGBA32Uint,
+            Self::Rgba32Sint => MTLPixelFormat::RGBA32Sint,
+            Self::Rgb10a2Unorm => MTLPixelFormat::RGB10A2Unorm,
+            Self::Rg11b10Float => MTLPixelFormat::RG11B10Float,
+            Self::Bc4RUnorm => MTLPixelFormat::BC4_RUnorm,
+            Self::Bc5RgUnorm => MTLPixelFormat::BC5_RGUnorm,
+            Self::Bc6HFloat => MTLPixelFormat::BC6H_RGBFloat,
+            Self::Bc7RgbaUnorm => MTLPixelFormat::BC7_RGBAUnorm,
+            Self::Bc7RgbaUnormSrgb => MTLPixelFormat::BC7_RGBAUnorm_sRGB,
+            Self::Depth16Unorm => MTLPixelFormat::Depth16Unorm,
+            Self::Stencil8 => MTLPixelFormat::Stencil8,
             Self::Depth32Float => MTLPixelFormat::Depth32Float,
             Self::Depth32FloatStencil8 => MTLPixelFormat::Depth32Float_Stencil8,
             Self::Bc1Rgba => MTLPixelFormat::BC1_RGBA,
@@ -67,12 +139,23 @@ impl PixelFormat {
 
     /// Whether this is a depth (or depth+stencil) format.
     pub fn is_depth(self) -> bool {
-        matches!(self, Self::Depth32Float | Self::Depth32FloatStencil8)
+        matches!(
+            self,
+            Self::Depth16Unorm | Self::Depth32Float | Self::Depth32FloatStencil8
+        )
     }
 
     /// Whether this format has a stencil aspect.
     pub fn has_stencil(self) -> bool {
-        matches!(self, Self::Depth32FloatStencil8)
+        matches!(self, Self::Stencil8 | Self::Depth32FloatStencil8)
+    }
+
+    /// Whether this is a stencil-only format.
+    ///
+    /// A stencil plane alone cannot be a depth attachment, and neither a
+    /// stencil plane nor a depth plane can be a colour attachment.
+    pub fn is_stencil_only(self) -> bool {
+        matches!(self, Self::Stencil8)
     }
 
     /// Bytes in one pixel of an uncompressed format, `None` for a
@@ -85,19 +168,42 @@ impl PixelFormat {
         match self {
             Self::Bgra8Unorm
             | Self::Rgba8Unorm
+            | Self::Rgba8UnormSrgb
+            | Self::Bgra8UnormSrgb
+            | Self::Rgb10a2Unorm
+            | Self::Rg11b10Float
+            | Self::R32Float
+            | Self::R32Uint
+            | Self::R32Sint
+            | Self::Rg16Float
             | Self::Depth32Float
             | Self::Depth32FloatStencil8 => Some(4),
-            Self::B5G6R5Unorm => Some(2),
-            Self::R8Unorm => Some(1),
-            Self::Bc1Rgba | Self::Bc2Rgba | Self::Bc3Rgba => None,
+            Self::Rg32Float | Self::Rg32Uint | Self::Rg32Sint | Self::Rgba16Float => Some(8),
+            Self::Rgba32Float | Self::Rgba32Uint | Self::Rgba32Sint => Some(16),
+            Self::B5G6R5Unorm | Self::R16Float | Self::R16Uint | Self::R16Sint => Some(2),
+            Self::Depth16Unorm => Some(2),
+            Self::R8Unorm | Self::R8Uint | Self::R8Sint | Self::Stencil8 => Some(1),
+            Self::Bc1Rgba
+            | Self::Bc2Rgba
+            | Self::Bc3Rgba
+            | Self::Bc4RUnorm
+            | Self::Bc5RgUnorm
+            | Self::Bc6HFloat
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb => None,
         }
     }
 
     /// Bytes in one compressed block, `None` for an uncompressed format.
     pub fn bytes_per_block(self) -> Option<u32> {
         match self {
-            Self::Bc1Rgba => Some(8),
-            Self::Bc2Rgba | Self::Bc3Rgba => Some(16),
+            Self::Bc1Rgba | Self::Bc4RUnorm => Some(8),
+            Self::Bc2Rgba
+            | Self::Bc3Rgba
+            | Self::Bc5RgUnorm
+            | Self::Bc6HFloat
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb => Some(16),
             _ => None,
         }
     }
@@ -108,9 +214,30 @@ impl PixelFormat {
     /// Every BC format this crate exposes uses 4x4 blocks.
     pub fn block_dimensions(self) -> Option<(u32, u32)> {
         match self {
-            Self::Bc1Rgba | Self::Bc2Rgba | Self::Bc3Rgba => Some((BC_BLOCK, BC_BLOCK)),
+            Self::Bc1Rgba
+            | Self::Bc2Rgba
+            | Self::Bc3Rgba
+            | Self::Bc4RUnorm
+            | Self::Bc5RgUnorm
+            | Self::Bc6HFloat
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb => Some((BC_BLOCK, BC_BLOCK)),
             _ => None,
         }
+    }
+
+    /// Bytes one pixel of this format occupies, counting a pixel of a
+    /// block-compressed format as one whole block.
+    ///
+    /// This is the figure a D3D or D2D front end needs to size an upload: a
+    /// `4x4` texel BC1 page is 8 bytes on the wire, and Metal's block size is
+    /// what a stride or a mip offset is computed from. Divide by
+    /// [`Self::block_dimensions`] to get a per-pixel average for a compressed
+    /// format; for an uncompressed one this *is* the per-pixel size.
+    pub fn bytes_per_pixel_or_block(self) -> u32 {
+        self.bytes_per_pixel()
+            .or_else(|| self.bytes_per_block())
+            .unwrap_or(0)
     }
 
     /// Whether pixels are stored as compressed blocks.
@@ -244,17 +371,88 @@ impl fmt::Debug for TextureUsage {
     }
 }
 
+/// The shape of a texture's storage: how many dimensions it has, and whether
+/// the layers are an array or the six faces of a cube.
+///
+/// The variants mirror `MTLTextureType`. [`TextureDescriptor`] derives the type
+/// from the sample count unless one is set explicitly, so a multisampled
+/// texture never needs to say so twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TextureType {
+    /// A one-dimensional image, one row high.
+    D1,
+    /// An array of one-dimensional images.
+    D1Array,
+    /// A two-dimensional image.
+    D2,
+    /// An array of two-dimensional images.
+    D2Array,
+    /// A two-dimensional image with several samples per pixel, for MSAA.
+    D2Multisample,
+    /// A three-dimensional image, addressed by width, height and depth.
+    D3,
+    /// Six square faces, addressed as one cube.
+    Cube,
+    /// A cube array: six square faces per element.
+    CubeArray,
+}
+
+impl TextureType {
+    /// The matching Metal texture type.
+    pub(crate) fn to_mtl(self) -> MTLTextureType {
+        match self {
+            Self::D1 => MTLTextureType::Type1D,
+            Self::D1Array => MTLTextureType::Type1DArray,
+            Self::D2 => MTLTextureType::Type2D,
+            Self::D2Array => MTLTextureType::Type2DArray,
+            Self::D2Multisample => MTLTextureType::Type2DMultisample,
+            Self::D3 => MTLTextureType::Type3D,
+            Self::Cube => MTLTextureType::TypeCube,
+            Self::CubeArray => MTLTextureType::TypeCubeArray,
+        }
+    }
+
+    /// Whether every pixel holds several samples.
+    pub fn is_multisample(self) -> bool {
+        matches!(self, Self::D2Multisample)
+    }
+
+    /// Whether the texture has more than one array element per mip level.
+    pub fn is_array(self) -> bool {
+        matches!(
+            self,
+            Self::D1Array | Self::D2Array | Self::Cube | Self::CubeArray
+        )
+    }
+
+    /// Whether the storage is a cube, whose elements are six faces.
+    pub fn is_cube(self) -> bool {
+        matches!(self, Self::Cube | Self::CubeArray)
+    }
+
+    /// Faces in one array element: six for a cube, one otherwise.
+    pub fn faces_per_element(self) -> u32 {
+        if self.is_cube() { CUBE_FACES } else { 1 }
+    }
+}
+
 /// Everything [`Texture::new`] needs, with the checks that keep the numbers
 /// inside what Metal accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureDescriptor {
     width: u32,
     height: u32,
+    depth: u32,
+    array_length: u32,
     mip_levels: u32,
     format: PixelFormat,
     storage: StorageMode,
     usage: TextureUsage,
     sample_count: u32,
+    /// `None` means "derive from the sample count": `D2Multisample` above one
+    /// sample, plain `D2` at one.
+    texture_type: Option<TextureType>,
 }
 
 impl TextureDescriptor {
@@ -264,12 +462,35 @@ impl TextureDescriptor {
         Self {
             width,
             height,
+            depth: 1,
+            array_length: 1,
             mip_levels: 1,
             format,
             storage: StorageMode::Shared,
             usage: TextureUsage::SHADER_READ,
             sample_count: 1,
+            texture_type: None,
         }
+    }
+
+    /// The shape of the texture, instead of the one derived from the sample
+    /// count. A cube needs an [`Self::with_array_length`] that is a multiple of
+    /// six, and a multisampled texture needs [`TextureType::D2Multisample`].
+    pub fn with_texture_type(mut self, texture_type: TextureType) -> Self {
+        self.texture_type = Some(texture_type);
+        self
+    }
+
+    /// Depth in pixels; only a [`TextureType::D3`] texture may exceed 1.
+    pub fn with_depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// Array elements, or cube faces for a cube texture.
+    pub fn with_array_length(mut self, array_length: u32) -> Self {
+        self.array_length = array_length;
+        self
     }
 
     /// Number of mip levels, including the base level.
@@ -304,6 +525,26 @@ impl TextureDescriptor {
     /// Height in pixels of mip level 0.
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Depth in pixels: 1 unless the texture is a [`TextureType::D3`].
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// Array elements, or cube faces for a cube texture.
+    pub fn array_length(&self) -> u32 {
+        self.array_length
+    }
+
+    /// The shape the texture is created with: the one set by
+    /// [`Self::with_texture_type`], or the one the sample count implies.
+    pub fn texture_type(&self) -> TextureType {
+        self.texture_type.unwrap_or(if self.sample_count > 1 {
+            TextureType::D2Multisample
+        } else {
+            TextureType::D2
+        })
     }
 
     /// Number of mip levels.
@@ -347,6 +588,51 @@ impl TextureDescriptor {
         if self.width > MAX_TEXTURE_DIMENSION_2D || self.height > MAX_TEXTURE_DIMENSION_2D {
             return Err(Error::Unsupported(
                 "2D texture dimension exceeds the Apple GPU limit of 16384",
+            ));
+        }
+        let texture_type = self.texture_type();
+        if texture_type.is_multisample() != (self.sample_count > 1) {
+            return Err(Error::InvalidArgument(
+                "D2Multisample is the only multisampled type and needs a sample count above 1",
+            ));
+        }
+        if self.array_length == 0 || self.array_length > MAX_TEXTURE_ARRAY_LENGTH {
+            return Err(Error::Unsupported("texture array length must be 1..=2048"));
+        }
+        if !texture_type.is_array() && self.array_length != 1 {
+            return Err(Error::InvalidArgument(
+                "a non-array texture has exactly one array element",
+            ));
+        }
+        if texture_type.is_cube() {
+            if self.width != self.height {
+                return Err(Error::InvalidArgument("cube textures must be square"));
+            }
+            if !self.array_length.is_multiple_of(CUBE_FACES) {
+                return Err(Error::InvalidArgument(
+                    "a cube texture's array length counts faces, six per cube",
+                ));
+            }
+        }
+        if matches!(texture_type, TextureType::D1 | TextureType::D1Array) && self.height != 1 {
+            return Err(Error::InvalidArgument(
+                "a one-dimensional texture is exactly one pixel high",
+            ));
+        }
+        if texture_type == TextureType::D3 {
+            if self.width > MAX_TEXTURE_DIMENSION_3D || self.height > MAX_TEXTURE_DIMENSION_3D {
+                return Err(Error::Unsupported(
+                    "3D texture width and height are limited to 2048 on Apple Silicon",
+                ));
+            }
+            if self.depth == 0 || self.depth > MAX_TEXTURE_DIMENSION_3D {
+                return Err(Error::Unsupported(
+                    "3D texture depth must be 1..=2048 on Apple Silicon",
+                ));
+            }
+        } else if self.depth != 1 {
+            return Err(Error::InvalidArgument(
+                "only a 3D texture has a depth above 1",
             ));
         }
         if self.sample_count == 0
@@ -437,8 +723,15 @@ pub struct Texture {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLTexture>>,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// Depth in pixels of the base level: 1 unless the texture is 3D.
+    pub(crate) depth: u32,
+    /// Array elements, or cube faces, of the base level.
+    pub(crate) array_length: u32,
     pub(crate) format: PixelFormat,
     pub(crate) mip_levels: u32,
+    /// The shape the texture was created with, or the shape of the level and
+    /// slice range a view addresses.
+    pub(crate) texture_type: TextureType,
     /// Cached so CPU access to a GPU-only texture is rejected without asking
     /// Metal.
     pub(crate) storage: StorageMode,
@@ -467,16 +760,19 @@ impl Texture {
     ) -> Result<Retained<MTLTextureDescriptor>> {
         desc.validate()?;
         let raw_desc = MTLTextureDescriptor::new();
-        raw_desc.setTextureType(texture_type(desc.sample_count));
+        raw_desc.setTextureType(desc.texture_type().to_mtl());
         raw_desc.setPixelFormat(desc.format.to_mtl());
         raw_desc.setStorageMode(mtl_storage(desc.storage));
         raw_desc.setUsage(desc.usage.to_mtl());
-        // SAFETY: `validate` bounded all four values to what Metal documents:
-        // dimensions 1..=16384, mip levels <= floor(log2(max(width, height)))+1,
-        // a sample count in {1, 2, 4, 8}.
+        // SAFETY: `validate` bounded every value to what Metal documents:
+        // dimensions 1..=16384 for 2D and 1..=2048 for 3D, depth 1..=2048,
+        // array length 1..=2048, mip levels <=
+        // floor(log2(max(width, height))) + 1, a sample count in {1, 2, 4, 8}.
         unsafe {
             raw_desc.setWidth(ns(desc.width)?);
             raw_desc.setHeight(ns(desc.height)?);
+            raw_desc.setDepth(ns(desc.depth)?);
+            raw_desc.setArrayLength(ns(desc.array_length)?);
             raw_desc.setMipmapLevelCount(ns(desc.mip_levels)?);
             raw_desc.setSampleCount(ns(desc.sample_count)?);
         }
@@ -484,20 +780,29 @@ impl Texture {
     }
 
     /// Wrap an already-created `MTLTexture` whose properties match `desc`.
-    pub(crate) fn wrap_from_desc(
+    ///
+    /// `desc` must describe the texture Metal actually created, or the checks
+    /// built on the cached numbers protect nothing. Sibling modules call this
+    /// after `newTextureWithDescriptor` and after
+    /// `newTextureWithDescriptor_iosurface_plane`, which are the only other ways
+    /// to obtain one.
+    pub(crate) fn wrap(
         raw: Retained<ProtocolObject<dyn MTLTexture>>,
         desc: &TextureDescriptor,
     ) -> Self {
-        Self::wrap(
+        Self {
             raw,
-            desc.width,
-            desc.height,
-            desc.format,
-            desc.mip_levels,
-            desc.storage,
-            desc.sample_count,
-            desc.usage,
-        )
+            width: desc.width,
+            height: desc.height,
+            depth: desc.depth,
+            array_length: desc.array_length,
+            format: desc.format,
+            mip_levels: desc.mip_levels,
+            texture_type: desc.texture_type(),
+            storage: desc.storage,
+            sample_count: desc.sample_count,
+            usage: desc.usage,
+        }
     }
 
     pub fn new(device: &Device, desc: &TextureDescriptor) -> Result<Self> {
@@ -506,41 +811,7 @@ impl Texture {
             .raw()
             .newTextureWithDescriptor(&raw_desc)
             .ok_or(Error::Creation("texture"))?;
-        Ok(Self::wrap_from_desc(raw, desc))
-    }
-
-    /// Take ownership of an already-created Metal texture, caching what bounds
-    /// checks need.
-    ///
-    /// `width`, `height`, `format`, `sample_count` and `usage` must describe the
-    /// texture Metal actually created, or the checks built on them protect
-    /// nothing. Sibling modules call this after
-    /// `newTextureWithDescriptor_iosurface_plane`, which is the only other way
-    /// to obtain one.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per cached descriptor field; they are what the checks read"
-    )]
-    pub(crate) fn wrap(
-        raw: Retained<ProtocolObject<dyn MTLTexture>>,
-        width: u32,
-        height: u32,
-        format: PixelFormat,
-        mip_levels: u32,
-        storage: StorageMode,
-        sample_count: u32,
-        usage: TextureUsage,
-    ) -> Self {
-        Self {
-            raw,
-            width,
-            height,
-            format,
-            mip_levels,
-            storage,
-            sample_count,
-            usage,
-        }
+        Ok(Self::wrap(raw, desc))
     }
 
     /// The underlying Metal object, for sibling modules.
@@ -556,6 +827,25 @@ impl Texture {
     /// Height in pixels of mip level 0.
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Depth in pixels of mip level 0: 1 unless the texture is 3D.
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// Array elements, or cube faces, of mip level 0.
+    pub fn array_length(&self) -> u32 {
+        self.array_length
+    }
+
+    /// How the texture's storage is shaped.
+    ///
+    /// For a view built by [`Texture::new_texture_view_range`] this is the type
+    /// the view was asked for, and [`Texture::array_length`] the number of
+    /// slices it addresses.
+    pub fn texture_type(&self) -> TextureType {
+        self.texture_type
     }
 
     /// Pixel format.
@@ -610,16 +900,123 @@ impl Texture {
             .raw
             .newTextureViewWithPixelFormat(pixel_format.to_mtl())
             .ok_or(Error::Creation("texture view"))?;
-        Ok(Self::wrap(
+        Ok(Self {
             raw,
-            self.width,
-            self.height,
-            pixel_format,
-            self.mip_levels,
-            self.storage,
-            self.sample_count,
-            self.usage,
-        ))
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            array_length: self.array_length,
+            format: pixel_format,
+            mip_levels: self.mip_levels,
+            texture_type: self.texture_type,
+            storage: self.storage,
+            sample_count: self.sample_count,
+            usage: self.usage,
+        })
+    }
+
+    /// A view over `mip_range` and `slice_range` of this texture, read through
+    /// `format` and shaped as `texture_type`.
+    ///
+    /// This is the subresource view a D3D11 SRV or RTV needs: a texture array
+    /// element, a mip tail, a single cube face, or a 2D view of one slice of a
+    /// 3D texture. `mip_range` is `start..end` in mip levels and `slice_range`
+    /// is `start..end` in array slices, which for a cube is in faces (six per
+    /// cube). Both are half-open and must be non-empty and inside the texture.
+    ///
+    /// The view's own mip level 0 is source level `mip_range.start`, so its
+    /// [`Texture::width`] and [`Texture::height`] are that level's dimensions.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the texture was not created with
+    /// [`TextureUsage::PIXEL_FORMAT_VIEW`], either range is empty or out of
+    /// bounds, the slice count is not a whole number of cubes for a cube type,
+    /// or the multisample type does not match the texture's sample count; and
+    /// [`Error::Creation`] when Metal rejects the combination.
+    #[expect(
+        unsafe_code,
+        reason = "MTLTexture::newTextureViewWithPixelFormat:textureType:levels:slices: is unsafe in objc2-metal; both ranges are validated before the call"
+    )]
+    pub fn new_texture_view_range(
+        &self,
+        format: PixelFormat,
+        texture_type: TextureType,
+        mip_range: Range<u32>,
+        slice_range: Range<u32>,
+    ) -> Result<Self> {
+        if !self.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW) {
+            return Err(Error::InvalidArgument(
+                "texture was not created with PIXEL_FORMAT_VIEW usage",
+            ));
+        }
+        if mip_range.start >= mip_range.end || mip_range.end > self.mip_levels {
+            return Err(Error::InvalidArgument(
+                "texture view mip range is empty or out of bounds",
+            ));
+        }
+        if slice_range.start >= slice_range.end || slice_range.end > self.array_length {
+            return Err(Error::InvalidArgument(
+                "texture view slice range is empty or out of bounds",
+            ));
+        }
+        let slices = slice_range.end - slice_range.start;
+        if texture_type.is_cube() && !slices.is_multiple_of(CUBE_FACES) {
+            return Err(Error::InvalidArgument(
+                "a cube view's slice range counts faces, six per cube",
+            ));
+        }
+        if texture_type.is_multisample() != (self.sample_count > 1) {
+            return Err(Error::InvalidArgument(
+                "texture view type does not match the texture's sample count",
+            ));
+        }
+        let levels = mip_range.end - mip_range.start;
+        let (width, height) =
+            self.mip_dimensions(mip_range.start)
+                .ok_or(Error::InvalidArgument(
+                    "texture view mip range starts past the last level",
+                ))?;
+        let level_range = NSRange {
+            location: ns(mip_range.start)?,
+            length: ns(levels)?,
+        };
+        let slice_ns_range = NSRange {
+            location: ns(slice_range.start)?,
+            length: ns(slices)?,
+        };
+        // SAFETY: `MTLTexture::newTextureViewWithPixelFormat:textureType:levels:slices:`
+        // is unsafe in objc2-metal. Both ranges were checked to be non-empty and
+        // inside this texture's level count and array length, which is exactly
+        // what Metal requires of them, and the type/format pair came from the
+        // caller rather than from a raw integer.
+        let raw = unsafe {
+            self.raw
+                .newTextureViewWithPixelFormat_textureType_levels_slices(
+                    format.to_mtl(),
+                    texture_type.to_mtl(),
+                    level_range,
+                    slice_ns_range,
+                )
+        }
+        .ok_or(Error::Creation("texture view"))?;
+        Ok(Self {
+            raw,
+            width,
+            height,
+            depth: if texture_type == TextureType::D3 {
+                self.depth
+            } else {
+                1
+            },
+            array_length: slices,
+            format,
+            mip_levels: levels,
+            texture_type,
+            storage: self.storage,
+            sample_count: self.sample_count,
+            usage: self.usage,
+        })
     }
 
     /// Whether the CPU can read and write this texture.
@@ -838,15 +1235,6 @@ impl Texture {
     }
 }
 
-/// The Metal texture type for a sample count: multisampled 2D, or plain 2D.
-fn texture_type(sample_count: u32) -> MTLTextureType {
-    if sample_count > 1 {
-        MTLTextureType::Type2DMultisample
-    } else {
-        MTLTextureType::Type2D
-    }
-}
-
 /// The Metal storage mode matching `storage`.
 fn mtl_storage(storage: StorageMode) -> MTLStorageMode {
     match storage {
@@ -878,6 +1266,9 @@ impl fmt::Debug for Texture {
         f.debug_struct("Texture")
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("depth", &self.depth)
+            .field("array_length", &self.array_length)
+            .field("texture_type", &self.texture_type)
             .field("format", &self.format)
             .field("mip_levels", &self.mip_levels)
             .field("storage", &self.storage)
@@ -1293,6 +1684,267 @@ mod tests {
         ));
         assert!(matches!(
             texture.get_bytes(0, 0, 0, 4, 4, &mut [0; 64], 16),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn the_d3d_formats_report_their_pixel_or_block_size() {
+        for (format, bytes) in [
+            (PixelFormat::Bgra8Unorm, 4),
+            (PixelFormat::Rgba8UnormSrgb, 4),
+            (PixelFormat::Bgra8UnormSrgb, 4),
+            (PixelFormat::R16Float, 2),
+            (PixelFormat::Rg16Float, 4),
+            (PixelFormat::Rgba16Float, 8),
+            (PixelFormat::R32Float, 4),
+            (PixelFormat::Rg32Float, 8),
+            (PixelFormat::Rgba32Float, 16),
+            (PixelFormat::R8Uint, 1),
+            (PixelFormat::R8Sint, 1),
+            (PixelFormat::R16Uint, 2),
+            (PixelFormat::R16Sint, 2),
+            (PixelFormat::R32Uint, 4),
+            (PixelFormat::R32Sint, 4),
+            (PixelFormat::Rg32Uint, 8),
+            (PixelFormat::Rg32Sint, 8),
+            (PixelFormat::Rgba32Uint, 16),
+            (PixelFormat::Rgba32Sint, 16),
+            (PixelFormat::Rgb10a2Unorm, 4),
+            (PixelFormat::Rg11b10Float, 4),
+            (PixelFormat::Depth16Unorm, 2),
+            (PixelFormat::Stencil8, 1),
+            (PixelFormat::Bc4RUnorm, 8),
+            (PixelFormat::Bc5RgUnorm, 16),
+            (PixelFormat::Bc6HFloat, 16),
+            (PixelFormat::Bc7RgbaUnorm, 16),
+            (PixelFormat::Bc7RgbaUnormSrgb, 16),
+        ] {
+            assert_eq!(
+                format.bytes_per_pixel_or_block(),
+                bytes,
+                "{format:?} reports the wrong pixel or block size"
+            );
+        }
+    }
+
+    #[test]
+    fn block_compressed_formats_are_flagged_and_sized_in_blocks() {
+        for format in [
+            PixelFormat::Bc1Rgba,
+            PixelFormat::Bc2Rgba,
+            PixelFormat::Bc3Rgba,
+            PixelFormat::Bc4RUnorm,
+            PixelFormat::Bc5RgUnorm,
+            PixelFormat::Bc6HFloat,
+            PixelFormat::Bc7RgbaUnorm,
+            PixelFormat::Bc7RgbaUnormSrgb,
+        ] {
+            assert!(
+                format.is_compressed(),
+                "{format:?} is not marked compressed"
+            );
+            assert!(
+                format.bytes_per_pixel().is_none(),
+                "{format:?} claims a per-pixel size"
+            );
+            assert_eq!(
+                format.block_dimensions(),
+                Some((4, 4)),
+                "{format:?} is not a 4x4 block format"
+            );
+        }
+        assert!(!PixelFormat::Rgba8Unorm.is_compressed());
+        assert!(!PixelFormat::Depth16Unorm.is_compressed());
+    }
+
+    #[test]
+    fn depth_and_stencil_formats_are_told_apart() {
+        assert!(PixelFormat::Depth16Unorm.is_depth());
+        assert!(!PixelFormat::Depth16Unorm.has_stencil());
+        assert!(PixelFormat::Depth32Float.is_depth());
+        assert!(PixelFormat::Depth32FloatStencil8.has_stencil());
+        assert!(PixelFormat::Stencil8.has_stencil());
+        assert!(!PixelFormat::Stencil8.is_depth());
+        assert!(PixelFormat::Stencil8.is_stencil_only());
+        assert!(!PixelFormat::Depth32Float.is_stencil_only());
+        assert!(!PixelFormat::Bgra8Unorm.is_depth());
+        assert!(!PixelFormat::Bgra8Unorm.has_stencil());
+    }
+
+    #[test]
+    fn a_texture_type_is_derived_from_the_sample_count() {
+        let single = TextureDescriptor::new(4, 4, PixelFormat::Bgra8Unorm);
+        assert_eq!(single.texture_type(), TextureType::D2);
+        let multisampled = TextureDescriptor::new(4, 4, PixelFormat::Bgra8Unorm)
+            .with_storage_mode(StorageMode::Private)
+            .with_usage(TextureUsage::RENDER_TARGET)
+            .with_sample_count(4);
+        assert_eq!(multisampled.texture_type(), TextureType::D2Multisample);
+        assert!(
+            multisampled
+                .with_texture_type(TextureType::D2)
+                .validate()
+                .is_err(),
+            "an explicit D2 with four samples must be rejected"
+        );
+    }
+
+    #[test]
+    fn cube_and_three_dimensional_shapes_are_checked() {
+        let cube = |width: u32, height: u32, faces: u32| {
+            TextureDescriptor::new(width, height, PixelFormat::Bgra8Unorm)
+                .with_texture_type(TextureType::Cube)
+                .with_array_length(faces)
+                .validate()
+        };
+        assert!(cube(8, 8, 6).is_ok());
+        assert!(
+            cube(8, 8, 12).is_ok(),
+            "a cube array is a whole number of cubes"
+        );
+        assert!(matches!(cube(8, 4, 6), Err(Error::InvalidArgument(_))));
+        assert!(matches!(cube(8, 8, 5), Err(Error::InvalidArgument(_))));
+
+        let volume = |depth: u32| {
+            TextureDescriptor::new(8, 8, PixelFormat::Bgra8Unorm)
+                .with_texture_type(TextureType::D3)
+                .with_depth(depth)
+                .validate()
+        };
+        assert!(volume(1).is_ok());
+        assert!(volume(64).is_ok());
+        assert!(matches!(volume(0), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            volume(MAX_TEXTURE_DIMENSION_3D + 1),
+            Err(Error::Unsupported(_))
+        ));
+
+        assert!(matches!(
+            TextureDescriptor::new(8, 8, PixelFormat::Bgra8Unorm)
+                .with_depth(4)
+                .validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            TextureDescriptor::new(8, 4, PixelFormat::Bgra8Unorm)
+                .with_texture_type(TextureType::D1)
+                .validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            TextureDescriptor::new(8, 1, PixelFormat::Bgra8Unorm)
+                .with_texture_type(TextureType::D2)
+                .with_array_length(4)
+                .validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn an_array_and_volume_texture_report_their_shape() {
+        let Some(device) = device() else {
+            return;
+        };
+        let array = Texture::new(
+            &device,
+            &TextureDescriptor::new(4, 4, PixelFormat::Bgra8Unorm)
+                .with_texture_type(TextureType::D2Array)
+                .with_array_length(3),
+        )
+        .expect("a 2D array texture");
+        assert_eq!(array.texture_type(), TextureType::D2Array);
+        assert_eq!(array.array_length(), 3);
+        assert_eq!(array.depth(), 1);
+
+        // A 3D texture may exceed one depth, which only the depth field records.
+        let volume = Texture::new(
+            &device,
+            &TextureDescriptor::new(4, 4, PixelFormat::Bgra8Unorm)
+                .with_texture_type(TextureType::D3)
+                .with_depth(4),
+        )
+        .expect("a 3D texture");
+        assert_eq!(volume.texture_type(), TextureType::D3);
+        assert_eq!(volume.depth(), 4);
+        assert_eq!(volume.array_length(), 1);
+    }
+
+    #[test]
+    fn a_ranged_view_addresses_one_slice_and_its_levels() {
+        let Some(device) = device() else {
+            return;
+        };
+        let source = Texture::new(
+            &device,
+            &TextureDescriptor::new(8, 8, PixelFormat::Bgra8Unorm)
+                .with_texture_type(TextureType::D2Array)
+                .with_array_length(2)
+                .with_mip_levels(3)
+                .with_usage(TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW),
+        )
+        .expect("a viewable array texture");
+
+        let view = source
+            .new_texture_view_range(PixelFormat::Rgba8Unorm, TextureType::D2Array, 0..3, 1..2)
+            .expect("a one-slice view over every level");
+        assert_eq!(view.array_length(), 1);
+        assert_eq!(view.mip_levels(), 3);
+        assert_eq!(view.pixel_format(), PixelFormat::Rgba8Unorm);
+        assert_eq!((view.width(), view.height()), (8, 8));
+
+        // A view starting at level 1 has that level's dimensions as its own
+        // level 0, and one level of storage.
+        let tail = source
+            .new_texture_view_range(PixelFormat::Rgba8Unorm, TextureType::D2Array, 1..3, 0..1)
+            .expect("a view over the mip tail");
+        assert_eq!(tail.mip_levels(), 2);
+        assert_eq!((tail.width(), tail.height()), (4, 4));
+
+        for (mips, slices) in [
+            (0..4_u32, 0..1_u32), // past the last level
+            (2..2, 0..1),         // empty range
+            (0..1, 0..3),         // past the last slice
+            (0..1, 1..1),         // empty slice range
+        ] {
+            let viewed = source.new_texture_view_range(
+                PixelFormat::Rgba8Unorm,
+                TextureType::D2Array,
+                mips.clone(),
+                slices.clone(),
+            );
+            assert!(
+                matches!(viewed, Err(Error::InvalidArgument(_))),
+                "{mips:?} / {slices:?} should have been rejected"
+            );
+        }
+        assert!(
+            matches!(
+                source.new_texture_view_range(
+                    PixelFormat::Rgba8Unorm,
+                    TextureType::Cube,
+                    0..1,
+                    0..2
+                ),
+                Err(Error::InvalidArgument(_))
+            ),
+            "two slices are not a whole cube"
+        );
+    }
+
+    #[test]
+    fn a_view_needs_pixel_format_view_usage() {
+        let Some(device) = device() else {
+            return;
+        };
+        let source = Texture::new(
+            &device,
+            &TextureDescriptor::new(4, 4, PixelFormat::Bgra8Unorm)
+                .with_usage(TextureUsage::SHADER_READ),
+        )
+        .expect("a non-viewable texture");
+        assert!(matches!(
+            source.new_texture_view_range(PixelFormat::Rgba8Unorm, TextureType::D2, 0..1, 0..1),
             Err(Error::InvalidArgument(_))
         ));
     }

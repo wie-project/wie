@@ -959,7 +959,8 @@ impl RenderPipelineDescriptor {
         self
     }
 
-    /// Samples per pixel: 1, 2 or 4.
+    /// Samples per pixel: 1, 2 or 4, matching the MSAA render target the pass
+    /// binds. Metal rejects a count the device does not support at creation.
     pub fn with_sample_count(mut self, sample_count: u32) -> Self {
         self.sample_count = sample_count;
         self
@@ -1052,9 +1053,9 @@ impl RenderPipelineDescriptor {
                     "colour attachment index out of range",
                 ));
             }
-            if attachment.format.is_depth() {
+            if attachment.format.is_depth() || attachment.format.has_stencil() {
                 return Err(Error::InvalidArgument(
-                    "colour attachment format is a depth format",
+                    "colour attachment format is a depth or stencil format",
                 ));
             }
             if self.color_attachments[..index]
@@ -1382,7 +1383,7 @@ fragment float4 flat_fragment() {
         assert_eq!(
             descriptor.validate(),
             Err(Error::InvalidArgument(
-                "colour attachment format is a depth format"
+                "colour attachment format is a depth or stencil format"
             ))
         );
 
@@ -1619,6 +1620,63 @@ fragment float4 flat_fragment() {
                 shader_type: "half2".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn eight_colour_attachments_make_one_pipeline() {
+        let Some(device) = device() else {
+            return;
+        };
+        let library =
+            Library::from_source(&device, SOURCE, &CompileOptions::default()).expect("library");
+        let descriptor = |count: usize| {
+            let mut descriptor = RenderPipelineDescriptor::new(
+                library
+                    .function("simple_vertex")
+                    .expect("vertex entry point"),
+            )
+            .with_fragment_function(
+                library
+                    .function("flat_fragment")
+                    .expect("fragment entry point"),
+            );
+            for index in 0..count {
+                descriptor = descriptor
+                    .with_color_attachment(index, ColorAttachment::new(PixelFormat::Rgba8Unorm));
+            }
+            descriptor
+        };
+
+        let pipeline = RenderPipelineState::new(&device, &descriptor(MAX_COLOR_ATTACHMENTS))
+            .expect("an eight-attachment MRT pipeline");
+        assert_eq!(pipeline.sample_count(), 1);
+
+        assert!(
+            matches!(
+                descriptor(MAX_COLOR_ATTACHMENTS + 1).validate(),
+                Err(Error::InvalidArgument(_))
+            ),
+            "a ninth colour attachment must be rejected"
+        );
+    }
+
+    #[test]
+    fn a_stencil_format_is_not_a_colour_attachment() {
+        let Some(device) = device() else {
+            return;
+        };
+        let library =
+            Library::from_source(&device, SOURCE, &CompileOptions::default()).expect("library");
+        let descriptor = RenderPipelineDescriptor::new(
+            library
+                .function("simple_vertex")
+                .expect("vertex entry point"),
+        )
+        .with_color_attachment(0, ColorAttachment::new(PixelFormat::Stencil8));
+        assert!(matches!(
+            descriptor.validate(),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 
     #[test]

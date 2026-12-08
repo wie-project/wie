@@ -1,6 +1,7 @@
 #![cfg(target_os = "macos")]
 #![doc = include_str!("../README.md")]
 
+pub mod argument;
 pub mod blit;
 pub mod buffer;
 pub mod command;
@@ -13,6 +14,7 @@ pub mod iosurface;
 pub mod library;
 pub mod metal4;
 pub mod pipeline;
+pub mod query;
 pub mod raytracing;
 pub mod render;
 pub mod ring;
