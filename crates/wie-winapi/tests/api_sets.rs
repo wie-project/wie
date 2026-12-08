@@ -57,21 +57,29 @@ fn crt_families_are_classified_and_left_to_the_guest_dll() {
     }
 }
 
-/// Documented gaps fail gracefully: `api-ms-win-core-*` (non-CRT sets) and
-/// CRT exports with no host handler report `false` — never a panic.
+/// Host-routed non-CRT `api-ms-win-*` / `ext-ms-win-*` sets forward into the
+/// host OS floor (`kernel32`/`advapi32`/`ntdll`/`user32`), while genuinely
+/// unimplemented exports still report `false` without panicking.
 #[test]
-fn non_crt_api_sets_and_unimplemented_exports_fail_gracefully() {
+fn non_crt_api_sets_route_to_host_floor_and_unknowns_fail_gracefully() {
     for (dll, name) in [
         ("api-ms-win-core-file-l1-1-0.dll", "createfilew"),
         ("api-ms-win-core-heap-l1-1-0.dll", "heapalloc"),
         ("api-ms-win-core-synch-l1-1-0.dll", "waitforsingleobject"),
+        ("api-ms-win-security-base-l1-1-0.dll", "openprocesstoken"),
+        ("api-ms-win-core-registry-l1-1-0.dll", "regopenkeyexw"),
+        ("ext-ms-win-ntuser-window-l1-1-0.dll", "createwindowexw"),
     ] {
         assert!(!is_ucrt_library(dll), "{dll} is not a CRT family");
         assert!(
-            !is_winapi_implemented(dll, name),
-            "{dll}!{name} must stay unresolved"
+            is_winapi_implemented(dll, name),
+            "{dll}!{name} should route to the host OS floor"
         );
     }
+    assert!(!is_winapi_implemented(
+        "api-ms-win-core-file-l1-1-0.dll",
+        "NonExistentApiSetExport"
+    ));
     assert!(!is_winapi_implemented("ntdll.dll", "ntcreateprocess"));
 }
 

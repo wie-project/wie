@@ -12,6 +12,8 @@
 )]
 
 pub mod advapi32;
+pub mod audio;
+pub mod bcrypt;
 pub mod bottle;
 // ADR-0005: the named capabilities a handler may ask for, and the narrowed
 // contexts that carry them. Private module: a capability is an in-crate seam
@@ -29,9 +31,11 @@ pub mod crt;
 pub mod d3d9;
 pub mod d3d9_render;
 pub mod d3d9_shader;
+pub mod device_stubs;
 pub mod dinput;
 pub mod dll_lifecycle;
 pub mod dll_loader;
+pub mod dnsapi;
 pub mod dynamic_apis;
 pub mod pthread;
 mod stage_timer;
@@ -53,15 +57,18 @@ pub mod handles;
 mod host_facts;
 pub mod idle;
 pub mod imm32;
+pub mod iphlpapi;
 pub mod kernel32;
 pub mod lock_order;
 pub mod mingw_dispatch;
 pub mod msimg32;
 pub mod msvc_eh;
+pub mod netapi32;
 pub mod ntdll;
 pub mod opengl32;
 pub mod present;
 mod registry;
+pub mod secur32;
 pub mod seh;
 pub mod setupapi;
 pub mod shlwapi;
@@ -85,6 +92,7 @@ mod win64_args;
 pub mod winhttp;
 pub mod wininet;
 pub mod winmm;
+pub mod winspool;
 pub mod ws2_32;
 pub use bottle::{bottle_root_from_env, drive_d_from_env, guest_path_to_host};
 pub use exception::{RuntimeFunction, lookup_function_entry};

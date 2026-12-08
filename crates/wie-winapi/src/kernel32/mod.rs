@@ -330,6 +330,7 @@ pub mod memory;
 pub mod misc;
 pub mod module;
 pub mod normaliz;
+pub mod os_floor;
 pub mod probe;
 pub mod process_thread;
 pub mod string;
@@ -653,6 +654,57 @@ pub(crate) const EXPORTS: &[&str] = &[
     "tryacquiresrwlockexclusive",
     "wakeallconditionvariable",
     "writeprivateprofilestringw",
+    // Host OS floor hardening: IOCP, named pipes, Vista+ threadpool, job objects.
+    "callnamedpipea",
+    "callnamedpipew",
+    "cancelioex",
+    "cancelthreadpoolio",
+    "closethreadpool",
+    "closethreadpoolcleanupgroup",
+    "closethreadpoolcleanupgroupmembers",
+    "closethreadpoolio",
+    "closethreadpooltimer",
+    "closethreadpoolwait",
+    "closethreadpoolwork",
+    "connectnamedpipe",
+    "createiocompletionport",
+    "createnamedpipea",
+    "createnamedpipew",
+    "createthreadpool",
+    "createthreadpoolcleanupgroup",
+    "createthreadpoolio",
+    "createthreadpooltimer",
+    "createthreadpoolwait",
+    "createthreadpoolwork",
+    "disconnectnamedpipe",
+    "getnamedpipeinfo",
+    "getoverlappedresultex",
+    "getqueuedcompletionstatus",
+    "getqueuedcompletionstatusex",
+    "isprocessinjob",
+    "isthreadpooltimerset",
+    "openjobobjecta",
+    "openjobobjectw",
+    "postqueuedcompletionstatus",
+    "queryinformationjobobject",
+    "queueuserworkitem",
+    "registerwaitforsingleobject",
+    "setinformationjobobject",
+    "setthreadpoolthreadmaximum",
+    "setthreadpoolthreadminimum",
+    "setthreadpooltimer",
+    "setthreadpoolwait",
+    "startthreadpoolio",
+    "submitthreadpoolwork",
+    "terminatejobobject",
+    "transactnamedpipe",
+    "unregisterwait",
+    "unregisterwaitex",
+    "waitforthreadpooltimercallbacks",
+    "waitforthreadpoolwaitcallbacks",
+    "waitforthreadpoolworkcallbacks",
+    "waitnamedpipea",
+    "waitnamedpipew",
 ];
 
 pub fn dispatch_kernel32_extra(
@@ -1016,6 +1068,66 @@ pub fn dispatch_kernel32_extra(
         "globalflags" => Ok(Some(handle_global_flags(ctx)?)),
         "globalrealloc" => Ok(Some(handle_global_realloc(ctx)?)),
         "getlocaleinfow" => Ok(Some(handle_get_locale_info_w(ctx)?)),
+        // Host OS floor hardening: IOCP, named pipes, Vista+ threadpool, job objects.
+        "createiocompletionport" => Ok(Some(os_floor::handle_create_io_completion_port(ctx)?)),
+        "postqueuedcompletionstatus" => {
+            Ok(Some(os_floor::handle_post_queued_completion_status(ctx)?))
+        }
+        "getqueuedcompletionstatus" => {
+            Ok(Some(os_floor::handle_get_queued_completion_status(ctx)?))
+        }
+        "getqueuedcompletionstatusex" => {
+            Ok(Some(os_floor::handle_get_queued_completion_status_ex(ctx)?))
+        }
+        "cancelioex" => Ok(Some(os_floor::handle_cancel_io(ctx)?)),
+        "getoverlappedresultex" => Ok(Some(os_floor::handle_get_overlapped_result(ctx)?)),
+        "createnamedpipew" => Ok(Some(os_floor::handle_create_named_pipe_w(ctx)?)),
+        "createnamedpipea" => Ok(Some(os_floor::handle_create_named_pipe_a(ctx)?)),
+        "connectnamedpipe" => Ok(Some(os_floor::handle_connect_named_pipe(ctx)?)),
+        "disconnectnamedpipe" => Ok(Some(os_floor::handle_disconnect_named_pipe(ctx)?)),
+        "waitnamedpipew" => Ok(Some(os_floor::handle_wait_named_pipe_w(ctx)?)),
+        "waitnamedpipea" => Ok(Some(os_floor::handle_wait_named_pipe_a(ctx)?)),
+        "getnamedpipeinfo" => Ok(Some(os_floor::handle_get_named_pipe_info(ctx)?)),
+        "callnamedpipew" | "callnamedpipea" | "transactnamedpipe" => {
+            Ok(Some(os_floor::handle_pipe_unsupported(ctx)?))
+        }
+        "createthreadpool"
+        | "createthreadpoolcleanupgroup"
+        | "createthreadpoolwork"
+        | "createthreadpooltimer"
+        | "createthreadpoolwait"
+        | "createthreadpoolio" => Ok(Some(os_floor::handle_tp_alloc(ctx)?)),
+        "closethreadpool"
+        | "closethreadpoolcleanupgroup"
+        | "closethreadpoolwork"
+        | "closethreadpooltimer"
+        | "closethreadpoolwait"
+        | "closethreadpoolio" => Ok(Some(os_floor::handle_tp_close(ctx)?)),
+        "closethreadpoolcleanupgroupmembers"
+        | "setthreadpoolthreadmaximum"
+        | "submitthreadpoolwork"
+        | "waitforthreadpoolworkcallbacks"
+        | "setthreadpooltimer"
+        | "waitforthreadpooltimercallbacks"
+        | "setthreadpoolwait"
+        | "waitforthreadpoolwaitcallbacks"
+        | "startthreadpoolio"
+        | "cancelthreadpoolio" => Ok(Some(os_floor::handle_tp_noop_void(ctx)?)),
+        "setthreadpoolthreadminimum" | "isthreadpooltimerset" | "queueuserworkitem" => {
+            Ok(Some(os_floor::handle_tp_noop_true(ctx)?))
+        }
+        "registerwaitforsingleobject" => {
+            Ok(Some(os_floor::handle_register_wait_for_single_object(ctx)?))
+        }
+        "unregisterwait" | "unregisterwaitex" => Ok(Some(os_floor::handle_unregister_wait(ctx)?)),
+        "openjobobjectw" => Ok(Some(os_floor::handle_open_job_object_w(ctx)?)),
+        "openjobobjecta" => Ok(Some(os_floor::handle_open_job_object_a(ctx)?)),
+        "setinformationjobobject" => Ok(Some(os_floor::handle_set_information_job_object(ctx)?)),
+        "queryinformationjobobject" => {
+            Ok(Some(os_floor::handle_query_information_job_object(ctx)?))
+        }
+        "terminatejobobject" => Ok(Some(os_floor::handle_terminate_job_object(ctx)?)),
+        "isprocessinjob" => Ok(Some(os_floor::handle_is_process_in_job(ctx)?)),
         // Console surface: the hot calls have their own arms above; the rest
         // live in `console` so this match does not grow a fourth screenful.
         _ => {

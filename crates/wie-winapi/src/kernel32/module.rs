@@ -103,6 +103,61 @@ pub(crate) fn resolve_loaded_module_handle(
         _ => 0,
     }
 }
+/// Fake module handles for `BuiltinOnly` host DLLs loaded via `LoadLibrary`.
+/// All sit in `0x6100_xxxx` (below `REAL_MODULE_HANDLE_BASE = 0x6f00_0000`).
+const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
+    ("kernel32.dll", FAKE_KERNEL32_MODULE),
+    ("kernelbase.dll", FAKE_KERNEL32_MODULE),
+    ("ntdll.dll", FAKE_NTDLL_MODULE),
+    ("user32.dll", FAKE_USER32_MODULE),
+    ("gdi32.dll", FAKE_GDI32_MODULE),
+    ("advapi32.dll", FAKE_ADVAPI32_MODULE),
+    ("winmm.dll", FAKE_WINMM_MODULE),
+    ("ws2_32.dll", 0x6100_8000),
+    ("wininet.dll", 0x6100_9000),
+    ("winhttp.dll", 0x6100_A000),
+    ("imm32.dll", 0x6100_B000),
+    ("dinput8.dll", 0x6100_C000),
+    ("cfgmgr32.dll", 0x6100_D000),
+    ("iphlpapi.dll", 0x6100_E000),
+    ("nsi.dll", 0x6100_F000),
+    ("icmp.dll", 0x6101_0000),
+    ("dnsapi.dll", 0x6101_1000),
+    ("secur32.dll", 0x6101_2000),
+    ("sspicli.dll", 0x6101_3000),
+    ("schannel.dll", 0x6101_4000),
+    ("netapi32.dll", 0x6101_5000),
+    ("bcrypt.dll", 0x6101_6000),
+    ("bcryptprimitives.dll", 0x6101_7000),
+    ("avrt.dll", 0x6101_8000),
+    ("mmdevapi.dll", 0x6101_9000),
+    ("audioses.dll", 0x6101_A000),
+    ("dsound.dll", 0x6101_B000),
+    ("winspool.drv", 0x6101_C000),
+    ("winspool.dll", 0x6101_C000),
+    ("wlanapi.dll", 0x6101_D000),
+    ("bluetoothapis.dll", 0x6101_E000),
+    ("winscard.dll", 0x6101_F000),
+    ("odbc32.dll", 0x6102_0000),
+    ("opengl32.dll", 0x6102_1000),
+    ("d3d9.dll", 0x6102_2000),
+];
+
+fn builtin_fake_handle_for_name(name: &str) -> Option<u64> {
+    let norm = dll_loader::normalize_dll_name(name);
+    BUILTIN_FAKE_HANDLES
+        .iter()
+        .find(|(lib, _)| *lib == norm.as_str())
+        .map(|(_, h)| *h)
+}
+
+fn builtin_library_for_fake_handle(handle: u64) -> Option<&'static str> {
+    BUILTIN_FAKE_HANDLES
+        .iter()
+        .find(|(_, h)| *h == handle)
+        .map(|(lib, _)| *lib)
+}
+
 pub(crate) fn resolve_or_load_dll(
     name: &str,
     engine: &mut dyn wie_cpu::CpuEngine,
@@ -127,7 +182,12 @@ pub(crate) fn resolve_or_load_dll(
     // fake/well-known modules before probing disk.
     if !policy.prefers_native() {
         let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
-            resolve_loaded_module_handle(name, environment.image_base, state)
+            let h = resolve_loaded_module_handle(name, environment.image_base, state);
+            if h != 0 {
+                h
+            } else {
+                builtin_fake_handle_for_name(name).unwrap_or(0)
+            }
         });
         if fake_handle != 0 {
             return fake_handle;
@@ -534,6 +594,27 @@ fn lookup_export(
 
     // Fall back to existing fake-API resolution for fake module handles.
     if let Some(address) = crate::dynamic_apis::resolve_get_proc_address(proc_name) {
+        state.module_state.get_proc_address_cache.insert(
+            name_key,
+            crate::GetProcAddressCacheEntry {
+                name: proc_name.to_owned().into(),
+                module_handle,
+                address,
+                hit_count: 1,
+            },
+        );
+        return Ok(address);
+    }
+
+    // Dynamic resolution for any `BuiltinOnly` fake module handle whose export
+    // is implemented on the host: intern through the session's import resolver
+    // so `LoadLibrary` + `GetProcAddress` works for every soft-dispatched DLL
+    // without duplicating entries into `PREPLANTED_SOFT_APIS`.
+    if let Some(builtin_lib) = builtin_library_for_fake_handle(module_handle)
+        && crate::is_winapi_implemented(builtin_lib, proc_name)
+        && let Some(mut resolver) = state.module_state.import_resolver.clone()
+    {
+        let address = resolver.resolve(builtin_lib, proc_name, 0)?;
         state.module_state.get_proc_address_cache.insert(
             name_key,
             crate::GetProcAddressCacheEntry {

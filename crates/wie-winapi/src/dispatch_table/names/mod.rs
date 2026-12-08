@@ -24,8 +24,8 @@ pub fn resolve_winapi_id(library: &str, name: &str) -> Option<WinApiId> {
     None
 }
 
-/// The builtin DLLs whose exports Windows moved into `kernelbase.dll`, in the
-/// order they are searched.
+/// The builtin DLLs whose exports Windows moved into `kernelbase.dll` and the
+/// `api-ms-win-*` / `ext-ms-win-*` virtual API sets, in search order.
 const KERNELBASE_BUILTINS: &[&str] = &[
     "kernel32.dll",
     "advapi32.dll",
@@ -34,21 +34,41 @@ const KERNELBASE_BUILTINS: &[&str] = &[
     "ntdll.dll",
 ];
 
+/// Extended search order for `api-ms-win-*` / `ext-ms-win-*` sets that also
+/// forward into `user32.dll` (e.g. `api-ms-win-ntuser-*`, `ext-ms-win-ntuser-*`).
+const API_SET_BUILTINS: &[&str] = &[
+    "kernel32.dll",
+    "advapi32.dll",
+    "version.dll",
+    "shlwapi.dll",
+    "ntdll.dll",
+    "user32.dll",
+];
+
+fn is_host_api_set(lower: &str) -> bool {
+    (lower.starts_with("api-ms-win-") || lower.starts_with("ext-ms-win-"))
+        && !crate::crt::is_ucrt_library(lower)
+        && crate::dll_loader::crt_alias_target(lower).is_none()
+}
+
 /// The builtin library that serves `library!name`.
 ///
-/// `kernelbase.dll` has no handlers of its own, but Wine's PE DLLs import it
-/// directly. Its exports go to the first of [`KERNELBASE_BUILTINS`] that
-/// implements the name; one that none implements stays on `kernelbase.dll`, so
-/// the stop names the import the guest asked for. Any other library is
-/// returned unchanged.
+/// `kernelbase.dll` and non-guest `api-ms-win-*` / `ext-ms-win-*` sets have no
+/// handlers of their own, but modern binaries and Wine's PE DLLs import them
+/// directly. Their exports go to the first builtin that implements the name;
+/// one that none implements stays on `library`, so the stop names the import
+/// the guest asked for. Any other library is returned unchanged.
 #[must_use]
 pub fn builtin_export_library<'a>(library: &'a str, name: &str) -> &'a str {
-    if !(library.eq_ignore_ascii_case("kernelbase.dll")
-        || library.eq_ignore_ascii_case("kernelbase"))
-    {
+    let lower = library.to_ascii_lowercase();
+    let candidates: &[&str] = if lower == "kernelbase.dll" || lower == "kernelbase" {
+        KERNELBASE_BUILTINS
+    } else if is_host_api_set(&lower) {
+        API_SET_BUILTINS
+    } else {
         return library;
-    }
-    KERNELBASE_BUILTINS
+    };
+    candidates
         .iter()
         .copied()
         .find(|builtin| is_winapi_implemented(builtin, name))
@@ -104,9 +124,29 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "opengl32.dll"
             | "winhttp.dll"
             | "dinput8.dll"
+            | "iphlpapi.dll"
+            | "nsi.dll"
+            | "icmp.dll"
+            | "dnsapi.dll"
+            | "secur32.dll"
+            | "sspicli.dll"
+            | "schannel.dll"
+            | "netapi32.dll"
+            | "bcrypt.dll"
+            | "bcryptprimitives.dll"
+            | "avrt.dll"
+            | "mmdevapi.dll"
+            | "audioses.dll"
+            | "dsound.dll"
+            | "winspool.drv"
+            | "winspool.dll"
+            | "wlanapi.dll"
+            | "bluetoothapis.dll"
+            | "winscard.dll"
+            | "odbc32.dll"
     ) || lower.starts_with("libwinpthread")
         || lower.starts_with("libstdc++")
-        || (lower.starts_with("api-ms-win-") && !crate::crt::is_ucrt_library(lower))
+        || is_host_api_set(lower)
 }
 
 /// How WIE resolves a DLL under the hybrid boundary: native PE code inside the
@@ -154,8 +194,6 @@ pub fn is_hybrid_user_mode_library(library: &str) -> bool {
             | "msimg32.dll"
             | "hid.dll"
             | "cabinet.dll"
-            | "bcrypt.dll"
-            | "bcryptprimitives.dll"
             | "dwmapi.dll"
             | "shcore.dll"
             | "shlwapi.dll"
@@ -179,7 +217,11 @@ fn normalize_override_key(raw: &str) -> String {
         .rsplit_once(['\\', '/'])
         .map_or(trimmed, |(_, name)| name);
     let mut lower = base.to_ascii_lowercase();
-    if lower != "*" && !lower.is_empty() && !lower.ends_with(".dll") {
+    let has_pe_ext = lower.ends_with(".dll")
+        || lower.ends_with(".ocx")
+        || lower.ends_with(".drv")
+        || lower.ends_with(".cpl");
+    if lower != "*" && !lower.is_empty() && !has_pe_ext {
         lower.push_str(".dll");
     }
     lower
@@ -305,6 +347,18 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "ntdll.dll" => crate::ntdll::is_export(n),
         "opengl32.dll" => crate::opengl32::is_export(n),
         "dinput8.dll" => crate::dinput::EXPORTS.contains(&n),
+        "iphlpapi.dll" | "nsi.dll" | "icmp.dll" => crate::iphlpapi::EXPORTS.contains(&n),
+        "dnsapi.dll" => crate::dnsapi::EXPORTS.contains(&n),
+        "secur32.dll" | "sspicli.dll" | "schannel.dll" => crate::secur32::EXPORTS.contains(&n),
+        "netapi32.dll" => crate::netapi32::EXPORTS.contains(&n),
+        "bcrypt.dll" | "bcryptprimitives.dll" => crate::bcrypt::EXPORTS.contains(&n),
+        "avrt.dll" | "mmdevapi.dll" | "audioses.dll" | "dsound.dll" => {
+            crate::audio::EXPORTS.contains(&n)
+        }
+        "winspool.drv" | "winspool.dll" => crate::winspool::EXPORTS.contains(&n),
+        "wlanapi.dll" | "bluetoothapis.dll" | "winscard.dll" | "odbc32.dll" => {
+            crate::device_stubs::EXPORTS.contains(&n)
+        }
         _ => false,
     }
 }
@@ -332,6 +386,14 @@ pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
     ("setupapi.dll", crate::setupapi::EXPORTS),
     ("cfgmgr32.dll", crate::setupapi::EXPORTS),
     ("dinput8.dll", crate::dinput::EXPORTS),
+    ("iphlpapi.dll", crate::iphlpapi::EXPORTS),
+    ("dnsapi.dll", crate::dnsapi::EXPORTS),
+    ("secur32.dll", crate::secur32::EXPORTS),
+    ("netapi32.dll", crate::netapi32::EXPORTS),
+    ("bcrypt.dll", crate::bcrypt::EXPORTS),
+    ("avrt.dll", crate::audio::EXPORTS),
+    ("winspool.drv", crate::winspool::EXPORTS),
+    ("wlanapi.dll", crate::device_stubs::EXPORTS),
 ];
 
 #[cfg(test)]
@@ -664,8 +726,6 @@ mod tests {
             "hid.dll",
             "cabinet.dll",
             "version.dll",
-            "bcrypt.dll",
-            "bcryptprimitives.dll",
             "dwmapi.dll",
             "setupapi.dll",
             "SETUPAPI.DLL",
@@ -674,6 +734,23 @@ mod tests {
                 dll_load_policy_with_overrides(lib, &[]),
                 DllLoadPolicy::NativeThenBuiltin,
                 "{lib} must default to NativeThenBuiltin"
+            );
+        }
+        for lib in [
+            "bcrypt.dll",
+            "bcryptprimitives.dll",
+            "iphlpapi.dll",
+            "dnsapi.dll",
+            "secur32.dll",
+            "netapi32.dll",
+            "winspool.drv",
+            "mmdevapi.dll",
+            "dsound.dll",
+        ] {
+            assert_eq!(
+                dll_load_policy_with_overrides(lib, &[]),
+                DllLoadPolicy::BuiltinOnly,
+                "{lib} must default to BuiltinOnly"
             );
         }
     }

@@ -342,16 +342,24 @@ crate::soft_dispatch::soft_exports! {
     ("closesocket", handle_closesocket),
     ("connect", handle_connect),
     ("freeaddrinfo", handle_freeaddrinfo),
+    ("freeaddrinfow", handle_freeaddrinfo),
     ("getaddrinfo", handle_getaddrinfo),
+    ("getaddrinfow", handle_getaddrinfow),
     ("gethostbyname", handle_gethostbyname),
     ("getpeername", handle_getpeername),
     ("getsockname", handle_getsockname),
     ("getsockopt", handle_getsockopt),
+    ("htonl", handle_htonl),
     ("htons", handle_htons),
     ("inet_addr", handle_inet_addr),
     ("inet_ntoa", handle_inet_ntoa),
+    ("inet_ntop", handle_inet_ntop),
+    ("inet_pton", handle_inet_pton),
+    ("inetntopw", handle_inet_ntop_w),
+    ("inetptonw", handle_inet_pton_w),
     ("ioctlsocket", handle_ioctlsocket),
     ("listen", handle_listen),
+    ("ntohl", handle_htonl),
     ("ntohs", handle_ntohs),
     ("recv", handle_recv),
     ("select", handle_select),
@@ -360,9 +368,21 @@ crate::soft_dispatch::soft_exports! {
     ("shutdown", handle_shutdown),
     ("socket", handle_socket),
     ("wsacleanup", handle_wsacleanup),
+    ("wsacloseevent", handle_wsa_close_event),
+    ("wsacreateevent", handle_wsa_create_event),
+    ("wsaeventselect", handle_wsa_event_select),
     ("wsagetlasterror", handle_wsagetlasterror),
+    ("wsaioctl", handle_wsa_ioctl),
+    ("wsapoll", handle_wsa_poll),
+    ("wsarecv", handle_wsa_recv),
+    ("wsaresetevent", handle_wsa_reset_event),
+    ("wsasend", handle_wsa_send),
+    ("wsasetevent", handle_wsa_set_event),
     ("wsasetlasterror", handle_wsasetlasterror),
+    ("wsasocketa", handle_socket),
+    ("wsasocketw", handle_socket),
     ("wsastartup", handle_wsastartup),
+    ("wsawaitformultipleevents", handle_wsa_wait_for_multiple_events),
 }
 
 /// Dispatch a `WS2_32.dll` export by name (case-insensitive).
@@ -1246,4 +1266,382 @@ fn handle_htons(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 /// byte swap on the little-endian guest.
 fn handle_ntohs(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     handle_htons(ctx)
+}
+
+/// `u_long htonl(u_long hostlong)` / `ntohl`.
+fn handle_htonl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let host_long = low_u32(engine.read_rcx()?, "htonl hostlong")?;
+    finish(engine, u64::from(host_long.swap_bytes()))
+}
+
+/// `INT inet_pton(INT Family, PCSTR pszAddrString, PVOID pAddrBuf)`.
+fn handle_inet_pton(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let family = low_u32(engine.read_rcx()?, "inet_pton family")?;
+    let str_va = engine.read_rdx()?;
+    let out_va = engine.read_r8()?;
+    if str_va == 0 || out_va == 0 {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(engine, SOCKET_ERROR);
+    }
+    let text = read_ansi_string_from_cpu(engine, str_va, 128)?;
+    match family {
+        2 => {
+            if let Ok(v4) = text.parse::<Ipv4Addr>() {
+                engine.mem_write(out_va, &v4.octets())?;
+                finish(engine, 1)
+            } else {
+                finish(engine, 0)
+            }
+        }
+        23 => {
+            if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
+                engine.mem_write(out_va, &v6.octets())?;
+                finish(engine, 1)
+            } else {
+                finish(engine, 0)
+            }
+        }
+        _ => {
+            ctx.state.set_last_error(WSAEAFNOSUPPORT);
+            finish(engine, SOCKET_ERROR)
+        }
+    }
+}
+
+/// `INT InetPtonW(INT Family, PCWSTR pszAddrString, PVOID pAddrBuf)`.
+fn handle_inet_pton_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let family = low_u32(engine.read_rcx()?, "InetPtonW family")?;
+    let str_va = engine.read_rdx()?;
+    let out_va = engine.read_r8()?;
+    if str_va == 0 || out_va == 0 {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(engine, SOCKET_ERROR);
+    }
+    let text = crate::kernel32::read_wide_string_from_cpu(engine, str_va, 128)?;
+    match family {
+        2 => {
+            if let Ok(v4) = text.parse::<Ipv4Addr>() {
+                engine.mem_write(out_va, &v4.octets())?;
+                finish(engine, 1)
+            } else {
+                finish(engine, 0)
+            }
+        }
+        23 => {
+            if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
+                engine.mem_write(out_va, &v6.octets())?;
+                finish(engine, 1)
+            } else {
+                finish(engine, 0)
+            }
+        }
+        _ => {
+            ctx.state.set_last_error(WSAEAFNOSUPPORT);
+            finish(engine, SOCKET_ERROR)
+        }
+    }
+}
+
+/// `PCSTR inet_ntop(INT Family, const VOID *pAddr, PSTR pStringBuf, size_t StringBufSize)`.
+fn handle_inet_ntop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let family = low_u32(engine.read_rcx()?, "inet_ntop family")?;
+    let addr_va = engine.read_rdx()?;
+    let buf_va = engine.read_r8()?;
+    let buf_len = usize::try_from(engine.read_r9()?).unwrap_or(0);
+    if addr_va == 0 || buf_va == 0 {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(engine, 0);
+    }
+    let formatted = match family {
+        2 => {
+            let mut b = [0u8; 4];
+            engine.mem_read(addr_va, &mut b)?;
+            Ipv4Addr::from(b).to_string()
+        }
+        23 => {
+            let mut b = [0u8; 16];
+            engine.mem_read(addr_va, &mut b)?;
+            std::net::Ipv6Addr::from(b).to_string()
+        }
+        _ => {
+            ctx.state.set_last_error(WSAEAFNOSUPPORT);
+            return finish(engine, 0);
+        }
+    };
+    if buf_len <= formatted.len() {
+        ctx.state.set_last_error(WSAEINVAL);
+        return finish(engine, 0);
+    }
+    let mut bytes = formatted.into_bytes();
+    bytes.push(0);
+    engine.mem_write(buf_va, &bytes)?;
+    finish(engine, buf_va)
+}
+
+/// `PCWSTR InetNtopW(INT Family, const VOID *pAddr, PWSTR pStringBuf, size_t StringBufSize)`.
+fn handle_inet_ntop_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let family = low_u32(engine.read_rcx()?, "InetNtopW family")?;
+    let addr_va = engine.read_rdx()?;
+    let buf_va = engine.read_r8()?;
+    let buf_len = usize::try_from(engine.read_r9()?).unwrap_or(0);
+    if addr_va == 0 || buf_va == 0 {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(engine, 0);
+    }
+    let formatted = match family {
+        2 => {
+            let mut b = [0u8; 4];
+            engine.mem_read(addr_va, &mut b)?;
+            Ipv4Addr::from(b).to_string()
+        }
+        23 => {
+            let mut b = [0u8; 16];
+            engine.mem_read(addr_va, &mut b)?;
+            std::net::Ipv6Addr::from(b).to_string()
+        }
+        _ => {
+            ctx.state.set_last_error(WSAEAFNOSUPPORT);
+            return finish(engine, 0);
+        }
+    };
+    let units: Vec<u16> = formatted.encode_utf16().collect();
+    if buf_len <= units.len() {
+        ctx.state.set_last_error(WSAEINVAL);
+        return finish(engine, 0);
+    }
+    let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+    for u in units {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    engine.mem_write(buf_va, &bytes)?;
+    finish(engine, buf_va)
+}
+
+/// `INT GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const ADDRINFOW *pHints, PADDRINFOW *ppResult)`.
+fn handle_getaddrinfow(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let node_va = engine.read_rcx()?;
+    let service_va = engine.read_rdx()?;
+    let _hints = engine.read_r8()?;
+    let out_ptr = engine.read_r9()?;
+    if out_ptr == 0 {
+        return finish(engine, u64::from(WSAEFAULT));
+    }
+    let host = if node_va != 0 {
+        crate::kernel32::read_wide_string_from_cpu(engine, node_va, 512)?
+    } else {
+        "127.0.0.1".to_owned()
+    };
+    let port: u16 = if service_va != 0 {
+        crate::kernel32::read_wide_string_from_cpu(engine, service_va, 32)?
+            .parse()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return finish(engine, u64::from(WSAHOST_NOT_FOUND));
+    };
+    let Some(SocketAddr::V4(v4)) = addrs.into_iter().find(|a| a.is_ipv4()) else {
+        return finish(engine, u64::from(WSAHOST_NOT_FOUND));
+    };
+    // ADDRINFOW on x64 is 48 bytes + 16-byte sockaddr_in appended right after.
+    let block = ctx
+        .state
+        .heap_state
+        .heap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .alloc_coherent(engine, 64);
+    if block == 0 {
+        return finish(engine, u64::from(WSA_NOT_ENOUGH_MEMORY));
+    }
+    engine.mem_write(block, &[0u8; 64])?;
+    let sa_va = block + 48;
+    write_u32(engine, block + 4, u32::from(AF_INET))?;
+    write_u32(engine, block + 8, u32::try_from(SOCK_STREAM).unwrap_or(1))?;
+    write_u32(engine, block + 12, u32::try_from(IPPROTO_TCP).unwrap_or(6))?;
+    write_u64(engine, block + 16, SOCKADDR_IN_SIZE)?;
+    write_u64(engine, block + 32, sa_va)?;
+    write_u16(engine, sa_va, AF_INET)?;
+    write_u16(engine, sa_va + 2, v4.port().to_be())?;
+    engine.mem_write(sa_va + 4, &v4.ip().octets())?;
+    write_u64(engine, out_ptr, block)?;
+    finish(engine, 0)
+}
+
+/// `int WSAIoctl(...)` — handles `FIONBIO`; rejects unknown extension ioctls cleanly.
+fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let sock = ctx.engine.read_rcx()?;
+    let code = low_u32(ctx.engine.read_rdx()?, "WSAIoctl code")?;
+    let in_buf = ctx.engine.read_r8()?;
+    let out_bytes_ptr = arg(&mut *ctx.engine, 6)?;
+    if code == FIONBIO_32 || code == FIONBIO_64 {
+        if in_buf == 0 {
+            ctx.state.set_last_error(WSAEFAULT);
+            return finish(&mut *ctx.engine, SOCKET_ERROR);
+        }
+        let mode = read_u32(&mut *ctx.engine, in_buf)?;
+        if let Some(s) = ctx.state.ws2().sockets.get_mut(&sock) {
+            match s {
+                HostSocket::TcpStream(stream) => drop(stream.set_nonblocking(mode != 0)),
+                HostSocket::TcpListener(listener) => drop(listener.set_nonblocking(mode != 0)),
+                HostSocket::Unbound => {}
+            }
+            if out_bytes_ptr != 0 {
+                write_u32(&mut *ctx.engine, out_bytes_ptr, 0)?;
+            }
+            return finish(&mut *ctx.engine, 0);
+        }
+        ctx.state.set_last_error(WSAENOTSOCK);
+        return finish(&mut *ctx.engine, SOCKET_ERROR);
+    }
+    ctx.state.set_last_error(WSAEOPNOTSUPP);
+    finish(&mut *ctx.engine, SOCKET_ERROR)
+}
+
+/// `int WSAPoll(LPWSAPOLLFD fdArray, ULONG fds, INT timeout)` — clears `revents`
+/// and reports 0 ready descriptors cleanly.
+fn handle_wsa_poll(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let arr_va = engine.read_rcx()?;
+    let count = usize::try_from(low_u32(engine.read_rdx()?, "WSAPoll fds")?).unwrap_or(0);
+    if arr_va != 0 {
+        for i in 0..count.min(FD_SETSIZE) {
+            // WSAPOLLFD on x64: fd (8), events (2), revents (2), pad (4) = 16 bytes
+            write_u16(engine, arr_va + (i as u64) * 16 + 10, 0)?;
+        }
+    }
+    finish(engine, 0)
+}
+
+/// `int WSASend(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount, LPDWORD lpNumberOfBytesSent, ...)`
+fn handle_wsa_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let sock = ctx.engine.read_rcx()?;
+    let bufs_va = ctx.engine.read_rdx()?;
+    let count = usize::try_from(low_u32(ctx.engine.read_r8()?, "WSASend count")?).unwrap_or(0);
+    let sent_out = ctx.engine.read_r9()?;
+    if bufs_va == 0 {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(&mut *ctx.engine, SOCKET_ERROR);
+    }
+    let mut total_sent: u32 = 0;
+    for i in 0..count.min(64) {
+        let entry = bufs_va + (i as u64) * 16;
+        let len = usize::try_from(read_u32(&mut *ctx.engine, entry)?).unwrap_or(0);
+        let ptr = read_u64(&mut *ctx.engine, entry + 8)?;
+        if len == 0 {
+            continue;
+        }
+        let mut data = vec![0u8; len.min(MAX_IO_COPY)];
+        ctx.engine.mem_read(ptr, &mut data)?;
+        let Some(host_sock) = ctx.state.ws2().sockets.get_mut(&sock) else {
+            ctx.state.set_last_error(WSAENOTSOCK);
+            return finish(&mut *ctx.engine, SOCKET_ERROR);
+        };
+        let HostSocket::TcpStream(stream) = host_sock else {
+            ctx.state.set_last_error(WSAENOTCONN);
+            return finish(&mut *ctx.engine, SOCKET_ERROR);
+        };
+        match stream.write(&data) {
+            Ok(n) => total_sent = total_sent.saturating_add(u32::try_from(n).unwrap_or(0)),
+            Err(_) => {
+                ctx.state.set_last_error(WSAECONNRESET);
+                return finish(&mut *ctx.engine, SOCKET_ERROR);
+            }
+        }
+    }
+    if sent_out != 0 {
+        write_u32(&mut *ctx.engine, sent_out, total_sent)?;
+    }
+    finish(&mut *ctx.engine, 0)
+}
+
+/// `int WSARecv(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount, LPDWORD lpNumberOfBytesRecvd, ...)`
+fn handle_wsa_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let sock = ctx.engine.read_rcx()?;
+    let bufs_va = ctx.engine.read_rdx()?;
+    let count = usize::try_from(low_u32(ctx.engine.read_r8()?, "WSARecv count")?).unwrap_or(0);
+    let recvd_out = ctx.engine.read_r9()?;
+    if bufs_va == 0 || count == 0 {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(&mut *ctx.engine, SOCKET_ERROR);
+    }
+    let len = usize::try_from(read_u32(&mut *ctx.engine, bufs_va)?).unwrap_or(0);
+    let ptr = read_u64(&mut *ctx.engine, bufs_va + 8)?;
+    let mut buf = vec![0u8; len.min(MAX_IO_COPY)];
+    let n = {
+        let Some(host_sock) = ctx.state.ws2().sockets.get_mut(&sock) else {
+            ctx.state.set_last_error(WSAENOTSOCK);
+            return finish(&mut *ctx.engine, SOCKET_ERROR);
+        };
+        let HostSocket::TcpStream(stream) = host_sock else {
+            ctx.state.set_last_error(WSAENOTCONN);
+            return finish(&mut *ctx.engine, SOCKET_ERROR);
+        };
+        match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                ctx.state.set_last_error(WSAEWOULDBLOCK);
+                return finish(&mut *ctx.engine, SOCKET_ERROR);
+            }
+            Err(_) => {
+                ctx.state.set_last_error(WSAECONNRESET);
+                return finish(&mut *ctx.engine, SOCKET_ERROR);
+            }
+        }
+    };
+    if n > 0 && ptr != 0 {
+        ctx.engine.mem_write(ptr, &buf[..n])?;
+    }
+    if recvd_out != 0 {
+        write_u32(&mut *ctx.engine, recvd_out, u32::try_from(n).unwrap_or(0))?;
+    }
+    finish(&mut *ctx.engine, 0)
+}
+
+fn handle_wsa_create_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let (handle, _) = ctx.state.kernel.sync.register_event(true, false);
+    finish(&mut *ctx.engine, handle)
+}
+
+fn handle_wsa_close_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let ok = ctx.state.kernel.sync.remove_object(handle);
+    finish(&mut *ctx.engine, u64::from(ok))
+}
+
+fn handle_wsa_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let ok = ctx.state.kernel.sync.signal_event(handle);
+    finish(&mut *ctx.engine, u64::from(ok))
+}
+
+fn handle_wsa_reset_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let ok = match ctx.state.kernel.sync.object(handle) {
+        Some(crate::sync_obj::KernelObject::Event(ev)) => {
+            ev.reset();
+            true
+        }
+        _ => false,
+    };
+    finish(&mut *ctx.engine, u64::from(ok))
+}
+
+fn handle_wsa_event_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish(&mut *ctx.engine, 0)
+}
+
+fn handle_wsa_wait_for_multiple_events(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    // WAIT_TIMEOUT (0x102) when non-blocking wait has no signaled event.
+    finish(&mut *ctx.engine, 0x102)
 }

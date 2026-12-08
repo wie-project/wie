@@ -371,19 +371,40 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
     })
 }
 
-/// Map the CRT API-sets, which have no file of their own, to `ucrtbase.dll`.
+/// Map API-sets and debug aliases that have no file of their own to the
+/// concrete guest DLL that exports them.
 pub(crate) fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
     if normalized_name == "ucrtbase.dll" {
         return None;
     }
     if normalized_name.starts_with("api-ms-win-crt-") || normalized_name == "ucrtbased.dll" {
-        Some("ucrtbase.dll")
-    } else {
-        None
+        return Some("ucrtbase.dll");
     }
+    if normalized_name.starts_with("api-ms-win-core-com-") {
+        return Some("combase.dll");
+    }
+    if normalized_name.starts_with("api-ms-win-shcore-") {
+        return Some("shcore.dll");
+    }
+    if normalized_name.starts_with("api-ms-win-shell-") {
+        return Some("shell32.dll");
+    }
+    if normalized_name.starts_with("api-ms-win-core-shlwapi-")
+        || normalized_name.starts_with("api-ms-win-downlevel-shlwapi-")
+    {
+        return Some("shlwapi.dll");
+    }
+    if normalized_name.starts_with("api-ms-win-downlevel-ole32-") {
+        return Some("ole32.dll");
+    }
+    if normalized_name.starts_with("api-ms-win-downlevel-version-") {
+        return Some("version.dll");
+    }
+    None
 }
 
-/// Normalize a DLL name: strip path, lowercase, ensure .dll extension.
+/// Normalize a DLL name: strip path, lowercase, ensure `.dll` extension unless
+/// it already carries another PE module extension (`.ocx`, `.drv`, `.cpl`).
 pub(crate) fn normalize_dll_name(name: &str) -> String {
     let clean = name.trim().trim_matches('"');
     let basename = clean
@@ -391,13 +412,15 @@ pub(crate) fn normalize_dll_name(name: &str) -> String {
         .next()
         .unwrap_or(clean)
         .to_ascii_lowercase();
-    let is_dll = std::path::Path::new(&basename)
+    let has_pe_ext = std::path::Path::new(&basename)
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
-    let is_ocx = std::path::Path::new(&basename)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ocx"));
-    if !is_dll && !is_ocx {
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("dll")
+                || ext.eq_ignore_ascii_case("ocx")
+                || ext.eq_ignore_ascii_case("drv")
+                || ext.eq_ignore_ascii_case("cpl")
+        });
+    if !has_pe_ext {
         format!("{basename}.dll")
     } else {
         basename
