@@ -19,6 +19,7 @@ The crate is empty on targets other than macOS.
 | --- | --- |
 | `device` | `Device` and the capability queries draw validation needs |
 | `command` | `CommandQueue`, `CommandBuffer`, `FramesInFlight`, `FrameSlot` |
+| `sync` | `SharedEvent`, GPU-timeline signals and waits |
 | `buffer` | `Buffer`, shared or private storage, checked copies |
 | `texture` | `Texture`, `PixelFormat`, `TextureDescriptor`, `TextureUsage` |
 | `iosurface` | `IoSurface` and `texture_from`, the only path to a presented frame |
@@ -182,6 +183,11 @@ synchronises a CPU write against a GPU read.
   `Texture::replace_region` are plain copies into unified memory. Writing a
   resource a committed command buffer still reads is a data race; only wait on
   `CommittedCommandBuffer::wait_until_completed` (or pace frames) first.
+* **Event values nothing reaches.** A `CommandBuffer::encode_wait_for_event` on a
+  value no submission signals holds the GPU at that point until the command
+  buffer is cancelled, and `CommandBuffer::encode_signal_event` orders work
+  without by itself making earlier writes visible to another queue. Choosing the
+  values and pairing them is the caller's job.
 * **Multisampled resolve and memoryless contents.** A memoryless attachment is
   undefined outside its pass, and an MSAA attachment keeps whatever the pass left
   in it: this crate has no resolve encoder.
@@ -192,10 +198,11 @@ Exactly one public item is `unsafe`: `render::IndexRange::from_raw`, which state
 a vertex range for index data the CPU cannot read, and carries the `# Safety`
 section that says what the caller promises. Everything else is safe, and every
 `unsafe` block is internal with an `#[expect(unsafe_code, reason = …)]` plus a
-`// SAFETY:` note naming the invariant the checks above establish. `Buffer`, `Texture` and
-`IoSurface` carry `unsafe impl Send`/`Sync` because `objc2-metal` does not
-provide them for `MTLResource`; each impl cites Apple's thread-safety
-documentation and states which synchronisation is *not* part of the guarantee.
+`// SAFETY:` note naming the invariant the checks above establish. `Buffer`, `Texture`
+and `IoSurface` carry `unsafe impl Send`/`Sync` because `objc2-metal` does not
+provide them for `MTLResource`, and `SharedEvent` for the same reason on
+`MTLSharedEvent`; each impl cites Apple's thread-safety documentation and states
+which synchronisation is *not* part of the guarantee.
 
 ## Tests
 

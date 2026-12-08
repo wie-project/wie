@@ -229,6 +229,19 @@ impl CommandBuffer {
         Ok(EncoderGuard { buffer: self })
     }
 
+    /// Reject a command Metal documents as recordable only while the buffer has
+    /// no current encoder.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] carrying `what` when an encoder is open.
+    pub(crate) fn check_no_open_encoder(&self, what: &'static str) -> Result<()> {
+        if self.encoder_open.get() {
+            return Err(Error::InvalidArgument(what));
+        }
+        Ok(())
+    }
+
     /// Commit the recorded work to the GPU. Consuming `self` is what makes
     /// encoding after commit impossible.
     pub fn commit(self) -> CommittedCommandBuffer {
@@ -256,9 +269,10 @@ impl Drop for EncoderGuard<'_> {
 }
 
 impl CommittedCommandBuffer {
-    /// Block until the GPU has finished this buffer.
-    pub fn wait_until_completed(&self) {
+    /// Block until the GPU has finished this buffer, and report how it finished.
+    pub fn wait_until_completed(&self) -> CompletionStatus {
         self.raw.waitUntilCompleted();
+        self.status()
     }
 
     /// Where the buffer is now.

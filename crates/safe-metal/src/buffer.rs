@@ -36,11 +36,15 @@ pub enum StorageMode {
 }
 
 impl StorageMode {
-    fn resource_options(self) -> MTLResourceOptions {
+    pub(crate) fn to_resource_options(self) -> MTLResourceOptions {
         match self {
             Self::Shared => MTLResourceOptions::StorageModeShared,
             Self::Private => MTLResourceOptions::StorageModePrivate,
         }
+    }
+
+    fn resource_options(self) -> MTLResourceOptions {
+        self.to_resource_options()
     }
 }
 
@@ -110,6 +114,11 @@ impl Buffer {
         Ok(Self { raw, len })
     }
 
+    /// Wrap an already-allocated `MTLBuffer` (e.g. sub-allocated from a `Heap`).
+    pub(crate) fn from_raw(raw: Retained<ProtocolObject<dyn MTLBuffer>>, len: u64) -> Self {
+        Self { raw, len }
+    }
+
     /// The underlying Metal object, for sibling modules.
     pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.raw
@@ -135,10 +144,7 @@ impl Buffer {
     /// Writing a range a committed command buffer still reads is a GPU-side data
     /// race this type cannot detect; see the module docs.
     pub fn write<T: bytemuck::Pod>(&self, offset: u64, data: &[T]) -> Result<()> {
-        let bytes = bytemuck::cast_slice(data);
-        self.check_cpu_visible()?;
-        check_range("buffer write", offset, bytes_len(bytes)?, self.len)?;
-        copy_in(&self.raw, offset, bytes)
+        self.write_bytes(offset, bytemuck::cast_slice(data))
     }
 
     /// Copy the buffer's bytes at `offset` into `out`.
@@ -151,10 +157,48 @@ impl Buffer {
     /// the GPU has produced so far, on top of the hazard in the module docs:
     /// only read after [`crate::command::FramesInFlight`] says the work landed.
     pub fn read<T: bytemuck::Pod>(&self, offset: u64, out: &mut [T]) -> Result<()> {
-        let bytes = bytemuck::cast_slice_mut(out);
+        self.read_bytes(offset, bytemuck::cast_slice_mut(out))
+    }
+
+    /// Copy `src` into the buffer at byte `offset`.
+    ///
+    /// The byte-level form of [`Buffer::write`], for data that is not
+    /// `bytemuck::Pod`. Needs [`StorageMode::Shared`]; a `Private` buffer
+    /// returns [`Error::InvalidArgument`]. The same GPU-side hazard applies.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfBounds`] when `offset + src.len()` leaves the buffer.
+    pub fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<()> {
         self.check_cpu_visible()?;
-        check_range("buffer read", offset, bytes_len(bytes)?, self.len)?;
-        copy_out(&self.raw, offset, bytes)
+        check_range("buffer write", offset, bytes_len(src)?, self.len)?;
+        copy_in(&self.raw, offset, src)
+    }
+
+    /// Copy the buffer's bytes at `offset` into `dst`.
+    ///
+    /// The byte-level form of [`Buffer::read`], for data that is not
+    /// `bytemuck::Pod`. Needs [`StorageMode::Shared`]; a `Private` buffer
+    /// returns [`Error::InvalidArgument`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfBounds`] when `offset + dst.len()` leaves the buffer.
+    pub fn read_bytes(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        self.check_cpu_visible()?;
+        check_range("buffer read", offset, bytes_len(dst)?, self.len)?;
+        copy_out(&self.raw, offset, dst)
+    }
+
+    /// The GPU virtual address Metal currently maps this buffer at
+    /// (`gpuAddress`).
+    ///
+    /// Stable for the buffer's lifetime and usable as a shader's
+    /// `device`-pointer argument; it belongs to the GPU's address space, so a
+    /// CPU dereference of it is undefined. Requires macOS 15 or later, where
+    /// Metal added the query.
+    pub fn gpu_address(&self) -> u64 {
+        self.raw.gpuAddress()
     }
 
     /// Set the debug label Metal shows in a GPU capture.
@@ -402,6 +446,67 @@ mod tests {
             Buffer::with_data(&device, &empty, StorageMode::Shared),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn byte_copies_round_trip_and_check_bounds() {
+        let Some(device) = device() else {
+            return;
+        };
+        let buffer = Buffer::new(&device, 8, StorageMode::Shared).unwrap();
+        // An unaligned, partial write: the byte form has no alignment rule.
+        buffer.write_bytes(3, &[9, 8, 7]).unwrap();
+        let mut back = [0u8; 8];
+        buffer.read_bytes(0, &mut back).unwrap();
+        assert_eq!(back, [0, 0, 0, 9, 8, 7, 0, 0]);
+
+        assert!(matches!(
+            buffer.write_bytes(6, &[1, 2, 3]),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            buffer.read_bytes(7, &mut [0u8; 2]),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            buffer.write_bytes(u64::MAX, &[0u8]),
+            Err(Error::OutOfBounds { .. })
+        ));
+
+        let private = Buffer::new(&device, 8, StorageMode::Private).unwrap();
+        assert!(matches!(
+            err(private.write_bytes(0, &[1])),
+            Error::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            err(private.read_bytes(0, &mut [0u8; 1])),
+            Error::InvalidArgument(_)
+        ));
+    }
+
+    #[test]
+    fn gpu_address_is_unique_and_stable() {
+        let Some(device) = device() else {
+            return;
+        };
+        let buffer = Buffer::new(&device, 256, StorageMode::Shared).unwrap();
+        let address = buffer.gpu_address();
+        assert_ne!(address, 0, "Metal reported no GPU address");
+        assert!(
+            address.is_multiple_of(4),
+            "GPU address {address} is not even four-byte aligned"
+        );
+        assert_eq!(
+            address,
+            buffer.gpu_address(),
+            "the GPU address changed between calls"
+        );
+        let other = Buffer::new(&device, 256, StorageMode::Shared).unwrap();
+        assert_ne!(
+            address,
+            other.gpu_address(),
+            "two live buffers reported one GPU address"
+        );
     }
 
     #[test]

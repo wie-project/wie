@@ -457,11 +457,14 @@ impl Texture {
     ///
     /// Whatever [`TextureDescriptor::validate`] reports, or
     /// [`Error::Creation`] when Metal refuses the descriptor anyway.
+    /// Build a validated `MTLTextureDescriptor` for sibling modules (such as `heap`).
     #[expect(
         unsafe_code,
         reason = "MTLTextureDescriptor's dimension setters are unsafe in objc2-metal; the values they receive are validated above"
     )]
-    pub fn new(device: &Device, desc: &TextureDescriptor) -> Result<Self> {
+    pub(crate) fn build_mtl_descriptor(
+        desc: &TextureDescriptor,
+    ) -> Result<Retained<MTLTextureDescriptor>> {
         desc.validate()?;
         let raw_desc = MTLTextureDescriptor::new();
         raw_desc.setTextureType(texture_type(desc.sample_count));
@@ -470,28 +473,40 @@ impl Texture {
         raw_desc.setUsage(desc.usage.to_mtl());
         // SAFETY: `validate` bounded all four values to what Metal documents:
         // dimensions 1..=16384, mip levels <= floor(log2(max(width, height)))+1,
-        // a sample count in {1, 2, 4, 8}. The setters are unsafe only because
-        // Metal trusts the numbers unchecked.
+        // a sample count in {1, 2, 4, 8}.
         unsafe {
             raw_desc.setWidth(ns(desc.width)?);
             raw_desc.setHeight(ns(desc.height)?);
             raw_desc.setMipmapLevelCount(ns(desc.mip_levels)?);
             raw_desc.setSampleCount(ns(desc.sample_count)?);
         }
+        Ok(raw_desc)
+    }
+
+    /// Wrap an already-created `MTLTexture` whose properties match `desc`.
+    pub(crate) fn wrap_from_desc(
+        raw: Retained<ProtocolObject<dyn MTLTexture>>,
+        desc: &TextureDescriptor,
+    ) -> Self {
+        Self::wrap(
+            raw,
+            desc.width,
+            desc.height,
+            desc.format,
+            desc.mip_levels,
+            desc.storage,
+            desc.sample_count,
+            desc.usage,
+        )
+    }
+
+    pub fn new(device: &Device, desc: &TextureDescriptor) -> Result<Self> {
+        let raw_desc = Self::build_mtl_descriptor(desc)?;
         let raw = device
             .raw()
             .newTextureWithDescriptor(&raw_desc)
             .ok_or(Error::Creation("texture"))?;
-        Ok(Self {
-            raw,
-            width: desc.width,
-            height: desc.height,
-            format: desc.format,
-            mip_levels: desc.mip_levels,
-            storage: desc.storage,
-            sample_count: desc.sample_count,
-            usage: desc.usage,
-        })
+        Ok(Self::wrap_from_desc(raw, desc))
     }
 
     /// Take ownership of an already-created Metal texture, caching what bounds
@@ -570,6 +585,41 @@ impl Texture {
     /// mismatch by aborting the process.
     pub fn usage(&self) -> TextureUsage {
         self.usage
+    }
+
+    /// A second view of this texture's storage, read through `pixel_format`.
+    ///
+    /// The view shares the same memory, mip levels, sample count and usage; only
+    /// the format the GPU decodes it with changes, which is what lets one
+    /// allocation be sampled as, say, `Rgba8Unorm` and rendered as
+    /// `Bgra8Unorm`. Metal only takes a view from a texture that was created
+    /// with [`TextureUsage::PIXEL_FORMAT_VIEW`], which is checked here.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the texture was not created with
+    /// `PIXEL_FORMAT_VIEW` usage, and [`Error::Creation`] when Metal rejects the
+    /// pair as incompatible.
+    pub fn new_texture_view(&self, pixel_format: PixelFormat) -> Result<Self> {
+        if !self.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW) {
+            return Err(Error::InvalidArgument(
+                "texture was not created with PIXEL_FORMAT_VIEW usage",
+            ));
+        }
+        let raw = self
+            .raw
+            .newTextureViewWithPixelFormat(pixel_format.to_mtl())
+            .ok_or(Error::Creation("texture view"))?;
+        Ok(Self::wrap(
+            raw,
+            self.width,
+            self.height,
+            pixel_format,
+            self.mip_levels,
+            self.storage,
+            self.sample_count,
+            self.usage,
+        ))
     }
 
     /// Whether the CPU can read and write this texture.
@@ -1184,6 +1234,45 @@ mod tests {
             texture.get_bytes(0, 0, 0, 0, 4, &mut [0; 64], 16),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn texture_view_shares_the_source_storage() {
+        let Some(device) = device() else {
+            return;
+        };
+        let plain = Texture::new(
+            &device,
+            &TextureDescriptor::new(4, 4, PixelFormat::Bgra8Unorm),
+        )
+        .expect("shared BGRA8 texture");
+        assert!(matches!(
+            plain.new_texture_view(PixelFormat::Rgba8Unorm),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let viewable = Texture::new(
+            &device,
+            &TextureDescriptor::new(4, 4, PixelFormat::Bgra8Unorm)
+                .with_usage(TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW),
+        )
+        .expect("a texture views are allowed from");
+        let view = viewable
+            .new_texture_view(PixelFormat::Rgba8Unorm)
+            .expect("an RGBA8 view of a BGRA8 texture");
+        assert_eq!(view.pixel_format(), PixelFormat::Rgba8Unorm);
+        assert_eq!((view.width(), view.height()), (4, 4));
+        assert_eq!(view.storage_mode(), StorageMode::Shared);
+
+        // One allocation: the bytes uploaded through the source are what the
+        // view reads back.
+        viewable
+            .replace_region(0, 0, 0, 1, 1, &[1, 2, 3, 4], 4)
+            .expect("upload through the source");
+        let mut back = [0u8; 4];
+        view.get_bytes(0, 0, 0, 1, 1, &mut back, 4)
+            .expect("read through the view");
+        assert_eq!(back, [1, 2, 3, 4], "the view does not share the storage");
     }
 
     #[test]
