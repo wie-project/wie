@@ -87,6 +87,10 @@ impl RegistryState {
             seed_user_shell_folders(&mut self.values);
             self.persist(Some(root));
         }
+        if !self.values.contains_key(NT_CURRENT_VERSION) {
+            seed_system_metadata(&mut self.values);
+            self.persist(Some(root));
+        }
     }
 
     /// Create or overwrite one value under `path`.
@@ -219,6 +223,16 @@ const PROFILE_FOLDERS: &[(&str, &str)] = &[
     ("Templates", r"C:\Users\WIE\Templates"),
 ];
 
+/// `REG_DWORD` (winnt.h).
+const REG_DWORD: u32 = 4;
+
+/// Standard Windows NT version key read by installers, `wbemprox`, `msi`, and
+/// runtime OS probes.
+const NT_CURRENT_VERSION: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
+/// Standard CPU description key read by WMI (`wbemprox`) and sysinfo crates.
+const CPU_DESCRIPTION_KEY: &str = r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+
 /// Install [`PROFILE_FOLDERS`] under [`USER_SHELL_FOLDERS`].
 fn seed_user_shell_folders(values: &mut HashMap<String, Vec<RegistryValue>>) {
     let entry = values.entry(USER_SHELL_FOLDERS.to_owned()).or_default();
@@ -227,6 +241,38 @@ fn seed_user_shell_folders(values: &mut HashMap<String, Vec<RegistryValue>>) {
         data.extend_from_slice(&0_u16.to_le_bytes());
         entry.push(RegistryValue::new((*name).to_owned(), REG_SZ, data));
     }
+}
+
+fn reg_sz(name: &str, text: &str) -> RegistryValue {
+    let mut data: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    data.extend_from_slice(&0_u16.to_le_bytes());
+    RegistryValue::new(name.to_owned(), REG_SZ, data)
+}
+
+fn reg_dword(name: &str, value: u32) -> RegistryValue {
+    RegistryValue::new(name.to_owned(), REG_DWORD, value.to_le_bytes().to_vec())
+}
+
+/// Seed baseline `HKLM` OS version and CPU description keys for installers and WMI.
+fn seed_system_metadata(values: &mut HashMap<String, Vec<RegistryValue>>) {
+    let cv = values.entry(NT_CURRENT_VERSION.to_owned()).or_default();
+    cv.push(reg_sz("ProductName", "Windows 10 Pro"));
+    cv.push(reg_sz("CurrentVersion", "6.3"));
+    cv.push(reg_sz("CurrentBuild", "19045"));
+    cv.push(reg_sz("CurrentBuildNumber", "19045"));
+    cv.push(reg_sz("EditionID", "Professional"));
+    cv.push(reg_sz("SystemRoot", r"C:\Windows"));
+    cv.push(reg_dword("CurrentMajorVersionNumber", 10));
+    cv.push(reg_dword("CurrentMinorVersionNumber", 0));
+
+    let cpu = values.entry(CPU_DESCRIPTION_KEY.to_owned()).or_default();
+    cpu.push(reg_sz("ProcessorNameString", "WIE Virtual x86-64 CPU"));
+    cpu.push(reg_sz(
+        "Identifier",
+        "Intel64 Family 6 Model 158 Stepping 10",
+    ));
+    cpu.push(reg_sz("VendorIdentifier", "GenuineIntel"));
+    cpu.push(reg_dword("~MHz", 3200));
 }
 
 /// 8-byte magic: `WIE` + `HKCV` + version `1`.
