@@ -96,6 +96,7 @@ check_deps() {
     "wie-runtime -> wie-cpu"
     "wie-runtime -> wie-pe"
     "wie-runtime -> wie-winapi"
+    "wie-winapi -> wie-clr"
     "wie-winapi -> wie-cpu"
     "wie-winapi -> wie-pe"
     "wie-winapi -> safe-metal"

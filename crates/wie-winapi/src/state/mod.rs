@@ -209,6 +209,9 @@ pub enum DllId {
     Mf,
     /// Vulkan 1.x runtime backed by `safe-metal` + `naga` (`vulkan-1.dll`, `winevulkan.dll`).
     Vulkan,
+    /// CLR hosting: runtime version, host objects and the `fusion` cache view
+    /// (`mscoree.dll`, `mscorwks.dll`, `clr.dll`, `fusion.dll`).
+    Clr,
 }
 
 impl DllId {
@@ -292,6 +295,7 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::XAudio2 => (32, "xaudio2"),
         DllId::Mf => (33, "mf"),
         DllId::Vulkan => (34, "vulkan"),
+        DllId::Clr => (35, "clr"),
     }
 }
 
@@ -915,6 +919,11 @@ impl WinApiState {
     pub fn vulkan(&mut self) -> &mut crate::vulkan::VulkanState {
         self.dll_states
             .get_or_init::<crate::vulkan::VulkanState>(DllId::Vulkan)
+    }
+
+    /// Mutable access to CLR hosting state (`mscoree.dll`, `fusion.dll`).
+    pub fn clr(&mut self) -> &mut crate::clr::ClrState {
+        self.dll_states.get_or_init::<crate::clr::ClrState>(DllId::Clr)
     }
 
     /// Mutable access to DirectComposition visual tree state (`dcomp.dll`).

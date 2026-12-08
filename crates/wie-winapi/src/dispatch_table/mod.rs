@@ -110,6 +110,24 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // CLR HOSTING — `mscoree.dll` and the two runtime aliases it answers for
+    // (`mscorwks.dll` is the CLR 2 runtime, `clr.dll` the CLR 4 one; on Windows
+    // both forward into the shim, so all three names reach one module). Its
+    // `ICLR*` vtable slots arrive here too, because `fake_va` routes the whole
+    // extended-COM CLR window to `"mscoree.dll"`.
+    if (library.eq_ignore_ascii_case("mscoree.dll")
+        || library.eq_ignore_ascii_case("mscorwks.dll")
+        || library.eq_ignore_ascii_case("clr.dll"))
+        && let Some(r) = crate::clr::dispatch_mscoree(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // FUSION — assembly naming, the GAC and enumeration (`fusion.dll`).
+    if library.eq_ignore_ascii_case("fusion.dll")
+        && let Some(r) = crate::clr::dispatch_fusion(ctx, name)?
+    {
+        return Ok(r);
+    }
     // WIN32U — the NT syscall layer user32/gdi32 sit on. Wine's PE DLLs import
     // it directly; every export bridges onto the user32/gdi32 handler that
     // already implements the call, or answers as a traced stub.

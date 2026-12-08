@@ -232,6 +232,11 @@ fn dispatch_soft(
         // `win32u` is a bridge onto the same handlers, with its own export
         // census — the sweep has to reach it through its own entry point.
         "win32u.dll" => e(crate::win32u::dispatch(ctx, name)),
+        // The CLR hosting DLLs: one module behind three runtime aliases, plus
+        // `fusion` for assembly binding. The `ICLR*` vtable slots are not in
+        // any census (they are not exports), so only the export names arrive.
+        "mscoree.dll" | "mscorwks.dll" | "clr.dll" => e(crate::clr::dispatch_mscoree(ctx, name)),
+        "fusion.dll" => e(crate::clr::dispatch_fusion(ctx, name)),
         "winmm.dll" => e(crate::winmm::dispatch_winmm_extra(ctx, name)),
         "advapi32.dll" => e(crate::advapi32::dispatch_advapi32_extra(ctx, name)),
         "ws2_32.dll" => e(crate::ws2_32::dispatch_ws2(ctx, name)),

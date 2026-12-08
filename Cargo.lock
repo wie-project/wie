@@ -2925,6 +2925,7 @@ dependencies = [
  "strum",
  "thiserror 2.0.18",
  "tracing",
+ "wie-clr",
  "wie-cpu",
  "wie-pe",
  "zerocopy",

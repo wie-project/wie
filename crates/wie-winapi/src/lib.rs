@@ -26,6 +26,9 @@ pub mod bottle;
 )]
 mod capability;
 pub mod clipboard;
+// The .NET / CLR hosting DLLs (`mscoree.dll`, `mscorwks.dll`, `clr.dll`,
+// `fusion.dll`) backed by `wie-clr`.
+pub mod clr;
 pub mod color;
 pub mod console;
 pub mod crt;

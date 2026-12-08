@@ -26,6 +26,10 @@ memmap2 = "0.9"
 wie-cpu = { path = "../wie-cpu" }
 goblin.workspace = true
 wie-pe = { path = "../wie-pe" }
+# The ECMA-335 runtime behind the CLR hosting DLLs (`src/clr`): `mscoree.dll`
+# and `fusion.dll` host it, `wie-clr` never learns about them (it reaches the
+# Windows side through its own `HostBridge`, implemented in `src/clr/bridge.rs`).
+wie-clr = { path = "../wie-clr" }
 
 # WGSL → MSL translation for the D3D9 renderer (`src/gpu/d3d9/msl.rs`). naga is
 # a pure-Rust translator, so the host keeps its no-C-dependency property
