@@ -1,12 +1,12 @@
 # WIE
 
 [![Project status](https://img.shields.io/badge/status-experimental-orange?style=flat-square)](https://github.com/wie-project/wie)
-[![License](https://img.shields.io/github/license/wie-project/wie?style=flat-square)](LICENSE.txt)
+[![License](https://img.shields.io/github/license/wie-project/wie?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.97+-blue?style=flat-square)](https://www.rust-lang.org/)
 
-WIE (*Wie Is Emulator*) runs 64-bit Windows PE binaries on macOS Apple Silicon. There is no Windows, no Wine and no guest operating system: guest x86-64 code is translated to ARM64 and executed inside a Hypervisor.framework VM, and every Windows API call is intercepted and answered on the host in Rust. A guest's `C:\` is a folder on your Mac, GUI apps open real macOS windows with native menus and dialogs, and printing goes through the native print and page-setup panels.
+WIE (*Wie Is Emulator*) runs 64-bit Windows PE binaries on macOS Apple Silicon without a Windows installation, a Wine server, or a guest operating system. Guest x86-64 code translates to ARM64 inside a Hypervisor.framework VM, Win32 calls are handled in Rust on the host, and standard user-mode DLLs (CRT, `comdlg32`, `shell32`, `crypt32`, `dbghelp`, and friends) run directly in the guest using Wine 11.0 PE64 binaries. A guest's `C:\` is a folder on your Mac, GUI apps open real macOS windows with native menus and dialogs, and printing goes through the native print and page-setup panels.
 
-> **Status: experimental.** Classic GUI apps run today, including real Windows Notepad with menus, Find and Replace, Go To, Time/Date and printing. The D3D9 path covers vertex and pixel shader 2.0 with flow control, on a software rasterizer or on the Metal renderer. 32-bit binaries and full Windows compatibility are out of scope; modern GPU-accelerated software is the long-run target.
+> **Status: v0.2.0 (experimental).** Real Windows apps run today on the default Hypervisor.framework VM: Windows Notepad (menus, Find/Replace, Go To, Time/Date, Open/Save, Print), 7-Zip console (create, list, extract `.7z`), DOOM Retro in a window, and terminal games. The VM translates SSE through AVX/AVX2/FMA, AES-NI, SHA-256, and x87 transcendentals; the Win32 layer covers multithreading, SEH and MSVC C++ exceptions, Winsock TCP, WinINet HTTP, DirectInput8/RawInput, OpenGL 1.1/1.5 + GLSL ES 1.00, and 61 of 119 `IDirect3DDevice9` methods (VS/PS 2.0 on a software rasterizer or opt-in `safe-metal` GPU path). 32-bit binaries and full Windows compatibility are out of scope.
 
 ## Quick start
 
@@ -66,11 +66,11 @@ flowchart TD
     end
     subgraph translation["translation"]
         T1["wie-pe: image into a MEM_IMAGE arena,<br/>IAT rewritten to fake VAs (0x7000...)"]
-        T2["wie-cpu: hot blocks to ARM64<br/>via Cranelift, iced fallback"]
+        T2["wie-cpu: x86-64 to ARM64 inside<br/>Hypervisor.framework VM (JIT/iced optional)"]
         T3["wie-winapi: fake VA hit to<br/>dense WinApiId to Rust handler"]
     end
     subgraph host["host world"]
-        H1["GuestMemory: mmap arenas,<br/>soft translate, software perms"]
+        H1["GuestMemory: VM stage-2 page tables<br/>(soft translate on JIT/iced)"]
         H2["WinApiState + winit window,<br/>native menus and dialogs"]
         H3["safe-metal: D3D9 GPU frame<br/>into an IOSurface"]
         H4["present_layer: IOSurface as<br/>the CALayer contents"]
@@ -87,7 +87,7 @@ flowchart TD
     H2 --> H4
 ```
 
-Three translations carry the design. The PE image becomes guest memory, and every import slot is rewritten to a fake virtual address. Hot x86-64 blocks are lowered to ARM64; cold or awkward code steps through iced-x86 instead. Hitting a fake address returns control to the runtime, which decodes the dense API id and runs one Rust handler. A fake address and a guest address are both non-host addresses, so every guest memory access soft-translates through region tables and software permission checks.
+Three translations carry the design. The PE image loads into guest memory, and every import slot is rewritten to a fake virtual address. Guest x86-64 blocks translate to ARM64 and run inside a Hypervisor.framework VM (the Cranelift JIT and iced-x86 interpreter remain selectable for bisecting and non-hypervisor environments). Hitting a fake address exits to the runtime, which decodes the dense API id and runs a Rust handler. Guest addresses are never host addresses: the VM translates them through hardware stage-2 page tables, while the JIT and interpreter soft-translate through region tables and software permission checks.
 
 The window path is one layer, not a swap chain. A CPU frame (GDI, or the software D3D9 rasterizer) is copied into a rotated `IOSurface`; a GPU frame is already an `IOSurface`, so presenting it is zero copy. Either way the window server composites the surface from a Core Animation layer, with no `MTLDevice`, no command queue and no drawable pool in the way.
 
@@ -134,4 +134,4 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request. The pre-
 
 ## License
 
-GNU Lesser General Public License v3.0 (LGPL-3.0). See [LICENSE.txt](LICENSE.txt).
+GNU Lesser General Public License v3.0 (LGPL-3.0). See [LICENSE](LICENSE).
