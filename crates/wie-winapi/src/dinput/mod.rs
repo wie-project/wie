@@ -1,28 +1,36 @@
 //! DirectInput 8 compatibility shim (`dinput8.dll`) — keyboard + mouse only.
 //!
 //! WIE has no DirectInput driver stack, no HID layer, and no force-feedback
-//! engine. This module is a **shim over WIE's existing keyboard and mouse
-//! state** (the presenter-side `WindowMirror` and the 256-byte
-//! `KeyboardState` the USER32 readers already use), not a DirectInput
-//! implementation. A guest that needs "is a key down" / "how far did the mouse
-//! move" gets real data; a guest that needs anything else gets an honest
-//! `HRESULT` failure so it can take a fallback path.
+//! engine. What it does have is **three synthetic devices** — a keyboard, a mouse
+//! and a gamepad — whose state comes from WIE's own input seams: the
+//! presenter-side `WindowMirror` (cursor position, mouse buttons, wheel notches),
+//! the 256-byte `KeyboardState` the USER32 readers use, and the per-session
+//! [`JoystickState`] a host gamepad would drive. Reports, capabilities, object
+//! enumeration and the buffered `GetDeviceData` stream all describe those three
+//! devices honestly; force feedback, action maps and control panels remain honest
+//! failures.
 //!
 //! # What is real
 //!
 //! - `DirectInput8Create` hands back a real guest `IDirectInput8` COM object
 //!   whose 11-slot vtable points at WIE's stop VAs (the same wiring shape as
 //!   [`crate::d3d9`]).
-//! - `EnumDevices` enumerates exactly two devices — a keyboard, then a mouse —
+//! - `EnumDevices` enumerates exactly three devices — a keyboard, a mouse, then a
+//!   gamepad —
 //!   through the guest's `DIDEVICEENUMCALLBACK`, using the full-iteration
 //!   continuation bridge, so the guest really is called twice.
 //! - `CreateDevice` returns a real `IDirectInputDevice8` COM object for those
-//!   two device GUIDs; any other GUID fails honestly.
+//!   three device GUIDs; any other GUID fails honestly.
 //! - `GetDeviceState` synthesizes the `DIDEVICEOBJECTDATA` array the guest's
 //!   own `SetDataFormat` `DIDATAFORMAT` describes, sourced from the live
 //!   keyboard/mouse state.
 //! - `GetCapabilities` / `GetDeviceInfo` / `GetDeviceStatus` / `FindDevice`
-//!   report those two devices honestly.
+//!   report those three devices honestly.
+//! - `GetDeviceData` is a real buffered stream: the device diffs the report it
+//!   publishes now against the one it published last, and hands back one
+//!   `DIDEVICEOBJECTDATA` record per changed object.
+//! - `EnumObjects` walks the device's axes, buttons and POVs through the guest's
+//!   `DIDEVICEOBJECTENUMCALLBACK`, one `DIDEVICEOBJECTINSTANCEA` at a time.
 //! - `SetDataFormat`, `SetCooperativeLevel`, `Acquire`, `Unacquire`, `Poll`
 //!   are accepted and stored. Cooperative-level *semantics* (exclusive,
 //!   foreground/background, `DISCL_NOWINKEY`) are **not** enforced: WIE has one
@@ -30,16 +38,17 @@
 //!
 //! # What is an honest failure, never silence
 //!
-//! - No joysticks, gamepads, flight/driving controls, wheels, or
-//!   `DIDEVTYPE_HID` devices exist. `CreateDevice` for such a GUID returns
-//!   `DIERR_INVALIDPARAM`; `GetDeviceStatus` returns `DI_NOTATTACHED`
-//!   (`S_FALSE`); `EnumDevices` never lists them.
+//! - No flight/driving controls, wheels, or `DIDEVTYPE_HID` devices exist.
+//!   `CreateDevice` for such a GUID returns `DIERR_INVALIDPARAM`;
+//!   `GetDeviceStatus` returns `DI_NOTATTACHED` (`S_FALSE`); `EnumDevices` never
+//!   lists them.
 //! - No force feedback. `CreateEffect` returns `DIERR_UNSUPPORTED`
 //!   (`E_NOTIMPL`), `EnumEffects` returns `DI_NOEFFECT` (`S_FALSE`).
 //! - No action maps. `EnumDevicesBySemantics` returns `DI_NOTATTACHED`
 //!   (`S_FALSE`).
-//! - This is polled state, not a buffered event ring: `GetDeviceData` and
-//!   `SendDeviceData` return `DIERR_UNSUPPORTED` (`E_NOTIMPL`).
+//! - `SendDeviceData` (injecting input into a device) returns
+//!   `DIERR_UNSUPPORTED`: WIE's devices report what the host did, and there is no
+//!   path for a guest to synthesize input.
 //! - `RunControlPanel` succeeds without showing anything — there is no control
 //!   panel in WIE to show.
 //!
@@ -112,6 +121,10 @@ pub(crate) const DIERR_NOTACQUIRED: u64 = 0x8007_0005;
 /// `MAKE_HRESULT(1, FACILITY_WIN32, ERROR_OLD_WIN_VERSION /* 129 */)` =
 /// `0x80070081`.
 pub(crate) const DIERR_OLDDIRECTINPUTVERSION: u64 = 0x8007_0081;
+/// `DIERR_BUFFEROVERFLOW` (dinput.h:199) =
+/// `MAKE_HRESULT(1, FACILITY_WIN32, ERROR_MORE_DATA /* 234 */)` =
+/// `0x800700EA`.
+pub(crate) const DIERR_BUFFEROVERFLOW: u64 = 0x8007_00EA;
 /// `DI_NOTATTACHED` as a *failure* for a device class WIE does not have
 /// (`DIERR_NOTFOUND`, dinput.h:176-177 =
 /// `MAKE_HRESULT(1, FACILITY_WIN32, ERROR_FILE_NOT_FOUND /* 2 */)` =
@@ -136,10 +149,14 @@ pub(crate) const DI_DEVTYPE_KEYBOARD: u32 = (DI8DEVTYPE_KEYBOARD << 8) | DIDEVTY
 /// `(DI8DEVTYPE_MOUSE << 8) | DIDEVTYPE_MOUSE` = `0x00001202`.
 pub(crate) const DI_DEVTYPE_MOUSE: u32 = (DI8DEVTYPE_MOUSE << 8) | DIDEVTYPE_MOUSE;
 
-/// `DI8DEVTYPE_GAMEPAD` (dinput.h:241) — a class WIE explicitly does not have.
+/// `DI8DEVTYPE_GAMEPAD` (dinput.h:241) — the gamepad WIE publishes.
 const DI8DEVTYPE_GAMEPAD: u32 = 0x15;
-/// `DI8DEVTYPE_JOYSTICK` (dinput.h:240) — likewise absent.
+/// `DI8DEVTYPE_JOYSTICK` (dinput.h:240) — the legacy spelling of the same class.
 const DI8DEVTYPE_JOYSTICK: u32 = 0x14;
+/// `DIDEVTYPE_JOYSTICK` (dinput.h:228) — the low-byte type of a game controller.
+const DIDEVTYPE_JOYSTICK: u32 = 4;
+/// `DI8DEVCLASS_GAMECTRL` (dinput.h:234) — the class a gamepad belongs to.
+pub(crate) const DI8DEVCLASS_GAMECTRL: u32 = 4;
 
 /// The DirectInput 8 version `DirectInput8Create` requires (`0x0800`, the
 /// header's own `DIRECTINPUT_VERSION` default, dinput.h:28).
@@ -154,12 +171,15 @@ const DINPUT_VTABLE_ALLOCATION_SIZE: u64 = 0x200;
 /// with room to spare.
 const DINPUT_OBJECT_OFFSET: u64 = 0x100;
 
-/// The two devices WIE exposes, in `EnumDevices` order (keyboard, then mouse).
-pub(crate) const DEVICES: [DInputDeviceClass; 2] =
-    [DInputDeviceClass::Keyboard, DInputDeviceClass::Mouse];
+/// The three devices WIE exposes, in `EnumDevices` order.
+pub(crate) const DEVICES: [DInputDeviceClass; 3] = [
+    DInputDeviceClass::Keyboard,
+    DInputDeviceClass::Mouse,
+    DInputDeviceClass::Joystick,
+];
 
-/// The device classes WIE implements. Each is one synthetic device; nothing
-/// else exists (no joysticks, gamepads, flight controls, or HID).
+/// The device classes WIE implements. Each is one synthetic device; nothing else
+/// exists (no flight controls, wheels, or HID collections).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DInputDeviceClass {
     /// One keyboard: 256 key slots, no axes, 256 pseudo-buttons.
@@ -167,14 +187,22 @@ pub enum DInputDeviceClass {
     /// One mouse: 2 relative axes (X, Y), 4 buttons, no POV, and the wheel
     /// (`lZ`, a third relative axis in the data format).
     Mouse,
+    /// One gamepad: six absolute axes (X, Y, Z, Rx, Ry, Rz), one POV hat and 32
+    /// buttons, the shape `c_dfDIJoystick`/`c_dfDIJoystick2` describe.
+    Joystick,
 }
 
 impl DInputDeviceClass {
+    /// Every class WIE implements, in `EnumDevices` order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const ALL: [Self; 3] = DEVICES;
+
     /// The `dwDevType` WIE reports for this device.
     pub(crate) const fn dev_type(self) -> u32 {
         match self {
             Self::Keyboard => DI_DEVTYPE_KEYBOARD,
             Self::Mouse => DI_DEVTYPE_MOUSE,
+            Self::Joystick => (DI8DEVTYPE_GAMEPAD << 8) | DIDEVTYPE_JOYSTICK,
         }
     }
 
@@ -189,6 +217,7 @@ impl DInputDeviceClass {
         match self {
             Self::Keyboard => 3, // DI8DEVCLASS_KEYBOARD
             Self::Mouse => 2,    // DI8DEVCLASS_POINTER
+            Self::Joystick => DI8DEVCLASS_GAMECTRL,
         }
     }
 
@@ -197,6 +226,7 @@ impl DInputDeviceClass {
         match self {
             Self::Keyboard => "WIE Virtual Keyboard",
             Self::Mouse => "WIE Virtual Mouse",
+            Self::Joystick => "WIE Virtual Gamepad",
         }
     }
 
@@ -205,6 +235,7 @@ impl DInputDeviceClass {
         match self {
             Self::Keyboard => "WIE Virtual Keyboard",
             Self::Mouse => "WIE Virtual Mouse",
+            Self::Joystick => "WIE Virtual Gamepad",
         }
     }
 
@@ -226,6 +257,10 @@ impl DInputDeviceClass {
                 0xd7, 0xd2, 0x26, 0xa4, 0x16, 0xd0, 0x11, 0xc0, 0x8a, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x00, 0x02,
             ],
+            Self::Joystick => [
+                0xd8, 0xd2, 0x26, 0xa4, 0x16, 0xd0, 0x11, 0xc0, 0x8a, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x03,
+            ],
         }
     }
 
@@ -238,6 +273,7 @@ impl DInputDeviceClass {
         let ordinal = match self {
             Self::Keyboard => 0x11_u8,
             Self::Mouse => 0x22,
+            Self::Joystick => 0x33,
         };
         if let Some(last) = guid.last_mut() {
             *last = ordinal;
@@ -260,6 +296,16 @@ impl DInputDeviceClass {
             Self::Keyboard => 0,
             // lX, lY, lZ (the wheel).
             Self::Mouse => 3,
+            // lX, lY, lZ, lRx, lRy, lRz — the six `DIJOYSTATE` carries.
+            Self::Joystick => 6,
+        }
+    }
+
+    /// `DIDEVCAPS::dwPOVs` WIE reports: one hat on the gamepad, none elsewhere.
+    pub(crate) const fn povs(self) -> u32 {
+        match self {
+            Self::Joystick => 1,
+            Self::Keyboard | Self::Mouse => 0,
         }
     }
 
@@ -270,6 +316,7 @@ impl DInputDeviceClass {
         match self {
             Self::Keyboard => 256,
             Self::Mouse => 4,
+            Self::Joystick => 32,
         }
     }
 
@@ -286,10 +333,11 @@ impl DInputDeviceClass {
     /// - A bare `DI8DEVTYPE_*` in `0x11..=0x1d`: the high byte.
     /// - A full `dwDevType` = `(DI8DEVTYPE_* << 8) | DIDEVTYPE_*`.
     ///
-    /// `4` (`DI8DEVCLASS_GAMECTRL`) and every `DIDEVTYPE_JOYSTICK` /
-    /// `DIDEVTYPE_HID` spelling therefore match neither device, which is what
-    /// makes `EnumDevices` complete with no callback for a guest probing for a
-    /// joystick or a gamepad.
+    /// `4` (`DI8DEVCLASS_GAMECTRL`), `DIDEVTYPE_JOYSTICK` and the
+    /// `DI8DEVTYPE_GAMEPAD`/`JOYSTICK` spellings therefore match the gamepad and
+    /// nothing else, and every `DIDEVTYPE_HID` spelling matches no device — which
+    /// is what makes `EnumDevices` complete with no callback for a guest probing
+    /// for a HID collection.
     pub(crate) fn matches_dev_type(self, dev_type: u64) -> bool {
         const DI8DEVCLASS_ALL: u64 = 0;
         const DI8DEVCLASS_DEVICE: u64 = 1;
@@ -301,6 +349,10 @@ impl DInputDeviceClass {
         value == (our_type & 0xff) // DI8DEVCLASS_* / DIDEVTYPE_*
             || value == (our_type >> 8) // DI8DEVTYPE_*
             || value == our_type // full dwDevType
+            // `DI8DEVTYPE_JOYSTICK` is the older spelling of the same class, and
+            // DirectInput reports a device under both, so a guest filtering by
+            // either one has to see the gamepad.
+            || (self == Self::Joystick && value == u64::from(DI8DEVTYPE_JOYSTICK))
     }
 
     /// The device this instance GUID names, or `None` for a GUID WIE does not
@@ -319,16 +371,201 @@ impl DInputDeviceClass {
     }
 }
 
-/// The `DI8DEVTYPE_*` classes WIE deliberately has no device for, named here so
-/// the not-implemented list in the module docs is a checked constant rather
+/// The `DI8DEVTYPE_*` classes WIE deliberately has **no** device for, named here
+/// so the not-implemented list in the module docs is a checked constant rather
 /// than prose that can drift from the code.
 ///
-/// These are what a guest passes as `dwDevType` when it is looking for a
-/// joystick or a gamepad: `EnumDevices` filters both out (the walk completes
-/// with no callback) and `CreateDevice` cannot name them (no such GUID is
-/// synthesized), so a guest probing for them gets "none" rather than silence.
+/// `EnumDevices` filters every one of them out — the walk completes with no
+/// callback — and `CreateDevice` cannot name them (no such GUID is synthesized),
+/// so a guest probing for a wheel or a flight yoke gets "none" rather than
+/// silence. [`DI8DEVTYPE_JOYSTICK`] is *not* in the list: the gamepad answers to
+/// both spellings.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const UNSUPPORTED_DEVTYPES: [u32; 2] = [DI8DEVTYPE_JOYSTICK, DI8DEVTYPE_GAMEPAD];
+pub(crate) const UNSUPPORTED_DEVTYPES: [u32; 3] =
+    [DI8DEVTYPE_FLIGHT, DI8DEVTYPE_HID, DI8DEVTYPE_DRIVING];
+
+/// `DI8DEVTYPE_FLIGHT` (dinput.h:242).
+const DI8DEVTYPE_FLIGHT: u32 = 0x16;
+/// `DI8DEVTYPE_DRIVING` (dinput.h:244).
+const DI8DEVTYPE_DRIVING: u32 = 0x18;
+/// `DI8DEVTYPE_HID` (dinput.h:243) — a raw HID collection, which WIE has none of.
+const DI8DEVTYPE_HID: u32 = 0x17;
+
+/// The gamepad's live state — the seam a host controller would drive.
+///
+/// WIE has no host gamepad, so this starts neutral and stays there unless
+/// something publishes a state through [`DInputState::set_joystick`]. A neutral
+/// state is *not* all zeros: DirectInput axes are 0..=65535 with 32767 at centre,
+/// and a centred POV is `0xFFFF`, so a guest sees an idle controller rather than
+/// one stuck at its extremes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoystickState {
+    /// Six absolute axes: X, Y, Z, Rx, Ry, Rz (`DIJOYSTATE`'s order).
+    pub axes: [i32; 6],
+    /// The hat in hundredths of a degree, or `-1` for centred.
+    pub pov: i32,
+    /// One bit per button, bit 0 = button 1.
+    pub buttons: u32,
+}
+
+impl Default for JoystickState {
+    fn default() -> Self {
+        Self {
+            axes: [AXIS_CENTRE; 6],
+            pov: -1,
+            buttons: 0,
+        }
+    }
+}
+
+/// DirectInput's centre for an absolute axis (`DIPROPRANGE` 0..=65535).
+pub(crate) const AXIS_CENTRE: i32 = 32_767;
+
+/// `DIDFT_ABSAXIS`/`DIDFT_RELAXIS`/`DIDFT_BUTTON`/`DIDFT_POV` — the object-type
+/// bits `EnumObjects` filters on and `DIDEVICEOBJECTINSTANCE::dwType` reports.
+pub(crate) const DIDFT_AXIS: u32 = 0x0000_0003;
+/// An absolute (positional) axis.
+pub(crate) const DIDFT_ABSAXIS: u32 = 0x0000_0002;
+/// A relative (movement) axis.
+pub(crate) const DIDFT_RELAXIS: u32 = 0x0000_0001;
+/// A button.
+pub(crate) const DIDFT_BUTTON: u32 = 0x0000_000C;
+/// A point-of-view hat.
+pub(crate) const DIDFT_POV: u32 = 0x0000_0010;
+
+impl DInputDeviceClass {
+    /// The objects this device exposes to `EnumObjects`, in `DIDEVICEOBJECTDATA`
+    /// offset order.
+    ///
+    /// The offsets are the ones the standard `c_dfDI*` formats declare, so a guest
+    /// that enumerates and then reads `GetDeviceState` finds each object's value
+    /// exactly where the enumeration said it was.
+    pub(crate) fn objects(self) -> Vec<crate::dinput::enumerate::ObjectDescriptor> {
+        use crate::dinput::enumerate::ObjectDescriptor;
+        let mut objects = Vec::new();
+        match self {
+            Self::Keyboard => {
+                for index in 0..256u32 {
+                    objects.push(ObjectDescriptor {
+                        offset: index.saturating_mul(4),
+                        guid_type: GUID_BUTTON,
+                        object_type: DIDFT_BUTTON,
+                        flags: 0,
+                        name: format!("Key 0x{index:02X}"),
+                        usage_page: 0x07,
+                        usage: u16::try_from(index).unwrap_or(0),
+                    });
+                }
+            }
+            Self::Mouse => {
+                for (offset, guid, name) in [
+                    (0u32, GUID_X_AXIS, "X Axis"),
+                    (4, GUID_Y_AXIS, "Y Axis"),
+                    (8, GUID_Z_AXIS, "Z Axis"),
+                ] {
+                    objects.push(ObjectDescriptor {
+                        offset,
+                        guid_type: guid,
+                        object_type: DIDFT_AXIS | DIDFT_RELAXIS,
+                        flags: 0,
+                        name: name.to_string(),
+                        usage_page: 0x01,
+                        usage: u16::try_from(offset / 4).unwrap_or(0).saturating_add(0x30),
+                    });
+                }
+                for index in 0..4u32 {
+                    objects.push(ObjectDescriptor {
+                        offset: 12,
+                        guid_type: GUID_BUTTON,
+                        object_type: DIDFT_BUTTON,
+                        flags: 0,
+                        name: format!("Button {}", index.saturating_add(1)),
+                        usage_page: 0x09,
+                        usage: u16::try_from(index).unwrap_or(0).saturating_add(1),
+                    });
+                }
+            }
+            Self::Joystick => {
+                for (index, (offset, guid, name)) in [
+                    (0u32, GUID_X_AXIS, "X Axis"),
+                    (4, GUID_Y_AXIS, "Y Axis"),
+                    (8, GUID_Z_AXIS, "Z Axis"),
+                    (12, GUID_RX_AXIS, "X Rotation"),
+                    (16, GUID_RY_AXIS, "Y Rotation"),
+                    (20, GUID_RZ_AXIS, "Z Rotation"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    objects.push(ObjectDescriptor {
+                        offset,
+                        guid_type: guid,
+                        object_type: DIDFT_AXIS | DIDFT_ABSAXIS,
+                        flags: 0,
+                        name: name.to_string(),
+                        usage_page: 0x01,
+                        usage: u16::try_from(index).unwrap_or(0).saturating_add(0x30),
+                    });
+                }
+                objects.push(ObjectDescriptor {
+                    offset: 32,
+                    guid_type: GUID_POV,
+                    object_type: DIDFT_POV,
+                    flags: 0,
+                    name: "Hat Switch".to_string(),
+                    usage_page: 0x01,
+                    usage: 0x39,
+                });
+                for index in 0..32u32 {
+                    objects.push(ObjectDescriptor {
+                        offset: 48,
+                        guid_type: GUID_BUTTON,
+                        object_type: DIDFT_BUTTON,
+                        flags: 0,
+                        name: format!("Button {}", index.saturating_add(1)),
+                        usage_page: 0x09,
+                        usage: u16::try_from(index).unwrap_or(0).saturating_add(1),
+                    });
+                }
+            }
+        }
+        objects
+    }
+}
+
+/// `GUID_XAxis` = `{A36D02E0-C9F3-11CF-BFC7-444553540000}`, in Win64 `GUID`
+/// memory layout.
+const GUID_X_AXIS: [u8; 16] = [
+    0xe0, 0x02, 0x6d, 0xa3, 0xf3, 0xc9, 0xcf, 0x11, 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+/// `GUID_YAxis` — `GUID_XAxis` with `Data1` incremented by one.
+const GUID_Y_AXIS: [u8; 16] = [
+    0xe1, 0x02, 0x6d, 0xa3, 0xf3, 0xc9, 0xcf, 0x11, 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+/// `GUID_ZAxis`.
+const GUID_Z_AXIS: [u8; 16] = [
+    0xe2, 0x02, 0x6d, 0xa3, 0xf3, 0xc9, 0xcf, 0x11, 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+/// `GUID_RxAxis`.
+const GUID_RX_AXIS: [u8; 16] = [
+    0xe3, 0x02, 0x6d, 0xa3, 0xf3, 0xc9, 0xcf, 0x11, 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+/// `GUID_RyAxis`.
+const GUID_RY_AXIS: [u8; 16] = [
+    0xe4, 0x02, 0x6d, 0xa3, 0xf3, 0xc9, 0xcf, 0x11, 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+/// `GUID_RzAxis`.
+const GUID_RZ_AXIS: [u8; 16] = [
+    0xe5, 0x02, 0x6d, 0xa3, 0xf3, 0xc9, 0xcf, 0x11, 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+/// `GUID_POV` = `{A36D02F0-C9F3-11CF-BFC7-444553540000}`.
+const GUID_POV: [u8; 16] = [
+    0xf0, 0x02, 0x6d, 0xa3, 0xf3, 0xc9, 0xcf, 0x11, 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+/// `GUID_Button` = `{A36D02F2-C9F3-11CF-BFC7-444553540000}`.
+const GUID_BUTTON: [u8; 16] = [
+    0xf2, 0x02, 0x6d, 0xa3, 0xf3, 0xc9, 0xcf, 0x11, 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
 
 /// One live `IDirectInputDevice8` object.
 #[derive(Debug)]
@@ -359,6 +596,10 @@ pub(crate) struct DInputDeviceRecord {
     pub(crate) last_cursor: Option<(i32, i32)>,
     /// Monotonic `DIDEVICEOBJECTDATA::dwSequence` counter.
     pub(crate) sequence: u32,
+    /// The report this device handed out last, so `GetDeviceData` can diff the
+    /// current one against it and report only what changed. Empty until the first
+    /// read, which therefore reports every non-zero object.
+    pub(crate) last_report: Vec<u8>,
 }
 
 impl DInputDeviceRecord {
@@ -373,6 +614,7 @@ impl DInputDeviceRecord {
             acquired: false,
             last_cursor: None,
             sequence: 0,
+            last_report: Vec::new(),
         }
     }
 }
@@ -403,6 +645,8 @@ pub struct DInputState {
     pub(crate) ref_count: u64,
     /// Every `CreateDevice`'d device, in creation order.
     pub(crate) devices: Vec<DInputDeviceRecord>,
+    /// The gamepad's state, shared by every `CreateDevice`'d gamepad.
+    pub(crate) joystick: JoystickState,
 }
 
 impl DInputState {
@@ -418,6 +662,13 @@ impl DInputState {
         self.devices
             .iter_mut()
             .find(|device| device.object_address == this)
+    }
+
+    /// Publish a gamepad state: what a host controller would do on every input
+    /// event. Every live gamepad reports it on its next read.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_joystick(&mut self, state: JoystickState) {
+        self.joystick = state;
     }
 }
 
