@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Compile-check the ENTIRE workspace on a non-Apple target.
 #
-# WHY THIS EXISTS — crates/wie-cli/Cargo.toml gates 9 dependencies behind
+# WHY THIS EXISTS — crates/wie-cli/Cargo.toml gates its GUI dependencies behind
 # [target.'cfg(target_os = "macos")'.dependencies] (winit, muda, rfd,
-# objc2-app-kit, objc2, objc2-foundation, wgpu, pollster, bytemuck) with ~60
+# objc2-app-kit, objc2, objc2-foundation, objc2-io-surface) with ~60
 # lines of commentary asserting that non-Apple builds stay clean. Until this
 # script existed, nothing verified that claim: there was no `cargo check
 # --target <non-mac>` anywhere in the repo or in CI, so the comments were
@@ -15,8 +15,8 @@
 # the feature set happened to suffice there. Nine gated deps are correctly
 # gated; winit was the ninth omission.
 #
-# WHAT IT CATCHES: a non-macOS-hostile dependency (objc2, metal-only wgpu
-# features, a backendless winit, a `std::os::macos` path, an endian
+# WHAT IT CATCHES: a non-macOS-hostile dependency (objc2, a Metal-only crate,
+# a backendless winit, a `std::os::macos` path, an endian
 # assumption) added to a non-gated `[dependencies]` entry, or a `mod` in the
 # wie-cli GUI tree that reaches a gated crate without its own `#[cfg]`. Those
 # only surface when something actually compiles for a non-Apple target.
@@ -24,8 +24,8 @@
 # SCOPE — `--workspace`, with no crate exclusions. That is the point: an
 # exclusion list silently stops covering a crate the moment it goes stale,
 # which is exactly the failure this script exists to prevent. wie-cli's
-# macOS-only subtree (the winit/wgpu windowed presenter: gui/app,
-# gui/present_wgpu, gui/menu_bar, gui/input, gui/input_script — see the
+# macOS-only subtree (the winit windowed presenter: gui/app,
+# gui/present_layer, gui/menu_bar, gui/input, gui/input_script — see the
 # platform-gating comment in crates/wie-cli/src/gui/mod.rs) is cfg-gated at
 # the `mod` declarations, so `--gui` compiles out cleanly and the portable
 # entries (`inspect`, `trace`, `run` micro/console/persistent, `run

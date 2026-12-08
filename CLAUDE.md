@@ -155,6 +155,7 @@ counts in-crate test modules too (`jit/tests/**`, `mem/tests.rs`):
 | `wie-winapi` | **33** | 6 | Yes — all annotated (`#[expect(unsafe_code)]`, one `#[allow]`) |
 | `wie-pe` | 0 | 0 | n/a |
 | `wie-runtime` | 0 | 0 | n/a |
+| `safe-metal` | **62** | 10 | Yes — all annotated (`#[expect(unsafe_code, reason)]`) |
 
 `wie-cpu` is the largest concentration and the one the project treats as the
 legitimate home for `unsafe`; the biggest single files are
@@ -165,13 +166,20 @@ AppKit FFI for the print and page-setup panels. `wie-winapi`'s 33 are
 `console/host_term.rs` 10, `opengl32_render/neon.rs` 10, `kernel32/sync.rs` 6,
 `opengl32_render/raster.rs` 5, `dispatch_table/mod.rs` 1, `dll_loader.rs` 1
 (that one maps a DLL with `memmap2` rather than reading it whole).
-(`gui/menu_bar.rs` and `gui/present_wgpu.rs` mention the word `unsafe` only in
-doc comments asserting they contain none.)
+(`gui/menu_bar.rs` mentions the word `unsafe` only in doc comments asserting it
+contains none.) `safe-metal`'s 62 are
+`render.rs` 13, `iosurface.rs` 12, `pipeline.rs` 10, `texture.rs` 9,
+`library.rs` 5, `buffer.rs` 5, `blit.rs` 4, `sampler.rs` 2, `depth_stencil.rs` 2,
+`command.rs` 2 — every one of them an objc2 call whose unchecked argument or raw
+pointer is established by a CPU-side check directly above it, or one of the
+`unsafe impl Send/Sync` pairs that let a `Retained`-holding wrapper cross a
+thread (`MTLDevice` objects are documented thread-safe); `lib.rs` mentions the
+word only in prose docs.
 
 Recount with, from the repo root:
 
 ```bash
-for c in wie-cpu wie-cli wie-winapi wie-pe wie-runtime; do
+for c in wie-cpu wie-cli wie-winapi wie-pe wie-runtime safe-metal; do
   printf '%s: ' "$c"
   grep -rnE '\bunsafe\b' "crates/$c/src" --include='*.rs' 2>/dev/null |
     awk -F: '{ line=$0; sub(/^[^:]*:[0-9]*:/, "", line);
@@ -182,7 +190,7 @@ done
 
 ## Architecture
 
-Five workspace crates with a linear dependency flow: `wie-pe` → `wie-cpu` → `wie-winapi` → `wie-runtime` → `wie-cli`.
+Six workspace crates: a linear dependency flow, `wie-pe` → `wie-cpu` → `wie-winapi` → `wie-runtime` → `wie-cli`, plus a standalone leaf with no internal edges at all.
 
 | Crate | Role |
 | --- | --- |
@@ -191,6 +199,7 @@ Five workspace crates with a linear dependency flow: `wie-pe` → `wie-cpu` → 
 | `wie-winapi` | KERNEL32/UCRT/USER32/GDI32/… handlers, dense `WinApiId` dispatch, guest heap (24 size classes), VFS/bottle path mapping, sync objects, SEH/MSVC C++ EH |
 | `wie-runtime` | `RuntimeSession`: PE load, region layout, fake-API hooks, in-guest stubs and accelerators, run loop, TEB last-error, multithread runtime |
 | `wie-cli` | Three commands: `inspect` / `run` / `trace` |
+| `safe-metal` | Safe, higher-level Metal bindings (buffers, textures, IOSurfaces, pipelines, render and blit encoders, frame pacing) for rendering on Apple Silicon. Depends on no `wie-*` crate; `wie-winapi` depends on it, target-gated to macOS, so every Metal `unsafe` in the emulator's GPU path lives here |
 
 ### Execution flow
 

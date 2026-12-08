@@ -56,8 +56,8 @@ EOF
 # layer's tests reaching upward is a different, equally real violation.
 #
 # Out of scope: external crates — `criterion` (dev-dep of wie-cpu) and the
-# platform-gated macOS deps in wie-cli (muda, rfd, objc2*, wgpu, pollster,
-# bytemuck). This check is about *internal* workspace edges only, so a new third-
+# platform-gated macOS deps in wie-cli (muda, rfd, objc2*, objc2-io-surface).
+# This check is about *internal* workspace edges only, so a new third-
 # party crate never needs an entry here.
 #
 # Accepted deviation, encoded deliberately below: `wie-cli` depends on
@@ -95,6 +95,7 @@ check_deps() {
     "wie-runtime -> wie-winapi"
     "wie-winapi -> wie-cpu"
     "wie-winapi -> wie-pe"
+    "wie-winapi -> safe-metal"
   )
 
   # Expected workspace-internal *dev*-dependency edges ("from -> to"). Empty by
@@ -120,7 +121,7 @@ for p in md["packages"]:
     src = p["name"]
     for d in p["dependencies"]:
         if not d.get("path"):
-            continue  # external crate: out of scope (criterion, wgpu, objc2*, ...)
+            continue  # external crate: out of scope (criterion, naga, objc2*, ...)
         if (d.get("kind") or "normal") == want:
             rows.append(src + " -> " + d["name"])
 print("\n".join(sorted(rows)))

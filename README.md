@@ -57,7 +57,7 @@ flowchart TD
     end
     subgraph host world
         H1["GuestMemory: mmap arenas,<br/>soft-translate, software perms"]
-        H2["WinApiState + winit/wgpu GUI"]
+        H2["WinApiState + winit/Metal GUI"]
     end
     PE --> T1
     T1 --> IMPORTS
@@ -86,7 +86,7 @@ flowchart LR
 | `wie-cpu` | Hypervisor VM translator, Cranelift JIT, iced interpreter; guest memory (mmap arenas, TLB, software perms) |
 | `wie-winapi` | Windows API handlers (KERNEL32/USER32/GDI32/D3D9), guest heap, bottle VFS, SEH |
 | `wie-runtime` | `RuntimeSession`: PE load, fake-API hooks, guest stubs, the run loop, threading |
-| `wie-cli` | `inspect` / `run` / `trace`; the winit/wgpu GUI host, native dialogs |
+| `wie-cli` | `inspect` / `run` / `trace`; the winit/Metal GUI host, native dialogs |
 
 ## Docs
 
