@@ -103,6 +103,9 @@ pub mod user32;
 pub mod version;
 pub mod vfs;
 pub mod wake;
+// The NT syscall layer `user32`/`gdi32` sit on: a pure bridge onto their
+// handlers, plus the D3DKMT adapter thunks (`crate::win32u`).
+pub mod win32u;
 mod win64_args;
 pub mod winhttp;
 pub mod wininet;

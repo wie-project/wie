@@ -104,8 +104,17 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // GDI32 — device contexts, bitmaps, blits, text (string dispatch).
     if library.eq_ignore_ascii_case("gdi32.dll")
         && let Some(r) = crate::gdi32::dispatch_gdi32_extra(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // WIN32U — the NT syscall layer user32/gdi32 sit on. Wine's PE DLLs import
+    // it directly; every export bridges onto the user32/gdi32 handler that
+    // already implements the call, or answers as a traced stub.
+    if library.eq_ignore_ascii_case("win32u.dll")
+        && let Some(r) = crate::win32u::dispatch(ctx, name)?
     {
         return Ok(r);
     }

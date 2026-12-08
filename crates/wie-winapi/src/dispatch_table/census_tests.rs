@@ -229,6 +229,9 @@ fn dispatch_soft(
         "shlwapi.dll" => e(crate::shlwapi::dispatch_shlwapi(ctx, name)),
         "user32.dll" => e(crate::user32::dispatch_user32_extra(ctx, name)),
         "gdi32.dll" => e(crate::gdi32::dispatch_gdi32_extra(ctx, name)),
+        // `win32u` is a bridge onto the same handlers, with its own export
+        // census — the sweep has to reach it through its own entry point.
+        "win32u.dll" => e(crate::win32u::dispatch(ctx, name)),
         "winmm.dll" => e(crate::winmm::dispatch_winmm_extra(ctx, name)),
         "advapi32.dll" => e(crate::advapi32::dispatch_advapi32_extra(ctx, name)),
         "ws2_32.dll" => e(crate::ws2_32::dispatch_ws2(ctx, name)),

@@ -110,6 +110,7 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "advapi32.dll"
             | "user32.dll"
             | "gdi32.dll"
+            | "win32u.dll"
             | "winmm.dll"
             | "d3d9.dll"
             | "shlwapi.dll"
@@ -361,6 +362,7 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "shlwapi.dll" => crate::shlwapi::EXPORTS.contains(&n),
         "user32.dll" => crate::user32::EXPORTS.contains(&n),
         "gdi32.dll" => crate::gdi32::EXPORTS.contains(&n),
+        "win32u.dll" => crate::win32u::EXPORTS.contains(&n),
         "winmm.dll" => crate::winmm::EXPORTS.contains(&n),
         "advapi32.dll" => crate::advapi32::EXPORTS.contains(&n),
         "kernel32.dll" => crate::kernel32::EXPORTS.contains(&n),
@@ -423,6 +425,7 @@ pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
     ("shlwapi.dll", crate::shlwapi::EXPORTS),
     ("user32.dll", crate::user32::EXPORTS),
     ("gdi32.dll", crate::gdi32::EXPORTS),
+    ("win32u.dll", crate::win32u::EXPORTS),
     ("winmm.dll", crate::winmm::EXPORTS),
     ("advapi32.dll", crate::advapi32::EXPORTS),
     ("kernel32.dll", crate::kernel32::EXPORTS),
