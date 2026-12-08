@@ -212,6 +212,11 @@ pub enum DllId {
     /// CLR hosting: runtime version, host objects and the `fusion` cache view
     /// (`mscoree.dll`, `mscorwks.dll`, `clr.dll`, `fusion.dll`).
     Clr,
+    /// Windows Runtime objects: `HSTRING`-backed class instances, activation
+    /// factories, async operations, and the XAML element tree
+    /// (`combase.dll`, the 10 companion DLLs, the 28 `windows.*.dll`
+    /// activation servers).
+    Winrt,
 }
 
 impl DllId {
@@ -296,6 +301,7 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Mf => (33, "mf"),
         DllId::Vulkan => (34, "vulkan"),
         DllId::Clr => (35, "clr"),
+        DllId::Winrt => (36, "winrt"),
     }
 }
 
@@ -924,6 +930,13 @@ impl WinApiState {
     /// Mutable access to CLR hosting state (`mscoree.dll`, `fusion.dll`).
     pub fn clr(&mut self) -> &mut crate::clr::ClrState {
         self.dll_states.get_or_init::<crate::clr::ClrState>(DllId::Clr)
+    }
+
+    /// Mutable access to Windows Runtime objects and the XAML element tree
+    /// (`combase.dll`, the companion DLLs, the `windows.*.dll` servers).
+    pub fn winrt(&mut self) -> &mut crate::winrt::WinrtState {
+        self.dll_states
+            .get_or_init::<crate::winrt::WinrtState>(DllId::Winrt)
     }
 
     /// Mutable access to DirectComposition visual tree state (`dcomp.dll`).

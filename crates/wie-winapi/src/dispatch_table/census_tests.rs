@@ -255,6 +255,11 @@ fn dispatch_soft(
             }
             e(crate::dinput::dispatch_object_method(ctx, name))
         }
+        // The Windows Runtime stack: one router for `combase.dll`, the
+        // companion DLLs and the `windows.*.dll` servers, keyed by library.
+        other if crate::winrt::is_winrt_library(other) => {
+            e(crate::winrt::dispatch_winrt(ctx, library, name))
+        }
         other => panic!("{other} is in SOFT_EXPORT_CENSUS but has no dispatch_soft arm"),
     }
 }
@@ -271,6 +276,37 @@ fn every_census_name_has_a_dispatch_arm() {
     for (library, names) in SOFT_EXPORT_CENSUS {
         assert!(!names.is_empty(), "{library} census list is empty");
         assert_all_reachable(library, names);
+    }
+}
+
+/// The Windows Runtime stack's own census: every export of every WinRT library
+/// reaches a handler.
+///
+/// The WinRT tables are what `wie inspect` reports and what
+/// `is_winapi_implemented` consults, so a row that does not dispatch is the
+/// same silent drift the soft census exists to catch — measured on 40 libraries
+/// (combase, 10 companions, 29 `windows.*.dll`) and their shared export sets.
+#[test]
+fn every_winrt_library_export_dispatches() {
+    let rows = crate::winrt::census();
+    assert_eq!(rows.len(), 40, "one row per WinRT library");
+    for (library, names) in rows {
+        assert!(
+            crate::winrt::is_winrt_library(library),
+            "{library} is in the WinRT census but the router does not claim it"
+        );
+        assert!(!names.is_empty(), "{library} census list is empty");
+        assert_all_reachable(library, names);
+        for name in names {
+            assert!(
+                crate::is_winapi_implemented(library, name),
+                "{library}!{name} is in the WinRT census but the oracle reports it unimplemented"
+            );
+            assert!(
+                crate::is_winapi_library(library),
+                "{library} is in the WinRT census but is not classified as a WinAPI library"
+            );
+        }
     }
 }
 

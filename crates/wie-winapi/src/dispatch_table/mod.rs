@@ -371,6 +371,16 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // WINDOWS RUNTIME — `combase.dll` (`RoInitialize`, the six `HSTRING`
+    // exports, `RoGetActivationFactory`/`RoActivateInstance`, and every
+    // `IWinRT_*` vtable slot `fake_va` routes here), plus the 10 companion
+    // DLLs and the 29 `windows.*.dll` activation servers. One arm for all of
+    // them: the library name is what tells the router which server answered.
+    if crate::winrt::is_winrt_library(library)
+        && let Some(r) = crate::winrt::dispatch_winrt(ctx, library, name)?
+    {
+        return Ok(r);
+    }
     // Mingw runtime DLLs (pthread, libstdc++).
     if library.eq_ignore_ascii_case("libwinpthread-1.dll")
         || library.eq_ignore_ascii_case("libwinpthread-1")

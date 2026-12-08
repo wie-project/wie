@@ -178,6 +178,10 @@ pub fn is_winapi_library(library: &str) -> bool {
         || lower.starts_with("libwinpthread")
         || lower.starts_with("libstdc++")
         || is_host_api_set(lower)
+        // The Windows Runtime stack: `combase.dll`, the 10 companion DLLs and
+        // the 29 `windows.*.dll` activation servers are host-served modules
+        // with no guest image of their own.
+        || crate::winrt::is_winrt_library(lower)
 }
 
 /// How WIE resolves a DLL under the hybrid boundary: native PE code inside the
@@ -414,6 +418,7 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "mfplat.dll" | "mf.dll" | "mfreadwrite.dll" | "mfplay.dll" | "evr.dll" | "dxva2.dll"
         | "winedmo.dll" | "winegstreamer.dll" => crate::mf::EXPORTS.contains(&n),
         "vulkan-1.dll" | "winevulkan.dll" => crate::vulkan::EXPORTS.contains(&n),
+        lib if crate::winrt::is_winrt_library(lib) => crate::winrt::is_export(lib, n),
         _ => false,
     }
 }

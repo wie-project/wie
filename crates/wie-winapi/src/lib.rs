@@ -114,6 +114,11 @@ pub mod winhttp;
 pub mod wininet;
 pub mod winmm;
 pub mod winspool;
+// The Windows Runtime host stack: `combase.dll` (`Ro*` activation, `HSTRING`,
+// `IWinRT_*` vtable slots), the 10 companion DLLs and the 29 `windows.*.dll`
+// servers (28 families plus `windows.ui.xaml.dll`, the pure-Rust retained UI
+// engine).
+pub mod winrt;
 pub mod wpcap;
 pub mod ws2_32;
 pub use bottle::{bottle_root_from_env, drive_d_from_env, guest_path_to_host};

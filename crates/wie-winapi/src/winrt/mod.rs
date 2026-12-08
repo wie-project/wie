@@ -1,0 +1,1032 @@
+//! The Windows Runtime host stack.
+//!
+//! A WinRT guest reaches Windows through exactly one seam: an activation
+//! server. `combase.dll` turns a runtime class name into an
+//! `IActivationFactory`, the factory turns it into an object, and every method
+//! on that object is a vtable slot. WIE implements the whole chain host-side:
+//!
+//! | DLLs | what a guest asks them for |
+//! |---|---|
+//! | `combase.dll` | `RoInitialize`, `RoGetActivationFactory`, `RoActivateInstance`, the six `Windows*String` (`HSTRING`) exports, and the `IWinRT_*` vtable slots every WinRT object's methods dispatch through |
+//! | the 10 companion DLLs ([`companions`]) | `coremessaging` (the dispatcher queue), `twinapi.appcore` (`CoreApplication`/`CoreWindow`), `bcp47langs` (BCP-47 language APIs), plus the thread-pool, crypto, manipulation, data-exchange, geolocation, gaming-UI and AppX client servers |
+//! | the 28 `windows.*.dll` activation servers ([`core_dlls`]) | `DllGetActivationFactory` / `DllCanUnloadNow` / `DllGetClassObject`, and the runtime classes each one owns |
+//! | `windows.ui.xaml.dll` ([`xaml`]) | the retained UI engine: `XamlReader.Load`, the dependency-property store, and two-pass measure/arrange layout |
+//!
+//! # Why every object lives on the extended-COM window
+//!
+//! A WinRT method has no export name: the guest loads a vtable slot and calls
+//! it. Each slot therefore has to be a host-stop address `wie-runtime` can
+//! name, and the dense COM window is full. WinRT rides
+//! [`EXT_COM_WINRT_BASE`](crate::fake_va::EXT_COM_WINRT_BASE) —
+//! `0x0500..=0x05FF` — which [`crate::fake_va::ext_com_library_and_prefix`]
+//! already routes to `"combase.dll"` with `"IWinRT_{iface:04X}::Slot{slot:03}"`
+//! names. This module is the router for those names, so it is also the single
+//! place `dispatch_table` needs an arm for.
+//!
+//! # Interfaces are shapes, classes are data
+//!
+//! A vtable slot number is only meaningful together with the interface it
+//! belongs to, so the interface id is what the router switches on. WinRT's
+//! generic interfaces (`IVectorView<T>`, `IAsyncOperation<T>`, …) have one
+//! *shape* per interface family and one *payload type* per instantiation, so
+//! WIE keeps one interface id per family and the element type in the object
+//! ([`Payload`]). Runtime classes, by contrast, are data: [`registry`] holds a
+//! [`registry::ClassSpec`] row per class naming its DLL, what
+//! `ActivateInstance` builds, and its statics methods in slot order.
+//!
+//! # Deliberate limits
+//!
+//! * `QueryInterface` answers the IIDs in [`answer_iids`] plus `IUnknown`; any
+//!   other IID is `E_NOINTERFACE`. WIE has no type library to resolve an
+//!   interface from, so answering an unlisted IID would be guessing at a
+//!   vtable shape instead of refusing it.
+//! * `GetIids` reports an empty set: the IIDs are what a component-agnostic
+//!   caller enumerates, and no guest WIE hosts iterates them in practice.
+//! * Apartment marshalling, `RoRegisterActivationFactories`, and the
+//!   `IComCallableWrapper` bridge do not exist: every object is an in-process
+//!   host object and no guest thread ever crosses an apartment boundary with
+//!   one.
+
+pub(crate) mod async_op;
+pub(crate) mod collections;
+pub(crate) mod companions;
+pub(crate) mod core_dlls;
+pub(crate) mod hstring;
+pub(crate) mod objects;
+pub(crate) mod registry;
+pub(crate) mod services;
+pub(crate) mod xaml;
+
+#[cfg(test)]
+mod tests;
+
+use ahash::HashMap;
+use anyhow::Result;
+use wie_cpu::CpuEngine;
+
+use crate::fake_va::EXT_COM_WINRT_BASE;
+use crate::guest_memory::{read_bytes, write_u32, write_u64};
+use crate::host_com::{ComRefCounter, IID_IUNKNOWN, alloc_ext_com_object};
+use crate::{HandlerContext, WinApiHandlerResult};
+
+// ── HRESULTs ───────────────────────────────────────────────────────────
+//
+// The WinRT surface answers HRESULTs, never Win32 error codes, so every
+// handler below returns one of these.
+
+/// `S_OK`.
+pub(crate) const S_OK: u64 = 0x0000_0000;
+/// `S_FALSE`.
+pub(crate) const S_FALSE: u64 = 0x0000_0001;
+/// `E_NOTIMPL`.
+pub(crate) const E_NOTIMPL: u64 = 0x8000_4001;
+/// `E_NOINTERFACE`.
+pub(crate) const E_NOINTERFACE: u64 = 0x8000_4002;
+/// `E_POINTER`.
+pub(crate) const E_POINTER: u64 = 0x8000_4003;
+/// `E_BOUNDS` — an index past the end of a vector or map.
+pub(crate) const E_BOUNDS: u64 = 0x8000_000B;
+/// `E_INVALIDARG`.
+pub(crate) const E_INVALIDARG: u64 = 0x8007_0057;
+/// `E_OUTOFMEMORY`.
+pub(crate) const E_OUTOFMEMORY: u64 = 0x8007_000E;
+/// `E_ILLEGAL_STATE_CHANGE` — `GetResults` on an operation that has not
+/// finished, or a state transition WinRT does not allow.
+pub(crate) const E_ILLEGAL_STATE: u64 = 0x8000_0011;
+/// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` — the "call again with a
+/// bigger buffer" answer the wide-string protocols are built on.
+pub(crate) const E_INSUFFICIENT_BUFFER: u64 = 0x8007_007A;
+/// `CLASS_E_CLASSNOTAVAILABLE` — no factory for that runtime class name.
+pub(crate) const CLASS_E_CLASSNOTAVAILABLE: u64 = 0x8004_0111;
+
+// ── Interface ids ──────────────────────────────────────────────────────
+//
+// One id per interface *shape*, as offsets from
+// [`EXT_COM_WINRT_BASE`] so the family layout reads at a glance. The numbers
+// must stay inside `0x0500..=0x05FF`: that is the range
+// `fake_va::ext_com_library_and_prefix` routes to `combase.dll`.
+
+/// `IActivationFactory`: `IInspectable` (slots 0–5) plus `ActivateInstance` (6).
+pub(crate) const IFACE_ACTIVATION_FACTORY: u16 = EXT_COM_WINRT_BASE;
+
+/// A class's statics interface: `IInspectable` (0–5) then its methods from 6
+/// in [`registry::ClassSpec::statics`] order.
+pub(crate) const IFACE_STATICS: u16 = EXT_COM_WINRT_BASE + 1;
+
+/// `IAsyncAction`: 6 `put_Completed`, 7 `get_Completed`, 8 `GetResults`.
+pub(crate) const IFACE_ASYNC_ACTION: u16 = EXT_COM_WINRT_BASE + 2;
+
+/// `IAsyncOperation<T>`: 6 `put_Completed`, 7 `get_Completed`, 8 `GetResults`.
+pub(crate) const IFACE_ASYNC_OPERATION: u16 = EXT_COM_WINRT_BASE + 3;
+
+/// `IAsyncInfo`: 6 `get_Id`, 7 `get_Status`, 8 `get_ErrorCode`, 9 `Cancel`,
+/// 10 `Close`.
+pub(crate) const IFACE_ASYNC_INFO: u16 = EXT_COM_WINRT_BASE + 4;
+
+/// `IVectorView<T>`: 6 `First`, 7 `GetAt`, 8 `get_Size`, 9 `IndexOf`,
+/// 10 `GetMany`.
+pub(crate) const IFACE_VECTOR_VIEW: u16 = EXT_COM_WINRT_BASE + 5;
+
+/// `IMapView<K,V>`: 6 `First`, 7 `Lookup`, 8 `get_Size`, 9 `HasKey`, 10 `Split`.
+pub(crate) const IFACE_MAP_VIEW: u16 = EXT_COM_WINRT_BASE + 6;
+
+/// A bare `IInspectable`: the shape of an object whose only contract is
+/// identity (`IPropertyValue` results, session-style tokens, …).
+pub(crate) const IFACE_INSPECTABLE: u16 = EXT_COM_WINRT_BASE + 7;
+
+/// `IStorageItem`: 6 `RenameAsync`, 7 `DeleteAsync`, 8 `get_IsOfType`,
+/// 9 `get_FileAttributes`, 10 `get_DateCreated`, 11 `get_Path`, 12 `get_Name`.
+pub(crate) const IFACE_STORAGE_ITEM: u16 = EXT_COM_WINRT_BASE + 8;
+
+/// `IStorageFolder`: the `IStorageItem` slots, then 13 `CreateFileAsync`,
+/// 14 `CreateFolderAsync`, 15 `GetFileAsync`, 16 `GetFolderAsync`,
+/// 17 `GetItemAsync`, 18 `GetFilesAsync`, 19 `GetFoldersAsync`,
+/// 20 `GetItemsAsync`.
+pub(crate) const IFACE_STORAGE_FOLDER: u16 = EXT_COM_WINRT_BASE + 9;
+
+/// `IStorageFile`: the `IStorageItem` slots, then 13 `get_ContentType`,
+/// 14 `get_FileType`, 15 `OpenAsync`, 16 `OpenReadAsync`,
+/// 17 `OpenSequentialReadAsync`.
+pub(crate) const IFACE_STORAGE_FILE: u16 = EXT_COM_WINRT_BASE + 0x0A;
+
+/// `IBuffer`: 6 `get_Capacity`, 7 `get_Length`, 8 `put_Length`.
+pub(crate) const IFACE_BUFFER: u16 = EXT_COM_WINRT_BASE + 0x0B;
+
+/// `IMemoryBuffer`: 6 `CreateReference`.
+pub(crate) const IFACE_MEMORY_BUFFER: u16 = EXT_COM_WINRT_BASE + 0x0C;
+
+/// `IApplicationData`: 6 `get_LocalFolder`, 7 `get_RoamingFolder`,
+/// 8 `get_TemporaryFolder`, 9 `get_LocalPath`, 10 `get_Version`,
+/// 11 `ClearAsync`.
+pub(crate) const IFACE_APPLICATION_DATA: u16 = EXT_COM_WINRT_BASE + 0x0D;
+
+/// `IUriRuntimeClass`: 6 `get_AbsoluteUri`, 7 `get_DisplayUri`,
+/// 8 `get_Domain`, 9 `get_Extension`, 10 `get_Fragment`, 11 `get_Host`,
+/// 12 `get_Password`, 13 `get_Path`, 14 `get_Query`, 15 `get_QueryParsed`,
+/// 16 `get_RawUri`, 17 `get_SchemeName`, 18 `get_UserName`, 19 `Equals`,
+/// 20 `CombineUri`.
+pub(crate) const IFACE_URI: u16 = EXT_COM_WINRT_BASE + 0x0E;
+
+/// `IPropertyValue`: 6 `get_Type`, 7 `get_IsNumericScalar`, 8 `GetUInt8`,
+/// 9 `GetInt16`, 10 `GetUInt16`, 11 `GetInt32`, 12 `GetUInt32`, 13 `GetInt64`,
+/// 14 `GetUInt64`, 15 `GetSingle`, 16 `GetDouble`, 17 `GetChar16`,
+/// 18 `GetBoolean`, 19 `GetString`, 20 `GetGuid`, 21 `GetDateTime`,
+/// 22 `GetTimeSpan`, 23 `GetPoint`, 24 `GetSize`, 25 `GetRect`.
+pub(crate) const IFACE_PROPERTY_VALUE: u16 = EXT_COM_WINRT_BASE + 0x0F;
+
+/// `IGamepad`: 6 `get_VendorId`, 7 `get_ProductId`, 8 `get_DisplayName`,
+/// 9 `get_Headset`, 10 `get_IsWireless`, 11 `get_User`, 12 `get_Gamepad`,
+/// 13 `add_HeadsetConnected`, 14 `remove_HeadsetConnected`,
+/// 15 `add_UserChanged`, 16 `remove_UserChanged`.
+pub(crate) const IFACE_GAMEPAD: u16 = EXT_COM_WINRT_BASE + 0x10;
+
+/// `ILanguage`: 6 `get_LanguageTag`, 7 `get_DisplayName`,
+/// 8 `get_NativeName`, 9 `get_ScriptName`.
+pub(crate) const IFACE_LANGUAGE: u16 = EXT_COM_WINRT_BASE + 0x11;
+
+/// `IGeographicRegion`: 6 `get_Code`, 7 `get_DisplayName`, 8 `get_NativeName`,
+/// 9 `get_Currencies`, 10 `get_IsSupported`.
+pub(crate) const IFACE_GEOGRAPHIC_REGION: u16 = EXT_COM_WINRT_BASE + 0x12;
+
+/// `IUISettings`: 6 `get_HandPreference`, 7 `get_CursorSize`,
+/// 8 `get_ScrollBarSize`, 9 `get_ScrollBarArrowSize`,
+/// 10 `get_MessageDuration`, 11 `get_AnimationsEnabled`,
+/// 12 `get_CaretBrowsingEnabled`, 13 `get_CaretBlinkRate`,
+/// 14 `get_DoubleClickTime`, 15 `get_MouseHoverTime`,
+/// 16 `get_TextScaleFactor`, 17 `get_UIElementColor`.
+pub(crate) const IFACE_UI_SETTINGS: u16 = EXT_COM_WINRT_BASE + 0x13;
+
+/// `IDispatcherQueue`: 6 `CreateTimer`, 7 `TryEnqueue`, 8 `TryEnqueueNextTick`,
+/// 9 `get_HasThreadAccess`, 10 `add_ShutdownCompleted`,
+/// 11 `remove_ShutdownCompleted`, 12 `add_ShutdownStarting`,
+/// 13 `remove_ShutdownStarting`.
+pub(crate) const IFACE_DISPATCHER_QUEUE: u16 = EXT_COM_WINRT_BASE + 0x14;
+
+/// `IDispatcherQueueController`: 6 `get_DispatcherQueue`, 7 `ShutdownQueueAsync`.
+pub(crate) const IFACE_DISPATCHER_QUEUE_CONTROLLER: u16 = EXT_COM_WINRT_BASE + 0x15;
+
+/// `ICoreWindow`: 6 `get_AutomationHostProvider`, 7 `get_Bounds`,
+/// 8 `get_CoreWindow`, 9 `get_Dispatcher`, 10 `get_FlowDirection`,
+/// 11 `get_IsInputEnabled`, 12 `put_IsInputEnabled`, 13 `get_PointerCursor`,
+/// 14 `put_PointerCursor`, 15 `get_Visible`, 16 `Activate`,
+/// 17 `Close`, 18 `GetKeyState`.
+pub(crate) const IFACE_CORE_WINDOW: u16 = EXT_COM_WINRT_BASE + 0x16;
+
+/// `IDisplayInformation`: 6 `get_CurrentOrientation`, 7 `get_NativeOrientation`,
+/// 8 `get_ResolutionScale`, 9 `get_LogicalDpi`, 10 `get_RawDpiX`,
+/// 11 `get_RawDpiY`, 12 `add_OrientationChanged`, 13 `remove_OrientationChanged`,
+/// 14 `add_DpiChanged`, 15 `remove_DpiChanged`, 16 `GetForCurrentView`.
+pub(crate) const IFACE_DISPLAY_INFORMATION: u16 = EXT_COM_WINRT_BASE + 0x17;
+
+/// `IApplicationView`: 6 `get_AdjacentToLeftDisplayEdge`,
+/// 7 `get_AdjacentToRightDisplayEdge`, 8 `get_DesiredBoundsMode`,
+/// 9 `put_DesiredBoundsMode`, 10 `get_IsFullScreen`,
+/// 11 `get_IsOnLockScreen`, 12 `get_IsScreenCaptureEnabled`,
+/// 13 `put_IsScreenCaptureEnabled`, 14 `get_Title`, 15 `put_Title`,
+/// 16 `get_Id`, 17 `TryEnterFullScreenMode`, 18 `ExitFullScreenMode`.
+pub(crate) const IFACE_APPLICATION_VIEW: u16 = EXT_COM_WINRT_BASE + 0x18;
+
+/// A class whose guest-visible state is one string (a `HostName`'s canonical
+/// name, a package's family name, a JSON scalar): 6 `get_Name`, 7 `get_Id`.
+pub(crate) const IFACE_NAMED: u16 = EXT_COM_WINRT_BASE + 0x1C;
+
+/// A XAML element (every `DependencyObject` in the tree shares this shape):
+/// 6 `get_Name`, 7 `put_Name`, 8 `get_Width`, 9 `put_Width`, 10 `get_Height`,
+/// 11 `put_Height`, 12 `get_Margin`, 13 `put_Margin`, 14 `Measure`,
+/// 15 `Arrange`, 16 `get_ActualWidth`, 17 `get_ActualHeight`,
+/// 18 `get_ChildrenCount`, 19 `GetChildAt`, 20 `AppendChild`,
+/// 21 `get_Parent`, 22 `GetValue`, 23 `SetValue`, 24 `GetTypeName`.
+pub(crate) const IFACE_XAML_ELEMENT: u16 = EXT_COM_WINRT_BASE + 0x19;
+
+/// `IApplication` (`Windows.UI.Xaml.Application`): 6 `get_Resources`,
+/// 7 `get_RequestedTheme`, 8 `Exit`, 9 `add_UnhandledException`,
+/// 10 `remove_UnhandledException`.
+pub(crate) const IFACE_XAML_APPLICATION: u16 = EXT_COM_WINRT_BASE + 0x1A;
+
+/// `IWindow` (`Windows.UI.Xaml.Window`): 6 `get_Bounds`, 7 `get_Visible`,
+/// 8 `get_Content`, 9 `put_Content`, 10 `get_CoreWindow`, 11 `Activate`,
+/// 12 `Close`.
+pub(crate) const IFACE_XAML_WINDOW: u16 = EXT_COM_WINRT_BASE + 0x1B;
+
+/// Vtable length of `IActivationFactory` (slots 0–6).
+pub(crate) const ACTIVATION_FACTORY_SLOTS: u8 = 7;
+
+// ── IIDs ───────────────────────────────────────────────────────────────
+//
+// A `GUID` in guest memory is `{ u32, u16, u16, u8[8] }` little-endian, so each
+// array is the wire form of the documented `{…}` spelling.
+
+/// `IID_IInspectable` = `{AF86E2E0-B12D-4C6A-9C5A-D7AA65101E90}`.
+pub(crate) const IID_IINSPECTABLE: [u8; 16] = [
+    0xE0, 0xE2, 0x86, 0xAF, 0x2D, 0xB1, 0x6A, 0x4C, 0x9C, 0x5A, 0xD7, 0xAA, 0x65, 0x10, 0x1E, 0x90,
+];
+
+/// `IID_IActivationFactory` = `{00000035-0000-0000-C000-000000000046}`.
+pub(crate) const IID_IACTIVATION_FACTORY: [u8; 16] = [
+    0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+/// `IID_IAsyncInfo` = `{00000036-0000-0000-C000-000000000046}`.
+pub(crate) const IID_IASYNC_INFO: [u8; 16] = [
+    0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+/// `IID_IAsyncAction` = `{5A648006-843A-4DA9-865B-9D26E5DFAD7B}`.
+pub(crate) const IID_IASYNC_ACTION: [u8; 16] = [
+    0x06, 0x80, 0x64, 0x5A, 0x3A, 0x84, 0xA9, 0x4D, 0x86, 0x5B, 0x9D, 0x26, 0xE5, 0xDF, 0xAD, 0x7B,
+];
+
+/// `IID_IBuffer` = `{905A0FE0-BC53-11DF-8C49-001E4FC686DA}`.
+pub(crate) const IID_IBUFFER: [u8; 16] = [
+    0xE0, 0x0F, 0x5A, 0x90, 0x53, 0xBC, 0xDF, 0x11, 0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA,
+];
+
+/// `IID_IStorageItem` = `{4207A996-CA2F-42F7-BDE8-8B10457A7F30}`.
+pub(crate) const IID_ISTORAGE_ITEM: [u8; 16] = [
+    0x96, 0xA9, 0x07, 0x42, 0x2F, 0xCA, 0xF7, 0x42, 0xBD, 0xE8, 0x8B, 0x10, 0x45, 0x7A, 0x7F, 0x30,
+];
+
+/// `IID_IStorageFolder` = `{72D1CB78-B3EF-4F75-A80B-204A90BFABBA}`.
+pub(crate) const IID_ISTORAGE_FOLDER: [u8; 16] = [
+    0x78, 0xCB, 0xD1, 0x72, 0xEF, 0xB3, 0x75, 0x4F, 0xA8, 0x0B, 0x20, 0x4A, 0x90, 0xBF, 0xAB, 0xBA,
+];
+
+/// `IID_IStorageFile` = `{FA3F6186-4214-428C-A4AE-C66F9CAE4376}`.
+pub(crate) const IID_ISTORAGE_FILE: [u8; 16] = [
+    0x86, 0x61, 0x3F, 0xFA, 0x14, 0x42, 0x8C, 0x42, 0xA4, 0xAE, 0xC6, 0x6F, 0x9C, 0xAE, 0x43, 0x76,
+];
+
+/// `IID_IUriRuntimeClass` = `{9E365E57-48B8-4160-956F-C7385120BBFC}`.
+pub(crate) const IID_IURI: [u8; 16] = [
+    0x57, 0x5E, 0x36, 0x9E, 0xB8, 0x48, 0x60, 0x41, 0x95, 0x6F, 0xC7, 0x38, 0x51, 0x20, 0xBB, 0xFC,
+];
+
+/// `IID_IPropertyValue` = `{4BD682DD-7554-40E9-9A9B-82654EDE7E62}`.
+pub(crate) const IID_IPROPERTY_VALUE: [u8; 16] = [
+    0xDD, 0x82, 0xD6, 0x4B, 0x54, 0x75, 0xE9, 0x40, 0x9A, 0x9B, 0x82, 0x65, 0x4E, 0xDE, 0x7E, 0x62,
+];
+
+/// `IID_IUISettings` = `{85361600-1C63-4627-BCB1-3A89CB4BCF9B}`.
+pub(crate) const IID_IUISETTINGS: [u8; 16] = [
+    0x00, 0x16, 0x36, 0x85, 0x63, 0x1C, 0x27, 0x46, 0xBC, 0xB1, 0x3A, 0x89, 0xCB, 0x4B, 0xCF, 0x9B,
+];
+
+/// The IIDs an object of interface shape `iface` answers besides `IUnknown`.
+///
+/// This is the whole of `QueryInterface`'s knowledge: an IID outside it is
+/// `E_NOINTERFACE`, which is a legitimate COM answer and, unlike a guess,
+/// cannot hand a caller a vtable whose slots mean something else. `IInspectable`
+/// is deliberately absent — [`inspectable_slot`] answers it for every object.
+#[must_use]
+pub(crate) const fn answer_iids(iface: u16) -> &'static [[u8; 16]] {
+    match iface {
+        IFACE_ACTIVATION_FACTORY => &[IID_IACTIVATION_FACTORY],
+        IFACE_ASYNC_ACTION => &[IID_IASYNC_ACTION, IID_IASYNC_INFO],
+        IFACE_ASYNC_OPERATION => &[IID_IASYNC_INFO],
+        IFACE_ASYNC_INFO => &[IID_IASYNC_INFO],
+        IFACE_STORAGE_FOLDER => &[IID_ISTORAGE_FOLDER, IID_ISTORAGE_ITEM],
+        IFACE_STORAGE_FILE => &[IID_ISTORAGE_FILE, IID_ISTORAGE_ITEM],
+        IFACE_BUFFER | IFACE_MEMORY_BUFFER => &[IID_IBUFFER],
+        IFACE_URI => &[IID_IURI],
+        IFACE_PROPERTY_VALUE => &[IID_IPROPERTY_VALUE],
+        IFACE_UI_SETTINGS => &[IID_IUISETTINGS],
+        _ => &[],
+    }
+}
+
+// ── Values and payloads ────────────────────────────────────────────────
+
+/// A dynamic WinRT value: what an `IPropertyValue`, an `IVectorView<T>` item,
+/// an `IMapView<K,V>` key or value, or an `IAsyncOperation<T>` result carries.
+///
+/// One enum rather than a type parameter per element type: the payload of a
+/// host object is already dynamically typed, and every consumer of a `Value`
+/// (the property reader, the vector reader, the async result reader) matches on
+/// it anyway.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Value {
+    /// No value at all: the `IAsyncAction` result, or an unset property.
+    Empty,
+    /// `Boolean`.
+    Bool(bool),
+    /// `Int32`.
+    I32(i32),
+    /// `UInt32`.
+    U32(u32),
+    /// `UInt64` (`Int64` rides the same storage and is read back through
+    /// `GetInt64`, which reports the same bits).
+    U64(u64),
+    /// `Double`.
+    F64(f64),
+    /// `HSTRING`.
+    Str(String),
+    /// A live WinRT object, by its guest address.
+    Object(u64),
+}
+
+/// The payload of one host WinRT object.
+///
+/// The variant *is* the object's interface shape: [`WinrtObject::iface`] names
+/// the vtable layout and this names what the slots answer.
+#[derive(Debug, Clone)]
+pub(crate) enum Payload {
+    /// An `IActivationFactory` or the statics half of one, for a runtime class
+    /// named by its [`WinrtObject::class`].
+    Factory,
+    /// An `IAsyncAction` / `IAsyncOperation<T>` body, shared with its
+    /// `IAsyncInfo` twin through the id.
+    Async(async_op::AsyncOpId),
+    /// An `IVectorView<T>`.
+    Vector(Vec<Value>),
+    /// An `IMapView<K,V>`, in insertion order.
+    Map(Vec<(Value, Value)>),
+    /// A `StorageFolder` (`is_folder`) or `StorageFile` rooted at a guest path.
+    StorageItem {
+        /// Guest path (`C:\…`), the VFS key.
+        path: String,
+        /// Whether this is the folder half of `StorageItem`.
+        is_folder: bool,
+    },
+    /// An `IBuffer` / `IMemoryBuffer` with its bytes copied guest-side.
+    Buffer(Vec<u8>),
+    /// `ApplicationData`: its local, roaming and temporary roots.
+    ApplicationData,
+    /// A `Uri`, already resolved to an absolute URI string.
+    Uri {
+        /// The absolute URI text.
+        absolute: String,
+    },
+    /// An `IPropertyValue`-shaped wrapper around one [`Value`].
+    Property(Value),
+    /// A `Gamepad` and its last reading.
+    Gamepad(objects::GamepadSnapshot),
+    /// A `Language` (BCP-47 tag).
+    Language(String),
+    /// A `GeographicRegion` (ISO 3166 code).
+    Region(String),
+    /// A one-string identity object (`HostName`, `Package`, `JsonValue`).
+    Named(String),
+    /// A `UISettings` singleton.
+    UISettings,
+    /// A `DispatcherQueue`.
+    DispatcherQueue,
+    /// A `DispatcherQueueController`.
+    DispatcherQueueController,
+    /// A `CoreWindow`.
+    CoreWindow,
+    /// A `DisplayInformation`.
+    DisplayInformation,
+    /// An `ApplicationView`.
+    ApplicationView,
+    /// A XAML `DependencyObject`, by its node id in the tree.
+    Xaml(xaml::NodeId),
+    /// A `XamlApplication` / `XamlWindow` singleton.
+    XamlHost,
+    /// An object whose only contract is identity.
+    Inspectable,
+}
+
+/// One live host WinRT object.
+#[derive(Debug)]
+pub(crate) struct WinrtObject {
+    /// Which interface shape the vtable was built for.
+    pub(crate) iface: u16,
+    /// The runtime class name (`"Windows.Storage.StorageFolder"`).
+    pub(crate) class: String,
+    /// `AddRef`/`Release` count: the object dies at zero.
+    pub(crate) refs: ComRefCounter,
+    /// What the slots answer.
+    pub(crate) payload: Payload,
+}
+
+/// Host-side state for the whole Windows Runtime stack.
+///
+/// Lives in the [`crate::state::DllStateMap`] slot `DllId::Winrt`, so a guest
+/// that never touches WinRT never allocates it. Every lookup is keyed by the
+/// guest object address, which is also the address the guest calls back
+/// through — there is no handle indirection to get wrong.
+#[derive(Debug, Default)]
+pub struct WinrtState {
+    objects: HashMap<u64, WinrtObject>,
+    async_ops: HashMap<async_op::AsyncOpId, async_op::AsyncOp>,
+    next_async_id: async_op::AsyncOpId,
+    /// The XAML element tree and its dependency-property store.
+    pub(crate) xaml: xaml::XamlState,
+    /// How many `RoInitialize` calls are outstanding.
+    apartment_inits: u32,
+    /// The apartment the guest asked for (`0` MTA, `1` STA).
+    apartment: u32,
+    /// How many `DispatcherQueueController`s were created.
+    dispatcher_queues: u32,
+}
+
+impl WinrtState {
+    /// One live object.
+    #[must_use]
+    pub(crate) fn object(&self, address: u64) -> Option<&WinrtObject> {
+        self.objects.get(&address)
+    }
+
+    /// One live object, mutably.
+    pub(crate) fn object_mut(&mut self, address: u64) -> Option<&mut WinrtObject> {
+        self.objects.get_mut(&address)
+    }
+
+    /// The payload of one live object.
+    #[must_use]
+    pub(crate) fn payload(&self, address: u64) -> Option<&Payload> {
+        self.object(address).map(|object| &object.payload)
+    }
+
+    /// Record a freshly built object (one reference held by the caller).
+    pub(crate) fn insert(&mut self, address: u64, object: WinrtObject) {
+        self.objects.insert(address, object);
+    }
+
+    /// `AddRef`: the new reference count.
+    pub(crate) fn add_ref(&mut self, address: u64) -> u32 {
+        match self.objects.get_mut(&address) {
+            Some(object) => object.refs.add_ref(),
+            None => 0,
+        }
+    }
+
+    /// `Release`: the remaining reference count, dropping the object at zero.
+    ///
+    /// An object that shared an async body with an `IAsyncInfo` twin leaves the
+    /// body alive until the last of the two goes, so a guest that released one
+    /// and then polls through the other still sees its status.
+    pub(crate) fn release(&mut self, address: u64) -> u32 {
+        let dead = match self.objects.get_mut(&address) {
+            Some(object) => object.refs.release(),
+            None => return 0,
+        };
+        if !dead {
+            return self
+                .objects
+                .get(&address)
+                .map_or(0, |object| object.refs.count());
+        }
+        if let Some(object) = self.objects.remove(&address)
+            && let Payload::Async(id) = object.payload
+            && !self
+                .objects
+                .values()
+                .any(|live| matches!(live.payload, Payload::Async(live_id) if live_id == id))
+        {
+            self.async_ops.remove(&id);
+        }
+        0
+    }
+
+    /// How many objects are live (tests and diagnostics).
+    #[must_use]
+    pub fn live_objects(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// The apartment this process initialised (`0` MTA, `1` STA).
+    #[must_use]
+    pub fn apartment(&self) -> u32 {
+        self.apartment
+    }
+
+    /// Record one `RoInitialize`.
+    pub(crate) fn initialize(&mut self, apartment: u32) {
+        self.apartment_inits = self.apartment_inits.saturating_add(1);
+        self.apartment = apartment;
+    }
+
+    /// Record one `RoUninitialize`; reports whether anything was initialised.
+    pub(crate) fn uninitialize(&mut self) -> bool {
+        if self.apartment_inits == 0 {
+            return false;
+        }
+        self.apartment_inits = self.apartment_inits.saturating_sub(1);
+        true
+    }
+
+    /// How many `RoInitialize` calls are outstanding.
+    #[must_use]
+    pub fn apartment_inits(&self) -> u32 {
+        self.apartment_inits
+    }
+
+    /// Record one created dispatcher queue, returning its ordinal.
+    pub(crate) fn next_dispatcher_queue(&mut self) -> u32 {
+        self.dispatcher_queues = self.dispatcher_queues.saturating_add(1);
+        self.dispatcher_queues
+    }
+
+    /// How many dispatcher queues were created.
+    #[must_use]
+    pub fn dispatcher_queues(&self) -> u32 {
+        self.dispatcher_queues
+    }
+
+    /// Record an async body, returning its id.
+    pub(crate) fn insert_async(&mut self, op: async_op::AsyncOp) -> async_op::AsyncOpId {
+        self.next_async_id = self.next_async_id.saturating_add(1);
+        let id = self.next_async_id;
+        self.async_ops.insert(id, op);
+        id
+    }
+
+    /// One async body.
+    #[must_use]
+    pub(crate) fn async_op(&self, id: async_op::AsyncOpId) -> Option<&async_op::AsyncOp> {
+        self.async_ops.get(&id)
+    }
+
+    /// One async body, mutably.
+    pub(crate) fn async_op_mut(
+        &mut self,
+        id: async_op::AsyncOpId,
+    ) -> Option<&mut async_op::AsyncOp> {
+        self.async_ops.get_mut(&id)
+    }
+}
+
+// ── Object allocation ──────────────────────────────────────────────────
+
+/// Allocate a guest COM object for interface shape `iface` and record its
+/// payload, returning its address (`0` when the guest heap is exhausted).
+///
+/// The vtable length is fixed per interface shape, never per call, so a guest
+/// that walks past the last method reads an address the runtime reports as
+/// unresolved instead of another object's method.
+pub(crate) fn alloc_object(
+    engine: &mut dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    iface: u16,
+    class: &str,
+    payload: Payload,
+) -> Result<u64> {
+    let slots = vtable_len(iface)?;
+    let address = alloc_ext_com_object(engine, state, iface, slots)?;
+    if address == 0 {
+        return Ok(0);
+    }
+    state.winrt().insert(
+        address,
+        WinrtObject {
+            iface,
+            class: class.to_owned(),
+            refs: ComRefCounter::new(),
+            payload,
+        },
+    );
+    Ok(address)
+}
+
+/// Vtable length of interface shape `iface`.
+pub(crate) fn vtable_len(iface: u16) -> Result<u8> {
+    let slots = match iface {
+        IFACE_ACTIVATION_FACTORY => ACTIVATION_FACTORY_SLOTS,
+        IFACE_STATICS => registry::STATICS_LAST_SLOT,
+        IFACE_ASYNC_ACTION | IFACE_ASYNC_OPERATION => 9,
+        IFACE_ASYNC_INFO => 11,
+        IFACE_VECTOR_VIEW | IFACE_MAP_VIEW => 11,
+        IFACE_INSPECTABLE => 6,
+        IFACE_NAMED => 8,
+        IFACE_STORAGE_ITEM => 13,
+        IFACE_STORAGE_FOLDER => 21,
+        IFACE_STORAGE_FILE => 18,
+        IFACE_BUFFER | IFACE_MEMORY_BUFFER => 9,
+        IFACE_APPLICATION_DATA => 12,
+        IFACE_URI => 21,
+        IFACE_PROPERTY_VALUE => 26,
+        IFACE_GAMEPAD => 17,
+        IFACE_LANGUAGE => 10,
+        IFACE_GEOGRAPHIC_REGION => 11,
+        IFACE_UI_SETTINGS => 18,
+        IFACE_DISPATCHER_QUEUE => 14,
+        IFACE_DISPATCHER_QUEUE_CONTROLLER => 8,
+        IFACE_CORE_WINDOW => 19,
+        IFACE_DISPLAY_INFORMATION => 17,
+        IFACE_APPLICATION_VIEW => 19,
+        IFACE_XAML_ELEMENT => 25,
+        IFACE_XAML_APPLICATION => 11,
+        IFACE_XAML_WINDOW => 13,
+        other => {
+            anyhow::bail!("no vtable shape for WinRT interface {other:#06X}");
+        }
+    };
+    Ok(slots)
+}
+
+/// Write a freshly built object into a guest out-pointer slot.
+pub(crate) fn write_object_out(engine: &mut dyn CpuEngine, out: u64, object: u64) -> Result<()> {
+    write_u64(engine, out, object)
+}
+
+// ── The `IInspectable` base slots ──────────────────────────────────────
+
+/// Answer slots 0–5 (`QueryInterface`, `AddRef`, `Release`, `GetIids`,
+/// `GetRuntimeClassName`, `GetTrustLevel`) for the object `ctx` is called on.
+///
+/// `Ok(None)` means "not an `IInspectable` slot — the caller's own match
+/// decides". The answered IIDs are [`answer_iids`] of the object's own
+/// recorded shape.
+pub(crate) fn inspectable_slot(
+    ctx: &mut HandlerContext<'_>,
+    slot: u8,
+) -> Result<Option<WinApiHandlerResult>> {
+    if slot > 5 {
+        return Ok(None);
+    }
+    let this = ctx.engine.read_rcx()?;
+    // Which interfaces the object answers comes from the shape it was
+    // allocated with, not from the caller: a `QueryInterface` on a pointer WIE
+    // never handed out must not be able to claim an interface that exists.
+    let iids = ctx
+        .state
+        .winrt()
+        .object(this)
+        .map_or(&[][..], |object| answer_iids(object.iface));
+    match slot {
+        0 => {
+            let riid_ptr = ctx.engine.read_rdx()?;
+            let ppv = ctx.engine.read_r8()?;
+            if ppv == 0 {
+                return Ok(Some(ctx.finish(E_POINTER)?));
+            }
+            if riid_ptr != 0 {
+                let mut iid = [0_u8; 16];
+                read_bytes(&mut *ctx.engine, riid_ptr, &mut iid)?;
+                let answered =
+                    iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || answers(iids, &iid);
+                if answered && ctx.state.winrt().object(this).is_some() {
+                    ctx.state.winrt().add_ref(this);
+                    write_u64(&mut *ctx.engine, ppv, this)?;
+                    return Ok(Some(ctx.finish(S_OK)?));
+                }
+            }
+            write_u64(&mut *ctx.engine, ppv, 0)?;
+            Ok(Some(ctx.finish(E_NOINTERFACE)?))
+        }
+        1 => {
+            let refs = ctx.state.winrt().add_ref(this);
+            Ok(Some(ctx.finish(u64::from(refs))?))
+        }
+        2 => {
+            let refs = ctx.state.winrt().release(this);
+            Ok(Some(ctx.finish(u64::from(refs))?))
+        }
+        // 3: GetIids(this, ULONG *count, IID **iids) — an empty set.
+        3 => {
+            let count_ptr = ctx.engine.read_rdx()?;
+            let iids_ptr = ctx.engine.read_r8()?;
+            if count_ptr != 0 {
+                write_u32(&mut *ctx.engine, count_ptr, 0)?;
+            }
+            if iids_ptr != 0 {
+                write_u64(&mut *ctx.engine, iids_ptr, 0)?;
+            }
+            Ok(Some(ctx.finish(S_OK)?))
+        }
+        // 4: GetRuntimeClassName(this, HSTRING *className)
+        4 => {
+            let out = ctx.engine.read_rdx()?;
+            if out == 0 {
+                return Ok(Some(ctx.finish(E_POINTER)?));
+            }
+            let class = ctx.state.winrt().object(this).map_or_else(
+                || "Windows.Foundation.IInspectable".to_owned(),
+                |o| o.class.clone(),
+            );
+            let text = hstring::create(&mut *ctx.engine, ctx.state, &class)?;
+            write_u64(&mut *ctx.engine, out, text)?;
+            Ok(Some(ctx.finish(S_OK)?))
+        }
+        // 5: GetTrustLevel(this, TrustLevel *trustLevel) — BaseTrust (0).
+        _ => {
+            let out = ctx.engine.read_rdx()?;
+            if out != 0 {
+                write_u32(&mut *ctx.engine, out, 0)?;
+            }
+            Ok(Some(ctx.finish(S_OK)?))
+        }
+    }
+}
+
+/// Whether `iid` is one of `iids`.
+#[must_use]
+pub(crate) fn answers(iids: &[[u8; 16]], iid: &[u8; 16]) -> bool {
+    iids.iter().any(|candidate| candidate == iid)
+}
+
+// ── HSTRING helpers shared by the whole stack ──────────────────────────
+
+/// Read the `HSTRING` argument at `hstring`, or the empty string for null.
+pub(crate) fn read_hstring(engine: &mut dyn CpuEngine, hstring: u64) -> Result<String> {
+    hstring::read(engine, hstring)
+}
+
+/// Create an `HSTRING` out-parameter for `text` at `out`.
+pub(crate) fn write_hstring_out(
+    engine: &mut dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    out: u64,
+    text: &str,
+) -> Result<u64> {
+    if out == 0 {
+        return Ok(E_POINTER);
+    }
+    let value = hstring::create(engine, state, text)?;
+    if value == 0 {
+        return Ok(E_OUTOFMEMORY);
+    }
+    write_u64(engine, out, value)?;
+    Ok(S_OK)
+}
+
+// ── Dispatch ───────────────────────────────────────────────────────────
+
+/// Whether `library` is one of the 40 DLLs this module answers for:
+/// `combase.dll`, the 10 companion DLLs and the 29 `windows.*.dll` activation
+/// servers.
+///
+/// Answered from [`RUNTIME_DLLS`], the one list the router, the census and the
+/// tests all read — the per-family tables
+/// ([`companions::COMPANIONS`](companions::COMPANIONS),
+/// [`core_dlls::DLLS`](core_dlls::DLLS)) own the *exports* of those names, not
+/// whether they exist.
+#[must_use]
+pub fn is_winrt_library(library: &str) -> bool {
+    // Case-insensitive without allocating: this runs in the string-dispatch
+    // prologue, once per soft API call, so it must not build a `String`.
+    RUNTIME_DLLS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(library))
+}
+
+/// Every library this module serves, in census order.
+///
+/// The dispatch arm in `dispatch_table::dispatch_winapi` consults
+/// [`is_winrt_library`]; this list is what the census sweeps and what
+/// `wie inspect` reports, and the two are kept honest by
+/// `winrt::tests::every_advertised_library_dispatches`.
+pub(crate) const RUNTIME_DLLS: &[&str] = &[
+    "combase.dll",
+    "coremessaging.dll",
+    "twinapi.appcore.dll",
+    "threadpoolwinrt.dll",
+    "cryptowinrt.dll",
+    "directmanipulation.dll",
+    "dataexchange.dll",
+    "bcp47langs.dll",
+    "geolocation.dll",
+    "gamingtcui.dll",
+    "appxdeploymentclient.dll",
+    "windows.foundation.dll",
+    "windows.storage.dll",
+    "windows.storage.streams.dll",
+    "windows.storage.applicationdata.dll",
+    "windows.system.dll",
+    "windows.system.profile.systemid.dll",
+    "windows.gaming.input.dll",
+    "windows.gaming.ui.dll",
+    "windows.globalization.dll",
+    "windows.graphics.dll",
+    "windows.networking.dll",
+    "windows.networking.connectivity.dll",
+    "windows.web.http.dll",
+    "windows.media.dll",
+    "windows.media.speech.dll",
+    "windows.media.devices.dll",
+    "windows.devices.enumeration.dll",
+    "windows.devices.bluetooth.dll",
+    "windows.devices.usb.dll",
+    "windows.devices.sensors.dll",
+    "windows.devices.geolocation.dll",
+    "windows.security.credentials.dll",
+    "windows.security.cryptography.dll",
+    "windows.applicationmodel.dll",
+    "windows.data.json.dll",
+    "windows.ui.dll",
+    "windows.ui.viewmanagement.dll",
+    "windows.ui.composition.dll",
+    "windows.ui.xaml.dll",
+];
+
+/// Whether `library` (any case) serves `name`.
+///
+/// This is the oracle `dispatch_table::names::is_winapi_implemented` consults,
+/// so an import of a WinRT export resolves to a host slot instead of a missing
+/// stub. Distance from the dispatch itself is the point: the two agree because
+/// both read the same tables ([`EXPORTS`], [`companions::COMPANIONS`],
+/// [`core_dlls::EXPORTS`]).
+#[must_use]
+pub(crate) fn is_export(library: &str, name: &str) -> bool {
+    let lower = library.to_ascii_lowercase();
+    let folded = name.to_ascii_lowercase();
+    let folded = folded.as_str();
+    if lower == "combase.dll" {
+        return EXPORTS.contains(&folded);
+    }
+    if core_dlls::is_core(&lower) {
+        return core_dlls::EXPORTS.contains(&folded);
+    }
+    companions::companion(&lower).is_some_and(|companion| companion.exports.contains(&folded))
+}
+
+/// Every `(library, exports)` pair this module serves, for the census sweep.
+///
+/// A function rather than a `const` because the companion rows' export slices
+/// live in [`companions::Companion`] structs: the table is still single-source,
+/// and `dispatch_table::census_tests` proves every row dispatches. Test-only,
+/// because the production dispatch reads the same three tables by name and has
+/// no reason to materialise this view.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn census() -> Vec<(&'static str, &'static [&'static str])> {
+    RUNTIME_DLLS
+        .iter()
+        .map(|library| {
+            let exports = if *library == "combase.dll" {
+                EXPORTS
+            } else if core_dlls::is_core(library) {
+                core_dlls::EXPORTS
+            } else {
+                companions::companion(library).map_or(&[][..], |c| c.exports)
+            };
+            (*library, exports)
+        })
+        .collect()
+}
+
+/// Dispatch a WinRT name: an `IWinRT_*` vtable slot, or an export of one of the
+/// libraries this module serves.
+///
+/// `Ok(None)` means "not a WinRT name", which `dispatch_winapi` turns into the
+/// unsupported-API bail.
+pub(crate) fn dispatch_winrt(
+    ctx: &mut HandlerContext<'_>,
+    library: &str,
+    name: &str,
+) -> Result<Option<WinApiHandlerResult>> {
+    if let Some((iface, slot)) = parse_winrt_slot(name) {
+        return dispatch_slot(ctx, iface, slot);
+    }
+    let lower = library.to_ascii_lowercase();
+    if lower == "combase.dll" {
+        return dispatch_combase(ctx, name);
+    }
+    if core_dlls::is_core(&lower) {
+        return core_dlls::dispatch(ctx, &lower, name);
+    }
+    companions::dispatch(ctx, &lower, name)
+}
+
+/// Split `"IWinRT_050A::Slot007"` into `(0x050A, 7)`.
+///
+/// The name shape is [`crate::fake_va::ext_com_method_name`]'s, so this is the
+/// inverse of the encoder rather than a second convention: the hex id is what
+/// tells two interfaces of one family apart.
+fn parse_winrt_slot(name: &str) -> Option<(u16, u8)> {
+    let (prefix, rest) = name.split_once("::Slot")?;
+    let hex = prefix.strip_prefix("IWinRT_")?;
+    let iface = u16::from_str_radix(hex, 16).ok()?;
+    let slot = rest.parse::<u8>().ok()?;
+    Some((iface, slot))
+}
+
+/// Route one vtable slot to the handler that owns its interface shape.
+fn dispatch_slot(
+    ctx: &mut HandlerContext<'_>,
+    iface: u16,
+    slot: u8,
+) -> Result<Option<WinApiHandlerResult>> {
+    let result = match iface {
+        IFACE_ACTIVATION_FACTORY | IFACE_STATICS => {
+            registry::dispatch_factory_slot(ctx, iface, slot)?
+        }
+        IFACE_ASYNC_ACTION | IFACE_ASYNC_OPERATION | IFACE_ASYNC_INFO => {
+            async_op::dispatch_slot(ctx, iface, slot)?
+        }
+        IFACE_VECTOR_VIEW => collections::dispatch_vector_slot(ctx, slot)?,
+        IFACE_MAP_VIEW => collections::dispatch_map_slot(ctx, slot)?,
+        IFACE_XAML_ELEMENT => xaml::dispatch_element_slot(ctx, slot)?,
+        IFACE_XAML_APPLICATION | IFACE_XAML_WINDOW => xaml::dispatch_host_slot(ctx, iface, slot)?,
+        _ => services::dispatch_object_slot(ctx, iface, slot)?,
+    };
+    Ok(Some(result))
+}
+
+// ── combase.dll ────────────────────────────────────────────────────────
+
+/// The `combase.dll` exports this module serves.
+///
+/// These are the runtime's flat API — the six `HSTRING` helpers plus the
+/// activation entry points — and a guest reaches them either as an import from
+/// `combase.dll` itself or forwarded through `api-ms-win-ro-apis-*`.
+pub(crate) const EXPORTS: &[&str] = &[
+    "roinitialize",
+    "rouninitialize",
+    "rogetactivationfactory",
+    "roactivateinstance",
+    "windowscreatestring",
+    "windowscreatestringreference",
+    "windowsdeletestring",
+    "windowsgetstringrawbuffer",
+    "windowsduplicatestring",
+    "windowsgetstringlen",
+    "windowscomparestringordinal",
+];
+
+/// Dispatch a `combase.dll` export.
+fn dispatch_combase(
+    ctx: &mut HandlerContext<'_>,
+    name: &str,
+) -> Result<Option<WinApiHandlerResult>> {
+    let lower = name.to_ascii_lowercase();
+    let result = match lower.as_str() {
+        "roinitialize" => {
+            let apartment = u32::try_from(ctx.engine.read_rcx()?).unwrap_or(0);
+            ctx.state.winrt().initialize(apartment);
+            ctx.finish(S_OK)?
+        }
+        // `RoUninitialize` on a never-initialised process is not an error on
+        // Windows either: the call is simply a no-op.
+        "rouninitialize" => {
+            ctx.state.winrt().uninitialize();
+            ctx.finish(S_OK)?
+        }
+        "rogetactivationfactory" => registry::handle_get_activation_factory(ctx)?,
+        "roactivateinstance" => registry::handle_activate_instance(ctx)?,
+        "windowscreatestring" => hstring::handle_create_string(ctx)?,
+        "windowscreatestringreference" => hstring::handle_create_string_reference(ctx)?,
+        "windowsdeletestring" => hstring::handle_delete_string(ctx)?,
+        "windowsgetstringrawbuffer" => hstring::handle_get_raw_buffer(ctx)?,
+        "windowsduplicatestring" => hstring::handle_duplicate_string(ctx)?,
+        "windowsgetstringlen" => hstring::handle_get_length(ctx)?,
+        "windowscomparestringordinal" => hstring::handle_compare_ordinal(ctx)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(result))
+}
+
+/// The `RoGetActivationFactory` / `DllGetActivationFactory` entry point, exposed
+/// for the DLL modules in this directory.
+pub(crate) fn activation_factory_for(
+    ctx: &mut HandlerContext<'_>,
+    class_hstring: u64,
+    riid_ptr: u64,
+    out: u64,
+) -> Result<WinApiHandlerResult> {
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let class = read_hstring(&mut *ctx.engine, class_hstring)?;
+    registry::get_activation_factory(ctx, &class, riid_ptr, out)
+}
+
+/// `E_BOUNDS` when `index` is outside `len`, `S_OK` otherwise.
+pub(crate) fn bounds_check(index: u32, len: usize) -> Option<u64> {
+    if usize::try_from(index).is_ok_and(|at| at < len) {
+        None
+    } else {
+        Some(E_BOUNDS)
+    }
+}
