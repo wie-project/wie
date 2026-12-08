@@ -1,0 +1,15 @@
+[package]
+name = "wie-clr"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ahash.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wie-pe = { path = "../wie-pe" }
+
+[lints]
+workspace = true
