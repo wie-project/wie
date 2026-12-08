@@ -4,9 +4,16 @@
 [![License](https://img.shields.io/github/license/wie-project/wie?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.97+-blue?style=flat-square)](https://www.rust-lang.org/)
 
-WIE (*Wie Is Emulator*) runs 64-bit Windows PE binaries on macOS Apple Silicon without a Windows installation, a Wine server, or a guest operating system. Guest x86-64 code translates to ARM64 inside a Hypervisor.framework VM, Win32 calls are handled in Rust on the host, and standard user-mode DLLs (CRT, `comdlg32`, `shell32`, `crypt32`, `dbghelp`, and friends) run directly in the guest using Wine 11.0 PE64 binaries. A guest's `C:\` is a folder on your Mac, GUI apps open real macOS windows with native menus and dialogs, and printing goes through the native print and page-setup panels.
+WIE (*Wie Is Emulator*) runs 64-bit Windows PE binaries on Apple Silicon macOS without a Windows installation, a Wine server, or a guest operating system. Guest x86-64 code translates to ARM64 inside a Hypervisor.framework VM, Win32 calls run in Rust on the host, and standard user-mode DLLs (`ucrtbase`, `msvcp140`, `comdlg32`, `shell32`, `crypt32`, `dbghelp`, and friends) run directly in the guest using Wine 11.0 PE64 binaries.
 
-> **Status: v0.2.0 (experimental).** Real Windows apps run today on the default Hypervisor.framework VM: Windows Notepad (menus, Find/Replace, Go To, Time/Date, Open/Save, Print), 7-Zip console (create, list, extract `.7z`), DOOM Retro in a window, and terminal games. The VM translates SSE through AVX/AVX2/FMA, AES-NI, SHA-256, and x87 transcendentals; the Win32 layer covers multithreading, SEH and MSVC C++ exceptions, Winsock TCP, WinINet HTTP, DirectInput8/RawInput, OpenGL 1.1/1.5 + GLSL ES 1.00, and 61 of 119 `IDirect3DDevice9` methods (VS/PS 2.0 on a software rasterizer or opt-in `safe-metal` GPU path). 32-bit binaries and full Windows compatibility are out of scope.
+## What runs today
+
+- **Windows Notepad:** native macOS window, menu bar, Find/Replace, Go To, Time/Date, native Open/Save dialogs, and printing.
+- **7-Zip console:** create, list, and extract `.7z` archives (multithreaded).
+- **DOOM Retro & terminal games:** real window rendering for DOOM Retro; raw-mode terminal support for games like 2048 and Snake.
+- **Graphics & Win32:** D3D9 (VS/PS 2.0 on software rasterizer or opt-in `safe-metal` GPU path), OpenGL 1.1/1.5 + GLSL ES 1.00, Winsock TCP, WinINet HTTP, SEH/MSVC C++ exceptions, and DirectInput8/RawInput.
+
+64-bit user-mode PE64 binaries only; 32-bit binaries and full Windows compatibility are out of scope. See [Status](https://github.com/wie-project/wie/wiki/status) for the full capability matrix, benchmarks, and roadmap.
 
 ## Quick start
 
@@ -17,120 +24,52 @@ brew tap wie-project/wie
 brew install wie-project/wie/wie
 ```
 
-Or build from source (Rust 1.97 or newer):
+Or build from source (Apple Silicon macOS, Rust 1.97+):
 
 ```bash
 cargo build -p wie-cli --release
 ```
 
-The bundled test programs are built separately with the mingw cross-compiler (`brew install mingw-w64`):
+Run a Windows binary. Wine runtime DLLs download automatically on first use, and `C:\` maps to `~/Library/Application Support/WIE/bottle/` with no setup:
 
 ```bash
-make -C micro-exes
-```
+# Run any 64-bit Windows program
+wie run path/to/app.exe
+wie run --gui path/to/gui_app.exe
+wie run --console path/to/terminal_app.exe
 
-Then run something:
-
-```bash
-# A Windows console program
-./target/release/wie run micro-exes/out/crt_hello.exe
-
-# A Windows GUI program: a real window opens on your Mac
-./target/release/wie run --gui micro-exes/out/gui_demo.exe
-
-# A terminal game: per-key input, no Enter, terminal restored on exit
-./target/release/wie run --console micro-exes/out/snake.exe
-
-# Real Windows Notepad, the flagship demo: fetch it once, then run it
+# Or try the flagship demo: real Windows Notepad
 ./scripts/fetch.sh notepad
 ./target/release/wie run --gui real_exes/notepad.exe
 ```
 
-Homebrew gives you the binary and skips the first step; the guest fixtures in `micro-exes/out/` still come from `make -C micro-exes`, or fetch a real guest instead with `./scripts/fetch.sh`.
-
-The Wine runtime DLLs a guest needs are downloaded on the first run that needs them, one progress line per DLL. `wie dlls fetch` gets all of them ahead of time, and `wie dlls list` shows what is cached.
-
-### Files and bottles
-
-File operations need no setup. Guest `C:\` maps to a per-user bottle at `~/Library/Application Support/WIE/bottle/`, created on demand; `--root` points it somewhere else and `wie bottle create <name>` gives you a second, isolated one. Files you pick in a native Open or Save panel are read and written in place on your Mac, and `--drive-d` mounts a host folder as guest `D:`.
-
-For the full capability matrix, the measured performance numbers and the roadmap, see [Status](https://github.com/wie-project/wie/wiki/status).
+For building the bundled `micro-exes`, managing bottles (`--root`, `--bottle`, `--drive-d`), and pre-fetching DLLs (`wie dlls fetch`), see [Getting started](https://github.com/wie-project/wie/wiki/Getting-Started).
 
 ## How it works
 
-```mermaid
-flowchart TD
-    subgraph guest["guest world"]
-        PE["Windows PE64<br/>x86-64 code"]
-        IMPORTS["IAT slots"]
-    end
-    subgraph translation["translation"]
-        T1["wie-pe: image into a MEM_IMAGE arena,<br/>IAT rewritten to fake VAs (0x7000...)"]
-        T2["wie-cpu: x86-64 to ARM64 inside<br/>Hypervisor.framework VM (JIT/iced optional)"]
-        T3["wie-winapi: fake VA hit to<br/>dense WinApiId to Rust handler"]
-    end
-    subgraph host["host world"]
-        H1["GuestMemory: VM stage-2 page tables<br/>(soft translate on JIT/iced)"]
-        H2["WinApiState + winit window,<br/>native menus and dialogs"]
-        H3["safe-metal: D3D9 GPU frame<br/>into an IOSurface"]
-        H4["present_layer: IOSurface as<br/>the CALayer contents"]
-    end
-    PE --> T1
-    T1 --> IMPORTS
-    IMPORTS --> T2
-    T2 --> T3
-    T1 --> H1
-    T2 --> H1
-    T3 --> H2
-    T3 --> H3
-    H3 --> H4
-    H2 --> H4
-```
+1. **PE loading (`wie-pe`):** maps the PE64 image into guest memory and rewrites every import slot to a fake virtual address.
+2. **Execution (`wie-cpu`):** translates x86-64 blocks to ARM64 inside a Hypervisor.framework VM with hardware stage-2 page tables (Cranelift JIT and iced-x86 interpreter remain selectable).
+3. **Host boundary (`wie-winapi`, `wie-runtime`, `safe-metal`, `wie-cli`):** fake-VA exits dispatch to Rust Win32 handlers, native macOS windows/dialogs, and zero-copy Core Animation `IOSurface` presentation.
 
-Three translations carry the design. The PE image loads into guest memory, and every import slot is rewritten to a fake virtual address. Guest x86-64 blocks translate to ARM64 and run inside a Hypervisor.framework VM (the Cranelift JIT and iced-x86 interpreter remain selectable for bisecting and non-hypervisor environments). Hitting a fake address exits to the runtime, which decodes the dense API id and runs a Rust handler. Guest addresses are never host addresses: the VM translates them through hardware stage-2 page tables, while the JIT and interpreter soft-translate through region tables and software permission checks.
+Read [How WIE works](https://github.com/wie-project/wie/wiki/How-WIE-Works) for the end-to-end walkthrough, or [Architecture](https://github.com/wie-project/wie/wiki/Architecture) for the crate-by-crate design.
 
-The window path is one layer, not a swap chain. A CPU frame (GDI, or the software D3D9 rasterizer) is copied into a rotated `IOSurface`; a GPU frame is already an `IOSurface`, so presenting it is zero copy. Either way the window server composites the surface from a Core Animation layer, with no `MTLDevice`, no command queue and no drawable pool in the way.
+## Documentation
 
-[How WIE works](https://github.com/wie-project/wie/wiki/How-WIE-Works) goes one level deeper, and [Architecture](https://github.com/wie-project/wie/wiki/Architecture) documents the crate-by-crate detail.
+All long-form documentation lives in the [WIE wiki](https://github.com/wie-project/wie/wiki):
 
-## Crates
-
-```mermaid
-flowchart LR
-    A["wie-pe"] --> B["wie-cpu"]
-    B --> C["wie-winapi"]
-    C --> D["wie-runtime"]
-    D --> E["wie-cli"]
-    F["safe-metal"] --> C
-```
-
-| Crate | Role |
+| Page | What it covers |
 | --- | --- |
-| `wie-pe` | PE64 parse, resource parsing (dialogs, menus, strings), IAT patching with fake API VAs, COFF section to `PAGE_*` protection mapping |
-| `wie-cpu` | Hypervisor VM translator, `JitCpu` (Cranelift x86-64 to ARM64 block JIT plus iced fallback), `IcedCpu` interpreter, and guest memory: mmap arenas, region table, software permission checks |
-| `wie-winapi` | Windows API handlers (KERNEL32/UCRT/USER32/GDI32/D3D9 and more), dense `WinApiId` dispatch, guest heap, bottle VFS, sync objects, SEH and MSVC C++ exceptions |
-| `wie-runtime` | `RuntimeSession`: PE load, fake-API hooks, in-guest stubs, the run loop, multithreading |
-| `wie-cli` | `inspect` / `run` / `trace` / `bottle` / `dlls`; the winit window host, native dialogs, the Core Animation presenter |
-| `safe-metal` | Safe, checked bindings over Metal: buffers, textures, IOSurfaces, pipelines, render and blit encoders, frame pacing. A standalone leaf crate that only `wie-winapi` depends on, so the GPU path's `unsafe` lives in one place |
-
-## Docs
-
-| Doc | Topic |
-| --- | --- |
-| [Getting started](https://github.com/wie-project/wie/wiki/Getting-Started) | Clone to four running Windows programs, step by step |
-| [How WIE works](https://github.com/wie-project/wie/wiki/How-WIE-Works) | The execution model in one pass: the loader, the address space, the two execution paths |
-| [Architecture](https://github.com/wie-project/wie/wiki/Architecture) | Crate-by-crate deep dive: pe, cpu and memory, winapi, GUI, D3D9, runtime |
-| [Status](https://github.com/wie-project/wie/wiki/status) | Capability matrix, performance numbers, roadmap |
-| [Next](https://github.com/wie-project/wie/wiki/next) | What is missing and what comes next |
-| [Runbook](RUNBOOK.md) | Symptom to action playbook, environment knobs, benchmarks |
-| [Contributing guide](https://github.com/wie-project/wie/wiki/Contributing-Guide) | The repo map, the inner loop, one task end to end |
-| [Glossary](https://github.com/wie-project/wie/wiki/Glossary) | The vocabulary used in code, issues and the wiki |
-| [Missing WinAPI handlers](https://github.com/wie-project/wie/wiki/missing-winapi-handlers) | Known gaps in the Windows API surface |
-| [ADRs](https://github.com/wie-project/wie/wiki/ADRs) | Architecture decision records |
+| [Getting started](https://github.com/wie-project/wie/wiki/Getting-Started) | Install, build fixtures, run four apps, manage bottles |
+| [How WIE works](https://github.com/wie-project/wie/wiki/How-WIE-Works) | End-to-end walkthrough from `wie run` to pixels |
+| [Architecture](https://github.com/wie-project/wie/wiki/Architecture) | Crate graph and deep dives (PE, VM, CPU, Runtime, WinAPI, GUI, D3D9, C++ EH) |
+| [Status](https://github.com/wie-project/wie/wiki/status) & [Next](https://github.com/wie-project/wie/wiki/next) | Capability matrix, benchmarks, and roadmap |
+| [Contributing guide](https://github.com/wie-project/wie/wiki/Contributing-Guide) | Codebase map, inner loop, implementing a Win32 handler |
+| [Runbook](RUNBOOK.md) | Debugging triage ladder, environment knobs, and profiles |
+| [Glossary](https://github.com/wie-project/wie/wiki/Glossary) & [ADRs](https://github.com/wie-project/wie/wiki/ADRs) | Shared terminology and architecture decision records |
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request. The pre-PR gate is `./scripts/check.sh`, and a performance regression counts as a failure.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for rules and the `./scripts/check.sh` pre-PR gate.
 
 ## License
 
