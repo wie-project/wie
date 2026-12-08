@@ -88,15 +88,21 @@ impl Buffer {
 
     /// Allocate a buffer holding a copy of `data`, in `storage`.
     ///
-    /// `data` must be non-empty. For [`StorageMode::Shared`] the CPU reads the
-    /// bytes back with [`Self::read`]; for [`StorageMode::Private`] the contents
-    /// are a GPU-side copy the CPU cannot address, usable as a blit source or
-    /// destination.
+    /// `data` must be non-empty. Requires [`StorageMode::Shared`]: Metal's
+    /// `newBufferWithBytes:length:options:` cannot populate
+    /// [`StorageMode::Private`] directly (passing `Private` returns
+    /// [`Error::InvalidArgument`]; allocate a `Private` buffer with
+    /// [`Self::new`] and upload via [`crate::blit::BlitEncoder`] instead).
     pub fn with_data<T: bytemuck::Pod>(
         device: &Device,
         data: &[T],
         storage: StorageMode,
     ) -> Result<Self> {
+        if storage == StorageMode::Private {
+            return Err(Error::InvalidArgument(
+                "Buffer::with_data requires StorageMode::Shared; blit into a Private buffer instead",
+            ));
+        }
         let bytes = bytemuck::cast_slice(data);
         let len = bytes_len(bytes)?;
         check_allocation(device, len)?;
@@ -359,15 +365,13 @@ mod tests {
     }
 
     #[test]
-    fn with_data_accepts_private_storage() {
+    fn with_data_rejects_private_storage() {
         let Some(device) = device() else {
             return;
         };
-        let buffer = Buffer::with_data(&device, &[1u8, 2, 3, 4], StorageMode::Private).unwrap();
-        assert_eq!(buffer.len(), 4);
         assert!(matches!(
-            err(buffer.read(0, &mut [0u8; 4])),
-            Error::InvalidArgument(_)
+            Buffer::with_data(&device, &[1u8, 2, 3, 4], StorageMode::Private),
+            Err(Error::InvalidArgument(_))
         ));
     }
 
