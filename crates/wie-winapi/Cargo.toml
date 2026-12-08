@@ -27,20 +27,22 @@ wie-cpu = { path = "../wie-cpu" }
 goblin.workspace = true
 wie-pe = { path = "../wie-pe" }
 
-# The GPU a guest renderer draws into (`src/gpu`): the process-wide wgpu
-# device and the offscreen render targets, which the CLI's presenter then
-# samples instead of receiving CPU pixels. Same version as the CLI's gated
-# entry (30 — already in Cargo.lock), and deliberately NOT target-gated: the
-# `gpu` module is compiled on every target so a published frame has one GPU
-# payload type, and the `metal` feature is a no-op off Apple, where the adapter
-# request simply finds nothing and `shared_gpu()` caches that `None`. Nothing
-# on the GDI/blit path calls it, so a GDI-only guest never creates a device.
-# `wgsl` for the colour-fill shader; `default-features = false` drops the
-# unused backends (dx12/gles/vulkan/webgpu) from the feature graph.
-wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
-# Blocking on wgpu's async adapter/device requests: wie-winapi has no async
-# runtime either.
-pollster = "1.0"
+# WGSL → MSL translation for the D3D9 renderer (`src/gpu/d3d9/msl.rs`). naga is
+# a pure-Rust translator, so the host keeps its no-C-dependency property
+# (`cargo tree --workspace -i cc` stays empty) and every Metal call stays inside
+# safe-metal. `wgsl-in` parses what `gpu::d3d9::wgsl` generates, `msl-out` writes
+# the Metal shading language safe-metal's `Library::from_source` compiles; the
+# bounds-check policies on that output are the reason it is naga and not a
+# hand-written text rewriter. Version 30 is the line wgpu used to pull, so it is
+# already in Cargo.lock.
+naga = { version = "30", features = ["wgsl-in", "msl-out"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The GPU a guest renderer draws into (`src/gpu`): the process-wide Metal device
+# and the offscreen render targets. Target-gated because safe-metal is empty
+# everywhere else — the `gpu` module's types stay defined on every target (a
+# published frame has one GPU payload type) but only macOS can create one.
+safe-metal = { path = "../safe-metal" }
 
 [lints]
 workspace = true

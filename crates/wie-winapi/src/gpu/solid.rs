@@ -1,147 +1,167 @@
-//! The colour-fill pipeline: how a rect clear paints into a render target.
+//! The colour-fill pipeline: how a rect clear paints into a render target, and
+//! how a full clear that arrives mid-frame becomes geometry.
 //!
-//! A whole-target clear needs no geometry (`LoadOp::Clear`), but D3D9's
-//! `Clear(count, pRects, …)` also clears an arbitrary rect list, and a render
-//! pass's load op covers the whole attachment. Each rect is therefore filled by
-//! drawing one full-viewport triangle through the scissor rect, which is the
-//! same primitive a fixed-function `glClear`-per-rect and a phase-3 fill want.
+//! A render pass's load action covers the whole attachment, so the *first* clear
+//! of a frame needs no geometry at all (the renderer turns it into
+//! `ColorLoad::Clear`). Everything after that is a fill: D3D9's
+//! `Clear(count, pRects, …)` clears an arbitrary rect list, and a
+//! `Clear(NULL, …)` that arrives once the frame has begun drawing must not
+//! disturb the pixels already there. Each rect is one scissored full-viewport
+//! triangle.
 //!
-//! The colour travels in the vertex data (one 3-vertex write per clear call, not
-//! per rect): wgpu push constants need a feature this device does not request,
-//! and a per-vertex attribute needs no bind group at all.
+//! The colour rides in the vertex data (three vertices written inline per clear
+//! call, not per rect): Metal's `setVertexBytes` costs one 72-byte copy, and a
+//! per-vertex attribute needs no argument buffer at all.
 
+use safe_metal::Result;
+use safe_metal::pipeline::{
+    ColorAttachment, PrimitiveTopology, RenderPipelineDescriptor, RenderPipelineState,
+    VertexAttribute, VertexBufferLayout, VertexDescriptor, VertexFormat,
+};
+use safe_metal::render::{PrimitiveType, RenderEncoder};
+use safe_metal::texture::PixelFormat;
+
+use super::target::TARGET_FORMAT;
 use crate::gdi32::IRect;
 
 /// Three vertices of `position.xy` + `color.rgba`, in clip space.
-const VERTEX_BYTES: usize = 24;
-const VERTEX_COUNT: usize = 3;
+const VERTEX_FLOATS: usize = 6;
+const VERTEX_COUNT: u32 = 3;
 
 /// A fullscreen triangle whose fragment colour is the vertex colour.
 ///
-/// Positions: `(-1,-1)`, `(3,-1)`, `(-1,3)` — the same oversized triangle the
-/// presenter's blit uses (the `x` multiplier must be 4.0 with the `idx` formula
-/// there; here the three positions are literal, which is clearer for a constant
-/// fill).
+/// Positions: `(-1,-1)`, `(3,-1)`, `(-1,3)` — the oversized triangle that covers
+/// the whole viewport with one primitive, so no index buffer and no second
+/// triangle are involved.
 const FILL_SHADER: &str = r#"
-struct VsOut {
-    @builtin(position) position: vec4f,
-    @location(0) color: vec4f,
+#include <metal_stdlib>
+using namespace metal;
+
+struct FillVertex {
+    float2 position [[attribute(0)]];
+    float4 color [[attribute(1)]];
 };
 
-@vertex
-fn vs_main(@location(0) pos: vec2f, @location(1) color: vec4f) -> VsOut {
-    var out: VsOut;
-    out.position = vec4f(pos, 0.0, 1.0);
-    out.color = color;
+struct FillOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex FillOut fill_vertex(FillVertex in [[stage_in]]) {
+    FillOut out;
+    out.position = float4(in.position, 0.0, 1.0);
+    out.color = in.color;
     return out;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4f {
+fragment float4 fill_fragment(FillOut in [[stage_in]]) {
     return in.color;
 }
 "#;
 
-const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
-    wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
-
-/// The pipeline plus the three-vertex buffer its colour is written through.
+/// The colour-fill pipeline, with a variant for a pass that also carries depth.
+///
+/// A pipeline states the formats of the attachments it will be bound to, and
+/// `safe_metal` refuses a mismatch — so the pass's depth attachment (present
+/// only when the frame's draws test depth) needs a matching declaration, even
+/// though a clear never writes depth.
 pub(crate) struct SolidFill {
-    pipeline: wgpu::RenderPipeline,
-    vertices: wgpu::Buffer,
+    plain: RenderPipelineState,
+    with_depth: RenderPipelineState,
+}
+
+impl std::fmt::Debug for SolidFill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SolidFill")
+            .field("with_depth", &true)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SolidFill {
-    /// Compile the pipeline for `format` and allocate the vertex buffer. Device
-    /// level: one per process, like the device.
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("wie gpu colour-fill shader"),
-            source: wgpu::ShaderSource::Wgsl(FILL_SHADER.into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("wie gpu colour-fill layout"),
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("wie gpu colour-fill pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: VERTEX_BYTES as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTRIBUTES,
-                })],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // A clear replaces the destination; it does not blend.
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let vertices = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("wie gpu colour-fill vertices"),
-            size: (VERTEX_BYTES * VERTEX_COUNT) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self { pipeline, vertices }
+    /// Compile the pipeline pair on `device`.
+    ///
+    /// # Errors
+    ///
+    /// Metal refused the shader or one of the pipelines. Device level: one per
+    /// process, like the device.
+    pub(crate) fn new(
+        device: &safe_metal::device::Device,
+        depth_format: PixelFormat,
+    ) -> Result<Self> {
+        let library = safe_metal::library::Library::from_source(
+            device,
+            FILL_SHADER,
+            &safe_metal::library::CompileOptions::default(),
+        )?;
+        let vertex_function = library.function("fill_vertex")?;
+        let fragment_function = library.function("fill_fragment")?;
+        let vertex_descriptor = VertexDescriptor::new()
+            .with_attribute(VertexAttribute::new(VertexFormat::Float2, 0, 0))
+            .with_attribute(VertexAttribute::new(VertexFormat::Float4, 8, 0))
+            .with_layout(VertexBufferLayout::new(0, (VERTEX_FLOATS as u64) * 4));
+        let build = |with_depth: bool| -> Result<RenderPipelineState> {
+            let mut descriptor = RenderPipelineDescriptor::new(vertex_function.clone())
+                .with_fragment_function(fragment_function.clone())
+                .with_vertex_descriptor(vertex_descriptor.clone())
+                .with_primitive_topology(PrimitiveTopology::Triangle)
+                // No blending: a clear replaces the destination.
+                .with_color_attachment(0, ColorAttachment::new(TARGET_FORMAT));
+            if with_depth {
+                descriptor = descriptor.with_depth_format(depth_format);
+            }
+            RenderPipelineState::new(device, &descriptor)
+        };
+        Ok(Self {
+            plain: build(false)?,
+            with_depth: build(true)?,
+        })
     }
 
-    /// Fill every rect in `rects` with `color`, clipped to `width`×`height`.
+    /// Fill every rect in `rects` with the 0RGB `color`, clipped to
+    /// `width`×`height`.
     ///
-    /// The pass must be loaded (`LoadOp::Load`) and already bound to the target;
-    /// this only adds draws. Rects outside the target are clipped away, and a
-    /// rect that clips to nothing is skipped — `set_scissor_rect` is validated
-    /// against the attachment size, so an unclipped guest rect would otherwise
-    /// be a validation error rather than a no-op.
+    /// The pass must have loaded its colour attachment and be bound to the
+    /// target; this only adds draws. Rects outside the target clip to nothing
+    /// and are skipped — a scissor wider than the attachment is a Metal
+    /// validation error, and an empty scissor is not a portable rect.
+    ///
+    /// Returns how many draws it issued, so the frame's counters are exact.
     pub(crate) fn fill_rects(
         &self,
-        queue: &wgpu::Queue,
-        pass: &mut wgpu::RenderPass<'_>,
+        encoder: &mut RenderEncoder<'_>,
         rects: &[IRect],
         width: u32,
         height: u32,
-        color: wgpu::Color,
-    ) {
-        let Some(vertices) = vertex_data(color) else {
-            return;
-        };
-        queue.write_buffer(&self.vertices, 0, &vertices);
-        pass.set_pipeline(&self.pipeline);
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
-        let (target_w, target_h) = (
-            i32::try_from(width).unwrap_or(i32::MAX),
-            i32::try_from(height).unwrap_or(i32::MAX),
-        );
+        color: u32,
+        has_depth: bool,
+    ) -> Result<u32> {
+        let vertices = vertex_data(color);
+        let target_w = i32::try_from(width).unwrap_or(i32::MAX);
+        let target_h = i32::try_from(height).unwrap_or(i32::MAX);
+        let mut drawn = 0_u32;
         for rect in rects {
             let (x, y, w, h) = clip_rect(*rect, target_w, target_h);
             if w == 0 || h == 0 {
                 continue;
             }
-            pass.set_scissor_rect(x, y, w, h);
-            pass.draw(0..VERTEX_COUNT as u32, 0..1);
+            let pipeline = if has_depth {
+                &self.with_depth
+            } else {
+                &self.plain
+            };
+            encoder.set_pipeline(pipeline)?;
+            encoder.set_scissor(x, y, w, h)?;
+            encoder.set_vertex_bytes(0, &vertices)?;
+            encoder.draw_primitives(PrimitiveType::Triangle, 0, VERTEX_COUNT, 1, 0)?;
+            drawn = drawn.saturating_add(1);
         }
+        Ok(drawn)
     }
 }
 
-/// `rect` clipped to a `width`×`height` target, as `(x, y, w, h)` suitable for
-/// `set_scissor_rect` (an empty rect is returned as zeros).
+/// `rect` clipped to a `width`×`height` target, as `(x, y, w, h)` suitable for a
+/// scissor rect (an empty rect is returned as zeros).
 fn clip_rect(rect: IRect, width: i32, height: i32) -> (u32, u32, u32, u32) {
     let left = rect.left.max(0).min(width);
     let top = rect.top.max(0).min(height);
@@ -159,42 +179,36 @@ fn clip_rect(rect: IRect, width: i32, height: i32) -> (u32, u32, u32, u32) {
 
 /// The three vertices of the fill triangle carrying `color`.
 ///
-/// `None` for a non-finite channel — a guest could hand us a `D3DCOLOR` whose
-/// bytes are always finite, so this is a defence against a future float caller,
-/// not a reachable case today.
-fn vertex_data(color: wgpu::Color) -> Option<[u8; VERTEX_BYTES * VERTEX_COUNT]> {
-    let channels = [
-        color.r as f32,
-        color.g as f32,
-        color.b as f32,
-        color.a as f32,
-    ];
-    if channels.iter().any(|c| !c.is_finite()) {
-        return None;
-    }
-    let positions: [[f32; 2]; VERTEX_COUNT] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
-    let mut bytes = [0_u8; VERTEX_BYTES * VERTEX_COUNT];
+/// Three vertices, each `position.xy` then `color.rgba`: the colour is
+/// duplicated rather than uniform-bound, which keeps the pipeline free of
+/// argument buffers.
+fn vertex_data(color: u32) -> [f32; VERTEX_FLOATS * VERTEX_COUNT as usize] {
+    let channel = |shift: u32| {
+        let byte = (color >> shift) & 0xFF;
+        byte as f32 / 255.0
+    };
+    // 0RGB, so the alpha the clear writes is opaque: the target mirrors the CPU
+    // backbuffer, where alpha carries no content and every consumer either
+    // forces it or masks it away.
+    let rgba = [channel(16), channel(8), channel(0), 1.0];
+    let positions: [[f32; 2]; VERTEX_COUNT as usize] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+    let mut vertices = [0.0_f32; VERTEX_FLOATS * VERTEX_COUNT as usize];
     for (index, position) in positions.iter().enumerate() {
-        let mut vertex = [0_f32; 6];
-        if let Some(slot) = vertex.first_chunk_mut::<2>() {
-            *slot = *position;
+        let start = index * VERTEX_FLOATS;
+        if let Some(slot) = vertices.get_mut(start..start + 2) {
+            slot.copy_from_slice(position);
         }
-        if let Some(slot) = vertex.get_mut(2..6) {
-            slot.copy_from_slice(&channels);
-        }
-        for (word, value) in vertex.iter().enumerate() {
-            let start = index * VERTEX_BYTES + word * 4;
-            if let Some(slot) = bytes.get_mut(start..start + 4) {
-                slot.copy_from_slice(&value.to_ne_bytes());
-            }
+        if let Some(slot) = vertices.get_mut(start + 2..start + VERTEX_FLOATS) {
+            slot.copy_from_slice(&rgba);
         }
     }
-    Some(bytes)
+    vertices
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{clip_rect, vertex_data};
+    use super::{VERTEX_FLOATS, clip_rect, vertex_data};
     use crate::gdi32::IRect;
 
     /// A guest rect may sit anywhere, including outside the target: the scissor
@@ -227,8 +241,7 @@ mod tests {
             bottom: 500,
         };
         // Clamped to the target's far edge with no extent: still a legal
-        // scissor (`x + width <= target width`), and `fill_rects` skips it
-        // because it draws nothing.
+        // scissor, and `fill_rects` skips it because it draws nothing.
         assert_eq!(clip_rect(outside, target.0, target.1), (320, 240, 0, 0));
         let inverted = IRect {
             left: 50,
@@ -239,29 +252,35 @@ mod tests {
         assert_eq!(clip_rect(inverted, target.0, target.1), (50, 50, 0, 0));
     }
 
-    /// The vertex buffer carries the clear colour in every vertex, at the
-    /// documented stride (position.xy then color.rgba).
+    /// The vertices carry the clear colour as 0RGB channels with an opaque
+    /// alpha, at the pipeline's documented stride (position.xy then color.rgba),
+    /// so `Bgra8Unorm` stores the same byte the CPU fill wrote.
     #[test]
     fn vertices_carry_the_colour_at_the_pipeline_stride() {
-        let color = wgpu::Color {
-            r: 1.0,
-            g: 0.5,
-            b: 0.25,
-            a: 1.0,
+        let vertices = vertex_data(0x00C8_1020);
+        assert_eq!(vertices.len(), 3 * VERTEX_FLOATS);
+        let expected = [200.0 / 255.0, 16.0 / 255.0, 32.0 / 255.0, 1.0];
+        assert_eq!(&vertices[2..6], &expected);
+        // The second vertex starts at its own stride offset, with x = 3.
+        assert_eq!(vertices[VERTEX_FLOATS], 3.0);
+        assert_eq!(&vertices[VERTEX_FLOATS + 2..VERTEX_FLOATS * 2], &expected);
+    }
+}
+
+#[cfg(test)]
+mod compile_tests {
+    use super::SolidFill;
+
+    /// The fill pipeline compiles, in both variants, on the process device.
+    #[test]
+    fn the_fill_pipelines_compile() {
+        let Some(device) = crate::gpu::shared_gpu() else {
+            return;
         };
-        let bytes = vertex_data(color).expect("finite channels");
-        assert_eq!(bytes.len(), 3 * 24);
-        let first_color = &bytes[8..24];
-        let mut words = [0_f32; 4];
-        for (word, slot) in words.iter_mut().enumerate() {
-            let start = word * 4;
-            let raw = &first_color[start..start + 4];
-            let mut buf = [0_u8; 4];
-            buf.copy_from_slice(raw);
-            *slot = f32::from_ne_bytes(buf);
-        }
-        assert_eq!(words, [1.0, 0.5, 0.25, 1.0]);
-        // The second vertex starts at its own stride offset.
-        assert_eq!(&bytes[24..28], &3.0_f32.to_ne_bytes()[..]);
+        SolidFill::new(
+            device.device(),
+            safe_metal::texture::PixelFormat::Depth32Float,
+        )
+        .expect("the colour-fill pipeline pair");
     }
 }

@@ -103,7 +103,7 @@ print_stdout = "deny"
 #
 # `cargo test` / `cargo nextest run` use the `dev` profile. Before this block
 # existed, cargo's *defaults* applied to every crate in the graph, so
-# Cranelift, iced-x86, wgpu-core, naga, winit AND all of our own guest
+# Cranelift, iced-x86, naga, winit AND all of our own guest
 # emulation, JIT lowering and software rasterization compiled at
 # `opt-level=0`. The test suites then spent their wall clock inside the
 # emulator machinery — JIT block compilation, iced decode, guest memory
@@ -132,7 +132,7 @@ print_stdout = "deny"
 # Intentionally empty. Listing nothing here is what keeps the workspace
 # crates at opt-level=0 with debug-assertions/overflow-checks enabled.
 [profile.dev.package."*"]
-# opt-level 2, not 3. For a dep tree this size (Cranelift + wgpu + naga) the
+# opt-level 2, not 3. For a dep tree this size (Cranelift + naga) the
 # 2-vs-3 delta is small — LLVM's last big wins are mostly inlining-driven and
 # opt-level=2 already inlines across crates — while 3 roughly doubles
 # dep rebuild time, and dep rebuild time is what developers pay on every
