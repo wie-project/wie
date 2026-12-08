@@ -163,6 +163,7 @@ pub fn is_hybrid_user_mode_library(library: &str) -> bool {
             | "coml2.dll"
             | "combase.dll"
             | "propsys.dll"
+            | "setupapi.dll"
     ) || lower.starts_with("libwinpthread")
         || lower.starts_with("libstdc++")
         || lower.starts_with("libgcc_s")
@@ -666,6 +667,8 @@ mod tests {
             "bcrypt.dll",
             "bcryptprimitives.dll",
             "dwmapi.dll",
+            "setupapi.dll",
+            "SETUPAPI.DLL",
         ] {
             assert_eq!(
                 dll_load_policy_with_overrides(lib, &[]),

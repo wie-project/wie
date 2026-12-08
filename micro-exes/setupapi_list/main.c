@@ -24,7 +24,10 @@ int main(void) {
   SP_DEVINFO_DATA dev_info_data;
 
   printf("setupapi_list: SetupDiGetClassDevsW...\n");
-  dev_info_set = SetupDiGetClassDevsW(NULL, NULL, NULL, 0);
+  /* A NULL class GUID needs DIGCF_ALLCLASSES: Windows and Wine both reject the
+   * pair with ERROR_INVALID_PARAMETER, and the guest DLL is a real PE that
+   * enforces it (the host stub never did). */
+  dev_info_set = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_ALLCLASSES);
   if (dev_info_set == INVALID_HANDLE_VALUE) {
     printf("  FAILED\n");
     return 1;

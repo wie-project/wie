@@ -633,12 +633,17 @@ pub fn inspect_pe_imports_from_parsed(pe: &PE<'_>, bytes: &[u8]) -> Result<Vec<P
     ensure_pe64(pe)?;
 
     let image_base = u64::try_from(pe.image_base).context("image base does not fit into u64")?;
-    let import_directory = pe
+    // An image without an import directory imports nothing. That is a valid
+    // DLL shape, not a malformed image: pure forwarder DLLs (`normaliz.dll`,
+    // `lz32.dll`, `usp10.dll`) carry an export directory and nothing else.
+    let Some(import_directory) = pe
         .header
         .optional_header
         .as_ref()
         .and_then(|optional| optional.data_directories.get_import_table())
-        .context("PE image has no import directory")?;
+    else {
+        return Ok(Vec::new());
+    };
 
     if import_directory.virtual_address == 0 {
         return Ok(Vec::new());
@@ -1204,6 +1209,24 @@ mod tests {
                 text.final_protect
             );
         }
+    }
+
+    #[test]
+    fn inspect_imports_accepts_image_without_import_directory() {
+        // Wine's `normaliz.dll` is a pure forwarder: an export directory and no
+        // import directory at all. Inspecting it must succeed with no imports.
+        let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        path.pop();
+        path.pop();
+        path.push("guest-dlls/wine/normaliz.dll");
+        if !path.is_file() {
+            return;
+        }
+        let imports = inspect_pe_imports(&path).expect("import-less DLL must inspect");
+        assert!(
+            imports.is_empty(),
+            "expected 0 imports, got {imports:?}"
+        );
     }
 
     #[test]
