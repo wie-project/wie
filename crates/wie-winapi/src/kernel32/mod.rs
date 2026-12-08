@@ -696,6 +696,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setthreadpoolwait",
     "startthreadpoolio",
     "submitthreadpoolwork",
+    "trysubmitthreadpoolcallback",
     "terminatejobobject",
     "transactnamedpipe",
     "unregisterwait",
@@ -1106,6 +1107,7 @@ pub fn dispatch_kernel32_extra(
         "closethreadpoolcleanupgroupmembers"
         | "setthreadpoolthreadmaximum"
         | "submitthreadpoolwork"
+        | "trysubmitthreadpoolcallback"
         | "waitforthreadpoolworkcallbacks"
         | "setthreadpooltimer"
         | "waitforthreadpooltimercallbacks"

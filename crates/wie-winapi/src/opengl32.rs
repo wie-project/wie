@@ -262,9 +262,11 @@ opengl32_exports! {
     ("glloadidentity", handle_gl_load_identity),
     ("glloadmatrixf", handle_gl_load_matrixf),
     ("glmultmatrixf", handle_gl_mult_matrixf),
+    ("glmultmatrixd", handle_gl_mult_matrixd),
     ("glortho", handle_gl_ortho),
     ("glfrustum", handle_gl_frustum),
     ("gltranslatef", handle_gl_translatef),
+    ("gltranslated", handle_gl_translated),
     ("glrotatef", handle_gl_rotatef),
     ("glscalef", handle_gl_scalef),
     ("glpushmatrix", handle_gl_push_matrix),
@@ -279,7 +281,9 @@ opengl32_exports! {
     ("glgentextures", handle_gl_gen_textures),
     ("gldeletetextures", handle_gl_delete_textures),
     ("glbindtexture", handle_gl_bind_texture),
+    ("glteximage1d", handle_gl_noop),
     ("glteximage2d", handle_gl_tex_image_2d),
+    ("glgettexlevelparameteriv", handle_gl_get_tex_level_parameteriv),
     ("gltexparameteri", handle_gl_tex_parameter_i),
     ("gltexenvi", handle_gl_tex_env_i),
     ("gltexenvf", handle_gl_tex_env_f),
@@ -676,6 +680,44 @@ fn handle_gl_mult_matrixf(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let va = read_arg(engine, ArgReg::Rcx, "glMultMatrixf")?;
     if let Some(mat) = read_guest_mat4(engine, va) {
         with_current_gl(|c| render::gl_mult_matrix(c, &mat));
+    }
+    ctx.finish(0)
+}
+
+fn handle_gl_mult_matrixd(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let va = read_arg(engine, ArgReg::Rcx, "glMultMatrixd")?;
+    if va != 0 {
+        let mut raw = [0_u8; 128];
+        if engine.mem_read(va, &mut raw).is_ok() {
+            let mut mat = [0.0_f32; 16];
+            for i in 0..16 {
+                let mut chunk = [0_u8; 8];
+                chunk.copy_from_slice(&raw[i * 8..i * 8 + 8]);
+                mat[i] = f64::from_le_bytes(chunk) as f32;
+            }
+            with_current_gl(|c| render::gl_mult_matrix(c, &mat));
+        }
+    }
+    ctx.finish(0)
+}
+
+fn handle_gl_translated(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let x = read_xmm_double_f32(engine, 0).context("failed to read XMM0 for glTranslated")?;
+    let y = read_xmm_double_f32(engine, 1).context("failed to read XMM1 for glTranslated")?;
+    let z = read_xmm_double_f32(engine, 2).context("failed to read XMM2 for glTranslated")?;
+    with_current_gl(|c| render::gl_translate(c, x, y, z));
+    ctx.finish(0)
+}
+
+fn handle_gl_get_tex_level_parameteriv(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let params_va = read_arg(engine, ArgReg::R9, "glGetTexLevelParameteriv")?;
+    if params_va != 0 {
+        drop(crate::guest_memory::write_u32(engine, params_va, 0));
     }
     ctx.finish(0)
 }

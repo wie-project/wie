@@ -362,11 +362,14 @@ crate::soft_dispatch::soft_exports! {
     ("ntohl", handle_htonl),
     ("ntohs", handle_ntohs),
     ("recv", handle_recv),
+    ("recvfrom", handle_recv),
     ("select", handle_select),
     ("send", handle_send),
+    ("sendto", handle_send),
     ("setsockopt", handle_setsockopt),
     ("shutdown", handle_shutdown),
     ("socket", handle_socket),
+    ("wsaaddresstostringw", handle_wsa_address_to_string_w),
     ("wsacleanup", handle_wsacleanup),
     ("wsacloseevent", handle_wsa_close_event),
     ("wsacreateevent", handle_wsa_create_event),
@@ -1636,6 +1639,41 @@ fn handle_wsa_reset_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 }
 
 fn handle_wsa_event_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish(&mut *ctx.engine, 0)
+}
+
+/// `INT WSAAddressToStringW(LPSOCKADDR lpsaAddress, DWORD dwAddressLength, LPWSAPROTOCOL_INFOW lpProtocolInfo, LPWSTR lpszAddressString, LPDWORD lpdwAddressStringLength)`
+fn handle_wsa_address_to_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let addr_ptr = ctx.engine.read_rcx()?;
+    let str_ptr = ctx.engine.read_r9()?;
+    let len_ptr = crate::win64_args::arg(&mut *ctx.engine, 4)?;
+    if addr_ptr == 0 || len_ptr == 0 {
+        ctx.state.set_last_error(WSAEINVAL);
+        return finish(&mut *ctx.engine, SOCKET_ERROR);
+    }
+    let mut raw = [0u8; 16];
+    crate::guest_memory::read_bytes(&mut *ctx.engine, addr_ptr, &mut raw)?;
+    let family = u16::from_le_bytes([raw[0], raw[1]]);
+    let formatted = if family == 2 {
+        let port = u16::from_be_bytes([raw[2], raw[3]]);
+        if port != 0 {
+            format!("{}.{}.{}.{}:{port}", raw[4], raw[5], raw[6], raw[7])
+        } else {
+            format!("{}.{}.{}.{}", raw[4], raw[5], raw[6], raw[7])
+        }
+    } else {
+        "::1".to_string()
+    };
+    let units: Vec<u16> = formatted.encode_utf16().chain(std::iter::once(0)).collect();
+    let needed = units.len() as u32;
+    let cap = read_u32(&mut *ctx.engine, len_ptr)?;
+    write_u32(&mut *ctx.engine, len_ptr, needed)?;
+    if str_ptr == 0 || cap < needed {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(&mut *ctx.engine, SOCKET_ERROR);
+    }
+    let out: Vec<u8> = units.iter().flat_map(|c| c.to_le_bytes()).collect();
+    crate::guest_memory::write_bytes(&mut *ctx.engine, str_ptr, &out)?;
     finish(&mut *ctx.engine, 0)
 }
 
