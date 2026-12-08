@@ -268,6 +268,14 @@ pub fn handle_device_release(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             state.d3d9().d3d9_capture_emu_dirty_rt.clear();
             state.d3d9().d3d9_capture_rt_seen.clear();
             state.d3d9().d3d9_capture_depth_seen.clear();
+            // Device release is a frame boundary: a frame the guest recorded but
+            // never presented still has GPU work outstanding, and flushing it
+            // here is what releases the frame's ring region deterministically
+            // instead of waiting for the renderer's drop.
+            let release_target = state.d3d9().d3d9_gpu_target.clone();
+            if let Some(target) = release_target {
+                crate::gpu::d3d9::finish_frame(state, &target);
+            }
             // The GPU render target belongs to the device that rendered into
             // it (a published frame may still hold it, which is why the target
             // is reference-counted rather than borrowed).
@@ -437,10 +445,12 @@ pub fn handle_present(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         && hwnd != crate::handles::Hwnd::NULL
         && let Some(target) = gpu_target(state, backbuffer_width, backbuffer_height)
     {
-        // WIE_D3D9=gpu: publish the device's render target — the texture the
-        // GPU `Clear` (and, in phase 3, the draws) wrote — instead of blitting
-        // a CPU backbuffer into the window surface. The presenter samples it
-        // directly; a consumer that needs bytes reads it back.
+        // WIE_D3D9=gpu: finish the frame the `Clear`/`Draw*` calls recorded —
+        // one command buffer, one render pass for the whole frame — and publish
+        // the device's render target instead of blitting a CPU backbuffer into
+        // the window surface. The presenter hands the finished `IOSurface`
+        // straight to Core Animation; a consumer that needs bytes reads it back.
+        crate::gpu::d3d9::finish_frame(state, &target);
         tracing::debug!(
             target: "wiegui",
             hwnd = hwnd.as_u64(),
@@ -582,14 +592,20 @@ pub fn handle_clear(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
         {
             if clear_target {
                 let rects = clear_rects(engine, rects_va, rect_count);
-                target.clear(color_0rgb, &rects);
+                if let Err(error) = crate::gpu::d3d9::clear(state, &target, color_0rgb, &rects) {
+                    // Nothing was enqueued, so the CPU path can still draw this
+                    // frame: the backbuffer is untouched and the device keeps
+                    // the GPU path for the next one.
+                    tracing::warn!(target: "wiegui", %error, "D3D9 Clear stayed on the CPU path");
+                    return ctx.finish(D3D_OK);
+                }
                 state.d3d9().d3d9_dirty = None;
                 tracing::debug!(
                     target: "wiegui",
                     width,
                     height,
                     rects = rects.len(),
-                    "D3D9 Clear on the GPU"
+                    "D3D9 Clear queued on the GPU"
                 );
             }
             if clear_depth {

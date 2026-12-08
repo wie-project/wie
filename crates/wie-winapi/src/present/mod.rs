@@ -112,17 +112,12 @@ pub(crate) const DEFAULT_BACKGROUND_COLOR: u32 = 0x00FF_FFFF;
 
 /// The row pitch (in pixels) of a surface of logical `width`.
 ///
-/// It is exactly `width`. ADR-0001 padded it to a 64-pixel multiple so that
-/// `stride * 4` would be a multiple of wgpu's `COPY_BYTES_PER_ROW_ALIGNMENT`
-/// (256) and the presenter could borrow the pixel buffer for
-/// `Queue::write_texture`. That premise does not hold: `write_texture` requires
-/// no such alignment (`wgpu-core-30.0.0/src/device/queue.rs:888-895`, "alignment
-/// not required for buffer offset or bytes per row"), and on Metal
-/// `buffer_copy_pitch` is 4 (`wgpu-hal-30.0.0/src/metal/adapter.rs:1498`). The
-/// presenter now borrows at the frame's own pitch, so padding bought nothing
-/// and cost: every tight-stride row copy in the blit, stream and GL present
-/// paths only runs when `stride != width`. The `WIE_SURFACE_PAD` knob is gone
-/// with the premise.
+/// It is exactly `width`. ADR-0001 padded it to a 64-pixel multiple so a
+/// texture upload would be aligned; no consumer needs that alignment (a Metal
+/// texture upload takes the frame's own pitch), so padding bought nothing and
+/// cost: every tight-stride row copy in the blit, stream and GL present paths
+/// only runs when `stride != width`. The `WIE_SURFACE_PAD` knob is gone with the
+/// premise.
 #[must_use]
 pub fn surface_stride(width: u32) -> u32 {
     width
@@ -203,8 +198,8 @@ impl SurfaceFrame {
     /// This frame's pixels as a CPU buffer, reading a GPU frame back.
     ///
     /// The consumers that genuinely need bytes — the Core Animation presenter,
-    /// `--screenshot`, the frame-capture hash — call this; the wgpu presenter
-    /// samples [`Self::gpu`]'s texture and never does. A CPU frame is one
+    /// `--screenshot`, the frame-capture hash — call this; the layer presenter
+    /// takes [`Self::gpu`]'s surface and never does. A CPU frame is one
     /// refcount bump. A GPU frame reads its texture back once per render (the
     /// result is cached on the target), so two consumers in one redraw share
     /// one readback instead of two.

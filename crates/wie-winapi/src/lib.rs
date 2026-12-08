@@ -39,7 +39,7 @@ pub use dynamic_apis::{DYNAMIC_FAKE_APIS, PREPLANTED_SOFT_APIS, resolve_get_proc
 pub mod exception;
 pub mod fake_va;
 pub mod gdi32;
-/// The process-wide wgpu device and the offscreen render targets guest
+/// The process-wide Metal device and the offscreen render targets guest
 /// renderers draw into (D3D9 today, OpenGL next). Lazily created: a guest that
 /// never renders on the GPU never creates a Metal device.
 pub mod gpu;

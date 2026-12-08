@@ -170,7 +170,7 @@ pub struct D3D9State {
     ///
     /// `None` until the first `WIE_D3D9=gpu` draw. Behind an `Arc<Mutex<…>>`
     /// because `D3D9State` is `Clone` and shared behind the WinAPI lock, while the
-    /// wgpu resources it holds are neither — and because a draw resolves its state
+    /// Metal resources it holds are neither — and because a draw resolves its state
     /// (a `&D3D9State` borrow) before it takes the renderer lock, so the two
     /// borrows can never overlap.
     pub(crate) d3d9_gpu_renderer:

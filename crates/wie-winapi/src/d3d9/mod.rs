@@ -583,15 +583,16 @@ fn d3d9_render_scale() -> u32 {
 ///
 /// `cpu` (the default) is the software rasterizer: `Clear` and `Draw*` write
 /// the host 0RGB backbuffer and `Present` blits it into the window's surface.
-/// `gpu` puts the same `Clear` and `Present` on the process-wide wgpu device
-/// ([`crate::gpu`]): the clear is a render pass into the window's offscreen
-/// render target and `Present` publishes that texture, which the host presenter
-/// blits straight to the drawable with no CPU readback.
+/// `gpu` puts the same `Clear`, `Draw*` and `Present` on the process-wide Metal
+/// device ([`crate::gpu`]): the whole frame is one command buffer and one render
+/// pass into the window's offscreen render target, and `Present` publishes that
+/// target's IOSurface, which the host presenter sets as layer contents with no
+/// CPU readback.
 ///
-/// **Draws are not covered yet** — the shader stages land in phase 3 — so a
-/// guest that draws under `gpu` presents its clear colour only. That is why the
-/// default stays `cpu`: the CPU path is the complete renderer until the GPU one
-/// is. Read once per process; an unknown value warns and stays on the CPU.
+/// The default stays `cpu`: the CPU path is still the reference renderer, the
+/// GPU one falls back to it for the constructs it does not model, and the CPU
+/// path is what a guest gets when no GPU exists. Read once per process; an
+/// unknown value warns and stays on the CPU.
 pub(crate) fn gpu_mode() -> bool {
     static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
@@ -649,7 +650,7 @@ fn init_device_state(
     // P5c quarter-scale: `WIE_D3D9_SCALE` divides the render resolution by a
     // power of two (4 = quarter-scale). The guest still thinks it rendered at
     // the presentation size; the published frame is `w/scale × h/scale` and
-    // the wgpu blit shader nearest-upscales it to the full window — a cheap
+    // the presenter nearest-upscales it to the full window — a cheap
     // software-rendering speedup (16× fewer fragments at scale 4) at the cost
     // of blocky output, matching the roadmap's quarter-scale milestone.
     let scale = d3d9_render_scale();

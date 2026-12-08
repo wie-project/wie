@@ -133,6 +133,18 @@ pub use crate::kernel32::load_stages::report_lines as load_library_report_lines;
 /// One entry point so the runtime profile needs a single line for all of them:
 /// each new attribution adds a stage set, not another edit in `profile.rs`.
 #[must_use]
+/// The GPU path's counters (`WIE_D3D9=gpu`): frames, draws, encoders, command
+/// buffers, pipeline switches, redundant bindings skipped, pipelines compiled and
+/// the ring bytes a frame costs.
+///
+/// Empty when nothing on this run touched the GPU, so a GDI-only guest gains no
+/// line. Published from here rather than read from `gpu` by the runtime for the
+/// same reason the stage counters are: the profile dump names one module, and a
+/// counter nobody can find is a counter nobody reads.
+pub fn gpu_stats_report_lines() -> Vec<String> {
+    crate::gpu::stats::report_lines()
+}
+
 pub fn handler_stage_report_lines() -> Vec<String> {
     let mut lines = crate::kernel32::load_stages::report_lines();
     lines.extend(crate::gdi32::blit_stages::report_lines());
@@ -216,13 +228,11 @@ pub use crate::present::{
     spawn_capture_streamer,
 };
 // The GPU device and the offscreen render targets guest renderers draw into
-// (`WIE_D3D9=gpu`, phase 3/4). Published because the device is process-wide and
-// the host presenter must present on the SAME one: `SharedGpu` builds its
-// surface, its blit pipeline and its bind groups on `shared_gpu()`'s device
-// instead of creating a second `MTLDevice`, and a GPU frame is a
-// `RenderTarget` the presenter samples directly. `wgpu` is a real dependency of
-// this crate's `gpu` module, so the types the host names (`RenderTarget`,
-// `GpuDevice`) are the same crate version its own gated `wgpu` edge unifies to.
+// (`WIE_D3D9=gpu`). Published because the device is process-wide and the host
+// presenter must present on the SAME one: a GPU frame is a `RenderTarget` whose
+// IOSurface the layer presenter sets as layer contents directly, with no CPU
+// readback. The types the host names (`RenderTarget`, `GpuDevice`) are plain
+// `safe-metal` wrappers, so naming them adds no dependency to the host.
 pub use crate::gpu::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
 pub use crate::state::{
     FileDialogFilter, FileDialogPick, FileDialogRequest, MessageQueueIdlePolicy, PrintJobBridge,
