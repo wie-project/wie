@@ -144,7 +144,33 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "bluetoothapis.dll"
             | "winscard.dll"
             | "odbc32.dll"
-    ) || lower.starts_with("libwinpthread")
+            | "ctapi32.dll"
+            | "dxcore.dll"
+            | "msv1_0.dll"
+            | "kerberos.dll"
+            | "qcap.dll"
+            | "graphicscapture.dll"
+            | "localspl.dll"
+            | "wpcap.dll"
+            | "dcomp.dll"
+            | "opencl.dll"
+            | "dxgi.dll"
+            | "dwrite.dll"
+            | "mfplat.dll"
+            | "mf.dll"
+            | "mfreadwrite.dll"
+            | "mfplay.dll"
+            | "evr.dll"
+            | "dxva2.dll"
+            | "winedmo.dll"
+            | "winegstreamer.dll"
+            | "vulkan-1.dll"
+            | "winevulkan.dll"
+    ) || lower.starts_with("d3dcompiler_")
+        || lower.starts_with("xaudio2_")
+        || lower.starts_with("x3daudio")
+        || lower.starts_with("xapofx")
+        || lower.starts_with("libwinpthread")
         || lower.starts_with("libstdc++")
         || is_host_api_set(lower)
 }
@@ -359,6 +385,27 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "wlanapi.dll" | "bluetoothapis.dll" | "winscard.dll" | "odbc32.dll" => {
             crate::device_stubs::EXPORTS.contains(&n)
         }
+        "ctapi32.dll" => crate::ctapi32::EXPORTS.contains(&n),
+        "dxcore.dll" => crate::dxcore::EXPORTS.contains(&n),
+        "msv1_0.dll" | "kerberos.dll" => crate::auth_packages::EXPORTS.contains(&n),
+        "qcap.dll" => crate::qcap::EXPORTS.contains(&n),
+        "graphicscapture.dll" => crate::graphicscapture::EXPORTS.contains(&n),
+        "localspl.dll" => crate::localspl::EXPORTS.contains(&n),
+        "wpcap.dll" => crate::wpcap::EXPORTS.contains(&n),
+        "dcomp.dll" => crate::dcomp::EXPORTS.contains(&n),
+        "opencl.dll" => crate::opencl::EXPORTS.contains(&n),
+        lib if lib.starts_with("d3dcompiler_") => crate::d3dcompiler::EXPORTS.contains(&n),
+        "dxgi.dll" => crate::dxgi::EXPORTS.contains(&n),
+        "dwrite.dll" => crate::dwrite::EXPORTS.contains(&n),
+        lib if lib.starts_with("xaudio2_")
+            || lib.starts_with("x3daudio")
+            || lib.starts_with("xapofx") =>
+        {
+            crate::xaudio2::EXPORTS.contains(&n)
+        }
+        "mfplat.dll" | "mf.dll" | "mfreadwrite.dll" | "mfplay.dll" | "evr.dll" | "dxva2.dll"
+        | "winedmo.dll" | "winegstreamer.dll" => crate::mf::EXPORTS.contains(&n),
+        "vulkan-1.dll" | "winevulkan.dll" => crate::vulkan::EXPORTS.contains(&n),
         _ => false,
     }
 }
@@ -394,6 +441,21 @@ pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
     ("avrt.dll", crate::audio::EXPORTS),
     ("winspool.drv", crate::winspool::EXPORTS),
     ("wlanapi.dll", crate::device_stubs::EXPORTS),
+    ("ctapi32.dll", crate::ctapi32::EXPORTS),
+    ("dxcore.dll", crate::dxcore::EXPORTS),
+    ("msv1_0.dll", crate::auth_packages::EXPORTS),
+    ("qcap.dll", crate::qcap::EXPORTS),
+    ("graphicscapture.dll", crate::graphicscapture::EXPORTS),
+    ("localspl.dll", crate::localspl::EXPORTS),
+    ("wpcap.dll", crate::wpcap::EXPORTS),
+    ("dcomp.dll", crate::dcomp::EXPORTS),
+    ("opencl.dll", crate::opencl::EXPORTS),
+    ("d3dcompiler_47.dll", crate::d3dcompiler::EXPORTS),
+    ("dxgi.dll", crate::dxgi::EXPORTS),
+    ("dwrite.dll", crate::dwrite::EXPORTS),
+    ("xaudio2_9.dll", crate::xaudio2::EXPORTS),
+    ("mfplat.dll", crate::mf::EXPORTS),
+    ("vulkan-1.dll", crate::vulkan::EXPORTS),
 ];
 
 #[cfg(test)]

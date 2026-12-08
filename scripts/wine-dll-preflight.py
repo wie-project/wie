@@ -53,6 +53,17 @@ HOST_BUILTINS = {
     "bluetoothapis.dll",
     "winscard.dll",
     "odbc32.dll",
+    "ctapi32.dll",
+    "dxcore.dll",
+    "msv1_0.dll",
+    "kerberos.dll",
+    "qcap.dll",
+    "graphicscapture.dll",
+    "localspl.dll",
+    "wpcap.dll",
+    "dcomp.dll",
+    "opencl.dll",
+    "d3dcompiler_47.dll",
 }
 
 UNIXLIB_MARKERS = (

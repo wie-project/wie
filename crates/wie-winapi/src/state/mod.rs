@@ -177,6 +177,38 @@ pub enum DllId {
     Audio,
     /// Host OS floor objects: IOCPs, named pipes, threadpool handles, and job objects.
     OsFloor,
+    /// Hardware-probe / service handle tables (`wlanapi`, `bluetoothapis`, `winscard`, `odbc32`).
+    DeviceStubs,
+    /// Virtual print spooler handles and jobs (`winspool.drv`).
+    Winspool,
+    /// Smart-card terminal sessions (`ctapi32.dll`).
+    CtApi,
+    /// DXCore COM adapter objects (`dxcore.dll`).
+    DxCore,
+    /// DirectShow capture COM objects (`qcap.dll`).
+    Qcap,
+    /// Windows.Graphics.Capture WinRT activation factories (`graphicscapture.dll`).
+    GraphicsCapture,
+    /// Local print spooler provider (`localspl.dll`).
+    LocalSpl,
+    /// WinPcap capture handles (`wpcap.dll`).
+    Wpcap,
+    /// DirectComposition visual tree + Metal sync (`dcomp.dll`).
+    DComp,
+    /// OpenCL object tables (`opencl.dll` — contexts, queues, buffers, programs).
+    OpenCl,
+    /// HLSL/DXBC compiler `ID3DBlob` tables (`d3dcompiler_*.dll`).
+    D3DCompiler,
+    /// DXGI factory/adapter/output/swapchain COM tables (`dxgi.dll`).
+    Dxgi,
+    /// DirectWrite font collection and text layout COM tables (`dwrite.dll`).
+    DWrite,
+    /// XAudio2/X3DAudio/XAPOFX voice graph and mixer (`xaudio2_*.dll`).
+    XAudio2,
+    /// Media Foundation / DMO / DXVA2 COM tables (`mfplat.dll`, `mfreadwrite.dll`, etc.).
+    Mf,
+    /// Vulkan 1.x runtime backed by `safe-metal` + `naga` (`vulkan-1.dll`, `winevulkan.dll`).
+    Vulkan,
 }
 
 impl DllId {
@@ -244,6 +276,22 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Bcrypt => (16, "bcrypt"),
         DllId::Audio => (17, "audio"),
         DllId::OsFloor => (18, "os_floor"),
+        DllId::DeviceStubs => (19, "device_stubs"),
+        DllId::Winspool => (20, "winspool"),
+        DllId::CtApi => (21, "ctapi32"),
+        DllId::DxCore => (22, "dxcore"),
+        DllId::Qcap => (23, "qcap"),
+        DllId::GraphicsCapture => (24, "graphicscapture"),
+        DllId::LocalSpl => (25, "localspl"),
+        DllId::Wpcap => (26, "wpcap"),
+        DllId::DComp => (27, "dcomp"),
+        DllId::OpenCl => (28, "opencl"),
+        DllId::D3DCompiler => (29, "d3dcompiler"),
+        DllId::Dxgi => (30, "dxgi"),
+        DllId::DWrite => (31, "dwrite"),
+        DllId::XAudio2 => (32, "xaudio2"),
+        DllId::Mf => (33, "mf"),
+        DllId::Vulkan => (34, "vulkan"),
     }
 }
 
@@ -801,6 +849,102 @@ impl WinApiState {
     pub fn os_floor(&mut self) -> &mut crate::kernel32::os_floor::OsFloorState {
         self.dll_states
             .get_or_init::<crate::kernel32::os_floor::OsFloorState>(DllId::OsFloor)
+    }
+
+    /// Mutable access to WLAN/Bluetooth/SCard/ODBC handle tables.
+    pub fn devices(&mut self) -> &mut crate::device_stubs::DeviceState {
+        self.dll_states
+            .get_or_init::<crate::device_stubs::DeviceState>(DllId::DeviceStubs)
+    }
+
+    /// OpenCL object tables (`opencl.dll` — contexts, command queues, memory
+    /// objects, programs, kernels, samplers, and events).
+    pub fn opencl(&mut self) -> &mut crate::opencl::OpenClState {
+        self.dll_states
+            .get_or_init::<crate::opencl::OpenClState>(DllId::OpenCl)
+    }
+
+    /// Mutable access to local print provider state (`localspl.dll`).
+    pub fn localspl(&mut self) -> &mut crate::localspl::LocalSplState {
+        self.dll_states
+            .get_or_init::<crate::localspl::LocalSplState>(DllId::LocalSpl)
+    }
+
+    /// Mutable access to print spooler handles and jobs.
+    pub fn winspool(&mut self) -> &mut crate::winspool::WinspoolState {
+        self.dll_states
+            .get_or_init::<crate::winspool::WinspoolState>(DllId::Winspool)
+    }
+
+    /// Mutable access to CT-API smart-card terminal sessions.
+    pub fn ctapi(&mut self) -> &mut crate::ctapi32::CtApiState {
+        self.dll_states
+            .get_or_init::<crate::ctapi32::CtApiState>(DllId::CtApi)
+    }
+
+    /// Mutable access to `d3dcompiler_*.dll` `ID3DBlob` state.
+    pub fn d3dcompiler(&mut self) -> &mut crate::d3dcompiler::D3dCompilerState {
+        self.dll_states
+            .get_or_init::<crate::d3dcompiler::D3dCompilerState>(DllId::D3DCompiler)
+    }
+
+    /// Mutable access to DXGI COM state (`dxgi.dll`).
+    pub fn dxgi(&mut self) -> &mut crate::dxgi::DxgiState {
+        self.dll_states
+            .get_or_init::<crate::dxgi::DxgiState>(DllId::Dxgi)
+    }
+
+    /// Mutable access to DirectWrite COM state (`dwrite.dll`).
+    pub fn dwrite(&mut self) -> &mut crate::dwrite::DWriteState {
+        self.dll_states
+            .get_or_init::<crate::dwrite::DWriteState>(DllId::DWrite)
+    }
+
+    /// Mutable access to XAudio2/X3DAudio voice graph and mixer state.
+    pub fn xaudio2(&mut self) -> &mut crate::xaudio2::XAudio2State {
+        self.dll_states
+            .get_or_init::<crate::xaudio2::XAudio2State>(DllId::XAudio2)
+    }
+
+    /// Mutable access to Media Foundation / DMO / DXVA2 COM state.
+    pub fn mf(&mut self) -> &mut crate::mf::MfState {
+        self.dll_states.get_or_init::<crate::mf::MfState>(DllId::Mf)
+    }
+
+    /// Mutable access to Vulkan runtime state (`vulkan-1.dll`, `winevulkan.dll`).
+    pub fn vulkan(&mut self) -> &mut crate::vulkan::VulkanState {
+        self.dll_states
+            .get_or_init::<crate::vulkan::VulkanState>(DllId::Vulkan)
+    }
+
+    /// Mutable access to DirectComposition visual tree state (`dcomp.dll`).
+    pub fn dcomp(&mut self) -> &mut crate::dcomp::DCompState {
+        self.dll_states
+            .get_or_init::<crate::dcomp::DCompState>(DllId::DComp)
+    }
+
+    /// Mutable access to DXCore COM adapter refcounts.
+    pub fn dxcore(&mut self) -> &mut crate::dxcore::DxCoreState {
+        self.dll_states
+            .get_or_init::<crate::dxcore::DxCoreState>(DllId::DxCore)
+    }
+
+    /// Mutable access to QCAP capture graph COM objects.
+    pub fn qcap(&mut self) -> &mut crate::qcap::QcapState {
+        self.dll_states
+            .get_or_init::<crate::qcap::QcapState>(DllId::Qcap)
+    }
+
+    /// Mutable access to GraphicsCapture WinRT activation factories.
+    pub fn graphics_capture(&mut self) -> &mut crate::graphicscapture::GraphicsCaptureState {
+        self.dll_states
+            .get_or_init::<crate::graphicscapture::GraphicsCaptureState>(DllId::GraphicsCapture)
+    }
+
+    /// Mutable access to the WinPcap capture handle tables.
+    pub fn wpcap(&mut self) -> &mut crate::wpcap::WpcapState {
+        self.dll_states
+            .get_or_init::<crate::wpcap::WpcapState>(DllId::Wpcap)
     }
 
     /// Read-only access — returns `None` if the state was never initialised.

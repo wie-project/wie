@@ -197,6 +197,109 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // CTAPI32 — smart-card terminal API (Tier 1).
+    if library.eq_ignore_ascii_case("ctapi32.dll")
+        && let Some(r) = crate::ctapi32::dispatch_ctapi32(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // DXCORE — GPU adapter enumeration COM surface (Tier 1).
+    if library.eq_ignore_ascii_case("dxcore.dll")
+        && let Some(r) = crate::dxcore::dispatch_dxcore(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // MSV1_0 / KERBEROS — LSA/SSP authentication packages (Tier 2).
+    if (library.eq_ignore_ascii_case("msv1_0.dll") || library.eq_ignore_ascii_case("kerberos.dll"))
+        && let Some(r) = crate::auth_packages::dispatch_auth_packages(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // QCAP — DirectShow capture graph COM surface (Tier 2).
+    if library.eq_ignore_ascii_case("qcap.dll")
+        && let Some(r) = crate::qcap::dispatch_qcap(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // GRAPHICSCAPTURE — Windows.Graphics.Capture WinRT activation server (Tier 2).
+    if library.eq_ignore_ascii_case("graphicscapture.dll")
+        && let Some(r) = crate::graphicscapture::dispatch_graphicscapture(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // LOCALSPL — local print spooler provider (Tier 3).
+    if library.eq_ignore_ascii_case("localspl.dll")
+        && let Some(r) = crate::localspl::dispatch_localspl(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // WPCAP — WinPcap/libpcap packet capture surface (Tier 3).
+    if library.eq_ignore_ascii_case("wpcap.dll")
+        && let Some(r) = crate::wpcap::dispatch_wpcap(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // DCOMP — DirectComposition visual tree + safe-metal sync (Tier 3).
+    if library.eq_ignore_ascii_case("dcomp.dll")
+        && let Some(r) = crate::dcomp::dispatch_dcomp(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // OPENCL — OpenCL 1.2 runtime backed by safe-metal (Tier 3).
+    if library.eq_ignore_ascii_case("opencl.dll")
+        && let Some(r) = crate::opencl::dispatch_opencl(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // D3DCOMPILER_33..47 — HLSL/DXBC blob compiler surface (Tier 3).
+    if library.to_ascii_lowercase().starts_with("d3dcompiler_")
+        && let Some(r) = crate::d3dcompiler::dispatch_d3dcompiler(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // DXGI — adapter/output/swapchain COM layer backed by safe-metal (Tier 4).
+    if library.eq_ignore_ascii_case("dxgi.dll")
+        && let Some(r) = crate::dxgi::dispatch_dxgi(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // DWRITE — DirectWrite font collection and text layout (Tier 4).
+    if library.eq_ignore_ascii_case("dwrite.dll")
+        && let Some(r) = crate::dwrite::dispatch_dwrite(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // XAUDIO2 / X3DAUDIO / XAPOFX — pure-Rust voice graph and 3D audio (Tier 4).
+    {
+        let lower = library.to_ascii_lowercase();
+        if (lower.starts_with("xaudio2_")
+            || lower.starts_with("x3daudio")
+            || lower.starts_with("xapofx"))
+            && let Some(r) = crate::xaudio2::dispatch_xaudio2(ctx, name)?
+        {
+            return Ok(r);
+        }
+    }
+    // MEDIA FOUNDATION / DMO / DXVA2 / EVR — pure-Rust media COM pipeline (Tier 4).
+    if (library.eq_ignore_ascii_case("mfplat.dll")
+        || library.eq_ignore_ascii_case("mf.dll")
+        || library.eq_ignore_ascii_case("mfreadwrite.dll")
+        || library.eq_ignore_ascii_case("mfplay.dll")
+        || library.eq_ignore_ascii_case("evr.dll")
+        || library.eq_ignore_ascii_case("dxva2.dll")
+        || library.eq_ignore_ascii_case("winedmo.dll")
+        || library.eq_ignore_ascii_case("winegstreamer.dll"))
+        && let Some(r) = crate::mf::dispatch_mf(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // VULKAN — native Vulkan 1.x on safe-metal + naga SPIR-V -> MSL (Tier 4).
+    if (library.eq_ignore_ascii_case("vulkan-1.dll")
+        || library.eq_ignore_ascii_case("winevulkan.dll"))
+        && let Some(r) = crate::vulkan::dispatch_vulkan(ctx, name)?
+    {
+        return Ok(r);
+    }
     // SDL2 — a *guest* module whose pixel movers a host handler serves.
     // `is_winapi_library("sdl2.dll")` stays false on purpose: the DLL must
     // still be mapped and its `DllMain` still run, and every export this

@@ -35,7 +35,7 @@ wie-pe = { path = "../wie-pe" }
 # bounds-check policies on that output are the reason it is naga and not a
 # hand-written text rewriter. Version 30 is the line wgpu used to pull, so it is
 # already in Cargo.lock.
-naga = { version = "30", features = ["wgsl-in", "msl-out"] }
+naga = { version = "30", features = ["wgsl-in", "spv-in", "msl-out"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The GPU a guest renderer draws into (`src/gpu`): the process-wide Metal device

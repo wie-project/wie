@@ -187,32 +187,254 @@ impl DInput8Iface {
     }
 }
 
+/// Host-implemented COM interfaces for audio, DXCore, DXGI, DirectWrite,
+/// XAudio2, Media Foundation, capture, and WinRT builtins (disjoint from D3D9
+/// `0..=7` and DirectInput8 `240..=241`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostComIface {
+    DxgiFactory = 140,
+    DxgiAdapter = 141,
+    DxgiOutput = 142,
+    DxgiSwapChain = 143,
+    DxgiSurface = 144,
+    DWriteFactory = 150,
+    DWriteFontCollection = 151,
+    DWriteFontFamily = 152,
+    DWriteFont = 153,
+    DWriteFontFace = 154,
+    DWriteTextFormat = 155,
+    DWriteTextLayout = 156,
+    DWriteTypography = 157,
+    DWriteRenderingParams = 158,
+    DWriteGlyphRunAnalysis = 159,
+    DWriteLocalizedStrings = 160,
+    XAudio2 = 165,
+    XAudio2MasteringVoice = 166,
+    XAudio2SourceVoice = 167,
+    XAudio2SubmixVoice = 168,
+    MfAttributes = 170,
+    MfMediaType = 171,
+    MfMediaBuffer = 172,
+    MfSample = 173,
+    MfSourceReader = 174,
+    MfSinkWriter = 175,
+    MfDxgiDeviceManager = 176,
+    MfByteStream = 177,
+    MfMediaObject = 178,
+    DirectSound8 = 200,
+    DirectSoundBuffer8 = 201,
+    MMDeviceEnumerator = 202,
+    MMDeviceCollection = 203,
+    MMDevice = 204,
+    AudioClient = 205,
+    AudioRenderClient = 206,
+    AudioClassFactory = 207,
+    PropertyStore = 208,
+    DxCoreAdapterFactory = 210,
+    DxCoreAdapterList = 211,
+    DxCoreAdapter = 212,
+    QcapClassFactory = 220,
+    CaptureGraphBuilder2 = 221,
+    GraphicsCaptureFactory = 225,
+    DCompDevice = 230,
+    DCompTarget = 231,
+    DCompVisual = 232,
+    D3dBlob = 235,
+}
+
+impl HostComIface {
+    /// Decode a raw byte in the reserved host-COM range.
+    #[must_use]
+    pub const fn from_u8(byte: u8) -> Option<Self> {
+        match byte {
+            140 => Some(Self::DxgiFactory),
+            141 => Some(Self::DxgiAdapter),
+            142 => Some(Self::DxgiOutput),
+            143 => Some(Self::DxgiSwapChain),
+            144 => Some(Self::DxgiSurface),
+            150 => Some(Self::DWriteFactory),
+            151 => Some(Self::DWriteFontCollection),
+            152 => Some(Self::DWriteFontFamily),
+            153 => Some(Self::DWriteFont),
+            154 => Some(Self::DWriteFontFace),
+            155 => Some(Self::DWriteTextFormat),
+            156 => Some(Self::DWriteTextLayout),
+            157 => Some(Self::DWriteTypography),
+            158 => Some(Self::DWriteRenderingParams),
+            159 => Some(Self::DWriteGlyphRunAnalysis),
+            160 => Some(Self::DWriteLocalizedStrings),
+            165 => Some(Self::XAudio2),
+            166 => Some(Self::XAudio2MasteringVoice),
+            167 => Some(Self::XAudio2SourceVoice),
+            168 => Some(Self::XAudio2SubmixVoice),
+            170 => Some(Self::MfAttributes),
+            171 => Some(Self::MfMediaType),
+            172 => Some(Self::MfMediaBuffer),
+            173 => Some(Self::MfSample),
+            174 => Some(Self::MfSourceReader),
+            175 => Some(Self::MfSinkWriter),
+            176 => Some(Self::MfDxgiDeviceManager),
+            177 => Some(Self::MfByteStream),
+            178 => Some(Self::MfMediaObject),
+            200 => Some(Self::DirectSound8),
+            201 => Some(Self::DirectSoundBuffer8),
+            202 => Some(Self::MMDeviceEnumerator),
+            203 => Some(Self::MMDeviceCollection),
+            204 => Some(Self::MMDevice),
+            205 => Some(Self::AudioClient),
+            206 => Some(Self::AudioRenderClient),
+            207 => Some(Self::AudioClassFactory),
+            208 => Some(Self::PropertyStore),
+            210 => Some(Self::DxCoreAdapterFactory),
+            211 => Some(Self::DxCoreAdapterList),
+            212 => Some(Self::DxCoreAdapter),
+            220 => Some(Self::QcapClassFactory),
+            221 => Some(Self::CaptureGraphBuilder2),
+            225 => Some(Self::GraphicsCaptureFactory),
+            230 => Some(Self::DCompDevice),
+            231 => Some(Self::DCompTarget),
+            232 => Some(Self::DCompVisual),
+            235 => Some(Self::D3dBlob),
+            _ => None,
+        }
+    }
+
+    /// Raw high payload byte.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// The DLL name runtime dispatch routes this interface's methods under.
+    #[must_use]
+    pub const fn library(self) -> &'static str {
+        match self {
+            Self::DxgiFactory
+            | Self::DxgiAdapter
+            | Self::DxgiOutput
+            | Self::DxgiSwapChain
+            | Self::DxgiSurface => "dxgi.dll",
+            Self::DWriteFactory
+            | Self::DWriteFontCollection
+            | Self::DWriteFontFamily
+            | Self::DWriteFont
+            | Self::DWriteFontFace
+            | Self::DWriteTextFormat
+            | Self::DWriteTextLayout
+            | Self::DWriteTypography
+            | Self::DWriteRenderingParams
+            | Self::DWriteGlyphRunAnalysis
+            | Self::DWriteLocalizedStrings => "dwrite.dll",
+            Self::XAudio2
+            | Self::XAudio2MasteringVoice
+            | Self::XAudio2SourceVoice
+            | Self::XAudio2SubmixVoice => "xaudio2_9.dll",
+            Self::MfAttributes
+            | Self::MfMediaType
+            | Self::MfMediaBuffer
+            | Self::MfSample
+            | Self::MfDxgiDeviceManager
+            | Self::MfByteStream => "mfplat.dll",
+            Self::MfSourceReader | Self::MfSinkWriter => "mfreadwrite.dll",
+            Self::MfMediaObject => "winedmo.dll",
+            Self::DirectSound8 | Self::DirectSoundBuffer8 => "dsound.dll",
+            Self::MMDeviceEnumerator
+            | Self::MMDeviceCollection
+            | Self::MMDevice
+            | Self::AudioClassFactory
+            | Self::PropertyStore => "mmdevapi.dll",
+            Self::AudioClient | Self::AudioRenderClient => "audioses.dll",
+            Self::DxCoreAdapterFactory | Self::DxCoreAdapterList | Self::DxCoreAdapter => {
+                "dxcore.dll"
+            }
+            Self::QcapClassFactory | Self::CaptureGraphBuilder2 => "qcap.dll",
+            Self::GraphicsCaptureFactory => "graphicscapture.dll",
+            Self::DCompDevice | Self::DCompTarget | Self::DCompVisual => "dcomp.dll",
+            Self::D3dBlob => "d3dcompiler_47.dll",
+        }
+    }
+
+    /// Stable interface prefix used in trace/dispatch method names.
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::DxgiFactory => "IDXGIFactory",
+            Self::DxgiAdapter => "IDXGIAdapter",
+            Self::DxgiOutput => "IDXGIOutput",
+            Self::DxgiSwapChain => "IDXGISwapChain",
+            Self::DxgiSurface => "IDXGISurface",
+            Self::DWriteFactory => "IDWriteFactory",
+            Self::DWriteFontCollection => "IDWriteFontCollection",
+            Self::DWriteFontFamily => "IDWriteFontFamily",
+            Self::DWriteFont => "IDWriteFont",
+            Self::DWriteFontFace => "IDWriteFontFace",
+            Self::DWriteTextFormat => "IDWriteTextFormat",
+            Self::DWriteTextLayout => "IDWriteTextLayout",
+            Self::DWriteTypography => "IDWriteTypography",
+            Self::DWriteRenderingParams => "IDWriteRenderingParams",
+            Self::DWriteGlyphRunAnalysis => "IDWriteGlyphRunAnalysis",
+            Self::DWriteLocalizedStrings => "IDWriteLocalizedStrings",
+            Self::XAudio2 => "IXAudio2",
+            Self::XAudio2MasteringVoice => "IXAudio2MasteringVoice",
+            Self::XAudio2SourceVoice => "IXAudio2SourceVoice",
+            Self::XAudio2SubmixVoice => "IXAudio2SubmixVoice",
+            Self::MfAttributes => "IMFAttributes",
+            Self::MfMediaType => "IMFMediaType",
+            Self::MfMediaBuffer => "IMFMediaBuffer",
+            Self::MfSample => "IMFSample",
+            Self::MfSourceReader => "IMFSourceReader",
+            Self::MfSinkWriter => "IMFSinkWriter",
+            Self::MfDxgiDeviceManager => "IMFDXGIDeviceManager",
+            Self::MfByteStream => "IMFByteStream",
+            Self::MfMediaObject => "IMediaObject",
+            Self::DirectSound8 => "IDirectSound8",
+            Self::DirectSoundBuffer8 => "IDirectSoundBuffer8",
+            Self::MMDeviceEnumerator => "IMMDeviceEnumerator",
+            Self::MMDeviceCollection => "IMMDeviceCollection",
+            Self::MMDevice => "IMMDevice",
+            Self::AudioClient => "IAudioClient",
+            Self::AudioRenderClient => "IAudioRenderClient",
+            Self::AudioClassFactory => "IAudioClassFactory",
+            Self::PropertyStore => "IPropertyStore",
+            Self::DxCoreAdapterFactory => "IDXCoreAdapterFactory",
+            Self::DxCoreAdapterList => "IDXCoreAdapterList",
+            Self::DxCoreAdapter => "IDXCoreAdapter",
+            Self::QcapClassFactory => "IQcapClassFactory",
+            Self::CaptureGraphBuilder2 => "ICaptureGraphBuilder2",
+            Self::GraphicsCaptureFactory => "IGraphicsCaptureFactory",
+            Self::DCompDevice => "IDCompositionDevice",
+            Self::DCompTarget => "IDCompositionTarget",
+            Self::DCompVisual => "IDCompositionVisual",
+            Self::D3dBlob => "ID3DBlob",
+        }
+    }
+}
+
 /// Which COM surface a `kind=Com` fake VA belongs to.
 ///
-/// One `FakeVa::Com` carries either a D3D9 or a DirectInput8 interface, so
-/// the decoded iface is a two-way sum rather than a flat enum: the D3D9 and
-/// DirectInput8 vtable byte spaces are disjoint (see
-/// [`DINPUT8_IFACE_DIRECT_INPUT8`]), which is what keeps the decode total.
+/// One `FakeVa::Com` carries a D3D9, DirectInput8, or host-builtin COM
+/// interface; their vtable byte spaces are disjoint, which keeps decode total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComIface {
     /// A D3D9 interface (0..=7 plus the `Unknown` fallback).
     D3d9(D3d9Iface),
     /// A DirectInput8 interface (240/241 plus the `Unknown` fallback).
     DInput8(DInput8Iface),
+    /// A host-builtin COM interface (audio, DXCore, qcap, graphicscapture).
+    HostCom(HostComIface),
 }
 
 impl ComIface {
     /// Decode the `kind=Com` high payload byte.
-    ///
-    /// Total: the two reserved DirectInput8 bytes are matched first, and
-    /// *everything else* falls through to the D3D9 decoder — so a D3D9
-    /// `Unknown` byte can never be mistaken for DirectInput.
     #[must_use]
     pub const fn from_byte(byte: u8) -> Self {
         if byte == DINPUT8_IFACE_DIRECT_INPUT8 {
             Self::DInput8(DInput8Iface::DirectInput8)
         } else if byte == DINPUT8_IFACE_DEVICE8 {
             Self::DInput8(DInput8Iface::DirectInputDevice8)
+        } else if let Some(host) = HostComIface::from_u8(byte) {
+            Self::HostCom(host)
         } else {
             Self::D3d9(D3d9Iface::from_u8(byte))
         }
@@ -224,6 +446,7 @@ impl ComIface {
         match self {
             Self::D3d9(iface) => iface.as_u8(),
             Self::DInput8(iface) => iface.as_u8(),
+            Self::HostCom(iface) => iface.as_u8(),
         }
     }
 
@@ -233,6 +456,7 @@ impl ComIface {
         match self {
             Self::D3d9(_) => "D3D9.dll",
             Self::DInput8(_) => "dinput8.dll",
+            Self::HostCom(iface) => iface.library(),
         }
     }
 
@@ -284,6 +508,7 @@ impl ComIface {
                 }
             }
             Self::DInput8(DInput8Iface::Unknown(_)) => ComMethod::Unknown(slot),
+            Self::HostCom(iface) => ComMethod::HostCom { iface, slot },
         }
     }
 }
@@ -1110,6 +1335,11 @@ pub enum ComMethod {
     DirectInput8(DirectInput8Method),
     /// An `IDirectInputDevice8` vtable slot.
     DirectInputDevice8(DirectInputDevice8Method),
+    /// A host-builtin COM vtable slot.
+    HostCom {
+        iface: HostComIface,
+        slot: u8,
+    },
     /// Unmodeled slot (raw byte preserved).
     Unknown(u8),
 }
@@ -1136,6 +1366,7 @@ impl ComMethod {
             Self::IndexBuffer9(m) => m.slot(),
             Self::DirectInput8(m) => m.slot(),
             Self::DirectInputDevice8(m) => m.slot(),
+            Self::HostCom { slot, .. } => slot,
             Self::Unknown(v) => v,
         }
     }
@@ -1157,6 +1388,9 @@ impl ComMethod {
             Self::IndexBuffer9(m) => m.name(),
             Self::DirectInput8(m) => m.name(),
             Self::DirectInputDevice8(m) => m.name(),
+            Self::HostCom { iface: h, slot } => {
+                Cow::Owned(format!("{}::Slot{slot:03}", h.prefix()))
+            }
             Self::Unknown(v) => match iface {
                 ComIface::D3d9(D3d9Iface::Direct3D9) => {
                     Cow::Owned(format!("IDirect3D9::Slot{v:03}"))
@@ -1194,6 +1428,7 @@ impl ComMethod {
                 ComIface::DInput8(DInput8Iface::Unknown(raw)) => {
                     Cow::Owned(format!("Com{}::Method{v}", raw))
                 }
+                ComIface::HostCom(h) => Cow::Owned(format!("{}::Slot{v:03}", h.prefix())),
             },
         }
     }
@@ -1272,6 +1507,12 @@ pub const fn encode_com(iface: D3d9Iface, method: u8) -> u64 {
 #[must_use]
 pub const fn encode_com_dinput8(iface: DInput8Iface, method: u8) -> u64 {
     encode_com_for(ComIface::DInput8(iface), method)
+}
+
+/// Encode a COM method address for a host-builtin COM interface.
+#[must_use]
+pub const fn encode_com_host(iface: HostComIface, method: u8) -> u64 {
+    encode_com_for(ComIface::HostCom(iface), method)
 }
 
 /// Encode a COM method address for an already-summed [`ComIface`].
