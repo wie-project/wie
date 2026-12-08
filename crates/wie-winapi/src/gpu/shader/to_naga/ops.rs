@@ -1,0 +1,881 @@
+//! Statement and operation lowering: IR expressions and instructions to Naga.
+//!
+//! Every value is four 32-bit lanes read as `f32`, so integer operations bitcast
+//! their operands in and out (`Expression::As { convert: None }`) and comparisons
+//! select between all-ones and zero before the same bitcast.
+
+use naga::{
+    BinaryOperator, Expression, Handle, ImageQuery, MathFunction, SampleLevel, ScalarKind,
+    UnaryOperator,
+};
+
+use super::super::ir::{
+    BinOp, ConvertOp, InfoKind, IrExpr, LANES, Level, TerOp, TextureShape, ThreadSpace, UnOp,
+};
+use super::super::{BuiltinSlot, ShaderError, SignatureSlot};
+
+use super::builder::{Builder, LaneKind, Val};
+
+impl<'a> Builder<'a> {
+    // ── values ──────────────────────────────────────────────────────────────
+
+    /// Lower one expression to a four-lane value.
+    pub(super) fn value(&mut self, expression: &IrExpr) -> Result<Val, ShaderError> {
+        match expression {
+            IrExpr::Float(lanes) => {
+                let mut parts = Vec::with_capacity(LANES);
+                for lane in lanes {
+                    parts.push(self.literal_f32(*lane));
+                }
+                let handle = self.compose(self.types.vec4f, parts);
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+            IrExpr::Uint(lanes) => {
+                let mut parts = Vec::with_capacity(LANES);
+                for lane in lanes {
+                    parts.push(self.literal_u32(*lane));
+                }
+                let bits = self.compose(self.types.vec4u, parts);
+                // The IR's values are float lanes holding these bits, so the
+                // constant enters the expression tree already bitcast.
+                let handle = self.bitcast(bits, ScalarKind::Float);
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+            IrExpr::Temp(register) => {
+                let pointer = self.temp_pointer(*register);
+                Ok(Val {
+                    handle: self.emit(Expression::Load { pointer }),
+                    kind: LaneKind::Float,
+                })
+            }
+            IrExpr::Input { register } => self.input_value(*register),
+            IrExpr::ConstRegister {
+                buffer,
+                space,
+                index,
+            } => {
+                let (data, _) = self.constant_register(*buffer, *space)?;
+                let index = self.literal_u32(*index);
+                let element = self.emit(Expression::Access { base: data, index });
+                Ok(Val {
+                    handle: self.emit(Expression::Load { pointer: element }),
+                    kind: LaneKind::Float,
+                })
+            }
+            IrExpr::ConstRegisterIndexed {
+                buffer,
+                space,
+                index,
+            } => {
+                let (data, _) = self.constant_register(*buffer, *space)?;
+                let index = self.value(index)?;
+                let index = self.scalar_u32(index);
+                let element = self.emit(Expression::Access { base: data, index });
+                Ok(Val {
+                    handle: self.emit(Expression::Load { pointer: element }),
+                    kind: LaneKind::Float,
+                })
+            }
+            IrExpr::Swizzle { value, lanes } => {
+                let value = self.value(value)?;
+                let kind = value.kind;
+                let mut parts = Vec::with_capacity(LANES);
+                for lane in lanes {
+                    parts.push(self.lane(value.handle, u32::from(*lane)));
+                }
+                let ty = match kind {
+                    LaneKind::Float => self.types.vec4f,
+                    LaneKind::Uint => self.types.vec4u,
+                    LaneKind::Sint => self.types.vec4i,
+                };
+                let handle = self.compose(ty, parts);
+                Ok(Val { handle, kind })
+            }
+            IrExpr::Unary { op, value } => {
+                let value = self.value(value)?;
+                self.unary(*op, value)
+            }
+            IrExpr::Binary { op, lhs, rhs } => {
+                let lhs = self.value(lhs)?;
+                let rhs = self.value(rhs)?;
+                self.binary(*op, lhs, rhs)
+            }
+            IrExpr::Ternary { op, a, b, c } => {
+                let a = self.value(a)?;
+                let b = self.value(b)?;
+                let c = self.value(c)?;
+                self.ternary(*op, a, b, c)
+            }
+            IrExpr::Dot { lhs, rhs, lanes } => {
+                let lhs = self.value(lhs)?;
+                let rhs = self.value(rhs)?;
+                let lane_count = usize::from(*lanes).min(LANES);
+                let left = self.as_float(lhs);
+                let right = self.as_float(rhs);
+                let mut left_parts = Vec::with_capacity(LANES);
+                let mut right_parts = Vec::with_capacity(LANES);
+                for lane in 0..LANES {
+                    if lane < lane_count {
+                        left_parts.push(self.lane(left, lane as u32));
+                        right_parts.push(self.lane(right, lane as u32));
+                    } else {
+                        left_parts.push(self.literal_f32(0.0));
+                        right_parts.push(self.literal_f32(0.0));
+                    }
+                }
+                let left = self.compose(self.types.vec4f, left_parts);
+                let right = self.compose(self.types.vec4f, right_parts);
+                let dot = self.emit(Expression::Math {
+                    fun: MathFunction::Dot,
+                    arg: left,
+                    arg1: Some(right),
+                    arg2: None,
+                    arg3: None,
+                });
+                // SM4's `dp*` writes the scalar to every lane of the destination.
+                let handle = self.splat(self.types.vec4f, dot);
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+            IrExpr::Convert { op, value } => {
+                let value = self.value(value)?;
+                self.conversion(*op, value)
+            }
+            IrExpr::Sample {
+                resource,
+                sampler,
+                coord,
+                level,
+                lod,
+                offset,
+            } => {
+                if offset.is_some_and(|offset| offset != [0; LANES]) {
+                    return Err(ShaderError::Unsupported {
+                        what: "an immediate texel offset on `sample`".to_string(),
+                    });
+                }
+                let Some(image_handle) = self.globals.texture(*resource) else {
+                    return Err(ShaderError::Lowering {
+                        what: format!("texture t{resource} is sampled but not declared"),
+                    });
+                };
+                let Some(sampler_handle) = self.globals.sampler(*sampler) else {
+                    return Err(ShaderError::Lowering {
+                        what: format!("sampler s{sampler} is used but not declared"),
+                    });
+                };
+                let image = self.global(image_handle);
+                let sampler = self.global(sampler_handle);
+                let shape = self.texture_shape(*resource);
+                let coord = self.value(coord)?;
+                let coordinate = self.coordinate(coord, shape);
+                let sample_level = match level {
+                    Level::Implicit => SampleLevel::Auto,
+                    Level::Zero => SampleLevel::Zero,
+                    Level::Exact | Level::Bias => {
+                        let lod = match lod {
+                            Some(lod) => {
+                                let value = self.value(lod)?;
+                                self.scalar_f32(value)
+                            }
+                            None => self.literal_f32(0.0),
+                        };
+                        if *level == Level::Bias {
+                            SampleLevel::Bias(lod)
+                        } else {
+                            SampleLevel::Exact(lod)
+                        }
+                    }
+                };
+                let handle = self.emit(Expression::ImageSample {
+                    image,
+                    sampler,
+                    gather: None,
+                    coordinate,
+                    array_index: None,
+                    offset: None,
+                    level: sample_level,
+                    depth_ref: None,
+                    clamp_to_edge: false,
+                });
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+            IrExpr::Fetch {
+                resource,
+                coord,
+                lod,
+            } => {
+                let Some(image_handle) = self.globals.texture(*resource) else {
+                    return Err(ShaderError::Lowering {
+                        what: format!("texture t{resource} is fetched but not declared"),
+                    });
+                };
+                let image = self.global(image_handle);
+                let shape = self.texture_shape(*resource);
+                let coord = self.value(coord)?;
+                let coordinate = self.integer_coordinate(coord, shape);
+                let lod = self.value(lod)?;
+                let level = self.scalar_u32(lod);
+                let handle = self.emit(Expression::ImageLoad {
+                    image,
+                    coordinate,
+                    array_index: None,
+                    sample: None,
+                    level: Some(level),
+                });
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+            IrExpr::Info {
+                resource,
+                kind,
+                integer,
+            } => self.info(*resource, *kind, *integer),
+            IrExpr::ThreadId { space } => self.thread_id(*space),
+            IrExpr::BufferRead { register, word } => self.buffer_read(*register, word),
+        }
+    }
+
+    /// The pointer to a constant buffer's register array, plus its declared size.
+    pub(super) fn constant_register(
+        &mut self,
+        buffer: u32,
+        space: u32,
+    ) -> Result<(Handle<Expression>, u32), ShaderError> {
+        let Some(handle) = self.globals.constant_buffer(buffer, space) else {
+            return Err(ShaderError::Lowering {
+                what: format!("constant buffer b{buffer} is read but not declared"),
+            });
+        };
+        let global = self.global(handle);
+        let data = self.emit(Expression::AccessIndex {
+            base: global,
+            index: 0,
+        });
+        Ok((data, 0))
+    }
+
+    /// A shader input as four float lanes.
+    pub(super) fn input_value(&mut self, register: u32) -> Result<Val, ShaderError> {
+        let Some(index) = self
+            .input_args
+            .iter()
+            .find(|(declared, _)| *declared == register)
+            .map(|(_, index)| *index)
+        else {
+            return Err(ShaderError::Lowering {
+                what: format!("input register v{register} is read but not declared"),
+            });
+        };
+        let Some(param) = self.module.input(register) else {
+            return Err(ShaderError::Lowering {
+                what: format!("input register v{register} has no signature entry"),
+            });
+        };
+        let param = param.clone();
+        let argument = self.argument(index)?;
+        match param.slot {
+            SignatureSlot::Location(_) => {
+                let widened = match param.components {
+                    1 => {
+                        let one = self.literal_f32(1.0);
+                        let zero = self.literal_f32(0.0);
+                        self.compose(self.types.vec4f, vec![argument, zero, zero, one])
+                    }
+                    2 => {
+                        let one = self.literal_f32(1.0);
+                        let zero = self.literal_f32(0.0);
+                        let x = self.lane(argument, 0);
+                        let y = self.lane(argument, 1);
+                        self.compose(self.types.vec4f, vec![x, y, zero, one])
+                    }
+                    3 => {
+                        let one = self.literal_f32(1.0);
+                        let x = self.lane(argument, 0);
+                        let y = self.lane(argument, 1);
+                        let z = self.lane(argument, 2);
+                        self.compose(self.types.vec4f, vec![x, y, z, one])
+                    }
+                    _ => argument,
+                };
+                Ok(Val {
+                    handle: widened,
+                    kind: LaneKind::Float,
+                })
+            }
+            SignatureSlot::BuiltIn(BuiltinSlot::Position) => Ok(Val {
+                handle: argument,
+                kind: LaneKind::Float,
+            }),
+            SignatureSlot::BuiltIn(BuiltinSlot::Depth) => {
+                let zero = self.literal_f32(0.0);
+                let handle = self.compose(self.types.vec4f, vec![argument, zero, zero, zero]);
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+            SignatureSlot::BuiltIn(BuiltinSlot::VertexIndex)
+            | SignatureSlot::BuiltIn(BuiltinSlot::InstanceIndex) => {
+                let zero = self.literal_u32(0);
+                let handle = self.compose(self.types.vec4u, vec![argument, zero, zero, zero]);
+                let handle = self.bitcast(handle, ScalarKind::Float);
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+            SignatureSlot::BuiltIn(BuiltinSlot::FrontFacing) => {
+                // D3D's `SV_IsFrontFace` is all-ones or zero in a register.
+                let ones = self.splat_u32(u32::MAX);
+                let zeros = self.splat_u32(0);
+                let mask = self.emit(Expression::Select {
+                    condition: argument,
+                    accept: ones,
+                    reject: zeros,
+                });
+                let handle = self.bitcast(mask, ScalarKind::Float);
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+        }
+    }
+
+    /// A texel coordinate as a `vec2<f32>`-style normalized coordinate.
+    pub(super) fn coordinate(&mut self, value: Val, shape: TextureShape) -> Handle<Expression> {
+        let value = self.as_float(value);
+        match shape {
+            TextureShape::Tex1d => self.lane(value, 0),
+            TextureShape::Tex2d => {
+                let x = self.lane(value, 0);
+                let y = self.lane(value, 1);
+                self.compose(self.types.vec2f, vec![x, y])
+            }
+            TextureShape::Tex3d | TextureShape::Cube => {
+                let x = self.lane(value, 0);
+                let y = self.lane(value, 1);
+                let z = self.lane(value, 2);
+                self.compose(self.types.vec3f, vec![x, y, z])
+            }
+        }
+    }
+
+    /// A texel coordinate as the signed integer vector `ld` takes.
+    pub(super) fn integer_coordinate(
+        &mut self,
+        value: Val,
+        shape: TextureShape,
+    ) -> Handle<Expression> {
+        let bits = self.as_kind(value, LaneKind::Uint);
+        let signed = self.convert(bits, ScalarKind::Sint);
+        match shape {
+            TextureShape::Tex1d => self.lane(signed, 0),
+            TextureShape::Tex2d => {
+                let x = self.lane(signed, 0);
+                let y = self.lane(signed, 1);
+                self.compose(self.types.vec2i, vec![x, y])
+            }
+            TextureShape::Tex3d | TextureShape::Cube => {
+                let x = self.lane(signed, 0);
+                let y = self.lane(signed, 1);
+                let z = self.lane(signed, 2);
+                self.compose(self.types.vec3i, vec![x, y, z])
+            }
+        }
+    }
+
+    /// A pixel coordinate as the signed integer vector an image store takes.
+    pub(super) fn pixel_coordinate(&mut self, value: Val) -> Handle<Expression> {
+        let bits = self.as_kind(value, LaneKind::Uint);
+        let signed = self.convert(bits, ScalarKind::Sint);
+        let x = self.lane(signed, 0);
+        let y = self.lane(signed, 1);
+        self.compose(self.types.vec2i, vec![x, y])
+    }
+
+    /// The declared shape of texture `register`.
+    pub(super) fn texture_shape(&self, register: u32) -> TextureShape {
+        self.module
+            .textures
+            .iter()
+            .find(|texture| texture.register == register)
+            .map_or(TextureShape::Tex2d, |texture| texture.shape)
+    }
+
+    /// `value` with the lanes `mask` does not cover replaced by zero.
+    pub(super) fn masked_value(
+        &mut self,
+        value: Handle<Expression>,
+        mask: u8,
+    ) -> Handle<Expression> {
+        let mut parts = Vec::with_capacity(LANES);
+        for lane in 0..LANES {
+            if mask & (1 << lane) != 0 {
+                parts.push(self.lane(value, lane as u32));
+            } else {
+                parts.push(self.literal_f32(0.0));
+            }
+        }
+        self.compose(self.types.vec4f, parts)
+    }
+
+    /// A value read from a UAV buffer at a word address.
+    pub(super) fn buffer_read(&mut self, register: u32, word: &IrExpr) -> Result<Val, ShaderError> {
+        let Some(handle) = self.globals.uav_buffer(register) else {
+            return Err(ShaderError::Lowering {
+                what: format!("UAV buffer u{register} is read but not declared"),
+            });
+        };
+        let global = self.global(handle);
+        let array = self.emit(Expression::AccessIndex {
+            base: global,
+            index: 0,
+        });
+        let word = self.value(word)?;
+        let base = self.scalar_u32(word);
+        let mut parts = Vec::with_capacity(LANES);
+        for lane in 0..LANES {
+            let offset = self.literal_u32(lane as u32);
+            let index = self.emit(Expression::Binary {
+                op: BinaryOperator::Add,
+                left: base,
+                right: offset,
+            });
+            let element = self.emit(Expression::Access { base: array, index });
+            parts.push(self.emit(Expression::Load { pointer: element }));
+        }
+        let bits = self.compose(self.types.vec4u, parts);
+        let handle = self.bitcast(bits, ScalarKind::Float);
+        Ok(Val {
+            handle,
+            kind: LaneKind::Float,
+        })
+    }
+
+    /// `resinfo`/`bufinfo`.
+    pub(super) fn info(
+        &mut self,
+        register: u32,
+        kind: InfoKind,
+        integer: bool,
+    ) -> Result<Val, ShaderError> {
+        let Some(handle) = self.globals.texture(register) else {
+            return Err(ShaderError::Lowering {
+                what: format!("texture t{register} has its size queried but is not declared"),
+            });
+        };
+        let image = self.global(handle);
+        let shape = self.texture_shape(register);
+        let query = match kind {
+            InfoKind::Levels => ImageQuery::NumLevels,
+            InfoKind::Dimensions => ImageQuery::Size { level: None },
+        };
+        let queried = self.emit(Expression::ImageQuery { image, query });
+        let bits = if kind == InfoKind::Levels {
+            let width = queried;
+            let one = self.literal_u32(1);
+            self.compose(self.types.vec4u, vec![width, one, one, one])
+        } else {
+            let width = self.lane(queried, 0);
+            let (height, depth) = match shape {
+                TextureShape::Tex1d => (self.literal_u32(1), self.literal_u32(1)),
+                _ => (self.lane(queried, 1), self.literal_u32(1)),
+            };
+            let levels = self.emit(Expression::ImageQuery {
+                image,
+                query: ImageQuery::NumLevels,
+            });
+            self.compose(self.types.vec4u, vec![width, height, depth, levels])
+        };
+        if integer {
+            // `resinfo_uint` leaves the dimensions as integer bit patterns.
+            let handle = self.bitcast(bits, ScalarKind::Float);
+            return Ok(Val {
+                handle,
+                kind: LaneKind::Float,
+            });
+        }
+        let handle = self.convert(bits, ScalarKind::Float);
+        Ok(Val {
+            handle,
+            kind: LaneKind::Float,
+        })
+    }
+
+    /// A compute system value, as integer bit patterns.
+    pub(super) fn thread_id(&mut self, space: ThreadSpace) -> Result<Val, ShaderError> {
+        let Some(index) = self
+            .builtin_args
+            .iter()
+            .find(|(declared, _)| *declared == space)
+            .map(|(_, index)| *index)
+        else {
+            return Err(ShaderError::Lowering {
+                what: format!("compute builtin {space:?} is read but not declared"),
+            });
+        };
+        let argument = self.argument(index)?;
+        let zero = self.literal_u32(0);
+        let bits = match space {
+            ThreadSpace::FlattenedThreadIdInGroup => {
+                self.compose(self.types.vec4u, vec![argument, zero, zero, zero])
+            }
+            ThreadSpace::ThreadId | ThreadSpace::GroupId | ThreadSpace::ThreadIdInGroup => {
+                let x = self.lane(argument, 0);
+                let y = self.lane(argument, 1);
+                let z = self.lane(argument, 2);
+                self.compose(self.types.vec4u, vec![x, y, z, zero])
+            }
+        };
+        let handle = self.bitcast(bits, ScalarKind::Float);
+        Ok(Val {
+            handle,
+            kind: LaneKind::Float,
+        })
+    }
+
+    /// The float scalar of lane 0.
+    pub(super) fn scalar_f32(&mut self, value: Val) -> Handle<Expression> {
+        let bits = self.as_kind(value, LaneKind::Float);
+        self.lane(bits, 0)
+    }
+}
+
+impl<'a> Builder<'a> {
+    // ── operations ──────────────────────────────────────────────────────────
+
+    /// A component-wise binary operation.
+    pub(super) fn binary(&mut self, op: BinOp, lhs: Val, rhs: Val) -> Result<Val, ShaderError> {
+        if op.is_comparison() {
+            return Ok(self.compare(op, lhs, rhs));
+        }
+        // `min`/`max` are `Math` functions, not binary operators; everything else
+        // is one, possibly after a bitcast into the integer lane space.
+        let float_math = match op {
+            BinOp::Min => Some(MathFunction::Min),
+            BinOp::Max => Some(MathFunction::Max),
+            _ => None,
+        };
+        if let Some(fun) = float_math {
+            let left = self.as_float(lhs);
+            let right = self.as_float(rhs);
+            let handle = self.emit(Expression::Math {
+                fun,
+                arg: left,
+                arg1: Some(right),
+                arg2: None,
+                arg3: None,
+            });
+            return Ok(Val {
+                handle,
+                kind: LaneKind::Float,
+            });
+        }
+        if !op.is_integer() {
+            let left = self.as_float(lhs);
+            let right = self.as_float(rhs);
+            let handle = self.emit(Expression::Binary {
+                op: float_operator(op)?,
+                left,
+                right,
+            });
+            return Ok(Val {
+                handle,
+                kind: LaneKind::Float,
+            });
+        }
+        let kind = integer_lane_kind(op);
+        let left = self.as_kind(lhs, kind);
+        let right = self.as_kind(rhs, kind);
+        let handle = match integer_math(op) {
+            Some(fun) => self.emit(Expression::Math {
+                fun,
+                arg: left,
+                arg1: Some(right),
+                arg2: None,
+                arg3: None,
+            }),
+            None => self.emit(Expression::Binary {
+                op: integer_operator(op)?,
+                left,
+                right,
+            }),
+        };
+        // The result goes back into the IR's float lanes as a bit pattern.
+        let handle = self.bitcast(handle, ScalarKind::Float);
+        Ok(Val {
+            handle,
+            kind: LaneKind::Float,
+        })
+    }
+
+    /// A comparison: `select(cond, all-ones, zero)` as a lane mask.
+    pub(super) fn compare(&mut self, op: BinOp, lhs: Val, rhs: Val) -> Val {
+        let (kind, operator) = comparison(op);
+        let left = self.as_kind(lhs, kind);
+        let right = self.as_kind(rhs, kind);
+        let condition = self.emit(Expression::Binary {
+            op: operator,
+            left,
+            right,
+        });
+        let ones = self.splat_u32(u32::MAX);
+        let zeros = self.splat_u32(0);
+        let mask = self.emit(Expression::Select {
+            condition,
+            accept: ones,
+            reject: zeros,
+        });
+        let handle = self.bitcast(mask, ScalarKind::Float);
+        Val {
+            handle,
+            kind: LaneKind::Float,
+        }
+    }
+
+    /// A one-operand operation.
+    pub(super) fn unary(&mut self, op: UnOp, value: Val) -> Result<Val, ShaderError> {
+        if op == UnOp::SinCos {
+            // `sincos dst, src` writes cos to `.x` and sin to `.y`.
+            let source = self.scalar_f32(value);
+            let cos = self.emit(Expression::Math {
+                fun: MathFunction::Cos,
+                arg: source,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            });
+            let sin = self.emit(Expression::Math {
+                fun: MathFunction::Sin,
+                arg: source,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            });
+            let zero = self.literal_f32(0.0);
+            let handle = self.compose(self.types.vec4f, vec![cos, sin, zero, zero]);
+            return Ok(Val {
+                handle,
+                kind: LaneKind::Float,
+            });
+        }
+        let value = self.as_float(value);
+        if op == UnOp::Negate {
+            let handle = self.emit(Expression::Unary {
+                op: UnaryOperator::Negate,
+                expr: value,
+            });
+            return Ok(Val {
+                handle,
+                kind: LaneKind::Float,
+            });
+        }
+        let fun = match op {
+            UnOp::Fract => MathFunction::Fract,
+            UnOp::Floor => MathFunction::Floor,
+            UnOp::RoundNearest => MathFunction::Round,
+            UnOp::Ceil => MathFunction::Ceil,
+            UnOp::Trunc => MathFunction::Trunc,
+            UnOp::Sqrt => MathFunction::Sqrt,
+            UnOp::Rsq => MathFunction::InverseSqrt,
+            UnOp::Exp2 => MathFunction::Exp2,
+            UnOp::Log2 => MathFunction::Log2,
+            UnOp::Saturate => MathFunction::Saturate,
+            UnOp::SinCos | UnOp::Negate => {
+                return Err(ShaderError::Lowering {
+                    what: "unhandled unary operation".to_string(),
+                });
+            }
+        };
+        let handle = self.emit(Expression::Math {
+            fun,
+            arg: value,
+            arg1: None,
+            arg2: None,
+            arg3: None,
+        });
+        Ok(Val {
+            handle,
+            kind: LaneKind::Float,
+        })
+    }
+
+    /// A three-operand operation.
+    pub(super) fn ternary(
+        &mut self,
+        op: TerOp,
+        a: Val,
+        b: Val,
+        c: Val,
+    ) -> Result<Val, ShaderError> {
+        match op {
+            TerOp::Mad | TerOp::IMad => {
+                let (first, second, third) = if op == TerOp::Mad {
+                    (self.as_float(a), self.as_float(b), self.as_float(c))
+                } else {
+                    let kind = LaneKind::Sint;
+                    (
+                        self.as_kind(a, kind),
+                        self.as_kind(b, kind),
+                        self.as_kind(c, kind),
+                    )
+                };
+                let fused = self.emit(Expression::Math {
+                    fun: MathFunction::Fma,
+                    arg: first,
+                    arg1: Some(second),
+                    arg2: Some(third),
+                    arg3: None,
+                });
+                let handle = self.bitcast(fused, ScalarKind::Float);
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+            TerOp::Select => {
+                // `movc`: a non-zero *lane* of the selector picks `b`.
+                let selector = self.as_kind(a, LaneKind::Uint);
+                let zero = self.splat_u32(0);
+                let condition = self.emit(Expression::Binary {
+                    op: BinaryOperator::NotEqual,
+                    left: selector,
+                    right: zero,
+                });
+                let accept = self.as_float(b);
+                let reject = self.as_float(c);
+                let handle = self.emit(Expression::Select {
+                    condition,
+                    accept,
+                    reject,
+                });
+                Ok(Val {
+                    handle,
+                    kind: LaneKind::Float,
+                })
+            }
+        }
+    }
+
+    /// A numeric conversion or a reinterpretation.
+    pub(super) fn conversion(&mut self, op: ConvertOp, value: Val) -> Result<Val, ShaderError> {
+        let (handle, kind) = match op {
+            // `asfloat`/`asuint`: whichever direction the value is not already.
+            ConvertOp::Bitcast => {
+                if value.kind == LaneKind::Float {
+                    (self.bitcast(value.handle, ScalarKind::Uint), LaneKind::Uint)
+                } else {
+                    (
+                        self.bitcast(value.handle, ScalarKind::Float),
+                        LaneKind::Float,
+                    )
+                }
+            }
+            ConvertOp::FtoI => {
+                let source = self.as_float(value);
+                (self.convert(source, ScalarKind::Sint), LaneKind::Sint)
+            }
+            ConvertOp::FtoU => {
+                let source = self.as_float(value);
+                (self.convert(source, ScalarKind::Uint), LaneKind::Uint)
+            }
+            ConvertOp::Itof => {
+                let source = self.as_kind(value, LaneKind::Sint);
+                (self.convert(source, ScalarKind::Float), LaneKind::Float)
+            }
+            ConvertOp::Utof => {
+                let source = self.as_kind(value, LaneKind::Uint);
+                (self.convert(source, ScalarKind::Float), LaneKind::Float)
+            }
+        };
+        Ok(Val { handle, kind })
+    }
+}
+
+/// The Naga operator for a float binary operation.
+pub(super) fn float_operator(op: BinOp) -> Result<BinaryOperator, ShaderError> {
+    Ok(match op {
+        BinOp::Add => BinaryOperator::Add,
+        BinOp::Sub => BinaryOperator::Subtract,
+        BinOp::Mul => BinaryOperator::Multiply,
+        BinOp::Div => BinaryOperator::Divide,
+        other => {
+            return Err(ShaderError::Lowering {
+                what: format!("{other:?} is not a float binary operation"),
+            });
+        }
+    })
+}
+
+/// The interpretation integer operations use.
+pub(super) const fn integer_lane_kind(op: BinOp) -> LaneKind {
+    match op {
+        BinOp::IAdd | BinOp::ISub | BinOp::IMul | BinOp::ShrI => LaneKind::Sint,
+        _ => LaneKind::Uint,
+    }
+}
+
+/// `min`/`max` go through Naga's `Math` rather than its binary operators.
+pub(super) const fn integer_math(op: BinOp) -> Option<MathFunction> {
+    match op {
+        BinOp::IMin | BinOp::UMin => Some(MathFunction::Min),
+        BinOp::IMax | BinOp::UMax => Some(MathFunction::Max),
+        _ => None,
+    }
+}
+
+/// The Naga operator for an integer binary operation.
+pub(super) fn integer_operator(op: BinOp) -> Result<BinaryOperator, ShaderError> {
+    Ok(match op {
+        BinOp::IAdd => BinaryOperator::Add,
+        BinOp::ISub => BinaryOperator::Subtract,
+        BinOp::IMul => BinaryOperator::Multiply,
+        BinOp::UDiv => BinaryOperator::Divide,
+        BinOp::And => BinaryOperator::And,
+        BinOp::Or => BinaryOperator::InclusiveOr,
+        BinOp::Xor => BinaryOperator::ExclusiveOr,
+        BinOp::Shl => BinaryOperator::ShiftLeft,
+        BinOp::ShrI | BinOp::ShrU => BinaryOperator::ShiftRight,
+        other => {
+            return Err(ShaderError::Lowering {
+                what: format!("{other:?} is not an integer binary operation"),
+            });
+        }
+    })
+}
+
+/// The interpretation and operator a comparison uses.
+pub(super) fn comparison(op: BinOp) -> (LaneKind, BinaryOperator) {
+    let (kind, symmetric) = match op {
+        BinOp::Eq | BinOp::Ne => (LaneKind::Float, 0),
+        BinOp::Lt | BinOp::Ge => (LaneKind::Float, 0),
+        BinOp::IEq | BinOp::INe => (LaneKind::Sint, 0),
+        BinOp::ILt | BinOp::IGe => (LaneKind::Sint, 0),
+        BinOp::ULt | BinOp::UGe => (LaneKind::Uint, 0),
+        _ => (LaneKind::Float, 0),
+    };
+    let operator = match op {
+        BinOp::Eq | BinOp::IEq => BinaryOperator::Equal,
+        BinOp::Ne | BinOp::INe => BinaryOperator::NotEqual,
+        BinOp::Lt | BinOp::ILt | BinOp::ULt => BinaryOperator::Less,
+        BinOp::Ge | BinOp::IGe | BinOp::UGe => BinaryOperator::GreaterEqual,
+        _ => BinaryOperator::Equal,
+    };
+    let _ = symmetric;
+    (kind, operator)
+}

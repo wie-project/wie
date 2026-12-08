@@ -1,0 +1,146 @@
+//! The tokenized-format constant tables the SM 4.0–5.1 decoder reads.
+//!
+//! Opcode numbers are the D3D10/D3D11 tokenized program format's
+//! `D3D10_SB_OPCODE_TYPE`, register kinds its `D3D11_SB_OPERAND_TYPE`, and the
+//! masks the fields of an opcode token. They are shared by the instruction
+//! dispatcher ([`super::stream`]) and the operand decoder ([`super::operand`]).
+
+// Opcode numbers are the D3D10/D3D11 tokenized program format's
+// `D3D10_SB_OPCODE_TYPE`. Only the opcodes this front end lowers are named; any
+// other value is refused by number.
+pub(super) const OP_ADD: u32 = 0;
+pub(super) const OP_AND: u32 = 1;
+pub(super) const OP_BREAK: u32 = 2;
+pub(super) const OP_BREAKC: u32 = 3;
+pub(super) const OP_CONTINUE: u32 = 7;
+pub(super) const OP_CONTINUEC: u32 = 8;
+pub(super) const OP_DISCARD: u32 = 13;
+pub(super) const OP_DIV: u32 = 14;
+pub(super) const OP_DP2: u32 = 15;
+pub(super) const OP_DP3: u32 = 16;
+pub(super) const OP_DP4: u32 = 17;
+pub(super) const OP_ELSE: u32 = 18;
+pub(super) const OP_ENDIF: u32 = 21;
+pub(super) const OP_ENDLOOP: u32 = 22;
+pub(super) const OP_EQ: u32 = 24;
+pub(super) const OP_EXP: u32 = 25;
+pub(super) const OP_FRC: u32 = 26;
+pub(super) const OP_FTOI: u32 = 27;
+pub(super) const OP_FTOU: u32 = 28;
+pub(super) const OP_GE: u32 = 29;
+pub(super) const OP_IADD: u32 = 30;
+pub(super) const OP_IF: u32 = 31;
+pub(super) const OP_IEQ: u32 = 32;
+pub(super) const OP_IGE: u32 = 33;
+pub(super) const OP_ILT: u32 = 34;
+pub(super) const OP_IMAD: u32 = 35;
+pub(super) const OP_IMAX: u32 = 36;
+pub(super) const OP_IMIN: u32 = 37;
+pub(super) const OP_IMUL: u32 = 38;
+pub(super) const OP_INE: u32 = 39;
+pub(super) const OP_INEG: u32 = 40;
+pub(super) const OP_ISHL: u32 = 41;
+pub(super) const OP_ISHR: u32 = 42;
+pub(super) const OP_ITOF: u32 = 43;
+pub(super) const OP_LD: u32 = 45;
+pub(super) const OP_LOG: u32 = 47;
+pub(super) const OP_LOOP: u32 = 48;
+pub(super) const OP_LT: u32 = 49;
+pub(super) const OP_MAD: u32 = 50;
+pub(super) const OP_MIN: u32 = 51;
+pub(super) const OP_MAX: u32 = 52;
+pub(super) const OP_CUSTOMDATA: u32 = 53;
+pub(super) const OP_MOV: u32 = 54;
+pub(super) const OP_MOVC: u32 = 55;
+pub(super) const OP_MUL: u32 = 56;
+pub(super) const OP_NE: u32 = 57;
+pub(super) const OP_NOP: u32 = 58;
+pub(super) const OP_NOT: u32 = 59;
+pub(super) const OP_OR: u32 = 60;
+pub(super) const OP_RESINFO: u32 = 61;
+pub(super) const OP_RET: u32 = 62;
+pub(super) const OP_ROUND_NE: u32 = 64;
+pub(super) const OP_ROUND_NI: u32 = 65;
+pub(super) const OP_ROUND_PI: u32 = 66;
+pub(super) const OP_ROUND_Z: u32 = 67;
+pub(super) const OP_RSQ: u32 = 68;
+pub(super) const OP_SAMPLE: u32 = 69;
+pub(super) const OP_SAMPLE_C: u32 = 70;
+pub(super) const OP_SAMPLE_C_LZ: u32 = 71;
+pub(super) const OP_SAMPLE_L: u32 = 72;
+pub(super) const OP_SAMPLE_B: u32 = 74;
+pub(super) const OP_SQRT: u32 = 75;
+pub(super) const OP_SINCOS: u32 = 77;
+pub(super) const OP_UDIV: u32 = 78;
+pub(super) const OP_ULT: u32 = 79;
+pub(super) const OP_UGE: u32 = 80;
+pub(super) const OP_UMUL: u32 = 81;
+pub(super) const OP_UMAD: u32 = 82;
+pub(super) const OP_UMAX: u32 = 83;
+pub(super) const OP_UMIN: u32 = 84;
+pub(super) const OP_USHR: u32 = 85;
+pub(super) const OP_UTOF: u32 = 86;
+pub(super) const OP_XOR: u32 = 87;
+pub(super) const OP_DCL_RESOURCE: u32 = 88;
+pub(super) const OP_DCL_CONSTANT_BUFFER: u32 = 89;
+pub(super) const OP_DCL_SAMPLER: u32 = 90;
+pub(super) const OP_DCL_INPUT: u32 = 95;
+pub(super) const OP_DCL_INPUT_SGV: u32 = 96;
+pub(super) const OP_DCL_INPUT_SIV: u32 = 97;
+pub(super) const OP_DCL_INPUT_PS: u32 = 98;
+pub(super) const OP_DCL_INPUT_PS_SGV: u32 = 99;
+pub(super) const OP_DCL_INPUT_PS_SIV: u32 = 100;
+pub(super) const OP_DCL_OUTPUT: u32 = 101;
+pub(super) const OP_DCL_OUTPUT_SGV: u32 = 102;
+pub(super) const OP_DCL_OUTPUT_SIV: u32 = 103;
+pub(super) const OP_DCL_TEMPS: u32 = 104;
+pub(super) const OP_DCL_THREAD_GROUP: u32 = 155;
+pub(super) const OP_DCL_UAV_TYPED: u32 = 156;
+pub(super) const OP_DCL_UAV_RAW: u32 = 157;
+pub(super) const OP_DCL_UAV_STRUCTURED: u32 = 158;
+pub(super) const OP_DCL_RESOURCE_RAW: u32 = 161;
+pub(super) const OP_DCL_RESOURCE_STRUCTURED: u32 = 162;
+pub(super) const OP_LD_UAV_TYPED: u32 = 163;
+pub(super) const OP_STORE_UAV_TYPED: u32 = 164;
+pub(super) const OP_LD_RAW: u32 = 165;
+pub(super) const OP_STORE_RAW: u32 = 166;
+pub(super) const OP_LD_STRUCTURED: u32 = 167;
+pub(super) const OP_STORE_STRUCTURED: u32 = 168;
+pub(super) const OP_SYNC: u32 = 190;
+
+/// `D3D10_SB_OPCODE_CUSTOMDATA`'s class for an inline constant buffer.
+pub(super) const CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER: u32 = 3;
+
+/// Bits of an opcode token: instruction length, extended-token flag, saturate,
+/// the `_z`/`_nz` test, and `resinfo`'s return type.
+pub(super) const INSTRUCTION_LENGTH_MASK: u32 = 0x7F00_0000;
+pub(super) const INSTRUCTION_LENGTH_SHIFT: u32 = 24;
+pub(super) const OPCODE_EXTENDED: u32 = 0x8000_0000;
+pub(super) const INSTRUCTION_SATURATE: u32 = 0x0000_2000;
+pub(super) const TEST_NONZERO: u32 = 0x0004_0000;
+pub(super) const RESINFO_RETURN_TYPE_MASK: u32 = 0x0000_1800;
+pub(super) const RESINFO_RETURN_TYPE_SHIFT: u32 = 11;
+
+/// Register kinds, decoded from the operand token's type field (bits 12–19).
+///
+/// The values are the D3D11 tokenized program format's
+/// `D3D11_SB_OPERAND_TYPE`; only the kinds this front end lowers are named.
+pub(super) mod register {
+    pub(in super::super) const TEMP: u32 = 0;
+    pub(in super::super) const INPUT: u32 = 1;
+    pub(in super::super) const OUTPUT: u32 = 2;
+    pub(in super::super) const IMMEDIATE32: u32 = 4;
+    pub(in super::super) const IMMEDIATE64: u32 = 5;
+    pub(in super::super) const SAMPLER: u32 = 6;
+    pub(in super::super) const RESOURCE: u32 = 7;
+    pub(in super::super) const CONSTANT_BUFFER: u32 = 8;
+    pub(in super::super) const IMMEDIATE_CONSTANT_BUFFER: u32 = 9;
+    pub(in super::super) const OUTPUT_DEPTH: u32 = 12;
+    /// The sink a masked-out write targets.
+    pub(in super::super) const NULL: u32 = 13;
+    pub(in super::super) const UAV: u32 = 30;
+    pub(in super::super) const THREAD_ID: u32 = 32;
+    pub(in super::super) const GROUP_ID: u32 = 33;
+    pub(in super::super) const THREAD_ID_IN_GROUP: u32 = 34;
+    pub(in super::super) const FLATTENED_THREAD_ID: u32 = 36;
+}
