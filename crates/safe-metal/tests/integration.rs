@@ -587,3 +587,23 @@ fn bc1_texture_samples_a_solid_block() {
         );
     }
 }
+
+/// The pipeline, sampler, depth/stencil and library wrappers are `Send` and
+/// `Sync`, which is what lets one renderer hold a cache of them behind a
+/// `Mutex` that a guest thread and its callbacks share.
+///
+/// A compile-time assertion, not a runtime one: if one of the `unsafe impl`s is
+/// removed, this file stops compiling, which is the point — the `unsafe` claim
+/// ("Apple documents these objects as thread-safe") is what the cache leans on.
+#[test]
+fn the_cached_objects_cross_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<safe_metal::pipeline::RenderPipelineState>();
+    assert_send_sync::<safe_metal::sampler::SamplerState>();
+    assert_send_sync::<safe_metal::depth_stencil::DepthStencilState>();
+    assert_send_sync::<safe_metal::library::Library>();
+    assert_send_sync::<safe_metal::library::Function>();
+    assert_send_sync::<safe_metal::texture::Texture>();
+    assert_send_sync::<safe_metal::buffer::Buffer>();
+}

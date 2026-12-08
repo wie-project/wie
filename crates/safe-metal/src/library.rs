@@ -22,6 +22,46 @@ pub struct Function {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLFunction>>,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Metal objects' documented thread safety is a claim from Apple, not from the compiler"
+)]
+// SAFETY: `Library` is documented as safe to use from multiple threads (Apple's
+// Metal *Threading* guidance: only an encoder belongs to the thread recording
+// it). The wrapper owns one immutable retained reference and no interior
+// mutability, so both moving it across threads and sharing `&self` are
+// race-free. What is not granted is concurrent *recording*: the encoder that
+// uses it is single-threaded by construction.
+unsafe impl Send for Library {}
+
+#[expect(
+    unsafe_code,
+    reason = "Metal objects' documented thread safety is a claim from Apple, not from the compiler"
+)]
+// SAFETY: as above — every public method takes `&self` and reads immutable
+// state; no method mutates through a shared borrow.
+unsafe impl Sync for Library {}
+
+#[expect(
+    unsafe_code,
+    reason = "Metal objects' documented thread safety is a claim from Apple, not from the compiler"
+)]
+// SAFETY: `Function` is documented as safe to use from multiple threads (Apple's
+// Metal *Threading* guidance: only an encoder belongs to the thread recording
+// it). The wrapper owns one immutable retained reference and no interior
+// mutability, so both moving it across threads and sharing `&self` are
+// race-free. What is not granted is concurrent *recording*: the encoder that
+// uses it is single-threaded by construction.
+unsafe impl Send for Function {}
+
+#[expect(
+    unsafe_code,
+    reason = "Metal objects' documented thread safety is a claim from Apple, not from the compiler"
+)]
+// SAFETY: as above — every public method takes `&self` and reads immutable
+// state; no method mutates through a shared borrow.
+unsafe impl Sync for Function {}
+
 impl Library {
     /// Compile `msl` for `device`.
     ///

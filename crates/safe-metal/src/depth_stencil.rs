@@ -15,6 +15,26 @@ pub struct DepthStencilState {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Metal objects' documented thread safety is a claim from Apple, not from the compiler"
+)]
+// SAFETY: `DepthStencilState` is documented as safe to use from multiple threads (Apple's
+// Metal *Threading* guidance: only an encoder belongs to the thread recording
+// it). The wrapper owns one immutable retained reference and no interior
+// mutability, so both moving it across threads and sharing `&self` are
+// race-free. What is not granted is concurrent *recording*: the encoder that
+// uses it is single-threaded by construction.
+unsafe impl Send for DepthStencilState {}
+
+#[expect(
+    unsafe_code,
+    reason = "Metal objects' documented thread safety is a claim from Apple, not from the compiler"
+)]
+// SAFETY: as above — every public method takes `&self` and reads immutable
+// state; no method mutates through a shared borrow.
+unsafe impl Sync for DepthStencilState {}
+
 impl DepthStencilState {
     /// The underlying Metal object, for sibling modules.
     pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLDepthStencilState> {
