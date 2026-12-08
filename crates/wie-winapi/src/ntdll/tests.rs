@@ -850,7 +850,7 @@ fn rtl_dos_path_name_to_nt_path_name_u_prefixes_the_device_namespace() {
 
     write_regs(&mut engine, dos_va, nt_string_va, part_name_va, 0);
     assert_eq!(
-        dispatch(&mut engine, &mut state, "rtldospathtontpathname_u").return_value,
+        dispatch(&mut engine, &mut state, "rtldospathnametontpathname_u").return_value,
         1
     );
     let expected = "\\??\\C:\\Windows\\system32\\kernel32.dll\0";
@@ -1405,5 +1405,710 @@ fn wine_dbg_header_drops_the_classes_wie_leaves_off() {
             .get(&state.current_tid())
             .map(String::as_str),
         Some("fixme ")
+    );
+}
+
+// ─── The Tier 1 + Tier 2 DLL imports ──────────────────────────────────
+//
+// `powrprof` (NtPowerInformation), `userenv` (the RTL environment block) and
+// `setupapi` (the resource directory, RtlIsTextUnicode, the multi-byte
+// conversions and NtDeleteKey) are the pinned importers these handlers exist
+// for, so each test drives the entry point the way its importer calls it.
+
+fn read_guest_u16(engine: &mut IcedCpu, va: u64) -> u16 {
+    let mut bytes = [0_u8; 2];
+    engine.mem_read(va, &mut bytes).expect("read guest u16");
+    u16::from_le_bytes(bytes)
+}
+
+/// Write a `UNICODE_STRING` at `string_va` naming a NUL-terminated copy of
+/// `text` at `buffer_va`.
+fn write_unicode_string(engine: &mut IcedCpu, string_va: u64, buffer_va: u64, text: &str) {
+    write_wide(engine, buffer_va, text);
+    let length = u16::try_from(text.encode_utf16().count() * 2).expect("string length");
+    let mut string = [0_u8; 16];
+    string[0..2].copy_from_slice(&length.to_le_bytes());
+    string[2..4].copy_from_slice(&length.saturating_add(2).to_le_bytes());
+    string[8..16].copy_from_slice(&buffer_va.to_le_bytes());
+    engine
+        .mem_write(string_va, &string)
+        .expect("write UNICODE_STRING");
+}
+
+/// Write an out `UNICODE_STRING` at `string_va`: `Length` 0, `MaximumLength`
+/// `capacity_units` units, `Buffer` at `buffer_va`.
+fn write_unicode_string_out(
+    engine: &mut IcedCpu,
+    string_va: u64,
+    buffer_va: u64,
+    capacity_units: u16,
+) {
+    let mut string = [0_u8; 16];
+    string[2..4].copy_from_slice(&capacity_units.saturating_mul(2).to_le_bytes());
+    string[8..16].copy_from_slice(&buffer_va.to_le_bytes());
+    engine
+        .mem_write(string_va, &string)
+        .expect("write out UNICODE_STRING");
+}
+
+/// Encode `text` the way the environment block stores it: UTF-16LE bytes.
+fn utf16_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+#[test]
+fn nt_power_information_zero_fills_then_checks_the_buffer() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let out_va: u64 = 0xA000;
+    let input_va: u64 = 0xA100;
+    let output_length_va = STACK_TOP + 0x28;
+
+    // `SystemPowerCapabilities` (4): a full-size buffer succeeds, all zero —
+    // no battery, no sleep states, no thermal policy.
+    engine
+        .mem_write(output_length_va, &88_u64.to_le_bytes())
+        .expect("stack arg 5");
+    write_regs(&mut engine, 4, 0, 0, out_va);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntpowerinformation").return_value,
+        STATUS_SUCCESS
+    );
+    let mut caps = [0_u8; 88];
+    engine
+        .mem_read(out_va, &mut caps)
+        .expect("read capabilities");
+    assert_eq!(caps, [0_u8; 88], "WIE reports no power policy");
+
+    // An under-sized buffer reports the shortfall and writes nothing.
+    engine
+        .mem_write(output_length_va, &31_u64.to_le_bytes())
+        .expect("stack arg 5");
+    write_regs(&mut engine, 5, 0, 0, out_va);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntpowerinformation").return_value,
+        STATUS_BUFFER_TOO_SMALL
+    );
+
+    // `ProcessorInformation` (11) carries the MHz fields a caller divides by.
+    engine
+        .mem_write(output_length_va, &24_u64.to_le_bytes())
+        .expect("stack arg 5");
+    write_regs(&mut engine, 11, 0, 0, out_va);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntpowerinformation").return_value,
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u32(&mut engine, out_va), 0, "processor Number");
+    for offset in [4_u64, 8, 12] {
+        assert_eq!(
+            read_guest_u32(&mut engine, out_va + offset),
+            2_400,
+            "MHz field at +{offset}"
+        );
+    }
+
+    // `SystemExecutionState` (16) reads its request from the input buffer.
+    engine
+        .mem_write(output_length_va, &0_u64.to_le_bytes())
+        .expect("stack arg 5");
+    write_regs(&mut engine, 16, 0, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntpowerinformation").return_value,
+        STATUS_INVALID_PARAMETER,
+        "a NULL input buffer is the invalid form"
+    );
+    engine
+        .mem_write(input_va, &1_u32.to_le_bytes())
+        .expect("write EXECUTION_STATE");
+    write_regs(&mut engine, 16, input_va, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntpowerinformation").return_value,
+        STATUS_SUCCESS
+    );
+
+    // A level this does not model is rejected, never answered with garbage.
+    engine
+        .mem_write(output_length_va, &88_u64.to_le_bytes())
+        .expect("stack arg 5");
+    write_regs(&mut engine, 999, 0, 0, out_va);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntpowerinformation").return_value,
+        STATUS_INVALID_PARAMETER
+    );
+}
+
+#[test]
+fn rtl_create_environment_clones_the_process_environment() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    engine
+        .mem_write(HEAP_CTRL, &HEAP_CTRL.to_le_bytes())
+        .expect("seed heap bump cursor");
+    state
+        .process
+        .environment
+        .push(("WIE_CLONE".to_owned(), "1".to_owned()));
+    let out_va: u64 = 0xA200;
+
+    // Clone-current: the block carries the process environment.
+    write_regs(&mut engine, 1, out_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlcreateenvironment").return_value,
+        STATUS_SUCCESS
+    );
+    let block = read_guest_u64(&mut engine, out_va);
+    assert_ne!(block, 0, "the block is a fresh guest-heap allocation");
+    let mut text = [0_u8; 32];
+    engine.mem_read(block, &mut text).expect("read the block");
+    let expected = utf16_bytes("WIE_CLONE=1\0\0");
+    assert_eq!(
+        text.get(..expected.len()),
+        Some(expected.as_slice()),
+        "one variable, then the double NUL terminator"
+    );
+
+    // No clone: the block is just the terminator, and the process
+    // environment is untouched.
+    write_regs(&mut engine, 0, out_va, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlcreateenvironment").return_value,
+        STATUS_SUCCESS
+    );
+    let empty = read_guest_u64(&mut engine, out_va);
+    assert_ne!(empty, 0);
+    assert_eq!(read_guest_u16(&mut engine, empty), 0);
+    assert_eq!(read_guest_u16(&mut engine, empty + 2), 0);
+    assert_eq!(state.process.environment.len(), 1);
+
+    // A NULL out pointer is the invalid form, not a silent success.
+    write_regs(&mut engine, 1, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlcreateenvironment").return_value,
+        STATUS_INVALID_PARAMETER
+    );
+}
+
+#[test]
+fn rtl_environment_block_set_then_query_round_trips() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    engine
+        .mem_write(HEAP_CTRL, &HEAP_CTRL.to_le_bytes())
+        .expect("seed heap bump cursor");
+    let env_out: u64 = 0xA300;
+    let name_string: u64 = 0xA400;
+    let name_buffer: u64 = 0xA440;
+    let value_string: u64 = 0xA500;
+    let value_buffer: u64 = 0xA540;
+    let query_string: u64 = 0xA600;
+    let query_buffer: u64 = 0xA640;
+
+    write_regs(&mut engine, 0, env_out, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlcreateenvironment").return_value,
+        STATUS_SUCCESS
+    );
+    let block = read_guest_u64(&mut engine, env_out);
+    write_unicode_string(&mut engine, name_string, name_buffer, "WIE_TEST");
+    write_unicode_string_out(&mut engine, query_string, query_buffer, 64);
+
+    // Nothing in the block yet.
+    write_regs(&mut engine, block, name_string, query_string, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlqueryenvironmentvariable_u").return_value,
+        STATUS_VARIABLE_NOT_FOUND
+    );
+
+    // Set it: the block pointer moves to the re-encoded copy.
+    write_unicode_string(&mut engine, value_string, value_buffer, "value");
+    write_regs(&mut engine, env_out, name_string, value_string, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlsetenvironmentvariable").return_value,
+        STATUS_SUCCESS
+    );
+    let updated = read_guest_u64(&mut engine, env_out);
+    assert_ne!(updated, 0);
+    let mut text = [0_u8; 32];
+    engine.mem_read(updated, &mut text).expect("read the block");
+    let expected = utf16_bytes("WIE_TEST=value\0\0");
+    assert_eq!(text.get(..expected.len()), Some(expected.as_slice()));
+
+    // Query it back: `Length` is the value alone, no terminator.
+    write_regs(&mut engine, updated, name_string, query_string, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlqueryenvironmentvariable_u").return_value,
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u16(&mut engine, query_string), 10);
+    let mut value = [0_u8; 10];
+    engine
+        .mem_read(query_buffer, &mut value)
+        .expect("read value");
+    assert_eq!(value, utf16_bytes("value").as_slice());
+
+    // A Value buffer too small for the text is the documented shortfall.
+    write_unicode_string_out(&mut engine, query_string, query_buffer, 2);
+    write_regs(&mut engine, updated, name_string, query_string, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlqueryenvironmentvariable_u").return_value,
+        STATUS_BUFFER_TOO_SMALL
+    );
+
+    // A NULL block is the process environment; a NULL Value deletes.
+    write_regs(&mut engine, env_out, name_string, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlsetenvironmentvariable").return_value,
+        STATUS_SUCCESS
+    );
+    assert!(
+        state
+            .process
+            .environment
+            .iter()
+            .all(|(name, _)| name != "WIE_TEST"),
+        "the NULL-block form edits the process environment, and deletes here"
+    );
+
+    // Destroy accepts the block, and a NULL block is not an error.
+    write_regs(&mut engine, updated, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtldestroyenvironment").return_value,
+        STATUS_SUCCESS
+    );
+    write_regs(&mut engine, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtldestroyenvironment").return_value,
+        STATUS_SUCCESS
+    );
+}
+
+#[test]
+fn rtl_expand_environment_strings_u_substitutes_from_the_block() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    engine
+        .mem_write(HEAP_CTRL, &HEAP_CTRL.to_le_bytes())
+        .expect("seed heap bump cursor");
+    let block_va: u64 = 0xA700;
+    let source_string: u64 = 0xA800;
+    let source_buffer: u64 = 0xA840;
+    let target_string: u64 = 0xA900;
+    let target_buffer: u64 = 0xA940;
+    let return_length_va: u64 = 0xA980;
+
+    // A block with two variables, written the way the RTL stores them.
+    let block = utf16_bytes("WIE_DIR=C:\\wie\0WIE_EMPTY=\0\0");
+    engine.mem_write(block_va, &block).expect("write block");
+    write_unicode_string(
+        &mut engine,
+        source_string,
+        source_buffer,
+        "%WIE_DIR%\\bin;%UNKNOWN%;%WIE_EMPTY%",
+    );
+    write_unicode_string_out(&mut engine, target_string, target_buffer, 128);
+
+    write_regs(
+        &mut engine,
+        block_va,
+        source_string,
+        target_string,
+        return_length_va,
+    );
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlexpandenvironmentstrings_u").return_value,
+        STATUS_SUCCESS
+    );
+    let expected = "C:\\wie\\bin;%UNKNOWN%;";
+    assert_eq!(
+        read_guest_u16(&mut engine, target_string),
+        u16::try_from(expected.encode_utf16().count() * 2).expect("length")
+    );
+    let mut expanded = vec![0_u8; expected.encode_utf16().count() * 2];
+    engine
+        .mem_read(target_buffer, &mut expanded)
+        .expect("read expansion");
+    assert_eq!(expanded, utf16_bytes(expected));
+    assert_eq!(
+        read_guest_u32(&mut engine, return_length_va),
+        u32::try_from(expected.encode_utf16().count() * 2).expect("returns length")
+    );
+
+    // A target too small reports the required byte count and fails.
+    write_unicode_string_out(&mut engine, target_string, target_buffer, 4);
+    write_regs(
+        &mut engine,
+        block_va,
+        source_string,
+        target_string,
+        return_length_va,
+    );
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlexpandenvironmentstrings_u").return_value,
+        STATUS_BUFFER_TOO_SMALL
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, return_length_va),
+        u32::try_from(expected.encode_utf16().count() * 2).expect("required length")
+    );
+}
+
+#[test]
+fn rtl_is_text_unicode_forwards_the_shared_analysis() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let buffer_va: u64 = 0xAA00;
+    let result_va: u64 = 0xAB00;
+    // A leading BOM plus UTF-16LE text: STAT_REVERSEBYTE (0x0008).
+    let bytes = [0xff_u8, 0xfe, 0x41, 0x00, 0x42, 0x00];
+    engine
+        .mem_write(buffer_va, &bytes)
+        .expect("write text buffer");
+    engine
+        .mem_write(result_va, &0xffff_u32.to_le_bytes())
+        .expect("write caller mask");
+
+    write_regs(&mut engine, buffer_va, 6, result_va, 0);
+    let result = dispatch(&mut engine, &mut state, "rtlistextunicode");
+    assert_ne!(result.return_value, 0, "Unicode text is a positive answer");
+    assert_ne!(
+        read_guest_u32(&mut engine, result_va) & 0x0008,
+        0,
+        "the BOM signature is reported through the caller's mask"
+    );
+
+    // An odd length is still reported as text (STAT_ILLEGALODDSIZE), so the
+    // forward is the analysis, not a blanket answer.
+    write_regs(&mut engine, buffer_va, 5, 0, 0);
+    let result = dispatch(&mut engine, &mut state, "rtlistextunicode");
+    assert_ne!(result.return_value, 0);
+}
+
+#[test]
+fn rtl_unicode_to_multi_byte_converts_acp_and_reports_the_size() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let source_va: u64 = 0xAC00;
+    let destination_va: u64 = 0xAD00;
+    let size_va: u64 = 0xAE00;
+    let written_va: u64 = 0xAF00;
+    let source_length_va = STACK_TOP + 0x28;
+    // "ABé": two ASCII bytes and a Windows-1252 0xE9, three units.
+    write_wide(&mut engine, source_va, "AB\u{e9}");
+
+    write_regs(&mut engine, size_va, source_va, 6, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlunicodetomultibytesize").return_value,
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, size_va),
+        3,
+        "one ACP byte per unit"
+    );
+
+    engine
+        .mem_write(source_length_va, &6_u64.to_le_bytes())
+        .expect("stack arg 5");
+    write_regs(&mut engine, destination_va, 8, written_va, source_va);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlunicodetomultibyten").return_value,
+        STATUS_SUCCESS
+    );
+    let mut converted = [0_u8; 8];
+    engine
+        .mem_read(destination_va, &mut converted)
+        .expect("read conversion");
+    assert_eq!(converted.get(..3), Some([b'A', b'B', 0xE9_u8].as_slice()));
+    assert_eq!(read_guest_u32(&mut engine, written_va), 3);
+
+    // A destination that cannot hold the whole string fails without a partial
+    // write — the caller is expected to have asked for the size first.
+    engine
+        .mem_write(source_length_va, &6_u64.to_le_bytes())
+        .expect("stack arg 5");
+    write_regs(&mut engine, destination_va, 2, written_va, source_va);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlunicodetomultibyten").return_value,
+        STATUS_BUFFER_TOO_SMALL
+    );
+}
+
+#[test]
+fn nt_delete_key_drops_the_key_and_its_subkeys() {
+    let mut engine = test_engine();
+    let mut state = key_state();
+    let call = key_call();
+    write_object_attributes(
+        &mut engine,
+        KEY_ATTRS,
+        0,
+        r"\Registry\Machine\Software\WIE Delete",
+    );
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    let parent = read_guest_u64(&mut engine, KEY_HANDLE_OUT);
+
+    write_object_attributes(&mut engine, KEY_ATTRS, parent, "Child");
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    let child = read_guest_u64(&mut engine, KEY_HANDLE_OUT);
+    assert_ne!(child, parent);
+    assert!(registry::key_path(&state, child).is_some());
+
+    // Deleting the parent handle drops the key and the record below it.
+    write_regs(&mut engine, parent, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntdeletekey").return_value,
+        STATUS_SUCCESS
+    );
+    assert!(registry::key_path(&state, parent).is_none());
+    assert!(
+        registry::key_path(&state, child).is_none(),
+        "a subkey handle goes with the key it names"
+    );
+
+    // The path is gone: reopening it (from the hive root, since the parent
+    // record the child was opened through is gone too) is
+    // OBJECT_NAME_NOT_FOUND, and a create sees a brand new key again.
+    write_object_attributes(
+        &mut engine,
+        KEY_ATTRS,
+        0,
+        r"\Registry\Machine\Software\WIE Delete",
+    );
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntopenkey"),
+        STATUS_OBJECT_NAME_NOT_FOUND
+    );
+    assert_eq!(
+        call.run(&mut engine, &mut state, "ntcreatekey"),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u32(&mut engine, KEY_DISPOSITION_OUT), 1);
+
+    // A hive root has no record to delete, and a NULL handle is not one either.
+    write_regs(&mut engine, crate::registry::HKEY_LOCAL_MACHINE, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntdeletekey").return_value,
+        STATUS_INVALID_HANDLE
+    );
+    write_regs(&mut engine, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntdeletekey").return_value,
+        STATUS_INVALID_HANDLE
+    );
+}
+
+/// Write an `IMAGE_RESOURCE_DIRECTORY` header with `named` string entries and
+/// `by_id` numeric ones.
+fn write_resource_directory(engine: &mut IcedCpu, va: u64, named: u16, by_id: u16) {
+    let mut header = [0_u8; 16];
+    header[12..14].copy_from_slice(&named.to_le_bytes());
+    header[14..16].copy_from_slice(&by_id.to_le_bytes());
+    engine
+        .mem_write(va, &header)
+        .expect("write resource directory");
+}
+
+/// Write one `IMAGE_RESOURCE_DIRECTORY_ENTRY`.
+fn write_resource_entry(engine: &mut IcedCpu, va: u64, name: u32, data: u32) {
+    let mut entry = [0_u8; 8];
+    entry[0..4].copy_from_slice(&name.to_le_bytes());
+    entry[4..8].copy_from_slice(&data.to_le_bytes());
+    engine.mem_write(va, &entry).expect("write resource entry");
+}
+
+/// Map a one-section PE32+ image at `image_base` whose `.rsrc` tree carries
+/// `(RT_RCDATA 10, name 1, language 0x409)`. Each level has a single entry, so
+/// every directory `LdrFindResourceDirectory_U` accepts has a distinct answer.
+fn write_image_with_resources(engine: &mut IcedCpu, image_base: u64) {
+    let mut dos = [0_u8; 0x40];
+    dos[0..2].copy_from_slice(b"MZ");
+    dos[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+    engine
+        .mem_write(image_base, &dos)
+        .expect("write DOS header");
+
+    let mut nt = [0_u8; 24];
+    nt[0..4].copy_from_slice(b"PE\0\0");
+    nt[6..8].copy_from_slice(&1_u16.to_le_bytes()); // NumberOfSections
+    nt[20..22].copy_from_slice(&240_u16.to_le_bytes()); // SizeOfOptionalHeader
+    engine
+        .mem_write(image_base + 0x80, &nt)
+        .expect("write NT headers");
+
+    // The optional header starts after the signature and the COFF header.
+    let optional = image_base + 0x98;
+    engine
+        .mem_write(optional, &0x020b_u16.to_le_bytes())
+        .expect("write PE32+ magic");
+    engine
+        .mem_write(optional + 108, &16_u32.to_le_bytes())
+        .expect("write NumberOfRvaAndSizes");
+    // `IMAGE_DIRECTORY_ENTRY_RESOURCE` (index 2): RVA 0x200, 0x100 bytes.
+    engine
+        .mem_write(optional + 112 + 16, &0x200_u32.to_le_bytes())
+        .expect("write resource RVA");
+    engine
+        .mem_write(optional + 112 + 20, &0x100_u32.to_le_bytes())
+        .expect("write resource size");
+    // One `.rsrc` section at RVA 0x200, 0x100 bytes of virtual and raw size.
+    let section = optional + 240;
+    engine
+        .mem_write(section + 8, &0x100_u32.to_le_bytes())
+        .expect("write VirtualSize");
+    engine
+        .mem_write(section + 12, &0x200_u32.to_le_bytes())
+        .expect("write VirtualAddress");
+    engine
+        .mem_write(section + 16, &0x100_u32.to_le_bytes())
+        .expect("write SizeOfRawData");
+
+    let rsrc = image_base + 0x200;
+    write_resource_directory(engine, rsrc, 0, 1);
+    write_resource_directory(engine, rsrc + 0x40, 0, 1);
+    write_resource_directory(engine, rsrc + 0x80, 0, 1);
+    write_resource_directory(engine, rsrc + 0xC0, 0, 1);
+    // Root -> type 10 (RT_RCDATA), type -> name 1, name -> language 0x409,
+    // and the language entry is the leaf (a data entry, high bit clear).
+    write_resource_entry(engine, rsrc + 0x10, 10, 0x8000_0000 | 0x40);
+    write_resource_entry(engine, rsrc + 0x50, 1, 0x8000_0000 | 0x80);
+    write_resource_entry(engine, rsrc + 0x90, 0x409, 0x8000_0000 | 0xC0);
+    write_resource_entry(engine, rsrc + 0xD0, 0x409, 0xA0);
+}
+
+/// Dispatch one ntdll export with `image_base` as the process image, so the
+/// resource handlers resolve a module the test mapped itself.
+fn dispatch_with_image(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    image_base: u64,
+    name: &str,
+) -> WinApiHandlerResult {
+    let environment = crate::WinApiEnvironment {
+        image_base,
+        ..test_environment_with_process_heap()
+    };
+    let mut ctx = HandlerContext::new(engine, environment, state);
+    dispatch_ntdll(&mut ctx, name)
+        .expect("ntdll dispatch must not error")
+        .expect("export must be implemented")
+}
+
+#[test]
+fn ldr_find_resource_directory_walks_each_level() {
+    const IMAGE_BASE: u64 = 0x1000;
+    let mut engine = test_engine();
+    let mut state = test_state();
+    write_image_with_resources(&mut engine, IMAGE_BASE);
+    let out_va: u64 = 0xB000;
+    let info_va: u64 = 0xB100;
+
+    // Level 0 is the root directory itself.
+    write_regs(&mut engine, IMAGE_BASE, info_va, 0, out_va);
+    assert_eq!(
+        dispatch_with_image(
+            &mut engine,
+            &mut state,
+            IMAGE_BASE,
+            "ldrfindresourcedirectory_u"
+        )
+        .return_value,
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u64(&mut engine, out_va), IMAGE_BASE + 0x200);
+
+    // Level 1 descends into the type directory.
+    engine
+        .mem_write(info_va, &10_u64.to_le_bytes())
+        .expect("write LDR_RESOURCE_INFO");
+    write_regs(&mut engine, IMAGE_BASE, info_va, 1, out_va);
+    assert_eq!(
+        dispatch_with_image(
+            &mut engine,
+            &mut state,
+            IMAGE_BASE,
+            "ldrfindresourcedirectory_u"
+        )
+        .return_value,
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u64(&mut engine, out_va), IMAGE_BASE + 0x240);
+
+    // Level 2 descends into the name directory.
+    engine
+        .mem_write(info_va + 8, &1_u64.to_le_bytes())
+        .expect("write LDR_RESOURCE_INFO.Name");
+    write_regs(&mut engine, IMAGE_BASE, info_va, 2, out_va);
+    assert_eq!(
+        dispatch_with_image(
+            &mut engine,
+            &mut state,
+            IMAGE_BASE,
+            "ldrfindresourcedirectory_u"
+        )
+        .return_value,
+        STATUS_SUCCESS
+    );
+    assert_eq!(read_guest_u64(&mut engine, out_va), IMAGE_BASE + 0x280);
+
+    // A type the tree does not carry is STATUS_RESOURCE_DATA_NOT_FOUND.
+    engine
+        .mem_write(info_va, &77_u64.to_le_bytes())
+        .expect("write LDR_RESOURCE_INFO");
+    write_regs(&mut engine, IMAGE_BASE, info_va, 1, out_va);
+    assert_eq!(
+        dispatch_with_image(
+            &mut engine,
+            &mut state,
+            IMAGE_BASE,
+            "ldrfindresourcedirectory_u"
+        )
+        .return_value,
+        STATUS_RESOURCE_DATA_NOT_FOUND
+    );
+
+    // Level 3 is the data-entry walk, which is LdrFindResource_U's job.
+    write_regs(&mut engine, IMAGE_BASE, info_va, 3, out_va);
+    assert_eq!(
+        dispatch_with_image(
+            &mut engine,
+            &mut state,
+            IMAGE_BASE,
+            "ldrfindresourcedirectory_u"
+        )
+        .return_value,
+        STATUS_INVALID_PARAMETER
+    );
+
+    // An unmapped image base has no resource directory at all.
+    write_regs(&mut engine, 0, info_va, 1, out_va);
+    assert_eq!(
+        dispatch_with_image(
+            &mut engine,
+            &mut state,
+            0x20_0000,
+            "ldrfindresourcedirectory_u"
+        )
+        .return_value,
+        STATUS_RESOURCE_DATA_NOT_FOUND
+    );
+
+    // A handle that names no loaded module is an invalid handle.
+    write_regs(&mut engine, 0x5000, info_va, 0, out_va);
+    assert_eq!(
+        dispatch_with_image(
+            &mut engine,
+            &mut state,
+            IMAGE_BASE,
+            "ldrfindresourcedirectory_u"
+        )
+        .return_value,
+        STATUS_INVALID_HANDLE
     );
 }

@@ -11,7 +11,7 @@
 
 use anyhow::{Context, Result};
 
-use super::{STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_TIMEOUT};
+use super::{STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_TIMEOUT};
 use crate::guest_memory::{
     read_u16, read_u32, read_u64, write_u16 as write_guest_u16, write_u32 as write_guest_u32,
     write_u64 as write_guest_u64,
@@ -514,6 +514,114 @@ pub(super) fn handle_rtl_dos_path_name_to_nt_path_name_u(
         write_guest_u64(engine, part_name_va, 0)?;
     }
     ctx.finish(1)
+}
+
+/// Handles `RtlIsTextUnicode(PVOID Buffer, INT Size, PINT Result)` — the RTL
+/// spelling of `IsTextUnicode`, which `setupapi` imports from ntdll while
+/// advapi32 serves the Win32 name.
+///
+/// The analysis is shared rather than restated: both entry points take the same
+/// three arguments in the same registers and write the same masked flag word
+/// through `Result`.
+pub(super) fn handle_rtl_is_text_unicode(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    crate::advapi32::handle_istextunicode(ctx)
+}
+
+/// Longest buffer `RtlUnicodeToMultiByteN` / `RtlUnicodeToMultiByteSize` will
+/// convert, in bytes. Both sides are bounded by the guest's own buffer, so the
+/// cap only keeps a bogus length from staging an unbounded allocation.
+const MAX_MULTIBYTE_SOURCE_BYTES: usize = 0x1_0000;
+
+/// Handles `RtlUnicodeToMultiByteN(PCHAR MultiByteString, ULONG
+/// MaxBytesInMultiByteString, PULONG BytesInMultiByteString, PCWCH
+/// UnicodeString, ULONG BytesInUnicodeString)`.
+///
+/// The conversion is the ACP one (WIE's code page is 1252): one byte per UTF-16
+/// unit, with a character the code page cannot represent becoming `?`, and the
+/// written count reported through the optional out pointer. A destination too
+/// small for the whole string is `STATUS_BUFFER_TOO_SMALL` and stays untouched,
+/// which is what a caller that queried
+/// [`handle_rtl_unicode_to_multi_byte_size`] first never hits.
+pub(super) fn handle_rtl_unicode_to_multi_byte_n(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let destination_va = engine.read_rcx()?;
+    let capacity = usize::try_from(engine.read_rdx()? & u64::from(u32::MAX)).unwrap_or(0);
+    let written_va = engine.read_r8()?;
+    let source_va = engine.read_r9()?;
+    let source_bytes = usize::try_from(arg(engine, 4)? & u64::from(u32::MAX)).unwrap_or(usize::MAX);
+
+    let bytes = convert_unicode_to_multi_byte(engine, source_va, source_bytes)?;
+    if bytes.len() > capacity || destination_va == 0 {
+        return ctx.finish(STATUS_BUFFER_TOO_SMALL);
+    }
+    engine
+        .mem_write(destination_va, &bytes)
+        .context("failed to write RtlUnicodeToMultiByteN output")?;
+    if written_va != 0 {
+        write_guest_u32(
+            engine,
+            written_va,
+            u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        )?;
+    }
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// Handles `RtlUnicodeToMultiByteSize(PULONG BytesInMultiByteString, PCWCH
+/// UnicodeString, ULONG BytesInUnicodeString)` — the byte count
+/// [`handle_rtl_unicode_to_multi_byte_n`] would write.
+///
+/// Computed by running the same conversion instead of assuming one byte per
+/// unit, so the two entry points can never disagree about a string the code
+/// page cannot represent.
+pub(super) fn handle_rtl_unicode_to_multi_byte_size(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let size_va = engine.read_rcx()?;
+    let source_va = engine.read_rdx()?;
+    let source_bytes = usize::try_from(engine.read_r8()? & u64::from(u32::MAX)).unwrap_or(0);
+
+    let bytes = convert_unicode_to_multi_byte(engine, source_va, source_bytes)?;
+    if size_va != 0 {
+        write_guest_u32(
+            engine,
+            size_va,
+            u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        )?;
+    }
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// Convert `source_bytes` bytes of UTF-16LE at `source_va` into ACP bytes.
+///
+/// An odd trailing byte is dropped: `BytesInUnicodeString` counts bytes, and a
+/// half unit is not text. A short or unmapped source reads as far as it can,
+/// which is what the RTL does with a malformed length.
+fn convert_unicode_to_multi_byte(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    source_va: u64,
+    source_bytes: usize,
+) -> Result<Vec<u8>> {
+    let length = source_bytes.min(MAX_MULTIBYTE_SOURCE_BYTES) & !1;
+    if source_va == 0 || length == 0 {
+        return Ok(Vec::new());
+    }
+    let mut raw = vec![0_u8; length];
+    engine
+        .mem_read(source_va, &mut raw)
+        .context("failed to read RtlUnicodeToMultiByte source")?;
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    Ok(crate::vfs::encode_acp(&String::from_utf16_lossy(&units)))
 }
 
 /// Handles `RtlIpv6StringToAddressW(PCWSTR Terminator, PCWSTR *Terminator,

@@ -35,8 +35,15 @@ const STATUS_INVALID_INFO_CLASS: u64 = 0xC000_0003;
 const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xC000_0004;
 const STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
 const STATUS_NO_MEMORY: u64 = 0xC000_0017;
+/// `STATUS_BUFFER_TOO_SMALL` — an out buffer the caller under-sized.
+const STATUS_BUFFER_TOO_SMALL: u64 = 0xC000_0023;
 const STATUS_OBJECT_NAME_NOT_FOUND: u64 = 0xC000_0034;
 const STATUS_OBJECT_PATH_NOT_FOUND: u64 = 0xC000_003A;
+/// `STATUS_RESOURCE_DATA_NOT_FOUND` — the module has no resource directory (or
+/// none holding the requested level).
+const STATUS_RESOURCE_DATA_NOT_FOUND: u64 = 0xC000_0089;
+/// `STATUS_VARIABLE_NOT_FOUND` — the environment block carries no such name.
+const STATUS_VARIABLE_NOT_FOUND: u64 = 0xC000_0100;
 /// Mirrors `kernel32`'s private `FAKE_CURRENT_PROCESS_ID`.
 const FAKE_PROCESS_ID: u64 = 0x1234;
 /// `STATUS_DLL_NOT_FOUND` — no module of that name is loaded.
@@ -70,6 +77,7 @@ const SBI_SIZE: u64 = 56;
 /// keeping a hand-copied twin that silently drifts.
 pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "ldraddrefdll",
+    "ldrfindresourcedirectory_u",
     "ldrgetdllhandle",
     "__wine_dbg_get_channel_flags",
     "__wine_dbg_header",
@@ -83,10 +91,12 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "ntcanceliofileex",
     "ntclose",
     "ntcreatekey",
+    "ntdeletekey",
     "ntdelayexecution",
     "ntfreevirtualmemory",
     "ntfscontrolfile",
     "ntopenkey",
+    "ntpowerinformation",
     "ntprotectvirtualmemory",
     "ntqueryinformationfile",
     "ntqueryinformationprocess",
@@ -106,10 +116,13 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "rtlcomparememory",
     "rtlcomputecrc32",
     "rtlcopymemory",
+    "rtlcreateenvironment",
     "rtlcreateunicodestringfromasciiz",
     "rtldeletecriticalsection",
-    "rtldospathtontpathname_u",
+    "rtldestroyenvironment",
+    "rtldospathnametontpathname_u",
     "rtlentercriticalsection",
+    "rtlexpandenvironmentstrings_u",
     "rtlfindexportedroutinebyname",
     "rtlfreeunicodestring",
     "rtlfreeheap",
@@ -128,15 +141,20 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "rtlipv6stringtoaddressw",
     "rtliscurrentprocess",
     "rtliscriticalsectionlockedbythread",
+    "rtlistextunicode",
     "rtlleavecriticalsection",
     "rtllookupfunctionentry",
     "rtlmovememory",
     "rtlntstatustodoserror",
     "rtlpctofileheader",
+    "rtlqueryenvironmentvariable_u",
     "rtlrandom",
     "rtlreallocateheap",
     "rtlsetbits",
+    "rtlsetenvironmentvariable",
     "rtltimetosecondssince1970",
+    "rtlunicodetomultibyten",
+    "rtlunicodetomultibytesize",
     "rtlunwind",
     "rtlunwindex",
     "rtlvirtualunwind2",
@@ -161,6 +179,9 @@ pub fn dispatch_ntdll(
         // WIE never unloads a module early, so there is no count to raise.
         "ldraddrefdll" => Ok(Some(ctx.finish(STATUS_SUCCESS)?)),
         "ldrgetdllhandle" => Ok(Some(handle_ldr_get_dll_handle(ctx)?)),
+        "ldrfindresourcedirectory_u" => {
+            Ok(Some(resource::handle_ldr_find_resource_directory_u(ctx)?))
+        }
         "rtlfindexportedroutinebyname" => Ok(Some(handle_rtl_find_exported_routine_by_name(ctx)?)),
         "ntclose" | "rtlclosehandle" => Ok(Some(handle_nt_close(ctx)?)),
         "ntqueryinformationprocess" => Ok(Some(handle_nt_query_information_process(ctx)?)),
@@ -209,6 +230,8 @@ pub fn dispatch_ntdll(
         // NTSTATUS return.
         "ntcreatekey" => Ok(Some(registry::handle_nt_create_key(ctx)?)),
         "ntopenkey" => Ok(Some(registry::handle_nt_open_key(ctx)?)),
+        "ntdeletekey" => Ok(Some(registry::handle_nt_delete_key(ctx)?)),
+        "ntpowerinformation" => Ok(Some(power::handle_nt_power_information(ctx)?)),
         // The NT file / thread / object calls: forwarded where a kernel32
         // handler has the same semantics, `STATUS_NOT_IMPLEMENTED` otherwise.
         "ntreadfile" => Ok(Some(nt_io::handle_nt_read_file(ctx)?)),
@@ -229,10 +252,23 @@ pub fn dispatch_ntdll(
         "rtlrandom" => Ok(Some(rtl::handle_rtl_random(ctx)?)),
         "rtlguidfromstring" => Ok(Some(rtl::handle_rtl_guid_from_string(ctx)?)),
         "rtliscurrentprocess" => Ok(Some(rtl::handle_rtl_is_current_process(ctx)?)),
+        "rtlistextunicode" => Ok(Some(rtl::handle_rtl_is_text_unicode(ctx)?)),
+        "rtlunicodetomultibyten" => Ok(Some(rtl::handle_rtl_unicode_to_multi_byte_n(ctx)?)),
+        "rtlunicodetomultibytesize" => Ok(Some(rtl::handle_rtl_unicode_to_multi_byte_size(ctx)?)),
+        // The RTL environment-block family (`userenv` builds its block here).
+        "rtlcreateenvironment" => Ok(Some(env::handle_rtl_create_environment(ctx)?)),
+        "rtldestroyenvironment" => Ok(Some(env::handle_rtl_destroy_environment(ctx)?)),
+        "rtlqueryenvironmentvariable_u" => {
+            Ok(Some(env::handle_rtl_query_environment_variable_u(ctx)?))
+        }
+        "rtlsetenvironmentvariable" => Ok(Some(env::handle_rtl_set_environment_variable(ctx)?)),
+        "rtlexpandenvironmentstrings_u" => {
+            Ok(Some(env::handle_rtl_expand_environment_strings_u(ctx)?))
+        }
         "rtliscriticalsectionlockedbythread" => Ok(Some(
             rtl::handle_rtl_is_critical_section_locked_by_thread(ctx)?,
         )),
-        "rtldospathtontpathname_u" => {
+        "rtldospathnametontpathname_u" => {
             Ok(Some(rtl::handle_rtl_dos_path_name_to_nt_path_name_u(ctx)?))
         }
         "rtlipv6stringtoaddressw" => Ok(Some(rtl::handle_rtl_ipv6_string_to_address_w(ctx)?)),
@@ -1133,8 +1169,11 @@ fn handle_rtl_get_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     ctx.finish(STATUS_SUCCESS)
 }
 
+mod env;
 mod nt_io;
+mod power;
 mod registry;
+mod resource;
 mod rtl;
 mod wine;
 
