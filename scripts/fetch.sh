@@ -48,7 +48,18 @@ WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
   atl atl80 atl90 atl100 atl110
   msacm32 msvfw32 avifil32
   scrrun jscript vbscript
-  msvcr71 msvcp71 msvcr80 msvcp80 msvcr90 msvcp90 msvcr100 msvcp100 msvcr110 msvcp110 msvcr120 msvcp120 msvcp60)
+  msvcr71 msvcp71 msvcr80 msvcp80 msvcr90 msvcp90 msvcr100 msvcp100 msvcr110 msvcp110 msvcr120 msvcp120 msvcp60
+  wsock32 mswsock dhcpcsvc httpapi fwpuclnt sensapi netprofm
+  rasapi32 rasdlg tapi32 jsproxy
+  cryptsp cryptdll dssenh authz aclui samlib srvcli netutils cryptext
+  wbemprox wbemdisp
+  msi mspatcha sxs sfc sfc_os wer faultrep ktmw32 fltlib
+  taskschd tdh winsta apphelp slc virtdisk vssapi wevtsvc
+  clusapi resutils spoolss wuapi winbrand
+  shfolder riched32 msls31 dispex activeds adsldpc msdmo dbgeng
+  odbccp32 oledb32 msdaps msctf uiautomationcore compstui sti wiaservc
+  msxml msxml2 msxml4
+  devenum avicap32 ksuser)
 
 usage() {
   # The comment block above, minus the shebang and the `set -eu` line that ends
