@@ -7,9 +7,7 @@
 //! (above the fake handle range `0x6100_xxxx`). Fake modules (kernel32,
 //! user32, etc.) keep their existing handles — the loader skips them.
 
-use ahash::HashMap;
-use ahash::HashMapExt;
-use std::collections::HashSet;
+use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -50,8 +48,16 @@ const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
 /// `IMAGE_FILE_RELOCS_STRIPPED`: the image may only load at its preferred base.
 const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 
-/// Base address for real loaded module handles (above fake handle range).
-pub const REAL_MODULE_HANDLE_BASE: u64 = 0x0000_0000_6f00_0000;
+/// Base address for real loaded module handles and relocated DLL images.
+///
+/// Dedicated 64-bit DLL arena (`0x0000_6000_0000_0000 .. 0x0000_6FFF_0000_0000`,
+/// ~16 TiB), well above low 32-bit regions (stack, TEB/PEB at `0x7EFD_0000`,
+/// exe/heap) and strictly below `FAKE_API_BASE` (`0x0000_7000_0000_0000`).
+pub const REAL_MODULE_HANDLE_BASE: u64 = 0x0000_6000_0000_0000;
+
+/// Exclusive upper bound of the dedicated DLL VA arena (leaves 4 GiB guard
+/// below `FAKE_API_BASE = 0x0000_7000_0000_0000`).
+const DLL_VA_ARENA_END: u64 = 0x0000_6FFF_0000_0000;
 
 /// One real loaded DLL module.
 #[derive(Debug, Clone)]
@@ -104,10 +110,18 @@ impl LoadedModule {
         if let Some(ordinal) = ordinal_export_name(name) {
             return self.get_export_va_by_ordinal(ordinal);
         }
-        let rva = self
-            .exports_by_name
-            .get(&name.to_ascii_lowercase())
-            .copied()?;
+        let rva = if name.len() <= 128 && name.is_ascii() {
+            let mut buf = [0u8; 128];
+            for (dst, src) in buf.iter_mut().zip(name.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let key = core::str::from_utf8(&buf[..name.len()]).ok()?;
+            self.exports_by_name.get(key).copied()?
+        } else {
+            self.exports_by_name
+                .get(&name.to_ascii_lowercase())
+                .copied()?
+        };
         // RVA 0 indicates a forwarder or unsupported export.
         if rva == 0 {
             return None;
@@ -911,6 +925,59 @@ fn map_pe_file(path: &std::path::Path) -> Result<memmap2::Mmap> {
 /// `resolve_import` is called for each IAT slot: `(library, name, iat_slot_va)`
 /// returns the fake-API VA to write into the slot. The caller (wie-runtime)
 /// provides the actual resolution via `SoftApiTable`.
+/// Return `true` iff the entire `[base, base + span)` guest VA range is
+/// `MEM_FREE` (walking every VAD region intersecting the span).
+fn is_va_range_free(engine: &dyn CpuEngine, base: u64, span: u64) -> bool {
+    if base == 0 || span == 0 {
+        return false;
+    }
+    let Some(end) = base.checked_add(span) else {
+        return false;
+    };
+    let mut cursor = base;
+    while cursor < end {
+        let info = engine.virtual_query(cursor);
+        if info.state != wie_cpu::MEM_FREE {
+            return false;
+        }
+        let step = info.region_size.max(0x1000);
+        match cursor.checked_add(step) {
+            Some(next) if next > cursor => cursor = next,
+            _ => break,
+        }
+    }
+    true
+}
+
+/// Allocate a collision-free, 64 KiB-aligned guest VA for a DLL image of
+/// `span` bytes inside `[REAL_MODULE_HANDLE_BASE, DLL_VA_ARENA_END)`.
+fn allocate_dll_va(
+    engine: &dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    span: u64,
+) -> Result<u64> {
+    let mut candidate = state
+        .module_state
+        .next_module_handle
+        .as_u64()
+        .max(REAL_MODULE_HANDLE_BASE)
+        .next_multiple_of(ALLOCATION_GRANULARITY);
+    while let Some(end) = candidate.checked_add(span)
+        && end <= DLL_VA_ARENA_END
+    {
+        if is_va_range_free(engine, candidate, span) {
+            state.module_state.next_module_handle = crate::ModuleHandle::from(end);
+            return Ok(candidate);
+        }
+        let info = engine.virtual_query(candidate);
+        let skip = info.region_size.max(ALLOCATION_GRANULARITY);
+        candidate = candidate
+            .saturating_add(skip)
+            .next_multiple_of(ALLOCATION_GRANULARITY);
+    }
+    bail!("exhausted dedicated DLL VA arena ({span:#x} bytes requested)")
+}
+
 pub fn load_dll(
     engine: &mut dyn CpuEngine,
     state: &mut crate::WinApiState,
@@ -939,39 +1006,36 @@ pub fn load_dll(
         usize::try_from(identity.size_of_image).context("size_of_image does not fit usize")?;
     let entry_rva = identity.entry_rva;
 
-    // Step 2: Allocate a module handle. The handle doubles as the alternative
-    // image base, so handles are spaced by the image they may have to hold.
-    let handle = state.module_state.next_module_handle.as_u64();
+    // Step 2 & 3: Map guest memory. Try preferred base only when the entire
+    // `[preferred_base, preferred_base + span)` range is free; otherwise
+    // allocate a collision-free 64 KiB-aligned VA in the dedicated 16 TiB
+    // DLL arena (`REAL_MODULE_HANDLE_BASE .. DLL_VA_ARENA_END`).
     let span = u64::try_from(size_of_image)
         .context("size_of_image does not fit u64")?
         .max(1)
         .next_multiple_of(ALLOCATION_GRANULARITY);
-    state.module_state.next_module_handle =
-        crate::ModuleHandle::from(handle.checked_add(span).context("module handle overflow")?);
-
-    // Step 3: Map guest memory. Try preferred base first.
-    let load_base = preferred_base;
-    // Preferred base is only usable when the range is actually free: a
-    // collision (another guest DLL already mapped at the same preferred base)
-    // must fall back to the alternative base instead of silently mapping over
-    // the existing image. `mem_map` allows re-mapping over an existing arena
-    // (carve semantics the runtime/tests rely on), so the free check is
-    // explicit here.
-    let preferred_free = engine.virtual_query(load_base).state == wie_cpu::MEM_FREE;
+    let preferred_free =
+        preferred_base >= ALLOCATION_GRANULARITY && is_va_range_free(engine, preferred_base, span);
     let image_base = if preferred_free
         && engine
-            .mem_map(load_base, size_of_image, wie_cpu::RwxPerms::ALL)
+            .mem_map(preferred_base, size_of_image, wie_cpu::RwxPerms::ALL)
             .is_ok()
     {
-        load_base
+        preferred_base
     } else {
-        // Preferred base unavailable — allocate from an alternative region.
-        // Use a VA derived from the handle (above fake module range).
-        let alt_base = handle & !0xfff;
+        let alt_base = allocate_dll_va(engine, state, span)?;
         engine
             .mem_map(alt_base, size_of_image, wie_cpu::RwxPerms::ALL)
-            .context("failed to map DLL image memory at alternative base")?;
+            .context("failed to map DLL image memory at dedicated DLL arena base")?;
         alt_base
+    };
+    // Module handle: when relocated into the DLL arena, `handle == image_base`
+    // (matching Windows HMODULE semantics); when loaded at a low preferred
+    // base, allocate a distinct handle above `REAL_MODULE_HANDLE_BASE`.
+    let handle = if image_base >= REAL_MODULE_HANDLE_BASE {
+        image_base
+    } else {
+        allocate_dll_va(engine, state, ALLOCATION_GRANULARITY)?
     };
 
     // Delta is intentionally wrapping: image_base and preferred_base are
@@ -1010,18 +1074,26 @@ pub fn load_dll(
             })?;
         }
 
-        // Zero-fill the BSS tail (virtual_size > raw_size).
+        // Zero-fill the BSS tail (virtual_size > raw_size) in fixed 64 KiB
+        // chunks without heap allocation.
+        static ZERO_CHUNK: [u8; 64 * 1024] = [0_u8; 64 * 1024];
         let raw_size_rounded = raw_size.max(1);
         if virtual_size > raw_size_rounded {
-            let fill_va = va.wrapping_add(u64::try_from(raw_size_rounded).unwrap_or(0));
-            let fill_len = virtual_size.saturating_sub(raw_size_rounded);
-            let zeros = vec![0_u8; fill_len];
-            engine.mem_write(fill_va, &zeros).with_context(|| {
-                format!(
-                    "failed to zero-fill section {}",
-                    section.name().unwrap_or("?")
-                )
-            })?;
+            let mut fill_va = va.wrapping_add(u64::try_from(raw_size_rounded).unwrap_or(0));
+            let mut remaining = virtual_size.saturating_sub(raw_size_rounded);
+            while remaining > 0 {
+                let chunk = remaining.min(ZERO_CHUNK.len());
+                engine
+                    .mem_write(fill_va, &ZERO_CHUNK[..chunk])
+                    .with_context(|| {
+                        format!(
+                            "failed to zero-fill section {}",
+                            section.name().unwrap_or("?")
+                        )
+                    })?;
+                fill_va = fill_va.wrapping_add(chunk as u64);
+                remaining -= chunk;
+            }
         }
     }
 
@@ -1047,8 +1119,8 @@ pub fn load_dll(
     // Step 6: Resolve imports.
     let imports = wie_pe::inspect_pe_imports_from_parsed(&pe, pe_bytes)
         .context("failed to parse DLL imports")?;
-    let mut dependencies: Vec<String> = Vec::new();
-    let mut seen_libs: HashSet<String> = HashSet::new();
+    let mut dependencies: Vec<String> = Vec::with_capacity(8);
+    let mut seen_libs: HashSet<String> = HashSet::with_capacity(8);
 
     for import in &imports {
         let lib_lower = import.library.to_ascii_lowercase();
