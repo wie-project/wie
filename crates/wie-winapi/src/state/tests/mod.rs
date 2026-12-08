@@ -681,6 +681,7 @@ const D3DTS_WORLD: u32 = 256;
 const D3DPT_TRIANGLELIST: u32 = 4;
 
 mod accelerators;
+mod audio_tests;
 mod buttons;
 mod d3d9_state_tests;
 mod d3d9_tests;

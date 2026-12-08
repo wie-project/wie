@@ -13,6 +13,9 @@
 
 pub mod advapi32;
 pub mod audio;
+/// The host audio output sink every audio DLL plays through, and the CoreAudio
+/// device behind it on macOS (`winmm`, `dsound`, `mmdevapi`/WASAPI, `xaudio2`).
+pub mod audio_out;
 pub mod auth_packages;
 pub mod bcrypt;
 pub mod bottle;
