@@ -1502,6 +1502,15 @@ impl WinApiState {
     /// reads the table and signals, it does not restructure it.
     pub fn finish_thread_object(&self, tid: u32, code: u32) {
         self.kernel.sync.finish_thread_object(tid, code);
+        // A threadpool callback thread returning is the completion event the
+        // `WaitFor…Callbacks` waits observe. The runtime reports every thread
+        // death here, so the threadpool runtime filters for the TIDs it owns.
+        if let Some(os_floor) = self
+            .dll_states
+            .get::<crate::kernel32::os_floor::OsFloorState>(DllId::OsFloor)
+        {
+            os_floor.complete_callback_thread(tid);
+        }
     }
 
     /// The session's wake hub (clone of the `Arc`-backed registry).

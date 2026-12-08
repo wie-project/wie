@@ -222,6 +222,12 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         return ctx.finish(FAKE_STDOUT_HANDLE);
     }
 
+    // `\\.\pipe\…` is a named-pipe client end, not a file: the pipe table owns
+    // it, and the read/write/close handlers route back to it by handle.
+    if crate::kernel32::os_floor::is_pipe_path(&file_name) {
+        return crate::kernel32::os_floor::handle_create_pipe_client(ctx, &file_name);
+    }
+
     let return_value = finish_create_file(
         ctx.engine,
         &mut *ctx.state,
@@ -253,6 +259,8 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let return_value = if handle == 0 || handle == INVALID_HANDLE_VALUE {
         state.process.last_error = ERROR_INVALID_HANDLE;
         0
+    } else if crate::kernel32::os_floor::is_pipe_handle(state, handle) {
+        return crate::kernel32::os_floor::handle_pipe_close(ctx, handle);
     } else if is_open_file_handle(state, handle) {
         // `FILE_FLAG_DELETE_ON_CLOSE` is resolved after the last write is
         // persisted, or the write-back would recreate the file we just unlinked.
@@ -1048,26 +1056,6 @@ pub fn handle_find_first_file_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let pattern = read_wide_string_from_cpu(engine, pattern_va, 1024)?;
     let return_value = finish_find_first(engine, state, &pattern, find_data_va, true)?;
     ctx.finish(return_value)
-}
-/// Handles `KERNEL32.dll!PeekNamedPipe`.
-///
-/// No named-pipe handles exist under WIE; pipes created by `CreatePipe` are
-/// anonymous byte pipes. Return FALSE with `ERROR_INVALID_HANDLE` for the
-/// probe (the boot paths that call it guard on the failure).
-pub fn handle_peek_named_pipe(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _handle = ctx.engine.read_rcx()?;
-    ctx.state.process.last_error = ERROR_INVALID_HANDLE;
-    ctx.finish(0)
-}
-/// Handles `KERNEL32.dll!SetNamedPipeHandleState` — accepted no-op.
-pub fn handle_set_named_pipe_handle_state(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let _handle = ctx.engine.read_rcx()?;
-    let _mode = ctx.engine.read_rdx()?;
-    let _max_collect = ctx.engine.read_r8()?;
-    let _collect_data_timeout = ctx.engine.read_r9()?;
-    ctx.finish(1)
 }
 /// Handles `KERNEL32.dll!GetOverlappedResult`.
 ///

@@ -1008,8 +1008,10 @@ pub fn dispatch_kernel32_extra(
         "comparestringw" => Ok(Some(handle_compare_string_w(ctx)?)),
         "findfirstfileexw" => Ok(Some(handle_find_first_file_ex_w(ctx)?)),
         "movefileexw" => Ok(Some(handle_move_file_ex_w(ctx)?)),
-        "peeknamedpipe" => Ok(Some(handle_peek_named_pipe(ctx)?)),
-        "setnamedpipehandlestate" => Ok(Some(handle_set_named_pipe_handle_state(ctx)?)),
+        "peeknamedpipe" => Ok(Some(os_floor::handle_peek_named_pipe(ctx)?)),
+        "setnamedpipehandlestate" => {
+            Ok(Some(os_floor::handle_set_named_pipe_handle_state(ctx)?))
+        }
         "getoverlappedresult" => Ok(Some(handle_get_overlapped_result(ctx)?)),
         "cancelio" => Ok(Some(handle_cancel_io(ctx)?)),
         "getsystempowerstatus" => Ok(Some(handle_get_system_power_status(ctx)?)),
@@ -1089,39 +1091,76 @@ pub fn dispatch_kernel32_extra(
         "waitnamedpipew" => Ok(Some(os_floor::handle_wait_named_pipe_w(ctx)?)),
         "waitnamedpipea" => Ok(Some(os_floor::handle_wait_named_pipe_a(ctx)?)),
         "getnamedpipeinfo" => Ok(Some(os_floor::handle_get_named_pipe_info(ctx)?)),
-        "callnamedpipew" | "callnamedpipea" | "transactnamedpipe" => {
-            Ok(Some(os_floor::handle_pipe_unsupported(ctx)?))
+        "getnamedpipehandlestatew" => {
+            Ok(Some(os_floor::handle_get_named_pipe_handle_state_w(ctx)?))
         }
-        "createthreadpool"
-        | "createthreadpoolcleanupgroup"
-        | "createthreadpoolwork"
-        | "createthreadpooltimer"
-        | "createthreadpoolwait"
-        | "createthreadpoolio" => Ok(Some(os_floor::handle_tp_alloc(ctx)?)),
-        "closethreadpool"
-        | "closethreadpoolcleanupgroup"
-        | "closethreadpoolwork"
-        | "closethreadpooltimer"
-        | "closethreadpoolwait"
-        | "closethreadpoolio" => Ok(Some(os_floor::handle_tp_close(ctx)?)),
-        "closethreadpoolcleanupgroupmembers"
-        | "setthreadpoolthreadmaximum"
-        | "submitthreadpoolwork"
-        | "trysubmitthreadpoolcallback"
-        | "waitforthreadpoolworkcallbacks"
-        | "setthreadpooltimer"
-        | "waitforthreadpooltimercallbacks"
-        | "setthreadpoolwait"
-        | "waitforthreadpoolwaitcallbacks"
-        | "startthreadpoolio"
-        | "cancelthreadpoolio" => Ok(Some(os_floor::handle_tp_noop_void(ctx)?)),
-        "setthreadpoolthreadminimum" | "isthreadpooltimerset" | "queueuserworkitem" => {
-            Ok(Some(os_floor::handle_tp_noop_true(ctx)?))
+        "transactnamedpipe" => Ok(Some(os_floor::handle_transact_named_pipe(ctx)?)),
+        "callnamedpipew" => Ok(Some(os_floor::handle_call_named_pipe_w(ctx)?)),
+        "callnamedpipea" => Ok(Some(os_floor::handle_call_named_pipe_a(ctx)?)),
+        // Vista+ threadpool. The `Tp*` functions are the documented ones; the
+        // older `CreateThreadpool*` spellings allocate the same objects and
+        // return them directly instead of through an out-pointer.
+        "tpallocwork" => Ok(Some(os_floor::handle_tp_alloc_work(ctx)?)),
+        "createthreadpoolwork" => Ok(Some(os_floor::handle_create_threadpool_work(ctx)?)),
+        "tppostwork" | "submitthreadpoolwork" => Ok(Some(os_floor::handle_tp_post_work(ctx)?)),
+        "tpreleasework" | "closethreadpoolwork" => Ok(Some(os_floor::handle_tp_release_work(ctx)?)),
+        "tpwaitforworkcallbacks" | "waitforthreadpoolworkcallbacks" => {
+            Ok(Some(os_floor::handle_tp_wait_for_work_callbacks(ctx)?))
         }
+        "tpalloctimer" => Ok(Some(os_floor::handle_tp_alloc_timer(ctx)?)),
+        "createthreadpooltimer" => Ok(Some(os_floor::handle_create_threadpool_timer(ctx)?)),
+        "tpsettimer" | "setthreadpooltimer" => Ok(Some(os_floor::handle_tp_set_timer(ctx)?)),
+        "tpistimerset" | "isthreadpooltimerset" => {
+            Ok(Some(os_floor::handle_tp_is_timer_set(ctx)?))
+        }
+        "tpreleasetimer" | "closethreadpooltimer" => {
+            Ok(Some(os_floor::handle_tp_release_timer(ctx)?))
+        }
+        "tpwaitfortimercallbacks" | "waitforthreadpooltimercallbacks" => {
+            Ok(Some(os_floor::handle_tp_wait_for_timer_callbacks(ctx)?))
+        }
+        "tpallocwait" => Ok(Some(os_floor::handle_tp_alloc_wait(ctx)?)),
+        "createthreadpoolwait" => Ok(Some(os_floor::handle_create_threadpool_wait(ctx)?)),
+        "tpsetwait" | "setthreadpoolwait" => Ok(Some(os_floor::handle_tp_set_wait(ctx)?)),
+        "tpreleasewait" | "closethreadpoolwait" => Ok(Some(os_floor::handle_tp_release_wait(ctx)?)),
+        "tpwaitforwaitcallbacks" | "waitforthreadpoolwaitcallbacks" => {
+            Ok(Some(os_floor::handle_tp_wait_for_wait_callbacks(ctx)?))
+        }
+        "tpsimpletrypost" | "trysubmitthreadpoolcallback" => {
+            Ok(Some(os_floor::handle_tp_simple_try_post(ctx)?))
+        }
+        "queueuserworkitem" => Ok(Some(os_floor::handle_queue_user_work_item(ctx)?)),
         "registerwaitforsingleobject" => {
             Ok(Some(os_floor::handle_register_wait_for_single_object(ctx)?))
         }
         "unregisterwait" | "unregisterwaitex" => Ok(Some(os_floor::handle_unregister_wait(ctx)?)),
+        "createthreadpool" | "createthreadpoolcleanupgroup" => {
+            Ok(Some(os_floor::handle_tp_create_pool(ctx)?))
+        }
+        "closethreadpool"
+        | "closethreadpoolcleanupgroup"
+        | "closethreadpoolcleanupgroupmembers"
+        | "startthreadpoolio"
+        | "cancelthreadpoolio"
+        | "setthreadpoolcallbackpool"
+        | "setthreadpoolcallbacklibrary"
+        | "setthreadpoolcallbackrunslong"
+        | "setthreadpoolcallbackpriority"
+        | "disassociatecurrentthreadfromcallback"
+        | "seteventwhencallbackreturns"
+        | "releasesemaphorewhencallbackreturns"
+        | "releasemutexwhencallbackreturns"
+        | "leavecriticalsectionwhencallbackreturns"
+        | "freelibrarywhencallbackreturns" => Ok(Some(os_floor::handle_tp_noop_void(ctx)?)),
+        "setthreadpoolthreadmaximum"
+        | "setthreadpoolthreadminimum"
+        | "callbackmayrunlong"
+        | "setthreadpoolcallbackpersistent" => Ok(Some(os_floor::handle_tp_noop_true(ctx)?)),
+        // Threadpool I/O completion lives on the IOCP surface, so the five
+        // `…ThreadpoolIo` entry points are accepted and inert.
+        "createthreadpoolio" | "closethreadpoolio" | "waitforthreadpooliocallbacks" => {
+            Ok(Some(os_floor::handle_tp_close(ctx)?))
+        }
         "openjobobjectw" => Ok(Some(os_floor::handle_open_job_object_w(ctx)?)),
         "openjobobjecta" => Ok(Some(os_floor::handle_open_job_object_a(ctx)?)),
         "setinformationjobobject" => Ok(Some(os_floor::handle_set_information_job_object(ctx)?)),

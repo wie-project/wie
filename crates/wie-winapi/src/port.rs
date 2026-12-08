@@ -161,6 +161,12 @@ pub fn handler_stage_report_lines() -> Vec<String> {
 // handler can hand back (a value, or a control signal that unwinds to the
 // runtime for host work).
 pub use crate::kernel32::WinApiHandlerResult;
+/// Fire due threadpool callbacks and reap the callback threads that returned.
+///
+/// The session calls this from its spawn drain — once per primary quantum and
+/// inside every park — because a fired threadpool timer is a guest thread start,
+/// exactly like `CreateThread`.
+pub use crate::kernel32::os_floor::poll_threadpool;
 pub use crate::state::{
     GuestCallbackRequest, HandlerContext, HostParkReason, InitOnceCallbackRequest, OuterReturn,
     WinApiControlSignal, WinApiEnvironment, WinApiState,

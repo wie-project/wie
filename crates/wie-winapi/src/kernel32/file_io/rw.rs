@@ -136,6 +136,19 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         return ctx.finish(0);
     }
 
+    // A named-pipe end is not a file: the pipe table owns its bytes, and a read
+    // with nothing queued parks and re-enters instead of returning EOF.
+    let is_pipe = crate::kernel32::os_floor::is_pipe_handle(state, handle);
+    if is_pipe {
+        return crate::kernel32::os_floor::handle_pipe_read(
+            ctx,
+            handle,
+            buffer_va,
+            bytes_to_read,
+            bytes_read_va,
+        );
+    }
+
     // Single classification lookup: existence + streaming flag (replaces the
     // separate `is_open_file_handle` probe).
     let (streaming, slotted) = match find_open_file(state, handle) {
@@ -381,6 +394,19 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     if handle == FAKE_STDIN_HANDLE {
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ctx.finish(0);
+    }
+
+    // A named-pipe end is not a file: write into the instance's ring, blocking
+    // (park + re-enter) when it is full.
+    let is_pipe = crate::kernel32::os_floor::is_pipe_handle(state, handle);
+    if is_pipe {
+        return crate::kernel32::os_floor::handle_pipe_write(
+            ctx,
+            handle,
+            buffer_va,
+            bytes_to_write,
+            bytes_written_va,
+        );
     }
 
     // One lookup decides both the handle's validity and its streaming flag.
@@ -661,6 +687,9 @@ pub fn handle_flush_file_buffers(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
+    if crate::kernel32::os_floor::is_pipe_handle(state, handle) {
+        return crate::kernel32::os_floor::handle_pipe_flush(ctx);
+    }
     let return_value = if is_open_file_handle(state, handle) {
         persist_open_file_to_host(state, handle);
         state.process.last_error = 0;

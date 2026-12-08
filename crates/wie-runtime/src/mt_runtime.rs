@@ -770,6 +770,12 @@ impl ProcessResources {
 
     /// Spawn a host thread for each pending `CreateThread` spawn.
     pub(crate) fn drain_spawns(&mut self) -> Result<()> {
+        // Threadpool timers and wait-handle callbacks fire on the clock, and a
+        // fired callback manufactures a spawn like `CreateThread` does — so the
+        // poll has to run before the queue is taken.
+        self.with_mut(|engine, winapi_state| {
+            wie_winapi::port::poll_threadpool(engine, winapi_state);
+        });
         let spawns: Vec<PendingSpawn> =
             self.with_mut(|_, winapi_state| winapi_state.scheduler().take_pending_spawns());
         if spawns.is_empty() {
