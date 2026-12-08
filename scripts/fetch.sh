@@ -59,7 +59,11 @@ WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
   shfolder riched32 msls31 dispex activeds adsldpc msdmo dbgeng
   odbccp32 oledb32 msdaps msctf uiautomationcore compstui sti wiaservc
   msxml msxml2 msxml4
-  devenum avicap32 ksuser)
+  devenum avicap32 ksuser
+  sechost cryptbase security profapi msasn1 mscat32 softpub mssign32 mssip32 msisip ntdsapi
+  msvcp_win vcomp90 vccorlib140 wintypes rtworkq msvcr70 msvcp70 msvcrt20 msvcrt40 crtdll
+  dhcpcsvc6 wldap32 websocket hnetcfg iertutil url advpack comcat actxprxy wmi wmiutils
+  esent sppc srclient tzres xinput1_1 xinput1_2 xinputuap gameinput)
 
 usage() {
   # The comment block above, minus the shebang and the `set -eu` line that ends

@@ -50,10 +50,22 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ole32.dll", "oleaut32.dll", "ucrtbase.dll"],
     ),
     dll(
+        "actxprxy.dll",
+        531492,
+        "a6cbf17ebf85722a943e5d7f3cc0d3143aa09c44d7ed6b53ae1b3029469e5ba7",
+        &["ole32.dll", "oleaut32.dll", "rpcrt4.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "adsldpc.dll",
         83195,
         "5c1e3c990479b181de4022e54fc7fa06989745c6b1281ba0ddad5280bd6d9476",
         &[],
+    ),
+    dll(
+        "advpack.dll",
+        151196,
+        "ebf7f13365a2f2081f31d2050e6b7d3f534af0d9f8eb7a593b9d5f2a77477f9b",
+        &["ole32.dll", "setupapi.dll", "ucrtbase.dll", "version.dll"],
     ),
     dll(
         "apphelp.dll",
@@ -146,6 +158,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ole32.dll", "rpcrt4.dll", "ucrtbase.dll"],
     ),
     dll(
+        "comcat.dll",
+        50966,
+        "0b6d05bb42cbf7c62ac54f303bbe6f0874353509ae027ce51fac2e4bf2ad25c9",
+        &[],
+    ),
+    dll(
         "comctl32.dll",
         1631344,
         "97d90c494f67ec565158b2e679645f57638b3626493cd523cd220daed39a0890",
@@ -182,10 +200,22 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["comctl32.dll", "ucrtbase.dll"],
     ),
     dll(
+        "crtdll.dll",
+        953107,
+        "a804e66c96793102dbd5ae41a8bdecef1e48be95d97b89c4d7da944cca74757f",
+        &[],
+    ),
+    dll(
         "crypt32.dll",
         1151533,
         "e880fe69b3b242ac81e345899f39b29eaab8d7dee89e9fd4e7c9443c1666c9ee",
         &["bcrypt.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "cryptbase.dll",
+        65164,
+        "3d9b9ba3a174c5afaa970c7ebaf6e79e1998a0b73795e1f269dd04bb82e80615",
+        &["ucrtbase.dll"],
     ),
     dll(
         "cryptdll.dll",
@@ -254,6 +284,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "dhcpcsvc6.dll",
+        47324,
+        "8f9b8d85128ebfbc5ef66e031d83e34dc9f82dc77faeb00f9897ee063324afee",
+        &[],
+    ),
+    dll(
         "dispex.dll",
         341310,
         "c0de2a85abc097c6b9b915892669098320d73aca89f05de4408d2fe80ea1e263",
@@ -272,6 +308,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "esent.dll",
+        115849,
+        "e8319f4a40dbf6063ff4eabd3745280162687189af3585d6898c740785f0dd16",
+        &[],
+    ),
+    dll(
         "faultrep.dll",
         66089,
         "00fe790ac27d21ba54fc3c35713195b365f77436cbf6213b4e31c196de7eacfe",
@@ -287,6 +329,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         "fwpuclnt.dll",
         90681,
         "e8ba9e2d1db39f7f4cca3e352bbeac49c2ef8464fd208dd12119385f3c43eecc",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "gameinput.dll",
+        52273,
+        "183680cdb0055ae05aeb7ac3e205499228f78fbfc74587be12493a71c5139b71",
         &["ucrtbase.dll"],
     ),
     dll(
@@ -308,10 +356,22 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ole32.dll", "shell32.dll", "ucrtbase.dll"],
     ),
     dll(
+        "hnetcfg.dll",
+        311189,
+        "c5109e65241128f0a30a318164f41717ea8e64623097658f3fefa6e12e728c32",
+        &["mpr.dll", "oleaut32.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "httpapi.dll",
         88504,
         "3e6d901627b56b01998c3f01efad74f0355f285f698f0db22520e6135549e662",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "iertutil.dll",
+        92409,
+        "ea10e9de3fc66be85c4cd363f9292f1f668b82211d7050bfed17b0966c62f9fd",
+        &["combase.dll", "ucrtbase.dll"],
     ),
     dll(
         "imagehlp.dll",
@@ -368,6 +428,18 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "msasn1.dll",
+        122267,
+        "262b835a08b638350e46c38387713fc65372412ac8e1d6581cb3da666acd5231",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "mscat32.dll",
+        45607,
+        "849d842d71cbd0279ed168a65849e275316eefab94029ffc847c576876ec3986",
+        &[],
+    ),
+    dll(
         "msctf.dll",
         539426,
         "ee47821f4c8e6fc86d02642da85e75d9c910ee4856d9a3b5c77b207c65bb52d6",
@@ -421,6 +493,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "msisip.dll",
+        64960,
+        "bbb5d310f414144526e1fe4d6beaf7edb5d983a7875034cb3b37702b692b5f2c",
+        &["crypt32.dll", "ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "msls31.dll",
         53034,
         "947696932c2863f9e4c2dd51e06f64c483f095972526fcda5baa12c33aa0b81a",
@@ -431,6 +509,24 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         94065,
         "9d3fc2c392fd2b2780bc260524e35a45451517fff0ad1e7ff6884d58ccc9eeb0",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "mssign32.dll",
+        70401,
+        "09e30c75f7115d21863752d0c444abe88287abf7493a5646adf3279123cf4f8c",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "mssip32.dll",
+        52091,
+        "e58207d10b062b3f27d0c89ab09aeb4c4d1100ea2aa2f55d1fb0fd1220165083",
+        &[],
+    ),
+    dll(
+        "msvcp_win.dll",
+        314411,
+        "cdebb576f8599e7c64f4e308d66a1c960497ddbe576208ac4531aea81de55748",
+        &[],
     ),
     dll(
         "msvcp100.dll",
@@ -487,6 +583,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["msvcrt.dll"],
     ),
     dll(
+        "msvcp70.dll",
+        1838825,
+        "008e42be92f1c4347359d32a55c888c26a776fb3bb73540399cc9f0a44a0565a",
+        &["msvcr70.dll"],
+    ),
+    dll(
         "msvcp71.dll",
         1846038,
         "3f7639bdfa9fb3b0ada76f6c780156a252dd05ae7d15b836532bfd2f4230cbe4",
@@ -523,6 +625,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &[],
     ),
     dll(
+        "msvcr70.dll",
+        979958,
+        "368e2664c22d2517f2d86cf92b90660f8a65dbd9fcf9795f7da5287765edbb0c",
+        &[],
+    ),
+    dll(
         "msvcr71.dll",
         984547,
         "6a4da2004d8f30b693844d42a490cc05d6d8539d379b4f583bfc92d7036ab0be",
@@ -544,6 +652,18 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         "msvcrt.dll",
         1068441,
         "af4612f2186fdf74cf3d77f45bd4a943b88d5bc731619ad848f5557f9bf371eb",
+        &[],
+    ),
+    dll(
+        "msvcrt20.dll",
+        95465,
+        "85d168ffe9e1ebeb56a2e512a405b24fdedae0c908f8be8568cbb95edff82544",
+        &["msvcrt.dll"],
+    ),
+    dll(
+        "msvcrt40.dll",
+        84942,
+        "ca0486578665c3015bac8393273c4ead8046cefb8779b92083aeb184151f4f99",
         &[],
     ),
     dll(
@@ -619,6 +739,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &[],
     ),
     dll(
+        "ntdsapi.dll",
+        84037,
+        "e23f8089dbbe4cb6005fdebb923d3bc29b7ff97ab066da8c7117a477895b9435",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "odbccp32.dll",
         120465,
         "205ab71485420fa72b44b66f7162272a3759db58f2084388655d1d254c6f97bd",
@@ -671,6 +797,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         74358,
         "b2aa5018da94ce4ce1e77afda66b24a55a3f64d6ad6007faaf52624379a78652",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "profapi.dll",
+        46557,
+        "7015d279635b8d96936160c0ee90dc1f287e201f429e6ac06f05d25fa478e0d2",
+        &[],
     ),
     dll(
         "propsys.dll",
@@ -733,6 +865,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "rtworkq.dll",
+        115787,
+        "4363c01d5b4d46f15858e86eb24fe8bd97e4a5b5abdb3056fdd3db55a6573843",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "samlib.dll",
         51811,
         "6f46a5a1bf54699a3079424c3ee71fb21469d0e556ef1127fdb9c054571c7e66",
@@ -743,6 +881,18 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         516702,
         "4f85bf3b14cf1f58784e1594683500dafd130a988dfbc5d2b6259543ea675209",
         &["oleaut32.dll", "ucrtbase.dll", "version.dll"],
+    ),
+    dll(
+        "sechost.dll",
+        228035,
+        "a186b16c2d0983be0ba949fb95199a15c1d965767892f24dfa0695e16d1af61f",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "security.dll",
+        8192,
+        "03605c3e7f8baf568f77b099ded863d63703526fbaca0343ed2e661b318ee558",
+        &[],
     ),
     dll(
         "sensapi.dll",
@@ -799,10 +949,28 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "softpub.dll",
+        45415,
+        "3adace2a0798d8ec31ac7a998201718c8b970c38414f1cfd8d4df611337d8f76",
+        &[],
+    ),
+    dll(
         "spoolss.dll",
         104446,
         "bbd76a03e22169ea2426b26e8ed93d80f59d5d545bd12175b3e70c547b41985d",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "sppc.dll",
+        68706,
+        "d386cd601c1ce013ffb102101839749139208d670ce04a72afc182dc7688247f",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "srclient.dll",
+        46157,
+        "a83a069b28e9b07e4ff112c2daf3e74cc5fe301fee96b4155013e57bc6efe596",
+        &[],
     ),
     dll(
         "srvcli.dll",
@@ -853,6 +1021,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "tzres.dll",
+        532480,
+        "99ca3a3feeef4b5ddb95933dbc527ae8eb2e53350a265725acda9fb38400a937",
+        &[],
+    ),
+    dll(
         "ucrtbase.dll",
         1418926,
         "47c13acd81b3c1d80e0a36c6b295e7f52ac238a31f0ad70b09bc015d4e707ef8",
@@ -863,6 +1037,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         901562,
         "becc109340c9dceab986c3007fa685850094ed792625a8db65c9cd7c80ddd0a1",
         &["ole32.dll", "oleacc.dll", "oleaut32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "url.dll",
+        65548,
+        "4756809792f16029aafe0e1b33b7793df7c2c296de55afe5eadddc21a352b5ce",
+        &["shell32.dll", "shlwapi.dll", "ucrtbase.dll"],
     ),
     dll(
         "urlmon.dll",
@@ -902,6 +1082,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ole32.dll", "oleaut32.dll", "ucrtbase.dll"],
     ),
     dll(
+        "vccorlib140.dll",
+        321784,
+        "fa264ba5e871ce1395c1bc64068efd33901658a6f1e0d01e051060a45a6063dc",
+        &["combase.dll", "oleaut32.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "vcomp.dll",
         118772,
         "3074e2db18b03f92bb316be581737a249513fc61098b941fdd0e4eb5a8c3fb11",
@@ -930,6 +1116,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         118774,
         "4ac4e12739f269e6c45b4ba0adccae55efdf27d5dd66d8d3e232428b5622c7da",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "vcomp90.dll",
+        50035,
+        "89175f9c28c8cf3d6590368df52c3e3f71b7b8864996926a0ba39c7b433c095f",
+        &[],
     ),
     dll(
         "vcruntime140_1.dll",
@@ -977,6 +1169,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
             "ucrtbase.dll",
             "version.dll",
         ],
+    ),
+    dll(
+        "websocket.dll",
+        58006,
+        "748470d4fc848e79d995ce3b2e78a849c4e78f9dd0fb855e2d016fbb9060d9f6",
+        &["ucrtbase.dll"],
     ),
     dll(
         "wer.dll",
@@ -1034,6 +1232,30 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["crypt32.dll", "ucrtbase.dll"],
     ),
     dll(
+        "wintypes.dll",
+        287386,
+        "b19ab05c353194f7dab5bcc4740eb89626bd4c00ce58002a36c84a9785c4ad77",
+        &["combase.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "wldap32.dll",
+        845327,
+        "c55c0d3e33f470aa219650c403507b11a233c616bca93f07974a5d47cd28708b",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "wmi.dll",
+        8192,
+        "0536fad4fbc4acaacf4649ad106f8723aa8df266fb5c2dfd6754f800ae1d6ce2",
+        &[],
+    ),
+    dll(
+        "wmiutils.dll",
+        109167,
+        "9f226e07d5fed10ac0fe7075f0c181c2ad6a4288c6016793b65b669a83d17fe6",
+        &["oleaut32.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "wsock32.dll",
         91731,
         "059dc1b24e7eae90243159880048b9fd172e54f89281fe0518f1bbf52c9bf747",
@@ -1052,6 +1274,18 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "xinput1_1.dll",
+        112097,
+        "34da1f81921846828aa4342ca41aae16c622894a746262b833d712f7b560eac7",
+        &["hid.dll", "setupapi.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "xinput1_2.dll",
+        112097,
+        "d76560428fd165c5d10816be7a2974a24d5046eb68c8c20200690350b0a154d3",
+        &["hid.dll", "setupapi.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "xinput1_3.dll",
         112299,
         "06e5ab79c962cdb4fc24c243fb3d5fb8becd2872d159eb0c2ab72dd78fd835a1",
@@ -1068,6 +1302,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         62001,
         "832f0942cc33f5711038c38e15c4ca0c22efd96c6db3a0058db9e26cefeb382a",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "xinputuap.dll",
+        117245,
+        "938cb9eb1469e70777c00a281e8a5102b156bb6b0e69160b8c68f0a9fb7671ef",
+        &["hid.dll", "setupapi.dll", "ucrtbase.dll"],
     ),
     dll(
         "xmllite.dll",
