@@ -299,6 +299,15 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // D2D1 — Direct2D 1.1: the factory/device/geometry/brush/render-target
+    // COM graph and the effect DAG, rendered on `safe-metal` (Tier 5). Its
+    // `ID2D1_*` vtable slots also arrive here, because `fake_va` routes the
+    // whole extended-COM D2D1 window to `"d2d1.dll"`.
+    if library.eq_ignore_ascii_case("d2d1.dll")
+        && let Some(r) = crate::d2d1::dispatch_d2d1(ctx, name)?
+    {
+        return Ok(r);
+    }
     // DWRITE — DirectWrite font collection and text layout (Tier 4).
     if library.eq_ignore_ascii_case("dwrite.dll")
         && let Some(r) = crate::dwrite::dispatch_dwrite(ctx, name)?

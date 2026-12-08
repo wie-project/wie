@@ -31,7 +31,7 @@
 
 use std::sync::OnceLock;
 
-use ab_glyph::{Font, FontArc, FontVec};
+use ab_glyph::{Font, FontArc, FontVec, ScaleFont as _};
 use ahash::{HashMap, HashSet};
 use anyhow::{Context as _, Result};
 use fontdb::{Family, Query, Stretch, Style, Weight};
@@ -1245,6 +1245,266 @@ impl FieldBytes {
 
     fn take(self) -> Vec<u8> {
         self.0
+    }
+}
+
+// ── the glyph rasterizer `d2d1` draws text with ────────────────────────────
+//
+// `d2d1`'s `DrawText` / `DrawTextLayout` / `DrawGlyphRun` need pixels, not
+// metrics, and they need them keyed to the same `ab_glyph` faces every metric
+// above comes from — otherwise text measured here and drawn there would be two
+// different fonts. The two helpers below are that seam: `glyph_mask` rasterizes
+// one glyph into a coverage buffer positioned relative to the pen (the baseline
+// origin), and `glyph_index_for` maps a character to the glyph a face renders
+// for it. All of it is `ab_glyph`'s rasterizer, so the mask is the same outline
+// `gdi32`'s GDI lane draws.
+
+/// One rasterized glyph: its coverage mask plus the geometry a text renderer
+/// needs to place it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GlyphMask {
+    /// Advance width in DIPs at the rasterized size.
+    pub(crate) advance: f32,
+    /// Left edge of the mask relative to the pen, in pixels.
+    pub(crate) left: i32,
+    /// Top edge of the mask relative to the baseline, in pixels (negative is
+    /// above the baseline, which is where Latin caps sit).
+    pub(crate) top: i32,
+    /// Mask width in pixels.
+    pub(crate) width: u32,
+    /// Mask height in pixels.
+    pub(crate) height: u32,
+    /// Row-major coverage, one byte per pixel, `width * height` of them.
+    pub(crate) coverage: Vec<u8>,
+}
+
+/// Rasterize glyph `glyph` of `family` at `font_size` DIPs into a coverage mask.
+///
+/// `None` when no face resolves on this host or the face has no such glyph; the
+/// caller then draws nothing for that character rather than substituting a
+/// different font behind the guest's back.
+pub(crate) fn glyph_mask(
+    family: &str,
+    weight: u32,
+    style: u32,
+    stretch: u32,
+    font_size: f32,
+    glyph: u16,
+) -> Option<GlyphMask> {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return None;
+    }
+    let axes = FaceAxes {
+        weight,
+        style,
+        stretch,
+    };
+    let font = font_for(family, axes)?;
+    let scaled = font.as_scaled(ab_glyph::PxScale::from(font_size));
+    let id = ab_glyph::GlyphId(glyph);
+    let advance = scaled.h_advance(id);
+    let positioned = scaled.outline_glyph(ab_glyph::Glyph {
+        id,
+        scale: scaled.scale(),
+        position: ab_glyph::point(0.0, 0.0),
+    });
+    let Some(positioned) = positioned else {
+        // A whitespace glyph has an advance and no outline: a real answer, not
+        // a missing glyph.
+        return Some(GlyphMask {
+            advance,
+            ..GlyphMask::default()
+        });
+    };
+    let bounds = positioned.px_bounds();
+    let left = bounds.min.x.floor() as i32;
+    let top = bounds.min.y.floor() as i32;
+    let right = bounds.max.x.ceil() as i32;
+    let bottom = bounds.max.y.ceil() as i32;
+    let width = u32::try_from(right.saturating_sub(left).max(0)).unwrap_or(0);
+    let height = u32::try_from(bottom.saturating_sub(top).max(0)).unwrap_or(0);
+    let mut coverage = vec![0_u8; (width as usize).saturating_mul(height as usize)];
+    positioned.draw(|x, y, value| {
+        let cx = i32::try_from(x).unwrap_or(0);
+        let cy = i32::try_from(y).unwrap_or(0);
+        if cx < 0 || cy < 0 || cx as u32 >= width || cy as u32 >= height {
+            return;
+        }
+        let index = (cy as usize)
+            .saturating_mul(width as usize)
+            .saturating_add(cx as usize);
+        if let Some(slot) = coverage.get_mut(index) {
+            let alpha = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            *slot = alpha.max(*slot);
+        }
+    });
+    Some(GlyphMask {
+        advance,
+        left,
+        top,
+        width,
+        height,
+        coverage,
+    })
+}
+
+/// The glyph `font`'s CMAP maps `ch` to in `family`, or the `.notdef` glyph.
+pub(crate) fn glyph_index_for(
+    family: &str,
+    weight: u32,
+    style: u32,
+    stretch: u32,
+    ch: char,
+) -> u16 {
+    let axes = FaceAxes {
+        weight,
+        style,
+        stretch,
+    };
+    font_for(family, axes).map_or(NOTDEF_GLYPH, |font| font.glyph_id(ch).0)
+}
+
+/// The advance of `glyph` at `font_size` DIPs, which is what a text renderer
+/// adds to the pen.
+pub(crate) fn glyph_advance(
+    family: &str,
+    weight: u32,
+    style: u32,
+    stretch: u32,
+    font_size: f32,
+    glyph: u16,
+) -> f32 {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return 0.0;
+    }
+    let axes = FaceAxes {
+        weight,
+        style,
+        stretch,
+    };
+    let Some(font) = font_for(family, axes) else {
+        return font_size * FALLBACK_ADVANCE_RATIO;
+    };
+    font.as_scaled(ab_glyph::PxScale::from(font_size))
+        .h_advance(ab_glyph::GlyphId(glyph))
+}
+
+/// Build a `IDWriteTextFormat`-shaped object directly, for `d2d1`'s text tests.
+///
+/// The DirectWrite factory path needs a guest string, a collection and the whole
+/// vtable; a test that only needs a format to draw with asks for one here. A host
+/// with no resolvable font answers `None`, which is what a caller drawing text on
+/// such a host has to cope with anyway.
+#[cfg(test)]
+pub(crate) fn create_text_format_for_test(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut crate::WinApiState,
+    family: &str,
+    font_size: f32,
+) -> Option<u64> {
+    let format = TextFormatRecord {
+        family: family.to_owned(),
+        font_size,
+        ..TextFormatRecord::default()
+    };
+    font_for(&format.family, format.axes())?;
+    let address = alloc_host_com_object(
+        engine,
+        state,
+        HostComIface::DWriteTextFormat,
+        TEXT_FORMAT_SLOTS,
+    )
+    .ok()?;
+    if address == 0 {
+        return None;
+    }
+    state
+        .dwrite()
+        .insert(address, ObjectRecord::TextFormat(Box::new(format)));
+    Some(address)
+}
+
+/// The formatting a text format or text layout object exposes to a renderer.
+#[derive(Debug, Clone)]
+pub(crate) struct TextFormatSnapshot {
+    pub(crate) family: String,
+    pub(crate) weight: u32,
+    pub(crate) style: u32,
+    pub(crate) stretch: u32,
+    pub(crate) font_size: f32,
+    pub(crate) text_alignment: u32,
+    pub(crate) paragraph_alignment: u32,
+}
+
+impl TextFormatSnapshot {
+    /// The format a glyph run is drawn with when the guest supplies only a
+    /// font face: `DrawGlyphRun` carries no format, so the renderer needs the
+    /// documented default (`DEFAULT_FAMILY` at 12 DIPs, normal weight).
+    pub(crate) fn glyph_run_default() -> Self {
+        let record = TextFormatRecord::default();
+        Self::of(&record)
+    }
+
+    fn of(record: &TextFormatRecord) -> Self {
+        Self {
+            family: record.family.clone(),
+            weight: record.axes.weight,
+            style: record.axes.style,
+            stretch: record.axes.stretch,
+            font_size: record.font_size,
+            text_alignment: record.text_alignment,
+            paragraph_alignment: record.paragraph_alignment,
+        }
+    }
+}
+
+/// One laid-out line's baseline offset from the layout box's top, and its
+/// left edge, for a renderer that draws a text layout.
+#[derive(Debug, Clone)]
+pub(crate) struct TextLayoutSnapshot {
+    pub(crate) format: TextFormatSnapshot,
+    /// Baseline of each line, relative to the box's top.
+    pub(crate) baselines: Vec<f32>,
+    /// The text of each line, as the units it was laid out from.
+    pub(crate) lines: Vec<String>,
+}
+
+impl DWriteState {
+    /// The format parameters of the text format object at `address`.
+    pub(crate) fn d2d_text_format(&self, address: u64) -> Option<TextFormatSnapshot> {
+        match self.record(address)? {
+            ObjectRecord::TextFormat(record) => Some(TextFormatSnapshot::of(record)),
+            _ => None,
+        }
+    }
+
+    /// The format parameters of a text layout object and its wrapped lines.
+    pub(crate) fn d2d_text_layout(&self, address: u64) -> Option<TextLayoutSnapshot> {
+        let ObjectRecord::TextLayout(record) = self.record(address)? else {
+            return None;
+        };
+        // The measured layout is computed once and cached, because `GetMetrics`
+        // and a renderer both ask for it.
+        let measured = match record.measured.clone() {
+            Some(measured) => measured,
+            None => measure(&record.units, &record.format, record.max_width),
+        };
+        let line_height = measured.line_height.max(0.0);
+        let mut baselines = Vec::with_capacity(measured.lines.len());
+        let mut lines = Vec::with_capacity(measured.lines.len());
+        for (index, line) in measured.lines.iter().enumerate() {
+            // Every line is one line-height tall, so line `n`'s baseline is
+            // `n * lineHeight + ascent` — the same arithmetic `GetMetrics`
+            // reports, which is what keeps the drawn text on its measured box.
+            baselines.push(index as f32 * line_height + measured.ascent);
+            let units = record.units.get(line.start..line.end).unwrap_or(&[]);
+            lines.push(String::from_utf16_lossy(units));
+        }
+        Some(TextLayoutSnapshot {
+            format: TextFormatSnapshot::of(&record.format),
+            baselines,
+            lines,
+        })
     }
 }
 

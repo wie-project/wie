@@ -161,6 +161,7 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "opencl.dll"
             | "dxgi.dll"
             | "dwrite.dll"
+            | "d2d1.dll"
             | "mfplat.dll"
             | "mf.dll"
             | "mfreadwrite.dll"
@@ -411,6 +412,7 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         lib if lib.starts_with("d3dcompiler_") => crate::d3dcompiler::EXPORTS.contains(&n),
         "dxgi.dll" => crate::dxgi::EXPORTS.contains(&n),
         "dwrite.dll" => crate::dwrite::EXPORTS.contains(&n),
+        "d2d1.dll" => crate::d2d1::EXPORTS.contains(&n),
         lib if lib.starts_with("xaudio2_")
             || lib.starts_with("x3daudio")
             || lib.starts_with("xapofx") =>
@@ -475,6 +477,7 @@ pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
     ("d3dcompiler_47.dll", crate::d3dcompiler::EXPORTS),
     ("dxgi.dll", crate::dxgi::EXPORTS),
     ("dwrite.dll", crate::dwrite::EXPORTS),
+    ("d2d1.dll", crate::d2d1::EXPORTS),
     ("xaudio2_9.dll", crate::xaudio2::EXPORTS),
     ("mfplat.dll", crate::mf::EXPORTS),
     ("vulkan-1.dll", crate::vulkan::EXPORTS),

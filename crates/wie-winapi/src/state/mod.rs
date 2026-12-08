@@ -197,6 +197,8 @@ pub enum DllId {
     DComp,
     /// OpenCL object tables (`opencl.dll` — contexts, queues, buffers, programs).
     OpenCl,
+    /// Direct2D COM tables (`d2d1.dll` — factories, geometries, brushes, targets).
+    D2D1,
     /// HLSL/DXBC compiler `ID3DBlob` tables (`d3dcompiler_*.dll`).
     D3DCompiler,
     /// DXGI factory/adapter/output/swapchain COM tables (`dxgi.dll`).
@@ -306,6 +308,7 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Clr => (35, "clr"),
         DllId::Winrt => (36, "winrt"),
         DllId::D3D12 => (37, "d3d12"),
+        DllId::D2D1 => (38, "d2d1"),
     }
 }
 
@@ -900,6 +903,12 @@ impl WinApiState {
     pub fn d3dcompiler(&mut self) -> &mut crate::d3dcompiler::D3dCompilerState {
         self.dll_states
             .get_or_init::<crate::d3dcompiler::D3dCompilerState>(DllId::D3DCompiler)
+    }
+
+    /// Mutable access to Direct2D COM state (`d2d1.dll`).
+    pub fn d2d1(&mut self) -> &mut crate::d2d1::D2D1State {
+        self.dll_states
+            .get_or_init::<crate::d2d1::D2D1State>(DllId::D2D1)
     }
 
     /// Mutable access to DXGI COM state (`dxgi.dll`).

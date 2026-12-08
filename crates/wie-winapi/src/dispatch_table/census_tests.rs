@@ -237,6 +237,9 @@ fn dispatch_soft(
         // any census (they are not exports), so only the export names arrive.
         "mscoree.dll" | "mscorwks.dll" | "clr.dll" => e(crate::clr::dispatch_mscoree(ctx, name)),
         "fusion.dll" => e(crate::clr::dispatch_fusion(ctx, name)),
+        // `d2d1` is one entry point for both its twelve exports and its
+        // `ID2D1_*` vtable slots; the census only carries the exports.
+        "d2d1.dll" => e(crate::d2d1::dispatch_d2d1(ctx, name)),
         "winmm.dll" => e(crate::winmm::dispatch_winmm_extra(ctx, name)),
         "advapi32.dll" => e(crate::advapi32::dispatch_advapi32_extra(ctx, name)),
         "ws2_32.dll" => e(crate::ws2_32::dispatch_ws2(ctx, name)),

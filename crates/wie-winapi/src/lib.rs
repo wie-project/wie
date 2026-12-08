@@ -40,6 +40,9 @@ pub mod d3d9_render;
 pub mod d3d9_shader;
 pub mod d3dcompiler;
 pub mod dcomp;
+/// `d2d1.dll` — Direct2D 1.1: factories, geometries, brushes, render targets,
+/// the effect graph and GPU-accelerated 2D rendering on `safe-metal`.
+pub mod d2d1;
 pub mod device_stubs;
 pub mod dinput;
 pub mod dll_lifecycle;
