@@ -213,6 +213,9 @@ run_suite() {
     # (a CLI run here would just hit the slice watchdog).
     "gui_blit.exe" "gui_control.exe" "gui_d3d9.exe" "gui_d3d9_tex.exe"
     "gui_d3d9_depth.exe" "gui_demo.exe"
+    # Draw-throughput fixture: renders a window in a bare loop for N frames and
+    # asserts nothing; timed by hand (`make -C micro-exes gui_d3d9_bench`).
+    "gui_d3d9_bench.exe"
     "gui_dialog.exe" "gui_edit.exe" "gui_menu.exe" "gui_text.exe"
     "notepad_smoke.exe"
     # Need outbound network / a live HTTP peer; environment-dependent.
