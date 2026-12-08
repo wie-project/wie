@@ -39,6 +39,7 @@ use crate::d3d9_shader::PS_SAMPLER_COUNT;
 use crate::gpu::RenderTarget;
 use crate::state::D3D9State;
 
+mod msl;
 pub(crate) mod render;
 mod shader;
 pub(crate) mod state;
@@ -143,7 +144,9 @@ pub(crate) fn try_draw(state: &mut WinApiState, request: &DrawRequest<'_>) -> Gp
         Ok(programs) => programs,
         Err(reason) => return fall_back(state, reason),
     };
-    let renderer = renderer(state, &target);
+    let Some(renderer) = renderer(state, &target) else {
+        return fall_back(state, "the GPU renderer could not be created");
+    };
 
     // Resolve everything into owned values (the vertex/texture storage is shared
     // by `Arc`), so the device borrow ends before the renderer lock is taken.
@@ -167,9 +170,10 @@ pub(crate) fn try_draw(state: &mut WinApiState, request: &DrawRequest<'_>) -> Gp
     let call = resolved.call(request, &levels);
     match renderer.draw(&target, &call) {
         Ok(()) => GpuDraw::Handled,
-        Err(reason) => {
+        Err(error) => {
             drop(renderer);
-            fall_back(state, reason)
+            tracing::warn!(target: "wiegui", %error, "D3D9 draw fell back");
+            fall_back(state, "a draw the GPU path could not encode")
         }
     }
 }
@@ -191,37 +195,119 @@ fn fall_back(state: &mut WinApiState, reason: &'static str) -> GpuDraw {
          draws, the fixed-function state, translated vs_2_0/ps_2_0 shaders and stage-0 \
          textures)"
     );
-    if let Some(target) = state.d3d9().d3d9_gpu_target.take()
-        && let Some(pixels) = target.readback()
-    {
-        state.d3d9().d3d9_backbuffer = (*pixels).clone();
+    if let Some(target) = state.d3d9().d3d9_gpu_target.take() {
+        // Finish the frame the GPU was building before reading it back, or the
+        // CPU renderer would continue from a picture missing this frame's draws.
+        if let Some(renderer) = existing_renderer(state)
+            && let Ok(mut renderer) = renderer.lock()
+        {
+            match renderer.flush(&target) {
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::warn!(target: "wiegui", %error, "D3D9: the fall-back frame did not flush")
+                }
+            }
+        }
+        if let Some(pixels) = target.readback() {
+            state.d3d9().d3d9_backbuffer = (*pixels).clone();
+        }
     }
     GpuDraw::Unsupported
 }
 
-/// Clear the depth attachment the GPU draws test against
-/// (`Clear(D3DCLEAR_ZBUFFER)`).
+/// Enqueue a GPU colour clear (an empty `rects` slice = the whole target).
 ///
-/// No-op while the device runs the CPU path: its depth lives in the bound
-/// `IDirect3DSurface9`'s texels, which `handle_clear` clears itself.
+/// The clear joins the frame's command list rather than submitting on its own:
+/// a frame's leading clear becomes its render pass's load action, and a clear
+/// after the frame started drawing becomes geometry, so the pixels already in the
+/// attachment survive exactly as the CPU path's rect fill leaves them.
+///
+/// # Errors
+///
+/// The renderer could not be created or the frame could not be started. The
+/// caller keeps the CPU path.
+pub(crate) fn clear(
+    state: &mut WinApiState,
+    target: &Arc<RenderTarget>,
+    color: u32,
+    rects: &[crate::gdi32::IRect],
+) -> Result<(), String> {
+    if !crate::d3d9::gpu_mode() || state.d3d9().d3d9_gpu_disabled {
+        return Err("the GPU path is not armed".to_string());
+    }
+    let Some(renderer) = renderer(state, target) else {
+        return Err("the GPU renderer could not be created".to_string());
+    };
+    let Ok(mut renderer) = renderer.lock() else {
+        return Err("the GPU renderer lock was poisoned".to_string());
+    };
+    renderer.clear(color, rects)
+}
+
+/// Enqueue a depth clear (`Clear(D3DCLEAR_ZBUFFER)`).
 pub(crate) fn clear_depth(state: &mut WinApiState, target: &Arc<RenderTarget>, value: f32) {
     if !crate::d3d9::gpu_mode() || state.d3d9().d3d9_gpu_disabled {
         return;
     }
-    let renderer = renderer(state, target);
+    let Some(renderer) = renderer(state, target) else {
+        return;
+    };
     if let Ok(mut renderer) = renderer.lock() {
-        renderer.clear_depth(target, value);
+        match renderer.clear_depth(value) {
+            Ok(()) => {}
+            Err(error) => {
+                tracing::warn!(target: "wiegui", %error, "D3D9: depth clear dropped")
+            }
+        }
+    }
+}
+
+/// Finish the frame: replay its command list and commit one command buffer.
+///
+/// The `Present` boundary. A device that never drew has no frame to flush, so
+/// this creates no renderer and submits nothing.
+pub(crate) fn finish_frame(state: &mut WinApiState, target: &Arc<RenderTarget>) {
+    let Some(renderer) = existing_renderer(state) else {
+        return;
+    };
+    let Ok(mut renderer) = renderer.lock() else {
+        return;
+    };
+    if let Err(error) = renderer.flush(target) {
+        tracing::warn!(target: "wiegui", %error, "D3D9 frame flush failed");
     }
 }
 
 /// The device's renderer, created on first use.
-fn renderer(state: &mut WinApiState, target: &Arc<RenderTarget>) -> Arc<Mutex<Renderer>> {
+///
+/// `None` when it cannot be built (the process device refused the ring or the
+/// fill pipeline): the caller stays on the CPU path rather than retrying per
+/// draw.
+fn renderer(state: &mut WinApiState, target: &Arc<RenderTarget>) -> Option<Arc<Mutex<Renderer>>> {
     if let Some(renderer) = state.d3d9().d3d9_gpu_renderer.as_ref() {
-        return Arc::clone(renderer);
+        return Some(Arc::clone(renderer));
     }
-    let renderer = Arc::new(Mutex::new(Renderer::new(Arc::clone(target.device()))));
-    state.d3d9().d3d9_gpu_renderer = Some(Arc::clone(&renderer));
-    renderer
+    match Renderer::new(Arc::clone(target.device())) {
+        Ok(renderer) => {
+            let renderer = Arc::new(Mutex::new(renderer));
+            state.d3d9().d3d9_gpu_renderer = Some(Arc::clone(&renderer));
+            Some(renderer)
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "wiegui",
+                %error,
+                "D3D9: no GPU renderer; this device stays on the CPU path"
+            );
+            None
+        }
+    }
+}
+
+/// The renderer when this device already has one — the probe a boundary that
+/// must not create one (a `Present` on a device that never drew) uses.
+fn existing_renderer(state: &mut WinApiState) -> Option<Arc<Mutex<Renderer>>> {
+    state.d3d9().d3d9_gpu_renderer.as_ref().map(Arc::clone)
 }
 
 /// One mip level of a sampled texture: `(width, height, texels)`.

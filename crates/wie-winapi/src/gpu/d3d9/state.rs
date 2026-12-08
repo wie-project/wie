@@ -1,7 +1,7 @@
 //! The D3D9 device state one GPU draw consumes, and the pipeline key derived
 //! from it.
 //!
-//! Everything here is a plain value: no wgpu type appears in this module, so the
+//! Everything here is a plain value: no Metal type appears in this module, so the
 //! state mapping is testable without a GPU, and [`PipelineKey`] can be a hash key
 //! for the pipeline cache without dragging a device into the comparison.
 //!
@@ -76,7 +76,7 @@ pub(crate) struct ViewportState {
 /// channels (`D3DRS_SRCBLEND`, `D3DRS_DESTBLEND`, `D3DRS_BLENDOP`).
 ///
 /// The factors stay in their `D3DBLEND_*` encoding so the key matches the guest's
-/// state byte for byte; `render.rs` maps them to `wgpu::BlendFactor`.
+/// state byte for byte; `render.rs` maps them to `safe_metal`'s `BlendFactor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BlendState {
     /// `D3DRS_SRCBLEND`.

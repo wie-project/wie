@@ -3,7 +3,8 @@
 //!
 //! # Why translate the bytecode instead of running the interpreter
 //!
-//! `WIE_D3D9=gpu` renders a draw with `wgpu`, and `wgpu` only accepts WGSL. The
+//! `WIE_D3D9=gpu` renders with Metal, and the route to it is WGSL: `naga`
+//! translates the module into Metal shading language. The
 //! fixed-function path generates one module per [`PipelineKey`]; a *programmable*
 //! draw needs the guest's own shader there instead. So the tokenized shader
 //! (`d3d9_shader::ParsedShader`) is translated to a WGSL **body** — a struct
@@ -290,7 +291,7 @@ impl<'a> Translator<'a> {
     ///
     /// WGSL forbids recursion and D3D9 bytecode cannot express it, so a cycle
     /// means malformed bytecode: the device falls back to the CPU renderer rather
-    /// than emitting a module `wgpu` would reject.
+    /// than emitting a module naga would reject.
     fn check_recursion(&self) -> ShaderResult<()> {
         let mut roots: Vec<u16> = Vec::new();
         for instr in &self.parsed.instructions {

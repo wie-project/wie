@@ -48,7 +48,7 @@ fn device() -> Option<Arc<GpuDevice>> {
 fn setup(width: u32, height: u32) -> Option<(Arc<RenderTarget>, Renderer)> {
     let device = device()?;
     let target = RenderTarget::new(Arc::clone(&device), width, height).ok()?;
-    let renderer = Renderer::new(device);
+    let renderer = Renderer::new(device).ok()?;
     Some((Arc::new(target), renderer))
 }
 
@@ -82,6 +82,16 @@ fn quad_state(target: (u32, u32)) -> DrawState {
             density: 1.0,
         },
     }
+}
+
+/// Draw `call` and finish the frame.
+///
+/// A draw only joins the frame's command list; the list reaches the GPU at a
+/// boundary, and `Present` is the one a guest drives. Every test that reads the
+/// target back goes through here, so what it reads is a rendered frame.
+fn draw_frame(renderer: &mut Renderer, target: &Arc<RenderTarget>, call: &DrawCall<'_>) {
+    renderer.draw(target, call).expect("draw");
+    renderer.flush(target).expect("flush");
 }
 
 /// One vertex as the `XYZRHW | DIFFUSE | TEX1` stream encodes it.
@@ -167,7 +177,7 @@ fn a_solid_quad_fills_exactly_its_pixels() {
     let Some((target, mut renderer)) = setup(16, 16) else {
         return;
     };
-    target.clear(0x0000_0000, &[]);
+    renderer.clear(0x0000_0000, &[]).expect("clear");
     let stream = quad(4.0, 4.0, 12.0, 12.0, 0.0, 0x00FF_8000);
     let state = quad_state((16, 16));
     let call = DrawCall {
@@ -182,7 +192,7 @@ fn a_solid_quad_fills_exactly_its_pixels() {
         textures: [None, None, None, None],
         depth_surface: if state_depth(&state) { 1 } else { 0 },
     };
-    renderer.draw(&target, &call).expect("draw");
+    draw_frame(&mut renderer, &target, &call);
     let pixels = target.readback().expect("readback");
     assert_eq!(pixel(&pixels, 16, 8, 8), (0xFF, 0x80, 0x00), "inside");
     assert_eq!(pixel(&pixels, 16, 1, 1), (0, 0, 0), "outside untouched");
@@ -202,7 +212,7 @@ fn a_textured_quad_samples_the_stage_texture() {
     let Some((target, mut renderer)) = setup(16, 16) else {
         return;
     };
-    target.clear(0x0000_0000, &[]);
+    renderer.clear(0x0000_0000, &[]).expect("clear");
     let stream = quad(0.0, 0.0, 16.0, 16.0, 0.0, 0x00FF_FFFF);
     let texels = checker_texture();
     let levels = [UploadLevel {
@@ -248,7 +258,7 @@ fn a_textured_quad_samples_the_stage_texture() {
         ],
         depth_surface: 0,
     };
-    renderer.draw(&target, &call).expect("draw");
+    draw_frame(&mut renderer, &target, &call);
     let pixels = target.readback().expect("readback");
     // Quadrants: uv (0.25, 0.25) → top-left texel, etc.
     let top_left = pixel(&pixels, 16, 3, 3);
@@ -290,8 +300,8 @@ fn the_depth_test_keeps_the_nearer_triangle() {
     };
     for (order, label) in [([&far, &near], "far first"), ([&near, &far], "near first")] {
         // `Clear(D3DCLEAR_ZBUFFER)` resets the depth attachment between runs.
-        target.clear(0x0000_0000, &[]);
-        renderer.clear_depth(&target, 1.0);
+        renderer.clear(0x0000_0000, &[]).expect("clear");
+        renderer.clear_depth(1.0).expect("depth clear");
         for stream in order {
             let call = DrawCall {
                 key: state.key(),
@@ -307,6 +317,9 @@ fn the_depth_test_keeps_the_nearer_triangle() {
             };
             renderer.draw(&target, &call).expect("draw");
         }
+        // One frame: the two triangles share the pass (and the depth
+        // attachment), which is what the guest's two draws in a frame do.
+        renderer.flush(&target).expect("flush");
         let pixels = target.readback().expect("readback");
         assert_eq!(
             pixel(&pixels, 16, 8, 8),
@@ -323,8 +336,8 @@ fn the_depth_function_is_honoured() {
     let Some((target, mut renderer)) = setup(16, 16) else {
         return;
     };
-    target.clear(0x0000_0000, &[]);
-    renderer.clear_depth(&target, 1.0);
+    renderer.clear(0x0000_0000, &[]).expect("clear");
+    renderer.clear_depth(1.0).expect("depth clear");
     let stream = quad(0.0, 0.0, 16.0, 16.0, 0.5, 0x00FF_FFFF);
     let mut state = quad_state((16, 16));
     state.depth = DepthState {
@@ -344,7 +357,7 @@ fn the_depth_function_is_honoured() {
         textures: [None, None, None, None],
         depth_surface: if state_depth(&state) { 1 } else { 0 },
     };
-    renderer.draw(&target, &call).expect("draw");
+    draw_frame(&mut renderer, &target, &call);
     let pixels = target.readback().expect("readback");
     assert_eq!(pixel(&pixels, 16, 8, 8), (0, 0, 0), "NEVER never writes");
 }
@@ -358,7 +371,7 @@ fn a_blended_quad_mixes_with_the_destination() {
     let Some((target, mut renderer)) = setup(8, 8) else {
         return;
     };
-    target.clear(0x00FF_0000, &[]);
+    renderer.clear(0x00FF_0000, &[]).expect("clear");
     let stream = quad(0.0, 0.0, 8.0, 8.0, 0.0, 0x8000_FF00);
     let mut state = quad_state((8, 8));
     state.blend = Some(BlendState {
@@ -378,7 +391,7 @@ fn a_blended_quad_mixes_with_the_destination() {
         textures: [None, None, None, None],
         depth_surface: if state_depth(&state) { 1 } else { 0 },
     };
-    renderer.draw(&target, &call).expect("draw");
+    draw_frame(&mut renderer, &target, &call);
     let pixels = target.readback().expect("readback");
     let blended = pixel(&pixels, 8, 4, 4);
     // 0.5 * (0, 255, 0) + 0.5 * (255, 0, 0) ≈ (128, 128, 0).
@@ -396,7 +409,7 @@ fn the_alpha_test_gates_the_write() {
         return;
     };
     for (alpha, expected) in [(0x00_u32, (0, 0, 0)), (0xFF, (0xFF, 0xFF, 0xFF))] {
-        target.clear(0x0000_0000, &[]);
+        renderer.clear(0x0000_0000, &[]).expect("clear");
         let color = 0x00FF_FFFF | (alpha << 24);
         let stream = quad(0.0, 0.0, 8.0, 8.0, 0.0, color);
         let mut state = quad_state((8, 8));
@@ -416,7 +429,7 @@ fn the_alpha_test_gates_the_write() {
             textures: [None, None, None, None],
             depth_surface: 0,
         };
-        renderer.draw(&target, &call).expect("draw");
+        draw_frame(&mut renderer, &target, &call);
         let pixels = target.readback().expect("readback");
         assert_eq!(
             pixel(&pixels, 8, 4, 4),
@@ -434,7 +447,7 @@ fn pixel_fog_blends_by_depth() {
     let Some((target, mut renderer)) = setup(8, 8) else {
         return;
     };
-    target.clear(0x0000_0000, &[]);
+    renderer.clear(0x0000_0000, &[]).expect("clear");
     let stream = quad(0.0, 0.0, 8.0, 8.0, 0.5, 0x00FF_FFFF);
     let mut state = quad_state((8, 8));
     state.fog = Fog::Pixel(D3DFOG_LINEAR);
@@ -456,7 +469,7 @@ fn pixel_fog_blends_by_depth() {
         textures: [None, None, None, None],
         depth_surface: if state_depth(&state) { 1 } else { 0 },
     };
-    renderer.draw(&target, &call).expect("draw");
+    draw_frame(&mut renderer, &target, &call);
     let pixels = target.readback().expect("readback");
     let fogged = pixel(&pixels, 8, 4, 4);
     // factor = (1 - 0.5) / 1 = 0.5 → 0.5 * white + 0.5 * black.
@@ -472,7 +485,7 @@ fn the_scissor_clips_the_draw() {
     let Some((target, mut renderer)) = setup(16, 8) else {
         return;
     };
-    target.clear(0x0000_0000, &[]);
+    renderer.clear(0x0000_0000, &[]).expect("clear");
     let stream = quad(0.0, 0.0, 16.0, 8.0, 0.0, 0x00FF_FFFF);
     let mut state = quad_state((16, 8));
     state.scissor = Some(crate::gdi32::IRect {
@@ -493,7 +506,7 @@ fn the_scissor_clips_the_draw() {
         textures: [None, None, None, None],
         depth_surface: if state_depth(&state) { 1 } else { 0 },
     };
-    renderer.draw(&target, &call).expect("draw");
+    draw_frame(&mut renderer, &target, &call);
     let pixels = target.readback().expect("readback");
     assert_eq!(pixel(&pixels, 16, 2, 4), (0xFF, 0xFF, 0xFF), "inside");
     assert_eq!(pixel(&pixels, 16, 12, 4), (0, 0, 0), "outside the scissor");
@@ -507,7 +520,6 @@ fn every_generated_shader_compiles() {
     let Some((target, mut renderer)) = setup(8, 8) else {
         return;
     };
-    let device = target.device().device();
     let stream = quad(0.0, 0.0, 8.0, 8.0, 0.0, 0x00FF_FFFF);
     let mut failures = Vec::new();
     for &pre_transformed in &[true, false] {
@@ -558,7 +570,6 @@ fn every_generated_shader_compiles() {
                                 op: D3DBLENDOP_ADD,
                             });
                             let key = state.key();
-                            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                             let layout = if pre_transformed {
                                 vertex_layout()
                             } else {
@@ -576,11 +587,7 @@ fn every_generated_shader_compiles() {
                                 textures: [None, None, None, None],
                                 depth_surface: 1,
                             };
-                            let result = renderer.draw(&target, &call);
-                            if let Some(error) = pollster::block_on(scope.pop()) {
-                                failures.push(format!("{key:?}: {error}"));
-                            }
-                            if let Err(reason) = result {
+                            if let Err(reason) = renderer.draw(&target, &call) {
                                 failures.push(format!("{key:?}: {reason}"));
                             }
                         }
@@ -851,7 +858,7 @@ fn run_pixel_pair(
     let stream = flat_quad(4.0, 0xFFFF_FFFF, uv);
     let mut state = quad_state((4, 4));
     state.pixel_shader = 0x5A5A_5A5A;
-    target.clear(0x0000_0000, &[]);
+    renderer.clear(0x0000_0000, &[]).expect("clear");
     let call = DrawCall {
         key: state.key(),
         vertex_body: None,
@@ -864,7 +871,7 @@ fn run_pixel_pair(
         textures: [None, None, None, None],
         depth_surface: 0,
     };
-    renderer.draw(&target, &call).expect("the draw runs");
+    draw_frame(&mut renderer, &target, &call);
     let pixels = target.readback().expect("readback");
     Some(Pair {
         cpu,
@@ -1085,7 +1092,7 @@ fn the_gpu_alpha_matches_the_interpreter_through_the_alpha_test() {
     // `LESSEQUAL` pins the GPU's alpha to exactly `alpha`: the draw paints at
     // `ALPHAREF == alpha` and stops one count below it (which degenerates at 0).
     for (reference, paints) in [(alpha, true), (alpha.saturating_sub(1), alpha == 0)] {
-        target.clear(0x0000_0000, &[]);
+        renderer.clear(0x0000_0000, &[]).expect("clear");
         let mut state = quad_state((4, 4));
         state.pixel_shader = 0x5A5A_5A5A;
         state.alpha_test = Some(AlphaTest {
@@ -1104,7 +1111,7 @@ fn the_gpu_alpha_matches_the_interpreter_through_the_alpha_test() {
             textures: [None, None, None, None],
             depth_surface: 0,
         };
-        renderer.draw(&target, &call).expect("the draw runs");
+        draw_frame(&mut renderer, &target, &call);
         let pixels = target.readback().expect("readback");
         let painted = pixel(&pixels, 4, 2, 2) != (0, 0, 0);
         assert_eq!(
@@ -1346,7 +1353,7 @@ fn assert_vertex_shader_matches(
         ints: [[0; 4]; VS_INT_CONST_COUNT],
         bools: [false; VS_BOOL_CONST_COUNT],
     };
-    target.clear(0x0000_0000, &[]);
+    renderer.clear(0x0000_0000, &[]).expect("clear");
     let mut state = quad_state((4, 4));
     state.transform = Transform::WorldViewProjection(identity());
     state.vertex_shader = 0x1234_5678;
@@ -1362,7 +1369,7 @@ fn assert_vertex_shader_matches(
         textures: [None, None, None, None],
         depth_surface: 0,
     };
-    renderer.draw(&target, &call).expect("the draw runs");
+    draw_frame(&mut renderer, &target, &call);
     let pixels = target.readback().expect("readback");
     let expected = unpack(cpu.color);
     for (x, y) in [(1, 1), (2, 2), (3, 3)] {
@@ -1466,11 +1473,13 @@ fn identity() -> [f32; 16] {
     matrix
 }
 
-/// Every shader in the test corpus translates to WGSL that `wgpu` accepts.
+/// Every shader in the test corpus translates to a module that both naga and
+/// Metal's own compiler accept.
 ///
-/// The pairwise tests already compile their modules through a pipeline, but a
-/// pipeline reports "no pipeline" rather than the reason; this sweep puts each
-/// module under a `Validation` error scope and reports the real message.
+/// The pairwise tests already compile their modules through a pipeline, which is
+/// the path a guest's draw takes; this sweep reports the translator's message for
+/// each module instead of a draw's "could not encode", so a construct naga or
+/// Metal rejects names itself.
 #[test]
 fn every_translated_shader_in_the_corpus_validates() {
     let Some((target, _renderer)) = setup(4, 4) else {
@@ -1563,14 +1572,21 @@ fn every_translated_shader_in_the_corpus_validates() {
             vertex: (parsed.kind == ShaderKind::Vertex).then_some(body.as_str()),
             pixel: (parsed.kind == ShaderKind::Pixel).then_some(body.as_str()),
         };
-        let source = super::wgsl::source(&key, &vertex_layout(), &programs);
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(name.as_str()),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            failures.push(format!("{name}: {error}"));
+        let source = super::wgsl::source(&key, &vertex_layout(), &programs, true);
+        // WGSL → MSL → Metal's compiler: the two stages a pipeline goes through,
+        // reported separately so a translation failure does not look like a
+        // compile failure.
+        match super::msl::translate(&source) {
+            Ok(translated) => {
+                if let Err(error) = safe_metal::library::Library::from_source(
+                    device,
+                    &translated.source,
+                    &safe_metal::library::CompileOptions::default(),
+                ) {
+                    failures.push(format!("{name}: Metal rejected the MSL: {error}"));
+                }
+            }
+            Err(error) => failures.push(format!("{name}: {error}")),
         }
     }
     assert!(

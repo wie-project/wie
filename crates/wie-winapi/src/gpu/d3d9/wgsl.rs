@@ -37,14 +37,15 @@ use crate::d3d9_render::{
     D3DTA_CURRENT, D3DTA_DIFFUSE, D3DTA_TEXTURE, D3DTOP_SELECTARG1, D3DTOP_SELECTARG2,
 };
 
-/// The `@group(0) @binding(0)` uniform block, as WGSL (see `render.rs` for the
-/// byte layout, which must stay in step with this declaration).
+/// The `@group(0) @binding(0)` uniform block's fixed-function prefix, as WGSL
+/// (see `render.rs` for the byte layout, which must stay in step with this
+/// declaration).
 ///
-/// The constant files live here too: a programmable draw's `c`/`i`/`b` registers
-/// are continuous values, so they ride the uniform block and cost a write, never
-/// a pipeline. They follow the 128-byte fixed-function prefix, which is where
-/// `render::uniform_bytes` puts them.
-pub(crate) const UNIFORMS: &str = "\
+/// A fixed-function draw's block ends here: no shader of its pipeline can read a
+/// constant register, so the struct declares none, and the draw writes 128 bytes
+/// rather than 4 KB. [`uniform_block`] adds the files for a pipeline with a
+/// programmable stage.
+const UNIFORM_PREFIX: &str = "\
 struct Uniforms {
     wvp: mat4x4<f32>,
     target_size: vec2<f32>,
@@ -54,7 +55,14 @@ struct Uniforms {
     // The fixed-function prefix ends at 116 bytes; WGSL rounds the struct up to
     // 128 (its alignment is 16), which is where the constant files start.
     alpha_ref: f32,
-    // vs_c0..255 / ps_c0..31 — the float constant registers.
+";
+
+/// The constant files: a programmable draw's `c`/`i`/`b` registers.
+///
+/// They are continuous values, so they ride the uniform block and cost a write,
+/// never a pipeline. They follow the 128-byte prefix, which is where
+/// `render::uniform_bytes` puts them.
+const UNIFORM_CONSTANTS: &str = "    // vs_c0..255 / ps_c0..31 — the float constant registers.
     vs_c: array<vec4<f32>, 256>,
     ps_c: array<vec4<f32>, 32>,
     // i0..i3 — the integer constant registers (`loops` read them as their spec).
@@ -63,8 +71,10 @@ struct Uniforms {
     // uniform array's element stride must be a multiple of 16 (`render.rs`
     // writes lane `b % 4` of quad `b / 4`).
     vs_b: array<vec4<u32>, 4>,
-};
+";
 
+/// The bindings the block and the four stage slots live at.
+const UNIFORM_BINDINGS: &str = "\
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var t0: texture_2d<f32>;
 @group(0) @binding(2) var t1: texture_2d<f32>;
@@ -75,6 +85,23 @@ struct Uniforms {
 @group(0) @binding(7) var s2: sampler;
 @group(0) @binding(8) var s3: sampler;
 ";
+
+/// The uniform block and its bindings, with the constant files only when
+/// `programmable`.
+///
+/// The struct's size is the uniform buffer's size: `render::uniform_bytes` writes
+/// exactly what this declares, and a shader that indexed a file it does not
+/// declare would fail validation here rather than read past the binding.
+#[must_use]
+pub(crate) fn uniform_block(programmable: bool) -> String {
+    let mut block = String::from(UNIFORM_PREFIX);
+    if programmable {
+        block.push_str(UNIFORM_CONSTANTS);
+    }
+    block.push_str("};\n\n");
+    block.push_str(UNIFORM_BINDINGS);
+    block
+}
 
 /// The translated bodies of the draw's bound programmable stages.
 ///
@@ -90,7 +117,12 @@ pub(crate) struct Programs<'a> {
 
 /// The shader module source for `key`.
 #[must_use]
-pub(crate) fn source(key: &PipelineKey, layout: &VertexLayout, programs: &Programs<'_>) -> String {
+pub(crate) fn source(
+    key: &PipelineKey,
+    layout: &VertexLayout,
+    programs: &Programs<'_>,
+    programmable: bool,
+) -> String {
     let label = if programs.vertex.is_some() || programs.pixel.is_some() {
         "// wie D3D9 programmable pipeline (generated)"
     } else {
@@ -98,7 +130,7 @@ pub(crate) fn source(key: &PipelineKey, layout: &VertexLayout, programs: &Progra
     };
     let mut src = String::from(label);
     src.push('\n');
-    src.push_str(UNIFORMS);
+    src.push_str(&uniform_block(programmable));
     src.push('\n');
     push_io_structs(&mut src, key, layout);
     // The translated bodies call these; a module with two programmable stages
@@ -479,7 +511,7 @@ mod tests {
     /// test, and only the attributes the layout carries.
     #[test]
     fn the_plain_quad_shader_declares_only_what_it_uses() {
-        let source = source(&key(), &layout(true), &Programs::default());
+        let source = source(&key(), &layout(true), &Programs::default(), false);
         assert!(source.contains("fn vs_main"), "{source}");
         assert!(
             source.contains("v.position.x / u.target_size.x"),
@@ -499,7 +531,7 @@ mod tests {
         let mut bare = key();
         bare.has_diffuse = false;
         bare.has_uv = false;
-        let source = source(&bare, &layout(true), &Programs::default());
+        let source = source(&bare, &layout(true), &Programs::default(), false);
         assert!(!source.contains("@location(1) color"), "{source}");
         assert!(!source.contains("@location(2) uv"), "{source}");
         assert!(
@@ -515,7 +547,7 @@ mod tests {
     fn the_transformed_path_uses_the_matrix_and_remaps_depth() {
         let mut k = key();
         k.pre_transformed = false;
-        let source = source(&k, &layout(true), &Programs::default());
+        let source = source(&k, &layout(true), &Programs::default(), false);
         assert!(
             source.contains("u.wvp * vec4<f32>(v.position, 1.0)"),
             "{source}"
@@ -532,7 +564,7 @@ mod tests {
     fn a_textured_stage_samples_once() {
         let mut k = key();
         k.stage = Some(stage_ops());
-        let textured = source(&k, &layout(true), &Programs::default());
+        let textured = source(&k, &layout(true), &Programs::default(), false);
         assert_eq!(textured.matches("textureSample").count(), 1, "{textured}");
         assert!(textured.contains("texel.rgb * diffuse.rgb"), "{textured}");
         assert!(textured.contains("texel.a * diffuse.a"), "{textured}");
@@ -541,7 +573,7 @@ mod tests {
         select.color_op = D3DTOP_SELECTARG1;
         select.color_arg2 = ARG_BLACK;
         k.stage = Some(select);
-        let selected = source(&k, &layout(true), &Programs::default());
+        let selected = source(&k, &layout(true), &Programs::default(), false);
         assert!(selected.contains("let color = texel.rgb;"), "{selected}");
         // The black argument contributes 0.0 on the alpha channel.
         k.stage = Some(StageOps {
@@ -549,7 +581,7 @@ mod tests {
             alpha_arg2: ARG_BLACK,
             ..select
         });
-        let with_black = source(&k, &layout(true), &Programs::default());
+        let with_black = source(&k, &layout(true), &Programs::default(), false);
         assert!(
             with_black.contains("let alpha = texel.a * 0.0;"),
             "{with_black}"
@@ -562,7 +594,7 @@ mod tests {
     fn fog_variants_generate_their_own_stage() {
         let mut pixel = key();
         pixel.fog = Fog::Pixel(D3DFOG_LINEAR);
-        let pixel_source = source(&pixel, &layout(true), &Programs::default());
+        let pixel_source = source(&pixel, &layout(true), &Programs::default(), false);
         assert!(pixel_source.contains("fn fog_factor"), "{pixel_source}");
         assert!(
             pixel_source.contains("mix(u.fog_color.rgb, rgb, fog_factor(in.depth))"),
@@ -571,7 +603,7 @@ mod tests {
 
         let mut vertex = key();
         vertex.fog = Fog::Vertex(D3DFOG_EXP2);
-        let vertex_source = source(&vertex, &layout(true), &Programs::default());
+        let vertex_source = source(&vertex, &layout(true), &Programs::default(), false);
         assert!(!vertex_source.contains("fn fog_factor"), "{vertex_source}");
         assert!(
             vertex_source.contains("out.fog = vertex_fog(depth)"),
@@ -597,7 +629,7 @@ mod tests {
         ] {
             let mut k = key();
             k.alpha_func = Some(func);
-            let source = source(&k, &layout(true), &Programs::default());
+            let source = source(&k, &layout(true), &Programs::default(), false);
             assert!(
                 source.contains(&format!("alpha_byte {needle} u.alpha_ref")),
                 "func {func}: {source}"
@@ -606,13 +638,13 @@ mod tests {
         let mut always = key();
         always.alpha_func = Some(D3DCMP_ALWAYS);
         assert!(
-            !source(&always, &layout(true), &Programs::default()).contains("discard"),
+            !source(&always, &layout(true), &Programs::default(), false).contains("discard"),
             "ALWAYS never discards"
         );
         let mut never = key();
         never.alpha_func = Some(D3DCMP_NEVER);
         assert!(
-            source(&never, &layout(true), &Programs::default()).contains("discard;"),
+            source(&never, &layout(true), &Programs::default(), false).contains("discard;"),
             "NEVER always discards"
         );
     }
@@ -630,8 +662,8 @@ mod tests {
         blended.depth_test = true;
         blended.depth_write = true;
         blended.depth_func = D3DCMP_LESS;
-        let a = source(&key(), &layout(true), &Programs::default());
-        let b = source(&blended, &layout(true), &Programs::default());
+        let a = source(&key(), &layout(true), &Programs::default(), false);
+        let b = source(&blended, &layout(true), &Programs::default(), false);
         assert_eq!(a, b, "blend/depth live in the pipeline state, not the WGSL");
         assert_ne!(key(), blended);
         assert_eq!(DepthState::disabled().func, D3DCMP_ALWAYS);
