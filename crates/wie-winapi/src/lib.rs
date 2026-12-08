@@ -33,6 +33,8 @@ pub mod color;
 pub mod console;
 pub mod crt;
 pub mod ctapi32;
+/// Direct3D 12 and `d3d12core.dll` on `safe-metal` + the DXBC/DXIL front ends.
+pub mod d3d12;
 pub mod d3d9;
 pub mod d3d9_render;
 pub mod d3d9_shader;

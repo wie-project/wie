@@ -284,6 +284,15 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // D3D12 / D3D12CORE — device, queues, descriptor heaps, pipelines and
+    // command lists on safe-metal (Tier 5). Its `ID3D12*` vtable slots arrive
+    // here too, because `fake_va` routes the whole extended-COM D3D12 window to
+    // `"d3d12.dll"`.
+    if (library.eq_ignore_ascii_case("d3d12.dll") || library.eq_ignore_ascii_case("d3d12core.dll"))
+        && let Some(r) = crate::d3d12::dispatch_d3d12(ctx, name)?
+    {
+        return Ok(r);
+    }
     // DXGI — adapter/output/swapchain COM layer backed by safe-metal (Tier 4).
     if library.eq_ignore_ascii_case("dxgi.dll")
         && let Some(r) = crate::dxgi::dispatch_dxgi(ctx, name)?

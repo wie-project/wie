@@ -171,6 +171,8 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "winegstreamer.dll"
             | "vulkan-1.dll"
             | "winevulkan.dll"
+            | "d3d12.dll"
+            | "d3d12core.dll"
     ) || lower.starts_with("d3dcompiler_")
         || lower.starts_with("xaudio2_")
         || lower.starts_with("x3daudio")
@@ -418,6 +420,8 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "mfplat.dll" | "mf.dll" | "mfreadwrite.dll" | "mfplay.dll" | "evr.dll" | "dxva2.dll"
         | "winedmo.dll" | "winegstreamer.dll" => crate::mf::EXPORTS.contains(&n),
         "vulkan-1.dll" | "winevulkan.dll" => crate::vulkan::EXPORTS.contains(&n),
+        "d3d12.dll" => crate::d3d12::EXPORTS.contains(&n),
+        "d3d12core.dll" => crate::d3d12::CORE_EXPORTS.contains(&n),
         lib if crate::winrt::is_winrt_library(lib) => crate::winrt::is_export(lib, n),
         _ => false,
     }
@@ -474,6 +478,8 @@ pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
     ("xaudio2_9.dll", crate::xaudio2::EXPORTS),
     ("mfplat.dll", crate::mf::EXPORTS),
     ("vulkan-1.dll", crate::vulkan::EXPORTS),
+    ("d3d12.dll", crate::d3d12::EXPORTS),
+    ("d3d12core.dll", crate::d3d12::CORE_EXPORTS),
 ];
 
 #[cfg(test)]
