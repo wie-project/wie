@@ -60,6 +60,31 @@ rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, feature
 # Mozilla's root store, as `TrustAnchor`s. Data only, no build script.
 webpki-roots = "1"
 
+# Container demuxing and audio decoding for the Media Foundation source reader
+# (`src/mf/source.rs`). Pure Rust on both sides, so the host keeps its
+# no-C-dependency property (`cargo tree --workspace -i cc` stays empty), and the
+# feature list is closed on purpose: exactly the containers and codecs
+# `source.rs` claims to read. `default-features = false` drops the SIMD tiers
+# (which pull `rustfft` for vorbis) and `mkv`, which no MF reader here exposes.
+symphonia = { version = "0.6", default-features = false, features = [
+    "aac",
+    "adpcm",
+    "flac",
+    "id3v2",
+    "isomp4",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
+# H.264 decoding for MP4 video tracks (`src/mf/h264.rs`). `default-features`
+# off drops `asm`, which forwards to the one crate in this ecosystem that is not
+# `forbid(unsafe_code)`; the portable Rust SIMD path is what WIE builds.
+rusty_h264-decoder = { version = "0.17", default-features = false, features = [
+    "std",
+] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The GPU a guest renderer draws into (`src/gpu`): the process-wide Metal device
 # and the offscreen render targets. Target-gated because safe-metal is empty
