@@ -7,19 +7,23 @@
 //! machine/user strings; package enumeration (`EnumerateSecurityPackagesW/A`,
 //! `QuerySecurityPackageInfoW/A`) exposes `Schannel`, `Negotiate`, and `NTLM`
 //! in guest-heap `SecPkgInfo` buffers; credential/context handles are tracked
-//! in [`Secur32State`] and wire-level handshake calls fail cleanly with
-//! `SEC_E_UNSUPPORTED_FUNCTION` rather than faking a TLS handshake.
+//! in [`Secur32State`], and the authentication calls are real: the NTLM and
+//! Kerberos protocol engines live in [`crate::auth_packages`], so
+//! `InitializeSecurityContext` / `AcceptSecurityContext` run an NTLMv2 or
+//! Kerberos AP-REQ/AP-REP exchange end to end, and `QueryContextAttributes`
+//! answers with the resulting identity. Schannel's TLS handshake is still
+//! `SEC_E_UNSUPPORTED_FUNCTION` — that is a different provider, not a fake.
 
 use ahash::{HashMap, HashMapExt};
 use anyhow::Result;
 
+use crate::auth_packages::sspi;
+use crate::auth_packages::sspi::{Credential, SecurityContext};
 use crate::guest_memory::{read_u32, write_u16, write_u32, write_u64};
 use crate::kernel32::low_u32;
-use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
 const SEC_E_OK: u64 = 0;
-const SEC_E_INVALID_HANDLE: u64 = 0x8009_0301;
 const SEC_E_UNSUPPORTED_FUNCTION: u64 = 0x8009_0302;
 const SEC_E_SECPKG_NOT_FOUND: u64 = 0x8009_0305;
 const ERROR_MORE_DATA: u32 = 234;
@@ -30,10 +34,15 @@ const FIRST_SEC_HANDLE: u64 = 0x5300_0001;
 const SEC_PKG_INFO_SIZE: u64 = 0x20;
 
 /// Handle table for `secur32.dll` / `sspicli.dll` / `schannel.dll`.
+///
+/// Credentials and contexts are keyed by the handle the guest holds; the records
+/// themselves are the authentication packages' objects
+/// ([`Credential`] / [`Context`]), because the protocol state behind a handle is
+/// what the next call has to continue from.
 #[derive(Debug)]
 pub struct Secur32State {
-    creds: HashMap<u64, ()>,
-    ctxts: HashMap<u64, ()>,
+    creds: HashMap<u64, Credential>,
+    ctxts: HashMap<u64, SecurityContext>,
     next_handle: u64,
 }
 
@@ -48,26 +57,53 @@ impl Default for Secur32State {
 }
 
 impl Secur32State {
-    fn alloc_cred(&mut self) -> u64 {
-        let h = self.next_handle;
-        self.next_handle = h.saturating_add(1);
-        self.creds.insert(h, ());
-        h
+    /// Store a credential handle and return it.
+    pub(crate) fn alloc_credential(&mut self, credential: Credential) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = handle.saturating_add(1);
+        self.creds.insert(handle, credential);
+        handle
     }
 
-    fn free_cred(&mut self, h: u64) -> bool {
-        self.creds.remove(&h).is_some()
+    /// The credential behind `handle`.
+    pub(crate) fn credential(&self, handle: u64) -> Option<&Credential> {
+        self.creds.get(&handle)
     }
 
-    fn free_ctxt(&mut self, h: u64) -> bool {
-        self.ctxts.remove(&h).is_some()
+    /// Release a credential handle; `false` if it was not live.
+    pub(crate) fn free_cred(&mut self, handle: u64) -> bool {
+        self.creds.remove(&handle).is_some()
+    }
+
+    /// Store a security context and return its handle.
+    pub(crate) fn alloc_context(&mut self, context: SecurityContext) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = handle.saturating_add(1);
+        self.ctxts.insert(handle, context);
+        handle
+    }
+
+    /// Remove a context so the next call can continue it (the state machine is
+    /// owned by value, and a continued context is a *move*, not an edit).
+    pub(crate) fn take_context(&mut self, handle: u64) -> Option<SecurityContext> {
+        self.ctxts.remove(&handle)
+    }
+
+    /// A copy of the context for a read-only answer (`QueryContextAttributes`).
+    pub(crate) fn context_clone(&self, handle: u64) -> Option<SecurityContext> {
+        self.ctxts.get(&handle).cloned()
+    }
+
+    /// Release a context handle; `false` if it was not live.
+    pub(crate) fn free_ctxt(&mut self, handle: u64) -> bool {
+        self.ctxts.remove(&handle).is_some()
     }
 }
 
 crate::soft_dispatch::soft_exports! {
-    ("acceptsecuritycontext", handle_sec_unsupported),
-    ("acquirecredentialshandlea", handle_acquire_credentials_handle),
-    ("acquirecredentialshandlew", handle_acquire_credentials_handle),
+    ("acceptsecuritycontext", sspi::handle_accept_security_context),
+    ("acquirecredentialshandlea", sspi::handle_acquire_credentials_handle),
+    ("acquirecredentialshandlew", sspi::handle_acquire_credentials_handle),
     ("applycontroltoken", handle_sec_ok),
     ("completeauthtoken", handle_sec_ok),
     ("decryptmessage", handle_sec_unsupported),
@@ -82,8 +118,8 @@ crate::soft_dispatch::soft_exports! {
     ("getusernameexa", handle_get_user_name_ex_a),
     ("getusernameexw", handle_get_user_name_ex_w),
     ("impersonatesecuritycontext", handle_sec_ok),
-    ("initializesecuritycontexta", handle_sec_unsupported),
-    ("initializesecuritycontextw", handle_sec_unsupported),
+    ("initializesecuritycontexta", sspi::handle_initialize_security_context),
+    ("initializesecuritycontextw", sspi::handle_initialize_security_context),
     ("initsecurityinterfacea", handle_init_security_interface),
     ("initsecurityinterfacew", handle_init_security_interface),
     ("lsacallauthenticationpackage", handle_lsa_unsupported),
@@ -94,8 +130,8 @@ crate::soft_dispatch::soft_exports! {
     ("lsalookupauthenticationpackage", handle_lsa_lookup_package),
     ("lsaregisterlogonprocess", handle_lsa_connect_untrusted),
     ("makesignature", handle_sec_unsupported),
-    ("querycontextattributesa", handle_sec_unsupported),
-    ("querycontextattributesw", handle_sec_unsupported),
+    ("querycontextattributesa", sspi::handle_query_context_attributes),
+    ("querycontextattributesw", sspi::handle_query_context_attributes),
     ("querysecuritypackageinfoa", handle_query_security_package_info_a),
     ("querysecuritypackageinfow", handle_query_security_package_info_w),
     ("revertsecuritycontext", handle_sec_ok),
@@ -365,26 +401,6 @@ fn handle_query_security_package_info_a(
     };
     let buf = write_pkg_infos(ctx, false, &[*pkg])?;
     write_u64(&mut *ctx.engine, out_ptr, buf)?;
-    ctx.finish(SEC_E_OK)
-}
-
-/// `SECURITY_STATUS AcquireCredentialsHandleW/A(...)` — allocates a live
-/// credential handle pair so callers can proceed to `InitializeSecurityContext`
-/// and cleanly handle its result.
-fn handle_acquire_credentials_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    // phCredential is the 8th argument (index 7); ptsExpiry is 9th (index 8).
-    let ph_cred = arg(&mut *ctx.engine, 7)?;
-    let pts_expiry = arg(&mut *ctx.engine, 8)?;
-    if ph_cred == 0 {
-        return ctx.finish(SEC_E_INVALID_HANDLE);
-    }
-    let handle = ctx.state.secur32().alloc_cred();
-    let engine = &mut *ctx.engine;
-    write_u64(engine, ph_cred, handle)?;
-    write_u64(engine, ph_cred + 8, handle)?;
-    if pts_expiry != 0 {
-        write_u64(engine, pts_expiry, u64::MAX)?;
-    }
     ctx.finish(SEC_E_OK)
 }
 
