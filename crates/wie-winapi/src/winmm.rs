@@ -430,6 +430,8 @@ impl WinmmState {
 }
 
 crate::soft_dispatch::soft_exports! {
+    ("closedriver", handle_driver_noop),
+    ("defdriverproc", handle_def_driver_proc),
     ("midioutgetdevcapsa", handle_midi_no_driver),
     ("midioutgeterrortexta", handle_midi_out_get_error_text_a),
     ("midioutprepareheader", handle_midi_no_driver),
@@ -444,6 +446,8 @@ crate::soft_dispatch::soft_exports! {
     ("midistreamproperty", handle_midi_no_driver),
     ("midistreamrestart", handle_midi_no_driver),
     ("midistreamstop", handle_midi_no_driver),
+    ("opendriver", handle_driver_noop),
+    ("senddrivermessage", handle_driver_noop),
     ("timebeginperiod", handle_time_begin_end_period),
     ("timeendperiod", handle_time_begin_end_period),
     ("timekillevent", handle_time_kill_event),
@@ -965,4 +969,20 @@ pub fn handle_time_begin_end_period(ctx: &mut HandlerContext<'_>) -> Result<WinA
         state.winmm().min_period_ms = 0;
     }
     ctx.finish(TIMERR_NOERROR)
+}
+
+/// Handles `WINMM.dll!OpenDriver`, `CloseDriver`, and `SendDriverMessage` —
+/// no installable multimedia drivers are registered, so return 0 (`NULL` /
+/// unhandled per Win32 spec).
+pub fn handle_driver_noop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
+/// Handles `WINMM.dll!DefDriverProc(dwDriverId, hdrvr, msg, lParam1, lParam2)` —
+/// returns `DRV_OK` (1) for standard lifecycle messages (`DRV_LOAD`..=`DRV_FREE`)
+/// and 0 for all other messages.
+pub fn handle_def_driver_proc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let msg = ctx.engine.read_r8()? & 0xffff_ffff;
+    let ret = u64::from(matches!(msg, 1 | 2 | 5 | 6));
+    ctx.finish(ret)
 }
