@@ -268,15 +268,18 @@ pub(crate) const COLOR_GRAYTEXT: u32 = 17;
 pub(crate) const COLOR_BTNTEXT: u32 = 18;
 pub(crate) const COLOR_BTNHIGHLIGHT: u32 = 20;
 pub(crate) const COLOR_3DDKSHADOW: u32 = 21;
+pub(crate) const COLOR_3DLIGHT: u32 = 22;
 pub(crate) const COLOR_INFOBK: u32 = 24;
 
 pub mod accel;
 mod charfmt;
 pub mod controls;
 pub mod dc;
+pub mod dde;
 pub mod dialog;
 pub mod display;
 pub mod dragdrop;
+pub mod draw;
 mod enum_caret;
 pub mod input;
 pub mod lang;
@@ -292,9 +295,11 @@ pub mod wm;
 pub use accel::*;
 pub use controls::*;
 pub use dc::*;
+pub use dde::*;
 pub use dialog::*;
 pub use display::*;
 pub use dragdrop::*;
+pub use draw::*;
 pub use input::*;
 pub use lang::*;
 pub use menu::*;
@@ -926,8 +931,8 @@ pub(crate) fn is_known_window(state: &mut WinApiState, handle: u64) -> bool {
 /// `dispatch_table::census_tests` proves every row here has a dispatch arm.
 ///
 /// Not table-driven: `dispatch_user32_extra` delegates to the `enum_caret`,
-/// `clipboard` and `raw_input` sub-dispatchers before its own arms, so those
-/// arms are only part of the accepted set.
+/// `clipboard`, `raw_input` and `dde` sub-dispatchers before its own arms, so
+/// those arms are only part of the accepted set.
 pub(crate) const EXPORTS: &[&str] = &[
     "attachthreadinput",
     "bringwindowtotop",
@@ -943,11 +948,28 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createcaret",
     "createiconfromresource",
     "createiconindirect",
+    "ddeclienttransaction",
+    "ddecmpstringhandles",
+    "ddeconnect",
+    "ddecreatedatahandle",
+    "ddecreatestringhandlea",
+    "ddecreatestringhandlew",
+    "ddedisconnect",
+    "ddefreedatahandle",
+    "ddefreestringhandle",
+    "ddegetlasterror",
+    "ddeinitializea",
+    "ddeinitializew",
+    "ddenameservice",
+    "ddequerystringa",
+    "ddequerystringw",
+    "ddeuninitialize",
     "defrawinputproc",
     "destroycaret",
     "dialogboxindirectparama",
     "dialogboxindirectparamw",
     "dialogboxparamw",
+    "drawedge",
     "drawicona",
     "drawiconex",
     "drawiconw",
@@ -975,11 +997,14 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getrawinputdeviceinfow",
     "getrawinputdevicelist",
     "getregisteredrawinputdevices",
+    "getsubmenu",
     "getupdaterect",
     "getwindowinfo",
     "getwindowlonga",
     "getwindowlongw",
     "hidecaret",
+    "insertmenuitema",
+    "insertmenuitemw",
     "intersectrect",
     "isdlgbuttonchecked",
     "iswindowunicode",
@@ -1011,6 +1036,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "systemparametersinfoa",
     "systemparametersinfow",
     "tounicode",
+    "trackpopupmenuex",
     "unionrect",
     "unregisterdevicenotification",
     "unregisteruserapihook",
@@ -1038,6 +1064,9 @@ pub fn dispatch_user32_extra(
     if let Some(result) = raw_input::dispatch_raw_input(ctx, name)? {
         return Ok(Some(result));
     }
+    if let Some(result) = dde::dispatch_dde(ctx, name)? {
+        return Ok(Some(result));
+    }
     let lowercase_name = name.to_ascii_lowercase();
     match lowercase_name.as_str() {
         "attachthreadinput" => Ok(Some(stubs::handle_attach_thread_input(ctx)?)),
@@ -1050,6 +1079,7 @@ pub fn dispatch_user32_extra(
         "createiconindirect" => Ok(Some(stubs::handle_create_icon_indirect(ctx)?)),
         "dialogboxindirectparama" => Ok(Some(dialog::handle_dialog_box_indirect_param_a(ctx)?)),
         "dialogboxindirectparamw" => Ok(Some(dialog::handle_dialog_box_indirect_param_w(ctx)?)),
+        "drawedge" => Ok(Some(draw::handle_draw_edge(ctx)?)),
         "enumdisplaysettingsa" => Ok(Some(stubs::handle_enum_display_settings_a(ctx)?)),
         "enumdisplaysettingsw" => Ok(Some(stubs::handle_enum_display_settings_w(ctx)?)),
         "flashwindowex" => Ok(Some(stubs::handle_flash_window_ex(ctx)?)),
@@ -1070,10 +1100,13 @@ pub fn dispatch_user32_extra(
         "getmessagetime" => Ok(Some(stubs::handle_get_message_time(ctx)?)),
         "getpropa" => Ok(Some(stubs::handle_get_prop_a(ctx)?)),
         "getpropw" => Ok(Some(stubs::handle_get_prop_w(ctx)?)),
+        "getsubmenu" => Ok(Some(menu::handle_get_sub_menu(ctx)?)),
         "getupdaterect" => Ok(Some(stubs::handle_get_update_rect(ctx)?)),
         "getwindowinfo" => Ok(Some(window::handle_get_window_info(ctx)?)),
         "getwindowlonga" => Ok(Some(stubs::handle_get_window_long_a(ctx)?)),
         "getwindowlongw" => Ok(Some(stubs::handle_get_window_long_w(ctx)?)),
+        "insertmenuitema" => Ok(Some(menu::handle_insert_menu_item_a(ctx)?)),
+        "insertmenuitemw" => Ok(Some(menu::handle_insert_menu_item_w(ctx)?)),
         "intersectrect" => Ok(Some(stubs::handle_intersect_rect(ctx)?)),
         "isdlgbuttonchecked" => Ok(Some(dialog::handle_is_dlg_button_checked(ctx)?)),
         "iswindowunicode" => Ok(Some(window::handle_is_window_unicode(ctx)?)),
@@ -1101,6 +1134,7 @@ pub fn dispatch_user32_extra(
         "systemparametersinfoa" => Ok(Some(stubs::handle_system_parameters_info_a(ctx)?)),
         "systemparametersinfow" => Ok(Some(stubs::handle_system_parameters_info_w(ctx)?)),
         "tounicode" => Ok(Some(stubs::handle_to_unicode(ctx)?)),
+        "trackpopupmenuex" => Ok(Some(menu::handle_track_popup_menu_ex(ctx)?)),
         "unionrect" => Ok(Some(rect::handle_union_rect(ctx)?)),
         "unregisterdevicenotification" => {
             Ok(Some(stubs::handle_unregister_device_notification(ctx)?))
