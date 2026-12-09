@@ -36,10 +36,12 @@
 //!   zero byte count instead; real apps that loop on `read > 0` are unaffected.
 //! * `InternetQueryOptionW/A` always fails with `ERROR_INVALID_PARAMETER` — no
 //!   option data is faked.
-//! * `FtpGetFile`/`FtpPutFile`/`FtpFindFirstFile` are not implemented: they
-//!   write or enumerate *guest* files, which needs the kernel32 file table, not
-//!   a network. `FtpOpenFile` + `InternetReadFile`/`InternetWriteFile` is the
-//!   supported download and upload path.
+//! * `FtpGetFile`/`FtpPutFile` move a whole file between the server and the
+//!   guest filesystem (bottle volume or session-virtual file, the same routing
+//!   `CopyFile` uses). Both always transfer in binary: the session is fixed to
+//!   `TYPE I`, so `FTP_TRANSFER_TYPE_ASCII` does not rewrite line endings.
+//! * `FtpFindFirstFile` is not implemented: it enumerates into a
+//!   `WIN32_FIND_DATA` the guest walks with `InternetFindNextFile`.
 use ahash::HashMapExt;
 use anyhow::{Context, Result};
 
@@ -47,7 +49,10 @@ use crate::capability::LastErrorAccess;
 use crate::ftp_client::FtpSession;
 use crate::guest_memory::write_u32;
 use crate::http_client::{self, Proxy, ProxyEndpoint};
-use crate::kernel32::{low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu};
+use crate::kernel32::{
+    guest_path_exists, low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu,
+    resolve_full_windows_path, resolve_guest_file_bytes, write_guest_file_bytes,
+};
 use crate::state::handle_newtype;
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
@@ -77,6 +82,9 @@ const GENERIC_READ: u32 = 0x8000_0000;
 // Error codes (winerror.h / wininet.h).
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_INTERNET_CANNOT_CONNECT: u32 = 12029;
 const ERROR_INTERNET_TIMEOUT: u32 = 12002;
 const ERROR_INTERNET_INVALID_URL: u32 = 12005;
@@ -290,6 +298,10 @@ pub(crate) const WININET_EXPORTS: &[(&str, ExportHandler)] = &[
     // FTP.
     ("ftpopenfilew", handle_ftp_open_file_w),
     ("ftpopenfilea", handle_ftp_open_file_a),
+    ("ftpgetfilew", handle_ftp_get_file_w),
+    ("ftpgetfilea", handle_ftp_get_file_a),
+    ("ftpputfilew", handle_ftp_put_file_w),
+    ("ftpputfilea", handle_ftp_put_file_a),
     ("ftpsetcurrentdirectoryw", handle_ftp_set_current_directory_w),
     ("ftpsetcurrentdirectorya", handle_ftp_set_current_directory_a),
     ("ftpgetcurrentdirectoryw", handle_ftp_get_current_directory_w),
@@ -1463,6 +1475,100 @@ fn handle_ftp_open_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     handle_ftp_open_file(ctx, StringEncoding::Ansi)
 }
 
+/// Shared body of `FtpGetFileW/A`: `RETR` the remote file into a guest file.
+///
+/// `fFailIfExists` is checked before the transfer, so a refused call never
+/// touches the network. `dwFlagsAndAttributes` and `dwFlags` (transfer type,
+/// caching) are accepted: the transfer is always binary.
+fn handle_ftp_get_file(
+    ctx: &mut HandlerContext<'_>,
+    encoding: StringEncoding,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let connection = ConnectionHandle::from(engine.read_rcx()?);
+    let remote_va = engine.read_rdx()?;
+    let local_va = engine.read_r8()?;
+    let fail_if_exists = low_u32(engine.read_r9()?, "FtpGetFile fFailIfExists")? != 0;
+    let remote = encoding.read_string(engine, remote_va, MAX_URL_LEN)?;
+    let local = encoding.read_string(engine, local_va, MAX_URL_LEN)?;
+    if remote.is_empty() || local.is_empty() {
+        return finish_false(engine, state, ERROR_INVALID_PARAMETER);
+    }
+    state.file_io.sync_volumes();
+    let full_local = resolve_full_windows_path(&state.file_io.cwd_utf8(), &local);
+    if fail_if_exists && guest_path_exists(state, &full_local) {
+        return finish_false(engine, state, ERROR_FILE_EXISTS);
+    }
+    match with_ftp_session(state, connection, |session| session.retrieve(&remote)) {
+        Ok(body) => {
+            if write_guest_file_bytes(state, full_local, body) {
+                state.process.last_error = 0;
+                finish(engine, 1)
+            } else {
+                finish_false(engine, state, ERROR_PATH_NOT_FOUND)
+            }
+        }
+        Err(code) => finish_false(engine, state, code),
+    }
+}
+
+/// `BOOL FtpGetFileW(HINTERNET hConnect, LPCWSTR lpszRemoteFile, LPCWSTR lpszNewFile,
+///                   BOOL fFailIfExists, DWORD dwFlagsAndAttributes, DWORD dwFlags,
+///                   DWORD_PTR dwContext)`
+fn handle_ftp_get_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_ftp_get_file(ctx, StringEncoding::Wide)
+}
+
+/// `BOOL FtpGetFileA(...)` — ANSI variant.
+fn handle_ftp_get_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_ftp_get_file(ctx, StringEncoding::Ansi)
+}
+
+/// Shared body of `FtpPutFileW/A`: `STOR` a guest file to the server.
+///
+/// The local file resolves exactly as `CreateFile` would see it (main module,
+/// host mounts, virtual files, bottle volumes). `dwFlags` is accepted: the
+/// transfer is always binary.
+fn handle_ftp_put_file(
+    ctx: &mut HandlerContext<'_>,
+    encoding: StringEncoding,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let connection = ConnectionHandle::from(engine.read_rcx()?);
+    let local_va = engine.read_rdx()?;
+    let remote_va = engine.read_r8()?;
+    let local = encoding.read_string(engine, local_va, MAX_URL_LEN)?;
+    let remote = encoding.read_string(engine, remote_va, MAX_URL_LEN)?;
+    if remote.is_empty() || local.is_empty() {
+        return finish_false(engine, state, ERROR_INVALID_PARAMETER);
+    }
+    state.file_io.sync_volumes();
+    let full_local = resolve_full_windows_path(&state.file_io.cwd_utf8(), &local);
+    let Ok(bytes) = resolve_guest_file_bytes(state, &full_local) else {
+        return finish_false(engine, state, ERROR_FILE_NOT_FOUND);
+    };
+    match with_ftp_session(state, connection, |session| session.store(&remote, &bytes)) {
+        Ok(()) => {
+            state.process.last_error = 0;
+            finish(engine, 1)
+        }
+        Err(code) => finish_false(engine, state, code),
+    }
+}
+
+/// `BOOL FtpPutFileW(HINTERNET hConnect, LPCWSTR lpszLocalFile, LPCWSTR lpszNewRemoteFile,
+///                   DWORD dwFlags, DWORD_PTR dwContext)`
+fn handle_ftp_put_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_ftp_put_file(ctx, StringEncoding::Wide)
+}
+
+/// `BOOL FtpPutFileA(...)` — ANSI variant.
+fn handle_ftp_put_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_ftp_put_file(ctx, StringEncoding::Ansi)
+}
+
 #[cfg(test)]
 mod tests {
     //! `wininet.dll` handler tests: the HTTP round trip against a canned
@@ -1776,6 +1882,183 @@ mod tests {
         assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
     }
 
+    /// A one-connection loopback FTP server: anonymous login, `PASV`, and a
+    /// single remote file. `RETR` serves `remote_body`; every `STOR` payload is
+    /// sent down the returned channel. The thread ends when the control
+    /// connection closes.
+    fn ftp_server(remote_body: &'static [u8]) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind control");
+        let port = listener.local_addr().expect("control addr").port();
+        let (stored_tx, stored_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((control, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = control.try_clone().expect("clone control");
+            let mut reader = BufReader::new(control);
+            let mut data_listener = None;
+            drop(writer.write_all(b"220 wie test ftp\r\n"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                let verb = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let reply: &[u8] = match verb.as_str() {
+                    "USER" | "PASS" => b"230 logged in\r\n",
+                    "PASV" => {
+                        let data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind data");
+                        let data_port = data.local_addr().expect("data addr").port();
+                        data_listener = Some(data);
+                        let text = format!(
+                            "227 Entering Passive Mode (127,0,0,1,{},{})\r\n",
+                            data_port >> 8,
+                            data_port & 0xFF
+                        );
+                        drop(writer.write_all(text.as_bytes()));
+                        line.clear();
+                        continue;
+                    }
+                    "RETR" | "STOR" => {
+                        let (mut data, _) = data_listener
+                            .take()
+                            .expect("PASV before transfer")
+                            .accept()
+                            .expect("data accept");
+                        drop(writer.write_all(b"150 opening data connection\r\n"));
+                        if verb == "RETR" {
+                            drop(data.write_all(remote_body));
+                        } else {
+                            let mut stored = Vec::new();
+                            drop(data.read_to_end(&mut stored));
+                            drop(stored_tx.send(stored));
+                        }
+                        drop(data);
+                        b"226 transfer complete\r\n"
+                    }
+                    "QUIT" => b"221 bye\r\n",
+                    _ => b"200 ok\r\n",
+                };
+                drop(writer.write_all(reply));
+                line.clear();
+            }
+        });
+        (port, stored_rx)
+    }
+
+    /// `InternetConnectW(session, "127.0.0.1", port, NULL, NULL, FTP, 0, 0)`.
+    fn connect_ftp(engine: &mut IcedCpu, state: &mut WinApiState, session: u64, port: u16) -> u64 {
+        write_wide(engine, WIDE_ALT, "127.0.0.1");
+        write_args(engine, [session, WIDE_ALT, u64::from(port), 0]);
+        write_stack_args(engine, &[0, u64::from(INTERNET_SERVICE_FTP), 0, 0]);
+        let connection = dispatch(engine, state, "internetconnectw");
+        assert_ne!(connection, 0, "InternetConnect must yield a handle");
+        connection
+    }
+
+    /// A temp bottle with `drive_c`, wired into both `bottle_root` and
+    /// `volumes` (`sync_volumes` copies the former over the latter).
+    fn ftp_bottle(state: &mut WinApiState, tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("wie-ftp-{tag}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(root.join("drive_c")).expect("create bottle");
+        state.file_io.bottle_root = Some(root.clone());
+        state.file_io.volumes = crate::vfs::VolumeConfig {
+            bottle_root: Some(root.clone()),
+            drive_d_root: None,
+        };
+        root
+    }
+
+    /// Guest scratch for the third string argument.
+    const WIDE_LOCAL: u64 = 0x8_3000;
+
+    #[test]
+    fn test_ftp_get_file_writes_the_guest_file() {
+        let (port, _stored) = ftp_server(b"remote payload");
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let root = ftp_bottle(&mut state, "get");
+        let session = open_session(&mut engine, &mut state);
+        let connection = connect_ftp(&mut engine, &mut state, session, port);
+        write_wide(&mut engine, WIDE, "pub/file.bin");
+        write_wide(&mut engine, WIDE_LOCAL, r"C:\fetched.bin");
+        write_args(&mut engine, [connection, WIDE, WIDE_LOCAL, 0]);
+        write_stack_args(&mut engine, &[0, 0, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "ftpgetfilew"), 1);
+        assert_eq!(state.process.last_error, 0);
+        assert_eq!(
+            std::fs::read(root.join("drive_c").join("fetched.bin")).expect("read fetched"),
+            b"remote payload".to_vec()
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn test_ftp_get_file_fail_if_exists_refuses_before_dialing() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let root = ftp_bottle(&mut state, "get-exists");
+        std::fs::write(root.join("drive_c").join("kept.bin"), b"old").expect("seed target");
+        let session = open_session(&mut engine, &mut state);
+        // Port 1 has no listener: reaching the network would fail differently.
+        let connection = connect_ftp(&mut engine, &mut state, session, 1);
+        write_wide(&mut engine, WIDE, "file.bin");
+        write_wide(&mut engine, WIDE_LOCAL, r"C:\kept.bin");
+        write_args(&mut engine, [connection, WIDE, WIDE_LOCAL, 1]);
+        write_stack_args(&mut engine, &[0, 0, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "ftpgetfilew"), 0);
+        assert_eq!(state.process.last_error, ERROR_FILE_EXISTS);
+        assert_eq!(
+            std::fs::read(root.join("drive_c").join("kept.bin")).expect("read target"),
+            b"old".to_vec()
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn test_ftp_put_file_uploads_the_guest_file() {
+        let (port, stored) = ftp_server(b"");
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let root = ftp_bottle(&mut state, "put");
+        std::fs::write(root.join("drive_c").join("upload.bin"), b"local payload")
+            .expect("seed source");
+        let session = open_session(&mut engine, &mut state);
+        let connection = connect_ftp(&mut engine, &mut state, session, port);
+        write_wide(&mut engine, WIDE_LOCAL, r"C:\upload.bin");
+        write_wide(&mut engine, WIDE, "incoming/upload.bin");
+        write_args(&mut engine, [connection, WIDE_LOCAL, WIDE, 0]);
+        write_stack_args(&mut engine, &[0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "ftpputfilew"), 1);
+        assert_eq!(state.process.last_error, 0);
+        assert_eq!(
+            stored
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("server received STOR"),
+            b"local payload".to_vec()
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn test_ftp_put_file_reports_a_missing_local_file() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let root = ftp_bottle(&mut state, "put-missing");
+        let session = open_session(&mut engine, &mut state);
+        let connection = connect_ftp(&mut engine, &mut state, session, 1);
+        write_wide(&mut engine, WIDE_LOCAL, r"C:\absent.bin");
+        write_wide(&mut engine, WIDE, "absent.bin");
+        write_args(&mut engine, [connection, WIDE_LOCAL, WIDE, 0]);
+        write_stack_args(&mut engine, &[0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "ftpputfilew"), 0);
+        assert_eq!(state.process.last_error, ERROR_FILE_NOT_FOUND);
+        drop(std::fs::remove_dir_all(&root));
+    }
+
     #[test]
     fn test_census_lists_the_new_exports() {
         for name in [
@@ -1788,6 +2071,10 @@ mod tests {
             "ftprenamefilew",
             "ftpgetfilesize",
             "ftpcommandw",
+            "ftpgetfilew",
+            "ftpgetfilea",
+            "ftpputfilew",
+            "ftpputfilea",
             "internetwritefile",
             "internetquerydataavailable",
         ] {
