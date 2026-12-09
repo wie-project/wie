@@ -15,6 +15,7 @@ use crate::memory::RuntimeMemoryLayout;
 use crate::mt_runtime::{LockWaitStats, OrderedState, ProcessConfig, lock_wait};
 use crate::trace::EntryTraceTermination;
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +24,50 @@ use wie_winapi::port::{
     HandlerContext, HostParkReason, WinApiControlSignal, WinApiId, WinApiState, resolve_cs_queue,
     resolve_wait_target, sleep_park_duration,
 };
+
+/// Engine-only `KERNEL32` VA calls that skip the `shared_winapi` mutex.
+#[derive(Debug, Clone, Copy)]
+enum VaFastOp {
+    /// `VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)`.
+    Alloc,
+    /// `VirtualFree(lpAddress, dwSize, dwFreeType)`.
+    Free,
+    /// `VirtualProtect(lpAddress, dwSize, flNewProtect, lpflOldProtect)`.
+    Protect,
+}
+
+/// One lock-free fast-path stop that ran without `shared_winapi`.
+///
+/// The delegate journals, charges and times it exactly as it would a stop that
+/// went through [`QuantumHooks::dispatch`], so bypassing the mutex does not
+/// change the run summary or the `max_api` accounting.
+pub(crate) struct FastStop<'a> {
+    /// Resolved `(library, name, traits)` of the stop.
+    pub(crate) resolved: &'a ResolvedFakeApi,
+    /// Per-quantum API index (journal ordering).
+    pub(crate) api_index: usize,
+    /// Fake-VA address the guest stopped at.
+    pub(crate) hook_address: u64,
+    /// Value written into RAX by the fast path.
+    pub(crate) return_value: u64,
+    /// Guest return address popped off the stack for that write.
+    pub(crate) return_address: u64,
+    /// Handler wall time, when the delegate asked for timing.
+    pub(crate) handler_ns: Option<u128>,
+}
+
+thread_local! {
+    /// Last-error value a fast path wrote straight into THIS host thread's
+    /// engine TEB slot, waiting to be folded into the shared state.
+    ///
+    /// The guest-visible slot is authoritative between stops (in-guest
+    /// `SetLastError` stubs write it with no host stop), but the activation
+    /// seam publishes the *shared* per-thread slot back into it. A fast path
+    /// that finds no reason to take the mutex therefore records what it wrote
+    /// here, and the seam absorbs it instead of clobbering it. Keyed by TID so a
+    /// reused host thread can never publish a dead thread's value.
+    static PENDING_TEB_LAST_ERROR: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+}
 
 /// Next action for the caller after one shared quantum.
 #[derive(Debug, Clone)]
@@ -231,6 +276,11 @@ pub(crate) trait QuantumHooks {
     fn wants_timing(&self) -> bool {
         false
     }
+
+    /// A fast-path stop ran with only the engine (heap shard / guest VA op) —
+    /// no WinAPI lock and no [`Self::dispatch`]. The delegate journals, charges
+    /// and times it here.
+    fn on_fast_stop(&mut self, _stop: FastStop<'_>) {}
 
     /// One `run_until_stop` quantum elapsed (`emu_ns`).
     fn on_emu_time(&mut self, _core: &mut QuantumCore<'_>, _ns: u128) {}
@@ -606,6 +656,180 @@ impl<'a> QuantumCore<'a> {
         Ok(Some(Step::Next))
     }
 
+    /// Which engine-only `KERNEL32` VA call `resolved` is, if any.
+    ///
+    /// All three handlers in `wie_winapi::kernel32::memory` are engine-only:
+    /// they read their Win64 arguments from registers, run one `virtual_*` op
+    /// and report through the last-error slot. None of them reads or writes
+    /// `WinApiState` (the sole state touch is the process last-error alias,
+    /// which the dispatch boundary folds into the guest TEB — reproduced here),
+    /// none of them can park or raise a control signal, and none of them bumps
+    /// the window mirror `HandlerContext::finish` reconciles. So the same work
+    /// can run without the global mutex, and any future change on that side
+    /// that *does* need the lock must delete its row here.
+    fn va_fast_op(resolved: &ResolvedFakeApi) -> Option<VaFastOp> {
+        // A dense id or an exit-process/guest-stub classification means the
+        // stop is not the string-dispatched `KERNEL32!Virtual*` shape below.
+        if resolved.winapi_id.is_some()
+            || resolved.traits.exit_process()
+            || resolved.traits.guest_stub()
+        {
+            return None;
+        }
+        if !resolved.library.eq_ignore_ascii_case("KERNEL32.dll") {
+            return None;
+        }
+        let name = resolved.name.as_str();
+        if name.eq_ignore_ascii_case("VirtualAlloc") {
+            Some(VaFastOp::Alloc)
+        } else if name.eq_ignore_ascii_case("VirtualFree") {
+            Some(VaFastOp::Free)
+        } else if name.eq_ignore_ascii_case("VirtualProtect") {
+            Some(VaFastOp::Protect)
+        } else {
+            None
+        }
+    }
+
+    /// Try the engine-only VA fast path for `address` (`VirtualAlloc` /
+    /// `VirtualFree` / `VirtualProtect`).
+    ///
+    /// Returns `Some(step)` when the stop was handled with only the engine, the
+    /// same contract as [`Self::try_heap_fast`]. The bodies mirror
+    /// `handle_virtual_alloc` / `handle_virtual_free` / `handle_virtual_protect`
+    /// argument for argument, including the `usize` conversions and the
+    /// `win32_from_cpu_error` mapping, so the guest cannot tell which path ran.
+    fn try_va_fast<H: QuantumHooks>(
+        &mut self,
+        address: u64,
+        api_index: usize,
+        hooks: &mut H,
+    ) -> Result<Option<Step>> {
+        // The three are string-dispatched soft entries, so a dense export /
+        // alias / COM address is rejected on the bit-decode alone — the table
+        // lookup and entry clone only happen for the stop that can match.
+        if !matches!(
+            wie_winapi::port::decode_fake_va(address),
+            Some(wie_winapi::port::FakeVa::Unresolved(_))
+        ) {
+            return Ok(None);
+        }
+        let Some(resolved) = resolve_fake_api_at(address, self.soft_apis()) else {
+            return Ok(None);
+        };
+        let Some(op) = Self::va_fast_op(&resolved) else {
+            return Ok(None);
+        };
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        let timed = hooks.wants_timing().then(Instant::now);
+        let engine: &mut dyn CpuEngine = &mut *self.engine;
+        let (return_value, last_error) = match op {
+            VaFastOp::Alloc => {
+                let addr = engine.read_rcx()?;
+                let size = engine.read_rdx()?;
+                let alloc_type = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
+                let protect = u32::try_from(engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
+                let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
+                if size_usize == usize::MAX {
+                    (0, ERROR_INVALID_PARAMETER)
+                } else {
+                    match engine.virtual_alloc(addr, size_usize, alloc_type, protect) {
+                        Ok(base) => {
+                            tracing::debug!(
+                                addr,
+                                size,
+                                alloc_type,
+                                protect,
+                                base,
+                                "VirtualAlloc ok"
+                            );
+                            (base, 0)
+                        }
+                        Err(error) => {
+                            let last_error = wie_cpu::win32_from_cpu_error(&error)
+                                .unwrap_or(ERROR_INVALID_PARAMETER);
+                            tracing::debug!(
+                                addr,
+                                size,
+                                alloc_type,
+                                protect,
+                                error = %error,
+                                last_error,
+                                "VirtualAlloc failed"
+                            );
+                            (0, last_error)
+                        }
+                    }
+                }
+            }
+            VaFastOp::Free => {
+                let addr = engine.read_rcx()?;
+                let size = engine.read_rdx()?;
+                let free_type = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
+                let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
+                if size_usize == usize::MAX {
+                    (0, ERROR_INVALID_PARAMETER)
+                } else {
+                    match engine.virtual_free(addr, size_usize, free_type) {
+                        Ok(()) => (1, 0),
+                        Err(error) => {
+                            let last_error = wie_cpu::win32_from_cpu_error(&error)
+                                .unwrap_or(ERROR_INVALID_PARAMETER);
+                            (0, last_error)
+                        }
+                    }
+                }
+            }
+            VaFastOp::Protect => {
+                let addr = engine.read_rcx()?;
+                let size = engine.read_rdx()?;
+                let new_protect = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
+                let old_prot = engine.read_r9()?;
+                // Microsoft Learn: a NULL or invalid lpflOldProtect fails.
+                if old_prot == 0 {
+                    (0, ERROR_INVALID_PARAMETER)
+                } else {
+                    let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
+                    if size_usize == 0 || size_usize == usize::MAX {
+                        (0, ERROR_INVALID_PARAMETER)
+                    } else {
+                        match engine.virtual_protect(addr, size_usize, new_protect) {
+                            Ok(old) => {
+                                engine.mem_write(old_prot, &old.to_le_bytes())?;
+                                (1, 0)
+                            }
+                            Err(error) => {
+                                let last_error = wie_cpu::win32_from_cpu_error(&error)
+                                    .unwrap_or(ERROR_INVALID_PARAMETER);
+                                (0, last_error)
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        // The guest-visible last error is the engine's GS-relative TEB word.
+        // Writing it here is what keeps the fast path lock-free: the value is
+        // stashed for the next activation seam, which folds it into the shared
+        // state before its own publish, so the value survives into the guest's
+        // caller instead of being overwritten by a stale thread slot.
+        let slot_va = engine
+            .gs_base()
+            .saturating_add(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET);
+        drop(engine.mem_write(slot_va, &last_error.to_le_bytes()));
+        PENDING_TEB_LAST_ERROR.with(|slot| slot.set(Some((self.tid, last_error))));
+        let return_address = engine.return_from_win64_api(return_value)?;
+        hooks.on_fast_stop(FastStop {
+            resolved: &resolved,
+            api_index,
+            hook_address: address,
+            return_value,
+            return_address,
+            handler_ns: timed.map(|t0| t0.elapsed().as_nanos()),
+        });
+        Ok(Some(Step::Next))
+    }
+
     /// One iteration of the shared quantum state machine.
     ///
     /// Lock discipline mirrors the session pump exactly: the WinAPI lock is
@@ -638,7 +862,18 @@ impl<'a> QuantumCore<'a> {
             // Counted under the lock that a process exit is claimed under, so
             // the exiting thread sees every quantum that can still run.
             running = RunningQuantum::enter(winapi_state.scheduler().guest_running());
-            let active_last_error = winapi_state.active_last_error();
+            // A fast path may have written this thread's last error straight
+            // into the engine's TEB slot; fold it into the shared state first,
+            // or the publish below restores the stale slot value instead.
+            let pending_last_error = PENDING_TEB_LAST_ERROR
+                .with(Cell::take)
+                .filter(|(tid, _)| *tid == self.tid)
+                .map(|(_, error)| error);
+            if pending_last_error.is_some() {
+                winapi_state.absorb_guest_last_error(self.engine);
+            }
+            let active_last_error =
+                pending_last_error.unwrap_or_else(|| winapi_state.active_last_error());
             winapi_state.set_last_error(active_last_error);
             winapi_state.publish_last_error_to_guest(self.engine);
         }
@@ -716,11 +951,14 @@ impl<'a> QuantumCore<'a> {
             hooks.on_hook_stop(self);
         }
 
-        // Heap fast path: before taking the global WinApiState mutex, check
-        // if the hook hit is a heap fast id (HeapAlloc/Free/Size/ReAlloc).
-        // Those run with only the heap shard + engine, bypassing the global
-        // lock (order `global -> heap` when both are taken, but fast path
-        // takes only heap). Reuses the fast_sync noisy accounting.
+        // Lock-free fast paths, before the global WinApiState mutex:
+        // - heap ids (HeapAlloc/Free/Size/ReAlloc) run with only the heap
+        //   shard + engine (order `global -> heap` when both are taken, but the
+        //   fast path takes only heap) and reuse the fast_sync noisy
+        //   accounting;
+        // - the engine-only VA ops (VirtualAlloc/Free/Protect) need nothing
+        //   but the engine.
+        // Anything either path declines falls through to the locked dispatch.
         if let Ok(result) = &run {
             let outcome = RunUntilHook {
                 code: result.code,
@@ -729,6 +967,12 @@ impl<'a> QuantumCore<'a> {
             if outcome.code.hit
                 && !outcome.invalid_memory.hit
                 && let Some(step) = self.try_heap_fast(outcome.code.address, api_index, hooks)?
+            {
+                return Ok(step);
+            }
+            if outcome.code.hit
+                && !outcome.invalid_memory.hit
+                && let Some(step) = self.try_va_fast(outcome.code.address, api_index, hooks)?
             {
                 return Ok(step);
             }
@@ -1111,6 +1355,9 @@ mod tests {
         rip: u64,
         rax: u64,
         rcx: u64,
+        rdx: u64,
+        r8: u64,
+        r9: u64,
         rsp: u64,
         /// `(begin, instruction_budget)` of every `run_until_stop` call.
         run_calls: Vec<(u64, usize)>,
@@ -1120,6 +1367,14 @@ mod tests {
         mem: ahash::HashMap<u64, u8>,
         /// Every `mem_write` to the guest TEB last-error mirror.
         last_error_writes: Vec<u32>,
+        /// Every `virtual_alloc(addr, size, type, protect)` call.
+        virtual_alloc_calls: Vec<(u64, usize, u32, u32)>,
+        /// Every `virtual_protect(addr, size, protect)` call.
+        virtual_protect_calls: Vec<(u64, usize, u32)>,
+        /// Base `virtual_alloc` reports (`0` = failure).
+        virtual_alloc_result: u64,
+        /// `virtual_protect` answer: `Ok(previous protect)` / `Err`.
+        virtual_protect_result: Result<u32, i32>,
         /// Engine's current GS segment base (TEB page binding).
         gs_base: u64,
         /// Every `set_gs_base` call, in order.
@@ -1131,11 +1386,18 @@ mod tests {
             rip: 0x1400_1000,
             rax: 0,
             rcx: 0,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
             rsp: 0x1000,
             run_calls: Vec::new(),
             script: VecDeque::new(),
             mem: ahash::HashMap::new(),
             last_error_writes: Vec::new(),
+            virtual_alloc_calls: Vec::new(),
+            virtual_protect_calls: Vec::new(),
+            virtual_alloc_result: 0x2000_0000,
+            virtual_protect_result: Ok(0x04),
             gs_base: wie_cpu::GS_BASE,
             set_gs_calls: Vec::new(),
         }
@@ -1251,22 +1513,51 @@ mod tests {
             Ok(())
         }
         fn read_rdx(&mut self) -> Result<u64, CpuError> {
-            Ok(0)
+            Ok(self.rdx)
         }
-        fn write_rdx(&mut self, _value: u64) -> Result<(), CpuError> {
+        fn write_rdx(&mut self, value: u64) -> Result<(), CpuError> {
+            self.rdx = value;
             Ok(())
         }
         fn read_r8(&mut self) -> Result<u64, CpuError> {
-            Ok(0)
+            Ok(self.r8)
         }
-        fn write_r8(&mut self, _value: u64) -> Result<(), CpuError> {
+        fn write_r8(&mut self, value: u64) -> Result<(), CpuError> {
+            self.r8 = value;
             Ok(())
         }
         fn read_r9(&mut self) -> Result<u64, CpuError> {
-            Ok(0)
+            Ok(self.r9)
         }
-        fn write_r9(&mut self, _value: u64) -> Result<(), CpuError> {
+        fn write_r9(&mut self, value: u64) -> Result<(), CpuError> {
+            self.r9 = value;
             Ok(())
+        }
+        fn virtual_alloc(
+            &mut self,
+            addr: u64,
+            size: usize,
+            alloc_type: u32,
+            protect: u32,
+        ) -> Result<u64, CpuError> {
+            self.virtual_alloc_calls
+                .push((addr, size, alloc_type, protect));
+            Ok(self.virtual_alloc_result)
+        }
+        fn virtual_protect(
+            &mut self,
+            addr: u64,
+            size: usize,
+            new_protect: u32,
+        ) -> Result<u32, CpuError> {
+            self.virtual_protect_calls.push((addr, size, new_protect));
+            match self.virtual_protect_result {
+                Ok(previous) => Ok(previous),
+                Err(code) => Err(CpuError::Win32(
+                    u32::try_from(code).unwrap_or(87),
+                    "mock VirtualProtect failure",
+                )),
+            }
         }
         fn read_rbx(&mut self) -> Result<u64, CpuError> {
             Ok(0)
@@ -1899,6 +2190,109 @@ mod tests {
             waited < PROBE_BOUND,
             "a Sleep park must hold no WinAPI lock: the probe waited {waited:?} \
              for a {SLEEP_MS} ms sleep"
+        );
+    }
+    // ── Lock-free VA fast path ──────────────────────────────────────────
+
+    /// `VirtualAlloc` (a string-dispatched soft entry) is handled with only the
+    /// engine: the args reach `virtual_alloc` unchanged, RAX carries the base,
+    /// and the stop never reaches `dispatch` — i.e. it never took the WinAPI
+    /// lock.
+    #[test]
+    fn virtual_alloc_stop_takes_the_engine_only_fast_path() {
+        let (mut config, winapi, heap, stats) = test_env();
+        let (soft_va, _) = config
+            .soft_apis
+            .intern("KERNEL32.dll", "VirtualAlloc", 0)
+            .expect("intern");
+        let mut engine = mock_engine();
+        engine.rcx = 0x1000_0000;
+        engine.rdx = 0x2000;
+        engine.r8 = 0x3000; // MEM_COMMIT | MEM_RESERVE
+        engine.r9 = 0x04; // PAGE_READWRITE
+        engine.script.push_back(hook_run(soft_va));
+        let mut hooks = TestHooks::default();
+        let step = {
+            let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+            core.step(&mut hooks).expect("step")
+        };
+
+        assert!(matches!(step, Step::Next));
+        assert_eq!(
+            engine.virtual_alloc_calls,
+            vec![(0x1000_0000, 0x2000, 0x3000, 0x04)],
+            "the handler's argument decode (RCX/RDX/R8/R9) is reproduced exactly"
+        );
+        assert_eq!(
+            engine.rax, 0x2000_0000,
+            "the base is the Win64 return value"
+        );
+        assert!(
+            hooks.dispatch_calls.is_empty(),
+            "the fast path must not dispatch under the WinAPI lock"
+        );
+        assert_eq!(
+            engine.last_error_writes.last(),
+            Some(&0),
+            "a successful VirtualAlloc clears the guest last error"
+        );
+    }
+
+    /// A failing `VirtualProtect` reports `win32_from_cpu_error` through the
+    /// guest TEB, and the next activation seam folds that value into the shared
+    /// state instead of publishing a stale thread slot over it.
+    #[test]
+    fn virtual_protect_failure_reports_through_the_guest_teb() {
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        let (mut config, winapi, heap, stats) = test_env();
+        let (soft_va, _) = config
+            .soft_apis
+            .intern("KERNEL32.dll", "VirtualProtect", 0)
+            .expect("intern");
+        let mut engine = mock_engine();
+        engine.rcx = 0x1000_0000;
+        engine.rdx = 0x1000;
+        engine.r8 = 0x40; // PAGE_EXECUTE_READWRITE
+        engine.r9 = 0x5000; // lpflOldProtect
+        engine.virtual_protect_result = Err(i32::try_from(ERROR_INVALID_PARAMETER).expect("fits"));
+        engine.script.push_back(hook_run(soft_va));
+        engine.script.push_back(compute_run());
+        let primary = config.primary_tid.0;
+        let mut hooks = TestHooks::default();
+        let step = {
+            let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+            core.step(&mut hooks).expect("step")
+        };
+
+        assert!(matches!(step, Step::Next));
+        assert_eq!(
+            engine.virtual_protect_calls,
+            vec![(0x1000_0000, 0x1000, 0x40)]
+        );
+        assert_eq!(engine.rax, 0, "a failed VirtualProtect returns FALSE");
+        assert!(
+            hooks.dispatch_calls.is_empty(),
+            "the fast path must not dispatch under the WinAPI lock"
+        );
+        assert_eq!(
+            engine.last_error_writes.last(),
+            Some(&ERROR_INVALID_PARAMETER),
+            "the failure code reached the guest TEB slot directly"
+        );
+
+        // The next quantum's activation seam must fold that value into the
+        // shared slot, or its own publish would put the stale value back.
+        let step = {
+            let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+            core.step(&mut hooks).expect("step")
+        };
+        assert!(matches!(step, Step::PureCompute));
+        let winapi_state = lock(&winapi);
+        assert_eq!(winapi_state.active_tid(), primary);
+        assert_eq!(
+            winapi_state.active_last_error(),
+            ERROR_INVALID_PARAMETER,
+            "the fast path's last error survived the activation publish"
         );
     }
 }

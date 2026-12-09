@@ -9,7 +9,9 @@
 
 use crate::hooks::{ResolvedFakeApi, SoftApiTable};
 use crate::memory::RuntimeMemoryLayout;
-use crate::quantum::{QuantumCore, QuantumHooks, Step, dispatch_worker_policy, finish_tid};
+use crate::quantum::{
+    FastStop, QuantumCore, QuantumHooks, Step, dispatch_worker_policy, finish_tid,
+};
 use crate::session::GuestTid;
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1004,6 +1006,14 @@ impl QuantumHooks for WorkerHooks {
     fn on_resolved(&mut self, _core: &mut QuantumCore<'_>, ns: u128) {
         self.timing.add_resolve(ns);
         self.timing.add_stop();
+    }
+
+    /// Handler wall time for a lock-free fast-path stop, the same measurement
+    /// [`Self::dispatch`] records for a dispatched one.
+    fn on_fast_stop(&mut self, stop: FastStop<'_>) {
+        if let Some(ns) = stop.handler_ns {
+            self.timing.add_handler(ns);
+        }
     }
 
     fn on_callback_return(
