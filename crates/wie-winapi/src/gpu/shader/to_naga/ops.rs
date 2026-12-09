@@ -54,7 +54,7 @@ impl<'a> Builder<'a> {
                     kind: LaneKind::Float,
                 })
             }
-            IrExpr::Input { register } => self.input_value(*register),
+            IrExpr::Input { register, vertex } => self.input_value(*register, *vertex),
             IrExpr::ConstRegister {
                 buffer,
                 space,
@@ -269,7 +269,17 @@ impl<'a> Builder<'a> {
     }
 
     /// A shader input as four float lanes.
-    pub(super) fn input_value(&mut self, register: u32) -> Result<Val, ShaderError> {
+    ///
+    /// `vertex` names the vertex of an input primitive, which only a geometry
+    /// shader reads: no Metal stage has a per-primitive input window, so the
+    /// pre-pass that lowers one rewrites those reads into buffer loads before
+    /// this point.
+    pub(super) fn input_value(&mut self, register: u32, vertex: u32) -> Result<Val, ShaderError> {
+        if vertex != 0 {
+            return Err(ShaderError::Unsupported {
+                what: format!("the geometry input v[{vertex}][{register}] outside the pre-pass"),
+            });
+        }
         let Some(index) = self
             .input_args
             .iter()
@@ -353,6 +363,12 @@ impl<'a> Builder<'a> {
                     kind: LaneKind::Float,
                 })
             }
+            // `SV_PrimitiveID` has no Metal counterpart. The pre-pass replaces
+            // the read with the kernel's thread index, so reaching here means a
+            // geometry shader was handed to a stage that cannot run it.
+            SignatureSlot::BuiltIn(BuiltinSlot::PrimitiveId) => Err(ShaderError::Unsupported {
+                what: format!("`SV_PrimitiveID` on v{register} outside the pre-pass"),
+            }),
         }
     }
 

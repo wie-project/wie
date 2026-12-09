@@ -275,6 +275,7 @@ impl<'a> Builder<'a> {
                 BuiltinSlot::Position => self.types.vec4f,
                 BuiltinSlot::Depth => self.types.f32,
                 BuiltinSlot::VertexIndex | BuiltinSlot::InstanceIndex => self.types.u32,
+                BuiltinSlot::PrimitiveId => self.types.u32,
                 BuiltinSlot::FrontFacing => self.bool_type(),
             },
         })
@@ -304,6 +305,7 @@ impl<'a> Builder<'a> {
                 BuiltinSlot::InstanceIndex => BuiltIn::InstanceIndex,
                 BuiltinSlot::FrontFacing => BuiltIn::FrontFacing,
                 BuiltinSlot::Depth => BuiltIn::FragDepth,
+                BuiltinSlot::PrimitiveId => BuiltIn::PrimitiveIndex,
             }),
         }
     }
@@ -801,6 +803,15 @@ impl<'a> Builder<'a> {
                 for store in stores {
                     block.push(store, naga::Span::UNDEFINED);
                 }
+            }
+            IrStmt::Emit | IrStmt::Cut => {
+                // A geometry shader never reaches the Naga lowering as one: the
+                // D3D11 layer runs it through the pre-pass, which turns both
+                // statements into buffer stores first. Landing here means a
+                // geometry module was handed to a stage Metal cannot run.
+                return Err(ShaderError::Unsupported {
+                    what: "`emit`/`cut` outside the geometry pre-pass".to_string(),
+                });
             }
             IrStmt::Return => {
                 // The result is built first: its expressions have to be covered
