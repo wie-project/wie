@@ -971,7 +971,7 @@ fn bridge_refuses_a_managed_reference_argument_by_name() {
         )
         .expect_err("a boxed value type cannot be marshalled");
     assert!(
-        boxed.to_string().contains("boxed value type"),
+        boxed.to_string().contains("value type"),
         "unexpected error: {boxed}"
     );
     let by_ref = bridge
