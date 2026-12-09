@@ -75,7 +75,9 @@ fn get_current_thread_id_stub_reads_the_running_threads_teb() {
 fn fls_stubs_are_gs_relative_per_thread() {
     use wie_cpu::guest_layout::TEB_FLS_SLOTS_OFFSET;
     let cfg = GuestStubConfig::CLASSIFY_ONLY;
-    let offset = u32::try_from(TEB_FLS_SLOTS_OFFSET).unwrap_or(0).to_le_bytes();
+    let offset = u32::try_from(TEB_FLS_SLOTS_OFFSET)
+        .unwrap_or(0)
+        .to_le_bytes();
     let slots = super::classify::GUEST_FLS_SLOT_COUNT.to_le_bytes();
 
     // cmp rcx, slots ; jae .zero ; mov rax, gs:[rcx*8 + FLS] ; ret ; .zero:
@@ -125,6 +127,20 @@ fn get_cwd_stub_encodes_and_patches_rel8() {
     .encode(&cfg);
     assert!(body.len() > 20);
     assert_eq!(*body.last().unwrap(), 0xc3);
+    // The copy is UTF-16 units: `66 f3 a5` (`rep movsw`). A bare `f3 a5` is
+    // `rep movsd`, which copies twice the bytes and overruns the caller's
+    // buffer (it zeroed PartitionAlloc's slot metadata in VSCodium).
+    let movsw = [0x66, 0xf3, 0xa5];
+    let at = body
+        .windows(movsw.len())
+        .position(|w| w == movsw)
+        .expect("GetCurrentDirectoryW stub must copy with rep movsw");
+    assert_eq!(
+        body.windows(2).filter(|w| *w == [0xf3, 0xa5]).count(),
+        1,
+        "only the one word-sized rep copy may appear"
+    );
+    assert_eq!(body[at + 1..at + 3], [0xf3, 0xa5]);
 }
 
 #[test]

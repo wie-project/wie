@@ -417,7 +417,9 @@ impl<'a> StubCtx<'a> {
         self.buf.extend_from_slice(&[0x49, 0x8d, 0x70, 0x04]); // lea rsi, [r8+4]
         self.buf.extend_from_slice(&[0x48, 0x89, 0xd7]); // mov rdi, rdx
         self.buf.extend_from_slice(&[0x8d, 0x48, 0x01]); // lea ecx, [rax+1]
-        self.buf.extend_from_slice(&[0xf3, 0xa5]); // rep movsw
+        // `66` makes it word-sized: a bare `f3 a5` is `rep movsd` and copies
+        // twice the bytes, past the end of a buffer sized to the path.
+        self.buf.extend_from_slice(&[0x66, 0xf3, 0xa5]); // rep movsw
         self.buf.extend_from_slice(&[0x5f, 0x5e]); // pop rdi, rsi
         // restore eax = char_count (destroyed by lea ecx if we only used eax — eax intact)
         self.buf.push(0xc3);
