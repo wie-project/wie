@@ -242,6 +242,9 @@ pub enum DllId {
     /// DDEML instance, string/data handles and conversations (`user32.dll`
     /// `Dde*` surface — `mshtml`/`ieframe`/`hhctrl` import it at load time).
     Dde,
+    /// Edge WebView2 object graph (`WebView2Loader.dll` — environments,
+    /// controllers, web views and their settings).
+    WebView2,
 }
 
 impl DllId {
@@ -335,6 +338,7 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Services => (42, "services"),
         DllId::Mapi => (43, "mapi32"),
         DllId::Dde => (44, "dde"),
+        DllId::WebView2 => (45, "webview2"),
     }
 }
 
@@ -956,6 +960,16 @@ impl WinApiState {
     pub fn mapi(&mut self) -> &mut crate::mapi32::MapiState {
         self.dll_states
             .get_or_init::<crate::mapi32::MapiState>(DllId::Mapi)
+    }
+
+    /// The Edge WebView2 object graph (`WebView2Loader.dll`).
+    ///
+    /// The objects live in guest memory and are addressed by their guest VA, so
+    /// this state is the host-side half: reference counts, the controller
+    /// geometry and the renderer handle of each view.
+    pub fn webview2(&mut self) -> &mut crate::webview2::WebView2State {
+        self.dll_states
+            .get_or_init::<crate::webview2::WebView2State>(DllId::WebView2)
     }
 
     /// Mutable access to `d3dcompiler_*.dll` `ID3DBlob` state.

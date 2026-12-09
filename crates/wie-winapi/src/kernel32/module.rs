@@ -200,6 +200,7 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("winegstreamer.dll", 0x6103_A000),
     ("vulkan-1.dll", 0x6103_B000),
     ("winevulkan.dll", 0x6103_B000),
+    ("webview2loader.dll", 0x6103_D000),
 ];
 
 fn builtin_fake_handle_for_name(name: &str) -> Option<u64> {

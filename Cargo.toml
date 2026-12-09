@@ -8,6 +8,7 @@ members = [
     "crates/wie-cpu",
     "crates/safe-metal",
     "crates/safe-media",
+    "crates/safe-webkit",
 ]
 resolver = "2"
 
