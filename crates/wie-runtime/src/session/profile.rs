@@ -11,8 +11,8 @@ pub struct RuntimeProfile {
     init_ns: u128,
     /// Ordered session-init phases: `(phase name, wall ns)`, recorded only
     /// while `WIE_RUNTIME_PROFILE` is armed. The whole startup path (PE load,
-    /// import resolution, dispatch/soft-API plant, pre-compile, TEB/CRT/env,
-    /// WinAPI state, session construction) in one report line.
+    /// import resolution, dispatch/soft-API plant, TEB/CRT/env, WinAPI state,
+    /// session construction) in one report line.
     init_phases: Vec<(&'static str, u128)>,
     emu_ns: u128,
     handler_ns: u128,
@@ -27,7 +27,10 @@ pub struct RuntimeProfile {
     wall_ns: u128,
     cpu_user_us: u64,
     cpu_sys_us: u64,
-    jit: Option<wie_cpu::JitStats>,
+    /// CPU counters at end of run — the whole process: the primary engine plus
+    /// every guest worker that published a snapshot (`None` until
+    /// `finalize_profile` runs with profiling enabled).
+    cpu_stats: Option<wie_cpu::CpuStats>,
     /// VM-backend boundary counters (`None` unless the engine is the VM).
     /// Summed across the primary and every worker engine, so the wall fields
     /// are an upper bound on busy wall — the same convention the `workers:`
@@ -60,7 +63,6 @@ pub struct RuntimeProfile {
     capture_ns_last: u128,
     last_frame_host_stops: u64,
     last_frame_iced_insns: u64,
-    last_frame_jit_insns: u64,
     /// Guest-side accumulated `shared_winapi` wait (ns; Task 7).
     guest_lock_wait_ns: u128,
     /// Largest single guest-side `shared_winapi` wait (ns).
@@ -93,7 +95,7 @@ pub struct RuntimeProfile {
 }
 
 impl RuntimeProfile {
-    /// Wall time spent in session init (PE loading, patch, pre-compilation).
+    /// Wall time spent in session init (PE loading, patch, stub planting).
     #[must_use]
     pub fn init_ns(&self) -> u128 {
         self.init_ns
@@ -154,10 +156,10 @@ impl RuntimeProfile {
     pub fn cpu_sys_us(&self) -> u64 {
         self.cpu_sys_us
     }
-    /// JIT / interpreter diagnostics snapshot at end of run.
+    /// CPU counters snapshot at end of run.
     #[must_use]
-    pub fn jit(&self) -> Option<wie_cpu::JitStats> {
-        self.jit
+    pub fn cpu_stats(&self) -> Option<wie_cpu::CpuStats> {
+        self.cpu_stats
     }
     /// Active memory backend name (`hash`, …).
     #[must_use]
@@ -261,11 +263,6 @@ impl RuntimeProfile {
     #[must_use]
     pub fn last_frame_iced_insns(&self) -> u64 {
         self.last_frame_iced_insns
-    }
-    /// JIT-retired instructions between the last two published frames.
-    #[must_use]
-    pub fn last_frame_jit_insns(&self) -> u64 {
-        self.last_frame_jit_insns
     }
     /// Guest-side accumulated `shared_winapi` wait (ns) — the primary pump
     /// and worker threads blocked on the big mutex while a peer held it.
@@ -390,31 +387,23 @@ impl RuntimeProfile {
         self.idle_policy = policy;
     }
 
-    /// Set the JIT/interpreter stats snapshot.
-    pub(crate) fn set_jit(&mut self, stats: Option<wie_cpu::JitStats>) {
-        self.jit = stats;
+    /// Set the CPU-stats snapshot.
+    pub(crate) fn set_cpu_stats(&mut self, stats: Option<wie_cpu::CpuStats>) {
+        self.cpu_stats = stats;
     }
 
-    /// Wave 4 instruction-coverage line — one line, always emitted whenever a
-    /// CPU stats snapshot exists, so headless (no present, no frames) runs
-    /// still report coverage.
+    /// Instruction-coverage line — one line, always emitted whenever a CPU
+    /// stats snapshot exists, so headless (no present, no frames) runs still
+    /// report coverage.
     ///
-    /// The denominator is a **dynamic retired-instruction count**:
+    /// The denominator is a **dynamic retired-instruction count**: `iced_insns`
+    /// is one increment per interpreted step, so it is exact.
     ///
-    /// - `iced_insns` — one increment per interpreted step. Exact.
-    /// - `jit_insns` — what the compiled code reported through
-    ///   `JitCtx::insn_acc` (see `wie_cpu::jit::lower::emit::TripCounter`).
-    ///   Every block seeds a loop-carried counter with its static length and
-    ///   adds that length on each self-loop back edge, so a self-looping block
-    ///   is charged once per *trip* instead of once per *entry* (which
-    ///   undercounted `long_loop` by its whole trip factor: `total=25` for
-    ///   ~3x10^8 retired instructions). Exact for GPR/branch blocks; chained
-    ///   successors and micro-stubs fold into the same run-wide accumulator.
-    /// - The snapshot is the **whole process**: `cpu_stats` is merged across
-    ///   the primary engine and every guest worker engine
-    ///   (`ProcessResources::aggregate_cpu_stats`), so a multithreaded guest's
-    ///   worker-thread execution is no longer missing (`cpp_threads` used to
-    ///   report 46 interpreted instructions against 180 actually retired).
+    /// The snapshot is the **whole process**: `cpu_stats` is merged across the
+    /// primary engine and every guest worker engine
+    /// (`ProcessResources::aggregate_cpu_stats`), so a multithreaded guest's
+    /// worker-thread execution is no longer missing (`cpp_threads` used to
+    /// report 46 interpreted instructions against 180 actually retired).
     ///
     /// Remaining known imprecision, deliberately not hidden: a REP string
     /// helper is charged one instruction, not `rcx` iterations, because the
@@ -433,22 +422,14 @@ impl RuntimeProfile {
     #[must_use]
     pub fn insn_coverage_line(&self) -> String {
         let degraded = wie_cpu::degraded_insn_count();
-        let (jit, iced, entries) = self.jit().map_or((0, 0, 0), |j| {
-            (j.exec.jit_insns, j.exec.iced_insns, j.exec.cache_hits)
-        });
-        let total = jit.saturating_add(iced);
+        let iced = self.cpu_stats().map_or(0, |s| s.exec.iced_insns);
         format!(
-            "insn_coverage: total={total} jit={jit} iced={iced} jit_share_pct={}.{} \
-             degraded={degraded} degraded_pct={}.{} stops_per_1k={}.{} \
-             block_entries={entries} insn_per_entry={}.{} basis=dynamic_retired",
-            tenths_pct(jit, total) / 10,
-            tenths_pct(jit, total) % 10,
-            tenths_pct(degraded, total) / 10,
-            tenths_pct(degraded, total) % 10,
-            tenths_per_1k(self.host_stops(), total) / 10,
-            tenths_per_1k(self.host_stops(), total) % 10,
-            tenths_ratio(total, entries) / 10,
-            tenths_ratio(total, entries) % 10,
+            "insn_coverage: total={iced} iced={iced} degraded={degraded} \
+             degraded_pct={}.{} stops_per_1k={}.{} basis=dynamic_retired",
+            tenths_pct(degraded, iced) / 10,
+            tenths_pct(degraded, iced) % 10,
+            tenths_per_1k(self.host_stops(), iced) / 10,
+            tenths_per_1k(self.host_stops(), iced) % 10,
         )
     }
 
@@ -457,13 +438,11 @@ impl RuntimeProfile {
     /// numbers without seeing the one way they still undercount.
     #[must_use]
     pub fn insn_coverage_caveat_line() -> &'static str {
-        "insn_coverage_caveat: total/jit/iced are DYNAMIC retired-instruction counts \
-         (a compiled block charges one count per self-loop trip, and worker-thread \
-         engines are merged in), so unlike the old block-entry ratio they scale with \
+        "insn_coverage_caveat: total/iced is a DYNAMIC retired-instruction count \
+         (worker engines are merged in), so unlike a block-entry ratio it scales with \
          how long the guest ran. The one remaining undercount is REP string helpers: \
          a `rep movs*` is charged ONE instruction, not rcx iterations, because the bulk \
-         host helper does not report its count. `degraded` is exact everywhere. Use the \
-         jit/iced split to RANK ISA families and to compare runs."
+         host helper does not report its count. `degraded` is exact everywhere."
     }
 
     /// Human-readable multi-line report for stderr / logs.
@@ -618,63 +597,7 @@ impl RuntimeProfile {
             // multithreaded guest, so the summed run/translate/sync walls are
             // an upper bound on busy wall.
         }
-        if let Some(j) = self.jit() {
-            lines.push(format!(
-                "jit: insns={} iced={} compiles={} regions={} skip={} bg_compiles={} bg_stalls={} bg_stall_us={} bg_fallback={} cache_hits={} load={} store={}",
-                j.exec.jit_insns,
-                j.exec.iced_insns,
-                j.compile.compiles,
-                j.compile.regions,
-                j.compile.compile_skip,
-                j.bg.compiles,
-                j.bg.waits,
-                j.bg.wait_us,
-                j.bg.inline_fallbacks,
-                j.exec.cache_hits,
-                j.mem.load_calls,
-                j.mem.store_calls
-            ));
-            // General JIT decision + compile-timing diagnostics.
-            let profile = &j.profile;
-            if profile.compile_us > 0 {
-                lines.push(format!(
-                    "jit_profile: compile_us={} eager={} hot={} bg_enq={} bg_hit={} bg_to={} inline={} iced_fb={} never={}",
-                    profile.compile_us,
-                    profile.eager_compiles,
-                    profile.hot_compiles,
-                    profile.bg_enqueues,
-                    profile.bg_wait_hits,
-                    profile.bg_wait_timeouts,
-                    profile.inline_compiles,
-                    profile.iced_fallbacks,
-                    profile.never_marks
-                ));
-                // Compile-cost model input: wall µs per compile, grouped by block
-                // instruction count. Bucket `i` covers `[2^i, 2^(i+1))`
-                // instructions, so the pairs give the `cost(n) = a + b·n` fit the
-                // promotion threshold is derived from. Empty buckets are omitted
-                // rather than printed as zeros. Single-threaded runs only: this
-                // histogram is one of `SHARED_DERIVED_STATS`, skipped by the
-                // cross-engine merge, so a multithreaded guest reports one
-                // engine's share.
-                let cost_model = (0..wie_cpu::PROFILE_BUCKETS)
-                    .filter(|&i| profile.compile_by_insns.count(i) > 0)
-                    .map(|i| {
-                        format!(
-                            "{}:{}/{}",
-                            1_u64 << i,
-                            profile.compile_by_insns.total_us(i),
-                            profile.compile_by_insns.count(i)
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if !cost_model.is_empty() {
-                    lines.push(format!(
-                        "jit_compile_cost: insns_us/count {}",
-                        cost_model.join(" ")
-                    ));
-                }
-            }
+        if self.cpu_stats().is_some() {
             // Wave 4 instruction coverage. Deliberately outside the
             // present/frames gate below: a headless micro run publishes no
             // frames but still retires instructions, and coverage is the
@@ -724,19 +647,10 @@ impl RuntimeProfile {
             lines.push(format!("degraded_insns={}", wie_cpu::degraded_insn_count()));
             lines.push(format!("hand_back_unwrap={}", self.hand_back_unwrap()));
             lines.push(format!("hand_back_clone={}", self.hand_back_clone()));
-            let frame_total = self
-                .last_frame_iced_insns()
-                .saturating_add(self.last_frame_jit_insns());
             lines.push(format!(
-                "last_frame: host_stops={} iced_insns={} jit_insns={} iced_ratio={:.3}",
+                "last_frame: host_stops={} iced_insns={}",
                 self.last_frame_host_stops(),
                 self.last_frame_iced_insns(),
-                self.last_frame_jit_insns(),
-                if frame_total == 0 {
-                    0.0
-                } else {
-                    self.last_frame_iced_insns() as f64 / frame_total as f64
-                }
             ));
         }
         let mut ranked: Vec<_> = self.by_exports().iter().collect();
@@ -757,12 +671,6 @@ impl RuntimeProfile {
                 *ns as f64 / 1e6
             ));
         }
-        // JIT ledger + iced-residue opcode histogram (`WIE_JIT_OPCODE_HISTO=1`).
-        // Part of the report itself so SIGINT prints them like every other
-        // section, without needing a tracing subscriber.
-        if let Some(j) = self.jit() {
-            lines.extend(wie_cpu::jit_profile_report_lines(&j));
-        }
         lines.join("\n")
     }
 }
@@ -778,13 +686,6 @@ fn tenths_pct(part: u64, total: u64) -> u64 {
 /// [`tenths_pct`]; a zero `total` reports zero).
 fn tenths_per_1k(count: u64, total: u64) -> u64 {
     count.saturating_mul(10_000).checked_div(total).unwrap_or(0)
-}
-
-/// `part` as tenths of a plain ratio (`part`/`total`), integer-only like the
-/// percent helper. Used for ratios that are not percentages, e.g. counted
-/// instructions per block entry.
-fn tenths_ratio(part: u64, total: u64) -> u64 {
-    part.saturating_mul(10).checked_div(total).unwrap_or(0)
 }
 
 impl super::RuntimeSession {
@@ -805,14 +706,14 @@ impl super::RuntimeSession {
         self.profile_enabled
     }
 
-    /// CPU/JIT stats for the WHOLE process: the primary engine plus every
-    /// guest worker engine that published a snapshot.
+    /// CPU stats for the WHOLE process: the primary engine plus every guest
+    /// worker engine that published a snapshot.
     ///
     /// This is what the coverage metric is built from. Reading the primary
     /// engine alone (what `cpu_stats` used to do) silently dropped every
     /// worker thread's retired instructions.
     #[must_use]
-    pub fn cpu_stats(&mut self) -> Option<wie_cpu::JitStats> {
+    pub fn cpu_stats(&mut self) -> Option<wie_cpu::CpuStats> {
         self.process.aggregate_cpu_stats()
     }
 
@@ -820,9 +721,9 @@ impl super::RuntimeSession {
     /// single-threaded guest reports, and the one that misses worker threads.
     ///
     /// Exposed so a consumer (or a regression test) can see exactly what the
-    /// cross-engine merge adds; see [`Self::worker_insn_count`].
+    /// cross-engine merge adds; see [`Self::worker_cpu_stats`].
     #[must_use]
-    pub fn primary_cpu_stats(&mut self) -> Option<wie_cpu::JitStats> {
+    pub fn primary_cpu_stats(&mut self) -> Option<wie_cpu::CpuStats> {
         self.process.with_mut(|e, _| e.cpu_stats())
     }
 
@@ -833,7 +734,7 @@ impl super::RuntimeSession {
         self.process.worker_cpu_stats()
     }
 
-    /// Snapshot JIT/CPU stats + optional wall/CPU deltas into the profile.
+    /// Snapshot CPU stats + optional wall/CPU deltas into the profile.
     ///
     /// Called by micro runners after `run_until_stop` when profiling is enabled.
     pub fn finalize_profile(&mut self, wall_ns: u128, cpu_user_us: u64, cpu_sys_us: u64) {
@@ -846,7 +747,7 @@ impl super::RuntimeSession {
             // worker that published a snapshot (see
             // `ProcessResources::aggregate_cpu_stats`). Reading the primary
             // engine alone silently dropped every worker thread's work.
-            self.profile.jit = self.process.aggregate_cpu_stats();
+            self.profile.set_cpu_stats(self.process.aggregate_cpu_stats());
             // VM-backend counters ride the same primary+worker aggregation;
             // `None` when the session runs a non-VM engine.
             self.profile.vm = self.process.aggregate_vm_stats();
@@ -856,12 +757,6 @@ impl super::RuntimeSession {
         }
         // Residual iced histogram (opt-in via `WIE_EXEC_TRACE=1`).
         wie_cpu::dump_iced_counters();
-        // Mem helper path breakdown (`WIE_JIT_MEM_TRACE=1` or `WIE_EXEC_TRACE=1`).
-        if let Some(ref j) = self.profile.jit {
-            wie_cpu::dump_mem_path_stats(j);
-        } else if let Some(j) = self.process.aggregate_cpu_stats() {
-            wie_cpu::dump_mem_path_stats(&j);
-        }
     }
 
     /// Enable frame timing (publish / blit-copy / present instrumentation)
@@ -906,9 +801,10 @@ impl super::RuntimeSession {
     }
 
     /// Per-frame timing — copy the present-side accumulators (publish,
-    /// blit-copy, host present) into the profile and log per-frame host-stop /
-    /// iced-vs-jit deltas whenever a new frame was published since the last
-    /// sample. Runs once per host-stop quantum when profiling is enabled.
+    /// blit-copy, host present) into the profile and log the per-frame
+    /// host-stop / instruction deltas whenever a new frame was published since
+    /// the last sample. Runs once per host-stop quantum when profiling is
+    /// enabled.
     pub(super) fn sample_frame_timing(&mut self) {
         // Fold the lock-free `shared_winapi` wait accumulators (written by
         // guest workers and the presenter without the session profile) into
@@ -988,36 +884,26 @@ impl super::RuntimeSession {
         if generation == self.frame_last_gen {
             return;
         }
-        let (iced, jit) = self
+        let iced = self
             .process
             .aggregate_cpu_stats()
-            .map_or((0, 0), |s| (s.exec.iced_insns, s.exec.jit_insns));
+            .map_or(0, |s| s.exec.iced_insns);
         let iced_delta = iced.saturating_sub(self.frame_last_iced);
-        let jit_delta = jit.saturating_sub(self.frame_last_jit);
         self.profile.last_frame_host_stops = self
             .profile
             .host_stops
             .saturating_sub(self.frame_last_stops);
         self.profile.last_frame_iced_insns = iced_delta;
-        self.profile.last_frame_jit_insns = jit_delta;
-        let frame_total = iced_delta.saturating_add(jit_delta);
         tracing::debug!(
             target: "wiegui",
             generation,
             host_stops = self.profile.last_frame_host_stops,
             iced_insns = iced_delta,
-            jit_insns = jit_delta,
-            iced_ratio = if frame_total == 0 {
-                0.0
-            } else {
-                iced_delta as f64 / frame_total as f64
-            },
             "frame timing"
         );
         self.frame_last_gen = generation;
         self.frame_last_stops = self.profile.host_stops;
         self.frame_last_iced = iced;
-        self.frame_last_jit = jit;
     }
 }
 
@@ -1122,18 +1008,17 @@ mod tests {
     /// not from the present-gated block that also prints `degraded_insns=`.
     #[test]
     fn insn_coverage_line_emitted_for_headless_profile() {
-        let mut stats = wie_cpu::JitStats::default();
-        stats.exec.jit_insns = 900;
-        stats.exec.iced_insns = 100;
+        let mut stats = wie_cpu::CpuStats::default();
+        stats.exec.iced_insns = 1_000;
         let profile = RuntimeProfile {
-            jit: Some(stats),
+            cpu_stats: Some(stats),
             ..RuntimeProfile::default()
         };
 
         let report = profile.report();
 
         assert!(report.contains("insn_coverage: total=1000"), "{report}");
-        assert!(report.contains("jit_share_pct=90.0"), "{report}");
+        assert!(report.contains("iced=1000"), "{report}");
         // The present-gated block never ran, but coverage did.
         assert!(!report.contains("present_enqueued="), "{report}");
     }
@@ -1150,32 +1035,28 @@ mod tests {
 
         let line = profile.insn_coverage_line();
         assert!(line.contains("total=0"), "{line}");
-        assert!(line.contains("jit_share_pct=0.0"), "{line}");
+        assert!(line.contains("iced=0"), "{line}");
         assert!(line.contains("degraded_pct=0.0"), "{line}");
         assert!(line.contains("stops_per_1k=0.0"), "{line}");
     }
 
     /// The arithmetic is integer tenths of a percent, taken straight from the
-    /// backend-parity `ExecStats` counters: 750/250 of 1000 retired
-    /// instructions with 100 host stops.
+    /// `ExecStats` counters: 250 retired instructions with 100 host stops.
     #[test]
     fn insn_coverage_line_arithmetic_matches_exec_stats() {
-        let mut stats = wie_cpu::JitStats::default();
-        stats.exec.jit_insns = 750;
+        let mut stats = wie_cpu::CpuStats::default();
         stats.exec.iced_insns = 250;
         let profile = RuntimeProfile {
-            jit: Some(stats),
+            cpu_stats: Some(stats),
             host_stops: 100,
             ..RuntimeProfile::default()
         };
 
         let line = profile.insn_coverage_line();
 
-        assert!(line.contains("total=1000"), "{line}");
-        assert!(line.contains("jit=750"), "{line}");
+        assert!(line.contains("total=250"), "{line}");
         assert!(line.contains("iced=250"), "{line}");
-        assert!(line.contains("jit_share_pct=75.0"), "{line}");
-        assert!(line.contains("stops_per_1k=100.0"), "{line}");
+        assert!(line.contains("stops_per_1k=400.0"), "{line}");
         // `degraded` is a process-global counter, so only its derived percent
         // is asserted (0 whenever the process degraded nothing).
         let degraded = wie_cpu::degraded_insn_count();
@@ -1190,12 +1071,10 @@ mod tests {
         );
     }
 
-    /// The coverage line is now a **dynamic retired-instruction** count, so a
-    /// self-looping block is charged once per trip and a multithreaded guest's
+    /// The coverage line is a **dynamic retired-instruction** count, so a
+    /// self-looping guest is charged once per trip and a multithreaded guest's
     /// worker engines are folded in. This pins the machine-greppable basis
-    /// marker and the arithmetic that goes with it, using the exact numbers a
-    /// tight loop produces: one compiled block entry that retires 4
-    /// instructions per trip for 1000 trips.
+    /// marker, and that the compiled-code split went with the JIT backend.
     ///
     /// Before the fix the same run reported `total=2` with
     /// `basis=block_entry_static` (the block's static length, once per entry),
@@ -1203,30 +1082,28 @@ mod tests {
     /// instructions.
     #[test]
     fn insn_coverage_line_reports_dynamic_counts() {
-        let mut stats = wie_cpu::JitStats::default();
+        let mut stats = wie_cpu::CpuStats::default();
         // 4,000 = 1,000 trips x a 4-instruction self-loop body.
-        stats.exec.jit_insns = 4_000;
-        stats.exec.iced_insns = 2;
-        stats.exec.cache_hits = 1;
+        stats.exec.iced_insns = 4_000;
         let profile = RuntimeProfile {
-            jit: Some(stats),
+            cpu_stats: Some(stats),
             ..RuntimeProfile::default()
         };
 
         let line = profile.insn_coverage_line();
 
-        assert!(line.contains("total=4002"), "{line}");
-        assert!(line.contains("jit=4000"), "{line}");
+        assert!(line.contains("total=4000"), "{line}");
+        assert!(line.contains("iced=4000"), "{line}");
         assert!(line.contains("basis=dynamic_retired"), "{line}");
         assert!(
             !line.contains("basis=block_entry_static"),
             "the old block-entry basis must be gone: {line}"
         );
-        // 4000/4002 is 99.9% — a real ratio now, not a block-entry ratio.
-        assert!(line.contains("jit_share_pct=99.9"), "{line}");
-        // The smell detector survives: one dispatcher entry, 4002 instructions.
-        assert!(line.contains("block_entries=1"), "{line}");
-        assert!(line.contains("insn_per_entry=4002.0"), "{line}");
+        // No compiled-code counters survive the JIT backend's removal, so the
+        // line must not claim a jit/iced split it cannot measure.
+        assert!(!line.contains("jit="), "{line}");
+        assert!(!line.contains("jit_share_pct="), "{line}");
+        assert!(!line.contains("block_entries="), "{line}");
     }
 
     /// The caveat now names the one remaining undercount (REP string helpers)
@@ -1235,11 +1112,10 @@ mod tests {
     /// coverage line is, never on its own.
     #[test]
     fn insn_coverage_caveat_names_only_the_live_defect() {
-        let mut stats = wie_cpu::JitStats::default();
-        stats.exec.jit_insns = 4_000;
-        stats.exec.iced_insns = 2;
+        let mut stats = wie_cpu::CpuStats::default();
+        stats.exec.iced_insns = 4_000;
         let profile = RuntimeProfile {
-            jit: Some(stats),
+            cpu_stats: Some(stats),
             ..RuntimeProfile::default()
         };
 

@@ -1258,10 +1258,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
 
                         // Build the child session OUTSIDE the parent's state
                         // lock: it is fully self-contained (own engine,
-                        // WinApiState, guest memory). The session API does not
-                        // accept a shared JitShared, so each child builds its
-                        // own compilation cache (correctness-neutral; a
-                        // per-process cache).
+                        // WinApiState, guest memory), so a child shares no
+                        // engine state with its parent.
                         let build = crate::RuntimeSession::new_with_options(
                             &host_path,
                             wie_winapi::port::MessageQueueIdlePolicy::ExitOnIdle,
@@ -1953,7 +1951,7 @@ impl super::RuntimeSession {
         }
 
         // Per-frame timing sample — sync present accumulators into the
-        // profile and log host-stop / iced-vs-jit deltas on publish. Locks
+        // profile and log host-stop / instruction deltas on publish. Locks
         // are dropped; only active when `WIE_RUNTIME_PROFILE` (or
         // `enable_frame_timing`) is set.
         if self.profile_enabled {

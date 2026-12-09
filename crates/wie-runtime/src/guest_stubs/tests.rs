@@ -387,13 +387,12 @@ fn clock_stubs_classify_to_counter_and_table_slots() {
 fn refresh_clock_table_writes_advancing_slots() {
     use wie_cpu::CpuBackend;
     let backend = wie_cpu::open_cpu().expect("cpu backend opens");
-    let (mut engine, _shared, _guest_mem) = match backend {
-        CpuBackend::Jit { engine, shared } => (engine, Some(shared), None),
-        CpuBackend::Iced { engine, guest_mem } => (engine, None, Some(guest_mem)),
+    let (mut engine, _guest_mem) = match backend {
+        CpuBackend::Iced { engine, guest_mem } => (engine, Some(guest_mem)),
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         CpuBackend::Vm {
             engine, guest_mem, ..
-        } => (engine, None, Some(guest_mem)),
+        } => (engine, Some(guest_mem)),
     };
     let layout = crate::memory::DEFAULT_LAYOUT;
     engine

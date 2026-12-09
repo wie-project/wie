@@ -664,7 +664,7 @@ impl<'a> QuantumCore<'a> {
             current_rip => current_rip,
         };
 
-        // One guest quantum (JIT or iced) — no WinAPI lock.
+        // One guest quantum (vm or iced) — no WinAPI lock.
         let wants_timing = hooks.wants_timing();
         let emu_t0 = wants_timing.then(Instant::now);
         let run = self.engine.run_until_stop(

@@ -1,8 +1,8 @@
 //! Process execution state: per-thread engine spawn/join and shared resources.
 //!
-//! Each guest thread runs on its own `CpuEngine` instance. JIT workers share
-//! `Arc<JitShared>` (compilation cache); Iced workers share
-//! `Arc<RwLock<GuestMemory>>`. WinAPI is always behind `Arc<Mutex<>>`. The
+//! Each guest thread runs on its own `CpuEngine` instance. Iced workers share
+//! `Arc<RwLock<GuestMemory>>`; VM workers join the process's one `VmShared`
+//! machine. WinAPI is always behind `Arc<Mutex<>>`. The
 //! per-quantum state machine each worker drives lives in `crate::quantum`;
 //! this module owns the worker loop, the shared `ProcessConfig` /
 //! `ProcessResources`, and the spawn/join lifecycle.
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
-use wie_cpu::{CpuEngine, GuestMemory, IcedCpu, JitCpu, RunUntilHook};
+use wie_cpu::{CpuEngine, GuestMemory, IcedCpu, RunUntilHook};
 use wie_winapi::port::{GuestHeap, PendingSpawn, WinApiState};
 
 // ── Worker fault record ────────────────────────────────────────────────
@@ -436,7 +436,7 @@ pub(crate) use wie_winapi::lock_order::OrderedState;
 ///
 /// A guest worker owns its `Box<dyn CpuEngine>` and drops it on exit, so the
 /// session cannot read its counters back through [`ProcessResources`]. Without
-/// this registry every worker's `JitStats` died with its engine and
+/// this registry every worker's `CpuStats` died with its engine and
 /// `WIE_RUNTIME_PROFILE` reported the *primary* thread's work only — measured
 /// on `micro-exes/cpp_threads`: 46 reported instructions against the 180 the
 /// process-global interpreter counter had actually retired (~500x undercount on
@@ -445,14 +445,14 @@ pub(crate) use wie_winapi::lock_order::OrderedState;
 /// Each worker publishes its **own** live snapshot into its own slot (never a
 /// delta, so publishing twice cannot double-count), and
 /// [`ProcessResources::aggregate_cpu_stats`] folds every slot into the primary
-/// engine's snapshot with [`wie_cpu::JitStats::merge_engine`].
+/// engine's snapshot with [`wie_cpu::CpuStats::merge_engine`].
 ///
 /// ## Why a process global
 ///
 /// [`ProcessResources`] is constructed by struct literal in
 /// `session/init.rs`, which this change must not touch, so the handle cannot
 /// live there. Slots are therefore keyed by the identity of the session's
-/// shared backend object (`JitShared` for JIT, `GuestMemory` for iced) and
+/// shared guest-memory object (both backends expose one) and
 /// [`ProcessResources::aggregate_cpu_stats`] only merges slots whose key
 /// matches its own — two sessions in one process cannot read each other's
 /// numbers. Slots are never removed, so a worker may keep publishing for the
@@ -464,7 +464,7 @@ static WORKER_CPU_SLOTS: std::sync::OnceLock<Mutex<Vec<WorkerCpuSlot>>> =
 struct WorkerCpuSlot {
     /// Session identity (see [`WORKER_CPU_SLOTS`]).
     key: usize,
-    stats: Mutex<wie_cpu::JitStats>,
+    stats: Mutex<wie_cpu::CpuStats>,
     /// VM-backend counters, when the worker's engine is a `VmCpu` (`None`
     /// counter fields are simply absent — an all-zero `VmStats` means the
     /// worker has not published VM work).
@@ -488,7 +488,7 @@ impl WorkerCpuStats {
         let mut slots = lock(worker_cpu_slots());
         slots.push(WorkerCpuSlot {
             key,
-            stats: Mutex::new(wie_cpu::JitStats::default()),
+            stats: Mutex::new(wie_cpu::CpuStats::default()),
             vm: Mutex::new(wie_cpu::VmStats::default()),
         });
         Self {
@@ -497,7 +497,7 @@ impl WorkerCpuStats {
     }
 
     /// Publish this engine's current snapshot. Cheap enough for a quantum
-    /// boundary: a `JitStats` copy plus a few relaxed atomic loads, and one
+    /// boundary: a `CpuStats` copy plus a few relaxed atomic loads, and one
     /// uncontended mutex in the common case.
     pub(crate) fn publish(&self, engine: &dyn CpuEngine) {
         let slots = lock(worker_cpu_slots());
@@ -594,18 +594,15 @@ impl WorkerTebPool {
     }
 }
 
-// ── ProcessResources: single struct for both JIT and Iced ──────────────
+// ── ProcessResources: one struct for every backend ─────────────────────
 
 /// Shared process state: config, primary engine, backend caches, WinAPI.
 pub(crate) struct ProcessResources {
     pub config: ProcessConfig,
     /// Primary (guest-entry) engine; workers get their own engine at spawn.
     pub engine: Box<dyn CpuEngine>,
-    /// `Some` when the JIT backend is active; workers clone this to share
-    /// the compilation cache. `None` for the Iced interpreter backend.
-    pub shared_jit: Option<Arc<wie_cpu::JitShared>>,
-    /// `Some` when the Iced backend is active; workers clone this to share
-    /// guest memory (mmap arenas + page tables). `None` for JIT.
+    /// `Some` when the backend maps guest memory through the shared object;
+    /// workers clone this to share the arenas and page tables.
     pub guest_mem: Option<Arc<RwLock<GuestMemory>>>,
     /// `Some` when the VM backend is active: the machine a worker thread joins
     /// with its own vCPU, in its own slot of the code cache and lookup table.
@@ -677,10 +674,7 @@ impl ProcessResources {
         let mut out = wie_cpu::ExecStats::default();
         for slot in slots.iter().filter(|s| s.key == key) {
             let slot_stats = lock(&slot.stats);
-            out.jit_insns = out.jit_insns.saturating_add(slot_stats.exec.jit_insns);
             out.iced_insns = out.iced_insns.saturating_add(slot_stats.exec.iced_insns);
-            out.cache_hits = out.cache_hits.saturating_add(slot_stats.exec.cache_hits);
-            out.code_invs = out.code_invs.saturating_add(slot_stats.exec.code_invs);
         }
         out
     }
@@ -692,9 +686,6 @@ impl ProcessResources {
     /// Session identity used to key [`WORKER_CPU_SLOTS`]: the address of the
     /// one shared backend object every engine in this session is built from.
     pub(crate) fn cpu_stats_key(&self) -> usize {
-        if let Some(jit) = &self.shared_jit {
-            return std::ptr::from_ref(jit.as_ref()) as usize;
-        }
         if let Some(mem) = &self.guest_mem {
             return std::ptr::from_ref(mem.as_ref()) as usize;
         }
@@ -705,11 +696,9 @@ impl ProcessResources {
     /// worker that has published a snapshot.
     ///
     /// `None` when the backend reports no stats at all (keeps the caller's
-    /// "profiling was never enabled" path intact). Shared-derived counters
-    /// (background compiles, chain-epoch bumps, compile timing) come from the
-    /// primary engine's snapshot exactly once — see
-    /// [`wie_cpu::JitStats::merge_engine`].
-    pub(crate) fn aggregate_cpu_stats(&mut self) -> Option<wie_cpu::JitStats> {
+    /// "profiling was never enabled" path intact). See
+    /// [`wie_cpu::CpuStats::merge_engine`].
+    pub(crate) fn aggregate_cpu_stats(&mut self) -> Option<wie_cpu::CpuStats> {
         let mut agg = self.with_mut(|e, _| e.cpu_stats())?;
         let key = self.cpu_stats_key();
         let slots = lock(worker_cpu_slots());
@@ -794,7 +783,6 @@ impl ProcessResources {
         let shared_winapi = Arc::clone(&self.shared_winapi);
         let shared_heap = Arc::clone(&self.shared_heap);
         let config = Arc::new(self.config.clone());
-        let shared_jit = self.shared_jit.clone();
         let guest_mem = self.guest_mem.clone();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let shared_vm = self.shared_vm.clone();
@@ -833,14 +821,11 @@ impl ProcessResources {
                         .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
                     break 'pick WorkerEngine::Vm(Arc::clone(shared), Arc::clone(mem));
                 }
-                if let Some(ref jit) = shared_jit {
-                    WorkerEngine::Ready(Box::new(JitCpu::new_shared(Arc::clone(jit))))
-                } else if let Some(ref mem) = guest_mem {
-                    let temp = IcedCpu::new_standalone_with_mem(Arc::clone(mem));
-                    WorkerEngine::Ready(Box::new(IcedCpu::new_shared(&temp)))
-                } else {
-                    anyhow::bail!("no shared memory for worker spawn")
-                }
+                let mem = guest_mem
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
+                let temp = IcedCpu::new_standalone_with_mem(Arc::clone(mem));
+                WorkerEngine::Ready(Box::new(IcedCpu::new_shared(&temp)))
             };
             // The TEB page is initialized through the worker's OWN engine, so
             // that happens in the thread as well: zero-filled page + standard
@@ -1261,7 +1246,7 @@ impl QuantumHooks for WorkerHooks {
     }
 }
 
-// ── Single worker main (JIT and Iced) ──────────────────────────────────
+// ── Single worker main (every backend) ─────────────────────────────────
 
 /// Where a worker's engine comes from.
 ///
@@ -1633,7 +1618,6 @@ mod tests {
         let mut resources = ProcessResources {
             config,
             engine,
-            shared_jit: None,
             guest_mem: Some(Arc::clone(&mem)),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             shared_vm: None,
@@ -1992,15 +1976,9 @@ mod tests {
             .exec;
         let aggregate = session.cpu_stats().expect("aggregate stats").exec;
 
-        let worker_total = workers.jit_insns.saturating_add(workers.iced_insns);
         assert!(
-            worker_total > 0,
+            workers.iced_insns > 0,
             "the guest's worker threads must have retired instructions"
-        );
-        assert_eq!(
-            aggregate.jit_insns,
-            primary.jit_insns.saturating_add(workers.jit_insns),
-            "aggregate jit_insns must be the primary engine plus every worker"
         );
         assert_eq!(
             aggregate.iced_insns,

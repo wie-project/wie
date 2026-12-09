@@ -4,7 +4,7 @@
 //!
 //! The knobs are **kill-switches for bisecting**, not configuration. See the
 //! "Environment knobs (full table)" section of `RUNBOOK.md`: the workflow
-//! is "suspect the JIT → `WIE_CPU=iced`", "string helper looks wrong →
+//! is "suspect the VM backend → `WIE_CPU=iced`", "string helper looks wrong →
 //! `WIE_STRING_BULK=0`". That workflow needs the variables to be settable *from
 //! the shell, at any moment, with no recompile*, so they must stay ambient
 //! process state read through `std::env` at the point of use. A `Config` struct
@@ -105,7 +105,7 @@ pub(crate) fn api_journal_path() -> Option<&'static str> {
 }
 
 /// `WIE_RUNTIME_PROFILE` — arm the runtime profile report (wall/CPU%, host
-/// stops, JIT counters, `mem_backend`).
+/// stops, CPU counters, `mem_backend`).
 ///
 /// Read **once**, during session construction in
 /// [`crate::session::RuntimeSession::from_init`], because arming the gate also

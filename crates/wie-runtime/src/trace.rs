@@ -167,7 +167,7 @@ pub struct MicroRunSummary {
     pub exit_code: Option<u32>,
     /// Full run segment.
     pub run: RuntimeRunSummary,
-    /// Active CPU backend name (`jit` / `iced`).
+    /// Active CPU backend name (`vm` / `iced`).
     pub cpu_backend: String,
     pub profile: Option<RuntimeProfile>,
 }
