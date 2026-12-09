@@ -527,11 +527,13 @@ impl VmCpu {
     /// translations already occupy.
     fn translate_unit(&self, guest: u64) -> Result<Unit, CpuError> {
         let known = &self.translated;
-        let mem = lock_rd(&self.mem);
         let base = guest & !0xfff;
         // Cache one 4 KiB executable page at a time so `discover` does not pay
-        // a `GuestMemory` permission check per instruction. Page-straddling
-        // fetches (within 14 bytes of a page end) fall back to `fetch_into`.
+        // a `GuestMemory` permission check per instruction. Acquire the read
+        // lock only on a page miss or straddle — never hold it across the full
+        // `translate_from` compile, or every `VirtualAlloc`/`VirtualFree`
+        // writer blocks behind multi-millisecond translations and starves
+        // `mem_read`/`mem_write` callers holding `shared_winapi`.
         let page_cache: RefCell<(u64, [u8; 4096])> = RefCell::new((u64::MAX, [0_u8; 4096]));
         let fetch = |ip: u64, out: &mut [u8; 15]| {
             if ip.wrapping_sub(base) >= CODE_WINDOW {
@@ -545,13 +547,13 @@ impl VmCpu {
                     out.copy_from_slice(&cache.1[off..off + 15]);
                     return 15;
                 }
-                if mem.fetch_exec_page(page, &mut cache.1) {
+                if lock_rd(&self.mem).fetch_exec_page(page, &mut cache.1) {
                     cache.0 = page;
                     out.copy_from_slice(&cache.1[off..off + 15]);
                     return 15;
                 }
             }
-            mem.fetch_into(ip, out).unwrap_or(0)
+            lock_rd(&self.mem).fetch_into(ip, out).unwrap_or(0)
         };
         translate_from(
             &fetch,
