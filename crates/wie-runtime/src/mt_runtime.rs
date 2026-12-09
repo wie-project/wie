@@ -981,6 +981,9 @@ struct WorkerHooks {
     /// touching a clock, so an unarmed run pays one relaxed atomic load per
     /// quantum and nothing else.
     timing: Arc<WorkerTimeStats>,
+    /// In-flight bridged guest callbacks (e.g. `CreateWindowExW` WndProc or
+    /// `InitOnceExecuteOnce` invoked on a worker thread).
+    pending_callbacks: Vec<crate::quantum::WorkerPendingCallback>,
 }
 
 impl QuantumHooks for WorkerHooks {
@@ -1018,6 +1021,62 @@ impl QuantumHooks for WorkerHooks {
         self.timing.add_stop();
     }
 
+    fn on_callback_return(
+        &mut self,
+        core: &mut QuantumCore<'_>,
+        mut guard: OrderedState<'_>,
+        _address: u64,
+        _api_index: usize,
+    ) -> Result<Step> {
+        let Some(pending) = self.pending_callbacks.pop() else {
+            return Ok(Step::ExitThread(1));
+        };
+        let winapi_state = &mut *guard;
+        let lresult = core.engine().read_rax()?;
+        if let crate::quantum::WorkerCallbackKind::Enumeration { id, .. } = pending.kind
+            && lresult != 0
+            && let Some(next_request) =
+                wie_winapi::port::advance_enumeration(core.engine(), winapi_state, id)?
+        {
+            let trampoline = core.layout().callback_return_trampoline_va;
+            crate::guest_callback::install_guest_enum_callback_frame(
+                core.engine(),
+                &next_request,
+                trampoline,
+                pending.dispatch_rsp,
+            )?;
+            self.pending_callbacks
+                .push(crate::quantum::WorkerPendingCallback {
+                    dispatch_rsp: pending.dispatch_rsp,
+                    kind: crate::quantum::WorkerCallbackKind::Enumeration {
+                        request: next_request,
+                        id,
+                    },
+                });
+            return Ok(Step::Next);
+        }
+        let outer_return = match pending.kind {
+            crate::quantum::WorkerCallbackKind::OneShot(req)
+            | crate::quantum::WorkerCallbackKind::Enumeration { request: req, .. } => {
+                req.outer_return
+            }
+            crate::quantum::WorkerCallbackKind::InitOnce(req) => {
+                wie_winapi::port::OuterReturn::Fixed(wie_winapi::port::complete_init_once(
+                    core.engine(),
+                    req,
+                    lresult,
+                )?)
+            }
+        };
+        let _ = crate::guest_callback::finish_guest_callback(
+            core.engine(),
+            pending.dispatch_rsp,
+            outer_return,
+        )?;
+        winapi_state.publish_last_error_to_guest(core.engine());
+        Ok(Step::Next)
+    }
+
     /// Worker dispatch, timed: the policy is the trait default (shared with
     /// `dispatch_worker_policy` so it cannot drift); this override only adds
     /// the wall clock the primary's `handler_ms` equivalent needs. Heap-fast
@@ -1032,7 +1091,14 @@ impl QuantumHooks for WorkerHooks {
         api_index: usize,
     ) -> Result<Step> {
         let t0 = self.timing.enabled().then(Instant::now);
-        let step = dispatch_worker_policy(core, guard, resolved, hook_address, api_index);
+        let step = dispatch_worker_policy(
+            core,
+            guard,
+            resolved,
+            hook_address,
+            api_index,
+            Some(&mut self.pending_callbacks),
+        );
         if let Some(t0) = t0 {
             self.timing.add_handler(t0.elapsed().as_nanos());
         }
@@ -1370,6 +1436,7 @@ fn run_worker(
         tid,
         teb_va: teb.va(),
         timing: Arc::clone(&worker_time),
+        pending_callbacks: Vec::new(),
     };
     loop {
         let step = match core.step(&mut hooks) {
@@ -1419,9 +1486,7 @@ fn run_worker(
                 }
             }
             Step::ExitThread(code) => {
-                if crate::knobs::mt_debug() {
-                    tracing::error!("[mt] worker_main exit tid={tid:#x} code={code}");
-                }
+                tracing::debug!(tid, code, "worker thread exited");
                 let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
                 finish_tid(&winapi_state, tid, code);
                 return engine;

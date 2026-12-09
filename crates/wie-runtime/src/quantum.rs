@@ -223,7 +223,7 @@ pub(crate) trait QuantumHooks {
         hook_address: u64,
         api_index: usize,
     ) -> Result<Step> {
-        dispatch_worker_policy(core, guard, resolved, hook_address, api_index)
+        dispatch_worker_policy(core, guard, resolved, hook_address, api_index, None)
     }
 
     /// Whether the delegate wants per-quantum timing observations (the
@@ -239,6 +239,23 @@ pub(crate) trait QuantumHooks {
     fn on_resolved(&mut self, _core: &mut QuantumCore<'_>, _ns: u128) {}
 }
 
+/// Saved frame for one in-flight guest callback on a worker thread.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WorkerCallbackKind {
+    OneShot(wie_winapi::port::GuestCallbackRequest),
+    Enumeration {
+        request: wie_winapi::port::GuestCallbackRequest,
+        id: u64,
+    },
+    InitOnce(wie_winapi::port::InitOnceCallbackRequest),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorkerPendingCallback {
+    pub(crate) dispatch_rsp: u64,
+    pub(crate) kind: WorkerCallbackKind,
+}
+
 /// The default dispatch policy as a free function — the worker behavior the
 /// [`QuantumHooks::dispatch`] default delegates to, exposed so a delegate can
 /// wrap it with its own observation (the worker's `WIE_RUNTIME_PROFILE`
@@ -249,6 +266,7 @@ pub(crate) fn dispatch_worker_policy(
     resolved: &ResolvedFakeApi,
     _hook_address: u64,
     _api_index: usize,
+    pending_callbacks: Option<&mut Vec<WorkerPendingCallback>>,
 ) -> Result<Step> {
     let winapi_state = &mut *guard;
     if winapi_state.is_process_dying() || winapi_state.is_thread_stopping(winapi_state.active_tid())
@@ -291,6 +309,67 @@ pub(crate) fn dispatch_worker_policy(
                 winapi_state.present().drain_pending_publishes();
                 return Ok(Step::Park(*reason));
             }
+            if let Some(WinApiControlSignal::GuestCallbackRequested { request }) = e.downcast_ref()
+                && let Some(callbacks) = pending_callbacks
+            {
+                let trampoline = core.layout().callback_return_trampoline_va;
+                let dispatch_rsp = crate::guest_callback::install_guest_callback_frame(
+                    core.engine(),
+                    request,
+                    trampoline,
+                )?;
+                callbacks.push(WorkerPendingCallback {
+                    dispatch_rsp,
+                    kind: WorkerCallbackKind::OneShot(*request),
+                });
+                return Ok(Step::Next);
+            }
+            if let Some(WinApiControlSignal::InitOnceCallbackRequested { request }) =
+                e.downcast_ref()
+                && let Some(callbacks) = pending_callbacks
+            {
+                let trampoline = core.layout().callback_return_trampoline_va;
+                let dispatch_rsp = crate::guest_callback::install_guest_init_once_frame(
+                    core.engine(),
+                    request,
+                    trampoline,
+                )?;
+                callbacks.push(WorkerPendingCallback {
+                    dispatch_rsp,
+                    kind: WorkerCallbackKind::InitOnce(*request),
+                });
+                return Ok(Step::Next);
+            }
+            if let Some(WinApiControlSignal::EnumerationCallbackRequested {
+                request,
+                enumeration_id,
+            }) = e.downcast_ref()
+                && let Some(callbacks) = pending_callbacks
+            {
+                let trampoline = core.layout().callback_return_trampoline_va;
+                let dispatch_rsp = core.engine().read_rsp()?;
+                crate::guest_callback::install_guest_enum_callback_frame(
+                    core.engine(),
+                    request,
+                    trampoline,
+                    dispatch_rsp,
+                )?;
+                callbacks.push(WorkerPendingCallback {
+                    dispatch_rsp,
+                    kind: WorkerCallbackKind::Enumeration {
+                        request: *request,
+                        id: *enumeration_id,
+                    },
+                });
+                return Ok(Step::Next);
+            }
+            tracing::warn!(
+                tid = format_args!("{:#x}", winapi_state.active_tid()),
+                library = %resolved.library,
+                name = %resolved.name,
+                error = %e,
+                "worker handler error; exiting thread"
+            );
             Ok(Step::ExitThread(1))
         }
     }

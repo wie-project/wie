@@ -1406,17 +1406,12 @@ pub(crate) fn handle_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let handle = engine.read_rcx()?;
     let is_event = match state.kernel.sync.object(handle) {
         Some(crate::KernelObject::Event(e)) => {
-            if false {
-                let signaled_before = e.state.lock().map_or(true, |guard| guard.signaled);
-                tracing::error!(
-                    handle = format_args!("{handle:#x}"),
-                    manual = e.manual_reset,
-                    signaled_before,
-                    waiters = e.waiters.len(),
-                    active_tid = format_args!("{:#x}", state.kernel.threads.current_tid()),
-                    "[mt] SetEvent"
-                );
-            }
+            tracing::debug!(
+                handle = format_args!("{handle:#x}"),
+                manual = e.manual_reset,
+                active_tid = format_args!("{:#x}", state.kernel.threads.current_tid()),
+                "SetEvent"
+            );
             e.set();
             true
         }
