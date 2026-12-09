@@ -6,14 +6,15 @@
 //! branch would evaluate it.
 
 use naga::{
-    Barrier, BinaryOperator, Binding, Block, BuiltIn, Expression, Function, FunctionArgument,
-    FunctionResult, GlobalVariable, Handle, Interpolation, Literal, Scalar, ScalarKind, Statement,
-    Type, TypeInner, UniqueArena, VectorSize,
+    Arena, Barrier, BinaryOperator, Binding, Block, BuiltIn, Expression, Function,
+    FunctionArgument, FunctionResult, GlobalVariable, Handle, Interpolation, Literal, Scalar,
+    ScalarKind, Statement, Type, TypeInner, UniqueArena, VectorSize,
 };
 
 use super::super::ir::{AtomicOp, ComputeBuiltins, Dest, IrStmt, LANES, ShaderModule, ThreadSpace};
 use super::super::{BuiltinSlot, ShaderError, SignatureParam, SignatureSlot};
 
+use super::double::Helpers;
 use super::types::{Globals, Types, align_up, builtin_name, sanitize};
 
 // ── Entry point ──────────────────────────────────────────────────────────────
@@ -67,6 +68,7 @@ pub(super) fn build_entry_point(
     types: &Types,
     globals: &Globals,
     naga_types: &mut UniqueArena<Type>,
+    functions: &mut Arena<Function>,
     stage: naga::ShaderStage,
 ) -> Result<Function, ShaderError> {
     let mut builder = Builder {
@@ -74,6 +76,8 @@ pub(super) fn build_entry_point(
         types,
         globals,
         naga_types,
+        functions,
+        soft_float: None,
         stage,
         function: Function::default(),
         emitted: 0,
@@ -109,6 +113,10 @@ pub(super) struct Builder<'a> {
     pub(super) types: &'a Types,
     pub(super) globals: &'a Globals,
     pub(super) naga_types: &'a mut UniqueArena<Type>,
+    /// The module's function arena, where the soft-float helpers live.
+    pub(super) functions: &'a mut Arena<Function>,
+    /// The double helpers, built the first time a double operation needs them.
+    pub(super) soft_float: Option<Helpers>,
     pub(super) stage: naga::ShaderStage,
     pub(super) function: Function,
     /// Expressions already covered by an `Emit`.
@@ -616,7 +624,13 @@ impl<'a> Builder<'a> {
     ) -> Result<(), ShaderError> {
         match statement {
             IrStmt::Write { dest, mask, value } => {
-                let loaded = self.value(value)?;
+                // A double operation is a call, which needs a block to sit in,
+                // so it is lowered here rather than through `value`.
+                let loaded = if matches!(value, super::super::ir::IrExpr::Double { .. }) {
+                    self.double_operation(value, block)?
+                } else {
+                    self.value(value)?
+                };
                 let bits = self.as_float(loaded);
                 let pointer = match dest {
                     Dest::Temp(register) => self.temp_pointer(*register),

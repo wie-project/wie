@@ -52,6 +52,7 @@ use super::{ShaderError, TranslateOptions, TranslatedShader};
 
 mod bindings;
 mod builder;
+mod double;
 mod ops;
 mod types;
 
@@ -79,7 +80,14 @@ pub(crate) fn translate(
     let mut naga_module = Module::default();
     let types = Types::new(&mut naga_module.types);
     let globals = declare_resources(&plan, &types, &mut naga_module);
-    let function = build_entry_point(module, &types, &globals, &mut naga_module.types, stage)?;
+    let function = build_entry_point(
+        module,
+        &types,
+        &globals,
+        &mut naga_module.types,
+        &mut naga_module.functions,
+        stage,
+    )?;
     // Naga reserves a workgroup size for compute entry points; every other
     // stage must declare none, or validation refuses the module.
     let workgroup_size = if stage == naga::ShaderStage::Compute {
