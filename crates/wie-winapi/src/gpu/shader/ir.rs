@@ -431,6 +431,34 @@ pub(crate) enum IrExpr {
     ThreadId {
         space: ThreadSpace,
     },
+    /// `vicp[vertex][register]`: an input control point of a hull or domain
+    /// shader, which is the vertex stage's output for that control point.
+    InputControlPoint {
+        vertex: Box<IrExpr>,
+        register: u32,
+    },
+    /// `vocp[vertex][register]`: a hull shader's output control point, as its
+    /// patch-constant phases read it back.
+    OutputControlPoint {
+        vertex: Box<IrExpr>,
+        register: u32,
+    },
+    /// `vpc[register]`: a patch constant, the values a hull shader's
+    /// patch-constant phases produced.
+    PatchConstant {
+        register: u32,
+    },
+    /// `vDomain`: the tessellator's domain location, `(u, v, w)` with `w` zero
+    /// outside a triangle patch.
+    DomainPoint,
+    /// `vOutputControlPointID`: which output control point the control-point
+    /// phase is writing.
+    ControlPointId,
+    /// `vForkInstanceID` / `vJoinInstanceID`: which instance of a patch-constant
+    /// phase this invocation is.
+    PhaseInstance {
+        fork: bool,
+    },
     /// A double-precision operation, producing two doubles: `.xy` is the first
     /// and `.zw` the second, low dword first. `to_naga` lowers it through the
     /// soft-float helpers rather than a Metal instruction, because Metal has no
@@ -444,13 +472,24 @@ pub(crate) enum IrExpr {
 }
 
 /// A destination a [`IrStmt::Write`] can target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum Dest {
     /// `r#`, the temp file.
     Temp(u32),
     /// `o#`, an output register; `to_naga` keeps an accumulator per register and
     /// assembles the entry point's result from them at the end.
     Output(u32),
+    /// `o[expr]`: an output register chosen by a computed index.
+    ///
+    /// Only a hull shader's patch-constant phases produce one — a patch
+    /// constant function that computes one factor per phase instance writes
+    /// `o[instance]` — so the tessellation lowering is the only reader that has
+    /// to honour it.
+    OutputIndexed {
+        /// The register the operand named, which the index is added to.
+        base: u32,
+        index: Box<IrExpr>,
+    },
 }
 
 /// A flow-control condition: `if_z`/`if_nz` on a register.
@@ -783,6 +822,118 @@ pub(crate) struct GeometryLayout {
     pub(crate) input_vertices: u32,
 }
 
+/// One entry of a hull shader's patch-constant signature (`PCSG`).
+///
+/// The register a patch constant lives in, plus the system value that says which
+/// tess factor it is — which is the only way to tell `SV_TessFactor` from
+/// `SV_InsideTessFactor`, since both carry the same semantic name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PatchConstant {
+    /// The `o#` register the value is written to.
+    pub(crate) register: u32,
+    /// The semantic index: the `1` in `SV_TessFactor[1]`.
+    pub(crate) index: u32,
+    /// `D3D_NAME`: 11 `quad_edge`, 12 `quad_inside`, 13 `tri_edge`,
+    /// 14 `tri_inside`, 15 `line_detail`, 16 `line_density`.
+    pub(crate) system_value: u32,
+    /// The write mask the declaration carried; the lowest set lane is the one
+    /// the tessellator reads.
+    pub(crate) mask: u8,
+}
+
+impl PatchConstant {
+    /// The `SV_TessFactor` / `SV_InsideTessFactor` value this entry names.
+    pub(crate) fn tess_factor(&self) -> Option<TessFactor> {
+        let edge = |ordinal: u32| {
+            Some(TessFactor {
+                kind: TessFactorKind::Edge,
+                ordinal,
+            })
+        };
+        let inside = |ordinal: u32| {
+            Some(TessFactor {
+                kind: TessFactorKind::Inside,
+                ordinal,
+            })
+        };
+        match self.system_value {
+            11 | 13 => edge(self.index),
+            12 | 14 => inside(self.index),
+            15 => chosen(TessFactorKind::Edge, 1),
+            16 => chosen(TessFactorKind::Edge, 0),
+            _ => None,
+        }
+    }
+}
+
+/// `Some` for a fixed ordinal, so the closers above stay one line each.
+const fn chosen(kind: TessFactorKind, ordinal: u32) -> Option<TessFactor> {
+    Some(TessFactor { kind, ordinal })
+}
+
+/// Which tess factor a patch-constant entry carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TessFactor {
+    pub(crate) kind: TessFactorKind,
+    /// The edge (or inside axis) index the value feeds.
+    pub(crate) ordinal: u32,
+}
+
+/// The two families of tess factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TessFactorKind {
+    /// `SV_TessFactor`: the per-edge factors, plus an isoline patch's line
+    /// density and line detail.
+    Edge,
+    /// `SV_InsideTessFactor`: the interior factors.
+    Inside,
+}
+
+/// What a hull shader declares and the phases it runs.
+///
+/// Present only when `hs_decls` was decoded, which makes it the answer to "is
+/// this a hull shader the tessellation pre-pass can lower".
+#[derive(Debug, Clone)]
+pub(crate) struct HullLayout {
+    /// `dcl_input_control_point_count`: how many control points one patch
+    /// carries in.
+    pub(crate) input_control_points: u32,
+    /// `dcl_output_control_point_count`.
+    pub(crate) output_control_points: u32,
+    /// `dcl_tessellator_domain`.
+    pub(crate) domain: super::tessellator::Domain,
+    /// `dcl_tessellator_partitioning`.
+    pub(crate) partitioning: super::tessellator::Partitioning,
+    /// `dcl_tessellator_output_primitive`.
+    pub(crate) output_primitive: super::tessellator::OutputPrimitive,
+    /// `dcl_hs_max_tessfactor`, which clamps every factor the shader produces.
+    pub(crate) max_tess_factor: f32,
+    /// The `hs_control_point_phase` body, empty when the shader omits the phase
+    /// — which is what the compiler does for a hull shader that passes its
+    /// control points through unchanged.
+    pub(crate) control_point_phase: Vec<IrStmt>,
+    /// The `hs_fork_phase` bodies with their `dcl_hs_fork_phase_instance_count`.
+    pub(crate) fork_phases: Vec<(Vec<IrStmt>, u32)>,
+    /// The `hs_join_phase` body, empty when the shader omits the phase.
+    pub(crate) join_phase: Vec<IrStmt>,
+    /// Whether an `hs_join_phase` appeared at all, which an empty body cannot
+    /// say on its own.
+    pub(crate) has_join_phase: bool,
+    /// The highest output register `dcl_indexrange` lets a computed write reach,
+    /// plus one, or `1` when the shader declares no range.
+    pub(crate) output_register_limit: u32,
+}
+
+/// What a domain shader declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DomainLayout {
+    /// `dcl_input_control_point_count`: the control points the hull shader
+    /// produced, which the tessellator tessellates.
+    pub(crate) control_points: u32,
+    /// `dcl_tessellator_domain`.
+    pub(crate) domain: super::tessellator::Domain,
+}
+
 /// One shader, decoded.
 #[derive(Debug, Clone)]
 pub(crate) struct ShaderModule {
@@ -807,6 +958,13 @@ pub(crate) struct ShaderModule {
     pub atomic_uavs: Vec<AtomicUav>,
     /// What a geometry shader declares, and `None` for every other stage.
     pub geometry: Option<GeometryLayout>,
+    /// What a hull shader declares and the phases it runs, and `None` for every
+    /// other stage.
+    pub hull: Option<HullLayout>,
+    /// What a domain shader declares, and `None` for every other stage.
+    pub domain: Option<DomainLayout>,
+    /// A hull shader's patch-constant signature, from its `PCSG` chunk.
+    pub patch_constants: Vec<PatchConstant>,
     /// The element count every UAV buffer is declared with, when the module is
     /// one the D3D11 layer synthesised for a geometry pre-pass.
     ///
@@ -835,6 +993,9 @@ impl ShaderModule {
             builtins: ComputeBuiltins::default(),
             atomic_uavs: Vec::new(),
             geometry: None,
+            hull: None,
+            domain: None,
+            patch_constants: Vec::new(),
             uav_words: None,
             body: Vec::new(),
         }
@@ -966,6 +1127,12 @@ impl ShaderModule {
                     expr(lod, buffer, space, out);
                 }
                 IrExpr::BufferRead { word, .. } => expr(word, buffer, space, out),
+                IrExpr::InputControlPoint { vertex, .. }
+                | IrExpr::OutputControlPoint { vertex, .. } => expr(vertex, buffer, space, out),
+                IrExpr::PatchConstant { .. }
+                | IrExpr::DomainPoint
+                | IrExpr::ControlPointId
+                | IrExpr::PhaseInstance { .. } => {}
                 IrExpr::Double { a, b, c, .. } => {
                     expr(a, buffer, space, out);
                     if let Some(operand) = b {

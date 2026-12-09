@@ -27,10 +27,12 @@
 //! `WARN` line says which shader feature the GPU path does not have.
 
 use super::super::ir::{
-    AtomicOp, BinOp, Condition, ConstantBuffer, ConvertOp, Dest, DoubleOp, GeometryLayout,
-    InfoKind, InputPrimitive, IrExpr, IrStmt, LANES, Level, MASK_ALL, OutputTopology, Sampler,
-    ShaderModule, SwitchCase, TerOp, Texture, TextureShape, Uav, UavKind, UnOp, WriteMask,
+    AtomicOp, BinOp, Condition, ConstantBuffer, ConvertOp, Dest, DomainLayout, DoubleOp,
+    GeometryLayout, HullLayout, InfoKind, InputPrimitive, IrExpr, IrStmt, LANES, Level, MASK_ALL,
+    OutputTopology, PatchConstant, Sampler, ShaderModule, SwitchCase, TerOp, Texture, TextureShape,
+    Uav, UavKind, UnOp, WriteMask,
 };
+use super::super::tessellator::{Domain, OutputPrimitive, Partitioning};
 use super::super::{ShaderError, ShaderStage, SignatureParam};
 use super::opcodes::*;
 use super::operand::Extended;
@@ -61,6 +63,25 @@ struct Frame {
     /// `if` only: the body collected up to `else`.
     then_body: Option<Vec<IrStmt>>,
     body: Vec<IrStmt>,
+}
+
+/// Which hull shader sub-shader the statements being decoded belong to.
+///
+/// A hull shader is not one program: `hs_decls` holds its declarations, and each
+/// phase that follows is a sub-program with its own invocation space, so a
+/// statement is only meaningful together with the phase it was written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HsPhase {
+    /// Outside every phase: the root body, which a hull shader does not have.
+    None,
+    /// `hs_decls`: declarations only, no statements.
+    Decls,
+    /// `hs_control_point_phase`: one invocation per output control point.
+    ControlPoint,
+    /// `hs_fork_phase`: one invocation per fork-phase instance.
+    Fork,
+    /// `hs_join_phase`: one invocation per patch.
+    Join,
 }
 
 /// Decode a program chunk into a module.
@@ -101,6 +122,23 @@ pub(super) fn decode_program(
         output_topology: None,
         max_output_vertices: 0,
         input_vertices: 0,
+        hull_phase: HsPhase::None,
+        hull_phase_body: Vec::new(),
+        hull_input_control_points: 0,
+        hull_output_control_points: 0,
+        hull_domain: None,
+        hull_partitioning: None,
+        hull_output_primitive: None,
+        hull_max_tess_factor: 64.0,
+        hull_fork_phases: Vec::new(),
+        hull_join_phase: Vec::new(),
+        hull_has_join_phase: false,
+        hull_pending_fork_instances: None,
+        hull_control_point_phase: Vec::new(),
+        hull_output_register_limit: 1,
+        domain_control_points: 0,
+        domain_tessellation_domain: None,
+        patch_constants: Vec::new(),
     };
     tokenizer.run()?;
     Ok(tokenizer.finish())
@@ -124,6 +162,34 @@ pub(super) struct Tokenizer {
     max_output_vertices: u32,
     /// The vertex count the geometry shader's `dcl_input v[n][m]` declared.
     input_vertices: u32,
+    /// Which hull phase is being decoded, and the statements it has collected.
+    hull_phase: HsPhase,
+    hull_phase_body: Vec<IrStmt>,
+    /// `dcl_input_control_point_count`.
+    hull_input_control_points: u32,
+    /// `dcl_output_control_point_count`.
+    hull_output_control_points: u32,
+    hull_domain: Option<Domain>,
+    hull_partitioning: Option<Partitioning>,
+    hull_output_primitive: Option<OutputPrimitive>,
+    /// `dcl_hs_max_tessfactor`, a float32 after the opcode token.
+    hull_max_tess_factor: f32,
+    /// The fork bodies closed so far, with their instance counts.
+    hull_fork_phases: Vec<(Vec<IrStmt>, u32)>,
+    hull_join_phase: Vec<IrStmt>,
+    hull_has_join_phase: bool,
+    /// A `dcl_hs_fork_phase_instance_count` that arrived before its phase.
+    hull_pending_fork_instances: Option<u32>,
+    /// The `hs_control_point_phase` body, once its phase closed.
+    hull_control_point_phase: Vec<IrStmt>,
+    /// The highest output register `dcl_indexrange` declared, plus one.
+    hull_output_register_limit: u32,
+    /// The control points a domain shader reads.
+    domain_control_points: u32,
+    domain_tessellation_domain: Option<Domain>,
+    /// The patch-constant system values `dcl_output_siv` named, before the
+    /// container's `PCSG` chunk (if any) confirms them.
+    patch_constants: Vec<PatchConstant>,
 }
 
 /// `dcl_temps`' count field, and `dcl_thread_group`'s three 10-bit sizes.
@@ -183,6 +249,7 @@ impl Tokenizer {
 
     /// Close the frame stack and hand back the module.
     fn finish(mut self) -> ShaderModule {
+        self.close_hull_phase();
         let mut body = Vec::new();
         while let Some(frame) = self.frames.pop() {
             body = close_frame(frame, body);
@@ -218,7 +285,64 @@ impl Tokenizer {
                 input_vertices: self.input_vertices.max(input.vertices()),
             });
         }
+        // The system values the patch-constant phases wrote, which say which of
+        // `o#` holds which tess factor. The container's `PCSG` chunk repeats
+        // them; `dxbc::decode` merges the two lists.
         self.module
+            .patch_constants
+            .clone_from(&self.patch_constants);
+        if self.module.stage == ShaderStage::Hull
+            && let (Some(domain), Some(partitioning), Some(output_primitive)) = (
+                self.hull_domain,
+                self.hull_partitioning,
+                self.hull_output_primitive,
+            )
+        {
+            // A hull shader's statements live in its phases, not in its root
+            // body, so anything left there is unreachable and dropped.
+            self.module.body.clear();
+            self.module.hull = Some(HullLayout {
+                input_control_points: self.hull_input_control_points,
+                output_control_points: self.hull_output_control_points,
+                domain,
+                partitioning,
+                output_primitive,
+                max_tess_factor: self.hull_max_tess_factor,
+                control_point_phase: self.hull_control_point_phase,
+                fork_phases: self.hull_fork_phases,
+                join_phase: self.hull_join_phase,
+                has_join_phase: self.hull_has_join_phase,
+                output_register_limit: self.hull_output_register_limit,
+            });
+        }
+        if self.module.stage == ShaderStage::Domain
+            && let Some(domain) = self.domain_tessellation_domain
+        {
+            self.module.domain = Some(DomainLayout {
+                control_points: self.domain_control_points.max(1),
+                domain,
+            });
+        }
+        self.module
+    }
+
+    /// Close the hull phase being decoded, filing its statements where the
+    /// layout wants them.
+    fn close_hull_phase(&mut self) {
+        let body = std::mem::take(&mut self.hull_phase_body);
+        match self.hull_phase {
+            HsPhase::ControlPoint => self.hull_control_point_phase = body,
+            HsPhase::Join => self.hull_join_phase = body,
+            HsPhase::Fork => {
+                if let Some(last) = self.hull_fork_phases.last_mut() {
+                    last.0 = body;
+                }
+            }
+            // A declaration phase carries no statements, and a body outside
+            // every phase belongs to no sub-shader.
+            HsPhase::None | HsPhase::Decls => {}
+        }
+        self.hull_phase = HsPhase::None;
     }
 
     /// A signature entry synthesized from a `dcl_*` operand.
@@ -283,6 +407,12 @@ impl Tokenizer {
 
     /// Append a statement to the innermost open block.
     fn push(&mut self, statement: IrStmt) {
+        // Inside a hull shader's phase there is no block stack to reach: the
+        // phase *is* the sub-program, and its statements belong to it.
+        if self.hull_phase != HsPhase::None {
+            self.hull_phase_body.push(statement);
+            return;
+        }
         if let Some(frame) = self.frames.last_mut() {
             frame.body.push(statement);
         }
@@ -439,6 +569,10 @@ impl Tokenizer {
             OP_RESINFO => self.info(token)?,
             OP_RET => {
                 self.push(IrStmt::Return);
+                if self.hull_phase != HsPhase::None {
+                    self.close_hull_phase();
+                    return Ok(false);
+                }
                 return Ok(true);
             }
             OP_ROUND_NE => self.unary(UnOp::RoundNearest, token)?,
@@ -555,6 +689,96 @@ impl Tokenizer {
                 self.clone_into_parent(close_frame(frame, Vec::new()));
             }
 
+            OP_HS_DECLS => {
+                self.close_hull_phase();
+                self.hull_phase = HsPhase::Decls;
+            }
+            OP_HS_CONTROL_POINT_PHASE => {
+                self.close_hull_phase();
+                self.hull_phase = HsPhase::ControlPoint;
+            }
+            OP_HS_FORK_PHASE => {
+                self.close_hull_phase();
+                self.hull_phase = HsPhase::Fork;
+                let instances = self.hull_pending_fork_instances.take().unwrap_or(1);
+                self.hull_fork_phases.push((Vec::new(), instances));
+            }
+            OP_HS_JOIN_PHASE => {
+                self.close_hull_phase();
+                self.hull_phase = HsPhase::Join;
+                self.hull_has_join_phase = true;
+            }
+            OP_DCL_INPUT_CONTROL_POINT_COUNT => {
+                let count = (token & DCL_CONTROL_POINT_COUNT_MASK) >> DCL_CONTROL_POINT_COUNT_SHIFT;
+                if self.module.stage == ShaderStage::Domain {
+                    self.domain_control_points = count;
+                } else {
+                    self.hull_input_control_points = count;
+                }
+            }
+            OP_DCL_OUTPUT_CONTROL_POINT_COUNT => {
+                self.hull_output_control_points =
+                    (token & DCL_CONTROL_POINT_COUNT_MASK) >> DCL_CONTROL_POINT_COUNT_SHIFT;
+            }
+            OP_DCL_TESS_DOMAIN => {
+                let field = (token & DCL_TESS_DOMAIN_MASK) >> DCL_TESS_MODE_SHIFT;
+                let Some(domain) = Domain::from_value(field) else {
+                    return Err(unsupported(format!(
+                        "`dcl_tessellator_domain` value {field}"
+                    )));
+                };
+                if self.module.stage == ShaderStage::Domain {
+                    self.domain_tessellation_domain = Some(domain);
+                } else {
+                    self.hull_domain = Some(domain);
+                }
+            }
+            OP_DCL_TESS_PARTITIONING => {
+                let field = (token & DCL_TESS_MODE_MASK) >> DCL_TESS_MODE_SHIFT;
+                let Some(partitioning) = Partitioning::from_value(field) else {
+                    return Err(unsupported(format!(
+                        "`dcl_tessellator_partitioning` value {field}"
+                    )));
+                };
+                self.hull_partitioning = Some(partitioning);
+            }
+            OP_DCL_TESS_OUTPUT_PRIMITIVE => {
+                let field = (token & DCL_TESS_MODE_MASK) >> DCL_TESS_MODE_SHIFT;
+                let Some(primitive) = OutputPrimitive::from_value(field) else {
+                    return Err(unsupported(format!(
+                        "`dcl_tessellator_output_primitive` value {field}"
+                    )));
+                };
+                self.hull_output_primitive = Some(primitive);
+            }
+            OP_DCL_HS_MAX_TESSFACTOR => {
+                // A raw float32 after the opcode token, not an operand.
+                self.hull_max_tess_factor = f32::from_bits(self.word()?);
+            }
+            OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT => {
+                let count = self.word()?.max(1);
+                match self.hull_fork_phases.last_mut() {
+                    Some(last) if self.hull_phase == HsPhase::Fork => last.1 = count,
+                    _ => self.hull_pending_fork_instances = Some(count),
+                }
+            }
+            OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT => {
+                // The join phase runs once per patch whatever the declaration
+                // says; the count is read to keep the token stream in step.
+                let _instances = self.word()?;
+            }
+            OP_DCL_INDEX_RANGE => {
+                // `dcl_indexrange o0.x 3`: the highest register a computed write
+                // may reach, which is what sizes the buffer those writes land in.
+                let operand = self.operand()?;
+                let base = operand
+                    .immediate_index(0)
+                    .ok_or_else(|| unsupported("a relative `dcl_indexrange` register"))?;
+                let count = self.word()?;
+                self.hull_output_register_limit = self
+                    .hull_output_register_limit
+                    .max(base.saturating_add(count));
+            }
             OP_DCL_GS_INPUT_PRIMITIVE => {
                 let field = (token >> DCL_GS_PRIMITIVE_SHIFT) & DCL_GS_PRIMITIVE_MASK;
                 let primitive = match field {
@@ -690,10 +914,60 @@ impl Tokenizer {
                     self.declared_inputs.push((register, operand.mask));
                     return Ok(false);
                 }
+                if matches!(self.module.stage, ShaderStage::Hull | ShaderStage::Domain) {
+                    // A hull or domain input declaration names one of the
+                    // tessellation register files. Only a control point register
+                    // is a signature entry; the rest are built-ins the layout
+                    // already describes.
+                    let operand = self.operand()?;
+                    match operand.kind {
+                        register::INPUT_CONTROL_POINT | register::INPUT => {
+                            let may_be_vertex_first = operand.index1.is_some();
+                            let register = if may_be_vertex_first {
+                                operand.immediate_index(1)
+                            } else {
+                                operand.immediate_index(0)
+                            };
+                            let Some(register) = register else {
+                                return Err(unsupported("a relative control point declaration"));
+                            };
+                            self.declared_inputs.push((register, operand.mask));
+                        }
+                        register::INPUT_PATCH_CONSTANT
+                        | register::INPUT_DOMAIN_POINT
+                        | register::OUTPUT_CONTROL_POINT_ID
+                        | register::INPUT_FORK_INSTANCE_ID
+                        | register::INPUT_JOIN_INSTANCE_ID => {}
+                        other => {
+                            return Err(unsupported(format!(
+                                "register kind {other} in a tessellation input declaration"
+                            )));
+                        }
+                    }
+                    return Ok(false);
+                }
                 // A `dcl_input` operand is an *input* register, which is why it
                 // cannot go through `destination`.
                 let (register, mask) = self.declared_register(&[register::INPUT])?;
                 self.declared_inputs.push((register, mask));
+            }
+            OP_DCL_OUTPUT_SIV if self.module.stage == ShaderStage::Hull => {
+                // `dcl_output_siv o#.mask, <D3D10_SB_NAME>`: in the SM5 token
+                // stream a system-value declaration carries one `D3D10_SB_NAME`
+                // word whose values 11..=22 identify each individual tess
+                // factor edge/inside slot. Map that to `(D3D_NAME, index)` so
+                // it matches `PCSG` entries uniformly.
+                let (register, mask) = self.declared_register(&[register::OUTPUT])?;
+                let sb_name = self.word()?;
+                self.declared_outputs.push((register, mask));
+                if let Some((system_value, index)) = sb_name_to_tess_factor(sb_name) {
+                    self.patch_constants.push(PatchConstant {
+                        register,
+                        index,
+                        system_value,
+                        mask,
+                    });
+                }
             }
             OP_DCL_OUTPUT | OP_DCL_OUTPUT_SGV | OP_DCL_OUTPUT_SIV => {
                 let (register, mask) = self.declared_register(&[register::OUTPUT])?;
@@ -1335,5 +1609,25 @@ impl Tokenizer {
             };
         }
         Ok(word)
+    }
+}
+
+/// Map a `D3D10_SB_NAME` from `dcl_output_siv` (values 11..=22) to the
+/// `(D3D_NAME, semantic_index)` pair used by `PCSG` and [`PatchConstant`].
+const fn sb_name_to_tess_factor(sb_name: u32) -> Option<(u32, u32)> {
+    match sb_name {
+        // D3D11_SB_NAME_FINAL_QUAD_{U_EQ_0,V_EQ_0,U_EQ_1,V_EQ_1}_EDGE_TESSFACTOR
+        11..=14 => Some((11, sb_name - 11)),
+        // D3D11_SB_NAME_FINAL_QUAD_{U,V}_INSIDE_TESSFACTOR
+        15..=16 => Some((12, sb_name - 15)),
+        // D3D11_SB_NAME_FINAL_TRI_{U,V,W}_EQ_0_EDGE_TESSFACTOR
+        17..=19 => Some((13, sb_name - 17)),
+        // D3D11_SB_NAME_FINAL_TRI_INSIDE_TESSFACTOR
+        20 => Some((14, 0)),
+        // D3D11_SB_NAME_FINAL_LINE_DETAIL_TESSFACTOR
+        21 => Some((15, 0)),
+        // D3D11_SB_NAME_FINAL_LINE_DENSITY_TESSFACTOR
+        22 => Some((16, 0)),
+        _ => None,
     }
 }
