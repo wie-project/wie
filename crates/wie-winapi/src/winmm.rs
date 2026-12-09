@@ -4,6 +4,12 @@ use crate::guest_memory::write_u64 as write_guest_u64;
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
+/// The MCI driver services (`mciGetDriverData`, `mciDriverNotify`,
+/// `mciLoadCommandResource`, …) a device driver calls back into winmm.
+pub(crate) mod mci;
+/// The `mmio*` RIFF file I/O the MCI codecs read their media through.
+pub(crate) mod mmio;
+
 /// `timeSetEvent` handles start here and count up — never 0, the documented
 /// failure value.
 const TIMER_HANDLE_BASE: u64 = 0x5500_0001;
@@ -114,6 +120,18 @@ pub struct WinmmState {
     /// past [`PLAYBACK_SINK_CAP`] new bytes are dropped (the cadence, not the
     /// content, drives the guest).
     playback_sink: Vec<u8>,
+    /// Open `mmio*` files, keyed by handle — see [`mmio`].
+    mmio_files: Vec<mmio::MmioFile>,
+    /// Next `mmio*` handle (0 = unseeded; the first open starts at
+    /// [`mmio::MMIO_HANDLE_BASE`]).
+    next_mmio_handle: u64,
+    /// Command-table handles handed out by `mciLoadCommandResource` — see
+    /// [`mci`].
+    mci_resource_tables: Vec<u64>,
+    /// Next `mciLoadCommandResource` handle (0 = unseeded).
+    next_mci_resource_table: u64,
+    /// Per-device driver data (`mciSetDriverData` / `mciGetDriverData`).
+    mci_driver_data: Vec<(u64, u64)>,
 }
 
 /// One live `timeSetEvent` registration.
@@ -432,8 +450,17 @@ impl WinmmState {
 crate::soft_dispatch::soft_exports! {
     ("closedriver", handle_driver_noop),
     ("defdriverproc", handle_def_driver_proc),
+    ("mcidrivernotify", mci::handle_mci_driver_notify),
+    ("mcifreecommandresource", mci::handle_mci_free_command_resource),
+    ("mcigetdriverdata", mci::handle_mci_get_driver_data),
+    ("mciloadcommandresource", mci::handle_mci_load_command_resource),
+    ("mcisetdriverdata", mci::handle_mci_set_driver_data),
+    ("midiingetdevcapsw", handle_midi_in_get_dev_caps_w),
+    ("midiingetnumdevs", handle_midi_in_get_num_devs),
     ("midioutgetdevcapsa", handle_midi_no_driver),
+    ("midioutgetdevcapsw", handle_midi_out_get_dev_caps_w),
     ("midioutgeterrortexta", handle_midi_out_get_error_text_a),
+    ("midioutgetnumdevs", handle_midi_out_get_num_devs),
     ("midioutprepareheader", handle_midi_no_driver),
     ("midioutreset", handle_midi_no_driver),
     ("midioutsetvolume", handle_midi_no_driver),
@@ -446,6 +473,12 @@ crate::soft_dispatch::soft_exports! {
     ("midistreamproperty", handle_midi_no_driver),
     ("midistreamrestart", handle_midi_no_driver),
     ("midistreamstop", handle_midi_no_driver),
+    ("mmioascend", mmio::handle_mmio_ascend),
+    ("mmioclose", mmio::handle_mmio_close),
+    ("mmiodescend", mmio::handle_mmio_descend),
+    ("mmioopenw", mmio::handle_mmio_open_w),
+    ("mmioread", mmio::handle_mmio_read),
+    ("mmioseek", mmio::handle_mmio_seek),
     ("opendriver", handle_driver_noop),
     ("senddrivermessage", handle_driver_noop),
     ("timebeginperiod", handle_time_begin_end_period),
@@ -466,8 +499,10 @@ crate::soft_dispatch::soft_exports! {
     ("waveoutgeterrortextw", handle_wave_out_get_error_text_w),
     ("waveoutgetnumdevs", handle_wave_out_get_num_devs),
     ("waveoutopen", handle_wave_out_open),
+    ("waveoutpause", handle_wave_out_pause),
     ("waveoutprepareheader", handle_wave_out_prepare_header),
     ("waveoutreset", handle_wave_out_reset),
+    ("waveoutrestart", handle_wave_out_restart),
     ("waveoutunprepareheader", handle_wave_out_unprepare_header),
     ("waveoutwrite", handle_wave_out_write),
 }
@@ -901,6 +936,105 @@ pub fn handle_wave_in_no_driver(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 /// driver, so every operation fails with `MMSYSERR_NODRIVER`.
 pub fn handle_midi_no_driver(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     no_driver(ctx)
+}
+
+/// `MMSYSERR_BADDEVICEID` — the device id is past the number of devices.
+const MMSYSERR_BADDEVICEID: u64 = 2;
+/// `MMSYSERR_INVALHANDLE` — the handle names no open device.
+const MMSYSERR_INVALHANDLE: u64 = 5;
+
+/// `sizeof(MIDIINCAPSW)` on x86-64: `wMid`, `wPid`, `vDriverVersion`,
+/// `szPname[32]`, `dwSupport`.
+const MIDIINCAPSW_SIZE: u64 = 76;
+/// `sizeof(MIDIOUTCAPSW)` on x86-64: `wMid`, `wPid`, `vDriverVersion`,
+/// `szPname[32]`, `wTechnology`, `wVoices`, `wNotes`, `wChannelMask`,
+/// `dwSupport`.
+const MIDIOUTCAPSW_SIZE: u64 = 84;
+
+/// Handles `WINMM.dll!midiInGetNumDevs` — no capture devices, so zero, which is
+/// the null result Windows reports on a machine with no MIDI input.
+pub fn handle_midi_in_get_num_devs(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
+/// Handles `WINMM.dll!midiOutGetNumDevs` — no output devices, so zero.
+///
+/// `dmusic.dll` enumerates ports through this pair, and zero devices is the
+/// answer that matches the rest of the surface (`waveIn`/`midiOut*` all report
+/// no driver): a guest sees an empty port list rather than a device it cannot
+/// then open.
+pub fn handle_midi_out_get_num_devs(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
+/// Shared `midiInGetDevCapsW` / `midiOutGetDevCapsW` body.
+///
+/// Windows validates the output buffer (`MMSYSERR_INVALPARAM`) and then the
+/// device id against the device count (`MMSYSERR_BADDEVICEID`). WIE has zero
+/// MIDI devices, so every id — including `MIDI_MAPPER` — is out of range and
+/// nothing is written.
+fn midi_get_dev_caps(
+    ctx: &mut HandlerContext<'_>,
+    api_name: &str,
+    caps_size: u64,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _device_id = engine
+        .read_rcx()
+        .with_context(|| format!("failed to read RCX for {api_name}"))?;
+    let caps_va = engine
+        .read_rdx()
+        .with_context(|| format!("failed to read RDX for {api_name}"))?;
+    let caps_len = engine
+        .read_r8()
+        .with_context(|| format!("failed to read R8 for {api_name}"))?;
+
+    let return_value = if caps_va == 0 || (caps_len & u64::from(u32::MAX)) < caps_size {
+        MMSYSERR_INVALPARAM
+    } else {
+        MMSYSERR_BADDEVICEID
+    };
+    ctx.finish(return_value)
+}
+
+/// Handles `WINMM.dll!midiInGetDevCapsW`.
+pub fn handle_midi_in_get_dev_caps_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    midi_get_dev_caps(ctx, "midiInGetDevCapsW", MIDIINCAPSW_SIZE)
+}
+
+/// Handles `WINMM.dll!midiOutGetDevCapsW`.
+pub fn handle_midi_out_get_dev_caps_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    midi_get_dev_caps(ctx, "midiOutGetDevCapsW", MIDIOUTCAPSW_SIZE)
+}
+
+/// Handles `WINMM.dll!waveOutPause` / `waveOutRestart`.
+///
+/// Signature: `MMRESULT waveOutPause(HWAVEOUT hwo)`. The fake device has no PCM
+/// queue to suspend (like `waveOutReset`, which drops only the queued `WOM_DONE`
+/// completions), so a valid handle is acknowledged with
+/// `MMSYSERR_NOERROR`; a handle that was never opened reports
+/// `MMSYSERR_INVALHANDLE`, as on Windows.
+pub fn handle_wave_out_pause(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    wave_out_transport(ctx, "waveOutPause")
+}
+
+/// Handles `WINMM.dll!waveOutRestart`.
+pub fn handle_wave_out_restart(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    wave_out_transport(ctx, "waveOutRestart")
+}
+
+/// Shared `waveOutPause` / `waveOutRestart` body: validate the device handle.
+fn wave_out_transport(ctx: &mut HandlerContext<'_>, api_name: &str) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let wave_out = engine
+        .read_rcx()
+        .with_context(|| format!("failed to read RCX for {api_name}"))?;
+    let return_value = if ctx.state.winmm().wave_out_record(wave_out).is_some() {
+        MMSYSERR_NOERROR
+    } else {
+        MMSYSERR_INVALHANDLE
+    };
+    ctx.finish(return_value)
 }
 
 /// The error text for the common `MMSYSERR_*` codes.
