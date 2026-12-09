@@ -380,6 +380,12 @@ pub(crate) enum Qualifier {
     Varying,
     Uniform,
     Const,
+    /// GLSL 1.30+ `in` — a vertex attribute in a vertex shader, a varying
+    /// input in a fragment shader.
+    In,
+    /// GLSL 1.30+ `out` — a varying output in a vertex shader, a colour
+    /// output in a fragment shader.
+    Out,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -417,14 +423,31 @@ pub(crate) struct FunctionDef {
     pub body: Vec<Stmt>,
 }
 
+/// A `uniform Block { … };` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UniformBlockDecl {
+    /// Block name (empty for an anonymous block).
+    pub name: String,
+    /// Members in declaration order (each is also a program uniform).
+    pub members: Vec<VarDecl>,
+}
+
 /// A parsed + typechecked shader (the compile output).
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedShader {
+    /// The `#version` the source declared (110 = the legacy default).
+    pub version: u32,
     pub functions: Vec<FunctionDef>,
     /// Index into `functions` of `main()`.
     pub main: usize,
     /// Uniform declaration names (in order).
     pub uniforms: Vec<String>,
+    /// Uniform name → declared type (typed defaults for reads before a set).
+    pub uniform_types: HashMap<String, GlslType>,
+    /// `uniform Block { … };` declarations in order.
+    pub blocks: Vec<UniformBlockDecl>,
+    /// Fragment colour outputs (`out vec4 color;`); empty in a vertex shader.
+    pub fragment_outputs: Vec<String>,
     /// Varying declaration names (in order).
     pub varyings: Vec<String>,
     /// Varying name → component count (from the declared type).
@@ -443,6 +466,11 @@ struct Parser {
 impl Parser {
     fn peek(&self) -> &Tok {
         self.toks.get(self.pos).unwrap_or(&Tok::Eof)
+    }
+
+    /// The token `offset` positions ahead of the cursor.
+    fn peek_at(&self, offset: usize) -> &Tok {
+        self.toks.get(self.pos.saturating_add(offset)).unwrap_or(&Tok::Eof)
     }
 
     fn next(&mut self) -> Tok {
@@ -486,8 +514,13 @@ impl Parser {
         &mut self,
         functions: &mut Vec<FunctionDef>,
         globals: &mut Vec<VarDecl>,
+        blocks: &mut Vec<UniformBlockDecl>,
     ) -> Result<(), String> {
+        let _location = self.parse_layout();
         let qual = self.parse_qualifier();
+        if qual == Qualifier::Uniform && self.uniform_block_follows() {
+            return self.parse_uniform_block(blocks);
+        }
         let type_name = self.expect_ident("type")?;
         let name = self.expect_ident("identifier")?;
         // Function?
@@ -543,6 +576,90 @@ impl Parser {
         Ok(())
     }
 
+    /// `layout(location = N, …)` — parsed and discarded (the attribute and
+    /// varying slots this renderer exposes are fixed by `gl_Vertex`/`pos`).
+    fn parse_layout(&mut self) -> Option<u32> {
+        let Tok::Ident(keyword) = self.peek() else {
+            return None;
+        };
+        if keyword != "layout" {
+            return None;
+        }
+        self.next();
+        if !self.eat_sym("(") {
+            return None;
+        }
+        let mut location = None;
+        let mut depth = 1_u32;
+        while depth > 0 {
+            match self.next() {
+                Tok::Sym(sym) if sym == "(" => depth = depth.saturating_add(1),
+                Tok::Sym(sym) if sym == ")" => depth = depth.saturating_sub(1),
+                Tok::Sym(sym) if sym == "=" => {
+                    if let Tok::Int(value) = self.peek().clone() {
+                        self.next();
+                        location = u32::try_from(value).ok();
+                    }
+                }
+                Tok::Eof => break,
+                _ => {}
+            }
+        }
+        location
+    }
+
+    /// Whether a `uniform` declaration is a block (`uniform B {`, `uniform {`).
+    fn uniform_block_follows(&self) -> bool {
+        if self.peek() == &Tok::Sym("{".to_owned()) {
+            return true;
+        }
+        matches!(self.peek(), Tok::Ident(_)) && self.peek_at(1) == &Tok::Sym("{".to_owned())
+    }
+
+    /// `uniform [BlockName] { type member; … } [instance];`.
+    fn parse_uniform_block(
+        &mut self,
+        blocks: &mut Vec<UniformBlockDecl>,
+    ) -> Result<(), String> {
+        let name = if self.peek_at(1) == &Tok::Sym("{".to_owned()) {
+            self.expect_ident("block name")?
+        } else {
+            String::new()
+        };
+        self.expect_sym("{")?;
+        let mut members = Vec::new();
+        while self.peek() != &Tok::Sym("}".to_owned()) {
+            if self.peek() == &Tok::Eof {
+                return Err("unexpected end of shader in a uniform block".to_owned());
+            }
+            let _member_layout = self.parse_layout();
+            let type_name = self.expect_ident("block member type")?;
+            if parse_type_name(&type_name).is_none() {
+                return Err(format!(
+                    "line {}: unknown uniform-block member type '{type_name}'",
+                    self.pos
+                ));
+            }
+            let member_name = self.expect_ident("block member name")?;
+            self.expect_sym(";")?;
+            members.push(VarDecl {
+                qualifier: Qualifier::Uniform,
+                type_name,
+                name: member_name,
+                init: None,
+            });
+        }
+        self.expect_sym("}")?;
+        // An optional instance name keeps its members addressable by their
+        // plain names (no struct member access in this subset).
+        if matches!(self.peek(), Tok::Ident(_)) {
+            self.next();
+        }
+        self.expect_sym(";")?;
+        blocks.push(UniformBlockDecl { name, members });
+        Ok(())
+    }
+
     fn parse_qualifier(&mut self) -> Qualifier {
         let name = match self.peek() {
             Tok::Ident(n) => n.clone(),
@@ -553,6 +670,8 @@ impl Parser {
             "varying" => Qualifier::Varying,
             "uniform" => Qualifier::Uniform,
             "const" => Qualifier::Const,
+            "in" => Qualifier::In,
+            "out" => Qualifier::Out,
             "highp" | "mediump" | "lowp" => {
                 // Precision qualifier — parsed and ignored.
                 self.next();
@@ -1181,18 +1300,19 @@ impl<'a> TypeChecker<'a> {
                 Ok(yes_ty)
             }
             Expr::Call { name, args } => {
-                // Builtin texture sampler: texture2D(sampler2D, vec2) → vec4.
-                if name == "texture2D" {
+                // Builtin texture sampler: texture2D/texture(sampler2D, vec2)
+                // → vec4 (`texture()` is the GLSL 1.30+ spelling).
+                if name == "texture2D" || name == "texture" {
                     if args.len() != 2 {
-                        return Err("texture2D expects (sampler2D, vec2)".to_owned());
+                        return Err(format!("{name} expects (sampler2D, vec2)"));
                     }
                     let sampler_ty = self.check_expr(&args[0], scopes)?;
                     let coord_ty = self.check_expr(&args[1], scopes)?;
                     if sampler_ty != GlslType::Scalar(BaseType::Sampler) {
-                        return Err("texture2D first arg must be a sampler2D".to_owned());
+                        return Err(format!("{name} first arg must be a sampler2D"));
                     }
                     if coord_ty != GlslType::Vec(BaseType::Float, 2) {
-                        return Err("texture2D second arg must be a vec2".to_owned());
+                        return Err(format!("{name} second arg must be a vec2"));
                     }
                     return Ok(GlslType::Vec(BaseType::Float, 4));
                 }
@@ -1263,6 +1383,10 @@ impl<'a> TypeChecker<'a> {
             }
             "gl_FragCoord" if self.kind == GL_FRAGMENT_SHADER => {
                 Some(GlslType::Vec(BaseType::Float, 4))
+            }
+            // GLSL 1.30+ vertex-shader inputs.
+            "gl_VertexID" | "gl_InstanceID" if self.kind == GL_VERTEX_SHADER => {
+                Some(GlslType::Scalar(BaseType::Int))
             }
             _ => None,
         }
@@ -1489,6 +1613,21 @@ pub(crate) struct ProgramObject {
     /// Uniform name → location.
     pub uniform_index: HashMap<String, usize>,
     pub active_attributes: usize,
+    /// `uniform Block { … }` bindings (members are uniforms above).
+    pub uniform_blocks: Vec<UniformBlock>,
+}
+
+/// A program's linked uniform block: its members and the binding point the
+/// buffer comes from (`glUniformBlockBinding`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UniformBlock {
+    /// Block name as declared (`""` for an anonymous block).
+    pub name: String,
+    /// Members in declaration order, with their declared types (the std140
+    /// layout is derived from these).
+    pub members: Vec<(String, GlslType)>,
+    /// Uniform-buffer binding point (`glBindBufferBase` index).
+    pub binding: u32,
 }
 
 /// The linked + validated vertex stage.
@@ -1510,6 +1649,9 @@ pub(crate) struct LinkedFragmentShader {
     pub varying_slots: HashMap<String, usize>,
     /// Varying name → component count (from the declared type).
     pub varying_comps: HashMap<String, u32>,
+    /// The GLSL 1.30+ `out` variable that carries the fragment colour
+    /// (`None` = the shader writes `gl_FragColor`).
+    pub output_name: Option<String>,
 }
 
 /// `glCreateShader(kind)` — a new shader object id (0 on failure).
@@ -1591,6 +1733,7 @@ pub(crate) fn gl_create_program(ctx: &mut GlCtx) -> u32 {
         uniforms: Vec::new(),
         uniform_index: HashMap::new(),
         active_attributes: 0,
+        uniform_blocks: Vec::new(),
     });
     id
 }
@@ -1631,12 +1774,13 @@ pub(crate) fn gl_link_program(ctx: &mut GlCtx, program: u32) {
     let vs_index = attached_shader_index(&ctx.shaders, &attached, GL_VERTEX_SHADER);
     let fs_index = attached_shader_index(&ctx.shaders, &attached, GL_FRAGMENT_SHADER);
     match link_stages(&ctx.shaders, &attached, vs_index, fs_index) {
-        Ok((vs, fs, uniforms, uniform_index, attribute_count)) => {
-            prog.vs = vs;
-            prog.fs = fs;
-            prog.uniforms = uniforms;
-            prog.uniform_index = uniform_index;
-            prog.active_attributes = attribute_count;
+        Ok(stages) => {
+            prog.vs = stages.vs;
+            prog.fs = stages.fs;
+            prog.uniforms = stages.uniforms;
+            prog.uniform_index = stages.uniform_index;
+            prog.active_attributes = stages.attribute_count;
+            prog.uniform_blocks = stages.uniform_blocks;
             prog.linked = true;
             prog.info_log.clear();
         }
@@ -1656,16 +1800,14 @@ fn attached_shader_index(shaders: &[ShaderObject], attached: &[u32], kind: u32) 
 }
 
 /// The linked program stages + the uniform table a `ProgramObject` needs.
-///
-/// `(vs, fs, uniform_values, uniform_index, attribute_count)` — kept as a
-/// tuple so the caller can destructure without naming an intermediate type.
-type LinkedStages = (
-    Option<LinkedVertexShader>,
-    Option<LinkedFragmentShader>,
-    Vec<GlslVal>,
-    HashMap<String, usize>,
-    usize,
-);
+struct LinkedStages {
+    vs: Option<LinkedVertexShader>,
+    fs: Option<LinkedFragmentShader>,
+    uniforms: Vec<GlslVal>,
+    uniform_index: HashMap<String, usize>,
+    attribute_count: usize,
+    uniform_blocks: Vec<UniformBlock>,
+}
 
 fn link_stages(
     shaders: &[ShaderObject],
@@ -1675,6 +1817,7 @@ fn link_stages(
 ) -> Result<LinkedStages, String> {
     let mut uniforms: Vec<GlslVal> = Vec::new();
     let mut uniform_index = HashMap::new();
+    let mut uniform_blocks: Vec<UniformBlock> = Vec::new();
     let mut attribute_count = 0_usize;
 
     let vs = if let Some(shader_index) = vs_index {
@@ -1701,9 +1844,8 @@ fn link_stages(
             }
             varying_slots.insert(varying_name.clone(), i);
         }
-        for name in &parsed.uniforms {
-            register_uniform(&mut uniforms, &mut uniform_index, name.clone(), 0.0);
-        }
+        register_uniforms(&parsed, &mut uniforms, &mut uniform_index);
+        link_blocks(&parsed, &mut uniforms, &mut uniform_index, &mut uniform_blocks)?;
         Some(LinkedVertexShader {
             functions: parsed.functions.clone(),
             main: parsed.main,
@@ -1737,38 +1879,112 @@ fn link_stages(
                 }
             }
         }
-        for name in &parsed.uniforms {
-            register_uniform(&mut uniforms, &mut uniform_index, name.clone(), 0.0);
-        }
+        register_uniforms(&parsed, &mut uniforms, &mut uniform_index);
+        link_blocks(&parsed, &mut uniforms, &mut uniform_index, &mut uniform_blocks)?;
+        let fragment_output = parsed.fragment_outputs.first().cloned();
         Some(LinkedFragmentShader {
             functions: parsed.functions.clone(),
             main: parsed.main,
             varying_slots,
             varying_comps: parsed.varying_comps.clone(),
+            output_name: fragment_output,
         })
     } else {
         None
     };
 
+    // GLSL requires every stage of a program to declare the same `#version`.
+    if let (Some(vs_index), Some(fs_index)) = (vs_index, fs_index) {
+        let vs_version = shaders.get(vs_index).and_then(|s| s.parsed.as_ref()).map(|p| p.version);
+        let fs_version = shaders.get(fs_index).and_then(|s| s.parsed.as_ref()).map(|p| p.version);
+        if let (Some(vs_version), Some(fs_version)) = (vs_version, fs_version)
+            && vs_version != fs_version
+        {
+            return Err(format!(
+                "link: stages declare different GLSL versions ({vs_version} vs {fs_version})"
+            ));
+        }
+    }
     // The program must have at least one stage (a program with neither is
     // a link error).
     if vs.is_none() && fs.is_none() {
         return Err("link: program has no shaders attached".to_owned());
     }
-    Ok((vs, fs, uniforms, uniform_index, attribute_count))
+    Ok(LinkedStages {
+        vs,
+        fs,
+        uniforms,
+        uniform_index,
+        attribute_count,
+        uniform_blocks,
+    })
+}
+
+/// Register a stage's uniform declarations, typed so an unset uniform reads
+/// as its declared zero (a `vec4` uniform is `vec4(0)`, not a float).
+fn register_uniforms(
+    parsed: &ParsedShader,
+    uniforms: &mut Vec<GlslVal>,
+    uniform_index: &mut HashMap<String, usize>,
+) {
+    for name in &parsed.uniforms {
+        let zero = parsed
+            .uniform_types
+            .get(name)
+            .copied()
+            .map_or(GlslVal::F32(0.0), zero_value);
+        register_uniform(uniforms, uniform_index, name.clone(), zero);
+    }
+}
+
+/// Register a stage's `uniform Block { … };` members + the block records.
+///
+/// Two stages declaring the same block share one set of member uniforms (and
+/// one block record): the link is by name, exactly like plain uniforms.
+fn link_blocks(
+    parsed: &ParsedShader,
+    uniforms: &mut Vec<GlslVal>,
+    uniform_index: &mut HashMap<String, usize>,
+    uniform_blocks: &mut Vec<UniformBlock>,
+) -> Result<(), String> {
+    for block in &parsed.blocks {
+        let mut members = Vec::with_capacity(block.members.len());
+        for member in &block.members {
+            let member_ty = parse_type_name(&member.type_name)
+                .ok_or_else(|| format!("link: unknown block member type '{}'", member.type_name))?;
+            register_uniform(
+                uniforms,
+                uniform_index,
+                member.name.clone(),
+                zero_value(member_ty),
+            );
+            members.push((member.name.clone(), member_ty));
+        }
+        if let Some(existing) = uniform_blocks.iter_mut().find(|b| b.name == block.name) {
+            existing.members = members;
+        } else {
+            uniform_blocks.push(UniformBlock {
+                name: block.name.clone(),
+                members,
+                // Binding point 0 until `glUniformBlockBinding` says otherwise.
+                binding: 0,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn register_uniform(
     uniforms: &mut Vec<GlslVal>,
     uniform_index: &mut HashMap<String, usize>,
     name: String,
-    default: f32,
+    default: GlslVal,
 ) {
     if uniform_index.contains_key(&name) {
         return;
     }
     let location = uniforms.len();
-    uniforms.push(GlslVal::F32(default));
+    uniforms.push(default);
     uniform_index.insert(name, location);
 }
 
@@ -1954,31 +2170,67 @@ pub(crate) fn gl_program_active_attributes(ctx: &GlCtx, id: u32) -> i32 {
 // ── Shader parse entry point ────────────────────────────────────────────
 
 fn parse_shader(source: &str, kind: u32) -> Result<ParsedShader, String> {
-    let toks = lex(source)?;
+    let (version, body) = split_version(source);
+    if !matches!(version, 100 | 110 | 120 | 130 | 140 | 150 | 330) {
+        return Err(format!(
+            "unsupported GLSL version {version} (supported: 100, 110, 120, 130, 140, 150, 330)"
+        ));
+    }
+    let toks = lex(&body)?;
     let mut parser = Parser { toks, pos: 0 };
     let mut functions = Vec::new();
     let mut globals = Vec::new();
+    let mut blocks = Vec::new();
     while parser.peek() != &Tok::Eof {
-        parser.parse_top_level_decl(&mut functions, &mut globals)?;
+        parser.parse_top_level_decl(&mut functions, &mut globals, &mut blocks)?;
     }
     let mut uniforms = Vec::new();
+    let mut uniform_types = HashMap::new();
     let mut varyings = Vec::new();
     let mut varying_comps = HashMap::new();
     let mut attributes = Vec::new();
+    let mut fragment_outputs = Vec::new();
     for global_decl in &globals {
         match global_decl.qualifier {
-            Qualifier::Uniform => uniforms.push(global_decl.name.clone()),
-            Qualifier::Varying => {
-                varyings.push(global_decl.name.clone());
+            Qualifier::Uniform => {
+                uniforms.push(global_decl.name.clone());
                 if let Some(var_ty) = parse_type_name(&global_decl.type_name) {
-                    varying_comps.insert(
-                        global_decl.name.clone(),
-                        u32::try_from(var_ty.components()).unwrap_or(0),
+                    uniform_types.insert(global_decl.name.clone(), var_ty);
+                }
+            }
+            Qualifier::Varying => record_varying(
+                &mut varyings,
+                &mut varying_comps,
+                &global_decl.name,
+                &global_decl.type_name,
+            ),
+            Qualifier::Attribute => attributes.push(global_decl.name.clone()),
+            // GLSL 1.30+: `in`/`out` mean different things per stage.
+            Qualifier::In => {
+                if kind == GL_VERTEX_SHADER {
+                    attributes.push(global_decl.name.clone());
+                } else {
+                    record_varying(
+                        &mut varyings,
+                        &mut varying_comps,
+                        &global_decl.name,
+                        &global_decl.type_name,
                     );
                 }
             }
-            Qualifier::Attribute => attributes.push(global_decl.name.clone()),
-            _ => {}
+            Qualifier::Out => {
+                if kind == GL_VERTEX_SHADER {
+                    record_varying(
+                        &mut varyings,
+                        &mut varying_comps,
+                        &global_decl.name,
+                        &global_decl.type_name,
+                    );
+                } else {
+                    fragment_outputs.push(global_decl.name.clone());
+                }
+            }
+            Qualifier::Const | Qualifier::None => {}
         }
     }
     let main = functions
@@ -1986,19 +2238,31 @@ fn parse_shader(source: &str, kind: u32) -> Result<ParsedShader, String> {
         .position(|f| f.name == "main")
         .ok_or("shader has no main() function".to_owned())?;
     let parsed = ParsedShader {
+        version,
         functions,
         main,
         uniforms,
+        uniform_types,
+        blocks,
+        fragment_outputs,
         varyings,
         varying_comps,
         attributes,
     };
-    // Typecheck with the global symbol table.
+    // Typecheck with the global symbol table (block members are global
+    // uniforms in GLSL 1.50+ — they are read by their plain member name).
     let mut globals_table = HashMap::new();
     for global_decl in &globals {
         let var_ty = parse_type_name(&global_decl.type_name)
             .ok_or_else(|| format!("unknown global type '{}'", global_decl.type_name))?;
         globals_table.insert(global_decl.name.clone(), var_ty);
+    }
+    for block in &parsed.blocks {
+        for member in &block.members {
+            let member_ty = parse_type_name(&member.type_name)
+                .ok_or_else(|| format!("unknown uniform-block member type '{}'", member.type_name))?;
+            globals_table.insert(member.name.clone(), member_ty);
+        }
     }
     let mut checker = TypeChecker {
         parsed: &parsed,
@@ -2008,4 +2272,90 @@ fn parse_shader(source: &str, kind: u32) -> Result<ParsedShader, String> {
     };
     checker.typecheck()?;
     Ok(parsed)
+}
+
+/// Record one varying declaration (name order + declared component count).
+fn record_varying(
+    varyings: &mut Vec<String>,
+    varying_comps: &mut HashMap<String, u32>,
+    name: &str,
+    type_name: &str,
+) {
+    varyings.push(name.to_owned());
+    if let Some(var_ty) = parse_type_name(type_name) {
+        varying_comps.insert(
+            name.to_owned(),
+            u32::try_from(var_ty.components()).unwrap_or(0),
+        );
+    }
+}
+
+/// Strip a leading `#version` directive, returning `(version, body)`.
+///
+/// `#version 130` / `140` / `150` / `330 core` (and the legacy `110` /
+/// ES `100`) are all accepted: the front end parses one GLSL dialect and the
+/// version only records what the source declared. A source without the
+/// directive is GLSL 1.10, the legacy default.
+#[must_use]
+fn split_version(source: &str) -> (u32, String) {
+    let mut version = 110_u32;
+    let mut body = String::with_capacity(source.len());
+    let mut directive_window_open = true;
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if directive_window_open && trimmed.starts_with("#version") {
+            version = trimmed
+                .trim_start_matches("#version")
+                .split_whitespace()
+                .next()
+                .and_then(|token| token.parse::<u32>().ok())
+                .unwrap_or(110);
+            directive_window_open = false;
+            body.push('\n');
+            continue;
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
+            // Per spec `#version` must be the first non-comment line.
+            directive_window_open = false;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    (version, body)
+}
+
+/// The std140 `(alignment, size)` of a member type, in bytes.
+///
+/// Only the rules that matter for the scalar/vector/matrix members this
+/// front end accepts: a `vec3`/`vec4`/`matN` member starts on a 16-byte
+/// boundary, a `vec2` on an 8-byte one, and a matrix column occupies a full
+/// `vec4` slot.
+#[must_use]
+pub(crate) fn std140_layout(ty: GlslType) -> (usize, usize) {
+    match ty {
+        GlslType::Scalar(_) => (4, 4),
+        GlslType::Vec(_, 2) => (8, 8),
+        GlslType::Vec(_, 3) => (16, 16),
+        GlslType::Vec(_, 4) => (16, 16),
+        GlslType::Vec(_, _) => (4, 4),
+        GlslType::Mat(2) => (8, 16),
+        GlslType::Mat(3) => (16, 48),
+        GlslType::Mat(_) => (16, 64),
+    }
+}
+
+/// The zero/default value of a declared type (an unset uniform reads as 0).
+#[must_use]
+pub(crate) fn zero_value(ty: GlslType) -> GlslVal {
+    match ty {
+        GlslType::Scalar(BaseType::Sampler) => GlslVal::Sampler(0),
+        GlslType::Scalar(BaseType::Bool) => GlslVal::Bool(false),
+        GlslType::Scalar(_) => GlslVal::F32(0.0),
+        GlslType::Vec(_, 2) => GlslVal::V2([0.0; 2]),
+        GlslType::Vec(_, 3) => GlslVal::V3([0.0; 3]),
+        GlslType::Vec(_, _) => GlslVal::V4([0.0; 4]),
+        GlslType::Mat(2) => GlslVal::Mat2([0.0; 4]),
+        GlslType::Mat(3) => GlslVal::Mat3([0.0; 9]),
+        GlslType::Mat(_) => GlslVal::Mat4([0.0; 16]),
+    }
 }

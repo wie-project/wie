@@ -42,6 +42,8 @@ pub(crate) const GL_ARRAY_BUFFER: u32 = 0x8892;
 pub(crate) const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
 /// `GL_ARRAY_BUFFER_BINDING`.
 pub(crate) const GL_ARRAY_BUFFER_BINDING: u32 = 0x8894;
+/// `GL_UNIFORM_BUFFER` (the `glBindBuffer` target for UBOs).
+pub(crate) const GL_UNIFORM_BUFFER: u32 = 0x8A11;
 /// `GL_ELEMENT_ARRAY_BUFFER_BINDING`.
 /// `GL_STATIC_DRAW` (buffer usage — accepted, ignored). The usage hint is
 /// not modelled; the constant documents the accepted value (referenced by
@@ -74,6 +76,8 @@ pub(crate) struct ClientArray {
     pub(crate) stride: u32,
     /// Data source (guest VA or VBO offset).
     pub(crate) source: ArraySource,
+    /// `glVertexAttribDivisor` — 0 advances per vertex, N per N instances.
+    pub(crate) divisor: u32,
 }
 
 impl Default for ClientArray {
@@ -84,6 +88,7 @@ impl Default for ClientArray {
             type_: GL_FLOAT,
             stride: 0,
             source: ArraySource::Guest(0),
+            divisor: 0,
         }
     }
 }
@@ -288,21 +293,43 @@ fn buffer_bytes(buffers: &[BufferObject], id: u32) -> Option<&[u8]> {
         .map(|b| b.data.as_slice())
 }
 
+/// The array element an attribute reads for a draw: a per-vertex array reads
+/// `index`, an instanced array (`divisor > 0`) reads `instance / divisor`.
+#[must_use]
+fn attribute_index(array: &ClientArray, index: u32, instance: u32) -> u32 {
+    // A divisor of 0 is the per-vertex case (`checked_div` answers `None`).
+    instance.checked_div(array.divisor).unwrap_or(index)
+}
+
 /// Build one array-draw vertex (position + current/array color/texcoord +
-/// normal, lit when `GL_LIGHTING` is on).
+/// normal, lit when `GL_LIGHTING` is on). `index` is the vertex index,
+/// `instance` the current instance index (0 for non-instanced draws); both
+/// reach the vertex shader as `gl_VertexID` / `gl_InstanceID`.
 fn array_vertex(
     ctx: &GlCtx,
     index: u32,
+    instance: u32,
     read: GuestRead<'_>,
     buffers: &[BufferObject],
 ) -> Option<GlVertex> {
-    let pos = fetch_components(&ctx.vertex_array, index, read, buffers)?;
+    let pos = fetch_components(
+        &ctx.vertex_array,
+        attribute_index(&ctx.vertex_array, index, instance),
+        read,
+        buffers,
+    )?;
     let x = pos.first().copied().unwrap_or(0.0);
     let y = pos.get(1).copied().unwrap_or(0.0);
     let z = pos.get(2).copied().unwrap_or(0.0);
     let w = pos.get(3).copied().unwrap_or(1.0);
     let color = if ctx.color_array.enabled {
-        fetch_components(&ctx.color_array, index, read, buffers).map_or(ctx.current_color, |c| {
+        fetch_components(
+            &ctx.color_array,
+            attribute_index(&ctx.color_array, index, instance),
+            read,
+            buffers,
+        )
+        .map_or(ctx.current_color, |c| {
             [
                 c.first().copied().unwrap_or(1.0),
                 c.get(1).copied().unwrap_or(1.0),
@@ -314,7 +341,13 @@ fn array_vertex(
         ctx.current_color
     };
     let tex = if ctx.texcoord_array.enabled {
-        fetch_components(&ctx.texcoord_array, index, read, buffers).map_or(
+        fetch_components(
+            &ctx.texcoord_array,
+            attribute_index(&ctx.texcoord_array, index, instance),
+            read,
+            buffers,
+        )
+        .map_or(
             ctx.current_texcoord,
             |c| {
                 [
@@ -329,7 +362,13 @@ fn array_vertex(
         ctx.current_texcoord
     };
     let normal = if ctx.normal_array.enabled {
-        fetch_components(&ctx.normal_array, index, read, buffers).map_or(ctx.current_normal, |c| {
+        fetch_components(
+            &ctx.normal_array,
+            attribute_index(&ctx.normal_array, index, instance),
+            read,
+            buffers,
+        )
+        .map_or(ctx.current_normal, |c| {
             [
                 c.first().copied().unwrap_or(0.0),
                 c.get(1).copied().unwrap_or(0.0),
@@ -345,6 +384,8 @@ fn array_vertex(
         color,
         tex,
         normal,
+        vertex_id: index,
+        instance_id: instance,
     })
 }
 
@@ -364,14 +405,54 @@ pub(crate) fn gl_draw_arrays(
         ctx.set_error(GL_INVALID_OPERATION);
         return;
     }
+    ctx.sync_uniform_blocks();
     let mut batch = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     for i in 0..count {
         let index = first.saturating_add(i);
-        if let Some(v) = array_vertex(ctx, index, &mut *read, &ctx.buffers) {
+        if let Some(v) = array_vertex(ctx, index, 0, &mut *read, &ctx.buffers) {
             batch.push(v);
         }
     }
     draw_gl_vertices(ctx, mode, &batch);
+}
+
+/// `glDrawArraysInstanced(mode, first, count, instancecount)` — the whole
+/// `count`-vertex draw repeated per instance, with `gl_InstanceID` set and
+/// the instanced attributes (`glVertexAttribDivisor`) stepped per instance.
+pub(crate) fn gl_draw_arrays_instanced(
+    ctx: &mut GlCtx,
+    mode: u32,
+    first: u32,
+    count: u32,
+    instance_count: u32,
+    read: GuestRead<'_>,
+) {
+    if !gl_capture(
+        ctx,
+        ListOp::DrawArraysInstanced {
+            mode,
+            first,
+            count,
+            instance_count,
+        },
+    ) {
+        return;
+    }
+    if ctx.begin_mode.is_some() {
+        ctx.set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    ctx.sync_uniform_blocks();
+    for instance in 0..instance_count {
+        let mut batch = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for i in 0..count {
+            let index = first.saturating_add(i);
+            if let Some(v) = array_vertex(ctx, index, instance, &mut *read, &ctx.buffers) {
+                batch.push(v);
+            }
+        }
+        draw_gl_vertices(ctx, mode, &batch);
+    }
 }
 
 /// `glDrawElements(mode, count, type, indices)` — indices from the element
@@ -399,75 +480,124 @@ pub(crate) fn gl_draw_elements(
         ctx.set_error(GL_INVALID_OPERATION);
         return;
     }
-    let width = match index_type {
-        GL_UNSIGNED_BYTE => 1,
-        GL_UNSIGNED_SHORT => 2,
-        GL_INT | GL_UNSIGNED_INT => 4,
-        _ => {
-            ctx.set_error(GL_INVALID_ENUM);
-            return;
-        }
-    };
-    let count_us = usize::try_from(count).unwrap_or(0);
-    let mut indices = Vec::with_capacity(count_us);
-    if ctx.bound_element_buffer != 0 {
-        let Some(bytes) = buffer_bytes(&ctx.buffers, ctx.bound_element_buffer) else {
-            return;
-        };
-        for j in 0..count_us {
-            let off = usize::try_from(indices_va.saturating_add(u64::try_from(j).unwrap_or(0)))
-                .unwrap_or(usize::MAX)
-                .saturating_mul(usize::try_from(width).unwrap_or(0));
-            let value = match width {
-                1 => u32::from(bytes.get(off).copied().unwrap_or(0)),
-                2 => u32::from(u16::from_le_bytes(
-                    bytes
-                        .get(off..off.saturating_add(2))
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 2]),
-                )),
-                _ => u32::from_le_bytes(
-                    bytes
-                        .get(off..off.saturating_add(4))
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 4]),
-                ),
-            };
-            indices.push(value);
-        }
-    } else {
-        let byte_len = count_us.saturating_mul(usize::try_from(width).unwrap_or(0));
-        let mut bytes = vec![0_u8; byte_len];
-        if !read(indices_va, &mut bytes) {
-            return;
-        }
-        for j in 0..count_us {
-            let off = j.saturating_mul(usize::try_from(width).unwrap_or(0));
-            let value = match width {
-                1 => u32::from(bytes.get(off).copied().unwrap_or(0)),
-                2 => u32::from(u16::from_le_bytes(
-                    bytes
-                        .get(off..off.saturating_add(2))
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 2]),
-                )),
-                _ => u32::from_le_bytes(
-                    bytes
-                        .get(off..off.saturating_add(4))
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 4]),
-                ),
-            };
-            indices.push(value);
-        }
+    if !matches!(
+        index_type,
+        GL_UNSIGNED_BYTE | GL_UNSIGNED_SHORT | GL_INT | GL_UNSIGNED_INT
+    ) {
+        ctx.set_error(GL_INVALID_ENUM);
+        return;
     }
+    let Some(indices) = read_indices(ctx, count, index_type, indices_va, read) else {
+        return;
+    };
+    let count_us = indices.len();
+    ctx.sync_uniform_blocks();
     let mut batch = Vec::with_capacity(count_us);
     for index in indices {
-        if let Some(v) = array_vertex(ctx, index, &mut *read, &ctx.buffers) {
+        if let Some(v) = array_vertex(ctx, index, 0, &mut *read, &ctx.buffers) {
             batch.push(v);
         }
     }
     draw_gl_vertices(ctx, mode, &batch);
+}
+
+/// `glDrawElementsInstanced(mode, count, type, indices, instancecount)`.
+pub(crate) fn gl_draw_elements_instanced(
+    ctx: &mut GlCtx,
+    mode: u32,
+    count: u32,
+    index_type: u32,
+    indices_va: u64,
+    instance_count: u32,
+    read: GuestRead<'_>,
+) {
+    if !gl_capture(
+        ctx,
+        ListOp::DrawElementsInstanced {
+            mode,
+            count,
+            index_type,
+            indices_va,
+            instance_count,
+        },
+    ) {
+        return;
+    }
+    if ctx.begin_mode.is_some() {
+        ctx.set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    let Some(indices) = read_indices(ctx, count, index_type, indices_va, read) else {
+        return;
+    };
+    ctx.sync_uniform_blocks();
+    for instance in 0..instance_count {
+        let mut batch = Vec::with_capacity(indices.len());
+        for index in &indices {
+            if let Some(v) = array_vertex(ctx, *index, instance, &mut *read, &ctx.buffers) {
+                batch.push(v);
+            }
+        }
+        draw_gl_vertices(ctx, mode, &batch);
+    }
+}
+
+/// Read the index list for a draw — from the element buffer (offset) or from
+/// guest memory. `None` = unusable type or unreadable memory.
+fn read_indices(
+    ctx: &GlCtx,
+    count: u32,
+    index_type: u32,
+    indices_va: u64,
+    read: GuestRead<'_>,
+) -> Option<Vec<u32>> {
+    let width = match index_type {
+        GL_UNSIGNED_BYTE => 1_u32,
+        GL_UNSIGNED_SHORT => 2,
+        GL_INT | GL_UNSIGNED_INT => 4,
+        _ => {
+            return None;
+        }
+    };
+    let count_us = usize::try_from(count).unwrap_or(0);
+    let mut indices = Vec::with_capacity(count_us);
+    let bytes: Vec<u8> = if ctx.bound_element_buffer != 0 {
+        buffer_bytes(&ctx.buffers, ctx.bound_element_buffer)?
+            .to_vec()
+    } else {
+        let byte_len = count_us.saturating_mul(usize::try_from(width).unwrap_or(0));
+        let mut bytes = vec![0_u8; byte_len];
+        if !read(indices_va, &mut bytes) {
+            return None;
+        }
+        bytes
+    };
+    for j in 0..count_us {
+        let off = if ctx.bound_element_buffer != 0 {
+            usize::try_from(indices_va.saturating_add(u64::try_from(j).unwrap_or(0)))
+                .unwrap_or(usize::MAX)
+                .saturating_mul(usize::try_from(width).unwrap_or(0))
+        } else {
+            j.saturating_mul(usize::try_from(width).unwrap_or(0))
+        };
+        let value = match width {
+            1 => u32::from(bytes.get(off).copied().unwrap_or(0)),
+            2 => u32::from(u16::from_le_bytes(
+                bytes
+                    .get(off..off.saturating_add(2))
+                    .and_then(|s| s.try_into().ok())
+                    .unwrap_or([0; 2]),
+            )),
+            _ => u32::from_le_bytes(
+                bytes
+                    .get(off..off.saturating_add(4))
+                    .and_then(|s| s.try_into().ok())
+                    .unwrap_or([0; 4]),
+            ),
+        };
+        indices.push(value);
+    }
+    Some(indices)
 }
 
 // ── Buffer objects ──────────────────────────────────────────────────────
@@ -510,6 +640,7 @@ pub(crate) fn gl_bind_buffer(ctx: &mut GlCtx, target: u32, id: u32) {
     let binding = match target {
         GL_ARRAY_BUFFER => &mut ctx.bound_array_buffer,
         GL_ELEMENT_ARRAY_BUFFER => &mut ctx.bound_element_buffer,
+        GL_UNIFORM_BUFFER => &mut ctx.bound_uniform_buffer,
         _ => {
             ctx.set_error(GL_INVALID_ENUM);
             return;
@@ -584,6 +715,7 @@ fn buffer_binding(ctx: &GlCtx, target: u32) -> u32 {
     match target {
         GL_ARRAY_BUFFER => ctx.bound_array_buffer,
         GL_ELEMENT_ARRAY_BUFFER => ctx.bound_element_buffer,
+        GL_UNIFORM_BUFFER => ctx.bound_uniform_buffer,
         _ => 0,
     }
 }

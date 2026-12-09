@@ -28,6 +28,10 @@ pub(crate) struct VsInputs {
     pub normal: [f32; 3],
     pub texcoord: [f32; 4],
     pub mvp: Mat4,
+    /// `gl_VertexID` — the vertex index of the draw.
+    pub vertex_id: u32,
+    /// `gl_InstanceID` — the instance index (0 outside instanced draws).
+    pub instance_id: u32,
 }
 
 /// VS outputs: clip-space position + optional front color + varying slots.
@@ -85,6 +89,8 @@ struct Interp<'a> {
     functions: &'a [FunctionDef],
     varying_slots: &'a HashMap<String, usize>,
     varying_comps: &'a HashMap<String, u32>,
+    /// The fragment shader's declared colour output (`out vec4 color;`).
+    fs_output: Option<&'a str>,
     vs_inputs: Option<VsInputs>,
     fs_inputs: Option<FsInputs<'a>>,
     vs_out: VsOutputs,
@@ -155,6 +161,12 @@ impl<'a> Interp<'a> {
     fn read_vs_builtin(&self, name: &str) -> GlslVal {
         let inputs = self.vs_inputs.as_ref();
         match name {
+            "gl_VertexID" => {
+                inputs.map_or(GlslVal::F32(0.0), |i| GlslVal::F32(i.vertex_id as f32))
+            }
+            "gl_InstanceID" => {
+                inputs.map_or(GlslVal::F32(0.0), |i| GlslVal::F32(i.instance_id as f32))
+            }
             "gl_Vertex" => inputs.map_or(GlslVal::V4([0.0; 4]), |i| GlslVal::V4(i.pos)),
             "gl_Color" => inputs.map_or(GlslVal::V4([0.0; 4]), |i| GlslVal::V4(i.color)),
             "gl_Normal" => inputs.map_or(GlslVal::V3([0.0; 3]), |i| GlslVal::V3(i.normal)),
@@ -242,6 +254,7 @@ impl<'a> Interp<'a> {
             },
             _ => match name {
                 "gl_FragColor" => self.fs_out.color = as_vec4(value),
+                _ if self.fs_output == Some(name) => self.fs_out.color = as_vec4(value),
                 _ => self.set_local(name, value),
             },
         }
@@ -420,7 +433,8 @@ impl<'a> Interp<'a> {
     }
 
     fn call_function(&mut self, name: &str, args: &[GlslVal]) -> GlslVal {
-        if name == "texture2D" {
+        // `texture()` is the GLSL 1.30+ spelling of `texture2D()`.
+        if name == "texture2D" || name == "texture" {
             return self.texture2d(args);
         }
         let Some(function_index) = self.find_function(name) else {
@@ -476,6 +490,7 @@ pub(crate) fn run_vertex_shader(
         functions: &vs.functions,
         varying_slots: &vs.varying_slots,
         varying_comps: &vs.varying_comps,
+        fs_output: None,
         vs_inputs: Some(inputs),
         fs_inputs: None,
         vs_out: VsOutputs::default(),
@@ -502,6 +517,7 @@ pub(crate) fn run_fragment_shader(
         functions: &fs.functions,
         varying_slots: &fs.varying_slots,
         varying_comps: &fs.varying_comps,
+        fs_output: fs.output_name.as_deref(),
         vs_inputs: None,
         fs_inputs: Some(inputs),
         vs_out: VsOutputs::default(),
