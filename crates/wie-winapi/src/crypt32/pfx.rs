@@ -91,6 +91,39 @@ fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, &rest[..len], &rest[len..]))
 }
 
+/// What `PFXImportCertStore` can decide without a guest certificate store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportPreflight {
+    /// Not a PFX envelope at all: Windows answers `ERROR_INVALID_DATA`.
+    InvalidBlob,
+    /// A PFX whose MAC (or encrypted-bag padding) rejects the password:
+    /// Windows answers `ERROR_INVALID_PASSWORD`.
+    WrongPassword,
+    /// A PFX the guest can import.
+    Imports,
+}
+
+/// Classify a `PFXImportCertStore` call.
+///
+/// The MAC of a PFX is what makes the password check exact: `Pkcs12Archive`
+/// verifies it when the file carries one and accepts the archive when it does
+/// not, so a password-less PFX is never mistaken for a wrong password. Bag
+/// padding failing means the same thing as a MAC mismatch — the password was
+/// wrong — while any other decode failure is a malformed blob.
+#[must_use]
+pub(crate) fn import_preflight(pfx: &[u8], password: &str) -> ImportPreflight {
+    if !is_pfx_blob(pfx) {
+        return ImportPreflight::InvalidBlob;
+    }
+    match p12_keystore::Pkcs12Archive::from_pkcs12(pfx, password) {
+        Ok(_) => ImportPreflight::Imports,
+        Err(p12_keystore::error::Error::MacError(_) | p12_keystore::error::Error::UnpadError) => {
+            ImportPreflight::WrongPassword
+        }
+        Err(_) => ImportPreflight::InvalidBlob,
+    }
+}
+
 /// Verify that `password` decrypts `pfx`.
 #[must_use]
 pub(crate) fn verify_password(pfx: &[u8], password: &str) -> bool {
@@ -257,6 +290,31 @@ mod tests {
             assert_eq!(blob.len(), 20 + 1024 * 9 / 16);
             assert_eq!(blob[20 + 127], 0xC9);
         }
+    }
+
+    #[test]
+    fn import_preflight_classifies_blobs_and_passwords() {
+        assert_eq!(
+            import_preflight(b"not a pfx", ""),
+            ImportPreflight::InvalidBlob
+        );
+        for pfx in [
+            &include_bytes!("testdata/rsa1024-aes.pfx")[..],
+            &include_bytes!("testdata/rsa1024-3des.pfx")[..],
+        ] {
+            assert_eq!(import_preflight(pfx, "wie"), ImportPreflight::Imports);
+            assert_eq!(
+                import_preflight(pfx, "wrong"),
+                ImportPreflight::WrongPassword,
+                "a MAC mismatch is a wrong password, not a malformed blob"
+            );
+        }
+        // A truncated PFX is malformed, not a password problem.
+        let pfx = &include_bytes!("testdata/rsa1024-aes.pfx")[..];
+        assert_eq!(
+            import_preflight(&pfx[..pfx.len() / 2], "wie"),
+            ImportPreflight::InvalidBlob
+        );
     }
 
     #[test]
