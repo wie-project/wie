@@ -93,58 +93,14 @@ pub fn virtual_unwind(
         .filter_map(|i| UnwindCode::from_bytes(&codes_buf, i * 2))
         .collect();
 
-    // Pre-compute the entry RSP (before any prologue operations) for
-    // SAVE_NONVOL offset resolution when no frame pointer is used.
-    // Without a frame pointer, the current ctx.rsp is somewhere inside
-    // the function's frame, not at the entry point.  We back-compute
-    // the entry RSP by summing all allocations and pushes.
-    let mut entry_rsp = ctx.rsp;
+    // `SAVE_NONVOL`/`SAVE_XMM128` offsets are from the frame base: the
+    // established frame register minus its offset, or else RSP as the prologue
+    // left it, which is the RSP being unwound (`RtlVirtualUnwind`'s rule).
     let fp_reg = usize::from(info.frame_register);
-    if fp_reg == 0 {
-        let mut scan_idx = 0;
-        while scan_idx < codes.len() {
-            let code_entry = &codes[scan_idx];
-            match code_entry.unwind_op {
-                uwop::ALLOC_SMALL => {
-                    entry_rsp = entry_rsp.saturating_add(u64::from(code_entry.op_info) * 8 + 8);
-                    scan_idx += 1;
-                }
-                uwop::ALLOC_LARGE => {
-                    let size: u64 = if code_entry.op_info == 0 {
-                        let slot = raw_slot(scan_idx + 1).unwrap_or([0, 0]);
-                        u64::from(u16::from_le_bytes(slot)) * 8
-                    } else {
-                        let first_slot = raw_slot(scan_idx + 1).unwrap_or([0, 0]);
-                        let second_slot = raw_slot(scan_idx + 2).unwrap_or([0, 0]);
-                        u64::from(u32::from_le_bytes([
-                            first_slot[0],
-                            first_slot[1],
-                            second_slot[0],
-                            second_slot[1],
-                        ]))
-                    };
-                    entry_rsp = entry_rsp.saturating_add(size);
-                    scan_idx += if code_entry.op_info == 0 { 2 } else { 3 };
-                }
-                uwop::PUSH_NONVOL => {
-                    entry_rsp = entry_rsp.saturating_add(8);
-                    scan_idx += 1;
-                }
-                uwop::PUSH_MACHFRAME => {
-                    entry_rsp =
-                        entry_rsp.saturating_add(if code_entry.op_info == 0 { 24 } else { 32 });
-                    scan_idx += 1;
-                }
-                _ => {
-                    scan_idx += 1;
-                }
-            }
-        }
-    }
     let fp_rsp = if fp_reg != 0 {
         ctx.gpr[fp_reg].saturating_sub(u64::from(info.frame_offset) * 16)
     } else {
-        entry_rsp
+        ctx.rsp
     };
 
     let mut rsp = ctx.rsp;

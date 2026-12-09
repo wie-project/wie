@@ -673,12 +673,32 @@ fn search_and_plan(
         gcc = payload.gcc_throw,
         "seh: no handler found"
     );
-    Err(anyhow::anyhow!(
-        "RaiseException: no handler found (throw_rip={throw_rip:#x}, \
-         pExceptionObject={:#x})",
-        payload.exception_object
-    ))
+    Err(anyhow::Error::new(NoHandlerFound {
+        throw_rip,
+        exception_object: payload.exception_object,
+    }))
 }
+
+/// The search pass walked every frame and none takes the exception: Windows'
+/// unhandled-exception path, which ends the process rather than the emulator
+/// failing an API. Typed so `RaiseException` can tell it from a broken walk.
+#[derive(Debug)]
+pub struct NoHandlerFound {
+    pub throw_rip: u64,
+    pub exception_object: u64,
+}
+
+impl std::fmt::Display for NoHandlerFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "RaiseException: no handler found (throw_rip={:#x}, pExceptionObject={:#x})",
+            self.throw_rip, self.exception_object
+        )
+    }
+}
+
+impl std::error::Error for NoHandlerFound {}
 
 struct ResolvedPad {
     landing_pad: u64,
@@ -999,6 +1019,44 @@ fn unwind_one(
         },
         result.handler_data,
     ))
+}
+
+/// The guest call stack at the engine's current context, innermost first, as
+/// `(rip, rsp)` per frame, for fault reports.
+///
+/// Walks the registered `.pdata` the way the exception dispatcher does, so a
+/// frame without unwind info is treated as a leaf. Stops at the first frame it
+/// cannot unwind, at a zero `rip`, or after `max_frames`.
+pub fn guest_backtrace(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &WinApiState,
+    max_frames: usize,
+) -> Vec<(u64, u64)> {
+    let tctx = engine.snapshot_thread_context();
+    let mut frame = new_ctx(tctx.rip, tctx.gpr[4], &tctx);
+    let mut read = |va: u64, scratch: &mut [u8]| {
+        engine
+            .mem_read(va, scratch)
+            .map_err(|_e| exception::ReadError::Unmapped)
+    };
+    let mut frames = vec![(frame.rip, frame.rsp)];
+    while frames.len() < max_frames {
+        let Ok((unwound, _)) = unwind_one(&mut read, state, &frame) else {
+            break;
+        };
+        // A frame that did not move would repeat forever.
+        if unwound.ctx.rip == 0 || unwound.ctx.rsp <= frame.rsp {
+            break;
+        }
+        frame = unwound.ctx;
+        frames.push((frame.rip, frame.rsp));
+        // Past the faulting frame, code without unwind info (JIT output) is
+        // not a leaf: guessing would print stack words as frames.
+        if exception::lookup_function_entry(&state.kernel.sync, frame.rip).is_none() {
+            break;
+        }
+    }
+    frames
 }
 
 fn dummy_entry() -> exception::RuntimeFunction {

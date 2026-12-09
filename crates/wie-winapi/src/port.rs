@@ -272,12 +272,13 @@ pub use crate::ipc::InheritedHandle;
 pub use crate::kernel32::ERROR_INVALID_HANDLE;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;
-pub use crate::sync_obj::CvWaitQueue;
 pub use crate::kernel32::{
     mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
 };
 pub use crate::pthread::take_park;
+pub use crate::seh::guest_backtrace;
 pub use crate::seh::{continue_pending, dispatch_hardware_fault};
+pub use crate::sync_obj::CvWaitQueue;
 pub use crate::vfs::{
     GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
     guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,

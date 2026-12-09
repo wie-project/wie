@@ -581,13 +581,6 @@ pub(crate) fn fault_capture(
 ) {
     let rip = engine.read_rip().unwrap_or(0);
     let rsp = engine.read_rsp().unwrap_or(0);
-    let regs = [
-        engine.read_rax().unwrap_or(0),
-        engine.read_rcx().unwrap_or(0),
-        engine.read_rdx().unwrap_or(0),
-        engine.read_r8().unwrap_or(0),
-        engine.read_r9().unwrap_or(0),
-    ];
     let access_kind = match access.access_type {
         0 => "read",
         1 => "write",
@@ -637,19 +630,38 @@ pub(crate) fn fault_capture(
             Err(_) => stack.push_str(&format!(" [{rsp:#x}+{:#x}]=?", i * 8)),
         }
     }
+    // Every GPR, not a hand-picked five: a corruption check usually names its
+    // culprit in a callee-saved register (rsi/rdi/rbp/r13-r15).
+    const GPR_NAMES: [&str; 16] = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ];
+    let tctx = engine.snapshot_thread_context();
+    let gprs: Vec<String> = GPR_NAMES
+        .iter()
+        .zip(tctx.gpr.iter())
+        .map(|(name, value)| format!("{name}={value:#x}"))
+        .collect();
+    let backtrace: Vec<String> = wie_winapi::port::guest_backtrace(engine, state, 32)
+        .into_iter()
+        .map(|(frame_rip, frame_rsp)| {
+            let sym = resolve(frame_rip)
+                .or_else(|| {
+                    (frame_rip >= PREFERRED_BASE)
+                        .then(|| format!("<main_exe> +0x{:x}", frame_rip - PREFERRED_BASE))
+                })
+                .unwrap_or_else(|| String::from("?"));
+            format!("{frame_rip:#x} ({sym}) rsp={frame_rsp:#x}")
+        })
+        .collect();
     let msg = format!(
-        "[FAULT] tid={tid:#x} exc={:#x} rip={rip:#x} ({module}) fault_addr={:#x} access={access_kind} size={} insn=[{}] rax={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} rbx={:#x} r12={:#x} rsp={rsp:#x}{stack}",
+        "[FAULT] tid={tid:#x} exc={:#x} rip={rip:#x} ({module}) fault_addr={:#x} access={access_kind} size={} insn=[{}] {}\n  backtrace:\n    {}\n  stack:{stack}",
         access.exception_code,
         access.address,
         access.size,
         hex.join(" "),
-        regs[0],
-        regs[1],
-        regs[2],
-        regs[3],
-        regs[4],
-        engine.read_rbx().unwrap_or(0),
-        engine.read_r12().unwrap_or(0),
+        gprs.join(" "),
+        backtrace.join("\n    "),
     );
     tracing::error!("{msg}");
 }
