@@ -2,24 +2,84 @@
 //! surface (Tier 1).
 //!
 //! Pure Rust (zero `unsafe`) implementation of all 29 `d3dcompiler_47.dll`
-//! exports plus the `ID3DBlob` guest COM object (`IID_ID3D10Blob`).
+//! exports plus the `ID3DBlob` guest COM object (`IID_ID3D10Blob`) and the
+//! `ID3D11ShaderReflection` object graph.
 //!
-//! ## What is real, and what is honest
+//! # The pipeline
 //!
-//! WIE has no HLSL front end, so `D3DCompile` cannot produce shader code. It
-//! answers `S_OK` with a well-formed DXBC container holding no shader chunks —
-//! only a `"WMTL"` custom chunk describing the Metal device the GPU layer
-//! (`crate::gpu::shared_gpu`) would compile against, and nothing but the bare
-//! header on a host with no Metal device. That is the shape a caller probes
-//! (`ID3DBlob` handle, `GetBufferPointer`, `GetBufferSize`) without the
-//! emulator claiming it compiled anything. The container-level
-//! exports that need no compiler (`D3DStripShader`, `D3DGetBlobPart`,
-//! `D3DSetBlobPart`, the three signature getters, `D3DGetDebugInfo`) parse and
-//! rebuild real DXBC chunk tables, so they work on bytecode a guest brings with
-//! it. `D3DReadFileToBlob` / `D3DWriteBlobToFile` move bytes through the
-//! bottle. Everything that would need a shader compiler — reflection,
-//! assembling, module linking, shader compression — answers `E_NOTIMPL` with a
-//! nulled out-pointer.
+//! ```text
+//!   HLSL source ──preprocess──> text ──lex──> tokens ──parse──> ast
+//!                                                              │
+//!                          ┌───────────────────────────────────┴────────┐
+//!                    SM 4.0/5.x codegen                          (SM 2/3)
+//!                          │                                            │
+//!                          ▼                                            ▼
+//!              DXBC: ISGN OSGN RDEF SHEX/SHDR                 d3d9 token stream
+//! ```
+//!
+//! [`preprocess`] is a real preprocessor (`#define` with parameters, `#undef`,
+//! `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif`, `#include`, `#error`,
+//! `#line`), [`parse`] a real recursive-descent HLSL parser, and [`codegen`] a
+//! real code generator: the bytecode it emits is the tokenised program format
+//! [`crate::gpu::shader::dxbc`] decodes, so `D3DCompile` output can be handed
+//! straight to `ID3D11Device::CreateVertexShader` and reaches Metal.
+//!
+//! # What is real, and what is honest
+//!
+//! * Compiler: structs, `cbuffer` blocks with `register(b#)` bindings, vectors,
+//!   matrices, `int`/`uint`, semantics (including `SV_*`), `if`/`else`/`for`/
+//!   `while`/`do`, `discard`/`clip`, helper functions (inlined), and the
+//!   intrinsic set named in [`codegen`]'s docs. Bytecode carries real `ISGN`,
+//!   `OSGN`, `RDEF` and `SHEX`/`SHDR` chunks.
+//! * Reflection: [`reflect`] reads those chunks back into a real
+//!   `ID3D11ShaderReflection` object graph.
+//! * Disassembly: [`disasm`] prints a real listing for DXBC *and* for the
+//!   shader-model-1–3 token stream a guest brings from an older `d3dcompiler`.
+//! * Container surgery: `D3DStripShader`, `D3DGetBlobPart` and `D3DSetBlobPart`
+//!   parse and rebuild real chunk tables.
+//!
+//! What stays `E_NOTIMPL` is named where it is answered: effect disassembly,
+//! trace disassembly, module linking, function-linking graphs, shader
+//! compression, `D3DAssemble`, and `D3DReflectLibrary` (which reflects `lib_*`
+//! targets this compiler does not emit).
+//!
+//! # Shader model 2 and 3
+//!
+//! `vs_2_0` … `ps_3_0` compile through [`sm23`] to the D3D9 token stream, which
+//! is what a guest hands `IDirect3DDevice9::CreateVertexShader` /
+//! `CreatePixelShader` and what [`crate::d3d9`] reads. Microsoft's compiler wraps
+//! that stream in a `DXBC` container with an `SHDR` chunk; this one does not,
+//! because every reader on this side ([`disasm`] included) takes the bare
+//! stream — the container adds a header the guest's own `CreateVertexShader`
+//! would have to unwrap first. `D3DReflect` on such a blob reports
+//! `E_INVALIDARG`: shader model 1–3 shaders describe their constants with a
+//! `CTAB` chunk this front end does not write, and reflection callers of that
+//! era use `D3DX`'s constant table rather than `ID3D11ShaderReflection`.
+//!
+//! # `#include`
+//!
+//! Includes resolve through the bottle's volume map — the behaviour
+//! `D3D_COMPILE_STANDARD_FILE_INCLUDE` asks for. A guest-supplied `ID3DInclude`
+//! cannot be called from inside the preprocessor's single pass (a handler cannot
+//! re-enter guest code synchronously), so a custom implementation is answered by
+//! the standard lookup instead of being invoked.
+
+mod ast;
+mod chunks;
+mod codegen;
+mod container;
+mod diag;
+mod disasm;
+mod expr;
+mod lex;
+mod parse;
+mod preprocess;
+mod reflect;
+mod sm4;
+mod sm23;
+
+#[cfg(test)]
+mod tests;
 
 use ahash::HashMap;
 use anyhow::{Context as _, Result};
@@ -31,12 +91,18 @@ use crate::host_com::{IID_IUNKNOWN, alloc_host_com_object, parse_com_slot};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
+use codegen::Target;
+use diag::Diagnostic;
+use reflect::{ReflectedObject, Reflection};
+
 const S_OK: u64 = 0;
 const E_NOTIMPL: u64 = 0x8000_4001;
 const E_NOINTERFACE: u64 = 0x8000_4002;
 const E_POINTER: u64 = 0x8000_4003;
 const E_OUTOFMEMORY: u64 = 0x8007_000E;
 const E_INVALIDARG: u64 = 0x8007_0057;
+/// `E_FAIL`, the `HRESULT` a failed compile answers.
+const E_FAIL: u64 = 0x8000_4005;
 /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`.
 const HRESULT_FILE_NOT_FOUND: u64 = 0x8007_0002;
 /// `HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)`.
@@ -58,58 +124,54 @@ const BLOB_SLOTS: usize = 5;
 /// host allocation.
 const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Upper bound on a guest file-name read, in UTF-16 units — the same 32 Ki
-/// window every other W-path reader in this crate uses.
+/// Upper bound on a guest file-name read, in UTF-16 units.
 const MAX_PATH_UNITS: usize = 32_768;
+
+/// Upper bound on an `LPCSTR` argument read (an entry point, a target profile, a
+/// disassembly comment string).
+const MAX_ANSI_CHARS: usize = 1024;
 
 /// Zero page used to scrub a recycled guest block handed out by `D3DCreateBlob`.
 const ZEROS: [u8; 4096] = [0u8; 4096];
-
-/// DXBC container magic (offset 0).
-const DXBC_MAGIC: [u8; 4] = *b"DXBC";
-/// FourCC (4) + checksum (16) + version (4) + total size (4) + chunk count (4).
-const DXBC_HEADER_SIZE: usize = 32;
-/// The container version `d3dcompiler_47` writes into the dword at offset 20.
-const DXBC_VERSION: u32 = 1;
-/// Every chunk starts on a dword boundary.
-const CHUNK_ALIGN: usize = 4;
-/// Each chunk is a 4-byte FourCC followed by a 4-byte payload length.
-const CHUNK_HEADER_SIZE: usize = 8;
-
-/// WIE's own chunk tag: the Metal metadata a real back end would need. Not a
-/// Microsoft tag, so a guest container parser skips it the way it skips any
-/// unrecognised chunk.
-const TAG_WMTL: [u8; 4] = *b"WMTL";
-
-/// Upper bound on an `LPCSTR` argument read (an entry point, a target profile,
-/// a disassembly comment string).
-const MAX_ANSI_CHARS: usize = 1024;
 
 /// `D3DCOMPILER_STRIP_REFLECTION_DATA`.
 const STRIP_REFLECTION_DATA: u32 = 0x0000_0001;
 /// `D3DCOMPILER_STRIP_DEBUG_INFO`.
 const STRIP_DEBUG_INFO: u32 = 0x0000_0002;
+/// `D3DCOMPILER_STRIP_TEST_BLOBS`.
+const STRIP_TEST_BLOBS: u32 = 0x0000_0004;
 /// `D3DCOMPILER_STRIP_PRIVATE_DATA`.
 const STRIP_PRIVATE_DATA: u32 = 0x0000_0008;
 /// `D3DCOMPILER_STRIP_ROOT_SIGNATURE`.
 const STRIP_ROOT_SIGNATURE: u32 = 0x0000_0010;
+/// `D3DCOMPILER_STRIP_VALIDATION_DATA`.
+const STRIP_VALIDATION_DATA: u32 = 0x0000_0020;
 
-// `D3D_BLOB_PART` values whose container tag WIE can name. The public header
-// names the parts but not the tags, so everything else answers `E_NOTIMPL`
-// rather than guessing a FourCC.
-/// `D3D_BLOB_INPUT_SIGNATURE_BLOB`.
+/// `D3D_BLOB_PART` values whose container tag WIE can name.
 const BLOB_PART_INPUT_SIGNATURE: u32 = 0;
-/// `D3D_BLOB_OUTPUT_SIGNATURE_BLOB`.
 const BLOB_PART_OUTPUT_SIGNATURE: u32 = 1;
-/// `D3D_BLOB_DEBUG_INFO`.
+const BLOB_PART_INPUT_AND_OUTPUT_SIGNATURE: u32 = 2;
+const BLOB_PART_PATCH_CONSTANT_SIGNATURE: u32 = 3;
+const BLOB_PART_ALL_SIGNATURE: u32 = 4;
 const BLOB_PART_DEBUG_INFO: u32 = 5;
+const BLOB_PART_PDB: u32 = 9;
+const BLOB_PART_PRIVATE_DATA: u32 = 10;
+const BLOB_PART_ROOT_SIGNATURE: u32 = 11;
 
 /// Input-signature chunk tags: SM4, SM5 and SM5.1.
 const TAGS_INPUT_SIGNATURE: &[[u8; 4]] = &[*b"ISGN", *b"ISG1", *b"ISG5"];
 /// Output-signature chunk tags: SM4, SM5 and SM5.1.
 const TAGS_OUTPUT_SIGNATURE: &[[u8; 4]] = &[*b"OSGN", *b"OSG1", *b"OSG5"];
+/// Patch-constant signature chunk tags (tessellation).
+const TAGS_PATCH_CONSTANT_SIGNATURE: &[[u8; 4]] = &[*b"PSGN", *b"PSG1"];
 /// Debug-info chunk tags: DXBC `ILDB` and its PDB-carrying sibling.
 const TAGS_DEBUG_INFO: &[[u8; 4]] = &[*b"ILDB", *b"SPDB"];
+/// PDB chunk tag.
+const TAGS_PDB: &[[u8; 4]] = &[*b"SPDB"];
+/// Private-data chunk tag.
+const TAGS_PRIVATE_DATA: &[[u8; 4]] = &[*b"PRIV"];
+/// Root-signature chunk tag.
+const TAGS_ROOT_SIGNATURE: &[[u8; 4]] = &[*b"RTS0"];
 
 /// One live `ID3DBlob` guest COM object.
 #[derive(Debug, Clone, Copy)]
@@ -125,10 +187,20 @@ pub struct D3dBlobRecord {
     pub size: usize,
 }
 
-/// Live `ID3DBlob` objects (`d3dcompiler_33.dll` … `d3dcompiler_47.dll`).
+/// Live `ID3DBlob` objects (`d3dcompiler_33.dll` … `d3dcompiler_47.dll`), the
+/// reflected shaders behind `ID3D11ShaderReflection`, and the guest strings the
+/// reflection descriptors point at.
 #[derive(Debug, Default)]
 pub struct D3dCompilerState {
     blobs: HashMap<u64, D3dBlobRecord>,
+    /// One entry per `D3DReflect` call that succeeded.
+    reflections: Vec<Reflection>,
+    /// Reflection objects by their guest address.
+    objects: HashMap<u64, ReflectedObject>,
+    /// Reference counts for the reflection objects.
+    refcounts: HashMap<u64, u32>,
+    /// Guest copies of the names reflection descriptors hand out, by text.
+    names: HashMap<String, u64>,
 }
 
 /// Outcome of one `ID3DBlob::Release`.
@@ -172,6 +244,43 @@ impl D3dCompilerState {
     fn blob(&self, blob: u64) -> Option<D3dBlobRecord> {
         self.blobs.get(&blob).copied()
     }
+
+}
+
+/// Allocate `bytes` (plus a NUL when `terminated`) on the guest heap and write
+/// them; 0 when the heap is exhausted.
+fn allocate_and_write(
+    ctx: &mut HandlerContext<'_>,
+    bytes: &[u8],
+    terminated: bool,
+) -> Result<u64> {
+    let length = bytes.len().saturating_add(usize::from(terminated));
+    if length == 0 {
+        return Ok(0);
+    }
+    let size = u64::try_from(length).context("string size does not fit u64")?;
+    let address = alloc_guest(ctx, size);
+    if address == 0 {
+        return Ok(0);
+    }
+    write_bytes(&mut *ctx.engine, address, bytes)?;
+    if terminated {
+        let tail = u64::try_from(bytes.len()).context("string length does not fit u64")?;
+        write_bytes(&mut *ctx.engine, address.saturating_add(tail), &[0])?;
+    }
+    Ok(address)
+}
+
+/// A guest copy of `text`, allocated once per distinct string.
+fn intern_name(ctx: &mut HandlerContext<'_>, text: &str) -> Result<u64> {
+    if let Some(address) = ctx.state.d3dcompiler().names.get(text) {
+        return Ok(*address);
+    }
+    let address = allocate_and_write(ctx, text.as_bytes(), true)?;
+    if address != 0 {
+        ctx.state.d3dcompiler().names.insert(text.to_string(), address);
+    }
+    Ok(address)
 }
 
 crate::soft_dispatch::soft_exports! {
@@ -206,7 +315,7 @@ crate::soft_dispatch::soft_exports! {
     ("debugsetmute", handle_debug_set_mute),
 }
 
-/// Dispatch a `d3dcompiler` export or `ID3DBlob` vtable slot.
+/// Dispatch a `d3dcompiler` export or `ID3DBlob`/reflection vtable slot.
 pub fn dispatch_d3dcompiler(
     ctx: &mut HandlerContext<'_>,
     name: &str,
@@ -223,8 +332,19 @@ pub fn dispatch_d3dcompiler(
 
 // ── ID3DBlob ───────────────────────────────────────────────────────────────
 
-/// `ID3DBlob` (5 slots).
+/// `ID3DBlob` (5 slots), and the reflection interfaces beyond them.
+///
+/// Reflection objects are allocated under the same interface id, with a slot base
+/// per interface, so a slot at or above the blob's own five belongs to
+/// [`reflect`].
 fn dispatch_blob(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    if slot >= BLOB_SLOTS as u8 {
+        let unhandled = WinApiHandlerResult {
+            return_address: 0,
+            return_value: E_NOTIMPL,
+        };
+        return Ok(reflect::dispatch(ctx, slot)?.unwrap_or(unhandled));
+    }
     let this = ctx.engine.read_rcx()?;
     match slot {
         // 0: QueryInterface(this, riid, ppvObject)
@@ -403,6 +523,15 @@ fn blob_out(
     write_blob_out(ctx, pp_blob, blob)
 }
 
+/// Store `text` (NUL-terminated) as a blob through `pp_blob`.
+fn text_out(ctx: &mut HandlerContext<'_>, pp_blob: u64, text: &str) -> Result<WinApiHandlerResult> {
+    let mut bytes = text.as_bytes().to_vec();
+    if bytes.last() != Some(&0) {
+        bytes.push(0);
+    }
+    blob_out(ctx, pp_blob, &bytes)
+}
+
 /// Read `size` guest bytes at `address` into host memory.
 ///
 /// `Ok(None)` when `size` exceeds [`MAX_BLOB_BYTES`]: a bogus guest `SIZE_T`
@@ -432,144 +561,147 @@ fn read_ansi_opt(ctx: &mut HandlerContext<'_>, address: u64) -> Result<Option<St
     read_ansi_lossy(&mut *ctx.engine, address, MAX_ANSI_CHARS).map(Some)
 }
 
-/// Append a NUL when `bytes` does not already end in one. The preprocessor and
-/// disassembly outputs are C strings, and callers `strlen` them.
-fn nul_terminated(mut bytes: Vec<u8>) -> Vec<u8> {
-    if bytes.last() != Some(&0) {
-        bytes.push(0);
+// ── the compile pipeline ───────────────────────────────────────────────────
+
+/// The macros a guest passed in a `D3D_SHADER_MACRO` array.
+fn read_defines(ctx: &mut HandlerContext<'_>, address: u64) -> Result<Vec<(String, String)>> {
+    let mut defines = Vec::new();
+    if address == 0 {
+        return Ok(defines);
     }
-    bytes
+    // `{ LPCSTR Name; LPCSTR Definition; }` — 16 bytes per entry, and the array
+    // is terminated by a NULL Name.
+    for index in 0..64u64 {
+        let entry = address.saturating_add(index.saturating_mul(16));
+        let name_va = crate::guest_memory::read_u64(&mut *ctx.engine, entry)?;
+        if name_va == 0 {
+            break;
+        }
+        let definition_va = crate::guest_memory::read_u64(&mut *ctx.engine, entry + 8)?;
+        let name = read_ansi_lossy(&mut *ctx.engine, name_va, MAX_ANSI_CHARS)?;
+        let definition = if definition_va == 0 {
+            String::new()
+        } else {
+            read_ansi_lossy(&mut *ctx.engine, definition_va, MAX_ANSI_CHARS)?
+        };
+        defines.push((name, definition));
+    }
+    Ok(defines)
 }
 
-// ── DXBC container ─────────────────────────────────────────────────────────
-
-/// One chunk of a DXBC container: its FourCC tag and its payload, borrowing the
-/// container buffer it was parsed from.
-#[derive(Debug, Clone, Copy)]
-struct DxbcChunk<'a> {
-    fourcc: [u8; 4],
-    payload: &'a [u8],
+/// `#include` resolved through the bottle's volume map.
+struct VolumeInclude<'a, 'b> {
+    ctx: &'a mut HandlerContext<'b>,
 }
 
-/// Read a little-endian dword inside `bytes`, or `None` when it is out of range.
-fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slot = bytes.get(offset..offset.checked_add(4)?)?;
-    let mut raw = [0u8; 4];
-    raw.copy_from_slice(slot);
-    Some(u32::from_le_bytes(raw))
-}
-
-/// Write a little-endian dword inside `bytes`, ignoring an out-of-range offset
-/// (every caller writes into a header it just built).
-fn write_le_u32(bytes: &mut [u8], offset: usize, value: u32) {
-    if let Some(slot) = bytes.get_mut(offset..offset.saturating_add(4)) {
-        slot.copy_from_slice(&value.to_le_bytes());
+impl preprocess::Include for VolumeInclude<'_, '_> {
+    fn open(&mut self, requested: &str, from: Option<&str>) -> Result<String, String> {
+        let guest_path = include_path(from, requested);
+        let Some(map) = crate::vfs::guest_path_to_host(self.ctx.state.volumes(), &guest_path) else {
+            return Err(format!("cannot open `{requested}`: no such file"));
+        };
+        let metadata = std::fs::metadata(&map.host)
+            .map_err(|_| format!("cannot open `{requested}`: no such file"))?;
+        if !metadata.is_file() || metadata.len() > MAX_BLOB_BYTES {
+            return Err(format!("cannot open `{requested}`: not a readable file"));
+        }
+        let bytes = std::fs::read(&map.host)
+            .map_err(|error| format!("cannot open `{requested}`: {error}"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
-/// Split a DXBC container into its chunks.
-///
-/// `None` when the buffer carries no `DXBC` magic, or when a chunk header or
-/// payload runs past the end of it — the same rejection `d3dcompiler` applies
-/// before it touches a guest-supplied container.
-fn parse_dxbc(bytes: &[u8]) -> Option<Vec<DxbcChunk<'_>>> {
-    if !bytes.starts_with(&DXBC_MAGIC) {
-        return None;
+/// Resolve an `#include` request against the including file's directory.
+fn include_path(from: Option<&str>, requested: &str) -> String {
+    let normalized = requested.replace('/', "\\");
+    // An absolute request (a drive letter) stands on its own.
+    if normalized.contains(':') {
+        return normalized;
     }
-    let count = usize::try_from(read_le_u32(bytes, 28)?).ok()?;
-    // The offsets table must fit inside the container; the cap keeps a bogus
-    // count from reserving host memory before the first probe fails.
-    let mut chunks = Vec::with_capacity(count.min(16));
-    for index in 0..count {
-        let slot = DXBC_HEADER_SIZE.checked_add(index.checked_mul(4)?)?;
-        let offset = usize::try_from(read_le_u32(bytes, slot)?).ok()?;
-        let fourcc_slot = bytes.get(offset..offset.checked_add(4)?)?;
-        let mut fourcc = [0u8; 4];
-        fourcc.copy_from_slice(fourcc_slot);
-        let len = usize::try_from(read_le_u32(bytes, offset.checked_add(4)?)?).ok()?;
-        let start = offset.checked_add(CHUNK_HEADER_SIZE)?;
-        let payload = bytes.get(start..start.checked_add(len)?)?;
-        chunks.push(DxbcChunk { fourcc, payload });
+    match from.and_then(|path| path.rfind('\\').map(|at| path.get(..at).unwrap_or(path))) {
+        Some(directory) if !directory.is_empty() => format!("{directory}\\{normalized}"),
+        _ => normalized,
     }
-    Some(chunks)
 }
 
-/// Render a DXBC container from `chunks`: header, offsets table, then each
-/// chunk padded to a dword boundary.
-///
-/// The checksum field stays zero. It is an MD5 of the container, no MD5 is in
-/// this crate's dependency set, and nothing on the guest path validates it —
-/// `d3dcompiler` recomputes it rather than comparing.
-fn build_dxbc(chunks: &[DxbcChunk<'_>]) -> Vec<u8> {
-    let table = chunks.len().saturating_mul(4);
-    let mut out = vec![0u8; DXBC_HEADER_SIZE.saturating_add(table)];
-    let mut offsets = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        offsets.push(u32::try_from(out.len()).unwrap_or(u32::MAX));
-        let len = u32::try_from(chunk.payload.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&chunk.fourcc);
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(chunk.payload);
-        while !out.len().is_multiple_of(CHUNK_ALIGN) {
-            out.push(0);
+/// Preprocess and parse `source`, returning the translation unit.
+fn parse_source(
+    ctx: &mut HandlerContext<'_>,
+    source: &str,
+    file: &str,
+    defines: &[(String, String)],
+) -> Result<ast::TranslationUnit, Diagnostic> {
+    let text = {
+        let mut include = VolumeInclude { ctx };
+        preprocess::preprocess(source, file, defines, Some(&mut include))?
+    };
+    let tokens = lex::lex(&text).map_err(|error| {
+        Diagnostic::new(file, error.line, error.column, error.message)
+    })?;
+    parse::parse(tokens, file)
+}
+
+/// Compile `source` to bytecode.
+fn compile_source(
+    ctx: &mut HandlerContext<'_>,
+    source: &str,
+    file: &str,
+    entry: &str,
+    target: Target,
+    flags: u32,
+    defines: &[(String, String)],
+) -> Result<Vec<u8>, Diagnostic> {
+    let unit = parse_source(ctx, source, file, defines)?;
+    if target.major >= 4 {
+        return codegen::compile(&unit, entry, target, flags);
+    }
+    sm23::compile(&unit, entry, target, flags)
+}
+
+/// The `(pSrcData, SrcDataSize, pSourceName)` triple a compile export receives.
+struct Source {
+    text: String,
+    /// The file name, which diagnostics and `#include` resolve against.
+    name: String,
+}
+
+/// Read the source argument of `D3DCompile`/`D3DPreprocess`.
+fn read_source(ctx: &mut HandlerContext<'_>, data: u64, size: u64) -> Result<Option<Source>> {
+    let name_va = arg(&mut *ctx.engine, 2)?;
+    let name = if name_va == 0 {
+        "<source>".to_string()
+    } else {
+        read_ansi_opt(ctx, name_va)?.unwrap_or_else(|| "<source>".to_string())
+    };
+    let Some(bytes) = read_guest_blob(ctx, data, size)? else {
+        return Ok(None);
+    };
+    Ok(Some(Source {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        name,
+    }))
+}
+
+/// Compile and hand back either the code or an error blob.
+fn finish_compile(
+    ctx: &mut HandlerContext<'_>,
+    pp_code: u64,
+    pp_errors: u64,
+    outcome: Result<Vec<u8>, Diagnostic>,
+) -> Result<WinApiHandlerResult> {
+    match outcome {
+        Ok(bytecode) => blob_out(ctx, pp_code, &bytecode),
+        Err(diagnostic) => {
+            if pp_errors != 0 {
+                let text = diagnostic.render();
+                let blob = blob_from_bytes(ctx, text.as_bytes())?;
+                if blob != 0 {
+                    write_u64(&mut *ctx.engine, pp_errors, blob)?;
+                }
+            }
+            ctx.finish(E_FAIL)
         }
     }
-    if let Some(magic) = out.get_mut(..DXBC_MAGIC.len()) {
-        magic.copy_from_slice(&DXBC_MAGIC);
-    }
-    write_le_u32(&mut out, 20, DXBC_VERSION);
-    let total = u32::try_from(out.len()).unwrap_or(u32::MAX);
-    write_le_u32(&mut out, 24, total);
-    let count = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
-    write_le_u32(&mut out, 28, count);
-    for (index, offset) in offsets.iter().enumerate() {
-        let slot = DXBC_HEADER_SIZE.saturating_add(index.saturating_mul(4));
-        write_le_u32(&mut out, slot, *offset);
-    }
-    out
-}
-
-/// The first chunk whose tag is in `tags`.
-fn find_chunk<'a>(chunks: &[DxbcChunk<'a>], tags: &[[u8; 4]]) -> Option<DxbcChunk<'a>> {
-    chunks
-        .iter()
-        .copied()
-        .find(|chunk| tags.contains(&chunk.fourcc))
-}
-
-/// A chunk FourCC as the four characters `d3dcompiler` echoes in its comment
-/// header, with unprintable bytes shown as `?`.
-fn fourcc_text(fourcc: &[u8; 4]) -> String {
-    fourcc
-        .iter()
-        .map(|&byte| char::from(if byte.is_ascii_graphic() { byte } else { b'?' }))
-        .collect()
-}
-
-/// The container tags that carry `part`, or `None` when the part has no
-/// publicly documented tag.
-fn blob_part_tags(part: u32) -> Option<&'static [[u8; 4]]> {
-    match part {
-        BLOB_PART_INPUT_SIGNATURE => Some(TAGS_INPUT_SIGNATURE),
-        BLOB_PART_OUTPUT_SIGNATURE => Some(TAGS_OUTPUT_SIGNATURE),
-        BLOB_PART_DEBUG_INFO => Some(TAGS_DEBUG_INFO),
-        _ => None,
-    }
-}
-
-/// Whether `flags` asks for the chunk tagged `fourcc` to be stripped.
-///
-/// `D3DCOMPILER_STRIP_TEST_BLOBS` and `.._VALIDATION_DATA` name no chunk WIE
-/// writes, so they remove nothing rather than removing something guessed.
-fn strip_requested(flags: u32, fourcc: &[u8; 4]) -> bool {
-    let strip_flag = match *fourcc {
-        [b'R', b'D', b'E', b'F'] => STRIP_REFLECTION_DATA,
-        [b'I', b'L', b'D', b'B'] | [b'S', b'P', b'D', b'B'] => STRIP_DEBUG_INFO,
-        [b'P', b'R', b'I', b'V'] => STRIP_PRIVATE_DATA,
-        [b'R', b'D', b'A', b'T'] => STRIP_ROOT_SIGNATURE,
-        _ => return false,
-    };
-    flags & strip_flag != 0
 }
 
 // ── compiler exports ───────────────────────────────────────────────────────
@@ -587,17 +719,20 @@ fn handle_d3d_create_blob(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 }
 
 /// `D3DCompile` (11 arguments) and `D3DCompile2` (14) differ only in where
-/// `ppCode` / `ppErrorMsgs` sit, so they share this body; `pEntrypoint` (5) and
-/// `pTarget` (6) are at the same slots in both.
+/// `ppCode` / `ppErrorMsgs` sit, so they share this body.
 fn compile_like(
     ctx: &mut HandlerContext<'_>,
     pp_code_index: usize,
     pp_errors_index: usize,
 ) -> Result<WinApiHandlerResult> {
-    let pp_code = arg(&mut *ctx.engine, pp_code_index)?;
-    let pp_errors = arg(&mut *ctx.engine, pp_errors_index)?;
+    let data = ctx.engine.read_rcx()?;
+    let size = ctx.engine.read_rdx()?;
+    let defines_va = arg(&mut *ctx.engine, 3)?;
     let entry_va = arg(&mut *ctx.engine, 5)?;
     let target_va = arg(&mut *ctx.engine, 6)?;
+    let flags = crate::kernel32::low_u32(arg(&mut *ctx.engine, 7)?, "compile flags")?;
+    let pp_code = arg(&mut *ctx.engine, pp_code_index)?;
+    let pp_errors = arg(&mut *ctx.engine, pp_errors_index)?;
     if pp_code == 0 {
         return ctx.finish(E_POINTER);
     }
@@ -605,44 +740,42 @@ fn compile_like(
     if pp_errors != 0 {
         write_u64(&mut *ctx.engine, pp_errors, 0)?;
     }
-    let entry = read_ansi_opt(ctx, entry_va)?;
-    let target = read_ansi_opt(ctx, target_va)?;
-    // No shader chunks: the container describes the GPU it would have been
-    // built for and nothing else, so no DXBC consumer can mistake WIE's stub
-    // for compiled bytecode.
-    let container = match msl_metadata_chunk(target.as_deref(), entry.as_deref()) {
-        Some(payload) => build_dxbc(&[DxbcChunk {
-            fourcc: TAG_WMTL,
-            payload: &payload,
-        }]),
-        None => build_dxbc(&[]),
+    let Some(source) = read_source(ctx, data, size)? else {
+        return ctx.finish(E_INVALIDARG);
     };
-    blob_out(ctx, pp_code, &container)
+    let entry = read_ansi_opt(ctx, entry_va)?.unwrap_or_else(|| "main".to_string());
+    let target_text = read_ansi_opt(ctx, target_va)?.unwrap_or_default();
+    let target = match Target::parse(&target_text) {
+        Ok(target) => target,
+        Err(message) => return failure_with_message(ctx, pp_errors, &message),
+    };
+    let defines = read_defines(ctx, defines_va)?;
+    let outcome = compile_source(
+        ctx,
+        &source.text,
+        &source.name,
+        &entry,
+        target,
+        flags,
+        &defines,
+    );
+    finish_compile(ctx, pp_code, pp_errors, outcome)
 }
 
-/// The `"WMTL"` chunk payload for the process's Metal device, or `None` when
-/// this host has no device (`crate::gpu::shared_gpu` caches that answer).
-fn msl_metadata_chunk(target: Option<&str>, entry: Option<&str>) -> Option<Vec<u8>> {
-    #[cfg(target_os = "macos")]
-    if let Some(gpu) = crate::gpu::shared_gpu() {
-        let device = gpu.device();
-        let text = format!(
-            "WIE-MSL 1\nstage=metal\ndevice={}\nmax_buffer_length={}\nmax_texture_size_2d={}\n\
-             hlsl_target={}\nhlsl_entrypoint={}\n",
-            device.name(),
-            device.max_buffer_length(),
-            gpu.max_texture_size_2d(),
-            target.unwrap_or("-"),
-            entry.unwrap_or("-"),
-        );
-        return Some(text.into_bytes());
+
+/// Answer a compile failure with an error blob and `E_FAIL`.
+fn failure_with_message(
+    ctx: &mut HandlerContext<'_>,
+    pp_errors: u64,
+    message: &str,
+) -> Result<WinApiHandlerResult> {
+    if pp_errors != 0 {
+        let blob = blob_from_bytes(ctx, message.as_bytes())?;
+        if blob != 0 {
+            write_u64(&mut *ctx.engine, pp_errors, blob)?;
+        }
     }
-    tracing::debug!(
-        ?target,
-        ?entry,
-        "D3DCompile: no Metal device, container carries no WMTL chunk"
-    );
-    None
+    ctx.finish(E_FAIL)
 }
 
 /// `HRESULT D3DCompile(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *,
@@ -651,20 +784,68 @@ fn handle_d3d_compile(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     compile_like(ctx, 9, 10)
 }
 
-/// `D3DCompile2` — `D3DCompile` plus a secondary-data pair before the outputs.
+/// `D3DCompile2` — `D3DCompile` plus a secondary-data triple before the outputs.
 fn handle_d3d_compile2(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     compile_like(ctx, 12, 13)
 }
 
-/// `HRESULT D3DPreprocess(LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR,
-/// const D3D_SHADER_MACRO *, ID3DInclude *, ID3DBlob **ppCodeText,
-/// ID3DBlob **ppErrorMsgs)`
-///
-/// No preprocessor runs, so the source text is what comes back — macros
-/// unexpanded, which is the one answer that stays true to the input.
+/// `HRESULT D3DCompileFromFile(LPCWSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
+/// LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **)`
+fn handle_d3d_compile_from_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let name_va = ctx.engine.read_rcx()?;
+    let defines_va = ctx.engine.read_rdx()?;
+    let entry_va = arg(&mut *ctx.engine, 3)?;
+    let target_va = arg(&mut *ctx.engine, 4)?;
+    let flags = crate::kernel32::low_u32(arg(&mut *ctx.engine, 5)?, "compile flags")?;
+    let pp_code = arg(&mut *ctx.engine, 7)?;
+    let pp_errors = arg(&mut *ctx.engine, 8)?;
+    if pp_code == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    write_u64(&mut *ctx.engine, pp_code, 0)?;
+    if pp_errors != 0 {
+        write_u64(&mut *ctx.engine, pp_errors, 0)?;
+    }
+    let guest_path = read_utf16_lossy(&mut *ctx.engine, name_va, MAX_PATH_UNITS)?;
+    let Some(map) = crate::vfs::guest_path_to_host(ctx.state.volumes(), &guest_path) else {
+        return ctx.finish(HRESULT_FILE_NOT_FOUND);
+    };
+    let bytes = match std::fs::read(&map.host) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::debug!(path = %map.host.display(), %error, "D3DCompileFromFile could not read the file");
+            return ctx.finish(HRESULT_FILE_NOT_FOUND);
+        }
+    };
+    let source = Source {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        name: guest_path,
+    };
+    let entry = read_ansi_opt(ctx, entry_va)?.unwrap_or_else(|| "main".to_string());
+    let target_text = read_ansi_opt(ctx, target_va)?.unwrap_or_default();
+    let target = match Target::parse(&target_text) {
+        Ok(target) => target,
+        Err(message) => return failure_with_message(ctx, pp_errors, &message),
+    };
+    let defines = read_defines(ctx, defines_va)?;
+    let outcome = compile_source(
+        ctx,
+        &source.text,
+        &source.name,
+        &entry,
+        target,
+        flags,
+        &defines,
+    );
+    finish_compile(ctx, pp_code, pp_errors, outcome)
+}
+
+/// `HRESULT D3DPreprocess(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *,
+/// ID3DInclude *, ID3DBlob **ppCodeText, ID3DBlob **ppErrorMsgs)`
 fn handle_d3d_preprocess(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let source = ctx.engine.read_rcx()?;
+    let data = ctx.engine.read_rcx()?;
     let size = ctx.engine.read_rdx()?;
+    let defines_va = arg(&mut *ctx.engine, 3)?;
     let pp_code_text = arg(&mut *ctx.engine, 5)?;
     let pp_errors = arg(&mut *ctx.engine, 6)?;
     if pp_code_text == 0 {
@@ -674,14 +855,30 @@ fn handle_d3d_preprocess(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     if pp_errors != 0 {
         write_u64(&mut *ctx.engine, pp_errors, 0)?;
     }
-    let Some(bytes) = read_guest_blob(ctx, source, size)? else {
+    let Some(source) = read_source(ctx, data, size)? else {
         return ctx.finish(E_INVALIDARG);
     };
-    blob_out(ctx, pp_code_text, &nul_terminated(bytes))
+    let defines = read_defines(ctx, defines_va)?;
+    let outcome = {
+        let mut include = VolumeInclude { ctx };
+        preprocess::preprocess(&source.text, &source.name, &defines, Some(&mut include))
+    };
+    match outcome {
+        Ok(text) => text_out(ctx, pp_code_text, &text),
+        Err(diagnostic) => {
+            if pp_errors != 0 {
+                let blob = blob_from_bytes(ctx, diagnostic.render().as_bytes())?;
+                if blob != 0 {
+                    write_u64(&mut *ctx.engine, pp_errors, blob)?;
+                }
+            }
+            ctx.finish(E_FAIL)
+        }
+    }
 }
 
-/// `HRESULT D3DDisassemble(LPCVOID pSrcData, SIZE_T SrcDataSize, UINT Flags,
-/// LPCSTR szComments, ID3DBlob **ppDisassembly)`
+/// `HRESULT D3DDisassemble(LPCVOID, SIZE_T, UINT Flags, LPCSTR szComments,
+/// ID3DBlob **ppDisassembly)`
 fn handle_d3d_disassemble(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let source = ctx.engine.read_rcx()?;
     let size = ctx.engine.read_rdx()?;
@@ -694,51 +891,15 @@ fn handle_d3d_disassemble(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let Some(bytes) = read_guest_blob(ctx, source, size)? else {
         return ctx.finish(E_INVALIDARG);
     };
-    let comments = if comments_va == 0 {
-        None
-    } else {
-        Some(read_ansi_lossy(&mut *ctx.engine, comments_va, 1024)?)
-    };
-    let text = disassembly_stub(&bytes, comments.as_deref());
-    blob_out(ctx, pp_disassembly, &text)
+    let comments = read_ansi_opt(ctx, comments_va)?;
+    match disasm::disassemble(&bytes, comments.as_deref()) {
+        Ok(text) => text_out(ctx, pp_disassembly, &text),
+        Err(_) => ctx.finish(E_INVALIDARG),
+    }
 }
 
-/// The disassembly WIE hands back: a comment block naming the container and the
-/// chunks in it.
-///
-/// Stub output is stated as such in its own first line — a reader that parses
-/// it gets the truth (there are no instructions), not an empty listing that
-/// looks like a decode failure.
-fn disassembly_stub(bytes: &[u8], comments: Option<&str>) -> Vec<u8> {
-    let mut text = String::from(
-        ";\n; WIE d3dcompiler disassembly stub\n; no HLSL back end: the container is described, not decoded\n",
-    );
-    if let Some(comments) = comments {
-        for line in comments.lines() {
-            text.push_str("; ");
-            text.push_str(line);
-            text.push('\n');
-        }
-    }
-    text.push_str(&format!("; bytecode: {} bytes\n", bytes.len()));
-    match parse_dxbc(bytes) {
-        Some(chunks) => {
-            for chunk in &chunks {
-                text.push_str(&format!(
-                    ";   chunk '{}' {} bytes\n",
-                    fourcc_text(&chunk.fourcc),
-                    chunk.payload.len()
-                ));
-            }
-        }
-        None => text.push_str(";   not a DXBC container\n"),
-    }
-    text.push_str(";\n");
-    nul_terminated(text.into_bytes())
-}
-
-/// `HRESULT D3DStripShader(LPCVOID pShaderBytecode, SIZE_T BytecodeLength,
-/// UINT uStripFlags, ID3DBlob **ppStrippedBlob)`
+/// `HRESULT D3DStripShader(LPCVOID, SIZE_T, UINT uStripFlags,
+/// ID3DBlob **ppStrippedBlob)`
 fn handle_d3d_strip_shader(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let source = ctx.engine.read_rcx()?;
     let size = ctx.engine.read_rdx()?;
@@ -751,19 +912,57 @@ fn handle_d3d_strip_shader(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let Some(bytes) = read_guest_blob(ctx, source, size)? else {
         return ctx.finish(E_INVALIDARG);
     };
-    let Some(chunks) = parse_dxbc(&bytes) else {
+    let Some(chunks) = container::parse(&bytes) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let kept: Vec<DxbcChunk<'_>> = chunks
+    let kept: Vec<([u8; 4], Vec<u8>)> = chunks
         .into_iter()
         .filter(|chunk| !strip_requested(flags, &chunk.fourcc))
+        .map(|chunk| (chunk.fourcc, chunk.payload.to_vec()))
         .collect();
-    let stripped = build_dxbc(&kept);
-    blob_out(ctx, pp_stripped, &stripped)
+    let rebuilt = build(&kept);
+    blob_out(ctx, pp_stripped, &rebuilt)
 }
 
-/// `HRESULT D3DGetBlobPart(LPCVOID pSrcData, SIZE_T SrcDataSize,
-/// D3D_BLOB_PART Part, UINT Flags, ID3DBlob **ppPart)`
+/// Whether `flags` asks for the chunk tagged `fourcc` to be stripped.
+fn strip_requested(flags: u32, fourcc: &[u8; 4]) -> bool {
+    let strip_flag = match *fourcc {
+        [b'R', b'D', b'E', b'F'] | [b'R', b'D', b'1', b'1'] => STRIP_REFLECTION_DATA,
+        [b'I', b'L', b'D', b'B'] | [b'S', b'P', b'D', b'B'] => STRIP_DEBUG_INFO,
+        [b'P', b'R', b'I', b'V'] => STRIP_PRIVATE_DATA,
+        [b'R', b'T', b'S', b'0'] => STRIP_ROOT_SIGNATURE,
+        [b'V', b'A', b'L', b'D'] => STRIP_VALIDATION_DATA,
+        [b'T', b'E', b'S', b'T'] => STRIP_TEST_BLOBS,
+        _ => return false,
+    };
+    flags & strip_flag != 0
+}
+
+/// Build a container from owned chunks.
+fn build(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let borrowed: Vec<([u8; 4], &[u8])> = chunks
+        .iter()
+        .map(|(tag, payload)| (*tag, payload.as_slice()))
+        .collect();
+    container::build(&borrowed)
+}
+
+/// The container tags that carry `part`.
+fn blob_part_tags(part: u32) -> Option<&'static [[u8; 4]]> {
+    match part {
+        BLOB_PART_INPUT_SIGNATURE => Some(TAGS_INPUT_SIGNATURE),
+        BLOB_PART_OUTPUT_SIGNATURE => Some(TAGS_OUTPUT_SIGNATURE),
+        BLOB_PART_PATCH_CONSTANT_SIGNATURE => Some(TAGS_PATCH_CONSTANT_SIGNATURE),
+        BLOB_PART_DEBUG_INFO => Some(TAGS_DEBUG_INFO),
+        BLOB_PART_PDB => Some(TAGS_PDB),
+        BLOB_PART_PRIVATE_DATA => Some(TAGS_PRIVATE_DATA),
+        BLOB_PART_ROOT_SIGNATURE => Some(TAGS_ROOT_SIGNATURE),
+        _ => None,
+    }
+}
+
+/// `HRESULT D3DGetBlobPart(LPCVOID, SIZE_T, D3D_BLOB_PART Part, UINT Flags,
+/// ID3DBlob **ppPart)`
 fn handle_d3d_get_blob_part(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let source = ctx.engine.read_rcx()?;
     let size = ctx.engine.read_rdx()?;
@@ -773,25 +972,38 @@ fn handle_d3d_get_blob_part(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         return ctx.finish(E_POINTER);
     }
     write_u64(&mut *ctx.engine, pp_part, 0)?;
-    let Some(tags) = blob_part_tags(part) else {
-        return ctx.finish(E_NOTIMPL);
-    };
     let Some(bytes) = read_guest_blob(ctx, source, size)? else {
         return ctx.finish(E_INVALIDARG);
     };
-    let Some(chunks) = parse_dxbc(&bytes) else {
+    let Some(chunks) = container::parse(&bytes) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let Some(chunk) = find_chunk(&chunks, tags) else {
+    // The two "both signatures" parts return one container holding each.
+    if part == BLOB_PART_INPUT_AND_OUTPUT_SIGNATURE || part == BLOB_PART_ALL_SIGNATURE {
+        let mut both: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+        for tags in [TAGS_INPUT_SIGNATURE, TAGS_OUTPUT_SIGNATURE] {
+            if let Some(chunk) = container::find(&chunks, tags) {
+                both.push((chunk.fourcc, chunk.payload.to_vec()));
+            }
+        }
+        if both.is_empty() {
+            return ctx.finish(E_INVALIDARG);
+        }
+        let rebuilt = build(&both);
+        return blob_out(ctx, pp_part, &rebuilt);
+    }
+    let Some(tags) = blob_part_tags(part) else {
+        return ctx.finish(E_NOTIMPL);
+    };
+    let Some(chunk) = container::find(&chunks, tags) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let container = build_dxbc(std::slice::from_ref(&chunk));
-    blob_out(ctx, pp_part, &container)
+    let rebuilt = build(&[(chunk.fourcc, chunk.payload.to_vec())]);
+    blob_out(ctx, pp_part, &rebuilt)
 }
 
-/// `HRESULT D3DSetBlobPart(LPCVOID pSrcData, SIZE_T SrcDataSize,
-/// D3D_BLOB_PART Part, UINT Flags, LPCVOID pNewPart, SIZE_T NewPartSize,
-/// ID3DBlob **ppNewShader)`
+/// `HRESULT D3DSetBlobPart(LPCVOID, SIZE_T, D3D_BLOB_PART Part, UINT Flags,
+/// LPCVOID pNewPart, SIZE_T NewPartSize, ID3DBlob **ppNewShader)`
 ///
 /// Replaces the part's chunk in place, keeping its tag, and appends one when the
 /// container had no such part.
@@ -815,33 +1027,35 @@ fn handle_d3d_set_blob_part(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let Some(bytes) = read_guest_blob(ctx, source, size)? else {
         return ctx.finish(E_INVALIDARG);
     };
-    let Some(chunks) = parse_dxbc(&bytes) else {
+    let Some(chunks) = container::parse(&bytes) else {
         return ctx.finish(E_INVALIDARG);
     };
     let Some(new_bytes) = read_guest_blob(ctx, new_part, new_size)? else {
         return ctx.finish(E_INVALIDARG);
     };
-    let mut rebuilt: Vec<DxbcChunk<'_>> = Vec::with_capacity(chunks.len().saturating_add(1));
+    // A part handed back by `D3DGetBlobPart` is a container of its own: unwrap
+    // it so the payload, not a nested container, is what lands in the shader.
+    let replacement = match container::parse(&new_bytes) {
+        Some(inner) => inner
+            .first()
+            .map_or_else(|| new_bytes.clone(), |chunk| chunk.payload.to_vec()),
+        None => new_bytes.clone(),
+    };
+    let mut rebuilt: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(chunks.len().saturating_add(1));
     let mut replaced = false;
     for chunk in chunks {
         if !replaced && tags.contains(&chunk.fourcc) {
-            rebuilt.push(DxbcChunk {
-                fourcc: chunk.fourcc,
-                payload: &new_bytes,
-            });
+            rebuilt.push((chunk.fourcc, replacement.clone()));
             replaced = true;
         } else {
-            rebuilt.push(chunk);
+            rebuilt.push((chunk.fourcc, chunk.payload.to_vec()));
         }
     }
     if !replaced {
-        rebuilt.push(DxbcChunk {
-            fourcc: default_tag,
-            payload: &new_bytes,
-        });
+        rebuilt.push((default_tag, replacement));
     }
-    let container = build_dxbc(&rebuilt);
-    blob_out(ctx, pp_new_shader, &container)
+    let rebuilt = build(&rebuilt);
+    blob_out(ctx, pp_new_shader, &rebuilt)
 }
 
 /// `D3DGetInputSignatureBlob` / `D3DGetOutputSignatureBlob` / `D3DGetDebugInfo`
@@ -860,14 +1074,14 @@ fn signature_blob_out(
     let Some(bytes) = read_guest_blob(ctx, source, size)? else {
         return ctx.finish(E_INVALIDARG);
     };
-    let Some(chunks) = parse_dxbc(&bytes) else {
+    let Some(chunks) = container::parse(&bytes) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let Some(chunk) = find_chunk(&chunks, tags) else {
+    let Some(chunk) = container::find(&chunks, tags) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let container = build_dxbc(std::slice::from_ref(&chunk));
-    blob_out(ctx, pp_blob, &container)
+    let rebuilt = build(&[(chunk.fourcc, chunk.payload.to_vec())]);
+    blob_out(ctx, pp_blob, &rebuilt)
 }
 
 /// `HRESULT D3DGetInputSignatureBlob(LPCVOID, SIZE_T, ID3DBlob **)`
@@ -890,9 +1104,6 @@ fn handle_d3d_get_debug_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 }
 
 /// `HRESULT D3DGetInputAndOutputSignatureBlob(LPCVOID, SIZE_T, ID3DBlob **)`
-///
-/// Both signature chunks go into one container, which is what the export
-/// promises; a container carrying only one of them yields that one.
 fn handle_d3d_get_input_and_output_signature_blob(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -906,21 +1117,55 @@ fn handle_d3d_get_input_and_output_signature_blob(
     let Some(bytes) = read_guest_blob(ctx, source, size)? else {
         return ctx.finish(E_INVALIDARG);
     };
-    let Some(chunks) = parse_dxbc(&bytes) else {
+    let Some(chunks) = container::parse(&bytes) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let mut both = Vec::new();
-    if let Some(input) = find_chunk(&chunks, TAGS_INPUT_SIGNATURE) {
-        both.push(input);
-    }
-    if let Some(output) = find_chunk(&chunks, TAGS_OUTPUT_SIGNATURE) {
-        both.push(output);
+    let mut both: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    for tags in [TAGS_INPUT_SIGNATURE, TAGS_OUTPUT_SIGNATURE] {
+        if let Some(chunk) = container::find(&chunks, tags) {
+            both.push((chunk.fourcc, chunk.payload.to_vec()));
+        }
     }
     if both.is_empty() {
         return ctx.finish(E_INVALIDARG);
     }
-    let container = build_dxbc(&both);
-    blob_out(ctx, pp_blob, &container)
+    let rebuilt = build(&both);
+    blob_out(ctx, pp_blob, &rebuilt)
+}
+
+/// `HRESULT D3DReflect(LPCVOID, SIZE_T, REFIID, void **ppReflector)`
+fn handle_d3d_reflect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let source = ctx.engine.read_rcx()?;
+    let size = ctx.engine.read_rdx()?;
+    let iid_ptr = ctx.engine.read_r8()?;
+    let pp_reflector = ctx.engine.read_r9()?;
+    if pp_reflector == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    write_u64(&mut *ctx.engine, pp_reflector, 0)?;
+    if iid_ptr == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let mut iid = [0u8; 16];
+    read_bytes(&mut *ctx.engine, iid_ptr, &mut iid)?;
+    if iid != reflect::IID_ID3D11SHADERREFLECTION
+        && iid != reflect::IID_ID3D10SHADERREFLECTION
+        && iid != IID_IUNKNOWN
+    {
+        return ctx.finish(E_NOINTERFACE);
+    }
+    let Some(bytes) = read_guest_blob(ctx, source, size)? else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    let Ok(reflection) = reflect::reflect(&bytes) else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    let object = reflect::create_shader_object(ctx, reflection)?;
+    if object == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    write_u64(&mut *ctx.engine, pp_reflector, object)?;
+    ctx.finish(S_OK)
 }
 
 /// `HRESULT D3DReadFileToBlob(LPCWSTR pFileName, ID3DBlob **ppContents)`
@@ -1016,7 +1261,7 @@ fn handle_debug_set_mute(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     ctx.finish(S_OK)
 }
 
-// ── exports that need a shader compiler ────────────────────────────────────
+// ── exports that need a piece of the stack WIE does not have ───────────────
 
 /// Clear the output pointer at `pp_out_index` and answer `E_NOTIMPL`.
 fn not_implemented_out(
@@ -1049,14 +1294,11 @@ fn not_implemented_outs(
 
 /// `HRESULT D3DAssemble(LPCVOID, SIZE_T, LPCSTR, const void *, ID3DInclude *,
 /// UINT, ID3DBlob **ppObject, ID3DBlob **ppErrors)`
+///
+/// Assembling the text `D3DDisassemble` prints is not supported; the listed
+/// instructions are a diagnostic, not a round-trippable source format.
 fn handle_d3d_assemble(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     not_implemented_outs(ctx, 6, 7)
-}
-
-/// `HRESULT D3DCompileFromFile(LPCWSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
-/// LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **ppCode, ID3DBlob **ppErrorMsgs)`
-fn handle_d3d_compile_from_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    not_implemented_outs(ctx, 7, 8)
 }
 
 /// `HRESULT D3DCompressShaders(UINT, D3D_SHADER_DATA *, UINT,
@@ -1089,12 +1331,10 @@ fn handle_d3d_load_module(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     not_implemented_out(ctx, 2)
 }
 
-/// `HRESULT D3DReflect(LPCVOID, SIZE_T, REFIID pInterface, void **ppReflector)`
-fn handle_d3d_reflect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    not_implemented_out(ctx, 3)
-}
-
 /// `HRESULT D3DReflectLibrary(LPCVOID, SIZE_T, REFIID, LPVOID *ppReflector)`
+///
+/// A library is a `lib_*` target with several entry points; this compiler emits
+/// single-entry shader profiles only.
 fn handle_d3d_reflect_library(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     not_implemented_out(ctx, 3)
 }
