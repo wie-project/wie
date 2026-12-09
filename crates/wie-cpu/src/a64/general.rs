@@ -452,6 +452,7 @@ impl Emitter {
             M::Shl | M::Sal | M::Shr | M::Sar | M::Rol | M::Ror | M::Rcl | M::Rcr => {
                 self.general_shift(instr, flags_live)
             }
+            M::Shld | M::Shrd => self.double_shift(instr, flags_live),
             M::Bt | M::Bts | M::Btr | M::Btc => self.general_bit(instr),
             M::Bsf | M::Bsr | M::Lzcnt | M::Tzcnt => self.bit_scan(instr, flags_live),
             M::Popcnt => self.popcnt(instr, flags_live),
@@ -932,6 +933,93 @@ impl Emitter {
             }
             self.shadow_flags(C, T, ZR, false, 0);
         }
+        self.land(instr, unchanged)?;
+        Ok(())
+    }
+
+    /// `shld`/`shrd` at 32 or 64 bits: the destination shifted, its vacated
+    /// bits filled from the source register. Flags as `shl`/`shr` of the
+    /// destination, `OF` as the sign change; a count of zero leaves them alone.
+    fn double_shift(
+        &mut self,
+        instr: &Instruction,
+        flags_live: bool,
+    ) -> Result<(), TranslateError> {
+        let left = instr.mnemonic() == Mnemonic::Shld;
+        let to = self.operand(instr, 0)?;
+        let from = self.operand(instr, 1)?;
+        let width = to.width;
+        // x86 leaves 16-bit counts above 16 undefined; no guest seen needs them.
+        if !matches!(width, 32 | 64) || !matches!(from.place, Place::Register(_, false)) {
+            return Err(unsupported(instr));
+        }
+        let mask: u32 = if width == 64 { 63 } else { 31 };
+        match instr.op_kind(2) {
+            OpKind::Register if instr.op2_register() == Register::CL => {
+                self.imm(T, u64::from(mask));
+                self.alu_reg(Logic::And, B, RCX, T);
+            }
+            OpKind::Immediate8 => {
+                self.imm(B, u64::from(u32::from(instr.immediate8()) & mask));
+            }
+            _ => return Err(unsupported(instr)),
+        }
+        self.read(to, width, A);
+        self.probe(to, A);
+        // The source after the destination: a memory read may use `T`/`U`.
+        self.read(from, width, AUX);
+        if width == 32 {
+            // One shift of the 64-bit pair, which a count of 0..=31 cannot
+            // overrun: `dst:src` left keeps the high half, `src:dst` right
+            // the low.
+            if left {
+                self.lsl_imm(T, A, 32);
+                self.alu_reg(Logic::Orr, T, T, AUX);
+                self.op(asm::lslv(true, C, T, B));
+                self.lsr_imm(C, C, 32);
+            } else {
+                self.lsl_imm(T, AUX, 32);
+                self.alu_reg(Logic::Orr, T, T, A);
+                self.op(asm::lsrv(true, C, T, B));
+                self.zero_extend(C, C, 32);
+            }
+        } else {
+            // The fill is the source shifted by `64 - count`, done as one
+            // fixed bit and then `63 - count` so a zero count fills nothing
+            // (an AArch64 register shift takes its amount mod 64).
+            self.imm(U, 63);
+            self.sub(U, U, B);
+            if left {
+                self.op(asm::lslv(true, C, A, B));
+                self.lsr_imm(T, AUX, 1);
+                self.op(asm::lsrv(true, T, T, U));
+            } else {
+                self.op(asm::lsrv(true, C, A, B));
+                self.lsl_imm(T, AUX, 1);
+                self.op(asm::lslv(true, T, T, U));
+            }
+            self.alu_reg(Logic::Orr, C, C, T);
+        }
+        self.write(to, C);
+        if !flags_live {
+            return Ok(());
+        }
+        let unchanged = self.forward(asm::cbz(B));
+        // The last bit out: the top of `dst << (count - 1)` or the bottom of
+        // `dst >> (count - 1)`.
+        self.sub_imm(T, B, 1);
+        let carry_bit = if left {
+            self.op(asm::lslv(true, AUX, A, T));
+            width - 1
+        } else {
+            self.op(asm::lsrv(true, AUX, A, T));
+            0
+        };
+        self.flags_from(C, width);
+        self.set_carry(AUX, carry_bit);
+        self.alu_reg(Logic::Eor, T, C, A);
+        self.set_overflow(T, width - 1);
+        self.shadow_flags(C, T, ZR, false, 0);
         self.land(instr, unchanged)?;
         Ok(())
     }

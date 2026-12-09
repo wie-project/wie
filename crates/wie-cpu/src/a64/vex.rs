@@ -189,6 +189,7 @@ fn per_lane(mnemonic: Mnemonic) -> bool {
             | M::Vpmaxsd
             | M::Vpmullw
             | M::Vpmulld
+            | M::Vpclmulqdq
             | M::Vpmulhw
             | M::Vpmulhuw
             | M::Vpmuludq
@@ -341,6 +342,7 @@ fn verified(mnemonic: Mnemonic) -> bool {
             | M::Vpavgb
             | M::Vpavgw
             | M::Vpblendw
+            | M::Vpclmulqdq
             | M::Vpcmpeqb
             | M::Vpcmpeqd
             | M::Vpcmpeqq

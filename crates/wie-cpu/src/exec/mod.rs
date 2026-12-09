@@ -412,6 +412,8 @@ fn execute_one(
         Mnemonic::Ror => exec_shift(mem, regs, instr, ShiftKind::Ror),
         Mnemonic::Rcl => exec_shift(mem, regs, instr, ShiftKind::Rcl),
         Mnemonic::Rcr => exec_shift(mem, regs, instr, ShiftKind::Rcr),
+        Mnemonic::Shld => exec_double_shift(mem, regs, instr, true),
+        Mnemonic::Shrd => exec_double_shift(mem, regs, instr, false),
 
         Mnemonic::Jmp => exec_jmp(mem, regs, instr),
         Mnemonic::Call => exec_call(mem, regs, instr, next_ip),
@@ -1557,6 +1559,61 @@ fn exec_shift(
     if !locked {
         write_op(mem, regs, instr, 0, result)?;
     }
+    Ok(())
+}
+
+/// `shld`/`shrd dst, src, count`: shift `dst`, filling the vacated bits from
+/// `src`. The count is masked like a plain shift's; a zero count changes no flag.
+/// A 16-bit count past the width is architecturally undefined and comes out as
+/// the shift of the `dst:src` pair.
+fn exec_double_shift(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+    left: bool,
+) -> Result<(), StepExecError> {
+    let size = op_size_bytes(instr, 0)?;
+    let bits = u32::try_from(size.saturating_mul(8)).unwrap_or(QWORD_BITS);
+    let mask = regs::size_mask(size);
+    let count_raw = u32::try_from(read_op(mem, regs, instr, 2)?).unwrap_or(0);
+    let count = count_raw
+        & if bits >= QWORD_BITS {
+            SHIFT_MASK_64
+        } else {
+            SHIFT_MASK_32
+        };
+    let dst = read_op(mem, regs, instr, 0)? & mask;
+    if count == 0 {
+        // Flags untouched; a 32-bit register destination still zero-extends.
+        if size == 4 && instr.op0_kind() == OpKind::Register {
+            write_op(mem, regs, instr, 0, dst)?;
+        }
+        return Ok(());
+    }
+    let src = read_op(mem, regs, instr, 1)? & mask;
+    let (result, cf) = if left {
+        // `dst:src`, shifted left; the result is the high half.
+        let pair = (u128::from(dst) << bits) | u128::from(src);
+        let shifted = pair << count;
+        let result = ((shifted >> bits) as u64) & mask;
+        let cf = (pair >> (2 * bits - count)) & 1 != 0;
+        (result, cf)
+    } else {
+        // `src:dst`, shifted right; the result is the low half.
+        let pair = (u128::from(src) << bits) | u128::from(dst);
+        let result = ((pair >> count) as u64) & mask;
+        let cf = (pair >> (count - 1)) & 1 != 0;
+        (result, cf)
+    };
+    let sign = regs::size_sign_bit(size);
+    regs.set_flag(Rflags::CF, cf);
+    regs.set_flag(Rflags::ZF, result == 0);
+    regs.set_flag(Rflags::SF, (result & sign) != 0);
+    regs.set_flag(Rflags::PF, (result as u8).count_ones().is_multiple_of(2));
+    if count == 1 {
+        regs.set_flag(Rflags::OF, ((result ^ dst) & sign) != 0);
+    }
+    write_op(mem, regs, instr, 0, result)?;
     Ok(())
 }
 

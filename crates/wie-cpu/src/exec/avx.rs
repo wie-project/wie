@@ -702,6 +702,16 @@ fn exec_vex(
         }
         M::Vorps | M::Vorpd | M::Vpor => apply_binary(mem, regs, instr, wide, |a, b| a | b),
         M::Vxorps | M::Vxorpd | M::Vpxor => apply_binary(mem, regs, instr, wide, |a, b| a ^ b),
+        // Per 128-bit lane, as `pclmulqdq`: imm bit 0 picks the first source's
+        // quadword, bit 4 the second's.
+        M::Vpclmulqdq => {
+            let imm = instr.immediate8();
+            apply_binary(mem, regs, instr, wide, |a, b| {
+                let lhs = if imm & 0x01 != 0 { a >> 64 } else { a };
+                let rhs = if imm & 0x10 != 0 { b >> 64 } else { b };
+                super::crypto::clmul64(lhs as u64, rhs as u64)
+            })
+        }
         M::Vcmpps => {
             let imm = instr.immediate8();
             apply_binary(mem, regs, instr, wide, |a, b| {

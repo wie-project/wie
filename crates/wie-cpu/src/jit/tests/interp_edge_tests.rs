@@ -181,8 +181,8 @@ fn guest_traps_surface_as_hardware_exceptions() {
 
     // (bytes, expected exception code)
     let cases: [(&[u8], u32); 3] = [
-        (&[0xCC, 0x90], code::BREAKPOINT),              // int3 ; nop
-        (&[0x0F, 0x0B, 0x90], code::ILLEGAL_INSTRUCTION), // ud2 ; nop
+        (&[0xCC, 0x90], code::BREAKPOINT),                 // int3 ; nop
+        (&[0x0F, 0x0B, 0x90], code::ILLEGAL_INSTRUCTION),  // ud2 ; nop
         (&[0xCD, 0x29, 0x90], code::STACK_BUFFER_OVERRUN), // int 0x29 ; nop
     ];
     for backend in BACKENDS {
@@ -206,5 +206,124 @@ fn guest_traps_surface_as_hardware_exceptions() {
                 "{backend:?} {bytes:02x?}: RIP must stay on the trapping insn"
             );
         }
+    }
+}
+
+/// `shld`/`shrd` with an immediate and a `cl` count, 32- and 64-bit, against
+/// hand-computed results: the vacated bits come from the source, CF is the last
+/// bit shifted out, and a 32-bit destination zero-extends.
+#[test]
+fn shld_and_shrd_fill_from_the_source() {
+    use crate::regs::Rflags;
+    // (code, rax in, rdx in, rcx in, rax out, CF out)
+    let cases: [(&[u8], u64, u64, u64, u64, bool); 6] = [
+        // 0F A4 D0 04 = shld eax, edx, 4
+        (
+            &[0x0F, 0xA4, 0xD0, 0x04],
+            0xFFFF_FFFF_8123_4567,
+            0xA000_0000,
+            0,
+            0x1234_567A,
+            false,
+        ),
+        // shld eax, edx, 1: top bit of eax goes to CF
+        (
+            &[0x0F, 0xA4, 0xD0, 0x01],
+            0x8000_0001,
+            0x8000_0000,
+            0,
+            0x0000_0003,
+            true,
+        ),
+        // shrd eax, edx, 8 = 0F AC D0 08
+        (
+            &[0x0F, 0xAC, 0xD0, 0x08],
+            0x1234_5680,
+            0xAB,
+            0,
+            0xAB12_3456,
+            true,
+        ),
+        // shld rax, rdx, cl = 48 0F A5 D0
+        (
+            &[0x48, 0x0F, 0xA5, 0xD0],
+            0x0123_4567_89AB_CDEF,
+            0xF000_0000_0000_0000,
+            12,
+            0x3456_789A_BCDE_FF00,
+            false,
+        ),
+        // shrd rax, rdx, cl = 48 0F AD D0
+        (
+            &[0x48, 0x0F, 0xAD, 0xD0],
+            0x0123_4567_89AB_CDEF,
+            0xABC,
+            12,
+            0xABC0_1234_5678_9ABC,
+            true,
+        ),
+        // shld eax, edx, cl with cl=0: flags untouched, upper half cleared
+        (
+            &[0x0F, 0xA5, 0xD0],
+            0xFFFF_FFFF_0000_0001,
+            0x1234,
+            0,
+            0x0000_0001,
+            false,
+        ),
+    ];
+    crate::exec::iced_decode_cache_flush();
+    let mut iced = IcedCpu::open_x86_64();
+    map_code_region(&mut iced, SIMD_BASE, 0x2000);
+    for (code, rax, rdx, rcx, want, want_cf) in cases {
+        iced.mem_write(SIMD_BASE, code).expect("code");
+        crate::exec::iced_decode_cache_flush();
+        let mut ctx = iced.snapshot_thread_context();
+        ctx.gpr[0] = rax;
+        ctx.gpr[1] = rcx;
+        ctx.gpr[2] = rdx;
+        ctx.rip = SIMD_BASE;
+        ctx.rflags &= !Rflags::CF;
+        iced.restore_thread_context(&ctx);
+        iced.step_once().expect("shld/shrd step");
+        let after = iced.snapshot_thread_context();
+        assert_eq!(after.gpr[0], want, "{code:02x?}: result");
+        assert_eq!(after.gpr[2], rdx, "{code:02x?}: the source is unchanged");
+        assert_eq!(
+            u64::from(after.rflags & Rflags::CF) != 0,
+            want_cf,
+            "{code:02x?}: CF"
+        );
+    }
+}
+
+/// `vpclmulqdq` multiplies carry-less per 128-bit lane, with imm bits 0 and 4
+/// picking each source's quadword. `(x+1)(x^2+x+1) = x^3+1`, so 3 ⊗ 7 = 9.
+#[test]
+fn vpclmulqdq_selects_quadwords_by_imm() {
+    // C4 E3 71 44 C2 ib = vpclmulqdq xmm0, xmm1, xmm2, ib
+    let cases: [(u8, u128); 4] = [(0x00, 0x2D), (0x01, 0x1B), (0x10, 0x1B), (0x11, 0x9)];
+    crate::exec::iced_decode_cache_flush();
+    let mut iced = IcedCpu::open_x86_64();
+    map_code_region(&mut iced, SIMD_BASE, 0x2000);
+    for (imm, want) in cases {
+        iced.mem_write(SIMD_BASE, &[0xC4, 0xE3, 0x71, 0x44, 0xC2, imm])
+            .expect("code");
+        crate::exec::iced_decode_cache_flush();
+        let mut ctx = iced.snapshot_thread_context();
+        // xmm1 = [lo 5, hi 3], xmm2 = [lo 9, hi 7]; xmm0's stale high half
+        // must be cleared by the VEX.128 write.
+        ctx.xmm[1] = (3 << 64) | 5;
+        ctx.xmm[2] = (7 << 64) | 9;
+        ctx.ymm_hi[0] = u128::MAX;
+        ctx.rip = SIMD_BASE;
+        iced.restore_thread_context(&ctx);
+        iced.step_once().expect("vpclmulqdq step");
+        let after = iced.snapshot_thread_context();
+        assert_eq!(after.xmm[0], want, "imm {imm:#04x}");
+        assert_eq!(
+            after.ymm_hi[0], 0,
+            "imm {imm:#04x}: VEX.128 zeroes the upper lane"
+        );
     }
 }
