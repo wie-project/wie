@@ -17,11 +17,15 @@ use crate::device::Device;
 use crate::error::{Error, Result, check_range};
 use crate::library::Function;
 use crate::render::{aligned_copy, alignment_ok};
+use crate::sampler::SamplerState;
 use crate::sync::Fence;
 use crate::texture::Texture;
 
 /// Metal's documented limit for `setBytes:length:atIndex:`.
 const INLINE_BYTES_LIMIT: usize = 4096;
+
+/// Metal's sampler argument slots per compute stage.
+const MAX_SAMPLER_SLOTS: u32 = 16;
 
 /// Buffer arguments Metal guarantees a compute kernel.
 const MAX_BUFFER_SLOTS: u32 = 31;
@@ -231,6 +235,30 @@ impl ComputeEncoder<'_> {
             self.raw
                 .setTexture_atIndex(Some(texture.raw()), index as usize);
         }
+    }
+
+    /// Bind `sampler` at `index`.
+    ///
+    /// A compute kernel that samples a texture needs its sampler state bound the
+    /// same way a render stage does; without it Metal rejects the dispatch.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `index` is not below Metal's 16 sampler
+    /// slots, or once the pass has ended.
+    #[expect(unsafe_code, reason = "setSamplerState:atIndex: takes a slot index")]
+    pub fn set_sampler(&mut self, index: u32, sampler: &SamplerState) -> Result<()> {
+        let encoder = self.raw_encoder()?;
+        if index >= MAX_SAMPLER_SLOTS {
+            return Err(Error::InvalidArgument("sampler argument index"));
+        }
+        let slot_index = index as usize;
+        // SAFETY: `slot_index` is below Metal's 16 sampler slots, and sampler
+        // state objects are immutable once created.
+        unsafe {
+            encoder.setSamplerState_atIndex(Some(sampler.raw()), slot_index);
+        }
+        Ok(())
     }
 
     /// Reserve `length` bytes of threadgroup memory at `index` (rounded up to 16-byte alignment).
