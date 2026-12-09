@@ -35,7 +35,7 @@ use crate::exec::HookWindow;
 use crate::iced_cpu::IcedCpu;
 use crate::mem::{GuestMemory, GuestRegion, MemoryBasicInformation};
 use crate::{
-    CodeHookOutcome, CpuEngine, CpuError, InvalidMemoryAccess, JitStats, RunUntilHook, RwxPerms,
+    CodeHookOutcome, CpuEngine, CpuError, CpuStats, InvalidMemoryAccess, RunUntilHook, RwxPerms,
     ThreadContext, VmStats, exception_code,
 };
 
@@ -263,8 +263,9 @@ fn decommit_span(addr: u64, size: usize) -> Option<(u64, u64)> {
 /// A protect that *keeps* execute cannot have changed the bytes — a guest that
 /// writes them and does not flush is a guest bug, and `FlushInstructionCache`
 /// is the call that says so. An unparseable value is treated as non-executable:
-/// the JIT's `allows_execute(u32)` answered `false` for everything outside the
-/// supported set, and that is the behaviour being mirrored.
+/// [`crate::mem::protect::PageProtect::allows_execute`] answers `false` for
+/// everything outside the supported set, and that is the behaviour being
+/// mirrored.
 fn loses_execute(protect: u32) -> bool {
     crate::mem::protect::PageProtect::from_win32(protect).is_none_or(|p| !p.allows_execute())
 }
@@ -776,9 +777,8 @@ impl VmCpu {
 
     /// The guest span a free gives back, read before the VAD forgets it.
     ///
-    /// The counterpart of the JIT's `code_inv_span_for_free`: a `MEM_RELEASE`
-    /// names its base and takes the whole allocation, a `MEM_DECOMMIT` names
-    /// pages.
+    /// A `MEM_RELEASE` names its base and takes the whole allocation, a
+    /// `MEM_DECOMMIT` names pages.
     fn free_span(&self, addr: u64, size: usize, free_type: u32) -> Option<(u64, u64)> {
         if free_type & crate::mem::MEM_RELEASE != 0 {
             let mem = lock_rd(&self.mem);
@@ -1304,9 +1304,9 @@ impl CpuEngine for VmCpu {
             lock_wr(&mem).virtual_protect(addr, size, new_protect)?
         };
         self.sync_usize(addr, size)?;
-        // X-loss only, as the JIT does it: a protect that keeps execute cannot
-        // have changed the bytes, and a range whose bytes *did* change while it
-        // was writable is what `FlushInstructionCache` is for.
+        // X-loss only: a protect that keeps execute cannot have changed the
+        // bytes, and a range whose bytes *did* change while it was writable is
+        // what `FlushInstructionCache` is for.
         if loses_execute(new_protect) {
             self.drop_range(addr, u64::try_from(size).unwrap_or(u64::MAX));
         }
@@ -1331,7 +1331,7 @@ impl CpuEngine for VmCpu {
 
     fn flush_instruction_cache(&mut self, addr: u64, size: usize) -> Result<(), CpuError> {
         // Translated code is keyed by guest address, so dropping the entries is
-        // the flush. `size == 0` is the whole-cache form, as on the JIT;
+        // the flush. `size == 0` is the whole-cache form;
         // anything else names a range, and a guest that patches one page should
         // pay for one page. Dropping the map also takes the lookup table with it
         // (a slot would otherwise reach a translation this engine no longer
@@ -1366,7 +1366,7 @@ impl CpuEngine for VmCpu {
         Ok(())
     }
 
-    fn cpu_stats(&self) -> Option<JitStats> {
+    fn cpu_stats(&self) -> Option<CpuStats> {
         None
     }
 
@@ -2066,8 +2066,8 @@ mod tests {
     }
 
     /// The `VirtualProtect` trigger: only a protect that takes execute away
-    /// drops translations, which is what the JIT does and what makes the patching
-    /// sequence (drop execute, write, re-add execute, flush) work.
+    /// drops translations, which is what makes the patching sequence (drop
+    /// execute, write, re-add execute, flush) work.
     #[test]
     fn only_a_protect_that_loses_execute_drops_translations() {
         // PAGE_EXECUTE_READWRITE and PAGE_EXECUTE_READ keep execute.
@@ -2077,7 +2077,7 @@ mod tests {
         assert!(loses_execute(0x04));
         assert!(loses_execute(0x02));
         assert!(loses_execute(0x01));
-        // Unsupported values, as the JIT's `allows_execute(u32)` treated them.
+        // Unsupported values, as `PageProtect::allows_execute` treats them.
         assert!(loses_execute(0x1234));
         assert!(loses_execute(0));
     }

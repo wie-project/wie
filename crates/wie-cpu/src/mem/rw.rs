@@ -1,4 +1,4 @@
-//! GuestMemory byte I/O + JIT page-walk surface: `read` / `write` / `fetch_into`,
+//! GuestMemory byte I/O + soft-translate page walk: `read` / `write` / `fetch_into`,
 //! bulk `host_span` / `mem_copy` / `mem_fill`, and the TLB entry helpers
 //! (`page_tlb_entry` / `page_data_ptr` / `page_protect_meta`).
 
@@ -339,13 +339,13 @@ impl super::GuestMemory {
         )))
     }
 
-    /// Host pointer to a mapped page's data (JIT TLB).
+    /// Host pointer to a mapped page's data (fast TLB).
     ///
-    /// Returns `None` if the page is not committed (JIT must not install a TLB
-    /// entry for free/reserved pages). `PAGE_NOACCESS` also yields `None`.
+    /// Returns `None` if the page is not committed (a free/reserved page has no
+    /// host backing to hand out). `PAGE_NOACCESS` also yields `None`.
     ///
-    /// Prefer [`Self::page_tlb_entry`] for JIT installs — it also returns R/W
-    /// capability bits so the fast path can enforce SPC without a helper call.
+    /// Prefer [`Self::page_tlb_entry`] when capability bits matter — it also
+    /// returns R/W rights so a caller can enforce SPC without a second walk.
     #[must_use]
     #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn page_data_ptr(&self, page_key: u64) -> Option<*mut u8> {
@@ -362,7 +362,7 @@ impl super::GuestMemory {
         self.page_tlb_entry_walk(page_key).map(|e| e.host)
     }
 
-    /// Resolve a committed page for JIT TLB install: host pointer + R/W flags + gen.
+    /// Resolve a committed page for the fast TLB: host pointer + R/W flags + gen.
     ///
     /// Fast path: direct array lookup `TLB[guest_page] = host_base + offset`,
     /// single bounds/tag check. On miss, falls back to region/page walk and

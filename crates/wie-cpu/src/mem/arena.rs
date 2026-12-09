@@ -6,7 +6,7 @@
 //! **Ownership:** each [`MmapArena`] owns its `mmap` / `munmap`. Pointers returned
 //! by [`ArenaSet::page_data_ptr`] / [`ArenaSet::host_ptr_for_va`] are non-owning
 //! and stay valid only while the arena set (and the covering arena) is alive.
-//! JIT TLB and any future radix leaves must not free these pointers.
+//! the fast TLB and any future radix leaves must not free these pointers.
 
 #![allow(
     unsafe_code // libc mmap/munmap + forming page slices from raw mapping

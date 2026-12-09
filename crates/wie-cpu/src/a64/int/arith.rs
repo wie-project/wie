@@ -865,9 +865,8 @@ impl Emitter {
     /// guest. That is two words per flag write instead of the nine this used to
     /// cost, and it is sound wherever the analysis says the bits may be read:
     /// see [`super::flags::live_shadow_flags`] for what counts as a reader.
-    /// Logic ops leave `AF` clear: x86 does not define it there, and the JIT
-    /// models the same thing, which is why `PTMP` is the result itself there —
-    /// `PRES ^ PTMP` then has bit 4 clear.
+    /// Logic ops leave `AF` clear: x86 does not define it there, which is why
+    /// `PTMP` is the result itself — `PRES ^ PTMP` then has bit 4 clear.
     /// `base` is where the byte-sized result starts: 0 everywhere but
     /// `narrow_compare`, which shifts its operands to the top of the word.
     pub(in crate::a64) fn shadow_flags(

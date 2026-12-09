@@ -1,4 +1,4 @@
-//! Guest virtual memory for interpreter + JIT (x86-64 only).
+//! Guest virtual memory shared by every backend (x86-64 only).
 //!
 //! Sole storage path: contiguous anonymous **mmap arenas** ([`MmapArenaBackend`]).
 //! Soft translate only (guest VA ≠ host VA). Layout:
@@ -6,7 +6,7 @@
 //! - [`MmapArenaBackend`] — every map → one demand-zero arena
 //! - [`RegionTable`] — named layout ranges (`host_base` filled from arenas)
 //! - [`PageMap`] / [`protect`] — Windows page state + software permission checks
-//! - [`GuestMemory`] — facade used by iced/JIT (SPC on read/write/fetch)
+//! - [`GuestMemory`] — facade used by iced/VM (SPC on read/write/fetch)
 
 #![allow(unsafe_code)]
 
@@ -185,7 +185,7 @@ pub struct GuestMemory {
     /// both, or it serves the previous session's instructions for the new
     /// session's code at the same guest VA.
     space_id: u64,
-    /// Bumped when protect/commit/release change; JIT flushes TLB on change.
+    /// Bumped when protect/commit/release change; the fast TLB flushes on it.
     ///
     /// `AtomicU64` so concurrent readers can observe generation with
     /// acquire loads while structural writers bump under the process map lock.
@@ -307,8 +307,8 @@ impl GuestMemory {
 
     /// Monotonic generation for TLB / pin invalidation.
     ///
-    /// Bumped on map / protect / commit / decommit / release. JIT TLB and
-    /// region pins store this value at install time and miss when it diverges.
+    /// Bumped on map / protect / commit / decommit / release. The fast TLB
+    /// stores this value at install time and misses when it diverges.
     /// Acquire load pairs with release bumps so concurrent threads see a
     /// consistent metadata epoch (even while guest execute is still process-locked).
     #[must_use]
@@ -348,7 +348,7 @@ impl GuestMemory {
     }
 }
 
-/// JIT TLB install result: host page base + software permission snapshot.
+/// Fast-TLB install result: host page base + software permission snapshot.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PageTlbEntry {
     /// Non-owning host pointer to the guest page base.
@@ -358,37 +358,11 @@ pub(crate) struct PageTlbEntry {
     /// Fast-store **capability** at install time, not the page's permission.
     ///
     /// `false` on an executable page even when it is `PAGE_EXECUTE_READWRITE`:
-    /// a compiled store there must call the helper so code invalidation runs, and
-    /// the helper's slow path ([`GuestMemory::write`]) honours the protection and
+    /// a raw host store there must go through [`GuestMemory::write`] instead so
+    /// code invalidation runs, and that slow path honours the protection and
     /// succeeds. See `mem::protect` module docs.
     pub allow_w: bool,
     /// [`GuestMemory::generation`] at install time.
-    pub generation: u64,
-}
-
-/// Number of soft-translate pin slots filled for JIT (`JitCtx.pins`).
-///
-/// Layout: `[0]=stack`, `[1]=primary process heap`, `[2..]=largest private
-/// VirtualAlloc / committed spans` (VA pin expansion).
-pub(crate) const JIT_REGION_PIN_SLOTS: usize = 8;
-
-/// Soft-translated region pin for JIT (stack / heap / VA arenas).
-///
-/// `allow_*` is the **intersection** of software rights over the whole range —
-/// never more permissive than the slow path for any byte in the pin.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RegionPinInfo {
-    /// Inclusive guest base VA.
-    pub guest_base: u64,
-    /// Exclusive guest end VA.
-    pub guest_end: u64,
-    /// Host base for soft translate (`host + (va - guest_base)`).
-    pub host_base: *mut u8,
-    /// Every page in range allows data read.
-    pub allow_r: bool,
-    /// Every page in range allows data write.
-    pub allow_w: bool,
-    /// [`GuestMemory::generation`] at pin build time.
     pub generation: u64,
 }
 

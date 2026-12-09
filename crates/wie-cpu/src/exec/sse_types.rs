@@ -1,9 +1,7 @@
-//! ABI-stable SSE opcode enums shared between the iced interpreter and the
-//! JIT lowering.
+//! SSE opcode enums shared by every backend.
 //!
-//! The `SseIntOp` / `SseShiftOp` / `SseFpUnOp` / `SseFpBinOp` / `SseCvtOp`
-//! discriminants are a JIT ABI contract (encoded into `iconst` immediates and
-//! passed through `extern "C"` u64 params) — never renumber.
+//! Each variant names one guest operation; the explicit discriminants document
+//! the historical opcode numbering and are not an ABI any more.
 
 #[derive(Clone, Copy)]
 pub(super) enum SseBitOp {
@@ -21,8 +19,7 @@ pub(super) enum FpOp {
     Div,
 }
 
-/// ABI-stable packed-integer opcode (encoded into `iconst` immediates by the
-/// JIT lowering). Values are part of the JIT ABI — never renumber.
+/// Packed-integer opcode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseIntOp {
     Paddb = 0,
@@ -67,59 +64,6 @@ pub(crate) enum SseIntOp {
 }
 
 impl SseIntOp {
-    pub(crate) fn to_abi(self) -> u64 {
-        self as u64
-    }
-}
-
-impl TryFrom<u64> for SseIntOp {
-    type Error = ();
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Ok(match value {
-            0 => Self::Paddb,
-            1 => Self::Paddw,
-            2 => Self::Paddd,
-            3 => Self::Paddq,
-            4 => Self::Psubb,
-            5 => Self::Psubw,
-            6 => Self::Psubd,
-            7 => Self::Psubq,
-            8 => Self::Paddsb,
-            9 => Self::Paddsw,
-            10 => Self::Paddusb,
-            11 => Self::Paddusw,
-            12 => Self::Psubsb,
-            13 => Self::Psubsw,
-            14 => Self::Psubusb,
-            15 => Self::Psubusw,
-            16 => Self::Pmullw,
-            17 => Self::Pmulhw,
-            18 => Self::Pmulhuw,
-            19 => Self::Pmuludq,
-            20 => Self::Pmaddwd,
-            21 => Self::Pcmpeqb,
-            22 => Self::Pcmpeqw,
-            23 => Self::Pcmpeqd,
-            24 => Self::Pcmpgtb,
-            25 => Self::Pcmpgtw,
-            26 => Self::Pcmpgtd,
-            27 => Self::Packsswb,
-            28 => Self::Packssdw,
-            29 => Self::Packuswb,
-            30 => Self::Punpcklbw,
-            31 => Self::Punpcklwd,
-            32 => Self::Punpckldq,
-            33 => Self::PunpckHiBw,
-            34 => Self::PunpckHiWd,
-            35 => Self::PunpckHiDq,
-            36 => Self::Psadbw,
-            _ => return Err(()),
-        })
-    }
-}
-
-impl SseIntOp {
     /// Order the four operand halves for the two half-wide evaluations.
     ///
     /// Callers compute `lo = op(a_lo, b_lo)` and `hi = op(a_hi, b_hi)`. That
@@ -136,7 +80,7 @@ impl SseIntOp {
     }
 }
 
-/// ABI-stable packed-shift opcode.
+/// Packed-shift opcode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseShiftOp {
     Psllw = 0,
@@ -149,31 +93,7 @@ pub(crate) enum SseShiftOp {
     Psrad = 7,
 }
 
-impl SseShiftOp {
-    pub(crate) fn to_abi(self) -> u64 {
-        self as u64
-    }
-}
-
-impl TryFrom<u64> for SseShiftOp {
-    type Error = ();
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Ok(match value {
-            0 => Self::Psllw,
-            1 => Self::Pslld,
-            2 => Self::Psllq,
-            3 => Self::Psrlw,
-            4 => Self::Psrld,
-            5 => Self::Psrlq,
-            6 => Self::Psraw,
-            7 => Self::Psrad,
-            _ => return Err(()),
-        })
-    }
-}
-
-/// ABI-stable packed/scalar FP unary opcode (sqrt family).
+/// Packed/scalar FP unary opcode (sqrt family).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseFpUnOp {
     /// 2 f32 lanes per half.
@@ -186,27 +106,7 @@ pub(crate) enum SseFpUnOp {
     Sqrtsd = 3,
 }
 
-impl SseFpUnOp {
-    pub(crate) fn to_abi(self) -> u64 {
-        self as u64
-    }
-}
-
-impl TryFrom<u64> for SseFpUnOp {
-    type Error = ();
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Ok(match value {
-            0 => Self::Sqrtps,
-            1 => Self::Sqrtpd,
-            2 => Self::Sqrtss,
-            3 => Self::Sqrtsd,
-            _ => return Err(()),
-        })
-    }
-}
-
-/// ABI-stable FP min/max opcode (scalar + packed).
+/// FP min/max opcode (scalar + packed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseFpBinOp {
     /// 2 f32 lanes per half.
@@ -221,30 +121,6 @@ pub(crate) enum SseFpBinOp {
     /// Scalar low f64 lane.
     Minsd = 6,
     Maxsd = 7,
-}
-
-impl SseFpBinOp {
-    pub(crate) fn to_abi(self) -> u64 {
-        self as u64
-    }
-}
-
-impl TryFrom<u64> for SseFpBinOp {
-    type Error = ();
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Ok(match value {
-            0 => Self::Minps,
-            1 => Self::Maxps,
-            2 => Self::Minpd,
-            3 => Self::Maxpd,
-            4 => Self::Minss,
-            5 => Self::Maxss,
-            6 => Self::Minsd,
-            7 => Self::Maxsd,
-            _ => return Err(()),
-        })
-    }
 }
 
 /// ABI-stable convert opcode (GPR↔FP and packed FP↔int).
@@ -272,91 +148,6 @@ pub(crate) enum SseCvtOp {
     Cvtpd2dq = 15,
     /// 1 f64 lane (64-bit half) → f32 (64-bit half → f32 bits).
     Cvtpd2ps = 16,
-    /// 1 f64 lane → f32 bits (scalar cvtsd2ss; 32-bit result).
-    Cvtsd2ss = 17,
-    /// 1 f32 lane → f64 bits (scalar cvtss2sd).
-    Cvtss2sd = 18,
     /// 1 f64 lane (64-bit half) → i32 (truncate toward zero).
     Cvttpd2dq = 19,
-}
-
-impl SseCvtOp {
-    pub(crate) fn to_abi(self) -> u64 {
-        self as u64
-    }
-}
-
-impl TryFrom<u64> for SseCvtOp {
-    type Error = ();
-
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Ok(match value {
-            0 => Self::Cvtsi2ss32,
-            1 => Self::Cvtsi2ss64,
-            2 => Self::Cvtsi2sd32,
-            3 => Self::Cvtsi2sd64,
-            4 => Self::Cvttss2si32,
-            5 => Self::Cvtss2si32,
-            6 => Self::Cvttss2si64,
-            7 => Self::Cvtss2si64,
-            8 => Self::Cvttsd2si32,
-            9 => Self::Cvtsd2si32,
-            10 => Self::Cvttsd2si64,
-            11 => Self::Cvtsd2si64,
-            12 => Self::Cvtps2dq,
-            13 => Self::Cvtdq2ps,
-            14 => Self::Cvttps2dq,
-            15 => Self::Cvtpd2dq,
-            16 => Self::Cvtpd2ps,
-            17 => Self::Cvtsd2ss,
-            18 => Self::Cvtss2sd,
-            19 => Self::Cvttpd2dq,
-            _ => return Err(()),
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::SseCvtOp;
-
-    const ALL_OPS: [SseCvtOp; 20] = [
-        SseCvtOp::Cvtsi2ss32,
-        SseCvtOp::Cvtsi2ss64,
-        SseCvtOp::Cvtsi2sd32,
-        SseCvtOp::Cvtsi2sd64,
-        SseCvtOp::Cvttss2si32,
-        SseCvtOp::Cvtss2si32,
-        SseCvtOp::Cvttss2si64,
-        SseCvtOp::Cvtss2si64,
-        SseCvtOp::Cvttsd2si32,
-        SseCvtOp::Cvtsd2si32,
-        SseCvtOp::Cvttsd2si64,
-        SseCvtOp::Cvtsd2si64,
-        SseCvtOp::Cvtps2dq,
-        SseCvtOp::Cvtdq2ps,
-        SseCvtOp::Cvttps2dq,
-        SseCvtOp::Cvtpd2dq,
-        SseCvtOp::Cvtpd2ps,
-        SseCvtOp::Cvtsd2ss,
-        SseCvtOp::Cvtss2sd,
-        SseCvtOp::Cvttpd2dq,
-    ];
-
-    /// The JIT encodes the op into an `extern "C"` u64 and the host helper
-    /// decodes it. Encode/decode must be exact inverses or a compiled block
-    /// silently performs the wrong convert.
-    #[test]
-    fn sse_cvt_op_abi_roundtrips() {
-        for op in ALL_OPS {
-            assert_eq!(SseCvtOp::try_from(op.to_abi()), Ok(op), "op={op:?}");
-        }
-    }
-
-    #[test]
-    fn sse_cvt_op_rejects_out_of_range() {
-        for raw in [20_u64, 21, u64::MAX] {
-            assert_eq!(SseCvtOp::try_from(raw), Err(()), "raw={raw}");
-        }
-    }
 }

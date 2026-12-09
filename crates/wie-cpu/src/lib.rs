@@ -1,13 +1,13 @@
 //! WIE CPU abstraction: backends implement [`CpuEngine`].
 //!
 //! - **Default on Apple silicon:** `vm::VmCpu` (translated code inside a
-//!   Hypervisor.framework VM).
-//! - **`WIE_CPU=jit`:** [`JitCpu`] (Cranelift hybrid + iced fallback); also the
-//!   default elsewhere, and when the VM cannot open.
-//! - **`WIE_CPU=iced`:** [`IcedCpu`] iced-x86 interpreter.
+//!   Hypervisor.framework VM), falling back to [`IcedCpu`] when the VM cannot
+//!   open.
+//! - **Default elsewhere, and `WIE_CPU=iced`:** [`IcedCpu`] iced-x86
+//!   interpreter.
 //!
 //! Scope: **x86-64 only** (no i386). Universal PE64 — no per-EXE cheats.
-//! Unicorn has been removed; see git history for the former reference backend.
+//! Unicorn and the Cranelift JIT have been removed; see git history.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -19,7 +19,6 @@ mod consts;
 mod exec;
 pub mod guest_layout;
 mod iced_cpu;
-mod jit;
 mod lock;
 mod mem;
 mod regs;
@@ -31,23 +30,28 @@ mod teb;
 pub mod vm;
 mod x87_math;
 
-/// Concurrent hash map for cross-thread JIT state.
+/// Instruction-retirement counters a backend can report.
 ///
-/// Backed by `papaya` (hazard-pointer epoch reclamation); readers and writers
-/// proceed without a global lock, which is what the shared block cache and
-/// chain-id table need under the multithreaded runtime.
-pub type ConcurrentHashMap<K, V> = papaya::HashMap<K, V, ahash::RandomState>;
+/// Backend-agnostic on purpose: the runtime prints whatever a backend fills in,
+/// and absent counters simply stay zero.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExecStats {
+    /// Guest instructions executed by the iced interpreter.
+    pub iced_insns: u64,
+}
 
-/// Build a [`ConcurrentHashMap`].
-///
-/// The hasher is `ahash`, not `papaya`'s default SipHash: the block cache is
-/// keyed by guest VA and is queried once per dispatch entry (~1.3 M/s on a
-/// real guest), where `core::hash::sip` measured 3 % of the guest thread on its
-/// own. `ahash` is randomly seeded per map, so the collision resistance that
-/// matters for an untrusted key stream still holds.
-#[must_use]
-pub fn new_concurrent_map<K, V>() -> ConcurrentHashMap<K, V> {
-    papaya::HashMap::with_hasher(ahash::RandomState::new())
+/// Per-engine execution counters ([`CpuEngine::cpu_stats`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CpuStats {
+    /// Retirement counters.
+    pub exec: ExecStats,
+}
+
+impl CpuStats {
+    /// Fold another engine's counters into this one (per-thread roll-up).
+    pub fn merge_engine(&mut self, other: &Self) {
+        self.exec.iced_insns = self.exec.iced_insns.saturating_add(other.exec.iced_insns);
+    }
 }
 
 /// Dump residual iced-interpreter mnemonic histogram (`WIE_EXEC_TRACE=1`).
@@ -55,12 +59,6 @@ pub use clock::{counter_hz, counter_scale, counter_ticks};
 pub use exec::degraded_insn_count;
 pub use exec::dump_iced_counters;
 pub use iced_cpu::IcedCpu;
-pub use jit::{
-    BgCompileProfile, BgCompileStats, ChainStats, CompileStats, ExecStats, FastApiKind, JitCpu,
-    JitFastPathConfig, JitHeapLayout, JitProfile, JitShared, JitStats, MemPathStats,
-    PROFILE_BUCKETS, PerThreadJitState, PromoLedger, TimeBuckets, dump_mem_path_stats,
-    jit_cache_pe_hash, jit_profile_report_lines,
-};
 /// Windows `PAGE_*` constants and software access checks.
 pub use mem::protect;
 pub use mem::{
@@ -212,7 +210,7 @@ pub struct InvalidMemoryAccess {
 /// Backend-neutral CPU / memory errors.
 #[derive(Debug, Error)]
 pub enum CpuError {
-    /// Interpreter / JIT failure message.
+    /// Backend failure message.
     #[error("{0}")]
     Message(String),
     /// Integer divide-by-zero at the given instruction pointer.
@@ -234,9 +232,9 @@ pub enum CpuError {
 /// process-detach notifications while a peer still executes. A cooperative stop
 /// is otherwise only observed at a quantum boundary, and one quantum is
 /// `instruction_budget` instructions (20 M): milliseconds under the VM, whose
-/// preemption slice cuts a run every 10 ms, but seconds under the JIT and the
-/// iced interpreter in a debug build, which is why waiting for the boundary
-/// alone was not enough.
+/// preemption slice cuts a run every 10 ms, but seconds under the iced
+/// interpreter in a debug build, which is why waiting for the boundary alone
+/// was not enough.
 ///
 /// Engines poll it inside [`CpuEngine::run_until_stop`] at a coarse checkpoint
 /// ([`STOP_POLL_INSNS`]), so the load is once per that many retired guest
@@ -271,9 +269,9 @@ impl StopSignal {
 /// The checkpoint granularity for the stop above, and the reason that stop
 /// costs the hot path nothing: between polls the dispatcher pays one counter
 /// compare, and the single atomic load happens only once per this many retired
-/// instructions — so the compiled chain and the native self-loop carry no check
-/// at all. 64 Ki instructions is ~0.1 ms of JIT time and ~60 ms even for the
-/// debug-built dispatcher, i.e. far inside the exit's tolerance.
+/// instructions — so the interpreter's dispatch loop and the VM's per-unit
+/// exit carry no check at all. 64 Ki instructions is ~60 ms even for the
+/// debug-built interpreter, i.e. far inside the exit's tolerance.
 pub const STOP_POLL_INSNS: usize = 1 << 16;
 
 /// Outcome of running until a code hook or stop condition.
@@ -402,33 +400,16 @@ pub trait CpuEngine: Send {
     /// so the two installs may come in either order.
     fn install_stop_signal(&mut self, _stop_signal: StopSignal) {}
 
-    /// Configure JIT direct-UCRT / heap fast path (no-op for non-JIT backends).
-    fn configure_jit_fast_path(&mut self, _cfg: JitFastPathConfig) {}
-
-    /// Eagerly compile guest code at `address` into the JIT cache.
-    /// No-op for non-JIT backends or when the block is not compilable.
-    fn precompile_at(&mut self, _address: u64) {}
-
-    /// Eagerly compile guest code at `address`, without blocking the caller.
-    ///
-    /// For JIT backends this enqueues the block to the background compiler so
-    /// the guest can start running while the compile overlaps with its first
-    /// instructions; the block lands in the cache when done. The entry point
-    /// should still use [`Self::precompile_at`] so the very first guest block
-    /// runs compiled. No-op for non-JIT backends.
-    fn precompile_deferred_at(&mut self, _address: u64) {}
-
-    /// Snapshot of CPU/JIT diagnostics (empty for non-JIT backends).
-    fn cpu_stats(&self) -> Option<JitStats> {
+    /// Snapshot of the engine's retirement counters (`None` when it keeps none).
+    fn cpu_stats(&self) -> Option<CpuStats> {
         None
     }
 
     /// Snapshot of VM-backend boundary counters (`None` for non-VM backends).
     ///
-    /// The `JitStats` shape does not fit the VM: `hv_vcpu_run` counts,
-    /// translation-unit timings and shadow-guard faults have no honest block/
-    /// cache mapping, and shoving them into JIT fields would print a misleading
-    /// `jit:` line. This carries them under their own names instead, so a
+    /// [`CpuStats`] covers guest work only; `hv_vcpu_run` counts,
+    /// translation-unit timings and shadow-guard faults have no honest mapping
+    /// onto it. This carries them under their own names instead, so a
     /// `WIE_RUNTIME_PROFILE` run can report VM work without `WIE_VM_STATS`.
     fn vm_stats(&self) -> Option<VmStats> {
         None
@@ -497,14 +478,14 @@ pub trait CpuEngine: Send {
         }
     }
 
-    /// `FlushInstructionCache` — drop JIT Ready blocks for `[addr, addr+size)`.
+    /// `FlushInstructionCache` — drop cached translations for `[addr, addr+size)`.
     ///
     /// Microsoft Learn: after software patches code, flush so the CPU fetches
-    /// the new bytes. Under WIE this means selective JIT invalidation (soft
-    /// translate); host I-cache for Cranelift output is unrelated.
+    /// the new bytes. Under WIE that means dropping the translations that cover
+    /// the patched range so the backend re-reads it.
     ///
-    /// When `size == 0`, flush the entire process instruction cache (all Ready).
-    /// Default: success no-op (non-JIT backends).
+    /// When `size == 0`, flush the whole process instruction cache.
+    /// Default: success no-op (backends that never translate).
     ///
     /// # Errors
     /// Backend-specific (normally never).
@@ -599,7 +580,7 @@ pub trait CpuEngine: Send {
         let _ = ctx;
     }
 
-    /// Flush per-thread caches (JIT TLB / pins / shadow) after a context switch.
+    /// Flush per-thread caches (translation TLB / shadow) after a context switch.
     ///
     /// No-op for pure interpreter backends.
     fn on_thread_switch(&mut self) {}
@@ -699,13 +680,7 @@ impl CpuEngine for Box<dyn CpuEngine> {
     fn install_stop_signal(&mut self, stop_signal: StopSignal) {
         (**self).install_stop_signal(stop_signal);
     }
-    fn configure_jit_fast_path(&mut self, cfg: JitFastPathConfig) {
-        (**self).configure_jit_fast_path(cfg);
-    }
-    fn precompile_at(&mut self, address: u64) {
-        (**self).precompile_at(address);
-    }
-    fn cpu_stats(&self) -> Option<JitStats> {
+    fn cpu_stats(&self) -> Option<CpuStats> {
         (**self).cpu_stats()
     }
     fn mem_backend_name(&self) -> &'static str {
@@ -800,7 +775,7 @@ impl CpuEngine for Box<dyn CpuEngine> {
 const DEFAULT_BACKEND: &str = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     "vm"
 } else {
-    "jit"
+    "iced"
 };
 
 /// Set once a default VM failed to open, so reports name the backend in use.
@@ -809,30 +784,26 @@ static VM_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 /// Backend name (env `WIE_CPU`).
 ///
 /// - `vm` — translated code inside a Hypervisor.framework VM (**default** on
-///   Apple silicon; [`open_cpu`] falls back to `jit` if the VM cannot open)
-/// - `jit` — hybrid Cranelift block JIT + iced fallback
-/// - `iced` — iced-x86 interpreter
+///   Apple silicon; [`open_cpu`] falls back to `iced` if the VM cannot open)
+/// - `iced` — iced-x86 interpreter (**default** everywhere else, and the
+///   fallback when the VM cannot open)
+///
+/// `WIE_CPU=jit` no longer names a backend; it selects `iced`, so a stale
+/// setting keeps a script off the hypervisor instead of silently enabling it.
 #[must_use]
 pub fn active_backend_name() -> &'static str {
     match std::env::var("WIE_CPU") {
         Ok(v) if v.eq_ignore_ascii_case("iced") => "iced",
-        Ok(v) if v.eq_ignore_ascii_case("jit") => "jit",
+        Ok(v) if v.eq_ignore_ascii_case("jit") => "iced",
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         Ok(v) if v.eq_ignore_ascii_case("vm") => "vm",
-        _ if VM_UNAVAILABLE.load(Ordering::Relaxed) => "jit",
+        _ if VM_UNAVAILABLE.load(Ordering::Relaxed) => "iced",
         _ => DEFAULT_BACKEND,
     }
 }
 
-/// Open a CPU backend and return the engine together with its shared JIT state.
-///
-/// Bundled CPU backend: engine + optional shared state for per-thread workers.
+/// Bundled CPU backend: engine + the guest memory a per-thread worker reuses.
 pub enum CpuBackend {
-    /// Cranelift JIT: engine + shared compilation cache.
-    Jit {
-        engine: Box<dyn CpuEngine>,
-        shared: Arc<crate::jit::JitShared>,
-    },
     /// iced-x86 interpreter: standalone engine + shared guest memory.
     Iced {
         engine: Box<dyn CpuEngine>,
@@ -853,31 +824,23 @@ pub enum CpuBackend {
 impl CpuBackend {
     pub fn engine(&self) -> &dyn CpuEngine {
         match self {
-            Self::Jit { engine, .. } | Self::Iced { engine, .. } => &**engine,
+            Self::Iced { engine, .. } => &**engine,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Vm { engine, .. } => &**engine,
         }
     }
     pub fn engine_mut(&mut self) -> &mut dyn CpuEngine {
         match self {
-            Self::Jit { engine, .. } | Self::Iced { engine, .. } => &mut **engine,
+            Self::Iced { engine, .. } => &mut **engine,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Vm { engine, .. } => &mut **engine,
         }
     }
     pub fn into_engine(self) -> Box<dyn CpuEngine> {
         match self {
-            Self::Jit { engine, .. } | Self::Iced { engine, .. } => engine,
+            Self::Iced { engine, .. } => engine,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Vm { engine, .. } => engine,
-        }
-    }
-    pub fn shared_jit(&self) -> Option<&Arc<crate::jit::JitShared>> {
-        match self {
-            Self::Jit { shared, .. } => Some(shared),
-            Self::Iced { .. } => None,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            Self::Vm { .. } => None,
         }
     }
 }
@@ -885,7 +848,7 @@ impl CpuBackend {
 /// Open the backend [`active_backend_name`] asks for.
 ///
 /// A default VM that cannot open (no hypervisor entitlement, or no hypervisor,
-/// as on a virtualised CI host) falls back to the JIT. An explicit
+/// as on a virtualised CI host) falls back to the iced interpreter. An explicit
 /// `WIE_CPU=vm` fails instead, so a bisect never silently changes backend.
 ///
 /// # Errors
@@ -910,25 +873,16 @@ pub fn open_cpu() -> Result<CpuBackend, CpuError> {
             }
             Err(e) => {
                 VM_UNAVAILABLE.store(true, Ordering::Relaxed);
-                tracing::warn!(error = %e, "VM backend unavailable, using the JIT");
+                tracing::warn!(error = %e, "VM backend unavailable, using the iced interpreter");
             }
         }
     }
-    if name == "iced" {
-        let cpu = IcedCpu::open_x86_64();
-        let guest_mem = Arc::clone(cpu.guest_mem_arc());
-        Ok(CpuBackend::Iced {
-            engine: Box::new(cpu),
-            guest_mem,
-        })
-    } else {
-        let cpu = JitCpu::open_x86_64();
-        let shared = Arc::clone(cpu.shared_jit());
-        Ok(CpuBackend::Jit {
-            engine: Box::new(cpu),
-            shared,
-        })
-    }
+    let cpu = IcedCpu::open_x86_64();
+    let guest_mem = Arc::clone(cpu.guest_mem_arc());
+    Ok(CpuBackend::Iced {
+        engine: Box::new(cpu),
+        guest_mem,
+    })
 }
 
 /// Process CPU times for `RUSAGE_SELF` in microseconds `(user, sys)`.

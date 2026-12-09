@@ -47,7 +47,7 @@ pub enum AccessKind {
     Read,
     /// Data store / `mem_write`.
     Write,
-    /// Instruction fetch (interpreter + JIT decode source).
+    /// Instruction fetch (guest code, and the decoder's read source).
     Execute,
 }
 

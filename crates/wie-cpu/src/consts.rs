@@ -1,10 +1,10 @@
 //! Architecture-wide numeric constants shared by the iced interpreter and the
-//! Cranelift JIT lowering.
+//! AArch64 translator.
 //!
 //! x86-64 operand widths, the shift/rotate count masks that derive from them,
 //! and the lane-splat multipliers appear as bare literals across both
-//! backends. Naming them here keeps the interpreter and the JIT in lockstep
-//! and lets each site say what the number means instead of guessing.
+//! backends. Naming them here keeps the interpreter and the translator in
+//! lockstep and lets each site say what the number means instead of guessing.
 
 /// Bits in one byte — the factor for every `bytes → bits` conversion.
 pub(crate) const BITS_PER_BYTE: u32 = 8;

@@ -5,7 +5,7 @@ use crate::consts::{BITS_PER_BYTE, BYTE_MASK};
 use iced_x86::Register;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
-/// RFLAGS bit masks (subset used by the interpreter / JIT).
+/// RFLAGS bit masks (subset used by the interpreter and the translator).
 ///
 /// A transparent newtype over the raw u64 RFLAGS word: flag bits are only
 /// referenced through the named associated constants, so a typo'd bit can
@@ -161,9 +161,8 @@ pub struct RegFile {
     /// workers are rebound to their per-thread TEB page.
     gs_base: u64,
     /// x87 register stack, PHYSICAL indices st(0)=stack top: physical slot
-    /// `x87_top` holds st(0), `(x87_top + i) % 8` holds st(i). The JIT never
-    /// touches these (x87 lowers to the interpreter, which now degrades
-    /// instead of stopping on the exotic remainder).
+    /// `x87_top` holds st(0), `(x87_top + i) % 8` holds st(i). Only the iced
+    /// interpreter reads these; the VM keeps the x87 stack in vCPU registers.
     pub(crate) x87: [f64; 8],
     /// x87 TOP-of-stack pointer — the PHYSICAL index of st(0) (0..7).
     pub(crate) x87_top: u8,
@@ -534,13 +533,13 @@ impl RegFile {
         Ok(())
     }
 
-    /// Read XMM by index 0..15 (JIT snapshot).
+    /// Read XMM by index 0..15 (thread-context snapshot).
     #[must_use]
     pub fn xmm_at(&self, idx: usize) -> u128 {
         self.xmm.get(idx).copied().unwrap_or(0)
     }
 
-    /// Write XMM by index 0..15 (JIT write-back).
+    /// Write XMM by index 0..15 (thread-context restore).
     pub fn set_xmm_at(&mut self, idx: usize, value: u128) {
         if let Some(slot) = self.xmm.get_mut(idx) {
             *slot = value;
@@ -565,7 +564,7 @@ impl RegFile {
 
     /// Assign the whole RFLAGS word, re-asserting the architectural reserved
     /// bit 1. This is the single place the `ALWAYS1` invariant is maintained;
-    /// use it for any bulk assignment (thread-context restore, JIT writeback).
+    /// use it for any bulk assignment (thread-context restore, snapshot).
     pub(crate) fn set_rflags_checked(&mut self, value: Rflags) {
         self.rflags = Rflags::from(u64::from(value) | u64::from(Rflags::ALWAYS1));
     }

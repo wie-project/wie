@@ -40,8 +40,7 @@ pub(super) enum ShiftKind {
 /// Evaluate a Jcc / CMOVcc / SETcc condition from the current rflags.
 ///
 /// One table covers all three families: the iced mnemonics share the same
-/// condition suffix (`Je`/`Cmove`/`Sete` all test ZF), mirroring the grouped
-/// suffix arms of the JIT's `lower_cond`.
+/// condition suffix (`Je`/`Cmove`/`Sete` all test ZF).
 pub(super) fn cond_from(m: Mnemonic, regs: &RegFile) -> bool {
     let (zf, cf, sf, of, pf) = (
         regs.flag(Rflags::ZF),

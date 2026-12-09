@@ -12,7 +12,7 @@
 //!
 //! The atomic itself is a real host 128-bit CAS (`CASPAL`) whenever the operand
 //! is reachable through [`GuestMemory::host_span`], so it stays atomic against
-//! the JIT's inline `atomic_cas` on another guest thread. A lock-striped path
+//! another guest thread's concurrent access. A lock-striped path
 //! covers the operands `host_span` refuses (executable pages, which must go
 //! through `write` for self-modifying-code invalidation).
 

@@ -5,15 +5,13 @@
 //! `lock()` then returns `Err`, so `lock().unwrap()` converts one panic into a
 //! permanent cascade: every thread that touches the lock afterwards dies too.
 //! This crate deliberately does not pay that price. The state behind these
-//! locks is JIT bookkeeping (block cache, chain ids, code-page registrations,
-//! pending code writes, the flush queue) and guest memory; the mutations are
-//! insert-or-replace or append-to-list, and the expensive artifacts (compiled
-//! blocks, persisted ledger entries) are re-derived or hash-validated before
-//! use. So carrying on with possibly-stale data is the lesser failure: a JIT
-//! that panics because a peer thread panicked once mid-cache-update is worse
-//! than one that keeps rasterizing, interpreting and compiling while the flag
-//! stays observable through `Mutex::is_poisoned` / `RwLock::is_poisoned` for
-//! diagnostics.
+//! locks is guest memory and backend bookkeeping (the fast TLB, the region
+//! table, code-page registrations, the flush queue); the mutations are
+//! insert-or-replace or append-to-list. So carrying on with possibly-stale data
+//! is the lesser failure: a backend that panics because a peer thread panicked
+//! once mid-update is worse than one that keeps rasterizing, interpreting and
+//! translating while the flag stays observable through `Mutex::is_poisoned` /
+//! `RwLock::is_poisoned` for diagnostics.
 //!
 //! These three functions are the sanctioned acquisition path. A bare
 //! `lock().unwrap()` in new code is exactly what a future `clippy::unwrap_used`

@@ -158,7 +158,7 @@ pub struct PageMap {
     /// Keyed by `start_page`; runs do not overlap.
     ///
     /// Behind an [`RwLock`] because the map is walked from paths that do not
-    /// hold the outer `GuestMemory` lock — the JIT load/store stubs fall back
+    /// hold the outer `GuestMemory` lock — the fast store paths fall back
     /// to it — while another thread may be re-mapping inside `VirtualAlloc` /
     /// `VirtualFree`. Mutating the `BTreeMap` through a shared reference is
     /// aliasing UB, so a version word (seqlock) would only detect the tear, and
