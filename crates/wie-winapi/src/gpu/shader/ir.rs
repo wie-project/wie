@@ -266,8 +266,13 @@ pub(crate) enum IrExpr {
     /// A temp register read.
     Temp(u32),
     /// A shader input read, by `v#`/input register.
+    ///
+    /// `vertex` is the vertex of the input primitive, which is what a geometry
+    /// shader's two-dimensional `v[1][0]` operand names; every other stage
+    /// declares one vertex and reads 0.
     Input {
         register: u32,
+        vertex: u32,
     },
     /// One 16-byte register of constant buffer `buffer` (space `space`).
     ConstRegister {
@@ -494,6 +499,14 @@ pub(crate) enum IrStmt {
     },
     /// `sync`.
     Barrier,
+    /// `emit` / `emit_stream` on stream 0: one output vertex.
+    ///
+    /// Only a geometry shader issues one, and no Metal stage can: the D3D11
+    /// layer lowers the body a second time, into a compute kernel whose `emit`
+    /// appends to an output vertex buffer ([`crate::gpu::shader::geometry`]).
+    Emit,
+    /// `cut` / `cut_stream` on stream 0: end the current output strip.
+    Cut,
     /// `ret`.
     Return,
 }
@@ -574,6 +587,110 @@ pub(crate) struct AtomicUav {
     pub unsigned: bool,
 }
 
+/// The primitive a geometry shader's invocation consumes.
+///
+/// The value is what `dcl_inputprimitive` names; adjacency forms exist because
+/// the primitive is assembled from a wider vertex window, not because the
+/// shader sees a different shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputPrimitive {
+    Point,
+    Line,
+    LineAdjacency,
+    Triangle,
+    TriangleAdjacency,
+}
+
+impl InputPrimitive {
+    /// Vertices one invocation reads: `dcl_inputprimitive`'s vertex count.
+    pub(crate) const fn vertices(self) -> u32 {
+        match self {
+            Self::Point => 1,
+            Self::Line => 2,
+            Self::LineAdjacency => 4,
+            Self::Triangle => 3,
+            Self::TriangleAdjacency => 6,
+        }
+    }
+
+    /// The shader-assembly name, for a diagnostic.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Point => "point",
+            Self::Line => "line",
+            Self::LineAdjacency => "lineadj",
+            Self::Triangle => "triangle",
+            Self::TriangleAdjacency => "triangleadj",
+        }
+    }
+
+    /// The topologies that assemble this primitive from a list.
+    ///
+    /// A strip input could be assembled too, but its vertices overlap between
+    /// invocations in a way the pre-pass would have to number, so only the list
+    /// forms are claimed.
+    pub(crate) const fn list_topologies(self) -> &'static [u32] {
+        // `D3D11_PRIMITIVE_TOPOLOGY` values: `POINTLIST` 1, `LINELIST` 2,
+        // `TRIANGLELIST` 4, `LINELIST_ADJ` 10, `TRIANGLELIST_ADJ` 12.
+        match self {
+            Self::Point => &[1],
+            Self::Line => &[2],
+            Self::LineAdjacency => &[10],
+            Self::Triangle => &[4],
+            Self::TriangleAdjacency => &[12],
+        }
+    }
+}
+
+/// The primitive a geometry shader emits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputTopology {
+    PointList,
+    LineStrip,
+    TriangleStrip,
+}
+
+impl OutputTopology {
+    /// Index-buffer entries one emitted vertex can need: a point is one index,
+    /// a line two, a triangle three. The pre-pass reserves this many per
+    /// emitted vertex so an invocation's strip never overruns its slot.
+    pub(crate) const fn indices_per_vertex(self) -> u32 {
+        match self {
+            Self::PointList => 1,
+            Self::LineStrip => 2,
+            Self::TriangleStrip => 3,
+        }
+    }
+
+    /// The `D3D11_PRIMITIVE_TOPOLOGY` the produced list is drawn with.
+    pub(crate) const fn draw_topology(self) -> u32 {
+        match self {
+            Self::PointList => 1,
+            Self::LineStrip => 2,
+            Self::TriangleStrip => 4,
+        }
+    }
+}
+
+/// What a geometry shader declares about its primitive streams.
+///
+/// Present on a module only when `dcl_inputprimitive`/`dcl_outputtopology` were
+/// decoded, which makes it the answer to "is this a geometry shader the pre-pass
+/// can lower".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GeometryLayout {
+    /// `dcl_inputprimitive`.
+    pub(crate) input: InputPrimitive,
+    /// `dcl_outputtopology`.
+    pub(crate) output: OutputTopology,
+    /// `dcl_maxout`: the most vertices one invocation may emit.
+    pub(crate) max_output_vertices: u32,
+    /// The vertex count `dcl_input v[n][m]` declared. Zero when the stream
+    /// declared no inputs at all, which is a shader that only passes through
+    /// `SV_PrimitiveID`.
+    pub(crate) input_vertices: u32,
+}
+
 /// One shader, decoded.
 #[derive(Debug, Clone)]
 pub(crate) struct ShaderModule {
@@ -596,6 +713,16 @@ pub(crate) struct ShaderModule {
     pub builtins: ComputeBuiltins,
     /// The UAV registers the body atomically updates.
     pub atomic_uavs: Vec<AtomicUav>,
+    /// What a geometry shader declares, and `None` for every other stage.
+    pub geometry: Option<GeometryLayout>,
+    /// The element count every UAV buffer is declared with, when the module is
+    /// one the D3D11 layer synthesised for a geometry pre-pass.
+    ///
+    /// Naga declares a `u#` as a runtime-sized array, whose Metal form needs a
+    /// `_mslBufferSizes` argument. A synthesised module's buffers are allocated
+    /// by the caller, so a fixed count is both possible and cheaper: it turns
+    /// every access into a bounds-checked load against a known length.
+    pub uav_words: Option<u32>,
     pub body: Vec<IrStmt>,
 }
 
@@ -615,6 +742,8 @@ impl ShaderModule {
             thread_group: [1, 1, 1],
             builtins: ComputeBuiltins::default(),
             atomic_uavs: Vec::new(),
+            geometry: None,
+            uav_words: None,
             body: Vec::new(),
         }
     }
@@ -702,6 +831,8 @@ impl ShaderModule {
                     | IrStmt::Continue
                     | IrStmt::Discard
                     | IrStmt::Barrier
+                    | IrStmt::Emit
+                    | IrStmt::Cut
                     | IrStmt::Return => {}
                 }
             }
