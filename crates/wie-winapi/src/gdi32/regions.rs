@@ -1,5 +1,7 @@
-//! GDI32 region-object handlers — `CreateRectRgn` / `CreateEllipticRgn` /
-//! `CreatePolygonRgn` / `CombineRgn` / `SetRectRgn` / `GetRgnBox`.
+//! GDI32 region-object handlers — `CreateRectRgn` / `CreateRectRgnIndirect` /
+//! `CreateEllipticRgn` / `CreatePolygonRgn` / `ExtCreateRegion` / `CombineRgn` /
+//! `SetRectRgn` / `OffsetRgn` / `GetRgnBox` / `GetRegionData`, plus the two
+//! queries `ddraw`'s clipper pairs with them (`GetRandomRgn`, `GetDCOrgEx`).
 //!
 //! Regions live in a process-global handle table (`0x5400_0000` base —
 //! disjoint from the per-session GDI object bases 0x6810–0x6850 and from the
@@ -18,8 +20,12 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 
 use crate::gdi32::blit::{IRect, intersect_rect, subtract_rect};
+use crate::gdi32::state::DcKind;
 use crate::guest_layout::Rect;
-use crate::guest_memory::{checked_address, read_i32, with_typed_write};
+use crate::guest_memory::{
+    checked_address, read_i32, read_u32, with_typed_read, with_typed_write, write_i32, write_u32,
+};
+use crate::handles::Hdc;
 use crate::user32::low_i32;
 use crate::win64_args::arg;
 use crate::win64_args::{ArgReg, read_arg};
@@ -403,4 +409,946 @@ pub fn handle_get_rgn_box(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     })
     .context("failed to write GetRgnBox RECT")?;
     ctx.finish(1)
+}
+
+// ── Region round-trips (ddraw's clipper path) ────────────────────────────
+
+/// `GetRandomRgn`'s "the DC's clip region" code (`iNum`), from wingdi.h.
+const CLIPRGN: u32 = 1;
+/// `GetRandomRgn`'s "the DC's system region" code. Not in wingdi.h: it is the
+/// documented-but-unlisted `SYSRGN` value every Win32 header spells 4.
+const SYSRGN: u32 = 4;
+/// Wine's `NTGDI_RGN_*` extension bits that OR into `iNum`; masked off before
+/// the code is compared.
+const RGN_CODE_MASK: u32 = 0x3FFF_FFFF;
+
+/// `RGNDATAHEADER` — 32 bytes, with the bounding RECT last.
+const RGNDATAHEADER_BYTE_LEN: u32 = 32;
+/// `RGNDATAHEADER::dwSize`
+const RGNDATAHEADER_SIZE: u64 = 0;
+/// `RGNDATAHEADER::iType`
+const RGNDATAHEADER_TYPE: u64 = 4;
+/// `RGNDATAHEADER::nCount`
+const RGNDATAHEADER_COUNT: u64 = 8;
+/// `RGNDATAHEADER::nRgnSize`
+const RGNDATAHEADER_RGN_SIZE: u64 = 12;
+/// `RGNDATAHEADER::rcBound`
+const RGNDATAHEADER_BOUNDS: u64 = 16;
+/// `RDH_RECTANGLES` — the only region-data format there is.
+const RDH_RECTANGLES: u32 = 1;
+
+/// `XFORM` — six `FLOAT`s (`eM11 eM12 eM21 eM22 eDx eDy`), 24 bytes.
+const XFORM_BYTE_LEN: u64 = 24;
+
+/// Cap on the rects one `ExtCreateRegion` may describe, so a hostile `nCount`
+/// cannot drive a huge host loop. Real clip lists are far smaller.
+const MAX_REGION_DATA_RECTS: u32 = 4096;
+
+/// Read the `RECT` at `rect_va` as `(left, top, right, bottom)`.
+fn read_rect(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    rect_va: u64,
+    api_name: &str,
+) -> Result<(i32, i32, i32, i32)> {
+    with_typed_read::<Rect, _, _>(engine, rect_va, |rect| {
+        Ok((rect.left, rect.top, rect.right, rect.bottom))
+    })
+    .with_context(|| format!("failed to read {api_name} RECT"))
+}
+
+/// Handles `GDI32.dll!CreateRectRgnIndirect` — a region holding the `RECT` at
+/// `lprect`.
+///
+/// `HRGN CreateRectRgnIndirect(const RECT *lprect)` — NULL or degenerate input
+/// yields the empty region Windows produces, not a NULL handle.
+pub fn handle_create_rect_rgn_indirect(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let rect_va = read_arg(engine, ArgReg::Rcx, "CreateRectRgnIndirect")?;
+    if rect_va == 0 {
+        return ctx.finish(0);
+    }
+    let (left, top, right, bottom) = read_rect(engine, rect_va, "CreateRectRgnIndirect")?;
+    let handle = {
+        let mut table = lock_regions();
+        insert_region(&mut table, single_rect_region(left, top, right, bottom))
+    };
+    ctx.finish(handle)
+}
+
+/// Handles `GDI32.dll!ExtCreateRegion` — a region rebuilt from `RGNDATA`.
+///
+/// `HRGN ExtCreateRegion(const XFORM *lpx, DWORD nCount, const RGNDATA *lpData)`
+/// — `GetRegionData`'s inverse. The header must be a full
+/// `RGNDATAHEADER` (`dwSize` 32); a non-NULL `lpx` is applied to each rect's two
+/// corners and the axis-aligned span of the result is kept, the same KISS
+/// bounding-box treatment `CreateEllipticRgn` gives a shape this rect-list
+/// model cannot represent.
+pub fn handle_ext_create_region(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let xform_va = read_arg(engine, ArgReg::Rcx, "ExtCreateRegion")?;
+    let _count = read_arg(engine, ArgReg::Rdx, "ExtCreateRegion")?;
+    let data_va = read_arg(engine, ArgReg::R8, "ExtCreateRegion")?;
+    if data_va == 0 {
+        return ctx.finish(0);
+    }
+    let header_size = read_u32(
+        engine,
+        checked_address(data_va, RGNDATAHEADER_SIZE, "dwSize"),
+    )
+    .context("failed to read RGNDATAHEADER::dwSize")?;
+    if header_size < RGNDATAHEADER_BYTE_LEN {
+        return ctx.finish(0);
+    }
+    let region_type = read_u32(
+        engine,
+        checked_address(data_va, RGNDATAHEADER_TYPE, "iType"),
+    )
+    .context("failed to read RGNDATAHEADER::iType")?;
+    if region_type != RDH_RECTANGLES {
+        tracing::debug!(region_type, "ExtCreateRegion: unsupported RGNDATA type");
+        return ctx.finish(0);
+    }
+    let rect_count = read_u32(
+        engine,
+        checked_address(data_va, RGNDATAHEADER_COUNT, "nCount"),
+    )
+    .context("failed to read RGNDATAHEADER::nCount")?
+    .min(MAX_REGION_DATA_RECTS);
+
+    let xform = if xform_va == 0 {
+        None
+    } else {
+        Some(read_xform(engine, xform_va)?)
+    };
+
+    let mut rects = Vec::new();
+    let buffer_va = checked_address(data_va, u64::from(header_size), "RGNDATA::Buffer");
+    for index in 0..u64::from(rect_count) {
+        let rect_va = checked_address(buffer_va, index.saturating_mul(16), "RGNDATA rect");
+        let (left, top, right, bottom) = read_rect(engine, rect_va, "ExtCreateRegion")?;
+        let Some(rect) = transform_rect(xform, left, top, right, bottom) else {
+            continue;
+        };
+        if rect.width() > 0 && rect.height() > 0 {
+            rects.push(rect);
+        }
+    }
+
+    let handle = {
+        let mut table = lock_regions();
+        insert_region(&mut table, RegionData { rects })
+    };
+    ctx.finish(handle)
+}
+
+/// An `XFORM`'s six floats, in wingdi.h field order.
+type Xform = [f32; 6];
+
+/// Read the `XFORM` at `xform_va`.
+fn read_xform(engine: &mut dyn wie_cpu::CpuEngine, xform_va: u64) -> Result<Xform> {
+    let mut bytes = [0_u8; XFORM_BYTE_LEN as usize];
+    crate::guest_memory::read_bytes(engine, xform_va, &mut bytes)
+        .context("failed to read ExtCreateRegion XFORM")?;
+    let mut xform = [0.0_f32; 6];
+    for (index, slot) in xform.iter_mut().enumerate() {
+        let start = index.saturating_mul(4);
+        let mut word = [0_u8; 4];
+        word.copy_from_slice(&bytes[start..start + 4]);
+        *slot = f32::from_le_bytes(word);
+    }
+    Ok(xform)
+}
+
+/// Map a rect through `xform` (identity when there is none) and return its
+/// axis-aligned span, or `None` for a non-finite result.
+fn transform_rect(
+    xform: Option<Xform>,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Option<IRect> {
+    let Some([m11, m12, m21, m22, dx, dy]) = xform else {
+        return Some(IRect {
+            left,
+            top,
+            right,
+            bottom,
+        });
+    };
+    let mut corners = [(left, top), (right, bottom)];
+    for corner in &mut corners {
+        let x = corner.0 as f32;
+        let y = corner.1 as f32;
+        let mapped_x = x * m11 + y * m21 + dx;
+        let mapped_y = x * m12 + y * m22 + dy;
+        if !mapped_x.is_finite() || !mapped_y.is_finite() {
+            return None;
+        }
+        // Round half away from zero, the GDI world-transform rule, then clamp:
+        // a finite f32 beyond i32's range would saturate anyway.
+        let rounded_x = (mapped_x + 0.5 * mapped_x.signum()) as i32;
+        let rounded_y = (mapped_y + 0.5 * mapped_y.signum()) as i32;
+        *corner = (rounded_x, rounded_y);
+    }
+    Some(IRect {
+        left: corners[0].0.min(corners[1].0),
+        top: corners[0].1.min(corners[1].1),
+        right: corners[0].0.max(corners[1].0),
+        bottom: corners[0].1.max(corners[1].1),
+    })
+}
+
+/// Handles `GDI32.dll!OffsetRgn` — move every rect of a region.
+///
+/// `int OffsetRgn(HRGN hrgn, int x, int y)` — returns the region's resulting
+/// complexity class (NULLREGION / SIMPLEREGION / COMPLEXREGION), or ERROR (0)
+/// for an unknown region.
+pub fn handle_offset_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let hrgn = read_arg(engine, ArgReg::Rcx, "OffsetRgn")?;
+    let x = low_i32(read_arg(engine, ArgReg::Rdx, "OffsetRgn")?, "OffsetRgn x")?;
+    let y = low_i32(read_arg(engine, ArgReg::R8, "OffsetRgn")?, "OffsetRgn y")?;
+
+    let mut table = lock_regions();
+    let Some((_, region)) = table.regions.iter_mut().find(|(handle, _)| *handle == hrgn) else {
+        return ctx.finish(ERROR);
+    };
+    for rect in &mut region.rects {
+        rect.left = rect.left.saturating_add(x);
+        rect.right = rect.right.saturating_add(x);
+        rect.top = rect.top.saturating_add(y);
+        rect.bottom = rect.bottom.saturating_add(y);
+    }
+    let kind = region_kind(&region.rects);
+    ctx.finish(u64::try_from(kind).unwrap_or(0))
+}
+
+/// Handles `GDI32.dll!GetRegionData` — the region as `RGNDATA`.
+///
+/// `DWORD GetRegionData(HRGN hrgn, DWORD dwCount, LPRGNDATA lpRgnData)` — with
+/// a NULL buffer the answer is the byte count the region needs; with a buffer
+/// too small it is 0 (Wine's rule, and Windows' for a non-NULL buffer); with a
+/// big enough buffer it is the bytes written: a 32-byte `RGNDATAHEADER` (size,
+/// `RDH_RECTANGLES`, the rect count, the rect bytes, the bounding box) followed
+/// by that many `RECT`s.
+pub fn handle_get_region_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let hrgn = read_arg(engine, ArgReg::Rcx, "GetRegionData")?;
+    let capacity = read_arg(engine, ArgReg::Rdx, "GetRegionData")?;
+    let buffer_va = read_arg(engine, ArgReg::R8, "GetRegionData")?;
+
+    let (rects, bounds) = {
+        let table = lock_regions();
+        let Some((_, region)) = table.regions.iter().find(|(handle, _)| *handle == hrgn) else {
+            return ctx.finish(0);
+        };
+        (region.rects.clone(), bounding_box(&region.rects))
+    };
+    let rect_bytes = u64::try_from(rects.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(16);
+    let required = u64::from(RGNDATAHEADER_BYTE_LEN).saturating_add(rect_bytes);
+    if buffer_va == 0 {
+        return ctx.finish(required);
+    }
+    if capacity < required {
+        return ctx.finish(0);
+    }
+
+    write_u32(
+        engine,
+        checked_address(buffer_va, RGNDATAHEADER_SIZE, "RGNDATAHEADER::dwSize"),
+        RGNDATAHEADER_BYTE_LEN,
+    )?;
+    write_u32(
+        engine,
+        checked_address(buffer_va, RGNDATAHEADER_TYPE, "RGNDATAHEADER::iType"),
+        RDH_RECTANGLES,
+    )?;
+    write_u32(
+        engine,
+        checked_address(buffer_va, RGNDATAHEADER_COUNT, "RGNDATAHEADER::nCount"),
+        u32::try_from(rects.len()).unwrap_or(u32::MAX),
+    )?;
+    write_u32(
+        engine,
+        checked_address(buffer_va, RGNDATAHEADER_RGN_SIZE, "RGNDATAHEADER::nRgnSize"),
+        u32::try_from(rect_bytes).unwrap_or(u32::MAX),
+    )?;
+    let (left, top, right, bottom) = bounds.unwrap_or((0, 0, 0, 0));
+    with_typed_write::<Rect, _, _>(
+        engine,
+        checked_address(buffer_va, RGNDATAHEADER_BOUNDS, "RGNDATAHEADER::rcBound"),
+        |rect| {
+            rect.left = left;
+            rect.top = top;
+            rect.right = right;
+            rect.bottom = bottom;
+            Ok(())
+        },
+    )
+    .context("failed to write GetRegionData rcBound")?;
+    for (index, rect) in rects.iter().enumerate() {
+        let rect_va = checked_address(
+            buffer_va,
+            u64::from(RGNDATAHEADER_BYTE_LEN)
+                .saturating_add(u64::try_from(index).unwrap_or(u64::MAX).saturating_mul(16)),
+            "RGNDATA::Buffer rect",
+        );
+        with_typed_write::<Rect, _, _>(engine, rect_va, |write| {
+            write.left = rect.left;
+            write.top = rect.top;
+            write.right = rect.right;
+            write.bottom = rect.bottom;
+            Ok(())
+        })
+        .context("failed to write GetRegionData RECT")?;
+    }
+    ctx.finish(required)
+}
+
+/// The rects `GetRandomRgn` reports as a DC's system region.
+///
+/// A window DC's system region is the window's visible area in **screen**
+/// coordinates (Wine copies the visible region and offsets it by the window's
+/// screen position); every windowless DC has no screen footprint, so its system
+/// region is the whole display — the same desktop `GetSystemMetrics` and
+/// `GetDeviceCaps` report.
+fn system_region_rects(
+    state: &mut crate::WinApiState,
+    kind: DcKind,
+    display: crate::DisplayMetrics,
+) -> Vec<IRect> {
+    let display_rect = IRect {
+        left: 0,
+        top: 0,
+        right: display.width,
+        bottom: display.height,
+    };
+    let DcKind::Window(window) = kind else {
+        return vec![display_rect];
+    };
+    let Some(record) = crate::user32::window::find_window(state, window.as_u64()) else {
+        return Vec::new();
+    };
+    let (left, top, width, height, visible) = (
+        record.x,
+        record.y,
+        record.width,
+        record.height,
+        record.visible,
+    );
+    if !visible {
+        // A hidden window exposes nothing, which is what Windows reports for a
+        // window that is not on screen.
+        return Vec::new();
+    }
+    let window_rect = IRect {
+        left,
+        top,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
+    };
+    let clipped = intersect_rect(window_rect, display_rect);
+    if clipped.width() > 0 && clipped.height() > 0 {
+        vec![clipped]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Handles `GDI32.dll!GetRandomRgn` — a copy of one of the DC's regions into
+/// `hrgn`.
+///
+/// `int GetRandomRgn(HDC hdc, HRGN hrgn, INT iNum)`: `SYSRGN` (4) copies the
+/// system region and returns 1; `CLIPRGN` (1) would copy the clip region and
+/// returns -1 once it did. WIE models no clip region on any DC, so `CLIPRGN`
+/// answers 0 ("this DC has none") as Wine does for a DC without one; an unknown
+/// DC or code answers -1. `ddraw`'s clipper is the caller that matters: it asks
+/// for `SYSRGN` and keeps the region only when the answer is exactly 1.
+pub fn handle_get_random_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let dc_handle = read_arg(engine, ArgReg::Rcx, "GetRandomRgn")?;
+    let hrgn = read_arg(engine, ArgReg::Rdx, "GetRandomRgn")?;
+    let code_raw = read_arg(engine, ArgReg::R8, "GetRandomRgn")?;
+    let code = u32::try_from(code_raw & u64::from(u32::MAX)).unwrap_or(0) & RGN_CODE_MASK;
+
+    let kind = ctx
+        .state
+        .gdi_state()
+        .find_dc(Hdc::from(dc_handle))
+        .map(|record| record.kind);
+    let Some(kind) = kind else {
+        // -1: no such DC (an all-ones RAX is what Wine returns here).
+        return ctx.finish(u64::MAX);
+    };
+    match code {
+        CLIPRGN => ctx.finish(0),
+        SYSRGN => {
+            let display = ctx.state.display;
+            let rects = system_region_rects(&mut *ctx.state, kind, display);
+            let mut table = lock_regions();
+            let Some((_, region)) = table.regions.iter_mut().find(|(handle, _)| *handle == hrgn)
+            else {
+                return ctx.finish(0);
+            };
+            region.rects = rects;
+            ctx.finish(1)
+        }
+        _ => {
+            tracing::debug!(code, "GetRandomRgn: unknown region code");
+            ctx.finish(u64::MAX)
+        }
+    }
+}
+
+/// Handles `GDI32.dll!GetDCOrgEx` — the DC's device-space origin.
+///
+/// `BOOL GetDCOrgEx(HDC hdc, LPPOINT lppt)` writes the origin of the device
+/// coordinate system: the window's screen position for a window DC (which is
+/// what `ddraw`'s clipper offset uses it for, on the Win9x path), and (0, 0) for
+/// a DC that is not tied to a window. An unknown DC or a NULL output answers
+/// FALSE.
+pub fn handle_get_dc_org_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let dc_handle = ctx.engine.read_rcx()?;
+    let point_va = ctx.engine.read_rdx()?;
+
+    let kind = ctx
+        .state
+        .gdi_state()
+        .find_dc(Hdc::from(dc_handle))
+        .map(|record| record.kind);
+    let Some(kind) = kind else {
+        return ctx.finish(0);
+    };
+    if point_va == 0 {
+        return ctx.finish(0);
+    }
+    let origin = match kind {
+        DcKind::Window(window) => {
+            crate::user32::window::find_window(&mut *ctx.state, window.as_u64())
+                .map(|record| (record.x, record.y))
+                .unwrap_or((0, 0))
+        }
+        DcKind::Memory | DcKind::Screen | DcKind::Print(_) => (0, 0),
+    };
+
+    let engine = &mut *ctx.engine;
+    write_i32(engine, checked_address(point_va, 0, "POINT.x"), origin.0)?;
+    write_i32(engine, checked_address(point_va, 4, "POINT.y"), origin.1)?;
+    ctx.finish(1)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{WinApiHandlerResult, WinApiState, WindowRecord};
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    /// A guest scratch page inside the mapped test pages.
+    const SCRATCH: u64 = 0x8000;
+    /// A second scratch page for the buffers that must not overlap `SCRATCH`.
+    const OUTPUT: u64 = 0x9000;
+    const STACK_TOP: u64 = 0x100_FF00;
+    const HWND: u64 = 0x6610_0001;
+
+    /// Dispatch `handler` with register arguments `args` and return its RAX.
+    fn call(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        handler: fn(&mut HandlerContext<'_>) -> Result<WinApiHandlerResult>,
+        args: &[u64],
+    ) -> u64 {
+        engine
+            .write_rcx(args.first().copied().unwrap_or(0))
+            .expect("rcx");
+        engine
+            .write_rdx(args.get(1).copied().unwrap_or(0))
+            .expect("rdx");
+        engine
+            .write_r8(args.get(2).copied().unwrap_or(0))
+            .expect("r8");
+        engine
+            .write_r9(args.get(3).copied().unwrap_or(0))
+            .expect("r9");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        handler(&mut HandlerContext::new(engine, test_environment(), state))
+            .expect("handler should succeed")
+            .return_value
+    }
+
+    fn write_rect(
+        engine: &mut IcedCpu,
+        address: u64,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    ) {
+        with_typed_write::<Rect, _, _>(engine, address, |rect| {
+            rect.left = left;
+            rect.top = top;
+            rect.right = right;
+            rect.bottom = bottom;
+            Ok(())
+        })
+        .expect("write RECT");
+    }
+
+    fn read_rect_at(engine: &mut IcedCpu, address: u64) -> (i32, i32, i32, i32) {
+        read_rect(engine, address, "test").expect("read RECT")
+    }
+
+    /// The region's bounding box through the module's own `GetRgnBox`.
+    fn rgn_box(engine: &mut IcedCpu, state: &mut WinApiState, hrgn: u64) -> (i32, i32, i32, i32) {
+        assert_eq!(
+            call(engine, state, handle_get_rgn_box, &[hrgn, OUTPUT]),
+            1,
+            "GetRgnBox reports a box for a live region"
+        );
+        read_rect_at(engine, OUTPUT)
+    }
+
+    fn state_with_window(visible: bool) -> WinApiState {
+        let mut state = test_state_with_bump_heap();
+        state.window_state().windows.push(WindowRecord {
+            handle: crate::handles::Hwnd::from(HWND),
+            title: "Clipper".to_owned(),
+            x: 20,
+            y: 30,
+            width: 200,
+            height: 100,
+            visible,
+            ..Default::default()
+        });
+        state
+    }
+
+    #[test]
+    fn create_rect_rgn_indirect_builds_the_caller_rect() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_rect(&mut engine, SCRATCH, 10, 20, 40, 60);
+
+        let hrgn = call(
+            &mut engine,
+            &mut state,
+            handle_create_rect_rgn_indirect,
+            &[SCRATCH],
+        );
+
+        assert!(hrgn != 0, "a live region handle");
+        assert_eq!(rgn_box(&mut engine, &mut state, hrgn), (10, 20, 40, 60));
+
+        // A NULL pointer is a NULL handle, and a degenerate rect is the empty
+        // region (NULLREGION on the next combine), not a failed call.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_create_rect_rgn_indirect,
+                &[0]
+            ),
+            0
+        );
+        write_rect(&mut engine, SCRATCH, 5, 5, 5, 5);
+        let empty = call(
+            &mut engine,
+            &mut state,
+            handle_create_rect_rgn_indirect,
+            &[SCRATCH],
+        );
+        assert!(empty != 0);
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_rgn_box,
+                &[empty, OUTPUT]
+            ),
+            0,
+            "an empty region has no bounding box"
+        );
+    }
+
+    #[test]
+    fn offset_rgn_moves_every_rect() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let hrgn = call(
+            &mut engine,
+            &mut state,
+            handle_create_rect_rgn,
+            &[0, 0, 10, 10],
+        );
+
+        assert_eq!(
+            call(&mut engine, &mut state, handle_offset_rgn, &[hrgn, 5, 7]),
+            u64::try_from(SIMPLEREGION).expect("kind fits"),
+            "one rect stays simple"
+        );
+        assert_eq!(rgn_box(&mut engine, &mut state, hrgn), (5, 7, 15, 17));
+
+        assert_eq!(
+            call(&mut engine, &mut state, handle_offset_rgn, &[0xDEAD, 1, 1]),
+            ERROR,
+            "an unknown region is CombineRgn's ERROR code"
+        );
+    }
+
+    #[test]
+    fn get_region_data_reports_the_bytes_and_the_header() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let hrgn = call(
+            &mut engine,
+            &mut state,
+            handle_create_rect_rgn,
+            &[10, 20, 40, 60],
+        );
+
+        // A NULL buffer asks for the size: one 32-byte header + one RECT.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_region_data,
+                &[hrgn, 0, 0]
+            ),
+            48
+        );
+        // A buffer one byte short is refused.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_region_data,
+                &[hrgn, 47, SCRATCH]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_region_data,
+                &[hrgn, 48, SCRATCH]
+            ),
+            48
+        );
+
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH + RGNDATAHEADER_SIZE).expect("dwSize"),
+            RGNDATAHEADER_BYTE_LEN
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH + RGNDATAHEADER_TYPE).expect("iType"),
+            RDH_RECTANGLES
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH + RGNDATAHEADER_COUNT).expect("nCount"),
+            1
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH + RGNDATAHEADER_RGN_SIZE).expect("nRgnSize"),
+            16
+        );
+        assert_eq!(
+            read_rect_at(&mut engine, SCRATCH + RGNDATAHEADER_BOUNDS),
+            (10, 20, 40, 60),
+            "rcBound is the region's bounding box"
+        );
+        assert_eq!(
+            read_rect_at(&mut engine, SCRATCH + u64::from(RGNDATAHEADER_BYTE_LEN)),
+            (10, 20, 40, 60),
+            "the first RGNDATA rect"
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_region_data,
+                &[0xDEAD, 48, SCRATCH]
+            ),
+            0,
+            "an unknown region has no data"
+        );
+    }
+
+    #[test]
+    fn ext_create_region_rebuilds_a_region_from_region_data() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        // A hand-built RGNDATA with two rects, which is exactly what
+        // GetRegionData would have produced for a two-part region.
+        write_u32(
+            &mut engine,
+            SCRATCH + RGNDATAHEADER_SIZE,
+            RGNDATAHEADER_BYTE_LEN,
+        )
+        .expect("dwSize");
+        write_u32(&mut engine, SCRATCH + RGNDATAHEADER_TYPE, RDH_RECTANGLES).expect("iType");
+        write_u32(&mut engine, SCRATCH + RGNDATAHEADER_COUNT, 2).expect("nCount");
+        write_u32(&mut engine, SCRATCH + RGNDATAHEADER_RGN_SIZE, 32).expect("nRgnSize");
+        let buffer = SCRATCH + u64::from(RGNDATAHEADER_BYTE_LEN);
+        write_rect(&mut engine, buffer, 10, 10, 20, 20);
+        write_rect(&mut engine, buffer + 16, 30, 40, 50, 60);
+
+        let hrgn = call(
+            &mut engine,
+            &mut state,
+            handle_ext_create_region,
+            &[0, 80, SCRATCH],
+        );
+
+        assert!(hrgn != 0, "a live region handle");
+        assert_eq!(
+            rgn_box(&mut engine, &mut state, hrgn),
+            (10, 10, 50, 60),
+            "the bounding box spans both rects"
+        );
+
+        // A header that is not a full RGNDATAHEADER is refused, and a NULL
+        // descriptor is a NULL handle.
+        write_u32(&mut engine, SCRATCH + RGNDATAHEADER_SIZE, 16).expect("short dwSize");
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_ext_create_region,
+                &[0, 80, SCRATCH]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_ext_create_region,
+                &[0, 80, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn ext_create_region_applies_an_xform_to_each_rect() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_u32(
+            &mut engine,
+            SCRATCH + RGNDATAHEADER_SIZE,
+            RGNDATAHEADER_BYTE_LEN,
+        )
+        .expect("dwSize");
+        write_u32(&mut engine, SCRATCH + RGNDATAHEADER_TYPE, RDH_RECTANGLES).expect("iType");
+        write_u32(&mut engine, SCRATCH + RGNDATAHEADER_COUNT, 1).expect("nCount");
+        write_rect(
+            &mut engine,
+            SCRATCH + u64::from(RGNDATAHEADER_BYTE_LEN),
+            1,
+            2,
+            3,
+            4,
+        );
+        // XFORM { eM11 2, eM12 0, eM21 0, eM22 3, eDx 10, eDy 20 }: scale then
+        // translate, so (1,2)-(3,4) becomes (12,26)-(16,32).
+        let xform = OUTPUT;
+        for (index, value) in [2.0_f32, 0.0, 0.0, 3.0, 10.0, 20.0].iter().enumerate() {
+            let offset = u64::try_from(index).expect("index") * 4;
+            engine
+                .mem_write(xform + offset, &value.to_le_bytes())
+                .expect("write XFORM");
+        }
+
+        let hrgn = call(
+            &mut engine,
+            &mut state,
+            handle_ext_create_region,
+            &[xform, 48, SCRATCH],
+        );
+
+        assert_eq!(rgn_box(&mut engine, &mut state, hrgn), (12, 26, 16, 32));
+    }
+
+    #[test]
+    fn get_random_rgn_copies_a_window_dcs_system_region() {
+        let mut engine = test_engine();
+        let mut state = state_with_window(true);
+        let dc = state
+            .gdi_state()
+            .alloc_dc(DcKind::Window(crate::handles::Hwnd::from(HWND)));
+        let hrgn = call(
+            &mut engine,
+            &mut state,
+            handle_create_rect_rgn,
+            &[0, 0, 1, 1],
+        );
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_random_rgn,
+                &[dc.as_u64(), hrgn, u64::from(SYSRGN)]
+            ),
+            1,
+            "SYSRGN succeeds with exactly 1"
+        );
+        assert_eq!(
+            rgn_box(&mut engine, &mut state, hrgn),
+            (20, 30, 220, 130),
+            "the window's rect in screen coordinates"
+        );
+
+        // A hidden window exposes nothing, and a memory DC exposes the desktop.
+        let mut hidden = state_with_window(false);
+        let hidden_dc = hidden
+            .gdi_state()
+            .alloc_dc(DcKind::Window(crate::handles::Hwnd::from(HWND)));
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut hidden,
+                handle_get_random_rgn,
+                &[hidden_dc.as_u64(), hrgn, u64::from(SYSRGN)]
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut hidden,
+                handle_get_rgn_box,
+                &[hrgn, OUTPUT]
+            ),
+            0,
+            "a hidden window's system region is empty"
+        );
+        let mut others = test_state_with_bump_heap();
+        let memory_dc = others.gdi_state().alloc_dc(DcKind::Memory);
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut others,
+                handle_get_random_rgn,
+                &[memory_dc.as_u64(), hrgn, u64::from(SYSRGN)]
+            ),
+            1
+        );
+        let (left, top, right, bottom) = rgn_box(&mut engine, &mut others, hrgn);
+        let display = others.display;
+        assert_eq!((left, top), (0, 0));
+        assert_eq!((right, bottom), (display.width, display.height));
+    }
+
+    #[test]
+    fn get_random_rgn_answers_for_absent_clip_regions_and_unknown_dcs() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let dc = state.gdi_state().alloc_dc(DcKind::Memory);
+        let hrgn = call(
+            &mut engine,
+            &mut state,
+            handle_create_rect_rgn,
+            &[0, 0, 1, 1],
+        );
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_random_rgn,
+                &[dc.as_u64(), hrgn, u64::from(CLIPRGN)]
+            ),
+            0,
+            "no DC in WIE carries a clip region"
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_random_rgn,
+                &[0xDEAD_BEEF, hrgn, u64::from(SYSRGN)]
+            ),
+            u64::MAX,
+            "-1 for a DC that does not exist"
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_random_rgn,
+                &[dc.as_u64(), hrgn, 9]
+            ),
+            u64::MAX,
+            "-1 for an unknown region code"
+        );
+    }
+
+    #[test]
+    fn get_dc_org_ex_reports_the_window_origin() {
+        let mut engine = test_engine();
+        let mut state = state_with_window(true);
+        let window_dc = state
+            .gdi_state()
+            .alloc_dc(DcKind::Window(crate::handles::Hwnd::from(HWND)));
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_dc_org_ex,
+                &[window_dc.as_u64(), OUTPUT]
+            ),
+            1
+        );
+        assert_eq!(
+            read_i32(&mut engine, OUTPUT).expect("POINT.x"),
+            20,
+            "the window's screen x"
+        );
+        assert_eq!(
+            read_i32(&mut engine, OUTPUT + 4).expect("POINT.y"),
+            30,
+            "the window's screen y"
+        );
+
+        let memory_dc = state.gdi_state().alloc_dc(DcKind::Memory);
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_dc_org_ex,
+                &[memory_dc.as_u64(), OUTPUT]
+            ),
+            1
+        );
+        assert_eq!(read_i32(&mut engine, OUTPUT).expect("POINT.x"), 0);
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_dc_org_ex,
+                &[0xDEAD, OUTPUT]
+            ),
+            0,
+            "an unknown DC has no origin"
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_dc_org_ex,
+                &[memory_dc.as_u64(), 0]
+            ),
+            0,
+            "a NULL output fails"
+        );
+    }
 }
