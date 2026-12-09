@@ -120,10 +120,11 @@ pub mod xaudio2;
 // only public surface stays `port` (ADR-0006).
 mod host_exports;
 mod sdl2;
-// Host handlers for the two `comdlg32` exports that are native panels
-// (`GetOpenFileName`/`GetSaveFileName`, plus `CommDlgExtendedError`); the rest
-// of the module stays Wine's PE code.
+// Host handlers for guest-module exports that must reach native host services
+// (`comdlg32` open/save panels, `avicap32` camera enumeration, `crypt32` PFX).
+mod avicap32;
 mod comdlg32;
+mod crypt32;
 mod soft_dispatch;
 pub mod sync_obj;
 pub mod thread;

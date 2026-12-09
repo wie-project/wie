@@ -1,0 +1,19 @@
+[package]
+name = "safe-media"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Safe, higher-level Rust bindings over AVFoundation, VideoToolbox, AudioToolbox and CoreMedia"
+keywords = ["avfoundation", "videotoolbox", "audiotoolbox", "macos", "apple"]
+categories = ["api-bindings", "multimedia", "os::macos-apis"]
+publish = false
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSString"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat"] }

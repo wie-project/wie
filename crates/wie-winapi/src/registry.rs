@@ -13,8 +13,11 @@
 //! write is logged rather than failing the guest's `RegSetValueEx`.
 
 use anyhow::{Context, Result, bail};
+use sha1::{Digest as _, Sha1};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// One named value under a registry key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,8 +50,13 @@ impl RegistryValue {
 pub struct RegistryState {
     /// Values keyed by full hive path (`HKCU\Software\...`).
     values: HashMap<String, Vec<RegistryValue>>,
+    /// Session-only virtual values (e.g. host root certificates) never written
+    /// to `hive.dat`.
+    virtual_values: HashMap<String, Vec<RegistryValue>>,
     /// Whether the hive file has been loaded for this session.
     loaded: bool,
+    /// Whether host root certificates have been populated into `virtual_values`.
+    root_certs_loaded: bool,
 }
 
 impl RegistryState {
@@ -103,11 +111,66 @@ impl RegistryState {
         }
     }
 
-    /// The stored value, when the key and value both exist.
+    /// Populate virtual host root certificates if `path` touches the Windows
+    /// system `Root` certificate store.
+    pub fn ensure_virtual_subtree(&mut self, path: &str) {
+        if self.root_certs_loaded {
+            return;
+        }
+        if !path_touches_root_certs(path) {
+            return;
+        }
+        self.root_certs_loaded = true;
+        for (thumbprint, blob) in host_root_certs() {
+            let key_path = format!(r"{SYSTEM_ROOT_CERTS_KEY}\{thumbprint}");
+            self.virtual_values
+                .entry(key_path)
+                .or_default()
+                .push(RegistryValue::new(
+                    "Blob".to_owned(),
+                    REG_BINARY,
+                    blob.clone(),
+                ));
+        }
+    }
+
+    /// The stored value, when the key and value both exist (case-insensitive
+    /// fallback matching Windows registry semantics).
     #[must_use]
     pub fn get_value(&self, path: &str, name: &str) -> Option<&RegistryValue> {
-        let entry = self.values.get(path)?;
-        entry.iter().find(|v| v.name == name)
+        find_value_in_map(&self.values, path, name)
+            .or_else(|| find_value_in_map(&self.virtual_values, path, name))
+    }
+
+    /// Direct child subkey names under `parent_path`, sorted and deduplicated
+    /// case-insensitively.
+    #[must_use]
+    pub fn subkeys(&self, parent_path: &str) -> Vec<String> {
+        let prefix_len = parent_path.len().saturating_add(1);
+        let mut seen = HashMap::<String, String>::new();
+        for key in self.values.keys().chain(self.virtual_values.keys()) {
+            if key.len() <= prefix_len {
+                continue;
+            }
+            if !key
+                .get(..parent_path.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(parent_path))
+            {
+                continue;
+            }
+            if key.as_bytes().get(parent_path.len()) != Some(&b'\\') {
+                continue;
+            }
+            let rest = &key[prefix_len..];
+            let child = rest.split('\\').next().unwrap_or("");
+            if !child.is_empty() {
+                seen.entry(child.to_ascii_lowercase())
+                    .or_insert_with(|| child.to_owned());
+            }
+        }
+        let mut out: Vec<String> = seen.into_values().collect();
+        out.sort();
+        out
     }
 
     /// Remove one value; returns `true` when it existed.
@@ -223,8 +286,100 @@ const PROFILE_FOLDERS: &[(&str, &str)] = &[
     ("Templates", r"C:\Users\WIE\Templates"),
 ];
 
+/// `REG_BINARY` (winnt.h).
+const REG_BINARY: u32 = 3;
+
 /// `REG_DWORD` (winnt.h).
 const REG_DWORD: u32 = 4;
+
+/// Standard Windows system Root certificate store key read by `crypt32.dll`.
+const SYSTEM_ROOT_CERTS_KEY: &str = r"HKLM\SOFTWARE\Microsoft\SystemCertificates\Root\Certificates";
+
+/// `CERT_CERT_PROP_ID` (`wincrypt.h`): raw DER certificate bytes in a
+/// serialized certificate store registry `Blob`.
+const CERT_CERT_PROP_ID: u32 = 32;
+
+fn find_value_in_map<'a>(
+    map: &'a HashMap<String, Vec<RegistryValue>>,
+    path: &str,
+    name: &str,
+) -> Option<&'a RegistryValue> {
+    if let Some(entry) = map.get(path)
+        && let Some(val) = entry.iter().find(|v| v.name.eq_ignore_ascii_case(name))
+    {
+        return Some(val);
+    }
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(path))
+        .and_then(|(_, entry)| entry.iter().find(|v| v.name.eq_ignore_ascii_case(name)))
+}
+
+fn path_touches_root_certs(path: &str) -> bool {
+    let target = SYSTEM_ROOT_CERTS_KEY;
+    if path.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    // Either `path` is a child of `target` or `target` is a child of `path`.
+    let is_child = path.len() > target.len()
+        && path
+            .get(..target.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(target))
+        && path.as_bytes().get(target.len()) == Some(&b'\\');
+    let is_ancestor = target.len() > path.len()
+        && target
+            .get(..path.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(path))
+        && target.as_bytes().get(path.len()) == Some(&b'\\');
+    is_child || is_ancestor
+}
+
+/// Encode a DER X.509 certificate in the Windows serialized certificate store
+/// registry `Blob` format (`[prop_id: u32, reserved(1): u32, len: u32, der]`).
+fn serialize_cert_store_blob(der: &[u8]) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(12 + der.len());
+    blob.extend_from_slice(&CERT_CERT_PROP_ID.to_le_bytes());
+    blob.extend_from_slice(&1_u32.to_le_bytes());
+    blob.extend_from_slice(&u32::try_from(der.len()).unwrap_or(u32::MAX).to_le_bytes());
+    blob.extend_from_slice(der);
+    blob
+}
+
+fn cert_sha1_thumbprint(der: &[u8]) -> String {
+    let digest = Sha1::digest(der);
+    let mut hex = String::with_capacity(40);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02X}");
+    }
+    hex
+}
+
+fn host_root_certs() -> &'static Vec<(String, Vec<u8>)> {
+    static ROOTS: OnceLock<Vec<(String, Vec<u8>)>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let result = rustls_native_certs::load_native_certs();
+            if !result.errors.is_empty() {
+                tracing::debug!(
+                    errors = result.errors.len(),
+                    "some host root certificates could not be read"
+                );
+            }
+            result
+                .certs
+                .into_iter()
+                .map(|cert| {
+                    let der = cert.as_ref();
+                    (cert_sha1_thumbprint(der), serialize_cert_store_blob(der))
+                })
+                .collect()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
+    })
+}
 
 /// Standard Windows NT version key read by installers, `wbemprox`, `msi`, and
 /// runtime OS probes.
@@ -496,5 +651,39 @@ mod tests {
         assert_eq!(root_prefix(HKEY_CURRENT_USER), Some("HKCU"));
         assert_eq!(root_prefix(HKEY_LOCAL_MACHINE), Some("HKLM"));
         assert_eq!(root_prefix(0x7000_0000), None);
+    }
+
+    #[test]
+    fn subkeys_and_case_insensitive_lookup_work() {
+        let mut store = RegistryState::default();
+        store.set_value(
+            r"HKLM\SOFTWARE\Microsoft\SystemCertificates\Root\Certificates\AABBCC",
+            RegistryValue::new("Blob".into(), REG_BINARY, vec![1, 2, 3]),
+        );
+        store.set_value(
+            r"HKLM\SOFTWARE\Microsoft\SystemCertificates\Root\Certificates\DDEEFF",
+            RegistryValue::new("Blob".into(), REG_BINARY, vec![4, 5]),
+        );
+        let subkeys =
+            store.subkeys(r"hklm\software\microsoft\systemcertificates\root\certificates");
+        assert_eq!(subkeys, vec!["AABBCC", "DDEEFF"]);
+        let val = store
+            .get_value(
+                r"hklm\software\microsoft\systemcertificates\root\certificates\aabbcc",
+                "blob",
+            )
+            .expect("case-insensitive value lookup");
+        assert_eq!(val.data, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn cert_store_blob_and_thumbprint_match_windows_format() {
+        let der = b"\x30\x03\x02\x01\x01";
+        let blob = serialize_cert_store_blob(der);
+        assert_eq!(&blob[0..4], &32_u32.to_le_bytes());
+        assert_eq!(&blob[4..8], &1_u32.to_le_bytes());
+        assert_eq!(&blob[8..12], &5_u32.to_le_bytes());
+        assert_eq!(&blob[12..], der);
+        assert_eq!(cert_sha1_thumbprint(der).len(), 40);
     }
 }

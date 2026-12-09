@@ -384,6 +384,16 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    if library.eq_ignore_ascii_case("avicap32.dll")
+        && let Some(r) = crate::avicap32::dispatch(ctx, name)?
+    {
+        return Ok(r);
+    }
+    if library.eq_ignore_ascii_case("crypt32.dll")
+        && let Some(r) = crate::crypt32::dispatch(ctx, name)?
+    {
+        return Ok(r);
+    }
     // RPCRT4 — local (LRPC) endpoints, string bindings and binding handles.
     // Claims the binding surface and the `NdrClientCall*` reachability answer;
     // `wine`'s own `rpcrt4.dll` is a guest module, so the module's other exports

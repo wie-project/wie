@@ -318,7 +318,8 @@ pub fn dispatch_advapi32_extra(
         // The legacy pair Wine's PE code reaches from `kernelbase`.
         "regcreatekeyw" => Ok(Some(handle_reg_create_key_w(ctx)?)),
         "regcreatekeya" => Ok(Some(handle_reg_create_key_a(ctx)?)),
-        "regenumkeyexw" | "regenumkeyexa" => Ok(Some(handle_reg_enum_key_ex(ctx)?)),
+        "regenumkeyexw" => Ok(Some(handle_reg_enum_key_ex(ctx, true)?)),
+        "regenumkeyexa" => Ok(Some(handle_reg_enum_key_ex(ctx, false)?)),
         "regenumvaluew" | "regenumvaluea" => Ok(Some(handle_reg_enum_value(ctx)?)),
         "regdeletevaluew" => Ok(Some(handle_reg_delete_value_w(ctx)?)),
         "regdeletekeyw" => Ok(Some(handle_reg_delete_key_w(ctx)?)),
@@ -562,6 +563,7 @@ fn reg_query_value(
     let root = state.file_io.bottle_root.clone();
     let store = state.registry();
     store.ensure_loaded(root.as_deref());
+    store.ensure_virtual_subtree(&path);
     let Some(value) = store.get_value(&path, "") else {
         if count_va != 0 {
             write_guest_u32(engine, count_va, 0)?;
@@ -741,6 +743,7 @@ fn query_registry_value_at(
     let root = state.file_io.bottle_root.clone();
     let store = state.registry();
     store.ensure_loaded(root.as_deref());
+    store.ensure_virtual_subtree(path);
     let Some(value) = store.get_value(path, value_name) else {
         // Real Windows zeroes *lpcbData when the value is missing.
         if cb_va != 0 {
@@ -1143,8 +1146,8 @@ pub fn handle_set_security_descriptor_dacl(
     ctx.finish(return_value)
 }
 
-/// `LSTATUS RegEnumKeyExW(HKEY, DWORD, LPWSTR, LPDWORD, ...)`.
-fn handle_reg_enum_key_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+/// `LSTATUS RegEnumKeyExA/W(HKEY, DWORD, LPTSTR, LPDWORD, ...)`.
+fn handle_reg_enum_key_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let hkey = engine.read_rcx()?;
@@ -1164,19 +1167,27 @@ fn handle_reg_enum_key_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         .context("failed to read lpftLastWriteTime")
         .unwrap_or(0);
 
-    // Gather all subkeys whose parent == hkey.
-    let subkeys: Vec<&String> = state
+    // Gather both open in-memory subkeys and persisted/seeded subkeys.
+    let mut subkeys: Vec<String> = state
         .process
         .registry_keys
         .iter()
         .filter(|k| k.parent == hkey)
-        .map(|k| &k.subkey)
+        .map(|k| k.subkey.clone())
         .collect();
+    if let Some(parent_path) = registry_key_full_path(state, hkey) {
+        let root = state.file_io.bottle_root.clone();
+        let store = state.registry();
+        store.ensure_loaded(root.as_deref());
+        store.ensure_virtual_subtree(&parent_path);
+        for child in store.subkeys(&parent_path) {
+            if !subkeys.iter().any(|k| k.eq_ignore_ascii_case(&child)) {
+                subkeys.push(child);
+            }
+        }
+    }
 
     let idx = usize::try_from(index).unwrap_or(usize::MAX);
-    if idx >= subkeys.len() {
-        return return_status(engine, ERROR_NO_MORE_ITEMS);
-    }
     let Some(name) = subkeys.get(idx) else {
         return return_status(engine, ERROR_NO_MORE_ITEMS);
     };
@@ -1186,19 +1197,33 @@ fn handle_reg_enum_key_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let mut len_buf = [0_u8; 4];
     engine.mem_read(name_len_va, &mut len_buf)?;
     let buf_len = u32::from_le_bytes(len_buf);
-    let units: Vec<u16> = name.encode_utf16().collect();
-    let needed = u32::try_from(units.len()).unwrap_or(0);
-    if needed >= buf_len {
-        write_guest_u32(engine, name_len_va, needed.saturating_add(1))?;
-        return return_status(engine, ERROR_INSUFFICIENT_BUFFER);
+    if wide {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let needed = u32::try_from(units.len()).unwrap_or(0);
+        if needed >= buf_len {
+            write_guest_u32(engine, name_len_va, needed.saturating_add(1))?;
+            return return_status(engine, ERROR_INSUFFICIENT_BUFFER);
+        }
+        let mut bytes = Vec::with_capacity(units.len().saturating_mul(2).saturating_add(2));
+        for u in &units {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        engine.mem_write(name_buf, &bytes)?;
+        write_guest_u32(engine, name_len_va, needed)?;
+    } else {
+        let raw = name.as_bytes();
+        let needed = u32::try_from(raw.len()).unwrap_or(0);
+        if needed >= buf_len {
+            write_guest_u32(engine, name_len_va, needed.saturating_add(1))?;
+            return return_status(engine, ERROR_INSUFFICIENT_BUFFER);
+        }
+        let mut bytes = Vec::with_capacity(raw.len().saturating_add(1));
+        bytes.extend_from_slice(raw);
+        bytes.push(0);
+        engine.mem_write(name_buf, &bytes)?;
+        write_guest_u32(engine, name_len_va, needed)?;
     }
-    let mut bytes = Vec::with_capacity(units.len().saturating_mul(2).saturating_add(2));
-    for u in &units {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    bytes.extend_from_slice(&0_u16.to_le_bytes());
-    engine.mem_write(name_buf, &bytes)?;
-    write_guest_u32(engine, name_len_va, needed)?;
     return_status(engine, ERROR_SUCCESS)
 }
 

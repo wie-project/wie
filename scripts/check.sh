@@ -100,6 +100,7 @@ check_deps() {
     "wie-winapi -> wie-cpu"
     "wie-winapi -> wie-pe"
     "wie-winapi -> safe-metal"
+    "wie-winapi -> safe-media"
   )
 
   # Expected workspace-internal *dev*-dependency edges ("from -> to"). Empty by
@@ -181,7 +182,8 @@ print("\n".join(sorted(rows)))
   fi
 
   # GPU/surface isolation: no workspace crate except `safe-metal` may depend
-  # directly on Metal, IOSurface, or any other GPU API crate.
+  # directly on Metal, IOSurface, or any other GPU API crate. Media isolation,
+  # the same rule: AVFoundation and its siblings belong to `safe-media` alone.
   local forbidden_gpu
   forbidden_gpu=$( (
     cd "$ROOT"
@@ -191,20 +193,24 @@ forbidden = {
     "objc2-metal", "objc2-io-surface", "metal", "wgpu", "wgpu-core",
     "wgpu-hal", "ash", "vulkano", "glow", "glutin", "gl", "khronos-egl",
 }
+media = {
+    "objc2-av-foundation", "objc2-video-toolbox", "objc2-audio-toolbox",
+    "objc2-core-media", "objc2-core-video",
+}
 md = json.load(sys.stdin)
 bad = []
 for p in md["packages"]:
     src = p["name"]
-    if src == "safe-metal":
-        continue
     for d in p["dependencies"]:
-        if d["name"] in forbidden:
+        if d["name"] in forbidden and src != "safe-metal":
+            bad.append(src + " -> " + d["name"])
+        if d["name"] in media and src != "safe-media":
             bad.append(src + " -> " + d["name"])
 print("\n".join(sorted(bad)))
 '
   ) )
   if [[ -n "$forbidden_gpu" ]]; then
-    echo "FORBIDDEN direct GPU dependency outside safe-metal:"
+    echo "FORBIDDEN direct GPU/media dependency outside safe-metal/safe-media:"
     printf '%s\n' "$forbidden_gpu" | print_rows
     fail=1
   fi
