@@ -581,6 +581,11 @@ impl Emitter {
         self.rewind(mark);
         let wide = (0..instr.op_count())
             .any(|i| instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_ymm());
+        // `vptest` sets one pair of flags from all 256 bits, so its twin cannot
+        // run once per half: the second pass would replace the first result.
+        if wide && mnemonic == Mnemonic::Vptest {
+            return self.vptest_wide(instr, flags_live);
+        }
         if !verified(mnemonic) || beyond_twin(instr, wide) || (wide && !per_lane(mnemonic)) {
             return Err(unsupported(instr));
         }

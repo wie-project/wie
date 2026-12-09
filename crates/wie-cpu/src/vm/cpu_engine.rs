@@ -27,8 +27,9 @@ use std::sync::{Arc, RwLock};
 use ahash::AHashMap;
 
 use crate::a64::{
-    EXIT_DIVIDE, EXIT_ILLEGAL, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, Unit,
-    decode_divide, decode_invalid_access, table_slot, translate_from,
+    EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_TRAP, EXIT_UNSUPPORTED, TRAP_BREAKPOINT,
+    TRAP_STACK_BUFFER_OVERRUN, Unit, decode_divide, decode_invalid_access, decode_trap, table_slot,
+    translate_from,
 };
 use crate::exec::HookWindow;
 use crate::iced_cpu::IcedCpu;
@@ -1593,15 +1594,22 @@ impl CpuEngine for VmCpu {
                         },
                     });
                 }
-                // `ud2`: the guest's SEH sees the illegal instruction at its
-                // own address, which is where the context has to stand.
-                Exit::Call(EXIT_ILLEGAL, ip) => {
+                // A guest trap (`ud2`, `int3`, `int 0x29`): the exception is
+                // raised at the trap's own address, so that is where the
+                // context has to stand and what SEH reports. `int 0x29` is the
+                // CRT's fail-fast, and it reaches the host as the stack buffer
+                // overrun Windows would report.
+                Exit::Call(code, ip) if code & 0x0F == EXIT_TRAP => {
                     self.rip = ip;
                     return Ok(RunUntilHook {
                         code: CodeHookOutcome::default(),
                         invalid_memory: InvalidMemoryAccess {
                             hit: true,
-                            exception_code: exception_code::ILLEGAL_INSTRUCTION,
+                            exception_code: match decode_trap(code) {
+                                TRAP_BREAKPOINT => exception_code::BREAKPOINT,
+                                TRAP_STACK_BUFFER_OVERRUN => exception_code::STACK_BUFFER_OVERRUN,
+                                _ => exception_code::ILLEGAL_INSTRUCTION,
+                            },
                             access_type: 0,
                             address: ip,
                             size: 0,
@@ -2094,10 +2102,24 @@ mod tests {
                 .expect("write return sentinel");
             cpu.restore_thread_context(&run_ctx);
         }
-        vm.run_until_stop(entry, TEST_SENTINEL, 0, 0, TEST_SENTINEL, TEST_SENTINEL + 0x1000)
-            .expect("vm run");
-        iced.run_until_stop(entry, TEST_SENTINEL, 0, 0, TEST_SENTINEL, TEST_SENTINEL + 0x1000)
-            .expect("iced run");
+        vm.run_until_stop(
+            entry,
+            TEST_SENTINEL,
+            0,
+            0,
+            TEST_SENTINEL,
+            TEST_SENTINEL + 0x1000,
+        )
+        .expect("vm run");
+        iced.run_until_stop(
+            entry,
+            TEST_SENTINEL,
+            0,
+            0,
+            TEST_SENTINEL,
+            TEST_SENTINEL + 0x1000,
+        )
+        .expect("iced run");
         (vm.snapshot_thread_context(), iced.snapshot_thread_context())
     }
 
@@ -2118,7 +2140,8 @@ mod tests {
         };
         let mut iced = IcedCpu::open_x86_64();
         for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
-            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL).expect("map code");
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+                .expect("map code");
             cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
                 .expect("map stack");
             cpu.mem_map(TEST_DATA, 0x2000, RwxPerms::READ_WRITE)
@@ -2140,7 +2163,8 @@ mod tests {
             0xc3, // ret
         ];
         for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
-            cpu.mem_write(vpmask_entry, &vpmask_code).expect("write vpmask");
+            cpu.mem_write(vpmask_entry, &vpmask_code)
+                .expect("write vpmask");
             cpu.mem_write(TEST_DATA, &data).expect("write data");
         }
         let masks: &[(u128, u128)] = &[
@@ -2191,7 +2215,8 @@ mod tests {
             0xc4, 0xe2, 0x6d, 0x8c, 0x01, // vpmaskmovd ymm0, ymm2, [rcx]
             0xc3, // ret
         ];
-        vm.mem_write(fault_entry, &fault_code).expect("write fault code");
+        vm.mem_write(fault_entry, &fault_code)
+            .expect("write fault code");
         let tail_addr = TEST_DATA + 0x1ff0;
         let expected_lo: [u8; 16] = [
             0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
@@ -2327,5 +2352,129 @@ mod tests {
                 "{name} RFLAGS mismatch"
             );
         }
+    }
+
+    /// `int 0x29` (`__fastfail`) and `pop qword [rsp+0xa0]`: the two
+    /// instructions Audacity's Qt startup used to hand to the interpreter on
+    /// every hit.
+    ///
+    /// The trap has to arrive as the exception the reference interpreter raises
+    /// — `STACK_BUFFER_OVERRUN`, at the trap's own address — and the pop has to
+    /// store where `pop` stores: at an address formed from the *incremented*
+    /// `rsp`, so `pop [rsp+0xa0]` writes to `old_rsp + 0xa8`. Skips without the
+    /// hypervisor entitlement, like its neighbours.
+    #[test]
+    fn vm_trap_and_pop_to_memory_match_iced_without_fallback() {
+        SLICE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        let mut iced = IcedCpu::open_x86_64();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+                .expect("map code");
+            cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+                .expect("map stack");
+        }
+
+        // ── 1. `int 0x29` is a trap, not an interpreter step ──
+        let trap_entry = TEST_CODE;
+        let trap_code = [0xcd, 0x29];
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_write(trap_entry, &trap_code)
+                .expect("write int 0x29");
+        }
+        let mut ctx = ThreadContext::new();
+        ctx.gpr[4] = TEST_STACK + 0x3000;
+        ctx.rip = trap_entry;
+        let mut hooks = Vec::new();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.restore_thread_context(&ctx);
+            hooks.push(
+                cpu.run_until_stop(
+                    trap_entry,
+                    TEST_SENTINEL,
+                    0,
+                    0,
+                    TEST_SENTINEL,
+                    TEST_SENTINEL + 0x1000,
+                )
+                .expect("run int 0x29"),
+            );
+        }
+        assert_eq!(vm.steps, 0, "int 0x29 hit the interpreter fallback");
+        for (name, hook) in ["vm", "iced"].into_iter().zip(&hooks) {
+            assert!(hook.invalid_memory.hit, "{name}: int 0x29 must raise");
+            assert_eq!(
+                hook.invalid_memory.exception_code,
+                exception_code::STACK_BUFFER_OVERRUN,
+                "{name}: __fastfail is a stack buffer overrun"
+            );
+            assert_eq!(
+                hook.invalid_memory.address, trap_entry,
+                "{name}: the exception belongs to the trap's address"
+            );
+        }
+
+        // ── 2. `pop qword [rsp+0xa0]` stores through the popped `rsp` ──
+        let pop_entry = TEST_CODE + 0x100;
+        let pop_value: u64 = 0x1111_2222_3333_4444;
+        let rsp = TEST_STACK + 0x3000;
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_write(pop_entry, &[0x8f, 0x84, 0x24, 0xa0, 0x00, 0x00, 0x00, 0xc3])
+                .expect("write pop [rsp+0xa0]");
+            // The popped value, then the return address `ret` stops on.
+            cpu.mem_write(rsp, &pop_value.to_le_bytes())
+                .expect("write popped value");
+            cpu.mem_write(rsp + 8, &TEST_SENTINEL.to_le_bytes())
+                .expect("write return sentinel");
+        }
+        let mut ctx = ThreadContext::new();
+        ctx.gpr[4] = rsp;
+        ctx.rip = pop_entry;
+        let mut after = Vec::new();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.restore_thread_context(&ctx);
+            cpu.run_until_stop(
+                pop_entry,
+                TEST_SENTINEL,
+                0,
+                0,
+                TEST_SENTINEL,
+                TEST_SENTINEL + 0x1000,
+            )
+            .expect("run pop [rsp+0xa0]");
+            after.push(cpu.snapshot_thread_context());
+        }
+        assert_eq!(
+            vm.steps, 0,
+            "pop qword [rsp+0xa0] hit the interpreter fallback"
+        );
+        // The pop moves `rsp` by 8 and the `ret` that ends the run by another
+        // 8, so both engines must land the same 16 bytes up.
+        assert_eq!(after[0].gpr[4], rsp + 16, "the pop still moves rsp by 8");
+        assert_eq!(after[0].gpr[4], after[1].gpr[4], "rsp mismatch");
+        let mut stored = [0_u8; 8];
+        vm.mem_read(rsp + 0xa8, &mut stored)
+            .expect("read the store");
+        let mut iced_stored = [0_u8; 8];
+        iced.mem_read(rsp + 0xa8, &mut iced_stored)
+            .expect("read the store");
+        assert_eq!(
+            u64::from_le_bytes(stored),
+            pop_value,
+            "pop [rsp+0xa0] writes old_rsp + 0xa8, not old_rsp + 0xa0"
+        );
+        assert_eq!(stored, iced_stored, "store bytes differ from iced");
+        let mut untouched = [0_u8; 8];
+        vm.mem_read(rsp + 0xa0, &mut untouched)
+            .expect("read the un-popped slot");
+        assert_eq!(
+            u64::from_le_bytes(untouched),
+            0,
+            "the pre-increment address must stay untouched"
+        );
     }
 }

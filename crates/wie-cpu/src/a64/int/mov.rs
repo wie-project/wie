@@ -309,10 +309,23 @@ impl Emitter {
     }
 
     pub(in crate::a64) fn pop(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
-        match gpr(instr, instr.op0_register())? {
-            (n, true) if n != RSP => {
+        match instr.op0_kind() {
+            OpKind::Register => match gpr(instr, instr.op0_register())? {
+                (n, true) if n != RSP => {
+                    self.guard(Some(RSP), 8, true);
+                    self.op(asm::mem_post(Size::X, true, n, RSP, 8));
+                }
+                _ => return Err(unsupported(instr)),
+            },
+            // `pop qword [mem]` (`8f /0`). The value leaves the stack first: x86
+            // computes a destination addressed off `rsp` *after* the pop, so
+            // `pop [rsp+0xa0]` writes to `old_rsp + 8 + 0xa0`. Reading the
+            // stack before forming the address is what keeps the two in step.
+            OpKind::Memory if access_size(instr)? == Size::X => {
+                let a = address(instr)?;
                 self.guard(Some(RSP), 8, true);
-                self.op(asm::mem_post(Size::X, true, n, RSP, 8));
+                self.op(asm::mem_post(Size::X, true, VALUE, RSP, 8));
+                self.access(&a, Size::X, false, VALUE);
             }
             _ => return Err(unsupported(instr)),
         }

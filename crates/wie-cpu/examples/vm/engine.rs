@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use wie_cpu::a64::{
-    EXIT_DIVIDE, EXIT_ILLEGAL, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, decode_divide,
-    decode_invalid_access, table_slot, translate,
+    EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_TRAP, EXIT_UNSUPPORTED, TRAP_BREAKPOINT,
+    TRAP_STACK_BUFFER_OVERRUN, decode_divide, decode_invalid_access, decode_trap, table_slot,
+    translate,
 };
 
 use crate::cases::{SEGMENT_BASE, SEGMENT_REGISTER, SHADOW_FLAGS};
@@ -150,8 +151,16 @@ impl Engine {
                         _ => "div overflow".to_string(),
                     });
                 }
-                Exit::Call(EXIT_ILLEGAL, ip) => {
-                    return Err(format!("illegal instruction at {ip:#x}"));
+                // The words are the ones `exec::execute_one` reports the same
+                // three traps with, so the check harness can compare the two
+                // engines by message.
+                Exit::Call(code, ip) if code & 0x0F == EXIT_TRAP => {
+                    let what = match decode_trap(code) {
+                        TRAP_BREAKPOINT => "breakpoint",
+                        TRAP_STACK_BUFFER_OVERRUN => "stack buffer overrun",
+                        _ => "illegal instruction",
+                    };
+                    return Err(format!("{what} at {ip:#x}"));
                 }
                 Exit::Call(code, _) => return Err(format!("unknown exit {code}")),
                 // The harness never arms a slice (the vtimer starts disabled).

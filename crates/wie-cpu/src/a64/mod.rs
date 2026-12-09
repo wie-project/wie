@@ -48,8 +48,9 @@
 //!   half, which the guest may not touch; the immediate names the access.
 //! - [`EXIT_DIVIDE`]: `x16` holds the address of a `div`/`idiv` that would have
 //!   raised `#DE`; the immediate says which of the three cases it was.
-//! - [`EXIT_ILLEGAL`]: `x16` holds the address of a `ud2`, which raises
-//!   `#UD`. Nothing of it has run.
+//! - [`EXIT_TRAP`]: `x16` holds the address of an instruction that raises a
+//!   guest exception rather than computing anything (`ud0`-`ud2`, `int3`,
+//!   `int imm8`); bits 4-5 say which exception. Nothing of it has run.
 //! - On a fault in the guard pages around the shadow stack, reset `sp` to a
 //!   slot holding a guest address of `u64::MAX`, and retry.
 //! - Flushing the code cache must also clear the table and the shadow stack.
@@ -155,8 +156,35 @@ pub const EXIT_INVALID_ACCESS: u16 = 3;
 /// does not fit and 3 for a signed one.
 pub const EXIT_DIVIDE: u16 = 4;
 
-/// `hvc` immediate: a `ud2` at `x16`, the guest's `STATUS_ILLEGAL_INSTRUCTION`.
-pub const EXIT_ILLEGAL: u16 = 5;
+/// `hvc` immediate: a guest trap at `x16` — an instruction whose only effect is
+/// to raise an exception (`ud0`-`ud2`, `int3`, `int imm8`). Bits 4-5 carry
+/// which one, exactly as [`EXIT_DIVIDE`] carries its reason.
+pub const EXIT_TRAP: u16 = 5;
+
+/// [`EXIT_TRAP`] reason: `#UD`, from `ud0`/`ud1`/`ud2` and from an `int imm8`
+/// whose vector is not the fail-fast one. It is `0`, so a trap with no reason
+/// bits set is this one.
+pub const TRAP_ILLEGAL_INSTRUCTION: u16 = 0;
+
+/// [`EXIT_TRAP`] reason: `#BP`, from `int3`.
+pub const TRAP_BREAKPOINT: u16 = 1;
+
+/// [`EXIT_TRAP`] reason: the CRT's fail-fast, `int 0x29` with the fail-fast
+/// code in `ECX` (`__fastfail`), which is what a stack-cookie report and Qt's
+/// `qFatal` compile to.
+pub const TRAP_STACK_BUFFER_OVERRUN: u16 = 2;
+
+/// The `hvc` immediate for an [`EXIT_TRAP`] exit of `reason` kind.
+#[must_use]
+pub fn trap_exit(reason: u16) -> u16 {
+    EXIT_TRAP | reason << 4
+}
+
+/// Which exception a trap raises, out of an [`EXIT_TRAP`] immediate.
+#[must_use]
+pub fn decode_trap(code: u16) -> u16 {
+    (code >> 4) & 0b11
+}
 
 /// The `hvc` immediate for an [`EXIT_DIVIDE`] exit.
 #[must_use]

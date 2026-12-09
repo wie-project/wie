@@ -11,6 +11,7 @@ use super::flags::LiveFlags;
 use super::int::{access_size, address, gpr, is_high_byte};
 use super::neon;
 use super::translate::{AUX, Emitter, IMM, PRES, PTMP, TAIL, TranslateError, unsupported};
+use super::vex::{HI_DST, HI_SRC};
 
 /// Scratch vector registers (never guest XMM state).
 const TEMP: u32 = 16;
@@ -109,6 +110,15 @@ fn xmm_reg(instr: &Instruction, operand: u32) -> Result<u32, TranslateError> {
     let reg = instr.op_register(operand);
     match reg.number() {
         n @ 0..16 if reg.is_xmm() => Ok(super::translate::alias_xmm(n as u32)),
+        _ => Err(unsupported(instr)),
+    }
+}
+
+/// A vector operand of either width: `ymm<n>` is `xmm<n>` above bits 128..255.
+fn vex_vec_reg(instr: &Instruction, operand: u32) -> Result<u32, TranslateError> {
+    let reg = instr.op_register(operand);
+    match reg.number() {
+        n @ 0..16 if reg.is_xmm() || reg.is_ymm() => Ok(super::translate::alias_xmm(n as u32)),
         _ => Err(unsupported(instr)),
     }
 }
@@ -394,31 +404,8 @@ impl Emitter {
                 let rd = xmm_reg(instr, 0)?;
                 let src = self.ext_vec_op(instr, 1, 16)?;
                 if flags_live.any() {
-                    self.op(asm::vector_and(SCRATCH, rd, src));
-                    self.op(umov(3, AUX, SCRATCH, 0));
-                    self.op(umov(3, IMM, SCRATCH, 1));
-                    self.op(asm::logic(true, Logic::Orr, AUX, AUX, IMM));
-
-                    // `src & !rd` for CF = ((src & !rd) == 0).
-                    self.op(asm::vector_bic(WORK, src, rd));
-                    self.op(umov(3, TAIL, WORK, 0));
-                    self.op(umov(3, IMM, WORK, 1));
-                    self.op(asm::logic(true, Logic::Orr, TAIL, TAIL, IMM));
-
-                    // IMM = 1 iff CF = 1 (stored inverted in C).
-                    self.op(asm::add_sub_imm(true, true, true, ZR, TAIL, 0));
-                    self.op(asm::cset(IMM, Cond::Eq));
-
-                    // Normalize AUX to 0/1 so `ands` sets Z = (AUX == 0) and N = 0, V = 0.
-                    self.op(asm::add_sub_imm(true, true, true, ZR, AUX, 0));
-                    self.op(asm::cset(AUX, Cond::Ne));
-                    self.op(asm::logic(true, Logic::Ands, ZR, AUX, AUX));
-                    self.op(asm::rmif(IMM, 63, 0b0010));
-                    self.op(asm::CFINV);
-                    if self.shadow_live() {
-                        asm::mov_imm(&mut self.code, PRES, 1);
-                        self.op(asm::mov(true, PTMP, ZR));
-                    }
+                    self.ptest_bits(rd, src);
+                    self.ptest_flags();
                 }
             }
             M::Pblendw | M::Blendps | M::Blendpd => {
@@ -617,6 +604,86 @@ impl Emitter {
             }
             _ => return Err(unsupported(instr)),
         }
+        Ok(())
+    }
+
+    /// `AUX` = any bit of `left & right`, `TAIL` = any bit of `right & !left`:
+    /// what `PTEST` decides `ZF` and `CF` from.
+    fn ptest_bits(&mut self, left: u32, right: u32) {
+        self.op(asm::vector_and(SCRATCH, left, right));
+        self.op(umov(3, AUX, SCRATCH, 0));
+        self.op(umov(3, IMM, SCRATCH, 1));
+        self.op(asm::logic(true, Logic::Orr, AUX, AUX, IMM));
+
+        self.op(asm::vector_bic(WORK, right, left));
+        self.op(umov(3, TAIL, WORK, 0));
+        self.op(umov(3, IMM, WORK, 1));
+        self.op(asm::logic(true, Logic::Orr, TAIL, TAIL, IMM));
+    }
+
+    /// `PTEST`'s flags from `AUX` and `TAIL` as [`Self::ptest_bits`] leaves
+    /// them: `ZF` and `CF` from the two folds, everything else clear.
+    fn ptest_flags(&mut self) {
+        // IMM = 1 iff CF = 1 (stored inverted in C).
+        self.op(asm::add_sub_imm(true, true, true, ZR, TAIL, 0));
+        self.op(asm::cset(IMM, Cond::Eq));
+
+        // Normalize AUX to 0/1 so `ands` sets Z = (AUX == 0) and N = 0, V = 0.
+        self.op(asm::add_sub_imm(true, true, true, ZR, AUX, 0));
+        self.op(asm::cset(AUX, Cond::Ne));
+        self.op(asm::logic(true, Logic::Ands, ZR, AUX, AUX));
+        self.op(asm::rmif(IMM, 63, 0b0010));
+        self.op(asm::CFINV);
+        if self.shadow_live() {
+            asm::mov_imm(&mut self.code, PRES, 1);
+            self.op(asm::mov(true, PTMP, ZR));
+        }
+    }
+
+    /// `vptest ymm, ymmm256`: one `ZF` and one `CF` over all 256 bits, so the
+    /// halves are folded together here instead of running the 128-bit `ptest`
+    /// lowering twice, whose second pass would replace the first result.
+    pub(super) fn vptest_wide(
+        &mut self,
+        instr: &Instruction,
+        flags_live: LiveFlags,
+    ) -> Result<(), TranslateError> {
+        let low_of_left = vex_vec_reg(instr, 0)?;
+        // The second operand's two halves first, then the first operand's upper
+        // half: the only access that can fault is done before any arithmetic.
+        let (low_of_right, high_of_right) = if instr.op1_kind() == OpKind::Memory {
+            let low = self.ext_vec_op(instr, 1, 16)?;
+            let mut upper = *instr;
+            super::vex::next_sixteen(&mut upper);
+            self.vector_access(&upper, 16, true, SCRATCH)?;
+            (low, SCRATCH)
+        } else {
+            let right = vex_vec_reg(instr, 1)?;
+            self.ymm_page();
+            self.ymm_slot(true, HI_SRC, right);
+            (right, HI_SRC)
+        };
+        if !flags_live.any() {
+            return Ok(());
+        }
+        self.ymm_page();
+        self.ymm_slot(true, HI_DST, low_of_left);
+        // Each half's `left & right` and `right & !left`, then one fold per
+        // flag. `HI_DST` holds the left upper half until both are done with it.
+        self.op(asm::vector_and(WORK, HI_DST, high_of_right));
+        self.op(asm::vector_bic(HI_SRC, high_of_right, HI_DST));
+        self.op(asm::vector_and(HI_DST, low_of_left, low_of_right));
+        self.op(asm::vector_bic(SCRATCH, low_of_right, low_of_left));
+        self.op(asm::vector_orr(WORK, WORK, HI_DST));
+        self.op(asm::vector_orr(SCRATCH, SCRATCH, HI_SRC));
+
+        self.op(umov(3, AUX, WORK, 0));
+        self.op(umov(3, IMM, WORK, 1));
+        self.op(asm::logic(true, Logic::Orr, AUX, AUX, IMM));
+        self.op(umov(3, TAIL, SCRATCH, 0));
+        self.op(umov(3, IMM, SCRATCH, 1));
+        self.op(asm::logic(true, Logic::Orr, TAIL, TAIL, IMM));
+        self.ptest_flags();
         Ok(())
     }
 }

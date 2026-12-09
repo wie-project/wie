@@ -15,7 +15,10 @@ use super::asm::{self, Logic, Size};
 #[cfg(test)]
 use super::flags::live_shadow_flags;
 use super::flags::{LiveFlags, SHADOW_BIT, analyze_flags, condition};
-use super::{EXIT_ILLEGAL, EXIT_LOOKUP, EXIT_UNSUPPORTED, TABLE_BITS, invalid_access};
+use super::{
+    EXIT_LOOKUP, EXIT_UNSUPPORTED, TABLE_BITS, TRAP_BREAKPOINT, TRAP_ILLEGAL_INSTRUCTION,
+    TRAP_STACK_BUFFER_OVERRUN, invalid_access, trap_exit,
+};
 
 pub(super) const RSP: u32 = 4;
 /// Scratch: effective address, and the operand of every exit.
@@ -606,8 +609,23 @@ impl Emitter {
             Mnemonic::Ret if instr.op_count() == 1 && instr.op0_kind() == OpKind::Immediate16 => {
                 self.ret(u32::from(instr.immediate16()));
             }
-            // Raised where it stands, so the guest's handlers see its address.
-            Mnemonic::Ud2 => self.exit(EXIT_ILLEGAL, instr.ip()),
+            // Traps: raised where they stand, so the guest's handlers see the
+            // faulting address. `int 0x29` is the one that is not a coding
+            // error — it is `__fastfail`, which the CRT's stack-cookie report
+            // and Qt's `qFatal` use to abort the process — so it carries its
+            // own reason and reaches SEH as a stack buffer overrun.
+            Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 => {
+                self.exit(trap_exit(TRAP_ILLEGAL_INSTRUCTION), instr.ip());
+            }
+            Mnemonic::Int3 => self.exit(trap_exit(TRAP_BREAKPOINT), instr.ip()),
+            Mnemonic::Int => {
+                let reason = if instr.immediate8() == 0x29 {
+                    TRAP_STACK_BUFFER_OVERRUN
+                } else {
+                    TRAP_ILLEGAL_INSTRUCTION
+                };
+                self.exit(trap_exit(reason), instr.ip());
+            }
             Mnemonic::Loop
             | Mnemonic::Loope
             | Mnemonic::Loopne
@@ -1119,8 +1137,62 @@ mod tests {
     #[test]
     fn ud2_raises_where_it_stands() {
         let code = unit(&[0x90, 0x0f, 0x0b]);
-        assert!(code.contains(&crate::a64::trap(EXIT_ILLEGAL)));
+        assert!(code.contains(&crate::a64::trap(crate::a64::EXIT_TRAP)));
         assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+    }
+
+    /// The three traps translate to a trap exit instad of the interpreter
+    /// fallback, each with the exception the reference interpreter reports:
+    /// `int 0x29` is `__fastfail` (what Audacity's Qt aborts through), `int3`
+    /// is a breakpoint, and every other `int imm8` is `#UD`.
+    #[test]
+    fn traps_exit_with_the_reference_interpreter_exception() {
+        let cases: [(&str, &[u8], u16); 4] = [
+            ("int 0x29", &[0xcd, 0x29], TRAP_STACK_BUFFER_OVERRUN),
+            ("int3", &[0xcc], TRAP_BREAKPOINT),
+            // `cd 03` is `Mnemonic::Int`, not `Mnemonic::Int3`, which is why
+            // `exec::execute_one` reports it as an illegal instruction too.
+            ("int 3", &[0xcd, 0x03], TRAP_ILLEGAL_INSTRUCTION),
+            ("int 0x2c", &[0xcd, 0x2c], TRAP_ILLEGAL_INSTRUCTION),
+        ];
+        for (name, bytes, reason) in cases {
+            let code = unit(bytes);
+            assert!(
+                code.contains(&crate::a64::trap(trap_exit(reason))),
+                "{name} must trap with reason {reason}"
+            );
+            assert!(
+                !code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)),
+                "{name} must not fall back to the interpreter"
+            );
+        }
+    }
+
+    /// `pop qword [rsp+0xa0]` (`8f /0`): a memory destination takes the value
+    /// off the stack and stores it at an address formed from the *incremented*
+    /// `rsp`. It used to fall back to the interpreter on every hit.
+    #[test]
+    fn pop_to_memory_is_translated() {
+        let code = unit(&[0x8f, 0x84, 0x24, 0xa0, 0x00, 0x00, 0x00, 0xc3]);
+        assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+        // The pop itself is the post-indexed stack load, and the store follows
+        // it, which is what makes the address the popped one.
+        assert!(code.contains(&asm::mem_post(Size::X, true, VALUE, RSP, 8)));
+        let pop = code
+            .iter()
+            .position(|w| *w == asm::mem_post(Size::X, true, VALUE, RSP, 8));
+        let store = code
+            .iter()
+            .position(|w| *w == asm::mem_scaled(Size::X, false, VALUE, RSP, 20));
+        assert!(matches!((pop, store), (Some(pop), Some(store)) if pop < store));
+    }
+
+    /// A 16-bit `pop` has no lowering yet, so it still takes the interpreter:
+    /// the point is that it is refused, not mis-translated.
+    #[test]
+    fn pop_word_to_memory_still_falls_back() {
+        let code = unit(&[0x66, 0x8f, 0x84, 0x24, 0xa0, 0x00, 0x00, 0x00, 0xc3]);
+        assert!(code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
     }
 
     #[test]
@@ -1159,6 +1231,30 @@ mod tests {
         // `cmp eax, eax; jp +0; ret`: `NZCV` has no parity, the record does.
         let code = unit(&[0x39, 0xc0, 0x7a, 0x00, 0xc3]);
         assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+    }
+
+    #[test]
+    fn vptest_of_either_width_is_translated() {
+        // `ret` reads every flag, so a form that lowered nothing would show up
+        // as a missing `CFINV` even before the trap check.
+        for (name, bytes) in [
+            ("vptest ymm0,ymm1", &[0xc4, 0xe2, 0x7d, 0x17, 0xc1][..]),
+            ("vptest ymm0,[rcx]", &[0xc4, 0xe2, 0x7d, 0x17, 0x01]),
+            ("vptest xmm0,xmm1", &[0xc4, 0xe2, 0x79, 0x17, 0xc1]),
+            ("vptest xmm0,[rcx]", &[0xc4, 0xe2, 0x79, 0x17, 0x01]),
+        ] {
+            let code = unit(&[bytes, &[0xc3][..]].concat());
+            assert!(
+                !code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)),
+                "{name} falls back"
+            );
+            // One flag write for the whole instruction, both halves folded.
+            assert_eq!(
+                code.iter().filter(|&&word| word == asm::CFINV).count(),
+                1,
+                "{name} writes the flags more than once"
+            );
+        }
     }
 
     #[test]
@@ -1286,6 +1382,38 @@ mod tests {
         assert!(
             !unit.contains(&asm::pop_pair(LR, VALUE)),
             "post-incrementing `ldp [sp], #16` must not be emitted in {unit:08x?}"
+        );
+    }
+
+    /// Register 31 is `SP` in the `add`/`sub` immediate forms, and `sp` is the
+    /// shadow return stack. A `cmp` whose flags are dead discards its result, and
+    /// naming `ZR` for that discard built `sub wsp, w5, #imm` — a guest compare
+    /// that overwrote the shadow stack and sent every later `ret` through
+    /// garbage. Found as a real fault in `uv_async_send` under VSCodium.
+    #[test]
+    fn a_discarded_compare_against_a_constant_never_writes_sp() {
+        // `cmp ebp, 0x1df; test al, 4; ret`: the `test` overwrites the flags the
+        // `cmp` set, and the `ret` reads the `test`'s, so the `cmp`'s are dead.
+        let small = unit(&[0x81, 0xfd, 0xdf, 0x01, 0x00, 0x00, 0xa8, 0x04, 0xc3]);
+        assert!(!small.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+        assert!(
+            small.contains(&asm::add_sub_imm(false, true, false, AUX, 5, 0x1df)),
+            "no `sub w21, w5, #0x1df` in {small:08x?}"
+        );
+        assert!(
+            !small.contains(&asm::add_sub_imm(false, true, false, asm::ZR, 5, 0x1df)),
+            "`sub wsp, w5, #0x1df` writes the shadow return stack: {small:08x?}"
+        );
+        // The negated fold (`cmp r, -k` as `cmn r, #k`) takes the same path.
+        // `cmp ebp, -1; test al, 4; ret`
+        let negated = unit(&[0x83, 0xfd, 0xff, 0xa8, 0x04, 0xc3]);
+        assert!(
+            !negated.contains(&asm::add_sub_imm(false, false, false, asm::ZR, 5, 1)),
+            "`add wsp, w5, #1` writes the shadow return stack: {negated:08x?}"
+        );
+        assert!(
+            negated.contains(&asm::add_sub_imm(false, false, false, AUX, 5, 1)),
+            "no `add w21, w5, #1` in {negated:08x?}"
         );
     }
 
