@@ -1,13 +1,12 @@
 use super::{
     Context, ERROR_INVALID_PARAMETER, FIXED_PERFORMANCE_FREQUENCY, FLS_OUT_OF_INDEXES, FlsSlot,
     GUEST_OS_BUILD, GUEST_OS_MAJOR, GUEST_OS_MINOR, GUEST_OS_PLATFORM_NT, HandlerContext,
-    LANG_EN_US, OnceLock, PF_CHANNELS_ENABLED, PF_COMPARE_EXCHANGE_DOUBLE,
-    PF_3DNOW_INSTRUCTIONS_AVAILABLE, PF_COMPARE_EXCHANGE128, PF_COMPARE64_EXCHANGE128,
+    LANG_EN_US, OnceLock, PF_3DNOW_INSTRUCTIONS_AVAILABLE, PF_CHANNELS_ENABLED,
+    PF_COMPARE_EXCHANGE_DOUBLE, PF_COMPARE_EXCHANGE128, PF_COMPARE64_EXCHANGE128,
     PF_FASTFAIL_AVAILABLE, PF_FLOATING_POINT_PRECISION_ERRATA, PF_MMX_INSTRUCTIONS_AVAILABLE,
-    PF_NX_ENABLED, PF_PAE_ENABLED, PF_RDWRFSGSBASE_AVAILABLE,
-    PF_RDTSC_INSTRUCTION_AVAILABLE, PF_SSE3_INSTRUCTIONS_AVAILABLE,
-    PF_SSE_DAZ_MODE_AVAILABLE, PF_XMMI_INSTRUCTIONS_AVAILABLE, PF_XMMI64_INSTRUCTIONS_AVAILABLE,
-    PF_XSAVE_ENABLED, Result, TIME_ZONE_ID_INVALID,
+    PF_NX_ENABLED, PF_PAE_ENABLED, PF_RDTSC_INSTRUCTION_AVAILABLE, PF_RDWRFSGSBASE_AVAILABLE,
+    PF_SSE_DAZ_MODE_AVAILABLE, PF_SSE3_INSTRUCTIONS_AVAILABLE, PF_XMMI_INSTRUCTIONS_AVAILABLE,
+    PF_XMMI64_INSTRUCTIONS_AVAILABLE, PF_XSAVE_ENABLED, Result, TIME_ZONE_ID_INVALID,
     TIME_ZONE_ID_UNKNOWN, WinApiHandlerResult, WinApiState, checked_address, low_u32,
     read_guest_ansi_lossy, read_guest_utf16_lossy, ret_bool_true, ret_u64, write_capped_string_a,
     write_capped_string_w, write_guest_u16, write_guest_u32, write_guest_u64,
@@ -319,10 +318,7 @@ pub fn handle_add_vectored_exception_handler(
     if handler == 0 {
         return ctx.finish(0);
     }
-    let handle = state
-        .kernel
-        .vectored_handlers
-        .add(handler, first != 0);
+    let handle = state.kernel.vectored_handlers.add(handler, first != 0);
     ctx.finish(handle)
 }
 /// Handles `KERNEL32.dll!RemoveVectoredExceptionHandler` — TRUE only for a
@@ -785,10 +781,40 @@ pub fn handle_set_thread_error_mode(ctx: &mut HandlerContext<'_>) -> Result<WinA
     state.process.last_error = 0;
     ctx.finish(1)
 }
+/// Handles `KERNEL32.dll!RaiseException`.
+///
+/// An exception no frame handles takes Windows' default path: there is no
+/// debugger and no top-level filter (`SetUnhandledExceptionFilter` records
+/// none), so the process ends with the exception code as its exit code —
+/// Chromium's out-of-memory `RaiseException(0xE0000008, ...)` is one — instead
+/// of the session failing as an unsupported API.
 pub(crate) fn handle_raise_exception(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    crate::seh::dispatch_exception(engine, state)
+    let rcx = ctx.engine.read_rcx()?;
+    let result = crate::seh::dispatch_exception(&mut *ctx.engine, &mut *ctx.state);
+    let Err(error) = result else {
+        return result;
+    };
+    let Some(unhandled) = error.downcast_ref::<crate::seh::NoHandlerFound>() else {
+        return Err(error);
+    };
+    // `dwExceptionCode`, or the code at the head of the `EXCEPTION_RECORD` the
+    // internal throw stubs pass in its place.
+    let code = if rcx > u64::from(u32::MAX) {
+        crate::guest_memory::read_u32(&mut *ctx.engine, rcx).unwrap_or(0)
+    } else {
+        low_u32(rcx, "RaiseException")?
+    };
+    let frames: Vec<String> = crate::seh::guest_backtrace(&mut *ctx.engine, ctx.state, 16)
+        .iter()
+        .map(|(rip, _)| format!("{rip:#x}"))
+        .collect();
+    tracing::error!(
+        code = format_args!("{code:#x}"),
+        throw_rip = format_args!("{:#x}", unhandled.throw_rip),
+        backtrace = %frames.join(" <- "),
+        "unhandled exception: the process exits with its code"
+    );
+    crate::clr::bridge::exit_process(ctx, code)
 }
 /// Win64 `CONTEXT64` layout offsets written by `RtlCaptureContext` (winnt.h).
 const CONTEXT64_SIZE: usize = 0x200;
@@ -1409,19 +1435,17 @@ mod tests {
     fn processor_features_track_the_cpuid_set() {
         let mut engine = test_engine();
         let mut state = test_state();
-        let ask = |engine: &mut wie_cpu::IcedCpu,
-                   state: &mut crate::WinApiState,
-                   feature: u32|
-         -> u64 {
-            engine.write_rcx(u64::from(feature)).ok();
-            handle_is_processor_feature_present(&mut HandlerContext::new(
-                engine,
-                test_environment(),
-                state,
-            ))
-            .expect("IsProcessorFeaturePresent")
-            .return_value
-        };
+        let ask =
+            |engine: &mut wie_cpu::IcedCpu, state: &mut crate::WinApiState, feature: u32| -> u64 {
+                engine.write_rcx(u64::from(feature)).ok();
+                handle_is_processor_feature_present(&mut HandlerContext::new(
+                    engine,
+                    test_environment(),
+                    state,
+                ))
+                .expect("IsProcessorFeaturePresent")
+                .return_value
+            };
 
         // Present on the emulated CPU.
         for (feature, name) in [
@@ -1518,7 +1542,9 @@ mod tests {
         assert_eq!(u64::from_le_bytes(slot), VALUE_A);
 
         // Out of range: NULL and FALSE, as Windows documents.
-        engine.write_rcx(wie_cpu::guest_layout::TEB_FLS_SLOT_COUNT).ok();
+        engine
+            .write_rcx(wie_cpu::guest_layout::TEB_FLS_SLOT_COUNT)
+            .ok();
         let out_of_range = handle_fls_get_value(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
@@ -1526,7 +1552,9 @@ mod tests {
         ))
         .expect("FlsGetValue out of range");
         assert_eq!(out_of_range.return_value, 0);
-        engine.write_rcx(wie_cpu::guest_layout::TEB_FLS_SLOT_COUNT).ok();
+        engine
+            .write_rcx(wie_cpu::guest_layout::TEB_FLS_SLOT_COUNT)
+            .ok();
         engine.write_rdx(VALUE_A).ok();
         let out_of_range_set = handle_fls_set_value(&mut HandlerContext::new(
             &mut engine,

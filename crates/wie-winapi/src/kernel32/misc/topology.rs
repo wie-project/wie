@@ -11,9 +11,7 @@
 //! guest-facing layout is `winnt.h`'s, and the offsets are asserted in the
 //! module's tests against the SDK documentation.
 
-use super::{
-    Context, ERROR_INVALID_PARAMETER, HandlerContext, Result, low_u32,
-};
+use super::{Context, ERROR_INVALID_PARAMETER, HandlerContext, Result, low_u32};
 use crate::guest_memory::{read_u32, write_u32};
 use crate::kernel32::{ERROR_INSUFFICIENT_BUFFER, WinApiHandlerResult};
 
@@ -209,6 +207,74 @@ pub fn handle_get_logical_processor_information_ex(
     ctx.finish(1)
 }
 
+/// Size of one legacy `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` on x64:
+/// `ULONG_PTR ProcessorMask`, `Relationship`, 4 pad bytes, then a 16-byte
+/// union (`ULONGLONG Reserved[2]` sets its size and 8-byte alignment).
+const LEGACY_RECORD_SIZE: usize = 32;
+
+/// The legacy record set: core, the caches, package, NUMA node. Fixed-size
+/// records carry no group data, so `RelationGroup` has no legacy form.
+fn legacy_topology_records() -> Vec<u8> {
+    fn push(out: &mut Vec<u8>, relationship: u32, union: &[u8]) {
+        let start = out.len();
+        out.extend_from_slice(&PROCESSOR_MASK.to_le_bytes());
+        out.extend_from_slice(&relationship.to_le_bytes());
+        out.extend_from_slice(&[0_u8; 4]);
+        out.extend_from_slice(union);
+        out.resize(start + LEGACY_RECORD_SIZE, 0);
+    }
+    let mut out = Vec::new();
+    // `ProcessorCore.Flags` = 0: no SMT sibling.
+    push(&mut out, RELATION_PROCESSOR_CORE, &[0]);
+    for (level, associativity, line_size, cache_size, cache_type) in CACHES {
+        // `CACHE_DESCRIPTOR`: Level, Associativity, LineSize, Size, Type.
+        let mut cache = vec![level, associativity];
+        cache.extend_from_slice(&line_size.to_le_bytes());
+        cache.extend_from_slice(&cache_size.to_le_bytes());
+        cache.extend_from_slice(&cache_type.to_le_bytes());
+        push(&mut out, RELATION_CACHE, &cache);
+    }
+    push(&mut out, RELATION_PROCESSOR_PACKAGE, &[]);
+    // `NumaNode.NodeNumber` = 0.
+    push(&mut out, RELATION_NUMA_NODE, &0_u32.to_le_bytes());
+    out
+}
+
+/// Handles `KERNEL32.dll!GetLogicalProcessorInformation`: the fixed-record
+/// form of [`handle_get_logical_processor_information_ex`], with the same size
+/// query (`ERROR_INSUFFICIENT_BUFFER` and the required length when `Buffer` is
+/// `NULL` or short).
+pub fn handle_get_logical_processor_information(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// The API name, used only in error contexts.
+    const API: &str = "GetLogicalProcessorInformation";
+
+    let engine = &mut *ctx.engine;
+    let buffer_va = engine.read_rcx()?;
+    let returned_length_va = engine.read_rdx()?;
+    if returned_length_va == 0 {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let records = legacy_topology_records();
+    let required = u32::try_from(records.len()).context("record buffer exceeds a u32 length")?;
+    let capacity = read_u32(engine, returned_length_va).context(API)?;
+    if buffer_va == 0 || capacity < required {
+        write_u32(engine, returned_length_va, required).context(API)?;
+        ctx.last_error()
+            .set_process_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return ctx.finish(0);
+    }
+    engine
+        .mem_write(buffer_va, &records)
+        .with_context(|| format!("{API} failed to write Buffer"))?;
+    write_u32(engine, returned_length_va, required).context(API)?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +347,47 @@ mod tests {
             .mem_read(LENGTH_VA, &mut length)
             .expect("read ReturnedLength");
         (result.return_value, u32::from_le_bytes(length))
+    }
+
+    /// Legacy records are 32 bytes each — core, four caches, package, NUMA —
+    /// and a short buffer is the size query.
+    #[test]
+    fn legacy_records_answer_the_size_query_then_fill() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let mut run = |engine: &mut wie_cpu::IcedCpu, buffer_va: u64, capacity: u32| {
+            engine
+                .mem_write(LENGTH_VA, &capacity.to_le_bytes())
+                .expect("seed ReturnedLength");
+            engine.write_rcx(buffer_va).ok();
+            engine.write_rdx(LENGTH_VA).ok();
+            let result = handle_get_logical_processor_information(&mut HandlerContext::new(
+                engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("GetLogicalProcessorInformation handler");
+            let mut length = [0_u8; 4];
+            engine
+                .mem_read(LENGTH_VA, &mut length)
+                .expect("read length");
+            (result.return_value, u32::from_le_bytes(length))
+        };
+        assert_eq!(run(&mut engine, 0, 0), (0, 7 * 32), "size query");
+        assert_eq!(run(&mut engine, BUFFER_VA, 7 * 32), (1, 7 * 32), "filled");
+        let mut records = vec![0_u8; 7 * 32];
+        engine
+            .mem_read(BUFFER_VA, &mut records)
+            .expect("read records");
+        assert_eq!(u64_at(&records, 0), 1, "ProcessorMask");
+        assert_eq!(u32_at(&records, 8), RELATION_PROCESSOR_CORE);
+        assert_eq!(u32_at(&records, 32 + 8), RELATION_CACHE);
+        assert_eq!(records.get(32 + 16).copied(), Some(1), "Cache.Level");
+        assert_eq!(u16_at(&records, 32 + 18), 64, "Cache.LineSize");
+        assert_eq!(u32_at(&records, 32 + 20), 32 * 1024, "Cache.Size");
+        assert_eq!(u32_at(&records, 32 + 24), CACHE_INSTRUCTION, "Cache.Type");
+        assert_eq!(u32_at(&records, 5 * 32 + 8), RELATION_PROCESSOR_PACKAGE);
+        assert_eq!(u32_at(&records, 6 * 32 + 8), RELATION_NUMA_NODE);
     }
 
     /// The `PROCESSOR_RELATIONSHIP` record is 48 bytes, with `GroupCount = 1`

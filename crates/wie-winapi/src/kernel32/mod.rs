@@ -513,6 +513,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getprocessaffinitymask",
     "getprocessid",
     "getprocesstimes",
+    "getlogicalprocessorinformation",
     "getlogicalprocessorinformationex",
     "getshortpathnamea",
     "getshortpathnamew",
@@ -988,6 +989,9 @@ pub fn dispatch_kernel32_extra(
         "setfileapistooem" => Ok(Some(handle_set_file_apis_to_oem(ctx)?)),
         "queryperformancefrequency" => Ok(Some(handle_query_performance_frequency(ctx)?)),
         "getsysteminfo" => Ok(Some(handle_get_system_info(ctx)?)),
+        "getlogicalprocessorinformation" => {
+            Ok(Some(handle_get_logical_processor_information(ctx)?))
+        }
         "getlogicalprocessorinformationex" => {
             Ok(Some(handle_get_logical_processor_information_ex(ctx)?))
         }
