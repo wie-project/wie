@@ -501,3 +501,188 @@ pub(super) fn compute_shader() -> Vec<u8> {
     ];
     container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
 }
+
+const KIND_OUTPUT_CONTROL_POINT_ID: u32 = 22;
+const KIND_INPUT_CONTROL_POINT: u32 = 25;
+const KIND_DOMAIN_POINT: u32 = 28;
+
+fn control_point_input(point: u32, register: u32, mask: u8) -> Vec<u32> {
+    vec![masked(KIND_INPUT_CONTROL_POINT, mask, 2), point, register]
+}
+
+fn control_point_input_relative(register: u32, mask: u8) -> Vec<u32> {
+    // `vicp[r0.x][register]`: dim0 = relative (repr 1), dim1 = immediate (repr 0).
+    let mask_field = u32::from(mask & 0xF) << 4;
+    let token = 2 | mask_field | (KIND_INPUT_CONTROL_POINT << 12) | (2 << 20) | (1 << 22);
+    let mut out = vec![token];
+    out.extend(temp_swizzled(0, [0, 0, 0, 0]));
+    out.push(register);
+    out
+}
+
+fn domain_point_swizzled(lanes: [u8; LANES]) -> Vec<u32> {
+    vec![swizzled(KIND_DOMAIN_POINT, lanes, 0)]
+}
+
+fn dcl_output_siv(register: u32, mask: u8, sb_name: u32) -> Vec<u32> {
+    let mut op = output(register, mask);
+    op.push(sb_name);
+    let length = 1 + u32::try_from(op.len()).unwrap_or(0);
+    let mut out = vec![opcode(103, length, 0)];
+    out.append(&mut op);
+    out
+}
+
+/// A SM5 triangle hull shader using real `D3D10_SB_NAME` encodings in
+/// `dcl_output_siv` (17..=20 for `finalTri*EdgeTessFactor` and
+/// `finalTriInsideTessFactor`).
+///
+/// When `with_control_point_phase` is true, includes an explicit
+/// `hs_control_point_phase` and splits the edge/inside factors across two
+/// `hs_fork_phase` blocks to verify multi-phase non-clobbering writes.
+pub(super) fn tri_hull_shader(
+    edge_factor: f32,
+    inside_factor: f32,
+    with_control_point_phase: bool,
+) -> Vec<u8> {
+    let f_edge = [edge_factor.to_bits(); 4];
+    let f_inside = [inside_factor.to_bits(); 4];
+    let mut tokens: Vec<Vec<u32>> = vec![
+        // `hs_decls`
+        vec![opcode(113, 1, 0)],
+        // `dcl_input_control_point_count 3`
+        vec![opcode(147, 1, 3 << 11)],
+        // `dcl_output_control_point_count 3`
+        vec![opcode(148, 1, 3 << 11)],
+        // `dcl_tessellator_domain domain_tri` (2)
+        vec![opcode(149, 1, 2 << 11)],
+        // `dcl_tessellator_partitioning partitioning_integer` (1)
+        vec![opcode(150, 1, 1 << 11)],
+        // `dcl_tessellator_output_primitive output_triangle_cw` (3)
+        vec![opcode(151, 1, 3 << 11)],
+        // `dcl_hs_max_tessfactor 64.0`
+        vec![opcode(152, 2, 0), 64.0_f32.to_bits()],
+    ];
+    if with_control_point_phase {
+        tokens.extend(vec![
+            // `hs_control_point_phase`
+            vec![opcode(114, 1, 0)],
+            vec![opcode(104, 1, 1 << 11)],
+            declaration(95, &[system_value(KIND_OUTPUT_CONTROL_POINT_ID)], 0),
+            declaration(95, &[control_point_input(3, 0, 0xF)], 0),
+            declaration(101, &[output(0, 0xF)], 0),
+            // `mov r0.x, vOutputControlPointID`
+            declaration(
+                54,
+                &[
+                    vec![masked(KIND_TEMP, 0x1, 1), 0],
+                    system_value(KIND_OUTPUT_CONTROL_POINT_ID),
+                ],
+                0,
+            ),
+            // `mov o0.xyzw, vicp[r0.x][0].xyzw`
+            declaration(
+                54,
+                &[output(0, 0xF), control_point_input_relative(0, 0xF)],
+                0,
+            ),
+            vec![opcode(62, 1, 0)],
+        ]);
+    }
+    // `hs_fork_phase` 0: edge factors o0.x, o1.x, o2.x
+    tokens.extend(vec![
+        vec![opcode(115, 1, 0)],
+        dcl_output_siv(0, 0x1, 17),
+        dcl_output_siv(1, 0x1, 18),
+        dcl_output_siv(2, 0x1, 19),
+        declaration(54, &[output(0, 0x1), immediate(f_edge)], 0),
+        declaration(54, &[output(1, 0x1), immediate(f_edge)], 0),
+        declaration(54, &[output(2, 0x1), immediate(f_edge)], 0),
+    ]);
+    if with_control_point_phase {
+        // Close fork phase 0 and write inside factor in a second fork phase.
+        tokens.push(vec![opcode(62, 1, 0)]);
+        tokens.push(vec![opcode(115, 1, 0)]);
+    }
+    tokens.extend(vec![
+        dcl_output_siv(3, 0x1, 20),
+        declaration(54, &[output(3, 0x1), immediate(f_inside)], 0),
+        vec![opcode(62, 1, 0)],
+    ]);
+    let position_sig = signature(&[Element {
+        semantic: "SV_POSITION",
+        index: 0,
+        system_value: 1,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", position_sig.clone()),
+        (b"OSGN", position_sig),
+        (b"SHEX", program(version(3, 5, 0), &tokens)),
+    ])
+}
+
+/// A SM5 triangle domain shader: barycentric interpolation of `vicp[0..3][0]`
+/// weighted by `vDomain.xyz`.
+pub(super) fn tri_domain_shader() -> Vec<u8> {
+    let tokens = vec![
+        // `dcl_input_control_point_count 3`
+        vec![opcode(147, 1, 3 << 11)],
+        // `dcl_tessellator_domain domain_tri` (2)
+        vec![opcode(149, 1, 2 << 11)],
+        // `dcl_temps 1`
+        vec![opcode(104, 1, 1 << 11)],
+        // `dcl_input vDomain.xyz`
+        declaration(95, &[vec![masked(KIND_DOMAIN_POINT, 0x7, 0)]], 0),
+        // `dcl_input vicp[3][0].xyzw`
+        declaration(95, &[control_point_input(3, 0, 0xF)], 0),
+        // `dcl_output_siv o0.xyzw, position` (1)
+        dcl_output_siv(0, 0xF, 1),
+        // `mul r0.xyzw, vicp[0][0].xyzw, vDomain.xxxx`
+        declaration(
+            56,
+            &[
+                temp(0),
+                control_point_input(0, 0, 0xF),
+                domain_point_swizzled([0, 0, 0, 0]),
+            ],
+            0,
+        ),
+        // `mad r0.xyzw, vicp[1][0].xyzw, vDomain.yyyy, r0.xyzw`
+        declaration(
+            50,
+            &[
+                temp(0),
+                control_point_input(1, 0, 0xF),
+                domain_point_swizzled([1, 1, 1, 1]),
+                temp(0),
+            ],
+            0,
+        ),
+        // `mad o0.xyzw, vicp[2][0].xyzw, vDomain.zzzz, r0.xyzw`
+        declaration(
+            50,
+            &[
+                output(0, 0xF),
+                control_point_input(2, 0, 0xF),
+                domain_point_swizzled([2, 2, 2, 2]),
+                temp(0),
+            ],
+            0,
+        ),
+        vec![opcode(62, 1, 0)],
+    ];
+    let position_sig = signature(&[Element {
+        semantic: "SV_POSITION",
+        index: 0,
+        system_value: 1,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", position_sig.clone()),
+        (b"OSGN", position_sig),
+        (b"SHEX", program(version(4, 5, 0), &tokens)),
+    ])
+}

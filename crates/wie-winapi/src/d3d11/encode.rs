@@ -116,6 +116,22 @@ impl Renderer {
                     self.clear_depth(&mut pass, command_buffer, *view, *depth, *stencil, state)?;
                 }
                 Command::Draw { bindings, args } => {
+                    if bindings.hull.shader.is_some() {
+                        // A tessellated draw is its pre-pass and the pass-through
+                        // draw that consumes it; `warm` built the buffers, and an
+                        // absent pre-pass is a refusal it already logged.
+                        if let Some(draw) = self.tessellations.get(index).and_then(Option::as_ref) {
+                            self.draw_tessellation(
+                                &mut pass,
+                                command_buffer,
+                                draw,
+                                bindings,
+                                state,
+                                &mut presentation,
+                            )?;
+                        }
+                        continue;
+                    }
                     if bindings.geometry.shader.is_some() {
                         // A geometry draw is its pre-pass and the pass-through
                         // draw that consumes it; `warm` built the buffers, and
@@ -147,7 +163,7 @@ impl Renderer {
                     offset,
                     indexed,
                 } => {
-                    if bindings.geometry.shader.is_some() {
+                    if bindings.geometry.shader.is_some() || bindings.hull.shader.is_some() {
                         // Refused in `warm`, which logged the reason: an indirect
                         // draw's primitive count is the buffer's, not the CPU's.
                         continue;

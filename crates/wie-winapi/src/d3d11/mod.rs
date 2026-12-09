@@ -71,6 +71,7 @@ mod geometry;
 mod render;
 mod resources;
 pub(crate) mod state;
+mod tessellation;
 
 #[cfg(test)]
 mod test_blob;

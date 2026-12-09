@@ -59,6 +59,7 @@ use super::formats::{
 };
 use super::geometry::{GeometryDraw, GeometryKernels, GeometryKey};
 use super::state::{Bindings, Command, D3d11State, ResourceKind, SamplerDesc, StateDesc};
+use super::tessellation::{HullKernels, TessellationDraw, TessellationKey};
 use crate::gpu::{GpuDevice, stats};
 
 /// Vertex attribute indices Metal addresses: `0..=30`.
@@ -110,6 +111,7 @@ impl std::fmt::Debug for Renderer {
             .field("buffers", &self.buffers.len())
             .field("textures", &self.textures.len())
             .field("geometry", &self.geometry_plans.len())
+            .field("tessellation", &self.tessellation_plans.len())
             .finish_non_exhaustive()
     }
 }
@@ -135,6 +137,21 @@ pub(crate) struct Renderer {
     /// The pre-pass of each command in the current submission, indexed by its
     /// position in the list.
     pub(crate) prepasses: Vec<Option<GeometryDraw>>,
+    /// The lowered halves of each tessellation pre-pass: the control-point half,
+    /// keyed by the bucket its control points need, and the domain half, keyed by
+    /// the bucket its tessellated vertices need.
+    pub(crate) tessellation_plans: HashMap<TessellationKey, crate::gpu::shader::hull::HullPrefix>,
+    pub(crate) tessellation_domain_plans:
+        HashMap<TessellationKey, crate::gpu::shader::hull::DomainStage>,
+    /// The compute kernels of each half.
+    pub(crate) tessellation_kernels: HashMap<TessellationKey, HullKernels>,
+    pub(crate) tessellation_compute: HashMap<TessellationKey, ComputePipeline>,
+    /// The pipeline each tessellated draw's pass-through stage draws with.
+    pub(crate) tessellation_render: HashMap<PipelineKey, RenderPipelineState>,
+    /// Which tessellation refusals have already been logged.
+    pub(crate) tessellation_refusals: HashSet<&'static str>,
+    /// The tessellation pre-pass of each command in the current submission.
+    pub(crate) tessellations: Vec<Option<TessellationDraw>>,
     /// A 1×1 opaque white texture and a 16-byte zero buffer, bound where the
     /// guest left a slot empty: Metal requires every argument a shader declares
     /// to be bound, and D3D's answer for an unbound one is a zero read.
@@ -208,6 +225,13 @@ impl Renderer {
             geometry_render: HashMap::new(),
             geometry_refusals: HashSet::new(),
             prepasses: Vec::new(),
+            tessellation_plans: HashMap::new(),
+            tessellation_domain_plans: HashMap::new(),
+            tessellation_kernels: HashMap::new(),
+            tessellation_compute: HashMap::new(),
+            tessellation_render: HashMap::new(),
+            tessellation_refusals: HashSet::new(),
+            tessellations: Vec::new(),
             white: Arc::new(white),
             zero: Arc::new(zero),
             default_sampler,
@@ -268,8 +292,23 @@ impl Renderer {
         // the last draw's rows.
         self.prepasses.clear();
         self.prepasses.resize_with(commands.len(), || None);
+        self.tessellations.clear();
+        self.tessellations.resize_with(commands.len(), || None);
         for (index, command) in commands.iter().enumerate() {
             match command {
+                Command::Draw { bindings, args } if bindings.hull.shader.is_some() => {
+                    self.upload_bindings(bindings, state)?;
+                    self.warm_states(bindings, state);
+                    let prepass = self.warm_tessellation(bindings, *args, state);
+                    if let Some(prepass) = prepass {
+                        self.tessellations[index] = Some(prepass);
+                    }
+                }
+                Command::DrawIndirect { bindings, .. } if bindings.hull.shader.is_some() => {
+                    // An indirect draw's patch count lives in a buffer the CPU
+                    // does not read, so a pre-pass cannot be sized for it.
+                    self.refuse_once("tess-indirect", "an indirect draw through a hull shader");
+                }
                 Command::Draw { bindings, args } if bindings.geometry.shader.is_some() => {
                     self.upload_bindings(bindings, state)?;
                     self.warm_states(bindings, state);
