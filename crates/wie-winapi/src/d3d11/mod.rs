@@ -9,6 +9,7 @@
 //! | [`state`] | the live objects: resources with their CPU mirror, views, shaders, pipeline states, queries, devices and contexts |
 //! | [`device`] | `D3D11CreateDevice*` and the `ID3D11Device` slots, including `Create*Shader` (DXBC → MSL) |
 //! | [`context`] | `ID3D11DeviceContext` / `ID3D11CommandList`: bindings, draws, dispatch, `Map`/`Unmap`, copies, queries |
+//! | [`geometry`] | the geometry pre-pass: the vertex/geometry pair as two compute kernels, and the buffers they expand into |
 //! | [`render`] | the GPU replay: pipeline caches and the two-phase submit |
 //! | [`encode`] | the encoder half of the replay: passes, draws, dispatches, blits |
 //! | [`formats`] | the D3D → Metal enumerations both halves of the replay share |
@@ -37,9 +38,15 @@
 //!
 //! # Deliberate limits
 //!
-//! * Geometry, hull and domain shaders are created and can be bound, but macOS
-//!   Metal has no tessellation: the front end refuses their bytecode, so a draw
-//!   through one is a no-op and the refusal is logged once.
+//! * A geometry shader is emulated rather than refused: [`geometry`] lowers the
+//!   vertex/geometry pair into two compute kernels that expand the primitive
+//!   stream into buffers, and the draw that follows renders them through a
+//!   pass-through vertex stage. What the emulation cannot express — a second
+//!   output stream, a geometry shader with its own UAVs, a strip or instanced
+//!   input, an indirect draw — is refused by name and the draw is a no-op.
+//! * Hull and domain shaders are created and can be bound, but macOS Metal has
+//!   no tessellation: the front end refuses their bytecode, so a draw through one
+//!   is a no-op and the refusal is logged once.
 //! * MSAA is modelled as a real Metal multisampled attachment: a texture whose
 //!   `SampleDesc.Count` is 2, 4 or 8 is created as `MTLTextureType2DMultisample`
 //!   with private storage, and `ResolveSubresource` both averages the samples into
@@ -60,6 +67,7 @@ mod context;
 mod device;
 mod encode;
 mod formats;
+mod geometry;
 mod render;
 mod resources;
 pub(crate) mod state;
