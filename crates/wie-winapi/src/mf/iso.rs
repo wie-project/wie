@@ -60,9 +60,14 @@ pub(super) struct IsoVideoTrack {
     pub height: u16,
     /// The sample entry's fourcc: `avc1`, `avc3`, `hvc1`, `vp09`, `av01`, …
     pub codec: [u8; 4],
-    /// The `AVCDecoderConfigurationRecord` from `avcC`; empty when the sample
-    /// entry has none, which is how a non-H.264 track announces itself.
-    pub avcc: Vec<u8>,
+    /// The codec's configuration record — the `AVCDecoderConfigurationRecord`
+    /// from `avcC`, the `HEVCDecoderConfigurationRecord` from `hvcC` — and empty
+    /// when the sample entry carries none.
+    ///
+    /// One field for both because it is one concept: the parameter sets a
+    /// decoder needs before the first sample. An empty record is how a track
+    /// states that it carries its configuration in-band.
+    pub extradata: Vec<u8>,
     /// Ticks per second for `dts`, `duration` and `pts`.
     pub timescale: u32,
     /// The track's samples in decode order.
@@ -243,7 +248,7 @@ fn parse_trak(bytes: &[u8], trak: &IsoBox) -> Option<IsoVideoTrack> {
         width,
         height,
         codec: entry.codec,
-        avcc: entry.avcc,
+        extradata: entry.extradata,
         timescale,
         samples,
     })
@@ -283,7 +288,7 @@ struct SampleEntry {
     codec: [u8; 4],
     width: u16,
     height: u16,
-    avcc: Vec<u8>,
+    extradata: Vec<u8>,
 }
 
 fn parse_stsd(payload: &[u8]) -> Option<SampleEntry> {
@@ -303,16 +308,18 @@ fn parse_stsd(payload: &[u8]) -> Option<SampleEntry> {
     // data reference index and the twelve pre_defined/reserved bytes.
     let width = read_be_u16(entry, 32)?;
     let height = read_be_u16(entry, 34)?;
-    let avcc = children(entry, 86.min(entry.len()), entry.len())
+    // The first of `avcC` (H.264) or `hvcC` (HEVC): whichever the sample entry
+    // names itself with, it is the one that carries this track's parameter sets.
+    let extradata = children(entry, 86.min(entry.len()), entry.len())
         .iter()
-        .find(|child| &child.kind == b"avcC")
+        .find(|child| &child.kind == b"avcC" || &child.kind == b"hvcC")
         .map(|child| body(entry, child).to_vec())
         .unwrap_or_default();
     Some(SampleEntry {
         codec,
         width,
         height,
-        avcc,
+        extradata,
     })
 }
 
@@ -759,7 +766,7 @@ mod tests {
         assert_eq!(track.codec, *b"avc1");
         assert_eq!((track.width, track.height), (16, 16));
         assert_eq!(track.timescale, 30_000);
-        assert_eq!(track.avcc, avcc());
+        assert_eq!(track.extradata, avcc());
         assert_eq!(track.samples.len(), 3);
 
         // The sample table is a real index: each sample is six bytes of the
@@ -774,6 +781,33 @@ mod tests {
         assert_eq!(second.dts, 1_000);
         assert_eq!(track.pts_100ns(second), 333_333);
         assert_eq!(second.offset, first.offset + 6);
+    }
+
+    /// Rename every occurrence of `from` to `to` in a built container.
+    ///
+    /// Every one: the fixture lists `avc1` as a compatible brand in `ftyp` as
+    /// well as naming its sample entry that, and a partial rename would leave the
+    /// two disagreeing.
+    fn rename(bytes: &mut [u8], from: [u8; 4], to: [u8; 4]) {
+        while let Some(index) = bytes.windows(4).position(|window| window == from) {
+            bytes[index..index + 4].copy_from_slice(&to);
+        }
+    }
+
+    #[test]
+    fn an_hevc_sample_entry_hands_over_its_hvc_c_record() {
+        // The same fixture, renamed: `hvc1` is as long as `avc1` and `hvcC` as
+        // long as `avcC`, so the container stays valid and only the codec's
+        // name changes.
+        let mut bytes = mp4_avc1(&[sample(1)], &avcc(), 16, 16);
+        rename(&mut bytes, *b"avc1", *b"hvc1");
+        rename(&mut bytes, *b"avcC", *b"hvcC");
+
+        let track = open(&bytes).expect("the fixture is a visual track");
+        assert_eq!(track.codec, *b"hvc1");
+        // HEVC's parameter sets are the configuration record too: one field
+        // carries whichever the sample entry names itself with.
+        assert_eq!(track.extradata, avcc());
     }
 
     #[test]
