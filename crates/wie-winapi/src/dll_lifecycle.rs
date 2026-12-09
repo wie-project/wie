@@ -59,7 +59,7 @@ const PTHREAD_FINISH_OP: &str = "__wie_dll_pthread_finish";
 /// The request this wait raises ends a peer's quantum at the engine's next
 /// checkpoint — `wie_cpu::STOP_POLL_INSNS` instructions, milliseconds even on the
 /// debug dispatcher — so the bound only covers a thread that never reaches one
-/// (a native self-loop the JIT does not return from).
+/// (a native self-loop that makes no guest progress).
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Offsets from the frame base.

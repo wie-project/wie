@@ -1348,7 +1348,7 @@ const MAX_FUNCTION_TABLE_ENTRIES: u32 = 65_536;
 ///
 /// `BOOLEAN RtlAddFunctionTable(PRUNTIME_FUNCTION FunctionTable,
 /// DWORD NumberOfEntries, DWORD64 BaseAddress)` registers unwind data built at
-/// run time — JIT'd code has no `.pdata`. The table is filed under
+/// run time — such code has no `.pdata`. The table is filed under
 /// `BaseAddress`, which the lookups then treat exactly like an image base: the
 /// entry fields are RVAs off it, as the `.pdata` ones are off a module base.
 pub fn handle_rtl_add_function_table(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

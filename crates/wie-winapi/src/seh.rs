@@ -1050,8 +1050,9 @@ pub fn guest_backtrace(
         }
         frame = unwound.ctx;
         frames.push((frame.rip, frame.rsp));
-        // Past the faulting frame, code without unwind info (JIT output) is
-        // not a leaf: guessing would print stack words as frames.
+        // Past the faulting frame, code without unwind info (hand-written or
+        // generated stubs) is not a leaf: guessing would print stack words as
+        // frames.
         if exception::lookup_function_entry(&state.kernel.sync, frame.rip).is_none() {
             break;
         }

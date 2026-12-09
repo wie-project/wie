@@ -9,7 +9,7 @@
 //! largest consumer of guest time in the DOOM Retro workload
 //! (`docs/architecture/scaled-blit-block-attribution.md`: block `0x1800d8fb0`,
 //! 54.1 % of guest time, 174 host instructions per 8 guest instructions), so
-//! serving it moves the whole render phase off the JIT.
+//! serving it moves the whole render phase off per-instruction interpretation.
 //!
 //! # Faithful to `src/video/SDL_stretch.c` (2.32.10)
 //!

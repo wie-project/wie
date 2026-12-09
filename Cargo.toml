@@ -37,14 +37,12 @@ serde = { version = "1.0", features = ["derive"] }
 goblin = "0.9"
 
 ahash = "0.8"
-papaya = "0.2"
 
 clap = { version = "4.5", features = ["derive"] }
 
-criterion = "0.5"
-
 [workspace.lints.rust]
-# `deny` (not `forbid`) so wie-cpu can allow unsafe for Cranelift JIT entry points.
+# `deny` (not `forbid`) so wie-cpu can allow unsafe for its VM and guest-memory
+# internals.
 unsafe_code = "deny"
 missing_docs = "allow"
 unused_extern_crates = "deny"
@@ -76,10 +74,9 @@ rust_2021_prelude_collisions = "deny"
 # 11-line `[workspace.lints.rust]` block above would have to be copied into it.
 #
 # The panic-family lints (`unwrap_used`, `expect_used`, `panic`) do not fit that
-# constraint yet: `wie-cpu` measures 16/27/20 sites (39 under `src/jit/**`, 24 in
-# `benches/jit_hot_paths.rs`), and `--all-targets` compiles the bench too. They
-# are therefore denied per crate, in source, where each crate can own its
-# exception — `#![cfg_attr(not(test), deny(...))]` at the top of `wie-pe`,
+# constraint yet: `wie-cpu` measures 16/27/20 sites. They are therefore denied
+# per crate, in source, where each crate can own its exception —
+# `#![cfg_attr(not(test), deny(...))]` at the top of `wie-pe`,
 # `wie-winapi`, `wie-runtime` and `wie-cli`'s `lib.rs`.
 # `indexing_slicing` is denied the same way in `wie-pe` and `wie-cli`,
 # `as_conversions` in `wie-pe` only. CLAUDE.md's lint-policy section carries the
@@ -106,10 +103,9 @@ print_stdout = "deny"
 #
 # `cargo test` / `cargo nextest run` use the `dev` profile. Before this block
 # existed, cargo's *defaults* applied to every crate in the graph, so
-# Cranelift, iced-x86, naga, winit AND all of our own guest
-# emulation, JIT lowering and software rasterization compiled at
-# `opt-level=0`. The test suites then spent their wall clock inside the
-# emulator machinery — JIT block compilation, iced decode, guest memory
+# iced-x86, naga, winit AND all of our own guest emulation and software
+# rasterization compiled at `opt-level=0`. The test suites then spent their
+# wall clock inside the emulator machinery — iced decode, guest memory
 # translation — instead of inside the assertions under test. Splitting the
 # profile fixes that: third-party code (which nobody is debugging, and which
 # is written to be fast) gets optimized, while the five workspace crates keep
@@ -135,7 +131,7 @@ print_stdout = "deny"
 # Intentionally empty. Listing nothing here is what keeps the workspace
 # crates at opt-level=0 with debug-assertions/overflow-checks enabled.
 [profile.dev.package."*"]
-# opt-level 2, not 3. For a dep tree this size (Cranelift + naga) the
+# opt-level 2, not 3. For a dep tree this size (naga + winit) the
 # 2-vs-3 delta is small — LLVM's last big wins are mostly inlining-driven and
 # opt-level=2 already inlines across crates — while 3 roughly doubles
 # dep rebuild time, and dep rebuild time is what developers pay on every
