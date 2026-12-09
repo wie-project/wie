@@ -17,3 +17,61 @@ workspace = true
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSString"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat"] }
+
+# Core Foundation: the dictionary handoff to VideoToolbox (`src/video.rs`) is a
+# CFDictionary of format-description extensions and pixel-buffer attributes, and
+# every scalar in it is a CFNumber. Only those three types plus CFData are
+# requested; `default-features = false` keeps AppKit and the string formatters
+# out of the build.
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+# CoreMedia: the sample buffer one coded video frame is handed to VideoToolbox
+# in, and the format description that describes the track.
+objc2-core-media = { version = "0.3", default-features = false, features = [
+    "std",
+    "CMBlockBuffer",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+] }
+# CoreVideo: the pixel buffer a decoded frame arrives in, and the pixel-format
+# attribute VideoToolbox is asked to fill it with.
+objc2-core-video = { version = "0.3", default-features = false, features = [
+    "std",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
+] }
+# VideoToolbox: `VTDecompressionSession` (`src/video.rs`). `VTDecompressionSession`
+# is the only session type WIE decodes with; the encoder, frame-processor and
+# ProRes-workflow families are not requested. `VTIsHardwareDecodeSupported` and
+# the decoder-specification keys live in `VTBase`/`VTDecompressionProperties`.
+objc2-video-toolbox = { version = "0.3", default-features = false, features = [
+    "std",
+    "VTBase",
+    "VTDecompressionProperties",
+    "VTDecompressionSession",
+    "VTErrors",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
+# AudioToolbox: `AudioConverter` (`src/audio.rs`). `AudioConverter` is the only
+# audio entry point requested; the AudioUnit, AudioQueue and AudioFile families
+# are not. The converter's C API takes CoreAudioTypes structures, and
+# `objc2-audio-toolbox` only re-exports them privately, so the types crate is a
+# direct dependency of its own.
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = [
+    "std",
+    "AudioConverter",
+    "objc2-core-audio-types",
+] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = [
+    "std",
+] }

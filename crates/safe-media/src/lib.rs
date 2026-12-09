@@ -6,4 +6,6 @@
 //! directly above it, so callers see only safe functions over plain Rust data.
 #![cfg(target_os = "macos")]
 
+pub mod audio;
 pub mod capture;
+pub mod video;

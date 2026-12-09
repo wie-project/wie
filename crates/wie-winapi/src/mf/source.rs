@@ -289,7 +289,7 @@ impl AudioStream {
 }
 
 /// Interleaved PCM16 at `rate` Hz over `channels` channels.
-fn pcm_format(rate: u32, channels: usize) -> PcmFormat {
+pub(super) fn pcm_format(rate: u32, channels: usize) -> PcmFormat {
     let channels = u16::try_from(channels).unwrap_or(u16::MAX);
     let block_align = channels.saturating_mul(OUTPUT_BITS / 8);
     PcmFormat {
