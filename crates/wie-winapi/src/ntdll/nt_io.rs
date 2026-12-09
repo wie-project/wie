@@ -198,6 +198,8 @@ const FSCTL_GET_REPARSE_POINT: u64 = 0x0009_00A8;
 struct FileFacts {
     size: u64,
     cursor: u64,
+    /// `FILE_ATTRIBUTE_*`: a directory handle must `stat` as a directory.
+    attributes: u32,
     /// The path without its drive, as `FileNameInformation` spells it.
     name_utf16: Vec<u8>,
 }
@@ -215,7 +217,7 @@ impl FileFacts {
         for slot in 0..4 {
             put_bytes(dest, slot * 8, &time);
         }
-        put_bytes(dest, 32, &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes());
+        put_bytes(dest, 32, &self.attributes.to_le_bytes());
     }
 
     /// `FILE_STANDARD_INFORMATION` into `out[0..24]`.
@@ -223,6 +225,8 @@ impl FileFacts {
         put_bytes(dest, 0, &self.allocation_size().to_le_bytes());
         put_bytes(dest, 8, &self.size.to_le_bytes());
         put_bytes(dest, 16, &1_u32.to_le_bytes()); // NumberOfLinks
+        let directory = self.attributes & crate::vfs::FILE_ATTRIBUTE_DIRECTORY != 0;
+        put_bytes(dest, 21, &[u8::from(directory)]);
     }
 
     /// `FILE_NAME_INFORMATION` into `out`: the byte length at @0, then as many
@@ -285,6 +289,7 @@ pub(super) fn handle_nt_query_information_file(
     let facts = FileFacts {
         size: open_file.size(),
         cursor: open_file.cursor,
+        attributes: open_file.attributes(),
         name_utf16: utf16_bytes(volume_relative(&open_file.path)),
     };
 
@@ -339,11 +344,7 @@ pub(super) fn handle_nt_query_information_file(
         }
         // FileAttributes, then ReparseTag 0: no WIE file is a reparse point.
         FILE_ATTRIBUTE_TAG_INFORMATION => {
-            put_bytes(
-                &mut dest,
-                0,
-                &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes(),
-            );
+            put_bytes(&mut dest, 0, &facts.attributes.to_le_bytes());
             8
         }
         FILE_NETWORK_OPEN_INFORMATION => {
@@ -353,11 +354,7 @@ pub(super) fn handle_nt_query_information_file(
             }
             put_bytes(&mut dest, 32, &facts.allocation_size().to_le_bytes());
             put_bytes(&mut dest, 40, &facts.size.to_le_bytes());
-            put_bytes(
-                &mut dest,
-                48,
-                &crate::vfs::FILE_ATTRIBUTE_ARCHIVE.to_le_bytes(),
-            );
+            put_bytes(&mut dest, 48, &facts.attributes.to_le_bytes());
             FILE_NETWORK_OPEN_SIZE
         }
         FILE_NAME_INFORMATION => {

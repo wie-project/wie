@@ -20,6 +20,9 @@ use crate::guest_layout::{
 use crate::guest_memory::with_typed_write;
 use crate::win64_args::arg;
 
+/// `CreateFileW` flag that lets a directory be opened as a handle.
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
 pub use dir::*;
 pub use open::*;
 pub use path::*;
@@ -342,11 +345,12 @@ pub fn handle_get_file_information_by_handle(
 
     if let Some(open_file) = open_file.filter(|_| info_va != 0) {
         let file_size = open_file.size();
+        let attributes = open_file.attributes();
         // One shared-lock borrow instead of ten per-field writes. The view
         // starts zeroed, which covers the (empty) struct tail; every field
         // the old handler wrote is set explicitly below.
         with_typed_write::<ByHandleFileInformation, _, _>(engine, info_va, |info| {
-            info.dw_file_attributes = u32::try_from(FILE_ATTRIBUTE_ARCHIVE).unwrap_or(0x20);
+            info.dw_file_attributes = attributes;
             let ft_low = u32::try_from(FIXED_SYSTEM_FILETIME & 0xffff_ffff).unwrap_or(0);
             let ft_high = u32::try_from(FIXED_SYSTEM_FILETIME >> 32).unwrap_or(0);
             info.ft_creation_time_low = ft_low;
@@ -847,6 +851,25 @@ pub(crate) fn finish_create_file(
         return handle;
     }
 
+    // `FILE_FLAG_BACKUP_SEMANTICS` is how Win32 opens a directory at all:
+    // libuv's `stat`/`lstat` (and so Node's `realpath`, which walks every
+    // component from the drive root) open each directory this way and query
+    // the handle. Only an existing directory qualifies, and only for a
+    // disposition that opens rather than creates.
+    if (flags_and_attributes & FILE_FLAG_BACKUP_SEMANTICS) != 0
+        && matches!(creation_disposition, OPEN_EXISTING | OPEN_ALWAYS)
+        && let Some((handle, _, _)) = open_directory_handle(state, file_name)
+    {
+        state.process.last_error = 0;
+        tracing::debug!(
+            path = %file_name,
+            desired_access,
+            handle,
+            "{api_name} (directory)"
+        );
+        return handle;
+    }
+
     let return_value = match crate::kernel32::file_stages::timed_open(|| {
         open_or_create_guest_path(state, file_name, desired_access, creation_disposition)
     }) {
@@ -943,7 +966,14 @@ const FILE_LIST_DIRECTORY: u64 = 0x1;
 /// Returns `None` when the path is not an existing mapped directory — the
 /// caller falls through to the regular file-open path, which reports the
 /// normal error.
-fn open_directory_for_watch(state: &mut WinApiState, file_name: &str) -> Option<u64> {
+/// Open an existing guest directory as a handle with no contents: the
+/// handle's host path is the directory, which is what makes it report
+/// `FILE_ATTRIBUTE_DIRECTORY`. Returns the handle, its full guest path and
+/// its host path.
+fn open_directory_handle(
+    state: &mut WinApiState,
+    file_name: &str,
+) -> Option<(u64, String, std::path::PathBuf)> {
     if file_name.is_empty() {
         return None;
     }
@@ -951,7 +981,6 @@ fn open_directory_for_watch(state: &mut WinApiState, file_name: &str) -> Option<
     let cwd = state.file_io.cwd_utf8();
     let full_path = resolve_full_windows_path(&cwd, file_name);
     let host_path = crate::kernel32::file_io::watch::resolve_watch_host_path(state, &full_path)?;
-
     let handle = allocate_open_file_ex(
         state,
         &full_path,
@@ -960,6 +989,11 @@ fn open_directory_for_watch(state: &mut WinApiState, file_name: &str) -> Option<
         false,
     )
     .ok()?;
+    Some((handle, full_path, host_path))
+}
+
+fn open_directory_for_watch(state: &mut WinApiState, file_name: &str) -> Option<u64> {
+    let (handle, full_path, host_path) = open_directory_handle(state, file_name)?;
     state.kernel.sync.watch_handles.insert(
         handle,
         std::sync::Arc::new(crate::sync_obj::DirectoryWatchObject::new(

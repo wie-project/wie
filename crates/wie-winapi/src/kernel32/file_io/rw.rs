@@ -5,7 +5,7 @@ use super::{
     Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_READ_FAULT, FAKE_STDERR_HANDLE,
     FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, HandlerContext, Result, WinApiHandlerResult,
     find_open_file, find_open_file_mut, guest_basename, is_main_module_path, is_open_file_handle,
-    maybe_promote_open_file_to_streaming, paths_match_guest, persist_open_file_to_host,
+    maybe_promote_open_file_to_streaming, paths_match_guest, persist_open_file_to_host, read_u64,
     write_guest_u32,
 };
 
@@ -173,6 +173,18 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 
     // Best-effort teardown: failure to sync is not fatal.
     let _ = crate::guest_io_host::sync_host_cursor_from_guest(engine, state, handle).ok();
+    // A synchronous handle with an `OVERLAPPED` reads at `Offset`/`OffsetHigh`
+    // (+16/+20), not at the file pointer. libuv's positional read relies on
+    // it: it restores the pointer after each read, so ignoring the offset
+    // re-read the file head forever and `readFileSync` never saw EOF.
+    let overlapped_va = arg(engine, 4).unwrap_or(0);
+    if overlapped_va != 0 {
+        // `Offset` then `OffsetHigh` is one little-endian u64.
+        let offset = read_u64(engine, overlapped_va + 16).context("ReadFile OVERLAPPED offset")?;
+        if let Some(open_file) = find_open_file_mut(state, handle) {
+            open_file.cursor = offset;
+        }
+    }
     let requested =
         usize::try_from(bytes_to_read).context("ReadFile byte count does not fit usize")?;
     // Does this handle hold a guest-I/O handle-table slot (published length +
