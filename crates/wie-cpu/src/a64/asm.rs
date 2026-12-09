@@ -782,7 +782,10 @@ pub(super) fn vector_indexed(
     scaled: bool,
 ) -> u32 {
     let base = match bytes {
-        16 => 0x3C20_6800,
+        // 128-bit `LDR/STR Qt, [Xn, Xm{, LSL #4}]` uses `size=00, opc=1x`
+        // (bit 23 = 1). Without bit 23 (`0x3C20_6800`), ARM64 decodes it as
+        // 8-bit `LDR/STR Bt`, silently reading/writing only 1 byte.
+        16 => 0x3CA0_6800,
         8 => 0xFC20_6800,
         _ => 0xBC20_6800,
     };
@@ -871,4 +874,21 @@ pub(super) fn patch(word: u32, offset: i64) -> Option<u32> {
         return None;
     }
     Some(word | ((offset as u32 & ((1 << bits) - 1)) << shift))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vector_indexed;
+
+    /// 128-bit `LDR/STR Qt, [Xn, Xm{, LSL #4}]` must set `opc[1]` (bit 23):
+    /// without it, ARM64 decodes the word as 8-bit `LDR/STR Bt`.
+    #[test]
+    fn vector_indexed_16_encodes_q_register_not_b_register() {
+        // STR Q0, [X1, X2]  -> 0x3CA2_6820
+        assert_eq!(vector_indexed(16, false, 0, 1, 2, false), 0x3CA2_6820);
+        // LDR Q0, [X1, X2]  -> 0x3CE2_6820
+        assert_eq!(vector_indexed(16, true, 0, 1, 2, false), 0x3CE2_6820);
+        // STR Q3, [X4, X5, LSL #4] -> bit 12 set -> 0x3CA5_7883
+        assert_eq!(vector_indexed(16, false, 3, 4, 5, true), 0x3CA5_7883);
+    }
 }
