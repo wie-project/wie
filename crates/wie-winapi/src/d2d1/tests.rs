@@ -1049,3 +1049,468 @@ fn the_glyph_rasterizer_advances_match_the_glyph_advance_helper() {
         mask.advance
     );
 }
+
+// ── WIC bitmap render targets ──────────────────────────────────────────────
+
+/// `CreateWicBitmapRenderTarget` end to end, against a hand-assembled
+/// `IWICBitmap` in guest memory.
+///
+/// The bitmap's COM methods are real guest code, so these tests run the whole
+/// re-entry loop: dispatch a slot, step the engine through whatever guest
+/// function the handler asked for until it returns into the export's fake VA,
+/// and dispatch again. The stub witnesses below record what the handler did.
+mod wic {
+    use super::*;
+
+    /// The export VA a WIC handler is entered at; the tests step the engine, so
+    /// nothing has to be mapped there.
+    const EXPORT_VA: u64 = 0x7FFF_0000_0000_0131;
+
+    /// The guest address a finished handler returns to.
+    const DONE: u64 = 0xC0FF_EE00;
+
+    /// The stack `test_engine` enters handlers on.
+    const STACK_TOP: u64 = 0x100_FF00;
+
+    /// The guest `IWICBitmap` object.
+    const BITMAP: u64 = 0x8_0000;
+    /// Its vtable.
+    const BITMAP_VTABLE: u64 = 0x8_0200;
+    /// The `IWICBitmapLock` its `Lock` hands back.
+    const LOCK: u64 = 0x8_0400;
+    /// The lock's vtable.
+    const LOCK_VTABLE: u64 = 0x8_0600;
+    /// Where the stub bodies live.
+    const STUBS: u64 = 0x8_1000;
+    /// The pixel buffer the lock points at.
+    const PIXELS: u64 = 0x9_0000;
+    /// Stub side effects: `[0]` the `Lock` flags, `[1]` the lock's `Release`,
+    /// `[2]` the bitmap's `AddRef`.
+    const WITNESS: u64 = 0x9_F000;
+    /// Out-parameters for the calls the tests make.
+    const ARGS: u64 = 0x2_0000;
+
+    /// `IWICBitmap` slots the stubs answer.
+    const ADD_REF: u64 = 1;
+    /// `IWICBitmapSource::GetSize`.
+    const GET_SIZE: u64 = 3;
+    /// `IWICBitmapSource::GetPixelFormat`.
+    const GET_PIXEL_FORMAT: u64 = 4;
+    /// `IWICBitmap::Lock`.
+    const LOCK_SLOT: u64 = 8;
+    /// `IUnknown::Release` on the bitmap.
+    const RELEASE: u64 = 2;
+    /// `IUnknown::Release` on the lock.
+    const LOCK_RELEASE: u64 = 2;
+    /// `IWICBitmapLock::GetStride`.
+    const GET_STRIDE: u64 = 4;
+    /// `IWICBitmapLock::GetDataPointer`.
+    const GET_DATA_POINTER: u64 = 5;
+
+    /// The row stride the lock reports — twice a 4-pixel row, so a target that
+    /// ignores the stride writes the second row in the wrong place.
+    const STRIDE: u32 = 64;
+
+    /// `GUID_WICPixelFormatDontCare`, which Direct2D cannot render into.
+    const DONT_CARE: [u8; 16] = [
+        0x24, 0xC3, 0xDD, 0x6F, 0x03, 0x4E, 0xFE, 0x4B, 0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9,
+        0x00,
+    ];
+
+    /// `mov eax, imm32` — a `ULONG` return value.
+    fn mov_eax(code: &mut Vec<u8>, value: u32) {
+        code.push(0xB8);
+        code.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// `xor eax, eax` — `S_OK`.
+    fn clear_eax(code: &mut Vec<u8>) {
+        code.extend_from_slice(&[0x31, 0xC0]);
+    }
+
+    /// `ret`.
+    fn ret(code: &mut Vec<u8>) {
+        code.push(0xC3);
+    }
+
+    /// `mov rax, imm64`.
+    fn load_rax(code: &mut Vec<u8>, value: u64) {
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// `mov rax, imm64; mov qword ptr [rax], 1` — record that a stub ran.
+    fn witness_flag(code: &mut Vec<u8>, at: u64) {
+        load_rax(code, at);
+        code.extend_from_slice(&[0x48, 0xC7, 0x00]); // mov qword ptr [rax], imm32
+        code.extend_from_slice(&1_u32.to_le_bytes());
+    }
+
+    /// `mov dword ptr [rdx + offset], imm32`.
+    fn store_u32_at_rdx(code: &mut Vec<u8>, offset: u8, value: u32) {
+        code.extend_from_slice(&[0xC7, 0x42, offset]);
+        code.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// The fixture: guest memory holding a WIC bitmap double, and the state a
+    /// `d2d1.dll` handler runs against.
+    struct Wic {
+        engine: IcedCpu,
+        state: WinApiState,
+    }
+
+    impl Wic {
+        /// A bitmap of `size` pixels in `format`, with a writable lock over
+        /// [`PIXELS`] at [`STRIDE`] bytes per row.
+        fn new(size: (u32, u32), format: [u8; 16]) -> Self {
+            let mut engine = test_engine();
+            // A zero bump cursor is an exhausted heap, and every COM object this
+            // module allocates comes out of it.
+            engine
+                .mem_write(HEAP_BASE, &HEAP_BASE.to_le_bytes())
+                .expect("seed bump cursor");
+            let mut fixture = Self {
+                engine,
+                state: test_state_with_bump_heap(),
+            };
+            fixture.install(size, format);
+            fixture
+        }
+
+        fn put(&mut self, at: u64, bytes: &[u8]) {
+            self.engine.mem_write(at, bytes).expect("guest write");
+        }
+
+        fn put_stub(&mut self, index: u64, body: &[u8]) -> u64 {
+            let at = STUBS + index * 0x40;
+            self.put(at, body);
+            at
+        }
+
+        /// Write the object graph: one stub per slot the handlers call.
+        fn install(&mut self, size: (u32, u32), format: [u8; 16]) {
+            self.put(WITNESS, &[0_u8; 32]);
+
+            // AddRef(this) — record that the target took a reference, and answer
+            // the count it returns.
+            let mut code = Vec::new();
+            load_rax(&mut code, WITNESS + 16);
+            code.extend_from_slice(&[0x48, 0x89, 0x08]); // mov qword ptr [rax], rcx
+            mov_eax(&mut code, 2);
+            ret(&mut code);
+            let addref = self.put_stub(0, &code);
+
+            // GetSize(this, WICSize *out).
+            let mut code = Vec::new();
+            store_u32_at_rdx(&mut code, 0, size.0);
+            store_u32_at_rdx(&mut code, 4, size.1);
+            clear_eax(&mut code);
+            ret(&mut code);
+            let get_size = self.put_stub(1, &code);
+
+            // GetPixelFormat(this, WICPixelFormatGUID *out) — two qwords.
+            let mut code = Vec::new();
+            load_rax(
+                &mut code,
+                u64::from_le_bytes(format[..8].try_into().expect("guid")),
+            );
+            code.extend_from_slice(&[0x48, 0x89, 0x02]); // mov qword ptr [rdx], rax
+            load_rax(
+                &mut code,
+                u64::from_le_bytes(format[8..].try_into().expect("guid")),
+            );
+            code.extend_from_slice(&[0x48, 0x89, 0x42, 0x08]); // mov [rdx+8], rax
+            clear_eax(&mut code);
+            ret(&mut code);
+            let get_format = self.put_stub(2, &code);
+
+            // Lock(this, WICRect *, flags, IWICBitmapLock **out) — record the
+            // flags and hand back the lock object.
+            let mut code = Vec::new();
+            load_rax(&mut code, WITNESS);
+            code.extend_from_slice(&[0x4C, 0x89, 0x00]); // mov qword ptr [rax], r8
+            code.extend_from_slice(&[0x48, 0xC7, 0xC1]); // mov rcx, imm32
+            code.extend_from_slice(&u32::try_from(LOCK).expect("lock address").to_le_bytes());
+            code.extend_from_slice(&[0x49, 0x89, 0x09]); // mov qword ptr [r9], rcx
+            clear_eax(&mut code);
+            ret(&mut code);
+            let lock = self.put_stub(3, &code);
+
+            // GetStride(this, UINT *out).
+            let mut code = Vec::new();
+            store_u32_at_rdx(&mut code, 0, STRIDE);
+            clear_eax(&mut code);
+            ret(&mut code);
+            let get_stride = self.put_stub(4, &code);
+
+            // GetDataPointer(this, UINT *size, BYTE **data).
+            let mut code = Vec::new();
+            store_u32_at_rdx(&mut code, 0, STRIDE * size.1);
+            load_rax(&mut code, PIXELS);
+            code.extend_from_slice(&[0x49, 0x89, 0x00]); // mov qword ptr [r8], rax
+            clear_eax(&mut code);
+            ret(&mut code);
+            let get_data = self.put_stub(5, &code);
+
+            // Release(this) — record that the lock was given back.
+            let mut code = Vec::new();
+            witness_flag(&mut code, WITNESS + 8);
+            mov_eax(&mut code, 0);
+            ret(&mut code);
+            let release = self.put_stub(6, &code);
+
+            // Release(this) on the bitmap — the reference the target took.
+            let mut code = Vec::new();
+            witness_flag(&mut code, WITNESS + 24);
+            mov_eax(&mut code, 0);
+            ret(&mut code);
+            let release_bitmap = self.put_stub(7, &code);
+
+            self.write_vtable(
+                BITMAP_VTABLE,
+                &[
+                    (ADD_REF, addref),
+                    (RELEASE, release_bitmap),
+                    (GET_SIZE, get_size),
+                    (GET_PIXEL_FORMAT, get_format),
+                    (LOCK_SLOT, lock),
+                ],
+            );
+            self.write_vtable(
+                LOCK_VTABLE,
+                &[
+                    (LOCK_RELEASE, release),
+                    (GET_STRIDE, get_stride),
+                    (GET_DATA_POINTER, get_data),
+                ],
+            );
+            self.put(BITMAP, &BITMAP_VTABLE.to_le_bytes());
+            self.put(LOCK, &LOCK_VTABLE.to_le_bytes());
+        }
+
+        /// A vtable of `count = max(slot) + 1` entries, each named slot pointing
+        /// at its stub.
+        fn write_vtable(&mut self, at: u64, entries: &[(u64, u64)]) {
+            let last = entries.iter().map(|(slot, _)| *slot).max().unwrap_or(0);
+            let mut table = vec![0_u64; usize::try_from(last + 1).unwrap_or(0)];
+            for (slot, target) in entries {
+                if let Some(entry) = table.get_mut(usize::try_from(*slot).unwrap_or(0)) {
+                    *entry = *target;
+                }
+            }
+            let mut bytes = Vec::with_capacity(table.len() * 8);
+            for entry in table {
+                bytes.extend_from_slice(&entry.to_le_bytes());
+            }
+            self.put(at, &bytes);
+        }
+
+        /// Dispatch one `d2d1.dll` slot, running every guest call the handler
+        /// makes until it returns to guest code.
+        ///
+        /// `args` are the integer arguments, `this` first. From the second
+        /// dispatch on, `RCX` is deliberately garbage: after the first guest
+        /// call the register belongs to the callee, and a handler that still
+        /// reads it is wrong.
+        fn run(&mut self, name: &str, args: &[u64]) -> u64 {
+            self.engine.write_rip(EXPORT_VA).expect("rip");
+            self.engine.write_rsp(STACK_TOP).expect("rsp");
+            self.put(STACK_TOP, &DONE.to_le_bytes());
+            let mut first = true;
+            for _ in 0..16 {
+                let mut registers = args.to_vec();
+                if !first {
+                    registers[0] = 0xDEAD_BEEF;
+                }
+                self.engine.write_rcx(registers[0]).expect("rcx");
+                self.engine
+                    .write_rdx(*registers.get(1).unwrap_or(&0))
+                    .expect("rdx");
+                self.engine
+                    .write_r8(*registers.get(2).unwrap_or(&0))
+                    .expect("r8");
+                self.engine
+                    .write_r9(*registers.get(3).unwrap_or(&0))
+                    .expect("r9");
+                let mut ctx =
+                    HandlerContext::new(&mut self.engine, test_environment(), &mut self.state);
+                let result = super::super::dispatch_d2d1(&mut ctx, name)
+                    .expect("dispatch")
+                    .expect("d2d1 slot");
+                if result.return_address == DONE {
+                    assert_eq!(
+                        self.engine.read_rsp().expect("rsp"),
+                        STACK_TOP + 8,
+                        "the caller's stack is restored"
+                    );
+                    return result.return_value;
+                }
+                self.engine.write_rip(result.return_address).expect("rip");
+                for _ in 0..64 {
+                    self.engine.step_once().expect("guest stub step");
+                    if self.engine.read_rip().expect("rip") == EXPORT_VA {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    self.engine.read_rip().expect("rip"),
+                    EXPORT_VA,
+                    "the stub returned into the export"
+                );
+                first = false;
+            }
+            panic!("the handler never finished");
+        }
+
+        /// The guest qword at `WITNESS + 8 * index`.
+        fn witness(&mut self, index: u64) -> u64 {
+            let mut bytes = [0_u8; 8];
+            self.engine
+                .mem_read(WITNESS + 8 * index, &mut bytes)
+                .expect("witness read");
+            u64::from_le_bytes(bytes)
+        }
+
+        fn pixel_row(&mut self, row: u32) -> Vec<u8> {
+            let mut bytes = vec![0_u8; 16];
+            self.engine
+                .mem_read(PIXELS + u64::from(row) * u64::from(STRIDE), &mut bytes)
+                .expect("pixel read");
+            bytes
+        }
+
+        /// Create a WIC target over the fixture bitmap and return its address.
+        fn create(&mut self) -> Result<u64, u64> {
+            let name = format!("ID2D1_{:04X}::Slot{:03}", IFACE_FACTORY, 13);
+            let hresult = self.run(&name, &[0x400, BITMAP, 0, ARGS]);
+            if hresult != 0 {
+                return Err(hresult);
+            }
+            let mut bytes = [0_u8; 8];
+            self.engine.mem_read(ARGS, &mut bytes).expect("out read");
+            Ok(u64::from_le_bytes(bytes))
+        }
+    }
+
+    /// One colour, so the byte assertions read as `b, g, r, a`.
+    const COLOR: u32 = 0x8040_2010;
+
+    #[test]
+    fn end_draw_leaves_the_pixels_in_a_pbgra_bitmap() {
+        let mut wic = Wic::new((4, 2), super::super::wic::GUID_32BPP_PBGRA);
+        let target = wic.create().expect("CreateWicBitmapRenderTarget");
+        assert_ne!(target, 0, "the factory handed back a target");
+        assert_eq!(
+            wic.witness(2),
+            BITMAP,
+            "the target holds a reference on the bitmap"
+        );
+
+        // The pixels are the target's own: fill them, then let `EndDraw` copy
+        // them out through the lock.
+        let record = wic
+            .state
+            .d2d1()
+            .render_target_mut(target)
+            .expect("target is live");
+        record.fill(COLOR);
+        record.set_in_draw(true);
+        let name = format!(
+            "ID2D1_{:04X}::Slot{:03}",
+            super::super::IFACE_RENDER_TARGET,
+            49
+        );
+        assert_eq!(wic.run(&name, &[target]), 0, "EndDraw reports S_OK");
+
+        assert_eq!(wic.witness(0), 1, "the lock was WICBitmapLockWrite");
+        assert_eq!(wic.witness(1), 1, "the lock was released");
+        // 0xAARRGGBB little-endian is B, G, R, A — already 32bppPBGRA. The
+        // target is four pixels wide and the row is 16 bytes, so the whole row.
+        assert_eq!(wic.pixel_row(0), [0x10, 0x20, 0x40, 0x80].repeat(4));
+        assert_eq!(
+            wic.pixel_row(1)[..4],
+            [0x10, 0x20, 0x40, 0x80],
+            "the second row honours the stride"
+        );
+    }
+
+    #[test]
+    fn end_draw_writes_an_opaque_alpha_byte_into_a_bgr_bitmap() {
+        let mut wic = Wic::new((4, 2), super::super::wic::GUID_32BPP_BGR);
+        let target = wic.create().expect("CreateWicBitmapRenderTarget");
+        let record = wic
+            .state
+            .d2d1()
+            .render_target_mut(target)
+            .expect("target is live");
+        record.fill(COLOR);
+        record.set_in_draw(true);
+        let name = format!(
+            "ID2D1_{:04X}::Slot{:03}",
+            super::super::IFACE_RENDER_TARGET,
+            49
+        );
+        assert_eq!(wic.run(&name, &[target]), 0);
+        assert_eq!(
+            wic.pixel_row(0)[..4],
+            [0x10, 0x20, 0x40, 0xFF],
+            "32bppBGR is opaque"
+        );
+    }
+
+    #[test]
+    fn end_draw_swizzles_a_prgba_bitmap_and_keeps_the_premultiplied_alpha() {
+        let mut wic = Wic::new((4, 2), super::super::wic::GUID_32BPP_PRGBA);
+        let target = wic.create().expect("CreateWicBitmapRenderTarget");
+        let record = wic
+            .state
+            .d2d1()
+            .render_target_mut(target)
+            .expect("target is live");
+        record.fill(COLOR);
+        record.set_in_draw(true);
+        let name = format!(
+            "ID2D1_{:04X}::Slot{:03}",
+            super::super::IFACE_RENDER_TARGET,
+            49
+        );
+        assert_eq!(wic.run(&name, &[target]), 0);
+        assert_eq!(
+            wic.pixel_row(0)[..4],
+            [0x40, 0x20, 0x10, 0x80],
+            "32bppPRGBA is R, G, B, A"
+        );
+    }
+
+    #[test]
+    fn an_unsupported_pixel_format_is_refused_before_the_bitmap_is_referenced() {
+        let mut wic = Wic::new((4, 2), DONT_CARE);
+        assert_eq!(
+            wic.create(),
+            Err(super::super::D2DERR_UNSUPPORTED_PIXEL_FORMAT),
+            "CreateWicBitmapRenderTarget rejects a format Direct2D cannot render into"
+        );
+        assert_eq!(wic.witness(2), 0, "the rejected bitmap was never AddRef'd");
+    }
+
+    #[test]
+    fn a_release_of_the_target_gives_the_bitmap_its_reference_back() {
+        let mut wic = Wic::new((4, 2), super::super::wic::GUID_32BPP_PBGRA);
+        let target = wic.create().expect("CreateWicBitmapRenderTarget");
+        let name = format!(
+            "ID2D1_{:04X}::Slot{:03}",
+            super::super::IFACE_RENDER_TARGET,
+            2
+        );
+        assert_eq!(
+            wic.run(&name, &[target]),
+            0,
+            "the last Release returns zero"
+        );
+        assert_eq!(wic.witness(3), 1, "the bitmap's reference was given back");
+        assert!(
+            wic.state.d2d1().render_target(target).is_none(),
+            "the target is gone"
+        );
+    }
+}
