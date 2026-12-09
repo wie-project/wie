@@ -1126,6 +1126,14 @@ impl<'a> QuantumCore<'a> {
         // SetLastError stub may have advanced the engine's TEB slot since this
         // thread last published.
         winapi_state.absorb_guest_last_error(self.engine);
+        // Publish WHO is holding `shared_winapi` for as long as this handler
+        // runs under it, so a peer that blocks in `lock_timed` right now records
+        // the API it was waiting on, not just how long it waited. Copied out of
+        // `self` first: the mark borrows the shared stats, not the core, so
+        // `hooks.dispatch` below can still take `&mut self`. One relaxed gate
+        // load when profiling is off (see `LockWaitStats::mark_holder`).
+        let (wait_stats, tid) = (self.lock_wait_stats, u64::from(self.tid));
+        let _holder = wait_stats.mark_holder(tid, address);
         // Dispatch — the delegate owns the guard (bridges / callbacks / child
         // spawns release and re-acquire the lock through the core).
         hooks.dispatch(self, guard, &resolved, address, api_index)

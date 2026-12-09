@@ -67,6 +67,13 @@ pub struct RuntimeProfile {
     guest_lock_wait_ns: u128,
     /// Largest single guest-side `shared_winapi` wait (ns).
     guest_lock_wait_max_ns: u128,
+    /// Guest-side **contended** `shared_winapi` acquisitions. A total wait says
+    /// nothing about whether it was one 200 ms stall or 20 000 10 µs ones.
+    guest_lock_wait_waits: u64,
+    /// Who held `shared_winapi` when the largest guest wait was observed —
+    /// `library!name tid=0x…`, resolved from the holder's fake VA. `None` when
+    /// nothing was published (a wait recorded at an activation seam).
+    guest_lock_wait_max_holder: Option<String>,
     /// Presenter-side accumulated `shared_winapi` wait (ns).
     presenter_lock_wait_ns: u128,
     /// Largest single presenter-side `shared_winapi` wait (ns).
@@ -86,6 +93,10 @@ pub struct RuntimeProfile {
     worker_park_ns: u128,
     /// Worker host stops (fake-API resolutions on worker engines).
     worker_stops: u64,
+    /// Worker per-export counts and handler time (`library!name` →
+    /// (count, ns)) — the worker half of `by_export`, folded out of the
+    /// lock-free worker table (`WorkerTimeStats::worker_exports`).
+    worker_by_export: HashMap<String, (u64, u128)>,
     /// Largest *finished* run of consecutive no-hook slices (the no-hook
     /// watchdog's observed peak; see `note_no_hook_stretch`).
     no_hook_slice_max: usize,
@@ -140,6 +151,17 @@ impl RuntimeProfile {
     #[must_use]
     pub fn by_exports(&self) -> &HashMap<String, (u64, u128)> {
         &self.by_export
+    }
+    /// Per-export counts and handler time for **worker** threads only
+    /// (`library!name` → (count, handler_ns)); empty on a single-threaded guest.
+    ///
+    /// Separate from [`Self::by_exports`] because the two accumulate in
+    /// different places: the primary's land in this map from the pump, the
+    /// workers' land in a lock-free table no thread owns and this map is their
+    /// fold.
+    #[must_use]
+    pub fn worker_by_exports(&self) -> &HashMap<String, (u64, u128)> {
+        &self.worker_by_export
     }
     /// End-to-end wall time for the run (set by CLI / micro runner when available).
     #[must_use]
@@ -274,6 +296,18 @@ impl RuntimeProfile {
     #[must_use]
     pub fn guest_lock_wait_max_ns(&self) -> u128 {
         self.guest_lock_wait_max_ns
+    }
+    /// Guest-side **contended** `shared_winapi` acquisitions (one per blocked
+    /// `lock_timed`), i.e. how many waits the total above is spread over.
+    #[must_use]
+    pub fn guest_lock_wait_waits(&self) -> u64 {
+        self.guest_lock_wait_waits
+    }
+    /// The handler that held `shared_winapi` when the largest guest wait was
+    /// observed (`library!name tid=0x…`), when one was published.
+    #[must_use]
+    pub fn guest_lock_wait_max_holder(&self) -> Option<&str> {
+        self.guest_lock_wait_max_holder.as_deref()
     }
     /// Presenter-side accumulated `shared_winapi` wait (ns) — the host
     /// frame loop blocked on the big mutex while the guest held it.
@@ -490,15 +524,28 @@ impl RuntimeProfile {
                 crate::mt_runtime::worker_fault_count()
             ));
         }
-        if self.guest_lock_wait_ns() > 0 || self.presenter_lock_wait_ns() > 0 {
-            lines.push(format!(
-                "winapi_lock_wait: guest_ms={:.3} guest_max_ms={:.3} \
-                 presenter_ms={:.3} presenter_max_ms={:.3}",
+        if self.guest_lock_wait_ns() > 0
+            || self.presenter_lock_wait_ns() > 0
+            || self.guest_lock_wait_waits() > 0
+        {
+            // `waits=` is what turns the total into a shape (one stall or many
+            // short ones) and `guest_max_holder=` is what turns it into an
+            // owner — a wait nobody is named for cannot be acted on.
+            let mut line = format!(
+                "winapi_lock_wait: guest_ms={:.3} guest_max_ms={:.3} waits={}",
                 self.guest_lock_wait_ns() as f64 / 1e6,
                 self.guest_lock_wait_max_ns() as f64 / 1e6,
+                self.guest_lock_wait_waits(),
+            );
+            if let Some(holder) = self.guest_lock_wait_max_holder() {
+                line.push_str(&format!(" guest_max_holder={holder}"));
+            }
+            line.push_str(&format!(
+                " presenter_ms={:.3} presenter_max_ms={:.3}",
                 self.presenter_lock_wait_ns() as f64 / 1e6,
                 self.presenter_lock_wait_max_ns() as f64 / 1e6,
             ));
+            lines.push(line);
         }
         if self.wall_ns() > 0 || self.cpu_user_us() > 0 || self.cpu_sys_us() > 0 {
             let wall_ms = self.wall_ns() as f64 / 1e6;
@@ -555,6 +602,9 @@ impl RuntimeProfile {
                 worker_busy_ns as f64 / 1e6,
             ));
         }
+        // ...and what that worker handler wall was spent on. Right after the
+        // total, because the total is the question this answers.
+        lines.extend(self.worker_export_lines(WORKER_EXPORT_TOP));
         if !self.init_phases().is_empty() {
             let mut line = String::from("init_phases:");
             let mut sum_ns: u128 = 0;
@@ -673,6 +723,70 @@ impl RuntimeProfile {
         }
         lines.join("\n")
     }
+
+    /// The `worker_exports:` block: the worker threads' top exports by handler
+    /// time, descending (empty when no worker ever dispatched a handler).
+    ///
+    /// The `workers:` line answers "how much handler wall did the workers
+    /// spend"; without this block that number cannot be acted on — the same
+    /// reason the primary's `top exports by handler time:` exists.
+    fn worker_export_lines(&self, limit: usize) -> Vec<String> {
+        if self.worker_by_export.is_empty() {
+            return Vec::new();
+        }
+        let mut ranked: Vec<_> = self.worker_by_export.iter().collect();
+        ranked.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(b.1.0.cmp(&a.1.0)));
+        let mut lines = vec![format!(
+            "worker_exports: top {} of {} by handler time",
+            ranked.len().min(limit),
+            ranked.len()
+        )];
+        for (name, (count, ns)) in ranked.into_iter().take(limit) {
+            lines.push(format!(
+                "  {count:>7}  {:>8.2} ms  {name}",
+                *ns as f64 / 1e6
+            ));
+        }
+        lines
+    }
+}
+
+/// How many worker exports the `worker_exports:` block prints. Ten is the
+/// ranked cut for the same reason the primary's list is 20: past the head, the
+/// rows are noise and the machine-greppable line is what matters.
+const WORKER_EXPORT_TOP: usize = 10;
+
+/// `library!name` for a decoded fake-API VA, `None` when it does not resolve.
+///
+/// The one place the profile turns a VA into a label: both the worker export
+/// table and the lock-wait holder store VAs (the point of the lock-free tables)
+/// and both are named through here, so the two report lines cannot disagree
+/// about how an API is spelled. Zero allocation on the dense path — the strings
+/// are `winapi_id_export`'s statics.
+fn export_label(api_va: u64, soft: &crate::hooks::SoftApiTable) -> Option<String> {
+    crate::hooks::resolve_fake_api_at(api_va, soft)
+        .map(|resolved| format!("{}!{}", resolved.library.as_str(), resolved.name.as_str()))
+}
+
+/// Fold one worker per-export snapshot into `library!name` keys.
+///
+/// `resolve` is the fake-VA → name seam (`resolve_fake_api_at` in production)
+/// so the fold is testable without standing up a soft table. A VA that does not
+/// resolve keeps a raw key instead of vanishing: an export missing from the
+/// report is indistinguishable from one that never ran, and the difference is
+/// the whole point of the block.
+fn fold_worker_exports(
+    samples: Vec<crate::mt_runtime::WorkerExportSample>,
+    resolve: impl Fn(u64) -> Option<String>,
+) -> HashMap<String, (u64, u128)> {
+    let mut folded: HashMap<String, (u64, u128)> = HashMap::default();
+    for sample in samples {
+        let key = resolve(sample.api_va).unwrap_or_else(|| format!("va={:#x}", sample.api_va));
+        let entry = folded.entry(key).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(sample.count);
+        entry.1 = entry.1.saturating_add(u128::from(sample.handler_ns));
+    }
+    folded
 }
 
 /// `part` as tenths of a percent of `total` (integer math: the workspace
@@ -783,6 +897,18 @@ impl super::RuntimeSession {
         let snap = self.process.lock_wait_stats.snapshot();
         self.profile.guest_lock_wait_ns = u128::from(snap.guest_total_ns);
         self.profile.guest_lock_wait_max_ns = u128::from(snap.guest_max_ns);
+        self.profile.guest_lock_wait_waits = snap.guest_waits;
+        // Name the holder the max wait is attributed to, if any was published:
+        // the atomics carry the fake VA, and the soft table that decodes it
+        // lives with the process config (reading it needs no lock — the entry
+        // is cloned out from under the table's own guard).
+        let holder = (snap.max_holder_api_va != 0).then(|| {
+            let api_va = snap.max_holder_api_va;
+            let api = export_label(api_va, &self.process.config.soft_apis)
+                .unwrap_or_else(|| format!("va={api_va:#x}"));
+            format!("{api} tid={:#x}", snap.max_holder_tid)
+        });
+        self.profile.guest_lock_wait_max_holder = holder;
         self.profile.presenter_lock_wait_ns = u128::from(snap.presenter_total_ns);
         self.profile.presenter_lock_wait_max_ns = u128::from(snap.presenter_max_ns);
     }
@@ -798,6 +924,14 @@ impl super::RuntimeSession {
         self.profile.worker_handler_ns = u128::from(worker.handler_ns);
         self.profile.worker_park_ns = u128::from(worker.park_ns);
         self.profile.worker_stops = worker.stops;
+        // The per-export breakdown of the worker handler total, folded from
+        // the workers' lock-free table: `workers: handler_ms=` says how much,
+        // this says on what.
+        let soft = &self.process.config.soft_apis;
+        let folded = fold_worker_exports(self.process.worker_time.worker_exports(), |api_va| {
+            export_label(api_va, soft)
+        });
+        self.profile.worker_by_export = folded;
     }
 
     /// Per-frame timing — copy the present-side accumulators (publish,
@@ -993,14 +1127,141 @@ mod tests {
         let profile = RuntimeProfile {
             guest_lock_wait_ns: u128::from(snap.guest_total_ns),
             guest_lock_wait_max_ns: u128::from(snap.guest_max_ns),
+            guest_lock_wait_waits: snap.guest_waits,
             presenter_lock_wait_ns: u128::from(snap.presenter_total_ns),
             presenter_lock_wait_max_ns: u128::from(snap.presenter_max_ns),
             ..RuntimeProfile::default()
         };
         assert_eq!(profile.guest_lock_wait_ns(), 4_000);
         assert_eq!(profile.guest_lock_wait_max_ns(), 3_000);
+        assert_eq!(profile.guest_lock_wait_waits(), 2);
         assert_eq!(profile.presenter_lock_wait_ns(), 2_000);
         assert_eq!(profile.presenter_lock_wait_max_ns(), 2_000);
+    }
+
+    /// The lock-wait line names the holder the max wait is attributed to and
+    /// how many contended acquisitions the total is spread over; without a
+    /// published holder it prints neither an empty key nor a dangling one.
+    #[test]
+    fn report_emits_lock_wait_waits_and_max_holder() {
+        let profile = RuntimeProfile {
+            guest_lock_wait_ns: 4_000_000,
+            guest_lock_wait_max_ns: 3_500_000,
+            guest_lock_wait_waits: 7,
+            guest_lock_wait_max_holder: Some("KERNEL32.dll!LoadLibraryW tid=0x1234".to_owned()),
+            ..RuntimeProfile::default()
+        };
+        let report = profile.report();
+        assert!(report.contains("waits=7"), "{report}");
+        assert!(
+            report.contains("guest_max_holder=KERNEL32.dll!LoadLibraryW tid=0x1234"),
+            "{report}"
+        );
+        assert_eq!(profile.guest_lock_wait_waits(), 7);
+        assert_eq!(
+            profile.guest_lock_wait_max_holder(),
+            Some("KERNEL32.dll!LoadLibraryW tid=0x1234")
+        );
+
+        // Waits with no published holder: the counts still print, the key does
+        // not (an empty `guest_max_holder=` reads as a named holder named "").
+        let profile = RuntimeProfile {
+            guest_lock_wait_ns: 1_000,
+            guest_lock_wait_waits: 1,
+            ..RuntimeProfile::default()
+        };
+        let report = profile.report();
+        assert!(report.contains("waits=1"), "{report}");
+        assert!(!report.contains("guest_max_holder"), "{report}");
+    }
+
+    /// Worker handler time is reported per export, ranked, right after the
+    /// `workers:` total — and an export whose VA does not resolve keeps a raw
+    /// key instead of disappearing from the block.
+    #[test]
+    fn worker_exports_fold_and_report_by_handler_time() {
+        let folded = super::fold_worker_exports(
+            vec![
+                crate::mt_runtime::WorkerExportSample {
+                    api_va: 0x1,
+                    count: 5,
+                    handler_ns: 1_000_000,
+                },
+                crate::mt_runtime::WorkerExportSample {
+                    api_va: 0x2,
+                    count: 3,
+                    handler_ns: 9_000_000,
+                },
+                crate::mt_runtime::WorkerExportSample {
+                    api_va: 0x3,
+                    count: 7,
+                    handler_ns: 2_000_000,
+                },
+            ],
+            |api_va| match api_va {
+                0x1 => Some("KERNEL32.dll!Sleep".to_owned()),
+                0x2 => Some("USER32.dll!WaitMessage".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(folded.get("KERNEL32.dll!Sleep"), Some(&(5, 1_000_000)));
+        assert_eq!(folded.get("USER32.dll!WaitMessage"), Some(&(3, 9_000_000)));
+        assert_eq!(
+            folded.get("va=0x3"),
+            Some(&(7, 2_000_000)),
+            "an unresolved VA keeps a raw key: {folded:?}"
+        );
+
+        let profile = RuntimeProfile {
+            worker_handler_ns: 12_000_000,
+            worker_by_export: folded,
+            ..RuntimeProfile::default()
+        };
+        let report = profile.report();
+        let workers_at = report.find("workers:").expect("the workers summary line");
+        let exports_at = report.find("worker_exports:").expect("the export block");
+        assert!(
+            exports_at > workers_at,
+            "the breakdown follows the total it breaks down: {report}"
+        );
+        assert!(
+            report.contains("worker_exports: top 3 of 3 by handler time"),
+            "{report}"
+        );
+        // Descending handler time: 9 ms, then 2 ms, then 1 ms.
+        let wait_at = report.find("USER32.dll!WaitMessage").expect("ranked row");
+        let raw_at = report.find("va=0x3").expect("raw row");
+        let sleep_at = report.find("KERNEL32.dll!Sleep").expect("ranked row");
+        assert!(wait_at < raw_at && raw_at < sleep_at, "{report}");
+        assert!(
+            report.contains("      3      9.00 ms  USER32.dll!WaitMessage"),
+            "{report}"
+        );
+    }
+
+    /// The block prints at most `WORKER_EXPORT_TOP` rows, and nothing at all on
+    /// a single-threaded guest (an empty header is noise, not information).
+    #[test]
+    fn worker_export_block_is_capped_and_absent_when_empty() {
+        let profile = RuntimeProfile::default();
+        assert!(
+            !profile.report().contains("worker_exports"),
+            "no worker handler runs → no block"
+        );
+
+        let mut worker_by_export = ahash::HashMap::default();
+        for index in 0..12_u64 {
+            worker_by_export.insert(format!("lib{index}.dll!Api{index}"), (1, u128::from(index)));
+        }
+        let profile = RuntimeProfile {
+            worker_by_export,
+            ..RuntimeProfile::default()
+        };
+        let lines = profile.worker_export_lines(super::WORKER_EXPORT_TOP);
+        assert_eq!(lines.len(), 1 + super::WORKER_EXPORT_TOP);
+        assert!(lines[0].contains("top 10 of 12"), "{}", lines[0]);
+        // The largest handler time ranks first.
+        assert!(lines[1].contains("lib11.dll!Api11"), "{}", lines[1]);
     }
 
     /// A headless session (no present, no published frames) still reports
