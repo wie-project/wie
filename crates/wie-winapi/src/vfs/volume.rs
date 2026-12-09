@@ -354,7 +354,67 @@ pub fn seed_default_skeleton(bottle_root: &Path) -> std::io::Result<()> {
         let path = drive_c.join(rel);
         std::fs::create_dir_all(&path)?;
     }
-    super::guest_dlls::seed(&drive_c.join("Windows/System32"))
+    super::guest_dlls::seed(&drive_c.join("Windows/System32"))?;
+    seed_gm_dls(&drive_c)
+}
+
+/// Guest location of the General MIDI DLS bank, as `dmsynth.dll` opens it.
+pub const GUEST_GM_DLS_PATH: &str = r"C:\Windows\System32\drivers\gm.dls";
+
+/// Guest path of [`GUEST_GM_DLS_PATH`] relative to `drive_c`.
+const GM_DLS_REL: &str = "Windows/System32/drivers/gm.dls";
+
+/// The host's own General MIDI DLS bank, when the host has one.
+///
+/// macOS ships a complete GM instrument set inside the CoreAudio component, so
+/// Wine's `dmsynth.dll` gets a real bank without WIE distributing one.
+fn host_gm_dls_path() -> Option<&'static Path> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Path::new(
+            "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls",
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Copy the host bank to `drive_c/Windows/System32/drivers/gm.dls`.
+///
+/// A copy rather than a hardlink: the source is inside a SIP-protected bundle
+/// a bottle must not be able to modify, and the file is small enough that the
+/// duplicate costs less than the edge case. An existing `gm.dls` is never
+/// overwritten — a guest that replaced its bank keeps it. A missing host bank
+/// is not an error: DirectMusic then sounds wrong rather than the session
+/// failing to start.
+fn seed_gm_dls(drive_c: &Path) -> std::io::Result<()> {
+    let Some(source) = host_gm_dls_path() else {
+        return Ok(());
+    };
+    seed_gm_dls_from(source, drive_c)
+}
+
+fn seed_gm_dls_from(source: &Path, drive_c: &Path) -> std::io::Result<()> {
+    if !source.is_file() {
+        return Ok(());
+    }
+    let target = drive_c.join(GM_DLS_REL);
+    if target.is_file() {
+        return Ok(());
+    }
+    let Some(parent) = target.parent() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(parent)?;
+    match std::fs::copy(source, &target) {
+        Ok(_) => Ok(()),
+        // The bank disappeared between the `is_file` and the copy: seed
+        // nothing rather than failing the session.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// GetDriveType values (Microsoft Learn).
@@ -920,5 +980,61 @@ mod tests {
         }
         // Leave only the skeleton dirs in place — the global bottle is the
         // product's own app-data layout and legitimately persists.
+    }
+    #[test]
+    fn gm_dls_seeds_the_guest_bank_from_the_host_file() {
+        // `dmsynth.dll` opens C:\Windows\System32\drivers\gm.dls; the bank
+        // comes from the host, so a fresh bottle has a real General MIDI set
+        // without WIE shipping one.
+        let root = std::env::temp_dir().join(format!("wie-gmdls-{}", std::process::id()));
+        let source = std::env::temp_dir().join(format!("wie-gmdls-src-{}", std::process::id()));
+        let _unused = std::fs::remove_dir_all(&root);
+        std::fs::write(&source, b"RIFF....DLS ").expect("host bank fixture");
+        let drive_c = root.join("drive_c");
+
+        seed_gm_dls_from(&source, &drive_c).expect("seeding the bank must succeed");
+
+        let target = drive_c.join("Windows/System32/drivers/gm.dls");
+        assert!(target.is_file(), "bank seeded at {}", target.display());
+        assert_eq!(
+            std::fs::read(&target).expect("seeded bank"),
+            b"RIFF....DLS "
+        );
+        std::fs::remove_file(&source).ok();
+        let _unused = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gm_dls_never_overwrites_a_guest_bank() {
+        // A bottle that already holds a bank (a guest installed one) keeps it.
+        let root = std::env::temp_dir().join(format!("wie-gmdls-keep-{}", std::process::id()));
+        let source = std::env::temp_dir().join(format!("wie-gmdls-new-{}", std::process::id()));
+        let _unused = std::fs::remove_dir_all(&root);
+        std::fs::write(&source, b"host bank").expect("host bank fixture");
+        let drive_c = root.join("drive_c");
+        let target = drive_c.join("Windows/System32/drivers/gm.dls");
+        std::fs::create_dir_all(target.parent().expect("drivers dir")).expect("drivers dir");
+        std::fs::write(&target, b"guest bank").expect("existing bank");
+
+        seed_gm_dls_from(&source, &drive_c).expect("re-seeding must not error");
+
+        assert_eq!(std::fs::read(&target).expect("bank"), b"guest bank");
+        std::fs::remove_file(&source).ok();
+        let _unused = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gm_dls_seeding_is_a_no_op_without_a_host_bank() {
+        // Not macOS, or a host without the CoreAudio bank: nothing is created,
+        // and the session still starts.
+        let root = std::env::temp_dir().join(format!("wie-gmdls-none-{}", std::process::id()));
+        let _unused = std::fs::remove_dir_all(&root);
+        let drive_c = root.join("drive_c");
+        let missing = root.join("no-such-host-bank.dls");
+
+        seed_gm_dls_from(&missing, &drive_c).expect("a missing host bank is not an error");
+
+        assert!(!drive_c.join("Windows/System32/drivers").exists());
+        let _unused = std::fs::remove_dir_all(&root);
     }
 }
