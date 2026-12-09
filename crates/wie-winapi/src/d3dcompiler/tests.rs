@@ -13,8 +13,8 @@ use super::container;
 use super::disasm;
 use super::preprocess::{self, Include};
 use super::{dispatch_d3dcompiler, reflect};
-use crate::test_support::{test_engine, test_environment, test_state};
 use crate::HandlerContext;
+use crate::test_support::{test_engine, test_environment, test_state};
 use wie_cpu::CpuEngine as _;
 
 /// A vertex shader: a `cbuffer` matrix, two input semantics, one `SV_Position`
@@ -112,12 +112,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 
 /// Compile `source` the way `D3DCompile` does, or fail the test with the
 /// diagnostic text.
-fn compile_unit(
-    source: &str,
-    entry: &str,
-    profile: &str,
-    defines: &[(String, String)],
-) -> Vec<u8> {
+fn compile_unit(source: &str, entry: &str, profile: &str, defines: &[(String, String)]) -> Vec<u8> {
     let target = match Target::parse(profile) {
         Ok(target) => target,
         Err(message) => panic!("{profile}: {message}"),
@@ -202,7 +197,10 @@ fn vertex_shader_signatures_carry_the_declared_semantics() {
     let outputs = outputs(&bytes);
     let output = outputs.first().expect("one output");
     assert_eq!(output.name, "SV_POSITION");
-    assert_eq!(output.system_value, 1, "`SV_POSITION` is `D3D_NAME_POSITION`");
+    assert_eq!(
+        output.system_value, 1,
+        "`SV_POSITION` is `D3D_NAME_POSITION`"
+    );
     assert_eq!(output.mask, 0b1111);
 }
 
@@ -311,8 +309,14 @@ fn reflection_reports_the_input_parameters() {
 fn disassembly_names_the_header_and_the_instructions() {
     let bytes = compile(VERTEX, "VSMain", "vs_5_0");
     let listing = disasm::disassemble(&bytes, None).expect("the container disassembles");
-    assert!(listing.contains("vs_5_0"), "the header names the profile:\n{listing}");
-    assert!(listing.contains("dcl_constantbuffer"), "constants are declared");
+    assert!(
+        listing.contains("vs_5_0"),
+        "the header names the profile:\n{listing}"
+    );
+    assert!(
+        listing.contains("dcl_constantbuffer"),
+        "constants are declared"
+    );
     assert!(listing.contains("dcl_input"), "inputs are declared");
     assert!(listing.contains("dcl_output"), "outputs are declared");
     assert!(listing.contains("ret"), "the program ends in `ret`");
@@ -348,8 +352,14 @@ float4 PSMain(float2 uv : TEXCOORD0) : COLOR0
     assert_eq!(version & 0xFFFF_0000, 0xFFFF_0000, "a pixel shader");
     assert_eq!((version >> 8) & 0xFF, 3, "shader model 3");
     let listing = disasm::disassemble(&bytes, None).expect("legacy bytecode disassembles");
-    assert!(listing.contains("ps_3_0"), "the header names the profile:\n{listing}");
-    assert!(listing.contains("texld"), "the sample is listed:\n{listing}");
+    assert!(
+        listing.contains("ps_3_0"),
+        "the header names the profile:\n{listing}"
+    );
+    assert!(
+        listing.contains("texld"),
+        "the sample is listed:\n{listing}"
+    );
 }
 
 #[test]
@@ -382,7 +392,10 @@ float scaled = 0.0;
 "#;
     let text = preprocess::preprocess(source, "<test>", &[], None).expect("preprocesses");
     assert!(text.contains("float scaled = ((1.0) + 2.0);"), "{text}");
-    assert!(!text.contains("0.0;"), "the `#else` branch is dropped: {text}");
+    assert!(
+        !text.contains("0.0;"),
+        "the `#else` branch is dropped: {text}"
+    );
     assert!(!text.contains("#define"), "directives are consumed");
 }
 
@@ -390,8 +403,7 @@ float scaled = 0.0;
 fn preprocessor_honours_caller_definitions() {
     let source = "#if ENABLE_FOG\nfloat3 fog = float3(1, 1, 1);\n#endif\n";
     let defines = vec![("ENABLE_FOG".to_string(), "1".to_string())];
-    let text =
-        preprocess::preprocess(source, "<test>", &defines, None).expect("preprocesses");
+    let text = preprocess::preprocess(source, "<test>", &defines, None).expect("preprocesses");
     assert!(text.contains("float3 fog"), "{text}");
     let off = vec![("ENABLE_FOG".to_string(), "0".to_string())];
     let text = preprocess::preprocess(source, "<test>", &off, None).expect("preprocesses");
@@ -412,7 +424,10 @@ fn preprocessor_expands_includes_through_the_hook() {
         }
     }
     let mut table = Table {
-        files: HashMap::from([("common.hlsli", "float4 tint = float4(1.0, 1.0, 1.0, 1.0);\n")]),
+        files: HashMap::from([(
+            "common.hlsli",
+            "float4 tint = float4(1.0, 1.0, 1.0, 1.0);\n",
+        )]),
     };
     let source = "#include \"common.hlsli\"\nfloat4 use = tint;\n";
     let text = preprocess::preprocess(source, "<test>", &[], Some(&mut table))
@@ -429,8 +444,9 @@ fn preprocessor_reports_a_missing_include() {
             Err(format!("`{requested}` is not mounted"))
         }
     }
-    let error = preprocess::preprocess("#include \"gone.hlsli\"\n", "<test>", &[], Some(&mut Empty))
-        .expect_err("a missing include is an error");
+    let error =
+        preprocess::preprocess("#include \"gone.hlsli\"\n", "<test>", &[], Some(&mut Empty))
+            .expect_err("a missing include is an error");
     let rendered = error.render();
     assert!(rendered.contains("gone.hlsli"), "{rendered}");
 }
@@ -440,7 +456,10 @@ fn preprocessor_reports_a_missing_include() {
 #[test]
 fn stripping_drops_the_reflection_chunk() {
     let bytes = compile(VERTEX, "VSMain", "vs_5_0");
-    assert!(super::strip_requested(super::STRIP_REFLECTION_DATA, b"RDEF"));
+    assert!(super::strip_requested(
+        super::STRIP_REFLECTION_DATA,
+        b"RDEF"
+    ));
     assert!(!super::strip_requested(0, b"RDEF"));
     assert!(super::strip_requested(super::STRIP_DEBUG_INFO, b"ILDB"));
     assert!(!super::strip_requested(super::STRIP_DEBUG_INFO, b"SHEX"));
@@ -459,10 +478,19 @@ fn stripping_drops_the_reflection_chunk() {
 #[test]
 fn blob_parts_name_the_signature_chunks() {
     let input = super::blob_part_tags(super::BLOB_PART_INPUT_SIGNATURE).expect("input tags");
-    assert!(input.contains(&container::TAG_ISGN), "ISGN is the input part");
+    assert!(
+        input.contains(&container::TAG_ISGN),
+        "ISGN is the input part"
+    );
     let output = super::blob_part_tags(super::BLOB_PART_OUTPUT_SIGNATURE).expect("output tags");
-    assert!(output.contains(&container::TAG_OSGN), "OSGN is the output part");
-    assert!(super::blob_part_tags(0xFFFF_FFFF).is_none(), "an unknown part");
+    assert!(
+        output.contains(&container::TAG_OSGN),
+        "OSGN is the output part"
+    );
+    assert!(
+        super::blob_part_tags(0xFFFF_FFFF).is_none(),
+        "an unknown part"
+    );
 }
 
 #[test]
@@ -495,7 +523,9 @@ fn write_guest(engine: &mut wie_cpu::IcedCpu, address: u64, bytes: &[u8]) {
 /// Read `len` guest bytes.
 fn read_guest(engine: &mut wie_cpu::IcedCpu, address: u64, len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
-    engine.mem_read(address, &mut out).expect("read guest bytes");
+    engine
+        .mem_read(address, &mut out)
+        .expect("read guest bytes");
     out
 }
 
@@ -529,13 +559,13 @@ fn d3d_compile_hands_back_a_code_blob() {
         // Stack arguments 4..10: include, entry, target, flags1, flags2, outputs.
         let rsp = ctx.engine.read_rsp().expect("rsp");
         for (slot, value) in [
-            0_u64,               // pInclude
-            entry_va,            // pEntrypoint
-            target_va,           // pTarget
-            0,                   // Flags1
-            0,                   // Flags2
-            code_out,            // ppCode
-            errors_out,          // ppErrorMsgs
+            0_u64,      // pInclude
+            entry_va,   // pEntrypoint
+            target_va,  // pTarget
+            0,          // Flags1
+            0,          // Flags2
+            code_out,   // ppCode
+            errors_out, // ppErrorMsgs
         ]
         .into_iter()
         .enumerate()
@@ -548,9 +578,17 @@ fn d3d_compile_hands_back_a_code_blob() {
         let result = call(&mut ctx, "d3dcompile");
         assert_eq!(result, 0, "D3DCompile succeeds");
     }
-    let code_blob = u64::from_le_bytes(read_guest(&mut engine, code_out, 8).try_into().expect("8 bytes"));
+    let code_blob = u64::from_le_bytes(
+        read_guest(&mut engine, code_out, 8)
+            .try_into()
+            .expect("8 bytes"),
+    );
     assert_ne!(code_blob, 0, "the code blob is written");
-    let errors = u64::from_le_bytes(read_guest(&mut engine, errors_out, 8).try_into().expect("8 bytes"));
+    let errors = u64::from_le_bytes(
+        read_guest(&mut engine, errors_out, 8)
+            .try_into()
+            .expect("8 bytes"),
+    );
     assert_eq!(errors, 0, "no error blob on success");
     let record = state
         .d3dcompiler()
@@ -641,7 +679,8 @@ fn d3d_preprocess_hands_back_the_expanded_text() {
     );
     assert_ne!(blob, 0);
     let record = state.d3dcompiler().blob(blob).expect("registered");
-    let text = String::from_utf8_lossy(&read_guest(&mut engine, record.data_va, record.size)).into_owned();
+    let text =
+        String::from_utf8_lossy(&read_guest(&mut engine, record.data_va, record.size)).into_owned();
     assert!(text.contains("float v = 3.0;"), "{text}");
 }
 
@@ -674,7 +713,8 @@ fn d3d_disassemble_hands_back_a_listing() {
     );
     assert_ne!(blob, 0);
     let record = state.d3dcompiler().blob(blob).expect("registered");
-    let text = String::from_utf8_lossy(&read_guest(&mut engine, record.data_va, record.size)).into_owned();
+    let text =
+        String::from_utf8_lossy(&read_guest(&mut engine, record.data_va, record.size)).into_owned();
     assert!(text.contains("ps_5_0"), "{text}");
 }
 
@@ -696,7 +736,11 @@ fn a_missing_entry_point_is_reported() {
 
 #[test]
 fn a_syntax_error_names_the_line() {
-    let error = compile_error("float4 Main() : SV_Target\n{\n    return float4(1.0\n}\n", "Main", "ps_5_0");
+    let error = compile_error(
+        "float4 Main() : SV_Target\n{\n    return float4(1.0\n}\n",
+        "Main",
+        "ps_5_0",
+    );
     assert!(!error.is_empty(), "{error}");
 }
 

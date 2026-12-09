@@ -34,7 +34,8 @@ use anyhow::{Result, bail};
 /// is lower. Deriving from the final variant keeps the
 /// alias correct by construction: appending a variant with a higher
 /// discriminant updates this constant with it.
-pub const WINAPI_ID_COUNT: usize = WinApiId::D3d9Idirect3ddevice9Getdevicecaps.to_u16() as usize + 1;
+pub const WINAPI_ID_COUNT: usize =
+    WinApiId::D3d9Idirect3ddevice9Getdevicecaps.to_u16() as usize + 1;
 
 impl WinApiId {
     /// Discriminant as `u16` (`#[repr(u16)]`).

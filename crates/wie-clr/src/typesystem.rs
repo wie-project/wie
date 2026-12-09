@@ -294,7 +294,10 @@ impl TypeRegistry {
     }
 
     fn store_info(&mut self, id: TypeId, info: Rc<TypeInfo>) {
-        if let Some(slot) = self.infos.get_mut(usize::try_from(id.index()).unwrap_or(usize::MAX)) {
+        if let Some(slot) = self
+            .infos
+            .get_mut(usize::try_from(id.index()).unwrap_or(usize::MAX))
+        {
             *slot = Some(info);
         }
     }
@@ -416,9 +419,9 @@ fn synthetic_fields(name: &str, args: &[ClrType]) -> Option<Vec<ClrType>> {
         "System.KeyValuePair`2" => Some(vec![args.first()?.clone(), args.get(1)?.clone()]),
         "System.DateTime" | "System.TimeSpan" | "System.DateTimeOffset" => Some(vec![ClrType::I8]),
         "System.Guid" => Some(vec![ClrType::U8, ClrType::U8]),
-        "System.RuntimeTypeHandle"
-        | "System.RuntimeMethodHandle"
-        | "System.RuntimeFieldHandle" => Some(vec![ClrType::NativeInt]),
+        "System.RuntimeTypeHandle" | "System.RuntimeMethodHandle" | "System.RuntimeFieldHandle" => {
+            Some(vec![ClrType::NativeInt])
+        }
         "System.Decimal" => Some(vec![ClrType::I4, ClrType::I4, ClrType::I4, ClrType::I4]),
         _ => None,
     }
@@ -529,9 +532,7 @@ impl<H: HostBridge> ClrVm<H> {
         let base_name = if facts.extends.is_null() {
             None
         } else {
-            self.metadata(def.module)?
-                .type_name_of(facts.extends)
-                .ok()
+            self.metadata(def.module)?.type_name_of(facts.extends).ok()
         };
         info.kind = if facts.flags & TYPE_ATTRIBUTES_INTERFACE != 0 {
             TypeKind::Interface
@@ -631,8 +632,7 @@ impl<H: HostBridge> ClrVm<H> {
             }
         }
         for method in &facts.methods {
-            if method.flags & method_flags::VIRTUAL == 0
-                || method.flags & method_flags::STATIC != 0
+            if method.flags & method_flags::VIRTUAL == 0 || method.flags & method_flags::STATIC != 0
             {
                 continue;
             }
@@ -660,7 +660,8 @@ impl<H: HostBridge> ClrVm<H> {
         // interface methods, both of which change a table entry.
         let mut overrides: Vec<(String, MethodHandle)> = Vec::new();
         for (declaration, body) in &facts.method_impls {
-            let Ok(Some(declared)) = self.resolve_method_ref(def.module, *declaration, &args) else {
+            let Ok(Some(declared)) = self.resolve_method_ref(def.module, *declaration, &args)
+            else {
                 continue;
             };
             let Ok(Some(implemented)) = self.resolve_method_ref(def.module, *body, &args) else {
@@ -752,7 +753,10 @@ impl<H: HostBridge> ClrVm<H> {
                 info.size = std::mem::size_of::<usize>();
                 info.alignment = info.size;
                 // Every array is a `System.Array` and an `ICloneable`.
-                info.base = Some(self.types.id_for(&ClrType::Class("System.Array".to_owned())));
+                info.base = Some(
+                    self.types
+                        .id_for(&ClrType::Class("System.Array".to_owned())),
+                );
                 info.interfaces = vec![
                     self.types
                         .id_for(&ClrType::Class("System.ICloneable".to_owned())),
@@ -997,7 +1001,12 @@ impl<H: HostBridge> ClrVm<H> {
                 ] {
                     let candidate = ClrType::GenericInst {
                         base: Box::new(ClrType::Class(interface.to_owned())),
-                        args: vec![self.types.clr_type(element_id).cloned().unwrap_or(element.clone())],
+                        args: vec![
+                            self.types
+                                .clr_type(element_id)
+                                .cloned()
+                                .unwrap_or(element.clone()),
+                        ],
                     };
                     if candidate.name() == target_name {
                         return Ok(true);
@@ -1007,10 +1016,7 @@ impl<H: HostBridge> ClrVm<H> {
         }
 
         // An interface target is satisfied by the interface set.
-        if self
-            .type_info(target)?
-            .kind
-            == TypeKind::Interface
+        if self.type_info(target)?.kind == TypeKind::Interface
             && actual_info.interfaces.contains(&target)
         {
             return Ok(true);

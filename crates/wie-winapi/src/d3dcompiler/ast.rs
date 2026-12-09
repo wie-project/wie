@@ -28,7 +28,6 @@ impl Scalar {
             Self::Bool => 1,
         }
     }
-
 }
 
 /// A type as written.
@@ -91,9 +90,7 @@ pub(super) enum Object {
     },
     /// A `SamplerState`/`SamplerComparisonState`, or the legacy `sampler2D` family
     /// (`legacy`), which binds a texture *and* a sampler at one register.
-    Sampler {
-        legacy: LegacyShape,
-    },
+    Sampler { legacy: LegacyShape },
     /// A `Buffer`/`StructuredBuffer`/`ByteAddressBuffer` and their `RW` forms.
     Buffer {
         structured: bool,

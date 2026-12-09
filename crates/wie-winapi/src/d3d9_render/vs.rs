@@ -924,14 +924,7 @@ pub fn run_vertex_shader(program: &VsProgram<'_>, input: &VsVertexInput) -> VsOu
             pc = pc.saturating_add(1);
             continue;
         }
-        let jump = execute_one(
-            pc,
-            instr,
-            &mut regs,
-            &flow,
-            &mut state,
-            &program.samplers,
-        );
+        let jump = execute_one(pc, instr, &mut regs, &flow, &mut state, &program.samplers);
         match jump {
             Some(target) => pc = target,
             None => pc = pc.saturating_add(1),

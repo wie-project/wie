@@ -719,11 +719,7 @@ const OP_END: u32 = 0xFFFF;
 /// A Shader Model 3.0 `dcl_<usage><index> <reg>`: the register operand plus the
 /// declaration token (`usage | usage_index << 16`).
 fn dcl(reg_type: u32, num: u32, usage: u32, usage_index: u32) -> Vec<u32> {
-    vec![
-        OP_DCL,
-        dst(reg_type, num, 0xF),
-        usage | (usage_index << 16),
-    ]
+    vec![OP_DCL, dst(reg_type, num, 0xF), usage | (usage_index << 16)]
 }
 
 // Opcode-specific comparison controls (`D3DSPC_*`).
@@ -1618,8 +1614,8 @@ fn every_translated_shader_in_the_corpus_validates() {
     vs3.extend(dcl(RT_TEXCRDOUT, 1, 10, 0)); // dcl_color0 o1
     vs3.extend([
         OP_LOOP,
-        dst(RT_LOOP, 0, 0xF),     // aL
-        src(RT_CONSTINT, 0),      // i0 (the loop spec)
+        dst(RT_LOOP, 0, 0xF), // aL
+        src(RT_CONSTINT, 0),  // i0 (the loop spec)
         OP_MOV,
         dst(RT_TEMP, 31, 0xF),
         const_reg(7),

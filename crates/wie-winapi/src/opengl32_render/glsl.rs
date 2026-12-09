@@ -470,7 +470,9 @@ impl Parser {
 
     /// The token `offset` positions ahead of the cursor.
     fn peek_at(&self, offset: usize) -> &Tok {
-        self.toks.get(self.pos.saturating_add(offset)).unwrap_or(&Tok::Eof)
+        self.toks
+            .get(self.pos.saturating_add(offset))
+            .unwrap_or(&Tok::Eof)
     }
 
     fn next(&mut self) -> Tok {
@@ -617,10 +619,7 @@ impl Parser {
     }
 
     /// `uniform [BlockName] { type member; … } [instance];`.
-    fn parse_uniform_block(
-        &mut self,
-        blocks: &mut Vec<UniformBlockDecl>,
-    ) -> Result<(), String> {
+    fn parse_uniform_block(&mut self, blocks: &mut Vec<UniformBlockDecl>) -> Result<(), String> {
         let name = if self.peek_at(1) == &Tok::Sym("{".to_owned()) {
             self.expect_ident("block name")?
         } else {
@@ -1845,7 +1844,12 @@ fn link_stages(
             varying_slots.insert(varying_name.clone(), i);
         }
         register_uniforms(&parsed, &mut uniforms, &mut uniform_index);
-        link_blocks(&parsed, &mut uniforms, &mut uniform_index, &mut uniform_blocks)?;
+        link_blocks(
+            &parsed,
+            &mut uniforms,
+            &mut uniform_index,
+            &mut uniform_blocks,
+        )?;
         Some(LinkedVertexShader {
             functions: parsed.functions.clone(),
             main: parsed.main,
@@ -1880,7 +1884,12 @@ fn link_stages(
             }
         }
         register_uniforms(&parsed, &mut uniforms, &mut uniform_index);
-        link_blocks(&parsed, &mut uniforms, &mut uniform_index, &mut uniform_blocks)?;
+        link_blocks(
+            &parsed,
+            &mut uniforms,
+            &mut uniform_index,
+            &mut uniform_blocks,
+        )?;
         let fragment_output = parsed.fragment_outputs.first().cloned();
         Some(LinkedFragmentShader {
             functions: parsed.functions.clone(),
@@ -1895,8 +1904,14 @@ fn link_stages(
 
     // GLSL requires every stage of a program to declare the same `#version`.
     if let (Some(vs_index), Some(fs_index)) = (vs_index, fs_index) {
-        let vs_version = shaders.get(vs_index).and_then(|s| s.parsed.as_ref()).map(|p| p.version);
-        let fs_version = shaders.get(fs_index).and_then(|s| s.parsed.as_ref()).map(|p| p.version);
+        let vs_version = shaders
+            .get(vs_index)
+            .and_then(|s| s.parsed.as_ref())
+            .map(|p| p.version);
+        let fs_version = shaders
+            .get(fs_index)
+            .and_then(|s| s.parsed.as_ref())
+            .map(|p| p.version);
         if let (Some(vs_version), Some(fs_version)) = (vs_version, fs_version)
             && vs_version != fs_version
         {
@@ -2259,8 +2274,9 @@ fn parse_shader(source: &str, kind: u32) -> Result<ParsedShader, String> {
     }
     for block in &parsed.blocks {
         for member in &block.members {
-            let member_ty = parse_type_name(&member.type_name)
-                .ok_or_else(|| format!("unknown uniform-block member type '{}'", member.type_name))?;
+            let member_ty = parse_type_name(&member.type_name).ok_or_else(|| {
+                format!("unknown uniform-block member type '{}'", member.type_name)
+            })?;
             globals_table.insert(member.name.clone(), member_ty);
         }
     }

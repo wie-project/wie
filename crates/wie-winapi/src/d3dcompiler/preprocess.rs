@@ -144,9 +144,7 @@ impl Preprocessor<'_> {
     /// Preprocess one file's text.
     fn run(&mut self, source: &str, file: &str) -> Result<(), Diagnostic> {
         if self.depth >= MAX_DEPTH {
-            return Err(self.error(format!(
-                "`#include` nesting deeper than {MAX_DEPTH} levels"
-            )));
+            return Err(self.error(format!("`#include` nesting deeper than {MAX_DEPTH} levels")));
         }
         self.depth = self.depth.saturating_add(1);
         let outer_file = std::mem::replace(&mut self.file, file.to_string());
@@ -162,7 +160,8 @@ impl Preprocessor<'_> {
         self.depth = self.depth.saturating_sub(1);
         self.file = outer_file;
         if self.depth == 0 {
-            self.output.push_str(&format!("#line 1 \"{}\"\n", self.file));
+            self.output
+                .push_str(&format!("#line 1 \"{}\"\n", self.file));
         } else {
             // Restore the includer's numbering: the `#include` line already
             // counted, so the includer continues on the next line.
@@ -174,7 +173,9 @@ impl Preprocessor<'_> {
 
     /// Check whether the innermost `#if` level is emitting.
     fn emitting(&self) -> bool {
-        self.conditionals.last().is_none_or(|frame| frame.emitting())
+        self.conditionals
+            .last()
+            .is_none_or(|frame| frame.emitting())
     }
 
     /// One source line: a directive, or text to expand and emit.
@@ -281,8 +282,7 @@ impl Preprocessor<'_> {
                 let file = self.file.clone();
                 let line = token.parse::<u32>().unwrap_or(0);
                 if line > 0 {
-                    self.output
-                        .push_str(&format!("#line {line} \"{file}\"\n"));
+                    self.output.push_str(&format!("#line {line} \"{file}\"\n"));
                 }
                 Ok(())
             }
@@ -321,7 +321,9 @@ impl Preprocessor<'_> {
         }
         // A function-like macro's `(` must follow the name with no space.
         let params = if after.starts_with('(') {
-            let close = after.find(')').ok_or_else(|| self.error("unterminated macro parameter list"))?;
+            let close = after
+                .find(')')
+                .ok_or_else(|| self.error("unterminated macro parameter list"))?;
             let list = after.get(1..close).unwrap_or("");
             let params = list
                 .split(',')
@@ -388,9 +390,7 @@ impl Preprocessor<'_> {
     /// Expand every macro reference in `text`, to a bounded depth.
     fn expand(&mut self, text: &str, depth: usize) -> Result<String, Diagnostic> {
         if depth > MAX_DEPTH {
-            return Err(self.error(format!(
-                "macro expansion deeper than {MAX_DEPTH} levels"
-            )));
+            return Err(self.error(format!("macro expansion deeper than {MAX_DEPTH} levels")));
         }
         let mut out = String::with_capacity(text.len());
         let bytes = text.as_bytes();
@@ -631,8 +631,8 @@ enum ConditionToken {
 /// in C.
 fn condition_tokens(text: &str) -> Vec<ConditionToken> {
     const PUNCT: &[&str] = &[
-        "||", "&&", "==", "!=", "<=", ">=", "<<", ">>", "(", ")", "!", "<", ">", "+", "-", "*", "/",
-        "%", "&", "|", "^", "~",
+        "||", "&&", "==", "!=", "<=", ">=", "<<", ">>", "(", ")", "!", "<", ">", "+", "-", "*",
+        "/", "%", "&", "|", "^", "~",
     ];
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();

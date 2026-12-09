@@ -46,10 +46,7 @@ impl<H: HostBridge> ClrVm<H> {
     }
 
     pub(crate) fn rethrow(&mut self) -> Result<(), Control> {
-        let exception = self
-            .frame()?
-            .handler_exception
-            .or(self.current_exception);
+        let exception = self.frame()?.handler_exception.or(self.current_exception);
         match exception {
             Some(exception) => Err(Control::Guest(exception)),
             None => Err(Control::Error(ClrError::cil(
@@ -258,9 +255,7 @@ impl<H: HostBridge> ClrVm<H> {
                 }
                 Decision::Filter(index, clause) => {
                     let ExceptionKind::Filter { filter_offset } = clause.kind else {
-                        return Err(ClrError::cil(format!(
-                            "clause {index} is not a filter"
-                        )));
+                        return Err(ClrError::cil(format!("clause {index} is not a filter")));
                     };
                     let ip = self
                         .frame()?
@@ -272,9 +267,10 @@ impl<H: HostBridge> ClrVm<H> {
                             ))
                         })?;
                     let offset = filter_offset;
-                    let frame = self.frames.last_mut().ok_or_else(|| {
-                        ClrError::stack("filter handler with no frame to run in")
-                    })?;
+                    let frame = self
+                        .frames
+                        .last_mut()
+                        .ok_or_else(|| ClrError::stack("filter handler with no frame to run in"))?;
                     frame.stack.clear();
                     frame.ip = ip;
                     frame.last_offset = offset;

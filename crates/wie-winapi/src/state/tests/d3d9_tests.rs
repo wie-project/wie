@@ -67,11 +67,7 @@ fn test_d3d9_caps_declare_pixel_shader_pipeline() {
     assert_eq!(read_u32_at(272), 32, "PS20Caps.NumTemps must be r0..r31");
     assert_eq!(read_u32_at(276), 4, "PS20Caps.StaticFlowControlDepth");
     assert_eq!(read_u32_at(280), 512, "PS20Caps.NumInstructionSlots");
-    assert_eq!(
-        read_u32_at(296),
-        512,
-        "MaxVertexShader30InstructionSlots"
-    );
+    assert_eq!(read_u32_at(296), 512, "MaxVertexShader30InstructionSlots");
     assert_eq!(read_u32_at(300), 512, "MaxPixelShader30InstructionSlots");
 }
 
@@ -106,7 +102,9 @@ fn test_d3d9_device_caps_match_the_direct3d9_caps() {
     );
     let mut read_u32_at = |address: u64| -> u32 {
         let mut bytes = [0_u8; 4];
-        engine.mem_read(address, &mut bytes).expect("read caps field");
+        engine
+            .mem_read(address, &mut bytes)
+            .expect("read caps field");
         u32::from_le_bytes(bytes)
     };
     // Every field matches: the two handlers share one `write_device_caps`.

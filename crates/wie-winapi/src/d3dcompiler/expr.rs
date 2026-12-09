@@ -105,9 +105,7 @@ impl Gen<'_> {
             Expr::Increment(target, delta) => {
                 let place = self.place(target)?;
                 let current = self.read_place(place)?;
-                let step = self
-                    .imm_bits([*delta as u32; 4], Scalar::Int)
-                    .narrowed(1);
+                let step = self.imm_bits([*delta as u32; 4], Scalar::Int).narrowed(1);
                 let value = self.apply_binary(BinOp::Add, current, step)?;
                 self.write_place(place, value);
                 Ok(Value::Vector(value))
@@ -209,7 +207,9 @@ impl Gen<'_> {
                 let dest = self.temp();
                 let mut swizzle = IDENTITY;
                 for (lane, slot) in swizzle.iter_mut().enumerate() {
-                    *slot = component.saturating_add(u8::try_from(lane).unwrap_or(0)).min(3);
+                    *slot = component
+                        .saturating_add(u8::try_from(lane).unwrap_or(0))
+                        .min(3);
                 }
                 self.emit(
                     opcode::MOV,
@@ -232,7 +232,11 @@ impl Gen<'_> {
                     ty: *ty,
                 }))
             }
-            Var::Input { register, lanes, ty } => Ok(Value::Vector(self.copy(Src {
+            Var::Input {
+                register,
+                lanes,
+                ty,
+            } => Ok(Value::Vector(self.copy(Src {
                 reg: Reg::Input(*register),
                 swizzle: IDENTITY,
                 lanes: *lanes,
@@ -324,9 +328,9 @@ impl Gen<'_> {
                     ..src
                 }))
             }
-            Value::Matrix { .. } => Err(self.error(
-                "matrix swizzles are not lowered; index a column first",
-            )),
+            Value::Matrix { .. } => {
+                Err(self.error("matrix swizzles are not lowered; index a column first"))
+            }
             Value::Structure(fields) => fields
                 .iter()
                 .find(|(name, _)| name == field)
@@ -507,10 +511,7 @@ impl Gen<'_> {
                         self.emit(
                             opcode::MOV,
                             0,
-                            &[
-                                Operand::write(Reg::Temp(dest), 1 << lane),
-                                one.operand(),
-                            ],
+                            &[Operand::write(Reg::Temp(dest), 1 << lane), one.operand()],
                         );
                         continue;
                     } else {
@@ -534,7 +535,8 @@ impl Gen<'_> {
             }
             Type::Matrix(scalar, rows, columns) => match value {
                 Value::Matrix {
-                    columns: mut sources, ..
+                    columns: mut sources,
+                    ..
                 } => {
                     let zero = self.imm_bits([0; 4], *scalar).narrowed(*rows);
                     sources.resize(usize::from(*columns), zero);
@@ -718,7 +720,11 @@ impl Gen<'_> {
     }
 
     /// Inline a helper function call.
-    fn inline_call(&mut self, function: &Function, arguments: &[Expr]) -> Result<Value, Diagnostic> {
+    fn inline_call(
+        &mut self,
+        function: &Function,
+        arguments: &[Expr],
+    ) -> Result<Value, Diagnostic> {
         if self.inlining.iter().any(|name| name == &function.name) {
             return Err(self.error(format!("`{}` is recursive", function.name)));
         }
@@ -959,9 +965,11 @@ impl Gen<'_> {
                 self.op2(opcode::NE, folded, zero, Scalar::Uint)
             }
             "transpose" => {
-                let value = self.eval(arguments.first().ok_or_else(|| {
-                    self.error("`transpose` needs an argument")
-                })?)?;
+                let value = self.eval(
+                    arguments
+                        .first()
+                        .ok_or_else(|| self.error("`transpose` needs an argument"))?,
+                )?;
                 return self.transpose(value);
             }
             other => {
@@ -998,14 +1006,7 @@ impl Gen<'_> {
         let left = self.eval(self.argument_expr(arguments, 0)?)?;
         let right = self.eval(self.argument_expr(arguments, 1)?)?;
         match (&left, &right) {
-            (
-                Value::Matrix {
-                    columns,
-                    rows,
-                    ty,
-                },
-                Value::Vector(vector),
-            ) => {
+            (Value::Matrix { columns, rows, ty }, Value::Vector(vector)) => {
                 let columns = columns.clone();
                 let (rows, ty, vector) = (*rows, *ty, *vector);
                 let mut products = Vec::with_capacity(columns.len());
@@ -1015,27 +1016,16 @@ impl Gen<'_> {
                 }
                 Ok(Value::Vector(self.insert_lanes(&products, ty)))
             }
-            (
-                Value::Vector(vector),
-                Value::Matrix {
-                    columns,
-                    rows,
-                    ty,
-                },
-            ) => {
+            (Value::Vector(vector), Value::Matrix { columns, rows, ty }) => {
                 let columns = columns.clone();
                 let (rows, ty, vector) = (*rows, *ty, *vector);
-                Ok(Value::Vector(self.vector_times_matrix(
-                    vector, &columns, rows, ty,
-                )?))
+                Ok(Value::Vector(
+                    self.vector_times_matrix(vector, &columns, rows, ty)?,
+                ))
             }
             (Value::Matrix { .. }, Value::Matrix { .. }) => {
                 let (
-                    Value::Matrix {
-                        columns,
-                        rows,
-                        ty,
-                    },
+                    Value::Matrix { columns, rows, ty },
                     Value::Matrix {
                         columns: right_columns,
                         ..
@@ -1050,12 +1040,7 @@ impl Gen<'_> {
                 let right_columns = right_columns.clone();
                 let mut products = Vec::with_capacity(right_columns.len());
                 for column in &right_columns {
-                    products.push(self.vector_times_matrix(
-                        *column,
-                        &left_columns,
-                        rows,
-                        ty,
-                    )?);
+                    products.push(self.vector_times_matrix(*column, &left_columns, rows, ty)?);
                 }
                 Ok(Value::Matrix {
                     columns: products,
@@ -1086,9 +1071,7 @@ impl Gen<'_> {
     ) -> Result<Src, Diagnostic> {
         let width = u8::try_from(columns.len()).unwrap_or(1);
         if vector.lanes != width {
-            return Err(self.error(
-                "`mul` needs a vector as wide as the matrix has columns",
-            ));
+            return Err(self.error("`mul` needs a vector as wide as the matrix has columns"));
         }
         let mut total = self.imm_bits([0; 4], ty).narrowed(rows);
         for (index, column) in columns.iter().enumerate() {
@@ -1127,12 +1110,7 @@ impl Gen<'_> {
 
     /// Matrix transpose, one lane move per element.
     fn transpose(&mut self, value: Value) -> Result<Value, Diagnostic> {
-        let Value::Matrix {
-            columns,
-            rows,
-            ty,
-        } = value
-        else {
+        let Value::Matrix { columns, rows, ty } = value else {
             return Err(self.error("`transpose` needs a matrix"));
         };
         let columns_out = u8::try_from(columns.len()).unwrap_or(1);
@@ -1200,12 +1178,7 @@ impl Gen<'_> {
             .ok_or_else(|| self.error("this intrinsic needs more arguments"))
     }
 
-    fn two(
-        &mut self,
-        first: Option<Src>,
-        values: &[Value],
-        op: u32,
-    ) -> Result<Src, Diagnostic> {
+    fn two(&mut self, first: Option<Src>, values: &[Value], op: u32) -> Result<Src, Diagnostic> {
         let left = self.required(first)?;
         let right = self.argument(values, 1)?;
         let left = self.as_float(left);

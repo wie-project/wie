@@ -467,9 +467,7 @@ impl<'a> Translator<'a> {
                     self.line("r.input[1] = v1;");
                 } else {
                     for slot in 0..PS_INPUT_COUNT {
-                        let Some(value) =
-                            declared_input_expr(inputs.semantic(slot))
-                        else {
+                        let Some(value) = declared_input_expr(inputs.semantic(slot)) else {
                             continue;
                         };
                         self.line(&format!("r.input[{slot}] = {value};"));

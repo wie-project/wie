@@ -258,9 +258,7 @@ impl Translator<'_> {
             }
             // `oC0` is the output the pipeline reads; `oC1..oC15` are stored
             // nowhere (the device renders one target).
-            (ShaderKind::Pixel, RegType::ColorOut) => {
-                (index == 0).then(|| "r.out0".to_string())
-            }
+            (ShaderKind::Pixel, RegType::ColorOut) => (index == 0).then(|| "r.out0".to_string()),
             (ShaderKind::Pixel, RegType::Predicate) => Some("r.pred".to_string()),
             _ => None,
         }

@@ -18,9 +18,7 @@
 
 use crate::error::{ClrError, ClrResult};
 use crate::metadata::{CodedToken, table};
-use crate::types::{
-    ClrType, MethodSignature, TypeId, instantiation_from_blob, type_from_blob,
-};
+use crate::types::{ClrType, MethodSignature, TypeId, instantiation_from_blob, type_from_blob};
 use crate::typesystem::method_key;
 use crate::vm::{CallSite, CallTarget, ClrVm, HostBridge, MethodHandle};
 
@@ -168,12 +166,7 @@ impl<H: HostBridge> ClrVm<H> {
     }
 
     /// Resolve a `TypeRef` row, loading its assembly when it names one.
-    fn resolve_type_ref(
-        &mut self,
-        module: usize,
-        row: u32,
-        args: &[ClrType],
-    ) -> ClrResult<TypeId> {
+    fn resolve_type_ref(&mut self, module: usize, row: u32, args: &[ClrType]) -> ClrResult<TypeId> {
         if args.is_empty()
             && let Some(cached) = self.type_ref_cache.get(&(module, row))
         {
@@ -219,11 +212,7 @@ impl<H: HostBridge> ClrVm<H> {
 
     /// Resolve a type by name inside a module, loading a definition if the
     /// module only has a `TypeRef`.
-    pub(crate) fn resolve_type_by_name(
-        &mut self,
-        module: usize,
-        name: &str,
-    ) -> ClrResult<TypeId> {
+    pub(crate) fn resolve_type_by_name(&mut self, module: usize, name: &str) -> ClrResult<TypeId> {
         if let Ok(Some(row)) = self.metadata(module)?.find_type_def(name) {
             let match_name = self.metadata(module)?.type_def_full_name(row)?;
             return Ok(self.type_id_by_name(&match_name));
@@ -259,11 +248,7 @@ impl<H: HostBridge> ClrVm<H> {
     }
 
     /// Resolve a `Field` or field-shaped `MemberRef` token.
-    pub(crate) fn resolve_field_ref(
-        &mut self,
-        module: usize,
-        token: u32,
-    ) -> ClrResult<FieldRef> {
+    pub(crate) fn resolve_field_ref(&mut self, module: usize, token: u32) -> ClrResult<FieldRef> {
         let table_id = u8::try_from(token >> 24)
             .map_err(|_| ClrError::not_found(format!("token {token:#010x} has no table")))?;
         let row = token & 0x00FF_FFFF;
@@ -281,21 +266,13 @@ impl<H: HostBridge> ClrVm<H> {
                         })?
                 };
                 let owner = self.declaring_owner(module, owner_row)?;
-                Ok(FieldRef {
-                    module,
-                    row,
-                    owner,
-                })
+                Ok(FieldRef { module, row, owner })
             }
             table::MEMBER_REF => {
                 let (name, class, signature) = {
                     let metadata = self.metadata(module)?;
                     let member = metadata.member_ref(row)?;
-                    (
-                        member.name.clone(),
-                        member.class,
-                        member.signature.to_vec(),
-                    )
+                    (member.name.clone(), member.class, member.signature.to_vec())
                 };
                 if !is_field_signature(&signature) {
                     return Err(ClrError::type_error(format!(
@@ -430,17 +407,18 @@ impl<H: HostBridge> ClrVm<H> {
             (
                 definition.name.clone(),
                 definition.rva,
-                mapping
-                    .map(|mapping| {
-                        (
-                            metadata.module_ref_name(mapping.import_scope).unwrap_or_default(),
-                            if mapping.import_name.is_empty() {
-                                format!("#{row}")
-                            } else {
-                                mapping.import_name.clone()
-                            },
-                        )
-                    }),
+                mapping.map(|mapping| {
+                    (
+                        metadata
+                            .module_ref_name(mapping.import_scope)
+                            .unwrap_or_default(),
+                        if mapping.import_name.is_empty() {
+                            format!("#{row}")
+                        } else {
+                            mapping.import_name.clone()
+                        },
+                    )
+                }),
                 signature,
             )
         };
@@ -468,7 +446,8 @@ impl<H: HostBridge> ClrVm<H> {
                 row: coded.row,
             })),
             table::MEMBER_REF => {
-                let target = self.resolve_member_ref_impl(module, coded.row, Vec::new(), None, args)?;
+                let target =
+                    self.resolve_member_ref_impl(module, coded.row, Vec::new(), None, args)?;
                 Ok(target.site().handle)
             }
             _ => Ok(None),
@@ -511,11 +490,7 @@ impl<H: HostBridge> ClrVm<H> {
         let (name, class, signature) = {
             let metadata = self.metadata(module)?;
             let member = metadata.member_ref(row)?;
-            (
-                member.name.clone(),
-                member.class,
-                member.signature.to_vec(),
-            )
+            (member.name.clone(), member.class, member.signature.to_vec())
         };
         let signature = {
             let metadata = self.metadata(module)?;
@@ -560,12 +535,7 @@ impl<H: HostBridge> ClrVm<H> {
 
         // A definition that declares the method: its own body runs.
         if let Some(handle) = self.find_method_on(owner, &key)? {
-            return self.resolve_method_def(
-                handle.module,
-                handle.row,
-                Some(owner),
-                method_args,
-            );
+            return self.resolve_method_def(handle.module, handle.row, Some(owner), method_args);
         }
         let site = self.build_site(
             MethodHandle {
@@ -689,7 +659,9 @@ impl<H: HostBridge> ClrVm<H> {
         let mut candidates: Vec<(String, MethodHandle)> = info
             .methods
             .iter()
-            .filter(|(key, _)| key.starts_with(method) && key.as_bytes().get(method.len()) == Some(&b'('))
+            .filter(|(key, _)| {
+                key.starts_with(method) && key.as_bytes().get(method.len()) == Some(&b'(')
+            })
             .map(|(key, handle)| (key.clone(), *handle))
             .collect();
         candidates.sort_by(|a, b| a.0.cmp(&b.0));

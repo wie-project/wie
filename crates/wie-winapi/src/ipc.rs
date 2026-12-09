@@ -135,7 +135,10 @@ impl SharedSection {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let end = start.saturating_add(want).min(bytes.len());
-        bytes.get(start..end).map(<[u8]>::to_vec).unwrap_or_default()
+        bytes
+            .get(start..end)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
     }
 
     /// Write `data` at `offset`, clipped to the section.
@@ -358,11 +361,7 @@ impl IpcRegistry {
     }
 
     /// Create or find a named section.
-    pub fn create_section(
-        &mut self,
-        name: &str,
-        size: u64,
-    ) -> (Arc<SharedSection>, bool) {
+    pub fn create_section(&mut self, name: &str, size: u64) -> (Arc<SharedSection>, bool) {
         let key = normalize_name(name);
         if let Some(NamedObject::Section(existing)) = self.named.get(&key) {
             return (Arc::clone(existing), true);
@@ -400,7 +399,11 @@ impl IpcRegistry {
 // ── Registry façades for the handlers ───────────────────────────────────────
 
 /// Create or find a named event (see [`IpcRegistry::create_event`]).
-pub fn create_named_event(name: &str, manual_reset: bool, initial: bool) -> (Arc<EventObject>, bool) {
+pub fn create_named_event(
+    name: &str,
+    manual_reset: bool,
+    initial: bool,
+) -> (Arc<EventObject>, bool) {
     lock_registry().create_event(name, manual_reset, initial)
 }
 
@@ -774,7 +777,10 @@ mod tests {
         let (parent_event, existed) = create_named_event(&name, true, false);
         assert!(!existed, "first creation is fresh");
         let (child_event, existed_again) = create_named_event(&name, true, false);
-        assert!(existed_again, "second creation reports ERROR_ALREADY_EXISTS");
+        assert!(
+            existed_again,
+            "second creation reports ERROR_ALREADY_EXISTS"
+        );
         assert!(!child_event.is_signaled(), "starts un-signaled");
         parent_event.set();
         assert!(

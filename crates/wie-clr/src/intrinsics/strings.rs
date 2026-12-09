@@ -26,7 +26,12 @@ pub(crate) fn string<H: HostBridge>(
         "Join" => {
             let separator = string_at(vm, args, 0).unwrap_or_default();
             let items: Vec<ClrValue> = object_at(args, 1)
-                .and_then(|id| vm.heap().try_get(id).and_then(ClrObject::elements).map(<[ClrValue]>::to_vec))
+                .and_then(|id| {
+                    vm.heap()
+                        .try_get(id)
+                        .and_then(ClrObject::elements)
+                        .map(<[ClrValue]>::to_vec)
+                })
                 .unwrap_or_default();
             let mut rendered = Vec::with_capacity(items.len());
             for item in items {
@@ -121,7 +126,9 @@ pub(crate) fn string<H: HostBridge>(
             ClrValue::ObjectRef(vm.allocate_string(replaced))
         }
         "Contains" => ClrValue::Bool(text.contains(&string_at(vm, args, 1).unwrap_or_default())),
-        "StartsWith" => ClrValue::Bool(text.starts_with(&string_at(vm, args, 1).unwrap_or_default())),
+        "StartsWith" => {
+            ClrValue::Bool(text.starts_with(&string_at(vm, args, 1).unwrap_or_default()))
+        }
         "EndsWith" => ClrValue::Bool(text.ends_with(&string_at(vm, args, 1).unwrap_or_default())),
         "IndexOf" | "IndexOfOrdinal" => {
             let needle = string_at(vm, args, 1).unwrap_or_default();
@@ -138,8 +145,10 @@ pub(crate) fn string<H: HostBridge>(
         }
         "Equals" => ClrValue::Bool(equal(vm, args)),
         "CompareTo" => ClrValue::I4(match string_at(vm, args, 1) {
-            Some(other) => i32::from(text.as_str() > other.as_str())
-                - i32::from(text.as_str() < other.as_str()),
+            Some(other) => {
+                i32::from(text.as_str() > other.as_str())
+                    - i32::from(text.as_str() < other.as_str())
+            }
             None => 1,
         }),
         "GetHashCode" => ClrValue::I4(string_hash(&text)),
@@ -253,7 +262,9 @@ fn index_of(haystack: &str, needle: &str) -> i32 {
 fn string_hash(text: &str) -> i32 {
     let mut hash: i32 = 5381;
     for ch in text.chars() {
-        hash = hash.wrapping_mul(33).wrapping_add(i32::try_from(u32::from(ch)).unwrap_or(0));
+        hash = hash
+            .wrapping_mul(33)
+            .wrapping_add(i32::try_from(u32::from(ch)).unwrap_or(0));
     }
     hash
 }
@@ -293,7 +304,9 @@ pub(crate) fn string_builder<H: HostBridge>(
             ClrValue::ObjectRef(id)
         }
         "Insert" => {
-            let index = usize::try_from(int_at(args, 1)).unwrap_or(0).min(current.len());
+            let index = usize::try_from(int_at(args, 1))
+                .unwrap_or(0)
+                .min(current.len());
             let mut text = current;
             text.insert_str(index, &display(vm, args.get(2).unwrap_or(&ClrValue::Null)));
             set_builder(vm, id, text);
@@ -448,9 +461,9 @@ pub(crate) fn encoding<H: HostBridge>(
             ClrValue::ObjectRef(vm.allocate_string(text))
         }
         "GetByteCount" => ClrValue::I4(match object_at(args, 1) {
-            Some(id) => vm.string_value(id).map_or(0, |text| {
-                i32::try_from(text.len()).unwrap_or(i32::MAX)
-            }),
+            Some(id) => vm
+                .string_value(id)
+                .map_or(0, |text| i32::try_from(text.len()).unwrap_or(i32::MAX)),
             None => 0,
         }),
         "get_WebName" | "get_EncodingName" => {

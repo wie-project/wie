@@ -1,7 +1,6 @@
 use super::{
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    HandlerContext, Result, WinApiHandlerResult, ret_bool_true, ret_u64, write_guest_u32,
-    write_guest_u64,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, HandlerContext, Result,
+    WinApiHandlerResult, ret_bool_true, ret_u64, write_guest_u32, write_guest_u64,
 };
 use crate::win64_args::arg;
 
@@ -52,7 +51,8 @@ fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
     let size_high = engine
         .read_r9()
         .context("failed to read R9 for CreateFileMapping")?;
-    let size_low = arg(engine, 4).context("failed to read dwMaximumSizeLow for CreateFileMapping")?;
+    let size_low =
+        arg(engine, 4).context("failed to read dwMaximumSizeLow for CreateFileMapping")?;
     let name_va = arg(engine, 5).unwrap_or(0);
 
     if name_va != 0 || file_handle == crate::kernel32::INVALID_HANDLE_VALUE {

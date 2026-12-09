@@ -191,7 +191,8 @@ pub fn handle_co_register_class_object(
         return ctx.finish(u64::from(E_INVALIDARG));
     }
     let cookie = lock_classes().register(&class_id, factory, class_context, flags);
-    let cookie_low = u32::try_from(cookie & 0xffff_ffff).context("class cookie does not fit u32")?;
+    let cookie_low =
+        u32::try_from(cookie & 0xffff_ffff).context("class cookie does not fit u32")?;
     crate::guest_memory::write_u32(engine, cookie_va, cookie_low)
         .context("failed to write the class registration cookie")?;
     tracing::debug!(class_id = %class_id, factory, class_context, "CoRegisterClassObject");
@@ -200,9 +201,7 @@ pub fn handle_co_register_class_object(
 }
 
 /// Handles `OLE32.dll!CoRevokeClassObject`.
-pub fn handle_co_revoke_class_object(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
+pub fn handle_co_revoke_class_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let cookie_raw = ctx.engine.read_rcx()?;
     let cookie = cookie_raw & 0xffff_ffff;
     let status = if lock_classes().revoke(cookie) {
@@ -238,8 +237,7 @@ pub fn handle_co_get_class_object(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let registry = lock_classes();
     let Some(registered) = registry.get(&class_id, class_context) else {
         drop(registry);
-        ctx.last_error()
-            .set_process_last_error(REGDB_E_CLASSNOTREG);
+        ctx.last_error().set_process_last_error(REGDB_E_CLASSNOTREG);
         return ctx.finish(u64::from(REGDB_E_CLASSNOTREG));
     };
     let factory = registered.factory;

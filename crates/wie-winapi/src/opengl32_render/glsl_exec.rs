@@ -161,9 +161,7 @@ impl<'a> Interp<'a> {
     fn read_vs_builtin(&self, name: &str) -> GlslVal {
         let inputs = self.vs_inputs.as_ref();
         match name {
-            "gl_VertexID" => {
-                inputs.map_or(GlslVal::F32(0.0), |i| GlslVal::F32(i.vertex_id as f32))
-            }
+            "gl_VertexID" => inputs.map_or(GlslVal::F32(0.0), |i| GlslVal::F32(i.vertex_id as f32)),
             "gl_InstanceID" => {
                 inputs.map_or(GlslVal::F32(0.0), |i| GlslVal::F32(i.instance_id as f32))
             }

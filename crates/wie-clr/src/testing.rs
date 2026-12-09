@@ -85,10 +85,7 @@ impl Ref {
         match self {
             Self::TypeDef(_) | Self::Null => 0,
             Self::MethodDef(row) => (row << 1) | 1,
-            Self::TypeRef(_)
-            | Self::MemberRef(_)
-            | Self::TypeSpec(_)
-            | Self::AssemblyRef(_) => 0,
+            Self::TypeRef(_) | Self::MemberRef(_) | Self::TypeSpec(_) | Self::AssemblyRef(_) => 0,
         }
     }
 
@@ -299,13 +296,7 @@ impl MetadataBuilder {
     }
 
     /// Add a `GenericParam` row for a type or method.
-    pub(crate) fn generic_param(
-        &mut self,
-        owner: Ref,
-        number: u32,
-        flags: u32,
-        name: &str,
-    ) -> u32 {
+    pub(crate) fn generic_param(&mut self, owner: Ref, number: u32, flags: u32, name: &str) -> u32 {
         let name = self.string(name);
         self.push_row(
             table::GENERIC_PARAM,

@@ -564,7 +564,10 @@ impl TpRuntime {
             }
             timer.running = timer.running.saturating_add(1);
             timer.due = if timer.period_ms > 0 {
-                Some(now.checked_add(Duration::from_millis(u64::from(timer.period_ms))).unwrap_or(now))
+                Some(
+                    now.checked_add(Duration::from_millis(u64::from(timer.period_ms)))
+                        .unwrap_or(now),
+                )
             } else {
                 None
             };
@@ -604,7 +607,12 @@ impl TpRuntime {
             let args = if wait.register_wait {
                 [wait.parameter, u64::from(fired == WAIT_TIMEOUT), 0, 0]
             } else {
-                [TP_CALLBACK_INSTANCE, wait.parameter, handle, u64::from(fired)]
+                [
+                    TP_CALLBACK_INSTANCE,
+                    wait.parameter,
+                    handle,
+                    u64::from(fired),
+                ]
             };
             out.push(TpDispatch {
                 kind: if wait.register_wait {
@@ -619,7 +627,9 @@ impl TpRuntime {
             budget = budget.saturating_sub(1);
         }
 
-        self.live = self.live.saturating_add(u32::try_from(out.len()).unwrap_or(0));
+        self.live = self
+            .live
+            .saturating_add(u32::try_from(out.len()).unwrap_or(0));
         out
     }
 }
@@ -1279,7 +1289,6 @@ pub(crate) fn handle_peek_named_pipe(ctx: &mut HandlerContext<'_>) -> Result<Win
     ctx.finish(1)
 }
 
-
 /// Why a pipe end has nobody to talk to, as the error code Windows reports.
 ///
 /// The distinction matters to callers: a *disconnected* instance can reconnect
@@ -1624,12 +1633,7 @@ fn call_named_pipe(
     );
     // A completed call releases its temporary client end; a parked one keeps it
     // so the re-entry reads the reply from the same instance.
-    if !ctx
-        .state
-        .os_floor()
-        .pending_transacts
-        .contains_key(&tid)
-    {
+    if !ctx.state.os_floor().pending_transacts.contains_key(&tid) {
         close_client_end(ctx.state, handle);
     }
     result
@@ -1802,9 +1806,9 @@ fn reap_finished_callback_threads(state: &mut crate::WinApiState) {
     for tid in finished {
         let _previous = state.kernel.threads.by_tid.remove(&tid);
         let _context = state.kernel.sync.thread_cpu.remove(&tid);
-        state.kernel.sync.objects.retain(|_, object| {
-            !matches!(object, crate::KernelObject::Thread(thread) if thread.tid == tid)
-        });
+        state.kernel.sync.objects.retain(
+            |_, object| !matches!(object, crate::KernelObject::Thread(thread) if thread.tid == tid),
+        );
     }
 }
 
@@ -2543,8 +2547,8 @@ pub(crate) fn handle_is_process_in_job(
 )]
 mod tests {
     use super::*;
-    use crate::test_support::{test_engine, test_environment, test_state};
     use crate::WinApiState;
+    use crate::test_support::{test_engine, test_environment, test_state};
     use wie_cpu::IcedCpu;
 
     /// Where the tests stage a wide pipe name.
@@ -2603,7 +2607,9 @@ mod tests {
                 bytes.extend_from_slice(&unit.to_le_bytes());
             }
             bytes.extend_from_slice(&[0, 0]);
-            self.engine.mem_write(va, &bytes).expect("write wide string");
+            self.engine
+                .mem_write(va, &bytes)
+                .expect("write wide string");
         }
 
         fn write_bytes(&mut self, va: u64, data: &[u8]) {
@@ -2647,7 +2653,12 @@ mod tests {
         /// Create a server end of [`PIPE_NAME`].
         fn create_server(&mut self, pipe_mode: u64) -> u64 {
             self.write_wide(NAME_SCRATCH, PIPE_NAME);
-            self.set_regs(NAME_SCRATCH, DUPLEX, pipe_mode, u64::from(PIPE_UNLIMITED_INSTANCES));
+            self.set_regs(
+                NAME_SCRATCH,
+                DUPLEX,
+                pipe_mode,
+                u64::from(PIPE_UNLIMITED_INSTANCES),
+            );
             self.stack_args(&[4096, 4096, 1000, 0]);
             self.call_ok(handle_create_named_pipe_w)
         }
@@ -2667,7 +2678,12 @@ mod tests {
                 .expect("pipe write must not block when the ring has room")
         }
 
-        fn pipe_read(&mut self, handle: u64, len: usize, count_out: u64) -> std::result::Result<u64, crate::WinApiControlSignal> {
+        fn pipe_read(
+            &mut self,
+            handle: u64,
+            len: usize,
+            count_out: u64,
+        ) -> std::result::Result<u64, crate::WinApiControlSignal> {
             let want = u64::try_from(len).expect("length");
             self.set_regs(handle, DATA_SCRATCH, want, count_out);
             self.call(|ctx| handle_pipe_read(ctx, handle, DATA_SCRATCH, want, count_out))
@@ -2712,7 +2728,11 @@ mod tests {
         // server → client.
         h.pipe_write(server, b"pong!!");
         let count_va = 0xA010;
-        assert_eq!(h.pipe_read(client, 16, count_va).expect("read must not block"), 1);
+        assert_eq!(
+            h.pipe_read(client, 16, count_va)
+                .expect("read must not block"),
+            1
+        );
         assert_eq!(h.read_u32_at(count_va), 6);
         assert_eq!(h.read_bytes(DATA_SCRATCH, 6), b"pong!!");
     }
@@ -2729,7 +2749,11 @@ mod tests {
         assert_eq!(h.pipe_read(server, 2, count_va).expect("read"), 1);
         assert_eq!(h.read_bytes(DATA_SCRATCH, 2), b"ab");
         assert_eq!(h.pipe_read(server, 8, count_va).expect("read"), 1);
-        assert_eq!(h.read_u32_at(count_va), 3, "the remainder spans both writes");
+        assert_eq!(
+            h.read_u32_at(count_va),
+            3,
+            "the remainder spans both writes"
+        );
         assert_eq!(h.read_bytes(DATA_SCRATCH, 3), b"cde");
     }
 
@@ -2791,7 +2815,11 @@ mod tests {
         assert_eq!(h.call_ok(handle_peek_named_pipe), 1);
         assert_eq!(h.read_u32_at(count_va), 4, "peek copies into the buffer");
         assert_eq!(h.read_u32_at(total_va), 8, "everything is still available");
-        assert_eq!(h.read_u32_at(left_va), 0, "byte mode reports no message left");
+        assert_eq!(
+            h.read_u32_at(left_va),
+            0,
+            "byte mode reports no message left"
+        );
         assert_eq!(h.read_bytes(DATA_SCRATCH, 4), b"peek");
 
         // Peeking consumed nothing: the full 8 bytes are still readable.
@@ -2892,7 +2920,10 @@ mod tests {
         let server = h.create_server(0);
         // Before a client attaches, connecting blocks.
         h.set_regs(server, 0, 0, 0);
-        assert!(h.call(handle_connect_named_pipe).is_err(), "ConnectNamedPipe must park while no client is attached");
+        assert!(
+            h.call(handle_connect_named_pipe).is_err(),
+            "ConnectNamedPipe must park while no client is attached"
+        );
 
         let client = h.open_client();
         h.set_regs(server, 0, 0, 0);
@@ -2904,14 +2935,22 @@ mod tests {
         assert_eq!(h.call_ok(handle_disconnect_named_pipe), 1);
         // Undelivered bytes belonged to the dropped connection.
         let count_va = 0xA070;
-        assert_eq!(h.pipe_read(server, 16, count_va).expect("read must not park"), 0);
+        assert_eq!(
+            h.pipe_read(server, 16, count_va)
+                .expect("read must not park"),
+            0
+        );
         assert_eq!(h.state.process.last_error, ERROR_PIPE_NOT_CONNECTED);
 
         // Closing the server end breaks the client's side instead.
         h.set_regs(server, 0, 0, 0);
         assert_eq!(h.call_ok(crate::kernel32::file_io::handle_close_handle), 1);
         let count_va = 0xA074;
-        assert_eq!(h.pipe_read(client, 16, count_va).expect("read must not park"), 0);
+        assert_eq!(
+            h.pipe_read(client, 16, count_va)
+                .expect("read must not park"),
+            0
+        );
         assert_eq!(h.state.process.last_error, ERROR_BROKEN_PIPE);
     }
 
@@ -2930,7 +2969,10 @@ mod tests {
         // With the one instance attached there is nothing free to wait for.
         let _client = h.open_client();
         h.set_regs(NAME_SCRATCH, 0, 0, 0);
-        assert!(h.call(handle_wait_named_pipe_w).is_err(), "WaitNamedPipe must park once every instance is attached");
+        assert!(
+            h.call(handle_wait_named_pipe_w).is_err(),
+            "WaitNamedPipe must park once every instance is attached"
+        );
     }
 
     #[test]
@@ -2954,17 +2996,17 @@ mod tests {
 
         // Switch the handle to message reads and PIPE_NOWAIT.
         let mode_va = 0xA090;
-        h.write_bytes(mode_va, &(PIPE_READMODE_MESSAGE | PIPE_NOWAIT).to_le_bytes());
+        h.write_bytes(
+            mode_va,
+            &(PIPE_READMODE_MESSAGE | PIPE_NOWAIT).to_le_bytes(),
+        );
         h.set_regs(server, mode_va, 0, 0);
         assert_eq!(h.call_ok(handle_set_named_pipe_handle_state), 1);
 
         let state_va = 0xA094;
         h.set_regs(server, state_va, 0, 0);
         assert_eq!(h.call_ok(handle_get_named_pipe_handle_state_w), 1);
-        assert_eq!(
-            h.read_u32_at(state_va),
-            PIPE_READMODE_MESSAGE | PIPE_NOWAIT
-        );
+        assert_eq!(h.read_u32_at(state_va), PIPE_READMODE_MESSAGE | PIPE_NOWAIT);
     }
 
     #[test]
@@ -3093,7 +3135,10 @@ mod tests {
         assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
         let spawn = h.state.kernel.sync.pending_spawns[0].clone();
         assert_eq!(spawn.start_address, CALLBACK);
-        let context = h.state.saved_thread_context(spawn.tid).expect("timer context");
+        let context = h
+            .state
+            .saved_thread_context(spawn.tid)
+            .expect("timer context");
         assert_eq!(context.gpr[2], PARAMETER, "RDX = parameter");
         assert_eq!(context.gpr[8], timer, "R8 = the timer object");
 
@@ -3140,7 +3185,11 @@ mod tests {
         h.set_regs(timer, due_va, 25, 0);
         let _ = h.call_ok(handle_tp_set_timer);
         h.set_regs(timer, 0, 0, 0);
-        assert_eq!(h.call_ok(handle_tp_is_timer_set), 1, "a periodic timer stays armed");
+        assert_eq!(
+            h.call_ok(handle_tp_is_timer_set),
+            1,
+            "a periodic timer stays armed"
+        );
     }
 
     #[test]
@@ -3156,9 +3205,15 @@ mod tests {
         poll_threadpool(&mut h.engine, &mut h.state);
         assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
         let spawn = h.state.kernel.sync.pending_spawns[0].clone();
-        let context = h.state.saved_thread_context(spawn.tid).expect("wait context");
+        let context = h
+            .state
+            .saved_thread_context(spawn.tid)
+            .expect("wait context");
         assert_eq!(context.gpr[1], PARAMETER, "RCX = lpParameter");
-        assert_eq!(context.gpr[2], 0, "RDX = FALSE (the wait fired, not the timeout)");
+        assert_eq!(
+            context.gpr[2], 0,
+            "RDX = FALSE (the wait fired, not the timeout)"
+        );
         assert_eq!(spawn.start_address, CALLBACK);
 
         // Without WT_EXECUTEONLYONCE the registration re-arms.
@@ -3197,7 +3252,10 @@ mod tests {
         poll_threadpool(&mut h.engine, &mut h.state);
         assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
         let spawn = h.state.kernel.sync.pending_spawns[0].clone();
-        let context = h.state.saved_thread_context(spawn.tid).expect("wait context");
+        let context = h
+            .state
+            .saved_thread_context(spawn.tid)
+            .expect("wait context");
         assert_eq!(context.gpr[2], 1, "RDX = TRUE: the timeout fired");
     }
 
@@ -3210,7 +3268,10 @@ mod tests {
         assert_eq!(h.call_ok(handle_tp_simple_try_post), 1);
         assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
         let spawn = h.state.kernel.sync.pending_spawns[0].clone();
-        let context = h.state.saved_thread_context(spawn.tid).expect("simple context");
+        let context = h
+            .state
+            .saved_thread_context(spawn.tid)
+            .expect("simple context");
         assert_eq!(context.gpr[1], TP_CALLBACK_INSTANCE);
         assert_eq!(context.gpr[2], PARAMETER);
         assert_eq!(context.gpr[8], 0);
@@ -3221,8 +3282,14 @@ mod tests {
         assert_eq!(h.call_ok(handle_queue_user_work_item), 1);
         assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
         let spawn = h.state.kernel.sync.pending_spawns[0].clone();
-        let context = h.state.saved_thread_context(spawn.tid).expect("work item context");
-        assert_eq!(context.gpr[1], PARAMETER, "RCX = the queue-user-work-item context");
+        let context = h
+            .state
+            .saved_thread_context(spawn.tid)
+            .expect("work item context");
+        assert_eq!(
+            context.gpr[1], PARAMETER,
+            "RCX = the queue-user-work-item context"
+        );
         assert_eq!(context.gpr[2], 0);
     }
 
@@ -3290,4 +3357,3 @@ mod tests {
         assert_eq!(h.call_ok(handle_tp_is_timer_set), 0);
     }
 }
-

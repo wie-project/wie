@@ -780,10 +780,14 @@ pub fn decode_shader_version(token: u32) -> Option<(ShaderKind, u32, u32)> {
     let major = (token >> 8) & 0xFF;
     let minor = token & 0xFF;
     match tag {
-        D3DPS_VERSION_TAG if (major == 2 && matches!(minor, 0..=2 | 0xFE)) || (major == 3 && minor == 0) => {
+        D3DPS_VERSION_TAG
+            if (major == 2 && matches!(minor, 0..=2 | 0xFE)) || (major == 3 && minor == 0) =>
+        {
             Some((ShaderKind::Pixel, major, minor))
         }
-        D3DVS_VERSION_TAG if (major == 2 && matches!(minor, 0..=1)) || (major == 3 && minor == 0) => {
+        D3DVS_VERSION_TAG
+            if (major == 2 && matches!(minor, 0..=1)) || (major == 3 && minor == 0) =>
+        {
             Some((ShaderKind::Vertex, major, minor))
         }
         _ => None,
@@ -831,8 +835,7 @@ fn parse_operand(token: u32) -> Operand {
         D3DSPR_CONST4 => 6144,
         _ => 0,
     };
-    let reg_num =
-        u16::try_from((token & D3DSP_REGNUM_MASK).wrapping_add(bank_offset)).unwrap_or(0);
+    let reg_num = u16::try_from((token & D3DSP_REGNUM_MASK).wrapping_add(bank_offset)).unwrap_or(0);
     let relative = token & RELATIVE_ADDRESSING_MASK != 0;
     let src_mod = u8::try_from((token & D3DSP_SRCMOD_MASK) >> D3DSP_SRCMOD_SHIFT).unwrap_or(0);
     let dst_mod = u8::try_from((token & D3DSP_DSTMOD_MASK) >> D3DSP_DSTMOD_SHIFT).unwrap_or(0);
@@ -876,11 +879,11 @@ pub fn instruction_payload_len(opcode: u32, major: u32) -> Option<usize> {
         // `dcl_<semantic> dst` — the register operand plus, from Shader Model
         // 3.0 on, the declaration token (`usage | usage_index << 16`).
         D3DSIO_DCL => Some(if major >= 3 { 2 } else { 1 }),
-        D3DSIO_TEXKILL | D3DSIO_TEXCOORD | D3DSIO_IF | D3DSIO_LABEL
-        | D3DSIO_BREAKP | D3DSIO_EXPP | D3DSIO_LOGP | D3DSIO_TEXBEM | D3DSIO_TEXBEML
-        | D3DSIO_TEXREG2AR | D3DSIO_TEXREG2GB | D3DSIO_TEXREG2RGB | D3DSIO_TEXDP3
-        | D3DSIO_TEXM3x3 | D3DSIO_TEXM3x3DIFF | D3DSIO_TEXM3x3SPEC | D3DSIO_TEXM3x3VSPEC
-        | D3DSIO_TEXM3x2PAD | D3DSIO_TEXM3x3PAD | D3DSIO_TEXDEPTH => Some(1),
+        D3DSIO_TEXKILL | D3DSIO_TEXCOORD | D3DSIO_IF | D3DSIO_LABEL | D3DSIO_BREAKP
+        | D3DSIO_EXPP | D3DSIO_LOGP | D3DSIO_TEXBEM | D3DSIO_TEXBEML | D3DSIO_TEXREG2AR
+        | D3DSIO_TEXREG2GB | D3DSIO_TEXREG2RGB | D3DSIO_TEXDP3 | D3DSIO_TEXM3x3
+        | D3DSIO_TEXM3x3DIFF | D3DSIO_TEXM3x3SPEC | D3DSIO_TEXM3x3VSPEC | D3DSIO_TEXM3x2PAD
+        | D3DSIO_TEXM3x3PAD | D3DSIO_TEXDEPTH => Some(1),
         D3DSIO_MOV | D3DSIO_RCP | D3DSIO_RSQ | D3DSIO_EXP | D3DSIO_LOG | D3DSIO_LIT
         | D3DSIO_FRC | D3DSIO_ABS | D3DSIO_NRM | D3DSIO_MOVA | D3DSIO_DSX | D3DSIO_DSY
         | D3DSIO_LOOP | D3DSIO_REP | D3DSIO_CALL | D3DSIO_DEFB | D3DSIO_DEFI | D3DSIO_IFC
@@ -1115,7 +1118,8 @@ pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
                 .context("comment payload past end of bytecode")?;
             continue;
         }
-        let (instr, consumed) = parse_instruction(kind, major, bytecode.get(cursor..).unwrap_or(&[]))?;
+        let (instr, consumed) =
+            parse_instruction(kind, major, bytecode.get(cursor..).unwrap_or(&[]))?;
         if let PsOp::Def = instr.op {
             let dst = instr.dst.context("def instruction missing destination")?;
             // The four float DWORDs sit right after the operand token.
@@ -1140,14 +1144,16 @@ pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
             // after the register (`usage | usage_index << 16`); the Shader
             // Model 2.0 form has no semantic at all.
             let semantic = if major >= 3 {
-                bytecode.get(cursor.saturating_add(2)).map(|token| Semantic {
-                    usage: u8::try_from(token & DECL_USAGE_MASK).unwrap_or(0),
-                    usage_index: u8::try_from(
-                        (token & (DECL_USAGEINDEX_MASK << DECL_USAGEINDEX_SHIFT))
-                            >> DECL_USAGEINDEX_SHIFT,
-                    )
-                    .unwrap_or(0),
-                })
+                bytecode
+                    .get(cursor.saturating_add(2))
+                    .map(|token| Semantic {
+                        usage: u8::try_from(token & DECL_USAGE_MASK).unwrap_or(0),
+                        usage_index: u8::try_from(
+                            (token & (DECL_USAGEINDEX_MASK << DECL_USAGEINDEX_SHIFT))
+                                >> DECL_USAGEINDEX_SHIFT,
+                        )
+                        .unwrap_or(0),
+                    })
             } else {
                 None
             };
@@ -1642,9 +1648,7 @@ mod tests {
         assert_eq!(inputs.semantic(2), None, "v2 was never declared");
         assert!(inputs.v_pos, "dcl vPos was declared");
         assert!(inputs.v_face, "dcl vFace was declared");
-        let sampler = shader
-            .declaration(RegType::Sampler, 0)
-            .expect("dcl_2d s0");
+        let sampler = shader.declaration(RegType::Sampler, 0).expect("dcl_2d s0");
         assert_eq!(sampler.tex_type, Some(2));
 
         let ops: Vec<PsOp> = shader.instructions.iter().map(|i| i.op).collect();

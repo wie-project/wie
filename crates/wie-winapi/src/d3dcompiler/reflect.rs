@@ -114,8 +114,15 @@ pub(super) struct ReflectedVariable {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReflectedObject {
     Shader(usize),
-    ConstantBuffer { shader: usize, buffer: usize },
-    Variable { shader: usize, buffer: usize, variable: usize },
+    ConstantBuffer {
+        shader: usize,
+        buffer: usize,
+    },
+    Variable {
+        shader: usize,
+        buffer: usize,
+        variable: usize,
+    },
     Type {
         shader: usize,
         buffer: usize,
@@ -133,9 +140,8 @@ pub(super) enum ReflectedObject {
 /// Not a DXBC container, or a container with no `RDEF` chunk (shader model 1–3
 /// bytecode has a `CTAB` instead, which this front end does not read).
 pub(super) fn reflect(bytecode: &[u8]) -> Result<Reflection, Diagnostic> {
-    let chunks = container::parse(bytecode).ok_or_else(|| {
-        Diagnostic::new("<bytecode>", 0, 0, "the blob is not a DXBC container")
-    })?;
+    let chunks = container::parse(bytecode)
+        .ok_or_else(|| Diagnostic::new("<bytecode>", 0, 0, "the blob is not a DXBC container"))?;
     let program = container::find(&chunks, &[container::TAG_SHEX, container::TAG_SHDR])
         .map(|chunk| chunk.payload);
     let Some(program) = program else {
@@ -216,7 +222,9 @@ fn scan_program(payload: &[u8]) -> (u32, u32, [u32; 3]) {
             // plus one dword.
             let mut group = [1u32; 3];
             for (dimension, slot) in group.iter_mut().enumerate() {
-                let at = cursor.saturating_add(2).saturating_add(dimension.saturating_mul(2));
+                let at = cursor
+                    .saturating_add(2)
+                    .saturating_add(dimension.saturating_mul(2));
                 if let Some(&value) = words.get(at) {
                     *slot = value.max(1);
                 }
@@ -232,11 +240,7 @@ fn scan_program(payload: &[u8]) -> (u32, u32, [u32; 3]) {
 // ── object allocation ───────────────────────────────────────────────────────
 
 /// Allocate a guest COM object whose vtable slots start at `base`.
-pub(super) fn allocate_object(
-    ctx: &mut HandlerContext<'_>,
-    base: u8,
-    slots: u8,
-) -> Result<u64> {
+pub(super) fn allocate_object(ctx: &mut HandlerContext<'_>, base: u8, slots: u8) -> Result<u64> {
     let vtable_bytes = u64::from(slots)
         .checked_mul(8)
         .context("reflection vtable size overflow")?;
@@ -355,11 +359,7 @@ pub(super) fn dispatch(
 }
 
 /// `QueryInterface`/`AddRef`/`Release` for a reflection object.
-fn unknown_slot(
-    ctx: &mut HandlerContext<'_>,
-    this: u64,
-    slot: u8,
-) -> Result<WinApiHandlerResult> {
+fn unknown_slot(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<WinApiHandlerResult> {
     match slot {
         0 => {
             let iid_ptr = ctx.engine.read_rdx()?;
@@ -522,7 +522,11 @@ fn shader_slot(
             if address == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let elements = if slot == 7 { &desc.inputs } else { &desc.outputs };
+            let elements = if slot == 7 {
+                &desc.inputs
+            } else {
+                &desc.outputs
+            };
             let Some(element) = elements
                 .get(usize::try_from(requested).unwrap_or(usize::MAX))
                 .cloned()
@@ -566,13 +570,17 @@ fn shader_slot(
                 write_binding_desc(ctx, address, &binding)?;
                 return ctx.finish(S_OK);
             }
-            let found = desc.constant_buffers.iter().enumerate().find_map(|(b, buffer)| {
-                buffer
-                    .variables
-                    .iter()
-                    .position(|variable| variable.name == name)
-                    .map(|variable| (b, variable))
-            });
+            let found = desc
+                .constant_buffers
+                .iter()
+                .enumerate()
+                .find_map(|(b, buffer)| {
+                    buffer
+                        .variables
+                        .iter()
+                        .position(|variable| variable.name == name)
+                        .map(|variable| (b, variable))
+                });
             let Some((buffer, variable)) = found else {
                 return ctx.finish(0);
             };
@@ -612,7 +620,11 @@ fn shader_slot(
             let x = ctx.engine.read_rdx()?;
             let y = ctx.engine.read_r8()?;
             let z = ctx.engine.read_r9()?;
-            for (address, value) in [(x, desc.thread_group[0]), (y, desc.thread_group[1]), (z, desc.thread_group[2])] {
+            for (address, value) in [
+                (x, desc.thread_group[0]),
+                (y, desc.thread_group[1]),
+                (z, desc.thread_group[2]),
+            ] {
                 if address != 0 {
                     write_u32(&mut *ctx.engine, address, value)?;
                 }
@@ -716,11 +728,7 @@ fn buffer_slot(
                 return ctx.finish(E_POINTER);
             }
             let mut bytes = vec![0u8; 24];
-            write_field(
-                &mut bytes,
-                8,
-                chunks::input_type::CBUFFER,
-            );
+            write_field(&mut bytes, 8, chunks::input_type::CBUFFER);
             write_field(
                 &mut bytes,
                 12,
@@ -846,10 +854,10 @@ fn variable_slot(
             if object == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
-            ctx.state.d3dcompiler().objects.insert(
-                object,
-                ReflectedObject::ConstantBuffer { shader, buffer },
-            );
+            ctx.state
+                .d3dcompiler()
+                .objects
+                .insert(object, ReflectedObject::ConstantBuffer { shader, buffer });
             ctx.finish(object)
         }
         _ => ctx.finish(E_NOTIMPL),
@@ -927,8 +935,7 @@ fn type_slot(
         4 | 5 => {
             // GetMemberTypeByIndex / GetMemberTypeByName
             let member = if slot == 4 {
-                let requested =
-                    crate::kernel32::low_u32(ctx.engine.read_rdx()?, "member index")?;
+                let requested = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "member index")?;
                 usize::try_from(requested).ok()
             } else {
                 let name_va = ctx.engine.read_rdx()?;
@@ -937,10 +944,7 @@ fn type_slot(
                 } else {
                     read_ansi_lossy(&mut *ctx.engine, name_va, MAX_NAME_CHARS)?
                 };
-                record
-                    .members
-                    .iter()
-                    .position(|member| member.name == name)
+                record.members.iter().position(|member| member.name == name)
             };
             let Some(member) = member.filter(|member| *member < record.members.len()) else {
                 return ctx.finish(0);
@@ -988,8 +992,9 @@ fn type_slot(
                     path: other_path,
                     depth: other_depth,
                 }) => {
-                    let other_record = reflection(ctx, shader)
-                        .and_then(|desc| resolve_type(&desc, buffer, variable, &other_path, other_depth));
+                    let other_record = reflection(ctx, shader).and_then(|desc| {
+                        resolve_type(&desc, buffer, variable, &other_path, other_depth)
+                    });
                     match other_record {
                         Some(other_record) => {
                             other_record.class == record.class
@@ -1012,8 +1017,7 @@ fn type_slot(
         12 => {
             // IsOfType(D3D_SHADER_VARIABLE_TYPE Type): a scalar of that type.
             let requested = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "variable type")?;
-            let matches = record.class == chunks::variable_class::SCALAR
-                && record.ty == requested;
+            let matches = record.class == chunks::variable_class::SCALAR && record.ty == requested;
             ctx.finish(u64::from(matches))
         }
         _ => ctx.finish(E_NOTIMPL),

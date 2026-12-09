@@ -347,17 +347,14 @@ fn array_vertex(
             read,
             buffers,
         )
-        .map_or(
-            ctx.current_texcoord,
-            |c| {
-                [
-                    c.first().copied().unwrap_or(0.0),
-                    c.get(1).copied().unwrap_or(0.0),
-                    c.get(2).copied().unwrap_or(0.0),
-                    c.get(3).copied().unwrap_or(1.0),
-                ]
-            },
-        )
+        .map_or(ctx.current_texcoord, |c| {
+            [
+                c.first().copied().unwrap_or(0.0),
+                c.get(1).copied().unwrap_or(0.0),
+                c.get(2).copied().unwrap_or(0.0),
+                c.get(3).copied().unwrap_or(1.0),
+            ]
+        })
     } else {
         ctx.current_texcoord
     };
@@ -562,8 +559,7 @@ fn read_indices(
     let count_us = usize::try_from(count).unwrap_or(0);
     let mut indices = Vec::with_capacity(count_us);
     let bytes: Vec<u8> = if ctx.bound_element_buffer != 0 {
-        buffer_bytes(&ctx.buffers, ctx.bound_element_buffer)?
-            .to_vec()
+        buffer_bytes(&ctx.buffers, ctx.bound_element_buffer)?.to_vec()
     } else {
         let byte_len = count_us.saturating_mul(usize::try_from(width).unwrap_or(0));
         let mut bytes = vec![0_u8; byte_len];

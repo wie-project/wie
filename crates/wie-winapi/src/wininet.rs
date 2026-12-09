@@ -286,7 +286,10 @@ pub(crate) const WININET_EXPORTS: &[(&str, ExportHandler)] = &[
     ("httpsendrequesta", handle_http_send_request_a),
     ("internetreadfile", handle_internet_read_file),
     ("internetwritefile", handle_internet_write_file),
-    ("internetquerydataavailable", handle_internet_query_data_available),
+    (
+        "internetquerydataavailable",
+        handle_internet_query_data_available,
+    ),
     ("internetsetoptionw", handle_internet_set_option_w),
     ("internetsetoptiona", handle_internet_set_option_a),
     (
@@ -302,10 +305,22 @@ pub(crate) const WININET_EXPORTS: &[(&str, ExportHandler)] = &[
     ("ftpgetfilea", handle_ftp_get_file_a),
     ("ftpputfilew", handle_ftp_put_file_w),
     ("ftpputfilea", handle_ftp_put_file_a),
-    ("ftpsetcurrentdirectoryw", handle_ftp_set_current_directory_w),
-    ("ftpsetcurrentdirectorya", handle_ftp_set_current_directory_a),
-    ("ftpgetcurrentdirectoryw", handle_ftp_get_current_directory_w),
-    ("ftpgetcurrentdirectorya", handle_ftp_get_current_directory_a),
+    (
+        "ftpsetcurrentdirectoryw",
+        handle_ftp_set_current_directory_w,
+    ),
+    (
+        "ftpsetcurrentdirectorya",
+        handle_ftp_set_current_directory_a,
+    ),
+    (
+        "ftpgetcurrentdirectoryw",
+        handle_ftp_get_current_directory_w,
+    ),
+    (
+        "ftpgetcurrentdirectorya",
+        handle_ftp_get_current_directory_a,
+    ),
     ("ftpcreatedirectoryw", handle_ftp_create_directory_w),
     ("ftpcreatedirectorya", handle_ftp_create_directory_a),
     ("ftpremovedirectoryw", handle_ftp_remove_directory_w),
@@ -504,7 +519,9 @@ fn handle_internet_open(
     let handle = {
         let wininet = state.wininet();
         let handle = SessionHandle::from(wininet.alloc_handle());
-        wininet.sessions.insert(handle, WininetSession { agent, proxy });
+        wininet
+            .sessions
+            .insert(handle, WininetSession { agent, proxy });
         handle
     };
     finish(engine, handle.as_u64())
@@ -886,7 +903,11 @@ fn handle_http_open_request(
         let handle = RequestHandle::from(wininet.alloc_handle());
         let mut request = WininetRequest::unperformed(
             verb,
-            if path.is_empty() { "/".to_owned() } else { path },
+            if path.is_empty() {
+                "/".to_owned()
+            } else {
+                path
+            },
             host,
             port,
         );
@@ -1079,7 +1100,11 @@ fn handle_internet_query_data_available(
         }
     };
     if available_va != 0 {
-        write_u32(engine, available_va, u32::try_from(available).unwrap_or(u32::MAX))?;
+        write_u32(
+            engine,
+            available_va,
+            u32::try_from(available).unwrap_or(u32::MAX),
+        )?;
     }
     finish(engine, 1)
 }
@@ -1280,7 +1305,11 @@ fn handle_ftp_get_current_directory(
         Ok(directory) => {
             let written = encoding.write_string(engine, buffer_va, capacity, &directory)?;
             if length_va != 0 {
-                write_u32(engine, length_va, u32::try_from(written).unwrap_or(u32::MAX))?;
+                write_u32(
+                    engine,
+                    length_va,
+                    u32::try_from(written).unwrap_or(u32::MAX),
+                )?;
             }
             finish(engine, 1)
         }
@@ -1631,36 +1660,17 @@ mod tests {
     /// `InternetOpenW` with a direct connection (never the host's proxy).
     fn open_session(engine: &mut IcedCpu, state: &mut WinApiState) -> u64 {
         write_wide(engine, WIDE, "wie-test-agent");
-        write_args(
-            engine,
-            [WIDE, u64::from(INTERNET_OPEN_TYPE_DIRECT), 0, 0],
-        );
+        write_args(engine, [WIDE, u64::from(INTERNET_OPEN_TYPE_DIRECT), 0, 0]);
         let session = dispatch(engine, state, "internetopenw");
         assert_ne!(session, 0, "InternetOpen must yield a handle");
         session
     }
 
     /// `InternetConnectW(session, "127.0.0.1", port, NULL, NULL, HTTP, 0, 0)`.
-    fn connect_http(
-        engine: &mut IcedCpu,
-        state: &mut WinApiState,
-        session: u64,
-        port: u16,
-    ) -> u64 {
+    fn connect_http(engine: &mut IcedCpu, state: &mut WinApiState, session: u64, port: u16) -> u64 {
         write_wide(engine, WIDE_ALT, "127.0.0.1");
-        write_args(
-            engine,
-            [
-                session,
-                WIDE_ALT,
-                u64::from(port),
-                0,
-            ],
-        );
-        write_stack_args(
-            engine,
-            &[0, u64::from(INTERNET_SERVICE_HTTP), 0, 0],
-        );
+        write_args(engine, [session, WIDE_ALT, u64::from(port), 0]);
+        write_stack_args(engine, &[0, u64::from(INTERNET_SERVICE_HTTP), 0, 0]);
         let connection = dispatch(engine, state, "internetconnectw");
         assert_ne!(connection, 0, "InternetConnect must yield a handle");
         connection
@@ -1673,8 +1683,7 @@ mod tests {
             drop(crate::guest_memory::write_u32(engine, BUFFER + 4096, 0));
             write_args(engine, [request, BUFFER, 4096, BUFFER + 4096]);
             let more = dispatch(engine, state, "internetreadfile");
-            let copied =
-                crate::guest_memory::read_u32(engine, BUFFER + 4096).expect("bytes read");
+            let copied = crate::guest_memory::read_u32(engine, BUFFER + 4096).expect("bytes read");
             if copied > 0 {
                 let mut chunk = vec![0_u8; usize::try_from(copied).expect("count")];
                 engine.mem_read(BUFFER, &mut chunk).expect("read buffer");
@@ -1695,7 +1704,11 @@ mod tests {
         let mut engine = test_engine();
         let mut state = test_state();
         let session = open_session(&mut engine, &mut state);
-        write_wide(&mut engine, WIDE_ALT, &format!("http://127.0.0.1:{port}/start"));
+        write_wide(
+            &mut engine,
+            WIDE_ALT,
+            &format!("http://127.0.0.1:{port}/start"),
+        );
         write_args(&mut engine, [session, WIDE_ALT, 0, 0]);
         write_stack_args(&mut engine, &[0, 0]);
         let request = dispatch(&mut engine, &mut state, "internetopenurlw");
@@ -1707,12 +1720,18 @@ mod tests {
             text.contains("200 OK"),
             "the terminal status line is what the guest sees: {text:?}"
         );
-        assert!(text.contains("done"), "the redirect target's body: {text:?}");
+        assert!(
+            text.contains("done"),
+            "the redirect target's body: {text:?}"
+        );
 
         let heads = server.join().expect("fixture thread");
         assert_eq!(heads.len(), 2, "one hop plus the redirect target");
         let first = heads.first().expect("first request");
-        assert!(first.starts_with("GET /start HTTP/1.1"), "first request: {first:?}");
+        assert!(
+            first.starts_with("GET /start HTTP/1.1"),
+            "first request: {first:?}"
+        );
         let second = heads.get(1).expect("second request");
         assert!(
             second.starts_with("GET /final HTTP/1.1"),
@@ -1812,7 +1831,10 @@ mod tests {
         let session = open_session(&mut engine, &mut state);
         let connection = connect_http(&mut engine, &mut state, session, 80);
         write_wide(&mut engine, WIDE_ALT, "file.txt");
-        write_args(&mut engine, [connection, WIDE_ALT, u64::from(GENERIC_READ), 0]);
+        write_args(
+            &mut engine,
+            [connection, WIDE_ALT, u64::from(GENERIC_READ), 0],
+        );
         write_stack_args(&mut engine, &[0]);
         assert_eq!(dispatch(&mut engine, &mut state, "ftpopenfilew"), 0);
         assert_eq!(
@@ -1850,7 +1872,11 @@ mod tests {
         let request = dispatch(&mut engine, &mut state, "internetopenurlw");
         assert_ne!(request, 0);
 
-        drop(crate::guest_memory::write_u32(&mut engine, BUFFER + 4096, 0));
+        drop(crate::guest_memory::write_u32(
+            &mut engine,
+            BUFFER + 4096,
+            0,
+        ));
         write_args(&mut engine, [request, BUFFER, 4096, BUFFER + 4096]);
         assert_eq!(
             dispatch(&mut engine, &mut state, "internetreadfile"),
@@ -1858,7 +1884,11 @@ mod tests {
             "the buffered response is served"
         );
         // Second read: the buffer is exhausted, so FALSE with a zero count.
-        drop(crate::guest_memory::write_u32(&mut engine, BUFFER + 4096, 0xdead));
+        drop(crate::guest_memory::write_u32(
+            &mut engine,
+            BUFFER + 4096,
+            0xdead,
+        ));
         write_args(&mut engine, [request, BUFFER, 4096, BUFFER + 4096]);
         assert_eq!(
             dispatch(&mut engine, &mut state, "internetreadfile"),

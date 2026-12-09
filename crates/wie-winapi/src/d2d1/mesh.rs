@@ -45,11 +45,7 @@ pub(super) fn create_mesh(ctx: &mut HandlerContext<'_>, out: u64) -> Result<WinA
     if out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let address = alloc_object(
-        ctx,
-        IFACE_MESH,
-        D2DObject::Mesh(MeshRecord::default()),
-    )?;
+    let address = alloc_object(ctx, IFACE_MESH, D2DObject::Mesh(MeshRecord::default()))?;
     crate::guest_memory::write_u64(&mut *ctx.engine, out, address)?;
     ctx.finish(if address == 0 { E_OUTOFMEMORY } else { S_OK })
 }
@@ -123,10 +119,7 @@ fn dispatch_sink(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<Wi
 }
 
 /// `ID2D1Multithread` (6 slots).
-fn dispatch_multithread(
-    ctx: &mut HandlerContext<'_>,
-    slot: u8,
-) -> Result<WinApiHandlerResult> {
+fn dispatch_multithread(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     match slot {
         // 3: GetMultithreadProtected(this, BOOL *multithreadProtected) — every
         // call already runs under the engine lock, so the guard is held.

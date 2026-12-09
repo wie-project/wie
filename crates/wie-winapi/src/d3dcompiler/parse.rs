@@ -16,7 +16,7 @@
 
 use super::ast::{
     BinOp, CBuffer, Declaration, Expr, Function, LegacyShape, Object, Parameter, Register,
-    RegisterClass, Scalar, Semantic, StructDecl, Stmt, TranslationUnit, Type, UnOp,
+    RegisterClass, Scalar, Semantic, Stmt, StructDecl, TranslationUnit, Type, UnOp,
 };
 use super::diag::Diagnostic;
 use super::lex::{Lexed, Number, Token};
@@ -67,9 +67,7 @@ impl Parser {
     }
 
     fn line(&self) -> u32 {
-        self.tokens
-            .get(self.position)
-            .map_or(0, |entry| entry.line)
+        self.tokens.get(self.position).map_or(0, |entry| entry.line)
     }
 
     fn column(&self) -> u32 {
@@ -157,8 +155,11 @@ impl Parser {
                 return Err(self.error("effect-framework syntax is not supported"));
             }
             // `static const` / `const` globals: parsed as ordinary globals.
-            while self.at_ident("static") || self.at_ident("const") || self.at_ident("uniform")
-                || self.at_ident("extern") || self.at_ident("row_major")
+            while self.at_ident("static")
+                || self.at_ident("const")
+                || self.at_ident("uniform")
+                || self.at_ident("extern")
+                || self.at_ident("row_major")
                 || self.at_ident("column_major")
             {
                 self.position += 1;
@@ -227,11 +228,7 @@ impl Parser {
     }
 
     /// One or more declarators introduced by `ty name`, up to `;`.
-    fn declarators(
-        &mut self,
-        ty: Type,
-        first: String,
-    ) -> Result<Vec<Declaration>, Diagnostic> {
+    fn declarators(&mut self, ty: Type, first: String) -> Result<Vec<Declaration>, Diagnostic> {
         let mut out = Vec::new();
         let mut name = first;
         loop {
@@ -298,7 +295,8 @@ impl Parser {
 
     /// `: register(b0, space0)`, when present.
     fn register_clause(&mut self) -> Result<Option<Register>, Diagnostic> {
-        if !self.at_punct(":") || !matches!(self.peek_at(1), Token::Ident(word) if word == "register")
+        if !self.at_punct(":")
+            || !matches!(self.peek_at(1), Token::Ident(word) if word == "register")
         {
             return Ok(None);
         }
@@ -353,8 +351,11 @@ impl Parser {
             loop {
                 // `in`/`out`/`inout` and the storage qualifiers are accepted
                 // and dropped: every parameter this compiler lowers is an input.
-                while self.at_ident("in") || self.at_ident("out") || self.at_ident("inout")
-                    || self.at_ident("uniform") || self.at_ident("const")
+                while self.at_ident("in")
+                    || self.at_ident("out")
+                    || self.at_ident("inout")
+                    || self.at_ident("uniform")
+                    || self.at_ident("const")
                 {
                     self.position += 1;
                 }
@@ -710,11 +711,7 @@ impl Parser {
         let yes = self.expression()?;
         self.expect(":")?;
         let no = self.expression()?;
-        Ok(Expr::Ternary(
-            Box::new(cond),
-            Box::new(yes),
-            Box::new(no),
-        ))
+        Ok(Expr::Ternary(Box::new(cond), Box::new(yes), Box::new(no)))
     }
 
     fn logical_or(&mut self) -> Result<Expr, Diagnostic> {
@@ -1005,7 +1002,9 @@ fn builtin_vector_or_matrix(word: &str) -> Option<Type> {
     })?;
     if rest.len() == 1 {
         let lanes = rest.parse::<u8>().ok()?;
-        return (2..=4).contains(&lanes).then_some(Type::Vector(scalar, lanes));
+        return (2..=4)
+            .contains(&lanes)
+            .then_some(Type::Vector(scalar, lanes));
     }
     let (rows, columns) = rest.split_once('x')?;
     let rows = rows.parse::<u8>().ok()?;
@@ -1018,13 +1017,11 @@ fn builtin_vector_or_matrix(word: &str) -> Option<Type> {
 
 /// The resource object spellings.
 fn builtin_object(word: &str) -> Option<Object> {
-    let texture = |dimensions: u8, cube: bool, arrayed: bool, read_write: bool| {
-        Object::Texture {
-            dimensions,
-            cube,
-            arrayed,
-            read_write,
-        }
+    let texture = |dimensions: u8, cube: bool, arrayed: bool, read_write: bool| Object::Texture {
+        dimensions,
+        cube,
+        arrayed,
+        read_write,
     };
     Some(match word {
         "Texture1D" => texture(1, false, false, false),

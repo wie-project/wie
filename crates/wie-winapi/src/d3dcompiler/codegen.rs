@@ -330,10 +330,7 @@ pub(super) enum ReturnTarget {
     /// The entry point: fill the output slots and leave the wrapper loop.
     Entry,
     /// An inlined helper: fill its result and leave its own wrapper loop.
-    Inline {
-        result: Var,
-        loop_depth: usize,
-    },
+    Inline { result: Var, loop_depth: usize },
 }
 
 /// The generator for one entry point.
@@ -874,7 +871,9 @@ impl Gen<'_> {
             .div_ceil(16)
             .saturating_mul(16);
         let registers = size / 16;
-        self.declarations.declaration(opcode::DCL_CONSTANT_BUFFER, 0,
+        self.declarations.declaration(
+            opcode::DCL_CONSTANT_BUFFER,
+            0,
             &[Operand::write(
                 Reg::Constant {
                     buffer: slot,
@@ -1087,7 +1086,9 @@ impl Gen<'_> {
                 register,
                 mask: mask_of(lanes),
             });
-            self.declarations.declaration(opcode::DCL_INPUT, 0,
+            self.declarations.declaration(
+                opcode::DCL_INPUT,
+                0,
                 &[Operand::write(Reg::Input(register), mask_of(lanes))],
             );
             self.globals.push((
@@ -1127,11 +1128,7 @@ impl Gen<'_> {
                     .structure(name)
                     .ok_or_else(|| self.error(format!("unknown struct `{name}`")))?;
                 for field in &declaration.fields {
-                    fields.push((
-                        field.name.clone(),
-                        field.ty.clone(),
-                        field.semantic.clone(),
-                    ));
+                    fields.push((field.name.clone(), field.ty.clone(), field.semantic.clone()));
                 }
             }
             ty => fields.push((String::new(), ty.clone(), self.entry.ret_semantic.clone())),
@@ -1154,7 +1151,9 @@ impl Gen<'_> {
                 register,
                 mask: mask_of(lanes),
             });
-            self.declarations.declaration(opcode::DCL_OUTPUT, 0,
+            self.declarations.declaration(
+                opcode::DCL_OUTPUT,
+                0,
                 &[Operand::write(Reg::Output(register), mask_of(lanes))],
             );
             let temp = self.temp();
@@ -1238,9 +1237,10 @@ impl Gen<'_> {
             Stmt::Assign { target, op, value } => {
                 let place = self.place(target)?;
                 let src = match op {
-                    None => self.eval(value)?.vector().ok_or_else(|| {
-                        self.error("a matrix or struct cannot be assigned here")
-                    })?,
+                    None => self
+                        .eval(value)?
+                        .vector()
+                        .ok_or_else(|| self.error("a matrix or struct cannot be assigned here"))?,
                     Some(op) => {
                         let current = self.read_place(place)?;
                         let right = self.eval(value)?.vector().ok_or_else(|| {
@@ -1260,9 +1260,8 @@ impl Gen<'_> {
                 else_body,
             } => {
                 let condition = self.condition(cond)?;
-                self.body.declaration(opcode::IF, super::sm4::TEST_NONZERO,
-                    &[condition.operand()],
-                );
+                self.body
+                    .declaration(opcode::IF, super::sm4::TEST_NONZERO, &[condition.operand()]);
                 self.scopes.push(Vec::new());
                 self.statements(then_body)?;
                 self.scopes.pop();
@@ -1371,12 +1370,13 @@ impl Gen<'_> {
         self.body.declaration(opcode::BREAK, 0, &[]);
         self.body.declaration(opcode::ENDLOOP, 0, &[]);
         self.loops.pop();
-        self.body.declaration(opcode::BREAKC, 0,
+        self.body.declaration(
+            opcode::BREAKC,
+            0,
             &[Operand::read(Reg::Temp(self.return_flag))],
         );
-        self.body.declaration(opcode::BREAKC, 0,
-            &[Operand::read(Reg::Temp(break_flag))],
-        );
+        self.body
+            .declaration(opcode::BREAKC, 0, &[Operand::read(Reg::Temp(break_flag))]);
         if let Some(step) = step {
             self.statement(step)?;
         }
@@ -1385,7 +1385,9 @@ impl Gen<'_> {
 
     /// After a loop: leave the enclosing loop when the loop returned.
     fn return_check(&mut self) {
-        self.body.declaration(opcode::BREAKC, 0,
+        self.body.declaration(
+            opcode::BREAKC,
+            0,
             &[Operand::read(Reg::Temp(self.return_flag))],
         );
     }
@@ -1421,7 +1423,9 @@ impl Gen<'_> {
             Value::Structure(fields) => {
                 for (index, (_, field)) in fields.iter().enumerate() {
                     let Some(slot) = self.return_slots.get(index).copied() else {
-                        return Err(self.error("the returned struct has more fields than the output"));
+                        return Err(
+                            self.error("the returned struct has more fields than the output")
+                        );
                     };
                     let src = field
                         .vector()
@@ -1474,7 +1478,9 @@ impl Gen<'_> {
             return Some(var);
         }
         if let Some((head, rest)) = path.split_once('.') {
-            let mut var = self.lookup_qualified(head).or_else(|| self.lookup_member(head))?;
+            let mut var = self
+                .lookup_qualified(head)
+                .or_else(|| self.lookup_member(head))?;
             for field in rest.split('.') {
                 let Var::Structure(entries) = var else {
                     return None;
@@ -1570,11 +1576,7 @@ impl Gen<'_> {
                 Ok(())
             }
             (
-                Var::Matrix {
-                    columns,
-                    rows,
-                    ty,
-                },
+                Var::Matrix { columns, rows, ty },
                 Value::Matrix {
                     columns: source, ..
                 },
@@ -1711,7 +1713,9 @@ impl Gen<'_> {
                 );
             }
             Place::UavStore { register, coord } => {
-                self.body.declaration(opcode::STORE_UAV_TYPED, 0,
+                self.body.declaration(
+                    opcode::STORE_UAV_TYPED,
+                    0,
                     &[
                         Operand::write(Reg::Uav(register), 0xF),
                         coord.operand(),

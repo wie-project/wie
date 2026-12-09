@@ -724,7 +724,11 @@ impl<H: HostBridge> ClrVm<H> {
     }
 
     /// Decode a method body once and cache it.
-    pub(crate) fn method_body(&mut self, method: MethodHandle, rva: u32) -> ClrResult<Rc<MethodBody>> {
+    pub(crate) fn method_body(
+        &mut self,
+        method: MethodHandle,
+        rva: u32,
+    ) -> ClrResult<Rc<MethodBody>> {
         let key = (method.module, method.row);
         if let Some(body) = self.bodies.get(&key) {
             return Ok(body.clone());
@@ -767,13 +771,20 @@ impl<H: HostBridge> ClrVm<H> {
     /// one, and this leaves it parked: the caller decides whether it can turn
     /// that into an unwind (`calli` can, a host entry point can only report
     /// it), so dropping it here would lose a guest's exception.
-    pub(crate) fn invoke_leaf(&mut self, target: CallTarget, args: Vec<ClrValue>) -> ClrResult<ClrValue> {
+    pub(crate) fn invoke_leaf(
+        &mut self,
+        target: CallTarget,
+        args: Vec<ClrValue>,
+    ) -> ClrResult<ClrValue> {
         match target {
             CallTarget::PInvoke { dll, func, .. } => self.host.invoke_pinvoke(&dll, &func, &args),
             CallTarget::Intrinsic(site) => {
                 let value = crate::intrinsics::dispatch(self, &site, &args)?;
                 value.ok_or_else(|| {
-                    ClrError::not_found(format!("no intrinsic for {}::{}", site.type_name, site.method))
+                    ClrError::not_found(format!(
+                        "no intrinsic for {}::{}",
+                        site.type_name, site.method
+                    ))
                 })
             }
             CallTarget::Method(site) => {
@@ -937,9 +948,11 @@ impl<H: HostBridge> ClrVm<H> {
     /// `ldloca` twice for the same local compares equal, as an address does.
     pub(crate) fn address(&mut self, addr: Addr) -> ClrResult<u32> {
         let base = self.frames.last().map_or(0, |frame| frame.addr_base);
-        if let Some(offset) = self.addrs.get(base..).and_then(|live| {
-            live.iter().position(|candidate| *candidate == addr)
-        }) {
+        if let Some(offset) = self
+            .addrs
+            .get(base..)
+            .and_then(|live| live.iter().position(|candidate| *candidate == addr))
+        {
             let index = base.saturating_add(offset);
             if let Ok(handle) = u32::try_from(index) {
                 return Ok(handle);
@@ -969,18 +982,14 @@ impl<H: HostBridge> ClrVm<H> {
                 object
                     .fields()
                     .and_then(|fields| fields.get(index).cloned())
-                    .ok_or_else(|| {
-                        ClrError::heap(format!("field {index} is outside the instance"))
-                    })
+                    .ok_or_else(|| ClrError::heap(format!("field {index} is outside the instance")))
             }
             Addr::Element { array, index } => {
                 let object = self.heap.get(array)?;
                 object
                     .elements()
                     .and_then(|items| items.get(index).cloned())
-                    .ok_or_else(|| {
-                        ClrError::Heap(format!("array index {index} is out of range"))
-                    })
+                    .ok_or_else(|| ClrError::Heap(format!("array index {index} is out of range")))
             }
             Addr::Static(key) => Ok(self.static_value(key)),
             Addr::Boxed(object) => {
@@ -997,9 +1006,10 @@ impl<H: HostBridge> ClrVm<H> {
                         "pointer into a value that is not a struct",
                     ));
                 };
-                fields.get(index).cloned().ok_or_else(|| {
-                    ClrError::heap(format!("field {index} is outside the struct"))
-                })
+                fields
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| ClrError::heap(format!("field {index} is outside the struct")))
             }
         }
     }
@@ -1028,7 +1038,9 @@ impl<H: HostBridge> ClrVm<H> {
                         *slot = value;
                         Ok(())
                     }
-                    None => Err(ClrError::Heap(format!("array index {index} is out of range"))),
+                    None => Err(ClrError::Heap(format!(
+                        "array index {index} is out of range"
+                    ))),
                 }
             }
             Addr::Static(key) => {
@@ -1042,7 +1054,9 @@ impl<H: HostBridge> ClrVm<H> {
                         *slot = value;
                         Ok(())
                     }
-                    None => Err(ClrError::type_error("unboxed pointer to a non-boxed object")),
+                    None => Err(ClrError::type_error(
+                        "unboxed pointer to a non-boxed object",
+                    )),
                 }
             }
             Addr::Nested { base, index } => {

@@ -338,7 +338,8 @@ fn string_binding_compose(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Wi
     let endpoint = opt_string(engine, endpoint_va, wide)?;
     let options = opt_string(engine, options_va, wide)?;
 
-    let Some(composed) = compose_string_binding(&object_uuid, &protseq, &network, &endpoint, &options)
+    let Some(composed) =
+        compose_string_binding(&object_uuid, &protseq, &network, &endpoint, &options)
     else {
         ctx.last_error()
             .set_process_last_error(RPC_S_INVALID_STRING_BINDING);
@@ -440,16 +441,12 @@ pub fn handle_binding_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 }
 
 /// Handles `RPCRT4.dll!RpcServerUseProtseqEpW`.
-pub fn handle_server_use_protseq_ep_w(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
+pub fn handle_server_use_protseq_ep_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     server_use_protseq_ep(ctx, true)
 }
 
 /// Handles `RPCRT4.dll!RpcServerUseProtseqEpA`.
-pub fn handle_server_use_protseq_ep_a(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
+pub fn handle_server_use_protseq_ep_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     server_use_protseq_ep(ctx, false)
 }
 
@@ -488,9 +485,7 @@ pub fn handle_server_register_if(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let manager_type = engine.read_rdx()?;
     let manager_epv = engine.read_r8()?;
     let flags = u32::try_from(engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
-    let max_calls = arg(engine, 4).map_or(0, |raw| {
-        u32::try_from(raw & 0xffff_ffff).unwrap_or(0)
-    });
+    let max_calls = arg(engine, 4).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
     if interface_spec == 0 {
         ctx.last_error()
             .set_process_last_error(RPC_S_INVALID_BINDING);
@@ -588,7 +583,10 @@ const DISPATCH: &[(&str, crate::soft_dispatch::SoftHandler)] = &[
     ("rpcserverlistenex", handle_server_listen),
     ("rpcserverregisterauthinfo", handle_server_listen),
     ("rpcserverinqbindings", handle_server_listen),
-    ("rpcmgmtstopserverlistening", handle_mgmt_stop_server_listening),
+    (
+        "rpcmgmtstopserverlistening",
+        handle_mgmt_stop_server_listening,
+    ),
     ("ndrclientcall2", handle_ndr_client_call),
     ("ndrclientcall3", handle_ndr_client_call),
 ];

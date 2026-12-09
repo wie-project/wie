@@ -118,7 +118,10 @@ pub(crate) enum Reg {
     Input(u32),
     Output(u32),
     /// `cb<buffer>[<register>]`.
-    Constant { buffer: u32, register: u32 },
+    Constant {
+        buffer: u32,
+        register: u32,
+    },
     /// A four-lane `imm32` literal.
     Immediate([u32; 4]),
     /// One `imm32` component, which is the shape `dcl_thread_group` takes.
@@ -201,9 +204,7 @@ impl Operand {
             Reg::GroupId => (register::GROUP_ID, 0, Vec::new()),
             Reg::GroupIdInGroup => (register::THREAD_ID_IN_GROUP, 0, Vec::new()),
             Reg::GroupIndex => (register::FLATTENED_THREAD_ID, 0, Vec::new()),
-            Reg::Immediate(_) | Reg::ImmediateWord(_) => {
-                (register::IMMEDIATE32, 0, Vec::new())
-            }
+            Reg::Immediate(_) | Reg::ImmediateWord(_) => (register::IMMEDIATE32, 0, Vec::new()),
         };
         let mut token = 2 | (kind << 12) | (dimensions << 20);
         if destination || self.swizzle == IDENTITY {

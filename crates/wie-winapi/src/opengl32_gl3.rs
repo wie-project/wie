@@ -113,7 +113,13 @@ pub(super) fn handle_gl_framebuffer_renderbuffer(
         "glFramebufferRenderbuffer renderbuffer",
     )?;
     with_current_gl(|c| {
-        render::fbo::gl_framebuffer_renderbuffer(c, target, attachment, renderbuffer_target, renderbuffer)
+        render::fbo::gl_framebuffer_renderbuffer(
+            c,
+            target,
+            attachment,
+            renderbuffer_target,
+            renderbuffer,
+        )
     });
     ctx.finish(0)
 }
@@ -127,7 +133,8 @@ pub(super) fn handle_gl_check_framebuffer_status(
         read_arg(engine, ArgReg::Rcx, "glCheckFramebufferStatus")?,
         "glCheckFramebufferStatus target",
     )?;
-    let status = with_current_gl(|c| render::fbo::gl_check_framebuffer_status(c, target)).unwrap_or(0);
+    let status =
+        with_current_gl(|c| render::fbo::gl_check_framebuffer_status(c, target)).unwrap_or(0);
     ctx.finish(u64::from(status))
 }
 
@@ -148,9 +155,10 @@ pub(super) fn handle_gl_blit_framebuffer(
     let mut dst = [0_i32; 4];
     for (i, slot) in dst.iter_mut().enumerate() {
         let index = i.saturating_add(4);
-        *slot = low_i32(arg(engine, index).with_context(|| {
-            format!("failed to read glBlitFramebuffer argument {index}")
-        })?);
+        *slot = low_i32(
+            arg(engine, index)
+                .with_context(|| format!("failed to read glBlitFramebuffer argument {index}"))?,
+        );
     }
     let mask = low_u32(
         arg(engine, 8).context("failed to read glBlitFramebuffer mask")?,
@@ -323,9 +331,7 @@ pub(super) fn handle_gl_stencil_func_separate(
         read_arg(engine, ArgReg::R9, "glStencilFuncSeparate")?,
         "glStencilFuncSeparate mask",
     )?;
-    with_current_gl(|c| {
-        render::fbo::gl_stencil_func_separate(c, face, func, reference, mask)
-    });
+    with_current_gl(|c| render::fbo::gl_stencil_func_separate(c, face, func, reference, mask));
     ctx.finish(0)
 }
 
@@ -496,9 +502,14 @@ pub(super) fn handle_gl_draw_arrays_instanced(
         "glDrawArraysInstanced instancecount",
     )?;
     with_current_gl(|c| {
-        render::arrays::gl_draw_arrays_instanced(c, mode, first, count, instance_count, &mut |va, buf| {
-            engine.mem_read(va, buf).is_ok()
-        })
+        render::arrays::gl_draw_arrays_instanced(
+            c,
+            mode,
+            first,
+            count,
+            instance_count,
+            &mut |va, buf| engine.mem_read(va, buf).is_ok(),
+        )
     });
     ctx.finish(0)
 }
@@ -598,8 +609,8 @@ pub(super) fn handle_gl_get_uniform_block_index(
     )?;
     let name_va = read_arg(engine, ArgReg::Rdx, "glGetUniformBlockIndex")?;
     let name = crate::guest_string::read_ansi_lossy(engine, name_va, 256).unwrap_or_default();
-    let index =
-        with_current_gl(|c| render::vao::gl_get_uniform_block_index(c, program, &name)).unwrap_or(0);
+    let index = with_current_gl(|c| render::vao::gl_get_uniform_block_index(c, program, &name))
+        .unwrap_or(0);
     ctx.finish(u64::from(index))
 }
 
@@ -628,11 +639,7 @@ pub(super) fn handle_gl_uniform_block_binding(
 // ── Shared helpers ──────────────────────────────────────────────────────
 
 /// Write a `GLuint` name list into guest memory (a NULL pointer is ignored).
-fn write_name_list(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    va: u64,
-    names: &[u32],
-) -> Result<()> {
+fn write_name_list(engine: &mut dyn wie_cpu::CpuEngine, va: u64, names: &[u32]) -> Result<()> {
     if va == 0 {
         return Ok(());
     }

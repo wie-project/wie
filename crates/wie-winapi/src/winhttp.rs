@@ -497,7 +497,8 @@ fn handle_win_http_read_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 fn handle_win_http_write_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let req_handle = ctx.engine.read_rcx()?;
     let buf_va = ctx.engine.read_rdx()?;
-    let to_write = usize::try_from(low_u32(ctx.engine.read_r8()?, "WinHttpWriteData")?).unwrap_or(0);
+    let to_write =
+        usize::try_from(low_u32(ctx.engine.read_r8()?, "WinHttpWriteData")?).unwrap_or(0);
     let written_out = ctx.engine.read_r9()?;
     if to_write > MAX_RESPONSE_BODY {
         ctx.state.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -631,9 +632,9 @@ mod tests {
     use wie_cpu::{CpuEngine, IcedCpu};
 
     use super::*;
-    use crate::guest_memory::{read_u32, write_u64, write_u32};
-    use crate::test_support::{local_http_server, test_engine, test_state};
     use crate::WinApiState;
+    use crate::guest_memory::{read_u32, write_u32, write_u64};
+    use crate::test_support::{local_http_server, test_engine, test_state};
 
     /// Guest scratch for a wide string argument.
     const WIDE: u64 = 0x8_0000;
@@ -685,10 +686,7 @@ mod tests {
     /// cannot redirect a loopback test.
     fn open_session(engine: &mut IcedCpu, state: &mut WinApiState) -> u64 {
         write_wide(engine, WIDE, "wie-test-agent");
-        write_args(
-            engine,
-            [WIDE, u64::from(ACCESS_TYPE_NO_PROXY), 0, 0],
-        );
+        write_args(engine, [WIDE, u64::from(ACCESS_TYPE_NO_PROXY), 0, 0]);
         let session = dispatch(engine, state, "winhttpopen");
         assert_ne!(session, 0, "WinHttpOpen must yield a handle");
         session
@@ -727,7 +725,10 @@ mod tests {
             "WinHttpSendRequest must succeed"
         );
         write_args(&mut engine, [request, 0, 0, 0]);
-        assert_eq!(dispatch(&mut engine, &mut state, "winhttpreceiveresponse"), 1);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "winhttpreceiveresponse"),
+            1
+        );
 
         // The status code as a number.
         drop(write_u32(&mut engine, BUFFER + 64, 4));
@@ -758,9 +759,7 @@ mod tests {
             "the body length is reported"
         );
         let mut body = [0_u8; 5];
-        engine
-            .mem_read(BUFFER + 128, &mut body)
-            .expect("read body");
+        engine.mem_read(BUFFER + 128, &mut body).expect("read body");
         assert_eq!(&body, b"hello");
 
         drop(server.join().expect("fixture thread"));
@@ -824,7 +823,10 @@ mod tests {
         );
         // And the response is not marked received.
         write_args(&mut engine, [request, 0, 0, 0]);
-        assert_eq!(dispatch(&mut engine, &mut state, "winhttpreceiveresponse"), 0);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "winhttpreceiveresponse"),
+            0
+        );
     }
 
     #[test]
@@ -878,9 +880,7 @@ mod tests {
 
     #[test]
     fn test_add_request_headers_is_kept_and_sent() {
-        let (port, server) = local_http_server(vec![
-            b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
-        ]);
+        let (port, server) = local_http_server(vec![b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()]);
         let mut engine = test_engine();
         let mut state = test_state();
         let session = open_session(&mut engine, &mut state);

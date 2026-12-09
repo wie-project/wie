@@ -58,7 +58,8 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
 /// RGBA bytes → `0xAARRGGBB`.
 fn rgba_at(bytes: &[u8], index: usize) -> u32 {
     let base = index.saturating_mul(4);
-    let get = |offset: usize| u32::from(bytes.get(base.saturating_add(offset)).copied().unwrap_or(0));
+    let get =
+        |offset: usize| u32::from(bytes.get(base.saturating_add(offset)).copied().unwrap_or(0));
     (get(3) << 24) | (get(0) << 16) | (get(1) << 8) | get(2)
 }
 
@@ -132,7 +133,10 @@ fn color_texture(ctx: &mut GlCtx, width: u32, height: u32) -> u32 {
 fn fbo_renders_offscreen_and_read_pixels_returns_the_image() {
     let mut ctx = test_ctx();
     let texture = color_texture(&mut ctx, 8, 8);
-    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1).first().copied().unwrap_or(0);
+    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1)
+        .first()
+        .copied()
+        .unwrap_or(0);
     fbo::gl_bind_framebuffer(&mut ctx, fbo::GL_FRAMEBUFFER, framebuffer);
     fbo::gl_framebuffer_texture_2d(
         &mut ctx,
@@ -146,7 +150,11 @@ fn fbo_renders_offscreen_and_read_pixels_returns_the_image() {
         fbo::gl_check_framebuffer_status(&mut ctx, fbo::GL_FRAMEBUFFER),
         fbo::GL_FRAMEBUFFER_COMPLETE
     );
-    assert_eq!((ctx.width, ctx.height), (8, 8), "target follows the attachment");
+    assert_eq!(
+        (ctx.width, ctx.height),
+        (8, 8),
+        "target follows the attachment"
+    );
 
     gl_clear_color(&mut ctx, 0.0, 0.0, 0.0, 1.0);
     gl_clear(&mut ctx, GL_COLOR_BUFFER_BIT);
@@ -177,14 +185,20 @@ fn fbo_renders_offscreen_and_read_pixels_returns_the_image() {
 #[test]
 fn fbo_status_reports_missing_attachment() {
     let mut ctx = test_ctx();
-    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1).first().copied().unwrap_or(0);
+    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1)
+        .first()
+        .copied()
+        .unwrap_or(0);
     fbo::gl_bind_framebuffer(&mut ctx, fbo::GL_FRAMEBUFFER, framebuffer);
     assert_eq!(
         fbo::gl_check_framebuffer_status(&mut ctx, fbo::GL_FRAMEBUFFER),
         fbo::GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
     );
     // A depth-only framebuffer needs its draw buffer cleared to GL_NONE.
-    let depth_rb = fbo::gl_gen_renderbuffers(&mut ctx, 1).first().copied().unwrap_or(0);
+    let depth_rb = fbo::gl_gen_renderbuffers(&mut ctx, 1)
+        .first()
+        .copied()
+        .unwrap_or(0);
     fbo::gl_bind_renderbuffer(&mut ctx, fbo::GL_RENDERBUFFER, depth_rb);
     fbo::gl_renderbuffer_storage(
         &mut ctx,
@@ -230,7 +244,10 @@ fn fbo_depth_readback_and_stencil_renderbuffer() {
         4,
         4,
     );
-    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1).first().copied().unwrap_or(0);
+    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1)
+        .first()
+        .copied()
+        .unwrap_or(0);
     fbo::gl_bind_framebuffer(&mut ctx, fbo::GL_FRAMEBUFFER, framebuffer);
     fbo::gl_framebuffer_renderbuffer(
         &mut ctx,
@@ -260,7 +277,11 @@ fn fbo_depth_readback_and_stencil_renderbuffer() {
     );
 
     let color = gl_read_pixels(&ctx, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE);
-    assert_eq!(rgba_at(&color, 0), 0xFF_40_80_BF, "renderbuffer colour clear");
+    assert_eq!(
+        rgba_at(&color, 0),
+        0xFF_40_80_BF,
+        "renderbuffer colour clear"
+    );
     let depth = gl_read_pixels(&ctx, 0, 0, 4, 4, fbo::GL_DEPTH_COMPONENT, fbo::GL_FLOAT);
     assert_eq!(depth.len(), 4 * 4 * 4);
     let first_depth = depth
@@ -275,7 +296,10 @@ fn fbo_depth_readback_and_stencil_renderbuffer() {
 fn blit_copies_fbo_into_the_default_framebuffer() {
     let mut ctx = test_ctx();
     let texture = color_texture(&mut ctx, 8, 8);
-    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1).first().copied().unwrap_or(0);
+    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1)
+        .first()
+        .copied()
+        .unwrap_or(0);
     fbo::gl_bind_framebuffer(&mut ctx, fbo::GL_FRAMEBUFFER, framebuffer);
     fbo::gl_framebuffer_texture_2d(
         &mut ctx,
@@ -302,14 +326,21 @@ fn blit_copies_fbo_into_the_default_framebuffer() {
         GL_NEAREST,
     );
     assert_eq!(pixel(&ctx, 0, 0), 0xFF_FF_00_00, "blit covers the corner");
-    assert_eq!(pixel(&ctx, 31, 31), 0xFF_FF_00_00, "blit covers every pixel");
+    assert_eq!(
+        pixel(&ctx, 31, 31),
+        0xFF_FF_00_00,
+        "blit covers every pixel"
+    );
 }
 
 #[test]
 fn fbo_texture_is_samplable_in_a_later_draw() {
     let mut ctx = test_ctx();
     let texture = color_texture(&mut ctx, 4, 4);
-    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1).first().copied().unwrap_or(0);
+    let framebuffer = fbo::gl_gen_framebuffers(&mut ctx, 1)
+        .first()
+        .copied()
+        .unwrap_or(0);
     fbo::gl_bind_framebuffer(&mut ctx, fbo::GL_FRAMEBUFFER, framebuffer);
     fbo::gl_framebuffer_texture_2d(
         &mut ctx,
@@ -368,7 +399,11 @@ fn stencil_test_masks_a_later_draw() {
     draw_full_quad(&mut ctx);
 
     // Inside the stencil triangle: red.
-    assert_eq!(pixel(&ctx, 10, 10), 0xFF_FF_00_00, "inside the stencil mask");
+    assert_eq!(
+        pixel(&ctx, 10, 10),
+        0xFF_FF_00_00,
+        "inside the stencil mask"
+    );
     // Outside it (bottom-right of the quad): untouched clear colour.
     assert_eq!(pixel(&ctx, 28, 28), 0xFF_00_00_00, "masked out");
 
@@ -434,7 +469,11 @@ fn stencil_fail_op_runs_before_the_depth_test() {
     draw_full_quad(&mut ctx);
     let stencil = gl_read_pixels(&ctx, 0, 0, 32, 32, fbo::GL_STENCIL_INDEX, GL_UNSIGNED_BYTE);
     assert_eq!(stencil.first().copied(), Some(1), "sfail INCR applied");
-    assert_eq!(pixel(&ctx, 16, 16), 0, "colour untouched when stencil fails");
+    assert_eq!(
+        pixel(&ctx, 16, 16),
+        0,
+        "colour untouched when stencil fails"
+    );
     let depth = gl_read_pixels(&ctx, 0, 0, 32, 32, fbo::GL_DEPTH_COMPONENT, fbo::GL_FLOAT);
     let first_depth = depth
         .get(..4)
@@ -468,19 +507,27 @@ fn vertex_array_objects_swap_the_vertex_fetch_state() {
     assert!(ctx.vertex_array.enabled, "the first VAO kept its array");
 
     gl_color(&mut ctx, 1.0, 1.0, 0.0, 1.0);
-    arrays::gl_draw_arrays(&mut ctx, GL_TRIANGLES, 0, 3, &mut |va, buf| guest.read(va, buf));
+    arrays::gl_draw_arrays(&mut ctx, GL_TRIANGLES, 0, 3, &mut |va, buf| {
+        guest.read(va, buf)
+    });
     assert_eq!(pixel(&ctx, 13, 13), 0xFF_FF_FF_00, "VAO-fed triangle");
 
     // Deleting the bound VAO unbinds it.
     vao::gl_delete_vertex_arrays(&mut ctx, &[first]);
-    assert_eq!(ctx.bound_vertex_array, 0, "deleting the bound VAO unbinds it");
+    assert_eq!(
+        ctx.bound_vertex_array, 0,
+        "deleting the bound VAO unbinds it"
+    );
     assert_eq!(ctx.vertex_arrays.len(), 1, "only the deleted VAO is gone");
 }
 
 #[test]
 fn vertex_array_object_captures_the_element_buffer() {
     let mut ctx = test_ctx();
-    let vao = vao::gl_gen_vertex_arrays(&mut ctx, 1).first().copied().unwrap_or(0);
+    let vao = vao::gl_gen_vertex_arrays(&mut ctx, 1)
+        .first()
+        .copied()
+        .unwrap_or(0);
     vao::gl_bind_vertex_array(&mut ctx, vao);
     let buffers = arrays::gl_gen_buffers(&mut ctx, 1);
     let element = buffers.first().copied().unwrap_or(0);
@@ -513,11 +560,7 @@ fn instanced_draw_sets_gl_instance_id() {
     arrays::gl_draw_arrays_instanced(&mut ctx, GL_TRIANGLES, 0, 3, 1, &mut |va, buf| {
         guest.read(va, buf)
     });
-    assert_eq!(
-        pixel(&ctx, 13, 13),
-        0xFF_FF_00_00,
-        "instance 0 paints red"
-    );
+    assert_eq!(pixel(&ctx, 13, 13), 0xFF_FF_00_00, "instance 0 paints red");
     arrays::gl_draw_arrays_instanced(&mut ctx, GL_TRIANGLES, 0, 3, 2, &mut |va, buf| {
         guest.read(va, buf)
     });
@@ -595,7 +638,10 @@ fn uniform_block_members_come_from_the_bound_buffer() {
     mem.resize(64, 0);
     mem.extend_from_slice(&green);
     let guest = Mem::new(&mem);
-    let buffer = arrays::gl_gen_buffers(&mut ctx, 1).first().copied().unwrap_or(0);
+    let buffer = arrays::gl_gen_buffers(&mut ctx, 1)
+        .first()
+        .copied()
+        .unwrap_or(0);
     arrays::gl_bind_buffer(&mut ctx, arrays::GL_UNIFORM_BUFFER, buffer);
     let upload = |ctx: &mut GlCtx, guest: &Mem, bytes: &[u8]| {
         let mut mem = vec![0_u8; 64];
@@ -616,7 +662,9 @@ fn uniform_block_members_come_from_the_bound_buffer() {
 
     arrays::gl_vertex_pointer(&mut ctx, 2, arrays::GL_FLOAT, 0, 0);
     arrays::client_state(&mut ctx, arrays::GL_VERTEX_ARRAY, true);
-    arrays::gl_draw_arrays(&mut ctx, GL_TRIANGLES, 0, 3, &mut |va, buf| guest.read(va, buf));
+    arrays::gl_draw_arrays(&mut ctx, GL_TRIANGLES, 0, 3, &mut |va, buf| {
+        guest.read(va, buf)
+    });
     assert_eq!(
         pixel(&ctx, 13, 13),
         0xFF_00_FF_00,
@@ -627,7 +675,9 @@ fn uniform_block_members_come_from_the_bound_buffer() {
     let red = f32_bytes(&[1.0, 0.0, 0.0, 1.0, 1.0]);
     upload(&mut ctx, &guest, &red);
     gl_clear(&mut ctx, GL_COLOR_BUFFER_BIT);
-    arrays::gl_draw_arrays(&mut ctx, GL_TRIANGLES, 0, 3, &mut |va, buf| guest.read(va, buf));
+    arrays::gl_draw_arrays(&mut ctx, GL_TRIANGLES, 0, 3, &mut |va, buf| {
+        guest.read(va, buf)
+    });
     assert_eq!(pixel(&ctx, 13, 13), 0xFF_FF_00_00, "re-uploaded block");
 }
 

@@ -16,9 +16,9 @@
 /// Ordered longest-first wherever one spelling is a prefix of another, which is
 /// what makes `<=` win over `<`.
 const PUNCTUATION: &[&str] = &[
-    "<<=", ">>=", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "<<",
-    ">>", "&=", "|=", "^=", "::", "(", ")", "{", "}", "[", "]", ";", ",", ".", ":", "?", "+", "-",
-    "*", "/", "%", "=", "<", ">", "!", "&", "|", "^", "~",
+    "<<=", ">>=", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=",
+    "<<", ">>", "&=", "|=", "^=", "::", "(", ")", "{", "}", "[", "]", ";", ",", ".", ":", "?", "+",
+    "-", "*", "/", "%", "=", "<", ">", "!", "&", "|", "^", "~",
 ];
 
 /// A numeric literal: an integer value or a floating one.
@@ -228,7 +228,10 @@ fn column_of(bytes: &[u8], index: usize) -> u32 {
         .get(..index)
         .and_then(|prefix| prefix.iter().rposition(|&byte| byte == b'\n'))
         .map_or(0, |offset| offset + 1);
-    u32::try_from(index.saturating_sub(start)).unwrap_or(1).max(1) + 1
+    u32::try_from(index.saturating_sub(start))
+        .unwrap_or(1)
+        .max(1)
+        + 1
 }
 
 /// Read one numeric literal starting at `index`, returning it and the index just
@@ -244,7 +247,10 @@ fn lex_number(
     let mut cursor = index;
     let mut floating = false;
     let hex = bytes.get(cursor) == Some(&b'0')
-        && matches!(bytes.get(cursor + 1), Some(b'x' | b'X' | b'A'..=b'F' | b'a'..=b'f'));
+        && matches!(
+            bytes.get(cursor + 1),
+            Some(b'x' | b'X' | b'A'..=b'F' | b'a'..=b'f')
+        );
     if hex {
         cursor += 2;
         while bytes.get(cursor).is_some_and(u8::is_ascii_hexdigit) {

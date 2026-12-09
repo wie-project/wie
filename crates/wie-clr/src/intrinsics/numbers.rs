@@ -116,7 +116,10 @@ pub(crate) fn math<H: HostBridge>(
             let (quotient, remainder) = if divisor == 0 {
                 (0_i64, 0_i64)
             } else {
-                (int_at(args, 0).wrapping_div(divisor), int_at(args, 0) % divisor)
+                (
+                    int_at(args, 0).wrapping_div(divisor),
+                    int_at(args, 0) % divisor,
+                )
             };
             if let Some(ClrValue::ManagedPtr(handle)) = args.get(2) {
                 vm.write_address(*handle, ClrValue::I4(remainder as i32))?;
@@ -287,8 +290,7 @@ fn bytes_of<H: HostBridge>(vm: &ClrVm<H>, value: Option<&ClrValue>) -> Vec<u8> {
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let first = u32::from(chunk[0]);
@@ -367,9 +369,7 @@ pub(crate) fn enumeration<H: HostBridge>(
                     .and_then(ClrObject::boxed_type)
                     .and_then(|id| vm.types.name_of(id).map(str::to_owned))
                     .unwrap_or_default(),
-                Some(ClrValue::TypeHandle(_)) | Some(ClrValue::Struct { .. }) => {
-                    "enum".to_owned()
-                }
+                Some(ClrValue::TypeHandle(_)) | Some(ClrValue::Struct { .. }) => "enum".to_owned(),
                 _ => String::new(),
             };
             ClrValue::ObjectRef(vm.allocate_string(name))
@@ -383,7 +383,9 @@ pub(crate) fn enumeration<H: HostBridge>(
             let text = string_at(vm, args, 0).unwrap_or_default();
             let type_id = match args.get(1) {
                 Some(ClrValue::TypeHandle(id)) => *id,
-                _ => site.type_id.unwrap_or_else(|| vm.type_id_for("System.Enum")),
+                _ => site
+                    .type_id
+                    .unwrap_or_else(|| vm.type_id_for("System.Enum")),
             };
             let number = text.trim().parse::<i64>().unwrap_or(0);
             ClrValue::ObjectRef(vm.box_value_as(type_id, ClrValue::I4(number as i32)))
@@ -471,7 +473,9 @@ pub(crate) fn primitive<H: HostBridge>(
                 ClrValue::ObjectRef(id) => {
                     let object = vm.heap().try_get(*id).cloned();
                     match object {
-                        Some(ClrObject::Boxed { value, .. }) => format_primitive(&name, &value, args),
+                        Some(ClrObject::Boxed { value, .. }) => {
+                            format_primitive(&name, &value, args)
+                        }
                         _ => display(vm, &receiver),
                     }
                 }
@@ -503,9 +507,9 @@ pub(crate) fn primitive<H: HostBridge>(
             let text = string_at(vm, args, 0).unwrap_or_default();
             let trimmed = text.trim();
             let parsed = match name.as_str() {
-                "System.Boolean" => ClrValue::Bool(
-                    trimmed.eq_ignore_ascii_case("true") || trimmed == "1",
-                ),
+                "System.Boolean" => {
+                    ClrValue::Bool(trimmed.eq_ignore_ascii_case("true") || trimmed == "1")
+                }
                 "System.Char" => ClrValue::Char(trimmed.chars().next().unwrap_or('\0')),
                 "System.Single" | "System.Double" => match trimmed.parse::<f64>() {
                     Ok(number) => ClrValue::R8(number),
@@ -528,7 +532,8 @@ pub(crate) fn primitive<H: HostBridge>(
                         trimmed.parse::<f64>().is_ok()
                     }
                     "System.Boolean" => {
-                        trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false")
+                        trimmed.eq_ignore_ascii_case("true")
+                            || trimmed.eq_ignore_ascii_case("false")
                     }
                     _ => true,
                 };
@@ -668,7 +673,12 @@ fn integer_of<H: HostBridge>(vm: &mut ClrVm<H>, value: Option<&ClrValue>) -> Clr
         if let Some(text) = vm.string_value(id).map(str::to_owned) {
             return Ok(text.trim().parse::<i64>().unwrap_or(0));
         }
-        if let Some(boxed) = vm.heap().try_get(id).and_then(ClrObject::boxed_value).cloned() {
+        if let Some(boxed) = vm
+            .heap()
+            .try_get(id)
+            .and_then(ClrObject::boxed_value)
+            .cloned()
+        {
             return integer_of(vm, Some(&boxed));
         }
     }
@@ -679,7 +689,12 @@ fn numeric_of<H: HostBridge>(vm: &mut ClrVm<H>, value: Option<&ClrValue>) -> Clr
     let integer = integer_of(vm, value)?;
     Ok(value
         .and_then(ClrValue::as_f64)
-        .or_else(|| value.and_then(ClrValue::as_object).and_then(|id| vm.string_value(id)).and_then(|text| text.trim().parse().ok()))
+        .or_else(|| {
+            value
+                .and_then(ClrValue::as_object)
+                .and_then(|id| vm.string_value(id))
+                .and_then(|text| text.trim().parse().ok())
+        })
         .unwrap_or(integer as f64))
 }
 

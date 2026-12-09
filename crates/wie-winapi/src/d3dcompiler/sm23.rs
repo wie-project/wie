@@ -31,7 +31,9 @@
 //! the construct *for this profile*: a shader that needs one compiles with a 4.0+
 //! profile, which lowers it.
 
-use super::ast::{BinOp, Declaration, Expr, Object, Scalar, Semantic, Stmt, TranslationUnit, Type, UnOp};
+use super::ast::{
+    BinOp, Declaration, Expr, Object, Scalar, Semantic, Stmt, TranslationUnit, Type, UnOp,
+};
 use super::codegen::{Stage, Target, path_of, swizzle_components};
 use super::diag::Diagnostic;
 
@@ -358,13 +360,7 @@ impl Gen<'_> {
             self.declarations.push(token);
             self.declarations
                 .push(destination_token(Reg::Input(register), mask_bits(lanes)));
-            self.globals.push((
-                path,
-                Var::Input {
-                    register,
-                    lanes,
-                },
-            ));
+            self.globals.push((path, Var::Input { register, lanes }));
         }
         Ok(())
     }
@@ -385,8 +381,7 @@ impl Gen<'_> {
                 let token =
                     op::DCL | (2 << LENGTH_SHIFT) | u32::from(usage) | (semantic.index << 16);
                 self.declarations.push(token);
-                let destination =
-                    destination_token(self.output_register(0), mask_bits(ty.lanes()));
+                let destination = destination_token(self.output_register(0), mask_bits(ty.lanes()));
                 self.declarations.push(destination);
                 Ok(())
             }
@@ -428,9 +423,9 @@ impl Gen<'_> {
         match statement {
             Stmt::Decl { ty, name, init, .. } => {
                 if matches!(ty, Type::Struct(_)) {
-                    return Err(self.error(
-                        "struct locals are not lowered for shader model 2/3 profiles",
-                    ));
+                    return Err(
+                        self.error("struct locals are not lowered for shader model 2/3 profiles")
+                    );
                 }
                 let lanes = ty.lanes();
                 let temp = self.temp();
@@ -560,9 +555,8 @@ impl Gen<'_> {
                 let components = swizzle_components(field)?;
                 let mut swizzle = [0u8; 4];
                 for (lane, component) in components.iter().enumerate() {
-                    *swizzle
-                        .get_mut(lane)
-                        .unwrap_or(&mut 0) = value.swizzle[usize::from(*component).min(3)];
+                    *swizzle.get_mut(lane).unwrap_or(&mut 0) =
+                        value.swizzle[usize::from(*component).min(3)];
                 }
                 Ok(Src {
                     swizzle,
@@ -571,9 +565,9 @@ impl Gen<'_> {
                 })
             }
             Expr::Call(name, arguments) => self.call(name, arguments),
-            Expr::Method(..) => Err(self.error(
-                "texture methods are not lowered for shader model 2/3 profiles",
-            )),
+            Expr::Method(..) => {
+                Err(self.error("texture methods are not lowered for shader model 2/3 profiles"))
+            }
             Expr::Cast(ty, value) => {
                 let value = self.eval(value)?;
                 let lanes = ty.lanes();
@@ -688,9 +682,7 @@ impl Gen<'_> {
                 swizzle: [0, 1, 2, 3],
                 lanes: *lanes,
             }),
-            Var::Resource { .. } => {
-                Err(self.error(format!("`{name}` is a resource, not a value")))
-            }
+            Var::Resource { .. } => Err(self.error(format!("`{name}` is a resource, not a value"))),
         }
     }
 
@@ -788,10 +780,7 @@ impl Gen<'_> {
                 let temp = self.temp();
                 self.instruction(
                     op::SINCOS,
-                    &[
-                        destination_token(Reg::Temp(temp), 0xF),
-                        source_token(value),
-                    ],
+                    &[destination_token(Reg::Temp(temp), 0xF), source_token(value)],
                 );
                 Src {
                     reg: Reg::Temp(temp),
@@ -873,9 +862,7 @@ impl Gen<'_> {
         vector: Src,
     ) -> Result<Src, Diagnostic> {
         if vector.lanes != columns {
-            return Err(self.error(
-                "`mul` needs a vector as wide as the matrix has columns",
-            ));
+            return Err(self.error("`mul` needs a vector as wide as the matrix has columns"));
         }
         let temp = self.temp();
         for row in 0..rows {
@@ -910,9 +897,7 @@ impl Gen<'_> {
         columns: u8,
     ) -> Result<Src, Diagnostic> {
         if vector.lanes != columns {
-            return Err(self.error(
-                "`mul` needs a vector as wide as the matrix has columns",
-            ));
+            return Err(self.error("`mul` needs a vector as wide as the matrix has columns"));
         }
         let temp = self.temp();
         self.instruction(
@@ -1044,9 +1029,9 @@ impl Gen<'_> {
                 self.binary(op::MUL, value, Some(minus_one))?
             }
             UnOp::Not | UnOp::BitNot => {
-                return Err(self.error(
-                    "bitwise negation is not lowered for shader model 2/3 profiles",
-                ));
+                return Err(
+                    self.error("bitwise negation is not lowered for shader model 2/3 profiles")
+                );
             }
         })
     }
@@ -1112,7 +1097,10 @@ fn register_parts(register: Reg) -> (u32, u32) {
 /// Broadcast a one-lane read up to `lanes`.
 fn widen(value: Src, lanes: u8) -> Src {
     if value.lanes >= lanes || value.lanes != 1 {
-        return Src { lanes: lanes.min(4), ..value };
+        return Src {
+            lanes: lanes.min(4),
+            ..value
+        };
     }
     Src {
         swizzle: [value.swizzle[0]; 4],

@@ -201,7 +201,9 @@ pub(crate) fn gl_bind_buffer_range(
     }
     let offset = u32::try_from(offset).unwrap_or(u32::MAX);
     let size = u32::try_from(size).unwrap_or(u32::MAX);
-    if size != 0 && (size > MAX_UNIFORM_BLOCK_SIZE || offset.saturating_add(size) > MAX_UNIFORM_BLOCK_SIZE) {
+    if size != 0
+        && (size > MAX_UNIFORM_BLOCK_SIZE || offset.saturating_add(size) > MAX_UNIFORM_BLOCK_SIZE)
+    {
         ctx.set_error(GL_INVALID_VALUE);
         return;
     }
@@ -341,7 +343,10 @@ fn round_up(offset: usize, align: usize) -> usize {
 fn read_std140_member(data: &[u8], offset: usize, ty: GlslType) -> GlslVal {
     match ty {
         GlslType::Scalar(_) => GlslVal::F32(read_block_f32(data, offset)),
-        GlslType::Vec(_, 2) => GlslVal::V2([read_block_f32(data, offset), read_block_f32(data, offset.saturating_add(4))]),
+        GlslType::Vec(_, 2) => GlslVal::V2([
+            read_block_f32(data, offset),
+            read_block_f32(data, offset.saturating_add(4)),
+        ]),
         GlslType::Vec(_, 3) => GlslVal::V3([
             read_block_f32(data, offset),
             read_block_f32(data, offset.saturating_add(4)),

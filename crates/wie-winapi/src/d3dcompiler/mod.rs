@@ -75,8 +75,8 @@ mod lex;
 mod parse;
 mod preprocess;
 mod reflect;
-mod sm4;
 mod sm23;
+mod sm4;
 
 #[cfg(test)]
 mod tests;
@@ -244,16 +244,11 @@ impl D3dCompilerState {
     fn blob(&self, blob: u64) -> Option<D3dBlobRecord> {
         self.blobs.get(&blob).copied()
     }
-
 }
 
 /// Allocate `bytes` (plus a NUL when `terminated`) on the guest heap and write
 /// them; 0 when the heap is exhausted.
-fn allocate_and_write(
-    ctx: &mut HandlerContext<'_>,
-    bytes: &[u8],
-    terminated: bool,
-) -> Result<u64> {
+fn allocate_and_write(ctx: &mut HandlerContext<'_>, bytes: &[u8], terminated: bool) -> Result<u64> {
     let length = bytes.len().saturating_add(usize::from(terminated));
     if length == 0 {
         return Ok(0);
@@ -278,7 +273,10 @@ fn intern_name(ctx: &mut HandlerContext<'_>, text: &str) -> Result<u64> {
     }
     let address = allocate_and_write(ctx, text.as_bytes(), true)?;
     if address != 0 {
-        ctx.state.d3dcompiler().names.insert(text.to_string(), address);
+        ctx.state
+            .d3dcompiler()
+            .names
+            .insert(text.to_string(), address);
     }
     Ok(address)
 }
@@ -597,7 +595,8 @@ struct VolumeInclude<'a, 'b> {
 impl preprocess::Include for VolumeInclude<'_, '_> {
     fn open(&mut self, requested: &str, from: Option<&str>) -> Result<String, String> {
         let guest_path = include_path(from, requested);
-        let Some(map) = crate::vfs::guest_path_to_host(self.ctx.state.volumes(), &guest_path) else {
+        let Some(map) = crate::vfs::guest_path_to_host(self.ctx.state.volumes(), &guest_path)
+        else {
             return Err(format!("cannot open `{requested}`: no such file"));
         };
         let metadata = std::fs::metadata(&map.host)
@@ -635,9 +634,8 @@ fn parse_source(
         let mut include = VolumeInclude { ctx };
         preprocess::preprocess(source, file, defines, Some(&mut include))?
     };
-    let tokens = lex::lex(&text).map_err(|error| {
-        Diagnostic::new(file, error.line, error.column, error.message)
-    })?;
+    let tokens = lex::lex(&text)
+        .map_err(|error| Diagnostic::new(file, error.line, error.column, error.message))?;
     parse::parse(tokens, file)
 }
 
@@ -761,7 +759,6 @@ fn compile_like(
     );
     finish_compile(ctx, pp_code, pp_errors, outcome)
 }
-
 
 /// Answer a compile failure with an error blob and `E_FAIL`.
 fn failure_with_message(

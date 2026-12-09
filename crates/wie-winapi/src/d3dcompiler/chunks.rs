@@ -315,9 +315,8 @@ pub(crate) fn resources(record: &ResourceRecord) -> Vec<u8> {
     );
     write_u32(&mut payload, 12, u32::try_from(bind_offset).unwrap_or(0));
     // `minor`, `major`, program type.
-    let packed = u32::from(record.minor)
-        | (u32::from(record.major) << 8)
-        | (record.program_type << 16);
+    let packed =
+        u32::from(record.minor) | (u32::from(record.major) << 8) | (record.program_type << 16);
     write_u32(&mut payload, 16, packed);
     write_u32(&mut payload, 20, record.flags);
     // No creator string and no RD11 table: the fields stay zero, which is what a
@@ -334,8 +333,13 @@ pub(crate) fn resources(record: &ResourceRecord) -> Vec<u8> {
             base + 4,
             u32::try_from(buffer.variables.len()).unwrap_or(0),
         );
-        let variables_at = variable_offset.saturating_add(variables_written.saturating_mul(VARIABLE));
-        write_u32(&mut payload, base + 8, u32::try_from(variables_at).unwrap_or(0));
+        let variables_at =
+            variable_offset.saturating_add(variables_written.saturating_mul(VARIABLE));
+        write_u32(
+            &mut payload,
+            base + 8,
+            u32::try_from(variables_at).unwrap_or(0),
+        );
         write_u32(&mut payload, base + 12, buffer.size);
         write_u32(&mut payload, base + 16, 0);
         write_u32(&mut payload, base + 20, input_type::CBUFFER);
@@ -364,9 +368,19 @@ pub(crate) fn resources(record: &ResourceRecord) -> Vec<u8> {
             write_u32(&mut payload, base + 4, variable.offset);
             write_u32(&mut payload, base + 8, variable.size);
             write_u32(&mut payload, base + 12, 0);
-            write_u32(&mut payload, base + 16, u32::try_from(type_cursor).unwrap_or(0));
+            write_u32(
+                &mut payload,
+                base + 16,
+                u32::try_from(type_cursor).unwrap_or(0),
+            );
             write_u32(&mut payload, base + 20, 0);
-            type_cursor = write_type(&mut payload, &mut names, &mut patches, &variable.ty, type_cursor);
+            type_cursor = write_type(
+                &mut payload,
+                &mut names,
+                &mut patches,
+                &variable.ty,
+                type_cursor,
+            );
             variable_index = variable_index.saturating_add(1);
         }
     }

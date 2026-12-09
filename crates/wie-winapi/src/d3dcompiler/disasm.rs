@@ -51,8 +51,7 @@ pub(super) fn disassemble(bytes: &[u8], comments: Option<&str>) -> Result<String
         push_signature(&mut out, "Input signature", &input);
         push_signature(&mut out, "Output signature", &output);
         push_bindings(&mut out, &chunks);
-        if let Some(program) =
-            container::find(&chunks, &[container::TAG_SHEX, container::TAG_SHDR])
+        if let Some(program) = container::find(&chunks, &[container::TAG_SHEX, container::TAG_SHDR])
         {
             disassemble_program(&mut out, program.payload, &chunks);
         } else {
@@ -107,8 +106,12 @@ fn push_bindings(out: &mut String, chunks_list: &[Chunk<'_>]) {
         return;
     }
     out.push_str(";\n; Resource Bindings:\n;\n");
-    out.push_str("; Name                                 Type  Format         Dim        Bind  Count\n");
-    out.push_str("; ------------------------------ ---------- ------ ----------- ---------- ------\n");
+    out.push_str(
+        "; Name                                 Type  Format         Dim        Bind  Count\n",
+    );
+    out.push_str(
+        "; ------------------------------ ---------- ------ ----------- ---------- ------\n",
+    );
     for binding in &record.bindings {
         out.push_str(&format!(
             "; {:<30} {:>10} {:>6} {:>11} {:>10} {:>6}\n",
@@ -322,8 +325,7 @@ fn render_instruction(op: u32, token: u32, words: &[u32], start: usize) -> Strin
             break;
         }
         // Stop at the end the opcode token declares.
-        let declared_end = start
-            .saturating_add(((token & 0x7F00_0000) >> 24) as usize);
+        let declared_end = start.saturating_add(((token & 0x7F00_0000) >> 24) as usize);
         if next >= declared_end {
             break;
         }
@@ -495,7 +497,9 @@ fn is_legacy_program(bytes: &[u8]) -> bool {
     let Some(version) = container::read_u32(bytes, 0) else {
         return false;
     };
-    version == 0xFFFF_FFFE || (version & 0xFFFF_0000) == 0xFFFF_0000 || (version & 0xFFFF_0000) == 0xFFFE_0000
+    version == 0xFFFF_FFFE
+        || (version & 0xFFFF_0000) == 0xFFFF_0000
+        || (version & 0xFFFF_0000) == 0xFFFE_0000
 }
 
 /// Disassemble a `d3d9`-style program.
@@ -531,7 +535,12 @@ fn disassemble_legacy(out: &mut String, bytes: &[u8]) {
             break;
         }
         let name = legacy_opcode_name(op).unwrap_or("unknown");
-        let operands = legacy_operands(op, &words, cursor.saturating_add(1), length.saturating_sub(1));
+        let operands = legacy_operands(
+            op,
+            &words,
+            cursor.saturating_add(1),
+            length.saturating_sub(1),
+        );
         out.push_str(&format!("{index}: {name} {}\n", operands.join(", ")));
         index = index.saturating_add(1);
         cursor = cursor.saturating_add(length).max(cursor.saturating_add(1));

@@ -325,12 +325,9 @@ impl CompTransform {
     fn affine(&self) -> Affine {
         match self.kind {
             TransformKind::Translate => Affine::translate(self.translate.0, self.translate.1),
-            TransformKind::Scale => Affine::scale(
-                self.scale.0,
-                self.scale.1,
-                self.center.0,
-                self.center.1,
-            ),
+            TransformKind::Scale => {
+                Affine::scale(self.scale.0, self.scale.1, self.center.0, self.center.1)
+            }
             TransformKind::Rotate => Affine::rotate(self.angle, self.center.0, self.center.1),
             TransformKind::Matrix => Affine::from_matrix(self.matrix),
         }
@@ -390,7 +387,14 @@ impl CompSurface {
     ///
     /// Returns the written region, or `None` when nothing landed (the rect sat
     /// entirely outside the surface).
-    fn blit(&mut self, x: i32, y: i32, source_width: u32, source_height: u32, source: &[u32]) -> Option<IRect> {
+    fn blit(
+        &mut self,
+        x: i32,
+        y: i32,
+        source_width: u32,
+        source_height: u32,
+        source: &[u32],
+    ) -> Option<IRect> {
         let surface_width = i64::from(self.width);
         let surface_height = i64::from(self.height);
         let left = i64::from(x).max(0);
@@ -571,7 +575,13 @@ impl DCompState {
 
     /// Record a surface of `width`×`height`, optionally a virtual surface that
     /// may grow to `virtual_size`.
-    fn insert_surface(&mut self, handle: u64, width: u32, height: u32, virtual_size: Option<(u32, u32)>) {
+    fn insert_surface(
+        &mut self,
+        handle: u64,
+        width: u32,
+        height: u32,
+        virtual_size: Option<(u32, u32)>,
+    ) {
         let mut surface = CompSurface::new(width, height);
         surface.virtual_size = virtual_size;
         self.surfaces.insert(handle, surface);
@@ -580,7 +590,8 @@ impl DCompState {
 
     /// Record a transform object of `kind`.
     fn insert_transform(&mut self, handle: u64, kind: TransformKind) {
-        self.transforms.insert(handle, CompTransform::identity(kind));
+        self.transforms
+            .insert(handle, CompTransform::identity(kind));
         self.refcounts.insert(handle, 1);
     }
 
@@ -672,7 +683,9 @@ impl DCompState {
             .visual_effect
             .get(&visual)
             .and_then(|handle| self.effect_opacity.get(handle))
-            .map_or(parent_opacity, |value| parent_opacity * value.clamp(0.0, 1.0));
+            .map_or(parent_opacity, |value| {
+                parent_opacity * value.clamp(0.0, 1.0)
+            });
         if let Some(surface) = self
             .visual_content
             .get(&visual)
@@ -798,9 +811,7 @@ fn blend_layer(
         layer.matrix.apply(0.0, 0.0),
         layer.matrix.apply(layer.width as f32, 0.0),
         layer.matrix.apply(0.0, layer.height as f32),
-        layer
-            .matrix
-            .apply(layer.width as f32, layer.height as f32),
+        layer.matrix.apply(layer.width as f32, layer.height as f32),
     ];
     let mut min_x = f32::MAX;
     let mut min_y = f32::MAX;
@@ -841,7 +852,11 @@ fn blend_layer(
             }
             let source = layer
                 .pixels
-                .get(source_y.saturating_mul(layer.width as usize).saturating_add(source_x))
+                .get(
+                    source_y
+                        .saturating_mul(layer.width as usize)
+                        .saturating_add(source_x),
+                )
                 .copied()
                 .unwrap_or(0);
             let alpha = (f32::from(u8::try_from((source >> 24) & 0xFF).unwrap_or(0)) / 255.0)
@@ -1246,10 +1261,7 @@ enum DrawKind {
 ///
 /// Both take `(width, height, DXGI_FORMAT, DXGI_ALPHA_MODE, out)` after `this`,
 /// so the dimensions are arguments 1 and 2 and the out pointer is argument 5.
-fn create_surface(
-    ctx: &mut HandlerContext<'_>,
-    kind: DrawKind,
-) -> Result<WinApiHandlerResult> {
+fn create_surface(ctx: &mut HandlerContext<'_>, kind: DrawKind) -> Result<WinApiHandlerResult> {
     let width = u32::try_from(arg(&mut *ctx.engine, 1)? & u64::from(u32::MAX)).unwrap_or(0);
     let height = u32::try_from(arg(&mut *ctx.engine, 2)? & u64::from(u32::MAX)).unwrap_or(0);
     let out = arg(&mut *ctx.engine, 5)?;
@@ -1504,7 +1516,11 @@ fn begin_draw(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerRe
     write_u64(&mut *ctx.engine, update_object, target)?;
     if offset_out != 0 {
         // POINT: x at +0, y at +4.
-        write_u32(&mut *ctx.engine, offset_out, u32::try_from(origin_x).unwrap_or(0))?;
+        write_u32(
+            &mut *ctx.engine,
+            offset_out,
+            u32::try_from(origin_x).unwrap_or(0),
+        )?;
         write_u32(
             &mut *ctx.engine,
             offset_out.saturating_add(4),
@@ -1590,12 +1606,7 @@ fn dispatch_transform(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
         let mut matrix = [0.0_f32; 6];
         for (index, value) in matrix.iter_mut().enumerate() {
             let at = index.saturating_mul(4);
-            *value = f32::from_le_bytes([
-                bytes[at],
-                bytes[at + 1],
-                bytes[at + 2],
-                bytes[at + 3],
-            ]);
+            *value = f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
         }
         if let Some(transform) = ctx.state.dcomp().transform_mut(this) {
             transform.matrix = matrix;
@@ -1839,7 +1850,12 @@ mod tests {
         assert_eq!(layer.opacity, 0.5);
         // offset (3, 1) then the transform's own translate (5, 7).
         assert_eq!(layer.matrix.apply(0.0, 0.0), (8.0, 8.0));
-        assert!(state.surfaces.get(&surface).is_some_and(|s| s.dirty.is_none()));
+        assert!(
+            state
+                .surfaces
+                .get(&surface)
+                .is_some_and(|s| s.dirty.is_none())
+        );
     }
 
     #[test]
@@ -1867,7 +1883,11 @@ mod tests {
             .first()
             .and_then(|(_, layers)| layers.first())
             .expect("a layer");
-        assert!((layer.opacity - 0.25).abs() < 1e-6, "opacity: {}", layer.opacity);
+        assert!(
+            (layer.opacity - 0.25).abs() < 1e-6,
+            "opacity: {}",
+            layer.opacity
+        );
         assert_eq!(layer.matrix.apply(0.0, 0.0), (14.0, 0.0));
     }
 

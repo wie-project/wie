@@ -1031,9 +1031,7 @@ pub fn dispatch_kernel32_extra(
         "findfirstfileexw" => Ok(Some(handle_find_first_file_ex_w(ctx)?)),
         "movefileexw" => Ok(Some(handle_move_file_ex_w(ctx)?)),
         "peeknamedpipe" => Ok(Some(os_floor::handle_peek_named_pipe(ctx)?)),
-        "setnamedpipehandlestate" => {
-            Ok(Some(os_floor::handle_set_named_pipe_handle_state(ctx)?))
-        }
+        "setnamedpipehandlestate" => Ok(Some(os_floor::handle_set_named_pipe_handle_state(ctx)?)),
         "getoverlappedresult" => Ok(Some(handle_get_overlapped_result(ctx)?)),
         "cancelio" => Ok(Some(handle_cancel_io(ctx)?)),
         "getsystempowerstatus" => Ok(Some(handle_get_system_power_status(ctx)?)),
@@ -1132,9 +1130,7 @@ pub fn dispatch_kernel32_extra(
         "tpalloctimer" => Ok(Some(os_floor::handle_tp_alloc_timer(ctx)?)),
         "createthreadpooltimer" => Ok(Some(os_floor::handle_create_threadpool_timer(ctx)?)),
         "tpsettimer" | "setthreadpooltimer" => Ok(Some(os_floor::handle_tp_set_timer(ctx)?)),
-        "tpistimerset" | "isthreadpooltimerset" => {
-            Ok(Some(os_floor::handle_tp_is_timer_set(ctx)?))
-        }
+        "tpistimerset" | "isthreadpooltimerset" => Ok(Some(os_floor::handle_tp_is_timer_set(ctx)?)),
         "tpreleasetimer" | "closethreadpooltimer" => {
             Ok(Some(os_floor::handle_tp_release_timer(ctx)?))
         }

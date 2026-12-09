@@ -375,7 +375,13 @@ fn draw_buffer_has_color(ctx: &GlCtx, name: u32) -> bool {
     ctx.framebuffers
         .iter()
         .find(|f| f.id == name)
-        .is_none_or(|f| f.draw_buffers.first().copied().unwrap_or(GL_COLOR_ATTACHMENT0) != GL_NONE)
+        .is_none_or(|f| {
+            f.draw_buffers
+                .first()
+                .copied()
+                .unwrap_or(GL_COLOR_ATTACHMENT0)
+                != GL_NONE
+        })
 }
 
 /// Flush the active working buffers into the bound FBO's attachments.
@@ -452,10 +458,7 @@ fn write_color_attachment(
 /// Install a framebuffer's working buffers (colour from the attachment, depth
 /// and stencil from the FBO's own copies).
 #[must_use]
-fn load_framebuffer_target(
-    ctx: &GlCtx,
-    name: u32,
-) -> (u32, u32, Vec<u32>, Vec<f32>, Vec<u8>) {
+fn load_framebuffer_target(ctx: &GlCtx, name: u32) -> (u32, u32, Vec<u32>, Vec<f32>, Vec<u8>) {
     let Some(fbo) = ctx.framebuffers.iter().find(|f| f.id == name) else {
         return (0, 0, Vec::new(), Vec::new(), Vec::new());
     };
@@ -510,7 +513,10 @@ pub(crate) fn gl_framebuffer_texture_2d(
     texture: u32,
     level: u32,
 ) {
-    if !matches!(target, GL_FRAMEBUFFER | GL_DRAW_FRAMEBUFFER | GL_READ_FRAMEBUFFER) {
+    if !matches!(
+        target,
+        GL_FRAMEBUFFER | GL_DRAW_FRAMEBUFFER | GL_READ_FRAMEBUFFER
+    ) {
         ctx.set_error(GL_INVALID_ENUM);
         return;
     }
@@ -547,10 +553,7 @@ pub(crate) fn gl_framebuffer_texture_2d(
     let slot = if texture == 0 {
         None
     } else {
-        Some(Attachment::Texture {
-            id: texture,
-            level,
-        })
+        Some(Attachment::Texture { id: texture, level })
     };
     if let Some(fbo) = ctx.framebuffers.iter_mut().find(|f| f.id == name) {
         slot_kind.set(fbo, slot);
@@ -566,7 +569,10 @@ pub(crate) fn gl_framebuffer_renderbuffer(
     rbtarget: u32,
     renderbuffer: u32,
 ) {
-    if !matches!(target, GL_FRAMEBUFFER | GL_DRAW_FRAMEBUFFER | GL_READ_FRAMEBUFFER) {
+    if !matches!(
+        target,
+        GL_FRAMEBUFFER | GL_DRAW_FRAMEBUFFER | GL_READ_FRAMEBUFFER
+    ) {
         ctx.set_error(GL_INVALID_ENUM);
         return;
     }
@@ -787,8 +793,14 @@ pub(crate) fn gl_renderbuffer_storage_multisample(
     }
     if !matches!(
         format,
-        GL_RGBA | GL_RGB | GL_DEPTH_COMPONENT | GL_DEPTH24_STENCIL8 | GL_DEPTH_COMPONENT24
-            | GL_STENCIL_INDEX | GL_STENCIL_INDEX8 | GL_DEPTH_STENCIL
+        GL_RGBA
+            | GL_RGB
+            | GL_DEPTH_COMPONENT
+            | GL_DEPTH24_STENCIL8
+            | GL_DEPTH_COMPONENT24
+            | GL_STENCIL_INDEX
+            | GL_STENCIL_INDEX8
+            | GL_DEPTH_STENCIL
     ) {
         ctx.set_error(GL_INVALID_ENUM);
         return;
@@ -906,11 +918,9 @@ fn blend_2x2(source: &TargetSnapshot, sx: i32, sy: i32) -> u32 {
     let mut samples = 0_u32;
     for dy in 0..2 {
         for dx in 0..2 {
-            let Some(index) = pixel_index(
-                source.width,
-                sx.saturating_add(dx),
-                sy.saturating_add(dy),
-            ) else {
+            let Some(index) =
+                pixel_index(source.width, sx.saturating_add(dx), sy.saturating_add(dy))
+            else {
                 continue;
             };
             let Some(texel) = source.color.get(index).copied() else {

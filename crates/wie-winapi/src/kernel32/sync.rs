@@ -1,8 +1,7 @@
 use super::{
-    Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_TOO_MANY_POSTS, EnterCsResult, HandlerContext, Result, WinApiHandlerResult, WinApiState,
-    checked_address, i32_to_rax, i64_to_rax, low_u32, read_u64, ret_u64, trunc_i32,
-    write_guest_u32, write_guest_u64,
+    Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_TOO_MANY_POSTS, EnterCsResult,
+    HandlerContext, Result, WinApiHandlerResult, WinApiState, checked_address, i32_to_rax,
+    i64_to_rax, low_u32, read_u64, ret_u64, trunc_i32, write_guest_u32, write_guest_u64,
 };
 
 /// Byte offset of `RTL_CRITICAL_SECTION.LockCount` (LONG; -1 = unlocked).

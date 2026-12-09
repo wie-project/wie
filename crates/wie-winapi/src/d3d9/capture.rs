@@ -984,16 +984,17 @@ impl ReplayTargets {
             inputs: parsed.pixel_inputs(),
         });
         // The vertex stage's `texldl` reads the same four sampler stages.
-        let vs = draw.vs.as_ref().map(
-            |(parsed, constants, int_constants, bool_constants)| VsProgram {
-                instructions: &parsed.instructions,
-                constants: *constants,
-                int_constants: *int_constants,
-                bool_constants: *bool_constants,
-                outputs: parsed.vertex_outputs(),
-                samplers: sampler_refs,
-            },
-        );
+        let vs =
+            draw.vs.as_ref().map(
+                |(parsed, constants, int_constants, bool_constants)| VsProgram {
+                    instructions: &parsed.instructions,
+                    constants: *constants,
+                    int_constants: *int_constants,
+                    bool_constants: *bool_constants,
+                    outputs: parsed.vertex_outputs(),
+                    samplers: sampler_refs,
+                },
+            );
         let indices = draw
             .indices
             .as_ref()

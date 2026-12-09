@@ -254,7 +254,11 @@ fn operand_gradient(regs: &PsRegisters, op: &Operand, axis: usize) -> [f32; 4] {
     let gradient = match op.reg_type {
         RegType::Texture if op.reg_num == 0 => regs.gradients.uv,
         RegType::Input => {
-            match regs.inputs.semantic(usize::from(op.reg_num)).map(|s| s.usage) {
+            match regs
+                .inputs
+                .semantic(usize::from(op.reg_num))
+                .map(|s| s.usage)
+            {
                 Some(D3DDECLUSAGE_TEXCOORD) => regs.gradients.uv,
                 Some(D3DDECLUSAGE_COLOR) => regs.gradients.color,
                 _ => [[0.0; 4]; 2],
@@ -305,7 +309,11 @@ pub fn run_pixel_shader(program: &PsProgram<'_>, input: &PsFragmentInput) -> Opt
         } else {
             [0.0; 4]
         },
-        v_face: if program.inputs.v_face { input.face } else { 0.0 },
+        v_face: if program.inputs.v_face {
+            input.face
+        } else {
+            0.0
+        },
         gradients: input.gradients,
     };
     let flow = FlowMap::build(program.instructions);

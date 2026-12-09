@@ -4,10 +4,10 @@ use super::{
     D3DBLENDOP_SUBTRACT, D3DCMP_ALWAYS, D3DCMP_EQUAL, D3DCMP_GREATER, D3DCMP_GREATEREQUAL,
     D3DCMP_LESS, D3DCMP_LESSEQUAL, D3DCMP_NEVER, D3DCMP_NOTEQUAL, D3DFVF_DIFFUSE, D3DFVF_NORMAL,
     D3DFVF_SPECULAR, D3DFVF_XYZ, D3DFVF_XYZRHW, GuestVertex, IDENTITY, PsFragmentInput, PsProgram,
-    ScreenVertex, Viewport, VsProgram, VsVertexInput, clip_to_screen, clip_to_viewport,
+    ScreenVertex, Viewport, VsOutput, VsProgram, VsVertexInput, clip_to_screen, clip_to_viewport,
     draw_triangle, is_top_or_left_edge, mat4_mul, parse_fvf, parse_vertex,
     pixel_shader_alpha_to_u8, pixel_shader_color_to_0rgb, rasterize_triangle, run_pixel_shader,
-    run_vertex_shader, transform_point, vs_input_from_vertex, VsOutput,
+    run_vertex_shader, transform_point, vs_input_from_vertex,
 };
 use crate::d3d9_shader::{
     D3DSPDM_NONE, D3DSPDM_SATURATE, D3DSPSM_ABS, D3DSPSM_ABSNEG, D3DSPSM_BIAS, D3DSPSM_BIASNEG,
@@ -1654,7 +1654,12 @@ fn vs_interpreter_if_else_selects_branch_by_bool_constant() {
     ];
     let mut bools = [false; crate::d3d9_shader::VS_BOOL_CONST_COUNT];
     bools[0] = true;
-    let program = vs_program_with(instrs.clone(), &constants, [[0; 4]; VS_INT_CONST_COUNT], bools);
+    let program = vs_program_with(
+        instrs.clone(),
+        &constants,
+        [[0; 4]; VS_INT_CONST_COUNT],
+        bools,
+    );
     let input = VsVertexInput { v: [[0.0; 4]; 16] };
     let out = run_vertex_shader(&program, &input);
     assert_eq!(out.pos[0], 2.0, "if b0=TRUE must take the true branch");
@@ -1707,7 +1712,12 @@ fn vs_interpreter_predication_gates_instruction_on_p0() {
             predicated: false,
         },
     ];
-    let program = vs_program_with(instrs, &constants, [[0; 4]; VS_INT_CONST_COUNT], [false; 16]);
+    let program = vs_program_with(
+        instrs,
+        &constants,
+        [[0; 4]; VS_INT_CONST_COUNT],
+        [false; 16],
+    );
     let input = VsVertexInput { v: [[0.0; 4]; 16] };
     let out = run_vertex_shader(&program, &input);
     assert_eq!(
@@ -2732,20 +2742,12 @@ fn temp_x(reg: u32) -> u32 {
 
 /// `dcl_<usage><index> v#`.
 fn dcl_input(reg: u32, usage: u32, usage_index: u32) -> [u32; 3] {
-    [
-        OP_DCL,
-        0x100F_0000 | reg,
-        usage | (usage_index << 16),
-    ]
+    [OP_DCL, 0x100F_0000 | reg, usage | (usage_index << 16)]
 }
 
 /// `dcl_<usage><index> o#`.
 fn dcl_output(reg: u32, usage: u32, usage_index: u32) -> [u32; 3] {
-    [
-        OP_DCL,
-        0x600F_0000 | reg,
-        usage | (usage_index << 16),
-    ]
+    [OP_DCL, 0x600F_0000 | reg, usage | (usage_index << 16)]
 }
 
 #[test]
@@ -3016,15 +3018,25 @@ fn ps3_texldl_samples_at_the_explicit_level() {
     ]);
     let mut input = fragment_input();
     input.t0 = [0.5, 0.5, 0.0, 0.0];
-    let level_zero = run_ps3(&bytecode, &[[0.0; 4]; PS_CONST_COUNT], [Some(&stage), None, None, None], &input)
-        .expect("no texkill");
+    let level_zero = run_ps3(
+        &bytecode,
+        &[[0.0; 4]; PS_CONST_COUNT],
+        [Some(&stage), None, None, None],
+        &input,
+    )
+    .expect("no texkill");
     assert!(
         (level_zero[2] * 255.0 - 1.0).abs() < 0.51,
         "level 0 is the full-resolution image: {level_zero:?}"
     );
     input.t0 = [0.5, 0.5, 0.0, 1.0];
-    let level_one = run_ps3(&bytecode, &[[0.0; 4]; PS_CONST_COUNT], [Some(&stage), None, None, None], &input)
-        .expect("no texkill");
+    let level_one = run_ps3(
+        &bytecode,
+        &[[0.0; 4]; PS_CONST_COUNT],
+        [Some(&stage), None, None, None],
+        &input,
+    )
+    .expect("no texkill");
     assert!(
         (level_one[2] * 255.0 - 2.0).abs() < 0.51,
         "the coordinate's w selects level 1: {level_one:?}"

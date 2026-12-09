@@ -825,9 +825,7 @@ impl EventObject {
     /// Whether the event is currently signaled.
     #[must_use]
     pub fn is_signaled(&self) -> bool {
-        self.state
-            .lock()
-            .map_or(true, |guard| guard.signaled)
+        self.state.lock().map_or(true, |guard| guard.signaled)
     }
 
     /// `SetEvent` — signal; wake all (manual) or one (auto).

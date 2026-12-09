@@ -16,8 +16,8 @@ use super::brush::{
 };
 use super::render_target::{DIP_BASELINE_DPI, LayerFrame, LayerRecord, RenderTargetRecord};
 use super::{
-    D2DObject, E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, S_OK, alloc_object, color_arg,
-    ptr_arg, u32_arg,
+    D2DObject, E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, S_OK, alloc_object, color_arg, ptr_arg,
+    u32_arg,
 };
 
 // ── brushes ────────────────────────────────────────────────────────────────
