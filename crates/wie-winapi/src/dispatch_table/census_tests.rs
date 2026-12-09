@@ -260,6 +260,9 @@ fn dispatch_soft(
         "d3d12.dll" | "d3d12core.dll" => e(crate::d3d12::dispatch_d3d12(ctx, name)),
         // Simple MAPI sessions and the `mailto:` send path.
         "mapi32.dll" => e(crate::mapi32::dispatch_mapi32(ctx, name)),
+        // The Edge WebView2 loader exports; the `ICoreWebView2*` vtable slots
+        // are not in any census (they are not exports).
+        "webview2loader.dll" => e(crate::webview2::dispatch_webview2(ctx, name)),
         // dinput8 has two entry points (the `DirectInput8Create` export and the
         // two COM interfaces); a census name reaching either is reachable.
         "dinput8.dll" => {
@@ -503,6 +506,7 @@ fn every_winapi_library_has_an_oracle_arm() {
         "version.dll",
         "d3d12.dll",
         "mapi32.dll",
+        "webview2loader.dll",
     ] {
         assert!(
             crate::is_winapi_library(library),

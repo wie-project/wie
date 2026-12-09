@@ -72,6 +72,11 @@ impl RegistryState {
             return;
         }
         self.loaded = true;
+        // Virtual, not persisted: the Edge WebView2 runtime key describes *this
+        // host*, so writing it into a bottle would make a stale version durable
+        // across a WIE upgrade. It is seeded before the early return below
+        // because a session with no bottle root still has to answer it.
+        seed_virtual_edge_webview2(&mut self.virtual_values);
         let Some(root) = root else { return };
         let path = hive_file_path(root);
         match std::fs::read(&path) {
@@ -401,6 +406,32 @@ const CLIENTS_MAIL: &str = r"HKLM\SOFTWARE\Clients\Mail";
 const CLIENTS_MAIL_CLIENT: &str = "WIE Mail";
 
 /// Install [`PROFILE_FOLDERS`] under [`USER_SHELL_FOLDERS`].
+/// The key the Edge WebView2 runtime registers itself under, as the loader reads
+/// it (`WebView2Loader` looks at both the 64-bit and the `WOW6432Node` view).
+///
+/// `F3017226-FE2A-4295-8BDF-00C3A9A7E4C5` is Edge's own fixed client GUID — the
+/// same value on every Windows install — so a guest that probes for the runtime
+/// finds it under the name it already knows.
+const EDGE_WEBVIEW2_CLIENT_KEY: &str = r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+
+/// The client name Edge registers beside the runtime.
+const EDGE_WEBVIEW2_CLIENT_NAME: &str = "Microsoft Edge WebView2 Runtime";
+
+/// Seed the Edge WebView2 runtime client key, virtually.
+///
+/// `pv` is the same string `crate::webview2` reports from
+/// `GetAvailableCoreWebView2BrowserVersionString`, deliberately: a guest that
+/// reads the key and one that calls the export must agree about which engine it
+/// is talking to, and one constant is the only way to guarantee that.
+fn seed_virtual_edge_webview2(values: &mut HashMap<String, Vec<RegistryValue>>) {
+    let entry = values
+        .entry(EDGE_WEBVIEW2_CLIENT_KEY.to_owned())
+        .or_default();
+    entry.push(reg_sz("pv", crate::webview2::EDGE_RUNTIME_VERSION));
+    entry.push(reg_sz("name", EDGE_WEBVIEW2_CLIENT_NAME));
+    entry.push(reg_dword("isWebView2Runtime", 1));
+}
+
 fn seed_user_shell_folders(values: &mut HashMap<String, Vec<RegistryValue>>) {
     let entry = values.entry(USER_SHELL_FOLDERS.to_owned()).or_default();
     for (name, path) in PROFILE_FOLDERS {
@@ -663,6 +694,70 @@ mod tests {
             hive_file_path(&root).exists(),
             "the seeded defaults are written through"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Decode a `REG_SZ` value's data as text, dropping the NUL terminator.
+    fn reg_sz_text(value: &RegistryValue) -> String {
+        let units: Vec<u16> = value
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        let text = units.split(|unit| *unit == 0).next().unwrap_or(&[]);
+        String::from_utf16_lossy(text)
+    }
+
+    #[test]
+    fn the_edge_webview2_client_key_is_seeded_virtually() {
+        let root = std::env::temp_dir().join("wie_registry_test_edge_webview2");
+        std::fs::remove_dir_all(&root).ok();
+        let mut store = RegistryState::default();
+        store.ensure_loaded(Some(&root));
+
+        let value = store
+            .get_value(EDGE_WEBVIEW2_CLIENT_KEY, "pv")
+            .expect("the runtime key is seeded");
+        assert_eq!(value.value_type, REG_SZ);
+        assert_eq!(reg_sz_text(value), crate::webview2::EDGE_RUNTIME_VERSION);
+        // The loader's own probe (`pv` present under the client GUID) is what a
+        // guest checks for; the name beside it is informational.
+        assert_eq!(
+            reg_sz_text(
+                store
+                    .get_value(EDGE_WEBVIEW2_CLIENT_KEY, "name")
+                    .expect("the client name is seeded")
+            ),
+            EDGE_WEBVIEW2_CLIENT_NAME
+        );
+
+        // Virtual: the persisted hive holds the profile keys only, so a bottle
+        // written today cannot pin yesterday's runtime version.
+        let persisted = deserialize_hive(
+            &std::fs::read(hive_file_path(&root)).expect("the seeded hive exists"),
+        )
+        .expect("the hive decodes");
+        assert!(
+            !persisted
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(EDGE_WEBVIEW2_CLIENT_KEY)),
+            "the runtime key must not be persisted"
+        );
+
+        // …and it is still visible to an enumeration, which is what a guest's
+        // `RegEnumKey` under `EdgeUpdate\Clients` reads.
+        assert_eq!(
+            store.subkeys(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients"),
+            vec!["{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"]
+        );
+
+        // A session with no bottle root still answers it.
+        let mut bare = RegistryState::default();
+        bare.ensure_loaded(None);
+        assert!(bare.get_value(EDGE_WEBVIEW2_CLIENT_KEY, "pv").is_some());
+
         std::fs::remove_dir_all(&root).ok();
     }
 

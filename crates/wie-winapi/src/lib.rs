@@ -117,6 +117,9 @@ pub mod seh;
 pub mod setupapi;
 pub mod shlwapi;
 pub mod vulkan;
+/// `WebView2Loader.dll` — the Edge WebView2 loader exports and the
+/// `ICoreWebView2*` object graph they create, over `safe-webkit`'s `WKWebView`.
+pub mod webview2;
 pub mod xaudio2;
 // Guest-DLL export override mechanism (host handlers for a guest module's
 // exports) and the SDL2 pixel movers it serves. Both are crate-internal: the

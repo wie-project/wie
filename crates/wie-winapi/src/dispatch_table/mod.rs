@@ -418,6 +418,13 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // WEBVIEW2 — the Edge WebView2 loader exports and the `ICoreWebView2*`
+    // vtable slots `fake_va` routes here (the `0x0B00` extended-COM block).
+    if library.eq_ignore_ascii_case("webview2loader.dll")
+        && let Some(r) = crate::webview2::dispatch_webview2(ctx, name)?
+    {
+        return Ok(r);
+    }
     // ntdll Nt*/Rtl* surface (string dispatch, forwards to kernel32/ucrt).
     if library.eq_ignore_ascii_case("ntdll.dll")
         && let Some(r) = crate::ntdll::dispatch_ntdll(ctx, name)?

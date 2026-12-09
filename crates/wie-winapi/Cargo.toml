@@ -100,6 +100,10 @@ rusty_h264-decoder = { version = "0.17", default-features = false, features = [
 safe-metal = { path = "../safe-metal" }
 # Camera enumeration for `avicap32` (`src/avicap32/mod.rs`).
 safe-media = { path = "../safe-media" }
+# The `WKWebView` behind `ICoreWebView2Controller` (`src/webview2/host.rs`).
+# Every WebKit call and every `unsafe` block it needs stay inside the crate, so
+# this dependency adds a seam, not a second unsafe surface.
+safe-webkit = { path = "../safe-webkit" }
 # The macOS trust store for seeding `HKLM\SOFTWARE\Microsoft\SystemCertificates\Root`
 # (`src/registry.rs`): full DER certificates, which webpki-roots' trust anchors
 # are not. Security.framework through `security-framework`, no C.
