@@ -25,6 +25,7 @@
 //! | `CreateComputeShader` | one `ComputePipeline` |
 //! | `ClearRenderTargetView` / `ClearDepthStencilView` | a pass load action |
 //! | `Draw*` | `drawPrimitives` / `drawIndexedPrimitives` |
+//! | `CreateGeometryShader` + a `Draw` | two compute kernels and a pass-through render pipeline ([`super::geometry`]) |
 //! | `Dispatch` | `dispatchThreadgroups` |
 //! | `CopyResource` / `CopySubresourceRegion` / `ResolveSubresource` | a `BlitEncoder` copy |
 //! | `UpdateSubresource` / `Unmap` | `replaceRegion` / `Buffer::with_data` |
@@ -35,7 +36,7 @@
 //! and validates its arguments; a refusal is a `String` this module logs or
 //! returns, never a panic in the middle of a guest's frame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use safe_metal::buffer::{Buffer, StorageMode as BufferStorage};
@@ -56,6 +57,7 @@ use super::formats::{
     blend_attachment, pixel_format, render_pipeline_descriptor, sampler_descriptor, texture_usage,
     topology_class, vertex_format,
 };
+use super::geometry::{GeometryDraw, GeometryKernels, GeometryKey};
 use super::state::{Bindings, Command, D3d11State, ResourceKind, SamplerDesc, StateDesc};
 use crate::gpu::{GpuDevice, stats};
 
@@ -71,7 +73,7 @@ const ATTRIBUTE_SLOTS: usize = MAX_VERTEX_BUFFERS as usize;
 /// Resolved by function type rather than by name: the Metal writer renames an
 /// entry point called `main` to `main_`, so the name the translation reports is
 /// not the name `MTLLibrary::newFunctionWithName` answers to.
-fn stage_function(library: &Library, kind: FunctionKind) -> Result<Function, String> {
+pub(super) fn stage_function(library: &Library, kind: FunctionKind) -> Result<Function, String> {
     for name in library.function_names() {
         let Ok(function) = library.function(&name) else {
             continue;
@@ -107,6 +109,7 @@ impl std::fmt::Debug for Renderer {
             .field("compute", &self.compute.len())
             .field("buffers", &self.buffers.len())
             .field("textures", &self.textures.len())
+            .field("geometry", &self.geometry_plans.len())
             .finish_non_exhaustive()
     }
 }
@@ -120,6 +123,18 @@ pub(crate) struct Renderer {
     pub(crate) textures: HashMap<u64, CachedTexture>,
     pub(crate) depth_states: HashMap<super::state::DepthStencilDesc, DepthStencilState>,
     pub(crate) samplers: HashMap<SamplerDesc, SamplerState>,
+    /// The lowered geometry pre-passes, one per (shader pair, row-buffer size).
+    pub(crate) geometry_plans: HashMap<GeometryKey, crate::gpu::shader::geometry::GeometryPlan>,
+    /// The compute kernels of each pre-pass.
+    pub(crate) geometry_kernels: HashMap<GeometryKey, GeometryKernels>,
+    /// The pipeline each geometry draw's pass-through stage draws with.
+    pub(crate) geometry_render: HashMap<PipelineKey, RenderPipelineState>,
+    /// Which geometry refusals have already been logged, so a draw that repeats
+    /// does not repeat its reason every frame.
+    pub(crate) geometry_refusals: HashSet<&'static str>,
+    /// The pre-pass of each command in the current submission, indexed by its
+    /// position in the list.
+    pub(crate) prepasses: Vec<Option<GeometryDraw>>,
     /// A 1×1 opaque white texture and a 16-byte zero buffer, bound where the
     /// guest left a slot empty: Metal requires every argument a shader declares
     /// to be bound, and D3D's answer for an unbound one is a zero read.
@@ -188,6 +203,11 @@ impl Renderer {
             textures: HashMap::new(),
             depth_states: HashMap::new(),
             samplers: HashMap::new(),
+            geometry_plans: HashMap::new(),
+            geometry_kernels: HashMap::new(),
+            geometry_render: HashMap::new(),
+            geometry_refusals: HashSet::new(),
+            prepasses: Vec::new(),
             white: Arc::new(white),
             zero: Arc::new(zero),
             default_sampler,
@@ -227,6 +247,10 @@ impl Renderer {
         }
         let committed = command_buffer.commit();
         stats::add_command_buffer();
+        // A test reads the result of a submission back through the CPU, so it
+        // has to be finished before `submit` returns; nothing else waits.
+        #[cfg(test)]
+        committed.wait_until_completed();
         if let Some(error) = committed.error() {
             if let Some((target, _)) = presentation.as_ref() {
                 target.finish_frame(None);
@@ -239,8 +263,29 @@ impl Renderer {
     /// Create everything the replay will need, so [`Self::encode`] can borrow
     /// the caches immutably while its pass is open.
     fn warm(&mut self, commands: &[Command], state: &D3d11State) -> Result<(), String> {
-        for command in commands {
+        // The pre-passes are per command: this walk uploads every command before
+        // the encoder replays any of them, so a shared buffer set would hold only
+        // the last draw's rows.
+        self.prepasses.clear();
+        self.prepasses.resize_with(commands.len(), || None);
+        for (index, command) in commands.iter().enumerate() {
             match command {
+                Command::Draw { bindings, args } if bindings.geometry.shader.is_some() => {
+                    self.upload_bindings(bindings, state)?;
+                    self.warm_states(bindings, state);
+                    let prepass = self.warm_geometry(bindings, *args, state);
+                    if let Some(prepass) = prepass {
+                        self.prepasses[index] = Some(prepass);
+                    }
+                }
+                Command::DrawIndirect { bindings, .. } if bindings.geometry.shader.is_some() => {
+                    // An indirect draw's primitive count lives in a buffer the
+                    // CPU does not read, so a pre-pass cannot be sized for it.
+                    self.refuse_once(
+                        "geometry-indirect",
+                        "an indirect draw through a geometry shader",
+                    );
+                }
                 Command::Draw { bindings, .. } | Command::DrawIndirect { bindings, .. } => {
                     self.upload_bindings(bindings, state)?;
                     self.pipeline_for(bindings, state)?;
@@ -291,6 +336,12 @@ impl Renderer {
             for resource in bindings_stage {
                 self.upload_texture(*resource, state)?;
             }
+        }
+        for resource in &bindings.geometry.constant_buffers {
+            self.upload_buffer(*resource, state)?;
+        }
+        for resource in &bindings.geometry.shader_resources {
+            self.upload_texture(*resource, state)?;
         }
         for view in &bindings.unordered_access {
             if let Some(record) = state.view(*view) {

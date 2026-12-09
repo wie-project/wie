@@ -60,15 +60,30 @@ pub(crate) struct PipelineKey {
 
 /// One render pass's identity: the colour view it draws into and its depth view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct PassKey {
-    color: u64,
-    depth: u64,
+pub(super) struct PassKey {
+    pub(super) color: u64,
+    pub(super) depth: u64,
+}
+
+impl PassKey {
+    /// The pass a draw's bindings render into.
+    pub(super) fn of(bindings: &Bindings) -> Self {
+        Self {
+            color: *bindings.render_targets.first().unwrap_or(&0),
+            depth: bindings.depth_stencil.unwrap_or(0),
+        }
+    }
+
+    /// The colour view the pass draws into, for the presenter's bookkeeping.
+    pub(super) const fn color(self) -> u64 {
+        self.color
+    }
 }
 
 /// One open render pass: its identity and the live encoder.
-struct OpenPass<'a> {
-    key: PassKey,
-    encoder: RenderEncoder<'a>,
+pub(super) struct OpenPass<'a> {
+    pub(super) key: PassKey,
+    pub(super) encoder: RenderEncoder<'a>,
 }
 
 /// A resolved colour attachment.
@@ -88,7 +103,7 @@ impl Renderer {
     ) -> Result<Option<(Arc<RenderTarget>, usize)>, String> {
         let mut pass: Option<OpenPass<'_>> = None;
         let mut presentation: Option<(Arc<RenderTarget>, usize)> = None;
-        for command in commands {
+        for (index, command) in commands.iter().enumerate() {
             match command {
                 Command::ClearRenderTarget { view, color } => {
                     self.clear_color(&mut pass, command_buffer, *view, *color, state)?;
@@ -101,6 +116,22 @@ impl Renderer {
                     self.clear_depth(&mut pass, command_buffer, *view, *depth, *stencil, state)?;
                 }
                 Command::Draw { bindings, args } => {
+                    if bindings.geometry.shader.is_some() {
+                        // A geometry draw is its pre-pass and the pass-through
+                        // draw that consumes it; `warm` built the buffers, and
+                        // an absent pre-pass is a refusal it already logged.
+                        if let Some(draw) = self.prepasses.get(index).and_then(Option::as_ref) {
+                            self.draw_geometry(
+                                &mut pass,
+                                command_buffer,
+                                draw,
+                                bindings,
+                                state,
+                                &mut presentation,
+                            )?;
+                        }
+                        continue;
+                    }
                     self.draw(
                         &mut pass,
                         command_buffer,
@@ -116,6 +147,11 @@ impl Renderer {
                     offset,
                     indexed,
                 } => {
+                    if bindings.geometry.shader.is_some() {
+                        // Refused in `warm`, which logged the reason: an indirect
+                        // draw's primitive count is the buffer's, not the CPU's.
+                        continue;
+                    }
                     self.draw_indirect(
                         &mut pass,
                         command_buffer,
@@ -191,7 +227,7 @@ impl Renderer {
     }
 
     /// Open the pass `key` names, ending whichever pass was open.
-    fn open_pass<'a>(
+    pub(super) fn open_pass<'a>(
         &self,
         pass: &mut Option<OpenPass<'a>>,
         command_buffer: &'a CommandBuffer,
@@ -535,7 +571,7 @@ impl Renderer {
     }
 
     /// Remember the swap chain frame a draw into `view` produced.
-    fn note_presentation(
+    pub(super) fn note_presentation(
         &self,
         view: u64,
         state: &D3d11State,
@@ -547,7 +583,7 @@ impl Renderer {
     }
 
     /// Bind a graphics stage's constant buffers, textures and samplers.
-    fn bind_stage(
+    pub(super) fn bind_stage(
         &self,
         encoder: &mut RenderEncoder<'_>,
         bindings: &Bindings,
@@ -678,7 +714,7 @@ impl Renderer {
     }
 
     /// Bind the pipeline-state objects and the dynamic state a draw carries.
-    fn bind_states(
+    pub(super) fn bind_states(
         &self,
         encoder: &mut RenderEncoder<'_>,
         bindings: &Bindings,
@@ -877,7 +913,7 @@ fn perspective_target(view: u64, state: &D3d11State) -> Option<(Arc<RenderTarget
 }
 
 /// End whichever pass is open and report its statistics.
-fn end_pass(pass: &mut Option<OpenPass<'_>>) {
+pub(super) fn end_pass(pass: &mut Option<OpenPass<'_>>) {
     if let Some(open) = pass.take() {
         let statistics = open.encoder.end();
         stats::add_encoder(
