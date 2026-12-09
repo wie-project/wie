@@ -151,6 +151,7 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("wpcap.dll", 0x6102_A000),
     ("dcomp.dll", 0x6102_B000),
     ("opencl.dll", 0x6102_C000),
+    ("mapi32.dll", 0x6103_C000),
     ("d3dcompiler_33.dll", 0x6102_D000),
     ("d3dcompiler_34.dll", 0x6102_D000),
     ("d3dcompiler_35.dll", 0x6102_D000),

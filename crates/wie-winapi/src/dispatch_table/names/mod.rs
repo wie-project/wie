@@ -161,6 +161,7 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "graphicscapture.dll"
             | "localspl.dll"
             | "wpcap.dll"
+            | "mapi32.dll"
             | "dcomp.dll"
             | "opencl.dll"
             | "dxgi.dll"
@@ -412,6 +413,7 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "qcap.dll" => crate::qcap::EXPORTS.contains(&n),
         "graphicscapture.dll" => crate::graphicscapture::EXPORTS.contains(&n),
         "localspl.dll" => crate::localspl::EXPORTS.contains(&n),
+        "mapi32.dll" => crate::mapi32::EXPORTS.contains(&n),
         "wpcap.dll" => crate::wpcap::EXPORTS.contains(&n),
         "dcomp.dll" => crate::dcomp::EXPORTS.contains(&n),
         "opencl.dll" => crate::opencl::EXPORTS.contains(&n),
@@ -483,6 +485,7 @@ pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
     ("qcap.dll", crate::qcap::EXPORTS),
     ("graphicscapture.dll", crate::graphicscapture::EXPORTS),
     ("localspl.dll", crate::localspl::EXPORTS),
+    ("mapi32.dll", crate::mapi32::EXPORTS),
     ("wpcap.dll", crate::wpcap::EXPORTS),
     ("dcomp.dll", crate::dcomp::EXPORTS),
     ("opencl.dll", crate::opencl::EXPORTS),
