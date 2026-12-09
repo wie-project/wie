@@ -3,19 +3,19 @@
 
 use anyhow::Result;
 
-use crate::guest_memory::{read_bytes, read_u32, write_u32};
+use crate::guest_memory::{read_bytes, read_u32, write_u32, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::geometry::{GeometryKind, GeometryRecord};
-use super::render_target::RenderTargetRecord;
+use super::render_target::{RenderTargetRecord, SurfaceLink};
 use super::tessellate::StrokeStyleRecord;
 use super::{
-    D2DObject, DEVICE_SLOTS, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_DEVICE,
-    IFACE_DEVICE_CONTEXT, IFACE_ELLIPSE_GEOMETRY, IFACE_FACTORY1, IFACE_GEOMETRY_GROUP,
-    IFACE_PATH_GEOMETRY, IFACE_RECTANGLE_GEOMETRY, IFACE_ROUNDED_RECTANGLE_GEOMETRY,
-    IFACE_STROKE_STYLE, IFACE_STROKE_STYLE1, IFACE_TRANSFORMED_GEOMETRY, Matrix, Point, Rect, S_OK,
-    alloc_object, f32_arg, matrix_arg, ptr_arg, read_f32s, read_matrix, read_rect, rect_arg,
-    u32_arg, write_object_out,
+    D2DERR_UNSUPPORTED_PIXEL_FORMAT, D2DObject, DEVICE_SLOTS, E_INVALIDARG, E_NOTIMPL,
+    E_OUTOFMEMORY, E_POINTER, IFACE_DEVICE, IFACE_DEVICE_CONTEXT, IFACE_ELLIPSE_GEOMETRY,
+    IFACE_FACTORY1, IFACE_GEOMETRY_GROUP, IFACE_PATH_GEOMETRY, IFACE_RECTANGLE_GEOMETRY,
+    IFACE_ROUNDED_RECTANGLE_GEOMETRY, IFACE_STROKE_STYLE, IFACE_STROKE_STYLE1,
+    IFACE_TRANSFORMED_GEOMETRY, Matrix, Point, Rect, S_OK, alloc_object, f32_arg, matrix_arg,
+    ptr_arg, read_f32s, read_matrix, read_rect, rect_arg, u32_arg, write_object_out,
 };
 
 /// The factory's own settings — nothing a guest can observe beyond the interface
@@ -191,10 +191,13 @@ fn dispatch_factory(
         // 11: CreateStrokeStyle(this, strokeStyleProperties, dashes,
         //     dashesCount, strokeStyle)
         11 => create_stroke_style(ctx, IFACE_STROKE_STYLE, 1, 2, 3, 4),
-        // 12: CreateDrawingStateBlock, 13: CreateWicBitmapRenderTarget,
-        // 15: CreateDxgiSurfaceRenderTarget — a state block, WIC and a DXGI
-        // surface target are layers this module does not have.
-        12 | 13 | 15 => ctx.finish(E_NOTIMPL),
+        // 12: CreateDrawingStateBlock, 13: CreateWicBitmapRenderTarget — a
+        // state block and a WIC bitmap target are layers this module does not
+        // have.
+        12 | 13 => ctx.finish(E_NOTIMPL),
+        // 15: CreateDxgiSurfaceRenderTarget(this, dxgiSurface,
+        //     renderTargetProperties, dxgiSurfaceRenderTarget)
+        15 => create_dxgi_surface_render_target(ctx, 1, 2, 3),
         // 14: CreateHwndRenderTarget(this, renderTargetProperties,
         //     hwndRenderTargetProperties, hwndRenderTarget)
         14 => create_hwnd_render_target(ctx, 1, 2, 3),
@@ -506,6 +509,51 @@ fn create_dc_render_target(
     let record = RenderTargetRecord::dc(dpi_x, dpi_y);
     let iface = record.iface();
     let address = alloc_object(ctx, iface, D2DObject::RenderTarget(Box::new(record)))?;
+    write_object_out(ctx, out, address)
+}
+
+/// `CreateDxgiSurfaceRenderTarget(this, dxgiSurface, renderTargetProperties,
+/// dxgiSurfaceRenderTarget)`.
+///
+/// The surface decides the target: its width, its height and its pixel layout
+/// come from the surface's own description, and `EndDraw` hands the frame back
+/// to the buffer the surface is. A swap chain back buffer therefore shows what
+/// Direct2D drew at the next `Present`.
+fn create_dxgi_surface_render_target(
+    ctx: &mut HandlerContext<'_>,
+    surface_index: usize,
+    props_index: usize,
+    out_index: usize,
+) -> Result<WinApiHandlerResult> {
+    let surface = ptr_arg(ctx, surface_index)?;
+    let props = ptr_arg(ctx, props_index)?;
+    let out = ptr_arg(ctx, out_index)?;
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    write_u64(&mut *ctx.engine, out, 0)?;
+    let Some(record) = ctx.state.dxgi().surface(surface) else {
+        // Not a surface WIE handed out: there is nothing to draw into, and
+        // guessing a size would hand the guest a target over no memory.
+        return ctx.finish(E_INVALIDARG);
+    };
+    // Direct2D draws premultiplied 8-bit colour and nothing else; a 10-bit or
+    // depth surface is refused the way the real factory refuses it.
+    if !super::render_target::drawable_surface_format(record.format) {
+        return ctx.finish(D2DERR_UNSUPPORTED_PIXEL_FORMAT);
+    }
+    if record.width == 0 || record.height == 0 {
+        return ctx.finish(E_INVALIDARG);
+    }
+    let (dpi_x, dpi_y) = read_target_dpi(ctx, props)?;
+    let link = SurfaceLink {
+        surface,
+        chain: record.chain,
+        buffer: record.buffer,
+    };
+    let target = RenderTargetRecord::dxgi_surface(link, record.width, record.height, dpi_x, dpi_y);
+    let iface = target.iface();
+    let address = alloc_object(ctx, iface, D2DObject::RenderTarget(Box::new(target)))?;
     write_object_out(ctx, out, address)
 }
 
