@@ -172,15 +172,23 @@ impl<'a> StubCtx<'a> {
 
 impl<'a> StubCtx<'a> {
     pub(super) fn encode_fls_get(&mut self, max_slots: u32) {
+        // cmp rcx, max_slots ; jae .zero ; mov rax, gs:[rcx*8 + fls] ; ret
+        //
+        // GS-relative, not absolute: FLS is per thread, so the slot lives in
+        // the running thread's own TEB (`PerThreadTeb`) and a value one thread
+        // stores is invisible to the next.
+        use wie_cpu::guest_layout::TEB_FLS_SLOTS_OFFSET;
         self.buf.reserve(32);
         self.buf.extend_from_slice(&[0x48, 0x81, 0xf9]);
         self.buf.extend_from_slice(&max_slots.to_le_bytes());
         let jae_imm = self.buf.len() + 1;
         self.buf.extend_from_slice(&[0x73, 0x00]);
-        self.buf.extend_from_slice(&[0x48, 0xb8]);
-        self.buf
-            .extend_from_slice(&self.config.fls_table_va.to_le_bytes());
-        self.buf.extend_from_slice(&[0x48, 0x8b, 0x04, 0xc8]);
+        self.buf.extend_from_slice(&[0x65, 0x48, 0x8b, 0x04, 0xcd]);
+        self.buf.extend_from_slice(
+            &u32::try_from(TEB_FLS_SLOTS_OFFSET)
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
         self.buf.push(0xc3);
         let zero_at = self.buf.len();
         self.buf.extend_from_slice(&[0x31, 0xc0, 0xc3]);
@@ -188,21 +196,42 @@ impl<'a> StubCtx<'a> {
     }
 
     pub(super) fn encode_fls_set(&mut self, max_slots: u32) {
+        // cmp rcx, max_slots ; jae .fail ; mov gs:[rcx*8 + fls], rdx ; return TRUE
+        use wie_cpu::guest_layout::TEB_FLS_SLOTS_OFFSET;
         self.buf.reserve(40);
         self.buf.extend_from_slice(&[0x48, 0x81, 0xf9]);
         self.buf.extend_from_slice(&max_slots.to_le_bytes());
         let jae_imm = self.buf.len() + 1;
         self.buf.extend_from_slice(&[0x73, 0x00]);
-        self.buf.extend_from_slice(&[0x48, 0xb8]);
-        self.buf
-            .extend_from_slice(&self.config.fls_table_va.to_le_bytes());
-        self.buf.extend_from_slice(&[0x48, 0x89, 0x14, 0xc8]);
+        self.buf.extend_from_slice(&[0x65, 0x48, 0x89, 0x14, 0xcd]);
+        self.buf.extend_from_slice(
+            &u32::try_from(TEB_FLS_SLOTS_OFFSET)
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
         self.buf.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
         self.buf.push(0xc3);
         let fail_at = self.buf.len();
         self.buf.extend_from_slice(&[0x31, 0xc0, 0xc3]);
         patch_rel8(self.buf, jae_imm, jae_imm + 1, fail_at);
     }
+}
+
+/// `GetCurrentThreadId`: `mov eax, gs:[TEB.ClientId.UniqueThread] ; ret`.
+///
+/// A GS-relative read of the *running* thread's own TEB, so the id is correct
+/// with no host stop.
+pub(super) fn encode_current_thread_id() -> Vec<u8> {
+    use wie_cpu::guest_layout::TEB_CLIENT_ID_THREAD_OFFSET;
+    let mut buf = Vec::with_capacity(10);
+    buf.extend_from_slice(&[0x65, 0x8b, 0x04, 0x25]);
+    buf.extend_from_slice(
+        &u32::try_from(TEB_CLIENT_ID_THREAD_OFFSET)
+            .unwrap_or(0)
+            .to_le_bytes(),
+    );
+    buf.push(0xc3);
+    buf
 }
 
 /// `TlsGetValue(index)`: clear the last error, then load the TEB slot.

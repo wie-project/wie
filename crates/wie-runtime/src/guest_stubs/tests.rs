@@ -44,6 +44,78 @@ fn last_error_stubs_are_gs_relative_per_thread() {
     );
 }
 
+/// `GetCurrentThreadId` reads `TEB.ClientId.UniqueThread` from the running
+/// thread's own TEB, so a worker reports itself instead of the primary thread.
+/// A constant body would tell every thread it is `PRIMARY_THREAD_ID`, and V8's
+/// `PerIsolateThreadData` / Chromium's `ThreadIdNameManager` would then hand
+/// one thread another thread's data.
+#[test]
+fn get_current_thread_id_stub_reads_the_running_threads_teb() {
+    let cfg = GuestStubConfig::CLASSIFY_ONLY;
+    let kind = classify_guest_stub("KERNEL32.dll", "GetCurrentThreadId", &cfg)
+        .expect("GetCurrentThreadId classifies");
+    assert_eq!(kind, GuestStubKind::LoadCurrentThreadId);
+    let body = kind.encode(&cfg);
+    assert_eq!(
+        body,
+        vec![0x65, 0x8b, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00, 0xc3],
+        "GetCurrentThreadId must be mov eax, [gs:0x48]; ret"
+    );
+    assert!(!kind.needs_real_guest_addresses());
+    assert!(!kind.needs_out_of_line_helper());
+    assert_eq!(
+        u32::try_from(wie_cpu::guest_layout::TEB_CLIENT_ID_THREAD_OFFSET).unwrap_or(0),
+        0x48
+    );
+}
+
+/// FLS is per thread: both stubs address the running thread's own TEB array
+/// through GS, never one process-wide table.
+#[test]
+fn fls_stubs_are_gs_relative_per_thread() {
+    use wie_cpu::guest_layout::TEB_FLS_SLOTS_OFFSET;
+    let cfg = GuestStubConfig::CLASSIFY_ONLY;
+    let offset = u32::try_from(TEB_FLS_SLOTS_OFFSET).unwrap_or(0).to_le_bytes();
+    let slots = super::classify::GUEST_FLS_SLOT_COUNT.to_le_bytes();
+
+    // cmp rcx, slots ; jae .zero ; mov rax, gs:[rcx*8 + FLS] ; ret ; .zero:
+    // xor eax, eax ; ret
+    let mut get_expected = vec![0x48, 0x81, 0xf9];
+    get_expected.extend_from_slice(&slots);
+    get_expected.extend_from_slice(&[0x73, 0x00, 0x65, 0x48, 0x8b, 0x04, 0xcd]);
+    get_expected.extend_from_slice(&offset);
+    get_expected.push(0xc3);
+    let zero_at = get_expected.len();
+    get_expected[8] = u8::try_from(zero_at - 9).unwrap_or(0);
+    get_expected.extend_from_slice(&[0x31, 0xc0, 0xc3]);
+
+    let get = classify_guest_stub("ntdll.dll", "FlsGetValue", &cfg).expect("FlsGetValue");
+    assert_eq!(
+        get.encode(&cfg),
+        get_expected,
+        "FlsGetValue must read gs:[rcx*8 + FLS]"
+    );
+    assert!(!get.needs_real_guest_addresses());
+
+    // ... and the same shape with `mov gs:[rcx*8 + FLS], rdx ; return TRUE`.
+    let mut set_expected = vec![0x48, 0x81, 0xf9];
+    set_expected.extend_from_slice(&slots);
+    set_expected.extend_from_slice(&[0x73, 0x00, 0x65, 0x48, 0x89, 0x14, 0xcd]);
+    set_expected.extend_from_slice(&offset);
+    set_expected.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    let fail_at = set_expected.len();
+    set_expected[8] = u8::try_from(fail_at - 9).unwrap_or(0);
+    set_expected.extend_from_slice(&[0x31, 0xc0, 0xc3]);
+
+    let set = classify_guest_stub("ntdll.dll", "FlsSetValue", &cfg).expect("FlsSetValue");
+    assert_eq!(
+        set.encode(&cfg),
+        set_expected,
+        "FlsSetValue must write gs:[rcx*8 + FLS]"
+    );
+    assert!(!set.needs_real_guest_addresses());
+}
+
 #[test]
 fn get_cwd_stub_encodes_and_patches_rel8() {
     let cfg = GuestStubConfig::from_layout(&crate::memory::DEFAULT_LAYOUT);

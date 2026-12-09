@@ -627,8 +627,17 @@ impl super::RuntimeSession {
                         .map_err(|e| anyhow::anyhow!("PE write to guest memory failed: {e}"))
                 },
                 |import| {
+                    // An ordinal import names no export: ask the hosted DLL
+                    // whether it publishes one at that ordinal (`ws2_32` does
+                    // for the Winsock 1.1 entry points), so the slot resolves
+                    // to a real handler instead of a bare `ORDINAL n` that no
+                    // dispatch table has.
                     let name = if import.name.is_empty() {
-                        format!("ORDINAL {}", import.ordinal)
+                        wie_winapi::port::resolve_ordinal_export(&import.library, import.ordinal)
+                            .map_or_else(
+                                || format!("ORDINAL {}", import.ordinal),
+                                str::to_owned,
+                            )
                     } else {
                         import.name.clone()
                     };
@@ -731,19 +740,6 @@ impl super::RuntimeSession {
                 data_rw,
             )
             .context("failed to map guest file-data arena")?;
-        engine
-            .mem_map(
-                layout.guest_fls_table.base,
-                layout.guest_fls_table.size,
-                data_rw,
-            )
-            .context("failed to map guest FLS table")?;
-        engine
-            .mem_write(
-                layout.guest_fls_table.base,
-                &vec![0_u8; layout.guest_fls_table.size],
-            )
-            .context("failed to zero guest FLS table")?;
 
         // Stub data: metrics / syscolors / cwd blob (cwd filled after identity)
         // plus the planted file-dialog modal-loop + proc stub bodies, so the
@@ -945,6 +941,17 @@ impl super::RuntimeSession {
             )
             .context("failed to map worker TEB pool")?;
 
+        // Static-TLS block arena (`wie_winapi::tls`): every thread's data block
+        // for every image with a TLS directory is carved from here, and the
+        // guest reaches them through the TEB's `ThreadLocalStoragePointer`.
+        engine
+            .mem_map(
+                layout.tls_blocks.base,
+                layout.tls_blocks.size,
+                data_rw,
+            )
+            .context("failed to map static TLS block arena")?;
+
         let stack_limit = layout.stack.base;
 
         // Primary TEB: a whole `TEB_PAGE_SIZE` (two pages) at GS_BASE, since
@@ -966,6 +973,8 @@ impl super::RuntimeSession {
             stack_top,
             stack_limit,
             peb_va: fake_peb_va,
+            client_process_id: wie_cpu::guest_layout::FAKE_GUEST_PROCESS_ID,
+            client_thread_id: u64::from(wie_winapi::port::PRIMARY_THREAD_ID),
         };
         primary_teb
             .init(&mut *engine, &teb_init)
@@ -1070,7 +1079,6 @@ impl super::RuntimeSession {
 
         let mut process =
             wie_pe::process_identity_from_host_path_with_args(path, &options.guest_args);
-        tracing::debug!(target: "wie_cmdline", module_path = %process.module_path, cmdline = %process.command_line, "guest command line");
         t_phase = phase("vfs-identity", t_phase);
         // The loader defaults the module path to `C:\{name}` (it has no volume
         // knowledge); remap through the volume config when the host path lives
@@ -1088,6 +1096,15 @@ impl super::RuntimeSession {
         if let Some(cwd) = options.current_directory.as_deref() {
             process.current_directory = cwd.to_owned();
         }
+        // Logged after the remap: the loader's `C:\{name}` default is not the
+        // identity the guest sees, and a stale line here reads like a real one.
+        tracing::debug!(
+            target: "wie_cmdline",
+            module_path = %process.module_path,
+            cmdline = %process.command_line,
+            current_directory = %process.current_directory,
+            "guest command line"
+        );
         // Make sibling `.wad` game data guest-visible (DOOM Retro needs its
         // IWAD + resource WAD; the host exe dir is outside the bottle).
         stage_wad_payload(&volumes, path, &process.module_path)?;
@@ -1220,6 +1237,31 @@ impl super::RuntimeSession {
             &pe_bytes,
         );
 
+        // Static TLS. The EXE does not go through `load_dll`, so its
+        // `IMAGE_DIRECTORY_ENTRY_TLS` is registered here, after the primary
+        // TEB exists: the image's `AddressOfIndex` gets the process TLS index
+        // and the primary thread gets its data block. Without this a
+        // `__declspec(thread)` access reads through a NULL
+        // `TEB.ThreadLocalStoragePointer` (Electron's first `thread_local`
+        // died on `read of 8 bytes at 0x0`).
+        wie_winapi::tls::attach_thread(
+            &mut engine,
+            &mut winapi_state,
+            wie_cpu::GS_BASE,
+        )
+        .context("failed to attach the primary thread's static TLS")?;
+        if let Some(tls) = wie_pe::pe_tls_directory_from_parsed(&pe, &pe_bytes)
+            .context("failed to parse the main module's TLS directory")?
+        {
+            wie_winapi::tls::register_image(
+                &mut engine,
+                &mut winapi_state,
+                image_summary.image_base,
+                &tls,
+            )
+            .context("failed to register the main module's static TLS")?;
+        }
+
         winapi_state.window_state().message_queue_idle_policy = idle_policy;
         // Main-module templates: the EXE does not go through `load_dll`, so its
         // RT_DIALOG / RT_MENU / RT_STRING / RT_ACCELERATOR tables are parsed
@@ -1248,7 +1290,6 @@ impl super::RuntimeSession {
             },
             layout.guest_file_data.base,
         );
-        winapi_state.set_guest_fls_table_va(layout.guest_fls_table.base);
         // Empty inject ⇒ live host stdin on ReadFile(STD_INPUT); non-empty
         // inject is deterministic and never blocks on the TTY.
         let stdin_mode = if options.stdin_bytes.is_empty() {

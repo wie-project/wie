@@ -1101,6 +1101,129 @@ where
     Ok(patched)
 }
 
+// ── Static TLS directory ────────────────────────────────────────────
+
+/// Size of an x64 `IMAGE_TLS_DIRECTORY64`, the shape `Link.exe` emits for
+/// `__declspec(thread)` data.
+pub const TLS_DIRECTORY_SIZE: usize = 40;
+
+/// `IMAGE_TLS_DIRECTORY64::StartAddressOfRawData`.
+const TLS_START_ADDRESS_OFFSET: usize = 0;
+/// `IMAGE_TLS_DIRECTORY64::EndAddressOfRawData`.
+const TLS_END_ADDRESS_OFFSET: usize = 8;
+/// `IMAGE_TLS_DIRECTORY64::AddressOfIndex`.
+const TLS_ADDRESS_OF_INDEX_OFFSET: usize = 16;
+/// `IMAGE_TLS_DIRECTORY64::AddressOfCallbacks`.
+const TLS_ADDRESS_OF_CALLBACKS_OFFSET: usize = 24;
+/// `IMAGE_TLS_DIRECTORY64::SizeOfZeroFill`.
+const TLS_SIZE_OF_ZERO_FILL_OFFSET: usize = 32;
+
+/// `IMAGE_DIRECTORY_ENTRY_TLS`, decoded into image-relative RVAs.
+///
+/// The directory itself holds **VAs** (preferred-base absolute), so it is
+/// decoded once here into RVAs; the loader then adds the runtime image base,
+/// which is not the preferred one when a DLL had to be relocated.
+///
+/// A module with a TLS directory owns one process TLS index
+/// (`AddressOfIndex`) and a per-thread data block seeded from
+/// `[StartAddressOfRawData, EndAddressOfRawData)` plus `SizeOfZeroFill` zero
+/// bytes. The compiler's `__declspec(thread)` access reads the block pointer as
+/// `[gs:[0x58] + index*8]`, so a loader that leaves `ThreadLocalStoragePointer`
+/// NULL or `AddressOfIndex` unset sends the guest into a NULL dereference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeTlsDirectory {
+    /// RVA of the template bytes copied into each thread's block (`0` when the
+    /// image has none).
+    pub raw_data_rva: u64,
+    /// Length of the template at [`Self::raw_data_rva`].
+    pub raw_data_size: u64,
+    /// RVA of the image's `_tls_index` slot (`0` when the image has none).
+    pub index_rva: u64,
+    /// RVA of the `PIMAGE_TLS_CALLBACK` pointer array (`0` when the image has
+    /// none).
+    pub callbacks_rva: u64,
+    /// Zero bytes appended to the template in each thread's block.
+    pub size_of_zero_fill: u64,
+}
+
+impl PeTlsDirectory {
+    /// Total per-thread block size this directory needs.
+    #[must_use]
+    pub const fn block_size(&self) -> u64 {
+        self.raw_data_size
+            .saturating_add(self.size_of_zero_fill)
+    }
+}
+
+/// Decode `IMAGE_DIRECTORY_ENTRY_TLS` from a parsed PE.
+///
+/// `Ok(None)` when the image carries no TLS directory — the common case for a
+/// hand-written micro PE and for any module without `__declspec(thread)` data.
+///
+/// # Errors
+/// The directory RVA is outside every section, or a field is shorter than the
+/// x64 struct / below the image base (a malformed image, not a TLS-less one).
+pub fn pe_tls_directory_from_parsed(pe: &PE<'_>, bytes: &[u8]) -> Result<Option<PeTlsDirectory>> {
+    let Some(directory) = pe
+        .header
+        .optional_header
+        .as_ref()
+        .and_then(|optional| optional.data_directories.get_tls_table())
+    else {
+        return Ok(None);
+    };
+    if directory.virtual_address == 0 {
+        return Ok(None);
+    }
+    let image_base = u64::try_from(pe.image_base).context("image base does not fit into u64")?;
+    let offset = rva_to_file_offset(pe, directory.virtual_address).with_context(|| {
+        format!(
+            "failed to map TLS directory RVA {:#010x}",
+            directory.virtual_address
+        )
+    })?;
+    let tail = bytes.get(offset..).context("TLS directory is outside the file")?;
+    decode_tls_directory_bytes(tail, image_base).map(Some)
+}
+
+/// Decode an `IMAGE_TLS_DIRECTORY64` from the bytes at its file offset, given
+/// the image base its VAs are relative to.
+fn decode_tls_directory_bytes(directory: &[u8], image_base: u64) -> Result<PeTlsDirectory> {
+    let field = |offset: usize, name: &str| {
+        read_u64(directory, offset).with_context(|| format!("TLS directory {name}"))
+    };
+    let start = field(TLS_START_ADDRESS_OFFSET, "StartAddressOfRawData")?;
+    let end = field(TLS_END_ADDRESS_OFFSET, "EndAddressOfRawData")?;
+    let index = field(TLS_ADDRESS_OF_INDEX_OFFSET, "AddressOfIndex")?;
+    let callbacks = field(TLS_ADDRESS_OF_CALLBACKS_OFFSET, "AddressOfCallbacks")?;
+    let zero_fill = read_u32(directory, TLS_SIZE_OF_ZERO_FILL_OFFSET)
+        .context("TLS directory SizeOfZeroFill")?;
+
+    let raw_data_size = end.saturating_sub(start);
+    let raw_data_rva = if raw_data_size == 0 {
+        0
+    } else {
+        tls_va_to_rva(start, image_base, "StartAddressOfRawData")?
+    };
+    Ok(PeTlsDirectory {
+        raw_data_rva,
+        raw_data_size,
+        index_rva: tls_va_to_rva(index, image_base, "AddressOfIndex")?,
+        callbacks_rva: if callbacks == 0 {
+            0
+        } else {
+            tls_va_to_rva(callbacks, image_base, "AddressOfCallbacks")?
+        },
+        size_of_zero_fill: u64::from(zero_fill),
+    })
+}
+
+/// Convert one TLS-directory VA (preferred-base absolute) into an RVA.
+fn tls_va_to_rva(va: u64, image_base: u64, field: &str) -> Result<u64> {
+    va.checked_sub(image_base)
+        .with_context(|| format!("TLS directory {field} lies below the image base"))
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -1245,5 +1368,103 @@ mod tests {
         assert_eq!(id.entry_va, id.image_base.saturating_add(id.entry_rva));
         assert_eq!(id.image_base, 0x0000_0001_4000_0000);
         assert_eq!(id.entry_rva, 0x1000);
+    }
+
+    /// Build the 40 bytes of an x64 `IMAGE_TLS_DIRECTORY64` from VAs.
+    fn tls_directory_bytes(
+        start: u64,
+        end: u64,
+        index: u64,
+        callbacks: u64,
+        zero_fill: u32,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(TLS_DIRECTORY_SIZE);
+        for value in [start, end, index, callbacks] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&zero_fill.to_le_bytes());
+        // Characteristics: five 4-byte-aligned tags, unused by WIE.
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(bytes.len(), TLS_DIRECTORY_SIZE);
+        bytes
+    }
+
+    /// The x64 TLS directory decodes to RVAs the loader can add a runtime image
+    /// base to: this is what turns a `__declspec(thread)` access into a real
+    /// block instead of a NULL dereference.
+    #[test]
+    fn tls_directory_decodes_vas_to_rvas() {
+        let image_base = 0x0000_0001_4000_0000_u64;
+        let bytes = tls_directory_bytes(
+            image_base + 0x4e46_9000,
+            image_base + 0x4e46_97d0,
+            image_base + 0x4dd9_1a98,
+            image_base + 0x4dbc_bb90,
+            0x20,
+        );
+        let dir = decode_tls_directory_bytes(&bytes, image_base).expect("decode TLS directory");
+        assert_eq!(dir.raw_data_rva, 0x4e46_9000);
+        assert_eq!(dir.raw_data_size, 0x7d0);
+        assert_eq!(dir.index_rva, 0x4dd9_1a98);
+        assert_eq!(dir.callbacks_rva, 0x4dbc_bb90);
+        assert_eq!(dir.size_of_zero_fill, 0x20);
+        assert_eq!(dir.block_size(), 0x7f0);
+    }
+
+    /// An empty template (`StartAddressOfRawData == EndAddressOfRawData`) needs
+    /// no template RVA, and a zero callback pointer no callback RVA: the loader
+    /// then writes the index and allocates a zero-filled block only.
+    #[test]
+    fn tls_directory_accepts_zero_fill_only_template() {
+        let image_base = 0x0000_0001_4000_0000_u64;
+        let bytes = tls_directory_bytes(0, 0, image_base + 0x3000, 0, 0x100);
+        let dir = decode_tls_directory_bytes(&bytes, image_base).expect("decode TLS directory");
+        assert_eq!(dir.raw_data_rva, 0);
+        assert_eq!(dir.raw_data_size, 0);
+        assert_eq!(dir.callbacks_rva, 0);
+        assert_eq!(dir.block_size(), 0x100);
+    }
+
+    /// A field below the image base is a malformed image, reported rather than
+    /// silently truncated into a bogus RVA.
+    #[test]
+    fn tls_directory_rejects_va_below_image_base() {
+        let image_base = 0x0000_0001_4000_0000_u64;
+        let bytes = tls_directory_bytes(
+            image_base + 0x1000,
+            image_base + 0x1010,
+            0x1000,
+            0,
+            0,
+        );
+        assert!(decode_tls_directory_bytes(&bytes, image_base).is_err());
+    }
+
+    /// A directory shorter than the x64 struct is rejected instead of decoding
+    /// past its end.
+    #[test]
+    fn tls_directory_rejects_truncated_bytes() {
+        let bytes = tls_directory_bytes(0x1400_1000, 0x1400_1010, 0x1400_3000, 0, 0);
+        assert!(decode_tls_directory_bytes(&bytes[..32], 0x1400_0000).is_err());
+    }
+
+    /// A real MinGW PE: `gcc` emits a TLS directory for every image (an 8-byte
+    /// template plus a callback), so the parse must resolve through the section
+    /// table and hand back RVAs, not preferred-base VAs.
+    #[test]
+    fn tls_directory_parses_a_real_image() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/no_rsrc.exe");
+        let bytes = std::fs::read(&path).expect("read no_rsrc fixture");
+        let pe = PE::parse(&bytes).expect("parse no_rsrc fixture");
+        let dir = pe_tls_directory_from_parsed(&pe, &bytes)
+            .expect("parse TLS directory")
+            .expect("no_rsrc.exe carries a TLS directory");
+        // VAs from the fixture's own directory, rebased onto its image base
+        // (0x140000000): the decoder's output is image-relative.
+        assert_eq!(dir.raw_data_rva, 0x9000);
+        assert_eq!(dir.raw_data_size, 8);
+        assert_eq!(dir.index_rva, 0x707c);
+        assert_eq!(dir.callbacks_rva, 0x4990);
+        assert_eq!(dir.size_of_zero_fill, 0);
     }
 }

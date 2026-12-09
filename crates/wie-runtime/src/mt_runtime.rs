@@ -853,6 +853,8 @@ impl ProcessResources {
                 stack_top,
                 stack_limit: spawn.stack_base,
                 peb_va,
+                client_process_id: wie_cpu::guest_layout::FAKE_GUEST_PROCESS_ID,
+                client_thread_id: u64::from(tid),
             };
             let winapi = Arc::clone(&shared_winapi);
             let heap = Arc::clone(&shared_heap);
@@ -887,6 +889,26 @@ impl ProcessResources {
                             teb = format_args!("{:#x}", teb.va()),
                             error = %e,
                             "failed to initialize worker TEB"
+                        );
+                        let winapi_state = lock_wait(&early_winapi, &early_stats);
+                        finish_tid(&winapi_state, tid, 1);
+                        lock(&pool).release(teb);
+                        return;
+                    }
+                    // Static TLS: the worker needs a data block per image with
+                    // a TLS directory, published in ITS TEB's slot array — a
+                    // `__declspec(thread)` access in this thread reads
+                    // `[gs:[0x58] + index*8]`.
+                    let tls_attach = {
+                        let mut winapi_state = lock_wait(&early_winapi, &early_stats);
+                        wie_winapi::tls::attach_thread(&mut *engine, &mut winapi_state, teb.va())
+                    };
+                    if let Err(e) = tls_attach {
+                        tracing::error!(
+                            tid,
+                            teb = format_args!("{:#x}", teb.va()),
+                            error = %e,
+                            "failed to attach the worker's static TLS"
                         );
                         let winapi_state = lock_wait(&early_winapi, &early_stats);
                         finish_tid(&winapi_state, tid, 1);
@@ -1353,9 +1375,7 @@ fn run_worker(
         let step = match core.step(&mut hooks) {
             Ok(step) => step,
             Err(e) => {
-                if crate::knobs::mt_debug() {
-                    tracing::error!("[mt] worker_main step error tid={tid:#x}: {e}");
-                }
+                tracing::warn!(tid, error = %e, "worker step error");
                 let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
                 finish_tid(&winapi_state, tid, 1);
                 return engine;

@@ -39,8 +39,9 @@
 //! own `PerThreadTeb` page.
 
 use crate::guest_layout::{
+    TEB_CLIENT_ID_PROCESS_OFFSET, TEB_CLIENT_ID_THREAD_OFFSET, TEB_FLS_SLOTS_OFFSET,
     TEB_LAST_ERROR_OFFSET, TEB_PAGE_SIZE, TEB_PEB_OFFSET, TEB_SELF_OFFSET, TEB_STACK_BASE_OFFSET,
-    TEB_STACK_LIMIT_OFFSET,
+    TEB_STACK_LIMIT_OFFSET, TEB_TLS_POINTER_OFFSET, TEB_TLS_SLOTS_OFFSET,
 };
 use crate::{CpuEngine, CpuError, GS_BASE};
 
@@ -62,6 +63,10 @@ pub struct TebInit {
     pub stack_limit: u64,
     /// `TEB.ProcessEnvironmentBlock` — the shared process PEB page.
     pub peb_va: u64,
+    /// `TEB.ClientId.UniqueProcess` — the fake process id.
+    pub client_process_id: u64,
+    /// `TEB.ClientId.UniqueThread` — this thread's own guest tid.
+    pub client_thread_id: u64,
 }
 
 /// Ownership of one per-thread TEB in software-translated guest memory.
@@ -124,10 +129,47 @@ impl PerThreadTeb {
         self.va + TEB_PEB_OFFSET
     }
 
+    /// Guest VA of `TEB.ClientId.UniqueThread`.
+    #[must_use]
+    pub const fn client_id_thread_va(self) -> u64 {
+        self.va + TEB_CLIENT_ID_THREAD_OFFSET
+    }
+
+    /// Guest VA of `TEB.ThreadLocalStoragePointer`.
+    #[must_use]
+    pub const fn tls_pointer_va(self) -> u64 {
+        self.va + TEB_TLS_POINTER_OFFSET
+    }
+
+    /// Guest VA of the first static-TLS block pointer — the TEB's own
+    /// 64-entry array that [`Self::tls_pointer_va`] points at. `None` past the
+    /// last slot in that array.
+    #[must_use]
+    pub const fn tls_slot_va(self, index: u64) -> Option<u64> {
+        if index >= crate::guest_layout::TEB_TLS_SLOT_COUNT {
+            return None;
+        }
+        Some(self.va + TEB_TLS_SLOTS_OFFSET + index * 8)
+    }
+
     /// Guest VA of `TEB.LastErrorValue` — the per-thread last-error slot.
     #[must_use]
     pub const fn last_error_va(self) -> u64 {
         self.va + TEB_LAST_ERROR_OFFSET
+    }
+
+    /// Guest VA of this thread's FLS value slot `index`, or `None` past the
+    /// last slot the TEB holds.
+    ///
+    /// FLS is per thread on Windows: two threads asking for the same index get
+    /// their own storage, so the array lives in the thread's TEB rather than in
+    /// one process-wide table.
+    #[must_use]
+    pub const fn fls_slot_va(self, index: u64) -> Option<u64> {
+        if index >= crate::guest_layout::TEB_FLS_SLOT_COUNT {
+            return None;
+        }
+        Some(self.va + TEB_FLS_SLOTS_OFFSET + index * 8)
     }
 
     /// Initialize the owned TEB in guest memory.
@@ -135,9 +177,13 @@ impl PerThreadTeb {
     /// Zero-fills the whole TEB first — "a fresh TEB is all-zero except the
     /// fields written here" is an invariant of this method, not of the
     /// underlying arena (a reused or poisoned TEB still comes out clean) —
-    /// then writes `Self`, `StackBase`, `StackLimit`, the PEB pointer, and a
-    /// zero last-error. PEB/PP *contents* stay the caller's job: they are
-    /// process-level data shared by every TEB.
+    /// then writes `Self`, `StackBase`, `StackLimit`, the PEB pointer, the
+    /// `ThreadLocalStoragePointer` (the TEB's own TLS slot array, so a
+    /// `__declspec(thread)` access decodes to a mapped address instead of
+    /// dereferencing NULL), and a zero last-error. The slot *contents* stay the
+    /// loader's job: `wie_winapi::tls` fills one block pointer per image with a
+    /// TLS directory. PEB/PP *contents* likewise stay the caller's job: they
+    /// are process-level data shared by every TEB.
     ///
     /// # Errors
     /// Any guest-memory write fails (the TEB must be mapped first).
@@ -147,6 +193,18 @@ impl PerThreadTeb {
         engine.mem_write(self.stack_limit_va(), &init.stack_limit.to_le_bytes())?;
         engine.mem_write(self.self_va(), &self.va.to_le_bytes())?;
         engine.mem_write(self.peb_va(), &init.peb_va.to_le_bytes())?;
+        engine.mem_write(
+            self.va + TEB_CLIENT_ID_PROCESS_OFFSET,
+            &init.client_process_id.to_le_bytes(),
+        )?;
+        engine.mem_write(
+            self.client_id_thread_va(),
+            &init.client_thread_id.to_le_bytes(),
+        )?;
+        engine.mem_write(
+            self.tls_pointer_va(),
+            &self.va.wrapping_add(TEB_TLS_SLOTS_OFFSET).to_le_bytes(),
+        )?;
         engine.mem_write(self.last_error_va(), &0_u32.to_le_bytes())?;
         Ok(())
     }
@@ -300,6 +358,8 @@ mod tests {
             stack_top: 0x0000_0000_2008_0000,
             stack_limit: 0x0000_0000_2000_0000,
             peb_va: teb.va() + 0x800,
+            client_process_id: 0x1234,
+            client_thread_id: 0x567d,
         };
         teb.init(&mut cpu, &init).expect("init TEB");
 
@@ -314,6 +374,32 @@ mod tests {
         assert_eq!(read_u64(teb.self_va()), teb.va());
         assert_eq!(read_u64(teb.peb_va()), init.peb_va);
         assert_eq!(read_u64(teb.last_error_va()), 0);
+        // `GetCurrentThreadId` reads this slot in-guest, so it must hold THIS
+        // thread's id — a shared constant would tell every worker it is the
+        // main thread.
+        assert_eq!(read_u64(teb.client_id_thread_va()), init.client_thread_id);
+        assert_eq!(
+            read_u64(teb.va() + crate::guest_layout::TEB_CLIENT_ID_PROCESS_OFFSET),
+            init.client_process_id
+        );
+        // Every FLS slot of a fresh thread is empty, and the array ends at the
+        // end of the TEB region.
+        assert_eq!(teb.fls_slot_va(0), Some(teb.va() + TEB_FLS_SLOTS_OFFSET));
+        assert_eq!(
+            teb.fls_slot_va(crate::guest_layout::TEB_FLS_SLOT_COUNT),
+            None
+        );
+        assert_eq!(read_u64(teb.fls_slot_va(0).unwrap_or(0)), 0);
+        // The TLS pointer decodes to the TEB's own slot array, never NULL: a
+        // `__declspec(thread)` access is `[gs:[0x58] + index*8]`.
+        assert_eq!(read_u64(teb.tls_pointer_va()), teb.va() + TEB_TLS_SLOTS_OFFSET);
+        assert_eq!(teb.tls_slot_va(0), Some(teb.va() + TEB_TLS_SLOTS_OFFSET));
+        assert!(
+            teb.tls_slot_va(crate::guest_layout::TEB_TLS_SLOT_COUNT - 1)
+                .is_some()
+        );
+        assert_eq!(teb.tls_slot_va(crate::guest_layout::TEB_TLS_SLOT_COUNT), None);
+        assert_eq!(read_u64(teb.tls_slot_va(0).unwrap_or(0)), 0);
 
         // Everything else is zero: the 0xFF poison is fully cleared. The
         // exact 8-byte assertions above already cover each written slot, so
@@ -325,7 +411,10 @@ mod tests {
             teb.stack_limit_va(),
             teb.self_va(),
             teb.peb_va(),
+            teb.tls_pointer_va(),
             teb.last_error_va(),
+            teb.va() + crate::guest_layout::TEB_CLIENT_ID_PROCESS_OFFSET,
+            teb.client_id_thread_va(),
         ]
         .iter()
         .flat_map(|&slot| (0..8).map(move |i| slot + u64::try_from(i).unwrap_or(0)))

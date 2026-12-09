@@ -50,10 +50,22 @@ pub(crate) enum GuestStubKind {
     /// `*rcx = rdtsc` scaled to `QueryPerformanceFrequency` units; return TRUE.
     /// Same in-guest rationale as [`Self::ClockMsFromCounter`].
     ClockQpcFromCounter { multiplier: u64 },
-    /// `FlsGetValue`: index in RCX, table of u64 values at fixed VA.
-    FlsGetValue { table_va: u64, max_slots: u32 },
+    /// `GetCurrentThreadId`: the running thread's own tid, read from
+    /// `TEB.ClientId.UniqueThread` (`gs:[0x48]`).
+    ///
+    /// It cannot be a constant: every thread must see a distinct id, or a guest
+    /// that keys per-thread tables by `GetCurrentThreadId` (V8's
+    /// `PerIsolateThreadData`, Chromium's `ThreadIdNameManager`) hands one
+    /// thread another thread's data.
+    LoadCurrentThreadId,
+    /// `FlsGetValue`: index in RCX, this thread's TEB slot array. OOR → NULL.
+    ///
+    /// FLS is per thread, so the body is GS-relative: it reads the *running*
+    /// thread's own slots, never a process-wide table.
+    FlsGetValue { max_slots: u32 },
     /// `FlsSetValue`: RCX=index, RDX=value; returns TRUE. OOR → FALSE.
-    FlsSetValue { table_va: u64, max_slots: u32 },
+    /// Per-thread TEB slots, for the same reason as [`Self::FlsGetValue`].
+    FlsSetValue { max_slots: u32 },
     /// `TlsGetValue`: TEB slot of the running thread; indices past the TEB
     /// slots jump to the host handler at `fallback_va`.
     TlsGetValue { fallback_va: u64 },
@@ -141,10 +153,11 @@ impl GuestStubKind {
             }
             Self::CopyU64FromVaToRcxPtr { slot_va } => encode_copy_u64_to_ptr(slot_va, false),
             Self::CopyU64FromVaToRcxPtrRetOne { slot_va } => encode_copy_u64_to_ptr(slot_va, true),
-            Self::FlsGetValue { max_slots, .. } => {
+            Self::LoadCurrentThreadId => super::encode::encode_current_thread_id(),
+            Self::FlsGetValue { max_slots } => {
                 encode_with(cfg, |ctx| ctx.encode_fls_get(max_slots))
             }
-            Self::FlsSetValue { max_slots, .. } => {
+            Self::FlsSetValue { max_slots } => {
                 encode_with(cfg, |ctx| ctx.encode_fls_set(max_slots))
             }
             Self::TlsGetValue { fallback_va } => super::encode::encode_tls_get(fallback_va),
@@ -191,6 +204,7 @@ impl GuestStubKind {
             Self::CopyU64FromVaToRcxPtrRetOne { .. } => true,
             Self::ClockMsFromCounter { .. } => true, // 25 bytes
             Self::ClockQpcFromCounter { .. } => true, // 31 bytes
+            Self::LoadCurrentThreadId => false, // 9 bytes: fits the IAT slot
             Self::FlsGetValue { .. } => true,
             Self::FlsSetValue { .. } => true,
             Self::LoadU32FromTable { .. } => true,
@@ -228,8 +242,9 @@ impl GuestStubKind {
             Self::CopyU64FromVaToRcxPtrRetOne { .. } => true, // clock-table slot VA
             Self::ClockMsFromCounter { .. } => false, // counter multiplier only
             Self::ClockQpcFromCounter { .. } => false,
-            Self::FlsGetValue { .. } => true,
-            Self::FlsSetValue { .. } => true,
+            Self::LoadCurrentThreadId => false, // GS-relative: no embedded guest VA
+            Self::FlsGetValue { .. } => false, // GS-relative: no embedded guest VA
+            Self::FlsSetValue { .. } => false, // GS-relative: no embedded guest VA
             Self::TlsGetValue { .. } => false, // constant alias VA
             Self::LoadU32FromTable { .. } => true,
             Self::SysColorBrush { .. } => true, // FAKE_SYSCOLOR_BRUSH_BASE constant — harmless re-classify

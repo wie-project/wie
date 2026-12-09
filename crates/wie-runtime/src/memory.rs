@@ -96,8 +96,6 @@ pub struct RuntimeMemoryLayout {
     pub guest_io_table: LayoutRegion,
     /// File-content mirror arena (CreateFile → guest VA).
     pub guest_file_data: LayoutRegion,
-    /// FLS value table (`u64[GUEST_FLS_SLOT_COUNT]`).
-    pub guest_fls_table: LayoutRegion,
     /// Heap control block (bump + freelist heads).
     pub guest_heap_ctrl: LayoutRegion,
     /// Data-backed stubs (metrics, colors, cwd) + planted dialog stub bodies.
@@ -119,6 +117,15 @@ pub struct RuntimeMemoryLayout {
     /// keeps `teb_low` (the fixed `GS_BASE` page); this region backs every
     /// worker so their GS-relative state never aliases the primary's.
     pub worker_tebs: LayoutRegion,
+    /// Per-thread static-TLS block arena.
+    ///
+    /// Every image with a `IMAGE_DIRECTORY_ENTRY_TLS` owns one process TLS
+    /// index and one data block *per thread*; `gs:[0x58]` (the TEB's
+    /// `ThreadLocalStoragePointer`) indexes the per-thread array those blocks
+    /// are stored in. `wie_winapi::tls` bumps this arena and reuses a thread's
+    /// area when its TEB is recycled from [`Self::worker_tebs`], so the bound is
+    /// "every TEB slot × 64 KiB", not the number of threads ever created.
+    pub tls_blocks: LayoutRegion,
     /// The process PEB page: `PEB`, its `PEB_LDR_DATA` and the
     /// `RTL_USER_PROCESS_PARAMETERS`.
     ///
@@ -248,13 +255,6 @@ impl RuntimeMemoryLayout {
                 size: 0x0400_0000,
                 perms: RwxPerms::READ_WRITE,
             },
-            guest_fls_table: LayoutRegion {
-                name: "guest_fls",
-                kind: RegionKind::Other,
-                base: 0x0000_7000_0040_5000,
-                size: 0x1000,
-                perms: RwxPerms::READ_WRITE,
-            },
             guest_heap_ctrl: LayoutRegion {
                 name: "guest_heap_ctrl",
                 kind: RegionKind::Heap,
@@ -301,6 +301,17 @@ impl RuntimeMemoryLayout {
                 kind: RegionKind::Teb,
                 base: 0x0000_7000_0040_C000,
                 size: 64 * wie_cpu::guest_layout::TEB_PAGE_SIZE,
+                perms: RwxPerms::READ_WRITE,
+            },
+            // One 64 KiB area per TEB slot (the primary plus the 64 worker
+            // TEBs), immediately above the worker pool and clear of the
+            // 20 MiB hook window that ends at 0x7000_0014_0000 and of the
+            // 4 KiB fast-API stub at 0x7000_0040_0000.
+            tls_blocks: LayoutRegion {
+                name: "tls_blocks",
+                kind: RegionKind::Other,
+                base: 0x0000_7000_0050_0000,
+                size: 65 * wie_winapi::tls::TLS_THREAD_AREA_SIZE,
                 perms: RwxPerms::READ_WRITE,
             },
             env_data: LayoutRegion {
@@ -381,7 +392,6 @@ impl RuntimeMemoryLayout {
             self.guest_mbwc_code,
             self.guest_io_table,
             self.guest_file_data,
-            self.guest_fls_table,
             self.guest_heap_ctrl,
             self.guest_stub_data,
             self.clock_table,
@@ -389,6 +399,7 @@ impl RuntimeMemoryLayout {
             self.teb_low,
             self.peb,
             self.worker_tebs,
+            self.tls_blocks,
             self.env_data,
             self.resource_data,
             self.process_heap,
@@ -656,8 +667,9 @@ pub(crate) fn default_winapi_state(
         module_file_name: process.module_file_name.clone(),
         module_path: process.module_path.clone(),
         current_directory: process.current_directory.clone(),
-        guest_fls_table_va: layout.guest_fls_table.base,
         guest_file_data_va: layout.guest_file_data.base,
+        tls_arena_base: layout.tls_blocks.base,
+        tls_arena_size: layout.tls_blocks.size,
         environment,
         bottle_root: crate::knobs::bottle_root_from_env(),
         drive_d_root: crate::knobs::drive_d_root_from_env(),

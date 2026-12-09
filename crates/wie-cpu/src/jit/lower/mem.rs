@@ -329,7 +329,9 @@ pub(crate) unsafe extern "C" fn wie_jit_string(
             );
             0
         }
-        Err(exec::StepExecError::Cpu(_)) => {
+        // A string op neither traps nor fails on its own: both are impossible
+        // here, but the JIT ABI has one fault word and this is it.
+        Err(exec::StepExecError::Trap(_) | exec::StepExecError::Cpu(_)) => {
             set_fault(ctx, insn_ip, 0, size, 0);
             0
         }

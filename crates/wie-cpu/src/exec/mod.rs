@@ -101,6 +101,9 @@ pub(crate) enum StepResult {
     HostStop { address: u64, size: u32 },
     /// Invalid memory during this step.
     InvalidMemory(InvalidMem),
+    /// A guest trap (`int3`, `ud2`, `int 0x29`): the host reports it as the
+    /// hardware exception Windows would raise, so guest SEH can see it.
+    Trap { exception_code: u32 },
 }
 
 // ── Unimplemented mnemonics ──────────────────────────────────────────────
@@ -228,6 +231,11 @@ pub(crate) fn step(
             regs.rip = rip;
             Ok(StepResult::InvalidMemory(inv))
         }
+        Err(StepExecError::Trap(exception_code)) => {
+            // A trap is a fault too: the faulting insn has not retired.
+            regs.rip = rip;
+            Ok(StepResult::Trap { exception_code })
+        }
         Err(StepExecError::Cpu(e)) => {
             regs.rip = rip;
             Err(e)
@@ -238,6 +246,8 @@ pub(crate) fn step(
 #[derive(Debug)]
 pub(crate) enum StepExecError {
     InvalidMemory(InvalidMem),
+    /// Guest trap, reported as the Win32 exception code Windows would raise.
+    Trap(u32),
     Cpu(CpuError),
 }
 
@@ -299,6 +309,21 @@ fn execute_one(
     }
 
     match instr.mnemonic() {
+        // Traps. A guest lands on one of these when it aborts (CRT assert,
+        // `__debugbreak`, stack-cookie report, `__fastfail`) or hits an opcode
+        // no decoder can honour. Windows turns each into a hardware exception,
+        // so report it as one: guest SEH gets a chance, and an unhandled one
+        // is diagnosed as the guest's own fault rather than as a WIE gap.
+        Mnemonic::Int3 => Err(StepExecError::Trap(crate::exception_code::BREAKPOINT)),
+        Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 => Err(StepExecError::Trap(
+            crate::exception_code::ILLEGAL_INSTRUCTION,
+        )),
+        // `__fastfail` is `int 0x29` with the fail-fast code in ECX.
+        Mnemonic::Int => Err(StepExecError::Trap(if instr.immediate8() == 0x29 {
+            crate::exception_code::STACK_BUFFER_OVERRUN
+        } else {
+            crate::exception_code::ILLEGAL_INSTRUCTION
+        })),
         // No-ops / PE userspace I/O stubs (no real ports).
         Mnemonic::Nop
         | Mnemonic::Fnclex

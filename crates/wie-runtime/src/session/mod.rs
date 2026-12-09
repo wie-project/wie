@@ -559,6 +559,8 @@ fn unhandled_fault_headline(access: &wie_cpu::InvalidMemoryAccess) -> String {
         }
         code::ILLEGAL_INSTRUCTION => "illegal instruction",
         code::PRIV_INSTRUCTION => "privileged instruction",
+        code::BREAKPOINT => "breakpoint",
+        code::STACK_BUFFER_OVERRUN => "fast-fail / stack buffer overrun",
         code::INT_DIVIDE_BY_ZERO => "integer divide by zero",
         code::INT_OVERFLOW => "integer overflow",
         code::STACK_OVERFLOW => "stack overflow",

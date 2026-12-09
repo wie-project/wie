@@ -186,6 +186,10 @@ pub mod exception_code {
     pub const PRIV_INSTRUCTION: u32 = 0xC000_0096;
     /// Illegal instruction.
     pub const ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+    /// Breakpoint (`int3`, `debugbreak`).
+    pub const BREAKPOINT: u32 = 0x8000_0003;
+    /// Fast-fail / stack cookie overrun (`int 0x29`, `__fastfail`).
+    pub const STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
 }
 
 /// Invalid guest memory access diagnostics (demand-paging / faults).

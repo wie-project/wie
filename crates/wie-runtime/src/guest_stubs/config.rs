@@ -8,7 +8,6 @@
 /// - `0x500`: cwd blob — `u32 char_count` + UTF-16 path with NUL
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GuestStubConfig {
-    pub fls_table_va: u64,
     pub metrics_table_va: u64,
     pub colors_table_va: u64,
     pub cwd_blob_va: u64,
@@ -61,7 +60,6 @@ pub(crate) const CLOCK_TABLE_SIZE: usize = 48;
 impl GuestStubConfig {
     /// Placeholder VAs for trait classification only (`is_some()`).
     pub(crate) const CLASSIFY_ONLY: Self = Self {
-        fls_table_va: 0,
         metrics_table_va: 0,
         colors_table_va: 0,
         cwd_blob_va: 0,
@@ -81,7 +79,6 @@ impl GuestStubConfig {
     pub(crate) fn from_layout(layout: &crate::memory::RuntimeMemoryLayout) -> Self {
         let base = layout.guest_stub_data.base;
         Self {
-            fls_table_va: layout.guest_fls_table.base,
             metrics_table_va: base,
             colors_table_va: base + OFFSET_COLORS,
             cwd_blob_va: base + OFFSET_CWD,

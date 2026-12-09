@@ -154,7 +154,7 @@ impl Observables {
                 address: m.address,
                 size: m.size,
             }),
-            StepResult::Continue | StepResult::HostStop { .. } => None,
+            StepResult::Continue | StepResult::HostStop { .. } | StepResult::Trap { .. } => None,
         };
         let mut data = vec![0_u8; Data::LEN];
         let read = cpu.mem_read(Data::BASE, &mut data);

@@ -165,3 +165,46 @@ fn degrade_trace_latch_has_one_winner_under_contention() {
         "exactly one thread may emit the warn line for a mnemonic"
     );
 }
+
+/// A guest abort trap reaches the runtime as the hardware exception Windows
+/// would raise, on both backends.
+///
+/// `int3`, `ud2` and `__fastfail`'s `int 0x29` are how a guest aborts (CRT
+/// assert, `__debugbreak`, `/GS` report). Reporting them as hardware faults lets
+/// the guest's SEH decide, and an unhandled one is diagnosed as the guest's own
+/// trap instead of dying as "unimplemented mnemonic". RIP must stay on the
+/// trapping instruction: a faulted insn has not retired.
+#[test]
+fn guest_traps_surface_as_hardware_exceptions() {
+    use super::harness::{BACKENDS, alloc_code, open};
+    use crate::exception_code as code;
+
+    // (bytes, expected exception code)
+    let cases: [(&[u8], u32); 3] = [
+        (&[0xCC, 0x90], code::BREAKPOINT),              // int3 ; nop
+        (&[0x0F, 0x0B, 0x90], code::ILLEGAL_INSTRUCTION), // ud2 ; nop
+        (&[0xCD, 0x29, 0x90], code::STACK_BUFFER_OVERRUN), // int 0x29 ; nop
+    ];
+    for backend in BACKENDS {
+        for (bytes, want) in cases {
+            let mut cpu = open(backend);
+            let at = alloc_code(cpu.cpu(), bytes);
+            let hook = cpu
+                .cpu()
+                .run_until_stop(at, 0, 0, 4, 0, 0)
+                .expect("trap must not be an internal error");
+            assert!(
+                hook.invalid_memory.hit,
+                "{backend:?} {bytes:02x?}: the trap must stop the run"
+            );
+            assert_eq!(
+                hook.invalid_memory.exception_code, want,
+                "{backend:?} {bytes:02x?}: wrong exception code"
+            );
+            assert_eq!(
+                hook.invalid_memory.address, at,
+                "{backend:?} {bytes:02x?}: RIP must stay on the trapping insn"
+            );
+        }
+    }
+}

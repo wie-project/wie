@@ -30,6 +30,26 @@ pub const TEB_STACK_LIMIT_OFFSET: u64 = 0x10;
 
 /// Offset of `NT_TIB.Self` (the TEB self pointer).
 pub const TEB_SELF_OFFSET: u64 = 0x30;
+/// The fake guest process id (`GetCurrentProcessId`, `TEB.ClientId.UniqueProcess`).
+pub const FAKE_GUEST_PROCESS_ID: u64 = 0x1234;
+
+/// Offset of `TEB.ClientId.UniqueProcess` — the process id `GetCurrentProcessId`
+/// reports.
+pub const TEB_CLIENT_ID_PROCESS_OFFSET: u64 = 0x40;
+
+/// Offset of `TEB.ClientId.UniqueThread` — the thread id `GetCurrentThreadId`
+/// reports.
+///
+/// Per thread by definition: an in-guest `GetCurrentThreadId` that returned a
+/// constant would tell Chromium and V8 that every worker *is* the main thread,
+/// and their per-thread tables (V8's `PerIsolateThreadData`, Chromium's
+/// `ThreadIdNameManager`) would then hand one thread another's data.
+pub const TEB_CLIENT_ID_THREAD_OFFSET: u64 = 0x48;
+
+/// Offset of `TEB.ThreadLocalStoragePointer` — the first-level array of static
+/// TLS block pointers a module's `__declspec(thread)` access reads through
+/// (`mov rdx, gs:[58h]; mov rcx, [rdx + index*8]`).
+pub const TEB_TLS_POINTER_OFFSET: u64 = 0x58;
 
 /// Offset of `TEB.ProcessEnvironmentBlock` (every TEB points at the one PEB).
 pub const TEB_PEB_OFFSET: u64 = 0x60;
@@ -43,6 +63,32 @@ pub const TEB_TLS_SLOTS_OFFSET: u64 = 0xE00;
 pub const TEB_TLS_SLOT_COUNT: u64 = 64;
 
 const _: () = assert!(TEB_TLS_SLOTS_OFFSET + TEB_TLS_SLOT_COUNT * 8 <= 0x1000);
+
+/// Offset of WIE's per-thread FLS value array, in the tail of the TEB's second
+/// page.
+///
+/// `FlsGetValue`/`FlsSetValue` are **per thread** on Windows: each thread's TEB
+/// carries its own FLS data block, and a slot written by one thread is invisible
+/// to every other. Chromium's `base::ThreadLocalStorage` is built on FLS on
+/// Windows, so one process-wide array hands a thread a value written by another
+/// — the shape of bug that shows up as a small non-pointer inside a code path
+/// that dereferences it.
+///
+/// Placement: the second page's documented guest-read fields end at
+/// `ReservedForOle` (`0x1758`); `0x1800` is the first offset past them and the
+/// array fills the page exactly. `PerThreadTeb::init` zero-fills the whole TEB,
+/// so a fresh thread starts with every FLS slot empty, as on Windows.
+pub const TEB_FLS_SLOTS_OFFSET: u64 = 0x1800;
+
+/// FLS indices held in the TEB — the whole Windows index space, so `FlsAlloc`
+/// never has to fall back.
+pub const TEB_FLS_SLOT_COUNT: u64 = 256;
+
+const _: () = assert!(TEB_FLS_SLOTS_OFFSET + TEB_FLS_SLOT_COUNT * 8 == TEB_PAGE_SIZE_U64);
+
+/// `TEB_PAGE_SIZE` as `u64` for the const gate above (`as` is not const-stable
+/// through `try_from`; the size is a literal two pages).
+const TEB_PAGE_SIZE_U64: u64 = 0x2000;
 
 /// Size of one per-thread TEB region: two pages.
 ///
@@ -132,7 +178,16 @@ const _: () = assert!(TEB_PAGE_SIZE == 0x2000);
 const _: () = assert!(TEB_STACK_BASE_OFFSET < TEB_STACK_LIMIT_OFFSET);
 const _: () = assert!(TEB_STACK_LIMIT_OFFSET < TEB_SELF_OFFSET);
 const _: () = assert!(TEB_SELF_OFFSET < TEB_PEB_OFFSET);
+const _: () = assert!(TEB_CLIENT_ID_PROCESS_OFFSET == 0x40);
+const _: () = assert!(TEB_CLIENT_ID_THREAD_OFFSET == 0x48);
+const _: () = assert!(TEB_SELF_OFFSET < TEB_CLIENT_ID_PROCESS_OFFSET);
+const _: () = assert!(TEB_SELF_OFFSET < TEB_TLS_POINTER_OFFSET);
+const _: () = assert!(TEB_TLS_POINTER_OFFSET < TEB_PEB_OFFSET);
 const _: () = assert!(TEB_PEB_OFFSET < TEB_LAST_ERROR_OFFSET);
+// The FLS array starts after every guest-read TEB field (`ReservedForOle` at
+// `0x1758` is the last) and ends exactly at the end of the TEB region.
+const _: () = assert!(TEB_FLS_SLOTS_OFFSET > 0x1758 + 8);
+const _: () = assert!(TEB_FLS_SLOTS_OFFSET > TEB_TLS_SLOTS_OFFSET + TEB_TLS_SLOT_COUNT * 8);
 const _: () = assert!(CRT_GUEST_BASE == 0x0000_0000_6800_0000);
 const _: () = assert!(CRT_FILE_STDIN == CRT_GUEST_BASE);
 const _: () = assert!(CRT_FILE_STDOUT == CRT_GUEST_BASE + 0x100);
@@ -185,8 +240,24 @@ mod tests {
         assert_eq!(TEB_STACK_BASE_OFFSET, 0x08);
         assert_eq!(TEB_STACK_LIMIT_OFFSET, 0x10);
         assert_eq!(TEB_SELF_OFFSET, 0x30);
+        assert_eq!(TEB_CLIENT_ID_PROCESS_OFFSET, 0x40);
+        assert_eq!(TEB_CLIENT_ID_THREAD_OFFSET, 0x48);
+        assert_eq!(TEB_TLS_POINTER_OFFSET, 0x58);
         assert_eq!(TEB_PEB_OFFSET, 0x60);
         assert_eq!(TEB_PAGE_SIZE, 0x2000);
+    }
+
+    /// The per-thread FLS array: 256 eight-byte slots in the tail of the TEB's
+    /// second page, clear of every guest-read TEB field.
+    #[test]
+    fn teb_fls_slots_fill_the_second_page_tail() {
+        assert_eq!(TEB_FLS_SLOTS_OFFSET, 0x1800);
+        assert_eq!(TEB_FLS_SLOT_COUNT, 256);
+        assert_eq!(TEB_FLS_SLOTS_OFFSET + TEB_FLS_SLOT_COUNT * 8, 0x2000);
+        assert_eq!(TEB_PAGE_SIZE, usize::try_from(TEB_PAGE_SIZE_U64).unwrap_or(0x2000));
+        // No overlap with the `ReservedForOle` handle the guest DLLs read (the
+        // module-level const gate pins this; the test documents it).
+        assert_eq!(TEB_FLS_SLOTS_OFFSET - 0x1758, 0xa8);
     }
 
     /// CRT data page: every named slot lands at the offset the runtime session,
