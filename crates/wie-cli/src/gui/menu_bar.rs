@@ -1,7 +1,7 @@
 //! Safe bridge from the guest's window menu to the macOS application menu bar.
 //!
 //! Built on the `muda` crate, which wraps AppKit behind a safe API — this
-//! module contains no raw Objective-C (no `unsafe`, no `declare_class!`, no
+//! module contains no raw Objective-C (no `unsafe`, no `define_class!`, no
 //! `msg_send!`). muda objects may only be touched on the main thread (muda
 //! panics if a [`Menu`] is created off it), so every method here checks the
 //! thread [`MacMenuBar::new`] ran on and no-ops otherwise; the next `Frame`

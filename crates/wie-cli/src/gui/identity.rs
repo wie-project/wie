@@ -26,12 +26,12 @@
 
 use std::path::Path;
 
-use objc2::ClassType;
 use objc2::rc::Retained;
+use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSApplication, NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage,
 };
-use objc2_foundation::{MainThreadMarker, NSInteger, NSSize};
+use objc2_foundation::{NSInteger, NSSize};
 use wie_pe::identity::NameSource;
 use wie_pe::resources::{IconData, RgbaImage};
 
@@ -120,27 +120,24 @@ impl GuiIdentity {
         // `MainThreadMarker` above proves we are on.
         let application = NSApplication::sharedApplication(mtm);
         // SAFETY: `setApplicationIconImage:` is AppKit's documented setter for
-        // the Dock tile image, and the image outlives the call. Calling
-        // `dockTile().display()` forces Dock.app to redraw the tile for an
-        // unbundled CLI executable.
+        // the Dock tile image, and the image outlives the call.
         unsafe {
             application.setApplicationIconImage(Some(&dock.image));
-            application.dockTile().display();
         }
+        // Forces Dock.app to redraw the tile for an unbundled CLI executable.
+        application.dockTile().display();
         // Read back what AppKit now reports as the application icon. AppKit
         // COPIES the image into the app (pointer identity is not preserved), so
         // the check is geometric: an echoed icon carries our size and our rep
         // dimensions. The pixel content of the image handed over is asserted by
         // `dock_icon_carries_the_decoded_pixels`.
-        let read_back = unsafe { application.applicationIconImage() };
+        let read_back = application.applicationIconImage();
         let probe = read_back
             .as_ref()
             .and_then(|current| icon_geometry(current));
         // The rep geometry of the image we handed over — the pixels the Dock
         // samples if the setter took it.
-        // SAFETY: plain property getters on the owned rep.
-        let (applied_width, applied_height) =
-            unsafe { (dock.rep.pixelsWide(), dock.rep.pixelsHigh()) };
+        let (applied_width, applied_height) = (dock.rep.pixelsWide(), dock.rep.pixelsHigh());
         let expected = (f64::from(image.width), f64::from(image.height));
         match probe {
             Some((width, height, rep_width, rep_height))
@@ -239,12 +236,10 @@ fn dock_icon(image: &RgbaImage) -> Option<DockIcon> {
         );
     }
     let size = NSSize::new(f64::from(image.width), f64::from(image.height));
-    // SAFETY: `initWithSize:` is the standard NSImage initializer; the rep is
-    // attached to the owned image before it is returned.
-    let ns_image = unsafe { NSImage::initWithSize(NSImage::alloc(), size) };
-    // SAFETY: `addRepresentation:` attaches the owned rep (auto-deref to
-    // NSImageRep) to the owned image.
-    unsafe { ns_image.addRepresentation(&rep) };
+    // `initWithSize:` is the standard NSImage initializer; the rep is attached
+    // to the owned image before it is returned.
+    let ns_image = NSImage::initWithSize(NSImage::alloc(), size);
+    ns_image.addRepresentation(&rep);
     Some(DockIcon {
         image: ns_image,
         rep,
@@ -258,15 +253,14 @@ fn dock_icon(image: &RgbaImage) -> Option<DockIcon> {
 /// setApplicationIconImage:]` took the image: AppKit hands back a copy, so the
 /// comparison is by geometry, not by pointer.
 #[must_use]
-#[expect(unsafe_code)]
 fn icon_geometry(image: &NSImage) -> Option<(f64, f64, isize, isize)> {
-    // SAFETY: plain property getters on an owned image and its own
-    // representation array.
-    let size = unsafe { image.size() };
-    let reps = unsafe { image.representations() };
-    let rep = reps.first()?;
-    let wide = unsafe { rep.pixelsWide() };
-    let high = unsafe { rep.pixelsHigh() };
+    // Plain property getters on an owned image and its own representation
+    // array; `firstObject` hands back a retained rep of its own.
+    let size = image.size();
+    let reps = image.representations();
+    let rep = reps.firstObject()?;
+    let wide = rep.pixelsWide();
+    let high = rep.pixelsHigh();
     Some((size.width, size.height, wide, high))
 }
 
@@ -394,14 +388,14 @@ mod tests {
         let dock = dock_icon(&image).expect("the NSImage builds");
         // The image's size in points is the icon's pixel size (the Dock scales
         // the tile itself).
-        let size = unsafe { dock.image.size() };
+        let size = dock.image.size();
         assert_eq!((size.width, size.height), (2.0, 2.0));
         // The backing rep has the same geometry and the same bytes we decoded
         // — including the alpha channel and the channel order.
-        let wide = unsafe { dock.rep.pixelsWide() };
-        let high = unsafe { dock.rep.pixelsHigh() };
+        let wide = dock.rep.pixelsWide();
+        let high = dock.rep.pixelsHigh();
         assert_eq!((wide, high), (2, 2));
-        let data = unsafe { dock.rep.bitmapData() };
+        let data = dock.rep.bitmapData();
         assert!(!data.is_null(), "AppKit allocated the pixel buffer");
         // SAFETY: the rep declares 2x2x4 bytes, which the assertion below
         // reads in full.

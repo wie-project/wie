@@ -83,29 +83,26 @@ pub(super) fn map_message_box_buttons(mb_type: u32) -> (rfd::MessageButtons, rfd
 /// block waiting for a response" on the way out. `runModal` is app-modal, which
 /// is what the Win32 call does to its owner, and never touches that API.
 #[cfg(target_os = "macos")]
-#[expect(unsafe_code)]
 pub(super) fn show_ns_alert(caption: &str, text: &str, mb_type: u32) -> i32 {
+    use dispatch2::run_on_main;
     use objc2_app_kit::{
         NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
     };
-    use objc2_foundation::{NSString, run_on_main};
+    use objc2_foundation::NSString;
 
     let (buttons, level) = map_message_box_buttons(mb_type);
     run_on_main(|mtm| {
-        // SAFETY: `new(mtm)` is the main-thread-only constructor (NSAlert is
-        // a MainThreadOnly class); the returned Retained owns the alert.
-        let alert = unsafe { NSAlert::new(mtm) };
-        // SAFETY: plain property setters on the owned alert.
-        unsafe {
-            alert.setMessageText(&NSString::from_str(caption));
-            alert.setInformativeText(&NSString::from_str(text));
-            let style = match level {
-                rfd::MessageLevel::Error => NSAlertStyle::Critical,
-                rfd::MessageLevel::Warning => NSAlertStyle::Warning,
-                rfd::MessageLevel::Info => NSAlertStyle::Informational,
-            };
-            alert.setAlertStyle(style);
-        }
+        // `new(mtm)` is the main-thread-only constructor (NSAlert is a
+        // MainThreadOnly class); the returned Retained owns the alert.
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(caption));
+        alert.setInformativeText(&NSString::from_str(text));
+        let style = match level {
+            rfd::MessageLevel::Error => NSAlertStyle::Critical,
+            rfd::MessageLevel::Warning => NSAlertStyle::Warning,
+            rfd::MessageLevel::Info => NSAlertStyle::Informational,
+        };
+        alert.setAlertStyle(style);
         // First added button is the default (rightmost, Enter). The order
         // mirrors the Win32 button set so the response index maps to the id.
         let titles: &[&str] = match buttons {
@@ -117,16 +114,14 @@ pub(super) fn show_ns_alert(caption: &str, text: &str, mb_type: u32) -> i32 {
             _ => &["OK"],
         };
         for title in titles {
-            // SAFETY: appends a button to the owned alert; the returned
-            // Retained<NSButton> is dropped (the alert retains it).
-            unsafe {
-                drop(alert.addButtonWithTitle(&NSString::from_str(title)));
-            }
+            // Appends a button to the owned alert; the returned NSButton is
+            // dropped (the alert retains it).
+            drop(alert.addButtonWithTitle(&NSString::from_str(title)));
         }
-        // SAFETY: runModal on the main thread (we are inside run_on_main)
-        // blocks until the user clicks — MessageBox semantics; the guest
-        // thread is blocked in the bridge.
-        let response = unsafe { alert.runModal() };
+        // `runModal` on the main thread (we are inside run_on_main) blocks
+        // until the user clicks — MessageBox semantics; the guest thread is
+        // blocked in the bridge.
+        let response = alert.runModal();
         if response == NSAlertFirstButtonReturn {
             match buttons {
                 rfd::MessageButtons::YesNo | rfd::MessageButtons::YesNoCancel => IDYES,

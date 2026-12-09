@@ -43,7 +43,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_quartz_core::{
     CAAutoresizingMask, CALayer, CATransaction, kCAFilterNearest, kCAGravityResize,
 };
@@ -447,7 +447,7 @@ fn publish_surface(
 /// actions disabled so the swap never animates.
 #[expect(
     unsafe_code,
-    reason = "CALayer::setContents takes an untyped object pointer, and the IOSurface it must be given is a CoreFoundation object rather than an objc2 0.5 type"
+    reason = "CALayer::setContents takes an untyped object pointer, and the IOSurface it must be given is a CoreFoundation object rather than an objc2 type"
 )]
 fn set_contents(layer: &CALayer, surface: &IoSurface) {
     // SAFETY: an IOSurfaceRef is a CoreFoundation object and a pointer to it is
@@ -515,7 +515,7 @@ fn view_of(window: &Window) -> Result<&objc2_app_kit::NSView> {
 /// it.
 #[expect(
     unsafe_code,
-    reason = "attaching a sublayer and reading the view's backing layer go through Objective-C messages on AppKit objects"
+    reason = "the CALayer content gravity and filter constants are extern statics, so reaching them is unsafe"
 )]
 fn attach_frame_layer(window: &Arc<Window>) -> Result<Retained<CALayer>> {
     let layer = CALayer::new();
@@ -533,13 +533,13 @@ fn attach_frame_layer(window: &Arc<Window>) -> Result<Retained<CALayer>> {
     // Follow the view through a live resize instead of waiting for the next
     // present to re-fit the frame.
     layer.setAutoresizingMask(
-        CAAutoresizingMask::kCALayerWidthSizable | CAAutoresizingMask::kCALayerHeightSizable,
+        CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable,
     );
     let view = view_of(window)?;
     view.setWantsLayer(true);
-    // SAFETY: `layer` is read right after `wantsLayer` made AppKit create the
-    // view's backing layer; the borrow ends with this statement.
-    let parent = unsafe { view.layer() }.context("layer present: view has no backing layer")?;
+    // `layer` is read right after `wantsLayer` made AppKit create the view's
+    // backing layer.
+    let parent = view.layer().context("layer present: view has no backing layer")?;
     parent.addSublayer(&layer);
     Ok(layer)
 }
