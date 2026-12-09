@@ -78,6 +78,8 @@ impl ResourceKind {
 /// next `GetBuffer` rather than silently reused at the wrong size.
 #[derive(Debug, Clone)]
 pub(crate) struct SwapChainBacking {
+    /// The `IDXGISwapChain` the buffer belongs to.
+    pub(crate) chain: u64,
     /// `GetBuffer`'s index.
     pub(crate) buffer: u32,
     /// The offscreen target the frame is drawn into and presented from.

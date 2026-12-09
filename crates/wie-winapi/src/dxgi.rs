@@ -323,7 +323,7 @@ const MODE_SCALING: u64 = 24;
 /// `DXGI_FORMAT_UNKNOWN` — the guest asked for "whatever you support".
 const FORMAT_UNKNOWN: u32 = 0;
 /// `DXGI_FORMAT_R8G8B8A8_UNORM` — the one format WIE's render path produces.
-const FORMAT_R8G8B8A8_UNORM: u32 = 28;
+pub(crate) const FORMAT_R8G8B8A8_UNORM: u32 = 28;
 /// Every format this module hands out is 32 bpp.
 const BYTES_PER_PIXEL: u32 = 4;
 /// `DXGI_USAGE_RENDER_TARGET_OUTPUT`.
@@ -441,6 +441,13 @@ pub struct SurfaceRecord {
     pub format: u32,
     /// Guest VA of the coherent block `Map` allocated; 0 until the first map.
     pub bits: u64,
+    /// The swap chain this surface is a back buffer of, or 0 for a surface that
+    /// never came from one. A Direct2D target created over the surface presents
+    /// its frame through this chain.
+    pub chain: u64,
+    /// Which of the chain's back buffers this is — the rotation slot that holds
+    /// the frame a `Present` after a draw into this buffer publishes.
+    pub buffer: u32,
 }
 
 impl SurfaceRecord {
@@ -499,6 +506,18 @@ impl DxgiState {
         }
         left
     }
+
+    /// The `IDXGISurface` record for `object`, if it is one.
+    pub(crate) fn surface(&self, object: u64) -> Option<SurfaceRecord> {
+        self.surfaces.get(&object).copied()
+    }
+
+    /// Record a surface directly. Only the fixtures use this: a guest reaches a
+    /// surface through `GetBuffer` or a texture's `QueryInterface`.
+    #[cfg(test)]
+    pub(crate) fn insert_surface(&mut self, object: u64, record: SurfaceRecord) {
+        self.surfaces.insert(object, record);
+    }
 }
 
 crate::soft_dispatch::soft_exports! {
@@ -542,6 +561,13 @@ fn read_iid(ctx: &mut HandlerContext<'_>, address: u64) -> Result<[u8; 16]> {
 /// COM object answers).
 fn iid_accepted(family: &[[u8; 16]], iid: &[u8; 16]) -> bool {
     *iid == IID_IUNKNOWN || family.contains(iid)
+}
+
+/// Whether `iid` names `IDXGISurface` or `IDXGISurface1` — the query a swap
+/// chain back buffer's `ID3D11Texture2D` answers with a surface over the same
+/// buffer, which is how a Direct2D target reaches a D3D11 frame.
+pub(crate) fn wants_surface_interface(iid: &[u8; 16]) -> bool {
+    *iid == IID_IDXGI_SURFACE || *iid == IID_IDXGI_SURFACE1
 }
 
 /// Allocate a host COM object for `iface` and referee it, or `None` when the
@@ -1503,6 +1529,38 @@ fn publish_swap_chain_frame(
 
 // ── IDXGISwapChain ─────────────────────────────────────────────────────────
 
+/// Allocate the `IDXGISurface` guest COM object for buffer `buffer` of `chain`.
+///
+/// The record carries the chain and the buffer index, which is the link a
+/// Direct2D target created over the surface follows to the render target that
+/// holds the frame `Present` publishes.
+///
+/// `Ok(None)` when the chain is gone or the guest heap refused the object.
+pub(crate) fn create_backbuffer_surface(
+    ctx: &mut HandlerContext<'_>,
+    chain: u64,
+    buffer: u32,
+) -> Result<Option<u64>> {
+    let Some(record) = ctx.state.dxgi().swap_chains.get(&chain).copied() else {
+        return Ok(None);
+    };
+    let Some(surface) = alloc_object(ctx, HostComIface::DxgiSurface, SURFACE_SLOTS)? else {
+        return Ok(None);
+    };
+    ctx.state.dxgi().surfaces.insert(
+        surface,
+        SurfaceRecord {
+            width: record.width,
+            height: record.height,
+            format: record.format,
+            bits: 0,
+            chain,
+            buffer,
+        },
+    );
+    Ok(Some(surface))
+}
+
 /// `IDXGISwapChain` / `IDXGISwapChain1` (29 slots).
 fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
@@ -1553,40 +1611,40 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
                 return ctx.finish(E_POINTER);
             }
             write_u64(&mut *ctx.engine, ppv, 0)?;
-            if riid != 0 && !iid_accepted(SURFACE_IIDS, &read_iid(ctx, riid)?) {
+            // A back buffer is two interfaces at once: the `IDXGISurface` every
+            // buffer has, and the `ID3D11Texture2D` a D3D11 guest pairs with
+            // it. Any other IID is refused here, before either is allocated.
+            let wanted = if riid == 0 {
+                None
+            } else {
+                Some(read_iid(ctx, riid)?)
+            };
+            let wants_texture = wanted == Some(IID_ID3D11_TEXTURE2D);
+            if let Some(iid) = wanted
+                && !wants_texture
+                && !iid_accepted(SURFACE_IIDS, &iid)
+            {
                 return ctx.finish(E_NOINTERFACE);
             }
-            let Some(chain) = ctx
+            let serves = ctx
                 .state
                 .dxgi()
                 .swap_chains
                 .get(&this)
-                .copied()
-                .filter(|chain| index < chain.buffer_count)
-            else {
+                .is_some_and(|chain| index < chain.buffer_count);
+            if !serves {
                 return ctx.finish(DXGI_ERROR_INVALID_CALL);
-            };
+            }
             // A guest that asked for an `ID3D11Texture2D` gets the real thing:
             // a texture whose texels are the chain's render target, which is
             // what makes `CreateRenderTargetView` + `Draw` + `Present` one path.
-            if riid != 0 && read_iid(ctx, riid)? == IID_ID3D11_TEXTURE2D {
+            if wants_texture {
                 let Some(target) = ensure_target(ctx.state, this) else {
                     return ctx.finish(DXGI_ERROR_INVALID_CALL);
                 };
-                return crate::d3d11::create_backbuffer_texture(ctx, index, target, ppv);
+                return crate::d3d11::create_backbuffer_texture(ctx, this, index, target, ppv);
             }
-            let surface = alloc_object(ctx, HostComIface::DxgiSurface, SURFACE_SLOTS)?;
-            if let Some(surface) = surface {
-                ctx.state.dxgi().surfaces.insert(
-                    surface,
-                    SurfaceRecord {
-                        width: chain.width,
-                        height: chain.height,
-                        format: chain.format,
-                        bits: 0,
-                    },
-                );
-            }
+            let surface = create_backbuffer_surface(ctx, this, index)?;
             hand_out_object(ctx, surface, ppv)
         }
         // 10: SetFullscreenState(this, Fullscreen, pTarget)

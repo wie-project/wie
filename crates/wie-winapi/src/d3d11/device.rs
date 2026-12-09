@@ -738,6 +738,7 @@ impl super::state::D3d11State {
 /// that view renders the frame the presenter publishes.
 pub(crate) fn create_backbuffer_texture(
     ctx: &mut HandlerContext<'_>,
+    chain: u64,
     buffer: u32,
     target: Arc<RenderTarget>,
     out: u64,
@@ -767,7 +768,11 @@ pub(crate) fn create_backbuffer_texture(
             byte_stride: 0,
             bytes: Vec::new(),
             version: 1,
-            swap_chain: Some(super::state::SwapChainBacking { buffer, target }),
+            swap_chain: Some(super::state::SwapChainBacking {
+                chain,
+                buffer,
+                target,
+            }),
             mapped: None,
         },
     );
