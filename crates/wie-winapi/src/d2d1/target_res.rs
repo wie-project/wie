@@ -16,7 +16,7 @@ use super::brush::{
 };
 use super::render_target::{DIP_BASELINE_DPI, LayerFrame, LayerRecord, RenderTargetRecord};
 use super::{
-    D2DObject, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_OK, alloc_object, color_arg,
+    D2DObject, E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, S_OK, alloc_object, color_arg,
     ptr_arg, u32_arg,
 };
 
@@ -379,8 +379,12 @@ pub(super) fn dispatch_misc(
             write_u64(&mut *ctx.engine, out, address)?;
             ctx.finish(if address == 0 { E_OUTOFMEMORY } else { S_OK })
         }
-        // 14: CreateMesh — no mesh objects in this module.
-        14 => ctx.finish(E_NOTIMPL),
+        // 14: CreateMesh(this, ID2D1Mesh **mesh) — an empty triangle list the
+        // guest fills through `Open`'s tessellation sink.
+        14 => {
+            let out = ptr_arg(ctx, 1)?;
+            super::mesh::create_mesh(ctx, out)
+        }
         // 55: GetMaximumBitmapSize(this, size)
         _ => {
             let out = ptr_arg(ctx, 1)?;

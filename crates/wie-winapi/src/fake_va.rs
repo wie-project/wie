@@ -296,6 +296,8 @@ pub enum HostComIface {
     DCompDevice = 230,
     DCompTarget = 231,
     DCompVisual = 232,
+    DCompSurface = 233,
+    DCompTransform = 234,
     D3dBlob = 235,
 }
 
@@ -351,6 +353,8 @@ impl HostComIface {
             230 => Some(Self::DCompDevice),
             231 => Some(Self::DCompTarget),
             232 => Some(Self::DCompVisual),
+            233 => Some(Self::DCompSurface),
+            234 => Some(Self::DCompTransform),
             235 => Some(Self::D3dBlob),
             _ => None,
         }
@@ -406,7 +410,11 @@ impl HostComIface {
             }
             Self::QcapClassFactory | Self::CaptureGraphBuilder2 => "qcap.dll",
             Self::GraphicsCaptureFactory => "graphicscapture.dll",
-            Self::DCompDevice | Self::DCompTarget | Self::DCompVisual => "dcomp.dll",
+            Self::DCompDevice
+            | Self::DCompTarget
+            | Self::DCompVisual
+            | Self::DCompSurface
+            | Self::DCompTransform => "dcomp.dll",
             Self::D3dBlob => "d3dcompiler_47.dll",
         }
     }
@@ -462,6 +470,8 @@ impl HostComIface {
             Self::DCompDevice => "IDCompositionDevice",
             Self::DCompTarget => "IDCompositionTarget",
             Self::DCompVisual => "IDCompositionVisual",
+            Self::DCompSurface => "IDCompositionSurface",
+            Self::DCompTransform => "IDCompositionTransform",
             Self::D3dBlob => "ID3DBlob",
         }
     }

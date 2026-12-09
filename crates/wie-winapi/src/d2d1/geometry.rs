@@ -419,10 +419,13 @@ pub(crate) fn dispatch(
             };
             write_path_to_sink(ctx, sink, flattened)
         }
-        // 13/14/15/16: Simplify, Tessellate, CombineWithGeometry and
-        // CompareWithGeometry. `Tessellate` writes into a guest-implemented
-        // sink and `CombineWithGeometry` needs boolean geometry; both would
-        // have to be faked, so they answer `E_NOTIMPL` instead.
+        // 13: Simplify(this, worldTransform, flatteningTolerance, geometrySink)
+        13 => super::mesh::simplify(ctx, this),
+        // 14: Tessellate(this, worldTransform, flatteningTolerance,
+        //     tessellationSink)
+        14 => super::mesh::tessellate(ctx, this),
+        // 15/16: CombineWithGeometry and CompareWithGeometry need boolean
+        // geometry, which this module does not have.
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -835,7 +838,7 @@ fn world_contours(
 
 /// Write `path` into the sink at `sink_address`, which must be one of this
 /// module's own sinks.
-fn write_path_to_sink(
+pub(super) fn write_path_to_sink(
     ctx: &mut HandlerContext<'_>,
     sink_address: u64,
     path: PathData,
