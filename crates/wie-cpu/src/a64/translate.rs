@@ -1288,4 +1288,44 @@ mod tests {
             "post-incrementing `ldp [sp], #16` must not be emitted in {unit:08x?}"
         );
     }
+
+    #[test]
+    fn vpmaskmov_loads_and_pcmpestri_translate_without_fallback() {
+        for (name, bytes) in [
+            (
+                "vpmaskmovd ymm0, ymm2, [rcx]",
+                &[0xc4, 0xe2, 0x6d, 0x8c, 0x01, 0xc3][..],
+            ),
+            (
+                "vpmaskmovd xmm0, xmm2, [rcx]",
+                &[0xc4, 0xe2, 0x69, 0x8c, 0x01, 0xc3],
+            ),
+            (
+                "vpmaskmovq ymm0, ymm2, [rcx]",
+                &[0xc4, 0xe2, 0xed, 0x8c, 0x01, 0xc3],
+            ),
+            (
+                "vpmaskmovq xmm0, xmm2, [rcx]",
+                &[0xc4, 0xe2, 0xe9, 0x8c, 0x01, 0xc3],
+            ),
+            (
+                "pcmpestri xmm6, xmm0, 0x0c",
+                &[0x66, 0x0f, 0x3a, 0x61, 0xf0, 0x0c, 0xc3],
+            ),
+            (
+                "pcmpestri xmm6, [rsi], 0x7f",
+                &[0x66, 0x0f, 0x3a, 0x61, 0x36, 0x7f, 0xc3],
+            ),
+            (
+                "vpcmpestri xmm6, xmm0, 0x0c",
+                &[0xc4, 0xe3, 0x79, 0x61, 0xf0, 0x0c, 0xc3],
+            ),
+        ] {
+            let code = unit(bytes);
+            assert!(
+                !code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)),
+                "{name} fell back to interpreter"
+            );
+        }
+    }
 }

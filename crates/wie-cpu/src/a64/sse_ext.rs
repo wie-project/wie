@@ -389,6 +389,7 @@ impl Emitter {
                 ));
             }
             M::Pcmpistri => self.pcmpistri(instr, flags_live)?,
+            M::Pcmpestri => self.pcmpestri(instr, flags_live)?,
             M::Ptest => {
                 let rd = xmm_reg(instr, 0)?;
                 let src = self.ext_vec_op(instr, 1, 16)?;

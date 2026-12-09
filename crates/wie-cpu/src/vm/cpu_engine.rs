@@ -2073,4 +2073,259 @@ mod tests {
         assert!(loses_execute(0x1234));
         assert!(loses_execute(0));
     }
+
+    const TEST_CODE: u64 = 0x10_0000;
+    const TEST_STACK: u64 = 0x20_0000;
+    const TEST_DATA: u64 = 0x30_0000;
+    const TEST_SENTINEL: u64 = 0xDEAD_0000;
+
+    fn run_slot(
+        vm: &mut VmCpu,
+        iced: &mut IcedCpu,
+        entry: u64,
+        ctx: &ThreadContext,
+    ) -> (ThreadContext, ThreadContext) {
+        let rsp = TEST_STACK + 0x3000;
+        let mut run_ctx = ctx.clone();
+        run_ctx.gpr[4] = rsp;
+        run_ctx.rip = entry;
+        for cpu in [&mut *vm as &mut dyn CpuEngine, &mut *iced] {
+            cpu.mem_write(rsp, &TEST_SENTINEL.to_le_bytes())
+                .expect("write return sentinel");
+            cpu.restore_thread_context(&run_ctx);
+        }
+        vm.run_until_stop(entry, TEST_SENTINEL, 0, 0, TEST_SENTINEL, TEST_SENTINEL + 0x1000)
+            .expect("vm run");
+        iced.run_until_stop(entry, TEST_SENTINEL, 0, 0, TEST_SENTINEL, TEST_SENTINEL + 0x1000)
+            .expect("iced run");
+        (vm.snapshot_thread_context(), iced.snapshot_thread_context())
+    }
+
+    /// Differential VM-vs-Iced test for `vpmaskmovd`/`vpmaskmovq` (loads +
+    /// fault suppression) and `pcmpestri`/`vpcmpestri` (all 128 `imm8` modes,
+    /// length edge cases, flags, and memory/VEX forms) in a single `VmCpu`
+    /// instance (macOS Hypervisor.framework permits one VM per process).
+    ///
+    /// Skips cleanly when run from an unsigned `cargo test` binary without the
+    /// hypervisor entitlement (`0xfae94007`); signing the test binary with
+    /// `tools/hv-probe/hypervisor.plist` executes all checks on hardware.
+    #[test]
+    fn vm_vpmaskmov_and_pcmpestri_match_iced_without_fallback() {
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        let mut iced = IcedCpu::open_x86_64();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL).expect("map code");
+            cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+                .expect("map stack");
+            cpu.mem_map(TEST_DATA, 0x2000, RwxPerms::READ_WRITE)
+                .expect("map data");
+        }
+
+        // ── 1. vpmaskmovd / vpmaskmovq (256-bit, 128-bit, aliasing, flags) ──
+        let mut data = [0_u8; 64];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let vpmask_entry = TEST_CODE;
+        let vpmask_code = [
+            0xc4, 0xe2, 0x6d, 0x8c, 0x01, // vpmaskmovd ymm0, ymm2, [rcx]
+            0xc4, 0xe2, 0x69, 0x8c, 0x19, // vpmaskmovd xmm3, xmm2, [rcx]
+            0xc4, 0xe2, 0xed, 0x8c, 0x21, // vpmaskmovq ymm4, ymm2, [rcx]
+            0xc4, 0xe2, 0xe9, 0x8c, 0x29, // vpmaskmovq xmm5, xmm2, [rcx]
+            0xc4, 0xe2, 0x6d, 0x8c, 0x11, // vpmaskmovd ymm2, ymm2, [rcx]
+            0xc3, // ret
+        ];
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_write(vpmask_entry, &vpmask_code).expect("write vpmask");
+            cpu.mem_write(TEST_DATA, &data).expect("write data");
+        }
+        let masks: &[(u128, u128)] = &[
+            (0, 0),
+            (u128::MAX, u128::MAX),
+            (
+                0x7fff_ffff_8000_0000_7fff_ffff_8000_0000,
+                0x8000_0001_7fff_ffff_8000_0000_0000_0001,
+            ),
+            (
+                0x8000_0000_0000_0000_0000_0000_8000_0000,
+                0x0000_0000_8000_0000_8000_0000_0000_0000,
+            ),
+        ];
+        let nzcv_mask: u64 = (1 << 0) | (1 << 6) | (1 << 7) | (1 << 11);
+        for &(mask_lo, mask_hi) in masks {
+            let mut ctx = ThreadContext::new();
+            ctx.gpr[1] = TEST_DATA; // rcx
+            ctx.rflags = crate::Rflags::from(0x202 | nzcv_mask);
+            // Pre-fill upper halves of xmm3/xmm5 to confirm VEX.128 zeroes them.
+            ctx.ymm_hi[3] = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788;
+            ctx.ymm_hi[5] = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788;
+            ctx.xmm[2] = mask_lo;
+            ctx.ymm_hi[2] = mask_hi;
+
+            let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, vpmask_entry, &ctx);
+            assert_eq!(vm.steps, 0, "vpmaskmovd/q triggered interpreter fallback");
+            for reg in [0, 2, 3, 4, 5] {
+                assert_eq!(
+                    vm_ctx.xmm[reg], iced_ctx.xmm[reg],
+                    "xmm{reg} mismatch for mask ({mask_lo:#x}, {mask_hi:#x})"
+                );
+                assert_eq!(
+                    vm_ctx.ymm_hi[reg], iced_ctx.ymm_hi[reg],
+                    "ymm{reg}_hi mismatch for mask ({mask_lo:#x}, {mask_hi:#x})"
+                );
+            }
+            assert_eq!(
+                u64::from(vm_ctx.rflags) & nzcv_mask,
+                u64::from(iced_ctx.rflags) & nzcv_mask,
+                "vpmaskmovd/q clobbered flags"
+            );
+        }
+
+        // ── 2. vpmaskmovd fault suppression on masked-out unmapped lanes ──
+        let fault_entry = TEST_CODE + 0x100;
+        let fault_code = [
+            0xc4, 0xe2, 0x6d, 0x8c, 0x01, // vpmaskmovd ymm0, ymm2, [rcx]
+            0xc3, // ret
+        ];
+        vm.mem_write(fault_entry, &fault_code).expect("write fault code");
+        let tail_addr = TEST_DATA + 0x1ff0;
+        let expected_lo: [u8; 16] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ];
+        vm.mem_write(tail_addr, &expected_lo).expect("write tail");
+        let rsp = TEST_STACK + 0x3000;
+        vm.mem_write(rsp, &TEST_SENTINEL.to_le_bytes())
+            .expect("sentinel");
+        let mut fctx = ThreadContext::new();
+        fctx.gpr[4] = rsp;
+        fctx.rip = fault_entry;
+        fctx.gpr[1] = tail_addr; // rcx: lanes 4..8 lie in unmapped page at TEST_DATA + 0x2000
+        fctx.xmm[2] = 0x0000_0000_8000_0000_7fff_ffff_8000_0000;
+        fctx.ymm_hi[2] = 0x7fff_ffff_7fff_ffff_7fff_ffff_7fff_ffff;
+        fctx.ymm_hi[0] = u128::MAX;
+        vm.restore_thread_context(&fctx);
+        let stop = vm
+            .run_until_stop(
+                fault_entry,
+                TEST_SENTINEL,
+                0,
+                0,
+                TEST_SENTINEL,
+                TEST_SENTINEL + 0x1000,
+            )
+            .expect("masked-out unmapped lanes must not fault");
+        assert!(
+            !stop.invalid_memory.hit,
+            "unexpected fault on masked-out lanes: {:?}",
+            stop.invalid_memory
+        );
+        assert_eq!(vm.steps, 0, "vpmaskmovd triggered interpreter fallback");
+        let out = vm.snapshot_thread_context();
+        let got_lo = out.xmm[0].to_le_bytes();
+        assert_eq!(&got_lo[0..4], &expected_lo[0..4]);
+        assert_eq!(&got_lo[4..8], &[0; 4]);
+        assert_eq!(&got_lo[8..12], &expected_lo[8..12]);
+        assert_eq!(&got_lo[12..16], &[0; 4]);
+        assert_eq!(out.ymm_hi[0], 0);
+
+        // ── 3. pcmpestri across all 128 imm8 modes + length edge cases ──
+        let a_val = u128::from_le_bytes([
+            b'a', b'z', 0x80, 0x7f, 0x00, b'b', 0xff, 0x01, b'c', b'd', 0xf0, 0x10, b'x', b'y',
+            0x00, b'm',
+        ]);
+        let b_val = u128::from_le_bytes([
+            b'b', b'c', b'a', b'z', 0x80, 0x7f, 0x00, 0xfe, 0x02, b'm', 0x05, b'a', b'z', 0x80,
+            0x7f, 0x00,
+        ]);
+        let lengths: &[(u64, u64)] = &[
+            (0, 0),
+            (0, 5),
+            (5, 0),
+            (4, 16),
+            (16, 16),
+            (25, 30),
+            ((-3_i32) as u32 as u64, (-7_i32) as u32 as u64),
+            (i32::MIN as u32 as u64, 8),
+        ];
+        let flag_mask: u64 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_write(TEST_DATA, &b_val.to_le_bytes())
+                .expect("write b_val");
+        }
+        let pcmp_base = TEST_CODE + 0x1000;
+        for imm in 0_u8..128 {
+            let entry = pcmp_base + u64::from(imm) * 16;
+            let code_reg = [0x66, 0x0f, 0x3a, 0x61, 0xf0, imm, 0xc3];
+            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                cpu.mem_write(entry, &code_reg).expect("write pcmpestri");
+            }
+            for &(rax, rdx) in lengths {
+                let mut ctx = ThreadContext::new();
+                ctx.gpr[0] = rax;
+                ctx.gpr[2] = rdx;
+                // Non-zero upper 32 bits of RCX to verify zero-extension.
+                ctx.gpr[1] = 0xDEAD_BEEF_1234_5678;
+                // Pre-set AF and PF to confirm pcmpestri clears them.
+                ctx.rflags = crate::Rflags::from(0x202 | (1 << 2) | (1 << 4));
+                ctx.xmm[6] = a_val;
+                ctx.xmm[0] = b_val;
+
+                let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+                assert_eq!(
+                    vm.steps, 0,
+                    "pcmpestri imm={imm:#04x} triggered interpreter fallback"
+                );
+                assert_eq!(
+                    vm_ctx.gpr[1], iced_ctx.gpr[1],
+                    "RCX mismatch for imm={imm:#04x} rax={rax:#x} rdx={rdx:#x}"
+                );
+                assert_eq!(
+                    u64::from(vm_ctx.rflags) & flag_mask,
+                    u64::from(iced_ctx.rflags) & flag_mask,
+                    "RFLAGS mismatch for imm={imm:#04x} rax={rax:#x} rdx={rdx:#x}"
+                );
+            }
+        }
+
+        // Memory operand (`pcmpestri xmm6, [rsi], 0x0c`) and VEX (`vpcmpestri xmm6, xmm0, 0x3b`).
+        for (i, (name, code)) in [
+            (
+                "pcmpestri mem",
+                &[0x66, 0x0f, 0x3a, 0x61, 0x36, 0x0c, 0xc3][..],
+            ),
+            (
+                "vpcmpestri reg",
+                &[0xc4, 0xe3, 0x79, 0x61, 0xf0, 0x3b, 0xc3][..],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = TEST_CODE + 0x2000 + (i as u64) * 16;
+            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                cpu.mem_write(entry, code).expect("write code");
+            }
+            let mut ctx = ThreadContext::new();
+            ctx.gpr[6] = TEST_DATA; // rsi
+            ctx.gpr[0] = 4; // rax
+            ctx.gpr[2] = 16; // rdx
+            ctx.gpr[1] = u64::MAX; // rcx
+            ctx.xmm[6] = a_val;
+            ctx.xmm[0] = b_val;
+
+            let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+            assert_eq!(vm.steps, 0, "{name} triggered interpreter fallback");
+            assert_eq!(vm_ctx.gpr[1], iced_ctx.gpr[1], "{name} RCX mismatch");
+            assert_eq!(
+                u64::from(vm_ctx.rflags) & flag_mask,
+                u64::from(iced_ctx.rflags) & flag_mask,
+                "{name} RFLAGS mismatch"
+            );
+        }
+    }
 }

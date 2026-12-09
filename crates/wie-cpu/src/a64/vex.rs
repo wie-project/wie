@@ -349,6 +349,7 @@ fn verified(mnemonic: Mnemonic) -> bool {
             | M::Vpcmpgtd
             | M::Vpcmpgtq
             | M::Vpcmpgtw
+            | M::Vpcmpestri
             | M::Vpcmpistri
             | M::Vpextrb
             | M::Vpextrd
@@ -473,7 +474,13 @@ fn flags_only(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(
         mnemonic,
-        M::Vucomiss | M::Vucomisd | M::Vcomiss | M::Vcomisd | M::Vptest | M::Vpcmpistri
+        M::Vucomiss
+            | M::Vucomisd
+            | M::Vcomiss
+            | M::Vcomisd
+            | M::Vptest
+            | M::Vpcmpestri
+            | M::Vpcmpistri
     )
 }
 

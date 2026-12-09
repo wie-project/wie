@@ -6,14 +6,16 @@
 
 use iced_x86::{Instruction, Mnemonic, OpKind};
 
-use super::asm;
-use super::translate::{Emitter, TranslateError, unsupported};
+use super::asm::{self, Size};
+use super::translate::{AUX, Emitter, TranslateError, unsupported};
 use super::vex::{HI_DST, WORK};
 
 /// Further scratch registers.
 const S0: u32 = 16;
 const S1: u32 = 17;
 const S2: u32 = 18;
+/// Scratch GPR holding the memory operand's effective address (as in `general.rs`).
+const PTR: u32 = 29;
 
 const AND: u32 = 0x4E20_1C00;
 const BSL: u32 = 0x6E60_1C00;
@@ -96,6 +98,7 @@ impl Emitter {
                 self.variable_shift(instr, wide)
             }
             M::Vblendvps | M::Vblendvpd | M::Vpblendvb => self.blend_by_register(instr, wide),
+            M::Vpmaskmovd | M::Vpmaskmovq => self.masked_load(instr, wide),
             _ => Err(unsupported(instr)),
         }
     }
@@ -172,6 +175,60 @@ impl Emitter {
             let mask = self.half(instr, 3, high, 16, S2)?;
             self.op(two(smear, result, mask));
             self.op(three(BSL, result, second, first));
+        }
+        self.commit(dest, WORK, wide.then_some(HI_DST));
+        Ok(())
+    }
+
+    /// `vpmaskmovd`/`vpmaskmovq` load form: read only lanes whose mask sign bit
+    /// is set (suppressing faults on masked-out lanes) and zero the rest.
+    fn masked_load(&mut self, instr: &Instruction, wide: bool) -> Result<(), TranslateError> {
+        if instr.op0_kind() != OpKind::Register
+            || instr.op1_kind() != OpKind::Register
+            || instr.op2_kind() != OpKind::Memory
+        {
+            return Err(unsupported(instr));
+        }
+        let dest = vector_register(instr, 0)?;
+        let mask_reg = vector_register(instr, 1)?;
+        let qword = instr.mnemonic() == Mnemonic::Vpmaskmovq;
+        let lane_bytes: u32 = if qword { 8 } else { 4 };
+        let lanes_per_half: u32 = if qword { 2 } else { 4 };
+        let elem_size: u32 = if qword { 3 } else { 2 };
+        let mem_size = if qword { Size::X } else { Size::W };
+        let sign_bit: u32 = if qword { 63 } else { 31 };
+
+        // Effective address into `PTR`; does not touch flags.
+        self.point(instr)?;
+
+        // High half first into `HI_DST`, then low half into `WORK`. Any fault
+        // on an enabled lane leaves `dest` untouched, and `dest == mask_reg`
+        // aliasing stays safe.
+        for high in [true, false] {
+            if high && !wide {
+                continue;
+            }
+            let result = if high { HI_DST } else { WORK };
+            let mask = if high {
+                self.ymm_page();
+                self.ymm_slot(true, S0, mask_reg);
+                S0
+            } else {
+                mask_reg
+            };
+            self.op(asm::vector_movi(result, 0));
+            let base_off = if high { 16 } else { 0 };
+            for lane in 0..lanes_per_half {
+                // `umov aux, v<mask>.<s|d>[lane]`
+                let q = u32::from(qword) << 30;
+                let imm5 = ((lane << 1) | 1) << elem_size;
+                self.op(0x0E00_3C00 | q | (imm5 << 16) | (mask << 5) | AUX);
+                let skip = self.forward(asm::tbz(AUX, sign_bit));
+                let byte_off = (base_off + lane * lane_bytes) as i32;
+                self.op(asm::mem_unscaled(mem_size, true, AUX, PTR, byte_off));
+                self.op(asm::ins_from_gpr(elem_size, result, lane, AUX));
+                self.land(instr, skip)?;
+            }
         }
         self.commit(dest, WORK, wide.then_some(HI_DST));
         Ok(())
