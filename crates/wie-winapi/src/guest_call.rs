@@ -198,6 +198,24 @@ struct SequenceState {
 }
 
 impl SequenceState {
+    /// Whether this frame belongs to the current handler entry: either no guest
+    /// call has been issued yet (it was opened earlier in this same entry), or
+    /// this entry is the callee returning into the planted frame — it `ret`ed
+    /// to `self_va`, popping the slot at `frame_rsp`. An awaiting frame reached
+    /// any other way is stale: a guest exception or thread exit unwound past it.
+    fn is_resumption(&self, engine: &mut dyn CpuEngine) -> Result<bool> {
+        if !self.awaiting {
+            return Ok(true);
+        }
+        let rip = engine
+            .read_rip()
+            .context("read RIP for a guest call re-entry")?;
+        let rsp = engine
+            .read_rsp()
+            .context("read RSP for a guest call re-entry")?;
+        Ok(rip == self.self_va && rsp == self.frame_rsp.wrapping_add(8))
+    }
+
     fn view(&self) -> CallFrame {
         CallFrame {
             scratch: self.scratch,
@@ -236,12 +254,16 @@ impl GuestCallStack {
 /// Propagates the thread lookup.
 pub(crate) fn in_flight(ctx: &mut HandlerContext<'_>) -> Result<Option<CallFrame>> {
     let tid = ctx.state.current_tid();
-    Ok(ctx
-        .state
-        .guest_calls
-        .frames
-        .get(&tid)
-        .map(SequenceState::view))
+    let Some(state) = ctx.state.guest_calls.take(tid) else {
+        return Ok(None);
+    };
+    if !state.is_resumption(&mut *ctx.engine)? {
+        tracing::warn!(tid, "dropping a stale guest call frame");
+        return Ok(None);
+    }
+    let frame = state.view();
+    ctx.state.guest_calls.put(tid, state);
+    Ok(Some(frame))
 }
 
 /// Open a frame for the sequence this entry is about to start, or reuse the one
@@ -254,8 +276,13 @@ pub(crate) fn in_flight(ctx: &mut HandlerContext<'_>) -> Result<Option<CallFrame
 /// Propagates the `RSP`/`RIP` reads that the private frame is derived from.
 pub(crate) fn open(ctx: &mut HandlerContext<'_>, seeds: Seeds) -> Result<CallFrame> {
     let tid = ctx.state.current_tid();
-    if let Some(state) = ctx.state.guest_calls.frames.get(&tid) {
-        return Ok(state.view());
+    if let Some(state) = ctx.state.guest_calls.take(tid) {
+        if state.is_resumption(&mut *ctx.engine)? {
+            let frame = state.view();
+            ctx.state.guest_calls.put(tid, state);
+            return Ok(frame);
+        }
+        tracing::warn!(tid, "dropping a stale guest call frame");
     }
     let entry_rsp = ctx.engine.read_rsp().context("read RSP for a guest call")?;
     let self_va = ctx.engine.read_rip().context("read RIP for a guest call")?;
@@ -588,6 +615,30 @@ mod tests {
         let again = open(&mut ctx, [9, 9, 9, 9]).expect("frame");
         assert_eq!(again.scratch, frame.scratch);
         assert_eq!(again.seeds, [1, 2, 3, 4], "seeds are stored once");
+    }
+
+    #[test]
+    fn a_frame_left_awaiting_is_dropped_by_a_fresh_entry() {
+        let mut call = Call::new();
+        call.engine
+            .mem_write(CODE, &recording_stub(WITNESS))
+            .expect("stub");
+        let script = [call_of(0, 0x1111, Check::Ignore)];
+        let outcome = call.enter(&script).expect("the call enters the guest");
+        assert!(matches!(outcome, Outcome::Pending(_)));
+        // The callee never returns: a fresh call arrives on the same thread
+        // at the caller's stack depth instead of the planted frame's.
+        call.engine.write_rip(EXPORT_VA).expect("rip");
+        call.engine.write_rsp(STACK_TOP).expect("rsp");
+        let mut ctx = HandlerContext::new(&mut call.engine, test_environment(), &mut call.state);
+        assert!(
+            in_flight(&mut ctx).expect("lookup").is_none(),
+            "a stale frame is not mistaken for a re-entry"
+        );
+        assert!(
+            ctx.state.guest_calls.frames.is_empty(),
+            "the stale frame is dropped"
+        );
     }
 
     #[test]
