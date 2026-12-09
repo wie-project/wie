@@ -88,7 +88,7 @@ const INDEX_BUFFER: u32 = 2;
 pub(crate) const THREAD_GROUP: [u32; 3] = [64, 1, 1];
 
 /// The 32-bit words one row occupies: the IR's four lanes.
-const ROW_WORDS: u32 = LANES as u32;
+pub(super) const ROW_WORDS: u32 = LANES as u32;
 
 /// The three translated programs and the layout that binds them.
 #[derive(Debug, Clone)]
@@ -259,7 +259,13 @@ pub(crate) fn plan(
         registers.push((input.register, produced.register));
     }
 
-    let vertex_kernel = vertex_kernel(vertex, vertex_rows, vertex_output_rows, uav_words)?;
+    let vertex_kernel = vertex_kernel(
+        vertex,
+        vertex_rows,
+        vertex_output_rows,
+        uav_words,
+        invocation(),
+    )?;
     let geometry_kernel = geometry_kernel(
         geometry,
         &layout,
@@ -298,7 +304,7 @@ fn highest_register<'a>(params: impl Iterator<Item = &'a SignatureParam>) -> Opt
 }
 
 /// One `u#` the pre-pass owns: an array of 32-bit words.
-fn owned_uav(register: u32) -> Uav {
+pub(super) fn owned_uav(register: u32) -> Uav {
     Uav {
         register,
         space: 0,
@@ -307,7 +313,7 @@ fn owned_uav(register: u32) -> Uav {
 }
 
 /// The four words of `register` in row `row` of a `rows`-per-vertex buffer.
-fn read_row(register: u32, row: IrExpr, rows: u32, at: u32) -> IrExpr {
+pub(super) fn read_row(register: u32, row: IrExpr, rows: u32, at: u32) -> IrExpr {
     IrExpr::BufferRead {
         register,
         word: Box::new(row_word(row, rows, at)),
@@ -315,7 +321,7 @@ fn read_row(register: u32, row: IrExpr, rows: u32, at: u32) -> IrExpr {
 }
 
 /// The word index of `register` in row `row` of a `rows`-per-vertex buffer.
-fn row_word(row: IrExpr, rows: u32, register: u32) -> IrExpr {
+pub(super) fn row_word(row: IrExpr, rows: u32, register: u32) -> IrExpr {
     mul(
         add(mul(row, constant(rows)), constant(register)),
         constant(ROW_WORDS),
@@ -323,17 +329,17 @@ fn row_word(row: IrExpr, rows: u32, register: u32) -> IrExpr {
 }
 
 /// The invocation index a kernel reads: `SV_DispatchThreadID.x`.
-fn invocation() -> IrExpr {
+pub(super) fn invocation() -> IrExpr {
     IrExpr::ThreadId {
         space: ThreadSpace::ThreadId,
     }
 }
 
-fn constant(value: u32) -> IrExpr {
+pub(super) fn constant(value: u32) -> IrExpr {
     IrExpr::Uint([value; LANES])
 }
 
-fn add(lhs: IrExpr, rhs: IrExpr) -> IrExpr {
+pub(super) fn add(lhs: IrExpr, rhs: IrExpr) -> IrExpr {
     IrExpr::Binary {
         op: BinOp::IAdd,
         lhs: Box::new(lhs),
@@ -341,7 +347,7 @@ fn add(lhs: IrExpr, rhs: IrExpr) -> IrExpr {
     }
 }
 
-fn sub(lhs: IrExpr, rhs: IrExpr) -> IrExpr {
+pub(super) fn sub(lhs: IrExpr, rhs: IrExpr) -> IrExpr {
     IrExpr::Binary {
         op: BinOp::ISub,
         lhs: Box::new(lhs),
@@ -349,7 +355,7 @@ fn sub(lhs: IrExpr, rhs: IrExpr) -> IrExpr {
     }
 }
 
-fn mul(lhs: IrExpr, rhs: IrExpr) -> IrExpr {
+pub(super) fn mul(lhs: IrExpr, rhs: IrExpr) -> IrExpr {
     IrExpr::Binary {
         op: BinOp::IMul,
         lhs: Box::new(lhs),
@@ -367,7 +373,7 @@ fn and(lhs: IrExpr, rhs: IrExpr) -> IrExpr {
 
 /// `value` with its first lane in all four, so a comparison or an arithmetic
 /// step on it cannot disagree between lanes.
-fn splat_first(value: IrExpr) -> IrExpr {
+pub(super) fn splat_first(value: IrExpr) -> IrExpr {
     IrExpr::Swizzle {
         value: Box::new(value),
         lanes: [0; LANES],
@@ -384,7 +390,7 @@ fn at_least(lhs: IrExpr, rhs: u32) -> IrExpr {
 }
 
 /// A masked store of four lanes into word `word` of buffer `register`.
-fn store_row(register: u32, word: IrExpr, value: IrExpr) -> IrStmt {
+pub(super) fn store_row(register: u32, word: IrExpr, value: IrExpr) -> IrStmt {
     IrStmt::StoreBuffer {
         register,
         word,
@@ -414,16 +420,45 @@ fn write_temp(register: u32, value: IrExpr) -> IrStmt {
 
 // ── pass 1: the vertex stage ────────────────────────────────────────────────
 
+/// The invocation's row in a row buffer, from a flat invocation index.
+///
+/// A stage that runs once per input reads its own index; one that runs once per
+/// (patch, control point) pair has to divide, which is why this is a helper
+/// rather than a call to [`invocation`].
+pub(super) fn flat_row(index: IrExpr, stride: u32) -> IrExpr {
+    if stride <= 1 {
+        return index;
+    }
+    IrExpr::Binary {
+        op: BinOp::UDiv,
+        lhs: Box::new(index.clone()),
+        rhs: Box::new(constant(stride)),
+    }
+}
+
+/// `index % stride`, the position within a flat invocation's group.
+pub(super) fn flat_column(index: IrExpr, stride: u32) -> IrExpr {
+    if stride <= 1 {
+        return constant(0);
+    }
+    IrExpr::Binary {
+        op: BinOp::ISub,
+        lhs: Box::new(index.clone()),
+        rhs: Box::new(mul(flat_row(index, stride), constant(stride))),
+    }
+}
+
 /// The vertex stage as a compute kernel: inputs from `u0`, outputs to `u1`.
 ///
 /// Its `o#` writes accumulate in temps rather than landing in the buffer one at
 /// a time, so a masked write (`mov o0.xyz, r0`) leaves the lanes it does not
 /// cover alone; the epilogue stores each row once.
-fn vertex_kernel(
+pub(super) fn vertex_kernel(
     vertex: &ShaderModule,
     input_rows: u32,
     output_rows: u32,
     uav_words: u32,
+    row: IrExpr,
 ) -> Result<ShaderModule, ShaderError> {
     let base = vertex.temps;
     let mut module = ShaderModule::new(ShaderStage::Compute, vertex.model);
@@ -437,7 +472,7 @@ fn vertex_kernel(
     module.uavs = vec![owned_uav(INPUT_BUFFER), owned_uav(OUTPUT_BUFFER)];
     module.uav_words = Some(uav_words);
 
-    let row = splat_first(invocation());
+    let row = splat_first(row);
     let mut epilogue = Vec::with_capacity(output_rows as usize);
     for register in 0..output_rows {
         epilogue.push(store_row(
@@ -450,14 +485,7 @@ fn vertex_kernel(
     body.extend(lower_body(
         &vertex.body,
         base,
-        &|register, _vertex| {
-            Ok(read_row(
-                INPUT_BUFFER,
-                splat_first(invocation()),
-                input_rows,
-                register,
-            ))
-        },
+        &|register, _vertex| Ok(read_row(INPUT_BUFFER, row.clone(), input_rows, register)),
         None,
         &epilogue,
     )?);
@@ -586,7 +614,10 @@ fn geometry_kernel(
 /// It reads the emitted rows as vertex attributes — one attribute per row, at
 /// `offset = row * 16` of a buffer whose stride is the row count times 16 — so
 /// the caller needs no shader-specific code beyond that descriptor.
-fn pass_through(geometry: &ShaderModule, output_rows: u32) -> Result<ShaderModule, ShaderError> {
+pub(super) fn pass_through(
+    geometry: &ShaderModule,
+    output_rows: u32,
+) -> Result<ShaderModule, ShaderError> {
     let mut module = ShaderModule::new(ShaderStage::Vertex, geometry.model);
     let mut seen: Vec<u32> = Vec::new();
     let mut body = Vec::new();
@@ -641,7 +672,7 @@ fn pass_through(geometry: &ShaderModule, output_rows: u32) -> Result<ShaderModul
 // ── the body walk ──────────────────────────────────────────────────────────
 
 /// The zeroed output registers a kernel starts from.
-fn zero_registers(base: u32, count: u32) -> Vec<IrStmt> {
+pub(super) fn zero_registers(base: u32, count: u32) -> Vec<IrStmt> {
     (0..count)
         .map(|register| write_temp(base + register, constant(0)))
         .collect()
@@ -687,6 +718,13 @@ fn lower_statement(
             let dest = match dest {
                 Dest::Output(register) => Dest::Temp(registers.saturating_add(*register)),
                 Dest::Temp(register) => Dest::Temp(*register),
+                // A computed output register is a hull patch-constant construct,
+                // which no geometry shader emits.
+                Dest::OutputIndexed { .. } => {
+                    return Err(ShaderError::Unsupported {
+                        what: "`o[expression]` outside a hull patch-constant phase".to_string(),
+                    });
+                }
             };
             out.push(IrStmt::Write {
                 dest,
@@ -968,6 +1006,19 @@ fn lower_value(
                 None => None,
             },
         },
+        // Hull and domain register files reach the geometry lowering only from a
+        // module it did not synthesise, which cannot happen: the pre-pass builds
+        // its kernels from a vertex/geometry pair.
+        IrExpr::InputControlPoint { .. }
+        | IrExpr::OutputControlPoint { .. }
+        | IrExpr::PatchConstant { .. }
+        | IrExpr::DomainPoint
+        | IrExpr::ControlPointId
+        | IrExpr::PhaseInstance { .. } => {
+            return Err(ShaderError::Unsupported {
+                what: "a hull or domain register file in a geometry pre-pass".to_string(),
+            });
+        }
         IrExpr::Float(_)
         | IrExpr::Uint(_)
         | IrExpr::Temp(_)
