@@ -18,11 +18,19 @@ use std::io::Write as _;
 use wie_cli::{Cli, run_command, version_text_from_argv};
 
 fn main() -> Result<()> {
-    let env_filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".to_owned());
-    if let Err(error) = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .try_init()
-    {
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let init_result = match rust_log {
+        // Explicit `RUST_LOG`: keep timestamps and module targets for triage.
+        Some(filter) => tracing_subscriber::fmt().with_env_filter(filter).try_init(),
+        // Default user runs: clean, scannable warnings without ISO timestamps
+        // or Rust module paths.
+        None => tracing_subscriber::fmt()
+            .with_env_filter("warn")
+            .without_time()
+            .with_target(false)
+            .try_init(),
+    };
+    if let Err(error) = init_result {
         bail!("failed to initialize tracing subscriber: {error}");
     }
 
