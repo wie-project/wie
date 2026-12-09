@@ -15,9 +15,8 @@ status-level = "skip"
 # nextest's shipped default is "60s with no termination on timeout", so a
 # hung test used to print SLOW every 60 s forever: the run only ended when
 # something outside nextest killed it (observed twice in this repo — a test
-# that ran 2321 s, and `wie-cpu jit::tests::trip_tests::
-# self_loop_reports_dynamic_retired_instructions` at 881 s during the work
-# that added the profile-wide bound below).
+# that ran 2321 s, and a `wie-cpu` instruction-semantics test at 881 s during
+# the work that added the profile-wide bound below).
 # 10 x 60 s = a 10-minute ceiling for any single test in the suite. The
 # slowest legitimate test measured anywhere in this repo is 100.6 s
 # (gui_blit at 3x CPU oversubscription on an already-busy host), so this is
@@ -65,12 +64,12 @@ path = "target/nextest/junit.xml"
 #    process-per-test, so each of the 52 tests is its own OS process with
 #    its own copy of that mutex. Measured before this block existed: 8
 #    concurrent `micro_gui_window-*` processes on an 8-core host, i.e. all
-#    of them JIT-compiling a 1280x800 guest at once. Under 4x CPU
+#    of them translating a 1280x800 guest at once. Under 4x CPU
 #    oversubscription that contention cost gui_blit 64.9 s; serialized, the
 #    same test under the same load took 21.1 s. The lock is kept for the
 #    `cargo test` (single-process) case, where it does work.
-# 2. Each test JIT-compiles a real guest window (gui_blit is ~11 s of that
-#    alone), so it is the slowest group by a wide margin.
+# 2. Each test runs a real guest window (`gui_blit` is ~11 s of that alone),
+#    so it is the slowest group by a wide margin.
 #
 # `slow-timeout` here is a LABEL, not a kill: nextest only prints SLOW once
 # `period` has elapsed. `terminate-after = 2` is the part that ends a hung
@@ -90,7 +89,7 @@ test-group = "gui"
 slow-timeout = { period = "300s", terminate-after = 2, grace-period = "20s" }
 
 # The rest of the wie-runtime integration tests (45 tests): also real guest
-# PEs through the JIT, just without a serialization requirement. Much
+# PEs through the CPU backend, just without a serialization requirement. Much
 # cheaper, still far heavier than the pure unit tests. Labelled at 120 s and
 # hard-killed at 240 s for the same reason as above.
 [[profile.default.overrides]]
