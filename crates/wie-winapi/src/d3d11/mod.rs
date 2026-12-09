@@ -45,8 +45,11 @@
 //! * Copies and `Map`/`Unmap` are applied to the resource's CPU mirror, which is
 //!   the source of truth the GPU copy is uploaded from (`safe-metal`'s
 //!   texture-to-texture blit needs `objc2-metal` types this crate cannot name).
-//! * A draw whose vertex shader's inputs are not `v0..vN` gets no Metal vertex
-//!   layout and is skipped rather than mis-bound.
+//! * A vertex shader whose inputs skip a register (`v0`, `v2`) gets a positional
+//!   Metal attribute list with the gap filled by an element the draw already
+//!   feeds, because Metal numbers attributes by position and the shader names
+//!   them by register. An input past `v30` has no Metal slot, so such a draw
+//!   binds no vertex stream rather than the wrong one.
 
 mod commands;
 mod context;

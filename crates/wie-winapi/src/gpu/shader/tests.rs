@@ -103,6 +103,11 @@ fn temp_swizzled(register: u32, lanes: [u8; LANES]) -> Vec<u32> {
     vec![swizzled(KIND_TEMP, lanes, 1), register]
 }
 
+/// A temp register operand with a write mask.
+fn temp_masked(register: u32, mask: u8) -> Vec<u32> {
+    vec![masked(KIND_TEMP, mask, 1), register]
+}
+
 /// An input register operand with a mask.
 fn input(register: u32, mask: u8) -> Vec<u32> {
     vec![masked(KIND_INPUT, mask, 1), register]
@@ -441,6 +446,103 @@ fn compute_shader() -> Vec<u8> {
         ),
         // `sync_ugroup` — the thread-group barrier bit.
         vec![opcode(190, 1, 0x800)],
+        vec![opcode(62, 1, 0)],
+    ];
+    container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
+}
+
+/// A compute shader whose body is a three-arm `switch` over a temp: two
+/// `case`s and a `default`, each ending in `break`.
+fn switch_shader() -> Vec<u8> {
+    let tokens = vec![
+        vec![opcode(104, 1, 2 << 11)],
+        // `switch r0.x`.
+        alu(76, &[temp_swizzled(0, [0, 0, 0, 0])], 0),
+        // `case l(0)`: `mov r1.xyzw, l(1.0, …)` then `break`.
+        alu(6, &[immediate([0, 0, 0, 0])], 0),
+        alu(54, &[temp(1), immediate([0x3F80_0000; LANES])], 0),
+        vec![opcode(2, 1, 0)],
+        // `case l(1)`.
+        alu(6, &[immediate([1, 0, 0, 0])], 0),
+        alu(54, &[temp(1), immediate([0x4000_0000; LANES])], 0),
+        vec![opcode(2, 1, 0)],
+        // `default`.
+        alu(10, &[immediate([0, 0, 0, 0])], 0),
+        alu(54, &[temp(1), immediate([0x4040_0000; LANES])], 0),
+        // The last arm falls out of the switch without a `break`.
+        vec![opcode(23, 1, 0)],
+        vec![opcode(62, 1, 0)],
+    ];
+    container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
+}
+
+/// A compute shader with `switch`/`case` arms but no `default`.
+fn switch_without_default() -> Vec<u8> {
+    let tokens = vec![
+        vec![opcode(104, 1, 1 << 11)],
+        alu(76, &[temp_swizzled(0, [0, 0, 0, 0])], 0),
+        alu(6, &[immediate([1, 0, 0, 0])], 0),
+        alu(54, &[temp(0), immediate([0x3F80_0000; LANES])], 0),
+        vec![opcode(2, 1, 0)],
+        vec![opcode(23, 1, 0)],
+        vec![opcode(62, 1, 0)],
+    ];
+    container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
+}
+
+/// A compute shader that atomically updates a structured UAV four ways: an add,
+/// an unsigned minimum, a signed minimum, and a compare-store.
+fn atomic_shader() -> Vec<u8> {
+    let tokens = vec![
+        vec![opcode(104, 1, 4 << 11)],
+        // `dcl_uav_structured u0, stride 16`.
+        extended_declaration(158, 2 | (1 << 6) | (16 << 11), &[binding(KIND_UAV)(0)]),
+        // `imm_atomic_iadd r0.x, u0, l(0), l(1)`.
+        alu(
+            180,
+            &[
+                temp_masked(0, 0x1),
+                binding(KIND_UAV)(0),
+                immediate([0, 0, 0, 0]),
+                immediate([1, 0, 0, 0]),
+            ],
+            0,
+        ),
+        // `atomic_umin r1.x, u0, l(4), l(2)`.
+        alu(
+            177,
+            &[
+                temp_masked(1, 0x1),
+                binding(KIND_UAV)(0),
+                immediate([4, 0, 0, 0]),
+                immediate([2, 0, 0, 0]),
+            ],
+            0,
+        ),
+        // `atomic_imin r2.x, u0, l(8), l(3)`: the signed ordering, which needs
+        // the `i32` view of the buffer.
+        alu(
+            175,
+            &[
+                temp_masked(2, 0x1),
+                binding(KIND_UAV)(0),
+                immediate([8, 0, 0, 0]),
+                immediate([3, 0, 0, 0]),
+            ],
+            0,
+        ),
+        // `atomic_cmp_store r3.x, u0, l(8), l(3), l(4)`.
+        alu(
+            172,
+            &[
+                temp_masked(3, 0x1),
+                binding(KIND_UAV)(0),
+                immediate([8, 0, 0, 0]),
+                immediate([3, 0, 0, 0]),
+                immediate([4, 0, 0, 0]),
+            ],
+            0,
+        ),
         vec![opcode(62, 1, 0)],
     ];
     container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
@@ -902,14 +1004,15 @@ fn an_old_shader_model_is_refused() {
 fn an_undecoded_opcode_is_refused() {
     let tokens = vec![
         vec![opcode(104, 1, 1 << 11)],
-        // `switch` (76) is deliberately not modeled.
-        vec![opcode(76, 1, 0)],
+        // `call` (4) is deliberately not modeled: a function body needs a
+        // `dcl_function_body`/`dcl_function_table` this front end does not read.
+        vec![opcode(4, 1, 0)],
         vec![opcode(62, 1, 0)],
     ];
     let blob = container(&[(b"SHDR", program(version(1, 4, 0), &tokens))]);
-    let error = translate_dxbc_to_msl(&blob, &TranslateOptions::default()).expect_err("switch");
+    let error = translate_dxbc_to_msl(&blob, &TranslateOptions::default()).expect_err("call");
     match error {
-        ShaderError::Unsupported { what } => assert!(what.contains("76"), "got {what}"),
+        ShaderError::Unsupported { what } => assert!(what.contains("opcode 4"), "got {what}"),
         other => panic!("got {other}"),
     }
 }
@@ -925,4 +1028,131 @@ fn a_geometry_shader_is_refused() {
         matches!(error, ShaderError::UnsupportedStage { .. }),
         "got {error}"
     );
+}
+
+/// A `switch` lowers to a Metal `switch` with one arm per `case` and a
+/// `default`, and the module still validates.
+#[test]
+fn switch_arms_become_a_metal_switch() {
+    let translated =
+        translate_dxbc_to_msl(&switch_shader(), &TranslateOptions::default()).expect("translation");
+    let source = &translated.msl_source;
+    assert!(
+        source.contains("switch("),
+        "`switch` must lower to a Metal switch:\n{source}"
+    );
+    assert!(
+        source.contains("case 0u:") && source.contains("case 1u:"),
+        "both case labels must reach Metal:\n{source}"
+    );
+    assert!(
+        source.contains("default:"),
+        "`default` must reach Metal:\n{source}"
+    );
+}
+
+/// DXBC requires no `default`, while Naga requires one; the lowering supplies
+/// an empty arm so the module validates.
+#[test]
+fn a_switch_without_a_default_still_translates() {
+    let translated = translate_dxbc_to_msl(&switch_without_default(), &TranslateOptions::default())
+        .expect("translation");
+    let source = &translated.msl_source;
+    assert!(
+        source.contains("default:"),
+        "a missing `default` must be synthesized:\n{source}"
+    );
+}
+
+/// The atomic family lowers to Metal's `atomic_*_explicit`, and a structured
+/// UAV that needs both interpretations gets two buffer slots — one `i32`, one
+/// `u32` — because `imin` orders the words and `iadd` does not.
+#[test]
+fn uav_atomics_become_metal_atomics() {
+    let translated =
+        translate_dxbc_to_msl(&atomic_shader(), &TranslateOptions::default()).expect("translation");
+    let source = &translated.msl_source;
+    assert!(
+        source.contains("atomic_fetch_add_explicit"),
+        "`imm_atomic_iadd` must lower to a Metal atomic add:\n{source}"
+    );
+    assert!(
+        source.contains("atomic_fetch_min_explicit"),
+        "`atomic_umin` must lower to a Metal atomic min:\n{source}"
+    );
+    assert!(
+        source.contains("atomic_compare_exchange_weak_explicit"),
+        "`atomic_cmp_store` must lower to a Metal compare-exchange:\n{source}"
+    );
+    let signed = translated.bindings.uav_atomic(0, 0, true);
+    let unsigned = translated.bindings.uav_atomic(0, 0, false);
+    assert!(signed.is_some(), "no signed atomic view of u0");
+    assert!(unsigned.is_some(), "no unsigned atomic view of u0");
+    assert_ne!(
+        signed, unsigned,
+        "the two interpretations need distinct Metal buffer slots"
+    );
+    // The plain view of the buffer keeps the slot below both atomic views.
+    assert_eq!(
+        translated.bindings.uav_buffer(0, 0),
+        Some(CBV_BUFFER_BASE),
+        "the plain UAV view must come first"
+    );
+}
+
+/// An atomic on a typed UAV addresses a texel, not a word, so the front end
+/// refuses it by name rather than reading the wrong element.
+#[test]
+fn a_typed_uav_atomic_is_refused() {
+    let tokens = vec![
+        vec![opcode(104, 1, 1 << 11)],
+        extended_declaration(156, 2 | (3 << 6), &[binding(KIND_UAV)(0)]),
+        alu(
+            173,
+            &[
+                temp_masked(0, 0x1),
+                binding(KIND_UAV)(0),
+                immediate([0, 0, 0, 0]),
+                immediate([1, 0, 0, 0]),
+            ],
+            0,
+        ),
+        vec![opcode(62, 1, 0)],
+    ];
+    let blob = container(&[(b"SHEX", program(version(5, 5, 0), &tokens))]);
+    let error = translate_dxbc_to_msl(&blob, &TranslateOptions::default())
+        .expect_err("a typed UAV atomic must be refused");
+    match error {
+        ShaderError::Unsupported { what } => {
+            assert!(what.contains("typed UAV"), "got {what}");
+        }
+        other => panic!("got {other}"),
+    }
+}
+
+/// An append/consume counter is not modelled, and the refusal names it.
+#[test]
+fn an_append_counter_atomic_is_refused() {
+    let tokens = vec![
+        vec![opcode(104, 1, 1 << 11)],
+        alu(
+            178,
+            &[
+                temp_masked(0, 0x1),
+                binding(KIND_UAV)(0),
+                immediate([0, 0, 0, 0]),
+            ],
+            0,
+        ),
+        vec![opcode(62, 1, 0)],
+    ];
+    let blob = container(&[(b"SHEX", program(version(5, 5, 0), &tokens))]);
+    let error = translate_dxbc_to_msl(&blob, &TranslateOptions::default())
+        .expect_err("an append counter must be refused");
+    match error {
+        ShaderError::Unsupported { what } => {
+            assert!(what.contains("imm_atomic_alloc"), "got {what}");
+        }
+        other => panic!("got {other}"),
+    }
 }

@@ -363,6 +363,73 @@ pub(crate) struct Condition {
     pub nonzero: bool,
 }
 
+/// One arm of an [`IrStmt::Switch`].
+#[derive(Debug, Clone)]
+pub(crate) struct SwitchCase {
+    /// The `case` label, or `None` for `default`.
+    pub value: Option<u32>,
+    /// The statements this arm runs.
+    pub body: Vec<IrStmt>,
+}
+
+/// The read-modify-write a UAV atomic performs.
+///
+/// The signed and unsigned min/max are separate variants rather than a flag,
+/// because the storage's scalar type follows from the operation: `imin`/`imax`
+/// order the buffer as `i32` and every other operation is bit-identical on
+/// `u32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtomicOp {
+    /// `atomic_iadd`.
+    Add,
+    /// `atomic_and`.
+    And,
+    /// `atomic_or`.
+    Or,
+    /// `atomic_xor`.
+    Xor,
+    /// `atomic_imin`.
+    IMin,
+    /// `atomic_imax`.
+    IMax,
+    /// `atomic_umin`.
+    UMin,
+    /// `atomic_umax`.
+    UMax,
+    /// `imm_atomic_exch`.
+    Exchange,
+    /// `atomic_cmp_store` / `imm_atomic_cmp_exch`.
+    CompareExchange,
+}
+
+impl AtomicOp {
+    /// Whether the operation orders the storage as `i32`.
+    pub(crate) const fn is_signed(self) -> bool {
+        matches!(self, Self::IMin | Self::IMax)
+    }
+
+    /// Whether the operation takes the second (`compare`) operand.
+    pub(crate) const fn takes_compare(self) -> bool {
+        matches!(self, Self::CompareExchange)
+    }
+
+    /// The shader-assembly name, for a diagnostic.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Add => "atomic_iadd",
+            Self::And => "atomic_and",
+            Self::Or => "atomic_or",
+            Self::Xor => "atomic_xor",
+            Self::IMin => "atomic_imin",
+            Self::IMax => "atomic_imax",
+            Self::UMin => "atomic_umin",
+            Self::UMax => "atomic_umax",
+            Self::Exchange => "imm_atomic_exch",
+            Self::CompareExchange => "atomic_cmp_store",
+        }
+    }
+}
+
 /// A statement.
 #[derive(Debug, Clone)]
 pub(crate) enum IrStmt {
@@ -382,6 +449,29 @@ pub(crate) enum IrStmt {
     /// `break`/`breakc`.
     Loop {
         body: Vec<IrStmt>,
+    },
+    /// `switch`/`case`/`default`/`endswitch`.
+    ///
+    /// DXBC selects on one 32-bit *integer* component of the selector; arms
+    /// fall through into the next when they do not `break`, which is what an
+    /// arm's `break` statement is for.
+    Switch {
+        selector: IrExpr,
+        cases: Vec<SwitchCase>,
+    },
+    /// A UAV read-modify-write: `atomic_*` and `imm_atomic_*`.
+    Atomic {
+        /// The `u#` register.
+        register: u32,
+        /// The address, in 32-bit words, of the element operated on.
+        word: IrExpr,
+        op: AtomicOp,
+        /// The operand the operation applies.
+        value: IrExpr,
+        /// The comparison operand of `atomic_cmp_store`/`imm_atomic_cmp_exch`.
+        compare: Option<IrExpr>,
+        /// Where the pre-operation value goes, when the guest asked for it.
+        result: Option<(Dest, WriteMask)>,
     },
     Break,
     Continue,
@@ -464,6 +554,26 @@ pub(crate) struct Sampler {
     pub space: u32,
 }
 
+/// A UAV the body operates on with an atomic, and the interpretations the
+/// buffer's storage has to be declared with.
+///
+/// The two flags are separate because `imin`/`imax` order the words as `i32`
+/// and `umin`/`umax` as `u32`; every other atomic is bit-identical under
+/// either. A register whose atomics need both gets one atomic view per
+/// interpretation, and the caller binds the same buffer at each slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AtomicUav {
+    /// The `u#` register.
+    pub register: u32,
+    /// The register space.
+    pub space: u32,
+    /// Whether a signed-minimum/maximum atomic reads the storage as `i32`.
+    pub signed: bool,
+    /// Whether an operation that ignores the order (or orders it as unsigned)
+    /// needs the `u32` view.
+    pub unsigned: bool,
+}
+
 /// One shader, decoded.
 #[derive(Debug, Clone)]
 pub(crate) struct ShaderModule {
@@ -484,6 +594,8 @@ pub(crate) struct ShaderModule {
     pub thread_group: [u32; 3],
     /// Which compute system values the body reads.
     pub builtins: ComputeBuiltins,
+    /// The UAV registers the body atomically updates.
+    pub atomic_uavs: Vec<AtomicUav>,
     pub body: Vec<IrStmt>,
 }
 
@@ -502,7 +614,32 @@ impl ShaderModule {
             temps: 0,
             thread_group: [1, 1, 1],
             builtins: ComputeBuiltins::default(),
+            atomic_uavs: Vec::new(),
             body: Vec::new(),
+        }
+    }
+
+    /// Record that UAV `register` is atomically updated by an operation whose
+    /// storage interpretation is `signed`.
+    pub(crate) fn note_atomic_uav(&mut self, register: u32, signed: bool) {
+        match self
+            .atomic_uavs
+            .iter_mut()
+            .find(|uav| uav.register == register && uav.space == 0)
+        {
+            Some(existing) => {
+                if signed {
+                    existing.signed = true;
+                } else {
+                    existing.unsigned = true;
+                }
+            }
+            None => self.atomic_uavs.push(AtomicUav {
+                register,
+                space: 0,
+                signed,
+                unsigned: !signed,
+            }),
         }
     }
 
@@ -535,6 +672,24 @@ impl ShaderModule {
                         walk(else_body, buffer, space, out);
                     }
                     IrStmt::Loop { body } => walk(body, buffer, space, out),
+                    IrStmt::Switch { selector, cases } => {
+                        expr(selector, buffer, space, out);
+                        for case in cases {
+                            walk(&case.body, buffer, space, out);
+                        }
+                    }
+                    IrStmt::Atomic {
+                        word,
+                        value,
+                        compare,
+                        ..
+                    } => {
+                        expr(word, buffer, space, out);
+                        expr(value, buffer, space, out);
+                        if let Some(compare) = compare {
+                            expr(compare, buffer, space, out);
+                        }
+                    }
                     IrStmt::StoreTexture { coord, value, .. } => {
                         expr(coord, buffer, space, out);
                         expr(value, buffer, space, out);

@@ -22,6 +22,7 @@ use super::bindings::BindingPlan;
 pub(super) struct Types {
     pub(super) f32: Handle<Type>,
     pub(super) u32: Handle<Type>,
+    pub(super) i32: Handle<Type>,
     pub(super) vec2f: Handle<Type>,
     pub(super) vec3f: Handle<Type>,
     pub(super) vec4f: Handle<Type>,
@@ -46,6 +47,7 @@ impl Types {
         };
         let f32_ty = scalar(arena, ScalarKind::Float, 4);
         let u32_ty = scalar(arena, ScalarKind::Uint, 4);
+        let i32_ty = scalar(arena, ScalarKind::Sint, 4);
         let vector = |arena: &mut UniqueArena<Type>, size: VectorSize, scalar: Scalar| {
             arena.insert(
                 Type {
@@ -70,6 +72,7 @@ impl Types {
         Self {
             f32: f32_ty,
             u32: u32_ty,
+            i32: i32_ty,
             vec2f: vector(arena, VectorSize::Bi, float),
             vec3f: vector(arena, VectorSize::Tri, float),
             vec4f: vector(arena, VectorSize::Quad, float),
@@ -89,6 +92,8 @@ pub(super) struct Globals {
     pub(super) constant_buffers: Vec<(u32, u32, Handle<GlobalVariable>)>,
     pub(super) textures: Vec<(u32, u32, Handle<GlobalVariable>)>,
     pub(super) uav_buffers: Vec<(u32, u32, Handle<GlobalVariable>)>,
+    /// `(register, space, signed, handle)`: the atomic views of the buffer UAVs.
+    pub(super) uav_atomics: Vec<(u32, u32, bool, Handle<GlobalVariable>)>,
     pub(super) uav_textures: Vec<(u32, u32, Handle<GlobalVariable>)>,
     pub(super) samplers: Vec<(u32, u32, Handle<GlobalVariable>)>,
 }
@@ -96,17 +101,28 @@ pub(super) struct Globals {
 impl Globals {
     /// Every global variable this module declares, in declaration order.
     pub(super) fn all_handles(&self) -> Vec<Handle<GlobalVariable>> {
-        let mut handles: Vec<Handle<GlobalVariable>> = self
-            .constant_buffers
-            .iter()
-            .chain(&self.uav_buffers)
-            .chain(&self.textures)
-            .chain(&self.uav_textures)
-            .chain(&self.samplers)
-            .map(|(_, _, handle)| *handle)
-            .collect();
+        let mut handles: Vec<Handle<GlobalVariable>> = Vec::new();
+        handles.extend(self.constant_buffers.iter().map(|(_, _, handle)| *handle));
+        handles.extend(self.uav_buffers.iter().map(|(_, _, handle)| *handle));
+        handles.extend(self.uav_atomics.iter().map(|(_, _, _, handle)| *handle));
+        handles.extend(self.textures.iter().map(|(_, _, handle)| *handle));
+        handles.extend(self.uav_textures.iter().map(|(_, _, handle)| *handle));
+        handles.extend(self.samplers.iter().map(|(_, _, handle)| *handle));
         handles.sort_by_key(|handle| handle.index());
         handles
+    }
+
+    /// The atomic view of UAV `register`, read as `i32` when `signed`.
+    pub(super) fn uav_atomic(
+        &self,
+        register: u32,
+        space: u32,
+        signed: bool,
+    ) -> Option<Handle<GlobalVariable>> {
+        self.uav_atomics
+            .iter()
+            .find(|(r, s, sign, _)| *r == register && *s == space && *sign == signed)
+            .map(|(_, _, _, handle)| *handle)
     }
 
     pub(super) fn constant_buffer(
@@ -153,6 +169,7 @@ pub(super) fn declare_resources(plan: &BindingPlan, types: &Types, module: &mut 
         constant_buffers: Vec::new(),
         textures: Vec::new(),
         uav_buffers: Vec::new(),
+        uav_atomics: Vec::new(),
         uav_textures: Vec::new(),
         samplers: Vec::new(),
     };
@@ -250,6 +267,77 @@ pub(super) fn declare_resources(plan: &BindingPlan, types: &Types, module: &mut 
         );
         binding = binding.saturating_add(1);
         globals.uav_buffers.push((*register, *space, handle));
+    }
+
+    // Atomic views of the same buffers: `struct { data: array<atomic<u32>> }`,
+    // so a read-modify-write is one `atomic_*_explicit` on an element. A buffer
+    // that needs both interpretations gets one view each; the caller binds the
+    // same `MTLBuffer` at both slots.
+    for (register, space, signed, _) in &plan.uav_atomics {
+        let scalar = if *signed {
+            Scalar {
+                kind: ScalarKind::Sint,
+                width: 4,
+            }
+        } else {
+            Scalar {
+                kind: ScalarKind::Uint,
+                width: 4,
+            }
+        };
+        let atomic = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Atomic(scalar),
+            },
+            span,
+        );
+        let array = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Array {
+                    base: atomic,
+                    size: ArraySize::Dynamic,
+                    stride: 4,
+                },
+            },
+            span,
+        );
+        let struct_ty = module.types.insert(
+            Type {
+                name: Some(format!("Atomic{register}")),
+                inner: TypeInner::Struct {
+                    members: vec![naga::StructMember {
+                        name: Some("data".to_string()),
+                        ty: array,
+                        binding: None,
+                        offset: 0,
+                    }],
+                    span: 4,
+                },
+            },
+            span,
+        );
+        let handle = module.global_variables.append(
+            GlobalVariable {
+                name: Some(format!(
+                    "atomic{register}_{}",
+                    if *signed { "i" } else { "u" }
+                )),
+                space: AddressSpace::Storage {
+                    access: StorageAccess::LOAD | StorageAccess::STORE,
+                },
+                binding: Some(ResourceBinding { group: 0, binding }),
+                ty: struct_ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            span,
+        );
+        binding = binding.saturating_add(1);
+        globals
+            .uav_atomics
+            .push((*register, *space, *signed, handle));
     }
 
     // Sampled textures.

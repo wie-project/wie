@@ -43,7 +43,7 @@ use safe_metal::compute::ComputePipeline;
 use safe_metal::depth_stencil::{DepthStencilDescriptor, DepthStencilState};
 use safe_metal::library::{CompileOptions, Function, FunctionKind, Library};
 use safe_metal::pipeline::{
-    RenderPipelineState, VertexAttribute, VertexBufferLayout, VertexDescriptor,
+    MAX_VERTEX_BUFFERS, RenderPipelineState, VertexAttribute, VertexBufferLayout, VertexDescriptor,
 };
 use safe_metal::sampler::{SamplerDescriptor, SamplerState};
 use safe_metal::texture::{
@@ -57,6 +57,13 @@ use super::formats::{
 };
 use super::state::{Bindings, Command, D3d11State, ResourceKind, SamplerDesc, StateDesc};
 use crate::gpu::{GpuDevice, stats};
+
+/// Vertex attribute indices Metal addresses: `0..=30`.
+///
+/// The same bound `safe-metal` enforces on a `VertexDescriptor`, named here
+/// because a shader's highest input register decides how many entries the
+/// positional list needs.
+const ATTRIBUTE_SLOTS: usize = MAX_VERTEX_BUFFERS as usize;
 
 /// The entry point of `library` that runs at `kind`.
 ///
@@ -119,6 +126,36 @@ pub(crate) struct Renderer {
     pub(crate) zero: Arc<Buffer>,
     /// The sampler bound where the guest left a sampler slot empty.
     pub(crate) default_sampler: SamplerState,
+}
+
+/// The positional attribute list Metal needs for `inputs`.
+///
+/// Metal numbers a vertex attribute by its position in the descriptor, and the
+/// translated shader addresses its inputs by the D3D register its signature
+/// names (`v3` is `[[attribute(3)]]`), so entry `n` has to be the input the
+/// shader reads in `v<n>`. A register the shader skips leaves a gap, which is
+/// filled by repeating an element the draw already feeds: Metal must see an
+/// attribute at every index below the highest the shader reads, and a repeated
+/// fetch of a value nothing reads costs one attribute, not a wrong draw.
+///
+/// `None` when no input is bound at all, or when a register has no slot in a
+/// list of `count` entries — which is how an out-of-range `v#` is refused.
+fn positional_attributes(
+    inputs: impl IntoIterator<Item = (u32, VertexAttribute)>,
+    count: usize,
+) -> Option<Vec<VertexAttribute>> {
+    let mut slots: Vec<Option<VertexAttribute>> = vec![None; count];
+    for (register, attribute) in inputs {
+        let index = usize::try_from(register).ok()?;
+        *slots.get_mut(index)? = Some(attribute);
+    }
+    let filler = *slots.iter().flatten().next()?;
+    Some(
+        slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or(filler))
+            .collect(),
+    )
 }
 
 impl Renderer {
@@ -524,12 +561,14 @@ impl Renderer {
 
     /// The vertex layout a draw's input layout and shader agree on.
     ///
-    /// Metal numbers attributes by their position in the descriptor and the
-    /// translated shader addresses them by the D3D register its signature names,
-    /// so the list is the shader's own inputs in register order. A register that
-    /// does not start at `v0` or skips a slot would be mis-numbered, so such a
-    /// layout is refused (the draw then binds no vertex stream rather than the
-    /// wrong one).
+    /// Metal numbers an attribute by its position in the descriptor, and the
+    /// translated shader addresses its inputs by the D3D register its signature
+    /// names (`v3` is `[[attribute(3)]]`), so the list is *positional*: entry
+    /// `n` is the input the shader reads in `v<n>`. A shader that skips a
+    /// register (`v0`, `v2`) leaves a gap at `n = 1`, which is filled by
+    /// repeating an element the draw already feeds — Metal must see an
+    /// attribute at every index below the shader's highest, and a repeated
+    /// fetch of a value nothing reads costs one attribute, not a wrong draw.
     fn vertex_descriptor(&self, key: &PipelineKey, state: &D3d11State) -> Option<VertexDescriptor> {
         let elements = state.input_layout(key.input_layout)?;
         if elements.is_empty() || key.strides.is_empty() {
@@ -543,18 +582,22 @@ impl Renderer {
             .filter(|input| matches!(input.slot, crate::gpu::shader::SignatureSlot::Location(_)))
             .collect();
         inputs.sort_by_key(|input| input.register);
-        if inputs
-            .iter()
-            .enumerate()
-            .any(|(index, input)| usize::try_from(input.register).ok() != Some(index))
-        {
+        let highest = inputs.last().map(|input| input.register)?;
+        // Metal addresses vertex attributes 0..30, so an input past that has no
+        // slot to live in. The draw then binds no vertex stream rather than the
+        // wrong one.
+        let Some(count) = usize::try_from(highest)
+            .ok()
+            .and_then(|highest| highest.checked_add(1))
+            .filter(|count| *count <= ATTRIBUTE_SLOTS)
+        else {
             tracing::debug!(
                 target: "wiegui",
                 shader = key.vertex_shader,
-                "D3D11: a vertex shader whose inputs are not v0..vN has no Metal layout"
+                "D3D11: a vertex shader reading v{highest} has no Metal attribute slot"
             );
             return None;
-        }
+        };
         let mut descriptor = VertexDescriptor::new();
         for (slot, stride) in &key.strides {
             let element = elements.iter().find(|element| element.slot == *slot);
@@ -570,17 +613,20 @@ impl Renderer {
                 VertexBufferLayout::new(u64::from(*slot), u64::from(*stride))
             });
         }
+        let mut bound = Vec::with_capacity(inputs.len());
         for input in inputs {
             let element = elements.iter().find(|element| {
                 element.index == input.semantic_index
                     && element.semantic.eq_ignore_ascii_case(&input.semantic)
             })?;
             let format = vertex_format(element.format)?;
-            descriptor = descriptor.with_attribute(VertexAttribute::new(
-                format,
-                u64::from(element.offset),
-                u64::from(element.slot),
+            bound.push((
+                input.register,
+                VertexAttribute::new(format, u64::from(element.offset), u64::from(element.slot)),
             ));
+        }
+        for attribute in positional_attributes(bound, count)? {
+            descriptor = descriptor.with_attribute(attribute);
         }
         Some(descriptor)
     }
@@ -674,5 +720,49 @@ impl Renderer {
     #[cfg(test)]
     pub(crate) fn pipeline_count(&self) -> usize {
         self.pipelines.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use safe_metal::pipeline::VertexFormat;
+
+    use super::*;
+
+    /// One four-byte attribute at `offset` in vertex buffer `buffer`.
+    fn attribute(offset: u64, buffer: u64) -> VertexAttribute {
+        VertexAttribute::new(VertexFormat::Float1, offset, buffer)
+    }
+
+    /// A shader reading `v0` and `v2` leaves `attribute(1)` for nothing the
+    /// shader reads, and Metal still needs an entry there.
+    #[test]
+    fn a_skipped_vertex_register_is_filled_by_a_repeated_attribute() {
+        let list = positional_attributes([(0, attribute(0, 0)), (2, attribute(16, 0))], 3)
+            .expect("a positional list");
+        assert_eq!(list.len(), 3);
+        assert_eq!(list.first().map(|a| a.offset), Some(0));
+        assert_eq!(
+            list.get(1),
+            list.first(),
+            "the gap must repeat an attribute the draw already feeds"
+        );
+        assert_eq!(list.get(2).map(|a| a.offset), Some(16));
+    }
+
+    /// A shader whose registers are already `v0..vN` keeps one attribute each,
+    /// in register order.
+    #[test]
+    fn a_contiguous_vertex_shader_keeps_one_attribute_per_register() {
+        let list = positional_attributes([(0, attribute(0, 0)), (1, attribute(12, 3))], 2)
+            .expect("a positional list");
+        assert_eq!(list, [attribute(0, 0), attribute(12, 3)]);
+    }
+
+    /// A register past the list's length has no Metal slot, which the caller
+    /// turns into "no vertex stream" rather than a mis-numbered one.
+    #[test]
+    fn a_register_past_the_attribute_slots_has_no_layout() {
+        assert!(positional_attributes([(3, attribute(0, 0))], 3).is_none());
     }
 }

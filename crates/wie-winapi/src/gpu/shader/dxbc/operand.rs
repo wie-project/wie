@@ -258,6 +258,19 @@ impl Tokenizer {
     /// D3D's null sink.
     pub(super) fn destination(&mut self) -> Result<(Option<Dest>, WriteMask), ShaderError> {
         let operand = self.operand()?;
+        self.operand_destination(&operand)
+    }
+
+    /// The destination an already-decoded operand token names.
+    ///
+    /// Split out for the instructions whose first operand is a destination but
+    /// whose later operands are not — a UAV atomic takes an optional temp for
+    /// the pre-operation value and then a binding, which the uniform
+    /// `destination` path cannot express.
+    pub(super) fn operand_destination(
+        &mut self,
+        operand: &Operand,
+    ) -> Result<(Option<Dest>, WriteMask), ShaderError> {
         let register = operand
             .register()
             .ok_or_else(|| unsupported("relative destination register"))?;
