@@ -45,6 +45,23 @@ pub(super) fn host_page_size() -> usize {
 const HOST_PROT_READ: i32 = libc::PROT_READ;
 const HOST_PROT_WRITE: i32 = libc::PROT_WRITE;
 
+/// One contiguous run of host frames that want the same host protection.
+///
+/// [`GuestMemory::sync_host_protect`] builds these while walking frames so the
+/// host side takes one `mprotect` — and one arena lock — per run instead of per
+/// frame.
+#[derive(Debug, Clone, Copy)]
+struct HostProtRun {
+    /// First frame, as a guest VA host-page aligned off its arena base.
+    start: u64,
+    /// One past the last frame.
+    end: u64,
+    /// Guest base of the arena the run lives in; a run never spans two.
+    arena_base: u64,
+    /// `PROT_*` every frame of the run wants.
+    prot: i32,
+}
+
 impl super::GuestMemory {
     /// `VirtualProtect` — change protect on committed pages; returns previous protect
     /// of the first page (after validating the full range).
@@ -335,46 +352,114 @@ impl super::GuestMemory {
         // was ever tightened — otherwise an earlier VirtualProtect left the
         // host at R while the page map says writable.
         if self.span_all_committed_writable(address, end)
-            && self.backend.span_all_frames_default_rw(address, end)
+            && self
+                .backend
+                .span_all_frames_default_rw(address, end, host_ps_u64)
         {
             return Ok(());
         }
+        // The frames are walked once and their `mprotect`s coalesced: a span
+        // whose frames all want the same host protection — a 512 MiB heap
+        // tightened to R, a fresh commit widened to RW — is one call over the
+        // whole run instead of one call and one arena lock per 16 KiB frame.
+        // The host page size comes from the cached value in [`host_page_size`]:
+        // asking `sysconf` per frame was a real cost on that span.
+        let mut run: Option<HostProtRun> = None;
         let mut va = address;
         while va < end {
             let Some(arena_base) = self.backend.arena_guest_base_for_va(va) else {
                 // No arena covering this VA: no host mapping to follow.
+                self.flush_host_prot_run(run.take(), host_ps)?;
                 va = va.saturating_add(PAGE_SIZE);
                 continue;
             };
-            let off = va.saturating_sub(arena_base);
-            let frame_off = align_down(off, host_ps_u64);
+            // Frames are anchored at the arena's guest base, so host pointers
+            // stay host-page aligned (soft translate: `host + (va - base)`).
+            let frame_off = align_down(va.saturating_sub(arena_base), host_ps_u64);
             let frame_guest = arena_base.saturating_add(frame_off);
             let prot = self.host_prot_for_frame(frame_guest, host_ps_u64);
-            // What the OS is believed to have for this frame right now. `None` is
-            // the `mmap` default (RW), which is the only thing an absent cache
-            // entry can mean (see `MmapArena::host_prot`).
+            let frame_end = frame_guest.saturating_add(host_ps_u64);
+            run = match run {
+                // Extend only within one arena: a run must be expressible as a
+                // single `mprotect` over one mapping.
+                Some(current)
+                    if current.arena_base == arena_base
+                        && current.prot == prot
+                        && current.end == frame_guest =>
+                {
+                    Some(HostProtRun {
+                        end: frame_end,
+                        ..current
+                    })
+                }
+                _ => {
+                    self.flush_host_prot_run(run, host_ps)?;
+                    Some(HostProtRun {
+                        start: frame_guest,
+                        end: frame_end,
+                        arena_base,
+                        prot,
+                    })
+                }
+            };
+            if frame_end <= va {
+                va = va.saturating_add(PAGE_SIZE);
+            } else {
+                va = frame_end;
+            }
+        }
+        self.flush_host_prot_run(run, host_ps)
+    }
+
+    /// Apply one coalesced run of host frames that want the same protection.
+    ///
+    /// Only one direction is fatal, and it is decided per frame even though the
+    /// call is per run: a frame that **must be writable** and is not, when the
+    /// `mprotect` that would have widened it failed. `write` stores through the
+    /// host mapping, so such a frame turns a guest store into a SIGBUS — the
+    /// guest was told "writable" and the OS disagrees, which is exactly the
+    /// failure this exists to prevent, so the protection change it belongs to is
+    /// refused instead. A failed tighten only loses defense-in-depth: SPC still
+    /// denies the guest.
+    fn flush_host_prot_run(
+        &mut self,
+        run: Option<HostProtRun>,
+        host_ps: usize,
+    ) -> Result<(), crate::CpuError> {
+        let Some(run) = run else {
+            return Ok(());
+        };
+        let Ok(len) = usize::try_from(run.end.saturating_sub(run.start)) else {
+            return Ok(());
+        };
+        if self
+            .backend
+            .mprotect_guest_range(run.start, len, run.prot, host_ps)
+            .is_ok()
+            || run.prot & HOST_PROT_WRITE == 0
+        {
+            return Ok(());
+        }
+        // A failed widening: the per-frame answer decides fatality, and a
+        // failure is rare enough that the per-frame lookups cost nothing.
+        let host_ps_u64 = u64::try_from(host_ps).unwrap_or(PAGE_SIZE);
+        let mut frame = run.start;
+        while frame < run.end {
             let already_writable = self
                 .backend
-                .frame_host_prot(frame_guest)
+                .frame_host_prot(frame)
                 .is_none_or(|current| current & HOST_PROT_WRITE != 0);
-            if self
-                .backend
-                .mprotect_guest_range(frame_guest, host_ps, prot)
-                .is_err()
-                && prot & HOST_PROT_WRITE != 0
-                && !already_writable
-            {
+            if !already_writable {
                 return Err(va_error(
                     ERROR_INVALID_ADDRESS,
                     "host mprotect cannot make a writable guest page writable",
                 ));
             }
-            let next = frame_guest.saturating_add(host_ps_u64);
-            if next <= va {
-                va = va.saturating_add(PAGE_SIZE);
-            } else {
-                va = next;
+            let next = frame.saturating_add(host_ps_u64);
+            if next <= frame {
+                break;
             }
+            frame = next;
         }
         Ok(())
     }
@@ -800,7 +885,9 @@ impl super::GuestMemory {
             }
             let base = self
                 .vad
-                .find_free_region(rounded, &|page| self.pages.lookup(page).is_some())
+                .find_free_region(rounded, &|start_page, end_page| {
+                    self.pages.first_run_in(start_page, end_page)
+                })
                 .ok_or_else(|| va_error(ERROR_NOT_ENOUGH_MEMORY, "no free guest VA for reserve"))?;
             return Ok((base, rounded));
         }

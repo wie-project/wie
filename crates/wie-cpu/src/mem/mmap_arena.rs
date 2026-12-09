@@ -53,8 +53,9 @@ impl MmapArenaBackend {
     /// True when every host frame in `[address, end)` is at the mmap default
     /// (RW) per the per-frame host-prot cache. Pure lookups, no syscalls.
     #[must_use]
-    pub(super) fn span_all_frames_default_rw(&self, address: u64, end: u64) -> bool {
-        self.arenas.span_all_frames_default_rw(address, end)
+    pub(super) fn span_all_frames_default_rw(&self, address: u64, end: u64, host_ps: u64) -> bool {
+        self.arenas
+            .span_all_frames_default_rw(address, end, host_ps)
     }
 
     /// Last host protection applied to the frame starting at `frame_guest`;
@@ -85,8 +86,10 @@ impl MmapArenaBackend {
         address: u64,
         size: usize,
         prot: i32,
+        host_ps: usize,
     ) -> Result<(), ()> {
-        self.arenas.mprotect_guest_range(address, size, prot)
+        self.arenas
+            .mprotect_guest_range(address, size, prot, host_ps)
     }
 }
 

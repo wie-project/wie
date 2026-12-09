@@ -233,6 +233,31 @@ impl PageMap {
             .map(|(&k, _)| k)
     }
 
+    /// First stored run overlapping `[start_page, end_page)`, as its half-open
+    /// page range.
+    ///
+    /// Exists for the free-VA scan: handed a candidate span, it answers "busy,
+    /// and here is how far the blockage reaches" in one tree lookup per
+    /// reservation instead of one `lookup` per page. A 1 GiB reservation probe
+    /// was 262 144 lookups that found nothing, and the scan paid that for every
+    /// 64 KiB step it tried.
+    #[must_use]
+    pub fn first_run_in(&self, start_page: u64, end_page: u64) -> Option<(u64, u64)> {
+        if start_page >= end_page {
+            return None;
+        }
+        let runs = self.read_runs();
+        // The run starting at or before `start_page` may reach into the span.
+        if let Some((_, run)) = runs.range(..=start_page).next_back()
+            && run.end_page > start_page
+        {
+            return Some((run.start_page, run.end_page));
+        }
+        runs.range(start_page..end_page)
+            .next()
+            .map(|(_, run)| (run.start_page, run.end_page))
+    }
+
     /// Cache a successful lookup for subsequent adjacent accesses.
     fn fill_cache(&self, run: PageRun) {
         let packed = pack_cache(run);

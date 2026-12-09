@@ -21,7 +21,7 @@
 //! it fills, rather than evicting.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
 use ahash::AHashMap;
@@ -63,6 +63,15 @@ pub struct VmCpu {
     iced: IcedCpu,
     /// Guest address → `(first word of its translation, instructions)`.
     translated: AHashMap<u64, (usize, usize)>,
+    /// The same guest addresses, sorted, so a range drop is a tree range
+    /// instead of one pass over every translation the cache holds.
+    ///
+    /// A `VirtualProtect` that takes execute away and a page-sized
+    /// `FlushInstructionCache` both name a range; filtering `translated`'s keys
+    /// made that O(cache), and a guest that patches one page per loop paid it
+    /// every iteration. Kept strictly in sync with `translated`: every insert,
+    /// recycle, and clear touches both.
+    translated_ips: BTreeSet<u64>,
     /// Per-segment `(cache word, guest address)` sorted by word: the way back
     /// from a faulting host instruction to the guest one, without BTree node
     /// allocations.
@@ -217,18 +226,19 @@ fn lock_wr(mem: &RwLock<GuestMemory>) -> std::sync::RwLockWriteGuard<'_, GuestMe
 /// the next lookup re-reads the guest's bytes and translates again.
 fn drop_translations(
     translated: &mut AHashMap<u64, (usize, usize)>,
+    ips: &mut BTreeSet<u64>,
     origins: &mut [Vec<(usize, u64)>],
     segment: &mut [Vec<u64>],
     start: u64,
     end: u64,
 ) -> Vec<u64> {
-    let dropped: Vec<u64> = translated
-        .keys()
-        .copied()
-        .filter(|ip| (start..end).contains(ip))
-        .collect();
+    // The sorted index is the whole point: the range is found in `log n` and
+    // only what it names is touched, where filtering the map's keys walked every
+    // translation in the cache on every page flush.
+    let dropped: Vec<u64> = ips.range(start..end).copied().collect();
     for &ip in &dropped {
         translated.remove(&ip);
+        ips.remove(&ip);
     }
     // An instruction that emits no words leaves its address on the word the
     // next one owns, so only origins whose owning address is in `[start, end)`
@@ -342,6 +352,7 @@ impl VmCpu {
             iced: IcedCpu::new_standalone_with_mem(Arc::clone(&mem)),
             mem,
             translated: AHashMap::new(),
+            translated_ips: BTreeSet::new(),
             origins: vec![Vec::new(); segments],
             cross_targets: vec![Vec::new(); segments],
             patch_sites: AHashMap::new(),
@@ -573,6 +584,7 @@ impl VmCpu {
             );
         }
         self.translated.clear();
+        self.translated_ips.clear();
         for list in &mut self.origins {
             list.clear();
         }
@@ -614,6 +626,7 @@ impl VmCpu {
         }
         for ip in recycled {
             self.translated.remove(&ip);
+            self.translated_ips.remove(&ip);
             self.vm.set_table_slot(table_slot(ip), u64::MAX, 0);
         }
         // If any surviving segment holds a direct branch into a target we just
@@ -704,6 +717,7 @@ impl VmCpu {
         }
         let dropped = drop_translations(
             &mut self.translated,
+            &mut self.translated_ips,
             &mut self.origins,
             &mut self.segment,
             addr,
@@ -862,6 +876,7 @@ impl VmCpu {
             smallvec::SmallVec::with_capacity(len);
         for (ip, word) in unit.entries {
             self.translated.insert(ip, (word, len));
+            self.translated_ips.insert(ip);
             self.segment[seg_idx].push(ip);
             unit_origins.push((word, ip));
             if let Some(sites) = self.patch_sites.remove(&ip) {
@@ -1990,21 +2005,24 @@ mod tests {
     use super::*;
 
     type Translated = AHashMap<u64, (usize, usize)>;
+    type Ips = BTreeSet<u64>;
     type Origins = Vec<Vec<(usize, u64)>>;
 
     /// `units` translated, two words each, alternating between two segments —
     /// the shape `host_address` builds.
-    fn fixture(units: &[u64]) -> (Translated, Origins, Vec<Vec<u64>>) {
+    fn fixture(units: &[u64]) -> (Translated, Ips, Origins, Vec<Vec<u64>>) {
         let mut translated = Translated::new();
+        let mut ips = Ips::new();
         let mut origins = vec![Vec::new(), Vec::new()];
         let mut segment = vec![Vec::new(), Vec::new()];
         for (index, &ip) in units.iter().enumerate() {
             let word = index * 2;
             translated.insert(ip, (word, 1));
+            ips.insert(ip);
             origins[index % 2].push((word, ip));
             segment[index % 2].push(ip);
         }
-        (translated, origins, segment)
+        (translated, ips, origins, segment)
     }
 
     fn origin_at(origins: &Origins, word: usize) -> Option<u64> {
@@ -2019,12 +2037,23 @@ mod tests {
     /// gone, and everything outside it still translates for free.
     #[test]
     fn dropping_a_range_keeps_what_is_outside_it() {
-        let (mut translated, mut origins, mut segment) = fixture(&[0x1000, 0x1010, 0x1020, 0x2000]);
-        let mut dropped =
-            drop_translations(&mut translated, &mut origins, &mut segment, 0x1010, 0x1030);
+        let (mut translated, mut ips, mut origins, mut segment) =
+            fixture(&[0x1000, 0x1010, 0x1020, 0x2000]);
+        let mut dropped = drop_translations(
+            &mut translated,
+            &mut ips,
+            &mut origins,
+            &mut segment,
+            0x1010,
+            0x1030,
+        );
         dropped.sort_unstable();
         assert_eq!(dropped, [0x1010, 0x1020]);
         assert_eq!(translated.len(), 2);
+        // The range index is a mirror of the map, not a hint: a stale address
+        // left in it would make a later drop remove nothing and report a
+        // translation that is gone.
+        assert_eq!(ips.iter().copied().collect::<Vec<u64>>(), [0x1000, 0x2000]);
         assert!(translated.contains_key(&0x1000));
         assert!(translated.contains_key(&0x2000));
         // The words themselves stay in the cache, so their `origins` entries are
@@ -2046,14 +2075,79 @@ mod tests {
         let mut translated = Translated::new();
         translated.insert(0x1000, (0, 2));
         translated.insert(0x1001, (0, 1));
+        let mut ips = Ips::from([0x1000, 0x1001]);
         let mut origins = vec![vec![(0, 0x1001)]];
         let mut segment = vec![vec![0x1000, 0x1001]];
-        let dropped =
-            drop_translations(&mut translated, &mut origins, &mut segment, 0x1000, 0x1001);
+        let dropped = drop_translations(
+            &mut translated,
+            &mut ips,
+            &mut origins,
+            &mut segment,
+            0x1000,
+            0x1001,
+        );
         // Half-open, so the address at `end` is not in the drop.
         assert_eq!(dropped, [0x1000]);
         assert_eq!(origin_at(&origins, 0), Some(0x1001));
         assert_eq!(segment, [vec![0x1001]]);
+        assert_eq!(ips.iter().copied().collect::<Vec<u64>>(), [0x1001]);
+    }
+
+    /// The sorted index must mirror the map through a drop that names nothing, a
+    /// drop that names everything, and a re-translation of a dropped address.
+    /// `evict` and `recycle` shift the same two containers, so a divergence here
+    /// is a translation that survives a flush — or a live one the index forgets,
+    /// which would leave its published lookup slot pointing at code the engine
+    /// still holds but no longer routes to.
+    #[test]
+    fn the_range_index_mirrors_the_map_through_drops_and_reinserts() {
+        let (mut translated, mut ips, mut origins, mut segment) =
+            fixture(&[0x1000, 0x1010, 0x1020, 0x2000]);
+        assert_eq!(ips.len(), translated.len());
+
+        // A drop that names nothing changes nothing.
+        let none = drop_translations(
+            &mut translated,
+            &mut ips,
+            &mut origins,
+            &mut segment,
+            0x5000,
+            0x6000,
+        );
+        assert!(none.is_empty());
+        assert_eq!(ips.len(), translated.len());
+
+        // Re-translating a dropped address puts it back in both, at its new word.
+        drop_translations(
+            &mut translated,
+            &mut ips,
+            &mut origins,
+            &mut segment,
+            0x1000,
+            0x1010,
+        );
+        translated.insert(0x1000, (8, 1));
+        ips.insert(0x1000);
+        assert_eq!(
+            ips.iter().copied().collect::<Vec<u64>>(),
+            [0x1000, 0x1010, 0x1020, 0x2000]
+        );
+
+        // A drop of everything leaves both empty, and the surviving lists with
+        // nothing to walk.
+        let all = drop_translations(
+            &mut translated,
+            &mut ips,
+            &mut origins,
+            &mut segment,
+            0,
+            u64::MAX,
+        );
+        assert_eq!(all.len(), 4);
+        assert!(translated.is_empty());
+        assert!(ips.is_empty());
+        assert!(origins.iter().all(Vec::is_empty));
+        assert!(segment.iter().all(Vec::is_empty));
     }
 
     /// A `MEM_DECOMMIT` names pages, and a range that ends inside one takes it.

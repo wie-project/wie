@@ -1260,3 +1260,142 @@ fn a_peer_churn_of_another_region_never_faults_a_stable_access() {
         unmoved.first()
     );
 }
+
+/// The host page size the arena layer keys its per-frame cache by.
+fn host_frame_size() -> u64 {
+    u64::try_from(crate::mem::alloc::host_page_size()).expect("host page size")
+}
+
+/// `VirtualAlloc(MEM_RESERVE)` creates host storage for the whole span, so the
+/// protection sync visits every frame of it — and must leave them all at the
+/// `mmap` default. A reserved page is gated by SPC, never by the host mapping, so
+/// a frame cached as anything but RW would mean the sync tightened a page the
+/// guest is told is inaccessible while the emulator itself must still be able to
+/// write through it (`MEM_COMMIT` widens exactly that frame later).
+#[test]
+fn reserve_only_leaves_every_host_frame_at_the_mmap_default() {
+    let mut mem = GuestMemory::new();
+    let size = 0x4_0000_u64;
+    let base = mem
+        .virtual_alloc(
+            0,
+            usize::try_from(size).expect("size"),
+            MEM_RESERVE,
+            protect::PAGE_READWRITE,
+        )
+        .expect("reserve");
+    let host_ps = host_frame_size();
+    let mut frame = base;
+    while frame < base + size {
+        assert_eq!(
+            mem.backend.frame_host_prot(frame),
+            None,
+            "reserved frame {frame:#x} must stay at the mmap default"
+        );
+        frame += host_ps;
+    }
+}
+
+/// A sync over a span that is uniform at the host level must reach every frame of
+/// it, and one over a mix of protects must reach every frame too: coalescing runs
+/// may not skip a frame the per-frame form would have touched, and a frame that
+/// straddles a protection boundary must answer the union of needs (RW), never the
+/// tighter half.
+#[test]
+fn sync_host_protect_covers_every_frame_of_a_mixed_span() {
+    let mut mem = GuestMemory::new();
+    let size = 0x1_0000_usize; // 16 guest pages
+    let base = mem
+        .virtual_alloc(0, size, MEM_RESERVE | MEM_COMMIT, protect::PAGE_READWRITE)
+        .expect("alloc");
+    let host_ps = host_frame_size();
+    let pages_per_frame = host_ps / PAGE_SIZE;
+    let frames = u64::try_from(size).expect("size") / host_ps;
+
+    // Uniform: one run over the whole span.
+    mem.virtual_protect(base, size, protect::PAGE_READONLY)
+        .expect("whole span read-only");
+    for index in 0..frames {
+        assert_eq!(
+            mem.backend.frame_host_prot(base + index * host_ps),
+            Some(libc::PROT_READ),
+            "frame {index} of a uniformly read-only span"
+        );
+    }
+
+    // Mixed: the middle four guest pages back to RW, so the frames are R, RW, R.
+    mem.virtual_protect(
+        base + 4 * PAGE_SIZE,
+        usize::try_from(4 * PAGE_SIZE).expect("island"),
+        protect::PAGE_READWRITE,
+    )
+    .expect("rw island");
+    for index in 0..frames {
+        let first_page = index * pages_per_frame;
+        let last_page = first_page + pages_per_frame;
+        let outside_the_island = last_page <= 4 || first_page >= 8;
+        let expected = if outside_the_island {
+            libc::PROT_READ
+        } else {
+            libc::PROT_READ | libc::PROT_WRITE
+        };
+        assert_eq!(
+            mem.backend.frame_host_prot(base + index * host_ps),
+            Some(expected),
+            "frame {index} covers guest pages {first_page}..{last_page}"
+        );
+    }
+
+    // The widening is real, not just cached: the island stores through the host,
+    // the read-only half still denies the guest.
+    mem.write(base + 4 * PAGE_SIZE, &[0x5A; 8])
+        .expect("store into the read-write island");
+    assert!(
+        mem.write(base, &[1]).is_err(),
+        "the read-only half still denies the guest"
+    );
+}
+
+/// `MEM_DECOMMIT` must read back as zeros across the whole range, not only on the
+/// pages a 4 KiB-at-a-time writer reached first, while the bytes outside it keep
+/// their content. Both ends are deliberately misaligned against the host page, so
+/// the bulk memset has to cover partial frames at the edges.
+#[test]
+fn decommit_zeroes_the_whole_range_in_bulk() {
+    let mut mem = GuestMemory::new();
+    let size = 0x4_0000_u64;
+    let base = mem
+        .virtual_alloc(
+            0,
+            usize::try_from(size).expect("size"),
+            MEM_RESERVE | MEM_COMMIT,
+            protect::PAGE_READWRITE,
+        )
+        .expect("alloc");
+    mem.write(base, &[0xAB; 0x4_0000]).expect("seed");
+
+    let start = base + 0x1234;
+    let len = 0x2_0000_u64;
+    mem.virtual_free(start, usize::try_from(len).expect("len"), MEM_DECOMMIT)
+        .expect("decommit");
+
+    // The range is Reserved now, so the guest cannot read it back: go through the
+    // backend, which is the layer whose bytes are under test.
+    let mut buf = [0_u8; 16];
+    for probe in [0, PAGE_SIZE, len / 2, len - PAGE_SIZE] {
+        let va = start + probe;
+        mem.backend.read(va, &mut buf).expect("host read in range");
+        assert_eq!(buf, [0_u8; 16], "decommitted bytes at {va:#x}");
+    }
+    mem.backend
+        .read(base, &mut buf)
+        .expect("host read before the range");
+    assert_eq!(buf, [0xAB_u8; 16], "bytes before the range are untouched");
+    // `virtual_free` rounds the decommit out to whole guest pages, so the first
+    // byte that must survive past the range is the page-rounded end.
+    let after = align_up(start + len, PAGE_SIZE);
+    mem.backend
+        .read(after, &mut buf)
+        .expect("host read after the range");
+    assert_eq!(buf, [0xAB_u8; 16], "bytes after the range are untouched");
+}
