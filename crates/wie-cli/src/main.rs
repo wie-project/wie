@@ -44,10 +44,7 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use wie_cli::{
-        BottleCommand, Command, RunArgs, commands, reject_micro_only_flags, resolve_run_root,
-        run_entry,
-    };
+    use wie_cli::{Command, RunArgs, reject_micro_only_flags, run_entry};
 
     /// Parse `wie run app.exe <args>` and return the parsed `Command`.
     fn parse_run(args: &[&str]) -> Command {
@@ -57,15 +54,45 @@ mod tests {
     }
 
     #[test]
-    fn bottle_flag_parses_with_name() {
+    fn install_apps_and_uninstall_parse() {
         assert!(matches!(
-            parse_run(&["--bottle", "games"]),
-            Command::Run {
-                bottle: Some(ref name),
-                root: None,
-                ..
-            } if name.as_str() == "games"
+            Cli::try_parse_from([
+                "wie",
+                "install",
+                "/tmp/VSCodium",
+                "--name",
+                "vscodium",
+                "--exe",
+                "VSCodium.exe",
+                "--force",
+            ])
+            .expect("parse install")
+            .command,
+            Command::Install {
+                path,
+                name: Some(ref n),
+                exe: Some(ref e),
+                force: true,
+            } if path == std::path::Path::new("/tmp/VSCodium")
+                && n == "vscodium"
+                && e == "VSCodium.exe"
         ));
+        assert!(matches!(
+            Cli::try_parse_from(["wie", "apps"]).expect("parse apps").command,
+            Command::Apps
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["wie", "uninstall", "vscodium"])
+                .expect("parse uninstall")
+                .command,
+            Command::Uninstall { ref name } if name == "vscodium"
+        ));
+    }
+
+    #[test]
+    fn bottle_subcommand_and_flag_are_removed() {
+        assert!(Cli::try_parse_from(["wie", "bottle", "list"]).is_err());
+        assert!(Cli::try_parse_from(["wie", "run", "--bottle", "games", "app.exe"]).is_err());
     }
 
     /// `--app-dir` parses on the micro entry and reaches the run command
@@ -142,105 +169,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn bottle_and_root_conflict_at_parse() {
-        let err = Cli::try_parse_from([
-            "wie",
-            "run",
-            "app.exe",
-            "--bottle",
-            "games",
-            "--root",
-            "/tmp/bottle",
-        ])
-        .expect_err("--bottle and --root must conflict at parse time");
-        assert!(
-            err.to_string().contains("cannot be used with"),
-            "clap must report the conflict: {err}"
-        );
-    }
-
-    #[test]
-    fn bottle_combines_with_run_modes() {
-        // Console: `--bottle` is captured — the resolved root later threads
-        // into run_console_interactive (the `--root` flag itself stays
-        // rejected there).
-        assert!(matches!(
-            parse_run(&["--console", "--bottle", "games"]),
-            Command::Run {
-                args: RunArgs { console: true, .. },
-                bottle: Some(ref name),
-                root: None,
-                ..
-            } if name.as_str() == "games"
-        ));
-        // Screenshot mode.
-        assert!(matches!(
-            parse_run(&["--screenshot", "out.bmp", "--bottle", "games"]),
-            Command::Run {
-                args: RunArgs {
-                    screenshot: Some(ref out),
-                    ..
-                },
-                bottle: Some(ref name),
-                ..
-            } if out == std::path::Path::new("out.bmp") && name.as_str() == "games"
-        ));
-        // GUI mode.
-        assert!(matches!(
-            parse_run(&["--gui", "--bottle", "games"]),
-            Command::Run {
-                args: RunArgs { gui: true, .. },
-                bottle: Some(ref name),
-                ..
-            } if name.as_str() == "games"
-        ));
-    }
-
-    #[test]
-    fn resolve_run_root_conflict_and_passthrough() {
-        // Both flags set: rejected even on direct construction (clap blocks
-        // it at parse time; this guards tests and future callers).
-        let err = resolve_run_root(Some("games".to_owned()), Some(PathBuf::from("/tmp/r")))
-            .expect_err("--bottle and --root must be rejected together");
-        assert!(
-            err.to_string().contains("mutually exclusive"),
-            "error names the conflict: {err}"
-        );
-        // An explicit `--root` passes through unchanged.
-        let root = PathBuf::from("/tmp/r");
-        assert_eq!(
-            resolve_run_root(None, Some(root.clone())).expect("root passthrough"),
-            Some(root)
-        );
-        // Neither flag: `None`, leaving the `WIE_ROOT` env fallback in place.
-        assert_eq!(resolve_run_root(None, None).expect("no flags"), None);
-    }
-
-    #[test]
-    fn resolve_run_root_resolves_named_bottle() {
-        // Round-trip through the real named-bottle dispatcher: create,
-        // resolve `--bottle <name>` to the bottle's host root, then delete.
-        // A PID-unique name keeps parallel test runs disjoint.
-        let name = format!("run-root-{}", std::process::id());
-        commands::bottle(BottleCommand::Create { name: name.clone() }).expect("create bottle");
-        let root = resolve_run_root(Some(name.clone()), None)
-            .expect("resolve --bottle")
-            .expect("resolved root is present");
-        assert!(root.join("drive_c").is_dir(), "bottle root has drive_c");
-        commands::bottle(BottleCommand::Delete { name, yes: true }).expect("delete bottle");
-    }
-
-    #[test]
-    fn resolve_run_root_rejects_missing_bottle() {
-        let err = resolve_run_root(Some("no-such-bottle".to_owned()), None)
-            .expect_err("missing bottle must fail");
-        assert!(
-            err.to_string().contains("does not exist"),
-            "error names the missing bottle: {err}"
-        );
-    }
-
     /// The `run` help must document current behavior: no stale `gui` feature
     /// claim, and flag semantics matching what `main` actually enforces.
     #[test]
@@ -281,31 +209,13 @@ mod tests {
                 "input script documents the {step} step: {help}"
             );
         }
-        // Volume flags: env fallbacks, bottle exclusivity, mode scoping.
-        assert!(
-            help.contains("WIE_ROOT"),
-            "documents the WIE_ROOT env: {help}"
-        );
         assert!(
             help.contains("WIE_DRIVE_D"),
             "documents the WIE_DRIVE_D env: {help}"
         );
         assert!(
-            help.contains("mutually exclusive"),
-            "documents the root/bottle conflict: {help}"
-        );
-        // Explicit application-directory staging and the exe-only default.
-        assert!(
-            help.contains("--app-dir"),
-            "documents the --app-dir flag: {help}"
-        );
-        assert!(
-            help.contains("complete host folder"),
-            "documents --app-dir folder staging: {help}"
-        );
-        assert!(
-            help.contains("instead of just the executable"),
-            "documents the exe-only default: {help}"
+            !help.contains("--bottle"),
+            "multi-bottle flag is removed from help: {help}"
         );
         // Guest argv after `--`.
         assert!(
@@ -332,51 +242,12 @@ mod tests {
         ));
     }
 
-    /// The named-bottle shape: `--bottle <name>` names the bottle while
-    /// everything after `--` is guest argv verbatim (the
-    /// `run --bottle games app.exe -- -n 3` contract).
-    #[test]
-    fn named_bottle_guest_args_parse() {
-        assert!(matches!(
-            parse_run(&["--bottle", "games", "--", "-n", "3", r"C:\DOOM2.WAD"]),
-            Command::Run {
-                bottle: Some(ref name),
-                guest_args,
-                ..
-            } if name.as_str() == "games"
-                && guest_args == ["-n", "3", r"C:\DOOM2.WAD"]
-        ));
-        // The `bottle run <name> <exe> -- <args>` shape parses the same way.
-        assert!(matches!(
-            Cli::try_parse_from([
-                "wie",
-                "bottle",
-                "run",
-                "doomretro",
-                "doomretro.exe",
-                "--",
-                r"C:\DOOM2.WAD",
-            ])
-            .expect("bottle run argv parses")
-            .command,
-            Command::Bottle {
-                command: BottleCommand::Run { name, exe, guest_args, .. },
-            } if name == "doomretro"
-                && exe == "doomretro.exe"
-                && guest_args == [r"C:\DOOM2.WAD"]
-        ));
-    }
-
     /// `--screenshot` with guest argv after `--` parses: the path becomes the
-    /// screenshot output while the hyphens stay guest argv (`-iwad` etc.), so a
-    /// headless screenshot can drive apps that need argv (e.g. Doom Retro's
-    /// IWAD selection).
+    /// screenshot output while the hyphens stay guest argv (`-iwad` etc.).
     #[test]
     fn screenshot_with_guest_args_parse() {
         assert!(matches!(
             parse_run(&[
-                "--bottle",
-                "doomretro",
                 "--screenshot",
                 "/tmp/doom.bmp",
                 "--",
@@ -388,119 +259,10 @@ mod tests {
                     screenshot: Some(ref out),
                     ..
                 },
-                bottle: Some(ref name),
                 guest_args,
                 ..
-            } if name.as_str() == "doomretro"
-                && out == std::path::Path::new("/tmp/doom.bmp")
+            } if out == std::path::Path::new("/tmp/doom.bmp")
                 && guest_args == ["-iwad", "freedoom1.wad"]
-        ));
-    }
-
-    /// Parse `wie bottle run <name> <exe> <args>` and return the parsed
-    /// `BottleCommand`.
-    fn parse_bottle_run(name: &str, exe: &str, args: &[&str]) -> BottleCommand {
-        let mut argv = vec!["wie", "bottle", "run", name, exe];
-        argv.extend_from_slice(args);
-        match Cli::try_parse_from(argv)
-            .expect("parse bottle run argv")
-            .command
-        {
-            Command::Bottle { command } => command,
-            other => panic!("expected BottleCommand, got {other:?}"),
-        }
-    }
-
-    /// `bottle run` parses every mode flag as a flag, not as guest argv. The
-    /// old bug swallowed `--gui` and friends into `guest_args`; the shape
-    /// must now mirror `run --bottle` exactly.
-    #[test]
-    fn bottle_run_parses_mode_flags_as_flags() {
-        assert!(matches!(
-            parse_bottle_run(
-                "doom",
-                "doom.exe",
-                &["--gui", "--app-dir", "/tmp/MyApp", "--max-api", "500", "--", "-n", "3"],
-            ),
-            BottleCommand::Run {
-                args: RunArgs {
-                    gui: true,
-                    app_dir: Some(ref dir),
-                    max_api: Some(500),
-                    ..
-                },
-                guest_args,
-                ..
-            } if dir == std::path::Path::new("/tmp/MyApp")
-                && guest_args == ["-n", "3"]
-        ));
-    }
-
-    /// `bottle run <name> <exe> --gui` must NOT swallow `--gui` into
-    /// `guest_args` (the original bug), and parses as the GUI mode.
-    #[test]
-    fn bottle_run_gui_flag_is_not_a_guest_arg() {
-        assert!(matches!(
-            parse_bottle_run("doom", "doom.exe", &["--gui"]),
-            BottleCommand::Run {
-                args: RunArgs { gui: true, .. },
-                guest_args,
-                ..
-            } if guest_args.is_empty()
-        ));
-    }
-
-    /// The remaining mode flags parse on `bottle run` like `run --bottle`.
-    #[test]
-    fn bottle_run_parses_persistent_screenshot_expect_code() {
-        assert!(matches!(
-            parse_bottle_run("doom", "doom.exe", &["--persistent", "--max-api", "1000"]),
-            BottleCommand::Run {
-                args: RunArgs {
-                    persistent: true,
-                    max_api: Some(1000),
-                    ..
-                },
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse_bottle_run("doom", "doom.exe", &["--screenshot", "out.bmp"]),
-            BottleCommand::Run {
-                args: RunArgs {
-                    screenshot: Some(ref out),
-                    ..
-                },
-                ..
-            } if out == std::path::Path::new("out.bmp")
-        ));
-        assert!(matches!(
-            parse_bottle_run("doom", "doom.exe", &["--expect-code", "7"]),
-            BottleCommand::Run {
-                args: RunArgs { expect_code: 7, .. },
-                ..
-            }
-        ));
-    }
-
-    /// `bottle run <name> <exe>` with no mode flag is the micro default — the
-    /// exact behavior preserved from before the shared dispatch refactor.
-    #[test]
-    fn bottle_run_default_is_micro() {
-        assert!(matches!(
-            parse_bottle_run("doom", "doom.exe", &[]),
-            BottleCommand::Run {
-                args: RunArgs {
-                    gui: false,
-                    console: false,
-                    persistent: false,
-                    screenshot: None,
-                    max_api: None,
-                    expect_code: 0,
-                    ..
-                },
-                ..
-            }
         ));
     }
 

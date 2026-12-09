@@ -107,11 +107,25 @@ pub fn stage_run_source(
             guest_current_directory: None,
         });
     };
-    if is_under(host_path, &root.join("drive_c"))
-        || volumes
-            .drive_d_root
-            .as_deref()
-            .is_some_and(|d| is_under(host_path, d))
+    let drive_c = root.join("drive_c");
+    if is_under(host_path, &drive_c) {
+        // An installed app in a subdirectory of `drive_c` (e.g.
+        // `C:\Program Files\vscodium\VSCodium.exe`) starts with its own folder
+        // as cwd so relative resources resolve like a normal Windows launch.
+        // An exe sitting directly at `drive_c/` keeps the loader default (`C:\`).
+        let guest_current_directory = host_path
+            .parent()
+            .filter(|parent| *parent != drive_c)
+            .and_then(|parent| host_path_to_guest(volumes, parent));
+        return Ok(StagedRunSource {
+            run_path: host_path.to_path_buf(),
+            guest_current_directory,
+        });
+    }
+    if volumes
+        .drive_d_root
+        .as_deref()
+        .is_some_and(|d| is_under(host_path, d))
     {
         return Ok(StagedRunSource {
             run_path: host_path.to_path_buf(),
