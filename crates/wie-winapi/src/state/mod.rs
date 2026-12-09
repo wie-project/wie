@@ -21,6 +21,7 @@ use crate::pthread;
 use crate::seh;
 use crate::sync_obj::SyncState;
 use crate::thread::{GuestThread, ThreadState};
+use crate::user32::dde::DdeState;
 use crate::user32::dragdrop::DragDropState;
 
 mod d3d9;
@@ -238,6 +239,9 @@ pub enum DllId {
     Services,
     /// Simple MAPI sessions and the composed `mailto:` URLs (`mapi32.dll`).
     Mapi,
+    /// DDEML instance, string/data handles and conversations (`user32.dll`
+    /// `Dde*` surface — `mshtml`/`ieframe`/`hhctrl` import it at load time).
+    Dde,
 }
 
 impl DllId {
@@ -330,6 +334,7 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Ipc => (41, "ipc"),
         DllId::Services => (42, "services"),
         DllId::Mapi => (43, "mapi32"),
+        DllId::Dde => (44, "dde"),
     }
 }
 
@@ -791,6 +796,11 @@ impl WinApiState {
     pub fn clipboard(&mut self) -> &mut ClipboardState {
         self.dll_states
             .get_or_init::<ClipboardState>(DllId::Clipboard)
+    }
+
+    /// Mutable access to the DDEML handle tables (`user32.dll` `Dde*`).
+    pub fn dde(&mut self) -> &mut DdeState {
+        self.dll_states.get_or_init::<DdeState>(DllId::Dde)
     }
 
     /// Mutable access to the registry hive state (values + persistence).
