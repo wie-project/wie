@@ -323,7 +323,7 @@ const MODE_SCALING: u64 = 24;
 /// `DXGI_FORMAT_UNKNOWN` — the guest asked for "whatever you support".
 const FORMAT_UNKNOWN: u32 = 0;
 /// `DXGI_FORMAT_R8G8B8A8_UNORM` — the one format WIE's render path produces.
-const FORMAT_R8G8B8A8_UNORM: u32 = 28;
+pub(crate) const FORMAT_R8G8B8A8_UNORM: u32 = 28;
 /// Every format this module hands out is 32 bpp.
 const BYTES_PER_PIXEL: u32 = 4;
 /// `DXGI_USAGE_RENDER_TARGET_OUTPUT`.
@@ -441,6 +441,13 @@ pub struct SurfaceRecord {
     pub format: u32,
     /// Guest VA of the coherent block `Map` allocated; 0 until the first map.
     pub bits: u64,
+    /// The swap chain this surface is a back buffer of, or 0 for a surface that
+    /// never came from one. A Direct2D target created over the surface presents
+    /// its frame through this chain.
+    pub chain: u64,
+    /// Which of the chain's back buffers this is — the rotation slot that holds
+    /// the frame a `Present` after a draw into this buffer publishes.
+    pub buffer: u32,
 }
 
 impl SurfaceRecord {
@@ -499,6 +506,18 @@ impl DxgiState {
         }
         left
     }
+
+    /// The `IDXGISurface` record for `object`, if it is one.
+    pub(crate) fn surface(&self, object: u64) -> Option<SurfaceRecord> {
+        self.surfaces.get(&object).copied()
+    }
+
+    /// Record a surface directly. Only the fixtures use this: a guest reaches a
+    /// surface through `GetBuffer` or a texture's `QueryInterface`.
+    #[cfg(test)]
+    pub(crate) fn insert_surface(&mut self, object: u64, record: SurfaceRecord) {
+        self.surfaces.insert(object, record);
+    }
 }
 
 crate::soft_dispatch::soft_exports! {
@@ -542,6 +561,13 @@ fn read_iid(ctx: &mut HandlerContext<'_>, address: u64) -> Result<[u8; 16]> {
 /// COM object answers).
 fn iid_accepted(family: &[[u8; 16]], iid: &[u8; 16]) -> bool {
     *iid == IID_IUNKNOWN || family.contains(iid)
+}
+
+/// Whether `iid` names `IDXGISurface` or `IDXGISurface1` — the query a swap
+/// chain back buffer's `ID3D11Texture2D` answers with a surface over the same
+/// buffer, which is how a Direct2D target reaches a D3D11 frame.
+pub(crate) fn wants_surface_interface(iid: &[u8; 16]) -> bool {
+    *iid == IID_IDXGI_SURFACE || *iid == IID_IDXGI_SURFACE1
 }
 
 /// Allocate a host COM object for `iface` and referee it, or `None` when the
@@ -1503,6 +1529,38 @@ fn publish_swap_chain_frame(
 
 // ── IDXGISwapChain ─────────────────────────────────────────────────────────
 
+/// Allocate the `IDXGISurface` guest COM object for buffer `buffer` of `chain`.
+///
+/// The record carries the chain and the buffer index, which is the link a
+/// Direct2D target created over the surface follows to the render target that
+/// holds the frame `Present` publishes.
+///
+/// `Ok(None)` when the chain is gone or the guest heap refused the object.
+pub(crate) fn create_backbuffer_surface(
+    ctx: &mut HandlerContext<'_>,
+    chain: u64,
+    buffer: u32,
+) -> Result<Option<u64>> {
+    let Some(record) = ctx.state.dxgi().swap_chains.get(&chain).copied() else {
+        return Ok(None);
+    };
+    let Some(surface) = alloc_object(ctx, HostComIface::DxgiSurface, SURFACE_SLOTS)? else {
+        return Ok(None);
+    };
+    ctx.state.dxgi().surfaces.insert(
+        surface,
+        SurfaceRecord {
+            width: record.width,
+            height: record.height,
+            format: record.format,
+            bits: 0,
+            chain,
+            buffer,
+        },
+    );
+    Ok(Some(surface))
+}
+
 /// `IDXGISwapChain` / `IDXGISwapChain1` (29 slots).
 fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
@@ -1553,40 +1611,40 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
                 return ctx.finish(E_POINTER);
             }
             write_u64(&mut *ctx.engine, ppv, 0)?;
-            if riid != 0 && !iid_accepted(SURFACE_IIDS, &read_iid(ctx, riid)?) {
+            // A back buffer is two interfaces at once: the `IDXGISurface` every
+            // buffer has, and the `ID3D11Texture2D` a D3D11 guest pairs with
+            // it. Any other IID is refused here, before either is allocated.
+            let wanted = if riid == 0 {
+                None
+            } else {
+                Some(read_iid(ctx, riid)?)
+            };
+            let wants_texture = wanted == Some(IID_ID3D11_TEXTURE2D);
+            if let Some(iid) = wanted
+                && !wants_texture
+                && !iid_accepted(SURFACE_IIDS, &iid)
+            {
                 return ctx.finish(E_NOINTERFACE);
             }
-            let Some(chain) = ctx
+            let serves = ctx
                 .state
                 .dxgi()
                 .swap_chains
                 .get(&this)
-                .copied()
-                .filter(|chain| index < chain.buffer_count)
-            else {
+                .is_some_and(|chain| index < chain.buffer_count);
+            if !serves {
                 return ctx.finish(DXGI_ERROR_INVALID_CALL);
-            };
+            }
             // A guest that asked for an `ID3D11Texture2D` gets the real thing:
             // a texture whose texels are the chain's render target, which is
             // what makes `CreateRenderTargetView` + `Draw` + `Present` one path.
-            if riid != 0 && read_iid(ctx, riid)? == IID_ID3D11_TEXTURE2D {
+            if wants_texture {
                 let Some(target) = ensure_target(ctx.state, this) else {
                     return ctx.finish(DXGI_ERROR_INVALID_CALL);
                 };
-                return crate::d3d11::create_backbuffer_texture(ctx, index, target, ppv);
+                return crate::d3d11::create_backbuffer_texture(ctx, this, index, target, ppv);
             }
-            let surface = alloc_object(ctx, HostComIface::DxgiSurface, SURFACE_SLOTS)?;
-            if let Some(surface) = surface {
-                ctx.state.dxgi().surfaces.insert(
-                    surface,
-                    SurfaceRecord {
-                        width: chain.width,
-                        height: chain.height,
-                        format: chain.format,
-                        bits: 0,
-                    },
-                );
-            }
+            let surface = create_backbuffer_surface(ctx, this, index)?;
             hand_out_object(ctx, surface, ppv)
         }
         // 10: SetFullscreenState(this, Fullscreen, pTarget)
@@ -2787,6 +2845,175 @@ mod tests {
                 &[]
             ),
             S_OK
+        );
+    }
+
+    /// Dispatch a `d2d1.dll` slot with `args` in the integer registers, the way
+    /// a guest reaches a Direct2D target it made over a DXGI surface.
+    fn call_d2d(engine: &mut IcedCpu, state: &mut WinApiState, name: &str, args: &[u64]) -> u64 {
+        let register = |index: usize| args.get(index).copied().unwrap_or(0);
+        engine.write_rcx(register(0)).expect("write rcx");
+        engine.write_rdx(register(1)).expect("write rdx");
+        engine.write_r8(register(2)).expect("write r8");
+        engine.write_r9(register(3)).expect("write r9");
+        engine.write_rsp(STACK_TOP).expect("reset rsp");
+        engine
+            .mem_write(STACK_TOP, &0_u64.to_le_bytes())
+            .expect("write return address");
+        crate::d2d1::dispatch_d2d1(
+            &mut HandlerContext::new(engine, test_environment(), state),
+            name,
+        )
+        .expect("dispatch")
+        .expect("handler")
+        .return_value
+    }
+
+    /// Dispatch a `d3d11.dll` slot — the texture's `QueryInterface`, which no
+    /// DXGI name reaches.
+    fn call_d3d11(engine: &mut IcedCpu, state: &mut WinApiState, name: &str, args: &[u64]) -> u64 {
+        let register = |index: usize| args.get(index).copied().unwrap_or(0);
+        engine.write_rcx(register(0)).expect("write rcx");
+        engine.write_rdx(register(1)).expect("write rdx");
+        engine.write_r8(register(2)).expect("write r8");
+        engine.write_r9(register(3)).expect("write r9");
+        engine.write_rsp(STACK_TOP).expect("reset rsp");
+        engine
+            .mem_write(STACK_TOP, &0_u64.to_le_bytes())
+            .expect("write return address");
+        crate::d3d11::dispatch_d3d11(
+            &mut HandlerContext::new(engine, test_environment(), state),
+            name,
+        )
+        .expect("dispatch")
+        .expect("handler")
+        .return_value
+    }
+
+    /// The colour of one texel of a target's newest frame, as `0xRRGGBB`.
+    fn presented_pixel(target: &crate::gpu::RenderTarget, x: usize, y: usize) -> Option<u32> {
+        let pixels = target.readback()?;
+        let width = usize::try_from(target.width()).ok()?;
+        pixels.get(y.checked_mul(width)?.checked_add(x)?).copied()
+    }
+
+    #[test]
+    fn a_backbuffer_texture_answers_query_interface_for_idxgisurface() {
+        if crate::gpu::shared_gpu().is_none() {
+            // Without a Metal device `GetBuffer` has no target to build the
+            // texture over, and there is no texture to query.
+            return;
+        }
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let chain = open_swap_chain(&mut engine, &mut state);
+
+        engine
+            .mem_write(SCRATCH + 0x300, &IID_ID3D11_TEXTURE2D)
+            .expect("write IID_ID3D11Texture2D");
+        let status = call(
+            &mut engine,
+            &mut state,
+            "IDXGISwapChain::Slot009",
+            &[chain, 0, SCRATCH + 0x300, SCRATCH + 0x78],
+        );
+        assert_eq!(status, S_OK, "GetBuffer(ID3D11Texture2D) must succeed");
+        let texture = read_u64_at(&mut engine, SCRATCH + 0x78);
+        assert_ne!(texture, 0);
+
+        let name = format!("ID3D11_{:04X}::Slot000", crate::d3d11::IFACE_TEXTURE_2D);
+        engine
+            .mem_write(SCRATCH + 0x320, &IID_IDXGI_SURFACE)
+            .expect("write IID_IDXGISurface");
+        let status = call_d3d11(
+            &mut engine,
+            &mut state,
+            &name,
+            &[texture, SCRATCH + 0x320, SCRATCH + 0x340],
+        );
+        assert_eq!(status, S_OK, "a back buffer texture is a DXGI surface");
+        let surface = read_u64_at(&mut engine, SCRATCH + 0x340);
+        let record = state.dxgi().surface(surface).expect("a surface record");
+        assert_eq!((record.width, record.height), (64, 64));
+        assert_eq!(record.chain, chain, "the surface is the chain's own");
+        assert_eq!(record.buffer, 0, "and buffer 0's");
+    }
+
+    #[test]
+    fn a_direct2d_target_over_a_backbuffer_surface_reaches_the_chain() {
+        if crate::gpu::shared_gpu().is_none() {
+            return;
+        }
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let chain = open_swap_chain(&mut engine, &mut state);
+
+        // The real-app path: GetBuffer asks for the texture, the texture answers
+        // `IDXGISurface`, and Direct2D draws into that surface.
+        engine
+            .mem_write(SCRATCH + 0x300, &IID_ID3D11_TEXTURE2D)
+            .expect("write IID_ID3D11Texture2D");
+        call(
+            &mut engine,
+            &mut state,
+            "IDXGISwapChain::Slot009",
+            &[chain, 0, SCRATCH + 0x300, SCRATCH + 0x78],
+        );
+        let texture = read_u64_at(&mut engine, SCRATCH + 0x78);
+        let name = format!("ID3D11_{:04X}::Slot000", crate::d3d11::IFACE_TEXTURE_2D);
+        engine
+            .mem_write(SCRATCH + 0x320, &IID_IDXGI_SURFACE)
+            .expect("write IID_IDXGISurface");
+        call_d3d11(
+            &mut engine,
+            &mut state,
+            &name,
+            &[texture, SCRATCH + 0x320, SCRATCH + 0x340],
+        );
+        let surface = read_u64_at(&mut engine, SCRATCH + 0x340);
+        assert_ne!(surface, 0, "the texture answers IDXGISurface");
+
+        let factory_slot = format!("ID2D1_{:04X}::Slot015", crate::d2d1::IFACE_FACTORY);
+        let status = call_d2d(
+            &mut engine,
+            &mut state,
+            &factory_slot,
+            &[0xD2D, surface, 0, SCRATCH + 0x360],
+        );
+        assert_eq!(status, S_OK, "CreateDxgiSurfaceRenderTarget must succeed");
+        let target = read_u64_at(&mut engine, SCRATCH + 0x360);
+        assert_ne!(target, 0);
+
+        // Clear it to opaque red, which is the whole frame.
+        let target_slot = |slot: u8| {
+            format!(
+                "ID2D1_{:04X}::Slot{slot:03}",
+                crate::d2d1::IFACE_DXGI_SURFACE_RENDER_TARGET
+            )
+        };
+        call_d2d(&mut engine, &mut state, &target_slot(48), &[target]);
+        let mut colour = [0_u8; 16];
+        for (index, value) in [1.0_f32, 0.0, 0.0, 1.0].iter().enumerate() {
+            colour[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        engine
+            .mem_write(SCRATCH + 0x380, &colour)
+            .expect("write D2D1_COLOR_F");
+        call_d2d(
+            &mut engine,
+            &mut state,
+            &target_slot(47),
+            &[target, SCRATCH + 0x380],
+        );
+        let status = call_d2d(&mut engine, &mut state, &target_slot(49), &[target]);
+        assert_eq!(status, S_OK, "EndDraw succeeds");
+
+        // The frame is in the chain's target, so the next `Present` publishes it.
+        let chain_target = ensure_target(&mut state, chain).expect("the chain's target");
+        assert_eq!(
+            presented_pixel(&chain_target, 32, 32),
+            Some(0x00FF_0000),
+            "the chain's back buffer holds what Direct2D drew"
         );
     }
 

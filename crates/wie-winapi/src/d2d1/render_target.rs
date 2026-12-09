@@ -24,6 +24,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use wie_cpu::CpuEngine;
 
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -37,13 +38,43 @@ use super::target_res::{
 use super::{
     D2DERR_WRONG_STATE, D2DObject, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
     IFACE_BITMAP_RENDER_TARGET, IFACE_DC_RENDER_TARGET, IFACE_DEVICE_CONTEXT,
-    IFACE_HWND_RENDER_TARGET, IFACE_RENDER_TARGET, Matrix, S_OK, f32_arg, matrix_arg, ptr_arg,
-    read_color, slots, u32_arg, write_f32s, write_matrix,
+    IFACE_DXGI_SURFACE_RENDER_TARGET, IFACE_HWND_RENDER_TARGET, IFACE_RENDER_TARGET, Matrix, S_OK,
+    f32_arg, matrix_arg, ptr_arg, read_color, slots, u32_arg, write_f32s, write_matrix,
 };
 use crate::guest_memory::write_u64;
 
 /// The DPI a DIP is one pixel at.
 pub(crate) const DIP_BASELINE_DPI: f32 = 96.0;
+
+/// `DXGI_FORMAT_R8G8B8A8_UNORM` — the other pixel layout a DXGI surface a
+/// guest renders into can have.
+const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+
+/// Whether Direct2D can draw into a surface of `format`: the two 8-bit
+/// premultiplied layouts `CreateDxgiSurfaceRenderTarget` accepts.
+#[must_use]
+pub(crate) fn drawable_surface_format(format: u32) -> bool {
+    matches!(
+        format,
+        super::brush::DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM
+    )
+}
+
+/// Where a DXGI-surface target's frame goes: the surface it was created over.
+///
+/// The mapped block and the pixel format are read off the live surface record at
+/// `EndDraw`, not captured here: a guest that `Map`s the surface after creating
+/// the target still gets its frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SurfaceLink {
+    /// The `IDXGISurface` object the target draws into.
+    pub(crate) surface: u64,
+    /// The swap chain the surface is a back buffer of, or 0 for a surface that
+    /// never came from one.
+    pub(crate) chain: u64,
+    /// Which of the chain's back buffers the surface is.
+    pub(crate) buffer: u32,
+}
 
 /// What a render target is bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +85,9 @@ pub(crate) enum TargetKind {
     Dc(u64),
     /// An offscreen bitmap target.
     Bitmap,
+    /// A target bound to a DXGI surface: `EndDraw` hands the frame back to the
+    /// surface's chain, which the next `Present` publishes.
+    DxgiSurface(SurfaceLink),
     /// A `ID2D1DeviceContext`, whose target `SetTarget` names.
     DeviceContext,
 }
@@ -128,6 +162,20 @@ impl RenderTargetRecord {
     #[must_use]
     pub(crate) fn dc(dpi_x: f32, dpi_y: f32) -> Self {
         Self::with(TargetKind::Dc(0), 0, 0, dpi_x, dpi_y).with_iface(IFACE_DC_RENDER_TARGET)
+    }
+
+    /// A render target over a DXGI surface, sized from the surface's own
+    /// description.
+    #[must_use]
+    pub(crate) fn dxgi_surface(
+        link: SurfaceLink,
+        width: u32,
+        height: u32,
+        dpi_x: f32,
+        dpi_y: f32,
+    ) -> Self {
+        Self::with(TargetKind::DxgiSurface(link), width, height, dpi_x, dpi_y)
+            .with_iface(IFACE_DXGI_SURFACE_RENDER_TARGET)
     }
 
     /// An offscreen bitmap render target.
@@ -848,10 +896,79 @@ fn end_draw(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResu
         .d2d1()
         .render_target(this)
         .map(|rt| (rt.kind, rt.width, rt.height, rt.pixel_snapshot()));
-    if let Some((TargetKind::Hwnd(hwnd), width, height, pixels)) = frame
-        && hwnd != 0
-    {
-        publish_hwnd(ctx.state, hwnd, width, height, &pixels);
+    if let Some((kind, width, height, pixels)) = frame {
+        match kind {
+            TargetKind::Hwnd(hwnd) if hwnd != 0 => {
+                publish_hwnd(ctx.state, hwnd, width, height, &pixels);
+            }
+            TargetKind::DxgiSurface(link) => {
+                publish_dxgi_surface(&mut *ctx.engine, ctx.state, link, width, height, &pixels);
+            }
+            _ => {}
+        }
     }
     ctx.finish(S_OK)
+}
+
+/// Hand a finished DXGI-surface frame to the surface it was drawn into.
+///
+/// Two destinations, both of them real: a guest that `Map`ped the surface gets
+/// the pixels in its own block, and the swap chain's render target takes the
+/// same texels so the next `Present` publishes them. A host with no Metal
+/// device has no chain target to fill, and keeps the first alone.
+fn publish_dxgi_surface(
+    engine: &mut dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    link: SurfaceLink,
+    width: u32,
+    height: u32,
+    pixels: &[u32],
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    // A surface the guest has `Map`ped is a CPU mirror of the frame; one it has
+    // not is only reachable through the chain's target.
+    if let Some(record) = state.dxgi().surface(link.surface)
+        && record.bits != 0
+    {
+        let mut bytes = Vec::with_capacity(pixels.len().saturating_mul(4));
+        for pixel in pixels {
+            bytes.extend_from_slice(&surface_texel(*pixel, record.format));
+        }
+        if let Err(error) = crate::guest_memory::write_bytes(engine, record.bits, &bytes) {
+            tracing::warn!(
+                target: "wiegui",
+                %error,
+                "d2d1: the DXGI surface's mapped block refused the frame"
+            );
+        }
+    }
+    if link.chain == 0 {
+        return;
+    }
+    let Some(target) = crate::dxgi::ensure_target(state, link.chain) else {
+        return;
+    };
+    if let Err(error) = target.upload(usize::try_from(link.buffer).unwrap_or(0), pixels) {
+        tracing::warn!(
+            target: "wiegui",
+            %error,
+            "d2d1: the swap chain's render target refused the frame"
+        );
+    }
+}
+
+/// One premultiplied `0xAARRGGBB` pixel as the bytes a surface of `format`
+/// holds.
+///
+/// `B8G8R8A8` is the word's own little-endian order; `R8G8B8A8` swaps the two
+/// colour channels and keeps the alpha.
+fn surface_texel(pixel: u32, format: u32) -> [u8; 4] {
+    let [alpha, red, green, blue] = pixel.to_be_bytes();
+    if format == DXGI_FORMAT_R8G8B8A8_UNORM {
+        [red, green, blue, alpha]
+    } else {
+        [blue, green, red, alpha]
+    }
 }
