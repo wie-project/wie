@@ -956,6 +956,18 @@ fn lower_value(
             register: *register,
             word: Box::new(lower_value(word, input)?),
         },
+        IrExpr::Double { op, a, b, c } => IrExpr::Double {
+            op: *op,
+            a: Box::new(lower_value(a, input)?),
+            b: match b {
+                Some(operand) => Some(Box::new(lower_value(operand, input)?)),
+                None => None,
+            },
+            c: match c {
+                Some(operand) => Some(Box::new(lower_value(operand, input)?)),
+                None => None,
+            },
+        },
         IrExpr::Float(_)
         | IrExpr::Uint(_)
         | IrExpr::Temp(_)

@@ -181,6 +181,88 @@ pub(crate) enum ConvertOp {
     Utof,
 }
 
+/// The double-precision operations SM 5 has, and SM 5.1 adds.
+///
+/// Each is lowered through the soft-float helpers in
+/// [`super::to_naga::double`], because Metal has no `f64`. A value is two 32-bit
+/// components, low dword first: `.xy` is the first double of a register and
+/// `.zw` the second, so one [`IrExpr::Double`] produces both and the write mask
+/// picks which of them the instruction writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoubleOp {
+    /// `dadd`.
+    Add,
+    /// `dmul`.
+    Mul,
+    /// `ddiv`, SM 5.1's correctly rounded double divide.
+    Div,
+    /// `drcp`, SM 5.1's `1.0 / x`.
+    Rcp,
+    /// `dmin`.
+    Min,
+    /// `dmax`.
+    Max,
+    /// `deq`: a lane mask, not a bool.
+    Eq,
+    /// `dne`.
+    Ne,
+    /// `dlt`.
+    Lt,
+    /// `dge`.
+    Ge,
+    /// `dmov`.
+    Mov,
+    /// `dmovc`: `a != 0 ? b : c`, one condition lane per double.
+    Movc,
+    /// `dtof`: a double as a `float`, rounded to nearest-even.
+    DtoF,
+    /// `ftod`: a `float` as a double, which is exact.
+    FtoD,
+    /// `dtoi`, truncating towards zero and saturating.
+    DtoI,
+    /// `dtou`, truncating towards zero and saturating.
+    DtoU,
+    /// `itod`.
+    ItoD,
+    /// `utod`.
+    UtoD,
+}
+
+impl DoubleOp {
+    /// How many value operands the operation reads.
+    pub(crate) const fn operands(self) -> usize {
+        match self {
+            Self::Mov | Self::Rcp | Self::DtoF | Self::DtoI | Self::DtoU => 1,
+            Self::Movc => 3,
+            _ => 2,
+        }
+    }
+
+    /// The shader-assembly name, for a diagnostic.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Add => "dadd",
+            Self::Mul => "dmul",
+            Self::Div => "ddiv",
+            Self::Rcp => "drcp",
+            Self::Min => "dmin",
+            Self::Max => "dmax",
+            Self::Eq => "deq",
+            Self::Ne => "dne",
+            Self::Lt => "dlt",
+            Self::Ge => "dge",
+            Self::Mov => "dmov",
+            Self::Movc => "dmovc",
+            Self::DtoF => "dtof",
+            Self::FtoD => "ftod",
+            Self::DtoI => "dtoi",
+            Self::DtoU => "dtou",
+            Self::ItoD => "itod",
+            Self::UtoD => "utod",
+        }
+    }
+}
+
 /// How a texture read picks its mip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Level {
@@ -348,6 +430,16 @@ pub(crate) enum IrExpr {
     /// A compute system value, zero-extended into the float lanes' bits.
     ThreadId {
         space: ThreadSpace,
+    },
+    /// A double-precision operation, producing two doubles: `.xy` is the first
+    /// and `.zw` the second, low dword first. `to_naga` lowers it through the
+    /// soft-float helpers rather than a Metal instruction, because Metal has no
+    /// `f64`.
+    Double {
+        op: DoubleOp,
+        a: Box<IrExpr>,
+        b: Option<Box<IrExpr>>,
+        c: Option<Box<IrExpr>>,
     },
 }
 
@@ -874,6 +966,15 @@ impl ShaderModule {
                     expr(lod, buffer, space, out);
                 }
                 IrExpr::BufferRead { word, .. } => expr(word, buffer, space, out),
+                IrExpr::Double { a, b, c, .. } => {
+                    expr(a, buffer, space, out);
+                    if let Some(operand) = b {
+                        expr(operand, buffer, space, out);
+                    }
+                    if let Some(operand) = c {
+                        expr(operand, buffer, space, out);
+                    }
+                }
                 // A dynamically indexed read names no register statically, so
                 // it cannot widen the buffer's known extent; only the index
                 // expression's own reads are walked.

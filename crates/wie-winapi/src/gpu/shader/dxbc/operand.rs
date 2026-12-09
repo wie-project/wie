@@ -30,7 +30,7 @@ pub(super) struct Operand {
     pub(super) swizzle: [u8; LANES],
     /// Write mask; `MASK_ALL` when the token carried a swizzle instead.
     pub(super) mask: WriteMask,
-    /// `IMMEDIATE32` lanes.
+    /// `IMMEDIATE32` lanes, or the two DWORDs of each `IMMEDIATE64` value.
     pub(super) immediate: [u32; LANES],
 }
 
@@ -148,7 +148,22 @@ impl Tokenizer {
                     *slot = self.word()?;
                 }
             }
-            register::IMMEDIATE64 => return Err(unsupported("64-bit immediate operands")),
+            register::IMMEDIATE64 => {
+                // A 64-bit immediate is one double (two DWORDs, low first) per
+                // component the operand token declares: `components` counts
+                // doubles here, not lanes.
+                let doubles = literal_lanes;
+                for index in 0..doubles {
+                    let low = self.word()?;
+                    let high = self.word()?;
+                    if let Some(slot) = immediate.get_mut(index * 2) {
+                        *slot = low;
+                    }
+                    if let Some(slot) = immediate.get_mut(index * 2 + 1) {
+                        *slot = high;
+                    }
+                }
+            }
             _ => {}
         }
         let mut index0 = Index::Immediate(0);
@@ -201,6 +216,10 @@ impl Tokenizer {
                 vertex: 0,
             },
             register::IMMEDIATE32 => IrExpr::Float(operand.immediate.map(f32::from_bits)),
+            // A double's bits are not an `f32`, so they enter the IR as the u32
+            // pattern `to_naga` reinterprets rather than as a float literal that
+            // would have to survive printing.
+            register::IMMEDIATE64 => IrExpr::Uint(operand.immediate),
             register::NULL => IrExpr::Float([0.0; LANES]),
             register::CONSTANT_BUFFER => {
                 let buffer = register.ok_or_else(|| unsupported("relative cbuffer slot"))?;

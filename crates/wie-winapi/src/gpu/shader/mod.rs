@@ -75,10 +75,38 @@
 //! is where it reads them. A register whose atomics need both `i32` ordering
 //! (`imin`/`imax`) and `u32` (`umin`/`umax`) gets one view per interpretation.
 //!
-//! Double-precision arithmetic is not lowered: naga's Metal backend advertises
-//! no `f64` (see `msl::supported_capabilities`), so there is no Metal type for
-//! the IR's lanes to become. A shader that issues `dadd`/`dmul`/… is refused by
-//! name rather than quietly computed at single precision.
+//! # Double precision
+//!
+//! Naga's Metal backend advertises no `f64` (see `msl::supported_capabilities`),
+//! and Apple GPUs have none, so a `double` is emulated in 32-bit integer
+//! arithmetic instead of being dropped to `float`. [`double`] is the model: two
+//! `u32` lanes per double, IEEE-754 binary64 unpacked into sign, unbiased
+//! exponent and 53-bit significand, 64-bit mantissa arithmetic from 32×32
+//! partial products, and one rounding stage — round to nearest, ties to even —
+//! that every operation ends in. Denormals are *preserved*, as D3D11 requires,
+//! so the smallest subnormal round-trips instead of flushing to zero; a NaN
+//! result is the canonical quiet NaN `0x7FF8_0000_0000_0000`.
+//!
+//! `dadd`, `dmul`, `ddiv`, `drcp`, `dmin`, `dmax`, `deq`, `dne`, `dlt`, `dge`,
+//! `dmov`, `dmovc`, `dtof`, `ftod`, `dtoi`, `dtou`, `itod` and `utod` lower this
+//! way. Each is a Metal function emitted once per module that uses doubles
+//! (`wie_dadd`, `wie_ddiv`, …, in [`to_naga::double`]), called once per use, and
+//! the two implementations are deliberately the same steps in the same order so
+//! that reading them side by side is reviewable — the reference model's tests
+//! and the GPU probe test in `tests` pin one to the other.
+//!
+//! The cost is real and is the reason this is not the default for `float`
+//! arithmetic: an addition is tens of integer instructions, and `ddiv` is a
+//! 55-step restoring division plus rounding, so a shader that divides doubles
+//! per pixel will be slower than the same shader in `float`. Only shaders that
+//! actually mention a double pay anything: a module with no double operation
+//! carries none of the helpers.
+//!
+//! `dfma` is still refused by name. An exact fused multiply-add needs the
+//! 106-bit product aligned against a third operand, so a cancellation spans
+//! more bits than the 128-bit exact frame the division and multiplication are
+//! built on; rounding the product first would disagree with D3D11 hardware on
+//! those inputs, and the emulator does not answer approximately.
 //!
 //! # Geometry shaders, and what is still not translated
 //!
@@ -102,6 +130,7 @@
 
 use thiserror::Error;
 
+pub(crate) mod double;
 pub(crate) mod dxbc;
 pub(crate) mod dxil;
 pub(crate) mod geometry;

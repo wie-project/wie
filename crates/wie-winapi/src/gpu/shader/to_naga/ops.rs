@@ -246,6 +246,11 @@ impl<'a> Builder<'a> {
             } => self.info(*resource, *kind, *integer),
             IrExpr::ThreadId { space } => self.thread_id(*space),
             IrExpr::BufferRead { register, word } => self.buffer_read(*register, word),
+            // A double operation is a call, and a call is a statement: it is
+            // lowered where the block exists, in `Builder::statement`.
+            IrExpr::Double { op, .. } => Err(ShaderError::Lowering {
+                what: format!("`{}` outside a write", op.name()),
+            }),
         }
     }
 
