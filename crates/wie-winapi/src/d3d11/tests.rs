@@ -186,6 +186,12 @@ impl Fixture {
 
 /// `DXGI_FORMAT_R8G8B8A8_UNORM`.
 const FORMAT_R8G8B8A8_UNORM: u32 = 28;
+
+/// `DXGI_FORMAT_R32G32B32_FLOAT`.
+const FORMAT_R32G32B32_FLOAT: u32 = 6;
+
+/// `DXGI_FORMAT_R32_UINT`.
+const FORMAT_R32_UINT: u32 = 42;
 /// `D3D11_BIND_CONSTANT_BUFFER`.
 const BIND_CONSTANT_BUFFER: u32 = 0x04;
 
@@ -615,6 +621,287 @@ fn check_format_support_answers_the_formats_the_factories_accept() {
     // A format WIE does not model is an invalid argument, not a lie.
     let status = fixture.call("ID3D11_0100::Slot029", &[device, 0xDEAD, SCRATCH + 0x20]);
     assert_eq!(status, E_INVALIDARG);
+}
+
+/// Write a shader's bytecode into the fixture's scratch space and create the
+/// object for `slot`, returning `(object, bytecode address, length)`.
+fn create_shader(
+    fixture: &mut Fixture,
+    slot: &str,
+    bytecode: &[u8],
+    address: u64,
+    out: u64,
+) -> u64 {
+    fixture
+        .engine
+        .mem_write(address, bytecode)
+        .expect("write the shader bytecode");
+    let device = fixture.read_u64(SCRATCH);
+    let status = fixture.call(slot, &[device, address, bytecode.len() as u64, 0, 0, out]);
+    assert_eq!(status, S_OK, "Create*Shader must succeed");
+    fixture.read_u64(out)
+}
+
+/// A one-element input layout: `POSITION`, `R32G32B32_FLOAT`, slot 0, offset 0.
+fn create_position_layout(fixture: &mut Fixture, vertex: &[u8], vertex_address: u64) -> u64 {
+    let device = fixture.read_u64(SCRATCH);
+    let elements = SCRATCH + 0xE00;
+    let semantic = SCRATCH + 0xE80;
+    fixture
+        .engine
+        .mem_write(semantic, b"POSITION\0")
+        .expect("write the semantic");
+    fixture.write_u64(elements, semantic);
+    fixture.write_u32(elements + 8, 0);
+    fixture.write_u32(elements + 12, FORMAT_R32G32B32_FLOAT);
+    fixture.write_u32(elements + 16, 0);
+    fixture.write_u32(elements + 20, 0);
+    fixture.write_u32(elements + 24, 0);
+    fixture.write_u32(elements + 28, 0);
+    let status = fixture.call(
+        "ID3D11_0100::Slot011",
+        &[
+            device,
+            elements,
+            1,
+            vertex_address,
+            vertex.len() as u64,
+            SCRATCH + 0x2000,
+        ],
+    );
+    assert_eq!(status, S_OK, "CreateInputLayout must succeed");
+    fixture.read_u64(SCRATCH + 0x2000)
+}
+
+#[test]
+fn a_geometry_shader_lowers_into_a_compute_pre_pass() {
+    use crate::gpu::shader::dxbc;
+    use crate::gpu::shader::{TranslateOptions, geometry};
+
+    let vertex =
+        dxbc::decode(&test_blob::flat_vertex_shader()).expect("the vertex fixture decodes");
+    let geometry =
+        dxbc::decode(&test_blob::geometry_shader()).expect("the geometry fixture decodes");
+    let layout = geometry.geometry.expect("the primitive streams decoded");
+    assert_eq!(layout.max_output_vertices, 4, "`dcl_maxout 4`");
+    assert_eq!(
+        layout.output,
+        crate::gpu::shader::ir::OutputTopology::TriangleStrip
+    );
+    assert_eq!(layout.input, crate::gpu::shader::ir::InputPrimitive::Point);
+    assert_eq!(layout.input_vertices, 1, "`dcl_input v[1][0]`");
+    assert!(
+        matches!(
+            geometry.body.last(),
+            Some(crate::gpu::shader::ir::IrStmt::Return)
+        ),
+        "the four `emit`s and the `ret` decoded"
+    );
+    assert_eq!(
+        geometry
+            .body
+            .iter()
+            .filter(|statement| matches!(statement, crate::gpu::shader::ir::IrStmt::Emit))
+            .count(),
+        4,
+        "one `emit` per corner"
+    );
+
+    let plan = geometry::plan(&vertex, &geometry, 4096, &TranslateOptions::default())
+        .expect("the pair lowers");
+    assert_eq!(plan.vertex_rows, 1, "one row per vertex input register");
+    assert_eq!(plan.vertex_output_rows, 1);
+    assert_eq!(plan.output_rows, 1, "one row per output register");
+    assert_eq!(plan.position_row, Some(0));
+    assert!(
+        plan.vertex.msl_source.contains("kernel"),
+        "the vertex stage became a compute kernel"
+    );
+    assert!(
+        plan.geometry.msl_source.contains("kernel"),
+        "the geometry stage became a compute kernel"
+    );
+    assert!(
+        plan.passthrough.msl_source.contains("vertex"),
+        "the emitted rows are drawn by a pass-through vertex stage"
+    );
+    // The row buffers are `u#` registers above the constant buffers.
+    let input = plan.input_slot().expect("the input rows have a slot");
+    let output = plan.output_slot().expect("the emitted rows have a slot");
+    let indices = plan.index_slot().expect("the index list has a slot");
+    assert!(input >= crate::gpu::shader::CBV_BUFFER_BASE);
+    assert!(output > input, "the buffers follow each other");
+    assert!(indices > output);
+}
+
+#[test]
+fn a_geometry_shader_without_a_primitive_is_refused_by_name() {
+    use crate::gpu::shader::dxbc;
+    use crate::gpu::shader::{TranslateOptions, geometry};
+
+    let vertex =
+        dxbc::decode(&test_blob::flat_vertex_shader()).expect("the vertex fixture decodes");
+    let geometry = dxbc::decode(&test_blob::geometry_shader_without_primitive())
+        .expect("the fixture still decodes");
+    assert!(
+        geometry.geometry.is_none(),
+        "a shader that declares neither primitive stream has no layout"
+    );
+    let error = geometry::plan(&vertex, &geometry, 4096, &TranslateOptions::default())
+        .expect_err("the pair is refused");
+    assert!(
+        format!("{error}").contains("dcl_inputprimitive"),
+        "the refusal names what is missing: {error}"
+    );
+}
+
+#[test]
+fn a_geometry_shader_expands_a_point_into_a_quad() {
+    assert_a_point_becomes_a_quad(false);
+}
+
+/// The indexed form names its vertices through an index buffer instead of
+/// walking the vertex stream in order.
+#[test]
+fn a_geometry_shader_expands_an_indexed_point_into_a_quad() {
+    assert_a_point_becomes_a_quad(true);
+}
+
+/// Draw one point through the fixture's geometry shader and check the quad it
+/// expands into covers the middle of the target.
+fn assert_a_point_becomes_a_quad(indexed: bool) {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let target = fixture.create_render_target_texture(64, 64);
+    let status = fixture.call("ID3D11_0100::Slot009", &[device, target, 0, SCRATCH + 0x28]);
+    assert_eq!(status, S_OK, "CreateRenderTargetView must succeed");
+    let view = fixture.read_u64(SCRATCH + 0x28);
+
+    let vertex = test_blob::flat_vertex_shader();
+    let pixel = test_blob::solid_pixel_shader();
+    let geometry = test_blob::geometry_shader();
+    let vertex_address = SCRATCH + 0x3000;
+    let pixel_address = SCRATCH + 0x3200;
+    let geometry_address = SCRATCH + 0x3400;
+    let vertex_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot012",
+        &vertex,
+        vertex_address,
+        SCRATCH + 0x30,
+    );
+    let pixel_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot015",
+        &pixel,
+        pixel_address,
+        SCRATCH + 0x38,
+    );
+    let geometry_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot013",
+        &geometry,
+        geometry_address,
+        SCRATCH + 0x48,
+    );
+    assert!(
+        fixture
+            .state
+            .d3d11()
+            .shader(geometry_shader)
+            .is_some_and(|record| record.geometry.is_some()),
+        "the geometry module is kept for the pre-pass"
+    );
+
+    let layout = create_position_layout(&mut fixture, &vertex, vertex_address);
+    // One point, as three floats: `R32G32B32_FLOAT` leaves w at D3D's default.
+    let mut points = Vec::new();
+    for value in [0.25_f32, 0.25, 0.0] {
+        points.extend_from_slice(&value.to_le_bytes());
+    }
+    let vertex_buffer = fixture.create_buffer(12, 0, Some(&points));
+
+    fixture.call("ID3D11_0101::Slot017", &[context, layout]);
+    let strides = SCRATCH + 0xF00;
+    let offsets = SCRATCH + 0xF08;
+    fixture.write_u32(strides, 12);
+    fixture.write_u32(offsets, 0);
+    let buffers = SCRATCH + 0xF10;
+    fixture.write_u64(buffers, vertex_buffer);
+    fixture.call(
+        "ID3D11_0101::Slot018",
+        &[context, 0, 1, buffers, strides, offsets],
+    );
+    // `D3D11_PRIMITIVE_TOPOLOGY_POINTLIST`.
+    fixture.call("ID3D11_0101::Slot024", &[context, 1]);
+    fixture.call("ID3D11_0101::Slot011", &[context, vertex_shader]);
+    fixture.call("ID3D11_0101::Slot009", &[context, pixel_shader]);
+    fixture.call("ID3D11_0101::Slot023", &[context, geometry_shader]);
+    fixture.write_u64(SCRATCH + 0xF30, view);
+    fixture.call("ID3D11_0101::Slot033", &[context, 1, SCRATCH + 0xF30, 0]);
+    let colour = SCRATCH + 0xF60;
+    fixture.write_u32(colour, 0);
+    fixture.write_u32(colour + 4, 0);
+    fixture.write_u32(colour + 8, 0);
+    fixture.write_u32(colour + 12, 0x3F80_0000);
+    assert_eq!(
+        fixture.call("ID3D11_0101::Slot050", &[context, view, colour]),
+        0
+    );
+    let status = if indexed {
+        let index = 0_u32.to_le_bytes();
+        let index_buffer = fixture.create_buffer(4, 0, Some(&index));
+        fixture.call(
+            "ID3D11_0101::Slot019",
+            &[context, index_buffer, u64::from(FORMAT_R32_UINT), 0],
+        );
+        // `DrawIndexed(1, 0, 0)`: the one vertex, by its index.
+        fixture.call("ID3D11_0101::Slot012", &[context, 1, 0, 0])
+    } else {
+        fixture.call("ID3D11_0101::Slot013", &[context, 1, 0])
+    };
+    assert_eq!(status, 0, "Draw must succeed");
+
+    if !crate::gpu::gpu_device_created() {
+        return;
+    }
+    let renderer = fixture
+        .state
+        .d3d11()
+        .take_renderer()
+        .expect("the GPU replay exists after a draw");
+    assert!(
+        !renderer.geometry_plans.is_empty(),
+        "the draw lowered the vertex/geometry pair"
+    );
+    assert!(
+        renderer.prepasses.iter().any(Option::is_some),
+        "the draw built its pre-pass"
+    );
+    let mut pixels = vec![0_u8; 64 * 64 * 4];
+    let texture = &renderer
+        .textures
+        .get(&target)
+        .expect("the target's texture")
+        .texture;
+    texture
+        .get_bytes(0, 0, 0, 64, 64, &mut pixels, 64 * 4)
+        .expect("read the target back");
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let start = (y * 64 + x) * 4;
+        pixels[start..start + 4].try_into().unwrap_or([0; 4])
+    };
+    assert_eq!(
+        pixel(32, 32),
+        [255, 0, 0, 255],
+        "the geometry shader's quad covered the middle of the target"
+    );
+    assert_eq!(
+        pixel(0, 0),
+        [0, 0, 0, 255],
+        "the quad did not cover the cleared corner"
+    );
+    fixture.state.d3d11().restore_renderer(renderer);
 }
 
 #[test]
