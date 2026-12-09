@@ -562,6 +562,35 @@ fn search_directories_cached(
     dirs
 }
 
+/// [`resolve_dll_path`] for the running process, with its activation
+/// context applied: a manifest that depends on Common Controls 6 sends
+/// `comctl32.dll` to the side-by-side copy, as Windows and Wine do — only that
+/// one exports `TaskDialog`/`TaskDialogIndirect`. Without the copy in the
+/// bottle the normal search runs.
+pub fn resolve_process_dll_path(
+    state: &crate::WinApiState,
+    dll_name: &str,
+) -> Option<std::path::PathBuf> {
+    let search = |name: &str| {
+        resolve_dll_path(
+            name,
+            &state.process.main_module_path,
+            &state.file_io.volumes,
+            state.process.main_module_host_dir.as_deref(),
+        )
+    };
+    if state.process.common_controls_v6 && normalize_dll_name(dll_name) == "comctl32.dll" {
+        let side_by_side = format!(
+            "C:\\windows\\WinSxS\\{}\\comctl32.dll",
+            crate::vfs::COMCTL32_V6_ASSEMBLY
+        );
+        if let Some(host) = search(&side_by_side) {
+            return Some(host);
+        }
+    }
+    search(dll_name)
+}
+
 /// Search for a DLL file across standard Windows search locations.
 ///
 /// Returns the host path of the best match, or `None` if not found.
@@ -1440,12 +1469,7 @@ pub fn resolve_static_guest_import(
 
     // Host search: app dir → guest system dirs → drive_c, then the main
     // module's host dir fallback — the same order LoadLibrary uses.
-    let Some(host) = resolve_dll_path(
-        library,
-        &state.process.main_module_path,
-        &state.file_io.volumes,
-        state.process.main_module_host_dir.as_deref(),
-    ) else {
+    let Some(host) = resolve_process_dll_path(state, library) else {
         return Ok(None);
     };
 

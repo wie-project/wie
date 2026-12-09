@@ -214,6 +214,10 @@ pub struct ProcessState {
     pub main_module_file_name: String,
     pub main_module_path: String,
     pub main_module_host_dir: Option<std::path::PathBuf>,
+    /// The main module's manifest depends on Common Controls 6, so
+    /// `comctl32.dll` resolves to the side-by-side copy (see
+    /// [`crate::dll_loader::resolve_process_dll_path`]).
+    pub common_controls_v6: bool,
     pub error_mode: u32,
     pub suspended_threads: HashMap<u32, u32>,
     /// Win32 process environment, as `(name, value)` in insertion order.
@@ -347,6 +351,24 @@ impl OpenGuestFile {
                 .map_or(0, |p| vfs::host_file_len(p).unwrap_or(0))
         } else {
             u64::try_from(self.bytes.len()).unwrap_or(0)
+        }
+    }
+
+    /// Whether the handle names a directory (opened with
+    /// `FILE_FLAG_BACKUP_SEMANTICS` or as a watch anchor), which `stat`-style
+    /// queries must report as one.
+    #[must_use]
+    pub fn is_directory(&self) -> bool {
+        self.host_path.as_ref().is_some_and(|p| p.is_dir())
+    }
+
+    /// `FILE_ATTRIBUTE_*` for the handle, as the handle queries report it.
+    #[must_use]
+    pub fn attributes(&self) -> u32 {
+        if self.is_directory() {
+            vfs::FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            vfs::FILE_ATTRIBUTE_ARCHIVE
         }
     }
 }

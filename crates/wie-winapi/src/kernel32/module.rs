@@ -317,12 +317,7 @@ pub(crate) fn resolve_or_load_dll(
 
     // Resolve DLL path via search order.
     let host_path = crate::kernel32::load_stages::timed_search(|| {
-        crate::dll_loader::resolve_dll_path(
-            name,
-            &state.process.main_module_path,
-            &state.file_io.volumes,
-            state.process.main_module_host_dir.as_deref(),
-        )
+        crate::dll_loader::resolve_process_dll_path(state, name)
     });
     let Some(ref host) = host_path else {
         state.module_state.import_resolver = resolver_opt;

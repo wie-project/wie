@@ -1326,7 +1326,6 @@ impl WinApiState {
         }
     }
 
-
     /// Replace the session's volume table (guest drive → host root mapping).
     pub fn set_volumes(&mut self, volumes: crate::vfs::VolumeConfig) {
         self.file_io.volumes = volumes;
@@ -1395,6 +1394,11 @@ impl WinApiState {
     /// Set the host directory searched for the main module's DLL dependencies.
     pub fn set_main_module_host_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.process.main_module_host_dir = dir;
+    }
+
+    /// Record whether the main module's manifest asks for Common Controls 6.
+    pub fn set_common_controls_v6(&mut self, wanted: bool) {
+        self.process.common_controls_v6 = wanted;
     }
 
     /// Guest path of the main module, as the identity APIs report it.
@@ -1671,6 +1675,7 @@ impl WinApiState {
                 main_module_file_name: init.module_file_name,
                 main_module_path: init.module_path,
                 main_module_host_dir: None,
+                common_controls_v6: false,
                 error_mode: 0,
                 suspended_threads: ahash::HashMap::new(),
                 environment: init.environment,
@@ -1750,6 +1755,7 @@ impl WinApiState {
                 main_module_file_name: String::new(),
                 main_module_path: String::new(),
                 main_module_host_dir: None,
+                common_controls_v6: false,
                 error_mode: 0,
                 suspended_threads: ahash::HashMap::new(),
                 environment: Vec::new(),

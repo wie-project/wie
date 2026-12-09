@@ -634,10 +634,7 @@ impl super::RuntimeSession {
                     // dispatch table has.
                     let name = if import.name.is_empty() {
                         wie_winapi::port::resolve_ordinal_export(&import.library, import.ordinal)
-                            .map_or_else(
-                                || format!("ORDINAL {}", import.ordinal),
-                                str::to_owned,
-                            )
+                            .map_or_else(|| format!("ORDINAL {}", import.ordinal), str::to_owned)
                     } else {
                         import.name.clone()
                     };
@@ -945,11 +942,7 @@ impl super::RuntimeSession {
         // for every image with a TLS directory is carved from here, and the
         // guest reaches them through the TEB's `ThreadLocalStoragePointer`.
         engine
-            .mem_map(
-                layout.tls_blocks.base,
-                layout.tls_blocks.size,
-                data_rw,
-            )
+            .mem_map(layout.tls_blocks.base, layout.tls_blocks.size, data_rw)
             .context("failed to map static TLS block arena")?;
 
         let stack_limit = layout.stack.base;
@@ -1244,12 +1237,8 @@ impl super::RuntimeSession {
         // `__declspec(thread)` access reads through a NULL
         // `TEB.ThreadLocalStoragePointer` (Electron's first `thread_local`
         // died on `read of 8 bytes at 0x0`).
-        wie_winapi::tls::attach_thread(
-            &mut engine,
-            &mut winapi_state,
-            wie_cpu::GS_BASE,
-        )
-        .context("failed to attach the primary thread's static TLS")?;
+        wie_winapi::tls::attach_thread(&mut engine, &mut winapi_state, wie_cpu::GS_BASE)
+            .context("failed to attach the primary thread's static TLS")?;
         if let Some(tls) = wie_pe::pe_tls_directory_from_parsed(&pe, &pe_bytes)
             .context("failed to parse the main module's TLS directory")?
         {
@@ -1271,6 +1260,10 @@ impl super::RuntimeSession {
         // One descent for all four: each `parse_*` call re-resolved the
         // optional header, the section table and the root directory.
         let resources = wie_pe::resources::parse_resource_bundle(&pe_bytes, &pe_map_plan.sections);
+        winapi_state.set_common_controls_v6(wie_pe::resources::manifest_wants_common_controls_v6(
+            &pe_bytes,
+            &pe_map_plan.sections,
+        ));
         winapi_state.set_main_module_resources(
             resources.dialogs,
             resources.menus,

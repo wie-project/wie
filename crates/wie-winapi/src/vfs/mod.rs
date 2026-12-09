@@ -26,8 +26,8 @@ pub use encoding::{
     multibyte_to_wide, wide_to_multibyte,
 };
 pub use guest_dlls::{
-    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
-    guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
+    COMCTL32_V6_ASSEMBLY, GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll,
+    guest_dll_cache_dir, guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
 };
 pub use path::{
     canonicalize_host_target, guest_basename, guest_dir_of, guest_parent, is_null_device,
