@@ -33,7 +33,7 @@ use crate::{HandlerContext, WinApiHandlerResult};
 /// process sees. There is no per-monitor state to hand back, and claiming
 /// per-monitor awareness would make a guest scale for a monitor that does not
 /// exist.
-const DPI_AWARENESS_CONTEXT_SYSTEM_AWARE: u64 = 0xFFFF_FFFF_FFFF_FFFE;
+pub(crate) const DPI_AWARENESS_CONTEXT_SYSTEM_AWARE: u64 = 0xFFFF_FFFF_FFFF_FFFE;
 
 /// The implemented `NtUser*` surface, and what answers each name.
 pub(crate) const DISPATCH: &[(&str, Route)] = &[

@@ -66,7 +66,7 @@ pub fn builtin_export_library<'a>(library: &'a str, name: &str) -> &'a str {
     let lower = library.to_ascii_lowercase();
     let candidates: &[&str] = if lower == "kernelbase.dll" || lower == "kernelbase" {
         KERNELBASE_BUILTINS
-    } else if is_host_api_set(&lower) {
+    } else if is_host_api_set(&lower) || crate::kernel32::is_host_builtin_api_set(&lower) {
         API_SET_BUILTINS
     } else {
         return library;

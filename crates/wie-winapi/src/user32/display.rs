@@ -452,3 +452,36 @@ pub fn handle_get_system_metrics_for_dpi(
 
     ctx.finish(return_value)
 }
+
+/// `GetDisplayConfigBufferSizes` / `QueryDisplayConfig`: deliberately
+/// unsupported, and answered as such.
+///
+/// The `DISPLAYCONFIG_*` family describes the display-adapter topology — paths
+/// from a source to a target, with mode info and per-target DPI — and WIE models
+/// one synthetic 96-dpi desktop instead. Fabricating a
+/// `DISPLAYCONFIG_PATH_INFO` would hand a caller geometry that matches no
+/// monitor WIE reports anywhere else, so the honest answer is the documented
+/// failure: a guest that needs the topology (Qt's per-monitor DPI path) falls
+/// back to `EnumDisplayMonitors`, which WIE does serve.
+const ERROR_NOT_SUPPORTED: u64 = 50;
+
+/// Handles `USER32.dll!GetDisplayConfigBufferSizes` — `ERROR_NOT_SUPPORTED`.
+pub fn handle_get_display_config_buffer_sizes(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _flags = engine.read_rcx()?;
+    let _path_count_out = engine.read_rdx()?;
+    let _mode_count_out = engine.read_r8()?;
+    ctx.last_error()
+        .set_process_last_error(u32::try_from(ERROR_NOT_SUPPORTED).unwrap_or(50));
+    ctx.finish(ERROR_NOT_SUPPORTED)
+}
+
+/// Handles `USER32.dll!QueryDisplayConfig` — `ERROR_NOT_SUPPORTED`, for the same
+/// reason as [`handle_get_display_config_buffer_sizes`].
+pub fn handle_query_display_config(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.last_error()
+        .set_process_last_error(u32::try_from(ERROR_NOT_SUPPORTED).unwrap_or(50));
+    ctx.finish(ERROR_NOT_SUPPORTED)
+}

@@ -739,6 +739,10 @@ pub fn handle_release_mutex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     state.process.last_error = 0;
     ret_u64(engine, 1, "ReleaseMutex")
 }
+/// Alignment mask applied to a `SLIST_ENTRY` pointer: entries are 16-byte
+/// aligned, so the low four bits of a stored link belong to the header.
+const SLIST_POINTER_MASK: u64 = !0xf;
+
 /// Handles `KERNEL32.dll!InitializeSListHead` — zero the 16-byte `SLIST_HEADER`.
 pub fn handle_initialize_slist_head(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -756,6 +760,12 @@ pub fn handle_initialize_slist_head(ctx: &mut HandlerContext<'_>) -> Result<WinA
 ///
 /// Returns the first element pointer (low 16-bit tag bits masked off) and
 /// resets the 16-byte `SLIST_HEADER` to empty.
+///
+/// WIE keeps its own encoding of the (opaque to the guest) header: qword 0
+/// bits 4..63 hold the first `SLIST_ENTRY`, qword 1 bits 0..15 hold the depth.
+/// Windows has shipped three different `SLIST_HEADER` bit layouts, and the
+/// guest in this emulator only ever mutates the header through these handlers,
+/// so the only requirement is that all of them agree.
 pub fn handle_interlocked_flush_slist(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let head_va = ctx
         .engine
@@ -774,6 +784,105 @@ pub fn handle_interlocked_flush_slist(ctx: &mut HandlerContext<'_>) -> Result<Wi
     ctx.last_error().set_process_last_error(0);
     ctx.finish(first)
 }
+/// Handles `KERNEL32.dll!InterlockedPushEntrySList`.
+///
+/// Links `ListEntry` in front of the current head and returns the entry that
+/// was previously first (NULL for an empty list). Uses the header encoding
+/// documented on [`handle_interlocked_flush_slist`].
+pub fn handle_interlocked_push_entry_slist(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let head_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InterlockedPushEntrySList")?;
+    let entry_va = engine
+        .read_rdx()
+        .context("failed to read RDX for InterlockedPushEntrySList")?;
+    let mut header = [0_u8; 16];
+    if head_va == 0 || entry_va == 0 || engine.mem_read(head_va, &mut header).is_err() {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let head = u64::from_le_bytes(header[..8].try_into().unwrap_or([0; 8]));
+    let previous = head & SLIST_POINTER_MASK;
+    // The tag bits of the entry's own link word belong to the encoder; only the
+    // pointer field is ours to write.
+    let mut link = [0_u8; 8];
+    engine
+        .mem_read(entry_va, &mut link)
+        .context("failed to read SLIST_ENTRY.Next for InterlockedPushEntrySList")?;
+    let tagged = previous | (u64::from_le_bytes(link) & !SLIST_POINTER_MASK);
+    engine
+        .mem_write(entry_va, &tagged.to_le_bytes())
+        .context("failed to write SLIST_ENTRY.Next for InterlockedPushEntrySList")?;
+    header[..8].copy_from_slice(&(entry_va | (head & !SLIST_POINTER_MASK)).to_le_bytes());
+    let depth = u64::from_le_bytes(header[8..].try_into().unwrap_or([0; 8]));
+    let depth = (depth & !0xffff) | ((depth & 0xffff).wrapping_add(1) & 0xffff);
+    header[8..].copy_from_slice(&depth.to_le_bytes());
+    engine
+        .mem_write(head_va, &header)
+        .context("failed to write SLIST_HEADER for InterlockedPushEntrySList")?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(previous)
+}
+
+/// Handles `KERNEL32.dll!InterlockedPopEntrySList`.
+///
+/// Unlinks and returns the first entry, NULL when the list is empty. Uses the
+/// header encoding documented on [`handle_interlocked_flush_slist`].
+pub fn handle_interlocked_pop_entry_slist(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let head_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InterlockedPopEntrySList")?;
+    let mut header = [0_u8; 16];
+    if head_va == 0 || engine.mem_read(head_va, &mut header).is_err() {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let head = u64::from_le_bytes(header[..8].try_into().unwrap_or([0; 8]));
+    let first = head & SLIST_POINTER_MASK;
+    if first == 0 {
+        ctx.last_error().set_process_last_error(0);
+        return ctx.finish(0);
+    }
+    let mut link = [0_u8; 8];
+    engine
+        .mem_read(first, &mut link)
+        .context("failed to read SLIST_ENTRY.Next for InterlockedPopEntrySList")?;
+    let next = u64::from_le_bytes(link) & SLIST_POINTER_MASK;
+    header[..8].copy_from_slice(&(next | (head & !SLIST_POINTER_MASK)).to_le_bytes());
+    let depth = u64::from_le_bytes(header[8..].try_into().unwrap_or([0; 8]));
+    let depth = (depth & !0xffff) | ((depth & 0xffff).saturating_sub(1) & 0xffff);
+    header[8..].copy_from_slice(&depth.to_le_bytes());
+    engine
+        .mem_write(head_va, &header)
+        .context("failed to write SLIST_HEADER for InterlockedPopEntrySList")?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(first)
+}
+
+/// Handles `KERNEL32.dll!QueryDepthSList`.
+///
+/// Returns the depth of the list; 0 for an unreadable header.
+pub fn handle_query_depth_slist(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let head_va = engine
+        .read_rcx()
+        .context("failed to read RCX for QueryDepthSList")?;
+    let mut header = [0_u8; 16];
+    if head_va == 0 || engine.mem_read(head_va, &mut header).is_err() {
+        return ctx.finish(0);
+    }
+    let depth = u64::from_le_bytes(header[8..].try_into().unwrap_or([0; 8])) & 0xffff;
+    ctx.finish(depth)
+}
+
 /// Handles `KERNEL32.dll!WaitForSingleObjectEx` — same semantics as
 /// `WaitForSingleObject`; the `bAlertable` flag is accepted and ignored.
 pub fn handle_wait_for_single_object_ex(

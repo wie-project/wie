@@ -202,6 +202,7 @@ pub fn handle_reg_open_key_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 /// censused.
 pub(crate) const EXPORTS: &[&str] = &[
     "adjusttokenprivileges",
+    "gettokeninformation",
     "cryptacquirecontexta",
     "cryptacquirecontextw",
     "cryptcreatehash",
@@ -361,6 +362,7 @@ pub fn dispatch_advapi32_extra(
         "cryptgethashparam" => Ok(Some(crypt::handle_crypt_get_hash_param(ctx)?)),
         "openprocesstoken" => Ok(Some(handle_open_process_token(ctx)?)),
         "adjusttokenprivileges" => Ok(Some(handle_adjust_token_privileges(ctx)?)),
+        "gettokeninformation" => Ok(Some(handle_get_token_information(ctx)?)),
         "lookupprivilegevaluew" | "lookupprivilegevaluea" => {
             Ok(Some(handle_lookup_privilege_value(ctx)?))
         }
@@ -460,6 +462,98 @@ fn handle_open_process_token(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     // The only state this handler touches: one alias write (ADR-0005 stage 3).
     ctx.last_error().set_process_last_error(0);
     return_bool(&mut *ctx.engine, true)
+}
+
+/// `BOOL GetTokenInformation(HANDLE Token, TOKEN_INFORMATION_CLASS Class,
+/// LPVOID Info, DWORD InfoLength, PDWORD ReturnLength)`.
+///
+/// WIE's token is one fake handle ([`FAKE_PROCESS_TOKEN`]) with fixed answers,
+/// so this is a class switch over constant payloads. Only the classes that
+/// answer a scalar are modelled: they are the ones a startup path asks (am I
+/// elevated? am I packaged? which session?), and a payload that needs a SID or
+/// a privilege list is a lie no fixture has needed yet — those report
+/// `ERROR_INVALID_PARAMETER` with a `WARN` naming the class, so the next one is
+/// diagnosable instead of silent.
+fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    /// `TokenType`.
+    const TOKEN_TYPE_INFORMATION: u32 = 8;
+    /// `TokenStatistics`.
+    const TOKEN_STATISTICS_INFORMATION: u32 = 10;
+    /// `TokenSessionId`.
+    const TOKEN_SESSION_ID: u32 = 12;
+    /// `TokenElevationType`.
+    const TOKEN_ELEVATION_TYPE_INFORMATION: u32 = 18;
+    /// `TokenElevation`.
+    const TOKEN_ELEVATION_INFORMATION: u32 = 20;
+    /// `TokenHasRestrictions`.
+    const TOKEN_HAS_RESTRICTIONS: u32 = 21;
+    /// `TokenIsAppContainer`.
+    const TOKEN_IS_APP_CONTAINER: u32 = 29;
+    /// `TokenPrimary` (winnt.h `TOKEN_TYPE`).
+    const TOKEN_PRIMARY: u32 = 1;
+    /// `TokenElevationTypeDefault` (winnt.h `TOKEN_ELEVATION_TYPE`).
+    const TOKEN_ELEVATION_TYPE_DEFAULT: u32 = 1;
+    /// The one interactive session WIE reports.
+    const SESSION_ID: u32 = 1;
+
+    let engine = &mut *ctx.engine;
+    let _token = engine.read_rcx().context("GetTokenInformation RCX")?;
+    let class =
+        u32::try_from(engine.read_rdx().context("GetTokenInformation RDX")? & u64::from(u32::MAX))
+            .unwrap_or(0);
+    let info_va = engine.read_r8().context("GetTokenInformation R8")?;
+    let info_len =
+        u32::try_from(engine.read_r9().context("GetTokenInformation R9")? & u64::from(u32::MAX))
+            .unwrap_or(0);
+    // The fifth argument lives in the caller's home space at `[rsp+0x28]`.
+    let return_len_va = crate::win64_args::arg(engine, 4).unwrap_or(0);
+
+    // Payload size and the single scalar it carries, if it is a scalar class.
+    let (needed, scalar): (u32, Option<u32>) = match class {
+        TOKEN_TYPE_INFORMATION => (4, Some(TOKEN_PRIMARY)),
+        TOKEN_SESSION_ID => (4, Some(SESSION_ID)),
+        TOKEN_ELEVATION_TYPE_INFORMATION => (4, Some(TOKEN_ELEVATION_TYPE_DEFAULT)),
+        // Not elevated, so not restricted either, and not an app container.
+        TOKEN_ELEVATION_INFORMATION | TOKEN_HAS_RESTRICTIONS | TOKEN_IS_APP_CONTAINER => {
+            (4, Some(0))
+        }
+        // `TOKEN_STATISTICS`: two LUIDs, expiration, type, impersonation level,
+        // the dynamic charge/available pair, group and privilege counts, and a
+        // modified LUID. All zero except a primary token type.
+        TOKEN_STATISTICS_INFORMATION => (56, None),
+        _ => {
+            tracing::warn!(
+                target: "wiegui",
+                class,
+                "GetTokenInformation: unmodelled TOKEN_INFORMATION_CLASS, reporting invalid parameter"
+            );
+            ctx.last_error()
+                .set_process_last_error(u32::try_from(ERROR_INVALID_PARAMETER).unwrap_or(87));
+            return ctx.finish(0);
+        }
+    };
+
+    if return_len_va != 0 {
+        write_guest_u32(engine, return_len_va, needed).context("write token ReturnLength")?;
+    }
+    if info_len < needed || info_va == 0 {
+        ctx.last_error()
+            .set_process_last_error(u32::try_from(ERROR_INSUFFICIENT_BUFFER).unwrap_or(122));
+        return ctx.finish(0);
+    }
+
+    let mut payload = vec![0_u8; usize::try_from(needed).unwrap_or(0)];
+    if let Some(value) = scalar {
+        payload[0..4].copy_from_slice(&value.to_le_bytes());
+    } else {
+        // TOKEN_STATISTICS.TokenType sits after the two 8-byte LUIDs and the
+        // 8-byte expiration time.
+        payload[24..28].copy_from_slice(&TOKEN_PRIMARY.to_le_bytes());
+    }
+    engine
+        .mem_write(info_va, &payload)
+        .context("write token information payload")?;
+    return_bool(engine, true)
 }
 
 /// `BOOL AdjustTokenPrivileges(...)` — succeed without changing privileges.

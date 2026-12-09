@@ -50,6 +50,22 @@ pub fn handle_locale_name_to_lcid(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.finish(lcid)
 }
 
+/// `GetUserDefaultLCID` / `GetSystemDefaultLCID` / `GetThreadLocale` and their
+/// `…LangID` / `…UILanguage` siblings: the one fixed locale this module
+/// reports.
+///
+/// They are one handler because they are one answer. A LANGID and the LCID of
+/// its default sublanguage are numerically equal (`0x0409` is both), so the
+/// numeric pairs agree without a lookup table.
+///
+/// Deliberately not `user32::lang::ui_language`: that value selects *which*
+/// resource table a guest loads (`WIE_UI_LANGID` pins it), while these report
+/// the locale a program formats dates and numbers with. WIE has one of those,
+/// and [`USER_LOCALE_NAME`] names it.
+pub fn handle_fixed_locale_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(USER_LCID)
+}
+
 /// `GetThreadPreferredUILanguages(dwFlags, pulNumLanguages,
 /// pwszLanguagesBuffer, pcchLanguagesBuffer)`
 ///

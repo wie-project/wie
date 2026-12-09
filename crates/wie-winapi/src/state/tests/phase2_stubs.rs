@@ -142,6 +142,82 @@ fn test_slist_head_init_and_flush() {
 }
 
 #[test]
+fn test_slist_push_pop_roundtrip() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let head = 0x3000_u64;
+    let first = 0x4000_u64;
+    let second = 0x4100_u64;
+    write_regs(&mut engine, head, 0, 0, 0, 0);
+    dispatch_kernel32(&mut engine, &mut state, "InitializeSListHead");
+
+    write_regs(&mut engine, head, first, 0, 0, 0);
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "InterlockedPushEntrySList"),
+        0,
+        "push onto an empty list returns NULL"
+    );
+    write_regs(&mut engine, head, second, 0, 0, 0);
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "InterlockedPushEntrySList"),
+        first,
+        "push returns the previous head"
+    );
+    write_regs(&mut engine, head, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "QueryDepthSList"),
+        2,
+        "depth tracks both pushes"
+    );
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "InterlockedPopEntrySList"),
+        second,
+        "pop returns the most recent push (LIFO)"
+    );
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "InterlockedPopEntrySList"),
+        first
+    );
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "InterlockedPopEntrySList"),
+        0,
+        "empty list pops NULL"
+    );
+    write_regs(&mut engine, head, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "QueryDepthSList"),
+        0,
+        "depth saturates at empty"
+    );
+}
+
+#[test]
+fn test_system_parameters_info_for_dpi_answers_the_work_area() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let rect = 0x5000_u64;
+    // SPI_GETWORKAREA with a RECT out-parameter; the `dpi` argument is the
+    // fifth, so it is not in a register and the handler never reads it.
+    write_regs(&mut engine, 0x0030, 0, rect, 0, 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "SystemParametersInfoForDpi"),
+        1,
+        "the DPI variant answers the same action table"
+    );
+    let mut rect_bytes = [0_u8; 16];
+    engine.mem_read(rect, &mut rect_bytes).expect("work area");
+    let display = crate::DisplayMetrics::DEFAULT;
+    assert_eq!(
+        i32::from_le_bytes(rect_bytes[8..12].try_into().unwrap()),
+        display.width
+    );
+    assert_eq!(
+        i32::from_le_bytes(rect_bytes[12..16].try_into().unwrap()),
+        display.height
+    );
+}
+
+#[test]
 fn test_get_process_id_pseudohandle_returns_current_pid() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();

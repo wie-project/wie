@@ -244,6 +244,28 @@ pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
         .context("failed to write DEVMODEA")?;
     ctx.finish(1)
 }
+/// Handles `USER32.dll!AddClipboardFormatListener` — success, and nothing is
+/// ever posted back.
+///
+/// A listener window receives `WM_CLIPBOARDUPDATE`; WIE's clipboard has a
+/// single owner and no cross-process writer, so the notification never exists to
+/// send. Reporting the registration is what lets a guest that waits for the
+/// first update at least start.
+pub fn handle_add_clipboard_format_listener(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _hwnd = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!RemoveClipboardFormatListener` — success, symmetric
+/// with [`handle_add_clipboard_format_listener`].
+pub fn handle_remove_clipboard_format_listener(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _hwnd = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
 /// Handles `USER32.dll!FlashWindowEx` — no-op success.
 pub fn handle_flash_window_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _flash_info = ctx.engine.read_rcx()?;
@@ -283,6 +305,44 @@ pub fn handle_get_class_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     }
     ctx.finish(1)
 }
+/// Handles `USER32.dll!GetClassInfoW` — the same lookup as
+/// [`handle_get_class_info_ex_w`], filling the older `WNDCLASSW` (no `cbSize`,
+/// no `hIconSm`).
+///
+/// Both entry points must answer the same record: a guest that registers a
+/// class and then re-reads it through this one would otherwise see a different
+/// window procedure than the one it registered.
+pub fn handle_get_class_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let _instance = engine.read_rcx()?;
+    let class_name_va = read_arg(engine, ArgReg::Rdx, "GetClassInfoW")?;
+    let out_va = read_arg(engine, ArgReg::R8, "GetClassInfoW")?;
+    let class_name = super::read_guest_utf16_lossy(engine, class_name_va, 256)?;
+    let identifier = super::WindowClassIdentifier::Name(class_name);
+    let Some(record) = super::find_window_class(state, &identifier, true).cloned() else {
+        return ctx.finish(0);
+    };
+    if out_va != 0 {
+        let class = crate::guest_layout::WndClass {
+            style: record.style,
+            _pad: [0; 4],
+            window_proc: record.window_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            instance_handle: record.instance_handle,
+            icon_handle: record.icon_handle,
+            cursor_handle: record.cursor_handle,
+            background_brush: record.background_brush,
+            menu_name: record.menu_name,
+            class_name_ptr: 0,
+        };
+        engine
+            .mem_write(out_va, class.as_bytes())
+            .context("failed to write WNDCLASSW")?;
+    }
+    ctx.finish(1)
+}
 /// Handles `USER32.dll!GetClipboardSequenceNumber` — no clipboard changes.
 pub fn handle_get_clipboard_sequence_number(
     ctx: &mut HandlerContext<'_>,
@@ -293,10 +353,78 @@ pub fn handle_get_clipboard_sequence_number(
 pub fn handle_get_double_click_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(500)
 }
+/// `HPOWERNOTIFY` WIE hands to `RegisterPowerSettingNotification`: unique per
+/// registration, and never signalled.
+///
+/// A real handle comes from `PowerSettingRegisterNotification`; nothing here
+/// fires on a host power event, and the only thing a guest does with the value
+/// is hand it back to `UnregisterPowerSettingNotification`, so a synthetic
+/// handle is the honest "registered, will never notify".
+static NEXT_POWER_NOTIFY_HANDLE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x0000_0000_7200_0001);
+
+/// Handles `USER32.dll!RegisterPowerSettingNotification`.
+///
+/// `HPOWERNOTIFY RegisterPowerSettingNotification(HANDLE hRecipient, LPCGUID
+/// PowerSettingGuid, DWORD Flags)` — RCX/RDX/R8. Returns a distinct non-NULL
+/// handle per call, which is what a caller checks.
+pub fn handle_register_power_setting_notification(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _recipient = ctx.engine.read_rcx()?;
+    let _guid = ctx.engine.read_rdx()?;
+    let _flags = ctx.engine.read_r8()?;
+    // A process-wide counter rather than `ProcessState` state: the value is
+    // only ever compared for identity within one process, and WIE is one
+    // process per host process.
+    let handle = NEXT_POWER_NOTIFY_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.finish(handle)
+}
+
+/// Handles `USER32.dll!UnregisterPowerSettingNotification` — TRUE for any
+/// handle, since a registration is only ever a number here.
+pub fn handle_unregister_power_setting_notification(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _handle = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
 /// Handles `USER32.dll!GetKeyboardLayout` — a plausible default HKL (0).
 pub fn handle_get_keyboard_layout(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _tid = ctx.engine.read_rcx()?;
     ctx.finish(0)
+}
+
+/// The one keyboard layout `GetKeyboardLayoutList` reports: `MAKELONG(0x0409,
+/// 0x0409)`, the en-US layout whose LCID and language WIE reports everywhere
+/// else.
+///
+/// An `HKL` is `MAKELONG(LanguageId, DeviceHandle)`; Qt calls this to build its
+/// key map and then formats the result, so an empty list is not survivable
+/// while a one-entry list is exactly a stock Windows install.
+const HKL_EN_US: u64 = 0x0409_0409;
+
+/// Handles `USER32.dll!GetKeyboardLayoutList`.
+///
+/// `int GetKeyboardLayoutList(int nBuff, HKL *lpList)` — RCX/RDX. Returns the
+/// number of layouts copied, or the total count when `nBuff` is 0, which is the
+/// size query a caller does first.
+pub fn handle_get_keyboard_layout_list(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// One layout.
+    const LAYOUT_COUNT: u64 = 1;
+    let engine = &mut *ctx.engine;
+    let n_buff = engine.read_rcx()? & 0xffff_ffff;
+    let list_va = engine.read_rdx()?;
+    if n_buff == 0 || list_va == 0 {
+        return ctx.finish(LAYOUT_COUNT);
+    }
+    engine
+        .mem_write(list_va, &HKL_EN_US.to_le_bytes())
+        .context("failed to write GetKeyboardLayoutList output")?;
+    ctx.finish(LAYOUT_COUNT)
 }
 /// Handles `USER32.dll!GetMessageExtraInfo` — no extra info.
 pub fn handle_get_message_extra_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -677,6 +805,17 @@ pub fn handle_system_parameters_info_w(
 ) -> Result<WinApiHandlerResult> {
     handle_system_parameters_info_impl(ctx)
 }
+/// Handles `USER32.dll!SystemParametersInfoForDpi`.
+///
+/// The `dpi` argument is the fifth, so it arrives in a stack slot rather than a
+/// register: nothing here reads it, because the metrics this session reports
+/// are already the ones the window is drawn at. The action table is
+/// [`handle_system_parameters_info_impl`]'s.
+pub fn handle_system_parameters_info_for_dpi(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    handle_system_parameters_info_impl(ctx)
+}
 /// Handles `USER32.dll!ToUnicode` — no keyboard translation; returns 0.
 pub fn handle_to_unicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _vk = ctx.engine.read_rcx()?;
@@ -744,6 +883,104 @@ pub fn handle_set_thread_dpi_awareness_context(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let _context = ctx.engine.read_rcx()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!AreDpiAwarenessContextsEqual` — TRUE when the two
+/// arguments name the same context, which is a plain comparison: a
+/// `DPI_AWARENESS_CONTEXT` is its own identity, unlike an `HKL`.
+pub fn handle_are_dpi_awareness_contexts_equal(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let left = ctx.engine.read_rcx()?;
+    let right = ctx.engine.read_rdx()?;
+    ctx.finish(u64::from(left == right))
+}
+
+/// Handles `USER32.dll!IsValidDpiAwarenessContext` — TRUE only for the one
+/// context [`handle_get_thread_dpi_awareness_context`] hands out.
+///
+/// The valid `DPI_AWARENESS_CONTEXT` values are the five negative sentinels plus
+/// a per-monitor-aware handle; WIE reports one of them, so anything else is the
+/// documented FALSE rather than a guess.
+pub fn handle_is_valid_dpi_awareness_context(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let context = ctx.engine.read_rcx()?;
+    let valid = context == crate::win32u::DPI_AWARENESS_CONTEXT_SYSTEM_AWARE;
+    ctx.finish(u64::from(valid))
+}
+
+/// Handles `USER32.dll!GetThreadDpiAwarenessContext` — the same system-aware
+/// context [`crate::win32u::nt_user`] answers for the process.
+///
+/// One desktop at 96 dpi is the whole model (see
+/// `DPI_AWARENESS_CONTEXT_SYSTEM_AWARE`), and a thread cannot be more aware
+/// than its process here, so the two answers agree by construction.
+pub fn handle_get_thread_dpi_awareness_context(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(crate::win32u::DPI_AWARENESS_CONTEXT_SYSTEM_AWARE)
+}
+
+/// Handles `USER32.dll!GetAwarenessFromDpiAwarenessContext` —
+/// `DPI_AWARENESS_SYSTEM_AWARE` (`2`) for the context above, and
+/// `DPI_AWARENESS_INVALID` (`0`) for a null one, as Windows does.
+pub fn handle_get_awareness_from_dpi_awareness_context(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `DPI_AWARENESS_SYSTEM_AWARE`.
+    const SYSTEM_AWARE: u64 = 2;
+    let context = ctx.engine.read_rcx()?;
+    ctx.finish(if context == 0 { 0 } else { SYSTEM_AWARE })
+}
+
+/// Handles `USER32.dll!GetDpiFromDpiAwarenessContext` — the one 96 dpi
+/// [`handle_get_dpi_for_system`] reports.
+pub fn handle_get_dpi_from_dpi_awareness_context(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(96)
+}
+
+/// Handles `USER32.dll!GetDpiForMonitorInternal` — S_OK with the one 96 dpi
+/// [`handle_get_dpi_for_system`] reports, for whichever monitor is asked.
+///
+/// This is the behind-`shcore!GetDpiForMonitor` entry point, not a documented
+/// `user32` export: `shcore` resolves it by name while loading and stores the
+/// pointer in a static, so a missing export leaves that static NULL and the
+/// wrapper faults on its first per-monitor DPI query.
+pub fn handle_get_dpi_for_monitor_internal(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _monitor = ctx.engine.read_rcx()?;
+    let _dpi_type = ctx.engine.read_rdx()?;
+    let dpi_x_va = ctx.engine.read_r8()?;
+    let dpi_y_va = ctx.engine.read_r9()?;
+    if dpi_x_va != 0 {
+        write_u32(ctx.engine, dpi_x_va, 96)?;
+    }
+    if dpi_y_va != 0 {
+        write_u32(ctx.engine, dpi_y_va, 96)?;
+    }
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetProcessDpiAwarenessInternal` — S_OK with
+/// `PROCESS_SYSTEM_DPI_AWARE`, the awareness
+/// [`crate::win32u::DPI_AWARENESS_CONTEXT_SYSTEM_AWARE`] stands for.
+///
+/// Like [`handle_get_dpi_for_monitor_internal`], `shcore` loads this by name.
+pub fn handle_get_process_dpi_awareness_internal(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `PROCESS_SYSTEM_DPI_AWARE`.
+    const SYSTEM_DPI_AWARE: u32 = 2;
+    let _process = ctx.engine.read_rcx()?;
+    let awareness_va = ctx.engine.read_rdx()?;
+    if awareness_va != 0 {
+        write_u32(ctx.engine, awareness_va, SYSTEM_DPI_AWARE)?;
+    }
     ctx.finish(0)
 }
 
