@@ -9,7 +9,7 @@
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use wie_cpu::CpuEngine;
@@ -394,7 +394,9 @@ pub(crate) fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
     if normalized_name.starts_with("api-ms-win-crt-") || normalized_name == "ucrtbased.dll" {
         return Some("ucrtbase.dll");
     }
-    if normalized_name.starts_with("api-ms-win-core-com-") {
+    if normalized_name.starts_with("api-ms-win-core-com-")
+        || normalized_name.starts_with("api-ms-win-core-winrt-")
+    {
         return Some("combase.dll");
     }
     if normalized_name.starts_with("api-ms-win-shcore-") {
@@ -636,14 +638,29 @@ pub fn resolve_dll_path(
 
     // The pre-run fetch covers import tables only; a runtime DLL reached
     // through LoadLibrary alone can still be missing from the cache.
+    // Warn once per DLL name so polling loops (e.g. SDL/gamepad probing hid/xinput)
+    // do not spam the log infinitely.
     if let Some(dll) = crate::vfs::managed_guest_dll(&search_name) {
-        tracing::warn!(
-            "{} is not in the guest DLL cache; run `wie dlls fetch {}`",
-            dll.name,
-            dll.name
-        );
+        if record_missing_guest_dll_warning(dll.name) {
+            tracing::warn!(
+                "{} not cached (dynamic LoadLibrary) — run `wie dlls fetch {}` if needed",
+                dll.name,
+                dll.name
+            );
+        } else {
+            tracing::debug!("{} not cached (dynamic LoadLibrary)", dll.name);
+        }
     }
     None
+}
+
+/// Record a missing managed guest DLL name and return `true` only on the first
+/// occurrence in this process.
+fn record_missing_guest_dll_warning(name: &'static str) -> bool {
+    static WARNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(name)
 }
 
 /// Apply PE base relocations when a DLL is loaded at a different base than
@@ -1128,8 +1145,11 @@ pub fn load_dll(
             dependencies.push(import.library.clone());
         }
 
+        // An ordinal import names no export; a hosted DLL that publishes
+        // ordinals (`ws2_32`) answers with the export name WIE dispatches on.
         let name = if import.name.is_empty() {
-            format!("ORDINAL {}", import.ordinal)
+            crate::dispatch_table::resolve_ordinal_export(&import.library, import.ordinal)
+                .map_or_else(|| format!("ORDINAL {}", import.ordinal), str::to_owned)
         } else {
             import.name.clone()
         };
@@ -1182,6 +1202,19 @@ pub fn load_dll(
     // (the CRT's `_CxxThrowException`) has to unwind through its own frames
     // before it can reach the guest's catch handler.
     crate::exception::install_image_unwind_table(state, image_base, &map_plan.sections, pe_bytes);
+
+    // Static TLS: a DLL that declares `__declspec(thread)` data is reached
+    // through `gs:[0x58]` from its own code, so the loader owes it a process
+    // TLS index (written into its `AddressOfIndex` slot) and a data block on
+    // every thread — including the ones already running, which is why this
+    // registers rather than defers to the next attach.
+    if let Some(tls) = wie_pe::pe_tls_directory_from_parsed(&pe, pe_bytes)
+        .context("failed to parse DLL TLS directory")?
+    {
+        crate::tls::register_image(engine, state, image_base, &tls).with_context(|| {
+            format!("failed to register static TLS for {}", host_path.display())
+        })?;
+    }
 
     Ok(DllLoadResult {
         module,

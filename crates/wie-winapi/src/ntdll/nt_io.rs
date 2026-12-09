@@ -436,6 +436,183 @@ pub(super) fn handle_nt_fs_control_file(
     ctx.finish(status)
 }
 
+/// Handles `NtDeviceIoControlFile(HANDLE FileHandle, HANDLE Event,
+/// PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK,
+/// ULONG IoControlCode, PVOID InputBuffer, ULONG InputBufferLength,
+/// PVOID OutputBuffer, ULONG OutputBufferLength)`.
+///
+/// The `DeviceIoControl` sibling of [`handle_nt_fs_control_file`]: WIE models
+/// files and the console, not devices, so a valid file handle answers
+/// `STATUS_INVALID_DEVICE_REQUEST` — the status a real file system returns for
+/// a code it does not implement — and an unknown handle
+/// `STATUS_INVALID_HANDLE`. Both are honest "no such request", never a success
+/// with zero bytes behind it.
+///
+/// Presence matters as much as behaviour: libuv (Electron's file system) resolves
+/// this export once at startup and treats a NULL as fatal, so a missing
+/// `NtDeviceIoControlFile` kills the guest before its first file call.
+pub(super) fn handle_nt_device_io_control_file(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let handle = engine.read_rcx()?;
+    let io_status_va = arg(engine, 4)?;
+    let _io_control_code = arg(engine, 5)? & u64::from(u32::MAX);
+    let status = if is_open_file_handle(ctx.state, handle) {
+        STATUS_INVALID_DEVICE_REQUEST
+    } else {
+        STATUS_INVALID_HANDLE
+    };
+    if io_status_va != 0 {
+        write_guest_u64(engine, io_status_va.wrapping_add(IO_STATUS_INFORMATION), 0)?;
+    }
+    fill_io_status(engine, io_status_va, status)?;
+    ctx.finish(status)
+}
+
+/// `FILE_FS_*` classes WIE answers for a volume.
+const FILE_FS_VOLUME_INFORMATION: u64 = 1;
+const FILE_FS_DEVICE_INFORMATION: u64 = 4;
+/// `FILE_DEVICE_DISK` — guest `C:` is a host directory on a disk.
+const FILE_DEVICE_DISK: u32 = 7;
+/// `FILE_DEVICE_IS_MOUNTED` — the one characteristic WIE can honestly claim.
+const FILE_DEVICE_IS_MOUNTED: u32 = 0x1;
+/// `sizeof(FILE_FS_DEVICE_INFORMATION)`: `DeviceType` @0, `Characteristics` @4.
+const FILE_FS_DEVICE_SIZE: usize = 8;
+/// `sizeof(FILE_FS_VOLUME_INFORMATION)` with its one-`WCHAR` label tail:
+/// `VolumeCreationTime` @0, `VolumeSerialNumber` @8, `VolumeLabelLength` @12,
+/// `SupportsObjects` @16, padding, `VolumeLabel` @18, padded to 24.
+const FILE_FS_VOLUME_SIZE: usize = 24;
+/// The guest volume label WIE reports.
+const VOLUME_LABEL: &[u16] = &[b'W' as u16, b'I' as u16, b'E' as u16];
+
+/// Handles `NtQueryVolumeInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK,
+/// PVOID FsInformation, ULONG Length, FS_INFORMATION_CLASS)`.
+///
+/// WIE answers the two classes it can state without inventing numbers: the
+/// device type (a mounted disk) and the volume identity (a fixed label, the
+/// fixed file clock as creation time). `FileFsSizeInformation` is deliberately
+/// *not* answered — WIE has no host free-space source, and a fabricated capacity
+/// would be worse than the `STATUS_INVALID_INFO_CLASS` a caller can report.
+///
+/// Present for the same reason as [`handle_nt_set_information_file`]: libuv
+/// resolves this export once at startup and aborts the process when it is
+/// missing.
+pub(super) fn handle_nt_query_volume_information_file(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let handle = engine.read_rcx()?;
+    let io_status_va = engine.read_rdx()?;
+    let info_va = engine.read_r8()?;
+    let info_len = usize::try_from(engine.read_r9()? & u64::from(u32::MAX)).unwrap_or(0);
+    let info_class = arg(engine, 4)? & u64::from(u32::MAX);
+
+    if !is_open_file_handle(ctx.state, handle) {
+        fill_io_status(engine, io_status_va, STATUS_INVALID_HANDLE)?;
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    }
+    let fixed_size = match info_class {
+        FILE_FS_DEVICE_INFORMATION => FILE_FS_DEVICE_SIZE,
+        FILE_FS_VOLUME_INFORMATION => FILE_FS_VOLUME_SIZE,
+        _ => {
+            fill_io_status(engine, io_status_va, STATUS_INVALID_INFO_CLASS)?;
+            return ctx.finish(STATUS_INVALID_INFO_CLASS);
+        }
+    };
+    if info_va == 0 || info_len < fixed_size {
+        fill_io_status(engine, io_status_va, STATUS_INFO_LENGTH_MISMATCH)?;
+        return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
+    }
+
+    let mut out = vec![0_u8; fixed_size];
+    match info_class {
+        FILE_FS_DEVICE_INFORMATION => {
+            put_bytes(&mut out, 0, &FILE_DEVICE_DISK.to_le_bytes());
+            put_bytes(&mut out, 4, &FILE_DEVICE_IS_MOUNTED.to_le_bytes());
+        }
+        _ => {
+            put_bytes(
+                &mut out,
+                0,
+                &crate::kernel32::FIXED_SYSTEM_FILETIME.to_le_bytes(),
+            );
+            // A stable serial: the guest shares one C: volume per bottle, so a
+            // constant is the truth rather than a random stand-in.
+            put_bytes(&mut out, 8, &0x5749_4531_u32.to_le_bytes());
+            let label_bytes = u32::try_from(VOLUME_LABEL.len() * 2).unwrap_or(0);
+            put_bytes(&mut out, 12, &label_bytes.to_le_bytes());
+            for (i, unit) in VOLUME_LABEL.iter().enumerate() {
+                put_bytes(&mut out, 18 + i * 2, &unit.to_le_bytes());
+            }
+        }
+    }
+    engine.mem_write(info_va, &out)?;
+    write_guest_u64(
+        engine,
+        io_status_va.wrapping_add(IO_STATUS_INFORMATION),
+        u64::try_from(fixed_size).unwrap_or(0),
+    )?;
+    fill_io_status(engine, io_status_va, STATUS_SUCCESS)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// Handles `NtQueryDirectoryFile(...)`.
+///
+/// WIE enumerates directories through its own `FindFirstFile`/`FindNextFile`
+/// tables, so this NT spelling has no implementation to forward to and answers
+/// `STATUS_NOT_IMPLEMENTED` — a failure the caller reports, not an empty
+/// directory it would mistake for a real one. Present because libuv resolves it
+/// once at startup and aborts the process when it is missing.
+pub(super) fn handle_nt_query_directory_file(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let handle = engine.read_rcx()?;
+    let io_status_va = arg(engine, 4)?;
+    let status = if is_open_file_handle(ctx.state, handle) {
+        STATUS_NOT_IMPLEMENTED
+    } else {
+        STATUS_INVALID_HANDLE
+    };
+    if io_status_va != 0 {
+        write_guest_u64(engine, io_status_va.wrapping_add(IO_STATUS_INFORMATION), 0)?;
+    }
+    fill_io_status(engine, io_status_va, status)?;
+    ctx.finish(status)
+}
+
+/// Handles `NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK,
+/// PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS)`.
+///
+/// WIE's VFS has no settable file information yet — its timestamps are the
+/// fixed file clock and a truncate has its own Win32 spelling that nothing here
+/// forwards — so every class answers `STATUS_INVALID_INFO_CLASS` and an unknown
+/// handle `STATUS_INVALID_HANDLE`. Present because libuv resolves it once at
+/// startup next to [`handle_nt_device_io_control_file`]'s export and aborts the
+/// process when the lookup fails; a guest that reaches it at run time gets the
+/// failure it can report instead.
+pub(super) fn handle_nt_set_information_file(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let handle = engine.read_rcx()?;
+    let io_status_va = engine.read_rdx()?;
+    let _information_va = engine.read_r8()?;
+    let _length = engine.read_r9()?;
+    let _information_class = arg(engine, 4)? & u64::from(u32::MAX);
+    let status = if is_open_file_handle(ctx.state, handle) {
+        STATUS_INVALID_INFO_CLASS
+    } else {
+        STATUS_INVALID_HANDLE
+    };
+    if io_status_va != 0 {
+        write_guest_u64(engine, io_status_va.wrapping_add(IO_STATUS_INFORMATION), 0)?;
+    }
+    fill_io_status(engine, io_status_va, status)?;
+    ctx.finish(status)
+}
+
 /// Handles `NtCancelIoFileEx(HANDLE FileHandle, PIO_STATUS_BLOCK
 /// IoStatusBlockToCancel, PIO_STATUS_BLOCK IoStatusBlock)` — forwards to
 /// `CancelIo`.

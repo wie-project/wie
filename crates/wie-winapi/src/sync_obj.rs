@@ -191,6 +191,7 @@ impl SyncState {
             finished: Mutex::new(false),
             finished_cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
+            description: Mutex::new(Vec::new()),
         });
         self.thread_cpu.insert(tid, ctx);
         self.objects
@@ -349,10 +350,19 @@ impl SyncState {
             finished: Mutex::new(false),
             finished_cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
+            description: Mutex::new(Vec::new()),
         });
         self.objects
             .insert(handle, KernelObject::Thread(Arc::clone(&object)));
         (handle_u64, object)
+    }
+
+    /// Look up a thread object by guest TID.
+    pub fn thread_by_tid(&self, tid: u32) -> Option<Arc<ThreadObject>> {
+        self.objects.values().find_map(|object| match object {
+            KernelObject::Thread(t) if t.tid == tid => Some(Arc::clone(t)),
+            _ => None,
+        })
     }
 
     /// Look up a thread object by handle.
@@ -641,6 +651,9 @@ pub struct ThreadObject {
     pub finished_cv: Condvar,
     /// Inbox-parked joiners (Painpoint 1): `finish` wakes ALL of them.
     pub waiters: WaiterRegistry,
+    /// The thread's description (`SetThreadDescription`), as UTF-16 units
+    /// without a terminator. Empty until the guest names the thread.
+    pub description: Mutex<Vec<u16>>,
 }
 
 impl ThreadObject {

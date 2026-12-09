@@ -134,6 +134,7 @@ mod crypt32;
 mod soft_dispatch;
 pub mod sync_obj;
 pub mod thread;
+pub mod tls;
 pub mod user32;
 pub mod version;
 pub mod vfs;

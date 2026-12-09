@@ -4,15 +4,17 @@ use crate::guest_memory::{
 use crate::guest_string::{
     read_ansi_lossy as read_guest_ansi_lossy, read_utf16_lossy as read_guest_utf16_lossy,
 };
-use crate::kernel32::low_u32;
+use crate::kernel32::{allocate_fake_heap_block, low_u32};
 use crate::win64_args::arg;
 use crate::{HandlerContext, RegistryKey, WinApiHandlerResult, WinApiState};
 use anyhow::{Context, Result};
 
 pub(crate) mod crypt;
+pub(crate) mod etw;
 pub mod services;
 
 const ERROR_SUCCESS: u64 = 0;
+const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
 const ERROR_FILE_NOT_FOUND: u64 = 2;
 const ERROR_INVALID_HANDLE: u64 = 6;
 const ERROR_INVALID_PARAMETER: u64 = 87;
@@ -208,15 +210,34 @@ pub(crate) const EXPORTS: &[&str] = &[
     "cryptgethashparam",
     "crypthashdata",
     "cryptreleasecontext",
+    "buildtrusteewithsidw",
+    "setentriesinaclw",
     "closeservicehandle",
     "controlservice",
     "createservicea",
     "createservicew",
     "deleteservice",
+    "eventenabled",
+    "eventregister",
+    "eventsetinformation",
+    "eventunregister",
+    "eventwrite",
+    "eventwritetransfer",
     "enumservicesstatusexa",
     "enumservicesstatusexw",
     "getfilesecuritya",
     "getfilesecurityw",
+    "getsecuritydescriptorcontrol",
+    "getsecuritydescriptordacl",
+    "getsecuritydescriptorgroup",
+    "getsecuritydescriptorowner",
+    "getsecuritydescriptorsacl",
+    "getlengthsid",
+    "getsidsubauthority",
+    "getsidsubauthoritycount",
+    "getsecurityinfo",
+    "isvalidsecuritydescriptor",
+    "isvalidsid",
     "getusernamea",
     "getusernamew",
     "lookupprivilegevaluea",
@@ -349,6 +370,25 @@ pub fn dispatch_advapi32_extra(
         "getusernamea" => Ok(Some(crate::kernel32::handle_get_user_name_a(ctx)?)),
         "getfilesecurityw" | "getfilesecuritya" => Ok(Some(handle_get_file_security(ctx)?)),
         "setfilesecurityw" | "setfilesecuritya" => Ok(Some(handle_set_file_security(ctx)?)),
+        "getsecurityinfo" => Ok(Some(handle_get_security_info(ctx)?)),
+        "isvalidsid" => Ok(Some(handle_is_valid_sid(ctx)?)),
+        "getlengthsid" => Ok(Some(handle_get_length_sid(ctx)?)),
+        "getsidsubauthoritycount" => Ok(Some(handle_get_sid_sub_authority_count(ctx)?)),
+        "getsidsubauthority" => Ok(Some(handle_get_sid_sub_authority(ctx)?)),
+        "isvalidsecuritydescriptor" => Ok(Some(handle_is_valid_security_descriptor(ctx)?)),
+        "getsecuritydescriptorcontrol" => Ok(Some(handle_get_security_descriptor_control(ctx)?)),
+        "getsecuritydescriptorowner" => Ok(Some(handle_get_security_descriptor_owner(ctx)?)),
+        "getsecuritydescriptorgroup" => Ok(Some(handle_get_security_descriptor_group(ctx)?)),
+        "getsecuritydescriptorsacl" => Ok(Some(handle_get_security_descriptor_sacl(ctx)?)),
+        "getsecuritydescriptordacl" => Ok(Some(handle_get_security_descriptor_dacl(ctx)?)),
+        "buildtrusteewithsidw" => Ok(Some(handle_build_trustee_with_sid_w(ctx)?)),
+        "eventregister" => Ok(Some(etw::handle_event_register(ctx)?)),
+        "eventunregister" => Ok(Some(etw::handle_event_unregister(ctx)?)),
+        "eventsetinformation" => Ok(Some(etw::handle_event_set_information(ctx)?)),
+        "eventwrite" => Ok(Some(etw::handle_event_write(ctx)?)),
+        "eventwritetransfer" => Ok(Some(etw::handle_event_write_transfer(ctx)?)),
+        "eventenabled" => Ok(Some(etw::handle_event_enabled(ctx)?)),
+        "setentriesinaclw" => Ok(Some(handle_set_entries_in_acl_w(ctx)?)),
         "istextunicode" => Ok(Some(handle_istextunicode(ctx)?)),
         _ => Ok(None),
     }
@@ -491,6 +531,502 @@ fn handle_get_file_security(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         return return_bool(engine, true);
     }
     return_bool(engine, false)
+}
+
+/// Size of the self-relative `SECURITY_DESCRIPTOR` {@link handle_get_security_info}
+/// hands back: revision, control word, and four self-relative offsets.
+const EMPTY_SD_BYTES: u32 = 20;
+
+/// `SECURITY_DESCRIPTOR_CONTROL` bit saying the offsets are RVAs, not pointers.
+const SE_SELF_RELATIVE: u16 = 0x8000;
+
+/// `DWORD GetSecurityInfo(HANDLE, SE_OBJECT_TYPE, SECURITY_INFORMATION,
+///                        PSID *owner, PSID *group, PACL *dacl, PACL *sacl,
+///                        PSECURITY_DESCRIPTOR *sd)`
+///
+/// WIE models no ACLs, so every object answers "no security": a self-relative
+/// `SECURITY_DESCRIPTOR` with every SID and ACL offset zero, allocated from the
+/// guest heap because the caller frees it with `LocalFree`. The out-parameters
+/// stay NULL — an absent owner or ACL *is* a NULL pointer with the present bit
+/// clear, so a caller that inspects them sees exactly that.
+fn handle_get_security_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sid_owner = engine
+        .read_r9()
+        .context("failed to read GetSecurityInfo owner")?;
+
+    let sid_group = arg(engine, 4).context("failed to read GetSecurityInfo group")?;
+
+    let dacl = arg(engine, 5).context("failed to read GetSecurityInfo DACL")?;
+
+    let sacl = arg(engine, 6).context("failed to read GetSecurityInfo SACL")?;
+
+    let sd_va = arg(engine, 7).context("failed to read GetSecurityInfo descriptor")?;
+
+    for out in [sid_owner, sid_group, dacl, sacl] {
+        if out != 0 {
+            write_guest_u64(engine, out, 0)?;
+        }
+    }
+    let sd = allocate_fake_heap_block(engine, &ctx.heap, u64::from(EMPTY_SD_BYTES));
+    if sd == 0 {
+        return return_status(engine, ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let mut descriptor = [0_u8; EMPTY_SD_BYTES as usize];
+    descriptor[0] = 1; // SECURITY_DESCRIPTOR_REVISION
+    descriptor[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes());
+    engine
+        .mem_write(sd, &descriptor)
+        .context("failed to write GetSecurityInfo descriptor")?;
+    if sd_va != 0 {
+        write_guest_u64(engine, sd_va, sd)?;
+    }
+    return_status(engine, ERROR_SUCCESS)
+}
+
+/// Byte offsets inside the fixed `SECURITY_DESCRIPTOR` header.
+const SD_CONTROL: u64 = 2;
+/// Owner SID offset (RVA from the descriptor start when self-relative).
+const SD_OWNER: u64 = 4;
+const SD_GROUP: u64 = 8;
+const SD_SACL: u64 = 12;
+const SD_DACL: u64 = 16;
+
+/// Read the self-relative section pointer at `offset`, or 0 when absent.
+fn sd_section(engine: &mut dyn wie_cpu::CpuEngine, sd: u64, offset: u64) -> Result<u64> {
+    let mut word = [0_u8; 4];
+    read_bytes(engine, sd.saturating_add(offset), &mut word)?;
+    let rva = u32::from_le_bytes(word);
+    Ok(if rva == 0 {
+        0
+    } else {
+        sd.saturating_add(u64::from(rva))
+    })
+}
+
+/// `BOOL GetSecurityDescriptorControl(sd, PWORD control, PDWORD revision)`
+///
+/// The control word and revision are the only header fields that are absolute
+/// rather than self-relative offsets, so this is a straight read back.
+fn handle_get_security_descriptor_control(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sd = engine
+        .read_rcx()
+        .context("failed to read GetSecurityDescriptorControl descriptor")?;
+    let control_va = engine
+        .read_rdx()
+        .context("failed to read GetSecurityDescriptorControl control")?;
+    let revision_va = engine
+        .read_r8()
+        .context("failed to read GetSecurityDescriptorControl revision")?;
+    if sd == 0 {
+        return return_bool(engine, false);
+    }
+    let mut header = [0_u8; EMPTY_SD_BYTES as usize];
+    if read_bytes(engine, sd, &mut header).is_err() {
+        return return_bool(engine, false);
+    }
+    if control_va != 0 {
+        let control =
+            u16::from_le_bytes([header[SD_CONTROL as usize], header[SD_CONTROL as usize + 1]]);
+        engine
+            .mem_write(control_va, &control.to_le_bytes())
+            .context("failed to write GetSecurityDescriptorControl control")?;
+    }
+    if revision_va != 0 {
+        write_guest_u32(engine, revision_va, u32::from(header[0]))?;
+    }
+    return_bool(engine, true)
+}
+
+/// `BOOL GetSecurityDescriptorDacl/Sacl(sd, LPBOOL present, PACL *section,
+/// LPBOOL defaulted)` — the ACL variants, which carry a present flag.
+///
+/// An absent section is a NULL out-pointer with its present bit clear, which is
+/// exactly how WIE's empty descriptor describes every section.
+fn get_security_descriptor_acl_section(
+    ctx: &mut HandlerContext<'_>,
+    offset: u64,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sd = engine
+        .read_rcx()
+        .with_context(|| format!("failed to read {api} descriptor"))?;
+    let present_va = engine
+        .read_rdx()
+        .with_context(|| format!("failed to read {api} present"))?;
+    let section_va = engine
+        .read_r8()
+        .with_context(|| format!("failed to read {api} section"))?;
+    let defaulted_va = engine
+        .read_r9()
+        .with_context(|| format!("failed to read {api} defaulted"))?;
+    if sd == 0 {
+        return return_bool(engine, false);
+    }
+    let section = sd_section(engine, sd, offset)?;
+    if present_va != 0 {
+        write_guest_u32(engine, present_va, u32::from(section != 0))?;
+    }
+    if section_va != 0 {
+        write_guest_u64(engine, section_va, section)?;
+    }
+    if defaulted_va != 0 {
+        write_guest_u32(engine, defaulted_va, 0)?;
+    }
+    return_bool(engine, true)
+}
+
+/// `BOOL GetSecurityDescriptorOwner/Group(sd, PSID *section, LPBOOL defaulted)`
+/// — the SID variants, which have **no** present flag.
+///
+/// The shapes differ and must not be shared: the SID variants take the pointer
+/// in RDX and the BOOL in R8, so a handler that reads them as
+/// present-then-pointer writes the SID pointer over the caller's BOOL and eight
+/// bytes of BOOL over whatever follows it — in a `/GS` frame, the stack cookie.
+fn get_security_descriptor_sid_section(
+    ctx: &mut HandlerContext<'_>,
+    offset: u64,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sd = engine
+        .read_rcx()
+        .with_context(|| format!("failed to read {api} descriptor"))?;
+    let section_va = engine
+        .read_rdx()
+        .with_context(|| format!("failed to read {api} section"))?;
+    let defaulted_va = engine
+        .read_r8()
+        .with_context(|| format!("failed to read {api} defaulted"))?;
+    if sd == 0 {
+        return return_bool(engine, false);
+    }
+    let section = sd_section(engine, sd, offset)?;
+    if section_va != 0 {
+        write_guest_u64(engine, section_va, section)?;
+    }
+    if defaulted_va != 0 {
+        write_guest_u32(engine, defaulted_va, 0)?;
+    }
+    return_bool(engine, true)
+}
+
+/// `BOOL GetSecurityDescriptorOwner(sd, PSID *owner, LPBOOL defaulted)`.
+fn handle_get_security_descriptor_owner(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    get_security_descriptor_sid_section(ctx, SD_OWNER, "GetSecurityDescriptorOwner")
+}
+
+/// `BOOL GetSecurityDescriptorGroup(sd, PSID *group, LPBOOL defaulted)`.
+fn handle_get_security_descriptor_group(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    get_security_descriptor_sid_section(ctx, SD_GROUP, "GetSecurityDescriptorGroup")
+}
+
+/// `BOOL GetSecurityDescriptorSacl(sd, LPBOOL present, PACL *sacl, LPBOOL defaulted)`.
+fn handle_get_security_descriptor_sacl(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    get_security_descriptor_acl_section(ctx, SD_SACL, "GetSecurityDescriptorSacl")
+}
+
+/// `BOOL GetSecurityDescriptorDacl(sd, LPBOOL present, PACL *dacl, LPBOOL defaulted)`.
+fn handle_get_security_descriptor_dacl(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    get_security_descriptor_acl_section(ctx, SD_DACL, "GetSecurityDescriptorDacl")
+}
+
+/// `SID` header: `Revision`, `SubAuthorityCount`, then a 6-byte identifier
+/// authority and the sub-authorities, each 4 bytes.
+const SID_HEADER_BYTES: u64 = 8;
+/// A `SID` is at most 15 sub-authorities (the count field is a byte, and
+/// `SID_MAX_SUB_AUTHORITIES` bounds it by the 68-byte maximum SID size).
+const SID_MAX_SUB_AUTHORITIES: u8 = 15;
+
+/// Read a SID's `SubAuthorityCount`, or `None` when the pointer is not a SID
+/// this emulator can read.
+fn sid_sub_authority_count(engine: &mut dyn wie_cpu::CpuEngine, sid: u64) -> Option<u8> {
+    if sid == 0 {
+        return None;
+    }
+    let mut header = [0_u8; 2];
+    read_bytes(engine, sid, &mut header).ok()?;
+    if header[0] != 1 {
+        return None;
+    }
+    Some(header[1])
+}
+
+/// `BOOL IsValidSid(PSID sid)`.
+///
+/// Revision 1 and a sub-authority count within `SID_MAX_SUB_AUTHORITIES` is
+/// what the bytes can prove. WIE hands out no owner or group SID, so the answer
+/// a caller gets for the NULL it received is FALSE — which is exactly what that
+/// NULL means.
+fn handle_is_valid_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sid = engine.read_rcx().context("failed to read IsValidSid SID")?;
+    let valid =
+        sid_sub_authority_count(engine, sid).is_some_and(|count| count <= SID_MAX_SUB_AUTHORITIES);
+    return_bool(engine, valid)
+}
+
+/// `DWORD GetLengthSid(PSID sid)` — `8 + 4 * SubAuthorityCount`, or 0 when the
+/// pointer is not a readable SID (Windows has no answer for that either).
+fn handle_get_length_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sid = engine
+        .read_rcx()
+        .context("failed to read GetLengthSid SID")?;
+    let length = sid_sub_authority_count(engine, sid)
+        .map_or(0, |count| SID_HEADER_BYTES + 4 * u64::from(count));
+    ctx.finish(length)
+}
+
+/// `PUCHAR GetSidSubAuthorityCount(PSID sid)` — the count byte itself.
+fn handle_get_sid_sub_authority_count(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sid = engine
+        .read_rcx()
+        .context("failed to read GetSidSubAuthorityCount SID")?;
+    let count_va = if sid_sub_authority_count(engine, sid).is_some() {
+        sid.saturating_add(1)
+    } else {
+        0
+    };
+    ctx.finish(count_va)
+}
+
+/// `PDWORD GetSidSubAuthority(PSID sid, DWORD index)` — NULL past the count.
+fn handle_get_sid_sub_authority(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sid = engine
+        .read_rcx()
+        .context("failed to read GetSidSubAuthority SID")?;
+    let index = engine
+        .read_rdx()
+        .context("failed to read GetSidSubAuthority index")?;
+    let sub_authority = match sid_sub_authority_count(engine, sid) {
+        Some(count) if index < u64::from(count) => sid
+            .saturating_add(SID_HEADER_BYTES)
+            .saturating_add(index.saturating_mul(4)),
+        _ => 0,
+    };
+    ctx.finish(sub_authority)
+}
+
+/// `EXPLICIT_ACCESS_W` on x64: three DWORDs, padding, then the trustee.
+const EXPLICIT_ACCESS_W_BYTES: u64 = 48;
+/// The trustee starts after the three DWORDs and their padding.
+const EXPLICIT_ACCESS_W_TRUSTEE: u64 = 16;
+/// `TRUSTEE_W` field offsets inside an explicit-access entry.
+const TRUSTEE_FORM_OFFSET: u64 = 12;
+const TRUSTEE_NAME_OFFSET: u64 = 24;
+/// `ACCESS_ALLOWED_ACE_TYPE` / `ACCESS_DENIED_ACE_TYPE`.
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+/// `ACL_REVISION` — the only revision a DACL built here needs.
+const ACL_REVISION: u8 = 2;
+/// An empty ACL is its own header and nothing else.
+const ACL_HEADER_BYTES: u64 = 8;
+/// `DENY_ACCESS` / `REVOKE_ACCESS` — the two modes that change an ACE's type.
+const DENY_ACCESS: u64 = 3;
+const REVOKE_ACCESS: u64 = 4;
+
+/// One ACE under construction: its type, mask, and the SID it names.
+struct Ace {
+    ace_type: u8,
+    mask: u32,
+    sid: u64,
+    sid_bytes: u64,
+}
+
+impl Ace {
+    /// `ACCESS_*_ACE` header (type, flags, size, mask) plus the SID, padded to
+    /// the 4-byte alignment every ACE after it needs.
+    fn size(&self) -> u64 {
+        let raw = 8 + self.sid_bytes;
+        raw.saturating_add(3) & !3
+    }
+}
+
+/// `DWORD SetEntriesInAclW(ULONG count, PEXPLICIT_ACCESS_W entries,
+/// PACL old_acl, PACL *new_acl)`
+///
+/// Builds an ACL out of the SID trustees the caller asked for. WIE enforces no
+/// ACLs, so the ACE list is written for inspection only — but it is written
+/// faithfully (real `ACCESS_ALLOWED_ACE`/`ACCESS_DENIED_ACE` records with the
+/// caller's masks and SIDs), because the next call in these chains hands the
+/// ACL straight back to `SetSecurityInfo`.
+///
+/// `REVOKE_ACCESS` drops an entry: revoking from an ACL WIE never tracked has
+/// nothing to remove. `old_acl` is ignored — the new ACL carries only the
+/// entries in this request, which is what the API's contract asks for.
+fn handle_set_entries_in_acl_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let count = engine
+        .read_rcx()
+        .context("failed to read SetEntriesInAclW count")?;
+    let entries = engine
+        .read_rdx()
+        .context("failed to read SetEntriesInAclW entries")?;
+    let _old_acl = engine
+        .read_r8()
+        .context("failed to read SetEntriesInAclW old ACL")?;
+    let new_acl_va = engine
+        .read_r9()
+        .context("failed to read SetEntriesInAclW new ACL")?;
+    if new_acl_va == 0 {
+        return return_status(engine, ERROR_INVALID_PARAMETER);
+    }
+
+    let mut aces: Vec<Ace> = Vec::new();
+    for index in 0..count.min(64) {
+        let base = entries.saturating_add(index.saturating_mul(EXPLICIT_ACCESS_W_BYTES));
+        let mut head = [0_u8; 16];
+        if read_bytes(engine, base, &mut head).is_err() {
+            break;
+        }
+        let mask = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let mode = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+        let mut trustee = [0_u8; 8];
+        if read_bytes(
+            engine,
+            base.saturating_add(EXPLICIT_ACCESS_W_TRUSTEE + TRUSTEE_FORM_OFFSET),
+            &mut trustee,
+        )
+        .is_err()
+        {
+            break;
+        }
+        let form = u64::from(u32::from_le_bytes([
+            trustee[0], trustee[1], trustee[2], trustee[3],
+        ]));
+        // Only SID trustees: a name trustee would need LookupAccountName, which
+        // resolves users this emulator does not have.
+        if form != u64::from(TRUSTEE_IS_SID) || mode == REVOKE_ACCESS {
+            continue;
+        }
+        let mut name = [0_u8; 8];
+        if read_bytes(
+            engine,
+            base.saturating_add(EXPLICIT_ACCESS_W_TRUSTEE + TRUSTEE_NAME_OFFSET),
+            &mut name,
+        )
+        .is_err()
+        {
+            break;
+        }
+        let sid = u64::from_le_bytes(name);
+        let Some(sub_authorities) = sid_sub_authority_count(engine, sid) else {
+            continue;
+        };
+        let ace_type = if mode == DENY_ACCESS {
+            ACCESS_DENIED_ACE_TYPE
+        } else {
+            ACCESS_ALLOWED_ACE_TYPE
+        };
+        aces.push(Ace {
+            ace_type,
+            mask,
+            sid,
+            sid_bytes: SID_HEADER_BYTES + 4 * u64::from(sub_authorities),
+        });
+    }
+
+    let acl_size = aces.iter().fold(ACL_HEADER_BYTES, |total, ace| {
+        total.saturating_add(ace.size())
+    });
+    let acl = allocate_fake_heap_block(engine, &ctx.heap, acl_size);
+    if acl == 0 {
+        return return_status(engine, ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let mut bytes = vec![0_u8; usize::try_from(acl_size).unwrap_or(0)];
+    bytes[0] = ACL_REVISION;
+    bytes[2..4].copy_from_slice(&u16::try_from(acl_size).unwrap_or(u16::MAX).to_le_bytes());
+    bytes[4..6].copy_from_slice(&u16::try_from(aces.len()).unwrap_or(u16::MAX).to_le_bytes());
+    let mut caret = usize::try_from(ACL_HEADER_BYTES).unwrap_or(0);
+    for ace in &aces {
+        let size = u16::try_from(ace.size()).unwrap_or(0);
+        bytes[caret] = ace.ace_type;
+        bytes[caret + 1] = 0; // AceFlags
+        bytes[caret + 2..caret + 4].copy_from_slice(&size.to_le_bytes());
+        bytes[caret + 4..caret + 8].copy_from_slice(&ace.mask.to_le_bytes());
+        let sid_len = usize::try_from(ace.sid_bytes).unwrap_or(0);
+        read_bytes(engine, ace.sid, &mut bytes[caret + 8..caret + 8 + sid_len])?;
+        caret = caret.saturating_add(usize::try_from(ace.size()).unwrap_or(0));
+    }
+    engine
+        .mem_write(acl, &bytes)
+        .context("failed to write SetEntriesInAclW ACL")?;
+    write_guest_u64(engine, new_acl_va, acl)?;
+    return_status(engine, ERROR_SUCCESS)
+}
+
+/// `TRUSTEE_W` on x64: pointer, two enums, padding, then the name pointer.
+const TRUSTEE_W_BYTES: u64 = 32;
+/// `NO_MULTIPLE_TRUSTEE` — this trustee is not part of a list.
+const NO_MULTIPLE_TRUSTEE: u32 = 0;
+/// `TRUSTEE_IS_SID` — `ptstrName` holds a SID, not a name string.
+const TRUSTEE_IS_SID: u32 = 0;
+/// `TRUSTEE_IS_UNKNOWN` — the SID type is resolved when the trustee is used.
+const TRUSTEE_IS_UNKNOWN: u32 = 0;
+
+/// `void BuildTrusteeWithSidW(PTRUSTEEW trustee, PSID sid)`
+///
+/// Fills the struct exactly as Windows does; the SID is stored by reference,
+/// not copied, so the caller's pointer must stay alive until the trustee is
+/// used. Callers reach this while cloning a security descriptor's owner into an
+/// ACL entry, which is why the answer must be a real `TRUSTEE_IS_SID` form.
+fn handle_build_trustee_with_sid_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let trustee = engine
+        .read_rcx()
+        .context("failed to read BuildTrusteeWithSidW trustee")?;
+    let sid = engine
+        .read_rdx()
+        .context("failed to read BuildTrusteeWithSidW SID")?;
+
+    if trustee == 0 {
+        return ctx.finish(0);
+    }
+    let mut bytes = [0_u8; TRUSTEE_W_BYTES as usize];
+    // pMultipleTrustee = NULL (already zero).
+    bytes[8..12].copy_from_slice(&NO_MULTIPLE_TRUSTEE.to_le_bytes());
+    bytes[12..16].copy_from_slice(&TRUSTEE_IS_SID.to_le_bytes());
+    bytes[16..20].copy_from_slice(&TRUSTEE_IS_UNKNOWN.to_le_bytes());
+    bytes[24..32].copy_from_slice(&sid.to_le_bytes());
+    engine
+        .mem_write(trustee, &bytes)
+        .context("failed to write BuildTrusteeWithSidW trustee")?;
+    // The API returns nothing.
+    ctx.finish(0)
+}
+
+/// `BOOL IsValidSecurityDescriptor(PSECURITY_DESCRIPTOR sd)`
+///
+/// Only what the buffer itself proves: it reads back and carries revision 1,
+/// the only revision Windows defines. The empty descriptor
+/// {@link handle_get_security_info} hands out has to pass here — the callers
+/// that reach this API are the ones that just asked for one.
+fn handle_is_valid_security_descriptor(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sd = engine
+        .read_rcx()
+        .context("failed to read IsValidSecurityDescriptor descriptor")?;
+
+    let mut header = [0_u8; EMPTY_SD_BYTES as usize];
+    let valid = sd != 0 && read_bytes(engine, sd, &mut header).is_ok() && header[0] == 1;
+    return_bool(engine, valid)
 }
 
 /// `BOOL SetFileSecurityW(...)` — accept.

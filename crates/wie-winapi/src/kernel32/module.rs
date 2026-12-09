@@ -2,7 +2,8 @@ use super::{
     Context, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND, FAKE_ADVAPI32_MODULE,
     FAKE_GDI32_MODULE, FAKE_KERNEL32_MODULE, FAKE_NTDLL_MODULE, FAKE_USER32_MODULE,
-    FAKE_WINMM_MODULE, HandlerContext, INVALID_FILE_ATTRIBUTES, Result, WinApiHandlerResult,
+    FAKE_COMBASE_MODULE, FAKE_WINMM_MODULE, HandlerContext, INVALID_FILE_ATTRIBUTES, Result,
+    WinApiHandlerResult,
     WinApiState, copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer, dll_loader,
     find_resource_by_handle, guest_basename, paths_match_guest, read_ansi_string_from_cpu,
     read_guest_ansi_lossy, read_guest_utf16_lossy, read_wide_string_from_cpu, register_resource,
@@ -201,14 +202,39 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("vulkan-1.dll", 0x6103_B000),
     ("winevulkan.dll", 0x6103_B000),
     ("webview2loader.dll", 0x6103_D000),
+    ("combase.dll", FAKE_COMBASE_MODULE),
 ];
 
+/// The fake module handle of a host-served builtin DLL named `name`, following
+/// the API-set alias.
+///
+/// The alias half matters because an API set is a *forwarder*, not a module: on
+/// Windows `api-ms-win-core-winrt-l1-1-0.dll` is `combase.dll`, and a guest that
+/// `LoadLibrary`s the API set — Chromium's delay-load helper does, for
+/// `RoGetActivationFactory` — must get the handle its imports would get, so the
+/// `GetProcAddress` that follows resolves against the module that serves it.
 fn builtin_fake_handle_for_name(name: &str) -> Option<u64> {
     let norm = dll_loader::normalize_dll_name(name);
-    BUILTIN_FAKE_HANDLES
-        .iter()
-        .find(|(lib, _)| *lib == norm.as_str())
-        .map(|(_, h)| *h)
+    let lookup = |library: &str| {
+        BUILTIN_FAKE_HANDLES
+            .iter()
+            .find(|(lib, _)| *lib == library)
+            .map(|(_, h)| *h)
+    };
+    lookup(&norm).or_else(|| {
+        let alias = dll_loader::crt_alias_target(&norm)?;
+        lookup(alias)
+    })
+}
+
+/// True when `name` is an API set that forwards to a host-served builtin.
+///
+/// [`builtin_fake_handle_for_name`] answers such a name through its alias, so
+/// the load policy has to agree that the name is host-served rather than a guest
+/// module to search the disk for.
+pub(crate) fn is_host_builtin_api_set(name: &str) -> bool {
+    dll_loader::crt_alias_target(&dll_loader::normalize_dll_name(name))
+        .is_some_and(|alias| builtin_fake_handle_for_name(alias).is_some())
 }
 
 fn builtin_library_for_fake_handle(handle: u64) -> Option<&'static str> {
@@ -568,6 +594,22 @@ pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     };
 
     let address = lookup_export(engine, state, module_handle, &proc_name, ordinal)?;
+    if address == 0 {
+        // A miss is either a guest probing the surface (normal) or the first
+        // sign of a feature that will abort: name it at `debug` so a run that
+        // stops later can be traced back to the lookup that returned NULL.
+        let caller = engine
+            .read_rsp()
+            .ok()
+            .and_then(|rsp| crate::guest_memory::read_u64(engine, rsp).ok())
+            .unwrap_or(0);
+        tracing::debug!(
+            module = format_args!("{module_handle:#x}"),
+            proc = %proc_name,
+            caller = format_args!("{caller:#x}"),
+            "GetProcAddress miss"
+        );
+    }
     state.process.last_error = if address == 0 {
         ERROR_PROC_NOT_FOUND
     } else {
@@ -588,6 +630,16 @@ fn lookup_export(
     proc_name: &str,
     ordinal: Option<u16>,
 ) -> Result<u64> {
+    // A hosted DLL may publish an export only at an ordinal (the Winsock 1.1
+    // entry points in `ws2_32`); WIE's dispatch is name-keyed, so translate
+    // before the name lookups rather than reporting `ORDINAL n` as missing.
+    let proc_name = ordinal
+        .and_then(|ordinal| {
+            builtin_library_for_fake_handle(module_handle)
+                .and_then(|library| crate::dispatch_table::resolve_ordinal_export(library, ordinal))
+        })
+        .unwrap_or(proc_name);
+
     // Two modules may export one name, so the module is part of the key.
     let name_key = format!("{module_handle:#x}!{}", proc_name.to_ascii_lowercase());
 
@@ -1135,23 +1187,36 @@ pub(crate) fn module_containing(
     None
 }
 /// Handles `KERNEL32.dll!GetModuleHandleExW`.
+pub fn handle_get_module_handle_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_module_handle_ex(ctx, true)
+}
+/// Handles `KERNEL32.dll!GetModuleHandleExA` — the ANSI spelling, so
+/// `lpModuleName` is captured in the guest code page.
+pub fn handle_get_module_handle_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_module_handle_ex(ctx, false)
+}
+/// Shared body of `GetModuleHandleExA` / `GetModuleHandleExW`.
 ///
 /// Supports `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (resolve the module
-/// containing `lpModuleName`); otherwise behaves like `GetModuleHandleW` and
-/// writes the handle to `phModule`.
-pub fn handle_get_module_handle_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+/// containing `lpModuleName`); otherwise behaves like `GetModuleHandleA`/`W`
+/// and writes the handle to `phModule`.
+pub(crate) fn get_module_handle_ex(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "GetModuleHandleEx";
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let environment = ctx.environment;
     let flags = engine
         .read_rcx()
-        .context("failed to read RCX for GetModuleHandleExW")?;
+        .with_context(|| format!("{API}: failed to read RCX"))?;
     let module_name_va = engine
         .read_rdx()
-        .context("failed to read RDX for GetModuleHandleExW")?;
+        .with_context(|| format!("{API}: failed to read RDX"))?;
     let out_va = engine
         .read_r8()
-        .context("failed to read R8 for GetModuleHandleExW")?;
+        .with_context(|| format!("{API}: failed to read R8"))?;
 
     let handle = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
         if module_name_va == 0 {
@@ -1164,7 +1229,11 @@ pub fn handle_get_module_handle_ex_w(ctx: &mut HandlerContext<'_>) -> Result<Win
     } else if module_name_va == 0 {
         environment.image_base
     } else {
-        let name = read_wide_string_from_cpu(engine, module_name_va, MAX_PATH)?;
+        let name = if wide {
+            read_wide_string_from_cpu(engine, module_name_va, MAX_PATH)?
+        } else {
+            read_guest_ansi_lossy(engine, module_name_va, MAX_PATH)?
+        };
         resolve_loaded_module_handle(&name, environment.image_base, state)
     };
 

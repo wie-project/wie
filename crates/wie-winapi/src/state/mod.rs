@@ -129,6 +129,8 @@ pub struct KernelState {
     /// between them. Keyed by TID for the same reason [`Self::seh_pending`]
     /// is: two guest threads logging at once would otherwise swap prefixes.
     pub wine_dbg_prefix: ahash::HashMap<u32, String>,
+    /// Guest vectored exception handlers (`AddVectoredExceptionHandler`).
+    pub vectored_handlers: seh::VectoredHandlers,
 }
 
 /// Identifies a slot in [`DllStateMap`]. One variant per emulated DLL
@@ -1324,9 +1326,6 @@ impl WinApiState {
         }
     }
 
-    pub fn set_guest_fls_table_va(&mut self, table_va: u64) {
-        self.heap_state.guest_fls_table_va = table_va;
-    }
 
     /// Replace the session's volume table (guest drive → host root mapping).
     pub fn set_volumes(&mut self, volumes: crate::vfs::VolumeConfig) {
@@ -1596,8 +1595,9 @@ impl WinApiState {
 // The replacement is not a builder. A builder with one setter per field would
 // be the same surface in method syntax — the honest objection, and it is
 // correct. What the runtime actually has is *session inputs*: a heap range, the
-// mapped exe, the module identity, two guest VAs, an environment, and two
-// bottle roots. [`SessionInit`] is that list (11 values), and every remaining
+// mapped exe, the module identity, three guest VAs (FLS table, file mirror,
+// static-TLS arena), an environment, and two bottle roots. [`SessionInit`] is
+// that list (13 values), and every remaining
 // field of the state is a constant or a derivative that belongs here rather
 // than in the caller. [`WinApiState::empty`] is the same idea for the bare
 // fixture state a handler-level test needs.
@@ -1620,10 +1620,12 @@ pub struct SessionInit {
     pub module_path: String,
     /// Guest current directory (Windows form, not yet UTF-16).
     pub current_directory: String,
-    /// Guest VA of the FLS value table.
-    pub guest_fls_table_va: u64,
     /// Guest VA of the file-content mirror arena.
     pub guest_file_data_va: u64,
+    /// Guest VA the per-thread static-TLS blocks are carved from.
+    pub tls_arena_base: u64,
+    /// Size of that arena in bytes.
+    pub tls_arena_size: usize,
     /// Win32 process environment, `(name, value)` in insertion order.
     pub environment: Vec<(String, String)>,
     /// Legacy single C: bottle root.
@@ -1661,7 +1663,6 @@ impl WinApiState {
                 ))),
                 next_fls_index: 1,
                 fls_slots: Vec::new(),
-                guest_fls_table_va: init.guest_fls_table_va,
             },
             process: ProcessState {
                 last_error: 0,
@@ -1683,6 +1684,7 @@ impl WinApiState {
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::new(),
                 wine_dbg_prefix: ahash::HashMap::new(),
+                vectored_handlers: seh::VectoredHandlers::default(),
             },
             file_io: FileIoState {
                 executable_file_size,
@@ -1717,6 +1719,7 @@ impl WinApiState {
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
                 host_exports: ahash::HashMap::new(),
                 lifecycle: Default::default(),
+                tls: crate::tls::TlsRegistry::new(init.tls_arena_base, init.tls_arena_size),
             },
         })
     }
@@ -1739,7 +1742,6 @@ impl WinApiState {
                 ))),
                 next_fls_index: 0,
                 fls_slots: Vec::new(),
-                guest_fls_table_va: 0,
             },
             process: ProcessState {
                 last_error: 0,
@@ -1761,6 +1763,7 @@ impl WinApiState {
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::new(),
                 wine_dbg_prefix: ahash::HashMap::new(),
+                vectored_handlers: seh::VectoredHandlers::default(),
             },
             file_io: FileIoState {
                 executable_file_size: 0,
@@ -1795,6 +1798,7 @@ impl WinApiState {
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
                 host_exports: ahash::HashMap::new(),
                 lifecycle: Default::default(),
+                tls: Default::default(),
             },
         }
     }

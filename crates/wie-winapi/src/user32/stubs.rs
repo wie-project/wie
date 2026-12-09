@@ -514,14 +514,18 @@ pub fn handle_pt_in_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let inside = x >= rect_edges[0] && x < rect_edges[2] && y >= rect_edges[1] && y < rect_edges[3];
     ctx.finish(u64::from(inside))
 }
-/// Handles `USER32.dll!RegisterDeviceNotificationW` — no device notifications.
+/// Handles `USER32.dll!RegisterDeviceNotificationW` — returns a non-null
+/// sentinel `HDEVNOTIFY` (no host device notifications are ever delivered;
+/// `UnregisterDeviceNotification` accepts it). Returning NULL causes callers
+/// such as Wine's `xinput1_4.dll` device-notification thread to abort before
+/// signaling their startup event, deadlocking `SDL_Init`.
 pub fn handle_register_device_notification_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let _recipient = ctx.engine.read_rcx()?;
     let _filter = ctx.engine.read_rdx()?;
     let _flags = ctx.engine.read_r8()?;
-    ctx.finish(0)
+    ctx.finish(0x5544_0001)
 }
 /// Handles `USER32.dll!RegisterHotKey` — accepted, no host hotkeys installed.
 pub fn handle_register_hot_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -809,7 +813,13 @@ pub fn handle_map_window_points(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::handle_msg_wait_for_multiple_objects_ex;
+    use super::{
+        ERROR_INSUFFICIENT_BUFFER, FAKE_DESKTOP_HANDLE, FAKE_WINDOW_STATION_HANDLE, UOI_NAME,
+        UOI_TYPE, handle_close_desktop, handle_close_window_station, handle_create_window_station,
+        handle_get_process_window_station, handle_get_thread_desktop,
+        handle_get_user_object_information_w, handle_msg_wait_for_multiple_objects_ex,
+        handle_set_thread_desktop,
+    };
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use crate::{HandlerContext, WinApiState};
     use wie_cpu::CpuEngine;
@@ -845,6 +855,141 @@ mod tests {
         ))
         .expect("MsgWaitForMultipleObjectsEx handler should succeed")
         .return_value
+    }
+
+    /// Read a NUL-terminated UTF-16 string out of the guest.
+    fn read_wide(engine: &mut wie_cpu::IcedCpu, va: u64) -> String {
+        let mut units = Vec::new();
+        loop {
+            let mut word = [0_u8; 2];
+            engine
+                .mem_read(va + units.len() as u64 * 2, &mut word)
+                .expect("read wide");
+            let unit = u16::from_le_bytes(word);
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    /// The window-station probe answers with `WinSta0`'s identity: the station
+    /// name, its object type, and `WSF_VISIBLE` in its flags.
+    #[test]
+    fn user_object_information_names_the_interactive_station() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        const INFO: u64 = 0x3000;
+        const NEEDED: u64 = 0x3100;
+        let run = |engine: &mut wie_cpu::IcedCpu, state: &mut WinApiState, index: u64, len: u64| {
+            engine.write_rcx(FAKE_WINDOW_STATION_HANDLE).ok();
+            engine.write_rdx(index).ok();
+            engine.write_r8(INFO).ok();
+            engine.write_r9(len).ok();
+            engine.write_rsp(STACK_TOP).ok();
+            engine
+                .mem_write(STACK_TOP + 0x28, &NEEDED.to_le_bytes())
+                .expect("lpnLengthNeeded");
+            handle_get_user_object_information_w(&mut HandlerContext::new(
+                engine,
+                test_environment(),
+                state,
+            ))
+            .expect("GetUserObjectInformationW")
+            .return_value
+        };
+
+        assert_eq!(run(&mut engine, &mut state, UOI_NAME, 64), 1);
+        assert_eq!(read_wide(&mut engine, INFO), "WinSta0");
+        assert_eq!(run(&mut engine, &mut state, UOI_TYPE, 64), 1);
+        assert_eq!(read_wide(&mut engine, INFO), "WindowStation");
+
+        // A short buffer reports the size it needs and fails.
+        let mut needed = [0_u8; 4];
+        engine.mem_read(NEEDED, &mut needed).expect("read needed");
+        assert_eq!(
+            u32::from_le_bytes(needed),
+            28,
+            "\"WindowStation\" is 13 UTF-16 units plus the NUL, in bytes"
+        );
+        assert_eq!(run(&mut engine, &mut state, UOI_NAME, 4), 0);
+        assert_eq!(
+            state.process.last_error, ERROR_INSUFFICIENT_BUFFER,
+            "a short buffer is ERROR_INSUFFICIENT_BUFFER"
+        );
+    }
+
+    /// Creating a station or desktop aliases WIE's single pair, and closing
+    /// one does not take the window system away: the handle keeps answering.
+    ///
+    /// The sandbox creates an alternate desktop to isolate itself; a refused
+    /// handle sends it down its "no desktop" path, and a torn-down one leaves
+    /// the guest with no station at all — neither is a state WIE represents.
+    #[test]
+    fn window_station_lifecycle_keeps_the_single_station() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        let call =
+            |engine: &mut wie_cpu::IcedCpu,
+             state: &mut WinApiState,
+             f: fn(&mut HandlerContext<'_>) -> anyhow::Result<crate::WinApiHandlerResult>,
+             arg: u64| {
+                engine.write_rcx(arg).ok();
+                engine.write_rsp(STACK_TOP).ok();
+                f(&mut HandlerContext::new(engine, test_environment(), state))
+                    .expect("handler")
+                    .return_value
+            };
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_process_window_station,
+                0
+            ),
+            FAKE_WINDOW_STATION_HANDLE
+        );
+        assert_eq!(
+            call(&mut engine, &mut state, handle_create_window_station, 0),
+            FAKE_WINDOW_STATION_HANDLE,
+            "a created station is the one station"
+        );
+        assert_eq!(
+            call(&mut engine, &mut state, handle_get_thread_desktop, 0),
+            FAKE_DESKTOP_HANDLE
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_close_window_station,
+                FAKE_WINDOW_STATION_HANDLE
+            ),
+            1,
+            "closing succeeds"
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_close_desktop,
+                FAKE_DESKTOP_HANDLE
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_set_thread_desktop,
+                FAKE_DESKTOP_HANDLE
+            ),
+            1
+        );
     }
 
     #[test]
@@ -1035,4 +1180,236 @@ mod display_settings_tests {
             .expect("read the DEVMODEW EnumDisplaySettingsExW wrote");
         assert_eq!(plain, with_flags, "one mode, one DEVMODEW, either spelling");
     }
+}
+
+/// `HWINSTA` for WIE's single window station.
+///
+/// WIE models one interactive station (`WinSta0`) with one desktop
+/// (`Default`), so the handles are constants: nothing can close or replace
+/// them, and a guest that compares them only ever sees "the same one".
+const FAKE_WINDOW_STATION_HANDLE: u64 = 0x0000_0000_6900_0001;
+/// `HDESK` for that station's default desktop.
+const FAKE_DESKTOP_HANDLE: u64 = 0x0000_0000_6900_0002;
+/// `UOI_FLAGS` — `USEROBJECTFLAGS`, the only index with a binary payload.
+const UOI_FLAGS: u64 = 1;
+/// `UOI_NAME` — the object's name, as a NUL-terminated UTF-16 string.
+const UOI_NAME: u64 = 2;
+/// `UOI_TYPE` — `WindowStation` or `Desktop`.
+const UOI_TYPE: u64 = 6;
+/// `WSF_VISIBLE` — the station is visible on the interactive desktop.
+const WSF_VISIBLE: u32 = 0x0001;
+/// `ERROR_INSUFFICIENT_BUFFER`.
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+/// Handles `USER32.dll!GetProcessWindowStation` — the process's station.
+pub fn handle_get_process_window_station(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(FAKE_WINDOW_STATION_HANDLE)
+}
+
+/// Handles `USER32.dll!GetThreadDesktop` — the station's `Default` desktop.
+///
+/// The thread id is accepted and ignored: there is one desktop, so every
+/// thread's answer is the same handle.
+pub fn handle_get_thread_desktop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _thread_id = ctx.engine.read_rcx()?;
+    ctx.finish(FAKE_DESKTOP_HANDLE)
+}
+
+/// `HWINSTA CreateWindowStationW/A(name, flags, access, sa)`
+///
+/// WIE models one station, so a create aliases it: the guest gets the same
+/// handle back and its own name is not recorded. Desktop isolation has no
+/// meaning here — every guest window already shares one surface — and refusing
+/// the call would send the sandbox down its "no alternate desktop" path for a
+/// restriction this emulator does not enforce.
+pub fn handle_create_window_station(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(FAKE_WINDOW_STATION_HANDLE)
+}
+
+/// `HDESK CreateDesktopW/A(name, device, flags, access, sa)` — the same alias
+/// as [`handle_create_window_station`], for the one `Default` desktop.
+pub fn handle_create_desktop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(FAKE_DESKTOP_HANDLE)
+}
+
+/// `BOOL SetProcessWindowStation(HWINSTA)` — there is only one to select.
+pub fn handle_set_process_window_station(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _station = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
+/// `BOOL SetThreadDesktop(HDESK)` — every thread already runs on `Default`.
+pub fn handle_set_thread_desktop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _desktop = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
+/// `BOOL CloseWindowStation(HWINSTA)` — succeeds, and the constant handle keeps
+/// working: closing the only station would leave the guest with no window
+/// system at all, which is not a state this emulator can represent.
+pub fn handle_close_window_station(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _station = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
+/// `BOOL CloseDesktop(HDESK)` — the desktop counterpart of
+/// [`handle_close_window_station`].
+pub fn handle_close_desktop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _desktop = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
+/// `BOOL GetUserObjectInformationW(HANDLE hObj, int nIndex, PVOID pvInfo,
+/// DWORD nLength, LPDWORD lpnLengthNeeded)`
+///
+/// Answers the three indices a window-station probe asks for — `UOI_NAME`,
+/// `UOI_TYPE` and `UOI_FLAGS` — for the station and desktop handles above.
+/// Anything else is `ERROR_INVALID_PARAMETER`: WIE has no user SID or heap
+/// size to report, and inventing one would be worse than saying so.
+pub fn handle_get_user_object_information_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let object = engine.read_rcx()?;
+    let index = engine.read_rdx()?;
+    let info_va = engine.read_r8()?;
+    let length = engine.read_r9()? & 0xffff_ffff;
+    let needed_va = crate::win64_args::arg(engine, 4)
+        .context("failed to read GetUserObjectInformationW length needed")?;
+    let is_station = object == FAKE_WINDOW_STATION_HANDLE;
+
+    let payload: Vec<u8> = match (index, is_station) {
+        (UOI_NAME, true) => wide_z("WinSta0"),
+        (UOI_NAME, false) => wide_z("Default"),
+        (UOI_TYPE, true) => wide_z("WindowStation"),
+        (UOI_TYPE, false) => wide_z("Desktop"),
+        (UOI_FLAGS, true) => {
+            let mut flags = vec![0_u8; 12];
+            // fInherit = FALSE, fReserved = FALSE, dwFlags = WSF_VISIBLE.
+            flags[8..12].copy_from_slice(&WSF_VISIBLE.to_le_bytes());
+            flags
+        }
+        (UOI_FLAGS, false) => vec![0_u8; 12],
+        _ => {
+            ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+            return ctx.finish(0);
+        }
+    };
+    let needed = u64::try_from(payload.len()).unwrap_or(0);
+    if needed_va != 0 {
+        write_u32(engine, needed_va, u32::try_from(needed).unwrap_or(u32::MAX))?;
+    }
+    if info_va == 0 || length < needed {
+        ctx.state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return ctx.finish(0);
+    }
+    engine
+        .mem_write(info_va, &payload)
+        .context("failed to write GetUserObjectInformationW payload")?;
+    ctx.state.process.last_error = 0;
+    ctx.finish(1)
+}
+
+/// A NUL-terminated UTF-16 encoding of `text`, the shape every
+/// `GetUserObjectInformationW` string index uses.
+fn wide_z(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes
+}
+
+/// `DEVICE_NOTIFY_WINDOW_HANDLE` (winuser.h): `hRecipient` is a window that
+/// receives `WM_POWERBROADCAST`.
+const DEVICE_NOTIFY_WINDOW_HANDLE: u64 = 0;
+/// `DEVICE_NOTIFY_CALLBACK`: `hRecipient` is a
+/// `DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS` whose callback is invoked instead.
+const DEVICE_NOTIFY_CALLBACK: u64 = 2;
+
+/// Handles `USER32.dll!RegisterSuspendResumeNotification` — a standing
+/// registration that never fires.
+///
+/// Chromium's power monitor resolves this by name, requires a non-NULL answer
+/// (`base/power_monitor/power_monitor_device_source_win.cc` treats NULL as "no
+/// power notifications exist on this Windows", and the caller drops the whole
+/// power-manager path), then polls the window or the callback for suspend and
+/// resume events. WIE never suspends the guest, so the registration is real but
+/// permanently idle: the handle keeps the caller's normal path alive and no
+/// notification is ever delivered.
+pub fn handle_register_suspend_resume_notification(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let recipient = read_arg(engine, ArgReg::Rcx, "RegisterSuspendResumeNotification")?;
+    let flags = read_arg(engine, ArgReg::Rdx, "RegisterSuspendResumeNotification")?;
+    // A NULL recipient, or a delivery mode that is neither of the two the API
+    // documents, is the documented failure.
+    if recipient == 0 || (flags != DEVICE_NOTIFY_WINDOW_HANDLE && flags != DEVICE_NOTIFY_CALLBACK) {
+        return ctx.finish(0);
+    }
+    ctx.finish(super::FAKE_POWER_NOTIFY_HANDLE)
+}
+
+/// Handles `USER32.dll!UnregisterSuspendResumeNotification` — TRUE for the
+/// handle [`handle_register_suspend_resume_notification`] issued, and for a
+/// NULL one, which Windows ignores.
+pub fn handle_unregister_suspend_resume_notification(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let known = handle == 0 || handle == super::FAKE_POWER_NOTIFY_HANDLE;
+    ctx.finish(u64::from(known))
+}
+
+/// Handles `USER32.dll!SetProcessDpiAwarenessInternal`.
+///
+/// The pre-`DPI_AWARENESS_CONTEXT` spelling of process DPI awareness, which
+/// Wine's `shcore.dll` delay-loads to serve `SetProcessDpiAwareness`. WIE
+/// reports one fixed 96-dpi desktop (`GetDpiForSystem` = `GetDpiForWindow` =
+/// 96), so every level this API can set behaves identically here: the process
+/// is what [`super::handle_get_dpi_for_system`] describes, whatever the guest
+/// asks for. `DPI_AWARENESS_INVALID` is the documented refusal.
+pub fn handle_set_process_dpi_awareness_internal(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `DPI_AWARENESS` (shellscalingapi.h): UNAWARE, SYSTEM_AWARE,
+    /// PER_MONITOR_AWARE. `DPI_AWARENESS_INVALID` is `-1`, so it arrives as
+    /// `0xffff_ffff` from a 32-bit argument.
+    const DPI_AWARENESS_PER_MONITOR_AWARE: u64 = 2;
+
+    let engine = &mut *ctx.engine;
+    let _process = read_arg(engine, ArgReg::Rcx, "SetProcessDpiAwarenessInternal")?;
+    let awareness = read_arg(engine, ArgReg::Rdx, "SetProcessDpiAwarenessInternal")?;
+    ctx.finish(u64::from(awareness <= DPI_AWARENESS_PER_MONITOR_AWARE))
+}
+
+/// Handles `USER32.dll!SetProcessDpiAwarenessContext`.
+///
+/// The `DPI_AWARENESS_CONTEXT` spelling, which Chromium tries first and falls
+/// back from when it fails. WIE's desktop is one fixed 96-dpi surface, so every
+/// documented context is already true of the process; the call records nothing
+/// and succeeds, exactly as [`handle_set_process_dpi_awareness_internal`] does
+/// for the older spelling. `GetDpiForSystem` / `GetDpiForWindow` keep answering
+/// 96, which is what all five contexts agree on.
+pub fn handle_set_process_dpi_awareness_context(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED` — the lowest predefined
+    /// context (`(DPI_AWARENESS_CONTEXT)-5`). The five predefined contexts are
+    /// `-1..=-5`, so an argument in that closed range is the documented set.
+    const DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED: u64 = 0xFFFF_FFFF_FFFF_FFFB;
+
+    let context = ctx.engine.read_rcx()?;
+    if context < DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED {
+        // Anything else — including NULL — is `ERROR_INVALID_PARAMETER`.
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    ctx.finish(1)
 }

@@ -8,6 +8,8 @@ use wie_cpu::{CpuEngine, IcedCpu};
 // 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
 const STACK_TOP: u64 = 0x100_FF00;
 const NOTEPAD_KEY: u64 = 0x100;
+/// A scratch guest address for the SID readers.
+const SID_VA: u64 = 0x3000;
 
 fn write_regs(cpu: &mut IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
     cpu.write_rcx(rcx).ok();
@@ -411,4 +413,485 @@ fn test_nested_key_handles_share_value_path() {
     .expect("RegQueryValueExW handler");
     assert_eq!(result.return_value, 0);
     assert_eq!(read_u32_at(&mut engine, query_buf), 1);
+}
+
+/// `GetSecurityInfo` answers "no security": success, every SID and ACL
+/// out-parameter NULL, and a self-relative descriptor the caller can free.
+///
+/// A missing export here is not a soft failure: the app delay-loads the whole
+/// advapi32 security surface, and `__delayLoadHelper2` raises
+/// `VcppException(ERROR_PROC_NOT_FOUND)` when one cannot be resolved.
+#[test]
+fn test_get_security_info_reports_no_security() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    // The bump heap keeps its cursor in the guest control block; start it past
+    // that block so the descriptor allocation has room.
+    engine
+        .mem_write(0x2000, &0x4000_u64.to_le_bytes())
+        .expect("seed heap cursor");
+
+    // Eight Win64 parameters: handle, SE_OBJECT_TYPE, SECURITY_INFORMATION,
+    // then four PSID/PACL out-pointers and the descriptor out-pointer.
+    const OUT: u64 = STACK_TOP - 0x80;
+    const SD_VA: u64 = OUT + 32;
+    write_regs(&mut engine, 0x1234, 6, 0x4, OUT);
+    for (i, va) in [OUT + 8, OUT + 16, OUT + 24].into_iter().enumerate() {
+        let offset = 0x28 + u64::try_from(i).unwrap_or(0) * 8;
+        engine
+            .mem_write(STACK_TOP + offset, &va.to_le_bytes())
+            .expect("write stack arg");
+    }
+    engine
+        .mem_write(STACK_TOP + 0x40, &SD_VA.to_le_bytes())
+        .expect("write descriptor out");
+
+    let result = handle_get_security_info(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("GetSecurityInfo handler");
+    assert_eq!(result.return_value, 0, "GetSecurityInfo says ERROR_SUCCESS");
+
+    for i in 0..4 {
+        let mut buf = [0xff_u8; 8];
+        engine
+            .mem_read(OUT + i * 8, &mut buf)
+            .expect("read out-param");
+        assert_eq!(
+            u64::from_le_bytes(buf),
+            0,
+            "an absent SID/ACL is a NULL out-param (slot {i})"
+        );
+    }
+
+    let mut pointer = [0_u8; 8];
+    engine
+        .mem_read(SD_VA, &mut pointer)
+        .expect("read descriptor pointer");
+    let sd = u64::from_le_bytes(pointer);
+    assert_ne!(sd, 0, "the descriptor must be delivered");
+    let descriptor = read_bytes_at(&mut engine, sd, EMPTY_SD_BYTES as usize);
+    assert_eq!(descriptor[0], 1, "SECURITY_DESCRIPTOR_REVISION");
+    assert_eq!(
+        u16::from_le_bytes([descriptor[2], descriptor[3]]),
+        SE_SELF_RELATIVE,
+        "the offsets are RVAs, so the control word must say self-relative"
+    );
+    assert!(
+        descriptor[4..].iter().all(|&b| b == 0),
+        "no owner, group, DACL or SACL offsets"
+    );
+}
+
+/// `IsValidSecurityDescriptor` accepts the descriptor `GetSecurityInfo` hands
+/// out and rejects a buffer that does not carry `SECURITY_DESCRIPTOR_REVISION`.
+///
+/// The pair matters together: the caller asks for a descriptor, then asks
+/// whether it is one, and a FALSE here makes it take its "we have no security
+/// information" path even though the query succeeded.
+#[test]
+fn test_is_valid_security_descriptor_accepts_an_empty_descriptor() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    const SD: u64 = 0x5000;
+    let mut descriptor = [0_u8; EMPTY_SD_BYTES as usize];
+    descriptor[0] = 1; // SECURITY_DESCRIPTOR_REVISION
+    descriptor[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes());
+    engine
+        .mem_write(SD, &descriptor)
+        .expect("write security descriptor");
+
+    write_regs(&mut engine, SD, 0, 0, 0);
+    let result = handle_is_valid_security_descriptor(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("IsValidSecurityDescriptor handler");
+    assert_eq!(result.return_value, 1, "an empty descriptor is still valid");
+
+    // Revision 0 is not a security descriptor on any Windows.
+    engine
+        .mem_write(SD, &[0_u8; EMPTY_SD_BYTES as usize])
+        .expect("zero the descriptor");
+    let result = handle_is_valid_security_descriptor(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("IsValidSecurityDescriptor handler");
+    assert_eq!(result.return_value, 0, "revision 0 must be rejected");
+}
+
+/// The descriptor accessors read WIE's empty self-relative descriptor back:
+/// the control word and revision, and every absent section as "not present",
+/// a NULL pointer, and not defaulted.
+#[test]
+fn test_security_descriptor_accessors_report_the_empty_descriptor() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    const SD: u64 = 0x5000;
+    const CONTROL: u64 = 0x5100;
+    const REVISION: u64 = 0x5110;
+    const PRESENT: u64 = 0x5120;
+    const SECTION: u64 = 0x5130;
+    const DEFAULTED: u64 = 0x5140;
+
+    let mut descriptor = [0_u8; EMPTY_SD_BYTES as usize];
+    descriptor[0] = 1; // SECURITY_DESCRIPTOR_REVISION
+    descriptor[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes());
+    engine
+        .mem_write(SD, &descriptor)
+        .expect("write security descriptor");
+
+    write_regs(&mut engine, SD, CONTROL, REVISION, 0);
+    let result = handle_get_security_descriptor_control(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("GetSecurityDescriptorControl handler");
+    assert_eq!(result.return_value, 1);
+    let mut word = [0_u8; 2];
+    engine
+        .mem_read(CONTROL, &mut word)
+        .expect("read control word");
+    assert_eq!(u16::from_le_bytes(word), SE_SELF_RELATIVE);
+    assert_eq!(read_u32_at(&mut engine, REVISION), 1);
+
+    // A present bit left set must be cleared: the section really is absent.
+    engine
+        .mem_write(PRESENT, &1_u32.to_le_bytes())
+        .expect("pre-set present");
+    engine
+        .mem_write(SECTION, &0xdead_beef_u64.to_le_bytes())
+        .expect("pre-set section");
+    engine
+        .mem_write(DEFAULTED, &1_u32.to_le_bytes())
+        .expect("pre-set defaulted");
+    write_regs(&mut engine, SD, PRESENT, SECTION, DEFAULTED);
+    let result = handle_get_security_descriptor_dacl(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("GetSecurityDescriptorDacl handler");
+    assert_eq!(result.return_value, 1);
+    assert_eq!(read_u32_at(&mut engine, PRESENT), 0, "no DACL present");
+    assert_eq!(
+        read_bytes_at(&mut engine, SECTION, 8),
+        vec![0_u8; 8],
+        "an absent DACL is a NULL pointer"
+    );
+    assert_eq!(read_u32_at(&mut engine, DEFAULTED), 0, "nothing defaulted");
+}
+
+/// The SID accessors take `(sd, PSID *out, LPBOOL defaulted)` — three
+/// parameters, no present flag.
+///
+/// Dispatching them through the DACL shape writes the section pointer over the
+/// caller's `BOOL` and eight bytes of `BOOL` over the slot after it. Chromium
+/// keeps a `/GS` cookie there, so the mistake surfaced as
+/// `__report_gsfailure` (fast-fail 2) rather than as a wrong value.
+#[test]
+fn test_security_descriptor_owner_writes_only_the_bool_slot() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    const SD: u64 = 0x5000;
+    const OWNER: u64 = 0x5200;
+    const DEFAULTED: u64 = 0x5210;
+    /// Immediately after the 4-byte `BOOL` the handler may write — the slot the
+    /// guest keeps its stack cookie in.
+    const SENTINEL: u64 = 0x5214;
+    const GUARD: u64 = 0xfeed_face_dead_beef;
+
+    let mut descriptor = [0_u8; EMPTY_SD_BYTES as usize];
+    descriptor[0] = 1; // SECURITY_DESCRIPTOR_REVISION
+    descriptor[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes());
+    engine
+        .mem_write(SD, &descriptor)
+        .expect("write security descriptor");
+    engine
+        .mem_write(SENTINEL, &GUARD.to_le_bytes())
+        .expect("write guard");
+
+    write_regs(&mut engine, SD, OWNER, DEFAULTED, 0);
+    let result = handle_get_security_descriptor_owner(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("GetSecurityDescriptorOwner handler");
+    assert_eq!(result.return_value, 1);
+
+    assert_eq!(
+        read_bytes_at(&mut engine, SENTINEL, 8),
+        GUARD.to_le_bytes().to_vec(),
+        "nothing past the BOOL may be written"
+    );
+    assert_eq!(
+        read_bytes_at(&mut engine, OWNER, 8),
+        vec![0_u8; 8],
+        "an absent owner SID is a NULL pointer"
+    );
+    assert_eq!(read_u32_at(&mut engine, DEFAULTED), 0, "nothing defaulted");
+}
+
+/// The SID readers agree on one layout: a 2-byte header, a 6-byte authority,
+/// then 4-byte sub-authorities. `IsValidSid` rejects the NULL that
+/// `GetSecurityDescriptorOwner` hands back for an absent owner.
+#[test]
+fn test_sid_readers_walk_one_layout() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    // S-1-5-32-544 (Builtin\Administrators): revision 1, 2 sub-authorities.
+    let mut sid = vec![1_u8, 2];
+    sid.extend_from_slice(&[0, 0, 0, 0, 0, 5]); // IdentifierAuthority = 5
+    sid.extend_from_slice(&32_u32.to_le_bytes());
+    sid.extend_from_slice(&544_u32.to_le_bytes());
+    engine.mem_write(SID_VA, &sid).expect("write SID");
+
+    write_regs(&mut engine, SID_VA, 0, 0, 0);
+    let result = handle_is_valid_sid(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("IsValidSid handler");
+    assert_eq!(result.return_value, 1, "a well-formed SID is valid");
+
+    write_regs(&mut engine, SID_VA, 0, 0, 0);
+    let result = handle_get_length_sid(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("GetLengthSid handler");
+    assert_eq!(
+        result.return_value,
+        u64::try_from(sid.len()).unwrap_or(0),
+        "8 + 4 * SubAuthorityCount"
+    );
+
+    write_regs(&mut engine, SID_VA, 0, 0, 0);
+    let result = handle_get_sid_sub_authority_count(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("GetSidSubAuthorityCount handler");
+    assert_eq!(result.return_value, SID_VA + 1, "the count byte is SID + 1");
+
+    write_regs(&mut engine, SID_VA, 1, 0, 0);
+    let result = handle_get_sid_sub_authority(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("GetSidSubAuthority handler");
+    assert_eq!(
+        result.return_value,
+        SID_VA + SID_HEADER_BYTES + 4,
+        "index 1 starts after the first sub-authority"
+    );
+    let mut word = [0_u8; 4];
+    engine
+        .mem_read(result.return_value, &mut word)
+        .expect("read sub-authority");
+    assert_eq!(u32::from_le_bytes(word), 544);
+
+    // Past the count, and the NULL that stands for "no owner".
+    write_regs(&mut engine, SID_VA, 2, 0, 0);
+    let result = handle_get_sid_sub_authority(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("GetSidSubAuthority handler");
+    assert_eq!(result.return_value, 0, "past the count is NULL");
+
+    write_regs(&mut engine, 0, 0, 0, 0);
+    let result = handle_is_valid_sid(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("IsValidSid handler");
+    assert_eq!(result.return_value, 0, "the absent-owner NULL is not a SID");
+}
+
+/// `BuildTrusteeWithSidW` fills the x64 `TRUSTEE_W` exactly as Windows does:
+/// no multiple trustee, `TRUSTEE_IS_SID` form, unknown type, SID by reference.
+#[test]
+fn test_build_trustee_with_sid_w_fills_the_struct() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    const TRUSTEE: u64 = 0x3400;
+    engine
+        .mem_write(TRUSTEE, &[0xcc_u8; TRUSTEE_W_BYTES as usize])
+        .expect("poison trustee");
+
+    write_regs(&mut engine, TRUSTEE, SID_VA, 0, 0);
+    handle_build_trustee_with_sid_w(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("BuildTrusteeWithSidW handler");
+
+    let bytes = read_bytes_at(&mut engine, TRUSTEE, TRUSTEE_W_BYTES as usize);
+    assert_eq!(bytes[0..8], [0_u8; 8], "pMultipleTrustee is NULL");
+    assert_eq!(
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        NO_MULTIPLE_TRUSTEE
+    );
+    assert_eq!(
+        u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        TRUSTEE_IS_SID,
+        "the name field holds a SID"
+    );
+    assert_eq!(
+        u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        TRUSTEE_IS_UNKNOWN
+    );
+    assert_eq!(
+        u64::from_le_bytes(bytes[24..32].try_into().expect("name slot")),
+        SID_VA,
+        "the SID is stored by reference"
+    );
+}
+
+/// `SetEntriesInAclW` writes a real ACL: a header with the ACE count, then one
+/// `ACCESS_ALLOWED_ACE` per granted SID trustee carrying its mask and SID.
+#[test]
+fn test_set_entries_in_acl_w_builds_grant_aces() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    engine
+        .mem_write(0x2000, &0x4000_u64.to_le_bytes())
+        .expect("seed heap cursor");
+
+    /// One `EXPLICIT_ACCESS_W`: mask `FILE_ALL_ACCESS`, `GRANT_ACCESS`, SID
+    /// trustee, then the trustee itself.
+    const ENTRY: u64 = 0x3800;
+    const NEW_ACL: u64 = 0x3900;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+    let mut entry = [0_u8; EXPLICIT_ACCESS_W_BYTES as usize];
+    entry[0..4].copy_from_slice(&FILE_ALL_ACCESS.to_le_bytes());
+    entry[4..8].copy_from_slice(&1_u32.to_le_bytes()); // GRANT_ACCESS
+    // Trustee: form at +12 (TRUSTEE_IS_SID = 0), name at +24.
+    entry[16 + 24..16 + 32].copy_from_slice(&SID_VA.to_le_bytes());
+    engine
+        .mem_write(ENTRY, &entry)
+        .expect("write explicit access");
+
+    // S-1-5-18 (LocalSystem): revision 1, one sub-authority.
+    let mut sid = vec![1_u8, 1];
+    sid.extend_from_slice(&[0, 0, 0, 0, 0, 5]);
+    sid.extend_from_slice(&18_u32.to_le_bytes());
+    engine.mem_write(SID_VA, &sid).expect("write SID");
+
+    write_regs(&mut engine, 1, ENTRY, 0, NEW_ACL);
+    let result = handle_set_entries_in_acl_w(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("SetEntriesInAclW handler");
+    assert_eq!(result.return_value, 0, "ERROR_SUCCESS");
+
+    let mut pointer = [0_u8; 8];
+    engine
+        .mem_read(NEW_ACL, &mut pointer)
+        .expect("read new ACL");
+    let acl = u64::from_le_bytes(pointer);
+    assert_ne!(acl, 0, "the ACL is delivered");
+
+    let header = read_bytes_at(&mut engine, acl, ACL_HEADER_BYTES as usize);
+    assert_eq!(header[0], ACL_REVISION);
+    assert_eq!(u16::from_le_bytes([header[4], header[5]]), 1, "one ACE");
+    // ACL+2 is the ACL size; the ACE's own size is the word at ACL+8+2.
+    let ace_size = 8 + sid.len();
+    assert_eq!(
+        usize::from(u16::from_le_bytes([header[2], header[3]])),
+        ACL_HEADER_BYTES as usize + ace_size,
+        "the ACL is its header plus one ACE"
+    );
+
+    let ace = read_bytes_at(&mut engine, acl + ACL_HEADER_BYTES, ace_size);
+    assert_eq!(ace[0], ACCESS_ALLOWED_ACE_TYPE);
+    assert_eq!(
+        u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]]),
+        FILE_ALL_ACCESS,
+        "the caller's mask is carried through"
+    );
+    assert_eq!(&ace[8..8 + sid.len()], &sid[..], "and so is the SID");
+}
+
+/// ETW: a provider registers (getting the zero handle that means "no session is
+/// listening"), writes succeed silently, and nothing is ever enabled.
+#[test]
+fn test_etw_provider_registers_without_a_session() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    const HANDLE: u64 = 0x3600;
+    engine
+        .mem_write(HANDLE, &0xff_u64.to_le_bytes())
+        .expect("poison handle");
+
+    write_regs(&mut engine, 0x4000, 0, 0, HANDLE);
+    let result = etw::handle_event_register(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("EventRegister handler");
+    assert_eq!(result.return_value, 0, "ERROR_SUCCESS");
+    let mut handle = [0_u8; 8];
+    engine.mem_read(HANDLE, &mut handle).expect("read handle");
+    assert_eq!(
+        u64::from_le_bytes(handle),
+        0,
+        "no session, so no registration handle"
+    );
+
+    write_regs(&mut engine, 0, 0x4100, 2, 0x4200);
+    let result = etw::handle_event_write(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("EventWrite handler");
+    assert_eq!(
+        result.return_value, 0,
+        "a disabled provider's write succeeds"
+    );
+
+    write_regs(&mut engine, 0, 0x4100, 0, 0);
+    let result = etw::handle_event_enabled(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("EventEnabled handler");
+    assert_eq!(result.return_value, 0, "nothing is enabled");
+
+    write_regs(&mut engine, 0, 0, 0, 0);
+    let result = etw::handle_event_unregister(&mut HandlerContext::new(
+        &mut engine,
+        test_env(),
+        &mut state,
+    ))
+    .expect("EventUnregister handler");
+    assert_eq!(result.return_value, 0);
 }

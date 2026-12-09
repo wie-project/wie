@@ -84,8 +84,6 @@ pub struct HeapState {
     pub next_fls_index: u32,
     /// Fake `FLS` slots.
     pub fls_slots: Vec<FlsSlot>,
-    /// Guest VA of the FLS value table (u64 slots), 0 if not installed.
-    pub guest_fls_table_va: u64,
 }
 
 /// File I/O, VFS, and console stdin state.
@@ -199,6 +197,13 @@ pub struct ModuleState {
     pub(crate) host_exports: ahash::HashMap<String, crate::host_exports::HostExportSite>,
     /// Notifications, dependencies and unloading of the loaded modules.
     pub(crate) lifecycle: crate::dll_lifecycle::DllLifecycle,
+    /// Loader-provided static TLS: the process TLS index of every image with a
+    /// `IMAGE_DIRECTORY_ENTRY_TLS`, and one data block per thread per image.
+    ///
+    /// Beside `loaded_modules` because it is the same loader state: a newly
+    /// loaded image must reach every existing thread, and every new thread must
+    /// reach every loaded image (`gs:[0x58]` decode — see [`crate::tls`]).
+    pub tls: crate::tls::TlsRegistry,
 }
 
 #[derive(Debug, Clone)]
@@ -379,12 +384,14 @@ pub struct RegistryKey {
     pub subkey: String,
 }
 
-/// Fake `FLS` slot.
+/// One allocated `FLS` index.
+///
+/// Only the *index space* is process-wide. The values are per-thread guest
+/// memory ([`wie_cpu::guest_layout::TEB_FLS_SLOTS_OFFSET`]), so nothing about a
+/// slot's contents belongs here: a thread reads and writes its own block, and
+/// one thread cannot observe another's value.
 #[derive(Debug, Clone)]
 pub struct FlsSlot {
     /// Slot index.
     pub index: u32,
-
-    /// Slot value.
-    pub value: u64,
 }

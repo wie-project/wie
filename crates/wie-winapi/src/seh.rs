@@ -96,6 +96,69 @@ pub struct SehPending {
     pub expect_cleanup_resume: bool,
 }
 
+/// The first handle `AddVectoredExceptionHandler` issues.
+///
+/// Non-zero and far from every other fake handle WIE hands out, so a guest that
+/// stores it beside a `HMODULE` or a window handle cannot confuse the two.
+pub const VECTORED_HANDLER_HANDLE_BASE: u64 = 0x0000_0000_6900_0000;
+
+/// One guest vectored exception handler registered by
+/// `AddVectoredExceptionHandler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectoredHandler {
+    /// The handle the registration returned.
+    pub handle: u64,
+    /// The guest `PVECTORED_EXCEPTION_HANDLER` address.
+    pub handler: u64,
+    /// `First` — run before (`true`) or after (`false`) the SEH chain.
+    pub first: bool,
+}
+
+/// The process's vectored exception handlers, in registration order.
+///
+/// Recorded, never dispatched: a fault that no guest SEH frame claims ends the
+/// session with the `FAULT` dump (`wie_runtime::session`), and that dump is the
+/// diagnosis a registered handler would otherwise replace. The records exist so
+/// `RemoveVectoredExceptionHandler` answers about the handle it issued instead
+/// of accepting every value.
+#[derive(Debug, Clone)]
+pub struct VectoredHandlers {
+    /// Registrations in the order they were added.
+    pub entries: Vec<VectoredHandler>,
+    /// The next handle to issue; a removed handle is never reissued.
+    next_handle: u64,
+}
+
+impl Default for VectoredHandlers {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_handle: VECTORED_HANDLER_HANDLE_BASE,
+        }
+    }
+}
+
+impl VectoredHandlers {
+    /// Register `handler` and return the handle Windows would hand back.
+    pub fn add(&mut self, handler: u64, first: bool) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = handle.saturating_add(1);
+        self.entries.push(VectoredHandler {
+            handle,
+            handler,
+            first,
+        });
+        handle
+    }
+
+    /// Remove the registration `handle` names; false when it was never issued.
+    pub fn remove(&mut self, handle: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.handle != handle);
+        self.entries.len() != before
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Entry points
 // ═══════════════════════════════════════════════════════════════════════

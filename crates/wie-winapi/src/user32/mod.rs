@@ -42,6 +42,9 @@ pub(crate) const FAKE_WINDOW_HANDLE: u64 = 0x0000_0000_6600_0100;
 pub(crate) const FAKE_DEVICE_CONTEXT_HANDLE: u64 = 0x0000_0000_6600_0200;
 pub(crate) const FAKE_IMAGE_HANDLE: u64 = 0x0000_0000_6600_0300;
 pub(crate) const FAKE_DESKTOP_WINDOW_HANDLE: u64 = 0x0000_0000_6600_0110;
+/// The `HPOWERNOTIFY` a successful `RegisterSuspendResumeNotification` hands
+/// back. WIE never suspends the session, so the registration never fires.
+pub(crate) const FAKE_POWER_NOTIFY_HANDLE: u64 = 0x0000_0000_6600_0120;
 pub(crate) const FAKE_SYSTEM_COLOR_BRUSH_BASE: u64 = 0x0000_0000_6601_0000;
 pub(crate) const FAKE_PROCESS_ID: u32 = 1;
 pub(crate) const FAKE_THREAD_ID: u64 = 1;
@@ -937,6 +940,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "attachthreadinput",
     "bringwindowtotop",
     "changedisplaysettingsexw",
+    "closedesktop",
+    "closewindowstation",
     "checkdlgbutton",
     "checkradiobutton",
     "charlowera",
@@ -946,8 +951,12 @@ pub(crate) const EXPORTS: &[&str] = &[
     "charupperw",
     "copyimage",
     "createcaret",
+    "createdesktopa",
+    "createdesktopw",
     "createiconfromresource",
     "createiconindirect",
+    "createwindowstationa",
+    "createwindowstationw",
     "ddeclienttransaction",
     "ddecmpstringhandles",
     "ddeconnect",
@@ -993,6 +1002,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getmessagetime",
     "getpropa",
     "getpropw",
+    "getprocesswindowstation",
+    "getthreaddesktop",
+    "getuserobjectinformationw",
     "getrawinputbuffer",
     "getrawinputdata",
     "getrawinputdeviceinfoa",
@@ -1021,6 +1033,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "registerdevicenotificationw",
     "registerhotkey",
     "registerrawinputdevices",
+    "registersuspendresumenotification",
     "registeruserapihook",
     "removepropa",
     "removepropw",
@@ -1028,11 +1041,15 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setcursorpos",
     "setlayeredwindowattributes",
     "setprocessdefaultlayout",
+    "setprocessdpiawarenesscontext",
+    "setprocessdpiawarenessinternal",
     "senddlgitemmessagea",
     "setpropa",
     "setpropw",
     "setsyscolors",
     "setthreaddpiawarenesscontext",
+    "setprocesswindowstation",
+    "setthreaddesktop",
     "setwindowrgn",
     "showcaret",
     "systemparametersinfoa",
@@ -1041,6 +1058,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "trackpopupmenuex",
     "unionrect",
     "unregisterdevicenotification",
+    "unregistersuspendresumenotification",
     "unregisteruserapihook",
     "unregisterhotkey",
     "waitforinputidle",
@@ -1078,6 +1096,14 @@ pub fn dispatch_user32_extra(
         "checkradiobutton" => Ok(Some(dialog::handle_check_radio_button(ctx)?)),
         "copyimage" => Ok(Some(stubs::handle_copy_image(ctx)?)),
         "createiconfromresource" => Ok(Some(stubs::handle_create_icon_from_resource(ctx)?)),
+        "createdesktopa" | "createdesktopw" => Ok(Some(stubs::handle_create_desktop(ctx)?)),
+        "createwindowstationa" | "createwindowstationw" => {
+            Ok(Some(stubs::handle_create_window_station(ctx)?))
+        }
+        "closedesktop" => Ok(Some(stubs::handle_close_desktop(ctx)?)),
+        "closewindowstation" => Ok(Some(stubs::handle_close_window_station(ctx)?)),
+        "setprocesswindowstation" => Ok(Some(stubs::handle_set_process_window_station(ctx)?)),
+        "setthreaddesktop" => Ok(Some(stubs::handle_set_thread_desktop(ctx)?)),
         "createiconindirect" => Ok(Some(stubs::handle_create_icon_indirect(ctx)?)),
         "dialogboxindirectparama" => Ok(Some(dialog::handle_dialog_box_indirect_param_a(ctx)?)),
         "dialogboxindirectparamw" => Ok(Some(dialog::handle_dialog_box_indirect_param_w(ctx)?)),
@@ -1104,6 +1130,9 @@ pub fn dispatch_user32_extra(
         "getmessagetime" => Ok(Some(stubs::handle_get_message_time(ctx)?)),
         "getpropa" => Ok(Some(stubs::handle_get_prop_a(ctx)?)),
         "getpropw" => Ok(Some(stubs::handle_get_prop_w(ctx)?)),
+        "getprocesswindowstation" => Ok(Some(stubs::handle_get_process_window_station(ctx)?)),
+        "getthreaddesktop" => Ok(Some(stubs::handle_get_thread_desktop(ctx)?)),
+        "getuserobjectinformationw" => Ok(Some(stubs::handle_get_user_object_information_w(ctx)?)),
         "getsubmenu" => Ok(Some(menu::handle_get_sub_menu(ctx)?)),
         "getupdaterect" => Ok(Some(stubs::handle_get_update_rect(ctx)?)),
         "getwindowinfo" => Ok(Some(window::handle_get_window_info(ctx)?)),
@@ -1127,11 +1156,20 @@ pub fn dispatch_user32_extra(
             Ok(Some(stubs::handle_register_device_notification_w(ctx)?))
         }
         "registerhotkey" => Ok(Some(stubs::handle_register_hot_key(ctx)?)),
+        "registersuspendresumenotification" => {
+            Ok(Some(stubs::handle_register_suspend_resume_notification(ctx)?))
+        }
         "removepropa" => Ok(Some(stubs::handle_remove_prop_a(ctx)?)),
         "removepropw" => Ok(Some(stubs::handle_remove_prop_w(ctx)?)),
         "setcursorpos" => Ok(Some(stubs::handle_set_cursor_pos(ctx)?)),
         "setlayeredwindowattributes" => Ok(Some(stubs::handle_set_layered_window_attributes(ctx)?)),
         "senddlgitemmessagea" => Ok(Some(dialog::handle_send_dlg_item_message_a(ctx)?)),
+        "setprocessdpiawarenesscontext" => {
+            Ok(Some(stubs::handle_set_process_dpi_awareness_context(ctx)?))
+        }
+        "setprocessdpiawarenessinternal" => {
+            Ok(Some(stubs::handle_set_process_dpi_awareness_internal(ctx)?))
+        }
         "setpropa" => Ok(Some(stubs::handle_set_prop_a(ctx)?)),
         "setpropw" => Ok(Some(stubs::handle_set_prop_w(ctx)?)),
         "setwindowrgn" => Ok(Some(stubs::handle_set_window_rgn(ctx)?)),
@@ -1143,6 +1181,9 @@ pub fn dispatch_user32_extra(
         "unregisterdevicenotification" => {
             Ok(Some(stubs::handle_unregister_device_notification(ctx)?))
         }
+        "unregistersuspendresumenotification" => Ok(Some(
+            stubs::handle_unregister_suspend_resume_notification(ctx)?,
+        )),
         "unregisterhotkey" => Ok(Some(stubs::handle_unregister_hot_key(ctx)?)),
         "waitforinputidle" => Ok(Some(stubs::handle_wait_for_input_idle(ctx)?)),
         "windowfromdc" => Ok(Some(dc::handle_window_from_dc(ctx)?)),

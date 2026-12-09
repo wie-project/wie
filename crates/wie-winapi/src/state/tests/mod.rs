@@ -98,7 +98,6 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             heap: std::sync::Arc::new(std::sync::Mutex::new(GuestHeap::new(0x2000, 0x10000))),
             next_fls_index: 0,
             fls_slots: Vec::new(),
-            guest_fls_table_va: 0,
         },
         file_io: FileIoState {
             executable_file_size: 0,
@@ -146,6 +145,7 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             sync: SyncState::new(),
             seh_pending: HashMap::new(),
             wine_dbg_prefix: HashMap::new(),
+            vectored_handlers: seh::VectoredHandlers::default(),
         },
         dll_states: DllStateMap::new(),
         guest_calls: crate::guest_call::GuestCallStack::default(),
@@ -157,6 +157,7 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             next_module_handle: crate::ModuleHandle::from(dll_loader::REAL_MODULE_HANDLE_BASE),
             host_exports: HashMap::new(),
             lifecycle: Default::default(),
+            tls: Default::default(),
         },
     }
 }

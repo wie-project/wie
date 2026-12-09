@@ -3,8 +3,9 @@ use super::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
     FAKE_CURRENT_PROCESS_ID, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
     PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET, WORKER_STACK_REGION_BASE,
-    WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, checked_address, write_guest_u16,
-    write_guest_u32, write_guest_u64,
+    WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, allocate_fake_heap_block,
+    checked_address, low_u32, read_guest_utf16_lossy, write_guest_u16, write_guest_u32,
+    write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
@@ -735,6 +736,60 @@ pub(crate) fn handle_get_thread_priority(
 
     ctx.finish(0) // THREAD_PRIORITY_NORMAL
 }
+/// `THREAD_INFORMATION_CLASS` values (processthreadsapi.h).
+const THREAD_MEMORY_PRIORITY: u32 = 0;
+const THREAD_ABSOLUTE_CPU_PRIORITY: u32 = 1;
+const THREAD_DYNAMIC_CODE_POLICY: u32 = 2;
+const THREAD_POWER_THROTTLING: u32 = 3;
+
+/// Handles `KERNEL32.dll!SetThreadInformation`.
+///
+/// Chromium opts its worker threads out of EcoQoS power throttling with
+/// `ThreadPowerThrottling`, and raises the absolute CPU priority of its
+/// foreground threads. WIE mirrors neither: guest threads are 1:1 host threads
+/// with no host priority class and no power policy of their own, so the request
+/// is accepted and has no effect, and a malformed request is refused as
+/// documented rather than silently accepted.
+pub(crate) fn handle_set_thread_information(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "SetThreadInformation";
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let h_thread = engine.read_rcx()?;
+    let info_class = low_u32(engine.read_rdx()?, API)?;
+    let info_va = engine.read_r8()?;
+    let info_size = low_u32(engine.read_r9()?, API)?;
+
+    // Pseudohandle CURRENT_THREAD (-2), or a real kernel handle.
+    let valid_thread = h_thread == u64::MAX - 1
+        || state
+            .kernel
+            .sync
+            .objects
+            .contains_key(&crate::KernelHandle::from(h_thread));
+    if !valid_thread {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    }
+
+    // Each class reads a fixed-size record; `ThreadPowerThrottling` is a
+    // `THREAD_POWER_THROTTLING_STATE` (version, control mask, state mask).
+    let expected_size = match info_class {
+        THREAD_MEMORY_PRIORITY | THREAD_ABSOLUTE_CPU_PRIORITY | THREAD_DYNAMIC_CODE_POLICY => 4,
+        THREAD_POWER_THROTTLING => 12,
+        _ => {
+            state.process.last_error = ERROR_INVALID_PARAMETER;
+            return ctx.finish(0);
+        }
+    };
+    if info_va == 0 || info_size != expected_size {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    state.process.last_error = 0;
+    ctx.finish(1)
+}
 pub(crate) fn handle_get_current_thread(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -1102,4 +1157,197 @@ pub fn handle_open_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     }
     state.process.last_error = ERROR_INVALID_PARAMETER;
     ctx.finish(0)
+}
+
+/// `S_OK` — the `HRESULT` both thread-description calls return on success.
+const THREAD_DESCRIPTION_S_OK: u64 = 0;
+/// `E_HANDLE` — the `HRESULT` for a thread handle the process does not hold.
+const THREAD_DESCRIPTION_E_HANDLE: u64 = 0x8007_0006;
+/// `E_INVALIDARG` — the `HRESULT` for a NULL out-pointer or a bad buffer.
+const THREAD_DESCRIPTION_E_INVALIDARG: u64 = 0x8007_0057;
+
+/// The thread object `handle` names, mapping the `CURRENT_THREAD` pseudo-handle
+/// (`-2`) to the calling thread.
+fn thread_object_for_handle(
+    state: &WinApiState,
+    handle: u64,
+) -> Option<std::sync::Arc<crate::sync_obj::ThreadObject>> {
+    if handle == u64::MAX - 1 {
+        return state.kernel.sync.thread_by_tid(state.kernel.threads.current_tid());
+    }
+    state.kernel.sync.thread_by_handle(handle)
+}
+
+/// Handles `KERNEL32.dll!SetThreadDescription`.
+///
+/// The description is real per-thread state: `GetThreadDescription` reads it
+/// back, which is what Chromium's thread-name plumbing does on Windows 10. A
+/// NULL description clears it, as documented.
+pub(crate) fn handle_set_thread_description(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "SetThreadDescription";
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine.read_rcx().context(API)?;
+    let description_va = engine.read_rdx().context(API)?;
+
+    let Some(thread) = thread_object_for_handle(state, handle) else {
+        return ctx.finish(THREAD_DESCRIPTION_E_HANDLE);
+    };
+    let description = if description_va == 0 {
+        Vec::new()
+    } else {
+        read_guest_utf16_lossy(engine, description_va, MAX_DESCRIPTION_UNITS)?
+            .encode_utf16()
+            .collect()
+    };
+    match thread.description.lock() {
+        Ok(mut slot) => *slot = description,
+        Err(poisoned) => *poisoned.into_inner() = description,
+    }
+    ctx.finish(THREAD_DESCRIPTION_S_OK)
+}
+
+/// Handles `KERNEL32.dll!GetThreadDescription`.
+///
+/// The description comes back in a `LocalAlloc` block the caller frees with
+/// `LocalFree`, so it is allocated from the guest heap rather than from a static
+/// page: a caller that frees it must not take the process heap with it.
+pub(crate) fn handle_get_thread_description(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "GetThreadDescription";
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine.read_rcx().context(API)?;
+    let out_va = engine.read_rdx().context(API)?;
+
+    if out_va == 0 {
+        return ctx.finish(THREAD_DESCRIPTION_E_INVALIDARG);
+    }
+    let Some(thread) = thread_object_for_handle(state, handle) else {
+        return ctx.finish(THREAD_DESCRIPTION_E_HANDLE);
+    };
+    let description = match thread.description.lock() {
+        Ok(slot) => slot.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    // A never-named thread answers with an empty string, not NULL: Windows
+    // returns the empty description and `S_OK`.
+    let mut bytes = Vec::with_capacity(description.len().saturating_mul(2).saturating_add(2));
+    for unit in &description {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    let size = u64::try_from(bytes.len()).context("thread description length")?;
+    let block = allocate_fake_heap_block(engine, &ctx.heap, size);
+    if block == 0 {
+        return ctx.finish(THREAD_DESCRIPTION_E_INVALIDARG);
+    }
+    engine
+        .mem_write(block, &bytes)
+        .with_context(|| format!("{API}: failed to write the description block"))?;
+    write_guest_u64(engine, out_va, block)?;
+    ctx.finish(THREAD_DESCRIPTION_S_OK)
+}
+
+/// Cap on one thread description read from guest memory, in UTF-16 units.
+const MAX_DESCRIPTION_UNITS: usize = 512;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{test_engine, test_environment, test_state};
+    use wie_cpu::CpuEngine;
+
+    /// `SetThreadDescription` / `GetThreadDescription` are real per-thread
+    /// state: the name comes back out of the same thread object, and an
+    /// unnamed thread answers with an empty string rather than NULL.
+    #[test]
+    fn thread_description_round_trips_through_the_thread_object() {
+        const TEXT: u64 = 0x3000;
+        const OUT: u64 = 0x3100;
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (handle, _object) = state
+            .kernel
+            .sync
+            .register_thread(0x7777, wie_cpu::ThreadContext::new());
+
+        let units: Vec<u16> = "worker-1".encode_utf16().chain([0]).collect();
+        let mut bytes = Vec::new();
+        for unit in &units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        engine.mem_write(TEXT, &bytes).expect("seed description");
+
+        engine.write_rcx(handle).ok();
+        engine.write_rdx(TEXT).ok();
+        let set = handle_set_thread_description(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("SetThreadDescription");
+        assert_eq!(set.return_value, THREAD_DESCRIPTION_S_OK);
+
+        engine.write_rcx(handle).ok();
+        engine.write_rdx(OUT).ok();
+        let got = handle_get_thread_description(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetThreadDescription");
+        assert_eq!(got.return_value, THREAD_DESCRIPTION_S_OK);
+
+        let mut pointer = [0_u8; 8];
+        engine.mem_read(OUT, &mut pointer).expect("read out pointer");
+        let block = u64::from_le_bytes(pointer);
+        assert_ne!(block, 0, "the description is a heap block, not NULL");
+        assert_eq!(
+            read_guest_utf16_lossy(&mut engine, block, 64).expect("read description"),
+            "worker-1"
+        );
+
+        // A NULL description clears the name; reading it back gives "".
+        engine.write_rcx(handle).ok();
+        engine.write_rdx(0).ok();
+        let cleared = handle_set_thread_description(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("SetThreadDescription(NULL)");
+        assert_eq!(cleared.return_value, THREAD_DESCRIPTION_S_OK);
+        engine.write_rcx(handle).ok();
+        engine.write_rdx(OUT).ok();
+        let got = handle_get_thread_description(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetThreadDescription after clear");
+        assert_eq!(got.return_value, THREAD_DESCRIPTION_S_OK);
+        engine.mem_read(OUT, &mut pointer).expect("read out pointer");
+        assert_eq!(
+            read_guest_utf16_lossy(&mut engine, u64::from_le_bytes(pointer), 8)
+                .expect("read cleared description"),
+            ""
+        );
+
+        // An unknown handle is E_HANDLE, not a silent success.
+        engine.write_rcx(0xdead_0000).ok();
+        engine.write_rdx(OUT).ok();
+        let missing = handle_get_thread_description(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetThreadDescription on a bad handle");
+        assert_eq!(missing.return_value, THREAD_DESCRIPTION_E_HANDLE);
+    }
+
+
 }

@@ -342,6 +342,33 @@ fn srw_owner(engine: &mut dyn wie_cpu::CpuEngine, lock_va: u64) -> Result<u64> {
     read_u64(engine, lock_va).context("failed to read SRWLOCK owner")
 }
 
+/// Low bit of the owner word: set while the lock is held *shared*.
+///
+/// One word carries both shapes because a guest may take either on the same
+/// lock: an exclusive owner is its TID (always even — WIE's TIDs start at
+/// `0x5678` and step by one, so an odd TID never occurs), and a shared hold is
+/// `1 | readers << 1`. A reader count of zero therefore cannot be mistaken for
+/// a TID and vice versa.
+const SRW_SHARED_BIT: u64 = 1;
+
+/// Handles `KERNEL32.dll!InitializeSRWLock` — put the lock in its unlocked
+/// state.
+///
+/// `void InitializeSRWLock(PSRWLOCK SRWLock)`; `SRWLOCK_INIT` is an all-zero
+/// word, so the unlocked state is a zero word and the zeroing here only matters
+/// for a guest that re-initializes a lock it already used.
+pub fn handle_initialize_srw_lock(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InitializeSRWLock")?;
+    if lock_va != 0 {
+        write_guest_u64(engine, lock_va, 0).context("failed to zero the SRWLOCK word")?;
+    }
+    // void return; RAX is unused but cleared for determinism.
+    ctx.finish(0)
+}
+
 /// Take `lock_va` for `owner_id`, reporting whether it is now held by the
 /// caller.
 ///
@@ -392,6 +419,67 @@ fn srw_try_acquire(
         return Ok(true);
     }
     Ok(current == owner_id)
+}
+
+/// Take `lock_va` *shared*: any number of readers hold it at once, and an
+/// exclusive owner — or a waiter — is why a reader can fail to get in.
+///
+/// `Ok(true)` when the caller now holds the lock shared. A lock held exclusively
+/// by the caller itself is reported as acquired (same non-recursive tolerance as
+/// [`srw_try_acquire`]), so a guest that mixes the two on one lock cannot
+/// deadlock against itself.
+fn srw_try_acquire_shared(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    owner_id: u64,
+) -> Result<bool> {
+    if lock_va == 0 {
+        return Ok(true);
+    }
+    let current = srw_owner(engine, lock_va)?;
+    if current & SRW_SHARED_BIT == 0 {
+        // Free, or an exclusive holder. Only the caller's own exclusive hold
+        // counts as acquired.
+        if current == 0 {
+            write_guest_u64(engine, lock_va, SRW_SHARED_BIT | (1_u64 << 1))?;
+            return Ok(true);
+        }
+        return Ok(current == owner_id);
+    }
+    let readers = current >> 1;
+    let next = readers.saturating_add(1);
+    write_guest_u64(engine, lock_va, SRW_SHARED_BIT | (next << 1))?;
+    Ok(true)
+}
+
+/// Drop a shared hold; the word goes free when the last reader leaves.
+///
+/// `true` when the word went free (the caller then wakes one parking waiter).
+fn srw_release_shared(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    owner_id: u64,
+) -> Result<bool> {
+    if lock_va == 0 {
+        return Ok(false);
+    }
+    let current = srw_owner(engine, lock_va);
+    let Ok(current) = current else {
+        return Ok(false);
+    };
+    // An exclusive hold is not a shared hold: releasing shares from a thread
+    // that owns it exclusively is a guest bug, and silently unlocking would
+    // break the mutual exclusion.
+    if current & SRW_SHARED_BIT == 0 {
+        return Ok(current == owner_id);
+    }
+    let readers = current >> 1;
+    if readers <= 1 {
+        write_guest_u64(engine, lock_va, 0)?;
+        return Ok(true);
+    }
+    write_guest_u64(engine, lock_va, SRW_SHARED_BIT | ((readers - 1) << 1))?;
+    Ok(false)
 }
 
 /// Release `lock_va` if `owner_id` holds it; `true` when the word went free.
@@ -462,6 +550,58 @@ pub fn handle_release_srw_lock_exclusive(
         if let Some(waiters) = state.kernel.sync.cs_waiters.get(&lock_va) {
             waiters.notify_one();
         }
+    }
+    ctx.finish(0)
+}
+
+/// Handles `KERNEL32.dll!AcquireSRWLockShared` — the reader side of the same
+/// lock, parked on the same address queue when an exclusive holder owns it.
+pub fn handle_acquire_srw_lock_shared(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &*ctx.state;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for AcquireSRWLockShared")?;
+    let owner_id = u64::from(state.kernel.threads.current_tid());
+
+    if srw_try_acquire_shared(engine, lock_va, owner_id)? {
+        return ctx.finish(0);
+    }
+    Err(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::CriticalSection { cs: lock_va },
+    }
+    .into())
+}
+
+/// Handles `KERNEL32.dll!TryAcquireSRWLockShared` — 1 when the lock was taken
+/// shared, 0 when an exclusive holder blocks it. Never parks.
+pub fn handle_try_acquire_srw_lock_shared(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &*ctx.state;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for TryAcquireSRWLockShared")?;
+    let owner_id = u64::from(state.kernel.threads.current_tid());
+    let acquired = srw_try_acquire_shared(engine, lock_va, owner_id)?;
+    ctx.finish(u64::from(acquired))
+}
+
+/// Handles `KERNEL32.dll!ReleaseSRWLockShared` — drop one reader, wake a
+/// waiter when the last one leaves.
+pub fn handle_release_srw_lock_shared(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for ReleaseSRWLockShared")?;
+    let owner_id = u64::from(state.kernel.threads.current_tid());
+
+    if srw_release_shared(engine, lock_va, owner_id)?
+        && let Some(waiters) = state.kernel.sync.cs_waiters.get(&lock_va)
+    {
+        waiters.notify_one();
     }
     ctx.finish(0)
 }
@@ -1316,6 +1456,71 @@ mod tests {
 
         assert_eq!(acquired.return_value, 0);
         assert_eq!(read_lock(&mut engine), 0x9999);
+    }
+
+    /// `InitializeSRWLock` puts the word in its unlocked state, and two readers
+    /// then hold the lock at once — the reader count is what makes shared
+    /// acquisition real rather than a second name for the exclusive path.
+    #[test]
+    fn srw_lock_shared_admits_multiple_readers() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(LOCK_VA, &0xdead_beef_u64.to_le_bytes())
+            .expect("seed a dirty lock");
+
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        crate::kernel32::handle_initialize_srw_lock(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("InitializeSRWLock");
+        assert_eq!(read_lock(&mut engine), 0, "an initialized lock is free");
+
+        for _ in 0..2 {
+            write_regs(&mut engine, LOCK_VA, 0, 0);
+            crate::kernel32::handle_acquire_srw_lock_shared(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("AcquireSRWLockShared");
+        }
+        // Two readers: `1 | readers << 1` with readers == 2.
+        assert_eq!(read_lock(&mut engine), 1 | (2_u64 << 1));
+
+        // An exclusive acquirer is blocked by the readers and parks.
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        let blocked = crate::kernel32::handle_try_acquire_srw_lock_exclusive(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("TryAcquireSRWLockExclusive");
+        assert_eq!(blocked.return_value, 0, "readers block the writer");
+
+        for expected in [1 | (1_u64 << 1), 0] {
+            write_regs(&mut engine, LOCK_VA, 0, 0);
+            crate::kernel32::handle_release_srw_lock_shared(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("ReleaseSRWLockShared");
+            assert_eq!(read_lock(&mut engine), expected);
+        }
+
+        // The word is free again, so the writer gets in.
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        let acquired = crate::kernel32::handle_try_acquire_srw_lock_exclusive(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("TryAcquireSRWLockExclusive");
+        assert_eq!(acquired.return_value, 1);
+        assert_eq!(
+            read_lock(&mut engine),
+            u64::from(state.kernel.threads.current_tid()),
+            "the exclusive owner is the TID, which is always even"
+        );
     }
 
     /// The condition variable is a word the handlers zero and never set; a

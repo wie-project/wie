@@ -692,6 +692,84 @@ fn take_pending_datagram(winsock: &mut Ws2State, handle: u64) -> Option<(Vec<u8>
         .and_then(VecDeque::pop_front)
 }
 
+/// Winsock 1.1 entry points `ws2_32.dll` also exports at fixed ordinals.
+///
+/// MSVC's `ws2_32.lib` (and mingw's, for the names below) binds these by
+/// **ordinal**, so a guest's IAT slot carries `ORDINAL n` rather than a name —
+/// `uv_ip4_addr` calling `ORDINAL 9` is `htons`, the port byte swap. WIE's
+/// dispatch is name-keyed, so a hosted DLL that publishes ordinals has to map
+/// them back; the numbers are Microsoft's, reproduced by Wine's
+/// `ws2_32.spec` (1 `accept` … 23 `socket`, 57 `gethostname`, 111/112/115 the
+/// `WSA` last-error pair and `WSAStartup`).
+///
+/// Only ordinals WIE actually serves are listed: an unmapped ordinal keeps its
+/// `ORDINAL n` name and fails resolution loudly instead of silently binding to
+/// the wrong function.
+pub(crate) const ORDINALS: &[(u16, &str)] = &[
+    (1, "accept"),
+    (2, "bind"),
+    (3, "closesocket"),
+    (4, "connect"),
+    (5, "getpeername"),
+    (6, "getsockname"),
+    (7, "getsockopt"),
+    (8, "htonl"),
+    (9, "htons"),
+    (10, "ioctlsocket"),
+    (11, "inet_addr"),
+    (12, "inet_ntoa"),
+    (13, "listen"),
+    (14, "ntohl"),
+    (15, "ntohs"),
+    (16, "recv"),
+    (17, "recvfrom"),
+    (18, "select"),
+    (19, "send"),
+    (20, "sendto"),
+    (21, "setsockopt"),
+    (22, "shutdown"),
+    (23, "socket"),
+    (57, "gethostname"),
+    (111, "wsagetlasterror"),
+    (112, "wsasetlasterror"),
+    (115, "wsastartup"),
+];
+
+/// Export name this DLL serves at `ordinal`, when it serves one.
+#[must_use]
+pub(crate) fn ordinal_export(ordinal: u16) -> Option<&'static str> {
+    ORDINALS
+        .iter()
+        .find(|(published, _)| *published == ordinal)
+        .map(|(_, name)| *name)
+}
+
+/// `int gethostname(char *name, int namelen)`.
+///
+/// The host's DNS name, NUL-terminated and truncated to `namelen - 1`; a buffer
+/// that cannot hold the whole name answers `SOCKET_ERROR`/`WSAEFAULT` with the
+/// truncated copy left in place, which is the documented contract.
+fn handle_gethostname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let name_va = engine.read_rcx()?;
+    let cap = low_u32(engine.read_rdx()?, "gethostname namelen")?;
+    if name_va == 0 || cap == 0 {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    let host = crate::kernel32::dns_hostname();
+    let room = usize::try_from(cap).unwrap_or(0).saturating_sub(1);
+    let copied = room.min(host.len());
+    let mut bytes = host.as_bytes().get(..copied).unwrap_or_default().to_vec();
+    bytes.push(0);
+    engine.mem_write(name_va, &bytes)?;
+    if copied < host.len() {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    state.process.last_error = 0;
+    finish(engine, 0)
+}
+
 crate::soft_dispatch::soft_exports! {
     ("accept", handle_accept),
     ("bind", handle_bind),
@@ -702,6 +780,7 @@ crate::soft_dispatch::soft_exports! {
     ("getaddrinfo", handle_getaddrinfo),
     ("getaddrinfow", handle_getaddrinfow),
     ("gethostbyname", handle_gethostbyname),
+    ("gethostname", handle_gethostname),
     ("getnameinfo", handle_getnameinfo),
     ("getnameinfow", handle_getnameinfo_w),
     ("getpeername", handle_getpeername),

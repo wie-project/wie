@@ -57,16 +57,29 @@ const HEAP_SIZE_FAILURE: u64 = u64::MAX;
 const HEAP_ZERO_MEMORY: u64 = 0x0000_0008;
 
 /// `IsProcessorFeaturePresent` feature ids (winnt.h `PF_*`).
+///
+/// The numbering is the SDK's and is NOT sequential by family: `PF_MMX` is 3 and
+/// `PF_3DNOW` is 7, while `PF_SSE3` is 13 and `PF_FASTFAIL_AVAILABLE` is 23. A
+/// guest that asks for a feature this table misnumbers gets a true answer for a
+/// feature it did not ask about, which is how a CPU check turns into a code path
+/// WIE cannot execute.
 const PF_FLOATING_POINT_PRECISION_ERRATA: u32 = 0;
-const PF_COMPARE_EXCHANGE_DOUBLE: u32 = 6;
-const PF_MMX_INSTRUCTIONS_AVAILABLE: u32 = 7;
-const PF_XMMI_INSTRUCTIONS_AVAILABLE: u32 = 8;
-const PF_3DNOW_INSTRUCTIONS_AVAILABLE: u32 = 10;
-const PF_XMMI64_INSTRUCTIONS_AVAILABLE: u32 = 13;
-const PF_SSE3_INSTRUCTIONS_AVAILABLE: u32 = 14;
-const PF_NX_ENABLED: u32 = 21;
-const PF_RDTSC_INSTRUCTION_AVAILABLE: u32 = 23;
-const PF_COMPARE_EXCHANGE128: u32 = 25;
+const PF_COMPARE_EXCHANGE_DOUBLE: u32 = 2;
+const PF_MMX_INSTRUCTIONS_AVAILABLE: u32 = 3;
+const PF_XMMI_INSTRUCTIONS_AVAILABLE: u32 = 6;
+const PF_3DNOW_INSTRUCTIONS_AVAILABLE: u32 = 7;
+const PF_RDTSC_INSTRUCTION_AVAILABLE: u32 = 8;
+const PF_PAE_ENABLED: u32 = 9;
+const PF_XMMI64_INSTRUCTIONS_AVAILABLE: u32 = 10;
+const PF_SSE_DAZ_MODE_AVAILABLE: u32 = 11;
+const PF_NX_ENABLED: u32 = 12;
+const PF_SSE3_INSTRUCTIONS_AVAILABLE: u32 = 13;
+const PF_COMPARE_EXCHANGE128: u32 = 14;
+const PF_COMPARE64_EXCHANGE128: u32 = 15;
+const PF_CHANNELS_ENABLED: u32 = 16;
+const PF_XSAVE_ENABLED: u32 = 17;
+const PF_RDWRFSGSBASE_AVAILABLE: u32 = 22;
+const PF_FASTFAIL_AVAILABLE: u32 = 23;
 
 const FAKE_KERNEL32_MODULE: u64 = 0x0000_0000_6100_0000;
 const FAKE_USER32_MODULE: u64 = 0x0000_0000_6100_1000;
@@ -77,6 +90,9 @@ const FAKE_GDI32_MODULE: u64 = 0x0000_0000_6100_2000;
 const FAKE_NTDLL_MODULE: u64 = 0x0000_0000_6100_3000;
 const FAKE_ADVAPI32_MODULE: u64 = 0x0000_0000_6100_4000;
 const FAKE_WINMM_MODULE: u64 = 0x0000_0000_6100_7000;
+/// `combase.dll`, the Windows Runtime activation host, and the handle its API
+/// sets (`api-ms-win-core-winrt-*` → `combase.dll`) resolve to.
+const FAKE_COMBASE_MODULE: u64 = 0x0000_0000_6103_E000;
 
 const INVALID_FILE_ATTRIBUTES: u64 = 0xffff_ffff;
 /// `FILE_ATTRIBUTE_DIRECTORY` (winnt.h) — the entry is a directory.
@@ -102,6 +118,8 @@ const LANG_EN_US: u64 = 0x0409;
 pub const ERROR_INVALID_HANDLE: u32 = 6;
 /// Win32 `ERROR_INVALID_PARAMETER` — an argument is malformed.
 pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
+/// Win32 `NORMAL_PRIORITY_CLASS` — the class WIE runs and reports.
+pub(crate) const NORMAL_PRIORITY_CLASS: u32 = 0x20;
 /// Win32 `ERROR_INSUFFICIENT_BUFFER` — the caller's buffer is too small.
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 /// Win32 `ERROR_READ_FAULT` — host console stdin I/O failure.
@@ -376,6 +394,7 @@ pub use sync::*;
 pub(crate) const EXPORTS: &[&str] = &[
     "activateactctx",
     "addatomw",
+    "addvectoredexceptionhandler",
     "addrefactctx",
     "allocconsole",
     "assignprocesstojobobject",
@@ -409,6 +428,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "deleteatom",
     "deleteatomw",
     "deviceiocontrol",
+    "discardvirtualmemory",
     "disablethreadlibrarycalls",
     "dosdatetimetofiletime",
     "duplicatehandle",
@@ -430,6 +450,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "findnextstreamw",
     "flushconsoleinputbuffer",
     "flushinstructioncache",
+    "formatmessagea",
     "formatmessagew",
     "freeconsole",
     "freeenvironmentstringsa",
@@ -464,6 +485,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getlocaleinfoa",
     "getlocaleinfow",
     "getcurrentactctx",
+    "getthreadpreferreduilanguages",
     "getuserdefaultlocalename",
     "getversionexw",
     "isbadstringptra",
@@ -473,6 +495,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getlongpathnamea",
     "getlongpathnamew",
     "getmodulefilenameexw",
+    "getmodulehandleexa",
     "getmodulehandleexw",
     "getmodulehandlew",
     "getmoduleinformation",
@@ -482,10 +505,12 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getprocessaffinitymask",
     "getprocessid",
     "getprocesstimes",
+    "getlogicalprocessorinformationex",
     "getshortpathnamea",
     "getshortpathnamew",
     "getsysteminfo",
     "getsystempowerstatus",
+    "getthreaddescription",
     "getthreadpriority",
     "gethandleinformation",
     "gettickcount64",
@@ -502,6 +527,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "globalmemorystatusex",
     "initializecriticalsectionex",
     "initializeslisthead",
+    "initializesrwlock",
+    "initoncebegininitialize",
+    "initoncecomplete",
     "initonceexecuteonce",
     "initonceinitialize",
     "interlockedcompareexchange",
@@ -599,6 +627,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setthreadaffinitymask",
     "setthreaderrormode",
     "setthreadexecutionstate",
+    "setthreaddescription",
+    "setthreadinformation",
     "setthreadpriority",
     "signalobjectandwait",
     "suspendthread",
@@ -610,6 +640,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "tlssetvalue",
     "tryentercriticalsection",
     "unhandledexceptionfilter",
+    "removevectoredexceptionhandler",
     "unlockfile",
     "unmapviewoffile",
     "versetconditionmask",
@@ -633,13 +664,27 @@ pub(crate) const EXPORTS: &[&str] = &[
     // (normaliz.dll forwarders), the SYSTEMTIME→FILETIME inverse, the SRW and
     // condition-variable sync pair, CopyFile and the remaining stragglers.
     "acquiresrwlockexclusive",
+    "acquiresrwlockshared",
+    "arefileapisansi",
+    "checkremotedebuggerpresent",
+    "rtlcapturestackbacktrace",
     "copyfilea",
     "copyfilew",
     "flushprocesswritebuffers",
     "freeresource",
     "getprivateprofilesectiona",
     "getprivateprofilesectionw",
+    "geterrormode",
+    "getnativesysteminfo",
+    "getpriorityclass",
+    "getprocessmitigationpolicy",
+    "getprocesshandlecount",
+    "getproductinfo",
     "getsystemtimeadjustment",
+    "setpriorityclass",
+    "switcherothread",
+    "virtualunlock",
+    "virtuallock",
     "getcurrentprocessornumber",
     "idntoascii",
     "idntonameprepunicode",
@@ -660,10 +705,12 @@ pub(crate) const EXPORTS: &[&str] = &[
     "normalizestring",
     "processidtosessionid",
     "releasesrwlockexclusive",
+    "releasesrwlockshared",
     "sleepconditionvariablecs",
     "sleepconditionvariablesrw",
     "systemtimetofiletime",
     "tryacquiresrwlockexclusive",
+    "tryacquiresrwlockshared",
     "wakeallconditionvariable",
     "wakeconditionvariable",
     "writeprivateprofilestringw",
@@ -774,12 +821,29 @@ pub fn dispatch_kernel32_extra(
         "isbadreadptr" => Ok(Some(handle_is_bad_read_ptr(ctx)?)),
         "systemtimetofiletime" => Ok(Some(handle_system_time_to_file_time(ctx)?)),
         "processidtosessionid" => Ok(Some(handle_process_id_to_session_id(ctx)?)),
+        "getnativesysteminfo" => Ok(Some(handle_get_native_system_info(ctx)?)),
+        "geterrormode" => Ok(Some(handle_get_error_mode(ctx)?)),
+        "switcherothread" => Ok(Some(handle_switch_to_thread(ctx)?)),
+        "virtuallock" => Ok(Some(handle_virtual_lock(ctx)?)),
+        "virtualunlock" => Ok(Some(handle_virtual_unlock(ctx)?)),
+        "arefileapisansi" => Ok(Some(handle_are_file_apis_ansi(ctx)?)),
+        "checkremotedebuggerpresent" => Ok(Some(handle_check_remote_debugger_present(ctx)?)),
+        "rtlcapturestackbacktrace" => Ok(Some(handle_rtl_capture_stack_back_trace(ctx)?)),
+        "getpriorityclass" => Ok(Some(handle_get_priority_class(ctx)?)),
+        "setpriorityclass" => Ok(Some(handle_set_priority_class(ctx)?)),
+        "getprocesshandlecount" => Ok(Some(handle_get_process_handle_count(ctx)?)),
+        "getprocessmitigationpolicy" => Ok(Some(handle_get_process_mitigation_policy(ctx)?)),
+        "getproductinfo" => Ok(Some(handle_get_product_info(ctx)?)),
         "getsystemtimeadjustment" => Ok(Some(handle_get_system_time_adjustment(ctx)?)),
         "getcurrentprocessornumber" => Ok(Some(handle_get_current_processor_number(ctx)?)),
         "flushprocesswritebuffers" => Ok(Some(handle_flush_process_write_buffers(ctx)?)),
+        "initializesrwlock" => Ok(Some(handle_initialize_srw_lock(ctx)?)),
         "acquiresrwlockexclusive" => Ok(Some(handle_acquire_srw_lock_exclusive(ctx)?)),
         "tryacquiresrwlockexclusive" => Ok(Some(handle_try_acquire_srw_lock_exclusive(ctx)?)),
         "releasesrwlockexclusive" => Ok(Some(handle_release_srw_lock_exclusive(ctx)?)),
+        "acquiresrwlockshared" => Ok(Some(handle_acquire_srw_lock_shared(ctx)?)),
+        "tryacquiresrwlockshared" => Ok(Some(handle_try_acquire_srw_lock_shared(ctx)?)),
+        "releasesrwlockshared" => Ok(Some(handle_release_srw_lock_shared(ctx)?)),
         "initializeconditionvariable" => Ok(Some(handle_initialize_condition_variable(ctx)?)),
         "wakeallconditionvariable" => Ok(Some(handle_wake_all_condition_variable(ctx)?)),
         "sleepconditionvariablecs" => Ok(Some(handle_sleep_condition_variable_cs(ctx)?)),
@@ -788,6 +852,8 @@ pub fn dispatch_kernel32_extra(
         "flushinstructioncache" => Ok(Some(handle_flush_instruction_cache(ctx)?)),
         "initonceinitialize" => Ok(Some(handle_init_once_initialize(ctx)?)),
         "initonceexecuteonce" => Ok(Some(handle_init_once_execute_once(ctx)?)),
+        "initoncebegininitialize" => Ok(Some(handle_init_once_begin_initialize(ctx)?)),
+        "initoncecomplete" => Ok(Some(handle_init_once_complete(ctx)?)),
         "tlssetvalue" => Ok(Some(handle_tls_set_value(ctx)?)),
         "tlsalloc" => Ok(Some(handle_tls_alloc(ctx)?)),
         "tlsfree" => Ok(Some(handle_tls_free(ctx)?)),
@@ -903,6 +969,9 @@ pub fn dispatch_kernel32_extra(
         "setfileapistooem" => Ok(Some(handle_set_file_apis_to_oem(ctx)?)),
         "queryperformancefrequency" => Ok(Some(handle_query_performance_frequency(ctx)?)),
         "getsysteminfo" => Ok(Some(handle_get_system_info(ctx)?)),
+        "getlogicalprocessorinformationex" => {
+            Ok(Some(handle_get_logical_processor_information_ex(ctx)?))
+        }
         "isprocessorfeaturepresent" => Ok(Some(handle_is_processor_feature_present(ctx)?)),
         "searchpathw" => Ok(Some(handle_search_path_w(ctx)?)),
         "searchpatha" => Ok(Some(handle_search_path_a(ctx)?)),
@@ -912,6 +981,7 @@ pub fn dispatch_kernel32_extra(
         "lstrcmpiw" => Ok(Some(handle_lstrcmpi_w(ctx)?)),
         "lstrcmpw" => Ok(Some(handle_lstrcmp_w(ctx)?)),
         "addatomw" => Ok(Some(handle_add_atom_w(ctx)?)),
+        "addvectoredexceptionhandler" => Ok(Some(handle_add_vectored_exception_handler(ctx)?)),
         "deleteatom" | "deleteatomw" => Ok(Some(handle_global_delete_atom(ctx)?)),
         "globaladdatomw" => Ok(Some(handle_global_add_atom_w(ctx)?)),
         "getatomnamew" => Ok(Some(handle_get_atom_name_w(ctx)?)),
@@ -930,6 +1000,7 @@ pub fn dispatch_kernel32_extra(
         "getlogicaldrivestringsw" => Ok(Some(handle_get_logical_drive_strings_w(ctx)?)),
         "setfileattributesw" => Ok(Some(handle_set_file_attributes_w(ctx)?)),
         "setfiletime" => Ok(Some(handle_set_file_time(ctx)?)),
+        "formatmessagea" => Ok(Some(handle_format_message_a(ctx)?)),
         "formatmessagew" => Ok(Some(handle_format_message_w(ctx)?)),
         "resumethread" => Ok(Some(handle_resume_thread(ctx)?)),
         "resolvedelayloadedapi" => Ok(Some(handle_resolve_delay_loaded_api(ctx)?)),
@@ -956,6 +1027,7 @@ pub fn dispatch_kernel32_extra(
         "findfirststreamw" => Ok(Some(handle_find_first_stream_w(ctx)?)),
         "findnextstreamw" => Ok(Some(handle_find_next_stream_w(ctx)?)),
         "deviceiocontrol" => Ok(Some(handle_device_io_control(ctx)?)),
+        "discardvirtualmemory" => Ok(Some(handle_discard_virtual_memory(ctx)?)),
         "mapviewoffile" => Ok(Some(handle_map_view_of_file(ctx)?)),
         "mapviewoffileex" => Ok(Some(handle_map_view_of_file_ex(ctx)?)),
         "unmapviewoffile" => Ok(Some(handle_unmap_view_of_file(ctx)?)),
@@ -1026,6 +1098,7 @@ pub fn dispatch_kernel32_extra(
         "initializeslisthead" => Ok(Some(handle_initialize_slist_head(ctx)?)),
         "interlockedflushslist" => Ok(Some(handle_interlocked_flush_slist(ctx)?)),
         "waitforsingleobjectex" => Ok(Some(handle_wait_for_single_object_ex(ctx)?)),
+        "getmodulehandleexa" => Ok(Some(handle_get_module_handle_ex_a(ctx)?)),
         "getmodulehandleexw" => Ok(Some(handle_get_module_handle_ex_w(ctx)?)),
         "getprocessid" => Ok(Some(handle_get_process_id(ctx)?)),
         "rtlpctofileheader" => Ok(Some(handle_rtl_pc_to_file_header(ctx)?)),
@@ -1042,9 +1115,15 @@ pub fn dispatch_kernel32_extra(
         "cancelio" => Ok(Some(handle_cancel_io(ctx)?)),
         "getsystempowerstatus" => Ok(Some(handle_get_system_power_status(ctx)?)),
         "setthreadexecutionstate" => Ok(Some(handle_set_thread_execution_state(ctx)?)),
+        "setthreadinformation" => Ok(Some(handle_set_thread_information(ctx)?)),
+        "setthreaddescription" => Ok(Some(handle_set_thread_description(ctx)?)),
+        "getthreaddescription" => Ok(Some(handle_get_thread_description(ctx)?)),
         "setthreadpriority" => Ok(Some(handle_set_thread_priority(ctx)?)),
         "setstdhandle" => Ok(Some(handle_set_std_handle(ctx)?)),
         "unhandledexceptionfilter" => Ok(Some(handle_unhandled_exception_filter(ctx)?)),
+        "removevectoredexceptionhandler" => {
+            Ok(Some(handle_remove_vectored_exception_handler(ctx)?))
+        }
         "systemtimetotzspecificlocaltime" => {
             Ok(Some(handle_system_time_to_tz_specific_local_time(ctx)?))
         }
@@ -1071,6 +1150,7 @@ pub fn dispatch_kernel32_extra(
         )?)),
         "__wie_dll_loaded" => Ok(Some(crate::dll_lifecycle::handle_loaded(ctx)?)),
         "__wie_dll_load_failed" => Ok(Some(crate::dll_lifecycle::handle_load_failed(ctx)?)),
+        "getthreadpreferreduilanguages" => Ok(Some(handle_get_thread_preferred_ui_languages(ctx)?)),
         "getuserdefaultlocalename" => Ok(Some(handle_get_user_default_locale_name(ctx)?)),
         "versetconditionmask" => Ok(Some(handle_ver_set_condition_mask(ctx)?)),
         "verifyversioninfow" => Ok(Some(handle_verify_version_info_w(ctx)?)),
