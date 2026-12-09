@@ -27,7 +27,9 @@ FREEDOOM_VERSION=0.13.0
 # Wine's PE builds of the C and C++ runtimes, from WineHQ's Debian package. The
 # test gates run guests on them (`wie` itself downloads the published copies,
 # pinned in crates/wie-winapi/src/vfs/guest_dlls.rs); they are gitignored. LGPL-2.1-or-later, see
-# THIRD_PARTY.md.
+# THIRD_PARTY.md. The strip below is not byte-reproducible, so a re-fetch
+# changes the files and invalidates every pin: re-run
+# ./scripts/guest-dll-pins.sh after it and upload those bytes.
 WINE_VERSION=11.0.0.0~bookworm-1
 WINE_SHA256=e9c3d15171cd8d3bb164d742cdab7af43c0159dd8a91cd7ef237c7e5c8259675
 WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
@@ -67,6 +69,12 @@ WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
   comctl32_v6 amsi wldp tbs winbio winusb wimgapi msdelta mscms cryptxml
   webservices wsdapi sapi uianimation uiribbon magnification ninput
   printui prntvpt xpsprint xpssvcs glu32)
+
+# Wine 11.0's PE modules that are not `.dll`: the DirectShow filters and ACM
+# codecs keep the extension their import table names them by, and so does the
+# HTML property sheet. Listed whole, unlike WINE_DLLS.
+WINE_PE_EXTRAS=(l3codecx.ax msadp32.acm imaadp32.acm msg711.acm msgsm32.acm
+  l3codeca.acm hhctrl.ocx)
 
 usage() {
   # The comment block above, minus the shebang and the `set -eu` line that ends
@@ -370,11 +378,22 @@ fetch_freedoom() {
 # ------------------------------------------------------------------ main
 # ------------------------------------------------------------------- Wine
 fetch_wine() {
-  local force="${1:-}" out="$ROOT/guest-dlls/wine" tmp dll
+  local force="${1:-}" out="$ROOT/guest-dlls/wine" tmp pe
   local deb="wine-stable-amd64_${WINE_VERSION}_amd64.deb"
-  if [[ -f "$out/ucrtbase.dll" && "$force" != "--force" ]]; then
-    echo "Wine DLLs already present in $out (pass --force to re-fetch)"
-    return
+  # WINE_DLLS name their files without a suffix; the extras carry theirs,
+  # because that is the name their importers load them by.
+  local files=()
+  for pe in "${WINE_DLLS[@]}"; do files+=("$pe.dll"); done
+  files+=("${WINE_PE_EXTRAS[@]}")
+  if [[ "$force" != "--force" ]]; then
+    local fetched=1
+    for pe in "${files[@]}"; do
+      [[ -f "$out/$pe" ]] || { fetched=0; break; }
+    done
+    if (( fetched )); then
+      echo "Wine PE modules already present in $out (pass --force to re-fetch)"
+      return
+    fi
   fi
   tmp="$(mktemp -d)"
   curl -fL -o "$tmp/$deb" \
@@ -383,16 +402,16 @@ fetch_wine() {
   (cd "$tmp" && ar x "$deb" data.tar.xz)
   mkdir -p "$tmp/x" "$out"
   local members=()
-  for dll in "${WINE_DLLS[@]}"; do
-    members+=("./opt/wine-stable/lib/wine/x86_64-windows/$dll.dll")
+  for pe in "${files[@]}"; do
+    members+=("./opt/wine-stable/lib/wine/x86_64-windows/$pe")
   done
   tar -xf "$tmp/data.tar.xz" -C "$tmp/x" "${members[@]}"
-  for dll in "${WINE_DLLS[@]}"; do
+  for pe in "${files[@]}"; do
     x86_64-w64-mingw32-strip --strip-debug \
-      -o "$out/$dll.dll" "$tmp/x/opt/wine-stable/lib/wine/x86_64-windows/$dll.dll"
+      -o "$out/$pe" "$tmp/x/opt/wine-stable/lib/wine/x86_64-windows/$pe"
   done
   rm -rf "$tmp"
-  echo "installed ${#WINE_DLLS[@]} DLLs into $out"
+  echo "installed ${#files[@]} PE modules into $out"
 }
 
 main() {

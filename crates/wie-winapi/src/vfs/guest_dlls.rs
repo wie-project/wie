@@ -1,4 +1,5 @@
-//! The guest DLLs WIE runs on: Wine's PE builds of the C and C++ runtimes.
+//! The guest DLLs WIE runs on: Wine's PE builds of the C and C++ runtimes, its
+//! DirectShow filters, ACM codecs and D3D front ends.
 //!
 //! They are not part of the binary. The host fetches the ones a program needs
 //! into a per-user cache ([`guest_dll_cache_dir`]), checked against the pins in
@@ -6,7 +7,7 @@
 //! `System32`. This module owns the pins, the cache and the seeding; the
 //! download itself is host code and lives in the CLI.
 //!
-//! `WIE_GUEST_DLLS=<dir>` replaces the cache with the DLLs of `<dir>`.
+//! `WIE_GUEST_DLLS=<dir>` replaces the cache with the modules of `<dir>`.
 
 use sha2::{Digest as _, Sha256};
 use std::io::Read as _;
@@ -15,7 +16,9 @@ use std::path::{Path, PathBuf};
 /// One pinned guest DLL: the exact bytes the release publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuestDll {
-    /// File name, lowercase (`ucrtbase.dll`).
+    /// File name, lowercase, with the extension it is imported by: `.dll` for
+    /// most, but the ACM codecs (`l3codeca.acm`), the DirectShow filters
+    /// (`l3codecx.ax`) and the property sheet (`hhctrl.ocx`) keep their own.
     pub name: &'static str,
     /// Size in bytes; also what download progress is measured against.
     pub size: u64,
@@ -72,6 +75,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         68810,
         "9038af1b2aa7e2445aaba054e3bdca64f2a76f733ce16b1c7bbd659de200e07c",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "amstream.dll",
+        540814,
+        "09e66a6fc00386dd85d0c25e6294339f1758cee8017bc10c90d7bf17608e1bb3",
+        &["ddraw.dll", "msvcrt.dll", "ole32.dll"],
     ),
     dll(
         "apphelp.dll",
@@ -272,6 +281,30 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "d3d8.dll",
+        328182,
+        "e27e45a3795c12403d7b03f5cf0693d430c20d6ea7df13ccb3fbbf6437e78f83",
+        &["ucrtbase.dll", "wined3d.dll"],
+    ),
+    dll(
+        "d3d8thk.dll",
+        55113,
+        "2f8b3d99536cfe31b9ae54eef952d541988973e66f67b4967b62bdb80c5ae345",
+        &[],
+    ),
+    dll(
+        "d3drm.dll",
+        646011,
+        "2be6f0deb2cd5b9a9928e1dbc3a97cf81b377db6ce860900b7e21140c33eb491",
+        &["d3dxof.dll", "ddraw.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "d3dxof.dll",
+        409665,
+        "73514e73fc8d66ebb05f54d5b3ed84f585d8a96fdb1ff9289dc4884ccb5dfce3",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "dbgeng.dll",
         319762,
         "cc6cc0adbebe919035b65a9139a8755ebc6ba793f676504bba5e7c1042fd4631",
@@ -282,6 +315,18 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         752728,
         "aa83a790c6ebfc8b09ae70a0e5252ce492ee5ec56c35e7b76646b6697631bb16",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "ddraw.dll",
+        975726,
+        "7d6d0498106cefba8edc8678edcae47ac9825c72571f206f515f074f5e179bc1",
+        &["ucrtbase.dll", "wined3d.dll"],
+    ),
+    dll(
+        "ddrawex.dll",
+        445830,
+        "fde02b14a8b08fbbe432548c5e602c5f4da096a4cc7a3cecbd1fb14e3de321a4",
+        &["ddraw.dll", "ucrtbase.dll"],
     ),
     dll(
         "devenum.dll",
@@ -314,10 +359,106 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ole32.dll", "oleaut32.dll", "rpcrt4.dll", "ucrtbase.dll"],
     ),
     dll(
+        "dmband.dll",
+        152233,
+        "9240ed001ca5454bcef8b4c4f9d18752602a65fe04ff970f5bfe6bc1f8928d98",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "dmcompos.dll",
+        406262,
+        "9b37694e77b205de5b86c57576e91042e92933f41364924bde61e00236a3eed1",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "dmime.dll",
+        651225,
+        "ff909bfe50a4f2d369f377ec304235fab9db4e6f4aaa34e47a63cd2b3e189d47",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "dmloader.dll",
+        438195,
+        "2e1ea9be7f883cc9ec0fd463959682573ca52957a81ae24cfa6be204e34b0dc6",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "dmscript.dll",
+        402045,
+        "9462efd963cee367ae83d8d62561c44a33cf51d2d372f27dbdc44d2d9f31056a",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "dmstyle.dll",
+        463252,
+        "67a77dbf789a154bd3c9de69414f98145fcb0e70f8a8ae56faeae1054bdd97b7",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "dmsynth.dll",
+        931562,
+        "4c8050cef28075f8ef29401bedc78ffdeab9b86d5c884de8bfbbb8d76890dad3",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "dmusic.dll",
+        518201,
+        "91cf1bfaaf91ed710b21f9f0116856452db8e653978081ee4d1eb8f697fb5494",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "dplay.dll",
+        35826,
+        "40cb318e391a8cebdf0ab12bf58f3fb4b8b575cdc1d27fcb1ea65f3b3f9c5c62",
+        &[],
+    ),
+    dll(
+        "dplayx.dll",
+        614857,
+        "7c993506f0f4e99df0d49be693917643e1c85507ba21308cded75aa80671b8be",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "dpnet.dll",
+        422942,
+        "e59c7ead9daf7ef1aee784aac50d813eeae61a68c5c6a9900d12a2f51d9a40e8",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "dpnhpast.dll",
+        65620,
+        "71dfb7d55513ff416495d2a5bba3a6847cd79f5e840602744fa68e6807dbdf88",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "dpnhupnp.dll",
+        65834,
+        "d7ef05688294980e66edebf62ce4f44f26a1d85f49d8cde97e808c683db5b1c8",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "dpvoice.dll",
+        348382,
+        "70c065b669bdfbe828223a1a25bacee9446d2d992198421d39947dde27889bd6",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "dpwsockx.dll",
+        122500,
+        "edb579981004907cfb8c3fb0d75d367dc6356551a3524049b8e1b1c815c3e453",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "dssenh.dll",
         99098,
         "930ed90059f28e6544009110aca2a5a9effc0f701b31f3d175e12e8ec567080b",
         &["bcrypt.dll", "crypt32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "dswave.dll",
+        384208,
+        "12c822df1a6650dd615b9a2697e6894eec086c7b0cf8ae71ba711c6bde31a35b",
+        &["ole32.dll", "ucrtbase.dll"],
     ),
     dll(
         "dwmapi.dll",
@@ -368,6 +509,18 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "hhctrl.ocx",
+        520769,
+        "2b4dbc91900397510bc772988916b7a39fdb837e2005495e464b2011408e2836",
+        &[
+            "comctl32.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "shlwapi.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
         "hid.dll",
         95591,
         "0c99fd0bc74fcb2dcdce3f6605f65dc25018756c8055b903e718f4ad11c76df7",
@@ -392,16 +545,54 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "iccvid.dll",
+        76717,
+        "98f668f60796747d513f3fa17c2133d38a417dbd13b8eb08dfbdef7410288dd9",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "ieframe.dll",
+        986958,
+        "af8015c4a3cf67aaf744bb4ba76a65ca71aa8bd6d3a1613319cdb02152825b3a",
+        &[
+            "comctl32.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "shell32.dll",
+            "shlwapi.dll",
+            "ucrtbase.dll",
+            "urlmon.dll",
+        ],
+    ),
+    dll(
         "iertutil.dll",
         92409,
         "ea10e9de3fc66be85c4cd363f9292f1f668b82211d7050bfed17b0966c62f9fd",
         &["combase.dll", "ucrtbase.dll"],
     ),
     dll(
+        "imaadp32.acm",
+        63720,
+        "05398437cc17c4b7f56b76dc901bb74251c2375154e32b5a17956101ac01c6c4",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "imagehlp.dll",
         136459,
         "e8dca8ccd96b6bf9b926f4969f185de18405dee1c52dddb8cf4fcadd83044462",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "ir50_32.dll",
+        95162,
+        "0158fd17f62eb0a18cd1d0db7ccb2a346d6922759932e5e2bc3ef40c4528f2b7",
+        &["mfplat.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "itss.dll",
+        418434,
+        "ba6835222346a7b2496b5d3a97c0b3aab945d7a45b9597d837172ccf62e3c73e",
+        &["ole32.dll", "shlwapi.dll", "ucrtbase.dll", "urlmon.dll"],
     ),
     dll(
         "jscript.dll",
@@ -428,6 +619,18 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &[],
     ),
     dll(
+        "l3codeca.acm",
+        409664,
+        "20149dcf89cc5bc9b7389fdb2d6a3157157077024db1c49356798258ff741fc1",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "l3codecx.ax",
+        356840,
+        "43c2926b2328c1384df722949465bf851fa239a45b2eedbd6e857e630524ff42",
+        &["combase.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "lz32.dll",
         12288,
         "17afb76524478d932d348e44b88914599d2d301e05ed24d2e33e3e108738a5e6",
@@ -438,6 +641,36 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         62465,
         "9483166ff3dbf37ef70da25c7ac295749b4f3cc6f62c8155bdf085418c92b8ae",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "mapi32.dll",
+        444404,
+        "b94b6e41fe8ab2daff72c99e0afd6e6513ceb0e4158a9ab18c24ad8c07e0f09f",
+        &["shlwapi.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "mciavi32.dll",
+        143131,
+        "23a39351c8fa25f53a7d6991e6e227fd0285dd29bc6288d1950fdaae6a25334a",
+        &["msvfw32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "mciqtz32.dll",
+        134234,
+        "7d4220665f2dbeb92d330f27caad6afa273c9010e97e6c0a41962f55dcb6dd55",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "mfplat.dll",
+        773170,
+        "c27a231c1fe8dbe0c69bd381dd3884766324961ba1048f689c00e4f47617cbe5",
+        &["ole32.dll", "propsys.dll", "rtworkq.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "mfreadwrite.dll",
+        452123,
+        "f156fe7222cc398f91ec527f40186f94e121f57f737baa0b4bdee3a2f5f4d8a2",
+        &["mfplat.dll", "ole32.dll", "ucrtbase.dll"],
     ),
     dll(
         "mlang.dll",
@@ -455,6 +688,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         "msacm32.dll",
         194002,
         "1710f0deaa6a20b4402b0815cdc804dcae9cb12e535ca6817fe47b736523fd6f",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "msadp32.acm",
+        63333,
+        "c5391f2b05212b444cd24e213888480360b9970bd4662542a47de16352944818",
         &["ucrtbase.dll"],
     ),
     dll(
@@ -506,6 +745,31 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &[],
     ),
     dll(
+        "msg711.acm",
+        59815,
+        "eec629b31fa896d34ae757e7571007c837297ff02c8b4d147d2eb1606ad48fc0",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "msgsm32.acm",
+        98669,
+        "73b3ba76e124deee4e754c6b724465a6e7ce8b9f5d0a4215985df3f9fe7ce869",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "mshtml.dll",
+        4409357,
+        "af27adc54d4b48d5ca1f158d02fb50cd568cd1d48752601d06a6877fe78d7283",
+        &[
+            "ole32.dll",
+            "oleaut32.dll",
+            "shell32.dll",
+            "shlwapi.dll",
+            "ucrtbase.dll",
+            "urlmon.dll",
+        ],
+    ),
+    dll(
         "msi.dll",
         1910846,
         "3c47d6bbddd5c5a7a87aec62d6160e0bc8a0427970a229770dc07f5f511f3151",
@@ -550,6 +814,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         "mspatcha.dll",
         94065,
         "9d3fc2c392fd2b2780bc260524e35a45451517fff0ad1e7ff6884d58ccc9eeb0",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "msrle32.dll",
+        93161,
+        "73157801d2f1f674b2dac83e967fe904f518c00199cf78336e2a94d46fb385c6",
         &["ucrtbase.dll"],
     ),
     dll(
@@ -715,6 +985,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["comctl32.dll", "ucrtbase.dll"],
     ),
     dll(
+        "msvidc32.dll",
+        65960,
+        "9cf08c20d43e37aaaa769db71b9e62c27806a0feb1f06d5c36b081246739f508",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "mswsock.dll",
         68851,
         "1b248d9f08ee429816f1f796404059827782d79369bc52dd4ccf04e3fb9da495",
@@ -877,6 +1153,37 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &[],
     ),
     dll(
+        "qasf.dll",
+        528362,
+        "a8d285bcc20dbd5a3b3be7461c5c9815ac0d67e1d3ce3e5575076bf690df56b3",
+        &["msvcrt.dll", "ole32.dll", "oleaut32.dll", "wmvcore.dll"],
+    ),
+    dll(
+        "qdvd.dll",
+        424803,
+        "1f9f0538bc125d0c945679346b9bc8358fbe2fafc48535b7eb3d2a91839dcd36",
+        &["msvcrt.dll"],
+    ),
+    dll(
+        "qedit.dll",
+        566695,
+        "9e761fbec595ec76e49ebed2b85ef90c99288846699991098e8f8e49a27dfa85",
+        &["msvcrt.dll", "ole32.dll", "oleaut32.dll"],
+    ),
+    dll(
+        "quartz.dll",
+        1158449,
+        "152fa19dd6b78ca7f1f2cb263bfb4c67386c66ffcae26bec76ee91a5475fece8",
+        &[
+            "msacm32.dll",
+            "msvcrt.dll",
+            "msvfw32.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "rpcrt4.dll",
+        ],
+    ),
+    dll(
         "rasapi32.dll",
         103406,
         "61e2d9f93ac7da20310bb4875a3a1450646d1a800915224ee7de618a8f9bb183",
@@ -988,6 +1295,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         "shcore.dll",
         183960,
         "09e7b522c0c0fc451d4f1db004e629126412bf00d6afc2c3cc005782d98d6583",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "shdocvw.dll",
+        424956,
+        "378093ae54d6eef28e7582caac6cfb8f369a51b331cb3ca73abf7f1209b99742",
         &["ucrtbase.dll"],
     ),
     dll(
@@ -1322,6 +1635,18 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         ],
     ),
     dll(
+        "wined3d.dll",
+        4282624,
+        "ee7ffbdfae7df4e4380c39986f2657a7b40cd215eebf0bf07429bfe70d883572",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "winemapi.dll",
+        71085,
+        "60c3e24e958eae1c1d822c1766909d9324029ad91861c3b289a5a0997b7eff6a",
+        &["mapi32.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll"],
+    ),
+    dll(
         "winsta.dll",
         76254,
         "2d5eeea3fdf83be5cbb0e6321aa121cb9822fb8fb4c9c9b0ede825bdad1bb6c7",
@@ -1358,6 +1683,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "wmasf.dll",
+        48658,
+        "6ed8034b293ce403c1b7361c3c20553900b3b4ea143c683615e1fa3aad016930",
+        &[],
+    ),
+    dll(
         "wmi.dll",
         8192,
         "0536fad4fbc4acaacf4649ad106f8723aa8df266fb5c2dfd6754f800ae1d6ce2",
@@ -1368,6 +1699,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         109167,
         "9f226e07d5fed10ac0fe7075f0c181c2ad6a4288c6016793b65b669a83d17fe6",
         &["oleaut32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "wmvcore.dll",
+        227996,
+        "fb4d358c24092df75d9e185d9c739aae523feea406ac1dd26135b0daaa593b91",
+        &["ucrtbase.dll"],
     ),
     dll(
         "wsdapi.dll",
@@ -1397,6 +1734,222 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         431010,
         "bd74e0623f8a5725dfc41807ecec997ba2ea12aec5e304d5beea6bdc5a6c5e53",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "x3daudio1_1.dll",
+        65579,
+        "799be9bbbabd0207a65cf6cb230015f286bc3c9b8aa21c52d9411d89661d2b8e",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "x3daudio1_2.dll",
+        65579,
+        "35eb40e5fa786ad1d1499b93228345ef53bcb1d0b6678e365218d94ded278f5d",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "x3daudio1_3.dll",
+        65551,
+        "462ba776b948318a46b8bdd86ebbe5b4cdeba99353b3bb30b6637c06a0d9fd23",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "x3daudio1_4.dll",
+        65551,
+        "e8f2a427c8f19ee44e52b4ca20874df558b40b8dd4d49bee53bc1bd5bb5b9f13",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "x3daudio1_5.dll",
+        65551,
+        "f2e867199e8b4f54aed262a8a98686bb14aee74e478fe8cae09b361d702905ed",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "x3daudio1_6.dll",
+        65551,
+        "d2507761ce4eab3dfa29db345735d6618f8e85a651e23efa070e7a21d6914030",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "x3daudio1_7.dll",
+        65551,
+        "e815549f68c3474afa2f79a609df66a67d387238ea8947bb04219cc9cccfce4d",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "xactengine2_0.dll",
+        716384,
+        "95b956ec6c5370ed48d2488e7dc86a7e340da053ed2ca5dd5af21d9ec2858f8d",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine2_4.dll",
+        716384,
+        "9a9d69e02e18b323fee24344ca6bfd730ae8c03242b3fd5438da59c12bd26965",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine2_7.dll",
+        727760,
+        "ec15845770e939c0c17cb9037b17378920b7de39baf85acdc0bd24824e9246af",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine2_9.dll",
+        727760,
+        "ebbe08df096318ed3adac46c8789e81bac8efb53e860e99340a56348730b9916",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine3_0.dll",
+        726585,
+        "f5785afb4d5aaf88d914dcaab240d7c6ad440682535ece1ee707e968d5f33508",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine3_1.dll",
+        726585,
+        "a4bb88b9ad3c4353ba86dafb3a9725bc23c1c9dd7470ed7c29b129368139ef55",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine3_2.dll",
+        726585,
+        "fd1ed1218c694173d78adcb01199649e5ff572b319b72ea08623c9bb830cbce1",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine3_3.dll",
+        726585,
+        "6c5a6565c39d085de748a856303d9811b77d2b98c75577f173213fe19f063df3",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine3_4.dll",
+        726585,
+        "a41965dd37a70c3448a51436ab6c955ba3007a4a2fdc236142895a550712ebc5",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine3_5.dll",
+        727197,
+        "25172ea665719edef2867c532d6b4b848daa0b2cfa7014c0a3458abb6583a0a3",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine3_6.dll",
+        727197,
+        "faadaa41f1f449d790af49bc5cb7bf9f4bbb97ab3e8e544e3a8957678d7b5a0a",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xactengine3_7.dll",
+        727197,
+        "d6b627128b033a8da3f57a5ee3d40c88e2f6272e8e89bffbd9337f87a4b5cee6",
+        &[
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ole32.dll",
+            "propsys.dll",
+            "ucrtbase.dll",
+        ],
+    ),
+    dll(
+        "xapofx1_1.dll",
+        115943,
+        "00bcb0fa911062e4285ed377b7172e21cedbcfb7b041787fcc738310d38dcebe",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "xapofx1_2.dll",
+        111811,
+        "da2df2d2aade271f46d92baec538d50ec6714e1a2ba252d45fdb97d68f1e2b91",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "xapofx1_3.dll",
+        115943,
+        "aa800cbd3cf516fb8e738faccfb6090cb810741ee0746cc6e95c9348ff1085b1",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "xapofx1_4.dll",
+        111811,
+        "ac7d8f84f3cb69075bf46285f964c76031c69f1cd3d407962c5c7394491f136e",
+        &["ole32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "xapofx1_5.dll",
+        111811,
+        "34916c9ea8aff6fa925d37eb5c4662f615a38df4df0a7adab76977b30bccce53",
+        &["ole32.dll", "ucrtbase.dll"],
     ),
     dll(
         "xinput1_1.dll",
@@ -1502,14 +2055,22 @@ pub fn guest_dll_url(dll: &GuestDll) -> String {
     }
 }
 
-/// The pinned DLL an import of `library` loads, if WIE provides it.
+/// The pinned module an import of `library` loads, if WIE provides it.
 ///
 /// Resolves names the way the loader does: case, path and extension are
-/// normalized, and the `api-ms-win-crt-*` sets land on `ucrtbase.dll`.
+/// normalized, and the `api-ms-win-crt-*` sets land on `ucrtbase.dll`. One
+/// exception, because [`GuestDll::name`] carries the extension the import
+/// names: a library whose suffix the loader does not know as a module (`.acm`,
+/// `.ax`, `.ocx` it does) is also looked up without the `.dll` that
+/// normalization appends, so `l3codecx.ax` finds its pin.
 #[must_use]
 pub fn managed_guest_dll(library: &str) -> Option<&'static GuestDll> {
     let normalized = crate::dll_loader::normalize_dll_name(library);
     let name = crate::dll_loader::crt_alias_target(&normalized).unwrap_or(&normalized);
+    lookup(name).or_else(|| lookup(name.strip_suffix(".dll")?))
+}
+
+fn lookup(name: &str) -> Option<&'static GuestDll> {
     let idx = GUEST_DLLS
         .binary_search_by_key(&name, |dll| dll.name)
         .ok()?;
@@ -1699,6 +2260,11 @@ mod tests {
         );
         assert_eq!(name("ucrtbased.dll"), Some("ucrtbase.dll"));
         assert_eq!(name("VCRUNTIME140_1.dll"), Some("vcruntime140_1.dll"));
+        // A pin keeps the extension the import names, so the `.dll` that
+        // normalization appends must not decide the lookup.
+        assert_eq!(name("l3codecx.ax"), Some("l3codecx.ax"));
+        assert_eq!(name("L3CODECA.ACM"), Some("l3codeca.acm"));
+        assert_eq!(name("hhctrl.ocx"), Some("hhctrl.ocx"));
         assert_eq!(name("KERNEL32.dll"), None);
         assert_eq!(name("SDL2.dll"), None);
     }

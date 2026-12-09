@@ -1,20 +1,27 @@
 #!/usr/bin/env bash
 # Print the `GUEST_DLLS` rows of crates/wie-winapi/src/vfs/guest_dlls.rs for the
-# DLLs in a folder (default: guest-dlls/wine, from `./scripts/fetch.sh wine`).
+# PE modules in a folder (default: guest-dlls/wine, from `./scripts/fetch.sh wine`).
 #
 # Those exact files are what the guest-dll release must carry: upload them
-# byte for byte. A re-strip with another binutils changes the bytes, and the
-# pins with them. Dependencies are the import-table entries that are themselves
-# in the set. Requires: x86_64-w64-mingw32-objdump (Homebrew mingw-w64).
+# byte for byte. `strip --strip-debug` is not byte-reproducible — a second run
+# over the same input differs in a byte or two of the header — so re-fetching
+# changes the bytes, and the pins with them. Dependencies are the import-table
+# entries that are themselves in the set.
+# Requires: x86_64-w64-mingw32-objdump (Homebrew mingw-w64).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${1:-$ROOT/guest-dlls/wine}"
 
+# Not every Wine PE is a `.dll`: the ACM codecs and DirectShow filters keep the
+# extension their import table names them by.
 shopt -s nullglob
-dlls=("$DIR"/*.dll)
+dlls=()
+for ext in dll drv cpl ocx acm ax tlb exe; do
+  dlls+=("$DIR"/*."$ext")
+done
 if (( ${#dlls[@]} == 0 )); then
-  echo "no DLLs in $DIR (run ./scripts/fetch.sh wine)" >&2
+  echo "no PE modules in $DIR (run ./scripts/fetch.sh wine)" >&2
   exit 1
 fi
 names=()
