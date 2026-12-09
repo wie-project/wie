@@ -272,6 +272,7 @@ pub use crate::ipc::InheritedHandle;
 pub use crate::kernel32::ERROR_INVALID_HANDLE;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;
+pub use crate::sync_obj::CvWaitQueue;
 pub use crate::kernel32::{
     mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
 };
@@ -355,6 +356,16 @@ impl<'a> Scheduler<'a> {
     /// Deliver a shutdown token to every inbox-parked thread.
     pub fn broadcast_shutdown(&self) {
         self.inner.broadcast_shutdown();
+    }
+
+    /// Get or create the CV wait queue for a guest `CONDITION_VARIABLE*` VA.
+    pub fn cv_queue(&mut self, cv_va: u64) -> std::sync::Arc<CvWaitQueue> {
+        self.inner.cv_queue(cv_va)
+    }
+
+    /// Record whether a parked CV wait timed out before handler re-entry.
+    pub fn finish_cv_park(&mut self, tid: u32, woken: bool) {
+        self.inner.finish_cv_park(tid, woken);
     }
 
     /// Take the pending `WaitForMultipleObjects` request for `tid`.

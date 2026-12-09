@@ -981,6 +981,31 @@ impl<'a> QuantumCore<'a> {
                 );
                 Some(result)
             }
+            HostParkReason::ConditionVariable {
+                cv,
+                observed_gen,
+                timeout_ms,
+            } => {
+                drain();
+                let queue = {
+                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+                    winapi_state.scheduler().cv_queue(cv)
+                };
+                let winapi = self.winapi;
+                let stats = self.lock_wait_stats;
+                let woken = queue.wait(observed_gen, timeout_ms, || {
+                    drain();
+                    Self::is_process_dying(winapi, stats)
+                });
+                {
+                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+                    winapi_state.scheduler().finish_cv_park(self.tid, woken);
+                }
+                if !woken && Self::is_process_dying(winapi, stats) {
+                    on_dying();
+                }
+                None
+            }
         }
     }
 

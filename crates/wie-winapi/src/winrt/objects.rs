@@ -305,7 +305,7 @@ fn dispatch_ui_settings3(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
 ///
 /// The struct is `{ A, R, G, B }` in that byte order, so the `u32` a little-
 /// endian store makes is `A | R << 8 | G << 16 | B << 24`.
-const ACCENT_COLOR: u32 = 0xFF_0078_D7;
+const ACCENT_COLOR: u32 = 0xFF00_78D7;
 
 /// Registration token handed to the change events of `UISettings`.
 ///

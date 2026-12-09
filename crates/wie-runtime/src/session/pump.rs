@@ -1610,7 +1610,8 @@ impl super::RuntimeSession {
                             HostParkReason::Sleep { milliseconds } => {
                                 tracing::error!("[mt] primary park Sleep {milliseconds}ms");
                             }
-                            HostParkReason::CriticalSection { .. } => {}
+                            HostParkReason::CriticalSection { .. }
+                            | HostParkReason::ConditionVariable { .. } => {}
                         }
                     }
                     match reason {
@@ -1631,6 +1632,29 @@ impl super::RuntimeSession {
                             });
                             wie_winapi::port::bind_current_tid(primary_tid);
                             // Do not charge API index again — undo increment.
+                            *hooks.next_api_index = hooks.next_api_index.saturating_sub(1);
+                        }
+                        HostParkReason::ConditionVariable {
+                            cv,
+                            observed_gen,
+                            timeout_ms,
+                        } => {
+                            drop(self.process.drain_spawns());
+                            let t0 = Instant::now();
+                            let queue = self.process.with_mut(|_, winapi_state| {
+                                winapi_state.scheduler().cv_queue(cv)
+                            });
+                            let woken = queue.wait(observed_gen, timeout_ms, || {
+                                drop(self.process.drain_spawns());
+                                self.process.with_winapi_ref(winapi_is_dying)
+                            });
+                            park_residency_ns =
+                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            self.process.with_mut(|_, winapi_state| {
+                                winapi_state.scheduler().finish_cv_park(primary_tid, woken);
+                                winapi_state.activate_thread(primary_tid);
+                            });
+                            wie_winapi::port::bind_current_tid(primary_tid);
                             *hooks.next_api_index = hooks.next_api_index.saturating_sub(1);
                         }
                         HostParkReason::WaitObject { handle, timeout_ms } => {

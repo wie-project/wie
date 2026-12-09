@@ -84,6 +84,10 @@ pub struct SyncState {
     pub thread_cpu: HashMap<u32, ThreadContext>,
     /// Critical-section wait queues keyed by guest CS VA.
     pub cs_waiters: HashMap<u64, Arc<CsWaitQueue>>,
+    /// Condition-variable wait queues keyed by guest `CONDITION_VARIABLE*` VA.
+    pub cv_waiters: HashMap<u64, Arc<CvWaitQueue>>,
+    /// Per-thread pending condition-variable re-entry state (keyed by TID).
+    pub cv_pending: HashMap<u32, PendingCvWait>,
     /// Monotonic stack slot for worker stacks.
     pub(crate) next_stack_slot: u32,
     /// Threads waiting to be spawned by the session after `CreateThread`.
@@ -152,6 +156,8 @@ impl SyncState {
             objects: HashMap::new(),
             thread_cpu: HashMap::new(),
             cs_waiters: HashMap::new(),
+            cv_waiters: HashMap::new(),
+            cv_pending: HashMap::new(),
             next_stack_slot: 1,
             pending_spawns: Vec::new(),
             suspended_spawns: HashMap::new(),
@@ -501,6 +507,9 @@ impl SyncState {
         for queue in self.cs_waiters.values() {
             queue.notify_all();
         }
+        for queue in self.cv_waiters.values() {
+            queue.wake_all();
+        }
         for object in self.objects.values() {
             match object {
                 KernelObject::Event(event) => event.set(),
@@ -524,6 +533,22 @@ impl SyncState {
     /// Deliver a shutdown token to every inbox-parked thread.
     pub fn broadcast_shutdown(&self) {
         self.wake_hub.broadcast(crate::wake::Wake::Shutdown);
+    }
+
+    /// Get or create the CV wait queue for a guest `CONDITION_VARIABLE*` VA.
+    pub fn cv_queue(&mut self, cv_va: u64) -> Arc<CvWaitQueue> {
+        self.cv_waiters
+            .entry(cv_va)
+            .or_insert_with(|| Arc::new(CvWaitQueue::default()))
+            .clone()
+    }
+
+    /// Record whether a parked CV wait timed out (called by the runtime after
+    /// `CvWaitQueue::wait` returns, before re-entering the handler).
+    pub fn finish_cv_park(&mut self, tid: u32, woken: bool) {
+        if let Some(pending) = self.cv_pending.get_mut(&tid) {
+            pending.timed_out = !woken;
+        }
     }
 
     /// Take the pending `WaitForMultipleObjects` request for `tid`.
@@ -1229,6 +1254,127 @@ impl DirectoryWatchObject {
             self.cv.notify_all();
             drop(guard);
             self.waiters.wake_all(Wake::Shutdown);
+        }
+    }
+}
+
+/// Which lock a sleeping `SleepConditionVariable*` released and must
+/// re-acquire before returning to the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CvLockKind {
+    /// `RTL_CRITICAL_SECTION*` with its saved recursion count (`>= 1`).
+    CriticalSection { cs: u64, recursion: u32 },
+    /// `SRWLOCK*` acquired exclusively.
+    SrwExclusive { lock: u64 },
+    /// `SRWLOCK*` acquired shared (`CONDITION_VARIABLE_LOCKMODE_SHARED`).
+    SrwShared { lock: u64 },
+}
+
+/// Per-thread state for a `SleepConditionVariableCS/SRW` currently parked or
+/// re-acquiring its lock on re-entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingCvWait {
+    pub lock: CvLockKind,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Default)]
+struct CvWaitState {
+    waiters: usize,
+    pending_single_wakes: usize,
+    broadcast_gen: u64,
+}
+
+/// Host condvar queue for one guest `CONDITION_VARIABLE*`.
+///
+/// Lost-wakeup safe: callers register (`enter()`) while still holding the
+/// WinAPI lock (atomically with releasing the guest CS/SRW lock), then park
+/// (`wait()`) outside the WinAPI lock.
+#[derive(Debug, Default)]
+pub struct CvWaitQueue {
+    state: Mutex<CvWaitState>,
+    cv: Condvar,
+}
+
+impl CvWaitQueue {
+    /// Register one waiter before releasing the WinAPI lock. Returns the
+    /// broadcast generation to pass into [`Self::wait`].
+    #[must_use]
+    pub fn enter(&self) -> u64 {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.waiters = g.waiters.saturating_add(1);
+        g.broadcast_gen
+    }
+
+    /// Wake one currently-waiting thread (`WakeConditionVariable`).
+    pub fn wake_one(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.waiters > g.pending_single_wakes {
+            g.pending_single_wakes = g.pending_single_wakes.saturating_add(1);
+            self.cv.notify_one();
+        }
+    }
+
+    /// Wake all currently-waiting threads (`WakeAllConditionVariable`).
+    pub fn wake_all(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.broadcast_gen = g.broadcast_gen.wrapping_add(1);
+        g.pending_single_wakes = 0;
+        self.cv.notify_all();
+    }
+
+    /// Block outside the WinAPI lock until woken by `Wake[All]ConditionVariable`,
+    /// `timeout_ms` elapses, or `poll_dying()` returns `true`.
+    ///
+    /// Returns `true` if woken by a signal, `false` on timeout or teardown.
+    pub fn wait(
+        &self,
+        observed_gen: u64,
+        timeout_ms: u32,
+        mut poll_dying: impl FnMut() -> bool,
+    ) -> bool {
+        let deadline = (timeout_ms != INFINITE)
+            .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if g.broadcast_gen != observed_gen {
+                g.waiters = g.waiters.saturating_sub(1);
+                return true;
+            }
+            if g.pending_single_wakes > 0 {
+                g.pending_single_wakes -= 1;
+                g.waiters = g.waiters.saturating_sub(1);
+                return true;
+            }
+            // Drop the inner mutex before calling `poll_dying` (which may
+            // lock the WinAPI mutex) to keep lock ordering strictly one-way.
+            drop(g);
+            if poll_dying() {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.waiters = g.waiters.saturating_sub(1);
+                return false;
+            }
+            let slice = match deadline {
+                Some(end) => {
+                    let now = Instant::now();
+                    if now >= end {
+                        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.waiters = g.waiters.saturating_sub(1);
+                        return false;
+                    }
+                    (end - now).min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            };
+            g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.broadcast_gen != observed_gen || g.pending_single_wakes > 0 {
+                continue;
+            }
+            let (next_g, _) = self
+                .cv
+                .wait_timeout(g, slice)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
         }
     }
 }

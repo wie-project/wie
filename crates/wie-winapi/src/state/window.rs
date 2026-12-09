@@ -1136,4 +1136,20 @@ pub enum HostParkReason {
         /// Requested sleep, already masked to the low 32 bits of RCX.
         milliseconds: u64,
     },
+    /// Waiting on a Windows `CONDITION_VARIABLE` (`SleepConditionVariableCS` /
+    /// `SleepConditionVariableSRW`).
+    ///
+    /// The handler atomically released the associated lock, registered this
+    /// thread on the CV's wait queue (sampling `observed_gen`), and recorded
+    /// the lock to re-acquire in [`crate::SyncState::cv_pending`]. The runtime
+    /// parks outside the WinAPI lock, records whether the wait timed out, and
+    /// re-enters the handler to re-acquire the lock and return `BOOL`.
+    ConditionVariable {
+        /// Guest `CONDITION_VARIABLE*` VA.
+        cv: u64,
+        /// Broadcast generation observed before releasing the WinAPI lock.
+        observed_gen: u64,
+        /// Timeout in ms (`INFINITE` = forever).
+        timeout_ms: u32,
+    },
 }
