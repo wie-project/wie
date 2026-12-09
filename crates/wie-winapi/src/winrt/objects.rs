@@ -21,7 +21,8 @@ use super::{
     E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_APPLICATION_VIEW, IFACE_CORE_WINDOW,
     IFACE_DISPATCHER_QUEUE, IFACE_DISPATCHER_QUEUE_CONTROLLER, IFACE_DISPLAY_INFORMATION,
     IFACE_GAMEPAD, IFACE_GEOGRAPHIC_REGION, IFACE_INSPECTABLE, IFACE_LANGUAGE, IFACE_NAMED,
-    IFACE_UI_SETTINGS, Payload, S_OK, alloc_object, inspectable_slot, write_hstring_out,
+    IFACE_UI_SETTINGS, IFACE_UI_SETTINGS2, IFACE_UI_SETTINGS3, Payload, S_OK, alloc_object,
+    inspectable_slot, write_hstring_out,
 };
 
 /// Length of a `GamepadReading` as the guest sees it: `timestamp` (`u64`),
@@ -74,6 +75,8 @@ pub(crate) fn dispatch_object_slot(
         IFACE_LANGUAGE => dispatch_language(ctx, slot),
         IFACE_GEOGRAPHIC_REGION => dispatch_region(ctx, slot),
         IFACE_UI_SETTINGS => dispatch_ui_settings(ctx, slot),
+        IFACE_UI_SETTINGS2 => dispatch_ui_settings2(ctx, slot),
+        IFACE_UI_SETTINGS3 => dispatch_ui_settings3(ctx, slot),
         IFACE_DISPATCHER_QUEUE => dispatch_dispatcher_queue(ctx, slot),
         IFACE_DISPATCHER_QUEUE_CONTROLLER => dispatch_dispatcher_controller(ctx, slot),
         IFACE_CORE_WINDOW => dispatch_core_window(ctx, slot),
@@ -230,29 +233,106 @@ fn region_display_name(code: &str) -> String {
 
 // ── UISettings ─────────────────────────────────────────────────────────
 
-/// `IUISettings`: 6–17, all deterministic 96-dpi desktop values.
+/// `IUISettings`: 6–18, all deterministic 96-dpi desktop values.
 fn dispatch_ui_settings(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let out = arg(ctx, 1)?;
     match slot {
-        6 => write_u32_out(ctx, out, 0),     // HandPreference::RightHanded
-        7 => write_u32_out(ctx, out, 32),    // CursorSize
-        8 => write_u32_out(ctx, out, 16),    // ScrollBarSize
-        9 => write_u32_out(ctx, out, 16),    // ScrollBarArrowSize
-        10 => write_u32_out(ctx, out, 1000), // MessageDuration
-        11 => write_bool_out(ctx, out, true),
-        12 => write_bool_out(ctx, out, false),
-        13 => write_u32_out(ctx, out, 500), // CaretBlinkRate
-        14 => write_u32_out(ctx, out, 500), // DoubleClickTime
-        15 => write_u32_out(ctx, out, 400), // MouseHoverTime
-        // 16: get_TextScaleFactor — a `double`.
-        16 => write_u64_out(ctx, out, 1.0_f64.to_bits()),
-        // 17: GetColorValue(UIElementType, Color *out) — opaque black.
-        17 => {
-            let out_arg = arg(ctx, 2)?;
-            write_u32_out(ctx, out_arg, 0xFF00_0000)
+        6 => write_u32_out(ctx, out, 0), // HandPreference::RightHanded
+        7 => write_size_out(ctx, out, 32.0, 32.0), // CursorSize
+        8 => write_size_out(ctx, out, 16.0, 16.0), // ScrollBarSize
+        9 => write_size_out(ctx, out, 16.0, 16.0), // ScrollBarArrowSize
+        10 => write_size_out(ctx, out, 16.0, 16.0), // ScrollBarThumbBoxSize
+        11 => write_u32_out(ctx, out, 1000), // MessageDuration
+        12 => write_bool_out(ctx, out, true), // AnimationsEnabled
+        13 => write_bool_out(ctx, out, false), // CaretBrowsingEnabled
+        14 => write_u32_out(ctx, out, 500), // CaretBlinkRate
+        15 => write_u32_out(ctx, out, 1), // CaretWidth
+        16 => write_u32_out(ctx, out, 500), // DoubleClickTime
+        17 => write_u32_out(ctx, out, 400), // MouseHoverTime
+        // 18: UIElementColor(UIElementType, Color *out).
+        18 => {
+            let color_out = arg(ctx, 2)?;
+            write_ui_color(ctx, color_out)
         }
         _ => ctx.finish(E_NOTIMPL),
     }
+}
+
+/// `IUISettings2`: 6 `get_TextScaleFactor`, 7 `add_TextScaleFactorChanged`,
+/// 8 `remove_TextScaleFactorChanged`.
+fn dispatch_ui_settings2(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    match slot {
+        // 6: get_TextScaleFactor — a `double`, 100% here.
+        6 => {
+            let out = arg(ctx, 1)?;
+            write_u64_out(ctx, out, 1.0_f64.to_bits())
+        }
+        7 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, COLOR_VALUES_TOKEN)
+        }
+        8 => ctx.finish(S_OK),
+        _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
+/// `IUISettings3`: 6 `GetColorValue`, 7 `add_ColorValuesChanged`,
+/// 8 `remove_ColorValuesChanged`.
+///
+/// A second shape of the same class rather than shared slots: `IUISettings`
+/// spends slot 6 on `get_HandPreference`, so `GetColorValue` sits at slot 17
+/// there and at slot 6 here.
+fn dispatch_ui_settings3(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    match slot {
+        6 => {
+            let color_out = arg(ctx, 2)?;
+            write_ui_color(ctx, color_out)
+        }
+        // 7: add_ColorValuesChanged(handler, EventRegistrationToken *token) —
+        // no event ever fires, so the token is only bookkeeping for the caller.
+        7 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, COLOR_VALUES_TOKEN)
+        }
+        // 8: remove_ColorValuesChanged(token) — nothing was registered.
+        8 => ctx.finish(S_OK),
+        _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
+/// A `Windows.UI.Color` for the one-color model: opaque, and Windows' default
+/// accent blue (`#0078D7`).
+///
+/// The struct is `{ A, R, G, B }` in that byte order, so the `u32` a little-
+/// endian store makes is `A | R << 8 | G << 16 | B << 24`.
+const ACCENT_COLOR: u32 = 0xFF_0078_D7;
+
+/// Registration token handed to the change events of `UISettings`.
+///
+/// A constant is honest here: no value-change event can ever reach the guest,
+/// so every token names the same never-firing subscription.
+const COLOR_VALUES_TOKEN: u64 = 1;
+
+/// Write a `Windows.Foundation.Size` (two `float`s) to an out-parameter.
+fn write_size_out(
+    ctx: &mut HandlerContext<'_>,
+    out: u64,
+    width: f32,
+    height: f32,
+) -> Result<WinApiHandlerResult> {
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let mut bytes = [0_u8; 8];
+    bytes[0..4].copy_from_slice(&width.to_le_bytes());
+    bytes[4..8].copy_from_slice(&height.to_le_bytes());
+    write_bytes(&mut *ctx.engine, out, &bytes)?;
+    ctx.finish(S_OK)
+}
+
+/// Write [`ACCENT_COLOR`] to a `Color *` out-parameter.
+fn write_ui_color(ctx: &mut HandlerContext<'_>, out: u64) -> Result<WinApiHandlerResult> {
+    write_u32_out(ctx, out, ACCENT_COLOR)
 }
 
 // ── Dispatcher queue ───────────────────────────────────────────────────

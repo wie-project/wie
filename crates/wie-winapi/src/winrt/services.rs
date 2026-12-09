@@ -35,8 +35,8 @@ use super::{
     IFACE_DISPATCHER_QUEUE_CONTROLLER, IFACE_DISPLAY_INFORMATION, IFACE_GAMEPAD,
     IFACE_GEOGRAPHIC_REGION, IFACE_INSPECTABLE, IFACE_LANGUAGE, IFACE_MEMORY_BUFFER, IFACE_NAMED,
     IFACE_PROPERTY_VALUE, IFACE_STORAGE_FILE, IFACE_STORAGE_FOLDER, IFACE_STORAGE_ITEM,
-    IFACE_UI_SETTINGS, IFACE_URI, Payload, S_OK, Value, alloc_object, inspectable_slot,
-    read_hstring, write_hstring_out,
+    IFACE_UI_SETTINGS, IFACE_UI_SETTINGS2, IFACE_UI_SETTINGS3, IFACE_URI, Payload, S_OK, Value,
+    alloc_object, inspectable_slot, read_hstring, write_hstring_out,
 };
 
 /// `C:\Users\WIE\Documents`.
@@ -294,6 +294,8 @@ pub(crate) fn dispatch_object_slot(
         | IFACE_LANGUAGE
         | IFACE_GEOGRAPHIC_REGION
         | IFACE_UI_SETTINGS
+        | IFACE_UI_SETTINGS2
+        | IFACE_UI_SETTINGS3
         | IFACE_DISPATCHER_QUEUE
         | IFACE_DISPATCHER_QUEUE_CONTROLLER
         | IFACE_CORE_WINDOW

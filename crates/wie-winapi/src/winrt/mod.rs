@@ -188,13 +188,17 @@ pub(crate) const IFACE_LANGUAGE: u16 = EXT_COM_WINRT_BASE + 0x11;
 /// 9 `get_Currencies`, 10 `get_IsSupported`.
 pub(crate) const IFACE_GEOGRAPHIC_REGION: u16 = EXT_COM_WINRT_BASE + 0x12;
 
-/// `IUISettings`: 6 `get_HandPreference`, 7 `get_CursorSize`,
-/// 8 `get_ScrollBarSize`, 9 `get_ScrollBarArrowSize`,
-/// 10 `get_MessageDuration`, 11 `get_AnimationsEnabled`,
-/// 12 `get_CaretBrowsingEnabled`, 13 `get_CaretBlinkRate`,
-/// 14 `get_DoubleClickTime`, 15 `get_MouseHoverTime`,
-/// 16 `get_TextScaleFactor`, 17 `get_UIElementColor`.
+/// `IUISettings`: 6 `get_HandPreference`, 7 `get_CursorSize`, 8
+/// `get_ScrollBarSize`, 9 `get_ScrollBarArrowSize`, 10
+/// `get_ScrollBarThumbBoxSize`, 11 `get_MessageDuration`, 12
+/// `get_AnimationsEnabled`, 13 `get_CaretBrowsingEnabled`, 14
+/// `get_CaretBlinkRate`, 15 `get_CaretWidth`, 16 `get_DoubleClickTime`, 17
+/// `get_MouseHoverTime`, 18 `UIElementColor`.
 pub(crate) const IFACE_UI_SETTINGS: u16 = EXT_COM_WINRT_BASE + 0x13;
+
+/// `IUISettings2`: 6 `get_TextScaleFactor`, 7 `add_TextScaleFactorChanged`,
+/// 8 `remove_TextScaleFactorChanged`.
+pub(crate) const IFACE_UI_SETTINGS2: u16 = EXT_COM_WINRT_BASE + 0x1E;
 
 /// `IDispatcherQueue`: 6 `CreateTimer`, 7 `TryEnqueue`, 8 `TryEnqueueNextTick`,
 /// 9 `get_HasThreadAccess`, 10 `add_ShutdownCompleted`,
@@ -247,6 +251,16 @@ pub(crate) const IFACE_XAML_APPLICATION: u16 = EXT_COM_WINRT_BASE + 0x1A;
 /// 8 `get_Content`, 9 `put_Content`, 10 `get_CoreWindow`, 11 `Activate`,
 /// 12 `Close`.
 pub(crate) const IFACE_XAML_WINDOW: u16 = EXT_COM_WINRT_BASE + 0x1B;
+
+/// `IUISettings3`: 6 `GetColorValue` (`UIColorType`, `Color *`),
+/// 7 `add_ColorValuesChanged`, 8 `remove_ColorValuesChanged`.
+///
+/// The same runtime class as [`IFACE_UI_SETTINGS`], and deliberately a separate
+/// shape: `IUISettings` spends slot 6 on `get_HandPreference` and reaches the
+/// colour at slot 18 (`UIElementColor`), while `IUISettings3` puts
+/// `GetColorValue` at slot 6 — one vtable cannot answer for both.
+/// `QueryInterface` hands out a sibling object instead.
+pub(crate) const IFACE_UI_SETTINGS3: u16 = EXT_COM_WINRT_BASE + 0x1D;
 
 /// Vtable length of `IActivationFactory` (slots 0–6).
 pub(crate) const ACTIVATION_FACTORY_SLOTS: u8 = 7;
@@ -306,9 +320,30 @@ pub(crate) const IID_IPROPERTY_VALUE: [u8; 16] = [
     0xDD, 0x82, 0xD6, 0x4B, 0x54, 0x75, 0xE9, 0x40, 0x9A, 0x9B, 0x82, 0x65, 0x4E, 0xDE, 0x7E, 0x62,
 ];
 
-/// `IID_IUISettings` = `{85361600-1C63-4627-BCB1-3A89CB4BCF9B}`.
+/// `IID_IAgileObject` = `{94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90}`.
+///
+/// A marker interface: answering it says "this object can be used from any
+/// apartment". Every WIE host object qualifies — they live in the guest's own
+/// address space and are never marshalled — and C++/WinRT asks before it hands
+/// an object to another apartment, throwing `hresult_no_interface` when the
+/// answer is no.
+pub(crate) const IID_IAGILE_OBJECT: [u8; 16] = [
+    0x94, 0x2B, 0xEA, 0x94, 0xCC, 0xE9, 0xE0, 0x49, 0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90,
+];
+
+/// `IID_IUISettings` = `{85361600-1C63-4627-BCB1-3A89E0BC9C55}`.
 pub(crate) const IID_IUISETTINGS: [u8; 16] = [
-    0x00, 0x16, 0x36, 0x85, 0x63, 0x1C, 0x27, 0x46, 0xBC, 0xB1, 0x3A, 0x89, 0xCB, 0x4B, 0xCF, 0x9B,
+    0x00, 0x16, 0x36, 0x85, 0x63, 0x1C, 0x27, 0x46, 0xBC, 0xB1, 0x3A, 0x89, 0xE0, 0xBC, 0x9C, 0x55,
+];
+
+/// `IID_IUISettings2` = `{BAD82401-2721-44F9-BB91-2BB228BE442F}`.
+pub(crate) const IID_IUISETTINGS2: [u8; 16] = [
+    0x01, 0x24, 0xD8, 0xBA, 0x21, 0x27, 0xF9, 0x44, 0xBB, 0x91, 0x2B, 0xB2, 0x28, 0xBE, 0x44, 0x2F,
+];
+
+/// `IID_IUISettings3` = `{03021BE4-5254-4781-8194-5168F7D06D7B}`.
+pub(crate) const IID_IUISETTINGS3: [u8; 16] = [
+    0xE4, 0x1B, 0x02, 0x03, 0x54, 0x52, 0x81, 0x47, 0x81, 0x94, 0x51, 0x68, 0xF7, 0xD0, 0x6D, 0x7B,
 ];
 
 /// The IIDs an object of interface shape `iface` answers besides `IUnknown`.
@@ -330,6 +365,8 @@ pub(crate) const fn answer_iids(iface: u16) -> &'static [[u8; 16]] {
         IFACE_URI => &[IID_IURI],
         IFACE_PROPERTY_VALUE => &[IID_IPROPERTY_VALUE],
         IFACE_UI_SETTINGS => &[IID_IUISETTINGS],
+        IFACE_UI_SETTINGS2 => &[IID_IUISETTINGS2],
+        IFACE_UI_SETTINGS3 => &[IID_IUISETTINGS3],
         _ => &[],
     }
 }
@@ -639,7 +676,9 @@ pub(crate) fn vtable_len(iface: u16) -> Result<u8> {
         IFACE_GAMEPAD => 17,
         IFACE_LANGUAGE => 10,
         IFACE_GEOGRAPHIC_REGION => 11,
-        IFACE_UI_SETTINGS => 18,
+        IFACE_UI_SETTINGS => 19,
+        IFACE_UI_SETTINGS2 => 9,
+        IFACE_UI_SETTINGS3 => 9,
         IFACE_DISPATCHER_QUEUE => 14,
         IFACE_DISPATCHER_QUEUE_CONTROLLER => 8,
         IFACE_CORE_WINDOW => 19,
@@ -661,6 +700,56 @@ pub(crate) fn write_object_out(engine: &mut dyn CpuEngine, out: u64, object: u64
 }
 
 // ── The `IInspectable` base slots ──────────────────────────────────────
+
+/// The interface shape `QueryInterface` builds a sibling object for.
+///
+/// `IUISettings` and `IUISettings3` describe one runtime class but disagree
+/// about slot 6 (`get_HandPreference` versus `GetColorValue`), so one vtable
+/// cannot answer for both IIDs. The real class hands out a second pointer whose
+/// vtable matches the IID asked for; so does this, rather than answering an IID
+/// with a vtable whose slots mean something else.
+fn sibling_shape(iface: u16, iid: &[u8; 16]) -> Option<u16> {
+    if !matches!(
+        iface,
+        IFACE_UI_SETTINGS | IFACE_UI_SETTINGS2 | IFACE_UI_SETTINGS3
+    ) {
+        return None;
+    }
+    match *iid {
+        IID_IUISETTINGS => Some(IFACE_UI_SETTINGS),
+        IID_IUISETTINGS2 => Some(IFACE_UI_SETTINGS2),
+        IID_IUISETTINGS3 => Some(IFACE_UI_SETTINGS3),
+        _ => None,
+    }
+}
+
+/// Allocate the sibling [`sibling_shape`] names, or `None` when this object has
+/// no second shape to offer the caller.
+fn allocate_sibling(
+    ctx: &mut HandlerContext<'_>,
+    this: u64,
+    iid: &[u8; 16],
+) -> Result<Option<u64>> {
+    let Some((iface, class)) = ctx
+        .state
+        .winrt()
+        .object(this)
+        .map(|object| (object.iface, object.class.clone()))
+    else {
+        return Ok(None);
+    };
+    let Some(target) = sibling_shape(iface, iid) else {
+        return Ok(None);
+    };
+    let sibling = alloc_object(
+        &mut *ctx.engine,
+        ctx.state,
+        target,
+        &class,
+        Payload::UISettings,
+    )?;
+    Ok((sibling != 0).then_some(sibling))
+}
 
 /// Answer slots 0–5 (`QueryInterface`, `AddRef`, `Release`, `GetIids`,
 /// `GetRuntimeClassName`, `GetTrustLevel`) for the object `ctx` is called on.
@@ -694,11 +783,19 @@ pub(crate) fn inspectable_slot(
             if riid_ptr != 0 {
                 let mut iid = [0_u8; 16];
                 read_bytes(&mut *ctx.engine, riid_ptr, &mut iid)?;
-                let answered =
-                    iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || answers(iids, &iid);
+                let answered = iid == IID_IUNKNOWN
+                    || iid == IID_IINSPECTABLE
+                    || iid == IID_IAGILE_OBJECT
+                    || answers(iids, &iid);
                 if answered && ctx.state.winrt().object(this).is_some() {
                     ctx.state.winrt().add_ref(this);
                     write_u64(&mut *ctx.engine, ppv, this)?;
+                    return Ok(Some(ctx.finish(S_OK)?));
+                }
+                // A second shape of the same class, when this object's vtable
+                // cannot serve the IID the caller named.
+                if let Some(sibling) = allocate_sibling(ctx, this, &iid)? {
+                    write_u64(&mut *ctx.engine, ppv, sibling)?;
                     return Ok(Some(ctx.finish(S_OK)?));
                 }
             }
@@ -869,6 +966,21 @@ pub(crate) fn is_export(library: &str, name: &str) -> bool {
         return core_dlls::EXPORTS.contains(&folded);
     }
     companions::companion(&lower).is_some_and(|companion| companion.exports.contains(&folded))
+}
+
+/// Is `library!name` a `combase.dll` export WIE serves on the host even when the
+/// bottle maps Wine's own copy of that DLL?
+///
+/// Wine's `combase.dll` has no WinRT class registry: its `RoGetActivationFactory`
+/// falls back to `LoadLibraryW("<namespace>.dll")`, which no bottle has, so
+/// every activation fails with `REGDB_E_CLASSNOTREG` — and a C++/WinRT guest
+/// turns that into a `winrt::hresult_error` throw. WIE's registry knows the
+/// classes, so the flat API stays host-owned; [`crate::host_exports`] is the
+/// seam that leaves the guest DLL's `DllMain` and its intra-module calls alone
+/// while importers reach the host handler instead.
+#[must_use]
+pub(crate) fn is_host_export(library: &str, name: &str) -> bool {
+    library.eq_ignore_ascii_case("combase.dll") && is_export(library, name)
 }
 
 /// Every `(library, exports)` pair this module serves, for the census sweep.

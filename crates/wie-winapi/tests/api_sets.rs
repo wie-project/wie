@@ -68,6 +68,9 @@ fn non_crt_api_sets_route_to_host_floor_and_unknowns_fail_gracefully() {
         ("api-ms-win-core-synch-l1-1-0.dll", "waitforsingleobject"),
         ("api-ms-win-security-base-l1-1-0.dll", "openprocesstoken"),
         ("api-ms-win-core-registry-l1-1-0.dll", "regopenkeyexw"),
+        // The WinRT core API set is hosted by `combase.dll`, whose flat `Ro*`
+        // exports WIE serves from the WinRT module.
+        ("api-ms-win-core-winrt-l1-1-0.dll", "rogetactivationfactory"),
         ("ext-ms-win-ntuser-window-l1-1-0.dll", "createwindowexw"),
     ] {
         assert!(!is_ucrt_library(dll), "{dll} is not a CRT family");

@@ -35,7 +35,9 @@ const KERNELBASE_BUILTINS: &[&str] = &[
 ];
 
 /// Extended search order for `api-ms-win-*` / `ext-ms-win-*` sets that also
-/// forward into `user32.dll` (e.g. `api-ms-win-ntuser-*`, `ext-ms-win-ntuser-*`).
+/// forward into `user32.dll` (e.g. `api-ms-win-ntuser-*`, `ext-ms-win-ntuser-*`)
+/// or `combase.dll` (`api-ms-win-core-winrt-*`, whose `Ro*` and
+/// `Windows*String` exports are the WinRT flat API).
 const API_SET_BUILTINS: &[&str] = &[
     "kernel32.dll",
     "advapi32.dll",
@@ -43,6 +45,7 @@ const API_SET_BUILTINS: &[&str] = &[
     "shlwapi.dll",
     "ntdll.dll",
     "user32.dll",
+    "combase.dll",
 ];
 
 fn is_host_api_set(lower: &str) -> bool {
