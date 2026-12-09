@@ -47,6 +47,28 @@ pub mod table {
     pub const MODULE_REF: u8 = 0x1A;
     /// `TypeSpec` (0x1B).
     pub const TYPE_SPEC: u8 = 0x1B;
+    /// `ClassLayout` (0x0F).
+    pub const CLASS_LAYOUT: u8 = 0x0F;
+    /// `FieldLayout` (0x10).
+    pub const FIELD_LAYOUT: u8 = 0x10;
+    /// `EventMap` (0x12).
+    pub const EVENT_MAP: u8 = 0x12;
+    /// `Event` (0x14).
+    pub const EVENT: u8 = 0x14;
+    /// `PropertyMap` (0x15).
+    pub const PROPERTY_MAP: u8 = 0x15;
+    /// `Property` (0x17).
+    pub const PROPERTY: u8 = 0x17;
+    /// `MethodSemantics` (0x18).
+    pub const METHOD_SEMANTICS: u8 = 0x18;
+    /// `MethodImpl` (0x19).
+    pub const METHOD_IMPL: u8 = 0x19;
+    /// `FieldRVA` (0x1D).
+    pub const FIELD_RVA: u8 = 0x1D;
+    /// `NestedClass` (0x29).
+    pub const NESTED_CLASS: u8 = 0x29;
+    /// `GenericParamConstraint` (0x2C).
+    pub const GENERIC_PARAM_CONSTRAINT: u8 = 0x2C;
     /// `ImplMap` (0x1C).
     pub const IMPL_MAP: u8 = 0x1C;
     /// `Assembly` (0x20).
@@ -824,7 +846,7 @@ mod tests {
         let mut builder = ImageBuilder::new();
         let token = builder.metadata.user_string("hello");
         let metadata = builder.metadata;
-        let bytes = metadata.to_bytes(&[]);
+        let bytes = metadata.to_bytes(&[], &[]);
         let parsed = Metadata::parse(&bytes).expect("metadata parses");
 
         let offset = token & 0x00FF_FFFF;

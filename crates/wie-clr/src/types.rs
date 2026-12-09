@@ -92,6 +92,60 @@ impl TypeId {
     }
 }
 
+/// The identity of one static field: the type instance that declares it plus the
+/// metadata row that declared it.
+///
+/// A generic instantiation is its own storage (`List<int>.Empty` and
+/// `List<string>.Empty` are different fields), which is why `type_id` is part of
+/// the key rather than only `(module, field)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaticKey {
+    /// The declaring type instance.
+    pub type_id: TypeId,
+    /// Index into the VM's module list.
+    pub module: u32,
+    /// `Field` row.
+    pub field: u32,
+}
+
+/// Where a managed pointer (`T&`, an `&` on the evaluation stack) points.
+///
+/// A [`ClrValue::ManagedPtr`] holds an index into the VM's address table; the
+/// table's entries are these, so `ldind`/`stind`/`ldfld`/`stobj` can address a
+/// local, an object field, an array element, a static field or a boxed payload
+/// without the runtime ever forming a host pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Addr {
+    /// A local, argument, or temporary slot in the VM's slot arena.
+    Slot(usize),
+    /// A field of a heap object.
+    Field {
+        /// The object that owns the field.
+        object: GcId,
+        /// The field's slot index inside the instance.
+        index: usize,
+    },
+    /// An element of a heap array.
+    Element {
+        /// The array.
+        array: GcId,
+        /// The element index.
+        index: usize,
+    },
+    /// A static field.
+    Static(StaticKey),
+    /// The payload of a boxed value type (`unbox`).
+    Boxed(GcId),
+    /// A field inside a struct reached through another address (`ldflda` of a
+    /// stack struct, whose fields are values rather than object slots).
+    Nested {
+        /// The address of the containing struct.
+        base: u32,
+        /// The field index inside it.
+        index: usize,
+    },
+}
+
 /// A value in the CLR type system, as it sits on the evaluation stack.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClrValue {
@@ -109,10 +163,40 @@ pub enum ClrValue {
     Char(char),
     /// A managed object reference (`O` on the stack).
     ObjectRef(GcId),
+    /// A struct value held inline, one entry per field in layout order.
+    Struct {
+        /// The struct's runtime type.
+        type_id: TypeId,
+        /// Field values.
+        fields: Vec<ClrValue>,
+    },
     /// A value-type instance, boxed one level for storage.
     ValueType(Box<ClrValue>),
-    /// A managed pointer into the VM's slot arena (`&`, `*` on the stack).
+    /// A managed pointer: an index into the VM's address table.
     ManagedPtr(u32),
+    /// A function pointer produced by `ldftn`/`ldvirtftn`.
+    MethodPtr {
+        /// Index into the VM's module list.
+        module: u32,
+        /// `MethodDef` row.
+        row: u32,
+    },
+    /// A `RuntimeTypeHandle` (`ldtoken` of a type, `typeof(T)`).
+    TypeHandle(TypeId),
+    /// A `RuntimeFieldHandle` (`ldtoken` of a field).
+    FieldHandle {
+        /// Index into the VM's module list.
+        module: u32,
+        /// `Field` row.
+        field: u32,
+    },
+    /// A typed reference (`mkrefany`): an address plus the type it points at.
+    TypedRef {
+        /// The type `mkrefany` was given.
+        type_id: TypeId,
+        /// The address table entry the reference points at.
+        handle: u32,
+    },
     /// The null reference (`ldnull`).
     Null,
 }
@@ -195,9 +279,23 @@ impl ClrValue {
             Self::Bool(_) => "bool",
             Self::Char(_) => "char",
             Self::ObjectRef(_) => "object",
+            Self::Struct { .. } => "struct",
             Self::ValueType(_) => "value-type",
             Self::ManagedPtr(_) => "managed-ptr",
+            Self::MethodPtr { .. } => "method-ptr",
+            Self::TypeHandle(_) => "type-handle",
+            Self::FieldHandle { .. } => "field-handle",
+            Self::TypedRef { .. } => "typed-reference",
             Self::Null => "null",
+        }
+    }
+
+    /// The value as a struct, when it is one.
+    #[must_use]
+    pub fn as_struct(&self) -> Option<(TypeId, &[ClrValue])> {
+        match self {
+            Self::Struct { type_id, fields } => Some((*type_id, fields)),
+            _ => None,
         }
     }
 
@@ -213,8 +311,12 @@ impl ClrValue {
             .ok_or_else(|| ClrError::type_error(format!("{} is not numeric", self.type_name())))
     }
 
-    /// The default value of a type — what `initlocals` writes and what a fresh
-    /// instance's fields start as.
+    /// The default value of a type — what `initlocals` writes when the VM
+    /// cannot see the type system.
+    ///
+    /// A struct's default needs its field list, which only the VM's type
+    /// registry has; [`ClrValue::Null`] is the "zeroed" answer here and
+    /// [`crate::vm::ClrVm::default_value`] is the one that builds the fields.
     #[must_use]
     pub fn default_of(ty: &ClrType) -> Self {
         match ty {
@@ -227,7 +329,7 @@ impl ClrValue {
             ClrType::R4 => Self::R4(0.0),
             ClrType::R8 => Self::R8(0.0),
             ClrType::NativeInt | ClrType::NativeUInt => Self::I8(0),
-            ClrType::ValueType(_) => Self::ManagedPtr(0),
+            ClrType::ValueType(_) | ClrType::GenericInst { .. } => Self::Null,
             _ => Self::Null,
         }
     }
@@ -397,6 +499,79 @@ impl ClrType {
             }
         }
     }
+
+    /// Whether this type mentions a `Var`/`MVar` (a generic parameter).
+    #[must_use]
+    pub fn has_generic_params(&self) -> bool {
+        match self {
+            Self::Var(_) | Self::MVar(_) => true,
+            Self::SzArray(element) | Self::ByRef(element) | Self::Ptr(element) => {
+                element.has_generic_params()
+            }
+            Self::Array { element, .. } => element.has_generic_params(),
+            Self::GenericInst { base, args } => {
+                base.has_generic_params() || args.iter().any(Self::has_generic_params)
+            }
+            Self::FnPtr(signature) => {
+                signature.ret.has_generic_params()
+                    || signature.params.iter().any(Self::has_generic_params)
+            }
+            _ => false,
+        }
+    }
+
+    /// This type with `Var`/`MVar` replaced by the given arguments.
+    ///
+    /// A `Var` index past the supplied arguments is left alone rather than
+    /// failing: a signature can mention the generic parameters of an enclosing
+    /// type that the caller did not reify, and a diagnostic later beats an error
+    /// here.
+    #[must_use]
+    pub fn substitute(&self, type_args: &[ClrType], method_args: &[ClrType]) -> Self {
+        match self {
+            Self::Var(index) => usize::try_from(*index)
+                .ok()
+                .and_then(|index| type_args.get(index).cloned())
+                .unwrap_or_else(|| self.clone()),
+            Self::MVar(index) => usize::try_from(*index)
+                .ok()
+                .and_then(|index| method_args.get(index).cloned())
+                .unwrap_or_else(|| self.clone()),
+            Self::SzArray(element) => Self::SzArray(Box::new(element.substitute(
+                type_args,
+                method_args,
+            ))),
+            Self::ByRef(element) => {
+                Self::ByRef(Box::new(element.substitute(type_args, method_args)))
+            }
+            Self::Ptr(element) => Self::Ptr(Box::new(element.substitute(type_args, method_args))),
+            Self::Array { element, rank } => Self::Array {
+                element: Box::new(element.substitute(type_args, method_args)),
+                rank: *rank,
+            },
+            Self::GenericInst { base, args } => Self::GenericInst {
+                base: Box::new(base.substitute(type_args, method_args)),
+                args: args
+                    .iter()
+                    .map(|arg| arg.substitute(type_args, method_args))
+                    .collect(),
+            },
+            Self::FnPtr(signature) => Self::FnPtr(Box::new(signature.substitute(
+                type_args,
+                method_args,
+            ))),
+            _ => self.clone(),
+        }
+    }
+
+    /// The element type of an array, if this is one.
+    #[must_use]
+    pub fn element_type(&self) -> Option<&Self> {
+        match self {
+            Self::SzArray(element) | Self::Array { element, .. } => Some(element),
+            _ => None,
+        }
+    }
 }
 
 /// A decoded method signature (II.23.2.1).
@@ -440,6 +615,51 @@ impl MethodSignature {
     pub fn param_count(&self) -> usize {
         self.params.len()
     }
+
+    /// This signature with `Var`/`MVar` replaced by the given arguments.
+    #[must_use]
+    pub fn substitute(&self, type_args: &[ClrType], method_args: &[ClrType]) -> Self {
+        Self {
+            has_this: self.has_this,
+            generic_param_count: self.generic_param_count,
+            ret: self.ret.substitute(type_args, method_args),
+            params: self
+                .params
+                .iter()
+                .map(|param| param.substitute(type_args, method_args))
+                .collect(),
+        }
+    }
+}
+
+/// Decode a bare type from a signature blob (the `TypeSpec` form).
+///
+/// A `TypeSpec` blob is exactly one type: `ELEMENT_TYPE_GENERICINST`, an array,
+/// a `VAR`, or a `TypeDefOrRef` — the same grammar a signature's type slot uses.
+pub fn type_from_blob(blob: &[u8], md: &Metadata<'_>) -> ClrResult<ClrType> {
+    SigReader::new(blob, md).ty()
+}
+
+/// Decode the argument list of a `MethodSpec` instantiation blob (II.23.2.12).
+///
+/// The blob is `GENRICINST GenArgCount Type*`, so the leading byte is always
+/// `ELEMENT_TYPE_GENERICINST` even though no generic type follows.
+pub fn instantiation_from_blob(blob: &[u8], md: &Metadata<'_>) -> ClrResult<Vec<ClrType>> {
+    let mut reader = SigReader::new(blob, md);
+    let kind = reader.byte()?;
+    if kind != element_type::GENERICINST {
+        return Err(ClrError::type_error(format!(
+            "expected an INSTANTIATION (0x{:#04x}) blob, got {kind:#04x}",
+            element_type::GENERICINST
+        )));
+    }
+    let count = usize::try_from(reader.compressed()?)
+        .map_err(|_| ClrError::type_error("generic argument count does not fit usize"))?;
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        args.push(reader.ty()?);
+    }
+    Ok(args)
 }
 
 /// A decoded local-variable signature (`LOCAL_SIG`, II.23.2.6).

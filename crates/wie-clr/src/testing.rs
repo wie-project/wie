@@ -34,6 +34,11 @@ pub(crate) enum Ref {
     TypeRef(u32),
     /// A `MethodDef` row (`MemberForwarded` tag 1, `MemberRefParent` tag 3).
     MethodDef(u32),
+    /// A `MemberRef` row (`MethodDefOrRef` tag 1, `MemberRefParent` tag 4 via
+    /// `Ref::TypeSpec`).
+    MemberRef(u32),
+    /// A `TypeSpec` row (`MemberRefParent` tag 4).
+    TypeSpec(u32),
     /// An `AssemblyRef` row (`ResolutionScope` tag 2).
     AssemblyRef(u32),
     /// The null coded index.
@@ -46,7 +51,8 @@ impl Ref {
         match self {
             Self::TypeDef(row) => row << 2,
             Self::TypeRef(row) => (row << 2) | 1,
-            Self::MethodDef(_) | Self::AssemblyRef(_) | Self::Null => 0,
+            Self::TypeSpec(row) => (row << 2) | 2,
+            Self::MethodDef(_) | Self::MemberRef(_) | Self::AssemblyRef(_) | Self::Null => 0,
         }
     }
 
@@ -56,7 +62,8 @@ impl Ref {
             Self::TypeDef(row) => row << 3,
             Self::TypeRef(row) => (row << 3) | 1,
             Self::MethodDef(row) => (row << 3) | 3,
-            Self::AssemblyRef(_) | Self::Null => 0,
+            Self::TypeSpec(row) => (row << 3) | 4,
+            Self::MemberRef(_) | Self::AssemblyRef(_) | Self::Null => 0,
         }
     }
 
@@ -65,7 +72,11 @@ impl Ref {
         match self {
             Self::AssemblyRef(row) => (row << 2) | 2,
             Self::TypeRef(row) => (row << 2) | 3,
-            Self::TypeDef(_) | Self::MethodDef(_) | Self::Null => 0,
+            Self::TypeDef(_)
+            | Self::MethodDef(_)
+            | Self::MemberRef(_)
+            | Self::TypeSpec(_)
+            | Self::Null => 0,
         }
     }
 
@@ -74,7 +85,28 @@ impl Ref {
         match self {
             Self::TypeDef(_) | Self::Null => 0,
             Self::MethodDef(row) => (row << 1) | 1,
-            Self::TypeRef(_) | Self::AssemblyRef(_) => 0,
+            Self::TypeRef(_)
+            | Self::MemberRef(_)
+            | Self::TypeSpec(_)
+            | Self::AssemblyRef(_) => 0,
+        }
+    }
+
+    /// Encode for a `MethodDefOrRef` column (1 tag bit).
+    fn method_def_or_ref(self) -> u32 {
+        match self {
+            Self::MethodDef(row) => row << 1,
+            Self::MemberRef(row) => (row << 1) | 1,
+            _ => 0,
+        }
+    }
+
+    /// Encode for a `TypeOrMethodDef` column (1 tag bit).
+    fn type_or_method_def(self) -> u32 {
+        match self {
+            Self::TypeDef(row) => row << 1,
+            Self::MethodDef(row) => (row << 1) | 1,
+            _ => 0,
         }
     }
 }
@@ -87,6 +119,8 @@ pub(crate) struct MetadataBuilder {
     rows: Vec<Vec<Vec<u32>>>,
     /// For each `MethodDef` row, which method body its RVA refers to.
     body_of_method: Vec<Option<usize>>,
+    /// For each `FieldRVA` row, which data blob its RVA refers to.
+    data_of_field_rva: Vec<Option<usize>>,
 }
 
 impl MetadataBuilder {
@@ -97,6 +131,7 @@ impl MetadataBuilder {
             blobs: vec![0],
             rows: vec![Vec::new(); 64],
             body_of_method: Vec::new(),
+            data_of_field_rva: Vec::new(),
         }
     }
 
@@ -243,10 +278,70 @@ impl MetadataBuilder {
         )
     }
 
+    /// Add an `InterfaceImpl` row: `class` implements `interface`.
+    ///
+    /// `class` is a plain `TypeDef` index (not a coded one), which is what the
+    /// `Class` column is.
+    pub(crate) fn interface_impl(&mut self, class: u32, interface: Ref) -> u32 {
+        self.push_row(table::INTERFACE_IMPL, &[class, interface.type_def_or_ref()])
+    }
+
+    /// Add a `MethodImpl` row: `body` overrides `declaration` on `class`.
+    pub(crate) fn method_impl(&mut self, class: u32, body: Ref, declaration: Ref) -> u32 {
+        self.push_row(
+            table::METHOD_IMPL,
+            &[
+                class,
+                body.method_def_or_ref(),
+                declaration.method_def_or_ref(),
+            ],
+        )
+    }
+
+    /// Add a `GenericParam` row for a type or method.
+    pub(crate) fn generic_param(
+        &mut self,
+        owner: Ref,
+        number: u32,
+        flags: u32,
+        name: &str,
+    ) -> u32 {
+        let name = self.string(name);
+        self.push_row(
+            table::GENERIC_PARAM,
+            &[number, flags, owner.type_or_method_def(), name],
+        )
+    }
+
+    /// Add a `MethodSpec` row, instantiating `method` with `instantiation`
+    /// (an `INSTANTIATION` blob: `0x15 count Type*`).
+    pub(crate) fn method_spec(&mut self, method: Ref, instantiation: &[u8]) -> u32 {
+        let instantiation = self.blob(instantiation);
+        self.push_row(
+            table::METHOD_SPEC,
+            &[method.method_def_or_ref(), instantiation],
+        )
+    }
+
+    /// Add a `TypeSpec` row; `signature` is one encoded type.
+    pub(crate) fn type_spec(&mut self, signature: &[u8]) -> u32 {
+        let signature = self.blob(signature);
+        self.push_row(table::TYPE_SPEC, &[signature])
+    }
+
+    /// Add a `FieldRVA` row pointing `field` at data blob `data`
+    /// (the index returned by [`ImageBuilder::add_data`]).
+    pub(crate) fn field_rva(&mut self, field: u32, data: usize) -> u32 {
+        let row = self.push_row(table::FIELD_RVA, &[0, field]);
+        self.data_of_field_rva.push(Some(data));
+        row
+    }
+
     /// Serialize the metadata root, with each `MethodDef` body RVA taken from
-    /// `rvas` (`0` while the layout is still being measured).
-    pub(crate) fn to_bytes(&self, rvas: &[u32]) -> Vec<u8> {
-        let tables = self.tables_stream(rvas);
+    /// `rvas` and each `FieldRVA` from `data_rvas` (`0` while the layout is
+    /// still being measured).
+    pub(crate) fn to_bytes(&self, rvas: &[u32], data_rvas: &[u32]) -> Vec<u8> {
+        let tables = self.tables_stream(rvas, data_rvas);
         let streams: [(&str, &[u8]); 4] = [
             ("#~", &tables),
             ("#Strings", &self.strings),
@@ -304,7 +399,7 @@ impl MetadataBuilder {
     }
 
     /// Serialize the `#~` tables stream.
-    fn tables_stream(&self, rvas: &[u32]) -> Vec<u8> {
+    fn tables_stream(&self, rvas: &[u32], data_rvas: &[u32]) -> Vec<u8> {
         let mut valid = 0_u64;
         let mut sorted = 0_u64;
         for (table_id, rows) in self.rows.iter().enumerate() {
@@ -350,6 +445,11 @@ impl MetadataBuilder {
                             Some(body) => rvas.get(body).copied().unwrap_or(0),
                             None => *value,
                         }
+                    } else if table_id_u8 == table::FIELD_RVA && column == 0 {
+                        match self.data_of_field_rva.get(row_index).copied().flatten() {
+                            Some(data) => data_rvas.get(data).copied().unwrap_or(0),
+                            None => *value,
+                        }
                     } else {
                         *value
                     };
@@ -366,6 +466,7 @@ impl MetadataBuilder {
 pub(crate) struct ImageBuilder {
     pub(crate) metadata: MetadataBuilder,
     bodies: Vec<Vec<u8>>,
+    data: Vec<Vec<u8>>,
 }
 
 impl ImageBuilder {
@@ -373,6 +474,7 @@ impl ImageBuilder {
         Self {
             metadata: MetadataBuilder::new(),
             bodies: Vec::new(),
+            data: Vec::new(),
         }
     }
 
@@ -382,30 +484,46 @@ impl ImageBuilder {
         self.bodies.len() - 1
     }
 
+    /// Queue a data blob (`FieldRVA` seed bytes); returns its index for
+    /// [`MetadataBuilder::field_rva`].
+    pub(crate) fn add_data(&mut self, data: Vec<u8>) -> usize {
+        self.data.push(data);
+        self.data.len() - 1
+    }
+
     /// Assemble the PE image.
     ///
     /// Two passes: the first measures the metadata (whose size depends on the
     /// heap contents, not on the RVA values), the second writes the real RVAs.
     pub(crate) fn build(&self) -> Vec<u8> {
-        let measuring = self.metadata.to_bytes(&[]);
-        let code_base = METADATA_OFFSET + measuring.len().next_multiple_of(4);
+        let measuring = self.metadata.to_bytes(&[], &[]);
+        let data_base = METADATA_OFFSET + measuring.len().next_multiple_of(4);
+        let mut data_rvas = Vec::with_capacity(self.data.len());
+        let mut cursor = data_base;
+        for blob in &self.data {
+            data_rvas.push(TEXT_RVA + u32::try_from(cursor).unwrap());
+            cursor += blob.len().next_multiple_of(4);
+        }
         let mut rvas = Vec::with_capacity(self.bodies.len());
-        let mut cursor = code_base;
         for body in &self.bodies {
             rvas.push(TEXT_RVA + u32::try_from(cursor).unwrap());
             cursor += body.len().next_multiple_of(4);
         }
-        let metadata = self.metadata.to_bytes(&rvas);
+        let metadata = self.metadata.to_bytes(&rvas, &data_rvas);
         assert_eq!(
             metadata.len(),
             measuring.len(),
             "RVA values must not change metadata size"
         );
 
-        let mut text = vec![0_u8; text_len(&metadata, &self.bodies)];
+        let mut text = vec![0_u8; text_len(&metadata, &self.data, &self.bodies)];
         write_cor20(&mut text, u32::try_from(metadata.len()).unwrap());
         text[METADATA_OFFSET..METADATA_OFFSET + metadata.len()].copy_from_slice(&metadata);
         let mut offset = metadata.len().next_multiple_of(4) + METADATA_OFFSET;
+        for blob in &self.data {
+            text[offset..offset + blob.len()].copy_from_slice(blob);
+            offset += blob.len().next_multiple_of(4);
+        }
         for body in &self.bodies {
             text[offset..offset + body.len()].copy_from_slice(body);
             offset += body.len().next_multiple_of(4);
@@ -415,9 +533,13 @@ impl ImageBuilder {
 }
 
 /// The size of the `.text` contents: COR header, metadata, then method bodies.
-fn text_len(metadata: &[u8], bodies: &[Vec<u8>]) -> usize {
+fn text_len(metadata: &[u8], data: &[Vec<u8>], bodies: &[Vec<u8>]) -> usize {
     METADATA_OFFSET
         + metadata.len().next_multiple_of(4)
+        + data
+            .iter()
+            .map(|blob| blob.len().next_multiple_of(4))
+            .sum::<usize>()
         + bodies
             .iter()
             .map(|body| body.len().next_multiple_of(4))
@@ -598,6 +720,12 @@ impl Code {
 
     pub(crate) fn i4(&mut self, value: i32) -> &mut Self {
         self.bytes.extend_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    /// Emit a 4-byte metadata token operand.
+    pub(crate) fn token(&mut self, token: u32) -> &mut Self {
+        self.bytes.extend_from_slice(&token.to_le_bytes());
         self
     }
 

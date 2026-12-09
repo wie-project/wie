@@ -412,10 +412,11 @@ fn collects_unreachable_objects() {
 fn keeps_referenced_objects_alive() {
     let mut fixture = fixture();
     let text = fixture.vm.allocate_string("kept");
-    let array = fixture
-        .vm
-        .heap_mut()
-        .allocate(ClrObject::Array(vec![ClrValue::ObjectRef(text)]));
+    let string_type = fixture.vm.type_id_for("System.String");
+    let array = fixture.vm.heap_mut().allocate(ClrObject::Array {
+        element: string_type,
+        items: vec![ClrValue::ObjectRef(text)],
+    });
     let stats = fixture.vm.heap_mut().collect(&[ClrValue::ObjectRef(array)]);
     assert_eq!(stats.freed, 0);
     assert_eq!(stats.live, 2);

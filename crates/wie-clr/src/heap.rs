@@ -13,7 +13,8 @@
 use ahash::HashSet;
 
 use crate::error::{ClrError, ClrResult};
-use crate::types::{ClrValue, TypeId};
+use crate::types::{ClrValue, MethodSignature, TypeId};
+use crate::vm::MethodHandle;
 
 /// Index bits of a [`GcId`]; the remaining high bits hold the generation.
 const INDEX_BITS: u32 = 24;
@@ -52,13 +53,44 @@ impl GcId {
     }
 }
 
+/// One entry of a delegate's invocation list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DelegateEntry {
+    /// The instance the method is invoked on; `None` for a static method.
+    pub target: Option<GcId>,
+    /// The method to invoke.
+    pub method: MethodHandle,
+}
+
+/// A `System.Delegate` / `System.MulticastDelegate` instance.
+///
+/// The invocation list is the data `Delegate.Combine`/`Remove` manipulate;
+/// a single-cast delegate holds exactly one entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DelegateObject {
+    /// The delegate type (`System.Action`, `Func<int>`, ...).
+    pub type_id: TypeId,
+    /// The signature every entry must match.
+    pub signature: MethodSignature,
+    /// The invocation list, in call order.
+    pub entries: Vec<DelegateEntry>,
+}
+
 /// A managed object.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClrObject {
     /// A `System.String`.
     String(String),
-    /// A single-dimensional zero-based array of stack values.
-    Array(Vec<ClrValue>),
+    /// A single-dimensional zero-based array: its element type and elements.
+    ///
+    /// The element type is part of the object because `isinst T[]`, `GetType`
+    /// and array covariance all need it, and a `Vec<ClrValue>` cannot say.
+    Array {
+        /// The array's element type.
+        element: TypeId,
+        /// The elements.
+        items: Vec<ClrValue>,
+    },
     /// An instance of a reference type: its registered type and its fields.
     Instance {
         /// The instance's type.
@@ -66,8 +98,65 @@ pub enum ClrObject {
         /// Field values in declaration order.
         fields: Vec<ClrValue>,
     },
-    /// A boxed value type.
-    Boxed(ClrValue),
+    /// A boxed value type: the value plus the type it was boxed as, so
+    /// `unbox.any`, `GetType` and `ToString` recover the static type.
+    Boxed {
+        /// The boxed type.
+        type_id: TypeId,
+        /// The boxed value.
+        value: ClrValue,
+    },
+    /// A delegate: a method plus its target, possibly multicast.
+    Delegate(DelegateObject),
+    /// A `System.Text.StringBuilder`.
+    StringBuilder(String),
+    /// A byte buffer behind `System.IO.MemoryStream`, `BinaryReader`, and the
+    /// `Encoding`/`BitConverter` surface.
+    Buffer {
+        /// The bytes.
+        bytes: Vec<u8>,
+        /// The read/write cursor.
+        position: usize,
+    },
+    /// An ordered collection behind `List<T>`, `Queue<T>` and `Stack<T>`.
+    Sequence {
+        /// The collection's type.
+        type_id: TypeId,
+        /// The elements, in storage order.
+        items: Vec<ClrValue>,
+    },
+    /// A `System.Collections.Generic.HashSet<T>`.
+    Set {
+        /// The set's type.
+        type_id: TypeId,
+        /// The elements, in insertion order.
+        items: Vec<ClrValue>,
+    },
+    /// A `System.Collections.Generic.Dictionary<K,V>`.
+    Map {
+        /// The dictionary's type.
+        type_id: TypeId,
+        /// Key/value pairs, in insertion order.
+        entries: Vec<(ClrValue, ClrValue)>,
+    },
+    /// A `System.Type` object, naming one runtime type.
+    TypeObject(TypeId),
+    /// A `System.IO.StreamWriter` over a file path.
+    TextWriter {
+        /// Guest path the writer targets.
+        path: String,
+        /// Everything written so far.
+        text: String,
+    },
+    /// A `System.IO.StreamReader` over a file path.
+    TextReader {
+        /// Guest path the reader reads.
+        path: String,
+        /// The file's contents.
+        text: String,
+        /// The read cursor, in bytes.
+        position: usize,
+    },
 }
 
 impl ClrObject {
@@ -76,9 +165,18 @@ impl ClrObject {
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::String(_) => "String",
-            Self::Array(_) => "Array",
+            Self::Array { .. } => "Array",
             Self::Instance { .. } => "Instance",
-            Self::Boxed(_) => "Boxed",
+            Self::Boxed { .. } => "Boxed",
+            Self::Delegate(_) => "Delegate",
+            Self::StringBuilder(_) => "StringBuilder",
+            Self::Buffer { .. } => "Stream",
+            Self::Sequence { .. } => "Collection",
+            Self::Set { .. } => "Set",
+            Self::Map { .. } => "Map",
+            Self::TypeObject(_) => "Type",
+            Self::TextWriter { .. } => "TextWriter",
+            Self::TextReader { .. } => "TextReader",
         }
     }
 
@@ -86,7 +184,11 @@ impl ClrObject {
     #[must_use]
     pub const fn type_id(&self) -> Option<TypeId> {
         match self {
-            Self::Instance { type_id, .. } => Some(*type_id),
+            Self::Instance { type_id, .. }
+            | Self::Sequence { type_id, .. }
+            | Self::Set { type_id, .. }
+            | Self::Map { type_id, .. } => Some(*type_id),
+            Self::Delegate(delegate) => Some(delegate.type_id),
             _ => None,
         }
     }
@@ -95,7 +197,24 @@ impl ClrObject {
     #[must_use]
     pub fn elements(&self) -> Option<&[ClrValue]> {
         match self {
-            Self::Array(items) => Some(items),
+            Self::Array { items, .. } => Some(items),
+            _ => None,
+        }
+    }
+
+    /// The elements of an array, if this is one, mutably.
+    pub fn elements_mut(&mut self) -> Option<&mut Vec<ClrValue>> {
+        match self {
+            Self::Array { items, .. } => Some(items),
+            _ => None,
+        }
+    }
+
+    /// The declared element type of an array, if this is one.
+    #[must_use]
+    pub const fn array_element(&self) -> Option<TypeId> {
+        match self {
+            Self::Array { element, .. } => Some(*element),
             _ => None,
         }
     }
@@ -118,11 +237,35 @@ impl ClrObject {
         }
     }
 
+    /// The fields of an instance, if this is one, mutably.
+    pub fn fields_mut(&mut self) -> Option<&mut Vec<ClrValue>> {
+        match self {
+            Self::Instance { fields, .. } => Some(fields),
+            _ => None,
+        }
+    }
+
     /// The boxed value, if this is a box.
     #[must_use]
     pub fn boxed_value(&self) -> Option<&ClrValue> {
         match self {
-            Self::Boxed(value) => Some(value),
+            Self::Boxed { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The boxed value, if this is a box, mutably.
+    pub fn boxed_value_mut(&mut self) -> Option<&mut ClrValue> {
+        match self {
+            Self::Boxed { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The type this object reports to `GetType`.
+    pub fn boxed_type(&self) -> Option<TypeId> {
+        match self {
+            Self::Boxed { type_id, .. } => Some(*type_id),
             _ => None,
         }
     }
@@ -372,6 +515,11 @@ fn push_reference(value: &ClrValue, work: &mut Vec<u32>) {
     match value {
         ClrValue::ObjectRef(id) => work.push(id.index()),
         ClrValue::ValueType(inner) => push_reference(inner, work),
+        ClrValue::Struct { fields, .. } => {
+            for field in fields {
+                push_reference(field, work);
+            }
+        }
         _ => {}
     }
 }
@@ -380,8 +528,13 @@ fn push_reference(value: &ClrValue, work: &mut Vec<u32>) {
 fn object_references(object: &ClrObject) -> Vec<u32> {
     let mut references = Vec::new();
     match object {
-        ClrObject::String(_) => {}
-        ClrObject::Array(items) => {
+        ClrObject::String(_)
+        | ClrObject::StringBuilder(_)
+        | ClrObject::Buffer { .. }
+        | ClrObject::TypeObject(_)
+        | ClrObject::TextWriter { .. }
+        | ClrObject::TextReader { .. } => {}
+        ClrObject::Array { items, .. } => {
             for item in items {
                 push_reference(item, &mut references);
             }
@@ -391,7 +544,25 @@ fn object_references(object: &ClrObject) -> Vec<u32> {
                 push_reference(field, &mut references);
             }
         }
-        ClrObject::Boxed(value) => push_reference(value, &mut references),
+        ClrObject::Boxed { value, .. } => push_reference(value, &mut references),
+        ClrObject::Delegate(delegate) => {
+            for entry in &delegate.entries {
+                if let Some(target) = entry.target {
+                    references.push(target.index());
+                }
+            }
+        }
+        ClrObject::Sequence { items, .. } | ClrObject::Set { items, .. } => {
+            for item in items {
+                push_reference(item, &mut references);
+            }
+        }
+        ClrObject::Map { entries, .. } => {
+            for (key, value) in entries {
+                push_reference(key, &mut references);
+                push_reference(value, &mut references);
+            }
+        }
     }
     references
 }
@@ -438,7 +609,10 @@ mod tests {
     fn collection_is_transitive_through_fields_and_arrays() {
         let mut heap = GcHeap::new();
         let leaf = heap.allocate(ClrObject::String("leaf".to_owned()));
-        let array = heap.allocate(ClrObject::Array(vec![ClrValue::ObjectRef(leaf)]));
+        let array = heap.allocate(ClrObject::Array {
+            element: TypeId(0),
+            items: vec![ClrValue::ObjectRef(leaf)],
+        });
         let root = heap.allocate(ClrObject::Instance {
             type_id: TypeId(1),
             fields: vec![ClrValue::ObjectRef(array)],
@@ -489,8 +663,11 @@ mod tests {
     #[test]
     fn get_mut_writes_through() {
         let mut heap = GcHeap::new();
-        let id = heap.allocate(ClrObject::Boxed(ClrValue::I4(1)));
-        if let ClrObject::Boxed(value) = heap.get_mut(id).expect("live") {
+        let id = heap.allocate(ClrObject::Boxed {
+            type_id: TypeId(0),
+            value: ClrValue::I4(1),
+        });
+        if let Some(value) = heap.get_mut(id).expect("live").boxed_value_mut() {
             *value = ClrValue::I4(7);
         }
         assert_eq!(
