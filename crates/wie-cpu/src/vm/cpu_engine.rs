@@ -21,11 +21,10 @@
 //! it fills, rather than evicting.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use ahash::AHashMap;
-
+use super::codemap::{CodeMap, Write};
 use crate::a64::{
     EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_TRAP, EXIT_UNSUPPORTED, TRAP_BREAKPOINT,
     TRAP_STACK_BUFFER_OVERRUN, Unit, decode_divide, decode_invalid_access, decode_trap, table_slot,
@@ -49,11 +48,6 @@ const CODE_WINDOW: u64 = 1 << 20;
 /// Units are bounded by the translator, not by this; the cap only stops a
 /// pathological run from filling the cache without an exit.
 const UNIT_BUDGET: usize = 100_000_000;
-/// Words in one cache segment, at most: the cache is recycled this much at a
-/// time, so the cost of an overflow is one segment's translations, not all of
-/// them. 64 KiB of translated code is far more than the code any hot loop of a
-/// guest needs live at once.
-const SEGMENT_WORDS: usize = 1 << 14;
 
 pub struct VmCpu {
     pub(crate) vm: Vm,
@@ -61,47 +55,20 @@ pub struct VmCpu {
     /// The interpreter, on the same memory — the fallback for instructions the
     /// translator refuses, and the oracle for everything else.
     iced: IcedCpu,
-    /// Guest address → `(first word of its translation, instructions)`.
-    translated: AHashMap<u64, (usize, usize)>,
-    /// The same guest addresses, sorted, so a range drop is a tree range
-    /// instead of one pass over every translation the cache holds.
-    ///
-    /// A `VirtualProtect` that takes execute away and a page-sized
-    /// `FlushInstructionCache` both name a range; filtering `translated`'s keys
-    /// made that O(cache), and a guest that patches one page per loop paid it
-    /// every iteration. Kept strictly in sync with `translated`: every insert,
-    /// recycle, and clear touches both.
-    translated_ips: BTreeSet<u64>,
-    /// Per-segment `(cache word, guest address)` sorted by word: the way back
-    /// from a faulting host instruction to the guest one, without BTree node
-    /// allocations.
-    origins: Vec<Vec<(usize, u64)>>,
-    /// Guest addresses of earlier units that a later unit compiled a direct
-    /// branch into (per segment). If `drop_range` overlaps any of these, a
-    /// surviving unit holds a stale direct branch and we fall back to `evict`.
-    cross_targets: Vec<Vec<u64>>,
-    /// Waiting direct-branch lookup stubs keyed by target guest address:
-    /// `target_ip -> [(stub_abs_word, caller_seg), ...]`. Back-patched to
-    /// `b target_word` as soon as `target_ip` is translated.
-    patch_sites: AHashMap<u64, smallvec::SmallVec<[(usize, usize); 4]>>,
-    /// Next free word. Segments are laid out back to back, so this is also
-    /// `segment * segment_words + offset within the segment`.
-    pub(crate) words: usize,
-    /// Words in one cache segment, and the guest addresses placed in each.
-    ///
-    /// A full cache recycles a segment at a time instead of dropping every
-    /// translation: a guest whose working set is most of the cache keeps the
-    /// rest of it, where the old flush lost all of it and re-translated the lot
-    /// on the next instruction. `WIE_VM_SEGMENTS` sets the count, and `1` gives
-    /// back the old flush-everything behaviour for an A/B.
-    segment_words: usize,
-    segment: Vec<Vec<u64>>,
-    /// How many words of translated code the cache holds. `WIE_VM_CACHE_WORDS`
-    /// shrinks it, which is how the eviction path is exercised without a guest
-    /// big enough to fill 16 MiB.
+    /// Where every translation lives and every direct branch into one, plus the
+    /// trampolines that outlive the words they were pointed at. Everything the
+    /// cache knows, in one place: [`CodeMap`] returns the words to write, so a
+    /// recycle or a range drop is testable without a VM.
+    pub(super) map: CodeMap,
+    /// Words the vCPU's code cache holds, so a unit that could never fit it is
+    /// refused rather than translated forever.
     limit: usize,
     /// Times the whole cache was dropped, for `WIE_VM_STATS`.
     pub(crate) evictions: u64,
+    /// Units translated since this engine opened. Not reset by
+    /// [`Self::evict`], unlike a segment's resident ones: it is the count of
+    /// translation work done, not of what the cache happens to hold.
+    pub translations: u64,
     rip: u64,
     hooks: Option<HookWindow>,
     /// Units translated, for the harness and for cost accounting.
@@ -176,10 +143,6 @@ fn cache_limit(vm: &Vm) -> usize {
     vm.code_capacity()
 }
 
-fn segment_count(limit: usize) -> usize {
-    limit.div_ceil(SEGMENT_WORDS).clamp(1, 64)
-}
-
 fn watch() -> Option<u32> {
     None
 }
@@ -215,43 +178,6 @@ fn lock_rd(mem: &RwLock<GuestMemory>) -> std::sync::RwLockReadGuard<'_, GuestMem
 
 fn lock_wr(mem: &RwLock<GuestMemory>) -> std::sync::RwLockWriteGuard<'_, GuestMemory> {
     crate::lock::write_unpoisoned(mem)
-}
-
-/// Drop every translation whose guest address is in `[start, end)` and return
-/// those addresses, so the caller can clear their lookup slots.
-///
-/// The words the translations occupy stay in the cache (they are named by
-/// `origins` and by the shadow stack, and the code cache only ever grows until
-/// it is recycled); a range drop only takes the route back to them away, and
-/// the next lookup re-reads the guest's bytes and translates again.
-fn drop_translations(
-    translated: &mut AHashMap<u64, (usize, usize)>,
-    ips: &mut BTreeSet<u64>,
-    origins: &mut [Vec<(usize, u64)>],
-    segment: &mut [Vec<u64>],
-    start: u64,
-    end: u64,
-) -> Vec<u64> {
-    // The sorted index is the whole point: the range is found in `log n` and
-    // only what it names is touched, where filtering the map's keys walked every
-    // translation in the cache on every page flush.
-    let dropped: Vec<u64> = ips.range(start..end).copied().collect();
-    for &ip in &dropped {
-        translated.remove(&ip);
-        ips.remove(&ip);
-    }
-    // An instruction that emits no words leaves its address on the word the
-    // next one owns, so only origins whose owning address is in `[start, end)`
-    // are dropped.
-    for list in origins.iter_mut() {
-        list.retain(|&(_, ip)| !(start..end).contains(&ip));
-    }
-    // A segment's list is what `recycle` walks: an address left in it would drop
-    // the live translation of the next incarnation of that address.
-    for list in segment.iter_mut() {
-        list.retain(|ip| !(start..end).contains(ip));
-    }
-    dropped
 }
 
 /// The page span a `MEM_DECOMMIT` gives back: whole pages, from the page the
@@ -345,22 +271,15 @@ impl VmCpu {
     fn with_vm(vm: Vm, mem: Arc<RwLock<GuestMemory>>) -> Result<Self, String> {
         vm.set_gpr(SEGMENT_BASE, crate::GS_BASE)?;
         let limit = cache_limit(&vm);
-        let segments = segment_count(limit);
         let code_seen = vm.code_generation();
         Ok(Self {
             vm,
             iced: IcedCpu::new_standalone_with_mem(Arc::clone(&mem)),
             mem,
-            translated: AHashMap::new(),
-            translated_ips: BTreeSet::new(),
-            origins: vec![Vec::new(); segments],
-            cross_targets: vec![Vec::new(); segments],
-            patch_sites: AHashMap::new(),
-            words: 0,
-            segment_words: (limit / segments).max(1),
-            segment: vec![Vec::new(); segments],
+            map: CodeMap::new(limit),
             limit,
             evictions: 0,
+            translations: 0,
             rip: 0,
             hooks: None,
             units: 0,
@@ -428,9 +347,7 @@ impl VmCpu {
     /// The guest instruction whose translation holds the host address `pc`.
     fn origin(&self, pc: u64) -> Option<u64> {
         let word = usize::try_from(pc.checked_sub(self.vm.code_address(0))? / 4).ok()?;
-        let seg = self.origins.get(word / self.segment_words)?;
-        let pos = seg.partition_point(|&(w, _)| w <= word);
-        pos.checked_sub(1).map(|i| seg[i].1)
+        self.map.origin(word)
     }
 
     /// A guest access that stage 1 refused for good, reported as iced reports
@@ -526,7 +443,7 @@ impl VmCpu {
     /// Translate the unit at `guest`, with the cache offsets the earlier
     /// translations already occupy.
     fn translate_unit(&self, guest: u64) -> Result<Unit, CpuError> {
-        let known = &self.translated;
+        let map = &self.map;
         let base = guest & !0xfff;
         // Cache one 4 KiB executable page at a time so `discover` does not pay
         // a `GuestMemory` permission check per instruction. Acquire the read
@@ -558,12 +475,12 @@ impl VmCpu {
         translate_from(
             &fetch,
             guest,
-            self.words,
+            map.words(),
             self.vm.table(),
             // Units never migrate slots, so the per-slot address is safe to
             // bake in.
             self.vm.ymm_hi_address(),
-            &|ip| known.get(&ip).map(|&(word, _)| word),
+            &|ip| map.word_of(ip),
         )
         .map_err(|e| CpuError::Message(format!("vm: translate: {e}")))
     }
@@ -582,22 +499,12 @@ impl VmCpu {
             // re-translation per unit, and this is the only sign of it.
             eprintln!(
                 "[vm] evict {} words, {} units, {} evictions so far",
-                self.words, self.units, self.evictions
+                self.map.words(),
+                self.units,
+                self.evictions
             );
         }
-        self.translated.clear();
-        self.translated_ips.clear();
-        for list in &mut self.origins {
-            list.clear();
-        }
-        for list in &mut self.cross_targets {
-            list.clear();
-        }
-        self.patch_sites.clear();
-        for segment in &mut self.segment {
-            segment.clear();
-        }
-        self.words = 0;
+        self.map.evict();
         self.units = 0;
         self.evictions += 1;
         self.vm.reset_table();
@@ -609,65 +516,45 @@ impl VmCpu {
     /// Recycle the segment after the one being filled.
     ///
     /// Only called from the host, with the guest stopped. The reused words
-    /// break the same two holders as [`Self::evict`] does, but only for what
-    /// points into that segment: the lookup slots of the guest addresses it
-    /// held, and the shadow return stack, whose pairs cannot be attributed to a
-    /// segment and so are dropped whole. Everything translated into the other
-    /// segments stays.
+    /// break the same holders as [`Self::evict`] does, but only for what points
+    /// into that segment: the lookup slots of the guest addresses it held, the
+    /// direct branches into them ([`CodeMap::recycle_segment`] points those at a
+    /// trampoline, so a surviving caller keeps working), and the shadow return
+    /// stack, whose pairs cannot be attributed to a segment and so are dropped
+    /// whole. Everything translated into the other segments stays.
     fn recycle(&mut self) -> Result<(), CpuError> {
-        let filling = (self.words / self.segment_words).min(self.segment.len() - 1);
-        let next = (filling + 1) % self.segment.len();
-        let recycled = std::mem::take(&mut self.segment[next]);
+        let next = self.map.recycling();
+        let Some((recycled, writes)) = self.map.recycle_segment(next) else {
+            // Every trampoline is in use: the cache cannot be repaired one
+            // address at a time, so drop it whole rather than leave a branch
+            // pointing into words that are about to be reused.
+            return self.evict();
+        };
+        self.write_all(&writes);
         if trace() {
             eprintln!(
                 "[vm] recycle segment {next}: {} entries dropped, {} resident, {} so far",
                 recycled.len(),
-                self.translated.len(),
+                self.map.resident(),
                 self.evictions
             );
         }
-        for ip in recycled {
-            self.translated.remove(&ip);
-            self.translated_ips.remove(&ip);
-            self.vm.set_table_slot(table_slot(ip), u64::MAX, 0);
+        for ip in &recycled {
+            self.vm.set_table_slot(table_slot(*ip), u64::MAX, 0);
         }
-        // If any surviving segment holds a direct branch into a target we just
-        // recycled, fall back to a full eviction so it cannot jump to reused words.
-        let stale_cross = self
-            .cross_targets
-            .iter()
-            .enumerate()
-            .filter(|&(seg, _)| seg != next)
-            .any(|(_, list)| list.iter().any(|ip| !self.translated.contains_key(ip)));
-        if stale_cross {
-            return self.evict();
-        }
-        self.words = next * self.segment_words;
-        self.origins[next].clear();
-        self.cross_targets[next].clear();
-        self.patch_sites.retain(|_, list| {
-            list.retain(|&mut (_, seg)| seg != next);
-            !list.is_empty()
-        });
         self.evictions += 1;
         self.vm
             .reset_shadow_stack()
             .map_err(|e| CpuError::Message(format!("vm: reset shadow stack: {e}")))
     }
 
-    /// Words free in the segment being filled; zero once the cache is exactly
-    /// full, where `words` is one past the last segment.
-    fn segment_left(&self) -> usize {
-        if self.words / self.segment_words >= self.segment.len() {
-            0
-        } else {
-            self.segment_words - self.words % self.segment_words
+    /// Write the words a [`CodeMap`] edit asks for, each flushed so the vCPU
+    /// fetches them.
+    fn write_all(&mut self, writes: &[Write]) {
+        for write in writes {
+            self.vm
+                .write_code(self.vm.code_offset(write.at), &write.words);
         }
-    }
-
-    /// True when `unit` fits the free space left in the segment being filled.
-    fn fits(&self, unit: &Unit) -> bool {
-        unit.code.len() <= self.segment_left()
     }
 
     /// Drop the translations of guest addresses in `[addr, addr + len)`, so the
@@ -692,7 +579,7 @@ impl VmCpu {
             eprintln!(
                 "[vm] drop {} translations in {addr:#x}..{end:#x}, {} resident",
                 dropped.len(),
-                self.translated.len()
+                self.map.resident()
             );
         }
         self.publish_invalidation(CodeDrop::Ranges(vec![(addr, end)]));
@@ -706,25 +593,16 @@ impl VmCpu {
     /// entry — the same reasoning as `recycle`, and `u64::MAX` is the empty
     /// tag `reset_table` writes.
     fn drop_guest_range(&mut self, addr: u64, end: u64) -> Vec<u64> {
-        // If any surviving unit compiled a direct `b`/`bl` into `[addr, end)`,
-        // dropping only the target's map entry would leave that caller jumping
-        // to stale code; evict the cache cleanly instead.
-        let has_stale_caller = self
-            .cross_targets
-            .iter()
-            .any(|list| list.iter().any(|ip| (addr..end).contains(ip)));
-        if has_stale_caller {
+        // A surviving unit may hold a direct `b`/`bl` into `[addr, end)`; the
+        // map points each of those at a trampoline for the address, so the
+        // caller stays valid and the next execution of it looks the target up
+        // and translates it again. Only an exhausted trampoline region falls
+        // back to dropping the cache.
+        let Some((dropped, writes)) = self.map.drop_range(addr, end) else {
             self.evict().ok();
             return Vec::new();
-        }
-        let dropped = drop_translations(
-            &mut self.translated,
-            &mut self.translated_ips,
-            &mut self.origins,
-            &mut self.segment,
-            addr,
-            end,
-        );
+        };
+        self.write_all(&writes);
         for ip in &dropped {
             self.vm.set_table_slot(table_slot(*ip), u64::MAX, 0);
         }
@@ -809,7 +687,7 @@ impl VmCpu {
 
     /// The host address of `guest`'s translation, translating if needed.
     fn host_address(&mut self, guest: u64) -> Result<Option<u64>, CpuError> {
-        if let Some(&(at, _)) = self.translated.get(&guest) {
+        if let Some(at) = self.map.word_of(guest) {
             return Ok(Some(self.vm.code_address(at)));
         }
         let begun = std::time::Instant::now();
@@ -820,7 +698,7 @@ impl VmCpu {
             eprintln!("[vm] translate from {guest:#x}");
         }
         let mut unit = self.translate_unit(guest)?;
-        if !self.fits(&unit) {
+        if !self.map.fits(unit.code.len()) {
             // Either unit has to be redone every time the cache drops code: it
             // refers to neighbours, and those are exactly what is going.
             //
@@ -828,13 +706,13 @@ impl VmCpu {
             // units: with one nearly a segment long, every new unit recycles
             // the one before it, nothing is ever `known`, and the guest pays
             // for a full translation at every entry — measured at 40 s against
-            // 0.3 s for `cpp_threads` with `WIE_VM_CACHE_WORDS=18400
-            // WIE_VM_SEGMENTS=2`. A flush at least keeps two units alive.
-            if unit.code.len() * 2 <= self.segment_words {
+            // 0.3 s for `cpp_threads` with a two-unit cache. A flush at least
+            // keeps two units alive.
+            if unit.code.len() * 2 <= self.map.segment_size() {
                 self.recycle()?;
                 unit = self.translate_unit(guest)?;
             }
-            if !self.fits(&unit) {
+            if !self.map.fits(unit.code.len()) {
                 self.evict()?;
                 unit = self.translate_unit(guest)?;
                 if unit.code.len() > self.limit {
@@ -846,7 +724,7 @@ impl VmCpu {
                 }
             }
         }
-        let at = self.words;
+        let at = self.map.words();
         if trace() {
             let list: Vec<String> = unit
                 .entries
@@ -862,53 +740,14 @@ impl VmCpu {
                 eprintln!("[vm] code {}", words.join(" "));
             }
         }
-        let len = unit.entries.len();
         self.vm.write_code(self.vm.code_offset(at), &unit.code);
-        self.words += unit.code.len();
+        let writes = self.map.place(at, unit);
+        self.write_all(&writes);
         self.units += 1;
-        let seg_idx = at / self.segment_words;
-        self.cross_targets[seg_idx].extend(unit.cross_targets);
-        for (target, stub_word) in unit.patch_sites {
-            self.patch_sites
-                .entry(target)
-                .or_default()
-                .push((stub_word, seg_idx));
-        }
-        let mut unit_origins: smallvec::SmallVec<[(usize, u64); 128]> =
-            smallvec::SmallVec::with_capacity(len);
-        for (ip, word) in unit.entries {
-            self.translated.insert(ip, (word, len));
-            self.translated_ips.insert(ip);
-            self.segment[seg_idx].push(ip);
-            unit_origins.push((word, ip));
-            if let Some(sites) = self.patch_sites.remove(&ip) {
-                for (stub_word, caller_seg) in sites {
-                    if let Some(branch) = crate::a64::branch_word(word as i64 - stub_word as i64) {
-                        self.vm
-                            .write_code(self.vm.code_offset(stub_word), &[branch]);
-                        self.cross_targets[caller_seg].push(ip);
-                    }
-                }
-            }
-        }
-        // Sort by `(word, ip)` and keep the last `ip` per `word`, matching
-        // address-order overwrite for 0-word instructions (`nop`) while keeping
-        // `origins[seg_idx]` strictly sorted by `word`.
-        unit_origins.sort_unstable();
-        let seg_origins = &mut self.origins[seg_idx];
-        for (word, ip) in unit_origins {
-            if let Some(last) = seg_origins.last_mut()
-                && last.0 == word
-            {
-                last.1 = ip;
-            } else {
-                seg_origins.push((word, ip));
-            }
-        }
+        self.translations += 1;
         let word = self
-            .translated
-            .get(&guest)
-            .map(|&(word, _)| word)
+            .map
+            .word_of(guest)
             .ok_or_else(|| CpuError::Message(format!("vm: no translation for {guest:#x}")))?;
         self.translate_ns += u64::try_from(begun.elapsed().as_nanos()).unwrap_or(0);
         Ok(Some(self.vm.code_address(word)))
@@ -1403,6 +1242,7 @@ impl CpuEngine for VmCpu {
             wild_returns: self.wild_returns,
             rmw_emulated: self.rmw_emulated,
             instructions: self.instructions,
+            translations: self.translations,
             evictions: self.evictions,
             slices: self.slices,
         })
@@ -1490,12 +1330,12 @@ impl CpuEngine for VmCpu {
                     invalid_memory: InvalidMemoryAccess::default(),
                 });
             }
-            let retired = self.translated.get(&rip).map_or(1, |&(_, len)| len);
+            let retired = self.map.instructions_at(rip).unwrap_or(1);
             if let Some(hot) = self.hot.as_mut() {
                 hot.record(rip, retired);
             }
             if trace()
-                && let Some(&(word, _)) = self.translated.get(&rip)
+                && let Some(word) = self.map.word_of(rip)
             {
                 let mut head = [0_u32; 6];
                 self.vm.read_code(self.vm.code_offset(word), &mut head);
@@ -1682,7 +1522,7 @@ impl CpuEngine for VmCpu {
                             self.vm.shadow_pointer().unwrap_or(0),
                             self.vm.gpr(16).unwrap_or(0),
                             self.vm.gpr(4).unwrap_or(0),
-                            self.words,
+                            self.map.words(),
                         );
                     }
                     self.vm
@@ -2005,152 +1845,6 @@ fn access_size(syndrome: u64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    type Translated = AHashMap<u64, (usize, usize)>;
-    type Ips = BTreeSet<u64>;
-    type Origins = Vec<Vec<(usize, u64)>>;
-
-    /// `units` translated, two words each, alternating between two segments —
-    /// the shape `host_address` builds.
-    fn fixture(units: &[u64]) -> (Translated, Ips, Origins, Vec<Vec<u64>>) {
-        let mut translated = Translated::new();
-        let mut ips = Ips::new();
-        let mut origins = vec![Vec::new(), Vec::new()];
-        let mut segment = vec![Vec::new(), Vec::new()];
-        for (index, &ip) in units.iter().enumerate() {
-            let word = index * 2;
-            translated.insert(ip, (word, 1));
-            ips.insert(ip);
-            origins[index % 2].push((word, ip));
-            segment[index % 2].push(ip);
-        }
-        (translated, ips, origins, segment)
-    }
-
-    fn origin_at(origins: &Origins, word: usize) -> Option<u64> {
-        origins
-            .iter()
-            .flat_map(|seg| seg.iter())
-            .find(|&&(w, _)| w == word)
-            .map(|&(_, ip)| ip)
-    }
-
-    /// The flush a patched function needs: the entry points the range names are
-    /// gone, and everything outside it still translates for free.
-    #[test]
-    fn dropping_a_range_keeps_what_is_outside_it() {
-        let (mut translated, mut ips, mut origins, mut segment) =
-            fixture(&[0x1000, 0x1010, 0x1020, 0x2000]);
-        let mut dropped = drop_translations(
-            &mut translated,
-            &mut ips,
-            &mut origins,
-            &mut segment,
-            0x1010,
-            0x1030,
-        );
-        dropped.sort_unstable();
-        assert_eq!(dropped, [0x1010, 0x1020]);
-        assert_eq!(translated.len(), 2);
-        // The range index is a mirror of the map, not a hint: a stale address
-        // left in it would make a later drop remove nothing and report a
-        // translation that is gone.
-        assert_eq!(ips.iter().copied().collect::<Vec<u64>>(), [0x1000, 0x2000]);
-        assert!(translated.contains_key(&0x1000));
-        assert!(translated.contains_key(&0x2000));
-        // The words themselves stay in the cache, so their `origins` entries are
-        // the only route back from a fault address: a dropped one must not
-        // resolve to a guest instruction the engine no longer holds.
-        assert_eq!(origin_at(&origins, 2), None);
-        assert_eq!(origin_at(&origins, 4), None);
-        assert_eq!(origin_at(&origins, 0), Some(0x1000));
-        assert_eq!(origin_at(&origins, 6), Some(0x2000));
-        // `recycle` walks these lists: an address left in one would drop the
-        // *live* translation of the next incarnation of that address.
-        assert_eq!(segment, [vec![0x1000], vec![0x2000]]);
-    }
-
-    /// An instruction that emits no words leaves its address on the word the
-    /// next one owns, so dropping it must not take the survivor's origin.
-    #[test]
-    fn a_shared_word_keeps_the_origin_of_the_address_that_owns_it() {
-        let mut translated = Translated::new();
-        translated.insert(0x1000, (0, 2));
-        translated.insert(0x1001, (0, 1));
-        let mut ips = Ips::from([0x1000, 0x1001]);
-        let mut origins = vec![vec![(0, 0x1001)]];
-        let mut segment = vec![vec![0x1000, 0x1001]];
-        let dropped = drop_translations(
-            &mut translated,
-            &mut ips,
-            &mut origins,
-            &mut segment,
-            0x1000,
-            0x1001,
-        );
-        // Half-open, so the address at `end` is not in the drop.
-        assert_eq!(dropped, [0x1000]);
-        assert_eq!(origin_at(&origins, 0), Some(0x1001));
-        assert_eq!(segment, [vec![0x1001]]);
-        assert_eq!(ips.iter().copied().collect::<Vec<u64>>(), [0x1001]);
-    }
-
-    /// The sorted index must mirror the map through a drop that names nothing, a
-    /// drop that names everything, and a re-translation of a dropped address.
-    /// `evict` and `recycle` shift the same two containers, so a divergence here
-    /// is a translation that survives a flush — or a live one the index forgets,
-    /// which would leave its published lookup slot pointing at code the engine
-    /// still holds but no longer routes to.
-    #[test]
-    fn the_range_index_mirrors_the_map_through_drops_and_reinserts() {
-        let (mut translated, mut ips, mut origins, mut segment) =
-            fixture(&[0x1000, 0x1010, 0x1020, 0x2000]);
-        assert_eq!(ips.len(), translated.len());
-
-        // A drop that names nothing changes nothing.
-        let none = drop_translations(
-            &mut translated,
-            &mut ips,
-            &mut origins,
-            &mut segment,
-            0x5000,
-            0x6000,
-        );
-        assert!(none.is_empty());
-        assert_eq!(ips.len(), translated.len());
-
-        // Re-translating a dropped address puts it back in both, at its new word.
-        drop_translations(
-            &mut translated,
-            &mut ips,
-            &mut origins,
-            &mut segment,
-            0x1000,
-            0x1010,
-        );
-        translated.insert(0x1000, (8, 1));
-        ips.insert(0x1000);
-        assert_eq!(
-            ips.iter().copied().collect::<Vec<u64>>(),
-            [0x1000, 0x1010, 0x1020, 0x2000]
-        );
-
-        // A drop of everything leaves both empty, and the surviving lists with
-        // nothing to walk.
-        let all = drop_translations(
-            &mut translated,
-            &mut ips,
-            &mut origins,
-            &mut segment,
-            0,
-            u64::MAX,
-        );
-        assert_eq!(all.len(), 4);
-        assert!(translated.is_empty());
-        assert!(ips.is_empty());
-        assert!(origins.iter().all(Vec::is_empty));
-        assert!(segment.iter().all(Vec::is_empty));
-    }
 
     /// A `MEM_DECOMMIT` names pages, and a range that ends inside one takes it.
     #[test]

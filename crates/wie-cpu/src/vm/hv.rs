@@ -33,7 +33,7 @@ pub const GUEST_STACK_TOP: u64 = 0x90_0000;
 /// Guest-physical window for [`Vm::map_guest`]'s pages. Outside the
 /// identity-mapped arena on purpose: a VA mapped here has no second, writable
 /// name through the flat window, so a page's protection is the only way in.
-const IMAGE_IPA: u64 = 1 << 30;
+const IMAGE_IPA: u64 = 1280 << 20;
 const IMAGE_WINDOW: u64 = 64 << 20;
 
 /// Where guest pages that belong to a [`crate::GuestMemory`] get their
@@ -46,9 +46,11 @@ const HOST_WINDOW: u64 = 64 << 30;
 
 /// Virtual base of the translator's half.
 const UPPER: u64 = 0xFFFF_8000_0000_0000;
-/// Room for every slot's regions. Anonymous memory, so an unused slot costs
-/// address space only.
-const UPPER_SIZE: u64 = 384 << 20;
+/// Room for every slot's regions: the per-slot areas below the code cache, then
+/// a code cache for every slot. Anonymous memory, so an unused slot costs
+/// address space only — a slot maps its cache when its vCPU comes up, and never
+/// touches the words of one that did not.
+const UPPER_SIZE: u64 = CODE_BASE + SLOTS as u64 * CODE_STRIDE;
 const VECTORS: u64 = 0;
 /// vCPUs the machine can host, one per thread: each has its own code cache,
 /// lookup table, vector area and shadow stack, because all four hold addresses
@@ -66,7 +68,10 @@ const SHADOW_STRIDE: u64 = 0x4_0000;
 /// instead of landing in the next slot's live pairs, and so does a `ret` past
 /// the sentinel of the slot below.
 const SHADOW_GUARD: u64 = 0x1000;
-const CODE_STRIDE: u64 = 0x40_0000;
+/// One vCPU's code cache. Sized for a working set that does not have to be
+/// flushed at every overflow: a segment is a 64th of it, so a recycle costs
+/// what fits in L2 rather than the whole cache.
+const CODE_STRIDE: u64 = 0x100_0000;
 
 /// Where each per-slot region starts, in the upper window. The vectors page
 /// stays shared: it is read-only and identical for every vCPU.
@@ -86,6 +91,8 @@ const YMM_STRIDE: u64 = 0x1000;
 const _: () = assert!(YMM_BASE + SLOTS as u64 * YMM_STRIDE <= TABLE_BASE);
 const _: () = assert!(CODE_BASE + SLOTS as u64 * CODE_STRIDE <= UPPER_SIZE);
 const _: () = assert!(MEM_SIZE + PHYSICAL_SIZE <= IMAGE_IPA);
+const _: () = assert!(IMAGE_IPA + IMAGE_WINDOW <= HOST_IPA);
+const _: () = assert!(HOST_IPA + HOST_WINDOW <= 1 << 40);
 
 /// Stubs behind the vectors that move `v0`..`v15`, which FFI cannot pass.
 const LOAD_VECTORS: u64 = 0x800;
@@ -792,6 +799,25 @@ impl Vm {
         match pa {
             Some(pa) => self.set_page(table, va, pa, perm),
             None => self.write_upper(table + ((va >> 12) & 0x1ff) * 8, 0),
+        }
+    }
+
+    /// Unmap every page of `[from, to)`, walking the descriptor tables once per
+    /// 2 MiB block instead of once per page.
+    ///
+    /// A descriptor that was already invalid is written again as invalid, so the
+    /// range may be wider than the pages that were mapped. Clearing is all this
+    /// does: a page that keeps its host storage but loses its rights goes
+    /// through [`Vm::set_page_pa`] instead.
+    pub fn clear_pages(&mut self, from: u64, to: u64) {
+        let mut at = from & !0xfff;
+        while at < to {
+            let block_end = ((at | 0x1f_ffff) + 1).min(to);
+            let table = self.page_table(LOWER_TABLES, at);
+            for page in (at..block_end).step_by(0x1000) {
+                self.write_upper(table + ((page >> 12) & 0x1ff) * 8, 0);
+            }
+            at = block_end;
         }
     }
 

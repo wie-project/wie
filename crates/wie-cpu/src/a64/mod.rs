@@ -85,6 +85,23 @@ pub fn branch_word(offset_words: i64) -> Option<u32> {
     asm::patch(asm::B, offset_words)
 }
 
+/// The words of a re-lookup trampoline for `target`: a branch into the body,
+/// then the guest address and a stop with [`EXIT_LOOKUP`] — what a lookup
+/// stub's body does, behind one word that links or un-links the whole thing.
+///
+/// The engine holds one of these per target whose words it took away while a
+/// surviving unit still branched into them, in a part of the code cache no
+/// segment recycles: pointing the caller there keeps it off the recycled words,
+/// and once the target is translated again it costs one extra branch.
+#[must_use]
+pub fn lookup_trampoline(target: u64) -> smallvec::SmallVec<[u32; 8]> {
+    let mut words = Vec::with_capacity(6);
+    words.push(asm::patch(asm::B, 1).expect("a branch to the next word"));
+    asm::mov_imm(&mut words, translate::ADDR, target);
+    words.push(trap(EXIT_LOOKUP));
+    words.into()
+}
+
 /// Translated code runs at **EL0**, so an address in the translator's own half
 /// is refused by the stage-1 `AP[1]` bit rather than by a test in front of every
 /// access (plan §11). Two things follow: a guest access needs no guard, and the

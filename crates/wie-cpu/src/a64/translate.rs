@@ -7,7 +7,7 @@
 use std::cell::Cell;
 
 use ahash::AHashMap;
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
+use iced_x86::{Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, Mnemonic, OpKind};
 use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
@@ -83,10 +83,12 @@ pub struct Unit {
     pub code: Vec<u32>,
     /// Guest address and cache word offset of every instruction.
     pub entries: Vec<(u64, usize)>,
-    /// Guest addresses of earlier units this unit compiled a direct branch into.
-    /// Used by `drop_range` to detect when a dropped target still has an
-    /// incoming direct branch from a surviving unit.
-    pub cross_targets: SmallVec<[u64; 8]>,
+    /// `(target_guest_ip, cache word)` for every direct branch this unit
+    /// compiled into a translation that already existed: the word holds the
+    /// branch itself, so the engine can point it somewhere else when those
+    /// words are recycled or dropped. A conditional branch that could not reach
+    /// is recorded through its veneer — the word that actually holds the `b`.
+    pub cross_sites: SmallVec<[(u64, usize); 8]>,
     /// `(target_guest_ip, stub_abs_word)` for each direct-branch lookup stub
     /// emitted at the end of this unit. Once `target_guest_ip` is translated,
     /// overwriting `stub_abs_word` with `b target_word` turns the 10-word
@@ -856,6 +858,17 @@ fn fuse_branch(instr: &Instruction, jcc: &Instruction) -> Option<u32> {
     }
 }
 
+/// Whether `word` is a direct `b` or `bl`: the only branches whose destination
+/// can be rewritten without changing what the branch does. Used where a branch
+/// into a translation has to be repointable — see `Unit::cross_sites`.
+fn unconditional(word: u32) -> bool {
+    matches!(word >> 26, 0b000_101 | 0b100_101)
+}
+
+/// One of the lowerings an instruction is tried against, in the order
+/// [`emit_unit`] picks for its encoding.
+type Lowering = fn(&mut Emitter, &Instruction, LiveFlags) -> Result<(), TranslateError>;
+
 /// Emit one unit, and say whether any of it had to be handed to the fallback.
 fn emit_unit(
     discovered: &Discovered,
@@ -958,13 +971,29 @@ fn emit_unit(
         // from a clean slate, with whatever the last one half-emitted dropped.
         let live_flags = LiveFlags::from_packed(packed);
         let mut lowered = false;
-        for lower in [
-            Emitter::vex_forms,
-            Emitter::instruction,
-            Emitter::vector_forms,
-            Emitter::general_forms,
-            Emitter::state_forms,
-        ] {
+        // `vex_forms` refuses everything that is not VEX-encoded, and refusing
+        // costs a formatted `String` (`unsupported`). Every integer instruction
+        // would pay that once per lowering attempt, so only a VEX instruction
+        // tries it first; the encoder tells us before anything is emitted.
+        let vex = instr.code().encoding() == EncodingKind::VEX;
+        let order: [Lowering; 5] = if vex {
+            [
+                Emitter::vex_forms,
+                Emitter::instruction,
+                Emitter::vector_forms,
+                Emitter::general_forms,
+                Emitter::state_forms,
+            ]
+        } else {
+            [
+                Emitter::instruction,
+                Emitter::vex_forms,
+                Emitter::vector_forms,
+                Emitter::general_forms,
+                Emitter::state_forms,
+            ]
+        };
+        for lower in order {
             if lower(&mut e, instr, live_flags).is_ok() {
                 lowered = true;
                 break;
@@ -994,14 +1023,13 @@ fn emit_unit(
 
     // Targets neither here nor translated earlier are looked up when reached.
     let mut stubs: AHashMap<u64, usize> = AHashMap::new();
-    let mut cross_targets: SmallVec<[u64; 8]> = SmallVec::new();
+    let mut cross_sites: SmallVec<[(u64, usize); 8]> = SmallVec::new();
     for (index, target) in std::mem::take(&mut e.fixups) {
+        let mut earlier = false;
         let to = if let Some(&body) = bodies.get(&target) {
             body as i64
         } else if let Some(cached) = (spec.known)(target) {
-            if !cross_targets.contains(&target) {
-                cross_targets.push(target);
-            }
+            earlier = true;
             cached as i64 - e.at as i64
         } else {
             let stub = *stubs.entry(target).or_insert_with(|| {
@@ -1012,13 +1040,23 @@ fn emit_unit(
             });
             stub as i64
         };
-        // A conditional branch into an older part of the cache may not reach:
-        // go through a `b`, which spans 128 MiB.
-        if e.patch(index, to, target).is_err() {
+        let mut site = index;
+        // A branch into an older part of the cache may not reach — go through a
+        // `b`, which spans 128 MiB — and a conditional one has to, even when it
+        // reaches: the engine repoints a site by overwriting it, and a
+        // conditional branch may not lose its condition. So a site it is told
+        // about is always an unconditional `b`/`bl`, with the condition, if any,
+        // left on the branch into the veneer.
+        let direct = !earlier || unconditional(e.code[index]);
+        if !direct || e.patch(index, to, target).is_err() {
             let veneer = e.code.len();
             e.op(asm::B);
             e.patch(veneer, to, target)?;
             e.patch(index, veneer as i64, target)?;
+            site = veneer;
+        }
+        if earlier {
+            cross_sites.push((target, spec.at + site));
         }
     }
     // One fault stub per register and access it reports: the address goes in
@@ -1087,7 +1125,7 @@ fn emit_unit(
         Unit {
             entries,
             code: e.code,
-            cross_targets,
+            cross_sites,
             patch_sites,
         },
         refused,
@@ -1139,6 +1177,20 @@ mod tests {
         let code = unit(&[0x90, 0x0f, 0x0b]);
         assert!(code.contains(&crate::a64::trap(crate::a64::EXIT_TRAP)));
         assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+    }
+
+    /// Only a direct `b`/`bl` may be recorded as a site the engine repoints by
+    /// overwriting: a conditional branch there would lose its condition, so the
+    /// encoder is asked and everything else goes through a veneer.
+    #[test]
+    fn only_a_direct_branch_is_a_repointable_site() {
+        assert!(unconditional(asm::B));
+        assert!(unconditional(asm::BL));
+        assert!(unconditional(crate::a64::branch_word(-8).unwrap()));
+        // The conditional kinds a fixup can hold: `b.cond`, `cbz`, `tbz`.
+        assert!(!unconditional(asm::b_cond(asm::Cond::Eq)));
+        assert!(!unconditional(asm::cbnz(asm::ZR)));
+        assert!(!unconditional(asm::tbz(asm::ZR, 3)));
     }
 
     /// The three traps translate to a trap exit instad of the interpreter
@@ -1276,23 +1328,49 @@ mod tests {
         assert_eq!(unit.entries.len(), 2);
     }
 
+    /// A conditional branch into an older unit goes through a `b`, wherever the
+    /// unit is: out of the 1 MiB a `b.cond` reaches, and inside it because the
+    /// engine repoints a site by overwriting the word — a site has to be a
+    /// direct branch, so the condition stays on the branch into the veneer.
     #[test]
-    fn a_far_conditional_branch_goes_through_a_veneer() {
-        // `jb 0x10; ret`, with 0x10 translated 8 MiB earlier in the cache.
+    fn a_conditional_branch_into_an_older_unit_goes_through_a_veneer() {
+        // `jb 0x10; ret`, with 0x10 translated earlier in the cache.
         let mut code = vec![0x72, 0x0e];
         code.resize(0x11, 0xc3);
         // Counted, not measured as a length: the literal pool pads the unit to
         // an even word, so the total grows by two when the veneer makes it odd.
         let branches = |at| {
-            translate(&code, 0, 0, at, 0, 0, &|ip| (ip == 0x10).then_some(0))
-                .expect("translates")
-                .code
-                .iter()
-                .filter(|&&word| word & 0x7C00_0000 == asm::B)
-                .count()
+            translate(&code, 0, 0, at, 0, 0, &|ip| (ip == 0x10).then_some(0)).expect("translates")
         };
-        // 8 MiB away costs exactly one extra `b`.
-        assert_eq!(branches(1 << 21), branches(16) + 1);
+        for at in [16, 1 << 21] {
+            let unit = branches(at);
+            // The condition stays on the `b.cond`, and what it reaches is a
+            // `b` of its own further down the unit.
+            assert_eq!(unit.code[0] & 0xFF00_0000, 0x5400_0000, "at {at}");
+            // The veneer is what the engine is told about, and repointing it
+            // leaves the condition intact.
+            assert_eq!(unit.cross_sites.len(), 1, "at {at}");
+            let (target, site) = unit.cross_sites[0];
+            assert_eq!(target, 0x10);
+            assert_ne!(site - at, 0, "not the `b.cond` word, at {at}");
+            assert!(unconditional(unit.code[site - at]), "the veneer at {at}");
+        }
+    }
+
+    /// A direct `b` into an older unit is repointed in place: no veneer, and the
+    /// site is the branch itself.
+    #[test]
+    fn a_direct_branch_into_an_older_unit_is_its_own_site() {
+        // `jmp 0x10; ret`, with 0x10 translated earlier.
+        let mut code = vec![0xeb, 0x0e];
+        code.resize(0x11, 0xc3);
+        let unit =
+            translate(&code, 0, 0, 16, 0, 0, &|ip| (ip == 0x10).then_some(0)).expect("translates");
+        assert_eq!(unit.cross_sites.len(), 1);
+        let (target, site) = unit.cross_sites[0];
+        assert_eq!(target, 0x10);
+        assert_eq!(site - 16, 0, "the `jmp` word is the site");
+        assert!(unconditional(unit.code[0]));
     }
 
     #[test]
