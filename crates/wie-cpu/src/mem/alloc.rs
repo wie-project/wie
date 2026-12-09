@@ -351,7 +351,7 @@ impl super::GuestMemory {
         // touch ~65K frames. The cache must agree that no frame in the span
         // was ever tightened — otherwise an earlier VirtualProtect left the
         // host at R while the page map says writable.
-        if self.span_all_committed_writable(address, end)
+        if self.span_all_host_default_rw(address, end, host_ps_u64)
             && self
                 .backend
                 .span_all_frames_default_rw(address, end, host_ps_u64)
@@ -464,24 +464,38 @@ impl super::GuestMemory {
         Ok(())
     }
 
-    /// True when every guest page in `[address, end)` is committed and writable.
+    /// True when every host frame covering `[address, end)` wants the default
+    /// host `PROT_READ | PROT_WRITE` protection.
     ///
     /// Run-based: each `lookup` returns a whole run, so this is O(runs) not
-    /// O(pages) — a freshly mapped 512 MiB heap is a single committed RW run.
-    fn span_all_committed_writable(&self, address: u64, end: u64) -> bool {
+    /// O(pages) — a freshly reserved or committed multi-GiB span is a single
+    /// run. Matches [`Self::host_prot_for_frame`]: `Reserved` and writable
+    /// `Committed` pages always force their covering host frame to RW, and
+    /// `NOACCESS` `Committed` pages also want host RW when the span is
+    /// host-page-aligned (no sibling RO/RX pages share the boundary frames).
+    fn span_all_host_default_rw(&self, address: u64, end: u64, host_ps: u64) -> bool {
         if end <= address {
             return true;
         }
+        let host_aligned =
+            host_ps != 0 && address.is_multiple_of(host_ps) && end.is_multiple_of(host_ps);
         let mut page = address >> PAGE_SHIFT;
         let last_page = end.saturating_sub(1) >> PAGE_SHIFT;
         while page <= last_page {
             let Some(run) = self.pages.lookup(page) else {
                 return false;
             };
-            if run.state != PageState::Committed || !run.protect.allows_write() {
-                return false;
-            }
-            if run.end_page <= page {
+            let wants_default_rw = match run.state {
+                PageState::Reserved => true,
+                PageState::Committed => {
+                    run.protect.allows_write()
+                        || (host_aligned
+                            && !run.protect.allows_read()
+                            && !run.protect.allows_execute())
+                }
+                PageState::Free => false,
+            };
+            if !wants_default_rw || run.end_page <= page {
                 return false;
             }
             page = run.end_page;
@@ -905,24 +919,11 @@ impl super::GuestMemory {
 
     fn ensure_pages_free(&self, base: u64, size: u64) -> Result<(), crate::CpuError> {
         let end = base.saturating_add(size);
-        let mut page = base >> 12;
-        let last = end >> 12;
-        while page < last {
-            if let Some(run) = self.pages.lookup(page) {
-                // Presence in the map means Reserved or Committed (Free is absent).
-                let next = run.end_page.min(last);
-                if next <= page {
-                    return Err(va_error(
-                        ERROR_INVALID_ADDRESS,
-                        "reserve over non-free page",
-                    ));
-                }
-                return Err(va_error(
-                    ERROR_INVALID_ADDRESS,
-                    "reserve over non-free page",
-                ));
-            }
-            page = page.saturating_add(1);
+        if self.pages.first_run_in(base >> 12, end >> 12).is_some() {
+            return Err(va_error(
+                ERROR_INVALID_ADDRESS,
+                "reserve over non-free page",
+            ));
         }
         if self.vad.overlaps(base, size) {
             return Err(va_error(ERROR_INVALID_ADDRESS, "reserve over existing VAD"));
