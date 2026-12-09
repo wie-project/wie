@@ -41,11 +41,9 @@ The integration suite builds the guest PEs and runs them. `-j` applies to the `a
 
 ## Performance is a test
 
-The live `long_loop` pin is on the [Status wiki page](https://github.com/wie-project/wie/wiki/status): about 0.11 s on the default VM backend, against a 0.55 s budget. On `WIE_CPU=jit` it is 0.40-0.55 s, and 0.28-0.36 s at the `speed` Cranelift opt level.
+The live `long_loop` pin is on the [Status wiki page](https://github.com/wie-project/wie/wiki/status): about 0.11 s on the default `vm` backend, against a 0.55 s budget. `WIE_CPU=iced` runs the interpreter instead: it is the bisect path, not a performance target.
 
-The default opt level is `none`, and that is deliberate: compile cost, not emitted-code quality, dominates real guests, which is why 7-Zip is about 1.5x faster cold and 1.7x faster warm at `none`. The pin moved up from 0.25-0.30 s on 2026-09-27 for that reason. The knob that used to select the level (`WIE_JIT_OPT`) is no longer read; the default is compiled in.
-
-Treat a jump in that pin as a real regression. Measure on a quiet host and compare best-of-N, not a single run: interference only ever adds time, so one slow reading says as much about the host as about the JIT.
+Treat a jump in that pin as a real regression. Measure on a quiet host and compare best-of-N, not a single run: interference only ever adds time, so one slow reading says as much about the host as about the code.
 
 ## Code quality and lints
 
@@ -53,7 +51,7 @@ Two mechanisms are machine-enforced, and the split is by crate. Do not quote eit
 
 **Workspace table, every crate.** `[workspace.lints.clippy]` denies `todo`, `unimplemented`, `dbg_macro` and `print_stdout`. All workspace crates opt in with `[lints] workspace = true`, so the rustc denies bind everywhere as well: `unsafe_code`, unused imports, `unused_must_use`, `let_underscore_drop`, the 2018 idioms and the 2021 prelude collisions.
 
-**Per crate, in source.** Each `lib.rs` carries a `#![cfg_attr(not(test), deny(...))]` block for the panic family: `unwrap_used`, `expect_used`, `panic`. `wie-pe`, `wie-winapi`, `wie-runtime` and `wie-cli` carry it; `wie-cpu` is the exception while `src/jit/**` is rewritten. `indexing_slicing` is denied the same way in `wie-pe` and `wie-cli`, and `as_conversions` in `wie-pe`.
+**Per crate, in source.** Each `lib.rs` carries a `#![cfg_attr(not(test), deny(...))]` block for the panic family: `unwrap_used`, `expect_used`, `panic`. `wie-pe`, `wie-winapi`, `wie-runtime` and `wie-cli` carry it; `wie-cpu` is the exception, because its CPU and memory subtrees assert on instruction and memory invariants that the lint table in [`CLAUDE.md`](CLAUDE.md) counts. `indexing_slicing` is denied the same way in `wie-pe` and `wie-cli`, and `as_conversions` in `wie-pe`.
 
 These are `deny`, not `warn`, so they fail the build even though `check.sh` and CI run clippy without `-D warnings`. Everything else clippy knows is advisory: write natural Rust, and prefer fixing the code over silencing the lint.
 
@@ -67,14 +65,14 @@ Clippy is clean across the workspace today, which is what makes this affordable:
 
 | Crate | Code sites | Where |
 | --- | --- | --- |
-| `wie-cpu` | 145 in 23 files | Cranelift and memory FFI; `jit/trampolines.rs`, `jit/lower/mem.rs`, `mem/arena.rs` are the largest |
+| `wie-cpu` | 145 in 23 files, counted before the block JIT was removed | CPU and memory FFI: `vm/hv.rs` (the Hypervisor.framework calls), `mem/arena.rs`, `simd.rs`. Recount with the loop in [`CLAUDE.md`](CLAUDE.md) |
 | `safe-metal` | 62 in 10 files | objc2 calls behind a CPU-side check, plus the `unsafe impl Send`/`Sync` pairs a `Retained`-holding wrapper needs |
 | `wie-cli` | 43 in 3 files | macOS AppKit FFI for the print and page-setup panels |
 | `wie-winapi` | 33 in 6 files | the console host terminal, the NEON and raster paths, kernel32 sync |
 
 `wie-pe` and `wie-runtime` contain none.
 
-`unsafe_code = "deny"` is in the workspace table, so the permission has to be restated where the code is: a per-file `#![allow(unsafe_code)]` fence in the ten `wie-cpu` files that need it (the JIT and memory subtrees), or an item-level `#[expect(unsafe_code)]` everywhere else. Every `unsafe` block carries a `// SAFETY:` comment naming the invariants the caller must uphold. That comment is a review rule, not a lint, which makes it the one thing on this page a machine will not catch for you.
+`unsafe_code = "deny"` is in the workspace table, so the permission has to be restated where the code is: a per-file `#![allow(unsafe_code)]` fence in the `wie-cpu` files that need it (the VM and memory subtrees), or an item-level `#[expect(unsafe_code)]` everywhere else. Every `unsafe` block carries a `// SAFETY:` comment naming the invariants the caller must uphold. That comment is a review rule, not a lint, which makes it the one thing on this page a machine will not catch for you.
 
 ## File size
 

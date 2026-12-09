@@ -49,7 +49,7 @@ See [Getting started](https://github.com/wie-project/wie/wiki/Getting-Started) t
 ## How it works
 
 1. **PE loading:** `wie-pe` maps the PE64 image into guest memory and rewrites every import slot to a fake virtual address.
-2. **Execution:** `wie-cpu` translates x86-64 blocks to ARM64 inside a Hypervisor.framework VM using hardware stage-2 page tables. A Cranelift JIT and an iced-x86 interpreter remain selectable.
+2. **Execution:** `wie-cpu` translates x86-64 blocks to ARM64 inside a Hypervisor.framework VM using hardware stage-2 page tables. `WIE_CPU=vm` is the default on Apple Silicon; `WIE_CPU=iced` runs an iced-x86 interpreter instead, and is what a machine without the hypervisor entitlement falls back to.
 3. **Host boundary:** fake-VA exits dispatch to Rust Win32 handlers in `wie-winapi`, native macOS windows and dialogs in `wie-cli`, and zero-copy Core Animation `IOSurface` presentation backed by `safe-metal`.
 
 Read [How WIE works](https://github.com/wie-project/wie/wiki/How-WIE-Works) for the end-to-end walkthrough, or [Architecture](https://github.com/wie-project/wie/wiki/Architecture) for the crate-by-crate design.
