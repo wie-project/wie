@@ -9,7 +9,7 @@
 use crate::commands::util::write_line;
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::io::{BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use wie_runtime::host::{
     VolumeConfig, bottle_guest_path_to_host, bottle_root_from_env, drive_letter,
@@ -113,46 +113,33 @@ fn resolve_explicit_app_exe(app_dir: &Path, exe_arg: &str) -> Result<PathBuf> {
     }
 }
 
-/// Interactive numbered selector for choosing a default executable when an
-/// installed folder has multiple `.exe`s. Returns `None` if stdin is not a TTY.
-fn prompt_select_exe(app_name: &str, app_dir: &Path, candidates: &[PathBuf]) -> Result<Option<PathBuf>> {
+/// Interactive `dialoguer::Select` picker for choosing a default executable
+/// when an installed folder has multiple `.exe`s. Returns `None` if stdin is
+/// not a TTY or the user cancels.
+fn prompt_select_exe(
+    app_name: &str,
+    app_dir: &Path,
+    candidates: &[PathBuf],
+) -> Result<Option<PathBuf>> {
     if !std::io::stdin().is_terminal() {
         return Ok(None);
     }
-    let mut out = std::io::stdout().lock();
-    let _ = write_line(
-        &mut out,
-        &format!("Multiple executables found for '{app_name}':"),
-    )?;
-    for (idx, path) in candidates.iter().enumerate() {
-        let label = path
-            .strip_prefix(app_dir)
-            .unwrap_or(path)
-            .display();
-        let _ = write_line(&mut out, &format!("  {}) {label}", idx + 1))?;
-    }
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
-    loop {
-        write!(out, "Select default executable [1-{}]: ", candidates.len())?;
-        out.flush()?;
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim();
-        if let Ok(choice) = trimmed.parse::<usize>()
-            && choice >= 1
-            && choice <= candidates.len()
-            && let Some(selected) = candidates.get(choice - 1)
-        {
-            return Ok(Some(selected.clone()));
-        }
-        let _ = write_line(
-            &mut out,
-            &format!("Please enter a number between 1 and {}.", candidates.len()),
-        )?;
-    }
+    let labels: Vec<String> = candidates
+        .iter()
+        .map(|path| {
+            path.strip_prefix(app_dir)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        })
+        .collect();
+    let selection = dialoguer::Select::with_theme(&dialoguer::theme::ColorfulTheme::default())
+        .with_prompt(format!("Select default executable for '{app_name}'"))
+        .items(&labels)
+        .default(0)
+        .interact_opt()
+        .context("failed to read executable selection")?;
+    Ok(selection.and_then(|idx| candidates.get(idx).cloned()))
 }
 
 /// Return `true` if `exe` is a Windows GUI PE (`IMAGE_SUBSYSTEM_WINDOWS_GUI` = 2).
