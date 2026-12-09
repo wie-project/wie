@@ -37,7 +37,7 @@ pub use self::blend::{
     is_top_or_left_edge,
 };
 pub use self::ps::{
-    PsFragmentInput, PsProgram, pixel_shader_alpha_to_u8, pixel_shader_color_to_0rgb,
+    PsFragmentInput, PsGradients, PsProgram, pixel_shader_alpha_to_u8, pixel_shader_color_to_0rgb,
     run_pixel_shader,
 };
 pub use self::sample::{FragmentState, MAX_MIP_LEVELS, MipChain, MipLevelView, TextureStage};
@@ -51,6 +51,7 @@ pub use self::vs::{VsOutput, VsProgram, VsVertexInput, run_vertex_shader, vs_inp
 // Private cross-module helpers: rasterize_triangle (below) drives the
 // fragment stage through these, so each lives in the submodule that owns it.
 use self::blend::{blend_colors, blend_fragment, depth_test, edge_inside};
+use self::operand::component;
 use self::ps::color_to_float4;
 use self::sample::{eval_alpha_op, eval_color_op, sample_texture_mip, stage_arg};
 use crate::color::alpha_byte;
@@ -553,24 +554,18 @@ pub fn rasterize_triangle(
     // w≈1 orthographic draws the FFP path produces; a documented approximation
     // for perspective triangles (the true gradient varies per-pixel there).
     // `area_abs` is the barycentric denominator of the normalized triangle.
+    // The interpolants' screen-space gradients: one barycentric derivation
+    // feeds both the mip LOD and the `ps_3_0` `dsx`/`dsy` instructions.
+    let gradients = triangle_gradients(a, b, c);
     let lod = if let Some(stage) = tex {
-        let area_abs = area.abs();
-        if area_abs > MIN_TRIANGLE_AREA {
-            let (aw, bw, cw) = (a, b, c);
-            let du_dx =
-                (aw.u * (cw.y - bw.y) + bw.u * (aw.y - cw.y) + cw.u * (bw.y - aw.y)) / area_abs;
-            let du_dy =
-                (aw.u * (bw.x - cw.x) + bw.u * (cw.x - aw.x) + cw.u * (aw.x - bw.x)) / area_abs;
-            let dv_dx =
-                (aw.v * (cw.y - bw.y) + bw.v * (aw.y - cw.y) + cw.v * (bw.y - aw.y)) / area_abs;
-            let dv_dy =
-                (aw.v * (bw.x - cw.x) + bw.v * (cw.x - aw.x) + cw.v * (aw.x - bw.x)) / area_abs;
+        if area.abs() > MIN_TRIANGLE_AREA {
+            let [du, dv] = gradients.uv;
             let level0_width = stage.width as f32;
             let level0_height = stage.height as f32;
-            let footprint = (du_dx.abs() * level0_width)
-                .max(du_dy.abs() * level0_width)
-                .max(dv_dx.abs() * level0_height)
-                .max(dv_dy.abs() * level0_height);
+            let footprint = (du[0].abs() * level0_width)
+                .max(du[1].abs() * level0_width)
+                .max(dv[0].abs() * level0_height)
+                .max(dv[1].abs() * level0_height);
             footprint.max(MIN_MIP_FOOTPRINT).log2()
         } else {
             0.0
@@ -729,6 +724,9 @@ pub fn rasterize_triangle(
                             v0: color_to_float4(diffuse_color),
                             v1: [0.0; 4],
                             t0: [u, v, 0.0, 1.0],
+                            pos: [cx, cy, z, inv_w],
+                            face: 1.0,
+                            gradients,
                         };
                         match run_pixel_shader(program, &input) {
                             Some(oc0) => (
@@ -844,6 +842,50 @@ pub fn rasterize_triangle(
     // accumulated region (a full-dirty frame stays full).
     union_dirty_rect(dirty, rect);
 }
+/// The screen-space gradients of the interpolants over one winding-normalized
+/// triangle.
+///
+/// The barycentric weights are affine in the pixel centre, so each attribute's
+/// derivative along x and y is the same weighted sum the interpolation uses
+/// with the weights replaced by their (constant) partial derivatives. This is
+/// the value `dsx`/`dsy` report for an interpolated register: affine, not
+/// perspective-correct — the same documented approximation the mip LOD makes
+/// (`rasterize_triangle`).
+#[must_use]
+fn triangle_gradients(a: ScreenVertex, b: ScreenVertex, c: ScreenVertex) -> PsGradients {
+    let edge_sum = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if edge_sum == 0.0 {
+        return PsGradients::default();
+    }
+    // (d/dx, d/dy) of each barycentric weight, from the edge functions.
+    let dwa = ((b.y - c.y) / edge_sum, (c.x - b.x) / edge_sum);
+    let dwb = ((c.y - a.y) / edge_sum, (a.x - c.x) / edge_sum);
+    let dwc = ((a.y - b.y) / edge_sum, (b.x - a.x) / edge_sum);
+    let weights = [[dwa.0, dwb.0, dwc.0], [dwa.1, dwb.1, dwc.1]];
+    let color_a = color_to_float4(a.color);
+    let color_b = color_to_float4(b.color);
+    let color_c = color_to_float4(c.color);
+    let mut gradients = PsGradients::default();
+    for (axis, [wa, wb, wc]) in weights.iter().copied().enumerate() {
+        let mix = |va: f32, vb: f32, vc: f32| wa * va + wb * vb + wc * vc;
+        let mix4 = |va: [f32; 4], vb: [f32; 4], vc: [f32; 4]| {
+            [
+                mix(component(va, 0), component(vb, 0), component(vc, 0)),
+                mix(component(va, 1), component(vb, 1), component(vc, 1)),
+                mix(component(va, 2), component(vb, 2), component(vc, 2)),
+                mix(component(va, 3), component(vb, 3), component(vc, 3)),
+            ]
+        };
+        if let Some(slot) = gradients.uv.get_mut(axis) {
+            *slot = [mix(a.u, b.u, c.u), mix(a.v, b.v, c.v), 0.0, 0.0];
+        }
+        if let Some(slot) = gradients.color.get_mut(axis) {
+            *slot = mix4(color_a, color_b, color_c);
+        }
+    }
+    gradients
+}
+
 /// Union one rect into the accumulated dirty region (None = full frame stays
 /// full — the union of any rect with the full frame is the full frame).
 fn union_dirty_rect(dirty: &mut Option<IRect>, rect: IRect) {
@@ -1225,6 +1267,11 @@ fn shade_fragment(
                 v0: color_to_float4(diffuse_color),
                 v1: [0.0; 4],
                 t0: [u, v, 0.0, 1.0],
+                // A point/line fragment has no barycentric frame: `vPos` is
+                // the pixel centre and the interpolants have no gradient.
+                pos: [px as f32 + PIXEL_CENTER, py as f32 + PIXEL_CENTER, z, 1.0],
+                face: 1.0,
+                gradients: PsGradients::default(),
             };
             match run_pixel_shader(program, &input) {
                 Some(oc0) => (

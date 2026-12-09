@@ -38,7 +38,7 @@ fn read_shader_bytecode(engine: &mut dyn wie_cpu::CpuEngine, bytecode_va: u64) -
     let version = read_u32(engine, bytecode_va).context("failed to read shader version")?;
     tokens.push(version);
     let mut offset: u64 = 4;
-    let _ = crate::d3d9_shader::decode_shader_version(version)
+    let (_, major, _) = crate::d3d9_shader::decode_shader_version(version)
         .context("unsupported shader version token")?;
     loop {
         if tokens.len() >= MAX_TOKENS {
@@ -71,8 +71,8 @@ fn read_shader_bytecode(engine: &mut dyn wie_cpu::CpuEngine, bytecode_va: u64) -
             }
             continue;
         }
-        let payload_len =
-            crate::d3d9_shader::instruction_payload_len(opcode).context("unknown shader opcode")?;
+        let payload_len = crate::d3d9_shader::instruction_payload_len(opcode, major)
+            .context("unknown shader opcode")?;
         // A predicated instruction (bit 28) carries the p0 predicate operand
         // ahead of its normal dst/src operands — the tokenizer counts it the
         // same way, so the walk must add one token here.

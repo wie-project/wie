@@ -111,15 +111,15 @@ const DEPTH_FORMAT: safe_metal::texture::PixelFormat =
 const FF_UNIFORM_BYTES: u64 = 128;
 
 /// The uniform block's size when a programmable stage is bound: the 128-byte
-/// prefix and the constant files (`vs_c` 256×16, `ps_c` 32×16, `vs_i` 4×16 and
+/// prefix and the constant files (`vs_c` 256×16, `ps_c` 256×16, `vs_i` 16×16 and
 /// `vs_b` 4×16).
-const UNIFORM_BYTES: u64 = FF_UNIFORM_BYTES + 256 * 16 + 32 * 16 + 4 * 16 + 4 * 16;
+const UNIFORM_BYTES: u64 = FF_UNIFORM_BYTES + 256 * 16 + 256 * 16 + 16 * 16 + 4 * 16;
 
 /// Where the constant files start, in the uniform block's byte layout.
 const VS_CONST_OFFSET: usize = FF_UNIFORM_BYTES as usize;
 const PS_CONST_OFFSET: usize = VS_CONST_OFFSET + 256 * 16;
-const VS_INT_OFFSET: usize = PS_CONST_OFFSET + 32 * 16;
-const VS_BOOL_OFFSET: usize = VS_INT_OFFSET + 4 * 16;
+const VS_INT_OFFSET: usize = PS_CONST_OFFSET + 256 * 16;
+const VS_BOOL_OFFSET: usize = VS_INT_OFFSET + 16 * 16;
 
 /// Bytes per frame region in the ring.
 ///

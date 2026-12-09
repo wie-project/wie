@@ -78,9 +78,14 @@ impl Translator<'_> {
                     "vec4<i32>(0)".to_string()
                 }
             }
-            // The pixel stage keeps one flat counter vector and ignores the
-            // register number.
-            ShaderKind::Pixel => "r.counters".to_string(),
+            ShaderKind::Pixel => {
+                let slot = usize::from(op.reg_num);
+                if slot < super::VS_LOOP_COUNT {
+                    format!("r.counter[{slot}]")
+                } else {
+                    "vec4<i32>(0)".to_string()
+                }
+            }
         };
         Ok(swizzle_i32(&raw, op.swizzle))
     }
@@ -129,6 +134,8 @@ impl Translator<'_> {
                     ZERO.to_string()
                 }
             }
+            // `i#` reads its stored ints; `aL` (`D3DSPR_LOOP`) is the same
+            // file's first slot, the counter `loop` advances.
             RegType::Loop => {
                 let slot = usize::from(op.reg_num);
                 if slot < super::VS_LOOP_COUNT {
@@ -137,11 +144,13 @@ impl Translator<'_> {
                     ZERO.to_string()
                 }
             }
+            RegType::AddrLoop => "vec4<f32>(r.counter[0])".to_string(),
             RegType::Predicate => "r.pred".to_string(),
             RegType::ColorOut
             | RegType::DepthOut
             | RegType::Sampler
             | RegType::Label
+            | RegType::Misc
             | RegType::Other(_) => ZERO.to_string(),
         }
     }
@@ -153,10 +162,23 @@ impl Translator<'_> {
             RegType::Input => element("r.input", op.reg_num, super::PS_INPUT_COUNT),
             // `tN` texture coordinates.
             RegType::Texture => element("r.tc", op.reg_num, super::PS_TEXCOORD_COUNT),
-            // The pixel stage has no per-register integer file: every `iN` read
-            // is the same flat counter vector.
-            RegType::Loop => "vec4<f32>(r.counters)".to_string(),
+            // `i#`/`aL` — the integer file the `loop`/`rep` counters live in.
+            RegType::Loop => {
+                let slot = usize::from(op.reg_num);
+                if slot < super::VS_LOOP_COUNT {
+                    format!("vec4<f32>(r.counter[{slot}])")
+                } else {
+                    ZERO.to_string()
+                }
+            }
+            RegType::AddrLoop => "vec4<f32>(r.counter[0])".to_string(),
             RegType::Predicate => "r.pred".to_string(),
+            // `dcl vPos` / `dcl vFace` — the misc fragment inputs.
+            RegType::Misc => match op.reg_num {
+                crate::d3d9_shader::MISC_VPOS => "r.vpos".to_string(),
+                crate::d3d9_shader::MISC_VFACE => "r.vface".to_string(),
+                _ => ZERO.to_string(),
+            },
             RegType::ColorOut
             | RegType::DepthOut
             | RegType::Sampler
@@ -234,8 +256,11 @@ impl Translator<'_> {
             (ShaderKind::Pixel, RegType::Temp) => {
                 (index < PS_TEMP_COUNT).then(|| format!("r.temp[{index}]"))
             }
-            // Every `oCn` lands in `oC0` — the CPU interpreter's register map.
-            (ShaderKind::Pixel, RegType::ColorOut) => Some("r.out0".to_string()),
+            // `oC0` is the output the pipeline reads; `oC1..oC15` are stored
+            // nowhere (the device renders one target).
+            (ShaderKind::Pixel, RegType::ColorOut) => {
+                (index == 0).then(|| "r.out0".to_string())
+            }
             (ShaderKind::Pixel, RegType::Predicate) => Some("r.pred".to_string()),
             _ => None,
         }

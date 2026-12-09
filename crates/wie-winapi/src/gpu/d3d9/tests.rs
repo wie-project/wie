@@ -644,6 +644,8 @@ use super::state::ShaderConstants;
 // Shader-model version tokens (`D3DPS_VERSION` / `D3DVS_VERSION`).
 const PS_2_0: u32 = 0xFFFF_0200;
 const VS_2_0: u32 = 0xFFFE_0200;
+const PS_3_0: u32 = 0xFFFF_0300;
+const VS_3_0: u32 = 0xFFFE_0300;
 
 // Register-file encodings (`D3DSPR_*`).
 const RT_TEMP: u32 = 0;
@@ -659,6 +661,10 @@ const RT_CONSTBOOL: u32 = 14;
 const RT_LOOP: u32 = 15;
 const RT_LABEL: u32 = 18;
 const RT_PREDICATE: u32 = 19;
+/// `vPos` / `vFace` (`D3DSPR_MISCTYPE`, a ps_3_0 input).
+const RT_MISC: u32 = 17;
+/// `i#` (`D3DSPR_CONSTINT`, the vs_3_0 integer file).
+const RT_CONSTINT: u32 = 7;
 
 // Opcode values (`D3DSIO_*`) — the ones the tests assemble.
 const OP_MOV: u32 = 1;
@@ -704,7 +710,21 @@ const OP_TEXKILL: u32 = 65;
 const OP_CMP: u32 = 88;
 const OP_DP2ADD: u32 = 90;
 const OP_SETP: u32 = 94;
+const OP_DCL: u32 = 31;
+const OP_DSX: u32 = 91;
+const OP_DSY: u32 = 92;
+const OP_TEXLDL: u32 = 95;
 const OP_END: u32 = 0xFFFF;
+
+/// A Shader Model 3.0 `dcl_<usage><index> <reg>`: the register operand plus the
+/// declaration token (`usage | usage_index << 16`).
+fn dcl(reg_type: u32, num: u32, usage: u32, usage_index: u32) -> Vec<u32> {
+    vec![
+        OP_DCL,
+        dst(reg_type, num, 0xF),
+        usage | (usage_index << 16),
+    ]
+}
 
 // Opcode-specific comparison controls (`D3DSPC_*`).
 const CMP_GT: u32 = 1;
@@ -841,12 +861,9 @@ fn run_pixel_pair(
         instructions: &parsed.instructions,
         constants: *constants,
         samplers: [None; PS_SAMPLER_COUNT],
+        inputs: parsed.pixel_inputs(),
     };
-    let fragment = PsFragmentInput {
-        v0: [1.0; 4],
-        v1: [0.0; 4],
-        t0: [uv.0, uv.1, 0.0, 1.0],
-    };
+    let fragment = PsFragmentInput::new([1.0; 4], [0.0; 4], [uv.0, uv.1, 0.0, 1.0]);
     let cpu = run_pixel_shader(&program, &fragment);
 
     let constants = ShaderConstants {
@@ -1333,6 +1350,8 @@ fn assert_vertex_shader_matches(
         constants: *constants,
         int_constants: [[0; 4]; VS_INT_CONST_COUNT],
         bool_constants: [false; VS_BOOL_CONST_COUNT],
+        outputs: parsed.vertex_outputs(),
+        samplers: [None; PS_SAMPLER_COUNT],
     };
     // The shaders here read constants only, so one representative vertex
     // describes every corner.
@@ -1553,6 +1572,67 @@ fn every_translated_shader_in_the_corpus_validates() {
             ],
         ),
     ));
+    // ── Shader Model 3.0 ────────────────────────────────────────────────
+    // `dcl_texcoord0 v0` / `dcl vPos` / `dcl vFace` / `dcl_2d s0` /
+    // `dsx r0, v0` / `dsy r1, v0` / `texldl r2, v0, s0` /
+    // `if_comp ge(r0.x, c0)` … `else` … `endif`.
+    let mut ps3 = vec![
+        OP_DSX,
+        dst(RT_TEMP, 0, 0xF),
+        src(RT_INPUT, 0),
+        OP_DSY,
+        dst(RT_TEMP, 1, 0xF),
+        src(RT_INPUT, 0),
+        OP_TEXLDL,
+        dst(RT_TEMP, 2, 0xF),
+        src(RT_INPUT, 0),
+        src(10, 0), // s0
+        op_ctl(OP_IFC, CMP_GE),
+        src(RT_TEMP, 0),
+        const_reg(0),
+        OP_MOV,
+        oc0(),
+        src(RT_TEMP, 2),
+        OP_ELSE,
+        OP_MOV,
+        oc0(),
+        src(RT_MISC, 0), // vPos
+        OP_ENDIF,
+        OP_ADD,
+        oc0(),
+        oc0(),
+        src(RT_MISC, 1), // vFace
+    ];
+    // The declarations lead the stream, in token order.
+    let mut ps3_decls = Vec::new();
+    ps3_decls.extend(dcl(RT_INPUT, 0, 5, 0)); // dcl_texcoord0 v0
+    ps3_decls.extend(dcl(RT_MISC, 0, 0, 0)); // dcl vPos
+    ps3_decls.extend(dcl(RT_MISC, 1, 0, 0)); // dcl vFace
+    ps3_decls.extend(dcl(10, 0, 5, 0)); // dcl_2d s0
+    ps3_decls.append(&mut ps3);
+    corpus.push(("ps_3_0".to_string(), assemble(PS_3_0, &ps3_decls)));
+
+    // `dcl_position o0` / `dcl_color0 o1` / `loop aL, i0` / `mov r31, c7` …
+    let mut vs3 = Vec::new();
+    vs3.extend(dcl(RT_TEXCRDOUT, 0, 0, 0)); // dcl_position o0
+    vs3.extend(dcl(RT_TEXCRDOUT, 1, 10, 0)); // dcl_color0 o1
+    vs3.extend([
+        OP_LOOP,
+        dst(RT_LOOP, 0, 0xF),     // aL
+        src(RT_CONSTINT, 0),      // i0 (the loop spec)
+        OP_MOV,
+        dst(RT_TEMP, 31, 0xF),
+        const_reg(7),
+        OP_ENDLOOP,
+        OP_MOV,
+        dst(RT_TEXCRDOUT, 0, 0xF),
+        src(RT_TEMP, 31),
+        OP_MOV,
+        dst(RT_TEXCRDOUT, 1, 0xF),
+        const_reg(0),
+    ]);
+    corpus.push(("vs_3_0".to_string(), assemble(VS_3_0, &vs3)));
+
     let mut failures = Vec::new();
     for (name, bytecode) in corpus {
         let Ok(parsed) = parse_shader(&bytecode) else {

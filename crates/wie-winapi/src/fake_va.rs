@@ -892,6 +892,7 @@ impl Direct3D9Method {
 pub enum Device9Method {
     Release = 2,
     Present = 17,
+    GetDeviceCaps = 20,
     CreateTexture = 23,
     CreateVertexBuffer = 26,
     CreateIndexBuffer = 27,
@@ -954,6 +955,7 @@ impl Device9Method {
         match v {
             2 => Some(Self::Release),
             17 => Some(Self::Present),
+            20 => Some(Self::GetDeviceCaps),
             23 => Some(Self::CreateTexture),
             26 => Some(Self::CreateVertexBuffer),
             27 => Some(Self::CreateIndexBuffer),
@@ -1020,6 +1022,7 @@ impl Device9Method {
         match self {
             Self::Release => Cow::Borrowed("IDirect3DDevice9::Release"),
             Self::Present => Cow::Borrowed("IDirect3DDevice9::Present"),
+            Self::GetDeviceCaps => Cow::Borrowed("IDirect3DDevice9::GetDeviceCaps"),
             Self::CreateTexture => Cow::Borrowed("IDirect3DDevice9::CreateTexture"),
             Self::CreateRenderTarget => Cow::Borrowed("IDirect3DDevice9::CreateRenderTarget"),
             Self::CreateVertexBuffer => Cow::Borrowed("IDirect3DDevice9::CreateVertexBuffer"),

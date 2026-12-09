@@ -40,8 +40,9 @@
 use std::sync::Arc;
 
 use crate::d3d9_shader::{
-    D3DSPC_EQ, D3DSPC_GE, D3DSPC_GT, D3DSPC_LE, D3DSPC_LT, D3DSPC_NE, ParsedShader, PsInstruction,
-    PsOp, RegType, ShaderKind, ShaderProgram,
+    D3DDECLUSAGE_COLOR, D3DDECLUSAGE_TEXCOORD, D3DSPC_EQ, D3DSPC_GE, D3DSPC_GT, D3DSPC_LE,
+    D3DSPC_LT, D3DSPC_NE, ParsedShader, PsInstruction, PsOp, RegType, Semantic, ShaderKind,
+    ShaderProgram,
 };
 
 mod operand;
@@ -51,28 +52,29 @@ mod ops;
 /// with one `WARN` naming it (`gpu::d3d9::fall_back`).
 pub(crate) type ShaderResult<T> = Result<T, &'static str>;
 
-/// The vs_2_0 register-file sizes (`d3d9_render/vs.rs`'s contract).
-const VS_TEMP_COUNT: usize = 12;
+/// The register-file sizes (`d3d9_render/vs.rs`'s contract, Shader Model 3.0's
+/// counts — a vs_2_x/ps_2_x shader simply reaches fewer of them).
+const VS_TEMP_COUNT: usize = 32;
 /// `v0..v15` — the FVF stream inputs.
 const VS_INPUT_COUNT: usize = 16;
 /// `oPos`/`oFog`/`oPts`.
 const VS_RASTOUT_COUNT: usize = 3;
 /// `oD0`/`oD1`.
 const VS_ATTROUT_COUNT: usize = 2;
-/// `oT0..oT7`.
-const VS_TEXCRDOUT_COUNT: usize = 8;
-/// `i0..i3` — the integer loop registers.
-const VS_LOOP_COUNT: usize = 4;
-/// The pixel stage's temp registers (`d3d9_shader::PS_TEMP_COUNT`).
-const PS_TEMP_COUNT: usize = 12;
-/// The pixel stage's input registers (`v0`, `v1`).
-const PS_INPUT_COUNT: usize = 2;
-/// `t0..t3` — the pixel stage's texture-coordinate registers.
-const PS_TEXCOORD_COUNT: usize = 4;
+/// `oT0..oT7` (vs_2_x) / `o0..o11` (vs_3_0).
+const VS_TEXCRDOUT_COUNT: usize = 12;
+/// `i0..i15`/`aL` — the integer registers.
+const VS_LOOP_COUNT: usize = 16;
+/// The pixel stage's temp registers `r0..r31`.
+const PS_TEMP_COUNT: usize = 32;
+/// The pixel stage's input registers `v0..v15`.
+const PS_INPUT_COUNT: usize = 16;
+/// `t0..t7` — the pixel stage's texture-coordinate registers.
+const PS_TEXCOORD_COUNT: usize = 8;
 
 /// The constant files' sizes (the tokenizer's contract).
 const VS_CONST: i32 = 256;
-const PS_CONST: i32 = 32;
+const PS_CONST: i32 = 256;
 
 /// The CPU interpreter's per-execution instruction budget
 /// (`d3d9_render/flow.rs`'s `MAX_SHADER_STEPS`). The GPU path counts loop
@@ -379,7 +381,11 @@ impl<'a> Translator<'a> {
                 text.push_str(">,\n    tc: array<vec4<f32>, ");
                 text.push_str(&PS_TEXCOORD_COUNT.to_string());
                 text.push_str(">,\n    out0: vec4<f32>,\n    pred: vec4<f32>,\n");
-                text.push_str("    counters: vec4<i32>,\n    steps: u32,\n};\n\n");
+                // `vPos` / `vFace` — the `dcl`-declared misc fragment inputs.
+                text.push_str("    vpos: vec4<f32>,\n    vface: vec4<f32>,\n");
+                text.push_str("    counter: array<vec4<i32>, ");
+                text.push_str(&VS_LOOP_COUNT.to_string());
+                text.push_str(">,\n    steps: u32,\n};\n\n");
                 text.push_str(&constant_accessor(
                     "u.ps_c",
                     PS_CONST,
@@ -427,25 +433,60 @@ impl<'a> Translator<'a> {
                 self.pc = 0;
                 self.walk(&[Stop::End])?;
                 self.line("var out: VsProgramOut;");
-                self.line("out.pos = r.rast[0];");
-                self.line("out.color = r.attr[0];");
-                self.line("out.uv = r.tcrd[0].xy;");
+                // A vs_3_0 shader names its outputs by semantic; a vs_2_x
+                // shader writes the dedicated `oPos`/`oD0`/`oT0` files.
+                let outputs = self.parsed.vertex_outputs();
+                self.line(&format!(
+                    "out.pos = {};",
+                    vertex_output(&outputs.position, "r.tcrd", "r.rast[0]")
+                ));
+                self.line(&format!(
+                    "out.color = {};",
+                    vertex_output(&outputs.color, "r.tcrd", "r.attr[0]")
+                ));
+                self.line(&format!(
+                    "out.uv = {}.xy;",
+                    vertex_output(&outputs.texcoord, "r.tcrd", "r.tcrd[0]")
+                ));
                 self.line("return out;");
                 self.depth = self.depth.saturating_sub(1);
                 self.line("}");
             }
             ShaderKind::Pixel => {
                 self.line(
-                    "fn ps_program(v0: vec4<f32>, v1: vec4<f32>, tc0: vec4<f32>) -> vec4<f32> {",
+                    "fn ps_program(v0: vec4<f32>, v1: vec4<f32>, tc0: vec4<f32>, vpos: \
+                     vec4<f32>, vface: f32) -> vec4<f32> {",
                 );
                 self.depth = self.depth.saturating_add(1);
                 self.line("var r: PsRegs;");
-                self.line("r.input[0] = v0;");
-                self.line("r.input[1] = v1;");
+                // The `v#` inputs are the registers the shader declared; a
+                // ps_2_x shader declares none and keeps the `v0`/`v1` mapping.
+                let inputs = self.parsed.pixel_inputs();
+                if inputs.semantics.iter().all(Option::is_none) {
+                    self.line("r.input[0] = v0;");
+                    self.line("r.input[1] = v1;");
+                } else {
+                    for slot in 0..PS_INPUT_COUNT {
+                        let Some(value) =
+                            declared_input_expr(inputs.semantic(slot))
+                        else {
+                            continue;
+                        };
+                        self.line(&format!("r.input[{slot}] = {value};"));
+                    }
+                }
                 self.line("r.tc[0] = tc0;");
-                // `t1..t3` read `(0, 0, 0, 1)` — the CPU interpreter's constants.
+                // `t1..t7` read `(0, 0, 0, 1)` — the CPU interpreter's constants.
                 for slot in 1..PS_TEXCOORD_COUNT {
                     self.line(&format!("r.tc[{slot}] = vec4<f32>(0.0, 0.0, 0.0, 1.0);"));
+                }
+                // `dcl vPos` / `dcl vFace` gate the misc inputs, as the CPU
+                // interpreter does: an undeclared register stays zero.
+                if inputs.v_pos {
+                    self.line("r.vpos = vpos;");
+                }
+                if inputs.v_face {
+                    self.line("r.vface = vec4<f32>(vface);");
                 }
                 self.pc = 0;
                 self.walk(&[Stop::End])?;
@@ -670,10 +711,7 @@ impl<'a> Translator<'a> {
     /// stage keeps a single flat vector and ignores the register number, which is
     /// what `d3d9_render/ps.rs`'s `loop_regs` does.
     fn counter_store(&self, index: usize, value: &str) -> String {
-        match self.parsed.kind {
-            ShaderKind::Vertex => format!("r.counter[{index}].x = {value};"),
-            ShaderKind::Pixel => format!("r.counters.x = {value};"),
-        }
+        format!("r.counter[{index}].x = {value};")
     }
 
     /// The `iN` index a `loop`/`rep` writes its counter to.
@@ -681,12 +719,12 @@ impl<'a> Translator<'a> {
         let Some(dst) = &instr.dst else {
             return Err("a loop without a counter register");
         };
-        if dst.reg_type != RegType::Loop {
+        if !matches!(dst.reg_type, RegType::Loop | RegType::AddrLoop) {
             return Err("a loop counter that is not an integer register");
         }
         let index = usize::from(dst.reg_num);
         if index >= VS_LOOP_COUNT {
-            return Err("a loop counter outside i0..i3");
+            return Err("a loop counter outside i0..i15");
         }
         Ok(index)
     }
@@ -706,6 +744,40 @@ impl<'a> Translator<'a> {
             self.line(&call);
         }
         Ok(())
+    }
+}
+
+/// The WGSL lvalue a vs_3_0 `o#` output channel reads, or the vs_2_x file's
+/// slot when the shader declared no such semantic.
+fn vertex_output(index: &Option<u16>, file: &str, fallback: &str) -> String {
+    match index {
+        Some(index) if usize::from(*index) < VS_TEXCRDOUT_COUNT => format!("{file}[{index}]"),
+        _ => fallback.to_string(),
+    }
+}
+
+/// The WGSL expression a `ps_3_0` `v#` register reads, from its declared
+/// semantic — `d3d9_render/ps.rs`'s `declared_input`, expression for
+/// expression. `None` means the register stays zero.
+fn declared_input_expr(semantic: Option<Semantic>) -> Option<String> {
+    match semantic {
+        Some(semantic) if semantic.usage == D3DDECLUSAGE_TEXCOORD => Some(
+            if semantic.usage_index == 0 {
+                "tc0"
+            } else {
+                "vec4<f32>(0.0, 0.0, 0.0, 1.0)"
+            }
+            .to_string(),
+        ),
+        Some(semantic) if semantic.usage == D3DDECLUSAGE_COLOR => Some(
+            if semantic.usage_index == 0 {
+                "v0"
+            } else {
+                "vec4<f32>(0.0)"
+            }
+            .to_string(),
+        ),
+        _ => None,
     }
 }
 

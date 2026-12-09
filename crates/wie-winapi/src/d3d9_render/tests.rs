@@ -7,12 +7,13 @@ use super::{
     ScreenVertex, Viewport, VsProgram, VsVertexInput, clip_to_screen, clip_to_viewport,
     draw_triangle, is_top_or_left_edge, mat4_mul, parse_fvf, parse_vertex,
     pixel_shader_alpha_to_u8, pixel_shader_color_to_0rgb, rasterize_triangle, run_pixel_shader,
-    run_vertex_shader, transform_point, vs_input_from_vertex,
+    run_vertex_shader, transform_point, vs_input_from_vertex, VsOutput,
 };
 use crate::d3d9_shader::{
     D3DSPDM_NONE, D3DSPDM_SATURATE, D3DSPSM_ABS, D3DSPSM_ABSNEG, D3DSPSM_BIAS, D3DSPSM_BIASNEG,
     D3DSPSM_COMP, D3DSPSM_NEG, D3DSPSM_NONE, D3DSPSM_SIGN, D3DSPSM_SIGNNEG, D3DSPSM_X2,
-    D3DSPSM_X2NEG, Operand, PsInstruction, PsOp, RegType,
+    D3DSPSM_X2NEG, Operand, PS_CONST_COUNT, PS_SAMPLER_COUNT, PsInstruction, PsOp, RegType,
+    VS_INT_CONST_COUNT,
 };
 use crate::gdi32::IRect;
 
@@ -717,11 +718,15 @@ fn texture_stage_state_defaults() {
 // ── pixel-shader interpreter tests ─────────────────────────────────
 
 /// Build a one-constant program with the given instructions.
-fn ps_program(instructions: Vec<PsInstruction>, constants: &[[f32; 4]; 32]) -> PsProgram<'static> {
+fn ps_program(
+    instructions: Vec<PsInstruction>,
+    constants: &[[f32; 4]; PS_CONST_COUNT],
+) -> PsProgram<'static> {
     PsProgram {
         instructions: Box::leak(instructions.into_boxed_slice()),
         constants: *constants,
-        samplers: [None; 4],
+        samplers: [None; PS_SAMPLER_COUNT],
+        inputs: crate::d3d9_shader::PsInputs::default(),
     }
 }
 
@@ -766,16 +771,12 @@ fn mov(dst_reg: Operand, src_reg: Operand) -> PsInstruction {
 }
 
 fn fragment_input() -> PsFragmentInput {
-    PsFragmentInput {
-        v0: [0.0; 4],
-        v1: [0.0; 4],
-        t0: [0.0, 0.0, 0.0, 1.0],
-    }
+    PsFragmentInput::new([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0])
 }
 
 #[test]
 fn interpreter_mov_const_with_saturate() {
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [0.5, 0.25, 0.125, 1.0];
     let mut sat = dst(RegType::ColorOut, 0);
     sat.dst_mod = D3DSPDM_SATURATE;
@@ -794,7 +795,7 @@ fn interpreter_write_mask_preserves_unchanged_components() {
     // channels, so the .w write lands c0.x = 9.
     let mut c0 = [0.0; 4];
     c0[0] = 9.0;
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = c0;
     let mut mov_instr = mov(dst(RegType::Temp, 0), src(RegType::Const, 0));
     // The `.x` source swizzle replicates c0.x to all source channels, so
@@ -832,7 +833,7 @@ fn interpreter_saturate_clamps_negative() {
         dst_mod: D3DSPDM_SATURATE,
         write_mask: 0xF,
     });
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [-1.0, 2.0, 0.5, -0.25];
     let instrs = vec![
         mov_instr,
@@ -846,7 +847,7 @@ fn interpreter_saturate_clamps_negative() {
 #[test]
 fn interpreter_src_modifiers() {
     // Each modifier applied to c0 = (1, 2, -3, 4), written to oC0.
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [1.0, 2.0, -3.0, 4.0];
     let cases = [
         (D3DSPSM_NONE, [1.0, 2.0, -3.0, 4.0]),
@@ -877,7 +878,7 @@ fn interpreter_src_modifiers() {
 #[test]
 fn interpreter_swizzle_components() {
     // c0 = (10, 20, 30, 40); mov oC0, c0.wzyx
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [10.0, 20.0, 30.0, 40.0];
     let mut src_operand = src(RegType::Const, 0);
     src_operand.swizzle = [3, 2, 1, 0];
@@ -892,7 +893,7 @@ fn interpreter_swizzle_components() {
 #[test]
 fn interpreter_arithmetic_ops_match_reference() {
     // add/sub/mul/mad/dp3/dp4/min/max/slt/sge/frc/lrp/cmp on fixed inputs.
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [2.0, 3.0, 4.0, 5.0]; // a
     constants[1] = [3.0, 1.0, -2.0, 0.5]; // b
     constants[2] = [1.0, 1.0, 1.0, 1.0]; // c
@@ -945,7 +946,7 @@ fn interpreter_arithmetic_ops_match_reference() {
 #[test]
 fn interpreter_cmp_selects_on_sign() {
     // c0 = (-1, 1, 0, -0.5): cmp picks c where negative, b where >= 0.
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [-1.0, 1.0, 0.0, -0.5];
     constants[1] = [10.0, 10.0, 10.0, 10.0]; // b (selected when a >= 0)
     constants[2] = [20.0, 20.0, 20.0, 20.0]; // c
@@ -972,7 +973,7 @@ fn interpreter_cmp_selects_on_sign() {
 #[test]
 fn interpreter_scalar_ops() {
     let run = |op: PsOp, c0: [f32; 4]| {
-        let mut constants = [[0.0; 4]; 32];
+        let mut constants = [[0.0; 4]; PS_CONST_COUNT];
         constants[0] = c0;
         let instrs = vec![
             PsInstruction {
@@ -1009,7 +1010,7 @@ fn interpreter_scalar_ops() {
 fn interpreter_rcp_rsq_domain_edges() {
     // rcp(0) = +inf, rsq(0) = +inf, rsq(-4) = 0.5, log2(0) = -inf.
     let run = |op: PsOp, c: f32| {
-        let mut constants = [[0.0; 4]; 32];
+        let mut constants = [[0.0; 4]; PS_CONST_COUNT];
         constants[0] = [c, 0.0, 0.0, 0.0];
         let instrs = vec![
             PsInstruction {
@@ -1037,7 +1038,7 @@ fn interpreter_rcp_rsq_domain_edges() {
 #[test]
 fn interpreter_texkill_discards_on_negative_component() {
     // texkill t0 with t0.z = -1 → the fragment is discarded.
-    let constants = [[0.0; 4]; 32];
+    let constants = [[0.0; 4]; PS_CONST_COUNT];
     let instrs = vec![
         PsInstruction {
             op: PsOp::TexKill,
@@ -1054,22 +1055,14 @@ fn interpreter_texkill_discards_on_negative_component() {
     assert!(
         run_pixel_shader(
             &prog,
-            &PsFragmentInput {
-                v0: [0.0; 4],
-                v1: [0.0; 4],
-                t0: [0.5, 0.5, -1.0, 1.0]
-            }
+            &PsFragmentInput::new([0.0; 4], [0.0; 4], [0.5, 0.5, -1.0, 1.0])
         )
         .is_none()
     );
     assert!(
         run_pixel_shader(
             &prog,
-            &PsFragmentInput {
-                v0: [0.0; 4],
-                v1: [0.0; 4],
-                t0: [0.5, 0.5, 1.0, 1.0]
-            }
+            &PsFragmentInput::new([0.0; 4], [0.0; 4], [0.5, 0.5, 1.0, 1.0])
         )
         .is_some()
     );
@@ -1079,7 +1072,7 @@ fn interpreter_texkill_discards_on_negative_component() {
 fn interpreter_mov_oc0_via_constant_shader_like_micro_exe() {
     // The exact micro-exe shader: def c0,0,0,0,0 → mov oC0, c0 → end,
     // with c0 overridden by SetPixelShaderConstantF to (0.5,0.25,0.125,1).
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [0.5, 0.25, 0.125, 1.0];
     let instrs = vec![
         mov(dst(RegType::ColorOut, 0), src(RegType::Const, 0)),
@@ -1108,8 +1101,9 @@ fn interpreter_unbound_sampler_texld_writes_zero() {
     ];
     let prog = PsProgram {
         instructions: Box::leak(instrs.into_boxed_slice()),
-        constants: [[0.0; 4]; 32],
-        samplers: [None; 4],
+        constants: [[0.0; 4]; PS_CONST_COUNT],
+        samplers: [None; PS_SAMPLER_COUNT],
+        inputs: crate::d3d9_shader::PsInputs::default(),
     };
     let out = run_pixel_shader(&prog, &fragment_input()).expect("runs");
     assert_eq!(out, [0.0; 4]);
@@ -1122,8 +1116,10 @@ fn vs_program(instructions: Vec<PsInstruction>, constants: &[[f32; 4]; 256]) -> 
     VsProgram {
         instructions: Box::leak(instructions.into_boxed_slice()),
         constants: *constants,
-        int_constants: [[0; 4]; crate::d3d9_shader::VS_INT_CONST_COUNT],
+        int_constants: [[0; 4]; VS_INT_CONST_COUNT],
         bool_constants: [false; crate::d3d9_shader::VS_BOOL_CONST_COUNT],
+        outputs: crate::d3d9_shader::VsOutputs::default(),
+        samplers: [None; PS_SAMPLER_COUNT],
     }
 }
 
@@ -1132,7 +1128,7 @@ fn vs_program(instructions: Vec<PsInstruction>, constants: &[[f32; 4]; 256]) -> 
 fn vs_program_with(
     instructions: Vec<PsInstruction>,
     constants: &[[f32; 4]; 256],
-    int_constants: [[i32; 4]; crate::d3d9_shader::VS_INT_CONST_COUNT],
+    int_constants: [[i32; 4]; VS_INT_CONST_COUNT],
     bool_constants: [bool; crate::d3d9_shader::VS_BOOL_CONST_COUNT],
 ) -> VsProgram<'static> {
     VsProgram {
@@ -1140,6 +1136,8 @@ fn vs_program_with(
         constants: *constants,
         int_constants,
         bool_constants,
+        outputs: crate::d3d9_shader::VsOutputs::default(),
+        samplers: [None; PS_SAMPLER_COUNT],
     }
 }
 
@@ -1501,7 +1499,7 @@ fn vs_interpreter_loop_executes_spec_iterations() {
             predicated: false,
         },
     ];
-    let mut ints = [[0_i32; 4]; crate::d3d9_shader::VS_INT_CONST_COUNT];
+    let mut ints = [[0_i32; 4]; VS_INT_CONST_COUNT];
     ints[1] = [0, 3, 1, 0]; // aL=0, aU=3, aD=1
     let program = vs_program_with(instrs, &constants, ints, [false; 16]);
     let input = VsVertexInput { v: [[0.0; 4]; 16] };
@@ -1578,7 +1576,7 @@ fn vs_interpreter_breakc_exits_loop_early() {
             predicated: false,
         },
     ];
-    let mut ints = [[0_i32; 4]; crate::d3d9_shader::VS_INT_CONST_COUNT];
+    let mut ints = [[0_i32; 4]; VS_INT_CONST_COUNT];
     ints[1] = [0, 10, 1, 0]; // aL=0, aU=10, aD=1
     ints[2] = [5, 0, 0, 0]; // the breakc comparison constant
     let program = vs_program_with(instrs, &constants, ints, [false; 16]);
@@ -1656,14 +1654,14 @@ fn vs_interpreter_if_else_selects_branch_by_bool_constant() {
     ];
     let mut bools = [false; crate::d3d9_shader::VS_BOOL_CONST_COUNT];
     bools[0] = true;
-    let program = vs_program_with(instrs.clone(), &constants, [[0; 4]; 4], bools);
+    let program = vs_program_with(instrs.clone(), &constants, [[0; 4]; VS_INT_CONST_COUNT], bools);
     let input = VsVertexInput { v: [[0.0; 4]; 16] };
     let out = run_vertex_shader(&program, &input);
     assert_eq!(out.pos[0], 2.0, "if b0=TRUE must take the true branch");
 
     // b0 = FALSE → the else branch writes 7.0.
     let bools = [false; crate::d3d9_shader::VS_BOOL_CONST_COUNT];
-    let program = vs_program_with(instrs, &constants, [[0; 4]; 4], bools);
+    let program = vs_program_with(instrs, &constants, [[0; 4]; VS_INT_CONST_COUNT], bools);
     let out = run_vertex_shader(&program, &input);
     assert_eq!(out.pos[0], 7.0, "if b0=FALSE must take the else branch");
 }
@@ -1709,7 +1707,7 @@ fn vs_interpreter_predication_gates_instruction_on_p0() {
             predicated: false,
         },
     ];
-    let program = vs_program_with(instrs, &constants, [[0; 4]; 4], [false; 16]);
+    let program = vs_program_with(instrs, &constants, [[0; 4]; VS_INT_CONST_COUNT], [false; 16]);
     let input = VsVertexInput { v: [[0.0; 4]; 16] };
     let out = run_vertex_shader(&program, &input);
     assert_eq!(
@@ -1778,7 +1776,7 @@ fn vs_interpreter_mova_drives_relative_const_read() {
 /// c1` body (c1 = 1.0) — oC0.x must reach 4.0.
 #[test]
 fn ps_interpreter_loop_executes_spec_iterations() {
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [0.0, 4.0, 1.0, 0.0]; // the loop spec (aL, aU, aD, aC)
     constants[1] = [1.0, 0.0, 0.0, 0.0];
     let r0 = dst(RegType::Temp, 0);
@@ -1824,7 +1822,7 @@ fn ps_interpreter_loop_executes_spec_iterations() {
 /// A ps_2_x `ifc` (comparison) branching on a constant comparison.
 #[test]
 fn ps_interpreter_ifc_takes_branch_on_comparison() {
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [5.0, 0.0, 0.0, 0.0];
     constants[1] = [3.0, 0.0, 0.0, 0.0];
     constants[2] = [7.0, 0.0, 0.0, 0.0];
@@ -1855,7 +1853,7 @@ fn ps_interpreter_ifc_takes_branch_on_comparison() {
     assert_eq!(out[0], 7.0, "ifc GE(5,3) must take the true branch");
 
     // GE(3,5) is false → the body is skipped (oC0 stays 0).
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [3.0, 0.0, 0.0, 0.0];
     constants[1] = [5.0, 0.0, 0.0, 0.0];
     constants[2] = [7.0, 0.0, 0.0, 0.0];
@@ -1889,7 +1887,7 @@ fn ps_interpreter_ifc_takes_branch_on_comparison() {
 /// ps_2_x predication: a predicated `mov` runs only while p0.x != 0.
 #[test]
 fn ps_interpreter_predication_gates_instruction_on_p0() {
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [9.0, 0.0, 0.0, 0.0];
     constants[1] = [3.0, 0.0, 0.0, 0.0];
     let instrs = vec![
@@ -1921,7 +1919,7 @@ fn ps_interpreter_predication_gates_instruction_on_p0() {
 /// A ps_2_x `breakc` inside a loop exits when the comparison holds.
 #[test]
 fn ps_interpreter_breakc_exits_loop_early() {
-    let mut constants = [[0.0; 4]; 32];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
     constants[0] = [0.0, 10.0, 1.0, 0.0]; // loop spec aL=0, aU=10, aD=1
     constants[1] = [5.0, 0.0, 0.0, 0.0]; // the breakc bound
     constants[2] = [1.0, 0.0, 0.0, 0.0]; // the body increment
@@ -2025,8 +2023,9 @@ fn ps_interpreter_texldp_samples_projected_coordinates() {
     ];
     let prog = PsProgram {
         instructions: Box::leak(instrs.into_boxed_slice()),
-        constants: [[0.0; 4]; 32],
+        constants: [[0.0; 4]; PS_CONST_COUNT],
         samplers: [Some(&stage), None, None, None],
+        inputs: crate::d3d9_shader::PsInputs::default(),
     };
     let out = run_pixel_shader(&prog, &input).expect("runs");
     // The sampled texel's R channel is the projected index: texel (1,1) = 6.
@@ -2653,5 +2652,557 @@ fn rasterize_fog_alpha_scissor_combined_orders_stages() {
         back[4 * 3 + 3],
         0xFF_00_00_00,
         "(3,3) is outside the scissor"
+    );
+}
+
+// ── Shader Model 3.0 interpreter tests ───────────────────────────────
+
+/// Tokenize Shader Model 3.0 pixel bytecode and run it on one fragment.
+fn run_ps3(
+    bytecode: &[u32],
+    constants: &[[f32; 4]; PS_CONST_COUNT],
+    samplers: [Option<&super::TextureStage<'_>>; PS_SAMPLER_COUNT],
+    input: &PsFragmentInput,
+) -> Option<[f32; 4]> {
+    let parsed = crate::d3d9_shader::parse_shader(bytecode).expect("the test shader tokenizes");
+    assert_eq!(parsed.kind, crate::d3d9_shader::ShaderKind::Pixel);
+    assert!(parsed.is_shader_model_3(), "the test shader is ps_3_0");
+    let program = PsProgram {
+        instructions: &parsed.instructions,
+        constants: *constants,
+        samplers,
+        inputs: parsed.pixel_inputs(),
+    };
+    run_pixel_shader(&program, input)
+}
+
+/// Tokenize Shader Model 3.0 vertex bytecode and run it on one vertex.
+fn run_vs3(
+    bytecode: &[u32],
+    constants: &[[f32; 4]; crate::d3d9_shader::VS_CONST_COUNT],
+    int_constants: [[i32; 4]; VS_INT_CONST_COUNT],
+) -> VsOutput {
+    let parsed = crate::d3d9_shader::parse_shader(bytecode).expect("the test shader tokenizes");
+    assert_eq!(parsed.kind, crate::d3d9_shader::ShaderKind::Vertex);
+    assert!(parsed.is_shader_model_3(), "the test shader is vs_3_0");
+    let program = VsProgram {
+        instructions: &parsed.instructions,
+        constants: *constants,
+        int_constants,
+        bool_constants: [false; crate::d3d9_shader::VS_BOOL_CONST_COUNT],
+        outputs: parsed.vertex_outputs(),
+        samplers: [None; PS_SAMPLER_COUNT],
+    };
+    run_vertex_shader(&program, &VsVertexInput { v: [[0.0; 4]; 16] })
+}
+
+/// The `const` opcode tokens the Shader Model 3.0 tests assemble by hand.
+const PS3_VERSION: u32 = 0xFFFF_0300;
+const VS3_VERSION: u32 = 0xFFFE_0300;
+const OP_DCL: u32 = 0x0000_001F;
+const OP_MOV: u32 = 0x0000_0001;
+const OP_ADD: u32 = 0x0000_0002;
+const OP_END: u32 = 0x0000_FFFF;
+
+/// A `TEMP` destination token (`r#`, write mask all).
+fn temp_dst(reg: u32) -> u32 {
+    0x000F_0000 | reg
+}
+
+/// A `TEMP` source token (`r#`, no swizzle).
+fn temp_src(reg: u32) -> u32 {
+    0x00E4_0000 | reg
+}
+
+/// A `CONST` source token (`c#`, no swizzle).
+fn const_src(reg: u32) -> u32 {
+    0x20E4_0000 | reg
+}
+
+/// A `CONST` source token with the `.x` swizzle (replicated).
+fn const_x(reg: u32) -> u32 {
+    0x2000_0000 | reg
+}
+
+/// A `TEMP` source token with the `.x` swizzle (replicated): swizzle bits 0
+/// select the x channel for every output component.
+fn temp_x(reg: u32) -> u32 {
+    reg
+}
+
+/// `dcl_<usage><index> v#`.
+fn dcl_input(reg: u32, usage: u32, usage_index: u32) -> [u32; 3] {
+    [
+        OP_DCL,
+        0x100F_0000 | reg,
+        usage | (usage_index << 16),
+    ]
+}
+
+/// `dcl_<usage><index> o#`.
+fn dcl_output(reg: u32, usage: u32, usage_index: u32) -> [u32; 3] {
+    [
+        OP_DCL,
+        0x600F_0000 | reg,
+        usage | (usage_index << 16),
+    ]
+}
+
+#[test]
+fn ps3_declared_inputs_fill_the_v_registers() {
+    // dcl_texcoord0 v0 / dcl_color0 v1 / add r0, v0, v1 / mov oC0, r0 / end
+    let mut bytecode = vec![PS3_VERSION];
+    bytecode.extend(dcl_input(0, 5, 0)); // D3DDECLUSAGE_TEXCOORD, index 0
+    bytecode.extend(dcl_input(1, 10, 0)); // D3DDECLUSAGE_COLOR, index 0
+    bytecode.extend([
+        OP_ADD,
+        temp_dst(0),
+        0x10E4_0000, // v0 source
+        0x10E4_0001, // v1 source
+        OP_MOV,
+        0x000F_0800, // oC0
+        temp_src(0),
+        OP_END,
+    ]);
+    let input = PsFragmentInput::new(
+        [0.5, 0.25, 0.0, 1.0], // the fragment's diffuse color
+        [0.0; 4],
+        [0.25, 0.5, 0.0, 1.0], // texture-coordinate set 0
+    );
+    let out = run_ps3(
+        &bytecode,
+        &[[0.0; 4]; PS_CONST_COUNT],
+        [None; PS_SAMPLER_COUNT],
+        &input,
+    )
+    .expect("no texkill");
+    assert_eq!(
+        out,
+        [0.75, 0.75, 0.0, 2.0],
+        "v0 = t0 and v1 = the diffuse color, per their declarations"
+    );
+}
+
+#[test]
+fn ps3_undeclared_input_reads_zero() {
+    // `mov oC0, v7` — v7 was never declared, so it reads (0,0,0,0).
+    let bytecode = vec![
+        PS3_VERSION,
+        OP_DCL,
+        0x100F_0000, // dcl_texcoord0 v0
+        0x0000_0005,
+        OP_MOV,
+        0x000F_0800, // oC0
+        0x10E4_0007, // v7
+        OP_END,
+    ];
+    let out = run_ps3(
+        &bytecode,
+        &[[0.0; 4]; PS_CONST_COUNT],
+        [None; PS_SAMPLER_COUNT],
+        &fragment_input(),
+    )
+    .expect("no texkill");
+    assert_eq!(out, [0.0; 4]);
+}
+
+#[test]
+fn ps3_vpos_and_vface_are_the_misc_fragment_inputs() {
+    // dcl vPos / dcl vFace / add r0, vPos, vFace / mov oC0, r0 / end
+    let bytecode = vec![
+        PS3_VERSION,
+        OP_DCL,
+        0x100F_1000, // vPos (MISCTYPE 0)
+        0x0000_0000,
+        OP_DCL,
+        0x100F_1001, // vFace (MISCTYPE 1)
+        0x0000_0000,
+        OP_ADD,
+        temp_dst(0),
+        0x10E4_1000, // vPos source
+        0x10E4_1001, // vFace source
+        OP_MOV,
+        0x000F_0800,
+        temp_src(0),
+        OP_END,
+    ];
+    let mut input = fragment_input();
+    input.pos = [4.0, 8.0, 0.5, 1.0];
+    input.face = -1.0;
+    let out = run_ps3(
+        &bytecode,
+        &[[0.0; 4]; PS_CONST_COUNT],
+        [None; PS_SAMPLER_COUNT],
+        &input,
+    )
+    .expect("no texkill");
+    assert_eq!(
+        out,
+        [3.0, 7.0, -0.5, 0.0],
+        "vPos is the device-space position and vFace the winding sign"
+    );
+}
+
+#[test]
+fn ps3_reaches_the_extended_temp_and_constant_files() {
+    // mov r31, c255 / add r30, r31, c254 / mov oC0, r30 / end
+    let bytecode = vec![
+        PS3_VERSION,
+        OP_MOV,
+        temp_dst(31),
+        const_src(255),
+        OP_ADD,
+        temp_dst(30),
+        temp_src(31),
+        const_src(254),
+        OP_MOV,
+        0x000F_0800,
+        temp_src(30),
+        OP_END,
+    ];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
+    constants[255] = [1.0, 2.0, 3.0, 4.0];
+    constants[254] = [0.5, 0.25, 0.0, -1.0];
+    let out = run_ps3(
+        &bytecode,
+        &constants,
+        [None; PS_SAMPLER_COUNT],
+        &fragment_input(),
+    )
+    .expect("no texkill");
+    assert_eq!(
+        out,
+        [1.5, 2.25, 3.0, 3.0],
+        "r31 and c255/c254 are inside the ps_3_0 files"
+    );
+}
+
+#[test]
+fn ps3_dsx_and_dsy_report_the_interpolant_gradients() {
+    // dcl_texcoord0 v0 / dsx r0, v0 / dsy r1, v0 / add r2, r0, r1 /
+    // mov oC0, r2 / end
+    let mut bytecode = vec![PS3_VERSION];
+    bytecode.extend(dcl_input(0, 5, 0));
+    bytecode.extend([
+        0x0000_005B, // dsx
+        temp_dst(0),
+        0x10E4_0000, // v0
+        0x0000_005C, // dsy
+        temp_dst(1),
+        0x10E4_0000, // v0
+        OP_ADD,
+        temp_dst(2),
+        temp_src(0),
+        temp_src(1),
+        OP_MOV,
+        0x000F_0800,
+        temp_src(2),
+        OP_END,
+    ]);
+    let mut input = fragment_input();
+    input.t0 = [0.25, 0.5, 0.0, 1.0];
+    input.gradients = super::PsGradients {
+        uv: [[0.5, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0]],
+        color: [[1.0; 4], [2.0; 4]],
+    };
+    let out = run_ps3(
+        &bytecode,
+        &[[0.0; 4]; PS_CONST_COUNT],
+        [None; PS_SAMPLER_COUNT],
+        &input,
+    )
+    .expect("no texkill");
+    assert_eq!(
+        out,
+        [0.5, 0.25, 0.0, 0.0],
+        "dsx adds the x gradient to the y gradient of t0"
+    );
+}
+
+#[test]
+fn ps3_dsx_of_a_computed_temp_reads_zero() {
+    // mov r0, v0 / dsx r1, r0 / mov oC0, r1: a temporary the shader computed
+    // has no tracked gradient (documented in `PsGradients`).
+    let mut bytecode = vec![PS3_VERSION];
+    bytecode.extend(dcl_input(0, 5, 0));
+    bytecode.extend([
+        OP_MOV,
+        temp_dst(0),
+        0x10E4_0000, // v0
+        0x0000_005B, // dsx
+        temp_dst(1),
+        temp_src(0),
+        OP_MOV,
+        0x000F_0800,
+        temp_src(1),
+        OP_END,
+    ]);
+    let mut input = fragment_input();
+    input.gradients = super::PsGradients {
+        uv: [[9.0; 4], [9.0; 4]],
+        ..super::PsGradients::default()
+    };
+    let out = run_ps3(
+        &bytecode,
+        &[[0.0; 4]; PS_CONST_COUNT],
+        [None; PS_SAMPLER_COUNT],
+        &input,
+    )
+    .expect("no texkill");
+    assert_eq!(out, [0.0; 4]);
+}
+
+#[test]
+fn ps3_texldl_samples_at_the_explicit_level() {
+    // dcl_texcoord0 v0 / dcl_2d s0 / texldl r0, v0, s0 / mov oC0, r0 / end
+    // The blue channel encodes the level: 1/255 on level 0, 2/255 on level 1.
+    let level0 = [0xFF00_0001_u32; 4 * 4];
+    let level1 = [0xFF00_0002_u32; 2 * 2];
+    let stage = super::TextureStage {
+        pixels: &level0,
+        width: 4,
+        height: 4,
+        addr_u: super::D3DTADDRESS_CLAMP,
+        addr_v: super::D3DTADDRESS_CLAMP,
+        mag_filter: super::D3DTEXF_POINT,
+        min_filter: super::D3DTEXF_POINT,
+        mip_filter: super::D3DTEXF_POINT,
+        mips: super::MipChain {
+            count: 2,
+            // `levels[0]` is the full-resolution image (the stage's own
+            // `pixels`); a mip level `n` lives at slot `n`.
+            levels: [
+                None,
+                Some(super::MipLevelView {
+                    width: 2,
+                    height: 2,
+                    pixels: &level1,
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        },
+        color_op: super::D3DTOP_SELECTARG1,
+        color_arg1: super::D3DTA_TEXTURE,
+        color_arg2: super::D3DTA_DIFFUSE,
+        alpha_op: super::D3DTOP_SELECTARG1,
+        alpha_arg1: super::D3DTA_TEXTURE,
+        alpha_arg2: super::D3DTA_DIFFUSE,
+    };
+    let mut bytecode = vec![PS3_VERSION];
+    bytecode.extend(dcl_input(0, 5, 0));
+    bytecode.extend([0x0002_001F, 0x200F_0800, 0x0000_0005]); // dcl_2d s0
+    bytecode.extend([
+        0x0000_005F, // texldl
+        temp_dst(0),
+        0x10E4_0000, // v0 (the coordinate; `.w` is the level of detail)
+        0x2000_0800, // s0
+        OP_MOV,
+        0x000F_0800,
+        temp_src(0),
+        OP_END,
+    ]);
+    let mut input = fragment_input();
+    input.t0 = [0.5, 0.5, 0.0, 0.0];
+    let level_zero = run_ps3(&bytecode, &[[0.0; 4]; PS_CONST_COUNT], [Some(&stage), None, None, None], &input)
+        .expect("no texkill");
+    assert!(
+        (level_zero[2] * 255.0 - 1.0).abs() < 0.51,
+        "level 0 is the full-resolution image: {level_zero:?}"
+    );
+    input.t0 = [0.5, 0.5, 0.0, 1.0];
+    let level_one = run_ps3(&bytecode, &[[0.0; 4]; PS_CONST_COUNT], [Some(&stage), None, None, None], &input)
+        .expect("no texkill");
+    assert!(
+        (level_one[2] * 255.0 - 2.0).abs() < 0.51,
+        "the coordinate's w selects level 1: {level_one:?}"
+    );
+}
+
+#[test]
+fn ps3_runs_if_comp_loop_rep_break_and_predication() {
+    // rep i0, c0 (2 iterations) { add r0, r0, c1 } ; c0.x = 2, c1 = 1.
+    // ifc eq(r0.x, c1) { mov r1, c2 } else { mov r1, c3 } — c2 = 99, c3 = 7.
+    // mov r2, c4 (5) ; loop i1, c5 (initial 0, 3 iterations, step 1) {
+    //   breakc ge(r2.x, c4) ; add r3, r3, c1 } ; the break always fires.
+    // add r4, r0, r1 ; add r4, r4, r2 ; add r4, r4, r3 ;
+    // setp ge p0, r0.x, c1 ; (p0) add r4, r4, c1 ; mov oC0, r4
+    let bytecode = vec![
+        PS3_VERSION,
+        0x0000_0026, // rep
+        0x7000_0000, // i0 (D3DSPR_CONSTINT 0)
+        const_x(0),  // c0.x = the repeat count
+        OP_ADD,
+        temp_dst(0),
+        temp_src(0),
+        const_src(1),
+        0x0000_0027, // endrep
+        0x0002_0029, // ifc, comparison EQ
+        temp_x(0),
+        const_x(1),
+        OP_MOV,
+        temp_dst(1),
+        const_src(2),
+        0x0000_002A, // else
+        OP_MOV,
+        temp_dst(1),
+        const_src(3),
+        0x0000_002B, // endif
+        OP_MOV,
+        temp_dst(2),
+        const_src(4),
+        0x0000_001B, // loop
+        0x7000_0001, // i1
+        0x70E4_0005, // i5 (the spec register; the ps file starts zeroed)
+        0x0003_002D, // breakc, comparison GE
+        temp_x(2),
+        const_x(4),
+        OP_ADD,
+        temp_dst(3),
+        temp_src(3),
+        const_src(1),
+        0x0000_001D, // endloop
+        OP_ADD,
+        temp_dst(4),
+        temp_src(0),
+        temp_src(1),
+        OP_ADD,
+        temp_dst(4),
+        temp_src(4),
+        temp_src(2),
+        OP_ADD,
+        temp_dst(4),
+        temp_src(4),
+        temp_src(3),
+        0x0003_005E, // setp, comparison GE
+        0x300F_1000, // p0 (write mask all)
+        temp_x(0),
+        const_x(1),
+        0x1000_0002, // (p0) add
+        0x3000_1000, // the predicate operand
+        temp_dst(4),
+        temp_src(4),
+        const_src(1),
+        OP_MOV,
+        0x000F_0800,
+        temp_src(4),
+        OP_END,
+    ];
+    let mut constants = [[0.0; 4]; PS_CONST_COUNT];
+    constants[0] = [2.0, 0.0, 0.0, 0.0]; // repeat count
+    constants[1] = [1.0, 1.0, 1.0, 1.0];
+    constants[2] = [99.0, 99.0, 99.0, 99.0];
+    constants[3] = [7.0, 7.0, 7.0, 7.0];
+    constants[4] = [5.0, 5.0, 5.0, 5.0];
+    constants[5] = [0.0, 3.0, 1.0, 0.0]; // loop spec (initial, count, step)
+    let out = run_ps3(
+        &bytecode,
+        &constants,
+        [None; PS_SAMPLER_COUNT],
+        &fragment_input(),
+    )
+    .expect("no texkill");
+    // r0 = 2 (two repeats), r1 = 7 (the else branch), r2 = 5, r3 = 0 (the loop
+    // body never ran: `breakc` fired on entry), r4 = 2+7+5+0 = 14, then the
+    // predicated add makes it 15.
+    assert_eq!(out, [15.0; 4]);
+}
+
+#[test]
+fn vs3_declared_outputs_and_extended_registers() {
+    // dcl_position o0 / dcl_color0 o2 / dcl_texcoord0 o5 /
+    // mov r31, c255 / loop aL, i15 { add r31, r31, c2 } / endloop /
+    // mov o0, r31 / mov o2, c0 / mov o5, c1 / end
+    let mut bytecode = vec![VS3_VERSION];
+    bytecode.extend(dcl_output(0, 0, 0)); // D3DDECLUSAGE_POSITION, index 0
+    bytecode.extend(dcl_output(2, 10, 0)); // D3DDECLUSAGE_COLOR, index 0
+    bytecode.extend(dcl_output(5, 5, 0)); // D3DDECLUSAGE_TEXCOORD, index 0
+    bytecode.extend([
+        OP_MOV,
+        temp_dst(31),
+        const_src(255),
+        0x0000_001B, // loop aL, i15 — the vs_3_0 loop counter is `aL`
+        0x7000_0800, // aL (D3DSPR_LOOP)
+        0x70E4_000F, // i15 (D3DSPR_CONSTINT 15)
+        OP_ADD,
+        temp_dst(31),
+        temp_src(31),
+        const_src(2),
+        0x0000_001D, // endloop
+        OP_MOV,
+        0x600F_0000, // o0
+        temp_src(31),
+        OP_MOV,
+        0x600F_0002, // o2
+        const_src(0),
+        OP_MOV,
+        0x600F_0005, // o5
+        const_src(1),
+        OP_END,
+    ]);
+    let mut constants = [[0.0; 4]; crate::d3d9_shader::VS_CONST_COUNT];
+    constants[255] = [1.0, 2.0, 3.0, 4.0];
+    constants[2] = [0.5, 0.5, 0.5, 0.5];
+    constants[0] = [1.0, 0.0, 0.0, 1.0];
+    constants[1] = [0.25, 0.75, 0.0, 1.0];
+    let mut int_constants = [[0; 4]; VS_INT_CONST_COUNT];
+    // `i15` = (initial, iteration count, step, unused).
+    int_constants[15] = [0, 2, 1, 0];
+    let out = run_vs3(&bytecode, &constants, int_constants);
+    assert_eq!(
+        out.pos,
+        [2.0, 3.0, 4.0, 5.0],
+        "o0 (dcl_position) is the clip position, after two loop iterations"
+    );
+    assert_eq!(
+        out.color, 0xFFFF_0000,
+        "o2 (dcl_color0) is the diffuse color: opaque red"
+    );
+    assert_eq!((out.u, out.v), (0.25, 0.75), "o5 (dcl_texcoord0) is the uv");
+}
+
+#[test]
+fn vs3_loop_counter_advances_the_al_register() {
+    // dcl_position o0 / mov o0, i15 ... a `loop aL, i15` writes the counter
+    // into `aL`, which the shader reads back.
+    let mut bytecode = vec![VS3_VERSION];
+    bytecode.extend(dcl_output(0, 0, 0));
+    bytecode.extend([
+        OP_MOV,
+        temp_dst(0),
+        0x70E4_000F, // i15 source (the spec)
+        0x0000_001B, // loop aL, i15
+        0x7000_0800,
+        0x70E4_000F,
+        0x0000_001D, // endloop (no body)
+        OP_MOV,
+        0x600F_0000, // o0
+        0x70E4_0000, // aL (the counter `aL` ended on)
+        OP_END,
+    ]);
+    let mut int_constants = [[0; 4]; VS_INT_CONST_COUNT];
+    // Start at 3, four iterations, step 2 → the final counter is 3 + 2·4 = 11.
+    int_constants[15] = [3, 4, 2, 0];
+    let out = run_vs3(
+        &bytecode,
+        &[[0.0; 4]; crate::d3d9_shader::VS_CONST_COUNT],
+        int_constants,
+    );
+    assert_eq!(
+        out.pos,
+        [11.0, 0.0, 0.0, 0.0],
+        "the loop advanced aL from 3 in steps of 2 across four iterations"
     );
 }

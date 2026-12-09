@@ -972,27 +972,28 @@ impl ReplayTargets {
         };
         let tex = captured_ffp_texture(&draw.stage_states, &draw.textures);
         let samplers = captured_ps_samplers(&draw.stage_states, &draw.textures);
-        let ps = draw.ps.as_ref().map(|(parsed, constants)| {
-            let mut sampler_refs: [Option<&TextureStage<'_>>; PS_SAMPLER_COUNT] =
-                [None; PS_SAMPLER_COUNT];
-            for (index, slot) in sampler_refs.iter_mut().enumerate() {
-                *slot = samplers.get(index).and_then(|s| s.as_ref());
-            }
-            PsProgram {
+        let mut sampler_refs: [Option<&TextureStage<'_>>; PS_SAMPLER_COUNT] =
+            [None; PS_SAMPLER_COUNT];
+        for (index, slot) in sampler_refs.iter_mut().enumerate() {
+            *slot = samplers.get(index).and_then(|s| s.as_ref());
+        }
+        let ps = draw.ps.as_ref().map(|(parsed, constants)| PsProgram {
+            instructions: &parsed.instructions,
+            constants: *constants,
+            samplers: sampler_refs,
+            inputs: parsed.pixel_inputs(),
+        });
+        // The vertex stage's `texldl` reads the same four sampler stages.
+        let vs = draw.vs.as_ref().map(
+            |(parsed, constants, int_constants, bool_constants)| VsProgram {
                 instructions: &parsed.instructions,
                 constants: *constants,
+                int_constants: *int_constants,
+                bool_constants: *bool_constants,
+                outputs: parsed.vertex_outputs(),
                 samplers: sampler_refs,
-            }
-        });
-        let vs =
-            draw.vs.as_ref().map(
-                |(parsed, constants, int_constants, bool_constants)| VsProgram {
-                    instructions: &parsed.instructions,
-                    constants: *constants,
-                    int_constants: *int_constants,
-                    bool_constants: *bool_constants,
-                },
-            );
+            },
+        );
         let indices = draw
             .indices
             .as_ref()

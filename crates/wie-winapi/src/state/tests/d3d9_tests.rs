@@ -28,29 +28,119 @@ fn test_d3d9_caps_declare_pixel_shader_pipeline() {
             .expect("read caps field");
         u32::from_le_bytes(bytes)
     };
-    // Caps honesty: the ps_2_0 interpreter AND the vs_2_0 vertex stage are
-    // implemented, so the caps report D3DPS_VERSION(2,0) and D3DVS_VERSION
-    // (2,0) (0xFFFE0200 — the vs version tag is 0xFFFE0000, not the ps tag's
-    // 0xFFFF0000), PixelShader1xMaxValue 1.0, and the vs_2_0 constant file.
+    // Caps honesty: the ps_3_0 interpreter AND the vs_3_0 vertex stage are
+    // implemented, so the caps report D3DPS_VERSION(3,0) and D3DVS_VERSION
+    // (3,0) (0xFFFE0300 — the vs version tag is 0xFFFE0000, not the ps tag's
+    // 0xFFFF0000), PixelShader1xMaxValue 1.0, and the vs_3_0 constant file.
     assert_eq!(
         read_u32_at(196),
-        0xFFFE_0200,
-        "VertexShaderVersion must be D3DVS_VERSION(2,0)"
+        0xFFFE_0300,
+        "VertexShaderVersion must be D3DVS_VERSION(3,0)"
     );
     assert_eq!(
         read_u32_at(200),
         256,
-        "MaxVertexShaderConst must be 256 (vs_2_0 constant file)"
+        "MaxVertexShaderConst must be 256 (vs_3_0 constant file)"
     );
     assert_eq!(
         read_u32_at(204),
-        0xFFFF_0200,
-        "PixelShaderVersion must be D3DPS_VERSION(2,0)"
+        0xFFFF_0300,
+        "PixelShaderVersion must be D3DPS_VERSION(3,0)"
     );
     assert_eq!(
         read_u32_at(208),
         1.0_f32.to_bits(),
         "PixelShader1xMaxValue must be 1.0"
+    );
+    // The Shader Model 3.0 caps block: D3DVSHADERCAPS2_0 at 248 and
+    // D3DPSHADERCAPS2_0 at 264, then the two instruction-slot limits.
+    assert_eq!(read_u32_at(248), 1, "VS20Caps.Caps must claim predication");
+    assert_eq!(read_u32_at(252), 24, "VS20Caps.DynamicFlowControlDepth");
+    assert_eq!(read_u32_at(256), 32, "VS20Caps.NumTemps must be r0..r31");
+    assert_eq!(read_u32_at(260), 1, "VS20Caps.StaticFlowControlDepth");
+    assert_eq!(
+        read_u32_at(264),
+        0x1F,
+        "PS20Caps.Caps must claim swizzles, gradients and predication"
+    );
+    assert_eq!(read_u32_at(268), 24, "PS20Caps.DynamicFlowControlDepth");
+    assert_eq!(read_u32_at(272), 32, "PS20Caps.NumTemps must be r0..r31");
+    assert_eq!(read_u32_at(276), 4, "PS20Caps.StaticFlowControlDepth");
+    assert_eq!(read_u32_at(280), 512, "PS20Caps.NumInstructionSlots");
+    assert_eq!(
+        read_u32_at(296),
+        512,
+        "MaxVertexShader30InstructionSlots"
+    );
+    assert_eq!(read_u32_at(300), 512, "MaxPixelShader30InstructionSlots");
+}
+
+/// `IDirect3DDevice9::GetDeviceCaps` (vtable slot 20) must report the same
+/// `D3DCAPS9` the `IDirect3D9` surface does — a game that asks the device (the
+/// common path after `CreateDevice`) must see the Shader Model 3.0 levels.
+#[test]
+fn test_d3d9_device_caps_match_the_direct3d9_caps() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let caps_va = 0x6000_u64;
+    let device_caps_va = 0x6800_u64;
+    // IDirect3D9::GetDeviceCaps(this, adapter=0, HAL, pCaps).
+    write_regs(&mut engine, 1, 0, 1, caps_va, 0);
+    assert_return_value!(
+        d3d9::handle_get_device_caps(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+    // IDirect3DDevice9::GetDeviceCaps(this, pCaps).
+    write_regs(&mut engine, 1, device_caps_va, 0, 0, 0);
+    assert_return_value!(
+        d3d9::handle_device_get_device_caps(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+    let mut read_u32_at = |address: u64| -> u32 {
+        let mut bytes = [0_u8; 4];
+        engine.mem_read(address, &mut bytes).expect("read caps field");
+        u32::from_le_bytes(bytes)
+    };
+    // Every field matches: the two handlers share one `write_device_caps`.
+    for offset in (0..304).step_by(4) {
+        assert_eq!(
+            read_u32_at(caps_va + offset),
+            read_u32_at(device_caps_va + offset),
+            "D3DCAPS9 field at byte {offset} differs between the two handlers"
+        );
+    }
+    assert_eq!(
+        read_u32_at(device_caps_va + 196),
+        0xFFFE_0300,
+        "the device surface must report D3DVS_VERSION(3,0)"
+    );
+    assert_eq!(
+        read_u32_at(device_caps_va + 204),
+        0xFFFF_0300,
+        "the device surface must report D3DPS_VERSION(3,0)"
+    );
+    assert_eq!(
+        read_u32_at(device_caps_va + 300),
+        512,
+        "MaxPixelShader30InstructionSlots must reach the device surface"
+    );
+    // A NULL pCaps is E_INVALIDARG territory: the handler must not write.
+    write_regs(&mut engine, 1, 0, 0, 0, 0);
+    assert_return_value!(
+        d3d9::handle_device_get_device_caps(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0x8876_086c // D3DERR_INVALIDCALL
     );
 }
 

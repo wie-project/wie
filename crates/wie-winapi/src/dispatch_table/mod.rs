@@ -34,7 +34,7 @@ use anyhow::{Result, bail};
 /// is lower. Deriving from the final variant keeps the
 /// alias correct by construction: appending a variant with a higher
 /// discriminant updates this constant with it.
-pub const WINAPI_ID_COUNT: usize = WinApiId::User32Createdialogindirectparamw.to_u16() as usize + 1;
+pub const WINAPI_ID_COUNT: usize = WinApiId::D3d9Idirect3ddevice9Getdevicecaps.to_u16() as usize + 1;
 
 impl WinApiId {
     /// Discriminant as `u16` (`#[repr(u16)]`).
@@ -550,10 +550,10 @@ mod tests {
     /// append/renumber/backfill shows up as a test diff.
     #[test]
     fn count_is_pinned_to_enum() {
-        let last_plus_one = usize::from(WinApiId::User32Createdialogindirectparamw.to_u16()) + 1;
+        let last_plus_one = usize::from(WinApiId::D3d9Idirect3ddevice9Getdevicecaps.to_u16()) + 1;
         assert_eq!(WINAPI_ID_COUNT, last_plus_one);
-        assert_eq!(WINAPI_ID_COUNT, 516);
-        assert_eq!(WinApiId::COUNT, 484); // 484 variants, thirty-two discriminant holes
+        assert_eq!(WINAPI_ID_COUNT, 517);
+        assert_eq!(WinApiId::COUNT, 485); // 485 variants, thirty-two discriminant holes
     }
 
     /// Every discriminant is either a round-trippable variant (its `to_u16`
@@ -581,7 +581,7 @@ mod tests {
         }
         // The final variant is exactly the highest discriminant.
         let last = u16::try_from(WINAPI_ID_COUNT - 1).expect("count fits u16");
-        assert_eq!(WinApiId::User32Createdialogindirectparamw.to_u16(), last);
+        assert_eq!(WinApiId::D3d9Idirect3ddevice9Getdevicecaps.to_u16(), last);
     }
 
     /// Coverage: every variant resolves to a name row (id → export), and every

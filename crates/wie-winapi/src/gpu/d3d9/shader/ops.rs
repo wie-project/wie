@@ -107,6 +107,13 @@ impl Translator<'_> {
         {
             return Ok(None);
         }
+        // `dsx`/`dsy` are fragment-only: a vertex-stage shader that carried
+        // them would be invalid bytecode, so nothing is emitted for it.
+        if self.parsed.kind == ShaderKind::Vertex
+            && matches!(instr.op, PsOp::Dsx | PsOp::Dsy)
+        {
+            return Ok(None);
+        }
         let value = match instr.op {
             // ── the arithmetic core (identical in both stages) ─────────────
             PsOp::Mov => s0.to_string(),
@@ -171,7 +178,13 @@ impl Translator<'_> {
                 let compare = super::compare_vector(s0, s1, instr.control);
                 format!("select(vec4<f32>(0.0), vec4<f32>(1.0), {compare})")
             }
-            PsOp::Tex | PsOp::TexLdP | PsOp::TexLdB => self.sample_expr(instr, s0),
+            PsOp::Tex | PsOp::TexLdP | PsOp::TexLdB | PsOp::TexLdL => {
+                self.sample_expr(instr, s0)
+            }
+            // `dsx`/`dsy` are the hardware derivatives; for an interpolated
+            // register the CPU reference's affine gradient is the same value.
+            PsOp::Dsx => format!("dpdx({s0})"),
+            PsOp::Dsy => format!("dpdy({s0})"),
             PsOp::Nop
             | PsOp::Def
             | PsOp::DefB
@@ -250,16 +263,25 @@ impl Translator<'_> {
             // An unbound or unaddressable sampler reads transparent black.
             return ZERO.to_string();
         };
-        let uv = match instr.op {
+        let (uv, lod) = match instr.op {
             // `texldp` divides both coordinates by `.w`.
-            PsOp::TexLdP => format!(
-                "vec2<f32>(({coordinates}).x / ({coordinates}).w, \
-                 ({coordinates}).y / ({coordinates}).w)"
+            PsOp::TexLdP => (
+                format!(
+                    "vec2<f32>(({coordinates}).x / ({coordinates}).w, \
+                     ({coordinates}).y / ({coordinates}).w)"
+                ),
+                "0.0".to_string(),
+            ),
+            // `texldl` takes the coordinate's `.w` as the explicit level of
+            // detail — the level the CPU sampler is handed.
+            PsOp::TexLdL => (
+                format!("({coordinates}).xy"),
+                format!("({coordinates}).w"),
             ),
             // `texldb`'s `.w` bias is a documented no-op on the CPU sampler.
-            _ => format!("({coordinates}).xy"),
+            _ => (format!("({coordinates}).xy"), "0.0".to_string()),
         };
-        format!("textureSampleLevel(t{slot}, s{slot}, {uv}, 0.0)")
+        format!("textureSampleLevel(t{slot}, s{slot}, {uv}, {lod})")
     }
 }
 

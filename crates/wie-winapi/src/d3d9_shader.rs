@@ -1,8 +1,12 @@
 //! D3D9 shader bytecode tokenizer + parsed shader model.
 //!
-//! Parses the ps_2_0 / vs_2_0 DWORD token stream at `Create*Shader` time into a
-//! typed instruction list the pixel-shader interpreter (`d3d9_render.rs`)
-//! executes. Token masks and opcode values are the D3D9 ABI: every constant
+//! Parses the `ps_2_x` / `vs_2_x` / `ps_3_0` / `vs_3_0` DWORD token stream at
+//! `Create*Shader` time into a typed instruction list the interpreters
+//! (`d3d9_render/{ps,vs}.rs`) execute and the GPU translator
+//! (`gpu::d3d9::shader`) emits from. Shader Model 3.0 adds the `dcl` semantic
+//! token, the numbered output file `o0..o11`, `vPos`/`vFace`, `texldl` and
+//! `dsx`/`dsy`; the model major version therefore rides every walk
+//! ([`instruction_payload_len`]). Token masks and opcode values are the D3D9 ABI: every constant
 //! below is transcribed from the Windows SDK `d3d9shader.h` /
 //! `d3d9types.h` definitions (verified against the mingw-w64 shipped copies of
 //! `d3d9.h` / `d3d9types.h` on this machine), which is also the format Wine's
@@ -37,6 +41,21 @@ use anyhow::{Context, Result};
 const D3DPS_VERSION_TAG: u32 = 0xFFFF_0000;
 /// Version-tag for vertex shaders (`D3DVS_VERSION` tag bits).
 const D3DVS_VERSION_TAG: u32 = 0xFFFE_0000;
+
+/// `D3DPS_VERSION(2, 0)` — the pixel-shader 2.0 version token.
+pub const D3DPS_VERSION_2_0: u32 = 0xFFFF_0200;
+/// `D3DPS_VERSION(3, 0)` — the pixel-shader 3.0 version token.
+pub const D3DPS_VERSION_3_0: u32 = 0xFFFF_0300;
+/// `D3DVS_VERSION(2, 0)` — the vertex-shader 2.0 version token.
+pub const D3DVS_VERSION_2_0: u32 = 0xFFFE_0200;
+/// `D3DVS_VERSION(3, 0)` — the vertex-shader 3.0 version token.
+pub const D3DVS_VERSION_3_0: u32 = 0xFFFE_0300;
+
+/// The `dcl` instruction's declaration token: usage in bits 0-4.
+const DECL_USAGE_MASK: u32 = 0x0000_001F;
+/// The declaration token's usage index in bits 16-19.
+const DECL_USAGEINDEX_SHIFT: u32 = 16;
+const DECL_USAGEINDEX_MASK: u32 = 0x0000_000F;
 
 /// Opcode field of an instruction token (`token & 0xFFFF`).
 pub const OPCODE_FIELD_MASK: u32 = 0x0000_FFFF;
@@ -134,6 +153,31 @@ pub const D3DSPR_TEMPFLOAT16: u8 = 16;
 pub const D3DSPR_MISCTYPE: u8 = 17;
 pub const D3DSPR_LABEL: u8 = 18;
 pub const D3DSPR_PREDICATE: u8 = 19;
+
+/// `D3DDECLUSAGE_*` — the declaration semantics a `dcl` carries in Shader Model
+/// 3.0 (from d3d9types.h; the same `D3DDECLUSAGE` enum the vertex declaration
+/// uses).
+pub const D3DDECLUSAGE_POSITION: u8 = 0;
+pub const D3DDECLUSAGE_BLENDWEIGHT: u8 = 1;
+pub const D3DDECLUSAGE_BLENDINDICES: u8 = 2;
+pub const D3DDECLUSAGE_NORMAL: u8 = 3;
+pub const D3DDECLUSAGE_PSIZE: u8 = 4;
+pub const D3DDECLUSAGE_TEXCOORD: u8 = 5;
+pub const D3DDECLUSAGE_TANGENT: u8 = 6;
+pub const D3DDECLUSAGE_BINORMAL: u8 = 7;
+pub const D3DDECLUSAGE_TESSFACTOR: u8 = 8;
+pub const D3DDECLUSAGE_POSITIONT: u8 = 9;
+pub const D3DDECLUSAGE_COLOR: u8 = 10;
+pub const D3DDECLUSAGE_FOG: u8 = 11;
+pub const D3DDECLUSAGE_DEPTH: u8 = 12;
+pub const D3DDECLUSAGE_SAMPLE: u8 = 13;
+
+/// The `vPos` register number in the `D3DSPR_MISCTYPE` file (`dcl vPos`, a
+/// `ps_3_0` fragment input: the pixel centre in device coordinates).
+pub const MISC_VPOS: u16 = 0;
+/// The `vFace` register number in the `D3DSPR_MISCTYPE` file (`dcl vFace`: +1
+/// for a front-facing fragment, -1 for a back-facing one).
+pub const MISC_VFACE: u16 = 1;
 
 /// `D3DSHADER_INSTRUCTION_OPCODE_TYPE` values (`D3DSIO_*`).
 ///
@@ -245,21 +289,33 @@ pub const D3DSP_WRITEMASK_3: u8 = 0x8;
 
 /// Bound on the number of DWORD tokens one shader may contain.
 ///
-/// ps_2_0 caps instruction counts in the dozens; 4096 is a generous ceiling
-/// that still bounds guest memory reads from a hostile/looping bytecode.
-pub const MAX_SHADER_TOKENS: usize = 4096;
+/// ps_2_0 caps instruction counts in the dozens and ps_3_0 at 512 slots (each
+/// slot at most 7 tokens), so 8192 keeps every legal shader inside the walk
+/// while still bounding guest memory reads from a hostile/looping bytecode.
+pub const MAX_SHADER_TOKENS: usize = 8192;
 
-/// ps_2_0 register-file sizes (the interpreter's contract).
-pub const PS_TEMP_COUNT: usize = 12;
-pub const PS_CONST_COUNT: usize = 32;
-pub const PS_INPUT_COUNT: usize = 2;
+/// ps_3_0 temporary registers `r0..r31` (`D3DPS20_MAX_NUMTEMPS`). ps_2_0 uses
+/// the first twelve; the file is one array either way.
+pub const PS_TEMP_COUNT: usize = 32;
+/// ps_3_0 constant registers `c0..c255` (the caps' `MaxPixelShaderConst` is
+/// 224 for a real ps_3_0 part; the file is sized for the vs_3_0 count too).
+pub const PS_CONST_COUNT: usize = 256;
+/// ps_3_0 input registers `v0..v15` (ps_2_0 declares only `v0`/`v1`).
+pub const PS_INPUT_COUNT: usize = 16;
+/// `s0..s3` — the sampler registers the device binds a texture to.
 pub const PS_SAMPLER_COUNT: usize = 4;
-/// vs_2_0 constant-register file size (`MaxVertexShaderConst`).
+/// ps_3_0 texture-coordinate registers `t0..t7`.
+pub const PS_TEXCOORD_COUNT: usize = 8;
+/// ps_3_0 color outputs `oC0..oC15` (`NumSimultaneousRTs` = 4; the extra slots
+/// store and the first feeds the single render target).
+pub const PS_COLOROUT_COUNT: usize = 16;
+/// vs_3_0 constant-register file size (`MaxVertexShaderConst`).
 pub const VS_CONST_COUNT: usize = 256;
-/// vs_2_0 boolean constant-register file size (`b0..b15`).
+/// Boolean constant-register file size (`b0..b15` for both vs_2_0 and vs_3_0).
 pub const VS_BOOL_CONST_COUNT: usize = 16;
-/// vs_2_0 integer/loop-register file size (`i0..i3`).
-pub const VS_INT_CONST_COUNT: usize = 4;
+/// vs_3_0 integer constant-register file size (`i0..i15`; vs_2_0 declares
+/// `i0..i3`). The `aL` loop counter shares the file's first slot.
+pub const VS_INT_CONST_COUNT: usize = 16;
 
 /// Which programmable stage a shader targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,7 +373,7 @@ pub enum RegType {
     /// `cN` — constant register file.
     Const,
     /// `tN` — texture-coordinate register file (pixel shaders) / the `a0`
-    /// address register (vertex shaders; written by `mova`, which is L5).
+    /// address register (vertex shaders; written by `mova`).
     Texture,
     /// `oC0` — color output register (pixel shader destination).
     ColorOut,
@@ -327,20 +383,94 @@ pub enum RegType {
     RastOut,
     /// `oD0`/`oD1` — vertex color output registers.
     AttrOut,
-    /// `oT0..oT7` — vertex texture-coordinate output registers.
+    /// `oT0..oT7` in vs_2_0; the numbered output file `o0..o11` in vs_3_0 (both
+    /// are `D3DSPR_OUTPUT`, value 6 — the shader model decides the meaning).
     TexcrdOut,
-    /// `bN` — boolean constant registers (vertex shaders).
+    /// `bN` — boolean constant registers.
     ConstBool,
-    /// `iN` — integer loop registers (vertex shaders; the loop ops are L5).
+    /// `iN` — integer constant registers (`D3DSPR_CONSTINT`), int4 per register.
+    /// Also the `loop`/`rep` counters and the `aL` loop register.
     Loop,
+    /// `aL` — the loop counter register (`D3DSPR_LOOP`, value 15). Shares the
+    /// integer file's slot 0: the counter the `loop` instruction advances.
+    AddrLoop,
     /// `sN` — sampler register file (texld sources).
     Sampler,
     /// `l#` — label register (call/callnz targets; vertex shaders).
     Label,
     /// `p0` — the predicate register (setp destinations, predication sources).
     Predicate,
+    /// `vPos` / `vFace` — the `ps_3_0` miscellaneous fragment inputs
+    /// (`D3DSPR_MISCTYPE`, values [`MISC_VPOS`] / [`MISC_VFACE`]).
+    Misc,
     /// Unmodeled register file (raw value preserved).
     Other(u8),
+}
+
+/// One `dcl` declaration's semantic: the `D3DDECLUSAGE` usage and its index
+/// (`dcl_texcoord2` is usage `TEXCOORD`, index 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Semantic {
+    /// `D3DDECLUSAGE_*`.
+    pub usage: u8,
+    /// The usage index (0..15).
+    pub usage_index: u8,
+}
+
+/// One register declaration from a `dcl` instruction.
+///
+/// Shader Model 3.0 declarations carry the semantic in a second token
+/// (`dcl_texcoord0 v0`, `dcl_position o0`); a shader-model-2 declaration has no
+/// semantic and the field is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Declaration {
+    /// The declared register file.
+    pub reg_type: RegType,
+    /// The register number within the file.
+    pub reg_num: u16,
+    /// The declaration's semantic (`Some` for a Shader Model 3.0 `dcl`).
+    pub semantic: Option<Semantic>,
+    /// The texture type (`D3DSTT_*`) of a sampler declaration.
+    pub tex_type: Option<u32>,
+}
+
+/// The interpolated inputs a `ps_3_0` shader declares.
+///
+/// Each `v#` register that the shader declared with `dcl_<usage><index>` names
+/// the interpolant the rasterizer feeds it; a register the shader never
+/// declared reads zero, exactly as an undeclared input register does on a real
+/// device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PsInputs {
+    /// Per `v#` register, the declared semantic (`None` = never declared).
+    pub semantics: [Option<Semantic>; PS_INPUT_COUNT],
+    /// Whether the shader declared `dcl vPos` (an undeclared misc register is
+    /// not readable — D3D9 requires the declaration).
+    pub v_pos: bool,
+    /// Whether the shader declared `dcl vFace`.
+    pub v_face: bool,
+}
+
+impl PsInputs {
+    /// The semantic `v#` was declared with, or `None`.
+    #[must_use]
+    pub fn semantic(&self, index: usize) -> Option<Semantic> {
+        self.semantics.get(index).copied().flatten()
+    }
+}
+
+/// The `o#` register each pipeline channel of a `vs_3_0` shader comes from.
+///
+/// A vs_2_0 shader uses the dedicated `oPos`/`oD0`/`oT0` registers instead, so
+/// the fields are `None` there and the interpreter reads those files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VsOutputs {
+    /// `dcl_position o#` — the clip-space position output.
+    pub position: Option<u16>,
+    /// `dcl_color0 o#` — the diffuse color output.
+    pub color: Option<u16>,
+    /// `dcl_texcoord0 o#` — texture-coordinate set 0.
+    pub texcoord: Option<u16>,
 }
 
 /// One decoded shader operand (register + modifiers).
@@ -495,6 +625,14 @@ pub enum PsOp {
     /// `texld dst, tN, sM` with the bias control (texldb — mip bias; no-op on
     /// the single-level point sampler, documented).
     TexLdB,
+    /// `texldl dst, s0, s1` — sample with an explicit level of detail: the
+    /// coordinate's `w` component selects the mip level. The vertex-stage form
+    /// of texture sampling (`ps_3_0` uses it for explicit-LOD fetches).
+    TexLdL,
+    /// `dsx dst, s0` — the screen-space derivative of `s0` along x.
+    Dsx,
+    /// `dsy dst, s0` — the screen-space derivative of `s0` along y.
+    Dsy,
     /// Structurally valid but not executable (not yet implemented).
     Unsupported(u32),
 }
@@ -527,8 +665,13 @@ pub struct ParsedShader {
     pub kind: ShaderKind,
     /// Raw version token (`D3DPS_VERSION`/`D3DVS_VERSION` value).
     pub version: u32,
+    /// Shader model major version (2 for `ps_2_x`/`vs_2_x`, 3 for
+    /// `ps_3_0`/`vs_3_0`). The minor version rides [`Self::version`].
+    pub major: u32,
     /// Instructions in token order (includes the `end` terminator).
     pub instructions: Vec<PsInstruction>,
+    /// `dcl` register declarations in token order.
+    pub declarations: Vec<Declaration>,
     /// `def cN, …` constants in declaration order.
     pub constants: Vec<(u32, [f32; 4])>,
     /// `defb bN, bool` constants in declaration order.
@@ -545,31 +688,102 @@ impl ParsedShader {
     /// `SGN`, `ABS`, `NRM`, `SINCOS`, `DP2ADD`, `MOVA`), ALL flow control
     /// (`IF`/`IFC`/`ELSE`/`ENDIF`, `LOOP`/`ENDLOOP`, `REP`/`ENDREP`,
     /// `BREAK`/`BREAKC`/`BREAKP`, `CALL`/`CALLNZ`/`LABEL`/`RET`, `SETP`,
-    /// predication), the `DEFB`/`DEFI` constant definitions, and the ps_2_a/b
-    /// texld forms (`TEXLDP`/`TEXLDB`). Everything else parses but is
-    /// rejected at `Create*Shader` with `D3DERR_INVALIDCALL`.
+    /// predication), the `DEFB`/`DEFI` constant definitions, the ps_2_a/b
+    /// texld forms (`TEXLDP`/`TEXLDB`), and the Shader Model 3.0 additions
+    /// (`TEXLDL`, `DSX`/`DSY`, the `dcl_<semantic>` declarations, `vPos` /
+    /// `vFace`). Everything else parses but is rejected at `Create*Shader` with
+    /// `D3DERR_INVALIDCALL`.
     #[must_use]
     pub fn is_fully_executable(&self) -> bool {
         self.instructions
             .iter()
             .all(|instr| !matches!(instr.op, PsOp::Unsupported(_)))
     }
+
+    /// Whether this is a Shader Model 3.0 shader (`ps_3_0` / `vs_3_0`).
+    #[must_use]
+    pub fn is_shader_model_3(&self) -> bool {
+        self.major >= 3
+    }
+
+    /// The declaration for one register (the first one that matches).
+    #[must_use]
+    pub fn declaration(&self, reg_type: RegType, reg_num: u16) -> Option<&Declaration> {
+        self.declarations
+            .iter()
+            .find(|decl| decl.reg_type == reg_type && decl.reg_num == reg_num)
+    }
+
+    /// The interpolated `v#` inputs this `ps_3_0` shader declared.
+    ///
+    /// A shader-model-2 pixel shader declares only `tN` registers, so every
+    /// entry is `None` and the interpreter falls back to its `v0`/`v1` mapping.
+    #[must_use]
+    pub fn pixel_inputs(&self) -> PsInputs {
+        let mut inputs = PsInputs::default();
+        for decl in &self.declarations {
+            match decl.reg_type {
+                RegType::Input => {
+                    let Some(slot) = inputs.semantics.get_mut(usize::from(decl.reg_num)) else {
+                        continue;
+                    };
+                    // A register declared twice keeps its first semantic: the
+                    // bytecode a compiler emits declares each register once.
+                    if slot.is_none() {
+                        *slot = decl.semantic;
+                    }
+                }
+                RegType::Misc => match decl.reg_num {
+                    MISC_VPOS => inputs.v_pos = true,
+                    MISC_VFACE => inputs.v_face = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        inputs
+    }
+
+    /// The `o#` register each pipeline channel of a `vs_3_0` shader writes.
+    #[must_use]
+    pub fn vertex_outputs(&self) -> VsOutputs {
+        let mut outputs = VsOutputs::default();
+        for decl in &self.declarations {
+            // Only the numbered `o#` file carries a semantic; `oPos`/`oD0`/
+            // `oT0` (vs_2_0) are separate register files with a fixed meaning.
+            if decl.reg_type != RegType::TexcrdOut {
+                continue;
+            }
+            let Some(semantic) = decl.semantic else {
+                continue;
+            };
+            match (semantic.usage, semantic.usage_index) {
+                (D3DDECLUSAGE_POSITION, 0) => outputs.position = Some(decl.reg_num),
+                (D3DDECLUSAGE_COLOR, 0) => outputs.color = Some(decl.reg_num),
+                (D3DDECLUSAGE_TEXCOORD, 0) => outputs.texcoord = Some(decl.reg_num),
+                _ => {}
+            }
+        }
+        outputs
+    }
 }
 
-/// Decode the version token; `None` for a non-shader-2 token.
+/// Decode the version token; `None` for a shader model this engine does not
+/// implement.
 ///
 /// Accepts the ps_2_x family for pixel shaders (`D3DPS_VERSION(2, n)` with
-/// `n` in 0..=2 or 0xFE — ps_2_0 / ps_2_a / ps_2_b / ps_2_sw) and the vs_2_x
-/// family for vertex shaders (`D3DVS_VERSION(2, 0/1)`).
+/// `n` in 0..=2 or 0xFE — ps_2_0 / ps_2_a / ps_2_b / ps_2_sw), the vs_2_x
+/// family for vertex shaders (`D3DVS_VERSION(2, 0/1)`), and Shader Model 3.0
+/// (`ps_3_0` / `vs_3_0`).
 pub fn decode_shader_version(token: u32) -> Option<(ShaderKind, u32, u32)> {
     let tag = token & 0xFFFF_0000;
     let major = (token >> 8) & 0xFF;
     let minor = token & 0xFF;
     match tag {
-        D3DPS_VERSION_TAG if major == 2 && matches!(minor, 0..=2 | 0xFE) => {
+        D3DPS_VERSION_TAG if (major == 2 && matches!(minor, 0..=2 | 0xFE)) || (major == 3 && minor == 0) => {
             Some((ShaderKind::Pixel, major, minor))
         }
-        D3DVS_VERSION_TAG if major == 2 && matches!(minor, 0..=1) => {
+        D3DVS_VERSION_TAG if (major == 2 && matches!(minor, 0..=1)) || (major == 3 && minor == 0) => {
             Some((ShaderKind::Vertex, major, minor))
         }
         _ => None,
@@ -596,16 +810,29 @@ fn parse_operand(token: u32) -> Operand {
         D3DSPR_COLOROUT => RegType::ColorOut,
         D3DSPR_DEPTHOUT => RegType::DepthOut,
         D3DSPR_CONSTBOOL => RegType::ConstBool,
-        D3DSPR_LOOP => RegType::Loop,
+        D3DSPR_CONSTINT => RegType::Loop,
+        D3DSPR_LOOP => RegType::AddrLoop,
         D3DSPR_SAMPLER => RegType::Sampler,
         D3DSPR_LABEL => RegType::Label,
         D3DSPR_PREDICATE => RegType::Predicate,
+        D3DSPR_MISCTYPE => RegType::Misc,
+        // `D3DSPR_CONST2/3/4` are the constant registers past `c2047`: the
+        // token's 11-bit register number is relative to that bank.
+        D3DSPR_CONST2 | D3DSPR_CONST3 | D3DSPR_CONST4 => RegType::Const,
         other => RegType::Other(other),
     };
     // Register number: D3DSP_REGNUM_MASK (bits 0-10). For register files with
     // a nonzero type the top regtype bits sit in 8-10, so common files (temp,
-    // const ≤ 31, sampler ≤ 15) only ever use bits 0-7.
-    let reg_num = u16::try_from(token & D3DSP_REGNUM_MASK).unwrap_or(0);
+    // const ≤ 31, sampler ≤ 15) only ever use bits 0-7. `c2048`-and-above
+    // tokens name their bank in the register type, so the offset is added here.
+    let bank_offset: u32 = match reg_type_raw {
+        D3DSPR_CONST2 => 2048,
+        D3DSPR_CONST3 => 4096,
+        D3DSPR_CONST4 => 6144,
+        _ => 0,
+    };
+    let reg_num =
+        u16::try_from((token & D3DSP_REGNUM_MASK).wrapping_add(bank_offset)).unwrap_or(0);
     let relative = token & RELATIVE_ADDRESSING_MASK != 0;
     let src_mod = u8::try_from((token & D3DSP_SRCMOD_MASK) >> D3DSP_SRCMOD_SHIFT).unwrap_or(0);
     let dst_mod = u8::try_from((token & D3DSP_DSTMOD_MASK) >> D3DSP_DSTMOD_SHIFT).unwrap_or(0);
@@ -635,26 +862,34 @@ fn parse_operand(token: u32) -> Operand {
 /// unknown opcode. The counts are derived from the ps_2_0 / vs_2_0 operand
 /// counts (`texld` has 3 operands in ps_2_0: dst + texture-coordinate +
 /// sampler; `def` carries an operand + 4 float DWORDs).
+///
+/// `major` is the shader model major version, because `dcl` grew a second
+/// token (the declaration's semantic) in Shader Model 3.0. `texldl` names its
+/// destination and two sources in both models (`texldl dst, s0, s1`, the level
+/// of detail riding the coordinate's `w`).
 #[must_use]
-pub fn instruction_payload_len(opcode: u32) -> Option<usize> {
+pub fn instruction_payload_len(opcode: u32, major: u32) -> Option<usize> {
     match opcode {
         D3DSIO_NOP | D3DSIO_RET | D3DSIO_END | D3DSIO_PHASE | D3DSIO_ELSE | D3DSIO_ENDIF
         | D3DSIO_BREAK | D3DSIO_ENDLOOP | D3DSIO_ENDREP => Some(0),
         D3DSIO_DEF => Some(5), // operand + 4 constant DWORDs
-        D3DSIO_DCL | D3DSIO_TEXKILL | D3DSIO_TEXCOORD | D3DSIO_IF | D3DSIO_LABEL
+        // `dcl_<semantic> dst` — the register operand plus, from Shader Model
+        // 3.0 on, the declaration token (`usage | usage_index << 16`).
+        D3DSIO_DCL => Some(if major >= 3 { 2 } else { 1 }),
+        D3DSIO_TEXKILL | D3DSIO_TEXCOORD | D3DSIO_IF | D3DSIO_LABEL
         | D3DSIO_BREAKP | D3DSIO_EXPP | D3DSIO_LOGP | D3DSIO_TEXBEM | D3DSIO_TEXBEML
         | D3DSIO_TEXREG2AR | D3DSIO_TEXREG2GB | D3DSIO_TEXREG2RGB | D3DSIO_TEXDP3
         | D3DSIO_TEXM3x3 | D3DSIO_TEXM3x3DIFF | D3DSIO_TEXM3x3SPEC | D3DSIO_TEXM3x3VSPEC
         | D3DSIO_TEXM3x2PAD | D3DSIO_TEXM3x3PAD | D3DSIO_TEXDEPTH => Some(1),
         D3DSIO_MOV | D3DSIO_RCP | D3DSIO_RSQ | D3DSIO_EXP | D3DSIO_LOG | D3DSIO_LIT
-        | D3DSIO_FRC | D3DSIO_ABS | D3DSIO_NRM | D3DSIO_MOVA | D3DSIO_TEXLDL | D3DSIO_DSX
-        | D3DSIO_DSY | D3DSIO_LOOP | D3DSIO_REP | D3DSIO_CALL | D3DSIO_DEFB | D3DSIO_DEFI
-        | D3DSIO_IFC | D3DSIO_BREAKC => Some(2),
+        | D3DSIO_FRC | D3DSIO_ABS | D3DSIO_NRM | D3DSIO_MOVA | D3DSIO_DSX | D3DSIO_DSY
+        | D3DSIO_LOOP | D3DSIO_REP | D3DSIO_CALL | D3DSIO_DEFB | D3DSIO_DEFI | D3DSIO_IFC
+        | D3DSIO_BREAKC => Some(2),
         D3DSIO_ADD | D3DSIO_SUB | D3DSIO_MUL | D3DSIO_DP3 | D3DSIO_DP4 | D3DSIO_MIN
         | D3DSIO_MAX | D3DSIO_SLT | D3DSIO_SGE | D3DSIO_M4x4 | D3DSIO_M4x3 | D3DSIO_M3x4
         | D3DSIO_M3x3 | D3DSIO_M3x2 | D3DSIO_DST | D3DSIO_POW | D3DSIO_CRS | D3DSIO_SGN
         | D3DSIO_TEXM3x2TEX | D3DSIO_TEXM3x3TEX | D3DSIO_TEXDP3TEX | D3DSIO_TEXM3x2DEPTH
-        | D3DSIO_BEM | D3DSIO_TEX | D3DSIO_CALLNZ | D3DSIO_SETP => Some(3),
+        | D3DSIO_BEM | D3DSIO_TEX | D3DSIO_CALLNZ | D3DSIO_SETP | D3DSIO_TEXLDL => Some(3),
         D3DSIO_MAD | D3DSIO_LRP | D3DSIO_CMP | D3DSIO_CND | D3DSIO_SINCOS | D3DSIO_DP2ADD
         | D3DSIO_TEXLDD => Some(4),
         _ => None,
@@ -666,7 +901,11 @@ pub fn instruction_payload_len(opcode: u32) -> Option<usize> {
 /// Returns the decoded instruction and the number of DWORD tokens consumed
 /// (opcode token + payload). `Err` for an unknown opcode or a payload that
 /// runs past `tokens`.
-fn parse_instruction(_kind: ShaderKind, tokens: &[u32]) -> Result<(PsInstruction, usize)> {
+fn parse_instruction(
+    _kind: ShaderKind,
+    major: u32,
+    tokens: &[u32],
+) -> Result<(PsInstruction, usize)> {
     let token = *tokens
         .first()
         .context("empty instruction (missing opcode token)")?;
@@ -677,7 +916,7 @@ fn parse_instruction(_kind: ShaderKind, tokens: &[u32]) -> Result<(PsInstruction
     let predicated = token & D3DSHADER_INSTRUCTION_PREDICATED != 0;
     let control = (token & D3DSP_OPCODESPECIFICCONTROL_MASK) >> D3DSP_OPCODESPECIFICCONTROL_SHIFT;
 
-    let Some(payload_len) = instruction_payload_len(opcode) else {
+    let Some(payload_len) = instruction_payload_len(opcode, major) else {
         anyhow::bail!("unknown shader opcode {opcode:#06x}");
     };
     // A predicated instruction carries the predicate operand ahead of its
@@ -746,6 +985,8 @@ fn parse_instruction(_kind: ShaderKind, tokens: &[u32]) -> Result<(PsInstruction
         D3DSIO_SINCOS => (PsOp::SinCos, Some(decode_operand(0)?), 3, None),
         D3DSIO_DP2ADD => (PsOp::Dp2Add, Some(decode_operand(0)?), 3, None),
         D3DSIO_MOVA => (PsOp::Mova, Some(decode_operand(0)?), 1, None),
+        D3DSIO_DSX => (PsOp::Dsx, Some(decode_operand(0)?), 1, None),
+        D3DSIO_DSY => (PsOp::Dsy, Some(decode_operand(0)?), 1, None),
         // ── L5 flow control ─────────────────────────────────────────────
         D3DSIO_IF => (PsOp::If, Some(decode_operand(0)?), 0, None),
         D3DSIO_IFC => (PsOp::Ifc, None, 2, None),
@@ -772,11 +1013,15 @@ fn parse_instruction(_kind: ShaderKind, tokens: &[u32]) -> Result<(PsInstruction
         }
         D3DSIO_DEFI => {
             let dst = decode_operand(0)?;
-            if dst.reg_type != RegType::Loop {
-                anyhow::bail!("defi must target the integer loop register file");
+            if !matches!(dst.reg_type, RegType::Loop | RegType::AddrLoop) {
+                anyhow::bail!("defi must target the integer constant register file");
             }
             (PsOp::DefI, Some(dst), 0, None)
         }
+        // `texldl dst, s0, s1` — an explicit-LOD fetch: the vertex stage's
+        // texture read (and ps_3_0's explicit-level form), so it moves the same
+        // two sources a `texld` does.
+        D3DSIO_TEXLDL => (PsOp::TexLdL, Some(decode_operand(0)?), 2, None),
         D3DSIO_TEX => {
             // ps_2_a/b texld forms: the opcode-specific control carries the
             // project (texldp) or bias (texldb) modifier.
@@ -836,17 +1081,20 @@ fn parse_instruction(_kind: ShaderKind, tokens: &[u32]) -> Result<(PsInstruction
 
 /// Tokenize a full shader bytecode stream.
 ///
-/// Fails (`Err`) on a malformed stream: a non-2_x version token, an unknown
-/// opcode, or an instruction whose operands run past the end of the stream.
-/// `def cN, …` constants are collected into [`ParsedShader::constants`].
+/// Fails (`Err`) on a malformed stream: an unsupported version token, an
+/// unknown opcode, or an instruction whose operands run past the end of the
+/// stream. `def cN, …` constants are collected into
+/// [`ParsedShader::constants`], and every `dcl` into
+/// [`ParsedShader::declarations`].
 pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
     let version = *bytecode
         .first()
         .context("empty shader bytecode (missing version token)")?;
-    let (kind, _major, _minor) = decode_shader_version(version)
+    let (kind, major, _minor) = decode_shader_version(version)
         .with_context(|| format!("unsupported shader version token {version:#010x}"))?;
 
     let mut instructions = Vec::new();
+    let mut declarations = Vec::new();
     let mut constants = Vec::new();
     let mut bool_constants = Vec::new();
     let mut int_constants = Vec::new();
@@ -867,7 +1115,7 @@ pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
                 .context("comment payload past end of bytecode")?;
             continue;
         }
-        let (instr, consumed) = parse_instruction(kind, bytecode.get(cursor..).unwrap_or(&[]))?;
+        let (instr, consumed) = parse_instruction(kind, major, bytecode.get(cursor..).unwrap_or(&[]))?;
         if let PsOp::Def = instr.op {
             let dst = instr.dst.context("def instruction missing destination")?;
             // The four float DWORDs sit right after the operand token.
@@ -885,6 +1133,30 @@ pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
                 .map(|words: [u32; 4]| words.map(f32::from_bits))
                 .context("def float payload is not 4 DWORDs")?;
             constants.push((u32::from(dst.reg_num), value));
+        }
+        if let PsOp::Dcl = instr.op {
+            let dst = instr.dst.context("dcl instruction missing register")?;
+            // A Shader Model 3.0 declaration carries its semantic in the token
+            // after the register (`usage | usage_index << 16`); the Shader
+            // Model 2.0 form has no semantic at all.
+            let semantic = if major >= 3 {
+                bytecode.get(cursor.saturating_add(2)).map(|token| Semantic {
+                    usage: u8::try_from(token & DECL_USAGE_MASK).unwrap_or(0),
+                    usage_index: u8::try_from(
+                        (token & (DECL_USAGEINDEX_MASK << DECL_USAGEINDEX_SHIFT))
+                            >> DECL_USAGEINDEX_SHIFT,
+                    )
+                    .unwrap_or(0),
+                })
+            } else {
+                None
+            };
+            declarations.push(Declaration {
+                reg_type: dst.reg_type,
+                reg_num: dst.reg_num,
+                semantic,
+                tex_type: instr.tex_type,
+            });
         }
         if let PsOp::DefB = instr.op {
             let dst = instr.dst.context("defb instruction missing destination")?;
@@ -930,7 +1202,9 @@ pub fn parse_shader(bytecode: &[u32]) -> Result<ParsedShader> {
     Ok(ParsedShader {
         kind,
         version,
+        major,
         instructions,
+        declarations,
         constants,
         bool_constants,
         int_constants,
@@ -995,7 +1269,8 @@ mod tests {
 
     #[test]
     fn tokenizer_decodes_version_family_and_rejects_others() {
-        // ps_2_a / ps_2_b / ps_2_sw are the ps_2_0 family.
+        // ps_2_a / ps_2_b / ps_2_sw are the ps_2_0 family; ps_3_0 / vs_3_0 are
+        // Shader Model 3.0.
         for version in [
             0xFFFF_0200,
             0xFFFF_0201,
@@ -1003,18 +1278,23 @@ mod tests {
             0xFFFF_02FE,
             0xFFFE_0200,
             0xFFFE_0201,
+            D3DPS_VERSION_3_0,
+            D3DVS_VERSION_3_0,
         ] {
             assert!(
                 decode_shader_version(version).is_some(),
                 "version {version:#x}"
             );
         }
+        // Shader Model 3.0 has no minor versions, and shader model 1 is out of
+        // scope.
         for version in [
-            0xFFFF_0300,
             0xFFFE_0100,
             0xFFFF_0104,
             0x0000_0200,
             0xFFFF_0203,
+            0xFFFF_0301,
+            0xFFFE_0301,
         ] {
             assert!(
                 decode_shader_version(version).is_none(),
@@ -1101,7 +1381,8 @@ mod tests {
     #[test]
     fn tokenizer_rejects_unsupported_version() {
         let mut bytecode = micro_exe_shader();
-        *bytecode.first_mut().expect("bytecode has a version token") = 0xFFFF_0300; // ps_3_0 — unsupported
+        // ps_1_4 — a shader model this engine does not implement.
+        *bytecode.first_mut().expect("bytecode has a version token") = 0xFFFF_0104;
         assert!(parse_shader(&bytecode).is_err());
     }
 
@@ -1286,6 +1567,186 @@ mod tests {
         // A label operand (LABEL = 18).
         let label = parse_operand(0x2000_1000);
         assert_eq!(label.reg_type, RegType::Label);
+    }
+
+    // ── Shader Model 3.0 ────────────────────────────────────────────────
+
+    /// `ps_3_0`: `dcl_texcoord0 v0` / `dcl_color0 v1` / `dcl_2d s0` /
+    /// `dcl vPos` / `dcl vFace` / `dsx r1, v0` / `dsy r2, r1` /
+    /// `texldl r3, t0, s0` / `mov oC0, r3` / `end`.
+    ///
+    /// Every declaration here carries its two-token Shader Model 3.0 form
+    /// (register + semantic), which is what makes the payload count
+    /// version-dependent.
+    fn ps3_bytecode() -> Vec<u32> {
+        vec![
+            D3DPS_VERSION_3_0,
+            0x0000_001F, // dcl
+            0x100F_0000, // v0 (INPUT, writemask all)
+            0x0000_0005, // semantic: D3DDECLUSAGE_TEXCOORD, index 0
+            0x0000_001F, // dcl
+            0x100F_0001, // v1
+            0x0010_000A, // semantic: D3DDECLUSAGE_COLOR, index 0
+            0x0002_001F, // dcl_2d (control = D3DSTT_2D) on a sampler
+            0x200F_0800, // s0 (SAMPLER)
+            0x0000_0005, // semantic: D3DDECLUSAGE_TEXCOORD, index 0
+            0x0000_001F, // dcl vPos
+            0x100F_1000, // vPos (MISCTYPE regnum 0)
+            0x0000_0000, // semantic: D3DDECLUSAGE_POSITION, index 0
+            0x0000_001F, // dcl vFace
+            0x100F_1001, // vFace (MISCTYPE regnum 1)
+            0x0000_0000, // semantic: D3DDECLUSAGE_POSITION, index 0
+            0x0000_005B, // dsx
+            0x000F_0001, // r1
+            0x10E4_0000, // v0 source
+            0x0000_005C, // dsy
+            0x000F_0002, // r2
+            0x00E4_0001, // r1 source
+            0x0000_005F, // texldl
+            0x000F_0003, // r3
+            0x30E4_0000, // t0
+            0x2000_0800, // s0
+            0x0000_0001, // mov
+            0x000F_0800, // oC0
+            0x00E4_0003, // r3
+            0x0000_FFFF, // end
+        ]
+    }
+
+    #[test]
+    fn tokenizer_parses_ps_3_0_declarations_and_gradients() {
+        let shader = parse_shader(&ps3_bytecode()).expect("ps_3_0 parses");
+        assert_eq!(shader.kind, ShaderKind::Pixel);
+        assert_eq!(shader.major, 3);
+        assert!(shader.is_shader_model_3());
+        assert!(shader.is_fully_executable());
+
+        // Five declarations, each with its semantic (the sampler's texture type
+        // rides the opcode-control field, as in shader model 2).
+        assert_eq!(shader.declarations.len(), 5, "{:?}", shader.declarations);
+        let inputs = shader.pixel_inputs();
+        assert_eq!(
+            inputs.semantic(0),
+            Some(Semantic {
+                usage: D3DDECLUSAGE_TEXCOORD,
+                usage_index: 0,
+            })
+        );
+        assert_eq!(
+            inputs.semantic(1),
+            Some(Semantic {
+                usage: D3DDECLUSAGE_COLOR,
+                usage_index: 0,
+            })
+        );
+        assert_eq!(inputs.semantic(2), None, "v2 was never declared");
+        assert!(inputs.v_pos, "dcl vPos was declared");
+        assert!(inputs.v_face, "dcl vFace was declared");
+        let sampler = shader
+            .declaration(RegType::Sampler, 0)
+            .expect("dcl_2d s0");
+        assert_eq!(sampler.tex_type, Some(2));
+
+        let ops: Vec<PsOp> = shader.instructions.iter().map(|i| i.op).collect();
+        assert_eq!(
+            ops,
+            vec![
+                PsOp::Dcl,
+                PsOp::Dcl,
+                PsOp::Dcl,
+                PsOp::Dcl,
+                PsOp::Dcl,
+                PsOp::Dsx,
+                PsOp::Dsy,
+                PsOp::TexLdL,
+                PsOp::Mov,
+                PsOp::End,
+            ]
+        );
+        // `texldl` names its destination and two sources, so its payload is
+        // three tokens (the shader model 2 length table said two).
+        assert_eq!(instruction_payload_len(D3DSIO_TEXLDL, 2), Some(3));
+        // `dcl` grew its semantic token in shader model 3.
+        assert_eq!(instruction_payload_len(D3DSIO_DCL, 2), Some(1));
+        assert_eq!(instruction_payload_len(D3DSIO_DCL, 3), Some(2));
+        assert_eq!(instruction_payload_len(D3DSIO_DSX, 3), Some(2));
+    }
+
+    /// `vs_3_0`: `dcl_position o0` / `dcl_texcoord0 o1` / `dcl_color0 o2` /
+    /// `loop aL, i15` … `endloop` / `end`.
+    fn vs3_bytecode() -> Vec<u32> {
+        vec![
+            D3DVS_VERSION_3_0,
+            0x0000_001F, // dcl_position o0
+            0x600F_0000, // o0 (OUTPUT)
+            0x0000_0000, // D3DDECLUSAGE_POSITION, index 0
+            0x0000_001F, // dcl_texcoord0 o1
+            0x600F_0001, // o1
+            0x0000_0005, // D3DDECLUSAGE_TEXCOORD, index 0
+            0x0000_001F, // dcl_color0 o2
+            0x600F_0002, // o2
+            0x0010_000A, // D3DDECLUSAGE_COLOR, index 0
+            0x0000_001B, // loop aL, i15
+            0x7000_0800, // aL (D3DSPR_LOOP)
+            0x70E4_000F, // i15 (D3DSPR_CONSTINT, regnum 15)
+            0x0000_001C, // endloop
+            0x0000_FFFF, // end
+        ]
+    }
+
+    #[test]
+    fn tokenizer_parses_vs_3_0_output_declarations() {
+        let shader = parse_shader(&vs3_bytecode()).expect("vs_3_0 parses");
+        assert_eq!(shader.kind, ShaderKind::Vertex);
+        assert!(shader.is_shader_model_3());
+        assert!(shader.is_fully_executable());
+        // A vs_2_x shader declares no `o#`; a vs_3_0 one names each channel.
+        let outputs = shader.vertex_outputs();
+        assert_eq!(outputs.position, Some(0));
+        assert_eq!(outputs.texcoord, Some(1));
+        assert_eq!(outputs.color, Some(2));
+        // The loop counter is `aL` (D3DSPR_LOOP) and its spec `i15`
+        // (D3DSPR_CONSTINT) — two distinct register files that both feed the
+        // interpreter's integer storage.
+        let loop_instr = shader
+            .instructions
+            .iter()
+            .find(|instr| instr.op == PsOp::Loop)
+            .expect("the shader has a loop");
+        assert_eq!(
+            loop_instr.dst.expect("loop has a counter").reg_type,
+            RegType::AddrLoop
+        );
+        assert_eq!(
+            loop_instr.srcs.first().expect("loop has a spec").reg_type,
+            RegType::Loop
+        );
+        assert_eq!(
+            loop_instr.srcs.first().expect("loop has a spec").reg_num,
+            15
+        );
+    }
+
+    #[test]
+    fn tokenizer_decodes_the_extended_register_files() {
+        // `c255` — the top of the vs_3_0 float constant file.
+        let top = parse_operand(0x20E4_00FF);
+        assert_eq!(top.reg_type, RegType::Const);
+        assert_eq!(top.reg_num, 255);
+        // `D3DSPR_CONST2` (register type 11) banks past `c2047`: c2048 is its
+        // register 0. The 5-bit register type is split: bits 28-30 hold its low
+        // three bits and bits 11-12 the top two.
+        let bank = parse_operand(0x3000_0800);
+        assert_eq!(bank.reg_type, RegType::Const);
+        assert_eq!(bank.reg_num, 2048);
+        // `r31` — the ps_3_0 temporary file is 32 registers wide.
+        assert_eq!(parse_operand(0x0000_001F).reg_num, 31);
+        // `vPos` / `vFace` are `D3DSPR_MISCTYPE` registers 0 and 1.
+        let vpos = parse_operand(0x1000_1000);
+        assert_eq!(vpos.reg_type, RegType::Misc);
+        assert_eq!(vpos.reg_num, MISC_VPOS);
+        let vface = parse_operand(0x1000_1001);
+        assert_eq!(vface.reg_num, MISC_VFACE);
     }
 
     #[test]

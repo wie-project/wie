@@ -80,16 +80,17 @@ macro_rules! winapi_ids {
 }
 
 /// Compile-time coverage: the declaration must keep emitting exactly the
-/// configured surface — 484 variants, 516 discriminants (thirty-two holes), 485 name
-/// rows (484 variants + the `getdlgitem`/`getdlgitema` alias pair). Dispatch
-/// coverage is exhaustive by construction: the match is generated with one arm
-/// per declaration row, so the compiler rejects any variant without a handler.
+/// configured surface — 485 variants, 517 discriminants (thirty-two holes), 486
+/// name rows (485 variants + the `getdlgitem`/`getdlgitema` alias pair).
+/// Dispatch coverage is exhaustive by construction: the match is generated with
+/// one arm per declaration row, so the compiler rejects any variant without a
+/// handler.
 const _: () = {
-    assert!(WinApiId::COUNT == 484, "variant count drifted");
-    assert!(super::WINAPI_ID_COUNT == 516, "discriminant span drifted");
+    assert!(WinApiId::COUNT == 485, "variant count drifted");
+    assert!(super::WINAPI_ID_COUNT == 517, "discriminant span drifted");
     assert!(
-        WINAPI_NAME_ROWS.len() == 485,
-        "name-row count drifted (484 variants + 1 alias)"
+        WINAPI_NAME_ROWS.len() == 486,
+        "name-row count drifted (485 variants + 1 alias)"
     );
 };
 
@@ -581,4 +582,5 @@ winapi_ids! {
     513 Kernel32Tlsgetvalue "kernel32.dll" "tlsgetvalue" => kernel32::handle_tls_get_value(ctx);
     514 User32Createdialogindirectparama "user32.dll" "createdialogindirectparama" => user32::handle_create_dialog_indirect_param_a(ctx);
     515 User32Createdialogindirectparamw "user32.dll" "createdialogindirectparamw" => user32::handle_create_dialog_indirect_param_w(ctx);
+    516 D3d9Idirect3ddevice9Getdevicecaps "d3d9.dll" "idirect3ddevice9::getdevicecaps" => d3d9::handle_device_get_device_caps(ctx);
 }

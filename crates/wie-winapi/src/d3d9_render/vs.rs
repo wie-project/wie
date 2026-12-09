@@ -1,13 +1,13 @@
-//! The VS 2.0 vertex-shader interpreter (vertex stage).
+//! The vertex-shader interpreter (`vs_2_x` and `vs_3_0`).
 //!
-//! Mirrors the PS 2.0 interpreter's architecture (`d3d9_render/ps.rs`): the
+//! Mirrors the pixel interpreter's architecture (`d3d9_render/ps.rs`): the
 //! tokenized instruction list is the shared `ParsedShader` (the tokenizer in
 //! `d3d9_shader.rs` serves both stages), executed once per vertex against the
 //! FVF-decoded input registers. The output is `oPos` (clip space — the
 //! caller applies the viewport transform + w-divide) plus `oD0` / `oT0` for
 //! the diffuse color and texture-coordinate set 0 the fragment stage consumes.
 //!
-//! The executable op set is the full vs_2_0 instruction set: the arithmetic
+//! The executable op set is the full vs_3_0 instruction set: the arithmetic
 //! core (mirroring the PS interpreter) plus the L5 advanced ops (`m4x4`..
 //! `m3x2` matrix multiplies, `dst`, `lit`, `pow`, `crs`, `sgn`, `abs`, `nrm`,
 //! `sincos`, `dp2add`, `mova`) and ALL flow control (`if`/`ifc`/`else`/
@@ -15,13 +15,15 @@
 //! `call`/`callnz`/`label`/`ret`, `setp` + predication). `TEX` / `TEXKILL`
 //! do not exist in vertex shaders.
 //!
-//! Register files: `v0..v15` (FVF stream inputs), `r0..r11` (temporaries),
+//! Register files: `v0..v15` (FVF stream inputs), `r0..r31` (temporaries),
 //! `c0..c255` (constants), `a0` (address — written by `mova`, drives relative
-//! addressing `c[a0.x + n]`), `b0..b15` (boolean constants), `i0..i3`
-//! (integer/loop registers), `p0` (predicate), `oPos`/`oFog`/`oPts`
-//! (rasterizer outputs), `oD0..oD1` (color outputs), `oT0..oT7` (texcoord
-//! outputs). `bN`/`iN` are initialized from the device's constant registers
-//! (`SetVertexShaderConstantB/I` + `defb`/`defi` at Create time).
+//! addressing `c[a0.x + n]`), `b0..b15` (boolean constants), `i0..i15` with
+//! `aL` (integer/loop registers), `p0` (predicate), `oPos`/`oFog`/`oPts`
+//! (vs_2_x rasterizer outputs), `oD0..oD1` (vs_2_x color outputs), `oT0..oT7`
+//! (vs_2_x texcoord outputs) — or the numbered `o0..o11` file a vs_3_0 shader
+//! declares by semantic. `bN`/`iN` are initialized from the device's constant
+//! registers (`SetVertexShaderConstantB/I` + `defb`/`defi` at Create time);
+//! `texldl` samples the bound sampler stages (vertex texture fetch).
 //!
 //! Flow control runs through the shared machinery in [`super::flow`]: jump
 //! targets are precomputed once per vertex ([`FlowMap::build`]) and the
@@ -33,25 +35,28 @@ use super::operand::{
     ShaderRegisters, apply_src_mod, apply_swizzle, component, int_component, read_operand,
     read_operand_i32, read_three, read_two, write_operand,
 };
-use super::ps::color_to_float4;
+use super::ps::{color_to_float4, texel_to_float4};
+use super::sample::{TextureStage, sample_texture_mip};
 use super::vertex::{FvfLayout, GuestVertex};
 use crate::color::pack_rgba_unit;
 use crate::d3d9_shader::{
-    Operand, PsInstruction, PsOp, RegType, VS_BOOL_CONST_COUNT, VS_CONST_COUNT, VS_INT_CONST_COUNT,
+    Operand, PS_SAMPLER_COUNT, PsInstruction, PsOp, RegType, VS_BOOL_CONST_COUNT, VS_CONST_COUNT,
+    VS_INT_CONST_COUNT, VsOutputs,
 };
 
-// ── vs_2_0 register-file sizes (the interpreter's contract) ─────────────
+// ── vs_3_0 register-file sizes (the interpreter's contract) ─────────────
 
 /// `v0..v15` — vertex input registers (FVF stream semantics).
 const VS_INPUT_COUNT: usize = 16;
-/// `r0..r11` — temporary registers.
-const VS_TEMP_COUNT: usize = 12;
+/// `r0..r31` — temporary registers (`v0..v15`, `r0..r31` in vs_3_0; the
+/// vs_2_x file is the first twelve).
+const VS_TEMP_COUNT: usize = crate::d3d9_shader::PS_TEMP_COUNT;
 /// `oPos`/`oFog`/`oPts`.
 const VS_RASTOUT_COUNT: usize = 3;
 /// `oD0`/`oD1`.
 const VS_ATTROUT_COUNT: usize = 2;
-/// `oT0..oT7`.
-const VS_TEXCRDOUT_COUNT: usize = 8;
+/// `oT0..oT7` in vs_2_x; `o0..o11` in vs_3_0 (the numbered output file).
+const VS_TEXCRDOUT_COUNT: usize = 12;
 
 /// The FVF semantic register numbers the vs input mapping fills (the D3D9
 /// `D3DVSDE_*` usage slots): position 0, texcoord0 5, diffuse 6.
@@ -71,12 +76,19 @@ pub struct VsProgram<'a> {
     pub instructions: &'a [PsInstruction],
     /// Constant registers `c0..c255` (`SetVertexShaderConstantF` + `def`).
     pub constants: [[f32; 4]; VS_CONST_COUNT],
-    /// Integer constant registers `i0..i3` (`SetVertexShaderConstantI` +
+    /// Integer constant registers `i0..i15` (`SetVertexShaderConstantI` +
     /// `defi`). `iN` also carries the live `loop`/`rep` counters.
     pub int_constants: [[i32; 4]; VS_INT_CONST_COUNT],
     /// Boolean constant registers `b0..b15` (`SetVertexShaderConstantB` +
     /// `defb`).
     pub bool_constants: [bool; VS_BOOL_CONST_COUNT],
+    /// The `o#` outputs a `vs_3_0` shader declared by semantic; a vs_2_x
+    /// program leaves every field `None` and writes `oPos`/`oD0`/`oT0`.
+    pub outputs: VsOutputs,
+    /// `s0..s3` → the bound texture stage: the `texldl` vertex texture fetch
+    /// reads them (the device's sampler stages are shared with the pixel
+    /// stage, so a vertex sampler names the same stage index).
+    pub samplers: [Option<&'a TextureStage<'a>>; PS_SAMPLER_COUNT],
 }
 
 /// The vs_2_0 per-vertex input register file, decoded from the FVF stream.
@@ -100,7 +112,7 @@ pub struct VsOutput {
     pub v: f32,
 }
 
-/// The vs_2_0 per-vertex register file.
+/// The per-vertex register file (`vs_2_x` and `vs_3_0`).
 struct VsRegisters {
     temp: [[f32; 4]; VS_TEMP_COUNT],
     constants: [[f32; 4]; VS_CONST_COUNT],
@@ -110,7 +122,8 @@ struct VsRegisters {
     addr: [f32; 4],
     /// `b0..b15` — boolean constants.
     const_bool: [bool; VS_BOOL_CONST_COUNT],
-    /// `i0..i3` — integer loop registers (the live `loop` counters live here).
+    /// `i0..i15` — integer constant registers; the live `loop` counters live
+    /// here too (`aL` — the `loop` instruction's counter — shares slot 0).
     loop_regs: [[i32; 4]; VS_INT_CONST_COUNT],
     /// `p0` — predicate register (`setp` writes it; predicated instructions
     /// and `breakp` read `.x`).
@@ -120,11 +133,11 @@ struct VsRegisters {
     rast_out: [[f32; 4]; VS_RASTOUT_COUNT],
     /// `oD0`(0) / `oD1`(1).
     attr_out: [[f32; 4]; VS_ATTROUT_COUNT],
-    /// `oT0..oT7`.
+    /// `oT0..oT7` in vs_2_x; `o0..o11` — the numbered output file — in vs_3_0.
     texcrd_out: [[f32; 4]; VS_TEXCRDOUT_COUNT],
 }
 
-/// The vs_2_0 register-file mapping: which `RegType` reads/writes which
+/// The register-file mapping: which `RegType` reads/writes which
 /// storage. The operand readers/writers live in [`super::operand`] and are
 /// generic over this trait; this impl is the vertex stage's only operand
 /// code (its semantic additions: relative `c[a0.x + n]` addressing and the
@@ -150,8 +163,9 @@ impl ShaderRegisters for VsRegisters {
                 }
             }
             // Integer registers read as int→float (a `loop` counter of 2 reads
-            // 2.0, matching the hardware's int→float source conversion).
-            RegType::Loop => {
+            // 2.0, matching the hardware's int→float source conversion). `aL`
+            // (`D3DSPR_LOOP`) is the same file's first slot.
+            RegType::Loop | RegType::AddrLoop => {
                 let ints = self.loop_regs.get(index).copied().unwrap_or([0; 4]);
                 [
                     ints[0] as f32,
@@ -161,8 +175,8 @@ impl ShaderRegisters for VsRegisters {
                 ]
             }
             RegType::Predicate => self.pred,
-            // ColorOut / DepthOut / Sampler / Label / Other as a source is not
-            // valid vs_2_0.
+            // ColorOut / DepthOut / Sampler / Label / Misc / Other as a source
+            // is not valid vs bytecode.
             _ => [0.0; 4],
         }
     }
@@ -289,6 +303,7 @@ fn execute_one(
     regs: &mut VsRegisters,
     flow: &FlowMap,
     state: &mut FlowState,
+    samplers: &[Option<&TextureStage<'_>>],
 ) -> Option<usize> {
     match instr.op {
         PsOp::End | PsOp::Nop | PsOp::Def | PsOp::Dcl | PsOp::DefB | PsOp::DefI | PsOp::Label => {
@@ -799,9 +814,33 @@ fn execute_one(
             }
             None
         }
-        // texld / texkill have no vertex-shader form; Unsupported is
-        // unreachable (Create rejects such shaders via the gate).
-        PsOp::Tex | PsOp::TexKill | PsOp::TexLdP | PsOp::TexLdB | PsOp::Unsupported(_) => None,
+        // ── vs_3_0 vertex texture fetch ────────────────────────────────
+        PsOp::TexLdL => {
+            // texldl dst, s0, s1 — sample with the coordinate's w as the level
+            // of detail (the vertex-stage texture fetch).
+            if let Some(dst) = &instr.dst
+                && let Some(coord) = instr.srcs.first()
+            {
+                let [u, v, _, lod] = read_operand(regs, coord);
+                let texel = instr
+                    .srcs
+                    .get(1)
+                    .and_then(|sampler| samplers.get(usize::from(sampler.reg_num)))
+                    .and_then(|stage| *stage)
+                    .map_or(0, |stage| sample_texture_mip(stage, u, v, lod));
+                write_operand(regs, dst, texel_to_float4(texel));
+            }
+            None
+        }
+        // texld / texkill / dsx / dsy have no vertex-shader form; Unsupported
+        // is unreachable (Create rejects such shaders via the gate).
+        PsOp::Tex
+        | PsOp::TexKill
+        | PsOp::TexLdP
+        | PsOp::TexLdB
+        | PsOp::Dsx
+        | PsOp::Dsy
+        | PsOp::Unsupported(_) => None,
     }
 }
 
@@ -885,16 +924,43 @@ pub fn run_vertex_shader(program: &VsProgram<'_>, input: &VsVertexInput) -> VsOu
             pc = pc.saturating_add(1);
             continue;
         }
-        let jump = execute_one(pc, instr, &mut regs, &flow, &mut state);
+        let jump = execute_one(
+            pc,
+            instr,
+            &mut regs,
+            &flow,
+            &mut state,
+            &program.samplers,
+        );
         match jump {
             Some(target) => pc = target,
             None => pc = pc.saturating_add(1),
         }
     }
 
-    let pos = regs.rast_out.first().copied().unwrap_or([0.0; 4]);
-    let o_d0 = regs.attr_out.first().copied().unwrap_or([0.0; 4]);
-    let o_t0 = regs.texcrd_out.first().copied().unwrap_or([0.0; 4]);
+    // A vs_3_0 shader names its output registers by semantic (`dcl_position
+    // o0`); a vs_2_x shader writes the dedicated `oPos`/`oD0`/`oT0` files.
+    let outputs = program.outputs;
+    let output = |index: Option<u16>| {
+        index.map_or([0.0; 4], |index| {
+            regs.texcrd_out
+                .get(usize::from(index))
+                .copied()
+                .unwrap_or([0.0; 4])
+        })
+    };
+    let pos = match outputs.position {
+        Some(index) => output(Some(index)),
+        None => regs.rast_out.first().copied().unwrap_or([0.0; 4]),
+    };
+    let o_d0 = match outputs.color {
+        Some(index) => output(Some(index)),
+        None => regs.attr_out.first().copied().unwrap_or([0.0; 4]),
+    };
+    let o_t0 = match outputs.texcoord {
+        Some(index) => output(Some(index)),
+        None => regs.texcrd_out.first().copied().unwrap_or([0.0; 4]),
+    };
     VsOutput {
         pos,
         color: float4_to_argb(o_d0),
