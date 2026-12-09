@@ -377,6 +377,24 @@ pub(crate) fn dispatch_child_slots(
                 let object = device::create_dxgi_device(ctx)?;
                 return Ok(Some(hand_out(ctx, object, ppv)?));
             }
+            // A swap chain back buffer's texels are the chain's, so the texture
+            // is also an `IDXGISurface`: Direct2D takes that surface to draw the
+            // frame the same `Present` publishes. A texture that is not a back
+            // buffer has no surface to hand out.
+            if interface == IFACE_TEXTURE_2D && crate::dxgi::wants_surface_interface(&iid) {
+                let backing = ctx
+                    .state
+                    .d3d11()
+                    .resource(this)
+                    .and_then(|record| record.swap_chain.as_ref())
+                    .map(|backing| (backing.chain, backing.buffer));
+                if let Some((chain, buffer)) = backing
+                    && let Some(object) =
+                        crate::dxgi::create_backbuffer_surface(ctx, chain, buffer)?
+                {
+                    return Ok(Some(hand_out(ctx, Some(object), ppv)?));
+                }
+            }
             crate::guest_memory::write_u64(&mut *ctx.engine, ppv, 0)?;
             Ok(Some(ctx.finish(E_NOINTERFACE)?))
         }
