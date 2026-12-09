@@ -15,6 +15,21 @@ use super::super::ir::TextureShape;
 
 use super::bindings::BindingPlan;
 
+/// The size every UAV buffer array is declared with.
+///
+/// A guest's `u#` is sized at runtime, so a fixed count is only expressible for
+/// a module whose buffers the caller allocates itself — the geometry pre-pass.
+/// Everything else stays runtime-sized and reaches Metal as an array whose
+/// length Naga passes in `_mslBufferSizes`.
+fn uav_array_size(words: Option<u32>) -> ArraySize {
+    match words {
+        Some(words) => ArraySize::Constant(
+            std::num::NonZeroU32::new(words.max(4)).unwrap_or(std::num::NonZeroU32::MIN),
+        ),
+        None => ArraySize::Dynamic,
+    }
+}
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 /// The handful of types the lowering needs handles to, all in the module's own
@@ -160,10 +175,19 @@ impl Globals {
 
 /// Declare one global variable per planned resource, in plan order.
 ///
+/// `uav_words` sizes every UAV buffer array when the caller has one — the
+/// geometry pre-pass allocates those buffers itself — and leaves them
+/// runtime-sized otherwise.
+///
 /// The order fixes the `(group, binding)` numbering that [`entry_point_map`]
 /// reproduces, and keeps the emitted Metal argument list identical between two
 /// compilations of the same bytecode.
-pub(super) fn declare_resources(plan: &BindingPlan, types: &Types, module: &mut Module) -> Globals {
+pub(super) fn declare_resources(
+    plan: &BindingPlan,
+    types: &Types,
+    module: &mut Module,
+    uav_words: Option<u32>,
+) -> Globals {
     let span = naga::Span::UNDEFINED;
     let mut globals = Globals {
         constant_buffers: Vec::new(),
@@ -225,13 +249,18 @@ pub(super) fn declare_resources(plan: &BindingPlan, types: &Types, module: &mut 
 
     // UAV buffers: `struct { data: array<u32> }`, so an address is a word index
     // and a structured buffer's stride is arithmetic on the shader side.
+    //
+    // A fixed-size array has to be reflected in the struct's span: Naga checks
+    // the declared span against the last member's own size. Dynamic arrays keep
+    // the old placeholder span because their length comes from the binding.
+    let uav_span = uav_words.map_or(4, |words| words.max(4).saturating_mul(4));
     for (register, space, _, _) in &plan.uav_buffers {
         let array = module.types.insert(
             Type {
                 name: None,
                 inner: TypeInner::Array {
                     base: types.u32,
-                    size: ArraySize::Dynamic,
+                    size: uav_array_size(uav_words),
                     stride: 4,
                 },
             },
@@ -247,7 +276,7 @@ pub(super) fn declare_resources(plan: &BindingPlan, types: &Types, module: &mut 
                         binding: None,
                         offset: 0,
                     }],
-                    span: 4,
+                    span: uav_span,
                 },
             },
             span,
@@ -479,6 +508,7 @@ pub(super) fn builtin_name(builtin: BuiltIn) -> &'static str {
         BuiltIn::InstanceIndex => "instance_id",
         BuiltIn::FrontFacing => "front_facing",
         BuiltIn::FragDepth => "depth",
+        BuiltIn::PrimitiveIndex => "primitive_id",
         _ => "builtin",
     }
 }
