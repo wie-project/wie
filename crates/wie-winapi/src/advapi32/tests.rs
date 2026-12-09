@@ -895,3 +895,118 @@ fn test_etw_provider_registers_without_a_session() {
     .expect("EventUnregister handler");
     assert_eq!(result.return_value, 0);
 }
+
+fn run_get_token_information(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    class: u32,
+    info_va: u64,
+    info_len: u32,
+    return_len_va: u64,
+) -> u64 {
+    write_regs(
+        engine,
+        FAKE_PROCESS_TOKEN,
+        u64::from(class),
+        info_va,
+        u64::from(info_len),
+    );
+    write_stack_args(engine, return_len_va, 0);
+    let result = handle_get_token_information(&mut HandlerContext::new(engine, test_env(), state))
+        .expect("GetTokenInformation handler");
+    result.return_value
+}
+
+/// `TokenIntegrityLevel` (`S-1-16-8192`, medium): the two-call size probe
+/// reports the 28 bytes a `TOKEN_MANDATORY_LABEL` plus its inline SID needs, and
+/// the full write points `Label.Sid` at that SID with the label enabled.
+///
+/// The class went unmodelled until Audacity's Qt startup asked for it and got
+/// `ERROR_INVALID_PARAMETER` — a WARN nobody could act on.
+#[test]
+fn test_get_token_information_reports_the_medium_integrity_level() {
+    const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+    const INFO_VA: u64 = 0x4000;
+    const RETURN_LEN_VA: u64 = 0x4100;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    /// `sizeof(TOKEN_MANDATORY_LABEL)` plus `sizeof(SID)` for one sub-authority.
+    const NEEDED: u32 = 28;
+
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    engine
+        .mem_write(RETURN_LEN_VA, &0_u32.to_le_bytes())
+        .expect("zero ReturnLength");
+
+    // First call: no buffer at all, only the size comes back (and the call
+    // still fails with ERROR_INSUFFICIENT_BUFFER, as Windows does).
+    assert_eq!(
+        run_get_token_information(
+            &mut engine,
+            &mut state,
+            TOKEN_INTEGRITY_LEVEL_CLASS,
+            0,
+            0,
+            RETURN_LEN_VA
+        ),
+        0
+    );
+    assert_eq!(state.process.last_error, ERROR_INSUFFICIENT_BUFFER);
+    assert_eq!(read_u32_at(&mut engine, RETURN_LEN_VA), NEEDED);
+
+    // A buffer one byte short is refused the same way.
+    assert_eq!(
+        run_get_token_information(
+            &mut engine,
+            &mut state,
+            TOKEN_INTEGRITY_LEVEL_CLASS,
+            INFO_VA,
+            NEEDED - 1,
+            RETURN_LEN_VA
+        ),
+        0
+    );
+    assert_eq!(state.process.last_error, ERROR_INSUFFICIENT_BUFFER);
+    assert_eq!(read_u32_at(&mut engine, RETURN_LEN_VA), NEEDED);
+
+    // The full write: TOKEN_MANDATORY_LABEL then the SID it points at.
+    assert_eq!(
+        run_get_token_information(
+            &mut engine,
+            &mut state,
+            TOKEN_INTEGRITY_LEVEL_CLASS,
+            INFO_VA,
+            NEEDED,
+            RETURN_LEN_VA
+        ),
+        1,
+        "a modelled class succeeds once the buffer fits"
+    );
+    assert_ne!(
+        state.process.last_error, ERROR_INVALID_PARAMETER,
+        "the class must no longer report invalid parameter"
+    );
+    assert_eq!(read_u32_at(&mut engine, RETURN_LEN_VA), NEEDED);
+
+    let label = read_bytes_at(&mut engine, INFO_VA, NEEDED as usize);
+    let sid_va = u64::from_le_bytes(
+        label[0..8]
+            .try_into()
+            .expect("Label.Sid is 8 bytes at offset 0"),
+    );
+    assert_eq!(
+        sid_va,
+        INFO_VA + u64::from(MANDATORY_LABEL_SIZE),
+        "Label.Sid points at the SID right behind the struct"
+    );
+    assert_eq!(
+        u32::from_le_bytes(label[8..12].try_into().expect("Label.Attributes")),
+        MANDATORY_LABEL_ATTRIBUTES,
+        "SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED"
+    );
+    assert_eq!(&label[12..16], &[0_u8; 4], "Label padding stays zero");
+    // S-1-16-8192: revision 1, one sub-authority, authority {0,0,0,0,0,16},
+    // sub-authority SECURITY_MANDATORY_MEDIUM_RID (0x2000).
+    assert_eq!(&label[16..28], &MEDIUM_MANDATORY_SID[..]);
+}

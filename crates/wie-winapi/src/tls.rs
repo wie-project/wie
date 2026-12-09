@@ -71,9 +71,13 @@ struct ThreadTls {
     base: u64,
     /// Next free byte in that window.
     next: u64,
-    /// Block VA per registered image, index-aligned with
-    /// [`TlsRegistry::images`].
-    blocks: Vec<u64>,
+    /// Block VA per registered image, position-aligned with
+    /// [`TlsRegistry::images`] (`None` until this thread has one).
+    ///
+    /// Keyed by image *slot*, never by the image's process TLS index: that index
+    /// shares `TlsAlloc`'s space and is dense only if no guest allocated a
+    /// dynamic slot first.
+    blocks: Vec<Option<u64>>,
 }
 
 /// Process-wide static-TLS state: the arena, the images that own an index, and
@@ -201,9 +205,8 @@ pub fn attach_thread(
     // even while no image owns an index yet.
     state.module_state.tls.ensure_area(teb_va)?;
     let images: Vec<ImageTls> = state.module_state.tls.images.clone();
-    for image in &images {
-        let seed = image.seed.clone();
-        publish_block(engine, state, teb_va, image.index, &seed)?;
+    for (image_slot, image) in images.iter().enumerate() {
+        publish_block(engine, state, teb_va, image_slot, image.index, &image.seed)?;
     }
     if !images.is_empty() {
         tracing::debug!(
@@ -216,24 +219,30 @@ pub fn attach_thread(
 }
 
 /// Ensure `teb_va` has a block for one image and that the TEB points at it.
+///
+/// `image_slot` is the image's position in [`TlsRegistry::images`], `index` its
+/// process TLS index. The two differ whenever the guest called `TlsAlloc`
+/// before the image loaded — the index space is shared — so the block list is
+/// addressed by slot and the TEB's array entry by index.
 fn publish_block(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
     teb_va: u64,
+    image_slot: usize,
     index: u32,
     seed: &[u8],
 ) -> Result<()> {
     let slot = PerThreadTeb::new(teb_va)
         .tls_slot_va(u64::from(index))
         .with_context(|| format!("static TLS index {index} exceeds the TEB slot array"))?;
-    let slot_index = usize::try_from(index).context("TLS index does not fit usize")?;
     let existing = state
         .module_state
         .tls
         .threads
         .get(&teb_va)
-        .and_then(|thread| thread.blocks.get(slot_index))
-        .copied();
+        .and_then(|thread| thread.blocks.get(image_slot))
+        .copied()
+        .flatten();
     let block = match existing {
         Some(block) => {
             // A recycled TEB reuses its blocks, but the contents belong to the
@@ -248,9 +257,15 @@ fn publish_block(
             let Some(thread) = state.module_state.tls.threads.get_mut(&teb_va) else {
                 anyhow::bail!("TLS area for TEB {teb_va:#x} vanished after allocation");
             };
-            // Blocks are created in image order, so appending keeps the vector
-            // index-aligned with `images`.
-            thread.blocks.push(block);
+            if thread.blocks.len() <= image_slot {
+                thread.blocks.resize(image_slot.saturating_add(1), None);
+            }
+            let Some(entry) = thread.blocks.get_mut(image_slot) else {
+                anyhow::bail!(
+                    "TLS block list for TEB {teb_va:#x} did not grow to slot {image_slot}"
+                );
+            };
+            *entry = Some(block);
             block
         }
     };
@@ -321,18 +336,24 @@ pub fn register_image(
     state.module_state.tls.images.push(ImageTls { index, seed });
     state.kernel.threads.tls_index_count = index.saturating_add(1);
 
+    // The block list is addressed by the image's slot, not its index: `index`
+    // is the shared process TLS index and can be past the end of `images` as
+    // soon as the guest called `TlsAlloc` (Audacity's Qt does, and qwindows.dll
+    // then failed to load with "TLS image vanished after registration").
+    let image_slot = state.module_state.tls.images.len().saturating_sub(1);
+    let seed = state
+        .module_state
+        .tls
+        .images
+        .get(image_slot)
+        .map(|image| image.seed.clone())
+        .context("TLS image vanished after registration")?;
+
     // The calling thread always has a TEB; every other attached thread gets its
     // block here so none of them can run into a NULL slot.
     let threads: Vec<u64> = state.module_state.tls.threads.keys().copied().collect();
     for teb_va in threads {
-        let seed = state
-            .module_state
-            .tls
-            .images
-            .get(usize::try_from(index).unwrap_or(usize::MAX))
-            .map(|image| image.seed.clone())
-            .context("TLS image vanished after registration")?;
-        publish_block(engine, state, teb_va, index, &seed)?;
+        publish_block(engine, state, teb_va, image_slot, index, &seed)?;
     }
 
     tracing::debug!(
@@ -625,5 +646,83 @@ mod tests {
             TEB_TLS_SLOT_COUNT
         );
         assert_eq!(state.module_state.tls.image_count(), 64);
+    }
+
+    /// Static image indices and `TlsAlloc` share one process index space, so an
+    /// image loaded after the guest allocated dynamic slots has a TLS index past
+    /// the end of the image list. Registration must file the block under the
+    /// image's *slot* and publish it at its *index*: looking the image up by
+    /// index is what made Audacity's `qwindows.dll` fail to load with
+    /// "TLS image vanished after registration" once Qt had called `TlsAlloc`.
+    #[test]
+    fn registration_with_dynamic_tls_slots_taken_publishes_the_image_block() {
+        const OTHER_TEB: u64 = 0x0000_7000_0040_C000;
+        /// Dynamic slots the guest took before the image loaded.
+        const TAKEN: u32 = 3;
+        let mut cpu = cpu();
+        let mut state = state(&mut cpu);
+        let template = [0x21_u8, 0x42, 0x63, 0x84];
+        cpu.mem_write(IMAGE_BASE + TEMPLATE_RVA, &template)
+            .expect("write template");
+        attach_thread(&mut cpu, &mut state, TEB_BASE).expect("attach");
+        state.kernel.threads.tls_index_count = TAKEN;
+
+        register_image(&mut cpu, &mut state, IMAGE_BASE, &directory(&template, 0))
+            .expect("register an image whose index is not its image count");
+
+        // The image takes the next process index and writes it into its own
+        // `AddressOfIndex`, so its `__declspec(thread)` accesses read slot 3.
+        let index = read_u64(&mut cpu, IMAGE_BASE + INDEX_RVA) & 0xffff_ffff;
+        assert_eq!(index, u64::from(TAKEN));
+        let array = teb_tls_array_va(TEB_BASE);
+        let block = read_u64(&mut cpu, array + u64::from(TAKEN) * 8);
+        assert_ne!(block, 0, "slot {TAKEN} must hold this thread's block");
+        for dynamic in 0..u64::from(TAKEN) {
+            assert_eq!(
+                read_u64(&mut cpu, array + dynamic * 8),
+                0,
+                "a dynamic slot must stay untouched"
+            );
+        }
+        let mut seeded = [0_u8; 4];
+        cpu.mem_read(block, &mut seeded).expect("read block");
+        assert_eq!(seeded, template);
+
+        // Re-attaching the same thread reuses that block instead of carving a
+        // second one behind the image's back.
+        attach_thread(&mut cpu, &mut state, TEB_BASE).expect("re-attach");
+        assert_eq!(
+            read_u64(&mut cpu, array + u64::from(TAKEN) * 8),
+            block,
+            "a re-attach must not move the block"
+        );
+
+        // A thread that attaches afterwards gets its own block at the same slot.
+        cpu.mem_map(
+            OTHER_TEB,
+            wie_cpu::guest_layout::TEB_PAGE_SIZE,
+            RwxPerms::READ_WRITE,
+        )
+        .expect("map worker TEB");
+        PerThreadTeb::new(OTHER_TEB)
+            .init(
+                &mut cpu,
+                &wie_cpu::TebInit {
+                    stack_top: 0x2010_0000,
+                    stack_limit: 0x2000_0000,
+                    peb_va: 0x0000_0000_7EFD_2000,
+                    client_process_id: wie_cpu::guest_layout::FAKE_GUEST_PROCESS_ID,
+                    client_thread_id: 0x5678,
+                },
+            )
+            .expect("init worker TEB");
+        attach_thread(&mut cpu, &mut state, OTHER_TEB).expect("attach worker");
+        let worker_block = read_u64(&mut cpu, teb_tls_array_va(OTHER_TEB) + u64::from(TAKEN) * 8);
+        assert_ne!(worker_block, 0, "the late thread gets the image's block");
+        assert_ne!(worker_block, block, "each thread owns its own block");
+        let mut worker_seeded = [0_u8; 4];
+        cpu.mem_read(worker_block, &mut worker_seeded)
+            .expect("read worker block");
+        assert_eq!(worker_seeded, template);
     }
 }

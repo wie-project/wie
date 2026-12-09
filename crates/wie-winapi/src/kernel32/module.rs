@@ -1,14 +1,12 @@
 use super::{
     Context, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND, FAKE_ADVAPI32_MODULE,
-    FAKE_GDI32_MODULE, FAKE_KERNEL32_MODULE, FAKE_NTDLL_MODULE, FAKE_USER32_MODULE,
-    FAKE_COMBASE_MODULE, FAKE_WINMM_MODULE, HandlerContext, INVALID_FILE_ATTRIBUTES, Result,
-    WinApiHandlerResult,
-    WinApiState, copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer, dll_loader,
-    find_resource_by_handle, guest_basename, low_u32, paths_match_guest,
-    read_ansi_string_from_cpu,
-    read_guest_ansi_lossy, read_guest_utf16_lossy, read_wide_string_from_cpu, register_resource,
-    write_guest_u64,
+    FAKE_COMBASE_MODULE, FAKE_GDI32_MODULE, FAKE_KERNEL32_MODULE, FAKE_NTDLL_MODULE,
+    FAKE_USER32_MODULE, FAKE_WINMM_MODULE, HandlerContext, INVALID_FILE_ATTRIBUTES, Result,
+    WinApiHandlerResult, WinApiState, copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer,
+    dll_loader, find_resource_by_handle, guest_basename, low_u32, paths_match_guest,
+    read_ansi_string_from_cpu, read_guest_ansi_lossy, read_guest_utf16_lossy,
+    read_wide_string_from_cpu, register_resource, write_guest_u64,
 };
 use crate::user32::lang;
 use crate::win64_args::arg;
@@ -413,7 +411,7 @@ pub(crate) fn resolve_or_load_dll(
         }
         Err(e) => {
             state.module_state.import_resolver = resolver_opt;
-            tracing::warn!("failed to load DLL {}: {e}", name);
+            tracing::warn!("failed to load DLL {}: {e:#}", name);
             state.process.last_error = ERROR_MOD_NOT_FOUND;
             0
         }

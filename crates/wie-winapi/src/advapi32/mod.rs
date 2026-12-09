@@ -451,6 +451,19 @@ pub fn handle_istextunicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
 const FAKE_PROCESS_TOKEN: u64 = 0x0000_0000_7000_0001;
 
+/// `sizeof(TOKEN_MANDATORY_LABEL)`: an 8-byte `Label.Sid` and the 4-byte
+/// `Label.Attributes`, padded to the pointer alignment.
+const MANDATORY_LABEL_SIZE: u32 = 16;
+
+/// `S-1-16-8192`, the medium mandatory level of a normal user process: revision
+/// 1, one sub-authority, identifier authority 16
+/// (`SECURITY_MANDATORY_LABEL_AUTHORITY`), sub-authority
+/// `SECURITY_MANDATORY_MEDIUM_RID`.
+const MEDIUM_MANDATORY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0x00, 0x00];
+
+/// `SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED`: the label is on.
+const MANDATORY_LABEL_ATTRIBUTES: u32 = 0x0000_0060;
+
 /// `BOOL OpenProcessToken(HANDLE ProcessHandle, DWORD DesiredAccess, PHANDLE TokenHandle)`.
 fn handle_open_process_token(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _process = ctx.engine.read_rcx().context("OpenProcessToken RCX")?;
@@ -468,12 +481,12 @@ fn handle_open_process_token(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 /// LPVOID Info, DWORD InfoLength, PDWORD ReturnLength)`.
 ///
 /// WIE's token is one fake handle ([`FAKE_PROCESS_TOKEN`]) with fixed answers,
-/// so this is a class switch over constant payloads. Only the classes that
-/// answer a scalar are modelled: they are the ones a startup path asks (am I
-/// elevated? am I packaged? which session?), and a payload that needs a SID or
-/// a privilege list is a lie no fixture has needed yet — those report
-/// `ERROR_INVALID_PARAMETER` with a `WARN` naming the class, so the next one is
-/// diagnosable instead of silent.
+/// so this is a class switch over constant payloads. Modelled: the classes that
+/// answer a scalar (am I elevated? am I packaged? which session?) plus the one
+/// that carries a SID a startup path inspects unprivileged — `TokenIntegrityLevel`
+/// (Qt and the CRT read the mandatory level to tell a normal run from an
+/// elevated one). A class WIE does not model reports `ERROR_INVALID_PARAMETER`
+/// with a `WARN` naming it, so the next one is diagnosable instead of silent.
 fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     /// `TokenType`.
     const TOKEN_TYPE_INFORMATION: u32 = 8;
@@ -487,6 +500,8 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     const TOKEN_ELEVATION_INFORMATION: u32 = 20;
     /// `TokenHasRestrictions`.
     const TOKEN_HAS_RESTRICTIONS: u32 = 21;
+    /// `TokenIntegrityLevel`.
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
     /// `TokenIsAppContainer`.
     const TOKEN_IS_APP_CONTAINER: u32 = 29;
     /// `TokenPrimary` (winnt.h `TOKEN_TYPE`).
@@ -495,6 +510,16 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     const TOKEN_ELEVATION_TYPE_DEFAULT: u32 = 1;
     /// The one interactive session WIE reports.
     const SESSION_ID: u32 = 1;
+    /// What one modelled class answers: a payload WIE builds for the caller's
+    /// buffer, sized to the class.
+    enum Payload {
+        /// One `DWORD` at offset 0.
+        Scalar(u32),
+        /// `TOKEN_STATISTICS`, all zero but the token type.
+        Statistics,
+        /// `TOKEN_MANDATORY_LABEL` plus the label SID right behind it.
+        MandatoryLabel,
+    }
 
     let engine = &mut *ctx.engine;
     let _token = engine.read_rcx().context("GetTokenInformation RCX")?;
@@ -508,19 +533,27 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     // The fifth argument lives in the caller's home space at `[rsp+0x28]`.
     let return_len_va = crate::win64_args::arg(engine, 4).unwrap_or(0);
 
-    // Payload size and the single scalar it carries, if it is a scalar class.
-    let (needed, scalar): (u32, Option<u32>) = match class {
-        TOKEN_TYPE_INFORMATION => (4, Some(TOKEN_PRIMARY)),
-        TOKEN_SESSION_ID => (4, Some(SESSION_ID)),
-        TOKEN_ELEVATION_TYPE_INFORMATION => (4, Some(TOKEN_ELEVATION_TYPE_DEFAULT)),
+    // Payload size and shape, per class.
+    let (needed, shape): (u32, Payload) = match class {
+        TOKEN_TYPE_INFORMATION => (4, Payload::Scalar(TOKEN_PRIMARY)),
+        TOKEN_SESSION_ID => (4, Payload::Scalar(SESSION_ID)),
+        TOKEN_ELEVATION_TYPE_INFORMATION => (4, Payload::Scalar(TOKEN_ELEVATION_TYPE_DEFAULT)),
         // Not elevated, so not restricted either, and not an app container.
         TOKEN_ELEVATION_INFORMATION | TOKEN_HAS_RESTRICTIONS | TOKEN_IS_APP_CONTAINER => {
-            (4, Some(0))
+            (4, Payload::Scalar(0))
         }
         // `TOKEN_STATISTICS`: two LUIDs, expiration, type, impersonation level,
         // the dynamic charge/available pair, group and privilege counts, and a
         // modified LUID. All zero except a primary token type.
-        TOKEN_STATISTICS_INFORMATION => (56, None),
+        TOKEN_STATISTICS_INFORMATION => (56, Payload::Statistics),
+        // `TOKEN_MANDATORY_LABEL`: the label struct, then the SID it points at
+        // in the same buffer (`Label.Sid` is a fixed-up VA, so the two cannot
+        // be written apart).
+        TOKEN_INTEGRITY_LEVEL => (
+            MANDATORY_LABEL_SIZE
+                .saturating_add(u32::try_from(MEDIUM_MANDATORY_SID.len()).unwrap_or(0)),
+            Payload::MandatoryLabel,
+        ),
         _ => {
             tracing::warn!(
                 target: "wiegui",
@@ -543,12 +576,23 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     }
 
     let mut payload = vec![0_u8; usize::try_from(needed).unwrap_or(0)];
-    if let Some(value) = scalar {
-        payload[0..4].copy_from_slice(&value.to_le_bytes());
-    } else {
-        // TOKEN_STATISTICS.TokenType sits after the two 8-byte LUIDs and the
-        // 8-byte expiration time.
-        payload[24..28].copy_from_slice(&TOKEN_PRIMARY.to_le_bytes());
+    match shape {
+        Payload::Scalar(value) => payload[0..4].copy_from_slice(&value.to_le_bytes()),
+        Payload::Statistics => {
+            // TOKEN_STATISTICS.TokenType sits after the two 8-byte LUIDs and the
+            // 8-byte expiration time.
+            payload[24..28].copy_from_slice(&TOKEN_PRIMARY.to_le_bytes());
+        }
+        Payload::MandatoryLabel => {
+            let sid_va = info_va
+                .checked_add(u64::from(MANDATORY_LABEL_SIZE))
+                .context("token integrity level SID VA overflow")?;
+            let sid_offset = usize::try_from(MANDATORY_LABEL_SIZE).unwrap_or(0);
+            let sid_end = sid_offset.saturating_add(MEDIUM_MANDATORY_SID.len());
+            payload[0..8].copy_from_slice(&sid_va.to_le_bytes());
+            payload[8..12].copy_from_slice(&MANDATORY_LABEL_ATTRIBUTES.to_le_bytes());
+            payload[sid_offset..sid_end].copy_from_slice(&MEDIUM_MANDATORY_SID);
+        }
     }
     engine
         .mem_write(info_va, &payload)
