@@ -8,7 +8,11 @@ use super::*;
 
 use crate::d2d1::brush::BrushRecord;
 use crate::d2d1::gpu_backend::{DrawOp, Paint, rasterize};
-use crate::d2d1::{E_NOTIMPL, IFACE_RENDER_TARGET, color_bytes, utf16_bytes};
+use crate::d2d1::{
+    D2DERR_UNSUPPORTED_PIXEL_FORMAT, E_NOTIMPL, IFACE_DXGI_SURFACE_RENDER_TARGET,
+    IFACE_RENDER_TARGET, color_bytes, utf16_bytes,
+};
+use crate::dxgi::{FORMAT_R8G8B8A8_UNORM, SurfaceRecord};
 
 // ── rendering ──────────────────────────────────────────────────────────────
 
@@ -809,4 +813,190 @@ fn the_stop_table_matches_the_sampler() {
     assert_eq!(table[0], 0);
     let middle = table[(gpu_backend::STOP_TABLE_LEN as usize / 2) * 4];
     assert!(middle.abs_diff(128) <= 2, "{middle}");
+}
+
+// ── DXGI-surface targets ───────────────────────────────────────────────────
+
+/// `DXGI_FORMAT_B8G8R8A8_UNORM`, the layout a swap chain back buffer has.
+const FORMAT_B8G8R8A8_UNORM: u32 = 87;
+
+/// A guest address well clear of `SCRATCH` and of the fixture's object table,
+/// used as a surface's mapped pixels.
+const SURFACE_BITS: u64 = 0x8_0000;
+
+/// Record a DXGI surface over `format` directly: the fixture has no DXGI factory
+/// to create one through.
+fn insert_surface(
+    fixture: &mut Fixture,
+    surface: u64,
+    width: u32,
+    height: u32,
+    format: u32,
+    bits: u64,
+) {
+    fixture.state.dxgi().insert_surface(
+        surface,
+        SurfaceRecord {
+            width,
+            height,
+            format,
+            bits,
+            chain: 0,
+            buffer: 0,
+        },
+    );
+}
+
+/// `ID2D1Factory::CreateDxgiSurfaceRenderTarget`, returning the target's address
+/// (0 when the factory refused).
+fn create_surface_target(fixture: &mut Fixture, surface: u64) -> (u64, u64) {
+    let out = SCRATCH + 0x200;
+    let status = fixture
+        .call_iface(super::IFACE_FACTORY, 15, &[0x8000, surface, 0, out], &[])
+        .expect("create dxgi surface render target");
+    let mut bytes = [0_u8; 8];
+    fixture
+        .engine
+        .mem_read(out, &mut bytes)
+        .expect("read target");
+    (status, u64::from_le_bytes(bytes))
+}
+
+#[test]
+fn create_dxgi_surface_render_target_takes_its_size_from_the_surface() {
+    let mut fixture = Fixture::new();
+    let surface = 0x9000_u64;
+    insert_surface(&mut fixture, surface, 32, 16, FORMAT_B8G8R8A8_UNORM, 0);
+
+    let (status, target) = create_surface_target(&mut fixture, surface);
+    assert_eq!(status, 0, "the factory creates a surface target");
+    assert_ne!(target, 0, "and hands it out");
+    let record = fixture.target(target);
+    assert_eq!(
+        record.iface(),
+        IFACE_DXGI_SURFACE_RENDER_TARGET,
+        "the target answers its own interface id"
+    );
+    assert_eq!(
+        (record.width(), record.height()),
+        (32, 16),
+        "the size is the surface's"
+    );
+}
+
+#[test]
+fn a_dxgi_surface_target_writes_its_frame_into_the_mapped_surface() {
+    let mut fixture = Fixture::new();
+    let surface = 0x9000_u64;
+    let (width, height) = (8_u32, 4_u32);
+    insert_surface(
+        &mut fixture,
+        surface,
+        width,
+        height,
+        FORMAT_B8G8R8A8_UNORM,
+        SURFACE_BITS,
+    );
+    let (status, target) = create_surface_target(&mut fixture, surface);
+    assert_eq!(status, 0);
+    assert_ne!(target, 0);
+
+    for slot in [48_u8, 47, 49] {
+        // BeginDraw, Clear to opaque red, EndDraw.
+        if slot == 47 {
+            fixture.write(&color_bytes(Color::from_rgba8(255, 0, 0, 255)));
+            assert_eq!(
+                fixture
+                    .call_on(
+                        target,
+                        IFACE_DXGI_SURFACE_RENDER_TARGET,
+                        slot,
+                        &[SCRATCH],
+                        &[]
+                    )
+                    .expect("clear"),
+                0
+            );
+        } else {
+            assert_eq!(
+                fixture
+                    .call_on(target, IFACE_DXGI_SURFACE_RENDER_TARGET, slot, &[], &[])
+                    .expect("begin or end draw"),
+                0
+            );
+        }
+    }
+
+    // The frame is the surface's, so its mapped block holds `B, G, R, A` of an
+    // opaque red in every texel.
+    let len = usize::try_from(width * height * 4).expect("pixel bytes");
+    let mut bytes = vec![0_u8; len];
+    fixture
+        .engine
+        .mem_read(SURFACE_BITS, &mut bytes)
+        .expect("read the mapped surface");
+    for texel in bytes.as_chunks::<4>().0 {
+        assert_eq!(texel, &[0, 0, 255, 255], "opaque red, premultiplied ARGB");
+    }
+}
+
+#[test]
+fn a_dxgi_surface_target_swaps_the_channels_of_r8g8b8a8_pixels() {
+    let mut fixture = Fixture::new();
+    let surface = 0x9000_u64;
+    insert_surface(
+        &mut fixture,
+        surface,
+        4,
+        2,
+        FORMAT_R8G8B8A8_UNORM,
+        SURFACE_BITS,
+    );
+    let (status, target) = create_surface_target(&mut fixture, surface);
+    assert_eq!(status, 0, "R8G8B8A8 is a format Direct2D draws into");
+    assert_ne!(target, 0);
+
+    fixture
+        .call_on(target, IFACE_DXGI_SURFACE_RENDER_TARGET, 48, &[], &[])
+        .expect("begin draw");
+    fixture.write(&color_bytes(Color::from_rgba8(0, 128, 255, 255)));
+    fixture
+        .call_on(
+            target,
+            IFACE_DXGI_SURFACE_RENDER_TARGET,
+            47,
+            &[SCRATCH],
+            &[],
+        )
+        .expect("clear");
+    fixture
+        .call_on(target, IFACE_DXGI_SURFACE_RENDER_TARGET, 49, &[], &[])
+        .expect("end draw");
+
+    let mut bytes = [0_u8; 4];
+    fixture
+        .engine
+        .mem_read(SURFACE_BITS, &mut bytes)
+        .expect("read the mapped surface");
+    assert_eq!(bytes, [0, 128, 255, 255], "R, G, B, A — not swapped");
+}
+
+#[test]
+fn create_dxgi_surface_render_target_refuses_a_format_it_cannot_draw() {
+    let mut fixture = Fixture::new();
+    let surface = 0x9000_u64;
+    // `DXGI_FORMAT_R10G10B10A2_UNORM`: real, and not a Direct2D target layout.
+    insert_surface(&mut fixture, surface, 16, 16, 24, 0);
+
+    let (status, target) = create_surface_target(&mut fixture, surface);
+    assert_eq!(status, D2DERR_UNSUPPORTED_PIXEL_FORMAT);
+    assert_eq!(target, 0, "the out-parameter is nulled");
+}
+
+#[test]
+fn create_dxgi_surface_render_target_refuses_a_pointer_that_is_not_a_surface() {
+    let mut fixture = Fixture::new();
+    let (status, target) = create_surface_target(&mut fixture, 0x7000);
+    assert_eq!(status, crate::d2d1::E_INVALIDARG);
+    assert_eq!(target, 0);
 }
