@@ -179,6 +179,11 @@ pub struct Ws2State {
     pending_datagrams: ahash::HashMap<u64, VecDeque<(Vec<u8>, SocketAddr)>>,
     /// Per-socket `setsockopt` state, keyed by handle.
     options: ahash::HashMap<u64, SocketOptions>,
+    /// Bytes the socket's last `WSASend*`/`WSARecv*` moved, keyed by handle.
+    /// That is what `WSAGetOverlappedResult` reports: the operations here
+    /// complete synchronously, so the count has to be kept for the query that
+    /// follows them.
+    transfers: ahash::HashMap<u64, u32>,
     /// Monotonic fake-`SOCKET` allocator.
     next_handle: u64,
     /// The `inet_ntoa` static buffer (16 bytes, allocated on first use).
@@ -192,6 +197,7 @@ impl Default for Ws2State {
             pending_accepts: ahash::HashMap::new(),
             pending_datagrams: ahash::HashMap::new(),
             options: ahash::HashMap::new(),
+            transfers: ahash::HashMap::new(),
             next_handle: SOCKET_HANDLE_BASE,
             ntoa_buf: 0,
         }
@@ -207,12 +213,19 @@ impl Ws2State {
         handle
     }
 
+    /// Record the byte count of the socket's last `WSASend*`/`WSARecv*`
+    /// completion.
+    fn record_transfer(&mut self, handle: u64, bytes: u32) {
+        self.transfers.insert(handle, bytes);
+    }
+
     /// Drop every trace of `handle`: the host object, a parked connection, a
-    /// parked datagram, and its option record.
+    /// parked datagram, its option record, and its last transfer count.
     fn remove_socket(&mut self, handle: u64) -> bool {
         self.pending_accepts.remove(&handle);
         self.pending_datagrams.remove(&handle);
         self.options.remove(&handle);
+        self.transfers.remove(&handle);
         self.sockets.remove(&handle).is_some()
     }
 }
@@ -721,6 +734,7 @@ crate::soft_dispatch::soft_exports! {
     ("wsacreateevent", handle_wsa_create_event),
     ("wsaeventselect", handle_wsa_event_select),
     ("wsagetlasterror", handle_wsagetlasterror),
+    ("wsagetoverlappedresult", handle_wsa_get_overlapped_result),
     ("wsaioctl", handle_wsa_ioctl),
     ("wsapoll", handle_wsa_poll),
     ("wsarecv", handle_wsa_recv),
@@ -2556,13 +2570,11 @@ fn handle_wsa_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     if let Some(code) = err {
         return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
     }
+    let transferred = u32::try_from(total).unwrap_or(0);
     if sent_out != 0 {
-        write_u32(
-            &mut *ctx.engine,
-            sent_out,
-            u32::try_from(total).unwrap_or(0),
-        )?;
+        write_u32(&mut *ctx.engine, sent_out, transferred)?;
     }
+    ctx.state.ws2().record_transfer(socket, transferred);
     finish(&mut *ctx.engine, 0)
 }
 
@@ -2614,13 +2626,11 @@ fn handle_wsa_send_to(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     if let Some(code) = err {
         return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
     }
+    let transferred = u32::try_from(total).unwrap_or(0);
     if sent_out != 0 {
-        write_u32(
-            &mut *ctx.engine,
-            sent_out,
-            u32::try_from(total).unwrap_or(0),
-        )?;
+        write_u32(&mut *ctx.engine, sent_out, transferred)?;
     }
+    ctx.state.ws2().record_transfer(socket, transferred);
     finish(&mut *ctx.engine, 0)
 }
 
@@ -2678,9 +2688,11 @@ fn handle_wsa_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
         ctx.engine.mem_write(ptr, filled)?;
     }
     let _ = peer;
+    let transferred = u32::try_from(n).unwrap_or(0);
     if recvd_out != 0 {
-        write_u32(&mut *ctx.engine, recvd_out, u32::try_from(n).unwrap_or(0))?;
+        write_u32(&mut *ctx.engine, recvd_out, transferred)?;
     }
+    ctx.state.ws2().record_transfer(socket, transferred);
     finish(&mut *ctx.engine, 0)
 }
 
@@ -2722,9 +2734,11 @@ fn handle_wsa_recv_from(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     {
         return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
     }
+    let transferred = u32::try_from(n).unwrap_or(0);
     if recvd_out != 0 {
-        write_u32(&mut *ctx.engine, recvd_out, u32::try_from(n).unwrap_or(0))?;
+        write_u32(&mut *ctx.engine, recvd_out, transferred)?;
     }
+    ctx.state.ws2().record_transfer(socket, transferred);
     finish(&mut *ctx.engine, 0)
 }
 
@@ -2765,6 +2779,47 @@ fn read_datagram_or_stream(
         },
         None => (0, None, Some(WSAENOTCONN)),
     }
+}
+
+/// `BOOL WSAGetOverlappedResult(SOCKET s, LPWSAOVERLAPPED lpOverlapped,
+///                              LPDWORD lpcbTransfer, BOOL fWait,
+///                              LPDWORD lpdwFlags)`
+///
+/// Every overlapped operation in this lane completes synchronously, so the
+/// answer is the count the socket's last `WSASend*`/`WSARecv*` moved: written to
+/// `lpcbTransfer`, and into `lpOverlapped->InternalHigh` exactly as a real
+/// completion leaves it for callers that read the structure instead. `fWait`
+/// has nothing to wait for, and no partial receive is reported, so `lpdwFlags`
+/// comes back zero.
+fn handle_wsa_get_overlapped_result(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let socket = ctx.engine.read_rcx()?;
+    let overlapped_va = ctx.engine.read_rdx()?;
+    let transferred_out = ctx.engine.read_r8()?;
+    let _wait = ctx.engine.read_r9()?;
+    let flags_out = arg(&mut *ctx.engine, 4)?;
+    if transferred_out == 0 {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(&mut *ctx.engine, 0);
+    }
+    if !ctx.state.ws2().sockets.contains_key(&socket) {
+        ctx.state.set_last_error(WSAENOTSOCK);
+        return finish(&mut *ctx.engine, 0);
+    }
+    let transferred = ctx.state.ws2().transfers.get(&socket).copied().unwrap_or(0);
+    write_u32(&mut *ctx.engine, transferred_out, transferred)?;
+    if flags_out != 0 {
+        write_u32(&mut *ctx.engine, flags_out, 0)?;
+    }
+    if overlapped_va != 0 {
+        // OVERLAPPED::Internal (NTSTATUS) then InternalHigh (byte count).
+        write_u64(&mut *ctx.engine, overlapped_va, 0)?;
+        write_u64(
+            &mut *ctx.engine,
+            overlapped_va.wrapping_add(8),
+            u64::from(transferred),
+        )?;
+    }
+    finish(&mut *ctx.engine, 1)
 }
 
 fn handle_wsa_create_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -3187,6 +3242,98 @@ mod tests {
             u32::try_from(SOCKADDR_IN_SIZE).unwrap(),
             "recvfrom must report the address length"
         );
+    }
+
+    /// `WSASendTo` completes synchronously, so the overlapped query that
+    /// follows it reports the datagram length — in `lpcbTransfer` and in the
+    /// `OVERLAPPED` a real completion would have filled in.
+    #[test]
+    fn test_wsagetoverlappedresult_reports_the_last_transfer() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let receiver = bind_udp_loopback(&mut engine, &mut state);
+        let (port, _octets) = bound_port(&mut engine, &mut state, receiver);
+        let sender = new_socket(&mut engine, &mut state, 2, 2);
+
+        // Guest layout: the payload at SCRATCH, then one WSABUF, the
+        // destination sockaddr, the transferred cell, a 32-byte OVERLAPPED and
+        // the flags cell.
+        const WSABUF_VA: u64 = SCRATCH_ALT;
+        const TO_VA: u64 = SCRATCH_ALT + 0x20;
+        const TRANSFERRED_VA: u64 = SCRATCH_ALT + 0x60;
+        const OVERLAPPED_VA: u64 = SCRATCH_ALT + 0x80;
+        const FLAGS_VA: u64 = SCRATCH_ALT + 0xA8;
+
+        let payload = b"wie-overlapped";
+        let payload_len = u64::try_from(payload.len()).unwrap();
+        engine.mem_write(SCRATCH, payload).expect("write payload");
+        drop(write_u32(
+            &mut engine,
+            WSABUF_VA,
+            u32::try_from(payload.len()).unwrap(),
+        ));
+        drop(write_u64(&mut engine, WSABUF_VA + 8, SCRATCH));
+        write_sockaddr_in(&mut engine, TO_VA, port, [127, 0, 0, 1]);
+
+        write_args(&mut engine, [sender, WSABUF_VA, 1, 0]);
+        write_stack_args(&mut engine, &[0, TO_VA, SOCKADDR_IN_SIZE, OVERLAPPED_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsasendto"),
+            0,
+            "WSASendTo reports success"
+        );
+
+        // WSAGetOverlappedResult(s, overlapped, &transferred, TRUE, &flags).
+        write_args(&mut engine, [sender, OVERLAPPED_VA, TRANSFERRED_VA, 1]);
+        write_stack_args(&mut engine, &[FLAGS_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsagetoverlappedresult"),
+            1,
+            "a completed operation reports TRUE"
+        );
+        assert_eq!(
+            read_u32(&mut engine, TRANSFERRED_VA).expect("transferred"),
+            u32::try_from(payload.len()).unwrap(),
+            "the byte count is the datagram length"
+        );
+        assert_eq!(read_u32(&mut engine, FLAGS_VA).expect("flags"), 0);
+        assert_eq!(
+            read_u64(&mut engine, OVERLAPPED_VA + 8).expect("InternalHigh"),
+            payload_len,
+            "OVERLAPPED::InternalHigh carries the same count"
+        );
+        assert_eq!(
+            read_u64(&mut engine, OVERLAPPED_VA).expect("Internal"),
+            0,
+            "OVERLAPPED::Internal is STATUS_SUCCESS"
+        );
+    }
+
+    /// The two documented failures: a socket that was never created, and a
+    /// missing length cell.
+    #[test]
+    fn test_wsagetoverlappedresult_rejects_bad_arguments() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+
+        write_args(&mut engine, [0x3300, 0, SCRATCH, 0]);
+        write_stack_args(&mut engine, &[0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsagetoverlappedresult"),
+            0,
+            "an unknown socket reports FALSE"
+        );
+        assert_eq!(state.process.last_error, WSAENOTSOCK);
+
+        let handle = new_socket(&mut engine, &mut state, 2, 2);
+        write_args(&mut engine, [handle, 0, 0, 0]);
+        write_stack_args(&mut engine, &[0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsagetoverlappedresult"),
+            0,
+            "a null lpcbTransfer reports FALSE"
+        );
+        assert_eq!(state.process.last_error, WSAEFAULT);
     }
 
     #[test]

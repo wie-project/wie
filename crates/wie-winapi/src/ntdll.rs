@@ -19,9 +19,11 @@ use crate::guest_memory::{
 use crate::kernel32::{
     INVALID_HANDLE_VALUE, find_open_file, handle_delete_critical_section,
     handle_enter_critical_section, handle_heap_alloc, handle_heap_free, handle_heap_realloc,
-    handle_initialize_critical_section, handle_leave_critical_section, handle_rtl_capture_context,
-    handle_rtl_unwind_ex, handle_sleep, is_open_file_handle, persist_open_file_to_host,
-    read_wide_string_from_cpu, sync_open_bytes_to_virtual,
+    handle_initialize_condition_variable, handle_initialize_critical_section,
+    handle_leave_critical_section, handle_rtl_capture_context, handle_rtl_unwind_ex, handle_sleep,
+    handle_sleep_condition_variable_cs, handle_sleep_condition_variable_srw,
+    handle_wake_all_condition_variable, handle_wake_condition_variable, is_open_file_handle,
+    persist_open_file_to_host, read_wide_string_from_cpu, sync_open_bytes_to_virtual,
 };
 use crate::win64_args::arg;
 use crate::{HandlerContext, KernelHandle, WinApiHandlerResult};
@@ -136,6 +138,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "rtlimagervatova",
     "rtlinitializebitmap",
     "rtlinitializecriticalsection",
+    "rtlinitializeconditionvariable",
     "rtlinitunicodestring",
     "rtlipv6addresstostringexw",
     "rtlipv6stringtoaddressw",
@@ -152,6 +155,8 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "rtlreallocateheap",
     "rtlsetbits",
     "rtlsetenvironmentvariable",
+    "rtlsleepconditionvariablecs",
+    "rtlsleepconditionvariablesrw",
     "rtltimetosecondssince1970",
     "rtlunicodetomultibyten",
     "rtlunicodetomultibytesize",
@@ -160,6 +165,8 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "rtlvirtualunwind2",
     "rtlwaitonaddress",
     "rtlwakeaddresssingle",
+    "rtlwakeallconditionvariable",
+    "rtlwakeconditionvariable",
     "rtlzeromemory",
     "wine_get_host_version",
 ];
@@ -209,6 +216,13 @@ pub fn dispatch_ntdll(
         "rtlimagervatosection" => Ok(Some(handle_rtl_image_rva_to_section(ctx)?)),
         "rtlimagervatova" => Ok(Some(handle_rtl_image_rva_to_va(ctx)?)),
         "rtlinitializecriticalsection" => Ok(Some(handle_initialize_critical_section(ctx)?)),
+        // Wine's PE `kernelbase.dll` reaches the condition variables through
+        // their `Rtl*` spellings, the same way it reaches critical sections.
+        "rtlinitializeconditionvariable" => Ok(Some(handle_initialize_condition_variable(ctx)?)),
+        "rtlwakeconditionvariable" => Ok(Some(handle_wake_condition_variable(ctx)?)),
+        "rtlwakeallconditionvariable" => Ok(Some(handle_wake_all_condition_variable(ctx)?)),
+        "rtlsleepconditionvariablecs" => Ok(Some(handle_sleep_condition_variable_cs(ctx)?)),
+        "rtlsleepconditionvariablesrw" => Ok(Some(handle_sleep_condition_variable_srw(ctx)?)),
         "rtlentercriticalsection" => Ok(Some(handle_enter_critical_section(ctx)?)),
         "rtlleavecriticalsection" => Ok(Some(handle_leave_critical_section(ctx)?)),
         "rtldeletecriticalsection" => Ok(Some(handle_delete_critical_section(ctx)?)),
