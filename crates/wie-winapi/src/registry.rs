@@ -878,20 +878,6 @@ mod tests {
         assert_eq!(cert_sha1_thumbprint(der).len(), 40);
     }
 
-    /// `REG_SZ` payload as the guest reads it back: UTF-16 with its NUL.
-    fn reg_sz_text(value: &RegistryValue) -> String {
-        let units: Vec<u16> = value
-            .data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
-        String::from_utf16_lossy(&units)
-            .trim_end_matches('\0')
-            .to_owned()
-    }
-
     #[test]
     fn drivers32_seeds_the_pinned_codec_table() {
         let mut store = RegistryState::default();
