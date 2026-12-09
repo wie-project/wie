@@ -1,15 +1,12 @@
 //! Descriptor sets, pipeline layouts, render passes, framebuffers, and compute
 //! and graphics pipelines.
 //!
-//! # Render passes are recorded, not executed
+//! # A render pass is what resolves a draw's attachments
 //!
-//! WIE's render path is the D3D9/OpenGL stack. A Vulkan swapchain presents the
-//! [`crate::gpu::RenderTarget`] surface it was created against, and a recorded
-//! graphics draw is counted rather than rasterised, so a render pass here is a
-//! validated object plus the attachment bookkeeping a guest reads back through
-//! `vkGetRenderAreaGranularity`-shaped queries. `vkCreateGraphicsPipelines`
-//! therefore builds and validates without compiling a Metal render pipeline —
-//! the thing that would silently produce nothing *and* cost a compile.
+//! Subpass zero's colour and depth attachment references, and each
+//! attachment's load and store operation, are recorded here; [`super::graphics`]
+//! reads them when it opens the Metal pass a scope draws into, which is why the
+//! create infos are parsed field by field rather than validated and dropped.
 //!
 //! # Compute pipelines are real
 //!
@@ -139,8 +136,57 @@ impl DescriptorSet {
 pub(crate) struct RenderPass {
     /// Each attachment's `VkFormat`.
     pub(crate) attachment_formats: Vec<u32>,
+    /// Each attachment's `VkAttachmentLoadOp`: 0 load, 1 clear, 2 don't care.
+    pub(crate) load_ops: Vec<u32>,
+    /// Each attachment's `VkAttachmentStoreOp`: 0 store, 1 don't care.
+    pub(crate) store_ops: Vec<u32>,
+    /// The colour attachment indices subpass zero references, in order.
+    pub(crate) color_refs: Vec<u32>,
+    /// The depth (and stencil) attachment index subpass zero references.
+    pub(crate) depth_ref: Option<u32>,
     /// How many subpasses were declared.
     pub(crate) subpasses: u32,
+}
+
+impl RenderPass {
+    /// The load operation of `attachment`, when the pass declared that index.
+    pub(crate) fn load_op(&self, attachment: u32) -> Option<u32> {
+        self.load_ops
+            .get(usize::try_from(attachment).unwrap_or(usize::MAX))
+            .copied()
+    }
+
+    /// The store operation of `attachment`, when the pass declared that index.
+    pub(crate) fn store_op(&self, attachment: u32) -> Option<u32> {
+        self.store_ops
+            .get(usize::try_from(attachment).unwrap_or(usize::MAX))
+            .copied()
+    }
+
+    /// The formats of the colour attachments subpass zero draws into.
+    ///
+    /// A graphics pipeline built against this pass needs exactly these, in this
+    /// order, because that is the order Metal binds its colour attachment
+    /// state in.
+    pub(crate) fn color_formats(&self) -> Vec<u32> {
+        self.color_refs
+            .iter()
+            .filter_map(|reference| {
+                self.attachment_formats
+                    .get(usize::try_from(*reference).unwrap_or(usize::MAX))
+                    .copied()
+            })
+            .collect()
+    }
+
+    /// The format of the depth attachment subpass zero references.
+    pub(crate) fn depth_format(&self) -> Option<u32> {
+        self.depth_ref.and_then(|reference| {
+            self.attachment_formats
+                .get(usize::try_from(reference).unwrap_or(usize::MAX))
+                .copied()
+        })
+    }
 }
 
 /// One `VkFramebuffer`.
@@ -175,7 +221,7 @@ pub(crate) struct PipelineCache {
 pub(crate) enum PipelineKind {
     /// A compute pipeline: lowered to Metal on dispatch.
     Compute,
-    /// A graphics pipeline: validated and recorded, never rasterised.
+    /// A graphics pipeline: rasterised when a scope binds it.
     Graphics,
 }
 
@@ -201,6 +247,10 @@ pub(crate) struct PipelineObject {
     /// The compiled kernel, when this is a compute pipeline on a host with a GPU.
     #[cfg(target_os = "macos")]
     pub(crate) compute: Option<safe_metal::compute::ComputePipeline>,
+    /// The compiled render state, when this is a graphics pipeline on a host
+    /// with a GPU and Metal could build it.
+    #[cfg(target_os = "macos")]
+    pub(crate) graphics: Option<super::graphics::GraphicsPipeline>,
 }
 
 impl fmt::Debug for PipelineObject {
@@ -653,11 +703,17 @@ fn create_render_pass(ctx: &mut HandlerContext<'_>, s_type: u32) -> Result<WinAp
     // attachmentCount(20) pAttachments(24) subpassCount(32).
     let attachment_count = u32_at(ctx.engine, create_info, 20)?;
     let attachments_va = u64_at(ctx.engine, create_info, 24)?;
-    let subpasses = u32_at(ctx.engine, create_info, 32)?;
+    let subpass_count = u32_at(ctx.engine, create_info, 32)?;
+    let subpasses_va = u64_at(ctx.engine, create_info, 40)?;
     let is_v2 = s_type == 100_010_001;
     let stride = if is_v2 { 56 } else { 36 };
     let format_offset = if is_v2 { 20 } else { 4 };
+    // `VkAttachmentDescription`'s load and store operations follow the
+    // format, samples apart: loadOp then storeOp, two `u32` each.
+    let load_op_offset = format_offset + 8;
     let mut attachment_formats = Vec::new();
+    let mut load_ops = Vec::new();
+    let mut store_ops = Vec::new();
     for index in 0..attachment_count.min(8) {
         if attachments_va == 0 {
             break;
@@ -668,13 +724,47 @@ fn create_render_pass(ctx: &mut HandlerContext<'_>, s_type: u32) -> Result<WinAp
             return finish_result(ctx, super::VK_ERROR_FORMAT_NOT_SUPPORTED);
         }
         attachment_formats.push(format);
+        load_ops.push(u32_at(ctx.engine, base, load_op_offset)?);
+        store_ops.push(u32_at(ctx.engine, base, load_op_offset.saturating_add(4))?);
     }
+
+    // Subpass zero: `VkSubpassDescription` (v1) or `…2`, whose colour and
+    // depth references are the ones a draw runs against.
+    let color_count_offset = if is_v2 { 40 } else { 24 };
+    let colors_offset = if is_v2 { 48 } else { 32 };
+    let depth_offset = if is_v2 { 64 } else { 48 };
+    let mut color_refs = Vec::new();
+    let mut depth_ref = None;
+    if subpass_count != 0 && subpasses_va != 0 {
+        let color_count = u32_at(ctx.engine, subpasses_va, color_count_offset)?;
+        let colors_va = u64_at(ctx.engine, subpasses_va, colors_offset)?;
+        for index in 0..color_count.min(8) {
+            if colors_va == 0 {
+                break;
+            }
+            // `VkAttachmentReference`: attachment(0) layout(4), stride 8.
+            color_refs.push(u32_at(
+                ctx.engine,
+                colors_va,
+                u64::from(index).saturating_mul(8),
+            )?);
+        }
+        let depth_va = u64_at(ctx.engine, subpasses_va, depth_offset)?;
+        if depth_va != 0 {
+            depth_ref = Some(u32_at(ctx.engine, depth_va, 0)?);
+        }
+    }
+
     let handle = ctx.state.vulkan().next_id();
     ctx.state.vulkan().render_passes.insert(
         handle,
         RenderPass {
             attachment_formats,
-            subpasses,
+            load_ops,
+            store_ops,
+            color_refs,
+            depth_ref,
+            subpasses: subpass_count,
         },
     );
     super::write_u64(ctx.engine, pass_out, handle)?;
@@ -1018,6 +1108,8 @@ pub(crate) fn handle_vk_create_compute_pipelines(
                 workgroup_size: entry.workgroup_size,
                 #[cfg(target_os = "macos")]
                 compute,
+                #[cfg(target_os = "macos")]
+                graphics: None,
             },
         );
         crate::guest_memory::write_u64(
@@ -1034,9 +1126,17 @@ pub(crate) fn handle_vk_create_compute_pipelines(
 
 /// Handles `vulkan-1.dll!vkCreateGraphicsPipelines`.
 ///
-/// Builds and validates the object without a Metal render pipeline: a recorded
-/// draw is not rasterised by this host (see the module docs), so a compile here
-/// would cost a Metal pipeline state nobody draws with.
+/// Builds the object and, on a host with a GPU, the Metal render pipeline a
+/// draw runs: the vertex and fragment stages come from their SPIR-V modules
+/// ([`super::shader`]), the vertex fetch description and the blend state from
+/// the create info, and the attachment formats from the render pass the
+/// pipeline is created against.
+///
+/// A stage Metal refuses does not fail the call: the object is still created,
+/// with no Metal pipeline, and the draws that would use it are skipped — see
+/// [`super::graphics`] for why. `VK_ERROR_INVALID_SHADER_NV` is returned
+/// alongside the created handle, because Vulkan lets a driver report a pipeline
+/// compile failure that way while leaving the handle usable.
 pub(crate) fn handle_vk_create_graphics_pipelines(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -1050,47 +1150,108 @@ pub(crate) fn handle_vk_create_graphics_pipelines(
     if !ctx.state.vulkan().devices.contains_key(&device) {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
+    let mut result = VK_SUCCESS;
     for index in 0..count {
-        // `VkGraphicsPipelineCreateInfo`: … stageCount(20) pStages(24) …
-        // layout(104), stride 144.
+        // `VkGraphicsPipelineCreateInfo`, stride 144.
         let base = offset_of(create_infos, u64::from(index).saturating_mul(144));
-        let stage_count = u32_at(ctx.engine, base, 20)?;
-        let stages = u64_at(ctx.engine, base, 24)?;
-        let layout = u64_at(ctx.engine, base, 104)?;
-        let Some(layout_record) = ctx.state.vulkan().pipeline_layouts.get(&layout) else {
+        let Some(mut spec) = super::graphics::read_spec(ctx, base)? else {
+            return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+        };
+        let Some(layout_record) = ctx.state.vulkan().pipeline_layouts.get(&spec.layout) else {
             return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
         };
         let push_constant_size = layout_record.push_constant_size;
-        if stage_count != 0 && stages == 0 {
-            return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+
+        // The attachment formats are what tells Metal which pixel formats the
+        // pipeline is compatible with: a `VkRenderPass` answers them for a
+        // pipeline created against one, and the `pNext` rendering info answers
+        // them for a dynamic-rendering pipeline.
+        if spec.render_pass != 0 {
+            let Some(pass) = ctx.state.vulkan().render_passes.get(&spec.render_pass) else {
+                return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+            };
+            if spec.subpass != 0 {
+                // Attachments are taken from subpass zero, which is the only
+                // one a Metal pass can model: a later subpass reads a different
+                // attachment set, so a pipeline for one draws with the wrong
+                // formats rather than failing.
+                tracing::warn!(
+                    target: "wiegui",
+                    subpass = spec.subpass,
+                    "vkCreateGraphicsPipelines targets a subpass past zero; subpass zero's \
+                     attachment formats are used"
+                );
+            }
+            spec.color_formats = pass.color_formats();
+            spec.depth_format = pass.depth_format();
+        } else if let Some((formats, depth)) = super::graphics::read_rendering_formats(ctx, base)? {
+            spec.color_formats = formats;
+            spec.depth_format = depth;
         }
+
+        // The descriptor mapping and push-constant flag come from the stages'
+        // modules, exactly as a compute pipeline's do. Both stages' maps are
+        // concatenated: a vertex module and a fragment module translate
+        // independently, so the same `(set, binding)` can be a different slot
+        // in each, and binding both is what makes either one right.
         let mut module_handle = 0;
         let mut entry_point = String::new();
         let mut bindings = Vec::new();
         let mut has_push_constants = false;
-        for stage_index in 0..stage_count.min(8) {
-            let stage = read_stage(
-                ctx,
-                offset_of(stages, u64::from(stage_index).saturating_mul(48)),
-            )?;
+        for stage in [spec.vertex.as_ref(), spec.fragment.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             let Some(module) = ctx.state.vulkan().shader_modules.get(&stage.module) else {
                 return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
             };
-            if entry_point.is_empty() {
+            if module_handle == 0 {
                 module_handle = stage.module;
-                bindings = module.bindings.clone();
-                has_push_constants = module.has_push_constants;
                 entry_point = module
-                    .entry_point(&stage.name)
+                    .entry_point(&stage.entry)
                     .map(|entry| entry.spv_name.clone())
-                    .unwrap_or_else(|| stage.name.clone());
+                    .unwrap_or_else(|| stage.entry.clone());
+            }
+            has_push_constants |= module.has_push_constants;
+            for binding in &module.bindings {
+                if !bindings.contains(binding) {
+                    bindings.push(binding.clone());
+                }
             }
         }
+
+        #[cfg(target_os = "macos")]
+        let gpu = ctx.state.vulkan().gpu_of(device);
+        #[cfg(target_os = "macos")]
+        let graphics_state = match gpu.as_ref() {
+            Some(gpu) => {
+                let modules = &ctx.state.vulkan().shader_modules;
+                match super::graphics::build(&spec, modules, gpu.device()) {
+                    Ok(state) => Some(state),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "wiegui",
+                            %error,
+                            entry_point = %entry_point,
+                            "vkCreateGraphicsPipelines could not build a Metal pipeline"
+                        );
+                        if result == VK_SUCCESS {
+                            result = VK_ERROR_INVALID_SHADER_NV;
+                        }
+                        None
+                    }
+                }
+            }
+            // No GPU: the object is created and every draw is skipped, which is
+            // the documented CPU fallback.
+            None => None,
+        };
+
         let handle = ctx.state.vulkan().next_id();
         ctx.state.vulkan().pipelines.insert(
             handle,
             PipelineObject {
-                layout,
+                layout: spec.layout,
                 shader: module_handle,
                 entry_point,
                 kind: PipelineKind::Graphics,
@@ -1100,6 +1261,8 @@ pub(crate) fn handle_vk_create_graphics_pipelines(
                 workgroup_size: [1, 1, 1],
                 #[cfg(target_os = "macos")]
                 compute: None,
+                #[cfg(target_os = "macos")]
+                graphics: graphics_state,
             },
         );
         crate::guest_memory::write_u64(
@@ -1108,7 +1271,7 @@ pub(crate) fn handle_vk_create_graphics_pipelines(
             handle,
         )?;
     }
-    finish_success(ctx)
+    finish_result(ctx, result)
 }
 
 /// Handles `vulkan-1.dll!vkDestroyPipeline`.

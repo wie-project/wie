@@ -26,13 +26,20 @@
 //! the difference — Vulkan allows either — and the alternative is a background
 //! thread whose completion order no test could pin.
 //!
-//! # What a recorded draw does
+//! # A render scope is replayed as a unit
 //!
-//! Nothing rasterises. `vkCmdDraw` counts and validates; the graphics pipeline
-//! it binds was built without a Metal render pipeline state on purpose (see
-//! [`super::pipeline`]). A Vulkan program that expects pixels from a graphics
-//! pipeline gets the swapchain surface this host already presents, which is the
-//! D3D9/OpenGL render path.
+//! `vkCmdBeginRenderPass` / `vkCmdBeginRendering` open a scope and the matching
+//! end closes it; `vkQueueSubmit` replays everything between the two through
+//! one [`safe_metal::render::RenderEncoder`] ([`super::graphics::replay_pass`]).
+//! A scope is the unit because Vulkan forbids transfers inside a render pass,
+//! so nothing in it needs the mutable access to the state a copy needs — which
+//! is exactly what the executor's immutable borrow of the state allows, since
+//! the encoder borrows the textures it draws into.
+//!
+//! Each draw carries the whole state it was recorded with (pipeline, descriptor
+//! sets, push constants, vertex and index buffers, viewport, scissor), so a
+//! secondary command buffer can be spliced into a primary without either one
+//! depending on the other's bind order.
 #![expect(
     dead_code,
     reason = "Vulkan create-info records: see the Recorded state note above"
@@ -77,7 +84,7 @@ pub(crate) enum RecordingState {
 
 /// One region of a `vkCmdCopyBuffer`.
 #[derive(Debug, Clone, Copy)]
-struct BufferCopy {
+pub(crate) struct BufferCopy {
     src_offset: u64,
     dst_offset: u64,
     size: u64,
@@ -85,7 +92,7 @@ struct BufferCopy {
 
 /// One region of a `vkCmdCopyBufferToImage` / `vkCmdCopyImageToBuffer`.
 #[derive(Debug, Clone, Copy)]
-struct BufferImageCopy {
+pub(crate) struct BufferImageCopy {
     buffer_offset: u64,
     buffer_row_length: u32,
     buffer_image_height: u32,
@@ -95,26 +102,222 @@ struct BufferImageCopy {
 
 /// One region of a `vkCmdCopyImage`.
 #[derive(Debug, Clone, Copy)]
-struct ImageCopy {
+pub(crate) struct ImageCopy {
     src_offset: (u32, u32, u32),
     dst_offset: (u32, u32, u32),
     extent: (u32, u32, u32),
 }
 
-/// The binding state a dispatch was recorded with.
-#[derive(Debug, Clone)]
-struct Bindings {
+/// The binding state a command was recorded with.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Bindings {
     /// The `VkPipeline` in force.
-    pipeline: u64,
+    pub(crate) pipeline: u64,
     /// The `VkDescriptorSet` per set index.
-    sets: Vec<(u32, u64)>,
+    pub(crate) sets: Vec<(u32, u64)>,
     /// The push-constant block, as `vkCmdPushConstants` left it.
-    push_constants: Vec<u8>,
+    pub(crate) push_constants: Vec<u8>,
+}
+
+/// One `VkViewport`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Viewport {
+    /// `x`, in pixels.
+    pub(crate) x: f32,
+    /// `y`, in pixels.
+    pub(crate) y: f32,
+    /// `width`, in pixels.
+    pub(crate) width: f32,
+    /// `height`, in pixels.
+    pub(crate) height: f32,
+    /// `minDepth`, in `0..=1`.
+    pub(crate) min_depth: f32,
+    /// `maxDepth`, in `0..=1`.
+    pub(crate) max_depth: f32,
+}
+
+/// One `VkRect2D` used as a scissor.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Scissor {
+    /// `offset.x`.
+    pub(crate) x: i32,
+    /// `offset.y`.
+    pub(crate) y: i32,
+    /// `extent.width`.
+    pub(crate) width: u32,
+    /// `extent.height`.
+    pub(crate) height: u32,
+}
+
+/// The sixteen bytes of one `VkClearValue`.
+pub(crate) type ClearValue = [u8; 16];
+
+/// The state a draw was recorded with.
+///
+/// Everything a draw needs is captured at record time, which is Vulkan's own
+/// model: a `vkCmdBindPipeline` affects the commands recorded after it, not
+/// what the queue does later.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DrawState {
+    /// The pipeline, descriptor sets and push constants.
+    pub(crate) bindings: Bindings,
+    /// The vertex buffers, as `(binding, buffer, offset)`.
+    pub(crate) vertex_buffers: Vec<(u32, u64, u64)>,
+    /// The index buffer, as `(buffer, offset, VkIndexType)`.
+    pub(crate) index_buffer: Option<(u64, u64, u32)>,
+    /// The viewport the guest set, when it set one.
+    pub(crate) viewport: Option<Viewport>,
+    /// The scissor the guest set, when it set one.
+    pub(crate) scissor: Option<Scissor>,
+}
+
+/// What a recorded draw assembles.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DrawMode {
+    /// `vkCmdDraw`.
+    Vertices {
+        /// `firstVertex`.
+        first_vertex: u32,
+        /// `vertexCount`.
+        vertex_count: u32,
+        /// `instanceCount`.
+        instance_count: u32,
+        /// `firstInstance`.
+        first_instance: u32,
+    },
+    /// `vkCmdDrawIndexed`.
+    Indices {
+        /// `firstIndex`.
+        first_index: u32,
+        /// `indexCount`.
+        index_count: u32,
+        /// `vertexOffset`.
+        vertex_offset: i32,
+        /// `instanceCount`.
+        instance_count: u32,
+        /// `firstInstance`.
+        first_instance: u32,
+    },
+}
+
+/// One attachment of a `vkCmdBeginRendering` scope.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RenderingAttachment {
+    /// The `VkImageView`.
+    pub(crate) view: u64,
+    /// `VkAttachmentLoadOp`.
+    pub(crate) load: u32,
+    /// `VkAttachmentStoreOp`.
+    pub(crate) store: u32,
+    /// The `VkClearValue` that follows the two operations.
+    pub(crate) clear: ClearValue,
+}
+
+/// Where one render scope's attachments come from.
+#[derive(Debug, Clone)]
+pub(crate) enum PassTarget {
+    /// `vkCmdBeginRenderPass`: a `VkRenderPass` and a `VkFramebuffer`.
+    Framebuffer {
+        /// The `VkRenderPass`.
+        render_pass: u64,
+        /// The `VkFramebuffer`.
+        framebuffer: u64,
+        /// `renderArea`, as `(x, y, width, height)`.
+        area: (i32, i32, u32, u32),
+        /// The `VkClearValue` per attachment index.
+        clears: Vec<ClearValue>,
+    },
+    /// `vkCmdBeginRendering`: the attachments are named directly.
+    Dynamic {
+        /// The colour attachments, in order.
+        colors: Vec<RenderingAttachment>,
+        /// The depth attachment.
+        depth: Option<RenderingAttachment>,
+        /// The stencil attachment.
+        stencil: Option<RenderingAttachment>,
+        /// `renderArea`, as `(x, y, width, height)`.
+        area: (i32, i32, u32, u32),
+    },
 }
 
 /// One recorded command.
 #[derive(Debug, Clone)]
-enum Recorded {
+pub(crate) enum Recorded {
+    /// `vkCmdBeginRenderPass` or `vkCmdBeginRendering`.
+    BeginPass {
+        /// The scope's attachments.
+        target: PassTarget,
+    },
+    /// `vkCmdEndRenderPass` or `vkCmdEndRendering`.
+    EndPass,
+    /// `vkCmdSetViewport`.
+    SetViewport {
+        /// The viewport, when the guest set one.
+        viewport: Option<Viewport>,
+    },
+    /// `vkCmdSetScissor`.
+    SetScissor {
+        /// The scissor, when the guest set one.
+        scissor: Option<Scissor>,
+    },
+    /// `vkCmdBindVertexBuffers`.
+    BindVertexBuffers {
+        /// The bindings, as `(binding, buffer, offset)`.
+        buffers: Vec<(u32, u64, u64)>,
+    },
+    /// `vkCmdBindIndexBuffer`.
+    BindIndexBuffer {
+        /// The index buffer.
+        buffer: u64,
+        /// Where the indices start.
+        offset: u64,
+        /// `VkIndexType`: 0 `UINT16`, 1 `UINT32`.
+        index_type: u32,
+    },
+    /// `vkCmdDraw` or `vkCmdDrawIndexed`.
+    Draw {
+        /// What was bound when the draw was recorded.
+        state: DrawState,
+        /// What it assembles.
+        mode: DrawMode,
+    },
+    /// `vkCmdBeginQuery`.
+    BeginQuery {
+        /// The `VkQueryPool`.
+        pool: u64,
+        /// Which query inside it.
+        query: u32,
+    },
+    /// `vkCmdEndQuery`.
+    EndQuery {
+        /// The `VkQueryPool`.
+        pool: u64,
+        /// Which query inside it.
+        query: u32,
+    },
+    /// `vkCmdWriteTimestamp`.
+    WriteTimestamp {
+        /// The `VkQueryPool`.
+        pool: u64,
+        /// Which query inside it.
+        query: u32,
+        /// `VkPipelineStageFlagBits` the timestamp is taken at.
+        stage: u32,
+    },
+    /// `vkCmdResetQueryPool`.
+    ResetQueryPool {
+        /// The `VkQueryPool`.
+        pool: u64,
+        /// The first query it resets.
+        first: u32,
+        /// How many it resets.
+        count: u32,
+    },
+    /// `vkCmdExecuteCommands`.
+    ExecuteCommands {
+        /// The secondary command buffers, in order.
+        command_buffers: Vec<u64>,
+    },
     /// `vkCmdDispatch`.
     Dispatch {
         /// What was bound.
@@ -210,13 +413,21 @@ pub(crate) struct CommandBufferObject {
     /// `VK_COMMAND_BUFFER_LEVEL_*`.
     pub(crate) level: u32,
     /// What has been recorded.
-    commands: Vec<Recorded>,
+    pub(crate) commands: Vec<Recorded>,
     /// The pipeline bound for subsequent dispatches.
     bound_pipeline: u64,
     /// The descriptor sets bound, by set index.
     bound_sets: Vec<(u32, u64)>,
     /// The push-constant bytes.
     push_constants: Vec<u8>,
+    /// The vertex buffers bound for subsequent draws.
+    vertex_buffers: Vec<(u32, u64, u64)>,
+    /// The index buffer bound for subsequent indexed draws.
+    index_buffer: Option<(u64, u64, u32)>,
+    /// The viewport set for subsequent draws.
+    viewport: Option<Viewport>,
+    /// The scissor set for subsequent draws.
+    scissor: Option<Scissor>,
     /// How many draws were recorded, for the runtime profile.
     pub(crate) draws: u64,
     /// Whether a render pass or a dynamic-rendering scope is open.
@@ -225,7 +436,7 @@ pub(crate) struct CommandBufferObject {
 
 impl CommandBufferObject {
     /// A fresh, unrecorded command buffer.
-    fn new(pool: u64, level: u32) -> Self {
+    pub(crate) fn new(pool: u64, level: u32) -> Self {
         Self {
             pool,
             state: RecordingState::Initial,
@@ -234,6 +445,10 @@ impl CommandBufferObject {
             bound_pipeline: 0,
             bound_sets: Vec::new(),
             push_constants: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            viewport: None,
+            scissor: None,
             draws: 0,
             rendering: false,
         }
@@ -245,6 +460,10 @@ impl CommandBufferObject {
         self.bound_pipeline = 0;
         self.bound_sets.clear();
         self.push_constants.clear();
+        self.vertex_buffers.clear();
+        self.index_buffer = None;
+        self.viewport = None;
+        self.scissor = None;
         self.draws = 0;
         self.rendering = false;
         self.state = RecordingState::Initial;
@@ -256,6 +475,17 @@ impl CommandBufferObject {
             pipeline: self.bound_pipeline,
             sets: self.bound_sets.clone(),
             push_constants: self.push_constants.clone(),
+        }
+    }
+
+    /// The graphics state as a draw captures it.
+    fn draw_state(&self) -> DrawState {
+        DrawState {
+            bindings: self.bindings(),
+            vertex_buffers: self.vertex_buffers.clone(),
+            index_buffer: self.index_buffer,
+            viewport: self.viewport,
+            scissor: self.scissor,
         }
     }
 }
@@ -544,7 +774,7 @@ pub(crate) fn handle_vk_reset_command_buffer(
 // ── Handlers: recording ────────────────────────────────────────────────────
 
 /// The command buffer a recording call names, if it is recording.
-fn recording<'a>(
+pub(crate) fn recording<'a>(
     ctx: &'a mut HandlerContext<'_>,
     handle: u64,
 ) -> Option<&'a mut CommandBufferObject> {
@@ -906,8 +1136,9 @@ pub(crate) fn handle_vk_cmd_copy_image(
 
 /// Handles `vulkan-1.dll!vkCmdBeginRenderPass`.
 ///
-/// Validates the framebuffer's lifetime and marks the scope open; see the module
-/// docs for why nothing is rasterised.
+/// Records the scope, its render area and its clear values. Whether the scope
+/// rasterises anything is decided at submission, by whether the attachments
+/// have GPU textures ([`super::graphics`]).
 pub(crate) fn handle_vk_cmd_begin_render_pass(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -929,9 +1160,29 @@ pub(crate) fn handle_vk_cmd_begin_render_pass(
     if record.render_pass != render_pass {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
-    if let Some(record) = recording(ctx, command_buffer) {
-        record.rendering = true;
+    let area = read_rect(ctx, begin_info, 32)?;
+    let clear_count = u32_at(ctx.engine, begin_info, 48)?;
+    let clears_va = u64_at(ctx.engine, begin_info, 56)?;
+    let clears = read_clears(ctx, clears_va, clear_count)?;
+    let target = PassTarget::Framebuffer {
+        render_pass,
+        framebuffer,
+        area,
+        clears,
+    };
+    let Some(record) = recording(ctx, command_buffer) else {
+        return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+    };
+    if record.rendering {
+        // Vulkan forbids nesting render passes; the outer one stays open.
+        tracing::warn!(
+            target: "wiegui",
+            "vkCmdBeginRenderPass inside a render pass: the inner one is ignored"
+        );
+        return finish_success(ctx);
     }
+    record.rendering = true;
+    record.commands.push(Recorded::BeginPass { target });
     finish_success(ctx)
 }
 
@@ -940,13 +1191,19 @@ pub(crate) fn handle_vk_cmd_end_render_pass(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let command_buffer = arg(ctx.engine, 0)?;
-    if let Some(record) = recording(ctx, command_buffer) {
-        record.rendering = false;
-    }
+    let Some(record) = recording(ctx, command_buffer) else {
+        return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+    };
+    record.rendering = false;
+    record.commands.push(Recorded::EndPass);
     finish_success(ctx)
 }
 
 /// Handles `vulkan-1.dll!vkCmdBeginRendering`.
+///
+/// The modern path: the attachments are named directly, so no `VkRenderPass`
+/// or `VkFramebuffer` exists to consult and each attachment carries its own
+/// load and store operation.
 pub(crate) fn handle_vk_cmd_begin_rendering(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -958,23 +1215,57 @@ pub(crate) fn handle_vk_cmd_begin_rendering(
     if info == 0 {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
+    let area = read_rect(ctx, info, 20)?;
     let color_count = u32_at(ctx.engine, info, 44)?;
     let colors_va = u64_at(ctx.engine, info, 48)?;
+    let mut colors = Vec::new();
     for index in 0..color_count.min(8) {
         if colors_va == 0 {
             break;
         }
-        // `VkRenderingAttachmentInfo`: sType(0) pNext(8) imageView(16)
-        // imageLayout(24) …
-        let base = offset_of(colors_va, u64::from(index).saturating_mul(64));
-        let view = u64_at(ctx.engine, base, 16)?;
-        if view != 0 && !ctx.state.vulkan().image_views.contains_key(&view) {
+        let base = offset_of(colors_va, u64::from(index).saturating_mul(72));
+        let attachment = read_rendering_attachment(ctx, base)?
+            .ok_or(anyhow::anyhow!("a colour attachment names no image view"))?;
+        if !ctx
+            .state
+            .vulkan()
+            .image_views
+            .contains_key(&attachment.view)
+        {
             return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
         }
+        colors.push(attachment);
     }
-    if let Some(record) = recording(ctx, command_buffer) {
-        record.rendering = true;
+    let depth_va = u64_at(ctx.engine, info, 56)?;
+    let stencil_va = u64_at(ctx.engine, info, 64)?;
+    let depth = if depth_va == 0 {
+        None
+    } else {
+        read_rendering_attachment(ctx, depth_va)?
+    };
+    let stencil = if stencil_va == 0 {
+        None
+    } else {
+        read_rendering_attachment(ctx, stencil_va)?
+    };
+    let target = PassTarget::Dynamic {
+        colors,
+        depth,
+        stencil,
+        area,
+    };
+    let Some(record) = recording(ctx, command_buffer) else {
+        return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+    };
+    if record.rendering {
+        tracing::warn!(
+            target: "wiegui",
+            "vkCmdBeginRendering inside a render pass: the inner one is ignored"
+        );
+        return finish_success(ctx);
     }
+    record.rendering = true;
+    record.commands.push(Recorded::BeginPass { target });
     finish_success(ctx)
 }
 
@@ -985,35 +1276,93 @@ pub(crate) fn handle_vk_cmd_end_rendering(
     handle_vk_cmd_end_render_pass(ctx)
 }
 
+/// Read one `VkRect2D` (`offset.x(0) offset.y(4) extent.width(8)
+/// extent.height(12)`) at `base + offset`.
+fn read_rect(ctx: &mut HandlerContext<'_>, base: u64, offset: u64) -> Result<(i32, i32, u32, u32)> {
+    Ok((
+        i32::from_le_bytes(u32_at(ctx.engine, base, offset)?.to_le_bytes()),
+        i32::from_le_bytes(u32_at(ctx.engine, base, offset.saturating_add(4))?.to_le_bytes()),
+        u32_at(ctx.engine, base, offset.saturating_add(8))?,
+        u32_at(ctx.engine, base, offset.saturating_add(12))?,
+    ))
+}
+
+/// Read `count` `VkClearValue`s: sixteen bytes each, as the guest laid them out.
+fn read_clears(
+    ctx: &mut HandlerContext<'_>,
+    clears_va: u64,
+    count: u32,
+) -> Result<Vec<ClearValue>> {
+    let mut clears = Vec::new();
+    if clears_va == 0 {
+        return Ok(clears);
+    }
+    for index in 0..count.min(8) {
+        let at = offset_of(clears_va, u64::from(index).saturating_mul(16));
+        let bytes = super::bytes_at(ctx.engine, at, 0, 16)?;
+        let mut clear: ClearValue = [0; 16];
+        clear.copy_from_slice(&bytes);
+        clears.push(clear);
+    }
+    Ok(clears)
+}
+
+/// Read one `VkRenderingAttachmentInfo` (`sType(0) pNext(8) imageView(16)
+/// imageLayout(24) resolveMode(28) resolveImageView(32) resolveImageLayout(40)
+/// loadOp(48) storeOp(52) clearValue(56)`).
+fn read_rendering_attachment(
+    ctx: &mut HandlerContext<'_>,
+    base: u64,
+) -> Result<Option<RenderingAttachment>> {
+    let view = u64_at(ctx.engine, base, 16)?;
+    if view == 0 {
+        return Ok(None);
+    }
+    let load = u32_at(ctx.engine, base, 48)?;
+    let store = u32_at(ctx.engine, base, 52)?;
+    let bytes = super::bytes_at(ctx.engine, base, 56, 16)?;
+    let mut clear: ClearValue = [0; 16];
+    clear.copy_from_slice(&bytes);
+    Ok(Some(RenderingAttachment {
+        view,
+        load,
+        store,
+        clear,
+    }))
+}
+
 /// Handles `vulkan-1.dll!vkCmdSetViewport`.
 ///
-/// Recorded state only: a recorded draw here is never rasterised, so the
-/// viewport's only observable effect is the value `vkGetPhysicalDeviceLimits`
-/// already promised.
+/// One viewport is recorded: Metal's render encoder has no multi-viewport call,
+/// so a guest that sets several gets the first, which is the one its draw
+/// covers.
 pub(crate) fn handle_vk_cmd_set_viewport(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let command_buffer = arg(ctx.engine, 0)?;
-    let count = u32::try_from(arg(ctx.engine, 1)?).unwrap_or(0);
-    let viewports = arg(ctx.engine, 2)?;
+    let count = u32::try_from(arg(ctx.engine, 2)?).unwrap_or(0);
+    let viewports = arg(ctx.engine, 3)?;
     if count != 0 && viewports == 0 {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
-    // `VkViewport` is six floats, stride 24; validating the read keeps a bad
-    // pointer from going unnoticed until it faults elsewhere.
-    if count != 0 {
-        super::bytes_at(
-            ctx.engine,
-            viewports,
-            0,
-            usize::try_from(count.min(16))
-                .unwrap_or(0)
-                .saturating_mul(24),
-        )?;
-    }
-    if recording(ctx, command_buffer).is_none() {
+    let viewport = if count == 0 {
+        None
+    } else {
+        // `VkViewport`: x(0) y(4) width(8) height(12) minDepth(16) maxDepth(20).
+        Some(Viewport {
+            x: super::f32_at(ctx.engine, viewports, 0)?,
+            y: super::f32_at(ctx.engine, viewports, 4)?,
+            width: super::f32_at(ctx.engine, viewports, 8)?,
+            height: super::f32_at(ctx.engine, viewports, 12)?,
+            min_depth: super::f32_at(ctx.engine, viewports, 16)?,
+            max_depth: super::f32_at(ctx.engine, viewports, 20)?,
+        })
+    };
+    let Some(record) = recording(ctx, command_buffer) else {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
-    }
+    };
+    record.viewport = viewport;
+    record.commands.push(Recorded::SetViewport { viewport });
     finish_success(ctx)
 }
 
@@ -1022,25 +1371,27 @@ pub(crate) fn handle_vk_cmd_set_scissor(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let command_buffer = arg(ctx.engine, 0)?;
-    let count = u32::try_from(arg(ctx.engine, 1)?).unwrap_or(0);
-    let scissors = arg(ctx.engine, 2)?;
+    let count = u32::try_from(arg(ctx.engine, 2)?).unwrap_or(0);
+    let scissors = arg(ctx.engine, 3)?;
     if count != 0 && scissors == 0 {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
-    if count != 0 {
-        // `VkRect2D` is four `i32`, stride 16.
-        super::bytes_at(
-            ctx.engine,
-            scissors,
-            0,
-            usize::try_from(count.min(16))
-                .unwrap_or(0)
-                .saturating_mul(16),
-        )?;
-    }
-    if recording(ctx, command_buffer).is_none() {
+    let scissor = if count == 0 {
+        None
+    } else {
+        let (x, y, width, height) = read_rect(ctx, scissors, 0)?;
+        Some(Scissor {
+            x,
+            y,
+            width,
+            height,
+        })
+    };
+    let Some(record) = recording(ctx, command_buffer) else {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
-    }
+    };
+    record.scissor = scissor;
+    record.commands.push(Recorded::SetScissor { scissor });
     finish_success(ctx)
 }
 
@@ -1052,19 +1403,29 @@ pub(crate) fn handle_vk_cmd_bind_vertex_buffers(
     let first = u32::try_from(arg(ctx.engine, 1)?).unwrap_or(0);
     let count = u32::try_from(arg(ctx.engine, 2)?).unwrap_or(0);
     let buffers = arg(ctx.engine, 3)?;
-    if count != 0 && buffers == 0 {
+    let offsets = arg(ctx.engine, 4)?;
+    if count != 0 && (buffers == 0 || offsets == 0) {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
+    let mut bound = Vec::new();
     for index in 0..count.min(32) {
         let buffer = u64_at(ctx.engine, buffers, u64::from(index).saturating_mul(8))?;
+        let offset = u64_at(ctx.engine, offsets, u64::from(index).saturating_mul(8))?;
         if buffer != 0 && !ctx.state.vulkan().buffers.contains_key(&buffer) {
             return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
         }
-        let _ = first;
+        bound.push((first.saturating_add(index), buffer, offset));
     }
-    if recording(ctx, command_buffer).is_none() {
+    let Some(record) = recording(ctx, command_buffer) else {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+    };
+    for (binding, _, _) in &bound {
+        record.vertex_buffers.retain(|(slot, _, _)| slot != binding);
     }
+    record.vertex_buffers.extend_from_slice(&bound);
+    record
+        .commands
+        .push(Recorded::BindVertexBuffers { buffers: bound });
     finish_success(ctx)
 }
 
@@ -1074,19 +1435,28 @@ pub(crate) fn handle_vk_cmd_bind_index_buffer(
 ) -> Result<WinApiHandlerResult> {
     let command_buffer = arg(ctx.engine, 0)?;
     let buffer = arg(ctx.engine, 1)?;
+    let offset = arg(ctx.engine, 2)?;
+    let index_type = u32::try_from(arg(ctx.engine, 3)?).unwrap_or(0);
     if !ctx.state.vulkan().buffers.contains_key(&buffer) {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
-    if recording(ctx, command_buffer).is_none() {
+    let Some(record) = recording(ctx, command_buffer) else {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
-    }
+    };
+    record.index_buffer = Some((buffer, offset, index_type));
+    record.commands.push(Recorded::BindIndexBuffer {
+        buffer,
+        offset,
+        index_type,
+    });
     finish_success(ctx)
 }
 
-/// Count one recorded draw.
-fn count_draw(
+/// Record one draw, with the whole state it needs.
+fn record_draw(
     ctx: &mut HandlerContext<'_>,
     command_buffer: u64,
+    mode: DrawMode,
     vertices: u64,
 ) -> Result<WinApiHandlerResult> {
     let Some(record) = recording(ctx, command_buffer) else {
@@ -1096,18 +1466,32 @@ fn count_draw(
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
     record.draws = record.draws.saturating_add(vertices.max(1));
+    let state = record.draw_state();
+    record.commands.push(Recorded::Draw { state, mode });
     finish_success(ctx)
 }
 
 /// Handles `vulkan-1.dll!vkCmdDraw`.
 pub(crate) fn handle_vk_cmd_draw(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let command_buffer = arg(ctx.engine, 0)?;
-    let vertices = arg(ctx.engine, 1)?;
-    let instances = arg(ctx.engine, 3)?;
-    count_draw(
+    let vertex_count = u32::try_from(arg(ctx.engine, 1)?).unwrap_or(0);
+    let instance_count = u32::try_from(arg(ctx.engine, 2)?).unwrap_or(0).max(1);
+    let first_vertex = u32::try_from(arg(ctx.engine, 3)?).unwrap_or(0);
+    let first_instance = u32::try_from(arg(ctx.engine, 4)?).unwrap_or(0);
+    if vertex_count == 0 {
+        return finish_success(ctx);
+    }
+    let mode = DrawMode::Vertices {
+        first_vertex,
+        vertex_count,
+        instance_count,
+        first_instance,
+    };
+    record_draw(
         ctx,
         command_buffer,
-        vertices.saturating_mul(instances.max(1)),
+        mode,
+        u64::from(vertex_count).saturating_mul(u64::from(instance_count)),
     )
 }
 
@@ -1116,12 +1500,30 @@ pub(crate) fn handle_vk_cmd_draw_indexed(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let command_buffer = arg(ctx.engine, 0)?;
-    let indices = arg(ctx.engine, 1)?;
-    let instances = arg(ctx.engine, 3)?;
-    count_draw(
+    let index_count = u32::try_from(arg(ctx.engine, 1)?).unwrap_or(0);
+    let instance_count = u32::try_from(arg(ctx.engine, 2)?).unwrap_or(0).max(1);
+    let first_index = u32::try_from(arg(ctx.engine, 3)?).unwrap_or(0);
+    let vertex_offset = i32::from_le_bytes(
+        u32::try_from(arg(ctx.engine, 4)?)
+            .unwrap_or(0)
+            .to_le_bytes(),
+    );
+    let first_instance = u32::try_from(arg(ctx.engine, 5)?).unwrap_or(0);
+    if index_count == 0 {
+        return finish_success(ctx);
+    }
+    let mode = DrawMode::Indices {
+        first_index,
+        index_count,
+        vertex_offset,
+        instance_count,
+        first_instance,
+    };
+    record_draw(
         ctx,
         command_buffer,
-        indices.saturating_mul(instances.max(1)),
+        mode,
+        u64::from(index_count).saturating_mul(u64::from(instance_count)),
     )
 }
 
@@ -1134,14 +1536,109 @@ pub(crate) fn handle_vk_cmd_draw_indirect(
     if !ctx.state.vulkan().buffers.contains_key(&buffer) {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
-    count_draw(ctx, command_buffer, 1)
+    // The argument buffer holds `(vertexCount, instanceCount, firstVertex,
+    // firstInstance)`, which is exactly `vkCmdDraw`'s own list, so the draw is
+    // recorded with the values the buffer holds when the command buffer is
+    // submitted rather than when it was recorded.
+    let Some(arguments) = super::memory::read_buffer(ctx.state.vulkan(), buffer, 0, 16) else {
+        return finish_success(ctx);
+    };
+    let word = |index: usize| -> u32 {
+        let start = index.saturating_mul(4);
+        let mut bytes = [0_u8; 4];
+        for (slot, byte) in bytes.iter_mut().enumerate() {
+            *byte = arguments
+                .get(start.saturating_add(slot))
+                .copied()
+                .unwrap_or(0);
+        }
+        u32::from_le_bytes(bytes)
+    };
+    let vertex_count = word(0);
+    if vertex_count == 0 {
+        return finish_success(ctx);
+    }
+    let mode = DrawMode::Vertices {
+        first_vertex: word(2),
+        vertex_count,
+        instance_count: word(1).max(1),
+        first_instance: word(3),
+    };
+    record_draw(ctx, command_buffer, mode, u64::from(vertex_count))
 }
 
 /// Handles `vulkan-1.dll!vkCmdDrawIndexedIndirect`.
 pub(crate) fn handle_vk_cmd_draw_indexed_indirect(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_vk_cmd_draw_indirect(ctx)
+    let command_buffer = arg(ctx.engine, 0)?;
+    let buffer = arg(ctx.engine, 1)?;
+    if !ctx.state.vulkan().buffers.contains_key(&buffer) {
+        return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+    }
+    // `(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance)`.
+    let Some(arguments) = super::memory::read_buffer(ctx.state.vulkan(), buffer, 0, 20) else {
+        return finish_success(ctx);
+    };
+    let word = |index: usize| -> u32 {
+        let start = index.saturating_mul(4);
+        let mut bytes = [0_u8; 4];
+        for (slot, byte) in bytes.iter_mut().enumerate() {
+            *byte = arguments
+                .get(start.saturating_add(slot))
+                .copied()
+                .unwrap_or(0);
+        }
+        u32::from_le_bytes(bytes)
+    };
+    let index_count = word(0);
+    if index_count == 0 {
+        return finish_success(ctx);
+    }
+    let mode = DrawMode::Indices {
+        first_index: word(2),
+        index_count,
+        vertex_offset: i32::from_le_bytes(word(3).to_le_bytes()),
+        instance_count: word(1).max(1),
+        first_instance: word(4),
+    };
+    record_draw(ctx, command_buffer, mode, u64::from(index_count))
+}
+
+/// Handles `vulkan-1.dll!vkCmdExecuteCommands`.
+///
+/// Playback is a splice: a secondary's commands are executed in the primary's
+/// recorded order, which is exactly what Vulkan's own inheritance promises.
+pub(crate) fn handle_vk_cmd_execute_commands(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let command_buffer = arg(ctx.engine, 0)?;
+    let count = u32::try_from(arg(ctx.engine, 1)?).unwrap_or(0);
+    let handles = arg(ctx.engine, 2)?;
+    if count != 0 && handles == 0 {
+        return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+    }
+    let mut command_buffers = Vec::new();
+    for index in 0..count.min(64) {
+        let secondary = u64_at(ctx.engine, handles, u64::from(index).saturating_mul(8))?;
+        if !ctx
+            .state
+            .vulkan()
+            .is_dispatchable(secondary, DispatchableKind::CommandBuffer)
+        {
+            return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+        }
+        command_buffers.push(secondary);
+    }
+    let Some(record) = recording(ctx, command_buffer) else {
+        return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+    };
+    if !command_buffers.is_empty() {
+        record
+            .commands
+            .push(Recorded::ExecuteCommands { command_buffers });
+    }
+    finish_success(ctx)
 }
 
 /// Handles `vulkan-1.dll!vkCmdPipelineBarrier`.
@@ -1535,16 +2032,74 @@ fn submit(ctx: &mut HandlerContext<'_>, device: u64, submission: Submission) -> 
 
 /// The CPU path: move real bytes, run no shader.
 fn execute_on_host(ctx: &mut HandlerContext<'_>, submission: &Submission) -> Result<()> {
-    for command_buffer in &submission.command_buffers {
-        let commands = match ctx.state.vulkan().command_buffers.get(command_buffer) {
-            Some(record) => record.commands.clone(),
-            None => continue,
-        };
-        for command in &commands {
-            apply_host_command(ctx, command)?;
+    let commands = flatten(ctx.state.vulkan(), &submission.command_buffers);
+    for command in &commands {
+        apply_host_command(ctx, command)?;
+    }
+    // A query still resolves: a timestamp is the host clock and an occlusion
+    // count is zero, which is the documented answer for a host that rasterised
+    // nothing.
+    super::query::resolve_submission(ctx.state.vulkan(), &commands)?;
+    Ok(())
+}
+
+/// Every command a submission executes, with `vkCmdExecuteCommands` expanded.
+///
+/// A queried list is flattened once, so playback of a secondary is a splice
+/// into the primary's command stream: the secondary's own bind state travels
+/// with each of its draws, which is what makes that correct. `depth` bounds a
+/// cycle — a secondary that executes itself would otherwise recurse forever.
+pub(crate) fn flatten(state: &super::VulkanState, command_buffers: &[u64]) -> Vec<Recorded> {
+    let mut commands = Vec::new();
+    for handle in command_buffers {
+        flatten_one(state, *handle, 0, &mut commands);
+    }
+    commands
+}
+
+/// Append one command buffer's commands, expanding the secondaries it executes.
+fn flatten_one(state: &super::VulkanState, handle: u64, depth: u32, out: &mut Vec<Recorded>) {
+    if depth > MAX_SECONDARY_DEPTH {
+        return;
+    }
+    let Some(record) = state.command_buffers.get(&handle) else {
+        return;
+    };
+    for command in &record.commands {
+        match command {
+            Recorded::ExecuteCommands { command_buffers } => {
+                for secondary in command_buffers {
+                    flatten_one(state, *secondary, depth.saturating_add(1), out);
+                }
+            }
+            command => out.push(command.clone()),
         }
     }
-    Ok(())
+}
+
+/// How deep `vkCmdExecuteCommands` may nest, so a cycle terminates.
+const MAX_SECONDARY_DEPTH: u32 = 8;
+
+/// Where the render scope that starts at `start` ends, exclusive.
+///
+/// A scope is closed by its matching end, and a nested begin (which
+/// [`super::graphics`] ignores, because Metal has one encoder) still counts as
+/// depth so the outer scope is the one found.
+fn scope_end(commands: &[Recorded], start: usize) -> usize {
+    let mut depth = 0_u32;
+    for (index, command) in commands.iter().enumerate().skip(start) {
+        match command {
+            Recorded::BeginPass { .. } => depth = depth.saturating_add(1),
+            Recorded::EndPass => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return index.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    commands.len()
 }
 
 /// Apply one command through host memory.
@@ -1676,7 +2231,23 @@ fn apply_host_command(ctx: &mut HandlerContext<'_>, command: &Recorded) -> Resul
                 }
             }
         }
-        Recorded::Dispatch { .. } | Recorded::DispatchIndirect { .. } => {}
+        // Nothing rasterises and no query runs on the CPU path; a render scope
+        // is dropped and the query commands are resolved at submission by
+        // `super::query`.
+        Recorded::BeginPass { .. }
+        | Recorded::EndPass
+        | Recorded::SetViewport { .. }
+        | Recorded::SetScissor { .. }
+        | Recorded::BindVertexBuffers { .. }
+        | Recorded::BindIndexBuffer { .. }
+        | Recorded::Draw { .. }
+        | Recorded::BeginQuery { .. }
+        | Recorded::EndQuery { .. }
+        | Recorded::WriteTimestamp { .. }
+        | Recorded::ResetQueryPool { .. }
+        | Recorded::ExecuteCommands { .. }
+        | Recorded::Dispatch { .. }
+        | Recorded::DispatchIndirect { .. } => {}
     }
     Ok(())
 }
@@ -1691,6 +2262,11 @@ fn pixel_bytes(state: &super::VulkanState, image: u64) -> u64 {
 }
 
 /// The GPU path: every command becomes a `safe_metal` encoder.
+///
+/// A render scope — the commands between a pass's begin and its end — is
+/// replayed as one slice, because a Metal render encoder has to stay open
+/// across them (see [`super::graphics::replay_pass`]). Everything else is
+/// encoded command by command, in the guest's recorded order.
 #[cfg(target_os = "macos")]
 fn execute_on_gpu(
     ctx: &mut HandlerContext<'_>,
@@ -1719,14 +2295,22 @@ fn execute_on_gpu(
             .map_err(|error| anyhow::anyhow!("Metal wait: {error}"))?;
     }
 
-    for handle in &submission.command_buffers {
-        let commands = match ctx.state.vulkan().command_buffers.get(handle) {
-            Some(record) => record.commands.clone(),
-            None => continue,
-        };
-        for command in &commands {
+    let commands = flatten(ctx.state.vulkan(), &submission.command_buffers);
+    let mut index = 0;
+    while index < commands.len() {
+        if let Recorded::BeginPass { target } = &commands[index] {
+            let end = scope_end(&commands, index);
+            let scope = commands.get(index..end).unwrap_or(&[]);
+            let outcome =
+                super::graphics::replay_pass(ctx.state.vulkan(), &command_buffer, target, scope)?;
+            apply_pass_outcome(ctx.state.vulkan(), &outcome);
+            index = end;
+            continue;
+        }
+        if let Some(command) = commands.get(index) {
             encode_command(ctx, &command_buffer, command)?;
         }
+        index = index.saturating_add(1);
     }
 
     for (semaphore, value) in &submission.signals {
@@ -1749,7 +2333,22 @@ fn execute_on_gpu(
     if let Some(error) = committed.error() {
         anyhow::bail!("Metal command buffer finished with {error:?} ({status:?})");
     }
+    // Every query the submission produced is readable now that the GPU has
+    // finished: an occlusion count from the pool's visibility buffer, a
+    // timestamp from the host clock, statistics from what the scopes counted.
+    super::query::resolve_submission(ctx.state.vulkan(), &commands)?;
     Ok(())
+}
+
+/// Fold one render scope's counters into the query pools it counted into.
+#[cfg(target_os = "macos")]
+fn apply_pass_outcome(state: &mut super::VulkanState, outcome: &super::graphics::PassOutcome) {
+    for (pool, query, counts) in &outcome.statistics {
+        let Some(record) = state.query_pools.get_mut(pool) else {
+            continue;
+        };
+        record.set_statistics(*query, counts);
+    }
 }
 
 /// Lower one recorded command to Metal encoder calls.
@@ -1757,6 +2356,8 @@ fn execute_on_gpu(
 /// A command the Metal encoders cannot express — a fill of a `u32` pattern, an
 /// image upload that needs a texel rectangle — falls back to
 /// [`apply_host_command`], which writes the same shared memory the GPU reads.
+/// A render scope never reaches here: [`execute_on_gpu`] replays the whole
+/// scope before it gets to this function.
 #[cfg(target_os = "macos")]
 fn encode_command(
     ctx: &mut HandlerContext<'_>,
@@ -1866,6 +2467,21 @@ fn encode_command(
         | Recorded::CopyBufferToImage { .. }
         | Recorded::CopyImageToBuffer { .. }
         | Recorded::CopyImage { .. } => apply_host_command(ctx, command),
+        // The scope and query commands are handled by their own passes over the
+        // command list: a scope by `super::graphics::replay_pass`, a query by
+        // `super::query::resolve_submission`.
+        Recorded::BeginPass { .. }
+        | Recorded::EndPass
+        | Recorded::SetViewport { .. }
+        | Recorded::SetScissor { .. }
+        | Recorded::BindVertexBuffers { .. }
+        | Recorded::BindIndexBuffer { .. }
+        | Recorded::Draw { .. }
+        | Recorded::BeginQuery { .. }
+        | Recorded::EndQuery { .. }
+        | Recorded::WriteTimestamp { .. }
+        | Recorded::ResetQueryPool { .. }
+        | Recorded::ExecuteCommands { .. } => Ok(()),
     }
 }
 

@@ -63,6 +63,21 @@ pub(crate) const SIZES_BUFFER_SLOT: u32 = 29;
 /// [`SIZES_BUFFER_SLOT`] and [`PUSH_CONSTANT_SLOT`].
 const MAX_RESOURCE_SLOT: u32 = 28;
 
+/// How many Metal buffer slots a *graphics* module reserves for vertex fetches.
+///
+/// A Vulkan vertex buffer is fetched by the fixed-function input assembler,
+/// which Metal addresses through the same `buffer(n)` namespace a descriptor
+/// buffer uses. A module that declares a `Vertex` or `Fragment` entry point
+/// therefore starts its descriptor buffer slots here, and vertex binding `b`
+/// takes slot `b`: without the reservation, a vertex shader that reads a
+/// uniform block at `(set 0, binding 0)` would bind both at slot 0 and the
+/// draw would read vertex data where the matrix was.
+///
+/// Metal guarantees 31 buffer slots per stage, which leaves slots
+/// `8..=28` for descriptors and the two reserved slots([`SIZES_BUFFER_SLOT`],
+/// [`PUSH_CONSTANT_SLOT`]) above them.
+pub(crate) const VERTEX_BUFFER_SLOTS: u32 = 8;
+
 /// How a resource binding is bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BindingKind {
@@ -86,7 +101,7 @@ impl BindingKind {
 }
 
 /// One `(set, binding)` and the Metal slot it landed in.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BindingSlot {
     /// The Vulkan descriptor set.
     pub(crate) set: u32,
@@ -272,7 +287,17 @@ fn collect_bindings(module: &naga::Module) -> Result<Vec<BindingSlot>, String> {
     }
     declared.sort_unstable();
 
-    let mut counters = (0_u32, 0_u32, 0_u32);
+    // A module with a rasterisation stage is drawn with, so its buffer slots
+    // start above the vertex-fetch slots; a compute-only module keeps slot 0 for
+    // its first descriptor.
+    let graphics = module.entry_points.iter().any(|entry| {
+        matches!(
+            entry.stage,
+            naga::ShaderStage::Vertex | naga::ShaderStage::Fragment
+        )
+    });
+    let buffer_base = if graphics { VERTEX_BUFFER_SLOTS } else { 0 };
+    let mut counters = (buffer_base, 0_u32, 0_u32);
     let mut bindings = Vec::with_capacity(declared.len());
     for (set, binding, kind) in declared {
         let counter = match kind {
@@ -505,14 +530,42 @@ pub(crate) fn compile_kernel(
     entry: &EntryPoint,
     device: &safe_metal::device::Device,
 ) -> Result<safe_metal::compute::ComputePipeline, String> {
+    let function = stage_function(module, entry, safe_metal::library::FunctionKind::Kernel)?;
+    safe_metal::compute::ComputePipeline::new(device, &function)
+        .map_err(|error| format!("Metal compute pipeline: {error}"))
+}
+
+/// Look one entry point up in the library its module compiled to.
+///
+/// `stage` is the kind the pipeline is about to use the function as, so a
+/// module whose translation produced the wrong function type is refused here
+/// rather than by Metal aborting inside `RenderPipelineState::new`.
+///
+/// # Errors
+///
+/// No library (the host has no GPU), no function of that name, or a function
+/// whose Metal kind is not `stage`.
+#[cfg(target_os = "macos")]
+pub(crate) fn stage_function(
+    module: &ShaderModule,
+    entry: &EntryPoint,
+    stage: safe_metal::library::FunctionKind,
+) -> Result<safe_metal::library::Function, String> {
     let Some(library) = module.library.as_ref() else {
         return Err("no Metal library: this host has no GPU".to_owned());
     };
     let function = library
         .function(&entry.msl_name)
         .map_err(|error| format!("Metal function {}: {error}", entry.msl_name))?;
-    safe_metal::compute::ComputePipeline::new(device, &function)
-        .map_err(|error| format!("Metal compute pipeline: {error}"))
+    if function.kind() != stage {
+        return Err(format!(
+            "Metal function {} is {:?}, not {:?}",
+            entry.msl_name,
+            function.kind(),
+            stage
+        ));
+    }
+    Ok(function)
 }
 
 #[cfg(test)]

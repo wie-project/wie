@@ -117,6 +117,55 @@ impl Swapchain {
     }
 }
 
+/// The texture a swapchain image is rendered into.
+///
+/// A swapchain image is not bound to `VkDeviceMemory` — the presentation engine
+/// owns the surface — so a render pass that names it draws into the
+/// [`crate::gpu::RenderTarget`]'s own texture for that rotation slot. `None`
+/// when the image belongs to no swapchain of this state, or when the host has no
+/// GPU and the swapchain has no target.
+#[cfg(target_os = "macos")]
+pub(crate) fn swapchain_texture(
+    state: &super::VulkanState,
+    image: u64,
+) -> Option<&safe_metal::texture::Texture> {
+    for swapchain in state.swapchains.values() {
+        let Some(index) = swapchain
+            .images
+            .iter()
+            .position(|candidate| *candidate == image)
+        else {
+            continue;
+        };
+        let target = swapchain.target.as_ref()?;
+        return target.surface_texture(index);
+    }
+    None
+}
+
+/// The swapchain, and the rotation slot, an image belongs to.
+///
+/// A render pass that draws into a swapchain image counts one frame of that
+/// swapchain's target, which is what [`crate::gpu::RenderTarget::finish_frame`]
+/// completes at presentation time.
+#[cfg(target_os = "macos")]
+pub(crate) fn swapchain_slot(
+    state: &super::VulkanState,
+    image: u64,
+) -> Option<(&crate::gpu::RenderTarget, usize)> {
+    for swapchain in state.swapchains.values() {
+        if let Some(index) = swapchain
+            .images
+            .iter()
+            .position(|candidate| *candidate == image)
+            && let Some(target) = swapchain.target.as_ref()
+        {
+            return Some((target, index));
+        }
+    }
+    None
+}
+
 // ── Handlers: surfaces ─────────────────────────────────────────────────────
 
 /// Handles `vulkan-1.dll!vkCreateWin32SurfaceKHR`.
