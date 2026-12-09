@@ -176,6 +176,16 @@ impl Call {
         device
     }
 
+    /// Write `text` as a NUL-terminated UTF-16 string at `address`.
+    fn wide(&mut self, address: u64, text: &str) -> u64 {
+        let mut bytes = Vec::new();
+        for unit in text.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        self.write(address, &bytes);
+        address
+    }
+
     /// One device-method call: `name` is the extended-COM slot name.
     fn device_call(&mut self, device: u64, iface: u16, slot: u8, args: &[u64]) -> u64 {
         let mut all = vec![device];
@@ -965,4 +975,614 @@ fn an_unknown_extended_com_slot_is_refused() {
     let mut call = Call::new();
     let hr = call.run("ID3D12_0FFF::Slot009", &[0]);
     assert_eq!(hr, E_NOINTERFACE);
+}
+
+// ── Pipeline libraries ─────────────────────────────────────────────────────
+
+/// A compute pipeline state for `shader`, created through the device.
+fn compute_pipeline(call: &mut Call, device: u64, shader: &[u8]) -> u64 {
+    let address = stage_shader(call, shader);
+    let mut desc = [0_u8; 52];
+    desc[8..16].copy_from_slice(&address.to_le_bytes());
+    desc[16..24].copy_from_slice(&u64::try_from(shader.len()).unwrap().to_le_bytes());
+    call.write(DESC_ADDR, &desc);
+    let riid = call.unknown_iid();
+    let hr = call.device_call(device, IFACE_DEVICE, 11, &[DESC_ADDR, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK, "CreateComputePipelineState");
+    call.read_u64(OUT_ADDR)
+}
+
+#[test]
+fn a_pipeline_library_stores_serializes_and_reloads_a_pipeline() {
+    let mut call = Call::new();
+    let device = call.create_device();
+    let riid = call.unknown_iid();
+
+    // CreatePipelineLibrary(nullptr, 0, riid, &library): an empty library.
+    let hr = call.device_call(device, IFACE_DEVICE, 44, &[0, 0, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK, "CreatePipelineLibrary");
+    let library = call.read_u64(OUT_ADDR);
+    assert_ne!(library, 0);
+
+    let pipeline = compute_pipeline(&mut call, device, &compute_shader());
+    assert_ne!(pipeline, 0);
+
+    // StorePipeline("blit_cs", pipeline).
+    let name = call.wide(0x40000, "blit_cs");
+    let hr = call.device_call(library, IFACE_PIPELINE_LIBRARY, 10, &[name, pipeline]);
+    assert_eq!(hr, S_OK, "StorePipeline");
+
+    // GetSerializedSize is a size, not an HRESULT.
+    let size = call.device_call(library, IFACE_PIPELINE_LIBRARY, 8, &[]);
+    assert!(size > 12, "the container holds a header and an entry");
+
+    // Serialize writes the container into the guest's buffer.
+    let hr = call.device_call(library, IFACE_PIPELINE_LIBRARY, 9, &[BLOB_ADDR, size]);
+    assert_eq!(hr, S_OK, "Serialize");
+    let mut blob = vec![0_u8; usize::try_from(size).unwrap()];
+    call.engine
+        .mem_read(BLOB_ADDR, &mut blob)
+        .expect("read blob");
+    assert_eq!(blob.get(..4), Some(&pipeline_library::MAGIC[..]));
+    // A destination smaller than the library is refused, not overrun.
+    let hr = call.device_call(
+        library,
+        IFACE_PIPELINE_LIBRARY,
+        9,
+        &[BLOB_ADDR, size.saturating_sub(1)],
+    );
+    assert_eq!(hr, E_INVALIDARG, "a short destination is refused");
+
+    // A second library built from those bytes is the first one again.
+    let hr = call.device_call(device, IFACE_DEVICE, 44, &[BLOB_ADDR, size, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK, "CreatePipelineLibrary from a blob");
+    let reloaded = call.read_u64(OUT_ADDR);
+    assert_ne!(reloaded, 0);
+    let reloaded_size = call.device_call(reloaded, IFACE_PIPELINE_LIBRARY, 8, &[]);
+    assert_eq!(
+        reloaded_size, size,
+        "the container round-trips byte for byte"
+    );
+    let hr = call.device_call(reloaded, IFACE_PIPELINE_LIBRARY, 9, &[DESC2_ADDR, size]);
+    assert_eq!(hr, S_OK);
+    let mut again = vec![0_u8; usize::try_from(size).unwrap()];
+    call.engine
+        .mem_read(DESC2_ADDR, &mut again)
+        .expect("read the reloaded blob");
+    assert_eq!(again, blob, "serialize(deserialize(blob)) == blob");
+
+    // LoadComputePipeline recompiles from the cached bytecode.
+    let hr = call.device_call(
+        reloaded,
+        IFACE_PIPELINE_LIBRARY,
+        12,
+        &[name, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, S_OK, "LoadComputePipeline");
+    let loaded = call.read_u64(OUT_ADDR);
+    assert_ne!(loaded, 0);
+    let record = call
+        .state
+        .d3d12()
+        .pipeline(loaded)
+        .expect("a pipeline record");
+    assert!(record.translated(), "the cached bytecode translated again");
+    if crate::gpu::shared_gpu().is_some() {
+        assert!(
+            record.compute().is_some(),
+            "Metal compiled the reloaded shader on this host"
+        );
+    }
+
+    // A miss is D3D12's answer: the guest compiles instead.
+    let missing = call.wide(0x41000, "not_stored");
+    let hr = call.device_call(
+        reloaded,
+        IFACE_PIPELINE_LIBRARY,
+        12,
+        &[missing, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, E_INVALIDARG, "a miss is an argument error");
+    // Asking for a compute entry through the graphics loader is refused too.
+    let hr = call.device_call(
+        reloaded,
+        IFACE_PIPELINE_LIBRARY,
+        11,
+        &[name, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, E_INVALIDARG, "the entry is a compute pipeline");
+    // A container this module cannot read never produces a library.
+    let hr = call.device_call(device, IFACE_DEVICE, 44, &[BLOB_ADDR, 8, riid, OUT_ADDR]);
+    assert_eq!(hr, E_INVALIDARG, "a truncated container is refused");
+}
+
+#[test]
+fn a_graphics_pipeline_round_trips_through_the_library() {
+    let mut call = Call::new();
+    let device = call.create_device();
+    let riid = call.unknown_iid();
+
+    let vertex = vertex_shader();
+    let pixel = pixel_shader();
+    let vertex_address = stage_shader(&mut call, &vertex);
+    let pixel_address = BLOB_ADDR + 0x2000;
+    call.write(pixel_address, &pixel);
+    let mut desc = [0_u8; 656];
+    desc[8..16].copy_from_slice(&vertex_address.to_le_bytes());
+    desc[16..24].copy_from_slice(&u64::try_from(vertex.len()).unwrap().to_le_bytes());
+    desc[24..32].copy_from_slice(&pixel_address.to_le_bytes());
+    desc[32..40].copy_from_slice(&u64::try_from(pixel.len()).unwrap().to_le_bytes());
+    desc[576..580].copy_from_slice(&3_u32.to_le_bytes());
+    desc[580..584].copy_from_slice(&1_u32.to_le_bytes());
+    desc[584..588].copy_from_slice(&28_u32.to_le_bytes());
+    call.write(DESC_ADDR, &desc);
+    let hr = call.device_call(device, IFACE_DEVICE, 10, &[DESC_ADDR, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK, "CreateGraphicsPipelineState");
+    let pipeline = call.read_u64(OUT_ADDR);
+
+    let hr = call.device_call(device, IFACE_DEVICE, 44, &[0, 0, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let library = call.read_u64(OUT_ADDR);
+    let name = call.wide(0x42000, "draw");
+    let hr = call.device_call(library, IFACE_PIPELINE_LIBRARY, 10, &[name, pipeline]);
+    assert_eq!(hr, S_OK);
+
+    let hr = call.device_call(
+        library,
+        IFACE_PIPELINE_LIBRARY,
+        11,
+        &[name, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, S_OK, "LoadGraphicsPipeline");
+    let loaded = call.read_u64(OUT_ADDR);
+    let record = call
+        .state
+        .d3d12()
+        .pipeline(loaded)
+        .expect("a pipeline record");
+    assert!(record.translated());
+    assert_eq!(
+        record.shaders().shape.render_targets,
+        vec![28],
+        "the cached description keeps the colour format"
+    );
+    assert_eq!(record.shaders().shape.topology, 3, "triangle list");
+    if crate::gpu::shared_gpu().is_some() {
+        assert!(
+            record.graphics().is_some(),
+            "Metal compiled the reloaded stages on this host"
+        );
+    }
+}
+
+// ── Shared handles ─────────────────────────────────────────────────────────
+
+#[test]
+fn a_shared_handle_names_the_same_object_by_value_and_by_name() {
+    let mut call = Call::new();
+    let device = call.create_device();
+    let riid = call.unknown_iid();
+
+    let properties = heap_properties(heap::HEAP_TYPE_UPLOAD);
+    call.write(DESC_ADDR, &properties);
+    let desc = buffer_desc(4096);
+    call.write(DESC2_ADDR, &desc);
+    let hr = call.device_call(
+        device,
+        IFACE_DEVICE,
+        27,
+        &[DESC_ADDR, 0, DESC2_ADDR, 0, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, S_OK);
+    let resource = call.read_u64(OUT_ADDR);
+
+    // CreateSharedHandle(resource, nullptr, 0, L"shared", &handle).
+    let name = call.wide(0x43000, "shared");
+    let hr = call.device_call(device, IFACE_DEVICE, 31, &[resource, 0, 0, name, OUT_ADDR]);
+    assert_eq!(hr, S_OK, "CreateSharedHandle");
+    let handle = call.read_u64(OUT_ADDR);
+    assert_ne!(handle, 0, "a handle is handed out");
+
+    // The same name again is refused rather than aliased.
+    let hr = call.device_call(
+        device,
+        IFACE_DEVICE,
+        31,
+        &[resource, 0, 0, name, DESC3_ADDR],
+    );
+    assert_eq!(hr, share::DXGI_ERROR_NAME_ALREADY_EXISTS);
+
+    // OpenSharedHandle gives the object back, with one more reference.
+    let hr = call.device_call(device, IFACE_DEVICE, 32, &[handle, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK, "OpenSharedHandle");
+    assert_eq!(call.read_u64(OUT_ADDR), resource, "one object, one pointer");
+    // Releasing the opened reference leaves the guest's own in place.
+    let refs = call.device_call(resource, IFACE_RESOURCE, 2, &[]);
+    assert!(refs >= 1, "the opened reference is released: {refs}");
+
+    // OpenSharedHandleByName mints a second token for the named object.
+    let hr = call.device_call(device, IFACE_DEVICE, 33, &[name, 0, DESC2_ADDR]);
+    assert_eq!(hr, S_OK, "OpenSharedHandleByName");
+    let second = call.read_u64(DESC2_ADDR);
+    assert_ne!(second, 0);
+    assert_ne!(second, handle, "each open mints its own token");
+    let hr = call.device_call(device, IFACE_DEVICE, 32, &[second, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    assert_eq!(call.read_u64(OUT_ADDR), resource);
+
+    // A token WIE never handed out, and an unnamed lookup, are refused.
+    let hr = call.device_call(device, IFACE_DEVICE, 32, &[0xDEAD_0000, riid, OUT_ADDR]);
+    assert_eq!(hr, E_INVALIDARG, "a stale handle is not a wildcard");
+    let unknown = call.wide(0x44000, "nobody");
+    let hr = call.device_call(device, IFACE_DEVICE, 33, &[unknown, 0, OUT_ADDR]);
+    assert_eq!(hr, DXGI_ERROR_NOT_FOUND);
+
+    // A command list is not shareable at all.
+    let hr = call.device_call(device, IFACE_DEVICE, 9, &[0, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let allocator = call.read_u64(OUT_ADDR);
+    let hr = call.device_call(
+        device,
+        IFACE_DEVICE,
+        12,
+        &[0, 0, allocator, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, S_OK);
+    let list = call.read_u64(OUT_ADDR);
+    let hr = call.device_call(device, IFACE_DEVICE, 31, &[list, 0, 0, 0, DESC3_ADDR]);
+    assert_eq!(hr, E_INVALIDARG, "a command list has no shared handle");
+}
+
+// ── Bundles and queries ────────────────────────────────────────────────────
+
+/// A `D3D12_RESOURCE_DESC` for a readback buffer of `bytes`, created and
+/// returned through [`OUT_ADDR`].
+fn readback_buffer(call: &mut Call, device: u64, bytes: u64, out: u64) -> u64 {
+    let riid = call.unknown_iid();
+    let properties = heap_properties(heap::HEAP_TYPE_READBACK);
+    call.write(DESC3_ADDR, &properties);
+    let desc = buffer_desc(bytes);
+    call.write(0x10600, &desc);
+    let hr = call.device_call(
+        device,
+        IFACE_DEVICE,
+        27,
+        &[DESC3_ADDR, 0, 0x10600, 0, 0, riid, out],
+    );
+    assert_eq!(hr, S_OK, "CreateCommittedResource (readback)");
+    call.read_u64(out)
+}
+
+#[test]
+fn a_bundle_records_and_executes_into_a_direct_list() {
+    let mut call = Call::new();
+    let device = call.create_device();
+    let riid = call.unknown_iid();
+
+    let hr = call.device_call(device, IFACE_DEVICE, 9, &[0, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let allocator = call.read_u64(OUT_ADDR);
+
+    // CreateCommandList(0, BUNDLE, allocator, null, riid, &bundle).
+    let bundle_type = u64::from(command::LIST_TYPE_BUNDLE);
+    let hr = call.device_call(
+        device,
+        IFACE_DEVICE,
+        12,
+        &[0, bundle_type, allocator, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, S_OK, "CreateCommandList(BUNDLE)");
+    let bundle = call.read_u64(OUT_ADDR);
+    assert_eq!(
+        call.device_call(bundle, IFACE_GRAPHICS_COMMAND_LIST, 8, &[]),
+        bundle_type,
+        "GetType reports the bundle type"
+    );
+    let hr = call.device_call(bundle, IFACE_GRAPHICS_COMMAND_LIST, 14, &[4, 4, 1]);
+    assert_eq!(hr, S_OK, "a dispatch records into the bundle");
+
+    // CreateCommandList(0, DIRECT, allocator, null, riid, &list).
+    let hr = call.device_call(
+        device,
+        IFACE_DEVICE,
+        12,
+        &[0, 0, allocator, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, S_OK);
+    let list = call.read_u64(OUT_ADDR);
+
+    // An open bundle cannot be executed: its stream is not finished.
+    let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, 27, &[bundle]);
+    assert_eq!(hr, E_INVALIDARG, "an open bundle is refused");
+    let hr = call.device_call(bundle, IFACE_GRAPHICS_COMMAND_LIST, 9, &[]);
+    assert_eq!(hr, S_OK, "Close");
+    let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, 27, &[bundle]);
+    assert_eq!(hr, S_OK, "ExecuteBundle");
+    // A direct list is not a bundle.
+    let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, 27, &[list]);
+    assert_eq!(hr, E_INVALIDARG, "a list cannot execute itself");
+    let hr = call.device_call(bundle, IFACE_GRAPHICS_COMMAND_LIST, 27, &[list]);
+    assert_eq!(hr, E_INVALIDARG, "a direct list is not a bundle");
+    assert!(
+        call.state
+            .d3d12()
+            .payload(list)
+            .is_some_and(|payload| matches!(
+                payload,
+                ObjectPayload::CommandList(record)
+                    if record.commands.iter().any(|command| matches!(
+                        command,
+                        command::RecordedCommand::ExecuteBundle { .. }
+                    ))
+            )),
+        "the direct list recorded the bundle call"
+    );
+
+    // The queue runs the direct list, which replays the bundle inside it; a
+    // bundle handed to the queue directly is dropped.
+    call.write_u64(DESC_ADDR, 0);
+    let hr = call.device_call(device, IFACE_DEVICE, 8, &[DESC_ADDR, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK, "CreateCommandQueue");
+    let queue = call.read_u64(OUT_ADDR);
+    let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, 9, &[]);
+    assert_eq!(hr, S_OK, "Close");
+    call.write_u64(DESC2_ADDR, list);
+    call.write_u64(DESC2_ADDR + 8, bundle);
+    let hr = call.device_call(queue, IFACE_COMMAND_QUEUE, 9, &[2, DESC2_ADDR]);
+    assert_eq!(hr, S_OK, "ExecuteCommandLists");
+}
+
+#[test]
+fn a_query_heap_resolves_a_timestamp_and_pipeline_statistics() {
+    let mut call = Call::new();
+    let device = call.create_device();
+    let riid = call.unknown_iid();
+
+    // CreateQueryHeap({Type, Count, NodeMask}, riid, &heap).
+    call.write_u32(DESC_ADDR, pso::QUERY_HEAP_TIMESTAMP);
+    call.write_u32(DESC_ADDR + 4, 2);
+    let hr = call.device_call(device, IFACE_DEVICE, 39, &[DESC_ADDR, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK, "CreateQueryHeap");
+    let timestamps = call.read_u64(OUT_ADDR);
+    assert_ne!(timestamps, 0);
+    // A heap type WIE cannot measure is refused rather than handed out.
+    call.write_u32(DESC_ADDR, 9);
+    let hr = call.device_call(device, IFACE_DEVICE, 39, &[DESC_ADDR, riid, OUT_ADDR]);
+    assert_eq!(hr, E_INVALIDARG, "an unknown heap type is refused");
+
+    let hr = call.device_call(device, IFACE_DEVICE, 9, &[0, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let allocator = call.read_u64(OUT_ADDR);
+    let hr = call.device_call(
+        device,
+        IFACE_DEVICE,
+        12,
+        &[0, 0, allocator, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, S_OK);
+    let list = call.read_u64(OUT_ADDR);
+
+    // BeginQuery(timestamps, TIMESTAMP, 0) … EndQuery(timestamps, TIMESTAMP, 0).
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        52,
+        &[timestamps, u64::from(pso::QUERY_TYPE_TIMESTAMP), 0],
+    );
+    assert_eq!(hr, S_OK, "BeginQuery");
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        53,
+        &[timestamps, u64::from(pso::QUERY_TYPE_TIMESTAMP), 0],
+    );
+    assert_eq!(hr, S_OK, "EndQuery");
+    // A query type that does not fit the heap is refused.
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        53,
+        &[
+            timestamps,
+            u64::from(pso::QUERY_TYPE_PIPELINE_STATISTICS),
+            0,
+        ],
+    );
+    assert_eq!(hr, E_INVALIDARG, "a statistics query on a timestamp heap");
+    // An index outside the heap is refused.
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        53,
+        &[timestamps, u64::from(pso::QUERY_TYPE_TIMESTAMP), 7],
+    );
+    assert_eq!(hr, E_INVALIDARG);
+
+    // ResolveQueryData into a readback buffer.
+    let destination = readback_buffer(&mut call, device, 256, DESC2_ADDR);
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        54,
+        &[
+            timestamps,
+            u64::from(pso::QUERY_TYPE_TIMESTAMP),
+            0,
+            1,
+            destination,
+            0,
+        ],
+    );
+    assert_eq!(hr, S_OK, "ResolveQueryData");
+    // A destination too small for the results is refused.
+    let small = readback_buffer(&mut call, device, 8, DESC2_ADDR);
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        54,
+        &[
+            timestamps,
+            u64::from(pso::QUERY_TYPE_TIMESTAMP),
+            0,
+            2,
+            small,
+            0,
+        ],
+    );
+    assert_eq!(hr, E_INVALIDARG, "two results do not fit an 8-byte buffer");
+    let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, 9, &[]);
+    assert_eq!(hr, S_OK, "Close");
+
+    call.write_u32(DESC_ADDR, 0);
+    let hr = call.device_call(device, IFACE_DEVICE, 8, &[DESC_ADDR, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let queue = call.read_u64(OUT_ADDR);
+    call.write_u64(DESC_ADDR, list);
+    let hr = call.device_call(queue, IFACE_COMMAND_QUEUE, 9, &[1, DESC_ADDR]);
+    assert_eq!(hr, S_OK, "ExecuteCommandLists");
+
+    // Map the readback buffer: the resolve wrote a real timestamp into it.
+    let hr = call.device_call(destination, IFACE_RESOURCE, 8, &[0, 0, OUT_ADDR]);
+    assert_eq!(hr, S_OK, "Map");
+    let mirror = call.read_u64(OUT_ADDR);
+    assert_ne!(mirror, 0);
+    let timestamp = call.read_u64(mirror);
+    assert_ne!(timestamp, 0, "a timestamp query measured something");
+    // The answer is a nanosecond clock — the GPU's own, which counts from boot —
+    // and not a sample count: a microsecond of uptime is already 1000 ticks.
+    assert!(
+        timestamp > 1_000,
+        "the value is a clock in nanoseconds, not a sample count: {timestamp}"
+    );
+
+    // Pipeline statistics count the work the stream asked for.
+    call.write_u32(DESC_ADDR, pso::QUERY_HEAP_PIPELINE_STATISTICS);
+    call.write_u32(DESC_ADDR + 4, 1);
+    let hr = call.device_call(device, IFACE_DEVICE, 39, &[DESC_ADDR, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let statics = call.read_u64(OUT_ADDR);
+    let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, 10, &[allocator, 0]);
+    assert_eq!(hr, S_OK, "Reset");
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        52,
+        &[statics, u64::from(pso::QUERY_TYPE_PIPELINE_STATISTICS), 0],
+    );
+    assert_eq!(hr, S_OK);
+    // One triangle drawn once: three vertices, one primitive.
+    let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, 12, &[3, 1, 0, 0]);
+    assert_eq!(hr, S_OK, "DrawInstanced");
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        53,
+        &[statics, u64::from(pso::QUERY_TYPE_PIPELINE_STATISTICS), 0],
+    );
+    assert_eq!(hr, S_OK);
+    let statistics = readback_buffer(&mut call, device, 128, DESC2_ADDR);
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        54,
+        &[
+            statics,
+            u64::from(pso::QUERY_TYPE_PIPELINE_STATISTICS),
+            0,
+            1,
+            statistics,
+            0,
+        ],
+    );
+    assert_eq!(hr, S_OK);
+    let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, 9, &[]);
+    assert_eq!(hr, S_OK);
+    call.write_u64(DESC_ADDR, list);
+    let hr = call.device_call(queue, IFACE_COMMAND_QUEUE, 9, &[1, DESC_ADDR]);
+    assert_eq!(hr, S_OK);
+    let hr = call.device_call(statistics, IFACE_RESOURCE, 8, &[0, 0, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let mirror = call.read_u64(OUT_ADDR);
+    let words: Vec<u64> = (0..4)
+        .map(|index| call.read_u64(mirror + index * 8))
+        .collect();
+    assert_eq!(words.first().copied(), Some(3), "IAVertices");
+    assert_eq!(words.get(1).copied(), Some(1), "IAPrimitives");
+    assert_eq!(words.get(2).copied(), Some(3), "VSInvocations");
+    assert_eq!(words.get(3).copied(), Some(0), "GSInvocations");
+}
+
+#[test]
+fn an_occlusion_query_resolves_a_measured_zero() {
+    let mut call = Call::new();
+    let device = call.create_device();
+    let riid = call.unknown_iid();
+
+    call.write_u32(DESC_ADDR, pso::QUERY_HEAP_OCCLUSION);
+    call.write_u32(DESC_ADDR + 4, 1);
+    let hr = call.device_call(device, IFACE_DEVICE, 39, &[DESC_ADDR, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let heap = call.read_u64(OUT_ADDR);
+
+    let hr = call.device_call(device, IFACE_DEVICE, 9, &[0, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let allocator = call.read_u64(OUT_ADDR);
+    let hr = call.device_call(
+        device,
+        IFACE_DEVICE,
+        12,
+        &[0, 0, allocator, 0, riid, OUT_ADDR],
+    );
+    assert_eq!(hr, S_OK);
+    let list = call.read_u64(OUT_ADDR);
+    // Nothing is bound to draw into, so the count is a measured zero rather than
+    // an invented number.
+    for (slot, verb) in [(52_u8, 0_u64), (53, 0)] {
+        let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, slot, &[heap, verb, 0]);
+        assert_eq!(hr, S_OK);
+    }
+    let destination = readback_buffer(&mut call, device, 64, DESC2_ADDR);
+    let hr = call.device_call(
+        list,
+        IFACE_GRAPHICS_COMMAND_LIST,
+        54,
+        &[heap, 0, 0, 1, destination, 0],
+    );
+    assert_eq!(hr, S_OK);
+    let hr = call.device_call(list, IFACE_GRAPHICS_COMMAND_LIST, 9, &[]);
+    assert_eq!(hr, S_OK);
+    call.write_u32(DESC_ADDR, 0);
+    let hr = call.device_call(device, IFACE_DEVICE, 8, &[DESC_ADDR, riid, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let queue = call.read_u64(OUT_ADDR);
+    call.write_u64(DESC_ADDR, list);
+    let hr = call.device_call(queue, IFACE_COMMAND_QUEUE, 9, &[1, DESC_ADDR]);
+    assert_eq!(hr, S_OK);
+    let hr = call.device_call(destination, IFACE_RESOURCE, 8, &[0, 0, OUT_ADDR]);
+    assert_eq!(hr, S_OK);
+    let mirror = call.read_u64(OUT_ADDR);
+    assert_eq!(
+        call.read_u64(mirror),
+        0,
+        "no samples were rendered, so no samples passed"
+    );
+}
+
+#[test]
+fn a_pipeline_library_container_rejects_a_blob_it_did_not_write() {
+    let descriptor = pipeline_library::PipelineLibraryRecord::new();
+    let empty = descriptor.serialize();
+    assert_eq!(empty.len(), 12, "a header and no entries");
+    let parsed =
+        pipeline_library::PipelineLibraryRecord::deserialize(&empty).expect("an empty library");
+    assert_eq!(parsed.len(), 0);
+    assert!(pipeline_library::PipelineLibraryRecord::deserialize(b"DXBC not a library").is_err());
+    // A version this module does not know.
+    let mut wrong_version = empty.clone();
+    wrong_version[4..8].copy_from_slice(&7_u32.to_le_bytes());
+    assert!(pipeline_library::PipelineLibraryRecord::deserialize(&wrong_version).is_err());
+    // A count the buffer cannot hold.
+    let mut overlong = empty.clone();
+    overlong[8..12].copy_from_slice(&3_u32.to_le_bytes());
+    assert!(pipeline_library::PipelineLibraryRecord::deserialize(&overlong).is_err());
 }

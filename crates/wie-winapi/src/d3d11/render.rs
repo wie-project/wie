@@ -47,7 +47,8 @@ use safe_metal::pipeline::{
 };
 use safe_metal::sampler::{SamplerDescriptor, SamplerState};
 use safe_metal::texture::{
-    PixelFormat, StorageMode as TextureStorage, Texture, TextureDescriptor, TextureUsage,
+    PixelFormat, StorageMode as TextureStorage, Texture, TextureDescriptor, TextureType,
+    TextureUsage,
 };
 
 use super::encode::PipelineKey;
@@ -263,6 +264,10 @@ impl Renderer {
                         self.upload_texture(record.resource, state)?;
                     }
                 }
+                Command::ResolveSubresource { dest, source, .. } => {
+                    self.upload_texture(*source, state)?;
+                    self.upload_texture(*dest, state)?;
+                }
             }
         }
         Ok(())
@@ -358,12 +363,13 @@ impl Renderer {
             // A backbuffer's texels are the target's; nothing to upload.
             return Ok(());
         }
+        let samples = record.samples();
         let reusable = self.textures.get(&object).is_some_and(|cached| {
             cached.width == record.width
                 && cached.height == record.height
                 && cached.format == record.format
                 && cached.mip_levels == record.mip_levels.max(1)
-                && cached.sample_count == record.sample_count.max(1)
+                && cached.sample_count == samples
         });
         if !reusable {
             let Some(format) = pixel_format(record.format) else {
@@ -372,11 +378,22 @@ impl Renderer {
             let descriptor =
                 TextureDescriptor::new(record.width.max(1), record.height.max(1), format)
                     .with_mip_levels(record.mip_levels.max(1))
-                    .with_sample_count(record.sample_count.max(1))
+                    .with_sample_count(samples);
+            // A multisampled texture is an attachment and nothing else: Metal
+            // refuses shared storage and shader reads on it, and its samples are
+            // written by the GPU, so there is no mirror to upload.
+            let descriptor = if samples > 1 {
+                descriptor
+                    .with_texture_type(TextureType::D2Multisample)
+                    .with_storage_mode(TextureStorage::Private)
+                    .with_usage(TextureUsage::RENDER_TARGET)
+            } else {
+                descriptor
                     // Shared so `replace_region` can upload the CPU mirror; every
                     // format WIE models here is uncompressed, which Shared accepts.
                     .with_storage_mode(TextureStorage::Shared)
-                    .with_usage(texture_usage(record.bind));
+                    .with_usage(texture_usage(record.bind))
+            };
             let texture = Texture::new(self.device.device(), &descriptor)
                 .map_err(|error| format!("texture {object:#x} creation: {error}"))?;
             self.textures.insert(
@@ -389,7 +406,7 @@ impl Renderer {
                     height: record.height,
                     format: record.format,
                     mip_levels: record.mip_levels.max(1),
-                    sample_count: record.sample_count.max(1),
+                    sample_count: samples,
                 },
             );
         }
@@ -397,6 +414,13 @@ impl Renderer {
             return Ok(());
         };
         if cached.version == record.version {
+            return Ok(());
+        }
+        if samples > 1 {
+            // A private multisampled texture cannot be written from the CPU at
+            // all: its texels are the GPU's, and `replace_region` would be
+            // refused. The mirror stays the CPU's record of nothing.
+            cached.version = record.version;
             return Ok(());
         }
         for mip in 0..record.mip_levels.max(1) {
@@ -445,6 +469,19 @@ impl Renderer {
             return Some(super::encode::DXGI_B8G8R8A8_UNORM);
         }
         Some(resource.format)
+    }
+
+    /// How many samples the colour attachment a draw renders into carries.
+    ///
+    /// Metal bakes the sample count into the pipeline, so a draw into a
+    /// multisampled target needs a pipeline built for it — one sample otherwise.
+    pub(crate) fn attachment_samples(&self, view: u64, state: &D3d11State) -> u32 {
+        let Some(record) = state.view(view) else {
+            return 1;
+        };
+        state
+            .resource(record.resource)
+            .map_or(1, super::state::ResourceRecord::samples)
     }
 
     /// The `PipelineKey` a draw resolves to, or `None` when the draw cannot
@@ -497,7 +534,7 @@ impl Renderer {
             depth_stencil,
             rasterizer,
             topology: topology_class(bindings.topology),
-            sample_count: 1,
+            sample_count: self.attachment_samples(color_view, state),
             strides: bindings
                 .vertex_buffers
                 .iter()

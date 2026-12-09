@@ -262,6 +262,25 @@ pub(super) fn create_texture(
     record.mip_levels = record.mip_levels.max(1);
     record.array_size = record.array_size.max(1);
     record.sample_count = record.sample_count.max(1);
+    // D3D11's multisample rules, enforced rather than assumed: 2, 4 or 8 samples,
+    // one mip level and one array slice. Metal's own limit is the same set, and a
+    // texture past it would fail at the first draw instead of here.
+    if record.sample_count > 1
+        && (!matches!(record.sample_count, 2 | 4 | 8)
+            || record.mip_levels != 1
+            || record.array_size != 1)
+    {
+        tracing::debug!(
+            target: "wiegui",
+            width = record.width,
+            height = record.height,
+            samples = record.sample_count,
+            mips = record.mip_levels,
+            slices = record.array_size,
+            "D3D11: multisample description refused"
+        );
+        return ctx.finish(E_INVALIDARG);
+    }
     record.bytes = vec![0_u8; record.total_bytes()];
     copy_initial_data(ctx, initial, &mut record, 0)?;
     let iface = match kind {

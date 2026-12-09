@@ -287,6 +287,18 @@ pub(crate) const DEBUG_IIDS: &[[u8; 16]] = &[
     ),
 ];
 
+/// `ID3D12PipelineLibrary` = `{C64226A8-9201-46AF-B4CC-53FB9FF7414F}`.
+pub(crate) const PIPELINE_LIBRARY_IIDS: &[[u8; 16]] = &[
+    IID_ID3D12_OBJECT,
+    IID_ID3D12_DEVICE_CHILD,
+    guid(
+        0xC642_26A8,
+        0x9201,
+        0x46AF,
+        [0xB4, 0xCC, 0x53, 0xFB, 0x9F, 0xF7, 0x41, 0x4F],
+    ),
+];
+
 /// `ID3D12DeviceFactory` = `{61F307D3-D34E-4E7C-8371-8E23A7F1A0D8}`.
 pub(crate) const DEVICE_FACTORY_IIDS: &[[u8; 16]] = &[guid(
     0x61F3_07D3,

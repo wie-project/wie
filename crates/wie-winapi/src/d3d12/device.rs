@@ -32,7 +32,7 @@ use anyhow::{Context as _, Result};
 use crate::d3d12::{
     DEVICE_SLOTS, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, IFACE_DEVICE, IFACE_HEAP,
     ObjectPayload, S_OK, alloc_object, command, descriptor, dispatch_twelve_object, fence,
-    hand_out, heap, iid_ok, pso, u32_of,
+    hand_out, heap, iid_ok, pipeline_library, pso, share, u32_of,
 };
 use crate::guest_memory::{read_u32, read_u64, write_bytes, write_u32, write_u64};
 use crate::win64_args::arg;
@@ -208,8 +208,15 @@ pub(crate) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
         // 30: CreateReservedResource — a sparse resource needs a tile pool WIE has
         // no way to fill, so the object would be memory the guest can never address.
         30 => ctx.finish(E_NOTIMPL),
-        // 31: CreateSharedHandle, 32: OpenSharedHandle, 33: OpenSharedHandleByName
-        31..=33 => ctx.finish(E_NOTIMPL),
+        // 31: CreateSharedHandle(pObject, pAttributes, Access, lpName, pHandle)
+        31 => {
+            let a = args(ctx, 6)?;
+            share::create_shared_handle(ctx, a[1], a[4], a[5])
+        }
+        // 32: OpenSharedHandle(NTHANDLE, riid, ppvObj)
+        32 => share::open_shared_handle(ctx),
+        // 33: OpenSharedHandleByName(LPCWSTR, Access, HANDLE *)
+        33 => share::open_shared_handle_by_name(ctx),
         // 34: MakeResident, 35: Evict — residency is the guest's own accounting and
         // Metal keeps every allocation resident.
         34 | 35 => ctx.finish(S_OK),
@@ -238,8 +245,11 @@ pub(crate) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
         42 => ctx.finish(E_NOTIMPL),
         // 43: GetAdapterLuid(pLuid)
         43 => handle_adapter_luid(ctx),
-        // 44: CreatePipelineLibrary — no disk-persistent PSO cache
-        44 => ctx.finish(E_NOTIMPL),
+        // 44: CreatePipelineLibrary(pLibraryBlob, BlobSize, riid, ppLibrary)
+        44 => {
+            let a = args(ctx, 5)?;
+            pipeline_library::create(ctx, a[1], a[2], a[3], a[4])
+        }
         // 45: SetEventOnMultipleFenceCompletion — the guest sets its own events
         45 => ctx.finish(S_OK),
         // 46: SetResidencyPriority
@@ -248,8 +258,8 @@ pub(crate) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
         47 => ctx.finish(E_NOTIMPL),
         // 48: EnqueueMakeResident
         48 => ctx.finish(S_OK),
-        // 49: OpenSharedHandleByName
-        49 => ctx.finish(E_NOTIMPL),
+        // 49: OpenSharedHandleByName(LPCWSTR, Access, HANDLE *)
+        49 => share::open_shared_handle_by_name(ctx),
         // 50: CreateCommandList1(NodeMask, Type, Flags, riid, ppList)
         50 => {
             let a = args(ctx, 6)?;

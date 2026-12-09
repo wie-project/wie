@@ -21,13 +21,16 @@ use std::collections::HashMap;
 use safe_metal::buffer::Buffer;
 use safe_metal::command::CommandBuffer;
 use safe_metal::compute::ComputeEncoder;
+use safe_metal::query::VisibilityMode;
 use safe_metal::render::{
     ColorAttachment, ColorLoad, DepthAttachment, DepthLoad, PrimitiveType, RenderEncoder,
     RenderPassDescriptor,
 };
 use safe_metal::texture::Texture;
 
-use crate::d3d12::command::{RecordedCommand, RootValue, Scissor, Viewport};
+use crate::d3d12::command::{
+    QueryVerb, RecordedCommand, RootValue, Scissor, Viewport, is_occlusion_type,
+};
 use crate::d3d12::{D3D12State, ObjectPayload, PipelineStateRecord, descriptor, heap};
 
 /// The encoder currently open on the command buffer, if any.
@@ -108,6 +111,12 @@ pub(crate) fn snapshot(
     Some((list.commands.clone(), snapshot))
 }
 
+/// How deep bundles may nest before WIE stops replaying them.
+///
+/// D3D12 permits a bundle inside a bundle, and a list that (directly or through a
+/// cycle) executes itself would otherwise recurse for the life of the process.
+const MAX_BUNDLE_DEPTH: u8 = 8;
+
 /// One list's replay: the encoder it currently has open and the state its commands
 /// change.
 pub(crate) struct Replay<'a, 's> {
@@ -115,6 +124,13 @@ pub(crate) struct Replay<'a, 's> {
     command_buffer: &'a CommandBuffer,
     encoder: OpenEncoder<'a>,
     list: ListSnapshot,
+    /// The occlusion query the stream has open: `(heap object, index)`.
+    occlusion: Option<(u64, u32)>,
+    /// The visibility-result buffer the open pass was created with, so a change
+    /// of counting heap reopens the pass instead of silently counting nowhere.
+    open_visibility: Option<u64>,
+    /// How many bundles deep this replay is.
+    depth: u8,
 }
 
 impl<'a, 's> Replay<'a, 's> {
@@ -129,6 +145,9 @@ impl<'a, 's> Replay<'a, 's> {
             command_buffer,
             encoder: OpenEncoder::None,
             list,
+            occlusion: None,
+            open_visibility: None,
+            depth: 0,
         }
     }
 
@@ -156,6 +175,37 @@ impl<'a, 's> Replay<'a, 's> {
         self.view_texture(self.list.depth_target)
     }
 
+    /// The visibility-result buffer of the occlusion heap at `heap`.
+    fn visibility_buffer(&self, heap: u64) -> Option<&'s Buffer> {
+        self.state.query_heap(heap)?.visibility()
+    }
+
+    /// Open the render pass and point its visibility counter at the open query's
+    /// slot, or stop counting.
+    ///
+    /// A query with no render target bound has nothing to count samples in, and
+    /// `ensure_render` answers `None` for exactly that case: the slot then keeps
+    /// the zero it started with, which is what a query that covered no draws did.
+    fn set_visibility(&mut self, counting: bool) {
+        let Some((_, index)) = self.occlusion else {
+            return;
+        };
+        let offset = match u32::try_from(u64::from(index).saturating_mul(8)) {
+            Ok(offset) => offset,
+            Err(_) => return,
+        };
+        let mode = if counting {
+            VisibilityMode::Counting
+        } else {
+            VisibilityMode::Disabled
+        };
+        if let Some(encoder) = self.ensure_render()
+            && let Err(error) = encoder.set_visibility_result_mode(mode, offset)
+        {
+            tracing::debug!(target: "wied3d12", %error, offset, "visibility result mode refused");
+        }
+    }
+
     /// The texture behind a CPU descriptor handle, when the view names one.
     ///
     /// The `'s` lifetime is what makes this usable while `self.encoder` is
@@ -177,7 +227,8 @@ impl<'a, 's> Replay<'a, 's> {
     /// Open the render pass if it is not open, and bind the current pipeline,
     /// viewport and scissor.
     fn ensure_render(&mut self) -> Option<&mut RenderEncoder<'a>> {
-        if !matches!(self.encoder, OpenEncoder::Render(_)) {
+        let counting = self.occlusion.map(|(heap, _)| heap);
+        if !matches!(self.encoder, OpenEncoder::Render(_)) || self.open_visibility != counting {
             self.close();
             let targets = self.target_textures();
             if targets.is_empty() {
@@ -196,6 +247,12 @@ impl<'a, 's> Replay<'a, 's> {
             if let Some(depth) = self.depth_texture() {
                 pass.set_depth(DepthAttachment::new(depth).with_load(DepthLoad::Load));
             }
+            // Metal takes the query buffer when the pass is created and only an
+            // offset at each mode change, so the pass has to know it counts
+            // before the first draw reaches it.
+            if let Some(buffer) = counting.and_then(|heap| self.visibility_buffer(heap)) {
+                pass.visibility_result_buffer(buffer);
+            }
             let opened = match safe_metal::render::begin(self.command_buffer, &pass) {
                 Ok(encoder) => encoder,
                 Err(error) => {
@@ -204,6 +261,7 @@ impl<'a, 's> Replay<'a, 's> {
                 }
             };
             self.encoder = OpenEncoder::Render(Box::new(opened));
+            self.open_visibility = counting;
             self.apply_pipeline();
             self.apply_viewport_and_scissor();
         }
@@ -437,14 +495,39 @@ impl<'a, 's> Replay<'a, 's> {
                 bytes,
             } => self.copy_buffer(*dest, *source, *bytes),
             RecordedCommand::CopyResource { dest, source } => self.copy_resource(*dest, *source),
-            RecordedCommand::Query { .. } | RecordedCommand::Skipped { .. } => {}
+            RecordedCommand::Query {
+                verb,
+                heap,
+                kind,
+                index,
+                ..
+            } => {
+                if is_occlusion_type(*kind) {
+                    self.occlusion = Some((*heap, *index));
+                    self.set_visibility(*verb == QueryVerb::Begin);
+                    if *verb == QueryVerb::End {
+                        self.occlusion = None;
+                    }
+                }
+            }
+            RecordedCommand::Skipped { .. } => {}
             RecordedCommand::ExecuteBundle { bundle } => {
+                if self.depth >= MAX_BUNDLE_DEPTH {
+                    tracing::debug!(
+                        target: "wied3d12",
+                        depth = self.depth,
+                        "bundle nesting past WIE's limit; the rest of this bundle is skipped"
+                    );
+                    return;
+                }
                 if let Some((commands, snapshot)) = snapshot(self.state, *bundle) {
                     let saved = self.list.clone();
                     self.list = snapshot;
+                    self.depth = self.depth.saturating_add(1);
                     for command in &commands {
                         self.step(command);
                     }
+                    self.depth = self.depth.saturating_sub(1);
                     self.list = saved;
                 }
             }

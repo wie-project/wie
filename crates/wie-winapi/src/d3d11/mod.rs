@@ -40,8 +40,12 @@
 //! * Geometry, hull and domain shaders are created and can be bound, but macOS
 //!   Metal has no tessellation: the front end refuses their bytecode, so a draw
 //!   through one is a no-op and the refusal is logged once.
-//! * MSAA is not modelled: a texture is created at one sample and
-//!   `ResolveSubresource` copies instead of resolving.
+//! * MSAA is modelled as a real Metal multisampled attachment: a texture whose
+//!   `SampleDesc.Count` is 2, 4 or 8 is created as `MTLTextureType2DMultisample`
+//!   with private storage, and `ResolveSubresource` both averages the samples into
+//!   the resource's CPU mirror and records a Metal multisample resolve so a target
+//!   the GPU drew into resolves on the GPU as well. A multisampled texture cannot
+//!   be mapped or updated from the CPU, which is D3D11's own rule.
 //! * Copies and `Map`/`Unmap` are applied to the resource's CPU mirror, which is
 //!   the source of truth the GPU copy is uploaded from (`safe-metal`'s
 //!   texture-to-texture blit needs `objc2-metal` types this crate cannot name).

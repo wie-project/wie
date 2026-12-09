@@ -33,12 +33,28 @@
 //!
 //! One adapter, no WARP, no D3D11on12 interop: `D3D12CreateDevice` ignores the
 //! adapter pointer (WIE has exactly one Metal device) and refuses a minimum
-//! feature level above 12_0 with `DXGI_ERROR_UNSUPPORTED`. Raytracing, mesh and
-//! amplification shaders, video, protected resources, shared NT handles and
-//! `ID3D12Device::CreatePipelineLibrary` answer `E_NOTIMPL` rather than
-//! pretending. `ID3D12Device::CheckFeatureSupport` answers the features WIE can
-//! stand behind and zero-fills the rest, so a guest reading an unimplemented
+//! feature level above 12_1 with `DXGI_ERROR_UNSUPPORTED`. Raytracing, mesh and
+//! amplification shaders, video and protected resources answer `E_NOTIMPL` rather
+//! than pretending. `ID3D12Device::CheckFeatureSupport` answers the features WIE
+//! can stand behind and zero-fills the rest, so a guest reading an unimplemented
 //! feature sees the conservative floor instead of an invented capability.
+//!
+//! # What else is real
+//!
+//! * **Shared handles** ([`share`]) are in-process tokens for resources, heaps and
+//!   fences: `CreateSharedHandle` mints one, `OpenSharedHandle` returns the object
+//!   with a reference, and `OpenSharedHandleByName` mints a second token for a
+//!   named object. Cross-process sharing does not exist, because there is one
+//!   process.
+//! * **Pipeline libraries** ([`pipeline_library`]) store a pipeline state's
+//!   bytecode and description, serialize them into a `PPL1` container, and
+//!   recompile from that container — so a guest's own PSO cache really is a cache.
+//! * **Bundles** record like any other list and are replayed by
+//!   `ExecuteBundle` into the list that calls it; `ExecuteCommandLists` drops one
+//!   rather than running it out of order.
+//! * **Query heaps** answer measured results: Metal's visibility counter for
+//!   occlusion, the GPU clock for timestamps, and the recorded stream's own counts
+//!   for pipeline statistics.
 //!
 //! # Device objects
 //!
@@ -64,9 +80,11 @@ pub(crate) mod fence;
 pub(crate) mod heap;
 mod iids;
 pub(crate) mod list;
+pub(crate) mod pipeline_library;
 pub(crate) mod pso;
 pub(crate) mod replay;
 pub(crate) mod root_sig;
+pub(crate) mod share;
 
 #[cfg(test)]
 mod tests;
@@ -75,7 +93,9 @@ use command::{CommandListRecord, QueueRecord};
 use descriptor::DescriptorHeapRecord;
 use fence::FenceRecord;
 use heap::{HeapRecord, ResourceRecord};
-use pso::{CommandSignatureRecord, PipelineStateRecord, RootSignatureRecord};
+use pipeline_library::PipelineLibraryRecord;
+use pso::{CommandSignatureRecord, PipelineStateRecord, QueryHeapRecord, RootSignatureRecord};
+use share::SharedHandleRecord;
 
 // ── HRESULTs ───────────────────────────────────────────────────────────────
 
@@ -142,6 +162,9 @@ pub(crate) const IFACE_DEVICE_FACTORY: u16 = EXT_COM_D3D12_BASE + 15;
 /// table is private to it, and the five slots are the whole contract, so a guest
 /// cannot tell the two apart.
 pub(crate) const IFACE_D3D_BLOB: u16 = EXT_COM_D3D12_BASE + 16;
+/// `ID3D12PipelineLibrary` (with `ID3D12PipelineLibrary1` answering the same
+/// object).
+pub(crate) const IFACE_PIPELINE_LIBRARY: u16 = EXT_COM_D3D12_BASE + 17;
 
 // ── Vtable sizes ───────────────────────────────────────────────────────────
 //
@@ -188,6 +211,11 @@ pub(crate) const DEBUG_SLOTS: u8 = 4;
 pub(crate) const DEVICE_FACTORY_SLOTS: u8 = 9;
 /// `IUnknown` (3) + `GetBufferPointer` + `GetBufferSize`.
 pub(crate) const BLOB_SLOTS: u8 = 5;
+/// `IUnknown` (3) + `ID3D12Object` (4) + `GetDevice` + the library's five
+/// methods (`GetSerializedSize`, `Serialize`, `StorePipeline`,
+/// `LoadGraphicsPipeline`, `LoadComputePipeline`), plus `LoadPipeline` from
+/// `ID3D12PipelineLibrary1`.
+pub(crate) const PIPELINE_LIBRARY_SLOTS: u8 = 14;
 
 pub(crate) use iids::*;
 
@@ -226,9 +254,11 @@ pub(crate) enum ObjectPayload {
     RootSignature(Box<RootSignatureRecord>),
     /// `ID3D12CommandSignature`.
     CommandSignature(CommandSignatureRecord),
-    /// `ID3D12QueryHeap` — validated at creation, recorded by the command list
-    /// that uses it, and never read back (`ID3D12QueryHeap` has no `GetDesc`).
-    QueryHeap,
+    /// `ID3D12QueryHeap` — its slots, and the Metal buffer an occlusion query is
+    /// counted into.
+    QueryHeap(Box<QueryHeapRecord>),
+    /// `ID3D12PipelineLibrary` (and `…1`).
+    PipelineLibrary(Box<PipelineLibraryRecord>),
     /// `ID3D12Fence`.
     Fence(FenceRecord),
     /// `ID3D12RootSignatureDeserializer`.
@@ -288,6 +318,11 @@ pub struct D3D12State {
     /// Next buffer ordinal, which fixes the resource's own slice of the GPU
     /// virtual-address space (see [`heap`]).
     next_gpu_ordinal: u32,
+    /// The in-process NT handles `CreateSharedHandle` has handed out, keyed by
+    /// the handle value a guest holds (see [`share`]).
+    shared_handles: HashMap<u64, SharedHandleRecord>,
+    /// Next shared-handle token.
+    next_shared_handle: u32,
 }
 
 impl std::fmt::Debug for D3D12State {
@@ -368,7 +403,8 @@ impl D3D12State {
             Some(ObjectPayload::PipelineState(_)) => PIPELINE_STATE_IIDS,
             Some(ObjectPayload::RootSignature(_)) => ROOT_SIGNATURE_IIDS,
             Some(ObjectPayload::CommandSignature(_)) => COMMAND_SIGNATURE_IIDS,
-            Some(ObjectPayload::QueryHeap) => QUERY_HEAP_IIDS,
+            Some(ObjectPayload::QueryHeap(_)) => QUERY_HEAP_IIDS,
+            Some(ObjectPayload::PipelineLibrary(_)) => PIPELINE_LIBRARY_IIDS,
             Some(ObjectPayload::Fence(_)) => FENCE_IIDS,
             Some(ObjectPayload::Deserializer) => DESERIALIZER_IIDS,
             Some(ObjectPayload::VersionedDeserializer) => VERSIONED_DESERIALIZER_IIDS,
@@ -447,6 +483,7 @@ pub fn dispatch_d3d12(
         IFACE_ROOT_SIGNATURE => Ok(Some(pso::dispatch_root_signature(ctx, slot)?)),
         IFACE_COMMAND_SIGNATURE => Ok(Some(pso::dispatch_command_signature(ctx, slot)?)),
         IFACE_QUERY_HEAP => Ok(Some(pso::dispatch_query_heap(ctx, slot)?)),
+        IFACE_PIPELINE_LIBRARY => Ok(Some(pipeline_library::dispatch(ctx, slot)?)),
         IFACE_FENCE => Ok(Some(fence::dispatch(ctx, slot)?)),
         IFACE_ROOT_SIGNATURE_DESERIALIZER
         | IFACE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER

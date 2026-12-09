@@ -727,7 +727,7 @@ fn bound(ctx: &mut HandlerContext<'_>, context: u64) -> Bindings {
 }
 
 /// Record a command on a context, submitting it when the context is immediate.
-fn record(
+pub(super) fn record(
     ctx: &mut HandlerContext<'_>,
     context: u64,
     command: Command,
