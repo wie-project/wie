@@ -92,6 +92,7 @@
 
 use thiserror::Error;
 
+pub(crate) mod double;
 pub(crate) mod dxbc;
 pub(crate) mod dxil;
 pub(crate) mod ir;
