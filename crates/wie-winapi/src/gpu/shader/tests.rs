@@ -1156,3 +1156,739 @@ fn an_append_counter_atomic_is_refused() {
         other => panic!("got {other}"),
     }
 }
+
+// ── Double precision ─────────────────────────────────────────────────────────
+
+/// The tokenized-format opcodes these fixtures use, which
+/// [`super::dxbc::opcodes`] names for the decoder.
+const OP_IMUL: u32 = 38;
+const OP_IADD: u32 = 30;
+const OP_DCL_UAV_RAW: u32 = 157;
+const OP_LD_RAW: u32 = 165;
+const OP_STORE_RAW: u32 = 166;
+const OP_DADD: u32 = 191;
+const OP_DMUL: u32 = 194;
+const OP_DDIV: u32 = 210;
+const OP_DFMA: u32 = 211;
+
+/// A compute shader that reads two doubles per thread and writes their sum,
+/// product and quotient — the three arithmetic paths the emulation has, including
+/// the two-double source layout (`.xyxy` / `.zwzw`, as `fxc` replicates it).
+fn double_shader() -> Vec<u8> {
+    let tokens = vec![
+        // `dcl_thread_group 4, 1, 1`.
+        vec![opcode(155, 2, 0), 4 | (1 << 10) | (1 << 20)],
+        // `dcl_temps 8`.
+        vec![opcode(104, 1, 8 << 11)],
+        // `dcl_uav_raw u0` and `dcl_uav_raw u1`.
+        extended_declaration(
+            OP_DCL_UAV_RAW,
+            2 | (1 << 6) | (4 << 11),
+            &[binding(KIND_UAV)(0)],
+        ),
+        extended_declaration(
+            OP_DCL_UAV_RAW,
+            2 | (1 << 6) | (4 << 11),
+            &[binding(KIND_UAV)(1)],
+        ),
+        // `imul r1.x, threadId.x, l(16)`: the byte address of this thread's pair.
+        alu(
+            OP_IMUL,
+            &[
+                temp_masked(1, 0x1),
+                system_value(KIND_THREAD_ID),
+                immediate([16, 0, 0, 0]),
+            ],
+            0,
+        ),
+        // `ld_raw r0.xyzw, r1.x, u0`.
+        alu(
+            OP_LD_RAW,
+            &[
+                temp(0),
+                temp_swizzled(1, [0, 0, 0, 0]),
+                binding(KIND_UAV)(0),
+            ],
+            0,
+        ),
+        // `dadd r2.xy, r0.xyxy, r0.zwzw`.
+        alu(
+            OP_DADD,
+            &[
+                temp_masked(2, 0x3),
+                temp_swizzled(0, [0, 1, 0, 1]),
+                temp_swizzled(0, [2, 3, 2, 3]),
+            ],
+            0,
+        ),
+        // `dmul r3.xy, r0.xyxy, r0.zwzw`.
+        alu(
+            OP_DMUL,
+            &[
+                temp_masked(3, 0x3),
+                temp_swizzled(0, [0, 1, 0, 1]),
+                temp_swizzled(0, [2, 3, 2, 3]),
+            ],
+            0,
+        ),
+        // `ddiv r4.xy, r0.xyxy, r0.zwzw`.
+        alu(
+            OP_DDIV,
+            &[
+                temp_masked(4, 0x3),
+                temp_swizzled(0, [0, 1, 0, 1]),
+                temp_swizzled(0, [2, 3, 2, 3]),
+            ],
+            0,
+        ),
+        // `imul r1.x, threadId.x, l(48)`: this thread's 48-byte output block.
+        alu(
+            OP_IMUL,
+            &[
+                temp_masked(1, 0x1),
+                system_value(KIND_THREAD_ID),
+                immediate([48, 0, 0, 0]),
+            ],
+            0,
+        ),
+        // `store_raw u1, r1.x, r2.xy` — the sum.
+        alu(
+            OP_STORE_RAW,
+            &[
+                binding(KIND_UAV)(1),
+                temp_swizzled(1, [0, 0, 0, 0]),
+                temp_masked(2, 0x3),
+            ],
+            0,
+        ),
+        // `iadd r5.x, r1.x, l(16)` then `store_raw u1, r5.x, r3.xy` — the product.
+        alu(
+            OP_IADD,
+            &[
+                temp_masked(5, 0x1),
+                temp_swizzled(1, [0, 0, 0, 0]),
+                immediate([16, 0, 0, 0]),
+            ],
+            0,
+        ),
+        alu(
+            OP_STORE_RAW,
+            &[
+                binding(KIND_UAV)(1),
+                temp_swizzled(5, [0, 0, 0, 0]),
+                temp_masked(3, 0x3),
+            ],
+            0,
+        ),
+        // `iadd r6.x, r1.x, l(32)` then `store_raw u1, r6.x, r4.xy` — the quotient.
+        alu(
+            OP_IADD,
+            &[
+                temp_masked(6, 0x1),
+                temp_swizzled(1, [0, 0, 0, 0]),
+                immediate([32, 0, 0, 0]),
+            ],
+            0,
+        ),
+        alu(
+            OP_STORE_RAW,
+            &[
+                binding(KIND_UAV)(1),
+                temp_swizzled(6, [0, 0, 0, 0]),
+                temp_masked(4, 0x3),
+            ],
+            0,
+        ),
+        vec![opcode(62, 1, 0)],
+    ];
+    container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
+}
+
+/// A compute shader whose only double operation is a fused multiply-add.
+fn dfma_shader() -> Vec<u8> {
+    let tokens = vec![
+        vec![opcode(104, 1, 2 << 11)],
+        alu(
+            OP_DFMA,
+            &[temp_masked(0, 0x3), temp(1), temp(0), temp(0)],
+            0,
+        ),
+        vec![opcode(62, 1, 0)],
+    ];
+    container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
+}
+
+/// A shader that mentions no double must not carry the soft-float helpers.
+#[test]
+fn a_shader_without_doubles_emits_no_soft_float_helpers() {
+    let translated = translate_dxbc_to_msl(&compute_shader(), &TranslateOptions::default())
+        .expect("translation");
+    assert!(
+        !translated.msl_source.contains("wie_"),
+        "a shader with no double must not pull in the emulation:\n{}",
+        translated.msl_source
+    );
+}
+
+/// The arithmetic fixture lowers to calls into the soft-float helpers, with no
+/// Metal double operation and no silent single-precision fallback.
+#[test]
+fn double_arithmetic_lowers_to_the_soft_float_helpers() {
+    let translated =
+        translate_dxbc_to_msl(&double_shader(), &TranslateOptions::default()).expect("translation");
+    let source = &translated.msl_source;
+    for helper in ["wie_dadd", "wie_dmul", "wie_ddiv"] {
+        assert!(
+            source.contains(helper),
+            "`{helper}` must be called by the kernel:\n{source}"
+        );
+    }
+    assert!(
+        source.contains("wie_round64"),
+        "every operation must round through the shared frame:\n{source}"
+    );
+    assert!(
+        source.contains("kernel"),
+        "the fixture is a compute shader:\n{source}"
+    );
+    // `f64`/`double` are what Metal cannot have; nothing may reintroduce them.
+    assert!(
+        !source.contains("double"),
+        "the emulation must not emit a Metal double:\n{source}"
+    );
+}
+
+/// A fused multiply-add needs a rounding window wider than the emulation's frame,
+/// so it is refused by name rather than rounded twice.
+#[test]
+fn a_fused_double_multiply_add_is_refused() {
+    let error = translate_dxbc_to_msl(&dfma_shader(), &TranslateOptions::default())
+        .expect_err("`dfma` must be refused");
+    match error {
+        ShaderError::Unsupported { what } => assert!(what.contains("dfma"), "got {what}"),
+        other => panic!("got {other}"),
+    }
+}
+
+/// The doubles a guest computes on the GPU are the ones IEEE-754 binary64
+/// specifies, bit for bit — not an approximation of them.
+///
+/// The fixture reads two doubles per thread and writes their sum, product and
+/// quotient; this test dispatches it on the real Metal device and compares every
+/// answer with Rust's own `f64` arithmetic over the same inputs, edge cases and
+/// pseudo-random bit patterns included.
+#[test]
+fn double_arithmetic_matches_native_doubles_on_the_gpu() {
+    let Some(gpu) = crate::gpu::shared_gpu() else {
+        return;
+    };
+    let translated =
+        translate_dxbc_to_msl(&double_shader(), &TranslateOptions::default()).expect("translation");
+    let device = gpu.device();
+    let library = safe_metal::library::Library::from_source(
+        device,
+        &translated.msl_source,
+        &safe_metal::library::CompileOptions::default(),
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "Metal rejected the translated kernel: {error}\n{}",
+            translated.msl_source
+        )
+    });
+    // Metal's compiler renames an entry point it considers reserved, so the
+    // function is found the way the renderer finds it: by kind.
+    let function = library
+        .function_names()
+        .into_iter()
+        .filter_map(|name| library.function(&name).ok())
+        .find(|function| function.kind() == safe_metal::library::FunctionKind::Kernel)
+        .expect("a kernel in the translated source");
+    let pipeline =
+        safe_metal::compute::ComputePipeline::new(device, &function).expect("compute pipeline");
+
+    let pairs = double_pairs();
+    let threads = u32::try_from(pairs.len()).expect("thread count");
+    let mut input = Vec::with_capacity(pairs.len() * 16);
+    for (left, right) in &pairs {
+        for value in [left, right] {
+            input.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let output_bytes = pairs.len() * 48;
+    let input_buffer = safe_metal::buffer::Buffer::new(
+        device,
+        u64::try_from(input.len()).expect("input length"),
+        safe_metal::buffer::StorageMode::Shared,
+    )
+    .expect("input buffer");
+    input_buffer.write_bytes(0, &input).expect("input upload");
+    let output_buffer = safe_metal::buffer::Buffer::new(
+        device,
+        u64::try_from(output_bytes).expect("output length"),
+        safe_metal::buffer::StorageMode::Shared,
+    )
+    .expect("output buffer");
+
+    let uav0 = translated.bindings.uav_buffer(0, 0).expect("u0 binding");
+    let uav1 = translated.bindings.uav_buffer(1, 0).expect("u1 binding");
+    let command = gpu.queue().command_buffer().expect("command buffer");
+    let mut encoder = command.compute_encoder().expect("compute encoder");
+    encoder.set_pipeline(&pipeline);
+    encoder.set_buffer(uav0, &input_buffer, 0).expect("bind u0");
+    encoder
+        .set_buffer(uav1, &output_buffer, 0)
+        .expect("bind u1");
+    encoder
+        .dispatch_threads((threads, 1, 1), (4, 1, 1))
+        .expect("dispatch");
+    encoder.end();
+    let committed = command.commit();
+    committed.wait_until_completed();
+    assert!(
+        committed.error().is_none(),
+        "the dispatch failed: {:?}",
+        committed.error()
+    );
+
+    let mut output = vec![0u8; output_bytes];
+    output_buffer.read_bytes(0, &mut output).expect("readback");
+    let word = |offset: usize| -> u32 {
+        let bytes = output
+            .get(offset..offset + 4)
+            .expect("a word inside the readback");
+        let mut slot = [0u8; 4];
+        slot.copy_from_slice(bytes);
+        u32::from_le_bytes(slot)
+    };
+    let double_at = |index: usize, slot: usize| -> u64 {
+        let offset = index * 48 + slot * 16;
+        u64::from(word(offset)) | (u64::from(word(offset + 4)) << 32)
+    };
+
+    let mut compared = 0usize;
+    for (index, (left, right)) in pairs.iter().enumerate() {
+        let (a, b) = (f64::from_bits(*left), f64::from_bits(*right));
+        assert_eq!(
+            double_at(index, 0),
+            canonical_bits(a + b),
+            "dadd {a:?} + {b:?} on the GPU"
+        );
+        assert_eq!(
+            double_at(index, 1),
+            canonical_bits(a * b),
+            "dmul {a:?} * {b:?} on the GPU"
+        );
+        assert_eq!(
+            double_at(index, 2),
+            canonical_bits(a / b),
+            "ddiv {a:?} / {b:?} on the GPU"
+        );
+        compared += 3;
+    }
+    assert!(compared >= 300, "only {compared} answers were compared");
+}
+
+/// A NaN's payload is not an answer, so every NaN compares as one bit pattern.
+fn canonical_bits(value: f64) -> u64 {
+    if value.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// The operands the GPU comparison runs: the values rounding is decided by, and a
+/// few dozen pseudo-random bit patterns from a fixed seed.
+fn double_pairs() -> Vec<(u64, u64)> {
+    let edge = [
+        0.0_f64,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        0.1,
+        2.0,
+        3.5,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        // The smallest denormal: the value a flush-to-zero would lose.
+        f64::from_bits(1),
+        f64::from_bits(0x000F_FFFF_FFFF_FFFF),
+        f64::from_bits(0x3FF0_0000_0000_0001),
+        f64::from_bits(0x3FEF_FFFF_FFFF_FFFF),
+    ];
+    let mut pairs: Vec<(u64, u64)> = Vec::new();
+    for left in edge {
+        for right in edge {
+            pairs.push((left.to_bits(), right.to_bits()));
+        }
+    }
+    // A fixed-seed xorshift keeps the random patterns reproducible without a
+    // dependency.
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..64 {
+        pairs.push((next(), next()));
+    }
+    // Exactly 128 threads' worth, so one grid covers the buffer.
+    pairs.truncate(128);
+    while pairs.len() < 128 {
+        pairs.push((next(), next()));
+    }
+    pairs
+}
+
+/// How many words a probe kernel writes per case.
+const PROBE_WORDS: usize = 59;
+
+/// The probe kernel: every emitted helper, run once per case on the GPU, with the
+/// inputs the harness gives it.
+///
+/// The word offsets are [`PROBE_WORDS`] apart and the order matches
+/// [`probe_case`], which computes what the reference model says each one is. Naga
+/// renames a helper whose name ends in a digit (the name would collide with the
+/// parameter names it appends `_` and an index to), hence the trailing
+/// underscores.
+fn probe_source(head: &str) -> String {
+    format!(
+        r#"{head}
+kernel void probe(
+    device const uint* in [[buffer(0)]],
+    device uint* out [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {{
+    uint base = i * {PROBE_WORDS}u;
+    uint at = i * 10u;
+    metal::uint2 a = metal::uint2(in[at], in[at + 1u]);
+    metal::uint2 c = metal::uint2(in[at + 2u], in[at + 3u]);
+    uint k = in[at + 4u];
+    int e = as_type<int>(in[at + 5u]);
+    metal::uint4 q = metal::uint4(in[at + 6u], in[at + 7u], in[at + 8u], in[at + 9u]);
+    uint ka = k % 65u;
+    uint kb = k % 96u;
+    uint s = k & 1u;
+    metal::uint4 ua = wie_unpack(a);
+    metal::uint4 uc = wie_unpack(c);
+    metal::uint2 t = wie_add64_(a, c);
+    out[base + 0u] = t.x; out[base + 1u] = t.y;
+    t = wie_sub64_(a, c);
+    out[base + 2u] = t.x; out[base + 3u] = t.y;
+    t = wie_shl64_(a, ka);
+    out[base + 4u] = t.x; out[base + 5u] = t.y;
+    t = wie_shr64_(a, ka);
+    out[base + 6u] = t.x; out[base + 7u] = t.y;
+    t = wie_shrj64_(a, ka);
+    out[base + 8u] = t.x; out[base + 9u] = t.y;
+    out[base + 10u] = wie_clz64_(a);
+    out[base + 11u] = wie_lt64_(a, c);
+    out[base + 12u] = wie_is_zero64_(a);
+    out[base + 13u] = wie_bit64_(a, ka);
+    t = wie_mul32_(k, q.x);
+    out[base + 14u] = t.x; out[base + 15u] = t.y;
+    out[base + 16u] = wie_clz128_(q);
+    t = wie_shrj128_(q, kb);
+    out[base + 17u] = t.x; out[base + 18u] = t.y;
+    metal::uint4 u = wie_unpack(a);
+    out[base + 19u] = u.x; out[base + 20u] = u.y;
+    out[base + 21u] = u.z; out[base + 22u] = u.w;
+    out[base + 23u] = wie_is_nan(a);
+    out[base + 24u] = wie_is_inf(a);
+    out[base + 25u] = wie_is_zero(a);
+    t = wie_with_sign(a, s);
+    out[base + 26u] = t.x; out[base + 27u] = t.y;
+    t = wie_infinity(s);
+    out[base + 28u] = t.x; out[base + 29u] = t.y;
+    out[base + 30u] = wie_magnitude_lt(ua, uc);
+    out[base + 31u] = wie_less(ua, uc);
+    t = wie_round64_(s, e, a);
+    out[base + 32u] = t.x; out[base + 33u] = t.y;
+    out[base + 34u] = wie_round32_(s, e, a);
+    t = wie_dadd(a, c);
+    out[base + 35u] = t.x; out[base + 36u] = t.y;
+    t = wie_dmul(a, c);
+    out[base + 37u] = t.x; out[base + 38u] = t.y;
+    t = wie_ddiv(a, c);
+    out[base + 39u] = t.x; out[base + 40u] = t.y;
+    t = wie_drcp(a);
+    out[base + 41u] = t.x; out[base + 42u] = t.y;
+    t = wie_dmin(a, c);
+    out[base + 43u] = t.x; out[base + 44u] = t.y;
+    t = wie_dmax(a, c);
+    out[base + 45u] = t.x; out[base + 46u] = t.y;
+    metal::uint3 v = wie_dcmp(a, c);
+    out[base + 47u] = v.x; out[base + 48u] = v.y; out[base + 49u] = v.z;
+    out[base + 50u] = wie_dtof(a);
+    t = wie_ftod(k);
+    out[base + 51u] = t.x; out[base + 52u] = t.y;
+    t = wie_itod(k);
+    out[base + 53u] = t.x; out[base + 54u] = t.y;
+    t = wie_utod(k);
+    out[base + 55u] = t.x; out[base + 56u] = t.y;
+    out[base + 57u] = wie_dtoi(a);
+    out[base + 58u] = wie_dtou(a);
+}}
+"#
+    )
+}
+
+/// One case's ten input words.
+type ProbeCase = ([u32; 10], Vec<u32>);
+
+/// What the helper at `offset` is, for a failure message.
+fn probe_name(offset: usize) -> &'static str {
+    match offset {
+        0 | 1 | 35 | 36 => "add64/dadd",
+        2 | 3 => "sub64",
+        4 | 5 => "shl64",
+        6 | 7 => "shr64",
+        8 | 9 => "shrj64",
+        10 => "clz64",
+        11 => "lt64",
+        12 => "is_zero64",
+        13 => "bit64",
+        14 | 15 => "mul32",
+        16 => "clz128",
+        17 | 18 => "shrj128",
+        19..=22 => "unpack",
+        23 => "is_nan",
+        24 => "is_inf",
+        25 => "is_zero",
+        26 | 27 => "with_sign",
+        28 | 29 => "infinity",
+        30 => "magnitude_lt",
+        31 => "less",
+        32 | 33 => "round64",
+        34 => "round32",
+        37 | 38 => "dmul",
+        39 | 40 => "ddiv",
+        41 | 42 => "drcp",
+        43 | 44 => "dmin",
+        45 | 46 => "dmax",
+        47..=49 => "dcmp",
+        50 => "dtof",
+        51 | 52 => "ftod",
+        53 | 54 => "itod",
+        55 | 56 => "utod",
+        57 => "dtoi",
+        _ => "dtou",
+    }
+}
+
+/// A pair's two words, pushed in the order the probe writes them.
+fn push_pair(out: &mut Vec<u32>, value: (u32, u32)) {
+    out.push(value.0);
+    out.push(value.1);
+}
+
+/// The reference model's answers for one case, in the probe kernel's order.
+fn probe_case(a: (u32, u32), c: (u32, u32), k: u32, e: i32, q: [u32; 4]) -> Vec<u32> {
+    use super::double as reference;
+    let (ka, kb, s) = (k % 65, k % 96, k & 1);
+    let frame = reference::Frame { sign: s, e, m: a };
+    let mut out = Vec::with_capacity(PROBE_WORDS);
+    push_pair(&mut out, reference::add64(a, c));
+    push_pair(&mut out, reference::sub64(a, c));
+    push_pair(&mut out, reference::shl64(a, ka));
+    push_pair(&mut out, reference::shr64(a, ka));
+    push_pair(&mut out, reference::shrj64(a, ka));
+    out.push(reference::clz64(a));
+    out.push(reference::lt64(a, c));
+    out.push(reference::is_zero64(a));
+    out.push(reference::bit64(a, ka));
+    push_pair(&mut out, reference::mul32(k, q[0]));
+    out.push(reference::clz128(q));
+    push_pair(&mut out, reference::shrj128(q, kb));
+    let unpacked = reference::unpack(a);
+    out.push(unpacked.sign);
+    out.push(unpacked.e);
+    out.push(unpacked.sig.0);
+    out.push(unpacked.sig.1);
+    out.push(reference::is_nan(a));
+    out.push(reference::is_inf(a));
+    out.push(reference::is_zero(a));
+    push_pair(&mut out, reference::with_sign(a, s));
+    push_pair(&mut out, reference::infinity(s));
+    out.push(reference::magnitude_lt(
+        reference::unpack(a),
+        reference::unpack(c),
+    ));
+    out.push(reference::less_than(
+        reference::unpack(a),
+        reference::unpack(c),
+    ));
+    push_pair(&mut out, reference::round_f64(frame));
+    out.push(reference::round_f32(frame));
+    push_pair(&mut out, reference::add(a, c));
+    push_pair(&mut out, reference::mul(a, c));
+    push_pair(&mut out, reference::div(a, c));
+    push_pair(&mut out, reference::rcp(a));
+    push_pair(&mut out, reference::min(a, c));
+    push_pair(&mut out, reference::max(a, c));
+    let (eq, lt, uo) = reference::compare(a, c);
+    out.push(eq);
+    out.push(lt);
+    out.push(uo);
+    out.push(reference::to_f32(a));
+    push_pair(&mut out, reference::from_f32(k));
+    push_pair(&mut out, reference::from_i32(k));
+    push_pair(&mut out, reference::from_u32(k));
+    out.push(reference::to_i32(a));
+    out.push(reference::to_u32(a));
+    assert_eq!(out.len(), PROBE_WORDS, "the probe and this table agree");
+    out
+}
+
+/// The cases the probe runs: rounding's edge values crossed with each other, plus
+/// pseudo-random bit patterns from a fixed seed.
+fn probe_cases() -> Vec<ProbeCase> {
+    let edge = [
+        0.0_f64,
+        -0.0,
+        1.0,
+        -1.0,
+        0.1,
+        1e300,
+        -1e-300,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        f64::from_bits(0x000F_FFFF_FFFF_FFFF),
+        f64::MAX,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let words = |value: f64| -> (u32, u32) {
+        let bits = value.to_bits();
+        (bits as u32, (bits >> 32) as u32)
+    };
+    let mut state: u64 = 0x1234_5678_9ABC_DEF1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut cases = Vec::new();
+    for left in edge {
+        for right in edge {
+            let k = next() as u32;
+            let e = i32::try_from(next() % 2400).unwrap_or(0) - 400;
+            let q = [next() as u32, next() as u32, next() as u32, next() as u32];
+            let (a, c) = (words(left), words(right));
+            let expected = probe_case(a, c, k, e, q);
+            cases.push((
+                [a.0, a.1, c.0, c.1, k, e as u32, q[0], q[1], q[2], q[3]],
+                expected,
+            ));
+        }
+    }
+    for _ in 0..64 {
+        let k = next() as u32;
+        let e = i32::try_from(next() % 2400).unwrap_or(0) - 400;
+        let q = [next() as u32, next() as u32, next() as u32, next() as u32];
+        let (a, c) = (words(f64::from_bits(next())), words(f64::from_bits(next())));
+        let expected = probe_case(a, c, k, e, q);
+        cases.push((
+            [a.0, a.1, c.0, c.1, k, e as u32, q[0], q[1], q[2], q[3]],
+            expected,
+        ));
+    }
+    cases
+}
+
+/// Every helper the translator emits computes what the reference model says, on the
+/// real GPU, over rounding's edge values and pseudo-random bit patterns.
+///
+/// This is the test that pins the two implementations to each other: the same
+/// functions, the same steps, one written in Rust and one emitted as Metal.
+#[test]
+fn the_soft_float_helpers_match_the_reference_model_on_the_gpu() {
+    let Some(gpu) = crate::gpu::shared_gpu() else {
+        return;
+    };
+    let translated =
+        translate_dxbc_to_msl(&double_shader(), &TranslateOptions::default()).expect("translation");
+    let head = translated
+        .msl_source
+        .split_once("struct main_Input")
+        .expect("the helpers precede the entry point")
+        .0;
+    let source = probe_source(head);
+    let device = gpu.device();
+    let library = safe_metal::library::Library::from_source(
+        device,
+        &source,
+        &safe_metal::library::CompileOptions::default(),
+    )
+    .unwrap_or_else(|error| panic!("Metal rejected the probe: {error}"));
+    let function = library.function("probe").expect("the probe kernel");
+    let pipeline = safe_metal::compute::ComputePipeline::new(device, &function).expect("pipeline");
+
+    let cases = probe_cases();
+    let threads = u32::try_from(cases.len()).expect("case count");
+    let mut input = Vec::with_capacity(cases.len() * 10);
+    for (case, _) in &cases {
+        input.extend_from_slice(case);
+    }
+    let output_words = cases.len() * PROBE_WORDS;
+    let input_buffer = safe_metal::buffer::Buffer::with_data(
+        device,
+        &input,
+        safe_metal::buffer::StorageMode::Shared,
+    )
+    .expect("input buffer");
+    let zeroed = vec![0u32; output_words];
+    let output_buffer = safe_metal::buffer::Buffer::with_data(
+        device,
+        &zeroed,
+        safe_metal::buffer::StorageMode::Shared,
+    )
+    .expect("output buffer");
+
+    let command = gpu.queue().command_buffer().expect("command buffer");
+    let mut encoder = command.compute_encoder().expect("compute encoder");
+    encoder.set_pipeline(&pipeline);
+    encoder.set_buffer(0, &input_buffer, 0).expect("bind input");
+    encoder
+        .set_buffer(1, &output_buffer, 0)
+        .expect("bind output");
+    encoder
+        .dispatch_threads((threads, 1, 1), (32, 1, 1))
+        .expect("dispatch");
+    encoder.end();
+    let committed = command.commit();
+    committed.wait_until_completed();
+    assert!(
+        committed.error().is_none(),
+        "the dispatch failed: {:?}",
+        committed.error()
+    );
+
+    let mut output = vec![0u32; output_words];
+    output_buffer.read(0, &mut output).expect("readback");
+
+    let mut compared = 0usize;
+    for (index, (case, expected)) in cases.iter().enumerate() {
+        for (offset, want) in expected.iter().enumerate() {
+            let got = output[index * PROBE_WORDS + offset];
+            assert_eq!(
+                got,
+                *want,
+                "{} at word {offset} for {case:08x?}",
+                probe_name(offset)
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared >= 10_000, "only {compared} answers were compared");
+}
