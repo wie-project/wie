@@ -2,9 +2,9 @@
 """Check integer results, flags and call/ret under WIE against Rosetta 2.
 
 Each case starts from fixed registers, runs a short sequence and records RAX,
-RDX and the defined flags. The same assembly runs under Rosetta, `WIE_CPU=iced`
-and the JIT (hot enough to be compiled). Call cases cover recursion deeper than
-any chain limit, indirect calls and one callee returning to several sites.
+RDX and the defined flags. The same assembly runs under Rosetta and under both
+WIE backends. Call cases cover recursion deeper than any call depth limit,
+indirect calls and one callee returning to several sites.
 
     micro-exes/instr_bench/gpr_check.py      # exit 1 on any difference
 """
@@ -178,7 +178,7 @@ def main():
 
         def run(cmd, **env):
             done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=tmp,
-                                  env=dict(os.environ, WIE_JIT_CACHE="0", **env))
+                                  env=dict(os.environ, **env))
             lines = dict(line.split() for line in done.stdout.splitlines()
                          if "@" in line.split(" ")[0] and len(line.split()) == 2)
             return lines, done
@@ -187,7 +187,7 @@ def main():
         total = len(CASES) * len(INPUTS)
         bad = 0
         for arm, env in (("iced", {"WIE_CPU": "iced"}),
-                         ("vm", {"WIE_CPU": "vm"}), ("jit", {})):
+                         ("vm", {"WIE_CPU": "vm"})):
             got, done = run([str(wie), "run", "--max-api", "5000000", "--root", str(tmp / "root"),
                              "t.exe"], **env)
             if done.returncode:
@@ -198,7 +198,7 @@ def main():
                 print(f"{arm:5}{n:16} rosetta {want[n]}\n{'':21}wie     {got.get(n, 'missing')}")
             if len(wrong) > 12:
                 print(f"{arm}: {len(wrong) - 12} more: " + " ".join(sorted({n.split('@')[0] for n in wrong})))
-        # Say how much of the JIT arm really ran compiled code.
+        # Say how much work the default backend really did.
         _, report = run([str(wie), "run", "--max-api", "5000000", "--root", str(tmp / "root"),
                          "t.exe"], WIE_RUNTIME_PROFILE="1")
         for line in (report.stdout + report.stderr).splitlines():

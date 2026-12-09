@@ -471,18 +471,18 @@ check_entitlement() {
 #
 # CONTRIBUTING rule 2 makes the long_loop pin a pass/fail condition, so it needs
 # a gate rather than a habit. Measured 2026-10-01 on a quiet host via the
-# canonical suite path: 0.43/0.47/0.50 s (min/median/max, n=5), release JIT with
-# the default `WIE_JIT_OPT=none`.
+# canonical suite path: 0.43/0.47/0.50 s (min/median/max, n=5), release build on
+# the CPU backend that was default at the time.
 #
 # Measured through `run-micro-suite.sh exe long_loop`, NOT by invoking
 # `wie run` on the exe directly: that path also stages the exe into the bottle
 # and reads ~0.7 s, which would fail this budget for a reason that has nothing
-# to do with the JIT.
+# to do with the CPU backend.
 #
 # Best-of-N, and the MEDIAN decides: interference only ever adds time, so a
 # single slow run is host noise rather than a regression. `LONG_LOOP_MAX` is the
-# budget's ceiling, deliberately the loose end of the documented 0.40-0.55 s
-# range — a change that only trips the ceiling has genuinely slowed the guest.
+# budget's ceiling, deliberately loose against the pin CONTRIBUTING.md records —
+# a change that only trips the ceiling has genuinely slowed the guest.
 #
 # Not in CI: this is a timing gate, so it is meaningless on a shared runner where
 # load varies run to run. Run it locally before opening a PR.
@@ -508,7 +508,7 @@ check_perf_budget() {
   if [[ -n "$load" ]] && awk "BEGIN {exit !($load > $MAX_LOAD)}"; then
     echo "perf: SKIPPED — host too loaded (1-min load ${load} > ${MAX_LOAD})."
     echo "  long_loop is single-threaded, so background work lands directly in its"
-    echo "  wall time; measuring now would report the host, not the JIT. Close the"
+    echo "  wall time; measuring now would report the host, not the guest. Close the"
     echo "  other work and re-run, or override with WIE_PERF_MAX_LOAD=<n>."
     return 0
   fi

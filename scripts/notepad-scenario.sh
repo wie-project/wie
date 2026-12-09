@@ -191,7 +191,7 @@ if [[ -n "${WIE_RUNTIME_PROFILE:-}" ]]; then
     say "perf sanity: WIE_RUNTIME_PROFILE on the clean-exit run"
     WIE_RUNTIME_PROFILE=1 WIE_ROOT="$BOTTLE" WIE_INPUT_SCRIPT="$BOTTLE/clean-exit.input" \
         "$WIE_CLI" run --gui notepad > "$BOTTLE/profile.log" 2>&1 || true
-    rg -n "host stops|JIT|cpu" "$BOTTLE/profile.log" | head -10
+    rg -n "host stops|cpu|mem_path" "$BOTTLE/profile.log" | head -10
 fi
 
 say "notepad scenario: headless asserts passed (manual steps pending)"

@@ -10,10 +10,9 @@
 #             the categories use, so a single-exe run is exactly what the
 #             category run would have done for that exe, minus staging
 #             special-cases (dll_* still get --app-dir).
-#   --matrix: additionally repeat the chosen category under alternate JIT
-#             backends (WIE_JIT_MEM=slow, WIE_JIT_MEM=pin, WIE_CPU=iced).
-#             Replaces the former scripts/check-jit-matrix.sh; use when
-#             touching memory lowering, chaining, or CPU dispatch.
+#   --matrix: additionally repeat the chosen category under the interpreter
+#             backend (WIE_CPU=iced) as well as the default `vm` one. Use
+#             when touching a lowering, memory access or CPU dispatch.
 #   --short:  opt every fixture that supports it into its short work budget
 #             by exporting WIE_SHORT=1 into the GUEST environment (via
 #             WIE_GUEST_ENV). Fixtures that do not implement it ignore it,
@@ -42,7 +41,7 @@ CPU="${WIE_CPU:-}"
 DEFAULT_JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
 JOBS="${WIE_SUITE_JOBS:-$DEFAULT_JOBS}"
 
-usage() { sed -n '2,34p' "$0"; }
+usage() { sed -n '2,33p' "$0"; }
 
 CATEGORY="all"
 MATRIX=0
@@ -529,10 +528,8 @@ run_suite() {
 }
 
 if [[ "$MATRIX" == 1 ]]; then
-  WIE_SUITE_CPU=jit WIE_JIT_MEM=slow run_suite
-  WIE_SUITE_CPU=jit WIE_JIT_MEM=pin run_suite
   WIE_SKIP_LONG_LOOP=1 WIE_SUITE_CPU=iced run_suite
-  echo "=== JIT matrix: all backends passed ==="
+  echo "=== backend matrix: all backends passed ==="
 else
   run_suite
 fi
