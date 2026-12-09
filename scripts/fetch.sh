@@ -12,17 +12,28 @@
 #   notepad   — katahiromz/RNotepad               [git + cmake + mingw-w64]
 #   doomretro — DOOM Retro win64 build (SDL2/GL)  [curl + unzip]
 #   freedoom  — FreeDoom IWADs for it             [curl + unzip]
+#   vscodium  — VSCodium win64 (Electron/Chromium)[curl + unzip]
+#   audacity  — Audacity win64 (WASAPI/DSound)    [curl + p7zip]
+#   godot     — Godot win64 (Vulkan/D3D12/GL3)    [curl + unzip]
+#   ppsspp    — PPSSPP win64 (D3D11/Vulkan/GL)    [curl + unzip]
+#   ilspy     — ILSpy win64 (.NET/WPF/D3D9/DWrite)[curl + unzip]
 #   wine      — Wine's CRT DLLs into guest-dlls/  [curl + mingw-w64]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/real_exes"
 
-# Pinned release versions, used by the two release downloads below. Nothing here
+# Pinned release versions, used by the release downloads below. Nothing here
 # asks for "latest": a fixture that changes under the tests is not a fixture,
 # which is the same reason the micro-exes are tracked in git and these are not.
 DOOMRETRO_VERSION=6.3
 FREEDOOM_VERSION=0.13.0
+VSCODIUM_VERSION=1.143.17232
+AUDACITY_VERSION=4.0.2
+GODOT_VERSION=4.7.2-stable
+PPSSPP_VERSION=1.20.4
+ILSPY_TAG=v11.2
+ILSPY_VERSION=11.2.0.10050
 
 # Wine's PE builds of the C and C++ runtimes, from WineHQ's Debian package. The
 # test gates run guests on them (`wie` itself downloads the published copies,
@@ -375,6 +386,167 @@ fetch_freedoom() {
   ls -lh "$DIR/freedoom1.wad" "$DIR/freedoom2.wad"
 }
 
+# --------------------------------------------------------------- VSCodium
+fetch_vscodium() {
+  # Electron/Chromium win64 portable build — exercises D3D11/DXGI/ANGLE/DComp,
+  # DWrite/D2D1, WASAPI, WinHTTP/WS2_32, Crypt32/BCrypt/Schannel, Shell32, WinRT.
+  FORCE="${1:-}"
+  DIR="$DEST/vscodium"
+  ASSET="VSCodium-win32-x64-${VSCODIUM_VERSION}.zip"
+
+  if [[ -f "$DIR/VSCodium.exe" && "$FORCE" != "--force" ]]; then
+    echo "vscodium already present at $DIR/VSCodium.exe (pass --force to re-fetch)"
+    file "$DIR/VSCodium.exe"
+    exit 0
+  fi
+
+  TMP="/tmp/vscodium-$$"
+  mkdir -p "$TMP" "$DIR"
+
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/VSCodium/vscodium/releases/download/${VSCODIUM_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 VSCodium/vscodium "${VSCODIUM_VERSION}" "$ASSET")" \
+    "VSCodium $VSCODIUM_VERSION"
+
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$DIR/VSCodium.exe"
+}
+
+# --------------------------------------------------------------- Audacity
+fetch_audacity() {
+  # Open-source audio editor (x86_64 portable .7z) — exercises WASAPI
+  # (mmdevapi/audioses), DirectSound, winmm, avrt, msacm32, COM/OLE, GUI.
+  FORCE="${1:-}"
+  DIR="$DEST/audacity"
+  ASSET="audacity-win-${AUDACITY_VERSION}-x86_64.7z"
+  EXISTING="$(find "$DIR" -maxdepth 3 -iname 'audacity.exe' -type f 2>/dev/null | head -n 1 || true)"
+
+  if [[ -n "$EXISTING" && "$FORCE" != "--force" ]]; then
+    echo "audacity already present at $EXISTING (pass --force to re-fetch)"
+    file "$EXISTING"
+    exit 0
+  fi
+
+  if ! command -v 7za &>/dev/null; then
+    echo "Installing p7zip (needed to unpack the Audacity archive)…"
+    brew install p7zip
+  fi
+
+  TMP="/tmp/audacity-$$"
+  mkdir -p "$TMP" "$DIR"
+
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/audacity/audacity/releases/download/Audacity-${AUDACITY_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 audacity/audacity "Audacity-${AUDACITY_VERSION}" "$ASSET")" \
+    "Audacity $AUDACITY_VERSION"
+
+  7za x -y -o"$DIR" "$TMP/$ASSET" >/dev/null
+  rm -rf "$TMP"
+
+  EXE="$(find "$DIR" -maxdepth 3 -iname 'audacity.exe' -type f | head -n 1)"
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# ------------------------------------------------------------------ Godot
+fetch_godot() {
+  # Open-source game engine (win64 portable) — exercises Vulkan, D3D12, and
+  # OpenGL3 (--rendering-driver vulkan|d3d12|opengl3), DXGI, WASAPI, XInput,
+  # DirectInput8, WinHTTP/WS2_32, Crypt32, DWM, ComDlg32.
+  FORCE="${1:-}"
+  DIR="$DEST/godot"
+  ASSET="Godot_v${GODOT_VERSION}_win64.exe.zip"
+  EXE="$DIR/Godot_v${GODOT_VERSION}_win64.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "godot already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  TMP="/tmp/godot-$$"
+  mkdir -p "$TMP" "$DIR"
+
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 godotengine/godot "${GODOT_VERSION}" "$ASSET")" \
+    "Godot $GODOT_VERSION"
+
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# ----------------------------------------------------------------- PPSSPP
+fetch_ppsspp() {
+  # Open-source PSP emulator (win64 portable) — exercises D3D11, D3DCompiler,
+  # Vulkan, OpenGL, DXGI, XInput, DirectInput8, DirectSound, WASAPI.
+  FORCE="${1:-}"
+  DIR="$DEST/ppsspp"
+  ASSET="PPSSPP-v${PPSSPP_VERSION}-Windows-x64.zip"
+  EXE="$DIR/PPSSPPWindows64.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "ppsspp already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  TMP="/tmp/ppsspp-$$"
+  mkdir -p "$TMP" "$DIR"
+
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/hrydgard/ppsspp/releases/download/v${PPSSPP_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 hrydgard/ppsspp "v${PPSSPP_VERSION}" "$ASSET")" \
+    "PPSSPP $PPSSPP_VERSION"
+
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# ------------------------------------------------------------------ ILSpy
+fetch_ilspy() {
+  # Open-source .NET decompiler (self-contained .NET x64 WPF) — exercises
+  # CoreCLR, WPF (D3D9, DWrite, D2D1, WIC, DWM), ComDlg32, Shell32, BCrypt.
+  FORCE="${1:-}"
+  DIR="$DEST/ilspy"
+  ASSET="ILSpy_windows_selfcontained_${ILSPY_VERSION}-x64.zip"
+  EXE="$DIR/ILSpy.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "ilspy already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  TMP="/tmp/ilspy-$$"
+  mkdir -p "$TMP" "$DIR"
+
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/icsharpcode/ILSpy/releases/download/${ILSPY_TAG}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 icsharpcode/ILSpy "${ILSPY_TAG}" "$ASSET")" \
+    "ILSpy $ILSPY_VERSION"
+
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
 # ------------------------------------------------------------------ main
 # ------------------------------------------------------------------- Wine
 fetch_wine() {
@@ -428,12 +600,17 @@ main() {
       ;;
     --list | list)
       echo "Available apps:"
-      echo "  7za      — 7-Zip Extra x64 console PE        [curl + p7zip]"
-      echo "  2048     — mevdschee/2048.c terminal game    [curl + mingw-w64]"
-      echo "  notepad  — katahiromz/RNotepad               [git + cmake + mingw-w64]"
+      echo "  7za       — 7-Zip Extra x64 console PE        [curl + p7zip]"
+      echo "  2048      — mevdschee/2048.c terminal game    [curl + mingw-w64]"
+      echo "  notepad   — katahiromz/RNotepad               [git + cmake + mingw-w64]"
       echo "  doomretro — DOOM Retro v$DOOMRETRO_VERSION win64 (SDL2/GL)  [curl + unzip]"
-      echo "  freedoom — FreeDoom v$FREEDOOM_VERSION IWADs (freedoom1/2.wad)  [curl + unzip]"
-      echo "  wine     — Wine $WINE_VERSION CRT DLLs into guest-dlls/wine  [curl + mingw-w64]"
+      echo "  freedoom  — FreeDoom v$FREEDOOM_VERSION IWADs (freedoom1/2.wad)  [curl + unzip]"
+      echo "  vscodium  — VSCodium v$VSCODIUM_VERSION win64 (Electron/Chromium)  [curl + unzip]"
+      echo "  audacity  — Audacity v$AUDACITY_VERSION win64 (WASAPI/DSound)  [curl + p7zip]"
+      echo "  godot     — Godot v$GODOT_VERSION win64 (Vulkan/D3D12/GL3)  [curl + unzip]"
+      echo "  ppsspp    — PPSSPP v$PPSSPP_VERSION win64 (D3D11/Vulkan/GL)  [curl + unzip]"
+      echo "  ilspy     — ILSpy v$ILSPY_VERSION win64 (.NET/WPF/D3D9/DWrite)  [curl + unzip]"
+      echo "  wine      — Wine $WINE_VERSION CRT DLLs into guest-dlls/wine  [curl + mingw-w64]"
       echo
       echo "Fetch one:  ./scripts/fetch.sh <app>"
       exit 0
@@ -449,6 +626,21 @@ main() {
       ;;
     doomretro | doom)
       fetch_doomretro "$force"
+      ;;
+    vscodium | vscode | electron)
+      fetch_vscodium "$force"
+      ;;
+    audacity | audio)
+      fetch_audacity "$force"
+      ;;
+    godot)
+      fetch_godot "$force"
+      ;;
+    ppsspp)
+      fetch_ppsspp "$force"
+      ;;
+    ilspy | dotnet)
+      fetch_ilspy "$force"
       ;;
     wine)
       fetch_wine "$force"
