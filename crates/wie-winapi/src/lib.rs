@@ -72,10 +72,11 @@ pub mod fake_va;
 // verbs. Crate-internal, like `http_client`.
 mod ftp_client;
 pub mod gdi32;
+pub mod gpu;
 /// The process-wide Metal device and the offscreen render targets guest
 /// renderers draw into (D3D9 today, OpenGL next). Lazily created: a guest that
 /// never renders on the GPU never creates a Metal device.
-pub mod gpu;
+mod guest_call;
 pub mod guest_heap;
 pub mod guest_io_host;
 mod guest_layout;
