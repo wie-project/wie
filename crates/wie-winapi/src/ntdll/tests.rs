@@ -1065,6 +1065,7 @@ fn file_state() -> WinApiState {
             guest_slot_index: None,
             host_dirty: false,
             delete_on_close: false,
+            null_device: false,
         },
     );
     state

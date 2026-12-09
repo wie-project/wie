@@ -46,6 +46,11 @@ pub fn handle_get_file_type(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
     let return_value = match handle {
         FAKE_STDIN_HANDLE | FAKE_STDOUT_HANDLE | FAKE_STDERR_HANDLE => FILE_TYPE_CHAR,
+        // `NUL` is a character device, not a disk file: the CRT branches on
+        // this to decide whether a handle can be sized and seeked, and the
+        // disk answer sends its open path down a seek probe a device cannot
+        // satisfy.
+        _ if find_open_file(state, handle).is_some_and(|file| file.null_device) => FILE_TYPE_CHAR,
         _ if is_open_file_handle(state, handle) => FILE_TYPE_DISK,
         _ => FILE_TYPE_UNKNOWN,
     };
@@ -492,16 +497,21 @@ pub fn handle_set_end_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
     let return_value = if is_open_file_handle(state, handle) {
-        let (streaming, host, cursor, path) = {
+        let (streaming, host, cursor, path, null_device) = {
             let open_file = find_open_file(state, handle).context("open file vanished")?;
             (
                 open_file.streaming,
                 open_file.host_path.clone(),
                 open_file.cursor,
                 open_file.path.clone(),
+                open_file.null_device,
             )
         };
-        if streaming {
+        if null_device {
+            // The device holds nothing, so "set end of file" at any offset
+            // leaves it empty. Reporting success keeps a caller's flush-and-
+            // truncate sequence moving.
+        } else if streaming {
             if let Some(host) = host {
                 drop(crate::vfs::host_set_len(&host, cursor));
             }

@@ -5,7 +5,8 @@ use super::{
     FAKE_COMBASE_MODULE, FAKE_WINMM_MODULE, HandlerContext, INVALID_FILE_ATTRIBUTES, Result,
     WinApiHandlerResult,
     WinApiState, copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer, dll_loader,
-    find_resource_by_handle, guest_basename, paths_match_guest, read_ansi_string_from_cpu,
+    find_resource_by_handle, guest_basename, low_u32, paths_match_guest,
+    read_ansi_string_from_cpu,
     read_guest_ansi_lossy, read_guest_utf16_lossy, read_wide_string_from_cpu, register_resource,
     write_guest_u64,
 };
@@ -1344,6 +1345,111 @@ pub fn handle_rtl_lookup_function_entry(
     }
     ctx.finish(entry_va)
 }
+/// Largest entry count `RtlAddFunctionTable` accepts in one table.
+///
+/// Not a Windows limit: the whole array is read up front, so a count misread
+/// from a damaged stack would otherwise size the allocation.
+const MAX_FUNCTION_TABLE_ENTRIES: u32 = 65_536;
+
+/// Handles `KERNEL32.dll!RtlAddFunctionTable`.
+///
+/// `BOOLEAN RtlAddFunctionTable(PRUNTIME_FUNCTION FunctionTable,
+/// DWORD NumberOfEntries, DWORD64 BaseAddress)` registers unwind data built at
+/// run time — JIT'd code has no `.pdata`. The table is filed under
+/// `BaseAddress`, which the lookups then treat exactly like an image base: the
+/// entry fields are RVAs off it, as the `.pdata` ones are off a module base.
+pub fn handle_rtl_add_function_table(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let table_va = engine
+        .read_rcx()
+        .context("failed to read RCX for RtlAddFunctionTable")?;
+    let count = low_u32(engine.read_rdx()?, "RtlAddFunctionTable entry count")?;
+    let base_address = engine
+        .read_r8()
+        .context("failed to read R8 for RtlAddFunctionTable")?;
+    if table_va == 0 || count == 0 || count > MAX_FUNCTION_TABLE_ENTRIES {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let byte_len = usize::try_from(count)
+        .unwrap_or(0)
+        .saturating_mul(crate::exception::RuntimeFunction::SIZE);
+    let mut raw = vec![0_u8; byte_len];
+    engine
+        .mem_read(table_va, &mut raw)
+        .context("failed to read RtlAddFunctionTable entries")?;
+    let entries: Vec<crate::exception::RuntimeFunction> = raw
+        .as_chunks::<{ crate::exception::RuntimeFunction::SIZE }>()
+        .0
+        .iter()
+        .filter_map(|chunk| crate::exception::RuntimeFunction::from_bytes(chunk.as_slice(), 0))
+        .collect();
+
+    let begin_rvas = entries.iter().map(|entry| entry.begin_address).collect();
+    let table = state
+        .kernel
+        .sync
+        .function_tables
+        .entry(base_address)
+        .or_default();
+    table.extend(entries);
+    // `lookup_function_entry` binary-searches and range-checks the first and
+    // last entry, so the merged table has to stay ordered by RVA.
+    table.sort_by_key(|entry| entry.begin_address);
+    state.kernel.sync.dynamic_function_tables.insert(
+        table_va,
+        crate::sync_obj::DynamicFunctionTable {
+            base_address,
+            begin_rvas,
+        },
+    );
+    state.process.last_error = 0;
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!RtlDeleteFunctionTable`.
+///
+/// `BOOLEAN RtlDeleteFunctionTable(PRUNTIME_FUNCTION FunctionTable)` drops a
+/// table by the pointer it was added with. Only the functions that table
+/// described go: an unwinder must stop matching stale unwind data once the
+/// owner discards the code, but the image's own `.pdata` entries that happen to
+/// share the base stay.
+pub fn handle_rtl_delete_function_table(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let table_va = engine
+        .read_rcx()
+        .context("failed to read RCX for RtlDeleteFunctionTable")?;
+    let Some(removed) = state.kernel.sync.dynamic_function_tables.remove(&table_va) else {
+        // A table WIE never registered: an `RtlInstallFunctionTableCallback`
+        // identifier arrives the same way, tagged in its low bits and with no
+        // entries to remove. Windows reports success for an unknown table, and
+        // failing here would only make a guest's teardown path noisier.
+        return ctx.finish(1);
+    };
+    let mut begins = removed.begin_rvas;
+    begins.sort_unstable();
+    if let Some(entries) = state
+        .kernel
+        .sync
+        .function_tables
+        .get_mut(&removed.base_address)
+    {
+        entries.retain(|entry| begins.binary_search(&entry.begin_address).is_err());
+        if entries.is_empty() {
+            state
+                .kernel
+                .sync
+                .function_tables
+                .remove(&removed.base_address);
+        }
+    }
+    state.process.last_error = 0;
+    ctx.finish(1)
+}
 /// Handles `KERNEL32.dll!RtlUnwind` — same forced-unwind machinery as
 /// `RtlUnwindEx` (the extra history-table argument is absent here).
 pub fn handle_rtl_unwind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -2183,6 +2289,10 @@ pub fn handle_enum_resource_names_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
 #[cfg(test)]
 mod tests {
     use super::resolve_windows_dll_path;
+    use super::{
+        handle_rtl_add_function_table, handle_rtl_delete_function_table,
+        handle_rtl_lookup_function_entry,
+    };
     use crate::WinApiEnvironment;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use wie_cpu::{CpuEngine, IcedCpu};
@@ -2424,5 +2534,129 @@ mod tests {
             crate::vfs::guest_dir_of(r"C:/App/main.exe"),
             Some(r"C:\App".to_owned())
         );
+    }
+
+    /// One `RUNTIME_FUNCTION` as the guest's dynamic table holds it: RVAs off
+    /// the base the table was registered with.
+    fn push_runtime_function(raw: &mut Vec<u8>, begin: u32, end: u32, unwind: u32) {
+        raw.extend_from_slice(&begin.to_le_bytes());
+        raw.extend_from_slice(&end.to_le_bytes());
+        raw.extend_from_slice(&unwind.to_le_bytes());
+    }
+
+    #[test]
+    fn k32_rtl_add_function_table_feeds_lookups_and_delete_takes_it_back() {
+        const TABLE_VA: u64 = 0x4000;
+        const IMAGE_BASE_OUT: u64 = 0x5000;
+        const BASE: u64 = 0x1_0000_0000;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        let mut raw = Vec::new();
+        push_runtime_function(&mut raw, 0x1000, 0x1100, 0x9000);
+        push_runtime_function(&mut raw, 0x1100, 0x1200, 0x9010);
+        engine.mem_write(TABLE_VA, &raw).expect("write table");
+
+        write_regs(&mut engine, TABLE_VA, 2, BASE, 0);
+        let added = handle_rtl_add_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlAddFunctionTable");
+        assert_eq!(added.return_value, 1, "BOOLEAN TRUE");
+
+        // A PC inside the second entry resolves to that entry's begin VA.
+        write_regs(&mut engine, BASE + 0x1150, IMAGE_BASE_OUT, 0, 0);
+        let found = handle_rtl_lookup_function_entry(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlLookupFunctionEntry");
+        assert_eq!(found.return_value, BASE + 0x1100);
+        assert_eq!(read_u64_guest(&mut engine, IMAGE_BASE_OUT, 0), BASE);
+
+        // Deleting the table by its pointer removes exactly those functions.
+        write_regs(&mut engine, TABLE_VA, 0, 0, 0);
+        let deleted = handle_rtl_delete_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlDeleteFunctionTable");
+        assert_eq!(deleted.return_value, 1);
+        assert!(!state.kernel.sync.function_tables.contains_key(&BASE));
+
+        write_regs(&mut engine, BASE + 0x1150, IMAGE_BASE_OUT, 0, 0);
+        let gone = handle_rtl_lookup_function_entry(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlLookupFunctionEntry after delete");
+        assert_eq!(gone.return_value, 0);
+    }
+
+    #[test]
+    fn k32_rtl_add_function_table_keeps_an_images_own_pdata_on_delete() {
+        const TABLE_VA: u64 = 0x4000;
+        const BASE: u64 = 0x1_4000_0000;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        // The image's own `.pdata`, seeded the way session init does it.
+        state.kernel.sync.install_function_table(
+            BASE,
+            vec![crate::exception::RuntimeFunction {
+                begin_address: 0x800,
+                end_address: 0x900,
+                unwind_data: 0x7000,
+            }],
+        );
+
+        let mut raw = Vec::new();
+        push_runtime_function(&mut raw, 0x2000, 0x2100, 0x9100);
+        engine.mem_write(TABLE_VA, &raw).expect("write table");
+        write_regs(&mut engine, TABLE_VA, 1, BASE, 0);
+        handle_rtl_add_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlAddFunctionTable");
+
+        write_regs(&mut engine, TABLE_VA, 0, 0, 0);
+        handle_rtl_delete_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlDeleteFunctionTable");
+
+        let entries = state
+            .kernel
+            .sync
+            .function_tables
+            .get(&BASE)
+            .expect("the image table survives");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].begin_address, 0x800);
+    }
+
+    #[test]
+    fn k32_rtl_add_function_table_refuses_a_null_table() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_regs(&mut engine, 0, 4, 0x1_0000_0000, 0);
+        let result = handle_rtl_add_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlAddFunctionTable");
+        assert_eq!(result.return_value, 0);
+        assert_eq!(state.process.last_error, 87, "ERROR_INVALID_PARAMETER");
+        assert!(state.kernel.sync.function_tables.is_empty());
     }
 }

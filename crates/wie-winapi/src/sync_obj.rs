@@ -122,6 +122,10 @@ pub struct SyncState {
     /// Used by `RtlLookupFunctionEntry` to find unwind info for a given RIP.
     /// Seeded by the runtime at session init (`parse_pdata`).
     pub function_tables: HashMap<u64, Vec<crate::exception::RuntimeFunction>>,
+    /// Tables added at run time by `RtlAddFunctionTable`, keyed by the
+    /// `RUNTIME_FUNCTION` array the guest passed so `RtlDeleteFunctionTable`
+    /// can find and unregister exactly what that call contributed.
+    pub dynamic_function_tables: HashMap<u64, DynamicFunctionTable>,
     /// Guest pid → kernel handle of its `KernelObject::Process` (children
     /// spawned via `CreateProcessW/A`; the parent's own fixed pid is not
     /// registered). `OpenProcess` resolves through this.
@@ -134,6 +138,19 @@ pub struct SyncState {
     /// through poll quanta. Cloned out as an [`Arc`] so producers never need
     /// the big WinAPI mutex.
     pub wake_hub: crate::wake::WakeHub,
+}
+
+/// One table registered by `RtlAddFunctionTable`.
+#[derive(Debug, Clone)]
+pub struct DynamicFunctionTable {
+    /// Base address the entries' `BeginAddress` fields are relative to — also
+    /// the key the table's entries sit under in
+    /// [`SyncState::function_tables`].
+    pub base_address: u64,
+    /// Every `BeginAddress` the table contributed. `RtlDeleteFunctionTable`
+    /// takes out these entries and no others, so a table registered over an
+    /// image base cannot strip that image's own `.pdata`.
+    pub begin_rvas: Vec<u32>,
 }
 
 /// Detached args for one `WaitForMultipleObjects` host park.
@@ -169,6 +186,7 @@ impl SyncState {
             guest_running: Arc::new(AtomicUsize::new(0)),
             stop_signal: wie_cpu::StopSignal::new(),
             function_tables: HashMap::new(),
+            dynamic_function_tables: HashMap::new(),
             process_by_pid: HashMap::new(),
             next_child_pid: FIRST_CHILD_PID,
             wake_hub: crate::wake::WakeHub::default(),

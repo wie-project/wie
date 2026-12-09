@@ -1191,6 +1191,94 @@ pub fn handle_get_locale_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
 }
 
+/// Handles `KERNEL32.dll!GetLocaleInfoEx`.
+///
+/// `int GetLocaleInfoEx(LPCWSTR lpLocaleName, LCTYPE LCType, LPWSTR lpLCData,
+/// int cchData)` — reports `en-US` locale values (strings or 32-bit numbers
+/// when `LOCALE_RETURN_NUMBER` is set), supporting both size probes
+/// (`cchData == 0` / `lpLCData == NULL`) and `ERROR_INSUFFICIENT_BUFFER`.
+pub fn handle_get_locale_info_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const LOCALE_RETURN_NUMBER: u64 = 0x2000_0000;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let _locale_name = engine.read_rcx()?;
+    let lc_type_raw = engine.read_rdx()?;
+    let buffer_va = engine.read_r8()?;
+    let buffer_len = low_u32(engine.read_r9()?, "GetLocaleInfoEx buffer size")?;
+
+    let lc_type = lc_type_raw & 0xFFFF;
+    if (lc_type_raw & LOCALE_RETURN_NUMBER) != 0 {
+        // DWORD occupies 2 WCHARs (4 bytes).
+        if buffer_va == 0 || buffer_len == 0 {
+            return ctx.finish(2);
+        }
+        if buffer_len < 2 {
+            state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+            return ctx.finish(0);
+        }
+        let num: u32 = match lc_type {
+            0x000B => 437,  // LOCALE_IDEFAULTCODEPAGE
+            0x000D => 1,    // LOCALE_IMEASURE (1 = US)
+            0x0011 => 2,    // LOCALE_IDIGITS
+            0x0012 => 1,    // LOCALE_ILZERO
+            0x0023 => 0,    // LOCALE_ITIME (0 = 12-hour)
+            0x1004 => 1252, // LOCALE_IDEFAULTANSICODEPAGE
+            0x100C => 6,    // LOCALE_IFIRSTDAYOFWEEK (Sunday)
+            _ => 0,
+        };
+        engine
+            .mem_write(buffer_va, &num.to_le_bytes())
+            .context("failed to write GetLocaleInfoEx number")?;
+        return ctx.finish(2);
+    }
+
+    let answer: &str = match lc_type {
+        0x0001 => "0409",               // LOCALE_ILANGUAGE
+        0x0002 | 0x005C => "en-US",     // LOCALE_SLOCALIZEDDISPLAYNAME / LOCALE_SNAME
+        0x000B => "437",                // LOCALE_IDEFAULTCODEPAGE
+        0x000D => "1",                  // LOCALE_IMEASURE
+        0x000E => ".",                  // LOCALE_SDECIMAL
+        0x000F => ",",                  // LOCALE_STHOUSAND
+        0x0010 => "3;0",                // LOCALE_SGROUPING
+        0x0011 => "2",                  // LOCALE_IDIGITS
+        0x0012 => "1",                  // LOCALE_ILZERO
+        0x0014 => "$",                  // LOCALE_SCURRENCY
+        0x001D => "/",                  // LOCALE_SDATE
+        0x001E => ":",                  // LOCALE_STIME
+        0x001F => "M/d/yyyy",           // LOCALE_SSHORTDATE
+        0x0020 => "dddd, MMMM d, yyyy", // LOCALE_SLONGDATE
+        0x0023 => "0",                  // LOCALE_ITIME
+        0x0028 => "AM",                 // LOCALE_S1159
+        0x0029 => "PM",                 // LOCALE_S2359
+        0x0059 => "en",                 // LOCALE_SISO639LANGNAME
+        0x005A => "US",                 // LOCALE_SISO3166CTRYNAME
+        0x0079 => "h:mm tt",            // LOCALE_SSHORTTIME
+        0x1003 => "h:mm:ss tt",         // LOCALE_STIMEFORMAT
+        0x1004 => "1252",               // LOCALE_IDEFAULTANSICODEPAGE
+        0x100C => "6",                  // LOCALE_IFIRSTDAYOFWEEK
+        _ => "",
+    };
+
+    let needed = answer.encode_utf16().count().saturating_add(1);
+    if buffer_va == 0 || buffer_len == 0 {
+        return ctx.finish(u64::try_from(needed).unwrap_or(0));
+    }
+    if usize::try_from(buffer_len).unwrap_or(0) < needed {
+        state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return ctx.finish(0);
+    }
+    let copied = crate::guest_string::write_utf16_c_string(
+        engine,
+        buffer_va,
+        usize::try_from(buffer_len).unwrap_or(0),
+        answer,
+    )
+    .context("failed to write GetLocaleInfoEx buffer")?;
+    ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
+}
+
 /// Handles `KERNEL32.dll!VerSetConditionMask`.
 ///
 /// Packs the 2-bit `VER_*` condition code into `ConditionMask` for every type
@@ -1447,5 +1535,76 @@ mod tests {
         ))
         .expect("FlsSetValue out of range");
         assert_eq!(out_of_range_set.return_value, 0);
+    }
+
+    #[test]
+    fn get_locale_info_ex_handles_strings_numbers_and_buffer_sizing() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        const BUF: u64 = 0x3000;
+        const LOCALE_RETURN_NUMBER: u64 = 0x2000_0000;
+        const LOCALE_SNAME: u64 = 0x005C;
+        const LOCALE_IDEFAULTANSICODEPAGE: u64 = 0x1004;
+
+        let call = |engine: &mut wie_cpu::IcedCpu,
+                    state: &mut crate::WinApiState,
+                    lc_type: u64,
+                    buf: u64,
+                    len: u64|
+         -> u64 {
+            engine.write_rcx(0).ok();
+            engine.write_rdx(lc_type).ok();
+            engine.write_r8(buf).ok();
+            engine.write_r9(len).ok();
+            handle_get_locale_info_ex(&mut HandlerContext::new(engine, test_environment(), state))
+                .expect("GetLocaleInfoEx")
+                .return_value
+        };
+
+        // Size probe for "en-US" (5 chars + NUL).
+        assert_eq!(call(&mut engine, &mut state, LOCALE_SNAME, 0, 0), 6);
+
+        // Short buffer returns 0 and sets ERROR_INSUFFICIENT_BUFFER (122).
+        state.process.last_error = 0;
+        assert_eq!(call(&mut engine, &mut state, LOCALE_SNAME, BUF, 4), 0);
+        assert_eq!(state.process.last_error, 122);
+
+        // Full string write returns WCHAR count including NUL.
+        assert_eq!(call(&mut engine, &mut state, LOCALE_SNAME, BUF, 16), 6);
+        let mut raw = [0_u8; 12];
+        engine.mem_read(BUF, &mut raw).expect("read locale string");
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        assert_eq!(
+            units,
+            vec![
+                b'e' as u16,
+                b'n' as u16,
+                b'-' as u16,
+                b'U' as u16,
+                b'S' as u16,
+                0
+            ]
+        );
+
+        // LOCALE_RETURN_NUMBER writes a DWORD (2 WCHARs).
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                BUF,
+                2,
+            ),
+            2
+        );
+        let mut cp = [0_u8; 4];
+        engine.mem_read(BUF, &mut cp).expect("read codepage");
+        assert_eq!(u32::from_le_bytes(cp), 1252);
     }
 }

@@ -327,6 +327,12 @@ pub struct OpenGuestFile {
     /// closes (Microsoft Learn). Set by `CreateFileA/W`, honoured by every
     /// close path — the CRT's `tmpfile()` leaks a temp file per call without it.
     pub delete_on_close: bool,
+
+    /// The `NUL` device rather than a file: writes are discarded and the size
+    /// stays zero, but the handle otherwise behaves like any other
+    /// (`ReadFile` at EOF, seekable, closeable). Electron's Node bootstrap
+    /// redirects node's stdio here and refuses to start without it.
+    pub null_device: bool,
 }
 
 impl OpenGuestFile {

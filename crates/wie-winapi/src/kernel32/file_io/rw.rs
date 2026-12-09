@@ -436,6 +436,19 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let found = find_open_file(state, handle);
     let success = found.is_some();
     let streaming = found.is_some_and(|f| f.streaming);
+    let null_device = found.is_some_and(|f| f.null_device);
+
+    // `NUL` swallows everything and reports a full write; the buffer is not
+    // even read, so a bogus one costs nothing.
+    if null_device {
+        if bytes_written_va != 0 {
+            let write_len =
+                u32::try_from(bytes_to_write).context("WriteFile byte count does not fit u32")?;
+            write_guest_u32(engine, bytes_written_va, write_len)?;
+        }
+        state.process.last_error = 0;
+        return ctx.finish(1);
+    }
 
     if success {
         let write_len =
