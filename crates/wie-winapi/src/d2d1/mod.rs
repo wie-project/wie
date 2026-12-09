@@ -32,10 +32,16 @@
 //! * Effects: the ten built-in effect CLSIDs the task surface names, evaluated
 //!   as a DAG over [`effects::EffectImage`] pixels.
 //!
+//! * WIC targets: `CreateWicBitmapRenderTarget` renders into a guest
+//!   `IWICBitmap`. `windowscodecs.dll` is guest code here, so that target's
+//!   `EndDraw` calls the bitmap's own COM methods — `Lock`, `GetStride`,
+//!   `GetDataPointer`, `Release` — through [`crate::guest_call`], which returns
+//!   to the guest with this export's fake VA planted as the callee's return
+//!   address and resumes the handler when the call comes back.
+//!
 //! What Direct2D leaves to a layer this module does not have is answered
-//! `E_NOTIMPL` with its out-parameters nulled rather than faked: WIC bitmap
-//! targets, GDI metafiles, mesh objects, geometry simplification, and the
-//! `ID2D1Multithread` door.
+//! `E_NOTIMPL` with its out-parameters nulled rather than faked: GDI metafiles,
+//! mesh objects, geometry simplification, and the `ID2D1Multithread` door.
 
 mod brush;
 mod draw;
@@ -50,6 +56,7 @@ mod render_target;
 mod target_res;
 mod tessellate;
 mod text;
+mod wic;
 
 #[cfg(test)]
 mod tests;
@@ -90,8 +97,8 @@ pub(crate) const E_INVALIDARG: u64 = 0x8007_0057;
 pub(crate) const E_OUTOFMEMORY: u64 = 0x8007_000E;
 /// `D2DERR_WRONG_STATE` — a draw issued outside `BeginDraw`/`EndDraw`.
 pub(crate) const D2DERR_WRONG_STATE: u64 = 0x8899_0001;
-/// `D2DERR_UNSUPPORTED_PIXEL_FORMAT` — a surface whose pixels Direct2D cannot
-/// draw into.
+/// `D2DERR_UNSUPPORTED_PIXEL_FORMAT` — a DXGI surface or `IWICBitmap` whose
+/// pixel format a Direct2D target cannot render into.
 pub(crate) const D2DERR_UNSUPPORTED_PIXEL_FORMAT: u64 = 0x8898_2F80;
 
 // ── extended-COM interface ids ─────────────────────────────────────────────
@@ -355,6 +362,19 @@ impl D2D1State {
         self.get(address).map(D2DObject::iface)
     }
 
+    /// The reference count of the object at `address`, or `0` when it is not
+    /// live.
+    pub(crate) fn refs(&self, address: u64) -> u32 {
+        self.objects.get(&address).map_or(0, |live| live.refs)
+    }
+
+    /// The guest `IWICBitmap` the render target at `address` draws into, if it
+    /// is a WIC target.
+    pub(crate) fn wic_bitmap(&self, address: u64) -> Option<u64> {
+        let bitmap = self.render_target(address)?.wic_bitmap();
+        (bitmap != 0).then_some(bitmap)
+    }
+
     /// The render target at `address`.
     pub(crate) fn render_target(&self, address: u64) -> Option<&RenderTargetRecord> {
         match self.get(address)? {
@@ -560,6 +580,11 @@ pub(crate) fn dispatch_unknown(
         }
         // 2: Release(this)
         2 => {
+            // A WIC target holds a reference on a guest bitmap, and dropping it
+            // is a guest call; `None` means this release needs no guest code.
+            if let Some(result) = wic::release(ctx, this)? {
+                return Ok(Some(result));
+            }
             let refs = ctx.state.d2d1().release(this);
             Ok(Some(ctx.finish(u64::from(refs))?))
         }

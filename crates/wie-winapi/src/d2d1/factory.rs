@@ -191,10 +191,12 @@ fn dispatch_factory(
         // 11: CreateStrokeStyle(this, strokeStyleProperties, dashes,
         //     dashesCount, strokeStyle)
         11 => create_stroke_style(ctx, IFACE_STROKE_STYLE, 1, 2, 3, 4),
-        // 12: CreateDrawingStateBlock, 13: CreateWicBitmapRenderTarget — a
-        // state block and a WIC bitmap target are layers this module does not
-        // have.
-        12 | 13 => ctx.finish(E_NOTIMPL),
+        // 12: CreateDrawingStateBlock — a state block is a layer this module
+        // does not have.
+        12 => ctx.finish(E_NOTIMPL),
+        // 13: CreateWicBitmapRenderTarget(this, wicBitmap, renderTargetProperties,
+        //     wicBitmapRenderTarget)
+        13 => super::wic::create_render_target(ctx),
         // 15: CreateDxgiSurfaceRenderTarget(this, dxgiSurface,
         //     renderTargetProperties, dxgiSurfaceRenderTarget)
         15 => create_dxgi_surface_render_target(ctx, 1, 2, 3),
@@ -443,7 +445,7 @@ fn desktop_dpi() -> (f32, f32) {
 const DEFAULT_DPI: f32 = 96.0;
 
 /// Read a `D2D1_RENDER_TARGET_PROPERTIES`'s two DPIs, defaulting to 96.
-fn read_target_dpi(ctx: &mut HandlerContext<'_>, address: u64) -> Result<(f32, f32)> {
+pub(crate) fn read_target_dpi(ctx: &mut HandlerContext<'_>, address: u64) -> Result<(f32, f32)> {
     if address == 0 {
         return Ok((DEFAULT_DPI, DEFAULT_DPI));
     }
