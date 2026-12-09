@@ -2,12 +2,12 @@
 //! entropy + hashing.
 //!
 //! `CryptAcquireContextA/W`, `CryptReleaseContext`, `CryptGenRandom`,
-//! `CryptCreateHash`, `CryptDestroyHash`, `CryptHashData` and
-//! `CryptGetHashParam` are `advapi32.dll` exports on Windows; Wine's
-//! `crypt32.dll` forwards them here. Provider/hash handles are fake `u64`s from
-//! a private namespace; the hash values themselves are computed for real
-//! (SHA-1 / SHA-256 via the `sha1` / `sha2` crates) and `CryptGenRandom` draws
-//! from `/dev/urandom`.
+//! `CryptCreateHash`, `CryptDestroyHash`, `CryptHashData`,
+//! `CryptGetHashParam` and `CryptDeriveKey` are `advapi32.dll` exports on
+//! Windows; Wine's `crypt32.dll` forwards them here. Provider/hash/key handles
+//! are fake `u64`s from a private namespace; the hash values themselves are
+//! computed for real (SHA-1 / SHA-256 via the `sha1` / `sha2` crates) and
+//! `CryptGenRandom` draws from `/dev/urandom`.
 //!
 //! [`CryptState`] owns the handle tables and lives in a `DllStateMap` slot,
 //! heap-allocated on first call.
@@ -35,6 +35,8 @@ const NTE_BAD_ALGID: u32 = 0x8009_0003;
 const NTE_BAD_HASH: u32 = 0x8009_0002;
 /// `NTE_BAD_PARAM` — the parameter id is not valid.
 const NTE_BAD_PARAM: u32 = 0x8009_0006;
+/// `ERROR_INVALID_PARAMETER` — a required pointer or argument is invalid.
+const ERROR_INVALID_PARAMETER: u32 = 87;
 /// First fake crypto handle, above the other handle namespaces in WIE.
 const FIRST_CRYPTO_HANDLE: u64 = 0x5100_0000;
 
@@ -52,13 +54,15 @@ struct HashCtx {
     data: Vec<u8>,
 }
 
-/// Crypt provider / hash handle state, owned by this module.
+/// Crypt provider / hash / key handle state, owned by this module.
 #[derive(Debug)]
 pub struct CryptState {
     /// Fake `HCRYPTPROV` handles handed out by `CryptAcquireContext`.
     providers: HashMap<u64, ()>,
     /// Fake `HCRYPTHASH` handles → hash context.
     hashes: HashMap<u64, HashCtx>,
+    /// Fake `HCRYPTKEY` handles → derived key material.
+    keys: HashMap<u64, Vec<u8>>,
     /// Next handle value in the private crypto namespace.
     next_handle: u64,
 }
@@ -68,6 +72,7 @@ impl Default for CryptState {
         Self {
             providers: HashMap::new(),
             hashes: HashMap::new(),
+            keys: HashMap::new(),
             next_handle: FIRST_CRYPTO_HANDLE,
         }
     }
@@ -93,6 +98,14 @@ impl CryptState {
                 data: Vec::new(),
             },
         );
+        handle
+    }
+
+    /// Allocate a fresh fake key handle backed by `material`.
+    fn alloc_key(&mut self, material: Vec<u8>) -> u64 {
+        self.next_handle += 1;
+        let handle = self.next_handle;
+        self.keys.insert(handle, material);
         handle
     }
 }
@@ -265,6 +278,43 @@ pub(crate) fn handle_crypt_get_hash_param(
     }
     let full_len = u32::try_from(digest_len).context("digest length exceeds a DWORD")?;
     engine.mem_write(pdw_data_len, &full_len.to_le_bytes())?;
+    ctx.finish(1)
+}
+
+/// `BOOL CryptDeriveKey(HCRYPTPROV hProv, ALG_ID Algid, HCRYPTHASH hBaseData,
+/// DWORD dwFlags, HCRYPTKEY *phKey)`
+///
+/// Derives a session key handle from the digest of `hBaseData` and writes the
+/// fake `HCRYPTKEY` handle to `*phKey`. Fails with `ERROR_INVALID_PARAMETER`
+/// when `phKey` is `NULL`, or `NTE_BAD_HASH` when `hBaseData` is not an active
+/// hash handle.
+pub(crate) fn handle_crypt_derive_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _h_prov = engine.read_rcx()?;
+    let _algid = engine.read_rdx()?;
+    let h_base_data = engine.read_r8()?;
+    let _flags = engine.read_r9()?;
+    let ph_key = arg(engine, 4)?;
+
+    if ph_key == 0 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+
+    let digest: Option<Vec<u8>> = ctx
+        .state
+        .crypto()
+        .hashes
+        .get(&h_base_data)
+        .map(compute_digest)
+        .transpose()?;
+    let Some(material) = digest else {
+        ctx.state.process.last_error = NTE_BAD_HASH;
+        return ctx.finish(0);
+    };
+
+    let handle = ctx.state.crypto().alloc_key(material);
+    engine.mem_write(ph_key, &handle.to_le_bytes())?;
     ctx.finish(1)
 }
 
