@@ -23,6 +23,45 @@ fn dispatch_user32(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) ->
         .return_value
 }
 
+/// Read `len` raw guest bytes at `va`.
+fn read_guest(engine: &mut IcedCpu, va: u64, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0_u8; len];
+    engine.mem_read(va, &mut bytes).expect("read guest bytes");
+    bytes
+}
+
+/// Little-endian `u32` field of a guest buffer.
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("u32 field"))
+}
+
+/// Little-endian `i32` field of a guest buffer.
+fn i32_at(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("i32 field"))
+}
+
+/// The NUL-terminated UTF-16 `lfFaceName` at `offset`.
+fn wide_face_name(bytes: &[u8], offset: usize) -> String {
+    let chars: Vec<u16> = bytes[offset..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|ch| *ch != 0)
+        .collect();
+    String::from_utf16(&chars).expect("utf-16 face name")
+}
+
+/// The NUL-terminated ANSI `lfFaceName` at `offset`.
+fn ansi_face_name(bytes: &[u8], offset: usize) -> String {
+    let name: Vec<u8> = bytes[offset..]
+        .iter()
+        .copied()
+        .take_while(|byte| *byte != 0)
+        .collect();
+    String::from_utf8_lossy(&name).into_owned()
+}
+
 #[test]
 fn test_initialize_critical_section_ex_writes_spin_count() {
     let mut engine = test_engine();
@@ -215,6 +254,209 @@ fn test_system_parameters_info_for_dpi_answers_the_work_area() {
         i32::from_le_bytes(rect_bytes[12..16].try_into().unwrap()),
         display.height
     );
+}
+
+/// `SPI_GETNONCLIENTMETRICS` on a Vista+ `W` caller: the whole 504-byte
+/// `NONCLIENTMETRICSW`, with the 96-DPI shell metrics and a "Segoe UI" font at
+/// every role offset. A dialog that reads `lfMessageFont` here draws with the
+/// shell's own font instead of the uninitialized stack it would otherwise get.
+#[test]
+fn test_spi_get_non_client_metrics_w_vista_size() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let ncm = 0x5000_u64;
+    engine
+        .mem_write(ncm, &504_u32.to_le_bytes())
+        .expect("ncm.cbSize");
+    write_regs(&mut engine, 0x0029, 504, ncm, 0, 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "SystemParametersInfoW"),
+        1,
+        "a 504-byte NONCLIENTMETRICSW is the Vista+ size"
+    );
+    let bytes = read_guest(&mut engine, ncm, 504);
+    assert_eq!(u32_at(&bytes, 0), 504, "cbSize echoes the caller's size");
+    assert_eq!(i32_at(&bytes, 4), 1, "iBorderWidth");
+    assert_eq!(i32_at(&bytes, 8), 17, "iScrollWidth");
+    assert_eq!(i32_at(&bytes, 12), 17, "iScrollHeight");
+    assert_eq!(i32_at(&bytes, 16), 36, "iCaptionWidth");
+    assert_eq!(i32_at(&bytes, 20), 22, "iCaptionHeight");
+    // lfCaptionFont @24: lfHeight @24, lfWeight @40, lfCharSet @47, face @52.
+    assert_eq!(i32_at(&bytes, 24), -12, "lfCaptionFont.lfHeight");
+    assert_eq!(i32_at(&bytes, 40), 400, "lfCaptionFont.lfWeight");
+    assert_eq!(bytes[47], 1, "lfCaptionFont.lfCharSet");
+    assert_eq!(wide_face_name(&bytes, 52), "Segoe UI", "lfCaptionFont face");
+    assert_eq!(i32_at(&bytes, 116), 22, "iSmCaptionWidth");
+    assert_eq!(i32_at(&bytes, 120), 22, "iSmCaptionHeight");
+    assert_eq!(i32_at(&bytes, 124), -12, "lfSmCaptionFont.lfHeight");
+    assert_eq!(i32_at(&bytes, 216), 19, "iMenuWidth");
+    assert_eq!(i32_at(&bytes, 220), 19, "iMenuHeight");
+    assert_eq!(i32_at(&bytes, 224), -12, "lfMenuFont.lfHeight");
+    assert_eq!(i32_at(&bytes, 316), -12, "lfStatusFont.lfHeight");
+    assert_eq!(i32_at(&bytes, 408), -12, "lfMessageFont.lfHeight");
+    assert_eq!(
+        wide_face_name(&bytes, 436),
+        "Segoe UI",
+        "lfMessageFont face"
+    );
+    assert_eq!(i32_at(&bytes, 500), 4, "iPaddedBorderWidth");
+}
+
+/// An XP caller passes 500 and must get every `NONCLIENTMETRICSW` field except
+/// the trailing `iPaddedBorderWidth`: the four bytes past its struct stay
+/// exactly as the caller left them, so an XP-sized buffer is never overrun.
+#[test]
+fn test_spi_get_non_client_metrics_w_xp_size_stops_at_500() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let ncm = 0x5000_u64;
+    engine.mem_write(ncm, &[0xAA_u8; 504]).expect("sentinel");
+    engine
+        .mem_write(ncm, &500_u32.to_le_bytes())
+        .expect("ncm.cbSize");
+    write_regs(&mut engine, 0x0029, 500, ncm, 0, 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "SystemParametersInfoW"),
+        1,
+        "the XP size is still a size Windows accepts"
+    );
+    let bytes = read_guest(&mut engine, ncm, 504);
+    assert_eq!(u32_at(&bytes, 0), 500, "cbSize stays the XP size");
+    assert_eq!(i32_at(&bytes, 4), 1, "iBorderWidth");
+    assert_eq!(i32_at(&bytes, 408), -12, "lfMessageFont.lfHeight");
+    assert_eq!(
+        &bytes[500..504],
+        &[0xAA_u8; 4],
+        "iPaddedBorderWidth lies outside the XP struct and must not be written"
+    );
+}
+
+/// The `A` variant fills the 344-byte `NONCLIENTMETRICSA` (60-byte `LOGFONTA`s),
+/// and a caller that leaves `cbSize` zeroed but states the size in `uiParam` is
+/// answered just the same.
+#[test]
+fn test_spi_get_non_client_metrics_a_vista_size() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let ncm = 0x5000_u64;
+    engine
+        .mem_write(ncm, &344_u32.to_le_bytes())
+        .expect("ncm.cbSize");
+    write_regs(&mut engine, 0x0029, 344, ncm, 0, 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "SystemParametersInfoA"),
+        1,
+        "a 344-byte NONCLIENTMETRICSA is the Vista+ size"
+    );
+    let bytes = read_guest(&mut engine, ncm, 344);
+    assert_eq!(u32_at(&bytes, 0), 344, "cbSize echoes the caller's size");
+    assert_eq!(i32_at(&bytes, 16), 36, "iCaptionWidth");
+    // lfCaptionFont @24: an ANSI face name sits at @52, not the W @52...@84.
+    assert_eq!(i32_at(&bytes, 24), -12, "lfCaptionFont.lfHeight");
+    assert_eq!(i32_at(&bytes, 40), 400, "lfCaptionFont.lfWeight");
+    assert_eq!(bytes[47], 1, "lfCaptionFont.lfCharSet");
+    assert_eq!(ansi_face_name(&bytes, 52), "Segoe UI", "lfCaptionFont face");
+    assert_eq!(i32_at(&bytes, 84), 22, "iSmCaptionWidth");
+    assert_eq!(i32_at(&bytes, 92), -12, "lfSmCaptionFont.lfHeight");
+    assert_eq!(i32_at(&bytes, 152), 19, "iMenuWidth");
+    assert_eq!(i32_at(&bytes, 160), -12, "lfMenuFont.lfHeight");
+    assert_eq!(i32_at(&bytes, 220), -12, "lfStatusFont.lfHeight");
+    assert_eq!(i32_at(&bytes, 280), -12, "lfMessageFont.lfHeight");
+    assert_eq!(i32_at(&bytes, 340), 4, "iPaddedBorderWidth");
+
+    // Same call with cbSize left zero: `uiParam` is the only stated size.
+    let from_param = 0x5400_u64;
+    write_regs(&mut engine, 0x0029, 344, from_param, 0, 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "SystemParametersInfoA"),
+        1,
+        "a zeroed cbSize falls back to uiParam"
+    );
+    let bytes = read_guest(&mut engine, from_param, 344);
+    assert_eq!(u32_at(&bytes, 0), 344, "cbSize reports the uiParam size");
+    assert_eq!(i32_at(&bytes, 280), -12, "lfMessageFont.lfHeight");
+}
+
+/// A `cbSize` that names neither layout is refused, and the caller's buffer is
+/// left untouched — Windows fails the call rather than filling a struct whose
+/// size the emulator cannot honour.
+#[test]
+fn test_spi_get_non_client_metrics_refuses_an_unknown_cb_size() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let ncm = 0x5000_u64;
+    engine.mem_write(ncm, &[0xEE_u8; 504]).expect("sentinel");
+    engine
+        .mem_write(ncm, &320_u32.to_le_bytes())
+        .expect("ncm.cbSize");
+    write_regs(&mut engine, 0x0029, 320, ncm, 0, 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "SystemParametersInfoW"),
+        0,
+        "320 is neither the XP nor the Vista+ NONCLIENTMETRICSW size"
+    );
+    let bytes = read_guest(&mut engine, ncm, 504);
+    assert_eq!(u32_at(&bytes, 0), 320, "cbSize left as the caller wrote it");
+    assert_eq!(
+        &bytes[4..504],
+        &[0xEE_u8; 500],
+        "a refused call must not touch the buffer"
+    );
+}
+
+/// `SPI_GETICONTITLELOGFONT` on a `W` caller writes one 92-byte `LOGFONTW`, and
+/// refuses a `uiParam` that names a buffer shorter than the struct.
+#[test]
+fn test_spi_get_icon_title_log_font_w() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let log_font = 0x6000_u64;
+    write_regs(&mut engine, 0x001F, 92, log_font, 0, 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "SystemParametersInfoW"),
+        1,
+        "sizeof(LOGFONTW) is a buffer the query fits"
+    );
+    let bytes = read_guest(&mut engine, log_font, 92);
+    assert_eq!(i32_at(&bytes, 0), -12, "lfHeight");
+    assert_eq!(i32_at(&bytes, 4), 0, "lfWidth");
+    assert_eq!(i32_at(&bytes, 16), 400, "lfWeight");
+    assert_eq!(bytes[23], 1, "lfCharSet");
+    assert_eq!(wide_face_name(&bytes, 28), "Segoe UI", "lfFaceName");
+
+    engine
+        .mem_write(log_font, &[0xBB_u8; 92])
+        .expect("sentinel");
+    write_regs(&mut engine, 0x001F, 32, log_font, 0, 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "SystemParametersInfoW"),
+        0,
+        "uiParam < sizeof(LOGFONTW) is refused"
+    );
+    assert_eq!(
+        read_guest(&mut engine, log_font, 92),
+        vec![0xBB_u8; 92],
+        "the refused call writes nothing"
+    );
+}
+
+/// The `A` twin: 60 bytes of `LOGFONTA`, on the same field offsets.
+#[test]
+fn test_spi_get_icon_title_log_font_a() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let log_font = 0x6000_u64;
+    write_regs(&mut engine, 0x001F, 60, log_font, 0, 0);
+    assert_eq!(
+        dispatch_user32(&mut engine, &mut state, "SystemParametersInfoA"),
+        1,
+        "sizeof(LOGFONTA) is a buffer the query fits"
+    );
+    let bytes = read_guest(&mut engine, log_font, 60);
+    assert_eq!(i32_at(&bytes, 0), -12, "lfHeight");
+    assert_eq!(i32_at(&bytes, 16), 400, "lfWeight");
+    assert_eq!(bytes[23], 1, "lfCharSet");
+    assert_eq!(ansi_face_name(&bytes, 28), "Segoe UI", "lfFaceName");
 }
 
 #[test]

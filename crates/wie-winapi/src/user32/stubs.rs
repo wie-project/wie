@@ -4,7 +4,11 @@
 
 use super::{Context, HandlerContext, Result, WinApiHandlerResult, low_i32};
 use crate::capability::PresentAccess;
-use crate::guest_layout::WinPoint;
+use crate::guest_layout::{
+    LogFontA, LogFontW, NONCLIENTMETRICS_A_SIZE, NONCLIENTMETRICS_A_XP_SIZE,
+    NONCLIENTMETRICS_W_SIZE, NONCLIENTMETRICS_W_XP_SIZE, NonClientMetricsA, NonClientMetricsW,
+    WinPoint, default_ui_log_font_a, default_ui_log_font_w,
+};
 use crate::guest_memory::write_u32;
 use crate::win64_args::{ArgReg, read_arg};
 use zerocopy::IntoBytes;
@@ -742,13 +746,21 @@ pub fn handle_set_window_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let _redraw = ctx.engine.read_r8()?;
     ctx.finish(1)
 }
-/// Handles `USER32.dll!SystemParametersInfoA` / `SystemParametersInfoW`.
+/// Handles `USER32.dll!SystemParametersInfoA` / `SystemParametersInfoW` /
+/// `SystemParametersInfoForDpi`.
 ///
 /// The common GET queries SDL probes are answered honestly (work area = the
 /// session's DisplayMetrics full monitor — WIE emulates no taskbar, screen
 /// saver inactive); unknown actions return FALSE.
+///
+/// `wide` picks the struct family for the two queries that hand back a
+/// `LOGFONT` (`SPI_GETNONCLIENTMETRICS`, `SPI_GETICONTITLELOGFONT`): the A and W
+/// layouts differ in every embedded font, so an A caller handed the W bytes
+/// would read a 92-byte font where it expects 60 and run off the end of its own
+/// buffer.
 pub fn handle_system_parameters_info_impl(
     ctx: &mut HandlerContext<'_>,
+    wide: bool,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let display = ctx.state.display;
@@ -761,6 +773,8 @@ pub fn handle_system_parameters_info_impl(
     const SPI_GETPOWEROFFACTIVE: u64 = 0x0014;
     const SPI_GETSCREENSAVERTIMEOUT: u64 = 0x000E;
     const SPI_GETMOUSE: u64 = 0x0003;
+    const SPI_GETICONTITLELOGFONT: u64 = 0x001F;
+    const SPI_GETNONCLIENTMETRICS: u64 = 0x0029;
     match action {
         SPI_GETWORKAREA if value_va != 0 => {
             // Full-monitor work area (no emulated taskbar).
@@ -787,34 +801,118 @@ pub fn handle_system_parameters_info_impl(
             }
             ctx.finish(1)
         }
+        SPI_GETNONCLIENTMETRICS if value_va != 0 => {
+            let answered = write_non_client_metrics(engine, value_va, param, wide)?;
+            ctx.finish(answered)
+        }
+        SPI_GETICONTITLELOGFONT if value_va != 0 => {
+            let answered = write_icon_title_log_font(engine, value_va, param, wide)?;
+            ctx.finish(answered)
+        }
         _ => {
             let _unused = param;
             ctx.finish(0)
         }
     }
 }
+
+/// Writes the `NONCLIENTMETRICSA`/`NONCLIENTMETRICSW` 96-DPI defaults and
+/// returns the API result (1 written, 0 refused).
+///
+/// `cbSize` decides how much is written, and the caller may state it in either
+/// place Windows accepts: the `ncm.cbSize` field it filled in, or `uiParam`.
+/// Vista+ callers pass 344 (A) / 504 (W) and get the whole struct; XP callers
+/// pass 340 / 500 and get every field but the trailing `iPaddedBorderWidth`.
+/// Writing exactly `cbSize` bytes is what keeps an XP-sized guest buffer intact
+/// — the struct built here is the Vista+ one, truncated to the reported size,
+/// with `cbSize` echoing it (Windows reports back the size the caller asked
+/// for). Any other size is refused, so a caller can never read fields this
+/// session did not fill.
+fn write_non_client_metrics(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    value_va: u64,
+    param: u64,
+    wide: bool,
+) -> Result<u64> {
+    let (xp_size, vista_size) = if wide {
+        (NONCLIENTMETRICS_W_XP_SIZE, NONCLIENTMETRICS_W_SIZE)
+    } else {
+        (NONCLIENTMETRICS_A_XP_SIZE, NONCLIENTMETRICS_A_SIZE)
+    };
+    // A zeroed `cbSize` means the caller only filled `uiParam`; a non-zero one
+    // is the field the metrics are actually sized by.
+    let struct_size = super::read_u32(engine, value_va)?;
+    let cb_size = if struct_size != 0 {
+        struct_size
+    } else {
+        u32::try_from(param).unwrap_or(0)
+    };
+    if cb_size != xp_size && cb_size != vista_size {
+        return Ok(0);
+    }
+    let write_len = usize::try_from(cb_size).context("NONCLIENTMETRICS cbSize must fit usize")?;
+    if wide {
+        let metrics = NonClientMetricsW::at_96_dpi(cb_size);
+        super::write_guest_bytes(engine, value_va, &metrics.as_bytes()[..write_len])?;
+    } else {
+        let metrics = NonClientMetricsA::at_96_dpi(cb_size);
+        super::write_guest_bytes(engine, value_va, &metrics.as_bytes()[..write_len])?;
+    }
+    Ok(1)
+}
+
+/// Writes the default UI `LOGFONTA`/`LOGFONTW` for `SPI_GETICONTITLELOGFONT`
+/// and returns the API result (1 written, 0 refused).
+///
+/// The query has no `cbSize` field, so `uiParam` is the only statement of buffer
+/// size the caller can make; a caller that names one smaller than the struct
+/// gets FALSE rather than a 92-byte write into a shorter buffer. `uiParam == 0`
+/// means "no size stated" and is accepted, as it is on Windows.
+fn write_icon_title_log_font(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    value_va: u64,
+    param: u64,
+    wide: bool,
+) -> Result<u64> {
+    if wide {
+        let size = core::mem::size_of::<LogFontW>() as u64;
+        if param != 0 && param < size {
+            return Ok(0);
+        }
+        super::write_guest_bytes(engine, value_va, default_ui_log_font_w().as_bytes())?;
+    } else {
+        let size = core::mem::size_of::<LogFontA>() as u64;
+        if param != 0 && param < size {
+            return Ok(0);
+        }
+        super::write_guest_bytes(engine, value_va, default_ui_log_font_a().as_bytes())?;
+    }
+    Ok(1)
+}
+
 /// Handles `USER32.dll!SystemParametersInfoA`.
 pub fn handle_system_parameters_info_a(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_system_parameters_info_impl(ctx)
+    handle_system_parameters_info_impl(ctx, false)
 }
 /// Handles `USER32.dll!SystemParametersInfoW`.
 pub fn handle_system_parameters_info_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_system_parameters_info_impl(ctx)
+    handle_system_parameters_info_impl(ctx, true)
 }
 /// Handles `USER32.dll!SystemParametersInfoForDpi`.
 ///
 /// The `dpi` argument is the fifth, so it arrives in a stack slot rather than a
 /// register: nothing here reads it, because the metrics this session reports
 /// are already the ones the window is drawn at. The action table is
-/// [`handle_system_parameters_info_impl`]'s.
+/// [`handle_system_parameters_info_impl`]'s, in its `W` (Unicode) form —
+/// `SystemParametersInfoForDpi` has no ANSI variant.
 pub fn handle_system_parameters_info_for_dpi(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_system_parameters_info_impl(ctx)
+    handle_system_parameters_info_impl(ctx, true)
 }
 /// Handles `USER32.dll!ToUnicode` — no keyboard translation; returns 0.
 pub fn handle_to_unicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

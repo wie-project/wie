@@ -3,6 +3,7 @@
 //! (`RawInputHeader`, `RawMouse`, `RawKeyboard`, `RawInput`,
 //! `RawInputDevice`, `RawInputDeviceList`, `RidDeviceInfo`).
 
+use super::gdi32::{LogFontA, LogFontW};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 // --- user32 lane: WNDCLASSEX/WNDCLASS, CREATESTRUCT, RECT/POINT, MENUITEMINFO, TRACKMOUSEEVENT ---
@@ -897,6 +898,311 @@ const _: () = {
     // Packed record arithmetic the GetRawInputBuffer packer relies on.
     assert!(RAW_INPUT_KEYBOARD_RECORD_SIZE == 40, "kbd record = 40");
     assert!(RAW_INPUT_MOUSE_RECORD_SIZE == 48, "mouse record = 48");
+};
+
+// ── NONCLIENTMETRICS + the default UI LOGFONT (winuser.h) ────────────────
+//
+// `SystemParametersInfo(SPI_GETNONCLIENTMETRICS)` and
+// `SPI_GETICONTITLELOGFONT` hand a guest the metrics of the shell's UI: the
+// border/scroll/caption sizes plus one `LOGFONT` per font role. comctl32 v6's
+// `TaskDialog` and every owner-drawn menu read these, so the layouts here are
+// the contract; the values `at_96_dpi` fills are the 96-DPI Windows defaults.
+//
+// Every member is 4 bytes wide (the `LOGFONT`s are 4-byte aligned and packed to
+// exactly 60/92 bytes), so the structs have no interior padding at all — the
+// only tail is Vista's `iPaddedBorderWidth`, which is why the XP prefix size is
+// exactly the Vista size minus 4.
+
+/// `sizeof(NONCLIENTMETRICSW)` before Vista appends `iPaddedBorderWidth`.
+pub(crate) const NONCLIENTMETRICS_W_XP_SIZE: u32 = 500;
+/// `sizeof(NONCLIENTMETRICSW)` from Vista on.
+pub(crate) const NONCLIENTMETRICS_W_SIZE: u32 = 504;
+/// `sizeof(NONCLIENTMETRICSA)` before Vista appends `iPaddedBorderWidth`.
+pub(crate) const NONCLIENTMETRICS_A_XP_SIZE: u32 = 340;
+/// `sizeof(NONCLIENTMETRICSA)` from Vista on.
+pub(crate) const NONCLIENTMETRICS_A_SIZE: u32 = 344;
+
+/// The default UI face name Windows reports, "Segoe UI", NUL-padded into an
+/// `lfFaceName[32]` of 8-bit characters.
+fn ui_face_name_a() -> [u8; 32] {
+    let mut name = [0_u8; 32];
+    for (slot, byte) in name.iter_mut().zip(b"Segoe UI") {
+        *slot = *byte;
+    }
+    name
+}
+
+/// `ui_face_name_a` at the W variant's width (`CHAR` → `WCHAR`).
+fn ui_face_name_w() -> [u16; 32] {
+    let mut name = [0_u16; 32];
+    for (slot, byte) in name.iter_mut().zip(b"Segoe UI") {
+        *slot = u16::from(*byte);
+    }
+    name
+}
+
+/// The `LOGFONTA` Windows reports for its 96-DPI UI font: 12-point "Segoe UI"
+/// (`lfHeight = -12`), `FW_NORMAL`, `ANSI_CHARSET`. Real Windows fills the same
+/// font for the icon title, menu, status and message roles.
+pub(crate) fn default_ui_log_font_a() -> LogFontA {
+    LogFontA {
+        height: -12,
+        width: 0,
+        escapement: 0,
+        orientation: 0,
+        weight: 400,
+        italic: 0,
+        underline: 0,
+        strike_out: 0,
+        charset: 1,
+        out_precision: 0,
+        clip_precision: 0,
+        quality: 0,
+        pitch_and_family: 0,
+        face_name: ui_face_name_a(),
+    }
+}
+
+/// The `LOGFONTW` twin of [`default_ui_log_font_a`].
+pub(crate) fn default_ui_log_font_w() -> LogFontW {
+    LogFontW {
+        height: -12,
+        width: 0,
+        escapement: 0,
+        orientation: 0,
+        weight: 400,
+        italic: 0,
+        underline: 0,
+        strike_out: 0,
+        charset: 1,
+        out_precision: 0,
+        clip_precision: 0,
+        quality: 0,
+        pitch_and_family: 0,
+        face_name: ui_face_name_w(),
+    }
+}
+
+/// Win64 `NONCLIENTMETRICSA` (winuser.h): `UINT cbSize` @0, then the five
+/// `int` metrics @4..24, `lfCaptionFont` @24, `iSmCaptionWidth` @84,
+/// `iSmCaptionHeight` @88, `lfSmCaptionFont` @92, `iMenuWidth` @152,
+/// `iMenuHeight` @156, `lfMenuFont` @160, `lfStatusFont` @220, `lfMessageFont`
+/// @280 and Vista's `iPaddedBorderWidth` @340 — 344 bytes, align 4.
+#[derive(Debug, Clone, Copy, KnownLayout, Immutable, FromBytes, IntoBytes)]
+#[repr(C)]
+pub(crate) struct NonClientMetricsA {
+    pub(crate) cb_size: u32,
+    pub(crate) border_width: i32,
+    pub(crate) scroll_width: i32,
+    pub(crate) scroll_height: i32,
+    pub(crate) caption_width: i32,
+    pub(crate) caption_height: i32,
+    pub(crate) caption_font: LogFontA,
+    pub(crate) sm_caption_width: i32,
+    pub(crate) sm_caption_height: i32,
+    pub(crate) sm_caption_font: LogFontA,
+    pub(crate) menu_width: i32,
+    pub(crate) menu_height: i32,
+    pub(crate) menu_font: LogFontA,
+    pub(crate) status_font: LogFontA,
+    pub(crate) message_font: LogFontA,
+    pub(crate) padded_border_width: i32,
+}
+
+impl NonClientMetricsA {
+    /// The metrics a 96-DPI Windows reports through `SPI_GETNONCLIENTMETRICS`,
+    /// with `cb_size` echoed into `cbSize` — Windows reports back the `cbSize`
+    /// the caller asked with, so an XP-sized caller sees 340, not 344.
+    pub(crate) fn at_96_dpi(cb_size: u32) -> Self {
+        Self {
+            cb_size,
+            border_width: 1,
+            scroll_width: 17,
+            scroll_height: 17,
+            caption_width: 36,
+            caption_height: 22,
+            caption_font: default_ui_log_font_a(),
+            sm_caption_width: 22,
+            sm_caption_height: 22,
+            sm_caption_font: default_ui_log_font_a(),
+            menu_width: 19,
+            menu_height: 19,
+            menu_font: default_ui_log_font_a(),
+            status_font: default_ui_log_font_a(),
+            message_font: default_ui_log_font_a(),
+            padded_border_width: 4,
+        }
+    }
+}
+
+/// Compile-time layout check for [`NonClientMetricsA`].
+const _: () = {
+    assert!(
+        core::mem::size_of::<NonClientMetricsA>() == 344,
+        "NONCLIENTMETRICSA must be 344 bytes on Win64"
+    );
+    assert!(
+        NONCLIENTMETRICS_A_SIZE == 344,
+        "Vista+ NONCLIENTMETRICSA size"
+    );
+    assert!(
+        NONCLIENTMETRICS_A_XP_SIZE == 340,
+        "XP NONCLIENTMETRICSA size"
+    );
+    assert!(
+        core::mem::align_of::<NonClientMetricsA>() == 4,
+        "NONCLIENTMETRICSA align 4"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, cb_size) == 0,
+        "cbSize @0"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, border_width) == 4,
+        "iBorderWidth @4"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, caption_font) == 24,
+        "lfCaptionFont @24"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, sm_caption_width) == 84,
+        "iSmCaptionWidth @84"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, sm_caption_font) == 92,
+        "lfSmCaptionFont @92"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, menu_width) == 152,
+        "iMenuWidth @152"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, menu_font) == 160,
+        "lfMenuFont @160"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, status_font) == 220,
+        "lfStatusFont @220"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, message_font) == 280,
+        "lfMessageFont @280"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsA, padded_border_width) == 340,
+        "iPaddedBorderWidth @340"
+    );
+};
+
+/// Win64 `NONCLIENTMETRICSW` (winuser.h) — [`NonClientMetricsA`] with the
+/// 92-byte `LOGFONTW`s: `lfCaptionFont` @24, `iSmCaptionWidth` @116,
+/// `iSmCaptionHeight` @120, `lfSmCaptionFont` @124, `iMenuWidth` @216,
+/// `iMenuHeight` @220, `lfMenuFont` @224, `lfStatusFont` @316, `lfMessageFont`
+/// @408 and `iPaddedBorderWidth` @500 — 504 bytes, align 4.
+#[derive(Debug, Clone, Copy, KnownLayout, Immutable, FromBytes, IntoBytes)]
+#[repr(C)]
+pub(crate) struct NonClientMetricsW {
+    pub(crate) cb_size: u32,
+    pub(crate) border_width: i32,
+    pub(crate) scroll_width: i32,
+    pub(crate) scroll_height: i32,
+    pub(crate) caption_width: i32,
+    pub(crate) caption_height: i32,
+    pub(crate) caption_font: LogFontW,
+    pub(crate) sm_caption_width: i32,
+    pub(crate) sm_caption_height: i32,
+    pub(crate) sm_caption_font: LogFontW,
+    pub(crate) menu_width: i32,
+    pub(crate) menu_height: i32,
+    pub(crate) menu_font: LogFontW,
+    pub(crate) status_font: LogFontW,
+    pub(crate) message_font: LogFontW,
+    pub(crate) padded_border_width: i32,
+}
+
+impl NonClientMetricsW {
+    /// The `W` twin of [`NonClientMetricsA::at_96_dpi`].
+    pub(crate) fn at_96_dpi(cb_size: u32) -> Self {
+        Self {
+            cb_size,
+            border_width: 1,
+            scroll_width: 17,
+            scroll_height: 17,
+            caption_width: 36,
+            caption_height: 22,
+            caption_font: default_ui_log_font_w(),
+            sm_caption_width: 22,
+            sm_caption_height: 22,
+            sm_caption_font: default_ui_log_font_w(),
+            menu_width: 19,
+            menu_height: 19,
+            menu_font: default_ui_log_font_w(),
+            status_font: default_ui_log_font_w(),
+            message_font: default_ui_log_font_w(),
+            padded_border_width: 4,
+        }
+    }
+}
+
+/// Compile-time layout check for [`NonClientMetricsW`].
+const _: () = {
+    assert!(
+        core::mem::size_of::<NonClientMetricsW>() == 504,
+        "NONCLIENTMETRICSW must be 504 bytes on Win64"
+    );
+    assert!(
+        NONCLIENTMETRICS_W_SIZE == 504,
+        "Vista+ NONCLIENTMETRICSW size"
+    );
+    assert!(
+        NONCLIENTMETRICS_W_XP_SIZE == 500,
+        "XP NONCLIENTMETRICSW size"
+    );
+    assert!(
+        core::mem::align_of::<NonClientMetricsW>() == 4,
+        "NONCLIENTMETRICSW align 4"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, cb_size) == 0,
+        "cbSize @0"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, border_width) == 4,
+        "iBorderWidth @4"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, caption_font) == 24,
+        "lfCaptionFont @24"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, sm_caption_width) == 116,
+        "iSmCaptionWidth @116"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, sm_caption_font) == 124,
+        "lfSmCaptionFont @124"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, menu_width) == 216,
+        "iMenuWidth @216"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, menu_font) == 224,
+        "lfMenuFont @224"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, status_font) == 316,
+        "lfStatusFont @316"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, message_font) == 408,
+        "lfMessageFont @408"
+    );
+    assert!(
+        core::mem::offset_of!(NonClientMetricsW, padded_border_width) == 500,
+        "iPaddedBorderWidth @500"
+    );
 };
 
 #[cfg(test)]
