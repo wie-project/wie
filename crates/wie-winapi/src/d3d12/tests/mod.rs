@@ -410,10 +410,23 @@ fn a_device_answers_its_version_ladder_and_refuses_a_higher_feature_level() {
     let device = call.create_device();
     assert_eq!(call.state.d3d12().first_device(), device);
 
-    // 12_1 is past what Metal covers; the guest gets the answer Windows gives.
+    // 12_1 is the highest level WIE reports, so a guest whose floor is 12_1
+    // gets a device.
     let riid = call.device_iid();
     let hr = call.run("d3d12createdevice", &[0, 0xC100, riid, OUT_ADDR]);
-    assert_eq!(hr, DXGI_ERROR_UNSUPPORTED);
+    assert_eq!(hr, S_OK, "12_1 is a supported floor");
+    let device_12_1 = call.read_u64(OUT_ADDR);
+    assert_ne!(device_12_1, 0);
+
+    // Past that, the guest gets the answer Windows gives on hardware without
+    // it, so its fallback path runs.
+    let hr = call.run("d3d12createdevice", &[0, 0xC200, riid, OUT_ADDR]);
+    assert_eq!(hr, DXGI_ERROR_UNSUPPORTED, "12_2 is refused");
+
+    // A level between two real ones is an argument error, not a capability
+    // answer: no hardware ever reported it.
+    let hr = call.run("d3d12createdevice", &[0, 0xC050, riid, OUT_ADDR]);
+    assert_eq!(hr, E_INVALIDARG, "an unknown level is an argument error");
 
     // A `QueryInterface` for `ID3D12Device1` answers the same object.
     let device1 = guid(
@@ -479,6 +492,37 @@ fn a_queue_an_allocator_and_a_command_list_are_created_and_record() {
         hr, E_NOTIMPL,
         "a slot past the vtable is refused, not answered"
     );
+}
+
+/// A guest that asks which levels the device can use gets 12_1 back, and the
+/// level ladder is monotonic: the answer is the highest level at or below the
+/// highest the guest listed.
+#[test]
+fn check_feature_support_reports_12_1_as_the_highest_level() {
+    let mut call = Call::new();
+    let device = call.create_device();
+    // D3D12_FEATURE_DATA_FEATURE_LEVELS: count, (padding), pLevels,
+    // MaxSupportedFeatureLevel.
+    let levels = DESC_ADDR + 0x80;
+    call.write_u32(levels, 0xC100);
+    call.write_u32(levels + 4, 0xC000);
+    call.write_u32(DESC_ADDR, 2);
+    call.write_u64(DESC_ADDR + 8, levels);
+    let hr = call.device_call(device, IFACE_DEVICE, 13, &[1, DESC_ADDR, 24]);
+    assert_eq!(hr, S_OK);
+    assert_eq!(
+        call.read_u64(DESC_ADDR + 16) & 0xFFFF_FFFF,
+        0xC100,
+        "the highest supported level the guest listed"
+    );
+
+    // A guest that lists only levels above the device's gets nothing it can
+    // use, rather than a level the device does not have.
+    call.write_u32(levels, 0xC200);
+    call.write_u32(DESC_ADDR, 1);
+    let hr = call.device_call(device, IFACE_DEVICE, 13, &[1, DESC_ADDR, 24]);
+    assert_eq!(hr, S_OK);
+    assert_eq!(call.read_u64(DESC_ADDR + 16) & 0xFFFF_FFFF, 0);
 }
 
 #[test]

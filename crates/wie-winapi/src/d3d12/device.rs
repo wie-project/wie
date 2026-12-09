@@ -46,12 +46,19 @@ const FEATURE_LEVEL_11_0: u32 = 0xB000;
 const FEATURE_LEVEL_11_1: u32 = 0xB100;
 /// `D3D_FEATURE_LEVEL_12_0`.
 const FEATURE_LEVEL_12_0: u32 = 0xC000;
+/// `D3D_FEATURE_LEVEL_12_1`.
+const FEATURE_LEVEL_12_1: u32 = 0xC100;
 /// The highest feature level WIE reports.
 ///
-/// 12_0, not 12_1: Metal 3 covers 12_0's mandatory set (UAVs in every stage,
-/// 64+ render targets, resource binding tier 2), while 12_1's tier-2 raycasting and
-/// its tiled-resource tiers have no Metal counterpart at all.
-const MAX_FEATURE_LEVEL: u32 = FEATURE_LEVEL_12_0;
+/// 12_1 rather than 12_0 because the level is a *floor* a guest asks for, not a
+/// capability: a program whose only 12_1 dependency is "I require 12_1" runs
+/// here, and one that needs a 12_1-only feature asks
+/// `CheckFeatureSupport` for that feature's tier and takes its fallback. That
+/// probe answers what WIE actually implements, which for tiled resources and
+/// conservative rasterization is tier 0 — the same honest zero this device
+/// already reports for 12_0's tiled-resource tier, so a guest that trusts the
+/// tier over the level gets a correct answer either way.
+const MAX_FEATURE_LEVEL: u32 = FEATURE_LEVEL_12_1;
 
 // ── Device creation ────────────────────────────────────────────────────────
 
@@ -69,13 +76,14 @@ pub(crate) fn handle_create_device_like(
     let out = arg(&mut *ctx.engine, first_argument + 3)?;
     let minimum = u32_of(minimum);
     if minimum > MAX_FEATURE_LEVEL {
-        // A guest that requires 12_1 or raytracing gets the same answer Windows
-        // gives on hardware without it, so its fallback path runs.
+        // A guest that requires 12_2 gets the same answer Windows gives on
+        // hardware without it, so its fallback path runs.
         return ctx.finish(crate::d3d12::DXGI_ERROR_UNSUPPORTED);
     }
     if minimum > FEATURE_LEVEL_11_0
         && minimum != FEATURE_LEVEL_11_1
         && minimum != FEATURE_LEVEL_12_0
+        && minimum != FEATURE_LEVEL_12_1
     {
         return ctx.finish(E_INVALIDARG);
     }
@@ -389,15 +397,21 @@ fn handle_check_feature_support(
     if size == 0 || size > MAX_FEATURE_DATA_BYTES {
         return ctx.finish(E_INVALIDARG);
     }
-    // The conservative floor first: a feature WIE has nothing to say about reports
-    // zeroes rather than whatever the guest's buffer happened to hold.
+    // `D3D12_FEATURE_DATA_FEATURE_LEVELS` carries its question *in* the buffer —
+    // the level list the guest will accept and its length — so it is the one
+    // feature whose payload must not be blanked before it is read.
+    if feature == FEATURE_LEVELS {
+        answer_feature_levels(&mut *ctx.engine, data, size)?;
+        return ctx.finish(S_OK);
+    }
+    // Every other feature is answered into a buffer the guest only reads back,
+    // so the conservative floor comes first: a feature WIE has nothing to say
+    // about reports zeroes rather than whatever the guest's buffer held.
     let zeros = vec![0_u8; size];
     write_bytes(&mut *ctx.engine, data, &zeros)?;
     match feature {
         // D3D12_FEATURE_D3D12_OPTIONS
         0 => write_feature_options(&mut *ctx.engine, data, size)?,
-        // D3D12_FEATURE_FEATURE_LEVELS
-        1 => answer_feature_levels(&mut *ctx.engine, data, size)?,
         // D3D12_FEATURE_ARCHITECTURE / ARCHITECTURE1
         2 | 17 => answer_architecture(&mut *ctx.engine, data, size)?,
         // D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT
@@ -409,6 +423,10 @@ fn handle_check_feature_support(
     }
     ctx.finish(S_OK)
 }
+
+/// `D3D12_FEATURE_FEATURE_LEVELS`, whose payload carries its own question: the
+/// list of levels the guest will accept.
+const FEATURE_LEVELS: u32 = 1;
 
 /// Largest `CheckFeatureSupport` payload WIE will fill.
 const MAX_FEATURE_DATA_BYTES: usize = 4096;
