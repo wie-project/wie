@@ -151,12 +151,10 @@ pub(super) const OPCODE_EXTENDED: u32 = 0x8000_0000;
 pub(super) const INSTRUCTION_SATURATE: u32 = 0x0000_2000;
 pub(super) const TEST_NONZERO: u32 = 0x0004_0000;
 /// `dcl_gs_input_primitive` / `dcl_gs_output_primitive_topology`: the declared
-/// primitive, as a four-bit field of the opcode token.
+/// primitive, as the six-bit field `D3D10_SB_PRIMITIVE_MASK` (`0x0001_F800`)
+/// of the opcode token.
 pub(super) const DCL_GS_PRIMITIVE_SHIFT: u32 = 11;
-pub(super) const DCL_GS_PRIMITIVE_MASK: u32 = 0xF;
-/// `dcl_max_output_vertex_count`'s count, when it rides in the opcode token.
-pub(super) const DCL_MAXOUT_TOKEN_SHIFT: u32 = 11;
-pub(super) const DCL_MAXOUT_TOKEN_MASK: u32 = 0x000F_FFFF;
+pub(super) const DCL_GS_PRIMITIVE_MASK: u32 = 0x3F;
 pub(super) const RESINFO_RETURN_TYPE_MASK: u32 = 0x0000_1800;
 pub(super) const RESINFO_RETURN_TYPE_SHIFT: u32 = 11;
 

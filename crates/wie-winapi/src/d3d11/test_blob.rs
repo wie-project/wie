@@ -444,10 +444,10 @@ fn geometry_program(with_primitive: bool) -> Vec<u8> {
     if with_primitive {
         // `dcl_inputprimitive point`, `dcl_outputtopology trianglestrip`.
         tokens.push(vec![opcode(93, 1, 1 << 11)]);
-        tokens.push(vec![opcode(92, 1, 3 << 11)]);
+        tokens.push(vec![opcode(92, 1, 5 << 11)]);
     }
     tokens.extend(vec![
-        declaration(94, &[immediate([4, 0, 0, 0])], 0),
+        vec![opcode(94, 2, 0), 4],
         declaration(101, &[output(0, 0xF)], 0),
         declaration(54, &[temp(0), geometry_input(0, 0, 0xF)], 0),
     ]);

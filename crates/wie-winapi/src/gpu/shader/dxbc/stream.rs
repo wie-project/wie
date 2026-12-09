@@ -575,10 +575,11 @@ impl Tokenizer {
             OP_DCL_GS_OUTPUT_TOPOLOGY => {
                 let field = (token >> DCL_GS_PRIMITIVE_SHIFT) & DCL_GS_PRIMITIVE_MASK;
                 let topology = match field {
-                    // `D3D10_SB_GS_OUTPUT_PRIMITIVE_TOPOLOGY`.
+                    // `D3D10_SB_PRIMITIVE_TOPOLOGY`: the list values (2, 4)
+                    // and the adjacency ones are not legal GS outputs.
                     1 => OutputTopology::PointList,
-                    2 => OutputTopology::LineStrip,
-                    3 => OutputTopology::TriangleStrip,
+                    3 => OutputTopology::LineStrip,
+                    5 => OutputTopology::TriangleStrip,
                     other => {
                         return Err(unsupported(format!(
                             "`dcl_outputtopology` topology {other}"
@@ -588,18 +589,12 @@ impl Tokenizer {
                 self.output_topology = Some(topology);
             }
             OP_DCL_MAX_OUTPUT_VERTEX_COUNT => {
-                // Assemblers disagree on where the count lives: in the opcode
-                // token's own field, or in an operand. Both are accepted, and a
-                // declaration that names neither is refused.
-                let count = if length > 1 {
-                    let operand = self.operand()?;
-                    if operand.kind != register::IMMEDIATE32 {
-                        return Err(unsupported("`dcl_maxout` without a literal count"));
-                    }
-                    operand.immediate.first().copied().unwrap_or(0)
-                } else {
-                    (token >> DCL_MAXOUT_TOKEN_SHIFT) & DCL_MAXOUT_TOKEN_MASK
-                };
+                // The count is a raw DWORD after the opcode token, not an
+                // operand (d3d11TokenizedProgramFormat.hpp).
+                if length < 2 {
+                    return Err(malformed("`dcl_maxout` without its count"));
+                }
+                let count = self.word()?;
                 if count == 0 {
                     return Err(malformed("`dcl_maxout 0`"));
                 }
