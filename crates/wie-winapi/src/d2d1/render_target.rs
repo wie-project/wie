@@ -34,6 +34,7 @@ use super::target_res::{
     create_radial_brush_slot, create_solid_brush_slot, create_stop_collection_slot, dispatch_misc,
     push_clip, push_layer,
 };
+use super::wic::WicFormat;
 use super::{
     D2DERR_WRONG_STATE, D2DObject, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
     IFACE_BITMAP_RENDER_TARGET, IFACE_DC_RENDER_TARGET, IFACE_DEVICE_CONTEXT,
@@ -54,6 +55,14 @@ pub(crate) enum TargetKind {
     Dc(u64),
     /// An offscreen bitmap target.
     Bitmap,
+    /// A guest `IWICBitmap`: `EndDraw` copies the pixels into it through its own
+    /// COM vtable, which is guest code (see [`super::wic`]).
+    Wic {
+        /// Guest `IWICBitmap *` this target holds a reference on.
+        bitmap: u64,
+        /// The bitmap's pixel format, which decides the byte layout of the copy.
+        format: WicFormat,
+    },
     /// A `ID2D1DeviceContext`, whose target `SetTarget` names.
     DeviceContext,
 }
@@ -137,6 +146,27 @@ impl RenderTargetRecord {
             .with_iface(IFACE_BITMAP_RENDER_TARGET)
     }
 
+    /// A `IWICBitmap` target of `width`×`height` pixels in `format`.
+    #[must_use]
+    pub(crate) fn wic(
+        bitmap: u64,
+        format: WicFormat,
+        width: u32,
+        height: u32,
+        dpi_x: f32,
+        dpi_y: f32,
+    ) -> Self {
+        // A WIC target answers `ID2D1RenderTarget` and nothing wider: Direct2D
+        // has no separate WIC-render-target interface.
+        Self::with(
+            TargetKind::Wic { bitmap, format },
+            width,
+            height,
+            dpi_x,
+            dpi_y,
+        )
+    }
+
     /// A device context, whose target `SetTarget` supplies.
     #[must_use]
     pub(crate) fn device_context(width: u32, height: u32) -> Self {
@@ -206,6 +236,25 @@ impl RenderTargetRecord {
     #[must_use]
     pub(crate) fn height(&self) -> u32 {
         self.height
+    }
+
+    /// The guest `IWICBitmap` this target draws into, or `0` for every other
+    /// kind of target.
+    #[must_use]
+    pub(crate) fn wic_bitmap(&self) -> u64 {
+        match self.kind {
+            TargetKind::Wic { bitmap, .. } => bitmap,
+            _ => 0,
+        }
+    }
+
+    /// The WIC pixel format, when this is a WIC target.
+    #[must_use]
+    pub(crate) fn wic_format(&self) -> Option<WicFormat> {
+        match self.kind {
+            TargetKind::Wic { format, .. } => Some(format),
+            _ => None,
+        }
     }
 
     /// The target's antialias mode.
@@ -603,11 +652,19 @@ pub(crate) fn dispatch(
                 out,
                 super::brush::DXGI_FORMAT_B8G8R8A8_UNORM,
             )?;
-            crate::guest_memory::write_u32(
-                &mut *ctx.engine,
-                out.saturating_add(4),
-                super::brush::ALPHA_MODE_PREMULTIPLIED,
-            )?;
+            // A WIC target reports the alpha mode its bitmap's pixel format
+            // implies: a `32bppBGR` bitmap is opaque, everything else is
+            // premultiplied.
+            let alpha_mode = ctx
+                .state
+                .d2d1()
+                .render_target(this)
+                .and_then(RenderTargetRecord::wic_format)
+                .map_or(
+                    super::brush::ALPHA_MODE_PREMULTIPLIED,
+                    WicFormat::alpha_mode,
+                );
+            crate::guest_memory::write_u32(&mut *ctx.engine, out.saturating_add(4), alpha_mode)?;
             ctx.finish(S_OK)
         }
         slots::SET_DPI => {
@@ -819,6 +876,11 @@ fn clear(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResult>
 
 /// `EndDraw(this, tag1, tag2)`: replay the list and publish.
 fn end_draw(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResult> {
+    // A WIC target's pixels leave through guest calls into the bitmap, so its
+    // `EndDraw` is a continuation; on the re-entries `this` comes from the frame.
+    if let Some(target) = super::wic::end_draw_target(ctx, this)? {
+        return super::wic::end_draw(ctx, target);
+    }
     let Some(target) = ctx.state.d2d1().render_target_mut(this) else {
         return ctx.finish(E_INVALIDARG);
     };
