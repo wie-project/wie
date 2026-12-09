@@ -27,9 +27,9 @@
 //! `WARN` line says which shader feature the GPU path does not have.
 
 use super::super::ir::{
-    AtomicOp, BinOp, Condition, ConstantBuffer, ConvertOp, Dest, InfoKind, IrExpr, IrStmt, LANES,
-    Level, MASK_ALL, Sampler, ShaderModule, SwitchCase, TerOp, Texture, TextureShape, Uav, UavKind,
-    UnOp, WriteMask,
+    AtomicOp, BinOp, Condition, ConstantBuffer, ConvertOp, Dest, DoubleOp, InfoKind, IrExpr,
+    IrStmt, LANES, Level, MASK_ALL, Sampler, ShaderModule, SwitchCase, TerOp, Texture,
+    TextureShape, Uav, UavKind, UnOp, WriteMask,
 };
 use super::super::{ShaderError, ShaderStage, SignatureParam};
 use super::opcodes::*;
@@ -636,6 +636,35 @@ impl Tokenizer {
                 // buffer's hidden counter, which this front end does not model.
                 return Err(unsupported("`imm_atomic_alloc`/`imm_atomic_consume`"));
             }
+            // Double precision: every one of these lowers through the soft-float
+            // helpers, because Metal has no `f64`.
+            OP_DADD => self.double(DoubleOp::Add)?,
+            OP_DMAX => self.double(DoubleOp::Max)?,
+            OP_DMIN => self.double(DoubleOp::Min)?,
+            OP_DMUL => self.double(DoubleOp::Mul)?,
+            OP_DEQ => self.double(DoubleOp::Eq)?,
+            OP_DGE => self.double(DoubleOp::Ge)?,
+            OP_DLT => self.double(DoubleOp::Lt)?,
+            OP_DNE => self.double(DoubleOp::Ne)?,
+            OP_DMOV => self.double(DoubleOp::Mov)?,
+            OP_DMOVC => self.double(DoubleOp::Movc)?,
+            OP_DTOF => self.double(DoubleOp::DtoF)?,
+            OP_FTOD => self.double(DoubleOp::FtoD)?,
+            OP_DDIV => self.double(DoubleOp::Div)?,
+            OP_DRCP => self.double(DoubleOp::Rcp)?,
+            OP_DTOI => self.double(DoubleOp::DtoI)?,
+            OP_DTOU => self.double(DoubleOp::DtoU)?,
+            OP_ITOD => self.double(DoubleOp::ItoD)?,
+            OP_UTOD => self.double(DoubleOp::UtoD)?,
+            OP_DFMA => {
+                // A fused multiply-add is one rounding of `a x b + c`. Doing that
+                // exactly needs the 106-bit product aligned against the addend in
+                // a single accumulator, and the cancellation between them can span
+                // more than 160 bits — past the emulation's largest exact frame.
+                // Rounding twice would disagree with hardware, so it stays
+                // refused rather than approximated.
+                return Err(unsupported("`dfma` (a fused double multiply-add)"));
+            }
             OP_SYNC => {
                 // `sync_uglobal`/`sync_ugroup` order UAV memory; a plain
                 // thread-group barrier is what Metal's `threadgroup_barrier`
@@ -647,6 +676,43 @@ impl Tokenizer {
             }
         }
         Ok(false)
+    }
+
+    /// A double-precision instruction.
+    ///
+    /// The operand tokens carry the same component selection as any other
+    /// instruction; what a double changes is how it is *read*. A register holds
+    /// two doubles — `.xy` and `.zw`, low dword first — so the destination mask
+    /// picks which of them the instruction writes and every source's lanes pair
+    /// up the same way. A compiler replicates the pair (`.xyxy`, `.zwzw`), which
+    /// is what `fxc` emits and what makes an operand's two halves agree.
+    ///
+    /// `to_naga` lowers the operation twice, once per pair, and composes the two
+    /// results into the four lanes the write mask then selects from.
+    fn double(&mut self, op: DoubleOp) -> Result<(), ShaderError> {
+        let (dest, mask) = self.destination()?;
+        let first = self.source()?;
+        let second = if op.operands() >= 2 {
+            Some(Box::new(self.source()?))
+        } else {
+            None
+        };
+        let third = if op.operands() >= 3 {
+            Some(Box::new(self.source()?))
+        } else {
+            None
+        };
+        self.write(
+            dest,
+            mask,
+            IrExpr::Double {
+                op,
+                a: Box::new(first),
+                b: second,
+                c: third,
+            },
+        );
+        Ok(())
     }
 
     /// The label a `case` names: a 32-bit immediate constant.

@@ -133,6 +133,29 @@ pub(super) const OP_IMM_ATOMIC_UMAX: u32 = 188;
 pub(super) const OP_IMM_ATOMIC_UMIN: u32 = 189;
 pub(super) const OP_SYNC: u32 = 190;
 
+// The double-precision opcodes. The tokenized format numbers them after `sync`,
+// in the order the header lists them: SM 5.0's twelve, then the SM 5.1 additions
+// after the reserved slot.
+pub(super) const OP_DADD: u32 = 191;
+pub(super) const OP_DMAX: u32 = 192;
+pub(super) const OP_DMIN: u32 = 193;
+pub(super) const OP_DMUL: u32 = 194;
+pub(super) const OP_DEQ: u32 = 195;
+pub(super) const OP_DGE: u32 = 196;
+pub(super) const OP_DLT: u32 = 197;
+pub(super) const OP_DNE: u32 = 198;
+pub(super) const OP_DMOV: u32 = 199;
+pub(super) const OP_DMOVC: u32 = 200;
+pub(super) const OP_DTOF: u32 = 201;
+pub(super) const OP_FTOD: u32 = 202;
+pub(super) const OP_DDIV: u32 = 210;
+pub(super) const OP_DFMA: u32 = 211;
+pub(super) const OP_DRCP: u32 = 212;
+pub(super) const OP_DTOI: u32 = 214;
+pub(super) const OP_DTOU: u32 = 215;
+pub(super) const OP_ITOD: u32 = 216;
+pub(super) const OP_UTOD: u32 = 217;
+
 /// `D3D10_SB_OPCODE_CUSTOMDATA`'s class for an inline constant buffer.
 pub(super) const CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER: u32 = 3;
 
