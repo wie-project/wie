@@ -21,9 +21,13 @@ use ab_glyph::{
 use fontdb::{Family, Query, Stretch, Style, Weight};
 
 /// Process-wide system font database (read-only after init).
+///
+/// The one font database in the process: the GDI lane below and the DirectWrite
+/// lane ([`crate::dwrite`]) both read this, so a guest pays the
+/// `load_system_fonts` scan once however it reaches fonts first.
 static SYSTEM_FONT_DB: OnceLock<fontdb::Database> = OnceLock::new();
 
-fn system_font_db() -> &'static fontdb::Database {
+pub(crate) fn system_font_db() -> &'static fontdb::Database {
     SYSTEM_FONT_DB.get_or_init(|| {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();

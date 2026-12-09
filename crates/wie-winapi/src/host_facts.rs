@@ -22,6 +22,9 @@
 /// on the guest importing a GUI library — so the cost lands where nothing can
 /// be blocked behind it.
 pub fn prefetch_host_facts() {
+    // One font database for the whole process: the GDI and DirectWrite lanes
+    // read the same cache (see `gdi32::font_system`), so this fill also keeps
+    // `IDWriteFactory::GetSystemFontCollection` off the scan.
     crate::gdi32::prefetch_system_fonts();
     // The UI language and the host names are read through the same
     // `get_or_init` accessors the handlers use, so prefetching is literally

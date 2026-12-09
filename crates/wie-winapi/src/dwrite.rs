@@ -29,8 +29,6 @@
 //! out-parameters nulled, so a caller sees "unsupported" and not a plausible
 //! lie.
 
-use std::sync::OnceLock;
-
 use ab_glyph::{Font, FontArc, FontVec, ScaleFont as _};
 use ahash::{HashMap, HashSet};
 use anyhow::{Context as _, Result};
@@ -172,22 +170,16 @@ const NOTDEF_GLYPH: u16 = 0;
 
 // ── font database ──────────────────────────────────────────────────────────
 
-/// Process-wide system font database (read-only after the first scan).
+/// The process-wide system font database (read-only after the first scan).
 ///
-/// `gdi32`'s [`font_system`](crate::gdi32) owns an equivalent scan for the GDI
-/// lane but keeps the database module-private, so `dwrite` runs its own
-/// `OnceLock` over the same `fontdb` API: one extra metadata-only scan the
-/// first time a guest touches DirectWrite, shared by every later call in the
-/// process. Sharing the one database across both lanes is the follow-up that
-/// needs `gdi32`'s surface to grow, which this module does not.
-static FONT_DB: OnceLock<fontdb::Database> = OnceLock::new();
-
+/// Shared with the GDI lane: `gdi32::font_system` owns the scan, and
+/// [`prefetch_host_facts`](crate::host_facts::prefetch_host_facts) fills it
+/// during session init. The first `IDWriteFactory::GetSystemFontCollection`
+/// therefore reads a warm database instead of running its own
+/// `load_system_fonts` — one 80 ms scan, under the WinAPI state lock, that
+/// every later call on either lane reuses.
 fn font_db() -> &'static fontdb::Database {
-    FONT_DB.get_or_init(|| {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        db
-    })
+    crate::gdi32::system_font_db()
 }
 
 /// The axis values one face reports, in DirectWrite's numbering.
