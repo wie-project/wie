@@ -57,6 +57,9 @@ pub struct RegistryState {
     loaded: bool,
     /// Whether host root certificates have been populated into `virtual_values`.
     root_certs_loaded: bool,
+    /// Whether the ACM/ICM codec table has been populated into
+    /// `virtual_values`.
+    drivers32_loaded: bool,
 }
 
 impl RegistryState {
@@ -111,13 +114,23 @@ impl RegistryState {
         }
     }
 
-    /// Populate virtual host root certificates if `path` touches the Windows
-    /// system `Root` certificate store.
+    /// Populate a virtual host subtree if `path` touches one of them.
+    ///
+    /// Virtual values live outside `values`, so they are never written to
+    /// `hive.dat`: they describe the host (its root certificates, the codecs
+    /// WIE ships), not guest state that a bottle should remember.
     pub fn ensure_virtual_subtree(&mut self, path: &str) {
-        if self.root_certs_loaded {
-            return;
+        if !self.drivers32_loaded && path_touches(DRIVERS32_KEY, path) {
+            self.drivers32_loaded = true;
+            let entry = self
+                .virtual_values
+                .entry(DRIVERS32_KEY.to_owned())
+                .or_default();
+            for (name, module) in DRIVERS32_VALUES {
+                entry.push(reg_sz(name, module));
+            }
         }
-        if !path_touches_root_certs(path) {
+        if self.root_certs_loaded || !path_touches(SYSTEM_ROOT_CERTS_KEY, path) {
             return;
         }
         self.root_certs_loaded = true;
@@ -142,6 +155,44 @@ impl RegistryState {
             .or_else(|| find_value_in_map(&self.virtual_values, path, name))
     }
 
+    /// Every value of the key at `path`, in enumeration order: persisted values
+    /// first, then the virtual ones whose names the persisted set does not
+    /// already carry.
+    ///
+    /// This is `RegEnumValue`'s view of a key, and it is why a seeded subtree is
+    /// readable at all: a caller walks the values instead of naming them.
+    #[must_use]
+    pub fn values_at(&self, path: &str) -> Vec<&RegistryValue> {
+        let mut out: Vec<&RegistryValue> = Vec::new();
+        for map in [&self.values, &self.virtual_values] {
+            for (key, entry) in map {
+                if !key.eq_ignore_ascii_case(path) {
+                    continue;
+                }
+                for value in entry {
+                    if !out.iter().any(|v| v.name.eq_ignore_ascii_case(&value.name)) {
+                        out.push(value);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the key at `path` exists: it holds values, or another key sits
+    /// below it.
+    ///
+    /// A key that exists only in the store (a seeded subtree, or one written in
+    /// an earlier session) has no handle record, which is what makes this the
+    /// question `RegOpenKeyEx` has to ask.
+    #[must_use]
+    pub fn has_key(&self, path: &str) -> bool {
+        self.values
+            .keys()
+            .chain(self.virtual_values.keys())
+            .any(|key| key.eq_ignore_ascii_case(path) || is_descendant_of(key, path))
+    }
+
     /// Direct child subkey names under `parent_path`, sorted and deduplicated
     /// case-insensitively.
     #[must_use]
@@ -149,16 +200,7 @@ impl RegistryState {
         let prefix_len = parent_path.len().saturating_add(1);
         let mut seen = HashMap::<String, String>::new();
         for key in self.values.keys().chain(self.virtual_values.keys()) {
-            if key.len() <= prefix_len {
-                continue;
-            }
-            if !key
-                .get(..parent_path.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(parent_path))
-            {
-                continue;
-            }
-            if key.as_bytes().get(parent_path.len()) != Some(&b'\\') {
+            if !is_descendant_of(key, parent_path) {
                 continue;
             }
             let rest = &key[prefix_len..];
@@ -295,6 +337,28 @@ const REG_DWORD: u32 = 4;
 /// Standard Windows system Root certificate store key read by `crypt32.dll`.
 const SYSTEM_ROOT_CERTS_KEY: &str = r"HKLM\SOFTWARE\Microsoft\SystemCertificates\Root\Certificates";
 
+/// The ACM/ICM codec table `msacm32.dll` and `msvfw32.dll` load their drivers
+/// from: a value name per driver id, its data the file that implements it.
+const DRIVERS32_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Drivers32";
+
+/// The codecs and video drivers every Windows install registers here.
+///
+/// The files are Wine's build of the same codecs, which WIE ships as guest
+/// modules ([`crate::vfs::GUEST_DLLS`]): `LoadLibrary` on a value finds the
+/// guest PE, so a seeded row is a real driver rather than a name that resolves
+/// nowhere.
+const DRIVERS32_VALUES: &[(&str, &str)] = &[
+    ("msacm.l3acm", "l3codeca.acm"),
+    ("msacm.msadpcm", "msadp32.acm"),
+    ("msacm.imaadpcm", "imaadp32.acm"),
+    ("msacm.msg711", "msg711.acm"),
+    ("msacm.msgsm610", "msgsm32.acm"),
+    ("vidc.cvid", "iccvid.dll"),
+    ("vidc.mrle", "msrle32.dll"),
+    ("vidc.msvc", "msvidc32.dll"),
+    ("vidc.iv50", "ir50_32.dll"),
+];
+
 /// `CERT_CERT_PROP_ID` (`wincrypt.h`): raw DER certificate bytes in a
 /// serialized certificate store registry `Blob`.
 const CERT_CERT_PROP_ID: u32 = 32;
@@ -314,12 +378,15 @@ fn find_value_in_map<'a>(
         .and_then(|(_, entry)| entry.iter().find(|v| v.name.eq_ignore_ascii_case(name)))
 }
 
-fn path_touches_root_certs(path: &str) -> bool {
-    let target = SYSTEM_ROOT_CERTS_KEY;
+/// Whether `path` is `target`, a child of it, or an ancestor of it.
+///
+/// A subtree is seeded once, when a guest first reaches it from either side:
+/// naming the key itself, querying one of its values, or enumerating its
+/// parent's subkeys.
+fn path_touches(target: &str, path: &str) -> bool {
     if path.eq_ignore_ascii_case(target) {
         return true;
     }
-    // Either `path` is a child of `target` or `target` is a child of `path`.
     let is_child = path.len() > target.len()
         && path
             .get(..target.len())
@@ -331,6 +398,15 @@ fn path_touches_root_certs(path: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case(path))
         && target.as_bytes().get(path.len()) == Some(&b'\\');
     is_child || is_ancestor
+}
+
+/// Whether the key `key` sits somewhere below `path`.
+fn is_descendant_of(key: &str, path: &str) -> bool {
+    key.len() > path.len()
+        && key
+            .get(..path.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(path))
+        && key.as_bytes().get(path.len()) == Some(&b'\\')
 }
 
 /// Encode a DER X.509 certificate in the Windows serialized certificate store
@@ -705,5 +781,84 @@ mod tests {
         assert_eq!(&blob[8..12], &5_u32.to_le_bytes());
         assert_eq!(&blob[12..], der);
         assert_eq!(cert_sha1_thumbprint(der).len(), 40);
+    }
+
+    /// `REG_SZ` payload as the guest reads it back: UTF-16 with its NUL.
+    fn reg_sz_text(value: &RegistryValue) -> String {
+        let units: Vec<u16> = value
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_owned()
+    }
+
+    #[test]
+    fn drivers32_seeds_the_pinned_codec_table() {
+        let mut store = RegistryState::default();
+        // The guest reaches the subtree by opening the key...
+        store.ensure_virtual_subtree(DRIVERS32_KEY);
+        for (name, module) in DRIVERS32_VALUES {
+            let value = store
+                .get_value(DRIVERS32_KEY, name)
+                .unwrap_or_else(|| panic!("{name} seeded"));
+            assert_eq!(value.value_type, REG_SZ);
+            assert_eq!(reg_sz_text(value), *module);
+        }
+        assert_eq!(store.values_at(DRIVERS32_KEY).len(), DRIVERS32_VALUES.len());
+        assert!(store.has_key(DRIVERS32_KEY));
+    }
+
+    #[test]
+    fn drivers32_lookup_is_case_insensitive() {
+        let mut store = RegistryState::default();
+        // ...or by asking for one of its values directly, in any spelling.
+        store
+            .ensure_virtual_subtree(r"hklm\software\microsoft\windows nt\currentversion\drivers32");
+        let value = store
+            .get_value(
+                r"HKLM\SOFTWARE\MICROSOFT\Windows NT\CurrentVersion\DRIVERS32",
+                "MSACM.L3ACM",
+            )
+            .expect("case-insensitive Drivers32 lookup");
+        assert_eq!(reg_sz_text(value), "l3codeca.acm");
+        // Enumerating the values (what msacm32 does) sees the same table, in
+        // the order it was seeded.
+        let found: Vec<String> = store
+            .values_at(r"hklm\software\microsoft\windows nt\currentversion\drivers32")
+            .iter()
+            .map(|value| value.name.clone())
+            .collect();
+        let seeded: Vec<String> = DRIVERS32_VALUES
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        assert_eq!(found, seeded);
+        // A name outside the table is absent, not a panic.
+        assert!(store.get_value(DRIVERS32_KEY, "msacm.notacodec").is_none());
+    }
+
+    #[test]
+    fn drivers32_stays_out_of_the_hive() {
+        // Virtual values are host facts, so a bottle's `hive.dat` must not grow
+        // a Drivers32 row just because a guest read it.
+        let root = std::env::temp_dir().join("wie_registry_test_drivers32");
+        std::fs::remove_dir_all(&root).ok();
+        let mut store = RegistryState::default();
+        store.ensure_loaded(Some(&root));
+        store.ensure_virtual_subtree(DRIVERS32_KEY);
+        store.persist(Some(&root));
+        assert!(
+            !store.values.contains_key(DRIVERS32_KEY),
+            "seeded codecs are virtual, not persisted"
+        );
+        let reloaded = deserialize_hive(&std::fs::read(hive_file_path(&root)).expect("hive"))
+            .expect("hive decodes");
+        assert!(!reloaded.keys().any(|key| key.contains("Drivers32")));
+        std::fs::remove_dir_all(&root).ok();
     }
 }

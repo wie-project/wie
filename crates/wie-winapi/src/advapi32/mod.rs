@@ -1035,6 +1035,36 @@ fn handle_reg_query_info_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         .max()
         .unwrap_or(0);
 
+    // `lpcValues` and the two maximum lengths, so a caller that sizes its
+    // enumeration buffers from this call gets the seeded values too.
+    let (value_count, max_value_name_len, max_value_len) = registry_key_full_path(state, key)
+        .map(|path| {
+            let root = state.file_io.bottle_root.clone();
+            let store = state.registry();
+            store.ensure_loaded(root.as_deref());
+            store.ensure_virtual_subtree(&path);
+            let values = store.values_at(&path);
+            (
+                u32::try_from(values.len()).unwrap_or(u32::MAX),
+                values
+                    .iter()
+                    .map(|value| {
+                        u32::try_from(value.name.encode_utf16().count())
+                            .unwrap_or(u32::MAX)
+                            .saturating_add(1)
+                            .saturating_mul(2)
+                    })
+                    .max()
+                    .unwrap_or(0),
+                values
+                    .iter()
+                    .map(|value| u32::try_from(value.data.len()).unwrap_or(u32::MAX))
+                    .max()
+                    .unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0, 0));
+
     let lpcch_class = engine.read_r8().context("RegQueryInfoKey R8")?;
     if lpcch_class != 0 {
         write_guest_u32(engine, lpcch_class, 0)?;
@@ -1043,9 +1073,9 @@ fn handle_reg_query_info_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         (4, subkey_count),
         (5, max_subkey_len),
         (6, 0),
-        (7, 0),
-        (8, 0),
-        (9, 0),
+        (7, value_count),
+        (8, max_value_name_len),
+        (9, max_value_len),
         (10, 0),
     ];
     for (slot, val) in out_u32s {
@@ -1227,13 +1257,77 @@ fn handle_reg_enum_key_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Wi
     return_status(engine, ERROR_SUCCESS)
 }
 
-/// `LSTATUS RegEnumValueW(HKEY, DWORD, LPWSTR, LPDWORD, ...)` — no values stored.
+/// `LSTATUS RegEnumValueW(HKEY, DWORD dwIndex, LPWSTR lpValueName,
+/// LPDWORD lpcchValueName, LPDWORD lpReserved, LPDWORD lpType, LPBYTE lpData,
+/// LPDWORD lpcbData)`
+///
+/// Walks the key's values in the order the store holds them — persisted first,
+/// then virtual. Wine's `msacm32`/`msvfw32` build their codec and video-driver
+/// lists this way, so this is the call that turns a seeded
+/// `Drivers32` subtree ([`crate::registry`]) into registered drivers.
 fn handle_reg_enum_value(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _hkey = engine.read_rcx()?;
-    let _index = engine.read_rdx()?;
-    // No registry values are stored in the current model.
-    return_status(engine, ERROR_NO_MORE_ITEMS)
+    let state = &mut *ctx.state;
+    let hkey = engine.read_rcx()?;
+    let index = usize::try_from(engine.read_rdx()? & 0xffff_ffff).unwrap_or(usize::MAX);
+    let name_va = engine.read_r8()?;
+    let name_len_va = engine.read_r9()?;
+    let _reserved = arg(engine, 4).unwrap_or(0);
+    let type_va = arg(engine, 5).unwrap_or(0);
+    let data_va = arg(engine, 6).unwrap_or(0);
+    let cb_va = arg(engine, 7).unwrap_or(0);
+
+    let Some(path) = registry_key_full_path(state, hkey) else {
+        return return_status(engine, ERROR_INVALID_HANDLE);
+    };
+    // Copy what the call needs out of the store, so the engine borrow below is
+    // the only one live.
+    let (name, value_type, data) = {
+        let root = state.file_io.bottle_root.clone();
+        let store = state.registry();
+        store.ensure_loaded(root.as_deref());
+        store.ensure_virtual_subtree(&path);
+        let Some(value) = store.values_at(&path).get(index).copied() else {
+            return return_status(engine, ERROR_NO_MORE_ITEMS);
+        };
+        (value.name.clone(), value.value_type, value.data.clone())
+    };
+
+    if name_va != 0 && name_len_va != 0 {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let required = u32::try_from(units.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let capacity = read_u32(engine, name_len_va)?;
+        if capacity < required {
+            write_guest_u32(engine, name_len_va, required)?;
+            return return_status(engine, ERROR_MORE_DATA);
+        }
+        let mut bytes = Vec::with_capacity(units.len().saturating_mul(2).saturating_add(2));
+        for unit in &units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        engine.mem_write(name_va, &bytes)?;
+        write_guest_u32(engine, name_len_va, required.saturating_sub(1))?;
+    }
+    if type_va != 0 {
+        write_guest_u32(engine, type_va, value_type)?;
+    }
+    if cb_va != 0 {
+        let required = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let capacity = read_u32(engine, cb_va)?;
+        if data_va == 0 || capacity < required {
+            write_guest_u32(engine, cb_va, required)?;
+            if data_va != 0 {
+                return return_status(engine, ERROR_MORE_DATA);
+            }
+        } else {
+            engine.mem_write(data_va, &data)?;
+            write_guest_u32(engine, cb_va, required)?;
+        }
+    }
+    return_status(engine, ERROR_SUCCESS)
 }
 
 /// Look up an existing registry key handle; `None` when the key is absent.
@@ -1251,8 +1345,11 @@ fn find_registry_key(state: &WinApiState, parent: u64, subkey: &str) -> Option<u
 /// Resolve a registry key, creating it when absent only if `allow_create` is set.
 ///
 /// Only `RegCreateKeyEx*` may materialize a key: `RegOpenKeyEx*` and the
-/// legacy `RegOpenKey*` must report the key as missing instead. Returns
-/// `Ok(None)` when the key is absent and creation is not permitted; the
+/// legacy `RegOpenKey*` must report a key the store does not know as missing
+/// instead. A key that *is* in the store — seeded (`Drivers32`, the system
+/// certificate stores) or written in an earlier session — opens without
+/// creating anything, which is how a guest reaches a key it never wrote.
+/// Returns `Ok(None)` when the key is absent and creation is not permitted; the
 /// disposition follows the real REG_CREATED_NEW_KEY / REG_OPENED_EXISTING_KEY
 /// constants otherwise.
 pub(crate) fn open_or_create_registry_key(
@@ -1265,10 +1362,39 @@ pub(crate) fn open_or_create_registry_key(
         return Ok(Some((handle, REG_OPENED_EXISTING_KEY)));
     }
 
-    if !allow_create {
+    let exists = store_has_key(state, parent, &subkey);
+    if !allow_create && !exists {
         return Ok(None);
     }
 
+    let disposition = if exists {
+        REG_OPENED_EXISTING_KEY
+    } else {
+        REG_CREATED_NEW_KEY
+    };
+    let handle = push_registry_key(state, parent, subkey)?;
+    Ok(Some((handle, disposition)))
+}
+
+/// Whether the store holds the key `parent` + `subkey` names.
+fn store_has_key(state: &mut WinApiState, parent: u64, subkey: &str) -> bool {
+    let Some(parent_path) = registry_key_full_path(state, parent) else {
+        return false;
+    };
+    let path = if subkey.is_empty() {
+        parent_path
+    } else {
+        format!("{parent_path}\\{subkey}")
+    };
+    let root = state.file_io.bottle_root.clone();
+    let store = state.registry();
+    store.ensure_loaded(root.as_deref());
+    store.ensure_virtual_subtree(&path);
+    store.has_key(&path)
+}
+
+/// Record a new open key handle for `parent` + `subkey`.
+fn push_registry_key(state: &mut WinApiState, parent: u64, subkey: String) -> Result<u64> {
     let handle = state.process.next_registry_key_handle.as_u64();
     state.process.next_registry_key_handle = crate::RegistryKeyHandle::from(
         state
@@ -1285,7 +1411,7 @@ pub(crate) fn open_or_create_registry_key(
         subkey,
     });
 
-    Ok(Some((handle, REG_CREATED_NEW_KEY)))
+    Ok(handle)
 }
 
 fn return_status(engine: &mut dyn wie_cpu::CpuEngine, status: u64) -> Result<WinApiHandlerResult> {
