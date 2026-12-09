@@ -49,14 +49,18 @@ impl Operand {
     /// its two indices are read separately rather than through
     /// [`Self::register`].
     pub(super) fn immediate_index(&self, dimension: usize) -> Option<u32> {
-        let index = if dimension == 0 {
+        match self.index(dimension) {
+            Some(Index::Immediate(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Index `dimension`, immediate or relative.
+    fn index(&self, dimension: usize) -> Option<&Index> {
+        if dimension == 0 {
             Some(&self.index0)
         } else {
             self.index1.as_ref()
-        };
-        match index {
-            Some(Index::Immediate(value)) => Some(*value),
-            _ => None,
         }
     }
 }
@@ -211,6 +215,22 @@ impl Tokenizer {
                     .ok_or_else(|| unsupported("a relative geometry-shader input register"))?;
                 IrExpr::Input { register, vertex }
             }
+            // The hull and domain register files. A control point register is
+            // two-dimensional (`vicp[control point][register]`) and either index
+            // may be computed, so the control point enters the IR as an
+            // expression rather than a literal.
+            register::INPUT_CONTROL_POINT | register::INPUT
+                if operand.index1.is_some() && self.module.stage != ShaderStage::Geometry =>
+            {
+                let vertex = self.index_value(operand.index(0))?;
+                let register = operand
+                    .immediate_index(1)
+                    .ok_or_else(|| unsupported("a relative control point register"))?;
+                IrExpr::InputControlPoint {
+                    vertex: Box::new(vertex),
+                    register,
+                }
+            }
             register::INPUT => IrExpr::Input {
                 register: register.unwrap_or(0),
                 vertex: 0,
@@ -266,6 +286,25 @@ impl Tokenizer {
                     space: ThreadSpace::FlattenedThreadIdInGroup,
                 }
             }
+            register::OUTPUT_CONTROL_POINT => {
+                let vertex = self.index_value(operand.index(0))?;
+                let register = operand
+                    .immediate_index(1)
+                    .ok_or_else(|| unsupported("a relative output control point register"))?;
+                IrExpr::OutputControlPoint {
+                    vertex: Box::new(vertex),
+                    register,
+                }
+            }
+            register::INPUT_PATCH_CONSTANT => IrExpr::PatchConstant {
+                register: operand
+                    .immediate_index(0)
+                    .ok_or_else(|| unsupported("a relative patch constant"))?,
+            },
+            register::INPUT_DOMAIN_POINT => IrExpr::DomainPoint,
+            register::OUTPUT_CONTROL_POINT_ID => IrExpr::ControlPointId,
+            register::INPUT_FORK_INSTANCE_ID => IrExpr::PhaseInstance { fork: true },
+            register::INPUT_JOIN_INSTANCE_ID => IrExpr::PhaseInstance { fork: false },
             register::IMMEDIATE_CONSTANT_BUFFER => {
                 return Err(unsupported("`icb` operands"));
             }
@@ -276,6 +315,16 @@ impl Tokenizer {
             }
         };
         Ok(swizzle(value, operand.swizzle))
+    }
+
+    /// One register index as an integer expression: its literal value, or the
+    /// computed one a relative index carries.
+    pub(super) fn index_value(&mut self, index: Option<&Index>) -> Result<IrExpr, ShaderError> {
+        match index {
+            Some(Index::Immediate(value)) => Ok(IrExpr::Uint([*value; LANES])),
+            Some(Index::Relative { offset, base }) => self.relative_index(base, *offset),
+            None => Err(super::malformed("a register operand without its index")),
+        }
     }
 
     /// `base.x + offset`, as an integer index expression.
@@ -326,6 +375,18 @@ impl Tokenizer {
             register::TEMP => {
                 self.module.temps = self.module.temps.max(register.saturating_add(1));
                 Some(Dest::Temp(register))
+            }
+            // `o[r0.y + 0]`: a patch-constant phase that computes which factor
+            // it writes. The relative index carries the register offset, so the
+            // base stays zero.
+            register::OUTPUT if !matches!(operand.index(0), Some(Index::Immediate(_))) => {
+                Some(Dest::OutputIndexed {
+                    base: 0,
+                    index: Box::new(self.index_value(operand.index(0))?),
+                })
+            }
+            register::OUTPUT_CONTROL_POINT => {
+                return Err(unsupported("`vocp[...]` as a destination"));
             }
             register::OUTPUT | register::OUTPUT_DEPTH => Some(Dest::Output(register)),
             register::NULL => None,

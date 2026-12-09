@@ -39,9 +39,9 @@ use super::render::Renderer;
 /// Context stages the binding arrays are indexed by (`VS`, `PS`, `CS`).
 ///
 /// D3D11 has six programmable stages. The geometry stage has its own array
-/// ([`GeometryBindings`]) because the pre-pass that lowers a geometry shader
-/// binds it to a *different* pipeline than the draw's vertex stage; hull and
-/// domain keep their slots in the three arrays until tessellation is modelled.
+/// ([`StageBindings`]) because the pre-pass that lowers a geometry, hull or
+/// domain shader binds it to a *different* pipeline than the draw's vertex
+/// stage.
 pub(crate) const STAGES: usize = 3;
 
 /// What kind of resource an `ID3D11Resource`-derived object is.
@@ -317,6 +317,13 @@ pub(crate) enum ShaderKind {
 }
 
 impl ShaderKind {
+    /// Whether this stage is emulated by a compute pre-pass rather than run by
+    /// Metal directly, and therefore kept as a decoded module until a draw knows
+    /// every stage it pairs with.
+    pub(crate) const fn is_prepass(self) -> bool {
+        matches!(self, Self::Geometry | Self::Hull | Self::Domain)
+    }
+
     /// The [`crate::gpu::shader::ShaderStage`] this object translates as.
     pub(crate) const fn stage(self) -> crate::gpu::shader::ShaderStage {
         match self {
@@ -337,14 +344,15 @@ pub(crate) struct ShaderRecord {
     /// is logged once at creation and makes every draw using this shader a
     /// no-op rather than a wrong picture.
     pub(crate) program: Option<crate::gpu::shader::TranslatedShader>,
-    /// A geometry shader's decoded module, which is `None` for every other
-    /// stage and for a geometry shader the pre-pass cannot lower.
+    /// A geometry, hull or domain shader's decoded module, which is `None` for
+    /// the stages Metal can run directly and for a pre-pass stage the front end
+    /// cannot lower.
     ///
-    /// Kept undecoded-into-Metal because a geometry shader cannot be lowered on
-    /// its own: the pre-pass needs the vertex shader it pairs with, so the
-    /// translation happens where both are known
-    /// ([`crate::gpu::shader::geometry`]).
-    pub(crate) geometry: Option<std::sync::Arc<crate::gpu::shader::ir::ShaderModule>>,
+    /// Kept undecoded-into-Metal because these stages cannot be lowered on their
+    /// own: the pre-pass needs the stages they pair with, so the translation
+    /// happens where they are all known
+    /// ([`crate::gpu::shader::geometry`], [`crate::gpu::shader::hull`]).
+    pub(crate) module: Option<std::sync::Arc<crate::gpu::shader::ir::ShaderModule>>,
     /// The kernel's threadgroup size for a compute shader (`numthreads`).
     pub(crate) threads_per_group: Option<(u32, u32, u32)>,
 }
@@ -587,14 +595,14 @@ pub(crate) struct Scissor {
     pub(crate) bottom: i32,
 }
 
-/// What the geometry stage has bound.
+/// What one pre-pass stage has bound.
 ///
-/// Separate from the three staged arrays because the stage is not part of the
-/// draw's pipeline: the pre-pass runs it as a compute kernel of its own, bound
-/// from these slots.
+/// Separate from the three staged arrays because these stages are not part of
+/// the draw's pipeline: the pre-pass runs each as a compute kernel of its own,
+/// bound from these slots.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct GeometryBindings {
-    /// `GSSetShader`'s object, when one is bound.
+pub(crate) struct StageBindings {
+    /// The `*SetShader` object, when one is bound.
     pub(crate) shader: Option<u64>,
     /// `GSSetConstantBuffers`, slot-indexed.
     pub(crate) constant_buffers: Vec<u64>,
@@ -624,7 +632,11 @@ pub(crate) struct Bindings {
     /// The vertex / pixel / compute shader objects.
     pub(crate) shaders: [Option<u64>; STAGES],
     /// The geometry stage's bound state.
-    pub(crate) geometry: GeometryBindings,
+    pub(crate) geometry: StageBindings,
+    /// The hull stage's bound state.
+    pub(crate) hull: StageBindings,
+    /// The domain stage's bound state.
+    pub(crate) domain: StageBindings,
     /// Constant buffers per stage, slot-indexed.
     pub(crate) constant_buffers: [Vec<u64>; STAGES],
     /// Shader resource views per stage, slot-indexed.
@@ -658,7 +670,9 @@ impl Default for Bindings {
             vertex_buffers: Vec::new(),
             index_buffer: None,
             shaders: [None; STAGES],
-            geometry: GeometryBindings::default(),
+            geometry: StageBindings::default(),
+            hull: StageBindings::default(),
+            domain: StageBindings::default(),
             constant_buffers: std::array::from_fn(|_| Vec::new()),
             shader_resources: std::array::from_fn(|_| Vec::new()),
             samplers: std::array::from_fn(|_| Vec::new()),

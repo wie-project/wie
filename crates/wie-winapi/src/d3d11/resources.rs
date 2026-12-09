@@ -454,11 +454,11 @@ pub(super) fn create_shader(
     let mut bytes = vec![0_u8; length];
     read_bytes(&mut *ctx.engine, bytecode, &mut bytes)?;
     let options = TranslateOptions::default();
-    // A geometry shader is the one stage that cannot be translated on its own:
-    // the pre-pass that emulates it needs the vertex shader it pairs with, so
-    // the module is kept decoded and lowered where both are bound.
-    let (program, geometry, threads_per_group) = if kind == ShaderKind::Geometry {
-        geometry_module(&bytes)
+    // A geometry, hull or domain shader cannot be translated on its own: the
+    // pre-pass that emulates it needs the stages it pairs with, so the module is
+    // kept decoded and lowered where they are all bound.
+    let (program, module, threads_per_group) = if kind.is_prepass() {
+        prepass_module(&bytes, kind)
     } else {
         match translate_shader_to_msl(&bytes, &options) {
             Ok(program) => {
@@ -491,7 +491,7 @@ pub(super) fn create_shader(
         object,
         ShaderRecord {
             program,
-            geometry,
+            module,
             threads_per_group,
         },
     );
@@ -499,31 +499,38 @@ pub(super) fn create_shader(
     ctx.finish(S_OK)
 }
 
-/// What creating a shader records: its Metal program, the module a geometry
-/// pre-pass needs, and a compute kernel's threadgroup size.
+/// What creating a shader records: its Metal program, the module a pre-pass
+/// needs, and a compute kernel's threadgroup size.
 type ShaderOutput = (
     Option<crate::gpu::shader::TranslatedShader>,
     Option<std::sync::Arc<crate::gpu::shader::ir::ShaderModule>>,
     Option<(u32, u32, u32)>,
 );
 
-/// A geometry shader's decoded module, for the pre-pass to lower at draw time.
+/// A pre-pass stage's decoded module, for the pre-pass to lower at draw time.
 ///
-/// `None` — with a `WARN` naming the reason — for a shader whose primitive
-/// streams the pre-pass cannot emulate: a module that never declares
-/// `dcl_inputprimitive`/`dcl_outputtopology`, or one with a second output
-/// stream (`emit_stream 1+`, `dcl_stream`), which the tokenizer refuses as an
-/// unknown opcode. A draw that binds a `None` shader is a no-op rather than an
-/// un-expanded draw, which would paint the *wrong* picture instead of none.
-fn geometry_module(bytecode: &[u8]) -> ShaderOutput {
-    let module = decode_module(bytecode).filter(|module| module.geometry.is_some());
+/// `None` — with a `WARN` naming the reason — for a shader whose declarations
+/// the pre-pass cannot emulate: a geometry module that never declares
+/// `dcl_inputprimitive`/`dcl_outputtopology` (or that has a second output
+/// stream, `emit_stream 1+`/`dcl_stream`, which the tokenizer refuses as an
+/// unknown opcode), a hull module without `hs_decls`, or a domain module without
+/// `dcl_tessellator_domain`. A draw that binds a `None` shader is a no-op rather
+/// than an un-expanded draw, which would paint the *wrong* picture instead of
+/// none.
+fn prepass_module(bytecode: &[u8], kind: ShaderKind) -> ShaderOutput {
+    let module = decode_module(bytecode).filter(|module| match kind {
+        ShaderKind::Geometry => module.geometry.is_some(),
+        ShaderKind::Hull => module.hull.is_some(),
+        ShaderKind::Domain => module.domain.is_some(),
+        ShaderKind::Vertex | ShaderKind::Pixel | ShaderKind::Compute => false,
+    });
     match module {
         Some(module) => (None, Some(std::sync::Arc::new(module)), None),
         None => {
             tracing::warn!(
                 target: "wiegui",
-                stage = "geometry",
-                "D3D11 geometry shader not lowered: draws that bind it are no-ops"
+                stage = kind.stage().name(),
+                "D3D11 shader not lowered: draws that bind it are no-ops"
             );
             (None, None, None)
         }

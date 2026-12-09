@@ -246,6 +246,18 @@ impl<'a> Builder<'a> {
             } => self.info(*resource, *kind, *integer),
             IrExpr::ThreadId { space } => self.thread_id(*space),
             IrExpr::BufferRead { register, word } => self.buffer_read(*register, word),
+            // A hull shader's register files only exist inside the tessellation
+            // pre-pass, which rewrites them into buffer reads before this
+            // lowering runs (`crate::gpu::shader::hull`).
+            IrExpr::InputControlPoint { .. }
+            | IrExpr::OutputControlPoint { .. }
+            | IrExpr::PatchConstant { .. }
+            | IrExpr::DomainPoint
+            | IrExpr::ControlPointId
+            | IrExpr::PhaseInstance { .. } => Err(ShaderError::Unsupported {
+                what: "a hull or domain register file outside the tessellation pre-pass"
+                    .to_string(),
+            }),
             // A double operation is a call, and a call is a statement: it is
             // lowered where the block exists, in `Builder::statement`.
             IrExpr::Double { op, .. } => Err(ShaderError::Lowering {

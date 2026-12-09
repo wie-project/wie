@@ -40,7 +40,8 @@
 use std::fmt::Write as _;
 
 use super::ir::{
-    ConstantBuffer, LANES, Sampler, ShaderModule, Texture, TextureShape, Uav, UavKind,
+    ConstantBuffer, LANES, PatchConstant, Sampler, ShaderModule, Texture, TextureShape, Uav,
+    UavKind,
 };
 use super::{BuiltinSlot, ShaderError, ShaderStage, SignatureParam, SignatureSlot};
 
@@ -58,6 +59,7 @@ const CHUNK_ISGN: &[u8; 4] = b"ISGN";
 const CHUNK_ISG1: &[u8; 4] = b"ISG1";
 const CHUNK_OSGN: &[u8; 4] = b"OSGN";
 const CHUNK_OSG1: &[u8; 4] = b"OSG1";
+const CHUNK_PCSG: &[u8; 4] = b"PCSG";
 const CHUNK_RDEF: &[u8; 4] = b"RDEF";
 const CHUNK_RD11: &[u8; 4] = b"RD11";
 const CHUNK_DXIL: &[u8; 4] = b"DXIL";
@@ -118,6 +120,11 @@ impl<'a> Container<'a> {
         self.chunk(CHUNK_OSG1)
             .map(|chunk| (chunk, true))
             .or_else(|| self.chunk(CHUNK_OSGN).map(|chunk| (chunk, false)))
+    }
+
+    /// A hull shader's patch-constant signature.
+    fn patch_constant_signature(&self) -> Option<&'a [u8]> {
+        self.chunk(CHUNK_PCSG)
     }
 
     /// The resource definitions, `RD11` or `RDEF`.
@@ -225,6 +232,15 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<ShaderModule, ShaderError> {
     if !declaration.outputs.is_empty() {
         module.outputs = declaration.outputs;
     }
+    // The patch-constant system values are the one thing the instruction stream
+    // and the signature must agree on: a `dcl_output_siv` is where the shader
+    // states them, and a container that lost its code declarations still has
+    // them in `PCSG`.
+    if module.patch_constants.is_empty()
+        && let Some(payload) = container.patch_constant_signature()
+    {
+        module.patch_constants = decode_patch_constants(payload)?;
+    }
     Ok(module)
 }
 
@@ -328,6 +344,35 @@ fn decode_signature(payload: &[u8], sm5: bool) -> Result<Vec<SignatureParam>, Sh
         });
     }
     Ok(params)
+}
+
+/// Decode a `PCSG` chunk into patch-constant entries.
+///
+/// The element layout is the SM 5 signature element's (24 bytes, as in `ISGN`),
+/// and only two fields matter: the register the value lands in and the
+/// `D3D_NAME` system value beside it.
+fn decode_patch_constants(payload: &[u8]) -> Result<Vec<PatchConstant>, ShaderError> {
+    let count =
+        u32_at(payload, 0).ok_or_else(|| malformed("patch-constant signature truncated"))?;
+    let mut entries = Vec::new();
+    for index in 0..count as usize {
+        let header = 8;
+        let base = header + index * 24;
+        let element = payload
+            .get(base..base + 24)
+            .ok_or_else(|| malformed("patch-constant element outside the chunk"))?;
+        let system_value = u32_at(element, 8).unwrap_or(0);
+        let register = u32_at(element, 16).unwrap_or(0);
+        let semantic_index = u32_at(element, 4).unwrap_or(0);
+        let mask = element.get(20).copied().unwrap_or(0x1);
+        entries.push(PatchConstant {
+            register,
+            index: semantic_index,
+            system_value,
+            mask: mask.max(1),
+        });
+    }
+    Ok(entries)
 }
 
 /// How many lanes a write mask covers.

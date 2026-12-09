@@ -60,7 +60,7 @@ use super::formats::{
 };
 use super::render::{Renderer, stage_function};
 use super::state::{Bindings, D3d11State, DrawArgs, InputElement, StateDesc};
-use crate::gpu::shader::geometry::{self, GeometryPlan};
+use crate::gpu::shader::geometry;
 use crate::gpu::shader::ir::ShaderModule;
 use crate::gpu::shader::{TranslateOptions, TranslatedShader};
 use crate::gpu::{GpuDevice, RenderTarget, stats};
@@ -114,6 +114,19 @@ impl std::fmt::Debug for GeometryDraw {
     }
 }
 
+/// The attachment and state facts Metal bakes into a draw pipeline.
+pub(super) struct PipelineFacts {
+    /// `DXGI_FORMAT` of colour attachment 0.
+    pub(super) color_format: u32,
+    /// `DXGI_FORMAT` of the depth attachment (`0` when none is bound).
+    pub(super) depth_format: u32,
+    pub(super) blend: super::state::BlendDesc,
+    pub(super) depth_stencil: super::state::DepthStencilDesc,
+    pub(super) rasterizer: super::state::RasterizerDesc,
+    /// MSAA sample count.
+    pub(super) sample_count: u32,
+}
+
 /// The row counts a draw's buffers and pipeline are built from.
 #[derive(Debug, Clone, Copy)]
 struct Facts {
@@ -129,14 +142,14 @@ struct Facts {
 ///
 /// Four buffers of this size are 16 MiB each. A draw that needs more is refused
 /// by name rather than silently truncated.
-const MAX_PREPASS_WORDS: u32 = 1 << 22;
+pub(super) const MAX_PREPASS_WORDS: u32 = 1 << 22;
 
 /// The smallest pre-pass buffer, so a one-point draw does not compile a kernel
 /// for an eight-word array.
-const MIN_PREPASS_WORDS: u32 = 1 << 10;
+pub(super) const MIN_PREPASS_WORDS: u32 = 1 << 10;
 
 /// The vertex buffer slot the pass-through stage reads its rows from.
-const ROW_BUFFER_SLOT: u32 = 0;
+pub(super) const ROW_BUFFER_SLOT: u32 = 0;
 
 impl Renderer {
     /// The pre-pass for one draw, or `None` when the draw must draw nothing.
@@ -158,7 +171,7 @@ impl Renderer {
         };
         let Some(geometry_module) = state
             .shader(geometry_shader)
-            .and_then(|record| record.geometry.clone())
+            .and_then(|record| record.module.clone())
         else {
             self.refuse_once(
                 "geometry-module",
@@ -254,8 +267,22 @@ impl Renderer {
         }
 
         let bytes = usize::try_from(words).unwrap_or(0).saturating_mul(4);
-        let Some(input) = self.assemble_input_rows(key, bindings, args, vertex_count, bytes, state)
-        else {
+        let plan = self.geometry_plans.get(&key)?;
+        let input_rows = usize::try_from(plan.vertex_rows).ok()?;
+        let inputs: Vec<(u32, &str, u32)> = plan
+            .vertex_inputs
+            .iter()
+            .map(|(register, semantic, index)| (*register, semantic.as_str(), *index))
+            .collect();
+        let Some(input) = self.assemble_input_rows(
+            bindings,
+            args,
+            vertex_count,
+            input_rows,
+            &inputs,
+            bytes,
+            state,
+        ) else {
             self.refuse_once(
                 "geometry-inputs",
                 "a geometry draw whose vertex elements WIE cannot decode",
@@ -483,6 +510,51 @@ impl Renderer {
         }
     }
 
+    /// The attachment and state facts Metal bakes into every draw pipeline.
+    ///
+    /// Shared with the tessellation pre-pass: a pass-through draw resolves the
+    /// same way whichever stage produced its rows.
+    pub(super) fn pipeline_facts(
+        &self,
+        bindings: &Bindings,
+        state: &D3d11State,
+    ) -> Option<PipelineFacts> {
+        let view = *bindings.render_targets.first()?;
+        Some(PipelineFacts {
+            color_format: self.attachment_format(view, state)?,
+            depth_format: bindings
+                .depth_stencil
+                .and_then(|view| state.view(view))
+                .map(|view| view.format)
+                .unwrap_or(0),
+            blend: bindings
+                .blend_state
+                .and_then(|object| state.state(object))
+                .and_then(|desc| match desc {
+                    StateDesc::Blend(desc) => Some(*desc),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            depth_stencil: bindings
+                .depth_stencil_state
+                .and_then(|object| state.state(object))
+                .and_then(|desc| match desc {
+                    StateDesc::DepthStencil(desc) => Some(*desc),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            rasterizer: bindings
+                .rasterizer_state
+                .and_then(|object| state.state(object))
+                .and_then(|desc| match desc {
+                    StateDesc::Rasterizer(desc) => Some(*desc),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            sample_count: self.attachment_samples(view, state),
+        })
+    }
+
     /// The pipeline key the pass-through draw resolves to.
     fn geometry_render_key(
         &self,
@@ -492,37 +564,7 @@ impl Renderer {
         pixel_shader: u64,
         state: &D3d11State,
     ) -> Option<PipelineKey> {
-        let view = *bindings.render_targets.first()?;
-        let color_format = self.attachment_format(view, state)?;
-        let depth_format = bindings
-            .depth_stencil
-            .and_then(|view| state.view(view))
-            .map(|view| view.format)
-            .unwrap_or(0);
-        let blend = bindings
-            .blend_state
-            .and_then(|object| state.state(object))
-            .and_then(|desc| match desc {
-                StateDesc::Blend(desc) => Some(*desc),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let depth_stencil = bindings
-            .depth_stencil_state
-            .and_then(|object| state.state(object))
-            .and_then(|desc| match desc {
-                StateDesc::DepthStencil(desc) => Some(*desc),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let rasterizer = bindings
-            .rasterizer_state
-            .and_then(|object| state.state(object))
-            .and_then(|desc| match desc {
-                StateDesc::Rasterizer(desc) => Some(*desc),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let attachments = self.pipeline_facts(bindings, state)?;
         Some(PipelineKey {
             // The geometry shader object stands in for the vertex shader: the
             // pass-through stage is not the guest's vertex shader, so two draws
@@ -531,15 +573,15 @@ impl Renderer {
             vertex_shader: key.geometry_shader,
             pixel_shader,
             input_layout: 0,
-            color_format,
-            depth_format,
-            blend,
-            depth_stencil,
-            rasterizer,
+            color_format: attachments.color_format,
+            depth_format: attachments.depth_format,
+            blend: attachments.blend,
+            depth_stencil: attachments.depth_stencil,
+            rasterizer: attachments.rasterizer,
             // The emitted primitive is a *list* whatever the input topology was:
             // the kernel does the strip-to-list conversion.
             topology: topology_class(facts.output_topology),
-            sample_count: self.attachment_samples(view, state),
+            sample_count: attachments.sample_count,
             strides: vec![(ROW_BUFFER_SLOT, facts.output_rows.saturating_mul(16))],
         })
     }
@@ -572,7 +614,14 @@ impl Renderer {
                 );
                 return false;
             };
-            compile_pass_through(self.device.as_ref(), plan, pixel_program, render, format)
+            compile_pass_through(
+                self.device.as_ref(),
+                &plan.passthrough,
+                plan.output_rows,
+                pixel_program,
+                render,
+                format,
+            )
         };
         match built {
             Ok(pipeline) => {
@@ -588,7 +637,7 @@ impl Renderer {
     }
 
     /// Bind one kernel's constant buffers, textures and samplers.
-    fn bind_kernel_stage(
+    pub(super) fn bind_kernel_stage(
         &self,
         encoder: &mut ComputeEncoder<'_>,
         constants: &[u64],
@@ -674,25 +723,23 @@ impl Renderer {
     /// the unused components of an element set to D3D's defaults (`0,0,0,1`). A
     /// register the shader declares but no element supplies stays at those
     /// defaults, which is what a D3D vertex shader would have read.
-    fn assemble_input_rows(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments name the draw stream, layout, and row buffer"
+    )]
+    pub(super) fn assemble_input_rows(
         &self,
-        key: GeometryKey,
         bindings: &Bindings,
         args: DrawArgs,
         vertex_count: u32,
+        rows: usize,
+        inputs: &[(u32, &str, u32)],
         bytes: usize,
         state: &D3d11State,
     ) -> Option<Buffer> {
-        let plan = self.geometry_plans.get(&key)?;
-        let rows = usize::try_from(plan.vertex_rows).ok()?;
         let elements = state
             .input_layout(bindings.input_layout.unwrap_or(0))
             .unwrap_or(&[]);
-        let inputs: Vec<(u32, &str, u32)> = plan
-            .vertex_inputs
-            .iter()
-            .map(|(register, semantic, index)| (*register, semantic.as_str(), *index))
-            .collect();
 
         let mut out = vec![0_u8; bytes];
         for position in 0..usize::try_from(vertex_count).unwrap_or(0) {
@@ -712,7 +759,7 @@ impl Renderer {
             let Some(vertex) = vertex else {
                 continue;
             };
-            for (register, semantic, semantic_index) in &inputs {
+            for (register, semantic, semantic_index) in inputs {
                 let Some(element) = elements
                     .iter()
                     .find(|element| {
@@ -817,17 +864,17 @@ impl Renderer {
 }
 
 /// Reinterpret a three-element threadgroup size as the tuple Metal takes.
-fn tuple(size: [u32; 3]) -> (u32, u32, u32) {
+pub(super) fn tuple(size: [u32; 3]) -> (u32, u32, u32) {
     (size[0], size[1], size[2])
 }
 
 /// The threadgroup count that covers `count` invocations.
-fn groups(count: u32, size: [u32; 3]) -> (u32, u32, u32) {
+pub(super) fn groups(count: u32, size: [u32; 3]) -> (u32, u32, u32) {
     (count.div_ceil(size[0].max(1)), 1, 1)
 }
 
 /// Compile one pre-pass kernel.
-fn compile_kernel(
+pub(super) fn compile_kernel(
     device: &GpuDevice,
     program: &TranslatedShader,
 ) -> Result<ComputePipeline, String> {
@@ -841,17 +888,21 @@ fn compile_kernel(
     ComputePipeline::new(device.device(), &function).map_err(|error| format!("pipeline: {error}"))
 }
 
-/// Compile the pass-through vertex stage and the bound pixel shader together.
-fn compile_pass_through(
+/// Compile a pass-through vertex stage and the bound pixel shader together.
+///
+/// Shared with the tessellation pre-pass: both end in a draw whose vertices are
+/// rows of a buffer, so neither the stage nor the descriptor is geometry-specific.
+pub(super) fn compile_pass_through(
     device: &GpuDevice,
-    plan: &GeometryPlan,
+    passthrough: &TranslatedShader,
+    rows: u32,
     pixel: &TranslatedShader,
     render: &PipelineKey,
     format: safe_metal::texture::PixelFormat,
 ) -> Result<RenderPipelineState, String> {
     let library = Library::from_source(
         device.device(),
-        &plan.passthrough.msl_source,
+        &passthrough.msl_source,
         &CompileOptions::default(),
     )
     .map_err(|error| format!("pass-through compile: {error}"))?;
@@ -864,7 +915,7 @@ fn compile_pass_through(
     .map_err(|error| format!("pixel shader compile: {error}"))?;
     let fragment = stage_function(&pixel_library, FunctionKind::Fragment)?;
     let mut descriptor = render_pipeline_descriptor(vertex, fragment, render);
-    if let Some(vertex_descriptor) = pass_through_descriptor(plan) {
+    if let Some(vertex_descriptor) = pass_through_descriptor(rows, &passthrough.inputs) {
         descriptor = descriptor.with_vertex_descriptor(vertex_descriptor);
     }
     descriptor = descriptor.with_color_attachment(0, blend_attachment(render.blend, format));
@@ -876,11 +927,14 @@ fn compile_pass_through(
 ///
 /// One attribute per row, at `offset = row * 16` in a buffer whose stride is the
 /// row count times 16, so `[[attribute(n)]]` is the `n`th output register.
-fn pass_through_descriptor(plan: &GeometryPlan) -> Option<VertexDescriptor> {
-    let stride = u64::from(plan.output_rows).checked_mul(16)?;
+pub(super) fn pass_through_descriptor(
+    rows: u32,
+    inputs: &[crate::gpu::shader::SignatureParam],
+) -> Option<VertexDescriptor> {
+    let stride = u64::from(rows).checked_mul(16)?;
     let mut descriptor = VertexDescriptor::new()
         .with_layout(VertexBufferLayout::new(u64::from(ROW_BUFFER_SLOT), stride));
-    for (row, input) in plan.passthrough.inputs.iter().enumerate() {
+    for (row, input) in inputs.iter().enumerate() {
         let format = match input.components {
             1 => VertexFormat::Float1,
             2 => VertexFormat::Float2,
@@ -899,7 +953,7 @@ fn pass_through_descriptor(plan: &GeometryPlan) -> Option<VertexDescriptor> {
 }
 
 /// A buffer of `bytes` zero bytes.
-fn zeroed(device: &GpuDevice, bytes: usize) -> Option<Buffer> {
+pub(super) fn zeroed(device: &GpuDevice, bytes: usize) -> Option<Buffer> {
     let zeros = vec![0_u8; bytes];
     Buffer::with_data(device.device(), &zeros, BufferStorage::Shared).ok()
 }
@@ -927,7 +981,7 @@ fn prepass_words(
 }
 
 /// The highest register a signature declares, plus one, or `1` for an empty one.
-fn highest_register(params: &[crate::gpu::shader::SignatureParam]) -> u32 {
+pub(super) fn highest_register(params: &[crate::gpu::shader::SignatureParam]) -> u32 {
     params
         .iter()
         .map(|param| param.register)

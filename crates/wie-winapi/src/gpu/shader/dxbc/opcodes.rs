@@ -92,6 +92,8 @@ pub(super) const OP_XOR: u32 = 87;
 pub(super) const OP_DCL_RESOURCE: u32 = 88;
 pub(super) const OP_DCL_CONSTANT_BUFFER: u32 = 89;
 pub(super) const OP_DCL_SAMPLER: u32 = 90;
+/// `dcl_indexrange`: the range a relative-indexed register may reach.
+pub(super) const OP_DCL_INDEX_RANGE: u32 = 91;
 pub(super) const OP_DCL_GS_OUTPUT_TOPOLOGY: u32 = 92;
 pub(super) const OP_DCL_GS_INPUT_PRIMITIVE: u32 = 93;
 pub(super) const OP_DCL_MAX_OUTPUT_VERTEX_COUNT: u32 = 94;
@@ -105,6 +107,23 @@ pub(super) const OP_DCL_OUTPUT: u32 = 101;
 pub(super) const OP_DCL_OUTPUT_SGV: u32 = 102;
 pub(super) const OP_DCL_OUTPUT_SIV: u32 = 103;
 pub(super) const OP_DCL_TEMPS: u32 = 104;
+// Hull shader structure: `dcl_tessellator_*` declarations inside `hs_decls`,
+// then one body per phase. The numbering continues the opcode table after the
+// DX10.1 range (`HS_DECLS` is 113, `HS_CONTROL_POINT_PHASE` 114,
+// `HS_FORK_PHASE` 115, `HS_JOIN_PHASE` 116), and the tessellation declarations
+// after the function-table ones (`DCL_INPUT_CONTROL_POINT_COUNT` is 147).
+pub(super) const OP_HS_DECLS: u32 = 113;
+pub(super) const OP_HS_CONTROL_POINT_PHASE: u32 = 114;
+pub(super) const OP_HS_FORK_PHASE: u32 = 115;
+pub(super) const OP_HS_JOIN_PHASE: u32 = 116;
+pub(super) const OP_DCL_INPUT_CONTROL_POINT_COUNT: u32 = 147;
+pub(super) const OP_DCL_OUTPUT_CONTROL_POINT_COUNT: u32 = 148;
+pub(super) const OP_DCL_TESS_DOMAIN: u32 = 149;
+pub(super) const OP_DCL_TESS_PARTITIONING: u32 = 150;
+pub(super) const OP_DCL_TESS_OUTPUT_PRIMITIVE: u32 = 151;
+pub(super) const OP_DCL_HS_MAX_TESSFACTOR: u32 = 152;
+pub(super) const OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT: u32 = 153;
+pub(super) const OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT: u32 = 154;
 pub(super) const OP_DCL_THREAD_GROUP: u32 = 155;
 pub(super) const OP_DCL_UAV_TYPED: u32 = 156;
 pub(super) const OP_DCL_UAV_RAW: u32 = 157;
@@ -166,6 +185,17 @@ pub(super) const OP_UTOD: u32 = 217;
 /// `D3D10_SB_OPCODE_CUSTOMDATA`'s class for an inline constant buffer.
 pub(super) const CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER: u32 = 3;
 
+/// `dcl_input_control_point_count` / `dcl_output_control_point_count`: the
+/// control point count, as the six-bit field the token carries at bit 11.
+pub(super) const DCL_CONTROL_POINT_COUNT_MASK: u32 = 0x0001_F800;
+pub(super) const DCL_CONTROL_POINT_COUNT_SHIFT: u32 = 11;
+/// `dcl_tessellator_domain`: two bits at 11.
+pub(super) const DCL_TESS_DOMAIN_MASK: u32 = 0x0000_1800;
+/// `dcl_tessellator_partitioning` / `dcl_tessellator_output_primitive`: three
+/// bits at 11.
+pub(super) const DCL_TESS_MODE_MASK: u32 = 0x0000_3800;
+pub(super) const DCL_TESS_MODE_SHIFT: u32 = 11;
+
 /// Bits of an opcode token: instruction length, extended-token flag, saturate,
 /// the `_z`/`_nz` test, and `resinfo`'s return type.
 pub(super) const INSTRUCTION_LENGTH_MASK: u32 = 0x7F00_0000;
@@ -196,6 +226,20 @@ pub(super) mod register {
     pub(in super::super) const CONSTANT_BUFFER: u32 = 8;
     pub(in super::super) const IMMEDIATE_CONSTANT_BUFFER: u32 = 9;
     pub(in super::super) const OUTPUT_DEPTH: u32 = 12;
+    /// `vOutputControlPointID`: which control point the hull phase writes.
+    pub(in super::super) const OUTPUT_CONTROL_POINT_ID: u32 = 22;
+    /// `vForkInstanceID`.
+    pub(in super::super) const INPUT_FORK_INSTANCE_ID: u32 = 23;
+    /// `vJoinInstanceID`.
+    pub(in super::super) const INPUT_JOIN_INSTANCE_ID: u32 = 24;
+    /// `vicp[control point][register]`, also the hull control point phase's `v#`.
+    pub(in super::super) const INPUT_CONTROL_POINT: u32 = 25;
+    /// `vocp[control point][register]`.
+    pub(in super::super) const OUTPUT_CONTROL_POINT: u32 = 26;
+    /// `vpc[register]`.
+    pub(in super::super) const INPUT_PATCH_CONSTANT: u32 = 27;
+    /// `vDomain`.
+    pub(in super::super) const INPUT_DOMAIN_POINT: u32 = 28;
     /// The sink a masked-out write targets.
     pub(in super::super) const NULL: u32 = 13;
     pub(in super::super) const UAV: u32 = 30;

@@ -634,9 +634,8 @@ impl<'a> Builder<'a> {
                     self.value(value)?
                 };
                 let bits = self.as_float(loaded);
-                let pointer = match dest {
-                    Dest::Temp(register) => self.temp_pointer(*register),
-                    Dest::Output(register) => self.output_pointer(*register),
+                let Some(pointer) = self.destination_pointer(dest)? else {
+                    return Ok(());
                 };
                 self.store_masked(pointer, *mask, bits, block);
             }
@@ -929,7 +928,7 @@ impl<'a> Builder<'a> {
                 what: "atomic lowering was handed a statement that is not an atomic".to_string(),
             });
         };
-        let (register, op, result) = (*register, *op, *result);
+        let (register, op, result) = (*register, *op, result.clone());
         let signed = op.is_signed();
         let handle = match self.globals.uav_atomic(register, 0, signed) {
             Some(handle) => handle,
@@ -987,7 +986,7 @@ impl<'a> Builder<'a> {
             self.types.u32
         };
         self.flush(block);
-        let atomic_result = result.map(|_| {
+        let atomic_result = result.as_ref().map(|_| {
             let ty = if op == AtomicOp::CompareExchange {
                 self.compare_exchange_type(scalar)
             } else {
@@ -1029,12 +1028,27 @@ impl<'a> Builder<'a> {
         let old = self.bitcast(old, ScalarKind::Uint);
         let lanes = self.splat(self.types.vec4u, old);
         let value = self.bitcast(lanes, ScalarKind::Float);
-        let pointer = match dest {
-            Dest::Temp(register) => self.temp_pointer(register),
-            Dest::Output(register) => self.output_pointer(register),
+        let Some(pointer) = self.destination_pointer(&dest)? else {
+            return Ok(());
         };
         self.store_masked(pointer, mask, value, block);
         Ok(())
+    }
+
+    /// The pointer a write target resolves to.
+    ///
+    /// `None` for a destination this lowering does not own: a computed output
+    /// register is a hull patch-constant construct, and the tessellation
+    /// pre-pass rewrites those into buffer stores before a module reaches Naga.
+    fn destination_pointer(
+        &mut self,
+        dest: &Dest,
+    ) -> Result<Option<Handle<Expression>>, ShaderError> {
+        Ok(Some(match dest {
+            Dest::Temp(register) => self.temp_pointer(*register),
+            Dest::Output(register) => self.output_pointer(*register),
+            Dest::OutputIndexed { .. } => return Ok(None),
+        }))
     }
 
     /// The struct a compare-exchange result has, as Naga spells it: an

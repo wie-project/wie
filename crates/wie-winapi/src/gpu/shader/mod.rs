@@ -134,7 +134,9 @@ pub(crate) mod double;
 pub(crate) mod dxbc;
 pub(crate) mod dxil;
 pub(crate) mod geometry;
+pub(crate) mod hull;
 pub(crate) mod ir;
+pub(crate) mod tessellator;
 pub(crate) mod to_naga;
 
 #[cfg(test)]

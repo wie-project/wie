@@ -809,7 +809,7 @@ fn assert_a_point_becomes_a_quad(indexed: bool) {
             .state
             .d3d11()
             .shader(geometry_shader)
-            .is_some_and(|record| record.geometry.is_some()),
+            .is_some_and(|record| record.module.is_some()),
         "the geometry module is kept for the pre-pass"
     );
 
@@ -1122,4 +1122,186 @@ fn a_multisample_texture_keeps_every_sample_and_resolves_by_averaging() {
         "the destination of a resolve must be single-sample"
     );
     let _ = device;
+}
+
+#[test]
+fn a_hull_and_domain_shader_decode_and_lower_to_compute_pre_pass() {
+    use crate::gpu::shader::{TranslateOptions, dxbc, hull};
+
+    let vertex =
+        dxbc::decode(&test_blob::flat_vertex_shader()).expect("the vertex fixture decodes");
+    let hs = dxbc::decode(&test_blob::tri_hull_shader(2.0, 2.0, true))
+        .expect("the hull fixture decodes");
+    let ds = dxbc::decode(&test_blob::tri_domain_shader()).expect("the domain fixture decodes");
+
+    let layout = hs.hull.as_ref().expect("hull layout decoded");
+    assert_eq!(layout.input_control_points, 3);
+    assert_eq!(layout.output_control_points, 3);
+    assert_eq!(layout.fork_phases.len(), 2);
+    assert!(!layout.control_point_phase.is_empty());
+    assert_eq!(hs.patch_constants.len(), 4);
+
+    let rows = hull::rows(&vertex, &hs, &ds).expect("row sizing succeeds");
+    let options = TranslateOptions::default();
+    let prefix = hull::prefix(&vertex, &hs, &rows, 4096, &options).expect("hull prefix lowers");
+    assert!(prefix.control_point.is_some());
+    assert_eq!(prefix.forks.len(), 2);
+    assert_eq!(prefix.edge_factors.len(), 3);
+    assert_eq!(prefix.inside_factors.len(), 1);
+
+    let domain = hull::domain_stage(&prefix, &ds, 4096, &options).expect("domain stage lowers");
+    assert!(domain.shader.msl_source.contains("kernel"));
+    assert!(domain.passthrough.msl_source.contains("vertex"));
+}
+
+#[test]
+fn a_hull_and_domain_shader_tessellate_a_triangle_patch_passthrough() {
+    assert_a_triangle_patch_tessellates(2.0, 2.0, false, [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_hull_and_domain_shader_tessellate_a_triangle_patch_with_cp_phase() {
+    assert_a_triangle_patch_tessellates(2.0, 2.0, true, [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_zero_tess_factor_culls_the_patch_and_draws_nothing() {
+    assert_a_triangle_patch_tessellates(0.0, 0.0, false, [0, 0, 0, 255]);
+}
+
+fn assert_a_triangle_patch_tessellates(
+    edge_factor: f32,
+    inside_factor: f32,
+    with_control_point_phase: bool,
+    expected_center: [u8; 4],
+) {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let target = fixture.create_render_target_texture(64, 64);
+    let status = fixture.call("ID3D11_0100::Slot009", &[device, target, 0, SCRATCH + 0x28]);
+    assert_eq!(status, S_OK, "CreateRenderTargetView must succeed");
+    let view = fixture.read_u64(SCRATCH + 0x28);
+
+    let vertex = test_blob::flat_vertex_shader();
+    let pixel = test_blob::solid_pixel_shader();
+    let hull_blob =
+        test_blob::tri_hull_shader(edge_factor, inside_factor, with_control_point_phase);
+    let domain_blob = test_blob::tri_domain_shader();
+    let vertex_address = SCRATCH + 0x3000;
+    let pixel_address = SCRATCH + 0x3200;
+    let hull_address = SCRATCH + 0x3400;
+    let domain_address = SCRATCH + 0x3800;
+
+    let vertex_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot012",
+        &vertex,
+        vertex_address,
+        SCRATCH + 0x30,
+    );
+    let pixel_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot015",
+        &pixel,
+        pixel_address,
+        SCRATCH + 0x38,
+    );
+    let hull_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot016",
+        &hull_blob,
+        hull_address,
+        SCRATCH + 0x48,
+    );
+    let domain_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot017",
+        &domain_blob,
+        domain_address,
+        SCRATCH + 0x50,
+    );
+
+    let layout = create_position_layout(&mut fixture, &vertex, vertex_address);
+    // One CW triangle patch covering the centre of the target.
+    let mut verts = Vec::new();
+    for [x, y, z] in [[-0.5_f32, -0.5, 0.0], [0.0, 0.5, 0.0], [0.5, -0.5, 0.0]] {
+        for value in [x, y, z] {
+            verts.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let vertex_buffer = fixture.create_buffer(36, 0, Some(&verts));
+
+    fixture.call("ID3D11_0101::Slot017", &[context, layout]);
+    let strides = SCRATCH + 0xF00;
+    let offsets = SCRATCH + 0xF08;
+    fixture.write_u32(strides, 12);
+    fixture.write_u32(offsets, 0);
+    let buffers = SCRATCH + 0xF10;
+    fixture.write_u64(buffers, vertex_buffer);
+    fixture.call(
+        "ID3D11_0101::Slot018",
+        &[context, 0, 1, buffers, strides, offsets],
+    );
+    // `D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST` = 35.
+    fixture.call("ID3D11_0101::Slot024", &[context, 35]);
+    fixture.call("ID3D11_0101::Slot011", &[context, vertex_shader]);
+    fixture.call("ID3D11_0101::Slot009", &[context, pixel_shader]);
+    fixture.call("ID3D11_0101::Slot060", &[context, hull_shader, 0, 0]);
+    fixture.call("ID3D11_0101::Slot063", &[context, domain_shader, 0, 0]);
+    fixture.write_u64(SCRATCH + 0xF30, view);
+    fixture.call("ID3D11_0101::Slot033", &[context, 1, SCRATCH + 0xF30, 0]);
+    let colour = SCRATCH + 0xF60;
+    fixture.write_u32(colour, 0);
+    fixture.write_u32(colour + 4, 0);
+    fixture.write_u32(colour + 8, 0);
+    fixture.write_u32(colour + 12, 0x3F80_0000);
+    assert_eq!(
+        fixture.call("ID3D11_0101::Slot050", &[context, view, colour]),
+        0
+    );
+    // `Draw(3, 0)`: one 3-control-point patch.
+    let status = fixture.call("ID3D11_0101::Slot013", &[context, 3, 0]);
+    assert_eq!(status, 0, "Draw must succeed");
+
+    if !crate::gpu::gpu_device_created() {
+        return;
+    }
+    let renderer = fixture
+        .state
+        .d3d11()
+        .take_renderer()
+        .expect("the GPU replay exists after a draw");
+    assert!(
+        renderer.tessellation_refusals.is_empty(),
+        "no tessellation refusals: {:?}",
+        renderer.tessellation_refusals
+    );
+    assert!(
+        !renderer.tessellation_plans.is_empty(),
+        "the draw lowered the hull prefix (refusals: {:?})",
+        renderer.tessellation_refusals
+    );
+    let mut pixels = vec![0_u8; 64 * 64 * 4];
+    let texture = &renderer
+        .textures
+        .get(&target)
+        .expect("the target's texture")
+        .texture;
+    texture
+        .get_bytes(0, 0, 0, 64, 64, &mut pixels, 64 * 4)
+        .expect("read the target back");
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let start = (y * 64 + x) * 4;
+        pixels[start..start + 4].try_into().unwrap_or([0; 4])
+    };
+    assert_eq!(
+        pixel(32, 32),
+        expected_center,
+        "centre pixel matches tessellated patch expectation"
+    );
+    assert_eq!(
+        pixel(0, 0),
+        [0, 0, 0, 255],
+        "corner stays at the clear colour"
+    );
 }

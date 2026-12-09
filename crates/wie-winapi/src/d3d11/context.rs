@@ -66,21 +66,23 @@ pub(crate) fn dispatch_context(
         8 => set_resources(ctx, Stage::Of(1), BindKind::ShaderResource),
         25 => set_resources(ctx, Stage::Of(0), BindKind::ShaderResource),
         31 => set_resources(ctx, Stage::Geometry, BindKind::ShaderResource),
-        59 | 62 => set_resources(ctx, Stage::Of(0), BindKind::ShaderResource),
+        59 => set_resources(ctx, Stage::Hull, BindKind::ShaderResource),
+        62 => set_resources(ctx, Stage::Domain, BindKind::ShaderResource),
         65 => set_resources(ctx, Stage::Of(2), BindKind::ShaderResource),
         // 9: PSSetShader, 11: VSSetShader, 23: GSSetShader, 60: HSSetShader,
         // 63: DSSetShader, 67: CSSetShader
         9 => set_shader(ctx, Stage::Of(1)),
         11 => set_shader(ctx, Stage::Of(0)),
         23 => set_shader(ctx, Stage::Geometry),
-        60 | 63 => set_shader(ctx, Stage::Of(0)),
+        60 => set_shader(ctx, Stage::Hull),
+        63 => set_shader(ctx, Stage::Domain),
         67 => set_shader(ctx, Stage::Of(2)),
         // 10: PSSetSamplers, 26: VSSetSamplers, 32: GSSetSamplers,
-        // 61-ish: HS/DS samplers, 64: CSSetSamplers
+        // 69: CSSetSamplers
         10 => set_samplers(ctx, Stage::Of(1)),
         26 => set_samplers(ctx, Stage::Of(0)),
         32 => set_samplers(ctx, Stage::Geometry),
-        64 => set_samplers(ctx, Stage::Of(2)),
+        69 => set_samplers(ctx, Stage::Of(2)),
         // 12: DrawIndexed, 13: Draw, 20: DrawIndexedInstanced, 21: DrawInstanced
         12 | 20 => draw(ctx, true),
         13 | 21 => draw(ctx, false),
@@ -91,10 +93,12 @@ pub(crate) fn dispatch_context(
         15 => handle_unmap(ctx),
         // 16: PSSetConstantBuffers, 22: GSSetConstantBuffers,
         // 61: HSSetConstantBuffers, 64: DSSetConstantBuffers,
-        // 68: CSSetConstantBuffers, 6?: compute constant buffers
-        16 | 61 => set_buffers(ctx, Stage::Of(1), BindKind::ConstantBuffer),
+        // 68: CSSetConstantBuffers
+        16 => set_buffers(ctx, Stage::Of(1), BindKind::ConstantBuffer),
         22 => set_buffers(ctx, Stage::Geometry, BindKind::ConstantBuffer),
-        68 => set_buffers(ctx, Stage::Of(0), BindKind::ConstantBuffer),
+        61 => set_buffers(ctx, Stage::Hull, BindKind::ConstantBuffer),
+        64 => set_buffers(ctx, Stage::Domain, BindKind::ConstantBuffer),
+        68 => set_buffers(ctx, Stage::Of(2), BindKind::ConstantBuffer),
         // 17: IASetInputLayout
         17 => {
             let layout = ctx.engine.read_rdx()?;
@@ -261,6 +265,10 @@ enum Stage {
     Of(usize),
     /// The geometry stage's own arrays.
     Geometry,
+    /// The hull stage's own arrays.
+    Hull,
+    /// The domain stage's own arrays.
+    Domain,
 }
 
 /// The array a `BindKind` names, for `stage`.
@@ -272,6 +280,12 @@ fn binding_array(bindings: &mut Bindings, stage: Stage, kind: BindKind) -> &mut 
         (Stage::Geometry, BindKind::ConstantBuffer) => &mut bindings.geometry.constant_buffers,
         (Stage::Geometry, BindKind::ShaderResource) => &mut bindings.geometry.shader_resources,
         (Stage::Geometry, BindKind::Sampler) => &mut bindings.geometry.samplers,
+        (Stage::Hull, BindKind::ConstantBuffer) => &mut bindings.hull.constant_buffers,
+        (Stage::Hull, BindKind::ShaderResource) => &mut bindings.hull.shader_resources,
+        (Stage::Hull, BindKind::Sampler) => &mut bindings.hull.samplers,
+        (Stage::Domain, BindKind::ConstantBuffer) => &mut bindings.domain.constant_buffers,
+        (Stage::Domain, BindKind::ShaderResource) => &mut bindings.domain.shader_resources,
+        (Stage::Domain, BindKind::Sampler) => &mut bindings.domain.samplers,
     }
 }
 
@@ -327,6 +341,8 @@ fn set_shader(ctx: &mut HandlerContext<'_>, stage: Stage) -> Result<WinApiHandle
         let slot = match stage {
             Stage::Of(index) => &mut context.bindings.shaders[index],
             Stage::Geometry => &mut context.bindings.geometry.shader,
+            Stage::Hull => &mut context.bindings.hull.shader,
+            Stage::Domain => &mut context.bindings.domain.shader,
         };
         *slot = (shader != 0).then_some(shader);
     }
