@@ -10,6 +10,7 @@ use crate::{HandlerContext, RegistryKey, WinApiHandlerResult, WinApiState};
 use anyhow::{Context, Result};
 
 pub(crate) mod crypt;
+pub mod services;
 
 const ERROR_SUCCESS: u64 = 0;
 const ERROR_FILE_NOT_FOUND: u64 = 2;
@@ -207,11 +208,35 @@ pub(crate) const EXPORTS: &[&str] = &[
     "cryptgethashparam",
     "crypthashdata",
     "cryptreleasecontext",
+    "closeservicehandle",
+    "controlservice",
+    "createservicea",
+    "createservicew",
+    "deleteservice",
+    "enumservicesstatusexa",
+    "enumservicesstatusexw",
     "getfilesecuritya",
     "getfilesecurityw",
     "getusernamea",
     "getusernamew",
     "lookupprivilegevaluea",
+    "openscmanagera",
+    "openscmanagerw",
+    "openservicea",
+    "openservicew",
+    "queryserviceconfiga",
+    "queryserviceconfigw",
+    "queryservicestatus",
+    "queryservicestatusex",
+    "registerservicectrlhandlera",
+    "registerservicectrlhandlerw",
+    "registerservicectrlhandlerexa",
+    "registerservicectrlhandlerexw",
+    "setservicestatus",
+    "startservicea",
+    "startservicew",
+    "startservicectrldispatchera",
+    "startservicectrldispatcherw",
     "lookupprivilegevaluew",
     "openprocesstoken",
     "regcreatekeya",
@@ -245,6 +270,44 @@ pub fn dispatch_advapi32_extra(
 ) -> Result<Option<WinApiHandlerResult>> {
     let lowercase_name = name.to_ascii_lowercase();
     match lowercase_name.as_str() {
+        // Service Control Manager: create/open/query/control/enumerate services
+        // and run a service main through StartServiceCtrlDispatcher.
+        "openscmanagera" => Ok(Some(services::handle_open_sc_manager_a(ctx)?)),
+        "openscmanagerw" => Ok(Some(services::handle_open_sc_manager_w(ctx)?)),
+        "createservicea" => Ok(Some(services::handle_create_service_a(ctx)?)),
+        "createservicew" => Ok(Some(services::handle_create_service_w(ctx)?)),
+        "openservicea" => Ok(Some(services::handle_open_service_a(ctx)?)),
+        "openservicew" => Ok(Some(services::handle_open_service_w(ctx)?)),
+        "deleteservice" => Ok(Some(services::handle_delete_service(ctx)?)),
+        "startservicea" => Ok(Some(services::handle_start_service_a(ctx)?)),
+        "startservicew" => Ok(Some(services::handle_start_service_w(ctx)?)),
+        "controlservice" => Ok(Some(services::handle_control_service(ctx)?)),
+        "queryservicestatus" => Ok(Some(services::handle_query_service_status(ctx)?)),
+        "queryservicestatusex" => Ok(Some(services::handle_query_service_status_ex(ctx)?)),
+        "queryserviceconfiga" => Ok(Some(services::handle_query_service_config_a(ctx)?)),
+        "queryserviceconfigw" => Ok(Some(services::handle_query_service_config_w(ctx)?)),
+        "enumservicesstatusexa" => Ok(Some(services::handle_enum_services_status_ex_a(ctx)?)),
+        "enumservicesstatusexw" => Ok(Some(services::handle_enum_services_status_ex_w(ctx)?)),
+        "startservicectrldispatchera" => {
+            Ok(Some(services::handle_start_service_ctrl_dispatcher_a(ctx)?))
+        }
+        "startservicectrldispatcherw" => {
+            Ok(Some(services::handle_start_service_ctrl_dispatcher_w(ctx)?))
+        }
+        "registerservicectrlhandlera" => {
+            Ok(Some(services::handle_register_service_ctrl_handler_a(ctx)?))
+        }
+        "registerservicectrlhandlerw" => {
+            Ok(Some(services::handle_register_service_ctrl_handler_w(ctx)?))
+        }
+        "registerservicectrlhandlerexa" => {
+            Ok(Some(services::handle_register_service_ctrl_handler_ex_a(ctx)?))
+        }
+        "registerservicectrlhandlerexw" => {
+            Ok(Some(services::handle_register_service_ctrl_handler_ex_w(ctx)?))
+        }
+        "setservicestatus" => Ok(Some(services::handle_set_service_status(ctx)?)),
+        "closeservicehandle" => Ok(Some(services::handle_close_service_handle(ctx)?)),
         "regopenkeyexw" => Ok(Some(handle_reg_open_key_ex_w(ctx)?)),
         "regqueryinfokeyw" | "regqueryinfokeya" => Ok(Some(handle_reg_query_info_key(ctx)?)),
         // The legacy pair Wine's PE shell32 reaches for the explorer settings.

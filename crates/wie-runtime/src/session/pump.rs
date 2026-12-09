@@ -1230,6 +1230,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         // Informational today: the child always builds the
                         // standard WIE guest env.
                         inherit_environment: _,
+                        inherited,
+                        std_handles,
                     }) => {
                         // Spawn a child guest process: the child gets its OWN
                         // RuntimeSession (engine + WinApiState — never shared
@@ -1268,6 +1270,12 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                 bottle_root,
                                 drive_d_root,
                                 guest_args,
+                                // `bInheritHandles`: objects re-register under
+                                // the parent's handle values, and
+                                // `STARTF_USESTDHANDLES` redirects the child's
+                                // stdin/stdout/stderr onto them.
+                                inherited_handles: inherited,
+                                std_handles,
                                 ..crate::SessionOptions::default()
                             },
                         );

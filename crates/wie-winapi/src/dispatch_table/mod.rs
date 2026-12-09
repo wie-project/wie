@@ -383,6 +383,23 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // RPCRT4 — local (LRPC) endpoints, string bindings and binding handles.
+    // Claims the binding surface and the `NdrClientCall*` reachability answer;
+    // `wine`'s own `rpcrt4.dll` is a guest module, so the module's other exports
+    // remain its own code.
+    if library.eq_ignore_ascii_case("rpcrt4.dll")
+        && let Some(r) = crate::rpcrt4::dispatch_rpcrt4(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // OLE32 — the three local-server class-registration verbs
+    // (`CoRegisterClassObject` / `CoRevokeClassObject` / `CoGetClassObject`).
+    // Every other `ole32` export stays with the guest module.
+    if library.eq_ignore_ascii_case("ole32.dll")
+        && let Some(r) = crate::ole32::dispatch_ole32(ctx, name)?
+    {
+        return Ok(r);
+    }
     // ntdll Nt*/Rtl* surface (string dispatch, forwards to kernel32/ucrt).
     if library.eq_ignore_ascii_case("ntdll.dll")
         && let Some(r) = crate::ntdll::dispatch_ntdll(ctx, name)?

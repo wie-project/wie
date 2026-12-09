@@ -1092,6 +1092,14 @@ pub enum WinApiControlSignal {
         /// always builds the standard WIE guest environment, so this is
         /// informational.
         inherit_environment: bool,
+        /// Objects the child re-registers under the parent's handle values.
+        ///
+        /// `bInheritHandles = TRUE` copies every `HANDLE_FLAG_INHERIT` handle
+        /// into the child's tables; the list is empty otherwise.
+        inherited: Vec<crate::ipc::InheritedHandle>,
+        /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError` when
+        /// `STARTF_USESTDHANDLES` was requested — the child's std handles.
+        std_handles: Option<[u64; 3]>,
     },
 }
 

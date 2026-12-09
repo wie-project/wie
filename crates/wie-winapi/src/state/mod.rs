@@ -227,6 +227,15 @@ pub enum DllId {
     /// Direct3D 10 / 10.1 device facade over D3D11 (`d3d10.dll`,
     /// `d3d10_1.dll`, `d3d10core.dll`).
     D3D10,
+    /// Cross-process IPC handles: pipe ends, section handles and views, the
+    /// `HANDLE_FLAG_INHERIT` set, and the `STARTF_USESTDHANDLES` overrides.
+    ///
+    /// The *objects* live in the process-wide registry (`crate::ipc`); this
+    /// slot is the per-session handle table that points at them.
+    Ipc,
+    /// Service Control Manager handle table and the running service
+    /// dispatcher (`advapi32.dll` service surface).
+    Services,
 }
 
 impl DllId {
@@ -316,6 +325,8 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::D2D1 => (38, "d2d1"),
         DllId::D3D11 => (39, "d3d11"),
         DllId::D3D10 => (40, "d3d10"),
+        DllId::Ipc => (41, "ipc"),
+        DllId::Services => (42, "services"),
     }
 }
 
@@ -873,6 +884,19 @@ impl WinApiState {
     pub fn os_floor(&mut self) -> &mut crate::kernel32::os_floor::OsFloorState {
         self.dll_states
             .get_or_init::<crate::kernel32::os_floor::OsFloorState>(DllId::OsFloor)
+    }
+
+    /// The session's cross-process IPC handle table (pipe ends, section
+    /// views, the inherit set, std-handle overrides).
+    pub fn ipc(&mut self) -> &mut crate::ipc::IpcState {
+        self.dll_states
+            .get_or_init::<crate::ipc::IpcState>(DllId::Ipc)
+    }
+
+    /// The session's Service Control Manager handles and dispatcher state.
+    pub fn services(&mut self) -> &mut crate::advapi32::services::ServicesState {
+        self.dll_states
+            .get_or_init::<crate::advapi32::services::ServicesState>(DllId::Services)
     }
 
     /// Mutable access to WLAN/Bluetooth/SCard/ODBC handle tables.

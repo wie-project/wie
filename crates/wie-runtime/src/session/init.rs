@@ -1257,6 +1257,18 @@ impl super::RuntimeSession {
             wie_winapi::port::GuestStdinMode::InjectOnly
         };
         winapi_state.set_stdin(options.stdin_bytes, stdin_mode);
+        // Cross-process handover (`bInheritHandles` + `STARTF_USESTDHANDLES`):
+        // the parent's inheritable objects re-register here under the parent's
+        // handle values, and its `STARTUPINFO` std handles become this
+        // session's stdin/stdout/stderr. Applied before the guest entry runs, so
+        // the child's first `GetStdHandle` is already the redirected one.
+        if !options.inherited_handles.is_empty() || options.std_handles.is_some() {
+            wie_winapi::port::apply_inherited_spawn(
+                &mut winapi_state,
+                &options.inherited_handles,
+                options.std_handles,
+            );
+        }
         heap.lock()
             .unwrap_or_else(|e| e.into_inner())
             .attach_guest_control(guest_heap_cfg.ctrl_va);

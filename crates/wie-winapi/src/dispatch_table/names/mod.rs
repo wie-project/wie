@@ -381,6 +381,8 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "mscoree.dll" | "mscorwks.dll" | "clr.dll" => crate::clr::RUNTIME_EXPORTS.contains(&n),
         "fusion.dll" => crate::clr::FUSION_EXPORTS.contains(&n),
         "winmm.dll" => crate::winmm::EXPORTS.contains(&n),
+        "rpcrt4.dll" => crate::rpcrt4::EXPORTS.contains(&n),
+        "ole32.dll" => crate::ole32::EXPORTS.contains(&n),
         "advapi32.dll" => crate::advapi32::EXPORTS.contains(&n),
         "kernel32.dll" => crate::kernel32::EXPORTS.contains(&n),
         "ws2_32.dll" => crate::ws2_32::EXPORTS.contains(&n),

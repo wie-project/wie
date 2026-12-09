@@ -236,6 +236,10 @@ pub fn run_micro_exe_with_options(
             current_directory: options.current_directory,
             // Headless micro/persistent runs keep the default display.
             display_metrics: None,
+            // A micro run is spawned directly by the harness, never by a guest
+            // `CreateProcess`, so it inherits nothing.
+            inherited_handles: Vec::new(),
+            std_handles: None,
         },
     )?;
     // An explicit `None` root means "no bottle, ignore WIE_ROOT" — the

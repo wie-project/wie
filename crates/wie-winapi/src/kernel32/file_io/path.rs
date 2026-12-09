@@ -185,12 +185,41 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
     let _target_proc = engine.read_r8()?;
     let target_handle_va = engine.read_r9()?;
 
+    // `bInheritHandle` (6th argument) decides whether the copy crosses a
+    // `CreateProcessW(bInheritHandles = TRUE)` boundary.
+    let inherit = arg(engine, 5).is_ok_and(|raw| (raw & 0x1) != 0);
+
     // `dwOptions` is the 7th argument; an unreadable slot degrades to
     // "no close-source".
     let close_source = arg(engine, 6).is_ok_and(|raw| {
         let opts = u32::try_from(raw & 0xffff_ffff).unwrap_or(0);
         (opts & DUPLICATE_CLOSE_SOURCE) != 0
     });
+
+    // A cross-process handle (anonymous-pipe end, named section) lives in the
+    // session's IPC table, not the kernel table: a duplicate is a second entry
+    // over the same shared object, and `bInheritHandle` marks it inheritable so
+    // a child spawned with `bInheritHandles` receives it as well.
+    if let Some(end) = state.ipc().pipe_end(source_handle) {
+        let new_handle = state.ipc().open_pipe_end(end.pipe, end.direction);
+        state.ipc().set_inheritable(new_handle, inherit);
+        if close_source {
+            drop(state.ipc().close_pipe_end(source_handle));
+        }
+        engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
+        state.set_process_last_error(0);
+        return ctx.finish(1);
+    }
+    if let Some(section) = state.ipc().section(source_handle) {
+        let new_handle = state.ipc().open_section(section);
+        state.ipc().set_inheritable(new_handle, inherit);
+        if close_source {
+            drop(state.ipc().sections.remove(&source_handle));
+        }
+        engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
+        state.set_process_last_error(0);
+        return ctx.finish(1);
+    }
 
     // Resolve pseudohandles to real kernel objects.
     // Windows: (HANDLE)-1 = GetCurrentProcess, (HANDLE)-2 = GetCurrentThread.

@@ -324,6 +324,7 @@ pub mod file_io;
 pub mod file_stages;
 pub mod heap;
 pub mod init_once;
+pub mod ipc;
 pub mod load_stages;
 pub mod locale;
 pub mod memory;
@@ -351,6 +352,7 @@ pub use environment::*;
 pub use file_io::*;
 pub use heap::*;
 pub use init_once::*;
+pub use ipc::*;
 pub use locale::*;
 pub use memory::*;
 pub use misc::*;
@@ -396,8 +398,10 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createjobobjecta",
     "createjobobjectw",
     "createmutexa",
+    "createmutexw",
     "createsemaphorea",
     "createsemaphorew",
+    "createpipe",
     "createthread",
     "deactivateactctx",
     "debugbreak",
@@ -483,6 +487,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getsysteminfo",
     "getsystempowerstatus",
     "getthreadpriority",
+    "gethandleinformation",
     "gettickcount64",
     "getusernamea",
     "getusernamew",
@@ -533,6 +538,10 @@ pub(crate) const EXPORTS: &[&str] = &[
     "openeventw",
     "openfilemappinga",
     "openfilemappingw",
+    "openmutexa",
+    "openmutexw",
+    "opensemaphorea",
+    "opensemaphorew",
     "openthread",
     "outputdebugstringa",
     "outputdebugstringw",
@@ -585,6 +594,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setnamedpipehandlestate",
     "setprocessaffinitymask",
     "setstdhandle",
+    "sethandleinformation",
     "setthreadaffinitymask",
     "setthreaderrormode",
     "setthreadexecutionstate",
@@ -781,7 +791,8 @@ pub fn dispatch_kernel32_extra(
         "exitthread" => Ok(Some(handle_exit_thread(ctx)?)),
         "getexitcodethread" => Ok(Some(handle_get_exit_code_thread(ctx)?)),
         "waitforsingleobject" => Ok(Some(handle_wait_for_single_object(ctx)?)),
-        "createeventa" | "createeventw" => Ok(Some(handle_create_event(ctx)?)),
+        "createeventw" => Ok(Some(ipc::handle_create_event_w(ctx)?)),
+        "createeventa" => Ok(Some(ipc::handle_create_event_a(ctx)?)),
         "setevent" => Ok(Some(handle_set_event(ctx)?)),
         "resetevent" => Ok(Some(handle_reset_event(ctx)?)),
         "getcurrentthread" => Ok(Some(handle_get_current_thread(ctx)?)),
@@ -917,9 +928,18 @@ pub fn dispatch_kernel32_extra(
         "formatmessagew" => Ok(Some(handle_format_message_w(ctx)?)),
         "resumethread" => Ok(Some(handle_resume_thread(ctx)?)),
         "resolvedelayloadedapi" => Ok(Some(handle_resolve_delay_loaded_api(ctx)?)),
-        "createsemaphorew" | "createsemaphorea" => Ok(Some(handle_create_semaphore(ctx)?)),
+        "createsemaphorew" => Ok(Some(ipc::handle_create_semaphore_w(ctx)?)),
+        "createsemaphorea" => Ok(Some(ipc::handle_create_semaphore_a(ctx)?)),
+        "opensemaphorew" => Ok(Some(ipc::handle_open_semaphore_w(ctx)?)),
+        "opensemaphorea" => Ok(Some(ipc::handle_open_semaphore_a(ctx)?)),
+        "createpipe" => Ok(Some(ipc::handle_create_pipe(ctx)?)),
+        "sethandleinformation" => Ok(Some(ipc::handle_set_handle_information(ctx)?)),
+        "gethandleinformation" => Ok(Some(ipc::handle_get_handle_information(ctx)?)),
         "releasesemaphore" => Ok(Some(handle_release_semaphore(ctx)?)),
-        "openeventw" | "openeventa" => Ok(Some(handle_open_event(ctx)?)),
+        "openeventw" => Ok(Some(ipc::handle_open_event_w(ctx)?)),
+        "openeventa" => Ok(Some(ipc::handle_open_event_a(ctx)?)),
+        "openmutexw" => Ok(Some(ipc::handle_open_mutex_w(ctx)?)),
+        "openmutexa" => Ok(Some(ipc::handle_open_mutex_a(ctx)?)),
         "waitformultipleobjects" => Ok(Some(handle_wait_for_multiple_objects(ctx)?)),
         "movefilewithprogressw" => Ok(Some(handle_move_file_with_progress_w(ctx)?)),
         "createhardlinkw" => Ok(Some(handle_create_hard_link_w(ctx)?)),
@@ -934,7 +954,8 @@ pub fn dispatch_kernel32_extra(
         "mapviewoffile" => Ok(Some(handle_map_view_of_file(ctx)?)),
         "unmapviewoffile" => Ok(Some(handle_unmap_view_of_file(ctx)?)),
         "createfilemappingw" => Ok(Some(handle_create_file_mapping_w(ctx)?)),
-        "openfilemappingw" | "openfilemappinga" => Ok(Some(handle_open_file_mapping(ctx)?)),
+        "openfilemappingw" => Ok(Some(ipc::handle_open_file_mapping_w(ctx)?)),
+        "openfilemappinga" => Ok(Some(ipc::handle_open_file_mapping_a(ctx)?)),
         // Mock-data stubs
         "heapdestroy" => Ok(Some(handle_heap_destroy(ctx)?)),
         "isdebuggerpresent" => Ok(Some(handle_is_debugger_present(ctx)?)),
@@ -993,7 +1014,8 @@ pub fn dispatch_kernel32_extra(
         // Phase-2 stub wave: boot-surface names for DOOM Retro / SDL2.
         "initializecriticalsectionex" => Ok(Some(handle_initialize_critical_section_ex(ctx)?)),
         "tryentercriticalsection" => Ok(Some(handle_try_enter_critical_section(ctx)?)),
-        "createmutexa" => Ok(Some(handle_create_mutex_a(ctx)?)),
+        "createmutexw" => Ok(Some(ipc::handle_create_mutex_w(ctx)?)),
+        "createmutexa" => Ok(Some(ipc::handle_create_mutex_a(ctx)?)),
         "releasemutex" => Ok(Some(handle_release_mutex(ctx)?)),
         "initializeslisthead" => Ok(Some(handle_initialize_slist_head(ctx)?)),
         "interlockedflushslist" => Ok(Some(handle_interlocked_flush_slist(ctx)?)),

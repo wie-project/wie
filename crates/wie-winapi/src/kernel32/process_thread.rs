@@ -872,6 +872,7 @@ fn finish_cmd_cls(
 ///   stores the spawn result.
 /// - **Re-entry** (the engine re-executes the fake API): take the pending
 ///   record, write `PROCESS_INFORMATION`, and return TRUE.
+#[allow(clippy::too_many_arguments)]
 fn create_process(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
@@ -880,6 +881,8 @@ fn create_process(
     environment_va: u64,
     process_information_va: u64,
     api_name: &str,
+    inherit_handles: bool,
+    startup_info_va: u64,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -970,6 +973,17 @@ fn create_process(
         "CreateProcess: spawning child guest session"
     );
 
+    // `bInheritHandles` snapshot: the objects the child re-registers under the
+    // parent's handle values, plus the `STARTUPINFO` std handles it inherits.
+    // Read while the state lock is held, so the list names exactly the objects
+    // that existed when the spawn was requested.
+    let inherited = crate::kernel32::ipc::InheritedSpawnState::collect(
+        state,
+        engine,
+        inherit_handles,
+        startup_info_va,
+    )?;
+
     if !state
         .window_state()
         .begin_child_spawn(process_information_va)
@@ -982,6 +996,8 @@ fn create_process(
         host_path: mapped.host,
         guest_args: tokens,
         inherit_environment: environment_va == 0,
+        inherited: inherited.handles,
+        std_handles: inherited.std_handles,
     }
     .into())
 }
@@ -997,7 +1013,9 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // @0x30, lpEnvironment @0x38, lpCurrentDirectory @0x40, lpStartupInfo
     // @0x48, lpProcessInformation @0x50. Attributes/flags/current-directory
     // semantics are accepted and ignored (documented emulator scope).
+    let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
     let environment_va = arg(engine, 6)?;
+    let startup_info_va = arg(engine, 8).unwrap_or(0);
     let process_information_va = arg(engine, 9)?;
     create_process(
         ctx,
@@ -1007,6 +1025,8 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         environment_va,
         process_information_va,
         "CreateProcessW",
+        inherit_handles,
+        startup_info_va,
     )
 }
 
@@ -1017,7 +1037,9 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let command_line_va = engine.read_rdx()?;
     let _proc_attrs = engine.read_r8()?;
     let _thread_attrs = engine.read_r9()?;
+    let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
     let environment_va = arg(engine, 6)?;
+    let startup_info_va = arg(engine, 8).unwrap_or(0);
     let process_information_va = arg(engine, 9)?;
     create_process(
         ctx,
@@ -1027,6 +1049,8 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         environment_va,
         process_information_va,
         "CreateProcessA",
+        inherit_handles,
+        startup_info_va,
     )
 }
 

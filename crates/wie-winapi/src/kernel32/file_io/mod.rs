@@ -259,6 +259,11 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let return_value = if handle == 0 || handle == INVALID_HANDLE_VALUE {
         state.process.last_error = ERROR_INVALID_HANDLE;
         0
+    } else if crate::kernel32::ipc::close_anonymous_pipe(state, handle).is_some() {
+        // A `CreatePipe` end: closing it tells the shared ring which side went
+        // away, so the peer's next read is EOF (or its write is broken pipe).
+        state.process.last_error = 0;
+        1
     } else if crate::kernel32::os_floor::is_pipe_handle(state, handle) {
         return crate::kernel32::os_floor::handle_pipe_close(ctx, handle);
     } else if is_open_file_handle(state, handle) {

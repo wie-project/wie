@@ -136,6 +136,18 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         return ctx.finish(0);
     }
 
+    // A `CreatePipe` end is a cross-session IPC handle: its ring lives in
+    // `crate::ipc`, so a child inherited the same object the parent wrote.
+    if state.ipc().is_pipe_handle(handle) {
+        return crate::kernel32::ipc::handle_anonymous_pipe_read(
+            ctx,
+            handle,
+            buffer_va,
+            bytes_to_read,
+            bytes_read_va,
+        );
+    }
+
     // A named-pipe end is not a file: the pipe table owns its bytes, and a read
     // with nothing queued parks and re-enters instead of returning EOF.
     let is_pipe = crate::kernel32::os_floor::is_pipe_handle(state, handle);
@@ -394,6 +406,17 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     if handle == FAKE_STDIN_HANDLE {
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ctx.finish(0);
+    }
+
+    // A `CreatePipe` end (see ReadFile): the ring is the cross-session object.
+    if state.ipc().is_pipe_handle(handle) {
+        return crate::kernel32::ipc::handle_anonymous_pipe_write(
+            ctx,
+            handle,
+            buffer_va,
+            bytes_to_write,
+            bytes_written_va,
+        );
     }
 
     // A named-pipe end is not a file: write into the instance's ring, blocking

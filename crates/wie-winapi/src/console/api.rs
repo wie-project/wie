@@ -80,10 +80,15 @@ pub fn handle_get_std_handle(
 
     let std_handle_id = low_u32(std_handle_id_raw, "GetStdHandle id")?;
 
+    // A redirected std handle (`SetStdHandle`, or a `STARTUPINFO.hStd*` the child
+    // inherited through `STARTF_USESTDHANDLES`) wins over the console defaults:
+    // the guest's own `ReadFile`/`WriteFile` on that value then reaches the pipe
+    // end the parent handed over.
+    let redirected = ctx.state.ipc().std_handle(std_handle_id);
     let return_value = match std_handle_id {
-        STD_INPUT_HANDLE_ID => FAKE_STDIN_HANDLE,
-        STD_OUTPUT_HANDLE_ID => FAKE_STDOUT_HANDLE,
-        STD_ERROR_HANDLE_ID => FAKE_STDERR_HANDLE,
+        STD_INPUT_HANDLE_ID => redirected.unwrap_or(FAKE_STDIN_HANDLE),
+        STD_OUTPUT_HANDLE_ID => redirected.unwrap_or(FAKE_STDOUT_HANDLE),
+        STD_ERROR_HANDLE_ID => redirected.unwrap_or(FAKE_STDERR_HANDLE),
         // Microsoft Learn: invalid standard device → INVALID_HANDLE_VALUE.
         _ => INVALID_HANDLE_VALUE,
     };
