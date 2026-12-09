@@ -67,6 +67,10 @@ mod stage_timer;
 pub use dynamic_apis::{DYNAMIC_FAKE_APIS, PREPLANTED_SOFT_APIS, resolve_get_proc_address};
 pub mod exception;
 pub mod fake_va;
+// The FTP data-transfer protocol behind `wininet`'s `INTERNET_SERVICE_FTP`
+// surface: the RFC 959 control channel, passive data connections and the file
+// verbs. Crate-internal, like `http_client`.
+mod ftp_client;
 pub mod gdi32;
 /// The process-wide Metal device and the offscreen render targets guest
 /// renderers draw into (D3D9 today, OpenGL next). Lazily created: a guest that
@@ -78,7 +82,11 @@ mod guest_layout;
 mod guest_memory;
 mod guest_string;
 pub mod handles;
-// Host-fact prefetch (fonts / UI language / host names) for session init.
+// The HTTP/1.1 client behind `wininet` and `winhttp`: the wire exchange, TLS
+// (rustls + the RustCrypto provider, so no C dependency enters the tree),
+// redirect following and proxy selection. Crate-internal: the two API layers
+// are the surface, this is their shared implementation.
+mod http_client;// Host-fact prefetch (fonts / UI language / host names) for session init.
 mod host_facts;
 pub mod idle;
 pub mod imm32;

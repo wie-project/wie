@@ -1,26 +1,47 @@
 //! Handles `WS2_32.dll` — Winsock / network APIs (string dispatch).
 //!
-//! Host strategy: real sockets via `std::net` on loopback (no FFI — `unsafe`
-//! is denied in this crate). `Ws2State` owns the guest `SOCKET` → host socket
-//! table and lives in a `DllStateMap` slot, heap-allocated on first load.
+//! Host strategy: real sockets via `std::net` (no FFI — `unsafe` is denied in
+//! this crate). `Ws2State` owns the guest `SOCKET` → host socket table and
+//! lives in a `DllStateMap` slot, heap-allocated on first load.
+//!
+//! Address families and socket types: `AF_INET` and `AF_INET6`, `SOCK_STREAM`
+//! (TCP) and `SOCK_DGRAM` (UDP). The host socket is materialised lazily —
+//! `socket()` records the family and type, and `bind`/`connect`/`sendto` turn
+//! that into a `TcpListener`, `TcpStream`, or `UdpSocket`. That mirrors Winsock
+//! (where the kernel only commits an endpoint on bind/connect) and it is what
+//! lets one guest handle describe a socket whose host shape is not known yet.
 //!
 //! Blocking semantics: handlers run synchronously on the guest thread, so a
 //! blocking `recv`/`accept`/`connect` blocks the guest thread exactly like a
 //! parked wait (`WaitForSingleObject`). The WinAPI mutex stays held — the same
 //! model the spec prescribes for this lane.
 //!
+//! Readiness: `select` and `WSAPoll` share one non-consuming probe
+//! ([`probe_events`]). A queued TCP connection and a queued datagram cannot be
+//! observed without consuming them, so the probe parks them in
+//! [`Ws2State::pending_accepts`] / [`Ws2State::pending_datagrams`] and the next
+//! `accept` / `recvfrom` serves them from there — the guest never loses a
+//! connection or a packet to a poll.
+//!
 //! Known limits (documented, never fake success):
-//! * `AF_INET` only; `SOCK_STREAM` only (no UDP/raw sockets).
-//! * `connect` on an already-`bind`-ed socket fails with `WSAEINVAL` —
+//! * `connect` on an already-`bind`-ed TCP socket fails with `WSAEINVAL` —
 //!   `std::net` cannot connect a socket that was materialised as a listener.
-//! * `select` is a KISS non-blocking poll loop; see its handler for the
-//!   documented probing semantics.
-//! * `getaddrinfo`/`gethostbyname` are minimal IPv4 resolvers (single-result
-//!   chains written into guest memory with the null-terminated layouts the
-//!   Windows headers define).
+//! * `exceptfds` in `select` and `POLLPRI` in `WSAPoll` are never reported
+//!   ready: out-of-band data needs `sockatmark`, which is host FFI.
+//! * `getaddrinfo` resolves through the host resolver with `ToSocketAddrs`;
+//!   service *names* ("http") are not mapped (numeric ports only), and the
+//!   result chain is one guest-heap block so `freeaddrinfo` frees one chunk.
+//! * `getnameinfo`/`GetNameInfoW` are numeric-only: the reverse-DNS name is
+//!   never looked up, so `NI_NAMEREQD` fails with `WSAHOST_NOT_FOUND`.
+//! * `setsockopt` stores every option and applies the four `std` can express
+//!   (`TCP_NODELAY`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, broadcast); the rest are
+//!   accepted and reported back verbatim because their effects are not
+//!   observable on a single-process host socket.
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{
-    Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs,
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener,
+    TcpStream, ToSocketAddrs, UdpSocket,
 };
 use std::time::{Duration, Instant};
 
@@ -30,16 +51,28 @@ use anyhow::{Context, Result};
 use crate::guest_memory::{
     read_i32, read_u16, read_u32, read_u64, write_u16, write_u32, write_u64,
 };
-use crate::kernel32::{low_u32, read_ansi_string_from_cpu};
+use crate::kernel32::{low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
+/// `AF_UNSPEC` (ws2def.h) — "any family" in `getaddrinfo` hints.
+const AF_UNSPEC: u16 = 0;
 /// `AF_INET` (ws2def.h).
 const AF_INET: u16 = 2;
+/// `AF_INET6` (ws2def.h).
+const AF_INET6: u16 = 23;
 /// `SOCK_STREAM` (winsock2.h).
 const SOCK_STREAM: i32 = 1;
+/// `SOCK_DGRAM` (winsock2.h).
+const SOCK_DGRAM: i32 = 2;
 /// `IPPROTO_TCP` (winsock2.h).
 const IPPROTO_TCP: i32 = 6;
+/// `IPPROTO_UDP` (winsock2.h).
+const IPPROTO_UDP: i32 = 17;
+/// `SOL_SOCKET` (winsock2.h).
+const SOL_SOCKET: i32 = 0xffff;
+/// `IPPROTO_IPV6` (ws2ipdef.h).
+const IPPROTO_IPV6: i32 = 41;
 /// `FD_SETSIZE` (winsock2.h).
 const FD_SETSIZE: usize = 64;
 /// `INVALID_SOCKET` — `(SOCKET)(~0)` (winsock2.h).
@@ -50,14 +83,63 @@ const SOCKET_ERROR: u64 = u64::MAX;
 const SOCKET_HANDLE_BASE: u64 = 0x5000_0000;
 /// Guest `sockaddr_in` size (16 bytes).
 const SOCKADDR_IN_SIZE: u64 = 16;
+/// Guest `sockaddr_in6` size (28 bytes).
+const SOCKADDR_IN6_SIZE: u64 = 28;
+/// `SOCKADDR_STORAGE` size (128 bytes) — how much a caller's buffer may hold.
+const SOCKADDR_STORAGE_SIZE: u64 = 128;
 /// Cap for one `send`/`recv` copy (real Winsock buffers are far smaller).
 const MAX_IO_COPY: usize = 64 * 1024 * 1024;
+/// Largest datagram the pre-fetch queue holds (the UDP maximum payload).
+const MAX_DATAGRAM: usize = 65_507;
 /// `FIONBIO` (winsock2.h), 32-bit `u_long` width.
 const FIONBIO_32: u32 = 0x8004_667E;
 /// `FIONBIO` (winsock2.h), 64-bit `u_long` width — what a Win64 guest passes.
 const FIONBIO_64: u32 = 0x8008_667E;
-/// Poll period of the `select` loop.
-const SELECT_POLL_PERIOD: Duration = Duration::from_millis(1);
+/// First poll period of the `select`/`WSAPoll` wait loop.
+const SELECT_POLL_PERIOD: Duration = Duration::from_micros(250);
+/// Largest `select` poll period; the loop starts at [`SELECT_POLL_PERIOD`] and
+/// backs off to this so an idle wait costs a handful of wakeups per second
+/// without adding visible latency to a reply that arrives mid-wait.
+const SELECT_POLL_MAX: Duration = Duration::from_millis(8);
+
+// Socket options this module acts on (winsock2.h / ws2ipdef.h).
+/// `TCP_NODELAY` at `IPPROTO_TCP` — applied with `TcpStream::set_nodelay`.
+const TCP_NODELAY: i32 = 0x0001;
+/// `SO_RCVTIMEO` — applied as the host read timeout.
+const SO_RCVTIMEO: i32 = 0x1006;
+/// `SO_SNDTIMEO` — applied as the host write timeout.
+const SO_SNDTIMEO: i32 = 0x1005;
+/// `SO_TYPE` — the socket type the guest asked for.
+const SO_TYPE: i32 = 0x1008;
+/// `SO_BROADCAST` at `SOL_SOCKET` — applied with `UdpSocket::set_broadcast`.
+const SO_BROADCAST: i32 = 0x0020;
+/// `IPV6_V6ONLY` at `IPPROTO_IPV6` — stored only: the host default is what a
+/// dual-stack guest expects, and `std` cannot change it.
+const IPV6_V6ONLY: i32 = 27;
+
+// `WSAPoll` event bits (winsock2.h).
+/// `POLLERR`.
+const POLLERR: u16 = 0x0001;
+/// `POLLHUP`.
+const POLLHUP: u16 = 0x0002;
+/// `POLLNVAL` — the descriptor is not a live socket.
+const POLLNVAL: u16 = 0x0004;
+/// `POLLWRNORM`.
+const POLLWRNORM: u16 = 0x0010;
+/// `POLLRDNORM`.
+const POLLRDNORM: u16 = 0x0100;
+/// `POLLRDBAND`.
+const POLLRDBAND: u16 = 0x0200;
+/// `POLLIN` = read normal + read band.
+const POLLIN: u16 = POLLRDNORM | POLLRDBAND;
+
+// `getnameinfo` flags (ws2tcpip.h).
+/// `NI_NUMERICHOST`.
+const NI_NUMERICHOST: u32 = 0x1;
+/// `NI_NAMEREQD`.
+const NI_NAMEREQD: u32 = 0x4;
+/// `EAI_NONAME`, which Winsock aliases to `WSAHOST_NOT_FOUND`.
+const EAI_NONAME: u32 = 11001;
 
 // Winsock error codes (winsock2.h). Only the ones this module produces.
 const WSA_NOT_ENOUGH_MEMORY: u32 = 10008;
@@ -92,6 +174,11 @@ pub struct Ws2State {
     /// Connections already pulled out of a listener by the `select` probe,
     /// keyed by the listener handle; drained by the next `accept`.
     pending_accepts: ahash::HashMap<u64, Vec<TcpStream>>,
+    /// Datagrams already pulled off a `UdpSocket` by the `select` probe, keyed
+    /// by the datagram socket handle; drained by the next `recv`/`recvfrom`.
+    pending_datagrams: ahash::HashMap<u64, VecDeque<(Vec<u8>, SocketAddr)>>,
+    /// Per-socket `setsockopt` state, keyed by handle.
+    options: ahash::HashMap<u64, SocketOptions>,
     /// Monotonic fake-`SOCKET` allocator.
     next_handle: u64,
     /// The `inet_ntoa` static buffer (16 bytes, allocated on first use).
@@ -103,6 +190,8 @@ impl Default for Ws2State {
         Self {
             sockets: ahash::HashMap::new(),
             pending_accepts: ahash::HashMap::new(),
+            pending_datagrams: ahash::HashMap::new(),
+            options: ahash::HashMap::new(),
             next_handle: SOCKET_HANDLE_BASE,
             ntoa_buf: 0,
         }
@@ -117,19 +206,105 @@ impl Ws2State {
         self.sockets.insert(handle, sock);
         handle
     }
+
+    /// Drop every trace of `handle`: the host object, a parked connection, a
+    /// parked datagram, and its option record.
+    fn remove_socket(&mut self, handle: u64) -> bool {
+        self.pending_accepts.remove(&handle);
+        self.pending_datagrams.remove(&handle);
+        self.options.remove(&handle);
+        self.sockets.remove(&handle).is_some()
+    }
+}
+
+/// The `setsockopt` record for one socket.
+///
+/// Every option a caller sets is stored verbatim and reported back by
+/// `getsockopt`, so an app that probes an option it just set sees it. The four
+/// options `std::net` can actually express are additionally applied to the
+/// host socket at set time; the rest are stored only, because their windows
+/// effect (Nagle coalescing, buffer sizing, IPv6-only) is not observable
+/// between two host sockets.
+#[derive(Debug, Default)]
+struct SocketOptions {
+    /// Last value set per `(level, optname)`, in guest byte order.
+    values: ahash::HashMap<(i32, i32), Vec<u8>>,
+}
+
+impl SocketOptions {
+    /// Record `value` as the current setting of `(level, optname)`.
+    fn set(&mut self, level: i32, optname: i32, value: &[u8]) {
+        self.values.insert((level, optname), value.to_vec());
+    }
+
+    /// The recorded value of `(level, optname)`, if the guest ever set it.
+    fn get(&self, level: i32, optname: i32) -> Option<&[u8]> {
+        self.values.get(&(level, optname)).map(Vec::as_slice)
+    }
 }
 
 /// Host side of a guest `SOCKET`.
 #[derive(Debug)]
 enum HostSocket {
-    /// `socket()`-created but not yet `bind()`-ed. `bind` materialises the
-    /// host listener; `connect` materialises the host stream.
-    Unbound,
+    /// `socket()`-created but not yet materialised. `bind`, `connect` and
+    /// `sendto` turn this into one of the shapes below; the family and type a
+    /// guest asked for decide which.
+    Unbound {
+        /// `AF_INET` or `AF_INET6`.
+        family: u16,
+        /// `SOCK_STREAM` or `SOCK_DGRAM`.
+        kind: SocketKind,
+    },
     /// Listening TCP endpoint (std::net binds and listens in one step).
     TcpListener(TcpListener),
     /// Connected TCP stream.
     TcpStream(TcpStream),
+    /// UDP endpoint. Datagram sockets have no separate listen/connect host
+    /// object, so a `bind`-ed one and a `connect`-ed one are the same shape.
+    Udp(UdpSocket),
 }
+
+/// The `SOCK_*` half of a guest socket, kept on [`HostSocket::Unbound`] so the
+/// datagram and stream paths can tell which host object to build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketKind {
+    /// `SOCK_STREAM` — backed by `TcpStream`/`TcpListener`.
+    Stream,
+    /// `SOCK_DGRAM` — backed by `UdpSocket`.
+    Dgram,
+}
+
+impl HostSocket {
+    /// The socket kind, or `None` for an endpoint whose kind the guest never
+    /// declared (never happens — every handle starts as `Unbound`).
+    fn kind(&self) -> Option<SocketKind> {
+        match self {
+            Self::Unbound { kind, .. } => Some(*kind),
+            Self::TcpListener(_) | Self::TcpStream(_) => Some(SocketKind::Stream),
+            Self::Udp(_) => Some(SocketKind::Dgram),
+        }
+    }
+
+    /// The address family, or `AF_UNSPEC` for a host object that cannot be
+    /// asked (`std::net` hides the family behind the address it reports).
+    fn family(&self) -> u16 {
+        match self {
+            Self::Unbound { family, .. } => *family,
+            Self::TcpListener(_) | Self::TcpStream(_) | Self::Udp(_) => AF_UNSPEC,
+        }
+    }
+
+    /// The wildcard address of `family` — what a datagram socket is bound to
+    /// when the guest calls `sendto` without a `bind` (Winsock auto-binds).
+    fn wildcard(family: u16) -> SocketAddr {
+        if family == AF_INET6 {
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+        } else {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        }
+    }
+}
+
 
 /// Canonical handler tail (the `HandlerContext::finish` shape, unwrapped).
 fn finish(engine: &mut dyn wie_cpu::CpuEngine, value: u64) -> Result<WinApiHandlerResult> {
@@ -173,52 +348,148 @@ fn wsa_error_from_io(io_error: &std::io::Error) -> u32 {
     }
 }
 
-/// Read a guest `sockaddr_in` (family u16, port u16 network-order, addr 4
-/// bytes). `None` for a NULL pointer, a too-short buffer, or a non-`AF_INET`
-/// family — the callers turn that into `WSAEINVAL`.
+/// A guest `sockaddr` in family-agnostic form.
+///
+/// `sockaddr_in` and `sockaddr_in6` share only the first four bytes (family,
+/// network-order port), so every handler reads through this enum instead of
+/// assuming IPv4 — that is what makes one code path serve both families.
+#[derive(Debug, Clone, Copy)]
+enum GuestSockAddr {
+    /// A 16-byte `sockaddr_in`.
+    V4(SocketAddrV4),
+    /// A 28-byte `sockaddr_in6`.
+    V6(SocketAddrV6),
+}
+
+impl GuestSockAddr {
+    /// The `std::net` form, for `bind`/`connect`/`sendto`.
+    fn to_socket_addr(self) -> SocketAddr {
+        match self {
+            Self::V4(addr) => SocketAddr::V4(addr),
+            Self::V6(addr) => SocketAddr::V6(addr),
+        }
+    }
+
+    /// Wrap a host address, discarding the flow/scope metadata `std` reports
+    /// as zero for a connected endpoint.
+    fn from_socket_addr(addr: SocketAddr) -> Self {
+        match addr {
+            SocketAddr::V4(addr) => Self::V4(addr),
+            SocketAddr::V6(addr) => Self::V6(addr),
+        }
+    }
+
+    /// The guest `sockaddr` byte length this address occupies.
+    fn length(self) -> u64 {
+        match self {
+            Self::V4(_) => SOCKADDR_IN_SIZE,
+            Self::V6(_) => SOCKADDR_IN6_SIZE,
+        }
+    }
+
+    /// The address without its port, for `inet_ntop`-style formatting.
+    fn ip(self) -> IpAddr {
+        match self {
+            Self::V4(addr) => IpAddr::V4(*addr.ip()),
+            Self::V6(addr) => IpAddr::V6(*addr.ip()),
+        }
+    }
+
+    /// The port in host byte order.
+    fn port(self) -> u16 {
+        match self {
+            Self::V4(addr) => addr.port(),
+            Self::V6(addr) => addr.port(),
+        }
+    }
+}
+
+/// Read a guest `sockaddr_in` or `sockaddr_in6`.
+///
+/// `None` for a NULL pointer, a buffer too short for the address its family
+/// needs, or a family this module does not implement — the callers turn that
+/// into `WSAEINVAL`, never into a silently wrong connection.
 fn read_guest_sockaddr(
     engine: &mut dyn wie_cpu::CpuEngine,
     name_va: u64,
     namelen: u64,
-) -> Result<Option<SocketAddrV4>> {
-    if name_va == 0 || namelen < SOCKADDR_IN_SIZE {
+) -> Result<Option<GuestSockAddr>> {
+    if name_va == 0 {
         return Ok(None);
     }
     let family = read_u16(engine, name_va)?;
-    if family != AF_INET {
-        return Ok(None);
+    let port = read_u16(engine, name_va.wrapping_add(2))?.swap_bytes();
+    match family {
+        AF_INET if namelen >= SOCKADDR_IN_SIZE => {
+            let mut octets = [0_u8; 4];
+            engine.mem_read(name_va.wrapping_add(4), &mut octets)?;
+            Ok(Some(GuestSockAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(octets),
+                port,
+            ))))
+        }
+        AF_INET6 if namelen >= SOCKADDR_IN6_SIZE => {
+            // sockaddr_in6: family(2) port(2) flowinfo(4) addr(16) scope_id(4).
+            let flowinfo = read_u32(engine, name_va.wrapping_add(4))?;
+            let mut octets = [0_u8; 16];
+            engine.mem_read(name_va.wrapping_add(8), &mut octets)?;
+            let scope_id = read_u32(engine, name_va.wrapping_add(24))?;
+            Ok(Some(GuestSockAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(octets),
+                port,
+                flowinfo,
+                scope_id,
+            ))))
+        }
+        _ => Ok(None),
     }
-    let port_raw = read_u16(engine, name_va.wrapping_add(2))?;
-    let mut octets = [0_u8; 4];
-    engine.mem_read(name_va.wrapping_add(4), &mut octets)?;
-    Ok(Some(SocketAddrV4::new(
-        Ipv4Addr::from(octets),
-        port_raw.swap_bytes(),
-    )))
 }
 
-/// Write a host address into a guest `sockaddr_in`, updating `*namelen` to
-/// the full 16 bytes. `sin_zero` is left untouched (Windows zeroes it, but
-/// bind/connect callers never read it).
+/// Write a host address into a guest `sockaddr_in`/`sockaddr_in6`, updating
+/// `*namelen` to its full length.
+///
+/// A caller that supplied a too-small `*namelen` gets `WSAEFAULT` instead of a
+/// truncated address: half an address is worse than a reported error, and it is
+/// what Winsock does for both `getsockname` and `getpeername`.
 fn write_guest_sockaddr(
     engine: &mut dyn wie_cpu::CpuEngine,
     name_va: u64,
     namelen_va: u64,
-    addr: SocketAddrV4,
-) -> Result<()> {
+    addr: GuestSockAddr,
+) -> Result<std::result::Result<(), u32>> {
+    if name_va != 0 && namelen_va != 0 {
+        let supplied = u64::from(read_u32(engine, namelen_va)?);
+        if supplied != 0 && supplied < addr.length() {
+            return Ok(Err(WSAEFAULT));
+        }
+    }
     if name_va != 0 {
-        write_u16(engine, name_va, AF_INET)?;
-        write_u16(engine, name_va.wrapping_add(2), addr.port().swap_bytes())?;
-        engine.mem_write(name_va.wrapping_add(4), &addr.ip().octets())?;
+        match addr {
+            GuestSockAddr::V4(addr) => {
+                write_u16(engine, name_va, AF_INET)?;
+                write_u16(engine, name_va.wrapping_add(2), addr.port().swap_bytes())?;
+                engine.mem_write(name_va.wrapping_add(4), &addr.ip().octets())?;
+                // sin_zero: Windows zeroes the 8 padding bytes.
+                engine.mem_write(name_va.wrapping_add(8), &[0_u8; 8])?;
+            }
+            GuestSockAddr::V6(addr) => {
+                write_u16(engine, name_va, AF_INET6)?;
+                write_u16(engine, name_va.wrapping_add(2), addr.port().swap_bytes())?;
+                write_u32(engine, name_va.wrapping_add(4), addr.flowinfo())?;
+                engine
+                    .mem_write(name_va.wrapping_add(8), &addr.ip().octets())?;
+                write_u32(engine, name_va.wrapping_add(24), addr.scope_id())?;
+            }
+        }
     }
     if namelen_va != 0 {
         write_u32(
             engine,
             namelen_va,
-            u32::try_from(SOCKADDR_IN_SIZE).unwrap_or(0),
+            u32::try_from(addr.length()).unwrap_or(0),
         )?;
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Read the socket handles of a guest `fd_set` (u32 count + u64 array).
@@ -269,61 +540,123 @@ fn read_select_timeout(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Result<O
     Ok(Some(Duration::new(secs, micros)))
 }
 
-/// Probe a socket for readability without consuming queued data.
+/// Probe one socket for the requested `POLL*` readiness bits without
+/// consuming anything the guest still has to read.
 ///
-/// A `TcpStream` is probed with `peek` (data stays queued); a `TcpListener`
-/// with a non-blocking `accept`, whose accepted connection is parked in
-/// [`Ws2State::pending_accepts`] and served by the next `accept` call. Both
-/// are restored to blocking mode after the probe. Unknown handles and
-/// genuine errors report "not ready" — the app's own call surfaces them.
-fn socket_readable(winsock: &mut Ws2State, handle: u64) -> bool {
-    let Some(slot) = winsock.sockets.get_mut(&handle) else {
-        return false;
+/// `POLLNVAL` for a handle this module does not own, which is what both
+/// `select` (as "not ready") and `WSAPoll` (as `revents = POLLNVAL`) need.
+///
+/// TCP and datagram readiness cannot be observed without consuming what is
+/// queued, so the probe parks the connection (in [`Ws2State::pending_accepts`])
+/// or the datagram (in [`Ws2State::pending_datagrams`]) and the next `accept` /
+/// `recv`/`recvfrom` serves it from there. The socket is removed from the table
+/// for the duration of the probe so the borrow of it and the parked queue can
+/// coexist; the probe is a cold path (a poll, not a data transfer).
+///
+/// `POLLOUT` reports "the send side is open" rather than "the send buffer has
+/// room": a true answer needs host `poll(2)`, which this crate denies. A
+/// listener and an unmaterialised socket are never writable, matching Winsock.
+fn probe_events(winsock: &mut Ws2State, handle: u64, events: u16) -> u16 {
+    let Some(mut socket) = winsock.sockets.remove(&handle) else {
+        return POLLNVAL;
     };
-    match slot {
-        HostSocket::TcpStream(stream) => {
-            if stream.set_nonblocking(true).is_err() {
-                return false;
-            }
-            let mut probe = [0_u8; 1];
-            // Ok(0) = peer closed (readable, EOF); Ok(_) = data queued (readable).
-            let readable = stream.peek(&mut probe).is_ok();
-            drop(stream.set_nonblocking(false));
-            readable
-        }
-        HostSocket::TcpListener(listener) => {
-            if listener.set_nonblocking(true).is_err() {
-                return false;
-            }
-            let readable = match listener.accept() {
-                Ok((stream, _peer)) => {
-                    winsock
-                        .pending_accepts
-                        .entry(handle)
-                        .or_default()
-                        .push(stream);
-                    true
-                }
-                Err(_) => false,
-            };
-            drop(listener.set_nonblocking(false));
-            readable
-        }
-        HostSocket::Unbound => false,
+    let mut ready = 0;
+    if (events & POLLIN) != 0 {
+        ready |= match &mut socket {
+            HostSocket::TcpStream(stream) => stream_read_ready(stream),
+            HostSocket::TcpListener(listener) => listener_read_ready(listener, winsock, handle),
+            HostSocket::Udp(datagram) => datagram_read_ready(datagram, winsock, handle),
+            HostSocket::Unbound { .. } => 0,
+        };
     }
+    if (events & POLLWRNORM) != 0 && socket_write_ready(&mut socket) {
+        ready |= POLLWRNORM;
+    }
+    winsock.sockets.insert(handle, socket);
+    ready & (events | POLLERR | POLLHUP | POLLNVAL)
 }
 
-/// Probe a socket for writability with a zero-length write (non-consuming).
-///
-/// A zero-length write succeeds whenever the send side is open, so this
-/// reports a shutdown/closed stream as not-ready and everything else as
-/// ready — TCP send buffers are normally available and a true check needs
-/// host `poll(2)`, which this crate denies (no FFI).
+/// Whether a socket is readable — the `select` `readfds` question.
+fn socket_readable(winsock: &mut Ws2State, handle: u64) -> bool {
+    (probe_events(winsock, handle, POLLIN) & POLLIN) != 0
+}
+
+/// Whether a socket is writable — the `select` `writefds` question.
 fn socket_writable(winsock: &mut Ws2State, handle: u64) -> bool {
-    let Some(slot) = winsock.sockets.get_mut(&handle) else {
-        return false;
+    (probe_events(winsock, handle, POLLWRNORM) & POLLWRNORM) != 0
+}
+
+/// Readiness of a connected TCP stream: `peek` leaves the bytes queued, and
+/// `Ok(0)` is the peer's EOF — readable, and hung up.
+fn stream_read_ready(stream: &mut TcpStream) -> u16 {
+    if stream.set_nonblocking(true).is_err() {
+        return 0;
+    }
+    let mut probe = [0_u8; 1];
+    let bits = match stream.peek(&mut probe) {
+        Ok(0) => POLLIN | POLLHUP,
+        Ok(_) => POLLIN,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+        Err(_) => POLLERR,
     };
-    match slot {
+    drop(stream.set_nonblocking(false));
+    bits
+}
+
+/// Readiness of a listener: a non-blocking `accept` that parks the connection.
+fn listener_read_ready(listener: &mut TcpListener, winsock: &mut Ws2State, handle: u64) -> u16 {
+    if listener.set_nonblocking(true).is_err() {
+        return 0;
+    }
+    let bits = match listener.accept() {
+        Ok((stream, _peer)) => {
+            winsock
+                .pending_accepts
+                .entry(handle)
+                .or_default()
+                .push(stream);
+            POLLIN
+        }
+        Err(_) => 0,
+    };
+    drop(listener.set_nonblocking(false));
+    bits
+}
+
+/// Readiness of a datagram socket: a non-blocking `recv_from` whose datagram is
+/// parked, or a queue that already holds one.
+fn datagram_read_ready(datagram: &mut UdpSocket, winsock: &mut Ws2State, handle: u64) -> u16 {
+    if winsock
+        .pending_datagrams
+        .get(&handle)
+        .is_some_and(|queue| !queue.is_empty())
+    {
+        return POLLIN;
+    }
+    if datagram.set_nonblocking(true).is_err() {
+        return 0;
+    }
+    let mut buffer = vec![0_u8; MAX_DATAGRAM];
+    let bits = match datagram.recv_from(&mut buffer) {
+        Err(_) => 0,
+        Ok((len, peer)) => {
+            buffer.truncate(len);
+            winsock
+                .pending_datagrams
+                .entry(handle)
+                .or_default()
+                .push_back((buffer, peer));
+            POLLIN
+        }
+    };
+    drop(datagram.set_nonblocking(false));
+    bits
+}
+
+/// Whether the send side of a socket is open: a zero-length write succeeds
+/// exactly while it is, so a shutdown/closed stream reports not-ready.
+fn socket_write_ready(socket: &mut HostSocket) -> bool {
+    match socket {
         HostSocket::TcpStream(stream) => {
             if stream.set_nonblocking(true).is_err() {
                 return false;
@@ -332,8 +665,20 @@ fn socket_writable(winsock: &mut Ws2State, handle: u64) -> bool {
             drop(stream.set_nonblocking(false));
             writable
         }
-        HostSocket::TcpListener(_) | HostSocket::Unbound => false,
+        // A datagram socket has no send buffer to fill and no peer to fail.
+        HostSocket::Udp(_) => true,
+        // Nothing is queued behind an unbound socket, and a listener has no
+        // send side at all.
+        HostSocket::TcpListener(_) | HostSocket::Unbound { .. } => false,
     }
+}
+
+/// Take a datagram the readiness probe parked, if any.
+fn take_pending_datagram(winsock: &mut Ws2State, handle: u64) -> Option<(Vec<u8>, SocketAddr)> {
+    winsock
+        .pending_datagrams
+        .get_mut(&handle)
+        .and_then(VecDeque::pop_front)
 }
 
 crate::soft_dispatch::soft_exports! {
@@ -346,6 +691,8 @@ crate::soft_dispatch::soft_exports! {
     ("getaddrinfo", handle_getaddrinfo),
     ("getaddrinfow", handle_getaddrinfow),
     ("gethostbyname", handle_gethostbyname),
+    ("getnameinfo", handle_getnameinfo),
+    ("getnameinfow", handle_getnameinfo_w),
     ("getpeername", handle_getpeername),
     ("getsockname", handle_getsockname),
     ("getsockopt", handle_getsockopt),
@@ -362,13 +709,14 @@ crate::soft_dispatch::soft_exports! {
     ("ntohl", handle_htonl),
     ("ntohs", handle_ntohs),
     ("recv", handle_recv),
-    ("recvfrom", handle_recv),
+    ("recvfrom", handle_recvfrom),
     ("select", handle_select),
     ("send", handle_send),
-    ("sendto", handle_send),
+    ("sendto", handle_sendto),
     ("setsockopt", handle_setsockopt),
     ("shutdown", handle_shutdown),
     ("socket", handle_socket),
+    ("wsaaddresstostringa", handle_wsa_address_to_string_a),
     ("wsaaddresstostringw", handle_wsa_address_to_string_w),
     ("wsacleanup", handle_wsacleanup),
     ("wsacloseevent", handle_wsa_close_event),
@@ -378,13 +726,17 @@ crate::soft_dispatch::soft_exports! {
     ("wsaioctl", handle_wsa_ioctl),
     ("wsapoll", handle_wsa_poll),
     ("wsarecv", handle_wsa_recv),
+    ("wsarecvfrom", handle_wsa_recv_from),
     ("wsaresetevent", handle_wsa_reset_event),
     ("wsasend", handle_wsa_send),
+    ("wsasendto", handle_wsa_send_to),
     ("wsasetevent", handle_wsa_set_event),
     ("wsasetlasterror", handle_wsasetlasterror),
     ("wsasocketa", handle_socket),
     ("wsasocketw", handle_socket),
     ("wsastartup", handle_wsastartup),
+    ("wsastringtoaddressa", handle_wsa_string_to_address_a),
+    ("wsastringtoaddressw", handle_wsa_string_to_address_w),
     ("wsawaitformultipleevents", handle_wsa_wait_for_multiple_events),
 }
 
@@ -458,28 +810,38 @@ fn handle_wsasetlasterror(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
 /// `SOCKET socket(int af, int type, int protocol)`
 ///
-/// Only `AF_INET` + `SOCK_STREAM` is backed by a host socket. The handle
-/// starts as [`HostSocket::Unbound`]; `bind`/`connect` materialise the host
-/// object.
+/// Accepts `AF_INET`/`AF_INET6` crossed with `SOCK_STREAM`/`SOCK_DGRAM`. The
+/// handle starts as [`HostSocket::Unbound`] carrying that pair; `bind`,
+/// `connect` and `sendto` materialise the host object the pair implies.
 fn handle_socket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let address_family = low_u32(engine.read_rcx()?, "socket af")?;
     let socket_type = low_u32(engine.read_rdx()?, "socket type")?;
     let proto = low_u32(engine.read_r8()?, "socket protocol")?;
-    if address_family != u32::from(AF_INET) {
-        return finish_wsa_error(engine, state, WSAEAFNOSUPPORT);
-    }
-    if socket_type != u32::try_from(SOCK_STREAM).unwrap_or(0) {
+    let family = match address_family {
+        2 => AF_INET,
+        23 => AF_INET6,
+        _ => return finish_wsa_error(engine, state, WSAEAFNOSUPPORT),
+    };
+    let kind = if socket_type == u32::try_from(SOCK_STREAM).unwrap_or(u32::MAX) {
+        SocketKind::Stream
+    } else if socket_type == u32::try_from(SOCK_DGRAM).unwrap_or(u32::MAX) {
+        SocketKind::Dgram
+    } else {
         return finish_wsa_error(engine, state, WSAESOCKTNOSUPPORT);
-    }
-    // A non-zero protocol must be TCP for a stream socket.
-    if proto != 0 && proto != u32::try_from(IPPROTO_TCP).unwrap_or(0) {
+    };
+    // A non-zero protocol must be the one the socket type implies.
+    let implied = match kind {
+        SocketKind::Stream => IPPROTO_TCP,
+        SocketKind::Dgram => IPPROTO_UDP,
+    };
+    if proto != 0 && proto != u32::try_from(implied).unwrap_or(u32::MAX) {
         return finish_wsa_error(engine, state, WSAEPROTONOSUPPORT);
     }
     let handle = {
         let winsock = state.ws2();
-        winsock.insert_socket(HostSocket::Unbound)
+        winsock.insert_socket(HostSocket::Unbound { family, kind })
     };
     finish(engine, handle)
 }
@@ -491,9 +853,7 @@ fn handle_closesocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let socket = engine.read_rcx()?;
     let (value, err) = {
         let winsock = state.ws2();
-        let removed = winsock.sockets.remove(&socket).is_some();
-        winsock.pending_accepts.remove(&socket);
-        if removed {
+        if winsock.remove_socket(socket) {
             (0, 0)
         } else {
             (SOCKET_ERROR, WSAENOTSOCK)
@@ -507,8 +867,9 @@ fn handle_closesocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 
 /// `int bind(SOCKET s, const struct sockaddr *name, int namelen)`
 ///
-/// Materialises the host listener on the guest address. `std::net` binds and
-/// listens in one step, so `listen` below is then a no-op.
+/// Materialises the host endpoint on the guest address: a `TcpListener` for a
+/// stream socket, a `UdpSocket` for a datagram one. `std::net` binds and
+/// listens a TCP socket in one step, so `listen` below is then a no-op.
 fn handle_bind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -518,17 +879,28 @@ fn handle_bind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let Some(addr) = read_guest_sockaddr(engine, name_va, namelen)? else {
         return finish_wsa_error(engine, state, WSAEINVAL);
     };
+    let guest_addr = addr.to_socket_addr();
     let (value, err) = {
         let winsock = state.ws2();
         match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
-                HostSocket::Unbound => match TcpListener::bind(SocketAddr::V4(addr)) {
-                    Ok(listener) => {
-                        *slot = HostSocket::TcpListener(listener);
-                        (0, 0)
+                HostSocket::Unbound { kind, .. } => {
+                    let bound = match kind {
+                        SocketKind::Stream => TcpListener::bind(guest_addr)
+                            .map(HostSocket::TcpListener)
+                            .map_err(|e| wsa_error_from_io(&e)),
+                        SocketKind::Dgram => UdpSocket::bind(guest_addr)
+                            .map(HostSocket::Udp)
+                            .map_err(|e| wsa_error_from_io(&e)),
+                    };
+                    match bound {
+                        Ok(host) => {
+                            *slot = host;
+                            (0, 0)
+                        }
+                        Err(code) => (SOCKET_ERROR, code),
                     }
-                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
-                },
+                }
                 _ => (SOCKET_ERROR, WSAEINVAL),
             },
             None => (SOCKET_ERROR, WSAENOTSOCK),
@@ -540,8 +912,9 @@ fn handle_bind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     finish(engine, value)
 }
 
-/// `int listen(SOCKET s, int backlog)` — a no-op on a bound socket (std::net
-/// already listens); `WSAEINVAL` before `bind`, like Windows.
+/// `int listen(SOCKET s, int backlog)` — a no-op on a bound TCP socket
+/// (std::net already listens); `WSAEOPNOTSUPP` on a datagram socket, which
+/// Winsock rejects the same way.
 fn handle_listen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -552,7 +925,8 @@ fn handle_listen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
         match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
                 HostSocket::TcpListener(_) => (0, 0),
-                HostSocket::Unbound | HostSocket::TcpStream(_) => (SOCKET_ERROR, WSAEINVAL),
+                HostSocket::Udp(_) => (SOCKET_ERROR, WSAEOPNOTSUPP),
+                HostSocket::Unbound { .. } | HostSocket::TcpStream(_) => (SOCKET_ERROR, WSAEINVAL),
             },
             None => (SOCKET_ERROR, WSAENOTSOCK),
         }
@@ -585,23 +959,38 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
                     Some(stream) => {
                         let peer = stream.peer_addr().ok();
                         let handle = winsock.insert_socket(HostSocket::TcpStream(stream));
-                        if let Some(SocketAddr::V4(peer_v4)) = peer {
-                            write_guest_sockaddr(engine, addr_va, addrlen_va, peer_v4)?;
+                        if let Some(peer) = peer {
+                            write_guest_sockaddr(
+                                engine,
+                                addr_va,
+                                addrlen_va,
+                                GuestSockAddr::from_socket_addr(peer),
+                            )?
+                            .map_err(|_| anyhow::anyhow!("accept peer address too long"))?;
                         }
                         (handle, 0)
                     }
                     None => match listener.accept() {
-                        Ok((stream, SocketAddr::V4(peer))) => {
+                        Ok((stream, peer)) => {
                             let handle = winsock.insert_socket(HostSocket::TcpStream(stream));
-                            write_guest_sockaddr(engine, addr_va, addrlen_va, peer)?;
+                            write_guest_sockaddr(
+                                engine,
+                                addr_va,
+                                addrlen_va,
+                                GuestSockAddr::from_socket_addr(peer),
+                            )?
+                            .map_err(|_| anyhow::anyhow!("accept peer address too long"))?;
                             (handle, 0)
                         }
-                        Ok((_stream, _)) => (INVALID_SOCKET, WSAEAFNOSUPPORT),
                         Err(e) => (INVALID_SOCKET, wsa_error_from_io(&e)),
                     },
                 }
             }
-            _ => (INVALID_SOCKET, WSAENOTSOCK),
+            // A datagram socket has no connection to accept.
+            Some(HostSocket::Udp(_)) => (INVALID_SOCKET, WSAEOPNOTSUPP),
+            Some(HostSocket::Unbound { .. } | HostSocket::TcpStream(_)) | None => {
+                (INVALID_SOCKET, WSAENOTSOCK)
+            }
         }
     };
     if err != 0 {
@@ -612,8 +1001,9 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 
 /// `int connect(SOCKET s, const struct sockaddr *name, int namelen)`
 ///
-/// Materialises the host stream. A refused loopback connect surfaces
-/// `WSAECONNREFUSED` through the last-error slot.
+/// Materialises the host stream, or — for a datagram socket — records the
+/// default peer that a later `send`/`recv` addresses. A refused loopback
+/// connect surfaces `WSAECONNREFUSED` through the last-error slot.
 fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -623,15 +1013,37 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let Some(addr) = read_guest_sockaddr(engine, name_va, namelen)? else {
         return finish_wsa_error(engine, state, WSAEINVAL);
     };
+    let guest_addr = addr.to_socket_addr();
     let (value, err) = {
         let winsock = state.ws2();
         match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
-                HostSocket::Unbound => match TcpStream::connect(SocketAddr::V4(addr)) {
-                    Ok(stream) => {
-                        *slot = HostSocket::TcpStream(stream);
-                        (0, 0)
+                HostSocket::Unbound { kind, family } => match kind {
+                    SocketKind::Stream => match TcpStream::connect(guest_addr) {
+                        Ok(stream) => {
+                            *slot = HostSocket::TcpStream(stream);
+                            (0, 0)
+                        }
+                        Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
+                    },
+                    SocketKind::Dgram => {
+                        let create = UdpSocket::bind(HostSocket::wildcard(*family))
+                            .map_err(|e| wsa_error_from_io(&e));
+                        match create {
+                            Ok(datagram) => match datagram.connect(guest_addr) {
+                                Ok(()) => {
+                                    *slot = HostSocket::Udp(datagram);
+                                    (0, 0)
+                                }
+                                Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
+                            },
+                            Err(code) => (SOCKET_ERROR, code),
+                        }
                     }
+                },
+                // Re-connecting a datagram socket just moves the default peer.
+                HostSocket::Udp(datagram) => match datagram.connect(guest_addr) {
+                    Ok(()) => (0, 0),
                     Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
                 },
                 HostSocket::TcpStream(_) => (SOCKET_ERROR, WSAEISCONN),
@@ -646,10 +1058,61 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     finish(engine, value)
 }
 
+/// Read the guest buffer of a `send`-family call.
+///
+/// `Ok(None)` when the request exceeds [`MAX_IO_COPY`] — the caller reports
+/// `WSAEINVAL` rather than allocating whatever the guest asked for.
+fn read_io_buffer(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    buf_va: u64,
+    len: u32,
+) -> Result<Option<Vec<u8>>> {
+    let len_usize = usize::try_from(len).context("I/O length does not fit usize")?;
+    if len_usize > MAX_IO_COPY {
+        return Ok(None);
+    }
+    let mut bytes = vec![0_u8; len_usize];
+    if len_usize != 0 {
+        engine.mem_read(buf_va, &mut bytes)?;
+    }
+    Ok(Some(bytes))
+}
+
+/// The host datagram socket for `handle`, materialising a wildcard-bound one
+/// when the guest used `sendto`/`recvfrom` on a socket it never bound.
+///
+/// Winsock implicitly binds there too; without it the guest would have no
+/// ephemeral port to send from or receive on.
+fn ensure_datagram(winsock: &mut Ws2State, handle: u64) -> Option<&mut UdpSocket> {
+    let mut socket = winsock.sockets.remove(&handle)?;
+    if matches!(
+        socket,
+        HostSocket::Unbound {
+            kind: SocketKind::Dgram,
+            ..
+        }
+    ) {
+        let family = socket.family();
+        match UdpSocket::bind(HostSocket::wildcard(family)) {
+            Ok(datagram) => socket = HostSocket::Udp(datagram),
+            Err(_) => {
+                winsock.sockets.insert(handle, socket);
+                return None;
+            }
+        }
+    }
+    winsock.sockets.insert(handle, socket);
+    match winsock.sockets.get_mut(&handle)? {
+        HostSocket::Udp(datagram) => Some(datagram),
+        _ => None,
+    }
+}
+
 /// `int send(SOCKET s, const char *buf, int len, int flags)`
 ///
 /// Blocks until the host accepts the bytes (the guest thread blocks, like a
-/// park). Flags are ignored — `MSG_DONTROUTE` has no loopback effect.
+/// park). On a connected datagram socket this sends one datagram to the peer.
+/// Flags are ignored — `MSG_DONTROUTE` has no loopback effect.
 fn handle_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -657,12 +1120,9 @@ fn handle_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let buf_va = engine.read_rdx()?;
     let len = low_u32(engine.read_r8()?, "send len")?;
     let _flags = engine.read_r9()?;
-    let len_usize = usize::try_from(len).context("send len does not fit usize")?;
-    if len_usize > MAX_IO_COPY {
+    let Some(bytes) = read_io_buffer(engine, buf_va, len)? else {
         return finish_wsa_error(engine, state, WSAEINVAL);
-    }
-    let mut bytes = vec![0_u8; len_usize];
-    engine.mem_read(buf_va, &mut bytes)?;
+    };
     let (value, err) = {
         let winsock = state.ws2();
         match winsock.sockets.get_mut(&socket) {
@@ -670,7 +1130,68 @@ fn handle_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
                 Ok(transferred) => (u64::try_from(transferred).unwrap_or(0), 0),
                 Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
             },
-            _ => (SOCKET_ERROR, WSAENOTSOCK),
+            Some(HostSocket::Udp(datagram)) => match datagram.send(&bytes) {
+                Ok(transferred) => (u64::try_from(transferred).unwrap_or(0), 0),
+                Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
+            },
+            Some(HostSocket::Unbound { .. } | HostSocket::TcpListener(_)) => {
+                (SOCKET_ERROR, WSAENOTCONN)
+            }
+            None => (SOCKET_ERROR, WSAENOTSOCK),
+        }
+    };
+    if err != 0 {
+        return finish_wsa_error(engine, state, err);
+    }
+    finish(engine, value)
+}
+
+/// `int sendto(SOCKET s, const char *buf, int len, int flags,
+///             const struct sockaddr *to, int tolen)`
+///
+/// One datagram to `to`. On a stream socket the address is ignored and the
+/// bytes go down the existing connection — what Winsock documents.
+fn handle_sendto(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let socket = engine.read_rcx()?;
+    let buf_va = engine.read_rdx()?;
+    let len = low_u32(engine.read_r8()?, "sendto len")?;
+    let _flags = engine.read_r9()?;
+    let to_va = arg(engine, 4)?;
+    let tolen = arg(engine, 5)?;
+    let Some(bytes) = read_io_buffer(engine, buf_va, len)? else {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    };
+    let Some(destination) = read_guest_sockaddr(engine, to_va, tolen)? else {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    };
+    let target = destination.to_socket_addr();
+    let (value, err) = {
+        let winsock = state.ws2();
+        let is_stream = matches!(
+            winsock.sockets.get(&socket),
+            Some(HostSocket::TcpStream(_))
+        );
+        if is_stream {
+            match winsock.sockets.get_mut(&socket) {
+                Some(HostSocket::TcpStream(stream)) => match stream.write(&bytes) {
+                    Ok(transferred) => (u64::try_from(transferred).unwrap_or(0), 0),
+                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
+                },
+                _ => (SOCKET_ERROR, WSAENOTSOCK),
+            }
+        } else {
+            match ensure_datagram(winsock, socket) {
+                Some(datagram) => match datagram.send_to(&bytes, target) {
+                    Ok(transferred) => (u64::try_from(transferred).unwrap_or(0), 0),
+                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
+                },
+                None => match winsock.sockets.contains_key(&socket) {
+                    true => (SOCKET_ERROR, WSAENOTCONN),
+                    false => (SOCKET_ERROR, WSAENOTSOCK),
+                },
+            }
         }
     };
     if err != 0 {
@@ -687,30 +1208,135 @@ fn handle_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let buf_va = engine.read_rdx()?;
     let len = low_u32(engine.read_r8()?, "recv len")?;
     let _flags = engine.read_r9()?;
-    let len_usize = usize::try_from(len).context("recv len does not fit usize")?;
-    if len_usize > MAX_IO_COPY {
+    let cap = usize::try_from(len).context("recv len does not fit usize")?;
+    if cap > MAX_IO_COPY {
         return finish_wsa_error(engine, state, WSAEINVAL);
     }
-    let mut bytes = vec![0_u8; len_usize];
+    let mut bytes = vec![0_u8; cap];
     let (value, err) = {
         let winsock = state.ws2();
-        match winsock.sockets.get_mut(&socket) {
-            Some(HostSocket::TcpStream(stream)) => match stream.read(&mut bytes) {
-                Ok(0) => (0, 0), // graceful peer close → recv returns 0
-                Ok(transferred) => {
-                    let written = bytes
-                        .get(..transferred)
-                        .context("recv slice out of range")?;
-                    engine.mem_write(buf_va, written)?;
-                    (u64::try_from(transferred).unwrap_or(0), 0)
+        if let Some((parked, _peer)) = take_pending_datagram(winsock, socket) {
+            let copied = parked.len().min(cap);
+            let slice = parked.get(..copied).context("datagram slice out of range")?;
+            engine.mem_write(buf_va, slice)?;
+            (u64::try_from(copied).unwrap_or(0), 0)
+        } else {
+            match winsock.sockets.get_mut(&socket) {
+                Some(HostSocket::TcpStream(stream)) => match stream.read(&mut bytes) {
+                    Ok(0) => (0, 0), // graceful peer close → recv returns 0
+                    Ok(transferred) => {
+                        let written = bytes
+                            .get(..transferred)
+                            .context("recv slice out of range")?;
+                        engine.mem_write(buf_va, written)?;
+                        (u64::try_from(transferred).unwrap_or(0), 0)
+                    }
+                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
+                },
+                Some(HostSocket::Udp(datagram)) => match datagram.recv(&mut bytes) {
+                    Ok(transferred) => {
+                        let written = bytes
+                            .get(..transferred)
+                            .context("recv slice out of range")?;
+                        engine.mem_write(buf_va, written)?;
+                        (u64::try_from(transferred).unwrap_or(0), 0)
+                    }
+                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
+                },
+                Some(HostSocket::Unbound { .. } | HostSocket::TcpListener(_)) => {
+                    (SOCKET_ERROR, WSAENOTCONN)
                 }
-                Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
-            },
-            _ => (SOCKET_ERROR, WSAENOTSOCK),
+                None => (SOCKET_ERROR, WSAENOTSOCK),
+            }
         }
     };
     if err != 0 {
         return finish_wsa_error(engine, state, err);
+    }
+    finish(engine, value)
+}
+
+/// `int recvfrom(SOCKET s, char *buf, int len, int flags,
+///               struct sockaddr *from, int *fromlen)`
+///
+/// One datagram from any sender, with the source address written back. On a
+/// stream socket it behaves as `recv` and reports the connected peer.
+fn handle_recvfrom(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let socket = engine.read_rcx()?;
+    let buf_va = engine.read_rdx()?;
+    let len = low_u32(engine.read_r8()?, "recvfrom len")?;
+    let _flags = engine.read_r9()?;
+    let from_va = arg(engine, 4)?;
+    let fromlen_va = arg(engine, 5)?;
+    let cap = usize::try_from(len).context("recvfrom len does not fit usize")?;
+    if cap > MAX_IO_COPY {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    let mut bytes = vec![0_u8; cap];
+    let (value, err, source) = {
+        let winsock = state.ws2();
+        if let Some((parked, peer)) = take_pending_datagram(winsock, socket) {
+            let copied = parked.len().min(cap);
+            let slice = parked.get(..copied).context("datagram slice out of range")?;
+            engine.mem_write(buf_va, slice)?;
+            (u64::try_from(copied).unwrap_or(0), 0, Some(peer))
+        } else if matches!(
+            winsock.sockets.get(&socket),
+            Some(HostSocket::TcpStream(_))
+        ) {
+            match winsock.sockets.get_mut(&socket) {
+                Some(HostSocket::TcpStream(stream)) => match stream.read(&mut bytes) {
+                    Ok(transferred) => {
+                        let written = bytes
+                            .get(..transferred)
+                            .context("recvfrom slice out of range")?;
+                        engine.mem_write(buf_va, written)?;
+                        let peer = stream.peer_addr().ok();
+                        (u64::try_from(transferred).unwrap_or(0), 0, peer)
+                    }
+                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e), None),
+                },
+                _ => (SOCKET_ERROR, WSAENOTSOCK, None),
+            }
+        } else if matches!(
+            winsock.sockets.get(&socket),
+            Some(HostSocket::TcpListener(_))
+        ) {
+            (SOCKET_ERROR, WSAENOTCONN, None)
+        } else if !winsock.sockets.contains_key(&socket) {
+            (SOCKET_ERROR, WSAENOTSOCK, None)
+        } else {
+            match ensure_datagram(winsock, socket) {
+                Some(datagram) => match datagram.recv_from(&mut bytes) {
+                    Ok((transferred, peer)) => {
+                        let written = bytes
+                            .get(..transferred)
+                            .context("recvfrom slice out of range")?;
+                        engine.mem_write(buf_va, written)?;
+                        (u64::try_from(transferred).unwrap_or(0), 0, Some(peer))
+                    }
+                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e), None),
+                },
+                // The socket exists but is not a datagram socket: a stream
+                // handle that was never connected has no peer to read from.
+                None => (SOCKET_ERROR, WSAENOTCONN, None),
+            }
+        }
+    };
+    if err != 0 {
+        return finish_wsa_error(engine, state, err);
+    }
+    if let Some(source) = source
+        && let Err(code) = write_guest_sockaddr(
+            engine,
+            from_va,
+            fromlen_va,
+            GuestSockAddr::from_socket_addr(source),
+        )?
+    {
+        return finish_wsa_error(engine, state, code);
     }
     finish(engine, value)
 }
@@ -722,35 +1348,38 @@ fn handle_getsockname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let socket = engine.read_rcx()?;
     let name_va = engine.read_rdx()?;
     let namelen_va = engine.read_r8()?;
-    let (value, err) = {
+    let (local, err) = {
         let winsock = state.ws2();
         match winsock.sockets.get_mut(&socket) {
-            Some(slot) => match slot {
-                HostSocket::TcpListener(listener) => match listener.local_addr() {
-                    Ok(SocketAddr::V4(addr)) => {
-                        write_guest_sockaddr(engine, name_va, namelen_va, addr)?;
-                        (0, 0)
-                    }
-                    Ok(_) => (SOCKET_ERROR, WSAEAFNOSUPPORT),
-                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
-                },
-                HostSocket::TcpStream(stream) => match stream.local_addr() {
-                    Ok(SocketAddr::V4(addr)) => {
-                        write_guest_sockaddr(engine, name_va, namelen_va, addr)?;
-                        (0, 0)
-                    }
-                    Ok(_) => (SOCKET_ERROR, WSAEAFNOSUPPORT),
-                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
-                },
-                HostSocket::Unbound => (SOCKET_ERROR, WSAEINVAL),
-            },
-            None => (SOCKET_ERROR, WSAENOTSOCK),
+            Some(slot) => {
+                let reported = match slot {
+                    HostSocket::TcpListener(listener) => listener.local_addr().ok(),
+                    HostSocket::TcpStream(stream) => stream.local_addr().ok(),
+                    HostSocket::Udp(datagram) => datagram.local_addr().ok(),
+                    HostSocket::Unbound { family, .. } => Some(HostSocket::wildcard(*family)),
+                };
+                match reported {
+                    Some(addr) => (Some(addr), 0),
+                    None => (None, WSASYSCALLFAILURE),
+                }
+            }
+            None => (None, WSAENOTSOCK),
         }
     };
     if err != 0 {
         return finish_wsa_error(engine, state, err);
     }
-    finish(engine, value)
+    if let Some(local) = local
+        && let Err(code) = write_guest_sockaddr(
+            engine,
+            name_va,
+            namelen_va,
+            GuestSockAddr::from_socket_addr(local),
+        )?
+    {
+        return finish_wsa_error(engine, state, code);
+    }
+    finish(engine, 0)
 }
 
 /// `int getpeername(SOCKET s, struct sockaddr *name, int *namelen)`
@@ -760,28 +1389,37 @@ fn handle_getpeername(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let socket = engine.read_rcx()?;
     let name_va = engine.read_rdx()?;
     let namelen_va = engine.read_r8()?;
-    let (value, err) = {
+    let (peer, err) = {
         let winsock = state.ws2();
         match winsock.sockets.get_mut(&socket) {
             Some(HostSocket::TcpStream(stream)) => match stream.peer_addr() {
-                Ok(SocketAddr::V4(addr)) => {
-                    write_guest_sockaddr(engine, name_va, namelen_va, addr)?;
-                    (0, 0)
-                }
-                Ok(_) => (SOCKET_ERROR, WSAEAFNOSUPPORT),
-                Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
+                Ok(addr) => (Some(addr), 0),
+                Err(e) => (None, wsa_error_from_io(&e)),
+            },
+            Some(HostSocket::Udp(datagram)) => match datagram.peer_addr() {
+                Ok(addr) => (Some(addr), 0),
+                // An unconnected datagram socket has no peer.
+                Err(_) => (None, WSAENOTCONN),
             },
             // Unbound / listening sockets are not connected.
-            Some(HostSocket::Unbound) | Some(HostSocket::TcpListener(_)) => {
-                (SOCKET_ERROR, WSAENOTCONN)
-            }
-            None => (SOCKET_ERROR, WSAENOTSOCK),
+            Some(HostSocket::Unbound { .. } | HostSocket::TcpListener(_)) => (None, WSAENOTCONN),
+            None => (None, WSAENOTSOCK),
         }
     };
     if err != 0 {
         return finish_wsa_error(engine, state, err);
     }
-    finish(engine, value)
+    if let Some(peer) = peer
+        && let Err(code) = write_guest_sockaddr(
+            engine,
+            name_va,
+            namelen_va,
+            GuestSockAddr::from_socket_addr(peer),
+        )?
+    {
+        return finish_wsa_error(engine, state, code);
+    }
+    finish(engine, 0)
 }
 
 /// `int shutdown(SOCKET s, int how)` — SD_RECEIVE=0, SD_SEND=1, SD_BOTH=2.
@@ -803,7 +1441,11 @@ fn handle_shutdown(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
                 Ok(()) => (0, 0),
                 Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
             },
-            _ => (SOCKET_ERROR, WSAENOTSOCK),
+            Some(HostSocket::Udp(_)) => (0, 0),
+            Some(HostSocket::Unbound { .. } | HostSocket::TcpListener(_)) => {
+                (SOCKET_ERROR, WSAENOTCONN)
+            }
+            None => (SOCKET_ERROR, WSAENOTSOCK),
         }
     };
     if err != 0 {
@@ -812,69 +1454,192 @@ fn handle_shutdown(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     finish(engine, value)
 }
 
+/// Decode a 4-byte little-endian option value (`BOOL`/`int` options).
+fn option_u32(value: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = value.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Apply one option to the host object, for the options `std::net` can express.
+///
+/// Everything else is only recorded (see [`SocketOptions`]). A host-level
+/// failure is returned as a Winsock code so `setsockopt` can report it, as
+/// Windows does — it never fails silently.
+fn apply_option(socket: &mut HostSocket, level: i32, optname: i32, value: &[u8]) -> Option<u32> {
+    let as_bool = option_u32(value).is_some_and(|raw| raw != 0);
+    match (level, optname) {
+        (IPPROTO_TCP, TCP_NODELAY) => match socket {
+            HostSocket::TcpStream(stream) => stream
+                .set_nodelay(as_bool)
+                .err()
+                .map(|e| wsa_error_from_io(&e)),
+            _ => None,
+        },
+        (SOL_SOCKET, SO_RCVTIMEO) => {
+            let timeout = option_u32(value)
+                .map(|millis| Duration::from_millis(u64::from(millis)))
+                .filter(|_| as_bool);
+            match socket {
+                HostSocket::TcpStream(stream) => {
+                    stream.set_read_timeout(timeout).err().map(|e| wsa_error_from_io(&e))
+                }
+                HostSocket::Udp(datagram) => datagram
+                    .set_read_timeout(timeout)
+                    .err()
+                    .map(|e| wsa_error_from_io(&e)),
+                _ => None,
+            }
+        }
+        (SOL_SOCKET, SO_SNDTIMEO) => {
+            let timeout = option_u32(value)
+                .map(|millis| Duration::from_millis(u64::from(millis)))
+                .filter(|_| as_bool);
+            match socket {
+                HostSocket::TcpStream(stream) => stream
+                    .set_write_timeout(timeout)
+                    .err()
+                    .map(|e| wsa_error_from_io(&e)),
+                _ => None,
+            }
+        }
+        // Stored only: `std::net` cannot change the host default, and the host
+        // default is what a dual-stack guest expects.
+        (IPPROTO_IPV6, IPV6_V6ONLY) => None,
+        (SOL_SOCKET, SO_BROADCAST) => match socket {
+            HostSocket::Udp(datagram) => datagram
+                .set_broadcast(as_bool)
+                .err()
+                .map(|e| wsa_error_from_io(&e)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// `int setsockopt(SOCKET s, int level, int optname, const char *optval,
 ///                 int optlen)`
 ///
-/// Accepts-and-ignores the common options (`SO_REUSEADDR`, `TCP_NODELAY`, …).
-/// The socket must exist and the option bytes are read (validating the guest
-/// buffer) but not interpreted — their effects are not observable on the
-/// loopback single-process model this lane implements.
+/// Records every option so `getsockopt` reports what the guest set, and applies
+/// the ones the host can honour: `TCP_NODELAY`, `SO_RCVTIMEO`, `SO_SNDTIMEO`
+/// and `SO_BROADCAST`. The rest (`SO_REUSEADDR`, `IPV6_V6ONLY`, buffer sizes,
+/// keep-alive, …) are accepted and stored: between two host sockets in one
+/// process their effects are not observable, and rejecting them would break
+/// every app that tunes them out of habit.
 fn handle_setsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let socket = engine.read_rcx()?;
-    let _level = engine.read_rdx()?;
-    let _optname = engine.read_r8()?;
+    let level = i32::try_from(low_u32(engine.read_rdx()?, "setsockopt level")?)
+        .context("setsockopt level")?;
+    let optname =
+        i32::try_from(low_u32(engine.read_r8()?, "setsockopt optname")?).context("optname")?;
     let optval_va = engine.read_r9()?;
     let optlen = low_u32(arg(engine, 4)?, "setsockopt optlen")?;
-    let probe_len = usize::try_from(optlen).unwrap_or(0).min(64);
-    let mut dummy = vec![0_u8; probe_len];
-    if optval_va != 0 && !dummy.is_empty() {
-        engine.mem_read(optval_va, &mut dummy)?;
+    let optlen_usize = usize::try_from(optlen).context("optlen does not fit usize")?;
+    if optlen_usize > MAX_IO_COPY {
+        return finish_wsa_error(engine, state, WSAEINVAL);
     }
-    let exists = {
+    let mut value = vec![0_u8; optlen_usize];
+    if optval_va != 0 && optlen_usize != 0 {
+        engine.mem_read(optval_va, &mut value)?;
+    }
+    let (value_out, err) = {
         let winsock = state.ws2();
-        winsock.sockets.contains_key(&socket)
+        match winsock.sockets.get_mut(&socket) {
+            Some(slot) => {
+                let applied = apply_option(slot, level, optname, &value);
+                winsock
+                    .options
+                    .entry(socket)
+                    .or_default()
+                    .set(level, optname, &value);
+                match applied {
+                    Some(code) => (SOCKET_ERROR, code),
+                    None => (0, 0),
+                }
+            }
+            None => (SOCKET_ERROR, WSAENOTSOCK),
+        }
     };
-    if !exists {
-        return finish_wsa_error(engine, state, WSAENOTSOCK);
+    if err != 0 {
+        return finish_wsa_error(engine, state, err);
     }
-    finish(engine, 0)
+    finish(engine, value_out)
 }
 
 /// `int getsockopt(SOCKET s, int level, int optname, char *optval,
 ///                 int *optlen)`
 ///
-/// Reports the option defaults the echo model can stand behind: a zero int
-/// and length 4 (SO_ERROR is 0 — no pending error; TCP_NODELAY is off).
+/// Reports what the guest last set; for an option it never set, the value
+/// Windows would report on a fresh socket — a zero `int` and length 4, which is
+/// exactly right for `SO_ERROR` (nothing pending) and `TCP_NODELAY` (off).
+/// `SO_TYPE` reports the socket type the guest asked for.
 fn handle_getsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let socket = engine.read_rcx()?;
-    let _level = engine.read_rdx()?;
-    let _optname = engine.read_r8()?;
+    let level = i32::try_from(low_u32(engine.read_rdx()?, "getsockopt level")?)
+        .context("getsockopt level")?;
+    let optname =
+        i32::try_from(low_u32(engine.read_r8()?, "getsockopt optname")?).context("optname")?;
     let optval_va = engine.read_r9()?;
     let optlen_va = arg(engine, 4)?;
-    let exists = {
+    if optlen_va == 0 {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    let supplied = usize::try_from(read_u32(engine, optlen_va)?).unwrap_or(0);
+    let (recorded, stored_type, err) = {
         let winsock = state.ws2();
-        winsock.sockets.contains_key(&socket)
+        match winsock.sockets.get(&socket) {
+            Some(slot) => {
+                let stored = winsock
+                    .options
+                    .get(&socket)
+                    .and_then(|options| options.get(level, optname))
+                    .map(<[u8]>::to_vec);
+                (stored, slot.kind(), 0)
+            }
+            None => (None, None, WSAENOTSOCK),
+        }
     };
-    if !exists {
-        return finish_wsa_error(engine, state, WSAENOTSOCK);
+    if err != 0 {
+        return finish_wsa_error(engine, state, err);
+    }
+    let value = recorded.unwrap_or_else(|| {
+        if level == SOL_SOCKET && optname == SO_TYPE {
+            let raw = match stored_type {
+                Some(SocketKind::Dgram) => u32::try_from(SOCK_DGRAM).unwrap_or(2),
+                _ => u32::try_from(SOCK_STREAM).unwrap_or(1),
+            };
+            return raw.to_le_bytes().to_vec();
+        }
+        0_u32.to_le_bytes().to_vec()
+    });
+    if optval_va != 0 && supplied < value.len() {
+        // Windows reports the required length and fails.
+        write_u32(
+            engine,
+            optlen_va,
+            u32::try_from(value.len()).unwrap_or(u32::MAX),
+        )?;
+        return finish_wsa_error(engine, state, WSAEFAULT);
     }
     if optval_va != 0 {
-        write_u32(engine, optval_va, 0)?;
+        engine.mem_write(optval_va, &value)?;
     }
-    if optlen_va != 0 {
-        write_u32(engine, optlen_va, 4)?;
-    }
+    write_u32(
+        engine,
+        optlen_va,
+        u32::try_from(value.len()).unwrap_or(u32::MAX),
+    )?;
     finish(engine, 0)
 }
 
 /// `int ioctlsocket(SOCKET s, long cmd, u_long *argp)`
 ///
 /// `FIONBIO` flips non-blocking mode (1 = non-blocking, 0 = blocking) on the
-/// host socket. Other commands fail with `WSAEINVAL` — honest, not faked.
+/// host socket; `SO_ERROR` is never pending, so `FIONREAD`-family commands and
+/// everything else fail with `WSAEINVAL` — honest, not faked.
 fn handle_ioctlsocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -888,17 +1653,21 @@ fn handle_ioctlsocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let (value, err) = {
         let winsock = state.ws2();
         match winsock.sockets.get_mut(&socket) {
-            Some(slot) => match slot {
-                HostSocket::TcpStream(stream) => match stream.set_nonblocking(enable) {
-                    Ok(()) => (0, 0),
-                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
-                },
-                HostSocket::TcpListener(listener) => match listener.set_nonblocking(enable) {
-                    Ok(()) => (0, 0),
-                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
-                },
-                HostSocket::Unbound => (SOCKET_ERROR, WSAEINVAL),
-            },
+            Some(slot) => {
+                let applied = match slot {
+                    HostSocket::TcpStream(stream) => Some(stream.set_nonblocking(enable)),
+                    HostSocket::TcpListener(listener) => Some(listener.set_nonblocking(enable)),
+                    HostSocket::Udp(datagram) => Some(datagram.set_nonblocking(enable)),
+                    HostSocket::Unbound { .. } => None,
+                };
+                match applied {
+                    Some(Ok(())) => (0, 0),
+                    Some(Err(e)) => (SOCKET_ERROR, wsa_error_from_io(&e)),
+                    // Nothing to switch yet: the mode takes effect when
+                    // `bind`/`connect` materialises the host object.
+                    None => (0, 0),
+                }
+            }
             None => (SOCKET_ERROR, WSAENOTSOCK),
         }
     };
@@ -911,12 +1680,18 @@ fn handle_ioctlsocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 /// `int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
 ///             const struct timeval *timeout)`
 ///
-/// KISS poll loop: every candidate socket is set non-blocking, probed, and
-/// restored to blocking. The probes are non-consuming — see
-/// [`socket_readable`]. `writefds` reports its streams ready (zero-length
-/// write probe). One probe round per millisecond until the timeout elapses;
-/// a NULL timeout waits forever. The result `fd_set`s are rewritten in place
-/// with the ready handles and the ready count returned.
+/// One non-consuming probe ([`probe_events`]) per candidate socket, repeated
+/// until something is ready or the timeout expires. The wait starts at
+/// [`SELECT_POLL_PERIOD`] and doubles up to [`SELECT_POLL_MAX`], so a parked
+/// select costs a few wakeups per second while still noticing a reply within
+/// 8 ms; a NULL `timeout` waits forever, as Winsock specifies. The result
+/// `fd_set`s are rewritten in place with the ready handles and the ready count
+/// returned.
+///
+/// `exceptfds` is drained of its matches but never reports one: out-of-band
+/// data needs `sockatmark`, which this crate cannot call. Reporting the set as
+/// not-ready is the honest answer — the guest's own `recv(MSG_OOB)` surfaces
+/// the truth.
 fn handle_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -931,9 +1706,8 @@ fn handle_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let timeout = read_select_timeout(engine, timeout_va)?;
     let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
 
-    let ready_reads;
-    let ready_writes;
-    loop {
+    let mut period = SELECT_POLL_PERIOD;
+    let (ready_reads, ready_writes) = loop {
         let (read_ready, write_ready) = {
             let winsock = state.ws2();
             (
@@ -950,22 +1724,20 @@ fn handle_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
             )
         };
         if !read_ready.is_empty() || !write_ready.is_empty() {
-            ready_reads = read_ready;
-            ready_writes = write_ready;
-            break;
+            break (read_ready, write_ready);
         }
-        match deadline {
-            None => std::thread::sleep(SELECT_POLL_PERIOD),
-            Some(d) => {
-                if Instant::now() >= d {
-                    ready_reads = Vec::new();
-                    ready_writes = Vec::new();
-                    break;
-                }
-                std::thread::sleep(SELECT_POLL_PERIOD);
-            }
+        // A zero timeout is a pure poll: one round, then report not-ready.
+        if timeout.is_some_and(|t| t.is_zero()) {
+            break (Vec::new(), Vec::new());
         }
-    }
+        std::thread::sleep(period);
+        period = period.saturating_mul(2).min(SELECT_POLL_MAX);
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            break (Vec::new(), Vec::new());
+        }
+    };
 
     write_fd_set(engine, readfds_va, &ready_reads)?;
     write_fd_set(engine, writefds_va, &ready_writes)?;
@@ -979,90 +1751,205 @@ fn handle_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     finish(engine, count)
 }
 
-/// `int getaddrinfo(const char *node, const char *service,
-///                  const struct addrinfo *hints, struct addrinfo **result)`
+/// One row of a guest `WSAPOLLFD` array, resolved.
+#[derive(Debug, Clone, Copy)]
+struct PollEntry {
+    /// Byte offset of the row in the guest array.
+    va: u64,
+    /// The guest `SOCKET`.
+    fd: u64,
+    /// The requested `POLL*` bits.
+    events: u16,
+}
+
+/// `int WSAPoll(LPWSAPOLLFD fdArray, ULONG fds, INT timeout)`
 ///
-/// Minimal resolver: "localhost", IP literals, and hostnames resolve through
-/// the host `ToSocketAddrs`; IPv4 only; single-result chain. The chain — one
-/// 48-byte `addrinfo` plus its 16-byte `sockaddr_in` and NUL-terminated
-/// canonical name — lives in one guest-heap block so `freeaddrinfo` frees a
-/// single chunk. A service *name* ("http") is not resolved (numeric ports
-/// only); a NULL node binds `INADDR_ANY`.
-fn handle_getaddrinfo(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+/// The same probe as `select`, over `WSAPOLLFD` rows instead of `fd_set`s:
+/// each row's `revents` is cleared and then set to the readiness bits the probe
+/// observed. `timeout` is milliseconds (`-1` waits forever, `0` polls once).
+/// A handle this module does not own reports `POLLNVAL`, exactly like Winsock,
+/// and counts towards the return value.
+fn handle_wsa_poll(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let node_va = engine.read_rcx()?;
-    let service_va = engine.read_rdx()?;
-    let hints_va = engine.read_r8()?;
-    let result_va = engine.read_r9()?;
-
-    // Clear *result up front — callers rely on it on failure.
-    if result_va == 0 {
-        return finish(engine, u64::from(WSAEFAULT));
+    let arr_va = engine.read_rcx()?;
+    let count = usize::try_from(low_u32(engine.read_rdx()?, "WSAPoll fds")?).unwrap_or(0);
+    let timeout_ms = i32::try_from(low_u32(engine.read_r8()?, "WSAPoll timeout")?)
+        .context("WSAPoll timeout")?;
+    if arr_va == 0 {
+        return finish_wsa_error(engine, state, WSAEINVAL);
     }
-    write_u64(engine, result_va, 0)?;
+    let mut entries = Vec::with_capacity(count.min(FD_SETSIZE));
+    for i in 0..count.min(FD_SETSIZE) {
+        // WSAPOLLFD on x64: fd (8), events (2), revents (2), pad (4).
+        let va = arr_va.wrapping_add(u64::try_from(i).unwrap_or(0).wrapping_mul(16));
+        entries.push(PollEntry {
+            va,
+            fd: read_u64(engine, va)?,
+            events: read_u16(engine, va.wrapping_add(8))?,
+        });
+    }
 
-    let node = if node_va == 0 {
-        String::new()
+    let deadline = if timeout_ms < 0 {
+        None
     } else {
-        read_ansi_string_from_cpu(engine, node_va, 1024)?
+        Instant::now().checked_add(Duration::from_millis(u64::from(
+            u32::try_from(timeout_ms).unwrap_or(0),
+        )))
     };
-    let service = if service_va == 0 {
-        String::new()
-    } else {
-        read_ansi_string_from_cpu(engine, service_va, 1024)?
-    };
 
-    // Hints (ai_flags and ai_canonname are ignored): family at +4, socktype
-    // at +8, protocol at +12.
-    let mut hint_family = 0_i32;
-    let mut hint_socktype = 0_i32;
-    let mut hint_protocol = 0_i32;
-    if hints_va != 0 {
-        hint_family = read_i32(engine, hints_va.wrapping_add(4))?;
-        hint_socktype = read_i32(engine, hints_va.wrapping_add(8))?;
-        hint_protocol = read_i32(engine, hints_va.wrapping_add(12))?;
-    }
-    if hint_family != 0 && hint_family != i32::from(AF_INET) {
-        return finish(engine, u64::from(WSAEAFNOSUPPORT));
-    }
-
-    let port = if service.is_empty() {
-        0_u16
-    } else {
-        match service.parse::<u16>() {
-            Ok(p) => p,
-            Err(_) => return finish(engine, u64::from(WSAEINVAL)),
+    let mut period = SELECT_POLL_PERIOD;
+    let revents = loop {
+        let observed = {
+            let winsock = state.ws2();
+            entries
+                .iter()
+                .map(|entry| probe_events(winsock, entry.fd, entry.events))
+                .collect::<Vec<u16>>()
+        };
+        let any_ready = observed.iter().any(|bits| *bits != 0);
+        if any_ready || timeout_ms == 0 {
+            break observed;
+        }
+        std::thread::sleep(period);
+        period = period.saturating_mul(2).min(SELECT_POLL_MAX);
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            break vec![0_u16; entries.len()];
         }
     };
 
-    let ip = if node.is_empty() {
-        Ipv4Addr::new(0, 0, 0, 0)
-    } else {
-        let mut found = None;
-        if let Ok(mut addrs) = (node.as_str(), port).to_socket_addrs() {
-            for a in addrs.by_ref() {
-                if let SocketAddr::V4(v4) = a {
-                    found = Some(*v4.ip());
-                    break;
-                }
+    let mut ready_count = 0_u64;
+    for (entry, bits) in entries.iter().zip(revents.iter()) {
+        write_u16(engine, entry.va.wrapping_add(10), *bits)?;
+        if *bits != 0 {
+            ready_count = ready_count.saturating_add(1);
+        }
+    }
+    finish(engine, ready_count)
+}
+
+/// Which character encoding a `…A`/`…W` export pair uses for its strings.
+#[derive(Debug, Clone, Copy)]
+enum NameEncoding {
+    /// The ANSI code page (`…A` exports).
+    Ansi,
+    /// UTF-16LE (`…W` exports).
+    Wide,
+}
+
+impl NameEncoding {
+    /// Read a NUL-terminated guest string of this encoding, capped at `max`
+    /// units. A NULL pointer reads as the empty string — `getaddrinfo` treats
+    /// that as "wildcard", and the other callers reject it explicitly.
+    fn read(
+        self,
+        engine: &mut dyn wie_cpu::CpuEngine,
+        va: u64,
+        max: usize,
+    ) -> Result<String> {
+        if va == 0 {
+            return Ok(String::new());
+        }
+        match self {
+            Self::Ansi => read_ansi_string_from_cpu(engine, va, max),
+            Self::Wide => read_wide_string_from_cpu(engine, va, max),
+        }
+    }
+
+    /// Encode `text` plus a NUL terminator in this encoding's wire form.
+    fn encode(self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Ansi => {
+                let mut bytes = crate::guest_string::encode_cp1252(text);
+                bytes.push(0);
+                bytes
+            }
+            Self::Wide => {
+                let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                crate::guest_string::utf16_units_to_le(&units)
             }
         }
-        let Some(ip) = found else {
-            return finish(engine, u64::from(WSAHOST_NOT_FOUND));
-        };
-        ip
-    };
+    }
+}
 
-    // Chain layout: addrinfo(48) | sockaddr_in(16) | canon name(NUL-terminated).
-    let canon = if node.is_empty() {
-        "localhost".to_owned()
-    } else {
-        node.clone()
+/// `sizeof(struct addrinfo)` on Win64 — `ai_addrlen` is a `size_t`, so the
+/// layout is 48 bytes for both the A and W forms.
+const ADDRINFO_SIZE: u64 = 48;
+
+/// Resolve `node` at `port` into the address list `getaddrinfo` reports.
+///
+/// `family` filters the result: `AF_UNSPEC` keeps both families (dual stack),
+/// `AF_INET`/`AF_INET6` keep one. An empty `node` resolves to that family's
+/// wildcard address — what a server binding every interface asks for. `None`
+/// means nothing usable came back, which the caller reports as
+/// `WSAHOST_NOT_FOUND` rather than as an empty chain.
+fn resolve_node(node: &str, port: u16, family: u16) -> Option<Vec<SocketAddr>> {
+    let wanted = |addr: &SocketAddr| match family {
+        AF_INET => addr.is_ipv4(),
+        AF_INET6 => addr.is_ipv6(),
+        _ => true,
     };
+    if node.is_empty() {
+        let mut wildcards = Vec::new();
+        if family != AF_INET6 {
+            wildcards.push(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::UNSPECIFIED,
+                port,
+            )));
+        }
+        if family != AF_INET {
+            wildcards.push(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::UNSPECIFIED,
+                port,
+                0,
+                0,
+            )));
+        }
+        return Some(wildcards);
+    }
+    // `ToSocketAddrs` covers IP literals of both families and hostname
+    // resolution through the host resolver; duplicates are dropped so a
+    // dual-stack host does not report `::1` three times.
+    let resolved = (node, port).to_socket_addrs().ok()?;
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for addr in resolved {
+        if wanted(&addr) && !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    if addrs.is_empty() { None } else { Some(addrs) }
+}
+
+/// Write the `addrinfo` chain for `addrs` into one guest-heap block and store
+/// its address at `result_va`.
+///
+/// Layout: `N` × 48-byte `addrinfo`, then `N` sockaddrs, then the
+/// NUL-terminated canonical name. One allocation, so `freeaddrinfo` frees
+/// exactly one chunk. `ai_canonname` is set on the first result only, which is
+/// what Windows does.
+fn write_addrinfo_chain(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    addrs: &[SocketAddr],
+    socktype: i32,
+    protocol: i32,
+    canon: &str,
+    result_va: u64,
+) -> Result<std::result::Result<(), u32>> {
+    let entries = u64::try_from(addrs.len()).unwrap_or(0);
+    let sockaddr_bytes: u64 = addrs
+        .iter()
+        .map(|addr| match addr {
+            SocketAddr::V4(_) => SOCKADDR_IN_SIZE,
+            SocketAddr::V6(_) => SOCKADDR_IN6_SIZE,
+        })
+        .sum();
     let name_len = u64::try_from(canon.len().saturating_add(1)).unwrap_or(0);
-    let total = 48_u64
-        .saturating_add(SOCKADDR_IN_SIZE)
+    let total = ADDRINFO_SIZE
+        .saturating_mul(entries)
+        .saturating_add(sockaddr_bytes)
         .saturating_add(name_len);
     let base = state
         .heap_state
@@ -1071,47 +1958,148 @@ fn handle_getaddrinfo(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         .unwrap_or_else(|e| e.into_inner())
         .alloc_coherent(engine, total);
     if base == 0 {
-        return finish(engine, u64::from(WSA_NOT_ENOUGH_MEMORY));
+        return Ok(Err(WSA_NOT_ENOUGH_MEMORY));
     }
-    let sockaddr_va = base.wrapping_add(48);
-    let canon_va = base.wrapping_add(48).wrapping_add(SOCKADDR_IN_SIZE);
+    let mut sockaddr_va = base.wrapping_add(ADDRINFO_SIZE.saturating_mul(entries));
+    let canon_va = sockaddr_va.wrapping_add(sockaddr_bytes);
+    for (index, addr) in addrs.iter().enumerate() {
+        let index = u64::try_from(index).unwrap_or(0);
+        let entry = base.wrapping_add(ADDRINFO_SIZE.saturating_mul(index));
+        let guest_addr = GuestSockAddr::from_socket_addr(*addr);
+        write_u32(engine, entry, 0)?; // ai_flags
+        write_u32(engine, entry.wrapping_add(4), u32::from(match addr {
+            SocketAddr::V4(_) => AF_INET,
+            SocketAddr::V6(_) => AF_INET6,
+        }))?; // ai_family
+        write_u32(
+            engine,
+            entry.wrapping_add(8),
+            u32::try_from(socktype).unwrap_or(0),
+        )?; // ai_socktype
+        write_u32(
+            engine,
+            entry.wrapping_add(12),
+            u32::try_from(protocol).unwrap_or(0),
+        )?; // ai_protocol
+        write_u64(engine, entry.wrapping_add(16), guest_addr.length())?; // ai_addrlen
+        let next = if index == 0 { canon_va } else { 0 };
+        write_u64(engine, entry.wrapping_add(24), next)?; // ai_canonname
+        write_u64(engine, entry.wrapping_add(32), sockaddr_va)?; // ai_addr
+        let next_entry = if index.saturating_add(1) < entries {
+            entry.wrapping_add(ADDRINFO_SIZE)
+        } else {
+            0
+        };
+        write_u64(engine, entry.wrapping_add(40), next_entry)?; // ai_next
+        if let Err(code) = write_guest_sockaddr(engine, sockaddr_va, 0, guest_addr)? {
+            return Ok(Err(code));
+        }
+        sockaddr_va = sockaddr_va.wrapping_add(guest_addr.length());
+    }
+    let mut name_bytes = Vec::with_capacity(canon.len().saturating_add(1));
+    name_bytes.extend_from_slice(canon.as_bytes());
+    name_bytes.push(0);
+    engine.mem_write(canon_va, &name_bytes)?;
+    write_u64(engine, result_va, base)?;
+    Ok(Ok(()))
+}
 
+/// Shared body of `getaddrinfo` / `GetAddrInfoW`.
+///
+/// Hints are honoured for `ai_family`, `ai_socktype` and `ai_protocol`;
+/// `ai_flags` is ignored (no `AI_CANONNAME` re-resolution, no `AI_PASSIVE`
+/// difference — an empty node already yields the wildcard address).
+fn getaddrinfo_common(
+    ctx: &mut HandlerContext<'_>,
+    node_va: u64,
+    service_va: u64,
+    hints_va: u64,
+    result_va: u64,
+    encoding: NameEncoding,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    // Clear *result up front — callers rely on it on failure.
+    if result_va == 0 {
+        return finish(engine, u64::from(WSAEFAULT));
+    }
+    write_u64(engine, result_va, 0)?;
+
+    let node = encoding.read(engine, node_va, 1024)?;
+    let service = encoding.read(engine, service_va, 1024)?;
+
+    // addrinfo layout: ai_flags +0, ai_family +4, ai_socktype +8,
+    // ai_protocol +12. ai_flags and ai_canonname pointers are not consulted.
+    let (hint_family, hint_socktype, hint_protocol) = if hints_va != 0 {
+        (
+            read_i32(engine, hints_va.wrapping_add(4))?,
+            read_i32(engine, hints_va.wrapping_add(8))?,
+            read_i32(engine, hints_va.wrapping_add(12))?,
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let family = match u16::try_from(hint_family).unwrap_or(AF_UNSPEC) {
+        AF_INET => AF_INET,
+        AF_INET6 => AF_INET6,
+        AF_UNSPEC => AF_UNSPEC,
+        _ => return finish(engine, u64::from(WSAEAFNOSUPPORT)),
+    };
+    let port = if service.is_empty() {
+        0_u16
+    } else {
+        match service.parse::<u16>() {
+            Ok(port) => port,
+            // A service *name* ("http") is not mapped: numeric ports only.
+            Err(_) => return finish(engine, u64::from(WSAEINVAL)),
+        }
+    };
     let socktype = if hint_socktype == 0 {
         SOCK_STREAM
     } else {
         hint_socktype
     };
     let protocol = if hint_protocol == 0 {
-        if socktype == 2 { 17 } else { IPPROTO_TCP }
+        if socktype == SOCK_DGRAM {
+            IPPROTO_UDP
+        } else {
+            IPPROTO_TCP
+        }
     } else {
         hint_protocol
     };
-    write_u32(engine, base, 0)?; // ai_flags
-    write_u32(engine, base.wrapping_add(4), u32::from(AF_INET))?; // ai_family
-    write_u32(
-        engine,
-        base.wrapping_add(8),
-        u32::try_from(socktype).unwrap_or(0),
-    )?; // ai_socktype
-    write_u32(
-        engine,
-        base.wrapping_add(12),
-        u32::try_from(protocol).unwrap_or(0),
-    )?; // ai_protocol
-    write_u64(engine, base.wrapping_add(16), SOCKADDR_IN_SIZE)?; // ai_addrlen
-    write_u64(engine, base.wrapping_add(24), canon_va)?; // ai_canonname
-    write_u64(engine, base.wrapping_add(32), sockaddr_va)?; // ai_addr
-    write_u64(engine, base.wrapping_add(40), 0)?; // ai_next
-    write_u16(engine, sockaddr_va, AF_INET)?;
-    write_u16(engine, sockaddr_va.wrapping_add(2), port.swap_bytes())?;
-    engine.mem_write(sockaddr_va.wrapping_add(4), &ip.octets())?;
-    let mut name_bytes = Vec::with_capacity(canon.len().saturating_add(1));
-    name_bytes.extend_from_slice(canon.as_bytes());
-    name_bytes.push(0);
-    engine.mem_write(canon_va, &name_bytes)?;
+    let Some(addrs) = resolve_node(&node, port, family) else {
+        return finish(engine, u64::from(WSAHOST_NOT_FOUND));
+    };
+    let canon = if node.is_empty() {
+        "localhost".to_owned()
+    } else {
+        node
+    };
+    match write_addrinfo_chain(engine, state, &addrs, socktype, protocol, &canon, result_va)? {
+        Ok(()) => finish(engine, 0),
+        Err(code) => finish(engine, u64::from(code)),
+    }
+}
 
-    write_u64(engine, result_va, base)?;
-    finish(engine, 0)
+/// `int getaddrinfo(const char *node, const char *service,
+///                  const struct addrinfo *hints, struct addrinfo **result)`
+///
+/// Dual-stack: `AF_UNSPEC` yields both families, `AF_INET`/`AF_INET6` one. The
+/// chain is a single guest-heap block so `freeaddrinfo` frees one chunk.
+fn handle_getaddrinfo(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let node_va = ctx.engine.read_rcx()?;
+    let service_va = ctx.engine.read_rdx()?;
+    let hints_va = ctx.engine.read_r8()?;
+    let result_va = ctx.engine.read_r9()?;
+    getaddrinfo_common(
+        ctx,
+        node_va,
+        service_va,
+        hints_va,
+        result_va,
+        NameEncoding::Ansi,
+    )
 }
 
 /// `void freeaddrinfo(struct addrinfo *ai)` — frees the single guest-heap
@@ -1289,8 +2277,8 @@ fn handle_inet_pton(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
         return finish(engine, SOCKET_ERROR);
     }
     let text = read_ansi_string_from_cpu(engine, str_va, 128)?;
-    match family {
-        2 => {
+    match u16::try_from(family).unwrap_or(AF_UNSPEC) {
+        AF_INET => {
             if let Ok(v4) = text.parse::<Ipv4Addr>() {
                 engine.mem_write(out_va, &v4.octets())?;
                 finish(engine, 1)
@@ -1298,7 +2286,7 @@ fn handle_inet_pton(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
                 finish(engine, 0)
             }
         }
-        23 => {
+        AF_INET6 => {
             if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
                 engine.mem_write(out_va, &v6.octets())?;
                 finish(engine, 1)
@@ -1324,8 +2312,8 @@ fn handle_inet_pton_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         return finish(engine, SOCKET_ERROR);
     }
     let text = crate::kernel32::read_wide_string_from_cpu(engine, str_va, 128)?;
-    match family {
-        2 => {
+    match u16::try_from(family).unwrap_or(AF_UNSPEC) {
+        AF_INET => {
             if let Ok(v4) = text.parse::<Ipv4Addr>() {
                 engine.mem_write(out_va, &v4.octets())?;
                 finish(engine, 1)
@@ -1333,7 +2321,7 @@ fn handle_inet_pton_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
                 finish(engine, 0)
             }
         }
-        23 => {
+        AF_INET6 => {
             if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
                 engine.mem_write(out_va, &v6.octets())?;
                 finish(engine, 1)
@@ -1359,13 +2347,13 @@ fn handle_inet_ntop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
         ctx.state.set_last_error(WSAEFAULT);
         return finish(engine, 0);
     }
-    let formatted = match family {
-        2 => {
+    let formatted = match u16::try_from(family).unwrap_or(AF_UNSPEC) {
+        AF_INET => {
             let mut b = [0u8; 4];
             engine.mem_read(addr_va, &mut b)?;
             Ipv4Addr::from(b).to_string()
         }
-        23 => {
+        AF_INET6 => {
             let mut b = [0u8; 16];
             engine.mem_read(addr_va, &mut b)?;
             std::net::Ipv6Addr::from(b).to_string()
@@ -1396,13 +2384,13 @@ fn handle_inet_ntop_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         ctx.state.set_last_error(WSAEFAULT);
         return finish(engine, 0);
     }
-    let formatted = match family {
-        2 => {
+    let formatted = match u16::try_from(family).unwrap_or(AF_UNSPEC) {
+        AF_INET => {
             let mut b = [0u8; 4];
             engine.mem_read(addr_va, &mut b)?;
             Ipv4Addr::from(b).to_string()
         }
-        23 => {
+        AF_INET6 => {
             let mut b = [0u8; 16];
             engine.mem_read(addr_va, &mut b)?;
             std::net::Ipv6Addr::from(b).to_string()
@@ -1427,56 +2415,81 @@ fn handle_inet_ntop_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 }
 
 /// `INT GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const ADDRINFOW *pHints, PADDRINFOW *ppResult)`.
+///
+/// The wide form of [`handle_getaddrinfo`] — same dual-stack resolution,
+/// `ADDRINFOW` has the identical Win64 layout.
 fn handle_getaddrinfow(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let node_va = ctx.engine.read_rcx()?;
+    let service_va = ctx.engine.read_rdx()?;
+    let hints_va = ctx.engine.read_r8()?;
+    let result_va = ctx.engine.read_r9()?;
+    getaddrinfo_common(
+        ctx,
+        node_va,
+        service_va,
+        hints_va,
+        result_va,
+        NameEncoding::Wide,
+    )
+}
+
+/// Shared body of `getnameinfo` / `GetNameInfoW`.
+///
+/// Numeric host and service only: this lane has no reverse-DNS resolver, so a
+/// caller that insists on a name (`NI_NAMEREQD`) gets `WSAHOST_NOT_FOUND`
+/// rather than a numeric string dressed up as a name.
+fn getnameinfo_common(
+    ctx: &mut HandlerContext<'_>,
+    encoding: NameEncoding,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let node_va = engine.read_rcx()?;
-    let service_va = engine.read_rdx()?;
-    let _hints = engine.read_r8()?;
-    let out_ptr = engine.read_r9()?;
-    if out_ptr == 0 {
-        return finish(engine, u64::from(WSAEFAULT));
+    let state = &mut *ctx.state;
+    let sockaddr_va = engine.read_rcx()?;
+    let sockaddr_len = engine.read_rdx()?;
+    let host_va = engine.read_r8()?;
+    let host_capacity = usize::try_from(low_u32(engine.read_r9()?, "getnameinfo host len")?)
+        .unwrap_or(0);
+    let service_va = arg(engine, 4)?;
+    let service_capacity =
+        usize::try_from(low_u32(arg(engine, 5)?, "getnameinfo service len")?).unwrap_or(0);
+    let flags = low_u32(arg(engine, 6)?, "getnameinfo flags")?;
+    let Some(addr) = read_guest_sockaddr(engine, sockaddr_va, sockaddr_len)? else {
+        return finish(engine, u64::from(WSAEAFNOSUPPORT));
+    };
+    if (flags & NI_NAMEREQD) != 0 && (flags & NI_NUMERICHOST) == 0 {
+        return finish(engine, u64::from(EAI_NONAME));
     }
-    let host = if node_va != 0 {
-        crate::kernel32::read_wide_string_from_cpu(engine, node_va, 512)?
-    } else {
-        "127.0.0.1".to_owned()
-    };
-    let port: u16 = if service_va != 0 {
-        crate::kernel32::read_wide_string_from_cpu(engine, service_va, 32)?
-            .parse()
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
-        return finish(engine, u64::from(WSAHOST_NOT_FOUND));
-    };
-    let Some(SocketAddr::V4(v4)) = addrs.into_iter().find(|a| a.is_ipv4()) else {
-        return finish(engine, u64::from(WSAHOST_NOT_FOUND));
-    };
-    // ADDRINFOW on x64 is 48 bytes + 16-byte sockaddr_in appended right after.
-    let block = ctx
-        .state
-        .heap_state
-        .heap
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .alloc_coherent(engine, 64);
-    if block == 0 {
-        return finish(engine, u64::from(WSA_NOT_ENOUGH_MEMORY));
+    // `NI_NOFQDN`, `NI_NUMERICSERV` and `NI_DGRAM` describe a name this lane
+    // never produces, so they need no handling: the answer is numeric either
+    // way, and a numeric service is what a numeric host pairs with.
+    if host_va != 0 && host_capacity != 0 {
+        let bytes = encoding.encode(&addr.ip().to_string());
+        if bytes.len() > host_capacity {
+            return finish_wsa_error(engine, state, WSAEFAULT);
+        }
+        engine.mem_write(host_va, &bytes)?;
     }
-    engine.mem_write(block, &[0u8; 64])?;
-    let sa_va = block + 48;
-    write_u32(engine, block + 4, u32::from(AF_INET))?;
-    write_u32(engine, block + 8, u32::try_from(SOCK_STREAM).unwrap_or(1))?;
-    write_u32(engine, block + 12, u32::try_from(IPPROTO_TCP).unwrap_or(6))?;
-    write_u64(engine, block + 16, SOCKADDR_IN_SIZE)?;
-    write_u64(engine, block + 32, sa_va)?;
-    write_u16(engine, sa_va, AF_INET)?;
-    write_u16(engine, sa_va + 2, v4.port().to_be())?;
-    engine.mem_write(sa_va + 4, &v4.ip().octets())?;
-    write_u64(engine, out_ptr, block)?;
+    if service_va != 0 && service_capacity != 0 {
+        let bytes = encoding.encode(&addr.port().to_string());
+        if bytes.len() > service_capacity {
+            return finish_wsa_error(engine, state, WSAEFAULT);
+        }
+        engine.mem_write(service_va, &bytes)?;
+    }
     finish(engine, 0)
+}
+
+/// `int getnameinfo(const struct sockaddr *pSockaddr, socklen_t SockaddrLength,
+///                  PCHAR pNodeBuffer, DWORD NodeBufferSize,
+///                  PCHAR pServiceBuffer, DWORD ServiceBufferSize, INT Flags)`
+fn handle_getnameinfo(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    getnameinfo_common(ctx, NameEncoding::Ansi)
+}
+
+/// `int GetNameInfoW(...)` — the wide form of [`handle_getnameinfo`]. Buffer
+/// sizes are in `WCHAR`s rather than bytes.
+fn handle_getnameinfo_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    getnameinfo_common(ctx, NameEncoding::Wide)
 }
 
 /// `int WSAIoctl(...)` — handles `FIONBIO`; rejects unknown extension ioctls cleanly.
@@ -1492,10 +2505,16 @@ fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
         }
         let mode = read_u32(&mut *ctx.engine, in_buf)?;
         if let Some(s) = ctx.state.ws2().sockets.get_mut(&sock) {
-            match s {
-                HostSocket::TcpStream(stream) => drop(stream.set_nonblocking(mode != 0)),
-                HostSocket::TcpListener(listener) => drop(listener.set_nonblocking(mode != 0)),
-                HostSocket::Unbound => {}
+            let applied = match s {
+                HostSocket::TcpStream(stream) => Some(stream.set_nonblocking(mode != 0)),
+                HostSocket::TcpListener(listener) => Some(listener.set_nonblocking(mode != 0)),
+                HostSocket::Udp(datagram) => Some(datagram.set_nonblocking(mode != 0)),
+                // Nothing to switch until `bind`/`connect` materialises it.
+                HostSocket::Unbound { .. } => None,
+            };
+            if let Some(Err(e)) = applied {
+                ctx.state.set_last_error(wsa_error_from_io(&e));
+                return finish(&mut *ctx.engine, SOCKET_ERROR);
             }
             if out_bytes_ptr != 0 {
                 write_u32(&mut *ctx.engine, out_bytes_ptr, 0)?;
@@ -1509,104 +2528,246 @@ fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     finish(&mut *ctx.engine, SOCKET_ERROR)
 }
 
-/// `int WSAPoll(LPWSAPOLLFD fdArray, ULONG fds, INT timeout)` — clears `revents`
-/// and reports 0 ready descriptors cleanly.
-fn handle_wsa_poll(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let arr_va = engine.read_rcx()?;
-    let count = usize::try_from(low_u32(engine.read_rdx()?, "WSAPoll fds")?).unwrap_or(0);
-    if arr_va != 0 {
-        for i in 0..count.min(FD_SETSIZE) {
-            // WSAPOLLFD on x64: fd (8), events (2), revents (2), pad (4) = 16 bytes
-            write_u16(engine, arr_va + (i as u64) * 16 + 10, 0)?;
-        }
-    }
-    finish(engine, 0)
-}
-
 /// `int WSASend(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount, LPDWORD lpNumberOfBytesSent, ...)`
+///
+/// Gathers the `WSABUF` array into one byte run and writes it through the
+/// socket. `lpOverlapped` and `lpCompletionRoutine` (arguments 6 and 7) are
+/// ignored: every handler in this lane completes synchronously, so an
+/// overlapped caller sees the documented synchronous completion.
 fn handle_wsa_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let sock = ctx.engine.read_rcx()?;
+    let socket = ctx.engine.read_rcx()?;
     let bufs_va = ctx.engine.read_rdx()?;
     let count = usize::try_from(low_u32(ctx.engine.read_r8()?, "WSASend count")?).unwrap_or(0);
     let sent_out = ctx.engine.read_r9()?;
-    if bufs_va == 0 {
-        ctx.state.set_last_error(WSAEFAULT);
-        return finish(&mut *ctx.engine, SOCKET_ERROR);
-    }
-    let mut total_sent: u32 = 0;
-    for i in 0..count.min(64) {
-        let entry = bufs_va + (i as u64) * 16;
-        let len = usize::try_from(read_u32(&mut *ctx.engine, entry)?).unwrap_or(0);
-        let ptr = read_u64(&mut *ctx.engine, entry + 8)?;
-        if len == 0 {
-            continue;
-        }
-        let mut data = vec![0u8; len.min(MAX_IO_COPY)];
-        ctx.engine.mem_read(ptr, &mut data)?;
-        let Some(host_sock) = ctx.state.ws2().sockets.get_mut(&sock) else {
-            ctx.state.set_last_error(WSAENOTSOCK);
-            return finish(&mut *ctx.engine, SOCKET_ERROR);
-        };
-        let HostSocket::TcpStream(stream) = host_sock else {
-            ctx.state.set_last_error(WSAENOTCONN);
-            return finish(&mut *ctx.engine, SOCKET_ERROR);
-        };
-        match stream.write(&data) {
-            Ok(n) => total_sent = total_sent.saturating_add(u32::try_from(n).unwrap_or(0)),
-            Err(_) => {
-                ctx.state.set_last_error(WSAECONNRESET);
-                return finish(&mut *ctx.engine, SOCKET_ERROR);
+    let gathered = read_wsabufs(&mut *ctx.engine, bufs_va, count)?;
+    let (total, err) = {
+        let winsock = ctx.state.ws2();
+        match winsock.sockets.get_mut(&socket) {
+            Some(HostSocket::TcpStream(stream)) => match stream.write(&gathered) {
+                Ok(written) => (u64::try_from(written).unwrap_or(0), None),
+                Err(e) => (SOCKET_ERROR, Some(wsa_error_from_io(&e))),
+            },
+            Some(HostSocket::Udp(datagram)) => match datagram.send(&gathered) {
+                Ok(written) => (u64::try_from(written).unwrap_or(0), None),
+                Err(e) => (SOCKET_ERROR, Some(wsa_error_from_io(&e))),
+            },
+            Some(HostSocket::Unbound { .. } | HostSocket::TcpListener(_)) => {
+                (SOCKET_ERROR, Some(WSAENOTCONN))
             }
+            None => (SOCKET_ERROR, Some(WSAENOTSOCK)),
         }
+    };
+    if let Some(code) = err {
+        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
     }
     if sent_out != 0 {
-        write_u32(&mut *ctx.engine, sent_out, total_sent)?;
+        write_u32(&mut *ctx.engine, sent_out, u32::try_from(total).unwrap_or(0))?;
     }
     finish(&mut *ctx.engine, 0)
 }
 
-/// `int WSARecv(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount, LPDWORD lpNumberOfBytesRecvd, ...)`
+/// `int WSASendTo(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
+///                LPDWORD lpNumberOfBytesSent, DWORD dwFlags,
+///                const struct sockaddr *lpTo, int iToLen,
+///                LPWSAOVERLAPPED lpOverlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE)`
+///
+/// The scatter/gather form of `sendto`. On a stream socket the address is
+/// ignored, exactly as Winsock documents.
+fn handle_wsa_send_to(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let socket = ctx.engine.read_rcx()?;
+    let bufs_va = ctx.engine.read_rdx()?;
+    let count = usize::try_from(low_u32(ctx.engine.read_r8()?, "WSASendTo count")?).unwrap_or(0);
+    let sent_out = ctx.engine.read_r9()?;
+    // Argument 5 is dwFlags; the destination starts at argument 6.
+    let _flags = arg(&mut *ctx.engine, 4)?;
+    let to_va = arg(&mut *ctx.engine, 5)?;
+    let tolen = arg(&mut *ctx.engine, 6)?;
+    let Some(destination) = read_guest_sockaddr(&mut *ctx.engine, to_va, tolen)? else {
+        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSAEINVAL);
+    };
+    let target = destination.to_socket_addr();
+    let gathered = read_wsabufs(&mut *ctx.engine, bufs_va, count)?;
+    let (total, err) = {
+        let winsock = ctx.state.ws2();
+        let is_stream = matches!(
+            winsock.sockets.get(&socket),
+            Some(HostSocket::TcpStream(_))
+        );
+        if is_stream {
+            match winsock.sockets.get_mut(&socket) {
+                Some(HostSocket::TcpStream(stream)) => match stream.write(&gathered) {
+                    Ok(written) => (u64::try_from(written).unwrap_or(0), None),
+                    Err(e) => (SOCKET_ERROR, Some(wsa_error_from_io(&e))),
+                },
+                _ => (SOCKET_ERROR, Some(WSAENOTSOCK)),
+            }
+        } else {
+            match ensure_datagram(winsock, socket) {
+                Some(datagram) => match datagram.send_to(&gathered, target) {
+                    Ok(written) => (u64::try_from(written).unwrap_or(0), None),
+                    Err(e) => (SOCKET_ERROR, Some(wsa_error_from_io(&e))),
+                },
+                None => match winsock.sockets.contains_key(&socket) {
+                    true => (SOCKET_ERROR, Some(WSAENOTCONN)),
+                    false => (SOCKET_ERROR, Some(WSAENOTSOCK)),
+                },
+            }
+        }
+    };
+    if let Some(code) = err {
+        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
+    }
+    if sent_out != 0 {
+        write_u32(&mut *ctx.engine, sent_out, u32::try_from(total).unwrap_or(0))?;
+    }
+    finish(&mut *ctx.engine, 0)
+}
+
+/// Read one `WSABUF` array (`{ ULONG len; CHAR *buf; }`, 16 bytes on x64) into
+/// a single contiguous byte run, for the `WSASend*` gather form.
+fn read_wsabufs(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    bufs_va: u64,
+    count: usize,
+) -> Result<Vec<u8>> {
+    let mut gathered = Vec::new();
+    if bufs_va == 0 {
+        return Ok(gathered);
+    }
+    for i in 0..count.min(FD_SETSIZE) {
+        let entry = bufs_va.wrapping_add(u64::try_from(i).unwrap_or(0).wrapping_mul(16));
+        let len = usize::try_from(read_u32(engine, entry)?).unwrap_or(0);
+        let ptr = read_u64(engine, entry.wrapping_add(8))?;
+        if len == 0 {
+            continue;
+        }
+        if len > MAX_IO_COPY || gathered.len().saturating_add(len) > MAX_IO_COPY {
+            anyhow::bail!("WSASend* buffer count exceeds {MAX_IO_COPY} bytes");
+        }
+        let mut chunk = vec![0_u8; len];
+        engine.mem_read(ptr, &mut chunk)?;
+        gathered.extend_from_slice(&chunk);
+    }
+    Ok(gathered)
+}
+
+/// `int WSARecv(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount, LPDWORD lpNumberOfBytesRecvd, LPDWORD lpFlags, LPWSAOVERLAPPED, ...)`
+///
+/// Fills the first `WSABUF` only: a scatter/gather read that filled several
+/// buffers would have to stop mid-buffer, which no caller can describe, so this
+/// lane reports the one contiguous run it read into `lpBuffers[0]`.
 fn handle_wsa_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let sock = ctx.engine.read_rcx()?;
+    let socket = ctx.engine.read_rcx()?;
     let bufs_va = ctx.engine.read_rdx()?;
     let count = usize::try_from(low_u32(ctx.engine.read_r8()?, "WSARecv count")?).unwrap_or(0);
     let recvd_out = ctx.engine.read_r9()?;
     if bufs_va == 0 || count == 0 {
-        ctx.state.set_last_error(WSAEFAULT);
-        return finish(&mut *ctx.engine, SOCKET_ERROR);
+        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSAEFAULT);
     }
     let len = usize::try_from(read_u32(&mut *ctx.engine, bufs_va)?).unwrap_or(0);
-    let ptr = read_u64(&mut *ctx.engine, bufs_va + 8)?;
-    let mut buf = vec![0u8; len.min(MAX_IO_COPY)];
-    let n = {
-        let Some(host_sock) = ctx.state.ws2().sockets.get_mut(&sock) else {
-            ctx.state.set_last_error(WSAENOTSOCK);
-            return finish(&mut *ctx.engine, SOCKET_ERROR);
-        };
-        let HostSocket::TcpStream(stream) = host_sock else {
-            ctx.state.set_last_error(WSAENOTCONN);
-            return finish(&mut *ctx.engine, SOCKET_ERROR);
-        };
-        match stream.read(&mut buf) {
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                ctx.state.set_last_error(WSAEWOULDBLOCK);
-                return finish(&mut *ctx.engine, SOCKET_ERROR);
-            }
-            Err(_) => {
-                ctx.state.set_last_error(WSAECONNRESET);
-                return finish(&mut *ctx.engine, SOCKET_ERROR);
-            }
-        }
-    };
+    let ptr = read_u64(&mut *ctx.engine, bufs_va.wrapping_add(8))?;
+    let cap = len.min(MAX_IO_COPY);
+    let mut buf = vec![0_u8; cap];
+    let (n, peer, err) = read_datagram_or_stream(&mut *ctx.state, socket, &mut buf);
+    if let Some(code) = err {
+        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
+    }
     if n > 0 && ptr != 0 {
-        ctx.engine.mem_write(ptr, &buf[..n])?;
+        let filled = buf.get(..n).context("WSARecv slice out of range")?;
+        ctx.engine.mem_write(ptr, filled)?;
+    }
+    let _ = peer;
+    if recvd_out != 0 {
+        write_u32(&mut *ctx.engine, recvd_out, u32::try_from(n).unwrap_or(0))?;
+    }
+    finish(&mut *ctx.engine, 0)
+}
+
+/// `int WSARecvFrom(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
+///                  LPDWORD lpNumberOfBytesRecvd, LPDWORD lpFlags,
+///                  struct sockaddr *lpFrom, LPINT lpFromlen,
+///                  LPWSAOVERLAPPED lpOverlapped, ...)`
+fn handle_wsa_recv_from(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let socket = ctx.engine.read_rcx()?;
+    let bufs_va = ctx.engine.read_rdx()?;
+    let count =
+        usize::try_from(low_u32(ctx.engine.read_r8()?, "WSARecvFrom count")?).unwrap_or(0);
+    let recvd_out = ctx.engine.read_r9()?;
+    // Argument 5 is lpFlags, 6 is lpFrom, 7 is lpFromlen.
+    let _flags_va = arg(&mut *ctx.engine, 4)?;
+    let from_va = arg(&mut *ctx.engine, 5)?;
+    let fromlen_va = arg(&mut *ctx.engine, 6)?;
+    if bufs_va == 0 || count == 0 {
+        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSAEFAULT);
+    }
+    let len = usize::try_from(read_u32(&mut *ctx.engine, bufs_va)?).unwrap_or(0);
+    let ptr = read_u64(&mut *ctx.engine, bufs_va.wrapping_add(8))?;
+    let cap = len.min(MAX_IO_COPY);
+    let mut buf = vec![0_u8; cap];
+    let (n, peer, err) = read_datagram_or_stream(&mut *ctx.state, socket, &mut buf);
+    if let Some(code) = err {
+        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
+    }
+    if n > 0 && ptr != 0 {
+        let filled = buf.get(..n).context("WSARecvFrom slice out of range")?;
+        ctx.engine.mem_write(ptr, filled)?;
+    }
+    if let Some(peer) = peer
+        && let Err(code) = write_guest_sockaddr(
+            &mut *ctx.engine,
+            from_va,
+            fromlen_va,
+            GuestSockAddr::from_socket_addr(peer),
+        )?
+    {
+        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
     }
     if recvd_out != 0 {
         write_u32(&mut *ctx.engine, recvd_out, u32::try_from(n).unwrap_or(0))?;
     }
     finish(&mut *ctx.engine, 0)
+}
+
+/// Read into `buf` from a stream or a datagram socket, reporting the peer when
+/// the socket has one. The single read path behind `WSARecv`/`WSARecvFrom`, so
+/// the parked-datagram queue and the error mapping live in one place.
+fn read_datagram_or_stream(
+    state: &mut WinApiState,
+    socket: u64,
+    buf: &mut [u8],
+) -> (usize, Option<SocketAddr>, Option<u32>) {
+    let winsock = state.ws2();
+    if let Some((parked, peer)) = take_pending_datagram(winsock, socket) {
+        let copied = parked.len().min(buf.len());
+        if let Some(slice) = buf.get_mut(..copied)
+            && let Some(source) = parked.get(..copied)
+        {
+            slice.copy_from_slice(source);
+        }
+        return (copied, Some(peer), None);
+    }
+    if matches!(
+        winsock.sockets.get(&socket),
+        Some(HostSocket::TcpStream(_))
+    ) {
+        return match winsock.sockets.get_mut(&socket) {
+            Some(HostSocket::TcpStream(stream)) => match stream.read(buf) {
+                Ok(n) => (n, stream.peer_addr().ok(), None),
+                Err(e) => (0, None, Some(wsa_error_from_io(&e))),
+            },
+            _ => (0, None, Some(WSAENOTSOCK)),
+        };
+    }
+    if !winsock.sockets.contains_key(&socket) {
+        return (0, None, Some(WSAENOTSOCK));
+    }
+    match ensure_datagram(winsock, socket) {
+        Some(datagram) => match datagram.recv_from(buf) {
+            Ok((n, peer)) => (n, Some(peer), None),
+            Err(e) => (0, None, Some(wsa_error_from_io(&e))),
+        },
+        None => (0, None, Some(WSAENOTCONN)),
+    }
 }
 
 fn handle_wsa_create_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -1642,39 +2803,153 @@ fn handle_wsa_event_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     finish(&mut *ctx.engine, 0)
 }
 
+/// Format a guest address the way `WSAAddressToString` does: `host:port`, with
+/// an IPv6 host bracketed so the port stays unambiguous.
+///
+/// A port of 0 is omitted — the reading every caller of this emulator's
+/// `WSAAddressToString` relies on, and one no address syntax can confuse with a
+/// real port.
+fn format_guest_sockaddr(addr: GuestSockAddr) -> String {
+    let host = addr.ip().to_string();
+    match addr.port() {
+        0 if matches!(addr, GuestSockAddr::V6(_)) => format!("[{host}]"),
+        0 => host,
+        port if matches!(addr, GuestSockAddr::V6(_)) => format!("[{host}]:{port}"),
+        port => format!("{host}:{port}"),
+    }
+}
+
+/// Shared body of `WSAAddressToStringA`/`W` (`A` writes bytes, `W` writes
+/// `WCHAR`s; both report the required length in their own units).
+fn wsa_address_to_string_common(
+    ctx: &mut HandlerContext<'_>,
+    encoding: NameEncoding,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let addr_va = engine.read_rcx()?;
+    let addr_len = engine.read_rdx()?;
+    let _protocol_info = engine.read_r8()?;
+    let string_va = engine.read_r9()?;
+    let length_va = arg(engine, 4)?;
+    if addr_va == 0 || length_va == 0 {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    if addr_len > SOCKADDR_STORAGE_SIZE {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    let Some(addr) = read_guest_sockaddr(engine, addr_va, addr_len)? else {
+        return finish_wsa_error(engine, state, WSAEAFNOSUPPORT);
+    };
+    let bytes = encoding.encode(&format_guest_sockaddr(addr));
+    // The caller's `*lpdwAddressStringLength` is in the encoding's units.
+    let needed = match encoding {
+        NameEncoding::Ansi => bytes.len(),
+        NameEncoding::Wide => bytes.len() / 2,
+    };
+    let supplied = usize::try_from(read_u32(engine, length_va)?).unwrap_or(0);
+    write_u32(
+        engine,
+        length_va,
+        u32::try_from(needed).unwrap_or(u32::MAX),
+    )?;
+    if string_va == 0 || supplied < needed {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    engine.mem_write(string_va, &bytes)?;
+    finish(engine, 0)
+}
+
 /// `INT WSAAddressToStringW(LPSOCKADDR lpsaAddress, DWORD dwAddressLength, LPWSAPROTOCOL_INFOW lpProtocolInfo, LPWSTR lpszAddressString, LPDWORD lpdwAddressStringLength)`
 fn handle_wsa_address_to_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let addr_ptr = ctx.engine.read_rcx()?;
-    let str_ptr = ctx.engine.read_r9()?;
-    let len_ptr = crate::win64_args::arg(&mut *ctx.engine, 4)?;
-    if addr_ptr == 0 || len_ptr == 0 {
-        ctx.state.set_last_error(WSAEINVAL);
-        return finish(&mut *ctx.engine, SOCKET_ERROR);
-    }
-    let mut raw = [0u8; 16];
-    crate::guest_memory::read_bytes(&mut *ctx.engine, addr_ptr, &mut raw)?;
-    let family = u16::from_le_bytes([raw[0], raw[1]]);
-    let formatted = if family == 2 {
-        let port = u16::from_be_bytes([raw[2], raw[3]]);
-        if port != 0 {
-            format!("{}.{}.{}.{}:{port}", raw[4], raw[5], raw[6], raw[7])
-        } else {
-            format!("{}.{}.{}.{}", raw[4], raw[5], raw[6], raw[7])
+    wsa_address_to_string_common(ctx, NameEncoding::Wide)
+}
+
+/// `INT WSAAddressToStringA(...)` — the ANSI form.
+fn handle_wsa_address_to_string_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    wsa_address_to_string_common(ctx, NameEncoding::Ansi)
+}
+
+/// Parse an address string into a guest `sockaddr`: `host`, `host:port`, or
+/// `[v6]:port`. `family` of `AF_UNSPEC` accepts either family.
+fn parse_guest_addr(text: &str, family: u16) -> Option<GuestSockAddr> {
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        // Bracketed IPv6 literal with an optional `:port` suffix.
+        let (host, tail) = rest.split_once(']')?;
+        match tail.strip_prefix(':') {
+            Some(port_text) => (host, port_text.parse::<u16>().ok()?),
+            None if tail.is_empty() => (host, 0),
+            None => return None,
         }
+    } else if text.matches(':').count() > 1 {
+        // A bare IPv6 literal: more than one colon and no brackets means no
+        // port, since `a:b` is the only host:port shape.
+        (text, 0)
     } else {
-        "::1".to_string()
+        match text.split_once(':') {
+            Some((host, port_text)) => (host, port_text.parse::<u16>().ok()?),
+            None => (text, 0),
+        }
     };
-    let units: Vec<u16> = formatted.encode_utf16().chain(std::iter::once(0)).collect();
-    let needed = units.len() as u32;
-    let cap = read_u32(&mut *ctx.engine, len_ptr)?;
-    write_u32(&mut *ctx.engine, len_ptr, needed)?;
-    if str_ptr == 0 || cap < needed {
-        ctx.state.set_last_error(WSAEFAULT);
-        return finish(&mut *ctx.engine, SOCKET_ERROR);
+    match family {
+        AF_INET => host
+            .parse::<Ipv4Addr>()
+            .ok()
+            .map(|ip| GuestSockAddr::V4(SocketAddrV4::new(ip, port))),
+        AF_INET6 => host
+            .parse::<Ipv6Addr>()
+            .ok()
+            .map(|ip| GuestSockAddr::V6(SocketAddrV6::new(ip, port, 0, 0))),
+        _ => match host.parse::<IpAddr>().ok()? {
+            IpAddr::V4(ip) => Some(GuestSockAddr::V4(SocketAddrV4::new(ip, port))),
+            IpAddr::V6(ip) => Some(GuestSockAddr::V6(SocketAddrV6::new(ip, port, 0, 0))),
+        },
     }
-    let out: Vec<u8> = units.iter().flat_map(|c| c.to_le_bytes()).collect();
-    crate::guest_memory::write_bytes(&mut *ctx.engine, str_ptr, &out)?;
-    finish(&mut *ctx.engine, 0)
+}
+
+/// Shared body of `WSAStringToAddressA`/`W`.
+fn wsa_string_to_address_common(
+    ctx: &mut HandlerContext<'_>,
+    encoding: NameEncoding,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let string_va = engine.read_rcx()?;
+    let family = low_u32(engine.read_rdx()?, "WSAStringToAddress family")?;
+    let _protocol_info = engine.read_r8()?;
+    let addr_va = engine.read_r9()?;
+    let length_va = arg(engine, 4)?;
+    if string_va == 0 || addr_va == 0 || length_va == 0 {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    let family = match family {
+        0 => AF_UNSPEC,
+        2 => AF_INET,
+        23 => AF_INET6,
+        _ => return finish_wsa_error(engine, state, WSAEAFNOSUPPORT),
+    };
+    let text = encoding.read(engine, string_va, 128)?;
+    let Some(addr) = parse_guest_addr(&text, family) else {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    };
+    let supplied = u64::from(read_u32(engine, length_va)?);
+    if supplied != 0 && supplied < addr.length() {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    match write_guest_sockaddr(engine, addr_va, length_va, addr)? {
+        Ok(()) => finish(engine, 0),
+        Err(code) => finish_wsa_error(engine, state, code),
+    }
+}
+
+/// `INT WSAStringToAddressW(LPWSTR AddressString, INT AddressFamily, LPWSAPROTOCOL_INFOW lpProtocolInfo, LPSOCKADDR lpAddress, LPINT lpAddressLength)`
+fn handle_wsa_string_to_address_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    wsa_string_to_address_common(ctx, NameEncoding::Wide)
+}
+
+/// `INT WSAStringToAddressA(...)` — the ANSI form.
+fn handle_wsa_string_to_address_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    wsa_string_to_address_common(ctx, NameEncoding::Ansi)
 }
 
 fn handle_wsa_wait_for_multiple_events(
@@ -1682,4 +2957,954 @@ fn handle_wsa_wait_for_multiple_events(
 ) -> Result<WinApiHandlerResult> {
     // WAIT_TIMEOUT (0x102) when non-blocking wait has no signaled event.
     finish(&mut *ctx.engine, 0x102)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Socket-model, address-layout and readiness tests for the Winsock lane.
+    //!
+    //! The transport tests drive real loopback sockets, because the point of
+    //! this lane is that a guest's bytes reach a real peer. Everything else —
+    //! the `sockaddr` layouts, the resolver, the address formatters — is
+    //! asserted against guest memory directly, so a layout regression fails here
+    //! rather than inside a guest.
+    #![allow(clippy::expect_used)]
+
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    use super::*;
+    use crate::test_support::{test_engine, test_state};
+
+    /// Guest scratch address for a written `sockaddr` or payload buffer.
+    ///
+    /// Deliberately above the fixture heap (`0x2000..0x10000`) so a
+    /// `getaddrinfo` allocation cannot land on top of a test's address.
+    const SCRATCH: u64 = 0x8_0000;
+    /// Second scratch address (a second `sockaddr`, or a length cell).
+    const SCRATCH_ALT: u64 = 0x8_2000;
+
+    /// Dispatch one `WS2_32.dll` export through the real table.
+    fn dispatch(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
+        let mut ctx = HandlerContext::new(engine, crate::test_support::test_environment(), state);
+        crate::ws2_32::dispatch_ws2(&mut ctx, name)
+            .expect("dispatch must succeed")
+            .expect("export must be implemented")
+            .return_value
+    }
+
+    /// Set the four register arguments for the next dispatch.
+    fn write_args(engine: &mut IcedCpu, args: [u64; 4]) {
+        drop(engine.write_rcx(args[0]));
+        drop(engine.write_rdx(args[1]));
+        drop(engine.write_r8(args[2]));
+        drop(engine.write_r9(args[3]));
+    }
+
+    /// Write the Win64 arguments from index 4 up into the shadow-space slots
+    /// [`crate::win64_args::arg`] reads them from: `rsp + 0x28 + 8 * (n - 4)`.
+    fn write_stack_args(engine: &mut IcedCpu, extra: &[u64]) {
+        let rsp = engine.read_rsp().expect("rsp for stack arguments");
+        for (offset, value) in extra.iter().enumerate() {
+            let slot = 0x28 + u64::try_from(offset).expect("slot index") * 8;
+            drop(write_u64(engine, rsp.wrapping_add(slot), *value));
+        }
+    }
+
+    /// Write a guest `sockaddr_in`.
+    fn write_sockaddr_in(engine: &mut IcedCpu, va: u64, port: u16, octets: [u8; 4]) {
+        drop(write_u16(engine, va, AF_INET));
+        drop(write_u16(engine, va + 2, port.swap_bytes()));
+        engine
+            .mem_write(va + 4, &octets)
+            .expect("write sockaddr_in address");
+        drop(write_u32(engine, va + 8, 0));
+        drop(write_u32(engine, va + 12, 0));
+    }
+
+    /// Write a guest `sockaddr_in6`.
+    fn write_sockaddr_in6(engine: &mut IcedCpu, va: u64, port: u16, octets: [u8; 16]) {
+        drop(write_u16(engine, va, AF_INET6));
+        drop(write_u16(engine, va + 2, port.swap_bytes()));
+        drop(write_u32(engine, va + 4, 0));
+        engine
+            .mem_write(va + 8, &octets)
+            .expect("write sockaddr_in6 address");
+        drop(write_u32(engine, va + 24, 0));
+    }
+
+    /// The 16-byte `::1` address.
+    fn loopback_v6() -> [u8; 16] {
+        let mut octets = [0_u8; 16];
+        octets[15] = 1;
+        octets
+    }
+
+    /// `socket()` a fresh handle.
+    fn new_socket(engine: &mut IcedCpu, state: &mut WinApiState, family: u32, kind: u32) -> u64 {
+        write_args(engine, [u64::from(family), u64::from(kind), 0, 0]);
+        dispatch(engine, state, "socket")
+    }
+
+    /// `socket()` + `bind(127.0.0.1:0)` for a datagram socket.
+    fn bind_udp_loopback(engine: &mut IcedCpu, state: &mut WinApiState) -> u64 {
+        let handle = new_socket(engine, state, 2, 2);
+        assert_ne!(handle, INVALID_SOCKET, "SOCK_DGRAM must be accepted");
+        write_sockaddr_in(engine, SCRATCH, 0, [127, 0, 0, 1]);
+        write_args(engine, [handle, SCRATCH, SOCKADDR_IN_SIZE, 0]);
+        assert_eq!(dispatch(engine, state, "bind"), 0, "bind must succeed");
+        handle
+    }
+
+    /// `getsockname` on a socket: the bound port and address octets.
+    fn bound_port(engine: &mut IcedCpu, state: &mut WinApiState, handle: u64) -> (u16, [u8; 4]) {
+        drop(write_u32(
+            engine,
+            SCRATCH_ALT,
+            u32::try_from(SOCKADDR_STORAGE_SIZE).unwrap(),
+        ));
+        write_args(engine, [handle, SCRATCH, SCRATCH_ALT, 0]);
+        assert_eq!(dispatch(engine, state, "getsockname"), 0, "getsockname");
+        assert_eq!(
+            read_u16(engine, SCRATCH).expect("family"),
+            AF_INET,
+            "getsockname reports AF_INET"
+        );
+        let port = read_u16(engine, SCRATCH + 2).expect("port").swap_bytes();
+        let mut octets = [0_u8; 4];
+        engine
+            .mem_read(SCRATCH + 4, &mut octets)
+            .expect("read address");
+        (port, octets)
+    }
+
+    /// `sendto(socket, SCRATCH, len, 0, to, tolen)`.
+    fn sendto(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        socket: u64,
+        len: u64,
+        to_va: u64,
+        to_len: u64,
+    ) -> u64 {
+        write_args(engine, [socket, SCRATCH, len, 0]);
+        write_stack_args(engine, &[to_va, to_len]);
+        dispatch(engine, state, "sendto")
+    }
+
+    // --- socket() argument handling ---
+
+    #[test]
+    fn test_socket_accepts_datagram_and_ipv6() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let dgram = new_socket(&mut engine, &mut state, 2, 2);
+        let dgram6 = new_socket(&mut engine, &mut state, 23, 2);
+        let stream6 = new_socket(&mut engine, &mut state, 23, 1);
+        for handle in [dgram, dgram6, stream6] {
+            assert_ne!(handle, INVALID_SOCKET, "socket() must accept the pair");
+        }
+        assert!(dgram6 > dgram, "handles increase monotonically");
+    }
+
+    #[test]
+    fn test_socket_rejects_unknown_family() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        // AF_APPLETALK is a real family Winsock names and this lane cannot back.
+        let handle = new_socket(&mut engine, &mut state, 16, 1);
+        assert_eq!(handle, SOCKET_ERROR);
+        assert_eq!(state.process.last_error, WSAEAFNOSUPPORT);
+    }
+
+    #[test]
+    fn test_socket_rejects_unknown_type() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        // SOCK_RAW (3) is not backed by any host object here.
+        let handle = new_socket(&mut engine, &mut state, 2, 3);
+        assert_eq!(handle, SOCKET_ERROR);
+        assert_eq!(state.process.last_error, WSAESOCKTNOSUPPORT);
+    }
+
+    #[test]
+    fn test_socket_rejects_mismatched_protocol() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        // SOCK_DGRAM with IPPROTO_TCP: the type and the protocol disagree.
+        write_args(
+            &mut engine,
+            [2, 2, u64::try_from(IPPROTO_TCP).unwrap(), 0],
+        );
+        assert_eq!(dispatch(&mut engine, &mut state, "socket"), SOCKET_ERROR);
+        assert_eq!(state.process.last_error, WSAEPROTONOSUPPORT);
+    }
+
+    // --- UDP transport ---
+
+    #[test]
+    fn test_udp_sendto_recvfrom_round_trip() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let receiver = bind_udp_loopback(&mut engine, &mut state);
+        let (port, octets) = bound_port(&mut engine, &mut state, receiver);
+        assert_eq!(octets, [127, 0, 0, 1], "bound to loopback");
+        assert_ne!(port, 0, "bind(:0) must pick an ephemeral port");
+
+        let sender = new_socket(&mut engine, &mut state, 2, 2);
+        let payload = b"wie-udp";
+        let payload_len = u64::try_from(payload.len()).unwrap();
+        engine.mem_write(SCRATCH, payload).expect("write payload");
+        write_sockaddr_in(&mut engine, SCRATCH_ALT, port, [127, 0, 0, 1]);
+        assert_eq!(
+            sendto(&mut engine, &mut state, sender, payload_len, SCRATCH_ALT, SOCKADDR_IN_SIZE),
+            payload_len,
+            "sendto must report the datagram length"
+        );
+
+        // recvfrom on the bound receiver, asking for the source address.
+        engine
+            .mem_write(SCRATCH, &[0_u8; 16])
+            .expect("clear buffer");
+        drop(write_u32(
+            &mut engine,
+            SCRATCH_ALT + 64,
+            u32::try_from(SOCKADDR_STORAGE_SIZE).unwrap(),
+        ));
+        write_args(&mut engine, [receiver, SCRATCH, payload_len, 0]);
+        write_stack_args(&mut engine, &[SCRATCH_ALT, SCRATCH_ALT + 64]);
+        let received = dispatch(&mut engine, &mut state, "recvfrom");
+        assert_eq!(received, payload_len, "recvfrom reports the datagram length");
+        let mut echoed = vec![0_u8; payload.len()];
+        engine.mem_read(SCRATCH, &mut echoed).expect("read payload");
+        assert_eq!(echoed, payload, "payload must survive the round trip");
+        assert_eq!(
+            read_u16(&mut engine, SCRATCH_ALT).expect("source family"),
+            AF_INET,
+            "recvfrom must write the source sockaddr_in"
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH_ALT + 64).expect("fromlen"),
+            u32::try_from(SOCKADDR_IN_SIZE).unwrap(),
+            "recvfrom must report the address length"
+        );
+    }
+
+    #[test]
+    fn test_select_parks_and_redelivers_a_datagram() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let receiver = bind_udp_loopback(&mut engine, &mut state);
+        let (port, _) = bound_port(&mut engine, &mut state, receiver);
+        let sender = new_socket(&mut engine, &mut state, 2, 2);
+        engine.mem_write(SCRATCH, b"hi").expect("write payload");
+        write_sockaddr_in(&mut engine, SCRATCH_ALT, port, [127, 0, 0, 1]);
+        assert_eq!(
+            sendto(&mut engine, &mut state, sender, 2, SCRATCH_ALT, SOCKADDR_IN_SIZE),
+            2
+        );
+
+        // select(readfds = {receiver}, no write set, 200 ms timeout).
+        drop(write_u32(&mut engine, SCRATCH, 1));
+        drop(write_u64(&mut engine, SCRATCH + 4, receiver));
+        // A generous timeout: the datagram is queued by the sender but
+        // macOS delivers loopback UDP from a kernel thread, which a loaded
+        // machine can delay. The assertion is about readiness, not latency.
+        drop(write_u32(&mut engine, SCRATCH_ALT, 5)); // tv_sec
+        drop(write_u32(&mut engine, SCRATCH_ALT + 4, 0)); // tv_usec
+        write_args(&mut engine, [0, SCRATCH, 0, 0]);
+        write_stack_args(&mut engine, &[SCRATCH_ALT]);
+        let ready = dispatch(&mut engine, &mut state, "select");
+        assert_eq!(ready, 1, "select must report the receiver readable");
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH).expect("count"),
+            1,
+            "the ready fd_set keeps the receiver"
+        );
+        assert_eq!(
+            read_u64(&mut engine, SCRATCH + 4).expect("fd"),
+            receiver,
+            "the parked socket stays in the set"
+        );
+
+        // The probe consumed the datagram off the socket, so this proves the
+        // pre-fetch queue redelivers it instead of losing it.
+        engine.mem_write(SCRATCH, &[0_u8; 2]).expect("clear buffer");
+        write_args(&mut engine, [receiver, SCRATCH, 2, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "recv"), 2);
+        let mut echoed = [0_u8; 2];
+        engine.mem_read(SCRATCH, &mut echoed).expect("read payload");
+        assert_eq!(&echoed, b"hi", "the parked datagram must be redelivered");
+    }
+
+    #[test]
+    fn test_select_with_zero_timeout_is_a_pure_poll() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let receiver = bind_udp_loopback(&mut engine, &mut state);
+        drop(write_u32(&mut engine, SCRATCH, 1));
+        drop(write_u64(&mut engine, SCRATCH + 4, receiver));
+        drop(write_u32(&mut engine, SCRATCH_ALT, 0));
+        drop(write_u32(&mut engine, SCRATCH_ALT + 4, 0));
+        write_args(&mut engine, [0, SCRATCH, 0, 0]);
+        write_stack_args(&mut engine, &[SCRATCH_ALT]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "select"),
+            0,
+            "nothing queued, zero timeout: no ready socket"
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH).expect("count"),
+            0,
+            "the result set is emptied"
+        );
+    }
+
+    #[test]
+    fn test_wsapoll_reports_readiness_and_invalid_descriptors() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let receiver = bind_udp_loopback(&mut engine, &mut state);
+        let (port, _) = bound_port(&mut engine, &mut state, receiver);
+        let sender = new_socket(&mut engine, &mut state, 2, 2);
+        engine.mem_write(SCRATCH, b"x").expect("write payload");
+        write_sockaddr_in(&mut engine, SCRATCH_ALT, port, [127, 0, 0, 1]);
+        assert_eq!(
+            sendto(&mut engine, &mut state, sender, 1, SCRATCH_ALT, SOCKADDR_IN_SIZE),
+            1
+        );
+
+        // The invalid descriptor is polled on its own: `POLLNVAL` is immediate,
+        // so a poll that also watched the receiver would return before the
+        // datagram landed and report a single ready row.
+        let rows = SCRATCH;
+        let unknown = 0x5099_9999_u64;
+        drop(write_u64(&mut engine, rows, unknown));
+        drop(write_u16(&mut engine, rows + 8, POLLRDNORM));
+        drop(write_u16(&mut engine, rows + 10, 0));
+        write_args(&mut engine, [rows, 1, 0, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsapoll"),
+            1,
+            "an unknown SOCKET is ready with an error"
+        );
+        assert_eq!(
+            read_u16(&mut engine, rows + 10).expect("revents"),
+            POLLNVAL,
+            "an unknown SOCKET reports POLLNVAL"
+        );
+
+        // Then the receiver alone, with a generous timeout: the datagram is
+        // already queued but macOS delivers loopback UDP from a kernel thread.
+        drop(write_u64(&mut engine, rows, receiver));
+        drop(write_u16(&mut engine, rows + 8, POLLRDNORM));
+        drop(write_u16(&mut engine, rows + 10, 0));
+        write_args(&mut engine, [rows, 1, 5000, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsapoll"),
+            1,
+            "the receiver must be reported once the datagram lands"
+        );
+        assert_eq!(
+            read_u16(&mut engine, rows + 10).expect("revents"),
+            POLLRDNORM,
+            "a queued datagram reports POLLRDNORM"
+        );
+    }
+
+    // --- socket options ---
+
+    /// `setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, SCRATCH, 4)` with `1` in
+    /// the value slot.
+    fn set_reuseaddr(engine: &mut IcedCpu, state: &mut WinApiState, socket: u64) -> u64 {
+        drop(write_u32(engine, SCRATCH, 1));
+        write_args(
+            engine,
+            [socket, u64::from(SOL_SOCKET as u32), 0x0004, SCRATCH],
+        );
+        write_stack_args(engine, &[4]);
+        dispatch(engine, state, "setsockopt")
+    }
+
+    #[test]
+    fn test_setsockopt_round_trips_through_getsockopt() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let handle = new_socket(&mut engine, &mut state, 2, 1);
+        assert_eq!(set_reuseaddr(&mut engine, &mut state, handle), 0);
+
+        drop(write_u32(&mut engine, SCRATCH_ALT, 4));
+        drop(write_u32(&mut engine, SCRATCH, 0));
+        write_args(
+            &mut engine,
+            [handle, u64::from(SOL_SOCKET as u32), 0x0004, SCRATCH],
+        );
+        write_stack_args(&mut engine, &[SCRATCH_ALT]);
+        assert_eq!(dispatch(&mut engine, &mut state, "getsockopt"), 0);
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH).expect("option value"),
+            1,
+            "getsockopt must report what setsockopt stored"
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH_ALT).expect("option length"),
+            4,
+            "the reported length is the stored value's"
+        );
+    }
+
+    #[test]
+    fn test_getsockopt_defaults_are_type_and_zero_error() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let handle = new_socket(&mut engine, &mut state, 2, 2);
+        drop(write_u32(&mut engine, SCRATCH_ALT, 4));
+        write_args(
+            &mut engine,
+            [
+                handle,
+                u64::from(SOL_SOCKET as u32),
+                u64::try_from(SO_TYPE).unwrap(),
+                SCRATCH,
+            ],
+        );
+        write_stack_args(&mut engine, &[SCRATCH_ALT]);
+        assert_eq!(dispatch(&mut engine, &mut state, "getsockopt"), 0);
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH).expect("SO_TYPE"),
+            u32::try_from(SOCK_DGRAM).unwrap(),
+            "SO_TYPE reports SOCK_DGRAM"
+        );
+
+        // SO_ERROR is 0 — nothing is ever pending in this lane.
+        drop(write_u32(&mut engine, SCRATCH_ALT, 4));
+        drop(write_u32(&mut engine, SCRATCH, 0xffff_ffff));
+        write_args(
+            &mut engine,
+            [
+                handle,
+                u64::from(SOL_SOCKET as u32),
+                // SO_ERROR, which this lane always reports as 0.
+                0x1007,
+                SCRATCH,
+            ],
+        );
+        write_stack_args(&mut engine, &[SCRATCH_ALT]);
+        assert_eq!(dispatch(&mut engine, &mut state, "getsockopt"), 0);
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH).expect("SO_ERROR"),
+            0,
+            "SO_ERROR is never pending"
+        );
+    }
+
+    #[test]
+    fn test_getsockopt_rejects_a_short_buffer() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let handle = new_socket(&mut engine, &mut state, 2, 1);
+        drop(write_u32(&mut engine, SCRATCH_ALT, 2));
+        write_args(
+            &mut engine,
+            [handle, u64::from(SOL_SOCKET as u32), 0x0004, SCRATCH],
+        );
+        write_stack_args(&mut engine, &[SCRATCH_ALT]);
+        assert_eq!(dispatch(&mut engine, &mut state, "getsockopt"), SOCKET_ERROR);
+        assert_eq!(state.process.last_error, WSAEFAULT);
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH_ALT).expect("required length"),
+            4,
+            "the required length is still reported"
+        );
+    }
+
+    // --- IPv6 transport ---
+
+    #[test]
+    fn test_ipv6_tcp_loopback_round_trip() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let listener = new_socket(&mut engine, &mut state, 23, 1);
+        let loopback = loopback_v6();
+        write_sockaddr_in6(&mut engine, SCRATCH, 0, loopback);
+        write_args(&mut engine, [listener, SCRATCH, SOCKADDR_IN6_SIZE, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "bind"), 0, "bind ::1");
+
+        drop(write_u32(
+            &mut engine,
+            SCRATCH_ALT,
+            u32::try_from(SOCKADDR_STORAGE_SIZE).unwrap(),
+        ));
+        write_args(&mut engine, [listener, SCRATCH, SCRATCH_ALT, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "getsockname"), 0);
+        assert_eq!(
+            read_u16(&mut engine, SCRATCH).expect("family"),
+            AF_INET6,
+            "getsockname reports AF_INET6"
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH_ALT).expect("namelen"),
+            u32::try_from(SOCKADDR_IN6_SIZE).unwrap(),
+            "sockaddr_in6 is 28 bytes"
+        );
+        let port = read_u16(&mut engine, SCRATCH + 2).expect("port").swap_bytes();
+        assert_ne!(port, 0, "bind(::1:0) picks an ephemeral port");
+
+        // `connect` completes the handshake at the kernel level on loopback, so
+        // `accept` then has a connection waiting.
+        let client = new_socket(&mut engine, &mut state, 23, 1);
+        write_sockaddr_in6(&mut engine, SCRATCH, port, loopback);
+        write_args(&mut engine, [client, SCRATCH, SOCKADDR_IN6_SIZE, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "connect"), 0, "connect");
+
+        drop(write_u32(
+            &mut engine,
+            SCRATCH_ALT,
+            u32::try_from(SOCKADDR_STORAGE_SIZE).unwrap(),
+        ));
+        write_args(&mut engine, [listener, SCRATCH, SCRATCH_ALT, 0]);
+        let accepted = dispatch(&mut engine, &mut state, "accept");
+        assert_ne!(accepted, INVALID_SOCKET, "accept must yield a handle");
+        assert_eq!(
+            read_u16(&mut engine, SCRATCH).expect("peer family"),
+            AF_INET6,
+            "accept reports an AF_INET6 peer"
+        );
+
+        engine.mem_write(SCRATCH, b"v6").expect("write payload");
+        write_args(&mut engine, [client, SCRATCH, 2, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "send"), 2, "send on v6");
+        engine.mem_write(SCRATCH, &[0_u8; 2]).expect("clear");
+        write_args(&mut engine, [accepted, SCRATCH, 2, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "recv"), 2, "recv on v6");
+        let mut echoed = [0_u8; 2];
+        engine.mem_read(SCRATCH, &mut echoed).expect("read payload");
+        assert_eq!(&echoed, b"v6", "the IPv6 stream carries the payload");
+    }
+
+    // --- sockaddr layouts ---
+
+    #[test]
+    fn test_read_guest_sockaddr_reads_both_families() {
+        let mut engine = test_engine();
+        write_sockaddr_in(&mut engine, SCRATCH, 8080, [10, 0, 0, 7]);
+        let parsed = self::read_guest_sockaddr(&mut engine, SCRATCH, SOCKADDR_IN_SIZE)
+            .expect("read v4")
+            .expect("v4 family");
+        assert_eq!(parsed.port(), 8080, "the wire port is network order");
+        assert_eq!(parsed.ip().to_string(), "10.0.0.7");
+        assert_eq!(parsed.length(), SOCKADDR_IN_SIZE);
+
+        write_sockaddr_in6(&mut engine, SCRATCH_ALT, 443, loopback_v6());
+        let parsed = self::read_guest_sockaddr(&mut engine, SCRATCH_ALT, SOCKADDR_IN6_SIZE)
+            .expect("read v6")
+            .expect("v6 family");
+        assert_eq!(parsed.port(), 443);
+        assert_eq!(parsed.ip().to_string(), "::1");
+        assert_eq!(parsed.length(), SOCKADDR_IN6_SIZE);
+    }
+
+    #[test]
+    fn test_read_guest_sockaddr_rejects_short_and_unknown() {
+        let mut engine = test_engine();
+        write_sockaddr_in(&mut engine, SCRATCH, 80, [1, 2, 3, 4]);
+        assert!(
+            self::read_guest_sockaddr(&mut engine, SCRATCH, 8)
+                .expect("read")
+                .is_none(),
+            "a buffer shorter than sockaddr_in is rejected"
+        );
+        // AF_INET6 needs 28 bytes, so a 16-byte window is not enough.
+        write_sockaddr_in6(&mut engine, SCRATCH_ALT, 80, [0_u8; 16]);
+        assert!(
+            self::read_guest_sockaddr(&mut engine, SCRATCH_ALT, SOCKADDR_IN_SIZE)
+                .expect("read")
+                .is_none(),
+            "sockaddr_in6 needs its full 28 bytes"
+        );
+        assert!(
+            self::read_guest_sockaddr(&mut engine, 0, SOCKADDR_IN_SIZE)
+                .expect("read")
+                .is_none(),
+            "a NULL name is rejected"
+        );
+    }
+
+    #[test]
+    fn test_write_guest_sockaddr_zeroes_sin_zero_and_sets_length() {
+        let mut engine = test_engine();
+        engine
+            .mem_write(SCRATCH, &[0xAA_u8; 32])
+            .expect("pre-fill buffer");
+        drop(write_u32(
+            &mut engine,
+            SCRATCH_ALT,
+            u32::try_from(SOCKADDR_STORAGE_SIZE).unwrap(),
+        ));
+        self::write_guest_sockaddr(
+            &mut engine,
+            SCRATCH,
+            SCRATCH_ALT,
+            GuestSockAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 9), 1234)),
+        )
+        .expect("write v4")
+        .expect("capacity is enough");
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH_ALT).expect("namelen"),
+            16,
+            "namelen is the full struct size"
+        );
+        let mut padding = [0xFF_u8; 8];
+        engine
+            .mem_read(SCRATCH + 8, &mut padding)
+            .expect("read sin_zero");
+        assert_eq!(padding, [0_u8; 8], "sin_zero is zeroed");
+        assert_eq!(
+            read_u16(&mut engine, SCRATCH + 2)
+                .expect("port")
+                .swap_bytes(),
+            1234,
+            "the port is written in network order"
+        );
+    }
+
+    #[test]
+    fn test_write_guest_sockaddr_reports_a_short_buffer() {
+        let mut engine = test_engine();
+        drop(write_u32(&mut engine, SCRATCH_ALT, 4));
+        let outcome = self::write_guest_sockaddr(
+            &mut engine,
+            SCRATCH,
+            SCRATCH_ALT,
+            GuestSockAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 1, 0, 0)),
+        )
+        .expect("write v6");
+        assert_eq!(
+            outcome,
+            Err(WSAEFAULT),
+            "a 4-byte window cannot hold a sockaddr_in6"
+        );
+    }
+
+    // --- the resolver ---
+
+    #[test]
+    fn test_resolve_node_dual_stack() {
+        // An empty node is the wildcard of each requested family.
+        let v4 = self::resolve_node("", 80, AF_INET).expect("wildcard v4");
+        assert_eq!(v4.len(), 1);
+        assert_eq!(
+            v4.first().map(ToString::to_string).as_deref(),
+            Some("0.0.0.0:80")
+        );
+        let v6 = self::resolve_node("", 80, AF_INET6).expect("wildcard v6");
+        assert_eq!(v6.len(), 1);
+        assert_eq!(
+            v6.first().map(ToString::to_string).as_deref(),
+            Some("[::]:80")
+        );
+        let both = self::resolve_node("", 80, AF_UNSPEC).expect("wildcard both");
+        assert_eq!(both.len(), 2, "AF_UNSPEC yields both families");
+
+        // A literal resolves to itself, filtered by family.
+        let literal = self::resolve_node("::1", 9, AF_UNSPEC).expect("literal v6");
+        assert_eq!(
+            literal,
+            vec![SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                9,
+                0,
+                0
+            ))]
+        );
+        assert!(
+            self::resolve_node("::1", 9, AF_INET).is_none(),
+            "an IPv6 literal under AF_INET resolves to nothing"
+        );
+        assert!(
+            self::resolve_node("127.0.0.1", 9, AF_INET6).is_none(),
+            "an IPv4 literal under AF_INET6 resolves to nothing"
+        );
+    }
+
+    #[test]
+    fn test_getaddrinfo_writes_an_ipv4_chain() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        // Hints: family = AF_UNSPEC, socktype = SOCK_STREAM, protocol = 0.
+        drop(write_u32(&mut engine, SCRATCH_ALT, 0)); // ai_flags
+        drop(write_u32(&mut engine, SCRATCH_ALT + 4, u32::from(AF_UNSPEC)));
+        drop(write_u32(
+            &mut engine,
+            SCRATCH_ALT + 8,
+            u32::try_from(SOCK_STREAM).unwrap(),
+        ));
+        drop(write_u32(&mut engine, SCRATCH_ALT + 12, 0));
+        engine
+            .mem_write(SCRATCH, b"127.0.0.1\0")
+            .expect("write node");
+        engine
+            .mem_write(SCRATCH + 64, b"8080\0")
+            .expect("write service");
+        let result_va = SCRATCH + 128;
+        write_args(
+            &mut engine,
+            [SCRATCH, SCRATCH + 64, SCRATCH_ALT, result_va],
+        );
+        assert_eq!(dispatch(&mut engine, &mut state, "getaddrinfo"), 0);
+
+        let chain = read_u64(&mut engine, result_va).expect("result pointer");
+        assert_ne!(chain, 0, "getaddrinfo must fill *result");
+        assert_eq!(
+            read_u32(&mut engine, chain + 4).expect("ai_family"),
+            u32::from(AF_INET),
+            "127.0.0.1 is AF_INET"
+        );
+        assert_eq!(
+            read_u64(&mut engine, chain + 16).expect("ai_addrlen"),
+            SOCKADDR_IN_SIZE,
+            "an IPv4 result reports a 16-byte address"
+        );
+        assert_eq!(
+            read_u64(&mut engine, chain + 40).expect("ai_next"),
+            0,
+            "one literal is a one-entry chain"
+        );
+        let sockaddr_va = read_u64(&mut engine, chain + 32).expect("ai_addr");
+        assert_eq!(
+            read_u16(&mut engine, sockaddr_va + 2)
+                .expect("port")
+                .swap_bytes(),
+            8080,
+            "the service port lands in the sockaddr"
+        );
+
+        // freeaddrinfo must release the single block the chain lives in.
+        drop(engine.write_rcx(chain));
+        assert_eq!(dispatch(&mut engine, &mut state, "freeaddrinfo"), 0);
+    }
+
+    #[test]
+    fn test_getaddrinfo_ipv6_chain_uses_sockaddr_in6() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        drop(write_u32(
+            &mut engine,
+            SCRATCH_ALT + 4,
+            u32::from(AF_INET6),
+        ));
+        drop(write_u32(
+            &mut engine,
+            SCRATCH_ALT + 8,
+            u32::try_from(SOCK_STREAM).unwrap(),
+        ));
+        engine.mem_write(SCRATCH, b"::1\0").expect("write node");
+        let result_va = SCRATCH + 128;
+        write_args(&mut engine, [SCRATCH, 0, SCRATCH_ALT, result_va]);
+        assert_eq!(dispatch(&mut engine, &mut state, "getaddrinfo"), 0);
+        let chain = read_u64(&mut engine, result_va).expect("result pointer");
+        assert_eq!(
+            read_u32(&mut engine, chain + 4).expect("ai_family"),
+            u32::from(AF_INET6)
+        );
+        assert_eq!(
+            read_u64(&mut engine, chain + 16).expect("ai_addrlen"),
+            SOCKADDR_IN6_SIZE,
+            "an IPv6 result reports a 28-byte address"
+        );
+    }
+
+    #[test]
+    fn test_getaddrinfo_rejects_a_service_name() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        engine.mem_write(SCRATCH, b"localhost\0").expect("node");
+        engine
+            .mem_write(SCRATCH + 64, b"http\0")
+            .expect("service");
+        write_args(&mut engine, [SCRATCH, SCRATCH + 64, 0, SCRATCH + 128]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "getaddrinfo"),
+            u64::from(WSAEINVAL),
+            "a service name is not mapped; numeric ports only"
+        );
+    }
+
+    // --- address text conversion ---
+
+    #[test]
+    fn test_getnameinfo_formats_numeric_host_and_service() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        write_sockaddr_in6(&mut engine, SCRATCH, 443, loopback_v6());
+        write_args(&mut engine, [SCRATCH, SOCKADDR_IN6_SIZE, SCRATCH_ALT, 64]);
+        write_stack_args(&mut engine, &[SCRATCH_ALT + 64, 16]);
+        assert_eq!(dispatch(&mut engine, &mut state, "getnameinfo"), 0);
+        let host = crate::kernel32::read_ansi_string_from_cpu(&mut engine, SCRATCH_ALT, 64)
+            .expect("read host");
+        assert_eq!(host, "::1", "numeric IPv6 host");
+        let service = crate::kernel32::read_ansi_string_from_cpu(&mut engine, SCRATCH_ALT + 64, 16)
+            .expect("read service");
+        assert_eq!(service, "443", "numeric service");
+    }
+
+    #[test]
+    fn test_getnameinfo_honours_ni_namereqd() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        write_sockaddr_in(&mut engine, SCRATCH, 80, [127, 0, 0, 1]);
+        write_args(&mut engine, [SCRATCH, SOCKADDR_IN_SIZE, SCRATCH_ALT, 64]);
+        write_stack_args(
+            &mut engine,
+            &[
+                SCRATCH_ALT + 64,
+                16,
+                u64::from(NI_NAMEREQD),
+            ],
+        );
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "getnameinfo"),
+            u64::from(EAI_NONAME),
+            "no reverse DNS means NI_NAMEREQD fails rather than lying"
+        );
+    }
+
+    #[test]
+    fn test_format_guest_sockaddr_forms() {
+        let v4 = GuestSockAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 80));
+        assert_eq!(self::format_guest_sockaddr(v4), "10.0.0.1:80");
+        let v4_any = GuestSockAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        assert_eq!(self::format_guest_sockaddr(v4_any), "0.0.0.0");
+        let v6 = GuestSockAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8080, 0, 0));
+        assert_eq!(self::format_guest_sockaddr(v6), "[::1]:8080");
+        let v6_any = GuestSockAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+        assert_eq!(self::format_guest_sockaddr(v6_any), "[::]");
+    }
+
+    #[test]
+    fn test_parse_guest_addr_shapes() {
+        let plain = self::parse_guest_addr("10.0.0.1", AF_UNSPEC).expect("bare v4");
+        assert_eq!(plain.port(), 0, "no port means port 0");
+        let with_port = self::parse_guest_addr("10.0.0.1:8080", AF_INET).expect("v4:port");
+        assert_eq!(with_port.port(), 8080);
+        let bracket = self::parse_guest_addr("[::1]:443", AF_INET6).expect("[v6]:port");
+        assert_eq!(bracket.port(), 443);
+        assert_eq!(bracket.ip().to_string(), "::1");
+        let bare6 = self::parse_guest_addr("fe80::1", AF_INET6).expect("bare v6");
+        assert_eq!(bare6.port(), 0, "a bare IPv6 literal has no port");
+        assert!(
+            self::parse_guest_addr("10.0.0.1:80", AF_INET6).is_none(),
+            "a family mismatch parses to nothing"
+        );
+        assert!(
+            self::parse_guest_addr("not-an-address", AF_UNSPEC).is_none(),
+            "garbage parses to nothing"
+        );
+    }
+
+    #[test]
+    fn test_wsa_string_to_address_and_back() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        // WSAStringToAddressW("[::1]:8080", AF_INET6, NULL, &addr, &len).
+        let text: Vec<u8> = "[::1]:8080\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        engine
+            .mem_write(SCRATCH, &text)
+            .expect("write address text");
+        drop(write_u32(
+            &mut engine,
+            SCRATCH_ALT,
+            u32::try_from(SOCKADDR_STORAGE_SIZE).unwrap(),
+        ));
+        write_args(
+            &mut engine,
+            [SCRATCH, u64::from(AF_INET6), 0, SCRATCH_ALT + 8],
+        );
+        write_stack_args(&mut engine, &[SCRATCH_ALT]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsastringtoaddressw"), 0);
+        assert_eq!(
+            read_u16(&mut engine, SCRATCH_ALT + 8).expect("family"),
+            AF_INET6
+        );
+        assert_eq!(
+            read_u16(&mut engine, SCRATCH_ALT + 10)
+                .expect("port")
+                .swap_bytes(),
+            8080
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH_ALT).expect("namelen"),
+            u32::try_from(SOCKADDR_IN6_SIZE).unwrap()
+        );
+
+        // WSAAddressToStringW back to text; the buffer length is in WCHARs.
+        drop(write_u32(&mut engine, SCRATCH_ALT + 64, 64));
+        write_args(
+            &mut engine,
+            [SCRATCH_ALT + 8, SOCKADDR_IN6_SIZE, 0, SCRATCH_ALT + 128],
+        );
+        write_stack_args(&mut engine, &[SCRATCH_ALT + 64]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsaaddresstostringw"), 0);
+        let formatted =
+            crate::kernel32::read_wide_string_from_cpu(&mut engine, SCRATCH_ALT + 128, 64)
+                .expect("read formatted address");
+        assert_eq!(formatted, "[::1]:8080");
+    }
+
+    #[test]
+    fn test_inet_pton_ntop_ipv6_round_trip() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        engine
+            .mem_write(SCRATCH, b"2001:db8::1\0")
+            .expect("write text");
+        write_args(
+            &mut engine,
+            [u64::from(AF_INET6), SCRATCH, SCRATCH_ALT, 0],
+        );
+        assert_eq!(dispatch(&mut engine, &mut state, "inet_pton"), 1);
+        let mut octets = [0_u8; 16];
+        engine
+            .mem_read(SCRATCH_ALT, &mut octets)
+            .expect("read packed address");
+        assert_eq!(
+            Ipv6Addr::from(octets).to_string(),
+            "2001:db8::1",
+            "inet_pton packs network order"
+        );
+
+        // The reverse direction needs a 64-byte window (INET6_ADDRSTRLEN is 46).
+        write_args(
+            &mut engine,
+            [u64::from(AF_INET6), SCRATCH_ALT, SCRATCH + 128, 64],
+        );
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "inet_ntop"),
+            SCRATCH + 128
+        );
+        let text = crate::kernel32::read_ansi_string_from_cpu(&mut engine, SCRATCH + 128, 64)
+            .expect("read formatted address");
+        assert_eq!(text, "2001:db8::1");
+    }
+
+    // --- close / release ---
+
+    #[test]
+    fn test_closesocket_releases_the_handle() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let handle = bind_udp_loopback(&mut engine, &mut state);
+        assert_eq!(set_reuseaddr(&mut engine, &mut state, handle), 0);
+        drop(engine.write_rcx(handle));
+        assert_eq!(dispatch(&mut engine, &mut state, "closesocket"), 0);
+        // A second close reports the handle as unknown.
+        drop(engine.write_rcx(handle));
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "closesocket"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSAENOTSOCK);
+    }
 }

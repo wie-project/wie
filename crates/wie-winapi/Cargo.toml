@@ -41,6 +41,25 @@ wie-clr = { path = "../wie-clr" }
 # already in Cargo.lock.
 naga = { version = "30", features = ["wgsl-in", "spv-in", "msl-out"] }
 
+# TLS for `wininet`/`winhttp` (`src/http_client.rs`): rustls with the RustCrypto
+# provider. The provider choice is what keeps the host's no-C-dependency
+# property — rustls' two built-in providers are `ring` and `aws-lc-rs`, and both
+# compile C/asm through `cc`, which would make
+# `cargo tree --workspace -i cc` non-empty. `custom-provider` is required
+# because rustls refuses to build with no provider feature selected.
+rustls = { version = "0.23", default-features = false, features = [
+    "custom-provider",
+    "logging",
+    "std",
+    "tls12",
+] }
+rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = [
+    "std",
+    "tls12",
+] }
+# Mozilla's root store, as `TrustAnchor`s. Data only, no build script.
+webpki-roots = "1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The GPU a guest renderer draws into (`src/gpu`): the process-wide Metal device
 # and the offscreen render targets. Target-gated because safe-metal is empty
