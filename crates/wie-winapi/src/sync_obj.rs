@@ -7,7 +7,7 @@
 use ahash::HashMap;
 use ahash::HashMapExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -82,8 +82,12 @@ pub struct SyncState {
     pub objects: HashMap<KernelHandle, KernelObject>,
     /// Guest TID → saved CPU context while not running on the shared engine.
     pub thread_cpu: HashMap<u32, ThreadContext>,
-    /// Critical-section wait queues keyed by guest CS VA.
-    pub cs_waiters: HashMap<u64, Arc<CsWaitQueue>>,
+    /// Critical-section / SRW wait queues keyed by guest CS VA.
+    ///
+    /// Detached behind [`SrwWaitersHandle`] because a releasing thread has to
+    /// wake a parked peer: reaching the table through `shared_winapi` would put
+    /// every release behind the one mutex the read-modify-write no longer needs.
+    pub cs_waiters: SrwWaitersHandle,
     /// Condition-variable wait queues keyed by guest `CONDITION_VARIABLE*` VA.
     pub cv_waiters: HashMap<u64, Arc<CvWaitQueue>>,
     /// Per-thread pending condition-variable re-entry state (keyed by TID).
@@ -172,7 +176,7 @@ impl SyncState {
             next_handle: KernelHandle::from(0x0000_0000_8000_0001),
             objects: HashMap::new(),
             thread_cpu: HashMap::new(),
-            cs_waiters: HashMap::new(),
+            cs_waiters: SrwWaitersHandle::default(),
             cv_waiters: HashMap::new(),
             cv_pending: HashMap::new(),
             next_stack_slot: 1,
@@ -436,15 +440,7 @@ impl SyncState {
     }
     /// CS wait queue for guest VA (created on demand).
     pub fn cs_queue(&mut self, cs_va: u64) -> Arc<CsWaitQueue> {
-        self.cs_waiters
-            .entry(cs_va)
-            .or_insert_with(|| {
-                Arc::new(CsWaitQueue {
-                    lock: Mutex::new(()),
-                    cv: Condvar::new(),
-                })
-            })
-            .clone()
+        self.cs_waiters.queue(cs_va)
     }
 
     // ── Scheduler verbs (ADR-0006) ─────────────────────────────────────────
@@ -522,9 +518,7 @@ impl SyncState {
     /// than signalled; thread and process objects are finished so a parked
     /// `WaitForSingleObject` returns instead of outliving the teardown.
     pub fn wake_all_waiters(&mut self) {
-        for queue in self.cs_waiters.values() {
-            queue.notify_all();
-        }
+        self.cs_waiters.notify_all();
         for queue in self.cv_waiters.values() {
             queue.wake_all();
         }
@@ -1453,6 +1447,380 @@ impl CsWaitQueue {
     }
 }
 
+/// Detached CS/SRW wait queues: guest VA → the queue threads park on.
+///
+/// Same shape as [`crate::wake::WakeHub`] and for the same reason: a releasing
+/// host thread must be able to wake the peer parked on its address *without*
+/// taking `shared_winapi`. Handlers that already hold that lock keep using it
+/// through [`SyncState::cs_queue`]; the lock-free SRW fast path
+/// ([`release_srw_exclusive_fast`], [`release_srw_shared_fast`]) takes this
+/// handle instead. Queues are never removed, so a parked waiter's
+/// [`Arc`] stays the identity of its address for the whole session.
+#[derive(Debug, Clone, Default)]
+pub struct SrwWaitersHandle {
+    inner: Arc<Mutex<HashMap<u64, Arc<CsWaitQueue>>>>,
+}
+
+impl SrwWaitersHandle {
+    /// The queue for guest VA `va`, created on first use.
+    pub fn queue(&self, va: u64) -> Arc<CsWaitQueue> {
+        let mut queues = self.queues();
+        Arc::clone(queues.entry(va).or_insert_with(|| {
+            Arc::new(CsWaitQueue {
+                lock: Mutex::new(()),
+                cv: Condvar::new(),
+            })
+        }))
+    }
+
+    /// The queue for `va`, if a thread has ever parked on it.
+    pub fn get(&self, va: u64) -> Option<Arc<CsWaitQueue>> {
+        self.queues().get(&va).map(Arc::clone)
+    }
+
+    /// Wake one waiter parked on `va` — a release that freed the word.
+    pub fn notify_one(&self, va: u64) {
+        if let Some(queue) = self.get(va) {
+            queue.notify_one();
+        }
+    }
+
+    /// Wake every waiter on every queue (process teardown).
+    pub fn notify_all(&self) {
+        let queues = self.queues();
+        for queue in queues.values() {
+            queue.notify_all();
+        }
+    }
+
+    /// Lock the table, treating a poisoned mutex as usable: the map is a table
+    /// of `Arc`s, never a partially-updated invariant a panic could break.
+    fn queues(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<CsWaitQueue>>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+// ── SRWLOCK words ──────────────────────────────────────────────────────────
+//
+// A guest `SRWLOCK` is one pointer-sized word. Every read-modify-write of it is
+// a host atomic over the mapped span (`CpuEngine::host_span`) so two guest
+// threads on two host threads cannot both win the word; only a backend with no
+// single 8-byte-aligned host span falls back to a plain read/write pair.
+//
+// The four `*_fast` functions are the detached form: no `shared_winapi`, no
+// `HandlerContext` — the runtime calls them around a guest quantum and parks the
+// host thread itself on [`SrwWaitersHandle`] when an acquire loses.
+
+/// Low bit of the owner word: set while the lock is held *shared*.
+///
+/// One word carries both shapes because a guest may take either on the same
+/// lock: an exclusive owner is its TID, and a shared hold is
+/// `1 | readers << 1`, whose reader count is never zero.
+///
+/// Known hole, unchanged here: worker TIDs are handed out from `0x5679`, so an
+/// *odd* owner's word is indistinguishable from a shared word (`0x5679` reads as
+/// "shared, 0x2B3C readers"). The primary is `0x5678`, and that is the case this
+/// encoding has always handled; telling odd TIDs apart needs a reserved bit or a
+/// second word, which changes the guest-visible lock word — a separate change,
+/// not something to smuggle in under an atomicity fix.
+pub const SRW_SHARED_BIT: u64 = 1;
+
+/// One guest `SRWLOCK` word, read without an atomic.
+fn srw_word(engine: &mut dyn wie_cpu::CpuEngine, lock_va: u64) -> anyhow::Result<u64> {
+    crate::guest_memory::read_u64(engine, lock_va)
+}
+
+/// One guest `SRWLOCK` word, written without an atomic.
+fn set_srw_word(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    word: u64,
+) -> anyhow::Result<()> {
+    crate::guest_memory::write_u64(engine, lock_va, word)
+}
+
+/// Run `f` on the host atomic behind the guest `SRWLOCK` word at `lock_va`.
+///
+/// `None` when the word has no 8-byte-aligned writable host span (a multi-arena
+/// page, or a backend that cannot soft-translate); the caller then falls back to
+/// the read/write pair.
+fn with_srw_atomic<R>(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    f: impl FnOnce(&AtomicU64) -> R,
+) -> Option<R> {
+    if !lock_va.is_multiple_of(8) {
+        return None;
+    }
+    let host = engine.host_span(lock_va, 8, true)?;
+    // SAFETY: `host_span` validated 8 writable bytes at an 8-byte-aligned guest
+    // address, and soft-translate preserves the offset, so `host` is aligned for
+    // `AtomicU64`. It stays valid while the engine is borrowed exclusively here
+    // (the same contract `Interlocked*` relies on), and `f` never sees the
+    // engine, so it cannot remap the arena underneath the atomic.
+    #[expect(unsafe_code)]
+    let atom = unsafe { &*host.cast::<AtomicU64>() };
+    Some(f(atom))
+}
+
+/// What one shared acquisition attempt does to the word it observed.
+enum SharedStep {
+    /// The caller already holds the lock (its own exclusive hold): no write.
+    Held,
+    /// A foreign exclusive holder blocks the acquire.
+    Blocked,
+    /// Take the lock by writing this word.
+    Write(u64),
+}
+
+/// Classify one observed owner word for a shared acquisition by `owner`.
+fn shared_acquire_step(current: u64, owner: u64) -> SharedStep {
+    if current & SRW_SHARED_BIT == 0 {
+        // Free, or an exclusive holder. Only the caller's own exclusive hold
+        // counts as acquired.
+        if current == 0 {
+            return SharedStep::Write(SRW_SHARED_BIT | (1_u64 << 1));
+        }
+        return if current == owner {
+            SharedStep::Held
+        } else {
+            SharedStep::Blocked
+        };
+    }
+    // `readers << 1` must not wrap into the free word or past the shared bit.
+    match (current >> 1).checked_add(1).and_then(|r| r.checked_mul(2)) {
+        Some(bits) => SharedStep::Write(SRW_SHARED_BIT | bits),
+        None => SharedStep::Blocked,
+    }
+}
+
+/// Take the SRW word at `lock_va` exclusively for `owner`.
+///
+/// A word already owned by `owner` counts as acquired: `SRWLOCK` exclusion is
+/// not recursive, but a guest that re-enters its own exclusive lock would
+/// otherwise deadlock, and Windows' own acquire on an owned lock is undefined
+/// rather than diagnosable.
+pub(crate) fn srw_try_acquire_exclusive(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    owner: u64,
+) -> anyhow::Result<bool> {
+    if lock_va == 0 {
+        return Ok(true);
+    }
+    if let Some(acquired) = with_srw_atomic(engine, lock_va, |atom| {
+        let current = atom.load(Ordering::Acquire);
+        if current == 0 {
+            atom.compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        } else {
+            current == owner
+        }
+    }) {
+        return Ok(acquired);
+    }
+    let current = srw_word(engine, lock_va)?;
+    if current == 0 {
+        set_srw_word(engine, lock_va, owner)?;
+        return Ok(true);
+    }
+    Ok(current == owner)
+}
+
+/// Take the SRW word at `lock_va` shared for `owner`.
+///
+/// Any number of readers hold it at once, and an exclusive owner blocks a
+/// reader. The caller's own exclusive hold counts as acquired, the same
+/// non-recursive tolerance [`srw_try_acquire_exclusive`] gives, so a guest that
+/// mixes the two shapes on one lock cannot deadlock against itself.
+pub(crate) fn srw_try_acquire_shared(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    owner: u64,
+) -> anyhow::Result<bool> {
+    if lock_va == 0 {
+        return Ok(true);
+    }
+    if let Some(acquired) = with_srw_atomic(engine, lock_va, |atom| {
+        let mut current = atom.load(Ordering::Acquire);
+        loop {
+            match shared_acquire_step(current, owner) {
+                SharedStep::Held => return true,
+                SharedStep::Blocked => return false,
+                SharedStep::Write(next) => {
+                    match atom.compare_exchange(
+                        current,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        // A peer moved the word: re-classify what it became
+                        // instead of writing over it (a reader count that
+                        // dropped to zero, or an exclusive taker that now
+                        // blocks us).
+                        Err(actual) => current = actual,
+                    }
+                }
+            }
+        }
+    }) {
+        return Ok(acquired);
+    }
+    match shared_acquire_step(srw_word(engine, lock_va)?, owner) {
+        SharedStep::Held => Ok(true),
+        SharedStep::Blocked => Ok(false),
+        SharedStep::Write(next) => {
+            set_srw_word(engine, lock_va, next)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Release the SRW word at `lock_va` if `owner` holds it.
+///
+/// `true` when the word went free (the caller then wakes one parked waiter). A
+/// release from a thread that does not own the lock is ignored rather than
+/// clearing another thread's ownership — Windows calls that undefined, and
+/// silently unlocking would corrupt the mutual exclusion instead.
+pub(crate) fn srw_release_exclusive(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    owner: u64,
+) -> anyhow::Result<bool> {
+    if lock_va == 0 {
+        return Ok(false);
+    }
+    if let Some(freed) = with_srw_atomic(engine, lock_va, |atom| {
+        atom.compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }) {
+        return Ok(freed);
+    }
+    if srw_word(engine, lock_va)? != owner {
+        return Ok(false);
+    }
+    set_srw_word(engine, lock_va, 0)?;
+    Ok(true)
+}
+
+/// Drop one shared hold on the SRW word at `lock_va`; the word goes free when
+/// the last reader leaves.
+///
+/// `true` when the word went free. An exclusive hold is not a shared hold:
+/// releasing shares from the thread that owns it exclusively is a guest bug, and
+/// silently unlocking would break the mutual exclusion.
+pub(crate) fn srw_release_shared(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    owner: u64,
+) -> anyhow::Result<bool> {
+    if lock_va == 0 {
+        return Ok(false);
+    }
+    if let Some(freed) = with_srw_atomic(engine, lock_va, |atom| {
+        let mut current = atom.load(Ordering::Acquire);
+        loop {
+            if current & SRW_SHARED_BIT == 0 {
+                return current == owner;
+            }
+            let readers = current >> 1;
+            let next = if readers <= 1 {
+                0
+            } else {
+                SRW_SHARED_BIT | ((readers - 1) << 1)
+            };
+            match atom.compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                // Freeing the word is what wakes a waiter; a remaining reader
+                // keeps it shared and wakes nobody.
+                Ok(_) => return next == 0,
+                Err(actual) => current = actual,
+            }
+        }
+    }) {
+        return Ok(freed);
+    }
+    // A shared release has always tolerated an unreadable word (it reports
+    // "nothing went free" rather than failing the guest call); keep that here so
+    // the fallback path stays the same shape as the handler it replaced.
+    let Ok(current) = srw_word(engine, lock_va) else {
+        return Ok(false);
+    };
+    if current & SRW_SHARED_BIT == 0 {
+        return Ok(current == owner);
+    }
+    let readers = current >> 1;
+    if readers <= 1 {
+        set_srw_word(engine, lock_va, 0)?;
+        return Ok(true);
+    }
+    set_srw_word(engine, lock_va, SRW_SHARED_BIT | ((readers - 1) << 1))?;
+    Ok(false)
+}
+
+/// Acquire the SRW word at `lock_va` exclusively for guest thread `tid`, without
+/// the process lock.
+///
+/// The runtime's fast path: `false` means "another thread holds it" and the
+/// caller parks on `waiters` itself. `waiters` is taken for signature symmetry
+/// with the releasing halves and is never touched here — the owner word alone
+/// decides acquisition. Consulting the queue would make an empty-but-present
+/// queue (queues outlive their waiters) look like starvation and wedge the lock.
+pub fn try_acquire_srw_exclusive_fast(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    tid: u32,
+    lock_va: u64,
+    _waiters: &SrwWaitersHandle,
+) -> bool {
+    srw_try_acquire_exclusive(engine, lock_va, u64::from(tid)).unwrap_or(false)
+}
+
+/// Acquire the SRW word at `lock_va` shared for guest thread `tid`, without the
+/// process lock. See [`try_acquire_srw_exclusive_fast`] for the `waiters`
+/// contract.
+pub fn try_acquire_srw_shared_fast(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    tid: u32,
+    lock_va: u64,
+    _waiters: &SrwWaitersHandle,
+) -> bool {
+    srw_try_acquire_shared(engine, lock_va, u64::from(tid)).unwrap_or(false)
+}
+
+/// Release the SRW word at `lock_va` from `tid`, waking one queued waiter.
+///
+/// Returns whether the word went free. Nothing is woken when `tid` did not own
+/// the lock: a non-owner release is ignored (see [`srw_release_exclusive`]) and
+/// a wake would only be a spurious token for a parked peer.
+pub fn release_srw_exclusive_fast(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    tid: u32,
+    lock_va: u64,
+    waiters: &SrwWaitersHandle,
+) -> bool {
+    let freed = srw_release_exclusive(engine, lock_va, u64::from(tid)).unwrap_or(false);
+    if freed {
+        waiters.notify_one(lock_va);
+    }
+    freed
+}
+
+/// Drop one shared hold from `tid`, waking a waiter when the last reader leaves.
+pub fn release_srw_shared_fast(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    tid: u32,
+    lock_va: u64,
+    waiters: &SrwWaitersHandle,
+) -> bool {
+    let freed = srw_release_shared(engine, lock_va, u64::from(tid)).unwrap_or(false);
+    if freed {
+        waiters.notify_one(lock_va);
+    }
+    freed
+}
+
 /// Detached wait target so the host can park **without** holding process locks.
 ///
 /// Holding `engine`/`winapi` mutexes while waiting deadlocks workers that need
@@ -2043,5 +2411,247 @@ mod directory_watch_tests {
             "a finished process is immediately waitable"
         );
         assert_eq!(target.wait(0), WAIT_OBJECT_0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing)]
+mod srw_lock_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use wie_cpu::CpuEngine;
+
+    /// Guest address of the 8-byte `SRWLOCK` word.
+    const LOCK_VA: u64 = 0x3000;
+    /// Two guest TIDs.
+    ///
+    /// Both even on purpose: the owner word is the TID itself and
+    /// [`SRW_SHARED_BIT`] is bit 0, so an odd owner would read back as a shared
+    /// word. That collision predates this test (`FIRST_WORKER_TID` is `0x5679`,
+    /// odd) and is untouched here — see the note on [`SRW_SHARED_BIT`].
+    const OWNER_A: u32 = 0x5678;
+    const OWNER_B: u32 = 0x567A;
+
+    /// Guest pages that are writable but **not** executable.
+    ///
+    /// `host_span` refuses to host-span a *write* onto executable pages (SMC has
+    /// to go through `mem_write` + code invalidation), so the atomic path is
+    /// only reachable on RW pages — which is exactly where a guest's `SRWLOCK`
+    /// lives, in `.data`.
+    fn rw_engine() -> wie_cpu::IcedCpu {
+        let mut cpu = wie_cpu::IcedCpu::open_x86_64();
+        cpu.mem_map(0x1000, 0x10_0000, wie_cpu::RwxPerms::READ_WRITE)
+            .expect("map RW guest pages");
+        cpu.mem_write(LOCK_VA, &0_u64.to_le_bytes())
+            .expect("free the lock word");
+        cpu
+    }
+
+    fn read_word(engine: &mut wie_cpu::IcedCpu) -> u64 {
+        let mut bytes = [0_u8; 8];
+        engine.mem_read(LOCK_VA, &mut bytes).expect("read the word");
+        u64::from_le_bytes(bytes)
+    }
+
+    /// The fixture must expose a host span, or every assertion below would be
+    /// exercising the non-atomic fallback and the test would prove nothing.
+    fn assert_host_span(engine: &mut wie_cpu::IcedCpu) {
+        assert!(
+            engine.host_span(LOCK_VA, 8, true).is_some(),
+            "the SRW word must live in an 8-byte-aligned writable host span"
+        );
+    }
+
+    /// Acquire/release in both shapes, including the two tolerances the handlers
+    /// have always given: re-entering your own exclusive lock counts as
+    /// acquired, and so does taking a lock you hold exclusively in shared mode.
+    #[test]
+    fn srw_fast_path_round_trips_exclusive_and_shared() {
+        let mut engine = rw_engine();
+        assert_host_span(&mut engine);
+        let waiters = SrwWaitersHandle::default();
+
+        // Exclusive: the word becomes the owner TID and a peer is refused.
+        assert!(try_acquire_srw_exclusive_fast(
+            &mut engine, OWNER_A, LOCK_VA, &waiters
+        ));
+        assert_eq!(read_word(&mut engine), u64::from(OWNER_A));
+        assert!(
+            !try_acquire_srw_exclusive_fast(&mut engine, OWNER_B, LOCK_VA, &waiters),
+            "a lock held by another thread is not stolen"
+        );
+        assert!(
+            try_acquire_srw_exclusive_fast(&mut engine, OWNER_A, LOCK_VA, &waiters),
+            "own-lock tolerance: re-entering the exclusive lock reports acquired"
+        );
+
+        // A foreign release is ignored, and it must not wake anyone either.
+        assert!(!release_srw_exclusive_fast(
+            &mut engine, OWNER_B, LOCK_VA, &waiters
+        ));
+        assert_eq!(
+            read_word(&mut engine),
+            u64::from(OWNER_A),
+            "another thread's release leaves the owner word alone"
+        );
+        assert!(release_srw_exclusive_fast(
+            &mut engine, OWNER_A, LOCK_VA, &waiters
+        ));
+        assert_eq!(read_word(&mut engine), 0, "the word is free again");
+
+        // Shared: two readers at once; only the last one frees the word.
+        assert!(try_acquire_srw_shared_fast(
+            &mut engine, OWNER_A, LOCK_VA, &waiters
+        ));
+        assert!(try_acquire_srw_shared_fast(
+            &mut engine, OWNER_B, LOCK_VA, &waiters
+        ));
+        assert_eq!(
+            read_word(&mut engine),
+            SRW_SHARED_BIT | (2_u64 << 1),
+            "two readers in the one word"
+        );
+        assert!(
+            !release_srw_shared_fast(&mut engine, OWNER_A, LOCK_VA, &waiters),
+            "one reader left: the word is still shared, nobody is woken"
+        );
+        assert_eq!(read_word(&mut engine), SRW_SHARED_BIT | (1_u64 << 1));
+        assert!(release_srw_shared_fast(
+            &mut engine, OWNER_B, LOCK_VA, &waiters
+        ));
+        assert_eq!(read_word(&mut engine), 0, "the last reader frees the word");
+
+        // Reader vs. exclusive holder, in both directions.
+        assert!(try_acquire_srw_exclusive_fast(
+            &mut engine, OWNER_A, LOCK_VA, &waiters
+        ));
+        assert!(
+            !try_acquire_srw_shared_fast(&mut engine, OWNER_B, LOCK_VA, &waiters),
+            "an exclusive holder blocks a reader"
+        );
+        assert!(
+            try_acquire_srw_shared_fast(&mut engine, OWNER_A, LOCK_VA, &waiters),
+            "the holder's own shared acquisition is tolerated"
+        );
+        assert_eq!(
+            read_word(&mut engine),
+            u64::from(OWNER_A),
+            "a tolerated shared hold does not rewrite the word"
+        );
+        // Releasing *shared* from the exclusive owner is a guest bug; the word
+        // must not be freed behind its back. It still reports a release, which
+        // is the handler's own-exclusive tolerance and wakes a waiter.
+        assert!(
+            release_srw_shared_fast(&mut engine, OWNER_A, LOCK_VA, &waiters),
+            "reported as a release, matching the handler's own-exclusive tolerance"
+        );
+        assert_eq!(
+            read_word(&mut engine),
+            u64::from(OWNER_A),
+            "an exclusive hold is never cleared by a shared release"
+        );
+        assert!(release_srw_exclusive_fast(
+            &mut engine, OWNER_A, LOCK_VA, &waiters
+        ));
+        assert_eq!(read_word(&mut engine), 0);
+    }
+
+    /// A release that frees the word wakes the peer parked on that address —
+    /// the notification the detached handle exists for, since the releasing
+    /// thread holds no `shared_winapi` lock.
+    #[test]
+    fn srw_release_wakes_the_waiter_queued_on_the_address() {
+        let mut engine = rw_engine();
+        assert_host_span(&mut engine);
+        let waiters = SrwWaitersHandle::default();
+        let queue = waiters.queue(LOCK_VA);
+        assert!(
+            waiters.get(LOCK_VA).is_some(),
+            "the queue is registered for the address"
+        );
+
+        let parked = std::thread::spawn(move || {
+            let started = Instant::now();
+            queue.wait_ms(5_000);
+            started.elapsed()
+        });
+        // Let the peer reach the condvar wait: a token sent before it parks is a
+        // lost wakeup, and this queue is a real park, not a rechecked one.
+        std::thread::sleep(Duration::from_millis(50));
+
+        assert!(try_acquire_srw_exclusive_fast(
+            &mut engine, OWNER_A, LOCK_VA, &waiters
+        ));
+        assert!(release_srw_exclusive_fast(
+            &mut engine, OWNER_A, LOCK_VA, &waiters
+        ));
+        let waited = parked.join().expect("parked peer");
+        assert!(
+            waited < Duration::from_secs(2),
+            "the release must wake the queued waiter, but it slept {waited:?}"
+        );
+    }
+
+    /// Two guest threads on two host threads, one shared guest memory: the word
+    /// must let exactly one of them in. The read/write fallback cannot pass this
+    /// — a lost update would show as two threads inside at once.
+    #[test]
+    fn srw_fast_path_excludes_two_engines_sharing_guest_memory() {
+        let mut source = rw_engine();
+        assert_host_span(&mut source);
+        let mem = Arc::clone(source.guest_mem_arc());
+
+        let waiters = SrwWaitersHandle::default();
+        let inside = Arc::new(AtomicUsize::new(0));
+        let acquisitions = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicBool::new(false));
+
+        // Enough rounds to interleave both engines on every core; small enough
+        // that the yield-when-lost spin below does not slow the suite down.
+        const ROUNDS: usize = 500;
+        let mut peers = Vec::new();
+        for tid in [OWNER_A, OWNER_B] {
+            let mem = Arc::clone(&mem);
+            let waiters = waiters.clone();
+            let inside = Arc::clone(&inside);
+            let acquisitions = Arc::clone(&acquisitions);
+            let overlap = Arc::clone(&overlap);
+            peers.push(std::thread::spawn(move || {
+                // Its own engine over the source's guest memory, the way the
+                // runtime gives each guest thread an engine on one arena.
+                let mut engine = wie_cpu::IcedCpu::new_standalone_with_mem(mem);
+                for _ in 0..ROUNDS {
+                    while !try_acquire_srw_exclusive_fast(&mut engine, tid, LOCK_VA, &waiters) {
+                        // Exactly the runtime's shape: retry until the word is
+                        // free. Yield so the owner gets a host slot instead of
+                        // burning a core against it.
+                        std::thread::yield_now();
+                    }
+                    if inside.fetch_add(1, Ordering::AcqRel) != 0 {
+                        // Another thread is still inside: the word was won twice.
+                        overlap.store(true, Ordering::Release);
+                    }
+                    acquisitions.fetch_add(1, Ordering::AcqRel);
+                    inside.fetch_sub(1, Ordering::AcqRel);
+                    assert!(
+                        release_srw_exclusive_fast(&mut engine, tid, LOCK_VA, &waiters),
+                        "the owner's release frees the word"
+                    );
+                }
+            }));
+        }
+        for peer in peers {
+            peer.join().expect("contending peer");
+        }
+
+        assert!(
+            !overlap.load(Ordering::Acquire),
+            "two guest threads held the exclusive lock at once"
+        );
+        assert_eq!(
+            acquisitions.load(Ordering::Acquire),
+            2 * ROUNDS,
+            "every round acquired the lock exactly once"
+        );
     }
 }

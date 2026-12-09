@@ -93,6 +93,12 @@ pub struct ThreadState {
     /// Thread that is currently running guest code / handling a WinAPI stop.
     pub active: GuestThread,
     /// All known guest threads (primary + workers), keyed by TID.
+    ///
+    /// The thread in [`Self::active`] is *moved out* of this table while it
+    /// runs (`activate` swaps bodies instead of cloning them), so a reader that
+    /// needs every thread's state must look at `active` plus these entries —
+    /// never at this table alone. [`Self::save_active`] puts the running thread
+    /// back when a caller wants a copy in the table.
     pub by_tid: HashMap<u32, GuestThread>,
     /// Next TID for `CreateThread` (monotonic).
     pub next_tid: u32,
@@ -166,22 +172,34 @@ impl ThreadState {
         }
     }
 
-    /// Persist `active` into `by_tid` (after host API that mutated TLS).
+    /// Persist `active` into `by_tid` (after host API that mutated TLS, or
+    /// before parking a thread that keeps running).
     pub fn save_active(&mut self) {
         let tid = self.active.tid;
         self.by_tid.insert(tid, self.active.clone());
     }
 
     /// Load `tid` into `active` (before running that guest thread).
+    ///
+    /// The switch **moves** thread bodies: `activate` runs on every scheduling
+    /// quantum, and the old `by_tid` clone + re-insert copied the thread's TLS
+    /// `Vec` (a heap allocation, twice per switch — once saved, once loaded) on
+    /// the hottest path in the runtime. The outgoing body is moved into its own
+    /// slot and the incoming one is moved out of the table, so `active` is the
+    /// only live copy of the running thread and `by_tid` holds every thread that
+    /// is not running. [`Self::save_active`] remains the explicit spill for a
+    /// parked thread that keeps running (a park, not a switch).
     pub fn activate(&mut self, tid: u32) {
-        self.save_active();
-        if let Some(guest_thread) = self.by_tid.get(&tid).cloned() {
-            self.active = guest_thread;
-        } else {
-            let mut guest_thread = GuestThread::with_tid(tid);
-            let need = usize::try_from(self.tls_index_count).unwrap_or(0);
-            guest_thread.tls_values.resize(need, 0);
-            self.active = guest_thread;
+        if self.active.tid != tid {
+            // Outgoing body → its slot: a move that also drops whatever
+            // snapshot `save_active` may have left in that slot.
+            let outgoing = std::mem::replace(&mut self.active, GuestThread::with_tid(tid));
+            self.by_tid.insert(outgoing.tid, outgoing);
+            // Incoming body → `active`. A TID this session never registered
+            // starts empty (it is the placeholder from above).
+            if let Some(incoming) = self.by_tid.remove(&tid) {
+                self.active = incoming;
+            }
         }
         self.grow_active_tls_to_process_count();
     }
@@ -326,5 +344,81 @@ mod tests {
         state.activate(worker);
         assert_eq!(state.current_tid(), worker);
         unbind_current_tid();
+    }
+
+    /// Switching threads must carry each thread's TLS values, cursor state and
+    /// last-error with it.
+    ///
+    /// The regression this guards: `activate` used to `clone` the outgoing body
+    /// into `by_tid` and clone the incoming one back out — two TLS `Vec` heap
+    /// allocations per quantum. It now moves the bodies, so the test pins the
+    /// invariant that made the clone look safe: after a switch, the body in
+    /// `active` is the *same* state the thread had when it was switched away,
+    /// and the running thread is the only copy of itself.
+    #[test]
+    fn activate_carries_tls_and_last_error_between_threads() {
+        let mut state = ThreadState::primary();
+        state.tls_index_count = 2;
+        state.grow_active_tls_to_process_count();
+        let primary = state.active.tid;
+        let worker_a = state.alloc_worker();
+        let worker_b = state.alloc_worker();
+
+        // Each thread's own TLS slots + last error.
+        state.active.tls_values = vec![11, 12];
+        state.active.last_error = 0xAA;
+
+        state.activate(worker_a);
+        assert_eq!(state.active.tid, worker_a);
+        assert_eq!(
+            state.active.tls_values,
+            vec![0, 0],
+            "a fresh worker starts with zeroed TLS values, sized to the process count"
+        );
+        state.active.tls_values = vec![21, 22];
+        state.active.last_error = 0xBB;
+        state.active.cursor_show_count = -1;
+
+        state.activate(worker_b);
+        assert_eq!(state.active.tls_values, vec![0, 0]);
+        state.active.tls_values = vec![31, 32];
+        state.active.last_error = 0xCC;
+
+        // Every switch back restores exactly what that thread left behind.
+        state.activate(primary);
+        assert_eq!(state.active.tid, primary);
+        assert_eq!(state.active.tls_values, vec![11, 12]);
+        assert_eq!(state.active.last_error, 0xAA);
+
+        state.activate(worker_a);
+        assert_eq!(state.active.tls_values, vec![21, 22]);
+        assert_eq!(state.active.last_error, 0xBB);
+        assert_eq!(
+            state.active.cursor_show_count, -1,
+            "cursor state rides the same body"
+        );
+
+        state.activate(worker_b);
+        assert_eq!(state.active.tls_values, vec![31, 32]);
+        assert_eq!(state.active.last_error, 0xCC);
+
+        // The running thread is the only copy: it is out of `by_tid` while it
+        // runs, and re-activating it is a no-op rather than a reload of a stale
+        // snapshot.
+        assert!(
+            !state.by_tid.contains_key(&worker_b),
+            "the running thread is moved out of `by_tid`, not duplicated in it"
+        );
+        state.active.last_error = 0xDD;
+        state.activate(worker_b);
+        assert_eq!(
+            state.active.last_error, 0xDD,
+            "activating the running thread keeps its unsaved state"
+        );
+
+        // Switching away and back must not lose that mutation either.
+        state.activate(primary);
+        state.activate(worker_b);
+        assert_eq!(state.active.last_error, 0xDD);
     }
 }

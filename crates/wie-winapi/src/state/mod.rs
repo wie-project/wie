@@ -1587,6 +1587,18 @@ impl WinApiState {
     pub fn wake_hub(&self) -> crate::wake::WakeHub {
         self.kernel.sync.wake_hub.clone()
     }
+
+    /// The session's CS/SRW wait queues (clone of the detached handle).
+    ///
+    /// Handed to the lock-free SRW fast path in [`crate::sync_obj`]: a releasing
+    /// thread wakes the peer parked on its address, which would otherwise have
+    /// to be reached through `shared_winapi` — the one mutex every acquisition
+    /// is already serialised on, so waking through it rebuilds the convoy the
+    /// atomic word removed.
+    #[must_use]
+    pub fn srw_waiters_handle(&self) -> crate::sync_obj::SrwWaitersHandle {
+        self.kernel.sync.cs_waiters.clone()
+    }
 }
 
 // ── Session construction (ADR-0006) ────────────────────────────────────────

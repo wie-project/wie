@@ -229,10 +229,8 @@ pub(crate) fn acquire_loader_lock(ctx: &mut HandlerContext<'_>) -> Result<()> {
 fn release_loader_lock(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<()> {
     let loader_guard = loader_lock_va(engine, state)?;
     let tid = state.kernel.threads.current_tid();
-    if leave_critical_section_guest(engine, loader_guard, tid)?
-        && let Some(waiters) = state.kernel.sync.cs_waiters.get(&loader_guard)
-    {
-        waiters.notify_one();
+    if leave_critical_section_guest(engine, loader_guard, tid)? {
+        state.kernel.sync.cs_waiters.notify_one(loader_guard);
     }
     Ok(())
 }
