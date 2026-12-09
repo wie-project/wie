@@ -93,6 +93,43 @@ fn read_i32(read_mem: &mut MemRead<'_>, va: u64) -> Option<i32> {
     read_u32(read_mem, va).map(|u| i32::from_le_bytes(u.to_le_bytes()))
 }
 
+fn read_u8(read_mem: &mut MemRead<'_>, va: u64) -> Option<u8> {
+    let mut byte = [0u8; 1];
+    read_mem(va, &mut byte).ok()?;
+    Some(byte[0])
+}
+
+/// Read one `FuncInfo4` compressed integer, advancing `cursor`.
+///
+/// The scheme is the .NET unsigned-integer compression: the low bits of the
+/// first byte say how many bytes the value occupies (`bit0 == 0` one byte,
+/// `XX01` two, `X011` three, `0111` four, `1111` five), and the remaining bits
+/// of that byte are the low bits of the value.
+fn read_varint(read_mem: &mut MemRead<'_>, cursor: &mut u64) -> Option<u32> {
+    let first = u32::from(read_u8(read_mem, *cursor)?);
+    // The marker is the run of low ones, so the total byte count is the marker
+    // length plus one, and the first byte keeps `8 - length` value bits.
+    let length: u32 = match first {
+        b if b & 0b1 == 0 => 1,
+        b if b & 0b11 == 0b01 => 2,
+        b if b & 0b111 == 0b011 => 3,
+        b if b & 0b1111 == 0b0111 => 4,
+        _ => 5,
+    };
+    let mut value = if length == 5 { 0 } else { first >> length };
+    for i in 0..length.saturating_sub(1) {
+        let byte = u32::from(read_u8(read_mem, cursor.saturating_add(1 + u64::from(i)))?);
+        let shift = if length == 5 {
+            i * 8
+        } else {
+            (8 - length) + i * 8
+        };
+        value |= byte << shift;
+    }
+    *cursor = cursor.saturating_add(u64::from(length));
+    Some(value)
+}
+
 /// Parse `FuncInfo` header at guest VA. Returns `None` if magic unknown.
 pub fn parse_func_info(read_mem: &mut MemRead<'_>, va: u64) -> Option<FuncInfoHeader> {
     let magic = read_u32(read_mem, va)?;
@@ -289,6 +326,221 @@ fn msvc_catch_from(
         try_low,
         func_info,
     }
+}
+
+// ── `__CxxFrameHandler4` (the compressed `FuncInfo4`) ──────────────────
+//
+// MSVC 19.28+ emits C++ EH metadata in a header-less, variable-length form that
+// the toolchain's `ehdata4.h` describes; `qwindows.dll` (Qt 6) is built that
+// way, so a `throw` inside it reaches its `catch` through these tables or not at
+// all. The shape is the same model as [`FuncInfo`](FuncInfoHeader) — IP-to-state
+// map, try blocks, per-try handler arrays — with every count and state encoded
+// as a compressed integer and every table reached through an image-relative
+// displacement in the `FuncInfo4` header.
+
+/// Decode the `FuncInfo4` header fields this module needs.
+///
+/// Returns `None` for anything that is not a `FuncInfo4` (an FH3 table starts
+/// with the `0x1993052x` magic, which the caller tries first) and for the two
+/// forms this module does not follow: separated code segments and catch
+/// funclets.
+fn parse_func_info4(read_mem: &mut MemRead<'_>, func_info_va: u64) -> Option<FuncInfo4Header> {
+    let magic = read_u32(read_mem, func_info_va)?;
+    if magic == FUNCINFO_MAGIC_V1 || magic == FUNCINFO_MAGIC_V2 || magic == FUNCINFO_MAGIC_V3 {
+        return None;
+    }
+    let header = read_u8(read_mem, func_info_va)?;
+    let is_separated = header & 0b0000_0010 != 0;
+    let is_catch = header & 0b0000_0001 != 0;
+    let has_bbt = header & 0b0000_0100 != 0;
+    let has_unwind_map = header & 0b0000_1000 != 0;
+    let has_try_block_map = header & 0b0001_0000 != 0;
+    if header & 0b1000_0000 != 0 || is_separated || is_catch {
+        return None;
+    }
+    let mut cursor = func_info_va.saturating_add(1);
+    if has_bbt {
+        read_varint(read_mem, &mut cursor)?;
+    }
+    if has_unwind_map {
+        cursor = cursor.saturating_add(4);
+    }
+    let try_block_map_rva = if has_try_block_map {
+        let rva = read_u32(read_mem, cursor)?;
+        cursor = cursor.saturating_add(4);
+        rva
+    } else {
+        0
+    };
+    let ip_to_state_map_rva = read_u32(read_mem, cursor)?;
+    Some(FuncInfo4Header {
+        try_block_map_rva,
+        ip_to_state_map_rva,
+    })
+}
+
+/// The `FuncInfo4` fields this module reads: the two table displacements it
+/// follows. The unwind map is FH4's own format and is not decoded here.
+#[derive(Debug, Clone, Copy)]
+struct FuncInfo4Header {
+    try_block_map_rva: u32,
+    ip_to_state_map_rva: u32,
+}
+
+/// EH state at `control_pc` from an `IPtoStateMap4`.
+///
+/// Entry IPs are function-relative and delta-encoded one after another; states
+/// are stored as `state + 1` so the compressed integers stay unsigned. A PC
+/// before the first entry has no state (`-1`), like the FH3 map.
+fn func_info4_state_for_ip(
+    read_mem: &mut MemRead<'_>,
+    image_base: u64,
+    map_rva: u32,
+    func_start: u64,
+    control_pc: u64,
+) -> Option<i32> {
+    if map_rva == 0 {
+        return None;
+    }
+    let mut cursor = image_base.saturating_add(u64::from(map_rva));
+    let count = read_varint(read_mem, &mut cursor)?;
+    let mut ip: u64 = 0;
+    let mut state: i32 = -1;
+    for _ in 0..count.min(4096) {
+        let delta = read_varint(read_mem, &mut cursor)?;
+        let encoded_state = read_varint(read_mem, &mut cursor)?;
+        ip = ip.saturating_add(u64::from(delta));
+        if func_start.saturating_add(ip) > control_pc {
+            break;
+        }
+        state = i32::try_from(encoded_state)
+            .unwrap_or(i32::MAX)
+            .saturating_sub(1);
+    }
+    Some(state)
+}
+
+/// Read one `HandlerType4` entry, advancing `cursor` past it.
+fn read_handler_type4(read_mem: &mut MemRead<'_>, cursor: &mut u64) -> Option<HandlerType> {
+    let header = read_u8(read_mem, *cursor)?;
+    *cursor = cursor.saturating_add(1);
+    let adjectives = if header & 0b0000_0001 != 0 {
+        read_varint(read_mem, cursor)?
+    } else {
+        0
+    };
+    let type_rva = if header & 0b0000_0010 != 0 {
+        let rva = read_u32(read_mem, *cursor)?;
+        *cursor = cursor.saturating_add(4);
+        rva
+    } else {
+        0
+    };
+    let disp_catch_obj = if header & 0b0000_0100 != 0 {
+        read_varint(read_mem, cursor)?
+    } else {
+        0
+    };
+    let handler_rva = read_u32(read_mem, *cursor)?;
+    *cursor = cursor.saturating_add(4);
+    if handler_rva == 0 || handler_rva >= 0x8000_0000 {
+        return None;
+    }
+    // Continuation addresses: 0, 1 or 2, function-relative unless the header
+    // says they are RVAs. Only the length matters for skipping them.
+    let continuation = (header >> 4) & 0b11;
+    let continuation_is_rva = header & 0b0000_1000 != 0;
+    for _ in 0..continuation.min(2) {
+        if continuation_is_rva {
+            *cursor = cursor.saturating_add(4);
+        } else {
+            read_varint(read_mem, cursor)?;
+        }
+    }
+    Some(HandlerType {
+        adjectives,
+        type_rva,
+        disp_catch_obj: i32::try_from(disp_catch_obj).unwrap_or(i32::MAX),
+        handler_rva,
+        // `HandlerType4` keeps the nested-frame displacement in the `FuncInfo4`
+        // header, not per handler.
+        disp_frame: 0,
+    })
+}
+
+/// Search a `FuncInfo4` for a catch covering `control_pc`.
+///
+/// Same matching policy as [`find_msvc_catch`]: exact state from the IP map,
+/// typed handlers only when the thrown type matches, catch-all otherwise.
+pub fn find_fh4_catch(
+    read_mem: &mut MemRead<'_>,
+    image_base: u64,
+    func_info_va: u64,
+    control_pc: u64,
+    throw_info_va: u64,
+    func_start: u64,
+) -> Option<MsvcCatch> {
+    let info = parse_func_info4(read_mem, func_info_va)?;
+    if info.try_block_map_rva == 0 {
+        return None;
+    }
+    let state = func_info4_state_for_ip(
+        read_mem,
+        image_base,
+        info.ip_to_state_map_rva,
+        func_start,
+        control_pc,
+    )?;
+    if state < 0 {
+        return None;
+    }
+    let thrown_types = throw_catchable_type_rvas(read_mem, image_base, throw_info_va);
+    // `FuncInfo4` has no FH3 unwind map: the destructor walk is not reproduced,
+    // so the synthesised header keeps it empty rather than pointing at a table
+    // the FH3 reader would misread.
+    let func_info = FuncInfoHeader {
+        magic: FUNCINFO_MAGIC_V3,
+        max_state: 0,
+        unwind_map_rva: 0,
+        n_try_blocks: 0,
+        try_block_map_rva: 0,
+        n_ip_map: 0,
+        ip_to_state_map_rva: 0,
+    };
+
+    let mut cursor = image_base.saturating_add(u64::from(info.try_block_map_rva));
+    let try_count = read_varint(read_mem, &mut cursor)?;
+    let mut catch_all: Option<MsvcCatch> = None;
+    for _ in 0..try_count.min(64) {
+        // States are stored as `state + 1`; a try covers [tryLow, tryHigh].
+        let try_low = i32::try_from(read_varint(read_mem, &mut cursor)?).unwrap_or(i32::MAX) - 1;
+        let try_high = i32::try_from(read_varint(read_mem, &mut cursor)?).unwrap_or(i32::MAX) - 1;
+        let _catch_high = read_varint(read_mem, &mut cursor)?;
+        let handler_array_rva = read_u32(read_mem, cursor)?;
+        cursor = cursor.saturating_add(4);
+        if state < try_low || state > try_high || handler_array_rva == 0 {
+            continue;
+        }
+        let mut handlers = image_base.saturating_add(u64::from(handler_array_rva));
+        let handler_count = read_varint(read_mem, &mut handlers)?;
+        for _ in 0..handler_count.min(32) {
+            let handler = read_handler_type4(read_mem, &mut handlers)?;
+            let is_catch_all = handler.type_rva == HT_CATCH_ALL_TYPE
+                || (handler.adjectives & HT_IS_STD_DOT_DOT) != 0;
+            if !is_catch_all {
+                if handler_matches(&handler, thrown_types.as_deref()) {
+                    return Some(msvc_catch_from(
+                        image_base, handler, state, try_low, func_info,
+                    ));
+                }
+            } else if catch_all.is_none() {
+                catch_all = Some(msvc_catch_from(
+                    image_base, handler, state, try_low, func_info,
+                ));
+            }
+        }
+    }
+    catch_all
 }
 
 /// Search `FuncInfo` for a catch covering `control_pc`.

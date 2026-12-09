@@ -43,6 +43,42 @@ pub fn virtual_unwind(
 
     let info = UnwindInfo::from_bytes(&header_buf, 0).ok_or(ReadError::OutOfBounds)?;
     let code_count = usize::from(info.count_of_codes);
+
+    let data_off = unwind_va.saturating_add(info.header_size() as u64);
+
+    // Chain info: the data after the codes is a whole `RUNTIME_FUNCTION`
+    // (begin, end, unwind RVA) naming the function whose prologue description
+    // this entry reuses — CTF/COMDAT folding shares one description between
+    // duplicates. `CountOfCodes` is informational there (it is the chained
+    // function's count, and the code bytes are not this function's), so the
+    // chained description, applied to this frame as it stands, is the whole
+    // unwind: no codes to undo and no return address popped here.
+    if info.flags & UnwindInfo::FLAG_CHAININFO != 0 {
+        let mut chain_buf = [0_u8; 12];
+        read_mem(data_off, &mut chain_buf)?;
+        let chain_rva =
+            u32::from_le_bytes([chain_buf[8], chain_buf[9], chain_buf[10], chain_buf[11]]);
+        if chain_rva != 0 {
+            let chain_entry = RuntimeFunction {
+                begin_address: u32::from_le_bytes([
+                    chain_buf[0],
+                    chain_buf[1],
+                    chain_buf[2],
+                    chain_buf[3],
+                ]),
+                end_address: u32::from_le_bytes([
+                    chain_buf[4],
+                    chain_buf[5],
+                    chain_buf[6],
+                    chain_buf[7],
+                ]),
+                unwind_data: chain_rva,
+            };
+            return virtual_unwind(read_mem, image_base, &chain_entry, ctx);
+        }
+        // Chain RVA is 0 — no chain, fall through to the local description.
+    }
+
     let codes_size = code_count * UnwindCode::SIZE;
     let mut codes_buf = vec![0_u8; codes_size];
     read_mem(unwind_va.saturating_add(4), &mut codes_buf)?;
@@ -224,46 +260,9 @@ pub fn virtual_unwind(
     rsp = rsp.saturating_add(8);
     ctx.rsp = rsp;
 
-    // Data after the padded codes: for CHAININFO it's a chain pointer (4 bytes);
-    // for EHANDLER/UHANDLER it's handler_rva (4 bytes) + handler_data (4 bytes).
-    let data_off = unwind_va.saturating_add(info.header_size() as u64);
-
-    if info.flags & UnwindInfo::FLAG_CHAININFO != 0 {
-        // Chain info: 4-byte RVA pointing to another UNWIND_INFO.
-        let mut chain_buf = [0_u8; 4];
-        read_mem(data_off, &mut chain_buf)?;
-        let chain_rva = u32::from_le_bytes(chain_buf);
-        if chain_rva != 0 {
-            let chain_entry = RuntimeFunction {
-                begin_address: entry.begin_address,
-                end_address: entry.end_address,
-                unwind_data: chain_rva,
-            };
-            let chained = virtual_unwind(
-                read_mem,
-                image_base,
-                &chain_entry,
-                UnwindContext {
-                    rip: ctx.rip,
-                    rsp,
-                    ..ctx
-                },
-            )?;
-            // Chain entry may also have EHANDLER/UHANDLER flags;
-            // prefer its handler data over any data we'd read here.
-            return Ok(UnwindResult {
-                ctx: chained.ctx,
-                handler_rva: chained.handler_rva,
-                handler_data: chained.handler_data,
-                exception_data_va: chained.exception_data_va,
-            });
-        }
-        // Chain RVA is 0 — no chain, fall through to handler check.
-    }
-
-    // Extract handler info if present (only when CHAININFO is NOT set,
-    // otherwise the data at data_off would be interpreted as chain, not
-    // as handler info).
+    // Data after the padded codes: for EHANDLER/UHANDLER it is handler_rva
+    // (4 bytes) + handler_data (4 bytes). CHAININFO never reaches here (it
+    // returned above), so this data is always handler info.
     let handler_flags = UnwindInfo::FLAG_EHANDLER | UnwindInfo::FLAG_UHANDLER;
     if info.flags & handler_flags != 0 {
         let mut h_buf = [0_u8; 8];
@@ -373,7 +372,9 @@ fn read_encoded_value(
             for (i, &byte) in scratch.iter().take(format_size as usize).enumerate() {
                 value |= u64::from(byte) << (i * 8);
             }
-            if is_signed_format(f) {
+            // A 64-bit signed value is already sign-extended across the whole
+            // register, and masking it would shift by 64.
+            if is_signed_format(f) && format_size < 8 {
                 let bits = format_size * 8;
                 let sign = 1u64 << (bits - 1);
                 if value & sign != 0 {

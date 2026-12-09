@@ -1055,14 +1055,31 @@ fn resolve_landing_pad(
     };
 
     if msvc_throw {
+        // Two metadata generations answer to the same handler data: the
+        // `0x1993052x` `FuncInfo` of `__CxxFrameHandler3` and the compressed
+        // `FuncInfo4` of `__CxxFrameHandler4`, which MSVC 19.28+ emits by
+        // default. Each reader rejects the other's tables, so trying both is
+        // how a throw inside either kind of module finds its catch.
         for &fi_va in &candidates {
-            if let Some(c) = msvc_eh::find_msvc_catch(
+            let found = msvc_eh::find_msvc_catch(
                 read_mem,
                 unwound.image_base,
                 fi_va,
                 control_pc,
                 payload.throw_info,
-            ) && in_image(c.landing_pad)
+            )
+            .or_else(|| {
+                msvc_eh::find_fh4_catch(
+                    read_mem,
+                    unwound.image_base,
+                    fi_va,
+                    control_pc,
+                    payload.throw_info,
+                    func_start,
+                )
+            });
+            if let Some(c) = found
+                && in_image(c.landing_pad)
             {
                 return Some(ResolvedPad {
                     landing_pad: c.landing_pad,

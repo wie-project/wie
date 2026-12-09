@@ -147,6 +147,14 @@ fn from_f64x2(lanes: [f64; 2]) -> u128 {
     u128::from(lanes[0].to_bits()) | (u128::from(lanes[1].to_bits()) << 64)
 }
 
+/// A `(lo, hi)` pair as its 32 little-endian bytes.
+fn vec_bytes(value: Vec256) -> [u8; 32] {
+    let mut out = [0_u8; 32];
+    out[0..16].copy_from_slice(&value.0.to_le_bytes());
+    out[16..32].copy_from_slice(&value.1.to_le_bytes());
+    out
+}
+
 fn map_lanes128(wide: bool, a: Vec256, b: Vec256, f: impl Fn(u128, u128) -> u128) -> Vec256 {
     let lo = f(a.0, b.0);
     let hi = if wide { f(a.1, b.1) } else { 0 };
@@ -398,6 +406,17 @@ fn exec_vex(
         M::Vmovlhps => apply_binary(mem, regs, instr, false, |a, b| {
             (a & u128::from(u64::MAX)) | ((b & u128::from(u64::MAX)) << 64)
         }),
+        // `VPMASKMOVD` / `VPMASKMOVQ`: a lane moves only where the top bit of its
+        // mask element is set — the load form zeroes the rest, the store form
+        // leaves those bytes of memory alone. MSVC's AVX2 copy loops use it, so
+        // a guest that reaches it must not stop the run.
+        M::Vpmaskmovd | M::Vpmaskmovq => exec_vmaskmov(
+            mem,
+            regs,
+            instr,
+            wide,
+            if mnemonic == M::Vpmaskmovq { 8 } else { 4 },
+        ),
         M::Vmovlps | M::Vmovlpd => {
             if instr.op0_kind() == OpKind::Memory {
                 let s = regs.xmm_at(instr.op1_register().number()) as u64;
@@ -1760,6 +1779,80 @@ fn apply_binary(
     write_vec(mem, regs, instr, 0, map_lanes128(wide, a, b, f), wide)
 }
 
+/// `VPMASKMOVD` / `VPMASKMOVQ`: a masked move between a vector and memory.
+///
+/// `lane_bytes` is one lane's width (4 for the `d` form, 8 for the `q` form).
+/// A lane is enabled when the top bit of its mask element is set; an enabled
+/// lane is copied and a disabled one is zeroed (load) or left untouched in
+/// memory (store). The memory side is always the operand the instruction names
+/// as memory, so the same code serves both idioms.
+fn exec_vmaskmov(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+    wide: bool,
+    lane_bytes: usize,
+) -> Result<(), StepExecError> {
+    let byte_len = if wide { 32 } else { 16 };
+    let addr = effective_address(regs, instr)?;
+    let store = instr.op0_kind() == OpKind::Memory;
+    // Data and mask are `(operand of the data, operand of the mask)`: the load
+    // form is `dst, mask, mem` and the store form `mem, data, mask`.
+    let (data_op, mask_op) = if store { (1, 2) } else { (2, 1) };
+    let mask = vec_bytes(read_vec(mem, regs, instr, mask_op, wide)?);
+
+    let enabled = |byte: usize| {
+        let lane = byte / lane_bytes;
+        mask[lane * lane_bytes + lane_bytes - 1] & 0x80 != 0
+    };
+
+    // Both forms touch memory; the store keeps the disabled lanes' bytes.
+    let mut staged = [0_u8; 32];
+    mem.read(addr, &mut staged[..byte_len]).map_err(|_| {
+        StepExecError::InvalidMemory(super::InvalidMem {
+            address: addr,
+            size: byte_len as i32,
+            access_type: super::AccessType::Read,
+            value: 0,
+        })
+    })?;
+
+    if store {
+        let data = vec_bytes(read_vec(mem, regs, instr, data_op, wide)?);
+        for (byte, staged_byte) in staged.iter_mut().enumerate().take(byte_len) {
+            if enabled(byte) {
+                *staged_byte = data[byte];
+            }
+        }
+        mem.write(addr, &staged[..byte_len]).map_err(|_| {
+            StepExecError::InvalidMemory(super::InvalidMem {
+                address: addr,
+                size: byte_len as i32,
+                access_type: super::AccessType::Write,
+                value: i64::from_le_bytes(staged[0..8].try_into().unwrap_or([0; 8])),
+            })
+        })
+    } else {
+        // A disabled lane reads as zero, not as the memory it did not touch.
+        for (byte, staged_byte) in staged.iter_mut().enumerate().take(byte_len) {
+            if !enabled(byte) {
+                *staged_byte = 0;
+            }
+        }
+        write_vec(
+            mem,
+            regs,
+            instr,
+            0,
+            (
+                u128::from_le_bytes(staged[0..16].try_into().unwrap_or([0; 16])),
+                u128::from_le_bytes(staged[16..32].try_into().unwrap_or([0; 16])),
+            ),
+            wide,
+        )
+    }
+}
+
 fn exec_vmovd_q(
     mem: &GuestMemory,
     regs: &mut RegFile,
@@ -2340,6 +2433,7 @@ fn exec_vpmov_ext(
 #[cfg(test)]
 mod tests {
     use crate::RwxPerms;
+    use crate::exec::avx::vec_bytes;
     use crate::exec::step;
     use crate::mem::GuestMemory;
     use crate::regs::RegFile;
@@ -2381,6 +2475,94 @@ mod tests {
         // (2 + 3) + 2*3 = 11.0 in low 4 lanes; upper 128 bits zeroed by vzeroupper.
         assert_eq!(f32::from_bits(regs.xmm_at(0) as u32), 11.0);
         assert_eq!(regs.ymm_hi_at(0), 0);
+    }
+
+    #[test]
+    fn isa_ext_vpmaskmovd_moves_only_the_masked_lanes() {
+        // vpmaskmovd ymm0, ymm1, [rax]; vpmaskmovd [rax], ymm1, ymm2
+        // Both forms against one 32-byte buffer: the load zeroes the lanes the
+        // mask leaves clear, the store leaves those bytes of memory alone.
+        // MSVC's AVX2 copy loops emit exactly these two, and a guest that
+        // reaches one must not stop the run with "unimplemented mnemonic".
+        // The mask is `ymm1` in both forms: `VEX.vvvv` is the mask on the load
+        // and the data on the store, so the store puts its payload in `ymm2`.
+        let code = [
+            0xc4, 0xe2, 0x75, 0x8c, 0x00, // vpmaskmovd ymm0, ymm1, [rax]
+            0xc4, 0xe2, 0x6d, 0x8e, 0x08, // vpmaskmovd [rax], ymm2, ymm1
+        ];
+        let mut mem = GuestMemory::new();
+        let base = 0x10000_u64;
+        let buffer = 0x10800_u64;
+        mem.map(base, 0x1000, RwxPerms::ALL).expect("map");
+        mem.write(base, &code).expect("write code");
+        let mut source = [0_u8; 32];
+        for (i, byte) in source.iter_mut().enumerate() {
+            *byte = u8::try_from(i + 1).expect("lane byte");
+        }
+        mem.write(buffer, &source).expect("write buffer");
+
+        // Lanes 0 and 2 of every group of four enabled: the top bit of a lane's
+        // mask element is what selects it.
+        let mut mask_bytes = [0_u8; 32];
+        for lane in (0..8).filter(|lane| lane % 2 == 0) {
+            mask_bytes[lane * 4 + 3] = 0x80;
+        }
+        let mask_lo = u128::from_le_bytes(mask_bytes[0..16].try_into().expect("low half"));
+        let mask_hi = u128::from_le_bytes(mask_bytes[16..32].try_into().expect("high half"));
+        let mut regs = RegFile::new();
+        regs.rip = base;
+        regs.set_rax(buffer);
+        regs.set_xmm_at(1, mask_lo);
+        regs.set_ymm_hi_at(1, mask_hi);
+        // The store's payload is all ones so its effect is visible per lane.
+        regs.set_xmm_at(2, u128::MAX);
+        regs.set_ymm_hi_at(2, u128::MAX);
+
+        while regs.rip < base + 10 {
+            step(&mem, &mut regs, None).expect("step");
+        }
+
+        // Load: enabled lanes hold the buffer, cleared lanes read zero.
+        let loaded = vec_bytes((regs.xmm_at(0), regs.ymm_hi_at(0)));
+        for lane in 0..8 {
+            let start = lane * 4;
+            if lane % 2 == 0 {
+                assert_eq!(
+                    &loaded[start..start + 4],
+                    &source[start..start + 4],
+                    "lane {lane} is enabled and must load from memory"
+                );
+            } else {
+                assert_eq!(
+                    &loaded[start..start + 4],
+                    &[0_u8; 4],
+                    "lane {lane} is disabled and must read as zero"
+                );
+            }
+        }
+
+        // Store: enabled lanes take the payload, disabled lanes keep the old
+        // bytes — the read-modify-write the SDM specifies.
+        let mut stored = [0_u8; 32];
+        mem.read(buffer, &mut stored).expect("read buffer");
+        for lane in 0..8 {
+            let start = lane * 4;
+            let expected = if lane % 2 == 0 {
+                [0xff_u8; 4]
+            } else {
+                [
+                    source[start],
+                    source[start + 1],
+                    source[start + 2],
+                    source[start + 3],
+                ]
+            };
+            assert_eq!(
+                &stored[start..start + 4],
+                &expected,
+                "lane {lane} of the store form"
+            );
+        }
     }
 
     #[test]
