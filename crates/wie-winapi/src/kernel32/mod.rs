@@ -846,6 +846,12 @@ pub fn dispatch_kernel32_extra(
         "setpriorityclass" => Ok(Some(handle_set_priority_class(ctx)?)),
         "getprocesshandlecount" => Ok(Some(handle_get_process_handle_count(ctx)?)),
         "getprocessmitigationpolicy" => Ok(Some(handle_get_process_mitigation_policy(ctx)?)),
+        // Package identity: WIE runs unpackaged binaries, so the honest answer
+        // is APPMODEL_ERROR_NO_PACKAGE. Chromium and Electron probe these to
+        // decide whether they are packaged.
+        "getdynamictimezoneinformation" => Ok(Some(handle_get_dynamic_time_zone_information(ctx)?)),
+        "getpackagefamilyname" => Ok(Some(handle_get_package_family_name(ctx)?)),
+        "getcurrentpackagefamilyname" => Ok(Some(handle_get_current_package_family_name(ctx)?)),
         "getproductinfo" => Ok(Some(handle_get_product_info(ctx)?)),
         "getsystemtimeadjustment" => Ok(Some(handle_get_system_time_adjustment(ctx)?)),
         "getcurrentprocessornumber" => Ok(Some(handle_get_current_processor_number(ctx)?)),
