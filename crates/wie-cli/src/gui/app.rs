@@ -1126,7 +1126,7 @@ impl ApplicationHandler<WieEvent> for WieApp {
 /// initializes AppKit on macOS, and this runs right after it.
 #[cfg(target_os = "macos")]
 fn primary_display_metrics() -> Option<DisplayMetrics> {
-    let marker = objc2_foundation::MainThreadMarker::new()?;
+    let marker = objc2::MainThreadMarker::new()?;
     let screen = objc2_app_kit::NSScreen::mainScreen(marker)?;
     let size = screen.frame().size;
     let width = size.width.round();
@@ -1155,13 +1155,13 @@ fn primary_display_metrics() -> Option<DisplayMetrics> {
 /// Best-effort — no live NSApplication means no system chrome to hide.
 #[cfg(target_os = "macos")]
 fn hide_menu_bar_for_fullscreen() {
-    let Some(marker) = objc2_foundation::MainThreadMarker::new() else {
+    let Some(marker) = objc2::MainThreadMarker::new() else {
         return;
     };
     let app = objc2_app_kit::NSApplication::sharedApplication(marker);
     app.setPresentationOptions(
-        objc2_app_kit::NSApplicationPresentationOptions::NSApplicationPresentationHideDock
-            | objc2_app_kit::NSApplicationPresentationOptions::NSApplicationPresentationHideMenuBar,
+        objc2_app_kit::NSApplicationPresentationOptions::HideDock
+            | objc2_app_kit::NSApplicationPresentationOptions::HideMenuBar,
     );
 }
 
