@@ -401,6 +401,13 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // MAPI32 — Simple MAPI sessions, the extended-MAPI probes, and the send
+    // path that composes a `mailto:` URL for the host mail client.
+    if library.eq_ignore_ascii_case("mapi32.dll")
+        && let Some(r) = crate::mapi32::dispatch_mapi32(ctx, name)?
+    {
+        return Ok(r);
+    }
     // ntdll Nt*/Rtl* surface (string dispatch, forwards to kernel32/ucrt).
     if library.eq_ignore_ascii_case("ntdll.dll")
         && let Some(r) = crate::ntdll::dispatch_ntdll(ctx, name)?

@@ -233,6 +233,18 @@ const NT_CURRENT_VERSION: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVer
 /// Standard CPU description key read by WMI (`wbemprox`) and sysinfo crates.
 const CPU_DESCRIPTION_KEY: &str = r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0";
 
+/// The default-mail-client key a shell reads before it hands a message to MAPI
+/// (`mapi32.dll`).
+const CLIENTS_MAIL: &str = r"HKLM\SOFTWARE\Clients\Mail";
+
+/// The client name [`CLIENTS_MAIL`]'s default value carries.
+///
+/// WIE composes the message itself (`crate::mapi32`), so the name satisfies the
+/// lookup rather than naming a registered client: there is no per-client subkey,
+/// and an application that enumerates clients finds none — which is the truth
+/// here.
+const CLIENTS_MAIL_CLIENT: &str = "WIE Mail";
+
 /// Install [`PROFILE_FOLDERS`] under [`USER_SHELL_FOLDERS`].
 fn seed_user_shell_folders(values: &mut HashMap<String, Vec<RegistryValue>>) {
     let entry = values.entry(USER_SHELL_FOLDERS.to_owned()).or_default();
@@ -264,6 +276,9 @@ fn seed_system_metadata(values: &mut HashMap<String, Vec<RegistryValue>>) {
     cv.push(reg_sz("SystemRoot", r"C:\Windows"));
     cv.push(reg_dword("CurrentMajorVersionNumber", 10));
     cv.push(reg_dword("CurrentMinorVersionNumber", 0));
+
+    let mail = values.entry(CLIENTS_MAIL.to_owned()).or_default();
+    mail.push(reg_sz("", CLIENTS_MAIL_CLIENT));
 
     let cpu = values.entry(CPU_DESCRIPTION_KEY.to_owned()).or_default();
     cpu.push(reg_sz("ProcessorNameString", "WIE Virtual x86-64 CPU"));
@@ -476,7 +491,12 @@ mod tests {
         // and nothing else.
         let mut keys: Vec<&str> = store.values.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        let mut expected = [USER_SHELL_FOLDERS, NT_CURRENT_VERSION, CPU_DESCRIPTION_KEY];
+        let mut expected = [
+            USER_SHELL_FOLDERS,
+            NT_CURRENT_VERSION,
+            CPU_DESCRIPTION_KEY,
+            CLIENTS_MAIL,
+        ];
         expected.sort_unstable();
         assert_eq!(keys, expected);
         let folders = store

@@ -96,6 +96,9 @@ pub mod iphlpapi;
 pub mod kernel32;
 pub mod localspl;
 pub mod lock_order;
+/// `mapi32.dll` — Simple MAPI sessions and the extended-MAPI probes; a send is
+/// composed into a `mailto:` URL for the host mail client.
+pub mod mapi32;
 pub mod mf;
 pub mod mingw_dispatch;
 pub mod msimg32;

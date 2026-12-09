@@ -258,6 +258,8 @@ fn dispatch_soft(
         // Both Direct3D 12 libraries route to one dispatch, exactly as the
         // production `dispatch_winapi` arm does.
         "d3d12.dll" | "d3d12core.dll" => e(crate::d3d12::dispatch_d3d12(ctx, name)),
+        // Simple MAPI sessions and the `mailto:` send path.
+        "mapi32.dll" => e(crate::mapi32::dispatch_mapi32(ctx, name)),
         // dinput8 has two entry points (the `DirectInput8Create` export and the
         // two COM interfaces); a census name reaching either is reachable.
         "dinput8.dll" => {
@@ -500,6 +502,7 @@ fn every_winapi_library_has_an_oracle_arm() {
         "d3d9.dll",
         "version.dll",
         "d3d12.dll",
+        "mapi32.dll",
     ] {
         assert!(
             crate::is_winapi_library(library),
