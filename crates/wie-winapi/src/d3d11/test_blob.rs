@@ -79,6 +79,14 @@ fn input(register: u32, mask: u8) -> Vec<u32> {
     vec![masked(KIND_INPUT, mask, 1), register]
 }
 
+/// A geometry-shader input register: `v[vertex][register]`, two indices.
+///
+/// The same shape declares one (`dcl_input v[<vertex count>][<register>]`), which
+/// is why the first index is named for the vertex rather than for the register.
+fn geometry_input(vertex: u32, register: u32, mask: u8) -> Vec<u32> {
+    vec![masked(KIND_INPUT, mask, 2), vertex, register]
+}
+
 fn output(register: u32, mask: u8) -> Vec<u32> {
     vec![masked(KIND_OUTPUT, mask, 1), register]
 }
@@ -336,6 +344,136 @@ pub(super) fn pixel_shader() -> Vec<u8> {
             ),
         ),
         (b"SHEX", program(version(0, 5, 0), &tokens)),
+    ])
+}
+
+/// A vertex shader: `POSITION` in, `SV_Position` out, unchanged.
+///
+/// What the geometry pre-pass needs of a vertex shader is a value it *passes on*,
+/// so the fixture copies instead of transforming.
+pub(super) fn flat_vertex_shader() -> Vec<u8> {
+    let tokens = vec![
+        vec![opcode(104, 1, 1 << 11)],
+        declaration(95, &[input(0, 0x7)], 0),
+        declaration(101, &[output(0, 0xF)], 0),
+        declaration(54, &[output(0, 0xF), input(0, 0xF)], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let input_signature = signature(&[Element {
+        semantic: "POSITION",
+        index: 0,
+        system_value: 0,
+        register: 0,
+        mask: 0x7,
+    }]);
+    let output_signature = signature(&[Element {
+        semantic: "SV_POSITION",
+        index: 0,
+        system_value: 1,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", input_signature),
+        (b"OSGN", output_signature),
+        (b"SHDR", program(version(1, 4, 0), &tokens)),
+    ])
+}
+
+/// A pixel shader that writes opaque red.
+pub(super) fn solid_pixel_shader() -> Vec<u8> {
+    let tokens = vec![
+        declaration(101, &[output(0, 0xF)], 0),
+        declaration(
+            54,
+            &[
+                output(0, 0xF),
+                immediate([
+                    1.0_f32.to_bits(),
+                    0.0_f32.to_bits(),
+                    0.0_f32.to_bits(),
+                    1.0_f32.to_bits(),
+                ]),
+            ],
+            0,
+        ),
+        vec![opcode(62, 1, 0)],
+    ];
+    let output_signature = signature(&[Element {
+        semantic: "SV_TARGET",
+        index: 0,
+        system_value: 64,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"OSGN", output_signature),
+        (b"SHDR", program(version(0, 4, 0), &tokens)),
+    ])
+}
+
+/// A geometry shader: one point in, a quad of two triangles out.
+///
+/// `dcl_inputprimitive point`, `dcl_outputtopology trianglestrip`, `dcl_maxout 4`,
+/// and four `emit`s around the input position — every construct the pre-pass
+/// lowers, in one program.
+pub(super) fn geometry_shader() -> Vec<u8> {
+    geometry_program(true)
+}
+
+/// The same geometry shader without `dcl_inputprimitive`/`dcl_outputtopology`:
+/// a module that cannot describe the primitive it consumes, so the pre-pass has
+/// no layout to lower it with.
+pub(super) fn geometry_shader_without_primitive() -> Vec<u8> {
+    geometry_program(false)
+}
+
+fn geometry_program(with_primitive: bool) -> Vec<u8> {
+    let corner = |x: f32, y: f32| {
+        [
+            x.to_bits(),
+            y.to_bits(),
+            0.0_f32.to_bits(),
+            0.0_f32.to_bits(),
+        ]
+    };
+    let mut tokens = vec![
+        vec![opcode(104, 1, 1 << 11)],
+        declaration(95, &[geometry_input(1, 0, 0xF)], 0),
+    ];
+    if with_primitive {
+        // `dcl_inputprimitive point`, `dcl_outputtopology trianglestrip`.
+        tokens.push(vec![opcode(93, 1, 1 << 11)]);
+        tokens.push(vec![opcode(92, 1, 5 << 11)]);
+    }
+    tokens.extend(vec![
+        vec![opcode(94, 2, 0), 4],
+        declaration(101, &[output(0, 0xF)], 0),
+        declaration(54, &[temp(0), geometry_input(0, 0, 0xF)], 0),
+    ]);
+    // A strip order whose first triangle is clockwise on screen, which is what
+    // D3D's default rasterizer state calls front-facing: the kernel's index flip
+    // keeps the second one the same way round.
+    for (x, y) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
+        tokens.push(declaration(
+            0,
+            &[output(0, 0xF), temp(0), immediate(corner(x, y))],
+            0,
+        ));
+        tokens.push(vec![opcode(19, 1, 0)]);
+    }
+    tokens.push(vec![opcode(62, 1, 0)]);
+    let signature_of = signature(&[Element {
+        semantic: "SV_POSITION",
+        index: 0,
+        system_value: 1,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", signature_of.clone()),
+        (b"OSGN", signature_of),
+        (b"SHDR", program(version(2, 4, 0), &tokens)),
     ])
 }
 

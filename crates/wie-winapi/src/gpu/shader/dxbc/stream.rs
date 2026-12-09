@@ -27,9 +27,9 @@
 //! `WARN` line says which shader feature the GPU path does not have.
 
 use super::super::ir::{
-    AtomicOp, BinOp, Condition, ConstantBuffer, ConvertOp, Dest, InfoKind, IrExpr, IrStmt, LANES,
-    Level, MASK_ALL, Sampler, ShaderModule, SwitchCase, TerOp, Texture, TextureShape, Uav, UavKind,
-    UnOp, WriteMask,
+    AtomicOp, BinOp, Condition, ConstantBuffer, ConvertOp, Dest, GeometryLayout, InfoKind,
+    InputPrimitive, IrExpr, IrStmt, LANES, Level, MASK_ALL, OutputTopology, Sampler, ShaderModule,
+    SwitchCase, TerOp, Texture, TextureShape, Uav, UavKind, UnOp, WriteMask,
 };
 use super::super::{ShaderError, ShaderStage, SignatureParam};
 use super::opcodes::*;
@@ -97,6 +97,10 @@ pub(super) fn decode_program(
         }],
         declared_inputs: Vec::new(),
         declared_outputs: Vec::new(),
+        input_primitive: None,
+        output_topology: None,
+        max_output_vertices: 0,
+        input_vertices: 0,
     };
     tokenizer.run()?;
     Ok(tokenizer.finish())
@@ -112,6 +116,14 @@ pub(super) struct Tokenizer {
     declared_inputs: Vec<(u32, WriteMask)>,
     /// Output registers `dcl_output` declared, for a container with no `OSGN`.
     declared_outputs: Vec<(u32, WriteMask)>,
+    /// `dcl_inputprimitive`, for a geometry shader.
+    input_primitive: Option<InputPrimitive>,
+    /// `dcl_outputtopology`, for a geometry shader.
+    output_topology: Option<OutputTopology>,
+    /// `dcl_maxout`: the most vertices one invocation may emit.
+    max_output_vertices: u32,
+    /// The vertex count the geometry shader's `dcl_input v[n][m]` declared.
+    input_vertices: u32,
 }
 
 /// `dcl_temps`' count field, and `dcl_thread_group`'s three 10-bit sizes.
@@ -191,6 +203,20 @@ impl Tokenizer {
                 .iter()
                 .map(|(register, mask)| self.synthetic(*register, *mask))
                 .collect();
+        }
+        // A geometry shader declares its primitive streams in the instruction
+        // stream; a module that names only one of the two cannot describe the
+        // primitive it consumes or produces, so it carries no layout and the
+        // caller refuses it rather than guessing.
+        if self.module.stage == ShaderStage::Geometry
+            && let (Some(input), Some(output)) = (self.input_primitive, self.output_topology)
+        {
+            self.module.geometry = Some(GeometryLayout {
+                input,
+                output,
+                max_output_vertices: self.max_output_vertices,
+                input_vertices: self.input_vertices.max(input.vertices()),
+            });
         }
         self.module
     }
@@ -330,6 +356,8 @@ impl Tokenizer {
             OP_DP2 => self.dot(2, token)?,
             OP_DP3 => self.dot(3, token)?,
             OP_DP4 => self.dot(LANES as u8, token)?,
+            OP_EMIT => self.push(IrStmt::Emit),
+            OP_CUT => self.push(IrStmt::Cut),
             OP_EQ => self.binary(BinOp::Eq, token)?,
             OP_EXP => self.unary(UnOp::Exp2, token)?,
             OP_FRC => self.unary(UnOp::Fract, token)?,
@@ -527,6 +555,51 @@ impl Tokenizer {
                 self.clone_into_parent(close_frame(frame, Vec::new()));
             }
 
+            OP_DCL_GS_INPUT_PRIMITIVE => {
+                let field = (token >> DCL_GS_PRIMITIVE_SHIFT) & DCL_GS_PRIMITIVE_MASK;
+                let primitive = match field {
+                    // `D3D10_SB_GS_INPUT_PRIMITIVE`.
+                    1 => InputPrimitive::Point,
+                    2 => InputPrimitive::Line,
+                    3 => InputPrimitive::Triangle,
+                    6 => InputPrimitive::LineAdjacency,
+                    7 => InputPrimitive::TriangleAdjacency,
+                    other => {
+                        return Err(unsupported(format!(
+                            "`dcl_inputprimitive` primitive {other}"
+                        )));
+                    }
+                };
+                self.input_primitive = Some(primitive);
+            }
+            OP_DCL_GS_OUTPUT_TOPOLOGY => {
+                let field = (token >> DCL_GS_PRIMITIVE_SHIFT) & DCL_GS_PRIMITIVE_MASK;
+                let topology = match field {
+                    // `D3D10_SB_PRIMITIVE_TOPOLOGY`: the list values (2, 4)
+                    // and the adjacency ones are not legal GS outputs.
+                    1 => OutputTopology::PointList,
+                    3 => OutputTopology::LineStrip,
+                    5 => OutputTopology::TriangleStrip,
+                    other => {
+                        return Err(unsupported(format!(
+                            "`dcl_outputtopology` topology {other}"
+                        )));
+                    }
+                };
+                self.output_topology = Some(topology);
+            }
+            OP_DCL_MAX_OUTPUT_VERTEX_COUNT => {
+                // The count is a raw DWORD after the opcode token, not an
+                // operand (d3d11TokenizedProgramFormat.hpp).
+                if length < 2 {
+                    return Err(malformed("`dcl_maxout` without its count"));
+                }
+                let count = self.word()?;
+                if count == 0 {
+                    return Err(malformed("`dcl_maxout 0`"));
+                }
+                self.max_output_vertices = self.max_output_vertices.max(count);
+            }
             OP_DCL_TEMPS => {
                 let count = (token & TEMP_COUNT_MASK) >> TEMP_COUNT_SHIFT;
                 self.module.temps = self.module.temps.max(count);
@@ -596,6 +669,27 @@ impl Tokenizer {
             }
             OP_DCL_INPUT | OP_DCL_INPUT_SGV | OP_DCL_INPUT_SIV | OP_DCL_INPUT_PS
             | OP_DCL_INPUT_PS_SGV | OP_DCL_INPUT_PS_SIV => {
+                if self.module.stage == ShaderStage::Geometry {
+                    // `dcl_input v[VertexCount][Register]`: the vertex count is
+                    // the first index, which is also how a read names its
+                    // vertex.
+                    let operand = self.operand()?;
+                    if operand.kind != register::INPUT {
+                        return Err(unsupported(format!(
+                            "register kind {} where a geometry input declaration was expected",
+                            operand.kind
+                        )));
+                    }
+                    let vertices = operand
+                        .immediate_index(0)
+                        .ok_or_else(|| unsupported("a relative geometry input declaration"))?;
+                    let register = operand
+                        .immediate_index(1)
+                        .ok_or_else(|| unsupported("a relative geometry input register"))?;
+                    self.input_vertices = self.input_vertices.max(vertices);
+                    self.declared_inputs.push((register, operand.mask));
+                    return Ok(false);
+                }
                 // A `dcl_input` operand is an *input* register, which is why it
                 // cannot go through `destination`.
                 let (register, mask) = self.declared_register(&[register::INPUT])?;

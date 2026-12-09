@@ -1017,10 +1017,11 @@ fn an_undecoded_opcode_is_refused() {
     }
 }
 
-/// A geometry shader has no Metal counterpart, so it is refused before any
-/// lowering happens.
+/// Metal has no geometry stage, so a geometry shader cannot be lowered on its
+/// own: the pre-pass needs the vertex stage it pairs with, and translating the
+/// module by itself is refused rather than approximated.
 #[test]
-fn a_geometry_shader_is_refused() {
+fn a_geometry_shader_alone_is_refused() {
     let tokens = vec![vec![opcode(62, 1, 0)]];
     let blob = container(&[(b"SHEX", program(version(2, 5, 0), &tokens))]);
     let error = translate_dxbc_to_msl(&blob, &TranslateOptions::default()).expect_err("geometry");

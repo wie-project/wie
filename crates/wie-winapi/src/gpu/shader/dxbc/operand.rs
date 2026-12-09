@@ -5,8 +5,8 @@
 //! a read) and one index per declared index dimension; a relative index is a
 //! *nested operand token*, so [`Tokenizer::operand`] recurses.
 
-use super::super::ShaderError;
 use super::super::ir::{BinOp, ConvertOp, Dest, IrExpr, LANES, MASK_ALL, ThreadSpace, WriteMask};
+use super::super::{ShaderError, ShaderStage};
 use super::opcodes::register;
 use super::stream::Tokenizer;
 use super::{malformed, unsupported};
@@ -40,6 +40,23 @@ impl Operand {
         match self.index0 {
             Index::Immediate(value) => Some(value),
             Index::Relative { .. } => None,
+        }
+    }
+
+    /// The literal value of index `dimension`, when it is not relative.
+    ///
+    /// A geometry shader's input register is two-dimensional (`v[1][0]`), so
+    /// its two indices are read separately rather than through
+    /// [`Self::register`].
+    pub(super) fn immediate_index(&self, dimension: usize) -> Option<u32> {
+        let index = if dimension == 0 {
+            Some(&self.index0)
+        } else {
+            self.index1.as_ref()
+        };
+        match index {
+            Some(Index::Immediate(value)) => Some(*value),
+            _ => None,
         }
     }
 }
@@ -168,8 +185,20 @@ impl Tokenizer {
                 self.module.temps = self.module.temps.max(register.saturating_add(1));
                 IrExpr::Temp(register)
             }
+            // A geometry shader's input is two-dimensional: `v[vertex][register]`,
+            // in the same order `dcl_input v[count][register]` declares it.
+            register::INPUT if self.module.stage == ShaderStage::Geometry => {
+                let vertex = operand
+                    .immediate_index(0)
+                    .ok_or_else(|| unsupported("a relative geometry-shader input vertex"))?;
+                let register = operand
+                    .immediate_index(1)
+                    .ok_or_else(|| unsupported("a relative geometry-shader input register"))?;
+                IrExpr::Input { register, vertex }
+            }
             register::INPUT => IrExpr::Input {
                 register: register.unwrap_or(0),
+                vertex: 0,
             },
             register::IMMEDIATE32 => IrExpr::Float(operand.immediate.map(f32::from_bits)),
             register::NULL => IrExpr::Float([0.0; LANES]),

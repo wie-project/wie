@@ -354,6 +354,7 @@ fn signature_slot(semantic: &str, semantic_index: u32, register: u32) -> Signatu
         "SV_INSTANCEID" => SignatureSlot::BuiltIn(BuiltinSlot::InstanceIndex),
         "SV_ISFRONTFACE" => SignatureSlot::BuiltIn(BuiltinSlot::FrontFacing),
         "SV_DEPTH" => SignatureSlot::BuiltIn(BuiltinSlot::Depth),
+        "SV_PRIMITIVEID" => SignatureSlot::BuiltIn(BuiltinSlot::PrimitiveId),
         "SV_TARGET" => SignatureSlot::Location(if semantic_index == 0 {
             register
         } else {

@@ -14,6 +14,8 @@ pub(super) const OP_BREAK: u32 = 2;
 pub(super) const OP_BREAKC: u32 = 3;
 pub(super) const OP_CASE: u32 = 6;
 pub(super) const OP_CONTINUE: u32 = 7;
+/// `cut`: end the output strip.
+pub(super) const OP_CUT: u32 = 9;
 pub(super) const OP_CONTINUEC: u32 = 8;
 pub(super) const OP_DEFAULT: u32 = 10;
 pub(super) const OP_DISCARD: u32 = 13;
@@ -22,6 +24,8 @@ pub(super) const OP_DP2: u32 = 15;
 pub(super) const OP_DP3: u32 = 16;
 pub(super) const OP_DP4: u32 = 17;
 pub(super) const OP_ELSE: u32 = 18;
+/// `emit`: one output vertex.
+pub(super) const OP_EMIT: u32 = 19;
 pub(super) const OP_ENDIF: u32 = 21;
 pub(super) const OP_ENDLOOP: u32 = 22;
 pub(super) const OP_ENDSWITCH: u32 = 23;
@@ -88,6 +92,9 @@ pub(super) const OP_XOR: u32 = 87;
 pub(super) const OP_DCL_RESOURCE: u32 = 88;
 pub(super) const OP_DCL_CONSTANT_BUFFER: u32 = 89;
 pub(super) const OP_DCL_SAMPLER: u32 = 90;
+pub(super) const OP_DCL_GS_OUTPUT_TOPOLOGY: u32 = 92;
+pub(super) const OP_DCL_GS_INPUT_PRIMITIVE: u32 = 93;
+pub(super) const OP_DCL_MAX_OUTPUT_VERTEX_COUNT: u32 = 94;
 pub(super) const OP_DCL_INPUT: u32 = 95;
 pub(super) const OP_DCL_INPUT_SGV: u32 = 96;
 pub(super) const OP_DCL_INPUT_SIV: u32 = 97;
@@ -143,6 +150,11 @@ pub(super) const INSTRUCTION_LENGTH_SHIFT: u32 = 24;
 pub(super) const OPCODE_EXTENDED: u32 = 0x8000_0000;
 pub(super) const INSTRUCTION_SATURATE: u32 = 0x0000_2000;
 pub(super) const TEST_NONZERO: u32 = 0x0004_0000;
+/// `dcl_gs_input_primitive` / `dcl_gs_output_primitive_topology`: the declared
+/// primitive, as the six-bit field `D3D10_SB_PRIMITIVE_MASK` (`0x0001_F800`)
+/// of the opcode token.
+pub(super) const DCL_GS_PRIMITIVE_SHIFT: u32 = 11;
+pub(super) const DCL_GS_PRIMITIVE_MASK: u32 = 0x3F;
 pub(super) const RESINFO_RETURN_TYPE_MASK: u32 = 0x0000_1800;
 pub(super) const RESINFO_RETURN_TYPE_SHIFT: u32 = 11;
 

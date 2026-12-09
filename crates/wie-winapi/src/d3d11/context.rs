@@ -59,26 +59,28 @@ pub(crate) fn dispatch_context(
     let this = ctx.engine.read_rcx()?;
     match slot {
         // 7: VSSetConstantBuffers(this, StartSlot, NumBuffers, ppConstantBuffers)
-        7 => set_buffers(ctx, 0, BindKind::ConstantBuffer),
+        7 => set_buffers(ctx, Stage::Of(0), BindKind::ConstantBuffer),
         // 8: PSSetShaderResources, 25: VSSetShaderResources,
         // 31: GSSetShaderResources, 59: HSSetShaderResources,
         // 62: DSSetShaderResources, 65: CSSetShaderResources
-        8 => set_resources(ctx, 1, BindKind::ShaderResource),
-        25 => set_resources(ctx, 0, BindKind::ShaderResource),
-        31 => set_resources(ctx, 0, BindKind::ShaderResource),
-        59 | 62 => set_resources(ctx, 0, BindKind::ShaderResource),
-        65 => set_resources(ctx, 2, BindKind::ShaderResource),
+        8 => set_resources(ctx, Stage::Of(1), BindKind::ShaderResource),
+        25 => set_resources(ctx, Stage::Of(0), BindKind::ShaderResource),
+        31 => set_resources(ctx, Stage::Geometry, BindKind::ShaderResource),
+        59 | 62 => set_resources(ctx, Stage::Of(0), BindKind::ShaderResource),
+        65 => set_resources(ctx, Stage::Of(2), BindKind::ShaderResource),
         // 9: PSSetShader, 11: VSSetShader, 23: GSSetShader, 60: HSSetShader,
         // 63: DSSetShader, 67: CSSetShader
-        9 => set_shader(ctx, 1),
-        11 => set_shader(ctx, 0),
-        23 | 60 | 63 => set_shader(ctx, 0),
-        67 => set_shader(ctx, 2),
+        9 => set_shader(ctx, Stage::Of(1)),
+        11 => set_shader(ctx, Stage::Of(0)),
+        23 => set_shader(ctx, Stage::Geometry),
+        60 | 63 => set_shader(ctx, Stage::Of(0)),
+        67 => set_shader(ctx, Stage::Of(2)),
         // 10: PSSetSamplers, 26: VSSetSamplers, 32: GSSetSamplers,
         // 61-ish: HS/DS samplers, 64: CSSetSamplers
-        10 => set_samplers(ctx, 1),
-        26 | 32 => set_samplers(ctx, 0),
-        64 => set_samplers(ctx, 2),
+        10 => set_samplers(ctx, Stage::Of(1)),
+        26 => set_samplers(ctx, Stage::Of(0)),
+        32 => set_samplers(ctx, Stage::Geometry),
+        64 => set_samplers(ctx, Stage::Of(2)),
         // 12: DrawIndexed, 13: Draw, 20: DrawIndexedInstanced, 21: DrawInstanced
         12 | 20 => draw(ctx, true),
         13 | 21 => draw(ctx, false),
@@ -90,8 +92,9 @@ pub(crate) fn dispatch_context(
         // 16: PSSetConstantBuffers, 22: GSSetConstantBuffers,
         // 61: HSSetConstantBuffers, 64: DSSetConstantBuffers,
         // 68: CSSetConstantBuffers, 6?: compute constant buffers
-        16 | 22 | 61 => set_buffers(ctx, 1, BindKind::ConstantBuffer),
-        68 => set_buffers(ctx, 0, BindKind::ConstantBuffer),
+        16 | 61 => set_buffers(ctx, Stage::Of(1), BindKind::ConstantBuffer),
+        22 => set_buffers(ctx, Stage::Geometry, BindKind::ConstantBuffer),
+        68 => set_buffers(ctx, Stage::Of(0), BindKind::ConstantBuffer),
         // 17: IASetInputLayout
         17 => {
             let layout = ctx.engine.read_rdx()?;
@@ -247,12 +250,28 @@ enum BindKind {
     Sampler,
 }
 
+/// Which stage's arrays a `*Set*` call writes.
+///
+/// The geometry stage is its own target: it is not one of the three arrays the
+/// draw's pipeline is built from, because a geometry shader runs as a compute
+/// kernel of the pre-pass rather than as a stage of that pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// One of the `VS`/`PS`/`CS` arrays.
+    Of(usize),
+    /// The geometry stage's own arrays.
+    Geometry,
+}
+
 /// The array a `BindKind` names, for `stage`.
-fn binding_array(bindings: &mut Bindings, stage: usize, kind: BindKind) -> &mut Vec<u64> {
-    match kind {
-        BindKind::ConstantBuffer => &mut bindings.constant_buffers[stage],
-        BindKind::ShaderResource => &mut bindings.shader_resources[stage],
-        BindKind::Sampler => &mut bindings.samplers[stage],
+fn binding_array(bindings: &mut Bindings, stage: Stage, kind: BindKind) -> &mut Vec<u64> {
+    match (stage, kind) {
+        (Stage::Of(stage), BindKind::ConstantBuffer) => &mut bindings.constant_buffers[stage],
+        (Stage::Of(stage), BindKind::ShaderResource) => &mut bindings.shader_resources[stage],
+        (Stage::Of(stage), BindKind::Sampler) => &mut bindings.samplers[stage],
+        (Stage::Geometry, BindKind::ConstantBuffer) => &mut bindings.geometry.constant_buffers,
+        (Stage::Geometry, BindKind::ShaderResource) => &mut bindings.geometry.shader_resources,
+        (Stage::Geometry, BindKind::Sampler) => &mut bindings.geometry.samplers,
     }
 }
 
@@ -260,7 +279,7 @@ fn binding_array(bindings: &mut Bindings, stage: usize, kind: BindKind) -> &mut 
 /// one argument shape: `(start slot, count, pointer to an object array)`.
 fn set_buffers(
     ctx: &mut HandlerContext<'_>,
-    stage: usize,
+    stage: Stage,
     kind: BindKind,
 ) -> Result<WinApiHandlerResult> {
     set_resources(ctx, stage, kind)
@@ -269,7 +288,7 @@ fn set_buffers(
 /// The shared body of every `*Set*` call.
 fn set_resources(
     ctx: &mut HandlerContext<'_>,
-    stage: usize,
+    stage: Stage,
     kind: BindKind,
 ) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
@@ -301,17 +320,21 @@ fn set_resources(
 }
 
 /// `*SetShader(this, pShader)`.
-fn set_shader(ctx: &mut HandlerContext<'_>, stage: usize) -> Result<WinApiHandlerResult> {
+fn set_shader(ctx: &mut HandlerContext<'_>, stage: Stage) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     let shader = ctx.engine.read_rdx()?;
     if let Some(context) = ctx.state.d3d11().context_mut(this) {
-        context.bindings.shaders[stage] = (shader != 0).then_some(shader);
+        let slot = match stage {
+            Stage::Of(index) => &mut context.bindings.shaders[index],
+            Stage::Geometry => &mut context.bindings.geometry.shader,
+        };
+        *slot = (shader != 0).then_some(shader);
     }
     ctx.finish(0)
 }
 
 /// `*SetSamplers`, which is a `*Set*` call with the same argument shape.
-fn set_samplers(ctx: &mut HandlerContext<'_>, stage: usize) -> Result<WinApiHandlerResult> {
+fn set_samplers(ctx: &mut HandlerContext<'_>, stage: Stage) -> Result<WinApiHandlerResult> {
     set_resources(ctx, stage, BindKind::Sampler)
 }
 
