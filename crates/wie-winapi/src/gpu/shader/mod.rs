@@ -8,7 +8,10 @@
 //! shader model 6.x. Metal has neither format, so the pipeline that binds a
 //! shader (`ID3D11Device::CreateVertexShader`, `CreatePixelShader`,
 //! `CreateComputeShader`) needs one translation, up front, into the source
-//! `safe_metal`'s `Library::from_source` compiles.
+//! `safe_metal`'s `Library::from_source` compiles. A geometry shader is the one
+//! stage whose *bytecode* is not what gets translated: [`geometry`] lowers it,
+//! with the vertex shader it pairs with, into the compute kernels and
+//! pass-through stage that stand in for Metal's missing geometry stage.
 //!
 //! The route is the one the D3D9 renderer already takes
 //! ([`crate::gpu::d3d9::msl`]): decode the guest format here, lower it into a
@@ -77,13 +80,20 @@
 //! the IR's lanes to become. A shader that issues `dadd`/`dmul`/… is refused by
 //! name rather than quietly computed at single precision.
 //!
-//! # What is not translated
+//! # Geometry shaders, and what is still not translated
 //!
-//! Geometry, hull and domain shaders have no Metal counterpart on macOS
-//! (tessellation is emulated on the CPU by the D3D11 layer), and the front ends
-//! refuse rather than emit something that would silently draw nothing. Each
-//! refusal names itself in [`ShaderError`], so the caller can log one line and
-//! take the CPU path.
+//! macOS Metal has neither a geometry nor a tessellation stage. A geometry
+//! shader is emulated: [`geometry`] lowers the stage into two compute kernels
+//! and a pass-through vertex stage, so `emit` becomes an append to a vertex
+//! buffer, `cut` a strip restart, and the draw becomes two dispatches plus one
+//! indexed draw. What that emulation cannot express — a second output stream, a
+//! geometry shader with its own UAVs, a strip input topology — is refused by
+//! name rather than approximated.
+//!
+//! Hull and domain shaders (tessellation) have no counterpart at all: the front
+//! ends refuse them, and [`ShaderStage::naga`] names why. Each refusal is a
+//! [`ShaderError`] variant, so the caller can log one line and draw nothing
+//! rather than emit something that would paint the wrong picture.
 
 // Its consumers — `CreateVertexShader`/`CreatePixelShader`/
 // `CreateComputeShader` in the D3D10/11/12 front ends — are wired in a separate
@@ -94,6 +104,7 @@ use thiserror::Error;
 
 pub(crate) mod dxbc;
 pub(crate) mod dxil;
+pub(crate) mod geometry;
 pub(crate) mod ir;
 pub(crate) mod to_naga;
 
@@ -203,6 +214,9 @@ pub(crate) enum BuiltinSlot {
     FrontFacing,
     /// `SV_Depth`.
     Depth,
+    /// `SV_PrimitiveID`. No Metal stage has one; the geometry pre-pass lowers it
+    /// to the compute kernel's thread index, which *is* the primitive.
+    PrimitiveId,
 }
 
 /// One resource binding: a D3D register and the Metal slot it became.
@@ -338,6 +352,12 @@ pub(crate) struct TranslatedShader {
     pub inputs: Vec<SignatureParam>,
     pub outputs: Vec<SignatureParam>,
     pub bindings: ResourceBindingMap,
+    /// The IR the source was lowered from.
+    ///
+    /// Kept only for the geometry pre-pass, which lowers a vertex and a geometry
+    /// module *again*, into compute kernels that pass their stage's values
+    /// through buffers ([`geometry`]).
+    pub module: ir::ShaderModule,
 }
 
 /// Why a shader could not be translated.
