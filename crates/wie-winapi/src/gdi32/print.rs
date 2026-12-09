@@ -591,6 +591,7 @@ mod tests {
             },
             process: ProcessState {
                 last_error: 0,
+                common_controls_v6: false,
                 next_registry_key_handle: crate::RegistryKeyHandle::from(0),
                 registry_keys: Vec::new(),
                 main_module_file_name: String::new(),

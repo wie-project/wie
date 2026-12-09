@@ -717,7 +717,7 @@ pub fn stock_select_kind(handle: u64) -> Option<StockSelectKind> {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use crate::gdi32::height_px_from_lf;
+    use crate::gdi32::{MAX_FONT_HEIGHT_PX, height_px_from_lf};
 
     #[test]
     fn height_px_mapping_does_not_need_system_fonts() {
@@ -729,8 +729,8 @@ mod tests {
         // Positive = cell height, approximated as the same px count.
         assert_eq!(height_px_from_lf(24), 24);
         assert_eq!(height_px_from_lf(16), 16);
-        // Extreme values never collapse to zero.
-        assert_eq!(height_px_from_lf(i32::MAX), i32::MAX);
+        // Extreme values clamp to the cap, never collapse to zero.
+        assert_eq!(height_px_from_lf(i32::MAX), MAX_FONT_HEIGHT_PX);
         // |i32::MIN| does not fit i32 — the function falls back to the default.
         assert_eq!(height_px_from_lf(i32::MIN), 16);
     }
