@@ -9,6 +9,7 @@ mod pump;
 mod types;
 mod window;
 mod window_msg;
+pub(crate) mod xproc;
 
 pub use self::menu::MenuNode;
 pub use self::profile::RuntimeProfile;
@@ -466,6 +467,10 @@ impl GuestHandle {
 
 impl Drop for RuntimeSession {
     fn drop(&mut self) {
+        // Leave the cross-process pid registry before the state goes away, so
+        // a peer's `DuplicateHandle` names a session that is really gone
+        // instead of a `Weak` that upgrades to a half-torn-down state.
+        xproc::unregister_session(self);
         // Wake any thread parked on an inbox (Painpoint 1) before reaping:
         // teardown must never leave a park loop blocked past session death.
         self.wake_hub.broadcast(wie_winapi::port::Wake::Shutdown);
