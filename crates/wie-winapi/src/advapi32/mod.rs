@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 
 pub(crate) mod crypt;
 pub(crate) mod etw;
+pub(crate) mod security;
 pub mod services;
 
 const ERROR_SUCCESS: u64 = 0;
@@ -208,6 +209,13 @@ pub(crate) const EXPORTS: &[&str] = &[
     "cryptcreatehash",
     "cryptderivekey",
     "cryptdestroyhash",
+    "cryptdestroykey",
+    "cryptdecrypt",
+    "cryptencrypt",
+    "cryptenumprovidersa",
+    "cryptenumprovidersw",
+    "cryptenumprovidertypesa",
+    "cryptenumprovidertypesw",
     "cryptgenrandom",
     "cryptgethashparam",
     "crypthashdata",
@@ -242,6 +250,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "isvalidsid",
     "getusernamea",
     "getusernamew",
+    "lookupaccountsidw",
     "lookupprivilegevaluea",
     "openscmanagera",
     "openscmanagerw",
@@ -284,6 +293,43 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setfilesecuritya",
     "setfilesecurityw",
     "systemfunction036",
+    // The Chromium delay-load surface: SIDs, ACLs, security descriptors, tokens.
+    "accesscheck",
+    "addconditionalace",
+    "addmandatoryace",
+    "allocateandinitializesid",
+    "buildexplicitaccesswithnamew",
+    "buildsecuritydescriptorw",
+    "checktokenmembership",
+    "convertsidtostringsidw",
+    "convertstringsidtosidw",
+    "convertstringsecuritydescriptortosecuritydescriptorw",
+    "createprocessasuserw",
+    "createrestrictedtoken",
+    "duplicatetokenex",
+    "equalsid",
+    "freesid",
+    "getace",
+    "getnamedsecurityinfow",
+    "impersonateanonymoustoken",
+    "impersonatenamedpipeclient",
+    "initializeacl",
+    "isvalidacl",
+    "mapgenericmask",
+    "openthreadtoken",
+    "reverttoself",
+    "setnamedsecurityinfow",
+    "setsecurityinfo",
+    "setthreadtoken",
+    "settokeninformation",
+    // The CSP parameters WIE answers with an `NTE_*` rather than a value.
+    "cryptgetprovparam",
+    "cryptsethashparam",
+    "cryptsignhashw",
+    // Registry calls whose answer is a constant.
+    "regdeletekeyexw",
+    "regdisablepredefinedcache",
+    "regnotifychangekeyvalue",
 ];
 
 /// Soft-dispatch path for ADVAPI32 exports not yet in the dense `WinApiId` table.
@@ -352,19 +398,26 @@ pub fn dispatch_advapi32_extra(
         // The CryptoAPI CSP surface: Windows exports these from `advapi32.dll`,
         // and Wine's `crypt32.dll` forwards them here, so the handlers live
         // beside the registry ones in `crypt.rs`.
-        "cryptacquirecontexta" | "cryptacquirecontextw" => {
-            Ok(Some(crypt::handle_crypt_acquire_context(ctx)?))
-        }
+        "cryptacquirecontexta" => Ok(Some(crypt::handle_crypt_acquire_context_a(ctx)?)),
+        "cryptacquirecontextw" => Ok(Some(crypt::handle_crypt_acquire_context_w(ctx)?)),
+        "cryptenumprovidersa" => Ok(Some(crypt::handle_crypt_enum_providers(ctx, false)?)),
+        "cryptenumprovidersw" => Ok(Some(crypt::handle_crypt_enum_providers(ctx, true)?)),
+        "cryptenumprovidertypesa" => Ok(Some(crypt::handle_crypt_enum_provider_types(ctx, false)?)),
+        "cryptenumprovidertypesw" => Ok(Some(crypt::handle_crypt_enum_provider_types(ctx, true)?)),
         "cryptreleasecontext" => Ok(Some(crypt::handle_crypt_release_context(ctx)?)),
         "cryptgenrandom" => Ok(Some(crypt::handle_crypt_gen_random(ctx)?)),
         "cryptcreatehash" => Ok(Some(crypt::handle_crypt_create_hash(ctx)?)),
         "cryptderivekey" => Ok(Some(crypt::handle_crypt_derive_key(ctx)?)),
         "cryptdestroyhash" => Ok(Some(crypt::handle_crypt_destroy_hash(ctx)?)),
+        "cryptdestroykey" => Ok(Some(crypt::handle_crypt_destroy_key(ctx)?)),
+        "cryptencrypt" => Ok(Some(crypt::handle_crypt_encrypt(ctx)?)),
+        "cryptdecrypt" => Ok(Some(crypt::handle_crypt_decrypt(ctx)?)),
         "crypthashdata" => Ok(Some(crypt::handle_crypt_hash_data(ctx)?)),
         "cryptgethashparam" => Ok(Some(crypt::handle_crypt_get_hash_param(ctx)?)),
         "openprocesstoken" => Ok(Some(handle_open_process_token(ctx)?)),
         "adjusttokenprivileges" => Ok(Some(handle_adjust_token_privileges(ctx)?)),
         "gettokeninformation" => Ok(Some(handle_get_token_information(ctx)?)),
+        "lookupaccountsidw" => Ok(Some(handle_lookup_account_sid_w(ctx)?)),
         "lookupprivilegevaluew" | "lookupprivilegevaluea" => {
             Ok(Some(handle_lookup_privilege_value(ctx)?))
         }
@@ -394,6 +447,51 @@ pub fn dispatch_advapi32_extra(
         "eventenabled" => Ok(Some(etw::handle_event_enabled(ctx)?)),
         "setentriesinaclw" => Ok(Some(handle_set_entries_in_acl_w(ctx)?)),
         "istextunicode" => Ok(Some(handle_istextunicode(ctx)?)),
+        // The security surface Chromium's delay-load covers: SIDs, ACLs,
+        // descriptors and the token / impersonation calls live in `security.rs`.
+        "allocateandinitializesid" => Ok(Some(security::handle_allocate_and_initialize_sid(ctx)?)),
+        "freesid" => Ok(Some(security::handle_free_sid(ctx)?)),
+        "equalsid" => Ok(Some(security::handle_equal_sid(ctx)?)),
+        "convertsidtostringsidw" => Ok(Some(security::handle_convert_sid_to_string_sid_w(ctx)?)),
+        "convertstringsidtosidw" => Ok(Some(security::handle_convert_string_sid_to_sid_w(ctx)?)),
+        "checktokenmembership" => Ok(Some(security::handle_check_token_membership(ctx)?)),
+        "initializeacl" => Ok(Some(security::handle_initialize_acl(ctx)?)),
+        "isvalidacl" => Ok(Some(security::handle_is_valid_acl(ctx)?)),
+        "getace" => Ok(Some(security::handle_get_ace(ctx)?)),
+        "addmandatoryace" => Ok(Some(security::handle_add_mandatory_ace(ctx)?)),
+        "addconditionalace" => Ok(Some(security::handle_add_conditional_ace(ctx)?)),
+        "mapgenericmask" => Ok(Some(security::handle_map_generic_mask(ctx)?)),
+        "buildexplicitaccesswithnamew" => Ok(Some(
+            security::handle_build_explicit_access_with_name_w(ctx)?,
+        )),
+        "buildsecuritydescriptorw" => Ok(Some(security::handle_build_security_descriptor_w(ctx)?)),
+        "convertstringsecuritydescriptortosecuritydescriptorw" => {
+            Ok(Some(security::handle_convert_string_sd_to_sd_w(ctx)?))
+        }
+        "getnamedsecurityinfow" => Ok(Some(security::handle_get_named_security_info_w(ctx)?)),
+        "setnamedsecurityinfow" => Ok(Some(security::handle_set_named_security_info_w(ctx)?)),
+        "setsecurityinfo" => Ok(Some(security::handle_set_security_info(ctx)?)),
+        "accesscheck" => Ok(Some(security::handle_access_check(ctx)?)),
+        "openthreadtoken" => Ok(Some(security::handle_open_thread_token(ctx)?)),
+        "duplicatetokenex" => Ok(Some(security::handle_duplicate_token_ex(ctx)?)),
+        "createrestrictedtoken" => Ok(Some(security::handle_create_restricted_token(ctx)?)),
+        "settokeninformation" => Ok(Some(security::handle_set_token_information(ctx)?)),
+        "setthreadtoken" => Ok(Some(security::handle_set_thread_token(ctx)?)),
+        "reverttoself" => Ok(Some(security::handle_revert_to_self(ctx)?)),
+        "impersonateanonymoustoken" => Ok(Some(security::handle_impersonate_anonymous_token(ctx)?)),
+        "impersonatenamedpipeclient" => {
+            Ok(Some(security::handle_impersonate_named_pipe_client(ctx)?))
+        }
+        // `CreateProcessAsUserW` is `CreateProcessW` with the token dropped.
+        "createprocessasuserw" => Ok(Some(security::handle_create_process_as_user_w(ctx)?)),
+        // The CSP calls WIE cannot answer: each reports its documented
+        // `NTE_*` instead of a plausible-looking success.
+        "cryptgetprovparam" => Ok(Some(crypt::handle_crypt_get_prov_param(ctx)?)),
+        "cryptsethashparam" => Ok(Some(crypt::handle_crypt_set_hash_param(ctx)?)),
+        "cryptsignhashw" => Ok(Some(crypt::handle_crypt_sign_hash_w(ctx)?)),
+        "regdeletekeyexw" => Ok(Some(handle_reg_delete_key_ex_w(ctx)?)),
+        "regdisablepredefinedcache" => Ok(Some(handle_reg_disable_predefined_cache(ctx)?)),
+        "regnotifychangekeyvalue" => Ok(Some(handle_reg_notify_change_key_value(ctx)?)),
         _ => Ok(None),
     }
 }
@@ -466,6 +564,42 @@ const MEDIUM_MANDATORY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0x0
 /// `SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED`: the label is on.
 const MANDATORY_LABEL_ATTRIBUTES: u32 = 0x0000_0060;
 
+/// `SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED`.
+const GROUP_ENABLED: u32 = 0x7;
+/// `SE_GROUP_LOGON_ID`: Chromium locates the logon SID by this flag.
+const GROUP_LOGON_ID: u32 = 0xC000_0000;
+
+/// The groups of a standard interactive user: Everyone (S-1-1-0),
+/// BUILTIN\Users (S-1-5-32-545), Authenticated Users (S-1-5-11) and a logon SID
+/// (S-1-5-5-0-1000).
+///
+/// Two calls answer from this one table: `TokenGroups` returns it verbatim, and
+/// `CheckTokenMembership` is a look-up in it, so a group WIE reports is exactly
+/// a group it says the user belongs to.
+const TOKEN_GROUP_SIDS: [(&[u8], u32); 4] = [
+    (&[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], GROUP_ENABLED),
+    (
+        &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0],
+        GROUP_ENABLED,
+    ),
+    (&[1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0], GROUP_ENABLED),
+    (
+        &[
+            1, 3, 0, 0, 0, 0, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0xE8, 3, 0, 0,
+        ],
+        GROUP_ENABLED | GROUP_LOGON_ID,
+    ),
+];
+
+/// The one group behind `TokenLogonSid`: the same logon SID
+/// [`TOKEN_GROUP_SIDS`] reports under `SE_GROUP_LOGON_ID`.
+///
+/// The sandbox's restricted-token builder asks for this class to find the
+/// logon SID it must keep enabled in the restricted token, and treats
+/// `ERROR_INVALID_PARAMETER` as a launch failure — which is how a VSCodium
+/// sandboxed child became `ResultCode 49` with no other symptom.
+const TOKEN_LOGON_SID_GROUPS: &[(&[u8], u32)] = &[TOKEN_GROUP_SIDS[3]];
+
 /// `BOOL OpenProcessToken(HANDLE ProcessHandle, DWORD DesiredAccess, PHANDLE TokenHandle)`.
 fn handle_open_process_token(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _process = ctx.engine.read_rcx().context("OpenProcessToken RCX")?;
@@ -487,9 +621,49 @@ fn handle_open_process_token(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 /// answer a scalar (am I elevated? am I packaged? which session?) plus the one
 /// that carries a SID a startup path inspects unprivileged — `TokenIntegrityLevel`
 /// (Qt and the CRT read the mandatory level to tell a normal run from an
-/// elevated one). A class WIE does not model reports `ERROR_INVALID_PARAMETER`
+/// elevated one) and `TokenLogonSid` (the sandbox keeps the logon SID enabled
+/// in the restricted token it builds). A class WIE does not model reports `ERROR_INVALID_PARAMETER`
 /// with a `WARN` naming it, so the next one is diagnosable instead of silent.
 fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    /// `TokenUser`.
+    const TOKEN_USER_INFORMATION: u32 = 1;
+    /// Synthetic user SID `S-1-5-1000` (revision 1, 1 subauthority, NT Authority 5, RID 1000).
+    const DEFAULT_USER_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 0xE8, 0x03, 0, 0];
+    /// `TokenGroups`.
+    const TOKEN_GROUPS_INFORMATION: u32 = 2;
+    /// `TokenPrivileges`.
+    const TOKEN_PRIVILEGES_INFORMATION: u32 = 3;
+    /// `TOKEN_PRIVILEGES` header: `PrivilegeCount`, already 4-byte aligned.
+    const PRIVILEGES_HEADER: usize = 4;
+    /// One `LUID_AND_ATTRIBUTES` on x64: `LUID` (two `DWORD`s) and a `DWORD`
+    /// attribute word.
+    const PRIVILEGE_ENTRY: usize = 12;
+    /// The privileges an ordinary, non-elevated desktop token holds, as
+    /// `(LUID low part, attributes)`; every `Se*Privilege` LUID is
+    /// `{ low = N, high = 0 }`.
+    ///
+    /// `PrivilegeCount = 0` is not what Windows reports for any interactive
+    /// token — every logon has at least `SeChangeNotifyPrivilege` — and Chromium's
+    /// token-privilege reader is compiled against that: a four-byte
+    /// `TOKEN_PRIVILEGES` sends it into a branch the compiler proved unreachable
+    /// (`int3`), which is what killed a VSCodium worker right after the first
+    /// window. The set below is a standard user's: `SeChangeNotifyPrivilege`
+    /// enabled, the rest enabled-by-default but disabled.
+    const TOKEN_PRIVILEGES: [(u32, u32); 5] = [
+        (19, 0), // SeShutdownPrivilege
+        (23, 2), // SeChangeNotifyPrivilege, SE_PRIVILEGE_ENABLED
+        (25, 1), // SeUndockPrivilege, SE_PRIVILEGE_ENABLED_BY_DEFAULT
+        (34, 1), // SeIncreaseWorkingSetPrivilege
+        (35, 1), // SeTimeZonePrivilege
+    ];
+    /// `TokenOwner`.
+    const TOKEN_OWNER_INFORMATION: u32 = 4;
+    /// `TokenPrimaryGroup`.
+    const TOKEN_PRIMARY_GROUP_INFORMATION: u32 = 5;
+    /// `TOKEN_GROUPS` header: `GroupCount` padded to the 8-byte array.
+    const GROUPS_HEADER: usize = 8;
+    /// One `SID_AND_ATTRIBUTES` entry on x64.
+    const GROUP_ENTRY: usize = 16;
     /// `TokenType`.
     const TOKEN_TYPE_INFORMATION: u32 = 8;
     /// `TokenStatistics`.
@@ -506,6 +680,8 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     const TOKEN_INTEGRITY_LEVEL: u32 = 25;
     /// `TokenIsAppContainer`.
     const TOKEN_IS_APP_CONTAINER: u32 = 29;
+    /// `TokenLogonSid` (`TOKEN_INFORMATION_CLASS`, winnt.h).
+    const TOKEN_LOGON_SID: u32 = 28;
     /// `TokenPrimary` (winnt.h `TOKEN_TYPE`).
     const TOKEN_PRIMARY: u32 = 1;
     /// `TokenElevationTypeDefault` (winnt.h `TOKEN_ELEVATION_TYPE`).
@@ -521,6 +697,24 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         Statistics,
         /// `TOKEN_MANDATORY_LABEL` plus the label SID right behind it.
         MandatoryLabel,
+        /// `TOKEN_USER` (`SID_AND_ATTRIBUTES`) plus the user SID right behind it.
+        /// `TOKEN_OWNER` / `TOKEN_PRIMARY_GROUP` share the shape: a SID pointer
+        /// first, the SID in the same buffer.
+        User,
+        /// `TOKEN_GROUPS` with the given `(SID, attributes)` table behind the
+        /// entry array — every enabled group for `TokenGroups`, the logon SID
+        /// alone for `TokenLogonSid`.
+        Groups(&'static [(&'static [u8], u32)]),
+        /// `TOKEN_PRIVILEGES` with [`TOKEN_PRIVILEGES`] behind the count.
+        Privileges,
+    }
+
+    /// Bytes a `TOKEN_GROUPS` payload needs: the header, one
+    /// `SID_AND_ATTRIBUTES` per group, then the SIDs themselves.
+    fn groups_payload_size(groups: &[(&[u8], u32)]) -> u32 {
+        let sids: usize = groups.iter().map(|(sid, _)| sid.len()).sum();
+        let size = GROUPS_HEADER + GROUP_ENTRY * groups.len() + sids;
+        u32::try_from(size).unwrap_or(u32::MAX)
     }
 
     let engine = &mut *ctx.engine;
@@ -537,6 +731,29 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 
     // Payload size and shape, per class.
     let (needed, shape): (u32, Payload) = match class {
+        TOKEN_USER_INFORMATION => (
+            MANDATORY_LABEL_SIZE.saturating_add(u32::try_from(DEFAULT_USER_SID.len()).unwrap_or(0)),
+            Payload::User,
+        ),
+        TOKEN_OWNER_INFORMATION | TOKEN_PRIMARY_GROUP_INFORMATION => (
+            MANDATORY_LABEL_SIZE.saturating_add(u32::try_from(DEFAULT_USER_SID.len()).unwrap_or(0)),
+            Payload::User,
+        ),
+        TOKEN_GROUPS_INFORMATION => (
+            groups_payload_size(&TOKEN_GROUP_SIDS),
+            Payload::Groups(&TOKEN_GROUP_SIDS),
+        ),
+        TOKEN_LOGON_SID => (
+            groups_payload_size(TOKEN_LOGON_SID_GROUPS),
+            Payload::Groups(TOKEN_LOGON_SID_GROUPS),
+        ),
+        // `TOKEN_PRIVILEGES`: the count, then one `LUID_AND_ATTRIBUTES` per
+        // privilege — never a bare count, which no real token reports.
+        TOKEN_PRIVILEGES_INFORMATION => (
+            u32::try_from(PRIVILEGES_HEADER + PRIVILEGE_ENTRY * TOKEN_PRIVILEGES.len())
+                .unwrap_or(u32::MAX),
+            Payload::Privileges,
+        ),
         TOKEN_TYPE_INFORMATION => (4, Payload::Scalar(TOKEN_PRIMARY)),
         TOKEN_SESSION_ID => (4, Payload::Scalar(SESSION_ID)),
         TOKEN_ELEVATION_TYPE_INFORMATION => (4, Payload::Scalar(TOKEN_ELEVATION_TYPE_DEFAULT)),
@@ -595,6 +812,40 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
             payload[8..12].copy_from_slice(&MANDATORY_LABEL_ATTRIBUTES.to_le_bytes());
             payload[sid_offset..sid_end].copy_from_slice(&MEDIUM_MANDATORY_SID);
         }
+        Payload::User => {
+            let sid_va = info_va
+                .checked_add(u64::from(MANDATORY_LABEL_SIZE))
+                .context("token user SID VA overflow")?;
+            let sid_offset = usize::try_from(MANDATORY_LABEL_SIZE).unwrap_or(0);
+            let sid_end = sid_offset.saturating_add(DEFAULT_USER_SID.len());
+            payload[0..8].copy_from_slice(&sid_va.to_le_bytes());
+            payload[sid_offset..sid_end].copy_from_slice(&DEFAULT_USER_SID);
+        }
+        Payload::Groups(groups) => {
+            let count = u32::try_from(groups.len()).unwrap_or(0);
+            payload[0..4].copy_from_slice(&count.to_le_bytes());
+            let mut sid_offset = GROUPS_HEADER + GROUP_ENTRY * groups.len();
+            for (index, (sid, attributes)) in groups.iter().enumerate() {
+                let entry = GROUPS_HEADER + GROUP_ENTRY * index;
+                let sid_va = info_va
+                    .checked_add(u64::try_from(sid_offset).unwrap_or(u64::MAX))
+                    .context("token group SID VA overflow")?;
+                payload[entry..entry + 8].copy_from_slice(&sid_va.to_le_bytes());
+                payload[entry + 8..entry + 12].copy_from_slice(&attributes.to_le_bytes());
+                payload[sid_offset..sid_offset + sid.len()].copy_from_slice(sid);
+                sid_offset += sid.len();
+            }
+        }
+        Payload::Privileges => {
+            let count = u32::try_from(TOKEN_PRIVILEGES.len()).unwrap_or(0);
+            payload[0..4].copy_from_slice(&count.to_le_bytes());
+            for (index, (luid_low, attributes)) in TOKEN_PRIVILEGES.iter().enumerate() {
+                let entry = PRIVILEGES_HEADER + PRIVILEGE_ENTRY * index;
+                // `LUID.HighPart` stays zero: every `Se*Privilege` is a low LUID.
+                payload[entry..entry + 4].copy_from_slice(&luid_low.to_le_bytes());
+                payload[entry + 8..entry + 12].copy_from_slice(&attributes.to_le_bytes());
+            }
+        }
     }
     engine
         .mem_write(info_va, &payload)
@@ -603,13 +854,103 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 }
 
 /// `BOOL AdjustTokenPrivileges(...)` — succeed without changing privileges.
+///
+/// The success path must leave `ERROR_SUCCESS` in the last-error slot: the
+/// documented caller contract is "the return value is nonzero, **but** call
+/// `GetLastError` to see whether every privilege was adjusted", so a stale
+/// error from an earlier call reads as `ERROR_NOT_ALL_ASSIGNED`. Chromium's
+/// `AccessToken::RemoveAllPrivileges` is exactly that caller — it reported a
+/// sandboxed launch failure (`SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN`,
+/// `ResultCode 49`) because the thread's last error was still the
+/// `ERROR_INSUFFICIENT_BUFFER` of the `GetTokenInformation` size probe before
+/// it.
 fn handle_adjust_token_privileges(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _token = ctx.engine.read_rcx()?;
+    let _disable_all = ctx.engine.read_rdx()?;
+    let _new_state = ctx.engine.read_r8()?;
+    let _buf_len = ctx.engine.read_r9()?;
+    // Cleared before the engine borrow `return_bool` takes, because the
+    // capability needs the state field.
+    ctx.last_error().set_process_last_error(0);
+    return_bool(&mut *ctx.engine, true)
+}
+
+/// `BOOL LookupAccountSidW(LPCWSTR, PSID, LPWSTR, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE)`.
+fn handle_lookup_account_sid_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const SID_TYPE_USER: u32 = 1;
     let engine = &mut *ctx.engine;
-    let _token = engine.read_rcx()?;
-    let _disable_all = engine.read_rdx()?;
-    let _new_state = engine.read_r8()?;
-    let _buf_len = engine.read_r9()?;
-    return_bool(engine, true)
+    let _system = engine.read_rcx()?;
+    let _sid = engine.read_rdx()?;
+    let name_va = engine.read_r8()?;
+    let cch_name_va = engine.read_r9()?;
+    let domain_va = crate::win64_args::arg(engine, 4).unwrap_or(0);
+    let cch_domain_va = crate::win64_args::arg(engine, 5).unwrap_or(0);
+    let use_va = crate::win64_args::arg(engine, 6).unwrap_or(0);
+
+    if cch_name_va == 0 || cch_domain_va == 0 {
+        ctx.last_error()
+            .set_process_last_error(u32::try_from(ERROR_INVALID_PARAMETER).unwrap_or(87));
+        return ctx.finish(0);
+    }
+
+    let mut buf4 = [0_u8; 4];
+    engine.mem_read(cch_name_va, &mut buf4)?;
+    let name_cap = u32::from_le_bytes(buf4);
+    engine.mem_read(cch_domain_va, &mut buf4)?;
+    let domain_cap = u32::from_le_bytes(buf4);
+
+    // Same name `host_profile_dir` builds `C:\Users\{user}` from, so Wine
+    // userenv's `GetUserProfileDirectoryW` lands on the same directory.
+    let name_units: Vec<u16> = crate::kernel32::misc::host_user_name()
+        .encode_utf16()
+        .collect();
+    let domain_units: Vec<u16> = "WIE".encode_utf16().collect();
+    let name_needed = u32::try_from(name_units.len() + 1).unwrap_or(u32::MAX);
+    let domain_needed = u32::try_from(domain_units.len() + 1).unwrap_or(u32::MAX);
+
+    // Wine semantics: only the capacities decide; a NULL buffer with a large
+    // enough count is skipped. Wine userenv passes a NULL domain this way.
+    if name_cap < name_needed || domain_cap < domain_needed {
+        write_guest_u32(engine, cch_name_va, name_needed)?;
+        write_guest_u32(engine, cch_domain_va, domain_needed)?;
+        ctx.last_error()
+            .set_process_last_error(u32::try_from(ERROR_INSUFFICIENT_BUFFER).unwrap_or(122));
+        return ctx.finish(0);
+    }
+
+    let mut name_bytes = Vec::with_capacity(usize::try_from(name_needed).unwrap_or(5) * 2);
+    for u in &name_units {
+        name_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    name_bytes.extend_from_slice(&0_u16.to_le_bytes());
+    if name_va != 0 {
+        engine.mem_write(name_va, &name_bytes)?;
+    }
+
+    let mut domain_bytes = Vec::with_capacity(usize::try_from(domain_needed).unwrap_or(4) * 2);
+    for u in &domain_units {
+        domain_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    domain_bytes.extend_from_slice(&0_u16.to_le_bytes());
+    if domain_va != 0 {
+        engine.mem_write(domain_va, &domain_bytes)?;
+    }
+
+    write_guest_u32(
+        engine,
+        cch_name_va,
+        u32::try_from(name_units.len()).unwrap_or(4),
+    )?;
+    write_guest_u32(
+        engine,
+        cch_domain_va,
+        u32::try_from(domain_units.len()).unwrap_or(3),
+    )?;
+    if use_va != 0 {
+        write_guest_u32(engine, use_va, SID_TYPE_USER)?;
+    }
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(1)
 }
 
 /// `BOOL LookupPrivilegeValueW(LPCWSTR, LPCWSTR, PLUID)`.
@@ -1669,6 +2010,47 @@ fn delete_registry_key(
             ERROR_FILE_NOT_FOUND
         },
     )
+}
+
+/// Handles `ADVAPI32.dll!RegDeleteKeyExW` — the `samDesired`/`Reserved` pair a
+/// 64-bit caller adds to `RegDeleteKeyW`, with the same deletion semantics.
+pub fn handle_reg_delete_key_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let parent = engine.read_rcx().context("RegDeleteKeyExW RCX")?;
+    let subkey_va = engine.read_rdx().context("RegDeleteKeyExW RDX")?;
+    let _sam_desired = engine.read_r8().context("RegDeleteKeyExW R8")?;
+    let _reserved = engine.read_r9().context("RegDeleteKeyExW R9")?;
+    let subkey = read_optional_utf16_string(engine, subkey_va)?;
+    delete_registry_key(engine, state, parent, &subkey)
+}
+
+/// Handles `ADVAPI32.dll!RegDisablePredefinedCache` — WIE holds no predefined
+/// handle cache to drop, so the call is already in the state it asks for.
+pub fn handle_reg_disable_predefined_cache(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    return_status(engine, ERROR_SUCCESS)
+}
+
+/// Handles `ADVAPI32.dll!RegNotifyChangeKeyValue` — accepted and never fires.
+///
+/// WIE has no change notifications: the event the caller passed is left
+/// unsignalled, so a guest that waits on it in a worker thread sees the
+/// documented "nothing changed yet" state rather than a spurious wakeup, and a
+/// guest that passed `fAsynchronous = FALSE` with no event blocks exactly as it
+/// would on Windows when nothing is being written.
+pub fn handle_reg_notify_change_key_value(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _key = engine.read_rcx().context("RegNotifyChangeKeyValue RCX")?;
+    let _watch_subtree = engine.read_rdx().context("RegNotifyChangeKeyValue RDX")?;
+    let _notify_filter = engine.read_r8().context("RegNotifyChangeKeyValue R8")?;
+    let _event = engine.read_r9().context("RegNotifyChangeKeyValue R9")?;
+    let _asynchronous = arg(engine, 4).context("RegNotifyChangeKeyValue fAsynchronous")?;
+    return_status(engine, ERROR_SUCCESS)
 }
 
 /// `LSTATUS RegFlushKey(HKEY)` — values are write-through to the bottle hive
