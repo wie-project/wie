@@ -71,6 +71,12 @@ fn non_crt_api_sets_route_to_host_floor_and_unknowns_fail_gracefully() {
         // The WinRT core API set is hosted by `combase.dll`, whose flat `Ro*`
         // exports WIE serves from the WinRT module.
         ("api-ms-win-core-winrt-l1-1-0.dll", "rogetactivationfactory"),
+        // The power API set is `powrprof.dll` on Windows and resolves to
+        // `ntdll` here: Chromium delay-loads both of its exports during
+        // startup, and a set that cannot be loaded at all is fatal to a
+        // delay-load.
+        ("api-ms-win-power-base-l1-1-0.dll", "powerdetermineplatformroleex"),
+        ("api-ms-win-power-base-l1-1-0.dll", "callntpowerinformation"),
         ("ext-ms-win-ntuser-window-l1-1-0.dll", "createwindowexw"),
     ] {
         assert!(!is_ucrt_library(dll), "{dll} is not a CRT family");

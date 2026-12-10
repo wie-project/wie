@@ -13,7 +13,10 @@ use super::{
     FAKE_PROCESS_ID, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
     STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
-use crate::guest_memory::{write_u32 as write_guest_u32, write_u64 as write_guest_u64};
+use crate::guest_memory::{
+    read_u16 as read_guest_u16, read_u64 as read_guest_u64, write_u32 as write_guest_u32,
+    write_u64 as write_guest_u64,
+};
 use crate::kernel32::{find_open_file, is_open_file_handle};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -554,29 +557,310 @@ pub(super) fn handle_nt_query_volume_information_file(
     ctx.finish(STATUS_SUCCESS)
 }
 
-/// Handles `NtQueryDirectoryFile(...)`.
+/// `FILE_INFORMATION_CLASS` values [`handle_nt_query_directory_file`] answers.
+const FILE_DIRECTORY_INFORMATION: u64 = 1;
+const FILE_FULL_DIRECTORY_INFORMATION: u64 = 2;
+const FILE_BOTH_DIRECTORY_INFORMATION: u64 = 3;
+const FILE_NAMES_INFORMATION: u64 = 12;
+const FILE_ID_BOTH_DIRECTORY_INFORMATION: u64 = 37;
+const FILE_ID_FULL_DIRECTORY_INFORMATION: u64 = 38;
+
+/// Offset of `FileName` — and so the fixed header size — for each class above.
 ///
-/// WIE enumerates directories through its own `FindFirstFile`/`FindNextFile`
-/// tables, so this NT spelling has no implementation to forward to and answers
-/// `STATUS_NOT_IMPLEMENTED` — a failure the caller reports, not an empty
-/// directory it would mistake for a real one. Present because libuv resolves it
-/// once at startup and aborts the process when it is missing.
+/// Every field offset is the WDK's x64 layout. The four `LARGE_INTEGER` times
+/// are @8..@40, `EndOfFile` @40, `AllocationSize` @48, `FileAttributes` @56 and
+/// `FileNameLength` @60 in all of them; the classes differ only in the tail
+/// between @64 and the name:
+///
+/// ```text
+/// 1  FileDirectoryInformation        name @64
+/// 2  FileFullDirectoryInformation    EaSize @64,                        name @68
+/// 3  FileBothDirectoryInformation    EaSize @64, ShortNameLength @68,
+///                                    ShortName [WCHAR; 12] @70..@94,     name @94
+/// 12 FileNamesInformation            name @12 (NextEntryOffset @0,
+///                                    FileIndex @4, FileNameLength @8)
+/// 37 FileIdBothDirectoryInformation  class 3's tail, pad @94..@96,
+///                                    FileId @96,                        name @104
+/// 38 FileIdFullDirectoryInformation  EaSize @64, pad @68..@72,
+///                                    FileId @72,                        name @80
+/// ```
+const fn directory_entry_header(info_class: u64) -> Option<usize> {
+    match info_class {
+        FILE_DIRECTORY_INFORMATION => Some(64),
+        FILE_FULL_DIRECTORY_INFORMATION => Some(68),
+        FILE_BOTH_DIRECTORY_INFORMATION => Some(94),
+        FILE_NAMES_INFORMATION => Some(12),
+        FILE_ID_BOTH_DIRECTORY_INFORMATION => Some(104),
+        FILE_ID_FULL_DIRECTORY_INFORMATION => Some(80),
+        _ => None,
+    }
+}
+
+/// `STATUS_NO_MORE_FILES` — the warning that ends an enumeration.
+const STATUS_NO_MORE_FILES: u64 = 0x8000_0006;
+/// `STATUS_NOT_A_DIRECTORY` — a file handle asked to enumerate.
+const STATUS_NOT_A_DIRECTORY: u64 = 0xC000_0103;
+/// `STATUS_NO_SUCH_FILE` — a mask that matched nothing at all.
+const STATUS_NO_SUCH_FILE: u64 = 0xC000_000F;
+
+/// Handles `NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event,
+/// PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK,
+/// PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS
+/// FileInformationClass, BOOLEAN ReturnSingleEntry, PUNICODE_STRING FileName,
+/// BOOLEAN RestartScan)`.
+///
+/// NT's directory walk is a cursor API: the first call matches `FileName` (or
+/// `*`) against the handle's directory and writes as many entries as fit, and
+/// each later call continues where the last one stopped, answering
+/// `STATUS_NO_MORE_FILES` once the cursor reaches the end. The matches and the
+/// cursor live in [`crate::FileIoState::dir_scans`] under the handle, so the
+/// walk survives between calls and dies with `CloseHandle`; `RestartScan`
+/// re-matches from the start.
+///
+/// The layouts libuv (`uv_fs_scandir`, so every `fs.readdirSync`) and the CRTs
+/// ask for are written field for field; an entry the buffer cannot hold
+/// stops the walk without consuming it, and a buffer too small for even the
+/// first one is `STATUS_BUFFER_OVERFLOW` — the same warnings a disk file system
+/// returns, never a success with entries the guest did not receive.
 pub(super) fn handle_nt_query_directory_file(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let handle = engine.read_rcx()?;
+    // `Event` (RDX) is signalled on completion; `ApcRoutine`/`ApcContext`
+    // (R8/R9) name an APC WIE never has to queue, because its file handles are
+    // synchronous and the call has already finished by the time it returns.
+    let event = engine.read_rdx()?;
+    let _apc_routine = engine.read_r8()?;
+    let _apc_context = engine.read_r9()?;
     let io_status_va = arg(engine, 4)?;
-    let status = if is_open_file_handle(ctx.state, handle) {
-        STATUS_NOT_IMPLEMENTED
-    } else {
-        STATUS_INVALID_HANDLE
-    };
-    if io_status_va != 0 {
-        write_guest_u64(engine, io_status_va.wrapping_add(IO_STATUS_INFORMATION), 0)?;
+    let info_va = arg(engine, 5)?;
+    let info_len = usize::try_from(arg(engine, 6)? & u64::from(u32::MAX)).unwrap_or(0);
+    let info_class = arg(engine, 7)? & u64::from(u32::MAX);
+    let return_single = arg(engine, 8)? & 0xFF != 0;
+    let file_name_va = arg(engine, 9)?;
+    let restart_scan = arg(engine, 10)? & 0xFF != 0;
+
+    // The block carries the byte count and status, and the buffer is where the
+    // entries go: NT requires both.
+    if io_status_va == 0 || info_va == 0 {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
     }
-    fill_io_status(engine, io_status_va, status)?;
-    ctx.finish(status)
+    if event != 0 {
+        // Best-effort: an unknown or non-event handle is the caller's business,
+        // and WIE's synchronous handles have nothing else to wait for.
+        let _signalled = ctx.state.kernel.sync.signal_event(event);
+    }
+
+    let Some(open_file) = find_open_file(ctx.state, handle) else {
+        write_io_information(engine, io_status_va, 0)?;
+        fill_io_status(engine, io_status_va, STATUS_INVALID_HANDLE)?;
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    if !open_file.is_directory() {
+        // Opened without `FILE_FLAG_BACKUP_SEMANTICS`: a real file system has
+        // no directory behind the handle to enumerate.
+        write_io_information(engine, io_status_va, 0)?;
+        fill_io_status(engine, io_status_va, STATUS_NOT_A_DIRECTORY)?;
+        return ctx.finish(STATUS_NOT_A_DIRECTORY);
+    }
+    let dir = open_file.path.clone();
+    let Some(header) = directory_entry_header(info_class) else {
+        write_io_information(engine, io_status_va, 0)?;
+        fill_io_status(engine, io_status_va, STATUS_INVALID_INFO_CLASS)?;
+        return ctx.finish(STATUS_INVALID_INFO_CLASS);
+    };
+
+    // `FileName` is a mask relative to the directory, not a path; absent (or
+    // empty) means "everything".
+    let mask = read_directory_mask(engine, file_name_va)?;
+    if restart_scan || !ctx.state.file_io.dir_scans.contains_key(&handle) {
+        let entries = crate::kernel32::file_io::collect_dir_entries(ctx.state, &dir, &mask);
+        if entries.is_empty() {
+            // Nothing to enumerate: a mask that matched nothing is
+            // `STATUS_NO_SUCH_FILE`, an empty directory is the end of the walk.
+            ctx.state.file_io.dir_scans.remove(&handle);
+            write_io_information(engine, io_status_va, 0)?;
+            let status = if matches!(mask.as_str(), "*" | "*.*") {
+                STATUS_NO_MORE_FILES
+            } else {
+                STATUS_NO_SUCH_FILE
+            };
+            fill_io_status(engine, io_status_va, status)?;
+            return ctx.finish(status);
+        }
+        ctx.state
+            .file_io
+            .dir_scans
+            .insert(handle, crate::state::DirScan { entries, cursor: 0 });
+    }
+
+    let Some(out) = write_directory_entries(
+        ctx.state,
+        handle,
+        info_class,
+        header,
+        info_len,
+        return_single,
+    ) else {
+        write_io_information(engine, io_status_va, 0)?;
+        fill_io_status(engine, io_status_va, STATUS_NO_MORE_FILES)?;
+        return ctx.finish(STATUS_NO_MORE_FILES);
+    };
+    if out.is_empty() {
+        // The cursor did not move: the next entry does not fit, so the caller
+        // gets the same one again once it grows the buffer.
+        write_io_information(engine, io_status_va, 0)?;
+        fill_io_status(engine, io_status_va, STATUS_BUFFER_OVERFLOW)?;
+        return ctx.finish(STATUS_BUFFER_OVERFLOW);
+    }
+    engine
+        .mem_write(info_va, &out)
+        .context("failed to write NtQueryDirectoryFile output")?;
+    write_io_information(engine, io_status_va, out.len())?;
+    fill_io_status(engine, io_status_va, STATUS_SUCCESS)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// Read `NtQueryDirectoryFile`'s optional `FileName` mask.
+///
+/// A `PUNICODE_STRING` (Length @0, MaximumLength @2, Buffer @8) holding a bare
+/// wildcard such as `*.dll`, relative to the handle's directory. Absent, empty
+/// or NUL-only all mean "*".
+fn read_directory_mask(engine: &mut dyn wie_cpu::CpuEngine, string_va: u64) -> Result<String> {
+    if string_va == 0 {
+        return Ok("*".to_owned());
+    }
+    let length =
+        usize::from(read_guest_u16(engine, string_va).context("failed to read FileName Length")?);
+    let buffer_va = read_guest_u64(engine, string_va.wrapping_add(8))
+        .context("failed to read FileName Buffer")?;
+    if length == 0 || buffer_va == 0 {
+        return Ok("*".to_owned());
+    }
+    // `Length` is a byte count; the reader counts UTF-16 units.
+    let units = length / 2;
+    let mask = crate::guest_string::read_utf16_lossy(engine, buffer_va, units)
+        .context("failed to read the FileName mask")?;
+    Ok(if mask.is_empty() {
+        "*".to_owned()
+    } else {
+        mask
+    })
+}
+
+/// Serialize the next entries of the handle's scan into `class`'s layout.
+///
+/// `None` means the cursor is already at the end of the walk, which the caller
+/// reports as `STATUS_NO_MORE_FILES`; an empty `Some` means not even the first
+/// remaining entry fits in `budget` bytes, which is `STATUS_BUFFER_OVERFLOW`.
+/// Either way the cursor does not move, so the caller's next call with a larger
+/// buffer gets the same entry again.
+fn write_directory_entries(
+    state: &mut crate::WinApiState,
+    handle: u64,
+    info_class: u64,
+    header: usize,
+    budget: usize,
+    single: bool,
+) -> Option<Vec<u8>> {
+    let scan = state.file_io.dir_scans.get_mut(&handle)?;
+    if scan.cursor >= scan.entries.len() {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut last = 0usize;
+    while let Some(entry) = scan.entries.get(scan.cursor).cloned() {
+        let name = utf16_bytes(&entry.name);
+        let record_len = align8(header.saturating_add(name.len()));
+        if out.len().saturating_add(record_len) > budget {
+            break;
+        }
+        let file_index = u32::try_from(scan.cursor).unwrap_or(u32::MAX);
+        let mut record = vec![0_u8; record_len];
+        write_directory_entry(info_class, header, &name, &entry, file_index, &mut record);
+        last = out.len();
+        out.extend_from_slice(&record);
+        scan.cursor = scan.cursor.saturating_add(1);
+        if single {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return Some(out);
+    }
+    // The entry written last has no successor yet: its `NextEntryOffset` is the
+    // zero every chained-layout consumer stops on.
+    put_bytes(&mut out, last, &0_u32.to_le_bytes());
+    Some(out)
+}
+
+/// Write one `FILE_*_DIRECTORY_INFORMATION` record into `record`.
+///
+/// `record.len()` is the entry's 8-byte-aligned size and goes out as
+/// `NextEntryOffset`, which the caller zeroes on the record that ends the
+/// buffer. `name` is the UTF-16LE `FileName` and `header` its offset in
+/// `info_class`'s fixed part.
+fn write_directory_entry(
+    info_class: u64,
+    header: usize,
+    name: &[u8],
+    entry: &crate::vfs::DirEntry,
+    file_index: u32,
+    record: &mut [u8],
+) {
+    let next_offset = u32::try_from(record.len()).unwrap_or(0);
+    let name_length = u32::try_from(name.len()).unwrap_or(0);
+    put_bytes(record, 0, &next_offset.to_le_bytes());
+    put_bytes(record, 4, &file_index.to_le_bytes());
+    if info_class == FILE_NAMES_INFORMATION {
+        put_bytes(record, 8, &name_length.to_le_bytes());
+    } else {
+        let time = crate::kernel32::FIXED_SYSTEM_FILETIME.to_le_bytes();
+        for slot in 0..4 {
+            put_bytes(record, 8 + slot * 8, &time);
+        }
+        put_bytes(record, 40, &entry.size.to_le_bytes());
+        let allocation = entry
+            .size
+            .div_ceil(CLUSTER_SIZE)
+            .saturating_mul(CLUSTER_SIZE);
+        put_bytes(record, 48, &allocation.to_le_bytes());
+        put_bytes(record, 56, &entry.attributes.to_le_bytes());
+        put_bytes(record, 60, &name_length.to_le_bytes());
+        // The tail between the attributes and the name stays 0 except for the
+        // file id: `EaSize` @64 (no extended attributes), the @68 reserved word
+        // of `FileIdFullDirectoryInformation` and the @94..@96 padding of
+        // `FileIdBothDirectoryInformation`. `ShortNameLength` @68 with its
+        // `ShortName` @70 is 0 too — WIE has no 8.3 names, and every consumer
+        // reads length 0 as "none".
+        let file_id = u64::from(file_index).saturating_add(1);
+        match info_class {
+            FILE_ID_BOTH_DIRECTORY_INFORMATION => put_bytes(record, 96, &file_id.to_le_bytes()),
+            FILE_ID_FULL_DIRECTORY_INFORMATION => put_bytes(record, 72, &file_id.to_le_bytes()),
+            _ => {}
+        }
+    }
+    put_bytes(record, header, name);
+}
+
+/// Round `len` up to the 8-byte boundary each chained entry begins on.
+fn align8(len: usize) -> usize {
+    len.saturating_add(7) & !7
+}
+
+/// Write `information` into an `IO_STATUS_BLOCK`'s `Information` field.
+fn write_io_information(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    io_status_va: u64,
+    information: usize,
+) -> Result<()> {
+    write_guest_u64(
+        engine,
+        io_status_va.wrapping_add(IO_STATUS_INFORMATION),
+        u64::try_from(information).unwrap_or(0),
+    )
+    .context("failed to write IO_STATUS_BLOCK.Information")
 }
 
 /// Handles `NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK,

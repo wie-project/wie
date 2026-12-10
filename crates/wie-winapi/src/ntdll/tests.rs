@@ -2113,3 +2113,638 @@ fn ldr_find_resource_directory_walks_each_level() {
         STATUS_INVALID_HANDLE
     );
 }
+
+// ─── NtQueryDirectoryFile ──────────────────────────────────────────────
+//
+// libuv's `uv_fs_scandir` (so every Node `fs.readdirSync`) walks a directory
+// opened with `FILE_FLAG_BACKUP_SEMANTICS` through this NT call. The layouts
+// below are asserted field by field, because a wrong offset is invisible to a
+// test that only counts names.
+
+const DIR_HANDLE: u64 = 0xC0;
+const DIR_IO_STATUS: u64 = 0xB000;
+const DIR_INFO: u64 = 0xB100;
+/// A `UNICODE_STRING` (`Length` @0, `MaximumLength` @2, `Buffer` @8).
+const DIR_MASK_STRING: u64 = 0xB900;
+const DIR_MASK_TEXT: u64 = 0xBA00;
+
+/// A bottle whose `C:\lsdir` holds `files`, plus an open directory handle for
+/// it: exactly the handle shape `CreateFileW` gives libuv.
+fn directory_state(tag: &str, files: &[&str]) -> (WinApiState, u64) {
+    let root = std::env::temp_dir().join(format!("wie-nt-query-dir-{tag}-{}", std::process::id()));
+    let host = root.join("drive_c").join("lsdir");
+    std::fs::create_dir_all(&host).expect("create the fixture directory");
+    for name in files {
+        std::fs::write(host.join(name), b"x").expect("seed a fixture entry");
+    }
+    let mut state = test_state();
+    state.file_io.bottle_root = Some(root.clone());
+    state.file_io.volumes = crate::vfs::VolumeConfig {
+        bottle_root: Some(root),
+        drive_d_root: None,
+    };
+    state.file_io.open_files.insert(
+        DIR_HANDLE,
+        crate::OpenGuestFile {
+            handle: DIR_HANDLE,
+            path: std::sync::Arc::from(r"C:\lsdir"),
+            bytes: Vec::new(),
+            cursor: 0,
+            host_path: Some(std::sync::Arc::from(host)),
+            streaming: false,
+            guest_slot_index: None,
+            host_dirty: false,
+            delete_on_close: false,
+            null_device: false,
+        },
+    );
+    (state, DIR_HANDLE)
+}
+
+/// One `NtQueryDirectoryFile` call: status, `Information`, and the bytes it
+/// wrote.
+struct DirCall {
+    status: u64,
+    information: u64,
+    buffer: Vec<u8>,
+}
+
+/// The `NtQueryDirectoryFile` arguments a call varies.
+#[derive(Clone, Copy)]
+struct Query {
+    class: u64,
+    length: u64,
+    single: bool,
+    mask_va: u64,
+    restart: bool,
+}
+
+impl Query {
+    /// A walk of `class` into a `length`-byte buffer, no mask, no restart.
+    const fn new(class: u64, length: u64) -> Self {
+        Self {
+            class,
+            length,
+            single: false,
+            mask_va: 0,
+            restart: false,
+        }
+    }
+
+    /// Ask for one entry per call (`ReturnSingleEntry`).
+    const fn single(self) -> Self {
+        Self {
+            single: true,
+            ..self
+        }
+    }
+
+    /// Filter the directory with the `UNICODE_STRING` at `mask_va`.
+    const fn masked(self, mask_va: u64) -> Self {
+        Self { mask_va, ..self }
+    }
+
+    /// Re-match from the first entry (`RestartScan`).
+    const fn restarting(self) -> Self {
+        Self {
+            restart: true,
+            ..self
+        }
+    }
+}
+
+fn query_directory(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    handle: u64,
+    query: Query,
+) -> DirCall {
+    write_regs(engine, handle, 0, 0, 0);
+    let args = [
+        DIR_IO_STATUS,
+        DIR_INFO,
+        query.length,
+        query.class,
+        u64::from(query.single),
+        query.mask_va,
+        u64::from(query.restart),
+    ];
+    for (slot, value) in args.iter().enumerate() {
+        let at = STACK_TOP + 0x28 + u64::try_from(slot).expect("slot fits") * 8;
+        engine
+            .mem_write(at, &value.to_le_bytes())
+            .expect("write a stack argument");
+    }
+    let status = dispatch(engine, state, "ntquerydirectoryfile").return_value;
+    let information = read_guest_u64(engine, DIR_IO_STATUS + 8);
+    let wanted = usize::try_from(information.min(query.length)).unwrap_or(0);
+    let mut buffer = vec![0_u8; wanted];
+    if !buffer.is_empty() {
+        engine
+            .mem_read(DIR_INFO, &mut buffer)
+            .expect("read the entry buffer");
+    }
+    DirCall {
+        status,
+        information,
+        buffer,
+    }
+}
+
+fn slice_u32(bytes: &[u8], at: usize) -> u32 {
+    let mut raw = [0_u8; 4];
+    if let Some(slot) = bytes.get(at..at + 4) {
+        raw.copy_from_slice(slot);
+    }
+    u32::from_le_bytes(raw)
+}
+
+fn slice_u64(bytes: &[u8], at: usize) -> u64 {
+    let mut raw = [0_u8; 8];
+    if let Some(slot) = bytes.get(at..at + 8) {
+        raw.copy_from_slice(slot);
+    }
+    u64::from_le_bytes(raw)
+}
+
+/// Split a returned buffer into its records, following `NextEntryOffset` the
+/// way a guest does.
+fn records(buffer: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut offset = 0_usize;
+    while let Some(head) = buffer.get(offset..) {
+        let next = usize::try_from(slice_u32(head, 0)).unwrap_or(0);
+        let end = if next == 0 {
+            buffer.len()
+        } else {
+            offset.saturating_add(next)
+        };
+        let Some(record) = buffer.get(offset..end) else {
+            break;
+        };
+        out.push(record.to_vec());
+        if next == 0 {
+            break;
+        }
+        offset = end;
+    }
+    out
+}
+
+/// The `FileName` of one record, cut to its `FileNameLength`.
+fn record_name(record: &[u8], length_at: usize, header: usize) -> String {
+    let length = usize::try_from(slice_u32(record, length_at)).unwrap_or(0);
+    let bytes = record
+        .get(header..header.saturating_add(length))
+        .unwrap_or_default();
+    let (pairs, _odd_tail) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn names_of(call: &DirCall, length_at: usize, header: usize) -> Vec<String> {
+    records(&call.buffer)
+        .iter()
+        .map(|record| record_name(record, length_at, header))
+        .collect()
+}
+
+/// The names in a returned buffer with `.`/`..` kept first and the host
+/// directory's own (unspecified) order sorted out.
+fn sorted_names(call: &DirCall, length_at: usize, header: usize) -> Vec<String> {
+    let mut names = names_of(call, length_at, header);
+    let mut rest = names.split_off(names.len().min(2));
+    rest.sort();
+    names.extend(rest);
+    names
+}
+
+#[test]
+fn nt_query_directory_file_writes_id_both_entries() {
+    let (mut state, handle) = directory_state("id-both", &["a.txt", "b.txt"]);
+    let mut engine = test_engine();
+    let call = query_directory(&mut engine, &mut state, handle, Query::new(37, 1024));
+
+    assert_eq!(call.status, STATUS_SUCCESS);
+    assert_eq!(
+        sorted_names(&call, 60, 104),
+        vec![".", "..", "a.txt", "b.txt"]
+    );
+    // 112 + 112 + 120 + 120: each record is `align8(104 + FileNameLength)`.
+    assert_eq!(call.information, 464);
+    assert_eq!(
+        u64::from(read_guest_u32(&mut engine, DIR_IO_STATUS)),
+        STATUS_SUCCESS
+    );
+
+    let first = &records(&call.buffer)[0];
+    assert_eq!(slice_u32(first, 0), 112, "NextEntryOffset");
+    assert_eq!(slice_u32(first, 4), 0, "FileIndex");
+    for slot in 0..4 {
+        assert_eq!(
+            slice_u64(first, 8 + slot * 8),
+            crate::kernel32::FIXED_SYSTEM_FILETIME,
+            "times @{}",
+            8 + slot * 8
+        );
+    }
+    assert_eq!(slice_u64(first, 40), 0, "EndOfFile");
+    assert_eq!(slice_u64(first, 48), 0, "AllocationSize");
+    assert_eq!(
+        slice_u32(first, 56),
+        crate::vfs::FILE_ATTRIBUTE_DIRECTORY,
+        "FileAttributes"
+    );
+    assert_eq!(slice_u32(first, 60), 2, "FileNameLength");
+    assert_eq!(slice_u32(first, 64), 0, "EaSize");
+    assert_eq!(first[68], 0, "ShortNameLength");
+    assert_ne!(slice_u64(first, 96), 0, "FileId");
+    assert_eq!(record_name(first, 60, 104), ".");
+
+    // The file record carries its size and the archive attribute.
+    let file = &records(&call.buffer)[2];
+    assert_eq!(slice_u64(file, 40), 1, "EndOfFile");
+    assert_eq!(slice_u64(file, 48), 4096, "AllocationSize");
+    assert_eq!(
+        slice_u32(file, 56),
+        crate::vfs::FILE_ATTRIBUTE_ARCHIVE,
+        "FileAttributes"
+    );
+    assert_eq!(slice_u32(file, 4), 2, "FileIndex");
+
+    // The walk ends with the warning NT uses, and no bytes: STATUS_NO_MORE_FILES.
+    let last = query_directory(&mut engine, &mut state, handle, Query::new(37, 1024));
+    assert_eq!(last.status, 0x8000_0006);
+    assert_eq!(last.information, 0);
+    assert_eq!(
+        u64::from(read_guest_u32(&mut engine, DIR_IO_STATUS)),
+        0x8000_0006
+    );
+}
+
+#[test]
+fn nt_query_directory_file_writes_both_entries() {
+    let (mut state, handle) = directory_state("both", &["a.txt", "b.txt"]);
+    let mut engine = test_engine();
+    let call = query_directory(&mut engine, &mut state, handle, Query::new(3, 1024));
+
+    assert_eq!(call.status, STATUS_SUCCESS);
+    assert_eq!(
+        sorted_names(&call, 60, 94),
+        vec![".", "..", "a.txt", "b.txt"]
+    );
+    // 96 + 104 + 104 + 104: `align8(94 + FileNameLength)` per record, where
+    // `..`'s four name bytes push it over the first 8-byte boundary.
+    assert_eq!(call.information, 408);
+
+    let first = &records(&call.buffer)[0];
+    assert_eq!(slice_u32(first, 0), 96, "NextEntryOffset");
+    assert_eq!(slice_u32(first, 64), 0, "EaSize");
+    assert_eq!(first[68], 0, "ShortNameLength");
+    // `ShortName[12]` occupies @70..@94 and ends exactly where the name starts.
+    assert_eq!(slice_u32(first, 60), 2, "FileNameLength");
+    assert_eq!(record_name(first, 60, 94), ".");
+}
+
+#[test]
+fn nt_query_directory_file_writes_directory_entries() {
+    let (mut state, handle) = directory_state("dir-info", &["a.txt", "b.txt"]);
+    let mut engine = test_engine();
+    let call = query_directory(&mut engine, &mut state, handle, Query::new(1, 1024));
+
+    assert_eq!(call.status, STATUS_SUCCESS);
+    assert_eq!(
+        sorted_names(&call, 60, 64),
+        vec![".", "..", "a.txt", "b.txt"]
+    );
+    // 72 + 72 + 80 + 80: `align8(64 + FileNameLength)` per record.
+    assert_eq!(call.information, 304);
+
+    let first = &records(&call.buffer)[0];
+    assert_eq!(slice_u32(first, 0), 72, "NextEntryOffset");
+    assert_eq!(slice_u32(first, 4), 0, "FileIndex");
+    assert_eq!(slice_u64(first, 8), crate::kernel32::FIXED_SYSTEM_FILETIME);
+    assert_eq!(
+        slice_u32(first, 56),
+        crate::vfs::FILE_ATTRIBUTE_DIRECTORY,
+        "FileAttributes"
+    );
+    assert_eq!(record_name(first, 60, 64), ".");
+}
+
+#[test]
+fn nt_query_directory_file_writes_names_entries() {
+    let (mut state, handle) = directory_state("names", &["a.txt", "b.txt"]);
+    let mut engine = test_engine();
+    let call = query_directory(&mut engine, &mut state, handle, Query::new(12, 1024));
+
+    assert_eq!(call.status, STATUS_SUCCESS);
+    assert_eq!(
+        sorted_names(&call, 8, 12),
+        vec![".", "..", "a.txt", "b.txt"]
+    );
+    // 16 + 16 + 24 + 24: `align8(12 + FileNameLength)` per record.
+    assert_eq!(call.information, 80);
+
+    let first = &records(&call.buffer)[0];
+    assert_eq!(slice_u32(first, 0), 16, "NextEntryOffset");
+    assert_eq!(slice_u32(first, 4), 0, "FileIndex");
+    assert_eq!(slice_u32(first, 8), 2, "FileNameLength");
+    assert_eq!(record_name(first, 8, 12), ".");
+}
+
+/// The two classes no caller in WIE reaches yet, checked at their own offsets:
+/// `FileFullDirectoryInformation` (2) and `FileIdFullDirectoryInformation` (38).
+#[test]
+fn nt_query_directory_file_writes_full_and_id_full_entries() {
+    let (mut state, handle) = directory_state("full", &["a.txt"]);
+    let mut engine = test_engine();
+
+    let full = query_directory(
+        &mut engine,
+        &mut state,
+        handle,
+        Query::new(2, 1024).restarting(),
+    );
+    assert_eq!(full.status, STATUS_SUCCESS);
+    assert_eq!(sorted_names(&full, 60, 68), vec![".", "..", "a.txt"]);
+    let first = &records(&full.buffer)[0];
+    assert_eq!(slice_u32(first, 0), 72, "align8(68 + 2)");
+    assert_eq!(slice_u32(first, 64), 0, "EaSize");
+    assert_eq!(record_name(first, 60, 68), ".");
+
+    let id_full = query_directory(
+        &mut engine,
+        &mut state,
+        handle,
+        Query::new(38, 1024).restarting(),
+    );
+    assert_eq!(id_full.status, STATUS_SUCCESS);
+    assert_eq!(sorted_names(&id_full, 60, 80), vec![".", "..", "a.txt"]);
+    let first = &records(&id_full.buffer)[0];
+    assert_eq!(slice_u32(first, 0), 88, "align8(80 + 2)");
+    assert_ne!(slice_u64(first, 72), 0, "FileId");
+    assert_eq!(record_name(first, 60, 80), ".");
+}
+
+#[test]
+fn nt_query_directory_file_paginates_until_no_more_files() {
+    let (mut state, handle) = directory_state("pages", &["a.txt", "b.txt"]);
+    let mut engine = test_engine();
+    let mut seen: Vec<String> = Vec::new();
+    // 130 bytes holds one record at a time (a name record is 112..120 bytes).
+    for _ in 0..16 {
+        let call = query_directory(&mut engine, &mut state, handle, Query::new(37, 130));
+        if call.status == 0x8000_0006 {
+            assert_eq!(call.information, 0);
+            break;
+        }
+        assert_eq!(call.status, STATUS_SUCCESS);
+        let page = records(&call.buffer);
+        assert_eq!(page.len(), 1, "one record per page at 130 bytes");
+        assert!(call.information <= 130);
+        // The page's last (here only) record ends the buffer.
+        assert_eq!(slice_u32(page[0].get(..).expect("record"), 0), 0);
+        seen.extend(names_of(&call, 60, 104));
+    }
+    seen.sort();
+    assert_eq!(seen, vec![".", "..", "a.txt", "b.txt"]);
+}
+
+#[test]
+fn nt_query_directory_file_restart_scan_rewinds_the_walk() {
+    let (mut state, handle) = directory_state("restart", &["a.txt", "b.txt"]);
+    let mut engine = test_engine();
+    let whole = query_directory(&mut engine, &mut state, handle, Query::new(37, 1024));
+    assert_eq!(records(&whole.buffer).len(), 4);
+
+    // A second call without RestartScan has nothing left.
+    let drained = query_directory(&mut engine, &mut state, handle, Query::new(37, 1024));
+    assert_eq!(drained.status, 0x8000_0006);
+
+    let restarted = query_directory(
+        &mut engine,
+        &mut state,
+        handle,
+        Query::new(37, 1024).restarting(),
+    );
+    assert_eq!(restarted.status, STATUS_SUCCESS);
+    assert_eq!(records(&restarted.buffer).len(), 4);
+    assert_eq!(
+        names_of(&restarted, 60, 104).first().map(String::as_str),
+        Some(".")
+    );
+}
+
+#[test]
+fn nt_query_directory_file_return_single_entry_writes_one() {
+    let (mut state, handle) = directory_state("single", &["a.txt", "b.txt"]);
+    let mut engine = test_engine();
+    let mut seen: Vec<String> = Vec::new();
+    for _ in 0..16 {
+        let call = query_directory(
+            &mut engine,
+            &mut state,
+            handle,
+            Query::new(37, 1024).single(),
+        );
+        if call.status == 0x8000_0006 {
+            break;
+        }
+        assert_eq!(call.status, STATUS_SUCCESS);
+        let page = records(&call.buffer);
+        assert_eq!(
+            page.len(),
+            1,
+            "ReturnSingleEntry caps the page at one record"
+        );
+        seen.extend(names_of(&call, 60, 104));
+    }
+    seen.sort();
+    assert_eq!(seen, vec![".", "..", "a.txt", "b.txt"]);
+}
+
+#[test]
+fn nt_query_directory_file_reports_buffer_overflow_without_consuming() {
+    let (mut state, handle) = directory_state("overflow", &["a.txt", "b.txt"]);
+    let mut engine = test_engine();
+    // `FileIdBothDirectoryInformation` needs 104 bytes of header alone.
+    let small = query_directory(&mut engine, &mut state, handle, Query::new(37, 8));
+    assert_eq!(small.status, 0x8000_0005);
+    assert_eq!(small.information, 0);
+    assert_eq!(
+        u64::from(read_guest_u32(&mut engine, DIR_IO_STATUS)),
+        0x8000_0005
+    );
+
+    // The cursor did not move: the first entry is still the next one out.
+    let grown = query_directory(&mut engine, &mut state, handle, Query::new(37, 1024));
+    assert_eq!(grown.status, STATUS_SUCCESS);
+    assert_eq!(
+        names_of(&grown, 60, 104).first().map(String::as_str),
+        Some(".")
+    );
+}
+
+#[test]
+fn nt_query_directory_file_rejects_bad_handles_classes_and_buffers() {
+    let (mut state, handle) = directory_state("rejects", &["a.txt"]);
+    let mut engine = test_engine();
+
+    let unknown = query_directory(&mut engine, &mut state, 0x99, Query::new(37, 1024));
+    assert_eq!(unknown.status, STATUS_INVALID_HANDLE);
+    assert_eq!(unknown.information, 0);
+    assert_eq!(
+        u64::from(read_guest_u32(&mut engine, DIR_IO_STATUS)),
+        STATUS_INVALID_HANDLE
+    );
+
+    let bad_class = query_directory(&mut engine, &mut state, handle, Query::new(4, 1024));
+    assert_eq!(bad_class.status, STATUS_INVALID_INFO_CLASS);
+    assert_eq!(bad_class.information, 0);
+
+    // A NULL output buffer is a parameter error, not an empty directory: the
+    // call cannot report anything without it.
+    write_regs(&mut engine, handle, 0, 0, 0);
+    for (slot, value) in [DIR_IO_STATUS, 0_u64, 1024, 37, 0, 0, 0].iter().enumerate() {
+        let at = STACK_TOP + 0x28 + u64::try_from(slot).expect("slot fits") * 8;
+        engine
+            .mem_write(at, &value.to_le_bytes())
+            .expect("write a stack argument");
+    }
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntquerydirectoryfile").return_value,
+        STATUS_INVALID_PARAMETER
+    );
+}
+
+#[test]
+fn nt_query_directory_file_rejects_a_file_handle() {
+    let mut engine = test_engine();
+    let mut state = file_state();
+    // `C:\dir\a.txt` has no directory behind its handle.
+    let call = query_directory(&mut engine, &mut state, FILE_HANDLE, Query::new(37, 1024));
+    assert_eq!(call.status, 0xC000_0103);
+    assert_eq!(call.information, 0);
+    assert_eq!(
+        u64::from(read_guest_u32(&mut engine, DIR_IO_STATUS)),
+        0xC000_0103
+    );
+}
+
+#[test]
+fn nt_query_directory_file_applies_the_mask() {
+    let (mut state, handle) = directory_state("mask", &["a.txt", "b.bin"]);
+    let mut engine = test_engine();
+    write_unicode_string(&mut engine, DIR_MASK_STRING, DIR_MASK_TEXT, "*.txt");
+
+    let txt = query_directory(
+        &mut engine,
+        &mut state,
+        handle,
+        Query::new(37, 1024).masked(DIR_MASK_STRING),
+    );
+    assert_eq!(txt.status, STATUS_SUCCESS);
+    // `.` and `..` do not match a `*.txt` mask.
+    assert_eq!(names_of(&txt, 60, 104), vec!["a.txt"]);
+
+    // A mask matching nothing is STATUS_NO_SUCH_FILE, not an empty walk.
+    write_unicode_string(&mut engine, DIR_MASK_STRING, DIR_MASK_TEXT, "*.zzz");
+    let none = query_directory(
+        &mut engine,
+        &mut state,
+        handle,
+        Query::new(37, 1024).masked(DIR_MASK_STRING).restarting(),
+    );
+    assert_eq!(none.status, 0xC000_000F);
+    assert_eq!(none.information, 0);
+}
+
+#[test]
+fn nt_query_directory_file_reports_an_empty_listing_as_no_more_files() {
+    let (mut state, handle) = directory_state("empty", &[]);
+    let mut engine = test_engine();
+
+    // An empty directory still lists `.` and `..`, so only a mask can match
+    // nothing here — and that is STATUS_NO_SUCH_FILE, not the end of a walk.
+    write_unicode_string(&mut engine, DIR_MASK_STRING, DIR_MASK_TEXT, "*.none");
+    let none = query_directory(
+        &mut engine,
+        &mut state,
+        handle,
+        Query::new(37, 1024).masked(DIR_MASK_STRING),
+    );
+    assert_eq!(none.status, 0xC000_000F);
+
+    // A handle whose guest path no longer resolves in the VFS is a listing with
+    // nothing in it: the default mask then ends the walk with no bytes.
+    if let Some(open_file) = state.file_io.open_files.get_mut(&handle) {
+        open_file.path = std::sync::Arc::from(r"C:\absent");
+    }
+    let gone = query_directory(
+        &mut engine,
+        &mut state,
+        handle,
+        Query::new(37, 1024).restarting(),
+    );
+    assert_eq!(gone.status, 0x8000_0006);
+    assert_eq!(gone.information, 0);
+}
+
+#[test]
+fn nt_query_directory_file_close_handle_drops_the_scan() {
+    let (mut state, handle) = directory_state("close", &["a.txt"]);
+    let mut engine = test_engine();
+    let first = query_directory(&mut engine, &mut state, handle, Query::new(37, 1024));
+    assert_eq!(first.status, STATUS_SUCCESS);
+    assert!(state.file_io.dir_scans.contains_key(&handle));
+
+    write_regs(&mut engine, handle, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "ntclose").return_value,
+        STATUS_SUCCESS
+    );
+    assert!(state.file_io.dir_scans.is_empty());
+    let after = query_directory(&mut engine, &mut state, handle, Query::new(37, 1024));
+    assert_eq!(after.status, STATUS_INVALID_HANDLE);
+}
+
+/// The two exports `api-ms-win-power-base-l1-1-0.dll` publishes, which
+/// Chromium delay-loads during startup: `CallNtPowerInformation` is the NT call
+/// under another name, and the platform role answers desktop so a guest does
+/// not throttle itself against a battery this emulator cannot have.
+#[test]
+fn power_api_set_exports_answer_the_desktop_role_and_forward_to_nt_power() {
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let out_va: u64 = 0xA000;
+    let output_length_va = STACK_TOP + 0x28;
+
+    // `PowerDeterminePlatformRoleEx(POWER_PLATFORM_ROLE_VERSION)` → a role, not
+    // a status: `PlatformRoleDesktop`.
+    write_regs(&mut engine, 2, 0, 0, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "powerdetermineplatformroleex").return_value,
+        1,
+        "PlatformRoleDesktop"
+    );
+
+    // `CallNtPowerInformation` keeps the NTSTATUS contract of the call it wraps:
+    // a full-size buffer succeeds, an under-sized one reports the shortfall.
+    engine
+        .mem_write(output_length_va, &88_u64.to_le_bytes())
+        .expect("stack arg 5");
+    write_regs(&mut engine, 4, 0, 0, out_va);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "callntpowerinformation").return_value,
+        STATUS_SUCCESS
+    );
+    engine
+        .mem_write(output_length_va, &31_u64.to_le_bytes())
+        .expect("stack arg 5");
+    write_regs(&mut engine, 4, 0, 0, out_va);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "callntpowerinformation").return_value,
+        STATUS_BUFFER_TOO_SMALL
+    );
+}
