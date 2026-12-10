@@ -1803,10 +1803,21 @@ pub(crate) fn handle_create_pipe_client(
 ) -> Result<WinApiHandlerResult> {
     match open_pipe_client(ctx.state, raw_name) {
         Some(handle) => {
+            tracing::debug!(name = %raw_name, handle, "pipe client opened");
             ctx.state.process.last_error = 0;
             ctx.finish(handle)
         }
-        None => ctx.finish(INVALID_HANDLE_VALUE),
+        None => {
+            // A client that cannot see an instance is the first line of any
+            // cross-process IPC bug: the name may be registered in a *different*
+            // session, and the guest only sees `ERROR_FILE_NOT_FOUND`.
+            tracing::debug!(
+                name = %raw_name,
+                error = ctx.state.process.last_error,
+                "pipe client found no instance"
+            );
+            ctx.finish(INVALID_HANDLE_VALUE)
+        }
     }
 }
 

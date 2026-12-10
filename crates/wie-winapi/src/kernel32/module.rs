@@ -891,6 +891,14 @@ fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHan
     };
     let mut mains = Vec::new();
     let return_value = resolve_or_load_dll(&library_name, engine, environment, state, &mut mains);
+    tracing::debug!(
+        target: "wie_modules",
+        library = %library_name,
+        flags = format_args!("0x{flags:#x}"),
+        handle = format_args!("0x{return_value:#x}"),
+        ok = return_value != 0,
+        "LoadLibraryEx"
+    );
     // A module mapped for its data or without its references runs no code.
     const NO_ENTRY_FLAGS: u64 = 0x0000_0001 | 0x0000_0002 | 0x0000_0020 | 0x0000_0040;
     if flags & NO_ENTRY_FLAGS != 0 {
