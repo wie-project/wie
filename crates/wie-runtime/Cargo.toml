@@ -14,5 +14,10 @@ wie-pe = { path = "../wie-pe" }
 wie-cpu = { path = "../wie-cpu" }
 wie-winapi = { path = "../wie-winapi" }
 
+[dev-dependencies]
+# Decodes the hand-emitted guest helper bodies (see `guest_heap_accel` tests):
+# a wrong byte in a helper is otherwise only visible as a guest fault.
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
+
 [lints]
 workspace = true
