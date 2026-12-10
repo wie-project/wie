@@ -260,10 +260,11 @@ run_suite() {
     local name="${exe##*/}"
     local args iso_root
     case "$name" in
-      spawn_child.exe)
+      spawn_child.exe|worker_spawn.exe)
         # CreateProcess pair: stage child + parent in one bottle (the child
         # embeds the compile-time path C:\child_proc.exe); parent waits and
-        # checks exit 42.
+        # checks exit 42. worker_spawn issues the spawn from a CreateThread
+        # worker instead of the primary thread.
         SPAWN_ROOT="$(mktemp -d)"
         mkdir -p "$SPAWN_ROOT/drive_c"
         cp "$OUT/child_proc.exe" "$SPAWN_ROOT/drive_c/child_proc.exe"
