@@ -48,6 +48,7 @@ pub(crate) fn dispatch_enum_caret(
         "enumchildwindows" => Ok(Some(handle_enum_child_windows(ctx)?)),
         "findwindowa" => Ok(Some(handle_find_window_a(ctx)?)),
         "findwindoww" => Ok(Some(handle_find_window_w(ctx)?)),
+        "findwindowexw" => Ok(Some(handle_find_window_ex_w(ctx)?)),
         "createcaret" => Ok(Some(handle_create_caret(ctx)?)),
         "setcaretpos" => Ok(Some(handle_set_caret_pos(ctx)?)),
         "getcaretpos" => Ok(Some(handle_get_caret_pos(ctx)?)),
@@ -220,6 +221,57 @@ fn window_class_matches(window: &super::WindowRecord, identifier: &WindowClassId
         WindowClassIdentifier::Atom(atom) => window.class_atom == *atom,
         WindowClassIdentifier::Name(name) => window.class_name.eq_ignore_ascii_case(name),
     }
+}
+
+/// Handles `USER32.dll!FindWindowExW` — the first child of `hwndParent` after
+/// `hwndChildAfter` whose class and title match.
+///
+/// Win64 ABI: `rcx` = `hwndParent`, `rdx` = `hwndChildAfter`, `r8` =
+/// `lpszClass`, `r9` = `lpszWindow`. A NULL class or title matches any, and a
+/// non-NULL `hwndChildAfter` starts the search at the NEXT window in creation
+/// order — the "walk the children" contract a caller uses to enumerate. A
+/// NULL `hwndParent` searches top-level windows (`parent_handle == NULL`), as
+/// on Windows.
+pub(crate) fn handle_find_window_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let parent_handle = read_arg(engine, ArgReg::Rcx, "FindWindowExW")?;
+    let child_after = read_arg(engine, ArgReg::Rdx, "FindWindowExW")?;
+    let class_name_va = read_arg(engine, ArgReg::R8, "FindWindowExW")?;
+    let window_name_va = read_arg(engine, ArgReg::R9, "FindWindowExW")?;
+
+    // NULL is "any", which is why the identifier stays optional: an empty
+    // class name would otherwise match only a window whose class is unnamed.
+    let class_identifier = if class_name_va == 0 {
+        None
+    } else {
+        Some(read_window_class_identifier_w(engine, class_name_va)?)
+    };
+    let window_name = read_guest_utf16_lossy(engine, window_name_va, 256)
+        .context("failed to read FindWindowExW window name")?;
+
+    let parent = Hwnd::from(parent_handle);
+    let mut skip_until = (child_after != 0).then(|| Hwnd::from(child_after));
+    let mut found = 0;
+    for window in &state.window_state().windows {
+        if let Some(previous) = skip_until {
+            if window.handle == previous {
+                skip_until = None;
+            }
+            continue;
+        }
+        let class_matches = class_identifier
+            .as_ref()
+            .is_none_or(|identifier| window_class_matches(window, identifier));
+        if window.parent_handle == parent
+            && class_matches
+            && (window_name.is_empty() || window.title.eq_ignore_ascii_case(&window_name))
+        {
+            found = window.handle.as_u64();
+            break;
+        }
+    }
+    ctx.finish(found)
 }
 
 /// Handles `USER32.dll!CreateCaret`.

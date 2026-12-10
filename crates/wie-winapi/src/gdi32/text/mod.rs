@@ -1083,6 +1083,8 @@ mod tests {
                 host_file_mounts: Vec::new(),
                 virtual_files: Vec::new(),
                 open_files: ahash::HashMap::default(),
+                dir_scans: ahash::HashMap::default(),
+                file_locks: Vec::new(),
                 next_file_handle: crate::FileHandle::from(0),
                 next_resource_handle: crate::ResourceHandle::from(0),
                 resources: Vec::new(),
