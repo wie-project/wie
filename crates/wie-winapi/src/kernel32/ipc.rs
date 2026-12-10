@@ -460,6 +460,7 @@ pub fn handle_open_semaphore_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 pub(crate) fn create_named_section_mapping(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
+    fl_protect: u32,
     size_high: u64,
     size_low: u64,
     name_va: u64,
@@ -467,6 +468,10 @@ pub(crate) fn create_named_section_mapping(
     let engine = &mut *ctx.engine;
     let name = read_object_name(engine, name_va, wide)?;
     let request = (size_high << 32) | (size_low & 0xffff_ffff);
+    // `flProtect` decides whether the handle can map the section writable, and
+    // that bit is observable: Chromium tells a read-only shared-memory region
+    // from a writable one by duplicating the handle for `SECTION_MAP_WRITE`.
+    let access = crate::ipc::section_access_for_protect(fl_protect);
     let state = &mut *ctx.state;
     let Some(name) = name.filter(|name| !name.is_empty()) else {
         if request == 0 {
@@ -481,11 +486,12 @@ pub(crate) fn create_named_section_mapping(
             return ret_u64(engine, 0, "CreateFileMapping");
         }
         let section = std::sync::Arc::new(crate::ipc::SharedSection::new(String::new(), request));
-        let handle = state.ipc().open_section(section);
+        let handle = state.ipc().open_section(section, access);
         state.process.last_error = 0;
         tracing::debug!(
             handle,
             size = request,
+            access,
             "CreateFileMappingW anonymous pagefile section"
         );
         return ret_u64(engine, handle, "CreateFileMapping");
@@ -502,20 +508,20 @@ pub(crate) fn create_named_section_mapping(
         return ret_u64(engine, 0, "CreateFileMapping");
     }
     let (section, already_existed) = crate::ipc::create_named_section(&name, request);
-    let handle = state.ipc().open_section(section);
+    let handle = state.ipc().open_section(section, access);
     state.process.last_error = if already_existed {
         ERROR_ALREADY_EXISTS
     } else {
         0
     };
-    tracing::debug!(handle, name = %name, size = request, "CreateFileMappingW named section");
+    tracing::debug!(handle, name = %name, size = request, access, "CreateFileMappingW named section");
     ret_u64(engine, handle, "CreateFileMapping")
 }
 
 /// Shared body of `OpenFileMappingA/W`.
 fn open_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _access = engine.read_rcx()?;
+    let desired_access = engine.read_rcx()?;
     let _inherit = engine.read_rdx()?;
     let name_va = engine.read_r8()?;
     let name = read_object_name(engine, name_va, wide)?;
@@ -529,7 +535,13 @@ fn open_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiH
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return ret_u64(engine, 0, "OpenFileMapping");
     };
-    let handle = state.ipc().open_section(section);
+    // The caller's `dwDesiredAccess` is what the handle grants; a zero asks for
+    // no particular rights, which WIE answers with the full set.
+    let access = u32::try_from(desired_access & 0xffff_ffff)
+        .ok()
+        .filter(|access| *access != 0)
+        .unwrap_or(crate::ipc::SECTION_ALL_ACCESS);
+    let handle = state.ipc().open_section(section, access);
     state.process.last_error = 0;
     ret_u64(engine, handle, "OpenFileMapping")
 }
@@ -599,6 +611,56 @@ pub(crate) fn try_map_section_view(
     state.process.last_error = 0;
     tracing::debug!(base, view_len, offset, "MapViewOfFile named section");
     Ok(Some(base))
+}
+
+/// Publish a parent's live views of the sections it is about to hand over.
+///
+/// A view is a copy-on-map region in WIE (see [`try_map_section_view`]), written
+/// back only when the guest unmaps it. A long-lived section — Chromium's
+/// `FieldTrialAllocator` is mapped once and never unmapped — therefore has all
+/// of its content sitting in the parent's guest memory at spawn time, and a
+/// child that maps the inherited section would copy zeros and report
+/// "Corruption detected in shared-memory segment". Flushing here makes the
+/// snapshot point explicit: a child sees a section as it stood at spawn.
+pub(crate) fn flush_section_views(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut crate::WinApiState,
+    inherited: &[crate::ipc::InheritedHandle],
+) {
+    let sections: Vec<std::sync::Arc<SharedSection>> = inherited
+        .iter()
+        .filter_map(|entry| match entry {
+            crate::ipc::InheritedHandle::Section { section, .. } => {
+                Some(std::sync::Arc::clone(section))
+            }
+            _ => None,
+        })
+        .collect();
+    if sections.is_empty() {
+        return;
+    }
+    // Copied out first: `write_range` needs the section, not the view table.
+    let views: Vec<(u64, SectionView)> = state
+        .ipc()
+        .views
+        .iter()
+        .filter(|(_, view)| {
+            sections
+                .iter()
+                .any(|section| std::sync::Arc::ptr_eq(section, &view.section))
+        })
+        .map(|(base, view)| (*base, view.clone()))
+        .collect();
+    for (base, view) in views {
+        let Ok(len) = usize::try_from(view.len) else {
+            continue;
+        };
+        let mut bytes = vec![0_u8; len];
+        if engine.mem_read(base, &mut bytes).is_err() {
+            continue;
+        }
+        view.section.write_range(view.offset, &bytes);
+    }
 }
 
 /// Copy a section view back into the section before the guest VA is freed.

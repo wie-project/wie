@@ -44,10 +44,11 @@ fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
     let file_handle = engine
         .read_rcx()
         .context("failed to read RCX for CreateFileMapping")?;
-    // lpAttributes (RDX) and flProtect (R8) are ignored: WIE mapping views
-    // are host-copied, so no host security descriptor or page protection is
-    // needed.
-    let _ = (engine.read_rdx()?, engine.read_r8()?);
+    // lpAttributes (RDX) is ignored: WIE mapping views are host-copied, so no
+    // host security descriptor is needed. flProtect (R8) decides whether the
+    // handle grants writable views, which a guest can observe through
+    // `DuplicateHandle`.
+    let fl_protect = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
     let size_high = engine
         .read_r9()
         .context("failed to read R9 for CreateFileMapping")?;
@@ -57,7 +58,7 @@ fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
 
     if name_va != 0 || file_handle == crate::kernel32::INVALID_HANDLE_VALUE {
         return crate::kernel32::ipc::create_named_section_mapping(
-            ctx, wide, size_high, size_low, name_va,
+            ctx, wide, fl_protect, size_high, size_low, name_va,
         );
     }
 

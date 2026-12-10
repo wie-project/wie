@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use super::{
-    Context, DUPLICATE_CLOSE_SOURCE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DRIVE,
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, FAKE_STDERR_HANDLE,
-    FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, HandlerContext, PATH_ARG_MAX, Result,
-    WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir, low_u32,
+    Context, DUPLICATE_CLOSE_SOURCE, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_DRIVE, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
+    FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, HandlerContext, PATH_ARG_MAX,
+    Result, WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir, low_u32,
     read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_wide_string_from_cpu,
     write_guest_u64, write_guest_utf16_units,
 };
@@ -212,11 +214,22 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
         state.set_process_last_error(0);
         return ctx.finish(1);
     }
-    if let Some(section) = state.ipc().section(source_handle) {
-        let new_handle = state.ipc().open_section(section);
+    if let Some(entry) = state.ipc().section_handle(source_handle).cloned() {
+        // `DuplicateHandle` refuses a requested access the handle does not
+        // grant. That is the only way a guest can observe a section handle's
+        // rights — Chromium asks for `SECTION_MAP_WRITE` precisely to tell a
+        // read-only shared-memory region from a writable one.
+        let desired = arg(engine, 4).unwrap_or(0);
+        let desired = u32::try_from(desired & 0xffff_ffff).unwrap_or(u32::MAX);
+        if !crate::ipc::section_grants(entry.access, desired) {
+            state.process.last_error = ERROR_ACCESS_DENIED;
+            return ctx.finish(0);
+        }
+        let access = if desired == 0 { entry.access } else { desired };
+        let new_handle = state.ipc().open_section(Arc::clone(&entry.section), access);
         state.ipc().set_inheritable(new_handle, inherit);
         if close_source {
-            drop(state.ipc().sections.remove(&source_handle));
+            state.ipc().remove_section(source_handle);
         }
         engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
         state.set_process_last_error(0);
