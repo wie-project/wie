@@ -1272,6 +1272,22 @@ fn nt_query_object_reports_type_and_name() {
     assert_eq!(read_guest_u32(&mut engine, INFO_OUT), 0);
     assert_eq!(read_guest_u64(&mut engine, INFO_OUT + 8), 0);
 
+    // A file-mapping section lives in the IPC table rather than the kernel
+    // object table. Chromium identifies a shared-memory handle it was handed on
+    // the command line by this type name, and a `STATUS_INVALID_HANDLE` here
+    // aborts the child.
+    let section = state.ipc().open_section(
+        std::sync::Arc::new(crate::ipc::SharedSection::new("wie-ntquery-section", 64)),
+        crate::ipc::SECTION_ALL_ACCESS,
+    );
+    assert_eq!(query(&mut engine, &mut state, section, 2), STATUS_SUCCESS);
+    assert_eq!(read_unicode(&mut engine), "Section");
+    assert_eq!(
+        read_guest_u32(&mut engine, INFO_OUT + 84),
+        0x000F_001F,
+        "ValidAccessMask is SECTION_ALL_ACCESS"
+    );
+
     assert_eq!(
         query(&mut engine, &mut state, 0x99, 2),
         STATUS_INVALID_HANDLE

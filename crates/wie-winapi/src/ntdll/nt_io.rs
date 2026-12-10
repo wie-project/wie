@@ -1036,6 +1036,19 @@ fn object_facts(state: &crate::WinApiState, handle: u64) -> Option<ObjectFacts> 
         }
         _ => {}
     }
+    // `CreateFileMapping*` / `OpenFileMapping*` handles live in the IPC table,
+    // not the kernel object table, so asking only the latter reported every
+    // section handle as `STATUS_INVALID_HANDLE`. Chromium checks a switch-carried
+    // shared-memory handle by its NT type name and aborts the (GPU) child when
+    // the name is not `Section`.
+    if let Some(ipc) = state
+        .dll_states
+        .get::<crate::ipc::IpcState>(crate::state::DllId::Ipc)
+    {
+        if ipc.sections.contains_key(&handle) {
+            return Some(facts("Section", SECTION_ALL_ACCESS));
+        }
+    }
     let object = state
         .kernel
         .sync
@@ -1074,8 +1087,8 @@ fn put_unicode_string(
 ///
 /// Answers basic, name, type and handle-flag information for every handle
 /// kind WIE hands out — files, console handles, the process and thread pseudo
-/// handles, and the kernel objects in the sync table — classified by the
-/// table that owns it. Files are named `\Device\HarddiskVolume1\…`; other
+/// handles, the kernel objects in the sync table, and the file-mapping
+/// sections in the IPC table — classified by the table that owns it. Files are named `\Device\HarddiskVolume1\…`; other
 /// objects are anonymous in WIE, so their name is the empty string, as for
 /// any unnamed NT object. `ObjectTypesInformation` (3) would enumerate the
 /// whole object manager, so it is `STATUS_INVALID_INFO_CLASS`.
