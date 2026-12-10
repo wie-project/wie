@@ -815,6 +815,11 @@ crate::soft_dispatch::soft_exports! {
     ("wsagetlasterror", handle_wsagetlasterror),
     ("wsagetoverlappedresult", handle_wsa_get_overlapped_result),
     ("wsaioctl", handle_wsa_ioctl),
+    ("wsalookupservicebeginw", handle_wsa_lookup_service_begin),
+    ("wsalookupservicebegina", handle_wsa_lookup_service_begin),
+    ("wsalookupservicenextw", handle_wsa_lookup_service_next),
+    ("wsalookupservicenexta", handle_wsa_lookup_service_next),
+    ("wsalookupserviceend", handle_wsa_lookup_service_end),
     ("wsapoll", handle_wsa_poll),
     ("wsarecv", handle_wsa_recv),
     ("wsarecvfrom", handle_wsa_recv_from),
@@ -2904,6 +2909,28 @@ fn handle_wsa_get_overlapped_result(ctx: &mut HandlerContext<'_>) -> Result<WinA
 fn handle_wsa_create_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let (handle, _) = ctx.state.kernel.sync.register_event(true, false);
     finish(&mut *ctx.engine, handle)
+}
+
+/// `WSASERVICE_NOT_FOUND` — no namespace provider answers the query.
+const WSASERVICE_NOT_FOUND: u32 = 10108;
+/// `WSA_E_NO_MORE` — the lookup has no further results.
+const WSA_E_NO_MORE: u32 = 10110;
+
+/// `WSALookupServiceBeginA/W`: WIE has no namespace providers (NLA, DNS
+/// service classes), so every query reports `WSASERVICE_NOT_FOUND`;
+/// Chromium's network-change notifier reads that as "connection unknown".
+fn handle_wsa_lookup_service_begin(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSASERVICE_NOT_FOUND)
+}
+
+/// `WSALookupServiceNextA/W`: no lookup can be open, so nothing more.
+fn handle_wsa_lookup_service_next(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSA_E_NO_MORE)
+}
+
+/// `WSALookupServiceEnd`: closing is always accepted.
+fn handle_wsa_lookup_service_end(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish(&mut *ctx.engine, 0)
 }
 
 fn handle_wsa_close_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
