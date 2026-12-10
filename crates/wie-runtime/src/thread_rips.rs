@@ -275,9 +275,14 @@ mod tests {
             current_directory: r"C:\spin".to_owned(),
             command_line: "spin.exe".to_owned(),
         };
-        let state =
-            crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-                .expect("winapi state");
+        let state = crate::memory::default_winapi_state(
+            &DEFAULT_LAYOUT,
+            Arc::new(Vec::new()),
+            &process,
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            0,
+        )
+        .expect("winapi state");
         (engine, state)
     }
 
