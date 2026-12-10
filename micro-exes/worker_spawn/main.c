@@ -21,11 +21,22 @@
 /* Set by the worker: the child's observed exit code, or a failure sentinel. */
 static volatile LONG g_child_exit_code = -1;
 
+/* Set by main: the pid a worker thread must also report. Each guest thread
+ * reads `GetCurrentProcessId` from its own TEB (`gs:[0x40]`), so a worker whose
+ * TEB carried a different value would answer another process's pid. */
+static volatile LONG g_main_pid = 0;
+
 static DWORD WINAPI spawn_worker(LPVOID param) {
     PROCESS_INFORMATION pi;
     STARTUPINFOW si;
     DWORD exit_code = 0;
     (void)param;
+
+    if ((LONG)GetCurrentProcessId() != g_main_pid) {
+        printf("worker_spawn: worker pid %lu != main pid %ld\n",
+               (unsigned long)GetCurrentProcessId(), (long)g_main_pid);
+        return 15;
+    }
 
     ZeroMemory(&pi, sizeof(pi));
     ZeroMemory(&si, sizeof(si));
@@ -80,6 +91,7 @@ int main(void) {
     DWORD wait_result;
     DWORD thread_code = 0;
 
+    g_main_pid = (LONG)GetCurrentProcessId();
     thread = CreateThread(NULL, 0, spawn_worker, NULL, 0, &tid);
     if (thread == NULL || thread == INVALID_HANDLE_VALUE) {
         printf("worker_spawn: CreateThread failed: %u\n", (unsigned)GetLastError());

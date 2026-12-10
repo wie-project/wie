@@ -234,6 +234,8 @@ run_suite() {
   EXTRA_ARGS=(
     "cli_args.exe:-n 3 -m hi"
     "mbwc_lasterror.exe:"
+    # Exits with the code its worker passed to TerminateProcess(self, 7).
+    "terminate_self.exe:--expect-code 7"
   )
 
   extra_args_for() {
@@ -525,6 +527,22 @@ run_suite() {
       from_table="$(extra_args_for "${ONLY_EXE}.exe")"
       [[ -n "$from_table" ]] && read -r -a args <<<"$from_table"
     fi
+    # The CreateProcess pair needs the same bottle the `all` sweep builds: the
+    # child at drive_c's root, because the spawn path is a compile-time
+    # `C:\child_proc.exe`. Without it the guest fails with ERROR_FILE_NOT_FOUND
+    # and the identity assertions never run.
+    if [[ "${ONLY_EXE}" == "spawn_child" || "${ONLY_EXE}" == "worker_spawn" ]]; then
+      make -C "$ROOT/micro-exes" child_proc >/dev/null
+      local spawn_root
+      spawn_root="$(mktemp -d)"
+      mkdir -p "$spawn_root/drive_c"
+      cp "$OUT/child_proc.exe" "$spawn_root/drive_c/child_proc.exe"
+      run_one "$target" --root "$spawn_root" "${args[@]+"${args[@]}"}"
+      local spawn_rc=$?
+      rm -rf "$spawn_root"
+      return "$spawn_rc"
+    fi
+
     # Same --app-dir staging the `all` sweep gives dll_* (they load their
     # sibling *_funcs.dll by bare name).
     if [[ "${ONLY_EXE}" == dll_* ]]; then
