@@ -1385,9 +1385,28 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             guard.present().drain_pending_publishes();
                         }
                         guard.flush_console();
+                        // The same one-line context the unhandled-exception arm
+                        // carries: a process that ends itself through this call
+                        // names its reason in the API that answered just before,
+                        // and the caller RIP names the code that asked for it.
+                        let recent = crate::api_ring::snapshot(core.soft_apis());
+                        let caller_rip = core
+                            .engine()
+                            .read_rsp()
+                            .ok()
+                            .and_then(|rsp| {
+                                let mut slot = [0_u8; 8];
+                                core.engine()
+                                    .mem_read(rsp, &mut slot)
+                                    .ok()
+                                    .map(|()| u64::from_le_bytes(slot))
+                            })
+                            .unwrap_or(0);
                         tracing::warn!(
                             code = format_args!("{code:#x}"),
                             thread = guard.active_tid(),
+                            caller_rip = format_args!("{caller_rip:#x}"),
+                            last_apis = %recent.join(" <- "),
                             "TerminateProcess ends the process"
                         );
                         Ok(Step::Stop(EntryTraceTermination::ExitProcess { code }))

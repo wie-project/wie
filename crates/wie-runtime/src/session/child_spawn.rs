@@ -74,12 +74,22 @@ pub(crate) fn spawn_child_process(
     } = request;
 
     // Snapshot the parent's volume roots while the state lock is held so the
-    // child sees the same C:\ / D:\ mapping.
-    let (bottle_root, drive_d_root) = {
+    // child sees the same C:\ / D:\ mapping, and its idle policy so the child
+    // waits where the parent waits.
+    let (bottle_root, drive_d_root, idle_policy) = {
         let winapi_state = &mut *guard;
         (
             winapi_state.volumes().bottle_root.clone(),
             winapi_state.volumes().drive_d_root.clone(),
+            // The child inherits the parent's idle policy. It is a property of
+            // the RUN (does an empty message queue mean "this guest is done"),
+            // not of the process: a GUI or `--persistent` parent yields on an
+            // idle queue because its children — Chromium's GPU, utility and
+            // renderer processes — all sit in message loops, and a synthesized
+            // `WM_QUIT` is a command to shut down a process that expected to
+            // wait. Only a parent that itself runs under `ExitOnIdle` (the
+            // trace paths and the regression tests) hands that policy down.
+            winapi_state.window_state().message_queue_idle_policy,
         )
     };
     drop(guard);
@@ -105,13 +115,17 @@ pub(crate) fn spawn_child_process(
     // answers, so a child whose PE cannot be loaded still fails the spawn, as
     // it did when the build ran inline.
     let (built, built_report) = std::sync::mpsc::channel::<Result<(), String>>();
+    // The command line is what tells a multi-process guest's children apart:
+    // Chromium's `--type=…` is the only thing that says which child this is,
+    // and every other child log line is unmatchable without it.
+    let child_args = guest_args.join(" ");
     let spawned = std::thread::Builder::new()
         .name(format!("wie-child-{pid}"))
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let mut child = match crate::RuntimeSession::new_with_options(
                 &host_path,
-                wie_winapi::port::MessageQueueIdlePolicy::ExitOnIdle,
+                idle_policy,
                 crate::DEFAULT_LAYOUT,
                 crate::SessionOptions {
                     bottle_root,
@@ -140,11 +154,14 @@ pub(crate) fn spawn_child_process(
             // One line per guest child saying which backend it got: a child that
             // joins the parent's VM (`vm`) or had to fall back to the
             // interpreter (`iced`), which is the difference between milliseconds
-            // and seconds of boot.
+            // and seconds of boot. The command line rides along because a
+            // multi-process guest is unreadable without it: Chromium's
+            // `--type=…` is the only thing that says which child this is.
             tracing::info!(
                 target: "wiegui",
                 pid,
                 backend = %child.cpu_backend(),
+                args = %child_args,
                 "child guest process started"
             );
             built.send(Ok(())).ok();
