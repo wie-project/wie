@@ -126,8 +126,12 @@ fn is_known_handle(state: &mut crate::WinApiState, handle: u64) -> bool {
     ) {
         return true;
     }
-    let ipc = state.ipc();
-    if ipc.is_pipe_handle(handle) || ipc.section(handle).is_some() {
+    if state.ipc().is_pipe_handle(handle) || state.ipc().section(handle).is_some() {
+        return true;
+    }
+    // Named pipes, completion ports, threadpool objects and jobs live in the
+    // OS-floor tables, not the kernel object table.
+    if crate::kernel32::os_floor::is_guest_handle(state, handle) {
         return true;
     }
     state.file_io.open_files.contains_key(&handle)
@@ -154,6 +158,15 @@ pub fn handle_set_handle_information(ctx: &mut HandlerContext<'_>) -> Result<Win
     let state = &mut *ctx.state;
     if !is_known_handle(state, handle) {
         state.process.last_error = ERROR_INVALID_HANDLE;
+        // A caller that marks its pipe inheritable treats this failure as
+        // fatal (Chromium's sandbox broker CHECKs the error), so name the
+        // handle the session does not know rather than reporting a silent 0.
+        tracing::warn!(
+            handle,
+            mask,
+            flags,
+            "SetHandleInformation: handle is not open in this session"
+        );
         return ret_u64(engine, 0, "SetHandleInformation");
     }
     if (mask & HANDLE_FLAG_INHERIT) != 0 {
@@ -437,6 +450,13 @@ pub fn handle_open_semaphore_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 /// the `INVALID_HANDLE_VALUE` file handle that means "pagefile-backed"): a
 /// named section is registry-backed, not a snapshot of a file, so it takes the
 /// IPC path instead of `KernelObject::FileMapping`.
+///
+/// A pagefile-backed section with **no** name is the third shape, and it is
+/// not the file path's business either: it is a private anonymous allocation
+/// whose only handle is the return value (Chromium creates its shared-memory
+/// regions and its `FieldTrialAllocator` this way on every startup, and treats
+/// a NULL return as fatal). It joins no registry, so it needs no name — the
+/// process handle table *is* its namespace.
 pub(crate) fn create_named_section_mapping(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
@@ -449,16 +469,36 @@ pub(crate) fn create_named_section_mapping(
     let request = (size_high << 32) | (size_low & 0xffff_ffff);
     let state = &mut *ctx.state;
     let Some(name) = name.filter(|name| !name.is_empty()) else {
-        state.process.last_error = ERROR_INVALID_PARAMETER;
-        return ret_u64(engine, 0, "CreateFileMapping");
+        if request == 0 {
+            // A pagefile-backed section has no file to take a size from.
+            state.process.last_error = ERROR_INVALID_PARAMETER;
+            tracing::warn!("CreateFileMappingW: zero-size anonymous section refused");
+            return ret_u64(engine, 0, "CreateFileMapping");
+        }
+        if request > crate::ipc::MAX_SECTION_BYTES {
+            state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
+            tracing::warn!(size = request, "CreateFileMappingW: section too large");
+            return ret_u64(engine, 0, "CreateFileMapping");
+        }
+        let section = std::sync::Arc::new(crate::ipc::SharedSection::new(String::new(), request));
+        let handle = state.ipc().open_section(section);
+        state.process.last_error = 0;
+        tracing::debug!(
+            handle,
+            size = request,
+            "CreateFileMappingW anonymous pagefile section"
+        );
+        return ret_u64(engine, handle, "CreateFileMapping");
     };
     if request == 0 {
         // A pagefile-backed section has no file to take a size from.
         state.process.last_error = ERROR_INVALID_PARAMETER;
+        tracing::warn!(%name, "CreateFileMappingW: zero-size section refused");
         return ret_u64(engine, 0, "CreateFileMapping");
     }
     if request > crate::ipc::MAX_SECTION_BYTES {
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
+        tracing::warn!(%name, size = request, "CreateFileMappingW: section too large");
         return ret_u64(engine, 0, "CreateFileMapping");
     }
     let (section, already_existed) = crate::ipc::create_named_section(&name, request);
@@ -749,17 +789,29 @@ pub struct InheritedSpawnState {
 
 impl InheritedSpawnState {
     /// Collect `bInheritHandles` objects and the `STARTUPINFO` overrides.
+    ///
+    /// `handle_list` is a `STARTUPINFOEXW` list's `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`,
+    /// which narrows inheritance from "every inheritable handle" to exactly the
+    /// handles named there (Microsoft Learn, `UpdateProcThreadAttribute`). It is
+    /// applied as a filter rather than as an addition, so a listed handle that
+    /// is not inheritable — or not in this process at all — is dropped, which is
+    /// the documented failure mode of the list rather than a spawn failure.
     pub fn collect(
         state: &mut crate::WinApiState,
         engine: &mut dyn wie_cpu::CpuEngine,
         inherit_handles: bool,
         startup_info_va: u64,
+        handle_list: Option<&[u64]>,
     ) -> Result<Self> {
         if !inherit_handles {
             return Ok(Self::default());
         }
+        let mut handles = inherited_handles(state);
+        if let Some(listed) = handle_list {
+            handles.retain(|handle| listed.contains(&handle.handle()));
+        }
         Ok(Self {
-            handles: inherited_handles(state),
+            handles,
             std_handles: startup_info_std_handles(engine, startup_info_va)?,
         })
     }

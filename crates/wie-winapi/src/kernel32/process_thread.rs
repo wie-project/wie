@@ -1,11 +1,11 @@
 use super::{
     CREATE_SUSPENDED, Context, DEFAULT_MT_MAX_THREADS, DEFAULT_WORKER_STACK, ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
-    FAKE_CURRENT_PROCESS_ID, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
-    PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET, WORKER_STACK_REGION_BASE,
-    WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, allocate_fake_heap_block,
-    checked_address, low_u32, read_guest_utf16_lossy, write_guest_u16, write_guest_u32,
-    write_guest_u64,
+    EXTENDED_STARTUPINFO_PRESENT, FAKE_CURRENT_PROCESS_ID, FIXED_SYSTEM_FILETIME, HandlerContext,
+    MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET,
+    WORKER_STACK_REGION_BASE, WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState,
+    allocate_fake_heap_block, checked_address, low_u32, read_guest_utf16_lossy,
+    startup_info_handle_list, write_guest_u16, write_guest_u32, write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
@@ -166,6 +166,22 @@ pub fn handle_get_current_processor_number(
 ) -> Result<WinApiHandlerResult> {
     ctx.finish(0)
 }
+/// Handles `KERNEL32.dll!GetActiveProcessorCount` / `GetMaximumProcessorCount`.
+///
+/// One processor in group 0, matching the `dwNumberOfProcessors = 1` topology
+/// `GetSystemInfo` reports; `ALL_PROCESSOR_GROUPS` (0xFFFF) counts the same
+/// one, and any other group does not exist (0).
+pub fn handle_get_processor_count(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let group = ctx.engine.read_rcx()? & 0xFFFF;
+    ctx.finish(u64::from(group == 0 || group == 0xFFFF))
+}
+/// Handles `KERNEL32.dll!GetActiveProcessorGroupCount` /
+/// `GetMaximumProcessorGroupCount`: a single processor group.
+pub fn handle_get_processor_group_count(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
+}
 /// Handles `KERNEL32.dll!FlushProcessWriteBuffers`.
 ///
 /// Guest memory is shared host memory, so there is no write buffer to flush and
@@ -246,6 +262,22 @@ pub fn handle_set_process_affinity_mask(
     let _mask = engine.read_rdx()?;
     ret_bool_true(engine, "SetProcessAffinityMask")
 }
+/// Handles `KERNEL32.dll!SetProcessShutdownParameters`.
+///
+/// The level and flags only order this process against the rest of the machine
+/// during a system shutdown. WIE has no system shutdown sequence, so there is
+/// nothing to order and the call succeeds for every pair. Chromium calls it once
+/// per process during startup, and an unsupported answer ends the session
+/// before its first window.
+pub fn handle_set_process_shutdown_parameters(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _level = engine.read_rcx()?;
+    let _flags = engine.read_rdx()?;
+    ret_bool_true(engine, "SetProcessShutdownParameters")
+}
+
 /// `IMAGE_FILE_MACHINE_UNKNOWN` — "this process is not WOW64". `IsWow64Process2`
 /// reports it for `wProcessMachine` on a native 64-bit process.
 const IMAGE_FILE_MACHINE_UNKNOWN: u16 = 0;
@@ -934,7 +966,7 @@ fn finish_cmd_cls(
 /// - **Re-entry** (the engine re-executes the fake API): take the pending
 ///   record, write `PROCESS_INFORMATION`, and return TRUE.
 #[allow(clippy::too_many_arguments)]
-fn create_process(
+pub(crate) fn create_process(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
     app_name_va: u64,
@@ -944,12 +976,16 @@ fn create_process(
     api_name: &str,
     inherit_handles: bool,
     startup_info_va: u64,
+    inherit_handle_list: Option<Vec<u64>>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
+    // This call's write-back slot is per-thread: a peer worker thread may be
+    // in the middle of its own spawn, and its pending record is not ours.
+    let caller_tid = state.active_tid();
 
     // Re-entry: the runtime answered the spawn; hand the result to the guest.
-    if let Some(pending) = state.window_state().pending_child_process_spawn.take() {
+    if let Some(pending) = state.window_state().take_child_spawn(caller_tid) {
         return match pending.result {
             Some(result) => {
                 if pending.process_information_va != 0 {
@@ -1043,13 +1079,15 @@ fn create_process(
         engine,
         inherit_handles,
         startup_info_va,
+        inherit_handle_list.as_deref(),
     )?;
 
     if !state
         .window_state()
-        .begin_child_spawn(process_information_va)
+        .begin_child_spawn(caller_tid, process_information_va)
     {
-        // A spawn is already pending without a re-entry — cannot overlap.
+        // A spawn is already pending on THIS thread without a re-entry —
+        // cannot overlap.
         state.process.last_error = ERROR_INVALID_PARAMETER;
         return ctx.finish(0);
     }
@@ -1075,9 +1113,11 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // @0x48, lpProcessInformation @0x50. Attributes/flags/current-directory
     // semantics are accepted and ignored (documented emulator scope).
     let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
+    let creation_flags = arg(engine, 5).unwrap_or(0);
     let environment_va = arg(engine, 6)?;
     let startup_info_va = arg(engine, 8).unwrap_or(0);
     let process_information_va = arg(engine, 9)?;
+    let inherit_handle_list = extended_startup_handle_list(engine, creation_flags, startup_info_va);
     create_process(
         ctx,
         true,
@@ -1088,6 +1128,7 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         "CreateProcessW",
         inherit_handles,
         startup_info_va,
+        inherit_handle_list,
     )
 }
 
@@ -1099,9 +1140,11 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let _proc_attrs = engine.read_r8()?;
     let _thread_attrs = engine.read_r9()?;
     let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
+    let creation_flags = arg(engine, 5).unwrap_or(0);
     let environment_va = arg(engine, 6)?;
     let startup_info_va = arg(engine, 8).unwrap_or(0);
     let process_information_va = arg(engine, 9)?;
+    let inherit_handle_list = extended_startup_handle_list(engine, creation_flags, startup_info_va);
     create_process(
         ctx,
         false,
@@ -1112,6 +1155,7 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         "CreateProcessA",
         inherit_handles,
         startup_info_va,
+        inherit_handle_list,
     )
 }
 
@@ -1136,6 +1180,24 @@ pub fn handle_get_exit_code_process(ctx: &mut HandlerContext<'_>) -> Result<WinA
     }
     state.process.last_error = 0;
     ctx.finish(1)
+}
+
+/// The handle list a `STARTUPINFOEXW` restricts inheritance to.
+///
+/// Only `EXTENDED_STARTUPINFO_PRESENT` makes `lpStartupInfo` a `STARTUPINFOEXW`;
+/// without the flag the same pointer is a plain `STARTUPINFOW` and the eight
+/// bytes past it belong to whatever the caller put there, so the flag has to be
+/// tested before the pointer is trusted. `None` means "no restriction" —
+/// `bInheritHandles` then has its ordinary, unfiltered meaning.
+fn extended_startup_handle_list(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    creation_flags: u64,
+    startup_info_va: u64,
+) -> Option<Vec<u64>> {
+    if creation_flags & EXTENDED_STARTUPINFO_PRESENT == 0 {
+        return None;
+    }
+    startup_info_handle_list(engine, startup_info_va)
 }
 
 /// Handles `KERNEL32.dll!OpenProcess` — look up a child pid and return its
@@ -1174,7 +1236,10 @@ fn thread_object_for_handle(
     handle: u64,
 ) -> Option<std::sync::Arc<crate::sync_obj::ThreadObject>> {
     if handle == u64::MAX - 1 {
-        return state.kernel.sync.thread_by_tid(state.kernel.threads.current_tid());
+        return state
+            .kernel
+            .sync
+            .thread_by_tid(state.kernel.threads.current_tid());
     }
     state.kernel.sync.thread_by_handle(handle)
 }
@@ -1304,7 +1369,9 @@ mod tests {
         assert_eq!(got.return_value, THREAD_DESCRIPTION_S_OK);
 
         let mut pointer = [0_u8; 8];
-        engine.mem_read(OUT, &mut pointer).expect("read out pointer");
+        engine
+            .mem_read(OUT, &mut pointer)
+            .expect("read out pointer");
         let block = u64::from_le_bytes(pointer);
         assert_ne!(block, 0, "the description is a heap block, not NULL");
         assert_eq!(
@@ -1331,7 +1398,9 @@ mod tests {
         ))
         .expect("GetThreadDescription after clear");
         assert_eq!(got.return_value, THREAD_DESCRIPTION_S_OK);
-        engine.mem_read(OUT, &mut pointer).expect("read out pointer");
+        engine
+            .mem_read(OUT, &mut pointer)
+            .expect("read out pointer");
         assert_eq!(
             read_guest_utf16_lossy(&mut engine, u64::from_le_bytes(pointer), 8)
                 .expect("read cleared description"),
@@ -1349,6 +1418,4 @@ mod tests {
         .expect("GetThreadDescription on a bad handle");
         assert_eq!(missing.return_value, THREAD_DESCRIPTION_E_HANDLE);
     }
-
-
 }
