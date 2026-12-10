@@ -1262,11 +1262,12 @@ impl WinApiState {
     /// guest's threads rather than whatever the ACTIVE thread happens to hold:
     /// `active` is a single slot every thread's scheduler loop writes, and a
     /// projection that read only it would make the pointer flicker as
-    /// scheduling moved between threads while one of them had hidden it.
+    /// scheduling moved between threads while one of them had hidden it. The
+    /// running thread is *out* of `by_tid` while it runs, so the union has to go
+    /// through `any_thread` — walking the table alone silently dropped it.
     #[must_use]
     pub fn cursor_hidden(&self) -> bool {
-        let threads = &self.kernel.threads;
-        threads.active.cursor_hidden() || threads.by_tid.values().any(GuestThread::cursor_hidden)
+        self.kernel.threads.any_thread(GuestThread::cursor_hidden)
     }
 
     /// Read the host-pushed mouse-button mask (Win32 `MK_*` bits: `MK_LBUTTON`

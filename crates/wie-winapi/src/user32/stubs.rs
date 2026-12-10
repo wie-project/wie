@@ -610,7 +610,7 @@ pub fn handle_post_thread_message_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let message = u32::try_from(message_raw & u64::from(u32::MAX))
         .context("PostThreadMessageW message does not fit u32")?;
     let tid = u32::try_from(thread_id).unwrap_or(0);
-    if !state.kernel.threads.by_tid.contains_key(&tid) {
+    if !state.kernel.threads.contains_tid(tid) {
         state.process.last_error = 1_857; // ERROR_INVALID_THREAD_ID
         return ctx.finish(0);
     }

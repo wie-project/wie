@@ -25,10 +25,22 @@ use ahash::HashMapExt;
 ///
 /// Matches the historical constant used by `GetCurrentThreadId` stubs and
 /// micro-tests that only require a non-zero TID.
+///
+/// Even on purpose: a guest `SRWLOCK` word holds an exclusive owner as its bare
+/// TID and spends bit 0 on [`crate::sync_obj::SRW_SHARED_BIT`], so an **odd**
+/// owner would read back as a shared hold. Every TID this module hands out is
+/// therefore even (see [`FIRST_WORKER_TID`] and [`ThreadState::alloc_worker`]).
 pub const PRIMARY_THREAD_ID: u32 = 0x5678;
 
 /// First guest TID allocated for workers (`CreateThread`).
-pub const FIRST_WORKER_TID: u32 = 0x5679;
+///
+/// Even because `0x5678 + 1` would collide with [`crate::sync_obj::
+/// SRW_SHARED_BIT`] in the low bit of an `SRWLOCK` owner word: `0x5679` reads
+/// back as "shared, 0x2B3C readers", so a worker holding a lock exclusively was
+/// indistinguishable from readers — the corruption that pairing this constant
+/// with [`ThreadState::alloc_worker`]'s `+2` stride fixes. TIDs are never
+/// required to be dense or Windows-shaped by a guest, only distinct and non-zero.
+pub const FIRST_WORKER_TID: u32 = 0x567A;
 
 thread_local! {
     /// Guest TID of the thread that *this host thread* is currently running.
@@ -148,13 +160,66 @@ impl ThreadState {
         self.active.tid
     }
 
+    /// Whether `tid` names a live guest thread.
+    ///
+    /// Both halves are required: `activate` **moves** the running thread out of
+    /// [`Self::by_tid`], so a reader that consults the table alone reports the
+    /// thread that is executing right now — the one a caller is most likely to
+    /// ask about (`PostThreadMessage(tid, …)` from inside that thread) — as
+    /// unknown.
+    #[must_use]
+    pub fn contains_tid(&self, tid: u32) -> bool {
+        self.active.tid == tid || self.by_tid.contains_key(&tid)
+    }
+
+    /// Number of live guest threads, the running one included.
+    ///
+    /// [`Self::by_tid`] holds every thread that is *not* running, so its length
+    /// undercounts by one — except after [`Self::save_active`], which spills a
+    /// copy of the running thread into the table without taking it out of
+    /// `active`. Both shapes are counted once.
+    #[must_use]
+    pub fn total_threads(&self) -> usize {
+        self.by_tid.len() + usize::from(!self.by_tid.contains_key(&self.active.tid))
+    }
+
+    /// Whether the running thread or any parked thread satisfies `predicate`.
+    ///
+    /// The projection readers that ask about *all* threads (the cursor state
+    /// that composes across the process) must ask this rather than walk
+    /// [`Self::by_tid`], which never holds the running thread.
+    #[must_use]
+    pub fn any_thread(&self, predicate: impl Fn(&GuestThread) -> bool) -> bool {
+        predicate(&self.active) || self.by_tid.values().any(predicate)
+    }
+
+    /// Drop the body of a finished guest thread; returns whether one was found.
+    ///
+    /// A thread harvested right after it returned can still own the `active`
+    /// slot, where a bare `by_tid.remove` would silently leave its state behind.
+    /// The slot is reset to an empty body of the same identity instead of being
+    /// removed — every reader may fall back to `active`.
+    pub fn remove_tid(&mut self, tid: u32) -> bool {
+        let from_table = self.by_tid.remove(&tid).is_some();
+        if self.active.tid == tid {
+            self.active = GuestThread::with_tid(tid);
+            return true;
+        }
+        from_table
+    }
+
     /// Allocate a new worker TID and register an empty [`GuestThread`].
+    ///
+    /// The stride is **two**: see [`FIRST_WORKER_TID`] for why every guest TID
+    /// must be even. Wrapping back to `FIRST_WORKER_TID` before the top of the
+    /// range keeps the stride from overflowing into an odd (or zero) TID.
     pub fn alloc_worker(&mut self) -> u32 {
         let tid = self.next_tid;
-        self.next_tid = self.next_tid.saturating_add(1);
-        if self.next_tid == 0 {
-            self.next_tid = FIRST_WORKER_TID;
-        }
+        self.next_tid = self
+            .next_tid
+            .checked_add(2)
+            .filter(|next| *next <= u32::MAX - 2)
+            .unwrap_or(FIRST_WORKER_TID);
         let mut guest_thread = GuestThread::with_tid(tid);
         let need = usize::try_from(self.tls_index_count).unwrap_or(0);
         if guest_thread.tls_values.len() < need {
@@ -278,7 +343,9 @@ impl GuestThread {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::as_conversions)]
 mod tests {
-    use super::{PRIMARY_THREAD_ID, ThreadState, bind_current_tid, unbind_current_tid};
+    use super::{
+        FIRST_WORKER_TID, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, unbind_current_tid,
+    };
 
     /// The regression this guards: `WinApiState` (and therefore
     /// [`ThreadState`]) is shared by every guest thread's host thread, and the
@@ -420,5 +487,93 @@ mod tests {
         state.activate(primary);
         state.activate(worker_b);
         assert_eq!(state.active.last_error, 0xDD);
+    }
+
+    /// Every guest TID this module hands out is even.
+    ///
+    /// `SRWLOCK` spends bit 0 of its owner word on "held shared", so an odd TID
+    /// would be read back as a reader count — worker 1's exclusive hold then
+    /// looked shared to every peer. Pinned here because the invariant lives in
+    /// the allocator, not in the lock code.
+    #[test]
+    fn every_allocated_tid_is_even() {
+        assert_eq!(
+            PRIMARY_THREAD_ID % 2,
+            0,
+            "the primary TID must be even for the SRW owner word"
+        );
+        let mut state = ThreadState::primary();
+        let mut seen = Vec::new();
+        for _ in 0..512 {
+            let tid = state.alloc_worker();
+            assert_eq!(tid % 2, 0, "worker TID {tid:#x} must be even");
+            seen.push(tid);
+        }
+        assert_eq!(
+            seen[0], 0x567A,
+            "worker 1 is the first even TID past 0x5678"
+        );
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 512, "allocated TIDs are distinct");
+
+        // The stride wraps back to the first worker instead of overflowing into
+        // an odd TID (or zero).
+        state.next_tid = u32::MAX - 3;
+        assert_eq!(state.alloc_worker(), u32::MAX - 3);
+        assert_eq!(state.next_tid, FIRST_WORKER_TID);
+    }
+
+    /// The table alone is the wrong answer to "is this thread alive": the
+    /// running thread is *moved out* of `by_tid` while it runs.
+    ///
+    /// The regression this guards: `PostThreadMessageW` rejected a TID it could
+    /// not find in `by_tid` (`ERROR_INVALID_THREAD_ID`) and the `CreateThread`
+    /// worker cap sized itself from the same length, so the thread making the
+    /// call — always the one missing from the table — was reported as unknown
+    /// and uncounted.
+    #[test]
+    fn readers_account_for_the_running_thread_that_by_tid_holds_out() {
+        let mut state = ThreadState::primary();
+        let primary = state.active.tid;
+        let worker = state.alloc_worker();
+
+        assert!(
+            state.contains_tid(primary),
+            "the running thread is a thread"
+        );
+        assert!(state.contains_tid(worker), "a parked worker is a thread");
+        assert!(!state.contains_tid(0xDEAD), "an unknown TID is not one");
+        assert_eq!(state.total_threads(), 2, "primary + one worker");
+
+        // The running thread leaves the table but must stay known and counted.
+        state.activate(worker);
+        assert!(
+            !state.by_tid.contains_key(&worker),
+            "activation moves the running thread out of the table"
+        );
+        assert!(state.contains_tid(worker), "but it is still a live thread");
+        assert_eq!(state.total_threads(), 2, "and is still counted");
+
+        // `save_active` spills a copy without removing the slot: still two.
+        state.save_active();
+        assert_eq!(
+            state.total_threads(),
+            2,
+            "a spilled copy of the running thread is not a second thread"
+        );
+
+        // A finished thread is dropped from whichever half holds it.
+        assert!(state.remove_tid(primary), "parked primary is dropped");
+        assert!(!state.contains_tid(primary));
+        assert_eq!(state.total_threads(), 1);
+        assert!(
+            state.remove_tid(worker),
+            "a finished thread that still owns `active` is dropped too"
+        );
+        assert!(
+            state.active.tid == worker && state.active.tls_values.is_empty(),
+            "the slot keeps its identity but none of the finished thread's state"
+        );
     }
 }
