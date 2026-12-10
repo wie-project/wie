@@ -265,11 +265,53 @@ run_suite() {
         # embeds the compile-time path C:\child_proc.exe); parent waits and
         # checks exit 42. worker_spawn issues the spawn from a CreateThread
         # worker instead of the primary thread.
+        #
+        # The child must also come up on the target backend. Only ONE
+        # Hypervisor.framework VM exists per process, so a guest child shares
+        # its parent's; a child that instead fell back to the iced interpreter
+        # is what makes a Chromium GPU process take seconds to boot, and the
+        # guest-level assertions cannot see the difference. `child_spawn` logs
+        # the backend it gave each child, so this is where that is gated.
         SPAWN_ROOT="$(mktemp -d)"
         mkdir -p "$SPAWN_ROOT/drive_c"
         cp "$OUT/child_proc.exe" "$SPAWN_ROOT/drive_c/child_proc.exe"
-        run_bottle_n2 "$exe" "$SPAWN_ROOT" </dev/null
+        spawn_log="$(mktemp)"
+        echo "--- run ${exe##*/} --root $SPAWN_ROOT ---"
+        # `|| spawn_rc=$?` because the sweep runs under `set -e`.
+        spawn_rc=0
+        RUST_LOG="${RUST_LOG:+$RUST_LOG,}wiegui=info" \
+          "$CLI" run "$exe" --root "$SPAWN_ROOT" </dev/null >"$spawn_log" 2>&1 \
+          || spawn_rc=$?
+        cat "$spawn_log"
         rm -rf "$SPAWN_ROOT"
+        if [[ "$spawn_rc" -ne 0 ]]; then
+          rm -f "$spawn_log"
+          return "$spawn_rc"
+        fi
+        want_backend="vm"
+        [[ "${WIE_CPU:-vm}" == "iced" ]] && want_backend="iced"
+        # `tracing_subscriber` colours its field names even into a pipe, so
+        # strip the SGR escapes before matching.
+        plain="$(sed -e $'s/\x1b\\[[0-9;]*m//g' "$spawn_log")"
+        child_line="$(grep 'child guest process started' <<<"$plain" || true)"
+        if [[ -z "$child_line" ]]; then
+          echo "FAIL: no 'child guest process started' log line — the child spawn" \
+            "never happened (or RUST_LOG lost the wiegui=info directive)" >&2
+          rm -f "$spawn_log"
+          return 1
+        fi
+        if ! grep -q "backend=$want_backend" <<<"$child_line"; then
+          echo "FAIL: the guest child did not run on the $want_backend backend:" >&2
+          echo "  $child_line" >&2
+          if [[ "$want_backend" == "vm" ]]; then
+            echo "  (one VM per process — WIE_CPU=vm but the child could not" \
+              "join the parent's session; check the hypervisor entitlement and" \
+              "the shared-VM span allocator)" >&2
+          fi
+          rm -f "$spawn_log"
+          return 1
+        fi
+        rm -f "$spawn_log"
         ;;
       modules.exe)
         # Requires guest identity C:\App\modules.exe: stage into a temp
