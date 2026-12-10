@@ -1934,6 +1934,13 @@ impl CpuEngine for VmCpu {
         Ok(self.rip)
     }
 
+    /// The guest instruction the slice cut, from the parked host `pc`; the
+    /// `rip` [`Self::read_rip`] answers with is the unit entry either way.
+    fn parked_rip(&mut self) -> Option<u64> {
+        let (_, pc, _) = self.slice?;
+        self.origin(pc)
+    }
+
     fn write_rip(&mut self, value: u64) -> Result<(), CpuError> {
         self.rip = value;
         Ok(())

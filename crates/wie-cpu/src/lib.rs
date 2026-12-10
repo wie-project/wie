@@ -528,6 +528,19 @@ pub trait CpuEngine: Send {
     /// Register/stack failure.
     fn return_from_win64_api(&mut self, rax: u64) -> Result<u64, CpuError>;
 
+    /// The guest `rip` a preemption slice cut the vCPU on, when the backend
+    /// parked a partially-executed unit for its next leg.
+    ///
+    /// [`Self::read_rip`] answers with the *unit entry* the backend was
+    /// executing, which names a function but not the instruction: a slice cuts a
+    /// translation wherever the timer fires, and the parked host `pc` is the only
+    /// record of where. A diagnostic reader (the `WIE_RUNTIME_PROFILE`
+    /// `thread_rips:` block) is the only caller, so the default is `None` and a
+    /// backend that cannot say does not guess.
+    fn parked_rip(&mut self) -> Option<u64> {
+        None
+    }
+
     /// # Errors
     fn read_rip(&mut self) -> Result<u64, CpuError>;
     /// # Errors
@@ -705,6 +718,9 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
     fn return_from_win64_api(&mut self, rax: u64) -> Result<u64, CpuError> {
         (**self).return_from_win64_api(rax)
+    }
+    fn parked_rip(&mut self) -> Option<u64> {
+        (**self).parked_rip()
     }
     fn read_rip(&mut self) -> Result<u64, CpuError> {
         (**self).read_rip()
