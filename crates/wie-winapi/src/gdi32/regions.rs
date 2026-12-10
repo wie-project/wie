@@ -170,6 +170,16 @@ fn insert_region(table: &mut RegionTable, region: RegionData) -> u64 {
     handle
 }
 
+/// True when `handle` names a live region — what `GetObjectType` answers
+/// `OBJ_REGION` for.
+#[must_use]
+pub(crate) fn is_region(handle: u64) -> bool {
+    lock_regions()
+        .regions
+        .iter()
+        .any(|(existing, _)| *existing == handle)
+}
+
 /// Handles `GDI32.dll!CreateRectRgn` — a region holding one rect.
 pub fn handle_create_rect_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
