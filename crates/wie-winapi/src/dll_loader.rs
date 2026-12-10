@@ -402,6 +402,15 @@ pub(crate) fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
     if normalized_name.starts_with("api-ms-win-shcore-") {
         return Some("shcore.dll");
     }
+    // The power API set is `powrprof.dll` on Windows. WIE serves its two
+    // exports host-side on `ntdll` (they are `NtPowerInformation` in different
+    // clothes), so the set has to answer with the module those handlers are
+    // keyed on: the aliased name is what `GetProcAddress` resolves against, and
+    // a set that cannot be loaded at all is fatal to a delay-load rather than a
+    // missing function.
+    if normalized_name.starts_with("api-ms-win-power-base-") {
+        return Some("ntdll.dll");
+    }
     if normalized_name.starts_with("api-ms-win-shell-") {
         return Some("shell32.dll");
     }

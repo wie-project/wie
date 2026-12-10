@@ -69,6 +69,14 @@ const MAX_USER_MODE_ADDRESS: u64 = 0x0000_7fff_ffff_ffff;
 const PBI_SIZE: u64 = 48;
 /// Byte width of `SYSTEM_BASIC_INFORMATION` (x64).
 const SBI_SIZE: u64 = 56;
+/// `SectionBasicInformation` — the one `SECTION_INFORMATION_CLASS` WIE fills.
+const SECTION_BASIC_INFORMATION_CLASS: u64 = 0;
+/// Byte width of `SECTION_BASIC_INFORMATION` (x64).
+const SECTION_BASIC_SIZE: usize = 24;
+/// `SEC_COMMIT` — the section's pages are committed (pagefile-backed).
+const SEC_COMMIT: u32 = 0x0800_0000;
+/// `SEC_FILE` — the section is backed by a file rather than the pagefile.
+const SEC_FILE: u32 = 0x0080_0000;
 
 /// Every `ntdll.dll` export this module dispatches. Census oracle for
 /// `is_export`; must stay in sync with the match arms in [`dispatch_ntdll`]
@@ -78,6 +86,7 @@ const SBI_SIZE: u64 = 56;
 /// `census_tests`) and the ntdll oracle test consume THIS list rather than
 /// keeping a hand-copied twin that silently drifts.
 pub(crate) const NTDL_EXPORTS: &[&str] = &[
+    "callntpowerinformation",
     "ldraddrefdll",
     "ldrfindresourcedirectory_u",
     "ldrgetdllhandle",
@@ -107,6 +116,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "ntqueryinformationthread",
     "ntqueryobject",
     "ntqueryperformancecounter",
+    "ntquerysection",
     "ntquerysysteminformation",
     "ntquerysystemtime",
     "ntqueryvolumeinformationfile",
@@ -114,6 +124,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "ntreadfile",
     "ntsetinformationfile",
     "ntwritefile",
+    "powerdetermineplatformroleex",
     "rtlallocateheap",
     "rtlarebitsclear",
     "rtlarebitsset",
@@ -254,6 +265,13 @@ pub fn dispatch_ntdll(
         // handler has the same semantics, `STATUS_NOT_IMPLEMENTED` otherwise.
         "ntreadfile" => Ok(Some(nt_io::handle_nt_read_file(ctx)?)),
         "ntwritefile" => Ok(Some(nt_io::handle_nt_write_file(ctx)?)),
+        // The two `powrprof` exports `api-ms-win-power-base-l1-1-0.dll`
+        // publishes. Chromium delay-loads that set during startup (a platform
+        // role, then the power levels), so both have to answer.
+        "callntpowerinformation" => Ok(Some(power::handle_call_nt_power_information(ctx)?)),
+        "powerdetermineplatformroleex" => {
+            Ok(Some(power::handle_power_determine_platform_role_ex(ctx)?))
+        }
         "ntqueryinformationfile" => Ok(Some(nt_io::handle_nt_query_information_file(ctx)?)),
         "ntfscontrolfile" => Ok(Some(nt_io::handle_nt_fs_control_file(ctx)?)),
         "ntdeviceiocontrolfile" => Ok(Some(nt_io::handle_nt_device_io_control_file(ctx)?)),
@@ -265,6 +283,7 @@ pub fn dispatch_ntdll(
         "ntcanceliofileex" => Ok(Some(nt_io::handle_nt_cancel_io_file_ex(ctx)?)),
         "ntqueryinformationthread" => Ok(Some(nt_io::handle_nt_query_information_thread(ctx)?)),
         "ntqueryobject" => Ok(Some(nt_io::handle_nt_query_object(ctx)?)),
+        "ntquerysection" => Ok(Some(handle_nt_query_section(ctx)?)),
         // The CRT / string / time helpers the Wine PE DLLs import.
         "rtlntstatustodoserror" => Ok(Some(rtl::handle_rtl_nt_status_to_dos_error(ctx)?)),
         "rtlinitializebitmap" => Ok(Some(rtl::handle_rtl_initialize_bit_map(ctx)?)),
@@ -339,6 +358,8 @@ fn handle_nt_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
         let _ = crate::guest_io_host::unregister_open_file(engine, state, handle).ok();
         state.file_io.open_files.remove(&handle);
         state.file_io.cached_streams.remove(&handle);
+        // The NT directory cursor belongs to the handle, like its bytes.
+        state.file_io.dir_scans.remove(&handle);
         if let Some(path) = close_path {
             let _ = crate::kernel32::file_io::finish_delete_file(state, &path);
         }
@@ -358,6 +379,68 @@ fn handle_nt_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     };
 
     ctx.finish(status)
+}
+
+/// Handles `NtQuerySection` — `SectionBasicInformation` (class 0); other
+/// classes → `STATUS_INVALID_INFO_CLASS`.
+///
+/// Chromium resolves this through `GetProcAddress` while it sizes a shared
+/// buffer (a Mojo `SharedBuffer`/`PlatformSharedMemoryRegion`), so a missing
+/// export is not a graceful degradation: the cached function pointer stays
+/// NULL and the first call to it jumps to address 0. The answer Chromium
+/// needs is `Size` — the section's byte length — plus the attribute word, and
+/// WIE's section objects already carry the length the guest asked for
+/// (`CreateFileMappingW`), whether the section is registry-named, anonymous
+/// pagefile-backed or a snapshot of an open file.
+fn handle_nt_query_section(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let handle = engine.read_rcx()?;
+    let info_class = engine.read_rdx()? & u64::from(u32::MAX);
+    let info_va = engine.read_r8()?;
+    let info_len = usize::try_from(engine.read_r9()?).unwrap_or(usize::MAX);
+    let return_len_va = arg(engine, 4)?;
+
+    let Some((size, attributes)) = section_facts(ctx.state, handle) else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    if info_class != SECTION_BASIC_INFORMATION_CLASS {
+        return ctx.finish(STATUS_INVALID_INFO_CLASS);
+    }
+    // `SECTION_BASIC_INFORMATION` (x64): `BaseAddress` `PVOID` at 0 — WIE maps
+    // every view through an arena of its own, so a section has no user base
+    // address to report and 0 is what a not-yet-mapped section reports on
+    // Windows too — `SectionAttributes` `ULONG` at 8, `Size` at 16.
+    let mut dest = [0_u8; SECTION_BASIC_SIZE];
+    dest[8..12].copy_from_slice(&attributes.to_le_bytes());
+    dest[16..24].copy_from_slice(&size.to_le_bytes());
+    if return_len_va != 0 {
+        write_guest_u64(engine, return_len_va, SECTION_BASIC_SIZE as u64)?;
+    }
+    if info_va == 0 || info_len < SECTION_BASIC_SIZE {
+        return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
+    }
+    engine
+        .mem_write(info_va, &dest)
+        .context("failed to write SECTION_BASIC_INFORMATION")?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `(size, SectionAttributes)` of the section `handle` names, if it names one.
+///
+/// Two tables hold sections: the IPC registry's shared sections (named and
+/// anonymous pagefile-backed) and the kernel object table's file mappings. The
+/// attribute word distinguishes them the way Windows does — `SEC_FILE` for a
+/// file-backed section, `SEC_COMMIT` (pagefile-backed) otherwise.
+fn section_facts(state: &mut crate::WinApiState, handle: u64) -> Option<(u64, u32)> {
+    if let Some(section) = crate::kernel32::ipc::section_for_handle(state, handle) {
+        return Some((section.size(), SEC_COMMIT));
+    }
+    match state.kernel.sync.object(handle)? {
+        crate::sync_obj::KernelObject::FileMapping(mapping) => {
+            Some((mapping.size, SEC_COMMIT | SEC_FILE))
+        }
+        _ => None,
+    }
 }
 
 /// Handles `NtQueryInformationProcess` — minimal: `ProcessBasicInformation`
