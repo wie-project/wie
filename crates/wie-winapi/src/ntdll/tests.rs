@@ -64,8 +64,15 @@ fn every_reported_export_dispatches() {
             test_environment_with_process_heap(),
             &mut state,
         );
-        let result = dispatch_ntdll(&mut ctx, name)
-            .unwrap_or_else(|e| panic!("{name} dispatch errored: {e}"));
+        let result = match dispatch_ntdll(&mut ctx, name) {
+            Ok(result) => result,
+            // A control signal is a successful dispatch: the handler matched
+            // and asked the runtime to act. `NtTerminateProcess` is the case
+            // here — a NULL handle means the current process (Wine's own
+            // contract), so the all-zero register set asks to terminate it.
+            Err(error) if error.downcast_ref::<crate::WinApiControlSignal>().is_some() => continue,
+            Err(e) => panic!("{name} dispatch errored: {e}"),
+        };
         assert!(result.is_some(), "{name} must be dispatched");
     }
 }

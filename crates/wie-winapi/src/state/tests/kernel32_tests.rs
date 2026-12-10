@@ -913,12 +913,45 @@ fn test_assign_process_to_job_object() {
     );
 }
 
+/// `TerminateProcess(GetCurrentProcess(), code)` never returns: it is a
+/// control signal, not a return value.
+///
+/// Returning was the bug: Chromium's
+/// `Process::TerminateCurrentProcessImmediately` follows the call with an
+/// `int3` backstop, so a deliberate exit surfaced as
+/// `[FAULT] exc=0x80000003` plus an unhandled-exception log and the parent
+/// read a GPU-process crash instead of the exit code it was given.
 #[test]
-fn test_terminate_process() {
+fn test_terminate_process_of_the_current_process_never_returns() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     state.kernel.sync.process_dying = false;
-    write_regs(&mut engine, 0x8000_0001, 0, 0, 0, STACK_TOP);
+    write_regs(&mut engine, u64::MAX, 7, 0, 0, STACK_TOP);
+    let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+    let error = kernel32::handle_terminate_process(&mut ctx)
+        .expect_err("terminating the current process has no return path");
+    let signal = error
+        .downcast_ref::<crate::WinApiControlSignal>()
+        .expect("the exit travels as a control signal the session settles");
+    match signal {
+        crate::WinApiControlSignal::TerminateProcess { code } => assert_eq!(*code, 7),
+        other => panic!("expected TerminateProcess, got {other:?}"),
+    }
+}
+
+/// The other half: a handle to a CHILD process ends that child for the parent's
+/// purposes — the kernel object finishes with the code, so `GetExitCodeProcess`
+/// and `WaitForSingleObject` report it — and the call returns TRUE.
+#[test]
+fn test_terminate_process_of_a_child_reports_its_code_to_the_parent() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let (handle, child) = state.kernel.sync.register_process(0x1235);
+    assert!(
+        !child.is_finished(),
+        "a freshly spawned child is still running"
+    );
+    write_regs(&mut engine, handle, 3, 0, 0, STACK_TOP);
     assert_return_value!(
         kernel32::handle_terminate_process(&mut HandlerContext::new(
             &mut engine,
@@ -927,7 +960,114 @@ fn test_terminate_process() {
         )),
         1
     );
-    assert!(state.kernel.sync.process_dying);
+    assert!(child.is_finished(), "the waitable object must signal");
+    assert_eq!(
+        child.exit_code.load(std::sync::atomic::Ordering::Acquire),
+        3,
+        "the parent must see the code it asked for, not STILL_ACTIVE"
+    );
+}
+
+/// A handle that names nothing fails the call instead of killing the process.
+#[test]
+fn test_terminate_process_rejects_an_unknown_handle() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    state.kernel.sync.process_dying = false;
+    write_regs(&mut engine, 0x8000_0001, 7, 0, 0, STACK_TOP);
+    assert_return_value!(
+        kernel32::handle_terminate_process(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+    assert!(
+        !state.kernel.sync.process_dying,
+        "a bad handle must not end the process"
+    );
+}
+
+/// `GetThreadTimes` answers from the thread object: a creation time in the
+/// recent past, no exit time while the thread runs, and CPU time that is the
+/// lifetime approximation (kernel 0, user = elapsed).
+///
+/// Chromium's `base::ThreadTicks::Now()` calls this on the thread it is
+/// measuring, and the unimplemented call used to kill the worker outright.
+#[test]
+fn test_get_thread_times_reports_the_thread_lifetime() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let (handle, _thread) = state
+        .kernel
+        .sync
+        .register_thread(PRIMARY_THREAD_ID, wie_cpu::ThreadContext::default());
+    const CREATION_VA: u64 = 0x2000;
+    const EXIT_VA: u64 = 0x2010;
+    const KERNEL_VA: u64 = 0x2020;
+    const USER_VA: u64 = 0x2030;
+    write_regs(
+        &mut engine,
+        handle,
+        CREATION_VA,
+        EXIT_VA,
+        KERNEL_VA,
+        STACK_TOP,
+    );
+    engine
+        .mem_write(STACK_TOP + 0x28, &USER_VA.to_le_bytes())
+        .expect("write lpUserTime argument");
+    assert_return_value!(
+        kernel32::handle_get_thread_times(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+
+    let read = |engine: &mut wie_cpu::IcedCpu, va: u64| {
+        let mut bytes = [0_u8; 8];
+        engine.mem_read(va, &mut bytes).expect("read FILETIME");
+        u64::from_le_bytes(bytes)
+    };
+    let creation = read(&mut engine, CREATION_VA);
+    let exit = read(&mut engine, EXIT_VA);
+    let kernel = read(&mut engine, KERNEL_VA);
+    let user = read(&mut engine, USER_VA);
+    let now = crate::kernel32::clock::system_time_filetime();
+    assert_eq!(exit, 0, "a running thread has no exit time");
+    assert_eq!(kernel, 0, "host CPU time is not attributable to the thread");
+    assert!(creation != 0, "a real creation time, not zero");
+    assert!(
+        creation <= now && now - creation < 10_000_000,
+        "creation time must be within the last second: creation={creation} now={now}"
+    );
+    assert!(
+        now.saturating_sub(creation) <= user + 1_000_000,
+        "creation time and elapsed time come from the same reading: creation={creation} user={user}"
+    );
+}
+
+/// A thread handle that names nothing fails the call, like
+/// `GetExitCodeThread` on the same handle.
+#[test]
+fn test_get_thread_times_rejects_an_unknown_handle() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    write_regs(&mut engine, 0x8000_0001, 0x2000, 0x2010, 0x2020, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x28, &0x2030_u64.to_le_bytes())
+        .expect("write lpUserTime argument");
+    assert_return_value!(
+        kernel32::handle_get_thread_times(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
 }
 
 /// The stop request the process exit raises is the *same* signal the runtime
