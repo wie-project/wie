@@ -428,6 +428,16 @@ pub(crate) fn take_host_stop() -> bool {
     HOST_STOP.swap(false, Ordering::Acquire)
 }
 
+/// Whether a profiling Ctrl+C or a host stop is pending, without consuming it.
+///
+/// For host parks that never return to the pump's per-iteration check (an
+/// infinite `WaitForSingleObject`): they leave the park on this, and the pump
+/// then takes the request at its usual boundary.
+pub(crate) fn session_stop_pending() -> bool {
+    HOST_STOP.load(Ordering::Acquire)
+        || (profile_sigint_armed() && CTRLC_PENDING.load(Ordering::Acquire))
+}
+
 /// Request the same stop a Ctrl+C produces, for a **host-initiated** end of
 /// the run (`--screenshot-on-frame` reaching its frame).
 ///
