@@ -125,6 +125,8 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             cached_streams: HashMap::new(),
         },
         process: ProcessState {
+            process_id: wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            parent_process_id: 0,
             last_error: 0,
             common_controls_v6: false,
             next_registry_key_handle: crate::RegistryKeyHandle::from(0),
