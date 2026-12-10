@@ -14,9 +14,9 @@ LDFLAGS  := -nostdlib -Wl,--subsystem,console -Wl,--entry,entry
 # Ordinary CRT-linked apps (independent-style): full toolchain defaults.
 CRT_CFLAGS := -O2
 
-.PHONY: all clean heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup
+.PHONY: all clean heap_alloc process_ids heap_core heap_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup
 
-all: heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup
+all: heap_alloc process_ids heap_core heap_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -24,6 +24,7 @@ $(OUT):
 heap_alloc: $(OUT)/heap_alloc.exe
 process_ids: $(OUT)/process_ids.exe
 heap_core: $(OUT)/heap_core.exe
+heap_stress: $(OUT)/heap_stress.exe
 write_file: $(OUT)/write_file.exe
 read_file: $(OUT)/read_file.exe
 modules: $(OUT)/modules.exe
@@ -90,6 +91,14 @@ $(OUT)/process_ids.exe: process_ids/main.c | $(OUT)
 	@echo "built $@"
 
 $(OUT)/heap_core.exe: heap_core/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# HEAP (heap_stress): 8 threads, interleaved HeapAlloc/HeapFree of mixed sizes,
+# cross-thread frees through a CRITICAL_SECTION mailbox, full-block pattern
+# verification (double hand-out / write-after-free) and a per-thread cache flush
+# at thread exit.
+$(OUT)/heap_stress.exe: heap_stress/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
 
