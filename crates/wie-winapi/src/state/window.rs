@@ -328,6 +328,13 @@ pub struct WindowState {
     /// write-back slot (the first-arriving spawn would otherwise make the
     /// second fail closed).
     pub(crate) pending_child_process_spawn: ahash::HashMap<u32, PendingChildProcessSpawn>,
+    /// In-flight cross-process `DuplicateHandle` calls, keyed by the guest TID
+    /// of the calling thread. See [`PendingCrossDuplicate`].
+    ///
+    /// Per-thread for the same reason the spawn slot is: two guest threads may
+    /// duplicate at once, and the first-arriving result would otherwise be
+    /// handed to the second call.
+    pub(crate) pending_cross_duplicate: ahash::HashMap<u32, PendingCrossDuplicate>,
 }
 
 impl WindowState {
@@ -407,6 +414,52 @@ impl WindowState {
             dw_process_id,
             dw_thread_id,
         });
+        true
+    }
+
+    /// Record the write-back slot for an in-flight cross-process
+    /// `DuplicateHandle` on `tid`.
+    ///
+    /// Called by the handler on its first entry (state lock held) before it
+    /// returns [`WinApiControlSignal::CrossProcessDuplicateRequested`]; returns
+    /// false when a cross-process duplicate is already pending on this thread,
+    /// in which case the handler fails closed instead of overwriting a slot the
+    /// re-entry is about to read.
+    #[must_use]
+    pub fn begin_cross_duplicate(&mut self, tid: u32, target_handle_va: u64) -> bool {
+        if self.pending_cross_duplicate.contains_key(&tid) {
+            return false;
+        }
+        self.pending_cross_duplicate.insert(
+            tid,
+            PendingCrossDuplicate {
+                target_handle_va,
+                result: None,
+            },
+        );
+        true
+    }
+
+    /// Take the pending cross-process duplicate of `tid`, if any (the
+    /// handler's re-entry).
+    #[must_use]
+    pub(crate) fn take_cross_duplicate(&mut self, tid: u32) -> Option<PendingCrossDuplicate> {
+        self.pending_cross_duplicate.remove(&tid)
+    }
+
+    /// Record the runtime's outcome for the re-entering `DuplicateHandle`
+    /// handler on `tid`. Returns false when no duplication is pending for that
+    /// thread.
+    ///
+    /// Primitive signature (`u64` handle / `u32` error) for the same reason
+    /// [`Self::set_child_spawn_result`] has one: the runtime names it without
+    /// naming the pending-record types.
+    #[must_use]
+    pub fn set_cross_duplicate_result(&mut self, tid: u32, result: Result<u64, u32>) -> bool {
+        let Some(pending) = self.pending_cross_duplicate.get_mut(&tid) else {
+            return false;
+        };
+        pending.result = Some(result);
         true
     }
 
@@ -526,6 +579,7 @@ impl Default for WindowState {
             accel_tables: Vec::new(),
             resource_menus: Vec::new(),
             pending_child_process_spawn: ahash::HashMap::new(),
+            pending_cross_duplicate: ahash::HashMap::new(),
         }
     }
 }
@@ -1028,6 +1082,27 @@ pub(crate) struct ChildProcessSpawnResult {
     pub(crate) dw_thread_id: u32,
 }
 
+/// One in-flight cross-process `DuplicateHandle`.
+///
+/// The handler cannot do the copy itself: it runs with this session's
+/// `WinApiState` lock held, and the source or target handle table lives behind
+/// ANOTHER session's lock, so taking it here would be two session locks held at
+/// once — the shape that deadlocks when a parent and a child duplicate into each
+/// other. So the handler records this slot and returns
+/// [`WinApiControlSignal::CrossProcessDuplicateRequested`]; the runtime drops
+/// the caller's lock, takes each session's lock on its own, and stores the
+/// outcome here. The engine then re-executes the fake API, the handler
+/// re-enters, takes the slot, and writes `*lpTargetHandle` / the last error.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingCrossDuplicate {
+    /// Guest VA of the caller's `LPHANDLE` out-parameter.
+    pub(crate) target_handle_va: u64,
+    /// `Ok(handle)` in the TARGET session's table, or the Win32 error the
+    /// duplication failed with. `None` = the runtime never answered (a racing
+    /// teardown must not hang the guest — the handler fails closed).
+    pub(crate) result: Option<Result<u64, u32>>,
+}
+
 /// Non-error control signal emitted by a WinAPI handler.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum WinApiControlSignal {
@@ -1201,6 +1276,37 @@ pub enum WinApiControlSignal {
         /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError` when
         /// `STARTF_USESTDHANDLES` was requested — the child's std handles.
         std_handles: Option<[u64; 3]>,
+    },
+
+    /// `DuplicateHandle` names a source or target process that is not the
+    /// caller.
+    ///
+    /// The copy itself is two steps on two different session locks
+    /// ([`crate::xproc::describe`] under the source's, [`crate::xproc::insert`]
+    /// under the target's), and the handler runs with this session's lock
+    /// already held — so it cannot take either one. The runtime drops the lock,
+    /// does the two steps (never holding two session locks at once), stores the
+    /// result through [`WindowState::set_cross_duplicate_result`], and the
+    /// handler's re-entry writes `*lpTargetHandle` or the error.
+    ///
+    /// `source_pid` / `target_pid` are `None` for the calling process itself,
+    /// which is what lets the runtime resolve a session without knowing its
+    /// own pid.
+    #[error("cross-process handle duplicate requested")]
+    CrossProcessDuplicateRequested {
+        /// Source process pid, `None` when the source is the calling process.
+        source_pid: Option<u32>,
+        /// The handle to copy, valid in the SOURCE process's table.
+        source_handle: u64,
+        /// Target process pid, `None` when the target is the calling process.
+        target_pid: Option<u32>,
+        /// `dwDesiredAccess`; `0` means "same access as the source".
+        desired_access: u32,
+        /// `bInheritHandle` — marks the copy `HANDLE_FLAG_INHERIT`.
+        inherit: bool,
+        /// `DUPLICATE_CLOSE_SOURCE` — close the source handle afterwards (even
+        /// when the copy failed, as Windows does).
+        close_source: bool,
     },
 }
 

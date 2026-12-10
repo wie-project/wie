@@ -154,6 +154,10 @@ pub mod winspool;
 pub mod winrt;
 pub mod wpcap;
 pub mod ws2_32;
+// Cross-process `DuplicateHandle`: an object described without the handle table
+// that holds it, so a second session can insert it (see the module docs for the
+// kinds that can cross and the ones that refuse).
+pub mod xproc;
 pub use bottle::{bottle_root_from_env, drive_d_from_env, guest_path_to_host};
 pub use exception::{RuntimeFunction, lookup_function_entry};
 pub use sync_obj::{
