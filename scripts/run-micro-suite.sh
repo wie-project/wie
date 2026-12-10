@@ -173,7 +173,7 @@ run_suite() {
   local -a build_targets
   case "$CATEGORY" in
     console_tests) build_targets=("out/console_cells.exe") ;;
-    pthread_tests) build_targets=("out/pt_basic.exe" "out/pt_cond.exe") ;;
+    pthread_tests) build_targets=("out/pt_basic.exe" "out/pt_cond.exe" "out/iocp_park.exe") ;;
     exe)
       # The file rule if the Makefile has one, else the phony alias
       # (e.g. `exe gl_quad` -> out/gl_quad.exe, `exe dir_watch` -> phony).
@@ -501,6 +501,7 @@ run_suite() {
   if [[ "$CATEGORY" == "pthread_tests" ]]; then
     run_one "$OUT/pt_basic.exe"
     run_one "$OUT/pt_cond.exe"
+    run_one "$OUT/iocp_park.exe"
   fi
 
   if [[ "$CATEGORY" == "cpp_exes" ]]; then
