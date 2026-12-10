@@ -205,6 +205,7 @@ impl Mirror {
     /// only answer it has is that there is nothing there — which one walk of the
     /// page map for the whole span says first, for every page of a freed heap.
     fn apply(&mut self, vm: &mut Vm, mem: &GuestMemory, pages: Vec<u64>) -> Result<(), String> {
+        let pages = ordered(pages);
         let mut span: Option<(u64, u64)> = None;
         for &at in &pages {
             span = Some(match span {
@@ -350,12 +351,24 @@ fn committed(live: &[(u64, u64)], at: u64) -> bool {
     pos > 0 && at < live[pos - 1].1
 }
 
+/// `pages` in address order, one entry each.
+///
+/// [`partition`] coalesces adjacent dead pages into one run, so the order it is
+/// handed decides how many runs come out: a span assembled from two ordered
+/// pieces — [`Mirror::map`]'s `gone` then its `wanted` — runs backwards at the
+/// seam, and every page a run names costs a descriptor-table walk.
+fn ordered(mut pages: Vec<u64>) -> Vec<u64> {
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
 /// Split `pages` into the ones a committed run covers and the runs no run
 /// covers, half-open. A run is what stage 1 is cleared a block at a time for, so
 /// the pages have to reach [`Mirror::demap`] as runs and not one at a time.
 ///
-/// Callers hand pages over in map order, so the dead pages of a freed span
-/// arrive adjacent and come out as one run.
+/// `pages` must be what [`ordered`] returns: the pages of a freed span only
+/// arrive adjacent once they are in address order.
 fn partition(pages: &[u64], live: &[(u64, u64)]) -> (Vec<u64>, Vec<(u64, u64)>) {
     let mut mapped: Vec<u64> = Vec::with_capacity(pages.len());
     let mut dead: Vec<(u64, u64)> = Vec::new();
@@ -416,6 +429,34 @@ mod tests {
 
         // Nothing at all is the common case for a protect on a fresh range.
         assert_eq!(partition(&[], &live()), (Vec::new(), Vec::new()));
+    }
+
+    /// A span that arrives out of address order — `map` hands over its `gone`
+    /// pages and then its `wanted` ones — must still leave the dead pages as
+    /// runs: `partition` only coalesces adjacent arrivals, and one run per page
+    /// is one `demap` per page, which is the cost a freed heap pays for.
+    #[test]
+    fn a_span_is_ordered_before_it_is_partitioned() {
+        let gone = [0x5000, 0x9000];
+        let wanted = [0x3000, 0x6000];
+        let mut pages = gone.to_vec();
+        pages.extend(wanted);
+
+        let (mapped, dead) = partition(&ordered(pages.clone()), &live());
+        assert_eq!(mapped, [0x3000]);
+        assert_eq!(dead, [(0x5000, 0x7000), (0x9000, 0xa000)]);
+
+        // In the order they were assembled, the same pages break the run at the
+        // seam: `0x6000` is no longer the page after `0x9000`.
+        let (_, uncoalesced) = partition(&pages, &live());
+        assert_eq!(
+            uncoalesced,
+            [(0x5000, 0x6000), (0x9000, 0xa000), (0x6000, 0x7000)],
+            "three runs where there are two"
+        );
+
+        // A page named twice is visited once.
+        assert_eq!(ordered(vec![0x2000, 0x1000, 0x2000]), [0x1000, 0x2000]);
     }
 
     /// The binary search over the committed runs has to be exact at both ends:

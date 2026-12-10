@@ -810,10 +810,14 @@ impl ArenaSet {
     ///
     /// Best-effort, like the guest-page loop it replaces: an unmapped gap is
     /// skipped, because the software state already says Reserved and the host
-    /// never had bytes there. One `write_bytes` per contiguous arena run, under
-    /// one guard: the old form re-took the arena lock and copied 4 KiB at a time,
-    /// so a 512 MiB `MEM_DECOMMIT` paid 131 072 lock round-trips to produce one
+    /// never had bytes there. One call per contiguous arena run, under one
+    /// guard: the old form re-took the arena lock and copied 4 KiB at a time, so
+    /// a 512 MiB `MEM_DECOMMIT` paid 131 072 lock round-trips to produce one
     /// memset per arena.
+    ///
+    /// A page nobody wrote is left alone — see [`zero_span`]. That is the
+    /// difference between a decommit of untouched memory costing a syscall per
+    /// host page and costing a write per page that was actually in core.
     fn zero_run(&mut self, address: u64, end: u64) {
         if end <= address {
             return;
@@ -842,7 +846,7 @@ impl ArenaSet {
             // mapping, and the exclusive guard keeps a concurrent `munmap` (which
             // needs the same guard) out for the whole write.
             unsafe {
-                std::ptr::write_bytes(arena.host().add(offset), 0, len);
+                zero_span(arena.host().add(offset), len);
             }
         }
     }
@@ -912,6 +916,102 @@ impl ArenaSet {
             }
         }
     }
+}
+/// Zero `[ptr, ptr + len)` without touching pages that are still untouched
+/// demand-zero memory.
+///
+/// `MEM_DECOMMIT` is overwhelmingly a guest giving back pages it never wrote, so
+/// a plain `write_bytes` faults every one of them in and dirties it — exactly the
+/// memory the decommit exists to get rid of. A 512 MiB commit then costs half a
+/// gigabyte of first-touch faults to write zeros over bytes that already read as
+/// zero. `mincore` names the host pages resident in core, and only those are
+/// written: a page that is not in core reads as zero without being touched, so
+/// the guest sees the same bytes either way, and `hv_vm_map` never sees a change.
+///
+/// The head and tail of the span are written only when the host page holding
+/// them is resident, for the same reason — its absent bytes are zero too, and
+/// faulting the page in for them is what the skip is for. If `mincore` fails,
+/// the whole span is written instead: a stale byte in a resident page is worse
+/// than a fault in a clean one.
+///
+/// # Safety
+/// `[ptr, ptr + len)` must lie inside one live mapping the caller holds
+/// exclusively.
+unsafe fn zero_span(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let page = crate::mem::alloc::host_page_size();
+        let start = ptr.addr();
+        let end = start.saturating_add(len);
+        // The host pages the span touches, whole: `first` is at or before
+        // `start` and never before the caller's mapping, because a mapping is
+        // host-page aligned.
+        let first = start & !(page - 1);
+        let last = end.saturating_add(page - 1) & !(page - 1);
+        // SAFETY: `first` is at or before `start` and no earlier than the
+        // mapping's own base, which is host-page aligned.
+        let base = unsafe { ptr.sub(start - first) };
+        // SAFETY: `base` is the host-page-aligned start of the pages `[base,
+        // base + (last - first))`, all inside the caller's mapping.
+        let Some(resident) = (unsafe { resident_pages(base, last - first) }) else {
+            // SAFETY: the caller's mapping covers the span.
+            unsafe { std::ptr::write_bytes(ptr, 0, len) };
+            return;
+        };
+        for (index, &flags) in resident.iter().enumerate() {
+            if flags & 1 == 0 {
+                continue;
+            }
+            let from = first.saturating_add(index.saturating_mul(page)).max(start);
+            let to = first
+                .saturating_add((index + 1).saturating_mul(page))
+                .min(end);
+            if to > from {
+                // SAFETY: this host page is inside the caller's mapping.
+                unsafe { std::ptr::write_bytes(ptr.add(from - start), 0, to - from) };
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: the caller's mapping covers the span.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    }
+}
+
+/// One byte per host page of `[base, base + len)`, low bit set when the kernel
+/// reports the page resident in core. `None` when it would not say.
+///
+/// # Safety
+/// `base` must be host-page aligned and `[base, base + len)` mapped.
+#[cfg(unix)]
+unsafe fn resident_pages(base: *mut u8, len: usize) -> Option<Vec<u8>> {
+    let pages = len.checked_div(crate::mem::alloc::host_page_size())?;
+    if pages == 0 {
+        return Some(Vec::new());
+    }
+    let mut vec = vec![0_u8; pages];
+    // SAFETY: the range is mapped and page-aligned, and `vec` has one byte per
+    // page of it, which is what `mincore` writes.
+    let queried = unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            // Darwin declares the vector `*mut c_char` where Linux has `c_uchar`.
+            libc::mincore(
+                base.cast::<libc::c_void>().cast_const(),
+                len,
+                vec.as_mut_ptr().cast::<libc::c_char>(),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            libc::mincore(base.cast::<libc::c_void>(), len, vec.as_mut_ptr())
+        }
+    };
+    (queried == 0).then_some(vec)
 }
 
 /// True when every host frame of `[address, end)` already carries `prot`.
@@ -986,6 +1086,97 @@ mod tests {
         // Bytes outside the range keep their content.
         set.read(0x60_0000, &mut buf).expect("read before range");
         assert_eq!(buf, [0xAB_u8; 16], "bytes outside the range are untouched");
+    }
+
+    /// Which host pages of the arena starting at `va` the kernel reports
+    /// resident: the same question `zero_span` asks, so a test can say that a
+    /// page was never faulted in.
+    fn resident_pages(set: &ArenaSet, va: u64, size: usize) -> Vec<bool> {
+        let base = set.arena_host_base_for_va(va).expect("arena host base");
+        let ptr = std::ptr::with_exposed_provenance::<u8>(usize::try_from(base).expect("host base"));
+        let ps = usize::try_from(test_host_page_size()).expect("ps");
+        let mut vec = vec![0_u8; size / ps];
+        #[allow(clippy::as_conversions)]
+        let queried = unsafe {
+            #[cfg(target_os = "macos")]
+            {
+                libc::mincore(
+                    ptr.cast::<libc::c_void>(),
+                    size,
+                    vec.as_mut_ptr().cast::<libc::c_char>(),
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                libc::mincore(ptr.cast::<libc::c_void>(), size, vec.as_mut_ptr())
+            }
+        };
+        assert_eq!(queried, 0, "mincore");
+        vec.iter().map(|flags| flags & 1 == 1).collect()
+    }
+
+    /// A decommit of memory the guest never wrote must not fault it in: an
+    /// absent page already reads as zero, so writing it is how a freed heap
+    /// turns into a first-touch fault per host page.
+    #[test]
+    fn decommitting_leaves_untouched_pages_out_of_core() {
+        let mut set = ArenaSet::new();
+        let ps = usize::try_from(test_host_page_size()).expect("ps");
+        let size = 4 * ps;
+        let (addr, end) = check_map_args(0x80_0000, size).expect("args");
+        set.map_range(addr, end, size, 7).expect("map");
+        // The first host page and the last are written; the two between them
+        // never are.
+        set.write(addr, &[0xCD; 8]).expect("dirty head");
+        let tail = addr + u64::try_from(3 * ps).expect("offset");
+        set.write(tail, &[0xCD; 8]).expect("dirty tail");
+        let before = resident_pages(&set, addr, size);
+        assert_eq!(before, [true, false, false, true], "only the two written pages are in core");
+
+        set.zero_run(addr, end);
+
+        // Before any read: reading an untouched page maps it, which is exactly
+        // what the skip is there to avoid and would hide here.
+        assert_eq!(
+            resident_pages(&set, addr, size),
+            before,
+            "the untouched pages were never faulted in"
+        );
+        let mut buf = [0_u8; 8];
+        for probe in [addr, tail] {
+            set.read(probe, &mut buf).expect("read resident page");
+            assert_eq!(buf, [0_u8; 8], "a resident page is zeroed");
+        }
+        let untouched = addr + u64::try_from(ps).expect("offset");
+        set.read(untouched, &mut buf).expect("read untouched page");
+        assert_eq!(buf, [0_u8; 8], "an untouched page reads as zero");
+    }
+
+    /// A decommit that starts and ends inside a host page still zeroes exactly
+    /// the bytes it names, and nothing on either side of them.
+    #[test]
+    fn decommitting_zeroes_partial_host_page_edges() {
+        let mut set = ArenaSet::new();
+        let ps = usize::try_from(test_host_page_size()).expect("ps");
+        let size = 2 * ps;
+        let (addr, end) = check_map_args(0x90_0000, size).expect("args");
+        set.map_range(addr, end, size, 7).expect("map");
+        set.write(addr, &vec![0xAB; size]).expect("dirty both pages");
+
+        // Deliberately NOT host-page aligned at either end.
+        let start = addr + 0x123;
+        let stop = addr + u64::try_from(ps + 0x456).expect("stop");
+        set.zero_run(start, stop);
+
+        let mut buf = [0_u8; 1];
+        for probe in [start, addr + 0x1000, stop - 1] {
+            set.read(probe, &mut buf).expect("read inside");
+            assert_eq!(buf, [0], "{probe:#x} is inside the range");
+        }
+        for probe in [start - 1, stop] {
+            set.read(probe, &mut buf).expect("read outside");
+            assert_eq!(buf, [0xAB], "{probe:#x} is outside the range");
+        }
     }
 
     /// An exact remap reuses the existing arena (no second mapping, data kept).

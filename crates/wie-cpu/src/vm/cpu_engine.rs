@@ -560,6 +560,11 @@ impl VmCpu {
     /// Drop the translations of guest addresses in `[addr, addr + len)`, so the
     /// next execution of them reads the bytes the guest now has.
     ///
+    /// The range names the bytes that changed, and every unit holding one of
+    /// them goes whole (see [`CodeMap::drop_translations`]): the rest of a unit
+    /// is the same body of words, compiled from the bytes it shares. Each of
+    /// those addresses loses its published lookup slot with its map entry.
+    ///
     /// The words they occupy are *not* recycled: the cache is a bump allocator
     /// and only [`Self::evict`] rewinds it, which is what keeps the shadow
     /// return stack valid across this — its pairs name host addresses of live
@@ -585,13 +590,15 @@ impl VmCpu {
         self.publish_invalidation(CodeDrop::Ranges(vec![(addr, end)]));
     }
 
-    /// Take the translations of `[addr, end)` out of this engine's maps, and
-    /// their published lookup slots with them.
+    /// Take the units holding `[addr, end)` out of this engine's maps, and every
+    /// published lookup slot of theirs with them.
     ///
     /// A published slot is how an indirect branch reaches a translation
     /// without this engine's map being consulted, so it goes with the map
     /// entry — the same reasoning as `recycle`, and `u64::MAX` is the empty
-    /// tag `reset_table` writes.
+    /// tag `reset_table` writes. The drop reports every address it took,
+    /// including the ones outside `[addr, end)` that shared a unit: their slots
+    /// are how the stale words used to be reached.
     fn drop_guest_range(&mut self, addr: u64, end: u64) -> Vec<u64> {
         // A surviving unit may hold a direct `b`/`bl` into `[addr, end)`; the
         // map points each of those at a trampoline for the address, so the
