@@ -3,6 +3,8 @@
 //! pages.
 //!
 //! - [`hv`] is the machine: VM, vCPU, vectors, stage-1 tables, registers.
+//! - [`space`] is the one VM a process gets, and the guest-physical span each
+//!   guest session occupies inside it (a child process shares the parent's).
 //! - [`Mirror`] is what makes [`crate::GuestMemory`] the memory authority,
 //!   by projecting its pages into stage 1 with their real protections.
 //! - [`VmCpu`] is the [`crate::CpuEngine`] over both: translated code runs in
@@ -21,6 +23,8 @@ pub mod hv;
 pub mod mirror;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod report;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod space;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use cpu_engine::VmCpu;
@@ -30,6 +34,13 @@ pub use hot::{HotUnits, LegEnd, Legs};
 pub use hv::{Exit, Registers, Vm, VmShared};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use mirror::Mirror;
+/// Whether the process has a Hypervisor.framework VM at all — what the backend
+/// report wants to know when one *session* could not attach.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[must_use]
+pub fn machine_opened() -> bool {
+    space::machine_opened()
+}
 
 /// One [`VmCpu`] engine's boundary counters, the shape the `WIE_VM_STATS`
 /// exit printout renders. [`crate::CpuEngine::vm_stats`] hands these to the
