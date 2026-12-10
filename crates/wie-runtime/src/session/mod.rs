@@ -1,6 +1,7 @@
 //! Persistent `RuntimeSession`: guest setup, yield/resume, and API hook loop.
 
 mod callback;
+pub(crate) mod child_spawn;
 mod init;
 mod menu;
 mod profile;
@@ -569,6 +570,7 @@ pub(crate) fn fault_capture(
     state: &wie_winapi::port::WinApiState,
     tid: u32,
     access: &wie_cpu::InvalidMemoryAccess,
+    soft_apis: &crate::hooks::SoftApiTable,
 ) {
     let rip = engine.read_rip().unwrap_or(0);
     let rsp = engine.read_rsp().unwrap_or(0);
@@ -645,14 +647,20 @@ pub(crate) fn fault_capture(
             format!("{frame_rip:#x} ({sym}) rsp={frame_rsp:#x}")
         })
         .collect();
+    // The last host stops this thread took, oldest first. A trap or a fault
+    // address rarely names its cause; the handler that answered wrongly a few
+    // stops earlier does, and nothing else in the report records it.
+    let recent = crate::api_ring::snapshot(soft_apis);
     let msg = format!(
-        "[FAULT] tid={tid:#x} exc={:#x} rip={rip:#x} ({module}) fault_addr={:#x} access={access_kind} size={} insn=[{}] {}\n  backtrace:\n    {}\n  stack:{stack}",
+        "[FAULT] tid={tid:#x} exc={:#x} rip={rip:#x} ({module}) fault_addr={:#x} access={access_kind} size={} insn=[{}] {}\n  backtrace:\n    {}\n  last APIs ({}): {}\n  stack:{stack}",
         access.exception_code,
         access.address,
         access.size,
         hex.join(" "),
         gprs.join(" "),
         backtrace.join("\n    "),
+        recent.len(),
+        recent.join(" <- "),
     );
     tracing::error!("{msg}");
 }

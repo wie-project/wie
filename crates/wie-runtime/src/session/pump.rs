@@ -428,6 +428,39 @@ impl<'a> SessionPumpHooks<'a> {
             }
         }
 
+        // `CreateWindowEx` chains `WM_NCCREATE` → `WM_CREATE` on the same outer
+        // frame: a TRUE `WM_NCCREATE` installs the follow-up here, so the guest
+        // runs `WM_CREATE` next and THAT return value completes the creation. A
+        // FALSE one owes no follow-up and falls through to the completion,
+        // which returns NULL for the aborted window.
+        if let Some(request) = pending.kind.outer_return().nc_create_follow_up(lresult) {
+            let trampoline = core.layout().callback_return_trampoline_va;
+            core.with_locked(|engine, _| {
+                crate::guest_callback::install_guest_callback_continuation_frame(
+                    engine,
+                    &request,
+                    trampoline,
+                    pending.dispatch_rsp,
+                )
+            })?;
+            self.pending_callbacks.push(PendingGuestCallback {
+                dispatch_rsp: pending.dispatch_rsp,
+                outer_library: Arc::clone(&pending.outer_library),
+                outer_name: Arc::clone(&pending.outer_name),
+                outer_fake_va: pending.outer_fake_va,
+                kind: CallbackKind::OneShot { request },
+            });
+            return Ok(GuestCallbackCompletion {
+                outer_library: pending.outer_library,
+                outer_name: pending.outer_name,
+                outer_fake_va: pending.outer_fake_va,
+                return_value: lresult,
+                // Not used for a continuation: the pump re-enters the loop and
+                // `WM_CREATE` runs on the following iteration.
+                return_address: 0,
+            });
+        }
+
         let (return_value, return_address) = core.with_locked(|engine, _| {
             // An `INIT_ONCE_FN` has no fixed return: its BOOL both completes (or
             // resets) the guest `INIT_ONCE` word and is what the outer API
@@ -1272,150 +1305,23 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         inherited,
                         std_handles,
                     }) => {
-                        // Spawn a child guest process: the child gets its OWN
-                        // RuntimeSession (engine + WinApiState — never shared
-                        // with the parent) registered as a Process kernel
-                        // object in THIS parent's handle table, so the
-                        // parent's GetExitCodeProcess / WaitForSingleObject /
-                        // OpenProcess resolve it. The wrapper thread is the
-                        // single caller of ProcessObject::finish (after
-                        // run_until_stop returns — ANY termination, not just
-                        // ExitProcess), so a crashing child cannot hang a
-                        // waiting parent.
-                        //
-                        // Snapshot the parent's volume roots while the state
-                        // lock is held so the child sees the same C:\ / D:\
-                        // mapping.
-                        let (bottle_root, drive_d_root) = {
-                            let winapi_state = &mut *guard;
-                            (
-                                winapi_state.volumes().bottle_root.clone(),
-                                winapi_state.volumes().drive_d_root.clone(),
-                            )
-                        };
-                        drop(guard);
-
-                        // Build the child session OUTSIDE the parent's state
-                        // lock: it is fully self-contained (own engine,
-                        // WinApiState, guest memory), so a child shares no
-                        // engine state with its parent.
-                        let build = crate::RuntimeSession::new_with_options(
-                            &host_path,
-                            wie_winapi::port::MessageQueueIdlePolicy::ExitOnIdle,
-                            crate::DEFAULT_LAYOUT,
-                            crate::SessionOptions {
-                                bottle_root,
-                                drive_d_root,
+                        // Shared with the worker policy (Chromium spawns its
+                        // children from worker threads): the body drops the
+                        // state lock around the child build and its host
+                        // thread, then writes the result back into THIS
+                        // caller's pending slot.
+                        let caller_tid = guard.active_tid();
+                        Ok(super::child_spawn::spawn_child_process(
+                            core,
+                            guard,
+                            caller_tid,
+                            super::child_spawn::ChildSpawnRequest {
+                                host_path,
                                 guest_args,
-                                // `bInheritHandles`: objects re-register under
-                                // the parent's handle values, and
-                                // `STARTF_USESTDHANDLES` redirects the child's
-                                // stdin/stdout/stderr onto them.
-                                inherited_handles: inherited,
+                                inherited,
                                 std_handles,
-                                ..crate::SessionOptions::default()
                             },
-                        );
-
-                        // (hProcess, hThread, dwProcessId, dwThreadId).
-                        let spawn_outcome: Option<(u64, u64, u32, u32)> = match build {
-                            Ok(mut child) => {
-                                let pid = core.with_locked(|_, winapi_state| {
-                                    winapi_state.scheduler().alloc_child_pid()
-                                });
-                                let (h_process, proc_obj) = core.with_locked(|_, winapi_state| {
-                                    winapi_state.scheduler().register_process(pid)
-                                });
-                                let (h_thread, thread_obj) = core.with_locked(|_, winapi_state| {
-                                    winapi_state.scheduler().register_detached_thread(pid)
-                                });
-                                let spawned = std::thread::Builder::new()
-                                    .name(format!("wie-child-{pid}"))
-                                    .stack_size(8 * 1024 * 1024)
-                                    .spawn(move || {
-                                        let summary = child.run_until_stop(super::MAX_API_QUANTUM);
-                                        let code = match &summary {
-                                            Ok(s) => match &s.termination {
-                                                EntryTraceTermination::ExitProcess { code } => {
-                                                    *code
-                                                }
-                                                _ => 1,
-                                            },
-                                            Err(error) => {
-                                                tracing::error!(
-                                                    pid,
-                                                    error = %error,
-                                                    "child session stopped with an error"
-                                                );
-                                                1
-                                            }
-                                        };
-                                        tracing::info!(
-                                            target: "wiegui",
-                                            pid,
-                                            code,
-                                            "child guest process exited"
-                                        );
-                                        proc_obj.finish(code);
-                                        thread_obj.finish(code);
-                                    });
-                                match spawned {
-                                    Ok(_) => {
-                                        // JoinHandle dropped: the child host
-                                        // thread is detached and notifies the
-                                        // Process object when it finishes.
-                                        Some((h_process, h_thread, pid, self.primary_tid))
-                                    }
-                                    Err(error) => {
-                                        tracing::error!(
-                                            pid,
-                                            error = %error,
-                                            "failed to spawn child host thread"
-                                        );
-                                        core.with_locked(|_, winapi_state| {
-                                            winapi_state.scheduler().remove_object(h_process);
-                                            winapi_state.scheduler().remove_object(h_thread);
-                                            winapi_state.scheduler().forget_process(pid);
-                                        });
-                                        None
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                tracing::error!(
-                                    path = %host_path.display(),
-                                    error = %error,
-                                    "failed to build child session"
-                                );
-                                None
-                            }
-                        };
-
-                        if let Some((h_process, h_thread, pid, tid)) = spawn_outcome {
-                            let recorded = core.with_locked(|_, winapi_state| {
-                                if winapi_state.active_tid() != self.primary_tid {
-                                    winapi_state.activate_thread(self.primary_tid);
-                                }
-                                wie_winapi::port::bind_current_tid(self.primary_tid);
-                                winapi_state
-                                    .window_state()
-                                    .set_child_spawn_result(h_process, h_thread, pid, tid)
-                            });
-                            if !recorded {
-                                // The write-back slot vanished (the handler's
-                                // re-entry raced a teardown): the guest will
-                                // fail closed.
-                                tracing::warn!(
-                                    pid,
-                                    "child spawned but PROCESS_INFORMATION write-back slot missing"
-                                );
-                            }
-                        }
-                        // Continue: the engine re-executes the fake API stop,
-                        // the handler re-enters, takes the pending record, and
-                        // writes PROCESS_INFORMATION (a `None` result reads as
-                        // FALSE + ERROR_INVALID_PARAMETER).
-                        Ok(Step::Next)
+                        ))
                     }
                     Ok(WinApiControlSignal::HostPark { reason }) => {
                         // Per-thread engine: primary regs are already in
@@ -1438,6 +1344,28 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             guard.present().drain_pending_publishes();
                         }
                         Ok(Step::ExitThread(code))
+                    }
+                    Ok(WinApiControlSignal::UnhandledException { code }) => {
+                        // A raise nobody handled ends the process with its
+                        // code — Windows' default, there being no debugger and
+                        // no top-level filter. One line carries the last host
+                        // stops: the API that answered wrongly a few stops
+                        // earlier is usually why the guest raised at all.
+                        let recent = crate::api_ring::snapshot(core.soft_apis());
+                        guard.scheduler().set_exit_code(code);
+                        guard.scheduler().mark_process_dying();
+                        guard.scheduler().broadcast_shutdown();
+                        if self.pending_callbacks.is_empty() {
+                            guard.present().drain_pending_publishes();
+                        }
+                        guard.flush_console();
+                        tracing::error!(
+                            code = format_args!("{code:#x}"),
+                            thread = guard.active_tid(),
+                            last_apis = %recent.join(" <- "),
+                            "unhandled exception ends the process"
+                        );
+                        Ok(Step::Stop(EntryTraceTermination::ExitProcess { code }))
                     }
                     Err(error) => {
                         let api = format!(
@@ -1657,8 +1585,7 @@ impl super::RuntimeSession {
                                 tracing::error!("[mt] primary park Sleep {milliseconds}ms");
                             }
                             HostParkReason::CriticalSection { .. }
-                            | HostParkReason::ConditionVariable { .. }
-                            | HostParkReason::IocpWait { .. } => {}
+                            | HostParkReason::ConditionVariable { .. } => {}
                         }
                     }
                     match reason {
@@ -1699,38 +1626,6 @@ impl super::RuntimeSession {
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             self.process.with_mut(|_, winapi_state| {
                                 winapi_state.scheduler().finish_cv_park(primary_tid, woken);
-                                winapi_state.activate_thread(primary_tid);
-                            });
-                            wie_winapi::port::bind_current_tid(primary_tid);
-                            *hooks.next_api_index = hooks.next_api_index.saturating_sub(1);
-                        }
-                        HostParkReason::IocpWait {
-                            port,
-                            observed_gen,
-                            timeout_ms,
-                        } => {
-                            // Same shape as the condition-variable park: wait
-                            // on the port's wake without process locks, then
-                            // re-enter so the handler dequeues or times out.
-                            drop(self.process.drain_spawns());
-                            let t0 = Instant::now();
-                            let wake = self.process.with_mut(|_, winapi_state| {
-                                wie_winapi::port::resolve_iocp_wake(winapi_state, port)
-                            });
-                            let woken = wake.is_some_and(|wake| {
-                                wake.wait(observed_gen, timeout_ms, || {
-                                    drop(self.process.drain_spawns());
-                                    self.process.with_winapi_ref(winapi_is_dying)
-                                })
-                            });
-                            park_residency_ns =
-                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            self.process.with_mut(|_, winapi_state| {
-                                wie_winapi::port::finish_iocp_park(
-                                    winapi_state,
-                                    primary_tid,
-                                    woken,
-                                );
                                 winapi_state.activate_thread(primary_tid);
                             });
                             wie_winapi::port::bind_current_tid(primary_tid);
