@@ -183,7 +183,10 @@ pub use fake_va::{
 pub use guest_heap::GuestHeap;
 pub use idle::{IdleContext, IdlePolicy};
 pub use kernel32::WinApiHandlerResult;
-pub use thread::{FIRST_WORKER_TID, GuestThread, PRIMARY_THREAD_ID, ThreadState};
+pub use thread::{
+    FIRST_WORKER_TID, GuestThread, PRIMARY_THREAD_ID, ThreadState, session_primary_tid,
+    session_tid_base,
+};
 
 // `state` is crate-private now (ADR-0006): its types reach other crates only
 // through `port`. `pub` is still required on them for those re-exports, so

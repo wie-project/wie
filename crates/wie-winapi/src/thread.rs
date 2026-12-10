@@ -42,6 +42,40 @@ pub const PRIMARY_THREAD_ID: u32 = 0x5678;
 /// required to be dense or Windows-shaped by a guest, only distinct and non-zero.
 pub const FIRST_WORKER_TID: u32 = 0x567A;
 
+/// Size of the TID block one guest process owns.
+///
+/// TIDs are a SYSTEM-wide namespace on Windows, not a per-process one, and WIE
+/// runs one child guest process per in-process session on the same VM. Two
+/// sessions numbering their threads from the same base would hand the parent and
+/// its child the same `GetCurrentThreadId`, and Chromium's
+/// `ThreadIdNameManager` / V8's `PerIsolateThreadData` key per-thread tables on
+/// that value. Each session therefore owns `[base, base + TID_SESSION_STRIDE)`:
+/// enough for ~11k threads per process (the stride is consumed two at a time),
+/// far past what the host-thread-per-guest-thread model can carry.
+pub const TID_SESSION_STRIDE: u32 = 0x1_0000;
+
+/// The TID block offset the process with `process_id` owns.
+///
+/// Zero for the root process, so the root session keeps
+/// [`PRIMARY_THREAD_ID`] / [`FIRST_WORKER_TID`] verbatim. Child pids are
+/// allocated monotonically (see `SyncState::alloc_child_pid`), which makes this
+/// distinct for every process in a run.
+#[must_use]
+pub fn session_tid_base(process_id: u32) -> u32 {
+    process_id
+        .wrapping_sub(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID)
+        .wrapping_mul(TID_SESSION_STRIDE)
+}
+
+/// The tid the primary thread of the process with `process_id` reports.
+///
+/// The TID lives in [`ThreadState`] of the session, so the parent can state the
+/// child's `PROCESS_INFORMATION.dwThreadId` before the child exists and be right.
+#[must_use]
+pub fn session_primary_tid(process_id: u32) -> u32 {
+    PRIMARY_THREAD_ID.wrapping_add(session_tid_base(process_id))
+}
+
 thread_local! {
     /// Guest TID of the thread that *this host thread* is currently running.
     ///
@@ -114,6 +148,10 @@ pub struct ThreadState {
     pub by_tid: HashMap<u32, GuestThread>,
     /// Next TID for `CreateThread` (monotonic).
     pub next_tid: u32,
+    /// First TID of this session's block ([`session_tid_base`]): 0 for the root
+    /// session, the block offset for a guest child. [`Self::alloc_worker`]
+    /// wraps back here instead of to the root's [`FIRST_WORKER_TID`].
+    pub tid_base: u32,
 }
 
 impl Default for ThreadState {
@@ -123,17 +161,24 @@ impl Default for ThreadState {
 }
 
 impl ThreadState {
-    /// Primary thread only (session bootstrap).
+    /// Primary thread only (session bootstrap), in the ROOT process's TID block.
     #[must_use]
     pub fn primary() -> Self {
-        let primary = GuestThread::primary();
+        Self::with_tid_base(0)
+    }
+
+    /// Primary thread only, for the session that owns `tid_base`.
+    #[must_use]
+    pub fn with_tid_base(tid_base: u32) -> Self {
+        let primary = GuestThread::with_tid(PRIMARY_THREAD_ID.wrapping_add(tid_base));
         let mut by_tid = HashMap::new();
         by_tid.insert(primary.tid, primary.clone());
         Self {
             tls_index_count: 0,
             active: primary,
             by_tid,
-            next_tid: FIRST_WORKER_TID,
+            next_tid: FIRST_WORKER_TID.wrapping_add(tid_base),
+            tid_base,
         }
     }
 
@@ -211,15 +256,16 @@ impl ThreadState {
     /// Allocate a new worker TID and register an empty [`GuestThread`].
     ///
     /// The stride is **two**: see [`FIRST_WORKER_TID`] for why every guest TID
-    /// must be even. Wrapping back to `FIRST_WORKER_TID` before the top of the
-    /// range keeps the stride from overflowing into an odd (or zero) TID.
+    /// must be even. Wrapping back to this session's first worker TID before the
+    /// top of the range keeps the stride from overflowing into an odd (or zero)
+    /// TID.
     pub fn alloc_worker(&mut self) -> u32 {
         let tid = self.next_tid;
         self.next_tid = self
             .next_tid
             .checked_add(2)
             .filter(|next| *next <= u32::MAX - 2)
-            .unwrap_or(FIRST_WORKER_TID);
+            .unwrap_or(FIRST_WORKER_TID.wrapping_add(self.tid_base));
         let mut guest_thread = GuestThread::with_tid(tid);
         let need = usize::try_from(self.tls_index_count).unwrap_or(0);
         if guest_thread.tls_values.len() < need {
@@ -303,19 +349,8 @@ pub struct GuestThread {
 }
 
 impl GuestThread {
-    /// Bootstrap primary thread.
-    #[must_use]
-    pub fn primary() -> Self {
-        Self {
-            tid: PRIMARY_THREAD_ID,
-            tls_values: Vec::new(),
-            last_error: 0,
-            cursor: None,
-            cursor_show_count: 0,
-        }
-    }
-
-    /// New worker thread with the given guest TID (MT.2+).
+    /// New thread with the given guest TID (the primary thread's included —
+    /// see [`ThreadState::with_tid_base`], which owns the session's numbering).
     #[must_use]
     pub fn with_tid(tid: u32) -> Self {
         Self {
@@ -344,7 +379,8 @@ impl GuestThread {
 #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::as_conversions)]
 mod tests {
     use super::{
-        FIRST_WORKER_TID, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, unbind_current_tid,
+        FIRST_WORKER_TID, PRIMARY_THREAD_ID, TID_SESSION_STRIDE, ThreadState, bind_current_tid,
+        session_primary_tid, session_tid_base, unbind_current_tid,
     };
 
     /// The regression this guards: `WinApiState` (and therefore
@@ -522,6 +558,47 @@ mod tests {
         state.next_tid = u32::MAX - 3;
         assert_eq!(state.alloc_worker(), u32::MAX - 3);
         assert_eq!(state.next_tid, FIRST_WORKER_TID);
+    }
+
+    /// Two guest processes never number a thread the same.
+    ///
+    /// TIDs are a system-wide namespace on Windows and WIE runs each guest child
+    /// process as its own session on the shared VM, so the root session and a
+    /// child would otherwise both report `0x5678` for their primary thread —
+    /// which is the value the parent also writes into the child's
+    /// `PROCESS_INFORMATION.dwThreadId`.
+    #[test]
+    fn each_process_owns_a_distinct_tid_block() {
+        let root_pid = wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID;
+        let child_pid = root_pid + 1;
+        assert_eq!(
+            session_tid_base(root_pid),
+            0,
+            "the root keeps the constants"
+        );
+        assert_eq!(session_primary_tid(root_pid), PRIMARY_THREAD_ID);
+        assert_eq!(
+            session_tid_base(child_pid),
+            TID_SESSION_STRIDE,
+            "a child's block starts one stride up"
+        );
+        assert_eq!(
+            session_primary_tid(child_pid),
+            PRIMARY_THREAD_ID + TID_SESSION_STRIDE
+        );
+
+        let mut child = ThreadState::with_tid_base(session_tid_base(child_pid));
+        let mut root = ThreadState::primary();
+        let mut tids: Vec<u32> = vec![root.active.tid, child.active.tid];
+        for _ in 0..64 {
+            tids.push(root.alloc_worker());
+            tids.push(child.alloc_worker());
+        }
+        let allocated = tids.len();
+        tids.sort_unstable();
+        tids.dedup();
+        assert_eq!(tids.len(), allocated, "every allocated TID is distinct");
+        assert!(tids.iter().all(|tid| tid % 2 == 0), "still all even");
     }
 
     /// The table alone is the wrong answer to "is this thread alive": the
