@@ -1327,6 +1327,35 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             },
                         ))
                     }
+                    Ok(WinApiControlSignal::CrossProcessDuplicateRequested {
+                        source_pid,
+                        source_handle,
+                        target_pid,
+                        desired_access,
+                        inherit,
+                        close_source,
+                    }) => {
+                        // `DuplicateHandle` with a source or target in another
+                        // session: the handler holds THIS session's state lock,
+                        // so the two-table copy happens in `session/xproc.rs`
+                        // after the guard is dropped — one session lock at a
+                        // time, which is what keeps a parent and a child that
+                        // duplicate into each other from deadlocking.
+                        let caller_tid = guard.active_tid();
+                        Ok(super::xproc::complete_duplicate(
+                            core,
+                            guard,
+                            caller_tid,
+                            super::xproc::CrossDuplicate {
+                                source_pid,
+                                source_handle,
+                                target_pid,
+                                desired_access,
+                                inherit,
+                                close_source,
+                            },
+                        ))
+                    }
                     Ok(WinApiControlSignal::HostPark { reason }) => {
                         // Per-thread engine: primary regs are already in
                         // `engine`; only persist thread bookkeeping for TLS

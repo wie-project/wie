@@ -546,6 +546,33 @@ pub(crate) fn dispatch_worker_policy(
                     },
                 ));
             }
+            if let Some(WinApiControlSignal::CrossProcessDuplicateRequested {
+                source_pid,
+                source_handle,
+                target_pid,
+                desired_access,
+                inherit,
+                close_source,
+            }) = e.downcast_ref()
+            {
+                // A worker thread doing the same cross-session duplication the
+                // pump arm handles: hand the guard back so `session/xproc.rs`
+                // can drop it, then take each session's lock on its own.
+                let caller_tid = winapi_state.active_tid();
+                return Ok(crate::session::xproc::complete_duplicate(
+                    core,
+                    guard,
+                    caller_tid,
+                    crate::session::xproc::CrossDuplicate {
+                        source_pid: *source_pid,
+                        source_handle: *source_handle,
+                        target_pid: *target_pid,
+                        desired_access: *desired_access,
+                        inherit: *inherit,
+                        close_source: *close_source,
+                    },
+                ));
+            }
             tracing::warn!(
                 tid = format_args!("{:#x}", winapi_state.active_tid()),
                 library = %resolved.library,
@@ -616,6 +643,19 @@ impl<'a> QuantumCore<'a> {
     /// Soft fake-API table the hook range resolves through.
     pub(crate) fn soft_apis(&self) -> &crate::hooks::SoftApiTable {
         &self.config.soft_apis
+    }
+
+    /// The shared `WinApiState` mutex, cloneable so a control-signal policy can
+    /// re-acquire it after dropping the guard it was handed (cross-session
+    /// work: see `session/xproc.rs`).
+    pub(crate) fn winapi_arc(&self) -> Arc<Mutex<WinApiState>> {
+        Arc::clone(self.winapi)
+    }
+
+    /// The lock-wait accumulators, for an acquisition made outside
+    /// [`Self::with_locked`] on the same diagnostics path.
+    pub(crate) fn lock_wait_stats(&self) -> &LockWaitStats {
+        self.lock_wait_stats
     }
 
     /// Run `f` with the engine and the WinAPI lock held. The lock is released
