@@ -3463,13 +3463,15 @@ mod tests {
             2
         );
 
-        // select(readfds = {receiver}, no write set, 200 ms timeout).
+        // select(readfds = {receiver}, no write set, 60 s timeout).
         drop(write_u32(&mut engine, SCRATCH, 1));
         drop(write_u64(&mut engine, SCRATCH + 4, receiver));
-        // A generous timeout: the datagram is queued by the sender but
-        // macOS delivers loopback UDP from a kernel thread, which a loaded
-        // machine can delay. The assertion is about readiness, not latency.
-        drop(write_u32(&mut engine, SCRATCH_ALT, 5)); // tv_sec
+        // The first datagram a process receives can cost seconds on macOS —
+        // the packet filter classifies the binary before it lets loopback UDP
+        // through, and the same exchange costs microseconds afterwards. The
+        // assertion is about readiness, not latency, so the budget is far
+        // above that one-time cost instead of racing it.
+        drop(write_u32(&mut engine, SCRATCH_ALT, 60)); // tv_sec
         drop(write_u32(&mut engine, SCRATCH_ALT + 4, 0)); // tv_usec
         write_args(&mut engine, [0, SCRATCH, 0, 0]);
         write_stack_args(&mut engine, &[SCRATCH_ALT]);
@@ -3560,12 +3562,13 @@ mod tests {
             "an unknown SOCKET reports POLLNVAL"
         );
 
-        // Then the receiver alone, with a generous timeout: the datagram is
-        // already queued but macOS delivers loopback UDP from a kernel thread.
+        // Then the receiver alone, with the same 60 s budget `select` uses: the
+        // datagram is already sent, but the first one a process receives can
+        // cost seconds while the host packet filter classifies the binary.
         drop(write_u64(&mut engine, rows, receiver));
         drop(write_u16(&mut engine, rows + 8, POLLRDNORM));
         drop(write_u16(&mut engine, rows + 10, 0));
-        write_args(&mut engine, [rows, 1, 5000, 0]);
+        write_args(&mut engine, [rows, 1, 60_000, 0]);
         assert_eq!(
             dispatch(&mut engine, &mut state, "wsapoll"),
             1,
