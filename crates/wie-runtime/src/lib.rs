@@ -15,6 +15,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod api_ring;
 mod asm_utils;
 mod guest_callback;
 mod guest_heap_accel;
