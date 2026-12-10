@@ -1367,6 +1367,27 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         );
                         Ok(Step::Stop(EntryTraceTermination::ExitProcess { code }))
                     }
+                    Ok(WinApiControlSignal::TerminateProcess { code }) => {
+                        // `TerminateProcess(GetCurrentProcess(), code)`: the
+                        // guest asked to end the process and Windows does not
+                        // resume it. Unlike `ExitProcess` there is NO `DllMain`
+                        // detach — that is the documented difference between
+                        // the two calls, and the reason this arm does not go
+                        // through `dll_lifecycle::process_exiting`.
+                        guard.scheduler().set_exit_code(code);
+                        guard.scheduler().mark_process_dying();
+                        guard.scheduler().broadcast_shutdown();
+                        if self.pending_callbacks.is_empty() {
+                            guard.present().drain_pending_publishes();
+                        }
+                        guard.flush_console();
+                        tracing::warn!(
+                            code = format_args!("{code:#x}"),
+                            thread = guard.active_tid(),
+                            "TerminateProcess ends the process"
+                        );
+                        Ok(Step::Stop(EntryTraceTermination::ExitProcess { code }))
+                    }
                     Err(error) => {
                         let api = format!(
                             "{}!{}: {error}",

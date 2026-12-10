@@ -436,6 +436,23 @@ pub(crate) fn dispatch_worker_policy(
                 );
                 return Ok(Step::ExitThread(*code));
             }
+            // `TerminateProcess` on this session's own process: the guest asked
+            // to end the PROCESS and Windows does not resume it, so the code
+            // the primary reports is this one. Returning instead would execute
+            // whatever the caller left behind — Chromium leaves an `int3`, which
+            // turned a deliberate exit into `[FAULT] exc=0x80000003`.
+            if let Some(WinApiControlSignal::TerminateProcess { code }) = e.downcast_ref() {
+                winapi_state.scheduler().set_exit_code(*code);
+                winapi_state.scheduler().mark_process_dying();
+                winapi_state.scheduler().broadcast_shutdown();
+                winapi_state.flush_console();
+                tracing::warn!(
+                    code = format_args!("{code:#x}"),
+                    tid = winapi_state.active_tid(),
+                    "TerminateProcess ends the process from a worker thread"
+                );
+                return Ok(Step::ExitThread(*code));
+            }
             if let Some(WinApiControlSignal::HostPark { reason }) = e.downcast_ref() {
                 winapi_state.publish_last_error_to_guest(core.engine());
                 // Flush coalesced publishes only when the worker is about
@@ -2268,6 +2285,41 @@ mod tests {
         assert!(matches!(step, Step::ExitThread(42)));
         let winapi_state = lock(&winapi);
         assert!(winapi_state.is_process_dying());
+    }
+
+    /// A worker that calls `TerminateProcess(GetCurrentProcess(), code)` ends
+    /// the PROCESS with that code and never returns to the guest.
+    ///
+    /// The guest's own backstop is what makes "returns" wrong: Chromium's
+    /// `Process::TerminateCurrentProcessImmediately` ends the call with an
+    /// `int3`, so a returning handler produced `[FAULT] exc=0x80000003` and a
+    /// child that read as crashed instead of exiting with its code.
+    #[test]
+    fn default_dispatch_ends_the_process_on_terminate_process_of_itself() {
+        let (mut config, winapi, heap, stats) = test_env();
+        let (terminate_va, _) = config
+            .soft_apis
+            .intern("KERNEL32.dll", "TerminateProcess", 0)
+            .expect("intern");
+        let mut engine = mock_engine();
+        engine.rcx = u64::MAX; // GetCurrentProcess()
+        engine.rdx = 7;
+        engine.script.push_back(hook_run(terminate_va));
+        let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+        let mut hooks = DefaultHooks;
+
+        let step = core.step(&mut hooks).expect("step");
+        assert!(
+            matches!(step, Step::ExitThread(7)),
+            "the calling thread leaves with the code, got {step:?}"
+        );
+        let winapi_state = lock(&winapi);
+        assert!(winapi_state.is_process_dying(), "peers must stop too");
+        assert_eq!(
+            winapi_state.worker_exit_code(),
+            Some(7),
+            "the primary reports the code the guest asked for"
+        );
     }
 
     /// A worker that raises an unhandled exception ends the PROCESS: the
