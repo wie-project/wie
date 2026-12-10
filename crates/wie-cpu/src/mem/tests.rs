@@ -8,6 +8,7 @@ use super::{
     ERROR_INVALID_ADDRESS, GUEST_ALLOC_GRANULARITY, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE,
     MEM_RESERVE, win32_from_cpu_error,
 };
+use crate::{CpuEngine, IcedCpu};
 
 #[test]
 fn page_table_walk_matches_map() {
@@ -1496,4 +1497,176 @@ fn decommit_zeroes_the_whole_range_in_bulk() {
         .read(after, &mut buf)
         .expect("host read after the range");
     assert_eq!(buf, [0xAB_u8; 16], "bytes after the range are untouched");
+}
+
+// ── host atomics on guest cells (the process heap's lock-free primitives) ──
+
+/// The 16-byte CAS accepts a matching pair, stores the new one, and reports the
+/// previous value — the shape every freelist pop and push is built on.
+#[test]
+fn atomic_cas_u128_swaps_a_matching_pair() {
+    let mut mem = GuestMemory::new();
+    mem.map(0x40_0000, 0x2000, crate::RwxPerms::READ_WRITE)
+        .expect("map");
+    let cell = 0x40_0000_u64;
+    let expected = u128::from(0x1111_u64) | (u128::from(0x0BAD_u64) << 64);
+    mem.write(cell, &expected.to_le_bytes()).expect("seed cell");
+    let new = u128::from(0x2222_u64) | (u128::from(0x0BAE_u64) << 64);
+    let (swapped, previous) = mem.atomic_cas_u128(cell, expected, new).expect("cas");
+    assert!(swapped, "the cell held the expected pair");
+    assert_eq!(previous, expected, "the previous value is reported");
+    let mut bytes = [0_u8; 16];
+    mem.read(cell, &mut bytes).expect("read back");
+    assert_eq!(u128::from_le_bytes(bytes), new);
+}
+
+/// A mismatch leaves the cell alone and reports what was there, which is what
+/// makes a stale tag force a retry instead of a lost update.
+#[test]
+fn atomic_cas_u128_reports_a_mismatch_without_storing() {
+    let mut mem = GuestMemory::new();
+    mem.map(0x40_0000, 0x2000, crate::RwxPerms::READ_WRITE)
+        .expect("map");
+    let cell = 0x40_0000_u64;
+    let actual = u128::from(7_u64) | (u128::from(3_u64) << 64);
+    mem.write(cell, &actual.to_le_bytes()).expect("seed cell");
+    let stale = u128::from(7_u64) | (u128::from(2_u64) << 64);
+    let (swapped, previous) = mem
+        .atomic_cas_u128(cell, stale, u128::from(0_u64))
+        .expect("cas");
+    assert!(!swapped, "only the tag differed, so the swap must fail");
+    assert_eq!(previous, actual, "the failed CAS reports the live value");
+    let mut bytes = [0_u8; 16];
+    mem.read(cell, &mut bytes).expect("read back");
+    assert_eq!(
+        u128::from_le_bytes(bytes),
+        actual,
+        "a failed CAS must not store anything"
+    );
+}
+
+/// A misaligned operand is refused rather than faulting the host: `CASPAL` on a
+/// misaligned address kills the process, and the guest's own `cmpxchg16b`
+/// raises `#GP` there.
+#[test]
+fn atomic_cas_u128_refuses_misaligned_and_unwritable_cells() {
+    let mut mem = GuestMemory::new();
+    mem.map(0x40_0000, 0x2000, crate::RwxPerms::READ_WRITE)
+        .expect("map");
+    assert!(
+        mem.atomic_cas_u128(0x40_0008, 0, 0).is_err(),
+        "an 8-byte-aligned cell is not a valid 16-byte operand"
+    );
+    // Unmapped.
+    assert!(mem.atomic_cas_u128(0x80_0000, 0, 0).is_err());
+    // Mapped read-only.
+    mem.map(0x42_0000, 0x1000, crate::RwxPerms::READ)
+        .expect("map ro");
+    assert!(
+        mem.atomic_cas_u128(0x42_0000, 0, 0).is_err(),
+        "a read-only cell cannot be swapped"
+    );
+}
+
+/// The 64-bit CAS backs the bump cursor: a matching word swaps, a mismatch
+/// reports the live value and stores nothing.
+#[test]
+fn atomic_cas_u64_backs_the_bump_cursor() {
+    let mut mem = GuestMemory::new();
+    mem.map(0x40_0000, 0x2000, crate::RwxPerms::READ_WRITE)
+        .expect("map");
+    let cell = 0x40_0000_u64;
+    mem.write(cell, &16_u64.to_le_bytes()).expect("seed");
+    let (swapped, previous) = mem.atomic_cas_u64(cell, 16, 32).expect("cas");
+    assert!(swapped);
+    assert_eq!(previous, 16);
+    let (swapped, previous) = mem.atomic_cas_u64(cell, 16, 48).expect("cas");
+    assert!(!swapped, "the cursor already moved past 16");
+    assert_eq!(previous, 32, "the failed CAS reports the live cursor");
+    let mut bytes = [0_u8; 8];
+    mem.read(cell, &mut bytes).expect("read back");
+    assert_eq!(u64::from_le_bytes(bytes), 32);
+    assert!(mem.atomic_cas_u64(0x40_0004, 0, 1).is_err(), "misaligned");
+}
+
+/// Eight host threads race one `{ head, tag }` cell, exactly as the guest
+/// stubs and the host heap do. Every successful CAS bumps the tag by one and
+/// pushes its own id onto a chain whose length must equal the number of
+/// successes: a torn or lost update shows up as a shorter chain, and a stale
+/// tag that was not retried shows up as two threads claiming one slot.
+#[test]
+fn concurrent_host_threads_cannot_lose_a_push() {
+    const THREADS: usize = 8;
+    const PUSHES: usize = 4000;
+    let source = IcedCpu::open_x86_64();
+    let mut setup = IcedCpu::new_shared(&source);
+    setup
+        .mem_map(0x40_0000, 0x10_0000, crate::RwxPerms::READ_WRITE)
+        .expect("map");
+    setup.mem_write(0x40_0000, &[0_u8; 32]).expect("zero cell");
+    let node_base = 0x41_0000_u64;
+    let nodes = vec![0_u8; THREADS * PUSHES * 8];
+    setup.mem_write(node_base, &nodes).expect("zero nodes");
+
+    let handles: Vec<_> = (0..THREADS)
+        .map(|thread| {
+            let mut cpu = IcedCpu::new_shared(&source);
+            std::thread::spawn(move || {
+                for push in 0..PUSHES {
+                    let node = node_base + ((thread * PUSHES + push) * 8) as u64;
+                    loop {
+                        let mut cell = [0_u8; 16];
+                        cpu.mem_read(0x40_0000, &mut cell).expect("read head");
+                        let head = u64::from_le_bytes(cell[0..8].try_into().expect("head"));
+                        let tag = u64::from_le_bytes(cell[8..16].try_into().expect("tag"));
+                        // node.next = head
+                        cpu.mem_write(node, &head.to_le_bytes()).expect("link");
+                        let expected = u128::from(head) | (u128::from(tag) << 64);
+                        let new = u128::from(node) | (u128::from(tag + 1) << 64);
+                        let (swapped, previous) = cpu
+                            .mem_atomic_cas_u128(0x40_0000, expected, new)
+                            .expect("cas");
+                        if swapped {
+                            assert_eq!(
+                                previous, expected,
+                                "a successful swap reports the pair it replaced"
+                            );
+                            break;
+                        }
+                        assert_ne!(
+                            previous, expected,
+                            "a failed swap must report a cell that differs"
+                        );
+                    }
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("host thread");
+    }
+
+    // Walk the chain: exactly THREADS * PUSHES nodes, each seen once.
+    let mut cpu = IcedCpu::new_shared(&source);
+    let mut cell = [0_u8; 16];
+    cpu.mem_read(0x40_0000, &mut cell).expect("read head");
+    let mut node = u64::from_le_bytes(cell[0..8].try_into().expect("head"));
+    let tag = u64::from_le_bytes(cell[8..16].try_into().expect("tag"));
+    assert_eq!(
+        tag,
+        (THREADS * PUSHES) as u64,
+        "the ABA tag counts every successful push"
+    );
+    let mut seen = std::collections::HashSet::new();
+    while node != 0 {
+        assert!(seen.insert(node), "a node was linked twice: {node:#x}");
+        let mut next = [0_u8; 8];
+        cpu.mem_read(node, &mut next).expect("read link");
+        node = u64::from_le_bytes(next);
+    }
+    assert_eq!(
+        seen.len(),
+        THREADS * PUSHES,
+        "every push must be in the chain exactly once"
+    );
 }

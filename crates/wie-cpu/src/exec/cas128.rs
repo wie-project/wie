@@ -168,3 +168,43 @@ pub(super) fn exec_cmpxchg16b(
     }
     Ok(())
 }
+
+/// 128-bit compare-and-swap on guest memory for a **host** caller, as
+/// `u128` (low quadword first): returns `(swapped, previous)`.
+///
+/// This is the same operation [`guest_cas128`] performs for the interpreter,
+/// reached through the same path, so a host CAS on a cell and a guest
+/// `lock cmpxchg16b` on it serialise exactly as two guest threads do. That is
+/// the property the process heap's freelist heads need: the in-guest
+/// `HeapAlloc`/`HeapFree` stubs pop and push those cells, and the host's
+/// handlers pop and push the same cells.
+///
+/// # Errors
+/// `address` is not 16-byte aligned, or the operand is not a writable mapped
+/// span of guest memory.
+pub(crate) fn host_guest_cas128(
+    mem: &GuestMemory,
+    address: u64,
+    expected: u128,
+    new: u128,
+) -> Result<(bool, u128), crate::CpuError> {
+    let expected_pair = u128_to_pair(expected);
+    let new_pair = u128_to_pair(new);
+    let old = guest_cas128(mem, address, expected_pair, new_pair).map_err(|err| {
+        crate::CpuError::Message(format!(
+            "128-bit atomic guest access at {address:#x} failed: {err:?}"
+        ))
+    })?;
+    Ok((
+        old == expected_pair,
+        u128::from(old.lo) | (u128::from(old.hi) << 64),
+    ))
+}
+
+/// `u128` → the `{lo, hi}` pair x86 names as `RDX:RAX` (low quadword first).
+fn u128_to_pair(value: u128) -> Pair {
+    Pair {
+        lo: value as u64,
+        hi: (value >> 64) as u64,
+    }
+}

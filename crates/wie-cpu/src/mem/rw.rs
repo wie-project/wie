@@ -321,10 +321,79 @@ impl super::GuestMemory {
         Ok(previous)
     }
 
+    /// Atomic 64-bit compare-and-swap on a guest word (the host half of a
+    /// lock-free loop guest code also runs).
+    ///
+    /// Same coherency argument as [`Self::atomic_swap_u32`]: the arena's host
+    /// pages *are* the guest's pages, so this exchange and a guest `lock
+    /// cmpxchg` on the same word serialise. It exists for a cell whose new
+    /// value depends on its old one and whose update must not be torn — the
+    /// process heap's bump cursor, where a plain read-then-write would hand the
+    /// same bytes to two allocators.
+    ///
+    /// # Errors
+    /// The word is misaligned, or [`Self::host_span`] refuses the span
+    /// (unmapped, not writable, or executable).
+    pub(crate) fn atomic_cas_u64(
+        &self,
+        address: u64,
+        expected: u64,
+        new: u64,
+    ) -> Result<(bool, u64), crate::CpuError> {
+        const WORD: usize = 8;
+        if !address.is_multiple_of(WORD as u64) {
+            return Err(crate::CpuError::Message(format!(
+                "atomic guest access at {address:#x} is not 8-byte aligned"
+            )));
+        }
+        let ptr = self.host_span(address, WORD, true).ok_or_else(|| {
+            crate::CpuError::Message(format!(
+                "atomic guest access at {address:#x} has no writable host span"
+            ))
+        })?;
+        // SAFETY: `host_span` checked the alignment above and the software
+        // permission, and returns a pointer valid for eight bytes in a live
+        // arena; the atomic read-modify-write is what makes it one operation
+        // with the guest's own locked compare-and-swap.
+        #[expect(unsafe_code)]
+        let previous = unsafe {
+            (*ptr.cast::<std::sync::atomic::AtomicU64>()).compare_exchange(
+                expected,
+                new,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+        };
+        match previous {
+            Ok(seen) => Ok((true, seen)),
+            Err(seen) => Ok((false, seen)),
+        }
+    }
+
+    /// Atomic 128-bit compare-and-swap on a guest cell, as `u128`: returns
+    /// `(swapped, previous)`.
+    ///
+    /// The 16-byte twin of [`Self::atomic_cas_u64`], and it shares the
+    /// interpreter's implementation
+    /// ([`crate::exec::cas128::host_guest_cas128`]) rather than duplicating it,
+    /// so a host CAS on a cell is the same operation a guest `lock cmpxchg16b`
+    /// performs on it.
+    ///
+    /// # Errors
+    /// The cell is not 16-byte aligned, or the operand is not a writable mapped
+    /// span of guest memory.
+    pub(crate) fn atomic_cas_u128(
+        &self,
+        address: u64,
+        expected: u128,
+        new: u128,
+    ) -> Result<(bool, u128), crate::CpuError> {
+        crate::exec::cas128::host_guest_cas128(self, address, expected, new)
+    }
+
     /// Fetch a full 4 KiB executable page in one permission check, for the VM
     /// translator's per-page instruction cache. Returns `false` if any byte of
-    /// the page lacks execute permission or is unmapped.
-    ///
+    /// the page lacks execute permission or is unmapped.    ///
     /// A generation bump that lands mid-check is retried rather than reported, for
     /// the same reason [`Self::fetch_into`] is: the caller's fallback is a per
     /// instruction fetch, and a `false` here that reached the translator as a
