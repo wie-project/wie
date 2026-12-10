@@ -102,11 +102,12 @@ pub struct SyncState {
     pub cv_waiters: HashMap<u64, Arc<CvWaitQueue>>,
     /// Per-thread pending condition-variable re-entry state (keyed by TID).
     pub cv_pending: HashMap<u32, PendingCvWait>,
-    /// Monotonic stack slot for worker stacks.
-    pub(crate) next_stack_slot: u32,
-    /// Whether the worker stack region has run out and later stacks take free
-    /// VA anywhere, reported once per session.
-    pub(crate) stack_region_exhausted: bool,
+    /// Guest-VA allocator for worker stacks (first-fit, coalescing; see
+    /// [`crate::kernel32::stack_alloc`]).
+    ///
+    /// Holds the window's free runs and the image's `SizeOfStackReserve`, which
+    /// is what a `CreateThread` that asks for 0 bytes gets.
+    pub stacks: crate::kernel32::stack_alloc::StackArena,
     /// Threads waiting to be spawned by the session after `CreateThread`.
     pub pending_spawns: Vec<PendingSpawn>,
     /// `CREATE_SUSPENDED` threads awaiting `ResumeThread` (keyed by handle).
@@ -190,8 +191,7 @@ impl SyncState {
             cs_waiters: SrwWaitersHandle::default(),
             cv_waiters: HashMap::new(),
             cv_pending: HashMap::new(),
-            next_stack_slot: 1,
-            stack_region_exhausted: false,
+            stacks: crate::kernel32::stack_alloc::StackArena::default(),
             pending_spawns: Vec::new(),
             suspended_spawns: HashMap::new(),
             multi_wait: HashMap::new(),
@@ -698,6 +698,22 @@ impl SyncState {
         }
     }
 
+    /// Guest threads that have not finished yet.
+    ///
+    /// The `CreateThread` cap is about *live* threads, and this is the only
+    /// count that means that: the thread-body table
+    /// ([`crate::thread::ThreadState`]) is never pruned, so a process that
+    /// creates and joins threads in a loop — a Chromium thread pool — would
+    /// otherwise trip the cap on the sixty-fifth thread it ever created and
+    /// never recover.
+    #[must_use]
+    pub fn live_thread_count(&self) -> usize {
+        self.objects
+            .values()
+            .filter(|object| matches!(object, KernelObject::Thread(t) if !t.is_finished()))
+            .count()
+    }
+
     /// Take the spawns queued by `CreateThread` since the last call.
     pub fn take_pending_spawns(&mut self) -> Vec<PendingSpawn> {
         std::mem::take(&mut self.pending_spawns)
@@ -741,10 +757,15 @@ pub struct PendingSpawn {
     pub start_address: u64,
     /// Parameter in RCX.
     pub parameter: u64,
-    /// Guest stack base (mapped).
+    /// Guest stack base (mapped) — the low end of the committed stack, i.e.
+    /// the thread's `NT_TIB.StackLimit`.
     pub stack_base: u64,
-    /// Guest stack size in bytes.
+    /// Guest stack size in bytes (committed, guard gap excluded).
     pub stack_size: usize,
+    /// The span this stack came from, so whoever finishes the thread can hand
+    /// it back to [`crate::kernel32::stack_alloc::StackArena`]. `None` for a
+    /// stack the session did not allocate.
+    pub stack: Option<crate::kernel32::stack_alloc::StackAllocation>,
 }
 
 /// Kernel object stored in the handle table.
@@ -1833,12 +1854,8 @@ pub(crate) fn srw_try_acquire_shared(
                 SharedStep::Held => return true,
                 SharedStep::Blocked => return false,
                 SharedStep::Write(next) => {
-                    match atom.compare_exchange(
-                        current,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
+                    match atom.compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
+                    {
                         Ok(_) => return true,
                         // A peer moved the word: re-classify what it became
                         // instead of writing over it (a reader count that

@@ -414,6 +414,7 @@ mod tests {
             &wie_cpu::TebInit {
                 stack_top: 0x2000_0000,
                 stack_limit: 0x1F80_0000,
+                deallocation_stack: 0x1F80_0000,
                 peb_va: 0x0000_0000_7EFD_2000,
                 client_process_id: u64::from(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID),
                 client_thread_id: 0x5678,
@@ -541,6 +542,7 @@ mod tests {
                 &wie_cpu::TebInit {
                     stack_top: 0x2010_0000,
                     stack_limit: 0x2000_0000,
+                    deallocation_stack: 0x2000_0000,
                     peb_va: 0x0000_0000_7EFD_2000,
                     client_process_id: u64::from(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID),
                     client_thread_id: 0x5678,
@@ -604,6 +606,7 @@ mod tests {
                 &wie_cpu::TebInit {
                     stack_top: 0x2000_0000,
                     stack_limit: 0x1F80_0000,
+                    deallocation_stack: 0x1F80_0000,
                     peb_va: 0x0000_0000_7EFD_2000,
                     client_process_id: u64::from(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID),
                     client_thread_id: 0x5678,
@@ -710,6 +713,7 @@ mod tests {
                 &wie_cpu::TebInit {
                     stack_top: 0x2010_0000,
                     stack_limit: 0x2000_0000,
+                    deallocation_stack: 0x2000_0000,
                     peb_va: 0x0000_0000_7EFD_2000,
                     client_process_id: u64::from(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID),
                     client_thread_id: 0x5678,

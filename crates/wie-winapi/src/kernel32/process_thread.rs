@@ -1,11 +1,11 @@
 use super::{
-    CREATE_SUSPENDED, Context, DEFAULT_MT_MAX_THREADS, DEFAULT_WORKER_STACK, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
+    CREATE_SUSPENDED, Context, DEFAULT_MT_MAX_THREADS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
     EXTENDED_STARTUPINFO_PRESENT, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
-    PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET, WORKER_STACK_REGION_BASE,
-    WORKER_STACK_REGION_END, WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState,
-    allocate_fake_heap_block, checked_address, low_u32, read_guest_utf16_lossy,
-    startup_info_handle_list, write_guest_u16, write_guest_u32, write_guest_u64,
+    PAGE_READWRITE, Result, STACK_SIZE_PARAM_IS_A_RESERVATION, THREAD_ENTRY_HOME_AND_RET,
+    WinApiHandlerResult, WinApiState, allocate_fake_heap_block, checked_address, low_u32,
+    read_guest_utf16_lossy, startup_info_handle_list, write_guest_u16, write_guest_u32,
+    write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
@@ -105,6 +105,43 @@ pub fn handle_get_current_thread_id(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let tid = u64::from(state.kernel.threads.current_tid());
     ctx.finish(tid)
 }
+/// Handles `KERNEL32.dll!GetCurrentThreadStackLimits`.
+///
+/// Windows reports the calling thread's `NT_TIB` stack bounds in place and
+/// returns nothing: `*LowLimit = TEB.StackLimit`, `*HighLimit =
+/// TEB.StackBase`. The TEB is already the authority here — the session writes
+/// both fields when it allocates the stack — so the answer is a GS-relative
+/// read of the calling thread's own TEB, whether that is the primary's fixed
+/// page or this worker's pool page.
+///
+/// A NULL out-pointer is skipped rather than dereferenced; the API returns
+/// `void`, so a caller that passes NULL has nothing to read back either way.
+pub fn handle_get_current_thread_stack_limits(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let low_out = ctx.engine.read_rcx()?;
+    let high_out = ctx.engine.read_rdx()?;
+    let teb = ctx.engine.gs_base();
+    let mut bytes = [0_u8; 8];
+    ctx.engine.mem_read(
+        teb + wie_cpu::guest_layout::TEB_STACK_LIMIT_OFFSET,
+        &mut bytes,
+    )?;
+    let low_limit = u64::from_le_bytes(bytes);
+    ctx.engine.mem_read(
+        teb + wie_cpu::guest_layout::TEB_STACK_BASE_OFFSET,
+        &mut bytes,
+    )?;
+    let high_limit = u64::from_le_bytes(bytes);
+    if low_out != 0 {
+        ctx.engine.mem_write(low_out, &low_limit.to_le_bytes())?;
+    }
+    if high_out != 0 {
+        ctx.engine.mem_write(high_out, &high_limit.to_le_bytes())?;
+    }
+    ctx.finish(0)
+}
+
 /// Handles `KERNEL32.dll!GetCurrentProcess`.
 pub fn handle_get_current_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     // Windows pseudohandle for the current process: (HANDLE)-1.
@@ -640,47 +677,6 @@ pub(crate) fn create_guest_callback_thread(
     spawn_guest_thread(engine, state, 0, callback, args, 0, 0)
 }
 
-/// Guest VA of worker stack slot `slot`.
-fn stack_base_for_slot(slot: u32) -> u64 {
-    WORKER_STACK_REGION_BASE.saturating_add(u64::from(slot).saturating_mul(WORKER_STACK_STRIDE))
-}
-
-/// Guest VA of worker stack slot `slot`, or `None` when the stack does not fit
-/// inside the worker stack region.
-///
-/// The region ends where the guest environment block starts, and the slot
-/// cursor only grows: a stack past that end would be the second claim on a
-/// range the session layout already mapped, and its entry frame would land in
-/// the environment block.
-fn worker_stack_slot(slot: u32, size: usize) -> Option<u64> {
-    let base = stack_base_for_slot(slot);
-    let end = base.saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
-    (base < WORKER_STACK_REGION_END && end <= WORKER_STACK_REGION_END).then_some(base)
-}
-
-/// How many slots a stack of `stack_size` bytes spans.
-///
-/// Slots are one [`WORKER_STACK_STRIDE`] apart, so a stack *larger* than the
-/// stride runs into the next slot and the two threads end up sharing frames:
-/// one thread's spills become the other's locals, which is how a live pointer
-/// turns into a small integer. A request is therefore charged every slot it
-/// touches, so two stacks never overlap.
-fn stack_slots_for(stack_size: usize) -> u32 {
-    let slots = u64::try_from(stack_size)
-        .unwrap_or(u64::MAX)
-        .div_ceil(WORKER_STACK_STRIDE)
-        .max(1);
-    let slots = u32::try_from(slots).unwrap_or(u32::MAX);
-    if slots > 1 {
-        tracing::warn!(
-            stack_size,
-            slots,
-            "worker stack exceeds one slot stride; reserving extra slots"
-        );
-    }
-    slots
-}
-
 fn spawn_guest_thread(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
@@ -700,62 +696,51 @@ fn spawn_guest_thread(
         return Ok((0, 0));
     }
 
-    // Cap workers: `total_threads` counts primary AND the running thread, which
-    // `by_tid` alone does not hold — sizing this from the table under-counted by
-    // exactly the caller and let one worker past the cap.
-    let live_workers = state
-        .kernel
-        .threads
-        .total_threads()
-        .saturating_sub(1)
-        .saturating_add(state.kernel.sync.pending_spawns.len())
-        .saturating_add(state.kernel.sync.suspended_spawns.len());
+    // Cap *live* workers: every spawn has its thread object registered by the
+    // time this runs (`register_thread`), so counting the unfinished ones is
+    // exactly "threads that exist right now" — a finished thread's slot is
+    // free again, as on Windows, and a churning thread pool does not run the
+    // cap out.
+    let live_workers = state.kernel.sync.live_thread_count();
     let max_workers = usize::try_from(max_worker_threads()).unwrap_or(64);
     if live_workers >= max_workers {
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
         return Ok((0, 0));
     }
 
-    let stack_size = if stack_size_raw == 0 {
-        DEFAULT_WORKER_STACK
-    } else {
-        usize::try_from(stack_size_raw).unwrap_or(DEFAULT_WORKER_STACK)
+    // `dwStackSize` is the reservation with this flag and an initial commit
+    // without it; the allocator reads the difference (see
+    // [`crate::kernel32::stack_alloc::StackArena`]).
+    let is_reservation = (flags & STACK_SIZE_PARAM_IS_A_RESERVATION) != 0;
+    // `dwStackSize == 0` means the image's `SizeOfStackReserve`, as on Windows.
+    let Some(allocation) = state
+        .kernel
+        .sync
+        .stacks
+        .reserve(stack_size_raw, is_reservation)
+    else {
+        state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
+        return Ok((0, 0));
     };
-    // Align up to page.
-    let stack_size = stack_size.saturating_add(0xfff) & !0xfff;
-    let stack_size = stack_size.max(0x1000);
-
-    let slot = state.kernel.sync.next_stack_slot;
-    state.kernel.sync.next_stack_slot = slot.saturating_add(stack_slots_for(stack_size));
-
-    // The slot is an address hint, never an override. When the region has no
-    // room left for this stack the thread takes free VA anywhere instead:
-    // `mem_map` accepts a range that already has an owner, so a fixed-VA
-    // fallback would hand the new thread a second claim on the block past the
-    // region's end and its entry frame would land in it.
-    let hinted = worker_stack_slot(slot, stack_size).map(|base| {
-        engine.virtual_alloc(base, stack_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    // One `MEM_RESERVE` for the whole span, then `MEM_COMMIT` for the stack —
+    // leaving the guard gap below it reserved, so an overflow faults there
+    // instead of reaching the neighbouring stack's live frames.
+    let span = usize::try_from(allocation.span()).unwrap_or(usize::MAX);
+    let commit = usize::try_from(allocation.commit()).unwrap_or(usize::MAX);
+    let reserve_result = engine.virtual_alloc(allocation.base(), span, MEM_RESERVE, PAGE_READWRITE);
+    let commit_result = reserve_result.and_then(|_reserved| {
+        engine.virtual_alloc(allocation.stack_limit(), commit, MEM_COMMIT, PAGE_READWRITE)
     });
-    let stack_base = match hinted {
-        Some(Ok(va)) => va,
-        _ => match engine.virtual_alloc(0, stack_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) {
-            Ok(va) => {
-                if !state.kernel.sync.stack_region_exhausted {
-                    state.kernel.sync.stack_region_exhausted = true;
-                    tracing::warn!(
-                        slot,
-                        stack_size,
-                        "worker stack region is full; later stacks take free VA"
-                    );
-                }
-                va
-            }
-            Err(_) => {
-                state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
-                return Ok((0, 0));
-            }
-        },
-    };
+    if commit_result.is_err() {
+        // Give the range back so a failed spawn does not eat the window.
+        drop(engine.virtual_free(allocation.base(), 0, wie_cpu::MEM_RELEASE));
+        state.kernel.sync.stacks.release(allocation);
+        state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
+        return Ok((0, 0));
+    }
+
+    let stack_base = allocation.stack_limit();
+    let stack_size = commit;
 
     let stack_top = stack_base.saturating_add(u64::try_from(stack_size).unwrap_or(0));
     let aligned_top = stack_top & !0xF_u64;
@@ -801,6 +786,7 @@ fn spawn_guest_thread(
         parameter: args.rcx,
         stack_base,
         stack_size,
+        stack: Some(allocation),
     };
     if (flags & CREATE_SUSPENDED) != 0 {
         state.kernel.sync.suspended_spawns.insert(handle, spawn);
@@ -1567,66 +1553,85 @@ mod tests {
     }
 
     /// Chromium asks for 8 MiB worker stacks, four at a time in the browser
-    /// process. A request that spans several slot strides must consume every
-    /// slot it touches, or the neighbouring threads' stacks overlap and their
-    /// frames alias — one thread's spill becomes the other's local.
+    /// process. Under the old fixed-stride cursor a request larger than the
+    /// stride overran its neighbour's slot, and the two threads' frames aliased
+    /// — one thread's spill became the other's local. Every stack the spawn
+    /// path hands out must therefore be disjoint from every other one.
     #[test]
     fn a_stack_larger_than_one_stride_keeps_the_next_threads_stack_clear() {
-        const EIGHT_MIB: usize = 0x80_0000;
-        let requests = [
-            EIGHT_MIB, EIGHT_MIB, EIGHT_MIB, EIGHT_MIB, 0x10_0000, 0x1000,
-        ];
-        let mut slot = 1_u32;
-        let mut taken: Vec<(u64, u64)> = Vec::new();
-        for size in requests {
-            let base = stack_base_for_slot(slot);
-            let size_u64 = u64::try_from(size).unwrap_or(u64::MAX);
-            taken.push((base, base.saturating_add(size_u64)));
-            slot = slot.saturating_add(stack_slots_for(size));
+        const EIGHT_MIB: u64 = 0x80_0000;
+        let mut engine = test_engine();
+        let mut state = test_state();
+        state.set_default_stack_size(0x10_0000);
+        for _ in 0..3 {
+            spawn_guest_thread(
+                &mut engine,
+                &mut state,
+                EIGHT_MIB,
+                0x5000,
+                GuestEntryArgs::default(),
+                0,
+                0,
+            )
+            .expect("spawn an 8 MiB thread");
         }
-        for (i, a) in taken.iter().enumerate() {
-            for b in taken.iter().skip(i + 1) {
-                assert!(a.1 <= b.0 || b.1 <= a.0, "{a:?} overlaps {b:?}");
+        // A request of 0 takes the image default, not the previous thread's.
+        spawn_guest_thread(
+            &mut engine,
+            &mut state,
+            0,
+            0x5000,
+            GuestEntryArgs::default(),
+            0,
+            0,
+        )
+        .expect("spawn a default-sized thread");
+
+        let spawned: Vec<_> = state
+            .kernel
+            .sync
+            .pending_spawns
+            .iter()
+            .map(|spawn| spawn.stack.expect("the session allocated this stack"))
+            .collect();
+        assert_eq!(spawned.len(), 4);
+        let commits: Vec<u64> = spawned.iter().map(|stack| stack.commit()).collect();
+        assert_eq!(commits, [EIGHT_MIB, EIGHT_MIB, EIGHT_MIB, 0x10_0000]);
+        for (i, a) in spawned.iter().enumerate() {
+            for b in spawned.iter().skip(i + 1) {
+                let (a_lo, a_hi) = (a.base(), a.base() + a.span());
+                let (b_lo, b_hi) = (b.base(), b.base() + b.span());
+                assert!(a_hi <= b_lo || b_hi <= a_lo, "{a:?} overlaps {b:?}");
             }
         }
-        // A request that fits one stride still costs one slot, so the default
-        // worker stack does not inflate the region.
-        assert_eq!(stack_slots_for(DEFAULT_WORKER_STACK), 1);
-        assert_eq!(stack_slots_for(EIGHT_MIB), 4);
+        // Each stack also keeps an unmapped guard gap below its committed
+        // range: an overflow faults there instead of reaching the stack below.
+        for stack in &spawned {
+            assert_eq!(
+                stack.stack_limit() - stack.base(),
+                wie_cpu::guest_layout::STACK_GUARD_SIZE
+            );
+        }
     }
 
-    /// The slot cursor only ever grows, and the region it walks is finite: past
-    /// its end the next base is the guest environment block. A stack placed
-    /// there is the second owner of pages the layout already mapped, and
-    /// `mem_map` does not refuse an occupied range, so the thread's entry frame
-    /// silently overwrites whatever was there.
+    /// A guest stack is placed inside the stack window and nowhere else — the
+    /// old cursor's failure mode was walking past its region into the guest
+    /// environment block, which `mem_map` accepted, so the new thread's entry
+    /// frame silently overwrote another owner's bytes.
     #[test]
     fn a_worker_stack_never_lands_on_pages_the_layout_already_mapped() {
         const ONE_MIB: usize = 0x10_0000;
-        // The guest environment block, the first thing mapped after the region.
-        const BLOCK: u64 = 0x3000_0000;
-        assert_eq!(
-            WORKER_STACK_REGION_END, BLOCK,
-            "the region has to end where the block starts"
-        );
+        // The first byte past the window: 4 GiB is where `GuestMemory`'s own
+        // free-VA scan starts, so this is the address a guest allocation may
+        // claim — the neighbour a stack must never reach into.
+        const BLOCK: u64 = wie_cpu::guest_layout::STACK_WINDOW_END;
+        assert_eq!(BLOCK, 0x1_0000_0000, "the window ends at 4 GiB");
         let mut engine = test_engine();
         let mut state = test_state();
-
-        // The first slot past the region: its base is the environment block.
-        let slot = u32::try_from((BLOCK - WORKER_STACK_REGION_BASE) / WORKER_STACK_STRIDE)
-            .expect("slot index fits u32");
-        assert_eq!(
-            stack_base_for_slot(slot),
-            BLOCK,
-            "the first slot past the region is the block that follows it"
-        );
-        state.kernel.sync.next_stack_slot = slot;
-
-        // Occupy it the way the session layout does, with a marker fill.
         assert_eq!(
             engine
                 .virtual_alloc(BLOCK, ONE_MIB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE,)
-                .expect("map the block that follows the region"),
+                .expect("map the block that follows the window"),
             BLOCK
         );
         let marker = vec![0xAA_u8; ONE_MIB];
@@ -1641,26 +1646,124 @@ mod tests {
             0,
             0,
         )
-        .expect("spawn a thread whose slot is taken");
-        let stacked = state
+        .expect("spawn a thread");
+        let stack = state
             .kernel
             .sync
             .pending_spawns
             .last()
             .expect("the spawn is pending")
-            .stack_base;
-        let size = u64::try_from(ONE_MIB).expect("size fits u64");
+            .stack
+            .expect("the session allocated this stack");
         assert!(
-            stacked < BLOCK || stacked >= BLOCK + size,
-            "stack {stacked:#x} lands on the block that follows the region"
+            stack.base() >= wie_cpu::guest_layout::STACK_WINDOW_BASE,
+            "stack {:#x} starts below the window",
+            stack.base()
+        );
+        assert!(
+            stack.stack_top() < BLOCK,
+            "stack {:#x} reaches the block after the window",
+            stack.stack_top()
         );
         let mut after = [0_u8; 8];
         engine
-            .mem_read(BLOCK + size - 0x28, &mut after)
+            .mem_read(BLOCK + ONE_MIB as u64 - 0x28, &mut after)
             .expect("read the block back");
         assert_eq!(
             after, [0xAA; 8],
             "the thread's entry frame overwrote the block's owner"
+        );
+    }
+
+    /// The reuse contract the allocator exists for: a stack's range is handed
+    /// to the next thread only after the thread that owned it is gone, and it
+    /// is handed out again — a churning pool must not consume the window.
+    #[test]
+    fn a_freed_stack_is_reused_by_the_next_thread() {
+        const EIGHT_MIB: u64 = 0x80_0000;
+        let mut engine = test_engine();
+        let mut state = test_state();
+        fn spawn(
+            engine: &mut wie_cpu::IcedCpu,
+            state: &mut WinApiState,
+        ) -> crate::kernel32::stack_alloc::StackAllocation {
+            spawn_guest_thread(
+                engine,
+                state,
+                EIGHT_MIB,
+                0x5000,
+                GuestEntryArgs::default(),
+                0,
+                0,
+            )
+            .expect("spawn a thread");
+            state
+                .kernel
+                .sync
+                .pending_spawns
+                .last()
+                .expect("the spawn is pending")
+                .stack
+                .expect("the session allocated this stack")
+        }
+        let first = spawn(&mut engine, &mut state);
+        let second = spawn(&mut engine, &mut state);
+        assert_ne!(
+            first.base(),
+            second.base(),
+            "two live threads share one stack range"
+        );
+        assert!(
+            second.base() >= first.stack_top() || first.base() >= second.stack_top(),
+            "live stacks overlap: {first:?} and {second:?}"
+        );
+
+        // The old thread is gone (its worker called this on the way out), so
+        // its range goes back to the window...
+        crate::kernel32::release_thread_stack(&mut engine, &mut state, first)
+            .expect("release the finished thread's stack");
+        // ...and the next thread takes it, guard gap and all.
+        let third = spawn(&mut engine, &mut state);
+        assert_eq!(third.base(), first.base());
+        assert_eq!(third.commit(), first.commit());
+        assert_ne!(third.base(), second.base());
+    }
+
+    /// `Release` of a stack that was never mapped is an error, not a silent
+    /// success: the allocator must not take a range back that still has an
+    /// owner.
+    #[test]
+    fn releasing_a_stack_twice_leaves_the_window_whole() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        spawn_guest_thread(
+            &mut engine,
+            &mut state,
+            0,
+            0x5000,
+            GuestEntryArgs::default(),
+            0,
+            0,
+        )
+        .expect("spawn a thread");
+        let stack = state
+            .kernel
+            .sync
+            .pending_spawns
+            .last()
+            .expect("the spawn is pending")
+            .stack
+            .expect("the session allocated this stack");
+        crate::kernel32::release_thread_stack(&mut engine, &mut state, stack)
+            .expect("first release");
+        assert!(
+            crate::kernel32::release_thread_stack(&mut engine, &mut state, stack).is_err(),
+            "the second release must fail: the range has no mapping left"
+        );
+        assert_eq!(
+            state.kernel.sync.stacks.free_bytes(),
+            state.kernel.sync.stacks.window_bytes(),
+            "the window is whole again"
         );
     }
 }
