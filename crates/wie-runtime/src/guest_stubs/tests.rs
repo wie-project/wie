@@ -69,6 +69,33 @@ fn get_current_thread_id_stub_reads_the_running_threads_teb() {
     );
 }
 
+/// `GetCurrentProcessId` reads `TEB.ClientId.UniqueProcess`, so a guest child
+/// process reports ITS pid.
+///
+/// A constant body (0x1234 for every session) is what a multi-process guest
+/// cannot survive: Chromium and Electron name mojo channels and shared memory by
+/// pid, and a child that answers its parent's pid never finds the channel the
+/// parent created for it.
+#[test]
+fn get_current_process_id_stub_reads_the_running_processes_teb() {
+    let cfg = GuestStubConfig::CLASSIFY_ONLY;
+    let kind = classify_guest_stub("KERNEL32.dll", "GetCurrentProcessId", &cfg)
+        .expect("GetCurrentProcessId classifies");
+    assert_eq!(kind, GuestStubKind::LoadCurrentProcessId);
+    let body = kind.encode(&cfg);
+    assert_eq!(
+        body,
+        vec![0x65, 0x8b, 0x04, 0x25, 0x40, 0x00, 0x00, 0x00, 0xc3],
+        "GetCurrentProcessId must be mov eax, [gs:0x40]; ret"
+    );
+    assert!(!kind.needs_real_guest_addresses());
+    assert!(!kind.needs_out_of_line_helper());
+    assert_eq!(
+        u32::try_from(wie_cpu::guest_layout::TEB_CLIENT_ID_PROCESS_OFFSET).unwrap_or(0),
+        0x40
+    );
+}
+
 /// FLS is per thread: both stubs address the running thread's own TEB array
 /// through GS, never one process-wide table.
 #[test]
