@@ -46,8 +46,6 @@ const STATUS_OBJECT_PATH_NOT_FOUND: u64 = 0xC000_003A;
 const STATUS_RESOURCE_DATA_NOT_FOUND: u64 = 0xC000_0089;
 /// `STATUS_VARIABLE_NOT_FOUND` — the environment block carries no such name.
 const STATUS_VARIABLE_NOT_FOUND: u64 = 0xC000_0100;
-/// Mirrors `kernel32`'s private `FAKE_CURRENT_PROCESS_ID`.
-const FAKE_PROCESS_ID: u64 = 0x1234;
 /// `STATUS_DLL_NOT_FOUND` — no module of that name is loaded.
 const STATUS_DLL_NOT_FOUND: u64 = 0xC000_0135;
 /// Wine's private `MEMORY_INFORMATION_CLASS` asking for a module's Unix-call
@@ -499,13 +497,18 @@ fn handle_nt_query_information_process(
         .wrapping_add(wie_cpu::guest_layout::TEB_PEB_OFFSET);
     let peb_base = read_u64(engine, teb_peb_va).unwrap_or(0);
     // ExitStatus, PebBaseAddress, AffinityMask, BasePriority, UniqueProcessId,
-    // InheritedFromUniqueProcessId (inherited-from stays NULL).
+    // InheritedFromUniqueProcessId — the same two ids `GetCurrentProcessId` and
+    // the child's `PROCESS_INFORMATION` carry, because a guest that cross-checks
+    // them (Chromium's process-type detection does) must not see two answers.
+    let process_id = u64::from(ctx.state.process.process_id);
+    let parent_process_id = u64::from(ctx.state.process.parent_process_id);
     let mut buf = [0_u8; 48];
     buf[0..4].copy_from_slice(&crate::STILL_ACTIVE.to_le_bytes());
     buf[8..16].copy_from_slice(&peb_base.to_le_bytes()); // PebBaseAddress
     buf[16..24].copy_from_slice(&1_u64.to_le_bytes()); // AffinityMask = 1
     buf[24..28].copy_from_slice(&BASE_PRIORITY_NORMAL.to_le_bytes());
-    buf[32..40].copy_from_slice(&FAKE_PROCESS_ID.to_le_bytes());
+    buf[32..40].copy_from_slice(&process_id.to_le_bytes());
+    buf[40..48].copy_from_slice(&parent_process_id.to_le_bytes());
     engine
         .mem_write(info_va, &buf)
         .context("failed to write PROCESS_BASIC_INFORMATION")?;

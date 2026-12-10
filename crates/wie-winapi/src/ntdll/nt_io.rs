@@ -10,7 +10,7 @@
 use anyhow::{Context, Result};
 
 use super::{
-    FAKE_PROCESS_ID, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
+    STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
     STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
 use crate::guest_memory::{
@@ -952,7 +952,9 @@ pub(super) fn handle_nt_query_information_thread(
     let mut thread_info = [0_u8; THREAD_BASIC_INFORMATION_SIZE];
     thread_info[0..4].copy_from_slice(&STILL_ACTIVE.to_le_bytes());
     thread_info[8..16].copy_from_slice(&engine.gs_base().to_le_bytes());
-    thread_info[16..24].copy_from_slice(&FAKE_PROCESS_ID.to_le_bytes());
+    // `ClientId.UniqueProcess`: this session's own pid, the same value its TEB
+    // carries — `thread_info` describes the thread, whose process is this one.
+    thread_info[16..24].copy_from_slice(&u64::from(ctx.state.process.process_id).to_le_bytes());
     thread_info[24..32].copy_from_slice(&tid.to_le_bytes());
     thread_info[32..40].copy_from_slice(&1_u64.to_le_bytes()); // AffinityMask
     // Priority stays 0 (NORMAL_PRIORITY_CLASS relative); BasePriority matches
