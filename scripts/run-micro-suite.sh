@@ -225,6 +225,8 @@ run_suite() {
     # Mojo channel CHILD halves: staged into their parent's bottle and driven
     # by it (the inherited pipe handle arrives on the command line).
     "mojo_child.exe" "mojo_child_fs.exe"
+    # Cross-process DuplicateHandle child half, driven by xproc_dup_fs.
+    "xproc_dup_child_fs.exe"
     # Instruction-gap targets: forms the backends do not run yet, each check
     # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
     # drop its entry here once it exits 0.

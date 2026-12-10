@@ -45,12 +45,19 @@ int main(void) {
     const wchar_t *argument;
 
     command_line = GetCommandLineW();
-    /* argv[0] is quoted by the CRT's own convention, so skip it. */
+    /* Skip argv[0], quoted or bare (the parent passes it unquoted). */
     if (command_line != NULL && *command_line == L'"') {
         command_line = wcschr(command_line + 1, L'"');
         if (command_line != NULL) {
             command_line++;
         }
+    } else if (command_line != NULL) {
+        while (*command_line != L'\0' && *command_line != L' ') {
+            command_line++;
+        }
+    }
+    while (command_line != NULL && *command_line == L' ') {
+        command_line++;
     }
     if (command_line == NULL) {
         FAIL(1, "no command line");
