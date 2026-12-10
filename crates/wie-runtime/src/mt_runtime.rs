@@ -1162,6 +1162,22 @@ impl ProcessResources {
                         lock(&pool).release(teb);
                         return;
                     }
+                    // This worker's per-thread heap cache, published through
+                    // its own TEB before it runs a single guest instruction.
+                    // Not fatal: a thread without a cache takes the shared
+                    // lock-free free lists.
+                    if let Err(e) = crate::guest_heap_accel::attach_thread_cache(
+                        &mut *engine,
+                        &cfg.layout,
+                        teb.va(),
+                    ) {
+                        tracing::warn!(
+                            tid,
+                            teb = format_args!("{:#x}", teb.va()),
+                            error = %e,
+                            "failed to attach the worker heap cache"
+                        );
+                    }
                     // Static TLS: the worker needs a data block per image with
                     // a TLS directory, published in ITS TEB's slot array — a
                     // `__declspec(thread)` access in this thread reads
@@ -1641,10 +1657,10 @@ fn worker_main(
     cpu_stats: WorkerCpuStats,
     worker_time: Arc<WorkerTimeStats>,
 ) {
-    let engine = run_worker(
+    let mut engine = run_worker(
         engine,
         shared_winapi,
-        shared_heap,
+        Arc::clone(&shared_heap),
         config,
         tid,
         lock_wait_stats,
@@ -1656,6 +1672,19 @@ fn worker_main(
     // worker's work visible to the session profile (the common case — a guest
     // that joins its threads has no live worker left to publish).
     cpu_stats.publish(engine.as_ref());
+    // Every exit path (guest `ExitThread`, the thread function returning,
+    // `TerminateThread`, a fault, the process dying) lands here, so this is the
+    // one place a thread's heap cache can be returned to the shared free lists.
+    // The thread is stopped and its engine is still alive, which is exactly the
+    // condition the host is allowed to touch another thread's cache under.
+    {
+        let mut heap = lock(&shared_heap);
+        let flushed =
+            crate::guest_heap_accel::flush_thread_cache(engine.as_mut(), &mut heap, teb.va());
+        if flushed > 0 {
+            tracing::debug!(tid, flushed, "flushed the worker's heap cache");
+        }
+    }
     // Engine is dead: its TEB page cannot be accessed anymore. Return the
     // page to the pool for the next worker (re-init zero-fills it).
     drop(engine);

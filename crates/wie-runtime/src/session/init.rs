@@ -897,6 +897,13 @@ impl super::RuntimeSession {
             .mem_map(layout.tls_blocks.base, layout.tls_blocks.size, data_rw)
             .context("failed to map static TLS block arena")?;
 
+        // Per-thread process-heap caches: one block per TEB slot, addressed
+        // through each thread's own TEB. The primary's is published here; a
+        // worker's right after its TEB is initialized.
+        engine
+            .mem_map(layout.heap_tcaches.base, layout.heap_tcaches.size, data_rw)
+            .context("failed to map per-thread heap cache region")?;
+
         let stack_limit = layout.stack.base;
 
         // Primary TEB: a whole `TEB_PAGE_SIZE` (two pages) at GS_BASE, since
@@ -1246,6 +1253,15 @@ impl super::RuntimeSession {
         heap.lock()
             .unwrap_or_else(|e| e.into_inner())
             .attach_guest_control(guest_heap_cfg.ctrl_va);
+
+        // The primary thread's heap cache, published through ITS TEB (the fixed
+        // `GS_BASE` page every GS-relative stub reads). Failure is not fatal: a
+        // thread without a cache takes the shared free lists.
+        if let Err(error) =
+            crate::guest_heap_accel::attach_thread_cache(&mut engine, &layout, primary_teb.va())
+        {
+            tracing::warn!(%error, "primary thread heap cache not attached");
+        }
 
         // Set the import resolver for dynamic DLL loading.
         {

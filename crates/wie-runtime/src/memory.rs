@@ -216,6 +216,20 @@ pub struct RuntimeMemoryLayout {
     /// area when its TEB is recycled from [`Self::worker_tebs`], so the bound is
     /// "every TEB slot × 64 KiB", not the number of threads ever created.
     pub tls_blocks: LayoutRegion,
+    /// Per-thread process-heap cache blocks, one slot per TEB.
+    ///
+    /// Each thread's in-guest `HeapAlloc`/`HeapFree` stub keeps a small
+    /// thread-local free list per size class here and reaches it through the
+    /// TEB (`guest_layout::TEB_HEAP_TCACHE_OFFSET`), so the hot path touches no
+    /// atomics. A slot is indexed exactly like a TEB (0 = the primary thread,
+    /// `1 + i` = worker TEB slot `i`), so a cache block is recycled when its
+    /// thread's TEB page is, and the host flushes the cache as the thread exits
+    /// (`GuestHeap::flush_thread_cache`).
+    ///
+    /// Deliberately *not* inside the heap arena: a cache block must never be a
+    /// block the allocator could hand out, or a `HeapFree` of it would splice
+    /// allocator metadata into a free list.
+    pub heap_tcaches: LayoutRegion,
     /// The process PEB page: `PEB`, its `PEB_LDR_DATA` and the
     /// `RTL_USER_PROCESS_PARAMETERS`.
     ///
@@ -405,6 +419,18 @@ impl RuntimeMemoryLayout {
                 size: 65 * wie_winapi::tls::TLS_THREAD_AREA_SIZE,
                 perms: RwxPerms::READ_WRITE,
             },
+            // One `HEAP_TCACHE_BLOCK_SIZE`-byte heap cache per TEB slot
+            // (`HEAP_TCACHE_SLOT_COUNT` × `HEAP_TCACHE_SLOT_STRIDE` = 0x10400,
+            // rounded up to 0x11000 because a region is page-sized), in the gap
+            // between the static-TLS arena (which ends at 0x7000_0091_0000) and
+            // the next reserved page.
+            heap_tcaches: LayoutRegion {
+                name: "heap_tcaches",
+                kind: RegionKind::Heap,
+                base: 0x0000_7000_00A0_0000,
+                size: 0x1_1000,
+                perms: RwxPerms::READ_WRITE,
+            },
             // One slot per identity string ([`ENV_COMMAND_LINE_A`] and friends),
             // sized to the Windows limit instead of sharing one 4 KiB page.
             // A Chromium child's command line is ~1 KB of text, so the page
@@ -487,7 +513,7 @@ impl RuntimeMemoryLayout {
     /// [`Self::validate`] checks pairwise. The PE image is runtime-known and
     /// added by [`Self::validate_with_image`].
     #[must_use]
-    pub const fn regions(&self) -> [LayoutRegion; 19] {
+    pub const fn regions(&self) -> [LayoutRegion; 20] {
         [
             self.fake_api,
             self.fast_api_stub,
@@ -504,6 +530,7 @@ impl RuntimeMemoryLayout {
             self.peb,
             self.worker_tebs,
             self.tls_blocks,
+            self.heap_tcaches,
             self.env_data,
             self.resource_data,
             self.process_heap,
