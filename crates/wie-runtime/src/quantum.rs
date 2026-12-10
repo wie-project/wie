@@ -362,6 +362,24 @@ pub(crate) fn dispatch_worker_policy(
             if let Some(WinApiControlSignal::ExitThread { code }) = e.downcast_ref() {
                 return Ok(Step::ExitThread(*code));
             }
+            // A worker that raised an exception nobody handled ends the
+            // PROCESS, not just itself: record the code the primary must
+            // report, stop every peer, and leave the guest at the raise site
+            // instead of resuming a frame that no longer exists.
+            if let Some(WinApiControlSignal::UnhandledException { code }) = e.downcast_ref() {
+                let recent = crate::api_ring::snapshot(core.soft_apis());
+                winapi_state.scheduler().set_exit_code(*code);
+                winapi_state.scheduler().mark_process_dying();
+                winapi_state.scheduler().broadcast_shutdown();
+                winapi_state.flush_console();
+                tracing::error!(
+                    code = format_args!("{code:#x}"),
+                    tid = winapi_state.active_tid(),
+                    last_apis = %recent.join(" <- "),
+                    "unhandled exception ends the process"
+                );
+                return Ok(Step::ExitThread(*code));
+            }
             if let Some(WinApiControlSignal::HostPark { reason }) = e.downcast_ref() {
                 winapi_state.publish_last_error_to_guest(core.engine());
                 // Flush coalesced publishes only when the worker is about
@@ -425,6 +443,35 @@ pub(crate) fn dispatch_worker_policy(
                     },
                 });
                 return Ok(Step::Next);
+            }
+            if let Some(WinApiControlSignal::ChildProcessSpawnRequested {
+                host_path,
+                guest_args,
+                // Informational today: the child always builds the standard
+                // WIE guest env.
+                inherit_environment: _,
+                inherited,
+                std_handles,
+            }) = e.downcast_ref()
+            {
+                // Chromium launches its renderer, GPU and utility children from
+                // worker threads. The spawn body is the primary pump's
+                // (`session/child_spawn.rs`): it drops the WinAPI lock around
+                // the child build and its host thread, then writes the handles
+                // into THIS thread's pending slot so the handler's re-entry
+                // completes on the thread that called `CreateProcessW`.
+                let caller_tid = winapi_state.active_tid();
+                return Ok(crate::session::child_spawn::spawn_child_process(
+                    core,
+                    guard,
+                    caller_tid,
+                    crate::session::child_spawn::ChildSpawnRequest {
+                        host_path: host_path.clone(),
+                        guest_args: guest_args.clone(),
+                        inherited: inherited.clone(),
+                        std_handles: *std_handles,
+                    },
+                ));
             }
             tracing::warn!(
                 tid = format_args!("{:#x}", winapi_state.active_tid()),
@@ -496,6 +543,15 @@ impl<'a> QuantumCore<'a> {
     /// Soft fake-API table the hook range resolves through.
     pub(crate) fn soft_apis(&self) -> &crate::hooks::SoftApiTable {
         &self.config.soft_apis
+    }
+
+    /// Guest TID of this session's primary thread.
+    ///
+    /// A child session's primary thread carries the same constant, so the
+    /// child-spawn body reports it as the child's `dwThreadId` from either the
+    /// primary pump or a worker.
+    pub(crate) fn primary_tid(&self) -> u32 {
+        self.config.primary_tid.0
     }
 
     /// Run `f` with the engine and the WinAPI lock held. The lock is released
@@ -1118,11 +1174,13 @@ impl<'a> QuantumCore<'a> {
                     invalid_memory: result.invalid_memory,
                 };
                 if outcome.invalid_memory.hit {
+                    let soft_apis = self.soft_apis().clone();
                     crate::session::fault_capture(
                         self.engine,
                         &guard,
                         guard.active_tid(),
                         &outcome.invalid_memory,
+                        &soft_apis,
                     );
                     // Route through guest SEH before terminating.
                     match wie_winapi::port::dispatch_hardware_fault(
@@ -1257,6 +1315,11 @@ impl<'a> QuantumCore<'a> {
         // load when profiling is off (see `LockWaitStats::mark_holder`).
         let (wait_stats, tid) = (self.lock_wait_stats, u64::from(self.tid));
         let _holder = wait_stats.mark_holder(tid, address);
+        // Remember this stop for the fault report (see `crate::api_ring`): the
+        // handler that answered wrongly a few stops before a trap is what
+        // names the cause, and the guest prints nothing when the trap is the
+        // crash. One relaxed store, no formatting, no lock.
+        crate::api_ring::record(address);
         // Dispatch — the delegate owns the guard (bridges / callbacks / child
         // spawns release and re-acquire the lock through the core).
         hooks.dispatch(self, guard, &resolved, address, api_index)
@@ -1375,36 +1438,6 @@ impl<'a> QuantumCore<'a> {
                 {
                     let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
                     winapi_state.scheduler().finish_cv_park(self.tid, woken);
-                }
-                if !woken && Self::is_process_dying(winapi, stats) {
-                    on_dying();
-                }
-                None
-            }
-            HostParkReason::IocpWait {
-                port,
-                observed_gen,
-                timeout_ms,
-            } => {
-                // Park on the port's wake outside the WinAPI lock, record the
-                // outcome, and re-enter: the handler dequeues the announced
-                // packet or answers WAIT_TIMEOUT.
-                drain();
-                let wake = {
-                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    wie_winapi::port::resolve_iocp_wake(&mut winapi_state, port)
-                };
-                let winapi = self.winapi;
-                let stats = self.lock_wait_stats;
-                let woken = wake.is_some_and(|wake| {
-                    wake.wait(observed_gen, timeout_ms, || {
-                        drain();
-                        Self::is_process_dying(winapi, stats)
-                    })
-                });
-                {
-                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    wie_winapi::port::finish_iocp_park(&mut winapi_state, self.tid, woken);
                 }
                 if !woken && Self::is_process_dying(winapi, stats) {
                     on_dying();
@@ -2179,6 +2212,39 @@ mod tests {
         assert!(matches!(step, Step::ExitThread(42)));
         let winapi_state = lock(&winapi);
         assert!(winapi_state.is_process_dying());
+    }
+
+    /// A worker that raises an unhandled exception ends the PROCESS: the
+    /// policy records the code the primary must report, marks the process
+    /// dying so its peers stop, and leaves the thread — it does not resume the
+    /// frame after the `RaiseException`, which on Chromium's out-of-memory path
+    /// re-raises forever.
+    #[test]
+    fn default_dispatch_ends_the_process_on_an_unhandled_exception() {
+        let (mut config, winapi, heap, stats) = test_env();
+        let (raise_va, _) = config
+            .soft_apis
+            .intern("KERNEL32.dll", "RaiseException", 0)
+            .expect("intern");
+        let mut engine = mock_engine();
+        engine.rcx = 0xE000_0008;
+        engine.rdx = 1; // EXCEPTION_NONCONTINUABLE
+        engine.script.push_back(hook_run(raise_va));
+        let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+        let mut hooks = DefaultHooks;
+
+        let step = core.step(&mut hooks).expect("step");
+        assert!(
+            matches!(step, Step::ExitThread(0xE000_0008)),
+            "the raising thread exits with the exception code, got {step:?}"
+        );
+        let winapi_state = lock(&winapi);
+        assert!(winapi_state.is_process_dying(), "peers must stop too");
+        assert_eq!(
+            winapi_state.worker_exit_code(),
+            Some(0xE000_0008),
+            "the primary reports the code the raise named"
+        );
     }
 
     /// `claim_hook_locked` runs before the callback trampoline / SEH / resolve

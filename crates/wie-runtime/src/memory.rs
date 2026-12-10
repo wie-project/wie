@@ -654,7 +654,11 @@ pub(crate) fn default_winapi_state(
     // measurement overrides on top. Both stay here rather than moving into
     // `wie-winapi`: `WIE_GUEST_ENV` is a runtime knob, and the environment is
     // an input to the session, not a property of the state's shape.
-    let mut environment = vec![(directinput_var.to_string(), directinput_value.to_string())];
+    let mut environment: Vec<(String, String)> = wie_winapi::port::DEFAULT_ENVIRONMENT
+        .iter()
+        .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    environment.push((directinput_var.to_string(), directinput_value.to_string()));
     apply_host_guest_env_overrides(&mut environment);
 
     // The remaining fields — the magic handle bases, the empty collections, the
