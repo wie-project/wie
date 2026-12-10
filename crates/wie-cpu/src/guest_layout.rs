@@ -30,8 +30,19 @@ pub const TEB_STACK_LIMIT_OFFSET: u64 = 0x10;
 
 /// Offset of `NT_TIB.Self` (the TEB self pointer).
 pub const TEB_SELF_OFFSET: u64 = 0x30;
-/// The fake guest process id (`GetCurrentProcessId`, `TEB.ClientId.UniqueProcess`).
-pub const FAKE_GUEST_PROCESS_ID: u64 = 0x1234;
+/// The ROOT guest process's pid: what `GetCurrentProcessId` reports in the
+/// session the CLI launched, and the id every child pid is allocated above.
+///
+/// One session per guest process, and every session reports its OWN value here
+/// (`GetCurrentProcessId`, `TEB.ClientId.UniqueProcess`,
+/// `PROCESS_BASIC_INFORMATION.UniqueProcessId`). This constant is the root's,
+/// not "the" pid: a guest child gets a distinct pid from the parent's
+/// `SyncState`, because Chromium and Electron key IPC channel and shared-memory
+/// names on the process id and assert the child's `GetCurrentProcessId` equals
+/// the parent's `PROCESS_INFORMATION.dwProcessId`.
+pub const ROOT_GUEST_PROCESS_ID: u32 = 0x1234;
+
+const _: () = assert!(ROOT_GUEST_PROCESS_ID == 0x1234);
 
 /// Offset of `TEB.ClientId.UniqueProcess` — the process id `GetCurrentProcessId`
 /// reports.
@@ -159,6 +170,16 @@ pub const HEAP_CTRL_HEAD_BASE: u64 = 8;
 pub const HEAP_CTRL_HEAD_STRIDE: u64 = 8;
 /// Heap control block size in bytes (bump cursor + all freelist heads).
 pub const HEAP_CTRL_SIZE: usize = 8 + HEAP_SIZE_CLASS_COUNT * 8;
+/// Heap control block: the 32-bit spinlock word, immediately after the heads.
+///
+/// Every writer of the control block holds it — the in-guest `HeapAlloc`/
+/// `HeapFree` stubs with a locked `xchg`, and the host's
+/// `GuestHeap::alloc_coherent`/`free_coherent` through the same word — because
+/// a lost update on a freelist head hands the same block to two owners, and the
+/// second owner's bytes land in the first owner's live object.
+pub const HEAP_CTRL_LOCK_OFFSET: u64 = HEAP_CTRL_SIZE as u64;
+/// Size of the spinlock word in bytes.
+pub const HEAP_CTRL_LOCK_SIZE: u64 = 4;
 /// Per-block size header written at `payload - 8` (bump and size-class paths).
 pub const HEAP_BLOCK_HEADER_SIZE: u64 = 8;
 /// Payload alignment (16 bytes) applied by bump allocation.
@@ -209,6 +230,11 @@ const _: () = assert!(HEAP_CTRL_BUMP_OFFSET == 0);
 const _: () = assert!(HEAP_CTRL_HEAD_BASE == 8);
 const _: () = assert!(HEAP_CTRL_HEAD_STRIDE == 8);
 const _: () = assert!(HEAP_CTRL_SIZE == 8 + HEAP_SIZE_CLASS_COUNT * 8);
+// The lock word is read and written by a host atomic, so it must be 4-byte
+// aligned inside the control page, and the whole block must fit in that page
+// (`guest_heap_ctrl` is one 4 KiB region).
+const _: () = assert!(HEAP_CTRL_LOCK_OFFSET % HEAP_CTRL_LOCK_SIZE == 0);
+const _: () = assert!(HEAP_CTRL_LOCK_OFFSET + HEAP_CTRL_LOCK_SIZE <= 0x1000);
 const _: () = assert!(HEAP_BLOCK_HEADER_SIZE == 8);
 const _: () = assert!(HEAP_PAYLOAD_ALIGN == 16);
 const _: () = assert!(matches!(

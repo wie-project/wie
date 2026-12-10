@@ -434,6 +434,13 @@ impl VmCpu {
 
     /// A guest access that stage 1 refused for good, reported as iced reports
     /// it: `rip` at the instruction, the size of its operand.
+    ///
+    /// The `[FAULT]` line this produces carries the address and the access, and
+    /// neither says which abort the vCPU actually took: a stage-1 permission
+    /// fault, a stage-2 translation fault on a page `GuestMemory` does not map,
+    /// and an abort whose status was not one stage 1 answers all arrive here as
+    /// "access violation at `far`". The syndrome is the only evidence that
+    /// separates them, so it is logged once, here, where the fault is.
     fn access_violation(&mut self, syndrome: u64, pc: u64, far: u64) -> RunUntilHook {
         // What the host reads next is the guest's state at the fault.
         self.vm.restore_fault_flags().ok();
@@ -446,6 +453,24 @@ impl VmCpu {
                 size = operand_size(&bytes, guest).unwrap_or(size);
             }
         }
+        tracing::error!(
+            syndrome = format_args!("{syndrome:#x}"),
+            // `EC`: 0x24/0x25 is a data abort from a lower EL.
+            ec = format_args!("{:#x}", syndrome >> 26),
+            // `DFSC`: the low six bits — 0b0001xx stage-1 translation,
+            // 0b0010xx stage-2 translation, 0b0011xx permission, 0b10xxxx the
+            // alignment/SError cases `fault_in` never answers.
+            dfsc = format_args!("{:#x}", syndrome & 0x3f),
+            isv = (syndrome >> 24) & 1,
+            sas = (syndrome >> 22) & 0b11,
+            srt = (syndrome >> 16) & 0b1_1111,
+            pc = format_args!("{pc:#x}"),
+            guest = format_args!("{:#x}", self.origin(pc).unwrap_or(0)),
+            far = format_args!("{far:#x}"),
+            size,
+            write = access_type(syndrome) == 1,
+            "vm: guest data abort refused"
+        );
         RunUntilHook {
             code: CodeHookOutcome::default(),
             invalid_memory: InvalidMemoryAccess {
@@ -1307,6 +1332,10 @@ impl CpuEngine for VmCpu {
 
     fn mem_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
         lock_rd(&self.mem).write(address, bytes)
+    }
+
+    fn mem_atomic_swap_u32(&mut self, address: u64, value: u32) -> Result<u32, CpuError> {
+        lock_rd(&self.mem).atomic_swap_u32(address, value)
     }
 
     fn mem_read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), CpuError> {
