@@ -6,7 +6,8 @@ use crate::hooks::{
     RuntimeFakeApiEntry, SoftApiTable, collect_stub_entries, resolve_import_fake_va,
 };
 use crate::memory::{
-    DEFAULT_LAYOUT, RuntimeMemoryLayout, build_default_environment_strings_w,
+    DEFAULT_LAYOUT, ENV_COMMAND_LINE_A, ENV_COMMAND_LINE_W, ENV_ENVIRONMENT_W, ENV_MODULE_FILE_A,
+    ENV_MODULE_FILE_W, RuntimeMemoryLayout, build_default_environment_strings_w, check_slot_fits,
     default_winapi_environment, default_winapi_state, write_process_identity_strings,
 };
 use crate::mt_runtime::{ProcessConfig, ProcessResources};
@@ -968,35 +969,14 @@ impl super::RuntimeSession {
             )
             .context("failed to map entry environment data memory")?;
 
-        let command_line_a_ptr = layout
-            .env_data
-            .base
-            .checked_add(0x100)
-            .context("entry command line A pointer overflow")?;
-
-        let command_line_w_ptr = layout
-            .env_data
-            .base
-            .checked_add(0x200)
-            .context("entry command line W pointer overflow")?;
-
-        let environment_strings_w_ptr = layout
-            .env_data
-            .base
-            .checked_add(0x400)
-            .context("entry environment strings W pointer overflow")?;
-
-        let module_file_name_a_ptr = layout
-            .env_data
-            .base
-            .checked_add(0x700)
-            .context("entry module file name A pointer overflow")?;
-
-        let module_file_name_w_ptr = layout
-            .env_data
-            .base
-            .checked_add(0x800)
-            .context("entry module file name W pointer overflow")?;
+        // Each identity string gets its own slot (see `memory::EnvSlot`); the
+        // shared page this replaced put the environment block 512 bytes past the
+        // wide command line, which cut every child's command line short.
+        let command_line_a_ptr = layout.env_slot_va(ENV_COMMAND_LINE_A);
+        let command_line_w_ptr = layout.env_slot_va(ENV_COMMAND_LINE_W);
+        let environment_strings_w_ptr = layout.env_slot_va(ENV_ENVIRONMENT_W);
+        let module_file_name_a_ptr = layout.env_slot_va(ENV_MODULE_FILE_A);
+        let module_file_name_w_ptr = layout.env_slot_va(ENV_MODULE_FILE_W);
         t_phase = phase("teb+env-addrs", t_phase);
 
         // Effective volume roots: explicit session options win, else `WIE_ROOT`
@@ -1047,14 +1027,7 @@ impl super::RuntimeSession {
         // IWAD + resource WAD; the host exe dir is outside the bottle).
         stage_wad_payload(&volumes, path, &process.module_path)?;
         t_phase = phase("vfs-wad-stage", t_phase);
-        write_process_identity_strings(
-            &mut engine,
-            command_line_a_ptr,
-            command_line_w_ptr,
-            module_file_name_a_ptr,
-            module_file_name_w_ptr,
-            &process,
-        )?;
+        write_process_identity_strings(&mut engine, &layout, &process)?;
 
         // Publish cwd for in-guest GetCurrentDirectoryW (Microsoft Learn path string).
         crate::guest_stubs::publish_cwd_wide(
@@ -1066,6 +1039,7 @@ impl super::RuntimeSession {
         t_phase = phase("identity-strings", t_phase);
 
         let environment_strings_w = build_default_environment_strings_w()?;
+        check_slot_fits(ENV_ENVIRONMENT_W, environment_strings_w.len())?;
 
         engine
             .mem_write(environment_strings_w_ptr, &environment_strings_w)

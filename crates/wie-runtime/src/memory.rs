@@ -44,6 +44,96 @@ const fn layout_size(size: usize) -> u64 {
     size as u64
 }
 
+/// One identity string's slot inside [`RuntimeMemoryLayout::env_data`].
+///
+/// The strings live in fixed slots because the guest reads them through plain
+/// pointers in the PEB's process parameters, but each one is sized for what it
+/// can actually hold rather than sharing a page: a Chromium child's command line
+/// is ~1 KB of text (2 KB of UTF-16), and the shared 4 KiB page this replaced
+/// put the environment block 512 bytes past the wide command line, so the block
+/// cut every child's command line short at its 256th character. The GPU process
+/// then decoded a truncated `--gpu-preferences` base64 and died on its own
+/// `CHECK`.
+///
+/// Sizes follow the Windows limit: `CreateProcessW` accepts 32,767 characters,
+/// which is 32 KiB ANSI and 64 KiB UTF-16 including the terminating NUL. A
+/// longer string fails the session (see [`check_slot_fits`]) instead of writing
+/// into its neighbour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnvSlot {
+    /// Byte offset from [`RuntimeMemoryLayout::env_data`]'s base.
+    pub(crate) offset: u64,
+    /// Bytes the slot holds, including a string's terminating NUL.
+    pub(crate) len: u64,
+}
+
+/// `GetCommandLineA`'s string: 32,767 ANSI characters plus NUL.
+pub(crate) const ENV_COMMAND_LINE_A: EnvSlot = EnvSlot {
+    offset: 0x0_0000,
+    len: 0x8000,
+};
+/// `GetCommandLineW`'s string: 32,767 UTF-16 units plus NUL.
+pub(crate) const ENV_COMMAND_LINE_W: EnvSlot = EnvSlot {
+    offset: 0x0_8000,
+    len: 0x1_0000,
+};
+/// The `RTL_USER_PROCESS_PARAMETERS.Environment` block (UTF-16, double NUL).
+pub(crate) const ENV_ENVIRONMENT_W: EnvSlot = EnvSlot {
+    offset: 0x1_8000,
+    len: 0x2000,
+};
+/// `GetModuleFileNameA(NULL, …)`'s string.
+pub(crate) const ENV_MODULE_FILE_A: EnvSlot = EnvSlot {
+    offset: 0x1_A000,
+    len: 0x800,
+};
+/// `GetModuleFileNameW(NULL, …)`'s string.
+pub(crate) const ENV_MODULE_FILE_W: EnvSlot = EnvSlot {
+    offset: 0x1_A800,
+    len: 0x1000,
+};
+
+/// Every identity-string slot, in address order.
+pub(crate) const ENV_SLOTS: [EnvSlot; 5] = [
+    ENV_COMMAND_LINE_A,
+    ENV_COMMAND_LINE_W,
+    ENV_ENVIRONMENT_W,
+    ENV_MODULE_FILE_A,
+    ENV_MODULE_FILE_W,
+];
+
+/// Size of the [`RuntimeMemoryLayout::env_data`] region: the last slot's end.
+const ENV_DATA_SIZE: usize = 0x1_C000;
+
+/// Compile-time gate: the identity-string slots fit `env_data`, sit on a
+/// two-byte boundary (they are UTF-16), and never overlap — the property the
+/// one-page layout this replaced did not have.
+const _: () = {
+    let size = layout_size(ENV_DATA_SIZE);
+    let mut i = 0;
+    while i < ENV_SLOTS.len() {
+        let slot = ENV_SLOTS[i];
+        assert!(
+            slot.offset + slot.len <= size,
+            "an identity string slot runs past the end of env_data"
+        );
+        assert!(
+            slot.offset.is_multiple_of(2),
+            "an identity string slot is not UTF-16 aligned"
+        );
+        let mut j = i + 1;
+        while j < ENV_SLOTS.len() {
+            let other = ENV_SLOTS[j];
+            assert!(
+                slot.offset + slot.len <= other.offset || other.offset + other.len <= slot.offset,
+                "two identity string slots overlap"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
 /// Guest virtual-memory layout used by the WIE runtime.
 ///
 /// Centralizes hardcoded address ranges so they can be inspected, documented,
@@ -315,11 +405,18 @@ impl RuntimeMemoryLayout {
                 size: 65 * wie_winapi::tls::TLS_THREAD_AREA_SIZE,
                 perms: RwxPerms::READ_WRITE,
             },
+            // One slot per identity string ([`ENV_COMMAND_LINE_A`] and friends),
+            // sized to the Windows limit instead of sharing one 4 KiB page.
+            // A Chromium child's command line is ~1 KB of text, so the page
+            // layout it had before let the wide command line run into the
+            // environment block, which the GPU process then read back as a
+            // command line its own `--gpu-preferences` base64 no longer
+            // survived.
             env_data: LayoutRegion {
                 name: "env",
                 kind: RegionKind::Env,
                 base: 0x0000_0000_3000_0000,
-                size: 0x1000,
+                size: ENV_DATA_SIZE,
                 perms: RwxPerms::READ_WRITE,
             },
             // Immediately above the primary TEB (its two pages end at
@@ -348,6 +445,12 @@ impl RuntimeMemoryLayout {
     #[must_use]
     pub const fn process_heap_shadow_base(self) -> u64 {
         self.process_heap.base + self.process_heap_shadow_delta
+    }
+
+    /// The guest VA of an identity-string slot in `env_data`.
+    #[must_use]
+    pub(crate) const fn env_slot_va(&self, slot: EnvSlot) -> u64 {
+        self.env_data.base + slot.offset
     }
 
     /// The shadow heap region (same size as the heap, at base + delta).
@@ -701,42 +804,85 @@ pub(crate) fn default_winapi_environment(
     }
 }
 
+/// One guest write of an identity string: the VA it lands on and the bytes it
+/// carries. Its slot is the one whose VA this is — see [`ENV_SLOTS`].
+#[derive(Debug)]
+pub(crate) struct IdentityStringWrite {
+    /// Guest VA, `env_data.base + slot.offset`.
+    pub(crate) va: u64,
+    /// NUL-terminated bytes.
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Fail when `len` bytes do not fit `slot`.
+///
+/// The alternative is what the shared env page did: write past the slot and
+/// truncate whichever string came next, silently.
+pub(crate) fn check_slot_fits(slot: EnvSlot, len: usize) -> Result<()> {
+    let capacity = usize::try_from(slot.len).context("slot length does not fit usize")?;
+    if len > capacity {
+        bail!("identity string of {len} bytes does not fit its {capacity}-byte slot");
+    }
+    Ok(())
+}
+
+/// The command line and module path a session publishes, as guest writes.
+///
+/// Split out of [`write_process_identity_strings`] so the placement can be
+/// checked without a CPU engine: the failure this shape prevents — a long
+/// command line overwriting a neighbour, or a neighbour overwriting it — is a
+/// question about the layout alone, and a session is too heavy to build in a
+/// test that only wants to answer it.
+pub(crate) fn identity_string_writes(
+    layout: &RuntimeMemoryLayout,
+    process: &wie_pe::ProcessIdentity,
+) -> Result<Vec<IdentityStringWrite>> {
+    let mut writes = Vec::with_capacity(4);
+    for (slot, bytes) in [
+        // The ANSI command line is what `GetCommandLineA` returns; the module
+        // file name APIs return the full guest path when available.
+        (ENV_COMMAND_LINE_A, ansi_string_bytes(&process.command_line)),
+        (
+            ENV_COMMAND_LINE_W,
+            utf16_string_bytes(&process.command_line),
+        ),
+        (ENV_MODULE_FILE_A, ansi_string_bytes(&process.module_path)),
+        (ENV_MODULE_FILE_W, utf16_string_bytes(&process.module_path)),
+    ] {
+        check_slot_fits(slot, bytes.len())?;
+        writes.push(IdentityStringWrite {
+            va: layout.env_slot_va(slot),
+            bytes,
+        });
+    }
+    Ok(writes)
+}
+
 /// Writes command line + module path strings for a process into the env data page.
 pub(crate) fn write_process_identity_strings(
     engine: &mut dyn wie_cpu::CpuEngine,
-    command_line_a_ptr: u64,
-    command_line_w_ptr: u64,
-    module_file_name_a_ptr: u64,
-    module_file_name_w_ptr: u64,
+    layout: &RuntimeMemoryLayout,
     process: &wie_pe::ProcessIdentity,
 ) -> Result<()> {
-    let mut cmd_a = process.command_line.as_bytes().to_vec();
-    cmd_a.push(0);
-    engine
-        .mem_write(command_line_a_ptr, &cmd_a)
-        .context("failed to write entry ANSI command line")?;
-
-    write_utf16_string(engine, command_line_w_ptr, &process.command_line)
-        .context("failed to write entry UTF-16 command line")?;
-
-    // Module file name APIs return the full guest path when available.
-    let mut mod_a = process.module_path.as_bytes().to_vec();
-    mod_a.push(0);
-    engine
-        .mem_write(module_file_name_a_ptr, &mod_a)
-        .context("failed to write entry ANSI module file name")?;
-
-    write_utf16_string(engine, module_file_name_w_ptr, &process.module_path)
-        .context("failed to write entry UTF-16 module file name")?;
+    for write in identity_string_writes(layout, process)? {
+        engine
+            .mem_write(write.va, &write.bytes)
+            .context("failed to write an entry identity string")?;
+    }
 
     Ok(())
 }
 
-pub(crate) fn write_utf16_string(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    address: u64,
-    value: &str,
-) -> Result<()> {
+/// `value` as NUL-terminated ANSI bytes.
+fn ansi_string_bytes(value: &str) -> Vec<u8> {
+    let mut bytes = value.as_bytes().to_vec();
+    bytes.push(0);
+
+    bytes
+}
+
+/// `value` as NUL-terminated UTF-16LE bytes.
+fn utf16_string_bytes(value: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
 
     for unit in value.encode_utf16() {
@@ -745,9 +891,7 @@ pub(crate) fn write_utf16_string(
 
     bytes.extend_from_slice(&0_u16.to_le_bytes());
 
-    engine
-        .mem_write(address, &bytes)
-        .context("failed to write UTF-16 string")
+    bytes
 }
 
 pub(crate) fn build_default_environment_strings_w() -> Result<Vec<u8>> {
@@ -776,4 +920,152 @@ pub(crate) fn build_default_environment_strings_w() -> Result<Vec<u8>> {
     bytes.extend_from_slice(&0_u16.to_le_bytes());
 
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Chromium GPU child's command line, as the browser builds it: the
+    /// `--gpu-preferences` switch carries the base64 the child parses before
+    /// anything else, and the line runs past 900 characters.
+    const CHROMIUM_GPU_COMMAND_LINE: &str = concat!(
+        "VSCodium.exe --type=gpu-process --disable-gpu-sandbox --no-sandbox ",
+        "--user-data-dir=C:\\Users\\WIE\\AppData\\Roaming\\VSCodium ",
+        "--gpu-preferences=UAAAAAAAAADgAAAEAAAAAAAAAAAAAGAAOAAAAAAAAAABAAAAAAAAAAAAAAAAAAAA",
+        "AgAAAAAAAAAAAAAAAAAAABgAAAAAAAAAGAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAACAAAAAAAAAA= ",
+        "--field-trial-handle=1744830472,i,3916218623060270,1831113904004226635,262144 ",
+        "--enable-features=EarlyEstablishGpuChannel,EstablishGpuChannelAsync ",
+        "--disable-features=CalculateNativeWinOcclusion,DropInputEventsWhilePaintHolding ",
+        "--trace-process-track-uuid=3190708988185955192 ",
+        "--mojo-platform-channel-handle=1459617801 /prefetch:2"
+    );
+
+    fn chromium_child_identity() -> wie_pe::ProcessIdentity {
+        wie_pe::ProcessIdentity {
+            module_file_name: String::from("VSCodium.exe"),
+            module_path: String::from(r"C:\Program Files\vscodium\VSCodium.exe"),
+            current_directory: String::from(r"C:\Program Files\vscodium"),
+            command_line: String::from(CHROMIUM_GPU_COMMAND_LINE),
+        }
+    }
+
+    /// Every identity string lives in its own slot and nothing else writes over
+    /// it.
+    ///
+    /// This is the regression: the strings shared one 4 KiB page, 512 bytes
+    /// apart, so the wide command line of a Chromium child ran into the
+    /// environment block and the block's first NUL cut `--gpu-preferences` at
+    /// its 256th character. The GPU process then failed to base64-decode it and
+    /// died on its own `CHECK`.
+    #[test]
+    fn identity_strings_do_not_overlap_for_a_chromium_child() {
+        let layout = RuntimeMemoryLayout::default();
+        let identity = chromium_child_identity();
+        let writes = identity_string_writes(&layout, &identity)
+            .expect("a Chromium child's identity strings must fit their slots");
+        assert_eq!(writes.len(), 4, "two command lines and two module paths");
+
+        let environment_w = build_default_environment_strings_w()
+            .expect("the default environment block must build");
+        let mut ranges: Vec<(u64, u64, &'static str)> = Vec::new();
+        let mut command_line_w: Option<(u64, u64)> = None;
+        for write in &writes {
+            let len = u64::try_from(write.bytes.len()).expect("string length fits u64");
+            let slot = ENV_SLOTS
+                .iter()
+                .find(|slot| layout.env_slot_va(**slot) == write.va)
+                .expect("every write targets one of the identity string slots");
+            assert!(
+                len <= slot.len,
+                "a {} byte string overflows its {} byte slot",
+                len,
+                slot.len
+            );
+            let in_region =
+                write.va >= layout.env_data.base && write.va + len <= layout.env_data.end();
+            assert!(in_region, "an identity string left the env region");
+            if *slot == ENV_COMMAND_LINE_W {
+                command_line_w = Some((write.va, len));
+            }
+            ranges.push((write.va, write.va + len, "identity string"));
+        }
+        ranges.push((
+            layout.env_slot_va(ENV_ENVIRONMENT_W),
+            layout.env_slot_va(ENV_ENVIRONMENT_W)
+                + u64::try_from(environment_w.len()).expect("env block length fits u64"),
+            "environment block",
+        ));
+
+        for (index, (start, end, name)) in ranges.iter().enumerate() {
+            for (other_start, other_end, other_name) in ranges.iter().skip(index + 1) {
+                assert!(
+                    end <= other_start || other_end <= start,
+                    "{name} at {start:#x}..{end:#x} overlaps {other_name} at \
+                     {other_start:#x}..{other_end:#x}"
+                );
+            }
+        }
+
+        // The switch the GPU process parses first must survive whole: the value
+        // runs from just past `--gpu-preferences=` to the next space, and the
+        // wide command line is where the guest reads it from.
+        let (base, len) = command_line_w.expect("the wide command line is one of the writes");
+        let at = CHROMIUM_GPU_COMMAND_LINE
+            .find("--gpu-preferences=")
+            .expect("the fixture carries the switch")
+            + "--gpu-preferences=".len();
+        let value_end = CHROMIUM_GPU_COMMAND_LINE[at..]
+            .find(' ')
+            .expect("the switch value ends at a space")
+            + at;
+        let value_bytes = u64::try_from((value_end - at) * 2).expect("value length fits u64");
+        let value_va = base + u64::try_from(at * 2).expect("value offset fits u64");
+        let value_range = (value_va, value_va + value_bytes);
+        assert_eq!(
+            value_bytes, 280,
+            "the fixture's base64 value is 140 characters"
+        );
+        for (start, end, name) in &ranges {
+            if *start == base && *end == base + len {
+                continue;
+            }
+            assert!(
+                value_range.1 <= *start || *end <= value_range.0,
+                "{name} at {start:#x}..{end:#x} overwrites the --gpu-preferences value at \
+                 {value_range:#x?}"
+            );
+        }
+    }
+
+    /// A string too long for its slot fails the session instead of writing into
+    /// the string that follows it.
+    #[test]
+    fn an_over_long_string_fails_instead_of_overwriting_its_neighbour() {
+        let layout = RuntimeMemoryLayout::default();
+        let mut identity = chromium_child_identity();
+        // One character past the wide slot's capacity (32,767 UTF-16 units).
+        identity.command_line =
+            "x".repeat(usize::try_from(ENV_COMMAND_LINE_W.len).expect("slot length fits usize"));
+        let error = identity_string_writes(&layout, &identity)
+            .expect_err("a command line longer than its slot must fail");
+        assert!(
+            error.to_string().contains("does not fit its"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// The slots tile `env_data` without gaps or overlaps, which is what makes
+    /// the region's size a constant instead of a remainder.
+    #[test]
+    fn identity_string_slots_are_disjoint_and_utf16_aligned() {
+        let layout = RuntimeMemoryLayout::default();
+        for slot in ENV_SLOTS {
+            assert_eq!(slot.offset % 2, 0, "a UTF-16 slot starts on an odd byte");
+            assert!(
+                layout.env_data.base + slot.offset + slot.len <= layout.env_data.end(),
+                "a slot runs past the end of the env region"
+            );
+        }
+    }
 }
