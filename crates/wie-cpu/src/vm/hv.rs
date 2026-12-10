@@ -50,7 +50,7 @@ const UPPER: u64 = 0xFFFF_8000_0000_0000;
 /// a code cache for every slot. Anonymous memory, so an unused slot costs
 /// address space only — a slot maps its cache when its vCPU comes up, and never
 /// touches the words of one that did not.
-const UPPER_SIZE: u64 = CODE_BASE + SLOTS as u64 * CODE_STRIDE;
+const UPPER_SIZE: u64 = (CODE_BASE + SLOTS as u64 * CODE_STRIDE).next_multiple_of(1 << 20);
 const VECTORS: u64 = 0;
 /// vCPUs the machine can host, one per thread: each has its own code cache,
 /// lookup table, vector area and shadow stack, because all four hold addresses
@@ -93,6 +93,8 @@ const _: () = assert!(CODE_BASE + SLOTS as u64 * CODE_STRIDE <= UPPER_SIZE);
 const _: () = assert!(MEM_SIZE + PHYSICAL_SIZE <= IMAGE_IPA);
 const _: () = assert!(IMAGE_IPA + IMAGE_WINDOW <= HOST_IPA);
 const _: () = assert!(HOST_IPA + HOST_WINDOW <= 1 << 40);
+// Apple Silicon `hv_vm_map` requires host-page (16 KiB) alignment on size.
+const _: () = assert!(PHYSICAL_SIZE.is_multiple_of(0x4000));
 
 /// Stubs behind the vectors that move `v0`..`v15`, which FFI cannot pass.
 const LOAD_VECTORS: u64 = 0x800;
