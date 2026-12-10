@@ -1663,6 +1663,11 @@ pub struct SessionInit {
     pub bottle_root: Option<std::path::PathBuf>,
     /// Host bridge root for guest `D:`.
     pub drive_d_root: Option<std::path::PathBuf>,
+    /// This process's pid (`ProcessState::process_id`); the root session passes
+    /// `ROOT_GUEST_PROCESS_ID`, a spawned child the pid its parent allocated.
+    pub process_id: u32,
+    /// The spawning process's pid, 0 for the root session.
+    pub parent_process_id: u32,
 }
 
 impl WinApiState {
@@ -1685,6 +1690,11 @@ impl WinApiState {
             }
             crate::vfs::VolumeConfig::from_parts(init.bottle_root.clone(), drive_d)
         };
+        // This process's TID block: the root session's is 0, so its primary and
+        // worker ids are the documented constants; a child's is offset, because
+        // guest TIDs are a system-wide namespace and two sessions numbering from
+        // the same base would report one `GetCurrentThreadId` for two threads.
+        let tid_base = crate::session_tid_base(init.process_id);
         Ok(Self {
             display: DisplayMetrics::default(),
             heap_state: HeapState {
@@ -1696,6 +1706,8 @@ impl WinApiState {
                 fls_slots: Vec::new(),
             },
             process: ProcessState {
+                process_id: init.process_id,
+                parent_process_id: init.parent_process_id,
                 last_error: 0,
                 next_registry_key_handle: RegistryKeyHandle::from(0x0000_0000_7000_0000),
                 registry_keys: Vec::new(),
@@ -1712,7 +1724,7 @@ impl WinApiState {
                 main_module_accelerators: Vec::new(),
             },
             kernel: KernelState {
-                threads: ThreadState::primary(),
+                threads: ThreadState::with_tid_base(tid_base),
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::new(),
                 wine_dbg_prefix: ahash::HashMap::new(),
@@ -1745,7 +1757,9 @@ impl WinApiState {
             },
             dll_states: DllStateMap::new(),
             guest_calls: crate::guest_call::GuestCallStack::default(),
-            message_queue: Arc::new(Mutex::new(present::MessageQueue::default())),
+            message_queue: Arc::new(Mutex::new(present::MessageQueue::with_primary_tid(
+                crate::session_primary_tid(init.process_id),
+            ))),
             module_state: ModuleState {
                 loaded_modules: ahash::HashMap::new(),
                 import_resolver: None,
@@ -1778,6 +1792,8 @@ impl WinApiState {
                 fls_slots: Vec::new(),
             },
             process: ProcessState {
+                process_id: wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+                parent_process_id: 0,
                 last_error: 0,
                 next_registry_key_handle: RegistryKeyHandle::from(0),
                 registry_keys: Vec::new(),
