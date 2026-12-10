@@ -152,12 +152,16 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     // with nothing queued parks and re-enters instead of returning EOF.
     let is_pipe = crate::kernel32::os_floor::is_pipe_handle(state, handle);
     if is_pipe {
+        // Argument 5 is `LPOVERLAPPED`: a port-associated handle completes
+        // through the port, not through `lpNumberOfBytesRead`.
+        let overlapped = arg(engine, 4).unwrap_or(0);
         return crate::kernel32::os_floor::handle_pipe_read(
             ctx,
             handle,
             buffer_va,
             bytes_to_read,
             bytes_read_va,
+            overlapped,
         );
     }
 
@@ -435,12 +439,14 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     // (park + re-enter) when it is full.
     let is_pipe = crate::kernel32::os_floor::is_pipe_handle(state, handle);
     if is_pipe {
+        let overlapped = arg(engine, 4).unwrap_or(0);
         return crate::kernel32::os_floor::handle_pipe_write(
             ctx,
             handle,
             buffer_va,
             bytes_to_write,
             bytes_written_va,
+            overlapped,
         );
     }
 

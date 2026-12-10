@@ -5,11 +5,11 @@ use super::{
     ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, FAKE_DISK_CLUSTERS, FAKE_DISK_GIB,
     FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, FILE_ATTRIBUTE_ARCHIVE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_BEGIN, FILE_CURRENT, FILE_END, FILE_TYPE_CHAR, FILE_TYPE_DISK,
-    FILE_TYPE_UNKNOWN, FIXED_SYSTEM_FILETIME, FindHandle, HandlerContext, INVALID_FILE_ATTRIBUTES,
-    INVALID_HANDLE_VALUE, INVALID_SET_FILE_POINTER, LOGICAL_DRIVE_TCHARS, OPEN_ALWAYS,
-    OPEN_EXISTING, OpenGuestFile, Path, Result, TRUNCATE_EXISTING, WinApiHandlerResult,
-    WinApiState, checked_address, get_user_profile_dir, is_main_module_path, low_u32,
-    read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_u64,
+    FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FIXED_SYSTEM_FILETIME, FindHandle, HandlerContext,
+    INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE, INVALID_SET_FILE_POINTER, LOGICAL_DRIVE_TCHARS,
+    OPEN_ALWAYS, OPEN_EXISTING, OpenGuestFile, Path, Result, TRUNCATE_EXISTING,
+    WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir, is_main_module_path,
+    low_u32, read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_u64,
     read_wide_string_from_cpu, ret_bool_true, ret_u64, write_guest_u16, write_guest_u32,
     write_guest_u64, write_guest_utf16_units,
 };
@@ -54,6 +54,16 @@ pub fn handle_get_file_type(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         // disk answer sends its open path down a seek probe a device cannot
         // satisfy.
         _ if find_open_file(state, handle).is_some_and(|file| file.null_device) => FILE_TYPE_CHAR,
+        // A pipe is its own file type on Windows, and a guest that asks is
+        // deciding whether the handle can be seeked: answering UNKNOWN sends
+        // Chromium's channel setup down a `GetFileInformationByHandle` probe
+        // that a pipe cannot satisfy.
+        _ if crate::kernel32::os_floor::is_pipe_handle(state, handle)
+            || state.ipc().is_pipe_handle(handle) =>
+        {
+            state.process.last_error = 0;
+            FILE_TYPE_PIPE
+        }
         _ if is_open_file_handle(state, handle) => FILE_TYPE_DISK,
         _ => FILE_TYPE_UNKNOWN,
     };

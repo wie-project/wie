@@ -236,6 +236,19 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
         return ctx.finish(1);
     }
 
+    // A named-pipe end lives in the OS floor's table, and it is the handle a
+    // multi-process guest duplicates most: the Mojo channel keeps a copy per
+    // peer so closing one does not tear the pipe down.
+    if let Some(new_handle) = crate::kernel32::os_floor::duplicate_pipe_end(state, source_handle) {
+        state.ipc().set_inheritable(new_handle, inherit);
+        if close_source {
+            let _closed = crate::kernel32::os_floor::close_pipe_end(state, source_handle);
+        }
+        engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
+        state.set_process_last_error(0);
+        return ctx.finish(1);
+    }
+
     // Console std handles: libuv's `uv_tty_init` duplicates the std handle so
     // it can own its copy independently. Returning the same fake handle works
     // because `CloseHandle` is a no-op on std handles and console APIs match
