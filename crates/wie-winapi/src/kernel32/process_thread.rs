@@ -1081,6 +1081,12 @@ pub(crate) fn create_process(
         startup_info_va,
         inherit_handle_list.as_deref(),
     )?;
+    // A section's content lives in the parent's *view* until it is unmapped, and
+    // a child copies the section when it maps it: publish the parent's live
+    // views of what it is handing over, or the child reads a zero-filled
+    // section (Chromium's FieldTrialAllocator calls that corruption and kills
+    // the GPU process).
+    crate::kernel32::ipc::flush_section_views(engine, state, &inherited.handles);
 
     if !state
         .window_state()
