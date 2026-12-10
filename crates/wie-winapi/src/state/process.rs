@@ -98,6 +98,17 @@ pub struct FileIoState {
     pub host_file_mounts: Vec<HostFileMount>,
     pub virtual_files: Vec<VirtualGuestFile>,
     pub open_files: HashMap<u64, OpenGuestFile>,
+    /// Directory enumerations in progress, keyed by the open directory handle
+    /// they belong to. Dropped by `CloseHandle`.
+    pub dir_scans: HashMap<u64, DirScan>,
+    /// Byte-range locks held through `LockFile` / `LockFileEx`.
+    ///
+    /// WIE runs one guest process over one host filesystem, so this table *is*
+    /// the lock manager: two overlapping ranges conflict only if both are
+    /// records here. A conflict is what a guest's single-instance check
+    /// observes (`ERROR_LOCK_VIOLATION`), and it is the whole point of
+    /// implementing the pair rather than returning TRUE unconditionally.
+    pub file_locks: Vec<FileByteLock>,
     pub next_file_handle: FileHandle,
     pub next_resource_handle: ResourceHandle,
     pub resources: Vec<ResourceRecord>,
@@ -287,6 +298,21 @@ pub struct HostFileMount {
     pub host_path: std::path::PathBuf,
 }
 
+/// NT directory enumeration behind one open directory handle.
+///
+/// `NtQueryDirectoryFile` is a cursor API: the first call matches the whole mask
+/// and each later call on the same handle continues where the previous one
+/// stopped, until `STATUS_NO_MORE_FILES`. The matches and the position between
+/// calls live here, keyed by handle in [`FileIoState::dir_scans`], so they
+/// survive until `CloseHandle` (or a `RestartScan` call re-matches the mask).
+#[derive(Debug, Clone)]
+pub struct DirScan {
+    /// Entries the scan matched, in VFS order (`.` and `..` first).
+    pub entries: Vec<vfs::DirEntry>,
+    /// How many of them the caller has already received.
+    pub cursor: usize,
+}
+
 /// One open guest file handle returned by `CreateFile*`.
 #[derive(Debug, Clone)]
 pub struct OpenGuestFile {
@@ -370,6 +396,36 @@ impl OpenGuestFile {
         } else {
             vfs::FILE_ATTRIBUTE_ARCHIVE
         }
+    }
+}
+
+/// One byte-range lock held through `LockFile` / `LockFileEx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileByteLock {
+    /// Handle the lock was taken through.
+    pub handle: u64,
+    /// First byte of the locked range.
+    pub offset: u64,
+    /// Byte length of the range; a request of 0 means "to end of file" and is
+    /// stored as [`u64::MAX`], so overlap arithmetic needs no special case.
+    pub length: u64,
+    /// `LOCKFILE_EXCLUSIVE_LOCK`: an exclusive range excludes every other lock,
+    /// a shared one only excludes exclusive ranges.
+    pub exclusive: bool,
+}
+
+impl FileByteLock {
+    /// Whether the two half-open ranges intersect.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.offset < other.offset.saturating_add(other.length)
+            && other.offset < self.offset.saturating_add(self.length)
+    }
+
+    /// Whether a lock request conflicts with this one.
+    #[must_use]
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        (self.exclusive || other.exclusive) && self.overlaps(other)
     }
 }
 

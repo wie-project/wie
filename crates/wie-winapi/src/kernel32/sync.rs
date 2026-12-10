@@ -747,11 +747,13 @@ pub fn handle_sleep_condition_variable_srw(
     } else {
         crate::sync_obj::CvLockKind::SrwExclusive { lock: srw_lock }
     };
-    state
-        .kernel
-        .sync
-        .cv_pending
-        .insert(tid, crate::sync_obj::PendingCvWait { lock, timed_out: false });
+    state.kernel.sync.cv_pending.insert(
+        tid,
+        crate::sync_obj::PendingCvWait {
+            lock,
+            timed_out: false,
+        },
+    );
     Err(crate::WinApiControlSignal::HostPark {
         reason: crate::HostParkReason::ConditionVariable {
             cv: variable_va,
@@ -1723,11 +1725,9 @@ mod tests {
         .expect("EnterCriticalSection");
 
         write_regs(&mut engine, LOCK_VA, cs_va, 0xffff_ffff);
-        let park_err = crate::kernel32::handle_sleep_condition_variable_cs(&mut HandlerContext::new(
-            &mut engine,
-            test_environment(),
-            &mut state,
-        ))
+        let park_err = crate::kernel32::handle_sleep_condition_variable_cs(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
         .expect_err("Phase 1 must park");
         let Some(crate::WinApiControlSignal::HostPark {
             reason:
@@ -1765,7 +1765,10 @@ mod tests {
             &mut state,
         ))
         .expect("Phase 2 re-entry");
-        assert_eq!(done.return_value, 1, "woken SleepConditionVariableCS returns TRUE");
+        assert_eq!(
+            done.return_value, 1,
+            "woken SleepConditionVariableCS returns TRUE"
+        );
     }
 
     /// `SleepConditionVariableSRW` releases and re-acquires the SRW lock
@@ -1817,18 +1820,22 @@ mod tests {
         // Phase 2 re-acquires SRW exclusive and returns TRUE (1).
         write_regs(&mut engine, LOCK_VA, srw_va, 0xffff_ffff);
         engine.write_r9(0).ok();
-        let done = crate::kernel32::handle_sleep_condition_variable_srw(
-            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
-        )
+        let done = crate::kernel32::handle_sleep_condition_variable_srw(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
         .expect("Phase 2 re-entry");
         assert_eq!(done.return_value, 1);
 
         // Zero-ms timeout returns FALSE (0) with ERROR_TIMEOUT (1460).
         write_regs(&mut engine, LOCK_VA, srw_va, 0);
         engine.write_r9(0).ok();
-        let timed = crate::kernel32::handle_sleep_condition_variable_srw(
-            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
-        )
+        let timed = crate::kernel32::handle_sleep_condition_variable_srw(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
         .expect("0ms timeout");
         assert_eq!(timed.return_value, 0);
         assert_eq!(state.process.last_error, 1460);
