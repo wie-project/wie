@@ -1,3 +1,5 @@
+use crate::win64_args::arg;
+
 use super::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_EXISTS,
     ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HandlerContext, Result, WinApiHandlerResult,
@@ -301,6 +303,127 @@ pub(crate) fn write_guest_file_bytes(
     true
 }
 
+// ── ReplaceFile ─────────────────────────────────────────────────────────────
+
+/// Win32 `ERROR_UNABLE_TO_REMOVE_REPLACED` — the file being replaced could not
+/// be set aside, so nothing was changed.
+const ERROR_UNABLE_TO_REMOVE_REPLACED: u32 = 1175;
+/// Win32 `ERROR_UNABLE_TO_MOVE_REPLACEMENT` — the replacement could not be
+/// moved into place.
+const ERROR_UNABLE_TO_MOVE_REPLACEMENT: u32 = 1176;
+
+/// Shared body of `ReplaceFileA` / `ReplaceFileW`.
+fn replace_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let replaced_va = engine.read_rcx()?;
+    let replacement_va = engine.read_rdx()?;
+    let backup_va = engine.read_r8()?;
+    let _flags = engine.read_r9()?;
+    let _exclude = arg(engine, 4).unwrap_or(0);
+    let _reserved = arg(engine, 5).unwrap_or(0);
+    let read = |engine: &mut dyn wie_cpu::CpuEngine, va: u64| -> Result<String> {
+        if va == 0 {
+            return Ok(String::new());
+        }
+        if wide {
+            read_wide_string_from_cpu(engine, va, PATH_ARG_MAX)
+        } else {
+            read_ansi_string_from_cpu(engine, va, PATH_ARG_MAX)
+        }
+    };
+    let replaced = read(engine, replaced_va)?;
+    let replacement = read(engine, replacement_va)?;
+    let backup = if backup_va == 0 {
+        None
+    } else {
+        Some(read(engine, backup_va)?)
+    };
+    let return_value =
+        finish_replace_file(&mut *ctx.state, &replaced, &replacement, backup.as_deref());
+    ctx.finish(return_value)
+}
+
+/// Handles `KERNEL32.dll!ReplaceFileW`.
+///
+/// `ReplaceFile` is the atomic-ish "write a file by writing a sibling and
+/// swapping it in" idiom everything from a browser profile to the registry hive
+/// uses: the replaced file is set aside (to the backup path when one is given,
+/// otherwise deleted) and the replacement takes its name. Windows does this
+/// through the filesystem's own replace primitive; the VFS is a plain host
+/// directory, so the three steps are done explicitly and each failure reports
+/// the same error code Windows would.
+///
+/// Scope: both paths must live on a mapped volume. WIE's virtual (session-only)
+/// files have no directory entry to swap, and every caller of this API writes
+/// into the bottle.
+pub fn handle_replace_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    replace_file(ctx, true)
+}
+
+/// Handles `KERNEL32.dll!ReplaceFileA`.
+pub fn handle_replace_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    replace_file(ctx, false)
+}
+
+/// Replace `replaced` with `replacement`, optionally keeping `replaced` as
+/// `backup`, through the VFS.
+pub(crate) fn finish_replace_file(
+    state: &mut WinApiState,
+    replaced: &str,
+    replacement: &str,
+    backup: Option<&str>,
+) -> u64 {
+    if replaced.is_empty() || replacement.is_empty() {
+        state.process.last_error = ERROR_PATH_NOT_FOUND;
+        return 0;
+    }
+    state.file_io.sync_volumes();
+    let cwd = state.file_io.cwd_utf8();
+    let full_replaced = resolve_full_windows_path(&cwd, replaced);
+    let full_replacement = resolve_full_windows_path(&cwd, replacement);
+    let (Some(target), Some(source)) = (
+        crate::vfs::guest_path_to_host(&state.file_io.volumes, &full_replaced),
+        crate::vfs::guest_path_to_host(&state.file_io.volumes, &full_replacement),
+    ) else {
+        state.process.last_error = ERROR_PATH_NOT_FOUND;
+        return 0;
+    };
+    if !target.host.exists() || !source.host.exists() {
+        state.process.last_error = ERROR_FILE_NOT_FOUND;
+        return 0;
+    }
+
+    // Set the replaced file aside. With a backup path the old file must be
+    // renamed away *before* the replacement takes its name, which is what keeps
+    // the window in which neither file exists as small as the host allows.
+    if let Some(backup_path) = backup.filter(|path| !path.is_empty()) {
+        let full_backup = resolve_full_windows_path(&cwd, backup_path);
+        let Some(mapped_backup) =
+            crate::vfs::guest_path_to_host(&state.file_io.volumes, &full_backup)
+        else {
+            state.process.last_error = ERROR_PATH_NOT_FOUND;
+            return 0;
+        };
+        if mapped_backup.host.exists() {
+            drop(crate::vfs::remove_file_host(&mapped_backup.host));
+        }
+        if crate::vfs::rename_host(&target.host, &mapped_backup.host).is_err() {
+            state.process.last_error = ERROR_UNABLE_TO_REMOVE_REPLACED;
+            return 0;
+        }
+    } else if crate::vfs::remove_file_host(&target.host).is_err() {
+        state.process.last_error = ERROR_UNABLE_TO_REMOVE_REPLACED;
+        return 0;
+    }
+
+    if crate::vfs::rename_host(&source.host, &target.host).is_err() {
+        state.process.last_error = ERROR_UNABLE_TO_MOVE_REPLACEMENT;
+        return 0;
+    }
+    state.process.last_error = 0;
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +454,113 @@ mod tests {
         engine.write_rcx(rcx).ok();
         engine.write_rdx(rdx).ok();
         engine.write_r8(r8).ok();
+    }
+
+    /// Path arguments for the ReplaceFile cases below.
+    const REPLACED_VA: u64 = 0x5000;
+    const REPLACEMENT_VA: u64 = 0x6000;
+    const BACKUP_VA: u64 = 0x7000;
+
+    fn replace_bottle_state(root: &std::path::Path) -> crate::WinApiState {
+        let mut state = test_state_with_bump_heap();
+        state.file_io.bottle_root = Some(root.to_path_buf());
+        state.file_io.volumes = VolumeConfig {
+            bottle_root: Some(root.to_path_buf()),
+            drive_d_root: None,
+        };
+        state
+    }
+
+    /// The replacement takes the replaced file's name, and the replaced
+    /// contents are gone.
+    #[test]
+    fn replace_file_w_swaps_the_two_files() {
+        let root = temp_bottle("replace");
+        std::fs::write(root.join("drive_c").join("target.dat"), b"old").expect("seed replaced");
+        std::fs::write(root.join("drive_c").join("staged.dat"), b"new").expect("seed replacement");
+        let mut engine = test_engine();
+        let mut state = replace_bottle_state(&root);
+        write_wide(&mut engine, REPLACED_VA, r"C:\target.dat");
+        write_wide(&mut engine, REPLACEMENT_VA, r"C:\staged.dat");
+        engine.write_rcx(REPLACED_VA).ok();
+        engine.write_rdx(REPLACEMENT_VA).ok();
+        engine.write_r8(0).ok();
+        engine.write_r9(0).ok();
+
+        let result = crate::kernel32::handle_replace_file_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("ReplaceFileW");
+
+        assert_eq!(result.return_value, 1);
+        assert_eq!(state.process.last_error, 0);
+        assert_eq!(
+            std::fs::read(root.join("drive_c").join("target.dat")).expect("read target"),
+            b"new".to_vec()
+        );
+        assert!(
+            !root.join("drive_c").join("staged.dat").exists(),
+            "the replacement was moved, not copied"
+        );
+    }
+
+    #[test]
+    fn replace_file_w_keeps_the_backup() {
+        let root = temp_bottle("replace-backup");
+        std::fs::write(root.join("drive_c").join("target.dat"), b"old").expect("seed replaced");
+        std::fs::write(root.join("drive_c").join("staged.dat"), b"new").expect("seed replacement");
+        let mut engine = test_engine();
+        let mut state = replace_bottle_state(&root);
+        write_wide(&mut engine, REPLACED_VA, r"C:\target.dat");
+        write_wide(&mut engine, REPLACEMENT_VA, r"C:\staged.dat");
+        write_wide(&mut engine, BACKUP_VA, r"C:\target.bak");
+        engine.write_rcx(REPLACED_VA).ok();
+        engine.write_rdx(REPLACEMENT_VA).ok();
+        engine.write_r8(BACKUP_VA).ok();
+        engine.write_r9(0).ok();
+
+        let result = crate::kernel32::handle_replace_file_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("ReplaceFileW");
+
+        assert_eq!(result.return_value, 1);
+        assert_eq!(
+            std::fs::read(root.join("drive_c").join("target.bak")).expect("read backup"),
+            b"old".to_vec()
+        );
+        assert_eq!(
+            std::fs::read(root.join("drive_c").join("target.dat")).expect("read target"),
+            b"new".to_vec()
+        );
+    }
+
+    #[test]
+    fn replace_file_w_reports_a_missing_replaced_file() {
+        let root = temp_bottle("replace-missing");
+        std::fs::write(root.join("drive_c").join("staged.dat"), b"new").expect("seed replacement");
+        let mut engine = test_engine();
+        let mut state = replace_bottle_state(&root);
+        write_wide(&mut engine, REPLACED_VA, r"C:\absent.dat");
+        write_wide(&mut engine, REPLACEMENT_VA, r"C:\staged.dat");
+        engine.write_rcx(REPLACED_VA).ok();
+        engine.write_rdx(REPLACEMENT_VA).ok();
+        engine.write_r8(0).ok();
+        engine.write_r9(0).ok();
+
+        let result = crate::kernel32::handle_replace_file_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("ReplaceFileW");
+
+        assert_eq!(result.return_value, 0);
+        assert_eq!(state.process.last_error, 2, "ERROR_FILE_NOT_FOUND");
     }
 
     #[test]
