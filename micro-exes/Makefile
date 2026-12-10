@@ -675,18 +675,22 @@ $(OUT)/font_enum.exe: font_enum/main.c | $(OUT)
 	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lgdi32 -luser32
 	@echo "built $@"
 
-# KERNEL32 (child_proc): the child spawned by spawn_child; exits 42.
+# KERNEL32 (child_proc): the child spawned by spawn_child. Verifies its own
+# identity (pid == TEB.ClientId.UniqueProcess == PROCESS_BASIC_INFORMATION's
+# UniqueProcessId) and publishes it for the parent, then exits 42.
+# `-lntdll` for NtQueryInformationProcess: mingw's default libraries stop at
+# kernel32/msvcrt.
 child_proc: $(OUT)/child_proc.exe
 
 $(OUT)/child_proc.exe: child_proc/main.c | $(OUT)
-	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lntdll
 	@echo "built $@"
 
 # KERNEL32 (spawn_child): CreateProcessW -> WaitForSingleObject -> GetExitCodeProcess==42.
 spawn_child: $(OUT)/spawn_child.exe
 
 $(OUT)/spawn_child.exe: spawn_child/main.c | $(OUT)
-	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lpsapi
 	@echo "built $@"
 
 # KERNEL32 (worker_spawn): a WORKER thread's CreateProcessW -> wait -> exit
