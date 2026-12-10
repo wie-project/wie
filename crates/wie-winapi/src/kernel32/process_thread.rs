@@ -1352,6 +1352,19 @@ pub fn handle_open_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         state.process.last_error = 0;
         return ctx.finish(handle);
     }
+    // A child naming its PARENT. This session registers only the children it
+    // spawned, so the process that spawned *it* has no object here — and a
+    // sandboxed child needs one: Chromium's renderer duplicates handles FROM
+    // the browser (`DuplicateHandle(browser, …)`), and `OpenProcess(parent_pid)`
+    // is the only handle it can name it by. The registered object never
+    // finishes, which is the honest approximation: the parent may outlive the
+    // child, and nothing in the emulator runs the parent's exit path on the
+    // child's behalf.
+    if state.process.parent_process_id != 0 && pid == state.process.parent_process_id {
+        let (handle, _object) = state.kernel.sync.register_process(pid);
+        state.process.last_error = 0;
+        return ctx.finish(handle);
+    }
     state.process.last_error = ERROR_INVALID_PARAMETER;
     ctx.finish(0)
 }

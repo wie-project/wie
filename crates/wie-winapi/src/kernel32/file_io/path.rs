@@ -174,9 +174,54 @@ pub fn handle_get_user_profile_directory_a(
     let size_va = engine.read_r8()?;
     get_user_profile_dir(ctx, name_va, size_va, false)
 }
+/// The guest pid a `DuplicateHandle` process-handle argument names.
+///
+/// `NULL` and the pseudohandle constants (`(HANDLE)-1` `GetCurrentProcess`, and
+/// `-2` / `-3`, which WIE's callers pass too — it models no process objects, so
+/// every pseudohandle resolves to "this process") all mean the calling process.
+/// Anything else must be a live `KernelObject::Process`, so a handle to a
+/// **terminated** child is `ERROR_INVALID_HANDLE`, as on Windows:
+/// `DuplicateHandle` into a dead process is not a thing you can do.
+fn duplicate_process_pid(state: &WinApiState, handle: u64) -> std::result::Result<u32, u32> {
+    if handle == 0 || handle >= u64::MAX - 2 {
+        return Ok(state.process.process_id);
+    }
+    match state.kernel.sync.process_by_handle(handle) {
+        Some(process) if !process.is_finished() => Ok(process.pid),
+        Some(_) | None => Err(ERROR_INVALID_HANDLE),
+    }
+}
+
 pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
+    let caller_tid = state.active_tid();
+
+    // Re-entry after a CROSS-PROCESS duplication: the runtime did the copy on
+    // the two sessions' locks (never both at once), and left the outcome in
+    // this thread's slot. Everything below assumes the same-process shape.
+    if let Some(pending) = state.window_state().take_cross_duplicate(caller_tid) {
+        return match pending.result {
+            Some(Ok(handle)) => {
+                if pending.target_handle_va != 0 {
+                    engine.mem_write(pending.target_handle_va, &handle.to_le_bytes())?;
+                }
+                state.set_process_last_error(0);
+                ctx.finish(1)
+            }
+            Some(Err(code)) => {
+                state.set_process_last_error(code);
+                ctx.finish(0)
+            }
+            // The runtime never answered (a teardown raced the request): fail
+            // closed rather than hand the guest a handle nothing backs.
+            None => {
+                state.set_process_last_error(ERROR_INVALID_PARAMETER);
+                ctx.finish(0)
+            }
+        };
+    }
+
     // RCX = hSourceProcessHandle
     // RDX = hSourceHandle
     // R8  = hTargetProcessHandle
@@ -184,10 +229,15 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
     // [RSP+0x28] = dwDesiredAccess
     // [RSP+0x30] = bInheritHandle
     // [RSP+0x38] = dwOptions
-    let _source_proc = engine.read_rcx()?;
+    let source_proc = engine.read_rcx()?;
     let source_handle = engine.read_rdx()?;
-    let _target_proc = engine.read_r8()?;
+    let target_proc = engine.read_r8()?;
     let target_handle_va = engine.read_r9()?;
+
+    // `dwDesiredAccess` (5th argument): `0` and `DUPLICATE_SAME_ACCESS` both
+    // mean "what the source handle grants".
+    let desired_access =
+        u32::try_from(arg(engine, 4).unwrap_or(0) & 0xffff_ffff).unwrap_or(u32::MAX);
 
     // `bInheritHandle` (6th argument) decides whether the copy crosses a
     // `CreateProcessW(bInheritHandles = TRUE)` boundary.
@@ -199,6 +249,43 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
         let opts = u32::try_from(raw & 0xffff_ffff).unwrap_or(0);
         (opts & DUPLICATE_CLOSE_SOURCE) != 0
     });
+
+    // Whose handle tables are these? `NULL` and `(HANDLE)-1` both mean this
+    // process (see `duplicate_process_pid`); anything else has to be a live
+    // process handle, or Windows answers `ERROR_INVALID_HANDLE`.
+    let own_pid = state.process.process_id;
+    let source_pid = duplicate_process_pid(state, source_proc);
+    let target_pid = duplicate_process_pid(state, target_proc);
+    let (source_pid, target_pid) = match (source_pid, target_pid) {
+        (Ok(source), Ok(target)) => (source, target),
+        (Err(code), _) | (_, Err(code)) => {
+            state.set_process_last_error(code);
+            return ctx.finish(0);
+        }
+    };
+    if source_pid != own_pid || target_pid != own_pid {
+        // Cross-session: this handler cannot reach the other table, because it
+        // runs with THIS session's state lock held and taking a second session
+        // lock here is the two-lock shape that deadlocks when a parent and a
+        // child duplicate into each other. Record the slot and let the runtime
+        // do it (see `WinApiControlSignal::CrossProcessDuplicateRequested`).
+        if !state
+            .window_state()
+            .begin_cross_duplicate(caller_tid, target_handle_va)
+        {
+            state.set_process_last_error(ERROR_INVALID_PARAMETER);
+            return ctx.finish(0);
+        }
+        return Err(crate::WinApiControlSignal::CrossProcessDuplicateRequested {
+            source_pid: (source_pid != own_pid).then_some(source_pid),
+            source_handle,
+            target_pid: (target_pid != own_pid).then_some(target_pid),
+            desired_access,
+            inherit,
+            close_source,
+        }
+        .into());
+    }
 
     // A cross-process handle (anonymous-pipe end, named section) lives in the
     // session's IPC table, not the kernel table: a duplicate is a second entry
@@ -219,13 +306,15 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
         // grant. That is the only way a guest can observe a section handle's
         // rights — Chromium asks for `SECTION_MAP_WRITE` precisely to tell a
         // read-only shared-memory region from a writable one.
-        let desired = arg(engine, 4).unwrap_or(0);
-        let desired = u32::try_from(desired & 0xffff_ffff).unwrap_or(u32::MAX);
-        if !crate::ipc::section_grants(entry.access, desired) {
+        if !crate::ipc::section_grants(entry.access, desired_access) {
             state.process.last_error = ERROR_ACCESS_DENIED;
             return ctx.finish(0);
         }
-        let access = if desired == 0 { entry.access } else { desired };
+        let access = if desired_access == 0 {
+            entry.access
+        } else {
+            desired_access
+        };
         let new_handle = state.ipc().open_section(Arc::clone(&entry.section), access);
         state.ipc().set_inheritable(new_handle, inherit);
         if close_source {

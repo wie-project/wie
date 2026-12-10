@@ -428,7 +428,7 @@ impl PipeInstance {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PipeEnd {
+pub(crate) enum PipeEnd {
     Server,
     Client,
 }
@@ -2272,16 +2272,60 @@ fn open_pipe_client(state: &mut crate::WinApiState, raw_name: &str) -> Option<u6
 /// inherited, once by duplication) keeps the two copies independent: closing one
 /// copy must not tear down the other.
 pub(crate) fn duplicate_pipe_end(state: &mut crate::WinApiState, source: u64) -> Option<u64> {
+    let ticket = export_pipe_end(state, source)?;
+    Some(import_pipe_end(state, ticket))
+}
+
+/// A named-pipe end detached from one session's handle table.
+///
+/// The handle itself is per-session (`OsFloorState::pipe_handles`), the
+/// *instance* is namespace-wide ([`lock_pipes`]) — so carrying the instance id
+/// and the per-handle flags is enough for a second session to attach the same
+/// end. That is what makes a cross-process `DuplicateHandle` of a Mojo channel
+/// (parent → child) a second handle over one conversation instead of a new
+/// pipe. Fields are crate-private: a guest never sees one.
+#[derive(Debug, Clone, Copy)]
+pub struct NamedPipeTicket {
+    pub(crate) instance: u64,
+    pub(crate) end: PipeEnd,
+    pub(crate) nowait: bool,
+    pub(crate) read_mode_byte: bool,
+}
+
+/// Detach the pipe end `source` names in this session ([`NamedPipeTicket`]).
+pub(crate) fn export_pipe_end(
+    state: &mut crate::WinApiState,
+    source: u64,
+) -> Option<NamedPipeTicket> {
     let record = state.os_floor().pipe_handle(source)?;
+    Some(NamedPipeTicket {
+        instance: record.instance,
+        end: record.end,
+        nowait: record.nowait,
+        read_mode_byte: record.read_mode_byte,
+    })
+}
+
+/// Attach `ticket`'s end to this session under a fresh handle, counting the
+/// handle on the shared instance the way a local open does.
+pub(crate) fn import_pipe_end(state: &mut crate::WinApiState, ticket: NamedPipeTicket) -> u64 {
     let handle = state.os_floor().alloc_handle();
-    state.os_floor().pipe_handles.insert(handle, record);
-    if let Some(shared) = lock_pipes().pipes.get(&record.instance).cloned() {
+    state.os_floor().pipe_handles.insert(
+        handle,
+        PipeHandleRecord {
+            instance: ticket.instance,
+            end: ticket.end,
+            nowait: ticket.nowait,
+            read_mode_byte: ticket.read_mode_byte,
+        },
+    );
+    if let Some(shared) = lock_pipes().pipes.get(&ticket.instance).cloned() {
         shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .acquire_end(record.end);
+            .acquire_end(ticket.end);
     }
-    Some(handle)
+    handle
 }
 
 /// Whether `handle` is a pipe end (so the file I/O handlers must route to it).
@@ -5090,6 +5134,39 @@ mod tests {
         assert!(
             h.state.ipc().is_inheritable(client),
             "bInheritHandle must reach the inheritance table"
+        );
+    }
+
+    /// A named-pipe end exported from one session and imported into another:
+    /// the cross-process `DuplicateHandle` path, for the kind of handle a Mojo
+    /// channel is made of. Two `WinApiState`s are two guest processes here.
+    #[test]
+    fn a_named_pipe_end_can_be_imported_into_another_session() {
+        let name = unique_pipe_name("xproc");
+        let mut server_session = Harness::new();
+        let server = server_session.create_server_named(&name, 0);
+        let ticket =
+            export_pipe_end(&mut server_session.state, server).expect("export the server end");
+
+        let mut child_session = Harness::with_state(test_state());
+        let imported = import_pipe_end(&mut child_session.state, ticket);
+        // Handle values are per-process namespaces; what matters is that the
+        // CHILD's table resolves the value it was handed.
+        assert!(
+            child_session.state.os_floor().is_pipe_handle(imported),
+            "the child's handle names the same instance"
+        );
+
+        // One end, two handles: closing the parent's copy leaves the child's
+        // working. This is the property Chromium's channel depends on after a
+        // `DuplicateHandle` + `CloseHandle` of its own copy.
+        assert!(
+            close_pipe_end(&mut server_session.state, server),
+            "the parent's handle closes"
+        );
+        assert!(
+            child_session.state.os_floor().is_pipe_handle(imported),
+            "the child's copy survives"
         );
     }
 
