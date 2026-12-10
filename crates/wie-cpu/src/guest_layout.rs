@@ -75,6 +75,22 @@ pub const TEB_TLS_SLOT_COUNT: u64 = 64;
 
 const _: () = assert!(TEB_TLS_SLOTS_OFFSET + TEB_TLS_SLOT_COUNT * 8 <= 0x1000);
 
+/// Offset of WIE's per-thread process-heap cache pointer (`u64`), inside the
+/// first page and immediately below WIE's own TLS slot array.
+///
+/// The value is the guest VA of this thread's [`HEAP_TCACHE_BLOCK_SIZE`]-byte
+/// heap cache block, or 0 for "this thread has no cache" (a fresh TEB is
+/// zero-filled, so that is the natural default and the in-guest `HeapAlloc`/
+/// `HeapFree` stubs fall back to the shared freelists when they read it).
+///
+/// Placement: Windows' own x64 TEB has no field WIE's guest set reads at
+/// `0xDF8`, and it is the qword directly below the array WIE already reserves
+/// at [`TEB_TLS_SLOTS_OFFSET`] — so claiming it widens a span WIE owns rather
+/// than taking a field a Wine DLL touches (the reason `TlsSlots` at `0x1480`
+/// and `ReservedForOle` at `0x1758` stay clear, and the reason
+/// [`TEB_FLS_SLOTS_OFFSET`] starts past them).
+pub const TEB_HEAP_TCACHE_OFFSET: u64 = 0xDF8;
+
 /// Offset of WIE's per-thread FLS value array, in the tail of the TEB's second
 /// page.
 ///
@@ -162,28 +178,95 @@ pub const SIZE_CLASSES: [u64; HEAP_SIZE_CLASS_COUNT] = [
 /// during 7za/LZMA.
 pub const LARGE_THRESHOLD: u64 = 65_536;
 
-/// Heap control block: bump cursor lives at `ctrl + 0`.
-pub const HEAP_CTRL_BUMP_OFFSET: u64 = 0;
-/// Heap control block: first freelist head sits at `ctrl + 8`.
-pub const HEAP_CTRL_HEAD_BASE: u64 = 8;
-/// Heap control block: stride between freelist heads (one u64 per class).
-pub const HEAP_CTRL_HEAD_STRIDE: u64 = 8;
-/// Heap control block size in bytes (bump cursor + all freelist heads).
-pub const HEAP_CTRL_SIZE: usize = 8 + HEAP_SIZE_CLASS_COUNT * 8;
-/// Heap control block: the 32-bit spinlock word, immediately after the heads.
+/// Heap control block: the bump cursor, the word every allocation advances
+/// (`ctrl + 0`, 8-byte aligned).
 ///
-/// Every writer of the control block holds it — the in-guest `HeapAlloc`/
-/// `HeapFree` stubs with a locked `xchg`, and the host's
-/// `GuestHeap::alloc_coherent`/`free_coherent` through the same word — because
-/// a lost update on a freelist head hands the same block to two owners, and the
-/// second owner's bytes land in the first owner's live object.
-pub const HEAP_CTRL_LOCK_OFFSET: u64 = HEAP_CTRL_SIZE as u64;
-/// Size of the spinlock word in bytes.
-pub const HEAP_CTRL_LOCK_SIZE: u64 = 4;
+/// Advanced by a compare-and-swap loop on both sides — `lock cmpxchg` in the
+/// in-guest stub, [`crate::CpuEngine::mem_atomic_cas_u64`] on the host — so the
+/// limit check and the reservation are one indivisible step and no allocator
+/// can hand out bytes past [`LARGE_THRESHOLD`]'s arena end.
+pub const HEAP_CTRL_BUMP_OFFSET: u64 = 0;
+/// Heap control block: first freelist head sits at `ctrl + 16`.
+///
+/// `ctrl + 8` is reserved padding, which keeps every head cell 16-byte aligned
+/// — `cmpxchg16b` faults the guest on a misaligned operand.
+pub const HEAP_CTRL_HEAD_BASE: u64 = 16;
+/// Heap control block: stride between freelist head cells.
+///
+/// Each cell is a 16-byte `{ head, tag }` pair: the tag makes the
+/// compare-and-swap on the cell ABA-safe, because a block that is popped and
+/// pushed back while a third thread holds a stale `{head, tag}` pair bumps the
+/// tag and forces that thread to retry.
+pub const HEAP_CTRL_HEAD_STRIDE: u64 = 16;
+/// Heap control block: the tag word's offset within a head cell.
+pub const HEAP_CTRL_TAG_OFFSET: u64 = 8;
+/// Heap control block size in bytes (bump cursor + padding + every head cell).
+pub const HEAP_CTRL_SIZE: usize = (HEAP_CTRL_HEAD_BASE as usize) + HEAP_SIZE_CLASS_COUNT * 16;
 /// Per-block size header written at `payload - 8` (bump and size-class paths).
 pub const HEAP_BLOCK_HEADER_SIZE: u64 = 8;
 /// Payload alignment (16 bytes) applied by bump allocation.
 pub const HEAP_PAYLOAD_ALIGN: u64 = 16;
+
+// ── per-thread heap cache (thread-local freelists) ────────────────────
+
+/// Number of heap cache blocks: one per TEB slot (the primary thread plus one
+/// per worker TEB), so a cache block is recycled exactly when its thread's TEB
+/// page is.
+pub const HEAP_TCACHE_SLOT_COUNT: usize = 65;
+
+/// Bytes between two cache blocks.
+///
+/// Larger than [`HEAP_TCACHE_BLOCK_SIZE`] on purpose: a block starts on a
+/// 1 KiB boundary, which keeps every `{ head, tail, count }` entry 32-byte
+/// aligned and clear of the next block's entries.
+pub const HEAP_TCACHE_SLOT_STRIDE: u64 = 0x400;
+
+/// Size of one thread's cache block: one `{ head, tail, count, pad }` entry per
+/// size class.
+pub const HEAP_TCACHE_BLOCK_SIZE: u64 = HEAP_SIZE_CLASS_COUNT as u64 * HEAP_TCACHE_ENTRY_STRIDE;
+
+/// Bytes per class entry inside a cache block.
+pub const HEAP_TCACHE_ENTRY_STRIDE: u64 = 32;
+
+/// Cache-block offset of a class entry's list head (the newest cached block).
+pub const HEAP_TCACHE_HEAD_OFFSET: u64 = 0;
+
+/// Cache-block offset of a class entry's list tail (the oldest cached block).
+///
+/// Kept so a flush is one `cmpxchg16b` push: the tail's link is the only
+/// pointer that has to be spliced onto the shared head, and walking to the last
+/// block instead would make the flush O(cache length) in the stub.
+pub const HEAP_TCACHE_TAIL_OFFSET: u64 = 8;
+
+/// Cache-block offset of a class entry's block count.
+pub const HEAP_TCACHE_COUNT_OFFSET: u64 = 16;
+
+/// Blocks a class may hold before the stub flushes the whole list back to the
+/// shared freelist in one push.
+///
+/// The trade: a deeper cache misses the shared list less often and strands more
+/// blocks that other threads could be using, and a flush is one CAS regardless
+/// of depth. 32 is two refill batches, so a class that allocates and frees
+/// steadily still amortises one shared-list operation over 32 blocks.
+pub const HEAP_TCACHE_CAP: u64 = 32;
+
+/// Blocks a stub tries to take from the shared freelist when its cache misses.
+///
+/// Each refill pop is one `cmpxchg16b`; taking a batch amortises the shared
+/// head over `HEAP_TCACHE_REFILL` allocations on the hot path.
+pub const HEAP_TCACHE_REFILL: u64 = 16;
+
+const _: () = assert!(HEAP_TCACHE_BLOCK_SIZE <= HEAP_TCACHE_SLOT_STRIDE);
+const _: () = assert!(HEAP_TCACHE_HEAD_OFFSET % 8 == 0);
+const _: () = assert!(HEAP_TCACHE_TAIL_OFFSET == 8);
+const _: () = assert!(HEAP_TCACHE_COUNT_OFFSET == 16);
+const _: () = assert!(HEAP_TCACHE_COUNT_OFFSET + 8 <= HEAP_TCACHE_ENTRY_STRIDE);
+// The whole cache block for every TEB slot fits one region.
+const _: () =
+    assert!(HEAP_TCACHE_SLOT_COUNT as u64 * HEAP_TCACHE_SLOT_STRIDE >= HEAP_TCACHE_BLOCK_SIZE);
+// The TEB slot is a qword inside the first page, below WIE's TLS array.
+const _: () = assert!(TEB_HEAP_TCACHE_OFFSET % 8 == 0);
+const _: () = assert!(TEB_HEAP_TCACHE_OFFSET + 8 <= TEB_TLS_SLOTS_OFFSET);
 
 // Compile-time drift gates: every constant is pinned to the guest ABI value
 // it encodes, so a mistyped edit fails the build instead of corrupting a
@@ -227,14 +310,16 @@ const _: () = assert!(CRT_ARGV_STRINGS == CRT_GUEST_BASE + 0x500);
 const _: () = assert!(CRT_PAGE_END == CRT_GUEST_BASE + 0x1000);
 const _: () = assert!(LARGE_THRESHOLD == 65_536);
 const _: () = assert!(HEAP_CTRL_BUMP_OFFSET == 0);
-const _: () = assert!(HEAP_CTRL_HEAD_BASE == 8);
-const _: () = assert!(HEAP_CTRL_HEAD_STRIDE == 8);
-const _: () = assert!(HEAP_CTRL_SIZE == 8 + HEAP_SIZE_CLASS_COUNT * 8);
-// The lock word is read and written by a host atomic, so it must be 4-byte
-// aligned inside the control page, and the whole block must fit in that page
-// (`guest_heap_ctrl` is one 4 KiB region).
-const _: () = assert!(HEAP_CTRL_LOCK_OFFSET % HEAP_CTRL_LOCK_SIZE == 0);
-const _: () = assert!(HEAP_CTRL_LOCK_OFFSET + HEAP_CTRL_LOCK_SIZE <= 0x1000);
+const _: () = assert!(HEAP_CTRL_HEAD_BASE == 16);
+const _: () = assert!(HEAP_CTRL_HEAD_STRIDE == 16);
+const _: () = assert!(HEAP_CTRL_TAG_OFFSET == 8);
+const _: () = assert!(HEAP_CTRL_SIZE == 16 + HEAP_SIZE_CLASS_COUNT * 16);
+// Every head cell is 16-byte aligned inside the control page, which is what
+// `cmpxchg16b` requires, and the whole block fits that page (`guest_heap_ctrl`
+// is one 4 KiB region).
+const _: () = assert!(HEAP_CTRL_HEAD_BASE % 16 == 0);
+const _: () = assert!(HEAP_CTRL_HEAD_STRIDE % 16 == 0);
+const _: () = assert!(HEAP_CTRL_SIZE <= 0x1000);
 const _: () = assert!(HEAP_BLOCK_HEADER_SIZE == 8);
 const _: () = assert!(HEAP_PAYLOAD_ALIGN == 16);
 const _: () = assert!(matches!(
@@ -328,14 +413,40 @@ mod tests {
     }
 
     /// Heap control block geometry shared by the host `GuestHeap` and the
-    /// in-guest heap accelerator.
+    /// in-guest heap accelerator: an atomic bump cursor, padding, and one
+    /// 16-byte `{ head, tag }` cell per size class.
     #[test]
     fn heap_control_block_layout_matches() {
         assert_eq!(HEAP_CTRL_BUMP_OFFSET, 0);
-        assert_eq!(HEAP_CTRL_HEAD_BASE, 8);
-        assert_eq!(HEAP_CTRL_HEAD_STRIDE, 8);
-        assert_eq!(HEAP_CTRL_SIZE, 8 + 24 * 8);
+        assert_eq!(HEAP_CTRL_HEAD_BASE, 16);
+        assert_eq!(HEAP_CTRL_HEAD_STRIDE, 16);
+        assert_eq!(HEAP_CTRL_TAG_OFFSET, 8);
+        assert_eq!(HEAP_CTRL_SIZE, 16 + 24 * 16);
         assert_eq!(HEAP_BLOCK_HEADER_SIZE, 8);
         assert_eq!(HEAP_PAYLOAD_ALIGN, 16);
+    }
+
+    /// Per-thread cache geometry, and the TEB slot that points at it: the
+    /// block fits its slot, every entry is aligned for the host's u64 atomics,
+    /// and the pointer slot stays inside the span WIE owns in the TEB.
+    #[test]
+    fn heap_thread_cache_layout_matches() {
+        assert_eq!(HEAP_TCACHE_SLOT_COUNT, 65);
+        assert_eq!(HEAP_TCACHE_ENTRY_STRIDE, 32);
+        assert_eq!(HEAP_TCACHE_BLOCK_SIZE, 24 * 32);
+        assert_eq!(HEAP_TCACHE_SLOT_STRIDE, 0x400);
+        assert!(HEAP_TCACHE_BLOCK_SIZE <= HEAP_TCACHE_SLOT_STRIDE);
+        assert_eq!(HEAP_TCACHE_HEAD_OFFSET, 0);
+        assert_eq!(HEAP_TCACHE_TAIL_OFFSET, 8);
+        assert_eq!(HEAP_TCACHE_COUNT_OFFSET, 16);
+        assert_eq!(HEAP_TCACHE_CAP, 32);
+        assert_eq!(HEAP_TCACHE_REFILL, 16);
+        // The flush leaves head == 0 and tail must agree, so a refill batch
+        // smaller than the cap is what keeps a flush from landing on an empty
+        // list.
+        assert!(HEAP_TCACHE_REFILL <= HEAP_TCACHE_CAP);
+        assert_eq!(TEB_HEAP_TCACHE_OFFSET, 0xDF8);
+        assert!(TEB_HEAP_TCACHE_OFFSET + 8 <= TEB_TLS_SLOTS_OFFSET);
+        assert!(TEB_HEAP_TCACHE_OFFSET + 8 <= TEB_PAGE_SIZE_U64);
     }
 }
