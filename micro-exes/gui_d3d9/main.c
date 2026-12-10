@@ -2,7 +2,7 @@
 //
 // Exercises the software-render slice (roadmap B6 + P4b + P5a caps + the
 // vs_2_0 L1 vertex stage + the L2 buffer objects + the L3 state surface):
-// Direct3DCreate9 → GetDeviceCaps (honest P5a caps: ps_2_0 AND vs_2_0
+// Direct3DCreate9 → GetDeviceCaps (honest P5a caps: ps_3_0 AND vs_3_0
 // reported) → CreateDevice
 // → Clear → BeginScene → DrawPrimitiveUP (XYZ|DIFFUSE gradient triangle) →
 // the L2 buffer-form DrawIndexedPrimitive (CreateVertexBuffer → Lock → fill →
@@ -1145,18 +1145,21 @@ void entry(void) {
         ExitProcess(102);
     }
     {
-        // P5a caps honesty: the ps_2_0 interpreter AND the vs_2_0 vertex
-        // stage are implemented, so the caps report D3DPS_VERSION(2,0),
-        // D3DVS_VERSION(2,0), PixelShader1xMaxValue 1.0, and
-        // MaxVertexShaderConst 256 (the implemented vs_2_0 constant file).
+        // P5a caps honesty: the ps_3_0 interpreter AND the vs_3_0 vertex
+        // stage are implemented, so the caps report D3DPS_VERSION(3,0),
+        // D3DVS_VERSION(3,0), PixelShader1xMaxValue 1.0, and
+        // MaxVertexShaderConst 256 (the implemented vs_3_0 constant file).
+        // A device that advertises SM 3.0 still runs the SM 2.0 shaders this
+        // exe embeds — the version gate below is about what the host claims,
+        // not about which bytecode a caller may use.
         D3DCAPS9 caps;
         if (FAILED(IDirect3D9_GetDeviceCaps(g_d3d, 0, D3DDEVTYPE_HAL, &caps))) {
             ExitProcess(103);
         }
-        if (caps.VertexShaderVersion != D3DVS_VERSION(2, 0)) {
+        if (caps.VertexShaderVersion != D3DVS_VERSION(3, 0)) {
             ExitProcess(104);
         }
-        if (caps.PixelShaderVersion != D3DPS_VERSION(2, 0)) {
+        if (caps.PixelShaderVersion != D3DPS_VERSION(3, 0)) {
             ExitProcess(104);
         }
         if (caps.MaxVertexShaderConst != 256) {
