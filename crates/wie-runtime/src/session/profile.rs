@@ -524,6 +524,9 @@ impl RuntimeProfile {
                 crate::mt_runtime::worker_fault_count()
             ));
         }
+        // What a spin without host stops leaves instead of a `[FAULT]`: where
+        // each guest thread stood at its last quantum boundaries.
+        lines.extend(crate::thread_rips::report_lines());
         if self.guest_lock_wait_ns() > 0
             || self.presenter_lock_wait_ns() > 0
             || self.guest_lock_wait_waits() > 0
@@ -861,7 +864,8 @@ impl super::RuntimeSession {
             // worker that published a snapshot (see
             // `ProcessResources::aggregate_cpu_stats`). Reading the primary
             // engine alone silently dropped every worker thread's work.
-            self.profile.set_cpu_stats(self.process.aggregate_cpu_stats());
+            self.profile
+                .set_cpu_stats(self.process.aggregate_cpu_stats());
             // VM-backend counters ride the same primary+worker aggregation;
             // `None` when the session runs a non-VM engine.
             self.profile.vm = self.process.aggregate_vm_stats();
