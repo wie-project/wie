@@ -64,6 +64,30 @@ pub fn handle_get_parent(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
     ctx.finish(return_value)
 }
+/// Handles `USER32.dll!SetParent` — reparent a window and answer its previous
+/// parent.
+///
+/// Win64 ABI: `rcx` = `hwndChild`, `rdx` = `hwndNewParent`. The `HWND` a
+/// caller gets back is the one it may need to restore, so it is the previous
+/// `parent_handle` rather than a `BOOL`; an unknown child is NULL, which is
+/// also the documented failure. Nothing else on the record changes: a child
+/// keeps its own coordinates (Windows converts them, but this runtime's
+/// `GetWindowRect` reports the stored origin, so converting here would make
+/// the two disagree).
+pub fn handle_set_parent(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let child_handle = read_arg(engine, ArgReg::Rcx, "SetParent")?;
+    let new_parent_handle = read_arg(engine, ArgReg::Rdx, "SetParent")?;
+
+    let Some(window) = find_window_mut(state, child_handle) else {
+        return ctx.finish(0);
+    };
+    let previous_parent = window.parent_handle.as_u64();
+    window.parent_handle = crate::handles::Hwnd::from(new_parent_handle);
+
+    ctx.finish(previous_parent)
+}
 /// Handles `USER32.dll!IsWindowUnicode` — TRUE for any window this runtime
 /// knows, FALSE for anything else.
 ///
