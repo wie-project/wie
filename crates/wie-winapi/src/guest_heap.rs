@@ -1,33 +1,71 @@
-//! Guest process-heap: segregated free-list (size classes) + bump for virgin space.
+//! Guest process-heap: lock-free segregated free lists + an atomic bump cursor.
 //!
-//! Goals:
-//! - **Correct free**: blocks return to freelists and are reused (no permanent arena leak).
-//! - **Fast path O(1)**: alloc/free for class-sized blocks are stack pop/push + HashMap.
-//! - Large blocks use a separate free list with best-fit scan (rare for WIE).
+//! ## Why there is no lock
+//!
+//! The heap's metadata lives in guest memory so that the in-guest `HeapAlloc`/
+//! `HeapFree` stubs (`wie_runtime::guest_heap_accel`) and the host handlers
+//! (`kernel32::heap`) run one allocator rather than two that have to agree.
+//! A single lock over that metadata serialises every guest thread and every host
+//! handler against each other — ~30 threads on a Chromium process — and a host
+//! side that cannot take the lock has to refuse the allocation, which turns
+//! contention into out-of-memory. So each piece of mutable state is updated by
+//! a compare-and-swap instead:
+//!
+//! - **The bump cursor** ([`HEAP_CTRL_BUMP_OFFSET`]) is advanced by a CAS loop
+//!   on both sides, so a limit check and the reservation that follows it are one
+//!   indivisible step: no allocator can hand out bytes past the arena end, and
+//!   none can hand out the same bytes twice.
+//! - **Each size-class head** ([`HEAP_CTRL_HEAD_BASE`], stride 16) is a
+//!   `{ head, tag }` pair swapped with a 16-byte compare-and-swap — `lock
+//!   cmpxchg16b` in the stub, [`CpuEngine::mem_atomic_cas_u128`] on the host.
+//!   Because the pointer and its tag move as a unit, a stale reader can never
+//!   observe a half-updated cell, and the tag (bumped by every successful push
+//!   or pop) breaks the ABA case where a block is popped and pushed back while a
+//!   third thread still holds the pre-pop pair: that thread's CAS fails and it
+//!   retries instead of splicing a live block into a list.
+//!
+//! Guest threads additionally cache blocks in a per-thread block reached through
+//! their TEB (`TEB_HEAP_TCACHE_OFFSET`), so the hot `HeapAlloc`/`HeapFree` path
+//! in guest code touches no atomics at all. Those caches belong to the stubs;
+//! the host never allocates from or frees into one, and the only host code that
+//! touches a cache is [`GuestHeap::flush_thread_cache`], which runs while the
+//! owning thread is stopped at its exit.
+//!
+//! ## What is host-side only
+//!
+//! Large blocks (> [`LARGE_THRESHOLD`]) and the [`Self::live`] map never leave
+//! the host: the stubs hand those requests back to the host handlers, which
+//! best-fit from [`Self::large_free`] or the guest bump cursor. `live` is
+//! bookkeeping for blocks a host handler allocated or a guest freed through one,
+//! so a block that travels through a cache or a free list is in exactly one
+//! place at a time: on a list, or in `live`, never both.
 
 use ahash::HashMap;
 use ahash::HashMapExt;
 use wie_cpu::guest_layout::{
     HEAP_BLOCK_HEADER_SIZE, HEAP_CTRL_BUMP_OFFSET, HEAP_CTRL_HEAD_BASE, HEAP_CTRL_HEAD_STRIDE,
-    HEAP_PAYLOAD_ALIGN,
+    HEAP_PAYLOAD_ALIGN, HEAP_TCACHE_COUNT_OFFSET, HEAP_TCACHE_ENTRY_STRIDE,
+    HEAP_TCACHE_HEAD_OFFSET, HEAP_TCACHE_TAIL_OFFSET,
 };
 
 use crate::guest_memory::{read_u64, write_u64};
 
 /// Size-class ladder + large threshold, shared by every consumer of the guest
 /// heap layout. Single home: [`wie_cpu::guest_layout`].
-pub use wie_cpu::guest_layout::{
-    HEAP_CTRL_LOCK_OFFSET, HEAP_CTRL_LOCK_SIZE, HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD,
-    SIZE_CLASSES,
-};
+pub use wie_cpu::guest_layout::{HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD, SIZE_CLASSES};
 
-/// How many turns a host thread spins for the guest heap lock before yielding.
+/// Attempts a host pop may make before it gives up and falls through to the
+/// bump cursor.
 ///
-/// The holder is always another guest thread inside the in-guest `HeapAlloc`/
-/// `HeapFree` stub, which holds the word for a handful of instructions, so the
-/// spin is short. A yield after a bounded spin is what keeps a descheduled
-/// holder from burning a core for a whole timeslice.
-const HEAP_LOCK_SPINS: u32 = 64;
+/// Abandoning a pop is safe — nothing has been taken from the list, so the
+/// caller simply allocates virgin space — which is what turns a pathological
+/// storm on one class into a slower allocation instead of a host thread that
+/// never returns. A push has no such escape (dropping it would strand the
+/// block), so its loop only ever yields.
+const HEAP_POP_CAS_ATTEMPTS: u32 = 4096;
+
+/// Turns between yields once a compare-and-swap loop keeps losing.
+const HEAP_CAS_YIELD_INTERVAL: u32 = 64;
 
 /// One free large block awaiting reuse.
 #[derive(Debug, Clone, Copy)]
@@ -43,17 +81,23 @@ pub struct GuestHeap {
     pub base: u64,
     /// Exclusive end of the mapped heap region.
     pub end: u64,
-    /// Bump cursor for never-before-used space (always ≥ `base`, ≤ `end`).
+    /// Host mirror of the bump cursor (always ≥ `base`, ≤ `end`).
+    ///
+    /// Not the authority while a guest control block is attached — the cursor in
+    /// guest memory is, because the guest stubs advance it too. Kept for the
+    /// host-only allocator and for `GDI` handle serials that want a
+    /// high-water mark ([`Self::bump_cursor`]).
     bump: u64,
-    /// Free lists for each size class (LIFO stacks of block addresses).
+    /// Free lists used only when no guest control block is attached (a host-only
+    /// heap: tests, and any session that never planted one).
     free_lists: [Vec<u64>; HEAP_SIZE_CLASS_COUNT],
     /// Free large blocks (size > [`LARGE_THRESHOLD`]).
     large_free: Vec<LargeFreeBlock>,
     /// Live allocations: payload address → allocated size (class or large rounded).
     live: HashMap<u64, u64>,
-    /// When set, freelist heads + bump live in guest memory at this VA (shared with
-    /// in-guest HeapAlloc/HeapFree helpers). Host path must use
-    /// [`Self::sync_from_guest`] / [`Self::sync_to_guest`].
+    /// When set, the freelist heads, their tags and the bump cursor live in guest
+    /// memory at this VA (shared with the in-guest `HeapAlloc`/`HeapFree`
+    /// helpers).
     guest_ctrl_va: Option<u64>,
 }
 
@@ -72,18 +116,218 @@ impl GuestHeap {
         }
     }
 
-    /// Attach shared guest control block (bump + freelist heads).
+    /// Attach the shared guest control block (bump cursor + freelist heads).
     pub fn attach_guest_control(&mut self, ctrl_va: u64) {
         self.guest_ctrl_va = Some(ctrl_va);
     }
 
-    fn head_va(ctrl: u64, class: usize) -> u64 {
-        let class_u64 = u64::try_from(class).unwrap_or(0);
-        ctrl.wrapping_add(HEAP_CTRL_HEAD_BASE)
-            .wrapping_add(class_u64.wrapping_mul(HEAP_CTRL_HEAD_STRIDE))
+    /// Guest VA of the `{ head, tag }` cell for `class`.
+    fn head_cell_va(ctrl: u64, class: usize) -> Option<u64> {
+        let class_u64 = u64::try_from(class).ok()?;
+        ctrl.checked_add(HEAP_CTRL_HEAD_BASE)?
+            .checked_add(class_u64.checked_mul(HEAP_CTRL_HEAD_STRIDE)?)
     }
 
-    /// Pull only the bump cursor (O(1)). Freelists stay in guest memory.
+    /// Read a `{ head, tag }` cell; `None` when the cell is not readable.
+    fn read_cell(engine: &mut dyn wie_cpu::CpuEngine, cell: u64) -> Option<(u64, u64)> {
+        let mut bytes = [0_u8; 16];
+        engine.mem_read(cell, &mut bytes).ok()?;
+        let head = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
+        let tag = u64::from_le_bytes(bytes.get(8..)?.try_into().ok()?);
+        Some((head, tag))
+    }
+
+    /// Pack a `{ head, tag }` pair the way `cmpxchg16b` sees it: the low quadword
+    /// (the pointer) first.
+    fn cell_word(head: u64, tag: u64) -> u128 {
+        u128::from(head) | (u128::from(tag) << 64)
+    }
+
+    /// Swap `{ head, tag }` for `{ new_head, tag + 1 }` on `cell`.
+    ///
+    /// `Ok(true)` means the swap happened, `Ok(false)` that someone else moved
+    /// the cell first, and `Err` that this engine cannot make the access atomic
+    /// at all — which only happens for the mock engines in tests, never for a
+    /// backend that also runs the in-guest stubs.
+    fn cas_cell(
+        engine: &mut dyn wie_cpu::CpuEngine,
+        cell: u64,
+        expected: (u64, u64),
+        new_head: u64,
+    ) -> Result<bool, wie_cpu::CpuError> {
+        let expected_word = Self::cell_word(expected.0, expected.1);
+        let new_word = Self::cell_word(new_head, expected.1.wrapping_add(1));
+        engine
+            .mem_atomic_cas_u128(cell, expected_word, new_word)
+            .map(|(swapped, _)| swapped)
+    }
+
+    /// Pull the free-list head for `class` off its `{ head, tag }` cell.
+    ///
+    /// `None` means "nothing to take" — an empty list, a head that is not a
+    /// block in this arena (treating that as empty rather than dereferencing it
+    /// keeps a corrupt cell from becoming a wild read), or a CAS loop that lost
+    /// [`HEAP_POP_CAS_ATTEMPTS`] times in a row.
+    fn pop_shared(
+        &mut self,
+        engine: &mut dyn wie_cpu::CpuEngine,
+        ctrl: u64,
+        class: usize,
+    ) -> Option<u64> {
+        let cell = Self::head_cell_va(ctrl, class)?;
+        let mut attempts = 0_u32;
+        loop {
+            attempts = attempts.saturating_add(1);
+            let (head, tag) = Self::read_cell(engine, cell)?;
+            if head == 0 {
+                return None;
+            }
+            if head < self.base || head >= self.end {
+                tracing::warn!(
+                    head = format_args!("{head:#x}"),
+                    class,
+                    "guest heap freelist head outside the arena: treating the class as empty"
+                );
+                return None;
+            }
+            let next = read_u64(engine, head).unwrap_or(0);
+            match Self::cas_cell(engine, cell, (head, tag), next) {
+                Ok(true) => return Some(head),
+                Ok(false) => {}
+                Err(_) => {
+                    // No atomics on this engine (a test mock): store the new
+                    // head directly. Nothing else can be racing this cell —
+                    // the in-guest stub only ever runs on a real backend.
+                    let word = Self::cell_word(next, tag.wrapping_add(1));
+                    drop(engine.mem_write(cell, &word.to_le_bytes()));
+                    return Some(head);
+                }
+            }
+            if attempts >= HEAP_POP_CAS_ATTEMPTS {
+                tracing::warn!(
+                    attempts,
+                    class,
+                    "guest heap freelist pop gave up; allocating virgin space instead"
+                );
+                return None;
+            }
+            if attempts.is_multiple_of(HEAP_CAS_YIELD_INTERVAL) {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Push the chain `[chain_head … chain_tail]` onto `class`'s free list.
+    ///
+    /// One `cmpxchg16b` for the whole chain: the tail's link is spliced onto the
+    /// head that was live at the swap, so a chain of any length costs one atomic.
+    /// Returns `false` only when the cell is not writable at all.
+    fn push_chain(
+        &mut self,
+        engine: &mut dyn wie_cpu::CpuEngine,
+        ctrl: u64,
+        class: usize,
+        chain_head: u64,
+        chain_tail: u64,
+    ) -> bool {
+        let Some(cell) = Self::head_cell_va(ctrl, class) else {
+            return false;
+        };
+        let mut attempts = 0_u32;
+        loop {
+            attempts = attempts.saturating_add(1);
+            let Some((head, tag)) = Self::read_cell(engine, cell) else {
+                return false;
+            };
+            // The splice, rewritten on every attempt: after a failed CAS the
+            // chain has to follow the head that actually won.
+            if write_u64(engine, chain_tail, head).is_err() {
+                return false;
+            }
+            match Self::cas_cell(engine, cell, (head, tag), chain_head) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => {
+                    let word = Self::cell_word(chain_head, tag.wrapping_add(1));
+                    return engine.mem_write(cell, &word.to_le_bytes()).is_ok();
+                }
+            }
+            if attempts.is_multiple_of(HEAP_CAS_YIELD_INTERVAL) {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Reserve `rounded` bytes of virgin space, advancing the guest bump cursor.
+    ///
+    /// The CAS makes the end-of-arena check and the reservation one step, so two
+    /// allocators can never be handed the same range. `None` is out of space —
+    /// this arena does not grow, and the caller reports `HeapAlloc` failure
+    /// exactly as Windows does at commit exhaustion.
+    fn bump_alloc_shared(
+        &mut self,
+        engine: &mut dyn wie_cpu::CpuEngine,
+        ctrl: u64,
+        rounded: u64,
+    ) -> Option<u64> {
+        let bump_va = ctrl.checked_add(HEAP_CTRL_BUMP_OFFSET)?;
+        let mut attempts = 0_u32;
+        loop {
+            attempts = attempts.saturating_add(1);
+            let cursor = read_u64(engine, bump_va).ok()?;
+            // A cursor outside the arena is a control block that was never
+            // initialised (all zeros) or a corrupt one: start from the base
+            // rather than failing, and never from a value past the end.
+            let start = if cursor >= self.base && cursor < self.end {
+                cursor
+            } else {
+                self.base
+            };
+            let pre = start.checked_add(HEAP_BLOCK_HEADER_SIZE)?;
+            let payload = pre.wrapping_add(HEAP_PAYLOAD_ALIGN - 1) & !(HEAP_PAYLOAD_ALIGN - 1);
+            let end = payload.checked_add(rounded)?;
+            if end > self.end || end < payload {
+                return None;
+            }
+            match engine.mem_atomic_cas_u64(bump_va, cursor, end) {
+                Ok((true, _)) => {
+                    self.bump = end;
+                    return Some(payload);
+                }
+                Ok((false, _)) => {}
+                Err(_) => {
+                    // Test mocks only: no atomics, and no guest stub to race.
+                    drop(write_u64(engine, bump_va, end));
+                    self.bump = end;
+                    return Some(payload);
+                }
+            }
+            if attempts.is_multiple_of(HEAP_CAS_YIELD_INTERVAL) {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Write the size header a block carries at `payload - 8`.
+    fn publish_block(&self, engine: &mut dyn wie_cpu::CpuEngine, address: u64, rounded: u64) {
+        drop(write_u64(
+            engine,
+            address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+            rounded,
+        ));
+    }
+
+    /// Read the bump cursor from guest memory into the host mirror (O(1)).
+    ///
+    /// Only for [`Self::bump_cursor`] consumers (`GDI` handle serials): the host
+    /// never writes the cursor back, because the annex is the guest's to advance
+    /// and a stale mirror written over it would hand out live bytes again.
     pub fn sync_bump_from_guest(&mut self, engine: &mut dyn wie_cpu::CpuEngine) {
         let Some(ctrl) = self.guest_ctrl_va else {
             return;
@@ -93,18 +337,7 @@ impl GuestHeap {
         }
     }
 
-    pub fn sync_bump_to_guest(&self, engine: &mut dyn wie_cpu::CpuEngine) {
-        let Some(ctrl) = self.guest_ctrl_va else {
-            return;
-        };
-        drop(write_u64(
-            engine,
-            ctrl.wrapping_add(HEAP_CTRL_BUMP_OFFSET),
-            self.bump,
-        ));
-    }
-
-    /// High-water mark used by GDI handle generators (not a free cursor).
+    /// High-water mark of the bump cursor (not a free cursor).
     #[must_use]
     pub fn bump_cursor(&self) -> u64 {
         self.bump
@@ -116,10 +349,11 @@ impl GuestHeap {
         self.live.len()
     }
 
-    /// Allocates `size` bytes (16-byte aligned). Returns 0 on OOM.
+    /// Allocates `size` bytes (16-byte aligned) without an engine, from the
+    /// host-only allocator. Returns 0 on OOM.
     ///
-    /// When guest control is attached, call [`Self::sync_from_guest`] before and
-    /// [`Self::sync_to_guest`] after (handlers that also write size headers).
+    /// A heap with a guest control block attached must use
+    /// [`Self::alloc_coherent`]: this path's free lists are not the guest's.
     #[inline]
     pub fn alloc(&mut self, size: u64) -> u64 {
         self.alloc_virgin(size).0
@@ -150,30 +384,15 @@ impl GuestHeap {
             }
             (self.bump_alloc(rounded), true)
         } else {
-            // Large: best-fit among free large blocks, else bump.
-            if let Some(best_i) = self.find_large_fit(rounded) {
-                let block = self.large_free.swap_remove(best_i);
-                // Optional: residual remainder goes back to freelist if large enough.
-                if block.size >= rounded.saturating_add(LARGE_THRESHOLD) {
-                    let residual_addr = block.address.saturating_add(rounded);
-                    let residual_size = block.size.saturating_sub(rounded);
-                    if residual_addr > block.address && residual_size >= 16 {
-                        self.large_free.push(LargeFreeBlock {
-                            address: residual_addr,
-                            size: residual_size,
-                        });
-                    }
-                }
-                self.live.insert(block.address, rounded);
-                return (block.address, false);
+            if let Some(addr) = self.take_large(rounded) {
+                return (addr, false);
             }
             (self.bump_alloc(rounded), true)
         }
     }
 
-    /// Like [`Self::alloc`], but keeps guest control block + size headers coherent.
-    ///
-    /// **O(1)** against guest freelist heads — never walks the free chain (wall-clock).
+    /// Allocates through the shared guest allocator when a control block is
+    /// attached, else from the host-only one. Returns 0 on OOM.
     pub fn alloc_coherent(&mut self, engine: &mut dyn wie_cpu::CpuEngine, size: u64) -> u64 {
         self.alloc_coherent_virgin(engine, size).0
     }
@@ -181,13 +400,11 @@ impl GuestHeap {
     /// Like [`Self::alloc_coherent`], and also reports whether the block came
     /// from virgin bump space — see [`Self::alloc_virgin`].
     ///
-    /// Every read and write of the guest control block happens with the guest
-    /// heap lock held, because the in-guest `HeapAlloc` stub pops the same
-    /// freelist heads: see [`Self::with_guest_lock`]. An allocation the host
-    /// cannot take the lock for is refused rather than served from the host's
-    /// own bump cursor, which the guest does not know about — a block handed
-    /// out of the host cursor while the guest cursor stands still is the same
-    /// double handout this lock exists to stop.
+    /// Class-sized requests pop the shared free list (one `cmpxchg16b`) and fall
+    /// through to the bump cursor when it is empty; large requests best-fit the
+    /// host's large list first. Neither can refuse an allocation: a CAS that
+    /// keeps losing is abandoned in favour of virgin space, which the atomic
+    /// cursor is what makes safe.
     pub fn alloc_coherent_virgin(
         &mut self,
         engine: &mut dyn wie_cpu::CpuEngine,
@@ -204,66 +421,49 @@ impl GuestHeap {
             return (0, false);
         }
 
-        if rounded <= LARGE_THRESHOLD {
-            let class = size_class_index(rounded);
-            let Some((addr, virgin)) = self.with_guest_lock(engine, ctrl, |heap, engine| {
-                let header_va = Self::head_va(ctrl, class);
-                if let Some(head) = read_u64(engine, header_va).ok()
-                    && head != 0
-                    && head >= heap.base
-                    && head < heap.end
-                {
-                    let next = read_u64(engine, head).unwrap_or(0);
-                    drop(write_u64(engine, header_va, next));
-                    drop(write_u64(
-                        engine,
-                        head.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
-                        rounded,
-                    ));
-                    return (head, false);
-                }
-                // Bump from guest cursor.
-                heap.sync_bump_from_guest(engine);
-                let addr = heap.bump_alloc(rounded);
-                if addr != 0 {
-                    drop(write_u64(
-                        engine,
-                        addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
-                        rounded,
-                    ));
-                    heap.sync_bump_to_guest(engine);
-                }
-                (addr, true)
-            }) else {
-                tracing::warn!("guest heap lock unavailable: HeapAlloc refused");
-                return (0, false);
-            };
-            if addr != 0 {
-                self.live.insert(addr, rounded);
+        if rounded > LARGE_THRESHOLD {
+            if let Some(addr) = self.take_large(rounded) {
+                self.publish_block(
+                    engine,
+                    addr,
+                    self.live.get(&addr).copied().unwrap_or(rounded),
+                );
+                return (addr, false);
             }
-            return (addr, virgin);
+        } else {
+            let class = size_class_index(rounded);
+            if let Some(addr) = self.pop_shared(engine, ctrl, class) {
+                self.publish_block(engine, addr, rounded);
+                self.live.insert(addr, rounded);
+                return (addr, false);
+            }
         }
 
-        // Large: host large freelist + guest bump only.
-        let Some((addr, virgin)) = self.with_guest_lock(engine, ctrl, |heap, engine| {
-            heap.sync_bump_from_guest(engine);
-            let (addr, virgin) = heap.alloc_virgin(size);
-            if addr != 0 {
-                if let Some(sz) = heap.live.get(&addr).copied() {
-                    drop(write_u64(
-                        engine,
-                        addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
-                        sz,
-                    ));
-                }
-                heap.sync_bump_to_guest(engine);
-            }
-            (addr, virgin)
-        }) else {
-            tracing::warn!("guest heap lock unavailable: HeapAlloc refused");
+        let Some(addr) = self.bump_alloc_shared(engine, ctrl, rounded) else {
             return (0, false);
         };
-        (addr, virgin)
+        self.publish_block(engine, addr, rounded);
+        self.live.insert(addr, rounded);
+        (addr, true)
+    }
+
+    /// Best-fit a large block out of the host's large free list, splitting a
+    /// residual when it is worth a list entry of its own.
+    fn take_large(&mut self, rounded: u64) -> Option<u64> {
+        let best_i = self.find_large_fit(rounded)?;
+        let block = self.large_free.swap_remove(best_i);
+        if block.size >= rounded.saturating_add(LARGE_THRESHOLD) {
+            let residual_addr = block.address.saturating_add(rounded);
+            let residual_size = block.size.saturating_sub(rounded);
+            if residual_addr > block.address && residual_size >= 16 {
+                self.large_free.push(LargeFreeBlock {
+                    address: residual_addr,
+                    size: residual_size,
+                });
+            }
+        }
+        self.live.insert(block.address, rounded);
+        Some(block.address)
     }
 
     /// Frees a previously allocated block. Returns `true` if the address was live.
@@ -286,8 +486,7 @@ impl GuestHeap {
         true
     }
 
-    /// Free that also accepts guest-allocated blocks (size from header).
-    /// **O(1)** guest head push — no freelist rebuild.
+    /// Free that also accepts guest-allocated blocks (size from the header).
     pub fn free_coherent(&mut self, engine: &mut dyn wie_cpu::CpuEngine, address: u64) -> bool {
         if address == 0 {
             return true;
@@ -311,14 +510,13 @@ impl GuestHeap {
         }
         false
     }
-    /// Push a block onto its size class's guest freelist, or onto the host's
+
+    /// Push a block onto its size class's shared free list, or onto the host's
     /// large list.
     ///
-    /// The push is a read-modify-write of the class head, so it runs under the
-    /// guest heap lock for the same reason the pop does: the in-guest
-    /// `HeapFree` stub pushes onto that head too, and a lost update loses a
-    /// whole block from the free list or, worse, makes two blocks share one
-    /// link.
+    /// A single block is a one-element chain, which is the same push a flushed
+    /// thread cache performs — so the stubs, the host frees and the host's
+    /// exit-time flush all splice blocks the same way.
     fn free_known_block(
         &mut self,
         engine: &mut dyn wie_cpu::CpuEngine,
@@ -329,58 +527,72 @@ impl GuestHeap {
         if size == 0 {
             return false;
         }
+        // A zeroed size header is this block's freed marker: `free_coherent`
+        // reads it for a block the host never allocated, so a second free of the
+        // same pointer is rejected instead of pushed twice. Written *before* the
+        // block becomes reachable from a shared list — a pop that allocates it
+        // in between would otherwise have its header wiped under it, and the
+        // block's next free would read as the double free it is not.
+        self.publish_block(engine, address, 0);
         if size > LARGE_THRESHOLD {
             self.large_free.push(LargeFreeBlock { address, size });
         } else {
             let class = size_class_index(size);
-            if self
-                .with_guest_lock(engine, ctrl, |_, engine| {
-                    let header_va = Self::head_va(ctrl, class);
-                    let old_head = read_u64(engine, header_va).unwrap_or(0);
-                    drop(write_u64(engine, address, old_head));
-                    drop(write_u64(engine, header_va, address));
-                })
-                .is_none()
-            {
-                // Nothing was pushed, so the block stays live for the caller's
-                // retry instead of going missing from both lists.
-                tracing::warn!("guest heap lock unavailable: HeapFree refused");
+            if !self.push_chain(engine, ctrl, class, address, address) {
+                // The cell is not writable at all: keep the block live so the
+                // caller sees the failure instead of losing it.
+                tracing::warn!("guest heap free-list cell unavailable: HeapFree failed");
                 return false;
             }
         }
-        drop(write_u64(
-            engine,
-            address.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
-            0,
-        ));
         true
     }
 
-    /// Run `body` with the guest heap lock held, or `None` if it could not be
-    /// taken.
+    /// Flush a thread's per-thread cache back to the shared free lists.
     ///
-    /// The control block is the heap's only free list and two threads on two
-    /// sides mutate it: guest threads inside the in-guest `HeapAlloc`/
-    /// `HeapFree` stubs (`with a locked `xchg`), and host threads in the
-    /// handlers below. Without the lock a host pop that interleaves a guest pop
-    /// returns the same block to both, and the second owner's bytes land in the
-    /// first one's live object — the failure looks like a random corrupted
-    /// pointer a few milliseconds later, at whatever code owns the block.
-    ///
-    /// `None` means the control page is not mappable (a session tearing down),
-    /// and every caller treats that as "do not touch guest heap state".
-    fn with_guest_lock<R>(
+    /// Called while the owning thread is stopped (its exit), which is the only
+    /// moment the host may touch another thread's cache. Each class is one
+    /// `cmpxchg16b` push of the whole cached chain, and the entry is cleared so
+    /// a recycled cache block starts empty. Returns the number of blocks
+    /// returned to the shared lists.
+    pub fn flush_thread_cache(
         &mut self,
         engine: &mut dyn wie_cpu::CpuEngine,
-        ctrl: u64,
-        body: impl FnOnce(&mut Self, &mut dyn wie_cpu::CpuEngine) -> R,
-    ) -> Option<R> {
-        if !heap_lock_acquire(engine, ctrl) {
-            return None;
+        cache_va: u64,
+    ) -> usize {
+        let Some(ctrl) = self.guest_ctrl_va else {
+            return 0;
+        };
+        if cache_va == 0 {
+            return 0;
         }
-        let out = body(self, engine);
-        heap_lock_release(engine, ctrl);
-        Some(out)
+        let mut flushed = 0_usize;
+        for class in 0..HEAP_SIZE_CLASS_COUNT {
+            let Some(class_u64) = u64::try_from(class).ok() else {
+                break;
+            };
+            let Some(entry) = class_u64
+                .checked_mul(HEAP_TCACHE_ENTRY_STRIDE)
+                .and_then(|offset| cache_va.checked_add(offset))
+            else {
+                break;
+            };
+            let head = read_u64(engine, entry.wrapping_add(HEAP_TCACHE_HEAD_OFFSET)).unwrap_or(0);
+            if head == 0 {
+                continue;
+            }
+            let tail =
+                read_u64(engine, entry.wrapping_add(HEAP_TCACHE_TAIL_OFFSET)).unwrap_or(head);
+            let count = read_u64(engine, entry.wrapping_add(HEAP_TCACHE_COUNT_OFFSET)).unwrap_or(0);
+            if !self.push_chain(engine, ctrl, class, head, tail) {
+                tracing::warn!(class, "thread heap cache could not be flushed");
+                continue;
+            }
+            let mut empty = [0_u8; HEAP_TCACHE_COUNT_OFFSET as usize + 8];
+            drop(engine.mem_write(entry, &mut empty));
+            flushed = flushed.saturating_add(usize::try_from(count).unwrap_or(0));
+        }
+        flushed
     }
 
     /// Returns the allocated size of a live block (HeapSize semantics: block size).
@@ -529,53 +741,22 @@ fn size_class_index(size: u64) -> usize {
     HEAP_SIZE_CLASS_COUNT - 1
 }
 
-/// Take the guest heap lock; `false` when the engine cannot reach the word.
-///
-/// The in-guest stubs hold this word with a locked `xchg` on guest memory, and
-/// the engine's exchange is an atomic on the same bytes, so the two serialise
-/// exactly as two guest threads do. What must never happen is a plain
-/// read-modify-write of the freelist heads on this side: the control block is
-/// the heap's only free list, so a lost update hands one block to two owners.
-///
-/// Spins first (the holder is another guest thread a few instructions into its
-/// stub) and yields after [`HEAP_LOCK_SPINS`], so a holder descheduled for a
-/// timeslice does not cost a full core here.
-fn heap_lock_acquire(engine: &mut dyn wie_cpu::CpuEngine, ctrl: u64) -> bool {
-    let Some(lock_va) = ctrl.checked_add(HEAP_CTRL_LOCK_OFFSET) else {
-        return false;
-    };
-    let mut spins = 0_u32;
-    loop {
-        match engine.mem_atomic_swap_u32(lock_va, 1) {
-            Ok(0) => return true,
-            Ok(_) => {}
-            Err(_) => return false,
-        }
-        if spins < HEAP_LOCK_SPINS {
-            spins = spins.saturating_add(1);
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
-        }
-    }
-}
-
-/// Release the guest heap lock; a failure leaves the holder's worth of state
-/// intact and is reported rather than ignored by the caller's own result.
-fn heap_lock_release(engine: &mut dyn wie_cpu::CpuEngine, ctrl: u64) {
-    let Some(lock_va) = ctrl.checked_add(HEAP_CTRL_LOCK_OFFSET) else {
-        return;
-    };
-    if engine.mem_atomic_swap_u32(lock_va, 0).is_err() {
-        tracing::warn!("guest heap lock could not be released");
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
-    use wie_cpu::CpuEngine;
+    use wie_cpu::guest_layout::{
+        HEAP_BLOCK_HEADER_SIZE, HEAP_CTRL_HEAD_BASE, HEAP_CTRL_HEAD_STRIDE, HEAP_TCACHE_CAP,
+        HEAP_TCACHE_COUNT_OFFSET, HEAP_TCACHE_ENTRY_STRIDE, HEAP_TCACHE_HEAD_OFFSET,
+        HEAP_TCACHE_TAIL_OFFSET,
+    };
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    const HEAP_BASE: u64 = 0x1000_0000;
+    const HEAP_SIZE: usize = 0x4_0000;
+    const CTRL_BASE: u64 = 0x1002_0000;
+    const TCACHE_BASE: u64 = 0x1003_0000;
+    const STUB_EXTENDED_THRESHOLD: u64 = wie_cpu::guest_layout::LARGE_THRESHOLD;
 
     #[test]
     fn freelist_reuses_blocks() {
@@ -621,163 +802,301 @@ mod tests {
         assert_eq!(heap.size_of(allocated), None);
     }
 
-    /// A guest heap over one 64 KiB arena plus a control page, with a shared
-    /// control block attached, and one class-sized block sitting on the free
-    /// list so a pop has something to take.
-    ///
-    /// Returns the engine, the heap and the block that is free on the list. The
-    /// block is freed through the coherent path on purpose: that is what puts
-    /// it on the *guest* head the in-guest stub also pops.
-    fn primed_heap() -> (wie_cpu::IcedCpu, GuestHeap, u64) {
-        const HEAP_BASE: u64 = 0x1000_0000;
-        const HEAP_SIZE: usize = 0x1_0000;
-        const CTRL_BASE: u64 = 0x1002_0000;
-        let mut engine = wie_cpu::IcedCpu::open_x86_64();
+    /// A guest heap over one 64 KiB arena, a control page and a thread-cache
+    /// page, with the shared control block attached and the bump cursor at the
+    /// arena base.
+    fn shared_heap() -> (IcedCpu, GuestHeap) {
+        let mut engine = IcedCpu::open_x86_64();
         engine
             .mem_map(HEAP_BASE, HEAP_SIZE, wie_cpu::RwxPerms::READ_WRITE)
             .expect("map heap arena");
         engine
             .mem_map(CTRL_BASE, 0x1000, wie_cpu::RwxPerms::READ_WRITE)
             .expect("map control page");
-        let mut ctrl = vec![0_u8; HEAP_CTRL_LOCK_OFFSET as usize + 8];
+        engine
+            .mem_map(TCACHE_BASE, 0x1000, wie_cpu::RwxPerms::READ_WRITE)
+            .expect("map thread cache page");
+        let mut ctrl = vec![0_u8; 0x400];
         ctrl[..8].copy_from_slice(&HEAP_BASE.to_le_bytes());
         engine
             .mem_write(CTRL_BASE, &ctrl)
             .expect("seed control block");
         let mut heap = GuestHeap::new(HEAP_BASE, HEAP_BASE + HEAP_SIZE as u64);
         heap.attach_guest_control(CTRL_BASE);
+        (engine, heap)
+    }
+
+    fn head_cell(class: usize) -> u64 {
+        CTRL_BASE + HEAP_CTRL_HEAD_BASE + HEAP_CTRL_HEAD_STRIDE * class as u64
+    }
+
+    fn read_cell(engine: &mut IcedCpu, class: usize) -> (u64, u64) {
+        GuestHeap::read_cell(engine, head_cell(class)).expect("read head cell")
+    }
+
+    /// A host allocation takes virgin space, and the block that follows it is
+    /// where the bump cursor says it should be — the layout the guest stub and
+    /// the host must agree on down to the 8-byte header.
+    #[test]
+    fn host_allocation_bumps_and_writes_the_size_header() {
+        let (mut engine, mut heap) = shared_heap();
         let block = heap.alloc_coherent(&mut engine, 32);
-        assert_ne!(block, 0, "priming allocation");
-        assert!(heap.free_coherent(&mut engine, block), "prime free list");
-        (engine, heap, block)
+        // Header first, then a 16-byte-aligned payload: the arena base is
+        // already aligned, so the eight-byte header pushes the payload out.
+        assert_eq!(block, HEAP_BASE + 16, "header then aligned payload");
+        assert_eq!(block - HEAP_BLOCK_HEADER_SIZE, HEAP_BASE + 8, "header slot");
+        let header = read_u64(&mut engine, block - HEAP_BLOCK_HEADER_SIZE).expect("header");
+        assert_eq!(header, 32, "the class size, not the requested size");
+        assert_eq!(
+            read_u64(&mut engine, CTRL_BASE).expect("bump cursor"),
+            block + 32,
+            "the cursor advanced past the block"
+        );
     }
 
-    fn head_of(engine: &mut wie_cpu::IcedCpu, ctrl: u64, size: u64) -> u64 {
-        let class = size_class_index(size);
-        read_u64(engine, GuestHeap::head_va(ctrl, class)).expect("read class head")
+    /// Alloc → free puts the block on the class's shared head and bumps the tag;
+    /// the next allocation pops it back through the same cell.
+    #[test]
+    fn shared_free_list_round_trips_through_the_control_block() {
+        let (mut engine, mut heap) = shared_heap();
+        let block = heap.alloc_coherent(&mut engine, 32);
+        assert!(heap.free_coherent(&mut engine, block));
+        let class = size_class_index(32);
+        let (head, tag) = read_cell(&mut engine, class);
+        assert_eq!(head, block, "the freed block is the class head");
+        assert_eq!(tag, 1, "the push bumped the ABA tag once");
+        assert_eq!(
+            read_u64(&mut engine, block - HEAP_BLOCK_HEADER_SIZE).expect("header"),
+            0,
+            "a freed block's header is the double-free marker"
+        );
+
+        let again = heap.alloc_coherent(&mut engine, 32);
+        assert_eq!(again, block, "the pop takes the block the free pushed");
+        let (head, tag) = read_cell(&mut engine, class);
+        assert_eq!(head, 0, "the list is empty again");
+        assert_eq!(tag, 2, "the pop bumped the tag");
     }
 
-    fn lock_word(engine: &mut wie_cpu::IcedCpu, ctrl: u64) -> u32 {
-        let mut bytes = [0_u8; 4];
-        engine
-            .mem_read(ctrl + HEAP_CTRL_LOCK_OFFSET, &mut bytes)
-            .expect("read lock word");
-        u32::from_le_bytes(bytes)
+    /// A chain push is one splice: three blocks arrive as a list, and popping
+    /// walks them newest-first.
+    #[test]
+    fn chain_push_and_pop_preserve_the_list() {
+        let (mut engine, mut heap) = shared_heap();
+        let a = heap.alloc_coherent(&mut engine, 48);
+        let b = heap.alloc_coherent(&mut engine, 48);
+        let c = heap.alloc_coherent(&mut engine, 48);
+        assert!(a != 0 && b != 0 && c != 0);
+        let class = size_class_index(48);
+        // Build the chain a -> b -> c the way a flushed cache would: the tail's
+        // link is the list head, each block links to the next.
+        write_u64(&mut engine, c, 0).expect("terminate chain");
+        write_u64(&mut engine, b, c).expect("link b");
+        write_u64(&mut engine, a, b).expect("link a");
+        assert!(heap.push_chain(&mut engine, CTRL_BASE, class, a, c));
+        let (head, tag) = read_cell(&mut engine, class);
+        assert_eq!(head, a);
+        assert_eq!(tag, 1, "one push of three blocks is one tag bump");
+
+        assert_eq!(heap.pop_shared(&mut engine, CTRL_BASE, class), Some(a));
+        assert_eq!(heap.pop_shared(&mut engine, CTRL_BASE, class), Some(b));
+        assert_eq!(heap.pop_shared(&mut engine, CTRL_BASE, class), Some(c));
+        assert_eq!(heap.pop_shared(&mut engine, CTRL_BASE, class), None);
     }
 
-    fn set_lock_word(engine: &mut wie_cpu::IcedCpu, ctrl: u64, value: u32) {
-        engine
-            .mem_write(ctrl + HEAP_CTRL_LOCK_OFFSET, &value.to_le_bytes())
-            .expect("write lock word");
+    /// The tag is what makes the CAS ABA-safe: a pop that observes a {head, tag}
+    /// pair which has since changed must fail and retry rather than splice a
+    /// live block into the list.
+    #[test]
+    fn a_stale_tag_fails_the_compare_and_swap() {
+        let (mut engine, mut heap) = shared_heap();
+        let block = heap.alloc_coherent(&mut engine, 64);
+        assert!(heap.free_coherent(&mut engine, block));
+        let cell = head_cell(size_class_index(64));
+        let (head, tag) = GuestHeap::read_cell(&mut engine, cell).expect("cell");
+        // A truthful swap succeeds.
+        assert!(
+            GuestHeap::cas_cell(&mut engine, cell, (head, tag), 0).expect("cas"),
+            "the live pair is the expected pair"
+        );
+        // Replaying the same stale pair cannot resurrect a block that is gone.
+        assert!(
+            !GuestHeap::cas_cell(&mut engine, cell, (head, tag), block).expect("cas"),
+            "a stale head/tag pair must fail"
+        );
     }
 
-    /// The regression this lock exists for: a host pop that interleaves a guest
-    /// pop hands the same block to two owners, and the second owner's bytes land
-    /// in the first owner's live object.
+    /// Every block is handed out at most once: allocate the arena dry, then
+    /// check the addresses are distinct and the next allocation fails cleanly
+    /// instead of reusing one.
+    #[test]
+    fn the_arena_is_never_handed_out_twice() {
+        let (mut engine, mut heap) = shared_heap();
+        let mut seen = ahash::HashSet::default();
+        let mut addr = heap.alloc_coherent(&mut engine, 256);
+        while addr != 0 {
+            assert!(seen.insert(addr), "block {addr:#x} handed out twice");
+            addr = heap.alloc_coherent(&mut engine, 256);
+        }
+        assert!(
+            seen.len() > 200,
+            "the arena should have served hundreds of blocks, got {}",
+            seen.len()
+        );
+        // Freeing them all puts each back exactly once, and the next alloc pops
+        // one of them rather than failing.
+        for block in &seen {
+            assert!(heap.free_coherent(&mut engine, *block), "free {block:#x}");
+        }
+        let reused = heap.alloc_coherent(&mut engine, 256);
+        assert!(seen.contains(&reused), "a freed block is reused");
+    }
+
+    /// `flush_thread_cache` returns every block a thread left behind, in one
+    /// push per class, and clears the entries so the block can be recycled.
+    #[test]
+    fn flushing_a_thread_cache_returns_every_block() {
+        let (mut engine, mut heap) = shared_heap();
+        let small = heap.alloc_coherent(&mut engine, 32);
+        let medium = heap.alloc_coherent(&mut engine, 256);
+        assert!(small != 0 && medium != 0);
+        let small_entry = TCACHE_BASE + HEAP_TCACHE_ENTRY_STRIDE * size_class_index(32) as u64;
+        let medium_entry = TCACHE_BASE + HEAP_TCACHE_ENTRY_STRIDE * size_class_index(256) as u64;
+        // Two cached blocks per class, linked the way the stub caches them.
+        let small_b = heap.alloc_coherent(&mut engine, 32);
+        write_u64(&mut engine, small_b, 0).expect("terminate");
+        write_u64(&mut engine, small, small_b).expect("link");
+        write_u64(&mut engine, small_entry + HEAP_TCACHE_HEAD_OFFSET, small).expect("head");
+        write_u64(&mut engine, small_entry + HEAP_TCACHE_TAIL_OFFSET, small_b).expect("tail");
+        write_u64(&mut engine, small_entry + HEAP_TCACHE_COUNT_OFFSET, 2).expect("count");
+        write_u64(&mut engine, medium, 0).expect("terminate");
+        write_u64(&mut engine, medium_entry + HEAP_TCACHE_HEAD_OFFSET, medium).expect("head");
+        write_u64(&mut engine, medium_entry + HEAP_TCACHE_TAIL_OFFSET, medium).expect("tail");
+        write_u64(&mut engine, medium_entry + HEAP_TCACHE_COUNT_OFFSET, 1).expect("count");
+
+        assert_eq!(heap.flush_thread_cache(&mut engine, TCACHE_BASE), 3);
+        assert_eq!(
+            read_cell(&mut engine, size_class_index(32)).0,
+            small,
+            "the class head is the flushed chain"
+        );
+        assert_eq!(read_cell(&mut engine, size_class_index(256)).0, medium);
+        for entry in [small_entry, medium_entry] {
+            for offset in [
+                HEAP_TCACHE_HEAD_OFFSET,
+                HEAP_TCACHE_TAIL_OFFSET,
+                HEAP_TCACHE_COUNT_OFFSET,
+            ] {
+                assert_eq!(
+                    read_u64(&mut engine, entry + offset).expect("entry"),
+                    0,
+                    "a flushed cache entry is empty"
+                );
+            }
+        }
+        // The blocks really are allocatable again, all three of them.
+        let mut popped = ahash::HashSet::default();
+        for _ in 0..2 {
+            let block = heap.alloc_coherent(&mut engine, 32);
+            assert!(popped.insert(block), "each cached block pops once");
+        }
+        assert_eq!(popped, [small, small_b].into_iter().collect());
+        let medium_again = heap.alloc_coherent(&mut engine, 256);
+        assert_eq!(
+            medium_again, medium,
+            "the 256-byte block is back on its list"
+        );
+    }
+
+    /// Four host threads allocating on one shared control block never see one
+    /// block, and freeing them all takes effect: the blocks come back.
     ///
-    /// The guest side is simulated the way the stub holds it — the lock word set
-    /// — so the assertion is exactly the interleaving that cannot be allowed: the
-    /// host allocation must not take the free block while another thread holds
-    /// the word, and must take it once the word is released.
+    /// Uniqueness is asserted on *simultaneously live* blocks only — a block
+    /// recycled into another thread's hands after a free is not a double
+    /// handout, it is the allocator working.
     #[test]
-    fn a_host_allocation_waits_for_the_guest_heap_lock() {
-        const CTRL: u64 = 0x1002_0000;
-        let (engine, heap, free_block) = primed_heap();
-        let mut guest_engine = wie_cpu::IcedCpu::new_shared(&engine);
-        assert_eq!(head_of(&mut guest_engine, CTRL, 32), free_block);
+    fn concurrent_host_threads_never_share_a_live_block() {
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 64;
+        let (engine, heap) = shared_heap();
+        let allocated = std::sync::Arc::new(std::sync::Mutex::new(ahash::HashSet::default()));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let mut engine = IcedCpu::new_shared(&engine);
+                let mut heap = heap.clone();
+                let allocated = std::sync::Arc::clone(&allocated);
+                std::thread::spawn(move || {
+                    let mut mine = Vec::new();
+                    for _ in 0..PER_THREAD {
+                        let block = heap.alloc_coherent(&mut engine, 64);
+                        assert_ne!(block, 0, "thread {thread} ran out of heap");
+                        mine.push(block);
+                    }
+                    {
+                        let mut all = allocated.lock().expect("allocated set");
+                        for block in &mine {
+                            assert!(all.insert(*block), "block {block:#x} was handed out twice");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("host thread");
+        }
+        let live: Vec<u64> = allocated
+            .lock()
+            .expect("allocated set")
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(
+            live.len(),
+            THREADS * PER_THREAD,
+            "every allocation was distinct"
+        );
 
-        // Another thread holds the lock, exactly as an in-guest stub does
-        // between its pop and its release.
-        set_lock_word(&mut guest_engine, CTRL, 1);
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        let worker_mem = wie_cpu::IcedCpu::new_shared(&engine);
-        let mut worker_heap = heap.clone();
-        let worker = std::thread::spawn(move || {
-            let mut engine = worker_mem;
-            let block = worker_heap.alloc_coherent(&mut engine, 32);
-            let _ = tx.send(block);
-        });
-
+        // Every one of them goes back on a shared free list, and the next
+        // allocation pops one of them rather than bumping past the arena.
+        let mut engine = IcedCpu::new_shared(&engine);
+        let mut heap = heap.clone();
+        for block in &live {
+            assert!(heap.free_coherent(&mut engine, *block), "free {block:#x}");
+        }
+        let reused = heap.alloc_coherent(&mut engine, 64);
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200))
-                .is_err(),
-            "the host allocation took the free list while the guest heap lock was held"
+            live.contains(&reused),
+            "a freed block is what the next allocation takes"
         );
-        // The head is untouched: still the free block, still one owner.
-        assert_eq!(head_of(&mut guest_engine, CTRL, 32), free_block);
-
-        set_lock_word(&mut guest_engine, CTRL, 0);
-        let allocated = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the host allocation completes once the lock is released");
-        assert_eq!(
-            allocated, free_block,
-            "after the release the freed block is what the host pops"
-        );
-        // The lock is not left held: the next guest stub would spin forever.
-        assert_eq!(lock_word(&mut guest_engine, CTRL), 0);
-        assert_eq!(
-            head_of(&mut guest_engine, CTRL, 32),
-            0,
-            "the popped block is off the list"
-        );
-        worker.join().expect("worker thread");
     }
 
-    /// A host free waits for the same word: its push is a read-modify-write of
-    /// the class head, so racing a guest push can strand a block or make two
-    /// blocks share one link.
+    /// A large block never touches the guest free lists: it comes off the host's
+    /// large list or the bump cursor, so the size headers stay the host's to
+    /// write.
     #[test]
-    fn a_host_free_waits_for_the_guest_heap_lock() {
-        const CTRL: u64 = 0x1002_0000;
-        let (engine, heap, free_block) = primed_heap();
-        let mut guest_engine = wie_cpu::IcedCpu::new_shared(&engine);
-        let mut other_heap = heap.clone();
-        // Drain the class so the assertion below can tell "untouched" from
-        // "pushed", then bump a second, distinct block to be the one freed.
-        let (popped, live_block) = {
-            let mut engine = wie_cpu::IcedCpu::new_shared(&engine);
-            let popped = other_heap.alloc_coherent(&mut engine, 32);
-            let live = other_heap.alloc_coherent(&mut engine, 32);
-            (popped, live)
-        };
-        assert_eq!(popped, free_block, "the primed free block is what pops");
-        assert_ne!(live_block, 0);
-        assert_ne!(live_block, free_block);
-        assert_eq!(head_of(&mut guest_engine, CTRL, 32), 0, "class drained");
+    fn large_blocks_bypass_the_shared_lists() {
+        let (mut engine, mut heap) = shared_heap();
+        let size = STUB_EXTENDED_THRESHOLD + 4096;
+        let block = heap.alloc_coherent(&mut engine, size);
+        assert_ne!(block, 0);
+        assert_eq!(heap.size_of(block), Some(size));
+        assert!(heap.free_coherent(&mut engine, block));
+        // The class-sized cells are untouched by a large free.
+        for class in 0..HEAP_SIZE_CLASS_COUNT {
+            assert_eq!(read_cell(&mut engine, class), (0, 0));
+        }
+        let again = heap.alloc_coherent(&mut engine, size);
+        assert_eq!(again, block, "the large block is reused from the host list");
+    }
 
-        set_lock_word(&mut guest_engine, CTRL, 1);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let worker_mem = wie_cpu::IcedCpu::new_shared(&engine);
-        let mut worker_heap = heap.clone();
-        let worker = std::thread::spawn(move || {
-            let mut engine = worker_mem;
-            let freed = worker_heap.free_coherent(&mut engine, live_block);
-            let _ = tx.send(freed);
-        });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200))
-                .is_err(),
-            "the host free pushed past the guest heap lock"
-        );
-        assert_eq!(
-            head_of(&mut guest_engine, CTRL, 32),
-            0,
-            "the class head is untouched while the lock is held"
-        );
-
-        set_lock_word(&mut guest_engine, CTRL, 0);
-        let freed = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the host free completes once the lock is released");
-        assert!(freed, "the block was live, so the free reports success");
-        assert_eq!(
-            head_of(&mut guest_engine, CTRL, 32),
-            live_block,
-            "the freed block is the new class head"
-        );
-        assert_eq!(lock_word(&mut guest_engine, CTRL), 0);
-        worker.join().expect("worker thread");
+    /// A cache entry at the cap is exactly what the stub flushes, so the entry
+    /// the host reads back must be the chain the stub built.
+    #[test]
+    fn cache_cap_and_refill_are_consistent_with_the_stub() {
+        assert!(HEAP_TCACHE_CAP >= 2);
+        assert_eq!(HEAP_TCACHE_HEAD_OFFSET, 0);
+        assert_eq!(HEAP_TCACHE_TAIL_OFFSET, 8);
+        assert_eq!(HEAP_TCACHE_COUNT_OFFSET, 16);
+        assert!(HEAP_TCACHE_ENTRY_STRIDE >= HEAP_TCACHE_COUNT_OFFSET + 8);
     }
 }

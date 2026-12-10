@@ -207,10 +207,7 @@ pub use crate::thread::{
 pub use crate::wake::{ThreadInbox, Wake, WakeHub};
 
 // ── §5 Heap and idle policy ────────────────────────────────────────────────
-pub use crate::guest_heap::{
-    GuestHeap, HEAP_CTRL_LOCK_OFFSET, HEAP_CTRL_LOCK_SIZE, HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD,
-    SIZE_CLASSES,
-};
+pub use crate::guest_heap::{GuestHeap, HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD, SIZE_CLASSES};
 pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration};
 
 // ── §6 Windows, menus, messages, and the presenter channel ─────────────────
