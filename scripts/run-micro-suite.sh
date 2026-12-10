@@ -343,6 +343,20 @@ run_suite() {
         rm -rf "$MOJO_ROOT"
         return "$mojo_rc"
         ;;
+      xproc_dup_fs.exe)
+        # Cross-process DuplicateHandle: the child half must sit in the same
+        # bottle at drive_c's root, because the spawn path is a compile-time
+        # `C:\\xproc_dup_child_fs.exe`. The parent duplicates an event and an
+        # anonymous section into the child's table and the child pulls one back
+        # out of the parent's.
+        XPROC_ROOT="$(mktemp -d)"
+        mkdir -p "$XPROC_ROOT/drive_c"
+        cp "$OUT/xproc_dup_child_fs.exe" "$XPROC_ROOT/drive_c/xproc_dup_child_fs.exe"
+        run_bottle_n2 "$exe" "$XPROC_ROOT" </dev/null
+        local xproc_rc=$?
+        rm -rf "$XPROC_ROOT"
+        return "$xproc_rc"
+        ;;
       msvcrt_gaps.exe)
         # fgetwc/getc consume injected console stdin ("AB"); without it the
         # first fgetwc hits EOF → guest exit 1. The full behavioural gate
@@ -562,6 +576,18 @@ run_suite() {
       local mojo_rc=$?
       rm -rf "$mojo_root"
       return "$mojo_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "xproc_dup_fs" ]]; then
+      local xproc_root
+      make -C "$ROOT/micro-exes" xproc_dup >/dev/null
+      xproc_root="$(mktemp -d)"
+      mkdir -p "$xproc_root/drive_c"
+      cp "$OUT/xproc_dup_child_fs.exe" "$xproc_root/drive_c/xproc_dup_child_fs.exe"
+      run_one "$target" --root "$xproc_root" "${args[@]+"${args[@]}"}"
+      local xproc_rc=$?
+      rm -rf "$xproc_root"
+      return "$xproc_rc"
     fi
 
     if [[ "${ONLY_EXE}" == "spawn_child" || "${ONLY_EXE}" == "worker_spawn" ]]; then

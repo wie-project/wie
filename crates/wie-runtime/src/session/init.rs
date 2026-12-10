@@ -1376,6 +1376,10 @@ impl super::RuntimeSession {
             GuestStackPtr(initial_rsp),
         ))?;
         let _ = phase("winapi-state+session", t_phase);
+        // Reachable by pid for a cross-process `DuplicateHandle` from here on:
+        // a parent that just spawned this session may duplicate into it before
+        // its first instruction (see `session/xproc.rs`).
+        crate::session::xproc::register_session(&session);
         if session.profile_enabled {
             session.profile.set_init_ns(t_init.elapsed().as_nanos());
             session.profile.set_init_phases(init_phases);

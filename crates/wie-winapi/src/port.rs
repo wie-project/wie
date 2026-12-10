@@ -286,6 +286,13 @@ pub use crate::pthread::{PtPark, WakeQueue, take_park};
 pub use crate::seh::guest_backtrace;
 pub use crate::seh::{continue_pending, dispatch_hardware_fault};
 pub use crate::sync_obj::CvWaitQueue;
+// Cross-process `DuplicateHandle`: the two primitives the runtime needs, and
+// only those. `describe` reads a session's table into an owned description,
+// `insert` puts that description into another session's table, `close_source`
+// is `DUPLICATE_CLOSE_SOURCE`. The runtime sequences the three — it is the only
+// place that can drop a session's `WinApiState` lock to reach the peer, so the
+// lock discipline (never two session locks at once) lives there, in
+// `session/xproc.rs`, and this module stays a data operation.
 pub use crate::vfs::{
     GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
     guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
@@ -295,6 +302,7 @@ pub use crate::vfs::{
     seed_default_skeleton,
 };
 pub use crate::winmm::{DueTimer, DueTimerKind, WOM_DONE, WaveOutCallbackKind};
+pub use crate::xproc::{self, Duplicable};
 
 // ── §8 PE loading internals ────────────────────────────────────────────────
 //
