@@ -1261,6 +1261,10 @@ impl QuantumHooks for WorkerHooks {
         if winapi_state.is_thread_stopping(self.tid) {
             return Ok(Some(Step::ExitThread(1)));
         }
+        // Where this engine stood when the last slice cut it, for the profile
+        // report's `thread_rips:` block — the only record of a guest thread that
+        // spins without ever making a host stop.
+        crate::thread_rips::record(self.tid, core.engine(), winapi_state);
         core.engine().set_gs_base(self.teb_va);
         Ok(None)
     }

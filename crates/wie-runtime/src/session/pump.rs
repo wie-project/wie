@@ -496,9 +496,13 @@ impl<'a> SessionPumpHooks<'a> {
 impl QuantumHooks for SessionPumpHooks<'_> {
     fn on_activated(
         &mut self,
-        _core: &mut QuantumCore<'_>,
+        core: &mut QuantumCore<'_>,
         winapi_state: &mut WinApiState,
     ) -> Result<Option<Step>> {
+        // Where this engine stood when the last slice cut it, for the profile
+        // report's `thread_rips:` block. Before the two early returns below, so
+        // a thread on its way out is still sampled.
+        crate::thread_rips::record(winapi_state.active_tid(), core.engine(), winapi_state);
         // A worker called `ExitProcess`: the primary runs no more guest code
         // and ends the session with that code once the worker has finished.
         if let Some(code) = winapi_state.worker_exit_code() {
