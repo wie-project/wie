@@ -454,8 +454,15 @@ pub fn apply_inherited_spawn(
         }
     }
     if !handles.is_empty() {
+        // The values, not just the count: a child's command line names the
+        // handles it was given (`--field-trial-handle`, `--mojo-…`), so a
+        // disagreement here is invisible from the count alone.
+        let values: Vec<u64> = handles
+            .iter()
+            .map(crate::port::InheritedHandle::handle)
+            .collect();
         tracing::debug!(
-            handles = handles.len(),
+            handles = ?values,
             std_redirected = std_handles.is_some(),
             "inherited handles applied to the child session"
         );
