@@ -962,7 +962,11 @@ unsafe fn zero_span(ptr: *mut u8, len: usize) {
             return;
         };
         for (index, &flags) in resident.iter().enumerate() {
-            if flags & 1 == 0 {
+            // Darwin reports a compressed or swapped dirty page as not INCORE
+            // but MINCORE_PAGED_OUT (0x20, `sys/mman.h`; libc lacks it); its old
+            // bytes would survive the decommit if INCORE alone decided.
+            const INCORE_OR_PAGED_OUT: u8 = 0x1 | 0x20;
+            if flags & INCORE_OR_PAGED_OUT == 0 {
                 continue;
             }
             let from = first.saturating_add(index.saturating_mul(page)).max(start);
