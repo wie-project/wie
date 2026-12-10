@@ -77,6 +77,11 @@ pub(crate) const MAX_API_QUANTUM: usize = 1_000_000;
 pub struct RuntimeSession {
     /// CPU engine + WinAPI state (one struct for every backend).
     process: ProcessResources,
+    /// The backend this session's engine came up on (`vm` / `iced`), recorded
+    /// when the session was built: `active_backend_name` answers for the
+    /// process, which is not the same thing once a guest child can fall back to
+    /// the interpreter on its own.
+    backend: &'static str,
     /// Session-level heap shard — hot `HeapAlloc`/`HeapFree` stops lock only
     /// this `Mutex<GuestHeap>` next to the `Mutex<WinApiState>` in `process`.
     #[allow(dead_code)]
@@ -141,6 +146,17 @@ impl RuntimeSession {
     #[must_use]
     pub fn entry_point_va(&self) -> u64 {
         self.entry_point_va.0
+    }
+
+    /// The CPU backend this session's engine came up on: `vm` for translated
+    /// code in a Hypervisor.framework VM, `iced` for the interpreter.
+    ///
+    /// Per session, not per process: guest children share the parent's VM, but
+    /// one that cannot join it falls back on its own, and the log has to say
+    /// which a given child got.
+    #[must_use]
+    pub fn cpu_backend(&self) -> &'static str {
+        self.backend
     }
 
     /// The primary guest thread's wake inbox, registered on demand.

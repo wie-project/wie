@@ -265,6 +265,8 @@ fn register_layout_regions(
 /// Bundle of fields produced by session initialization (avoids 8-arg constructors).
 pub(crate) struct SessionInit {
     pub(crate) engine: Box<dyn wie_cpu::CpuEngine>,
+    /// The backend `engine` came up on (`vm` / `iced`), for the session report.
+    pub(crate) backend: &'static str,
     pub(crate) environment: wie_winapi::port::WinApiEnvironment,
     pub(crate) winapi_state: wie_winapi::port::WinApiState,
     pub(crate) heap: Arc<Mutex<wie_winapi::port::GuestHeap>>,
@@ -287,6 +289,7 @@ impl SessionInit {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         engine: Box<dyn wie_cpu::CpuEngine>,
+        backend: &'static str,
         environment: wie_winapi::port::WinApiEnvironment,
         winapi_state: wie_winapi::port::WinApiState,
         heap: Arc<Mutex<wie_winapi::port::GuestHeap>>,
@@ -303,6 +306,7 @@ impl SessionInit {
     ) -> Self {
         Self {
             engine,
+            backend,
             environment,
             winapi_state,
             heap,
@@ -394,6 +398,7 @@ impl super::RuntimeSession {
         }
         let entry_point_va = init.entry_point_va;
         let initial_rsp = init.initial_rsp;
+        let backend = init.backend;
         let mut process = Self::build_process(init)?;
         // Arm the lock-wait timing gate alongside the frame-timing gate:
         // both live behind the same `profile_enabled` flag. The worker-engine
@@ -412,6 +417,7 @@ impl super::RuntimeSession {
         let heap = Arc::clone(&process.shared_heap);
         Ok(Self {
             process,
+            backend,
             heap,
             wake_hub,
             entry_point_va,
@@ -564,6 +570,9 @@ impl super::RuntimeSession {
         // WIE CPU backend (VM default on Apple silicon; `WIE_CPU=iced` to
         // bisect).
         let backend = wie_cpu::open_cpu().context("failed to open WIE CPU backend")?;
+        // What this session got, not what the process asked for: a fallback is
+        // reported where the session is built (a guest child logs its own line).
+        let backend_name = backend.name();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let shared_vm = match &backend {
             wie_cpu::CpuBackend::Vm { shared, .. } => Some(Arc::clone(shared)),
@@ -1357,6 +1366,7 @@ impl super::RuntimeSession {
 
         let mut session = Self::from_init(SessionInit::new(
             engine,
+            backend_name,
             environment,
             winapi_state,
             Arc::clone(&heap),

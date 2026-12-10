@@ -7,10 +7,16 @@
 //!
 //! Lock discipline is the reason this is a function and not an inline arm: the
 //! WinAPI state lock is held on entry (the handler returned the signal under
-//! it) and is dropped before the child `RuntimeSession` is built and before its
-//! host thread is spawned. The lock is only re-taken through
-//! [`QuantumCore::with_locked`] for the short bookkeeping steps (pid, handle
-//! registration, the write-back slot).
+//! it) and is dropped before the child's host thread is spawned. The lock is
+//! only re-taken through [`QuantumCore::with_locked`] for the short bookkeeping
+//! steps (pid, handle registration, the write-back slot) — never across the
+//! child's `RuntimeSession` build, which happens on the child's own thread.
+//!
+//! The child session shares the parent's Hypervisor.framework VM
+//! (`wie_cpu::vm::space`): one VM per process is all the framework allows, so a
+//! child that cannot join the parent's would have to run interpreted. That is
+//! also why the session is built inside the child's host thread rather than
+//! here — a vCPU belongs to the thread that created it.
 
 use super::MAX_API_QUANTUM;
 use crate::mt_runtime::OrderedState;
@@ -37,12 +43,14 @@ pub(crate) struct ChildSpawnRequest {
 /// [`crate::WinApiControlSignal::ChildProcessSpawnRequested`] on `caller_tid`.
 ///
 /// The child gets its OWN `RuntimeSession` (engine + `WinApiState` — never
-/// shared with the parent), registered as a `Process` kernel object in THIS
-/// parent's handle table, so the parent's `GetExitCodeProcess` /
-/// `WaitForSingleObject` / `OpenProcess` resolve it. The wrapper host thread is
-/// the single caller of `ProcessObject::finish` (after `run_until_stop`
-/// returns — ANY termination, not just `ExitProcess`), so a crashing child
-/// cannot hang a waiting parent.
+/// shared with the parent, though its engine joins the parent's VM), registered
+/// as a `Process` kernel object in THIS parent's handle table, so the parent's
+/// `GetExitCodeProcess` / `WaitForSingleObject` / `OpenProcess` resolve it. The
+/// wrapper host thread builds that session, runs it, and is the single caller of
+/// `ProcessObject::finish` (after `run_until_stop` returns — ANY termination,
+/// not just `ExitProcess`), so a crashing child cannot hang a waiting parent.
+/// The build's outcome comes back over a channel before this returns, so a
+/// child that cannot be loaded still reports failure to the guest.
 ///
 /// `guard` is the WinAPI lock guard the caller's dispatch held; it is dropped
 /// here for the duration of the build and the thread spawn and must not be
@@ -76,95 +84,113 @@ pub(crate) fn spawn_child_process(
     };
     drop(guard);
 
-    // Build the child session OUTSIDE the parent's state lock: it is fully
-    // self-contained (own engine, WinApiState, guest memory), so a child shares
-    // no engine state with its parent.
-    let build = crate::RuntimeSession::new_with_options(
-        &host_path,
-        wie_winapi::port::MessageQueueIdlePolicy::ExitOnIdle,
-        crate::DEFAULT_LAYOUT,
-        crate::SessionOptions {
-            bottle_root,
-            drive_d_root,
-            guest_args,
-            // `bInheritHandles`: objects re-register under the parent's handle
-            // values, and `STARTF_USESTDHANDLES` redirects the child's
-            // stdin/stdout/stderr onto them.
-            inherited_handles: inherited,
-            std_handles,
-            ..crate::SessionOptions::default()
-        },
-    );
-
     // The child's primary thread keeps the session-wide primary tid, so the
     // reported `dwThreadId` is the same constant the parent's own primary uses.
     let child_primary_tid = core.primary_tid();
+    let pid = core.with_locked(|_, winapi_state| winapi_state.scheduler().alloc_child_pid());
+    let (h_process, proc_obj) =
+        core.with_locked(|_, winapi_state| winapi_state.scheduler().register_process(pid));
+    let (h_thread, thread_obj) =
+        core.with_locked(|_, winapi_state| winapi_state.scheduler().register_detached_thread(pid));
 
-    // (hProcess, hThread, dwProcessId, dwThreadId).
-    let spawn_outcome: Option<(u64, u64, u32, u32)> = match build {
-        Ok(mut child) => {
-            let pid =
-                core.with_locked(|_, winapi_state| winapi_state.scheduler().alloc_child_pid());
-            let (h_process, proc_obj) =
-                core.with_locked(|_, winapi_state| winapi_state.scheduler().register_process(pid));
-            let (h_thread, thread_obj) = core.with_locked(|_, winapi_state| {
-                winapi_state.scheduler().register_detached_thread(pid)
-            });
-            let spawned = std::thread::Builder::new()
-                .name(format!("wie-child-{pid}"))
-                .stack_size(8 * 1024 * 1024)
-                .spawn(move || {
-                    let summary = child.run_until_stop(MAX_API_QUANTUM);
-                    let code = match &summary {
-                        Ok(s) => match &s.termination {
-                            EntryTraceTermination::ExitProcess { code } => *code,
-                            _ => 1,
-                        },
-                        Err(error) => {
-                            tracing::error!(
-                                pid,
-                                error = %error,
-                                "child session stopped with an error"
-                            );
-                            1
-                        }
-                    };
-                    tracing::info!(
-                        target: "wiegui",
+    // The child session is BUILT on the child's own host thread, and runs
+    // there: Hypervisor.framework binds a vCPU to the thread that created it,
+    // and the parent's thread already has one (its own), so a session built
+    // here could only be `HV_BUSY` or unusable. The session is still fully
+    // self-contained — own engine, `WinApiState`, guest memory — and it is
+    // built with the parent's state lock released, so a child shares no engine
+    // state with its parent.
+    //
+    // The thread reports whether the build worked before `CreateProcessW`
+    // answers, so a child whose PE cannot be loaded still fails the spawn, as
+    // it did when the build ran inline.
+    let (built, built_report) = std::sync::mpsc::channel::<Result<(), String>>();
+    let spawned = std::thread::Builder::new()
+        .name(format!("wie-child-{pid}"))
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let mut child = match crate::RuntimeSession::new_with_options(
+                &host_path,
+                wie_winapi::port::MessageQueueIdlePolicy::ExitOnIdle,
+                crate::DEFAULT_LAYOUT,
+                crate::SessionOptions {
+                    bottle_root,
+                    drive_d_root,
+                    guest_args,
+                    // `bInheritHandles`: objects re-register under the parent's
+                    // handle values, and `STARTF_USESTDHANDLES` redirects the
+                    // child's stdin/stdout/stderr onto them.
+                    inherited_handles: inherited,
+                    std_handles,
+                    ..crate::SessionOptions::default()
+                },
+            ) {
+                Ok(child) => child,
+                Err(error) => {
+                    tracing::error!(
                         pid,
-                        code,
-                        "child guest process exited"
+                        path = %host_path.display(),
+                        error = %error,
+                        "failed to build child session"
                     );
-                    proc_obj.finish(code);
-                    thread_obj.finish(code);
-                });
-            match spawned {
-                Ok(_) => {
-                    // JoinHandle dropped: the child host thread is detached and
-                    // notifies the Process object when it finishes.
-                    Some((h_process, h_thread, pid, child_primary_tid))
+                    built.send(Err(error.to_string())).ok();
+                    return;
                 }
+            };
+            // One line per guest child saying which backend it got: a child that
+            // joins the parent's VM (`vm`) or had to fall back to the
+            // interpreter (`iced`), which is the difference between milliseconds
+            // and seconds of boot.
+            tracing::info!(
+                target: "wiegui",
+                pid,
+                backend = %child.cpu_backend(),
+                "child guest process started"
+            );
+            built.send(Ok(())).ok();
+            let summary = child.run_until_stop(MAX_API_QUANTUM);
+            let code = match &summary {
+                Ok(s) => match &s.termination {
+                    EntryTraceTermination::ExitProcess { code } => *code,
+                    _ => 1,
+                },
                 Err(error) => {
                     tracing::error!(
                         pid,
                         error = %error,
-                        "failed to spawn child host thread"
+                        "child session stopped with an error"
                     );
-                    core.with_locked(|_, winapi_state| {
-                        winapi_state.scheduler().remove_object(h_process);
-                        winapi_state.scheduler().remove_object(h_thread);
-                        winapi_state.scheduler().forget_process(pid);
-                    });
-                    None
+                    1
                 }
+            };
+            tracing::info!(
+                target: "wiegui",
+                pid,
+                code,
+                "child guest process exited"
+            );
+            proc_obj.finish(code);
+            thread_obj.finish(code);
+        });
+
+    // (hProcess, hThread, dwProcessId, dwThreadId).
+    let spawn_outcome: Option<(u64, u64, u32, u32)> = match spawned {
+        Ok(_) => match built_report.recv() {
+            // JoinHandle dropped: the child host thread is detached and notifies
+            // the Process object when it finishes.
+            Ok(Ok(())) => Some((h_process, h_thread, pid, child_primary_tid)),
+            Ok(Err(_)) | Err(_) => {
+                drop_objects(core, h_process, h_thread, pid);
+                None
             }
-        }
+        },
         Err(error) => {
             tracing::error!(
-                path = %host_path.display(),
+                pid,
                 error = %error,
-                "failed to build child session"
+                "failed to spawn child host thread"
             );
+            drop_objects(core, h_process, h_thread, pid);
             None
         }
     };
@@ -195,4 +221,14 @@ pub(crate) fn spawn_child_process(
     // Continue: the engine re-executes the fake API stop and the handler's
     // re-entry writes `PROCESS_INFORMATION`.
     Step::Next
+}
+
+/// Forget a child that never ran: the objects its `CreateProcessW` registered go
+/// away, so the guest sees a failed spawn rather than a handle to nothing.
+fn drop_objects(core: &mut QuantumCore<'_>, h_process: u64, h_thread: u64, pid: u32) {
+    core.with_locked(|_, winapi_state| {
+        winapi_state.scheduler().remove_object(h_process);
+        winapi_state.scheduler().remove_object(h_thread);
+        winapi_state.scheduler().forget_process(pid);
+    });
 }
