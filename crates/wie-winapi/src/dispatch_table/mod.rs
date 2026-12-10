@@ -578,16 +578,17 @@ mod tests {
         let last_plus_one = usize::from(WinApiId::D3d9Idirect3ddevice9Getdevicecaps.to_u16()) + 1;
         assert_eq!(WINAPI_ID_COUNT, last_plus_one);
         assert_eq!(WINAPI_ID_COUNT, 517);
-        assert_eq!(WinApiId::COUNT, 485); // 485 variants, thirty-two discriminant holes
+        assert_eq!(WinApiId::COUNT, 486); // 486 variants, thirty-one discriminant holes
     }
 
     /// Every discriminant is either a round-trippable variant (its `to_u16`
-    /// reproduces it) or one of the thirty-two known holes: 109/110 (removed
+    /// reproduces it) or one of the thirty-one known holes: 109/110 (removed
     /// before the appends began), 146 (builtin `uxtheme` replaced by Wine's PE
-    /// DLL), the nine `comctl32` rows Wine's PE DLL replaced, the seven
-    /// `shell32` rows it replaced (`DragAcceptFiles`, the four drag-drop
-    /// queries, `ShellAboutW`, `ShellExecuteW`), and the thirteen `comdlg32`
-    /// rows Wine's PE common dialogs replaced.
+    /// DLL), the nine `comctl32` rows Wine's PE DLL replaced, the six `shell32`
+    /// rows it replaced (`DragAcceptFiles`, the four drag-drop queries,
+    /// `ShellAboutW`, `ShellExecuteW` — 417 went back to `kernel32` for
+    /// `GetCurrentThreadStackLimits`), and the thirteen `comdlg32` rows Wine's
+    /// PE common dialogs replaced.
     #[test]
     fn discriminant_round_trip() {
         for raw in 0..WINAPI_ID_COUNT {
@@ -597,8 +598,8 @@ mod tests {
                 None => assert!(
                     matches!(
                         raw,
-                        97 | 109 | 110 | 111 | 130..=135 | 145 | 146 | 151 | 169..=171 | 417
-                            | 418 | 419 | 420 | 421 | 434..=437 | 445 | 446 | 449..=453
+                        97 | 109 | 110 | 111 | 130..=135 | 145 | 146 | 151 | 169..=171 | 418
+                            | 419 | 420 | 421 | 434..=437 | 445 | 446 | 449..=453
                     ),
                     "unexpected hole at discriminant {raw}"
                 ),

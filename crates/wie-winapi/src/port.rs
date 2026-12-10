@@ -167,6 +167,13 @@ pub use crate::kernel32::WinApiHandlerResult;
 /// inside every park — because a fired threadpool timer is a guest thread start,
 /// exactly like `CreateThread`.
 pub use crate::kernel32::os_floor::poll_threadpool;
+/// Give a guest thread's stack back once its host thread has left guest code.
+///
+/// The session calls this from the worker thread itself (and from the
+/// spawn-failure path) with its own engine: the stack has exactly one user, and
+/// that user is done with it. Never hand the range out again without this — the
+/// allocator owns the VA an unmapped stack came from.
+pub use crate::kernel32::stack_alloc::{StackAllocation, release_thread_stack, retire_worker};
 pub use crate::state::{
     GuestCallbackRequest, HandlerContext, HostParkReason, InitOnceCallbackRequest, OuterReturn,
     WinApiControlSignal, WinApiEnvironment, WinApiState,

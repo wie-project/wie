@@ -80,17 +80,17 @@ macro_rules! winapi_ids {
 }
 
 /// Compile-time coverage: the declaration must keep emitting exactly the
-/// configured surface — 485 variants, 517 discriminants (thirty-two holes), 486
-/// name rows (485 variants + the `getdlgitem`/`getdlgitema` alias pair).
+/// configured surface — 486 variants, 517 discriminants (thirty-one holes), 487
+/// name rows (486 variants + the `getdlgitem`/`getdlgitema` alias pair).
 /// Dispatch coverage is exhaustive by construction: the match is generated with
 /// one arm per declaration row, so the compiler rejects any variant without a
 /// handler.
 const _: () = {
-    assert!(WinApiId::COUNT == 485, "variant count drifted");
+    assert!(WinApiId::COUNT == 486, "variant count drifted");
     assert!(super::WINAPI_ID_COUNT == 517, "discriminant span drifted");
     assert!(
-        WINAPI_NAME_ROWS.len() == 486,
-        "name-row count drifted (485 variants + 1 alias)"
+        WINAPI_NAME_ROWS.len() == 487,
+        "name-row count drifted (486 variants + 1 alias)"
     );
 };
 
@@ -499,6 +499,7 @@ winapi_ids! {
     414 Gdi32Createfontindirectw "gdi32.dll" "createfontindirectw" => gdi32::handle_create_font_indirect_w(ctx);
     415 User32Loadiconw "user32.dll" "loadiconw" => user32::handle_load_icon_w(ctx);
     416 User32Loadcursorw "user32.dll" "loadcursorw" => user32::handle_load_cursor_w(ctx);
+    417 Kernel32Getcurrentthreadstacklimits "kernel32.dll" "getcurrentthreadstacklimits" => kernel32::handle_get_current_thread_stack_limits(ctx);
     422 User32Getwindowtextlengtha "user32.dll" "getwindowtextlengtha" => user32::handle_get_window_text_length_a(ctx);
     423 User32Getwindowtextlengthw "user32.dll" "getwindowtextlengthw" => user32::handle_get_window_text_length_w(ctx);
     424 User32Getwindowplacement "user32.dll" "getwindowplacement" => user32::handle_get_window_placement(ctx);
