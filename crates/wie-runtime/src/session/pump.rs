@@ -1741,7 +1741,12 @@ impl super::RuntimeSession {
                                                         .winmm_ref()
                                                         .is_some_and(|w| w.peek_due(now2))
                                                 });
-                                            if due {
+                                            // A pending Ctrl+C / host stop leaves the
+                                            // park the same way, so the pump's
+                                            // boundary check can take it; an
+                                            // infinite wait would otherwise hold
+                                            // the session forever.
+                                            if due || wie_winapi::port::session_stop_pending() {
                                                 timer_wake = true;
                                                 break;
                                             }
