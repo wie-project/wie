@@ -1338,6 +1338,24 @@ impl CpuEngine for VmCpu {
         lock_rd(&self.mem).atomic_swap_u32(address, value)
     }
 
+    fn mem_atomic_cas_u64(
+        &mut self,
+        address: u64,
+        expected: u64,
+        new: u64,
+    ) -> Result<(bool, u64), CpuError> {
+        lock_rd(&self.mem).atomic_cas_u64(address, expected, new)
+    }
+
+    fn mem_atomic_cas_u128(
+        &mut self,
+        address: u64,
+        expected: u128,
+        new: u128,
+    ) -> Result<(bool, u128), CpuError> {
+        lock_rd(&self.mem).atomic_cas_u128(address, expected, new)
+    }
+
     fn mem_read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), CpuError> {
         lock_rd(&self.mem).read(address, bytes)
     }

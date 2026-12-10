@@ -370,6 +370,51 @@ pub trait CpuEngine: Send {
         )))
     }
 
+    /// Atomically compare-and-swap the 64-bit guest word at `address`: returns
+    /// `(swapped, previous)`.
+    ///
+    /// The host half of a lock-free loop guest code also runs against the same
+    /// word — the process heap's bump cursor, where a read followed by a write
+    /// hands the same bytes to two allocators. Both this and the guest's own
+    /// locked `cmpxchg` are atomics on one shared page, so they serialise.
+    ///
+    /// # Errors
+    /// The address is unmapped, denied by software permissions, executable, or
+    /// not 8-byte aligned; `Err` from this method means "this backend cannot
+    /// make the access atomic", never "the swap lost a race" (that is
+    /// `Ok((false, _))`).
+    fn mem_atomic_cas_u64(
+        &mut self,
+        address: u64,
+        _expected: u64,
+        _new: u64,
+    ) -> Result<(bool, u64), CpuError> {
+        Err(CpuError::Message(format!(
+            "atomic guest access at {address:#x} is not supported by this backend"
+        )))
+    }
+
+    /// Atomically compare-and-swap the 16-byte guest cell at `address`:
+    /// returns `(swapped, previous)` with the low quadword in the low half.
+    ///
+    /// The 16-byte twin of [`Self::mem_atomic_cas_u64`], and the one that
+    /// matters for a shared free list: the head pointer and its ABA tag move as
+    /// a pair, so a stale-`tag` retry can never observe a half-updated cell.
+    ///
+    /// # Errors
+    /// The address is unmapped, denied by software permissions, executable, or
+    /// not 16-byte aligned.
+    fn mem_atomic_cas_u128(
+        &mut self,
+        address: u64,
+        _expected: u128,
+        _new: u128,
+    ) -> Result<(bool, u128), CpuError> {
+        Err(CpuError::Message(format!(
+            "atomic guest access at {address:#x} is not supported by this backend"
+        )))
+    }
+
     /// Copy `len` bytes guest→guest with `memmove` semantics.
     ///
     /// Returns `false` when either side cannot be resolved to a single mapped
@@ -657,6 +702,22 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
     fn mem_atomic_swap_u32(&mut self, address: u64, value: u32) -> Result<u32, CpuError> {
         (**self).mem_atomic_swap_u32(address, value)
+    }
+    fn mem_atomic_cas_u64(
+        &mut self,
+        address: u64,
+        expected: u64,
+        new: u64,
+    ) -> Result<(bool, u64), CpuError> {
+        (**self).mem_atomic_cas_u64(address, expected, new)
+    }
+    fn mem_atomic_cas_u128(
+        &mut self,
+        address: u64,
+        expected: u128,
+        new: u128,
+    ) -> Result<(bool, u128), CpuError> {
+        (**self).mem_atomic_cas_u128(address, expected, new)
     }
     fn mem_copy(&mut self, dst: u64, src: u64, len: usize) -> bool {
         (**self).mem_copy(dst, src, len)
