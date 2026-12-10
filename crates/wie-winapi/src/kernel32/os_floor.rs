@@ -51,7 +51,7 @@
 //! slot is free).
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -59,8 +59,10 @@ use anyhow::Result;
 
 use crate::guest_memory::{read_u32, read_u64, write_u32, write_u64};
 use crate::kernel32::{low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu};
+use crate::pthread::{PtPark, WakeQueue};
+use crate::sync_obj::DirectoryWatchObject;
 use crate::win64_args::arg;
-use crate::{HandlerContext, WinApiHandlerResult};
+use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 use wie_cpu::CpuEngine;
 
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
@@ -75,6 +77,32 @@ const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
 const ERROR_MORE_DATA: u32 = 234;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const WAIT_TIMEOUT: u32 = 258;
+/// `ERROR_OPERATION_ABORTED` — an overlapped operation was cancelled.
+const ERROR_OPERATION_ABORTED: u32 = 995;
+/// `ERROR_IO_INCOMPLETE` — `GetOverlappedResult(bWait = FALSE)` on an operation
+/// that has not completed.
+const ERROR_IO_INCOMPLETE: u32 = 996;
+/// `ERROR_NOTIFY_ENUM_DIR` — `ReadDirectoryChangesW` records do not fit the
+/// guest buffer (winerror.h).
+const ERROR_NOTIFY_ENUM_DIR: u32 = 1022;
+
+/// `STATUS_PENDING` — `OVERLAPPED.Internal` while an operation is in flight.
+const STATUS_PENDING: u64 = 0x0000_0103;
+/// `STATUS_CANCELLED` — `OVERLAPPED.Internal` of a cancelled operation.
+const STATUS_CANCELLED: u64 = 0xC000_0120;
+
+/// `OVERLAPPED.Internal` (8 bytes) then `InternalHigh` (8 bytes) on x64.
+const OVERLAPPED_INTERNAL: u64 = 0;
+const OVERLAPPED_INTERNAL_HIGH: u64 = 8;
+/// `OVERLAPPED.hEvent`.
+const OVERLAPPED_EVENT: u64 = 0x18;
+
+/// Longest a parked `GetQueuedCompletionStatus` sleeps before re-checking
+/// liveness and its own deadline.
+///
+/// Matches the slice the pthread and `WaitForSingleObject` parks use; a packet
+/// or a directory change wakes it earlier through the port's wake queue.
+const GQCS_PARK_SLICE: Duration = Duration::from_millis(50);
 
 const FIRST_OS_FLOOR_HANDLE: u64 = 0x5700_0001;
 
@@ -110,120 +138,71 @@ struct CompletionPacket {
     bytes: u32,
     key: u64,
     overlapped: u64,
+    /// Win32 error this operation completed with; `0` = success.
+    ///
+    /// A failed packet makes `GetQueuedCompletionStatus` return `FALSE` with
+    /// this as its last error and its outputs filled in — the shape a cancelled
+    /// or failed overlapped operation takes on real Windows.
+    status: u32,
 }
 
-/// One completion port: its packet queue and the wake parked dequeue calls wait
-/// on.
-///
-/// The two are inseparable — a packet is only useful to a thread that is parked
-/// on *this* port's generation — so they live in one record instead of a queue
-/// table plus a wake table keyed by the same handle.
+/// One I/O completion port: the packet queue and the wake queue its blocked
+/// getters park on.
 #[derive(Debug, Default)]
 struct IocpPort {
-    packets: VecDeque<CompletionPacket>,
-    wake: Arc<IocpWake>,
+    packets: Mutex<VecDeque<CompletionPacket>>,
+    /// Park/wake queue shared with `GetQueuedCompletionStatus`. Wakes are hints
+    /// only: every woken getter re-checks `packets`.
+    wake: Arc<WakeQueue>,
 }
 
-/// Wake generation for one I/O completion port.
-///
-/// Lost-wakeup safe by construction: a `GetQueuedCompletionStatus` handler
-/// samples [`Self::generation`] **while still holding the WinAPI lock**, then
-/// parks outside it, so a `PostQueuedCompletionStatus` that lands in between
-/// bumps the generation and the park's first check sees the difference. The
-/// generation, not the queue, is the signal: the packet itself is re-read from
-/// the shared table after the wake, and a wake that arrives before every waiter
-/// has parked still wakes all of them.
-#[derive(Debug, Default)]
-pub struct IocpWake {
-    generation: Mutex<u64>,
-    cv: Condvar,
-}
-
-impl IocpWake {
-    /// Current generation — sample it before dropping the WinAPI lock.
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        *self.generation.lock().unwrap_or_else(|e| e.into_inner())
+impl IocpPort {
+    /// Queue a packet and wake a blocked getter.
+    fn push(&self, packet: CompletionPacket) {
+        if let Ok(mut packets) = self.packets.lock() {
+            packets.push_back(packet);
+        }
+        self.wake.wake();
     }
 
-    /// Announce a packet: bump the generation and wake every parked dequeue.
-    ///
-    /// `notify_all`, not `notify_one`: one posted packet may be taken by any
-    /// parked thread, and the ones that wake to an empty queue must re-park
-    /// rather than wait for a generation that has already moved on.
-    pub fn post(&self) {
-        let mut current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
-        *current = current.wrapping_add(1);
-        drop(current);
-        self.cv.notify_all();
-    }
-
-    /// Block outside the WinAPI lock until a packet is posted, `timeout_ms`
-    /// elapses, or `poll_dying()` returns `true`.
-    ///
-    /// Same shape as [`crate::sync_obj::CvWaitQueue::wait`]: an `INFINITE` park
-    /// is sliced into 50 ms naps so a dying process and the runtime's spawn
-    /// drain are observed without the caller holding any process lock, and the
-    /// generation is re-checked under the mutex before every sleep so no wakeup
-    /// can be lost between the check and the park.
-    ///
-    /// Returns `true` if woken by a post, `false` on timeout or teardown.
-    pub fn wait(
-        &self,
-        observed_gen: u64,
-        timeout_ms: u32,
-        mut poll_dying: impl FnMut() -> bool,
-    ) -> bool {
-        let deadline = (timeout_ms != crate::INFINITE)
-            .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
-        let mut current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if *current != observed_gen {
-                return true;
-            }
-            // Drop the inner mutex before calling `poll_dying` (which may lock
-            // the WinAPI mutex) to keep lock ordering strictly one-way.
-            drop(current);
-            if poll_dying() {
-                return false;
-            }
-            let slice = match deadline {
-                Some(end) => {
-                    let now = Instant::now();
-                    if now >= end {
-                        return false;
-                    }
-                    (end - now).min(Duration::from_millis(50))
-                }
-                None => Duration::from_millis(50),
-            };
-            current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
-            if *current != observed_gen {
-                return true;
-            }
-            let (next, _) = self
-                .cv
-                .wait_timeout(current, slice)
-                .unwrap_or_else(|e| e.into_inner());
-            current = next;
+    /// Put a packet back at the head (a batched getter that must not consume
+    /// it after all).
+    fn push_front(&self, packet: CompletionPacket) {
+        if let Ok(mut packets) = self.packets.lock() {
+            packets.push_front(packet);
         }
     }
+
+    fn pop(&self) -> Option<CompletionPacket> {
+        let mut packets = self.packets.lock().ok()?;
+        packets.pop_front()
+    }
 }
 
-/// A `GetQueuedCompletionStatus(Ex)` call parked on an empty port.
+/// One overlapped `ReadDirectoryChangesW` in flight.
 ///
-/// Keyed by guest TID because the handler re-enters on the same thread with its
-/// original arguments: the port, the output pointers and the timeout all arrive
-/// again, so only what the *park* learned has to be carried — whether it ended
-/// in a timeout, and how many entries the `Ex` form may take.
-#[derive(Debug, Clone, Copy)]
-struct PendingIocpPark {
-    /// Entries the caller can accept: `1` for the singular form, `ulCount` for
-    /// the `Ex` form.
-    max_entries: usize,
-    /// The park ended on its deadline, so an empty queue is `WAIT_TIMEOUT`
-    /// rather than another park.
-    timed_out: bool,
+/// Only reads on a handle associated with a completion port are kept here: the
+/// completion has to be posted to the port, so the read cannot finish inside
+/// the `ReadDirectoryChangesW` call. The guest engine lives in the handler, so
+/// the read is completed from `GetQueuedCompletionStatus` (which may be
+/// blocked on the port on another thread) — the notify thread only queues
+/// records and wakes the port.
+#[derive(Debug)]
+struct PendingDirRead {
+    /// Completion port the read completes on.
+    port: u64,
+    /// Completion key from the handle's `CreateIoCompletionPort` association.
+    key: u64,
+    /// Guest `OVERLAPPED*`.
+    overlapped: u64,
+    /// Guest `FILE_NOTIFY_INFORMATION` buffer.
+    buffer_va: u64,
+    buffer_len: u64,
+    /// The watch to drain; held so completion need not re-resolve the handle.
+    object: Arc<DirectoryWatchObject>,
+    /// `CancelIo` / `CancelIoEx` / `CloseHandle` asked for it: finish with
+    /// `ERROR_OPERATION_ABORTED` even when records are pending.
+    cancelled: bool,
 }
 
 #[derive(Debug, Default)]
@@ -527,6 +506,14 @@ impl TpRuntime {
         handle
     }
 
+    /// Whether `handle` names one of the threadpool objects handed out here.
+    fn owns_handle(&self, handle: u64) -> bool {
+        self.works.contains_key(&handle)
+            || self.timers.contains_key(&handle)
+            || self.waits.contains_key(&handle)
+            || self.simples.contains_key(&handle)
+    }
+
     /// Record that `tid` started `dispatch`.
     fn note_started(&mut self, tid: u32, dispatch: TpDispatch) {
         let _previous = self.running.insert(
@@ -764,9 +751,18 @@ fn arm_deadline(timeout_ms: u32) -> Option<Instant> {
 /// Process-wide host state for IOCPs, named pipes, threadpool objects, and job objects.
 #[derive(Debug)]
 pub struct OsFloorState {
-    iocps: HashMap<u64, IocpPort>,
-    /// Per-thread progress of a parked `GetQueuedCompletionStatus(Ex)`.
-    pending_iocp_park: HashMap<u32, PendingIocpPark>,
+    /// Completion ports: port handle → queue + wake queue.
+    iocps: HashMap<u64, Arc<IocpPort>>,
+    /// File/directory handle → `(port, completion key)` from
+    /// `CreateIoCompletionPort`.
+    iocp_associations: HashMap<u64, (u64, u64)>,
+    /// Watch handle → its in-flight overlapped `ReadDirectoryChangesW`.
+    pending_dir_reads: HashMap<u64, PendingDirRead>,
+    /// Guest TID → `(port, deadline)` of a parked `GetQueuedCompletionStatus`.
+    ///
+    /// A park re-enters the handler with its original arguments, so only state
+    /// remembers how much of the guest's timeout is left.
+    gqcs_waits: HashMap<u32, (u64, Option<Instant>)>,
     /// Pipe instance id → instance.
     pipes: HashMap<u64, PipeInstance>,
     /// Normalized name → instance ids, in creation order.
@@ -790,7 +786,9 @@ impl Default for OsFloorState {
     fn default() -> Self {
         Self {
             iocps: HashMap::new(),
-            pending_iocp_park: HashMap::new(),
+            iocp_associations: HashMap::new(),
+            pending_dir_reads: HashMap::new(),
+            gqcs_waits: HashMap::new(),
             pipes: HashMap::new(),
             pipes_by_name: HashMap::new(),
             pipe_handles: HashMap::new(),
@@ -843,86 +841,6 @@ impl OsFloorState {
         tp_lock(&self.threadpool).complete(tid);
     }
 
-    /// `CreateIoCompletionPort`'s "new port" half: an empty queue plus its wake.
-    fn alloc_iocp(&mut self) -> u64 {
-        let handle = self.alloc_handle();
-        let _previous = self.iocps.insert(
-            handle,
-            IocpPort {
-                packets: VecDeque::new(),
-                wake: Arc::new(IocpWake::default()),
-            },
-        );
-        handle
-    }
-
-    /// Queue one packet on `port` and wake every parked dequeue.
-    ///
-    /// `false` when `port` is not a completion port. The wake fires *after* the
-    /// queue is written and while the WinAPI lock is still held: a parked
-    /// thread cannot dequeue before this handler returns, so the generation it
-    /// sampled in its own handler is strictly older than the packet.
-    fn post_packet(&mut self, port: u64, packet: CompletionPacket) -> bool {
-        let Some(state) = self.iocps.get_mut(&port) else {
-            return false;
-        };
-        state.packets.push_back(packet);
-        state.wake.post();
-        true
-    }
-
-    /// The wake parked `GetQueuedCompletionStatus` callers watch for `port`.
-    fn iocp_wake(&mut self, port: u64) -> Option<Arc<IocpWake>> {
-        self.iocps.get(&port).map(|state| Arc::clone(&state.wake))
-    }
-
-    /// Take up to `max_entries` packets from `port`, oldest first.
-    ///
-    /// `None` when `port` is not a completion port; `Some(vec![])` when it is
-    /// and the queue was empty.
-    fn pop_packets(&mut self, port: u64, max_entries: usize) -> Option<Vec<CompletionPacket>> {
-        let state = self.iocps.get_mut(&port)?;
-        let mut popped = Vec::new();
-        for _ in 0..max_entries {
-            let Some(packet) = state.packets.pop_front() else {
-                break;
-            };
-            popped.push(packet);
-        }
-        Some(popped)
-    }
-
-    /// Record that `tid` is about to park in `GetQueuedCompletionStatus(Ex)`.
-    fn park_iocp(&mut self, tid: u32, park: PendingIocpPark) {
-        let _previous = self.pending_iocp_park.insert(tid, park);
-    }
-
-    /// The pending park of `tid`, if its `GetQueuedCompletionStatus(Ex)` is in
-    /// flight.
-    fn take_iocp_park(&mut self, tid: u32) -> Option<PendingIocpPark> {
-        self.pending_iocp_park.remove(&tid)
-    }
-
-    /// Record whether the park for `tid` was woken by a post or ended on its
-    /// deadline. Kept (not taken) so the re-entry reads it: the handler is the
-    /// one that removes the entry, once it has answered.
-    fn finish_iocp_park(&mut self, tid: u32, woken: bool) {
-        if let Some(park) = self.pending_iocp_park.get_mut(&tid) {
-            park.timed_out = !woken;
-        }
-    }
-
-    /// Wake every parked `GetQueuedCompletionStatus` (process teardown).
-    ///
-    /// The woken threads find either a packet or a dying process and stop; the
-    /// alternative is leaving one host thread per port parked on a session that
-    /// is going away.
-    fn wake_all_iocp_waiters(&mut self) {
-        for state in self.iocps.values() {
-            state.wake.post();
-        }
-    }
-
     fn pipe_handle(&self, handle: u64) -> Option<PipeHandleRecord> {
         self.pipe_handles.get(&handle).copied()
     }
@@ -951,33 +869,59 @@ impl OsFloorState {
             .get(name)
             .is_some_and(|ids| !ids.is_empty())
     }
+
+    /// Whether `handle` still has an overlapped `ReadDirectoryChangesW` in
+    /// flight (used by the read itself to report `ERROR_IO_PENDING`).
+    pub(crate) fn has_pending_dir_read(&self, handle: u64) -> bool {
+        self.pending_dir_reads.contains_key(&handle)
+    }
 }
 
 // ── IOCP & Overlapped I/O ───────────────────────────────────────────────────
 
 /// `HANDLE CreateIoCompletionPort(HANDLE FileHandle, HANDLE ExistingCompletionPort,
 /// ULONG_PTR CompletionKey, DWORD NumberOfConcurrentThreads)`
+///
+/// Both documented forms are supported: a new port (`ExistingCompletionPort`
+/// is `NULL`) and an association (`FileHandle` is a real handle, which binds it
+/// — and its completion key — to the port). Returns the port handle.
 pub(crate) fn handle_create_io_completion_port(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let _file_handle = ctx.engine.read_rcx()?;
+    let file_handle = ctx.engine.read_rcx()?;
     let existing = ctx.engine.read_rdx()?;
-    let _key = ctx.engine.read_r8()?;
+    let key = ctx.engine.read_r8()?;
     let _threads = ctx.engine.read_r9()?;
-    let os = ctx.state.os_floor();
-    if existing != 0 {
-        if os.iocps.contains_key(&existing) {
-            return ctx.finish(existing);
+    let port = {
+        let os = ctx.state.os_floor();
+        match existing {
+            0 => {
+                let handle = os.alloc_handle();
+                os.iocps.insert(handle, Arc::new(IocpPort::default()));
+                handle
+            }
+            port if os.iocps.contains_key(&port) => port,
+            _ => {
+                ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+                return ctx.finish(0);
+            }
         }
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
+    };
+    // `INVALID_HANDLE_VALUE` is the pure-port form: there is no file to bind.
+    if file_handle != INVALID_HANDLE_VALUE {
+        ctx.state
+            .os_floor()
+            .iocp_associations
+            .insert(file_handle, (port, key));
     }
-    let handle = os.alloc_iocp();
-    ctx.finish(handle)
+    ctx.state.set_last_error(0);
+    ctx.finish(port)
 }
 
 /// `BOOL PostQueuedCompletionStatus(HANDLE CompletionPort, DWORD dwNumberOfBytesTransferred,
 /// ULONG_PTR dwCompletionKey, LPOVERLAPPED lpOverlapped)`
+///
+/// Queues an application packet (status 0) and wakes a blocked getter.
 pub(crate) fn handle_post_queued_completion_status(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -985,82 +929,86 @@ pub(crate) fn handle_post_queued_completion_status(
     let bytes = low_u32(ctx.engine.read_rdx()?, "PostQueuedCompletionStatus bytes")?;
     let key = ctx.engine.read_r8()?;
     let overlapped = ctx.engine.read_r9()?;
-    if !ctx.state.os_floor().post_packet(
-        port,
-        CompletionPacket {
-            bytes,
-            key,
-            overlapped,
-        },
-    ) {
+    let Some(port) = ctx.state.os_floor().iocps.get(&port).cloned() else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
-    }
+    };
+    port.push(CompletionPacket {
+        bytes,
+        key,
+        overlapped,
+        status: 0,
+    });
+    ctx.state.set_last_error(0);
     ctx.finish(1)
 }
 
-/// What one `GetQueuedCompletionStatus(Ex)` dispatch does after looking at the
-/// port.
-enum IocpDequeue {
-    /// Packets to hand the guest: exactly one for the singular form, up to
-    /// `ulCount` for the `Ex` form. Never empty.
-    Packets(Vec<CompletionPacket>),
-    /// Nothing arrived and the caller may wait: park and resume this call.
-    Park(crate::WinApiControlSignal),
-    /// Nothing arrived and the call must answer `WAIT_TIMEOUT` now.
-    Timeout,
+/// A `GetQueuedCompletionStatus(Ex)` that ran out of packets to hand over.
+enum PacketWait {
+    Packet(CompletionPacket),
+    TimedOut,
 }
 
-/// Decide what one `GetQueuedCompletionStatus(Ex)` dispatch does.
+/// Pop the next packet on `port`, parking the host thread (with the WinAPI
+/// state lock released, like every other park) until one arrives or the
+/// guest's timeout expires.
 ///
-/// `None` means `port` is not a completion port (`ERROR_INVALID_HANDLE`).
-///
-/// The park is what makes these calls blocking. Returning "no packet" instead —
-/// which is what the handlers used to do — turned a guest server thread polling
-/// an idle port into a spin loop through the entire WinAPI dispatch path, a
-/// million dispatches a second for a `GetQueuedCompletionStatus(INFINITE)` that
-/// Windows would have parked on a kernel wait.
-fn iocp_dequeue(
-    state: &mut crate::WinApiState,
-    tid: u32,
-    port: u64,
+/// `Ok(PacketWait::TimedOut)` and `Ok(PacketWait::Packet(_))` both mean the
+/// call can finish; the `Err` is the runtime's park signal, and the handler
+/// re-enters with its original arguments once it is woken.
+fn wait_for_packet(
+    state: &mut WinApiState,
+    port_handle: u64,
+    port: &Arc<IocpPort>,
     timeout_ms: u32,
-    max_entries: usize,
-) -> Option<IocpDequeue> {
-    // A re-entry after a park: the park is spent either way, and the one thing
-    // it learned — whether its deadline passed with nothing posted — decides
-    // what an empty queue means now.
-    let pending = state.os_floor().take_iocp_park(tid);
-    let max_entries = pending.map_or(max_entries, |park| park.max_entries);
-    let packets = state.os_floor().pop_packets(port, max_entries)?;
-    if !packets.is_empty() {
-        return Some(IocpDequeue::Packets(packets));
+) -> Result<PacketWait> {
+    let tid = state.kernel.threads.current_tid();
+    if let Some(packet) = port.pop() {
+        state.os_floor().gqcs_waits.remove(&tid);
+        return Ok(PacketWait::Packet(packet));
     }
-    // A zero timeout never parks (`GetQueuedCompletionStatus(…, 0)` is the
-    // documented poll), and a park that already timed out must not be repeated:
-    // the guest's deadline has passed, so the answer is `WAIT_TIMEOUT`.
-    if timeout_ms == 0 || pending.is_some_and(|park| park.timed_out) {
-        return Some(IocpDequeue::Timeout);
+    if timeout_ms == 0 {
+        state.os_floor().gqcs_waits.remove(&tid);
+        return Ok(PacketWait::TimedOut);
     }
-    // Sample the generation while the caller still holds the WinAPI lock: a
-    // `PostQueuedCompletionStatus` that lands after this point bumps it, and the
-    // first check inside the park sees the change instead of sleeping through a
-    // packet that is already queued.
-    let observed_gen = state.os_floor().iocp_wake(port)?.generation();
-    state.os_floor().park_iocp(
+    let now = Instant::now();
+    // The deadline is stashed across the park/re-entry cycle: a re-entered
+    // handler sees its original registers, so state is what remembers how much
+    // of the guest's timeout is left.
+    let deadline = match state.os_floor().gqcs_waits.get(&tid) {
+        Some((parked_port, deadline)) if *parked_port == port_handle => *deadline,
+        _ => {
+            let deadline = arm_deadline(timeout_ms);
+            state
+                .os_floor()
+                .gqcs_waits
+                .insert(tid, (port_handle, deadline));
+            deadline
+        }
+    };
+    if deadline.is_some_and(|deadline| now >= deadline) {
+        state.os_floor().gqcs_waits.remove(&tid);
+        return Ok(PacketWait::TimedOut);
+    }
+    let slice = match deadline {
+        Some(deadline) => deadline
+            .saturating_duration_since(now)
+            .clamp(Duration::from_millis(1), GQCS_PARK_SLICE),
+        None => GQCS_PARK_SLICE,
+    };
+    let observed = port.wake.observe();
+    state.pthread().parks.insert(
         tid,
-        PendingIocpPark {
-            max_entries,
-            timed_out: false,
+        PtPark {
+            queue: Arc::clone(&port.wake),
+            observed,
+            slice,
         },
     );
-    Some(IocpDequeue::Park(crate::WinApiControlSignal::HostPark {
-        reason: crate::HostParkReason::IocpWait {
-            port,
-            observed_gen,
-            timeout_ms,
-        },
-    }))
+    Err(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::PthreadWait,
+    }
+    .into())
 }
 
 /// `BOOL GetQueuedCompletionStatus(HANDLE CompletionPort, LPDWORD lpNumberOfBytesTransferred,
@@ -1068,7 +1016,7 @@ fn iocp_dequeue(
 pub(crate) fn handle_get_queued_completion_status(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let port = ctx.engine.read_rcx()?;
+    let port_handle = ctx.engine.read_rcx()?;
     let bytes_out = ctx.engine.read_rdx()?;
     let key_out = ctx.engine.read_r8()?;
     let ovl_out = ctx.engine.read_r9()?;
@@ -1076,37 +1024,35 @@ pub(crate) fn handle_get_queued_completion_status(
         arg(&mut *ctx.engine, 4)?,
         "GetQueuedCompletionStatus timeout",
     )?;
-    let tid = ctx.state.kernel.threads.current_tid();
-    let Some(outcome) = iocp_dequeue(ctx.state, tid, port, timeout_ms, 1) else {
+    let Some(port) = ctx.state.os_floor().iocps.get(&port_handle).cloned() else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    let packets = match outcome {
-        IocpDequeue::Park(signal) => return Err(signal.into()),
-        IocpDequeue::Timeout => {
+    // Overlapped directory reads on this port's handles complete here: this is
+    // where the guest engine is, and the guest may have been blocked right
+    // here the whole time.
+    service_port_reads(&mut *ctx.engine, ctx.state, port_handle);
+    let packet = match wait_for_packet(ctx.state, port_handle, &port, timeout_ms)? {
+        PacketWait::TimedOut => {
             if ovl_out != 0 {
                 write_u64(&mut *ctx.engine, ovl_out, 0)?;
             }
             ctx.state.set_last_error(WAIT_TIMEOUT);
             return ctx.finish(0);
         }
-        IocpDequeue::Packets(packets) => packets,
-    };
-    // `Packets` is only built from a non-empty dequeue, with `max_entries == 1`.
-    let Some(pkt) = packets.into_iter().next() else {
-        ctx.state.set_last_error(WAIT_TIMEOUT);
-        return ctx.finish(0);
+        PacketWait::Packet(packet) => packet,
     };
     if bytes_out != 0 {
-        write_u32(&mut *ctx.engine, bytes_out, pkt.bytes)?;
+        write_u32(&mut *ctx.engine, bytes_out, packet.bytes)?;
     }
     if key_out != 0 {
-        write_u64(&mut *ctx.engine, key_out, pkt.key)?;
+        write_u64(&mut *ctx.engine, key_out, packet.key)?;
     }
     if ovl_out != 0 {
-        write_u64(&mut *ctx.engine, ovl_out, pkt.overlapped)?;
+        write_u64(&mut *ctx.engine, ovl_out, packet.overlapped)?;
     }
-    ctx.finish(1)
+    ctx.state.set_last_error(packet.status);
+    ctx.finish(u64::from(packet.status == 0))
 }
 
 /// `BOOL GetQueuedCompletionStatusEx(HANDLE CompletionPort, LPOVERLAPPED_ENTRY lpCompletionPortEntries,
@@ -1114,33 +1060,51 @@ pub(crate) fn handle_get_queued_completion_status(
 pub(crate) fn handle_get_queued_completion_status_ex(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let port = ctx.engine.read_rcx()?;
+    let port_handle = ctx.engine.read_rcx()?;
     let entries_va = ctx.engine.read_rdx()?;
     let max_count = usize::try_from(low_u32(ctx.engine.read_r8()?, "GQCSEx count")?).unwrap_or(0);
     let removed_out = ctx.engine.read_r9()?;
-    if entries_va == 0 || removed_out == 0 || max_count == 0 {
-        ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
-        return ctx.finish(0);
-    }
-    // `dwMilliseconds` is the fifth argument, i.e. the first stack slot.
     let timeout_ms = low_u32(
         arg(&mut *ctx.engine, 4)?,
         "GetQueuedCompletionStatusEx timeout",
     )?;
-    let tid = ctx.state.kernel.threads.current_tid();
-    let Some(outcome) = iocp_dequeue(ctx.state, tid, port, timeout_ms, max_count) else {
+    if entries_va == 0 || removed_out == 0 || max_count == 0 {
+        ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let Some(port) = ctx.state.os_floor().iocps.get(&port_handle).cloned() else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    let popped = match outcome {
-        IocpDequeue::Park(signal) => return Err(signal.into()),
-        IocpDequeue::Timeout => {
+    service_port_reads(&mut *ctx.engine, ctx.state, port_handle);
+    let mut popped = Vec::new();
+    match wait_for_packet(ctx.state, port_handle, &port, timeout_ms)? {
+        PacketWait::TimedOut => {
             write_u32(&mut *ctx.engine, removed_out, 0)?;
             ctx.state.set_last_error(WAIT_TIMEOUT);
             return ctx.finish(0);
         }
-        IocpDequeue::Packets(popped) => popped,
-    };
+        PacketWait::Packet(packet) => {
+            // A failed operation ends the batch: the guest gets `FALSE` with
+            // that error and nothing removed, exactly like the single form.
+            if packet.status != 0 {
+                write_u32(&mut *ctx.engine, removed_out, 0)?;
+                ctx.state.set_last_error(packet.status);
+                return ctx.finish(0);
+            }
+            popped.push(packet);
+        }
+    }
+    while popped.len() < max_count {
+        let Some(next) = port.pop() else {
+            break;
+        };
+        if next.status != 0 {
+            port.push_front(next);
+            break;
+        }
+        popped.push(next);
+    }
     let engine = &mut *ctx.engine;
     for (idx, pkt) in popped.iter().enumerate() {
         // OVERLAPPED_ENTRY on x64 (32 bytes):
@@ -1157,62 +1121,223 @@ pub(crate) fn handle_get_queued_completion_status_ex(
         removed_out,
         u32::try_from(popped.len()).unwrap_or(0),
     )?;
+    ctx.state.set_last_error(0);
     ctx.finish(1)
 }
 
-/// The wake a parked `GetQueuedCompletionStatus(Ex)` waits on, for `port`.
+/// `BOOL CancelIo(HANDLE hFile)` / `BOOL CancelIoEx(HANDLE hFile, LPOVERLAPPED)`
 ///
-/// The runtime takes this `Arc` under the WinAPI lock, drops the lock, and then
-/// parks on the generation alone — a parked host thread holding `shared_winapi`
-/// would block the `PostQueuedCompletionStatus` that is supposed to wake it.
-#[must_use]
-pub fn resolve_iocp_wake(state: &mut crate::WinApiState, port: u64) -> Option<Arc<IocpWake>> {
-    state.os_floor().iocp_wake(port)
-}
-
-/// Record whether the park for `tid` was woken by a post (`true`) or ended on
-/// its deadline (`false`).
-///
-/// Called by the runtime after the park, before it re-enters the handler: the
-/// re-entry is what reads it, and an empty queue then means `WAIT_TIMEOUT`
-/// instead of another park.
-pub fn finish_iocp_park(state: &mut crate::WinApiState, tid: u32, woken: bool) {
-    state.os_floor().finish_iocp_park(tid, woken);
-}
-
-/// Wake every `GetQueuedCompletionStatus(Ex)` parked on any port.
-///
-/// Teardown companion to [`crate::sync_obj::SyncState::wake_all_waiters`]: the
-/// parked threads find a packet or a dying process and stop instead of holding
-/// one host thread per port for a session that is going away.
-pub fn wake_all_iocp_waiters(state: &mut crate::WinApiState) {
-    state.os_floor().wake_all_iocp_waiters();
-}
-
+/// WIE tracks one overlapped operation per handle (the only overlapped
+/// operation it supports), so both forms abort that operation: it completes
+/// with `ERROR_OPERATION_ABORTED` and an `STATUS_CANCELLED` `OVERLAPPED`.
 pub(crate) fn handle_cancel_io(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    abort_pending_read(&mut *ctx.engine, ctx.state, handle);
+    ctx.state.set_last_error(0);
     ctx.finish(1)
 }
 
 /// `BOOL GetOverlappedResult(HANDLE hFile, LPOVERLAPPED lpOverlapped,
 /// LPDWORD lpNumberOfBytesTransferred, BOOL bWait)`
+///
+/// Reads back what the completing side stored: `Internal` (NTSTATUS) and
+/// `InternalHigh` (bytes). `bWait` is honoured for the already-completed case
+/// only — an in-flight operation reports `ERROR_IO_INCOMPLETE` instead of
+/// blocking, because its completion belongs to the port that will post it.
 pub(crate) fn handle_get_overlapped_result(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let _file = ctx.engine.read_rcx()?;
+    let file = ctx.engine.read_rcx()?;
     let ovl = ctx.engine.read_rdx()?;
     let bytes_out = ctx.engine.read_r8()?;
     if ovl == 0 || bytes_out == 0 {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    // OVERLAPPED.InternalHigh at +0x08 stores bytes transferred.
-    let transferred = read_u64(&mut *ctx.engine, ovl + 8).unwrap_or(0);
+    let status = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL).unwrap_or(0);
+    let transferred = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL_HIGH).unwrap_or(0);
+    if status == STATUS_PENDING && ctx.state.os_floor().pending_dir_reads.contains_key(&file) {
+        ctx.state.set_last_error(ERROR_IO_INCOMPLETE);
+        return ctx.finish(0);
+    }
     write_u32(
         &mut *ctx.engine,
         bytes_out,
         u32::try_from(transferred).unwrap_or(0),
     )?;
-    ctx.finish(1)
+    if status == 0 {
+        ctx.state.set_last_error(0);
+        return ctx.finish(1);
+    }
+    let error = match status {
+        STATUS_CANCELLED => ERROR_OPERATION_ABORTED,
+        status => u32::try_from(status).unwrap_or(ERROR_IO_INCOMPLETE),
+    };
+    ctx.state.set_last_error(error);
+    ctx.finish(0)
+}
+
+// ── Overlapped directory reads ──────────────────────────────────────────────
+
+/// Arm an overlapped `ReadDirectoryChangesW` on a port-associated handle.
+///
+/// Records the read, marks `OVERLAPPED.Internal` as `STATUS_PENDING` and
+/// registers the port's wake queue on the watch. Returns `false` when the
+/// handle has no live completion port, in which case the caller falls back to
+/// the synchronous blocking form.
+///
+/// The read finishes in [`service_port_reads`] — inside a port getter, i.e.
+/// where guest memory is writable.
+pub(crate) fn arm_pending_dir_read(
+    engine: &mut dyn CpuEngine,
+    state: &mut WinApiState,
+    handle: u64,
+    object: &Arc<DirectoryWatchObject>,
+    overlapped: u64,
+    buffer_va: u64,
+    buffer_len: u64,
+) -> bool {
+    let Some((port, key)) = state.os_floor().iocp_associations.get(&handle).copied() else {
+        return false;
+    };
+    let Some(port_object) = state.os_floor().iocps.get(&port).cloned() else {
+        return false;
+    };
+    // One outstanding read per handle, like Windows: a second replaces the
+    // first (the replaced operation is dropped, not completed).
+    if let Some(previous) = state.os_floor().pending_dir_reads.remove(&handle) {
+        previous.object.unregister_io_wake(&port_object.wake);
+    }
+    object.register_io_wake(&port_object.wake);
+    write_overlapped(engine, overlapped, STATUS_PENDING, 0);
+    state.os_floor().pending_dir_reads.insert(
+        handle,
+        PendingDirRead {
+            port,
+            key,
+            overlapped,
+            buffer_va,
+            buffer_len,
+            object: Arc::clone(object),
+            cancelled: false,
+        },
+    );
+    // A watch that already has records completes now rather than on the next
+    // wake.
+    service_port_reads(engine, state, port);
+    true
+}
+
+/// Finish every pending overlapped `ReadDirectoryChangesW` on `port_handle`
+/// that has something to report.
+fn service_port_reads(engine: &mut dyn CpuEngine, state: &mut WinApiState, port_handle: u64) {
+    let ready: Vec<u64> = state
+        .os_floor()
+        .pending_dir_reads
+        .iter()
+        .filter(|(_, read)| read.port == port_handle)
+        .filter(|(_, read)| read.cancelled || !read.object.is_active() || read.object.has_records())
+        .map(|(handle, _)| *handle)
+        .collect();
+    for handle in ready {
+        complete_pending_read(engine, state, handle);
+    }
+}
+
+/// Complete one pending read: drain the watch into the guest buffer, record the
+/// outcome in the `OVERLAPPED`, and post the packet to its port.
+///
+/// A read with nothing to report is put back untouched (the wake that brought
+/// us here may have been for the other watch on the same port).
+fn complete_pending_read(engine: &mut dyn CpuEngine, state: &mut WinApiState, handle: u64) {
+    let Some(read) = state.os_floor().pending_dir_reads.remove(&handle) else {
+        return;
+    };
+    let (bytes, status, internal) = if read.cancelled || !read.object.is_active() {
+        (0, ERROR_OPERATION_ABORTED, STATUS_CANCELLED)
+    } else {
+        match crate::kernel32::file_io::drain_into_guest(
+            engine,
+            &read.object,
+            read.buffer_va,
+            read.buffer_len,
+        ) {
+            // Nothing to report after all: the wake was a hint (a record can be
+            // consumed by another sink between the check and the drain). Put
+            // the read back rather than completing it empty.
+            Ok(Some(0)) => {
+                state.os_floor().pending_dir_reads.insert(handle, read);
+                return;
+            }
+            Ok(Some(written)) => (written, 0, 0),
+            // Real Windows fails the operation rather than truncating when the
+            // records do not fit the guest buffer.
+            Ok(None) => (0, ERROR_NOTIFY_ENUM_DIR, 0),
+            Err(error) => {
+                tracing::warn!(handle, %error, "ReadDirectoryChangesW buffer fill failed");
+                (0, ERROR_OPERATION_ABORTED, STATUS_CANCELLED)
+            }
+        }
+    };
+    if let Some(port) = state.os_floor().iocps.get(&read.port) {
+        read.object.unregister_io_wake(&port.wake);
+    }
+    write_overlapped(engine, read.overlapped, internal, bytes);
+    signal_overlapped_event(engine, state, read.overlapped);
+    if let Some(port) = state.os_floor().iocps.get(&read.port).cloned() {
+        port.push(CompletionPacket {
+            bytes,
+            key: read.key,
+            overlapped: read.overlapped,
+            status,
+        });
+    }
+}
+
+/// `CancelIo` / `CancelIoEx` / `CloseHandle` on a watch handle: abort its
+/// in-flight overlapped read with `ERROR_OPERATION_ABORTED`.
+pub(crate) fn abort_pending_read(engine: &mut dyn CpuEngine, state: &mut WinApiState, handle: u64) {
+    {
+        let Some(read) = state.os_floor().pending_dir_reads.get_mut(&handle) else {
+            return;
+        };
+        read.cancelled = true;
+    }
+    complete_pending_read(engine, state, handle);
+}
+
+/// Record a completed (or started) operation in the guest `OVERLAPPED`:
+/// `Internal` is the NTSTATUS, `InternalHigh` the bytes transferred.
+fn write_overlapped(engine: &mut dyn CpuEngine, overlapped: u64, status: u64, bytes: u32) {
+    if overlapped == 0 {
+        return;
+    }
+    if let Err(error) = write_u64(engine, overlapped + OVERLAPPED_INTERNAL, status) {
+        tracing::warn!(%error, "OVERLAPPED.Internal write failed");
+        return;
+    }
+    if let Err(error) = write_u64(
+        engine,
+        overlapped + OVERLAPPED_INTERNAL_HIGH,
+        u64::from(bytes),
+    ) {
+        tracing::warn!(%error, "OVERLAPPED.InternalHigh write failed");
+    }
+}
+
+/// Set `OVERLAPPED.hEvent`, when the guest supplied a real handle (a
+/// low-bit-set value is the documented "no event" marker).
+fn signal_overlapped_event(engine: &mut dyn CpuEngine, state: &mut WinApiState, overlapped: u64) {
+    if overlapped == 0 {
+        return;
+    }
+    let event = read_u64(engine, overlapped + OVERLAPPED_EVENT).unwrap_or(0);
+    if event == 0 || event & 1 != 0 {
+        return;
+    }
+    if let Some(crate::KernelObject::Event(object)) = state.kernel.sync.object(event) {
+        object.set();
+    }
 }
 
 // ── Named pipes: names ──────────────────────────────────────────────────────
@@ -1679,6 +1804,30 @@ fn open_pipe_client(state: &mut crate::WinApiState, raw_name: &str) -> Option<u6
 /// Whether `handle` is a pipe end (so the file I/O handlers must route to it).
 pub(crate) fn is_pipe_handle(state: &mut crate::WinApiState, handle: u64) -> bool {
     state.os_floor().is_pipe_handle(handle)
+}
+
+/// Whether `handle` names one of THIS module's guest-visible objects: a named
+/// pipe end, a completion port, a threadpool object or pool, or a job.
+///
+/// `SetHandleInformation` / `GetHandleInformation` validate their handle
+/// against the process handle table, and these objects live here rather than in
+/// the kernel object table — so the answer has to come from here. Chromium's
+/// sandbox broker marks its IPC pipe inheritable with `SetHandleInformation`
+/// and treats a refusal as fatal (`Check failed: ... Error (0x6)`).
+pub(crate) fn is_guest_handle(state: &mut crate::WinApiState, handle: u64) -> bool {
+    let floor = state.os_floor();
+    if floor.is_pipe_handle(handle)
+        || floor.iocps.contains_key(&handle)
+        || floor.pools.contains(&handle)
+        || floor.jobs.contains_key(&handle)
+    {
+        return true;
+    }
+    floor
+        .threadpool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .owns_handle(handle)
 }
 
 /// `ReadFile` on a pipe end.
@@ -3662,318 +3811,292 @@ mod tests {
         assert_eq!(h.call_ok(handle_tp_is_timer_set), 0);
     }
 
-    // ── I/O completion ports ────────────────────────────────────────────────
-    //
-    // These pin the blocking shape of `GetQueuedCompletionStatus(Ex)`: an empty
-    // port with a live timeout parks (`HostParkReason::IocpWait`), a post wakes
-    // the parked wait and the re-entry dequeues the packet, a spent park answers
-    // `WAIT_TIMEOUT`, and a zero timeout never parks at all.
+    // ── I/O completion ports ───────────────────────────────────────────────
 
-    const PORT_BYTES: u64 = 0xC100;
-    const PORT_KEY: u64 = 0xC108;
-    const PORT_OVL: u64 = 0xC110;
-    const PORT_ENTRIES: u64 = 0xC200;
-    const PORT_REMOVED: u64 = 0xC300;
+    /// Slots the IOCP tests use, all inside the fixture's guest pages.
+    const IOCP_BYTES_OUT: u64 = 0x9000;
+    const IOCP_KEY_OUT: u64 = 0x9008;
+    const IOCP_OVL_OUT: u64 = 0x9010;
+    /// A guest `OVERLAPPED` (0x20 bytes) and its `FILE_NOTIFY_INFORMATION`
+    /// buffer.
+    const IOCP_OVERLAPPED: u64 = 0x9100;
+    const IOCP_BUFFER: u64 = 0x9200;
 
-    fn create_port(h: &mut Harness) -> u64 {
-        h.set_regs(0, 0, 0, 0);
-        let port = h.call_ok(handle_create_io_completion_port);
-        assert!(port >= FIRST_OS_FLOOR_HANDLE, "port handle {port:#x}");
-        port
-    }
+    impl Harness {
+        fn read_u64_at(&mut self, va: u64) -> u64 {
+            read_u64(&mut self.engine, va).expect("read u64")
+        }
 
-    /// Dispatch `GetQueuedCompletionStatus(port, …, timeout_ms)` and return the
-    /// park it raised.
-    fn park_get_queued_completion_status(
-        h: &mut Harness,
-        port: u64,
-        timeout_ms: u32,
-    ) -> crate::WinApiControlSignal {
-        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
-        h.stack_args(&[u64::from(timeout_ms)]);
-        match h.call(handle_get_queued_completion_status) {
-            Ok(value) => panic!("an empty port must park, returned {value}"),
-            Err(signal) => signal,
+        fn write_u64_to(&mut self, va: u64, value: u64) {
+            write_u64(&mut self.engine, va, value).expect("write u64");
+        }
+
+        /// `CreateIoCompletionPort(INVALID_HANDLE_VALUE, 0, 0, …)`.
+        fn create_port(&mut self) -> u64 {
+            self.set_regs(INVALID_HANDLE_VALUE, 0, 0, 0);
+            self.call_ok(handle_create_io_completion_port)
+        }
+
+        /// One `GetQueuedCompletionStatus` with the outputs staged.
+        fn gqcs(
+            &mut self,
+            port: u64,
+            timeout_ms: u64,
+        ) -> std::result::Result<u64, crate::WinApiControlSignal> {
+            self.set_regs(port, IOCP_BYTES_OUT, IOCP_KEY_OUT, IOCP_OVL_OUT);
+            self.stack_args(&[timeout_ms]);
+            self.call(handle_get_queued_completion_status)
+        }
+
+        /// Associate `handle` with `port` (the `CreateIoCompletionPort` form the
+        /// file watchers use).
+        fn associate(&mut self, handle: u64, port: u64, key: u64) {
+            self.set_regs(handle, port, key, 1);
+            assert_eq!(
+                self.call_ok(handle_create_io_completion_port),
+                port,
+                "association returns the existing port"
+            );
+        }
+
+        /// A guest directory-watch anchor on a fresh host temp directory,
+        /// associated with `port` under `key`.
+        fn watch_anchor(&mut self, port: u64, key: u64) -> (u64, std::path::PathBuf) {
+            // A fresh handle value, so two anchors in one test never collide.
+            let handle = self.state.os_floor().alloc_handle();
+            let host =
+                std::env::temp_dir().join(format!("wie-iocp-{}-{handle:#x}", std::process::id()));
+            std::fs::create_dir_all(&host).expect("create watch directory");
+            self.state.kernel.sync.watch_handles.insert(
+                handle,
+                Arc::new(DirectoryWatchObject::new("C:\\watch", host.clone())),
+            );
+            self.associate(handle, port, key);
+            (handle, host)
+        }
+
+        /// Issue the overlapped `ReadDirectoryChangesW` on `handle`.
+        fn read_directory_changes_overlapped(&mut self, handle: u64, overlapped: u64) -> u64 {
+            self.set_regs(handle, IOCP_BUFFER, 4096, 0);
+            self.stack_args(&[
+                u64::from(crate::sync_obj::FILE_NOTIFY_CHANGE_FILE_NAME),
+                0,
+                overlapped,
+                0,
+            ]);
+            self.call_ok(crate::kernel32::file_io::handle_read_directory_changes_w)
         }
     }
 
-    /// Dispatch `GetQueuedCompletionStatusEx(port, entries, 2, &removed, timeout)`.
-    fn call_get_queued_completion_status_ex(
-        h: &mut Harness,
-        port: u64,
-        timeout_ms: u32,
-    ) -> std::result::Result<u64, crate::WinApiControlSignal> {
-        h.set_regs(port, PORT_ENTRIES, 2, PORT_REMOVED);
-        h.stack_args(&[u64::from(timeout_ms), 0]);
-        h.call(handle_get_queued_completion_status_ex)
-    }
-
-    /// An empty port with a live timeout parks instead of answering.
     #[test]
-    fn iocp_get_queued_completion_status_parks_on_an_empty_port() {
+    fn gqcs_poll_on_an_empty_port_reports_wait_timeout() {
         let mut h = Harness::new();
-        let port = create_port(&mut h);
-        let tid = h.state.kernel.threads.current_tid();
-        let generation = h
-            .state
-            .os_floor()
-            .iocp_wake(port)
-            .expect("the port has a wake")
-            .generation();
-
-        match park_get_queued_completion_status(&mut h, port, crate::INFINITE) {
-            crate::WinApiControlSignal::HostPark {
-                reason:
-                    crate::HostParkReason::IocpWait {
-                        port: parked,
-                        observed_gen,
-                        timeout_ms,
-                    },
-            } => {
-                assert_eq!(parked, port, "the park names the port to wake on");
-                assert_eq!(
-                    timeout_ms,
-                    crate::INFINITE,
-                    "the guest's timeout rides along"
-                );
-                assert_eq!(
-                    observed_gen, generation,
-                    "the handler samples the generation before dropping the WinAPI lock"
-                );
-            }
-            other => panic!("expected HostParkReason::IocpWait, got {other:?}"),
-        }
-        assert!(
-            h.state.os_floor().pending_iocp_park.contains_key(&tid),
-            "the park is recorded for the re-entry that resumes this call"
-        );
-    }
-
-    /// The `Ex` form parks the same way, once it has validated its buffers.
-    #[test]
-    fn iocp_get_queued_completion_status_ex_parks_on_an_empty_port() {
-        let mut h = Harness::new();
-        let port = create_port(&mut h);
-        let tid = h.state.kernel.threads.current_tid();
-
-        match call_get_queued_completion_status_ex(&mut h, port, crate::INFINITE) {
-            Ok(value) => panic!("an empty port must park, returned {value}"),
-            Err(crate::WinApiControlSignal::HostPark {
-                reason:
-                    crate::HostParkReason::IocpWait {
-                        port: parked,
-                        timeout_ms,
-                        ..
-                    },
-            }) => {
-                assert_eq!(parked, port);
-                assert_eq!(timeout_ms, crate::INFINITE);
-            }
-            Err(other) => panic!("expected HostParkReason::IocpWait, got {other:?}"),
-        }
-
-        let park = h
-            .state
-            .os_floor()
-            .pending_iocp_park
-            .get(&tid)
-            .copied()
-            .expect("the Ex park is recorded");
+        let port = h.create_port();
+        h.write_u64_to(IOCP_OVL_OUT, 0xAAAA);
         assert_eq!(
-            park.max_entries, 2,
-            "the re-entry keeps the caller's ulCount, not the singular form's 1"
+            h.gqcs(port, 0).expect("timeout 0 never parks"),
+            0,
+            "an empty port with dwMilliseconds = 0 fails immediately"
+        );
+        assert_eq!(h.state.process.last_error, WAIT_TIMEOUT);
+        assert_eq!(
+            h.read_u64_at(IOCP_OVL_OUT),
+            0,
+            "*lpOverlapped is NULL so the guest reads the timeout, not a packet"
         );
     }
 
-    /// A post wakes the parked wait, and the re-entry takes the packet.
-    ///
-    /// This is the whole runtime sequence: handler parks, runtime waits on the
-    /// port's `IocpWake` and records `woken`, handler re-enters and dequeues.
     #[test]
-    fn iocp_post_wakes_the_parked_wait_and_the_reentry_dequeues() {
+    fn posted_packet_comes_back_through_gqcs() {
         let mut h = Harness::new();
-        let port = create_port(&mut h);
-        let tid = h.state.kernel.threads.current_tid();
-        let observed_gen = match park_get_queued_completion_status(&mut h, port, crate::INFINITE) {
-            crate::WinApiControlSignal::HostPark {
-                reason: crate::HostParkReason::IocpWait { observed_gen, .. },
-            } => observed_gen,
-            other => panic!("expected an IocpWait park, got {other:?}"),
-        };
+        let port = h.create_port();
+        h.set_regs(port, 9, 0x1234, 0x5678);
+        assert_eq!(h.call_ok(handle_post_queued_completion_status), 1);
+        assert_eq!(h.gqcs(port, 0).expect("packet is queued"), 1);
+        assert_eq!(h.read_u32_at(IOCP_BYTES_OUT), 9);
+        assert_eq!(h.read_u64_at(IOCP_KEY_OUT), 0x1234);
+        assert_eq!(h.read_u64_at(IOCP_OVL_OUT), 0x5678);
+        assert_eq!(h.state.process.last_error, 0);
+    }
 
-        let wake = h.state.os_floor().iocp_wake(port).expect("the port wake");
-        let parked = std::thread::spawn(move || {
-            let started = Instant::now();
-            let woken = wake.wait(observed_gen, crate::INFINITE, || false);
-            (woken, started.elapsed())
+    #[test]
+    fn a_failed_packet_returns_false_with_its_status_and_filled_outputs() {
+        let mut h = Harness::new();
+        let port = h.create_port();
+        h.state
+            .os_floor()
+            .iocps
+            .get(&port)
+            .expect("port")
+            .push(CompletionPacket {
+                bytes: 0,
+                key: 0x77,
+                overlapped: IOCP_OVERLAPPED,
+                status: ERROR_OPERATION_ABORTED,
+            });
+        assert_eq!(h.gqcs(port, 0).expect("failed packet is still a packet"), 0);
+        assert_eq!(
+            h.state.process.last_error, ERROR_OPERATION_ABORTED,
+            "a cancelled operation reports ERROR_OPERATION_ABORTED"
+        );
+        assert_eq!(
+            h.read_u64_at(IOCP_OVL_OUT),
+            IOCP_OVERLAPPED,
+            "outputs stay filled so the guest knows which operation failed"
+        );
+        assert_eq!(h.read_u64_at(IOCP_KEY_OUT), 0x77);
+    }
+
+    #[test]
+    fn an_empty_port_with_a_timeout_parks_instead_of_reporting_timeout_at_once() {
+        let mut h = Harness::new();
+        let port = h.create_port();
+        let tid = h.state.kernel.threads.current_tid();
+        let signal = h.gqcs(port, 1000).expect_err("must park, not time out");
+        assert!(
+            matches!(
+                signal,
+                crate::WinApiControlSignal::HostPark {
+                    reason: crate::HostParkReason::PthreadWait
+                }
+            ),
+            "a timed wait parks the host thread, got {signal:?}"
+        );
+        assert!(
+            h.state.pthread().parks.contains_key(&tid),
+            "the park is queued on the port's wake queue so a post wakes it"
+        );
+        assert_eq!(
+            h.state.process.last_error, 0,
+            "parking does not decide the call's error"
+        );
+    }
+
+    #[test]
+    fn a_parked_getter_is_woken_by_a_post_from_another_thread() {
+        // The runtime blocks a parked handler on the thread's inbox after
+        // registering it on the park queue's waiter registry; this is that
+        // contract for the completion port's own wake queue.
+        let port = Arc::new(IocpPort::default());
+        let inbox = crate::wake::ThreadInbox::new();
+        port.wake.enter_wait(&inbox);
+        let observed = port.wake.observe();
+
+        let poster_port = Arc::clone(&port);
+        let poster = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            poster_port.push(CompletionPacket {
+                bytes: 1,
+                key: 2,
+                overlapped: 3,
+                status: 0,
+            });
         });
-        // Let the peer reach the condvar: this is a real park, so a post that
-        // lands too early would be the lost wakeup the generation guards.
-        std::thread::sleep(Duration::from_millis(50));
 
-        h.set_regs(port, 3, 0x0C0D_E000, 0x0000_BEEF);
-        assert_eq!(
-            h.call_ok(handle_post_queued_completion_status),
-            1,
-            "PostQueuedCompletionStatus"
-        );
-
-        let (woken, waited) = parked.join().expect("parked host thread");
-        assert!(woken, "the post must wake the parked wait");
-        assert!(
-            waited < Duration::from_secs(2),
-            "the post must wake it promptly, but it waited {waited:?}"
-        );
-
-        // The runtime records what the park learned, then re-enters the handler.
-        crate::kernel32::os_floor::finish_iocp_park(&mut h.state, tid, true);
-        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
-        h.stack_args(&[u64::from(crate::INFINITE)]);
-        assert_eq!(
-            h.call_ok(handle_get_queued_completion_status),
-            1,
-            "the re-entry dequeues the posted packet"
-        );
-        assert_eq!(h.read_u32_at(PORT_BYTES), 3, "bytes transferred");
-        assert_eq!(
-            read_u64(&mut h.engine, PORT_KEY).expect("completion key"),
-            0x0C0D_E000
-        );
-        assert_eq!(
-            read_u64(&mut h.engine, PORT_OVL).expect("overlapped"),
-            0x0000_BEEF
-        );
-        assert!(
-            !h.state.os_floor().pending_iocp_park.contains_key(&tid),
-            "the answered call leaves no pending park behind"
-        );
-    }
-
-    /// A park that ended on its deadline answers `WAIT_TIMEOUT`, in both forms.
-    #[test]
-    fn iocp_park_that_timed_out_answers_wait_timeout() {
-        let mut h = Harness::new();
-        let port = create_port(&mut h);
-        let tid = h.state.kernel.threads.current_tid();
-
-        // Singular form: park, time out, re-enter.
-        let _park = park_get_queued_completion_status(&mut h, port, crate::INFINITE);
-        crate::kernel32::os_floor::finish_iocp_park(&mut h.state, tid, false);
-        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
-        h.stack_args(&[u64::from(crate::INFINITE)]);
-        assert_eq!(
-            h.call_ok(handle_get_queued_completion_status),
-            0,
-            "a spent park with nothing posted is FALSE"
-        );
-        assert_eq!(h.state.process.last_error, WAIT_TIMEOUT);
-        assert_eq!(
-            read_u64(&mut h.engine, PORT_OVL).expect("overlapped"),
-            0,
-            "lpOverlapped is cleared on timeout"
-        );
-        assert!(
-            !h.state.os_floor().pending_iocp_park.contains_key(&tid),
-            "the timeout consumes the park"
-        );
-
-        // Ex form: same sequence, with `ulNumEntriesRemoved = 0`.
-        match call_get_queued_completion_status_ex(&mut h, port, crate::INFINITE) {
-            Err(crate::WinApiControlSignal::HostPark { .. }) => {}
-            other => panic!("expected the Ex form to park, got {other:?}"),
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut woken = false;
+        while Instant::now() < deadline && !woken {
+            woken = inbox.wait_bounded(Some(deadline), GQCS_PARK_SLICE);
         }
-        crate::kernel32::os_floor::finish_iocp_park(&mut h.state, tid, false);
-        assert_eq!(
-            call_get_queued_completion_status_ex(&mut h, port, crate::INFINITE)
-                .expect("a spent park completes"),
-            0
+        poster.join().expect("poster thread");
+        port.wake.exit_wait(&inbox);
+        assert!(woken, "the post must wake the parked getter");
+        assert_ne!(
+            port.wake.observe(),
+            observed,
+            "the wake sequence moved, so the runtime's park loop exits"
         );
-        assert_eq!(h.state.process.last_error, WAIT_TIMEOUT);
-        assert_eq!(h.read_u32_at(PORT_REMOVED), 0, "nothing was removed");
+        assert_eq!(port.pop().map(|packet| packet.key), Some(2));
     }
 
-    /// A zero timeout is the documented poll: `WAIT_TIMEOUT`, never a park.
     #[test]
-    fn iocp_zero_timeout_never_parks() {
+    fn completion_port_association_delivers_an_overlapped_directory_read() {
         let mut h = Harness::new();
-        let port = create_port(&mut h);
-        let tid = h.state.kernel.threads.current_tid();
-
-        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
-        h.stack_args(&[0]);
-        assert_eq!(
-            h.call_ok(handle_get_queued_completion_status),
-            0,
-            "GetQueuedCompletionStatus(…, 0) polls"
-        );
-        assert_eq!(h.state.process.last_error, WAIT_TIMEOUT);
-        assert!(
-            !h.state.os_floor().pending_iocp_park.contains_key(&tid),
-            "a zero timeout must not leave a park behind"
-        );
+        let port = h.create_port();
+        let (handle, host) = h.watch_anchor(port, 0xC0FFEE);
 
         assert_eq!(
-            call_get_queued_completion_status_ex(&mut h, port, 0).expect("the poll completes"),
-            0
+            h.read_directory_changes_overlapped(handle, IOCP_OVERLAPPED),
+            1,
+            "the overlapped form returns TRUE with the read pending"
         );
-        assert_eq!(h.state.process.last_error, WAIT_TIMEOUT);
-        assert_eq!(h.read_u32_at(PORT_REMOVED), 0);
+        assert!(h.state.os_floor().has_pending_dir_read(handle));
+        assert_eq!(
+            h.read_u64_at(IOCP_OVERLAPPED),
+            STATUS_PENDING,
+            "OVERLAPPED.Internal is STATUS_PENDING until it completes"
+        );
+
+        // The notify thread only queues records and wakes the port; the guest
+        // buffer is filled by the getter.
+        let object = h
+            .state
+            .kernel
+            .sync
+            .watch_handles
+            .get(&handle)
+            .cloned()
+            .expect("watch anchor");
+        object.push(crate::sync_obj::FileNotifyRecord {
+            action: crate::sync_obj::FILE_ACTION_ADDED,
+            file_name: "hello.txt".into(),
+        });
+
+        assert_eq!(h.gqcs(port, 0).expect("completed read"), 1);
+        assert_eq!(
+            h.read_u64_at(IOCP_KEY_OUT),
+            0xC0FFEE,
+            "the packet carries the handle's completion key"
+        );
+        assert_eq!(h.read_u64_at(IOCP_OVL_OUT), IOCP_OVERLAPPED);
+        // "hello.txt" = 9 UTF-16 units = 18 bytes → 12-byte header + 18.
+        assert_eq!(h.read_u32_at(IOCP_BYTES_OUT), 30);
+        assert_eq!(
+            h.read_u64_at(IOCP_OVERLAPPED + OVERLAPPED_INTERNAL_HIGH),
+            30,
+            "OVERLAPPED.InternalHigh gets the byte count"
+        );
+        let name = h.read_bytes(IOCP_BUFFER + 12, 18);
+        let mut expected = Vec::new();
+        for unit in "hello.txt".encode_utf16() {
+            expected.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(name, expected, "the record names the changed file");
         assert!(
-            !h.state.os_floor().pending_iocp_park.contains_key(&tid),
-            "nor for the Ex form"
+            !h.state.os_floor().has_pending_dir_read(handle),
+            "the completed read is no longer pending"
         );
+
+        // GetOverlappedResult agrees with what the completion wrote.
+        h.set_regs(handle, IOCP_OVERLAPPED, IOCP_BYTES_OUT, 0);
+        assert_eq!(h.call_ok(handle_get_overlapped_result), 1);
+        assert_eq!(h.read_u32_at(IOCP_BYTES_OUT), 30);
+
+        drop(std::fs::remove_dir_all(&host));
     }
 
-    /// A queued packet is returned without parking, and both forms report the
-    /// fields the guest reads.
     #[test]
-    fn iocp_queued_packet_is_returned_without_parking() {
+    fn cancelio_completes_a_pending_read_with_operation_aborted() {
         let mut h = Harness::new();
-        let port = create_port(&mut h);
-
-        h.set_regs(port, 5, 0xC0DE, 0xBEEF);
-        assert_eq!(h.call_ok(handle_post_queued_completion_status), 1);
-        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
-        h.stack_args(&[u64::from(crate::INFINITE)]);
-        assert_eq!(h.call_ok(handle_get_queued_completion_status), 1);
-        assert_eq!(h.read_u32_at(PORT_BYTES), 5);
-        assert_eq!(read_u64(&mut h.engine, PORT_KEY).expect("key"), 0xC0DE);
-
-        h.set_regs(port, 7, 0xFEED, 0xF00D);
-        assert_eq!(h.call_ok(handle_post_queued_completion_status), 1);
+        let port = h.create_port();
+        let (handle, host) = h.watch_anchor(port, 0x5);
         assert_eq!(
-            call_get_queued_completion_status_ex(&mut h, port, crate::INFINITE)
-                .expect("a queued packet completes"),
+            h.read_directory_changes_overlapped(handle, IOCP_OVERLAPPED),
             1
         );
-        assert_eq!(h.read_u32_at(PORT_REMOVED), 1);
-        // OVERLAPPED_ENTRY: key at +0x00, overlapped at +0x08,
-        // Internal at +0x10, dwNumberOfBytesTransferred at +0x18.
-        assert_eq!(
-            read_u64(&mut h.engine, PORT_ENTRIES).expect("entry key"),
-            0xFEED
-        );
-        assert_eq!(
-            read_u64(&mut h.engine, PORT_ENTRIES + 8).expect("entry overlapped"),
-            0xF00D
-        );
-        assert_eq!(
-            read_u32(&mut h.engine, PORT_ENTRIES + 24).expect("entry bytes"),
-            7
-        );
-    }
 
-    /// An unknown port is an invalid handle, not a park.
-    #[test]
-    fn iocp_unknown_port_reports_an_invalid_handle() {
-        let mut h = Harness::new();
-        h.set_regs(0xDEAD_BEEF, PORT_BYTES, PORT_KEY, PORT_OVL);
-        h.stack_args(&[u64::from(crate::INFINITE)]);
-        assert_eq!(h.call_ok(handle_get_queued_completion_status), 0);
-        assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
+        h.set_regs(handle, 0, 0, 0);
+        assert_eq!(h.call_ok(handle_cancel_io), 1);
 
-        h.set_regs(0xDEAD_BEEF, 1, 0, 0);
-        assert_eq!(h.call_ok(handle_post_queued_completion_status), 0);
-        assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
+        assert_eq!(h.gqcs(port, 0).expect("cancelled read completes"), 0);
+        assert_eq!(h.state.process.last_error, ERROR_OPERATION_ABORTED);
+        assert_eq!(
+            h.read_u64_at(IOCP_OVERLAPPED),
+            STATUS_CANCELLED,
+            "OVERLAPPED.Internal carries STATUS_CANCELLED"
+        );
+        assert_eq!(h.read_u32_at(IOCP_BYTES_OUT), 0);
+
+        drop(std::fs::remove_dir_all(&host));
     }
 }

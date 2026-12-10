@@ -1152,6 +1152,14 @@ pub struct DirectoryWatchObject {
     pub waiters: WaiterRegistry,
     /// False after close/teardown; wakes waiters so they stop blocking.
     pub active: AtomicBool,
+    /// Wake queues of the I/O completion ports a `ReadDirectoryChangesW`
+    /// overlapped read is pending on.
+    ///
+    /// The notify thread has no guest engine, so it cannot fill the guest
+    /// buffer itself; it only wakes the port. The blocked
+    /// `GetQueuedCompletionStatus` then re-checks its port's pending reads and
+    /// completes them with the records `push` queued here.
+    pub io_wake: Mutex<Vec<Arc<crate::pthread::WakeQueue>>>,
     /// The notify watcher, started lazily. `pub(crate)` so the watch module
     /// (`kernel32/file_io/watch.rs`) can create it via
     /// [`DirectoryWatchObject::start_watching`].
@@ -1185,7 +1193,37 @@ impl DirectoryWatchObject {
             cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
             active: AtomicBool::new(true),
+            io_wake: Mutex::new(Vec::new()),
             watcher: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Register a completion port's wake queue as interested in this watch
+    /// (idempotent per queue). Called when an overlapped read arms.
+    pub fn register_io_wake(&self, queue: &Arc<crate::pthread::WakeQueue>) {
+        let mut queues = self.io_wake.lock().unwrap_or_else(|p| p.into_inner());
+        if !queues.iter().any(|q| Arc::ptr_eq(q, queue)) {
+            queues.push(Arc::clone(queue));
+        }
+    }
+
+    /// Drop a port's wake queue (its overlapped read completed or was
+    /// cancelled). Leaves other ports' queues alone.
+    pub fn unregister_io_wake(&self, queue: &Arc<crate::pthread::WakeQueue>) {
+        let mut queues = self.io_wake.lock().unwrap_or_else(|p| p.into_inner());
+        queues.retain(|q| !Arc::ptr_eq(q, queue));
+    }
+
+    /// Wake every `GetQueuedCompletionStatus` parked on a port with a pending
+    /// read on this watch. Tokens/sequence bumps are hints only: each woken
+    /// waiter re-checks its own port for completable reads.
+    fn wake_io(&self) {
+        let queues: Vec<Arc<crate::pthread::WakeQueue>> = {
+            let guard = self.io_wake.lock().unwrap_or_else(|p| p.into_inner());
+            guard.clone()
+        };
+        for queue in queues {
+            queue.wake();
         }
     }
 
@@ -1202,6 +1240,18 @@ impl DirectoryWatchObject {
     /// Non-blocking readiness check (does not consume records).
     pub fn try_wait(&self) -> bool {
         self.is_signaled()
+    }
+
+    /// Whether change records are queued. A closed watch reports `try_wait`
+    /// without having any, and an overlapped read must not answer that with an
+    /// empty completion.
+    pub fn has_records(&self) -> bool {
+        self.pending.lock().is_ok_and(|guard| !guard.is_empty())
+    }
+
+    /// Whether the watch is still open.
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     /// Block until a change is pending or the watch closes. Does **not**
@@ -1257,6 +1307,7 @@ impl DirectoryWatchObject {
         self.active.store(false, Ordering::Release);
         self.cv.notify_all();
         self.waiters.wake_all(Wake::Shutdown);
+        self.wake_io();
     }
 
     /// Queue one change record and wake parked waiters.
@@ -1266,6 +1317,7 @@ impl DirectoryWatchObject {
             self.cv.notify_all();
             drop(guard);
             self.waiters.wake_all(Wake::Shutdown);
+            self.wake_io();
         }
     }
 }
