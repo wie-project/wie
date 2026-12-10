@@ -286,6 +286,41 @@ impl super::GuestMemory {
         Some(unsafe { (host_base as *mut u8).add(arena_offset_usize) })
     }
 
+    /// Atomic 32-bit swap on a guest word; the host half of a lock guest code
+    /// also holds (`CpuEngine::mem_atomic_swap_u32`).
+    ///
+    /// The arena's host pages are the guest's pages, so this RMW is in the same
+    /// coherency domain as the guest's own locked `xchg`: an exchange here and
+    /// an exchange there serialise, which a read followed by a write would not.
+    ///
+    /// # Errors
+    /// The word is misaligned, or [`Self::host_span`] refuses the span
+    /// (unmapped, not writable, or executable — a host store into guest code is
+    /// the one write that must go through `write` and its invalidation).
+    pub(crate) fn atomic_swap_u32(&self, address: u64, value: u32) -> Result<u32, crate::CpuError> {
+        const WORD: usize = 4;
+        if !address.is_multiple_of(WORD as u64) {
+            return Err(crate::CpuError::Message(format!(
+                "atomic guest access at {address:#x} is not 4-byte aligned"
+            )));
+        }
+        let ptr = self.host_span(address, WORD, true).ok_or_else(|| {
+            crate::CpuError::Message(format!(
+                "atomic guest access at {address:#x} has no writable host span"
+            ))
+        })?;
+        // SAFETY: `host_span` checked the alignment above and the software
+        // permission, and returns a pointer valid for four bytes in a live
+        // arena; every access through it is this atomic exchange, which is what
+        // makes it one lock with the guest's own `xchg`.
+        #[expect(unsafe_code)]
+        let previous = unsafe {
+            (*ptr.cast::<std::sync::atomic::AtomicU32>())
+                .swap(value, std::sync::atomic::Ordering::SeqCst)
+        };
+        Ok(previous)
+    }
+
     /// Fetch a full 4 KiB executable page in one permission check, for the VM
     /// translator's per-page instruction cache. Returns `false` if any byte of
     /// the page lacks execute permission or is unmapped.

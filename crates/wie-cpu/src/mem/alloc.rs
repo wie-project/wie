@@ -71,6 +71,26 @@ impl super::GuestMemory {
         size: usize,
         new_protect: u32,
     ) -> Result<u32, crate::CpuError> {
+        let result = self.virtual_protect_inner(addr, size, new_protect);
+        // A protect is recorded whether or not it landed: a page whose protect
+        // was *refused* keeps the rights its caller asked to replace, which is
+        // the answer to "why does this page deny an access the guest asked for".
+        super::va_history::record(
+            super::va_history::VaOp::Protect,
+            addr,
+            u64::try_from(size).unwrap_or(u64::MAX),
+            new_protect,
+            result.as_ref().map_or(0, |&old| u64::from(old)),
+        );
+        result
+    }
+
+    fn virtual_protect_inner(
+        &mut self,
+        addr: u64,
+        size: usize,
+        new_protect: u32,
+    ) -> Result<u32, crate::CpuError> {
         if size == 0 {
             return Err(va_error(ERROR_INVALID_PARAMETER, "VirtualProtect size 0"));
         }
@@ -600,13 +620,36 @@ impl super::GuestMemory {
         let protect = protect::PageProtect::from_win32(protect)
             .ok_or_else(|| va_error(ERROR_INVALID_PARAMETER, "VirtualAlloc unsupported protect"))?;
 
-        if do_reserve && do_commit {
-            self.va_reserve_and_commit(addr, size, protect)
+        let (op, result) = if do_reserve && do_commit {
+            (
+                super::va_history::VaOp::ReserveCommit,
+                self.va_reserve_and_commit(addr, size, protect),
+            )
         } else if do_reserve {
-            self.va_reserve_only(addr, size, protect)
+            (
+                super::va_history::VaOp::Reserve,
+                self.va_reserve_only(addr, size, protect),
+            )
         } else {
-            self.va_commit_only(addr, size, protect)
-        }
+            (
+                super::va_history::VaOp::Commit,
+                self.va_commit_only(addr, size, protect),
+            )
+        };
+        // Recorded after the fact, including the failures: a page that is
+        // `Reserved` because its commit was refused is a different bug from one
+        // that was decommitted, and only this record tells them apart.
+        super::va_history::record(
+            op,
+            match &result {
+                Ok(base) => *base,
+                Err(_) => addr,
+            },
+            u64::try_from(size).unwrap_or(u64::MAX),
+            alloc_type,
+            result.as_ref().copied().unwrap_or(0),
+        );
+        result
     }
 
     /// `VirtualFree` — decommit pages or release a whole allocation.
@@ -632,9 +675,25 @@ impl super::GuestMemory {
                     "VirtualFree MEM_RELEASE requires size 0",
                 ));
             }
-            return self.va_release(addr);
+            let result = self.va_release(addr);
+            super::va_history::record(
+                super::va_history::VaOp::Release,
+                addr,
+                0,
+                free_type,
+                u64::from(result.is_ok()),
+            );
+            return result;
         }
-        self.va_decommit(addr, size)
+        let result = self.va_decommit(addr, size);
+        super::va_history::record(
+            super::va_history::VaOp::Decommit,
+            addr,
+            u64::try_from(size).unwrap_or(u64::MAX),
+            free_type,
+            u64::from(result.is_ok()),
+        );
+        result
     }
 
     fn va_reserve_only(

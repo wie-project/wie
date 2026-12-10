@@ -235,6 +235,10 @@ impl CpuEngine for IcedCpu {
         Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
     }
 
+    fn mem_atomic_swap_u32(&mut self, address: u64, value: u32) -> Result<u32, CpuError> {
+        lock_rd(&self.mem).atomic_swap_u32(address, value)
+    }
+
     fn mem_copy(&mut self, dst: u64, src: u64, len: usize) -> bool {
         lock_rd(&self.mem).mem_copy(dst, src, len)
     }
