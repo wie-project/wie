@@ -28,6 +28,15 @@ pub const TEB_STACK_BASE_OFFSET: u64 = 0x08;
 /// Offset of `NT_TIB.StackLimit` (low end of the committed stack).
 pub const TEB_STACK_LIMIT_OFFSET: u64 = 0x10;
 
+/// Offset of `TEB.DeallocationStack` — the allocation base of the thread's
+/// stack, i.e. what `VirtualFree(DeallocationStack, 0, MEM_RELEASE)` would take
+/// and what `VirtualQuery` on any stack page reports as `AllocationBase`.
+///
+/// Windows keeps it at `0x1478` in the first page, below the `TlsSlots` array
+/// WIE does not touch; a thread whose stack was reserved with a guard gap
+/// therefore has `DeallocationStack < StackLimit <= StackBase`.
+pub const TEB_DEALLOCATION_STACK_OFFSET: u64 = 0x1478;
+
 /// Offset of `NT_TIB.Self` (the TEB self pointer).
 pub const TEB_SELF_OFFSET: u64 = 0x30;
 /// The ROOT guest process's pid: what `GetCurrentProcessId` reports in the
@@ -123,6 +132,70 @@ const TEB_PAGE_SIZE_U64: u64 = 0x2000;
 /// `ReservedForOle` at `0x1758` are fields Wine DLLs read — so a one-page TEB
 /// faults on any of them.
 pub const TEB_PAGE_SIZE: usize = 0x2000;
+
+// ── per-thread stacks ────────────────────────────────────────────────
+
+/// Size of the `CreateThread` stack WIE gives a thread that does not ask for
+/// one and whose image carries no `SizeOfStackReserve`.
+///
+/// Windows' own default for a PE image is 1 MiB (`/STACK`, and the value every
+/// toolchain stamps into an image that does not override it), so this is only
+/// the fallback for an image whose optional header says 0.
+pub const DEFAULT_THREAD_STACK_SIZE: usize = 0x10_0000;
+
+/// Allocation granularity of one thread stack: Windows' `MEMORY_ALLOCATION_
+/// GRANULARITY`, and the unit both the stack's own reserve and its guard gap
+/// are rounded to.
+pub const STACK_ALLOC_GRANULARITY: u64 = 0x1_0000;
+
+/// Bytes of unmapped VA the allocator leaves below every stack.
+///
+/// Windows' guard page is one 4 KiB page; a gap of one allocation granularity
+/// is the same idea with margin for a probe that skips more than a page (`sub
+/// rsp, 0x8000` before touching anything), and it costs VA rather than host
+/// memory: the range is reserved, never committed, so a stack overflow faults
+/// there instead of landing in the neighbouring stack's live frames.
+pub const STACK_GUARD_SIZE: u64 = STACK_ALLOC_GRANULARITY;
+
+/// First VA of the window worker stacks are allocated from.
+///
+/// The 2 GiB..4 GiB band of the low layout, which nothing else claims: every
+/// fixed low region is below it (the primary stack at 2 GiB ends at 2 GiB +
+/// 8 MiB, the environment block is at 768 MiB, the CRT page, the resource
+/// block and the primary TEB/PEB all sit under 2 GiB — the highest of them,
+/// `GS_BASE + 0x3000`, is 0x7EFD_3000), and the band ends where
+/// `GuestMemory`'s own free-VA scan *starts*, at 4 GiB. A guest
+/// `VirtualAlloc(NULL, …)` therefore never chooses an address inside this
+/// window, so the guest's allocator and the stack allocator cannot hand out
+/// the same page.
+pub const STACK_WINDOW_BASE: u64 = 0x0000_0000_8000_0000;
+
+/// Size of that window: 2 GiB, i.e. ~253 concurrent 8 MiB stacks (Chromium's
+/// size) before the guard gaps. Free stacks return to the window, so a
+/// process that churns thread pools reuses them instead of growing into it.
+pub const STACK_WINDOW_SIZE: u64 = 0x0000_0000_8000_0000;
+
+/// One past the window's last byte.
+pub const STACK_WINDOW_END: u64 = STACK_WINDOW_BASE + STACK_WINDOW_SIZE;
+
+const _: () = assert!(STACK_ALLOC_GRANULARITY == 0x1_0000);
+const _: () = assert!(DEFAULT_THREAD_STACK_SIZE % 0x1000 == 0);
+// Windows keeps `DeallocationStack` inside the first page of the TEB, clear of
+// the `TlsSlots` array (`0x1480`) and of the fields WIE writes below it.
+const _: () = assert!(TEB_DEALLOCATION_STACK_OFFSET == 0x1478);
+// In the TEB's second page, past WIE's own first-page arrays and clear of the
+// FLS block that fills the tail of that page.
+const _: () =
+    assert!(TEB_DEALLOCATION_STACK_OFFSET >= TEB_TLS_SLOTS_OFFSET + TEB_TLS_SLOT_COUNT * 8);
+const _: () = assert!(TEB_DEALLOCATION_STACK_OFFSET + 8 <= TEB_FLS_SLOTS_OFFSET);
+// The window covers one whole allocation granularity, starts on one, and stops
+// where `wie_cpu::mem::vad`'s free-VA scan begins (4 GiB).
+const _: () = assert!(STACK_WINDOW_BASE.is_multiple_of(STACK_ALLOC_GRANULARITY));
+const _: () = assert!(STACK_WINDOW_SIZE.is_multiple_of(STACK_ALLOC_GRANULARITY));
+const _: () = assert!(STACK_WINDOW_END == 1 << 32);
+// Above the fixed low layout: the primary stack (2 GiB), the environment block
+// (0x3000_0000), the CRT page (0x6800_0000) and the PEB page (0x7EFD_2000).
+const _: () = assert!(STACK_WINDOW_BASE >= GS_BASE + 0x3000);
 
 // ── CRT data page ────────────────────────────────────────────────────
 

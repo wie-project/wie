@@ -16,7 +16,7 @@ CRT_CFLAGS := -O2
 
 .PHONY: all clean heap_alloc process_ids heap_core heap_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup
 
-all: heap_alloc process_ids heap_core heap_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup
+all: heap_alloc process_ids heap_core heap_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault stack_churn terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -58,6 +58,7 @@ cpu_rare_sys: $(OUT)/cpu_rare_sys.exe
 cpu_rare_x87: $(OUT)/cpu_rare_x87.exe
 cpu_rare_simd: $(OUT)/cpu_rare_simd.exe
 mt_worker_fault: $(OUT)/mt_worker_fault.exe
+stack_churn: $(OUT)/stack_churn.exe
 terminate_self: $(OUT)/terminate_self.exe
 console_hello: $(OUT)/console_hello.exe
 console_cells: $(OUT)/console_cells.exe
@@ -247,6 +248,12 @@ $(OUT)/cpu_rare_simd.exe: cpu_rare_simd/main.c | $(OUT)
 
 # A worker dies on an invalid access while the primary exits 0 (the false green
 # `trace.rs` now reports as a RuntimeStop).
+# Thread-stack churn: 500 create/join cycles of 8 MiB stacks in waves of 16,
+# each thread diving ~6 MiB deep and checking GetCurrentThreadStackLimits.
+$(OUT)/stack_churn.exe: stack_churn/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
 $(OUT)/mt_worker_fault.exe: mt_worker_fault/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"

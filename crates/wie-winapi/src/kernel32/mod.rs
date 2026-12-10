@@ -353,6 +353,7 @@ pub mod os_floor;
 pub mod probe;
 pub mod proc_attributes;
 pub mod process_thread;
+pub mod stack_alloc;
 pub mod string;
 pub mod sync;
 
@@ -380,6 +381,7 @@ pub use normaliz::*;
 pub use probe::*;
 pub use proc_attributes::*;
 pub use process_thread::*;
+pub use stack_alloc::*;
 pub use string::*;
 pub use sync::*;
 
@@ -1359,17 +1361,13 @@ pub fn dispatch_kernel32_extra(
     }
 }
 
-const DEFAULT_WORKER_STACK: usize = 0x10_0000;
-// Guest VA region for worker stacks (distinct from primary stack at 0x2000_0000).
-const WORKER_STACK_REGION_BASE: u64 = 0x0000_0000_2200_0000;
-const WORKER_STACK_STRIDE: u64 = 0x0000_0000_0020_0000;
-// One past the last slot: the guest environment block starts here, so a stack
-// whose slot would reach it has left the region.
-const WORKER_STACK_REGION_END: u64 = 0x0000_0000_3000_0000;
 // Windows x64 CALL/thread entry frame: 0x20 home space + 0x8 return address.
 const THREAD_ENTRY_HOME_AND_RET: usize = 0x28;
 
 const CREATE_SUSPENDED: u32 = 0x4;
+/// `CreateThread`'s `dwCreationFlags` bit: `dwStackSize` is the whole
+/// reservation rather than only the initial commit.
+const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const PAGE_READWRITE: u32 = 0x04;

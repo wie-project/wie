@@ -39,9 +39,9 @@
 //! own `PerThreadTeb` page.
 
 use crate::guest_layout::{
-    TEB_CLIENT_ID_PROCESS_OFFSET, TEB_CLIENT_ID_THREAD_OFFSET, TEB_FLS_SLOTS_OFFSET,
-    TEB_LAST_ERROR_OFFSET, TEB_PAGE_SIZE, TEB_PEB_OFFSET, TEB_SELF_OFFSET, TEB_STACK_BASE_OFFSET,
-    TEB_STACK_LIMIT_OFFSET, TEB_TLS_POINTER_OFFSET, TEB_TLS_SLOTS_OFFSET,
+    TEB_CLIENT_ID_PROCESS_OFFSET, TEB_CLIENT_ID_THREAD_OFFSET, TEB_DEALLOCATION_STACK_OFFSET,
+    TEB_FLS_SLOTS_OFFSET, TEB_LAST_ERROR_OFFSET, TEB_PAGE_SIZE, TEB_PEB_OFFSET, TEB_SELF_OFFSET,
+    TEB_STACK_BASE_OFFSET, TEB_STACK_LIMIT_OFFSET, TEB_TLS_POINTER_OFFSET, TEB_TLS_SLOTS_OFFSET,
 };
 use crate::{CpuEngine, CpuError, GS_BASE};
 
@@ -61,6 +61,10 @@ pub struct TebInit {
     pub stack_top: u64,
     /// `NT_TIB.StackLimit` — low end of this thread's committed stack.
     pub stack_limit: u64,
+    /// `TEB.DeallocationStack` — the allocation base of this thread's stack,
+    /// which is [`Self::stack_limit`] minus the guard gap when the session
+    /// allocates the stack itself, and the same VA as the primary thread's.
+    pub deallocation_stack: u64,
     /// `TEB.ProcessEnvironmentBlock` — the shared process PEB page.
     pub peb_va: u64,
     /// `TEB.ClientId.UniqueProcess` — the fake process id.
@@ -115,6 +119,13 @@ impl PerThreadTeb {
     #[must_use]
     pub const fn stack_limit_va(self) -> u64 {
         self.va + TEB_STACK_LIMIT_OFFSET
+    }
+
+    /// Guest VA of `TEB.DeallocationStack` — the allocation base of this
+    /// thread's stack, guard gap included.
+    #[must_use]
+    pub const fn deallocation_stack_va(self) -> u64 {
+        self.va + TEB_DEALLOCATION_STACK_OFFSET
     }
 
     /// Guest VA of `NT_TIB.Self`.
@@ -191,6 +202,10 @@ impl PerThreadTeb {
         engine.mem_write(self.va, &vec![0_u8; TEB_PAGE_SIZE])?;
         engine.mem_write(self.stack_base_va(), &init.stack_top.to_le_bytes())?;
         engine.mem_write(self.stack_limit_va(), &init.stack_limit.to_le_bytes())?;
+        engine.mem_write(
+            self.deallocation_stack_va(),
+            &init.deallocation_stack.to_le_bytes(),
+        )?;
         engine.mem_write(self.self_va(), &self.va.to_le_bytes())?;
         engine.mem_write(self.peb_va(), &init.peb_va.to_le_bytes())?;
         engine.mem_write(
@@ -357,6 +372,7 @@ mod tests {
         let init = TebInit {
             stack_top: 0x0000_0000_2008_0000,
             stack_limit: 0x0000_0000_2000_0000,
+            deallocation_stack: 0x0000_0000_2000_0000,
             peb_va: teb.va() + 0x800,
             client_process_id: 0x1234,
             client_thread_id: 0x567d,
@@ -371,6 +387,10 @@ mod tests {
         };
         assert_eq!(read_u64(teb.stack_base_va()), init.stack_top);
         assert_eq!(read_u64(teb.stack_limit_va()), init.stack_limit);
+        assert_eq!(
+            read_u64(teb.deallocation_stack_va()),
+            init.deallocation_stack
+        );
         assert_eq!(read_u64(teb.self_va()), teb.va());
         assert_eq!(read_u64(teb.peb_va()), init.peb_va);
         assert_eq!(read_u64(teb.last_error_va()), 0);
@@ -415,6 +435,7 @@ mod tests {
         let written: Vec<u64> = [
             teb.stack_base_va(),
             teb.stack_limit_va(),
+            teb.deallocation_stack_va(),
             teb.self_va(),
             teb.peb_va(),
             teb.tls_pointer_va(),

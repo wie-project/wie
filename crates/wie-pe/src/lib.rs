@@ -81,6 +81,14 @@ pub struct PeIdentity {
     /// `SizeOfHeaders`
     pub size_of_headers: u32,
 
+    /// `SizeOfStackReserve` — the stack a thread created without an explicit
+    /// `dwStackSize` gets, as on Windows.
+    ///
+    /// Zero in an image that leaves it unset; the session then falls back to
+    /// the toolchain default ([`wie_cpu::guest_layout`]'s — see
+    /// `wie-winapi`'s stack arena).
+    pub size_of_stack_reserve: u64,
+
     /// COFF `Machine`
     pub machine: Machine,
 
@@ -206,6 +214,7 @@ pub fn pe_identity_from_parsed(pe: &PE<'_>, path: &Path, _bytes: &[u8]) -> Resul
 
     let size_of_image = u64::from(optional_header.windows_fields.size_of_image);
     let size_of_headers = optional_header.windows_fields.size_of_headers;
+    let size_of_stack_reserve = u64::from(optional_header.windows_fields.size_of_stack_reserve);
 
     Ok(PeIdentity {
         path: path.display().to_string(),
@@ -214,6 +223,7 @@ pub fn pe_identity_from_parsed(pe: &PE<'_>, path: &Path, _bytes: &[u8]) -> Resul
         entry_va,
         size_of_image,
         size_of_headers,
+        size_of_stack_reserve,
         machine: Machine::from(pe.header.coff_header.machine),
         is_pe64: true,
         section_count: pe.sections.len(),
@@ -1150,8 +1160,7 @@ impl PeTlsDirectory {
     /// Total per-thread block size this directory needs.
     #[must_use]
     pub const fn block_size(&self) -> u64 {
-        self.raw_data_size
-            .saturating_add(self.size_of_zero_fill)
+        self.raw_data_size.saturating_add(self.size_of_zero_fill)
     }
 }
 
@@ -1182,7 +1191,9 @@ pub fn pe_tls_directory_from_parsed(pe: &PE<'_>, bytes: &[u8]) -> Result<Option<
             directory.virtual_address
         )
     })?;
-    let tail = bytes.get(offset..).context("TLS directory is outside the file")?;
+    let tail = bytes
+        .get(offset..)
+        .context("TLS directory is outside the file")?;
     decode_tls_directory_bytes(tail, image_base).map(Some)
 }
 
@@ -1430,13 +1441,7 @@ mod tests {
     #[test]
     fn tls_directory_rejects_va_below_image_base() {
         let image_base = 0x0000_0001_4000_0000_u64;
-        let bytes = tls_directory_bytes(
-            image_base + 0x1000,
-            image_base + 0x1010,
-            0x1000,
-            0,
-            0,
-        );
+        let bytes = tls_directory_bytes(image_base + 0x1000, image_base + 0x1010, 0x1000, 0, 0);
         assert!(decode_tls_directory_bytes(&bytes, image_base).is_err());
     }
 
