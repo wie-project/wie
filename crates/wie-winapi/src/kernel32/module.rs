@@ -141,6 +141,19 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("odbc32.dll", 0x6102_0000),
     ("opengl32.dll", 0x6102_1000),
     ("d3d9.dll", 0x6102_2000),
+    // The D3D10/11/12 and D2D runtimes are host-served like `d3d9.dll`, but a
+    // guest usually reaches them by name rather than through its own import
+    // table: ANGLE tests a runtime by loading `d3d11.dll` and resolving
+    // `D3D11CreateDevice`. These names are `BuiltinOnly`, so a missing row
+    // answers `ERROR_MOD_NOT_FOUND` without ever probing the disk — and
+    // `d3d11.dll` was missing, which made every `eglInitialize` fail.
+    ("d3d11.dll", 0x6103_F000),
+    ("d3d10.dll", 0x6104_0000),
+    ("d3d10_1.dll", 0x6104_1000),
+    ("d3d10core.dll", 0x6104_2000),
+    ("d3d12.dll", 0x6104_3000),
+    ("d3d12core.dll", 0x6104_4000),
+    ("d2d1.dll", 0x6104_5000),
     ("ctapi32.dll", 0x6102_3000),
     ("dxcore.dll", 0x6102_4000),
     ("msv1_0.dll", 0x6102_5000),
