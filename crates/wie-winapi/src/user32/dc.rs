@@ -1,12 +1,18 @@
 use super::{
-    FAKE_DEVICE_CONTEXT_HANDLE, HandlerContext, Result, WinApiHandlerResult, checked_address,
-    write_guest_i32, write_guest_u32, write_guest_u64,
+    FAKE_DESKTOP_WINDOW_HANDLE, FAKE_DEVICE_CONTEXT_HANDLE, HandlerContext, Result,
+    WinApiHandlerResult, checked_address, write_guest_i32, write_guest_u32, write_guest_u64,
 };
 use crate::gdi32::DcKind;
 use crate::state::WindowFlags;
 use crate::win64_args::{ArgReg, read_arg};
 
 /// Handles `USER32.dll!GetDC`.
+///
+/// `GetDC(NULL)` asks for the screen DC, and the screen DC is a DC record like
+/// any other: `WindowFromDC` reports the desktop window for it, which is what
+/// ANGLE validates a display against before it will create the D3D11 device
+/// (`eglGetPlatformDisplay` answers `EGL_NO_DISPLAY` for a native display
+/// `WindowFromDC` does not know, and Chromium passes `GetDC(NULL)`).
 pub fn handle_get_dc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -16,6 +22,8 @@ pub fn handle_get_dc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
         state
             .gdi_state()
             .alloc_dc(DcKind::Window(crate::handles::Hwnd::from(window_handle)))
+    } else if window_handle == 0 {
+        state.gdi_state().screen_dc()
     } else {
         crate::handles::Hdc::from(FAKE_DEVICE_CONTEXT_HANDLE)
     };
@@ -146,9 +154,10 @@ pub fn handle_scroll_dc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 }
 /// Handles `USER32.dll!WindowFromDC` — the window whose DC this is, or NULL.
 ///
-/// Only `DcKind::Window` is bound to a window; memory, screen and print DCs
-/// are windowless and answer NULL. The record's own window is the answer, not
-/// the top-level ancestor `blit::resolve_dest_info` composites into: Windows
+/// `DcKind::Window` answers its own window; the screen DC answers the desktop
+/// window, which is the surface it draws on. Memory and print DCs are
+/// windowless and answer NULL. The record's own window is the answer, not the
+/// top-level ancestor `blit::resolve_dest_info` composites into: Windows
 /// reports the window the DC was obtained for, child or not.
 pub fn handle_window_from_dc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -160,7 +169,8 @@ pub fn handle_window_from_dc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         .find_dc(crate::handles::Hdc::from(dc_handle))
         .and_then(|dc| match dc.kind {
             DcKind::Window(window) => Some(window.as_u64()),
-            DcKind::Memory | DcKind::Screen | DcKind::Print(_) => None,
+            DcKind::Screen => Some(FAKE_DESKTOP_WINDOW_HANDLE),
+            DcKind::Memory | DcKind::Print(_) => None,
         })
         .unwrap_or(0);
 
@@ -170,7 +180,7 @@ pub fn handle_window_from_dc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::handle_window_from_dc;
+    use super::{FAKE_DESKTOP_WINDOW_HANDLE, handle_window_from_dc};
     use crate::gdi32::DcKind;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use crate::{HandlerContext, WinApiHandlerResult, WinApiState, WindowRecord};
@@ -179,6 +189,8 @@ mod tests {
     /// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
     const STACK_TOP: u64 = 0x100_FF00;
     const HWND: u64 = 0x6610_0001;
+    /// `OBJ_DC`: what `GetObjectType` names a display DC.
+    const OBJ_DC: u64 = 3;
 
     fn test_state() -> WinApiState {
         let mut state = test_state_with_bump_heap();
@@ -223,6 +235,50 @@ mod tests {
             window_from_dc(&mut engine, &mut state, 0xDEAD_BEEF),
             0,
             "an unknown DC handle has no window"
+        );
+    }
+
+    /// `GetDC(NULL)` is the screen DC, and the screen DC is the desktop
+    /// window's: `WindowFromDC` names the desktop window and `GetObjectType`
+    /// names a display DC. ANGLE validates a native display both ways before it
+    /// will pick a D3D11 display, and Chromium passes `GetDC(NULL)`.
+    #[test]
+    fn the_screen_dc_is_the_desktop_windows_dc() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+
+        let get_dc = |engine: &mut IcedCpu, state: &mut WinApiState| -> u64 {
+            engine.write_rcx(0).expect("rcx");
+            engine.write_rsp(STACK_TOP).expect("rsp");
+            super::handle_get_dc(&mut HandlerContext::new(engine, test_environment(), state))
+                .expect("GetDC handler should succeed")
+                .return_value
+        };
+        let screen = get_dc(&mut engine, &mut state);
+        assert_ne!(screen, 0, "GetDC(NULL) answers a screen DC");
+        assert_eq!(
+            get_dc(&mut engine, &mut state),
+            screen,
+            "a repeated GetDC(NULL) hands out the same display DC"
+        );
+        assert_eq!(
+            window_from_dc(&mut engine, &mut state, screen),
+            FAKE_DESKTOP_WINDOW_HANDLE,
+            "the screen DC belongs to the desktop window"
+        );
+
+        engine.write_rcx(screen).expect("rcx");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        assert_eq!(
+            crate::gdi32::handle_get_object_type(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state
+            ))
+            .expect("GetObjectType handler should succeed")
+            .return_value,
+            OBJ_DC,
+            "the screen DC is a display DC, not an untracked handle"
         );
     }
 }
