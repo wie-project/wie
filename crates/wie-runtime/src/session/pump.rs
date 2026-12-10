@@ -1402,10 +1402,27 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                     .map(|()| u64::from_le_bytes(slot))
                             })
                             .unwrap_or(0);
+                        // The call site alone does not name the decision: a guest
+                        // ends itself through one shared helper
+                        // (`base::Process::TerminateCurrentProcessImmediately` in
+                        // Chromium), so several different reasons share that RIP and
+                        // only the frames above it tell them apart.
+                        let backtrace =
+                            wie_winapi::port::guest_backtrace(core.engine(), &guard, 16)
+                                .into_iter()
+                                .map(|(frame_rip, frame_rsp)| {
+                                    format!(
+                                        "{frame_rip:#x} ({}) rsp={frame_rsp:#x}",
+                                        crate::thread_rips::va_symbol(&guard, frame_rip)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" <- ");
                         tracing::warn!(
                             code = format_args!("{code:#x}"),
                             thread = guard.active_tid(),
                             caller_rip = format_args!("{caller_rip:#x}"),
+                            backtrace = %backtrace,
                             last_apis = %recent.join(" <- "),
                             "TerminateProcess ends the process"
                         );

@@ -231,7 +231,7 @@ fn describe(engine: &mut dyn CpuEngine, state: &WinApiState) -> String {
 
 /// `module +0xoffset` for a guest VA the module table claims, else the main
 /// image's preferred-base offset, else the raw VA.
-fn va_symbol(state: &WinApiState, va: u64) -> String {
+pub(crate) fn va_symbol(state: &WinApiState, va: u64) -> String {
     if let Some((module, offset)) = state.module_for_va(va) {
         return format!("{module} +0x{offset:x}");
     }
