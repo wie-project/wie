@@ -123,6 +123,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "ntqueryvirtualmemory",
     "ntreadfile",
     "ntsetinformationfile",
+    "ntterminateprocess",
     "ntwritefile",
     "powerdetermineplatformroleex",
     "rtlallocateheap",
@@ -215,6 +216,7 @@ pub fn dispatch_ntdll(
         "ntprotectvirtualmemory" => Ok(Some(handle_nt_protect_virtual_memory(ctx)?)),
         "ntqueryvirtualmemory" => Ok(Some(handle_nt_query_virtual_memory(ctx)?)),
         "ntquerysystemtime" => Ok(Some(handle_nt_query_system_time(ctx)?)),
+        "ntterminateprocess" => Ok(Some(handle_nt_terminate_process(ctx)?)),
         "rtlallocateheap" => Ok(Some(handle_rtl_heap_forward(ctx, HeapOp::Alloc)?)),
         "rtlfreeheap" => Ok(Some(handle_rtl_heap_forward(ctx, HeapOp::Free)?)),
         "rtlreallocateheap" => Ok(Some(handle_rtl_heap_forward(ctx, HeapOp::Realloc)?)),
@@ -441,6 +443,32 @@ fn section_facts(state: &mut crate::WinApiState, handle: u64) -> Option<(u64, u3
         }
         _ => None,
     }
+}
+
+/// Handles `NtTerminateProcess` — the NT spelling of `TerminateProcess`.
+///
+/// Wine's own `NtTerminateProcess` treats a NULL handle as the current process,
+/// and that is what guest code reaches here with as often as the pseudohandle,
+/// so both mean "end this session with the status as the exit code" (see
+/// [`crate::kernel32::handle_terminate_process`] for why that never returns).
+fn handle_nt_terminate_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine
+        .read_rcx()
+        .context("failed to read RCX for NtTerminateProcess")?;
+    let status = engine
+        .read_rdx()
+        .context("failed to read RDX for NtTerminateProcess")?;
+    let code = u32::try_from(status & u64::from(u32::MAX)).unwrap_or(0);
+    if handle == 0 || handle == u64::MAX {
+        return Err(crate::WinApiControlSignal::TerminateProcess { code }.into());
+    }
+    if let Some(child) = state.kernel.sync.process_by_handle(handle) {
+        child.finish(code);
+        return ctx.finish(STATUS_SUCCESS);
+    }
+    ctx.finish(STATUS_INVALID_HANDLE)
 }
 
 /// Handles `NtQueryInformationProcess` — minimal: `ProcessBasicInformation`

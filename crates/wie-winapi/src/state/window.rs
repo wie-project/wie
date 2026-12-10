@@ -1149,6 +1149,28 @@ pub enum WinApiControlSignal {
         code: u32,
     },
 
+    /// `TerminateProcess` named this session's own process: the session ends
+    /// with `code` and the guest never runs another instruction.
+    ///
+    /// `TerminateProcess(GetCurrentProcess(), code)` is how Chromium and
+    /// Chromium-derived guests commit suicide ("terminate the current process
+    /// immediately"), and on Windows it does not return. WIE used to set
+    /// `process_dying` and *return* into the guest, which then executed the
+    /// `int3` the caller left behind as a backstop: a deliberate exit surfaced
+    /// as `[FAULT] exc=0x80000003` and an "unhandled exception" log instead of
+    /// the process's own exit code. Distinct from
+    /// [`Self::UnhandledException`] because nothing failed — a parent watching
+    /// this child must see the code it asked for, not a fault.
+    ///
+    /// Unlike `ExitProcess` this runs NO `DllMain` detach notifications: that
+    /// is Windows' documented difference between the two, and it is why the
+    /// dispatch policies handle the two signals separately.
+    #[error("process terminated with code={code:#x}")]
+    TerminateProcess {
+        /// The exit code, which becomes the process exit code.
+        code: u32,
+    },
+
     /// `CreateProcessW/A` wants a child guest session spawned.
     ///
     /// The runtime builds the child `RuntimeSession` (its own engine +
