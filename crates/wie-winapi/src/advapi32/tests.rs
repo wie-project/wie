@@ -2028,6 +2028,12 @@ fn test_crypt_get_prov_param_enumerates_algorithms() {
     const PP_ENUMALGS_EX: u64 = 22;
     const ERROR_NO_MORE_ITEMS: u32 = 259;
     const CALG_SHA1: u64 = 0x8004;
+    const CALG_SHA_256: u64 = 0x800c;
+    const CALG_3DES: u64 = 0x6603;
+    const CALG_3DES_112: u64 = 0x6609;
+    /// `dwFlags` for a `PP_ENUMALGS*` call: restart the walk, or continue it.
+    const CRYPT_FIRST: u64 = 1;
+    const CRYPT_NEXT: u64 = 2;
     /// `PROV_ENUMALGS`: aiAlgid, dwBitLen, dwNameLen, szName[20].
     const ENUMALGS_SIZE: u32 = 32;
     /// `PROV_ENUMALGS_EX`: six DWORDs then szName[20].
@@ -2058,7 +2064,7 @@ fn test_crypt_get_prov_param_enumerates_algorithms() {
         .mem_write(LENGTH, &ENUMALGS_SIZE.to_le_bytes())
         .expect("seed length");
     write_regs(&mut engine, h_prov, PP_ENUMALGS, DATA, LENGTH);
-    write_stack_arg(&mut engine, 4, 0);
+    write_stack_arg(&mut engine, 4, CRYPT_FIRST);
     assert_eq!(
         dispatch_advapi32(&mut engine, &mut state, "CryptGetProvParam"),
         1
@@ -2084,7 +2090,7 @@ fn test_crypt_get_prov_param_enumerates_algorithms() {
         .mem_write(LENGTH, &ENUMALGS_EX_SIZE.to_le_bytes())
         .expect("seed ex length");
     write_regs(&mut engine, h_prov, PP_ENUMALGS_EX, DATA, LENGTH);
-    write_stack_arg(&mut engine, 4, 0);
+    write_stack_arg(&mut engine, 4, CRYPT_FIRST);
     assert_eq!(
         dispatch_advapi32(&mut engine, &mut state, "CryptGetProvParam"),
         1
@@ -2104,17 +2110,68 @@ fn test_crypt_get_prov_param_enumerates_algorithms() {
     );
     assert_eq!(&entry[24..29], b"SHA1\0");
 
-    // Past the last algorithm: no more items, no invented entry.
+    // `CRYPT_NEXT` walks on from where the last delivered entry left the
+    // cursor, and the walk ENDS: the terminator is what an enumeration loop in
+    // the guest stops on, so a flag read as a fixed index (which never runs off
+    // the end) is a hang rather than a wrong value.
+    for (index, expected_algid) in [CALG_SHA_256, CALG_3DES, CALG_3DES_112]
+        .into_iter()
+        .enumerate()
+    {
+        engine
+            .mem_write(LENGTH, &ENUMALGS_SIZE.to_le_bytes())
+            .expect("seed length");
+        write_regs(&mut engine, h_prov, PP_ENUMALGS, DATA, LENGTH);
+        write_stack_arg(&mut engine, 4, CRYPT_NEXT);
+        assert_eq!(
+            dispatch_advapi32(&mut engine, &mut state, "CryptGetProvParam"),
+            1
+        );
+        assert_eq!(
+            read_u32_at(&mut engine, DATA) as u64,
+            expected_algid,
+            "entry {index} of the walk"
+        );
+    }
     engine
         .mem_write(LENGTH, &ENUMALGS_SIZE.to_le_bytes())
         .expect("seed length");
     write_regs(&mut engine, h_prov, PP_ENUMALGS, DATA, LENGTH);
-    write_stack_arg(&mut engine, 4, 64);
+    write_stack_arg(&mut engine, 4, CRYPT_NEXT);
     assert_eq!(
         dispatch_advapi32(&mut engine, &mut state, "CryptGetProvParam"),
         0
     );
     assert_eq!(state.process.last_error, ERROR_NO_MORE_ITEMS);
+
+    // A NULL-buffer size probe answers the length of the entry `CRYPT_FIRST`
+    // points at, and does not consume it; and `CRYPT_FIRST` restarts an
+    // exhausted walk, which is what makes a caller's repeated
+    // `is_supported_algid`-style query independent of the walk before it.
+    engine
+        .mem_write(LENGTH, &0_u32.to_le_bytes())
+        .expect("seed length");
+    write_regs(&mut engine, h_prov, PP_ENUMALGS, 0, LENGTH);
+    write_stack_arg(&mut engine, 4, CRYPT_FIRST);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptGetProvParam"),
+        1
+    );
+    assert_eq!(read_u32_at(&mut engine, LENGTH), ENUMALGS_SIZE);
+    engine
+        .mem_write(LENGTH, &ENUMALGS_SIZE.to_le_bytes())
+        .expect("seed length");
+    write_regs(&mut engine, h_prov, PP_ENUMALGS, DATA, LENGTH);
+    write_stack_arg(&mut engine, 4, CRYPT_FIRST);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptGetProvParam"),
+        1
+    );
+    assert_eq!(
+        read_u32_at(&mut engine, DATA) as u64,
+        CALG_SHA1,
+        "CRYPT_FIRST restarts the walk at the first entry"
+    );
 }
 
 /// A `PP_*` this provider cannot answer stays `NTE_BAD_TYPE` rather than

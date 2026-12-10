@@ -89,6 +89,9 @@ const PP_PROVTYPE: u64 = 16;
 /// `PP_ENUMALGS_EX` — the extended algorithm enumeration on `dwFlags`.
 const PP_ENUMALGS_EX: u64 = 22;
 
+/// `CRYPT_FIRST` — `dwFlags` for a `PP_ENUMALGS*` call that restarts the walk.
+const CRYPT_FIRST: u64 = 1;
+
 /// `ERROR_NO_MORE_ITEMS` — the terminator of every CSP enumeration.
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 
@@ -295,6 +298,16 @@ struct ProviderCtx {
     prov_type: u32,
     /// Key container name (`None` when the caller asked for the default).
     container: Option<String>,
+    /// `PP_ENUMALGS` cursor: the index the next enumeration call returns.
+    ///
+    /// Per provider *and* per parameter, as Windows keeps it: a `CRYPT_FIRST`
+    /// call restarts the walk, every other call continues it, and the index past
+    /// the last entry is what makes the enumeration answer
+    /// `ERROR_NO_MORE_ITEMS`. Without the cursor the flag has nowhere to go and
+    /// the list can never end, which is an unbounded loop in the caller.
+    enumalgs_next: usize,
+    /// `PP_ENUMALGS_EX` cursor, separate from [`Self::enumalgs_next`].
+    enumalgs_ex_next: usize,
 }
 
 /// Crypt provider / hash / key handle state, owned by this module.
@@ -406,6 +419,8 @@ fn acquire_context(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHan
         name,
         prov_type,
         container: container.filter(|container| !container.is_empty()),
+        enumalgs_next: 0,
+        enumalgs_ex_next: 0,
     });
     engine.mem_write(ph_prov, &handle.to_le_bytes())?;
     ctx.finish(1)
@@ -609,7 +624,8 @@ pub(crate) fn handle_crypt_get_hash_param(
 /// acquired — `PP_NAME`, `PP_CONTAINER`, `PP_PROVTYPE` and the two algorithm
 /// enumerations — under the CSP size-query contract (`pbData == NULL` asks for
 /// the size; a short buffer reports the required size and `ERROR_MORE_DATA`;
-/// `PP_ENUMALGS*` enumerates on `dwFlags` and ends in `ERROR_NO_MORE_ITEMS`).
+/// `PP_ENUMALGS*` walks the list on `dwFlags` and ends in
+/// `ERROR_NO_MORE_ITEMS`).
 ///
 /// What it does *not* answer is every other `PP_*` (key exchange algorithms,
 /// the signature/session key sizes of a CSP whose key pair WIE cannot create):
@@ -635,9 +651,11 @@ pub(crate) fn handle_crypt_get_prov_param(
             provider.name.clone(),
             provider.prov_type,
             provider.container.clone(),
+            provider.enumalgs_next,
+            provider.enumalgs_ex_next,
         )
     });
-    let Some((name, prov_type, container)) = provider else {
+    let Some((name, prov_type, container, enumalgs_next, enumalgs_ex_next)) = provider else {
         // No `NTE_*` code names a bad provider handle in this crate's set, and
         // a caller holding a live handle never reaches this: report the Win32
         // invalid-handle error rather than inventing one.
@@ -650,25 +668,40 @@ pub(crate) fn handle_crypt_get_prov_param(
         return ctx.finish(0);
     };
 
+    // The enumeration entry a `PP_ENUMALGS*` call reads, and the cursor to
+    // commit once the value is actually delivered — see the cursor note on
+    // [`ProviderCtx::enumalgs_next`].
+    let mut advance_to: Option<(bool, usize)> = None;
     let value = match dw_param {
         PP_NAME => ansi_c_string(&name),
         PP_CONTAINER => ansi_c_string(container.as_deref().unwrap_or_default()),
         PP_PROVTYPE => prov_type.to_le_bytes().to_vec(),
-        PP_ENUMALGS => {
-            let Some(entry) = PROV_ALGORITHMS.get(usize::try_from(flags).unwrap_or(usize::MAX))
-            else {
+        PP_ENUMALGS | PP_ENUMALGS_EX => {
+            let extended = dw_param == PP_ENUMALGS_EX;
+            // `dwFlags` is a cursor COMMAND, not an index: `CRYPT_FIRST`
+            // restarts the walk, anything else continues it. Reading the flag as
+            // the index (what this handler did) can never exhaust the list —
+            // `CryptGetProvParam(PP_ENUMALGS, CRYPT_NEXT)` returns the same entry
+            // forever, which is an unbounded guest loop with no WinAPI stop gap
+            // to interrupt it. Wine's `crypt32!is_supported_algid` is written
+            // exactly that way, and it is what spun the VSCodium parent.
+            let cursor = if flags & CRYPT_FIRST != 0 {
+                0
+            } else if extended {
+                enumalgs_ex_next
+            } else {
+                enumalgs_next
+            };
+            let Some(entry) = PROV_ALGORITHMS.get(cursor) else {
                 ctx.state.process.last_error = ERROR_NO_MORE_ITEMS;
                 return ctx.finish(0);
             };
-            entry.to_enumalgs()
-        }
-        PP_ENUMALGS_EX => {
-            let Some(entry) = PROV_ALGORITHMS.get(usize::try_from(flags).unwrap_or(usize::MAX))
-            else {
-                ctx.state.process.last_error = ERROR_NO_MORE_ITEMS;
-                return ctx.finish(0);
-            };
-            entry.to_enumalgs_ex()
+            advance_to = Some((extended, cursor.saturating_add(1)));
+            if extended {
+                entry.to_enumalgs_ex()
+            } else {
+                entry.to_enumalgs()
+            }
         }
         _ => {
             tracing::warn!(
@@ -700,6 +733,18 @@ pub(crate) fn handle_crypt_get_prov_param(
     engine
         .mem_write(pb_data, &value)
         .context("failed to write the provider parameter value")?;
+    // Only a DELIVERED entry advances the walk: a size probe (`pbData == NULL`)
+    // and a short buffer both leave the cursor where it was, so the caller's
+    // retry reads the same entry instead of skipping one.
+    if let Some((extended, next)) = advance_to
+        && let Some(provider) = ctx.state.crypto().providers.get_mut(&h_prov)
+    {
+        if extended {
+            provider.enumalgs_ex_next = next;
+        } else {
+            provider.enumalgs_next = next;
+        }
+    }
     ctx.state.process.last_error = 0;
     ctx.finish(1)
 }
