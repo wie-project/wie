@@ -351,6 +351,7 @@ pub mod module;
 pub mod normaliz;
 pub mod os_floor;
 pub mod probe;
+pub mod proc_attributes;
 pub mod process_thread;
 pub mod string;
 pub mod sync;
@@ -377,6 +378,7 @@ pub use misc::*;
 pub use module::*;
 pub use normaliz::*;
 pub use probe::*;
+pub use proc_attributes::*;
 pub use process_thread::*;
 pub use string::*;
 pub use sync::*;
@@ -480,6 +482,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getexitcodethread",
     "getfileattributesexa",
     "getfileattributesexw",
+    "getfinalpathnamebyhandlew",
     "getlargepageminimum",
     "getlargestconsolewindowsize",
     "getlocaleinfoa",
@@ -535,6 +538,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "globalrealloc",
     "globalmemorystatusex",
     "initializecriticalsectionex",
+    "initializeprocthreadattributelist",
     "initializeslisthead",
     "initializesrwlock",
     "initoncebegininitialize",
@@ -564,6 +568,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "k32getmoduleinformation",
     "localfiletimetofiletime",
     "lockfile",
+    "lockfileex",
     "lstrcmpa",
     "lstrcmpiw",
     "lstrcmpw",
@@ -604,6 +609,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "releaseactctx",
     "resolvedelayloadedapi",
     "resumethread",
+    "replacefilew",
+    "replacefilea",
     "rtladdfunctiontable",
     "rtlcapturecontext",
     "rtldeletefunctiontable",
@@ -632,16 +639,20 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setevent",
     "setfileapistooem",
     "setfileattributesw",
+    "setfileinformationbyhandle",
     "setfiletime",
     "setfilevaliddata",
     "setnamedpipehandlestate",
     "setprocessaffinitymask",
+    "setprocessshutdownparameters",
     "setstdhandle",
     "sethandleinformation",
     "setthreadaffinitymask",
     "setthreaderrormode",
     "setthreadexecutionstate",
     "setthreaddescription",
+    "deleteprocthreadattributelist",
+    "updateprocthreadattribute",
     "setthreadinformation",
     "setthreadpriority",
     "signalobjectandwait",
@@ -656,6 +667,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "unhandledexceptionfilter",
     "removevectoredexceptionhandler",
     "unlockfile",
+    "unlockfileex",
     "unmapviewoffile",
     "versetconditionmask",
     "verifyversioninfow",
@@ -696,10 +708,15 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getproductinfo",
     "getsystemtimeadjustment",
     "setpriorityclass",
-    "switcherothread",
+    "switchtothread",
+    "getsystemtimepreciseasfiletime",
     "virtualunlock",
     "virtuallock",
     "getcurrentprocessornumber",
+    "getactiveprocessorcount",
+    "getmaximumprocessorcount",
+    "getactiveprocessorgroupcount",
+    "getmaximumprocessorgroupcount",
     "idntoascii",
     "idntonameprepunicode",
     "idntounicode",
@@ -837,7 +854,10 @@ pub fn dispatch_kernel32_extra(
         "processidtosessionid" => Ok(Some(handle_process_id_to_session_id(ctx)?)),
         "getnativesysteminfo" => Ok(Some(handle_get_native_system_info(ctx)?)),
         "geterrormode" => Ok(Some(handle_get_error_mode(ctx)?)),
-        "switcherothread" => Ok(Some(handle_switch_to_thread(ctx)?)),
+        "switchtothread" => Ok(Some(handle_switch_to_thread(ctx)?)),
+        // Host time is already sub-microsecond; the precise variant only
+        // differs on Windows, where the plain one ticks at ~15 ms.
+        "getsystemtimepreciseasfiletime" => Ok(Some(handle_get_system_time_as_file_time(ctx)?)),
         "virtuallock" => Ok(Some(handle_virtual_lock(ctx)?)),
         "virtualunlock" => Ok(Some(handle_virtual_unlock(ctx)?)),
         "arefileapisansi" => Ok(Some(handle_are_file_apis_ansi(ctx)?)),
@@ -856,6 +876,12 @@ pub fn dispatch_kernel32_extra(
         "getproductinfo" => Ok(Some(handle_get_product_info(ctx)?)),
         "getsystemtimeadjustment" => Ok(Some(handle_get_system_time_adjustment(ctx)?)),
         "getcurrentprocessornumber" => Ok(Some(handle_get_current_processor_number(ctx)?)),
+        "getactiveprocessorcount" | "getmaximumprocessorcount" => {
+            Ok(Some(process_thread::handle_get_processor_count(ctx)?))
+        }
+        "getactiveprocessorgroupcount" | "getmaximumprocessorgroupcount" => {
+            Ok(Some(process_thread::handle_get_processor_group_count(ctx)?))
+        }
         "flushprocesswritebuffers" => Ok(Some(handle_flush_process_write_buffers(ctx)?)),
         "initializesrwlock" => Ok(Some(handle_initialize_srw_lock(ctx)?)),
         "acquiresrwlockexclusive" => Ok(Some(handle_acquire_srw_lock_exclusive(ctx)?)),
@@ -1013,6 +1039,7 @@ pub fn dispatch_kernel32_extra(
         "getlargepageminimum" => Ok(Some(handle_get_large_page_minimum(ctx)?)),
         "getprocessaffinitymask" => Ok(Some(handle_get_process_affinity_mask(ctx)?)),
         "setprocessaffinitymask" => Ok(Some(handle_set_process_affinity_mask(ctx)?)),
+        "setprocessshutdownparameters" => Ok(Some(handle_set_process_shutdown_parameters(ctx)?)),
         "setthreadaffinitymask" => Ok(Some(handle_set_thread_affinity_mask(ctx)?)),
         "comparefiletime" => Ok(Some(handle_compare_file_time(ctx)?)),
         "localfiletimetofiletime" => Ok(Some(handle_local_file_time_to_file_time(ctx)?)),
@@ -1022,6 +1049,7 @@ pub fn dispatch_kernel32_extra(
         "getdiskfreespacew" => Ok(Some(handle_get_disk_free_space_w(ctx)?)),
         "getlogicaldrivestringsw" => Ok(Some(handle_get_logical_drive_strings_w(ctx)?)),
         "setfileattributesw" => Ok(Some(handle_set_file_attributes_w(ctx)?)),
+        "setfileinformationbyhandle" => Ok(Some(handle_set_file_information_by_handle(ctx)?)),
         "setfiletime" => Ok(Some(handle_set_file_time(ctx)?)),
         "formatmessagea" => Ok(Some(handle_format_message_a(ctx)?)),
         "formatmessagew" => Ok(Some(handle_format_message_w(ctx)?)),
@@ -1071,6 +1099,11 @@ pub fn dispatch_kernel32_extra(
         "getvolumeinformationa" => Ok(Some(handle_get_volume_information_a(ctx)?)),
         "lockfile" => Ok(Some(handle_lock_file(ctx)?)),
         "unlockfile" => Ok(Some(handle_unlock_file(ctx)?)),
+        "lockfileex" => Ok(Some(handle_lock_file_ex(ctx)?)),
+        "unlockfileex" => Ok(Some(handle_unlock_file_ex(ctx)?)),
+        "getfinalpathnamebyhandlew" => Ok(Some(handle_get_final_path_name_by_handle_w(ctx)?)),
+        "replacefilew" => Ok(Some(handle_replace_file_w(ctx)?)),
+        "replacefilea" => Ok(Some(handle_replace_file_a(ctx)?)),
         "setfilevaliddata" => Ok(Some(handle_set_file_valid_data(ctx)?)),
         "getlongpathnamew" => Ok(Some(handle_get_long_path_name_w(ctx)?)),
         "getlongpathnamea" => Ok(Some(handle_get_long_path_name_a(ctx)?)),
@@ -1108,6 +1141,13 @@ pub fn dispatch_kernel32_extra(
         "findclosechangenotification" => Ok(Some(handle_find_close_change_notification(ctx)?)),
         "readdirectorychangesw" => Ok(Some(handle_read_directory_changes_w(ctx)?)),
         // CreateProcess + process-wait surface (child guest sessions).
+        // Process/thread attribute lists: the only consumer is
+        // `CreateProcessW`'s `STARTUPINFOEXW` (kernel32/proc_attributes.rs).
+        "initializeprocthreadattributelist" => {
+            Ok(Some(handle_initialize_proc_thread_attribute_list(ctx)?))
+        }
+        "updateprocthreadattribute" => Ok(Some(handle_update_proc_thread_attribute(ctx)?)),
+        "deleteprocthreadattributelist" => Ok(Some(handle_delete_proc_thread_attribute_list(ctx)?)),
         "createprocessw" => Ok(Some(handle_create_process_w(ctx)?)),
         "createprocessa" => Ok(Some(handle_create_process_a(ctx)?)),
         "getexitcodeprocess" => Ok(Some(handle_get_exit_code_process(ctx)?)),

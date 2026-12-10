@@ -1,11 +1,13 @@
 use super::{
     Context, DUPLICATE_CLOSE_SOURCE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DRIVE,
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, HandlerContext,
-    PATH_ARG_MAX, Result, WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, FAKE_STDERR_HANDLE,
+    FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, HandlerContext, PATH_ARG_MAX, Result,
+    WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir, low_u32,
     read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_wide_string_from_cpu,
     write_guest_u64, write_guest_utf16_units,
 };
 use crate::capability::LastErrorAccess;
+use crate::kernel32::ERROR_INVALID_FUNCTION;
 use crate::win64_args::arg;
 
 /// Handles `KERNEL32.dll!GetCurrentDirectoryW`.
@@ -217,6 +219,38 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
             drop(state.ipc().sections.remove(&source_handle));
         }
         engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
+        state.set_process_last_error(0);
+        return ctx.finish(1);
+    }
+
+    // Console std handles: libuv's `uv_tty_init` duplicates the std handle so
+    // it can own its copy independently. Returning the same fake handle works
+    // because `CloseHandle` is a no-op on std handles and console APIs match
+    // them by constant.
+    if matches!(
+        source_handle,
+        FAKE_STDIN_HANDLE | FAKE_STDOUT_HANDLE | FAKE_STDERR_HANDLE
+    ) {
+        if target_handle_va != 0 {
+            engine.mem_write(target_handle_va, &source_handle.to_le_bytes())?;
+        }
+        state.set_process_last_error(0);
+        return ctx.finish(1);
+    }
+
+    // Open file / directory handles: clone the `OpenFile` record under a fresh
+    // handle so closing one copy leaves the other valid.
+    if let Some(open_file) = state.file_io.open_files.get(&source_handle).cloned() {
+        let new_handle = state.file_io.next_file_handle.as_u64();
+        state.file_io.next_file_handle = crate::FileHandle::from(new_handle.wrapping_add(1));
+        state.file_io.open_files.insert(new_handle, open_file);
+        if close_source {
+            state.file_io.open_files.remove(&source_handle);
+            state.file_io.dir_scans.remove(&source_handle);
+        }
+        if target_handle_va != 0 {
+            engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
+        }
         state.set_process_last_error(0);
         return ctx.finish(1);
     }
@@ -702,6 +736,126 @@ pub(crate) fn resolve_full_windows_path(current_directory: &str, input_path: &st
     crate::vfs::resolve_full_windows_path(current_directory, input_path)
 }
 
+// ── GetFinalPathNameByHandleW ───────────────────────────────────────────────
+
+/// `VOLUME_NAME_GUID` (1) — `\\?\Volume{…}\…`.
+const VOLUME_NAME_GUID: u32 = 0x1;
+/// `VOLUME_NAME_NT` (2) — `\Device\HarddiskVolumeN\…`.
+const VOLUME_NAME_NT: u32 = 0x2;
+/// `VOLUME_NAME_NONE` (4) — the path with no volume at all.
+const VOLUME_NAME_NONE: u32 = 0x4;
+
+/// The NT device name WIE reports for a bottle volume.
+///
+/// The bottle has no real `\Device` namespace, and nothing in the VFS parses
+/// these back, so the numbering is fixed: `C:` is the bottle's system volume
+/// (drive 1) and any other letter is the `D:` bridge.
+fn nt_device_for_drive(drive: Option<char>) -> &'static str {
+    match drive {
+        Some('C') | None => r"\Device\HarddiskVolume1",
+        Some(_) => r"\Device\HarddiskVolume2",
+    }
+}
+
+/// A stable fake volume GUID per drive letter.
+///
+/// `GetFinalPathNameByHandleW` is the only source of a volume GUID in WIE (no
+/// `GetVolumeNameForVolumeMountPoint` companion), so the value only has to be
+/// well-formed and stable across calls: a guest that compares two results for
+/// the same file must see the same string.
+fn volume_guid_for_drive(drive: Option<char>) -> String {
+    let seed = drive.map_or(0x43, |letter| u32::from(letter as u16)) & 0xff;
+    format!(
+        "5c1f0000-0000-4000-8000-{:012x}",
+        0x1000_u64 + u64::from(seed)
+    )
+}
+
+/// Split `C:\dir\file` into its drive letter and the `\dir\file` remainder.
+fn split_guest_drive(guest_path: &str) -> (Option<char>, &str) {
+    let bytes = guest_path.as_bytes();
+    if bytes.len() >= 2
+        && bytes.get(1) == Some(&b':')
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+    {
+        let drive = bytes
+            .first()
+            .map(|byte| char::from(*byte).to_ascii_uppercase());
+        return (drive, guest_path.get(2..).unwrap_or(""));
+    }
+    (None, guest_path)
+}
+
+/// The `GetFinalPathNameByHandleW` string for one guest path and flag set.
+///
+/// The drive-relative remainder is preserved verbatim: WIE's VFS paths are
+/// already normalized (`..` collapsed, backslashes), so the only work left is
+/// choosing the volume prefix the caller asked for.
+#[must_use]
+pub(crate) fn final_path_for_handle(guest_path: &str, flags: u32) -> String {
+    let (drive, rest) = split_guest_drive(guest_path);
+    match flags & 0xF {
+        VOLUME_NAME_NONE => rest.to_string(),
+        VOLUME_NAME_NT => format!("{}{rest}", nt_device_for_drive(drive)),
+        VOLUME_NAME_GUID => format!(r"\\?\Volume{{{}}}{rest}", volume_guid_for_drive(drive)),
+        // `VOLUME_NAME_DOS` (0) and `FILE_NAME_NORMALIZED` (0) share the zero
+        // value, so the DOS form cannot be its own arm without a second,
+        // unreachable one: it is the fallthrough. `FILE_NAME_OPENED` (8) also
+        // lands here, because the VFS has no aliases to distinguish.
+        _ => match drive {
+            Some(letter) => format!(r"\\?\{letter}:{rest}"),
+            None => format!(r"\\?\{rest}"),
+        },
+    }
+}
+
+/// Handles `KERNEL32.dll!GetFinalPathNameByHandleW`.
+///
+/// The VFS already tracks the guest path behind every open handle, so this is a
+/// projection of that path into one of the four documented volume prefixes. The
+/// return-value contract is the one callers depend on: the length excluding the
+/// NUL on success, and the length *including* it when the buffer is too small —
+/// which is what makes `GetFinalPathNameByHandleW(h, NULL, 0, …)` a valid size
+/// query.
+pub fn handle_get_final_path_name_by_handle_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine.read_rcx()?;
+    let out_va = engine.read_rdx()?;
+    let out_chars = engine.read_r8()?;
+    let flags = low_u32(engine.read_r9()?, "GetFinalPathNameByHandleW flags")?;
+
+    let resolved =
+        super::find_open_file(state, handle).map(|file| (file.path.to_string(), file.null_device));
+    let Some((guest_path, null_device)) = resolved else {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    };
+    if null_device {
+        // A character device has no path in the file namespace; real Windows
+        // refuses the call rather than inventing one.
+        state.process.last_error = ERROR_INVALID_FUNCTION;
+        return ctx.finish(0);
+    }
+
+    let text = final_path_for_handle(&guest_path, flags);
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let needed = u64::try_from(units.len()).unwrap_or(0);
+    let capacity = out_chars & 0xffff_ffff;
+    if out_va == 0 || capacity < needed.saturating_add(1) {
+        state.process.last_error = 0;
+        return ctx.finish(needed.saturating_add(1));
+    }
+
+    let mut terminated = units;
+    terminated.push(0);
+    write_guest_utf16_units(engine, out_va, &terminated)?;
+    state.process.last_error = 0;
+    ctx.finish(needed)
+}
+
 #[cfg(test)]
 pub(crate) fn normalize_windows_path_components(path: &str) -> String {
     crate::vfs::normalize_windows_path_components(path)
@@ -756,6 +910,142 @@ mod path_resolve_tests {
         assert_eq!(
             normalize_windows_path_components(r"C:\App\.\sub\..\x.txt"),
             r"C:\App\x.txt"
+        );
+    }
+}
+
+/// `GetFinalPathNameByHandleW` projection tests: the four volume prefixes are
+/// pure string work, so they are checked without an engine.
+#[cfg(test)]
+mod final_path_tests {
+    use super::{VOLUME_NAME_GUID, VOLUME_NAME_NONE, VOLUME_NAME_NT, final_path_for_handle};
+
+    #[test]
+    fn dos_form_is_the_default() {
+        assert_eq!(
+            // 0 is `VOLUME_NAME_DOS | FILE_NAME_NORMALIZED`, the default.
+            final_path_for_handle(r"C:\Program Files\vscodium\a.txt", 0),
+            r"\\?\C:\Program Files\vscodium\a.txt"
+        );
+    }
+
+    #[test]
+    fn volume_none_drops_the_drive() {
+        assert_eq!(
+            final_path_for_handle(r"C:\Users\me\a.txt", VOLUME_NAME_NONE),
+            r"\Users\me\a.txt"
+        );
+    }
+
+    #[test]
+    fn volume_nt_names_the_bottle_device() {
+        assert_eq!(
+            final_path_for_handle(r"C:\Windows\a.dll", VOLUME_NAME_NT),
+            r"\Device\HarddiskVolume1\Windows\a.dll"
+        );
+        assert!(
+            final_path_for_handle(r"D:\archive\a.bin", VOLUME_NAME_NT)
+                .starts_with(r"\Device\HarddiskVolume2\"),
+            "the D: bridge is a different device"
+        );
+    }
+
+    /// The handler, against a real open handle: the size query, the too-small
+    /// refusal and the success return are the three behaviours callers branch
+    /// on, so all three are checked.
+    #[test]
+    fn handler_reports_the_dos_path_and_its_length() {
+        use crate::test_support::{test_engine, test_environment};
+        use crate::vfs::VolumeConfig;
+        use crate::{HandlerContext, WinApiState};
+        use wie_cpu::CpuEngine;
+
+        const STACK_TOP: u64 = 0x100_FF00;
+        const OUT_VA: u64 = 0x6000;
+        const OUT_CHARS: u64 = 0x80;
+
+        let root = std::env::temp_dir().join(format!("wie-finalpath-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("drive_c")).expect("create bottle");
+        std::fs::write(root.join("drive_c").join("a.txt"), b"x").expect("seed file");
+        let mut state: WinApiState = crate::state::tests::winapi_state_default_with_bump_heap();
+        state.file_io.bottle_root = Some(root.clone());
+        state.file_io.volumes = VolumeConfig {
+            bottle_root: Some(root.clone()),
+            drive_d_root: None,
+        };
+        let handle =
+            super::super::open_guest_path(&mut state, r"C:\a.txt").expect("open guest file");
+        let mut engine = test_engine();
+
+        // Size query: null buffer, and the answer includes the NUL.
+        engine.write_rcx(handle).ok();
+        engine.write_rdx(0).ok();
+        engine.write_r8(0).ok();
+        engine.write_r9(0).ok();
+        engine.write_rsp(STACK_TOP).ok();
+        let query = super::handle_get_final_path_name_by_handle_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetFinalPathNameByHandleW");
+        let expected = r"\\?\C:\a.txt";
+        let expected_chars = u64::try_from(expected.encode_utf16().count()).expect("length");
+        assert_eq!(query.return_value, expected_chars + 1);
+
+        // Too small: same answer, and nothing is written.
+        engine.write_rcx(handle).ok();
+        engine.write_rdx(OUT_VA).ok();
+        engine.write_r8(4).ok();
+        engine.write_r9(0).ok();
+        let short = super::handle_get_final_path_name_by_handle_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetFinalPathNameByHandleW");
+        assert_eq!(short.return_value, expected_chars + 1);
+
+        // Big enough: the length excludes the NUL, and the string is there.
+        engine.write_rcx(handle).ok();
+        engine.write_rdx(OUT_VA).ok();
+        engine.write_r8(OUT_CHARS).ok();
+        engine.write_r9(0).ok();
+        let ok = super::handle_get_final_path_name_by_handle_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetFinalPathNameByHandleW");
+        assert_eq!(ok.return_value, expected_chars);
+        assert_eq!(
+            super::super::read_guest_utf16_lossy(&mut engine, OUT_VA, 0x40).ok(),
+            Some(expected.to_string())
+        );
+
+        // A handle this process does not hold is ERROR_INVALID_HANDLE.
+        engine.write_rcx(0xDEAD).ok();
+        let invalid = super::handle_get_final_path_name_by_handle_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetFinalPathNameByHandleW");
+        assert_eq!(invalid.return_value, 0);
+        assert_eq!(state.process.last_error, 6);
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn volume_guid_is_stable_and_well_formed() {
+        let first = final_path_for_handle(r"C:\a.txt", VOLUME_NAME_GUID);
+        assert_eq!(
+            first,
+            final_path_for_handle(r"C:\b.txt", VOLUME_NAME_GUID).replace("b.txt", "a.txt")
+        );
+        assert!(
+            first.starts_with(r"\\?\Volume{5c1f0000-0000-4000-8000-"),
+            "got {first}"
         );
     }
 }
