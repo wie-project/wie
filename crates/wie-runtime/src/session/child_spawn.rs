@@ -74,9 +74,11 @@ pub(crate) fn spawn_child_process(
     } = request;
 
     // Snapshot the parent's volume roots while the state lock is held so the
-    // child sees the same C:\ / D:\ mapping, and its idle policy so the child
-    // waits where the parent waits.
-    let (bottle_root, drive_d_root, idle_policy) = {
+    // child sees the same C:\ / D:\ mapping, its idle policy so the child
+    // waits where the parent waits, and the PARENT's pid, which the
+    // child reports as `InheritedFromUniqueProcessId` and which a child of a
+    // child must state as the spawning session, not the root.
+    let (bottle_root, drive_d_root, idle_policy, parent_pid) = {
         let winapi_state = &mut *guard;
         (
             winapi_state.volumes().bottle_root.clone(),
@@ -90,14 +92,21 @@ pub(crate) fn spawn_child_process(
             // wait. Only a parent that itself runs under `ExitOnIdle` (the
             // trace paths and the regression tests) hands that policy down.
             winapi_state.window_state().message_queue_idle_policy,
+            winapi_state.process.process_id,
         )
     };
     drop(guard);
 
-    // The child's primary thread keeps the session-wide primary tid, so the
-    // reported `dwThreadId` is the same constant the parent's own primary uses.
-    let child_primary_tid = core.primary_tid();
+    // The pid is allocated first: everything else about the child's identity —
+    // its primary tid, its TEB, `GetCurrentProcessId` — derives from it, so the
+    // `dwProcessId` the parent writes into `PROCESS_INFORMATION` is the value
+    // the child's own `GetCurrentProcessId` will answer.
     let pid = core.with_locked(|_, winapi_state| winapi_state.scheduler().alloc_child_pid());
+    // The child's primary thread lives in the TID block this pid owns, so it is
+    // distinct from the parent's primary instead of the same constant reported
+    // twice: `GetCurrentThreadId` is a system-wide namespace, and a guest that
+    // keys per-thread tables on it would otherwise conflate the two processes.
+    let child_primary_tid = wie_winapi::port::session_primary_tid(pid);
     let (h_process, proc_obj) =
         core.with_locked(|_, winapi_state| winapi_state.scheduler().register_process(pid));
     let (h_thread, thread_obj) =
@@ -131,6 +140,8 @@ pub(crate) fn spawn_child_process(
                     bottle_root,
                     drive_d_root,
                     guest_args,
+                    process_id: Some(pid),
+                    parent_process_id: parent_pid,
                     // `bInheritHandles`: objects re-register under the parent's
                     // handle values, and `STARTF_USESTDHANDLES` redirects the
                     // child's stdin/stdout/stderr onto them.

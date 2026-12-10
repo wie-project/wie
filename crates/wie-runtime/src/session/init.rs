@@ -456,13 +456,19 @@ impl super::RuntimeSession {
         // process exit) and is installed on every engine: take it before the
         // state moves behind its mutex.
         let stop_signal = winapi_state.stop_signal();
+        // The identity the state was built with, read back rather than
+        // recomputed: `active.tid` is this session's primary thread whatever
+        // `SessionOptions` said (a child's is offset into its own TID block), and
+        // a bound-TID read would answer for whichever thread ran last.
+        let primary_tid = GuestTid(winapi_state.kernel.threads.active.tid);
         let config = ProcessConfig {
             soft_apis,
             environment,
             layout,
             stop_bitmap,
             stop_signal,
-            primary_tid: GuestTid::PRIMARY,
+            primary_tid,
+            process_id: winapi_state.process.process_id,
             static_dll_mains,
         };
         let shared_winapi = Arc::new(Mutex::new(winapi_state));
@@ -907,13 +913,22 @@ impl super::RuntimeSession {
         // `0x7b0`, so nothing else fits between.
         let fake_peb_va = layout.peb.base;
         let fake_pp_va = layout.peb.base.wrapping_add(0x900);
+        // This session's guest identity: the pid the parent allocated for it
+        // (or the root's), and the TID block that pid owns. Written into the
+        // TEB here and into the WinAPI state below, so `GetCurrentProcessId`
+        // (the handler and the in-guest stub), `TEB.ClientId`,
+        // `PROCESS_BASIC_INFORMATION` and `GetProcessId` cannot disagree.
+        let process_id = options
+            .process_id
+            .unwrap_or(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID);
+        let primary_thread_id = wie_winapi::port::session_primary_tid(process_id);
         let primary_teb = wie_cpu::PerThreadTeb::primary();
         let teb_init = wie_cpu::TebInit {
             stack_top,
             stack_limit,
             peb_va: fake_peb_va,
-            client_process_id: wie_cpu::guest_layout::FAKE_GUEST_PROCESS_ID,
-            client_thread_id: u64::from(wie_winapi::port::PRIMARY_THREAD_ID),
+            client_process_id: u64::from(process_id),
+            client_thread_id: u64::from(primary_thread_id),
         };
         primary_teb
             .init(&mut *engine, &teb_init)
@@ -1105,7 +1120,13 @@ impl super::RuntimeSession {
 
         let executable_file_bytes = pe_bytes.clone();
 
-        let mut winapi_state = default_winapi_state(&layout, executable_file_bytes, &process)?;
+        let mut winapi_state = default_winapi_state(
+            &layout,
+            executable_file_bytes,
+            &process,
+            process_id,
+            options.parent_process_id,
+        )?;
         // The state owns the process-wide stop request (the exit raises it); the
         // engines poll it to leave guest code at their interrupt checkpoint.
         engine.install_stop_signal(winapi_state.stop_signal());
@@ -1136,7 +1157,7 @@ impl super::RuntimeSession {
             let ctx = wie_cpu::ThreadContext::default();
             winapi_state
                 .scheduler()
-                .register_thread(wie_winapi::port::PRIMARY_THREAD_ID, ctx);
+                .register_thread(primary_thread_id, ctx);
         }
 
         // Register .pdata function table for C++ exception handling.

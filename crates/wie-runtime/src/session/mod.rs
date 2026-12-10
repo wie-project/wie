@@ -64,6 +64,15 @@ pub struct SessionOptions {
     /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError` from
     /// `STARTF_USESTDHANDLES` (`None` keeps the console).
     pub std_handles: Option<[u64; 3]>,
+    /// This process's guest pid (`None` = the root session's,
+    /// `ROOT_GUEST_PROCESS_ID`). A guest child passes the pid its parent
+    /// allocated for it, and every guest-visible identity — `GetCurrentProcessId`,
+    /// the TEB's `ClientId.UniqueProcess`, `PROCESS_BASIC_INFORMATION`,
+    /// `GetProcessId(GetCurrentProcess())` — derives from this one value.
+    pub process_id: Option<u32>,
+    /// Pid of the process that spawned this one (0 = the root session).
+    /// `PROCESS_BASIC_INFORMATION.InheritedFromUniqueProcessId` reports it.
+    pub parent_process_id: u32,
 }
 
 /// Default per-quantum API-stop budget for [`RuntimeSession::run_until_stop`]
@@ -577,6 +586,85 @@ fn unhandled_fault_headline(access: &wie_cpu::InvalidMemoryAccess) -> String {
     format!("unhandled {name} ({:#010x})", access.exception_code)
 }
 
+/// The VA-space calls that named the page a fault landed on, plus the most
+/// recent ones whatever page they named.
+///
+/// The page state says *what* the page is; this says how it got that way, which
+/// is the difference between a guest that released its own memory and this
+/// runtime refusing an access it handed out. A `decommit` or `release` naming
+/// the page is the guest's; a page that was never the subject of any record is
+/// nobody's allocation; a `commit` that returned 0 is a request this runtime
+/// refused while its caller believed it had succeeded.
+#[cold]
+fn fault_va_history(addr: u64) -> String {
+    const PAGE: u64 = 0x1000;
+    let page = addr & !(PAGE - 1);
+    let describe = |page: u64| {
+        let names: Vec<String> = wie_cpu::va_records_for_page(page, 6)
+            .into_iter()
+            .map(wie_cpu::VaEvent::describe)
+            .collect();
+        if names.is_empty() {
+            String::from("none")
+        } else {
+            names.join(" <- ")
+        }
+    };
+    let recent: Vec<String> = wie_cpu::va_history_recent(6)
+        .into_iter()
+        .map(wie_cpu::VaEvent::describe)
+        .collect();
+    // The page above the fault is the one a fault at an allocation's *start*
+    // lands beside, and comparing the two is what tells a boundary the guest
+    // committed from one this runtime left behind.
+    format!(
+        "va ops on {page:#x}: {}\n  va ops on {:#x}: {}\n  va ops last: {}",
+        describe(page),
+        page.saturating_add(PAGE),
+        describe(page.saturating_add(PAGE)),
+        recent.join(" <- ")
+    )
+}
+
+/// What `GuestMemory` says about the page a fault landed on, and about the
+/// pages either side of it.
+///
+/// The fault address alone does not say which of four things happened: the
+/// guest freed the page and kept using it (`Free`), it reserved and never
+/// committed it (`Reserved`), it protected the access away (`Committed` with a
+/// `PAGE_*` that denies the access kind), or WIE never handed the address out.
+/// Only the last is WIE's bug; the others name the handler that returned the
+/// pointer, so the report has to carry the state rather than leave the reader
+/// guessing from the address alone.
+///
+/// The neighbours are what make a *boundary* legible: a fault on the first page
+/// past a committed run reads as one allocation whose size the guest and WIE
+/// disagree about, and the two probes are what say which side of the run it is.
+#[cold]
+fn fault_page(engine: &mut dyn wie_cpu::CpuEngine, addr: u64) -> String {
+    const PAGE: u64 = 0x1000;
+    let describe = |at: u64| {
+        let page = at & !(PAGE - 1);
+        let info = engine.virtual_query(page);
+        let state = match info.state {
+            wie_cpu::MEM_COMMIT => "commit",
+            wie_cpu::MEM_RESERVE => "reserve",
+            _ => "free",
+        };
+        format!(
+            "{page:#x}={state} protect={:#x} alloc={:#x} span={:#x} run={:#x}",
+            info.protect, info.allocation_base, info.region_size, info.base_address
+        )
+    };
+    format!(
+        "page {} | -{PAGE:#x} {} | +{PAGE:#x} {} | gen={}",
+        describe(addr),
+        describe(addr.saturating_sub(PAGE)),
+        describe(addr.saturating_add(PAGE)),
+        engine.mem_generation()
+    )
+}
+
 /// Transient `[FAULT]` capture: one tagged line with faulting guest RIP
 /// (resolved to module+offset), faulting address, access kind, and the raw
 /// instruction bytes at RIP for offline disassembly.
@@ -667,8 +755,19 @@ pub(crate) fn fault_capture(
     // address rarely names its cause; the handler that answered wrongly a few
     // stops earlier does, and nothing else in the report records it.
     let recent = crate::api_ring::snapshot(soft_apis);
+    // What the memory model says about the page, not what the access was: see
+    // [`fault_page`]. Only a data access has an address worth asking about.
+    let page = if access.access_type == 16 {
+        String::from("page (fetch)")
+    } else {
+        format!(
+            "{}\n  {}",
+            fault_page(engine, access.address),
+            fault_va_history(access.address)
+        )
+    };
     let msg = format!(
-        "[FAULT] tid={tid:#x} exc={:#x} rip={rip:#x} ({module}) fault_addr={:#x} access={access_kind} size={} insn=[{}] {}\n  backtrace:\n    {}\n  last APIs ({}): {}\n  stack:{stack}",
+        "[FAULT] tid={tid:#x} exc={:#x} rip={rip:#x} ({module}) fault_addr={:#x} access={access_kind} size={} insn=[{}] {}\n  {page}\n  backtrace:\n    {}\n  last APIs ({}): {}\n  stack:{stack}",
         access.exception_code,
         access.address,
         access.size,
@@ -782,9 +881,14 @@ mod tests {
             current_directory: r"C:\App".to_owned(),
             command_line: "top-levels.exe".to_owned(),
         };
-        let mut winapi_state =
-            crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-                .expect("winapi state");
+        let mut winapi_state = crate::memory::default_winapi_state(
+            &DEFAULT_LAYOUT,
+            Arc::new(Vec::new()),
+            &process,
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            0,
+        )
+        .expect("winapi state");
         winapi_state.window_state().windows = windows;
         let present_channel = winapi_state.present().channel_arc();
         GuestHandle {
@@ -887,9 +991,14 @@ mod tests {
             current_directory: r"C:\Program Files\DoomRetro".to_owned(),
             command_line: "doomretro.exe".to_owned(),
         };
-        let mut state =
-            crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-                .expect("winapi state");
+        let mut state = crate::memory::default_winapi_state(
+            &DEFAULT_LAYOUT,
+            Arc::new(Vec::new()),
+            &process,
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            0,
+        )
+        .expect("winapi state");
 
         // SDL_CreateWindow's main window: parentless and visible, 320×200.
         let hwnd: u64 = 0x6610_0101;
