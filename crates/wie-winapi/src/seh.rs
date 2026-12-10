@@ -94,6 +94,9 @@ pub struct SehPending {
     /// After an Itanium cleanup landing pad, guest calls `_Unwind_Resume` /
     /// `RtlUnwindEx` — continue with the next pending step.
     pub expect_cleanup_resume: bool,
+    /// A Wine TEB handler (see [`TebSearchState`]) is mid-call; `steps` is
+    /// empty and [`continue_pending`] resumes the chain search instead.
+    pub teb_handler_return: Option<TebSearchState>,
 }
 
 /// The first handle `AddVectoredExceptionHandler` issues.
@@ -313,9 +316,9 @@ pub fn dispatch_exception_with_payload(
         .map_err(|e| anyhow::anyhow!("RaiseException: failed to read return address: {e}"))?;
     let throw_rip = u64::from_le_bytes(ra_buf);
     let throw_rsp = rsp.saturating_add(8);
+    let throw = read_raise_throw(engine, throw_rip)?;
 
-    let (handler, steps) = search_and_plan(engine, state, &tctx, throw_rip, throw_rsp, payload)?;
-    begin_or_finish(engine, state, &handler, steps, payload)
+    dispatch_through_teb_frames(engine, state, tctx, throw, throw_rsp, payload)
 }
 
 /// Dispatch a hardware fault (access violation, divide-by-zero) through the
@@ -367,8 +370,14 @@ pub fn dispatch_hardware_fault(
     // The __except filter is matched by `adjectives & 8 != 0` (frame handler).
     let payload = ThrowPayload::default();
 
-    let (handler, steps) = search_and_plan(engine, state, &tctx, throw_rip, throw_rsp, payload)?;
-    begin_or_finish(engine, state, &handler, steps, payload)
+    let throw = TebThrow {
+        code: exception_code,
+        flags: 0,
+        address: throw_rip,
+        parameter_count: 2,
+        parameters: exception_parameters(&[0, fault_address]),
+    };
+    dispatch_through_teb_frames(engine, state, tctx, throw, throw_rsp, payload)
 }
 
 /// Continue a pending SEH sequence after a guest UnwindMap action or catch funclet returns.
@@ -382,6 +391,10 @@ pub fn continue_pending(
         .seh_pending
         .remove(&tid)
         .ok_or_else(|| anyhow::anyhow!("SEH continue trampoline with no pending work"))?;
+
+    if let Some(teb) = pending.teb_handler_return.take() {
+        return resume_teb_handler(engine, state, teb);
+    }
 
     if pending.expect_catch_return {
         // MSVC catch funclet returned: RAX = continuation IP inside the catching function.
@@ -447,6 +460,15 @@ pub fn forced_unwind_to(
     target_frame_rsp: Option<u64>,
     return_value: u64,
 ) -> Result<WinApiHandlerResult> {
+    // Wine's `__wine_rtl_unwind` unwinds its own TEB frame, not a native one:
+    // the target is a member of the thread's `EXCEPTION_REGISTRATION_RECORD`
+    // chain, so pop the chain to it and resume at the target IP instead of
+    // walking `.pdata` (which knows nothing about that frame).
+    if let Some(target) = target_frame_rsp
+        && teb_frame_is_registered(engine, target)
+    {
+        return unwind_to_teb_frame(engine, state, target, target_ip, return_value);
+    }
     if has_cleanup_resume(state) {
         return continue_pending(engine, state);
     }
@@ -519,14 +541,20 @@ struct HandlerFound {
     switch_value: Option<u64>,
 }
 
-fn search_and_plan(
+/// Pass 1: walk the native frames and plan pass 2.
+///
+/// `Ok(None)` is "no native frame claims it", which is *not* the end of the
+/// search on Windows: a Wine TEB frame may still be waiting above the throw
+/// (see [`dispatch_through_teb_frames`]). Only the fall-through
+/// ([`finish_native`]) turns it into the unhandled-exception error.
+fn search_and_plan_opt(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &WinApiState,
     tctx: &ThreadContext,
     throw_rip: u64,
     throw_rsp: u64,
     payload: ThrowPayload,
-) -> Result<(HandlerFound, Vec<SehStep>)> {
+) -> Result<Option<(HandlerFound, Vec<SehStep>)>> {
     let mut read = |va: u64, scratch: &mut [u8]| {
         engine
             .mem_read(va, scratch)
@@ -596,7 +624,7 @@ fn search_and_plan(
                 image_base: unwound.image_base,
                 switch_value: resolved.switch_value,
             };
-            return Ok((handler, action_steps));
+            return Ok(Some((handler, action_steps)));
         }
 
         // Intermediate frame: MSVC UnwindMap actions and/or Mingw cleanup pads.
@@ -666,17 +694,7 @@ fn search_and_plan(
             break;
         }
     }
-    tracing::warn!(
-        throw_rip,
-        frames = MAX_FRAMES,
-        object_va = payload.exception_object,
-        gcc = payload.gcc_throw,
-        "seh: no handler found"
-    );
-    Err(anyhow::Error::new(NoHandlerFound {
-        throw_rip,
-        exception_object: payload.exception_object,
-    }))
+    Ok(None)
 }
 
 /// The search pass walked every frame and none takes the exception: Windows'
@@ -745,6 +763,7 @@ fn begin_or_finish(
             steps: action_steps,
             expect_catch_return: false,
             expect_cleanup_resume: false,
+            teb_handler_return: None,
         },
     );
     run_next_step(engine, state)
@@ -1255,4 +1274,661 @@ fn resolve_landing_pad(
     }
 
     None
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Wine TEB frame chain (`winecrt0`'s `__TRY` / `__EXCEPT`)
+// ═══════════════════════════════════════════════════════════════════════
+//
+// Wine's C runtime does not use compiler SEH on x86-64. `__TRY` pushes an
+// `EXCEPTION_REGISTRATION_RECORD` onto `NtCurrentTeb()->Tib.ExceptionList`
+// (TEB offset 0, reached as `gs:[0]`) and registers
+// `__wine_exception_handler` as that frame's handler. No native unwinder walks
+// that list; Wine's own `RtlDispatchException` does, as its "call wine handlers
+// registered in the tib list" hack, and `RtlUnwindEx` pops those frames before
+// resuming at `TargetIp`.
+//
+// So an exception raised inside a Wine DLL's `__TRY` — VSCodium's
+// `CoCreateInstance` → combase → rpcrt4 `RpcRaiseException(0x6BA)` — is
+// invisible to a dispatcher that only knows host-planned steps: the native walk
+// finds no handler and the process dies. These frames are the missing half.
+
+/// Offset of `NT_TIB.ExceptionList` from the GS base — the head of the
+/// thread's frame chain, read as `gs:[0]`.
+const TEB_EXCEPTION_LIST_OFFSET: u64 = 0x00;
+/// Records walked before the chain is treated as corrupt.
+const MAX_TEB_FRAMES: usize = 64;
+/// `sizeof(EXCEPTION_REGISTRATION_RECORD)`: `{ Prev: u64, Handler: u64 }`.
+const TEB_RECORD_BYTES: usize = 16;
+/// Distance from the dispatcher-context slot down to the call's
+/// return-address slot: the 32-byte shadow space the handler may spill into,
+/// its own 8-byte return slot, and 8 bytes of slack so the slot can still land
+/// on `Rsp % 16 == 8`.
+const TEB_CALL_GAP: u64 = 0x30;
+
+/// `EXCEPTION_MAXIMUM_PARAMETERS`, the length of
+/// `EXCEPTION_RECORD.ExceptionInformation`.
+const MAX_EXCEPTION_PARAMETERS: usize = 15;
+/// `sizeof(EXCEPTION_RECORD)` on AMD64 (`0x98`).
+const EXCEPTION_RECORD_SIZE: usize = 0x98;
+/// `EXCEPTION_RECORD.ExceptionInformation[0]`.
+const EXCEPTION_RECORD_INFORMATION: usize = 0x20;
+
+/// `ExceptionContinueExecution` — `__wine_exception_handler`'s return for a
+/// `CONTINUE_EXECUTION` filter verdict (the guest was resumed).
+const EXCEPTION_CONTINUE_EXECUTION: u64 = 0;
+/// `ExceptionContinueSearch` — the handler declined the exception.
+const EXCEPTION_CONTINUE_SEARCH: u64 = 1;
+
+// `_CONTEXT` (AMD64) offsets, read off `winnt.h`'s
+// `struct DECLSPEC_ALIGN(16) _CONTEXT` and checked by compiling static
+// assertions against mingw-w64's copy (the whole struct is 0x4D0 bytes).
+/// `sizeof(CONTEXT)` on AMD64.
+const CONTEXT_SIZE: usize = 0x4D0;
+/// `ContextFlags`.
+const CONTEXT_FLAGS: usize = 0x30;
+/// `MxCsr`.
+const CONTEXT_MXCSR: usize = 0x34;
+/// `EFlags`.
+const CONTEXT_EFLAGS: usize = 0x44;
+/// `Rax`, then `Rcx Rdx Rbx Rsp Rbp Rsi Rdi R8..R15` 8 bytes apart — the order
+/// of [`ThreadContext::gpr`].
+const CONTEXT_GPRS: usize = 0x78;
+/// The `Rsp` member's own offset (a GPR slot, named for the resume path).
+const CONTEXT_RSP: usize = CONTEXT_GPRS + 4 * 8;
+/// `Rip`.
+const CONTEXT_RIP: usize = 0xF8;
+/// `Xmm0..Xmm15`, inside the `FltSave` arm that starts at `0x100`.
+const CONTEXT_XMMS: usize = 0x1A0;
+/// `CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT`
+/// — what `winnt.h` calls `CONTEXT_FULL`, and what ntdll hands a dispatcher.
+///
+/// `0x0010_001F` is `CONTEXT_ALL`, which also asks for the segment and debug
+/// register groups; this CONTEXT leaves those zero, so it must not claim them.
+const CONTEXT_FULL: u32 = 0x0010_000B;
+
+/// Distance from the throw's `Rsp` down to the helper structures.
+///
+/// Clears the 32-byte shadow space a callee may write into at `[rsp+8]` and the
+/// 32-byte red zone a leaf function may use below `rsp`, so a structure never
+/// lands in memory a live frame still owns.
+const TEB_SCRATCH_GAP: u64 = 0x800;
+
+/// One `EXCEPTION_REGISTRATION_RECORD` on the thread's TEB chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TebFrame {
+    /// Address of the record — the pointer `__wine_exception_handler` receives
+    /// as its `frame` argument.
+    pub frame: u64,
+    /// Address of the frame's handler (`__wine_exception_handler`).
+    pub handler: u64,
+}
+
+/// The raise as a guest handler sees it in its `EXCEPTION_RECORD`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TebThrow {
+    /// `ExceptionCode`.
+    pub code: u32,
+    /// `ExceptionFlags`.
+    pub flags: u32,
+    /// `ExceptionAddress` — the instruction that raised.
+    pub address: u64,
+    /// `NumberParameters` (`<= 15`).
+    pub parameter_count: u32,
+    /// `ExceptionInformation`.
+    pub parameters: [u64; MAX_EXCEPTION_PARAMETERS],
+}
+
+/// A Wine TEB-handler call in flight, resumable from [`continue_pending`].
+///
+/// The native search is deliberately **not** saved: it only reads the
+/// registered `.pdata` tables, so re-running it on fall-through produces the
+/// same plan without carrying `MsvcCatch` and `UnwindContext` through the
+/// pending state.
+#[derive(Debug, Clone)]
+pub struct TebSearchState {
+    /// Frames still to try, innermost first.
+    pub remaining: Vec<TebFrame>,
+    /// Guest VA of the `CONTEXT` the handlers read and may edit.
+    pub context_va: u64,
+    /// The raise, so every frame in the chain sees the same record.
+    pub throw: TebThrow,
+    /// Thread context at the throw site (`Rip` is the throw site, `Rsp` the
+    /// throw's stack pointer).
+    pub throw_ctx: ThreadContext,
+    /// Throw `Rsp` — the floor a candidate frame must be above, and the anchor
+    /// the helper structures are rebuilt under for each call.
+    pub throw_rsp: u64,
+    /// The C++ payload, one of the native search's inputs.
+    pub payload: ThrowPayload,
+}
+
+/// `bytes` sized for address arithmetic (guest buffers are indexed with `usize`).
+fn span(bytes: usize) -> u64 {
+    u64::try_from(bytes).unwrap_or(0)
+}
+
+/// Little-endian `u64` at `offset`, or `None` when the window does not fit.
+fn le_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_le_bytes(<[u8; 8]>::try_from(slice).ok()?))
+}
+
+/// Little-endian `u32` at `offset`, or `None` when the window does not fit.
+fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes(<[u8; 4]>::try_from(slice).ok()?))
+}
+
+/// Copy `src` into `dst` at `offset`, ignoring a window that does not fit.
+fn copy_into(dst: &mut [u8], offset: usize, src: &[u8]) {
+    if let Some(slot) = dst.get_mut(offset..offset.saturating_add(src.len())) {
+        slot.copy_from_slice(src);
+    }
+}
+
+/// A raise's `EXCEPTION_INFORMATION` table, zero-padded at the end.
+fn exception_parameters(values: &[u64]) -> [u64; MAX_EXCEPTION_PARAMETERS] {
+    let mut table = [0_u64; MAX_EXCEPTION_PARAMETERS];
+    for (slot, value) in table.iter_mut().zip(values) {
+        *slot = *value;
+    }
+    table
+}
+
+/// A chain link that ends the walk: `0` is Wine's, and Windows accepts the
+/// `-1` / `0xFFFFFFFF` sentinels some runtimes put there.
+fn teb_chain_end(link: u64) -> bool {
+    link == 0 || link == u64::MAX || link == u64::from(u32::MAX)
+}
+
+/// The thread's `EXCEPTION_REGISTRATION_RECORD` chain, innermost first.
+///
+/// Best effort by design: a process that never registered a frame (every
+/// non-Wine binary, and the unit fixtures) has an unmapped or zero TEB slot,
+/// which means "no frames" rather than a dispatch failure. The walk stops at a
+/// sentinel link, an unreadable record, or after [`MAX_TEB_FRAMES`].
+fn teb_frames(engine: &mut dyn wie_cpu::CpuEngine) -> Vec<TebFrame> {
+    let head_va = engine.gs_base().saturating_add(TEB_EXCEPTION_LIST_OFFSET);
+    let mut head_bytes = [0_u8; 8];
+    if engine.mem_read(head_va, &mut head_bytes).is_err() {
+        return Vec::new();
+    }
+    let Some(mut link) = le_u64(&head_bytes, 0) else {
+        return Vec::new();
+    };
+
+    let mut frames = Vec::new();
+    for _ in 0..MAX_TEB_FRAMES {
+        if teb_chain_end(link) {
+            break;
+        }
+        let mut raw = [0_u8; TEB_RECORD_BYTES];
+        if engine.mem_read(link, &mut raw).is_err() {
+            break;
+        }
+        let (Some(prev), Some(handler)) = (le_u64(&raw, 0), le_u64(&raw, 8)) else {
+            break;
+        };
+        frames.push(TebFrame {
+            frame: link,
+            handler,
+        });
+        link = prev;
+    }
+    frames
+}
+
+/// True when `frame` is a member of the thread's TEB chain.
+fn teb_frame_is_registered(engine: &mut dyn wie_cpu::CpuEngine, frame: u64) -> bool {
+    teb_frames(engine)
+        .iter()
+        .any(|candidate| candidate.frame == frame)
+}
+
+/// The `EXCEPTION_RECORD` contents the raise was made with.
+///
+/// `RCX` is either `dwExceptionCode` (`<= u32::MAX`) or, for the internal throw
+/// stubs in this crate (`__cxa_throw`, the C++ translator), an
+/// `EXCEPTION_RECORD *` whose code is at `*RCX` — the same either/or
+/// [`read_raise_exception_payload`] resolves with a canonical-VA heuristic.
+/// Here the test is exact: every record lives above 4 GiB, no exception code
+/// does.
+fn read_raise_throw(engine: &mut dyn wie_cpu::CpuEngine, address: u64) -> Result<TebThrow> {
+    let rcx = engine.read_rcx()?;
+    let rdx = engine.read_rdx()?;
+    let r8 = engine.read_r8()?;
+    let r9 = engine.read_r9()?;
+
+    if rcx > u64::from(u32::MAX) {
+        let mut raw = vec![0_u8; EXCEPTION_RECORD_SIZE];
+        // A record the guest built for an internal throw: keep its code, flags
+        // and parameters. A record that cannot be read is not fatal — the
+        // dispatch only needs *something* self-consistent.
+        if engine.mem_read(rcx, &mut raw).is_ok() {
+            let limit = u32::try_from(MAX_EXCEPTION_PARAMETERS).unwrap_or(0);
+            let count = le_u32(&raw, 0x18).unwrap_or(0).min(limit);
+            let mut parameters = [0_u64; MAX_EXCEPTION_PARAMETERS];
+            for (index, slot) in parameters.iter_mut().enumerate() {
+                if u32::try_from(index).unwrap_or(0) >= count {
+                    break;
+                }
+                let offset = EXCEPTION_RECORD_INFORMATION.saturating_add(index.saturating_mul(8));
+                *slot = le_u64(&raw, offset).unwrap_or(0);
+            }
+            return Ok(TebThrow {
+                code: le_u32(&raw, 0).unwrap_or(0),
+                flags: le_u32(&raw, 4).unwrap_or(0),
+                address: le_u64(&raw, 0x10).unwrap_or(address),
+                parameter_count: count,
+                parameters,
+            });
+        }
+        return Ok(TebThrow {
+            address,
+            ..TebThrow::default()
+        });
+    }
+
+    let limit = u64::try_from(MAX_EXCEPTION_PARAMETERS).unwrap_or(0);
+    let mut parameters = [0_u64; MAX_EXCEPTION_PARAMETERS];
+    for (index, slot) in parameters.iter_mut().enumerate() {
+        if u64::try_from(index).unwrap_or(u64::MAX) >= r8.min(limit) {
+            break;
+        }
+        *slot = read_arg_slot(engine, r9, u64::try_from(index).unwrap_or(0)).unwrap_or(0);
+    }
+    Ok(TebThrow {
+        code: u32::try_from(rcx & 0xffff_ffff).unwrap_or(0),
+        flags: u32::try_from(rdx & 0xffff_ffff).unwrap_or(0),
+        address,
+        parameter_count: u32::try_from(r8.min(limit)).unwrap_or(0),
+        parameters,
+    })
+}
+
+/// Search the native frames, then hand the exception to the Wine TEB frames
+/// the search did not claim.
+///
+/// A TEB frame is an *outer* frame: its record sits above the throw's stack
+/// pointer. Wine calls such a frame as it walks past the stack position the
+/// frame occupies, so the frames below the native handler's `Rsp` go first, in
+/// chain order (innermost first). Only when every one of them returns
+/// `ExceptionContinueSearch` does the native plan — or the unhandled-exception
+/// error — get its turn.
+fn dispatch_through_teb_frames(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    tctx: ThreadContext,
+    throw: TebThrow,
+    throw_rsp: u64,
+    payload: ThrowPayload,
+) -> Result<WinApiHandlerResult> {
+    let tid = state.kernel.threads.current_tid();
+    if state
+        .kernel
+        .seh_pending
+        .get(&tid)
+        .is_some_and(|pending| pending.teb_handler_return.is_some())
+    {
+        // A TEB handler raised with our call still in flight. The continue
+        // trampoline reads one `RAX` for one call, so a nested search would
+        // make one verdict stand for two handlers. Refuse instead of guessing
+        // which call the guest returns into.
+        return Err(anyhow::anyhow!(
+            "seh: exception raised inside a Wine TEB handler \
+             (nested raises during a TEB handler call are not supported)"
+        ));
+    }
+
+    let native = search_and_plan_opt(engine, state, &tctx, throw.address, throw_rsp, payload)?;
+    // `catch_ctx.rsp` is the frame that owns the native handler: a TEB frame at
+    // or below it belongs to a frame the handler's own unwind will handle.
+    let bound = native.as_ref().map(|(handler, _)| handler.catch_ctx.rsp);
+    let remaining: Vec<TebFrame> = teb_frames(engine)
+        .into_iter()
+        .filter(|candidate| {
+            candidate.frame > throw_rsp && bound.is_none_or(|b| candidate.frame < b)
+        })
+        .collect();
+    if remaining.is_empty() {
+        return finish_native(engine, state, native, payload, throw.address);
+    }
+    tracing::debug!(
+        frames = remaining.len(),
+        code = format_args!("{:#x}", throw.code),
+        "seh: wine TEB frames own this exception"
+    );
+    call_next_teb_handler(
+        engine,
+        state,
+        TebSearchState {
+            remaining,
+            // Filled in by the first call: the layout is anchored on the throw.
+            context_va: 0,
+            throw,
+            throw_ctx: tctx,
+            throw_rsp,
+            payload,
+        },
+    )
+}
+
+/// Call the next Wine TEB frame's handler, or fall through to the native plan
+/// when the chain is exhausted.
+fn call_next_teb_handler(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    mut teb: TebSearchState,
+) -> Result<WinApiHandlerResult> {
+    let Some(frame) = teb.remaining.first().copied() else {
+        let native = search_and_plan_opt(
+            engine,
+            state,
+            &teb.throw_ctx,
+            teb.throw.address,
+            teb.throw_rsp,
+            teb.payload,
+        )?;
+        return finish_native(engine, state, native, teb.payload, teb.throw.address);
+    };
+    teb.remaining.remove(0);
+
+    let (record_va, context_va, dispatcher_va) = build_teb_handler_arguments(engine, &teb)?;
+    teb.context_va = context_va;
+    tracing::debug!(
+        frame = format_args!("{:#x}", frame.frame),
+        handler = format_args!("{:#x}", frame.handler),
+        code = format_args!("{:#x}", teb.throw.code),
+        flags = format_args!("{:#x}", teb.throw.flags),
+        "seh: wine TEB handler call"
+    );
+
+    let tid = state.kernel.threads.current_tid();
+    state.kernel.seh_pending.insert(
+        tid,
+        SehPending {
+            steps: Vec::new(),
+            expect_catch_return: false,
+            expect_cleanup_resume: false,
+            teb_handler_return: Some(teb),
+        },
+    );
+    setup_teb_handler_call(engine, frame, record_va, context_va, dispatcher_va)?;
+    Ok(WinApiHandlerResult {
+        return_address: frame.handler,
+        return_value: 0,
+    })
+}
+
+/// A frame took the exception: run the planned steps, or report it unhandled.
+fn finish_native(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    native: Option<(HandlerFound, Vec<SehStep>)>,
+    payload: ThrowPayload,
+    throw_rip: u64,
+) -> Result<WinApiHandlerResult> {
+    let Some((handler, steps)) = native else {
+        tracing::warn!(
+            throw_rip,
+            object_va = payload.exception_object,
+            gcc = payload.gcc_throw,
+            "seh: no handler found"
+        );
+        return Err(anyhow::Error::new(NoHandlerFound {
+            throw_rip,
+            exception_object: payload.exception_object,
+        }));
+    };
+    begin_or_finish(engine, state, &handler, steps, payload)
+}
+
+/// Lay out and write the structures a Wine TEB handler takes, below the throw.
+///
+/// Returns `(EXCEPTION_RECORD, CONTEXT, dispatcher-context slot)`.
+fn build_teb_handler_arguments(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    teb: &TebSearchState,
+) -> Result<(u64, u64, u64)> {
+    let context_va = teb.throw_rsp.saturating_sub(TEB_SCRATCH_GAP) & !0xf;
+    let record_va = context_va.saturating_sub(span(EXCEPTION_RECORD_SIZE));
+    let dispatcher_va = record_va.saturating_sub(8);
+
+    write_exception_record(engine, record_va, &teb.throw)?;
+    write_context(
+        engine,
+        context_va,
+        &teb.throw_ctx,
+        &teb.throw,
+        teb.throw_rsp,
+    )?;
+    engine
+        .mem_write(dispatcher_va, &0_u64.to_le_bytes())
+        .map_err(|e| anyhow::anyhow!("seh TEB dispatcher slot write at {dispatcher_va:#x}: {e}"))?;
+    Ok((record_va, context_va, dispatcher_va))
+}
+
+/// Write the `EXCEPTION_RECORD` a handler's filter inspects.
+fn write_exception_record(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    va: u64,
+    throw: &TebThrow,
+) -> Result<()> {
+    let mut raw = vec![0_u8; EXCEPTION_RECORD_SIZE];
+    let limit = u32::try_from(MAX_EXCEPTION_PARAMETERS).unwrap_or(0);
+    let count = throw.parameter_count.min(limit);
+    copy_into(&mut raw, 0, &throw.code.to_le_bytes());
+    copy_into(&mut raw, 4, &throw.flags.to_le_bytes());
+    copy_into(&mut raw, 0x10, &throw.address.to_le_bytes());
+    copy_into(&mut raw, 0x18, &count.to_le_bytes());
+    for (index, value) in throw
+        .parameters
+        .iter()
+        .take(usize::try_from(count).unwrap_or(0))
+        .enumerate()
+    {
+        let offset = EXCEPTION_RECORD_INFORMATION.saturating_add(index.saturating_mul(8));
+        copy_into(&mut raw, offset, &value.to_le_bytes());
+    }
+    engine
+        .mem_write(va, &raw)
+        .map_err(|e| anyhow::anyhow!("seh TEB EXCEPTION_RECORD write at {va:#x}: {e}"))
+}
+
+/// Write the `CONTEXT` a handler reads the faulting state from and may edit.
+///
+/// Segment registers stay zero: they are not part of [`ThreadContext`], and a
+/// handler that only follows the frame pointer never reads them.
+fn write_context(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    va: u64,
+    throw_ctx: &ThreadContext,
+    throw: &TebThrow,
+    throw_rsp: u64,
+) -> Result<()> {
+    let mut raw = vec![0_u8; CONTEXT_SIZE];
+    copy_into(&mut raw, CONTEXT_FLAGS, &CONTEXT_FULL.to_le_bytes());
+    copy_into(&mut raw, CONTEXT_MXCSR, &throw_ctx.mxcsr.to_le_bytes());
+    let eflags = u32::try_from(u64::from(throw_ctx.rflags) & 0xffff_ffff).unwrap_or(0);
+    copy_into(&mut raw, CONTEXT_EFLAGS, &eflags.to_le_bytes());
+    for (index, value) in throw_ctx.gpr.iter().enumerate() {
+        copy_into(
+            &mut raw,
+            CONTEXT_GPRS + index.saturating_mul(8),
+            &value.to_le_bytes(),
+        );
+    }
+    copy_into(&mut raw, CONTEXT_RSP, &throw_rsp.to_le_bytes());
+    copy_into(&mut raw, CONTEXT_RIP, &throw.address.to_le_bytes());
+    for (index, value) in throw_ctx.xmm.iter().enumerate() {
+        copy_into(
+            &mut raw,
+            CONTEXT_XMMS + index.saturating_mul(16),
+            &value.to_le_bytes(),
+        );
+    }
+    engine
+        .mem_write(va, &raw)
+        .map_err(|e| anyhow::anyhow!("seh TEB CONTEXT write at {va:#x}: {e}"))
+}
+
+/// The thread's `Rsp` as the throw recorded it.
+fn throw_ctx_rsp(throw_ctx: &ThreadContext) -> u64 {
+    throw_ctx.gpr.get(4).copied().unwrap_or(0)
+}
+
+/// Read back a `CONTEXT` the handler may have edited, over the live registers.
+fn read_edited_context(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Result<ThreadContext> {
+    let mut ctx = engine.snapshot_thread_context();
+    let mut raw = vec![0_u8; CONTEXT_SIZE];
+    engine
+        .mem_read(va, &mut raw)
+        .map_err(|e| anyhow::anyhow!("seh TEB CONTEXT read at {va:#x}: {e}"))?;
+    for (index, slot) in ctx.gpr.iter_mut().enumerate() {
+        if let Some(value) = le_u64(&raw, CONTEXT_GPRS + index.saturating_mul(8)) {
+            *slot = value;
+        }
+    }
+    if let Some(rip) = le_u64(&raw, CONTEXT_RIP) {
+        ctx.rip = rip;
+    }
+    if let Some(mxcsr) = le_u32(&raw, CONTEXT_MXCSR) {
+        ctx.mxcsr = mxcsr;
+    }
+    if let Some(eflags) = le_u32(&raw, CONTEXT_EFLAGS) {
+        ctx.rflags = wie_cpu::Rflags::from(u64::from(eflags));
+    }
+    for (index, slot) in ctx.xmm.iter_mut().enumerate() {
+        let offset = CONTEXT_XMMS + index.saturating_mul(16);
+        let Some(chunk) = raw.get(offset..offset.saturating_add(16)) else {
+            continue;
+        };
+        if let Ok(bytes) = <[u8; 16]>::try_from(chunk) {
+            *slot = u128::from_le_bytes(bytes);
+        }
+    }
+    Ok(ctx)
+}
+
+/// `__wine_exception_handler(rec, frame, context, dispatcher)` — four register
+/// arguments, 32 bytes of shadow space, return address back on the SEH
+/// trampoline.
+fn setup_teb_handler_call(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    frame: TebFrame,
+    record_va: u64,
+    context_va: u64,
+    dispatcher_va: u64,
+) -> Result<()> {
+    // The return-address slot sits one shadow space below the dispatcher slot,
+    // and `[slot+8, slot+0x28)` is that shadow space — so the structures above
+    // it cannot be clobbered by the handler's own spills.
+    let ra_slot = (dispatcher_va.saturating_sub(TEB_CALL_GAP) & !0xf) | 0x8;
+    engine
+        .mem_write(ra_slot, &seh_continue_trampoline_va().to_le_bytes())
+        .map_err(|e| {
+            anyhow::anyhow!("seh TEB handler return address write at {ra_slot:#x}: {e}")
+        })?;
+    engine.write_rsp(ra_slot)?;
+    engine.write_rcx(record_va)?;
+    engine.write_rdx(frame.frame)?;
+    engine.write_r8(context_va)?;
+    engine.write_r9(dispatcher_va)?;
+    engine.write_rip(frame.handler)?;
+    Ok(())
+}
+
+/// The TEB handler returned: follow its verdict.
+fn resume_teb_handler(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    teb: TebSearchState,
+) -> Result<WinApiHandlerResult> {
+    match engine.read_rax()? {
+        EXCEPTION_CONTINUE_SEARCH => call_next_teb_handler(engine, state, teb),
+        EXCEPTION_CONTINUE_EXECUTION => continue_execution(engine, &teb),
+        other => Err(anyhow::anyhow!(
+            "seh: wine TEB handler returned {other:#x}; expected ExceptionContinueSearch (1) \
+             or ExceptionContinueExecution (0)"
+        )),
+    }
+}
+
+/// `ExceptionContinueExecution`: the filter fixed the state and the guest
+/// resumes where the (possibly edited) `CONTEXT` says.
+///
+/// The frame stays registered — the `__TRY` it belongs to is still running.
+fn continue_execution(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    teb: &TebSearchState,
+) -> Result<WinApiHandlerResult> {
+    let ctx = read_edited_context(engine, teb.context_va)?;
+    let rip = ctx.rip;
+    let rsp = throw_ctx_rsp(&ctx);
+    engine.restore_thread_context(&ctx);
+    engine.write_rip(rip)?;
+    engine.write_rsp(rsp)?;
+    engine.write_rax(0)?;
+    tracing::debug!(
+        rip = format_args!("{rip:#x}"),
+        rsp = format_args!("{rsp:#x}"),
+        "seh: wine TEB handler continued execution"
+    );
+    Ok(WinApiHandlerResult {
+        return_address: rip,
+        return_value: 0,
+    })
+}
+
+/// `RtlUnwind` / `RtlUnwindEx` aimed at a TEB frame: pop the chain to it and
+/// resume at `target_ip`.
+///
+/// This is `__wine_rtl_unwind`'s own unwind. The chain head becomes
+/// `target_frame`, so every frame the handler unwound (strictly before it) is
+/// gone and `target_frame` is left for `unwind_target()` to pop before it
+/// longjmps into the `__EXCEPT` block. The in-flight handler call never
+/// returns through the continue trampoline, so its pending state is dropped.
+fn unwind_to_teb_frame(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    target_frame: u64,
+    target_ip: u64,
+    return_value: u64,
+) -> Result<WinApiHandlerResult> {
+    let head_va = engine.gs_base().saturating_add(TEB_EXCEPTION_LIST_OFFSET);
+    engine
+        .mem_write(head_va, &target_frame.to_le_bytes())
+        .map_err(|e| anyhow::anyhow!("RtlUnwind: TEB chain head write at {head_va:#x}: {e}"))?;
+    let tid = state.kernel.threads.current_tid();
+    state.kernel.seh_pending.remove(&tid);
+
+    // `target_ip` is the instruction after `__wine_rtl_unwind`'s `RtlUnwind`
+    // call, i.e. this API call's own return address — the usual API return is
+    // then exactly right. A different target is a resume without that frame.
+    let rsp = engine.read_rsp()?;
+    let mut ra_bytes = [0_u8; 8];
+    let return_address = engine
+        .mem_read(rsp, &mut ra_bytes)
+        .map(|()| u64::from_le_bytes(ra_bytes))
+        .unwrap_or(0);
+    tracing::debug!(
+        target_frame = format_args!("{target_frame:#x}"),
+        target_ip = format_args!("{target_ip:#x}"),
+        "seh: RtlUnwind popped the wine TEB chain"
+    );
+    if target_ip == 0 || target_ip == return_address {
+        let resumed = engine.return_from_win64_api(return_value)?;
+        return Ok(WinApiHandlerResult {
+            return_address: resumed,
+            return_value,
+        });
+    }
+    engine.write_rsp(rsp.saturating_add(8))?;
+    engine.write_rax(return_value)?;
+    engine.write_rip(target_ip)?;
+    Ok(WinApiHandlerResult {
+        return_address: target_ip,
+        return_value,
+    })
 }
