@@ -459,6 +459,20 @@ pub fn apply_inherited_spawn(
             ipc.apply_std_handles(std);
         }
     }
+    // Named-pipe ends are the OS floor's table, and they are the ones a
+    // multi-process guest passes by value: the instance is in the process-wide
+    // pipe namespace, so the child only has to learn its id. The handles come
+    // back so the mark stays in one place (`IpcState.inheritable`, which is what
+    // `SetHandleInformation` writes).
+    let inheritable = state.os_floor().apply_inherited_pipe_ends(handles);
+    if !inheritable.is_empty() {
+        let ipc = state
+            .dll_states
+            .get_or_init::<crate::ipc::IpcState>(crate::state::DllId::Ipc);
+        for handle in inheritable {
+            ipc.set_inheritable(handle, true);
+        }
+    }
     if !handles.is_empty() {
         // The values, not just the count: a child's command line names the
         // handles it was given (`--field-trial-handle`, `--mojo-…`), so a
