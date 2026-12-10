@@ -141,6 +141,22 @@ impl Mirror {
         self.pages.len()
     }
 
+    /// `(ipa, len)` of every arena window this mirror attached, so a session
+    /// that is tearing down can unmap them and hand their guest-physical
+    /// addresses back ([`super::hv::VmShared`]'s `Drop`). A window's bytes stay
+    /// `GuestMemory`'s; only the address goes away.
+    pub(crate) fn attached_runs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.attached.values().map(|run| (run.ipa, run.len))
+    }
+
+    /// `(ipa, len)` of the windows of dead arenas this mirror already unmapped
+    /// and keeps for reuse ([`Self::attach`]). They are unmapped, not free: a
+    /// session that tears down hands the addresses back with these too, or every
+    /// arena a guest released would leak out of the process's window.
+    pub(crate) fn released_runs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.free.iter().copied()
+    }
+
     /// Map every committed page of `[va, va + len)` and unmap the rest.
     ///
     /// # Errors

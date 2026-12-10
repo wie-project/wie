@@ -1,5 +1,11 @@
 //! The smallest Hypervisor.framework machine that runs translated code at EL1.
 //!
+//! One [`Vm`] is one vCPU: a session opens with [`Vm::new`] (which shares the
+//! process's single hypervisor VM — see [`crate::vm::space`]) and its guest
+//! threads join it with [`Vm::attach`]. What the vCPUs of one session share is
+//! [`VmShared`], the per-session half of the machine: its arenas, its stage-1
+//! tables, its vCPU slots and its translation-drop log.
+//!
 //! The lower half of the address space is the guest's, in 4 KiB pages: a
 //! [`crate::vm::Mirror`] fills it for an engine, [`Vm::map_flat`] and
 //! [`Vm::map_guest`] for the harness. The upper half holds what the translator owns
@@ -24,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::mirror::Mirror;
+use super::space;
 
 pub const MEM_SIZE: u64 = 128 << 20;
 /// Free for guest data from here up to [`MEM_SIZE`].
@@ -33,16 +40,19 @@ pub const GUEST_STACK_TOP: u64 = 0x90_0000;
 /// Guest-physical window for [`Vm::map_guest`]'s pages. Outside the
 /// identity-mapped arena on purpose: a VA mapped here has no second, writable
 /// name through the flat window, so a page's protection is the only way in.
-const IMAGE_IPA: u64 = 1280 << 20;
-const IMAGE_WINDOW: u64 = 64 << 20;
+///
+/// An offset into a session's span, like [`MEM_SIZE`] and [`PHYSICAL_SIZE`]: the
+/// session's own start is added by [`VmShared::ipa`].
+pub(crate) const IMAGE_IPA: u64 = 1280 << 20;
+pub(crate) const IMAGE_WINDOW: u64 = 64 << 20;
 
 /// Where guest pages that belong to a [`crate::GuestMemory`] get their
-/// guest-physical addresses. `hv_vm_map` hands out an IPA run per arena as it
-/// is attached, so no memory of this module's is mapped here. `TCR_EL1.IPS`
-/// is 40-bit (1 TiB), so 64 GiB fits with room to spare and costs nothing
-/// until attached.
-const HOST_IPA: u64 = 2 << 30;
-const HOST_WINDOW: u64 = 64 << 30;
+/// guest-physical addresses. One window for the whole process, shared by every
+/// session: a page belongs to one session's memory, so only the addresses are
+/// shared, never the bytes. `TCR_EL1.IPS` is 40-bit (1 TiB), so 64 GiB fits with
+/// room to spare and costs nothing until attached.
+pub(crate) const HOST_IPA: u64 = 2 << 30;
+pub(crate) const HOST_WINDOW: u64 = 64 << 30;
 
 /// Virtual base of the translator's half.
 const UPPER: u64 = 0xFFFF_8000_0000_0000;
@@ -114,7 +124,7 @@ const V0_LOADED: u16 = 0x13;
 const UPPER_TABLES: u64 = UPPER_SIZE;
 const LOWER_TABLES: u64 = UPPER_SIZE + (1 << 20);
 /// Table pages come from one pool, which a large sparse guest draws on.
-const PHYSICAL_SIZE: u64 = UPPER_SIZE + (33 << 20);
+pub(crate) const PHYSICAL_SIZE: u64 = UPPER_SIZE + (33 << 20);
 
 /// `hvc` immediate of the stub that flushes the TLB.
 const TLBI_HVC: u16 = 0x11;
@@ -250,6 +260,114 @@ fn check(code: i32, what: &str) -> Result<(), String> {
     }
 }
 
+/// What `hv_vm_create` is reported as when it refuses, including the code a
+/// missing entitlement produces, which the tests and the CLI both key on.
+const CREATE_FAILED: &str =
+    "hv_vm_create (0xfae94007: no hypervisor entitlement; `cargo build` adds it)";
+
+/// The framework's default intermediate-physical address size, in bits: 64 GiB
+/// of IPA space, which the layout below does not fit in.
+const DEFAULT_IPA_BITS: u32 = 36;
+
+/// The macOS-13 entry points that size the IPA space, if this host exports them.
+///
+/// Resolved with `dlsym` rather than linked: a strong reference to a symbol the
+/// running system does not have kills the process the first time it is called,
+/// and on an older host the default 36-bit space still hosts a single guest
+/// perfectly well — only a second session would not fit.
+#[derive(Clone, Copy)]
+struct IpaConfig {
+    create: unsafe extern "C" fn() -> *mut c_void,
+    max_size: unsafe extern "C" fn(*mut u32) -> i32,
+    set_size: unsafe extern "C" fn(*mut c_void, u32) -> i32,
+    /// `os_release`, which every `OS_OBJECT_RETURNS_RETAINED` result of the
+    /// framework is freed with.
+    release: unsafe extern "C" fn(*mut c_void),
+}
+
+fn ipa_config() -> Option<IpaConfig> {
+    static RESOLVED: std::sync::OnceLock<Option<IpaConfig>> = std::sync::OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+        // SAFETY: `dlsym` lookups only; each signature is the documented
+        // prototype of the symbol it is bound to, and a symbol that is absent
+        // (an older macOS) yields `None` instead of a call through a dangling
+        // pointer.
+        unsafe {
+            let symbol = |name: &std::ffi::CStr| libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+            let create = symbol(c"hv_vm_config_create");
+            let max_size = symbol(c"hv_vm_config_get_max_ipa_size");
+            let set_size = symbol(c"hv_vm_config_set_ipa_size");
+            let release = symbol(c"os_release");
+            if [create, max_size, set_size, release].contains(&std::ptr::null_mut()) {
+                return None;
+            }
+            Some(IpaConfig {
+                create: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *mut c_void>(
+                    create,
+                ),
+                max_size: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u32) -> i32>(
+                    max_size,
+                ),
+                set_size: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut c_void, u32) -> i32,
+                >(set_size),
+                release: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(
+                    release,
+                ),
+            })
+        }
+    })
+}
+
+/// Create the process's one hypervisor VM, with the largest intermediate
+/// physical address space the host offers.
+///
+/// Called once, by [`space::machine`], which caches the answer: a second
+/// `hv_vm_create` in one process fails with `HV_BUSY` (`0xfae94002`) however
+/// soon the first one succeeded.
+///
+/// # Why the IPA size is set, not defaulted
+///
+/// `hv_vm_create` with no configuration sizes the IPA space to the framework's
+/// *default* — 36 bits, 64 GiB — where [`Vm::bring_up`]'s `TCR_EL1.IPS` says 40
+/// and the layouts here assume it. Two things need the room: a 64 GiB
+/// `GuestMemory` window ([`HOST_IPA`]), and one 1.3 GiB span per guest session
+/// ([`space`]). A map above the configured size is refused with
+/// `HV_BAD_ARGUMENT`, which is how a guest child came to fall back to the
+/// interpreter under the *default* configuration.
+pub(super) fn create_vm() -> Result<(), String> {
+    // SAFETY: FFI. A null configuration selects the default 16 KiB
+    // intermediate-physical granule (see `attach_host`); a real one is released
+    // with `os_release` once `hv_vm_create` has copied it, which is what the
+    // framework documents.
+    unsafe {
+        let Some(api) = ipa_config() else {
+            return check(hv_vm_create(std::ptr::null()), CREATE_FAILED);
+        };
+        let config = (api.create)();
+        if config.is_null() {
+            return check(hv_vm_create(std::ptr::null()), CREATE_FAILED);
+        }
+        let mut bits = 0_u32;
+        let sized = (api.max_size)(&mut bits) == 0
+            && bits > DEFAULT_IPA_BITS
+            && (api.set_size)(config, bits) == 0;
+        let code = if sized {
+            hv_vm_create(config)
+        } else {
+            // A host that will not size it keeps the default, and the layout's
+            // own bounds report what does not fit.
+            hv_vm_create(std::ptr::null())
+        };
+        (api.release)(config);
+        if sized && code != 0 {
+            tracing::debug!(bits, code = %format!("{code:#x}"), "sized IPA space refused");
+        }
+        check(code, CREATE_FAILED)
+    }
+}
+
 /// Guest-visible registers. `gpr` is `rax`..`r15`; `nzcv` is `N Z C V` in bits
 /// 31..28.
 #[derive(Clone, Copy, Default)]
@@ -309,21 +427,29 @@ const CODE_DROP_LOG: usize = 64;
 /// another thread shares the tables and the guest's bytes — which *are*
 /// `GuestMemory`'s own pages — and owns only its slot.
 pub struct VmShared {
-    guest: *mut u8,
-    upper: *mut u8,
-    image: *mut u8,
-    /// Next unused 4 KiB page of the lower root's tables, next unused page of
-    /// the flat window, and next unused byte of the `GuestMemory` window. All
-    /// three only ever grow, so an `AtomicU64` per counter is enough: two
-    /// threads racing for a page get different pages, and which one wins does
-    /// not matter.
+    /// The process's one VM, which this session has a span of.
+    machine: Arc<space::Machine>,
+    /// Start of this session's guest-physical span. Every address this type
+    /// maps into the VM is `ipa_base + offset`, where the offset is
+    /// [`MEM_SIZE`], [`IMAGE_IPA`] and friends: the layout inside a span is the
+    /// same for every session, so guest *virtual* addresses are too (stage 1,
+    /// and therefore `TTBR0_EL1`/`TTBR1_EL1`, is per session).
+    ipa_base: u64,
+    /// The guest arena, the translator's half, and the image window, each
+    /// unmapped from the VM and released to the host when the session goes.
+    guest: Region,
+    upper: Region,
+    image: Region,
+    /// Next unused 4 KiB page of the lower root's tables and next unused page
+    /// of the flat window. Both only ever grow, so an `AtomicU64` per counter is
+    /// enough: two threads racing for a page get different pages, and which one
+    /// wins does not matter.
     next_lower_table: AtomicU64,
     next_image_page: AtomicU64,
-    next_host_page: AtomicU64,
     /// `(va, pa, len)` of everything [`Vm::map_guest`] mapped, for the host
     /// to write an image through.
     mapped: Mutex<Vec<(u64, u64, u64)>>,
-    /// What stage 1 currently points at. One per machine, not per vCPU: two
+    /// What stage 1 currently points at. One per session, not per vCPU: two
     /// engines syncing the same tables against their own idea of them would
     /// each skip updates the other made, and a page left writable after a
     /// `VirtualProtect` is how a guest stumbles into its own code.
@@ -333,7 +459,8 @@ pub struct VmShared {
     /// Slot `n`'s `hv_vcpu_t`, so any thread can kick it out of its run
     /// ([`Vm::kick_peers`]): a vCPU's translations are its own thread's to drop,
     /// and nothing else can make that thread notice a peer's invalidation
-    /// before the end of the run it is in.
+    /// before the end of the run it is in. A kick stays inside the session: a
+    /// child guest's code never translates into its parent's caches.
     vcpus: [AtomicU64; SLOTS as usize],
     /// Bumped whenever a stage-1 descriptor changes. The TLB is per-vCPU and
     /// only its own thread may flush it, so the vCPU that moved a page cannot
@@ -347,7 +474,10 @@ pub struct VmShared {
     /// cannot reach a peer's copy — the same shoot-down `stage1` carries, kept
     /// separate because `stage1` moves on every demand fault and a translation
     /// drop for each of those would throw a thread's whole cache away for a
-    /// page that only just appeared.
+    /// page that only just appeared. Per session (and per process for the
+    /// single-guest case, which is every run without guest children): two guest
+    /// processes have disjoint address spaces, so a drop in one names code the
+    /// other never held.
     code: AtomicU64,
     /// One [`CodeDrop`] per generation of `code`: what changed, so a peer can
     /// drop only the translations the change names instead of everything it
@@ -356,17 +486,157 @@ pub struct VmShared {
     drops: Mutex<Vec<(u64, CodeDrop)>>,
 }
 
+/// One region of a session's guest-physical span: the host mapping, which the
+/// VM sees at `[ipa, ipa + len)`.
+///
+/// Owns both halves of the mapping — `hv_vm_map` of the host bytes and the
+/// `mmap` itself — so a session that fails halfway through opening, or that is
+/// dropped, leaves nothing mapped and nothing allocated behind.
+struct Region {
+    host: *mut u8,
+    ipa: u64,
+    len: u64,
+}
+
+impl Region {
+    /// Map `len` fresh anonymous bytes into the VM at the guest-physical range
+    /// starting at `ipa`.
+    fn map(ipa: u64, len: u64) -> Result<Self, String> {
+        // SAFETY: a fresh anonymous mapping, checked, handed to the VM at an
+        // unused guest-physical range; `release` is its only unmap.
+        let host = unsafe {
+            let host = anon(len)?;
+            check(hv_vm_map(host.cast(), ipa, len as usize, 7), "hv_vm_map")?;
+            host
+        };
+        Ok(Self { host, ipa, len })
+    }
+
+    fn bytes(&self) -> *mut u8 {
+        self.host
+    }
+
+    /// Drop the mapping, both halves. Idempotent, so `Drop` and an explicit
+    /// teardown can both call it.
+    fn release(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        // SAFETY: `ipa`/`len` are the range `Region::map` created, and `host`
+        // is its mapping, which nothing else frees.
+        unsafe {
+            check(hv_vm_unmap(self.ipa, self.len as usize), "hv_vm_unmap").ok();
+            libc::munmap(self.host.cast(), self.len as usize);
+        }
+        self.len = 0;
+    }
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 impl VmShared {
+    /// Open a guest session: reserve a guest-physical span of the process's VM
+    /// and map this session's arenas into it.
+    fn open() -> Result<Arc<Self>, String> {
+        let machine = space::machine()?;
+        let ipa_base = machine.alloc_span()?;
+        match Self::map_arenas(Arc::clone(&machine), ipa_base) {
+            Ok(shared) => Ok(Arc::new(shared)),
+            Err(e) => {
+                machine.free_span(ipa_base);
+                Err(e)
+            }
+        }
+    }
+
+    fn map_arenas(machine: Arc<space::Machine>, ipa_base: u64) -> Result<Self, String> {
+        let ipa = |at: u64| ipa_base + at;
+        Ok(Self {
+            machine,
+            ipa_base,
+            guest: Region::map(ipa(0), MEM_SIZE)?,
+            upper: Region::map(ipa(MEM_SIZE), PHYSICAL_SIZE)?,
+            image: Region::map(ipa(IMAGE_IPA), IMAGE_WINDOW)?,
+            next_lower_table: AtomicU64::new(LOWER_TABLES + 0x1000),
+            next_image_page: AtomicU64::new(0),
+            mapped: Mutex::new(Vec::new()),
+            mirror: Mutex::new(Mirror::new()),
+            slots: AtomicU64::new(0),
+            vcpus: std::array::from_fn(|_| AtomicU64::new(0)),
+            stage1: AtomicU64::new(0),
+            code: AtomicU64::new(0),
+            drops: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Guest-physical address of offset `at` of this session's span, where `at`
+    /// is an offset of the guest arena, the image window or anything else
+    /// mapped at its span offset.
+    fn ipa(&self, at: u64) -> u64 {
+        self.ipa_base + at
+    }
+
+    /// Guest-physical address of offset `at` of the translator's half — the
+    /// region that starts at [`MEM_SIZE`] of the span: the vectors, a vCPU's
+    /// slot, and the stage-1 tables at [`LOWER_TABLES`]/[`UPPER_TABLES`].
+    fn upper_ipa(&self, at: u64) -> u64 {
+        self.ipa_base + MEM_SIZE + at
+    }
+
+    /// Arena offset of the translator's half for guest-physical `pa`: the
+    /// inverse of [`VmShared::upper_ipa`], for the offsets [`Vm::page_table`]
+    /// records in the level tables.
+    fn upper_offset(ipa_base: u64, pa: u64) -> u64 {
+        pa - ipa_base - MEM_SIZE
+    }
+
     /// What stage 1 currently points at, for an engine about to sync it.
     pub(crate) fn mirror(&self) -> std::sync::MutexGuard<'_, Mirror> {
         crate::lock::lock_unpoisoned(&self.mirror)
     }
 }
 
-// SAFETY: the three pointers are anonymous mappings made once in [`Vm::new`]
-// and never moved or freed; everything mutable behind them is either
-// write-once or reached through an atomic or a mutex. Sharing them across
-// threads is the point of the type: the guest's threads run on one memory.
+impl Drop for VmShared {
+    fn drop(&mut self) {
+        // Order matters: everything this session mapped has to leave the VM
+        // before its span is offered to another session, or that session's
+        // `hv_vm_map` lands on top of these pages.
+        self.guest.release();
+        self.upper.release();
+        self.image.release();
+        let (mapped, released): (Vec<(u64, u64)>, Vec<(u64, u64)>) = {
+            let mirror = crate::lock::lock_unpoisoned(&self.mirror);
+            (
+                mirror.attached_runs().collect(),
+                mirror.released_runs().collect(),
+            )
+        };
+        for (ipa, len) in mapped {
+            // SAFETY: names guest-physical ranges this session's mirror mapped
+            // and no other session holds.
+            unsafe {
+                check(hv_vm_unmap(ipa, len as usize), "hv_vm_unmap").ok();
+            }
+            self.machine.free_host(ipa, len);
+        }
+        // Windows of dead arenas are already unmapped; only their addresses go
+        // back.
+        for (ipa, len) in released {
+            self.machine.free_host(ipa, len);
+        }
+        self.machine.free_span(self.ipa_base);
+    }
+}
+
+// SAFETY: the three [`Region`]s are anonymous mappings this session made once
+// in [`VmShared::open`] and that only its own `Drop` frees; everything mutable
+// behind them is either write-once or reached through an atomic or a mutex.
+// Sharing them across threads is the point of the type: the guest's threads run
+// on one memory.
 unsafe impl Send for VmShared {}
 unsafe impl Sync for VmShared {}
 
@@ -446,16 +716,6 @@ unsafe fn anon(len: u64) -> Result<*mut u8, String> {
     Ok(mem.cast())
 }
 
-fn map(ipa: u64, len: u64) -> Result<*mut u8, String> {
-    // SAFETY: a fresh anonymous mapping, checked, that lives as long as the
-    // process, then handed to the VM at an unused guest-physical range.
-    unsafe {
-        let mem = anon(len)?;
-        check(hv_vm_map(mem.cast(), ipa, len as usize, 7), "hv_vm_map")?;
-        Ok(mem)
-    }
-}
-
 /// The three permission bits a page descriptor carries, named because the
 /// mapping helpers take all three and a swapped pair of bare `bool`s still
 /// reads as correct at every call site.
@@ -470,36 +730,26 @@ struct PagePerm {
 }
 
 impl Vm {
+    /// Open a guest *session* on the process's one VM, and bring its first vCPU
+    /// up on the calling thread.
+    ///
+    /// A session is a span of guest-physical addresses plus its own stage-1
+    /// tables; the VM itself is shared with every other session in the process
+    /// ([`space`]). The first session of a process gets span 0, so a run without
+    /// guest children maps exactly what it did before the VM was shared.
+    ///
     /// # Errors
-    /// Hypervisor.framework refused a VM, a mapping, or a vCPU — the binary is
-    /// most likely missing the `com.apple.security.hypervisor` entitlement.
+    /// Hypervisor.framework refused the VM, a mapping, or a vCPU — the binary is
+    /// most likely missing the `com.apple.security.hypervisor` entitlement — or
+    /// every guest-physical span is in use. A second session on the same thread
+    /// is refused too (`HV_BUSY`): a vCPU belongs to the thread that made it, so
+    /// a session is built on the thread that will run it.
     pub fn new() -> Result<Self, String> {
         let begun = std::time::Instant::now();
-        // SAFETY: plain FFI with a null configuration, which selects the
-        // default 16 KiB intermediate-physical granule (see `attach_host`).
-        unsafe {
-            // User-interactive: time a performance core, as Rosetta does.
-            pthread_set_qos_class_self_np(0x21, 0);
-            check(
-                hv_vm_create(std::ptr::null()),
-                "hv_vm_create (0xfae94007: no hypervisor entitlement; `cargo build` adds it)",
-            )?;
-        }
-        let shared = Arc::new(VmShared {
-            guest: map(0, MEM_SIZE)?,
-            upper: map(MEM_SIZE, PHYSICAL_SIZE)?,
-            image: map(IMAGE_IPA, IMAGE_WINDOW)?,
-            next_lower_table: AtomicU64::new(LOWER_TABLES + 0x1000),
-            next_image_page: AtomicU64::new(0),
-            next_host_page: AtomicU64::new(0),
-            mapped: Mutex::new(Vec::new()),
-            mirror: Mutex::new(Mirror::new()),
-            slots: AtomicU64::new(0),
-            vcpus: std::array::from_fn(|_| AtomicU64::new(0)),
-            stage1: AtomicU64::new(0),
-            code: AtomicU64::new(0),
-            drops: Mutex::new(Vec::new()),
-        });
+        // SAFETY: FFI to libSystem. User-interactive: time a performance core,
+        // as Rosetta does. Per thread, which is where a guest session runs.
+        unsafe { pthread_set_qos_class_self_np(0x21, 0) };
+        let shared = VmShared::open()?;
         let mut vm = Self::attach(&shared)?;
         vm.build_tables();
         vm.build_vectors();
@@ -508,12 +758,12 @@ impl Vm {
         Ok(vm)
     }
 
-    /// Bring up another vCPU of the machine `shared` belongs to, on the
+    /// Bring up another vCPU of the *session* `shared` belongs to, on the
     /// calling thread, in a slot of its own.
     ///
-    /// The machine itself — stage 2, stage 1, the per-slot regions — already
-    /// exists: what is per-vCPU is the vCPU, its system registers and its slot's
-    /// lookup table.
+    /// The session itself — its span of stage 2, its stage 1, its per-slot
+    /// regions — already exists: what is per-vCPU is the vCPU, its system
+    /// registers and its slot's lookup table.
     ///
     /// # Errors
     /// All [`SLOTS`] are taken, or this thread already has a vCPU
@@ -541,10 +791,18 @@ impl Vm {
         Ok(vm)
     }
 
-    /// The machine this vCPU runs on, for a second vCPU on another thread.
+    /// The session this vCPU runs in, for a second vCPU on another thread.
     #[must_use]
     pub fn shared_arc(&self) -> Arc<VmShared> {
         Arc::clone(&self.shared)
+    }
+
+    /// Start of this session's guest-physical span: 0 for the first session of
+    /// a process, a span from [`space::Machine`] for every guest child after
+    /// it. For diagnostics, and to tell two sessions apart in a test.
+    #[must_use]
+    pub fn ipa_base(&self) -> u64 {
+        self.shared.ipa_base
     }
 
     fn bring_up(&mut self) -> Result<(), String> {
@@ -565,8 +823,8 @@ impl Vm {
         let lower = 16 | (1 << 8) | (1 << 10) | (3 << 12);
         let upper = (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30);
         self.set_sys(TCR_EL1, lower | upper | (2 << 32))?;
-        self.set_sys(TTBR0_EL1, MEM_SIZE + LOWER_TABLES)?;
-        self.set_sys(TTBR1_EL1, MEM_SIZE + UPPER_TABLES)?;
+        self.set_sys(TTBR0_EL1, self.shared.upper_ipa(LOWER_TABLES))?;
+        self.set_sys(TTBR1_EL1, self.shared.upper_ipa(UPPER_TABLES))?;
         self.set_sys(VBAR_EL1, UPPER + VECTORS)?;
         // `rdtsc` reads the virtual counter from translated code at EL0.
         self.set_sys(CNTKCTL_EL1, 0b11)?;
@@ -645,7 +903,7 @@ impl Vm {
                 .is_some_and(|end| end <= MEM_SIZE)
         );
         // SAFETY: inside the mapping, borrowed through `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.shared.guest.add(at as usize), len) }
+        unsafe { std::slice::from_raw_parts_mut(self.shared.guest.bytes().add(at as usize), len) }
     }
 
     pub fn write_u64(&mut self, at: u64, value: u64) {
@@ -657,7 +915,7 @@ impl Vm {
     fn upper_bytes(&mut self, at: u64, len: usize) -> &mut [u8] {
         assert!(at + len as u64 <= PHYSICAL_SIZE);
         // SAFETY: inside the mapping, borrowed through `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.shared.upper.add(at as usize), len) }
+        unsafe { std::slice::from_raw_parts_mut(self.shared.upper.bytes().add(at as usize), len) }
     }
 
     fn write_upper(&mut self, at: u64, value: u64) {
@@ -672,7 +930,12 @@ impl Vm {
             *slot = word.to_le_bytes();
         }
         // SAFETY: the range was just checked by `upper_bytes`.
-        unsafe { sys_icache_invalidate(self.shared.upper.add(at as usize).cast(), words.len() * 4) }
+        unsafe {
+            sys_icache_invalidate(
+                self.shared.upper.bytes().add(at as usize).cast(),
+                words.len() * 4,
+            )
+        }
     }
 
     /// Virtual address of offset `at` in the upper half.
@@ -785,10 +1048,10 @@ impl Vm {
                     .shared
                     .next_lower_table
                     .fetch_add(0x1000, Ordering::Relaxed);
-                entry = (MEM_SIZE + at) | 3;
+                entry = self.shared.upper_ipa(at) | 3;
                 self.write_upper(slot, entry);
             }
-            table = (entry & 0xffff_ffff_f000) - MEM_SIZE;
+            table = VmShared::upper_offset(self.shared.ipa_base, entry & 0xffff_ffff_f000);
         }
         table
     }
@@ -857,6 +1120,9 @@ impl Vm {
     }
 
     /// Map host memory at a guest-physical range [`Vm::detach_host`] freed.
+    ///
+    /// `ipa` here is an absolute guest-physical address from
+    /// [`Vm::attach_host`], not an offset into this session's span.
     pub fn attach_host_at(&mut self, host: *mut u8, ipa: u64, len: u64) -> Result<(), String> {
         // SAFETY: `host` is a live mapping of `len` bytes owned by the caller.
         check(
@@ -877,17 +1143,21 @@ impl Vm {
     /// price of the fault path §3 gate 4 exists to make cheap.
     pub fn attach_host(&mut self, host: *mut u8, len: u64) -> Result<u64, String> {
         let len = (len + IPA_GRANULE - 1) & !(IPA_GRANULE - 1);
-        let at = self.shared.next_host_page.fetch_add(len, Ordering::Relaxed);
-        if at + len > HOST_WINDOW {
-            return Err("the GuestMemory physical window is full".into());
-        }
-        let ipa = HOST_IPA + at;
+        // One window for the whole process: a `GuestMemory` page belongs to one
+        // session, so the runs are shared only as addresses.
+        let machine = Arc::clone(&self.shared.machine);
+        let ipa = machine
+            .alloc_host(len)
+            .ok_or_else(|| "the GuestMemory physical window is full".to_owned())?;
         // SAFETY: `host` is a live mapping of `len` bytes owned by the caller.
         let flags = 7;
-        check(
+        if let Err(e) = check(
             unsafe { hv_vm_map(host.cast(), ipa, len as usize, flags) },
             "hv_vm_map (GuestMemory arena)",
-        )?;
+        ) {
+            machine.free_host(ipa, len);
+            return Err(e);
+        }
         Ok(ipa)
     }
 
@@ -926,7 +1196,7 @@ impl Vm {
         if at + len > IMAGE_WINDOW {
             return Err("map_guest: image window is full".into());
         }
-        let pa = IMAGE_IPA + at;
+        let pa = self.shared.ipa(IMAGE_IPA + at);
         self.map_pages(LOWER_TABLES, va, pa, len, false);
         crate::lock::lock_unpoisoned(&self.shared.mapped).push((va, pa, len));
         Ok(())
@@ -965,9 +1235,9 @@ impl Vm {
                 .find(|(from, _, len)| (from..&(from + len)).contains(&&va))
                 .expect("bytes_at: not mapped")
         };
-        let at = pa - IMAGE_IPA + (va - from);
+        let at = pa - self.shared.ipa(IMAGE_IPA) + (va - from);
         // SAFETY: inside the image mapping, borrowed through `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.shared.image.add(at as usize), len) }
+        unsafe { std::slice::from_raw_parts_mut(self.shared.image.bytes().add(at as usize), len) }
     }
 
     /// Identity-map the flat arena at guest address 0, for the harness, which
@@ -975,7 +1245,8 @@ impl Vm {
     /// [`crate::GuestMemory`]'s, and one that is not mapped has to fault rather
     /// than read this arena's zeroes.
     pub fn map_flat(&mut self) {
-        self.map_pages(LOWER_TABLES, 0, 0, MEM_SIZE, false);
+        let base = self.shared.ipa_base;
+        self.map_pages(LOWER_TABLES, 0, base, MEM_SIZE, false);
     }
 
     fn build_tables(&mut self) {
@@ -983,7 +1254,7 @@ impl Vm {
         self.map_pages_attr(
             UPPER_TABLES,
             UPPER + VECTORS,
-            MEM_SIZE + VECTORS,
+            self.shared.upper_ipa(VECTORS),
             0x1000,
             PagePerm {
                 read_only: true,
@@ -1054,7 +1325,13 @@ impl Vm {
                 },
             ),
         ] {
-            self.map_pages_attr(UPPER_TABLES, UPPER + from, MEM_SIZE + from, len, perm);
+            self.map_pages_attr(
+                UPPER_TABLES,
+                UPPER + from,
+                self.shared.upper_ipa(from),
+                len,
+                perm,
+            );
         }
     }
 
@@ -1726,6 +2003,74 @@ impl Drop for Vm {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Open one guest session and keep it open until the returned channel says
+    /// so, reporting the span it got. Threads, not the test's own: a vCPU
+    /// belongs to the thread that created it, which is why `child_spawn` builds
+    /// a child session inside the child's host thread.
+    fn open_session() -> (
+        std::sync::mpsc::Receiver<Result<u64, String>>,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (opened, report) = std::sync::mpsc::channel();
+        let (stop, hold) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let vm = match Vm::new() {
+                Ok(vm) => vm,
+                Err(e) => {
+                    opened.send(Err(e)).ok();
+                    return;
+                }
+            };
+            opened.send(Ok(vm.ipa_base())).ok();
+            hold.recv().ok();
+        });
+        (report, stop, handle)
+    }
+
+    /// Two guest sessions in one process — what a guest child needs. Before the
+    /// VM was shared, the second `Vm::new` failed with `HV_BUSY` (`0xfae94002`)
+    /// because Hypervisor.framework allows one VM per process, and the child
+    /// silently fell back to the interpreter.
+    ///
+    /// Skips on a binary without the hypervisor entitlement (`0xfae94007`),
+    /// like every test that needs a real VM.
+    #[test]
+    fn sessions_share_one_vm_and_each_own_a_span() {
+        let first = open_session();
+        let second = open_session();
+        let mut bases = Vec::new();
+        for (report, _, _) in [&first, &second] {
+            match report.recv() {
+                Ok(Ok(base)) => bases.push(base),
+                Ok(Err(e)) if e.contains("0xfae94007") => {
+                    first.1.send(()).ok();
+                    second.1.send(()).ok();
+                    return;
+                }
+                Ok(Err(e)) => panic!("a guest session must open on the shared VM: {e}"),
+                Err(e) => panic!("the session thread went away: {e}"),
+            }
+        }
+        for (report, stop, handle) in [first, second] {
+            stop.send(()).ok();
+            handle.join().expect("the session thread joined");
+            drop(report);
+        }
+        assert_ne!(
+            bases.first(),
+            bases.get(1),
+            "two sessions cannot share a span"
+        );
+        for base in &bases {
+            assert_eq!(
+                base % space::SESSION_SPAN,
+                0,
+                "{base:#x} is not the start of a session span"
+            );
+        }
+    }
 
     /// Every stub is entered by *setting `PC`*, not by branching, so a shared
     /// address is not a link error — it runs the wrong stub and reports the

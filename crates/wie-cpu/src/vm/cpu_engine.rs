@@ -306,11 +306,16 @@ impl VmCpu {
         self.shadow = settled;
     }
 
-    /// Open the VM backend. Requires the `com.apple.security.hypervisor`
-    /// entitlement, and one VM per process.
+    /// Open the VM backend for a new guest session.
+    ///
+    /// Requires the `com.apple.security.hypervisor` entitlement. The VM itself
+    /// is the process's, created on first use and shared with every guest child
+    /// after it ([`crate::vm::space`]); what this opens is a session — a span of
+    /// guest-physical addresses with stage-1 tables of its own.
     ///
     /// # Errors
-    /// Hypervisor.framework refused the VM (almost always the entitlement).
+    /// Hypervisor.framework refused the VM (almost always the entitlement), or
+    /// every guest-physical span is in use.
     pub fn open() -> Result<Self, String> {
         let vm = Vm::new()?;
         let iced = IcedCpu::open_x86_64();
@@ -318,11 +323,11 @@ impl VmCpu {
         Self::with_vm(vm, mem)
     }
 
-    /// Join the machine `shared` belongs to, on the calling thread, over the
+    /// Join the session `shared` belongs to, on the calling thread, over the
     /// guest memory the process already has.
     ///
     /// This is what a guest thread runs on: the memory, the page tables and the
-    /// per-slot regions are the machine's, and the code cache slot, the
+    /// per-slot regions are the session's, and the code cache slot, the
     /// translation map, the shadow stack and the fallback interpreter are this
     /// engine's. A second vCPU on the *same* thread is refused by
     /// Hypervisor.framework (`HV_BUSY`), so this is only for a new thread.
