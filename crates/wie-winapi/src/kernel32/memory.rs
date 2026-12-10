@@ -64,6 +64,10 @@ fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
     let state = &mut *ctx.state;
     let Some(open_file) = state.file_io.open_files.get(&file_handle) else {
         state.process.last_error = ERROR_INVALID_HANDLE;
+        tracing::warn!(
+            file_handle,
+            "CreateFileMappingW: handle is not an open file"
+        );
         return ret_u64(engine, 0, "CreateFileMappingW");
     };
     let guest_path = open_file.path.to_string();
@@ -474,9 +478,11 @@ pub(crate) fn handle_discard_virtual_memory(
             break;
         };
         let offset = u64::try_from(done).context("DiscardVirtualMemory offset")?;
-        engine
-            .mem_write(address.saturating_add(offset), chunk_bytes)
-            .context("DiscardVirtualMemory zero-fill")?;
+        // `DiscardVirtualMemory` is an advisory hint — Windows may leave pages
+        // untouched, and Chromium/PartitionAlloc can pass ranges that straddle
+        // guard or read-only pages. Best-effort zero-fill without failing the
+        // host handler (propagating an error would kill the calling worker).
+        drop(engine.mem_write(address.saturating_add(offset), chunk_bytes));
         done += chunk;
     }
     ctx.last_error().set_process_last_error(0);

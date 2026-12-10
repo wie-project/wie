@@ -788,8 +788,16 @@ pub fn handle_set_thread_error_mode(ctx: &mut HandlerContext<'_>) -> Result<WinA
 /// none), so the process ends with the exception code as its exit code —
 /// Chromium's out-of-memory `RaiseException(0xE0000008, ...)` is one — instead
 /// of the session failing as an unsupported API.
+///
+/// That end is a [`crate::WinApiControlSignal::UnhandledException`], not a
+/// return into the caller: `RaiseException` has no return path, and the caller
+/// no longer exists, so resuming one frame later re-raises from the same RIP
+/// forever (the guest's own noreturn fallthrough is `int3`).
 pub(crate) fn handle_raise_exception(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let rcx = ctx.engine.read_rcx()?;
+    let flags = ctx.engine.read_rdx()?;
+    let count = ctx.engine.read_r8()?;
+    let args_va = ctx.engine.read_r9()?;
     let result = crate::seh::dispatch_exception(&mut *ctx.engine, &mut *ctx.state);
     let Err(error) = result else {
         return result;
@@ -808,13 +816,41 @@ pub(crate) fn handle_raise_exception(ctx: &mut HandlerContext<'_>) -> Result<Win
         .iter()
         .map(|(rip, _)| format!("{rip:#x}"))
         .collect();
+    // The `lpArguments` array is the only channel the raising code has to say
+    // WHY: Chromium's out-of-memory raise puts the failed size first, so a
+    // crash report that drops it names no number at all.
+    let arguments = exception_arguments(&mut *ctx.engine, args_va, count);
     tracing::error!(
         code = format_args!("{code:#x}"),
         throw_rip = format_args!("{:#x}", unhandled.throw_rip),
+        flags = format_args!("{flags:#x}"),
+        arguments = %arguments,
         backtrace = %frames.join(" <- "),
         "unhandled exception: the process exits with its code"
     );
-    crate::clr::bridge::exit_process(ctx, code)
+    Err(anyhow::Error::from(
+        crate::WinApiControlSignal::UnhandledException { code },
+    ))
+}
+
+/// `nNumberOfArguments` `ULONG_PTR`s at `lpArguments`, comma-separated in hex,
+/// or `none` when the caller passed a NULL array or a count too large to be a
+/// real one.
+fn exception_arguments(engine: &mut dyn wie_cpu::CpuEngine, args_va: u64, count: u64) -> String {
+    const MAX_ARGUMENTS: u64 = 8;
+    if args_va == 0 || count == 0 || count > MAX_ARGUMENTS {
+        return String::from("none");
+    }
+    let mut values = Vec::new();
+    for index in 0..count {
+        let slot = args_va.wrapping_add(index.wrapping_mul(8));
+        let mut bytes = [0_u8; 8];
+        if engine.mem_read(slot, &mut bytes).is_err() {
+            break;
+        }
+        values.push(format!("{:#x}", u64::from_le_bytes(bytes)));
+    }
+    values.join(",")
 }
 /// Win64 `CONTEXT64` layout offsets written by `RtlCaptureContext` (winnt.h).
 const CONTEXT64_SIZE: usize = 0x200;
