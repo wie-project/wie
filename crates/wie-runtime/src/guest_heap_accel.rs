@@ -25,7 +25,11 @@ use wie_winapi::port::{WinApiId, encode_alias};
 pub(crate) const HEAP_CTRL_SIZE: usize = 8 + HEAP_SIZE_CLASS_COUNT * 8;
 /// Byte offset of the 32-bit spinlock word in `guest_heap_ctrl` (immediately
 /// after the bump cursor and freelist heads, within the 4 KiB control page).
-const HEAP_LOCK_OFFSET: i32 = HEAP_CTRL_SIZE as i32;
+///
+/// Shared with the host path ([`wie_winapi`]'s `GuestHeap`), which takes the
+/// same word with a host atomic: the two sides mutate one freelist, so the
+/// offset is a single constant rather than two that happen to agree.
+const HEAP_LOCK_OFFSET: i32 = wie_winapi::port::HEAP_CTRL_LOCK_OFFSET as i32;
 
 /// Layout of the in-guest heap control block and helper code region.
 #[derive(Debug, Clone)]

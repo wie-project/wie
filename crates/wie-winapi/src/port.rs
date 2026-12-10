@@ -201,11 +201,16 @@ pub use crate::sync_obj::{
     release_srw_exclusive_fast, release_srw_shared_fast, try_acquire_srw_exclusive_fast,
     try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
 };
-pub use crate::thread::{GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid};
+pub use crate::thread::{
+    GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, session_primary_tid,
+};
 pub use crate::wake::{ThreadInbox, Wake, WakeHub};
 
 // ── §5 Heap and idle policy ────────────────────────────────────────────────
-pub use crate::guest_heap::{GuestHeap, HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD, SIZE_CLASSES};
+pub use crate::guest_heap::{
+    GuestHeap, HEAP_CTRL_LOCK_OFFSET, HEAP_CTRL_LOCK_SIZE, HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD,
+    SIZE_CLASSES,
+};
 pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration};
 
 // ── §6 Windows, menus, messages, and the presenter channel ─────────────────

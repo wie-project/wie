@@ -16,7 +16,18 @@ use crate::guest_memory::{read_u64, write_u64};
 
 /// Size-class ladder + large threshold, shared by every consumer of the guest
 /// heap layout. Single home: [`wie_cpu::guest_layout`].
-pub use wie_cpu::guest_layout::{HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD, SIZE_CLASSES};
+pub use wie_cpu::guest_layout::{
+    HEAP_CTRL_LOCK_OFFSET, HEAP_CTRL_LOCK_SIZE, HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD,
+    SIZE_CLASSES,
+};
+
+/// How many turns a host thread spins for the guest heap lock before yielding.
+///
+/// The holder is always another guest thread inside the in-guest `HeapAlloc`/
+/// `HeapFree` stub, which holds the word for a handful of instructions, so the
+/// spin is short. A yield after a bounded spin is what keeps a descheduled
+/// holder from burning a core for a whole timeslice.
+const HEAP_LOCK_SPINS: u32 = 64;
 
 /// One free large block awaiting reuse.
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +180,14 @@ impl GuestHeap {
 
     /// Like [`Self::alloc_coherent`], and also reports whether the block came
     /// from virgin bump space — see [`Self::alloc_virgin`].
+    ///
+    /// Every read and write of the guest control block happens with the guest
+    /// heap lock held, because the in-guest `HeapAlloc` stub pops the same
+    /// freelist heads: see [`Self::with_guest_lock`]. An allocation the host
+    /// cannot take the lock for is refused rather than served from the host's
+    /// own bump cursor, which the guest does not know about — a block handed
+    /// out of the host cursor while the guest cursor stands still is the same
+    /// double handout this lock exists to stop.
     pub fn alloc_coherent_virgin(
         &mut self,
         engine: &mut dyn wie_cpu::CpuEngine,
@@ -187,49 +206,63 @@ impl GuestHeap {
 
         if rounded <= LARGE_THRESHOLD {
             let class = size_class_index(rounded);
-            let header_va = Self::head_va(ctrl, class);
-            if let Some(head) = read_u64(engine, header_va).ok()
-                && head != 0
-                && head >= self.base
-                && head < self.end
-            {
-                let next = read_u64(engine, head).unwrap_or(0);
-                drop(write_u64(engine, header_va, next));
-                drop(write_u64(
-                    engine,
-                    head.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
-                    rounded,
-                ));
-                self.live.insert(head, rounded);
-                return (head, false);
-            }
-            // Bump from guest cursor.
-            self.sync_bump_from_guest(engine);
-            let addr = self.bump_alloc(rounded);
+            let Some((addr, virgin)) = self.with_guest_lock(engine, ctrl, |heap, engine| {
+                let header_va = Self::head_va(ctrl, class);
+                if let Some(head) = read_u64(engine, header_va).ok()
+                    && head != 0
+                    && head >= heap.base
+                    && head < heap.end
+                {
+                    let next = read_u64(engine, head).unwrap_or(0);
+                    drop(write_u64(engine, header_va, next));
+                    drop(write_u64(
+                        engine,
+                        head.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+                        rounded,
+                    ));
+                    return (head, false);
+                }
+                // Bump from guest cursor.
+                heap.sync_bump_from_guest(engine);
+                let addr = heap.bump_alloc(rounded);
+                if addr != 0 {
+                    drop(write_u64(
+                        engine,
+                        addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+                        rounded,
+                    ));
+                    heap.sync_bump_to_guest(engine);
+                }
+                (addr, true)
+            }) else {
+                tracing::warn!("guest heap lock unavailable: HeapAlloc refused");
+                return (0, false);
+            };
             if addr != 0 {
-                drop(write_u64(
-                    engine,
-                    addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
-                    rounded,
-                ));
-                self.sync_bump_to_guest(engine);
+                self.live.insert(addr, rounded);
             }
-            return (addr, true);
+            return (addr, virgin);
         }
 
         // Large: host large freelist + guest bump only.
-        self.sync_bump_from_guest(engine);
-        let (addr, virgin) = self.alloc_virgin(size);
-        if addr != 0 {
-            if let Some(sz) = self.live.get(&addr).copied() {
-                drop(write_u64(
-                    engine,
-                    addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
-                    sz,
-                ));
+        let Some((addr, virgin)) = self.with_guest_lock(engine, ctrl, |heap, engine| {
+            heap.sync_bump_from_guest(engine);
+            let (addr, virgin) = heap.alloc_virgin(size);
+            if addr != 0 {
+                if let Some(sz) = heap.live.get(&addr).copied() {
+                    drop(write_u64(
+                        engine,
+                        addr.wrapping_sub(HEAP_BLOCK_HEADER_SIZE),
+                        sz,
+                    ));
+                }
+                heap.sync_bump_to_guest(engine);
             }
-            self.sync_bump_to_guest(engine);
-        }
+            (addr, virgin)
+        }) else {
+            tracing::warn!("guest heap lock unavailable: HeapAlloc refused");
+            return (0, false);
+        };
         (addr, virgin)
     }
 
@@ -278,6 +311,14 @@ impl GuestHeap {
         }
         false
     }
+    /// Push a block onto its size class's guest freelist, or onto the host's
+    /// large list.
+    ///
+    /// The push is a read-modify-write of the class head, so it runs under the
+    /// guest heap lock for the same reason the pop does: the in-guest
+    /// `HeapFree` stub pushes onto that head too, and a lost update loses a
+    /// whole block from the free list or, worse, makes two blocks share one
+    /// link.
     fn free_known_block(
         &mut self,
         engine: &mut dyn wie_cpu::CpuEngine,
@@ -292,10 +333,20 @@ impl GuestHeap {
             self.large_free.push(LargeFreeBlock { address, size });
         } else {
             let class = size_class_index(size);
-            let header_va = Self::head_va(ctrl, class);
-            let old_head = read_u64(engine, header_va).unwrap_or(0);
-            drop(write_u64(engine, address, old_head));
-            drop(write_u64(engine, header_va, address));
+            if self
+                .with_guest_lock(engine, ctrl, |_, engine| {
+                    let header_va = Self::head_va(ctrl, class);
+                    let old_head = read_u64(engine, header_va).unwrap_or(0);
+                    drop(write_u64(engine, address, old_head));
+                    drop(write_u64(engine, header_va, address));
+                })
+                .is_none()
+            {
+                // Nothing was pushed, so the block stays live for the caller's
+                // retry instead of going missing from both lists.
+                tracing::warn!("guest heap lock unavailable: HeapFree refused");
+                return false;
+            }
         }
         drop(write_u64(
             engine,
@@ -303,6 +354,33 @@ impl GuestHeap {
             0,
         ));
         true
+    }
+
+    /// Run `body` with the guest heap lock held, or `None` if it could not be
+    /// taken.
+    ///
+    /// The control block is the heap's only free list and two threads on two
+    /// sides mutate it: guest threads inside the in-guest `HeapAlloc`/
+    /// `HeapFree` stubs (`with a locked `xchg`), and host threads in the
+    /// handlers below. Without the lock a host pop that interleaves a guest pop
+    /// returns the same block to both, and the second owner's bytes land in the
+    /// first one's live object — the failure looks like a random corrupted
+    /// pointer a few milliseconds later, at whatever code owns the block.
+    ///
+    /// `None` means the control page is not mappable (a session tearing down),
+    /// and every caller treats that as "do not touch guest heap state".
+    fn with_guest_lock<R>(
+        &mut self,
+        engine: &mut dyn wie_cpu::CpuEngine,
+        ctrl: u64,
+        body: impl FnOnce(&mut Self, &mut dyn wie_cpu::CpuEngine) -> R,
+    ) -> Option<R> {
+        if !heap_lock_acquire(engine, ctrl) {
+            return None;
+        }
+        let out = body(self, engine);
+        heap_lock_release(engine, ctrl);
+        Some(out)
     }
 
     /// Returns the allocated size of a live block (HeapSize semantics: block size).
@@ -451,9 +529,53 @@ fn size_class_index(size: u64) -> usize {
     HEAP_SIZE_CLASS_COUNT - 1
 }
 
+/// Take the guest heap lock; `false` when the engine cannot reach the word.
+///
+/// The in-guest stubs hold this word with a locked `xchg` on guest memory, and
+/// the engine's exchange is an atomic on the same bytes, so the two serialise
+/// exactly as two guest threads do. What must never happen is a plain
+/// read-modify-write of the freelist heads on this side: the control block is
+/// the heap's only free list, so a lost update hands one block to two owners.
+///
+/// Spins first (the holder is another guest thread a few instructions into its
+/// stub) and yields after [`HEAP_LOCK_SPINS`], so a holder descheduled for a
+/// timeslice does not cost a full core here.
+fn heap_lock_acquire(engine: &mut dyn wie_cpu::CpuEngine, ctrl: u64) -> bool {
+    let Some(lock_va) = ctrl.checked_add(HEAP_CTRL_LOCK_OFFSET) else {
+        return false;
+    };
+    let mut spins = 0_u32;
+    loop {
+        match engine.mem_atomic_swap_u32(lock_va, 1) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        if spins < HEAP_LOCK_SPINS {
+            spins = spins.saturating_add(1);
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Release the guest heap lock; a failure leaves the holder's worth of state
+/// intact and is reported rather than ignored by the caller's own result.
+fn heap_lock_release(engine: &mut dyn wie_cpu::CpuEngine, ctrl: u64) {
+    let Some(lock_va) = ctrl.checked_add(HEAP_CTRL_LOCK_OFFSET) else {
+        return;
+    };
+    if engine.mem_atomic_swap_u32(lock_va, 0).is_err() {
+        tracing::warn!("guest heap lock could not be released");
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use wie_cpu::CpuEngine;
 
     #[test]
     fn freelist_reuses_blocks() {
@@ -497,5 +619,165 @@ mod tests {
         assert_eq!(heap.size_of(allocated), Some(128)); // rounded to class
         heap.free(allocated);
         assert_eq!(heap.size_of(allocated), None);
+    }
+
+    /// A guest heap over one 64 KiB arena plus a control page, with a shared
+    /// control block attached, and one class-sized block sitting on the free
+    /// list so a pop has something to take.
+    ///
+    /// Returns the engine, the heap and the block that is free on the list. The
+    /// block is freed through the coherent path on purpose: that is what puts
+    /// it on the *guest* head the in-guest stub also pops.
+    fn primed_heap() -> (wie_cpu::IcedCpu, GuestHeap, u64) {
+        const HEAP_BASE: u64 = 0x1000_0000;
+        const HEAP_SIZE: usize = 0x1_0000;
+        const CTRL_BASE: u64 = 0x1002_0000;
+        let mut engine = wie_cpu::IcedCpu::open_x86_64();
+        engine
+            .mem_map(HEAP_BASE, HEAP_SIZE, wie_cpu::RwxPerms::READ_WRITE)
+            .expect("map heap arena");
+        engine
+            .mem_map(CTRL_BASE, 0x1000, wie_cpu::RwxPerms::READ_WRITE)
+            .expect("map control page");
+        let mut ctrl = vec![0_u8; HEAP_CTRL_LOCK_OFFSET as usize + 8];
+        ctrl[..8].copy_from_slice(&HEAP_BASE.to_le_bytes());
+        engine
+            .mem_write(CTRL_BASE, &ctrl)
+            .expect("seed control block");
+        let mut heap = GuestHeap::new(HEAP_BASE, HEAP_BASE + HEAP_SIZE as u64);
+        heap.attach_guest_control(CTRL_BASE);
+        let block = heap.alloc_coherent(&mut engine, 32);
+        assert_ne!(block, 0, "priming allocation");
+        assert!(heap.free_coherent(&mut engine, block), "prime free list");
+        (engine, heap, block)
+    }
+
+    fn head_of(engine: &mut wie_cpu::IcedCpu, ctrl: u64, size: u64) -> u64 {
+        let class = size_class_index(size);
+        read_u64(engine, GuestHeap::head_va(ctrl, class)).expect("read class head")
+    }
+
+    fn lock_word(engine: &mut wie_cpu::IcedCpu, ctrl: u64) -> u32 {
+        let mut bytes = [0_u8; 4];
+        engine
+            .mem_read(ctrl + HEAP_CTRL_LOCK_OFFSET, &mut bytes)
+            .expect("read lock word");
+        u32::from_le_bytes(bytes)
+    }
+
+    fn set_lock_word(engine: &mut wie_cpu::IcedCpu, ctrl: u64, value: u32) {
+        engine
+            .mem_write(ctrl + HEAP_CTRL_LOCK_OFFSET, &value.to_le_bytes())
+            .expect("write lock word");
+    }
+
+    /// The regression this lock exists for: a host pop that interleaves a guest
+    /// pop hands the same block to two owners, and the second owner's bytes land
+    /// in the first owner's live object.
+    ///
+    /// The guest side is simulated the way the stub holds it — the lock word set
+    /// — so the assertion is exactly the interleaving that cannot be allowed: the
+    /// host allocation must not take the free block while another thread holds
+    /// the word, and must take it once the word is released.
+    #[test]
+    fn a_host_allocation_waits_for_the_guest_heap_lock() {
+        const CTRL: u64 = 0x1002_0000;
+        let (engine, heap, free_block) = primed_heap();
+        let mut guest_engine = wie_cpu::IcedCpu::new_shared(&engine);
+        assert_eq!(head_of(&mut guest_engine, CTRL, 32), free_block);
+
+        // Another thread holds the lock, exactly as an in-guest stub does
+        // between its pop and its release.
+        set_lock_word(&mut guest_engine, CTRL, 1);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_mem = wie_cpu::IcedCpu::new_shared(&engine);
+        let mut worker_heap = heap.clone();
+        let worker = std::thread::spawn(move || {
+            let mut engine = worker_mem;
+            let block = worker_heap.alloc_coherent(&mut engine, 32);
+            let _ = tx.send(block);
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the host allocation took the free list while the guest heap lock was held"
+        );
+        // The head is untouched: still the free block, still one owner.
+        assert_eq!(head_of(&mut guest_engine, CTRL, 32), free_block);
+
+        set_lock_word(&mut guest_engine, CTRL, 0);
+        let allocated = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the host allocation completes once the lock is released");
+        assert_eq!(
+            allocated, free_block,
+            "after the release the freed block is what the host pops"
+        );
+        // The lock is not left held: the next guest stub would spin forever.
+        assert_eq!(lock_word(&mut guest_engine, CTRL), 0);
+        assert_eq!(
+            head_of(&mut guest_engine, CTRL, 32),
+            0,
+            "the popped block is off the list"
+        );
+        worker.join().expect("worker thread");
+    }
+
+    /// A host free waits for the same word: its push is a read-modify-write of
+    /// the class head, so racing a guest push can strand a block or make two
+    /// blocks share one link.
+    #[test]
+    fn a_host_free_waits_for_the_guest_heap_lock() {
+        const CTRL: u64 = 0x1002_0000;
+        let (engine, heap, free_block) = primed_heap();
+        let mut guest_engine = wie_cpu::IcedCpu::new_shared(&engine);
+        let mut other_heap = heap.clone();
+        // Drain the class so the assertion below can tell "untouched" from
+        // "pushed", then bump a second, distinct block to be the one freed.
+        let (popped, live_block) = {
+            let mut engine = wie_cpu::IcedCpu::new_shared(&engine);
+            let popped = other_heap.alloc_coherent(&mut engine, 32);
+            let live = other_heap.alloc_coherent(&mut engine, 32);
+            (popped, live)
+        };
+        assert_eq!(popped, free_block, "the primed free block is what pops");
+        assert_ne!(live_block, 0);
+        assert_ne!(live_block, free_block);
+        assert_eq!(head_of(&mut guest_engine, CTRL, 32), 0, "class drained");
+
+        set_lock_word(&mut guest_engine, CTRL, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_mem = wie_cpu::IcedCpu::new_shared(&engine);
+        let mut worker_heap = heap.clone();
+        let worker = std::thread::spawn(move || {
+            let mut engine = worker_mem;
+            let freed = worker_heap.free_coherent(&mut engine, live_block);
+            let _ = tx.send(freed);
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the host free pushed past the guest heap lock"
+        );
+        assert_eq!(
+            head_of(&mut guest_engine, CTRL, 32),
+            0,
+            "the class head is untouched while the lock is held"
+        );
+
+        set_lock_word(&mut guest_engine, CTRL, 0);
+        let freed = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the host free completes once the lock is released");
+        assert!(freed, "the block was live, so the free reports success");
+        assert_eq!(
+            head_of(&mut guest_engine, CTRL, 32),
+            live_block,
+            "the freed block is the new class head"
+        );
+        assert_eq!(lock_word(&mut guest_engine, CTRL), 0);
+        worker.join().expect("worker thread");
     }
 }
