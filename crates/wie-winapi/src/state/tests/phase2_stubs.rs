@@ -466,7 +466,59 @@ fn test_get_process_id_pseudohandle_returns_current_pid() {
     write_regs(&mut engine, u64::MAX, 0, 0, 0, 0);
     assert_eq!(
         dispatch_kernel32(&mut engine, &mut state, "GetProcessId"),
-        crate::kernel32::FAKE_CURRENT_PROCESS_ID
+        u64::from(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID)
+    );
+}
+
+/// A guest child process reports ITS pid from every identity API, and the parent
+/// resolves that pid back to the child — one value, no constant.
+///
+/// Chromium/Electron's handshake depends on both halves: the child names its
+/// mojo channel and shared memory by `GetCurrentProcessId()`, and the parent
+/// addresses it through the `PROCESS_INFORMATION.dwProcessId` it got back.
+#[test]
+fn test_child_session_reports_its_own_pid() {
+    /// The pid the parent would have allocated for this child.
+    const CHILD_PID: u32 = 0x1235;
+    /// The pid of the process that spawned it.
+    const PARENT_PID: u32 = wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID;
+
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    state.process.process_id = CHILD_PID;
+    state.process.parent_process_id = PARENT_PID;
+    state.kernel.threads =
+        crate::thread::ThreadState::with_tid_base(crate::thread::session_tid_base(CHILD_PID));
+
+    // `GetCurrentProcessId` is a dense-table handler, not an extra-dispatch one.
+    let current_pid = kernel32::handle_get_current_process_id(&mut HandlerContext::new(
+        &mut engine,
+        default_env(),
+        &mut state,
+    ))
+    .expect("GetCurrentProcessId")
+    .return_value;
+    assert_eq!(
+        current_pid,
+        u64::from(CHILD_PID),
+        "GetCurrentProcessId must answer the child's own pid"
+    );
+
+    write_regs(&mut engine, u64::MAX, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "GetProcessId"),
+        u64::from(CHILD_PID),
+        "GetProcessId(GetCurrentProcess()) must agree with GetCurrentProcessId"
+    );
+
+    // The child's primary thread lives in its own TID block, so a child's
+    // GetCurrentThreadId cannot collide with the parent's. Read `active` rather
+    // than `current_tid()`: the latter prefers this host thread's binding, which
+    // a previous test may have left behind.
+    assert_eq!(
+        state.kernel.threads.active.tid,
+        PRIMARY_THREAD_ID + crate::thread::TID_SESSION_STRIDE,
+        "the child's primary tid is offset out of the root's block"
     );
 }
 
