@@ -197,8 +197,9 @@ pub use crate::state::{
 pub use crate::state::pthread_return_trampoline_va;
 pub use crate::sync_obj::{
     INFINITE, KernelHandle, KernelObject, MultiWaitRequest, PendingSpawn, ProcessObject,
-    ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget, wait_multiple,
-    wait_multiple_step,
+    SrwWaitersHandle, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget,
+    release_srw_exclusive_fast, release_srw_shared_fast, try_acquire_srw_exclusive_fast,
+    try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
 };
 pub use crate::thread::{GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid};
 pub use crate::wake::{ThreadInbox, Wake, WakeHub};

@@ -36,6 +36,19 @@ enum VaFastOp {
     Protect,
 }
 
+/// Atomic SRWLock Try*/Release calls that skip the `shared_winapi` mutex.
+#[derive(Debug, Clone, Copy)]
+enum SrwFastOp {
+    /// `TryAcquireSRWLockExclusive` / `RtlTryAcquireSRWLockExclusive`.
+    TryAcquireExclusive,
+    /// `TryAcquireSRWLockShared` / `RtlTryAcquireSRWLockShared`.
+    TryAcquireShared,
+    /// `ReleaseSRWLockExclusive` / `RtlReleaseSRWLockExclusive`.
+    ReleaseExclusive,
+    /// `ReleaseSRWLockShared` / `RtlReleaseSRWLockShared`.
+    ReleaseShared,
+}
+
 /// One lock-free fast-path stop that ran without `shared_winapi`.
 ///
 /// The delegate journals, charges and times it exactly as it would a stop that
@@ -441,6 +454,8 @@ pub(crate) struct QuantumCore<'a> {
     heap: &'a Arc<Mutex<wie_winapi::port::GuestHeap>>,
     /// Lock-free `shared_winapi` wait accumulators (guest-side timing).
     lock_wait_stats: &'a LockWaitStats,
+    /// Detached SRWLock waiter registry for lock-free Try*/Release fast paths.
+    srw_waiters: Option<wie_winapi::port::SrwWaitersHandle>,
     /// Guest TID this executor drives.
     tid: u32,
     /// Inclusive end of the fake-API stop window (precomputed).
@@ -462,6 +477,7 @@ impl<'a> QuantumCore<'a> {
             winapi,
             heap,
             lock_wait_stats,
+            srw_waiters: None,
             tid,
             fake_api_end: config.layout.fake_api_end(),
         })
@@ -830,6 +846,105 @@ impl<'a> QuantumCore<'a> {
         Ok(Some(Step::Next))
     }
 
+    /// Classify a soft-table stop as a lock-free atomic SRWLock operation.
+    ///
+    /// None of `TryAcquireSRWLock*` / `ReleaseSRWLock*` touch `WinApiState`
+    /// beyond the detached `SrwWaitersHandle`, none can park, and none touch
+    /// `last_error`.
+    fn srw_fast_op(resolved: &ResolvedFakeApi) -> Option<SrwFastOp> {
+        if resolved.winapi_id.is_some()
+            || resolved.traits.exit_process()
+            || resolved.traits.guest_stub()
+        {
+            return None;
+        }
+        let name = resolved.name.as_str();
+        if resolved.library.eq_ignore_ascii_case("KERNEL32.dll") {
+            if name.eq_ignore_ascii_case("TryAcquireSRWLockExclusive") {
+                Some(SrwFastOp::TryAcquireExclusive)
+            } else if name.eq_ignore_ascii_case("TryAcquireSRWLockShared") {
+                Some(SrwFastOp::TryAcquireShared)
+            } else if name.eq_ignore_ascii_case("ReleaseSRWLockExclusive") {
+                Some(SrwFastOp::ReleaseExclusive)
+            } else if name.eq_ignore_ascii_case("ReleaseSRWLockShared") {
+                Some(SrwFastOp::ReleaseShared)
+            } else {
+                None
+            }
+        } else if resolved.library.eq_ignore_ascii_case("ntdll.dll") {
+            if name.eq_ignore_ascii_case("RtlTryAcquireSRWLockExclusive") {
+                Some(SrwFastOp::TryAcquireExclusive)
+            } else if name.eq_ignore_ascii_case("RtlTryAcquireSRWLockShared") {
+                Some(SrwFastOp::TryAcquireShared)
+            } else if name.eq_ignore_ascii_case("RtlReleaseSRWLockExclusive") {
+                Some(SrwFastOp::ReleaseExclusive)
+            } else if name.eq_ignore_ascii_case("RtlReleaseSRWLockShared") {
+                Some(SrwFastOp::ReleaseShared)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Try the lock-free atomic SRWLock fast path for `address`, avoiding
+    /// `shared_winapi` completely on high-frequency Try*/Release stops.
+    fn try_srw_fast<H: QuantumHooks>(
+        &mut self,
+        address: u64,
+        api_index: usize,
+        hooks: &mut H,
+    ) -> Result<Option<Step>> {
+        if !matches!(
+            wie_winapi::port::decode_fake_va(address),
+            Some(wie_winapi::port::FakeVa::Unresolved(_))
+        ) {
+            return Ok(None);
+        }
+        let Some(waiters) = self.srw_waiters.as_ref() else {
+            return Ok(None);
+        };
+        let Some(resolved) = resolve_fake_api_at(address, self.soft_apis()) else {
+            return Ok(None);
+        };
+        let Some(op) = Self::srw_fast_op(&resolved) else {
+            return Ok(None);
+        };
+        let timed = hooks.wants_timing().then(Instant::now);
+        let engine: &mut dyn CpuEngine = &mut *self.engine;
+        let lock_va = engine.read_rcx()?;
+        let return_value = match op {
+            SrwFastOp::TryAcquireExclusive => u64::from(
+                wie_winapi::port::try_acquire_srw_exclusive_fast(engine, self.tid, lock_va, waiters),
+            ),
+            SrwFastOp::TryAcquireShared => u64::from(
+                wie_winapi::port::try_acquire_srw_shared_fast(engine, self.tid, lock_va, waiters),
+            ),
+            SrwFastOp::ReleaseExclusive => {
+                let _ = wie_winapi::port::release_srw_exclusive_fast(
+                    engine, self.tid, lock_va, waiters,
+                );
+                0
+            }
+            SrwFastOp::ReleaseShared => {
+                let _ =
+                    wie_winapi::port::release_srw_shared_fast(engine, self.tid, lock_va, waiters);
+                0
+            }
+        };
+        let return_address = engine.return_from_win64_api(return_value)?;
+        hooks.on_fast_stop(FastStop {
+            resolved: &resolved,
+            api_index,
+            hook_address: address,
+            return_value,
+            return_address,
+            handler_ns: timed.map(|t0| t0.elapsed().as_nanos()),
+        });
+        Ok(Some(Step::Next))
+    }
+
     /// One iteration of the shared quantum state machine.
     ///
     /// Lock discipline mirrors the session pump exactly: the WinAPI lock is
@@ -848,6 +963,9 @@ impl<'a> QuantumCore<'a> {
         let running;
         {
             let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+            if self.srw_waiters.is_none() {
+                self.srw_waiters = Some(winapi_state.srw_waiters_handle());
+            }
             if winapi_state.active_tid() != self.tid {
                 winapi_state.activate_thread(self.tid);
             }
@@ -973,6 +1091,12 @@ impl<'a> QuantumCore<'a> {
             if outcome.code.hit
                 && !outcome.invalid_memory.hit
                 && let Some(step) = self.try_va_fast(outcome.code.address, api_index, hooks)?
+            {
+                return Ok(step);
+            }
+            if outcome.code.hit
+                && !outcome.invalid_memory.hit
+                && let Some(step) = self.try_srw_fast(outcome.code.address, api_index, hooks)?
             {
                 return Ok(step);
             }
