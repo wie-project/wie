@@ -128,21 +128,22 @@ impl super::GuestMemory {
         })
     }
 
-    /// Bounded re-resolve loop shared by [`Self::read`] and [`Self::write`].
+    /// Bounded re-resolve loop shared by [`Self::read`], [`Self::write`] and
+    /// [`Self::fetch_into`].
     ///
     /// Each turn re-runs `check_access`, so the page map — not the retry — decides
     /// whether the access is legal. On exhaustion the last attempt's own error is
     /// reported, and a churn that never settles is a fault with the reason spelled
     /// out: never a silent success.
-    fn data_access<F>(&self, op: &str, address: u64, mut attempt: F) -> Result<(), CpuError>
+    fn data_access<T, F>(&self, op: &str, address: u64, mut attempt: F) -> Result<T, CpuError>
     where
-        F: FnMut() -> Result<(), DataAccess>,
+        F: FnMut() -> Result<T, DataAccess>,
     {
         let mut attempts = 0_u32;
         loop {
             attempts = attempts.saturating_add(1);
             match attempt() {
-                Ok(()) => return Ok(()),
+                Ok(value) => return Ok(value),
                 Err(DataAccess::Fault(e)) => return Err(e),
                 Err(DataAccess::Retry) => {
                     if attempts >= DATA_ACCESS_ATTEMPTS {
@@ -288,20 +289,48 @@ impl super::GuestMemory {
     /// Fetch a full 4 KiB executable page in one permission check, for the VM
     /// translator's per-page instruction cache. Returns `false` if any byte of
     /// the page lacks execute permission or is unmapped.
+    ///
+    /// A generation bump that lands mid-check is retried rather than reported, for
+    /// the same reason [`Self::fetch_into`] is: the caller's fallback is a per
+    /// instruction fetch, and a `false` here that reached the translator as a
+    /// failed fetch is a translation that cannot be built for a valid page.
     pub(crate) fn fetch_exec_page(&self, page_va: u64, page_bytes: &mut [u8; 4096]) -> bool {
-        if self
-            .pages
-            .check_access(page_va, page_bytes.len(), protect::AccessKind::Execute)
-            .is_err()
-        {
-            return false;
+        let mut attempts = 0_u32;
+        loop {
+            attempts = attempts.saturating_add(1);
+            // Read before the check: the window that matters is the one the check
+            // and the copy straddle, not the copy alone.
+            let gen_start = self.generation();
+            if self
+                .pages
+                .check_access(page_va, page_bytes.len(), protect::AccessKind::Execute)
+                .is_err()
+            {
+                return false;
+            }
+            // The page's bytes are only known to be the arena's while the map has
+            // not moved: a concurrent decommit would hand the translation of a
+            // page the guest already released.
+            if self.generation() == gen_start {
+                return self
+                    .backend
+                    .fetch_into(page_va, page_bytes)
+                    .is_ok_and(|got| got == page_bytes.len());
+            }
+            if attempts >= DATA_ACCESS_ATTEMPTS {
+                return false;
+            }
+            std::thread::yield_now();
         }
-        self.backend
-            .fetch_into(page_va, page_bytes)
-            .is_ok_and(|got| got == page_bytes.len())
     }
 
     /// Instruction fetch into a small stack buffer after SPC (execute permission).
+    ///
+    /// Same re-resolve contract as [`Self::read`], and it matters more here: the
+    /// `vm` engine turns a fetch error into a guest access violation
+    /// (`VmCpu::unreadable`), so an error from losing a generation race delivers a
+    /// `#PF` for a page that is executable and mapped — an exec fault on a valid
+    /// `.text` prologue, whose re-probe through the (retrying) read path succeeds.
     pub(crate) fn fetch_into(
         &self,
         address: u64,
@@ -311,10 +340,24 @@ impl super::GuestMemory {
         if want == 0 {
             return Ok(0);
         }
-        // Fetch may shorten on the trailing edge of a mapping (same as backend
+        self.data_access("instruction fetch", address, || {
+            self.fetch_attempt(address, want, out)
+        })
+    }
+
+    /// One fetch attempt; see [`Self::fetch_into`].
+    fn fetch_attempt(
+        &self,
+        address: u64,
+        want: usize,
+        out: &mut [u8],
+    ) -> Result<usize, DataAccess> {
+        // The page's bytes are only known to be the arena's while the map has not
+        // moved, so the generation is compared around the copy, not before it.
+        let gen_start = self.generation();
+        // Fetch may shorten on the trailing edge of a mapping (same as the backend
         // default), but never past a permission boundary: try full length first,
         // then shrink until a legal prefix is found.
-        let gen_start = self.generation();
         let mut len = want;
         while len > 0 {
             if self
@@ -326,17 +369,22 @@ impl super::GuestMemory {
                     break;
                 };
                 if self.generation() != gen_start {
-                    return Err(crate::CpuError::Message(format!(
-                        "instruction fetch generation changed at {address:#x} (concurrent map/free)"
-                    )));
+                    return Err(DataAccess::Retry);
                 }
-                return self.backend.fetch_into(address, dst);
+                return match self.backend.fetch_into(address, dst) {
+                    Ok(got) => Ok(got),
+                    Err(e) => Err(if self.generation() == gen_start {
+                        DataAccess::Fault(e)
+                    } else {
+                        DataAccess::Retry
+                    }),
+                };
             }
             len = len.saturating_sub(1);
         }
-        Err(crate::CpuError::Message(format!(
+        Err(DataAccess::Fault(crate::CpuError::Message(format!(
             "instruction fetch unmapped {address:#x}"
-        )))
+        ))))
     }
 
     /// Host pointer to a mapped page's data (fast TLB).

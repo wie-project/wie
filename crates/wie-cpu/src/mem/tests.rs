@@ -1261,6 +1261,104 @@ fn a_peer_churn_of_another_region_never_faults_a_stable_access() {
     );
 }
 
+/// The same churn contract for an instruction fetch, which needs it more.
+///
+/// `read` and `write` have always re-resolved; a *fetch* reported the generation
+/// change as a hard error instead, and the `vm` engine turns a fetch error into
+/// `VmCpu::unreadable` — a guest `#PF` at the address it was about to translate.
+/// So one lost race delivered an exec fault at a valid `.text` prologue, and the
+/// runtime's re-probe of that fault (a *read*, which retries) came back clean:
+/// exactly the report that made a translation bug look likely. A fetch from a
+/// page that is executable and unmoved must therefore never fault either.
+#[test]
+fn a_peer_churn_of_another_region_never_faults_a_stable_fetch() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    const STABLE: u64 = 0x3200_0000;
+    const CHURN_HINT: u64 = 0x3300_0000;
+    const PAGE: usize = 0x1000;
+    const FETCHES: u32 = 100_000;
+
+    let mem = std::sync::Arc::new(std::sync::Mutex::new(GuestMemory::new()));
+    let primed = {
+        let mut m = mem.lock().expect("lock");
+        m.map(STABLE, 0x2000, crate::RwxPerms::ALL)
+            .expect("map stable region");
+        m.write(STABLE, &[0x90; 16]).expect("seed stable region");
+        m.virtual_alloc(
+            CHURN_HINT,
+            PAGE,
+            MEM_COMMIT | MEM_RESERVE,
+            protect::PAGE_READWRITE,
+        )
+        .expect("prime churn region")
+    };
+    let raw: *const GuestMemory = {
+        let guard = mem.lock().expect("lock");
+        std::ptr::from_ref(&*guard)
+    };
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let churn_cycles = std::sync::Arc::new(AtomicU64::new(0));
+    let mut failures: Vec<String> = Vec::new();
+    let mut unmapped_still_faults = false;
+
+    std::thread::scope(|scope| {
+        let w_mem = std::sync::Arc::clone(&mem);
+        let w_stop = std::sync::Arc::clone(&stop);
+        let w_cycles = std::sync::Arc::clone(&churn_cycles);
+        scope.spawn(move || {
+            let mut cur = primed;
+            while !w_stop.load(Ordering::Relaxed) {
+                let Ok(mut m) = w_mem.lock() else { break };
+                if m.virtual_free(cur, 0, MEM_RELEASE).is_err() {
+                    break;
+                }
+                match m.virtual_alloc(
+                    CHURN_HINT,
+                    PAGE,
+                    MEM_COMMIT | MEM_RESERVE,
+                    protect::PAGE_READWRITE,
+                ) {
+                    Ok(p) => cur = p,
+                    Err(_) => break,
+                }
+                w_cycles.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        // SAFETY: the reader only calls `&self` methods; the writer's `&mut` on the
+        // same `GuestMemory` is the race under test.
+        #[expect(unsafe_code)]
+        let reader = unsafe { &*raw };
+        std::thread::yield_now();
+        let mut out = [0_u8; 15];
+        for _ in 0..FETCHES {
+            if let Err(e) = reader.fetch_into(STABLE, &mut out) {
+                failures.push(format!("{e}"));
+            }
+        }
+        // A page the map never knew is still a fault, on the first attempt.
+        unmapped_still_faults = reader.fetch_into(STABLE + 0x40_0000, &mut out).is_err();
+        stop.store(true, Ordering::Relaxed);
+    });
+
+    assert!(
+        churn_cycles.load(Ordering::Relaxed) > 0,
+        "the churn thread never ran, so this test proves nothing (vacuous)"
+    );
+    assert!(
+        unmapped_still_faults,
+        "an unmapped page must still refuse a fetch; the re-resolve must not become a silent success"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {FETCHES} fetches from a mapped executable page faulted; first: {:?}",
+        failures.len(),
+        failures.first()
+    );
+}
+
 /// The host page size the arena layer keys its per-frame cache by.
 fn host_frame_size() -> u64 {
     u64::try_from(crate::mem::alloc::host_page_size()).expect("host page size")
