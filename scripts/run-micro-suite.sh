@@ -222,6 +222,9 @@ run_suite() {
     # Spawn CHILD half of the CreateProcess pair — validated indirectly by
     # spawn_child.exe, which stages and supervises it inside a bottle.
     "child_proc.exe"
+    # Mojo channel CHILD halves: staged into their parent's bottle and driven
+    # by it (the inherited pipe handle arrives on the command line).
+    "mojo_child.exe" "mojo_child_fs.exe"
     # Instruction-gap targets: forms the backends do not run yet, each check
     # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
     # drop its entry here once it exits 0.
@@ -325,6 +328,20 @@ run_suite() {
         cp "$OUT/modules.exe" "$MODULES_ROOT/drive_c/App/"
         run_bottle_n2 "$MODULES_ROOT/drive_c/App/modules.exe" "$MODULES_ROOT" </dev/null
         rm -rf "$MODULES_ROOT"
+        ;;
+      mojo_pipe.exe|mojo_pipe_fs.exe)
+        # Named-pipe Mojo handshake: the child half must sit in the same bottle
+        # at drive_c's root, because the spawn path is a compile-time
+        # `C:\mojo_child.exe` (or `mojo_child_fs.exe` for the CRT-free twin).
+        MOJO_ROOT="$(mktemp -d)"
+        mkdir -p "$MOJO_ROOT/drive_c"
+        mojo_child="mojo_child.exe"
+        [[ "${exe##*/}" == "mojo_pipe_fs.exe" ]] && mojo_child="mojo_child_fs.exe"
+        cp "$OUT/$mojo_child" "$MOJO_ROOT/drive_c/$mojo_child"
+        run_bottle_n2 "$exe" "$MOJO_ROOT" </dev/null
+        local mojo_rc=$?
+        rm -rf "$MOJO_ROOT"
+        return "$mojo_rc"
         ;;
       msvcrt_gaps.exe)
         # fgetwc/getc consume injected console stdin ("AB"); without it the
@@ -531,6 +548,22 @@ run_suite() {
     # child at drive_c's root, because the spawn path is a compile-time
     # `C:\child_proc.exe`. Without it the guest fails with ERROR_FILE_NOT_FOUND
     # and the identity assertions never run.
+    # The Mojo handshake pair: the child half must sit at drive_c's root, the
+    # same staging the `all` sweep gives it.
+    if [[ "${ONLY_EXE}" == "mojo_pipe" || "${ONLY_EXE}" == "mojo_pipe_fs" ]]; then
+      local mojo_root mojo_child
+      mojo_child="mojo_child.exe"
+      [[ "${ONLY_EXE}" == "mojo_pipe_fs" ]] && mojo_child="mojo_child_fs.exe"
+      make -C "$ROOT/micro-exes" "out/${mojo_child%.exe}.exe" >/dev/null
+      mojo_root="$(mktemp -d)"
+      mkdir -p "$mojo_root/drive_c"
+      cp "$OUT/$mojo_child" "$mojo_root/drive_c/$mojo_child"
+      run_one "$target" --root "$mojo_root" "${args[@]+"${args[@]}"}"
+      local mojo_rc=$?
+      rm -rf "$mojo_root"
+      return "$mojo_rc"
+    fi
+
     if [[ "${ONLY_EXE}" == "spawn_child" || "${ONLY_EXE}" == "worker_spawn" ]]; then
       make -C "$ROOT/micro-exes" child_proc >/dev/null
       local spawn_root
