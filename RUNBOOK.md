@@ -186,6 +186,7 @@ This is the complete list. There is no shortlist anywhere else, and a switch not
 | `WIE_GUEST_DLLS_URL=<base>` | Download guest DLLs from `<base>/<name>.dll` instead of the pinned GitHub release, for a mirror or a local server. The pinned sha256 still applies. |
 | `WIE_DLL_OVERRIDES="name=policy;..."` | Hybrid DLL boundary overrides, Wine syntax: `native`/`n`, `builtin`/`b`, `native,builtin`/`n,b`, `builtin,native`/`b,n`, and `*` as a wildcard |
 | `WIE_GUEST_ENV="NAME=VALUE;..."` | Environment variable pairs injected into the guest process |
+| `WIE_HEAP_TCACHE=0` | Turn off the per-thread process-heap caches (default **on**). Each guest thread keeps a small thread-local free list per size class in a block its TEB points at, so the common `HeapAlloc`/`HeapFree` in guest code takes no atomics; `0` leaves every TEB slot clear and the helpers use the shared lock-free free lists instead — same allocator, no caches. A heap symptom that disappears with `0` is a thread-cache bug (a block stranded in a cache, or a cache entry the host mis-read while flushing); one that survives is in the shared lists. |
 | `WIE_UI_LANGID` | Pin the guest Windows UI language, for example `0x409`, `en-US` or `fr` |
 | `WIE_D3D9=cpu` \| `gpu` | D3D9 frame path, default **cpu**. The two paths are described below. |
 | `WIE_D3D9_SCALE=2\|4\|8` | D3D9 render-resolution divisor, upscaled on `Present` |
