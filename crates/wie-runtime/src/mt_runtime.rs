@@ -806,6 +806,10 @@ pub(crate) struct ProcessConfig {
     pub stop_signal: wie_cpu::StopSignal,
     /// Guest thread id of the primary (entry-point) thread.
     pub primary_tid: GuestTid,
+    /// This process's guest pid, written into every worker TEB's
+    /// `ClientId.UniqueProcess` so a worker's `GetCurrentProcessId` (served
+    /// in-guest from the TEB) agrees with the process it runs in.
+    pub process_id: u32,
     /// Statically-loaded guest DLLs awaiting `DllMain(PROCESS_ATTACH)`, in
     /// load order (dependencies before dependents). The session pump runs
     /// them before dispatching the exe entry point.
@@ -1069,6 +1073,8 @@ impl ProcessResources {
         // page above the primary TEB (see session init).
         let peb_va = self.layout().peb.base;
 
+        // The process's pid, read once for every worker TEB in this drain.
+        let process_id = self.config.process_id;
         for spawn in spawns {
             let tid = spawn.tid;
             // A worker must never start without a distinct TEB page: allocate
@@ -1114,7 +1120,7 @@ impl ProcessResources {
                 stack_top,
                 stack_limit: spawn.stack_base,
                 peb_va,
-                client_process_id: wie_cpu::guest_layout::FAKE_GUEST_PROCESS_ID,
+                client_process_id: u64::from(process_id),
                 client_thread_id: u64::from(tid),
             };
             let winapi = Arc::clone(&shared_winapi);
@@ -1902,9 +1908,14 @@ mod tests {
             current_directory: r"C:\".to_owned(),
             command_line: "teb-test.exe".to_owned(),
         };
-        let winapi_state =
-            crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-                .expect("winapi state");
+        let winapi_state = crate::memory::default_winapi_state(
+            &DEFAULT_LAYOUT,
+            Arc::new(Vec::new()),
+            &process,
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            0,
+        )
+        .expect("winapi state");
         // The shared guest memory: primary engine + every worker share it.
         let primary_cpu = IcedCpu::open_x86_64();
         let mem = Arc::clone(primary_cpu.guest_mem_arc());
@@ -1943,6 +1954,7 @@ mod tests {
             stop_bitmap: Arc::<[u8]>::from(vec![0_u8; DEFAULT_LAYOUT.fake_api.size / 8]),
             stop_signal: winapi_state.stop_signal(),
             primary_tid: GuestTid(wie_winapi::port::PRIMARY_THREAD_ID),
+            process_id: wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
             static_dll_mains: Vec::new(),
         };
         let heap = winapi_state.heap_arc();
@@ -2113,6 +2125,8 @@ mod tests {
             &crate::DEFAULT_LAYOUT,
             Arc::new(Vec::new()),
             &process,
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            0,
         )
         .expect("winapi state");
         let state = Mutex::new(state);

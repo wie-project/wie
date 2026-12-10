@@ -747,6 +747,8 @@ pub(crate) fn default_winapi_state(
     layout: &RuntimeMemoryLayout,
     executable_file_bytes: std::sync::Arc<Vec<u8>>,
     process: &wie_pe::ProcessIdentity,
+    process_id: u32,
+    parent_process_id: u32,
 ) -> Result<wie_winapi::port::WinApiState> {
     let heap_size =
         u64::try_from(layout.process_heap.size).context("heap size does not fit u64")?;
@@ -781,6 +783,8 @@ pub(crate) fn default_winapi_state(
         environment,
         bottle_root: crate::knobs::bottle_root_from_env(),
         drive_d_root: crate::knobs::drive_d_root_from_env(),
+        process_id,
+        parent_process_id,
     })
 }
 

@@ -618,15 +618,6 @@ impl<'a> QuantumCore<'a> {
         &self.config.soft_apis
     }
 
-    /// Guest TID of this session's primary thread.
-    ///
-    /// A child session's primary thread carries the same constant, so the
-    /// child-spawn body reports it as the child's `dwThreadId` from either the
-    /// primary pump or a worker.
-    pub(crate) fn primary_tid(&self) -> u32 {
-        self.config.primary_tid.0
-    }
-
     /// Run `f` with the engine and the WinAPI lock held. The lock is released
     /// when `f` returns — callers that must block (bridges, waits) do so
     /// outside `with_locked`.
@@ -1856,9 +1847,14 @@ mod tests {
             current_directory: r"C:\".to_owned(),
             command_line: "quantum-test.exe".to_owned(),
         };
-        let winapi_state =
-            crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-                .expect("winapi state");
+        let winapi_state = crate::memory::default_winapi_state(
+            &DEFAULT_LAYOUT,
+            Arc::new(Vec::new()),
+            &process,
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            0,
+        )
+        .expect("winapi state");
         let heap = winapi_state.heap_arc();
         let config = ProcessConfig {
             soft_apis: SoftApiTable::default(),
@@ -1875,6 +1871,7 @@ mod tests {
             stop_bitmap: Arc::<[u8]>::from(Vec::<u8>::new()),
             stop_signal: winapi_state.stop_signal(),
             primary_tid: GuestTid(wie_winapi::port::PRIMARY_THREAD_ID),
+            process_id: wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
             static_dll_mains: Vec::new(),
         };
         (
