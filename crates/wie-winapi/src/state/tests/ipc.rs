@@ -1279,3 +1279,140 @@ fn rpc_com_class_object_registration_across_sessions() {
     .expect("CoRevokeClassObject twice");
     assert_eq!(revoked_again.return_value, 0x8004_01DF, "CO_E_OBJNOTREG");
 }
+
+/// A pagefile-backed section created with no name is process-private, and it
+/// must succeed: Chromium creates its shared-memory regions and its
+/// `FieldTrialAllocator` this way on every startup, and treats a NULL handle as
+/// fatal (`base::TerminateBecauseOutOfMemory`). The handle is the only name it
+/// has, so `NtQuerySection` is the one way to ask what it is — and that is what
+/// sizes the buffer the caller then maps.
+#[test]
+fn mapping_anonymous_pagefile_section_is_private_and_queryable() {
+    const SECTION_BASIC_INFORMATION: u64 = 0;
+    const SECTION_BASIC_SIZE: u32 = 24;
+    const SECTION_INFO_VA: u64 = 0x6000;
+    const RETURN_LENGTH_VA: u64 = 0x6100;
+    const SIZE: u64 = 0x1_0000;
+
+    let (mut engine, mut state) = engine_and_state();
+    // CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL)
+    write_regs(&mut engine, u64::MAX, 0, 4, 0, STACK_TOP);
+    set_arg(&mut engine, 4, SIZE);
+    set_arg(&mut engine, 5, 0);
+    let created = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileMappingW");
+    let handle = created.return_value;
+    assert_ne!(handle, 0, "an unnamed pagefile section must be created");
+    assert_eq!(state.process.last_error, 0);
+    let section = state.ipc().section(handle).expect("the section object");
+    assert_eq!(section.size(), SIZE);
+    assert!(
+        crate::ipc::open_named_section("").is_none(),
+        "an anonymous section joins no registry entry"
+    );
+
+    // The second one is a different section, not the same object again.
+    write_regs(&mut engine, u64::MAX, 0, 4, 0, STACK_TOP);
+    set_arg(&mut engine, 4, SIZE);
+    set_arg(&mut engine, 5, 0);
+    let second = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileMappingW again");
+    assert_ne!(second.return_value, handle);
+    assert!(
+        !Arc::ptr_eq(
+            &state.ipc().section(handle).expect("first section"),
+            &state
+                .ipc()
+                .section(second.return_value)
+                .expect("second section")
+        ),
+        "each anonymous section is its own object"
+    );
+
+    // NtQuerySection(SectionBasicInformation) answers the length the caller
+    // created it with, which is what a shared-buffer caller sizes its view by.
+    write_regs(
+        &mut engine,
+        handle,
+        SECTION_BASIC_INFORMATION,
+        SECTION_INFO_VA,
+        u64::from(SECTION_BASIC_SIZE),
+        STACK_TOP,
+    );
+    set_arg(&mut engine, 4, RETURN_LENGTH_VA);
+    let queried = crate::ntdll::dispatch_ntdll(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        "NtQuerySection",
+    )
+    .expect("dispatch NtQuerySection")
+    .expect("handled");
+    assert_eq!(queried.return_value, 0, "STATUS_SUCCESS");
+    let info = {
+        let mut buffer = [0_u8; SECTION_BASIC_SIZE as usize];
+        engine
+            .mem_read(SECTION_INFO_VA, &mut buffer)
+            .expect("read info");
+        buffer
+    };
+    assert_eq!(
+        u64::from_le_bytes(info[16..24].try_into().expect("Size")),
+        SIZE
+    );
+    assert_eq!(
+        u32::from_le_bytes(info[8..12].try_into().expect("SectionAttributes")),
+        0x0800_0000,
+        "SEC_COMMIT"
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, RETURN_LENGTH_VA),
+        SECTION_BASIC_SIZE
+    );
+}
+
+/// `NtQuerySection` on a handle that is not a section is `STATUS_INVALID_HANDLE`,
+/// and on a class WIE does not model it is `STATUS_INVALID_INFO_CLASS` — it
+/// never invents a size.
+#[test]
+fn nt_query_section_rejects_what_it_cannot_answer() {
+    let (mut engine, mut state) = engine_and_state();
+    write_regs(&mut engine, 0xDEAD, 0, 0x6000, 24, STACK_TOP);
+    set_arg(&mut engine, 4, 0);
+    let invalid = crate::ntdll::dispatch_ntdll(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        "NtQuerySection",
+    )
+    .expect("dispatch NtQuerySection")
+    .expect("handled");
+    assert_eq!(invalid.return_value, 0xC000_0008, "STATUS_INVALID_HANDLE");
+
+    // A real section, but asked for its image information: not an image.
+    write_regs(&mut engine, u64::MAX, 0, 4, 0, STACK_TOP);
+    set_arg(&mut engine, 4, 0x1000);
+    set_arg(&mut engine, 5, 0);
+    let created = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileMappingW");
+    write_regs(&mut engine, created.return_value, 1, 0x6000, 24, STACK_TOP);
+    set_arg(&mut engine, 4, 0);
+    let wrong_class = crate::ntdll::dispatch_ntdll(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        "NtQuerySection",
+    )
+    .expect("dispatch NtQuerySection")
+    .expect("handled");
+    assert_eq!(
+        wrong_class.return_value, 0xC000_0003,
+        "STATUS_INVALID_INFO_CLASS"
+    );
+}

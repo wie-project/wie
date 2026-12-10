@@ -1056,6 +1056,119 @@ fn test_lock_file_validates_handle() {
     assert_eq!(state.process.last_error, 6); // ERROR_INVALID_HANDLE
 }
 
+/// `LockFileEx` on a range another handle holds exclusively must report
+/// `ERROR_LOCK_VIOLATION` under `LOCKFILE_FAIL_IMMEDIATELY`, grant a shared
+/// range that does not conflict, and release what `UnlockFileEx` names.
+#[test]
+fn test_lock_file_ex_reports_conflicts_and_releases() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let lock_first = 0x1234_u64;
+    let lock_second = 0x5678_u64;
+    let overlapped_va = 0x8000_u64;
+    let first = crate::OpenGuestFile {
+        handle: lock_first,
+        path: Arc::from(r"C:\lockme.dat"),
+        bytes: Vec::new(),
+        cursor: 0,
+        host_path: None,
+        streaming: false,
+        guest_slot_index: None,
+        host_dirty: false,
+        delete_on_close: false,
+        null_device: false,
+    };
+    let second = crate::OpenGuestFile {
+        handle: lock_second,
+        ..first.clone()
+    };
+    state.file_io.open_files.insert(lock_first, first);
+    state.file_io.open_files.insert(lock_second, second);
+    // OVERLAPPED at 0x8000: offset 0, no high half.
+    engine
+        .mem_write(overlapped_va + 0x10, &0_u32.to_le_bytes())
+        .expect("OVERLAPPED.Offset");
+    engine
+        .mem_write(overlapped_va + 0x14, &0_u32.to_le_bytes())
+        .expect("OVERLAPPED.OffsetHigh");
+
+    // First handle: exclusive, whole file (length 0 = to EOF).
+    write_regs(&mut engine, lock_first, 0x2, 0, 0, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
+        .expect("length high");
+    engine
+        .mem_write(STACK_TOP + 0x30, &overlapped_va.to_le_bytes())
+        .expect("lpOverlapped");
+    let exclusive = kernel32::handle_lock_file_ex(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("LockFileEx");
+    assert_eq!(exclusive.return_value, 1);
+    assert_eq!(state.process.last_error, 0);
+
+    // Second handle, same range, FAIL_IMMEDIATELY: the conflict is reported.
+    write_regs(&mut engine, lock_second, 0x1, 0, 0, STACK_TOP);
+    let conflicted = kernel32::handle_lock_file_ex(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("LockFileEx");
+    assert_eq!(conflicted.return_value, 0);
+    assert_eq!(state.process.last_error, 33, "ERROR_LOCK_VIOLATION");
+
+    // A shared lock on the same range still conflicts with an exclusive one.
+    write_regs(&mut engine, lock_second, 0x1, 0, 0, STACK_TOP);
+    let shared = kernel32::handle_lock_file_ex(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("LockFileEx");
+    assert_eq!(shared.return_value, 0);
+    assert_eq!(state.process.last_error, 33);
+
+    // Unlocking a range nobody locked reports ERROR_NOT_LOCKED (158).
+    write_regs(&mut engine, lock_second, 0, 0, 0, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x28, &overlapped_va.to_le_bytes())
+        .expect("lpOverlapped");
+    let not_locked = kernel32::handle_unlock_file_ex(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("UnlockFileEx");
+    assert_eq!(not_locked.return_value, 0);
+    assert_eq!(state.process.last_error, 158, "ERROR_NOT_LOCKED");
+
+    // The owner releases it, and the range is free again.
+    write_regs(&mut engine, lock_first, 0, 0, 0, STACK_TOP);
+    let released = kernel32::handle_unlock_file_ex(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("UnlockFileEx");
+    assert_eq!(released.return_value, 1);
+    assert!(state.file_io.file_locks.is_empty());
+
+    write_regs(&mut engine, lock_second, 0x3, 0, 0, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x30, &overlapped_va.to_le_bytes())
+        .expect("lpOverlapped");
+    let granted = kernel32::handle_lock_file_ex(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("LockFileEx");
+    assert_eq!(granted.return_value, 1);
+}
+
 #[test]
 fn test_set_file_valid_data_validates_handle() {
     let mut engine = test_engine();
