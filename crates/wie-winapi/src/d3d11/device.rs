@@ -47,12 +47,48 @@ use crate::{HandlerContext, WinApiHandlerResult};
 const CREATE_DEVICE_ACCEPTED: u32 =
     CREATE_DEVICE_DEBUG | CREATE_DEVICE_SINGLETHREADED | 0x10 /* BGRA_SUPPORT */;
 
-/// The IID of `IDXGIDevice` = `{54EC77FA-1377-44E6-8C32-88FD5F44C84C}`.
+/// The IID of `IDXGIDevice` = `{54EC77FA-1377-44E6-8C32-88FD5F44C84C}`, defined
+/// with DXGI's other interface ids and re-exported here for this module's
+/// `QueryInterface` table.
+pub(crate) use crate::dxgi::IID_IDXGI_DEVICE;
+
+/// Every IID the `IDXGIDevice` façade answers: `IDXGIDevice` … `IDXGIDevice4`.
 ///
-/// A `GUID` in memory is `{ u32, u16, u16, u8[8] }` little-endian.
-pub(crate) const IID_IDXGI_DEVICE: [u8; 16] = [
-    0xFA, 0x77, 0xEC, 0x54, 0x77, 0x13, 0xE6, 0x44, 0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C,
+/// The ladder is not decoration. ANGLE's `Renderer11::initialize` gates the
+/// whole renderer on `mDevice.As(IDXGIDevice2)` whenever the native display is
+/// not an `HWND` of this process — "DXGI 1.2 required to present to HWNDs owned
+/// by another process" — and a Chromium GPU process presents into a window its
+/// browser process owns. A device that answered only `IDXGIDevice` therefore
+/// refused `eglInitialize` outright.
+pub(crate) const DXGI_DEVICE_IIDS: &[[u8; 16]] = &[
+    IID_IDXGI_DEVICE,
+    // `IDXGIDevice1` = `{77DB970F-6276-48BA-BA28-070143B4392C}`.
+    [
+        0x0F, 0x97, 0xDB, 0x77, 0x76, 0x62, 0xBA, 0x48, 0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39,
+        0x2C,
+    ],
+    // `IDXGIDevice2` = `{05008617-FBFD-4051-A790-144884B4F6A9}`.
+    [
+        0x17, 0x86, 0x00, 0x05, 0xFD, 0xFB, 0x51, 0x40, 0xA7, 0x90, 0x14, 0x48, 0x84, 0xB4, 0xF6,
+        0xA9,
+    ],
+    // `IDXGIDevice3` = `{6007896C-3244-4AFD-BF18-A6D3BEDA5023}`.
+    [
+        0x6C, 0x89, 0x07, 0x60, 0x44, 0x32, 0xFD, 0x4A, 0xBF, 0x18, 0xA6, 0xD3, 0xBE, 0xDA, 0x50,
+        0x23,
+    ],
+    // `IDXGIDevice4` = `{95B4F95F-D8DA-4CA4-9EE6-3B76D5968A10}`.
+    [
+        0x5F, 0xF9, 0xB4, 0x95, 0xDA, 0xD8, 0xA4, 0x4C, 0x9E, 0xE6, 0x3B, 0x76, 0xD5, 0x96, 0x8A,
+        0x10,
+    ],
 ];
+
+/// Whether `iid` names one of the `IDXGIDevice` ladder's interfaces.
+#[must_use]
+pub(crate) fn is_dxgi_device_iid(iid: &[u8; 16]) -> bool {
+    DXGI_DEVICE_IIDS.iter().any(|candidate| candidate == iid)
+}
 
 /// The interface id of the `IDXGIDevice`-answering object a device's
 /// `QueryInterface` hands out.
@@ -63,8 +99,10 @@ pub(crate) const IID_IDXGI_DEVICE: [u8; 16] = [
 /// adapter) rather than a DXGI object with its own registry entry.
 pub(crate) const IFACE_DXGI_DEVICE: u16 = IFACE_CLASS_LINKAGE + 1;
 
-/// `IDXGIDevice`'s vtable size.
-pub(crate) const DXGI_DEVICE_SLOTS: u8 = 12;
+/// `IDXGIDevice`'s vtable size: `IUnknown` + `IDXGIObject` (four), `GetAdapter`,
+/// `CreateSurface`, `QueryResourceResidency`, the two thread-priority slots, and
+/// the twelve `IDXGIDevice` … `…Device4` additions.
+pub(crate) const DXGI_DEVICE_SLOTS: u8 = 20;
 
 /// `IDXGIAdapter` is DXGI's own object, so this module asks `dxgi.rs` for one
 /// rather than building a second adapter table.
@@ -685,14 +723,36 @@ pub(crate) fn create_dxgi_device(ctx: &mut HandlerContext<'_>) -> Result<Option<
 }
 
 /// Dispatch the `IDXGIDevice` façade's slots.
+///
+/// The vtable is DXGI's, not D3D11's: after `IUnknown` comes the four
+/// `IDXGIObject` slots, so slot 3 is `SetPrivateData` — *not* the
+/// `ID3D11DeviceChild::GetDevice` that [`dispatch_child_slots`] answers at that
+/// index for every D3D11 object. Sharing that helper here would write the
+/// device pointer over the caller's `pGuid`.
 pub(crate) fn dispatch_dxgi_device(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
-    if let Some(result) = dispatch_child_slots(ctx, slot, IFACE_DXGI_DEVICE)? {
+    // `IUnknown` — including the `QueryInterface` that upgrades this pointer to
+    // `IDXGIDevice1` … `…Device4` — is the same on every host object.
+    if slot <= 2
+        && let Some(result) = dispatch_child_slots(ctx, slot, IFACE_DXGI_DEVICE)?
+    {
         return Ok(result);
     }
     match slot {
+        // 3: SetPrivateData, 4: SetPrivateDataInterface — accepted and dropped.
+        3 | 4 => Ok(ctx.finish(S_OK)?),
+        // 5: GetPrivateData — nothing stores a private-data blob, so a read
+        //    reports the absence.
+        5 => Ok(ctx.finish(DXGI_ERROR_INVALID_CALL)?),
+        // 6: GetParent(this, riid, ppParent) — the adapter is this device's
+        //    parent, the same object `GetAdapter` hands out.
+        6 => {
+            let out = ctx.engine.read_r8()?;
+            let adapter = crate::dxgi::create_adapter_object(ctx)?;
+            hand_out(ctx, adapter, out)
+        }
         DXGI_DEVICE_GET_ADAPTER => {
             let out = ctx.engine.read_rdx()?;
             let adapter = crate::dxgi::create_adapter_object(ctx)?;
@@ -718,6 +778,52 @@ pub(crate) fn dispatch_dxgi_device(
             }
             ctx.finish(S_OK)
         }
+        // 12: SetMaximumFrameLatency — WIE has no frame-latency queue to size;
+        //     the frames it renders are finished when `Present` returns.
+        12 => Ok(ctx.finish(S_OK)?),
+        // 13: GetMaximumFrameLatency(this, pMaxLatency) — D3D11's own default.
+        13 => {
+            let out = ctx.engine.read_rdx()?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            crate::guest_memory::write_u32(&mut *ctx.engine, out, 1)?;
+            ctx.finish(S_OK)
+        }
+        // 14: OfferResources, 18: OfferResources1 — a resource offered for
+        //     eviction stays resident: WIE's CPU mirror is the source of truth
+        //     and dropping it would only have to be rebuilt.
+        14 | 18 => Ok(ctx.finish(S_OK)?),
+        // 15: ReclaimResources, 19: ReclaimResources1(this, NumResources,
+        //     ppResources, pDiscarded) — nothing was discarded, so every
+        //     resource comes back intact. Answering `pDiscarded = FALSE` is what
+        //     tells the guest its data survived.
+        15 | 19 => {
+            let count = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "ReclaimResources")?;
+            let discarded = ctx.engine.read_r8()?;
+            if discarded != 0 {
+                for index in 0..count {
+                    let address = discarded.saturating_add(u64::from(index).saturating_mul(4));
+                    crate::guest_memory::write_u32(&mut *ctx.engine, address, 0)?;
+                }
+            }
+            ctx.finish(S_OK)
+        }
+        // 16: EnqueueSetEvent(this, hEvent) — the event is signalled when the
+        //     device's work retires, and WIE's device work *has* retired by the
+        //     time the call returns, so the signal is due now. Leaving it
+        //     unsignalled would park a guest thread on a frame that already
+        //     exists.
+        16 => {
+            let event = ctx.engine.read_rdx()?;
+            if let Some(crate::KernelObject::Event(signal)) = ctx.state.kernel.sync.object(event) {
+                signal.set();
+            }
+            ctx.finish(S_OK)
+        }
+        // 17: Trim — release cached device memory. Nothing is cached, so the
+        //     request is already satisfied.
+        17 => Ok(ctx.finish(S_OK)?),
         _ => Ok(ctx.finish(E_NOTIMPL)?),
     }
 }

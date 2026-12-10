@@ -242,8 +242,9 @@ pub(crate) const IFACE_CLASS_LINKAGE: u16 = EXT_COM_D3D11_BASE + 0x18;
 
 /// `ID3D11Device`: `IUnknown` + 40 methods.
 pub(crate) const DEVICE_SLOTS: u8 = 43;
-/// `ID3D11DeviceContext`: `IUnknown` + 105 methods.
-pub(crate) const CONTEXT_SLOTS: u8 = 108;
+/// `ID3D11DeviceContext`: `IUnknown` + 105 methods, then the fourteen
+/// `ID3D11DeviceContext1` additions.
+pub(crate) const CONTEXT_SLOTS: u8 = 122;
 /// `ID3D11Buffer`: `IUnknown` + `DeviceChild` + `Resource` + `GetDesc`.
 pub(crate) const BUFFER_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS + RESOURCE_SLOTS + 1;
 /// `ID3D11Texture*`: as a buffer, with `GetDesc`.
@@ -295,6 +296,52 @@ pub(crate) const IFACE_SLOTS: &[(u16, u8)] = &[
     (IFACE_CLASS_LINKAGE, CLASS_LINKAGE_SLOTS),
     (device::IFACE_DXGI_DEVICE, device::DXGI_DEVICE_SLOTS),
 ];
+
+// ── Interface identities ────────────────────────────────────────────────
+//
+// A `GUID` in memory is `{ u32, u16, u16, u8[8] }`, little-endian. COM requires
+// an object to answer a `QueryInterface` for the interface it already is, and a
+// guest uses that as a validity test — ANGLE's `egl::Display::initialize` QIs a
+// device for `IID_ID3D11Device` and calls a refusal "Invalid D3D device passed
+// into EGLDeviceEXT" — so the device and its immediate context answer their own
+// names. The rest of the family answers `IUnknown` only; a guest reaching for an
+// interface WIE does not model gets `E_NOINTERFACE`, which is the honest answer.
+
+/// `IID_ID3D11Device` = `{DB6F6DDB-AC77-4E88-8253-819DF9BBF140}`.
+pub(crate) const IID_ID3D11_DEVICE: [u8; 16] = [
+    0xDB, 0x6D, 0x6F, 0xDB, 0x77, 0xAC, 0x88, 0x4E, 0x82, 0x53, 0x81, 0x9D, 0xF9, 0xBB, 0xF1, 0x40,
+];
+
+/// `IID_ID3D11DeviceContext` = `{C0BFA96C-E089-44FB-8EAF-26F8796190DA}`.
+pub(crate) const IID_ID3D11_DEVICE_CONTEXT: [u8; 16] = [
+    0x6C, 0xA9, 0xBF, 0xC0, 0x89, 0xE0, 0xFB, 0x44, 0x8E, 0xAF, 0x26, 0xF8, 0x79, 0x61, 0x90, 0xDA,
+];
+
+/// `IID_ID3D11DeviceContext1` = `{BB2C6FAA-B5FB-4082-8E6B-388B8CFA90E1}`.
+///
+/// Answerable because [`CONTEXT_SLOTS`] covers the fourteen methods `…Context1`
+/// adds; a version whose vtable WIE does not size is refused rather than handed
+/// out as a shorter table a guest would call past.
+pub(crate) const IID_ID3D11_DEVICE_CONTEXT1: [u8; 16] = [
+    0xAA, 0x6F, 0x2C, 0xBB, 0xFB, 0xB5, 0x82, 0x40, 0x8E, 0x6B, 0x38, 0x8B, 0x8C, 0xFA, 0x90, 0xE1,
+];
+
+/// The IIDs each object answers as *its own* interface, keyed by interface id.
+pub(crate) const OWN_IIDS: &[(u16, &[[u8; 16]])] = &[
+    (IFACE_DEVICE, &[IID_ID3D11_DEVICE]),
+    (
+        IFACE_DEVICE_CONTEXT,
+        &[IID_ID3D11_DEVICE_CONTEXT, IID_ID3D11_DEVICE_CONTEXT1],
+    ),
+];
+
+/// Whether `iface` answers `iid` as its own interface.
+fn answers_own_iid(iface: u16, iid: &[u8; 16]) -> bool {
+    OWN_IIDS
+        .iter()
+        .find(|(entry, _)| *entry == iface)
+        .is_some_and(|(_, iids)| iids.contains(iid))
+}
 
 /// The vtable size of `iface`, or `None` for an id this module does not own.
 pub(crate) fn iface_slots(iface: u16) -> Option<u8> {
@@ -371,20 +418,46 @@ pub(crate) fn dispatch_child_slots(
             if riid != 0 {
                 crate::guest_memory::read_bytes(&mut *ctx.engine, riid, &mut iid)?;
             }
+            // An object answers its own interface id, which is what COM requires
+            // and what a guest validates a pointer with.
+            if answers_own_iid(interface, &iid) {
+                ctx.state.d3d11().add_ref(this);
+                crate::guest_memory::write_u64(&mut *ctx.engine, ppv, this)?;
+                return Ok(Some(ctx.finish(S_OK)?));
+            }
             // Every object answers `IUnknown`, and a device additionally answers
-            // `IDXGIDevice` with a device-façade object whose `GetAdapter` works.
-            // Any other IID is `E_NOINTERFACE`: WIE's tables are keyed by
-            // interface id, not by GUID, so claiming to answer an id it cannot
-            // name would hand the guest a pointer it cannot call.
+            // the `IDXGIDevice` ladder with a device-façade object whose
+            // `GetAdapter` works. Any other IID is `E_NOINTERFACE`: WIE's tables
+            // are keyed by interface id, not by GUID, so claiming to answer an
+            // id it cannot name would hand the guest a pointer it cannot call.
             let wants_unknown = riid == 0 || iid == crate::host_com::IID_IUNKNOWN;
             if wants_unknown {
                 ctx.state.d3d11().add_ref(this);
                 crate::guest_memory::write_u64(&mut *ctx.engine, ppv, this)?;
                 return Ok(Some(ctx.finish(S_OK)?));
             }
-            if interface == IFACE_DEVICE && iid == device::IID_IDXGI_DEVICE {
-                let object = device::create_dxgi_device(ctx)?;
-                return Ok(Some(hand_out(ctx, object, ppv)?));
+            // One façade serves the whole `IDXGIDevice` … `…Device4` ladder, so
+            // a device hands it out and the façade itself answers the upgrade —
+            // ANGLE's renderer gates on `mDevice.As(IDXGIDevice2)`, and a guest
+            // that already holds the pointer must be able to reach the same
+            // answer without going back to the device.
+            if device::is_dxgi_device_iid(&iid) {
+                if interface == IFACE_DEVICE {
+                    let object = device::create_dxgi_device(ctx)?;
+                    return Ok(Some(hand_out(ctx, object, ppv)?));
+                }
+                if interface == device::IFACE_DXGI_DEVICE {
+                    ctx.state.d3d11().add_ref(this);
+                    crate::guest_memory::write_u64(&mut *ctx.engine, ppv, this)?;
+                    return Ok(Some(ctx.finish(S_OK)?));
+                }
+            }
+            // The façade is an `IDXGIObject` — that is the interface its first
+            // seven slots belong to — so it has to answer to that name as well.
+            if interface == device::IFACE_DXGI_DEVICE && iid == crate::dxgi::IID_IDXGI_OBJECT {
+                ctx.state.d3d11().add_ref(this);
+                crate::guest_memory::write_u64(&mut *ctx.engine, ppv, this)?;
+                return Ok(Some(ctx.finish(S_OK)?));
             }
             // A swap chain back buffer's texels are the chain's, so the texture
             // is also an `IDXGISurface`: Direct2D takes that surface to draw the
@@ -405,6 +478,14 @@ pub(crate) fn dispatch_child_slots(
                 }
             }
             crate::guest_memory::write_u64(&mut *ctx.engine, ppv, 0)?;
+            // A refusal is how a guest discovers the ladder stops here, but it is
+            // also the first line of a support bug: name the interface and the
+            // IID at `debug` so a run that fails later can be traced back.
+            tracing::debug!(
+                interface = format_args!("ID3D11_{interface:04X}"),
+                iid = format_args!("{:02X?}", iid),
+                "QueryInterface refused"
+            );
             Ok(Some(ctx.finish(E_NOINTERFACE)?))
         }
         // 1: AddRef
