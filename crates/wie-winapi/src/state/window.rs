@@ -318,10 +318,16 @@ pub struct WindowState {
     /// native-bridge families carry their frame in the pending-bridge record
     /// instead (they have no guest window to key by).
     pub(crate) modal_frames: ahash::HashMap<crate::handles::Hwnd, ModalFrame>,
-    /// In-flight child-process spawn (`CreateProcessW/A`). The guest is
-    /// parked in the handler while the runtime builds + starts the child
-    /// session. See [`PendingChildProcessSpawn`].
-    pub(crate) pending_child_process_spawn: Option<PendingChildProcessSpawn>,
+    /// In-flight child-process spawns (`CreateProcessW/A`), keyed by the guest
+    /// TID of the calling thread. The guest thread is parked in the handler
+    /// while the runtime builds + starts the child session. See
+    /// [`PendingChildProcessSpawn`].
+    ///
+    /// Per-thread, not per-process: Chromium issues `CreateProcessW` from
+    /// worker threads, and two concurrent callers must not see each other's
+    /// write-back slot (the first-arriving spawn would otherwise make the
+    /// second fail closed).
+    pub(crate) pending_child_process_spawn: ahash::HashMap<u32, PendingChildProcessSpawn>,
 }
 
 impl WindowState {
@@ -343,28 +349,42 @@ impl WindowState {
         self.timers.iter().map(|timer| timer.next_fire).min()
     }
 
-    /// Record the write-back slot for an in-flight `CreateProcessW/A` spawn.
+    /// Record the write-back slot for an in-flight `CreateProcessW/A` spawn on
+    /// `tid`.
     ///
     /// The handler calls this on its first entry (state lock held) before
     /// returning [`WinApiControlSignal::ChildProcessSpawnRequested`]; the
     /// runtime later fills the result via [`Self::set_child_spawn_result`].
-    /// Returns false when a spawn is already pending — the handler then fails
-    /// closed (nested CreateProcess with no intervening re-entry).
+    /// Returns false when a spawn is already pending for this thread — the
+    /// handler then fails closed (nested CreateProcess with no intervening
+    /// re-entry).
     #[must_use]
-    pub fn begin_child_spawn(&mut self, process_information_va: u64) -> bool {
-        if self.pending_child_process_spawn.is_some() {
+    pub fn begin_child_spawn(&mut self, tid: u32, process_information_va: u64) -> bool {
+        if self.pending_child_process_spawn.contains_key(&tid) {
             return false;
         }
-        self.pending_child_process_spawn = Some(PendingChildProcessSpawn {
-            process_information_va,
-            result: None,
-        });
+        self.pending_child_process_spawn.insert(
+            tid,
+            PendingChildProcessSpawn {
+                process_information_va,
+                result: None,
+            },
+        );
         true
     }
 
+    /// Take the pending spawn of `tid`, if any.
+    ///
+    /// The re-entering `CreateProcessW/A` handler calls this with its own TID;
+    /// a peer's in-flight spawn is invisible to it.
+    #[must_use]
+    pub(crate) fn take_child_spawn(&mut self, tid: u32) -> Option<PendingChildProcessSpawn> {
+        self.pending_child_process_spawn.remove(&tid)
+    }
+
     /// Record the outcome of a child-process spawn for the re-entering
-    /// `CreateProcessW/A` handler. Returns false when no spawn is pending
-    /// (the caller then leaves the pending record untouched).
+    /// `CreateProcessW/A` handler on `tid`. Returns false when no spawn is
+    /// pending for that thread (the caller then leaves the record untouched).
     ///
     /// Kept as a primitive-signature method (no crate-private types in the
     /// signature) so the runtime crate can call it without naming the
@@ -372,12 +392,13 @@ impl WindowState {
     #[must_use]
     pub fn set_child_spawn_result(
         &mut self,
+        tid: u32,
         h_process: u64,
         h_thread: u64,
         dw_process_id: u32,
         dw_thread_id: u32,
     ) -> bool {
-        let Some(pending) = self.pending_child_process_spawn.as_mut() else {
+        let Some(pending) = self.pending_child_process_spawn.get_mut(&tid) else {
             return false;
         };
         pending.result = Some(ChildProcessSpawnResult {
@@ -504,7 +525,7 @@ impl Default for WindowState {
             window_mirror_synced_rev: 0,
             accel_tables: Vec::new(),
             resource_menus: Vec::new(),
-            pending_child_process_spawn: None,
+            pending_child_process_spawn: ahash::HashMap::new(),
         }
     }
 }
@@ -721,6 +742,48 @@ pub enum OuterReturn {
     CreateWindow(u64),
     /// Always return a fixed value (used by DestroyWindow after WM_DESTROY).
     Fixed(u64),
+    /// `CreateWindowExA/W`: `WM_NCCREATE` is running and `WM_CREATE` follows
+    /// when it returns TRUE (see [`OuterReturn::nc_create_follow_up`]). A FALSE
+    /// `WM_NCCREATE` aborts the creation: `CreateWindowEx` returns NULL.
+    NcCreateThenCreate {
+        /// Handle of the window being created (the eventual return value).
+        hwnd: u64,
+        /// The class WndProc the follow-up `WM_CREATE` goes to.
+        callback_address: u64,
+        /// In-guest `CREATESTRUCT` — the `lParam` of both messages.
+        cs_va: u64,
+        /// Whether the window class uses the Unicode contract.
+        unicode: bool,
+    },
+}
+
+impl OuterReturn {
+    /// The `WM_CREATE` callback a [`Self::NcCreateThenCreate`] owes once its
+    /// `WM_NCCREATE` returned `nc_create_result`.
+    ///
+    /// `None` for a FALSE `WM_NCCREATE` — Windows then aborts the creation and
+    /// `CreateWindowEx` returns NULL, which is what Chromium's
+    /// `gfx::WindowImpl::Init` relies on — and for the non-chained variants.
+    #[must_use]
+    pub fn nc_create_follow_up(self, nc_create_result: u64) -> Option<GuestCallbackRequest> {
+        match self {
+            Self::NcCreateThenCreate {
+                hwnd,
+                callback_address,
+                cs_va,
+                unicode,
+            } if nc_create_result != 0 => Some(GuestCallbackRequest {
+                callback_address,
+                window_handle: hwnd,
+                message: crate::user32::WM_CREATE,
+                word_parameter: 0,
+                long_parameter: cs_va,
+                unicode,
+                outer_return: Self::CreateWindow(hwnd),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Request to invoke a function located inside guest executable code.
@@ -1070,6 +1133,22 @@ pub enum WinApiControlSignal {
         code: u32,
     },
 
+    /// A guest exception no frame handled: the process ends with `code`.
+    ///
+    /// Distinct from [`Self::ExitThread`] because Windows treats it as a
+    /// process-wide decision, not a thread's: a worker that raises one ends
+    /// the whole session (the primary reports `code`), and the primary that
+    /// raises one stops the run instead of returning into the frame after the
+    /// `RaiseException` — a noncontinuable raise has no state to resume, and
+    /// resuming it is what turned Chromium's out-of-memory raise into a storm
+    /// of ~2k "unhandled exception" lines per second while the session stayed
+    /// alive.
+    #[error("unhandled exception code={code:#x}")]
+    UnhandledException {
+        /// The exception code, which becomes the process exit code.
+        code: u32,
+    },
+
     /// `CreateProcessW/A` wants a child guest session spawned.
     ///
     /// The runtime builds the child `RuntimeSession` (its own engine +
@@ -1148,27 +1227,6 @@ pub enum HostParkReason {
         /// Guest `CONDITION_VARIABLE*` VA.
         cv: u64,
         /// Broadcast generation observed before releasing the WinAPI lock.
-        observed_gen: u64,
-        /// Timeout in ms (`INFINITE` = forever).
-        timeout_ms: u32,
-    },
-    /// Blocked in `GetQueuedCompletionStatus` / `GetQueuedCompletionStatusEx`
-    /// on an I/O completion port.
-    ///
-    /// The handler found the port's queue empty, sampled the port's wake
-    /// generation and stashed a pending park for this TID. The runtime parks
-    /// outside the WinAPI lock on the [`crate::kernel32::os_floor::IocpWake`] for `port` — which
-    /// `PostQueuedCompletionStatus` bumps — records whether the park timed out,
-    /// and re-enters the handler, which dequeues the packet the wake announced
-    /// (or reports `WAIT_TIMEOUT`).
-    ///
-    /// Before this, the handler answered "no packet" immediately: a guest
-    /// server thread polling an idle port burned a million dispatches a second
-    /// through the whole WinAPI entry path instead of sleeping.
-    IocpWait {
-        /// `HANDLE` of the completion port (a [`crate::kernel32::os_floor::OsFloorState`] handle).
-        port: u64,
-        /// Wake generation observed before the park started.
         observed_gen: u64,
         /// Timeout in ms (`INFINITE` = forever).
         timeout_ms: u32,
