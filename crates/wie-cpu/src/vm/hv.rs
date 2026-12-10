@@ -106,6 +106,39 @@ const _: () = assert!(HOST_IPA + HOST_WINDOW <= 1 << 40);
 // Apple Silicon `hv_vm_map` requires host-page (16 KiB) alignment on size.
 const _: () = assert!(PHYSICAL_SIZE.is_multiple_of(0x4000));
 
+/// The registers a translated guest instruction's lowering keeps its own values
+/// in, from `ADDR` to `PTMP` (`a64::translate`): no guest register is among
+/// them, and the `hvc` convention spends `x16`/`x17` on top.
+///
+/// They are what a [`Exit::Slice`] park has to carry, because a guest
+/// instruction is several host words and the timer cuts between host words: the
+/// host work between two legs — the register-file read, the vector loads — runs
+/// stubs that use `x17` as the address of the vector area and `x16` as a branch
+/// target. Restoring only `pc`/`PSTATE` there resumes the rest of the lowering
+/// with a table index, a store address or a branch target made of the vector
+/// area's address.
+const SCRATCH_FIRST: u32 = 16;
+const SCRATCH_LAST: u32 = 25;
+const SCRATCH_REGS: usize = (SCRATCH_LAST - SCRATCH_FIRST + 1) as usize;
+
+/// Where a [`Exit::Slice`] cut the vCPU, whole enough to resume: see
+/// [`Vm::park_slice`] and [`Vm::resume_slice`].
+#[derive(Clone, Copy)]
+pub struct Parked {
+    pc: u64,
+    pstate: u64,
+    scratch: [u64; SCRATCH_REGS],
+}
+
+impl Parked {
+    /// The host address the run was cut at, for the engine's
+    /// guest-instruction attribution.
+    #[must_use]
+    pub fn pc(&self) -> u64 {
+        self.pc
+    }
+}
+
 /// Stubs behind the vectors that move `v0`..`v15`, which FFI cannot pass.
 const LOAD_VECTORS: u64 = 0x800;
 const SAVE_VECTORS: u64 = 0x900;
@@ -1859,6 +1892,26 @@ impl Vm {
         self.get(REG_CPSR)
     }
 
+    /// Everything the vCPU is standing on, for [`Vm::resume_slice`].
+    ///
+    /// The scratch registers are the half that is easy to miss: a guest
+    /// instruction's lowering keeps values in `x16`..`x25` across several host
+    /// words, so a run cut *between* two of them is only resumable with the same
+    /// set. Every host stub written between the park and the resume — the
+    /// register-file read, the vector loads — spends `x17` on the address of
+    /// this vCPU's vector area, and `LOAD_VECTORS` branches through `x16`.
+    pub fn park_slice(&self) -> Result<Parked, String> {
+        let mut scratch = [0_u64; SCRATCH_REGS];
+        for (slot, reg) in scratch.iter_mut().zip(SCRATCH_FIRST..=SCRATCH_LAST) {
+            *slot = self.get(reg)?;
+        }
+        Ok(Parked {
+            pc: self.pc()?,
+            pstate: self.pstate()?,
+            scratch,
+        })
+    }
+
     /// Arm this vCPU's slice deadline if it is not already armed: the virtual
     /// timer fires `delay_ns` from now and [`Vm::resume`] ends the guest run
     /// with [`Exit::Slice`] when it does.
@@ -1894,11 +1947,29 @@ impl Vm {
         self.slice_reports = report;
     }
 
-    /// Resume translated code exactly where a [`Exit::Slice`] cut it: the
-    /// `pc` and `pstate` the exit left are mid-unit but on an instruction
-    /// boundary — the timer activation is taken between instructions — so
-    /// putting both back runs the rest of the unit and re-executes nothing.
-    pub fn resume_slice(&mut self, pc: u64, pstate: u64) -> Result<(), String> {
+    /// Resume translated code exactly where a [`Exit::Slice`] cut it.
+    ///
+    /// The `pc` is mid-unit but on an instruction boundary — the timer
+    /// activation is taken between instructions — so putting it back runs the
+    /// rest of the unit and re-executes nothing. The scratch goes back with it:
+    /// the words between that `pc` and the end of the guest instruction read
+    /// `x16`..`x25`, and the host work that ran in between spent them (see
+    /// [`Parked`]).
+    pub fn resume_slice(&mut self, parked: &Parked) -> Result<(), String> {
+        for (reg, &value) in (SCRATCH_FIRST..=SCRATCH_LAST).zip(&parked.scratch) {
+            self.set(reg, value)?;
+        }
+        self.resume_at(parked.pc, parked.pstate)
+    }
+
+    /// Put `pc` and `PSTATE` back without the scratch.
+    ///
+    /// For a caller that got from the exit to here without running a host stub:
+    /// a peer's kick, whose only work in between is a code drop, which writes
+    /// memory and the shadow pointer and spends no register. A [`Exit::Slice`]
+    /// park is the opposite — the runtime reads the register file at every
+    /// quantum boundary — and has to go through [`Vm::resume_slice`].
+    pub fn resume_at(&mut self, pc: u64, pstate: u64) -> Result<(), String> {
         self.set(REG_PC, pc)?;
         self.set(REG_CPSR, pstate)
     }
@@ -2068,6 +2139,51 @@ mod tests {
                 base % space::SESSION_SPAN,
                 0,
                 "{base:#x} is not the start of a session span"
+            );
+        }
+    }
+
+    /// A parked slice is a point *inside* a guest instruction's lowering, so
+    /// resuming it has to hand back the translator's scratch as well as `pc`.
+    ///
+    /// The host work between two legs spends it: reading the register file
+    /// leaves `x17` pointing at this vCPU's vector area and `LOAD_VECTORS`
+    /// branches through `x16`. A resume that restores only `pc`/`PSTATE` runs
+    /// the rest of the lowering with those — which is a table index, a store
+    /// address or a branch target made of the vector area's address, and it
+    /// faults at EL0 because that page is EL1-only.
+    ///
+    /// Skips on a binary without the hypervisor entitlement, like every test
+    /// that needs a real vCPU (`0xfae94007`).
+    #[test]
+    fn a_parked_slice_hands_back_the_scratch_the_host_spends() {
+        let mut vm = match Vm::new() {
+            Ok(vm) => vm,
+            Err(e) if e.contains("0xfae94007") => return,
+            Err(e) => panic!("open the session: {e}"),
+        };
+        // What a lowering would be holding across the host word the slice cut.
+        let held: [u64; SCRATCH_REGS] = std::array::from_fn(|i| 0x5a5a_0000_0000_0001 + i as u64);
+        for (reg, &value) in (SCRATCH_FIRST..=SCRATCH_LAST).zip(&held) {
+            vm.set(reg, value).expect("seed the scratch");
+        }
+        let parked = vm.park_slice().expect("park");
+        assert_eq!(parked.scratch, held, "the park carries the scratch");
+
+        // The register-file read the runtime does at every quantum boundary.
+        vm.registers().expect("read the register file");
+        assert_ne!(
+            vm.get(17).expect("x17"),
+            held[1],
+            "the read must spend x17, or this test proves nothing"
+        );
+
+        vm.resume_slice(&parked).expect("resume");
+        for (reg, &value) in (SCRATCH_FIRST..=SCRATCH_LAST).zip(&held) {
+            assert_eq!(
+                vm.get(reg).expect("scratch"),
+                value,
+                "x{reg} came back as the host left it, not as the guest was holding it"
             );
         }
     }

@@ -51,7 +51,7 @@ use crate::{
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
 
-use super::hv::{CodeDrop, Exit, Vm, VmShared};
+use super::hv::{CodeDrop, Exit, Parked, Vm, VmShared};
 
 /// How far from the page of a miss one unit reaches. A branch beyond this
 /// window is looked up when taken.
@@ -125,10 +125,16 @@ pub struct VmCpu {
     /// means a peer thread dropped translations this engine still holds.
     code_seen: u64,
     /// A guest run a slice deadline cut mid-unit: the guest `rip` the leg was
-    /// entered at, and the `(pc, pstate)` the vCPU was parked at. The next leg
-    /// of the *same* guest address resumes at that host word — inside the unit,
-    /// past everything it had already executed; anything else drops it.
-    slice: Option<(u64, u64, u64)>,
+    /// entered at, and everything the vCPU was standing on, from
+    /// [`Vm::park_slice`]. The next leg of the *same* guest address resumes
+    /// there — inside the unit, past everything it had already executed, and
+    /// with the translator's scratch it was holding; anything else drops it.
+    slice: Option<Slice>,
+    /// A whole-cache rewind a guest run asked for while a slice was parked.
+    /// The words it would hand out are the ones the parked vCPU resumes inside,
+    /// so it waits for the next entry that is not a resume: an entry, unlike a
+    /// park, is at a unit boundary, where nothing is running out of the cache.
+    rewind_pending: bool,
     /// The previous leg ended on a slice deadline, so `slice` is the guest's
     /// own control flow and resuming it is correct. Any other leg end means the
     /// pump has taken over (dispatched a handler, handled a fault) and may be
@@ -266,6 +272,15 @@ struct Placed {
     span: Option<(u64, u64)>,
 }
 
+/// A guest run a slice deadline cut mid-unit, kept for the next leg of the same
+/// guest address.
+struct Slice {
+    /// The guest `rip` the cut leg was entered at.
+    entered: u64,
+    /// The vCPU's parked state: `pc`, `PSTATE` and the translator's scratch.
+    parked: Parked,
+}
+
 /// What the engine has to do about a data abort.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Staged {
@@ -378,6 +393,7 @@ impl VmCpu {
             instructions: 0,
             code_seen,
             slice: None,
+            rewind_pending: false,
             slice_live: false,
             shadow_dirty: false,
             slices: 0,
@@ -652,7 +668,16 @@ impl VmCpu {
     /// slots would otherwise point a matching tag at a reused word, and the
     /// shadow return stack, whose pairs hold host addresses of translations
     /// that no longer exist.
+    ///
+    /// A parked slice keeps it out: rewinding hands out the words the vCPU
+    /// resumes *inside*, between two host words of a guest instruction, and
+    /// there is no boundary to restart it from. The drop is deferred instead,
+    /// to the next entry that is not a resume ([`Self::apply_pending_rewind`]).
     fn evict(&mut self) -> Result<(), CpuError> {
+        if self.slice.is_some() {
+            self.rewind_pending = true;
+            return Ok(());
+        }
         if trace() {
             // A guest whose working set does not fit thrashes here, one
             // re-translation per unit, and this is the only sign of it.
@@ -670,6 +695,18 @@ impl VmCpu {
         self.vm
             .reset_shadow_stack()
             .map_err(|e| CpuError::Message(format!("vm: reset shadow stack: {e}")))
+    }
+
+    /// A whole-cache rewind [`Self::evict`] deferred because a slice was parked
+    /// when it was asked for.
+    ///
+    /// Called at every entry that is not a resume — a unit boundary, where
+    /// nothing stands inside the words being handed back.
+    fn apply_pending_rewind(&mut self) -> Result<(), CpuError> {
+        if std::mem::take(&mut self.rewind_pending) {
+            self.evict()?;
+        }
+        Ok(())
     }
 
     /// Recycle the segment after the one being filled.
@@ -1533,14 +1570,20 @@ impl CpuEngine for VmCpu {
         }
         self.slice_live = false;
         let mut resumed = match self.slice.take() {
-            Some((rip, pc, pstate)) if rip == begin => {
+            Some(slice) if slice.entered == begin => {
                 self.vm
-                    .resume_slice(pc, pstate)
+                    .resume_slice(&slice.parked)
                     .map_err(|e| Self::error("slice resume", e))?;
                 true
             }
             _ => false,
         };
+        if !resumed {
+            // A rewind this engine was asked for while it had a slice parked:
+            // the words it hands back are the ones that slice resumed inside,
+            // and this is the first entry since that is not a resume.
+            self.apply_pending_rewind()?;
+        }
         if let Some(ms) = (!SLICE_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed))
             .then(preemption_slice)
             .flatten()
@@ -1620,6 +1663,7 @@ impl CpuEngine for VmCpu {
             } else {
                 // A peer thread patched or freed code since our last unit: drop
                 // what this engine holds of it before looking anything up.
+                self.apply_pending_rewind()?;
                 self.catch_up()?;
                 let Some(host) = self.lookup(rip)? else {
                     // A miss is the guest's to take only when the address is not
@@ -1820,18 +1864,24 @@ impl CpuEngine for VmCpu {
                         self.rip = ip;
                         continue;
                     }
+                    // [`Vm::resume_at`], not a slice resume: a drop spends no
+                    // register, so the scratch is still what the vCPU held, and
+                    // a kick is common enough — every code drop reaches every
+                    // vCPU of the process — that ten reads and ten writes of it
+                    // here is the difference between this suite's tests running
+                    // in 0.1 s and running long enough for a slice deadline to
+                    // cut one of them.
                     self.vm
-                        .resume_slice(pc, pstate)
+                        .resume_at(pc, pstate)
                         .map_err(|e| Self::error("kick resume", e))?;
                     resume_in_place = true;
                 }
                 Exit::Slice => {
-                    let pc = self.vm.pc().map_err(|e| Self::error("slice pc", e))?;
-                    let pstate = self
+                    let parked = self
                         .vm
-                        .pstate()
-                        .map_err(|e| Self::error("slice pstate", e))?;
-                    self.slice = Some((entered, pc, pstate));
+                        .park_slice()
+                        .map_err(|e| Self::error("slice park", e))?;
+                    self.slice = Some(Slice { entered, parked });
                     self.slice_live = true;
                     self.slices += 1;
                     self.legs.record(crate::vm::LegEnd::Slice);
@@ -1984,7 +2034,7 @@ impl CpuEngine for VmCpu {
     /// The guest instruction the slice cut, from the parked host `pc`; the
     /// `rip` [`Self::read_rip`] answers with is the unit entry either way.
     fn parked_rip(&mut self) -> Option<u64> {
-        let (_, pc, _) = self.slice?;
+        let pc = self.slice.as_ref()?.parked.pc();
         self.origin(pc)
     }
 
@@ -2302,12 +2352,79 @@ mod tests {
     const TEST_DATA: u64 = 0x30_0000;
     const TEST_SENTINEL: u64 = 0xDEAD_0000;
 
+    /// A whole-cache flush that arrives while a slice is parked must not rewind
+    /// the words that slice resumes *inside*.
+    ///
+    /// `FlushInstructionCache(0, 0)` is the whole-cache form, and it reaches
+    /// [`VmCpu::evict`] from a WinAPI handler — i.e. with the guest stopped at
+    /// a park the pump has not resumed yet. A park is a host word in the middle
+    /// of a guest instruction's lowering, so there is no boundary to restart
+    /// that instruction from: rewinding there resumes the vCPU in whatever the
+    /// next translation writes. The drop waits for the next entry instead.
+    ///
+    /// Skips without the hypervisor entitlement (`0xfae94007`), like every test
+    /// that needs a real vCPU.
+    #[test]
+    fn a_whole_cache_flush_waits_for_a_parked_slice() {
+        let mut engine = match VmCpu::open() {
+            Ok(engine) => engine,
+            Err(e) if e.contains("0xfae94007") => return,
+            Err(e) => panic!("open VmCpu: {e}"),
+        };
+        // One placement at word 0, standing in for the unit a slice is parked
+        // in: the words themselves are this test's to make up, and what matters
+        // is that the map holds them and the drop would hand them back.
+        let unit = Unit {
+            code: vec![0; 4],
+            entries: vec![(TEST_CODE, 0)],
+            span: (TEST_CODE, TEST_CODE + 4),
+            cross_sites: Default::default(),
+            patch_sites: Default::default(),
+        };
+        assert!(engine.map.place(0, unit).is_empty());
+        let parked = engine.vm.park_slice().expect("park a slice");
+        engine.slice = Some(Slice {
+            entered: TEST_CODE,
+            parked,
+        });
+        engine.slice_live = true;
+
+        engine
+            .flush_instruction_cache(0, 0)
+            .expect("whole-cache flush");
+        assert_eq!(
+            engine.map.resident(),
+            1,
+            "the flush took the words the parked slice resumes inside"
+        );
+        assert!(engine.rewind_pending, "the drop has to wait");
+
+        // The next entry that is not a resume: a unit boundary, where nothing
+        // is standing inside the words the drop hands back.
+        engine.slice = None;
+        engine
+            .run_until_stop(TEST_SENTINEL, TEST_SENTINEL, 0, 0, 0, 0)
+            .expect("a run at the sentinel");
+        assert_eq!(engine.map.resident(), 0, "the deferred drop applied");
+        assert_eq!(engine.map.words(), 0, "and the cache was rewound");
+    }
+
+    /// Run `ctx`'s program on both engines and return the register files.
+    ///
+    /// Preemption is switched off for the process first. These tests compare the
+    /// state a *whole program* leaves, and a slice deadline that expires while
+    /// the host is between legs ends the leg early — with the guest halfway
+    /// through the program and both engines' registers legitimately different.
+    /// That is a boundary of the runtime, not of the translator, so it is not
+    /// what a differential case is asking about; `vm_trap_and_pop_…` states the
+    /// same thing for itself.
     fn run_slot(
         vm: &mut VmCpu,
         iced: &mut IcedCpu,
         entry: u64,
         ctx: &ThreadContext,
     ) -> (ThreadContext, ThreadContext) {
+        SLICE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
         let rsp = TEST_STACK + 0x3000;
         let mut run_ctx = ctx.clone();
         run_ctx.gpr[4] = rsp;
@@ -2921,6 +3038,9 @@ mod tests {
     /// The VM alone: iced re-reads the guest's bytes for every instruction, so
     /// it has no translation to go stale and could only ever agree.
     fn run_guest(vm: &mut VmCpu, entry: u64) -> u64 {
+        // As in [`run_slot`]: what these cases assert is where the program ends,
+        // and a slice deadline that expires between two legs ends it early.
+        SLICE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
         let rsp = TEST_STACK + 0x3000;
         let mut ctx = ThreadContext::new();
         ctx.gpr[4] = rsp;
