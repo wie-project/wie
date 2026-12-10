@@ -234,6 +234,24 @@ pub(super) fn encode_current_thread_id() -> Vec<u8> {
     buf
 }
 
+/// `GetCurrentProcessId`: `mov eax, gs:[TEB.ClientId.UniqueProcess] ; ret`.
+///
+/// A GS-relative read of the running process's own TEB, mirroring
+/// [`encode_current_thread_id`]: the session writes its pid into every TEB it
+/// creates, so the in-guest answer and the host handler share one source.
+pub(super) fn encode_current_process_id() -> Vec<u8> {
+    use wie_cpu::guest_layout::TEB_CLIENT_ID_PROCESS_OFFSET;
+    let mut buf = Vec::with_capacity(10);
+    buf.extend_from_slice(&[0x65, 0x8b, 0x04, 0x25]);
+    buf.extend_from_slice(
+        &u32::try_from(TEB_CLIENT_ID_PROCESS_OFFSET)
+            .unwrap_or(0)
+            .to_le_bytes(),
+    );
+    buf.push(0xc3);
+    buf
+}
+
 /// `TlsGetValue(index)`: clear the last error, then load the TEB slot.
 pub(super) fn encode_tls_get(fallback_va: u64) -> Vec<u8> {
     use wie_cpu::guest_layout::{TEB_LAST_ERROR_OFFSET, TEB_TLS_SLOT_COUNT, TEB_TLS_SLOTS_OFFSET};

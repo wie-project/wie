@@ -178,8 +178,10 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
             slot_va: cfg.clock_table_va.saturating_add(CLOCK_TABLE_SLOT_QPC_FREQ),
         }
     }),
+    // The pid comes from the running process's own TEB, so a guest child's
+    // `GetCurrentProcessId` answers with ITS pid rather than the root's.
     (NT_LIBRARY, "GetCurrentProcessId", |_| {
-        GuestStubKind::ReturnImm32(0x1234)
+        GuestStubKind::LoadCurrentProcessId
     }),
     // The id comes from the running thread's own TEB, so workers report
     // themselves rather than the primary thread.
