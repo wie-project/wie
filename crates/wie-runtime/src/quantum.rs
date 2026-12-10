@@ -915,21 +915,20 @@ impl<'a> QuantumCore<'a> {
         let engine: &mut dyn CpuEngine = &mut *self.engine;
         let lock_va = engine.read_rcx()?;
         let return_value = match op {
-            SrwFastOp::TryAcquireExclusive => u64::from(
-                wie_winapi::port::try_acquire_srw_exclusive_fast(engine, self.tid, lock_va, waiters),
-            ),
+            SrwFastOp::TryAcquireExclusive => {
+                u64::from(wie_winapi::port::try_acquire_srw_exclusive_fast(
+                    engine, self.tid, lock_va, waiters,
+                )?)
+            }
             SrwFastOp::TryAcquireShared => u64::from(
-                wie_winapi::port::try_acquire_srw_shared_fast(engine, self.tid, lock_va, waiters),
+                wie_winapi::port::try_acquire_srw_shared_fast(engine, self.tid, lock_va, waiters)?,
             ),
             SrwFastOp::ReleaseExclusive => {
-                let _ = wie_winapi::port::release_srw_exclusive_fast(
-                    engine, self.tid, lock_va, waiters,
-                );
+                wie_winapi::port::release_srw_exclusive_fast(engine, self.tid, lock_va, waiters)?;
                 0
             }
             SrwFastOp::ReleaseShared => {
-                let _ =
-                    wie_winapi::port::release_srw_shared_fast(engine, self.tid, lock_va, waiters);
+                wie_winapi::port::release_srw_shared_fast(engine, self.tid, lock_va, waiters)?;
                 0
             }
         };
@@ -1376,6 +1375,36 @@ impl<'a> QuantumCore<'a> {
                 {
                     let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
                     winapi_state.scheduler().finish_cv_park(self.tid, woken);
+                }
+                if !woken && Self::is_process_dying(winapi, stats) {
+                    on_dying();
+                }
+                None
+            }
+            HostParkReason::IocpWait {
+                port,
+                observed_gen,
+                timeout_ms,
+            } => {
+                // Park on the port's wake outside the WinAPI lock, record the
+                // outcome, and re-enter: the handler dequeues the announced
+                // packet or answers WAIT_TIMEOUT.
+                drain();
+                let wake = {
+                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+                    wie_winapi::port::resolve_iocp_wake(&mut winapi_state, port)
+                };
+                let winapi = self.winapi;
+                let stats = self.lock_wait_stats;
+                let woken = wake.is_some_and(|wake| {
+                    wake.wait(observed_gen, timeout_ms, || {
+                        drain();
+                        Self::is_process_dying(winapi, stats)
+                    })
+                });
+                {
+                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+                    wie_winapi::port::finish_iocp_park(&mut winapi_state, self.tid, woken);
                 }
                 if !woken && Self::is_process_dying(winapi, stats) {
                     on_dying();
