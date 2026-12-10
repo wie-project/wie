@@ -1012,6 +1012,52 @@ fn an_object_answers_its_own_interface_id() {
 }
 
 #[test]
+fn a_device_answers_id3d11device1_and_hands_out_its_context1() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let iid = SCRATCH + 0x80;
+
+    // ANGLE's `Device11` and Chromium's DirectComposition path both ask for
+    // `…Device1`; the vtable must be sized for the seven methods it adds, or
+    // the guest would call past it.
+    assert!(
+        super::iface_slots(IFACE_DEVICE).unwrap_or(0) >= 50,
+        "the device vtable must reach OpenSharedResourceByName"
+    );
+    fixture
+        .engine
+        .mem_write(iid, &IID_ID3D11_DEVICE1)
+        .expect("write IID_ID3D11Device1");
+    let status = fixture.call("ID3D11_0100::Slot000", &[device, iid, SCRATCH + 0x88]);
+    assert_eq!(status, S_OK, "a device answers IID_ID3D11Device1");
+    assert_eq!(fixture.read_u64(SCRATCH + 0x88), device);
+
+    // 43: GetImmediateContext1 answers the one immediate context.
+    let status = fixture.call("ID3D11_0100::Slot043", &[device, SCRATCH + 0x90]);
+    assert_eq!(status, S_OK, "GetImmediateContext1 succeeds");
+    assert_eq!(fixture.read_u64(SCRATCH + 0x90), context);
+
+    // 44: CreateDeferredContext1 allocates a recording context, like slot 27.
+    let status = fixture.call("ID3D11_0100::Slot044", &[device, 0, SCRATCH + 0x98]);
+    assert_eq!(status, S_OK, "CreateDeferredContext1 succeeds");
+    assert_ne!(
+        fixture.read_u64(SCRATCH + 0x98),
+        0,
+        "a deferred context1 is handed out"
+    );
+
+    // 48/49: the shared-resource pair has no transport behind it, which is the
+    // answer slot 28 gives too.
+    for slot in ["ID3D11_0100::Slot048", "ID3D11_0100::Slot049"] {
+        let status = fixture.call(slot, &[device, 0x1234, iid, SCRATCH + 0xA0]);
+        assert_eq!(
+            status, DXGI_ERROR_UNSUPPORTED,
+            "{slot} refuses a shared open"
+        );
+    }
+}
+
+#[test]
 fn the_context_answers_the_whole_device_context1_vtable() {
     use super::state::ResourceKind;
 

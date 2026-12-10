@@ -510,18 +510,7 @@ pub(crate) fn dispatch_device(
         27 => {
             let flags = u32::try_from(ctx.engine.read_rdx()? & 0xffff_ffff).unwrap_or(0);
             let out = ctx.engine.read_r8()?;
-            if flags != 0 {
-                // D3D11 accepts 0 only; anything else is a guest bug.
-                return ctx.finish(E_INVALIDARG);
-            }
-            let Some(context) = alloc_object(ctx, super::IFACE_DEVICE_CONTEXT)? else {
-                return ctx.finish(E_OUTOFMEMORY);
-            };
-            ctx.state
-                .d3d11()
-                .insert_context(context, super::state::ContextRecord::new(true));
-            ctx.state.d3d11().alias_device(context, this);
-            hand_out(ctx, Some(context), out)
+            create_deferred_context(ctx, this, flags, out)
         }
         // 28: OpenSharedResource — WIE has no shared-resource transport.
         28 => Ok(ctx.finish(DXGI_ERROR_UNSUPPORTED)?),
@@ -574,21 +563,79 @@ pub(crate) fn dispatch_device(
         // 40: GetImmediateContext(this, ppImmediateContext)
         40 => {
             let out = ctx.engine.read_rdx()?;
-            let context = ctx
-                .state
-                .d3d11()
-                .device(this)
-                .map_or(0, |device| device.immediate_context);
-            if context == 0 {
-                return ctx.finish(E_FAIL);
-            }
-            hand_out(ctx, Some(context), out)
+            immediate_context(ctx, this, out)
         }
         // 41: SetExceptionMode, 42: GetExceptionMode
         41 => Ok(ctx.finish(S_OK)?),
         42 => ctx.finish(0),
+        // ── ID3D11Device1 (d3d11_1.h) ───────────────────────────────────
+        //
+        // The seven methods `…Device1` appends. The three whose parameter
+        // structs differ from the base interface (`CreateBlendState1`'s
+        // `D3D11_BLEND_DESC1`, `CreateRasterizerState1`'s
+        // `D3D11_RASTERIZER_DESC1`, `CreateDeviceContextState`'s emulated
+        // interface) answer `E_NOTIMPL` rather than reading a descriptor with
+        // the base offsets and reporting state the guest did not ask for.
+        43 => {
+            // GetImmediateContext1(this, ppImmediateContext)
+            let out = ctx.engine.read_rdx()?;
+            immediate_context(ctx, this, out)
+        }
+        44 => {
+            // CreateDeferredContext1(this, ContextFlags, ppDeferredContext)
+            let flags = u32::try_from(ctx.engine.read_rdx()? & 0xffff_ffff).unwrap_or(0);
+            let out = ctx.engine.read_r8()?;
+            create_deferred_context(ctx, this, flags, out)
+        }
+        45 | 46 | 47 => Ok(ctx.finish(E_NOTIMPL)?),
+        // 48: OpenSharedResource1, 49: OpenSharedResourceByName — WIE has no
+        // shared-resource transport, which is the same answer slot 28 gives.
+        48 | 49 => Ok(ctx.finish(DXGI_ERROR_UNSUPPORTED)?),
         _ => Ok(ctx.finish(E_NOTIMPL)?),
     }
+}
+
+/// `CreateDeferredContext` / `CreateDeferredContext1` / `CreateDeferredContext2`.
+///
+/// One body for the three slots: the `…1` and `…2` forms differ only in the
+/// context interface the out-pointer is typed as, and WIE's context object is
+/// the same table for the whole ladder.
+fn create_deferred_context(
+    ctx: &mut HandlerContext<'_>,
+    device: u64,
+    flags: u32,
+    out: u64,
+) -> Result<WinApiHandlerResult> {
+    if flags != 0 {
+        // D3D11 accepts 0 only; anything else is a guest bug.
+        return ctx.finish(E_INVALIDARG);
+    }
+    let Some(context) = alloc_object(ctx, super::IFACE_DEVICE_CONTEXT)? else {
+        return ctx.finish(E_OUTOFMEMORY);
+    };
+    ctx.state
+        .d3d11()
+        .insert_context(context, super::state::ContextRecord::new(true));
+    ctx.state.d3d11().alias_device(context, device);
+    hand_out(ctx, Some(context), out)
+}
+
+/// `GetImmediateContext` / `GetImmediateContext1`: the device's one immediate
+/// context, which answers `ID3D11DeviceContext` and `…Context1` alike.
+fn immediate_context(
+    ctx: &mut HandlerContext<'_>,
+    device: u64,
+    out: u64,
+) -> Result<WinApiHandlerResult> {
+    let context = ctx
+        .state
+        .d3d11()
+        .device(device)
+        .map_or(0, |record| record.immediate_context);
+    if context == 0 {
+        return ctx.finish(E_FAIL);
+    }
+    hand_out(ctx, Some(context), out)
 }
 
 /// The `D3D11_FORMAT_SUPPORT` bits a format has.

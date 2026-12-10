@@ -240,8 +240,15 @@ pub(crate) const IFACE_CLASS_LINKAGE: u16 = EXT_COM_D3D11_BASE + 0x18;
 // A vtable only has to cover the slots a handler answers; a slot past it is
 // unreachable rather than wrong. These are the documented interface sizes.
 
-/// `ID3D11Device`: `IUnknown` + 40 methods.
-pub(crate) const DEVICE_SLOTS: u8 = 43;
+/// `ID3D11Device`: `IUnknown` + 40 methods, then the seven
+/// `ID3D11Device1` additions.
+///
+/// The ladder stops at `…Device1` deliberately: `…Device2` … `…Device5` add
+/// methods whose parameter structs (`D3D11_TEXTURE2D_DESC1`,
+/// `D3D11_RASTERIZER_DESC2`, the tiling pair) are not modelled, and answering
+/// an interface whose vtable WIE does not size hands the guest a table it would
+/// call past. A `QueryInterface` for `…Device2` and up stays `E_NOINTERFACE`.
+pub(crate) const DEVICE_SLOTS: u8 = 50;
 /// `ID3D11DeviceContext`: `IUnknown` + 105 methods, then the fourteen
 /// `ID3D11DeviceContext1` additions.
 pub(crate) const CONTEXT_SLOTS: u8 = 122;
@@ -312,6 +319,15 @@ pub(crate) const IID_ID3D11_DEVICE: [u8; 16] = [
     0xDB, 0x6D, 0x6F, 0xDB, 0x77, 0xAC, 0x88, 0x4E, 0x82, 0x53, 0x81, 0x9D, 0xF9, 0xBB, 0xF1, 0x40,
 ];
 
+/// `IID_ID3D11Device1` = `{A04BFB29-08EF-43D6-A49C-A9BDBDCBE686}` (d3d11_1.h).
+///
+/// Answerable because [`DEVICE_SLOTS`] covers the seven methods `…Device1`
+/// adds. ANGLE's `Device11` and Chromium's DirectComposition path both ask for
+/// it, and a refusal is an answer they have to work around.
+pub(crate) const IID_ID3D11_DEVICE1: [u8; 16] = [
+    0x29, 0xFB, 0x4B, 0xA0, 0xEF, 0x08, 0xD6, 0x43, 0xA4, 0x9C, 0xA9, 0xBD, 0xBD, 0xCB, 0xE6, 0x86,
+];
+
 /// `IID_ID3D11DeviceContext` = `{C0BFA96C-E089-44FB-8EAF-26F8796190DA}`.
 pub(crate) const IID_ID3D11_DEVICE_CONTEXT: [u8; 16] = [
     0x6C, 0xA9, 0xBF, 0xC0, 0x89, 0xE0, 0xFB, 0x44, 0x8E, 0xAF, 0x26, 0xF8, 0x79, 0x61, 0x90, 0xDA,
@@ -328,7 +344,7 @@ pub(crate) const IID_ID3D11_DEVICE_CONTEXT1: [u8; 16] = [
 
 /// The IIDs each object answers as *its own* interface, keyed by interface id.
 pub(crate) const OWN_IIDS: &[(u16, &[[u8; 16]])] = &[
-    (IFACE_DEVICE, &[IID_ID3D11_DEVICE]),
+    (IFACE_DEVICE, &[IID_ID3D11_DEVICE, IID_ID3D11_DEVICE1]),
     (
         IFACE_DEVICE_CONTEXT,
         &[IID_ID3D11_DEVICE_CONTEXT, IID_ID3D11_DEVICE_CONTEXT1],
