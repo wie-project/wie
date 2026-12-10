@@ -417,15 +417,41 @@ pub fn handle_assign_process_to_job_object(
     ctx.last_error().set_process_last_error(0);
     ctx.finish(1)
 }
-/// Handles `KERNEL32.dll!TerminateProcess` — signal process exit.
+/// Handles `KERNEL32.dll!TerminateProcess`.
+///
+/// Two different calls, distinguished by the handle:
+///
+/// * **This session's own process** (`(HANDLE)-1`, what `GetCurrentProcess`
+///   and `OpenProcess(GetCurrentProcessId())` hand out): never returns.
+///   Windows' `TerminateProcess` does not resume the caller, and a guest that
+///   calls it deliberately (Chromium's
+///   `Process::TerminateCurrentProcessImmediately`) leaves an `int3` behind as
+///   a backstop — returning into it turns a clean exit into a fault. The
+///   handler therefore raises [`crate::WinApiControlSignal::TerminateProcess`],
+///   which both dispatch policies turn into a session exit with `code`.
+/// * **A child process** (a `Process` object `CreateProcessW/A` registered):
+///   ends that child for the parent's purposes by finishing its kernel object,
+///   so `GetExitCodeProcess` and `WaitForSingleObject` report `code`. The
+///   child's own session is not pre-empted from here — it is a separate
+///   session with its own engines and no stop channel back into it (Windows
+///   would have it die mid-instruction; WIE lets it reach its own exit).
 pub fn handle_terminate_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let _handle = engine.read_rcx()?;
-    let _code = engine.read_rdx()?;
-    state.kernel.sync.process_dying = true;
-    state.process.last_error = 0;
-    ctx.finish(1)
+    let handle = engine.read_rcx()?;
+    let code_raw = engine.read_rdx()?;
+    let code = u32::try_from(code_raw & u64::from(u32::MAX)).unwrap_or(0);
+    // `(HANDLE)-1` — the current-process pseudohandle.
+    if handle == u64::MAX {
+        return Err(crate::WinApiControlSignal::TerminateProcess { code }.into());
+    }
+    if let Some(child) = state.kernel.sync.process_by_handle(handle) {
+        child.finish(code);
+        state.process.last_error = 0;
+        return ctx.finish(1);
+    }
+    state.process.last_error = ERROR_INVALID_HANDLE;
+    ctx.finish(0)
 }
 /// Handles `KERNEL32.dll!TerminateThread` — signal thread exit.
 pub fn handle_terminate_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -479,6 +505,52 @@ pub fn handle_suspend_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         .insert(tid, prev.saturating_add(1));
     state.process.last_error = 0;
     ctx.finish(u64::from(prev))
+}
+/// Handles `KERNEL32.dll!GetThreadTimes`.
+///
+/// Chromium's `base::ThreadTicks::Now()` calls this on every thread it measures,
+/// and it used to be unimplemented, which reached the runtime as an unsupported
+/// API — a worker-thread killer rather than a missing knob.
+///
+/// The four outputs are `FILETIME`s in 100 ns units: creation, exit (`0` while
+/// the thread runs), kernel time and user time. WIE has no per-thread host CPU
+/// clock (macOS exposes `CLOCK_THREAD_CPUTIME_ID` to the calling thread only,
+/// and this handler can be asked about a different thread), so the CPU times are
+/// the thread's host lifetime, reported as user time with kernel time `0`: a
+/// monotonic upper bound, which is what a caller pacing or charting itself
+/// needs. The creation time is derived as `now - elapsed` so it cannot disagree
+/// with the elapsed figure.
+pub fn handle_get_thread_times(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine.read_rcx().context("GetThreadTimes RCX")?;
+    let creation_va = engine.read_rdx().context("GetThreadTimes RDX")?;
+    let exit_va = engine.read_r8().context("GetThreadTimes R8")?;
+    let kernel_va = engine.read_r9().context("GetThreadTimes R9")?;
+    let user_va = arg(engine, 4).context("failed to read GetThreadTimes lpUserTime")?;
+
+    let Some(thread) = thread_object_for_handle(state, handle) else {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    };
+    let elapsed_100ns = u64::try_from(thread.created_at.elapsed().as_nanos().saturating_div(100))
+        .unwrap_or(u64::MAX);
+    let creation = super::clock::system_time_filetime().saturating_sub(elapsed_100ns);
+    let exit_filetime = thread
+        .exit_filetime
+        .load(std::sync::atomic::Ordering::Acquire);
+    for (va, value) in [
+        (creation_va, creation),
+        (exit_va, exit_filetime),
+        (kernel_va, 0),
+        (user_va, elapsed_100ns),
+    ] {
+        if va != 0 {
+            write_guest_u64(engine, va, value)?;
+        }
+    }
+    state.process.last_error = 0;
+    ret_bool_true(engine, "GetThreadTimes")
 }
 pub(crate) fn is_create_thread_supported() -> bool {
     true

@@ -220,6 +220,8 @@ impl SyncState {
             finished_cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
             description: Mutex::new(Vec::new()),
+            created_at: Instant::now(),
+            exit_filetime: AtomicU64::new(0),
         });
         self.thread_cpu.insert(tid, ctx);
         self.objects
@@ -379,6 +381,8 @@ impl SyncState {
             finished_cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
             description: Mutex::new(Vec::new()),
+            created_at: Instant::now(),
+            exit_filetime: AtomicU64::new(0),
         });
         self.objects
             .insert(handle, KernelObject::Thread(Arc::clone(&object)));
@@ -691,11 +695,32 @@ pub struct ThreadObject {
     /// The thread's description (`SetThreadDescription`), as UTF-16 units
     /// without a terminator. Empty until the guest names the thread.
     pub description: Mutex<Vec<u16>>,
+    /// Host instant the thread object was created at (`GetThreadTimes`).
+    ///
+    /// WIE has no per-thread host CPU clock to read (macOS exposes
+    /// `CLOCK_THREAD_CPUTIME_ID` only to the calling thread, and the handler
+    /// usually answers for a *different* thread), so guest "CPU time" is the
+    /// elapsed lifetime — an upper bound that moves monotonically, which is
+    /// what a pacing/metrics caller actually depends on. The creation
+    /// `FILETIME` is derived from it at query time (`now - elapsed`), so the
+    /// creation time and the elapsed time cannot disagree.
+    pub created_at: Instant,
+    /// Wall-clock `FILETIME` the thread finished at, `0` while it runs
+    /// (`GetThreadTimes`' `lpExitTime`).
+    pub exit_filetime: AtomicU64,
 }
 
 impl ThreadObject {
     /// Mark finished with `code` and wake joiners.
     pub fn finish(&self, code: u32) {
+        // `GetThreadTimes` reports an exit time only after the thread ended;
+        // 0 is "still running", so the first finish wins.
+        let _ = self.exit_filetime.compare_exchange(
+            0,
+            crate::kernel32::clock::system_time_filetime(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         self.exit_code
             .store(code, std::sync::atomic::Ordering::Release);
         if let Ok(mut g) = self.finished.lock() {
