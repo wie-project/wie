@@ -51,7 +51,7 @@
 //! slot is free).
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -83,6 +83,9 @@ const ERROR_OPERATION_ABORTED: u32 = 995;
 /// `ERROR_IO_INCOMPLETE` — `GetOverlappedResult(bWait = FALSE)` on an operation
 /// that has not completed.
 const ERROR_IO_INCOMPLETE: u32 = 996;
+/// `ERROR_IO_PENDING` — the operation was queued; its packet follows on the
+/// associated completion port.
+const ERROR_IO_PENDING: u32 = 997;
 /// `ERROR_NOTIFY_ENUM_DIR` — `ReadDirectoryChangesW` records do not fit the
 /// guest buffer (winerror.h).
 const ERROR_NOTIFY_ENUM_DIR: u32 = 1022;
@@ -203,6 +206,36 @@ struct PendingDirRead {
     object: Arc<DirectoryWatchObject>,
     /// `CancelIo` / `CancelIoEx` / `CloseHandle` asked for it: finish with
     /// `ERROR_OPERATION_ABORTED` even when records are pending.
+    cancelled: bool,
+}
+
+/// One overlapped `ReadFile` in flight on a named-pipe end.
+///
+/// A pipe read with no bytes queued cannot finish inside `ReadFile`: the bytes
+/// come from the peer, which for a multi-process guest is another *session* on
+/// another host thread. So the read is parked here and completed from the port
+/// getter — the shape [`PendingDirRead`] already uses, and for the same reason:
+/// the guest engine, and therefore guest memory, only exists in the handler.
+#[derive(Debug)]
+struct PendingPipeRead {
+    /// Completion port the read completes on.
+    port: u64,
+    /// Completion key from the handle's `CreateIoCompletionPort` association.
+    key: u64,
+    /// Guest `OVERLAPPED*`.
+    overlapped: u64,
+    /// Guest destination buffer.
+    buffer_va: u64,
+    /// Bytes the guest asked for.
+    to_read: usize,
+    /// Which shared instance the handle names (namespace-wide id).
+    instance: u64,
+    /// Which end of it this handle is.
+    end: PipeEnd,
+    /// `SetNamedPipeHandleState`'s read mode for this handle.
+    read_mode_byte: bool,
+    /// `CancelIo` asked for it: finish with `ERROR_OPERATION_ABORTED` even when
+    /// bytes are available.
     cancelled: bool,
 }
 
@@ -357,6 +390,41 @@ struct PipeInstance {
     /// Message mode, from `PIPE_TYPE_MESSAGE`.
     byte_mode: bool,
     max_instances: u32,
+    /// Open handles on each end, across every session.
+    ///
+    /// Windows keeps an end alive until its LAST handle closes, which is what
+    /// lets a guest duplicate a channel handle, hand one copy on and close the
+    /// other (`DuplicateHandle` + `DUPLICATE_CLOSE_SOURCE`, and Chromium's Mojo
+    /// channel). Counting handles rather than sessions is what makes the two
+    /// copies independent, and an inherited handle in a child counts too — it
+    /// is a handle to the same end.
+    server_handles: u32,
+    client_handles: u32,
+}
+
+impl PipeInstance {
+    /// One more handle on `end`.
+    fn acquire_end(&mut self, end: PipeEnd) {
+        match end {
+            PipeEnd::Server => {
+                self.server_handles = self.server_handles.saturating_add(1);
+            }
+            PipeEnd::Client => {
+                self.client_handles = self.client_handles.saturating_add(1);
+            }
+        }
+    }
+
+    /// One fewer handle on `end`: `true` when that was the last one, so the
+    /// caller tears the connection down.
+    fn release_end(&mut self, end: PipeEnd) -> bool {
+        let slot = match end {
+            PipeEnd::Server => &mut self.server_handles,
+            PipeEnd::Client => &mut self.client_handles,
+        };
+        *slot = slot.saturating_sub(1);
+        *slot == 0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -767,7 +835,44 @@ fn arm_deadline(timeout_ms: u32) -> Option<Instant> {
     }
 }
 
-/// Process-wide host state for IOCPs, named pipes, threadpool objects, and job objects.
+/// The process-wide named-pipe namespace: instance ids, the instances, and the
+/// name → instance index.
+///
+/// A named pipe is the one object guests hand across a process boundary twice
+/// over — by *name* (the child opens `\\.\pipe\…` itself) and by *handle* (the
+/// parent marks the client end inheritable and passes its value on the command
+/// line, `--mojo-platform-channel-handle`). The two handles therefore live in
+/// two sessions while the two rings are one pipe, so the instance has to sit
+/// outside both: it lives here rather than in [`OsFloorState`], which is per
+/// session. Handle values stay per session (`pipe_handles`), because a handle
+/// belongs to one process.
+#[derive(Debug, Default)]
+struct NamedPipeRegistry {
+    /// Instance id → the instance both ends share.
+    pipes: HashMap<u64, Arc<Mutex<PipeInstance>>>,
+    /// Normalized name → instance ids, in creation order.
+    by_name: HashMap<String, Vec<u64>>,
+    next_id: u64,
+}
+
+/// Lock the process-wide named-pipe registry, recovering a poisoned guard.
+///
+/// A panic under this lock can only come from guest-driven handler code that
+/// already failed; recovering keeps the emulator running instead of turning one
+/// fault into a session-wide abort (same rule as [`crate::ipc::lock_registry`]).
+fn lock_pipes() -> MutexGuard<'static, NamedPipeRegistry> {
+    static REGISTRY: OnceLock<Mutex<NamedPipeRegistry>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| Mutex::new(NamedPipeRegistry::default()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Process-wide host state for IOCPs, threadpool objects, and job objects.
+///
+/// Named pipes are the exception and live in [`lock_pipes`]: their two ends can
+/// sit in two sessions. Every handle *value* this struct holds is still per
+/// session — a handle belongs to one process.
 #[derive(Debug)]
 pub struct OsFloorState {
     /// Completion ports: port handle → queue + wake queue.
@@ -777,18 +882,15 @@ pub struct OsFloorState {
     iocp_associations: HashMap<u64, (u64, u64)>,
     /// Watch handle → its in-flight overlapped `ReadDirectoryChangesW`.
     pending_dir_reads: HashMap<u64, PendingDirRead>,
+    /// Pipe handle → its in-flight overlapped `ReadFile`.
+    pending_pipe_reads: HashMap<u64, PendingPipeRead>,
     /// Guest TID → `(port, deadline)` of a parked `GetQueuedCompletionStatus`.
     ///
     /// A park re-enters the handler with its original arguments, so only state
     /// remembers how much of the guest's timeout is left.
     gqcs_waits: HashMap<u32, (u64, Option<Instant>)>,
-    /// Pipe instance id → instance.
-    pipes: HashMap<u64, PipeInstance>,
-    /// Normalized name → instance ids, in creation order.
-    pipes_by_name: HashMap<String, Vec<u64>>,
-    /// Guest handle → which instance/end it is.
+    /// Pipe handle value (this session) → which instance/end it is.
     pipe_handles: HashMap<u64, PipeHandleRecord>,
-    next_pipe_id: u64,
     /// Per-thread progress for the write-then-read pipe calls.
     pending_transacts: HashMap<u32, PendingTransact>,
     /// Threadpool objects, callbacks and counters.
@@ -807,11 +909,9 @@ impl Default for OsFloorState {
             iocps: HashMap::new(),
             iocp_associations: HashMap::new(),
             pending_dir_reads: HashMap::new(),
+            pending_pipe_reads: HashMap::new(),
             gqcs_waits: HashMap::new(),
-            pipes: HashMap::new(),
-            pipes_by_name: HashMap::new(),
             pipe_handles: HashMap::new(),
-            next_pipe_id: 1,
             pending_transacts: HashMap::new(),
             threadpool: Arc::new(Mutex::new(TpRuntime::default())),
             pools: HashSet::new(),
@@ -840,12 +940,6 @@ impl OsFloorState {
         h
     }
 
-    fn alloc_pipe_id(&mut self) -> u64 {
-        let id = self.next_pipe_id;
-        self.next_pipe_id = id.saturating_add(1);
-        id
-    }
-
     /// The threadpool runtime (shared with the thread-death completion path).
     pub(crate) fn threadpool(&self) -> &Arc<Mutex<TpRuntime>> {
         &self.threadpool
@@ -864,10 +958,24 @@ impl OsFloorState {
         self.pipe_handles.get(&handle).copied()
     }
 
-    fn pipe_mut(&mut self, handle: u64) -> Option<(PipeHandleRecord, &mut PipeInstance)> {
+    /// Run `f` against the shared instance `handle` names, or `None` when the
+    /// handle is not a pipe end of this session.
+    ///
+    /// The instance is the crossing point between two sessions: the handle →
+    /// instance mapping is this session's, the instance itself is the
+    /// namespace's. The registry lock is released before the instance lock is
+    /// taken, so the two never nest.
+    fn with_pipe<R>(
+        &self,
+        handle: u64,
+        f: impl FnOnce(PipeHandleRecord, &mut PipeInstance) -> R,
+    ) -> Option<R> {
         let record = self.pipe_handle(handle)?;
-        let instance = self.pipes.get_mut(&record.instance)?;
-        Some((record, instance))
+        let shared = lock_pipes().pipes.get(&record.instance).cloned()?;
+        let mut pipe = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(f(record, &mut pipe))
     }
 
     fn is_pipe_handle(&self, handle: u64) -> bool {
@@ -876,19 +984,97 @@ impl OsFloorState {
 
     /// First instance of `name` still listening for a client.
     fn free_instance(&self, name: &str) -> Option<u64> {
-        self.pipes_by_name.get(name).and_then(|ids| {
-            ids.iter().copied().find(|id| {
-                self.pipes
-                    .get(id)
-                    .is_some_and(|p| p.state == PipeState::Listening)
+        let candidates: Vec<u64> = lock_pipes().by_name.get(name).cloned().unwrap_or_default();
+        candidates.into_iter().find(|id| {
+            lock_pipes().pipes.get(id).cloned().is_some_and(|pipe| {
+                pipe.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .state
+                    == PipeState::Listening
             })
         })
     }
 
     fn name_exists(&self, name: &str) -> bool {
-        self.pipes_by_name
+        lock_pipes()
+            .by_name
             .get(name)
             .is_some_and(|ids| !ids.is_empty())
+    }
+
+    /// Every pipe end this session marked `HANDLE_FLAG_INHERIT`, as the child
+    /// needs it.
+    ///
+    /// Only the instance id travels, not the instance: the namespace is
+    /// process-wide, so the child's handle and the parent's handle reach one
+    /// pipe without an `Arc` crossing the session boundary.
+    pub(crate) fn inheritable_pipe_ends(
+        &self,
+        inheritable: &ahash::HashSet<u64>,
+    ) -> Vec<crate::ipc::InheritedHandle> {
+        let mut ends: Vec<crate::ipc::InheritedHandle> = self
+            .pipe_handles
+            .iter()
+            .filter(|(handle, _)| inheritable.contains(*handle))
+            .map(|(handle, record)| crate::ipc::InheritedHandle::NamedPipe {
+                handle: *handle,
+                instance: record.instance,
+                server_end: record.end == PipeEnd::Server,
+                nowait: record.nowait,
+                read_mode_byte: record.read_mode_byte,
+            })
+            .collect();
+        ends.sort_by_key(crate::ipc::InheritedHandle::handle);
+        ends
+    }
+
+    /// Re-register a parent's inherited pipe ends under the parent's handle
+    /// values, in the child's session.
+    ///
+    /// Returns the handle values, which the caller marks inheritable: the
+    /// inheritance flag lives in `IpcState`, and taking both tables at once
+    /// from one `DllStateMap` is not possible.
+    pub(crate) fn apply_inherited_pipe_ends(
+        &mut self,
+        inherited: &[crate::ipc::InheritedHandle],
+    ) -> Vec<u64> {
+        let mut handles = Vec::new();
+        for entry in inherited {
+            let crate::ipc::InheritedHandle::NamedPipe {
+                handle,
+                instance,
+                server_end,
+                nowait,
+                read_mode_byte,
+            } = entry
+            else {
+                continue;
+            };
+            let end = if *server_end {
+                PipeEnd::Server
+            } else {
+                PipeEnd::Client
+            };
+            self.pipe_handles.insert(
+                *handle,
+                PipeHandleRecord {
+                    instance: *instance,
+                    end,
+                    nowait: *nowait,
+                    read_mode_byte: *read_mode_byte,
+                },
+            );
+            // The child's handle is a handle to the same end, so the parent
+            // closing its own does not tear the pipe down under the child.
+            if let Some(shared) = lock_pipes().pipes.get(instance).cloned() {
+                shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .acquire_end(end);
+            }
+            handles.push(*handle);
+        }
+        handles
     }
 
     /// Whether `handle` still has an overlapped `ReadDirectoryChangesW` in
@@ -1154,6 +1340,7 @@ pub(crate) fn handle_get_queued_completion_status_ex(
 pub(crate) fn handle_cancel_io(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     abort_pending_read(&mut *ctx.engine, ctx.state, handle);
+    abort_pending_pipe_read(&mut *ctx.engine, ctx.state, handle);
     ctx.state.set_last_error(0);
     ctx.finish(1)
 }
@@ -1177,7 +1364,9 @@ pub(crate) fn handle_get_overlapped_result(
     }
     let status = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL).unwrap_or(0);
     let transferred = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL_HIGH).unwrap_or(0);
-    if status == STATUS_PENDING && ctx.state.os_floor().pending_dir_reads.contains_key(&file) {
+    let in_flight = ctx.state.os_floor().pending_dir_reads.contains_key(&file)
+        || ctx.state.os_floor().pending_pipe_reads.contains_key(&file);
+    if status == STATUS_PENDING && in_flight {
         ctx.state.set_last_error(ERROR_IO_INCOMPLETE);
         return ctx.finish(0);
     }
@@ -1250,7 +1439,8 @@ pub(crate) fn arm_pending_dir_read(
 }
 
 /// Finish every pending overlapped `ReadDirectoryChangesW` on `port_handle`
-/// that has something to report.
+/// that has something to report, and every pending overlapped pipe read on it
+/// that has bytes (or a failure) waiting.
 fn service_port_reads(engine: &mut dyn CpuEngine, state: &mut WinApiState, port_handle: u64) {
     let ready: Vec<u64> = state
         .os_floor()
@@ -1263,6 +1453,152 @@ fn service_port_reads(engine: &mut dyn CpuEngine, state: &mut WinApiState, port_
     for handle in ready {
         complete_pending_read(engine, state, handle);
     }
+    let ready_pipes: Vec<u64> = state
+        .os_floor()
+        .pending_pipe_reads
+        .iter()
+        .filter(|(_, read)| read.port == port_handle)
+        .filter(|(_, read)| pending_pipe_read_is_ready(read))
+        .map(|(handle, _)| *handle)
+        .collect();
+    for handle in ready_pipes {
+        complete_pending_pipe_read(engine, state, handle);
+    }
+}
+
+/// Whether an armed pipe read can finish: cancelled, peer gone, or bytes
+/// queued.
+///
+/// The bytes are the peer's write, which for a multi-process guest happens in
+/// another session — so this polls the shared instance rather than waiting on a
+/// signal that could not cross the boundary.
+fn pending_pipe_read_is_ready(read: &PendingPipeRead) -> bool {
+    if read.cancelled {
+        return true;
+    }
+    let Some(shared) = lock_pipes().pipes.get(&read.instance).cloned() else {
+        // The instance is gone, which is indistinguishable from the peer
+        // closing: the read must fail rather than hang.
+        return true;
+    };
+    let pipe = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ring = match read.end {
+        PipeEnd::Server => &pipe.to_server,
+        PipeEnd::Client => &pipe.to_client,
+    };
+    !ring.is_empty() || peer_read_failure(read.end, &pipe).is_some()
+}
+
+/// Complete one armed overlapped pipe read: move the bytes into the guest
+/// buffer, record the outcome in the `OVERLAPPED`, and post the packet to its
+/// port.
+fn complete_pending_pipe_read(engine: &mut dyn CpuEngine, state: &mut WinApiState, handle: u64) {
+    let Some(read) = state.os_floor().pending_pipe_reads.remove(&handle) else {
+        return;
+    };
+    let shared = lock_pipes().pipes.get(&read.instance).cloned();
+    let (data, status, internal) = match shared {
+        // The instance is gone once the peer closed and the registry dropped it:
+        // a broken pipe for the reader.
+        None => (Vec::new(), ERROR_BROKEN_PIPE, 0),
+        Some(shared) => {
+            let mut pipe = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if read.cancelled {
+                (Vec::new(), ERROR_OPERATION_ABORTED, STATUS_CANCELLED)
+            } else {
+                let message_mode = !read.read_mode_byte && !pipe.byte_mode;
+                let peer_failure = peer_read_failure(read.end, &pipe);
+                let ring = match read.end {
+                    PipeEnd::Server => &mut pipe.to_server,
+                    PipeEnd::Client => &mut pipe.to_client,
+                };
+                if ring.is_empty() {
+                    match peer_failure {
+                        Some(error) => (Vec::new(), error, 0),
+                        // Nothing queued after all (the peer's session drained
+                        // it first): put the read back rather than completing it
+                        // empty, which the guest would read as end-of-file.
+                        None => {
+                            drop(pipe);
+                            state.os_floor().pending_pipe_reads.insert(handle, read);
+                            return;
+                        }
+                    }
+                } else {
+                    let mut data = vec![0_u8; read.to_read];
+                    let (bytes, truncated) = if message_mode {
+                        ring.read_message_into(&mut data)
+                    } else {
+                        let bytes = ring.read_bytes_into(&mut data);
+                        (bytes, false)
+                    };
+                    data.truncate(bytes);
+                    if truncated {
+                        (data, ERROR_MORE_DATA, 0)
+                    } else {
+                        (data, 0, 0)
+                    }
+                }
+            }
+        }
+    };
+    let bytes = u32::try_from(data.len()).unwrap_or(0);
+    if !data.is_empty() {
+        if let Err(error) = engine.mem_write(read.buffer_va, &data) {
+            tracing::warn!(handle, %error, "overlapped pipe read buffer write failed");
+            write_overlapped(engine, read.overlapped, STATUS_CANCELLED, 0);
+            push_pipe_packet(
+                state,
+                &read,
+                CompletionPacket {
+                    bytes: 0,
+                    key: read.key,
+                    overlapped: read.overlapped,
+                    status: ERROR_OPERATION_ABORTED,
+                },
+            );
+            return;
+        }
+    }
+    write_overlapped(engine, read.overlapped, internal, bytes);
+    signal_overlapped_event(engine, state, read.overlapped);
+    push_pipe_packet(
+        state,
+        &read,
+        CompletionPacket {
+            bytes,
+            key: read.key,
+            overlapped: read.overlapped,
+            status,
+        },
+    );
+}
+
+/// Queue a pipe read's completion packet on its port, if the port still exists.
+fn push_pipe_packet(state: &mut WinApiState, read: &PendingPipeRead, packet: CompletionPacket) {
+    if let Some(port) = state.os_floor().iocps.get(&read.port).cloned() {
+        port.push(packet);
+    }
+}
+
+/// `CancelIo` / `CloseHandle` on a pipe end: abort its in-flight overlapped
+/// read with `ERROR_OPERATION_ABORTED`.
+pub(crate) fn abort_pending_pipe_read(
+    engine: &mut dyn CpuEngine,
+    state: &mut WinApiState,
+    handle: u64,
+) {
+    {
+        let Some(read) = state.os_floor().pending_pipe_reads.get_mut(&handle) else {
+            return;
+        };
+        read.cancelled = true;
+    }
+    complete_pending_pipe_read(engine, state, handle);
 }
 
 /// Complete one pending read: drain the watch into the guest buffer, record the
@@ -1388,6 +1724,20 @@ pub(crate) fn is_pipe_path(path: &str) -> bool {
     normalize_pipe_name(path).is_some()
 }
 
+/// Whether a `SECURITY_ATTRIBUTES*` asks for an inheritable handle.
+///
+/// `bInheritHandle` is the third member on x64 — `nLength` (4 bytes plus
+/// padding), `lpSecurityDescriptor` at `+8`, `bInheritHandle` at `+16` — and it
+/// is how a guest marks the end it is about to hand a child before it ever
+/// calls `SetHandleInformation`. Chromium's Mojo channel sets it on the client
+/// end it passes as `--mojo-platform-channel-handle`.
+fn security_attributes_inherit(engine: &mut dyn CpuEngine, attributes: u64) -> bool {
+    if attributes == 0 {
+        return false;
+    }
+    read_u32(engine, attributes + 16).is_ok_and(|inherit| inherit != 0)
+}
+
 // ── Named pipes: server side ────────────────────────────────────────────────
 
 pub(crate) fn handle_create_named_pipe_w(
@@ -1420,6 +1770,8 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
     let max_instances_raw = low_u32(ctx.engine.read_r9()?, "CreateNamedPipe max instances")?;
     let out_buffer = arg(&mut *ctx.engine, 4).unwrap_or(0);
     let in_buffer = arg(&mut *ctx.engine, 5).unwrap_or(0);
+    let security_attributes = arg(&mut *ctx.engine, 7).unwrap_or(0);
+    let inherit = security_attributes_inherit(&mut *ctx.engine, security_attributes);
 
     let Some(name) = normalize_pipe_name(raw_name) else {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
@@ -1439,22 +1791,6 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
     };
 
     let state = &mut *ctx.state;
-    let os = state.os_floor();
-    if let Some(instances) = os.pipes_by_name.get(&name) {
-        // Every instance of a name must agree on the pipe type, and the count is
-        // capped by what the first instance asked for.
-        if let Some(first) = instances.first().and_then(|id| os.pipes.get(id)) {
-            if first.byte_mode != byte_mode {
-                state.process.last_error = ERROR_ACCESS_DENIED;
-                return ctx.finish(INVALID_HANDLE_VALUE);
-            }
-            if u32::try_from(instances.len()).unwrap_or(u32::MAX) >= first.max_instances {
-                state.process.last_error = ERROR_PIPE_BUSY;
-                return ctx.finish(INVALID_HANDLE_VALUE);
-            }
-        }
-    }
-
     let capacity = |requested: u64| -> usize {
         let requested = usize::try_from(requested).unwrap_or(0);
         if requested == 0 {
@@ -1463,22 +1799,57 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
             requested.clamp(DEFAULT_PIPE_BUFFER, MAX_PIPE_BUFFER)
         }
     };
-    let instance_id = os.alloc_pipe_id();
-    let handle = os.alloc_handle();
-    os.pipes.insert(
-        instance_id,
-        PipeInstance {
-            name: name.clone(),
-            to_server: PipeRing::new(capacity(in_buffer)),
-            to_client: PipeRing::new(capacity(out_buffer)),
-            state: PipeState::Listening,
-            server_closed: false,
-            byte_mode,
-            max_instances,
-        },
-    );
-    os.pipes_by_name.entry(name).or_default().push(instance_id);
-    os.pipe_handles.insert(
+    // The name index and the instance count are namespace-wide: an instance a
+    // *child* created counts against this name's cap exactly as it would on one
+    // machine.
+    let instance_id = {
+        let mut registry = lock_pipes();
+        if let Some(instances) = registry.by_name.get(&name) {
+            // Every instance of a name must agree on the pipe type, and the
+            // count is capped by what the first instance asked for.
+            if let Some(first) =
+                instances
+                    .first()
+                    .and_then(|id| registry.pipes.get(id))
+                    .map(|pipe| {
+                        pipe.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    })
+            {
+                if first.byte_mode != byte_mode {
+                    state.process.last_error = ERROR_ACCESS_DENIED;
+                    return ctx.finish(INVALID_HANDLE_VALUE);
+                }
+                if u32::try_from(instances.len()).unwrap_or(u32::MAX) >= first.max_instances {
+                    state.process.last_error = ERROR_PIPE_BUSY;
+                    return ctx.finish(INVALID_HANDLE_VALUE);
+                }
+            }
+        }
+        // Ids are namespace-wide: two sessions counting from 1 would name each
+        // other's instances. The guard is already held, so the increment is
+        // taken from it rather than through a second lock.
+        registry.next_id = registry.next_id.saturating_add(1);
+        let instance_id = registry.next_id;
+        registry.pipes.insert(
+            instance_id,
+            Arc::new(Mutex::new(PipeInstance {
+                name: name.clone(),
+                to_server: PipeRing::new(capacity(in_buffer)),
+                to_client: PipeRing::new(capacity(out_buffer)),
+                state: PipeState::Listening,
+                server_closed: false,
+                byte_mode,
+                max_instances,
+                server_handles: 1,
+                client_handles: 0,
+            })),
+        );
+        registry.by_name.entry(name).or_default().push(instance_id);
+        instance_id
+    };
+    let handle = state.os_floor().alloc_handle();
+    state.os_floor().pipe_handles.insert(
         handle,
         PipeHandleRecord {
             instance: instance_id,
@@ -1487,6 +1858,9 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
             read_mode_byte,
         },
     );
+    if inherit {
+        state.ipc().set_inheritable(handle, true);
+    }
     state.process.last_error = 0;
     ctx.finish(handle)
 }
@@ -1495,32 +1869,31 @@ pub(crate) fn handle_connect_named_pipe(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
-    let Some(record) = ctx.state.os_floor().pipe_handle(handle) else {
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
-    };
-    if record.end != PipeEnd::Server {
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
-    }
     let state = ctx
         .state
         .os_floor()
-        .pipes
-        .get(&record.instance)
-        .map(|pipe| pipe.state);
+        .with_pipe(handle, |record, pipe| {
+            if record.end != PipeEnd::Server {
+                return None;
+            }
+            // A disconnected instance accepts no client; the connect is what
+            // puts it back into the listening state it left after
+            // `DisconnectNamedPipe`.
+            if pipe.state == PipeState::Disconnected {
+                pipe.state = PipeState::Listening;
+            }
+            Some(pipe.state)
+        })
+        .flatten();
+    if state.is_none() {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    }
     if state == Some(PipeState::Connected) {
         // Already attached: Windows reports failure with ERROR_PIPE_CONNECTED,
         // which callers treat as success.
         ctx.state.set_last_error(ERROR_PIPE_CONNECTED);
         return ctx.finish(0);
-    }
-    if state == Some(PipeState::Disconnected) {
-        // A disconnected instance accepts no client; the connect is what puts
-        // it back into the listening state it left after DisconnectNamedPipe.
-        if let Some(pipe) = ctx.state.os_floor().pipes.get_mut(&record.instance) {
-            pipe.state = PipeState::Listening;
-        }
     }
     // Block until a client opens the name, then re-enter and observe it.
     park_for_retry()
@@ -1530,28 +1903,37 @@ pub(crate) fn handle_disconnect_named_pipe(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
-    let Some((record, pipe)) = ctx.state.os_floor().pipe_mut(handle) else {
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
-    };
-    if record.end != PipeEnd::Server {
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
+    let outcome = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+        if record.end != PipeEnd::Server {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        if pipe.state == PipeState::Disconnected {
+            // Nothing left to disconnect: Windows fails the second call.
+            return Err(ERROR_PIPE_NOT_CONNECTED);
+        }
+        // A listening instance succeeds too — it has no client to drop, and
+        // the call still takes it out of the listening state, so a client
+        // cannot attach until ConnectNamedPipe re-listens.
+        pipe.state = PipeState::Disconnected;
+        // Undelivered data belongs to the dropped connection.
+        pipe.to_server = PipeRing::new(pipe.to_server.capacity);
+        pipe.to_client = PipeRing::new(pipe.to_client.capacity);
+        Ok(())
+    });
+    match outcome {
+        Some(Ok(())) => {
+            ctx.state.process.last_error = 0;
+            ctx.finish(1)
+        }
+        Some(Err(error)) => {
+            ctx.state.set_last_error(error);
+            ctx.finish(0)
+        }
+        None => {
+            ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+            ctx.finish(0)
+        }
     }
-    if pipe.state == PipeState::Disconnected {
-        // Nothing left to disconnect: Windows fails the second call.
-        ctx.state.set_last_error(ERROR_PIPE_NOT_CONNECTED);
-        return ctx.finish(0);
-    }
-    // A listening instance succeeds too — it has no client to drop, and the
-    // call still takes it out of the listening state, so a client cannot attach
-    // until ConnectNamedPipe re-listens.
-    pipe.state = PipeState::Disconnected;
-    // Undelivered data belongs to the dropped connection.
-    pipe.to_server = PipeRing::new(pipe.to_server.capacity);
-    pipe.to_client = PipeRing::new(pipe.to_client.capacity);
-    ctx.state.process.last_error = 0;
-    ctx.finish(1)
 }
 
 pub(crate) fn handle_wait_named_pipe_w(
@@ -1610,7 +1992,16 @@ pub(crate) fn handle_get_named_pipe_info(
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    let Some(pipe) = ctx.state.os_floor().pipes.get(&record.instance) else {
+    let Some((byte_mode, out_capacity, in_capacity, max_instances)) =
+        ctx.state.os_floor().with_pipe(handle, |_, pipe| {
+            (
+                pipe.byte_mode,
+                pipe.to_client.capacity,
+                pipe.to_server.capacity,
+                pipe.max_instances,
+            )
+        })
+    else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
@@ -1618,12 +2009,11 @@ pub(crate) fn handle_get_named_pipe_info(
     if record.end == PipeEnd::Server {
         flags |= 0x0000_0001; // PIPE_SERVER_END
     }
-    if !pipe.byte_mode {
+    if !byte_mode {
         flags |= 0x0000_0004; // PIPE_TYPE_MESSAGE
     }
-    let out_capacity = u32::try_from(pipe.to_client.capacity).unwrap_or(0);
-    let in_capacity = u32::try_from(pipe.to_server.capacity).unwrap_or(0);
-    let max_instances = pipe.max_instances;
+    let out_capacity = u32::try_from(out_capacity).unwrap_or(0);
+    let in_capacity = u32::try_from(in_capacity).unwrap_or(0);
     let engine = &mut *ctx.engine;
     if flags_out != 0 {
         write_u32(engine, flags_out, flags)?;
@@ -1679,14 +2069,22 @@ pub(crate) fn handle_set_named_pipe_handle_state(
         return ctx.finish(0);
     }
     let mode = read_u32(&mut *ctx.engine, mode_va)?;
-    let Some((record, pipe)) = ctx.state.os_floor().pipe_mut(handle) else {
+    let Some(record) = ctx.state.os_floor().pipe_handle(handle) else {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    };
+    let Some(byte_mode) = ctx
+        .state
+        .os_floor()
+        .with_pipe(handle, |_, pipe| pipe.byte_mode)
+    else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
     let mut record = record;
     // A byte-mode pipe cannot be switched to message reads (Windows rejects the
     // request with ERROR_INVALID_PARAMETER).
-    if !record.read_mode_byte && pipe.byte_mode {
+    if !record.read_mode_byte && byte_mode {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
@@ -1705,26 +2103,28 @@ pub(crate) fn handle_peek_named_pipe(ctx: &mut HandlerContext<'_>) -> Result<Win
     let total_out = arg(&mut *ctx.engine, 4)?;
     let left_out = arg(&mut *ctx.engine, 5)?;
 
-    let Some((record, pipe)) = ctx.state.os_floor().pipe_mut(handle) else {
+    let requested = usize::try_from(buffer_len).unwrap_or(0);
+    let Some(peeked) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+        let message_mode = !record.read_mode_byte && !pipe.byte_mode;
+        let ring = match record.end {
+            PipeEnd::Server => &pipe.to_server,
+            PipeEnd::Client => &pipe.to_client,
+        };
+        let available = ring.len;
+        let head = ring.head_len();
+        let take = if buffer_va == 0 {
+            0
+        } else if message_mode {
+            requested.min(head)
+        } else {
+            requested.min(available)
+        };
+        (ring.peek_prefix(take), available, message_mode, head)
+    }) else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    let message_mode = !record.read_mode_byte && !pipe.byte_mode;
-    let ring = match record.end {
-        PipeEnd::Server => &pipe.to_server,
-        PipeEnd::Client => &pipe.to_client,
-    };
-    let available = ring.len;
-    let head = ring.head_len();
-    let requested = usize::try_from(buffer_len).unwrap_or(0);
-    let take = if buffer_va == 0 {
-        0
-    } else if message_mode {
-        requested.min(head)
-    } else {
-        requested.min(available)
-    };
-    let bytes = ring.peek_prefix(take);
+    let (bytes, available, message_mode, head) = peeked;
     let copied = u32::try_from(bytes.len()).unwrap_or(0);
 
     if buffer_va != 0 && !bytes.is_empty() {
@@ -1801,9 +2201,16 @@ pub(crate) fn handle_create_pipe_client(
     ctx: &mut HandlerContext<'_>,
     raw_name: &str,
 ) -> Result<WinApiHandlerResult> {
+    // Argument 4 is `lpSecurityAttributes`: Chromium marks the client end it
+    // hands the child inheritable here, before `CreateProcessW` ever runs.
+    let security_attributes = arg(&mut *ctx.engine, 3).unwrap_or(0);
+    let inherit = security_attributes_inherit(&mut *ctx.engine, security_attributes);
     match open_pipe_client(ctx.state, raw_name) {
         Some(handle) => {
             tracing::debug!(name = %raw_name, handle, "pipe client opened");
+            if inherit {
+                ctx.state.ipc().set_inheritable(handle, true);
+            }
             ctx.state.process.last_error = 0;
             ctx.finish(handle)
         }
@@ -1828,23 +2235,25 @@ fn open_pipe_client(state: &mut crate::WinApiState, raw_name: &str) -> Option<u6
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return None;
     };
-    let os = state.os_floor();
-    let Some(instance_id) = os.free_instance(&name) else {
-        state.process.last_error = if os.name_exists(&name) {
+    let Some(instance_id) = state.os_floor().free_instance(&name) else {
+        state.process.last_error = if state.os_floor().name_exists(&name) {
             ERROR_PIPE_BUSY
         } else {
             ERROR_FILE_NOT_FOUND
         };
         return None;
     };
-    let handle = os.alloc_handle();
-    let Some(pipe) = os.pipes.get_mut(&instance_id) else {
-        state.process.last_error = ERROR_FILE_NOT_FOUND;
-        return None;
+    let handle = state.os_floor().alloc_handle();
+    let shared = lock_pipes().pipes.get(&instance_id).cloned()?;
+    let read_mode_byte = {
+        let mut pipe = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pipe.state = PipeState::Connected;
+        pipe.acquire_end(PipeEnd::Client);
+        pipe.byte_mode
     };
-    pipe.state = PipeState::Connected;
-    let read_mode_byte = pipe.byte_mode;
-    os.pipe_handles.insert(
+    state.os_floor().pipe_handles.insert(
         handle,
         PipeHandleRecord {
             instance: instance_id,
@@ -1853,6 +2262,25 @@ fn open_pipe_client(state: &mut crate::WinApiState, raw_name: &str) -> Option<u6
             read_mode_byte,
         },
     );
+    Some(handle)
+}
+
+/// Duplicate a pipe end inside this session: a second handle over the same
+/// namespace instance, with the same end and flags.
+///
+/// `DuplicateHandle` is how a guest that hands a channel to a child twice (once
+/// inherited, once by duplication) keeps the two copies independent: closing one
+/// copy must not tear down the other.
+pub(crate) fn duplicate_pipe_end(state: &mut crate::WinApiState, source: u64) -> Option<u64> {
+    let record = state.os_floor().pipe_handle(source)?;
+    let handle = state.os_floor().alloc_handle();
+    state.os_floor().pipe_handles.insert(handle, record);
+    if let Some(shared) = lock_pipes().pipes.get(&record.instance).cloned() {
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .acquire_end(record.end);
+    }
     Some(handle)
 }
 
@@ -1886,50 +2314,86 @@ pub(crate) fn is_guest_handle(state: &mut crate::WinApiState, handle: u64) -> bo
 }
 
 /// `ReadFile` on a pipe end.
+///
+/// `overlapped` is the guest `LPOVERLAPPED`. When the handle is associated with
+/// a completion port — the only way Chromium's Mojo channel reads a pipe — the
+/// read is armed on the port instead of being satisfied in place: the packet
+/// arrives through `GetQueuedCompletionStatus`, which is the same route real
+/// Windows uses, and the bytes come from the peer session's write.
 pub(crate) fn handle_pipe_read(
     ctx: &mut HandlerContext<'_>,
     handle: u64,
     buffer_va: u64,
     to_read: u64,
     read_out: u64,
+    overlapped: u64,
 ) -> Result<WinApiHandlerResult> {
     let requested = usize::try_from(to_read).unwrap_or(0);
     if requested == 0 || buffer_va == 0 {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    let Some((record, pipe)) = ctx.state.os_floor().pipe_mut(handle) else {
+    if overlapped != 0 {
+        if let Some(association) = ctx.state.os_floor().iocp_associations.get(&handle).copied() {
+            return arm_pipe_read(ctx, handle, buffer_va, requested, overlapped, association);
+        }
+    }
+    let Some(outcome) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+        let message_mode = !record.read_mode_byte && !pipe.byte_mode;
+        let peer_failure = peer_read_failure(record.end, pipe);
+        let ring = match record.end {
+            PipeEnd::Server => &mut pipe.to_server,
+            PipeEnd::Client => &mut pipe.to_client,
+        };
+        if ring.is_empty() {
+            return Err(peer_failure);
+        }
+        let mut data = vec![0_u8; requested];
+        let (read, truncated) = if message_mode {
+            ring.read_message_into(&mut data)
+        } else {
+            let read = ring.read_bytes_into(&mut data);
+            (read, false)
+        };
+        data.truncate(read);
+        Ok((data, truncated))
+    }) else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    let message_mode = !record.read_mode_byte && !pipe.byte_mode;
-    let peer_failure = peer_read_failure(record.end, pipe);
-    let ring = match record.end {
-        PipeEnd::Server => &mut pipe.to_server,
-        PipeEnd::Client => &mut pipe.to_client,
-    };
-    if ring.is_empty() {
-        if let Some(error) = peer_failure {
-            ctx.state.set_last_error(error);
+    let (data, truncated) = match outcome {
+        Err(error) => {
+            match error {
+                Some(error) => ctx.state.set_last_error(error),
+                // Nothing queued and no failure: `PIPE_NOWAIT` reports zero
+                // bytes as success, a blocking read parks and re-enters.
+                None if record_nowait(ctx.state, handle) => {
+                    ctx.state.process.last_error = 0;
+                    return ctx.finish(1);
+                }
+                None => return park_for_retry(),
+            }
             return ctx.finish(0);
         }
-        if record.nowait {
-            // PIPE_NOWAIT reads never block: zero bytes, success.
-            ctx.state.process.last_error = 0;
-            return ctx.finish(1);
-        }
-        return park_for_retry();
-    }
-    let mut data = vec![0_u8; requested];
-    let (read, truncated) = if message_mode {
-        ring.read_message_into(&mut data)
-    } else {
-        let read = ring.read_bytes_into(&mut data);
-        (read, false)
+        Ok(taken) => taken,
     };
-    ctx.engine.mem_write(buffer_va, &data[..read])?;
+    ctx.engine.mem_write(buffer_va, &data)?;
     if read_out != 0 {
-        write_u32(&mut *ctx.engine, read_out, u32::try_from(read).unwrap_or(0))?;
+        write_u32(
+            &mut *ctx.engine,
+            read_out,
+            u32::try_from(data.len()).unwrap_or(0),
+        )?;
+    }
+    if overlapped != 0 {
+        // An overlapped read on a handle with no port still reports its byte
+        // count through the OVERLAPPED, as Windows does.
+        write_overlapped(
+            &mut *ctx.engine,
+            overlapped,
+            0,
+            u32::try_from(data.len()).unwrap_or(0),
+        );
     }
     if truncated {
         // Windows documents a short message-mode read this way: the bytes that
@@ -1941,13 +2405,68 @@ pub(crate) fn handle_pipe_read(
     ctx.finish(1)
 }
 
+/// Whether `handle` was opened `PIPE_NOWAIT` (reads never block).
+fn record_nowait(state: &mut crate::WinApiState, handle: u64) -> bool {
+    state
+        .os_floor()
+        .pipe_handle(handle)
+        .is_some_and(|record| record.nowait)
+}
+
+/// Arm an overlapped read on a port-associated pipe handle.
+///
+/// Returns `FALSE` with `ERROR_IO_PENDING` — including when the bytes are
+/// already queued, because Windows queues a completion packet for every
+/// operation on an associated handle whether it completed inline or not. The
+/// packet is pushed by [`complete_pending_pipe_read`], which
+/// [`service_port_reads`] drives from the port getter.
+fn arm_pipe_read(
+    ctx: &mut HandlerContext<'_>,
+    handle: u64,
+    buffer_va: u64,
+    requested: usize,
+    overlapped: u64,
+    association: (u64, u64),
+) -> Result<WinApiHandlerResult> {
+    let (port, key) = association;
+    let Some(record) = ctx.state.os_floor().pipe_handle(handle) else {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    };
+    write_overlapped(&mut *ctx.engine, overlapped, STATUS_PENDING, 0);
+    // One outstanding read per handle, like Windows: a second replaces the
+    // first (the replaced operation is dropped, not completed).
+    let _replaced = ctx.state.os_floor().pending_pipe_reads.insert(
+        handle,
+        PendingPipeRead {
+            port,
+            key,
+            overlapped,
+            buffer_va,
+            to_read: requested,
+            instance: record.instance,
+            end: record.end,
+            read_mode_byte: record.read_mode_byte,
+            cancelled: false,
+        },
+    );
+    service_port_reads(&mut *ctx.engine, ctx.state, port);
+    ctx.state.set_last_error(ERROR_IO_PENDING);
+    ctx.finish(0)
+}
+
 /// `WriteFile` on a pipe end.
+///
+/// `overlapped` is the guest `LPOVERLAPPED`; on a port-associated handle the
+/// write queues its completion packet instead of reporting through
+/// `lpNumberOfBytesWritten`, as Windows does.
 pub(crate) fn handle_pipe_write(
     ctx: &mut HandlerContext<'_>,
     handle: u64,
     buffer_va: u64,
     to_write: u64,
     written_out: u64,
+    overlapped: u64,
 ) -> Result<WinApiHandlerResult> {
     let length = usize::try_from(to_write).unwrap_or(0);
     let mut data = vec![0_u8; length];
@@ -1959,48 +2478,69 @@ pub(crate) fn handle_pipe_write(
         ctx.engine.mem_read(buffer_va, &mut data)?;
     }
 
-    let Some((record, pipe)) = ctx.state.os_floor().pipe_mut(handle) else {
+    let association = if overlapped == 0 {
+        None
+    } else {
+        ctx.state.os_floor().iocp_associations.get(&handle).copied()
+    };
+    let Some(written) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+        let peer_failure = peer_write_failure(record.end, pipe);
+        let ring = match record.end {
+            PipeEnd::Server => &mut pipe.to_client,
+            PipeEnd::Client => &mut pipe.to_server,
+        };
+        if let Some(error) = peer_failure {
+            return Err(Some(error));
+        }
+        if !ring.try_push(&data) {
+            if !record.nowait {
+                // A blocking pipe write is all-or-nothing: wait for the reader
+                // to drain the ring, then re-enter and write everything.
+                return Err(None);
+            }
+            // PIPE_NOWAIT writes report what fits.
+            let fits = ring.space().min(data.len());
+            let head = data.get(..fits).unwrap_or_default().to_vec();
+            if !ring.try_push(&head) {
+                return Err(Some(ERROR_NO_DATA));
+            }
+            return Ok(fits);
+        }
+        Ok(length)
+    }) else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    let peer_failure = peer_write_failure(record.end, pipe);
-    let ring = match record.end {
-        PipeEnd::Server => &mut pipe.to_client,
-        PipeEnd::Client => &mut pipe.to_server,
-    };
-    if let Some(error) = peer_failure {
-        ctx.state.set_last_error(error);
-        return ctx.finish(0);
-    }
-    if !ring.try_push(&data) {
-        if !record.nowait {
-            // A blocking pipe write is all-or-nothing: wait for the reader to
-            // drain the ring, then re-enter and write everything.
-            return park_for_retry();
-        }
-        // PIPE_NOWAIT writes report what fits.
-        let fits = ring.space().min(data.len());
-        let head = data.get(..fits).unwrap_or_default().to_vec();
-        if !ring.try_push(&head) {
-            ctx.state.set_last_error(ERROR_NO_DATA);
+    let written = match written {
+        Ok(written) => written,
+        Err(Some(error)) => {
+            ctx.state.set_last_error(error);
             return ctx.finish(0);
         }
-        if written_out != 0 {
-            write_u32(
-                &mut *ctx.engine,
-                written_out,
-                u32::try_from(fits).unwrap_or(0),
-            )?;
-        }
-        ctx.state.process.last_error = 0;
-        return ctx.finish(1);
-    }
+        Err(None) => return park_for_retry(),
+    };
+    let written = u32::try_from(written).unwrap_or(0);
     if written_out != 0 {
-        write_u32(
-            &mut *ctx.engine,
-            written_out,
-            u32::try_from(length).unwrap_or(0),
-        )?;
+        write_u32(&mut *ctx.engine, written_out, written)?;
+    }
+    if let Some((port, key)) = association {
+        // The bytes are in the ring, so the peer can read them now; the
+        // completion packet is what tells this guest the write finished.
+        write_overlapped(&mut *ctx.engine, overlapped, 0, written);
+        signal_overlapped_event(&mut *ctx.engine, ctx.state, overlapped);
+        if let Some(port) = ctx.state.os_floor().iocps.get(&port).cloned() {
+            port.push(CompletionPacket {
+                bytes: written,
+                key,
+                overlapped,
+                status: 0,
+            });
+        }
+        ctx.state.set_last_error(ERROR_IO_PENDING);
+        return ctx.finish(0);
+    }
+    if overlapped != 0 {
+        write_overlapped(&mut *ctx.engine, overlapped, 0, written);
     }
     ctx.state.process.last_error = 0;
     ctx.finish(1)
@@ -2021,32 +2561,72 @@ pub(crate) fn handle_pipe_close(
     let Some(record) = ctx.state.os_floor().pipe_handles.remove(&handle) else {
         return ctx.finish(0);
     };
-    let os = ctx.state.os_floor();
-    let Some(pipe) = os.pipes.get_mut(&record.instance) else {
-        ctx.state.process.last_error = 0;
-        return ctx.finish(1);
-    };
-    match record.end {
-        PipeEnd::Client => {
-            pipe.state = PipeState::Disconnected;
-            pipe.to_server = PipeRing::new(pipe.to_server.capacity);
-            pipe.to_client = PipeRing::new(pipe.to_client.capacity);
-        }
-        PipeEnd::Server => {
-            pipe.server_closed = true;
-            pipe.state = PipeState::Disconnected;
-            // The name frees the moment the server closes its last end.
-            let name = pipe.name.clone();
-            if let Some(ids) = os.pipes_by_name.get_mut(&name) {
-                ids.retain(|id| *id != record.instance);
-                if ids.is_empty() {
-                    let _removed = os.pipes_by_name.remove(&name);
-                }
-            }
-        }
-    }
+    // An overlapped read still in flight on this handle completes as aborted
+    // before the handle goes away, which is the last moment it can: the guest
+    // is entitled to the packet for an operation it started.
+    abort_pending_pipe_read(&mut *ctx.engine, ctx.state, handle);
+    detach_pipe_end(record);
     ctx.state.process.last_error = 0;
     ctx.finish(1)
+}
+
+/// Close a pipe end without a handler context (`DuplicateHandle`'s
+/// `DUPLICATE_CLOSE_SOURCE`, and `CloseHandle`'s own bookkeeping).
+pub(crate) fn close_pipe_end(state: &mut crate::WinApiState, handle: u64) -> bool {
+    let Some(record) = state.os_floor().pipe_handles.remove(&handle) else {
+        return false;
+    };
+    detach_pipe_end(record);
+    true
+}
+
+/// Drop one end of an instance: tell the shared instance which side went away,
+/// and free the name when the server end closes.
+fn detach_pipe_end(record: PipeHandleRecord) {
+    let Some(shared) = lock_pipes().pipes.get(&record.instance).cloned() else {
+        return;
+    };
+    let freed_name = {
+        let mut pipe = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A duplicate of the same end still holds the pipe open, so only the
+        // last handle of an end disconnects it.
+        if !pipe.release_end(record.end) {
+            return;
+        }
+        match record.end {
+            PipeEnd::Client => {
+                pipe.state = PipeState::Disconnected;
+                pipe.to_server = PipeRing::new(pipe.to_server.capacity);
+                pipe.to_client = PipeRing::new(pipe.to_client.capacity);
+                None
+            }
+            PipeEnd::Server => {
+                pipe.server_closed = true;
+                pipe.state = PipeState::Disconnected;
+                Some(pipe.name.clone())
+            }
+        }
+    };
+    // The name index is the registry's, so it is updated after the instance
+    // lock is released: registry → instance is the one nesting order the rest
+    // of this module uses, and reversing it here would deadlock against
+    // `with_pipe`.
+    if let Some(name) = freed_name {
+        // The name frees the moment the server closes its last end.
+        let mut registry = lock_pipes();
+        let empty = match registry.by_name.get_mut(&name) {
+            Some(ids) => {
+                ids.retain(|id| *id != record.instance);
+                ids.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            let _removed = registry.by_name.remove(&name);
+        }
+    }
 }
 
 pub(crate) fn handle_transact_named_pipe(
@@ -2147,15 +2727,10 @@ fn call_named_pipe(
 
 /// Detach a client end without going through `CloseHandle`.
 fn close_client_end(state: &mut crate::WinApiState, handle: u64) {
-    let os = state.os_floor();
-    let Some(record) = os.pipe_handles.remove(&handle) else {
+    let Some(record) = state.os_floor().pipe_handles.remove(&handle) else {
         return;
     };
-    if let Some(pipe) = os.pipes.get_mut(&record.instance) {
-        pipe.state = PipeState::Disconnected;
-        pipe.to_server = PipeRing::new(pipe.to_server.capacity);
-        pipe.to_client = PipeRing::new(pipe.to_client.capacity);
-    }
+    detach_pipe_end(record);
 }
 
 #[expect(
@@ -2183,64 +2758,85 @@ fn transact(
         if length > 0 && in_buffer != 0 {
             ctx.engine.mem_read(in_buffer, &mut data)?;
         }
-        let Some((record, pipe)) = ctx.state.os_floor().pipe_mut(handle) else {
+        let Some(pushed) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+            if let Some(error) = peer_write_failure(record.end, pipe) {
+                return Err(Some(error));
+            }
+            let ring = match record.end {
+                PipeEnd::Server => &mut pipe.to_client,
+                PipeEnd::Client => &mut pipe.to_server,
+            };
+            if !ring.try_push(&data) {
+                return Err(None);
+            }
+            Ok(())
+        }) else {
             ctx.state.set_last_error(ERROR_INVALID_HANDLE);
             return ctx.finish(0);
         };
-        if let Some(error) = peer_write_failure(record.end, pipe) {
-            ctx.state.set_last_error(error);
-            return ctx.finish(0);
+        match pushed {
+            Ok(()) => {
+                ctx.state.os_floor().pending_transacts.insert(
+                    tid,
+                    PendingTransact {
+                        handle,
+                        written: true,
+                        owned: pending.is_some_and(|p| p.owned),
+                    },
+                );
+            }
+            Err(Some(error)) => {
+                ctx.state.set_last_error(error);
+                return ctx.finish(0);
+            }
+            Err(None) => return park_for_retry(),
         }
-        let ring = match record.end {
-            PipeEnd::Server => &mut pipe.to_client,
-            PipeEnd::Client => &mut pipe.to_server,
-        };
-        if !ring.try_push(&data) {
-            return park_for_retry();
-        }
-        ctx.state.os_floor().pending_transacts.insert(
-            tid,
-            PendingTransact {
-                handle,
-                written: true,
-                owned: pending.is_some_and(|p| p.owned),
-            },
-        );
     }
 
     // Phase 2 — read one reply message.
-    let Some((record, pipe)) = ctx.state.os_floor().pipe_mut(handle) else {
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
-    };
-    let message_mode = force_message_mode || (!record.read_mode_byte && !pipe.byte_mode);
-    let peer_failure = peer_read_failure(record.end, pipe);
-    let ring = match record.end {
-        PipeEnd::Server => &mut pipe.to_server,
-        PipeEnd::Client => &mut pipe.to_client,
-    };
-    if ring.is_empty() {
-        if let Some(error) = peer_failure {
-            ctx.state.set_last_error(error);
-            return ctx.finish(0);
-        }
-        return park_for_retry();
-    }
     let requested = usize::try_from(out_size).unwrap_or(0);
     if requested == 0 || out_buffer == 0 {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    let mut data = vec![0_u8; requested];
-    let (read, truncated) = if message_mode {
-        ring.read_message_into(&mut data)
-    } else {
-        let read = ring.read_bytes_into(&mut data);
-        (read, false)
+    let Some(taken) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+        let message_mode = force_message_mode || (!record.read_mode_byte && !pipe.byte_mode);
+        let peer_failure = peer_read_failure(record.end, pipe);
+        let ring = match record.end {
+            PipeEnd::Server => &mut pipe.to_server,
+            PipeEnd::Client => &mut pipe.to_client,
+        };
+        if ring.is_empty() {
+            return Err(peer_failure);
+        }
+        let mut data = vec![0_u8; requested];
+        let (read, truncated) = if message_mode {
+            ring.read_message_into(&mut data)
+        } else {
+            let read = ring.read_bytes_into(&mut data);
+            (read, false)
+        };
+        data.truncate(read);
+        Ok((data, truncated))
+    }) else {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
     };
-    ctx.engine.mem_write(out_buffer, &data[..read])?;
+    let (data, truncated) = match taken {
+        Ok(taken) => taken,
+        Err(Some(error)) => {
+            ctx.state.set_last_error(error);
+            return ctx.finish(0);
+        }
+        Err(None) => return park_for_retry(),
+    };
+    ctx.engine.mem_write(out_buffer, &data)?;
     if read_out != 0 {
-        write_u32(&mut *ctx.engine, read_out, u32::try_from(read).unwrap_or(0))?;
+        write_u32(
+            &mut *ctx.engine,
+            read_out,
+            u32::try_from(data.len()).unwrap_or(0),
+        )?;
     }
     let _finished = ctx.state.os_floor().pending_transacts.remove(&tid);
     if truncated {
@@ -3081,9 +3677,15 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with_state(test_state())
+        }
+
+        /// A harness over an *existing* state: the second call is the other
+        /// session of a parent/child pair, which is what a cross-session test
+        /// needs (two `WinApiState`s, one host process).
+        fn with_state(mut state: WinApiState) -> Self {
             let mut engine = test_engine();
             let rsp = engine.read_rsp().expect("read the fixture stack pointer");
-            let mut state = test_state();
             let runtime = Arc::clone(state.os_floor().threadpool());
             Self {
                 engine,
@@ -3098,6 +3700,18 @@ mod tests {
             self.engine.write_rdx(rdx).expect("rdx");
             self.engine.write_r8(r8).expect("r8");
             self.engine.write_r9(r9).expect("r9");
+        }
+
+        /// Clear the outgoing stack-argument area.
+        ///
+        /// The area lives in the fixture's stack, so a value written for one
+        /// handler is still there for the next one: a stale `LPOVERLAPPED`
+        /// would silently turn a plain `ReadFile` into an overlapped one.
+        fn no_stack_args(&mut self) {
+            let zeros = [0_u8; 64];
+            self.engine
+                .mem_write(self.rsp + 0x28, &zeros)
+                .expect("clear stack arguments");
         }
 
         /// Win64 stack arguments `n >= 4`, at `[rsp+0x28]` and up.
@@ -3161,7 +3775,13 @@ mod tests {
 
         /// Create a server end of [`PIPE_NAME`].
         fn create_server(&mut self, pipe_mode: u64) -> u64 {
-            self.write_wide(NAME_SCRATCH, PIPE_NAME);
+            self.create_server_named(PIPE_NAME, pipe_mode)
+        }
+
+        /// Create a server end of `name`, with an inheritable
+        /// `SECURITY_ATTRIBUTES` when `send_attributes` carries one.
+        fn create_server_named(&mut self, name: &str, pipe_mode: u64) -> u64 {
+            self.write_wide(NAME_SCRATCH, name);
             self.set_regs(
                 NAME_SCRATCH,
                 DUPLEX,
@@ -3174,16 +3794,23 @@ mod tests {
 
         /// Open a client end through the `CreateFileW` route.
         fn open_client(&mut self) -> u64 {
-            self.write_wide(NAME_SCRATCH, PIPE_NAME);
-            self.set_regs(NAME_SCRATCH, 0, 0, 0);
-            self.call_ok(|ctx| handle_create_pipe_client(ctx, PIPE_NAME))
+            self.open_client_named(PIPE_NAME, 0)
+        }
+
+        /// Open a client end of `name` through the `CreateFileW` route, passing
+        /// `security_attributes` as `lpSecurityAttributes`.
+        fn open_client_named(&mut self, name: &str, security_attributes: u64) -> u64 {
+            self.write_wide(NAME_SCRATCH, name);
+            self.set_regs(NAME_SCRATCH, 0, 0, security_attributes);
+            self.call_ok(|ctx| handle_create_pipe_client(ctx, name))
         }
 
         fn pipe_write(&mut self, handle: u64, data: &[u8]) -> u64 {
+            self.no_stack_args();
             let len = u64::try_from(data.len()).expect("length");
             self.write_bytes(DATA_SCRATCH, data);
             self.set_regs(handle, DATA_SCRATCH, len, 0);
-            self.call(|ctx| handle_pipe_write(ctx, handle, DATA_SCRATCH, len, 0))
+            self.call(|ctx| handle_pipe_write(ctx, handle, DATA_SCRATCH, len, 0, 0))
                 .expect("pipe write must not block when the ring has room")
         }
 
@@ -3193,9 +3820,28 @@ mod tests {
             len: usize,
             count_out: u64,
         ) -> std::result::Result<u64, crate::WinApiControlSignal> {
+            self.no_stack_args();
             let want = u64::try_from(len).expect("length");
             self.set_regs(handle, DATA_SCRATCH, want, count_out);
-            self.call(|ctx| handle_pipe_read(ctx, handle, DATA_SCRATCH, want, count_out))
+            self.call(|ctx| handle_pipe_read(ctx, handle, DATA_SCRATCH, want, count_out, 0))
+        }
+
+        /// The inherited-handle list `CreateProcessW(bInheritHandles = TRUE)`
+        /// would collect, with `listed` as the `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+        /// filter (`None` = no list, so plain inheritance).
+        fn collect_inherited(
+            &mut self,
+            listed: Option<&[u64]>,
+        ) -> Vec<crate::ipc::InheritedHandle> {
+            crate::kernel32::ipc::InheritedSpawnState::collect(
+                &mut self.state,
+                &mut self.engine,
+                true,
+                0,
+                listed,
+            )
+            .expect("collect the inherited handles")
+            .handles
         }
 
         /// The threadpool runtime, locked.
@@ -4183,5 +4829,309 @@ mod tests {
         assert_eq!(h.read_u32_at(IOCP_BYTES_OUT), 0);
 
         drop(std::fs::remove_dir_all(&host));
+    }
+    // ── Named pipes: cross-session identity and overlapped I/O ──────────────
+
+    /// A pipe name no other test uses: the namespace is process-wide now (one
+    /// machine, one namespace), so two tests sharing a name would attach to
+    /// each other's instance instead of their own.
+    fn unique_pipe_name(prefix: &str) -> String {
+        format!(r"\\.\pipe\wie-test-{prefix}-{}", std::process::id())
+    }
+
+    /// `SECURITY_ATTRIBUTES` with `bInheritHandle` set, staged at a scratch VA.
+    fn inheritable_attributes(h: &mut Harness) -> u64 {
+        let va = 0xB000_u64;
+        let mut bytes = vec![0_u8; 24];
+        bytes[0..4].copy_from_slice(&24_u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        h.write_bytes(va, &bytes);
+        va
+    }
+
+    /// The two ends of one named pipe are two sessions here: the parent creates
+    /// both ends (as Chromium does) and the child inherits the client end.
+    ///
+    /// This is the whole Mojo failure in one assertion: the child's handle table
+    /// must contain the parent's *value*, resolving to the same pipe.
+    #[test]
+    fn named_pipe_client_end_reaches_a_child_at_the_parents_handle_value() {
+        let name = unique_pipe_name("inherit");
+        let mut parent = Harness::new();
+        let server = parent.create_server_named(&name, 0);
+        let client = parent.open_client_named(&name, 0);
+        assert_ne!(server, client);
+
+        // Chromium's shape: the client end is what the child gets, and it is
+        // marked inheritable before `CreateProcessW`.
+        parent.state.ipc().set_inheritable(client, true);
+        let inherited = crate::kernel32::ipc::inherited_handles(&mut parent.state);
+        let values: Vec<u64> = inherited
+            .iter()
+            .map(crate::ipc::InheritedHandle::handle)
+            .collect();
+        assert_eq!(values, vec![client], "only the marked end travels");
+
+        // The invitation the browser sends first, before the child exists.
+        parent.pipe_write(server, b"invitation");
+
+        let mut child = Harness::with_state(test_state());
+        crate::port::apply_inherited_spawn(&mut child.state, &inherited, None);
+        assert!(
+            child.state.os_floor().pipe_handle(client).is_some(),
+            "the child must know the parent's handle value"
+        );
+
+        let count_va = 0xA100;
+        assert_eq!(
+            child
+                .pipe_read(client, 32, count_va)
+                .expect("the child's read must not park: the bytes are there"),
+            1
+        );
+        assert_eq!(child.read_u32_at(count_va), 10);
+        assert_eq!(child.read_bytes(DATA_SCRATCH, 10), b"invitation");
+
+        // And the answer comes back through the parent's own end.
+        child.pipe_write(client, b"reply");
+        let parent_count = 0xA110;
+        assert_eq!(parent.pipe_read(server, 32, parent_count).expect("read"), 1);
+        assert_eq!(parent.read_u32_at(parent_count), 5);
+        assert_eq!(parent.read_bytes(DATA_SCRATCH, 5), b"reply");
+    }
+
+    /// The `bInheritHandles` collection `CreateProcessW` actually runs: the
+    /// handle list narrows the set, and a named-pipe end in the list survives.
+    ///
+    /// A list that does not name the pipe end must drop it, which is the
+    /// failure mode that leaves a Mojo child with no channel at all.
+    #[test]
+    fn the_spawn_handle_list_keeps_the_marked_pipe_end() {
+        let name = unique_pipe_name("collect");
+        let mut parent = Harness::new();
+        let server = parent.create_server_named(&name, 0);
+        let client = parent.open_client_named(&name, 0);
+        parent.state.ipc().set_inheritable(client, true);
+
+        let listed = parent.collect_inherited(Some(&[client]));
+        let values: Vec<u64> = listed
+            .iter()
+            .map(crate::ipc::InheritedHandle::handle)
+            .collect();
+        assert_eq!(values, vec![client], "the listed end travels");
+
+        // A list naming something else drops it: the documented meaning of the
+        // attribute is "only these", not "at least these".
+        let unlisted = parent.collect_inherited(Some(&[server]));
+        let values: Vec<u64> = unlisted
+            .iter()
+            .map(crate::ipc::InheritedHandle::handle)
+            .collect();
+        assert!(!values.contains(&client), "an unlisted end must not travel");
+
+        // Without a list, every marked end travels.
+        let all = parent.collect_inherited(None);
+        let values: Vec<u64> = all
+            .iter()
+            .map(crate::ipc::InheritedHandle::handle)
+            .collect();
+        assert_eq!(values, vec![client]);
+    }
+
+    /// A child that opens the *name* itself reaches the parent's instance: the
+    /// namespace is one machine's, not one session's.
+    #[test]
+    fn named_pipe_name_is_visible_from_another_session() {
+        let name = unique_pipe_name("byname");
+        let mut parent = Harness::new();
+        let server = parent.create_server_named(&name, 0);
+
+        let mut child = Harness::with_state(test_state());
+        let client = child.open_client_named(&name, 0);
+        assert_ne!(client, INVALID_HANDLE_VALUE, "the name must resolve");
+
+        parent.pipe_write(server, b"through-the-name");
+        let count_va = 0xA120;
+        assert_eq!(child.pipe_read(client, 32, count_va).expect("read"), 1);
+        assert_eq!(
+            child.read_u32_at(count_va),
+            16,
+            "sixteen bytes crossed the session boundary"
+        );
+        assert_eq!(child.read_bytes(DATA_SCRATCH, 16), b"through-the-name");
+    }
+
+    /// An overlapped read on a port-associated end reports `ERROR_IO_PENDING`
+    /// and finishes with a packet — never inline, which is what a
+    /// `GetQueuedCompletionStatus` IO thread waits for.
+    #[test]
+    fn overlapped_pipe_read_completes_through_the_completion_port() {
+        let name = unique_pipe_name("overlapped");
+        let mut h = Harness::new();
+        let server = h.create_server_named(&name, 0);
+        let client = h.open_client_named(&name, 0);
+
+        // A new port, then the client end associated with it under key 7.
+        h.set_regs(0, 0, 0, 1);
+        let port = h.call_ok(handle_create_io_completion_port);
+        assert!(port >= FIRST_OS_FLOOR_HANDLE);
+        h.set_regs(client, port, 7, 1);
+        assert_eq!(h.call_ok(handle_create_io_completion_port), port);
+
+        // The overlap block: Internal, InternalHigh, Offset, OffsetHigh, hEvent.
+        let overlapped = 0xB100_u64;
+        h.write_bytes(overlapped, &[0_u8; 40]);
+        let count_va = 0xA200;
+        h.set_regs(client, DATA_SCRATCH, 32, count_va);
+        h.stack_args(&[overlapped]);
+        assert_eq!(
+            h.call_ok(crate::kernel32::file_io::handle_read_file),
+            0,
+            "an overlapped read on a port handle must not complete inline"
+        );
+        assert_eq!(
+            h.state.process.last_error, ERROR_IO_PENDING,
+            "it reports ERROR_IO_PENDING"
+        );
+        assert_eq!(
+            read_u64(&mut h.engine, overlapped + OVERLAPPED_INTERNAL).expect("Internal"),
+            STATUS_PENDING,
+            "OVERLAPPED.Internal says in-flight"
+        );
+
+        // Nothing queued yet, so the port has nothing...
+        let bytes_out = 0xA210;
+        let key_out = 0xA218;
+        let ovl_out = 0xA220;
+        h.set_regs(port, bytes_out, key_out, ovl_out);
+        h.stack_args(&[0]);
+        assert_eq!(
+            h.call_ok(handle_get_queued_completion_status),
+            0,
+            "an empty port times out"
+        );
+
+        // ...until the peer writes, which is another session's job.
+        h.pipe_write(server, b"invitation");
+        h.set_regs(port, bytes_out, key_out, ovl_out);
+        h.stack_args(&[0]);
+        assert_eq!(
+            h.call_ok(handle_get_queued_completion_status),
+            1,
+            "the write completes the armed read"
+        );
+        assert_eq!(h.read_u32_at(bytes_out), 10);
+        assert_eq!(read_u64(&mut h.engine, key_out).expect("key"), 7);
+        assert_eq!(
+            read_u64(&mut h.engine, ovl_out).expect("overlapped"),
+            overlapped
+        );
+        assert_eq!(h.read_bytes(DATA_SCRATCH, 10), b"invitation");
+        assert_eq!(
+            read_u64(&mut h.engine, overlapped + OVERLAPPED_INTERNAL_HIGH).expect("InternalHigh"),
+            10,
+            "the byte count lands in the OVERLAPPED too"
+        );
+        // A completed operation is no longer in flight.
+        assert!(!h.state.os_floor().pending_pipe_reads.contains_key(&client));
+    }
+
+    /// The write half: an associated end queues its completion packet and
+    /// leaves the bytes where the peer can read them.
+    #[test]
+    fn overlapped_pipe_write_queues_its_completion_packet() {
+        let name = unique_pipe_name("overlapped-write");
+        let mut h = Harness::new();
+        let server = h.create_server_named(&name, 0);
+        let client = h.open_client_named(&name, 0);
+
+        h.set_regs(0, 0, 0, 1);
+        let port = h.call_ok(handle_create_io_completion_port);
+        h.set_regs(client, port, 9, 1);
+        assert_eq!(h.call_ok(handle_create_io_completion_port), port);
+
+        let overlapped = 0xB200_u64;
+        h.write_bytes(overlapped, &[0_u8; 40]);
+        h.write_bytes(DATA_SCRATCH, b"reply");
+        h.set_regs(client, DATA_SCRATCH, 5, 0);
+        h.stack_args(&[overlapped]);
+        assert_eq!(
+            h.call_ok(crate::kernel32::file_io::handle_write_file),
+            0,
+            "an associated write reports through the port"
+        );
+        assert_eq!(h.state.process.last_error, ERROR_IO_PENDING);
+
+        let bytes_out = 0xA230;
+        let key_out = 0xA238;
+        let ovl_out = 0xA240;
+        h.set_regs(port, bytes_out, key_out, ovl_out);
+        h.stack_args(&[0]);
+        assert_eq!(h.call_ok(handle_get_queued_completion_status), 1);
+        assert_eq!(h.read_u32_at(bytes_out), 5);
+        assert_eq!(read_u64(&mut h.engine, key_out).expect("key"), 9);
+
+        // The peer reads what the write left in the ring.
+        let count_va = 0xA250;
+        assert_eq!(h.pipe_read(server, 32, count_va).expect("read"), 1);
+        assert_eq!(h.read_bytes(DATA_SCRATCH, 5), b"reply");
+    }
+
+    /// `CreateFileW` with an inheritable `SECURITY_ATTRIBUTES` marks the pipe
+    /// end: Chromium hands its channel handle on with the attribute alone.
+    #[test]
+    fn create_file_with_inheritable_attributes_marks_the_pipe_end() {
+        let name = unique_pipe_name("sa");
+        let mut h = Harness::new();
+        let _server = h.create_server_named(&name, 0);
+        let attributes = inheritable_attributes(&mut h);
+        let client = h.open_client_named(&name, attributes);
+        assert_ne!(client, INVALID_HANDLE_VALUE);
+        assert!(
+            h.state.ipc().is_inheritable(client),
+            "bInheritHandle must reach the inheritance table"
+        );
+    }
+
+    /// `DuplicateHandle` on a pipe end: a second handle over the same instance,
+    /// and closing the copy leaves the original working.
+    #[test]
+    fn duplicate_handle_copies_a_pipe_end_without_tearing_it_down() {
+        let name = unique_pipe_name("dup");
+        let mut h = Harness::new();
+        let server = h.create_server_named(&name, 0);
+        let client = h.open_client_named(&name, 0);
+
+        let out_va = 0xA300;
+        h.write_bytes(out_va, &[0_u8; 8]);
+        h.set_regs(u64::MAX - 1, client, u64::MAX - 1, out_va);
+        h.stack_args(&[0, 0, 0]);
+        assert_eq!(
+            h.call_ok(crate::kernel32::file_io::handle_duplicate_handle),
+            1,
+            "DuplicateHandle on a pipe end must succeed"
+        );
+        let copy = read_u64(&mut h.engine, out_va).expect("copy");
+        assert_ne!(copy, client, "a fresh handle value");
+        assert_ne!(copy, INVALID_HANDLE_VALUE);
+
+        // The copy is a real end: bytes written through it reach the server.
+        h.pipe_write(copy, b"via-copy");
+        let count_va = 0xA310;
+        assert_eq!(h.pipe_read(server, 32, count_va).expect("read"), 1);
+        assert_eq!(h.read_bytes(DATA_SCRATCH, 8), b"via-copy");
+
+        // Closing the copy does not disconnect the pipe...
+        h.set_regs(copy, 0, 0, 0);
+        assert_eq!(
+            h.call_ok(crate::kernel32::file_io::handle_close_handle),
+            1,
+            "CloseHandle on the copy"
+        );
+        // ...and the original still carries bytes.
+        h.pipe_write(client, b"still-ok");
+        let count_va = 0xA320;
+        assert_eq!(h.pipe_read(server, 32, count_va).expect("read"), 1);
+        assert_eq!(h.read_bytes(DATA_SCRATCH, 8), b"still-ok");
     }
 }
