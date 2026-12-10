@@ -283,14 +283,16 @@ pub fn handle_get_class_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let _instance = engine.read_rcx()?;
     let class_name_va = read_arg(engine, ArgReg::Rdx, "GetClassInfoExW")?;
     let out_va = read_arg(engine, ArgReg::R8, "GetClassInfoExW")?;
-    let class_name = super::read_guest_utf16_lossy(engine, class_name_va, 256)?;
-    let identifier = super::WindowClassIdentifier::Name(class_name);
+    // `MAKEINTATOM(atom)` — an atom is a value that fits in 16 bits; anything
+    // larger is a guest string pointer.
+    let identifier = super::read_window_class_identifier_w(engine, class_name_va)?;
     let Some(record) = super::find_window_class(state, &identifier, true).cloned() else {
         return ctx.finish(0);
     };
     if out_va != 0 {
         let class = crate::guest_layout::WndClassEx {
-            cb_size: 48,
+            cb_size: u32::try_from(core::mem::size_of::<crate::guest_layout::WndClassEx>())
+                .unwrap_or(80),
             style: record.style,
             window_proc: record.window_proc,
             cb_cls_extra: 0,
@@ -307,7 +309,13 @@ pub fn handle_get_class_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApi
             .mem_write(out_va, class.as_bytes())
             .context("failed to write WNDCLASSEXW")?;
     }
-    ctx.finish(1)
+    // The atom identifies the class for the caller's `MAKEINTATOM` comparison;
+    // 1 only for a class registered with an unassigned atom.
+    ctx.finish(if record.atom == 0 {
+        1
+    } else {
+        u64::from(record.atom)
+    })
 }
 /// Handles `USER32.dll!GetClassInfoW` — the same lookup as
 /// [`handle_get_class_info_ex_w`], filling the older `WNDCLASSW` (no `cbSize`,
@@ -322,8 +330,7 @@ pub fn handle_get_class_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let _instance = engine.read_rcx()?;
     let class_name_va = read_arg(engine, ArgReg::Rdx, "GetClassInfoW")?;
     let out_va = read_arg(engine, ArgReg::R8, "GetClassInfoW")?;
-    let class_name = super::read_guest_utf16_lossy(engine, class_name_va, 256)?;
-    let identifier = super::WindowClassIdentifier::Name(class_name);
+    let identifier = super::read_window_class_identifier_w(engine, class_name_va)?;
     let Some(record) = super::find_window_class(state, &identifier, true).cloned() else {
         return ctx.finish(0);
     };
@@ -345,7 +352,13 @@ pub fn handle_get_class_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
             .mem_write(out_va, class.as_bytes())
             .context("failed to write WNDCLASSW")?;
     }
-    ctx.finish(1)
+    // Same answer as [`handle_get_class_info_ex_w`]: the atom, so the two
+    // entry points identify the same class.
+    ctx.finish(if record.atom == 0 {
+        1
+    } else {
+        u64::from(record.atom)
+    })
 }
 /// Handles `USER32.dll!GetClipboardSequenceNumber` — no clipboard changes.
 pub fn handle_get_clipboard_sequence_number(
@@ -1151,9 +1164,9 @@ mod tests {
     use super::{
         ERROR_INSUFFICIENT_BUFFER, FAKE_DESKTOP_HANDLE, FAKE_WINDOW_STATION_HANDLE, UOI_NAME,
         UOI_TYPE, handle_close_desktop, handle_close_window_station, handle_create_window_station,
-        handle_get_process_window_station, handle_get_thread_desktop,
-        handle_get_user_object_information_w, handle_msg_wait_for_multiple_objects_ex,
-        handle_set_thread_desktop,
+        handle_get_class_info_ex_w, handle_get_class_info_w, handle_get_process_window_station,
+        handle_get_thread_desktop, handle_get_user_object_information_w,
+        handle_msg_wait_for_multiple_objects_ex, handle_set_thread_desktop,
     };
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use crate::{HandlerContext, WinApiState};
@@ -1346,6 +1359,115 @@ mod tests {
             wait_on_event(&mut state, event, 0),
             WAIT_TIMEOUT,
             "a zero timeout on an unsignaled event is WAIT_TIMEOUT"
+        );
+    }
+
+    /// Read a `u32` out of the guest at `va`.
+    fn read_dword(engine: &mut wie_cpu::IcedCpu, va: u64) -> u32 {
+        let mut bytes = [0_u8; 4];
+        engine.mem_read(va, &mut bytes).expect("read dword");
+        u32::from_le_bytes(bytes)
+    }
+
+    /// Read a `u64` out of the guest at `va`.
+    fn read_qword(engine: &mut wie_cpu::IcedCpu, va: u64) -> u64 {
+        let mut bytes = [0_u8; 8];
+        engine.mem_read(va, &mut bytes).expect("read qword");
+        u64::from_le_bytes(bytes)
+    }
+
+    /// A registered Unicode class with a known procedure, as
+    /// `RegisterClassExW` leaves one behind.
+    fn register_wide_class(state: &mut WinApiState) -> u64 {
+        const WINDOW_PROC: u64 = 0x7000_1000;
+        let atom = crate::user32::register_window_class(
+            state,
+            crate::WindowClassRecord {
+                atom: 0,
+                class_name: "ChromiumWindow".to_owned(),
+                window_proc: WINDOW_PROC,
+                style: 0x0020_0000,
+                instance_handle: 0x4000_0000,
+                icon_handle: 0,
+                cursor_handle: 0,
+                background_brush: 0,
+                small_icon_handle: 0,
+                menu_name: 0,
+                unicode: true,
+            },
+        )
+        .expect("register class");
+        assert_ne!(atom, 0, "register_window_class must assign an atom");
+        atom
+    }
+
+    /// `GetClassInfoExW(hinst, MAKEINTATOM(atom), &wc)` — Chromium's window
+    /// bootstrap path. The atom names the class, the return value is that atom
+    /// (so `MAKEINTATOM` comparisons hold), and `cbSize` must be
+    /// `sizeof(WNDCLASSEXW)` for the guest's own size check to accept the fill.
+    #[test]
+    fn get_class_info_ex_w_by_atom_fills_a_full_wndclassexw() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let atom = register_wide_class(&mut state);
+
+        const WNDCLASSEX_BUF: u64 = 0x3000;
+        const WNDCLASS_BUF: u64 = 0x3100;
+
+        engine.write_rcx(0x4000_0000).ok();
+        engine.write_rdx(atom).ok();
+        engine.write_r8(WNDCLASSEX_BUF).ok();
+        let result = handle_get_class_info_ex_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetClassInfoExW handler")
+        .return_value;
+        assert_eq!(result, atom, "GetClassInfoExW returns the class atom");
+        assert_eq!(
+            read_dword(&mut engine, WNDCLASSEX_BUF),
+            80,
+            "cbSize is sizeof(WNDCLASSEXW) on Win64"
+        );
+        assert_eq!(
+            read_qword(&mut engine, WNDCLASSEX_BUF + 8),
+            0x7000_1000,
+            "lpfnWndProc @0x08 carries the registered procedure"
+        );
+
+        // The older entry point answers the same record and the same atom.
+        engine.write_rcx(0x4000_0000).ok();
+        engine.write_rdx(atom).ok();
+        engine.write_r8(WNDCLASS_BUF).ok();
+        let result = handle_get_class_info_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetClassInfoW handler")
+        .return_value;
+        assert_eq!(result, atom, "GetClassInfoW returns the class atom");
+        assert_eq!(
+            read_qword(&mut engine, WNDCLASS_BUF + 8),
+            0x7000_1000,
+            "WNDCLASSW lpfnWndProc @0x08"
+        );
+
+        // An atom no class was registered under resolves nothing.
+        engine.write_rcx(0x4000_0000).ok();
+        engine.write_rdx(0xFFF0).ok();
+        engine.write_r8(WNDCLASSEX_BUF).ok();
+        assert_eq!(
+            handle_get_class_info_ex_w(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("GetClassInfoExW handler")
+            .return_value,
+            0,
+            "an unregistered atom resolves no class"
         );
     }
 }
@@ -1747,4 +1869,748 @@ pub fn handle_set_process_dpi_awareness_context(
         return ctx.finish(0);
     }
     ctx.finish(1)
+}
+
+// ── The delay-loaded USER32 surface ────────────────────────────────────────
+//
+// `VSCodium.exe` (Chromium) delay-loads these `USER32.dll` exports, and its
+// `__delayLoadHelper2` turns a missing one into `ERROR_PROC_NOT_FOUND`, which
+// aborts the process while it is still starting. None of them is hot: several
+// exist only so a caller can ask a question this session has one honest answer
+// for, and the rest are no-ops whose Windows contract is "the call succeeded
+// and nothing observable happened".
+
+/// Handles `USER32.dll!GetCaretBlinkTime` — the Windows default blink period.
+///
+/// `GetCaretBlinkTime` answers `INFINITE` when no caret blinks; the caret in
+/// WIE is painted by the EDIT control at the system default rate, so the
+/// documented default (530 ms) is the honest answer.
+pub fn handle_get_caret_blink_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(530)
+}
+
+/// Handles `USER32.dll!GetMessagePos` — the message-position cursor snapshot.
+///
+/// The packed `x`/`y` of the last message WIE retrieved is not tracked, and
+/// the callers that read it only format a point for logging; 0 is the value a
+/// guest already has to tolerate for the first message in a queue.
+pub fn handle_get_message_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetQueueStatus` — no queue-class flags are pending.
+///
+/// WIE's message queues are host-driven and `PeekMessage` is how a guest asks
+/// what is waiting, so no caller can act on a hint that a class of messages
+/// exists: 0 means "nothing queued", which is what an empty queue holds.
+pub fn handle_get_queue_status(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetLastInputInfo` — report "now" as the last input time.
+///
+/// `LASTINPUTINFO` is `{ UINT cbSize; DWORD dwTime; }`; the caller's `cbSize`
+/// is left alone and `dwTime` @0x04 is the tick count of the last input. WIE
+/// has no idle timer, so the current tick is the value that keeps a guest's
+/// idle computation at zero instead of at the host's uptime.
+pub fn handle_get_last_input_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let info_va = read_arg(engine, ArgReg::Rcx, "GetLastInputInfo")?;
+    if info_va == 0 {
+        return ctx.finish(0);
+    }
+    let tick = u32::try_from(crate::kernel32::clock::tick_count_32()).unwrap_or(0);
+    write_u32(
+        engine,
+        super::checked_address(info_va, 4, "LASTINPUTINFO.dwTime"),
+        tick,
+    )?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!GetCursorInfo` — the cursor is visible at the origin.
+///
+/// `CURSORINFO` is `{ DWORD cbSize; DWORD flags; HCURSOR hCursor; POINT
+/// ptScreenPos; }` on Win64: `cbSize` @0x00 is the caller's, `flags` @0x04,
+/// `hCursor` @0x08 and `ptScreenPos` @0x10. WIE draws the host cursor, so
+/// there is no `HCURSOR` to hand back and the position is not mirrored; the
+/// `CURSOR_SHOWING` flag is what a guest checks before it hides the cursor
+/// itself.
+pub fn handle_get_cursor_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    /// `CURSOR_SHOWING` (winuser.h) — the cursor is on the screen.
+    const CURSOR_SHOWING: u32 = 0x0000_0001;
+    let engine = &mut *ctx.engine;
+    let info_va = read_arg(engine, ArgReg::Rcx, "GetCursorInfo")?;
+    if info_va == 0 {
+        return ctx.finish(0);
+    }
+    write_u32(
+        engine,
+        super::checked_address(info_va, 4, "CURSORINFO.flags"),
+        CURSOR_SHOWING,
+    )?;
+    super::write_guest_u64(
+        engine,
+        super::checked_address(info_va, 8, "CURSORINFO.hCursor"),
+        0,
+    )?;
+    super::write_guest_i32(
+        engine,
+        super::checked_address(info_va, 16, "CURSORINFO.ptScreenPos"),
+        0,
+    )?;
+    super::write_guest_i32(
+        engine,
+        super::checked_address(info_va, 20, "CURSORINFO.ptScreenPos"),
+        0,
+    )?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!GetKeyboardLayoutNameW` — the en-US layout id.
+///
+/// `00000409` is the LCID `GetKeyboardLayout` reports everywhere else in this
+/// tree, spelled the way `KL_NAMELENGTH` (9) expects: eight hex digits plus the
+/// NUL. Nothing is written for a NULL buffer.
+pub fn handle_get_keyboard_layout_name_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `KL_NAMELENGTH` (winuser.h) — the buffer size the API requires.
+    const KL_NAMELENGTH: usize = 9;
+    let engine = &mut *ctx.engine;
+    let buffer_va = read_arg(engine, ArgReg::Rcx, "GetKeyboardLayoutNameW")?;
+    if buffer_va != 0 {
+        super::write_guest_utf16_c_string(engine, buffer_va, KL_NAMELENGTH, "00000409")
+            .context("failed to write GetKeyboardLayoutNameW buffer")?;
+    }
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!MapVirtualKeyExW` — the `HKL`-taking spelling of
+/// `MapVirtualKeyW`.
+///
+/// The third argument names the keyboard layout to translate against; WIE has
+/// one layout, so the first two arguments are the whole question and this
+/// answers exactly as `MapVirtualKeyW` does.
+pub fn handle_map_virtual_key_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    crate::user32::input::handle_map_virtual_key_a(ctx)
+}
+
+/// Handles `USER32.dll!ToUnicodeEx` — no keyboard translation, same as
+/// [`handle_to_unicode`] (the `HKL`-taking spelling).
+pub fn handle_to_unicode_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_to_unicode(ctx)
+}
+
+/// Handles `USER32.dll!SendMessageTimeoutW` — a synchronous send that reports
+/// success with a NULL result.
+///
+/// Win64 ABI: `rcx`/`rdx`/`r8`/`r9` are `hWnd`, `Msg`, `wParam`, `lParam` and
+/// the flags, timeout and `lpdwResult` follow on the stack, so `lpdwResult` is
+/// argument 6. Nothing in this runtime services a message through
+/// `SendMessage`, so 0 is the honest result — and the caller's timeout, the
+/// only thing it could act on, never expires.
+pub fn handle_send_message_timeout_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _window_handle = read_arg(engine, ArgReg::Rcx, "SendMessageTimeoutW")?;
+    let _message = read_arg(engine, ArgReg::Rdx, "SendMessageTimeoutW")?;
+    let _word_parameter = read_arg(engine, ArgReg::R8, "SendMessageTimeoutW")?;
+    let _long_parameter = read_arg(engine, ArgReg::R9, "SendMessageTimeoutW")?;
+    let result_va = crate::win64_args::arg(engine, 6)
+        .context("failed to read SendMessageTimeoutW lpdwResult")?;
+    if result_va != 0 {
+        super::write_guest_u64(engine, result_va, 0)?;
+    }
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!SendInput` — the injected events are accepted and
+/// dropped.
+///
+/// The return value is the number of inputs inserted into the input stream, and
+/// WIE has no host input queue to insert into; a guest that posts a synthetic
+/// key and then pumps its own message loop still progresses, and the count is
+/// what a caller compares against its array length to detect a partial send.
+pub fn handle_send_input(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let count = ctx.engine.read_rcx()?;
+    ctx.finish(count)
+}
+
+/// Handles `USER32.dll!MessageBeep` — sound is the host's business; success.
+pub fn handle_message_beep(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _type = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!AllowSetForegroundWindow` — the foreground lock is not
+/// modelled, so any caller may set the foreground window.
+pub fn handle_allow_set_foreground_window(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _process = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!ChangeWindowMessageFilterEx` — no UIPI filter exists to
+/// change.
+pub fn handle_change_window_message_filter_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _window_handle = ctx.engine.read_rcx()?;
+    let _message = ctx.engine.read_rdx()?;
+    let _action = ctx.engine.read_r8()?;
+    let _change_info = ctx.engine.read_r9()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!EnumThreadWindows` — nothing to enumerate, success.
+///
+/// The callback is never invoked: this runtime's windows are enumerated by
+/// `EnumWindows` ([`super::enum_caret::dispatch_enum_caret`]), which is the
+/// call a guest actually walks its windows with, and a thread-scoped walk would
+/// need a continuation hook that does not exist. TRUE is what a caller sees
+/// after a completed (empty) enumeration.
+pub fn handle_enum_thread_windows(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _thread_id = ctx.engine.read_rcx()?;
+    let _callback = ctx.engine.read_rdx()?;
+    let _long_parameter = ctx.engine.read_r8()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!WindowFromPoint` — no window is hit-tested at a point.
+///
+/// Hit testing is host-side, and the caller that receives NULL falls back to
+/// its own top-level window, which is the only window it can see anyway.
+pub fn handle_window_from_point(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _x = ctx.engine.read_rcx()?;
+    let _y = ctx.engine.read_rdx()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetWindowRgn` — the window has no region.
+///
+/// 0 is `ERROR`, the documented answer for a window with no window region —
+/// WIE keeps no region (see [`handle_set_window_rgn`]) and the host draws the
+/// full rectangle.
+pub fn handle_get_window_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _window_handle = ctx.engine.read_rcx()?;
+    let _region = ctx.engine.read_rdx()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetGuiResources` — no USER/GDI handle counts.
+///
+/// 0 is what Windows returns for a handle that is not a process, and a caller
+/// that measures its own resource growth only logs the number.
+pub fn handle_get_gui_resources(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _process = ctx.engine.read_rcx()?;
+    let _flags = ctx.engine.read_rdx()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!IsWindowArranged` — no window is arranged (Snap).
+///
+/// The API asks whether a window is snapped side-by-side; WIE's presenter does
+/// not arrange windows, so FALSE is the answer for every handle.
+pub fn handle_is_window_arranged(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _window_handle = ctx.engine.read_rcx()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetLayeredWindowAttributes` — no layered state is kept.
+///
+/// [`handle_set_layered_window_attributes`] accepts the call and records
+/// nothing (the host composites the window opaquely), so there is nothing to
+/// read back and FALSE is what Windows answers for a window that is not
+/// layered.
+pub fn handle_get_layered_window_attributes(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _window_handle = ctx.engine.read_rcx()?;
+    let _color_key = ctx.engine.read_rdx()?;
+    let _alpha = ctx.engine.read_r8()?;
+    let _flags = ctx.engine.read_r9()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!SetWindowDisplayAffinity` — accepted; nothing is
+/// excluded from capture.
+pub fn handle_set_window_display_affinity(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _window_handle = ctx.engine.read_rcx()?;
+    let _affinity = ctx.engine.read_rdx()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!UpdateLayeredWindow` — the pixels are not composited by
+/// the guest, so the update is accepted without effect.
+pub fn handle_update_layered_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _window_handle = ctx.engine.read_rcx()?;
+    let _screen_dc = ctx.engine.read_rdx()?;
+    let _destination = ctx.engine.read_r8()?;
+    let _source = ctx.engine.read_r9()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!PrintWindow` — a window is never rendered into a DC.
+pub fn handle_print_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _window_handle = ctx.engine.read_rcx()?;
+    let _device_context = ctx.engine.read_rdx()?;
+    let _flags = ctx.engine.read_r8()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!OpenInputDesktop` — there is no second desktop to open.
+///
+/// WIE models exactly one interactive desktop and hands out
+/// [`super::FAKE_DESKTOP_HANDLE`] through `GetThreadDesktop`; 0 with
+/// `ERROR_ACCESS_DENIED` is what Windows reports when the input desktop cannot
+/// be opened, which is the failure a caller here is written to handle.
+pub fn handle_open_input_desktop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _flags = ctx.engine.read_rcx()?;
+    let _inherit = ctx.engine.read_rdx()?;
+    let _access = ctx.engine.read_r8()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!NotifyWinEvent` — no accessibility client is listening.
+pub fn handle_notify_win_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _event = ctx.engine.read_rcx()?;
+    let _window_handle = ctx.engine.read_rdx()?;
+    let _object_id = ctx.engine.read_r8()?;
+    let _child_id = ctx.engine.read_r9()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!SetWinEventHook` — no hook is installed, so the handle
+/// is NULL.
+///
+/// The events WIE could raise are the ones it already delivers to the guest's
+/// own `WndProc`; a NULL hook leaves the caller on its polling path instead of
+/// waiting for an event that never fires.
+pub fn handle_set_win_event_hook(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _event_min = ctx.engine.read_rcx()?;
+    let _event_max = ctx.engine.read_rdx()?;
+    let _module = ctx.engine.read_r8()?;
+    let _callback = ctx.engine.read_r9()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!UnhookWinEvent` — TRUE for any handle, since no hook was
+/// ever installed.
+pub fn handle_unhook_win_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _hook = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!SetMenuDefaultItem` — accepted; the default item is what
+/// `WM_GETDLGCODE` / `BS_DEFPUSHBUTTON` already decide for a dialog.
+pub fn handle_set_menu_default_item(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _menu = ctx.engine.read_rcx()?;
+    let _item = ctx.engine.read_rdx()?;
+    let _position = ctx.engine.read_r8()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!CopyIcon` — cursors and icons are one shared fake handle
+/// ([`super::FAKE_CURSOR_HANDLE`]), so a copy is the same handle back.
+pub fn handle_copy_icon(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let icon = ctx.engine.read_rcx()?;
+    ctx.finish(icon)
+}
+
+/// Handles `USER32.dll!GetIconInfo` — no icon bitmap masks exist to report.
+pub fn handle_get_icon_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _icon = ctx.engine.read_rcx()?;
+    let _info = ctx.engine.read_rdx()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!DrawFocusRect` — the focus rectangle is host-drawn.
+pub fn handle_draw_focus_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _device_context = ctx.engine.read_rcx()?;
+    let _rect = ctx.engine.read_rdx()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!DrawFrameControl` — a frame control is drawn by the host
+/// presenter, so the call is accepted without painting.
+pub fn handle_draw_frame_control(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _device_context = ctx.engine.read_rcx()?;
+    let _rect = ctx.engine.read_rdx()?;
+    let _type = ctx.engine.read_r8()?;
+    let _state = ctx.engine.read_r9()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!FrameRect` — the legacy frame draw; accepted.
+pub fn handle_frame_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _device_context = ctx.engine.read_rcx()?;
+    let _rect = ctx.engine.read_rdx()?;
+    let _brush = ctx.engine.read_r8()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!InvertRect` — the legacy invert draw; accepted.
+pub fn handle_invert_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _device_context = ctx.engine.read_rcx()?;
+    let _rect = ctx.engine.read_rdx()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!DisplayConfigGetDeviceInfo` — the query is unsupported.
+///
+/// `QueryDisplayConfig` already answers this session's one path and mode
+/// ([`super::display::handle_query_display_config`]); the per-device detail a
+/// caller asks for next has no source here, and `ERROR_NOT_SUPPORTED` (50) is
+/// the documented answer that sends it back to the CCD enumeration it already
+/// has.
+pub fn handle_display_config_get_device_info(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `ERROR_NOT_SUPPORTED` (winerror.h).
+    const ERROR_NOT_SUPPORTED: u64 = 50;
+    let _request = ctx.engine.read_rcx()?;
+    ctx.finish(ERROR_NOT_SUPPORTED)
+}
+
+/// Handles `USER32.dll!CloseTouchInputHandle` — touch input is never delivered,
+/// so the close succeeds.
+pub fn handle_close_touch_input_handle(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _handle = ctx.engine.read_rcx()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!RegisterPointerDeviceNotifications` — accepted; no
+/// pointer device is ever added or removed.
+pub fn handle_register_pointer_device_notifications(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _window_handle = ctx.engine.read_rcx()?;
+    let _notify_range = ctx.engine.read_rdx()?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!GetPointerDevices` — there are no pointer devices.
+///
+/// `BOOL GetPointerDevices(UINT32 *deviceCount, POINTER_DEVICE_INFO
+/// *pointerDevices)`: `deviceCount` is written before the array, so a caller
+/// that asked for the count only receives 0 and keeps its own array untouched.
+pub fn handle_get_pointer_devices(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let count_va = read_arg(engine, ArgReg::Rcx, "GetPointerDevices")?;
+    let _devices = read_arg(engine, ArgReg::Rdx, "GetPointerDevices")?;
+    if count_va != 0 {
+        write_u32(engine, count_va, 0)?;
+    }
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!GetPointerDevice` — no such device.
+pub fn handle_get_pointer_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _device = ctx.engine.read_rcx()?;
+    let _info = ctx.engine.read_rdx()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetPointerPenInfo` — no pen input exists.
+pub fn handle_get_pointer_pen_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _pointer_id = ctx.engine.read_rcx()?;
+    let _info = ctx.engine.read_rdx()?;
+    ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetPointerType` — no pointer type to report for an id
+/// this runtime never issued.
+pub fn handle_get_pointer_type(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _pointer_id = ctx.engine.read_rcx()?;
+    let _pointer_type = ctx.engine.read_rdx()?;
+    ctx.finish(0)
+}
+
+#[cfg(test)]
+mod delay_load_tests {
+    use super::{
+        handle_get_caret_blink_time, handle_get_cursor_info, handle_get_keyboard_layout_name_w,
+        handle_get_last_input_info, handle_get_pointer_devices, handle_map_virtual_key_ex_w,
+        handle_send_message_timeout_w,
+    };
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    /// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
+    const STACK_TOP: u64 = 0x100_FF00;
+    /// Guest scratch buffers, inside the mapped test pages.
+    const INFO: u64 = 0x3000;
+    const NAME: u64 = 0x3100;
+    const COUNT: u64 = 0x3200;
+
+    fn call(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        handler: fn(&mut HandlerContext<'_>) -> anyhow::Result<WinApiHandlerResult>,
+        args: &[u64],
+    ) -> u64 {
+        engine
+            .write_rcx(args.first().copied().unwrap_or(0))
+            .expect("rcx");
+        engine
+            .write_rdx(args.get(1).copied().unwrap_or(0))
+            .expect("rdx");
+        engine
+            .write_r8(args.get(2).copied().unwrap_or(0))
+            .expect("r8");
+        engine
+            .write_r9(args.get(3).copied().unwrap_or(0))
+            .expect("r9");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        // The two stack argument slots zeroed here are the ones the census
+        // probe zeroes; anything deeper is written by the test that needs it.
+        for slot in [STACK_TOP + 0x28, STACK_TOP + 0x30] {
+            engine
+                .mem_write(slot, &0_u64.to_le_bytes())
+                .expect("stack argument");
+        }
+        handler(&mut HandlerContext::new(engine, test_environment(), state))
+            .expect("handler should succeed")
+            .return_value
+    }
+
+    fn read_u32(engine: &mut IcedCpu, address: u64) -> u32 {
+        let mut bytes = [0_u8; 4];
+        engine.mem_read(address, &mut bytes).expect("read u32");
+        u32::from_le_bytes(bytes)
+    }
+
+    /// The blink period is the documented Windows default: Chromium reads it to
+    /// time its own caret animation, and 0/INFINITE would make it spin.
+    #[test]
+    fn get_caret_blink_time_reports_the_windows_default() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        assert_eq!(
+            call(&mut engine, &mut state, handle_get_caret_blink_time, &[]),
+            530
+        );
+    }
+
+    /// `GetLastInputInfo` fills `dwTime` and leaves the caller's `cbSize` alone;
+    /// a NULL struct is the documented FALSE.
+    #[test]
+    fn get_last_input_info_writes_the_current_tick() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(INFO, &8_u32.to_le_bytes())
+            .expect("cbSize");
+
+        assert_eq!(
+            call(&mut engine, &mut state, handle_get_last_input_info, &[INFO]),
+            1
+        );
+        assert_eq!(read_u32(&mut engine, INFO), 8, "cbSize is the caller's");
+        assert_eq!(
+            read_u32(&mut engine, INFO + 4),
+            u32::try_from(crate::kernel32::clock::tick_count_32()).expect("tick fits u32")
+        );
+        assert_eq!(
+            call(&mut engine, &mut state, handle_get_last_input_info, &[0]),
+            0,
+            "a NULL struct fails"
+        );
+    }
+
+    /// `GetCursorInfo` reports a visible cursor and no `HCURSOR`.
+    #[test]
+    fn get_cursor_info_reports_a_visible_cursor() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        assert_eq!(
+            call(&mut engine, &mut state, handle_get_cursor_info, &[INFO]),
+            1
+        );
+        assert_eq!(read_u32(&mut engine, INFO + 4), 1, "CURSOR_SHOWING");
+        let mut cursor = [0_u8; 8];
+        engine
+            .mem_read(INFO + 8, &mut cursor)
+            .expect("read hCursor");
+        assert_eq!(u64::from_le_bytes(cursor), 0, "the host owns the cursor");
+        assert_eq!(read_u32(&mut engine, INFO + 16), 0, "ptScreenPos.x");
+        assert_eq!(read_u32(&mut engine, INFO + 20), 0, "ptScreenPos.y");
+        assert_eq!(
+            call(&mut engine, &mut state, handle_get_cursor_info, &[0]),
+            0,
+            "a NULL struct fails"
+        );
+    }
+
+    /// The layout name is the en-US id every other keyboard answer reports.
+    #[test]
+    fn get_keyboard_layout_name_reports_en_us() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_keyboard_layout_name_w,
+                &[NAME]
+            ),
+            1
+        );
+        let mut bytes = [0_u8; 18];
+        engine.mem_read(NAME, &mut bytes).expect("read layout name");
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        let name = String::from_utf16_lossy(&units[..units.len() - 1]);
+        assert_eq!(name, "00000409");
+        assert_eq!(*units.last().expect("NUL"), 0, "the name is NUL-terminated");
+    }
+
+    /// `MapVirtualKeyExW` is `MapVirtualKeyW` with an ignored layout.
+    #[test]
+    fn map_virtual_key_ex_w_agrees_with_the_plain_spelling() {
+        const VK_TO_VSC: u64 = 0;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        // VK_Y (0x59) -> make code 0x15; the `HKL` in R8 is ignored.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_map_virtual_key_ex_w,
+                &[0x59, VK_TO_VSC, 0x0409_0409]
+            ),
+            0x15
+        );
+    }
+
+    /// `SendMessageTimeoutW` answers TRUE and zeroes the caller's result slot.
+    #[test]
+    fn send_message_timeout_w_reports_success_with_a_null_result() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(INFO, &0xAA_u64.to_le_bytes())
+            .expect("result slot");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        // `lpdwResult` is argument 6: STACK_TOP + 8 return address + 4 * 8 for
+        // the stack-passed flags and timeout.
+        engine
+            .mem_write(STACK_TOP + 0x38, &INFO.to_le_bytes())
+            .expect("lpdwResult");
+
+        assert_eq!(
+            call(&mut engine, &mut state, handle_send_message_timeout_w, &[]),
+            1
+        );
+        let mut result = [0_u8; 8];
+        engine.mem_read(INFO, &mut result).expect("read result");
+        assert_eq!(u64::from_le_bytes(result), 0);
+    }
+
+    /// No pointer device exists, so the count query answers 0 and TRUE.
+    #[test]
+    fn get_pointer_devices_reports_no_devices() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(COUNT, &7_u32.to_le_bytes())
+            .expect("device count");
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_pointer_devices,
+                &[COUNT, 0]
+            ),
+            1
+        );
+        assert_eq!(read_u32(&mut engine, COUNT), 0);
+    }
+
+    /// Every `USER32.dll` export `VSCodium.exe` delay-loads resolves through
+    /// the oracle `GetProcAddress` consults — the miss that reaches a guest as
+    /// `ERROR_PROC_NOT_FOUND` and aborts Chromium's startup.
+    #[test]
+    fn every_delay_loaded_export_is_reported_implemented() {
+        const DELAY_LOADED: &[&str] = &[
+            "GetCaretBlinkTime",
+            "GetMessagePos",
+            "GetQueueStatus",
+            "GetLastInputInfo",
+            "GetCursorInfo",
+            "GetKeyboardLayoutNameW",
+            "MapVirtualKeyExW",
+            "ToUnicodeEx",
+            "SendMessageTimeoutW",
+            "SendInput",
+            "MessageBeep",
+            "CharUpperA",
+            "EqualRect",
+            "IsRectEmpty",
+            "OffsetRect",
+            "SetRectEmpty",
+            "AllowSetForegroundWindow",
+            "ChangeWindowMessageFilterEx",
+            "SetParent",
+            "FindWindowExW",
+            "EnumThreadWindows",
+            "WindowFromPoint",
+            "GetWindowRgn",
+            "GetGuiResources",
+            "IsWindowArranged",
+            "GetLayeredWindowAttributes",
+            "SetWindowDisplayAffinity",
+            "UpdateLayeredWindow",
+            "PrintWindow",
+            "OpenInputDesktop",
+            "NotifyWinEvent",
+            "SetWinEventHook",
+            "UnhookWinEvent",
+            "SetMenuDefaultItem",
+            "CopyIcon",
+            "GetIconInfo",
+            "DrawFocusRect",
+            "DrawFrameControl",
+            "FrameRect",
+            "InvertRect",
+            "DisplayConfigGetDeviceInfo",
+            "CloseTouchInputHandle",
+            "RegisterPointerDeviceNotifications",
+            "GetPointerDevices",
+            "GetPointerDevice",
+            "GetPointerPenInfo",
+            "GetPointerType",
+            "OpenClipboard",
+            "CloseClipboard",
+            "EmptyClipboard",
+            "GetClipboardData",
+            "SetClipboardData",
+            "EnumClipboardFormats",
+            "GetClipboardFormatNameW",
+            "RegisterClipboardFormatW",
+        ];
+
+        let missing: Vec<&str> = DELAY_LOADED
+            .iter()
+            .copied()
+            .filter(|name| !crate::is_winapi_implemented("user32.dll", name))
+            .collect();
+
+        assert!(
+            missing.is_empty(),
+            "{} delay-loaded USER32 export(s) resolve to ERROR_PROC_NOT_FOUND: {missing:?}",
+            missing.len()
+        );
+    }
 }

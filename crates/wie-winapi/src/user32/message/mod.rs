@@ -535,6 +535,13 @@ pub(crate) fn handle_default_window_procedure(
     );
 
     let return_value: u64 = match WinMsg::from(msg) {
+        WinMsg::WM_NCCREATE => {
+            // Windows answers TRUE: a WndProc that leaves WM_NCCREATE to
+            // DefWindowProc keeps the window, so answering 0 would abort every
+            // normal creation (Chromium's `gfx::WindowImpl::Init` does exactly
+            // this and stores its handle here).
+            1
+        }
         WinMsg::WM_CLOSE => {
             // Post WM_DESTROY to self
             tracing::debug!(
@@ -961,6 +968,28 @@ mod tests {
             .get(&Hwnd::from(hwnd))
             .cloned()
             .expect("published frame")
+    }
+
+    #[test]
+    fn def_window_proc_nc_create_returns_true() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let hwnd = push_brush_window(&mut state, "NcCreate", 6, 32, 16);
+
+        // A WndProc that forwards WM_NCCREATE to DefWindowProc keeps the
+        // window: TRUE is what CreateWindowEx needs to go on to WM_CREATE.
+        let message = u64::from(crate::user32::WinMsg::WM_NCCREATE.as_u32());
+        write_regs(&mut engine, hwnd, message, 0, 0);
+        let result = handle_default_window_procedure(&mut HandlerContext::new(
+            &mut engine,
+            test_env(),
+            &mut state,
+        ))
+        .expect("DefWindowProc WM_NCCREATE must dispatch");
+        assert_eq!(
+            result.return_value, 1,
+            "DefWindowProc(WM_NCCREATE) must answer TRUE"
+        );
     }
 
     #[test]
