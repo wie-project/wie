@@ -1119,6 +1119,11 @@ impl ProcessResources {
             let teb_init = wie_cpu::TebInit {
                 stack_top,
                 stack_limit: spawn.stack_base,
+                // `DeallocationStack` is the base of the whole allocation, so
+                // it sits a guard gap below the committed stack.
+                deallocation_stack: spawn
+                    .stack
+                    .map_or(spawn.stack_base, wie_winapi::port::StackAllocation::base),
                 peb_va,
                 client_process_id: u64::from(process_id),
                 client_thread_id: u64::from(tid),
@@ -1131,6 +1136,9 @@ impl ProcessResources {
             let pool = Arc::clone(&worker_teb_pool);
             let early_winapi = Arc::clone(&shared_winapi);
             let early_stats = Arc::clone(&lock_wait_stats);
+            // The guest stack this worker owns, released on every path that
+            // still has an engine to unmap it with.
+            let stack = spawn.stack;
             const STACK: usize = 8 * 1024 * 1024;
             let handle = std::thread::Builder::new()
                 .name(format!("wie-guest-{tid}"))
@@ -1142,7 +1150,7 @@ impl ProcessResources {
                             tracing::error!(
                                 tid,
                                 error = %error,
-                                "the worker could not get a CPU engine"
+                                "the worker could not get a CPU engine (its stack stays reserved)"
                             );
                             let winapi_state = lock_wait(&early_winapi, &early_stats);
                             finish_tid(&winapi_state, tid, 1);
@@ -1157,8 +1165,11 @@ impl ProcessResources {
                             error = %e,
                             "failed to initialize worker TEB"
                         );
-                        let winapi_state = lock_wait(&early_winapi, &early_stats);
-                        finish_tid(&winapi_state, tid, 1);
+                        {
+                            let winapi_state = lock_wait(&early_winapi, &early_stats);
+                            finish_tid(&winapi_state, tid, 1);
+                        }
+                        release_worker_stack(&mut *engine, &early_winapi, &early_stats, tid, stack);
                         lock(&pool).release(teb);
                         return;
                     }
@@ -1193,13 +1204,16 @@ impl ProcessResources {
                             error = %e,
                             "failed to attach the worker's static TLS"
                         );
-                        let winapi_state = lock_wait(&early_winapi, &early_stats);
-                        finish_tid(&winapi_state, tid, 1);
+                        {
+                            let winapi_state = lock_wait(&early_winapi, &early_stats);
+                            finish_tid(&winapi_state, tid, 1);
+                        }
+                        release_worker_stack(&mut *engine, &early_winapi, &early_stats, tid, stack);
                         lock(&pool).release(teb);
                         return;
                     }
                     worker_main(
-                        engine, winapi, heap, cfg, tid, stats, teb, pool, cpu_stats, timing,
+                        engine, winapi, heap, cfg, tid, stats, teb, pool, cpu_stats, timing, stack,
                     );
                 });
             match handle {
@@ -1215,10 +1229,27 @@ impl ProcessResources {
                     // The host thread never ran: return the TEB page to the
                     // pool (nothing can access it) and mark the thread
                     // finished so a waiter never hangs, then surface the
-                    // failure through the existing spawn error path.
+                    // failure through the existing spawn error path. The
+                    // guest stack goes back too — no engine ever ran on it,
+                    // and this thread can reach the primary's to unmap it.
                     lock(&worker_teb_pool).release(teb);
-                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
-                    finish_tid(&winapi_state, spawn.tid, 1);
+                    {
+                        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                        finish_tid(&winapi_state, spawn.tid, 1);
+                    }
+                    // The guest stack belongs to a thread that will never run:
+                    // give it back through the primary's engine, which can
+                    // still unmap it.
+                    let tid = spawn.tid;
+                    let released = self.with_mut(|engine, winapi_state| {
+                        wie_winapi::port::retire_worker(engine, winapi_state, tid, spawn.stack)
+                    });
+                    if let Err(error) = released {
+                        tracing::error!(
+                            error = %error,
+                            "failed to release the stack of a worker that never started"
+                        );
+                    }
                     return Err(error).context("failed to spawn guest worker");
                 }
             }
@@ -1245,6 +1276,27 @@ fn join_worker_threads(
     }
     for j in joins.drain(..) {
         drop(j.join());
+    }
+}
+
+/// Give a worker's guest stack back once its engine has stopped running guest
+/// code.
+///
+/// Called from the host thread that ran the guest, with that thread's own
+/// engine and only after the last quantum: nothing else ever reads a worker's
+/// stack, so this is the earliest point that is also the safe one. Failures are
+/// reported, not retried — a range that cannot be unmapped is left reserved
+/// rather than handed to the next thread.
+fn release_worker_stack(
+    engine: &mut dyn CpuEngine,
+    winapi: &Arc<Mutex<WinApiState>>,
+    stats: &LockWaitStats,
+    tid: u32,
+    stack: Option<wie_winapi::port::StackAllocation>,
+) {
+    let mut winapi_state = lock_wait(winapi, stats);
+    if let Err(error) = wie_winapi::port::retire_worker(engine, &mut winapi_state, tid, stack) {
+        tracing::error!(error = %error, "failed to release the worker's guest stack");
     }
 }
 
@@ -1645,6 +1697,9 @@ impl WorkerEngine {
     clippy::too_many_arguments,
     reason = "worker lifecycle entry point: each parameter is a distinct per-worker resource whose ownership moves onto the host thread"
 )]
+// The wide signature is a worker-lifecycle helper: every resource is
+// per-worker and ownership moves onto this host thread for its whole life.
+#[allow(clippy::too_many_arguments)]
 fn worker_main(
     engine: Box<dyn CpuEngine>,
     shared_winapi: Arc<Mutex<WinApiState>>,
@@ -1656,14 +1711,15 @@ fn worker_main(
     worker_teb_pool: Arc<Mutex<WorkerTebPool>>,
     cpu_stats: WorkerCpuStats,
     worker_time: Arc<WorkerTimeStats>,
+    stack: Option<wie_winapi::port::StackAllocation>,
 ) {
     let mut engine = run_worker(
         engine,
-        shared_winapi,
+        Arc::clone(&shared_winapi),
         Arc::clone(&shared_heap),
         config,
         tid,
-        lock_wait_stats,
+        Arc::clone(&lock_wait_stats),
         teb,
         cpu_stats,
         Arc::clone(&worker_time),
@@ -1685,6 +1741,19 @@ fn worker_main(
             tracing::debug!(tid, flushed, "flushed the worker's heap cache");
         }
     }
+    // The guest stack goes back before the engine does: this is the one point
+    // where the thread that ran on it has left guest code for good (every exit
+    // — `ExitThread`, a returning thread proc, `TerminateThread`, a fault, the
+    // process dying — converges here) and the engine that can unmap it is still
+    // alive. Nothing else reads a worker's stack: its `TEB.StackBase`/`Limit`
+    // live in the TEB page, and a joiner waits on the thread object.
+    release_worker_stack(
+        engine.as_mut(),
+        &shared_winapi,
+        &lock_wait_stats,
+        tid,
+        stack,
+    );
     // Engine is dead: its TEB page cannot be accessed anymore. Return the
     // page to the pool for the next worker (re-init zero-fills it).
     drop(engine);
@@ -2002,7 +2071,9 @@ mod tests {
             worker_teb_pool: Arc::new(Mutex::new(test_pool())),
         };
 
-        // One pending spawn: fresh worker thread with its own stack range.
+        // One pending spawn: fresh worker thread with its own stack range. The
+        // range is the test's own `mem_map`, not an allocator span, so the
+        // spawn owns nothing to hand back (`stack: None`).
         let spawn = |tid: u32, handle: u64, stack_base: u64, stack_size: usize| PendingSpawn {
             tid,
             handle,
@@ -2010,6 +2081,7 @@ mod tests {
             parameter: 0,
             stack_base,
             stack_size,
+            stack: None,
         };
         let stack_a = 0x0000_0000_2200_0000_u64;
         let stack_size = 0x10_0000_usize;

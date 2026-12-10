@@ -933,6 +933,9 @@ impl super::RuntimeSession {
         let teb_init = wie_cpu::TebInit {
             stack_top,
             stack_limit,
+            // The primary's stack is the layout's own region: its allocation
+            // base is the region base, so `DeallocationStack == StackLimit`.
+            deallocation_stack: stack_limit,
             peb_va: fake_peb_va,
             client_process_id: u64::from(process_id),
             client_thread_id: u64::from(primary_thread_id),
@@ -1134,6 +1137,10 @@ impl super::RuntimeSession {
             process_id,
             options.parent_process_id,
         )?;
+        // The image's `SizeOfStackReserve` is the stack a `CreateThread` that
+        // passes `dwStackSize == 0` gets, exactly as on Windows — read here,
+        // once, while the image is in hand.
+        winapi_state.set_default_stack_size(identity.size_of_stack_reserve);
         // The state owns the process-wide stop request (the exit raises it); the
         // engines poll it to leave guest code at their interrupt checkpoint.
         engine.install_stop_signal(winapi_state.stop_signal());
