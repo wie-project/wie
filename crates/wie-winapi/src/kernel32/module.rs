@@ -1282,7 +1282,7 @@ pub(crate) fn get_module_handle_ex(
 /// Handles `KERNEL32.dll!GetProcessId`.
 ///
 /// Returns the pid of the process object; the `(HANDLE)-1` pseudohandle maps
-/// to the current (fake) process id.
+/// to this session's own pid, the same value `GetCurrentProcessId` reports.
 pub fn handle_get_process_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -1290,7 +1290,8 @@ pub fn handle_get_process_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         .read_rcx()
         .context("failed to read RCX for GetProcessId")?;
     if handle == u64::MAX {
-        return ctx.finish(super::FAKE_CURRENT_PROCESS_ID);
+        let pid = state.process.process_id;
+        return ctx.finish(u64::from(pid));
     }
     let pid = match state.kernel.sync.object(handle) {
         Some(crate::KernelObject::Process(p)) => u64::from(p.pid),
@@ -1738,10 +1739,14 @@ pub fn handle_k32_enum_process_modules(
     ctx.finish(value)
 }
 
-/// Handles `KERNEL32.dll!K32EnumProcesses` — one PID, the current process.
+/// Handles `KERNEL32.dll!K32EnumProcesses` — this process, its parent, and its
+/// live children.
 ///
-/// WIE runs a single guest process; a caller that sized its array for exactly
-/// one PID (the documented probe: `cb` of one `DWORD`) gets it.
+/// The documented contract is a `DWORD` array plus `lpcbNeeded`, so the count is
+/// what varies: a guest that sized its array for one PID still gets it (the
+/// probe below is the plainest case), and a parent that enumerates to find the
+/// children it launched sees their pids instead of only its own. A finished
+/// child drops back out, as it does on Windows.
 pub fn handle_k32_enum_processes(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let value = {
         let engine = &mut *ctx.engine;
@@ -1750,22 +1755,32 @@ pub fn handle_k32_enum_processes(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         let cb = engine.read_rdx()? & 0xffff_ffff;
         let needed_va = engine.read_r8()?;
 
-        /// One `DWORD` of PIDs: the current process alone.
-        const NEEDED: u32 = 4;
+        let mut pids = vec![state.process.process_id];
+        if state.process.parent_process_id != 0 {
+            pids.push(state.process.parent_process_id);
+        }
+        pids.extend(state.kernel.sync.live_child_pids());
+        pids.sort_unstable();
+        pids.dedup();
+        let needed = u32::try_from(pids.len())
+            .unwrap_or(u32::MAX)
+            .saturating_mul(4);
         if needed_va != 0 {
             // `lpcbNeeded` is an `LPDWORD` here too; see
             // [`write_module_handle_list`] for what an eight-byte store costs.
-            write_guest_u32(engine, needed_va, NEEDED)?;
+            write_guest_u32(engine, needed_va, needed)?;
         }
-        if cb < u64::from(NEEDED) {
+        if cb < u64::from(needed) {
             state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
             return ctx.finish(0);
         }
         if processes_va != 0 {
-            let pid = u32::try_from(super::FAKE_CURRENT_PROCESS_ID & 0xffff_ffff).unwrap_or(0);
-            engine
-                .mem_write(processes_va, &pid.to_le_bytes())
-                .context("failed to write the process id list")?;
+            for (index, pid) in pids.iter().enumerate() {
+                let offset = u64::try_from(index).unwrap_or(0).saturating_mul(4);
+                engine
+                    .mem_write(processes_va.saturating_add(offset), &pid.to_le_bytes())
+                    .context("failed to write the process id list")?;
+            }
         }
         state.process.last_error = 0;
         1
@@ -2368,10 +2383,88 @@ mod tests {
         assert_eq!(result.return_value, 1);
         assert_eq!(
             read_u32_guest(&mut engine, BUFFER_VA, 0),
-            u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID).expect("pid fits u32")
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID
         );
         assert_eq!(read_u32_guest(&mut engine, BUFFER_VA, 8), 4);
         assert_eq!(state.process.last_error, 0);
+    }
+
+    /// A child is enumerated while the parent holds a handle to it, and drops
+    /// out when the last handle closes.
+    ///
+    /// The parent finds the helpers it launched by pid, so a child that is
+    /// missing from the list (or one that never leaves it) breaks the parent's
+    /// bookkeeping rather than its own. A reaped child is still listed — Windows
+    /// keeps the process object alive until its last handle closes — which is
+    /// what makes `K32EnumProcesses` answerable while a child is exiting.
+    #[test]
+    fn k32_enum_processes_lists_live_children() {
+        const CHILD_PID: u32 = 0x1235;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let (_, child) = state.kernel.sync.register_process(CHILD_PID);
+
+        // Room for two DWORDs at BUFFER_VA, cbNeeded at BUFFER_VA + 8.
+        write_regs(&mut engine, BUFFER_VA, 8, BUFFER_VA + 8, 0);
+        let result = crate::kernel32::handle_k32_enum_processes(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("K32EnumProcesses");
+        assert_eq!(result.return_value, 1);
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA + 8, 0),
+            8,
+            "cbNeeded: this process and its child"
+        );
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 0),
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID
+        );
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 4),
+            CHILD_PID,
+            "the child's pid must be in the list"
+        );
+
+        // A reaped child stays listed while its handle is open...
+        child.finish(0);
+        write_regs(&mut engine, BUFFER_VA, 8, BUFFER_VA + 8, 0);
+        let result = crate::kernel32::handle_k32_enum_processes(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("K32EnumProcesses");
+        assert_eq!(result.return_value, 1);
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA + 8, 0),
+            8,
+            "a reaped child is still reachable through its open handle"
+        );
+
+        // ...and disappears with its last handle.
+        let handle = state
+            .kernel
+            .sync
+            .pid_to_handle(CHILD_PID)
+            .expect("child handle");
+        assert!(state.kernel.sync.remove_object(handle));
+        assert_eq!(state.kernel.sync.pid_to_handle(CHILD_PID), None);
+        write_regs(&mut engine, BUFFER_VA, 8, BUFFER_VA + 8, 0);
+        let result = crate::kernel32::handle_k32_enum_processes(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("K32EnumProcesses");
+        assert_eq!(result.return_value, 1);
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA + 8, 0),
+            4,
+            "closing the last handle takes the pid with it"
+        );
     }
 
     /// `lpcbNeeded` is an `LPDWORD`, so the handler must store four bytes and

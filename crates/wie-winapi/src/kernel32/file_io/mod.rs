@@ -314,14 +314,11 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         }
         state.process.last_error = 0;
         1
-    } else if state
-        .kernel
-        .sync
-        .objects
-        .remove(&crate::KernelHandle::from(handle))
-        .is_some()
-    {
-        // Thread / event kernel handles (object may still be live via Arc).
+    } else if state.kernel.sync.remove_object(handle) {
+        // Thread / event / process kernel handles (object may still be live via
+        // Arc). Through `remove_object` rather than a raw map removal: closing
+        // the last handle to a child process also drops its pid, so
+        // `OpenProcess` and `K32EnumProcesses` stop naming it.
         state.process.last_error = 0;
         1
     } else {
