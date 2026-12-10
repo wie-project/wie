@@ -194,8 +194,17 @@ pub struct PipeObject {
 #[derive(Debug)]
 struct PipeInner {
     data: VecDeque<u8>,
-    read_open: bool,
-    write_open: bool,
+    /// Handles currently open on the read end, across every session.
+    ///
+    /// A count, not a flag: Windows keeps an end alive until its **last** handle
+    /// closes, and two handles over one end are independent references. That is
+    /// the shape `DuplicateHandle` + `CloseHandle` has, and the shape a spawn
+    /// has — `CreatePipe` + `STARTF_USESTDHANDLES` then closing the parent's own
+    /// copy is what every guest that captures a child's output does, and a
+    /// boolean turned the parent's close into the child's EOF.
+    read_handles: u32,
+    /// Handles currently open on the write end, across every session.
+    write_handles: u32,
 }
 
 impl PipeObject {
@@ -205,8 +214,8 @@ impl PipeObject {
             capacity: capacity.clamp(1, MAX_PIPE_CAPACITY),
             inner: Mutex::new(PipeInner {
                 data: VecDeque::new(),
-                read_open: true,
-                write_open: true,
+                read_handles: 0,
+                write_handles: 0,
             }),
         }
     }
@@ -230,7 +239,7 @@ impl PipeObject {
     #[must_use]
     pub fn write(&self, data: &[u8]) -> Option<usize> {
         let mut inner = self.lock_inner();
-        if !inner.read_open {
+        if inner.read_handles == 0 {
             return None;
         }
         if data.len() > self.capacity.saturating_sub(inner.data.len()) {
@@ -245,7 +254,7 @@ impl PipeObject {
     pub fn read(&self, dst: &mut [u8]) -> PipeRead {
         let mut inner = self.lock_inner();
         if inner.data.is_empty() {
-            return if inner.write_open {
+            return if inner.write_handles > 0 {
                 PipeRead::Empty
             } else {
                 PipeRead::Closed
@@ -258,25 +267,49 @@ impl PipeObject {
         PipeRead::Data(take)
     }
 
-    /// Close one end, which is what the peer observes as broken pipe / EOF.
+    /// One more handle on `direction`'s end — `CreatePipe`, an inherited end, or
+    /// a `DuplicateHandle` copy.
+    pub fn acquire(&self, direction: PipeDirection) {
+        let mut inner = self.lock_inner();
+        match direction {
+            PipeDirection::Read => {
+                inner.read_handles = inner.read_handles.saturating_add(1);
+            }
+            PipeDirection::Write => {
+                inner.write_handles = inner.write_handles.saturating_add(1);
+            }
+        }
+    }
+
+    /// Close ONE handle of `direction`'s end.
+    ///
+    /// The peer only observes broken pipe / EOF when the last handle of that
+    /// end goes, which is what makes a duplicated or inherited copy an
+    /// independent reference.
     pub fn close(&self, direction: PipeDirection) {
         let mut inner = self.lock_inner();
         match direction {
             PipeDirection::Read => {
-                inner.read_open = false;
-                inner.data.clear();
+                inner.read_handles = inner.read_handles.saturating_sub(1);
+                if inner.read_handles == 0 {
+                    // No reader left: the queued bytes are unreachable, as on
+                    // Windows.
+                    inner.data.clear();
+                }
             }
-            PipeDirection::Write => inner.write_open = false,
+            PipeDirection::Write => {
+                inner.write_handles = inner.write_handles.saturating_sub(1);
+            }
         }
     }
 
-    /// Whether the peer of `direction` has closed its end.
+    /// Whether the peer of `direction` has closed every handle of its end.
     #[must_use]
     pub fn is_peer_closed(&self, direction: PipeDirection) -> bool {
         let inner = self.lock_inner();
         match direction {
-            PipeDirection::Read => !inner.write_open,
-            PipeDirection::Write => !inner.read_open,
+            PipeDirection::Read => inner.write_handles == 0,
+            PipeDirection::Write => inner.read_handles == 0,
         }
     }
 
@@ -647,6 +680,10 @@ impl IpcState {
     /// Register a pipe end under a fresh handle.
     pub fn open_pipe_end(&mut self, pipe: Arc<PipeObject>, direction: PipeDirection) -> u64 {
         let handle = self.alloc_handle();
+        // Every handle counts on its end: a `DuplicateHandle` copy or an
+        // inherited end is one more reference, and the peer only sees EOF /
+        // broken pipe when the last one closes.
+        pipe.acquire(direction);
         self.pipe_ends.insert(handle, PipeEnd { pipe, direction });
         handle
     }
@@ -656,6 +693,7 @@ impl IpcState {
         if handle >= self.next_handle {
             self.next_handle = handle.saturating_add(1);
         }
+        end.pipe.acquire(end.direction);
         self.pipe_ends.insert(handle, end);
     }
 
@@ -903,10 +941,12 @@ mod tests {
     }
 
     /// A pipe carries bytes from the write end to the read end, and closing the
-    /// write end turns the read end into EOF.
+    /// LAST write-end handle turns the read end into EOF.
     #[test]
     fn ipc_pipe_ring_carries_bytes_and_reports_eof() {
         let pipe = create_pipe(64);
+        pipe.acquire(PipeDirection::Read);
+        pipe.acquire(PipeDirection::Write);
         assert_eq!(pipe.write(b"hello child"), Some(11));
         let mut buffer = [0_u8; 16];
         assert_eq!(pipe.read(&mut buffer), PipeRead::Data(11));
@@ -914,6 +954,32 @@ mod tests {
         assert_eq!(pipe.read(&mut buffer), PipeRead::Empty);
         pipe.close(PipeDirection::Write);
         assert_eq!(pipe.read(&mut buffer), PipeRead::Closed);
+    }
+
+    /// A second handle over one end keeps the pipe alive when the first closes:
+    /// that is `DuplicateHandle` on a pipe end, and every guest that captures a
+    /// child's output and then closes its own copy of the write end.
+    #[test]
+    fn a_duplicated_pipe_end_survives_the_original_close() {
+        let pipe = create_pipe(64);
+        pipe.acquire(PipeDirection::Read);
+        pipe.acquire(PipeDirection::Write);
+        // The copy: one more handle on the same end.
+        pipe.acquire(PipeDirection::Write);
+        pipe.close(PipeDirection::Write);
+        assert!(
+            !pipe.is_peer_closed(PipeDirection::Write),
+            "the surviving copy still counts"
+        );
+        assert_eq!(pipe.write(b"still here"), Some(10));
+        let mut buffer = [0_u8; 16];
+        assert_eq!(pipe.read(&mut buffer), PipeRead::Data(10));
+        pipe.close(PipeDirection::Write);
+        assert_eq!(
+            pipe.read(&mut buffer),
+            PipeRead::Closed,
+            "the last handle closing is what the reader sees"
+        );
     }
 
     /// A section's bytes are visible to another session's read.

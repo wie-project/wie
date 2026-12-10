@@ -373,6 +373,27 @@ impl SyncState {
         (handle_u64, object)
     }
 
+    /// Insert an EXISTING process object under a fresh handle here.
+    ///
+    /// The cross-process `DuplicateHandle` case: two sessions name one process
+    /// object through two handles, so a `WaitForSingleObject` in either sees
+    /// the same termination. Distinct from [`Self::register_process`], which
+    /// builds a new object for a pid this session spawned.
+    pub fn register_process_object(&mut self, object: Arc<ProcessObject>) -> u64 {
+        let handle = self.alloc_handle();
+        self.process_by_pid.insert(object.pid, handle.as_u64());
+        self.objects.insert(handle, KernelObject::Process(object));
+        handle.as_u64()
+    }
+
+    /// Insert an EXISTING thread object under a fresh handle here (the
+    /// cross-process `DuplicateHandle` case for a thread handle).
+    pub fn register_thread_object(&mut self, object: Arc<ThreadObject>) -> u64 {
+        let handle = self.alloc_handle();
+        self.objects.insert(handle, KernelObject::Thread(object));
+        handle.as_u64()
+    }
+
     /// Register a detached thread object with NO guest CPU-context slot.
     ///
     /// Used for a spawned child's primary-thread handle: the child runs in
