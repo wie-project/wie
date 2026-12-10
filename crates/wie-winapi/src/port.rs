@@ -276,7 +276,7 @@ pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::{
     mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
 };
-pub use crate::pthread::take_park;
+pub use crate::pthread::{PtPark, WakeQueue, take_park};
 pub use crate::seh::guest_backtrace;
 pub use crate::seh::{continue_pending, dispatch_hardware_fault};
 pub use crate::sync_obj::CvWaitQueue;

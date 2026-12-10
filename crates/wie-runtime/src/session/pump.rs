@@ -1746,51 +1746,23 @@ impl super::RuntimeSession {
                             }
                         }
                         HostParkReason::PthreadWait => {
-                            // Drain any pending CreateThread/pthread_create
-                            // spawns so the worker can start executing guest
-                            // code.
-                            drop(self.process.drain_spawns());
                             // Event-driven pthread park (Painpoint 1): the
-                            // handler queued a PtPark (queue + observed wake
-                            // sequence + bounded slice). Block on the inbox
-                            // until the queue's wake sequence moves (its
-                            // registry delivers tokens), the slice expires,
-                            // or the process starts dying — then re-enter the
-                            // idempotent handler.
+                            // handler queued a park (wake queue + observed
+                            // sequence + bounded slice). Block on it until the
+                            // queue's sequence moves (its registry delivers
+                            // tokens), the slice expires, or the process starts
+                            // dying — then re-enter the idempotent handler.
+                            // Shared with the worker park path
+                            // (`crate::quantum::park_on_queued_wake`).
                             let t0 = Instant::now();
-                            let park = self.process.with_mut(|_, winapi_state| {
-                                wie_winapi::port::take_park(winapi_state, primary_tid)
-                            });
-                            match park {
-                                Some(park) => {
-                                    let deadline = Instant::now() + park.slice;
-                                    park.queue.enter_wait(&inbox);
-                                    loop {
-                                        if park.queue.observe() != park.observed {
-                                            break;
-                                        }
-                                        if Instant::now() >= deadline {
-                                            break;
-                                        }
-                                        let dying = self.process.with_winapi_ref(winapi_is_dying);
-                                        if dying {
-                                            break;
-                                        }
-                                        drop(self.process.drain_spawns());
-                                        inbox.wait_bounded(
-                                            Some(deadline),
-                                            std::time::Duration::from_millis(50),
-                                        );
-                                    }
-                                    park.queue.exit_wait(&inbox);
-                                }
-                                None => {
-                                    // No queued park (spurious re-entry):
-                                    // brief yield so the handler can
-                                    // re-check its condition.
-                                    std::thread::sleep(std::time::Duration::from_millis(1));
-                                }
-                            }
+                            let winapi = self.process.winapi_arc();
+                            let stats = Arc::clone(&self.process.lock_wait_stats);
+                            crate::quantum::park_on_queued_wake(
+                                &winapi,
+                                &stats,
+                                primary_tid,
+                                &mut || drop(self.process.drain_spawns()),
+                            );
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                         }

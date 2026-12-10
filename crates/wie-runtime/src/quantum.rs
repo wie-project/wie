@@ -120,6 +120,62 @@ pub(crate) fn sleep_unless(duration: Duration, mut dying: impl FnMut() -> bool) 
     }
 }
 
+/// Longest a parked `HostParkReason::PthreadWait` blocks without looking for
+/// process death, alongside the tokens its wake queue delivers.
+const PARK_WAKE_CAP: Duration = Duration::from_millis(50);
+
+/// Block on the host park the handler queued for `tid`, outside the WinAPI
+/// lock, then let the caller re-enter that handler — which re-checks its own
+/// condition with whatever guest timeout is left.
+///
+/// The handler samples the wake queue's sequence while it still holds the
+/// WinAPI lock, then returns the park signal. This registers on the same
+/// queue's waiter registry *before* it re-reads that sequence, so a wake
+/// landing between the two is seen rather than lost. The slice the handler
+/// chose caps the block: it is the handler's own liveness bound (a parked
+/// `TerminateThread` / `ExitProcess` is noticed by the re-entry, not by a
+/// token), which is why an idle thread re-enters a handful of times per
+/// second instead of once per millisecond. A spurious re-entry — no queued
+/// park — yields briefly so the handler can re-check right away.
+pub(crate) fn park_on_queued_wake(
+    winapi: &Mutex<WinApiState>,
+    stats: &LockWaitStats,
+    tid: u32,
+    drain: &mut dyn FnMut(),
+) {
+    // Pending CreateThread spawns start before the park, not after it: a
+    // thread about to block may be the one whose peer is still unstarted.
+    drain();
+    let (park, inbox) = {
+        let mut winapi_state = lock_wait(winapi, stats);
+        let inbox = winapi_state.wake_hub().inbox_for(tid);
+        (wie_winapi::port::take_park(&mut winapi_state, tid), inbox)
+    };
+    let Some(park) = park else {
+        std::thread::sleep(Duration::from_millis(1));
+        return;
+    };
+    let deadline = Instant::now() + park.slice;
+    park.queue.enter_wait(&inbox);
+    loop {
+        if park.queue.observe() != park.observed {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        // Read under the lock and release it before the wait: the thread that
+        // will wake us needs the same mutex to publish its wake.
+        let dying = { lock_wait(winapi, stats).is_process_dying() };
+        if dying {
+            break;
+        }
+        drain();
+        inbox.wait_bounded(Some(deadline), PARK_WAKE_CAP);
+    }
+    park.queue.exit_wait(&inbox);
+}
+
 /// One thread counted as inside guest code, for as long as this lives.
 struct RunningQuantum(Arc<AtomicUsize>);
 
@@ -1382,11 +1438,10 @@ impl<'a> QuantumCore<'a> {
                 Some(result)
             }
             HostParkReason::PthreadWait => {
-                // Pthread parking is handled through WakeQueue inside the
-                // handler. Yield briefly so the next handler re-entry can
-                // check the condition.
-                drain();
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                // The handler queued a park on its own wake queue: block on it
+                // so an idle worker sleeps until the wake lands instead of
+                // re-entering the handler every millisecond.
+                park_on_queued_wake(self.winapi, self.lock_wait_stats, self.tid, drain);
                 None
             }
             HostParkReason::Sleep { milliseconds } => {
@@ -1534,6 +1589,7 @@ mod tests {
     use std::collections::VecDeque;
     use wie_cpu::{CodeHookOutcome, InvalidMemoryAccess};
     use wie_pe::ProcessIdentity;
+    use wie_winapi::port::{PtPark, WakeQueue};
 
     // ── Mock engine ─────────────────────────────────────────────────────
 
@@ -2419,6 +2475,130 @@ mod tests {
              for a {SLEEP_MS} ms sleep"
         );
     }
+
+    // ── Event-driven `PthreadWait` park ─────────────────────────────────
+
+    /// A `PthreadWait` park sleeps on the queue the handler queued, ends on the
+    /// wake rather than on its slice, and holds no WinAPI lock meanwhile.
+    ///
+    /// The three properties are one: a blocking API (`GetQueuedCompletion
+    /// Status(INFINITE)`, a contended `LockFileEx`, a pthread mutex) is woken by
+    /// a peer that needs the same mutex to publish the wake.
+    #[test]
+    fn pthread_wait_park_ends_on_the_queued_wake_and_holds_no_winapi_lock() {
+        const SLICE: Duration = Duration::from_millis(2_000);
+        const WAKE_DELAY: Duration = Duration::from_millis(400);
+        const PROBE_DELAY: Duration = Duration::from_millis(100);
+        const PROBE_BOUND: Duration = Duration::from_millis(200);
+
+        let (config, winapi, heap, stats) = test_env();
+        let queue = WakeQueue::new();
+        let tid = config.primary_tid.0;
+        {
+            let mut state = lock(&winapi);
+            state.pthread().parks.insert(
+                tid,
+                PtPark {
+                    queue: Arc::clone(&queue),
+                    observed: queue.observe(),
+                    slice: SLICE,
+                },
+            );
+        }
+
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(WAKE_DELAY);
+            queue.wake();
+        });
+        let probe_state = Arc::clone(&winapi);
+        let probe = std::thread::spawn(move || {
+            std::thread::sleep(PROBE_DELAY);
+            let t0 = Instant::now();
+            drop(lock(&probe_state));
+            t0.elapsed()
+        });
+
+        let mut engine = mock_engine();
+        let t0 = Instant::now();
+        {
+            let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+            assert_eq!(
+                core.park(HostParkReason::PthreadWait, &mut || {}, &mut || {}),
+                None,
+                "a retry park completes nothing — the handler re-checks"
+            );
+        }
+        let waited = t0.elapsed();
+        waker.join().expect("waker thread");
+        let probe_wait = probe.join().expect("probe thread");
+
+        assert!(
+            waited >= WAKE_DELAY,
+            "the park must block until the wake arrives, returned after {waited:?}"
+        );
+        assert!(
+            waited < SLICE / 2,
+            "the wake must end the park, not its {SLICE:?} slice: {waited:?}"
+        );
+        assert!(
+            probe_wait < PROBE_BOUND,
+            "a PthreadWait park must hold no WinAPI lock: the probe waited \
+             {probe_wait:?} for a park that lasted {waited:?}"
+        );
+    }
+
+    /// The re-entry rate an idle worker parked in a blocking call sees: once
+    /// per handler slice (the handler's own liveness bound), not once per
+    /// millisecond as the old `sleep(1ms)` retry did.
+    ///
+    /// Measured the way the runtime measures it — queue the park, block, count
+    /// the re-entry — with the 50 ms slice `GetQueuedCompletionStatus` uses.
+    #[test]
+    fn an_idle_pthread_wait_park_re_enters_per_slice_not_per_millisecond() {
+        const WINDOW: Duration = Duration::from_millis(200);
+        const SLICE: Duration = Duration::from_millis(50);
+        const MAX_RE_ENTRIES: usize = 12;
+
+        let (config, winapi, heap, stats) = test_env();
+        let queue = WakeQueue::new();
+        let tid = config.primary_tid.0;
+        let mut engine = mock_engine();
+        let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+
+        let started = Instant::now();
+        let mut re_entries: usize = 0;
+        while started.elapsed() < WINDOW {
+            // What the handler does when the port hands it nothing.
+            {
+                let mut state = lock(&winapi);
+                state.pthread().parks.insert(
+                    tid,
+                    PtPark {
+                        queue: Arc::clone(&queue),
+                        observed: queue.observe(),
+                        slice: SLICE,
+                    },
+                );
+            }
+            assert_eq!(
+                core.park(HostParkReason::PthreadWait, &mut || {}, &mut || {}),
+                None
+            );
+            re_entries = re_entries.saturating_add(1);
+        }
+
+        assert!(
+            re_entries >= 2,
+            "the park must return for the handler to re-check its deadline"
+        );
+        assert!(
+            re_entries <= MAX_RE_ENTRIES,
+            "an idle parked worker re-entered {re_entries} times in {WINDOW:?}; \
+             a per-millisecond retry reads ~{}",
+            WINDOW.as_millis()
+        );
+    }
+
     // ── Lock-free VA fast path ──────────────────────────────────────────
 
     /// `VirtualAlloc` (a string-dispatched soft entry) is handled with only the
