@@ -3,9 +3,9 @@ use super::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
     EXTENDED_STARTUPINFO_PRESENT, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
     PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET, WORKER_STACK_REGION_BASE,
-    WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, allocate_fake_heap_block,
-    checked_address, low_u32, read_guest_utf16_lossy, startup_info_handle_list, write_guest_u16,
-    write_guest_u32, write_guest_u64,
+    WORKER_STACK_REGION_END, WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState,
+    allocate_fake_heap_block, checked_address, low_u32, read_guest_utf16_lossy,
+    startup_info_handle_list, write_guest_u16, write_guest_u32, write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
@@ -645,6 +645,19 @@ fn stack_base_for_slot(slot: u32) -> u64 {
     WORKER_STACK_REGION_BASE.saturating_add(u64::from(slot).saturating_mul(WORKER_STACK_STRIDE))
 }
 
+/// Guest VA of worker stack slot `slot`, or `None` when the stack does not fit
+/// inside the worker stack region.
+///
+/// The region ends where the guest environment block starts, and the slot
+/// cursor only grows: a stack past that end would be the second claim on a
+/// range the session layout already mapped, and its entry frame would land in
+/// the environment block.
+fn worker_stack_slot(slot: u32, size: usize) -> Option<u64> {
+    let base = stack_base_for_slot(slot);
+    let end = base.saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
+    (base < WORKER_STACK_REGION_END && end <= WORKER_STACK_REGION_END).then_some(base)
+}
+
 /// How many slots a stack of `stack_size` bytes spans.
 ///
 /// Slots are one [`WORKER_STACK_STRIDE`] apart, so a stack *larger* than the
@@ -714,26 +727,34 @@ fn spawn_guest_thread(
 
     let slot = state.kernel.sync.next_stack_slot;
     state.kernel.sync.next_stack_slot = slot.saturating_add(stack_slots_for(stack_size));
-    let stack_base = stack_base_for_slot(slot);
 
-    let alloc = engine.virtual_alloc(
-        stack_base,
-        stack_size,
-        MEM_COMMIT | MEM_RESERVE,
-        PAGE_READWRITE,
-    );
-    let stack_base = if let Ok(va) = alloc {
-        va
-    } else {
-        // Fallback: map with mem_map if VirtualAlloc path rejects fixed VA.
-        if engine
-            .mem_map(stack_base, stack_size, wie_cpu::RwxPerms::READ_WRITE)
-            .is_err()
-        {
-            state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
-            return Ok((0, 0));
-        }
-        stack_base
+    // The slot is an address hint, never an override. When the region has no
+    // room left for this stack the thread takes free VA anywhere instead:
+    // `mem_map` accepts a range that already has an owner, so a fixed-VA
+    // fallback would hand the new thread a second claim on the block past the
+    // region's end and its entry frame would land in it.
+    let hinted = worker_stack_slot(slot, stack_size).map(|base| {
+        engine.virtual_alloc(base, stack_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    });
+    let stack_base = match hinted {
+        Some(Ok(va)) => va,
+        _ => match engine.virtual_alloc(0, stack_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) {
+            Ok(va) => {
+                if !state.kernel.sync.stack_region_exhausted {
+                    state.kernel.sync.stack_region_exhausted = true;
+                    tracing::warn!(
+                        slot,
+                        stack_size,
+                        "worker stack region is full; later stacks take free VA"
+                    );
+                }
+                va
+            }
+            Err(_) => {
+                state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
+                return Ok((0, 0));
+            }
+        },
     };
 
     let stack_top = stack_base.saturating_add(u64::try_from(stack_size).unwrap_or(0));
@@ -1559,5 +1580,74 @@ mod tests {
         // worker stack does not inflate the region.
         assert_eq!(stack_slots_for(DEFAULT_WORKER_STACK), 1);
         assert_eq!(stack_slots_for(EIGHT_MIB), 4);
+    }
+
+    /// The slot cursor only ever grows, and the region it walks is finite: past
+    /// its end the next base is the guest environment block. A stack placed
+    /// there is the second owner of pages the layout already mapped, and
+    /// `mem_map` does not refuse an occupied range, so the thread's entry frame
+    /// silently overwrites whatever was there.
+    #[test]
+    fn a_worker_stack_never_lands_on_pages_the_layout_already_mapped() {
+        const ONE_MIB: usize = 0x10_0000;
+        // The guest environment block, the first thing mapped after the region.
+        const BLOCK: u64 = 0x3000_0000;
+        assert_eq!(
+            WORKER_STACK_REGION_END, BLOCK,
+            "the region has to end where the block starts"
+        );
+        let mut engine = test_engine();
+        let mut state = test_state();
+
+        // The first slot past the region: its base is the environment block.
+        let slot = u32::try_from((BLOCK - WORKER_STACK_REGION_BASE) / WORKER_STACK_STRIDE)
+            .expect("slot index fits u32");
+        assert_eq!(
+            stack_base_for_slot(slot),
+            BLOCK,
+            "the first slot past the region is the block that follows it"
+        );
+        state.kernel.sync.next_stack_slot = slot;
+
+        // Occupy it the way the session layout does, with a marker fill.
+        assert_eq!(
+            engine
+                .virtual_alloc(BLOCK, ONE_MIB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE,)
+                .expect("map the block that follows the region"),
+            BLOCK
+        );
+        let marker = vec![0xAA_u8; ONE_MIB];
+        engine.mem_write(BLOCK, &marker).expect("fill the block");
+
+        spawn_guest_thread(
+            &mut engine,
+            &mut state,
+            0,
+            0x5000,
+            GuestEntryArgs::default(),
+            0,
+            0,
+        )
+        .expect("spawn a thread whose slot is taken");
+        let stacked = state
+            .kernel
+            .sync
+            .pending_spawns
+            .last()
+            .expect("the spawn is pending")
+            .stack_base;
+        let size = u64::try_from(ONE_MIB).expect("size fits u64");
+        assert!(
+            stacked < BLOCK || stacked >= BLOCK + size,
+            "stack {stacked:#x} lands on the block that follows the region"
+        );
+        let mut after = [0_u8; 8];
+        engine
+            .mem_read(BLOCK + size - 0x28, &mut after)
+            .expect("read the block back");
+        assert_eq!(
+            after, [0xAA; 8],
+            "the thread's entry frame overwrote the block's owner"
+        );
     }
 }

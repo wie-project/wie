@@ -1362,6 +1362,9 @@ const DEFAULT_WORKER_STACK: usize = 0x10_0000;
 // Guest VA region for worker stacks (distinct from primary stack at 0x2000_0000).
 const WORKER_STACK_REGION_BASE: u64 = 0x0000_0000_2200_0000;
 const WORKER_STACK_STRIDE: u64 = 0x0000_0000_0020_0000;
+// One past the last slot: the guest environment block starts here, so a stack
+// whose slot would reach it has left the region.
+const WORKER_STACK_REGION_END: u64 = 0x0000_0000_3000_0000;
 // Windows x64 CALL/thread entry frame: 0x20 home space + 0x8 return address.
 const THREAD_ENTRY_HOME_AND_RET: usize = 0x28;
 

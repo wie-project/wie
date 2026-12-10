@@ -104,6 +104,9 @@ pub struct SyncState {
     pub cv_pending: HashMap<u32, PendingCvWait>,
     /// Monotonic stack slot for worker stacks.
     pub(crate) next_stack_slot: u32,
+    /// Whether the worker stack region has run out and later stacks take free
+    /// VA anywhere, reported once per session.
+    pub(crate) stack_region_exhausted: bool,
     /// Threads waiting to be spawned by the session after `CreateThread`.
     pub pending_spawns: Vec<PendingSpawn>,
     /// `CREATE_SUSPENDED` threads awaiting `ResumeThread` (keyed by handle).
@@ -188,6 +191,7 @@ impl SyncState {
             cv_waiters: HashMap::new(),
             cv_pending: HashMap::new(),
             next_stack_slot: 1,
+            stack_region_exhausted: false,
             pending_spawns: Vec::new(),
             suspended_spawns: HashMap::new(),
             multi_wait: HashMap::new(),
