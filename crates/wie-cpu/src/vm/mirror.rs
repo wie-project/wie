@@ -21,8 +21,25 @@
 //! arena, one `hv_vm_map` per piece. A page `GuestMemory` does not map is left
 //! unmapped, so a guest access to it faults and becomes an
 //! `InvalidMemoryAccess`.
+//!
+//! # A page holding translated code is read-only in stage 1
+//!
+//! Translated code is keyed by guest address, so a store to a page that has a
+//! translation makes that translation stale — and x86-64 has no icache hazard,
+//! so a guest that patches its own code (`VirtualProtect` to a writable
+//! protection, write, protect back) is *correct* in not calling
+//! `FlushInstructionCache`, and a JIT that writes into a page it is still
+//! executing from never calls it at all. `GuestMemory`'s write bit alone
+//! therefore answers the wrong question: nothing tells the engine its
+//! translations went stale.
+//!
+//! So [`Mirror::code_pages`] makes stage 1 answer it instead. A page the engine
+//! has translated is mapped read-only whatever its protection, and the store
+//! that would have patched it faults; [`Mirror::fault_in`] hands the write
+//! back and tells the engine which page changed, so it can drop exactly that
+//! page's translations ([`Fault::CodeWritten`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use smallvec::SmallVec;
 
@@ -46,6 +63,26 @@ struct Entry {
     pa: u64,
     /// `AP[2]`: writable from the guest, or read-only.
     read_only: bool,
+}
+
+/// What stage 1 made of a data abort — which is everything it knows about one:
+/// whether the guest may make the access, and whether the page it names holds
+/// translated code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fault {
+    /// The guest may not make this access: it is the guest's fault to take.
+    Refused,
+    /// Stage 1 allows it now. Run the instruction again where it is.
+    Retry,
+    /// Self-modifying code. `page` held translated code and the guest does own
+    /// the store, so it is writable in stage 1 again — but the translations of
+    /// `page` are stale, and the engine drops them (and tells its peers).
+    ///
+    /// The store itself has not retired, so the engine must *execute* it
+    /// against the new bytes rather than resume at the fault: a resumed unit
+    /// still holds the direct branches it compiled, into the very translations
+    /// the store just invalidated.
+    CodeWritten(u64),
 }
 
 /// A piece of an arena that has been given guest-physical addresses.
@@ -80,6 +117,16 @@ pub struct Mirror {
     /// Mapped pages only, ordered so a sync can find the ones in its range
     /// that stopped being committed.
     pages: BTreeMap<u64, Entry>,
+    /// Page-aligned guest addresses whose bytes have been translated, forced
+    /// read-only in stage 1 by [`Mirror::apply`].
+    ///
+    /// A page enters on translation ([`Mirror::mark_code`]) and leaves on the
+    /// self-modifying store that faults on it ([`Mirror::fault_in`]) — so the
+    /// write cost is one fault per page per patch, not one per store. It is
+    /// *not* cleared when translations are dropped: an eviction or a capacity
+    /// recycle knows nothing about the pages a peer still holds, and the entry
+    /// costs only the next store's fault, which takes it out anyway.
+    code_pages: BTreeSet<u64>,
 }
 
 impl Mirror {
@@ -136,8 +183,42 @@ impl Mirror {
         self.detach_dead(vm, mem)
     }
 
-    /// Handle a data abort at `va`. `true` when the access is one the guest may
-    /// make, and stage 1 now allows it: run the instruction again.
+    /// Register every page of `[va, va + len)` as holding translated code, and
+    /// take their write permission away in stage 1 if they still have it.
+    ///
+    /// Called once per translated unit, so the common case is that every page
+    /// is already registered and nothing is written and no TLB is flushed —
+    /// which is what makes this affordable on a path that runs at every
+    /// translation.
+    ///
+    /// # Errors
+    /// Flushing the TLB of a page whose write permission was just removed.
+    pub fn mark_code(&mut self, vm: &mut Vm, va: u64, len: u64) -> Result<(), String> {
+        let (first, end) = pages_of(va, len);
+        let mut changed = false;
+        for at in (first..end).step_by(PAGE as usize) {
+            self.code_pages.insert(at);
+            // Unmapped pages are the common case for code: nothing maps
+            // `GuestMemory` until the guest touches it. `apply` takes the flag
+            // from `code_pages` when the page does get mapped, so leaving it
+            // alone here is not a hole.
+            if let Some(entry) = self.pages.get_mut(&at)
+                && !entry.read_only
+            {
+                entry.read_only = true;
+                vm.set_page_pa(at, Some(entry.pa), true);
+                changed = true;
+            }
+        }
+        if changed {
+            vm.invalidate_stage1()?;
+        }
+        Ok(())
+    }
+
+    /// Handle a data abort at `va`. What stage 1 makes of it, which is
+    /// everything the fault needs: whether the guest may make the access, and
+    /// whether the page is one whose translations are now stale.
     ///
     /// The decision is made from `mem`, not from what is mapped here: a peer
     /// vCPU may have mapped the page between this one's fault and now.
@@ -150,11 +231,24 @@ impl Mirror {
         mem: &GuestMemory,
         va: u64,
         write: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Fault, String> {
         let page = va & !(PAGE - 1);
         match mem.page_host(page) {
             Some((_, writable)) if writable || !write => {}
-            _ => return Ok(false),
+            _ => return Ok(Fault::Refused),
+        }
+        // Self-modifying code. The page is read-only in stage 1 only because it
+        // holds translated code (a protection that denied the store was refused
+        // above), so the guest does own this write: hand it back and name the
+        // page, and the caller drops what the store invalidates. One fault per
+        // patch, and no page left writable for a peer to stumble through.
+        if write && self.code_pages.remove(&page) {
+            if let Some(entry) = self.pages.get_mut(&page) {
+                entry.read_only = false;
+                vm.set_page_pa(page, Some(entry.pa), false);
+            }
+            vm.invalidate_stage1()?;
+            return Ok(Fault::CodeWritten(page));
         }
         let from = va & !(FAULT_AROUND - 1);
         let around: Vec<u64> = (from..from.saturating_add(FAULT_AROUND))
@@ -162,7 +256,7 @@ impl Mirror {
             .filter(|&at| at == page || !self.pages.contains_key(&at))
             .collect();
         self.apply(vm, mem, around)?;
-        Ok(true)
+        Ok(Fault::Retry)
     }
 
     /// Unmap what belongs to arenas that no longer exist, which also lets the
@@ -240,7 +334,7 @@ impl Mirror {
                     Some(ipa) => ipa,
                     None => self.attach(vm, mem, at, host)?,
                 },
-                read_only: !writable,
+                read_only: !writable || self.code_pages.contains(&at),
             }),
             None => None,
         };

@@ -130,6 +130,12 @@ struct ExitInfo {
 const EXIT_REASON_EXCEPTION: u32 = 1;
 /// The vtimer armed by [`Vm::arm_slice`] became pending; the exit masks it.
 const EXIT_REASON_VTIMER: u32 = 2;
+/// A peer thread called `hv_vcpus_exit` on this vCPU: it stopped at an
+/// instruction boundary, mid-unit, so its owner can apply the invalidation the
+/// kick is about ([`Vm::kick_peers`]).
+const EXIT_REASON_CANCELED: u32 = 0;
+/// How many `hv_vcpus_exit` handles one kick can carry.
+const KICK_BATCH: usize = SLOTS as usize;
 const REG_PC: u32 = 31;
 const REG_FPCR: u32 = 32;
 const REG_CPSR: u32 = 34;
@@ -181,6 +187,7 @@ unsafe extern "C" {
     fn hv_vm_unmap(ipa: u64, size: usize) -> i32;
     fn hv_vcpu_create(vcpu: *mut u64, exit: *mut *const ExitInfo, config: *const c_void) -> i32;
     fn hv_vcpu_run(vcpu: u64) -> i32;
+    fn hv_vcpus_exit(vcpus: *mut u64, count: u32) -> i32;
     fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> i32;
     fn hv_vcpu_get_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
     fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u16, value: u64) -> i32;
@@ -267,6 +274,11 @@ pub enum Exit {
     /// [`Vm::pstate`] and [`Vm::pc`] say where, so the caller can end the
     /// slice and resume it later.
     Slice,
+    /// A peer thread invalidated guest code and kicked this vCPU out of its run
+    /// ([`Vm::kick_peers`]). Parked on the next instruction of translated code,
+    /// like [`Exit::Slice`], but the point is the invalidation: the owner drops
+    /// what the kick is about before it runs anything else.
+    Kicked,
 }
 
 /// What a vCPU told its peers about guest code bytes that may have changed.
@@ -318,6 +330,11 @@ pub struct VmShared {
     mirror: Mutex<Mirror>,
     /// Bit `n` set: slot `n` has a live vCPU.
     slots: AtomicU64,
+    /// Slot `n`'s `hv_vcpu_t`, so any thread can kick it out of its run
+    /// ([`Vm::kick_peers`]): a vCPU's translations are its own thread's to drop,
+    /// and nothing else can make that thread notice a peer's invalidation
+    /// before the end of the run it is in.
+    vcpus: [AtomicU64; SLOTS as usize],
     /// Bumped whenever a stage-1 descriptor changes. The TLB is per-vCPU and
     /// only its own thread may flush it, so the vCPU that moved a page cannot
     /// shoot down its peers: each of them compares this against what it last
@@ -478,6 +495,7 @@ impl Vm {
             mapped: Mutex::new(Vec::new()),
             mirror: Mutex::new(Mirror::new()),
             slots: AtomicU64::new(0),
+            vcpus: std::array::from_fn(|_| AtomicU64::new(0)),
             stage1: AtomicU64::new(0),
             code: AtomicU64::new(0),
             drops: Mutex::new(Vec::new()),
@@ -535,6 +553,12 @@ impl Vm {
             unsafe { hv_vcpu_create(&mut self.vcpu, &mut self.exit, std::ptr::null()) },
             "hv_vcpu_create",
         )?;
+        // Published last, before any code runs on it: see [`Vm::kick_peers`].
+        self.shared
+            .vcpus
+            .get(self.slot as usize)
+            .ok_or_else(|| format!("no slot for {}", self.slot))?
+            .store(self.vcpu, Ordering::Release);
         self.set_sys(MAIR_EL1, 0xff)?;
         // Both halves: 48-bit, 4 KiB granule, write-back inner shareable,
         // 40-bit physical. TG1 encodes 4 KiB as 0b10, unlike TG0.
@@ -1133,6 +1157,48 @@ impl Vm {
         self.shared.stage1.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Stop every other vCPU of the machine at its next instruction boundary,
+    /// so its owner applies a translation drop before it runs any more of what
+    /// the drop names ([`Exit::Kicked`]).
+    ///
+    /// Translations are per-vCPU and only their owner may drop them, so a peer
+    /// cannot be made to notice a drop any other way: a `catch_up` at its next
+    /// unit entry is one run too late whenever a unit it is inside chains into
+    /// what changed, and a guest that patches code another thread is executing
+    /// — a JIT rewriting a page from a different thread — has no other
+    /// synchronisation to fall back on. An unresponsive handle (the vCPU went
+    /// away under us) is not an error: the slot bit is what says it was alive,
+    /// and the translation drop is correct without it.
+    pub fn kick_peers(&self) {
+        let mut handles = [0_u64; KICK_BATCH];
+        let mut count = 0_usize;
+        let live = self.shared.slots.load(Ordering::Acquire) & !(1 << self.slot);
+        for (slot, handle) in self.shared.vcpus.iter().enumerate() {
+            if live & (1 << slot) == 0 {
+                continue;
+            }
+            let handle = handle.load(Ordering::Acquire);
+            if handle != 0 {
+                handles[count] = handle;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        // SAFETY: `handles` is `count` handles this machine published, and one
+        // that a peer released under us is answered with an error, not a fault.
+        if let Err(e) = check(
+            unsafe { hv_vcpus_exit(handles.as_mut_ptr(), count) },
+            "hv_vcpus_exit",
+        ) {
+            // A vCPU that went away under us is not this drop's problem: its
+            // translations went with its slot.
+            tracing::debug!(error = %e, "hv_vcpus_exit on a dead vCPU");
+        }
+    }
+
     /// The generation of translation drops, for an engine that keeps its own
     /// translations and has to notice a peer's.
     pub fn code_generation(&self) -> u64 {
@@ -1147,13 +1213,21 @@ impl Vm {
     /// is about. Release on the bump pairs with the Acquire in
     /// [`Vm::code_generation`]: a thread that observes it must also observe
     /// the bytes the event is about.
-    pub(crate) fn publish_code_drop(&self, drop: CodeDrop) {
-        let mut log = crate::lock::lock_unpoisoned(&self.shared.drops);
-        let generation = self.shared.code.load(Ordering::Relaxed) + 1;
-        log.push((generation, drop));
-        let stale = log.len().saturating_sub(CODE_DROP_LOG);
-        log.drain(..stale);
-        self.shared.code.fetch_add(1, Ordering::Release);
+    pub(crate) fn publish_code_drop(&self, drop: CodeDrop) -> u64 {
+        let generation = {
+            let mut log = crate::lock::lock_unpoisoned(&self.shared.drops);
+            let generation = self.shared.code.load(Ordering::Relaxed) + 1;
+            log.push((generation, drop));
+            let stale = log.len().saturating_sub(CODE_DROP_LOG);
+            log.drain(..stale);
+            self.shared.code.fetch_add(1, Ordering::Release);
+            generation
+        };
+        // A peer inside one run of translated code would otherwise keep running
+        // what this drop names until the run ends, which is a slice deadline
+        // away — or never, on a host whose timer registers are missing.
+        self.kick_peers();
+        generation
     }
 
     /// The invalidation events a peer that last saw generation `seen` has
@@ -1194,16 +1268,24 @@ impl Vm {
     /// the vCPU is stopped has to be followed by this, or the guest keeps
     /// using the old translation.
     pub fn tlbi_all(&mut self) -> Result<(), String> {
-        self.set(16, 0)?;
         let reported = self.slice_reports;
-        self.enter_stub(Self::TLBI_STUB)?;
-        let out = match self.resume()? {
-            Exit::Call(TLBI_HVC, _) => Ok(()),
-            Exit::Call(code, _) => Err(format!("TLB flush: unexpected exit {code}")),
-            Exit::Fault { syndrome, pc, far } => Err(format!(
-                "TLB flush faulted: esr {syndrome:#x} elr {pc:#x} far {far:#x}"
-            )),
-            Exit::Slice => Err("TLB flush: unexpected slice".into()),
+        let out = loop {
+            self.set(16, 0)?;
+            self.enter_stub(Self::TLBI_STUB)?;
+            match self.resume()? {
+                Exit::Call(TLBI_HVC, _) => break Ok(()),
+                // A peer's invalidation landed on this vCPU between the stub's
+                // entry and its trap: the flush did not run, so run it again
+                // rather than leave the TLB holding what the caller changed.
+                Exit::Kicked => continue,
+                Exit::Call(code, _) => break Err(format!("TLB flush: unexpected exit {code}")),
+                Exit::Fault { syndrome, pc, far } => {
+                    break Err(format!(
+                        "TLB flush faulted: esr {syndrome:#x} elr {pc:#x} far {far:#x}"
+                    ));
+                }
+                Exit::Slice => break Err("TLB flush: unexpected slice".into()),
+            }
         };
         self.slice_reports = reported;
         out
@@ -1311,8 +1393,7 @@ impl Vm {
         }
         self.set(17, UPPER + self.vector_area())?;
         let reported = self.slice_reports;
-        self.enter_stub(SAVE_VECTORS)?;
-        let saved = matches!(self.resume()?, Exit::Call(VECTORS_SAVED, _));
+        let saved = self.run_stub(SAVE_VECTORS, VECTORS_SAVED)?;
         self.slice_reports = reported;
         if !saved {
             return Err("could not save the vector registers".into());
@@ -1348,6 +1429,31 @@ impl Vm {
     pub fn enter_host(&mut self, host: u64, nzcv: u64) -> Result<(), String> {
         self.set(REG_PC, host)?;
         self.set(REG_CPSR, pstate(nzcv))
+    }
+
+    /// Enter one of this module's stubs at upper offset `at`.
+    ///
+    /// A stub is reached by setting `PC`, so the `PSTATE` the vCPU happens to
+    /// hold is the one it runs with. Pin it: EL1h with `SSBS` and the current
+    /// flags. Before the first `enter_host` nothing else has set it, and EL0
+    /// would fault on the first instruction fetched from the upper half.
+    ///
+    /// Run the entry stub at `at` until it traps with `expect`, and say whether
+    /// it did.
+    ///
+    /// A peer thread's code-drop kick ([`Vm::kick_peers`]) can land inside the
+    /// stub, which stops it mid-way at an instruction boundary: the stub is
+    /// restarted from its entry, because what it does — copying registers in or
+    /// out of the vector area, then trapping — is only meaningful whole.
+    fn run_stub(&mut self, at: u64, expect: u16) -> Result<bool, String> {
+        loop {
+            self.enter_stub(at)?;
+            match self.resume()? {
+                Exit::Call(code, _) if code == expect => return Ok(true),
+                Exit::Kicked => continue,
+                _ => return Ok(false),
+            }
+        }
     }
 
     /// Enter one of this module's stubs at upper offset `at`.
@@ -1403,8 +1509,7 @@ impl Vm {
             .copy_from_slice(&value.to_le_bytes());
         self.set(17, UPPER + at)?;
         let reported = self.slice_reports;
-        self.enter_stub(LOAD_V0)?;
-        let loaded = matches!(self.resume()?, Exit::Call(V0_LOADED, _));
+        let loaded = self.run_stub(LOAD_V0, V0_LOADED)?;
         self.slice_reports = reported;
         if loaded {
             Ok(())
@@ -1447,8 +1552,7 @@ impl Vm {
         self.upper_bytes(base + 25 * 16, 16).copy_from_slice(&mx);
         self.set(17, UPPER + base)?;
         let reported = self.slice_reports;
-        self.enter_stub(LOAD_ONLY_VECTORS)?;
-        let loaded = matches!(self.resume()?, Exit::Call(VECTORS_LOADED, _));
+        let loaded = self.run_stub(LOAD_ONLY_VECTORS, VECTORS_LOADED)?;
         self.slice_reports = reported;
         if loaded {
             Ok(())
@@ -1536,6 +1640,7 @@ impl Vm {
             self.flush_tlb_here()?;
         }
         let begun = self.timed.then(std::time::Instant::now);
+        let mut kicked = false;
         let syndrome = loop {
             // SAFETY: `vcpu` belongs to this thread; `exit` points at the
             // structure Hypervisor.framework fills for it.
@@ -1551,6 +1656,12 @@ impl Vm {
                     break None;
                 }
                 continue;
+            }
+            if info.reason == EXIT_REASON_CANCELED {
+                // A peer's invalidation: stop mid-unit, at an instruction
+                // boundary, so the caller applies it.
+                kicked = true;
+                break None;
             }
             if info.reason != EXIT_REASON_EXCEPTION {
                 continue;
@@ -1570,7 +1681,7 @@ impl Vm {
             self.cost.run_ns += u64::try_from(begun.elapsed().as_nanos()).unwrap_or(0);
         }
         let Some(syndrome) = syndrome else {
-            return Ok(Exit::Slice);
+            return Ok(if kicked { Exit::Kicked } else { Exit::Slice });
         };
         if syndrome == FAULT_HVC {
             let esr = self.sys(ESR_EL1)?;
@@ -1604,6 +1715,9 @@ impl Drop for Vm {
         // is its only destroy. The slot goes back so that a later vCPU can
         // reuse the cache, table and shadow stack that came with it.
         unsafe { hv_vcpu_destroy(self.vcpu) };
+        if let Some(handle) = self.shared.vcpus.get(self.slot as usize) {
+            handle.store(0, Ordering::Release);
+        }
         release_slot(&self.shared.slots, self.slot);
     }
 }
