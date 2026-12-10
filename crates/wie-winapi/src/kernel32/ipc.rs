@@ -799,17 +799,26 @@ pub(crate) fn section_for_handle(
 /// The inherited-handle list a parent passes to `CreateProcessA/W`.
 ///
 /// Empty unless the caller requested `bInheritHandles`, and then only the
-/// objects this session marked `HANDLE_FLAG_INHERIT`.
+/// objects this session marked `HANDLE_FLAG_INHERIT`. Two tables answer,
+/// because the objects live in two: `IpcState` owns anonymous pipe ends,
+/// sections, events and semaphores, and the OS floor owns named-pipe ends — the
+/// class a multi-process guest actually passes (a Mojo channel handle).
 pub(crate) fn inherited_handles(
     state: &mut crate::WinApiState,
 ) -> Vec<crate::ipc::InheritedHandle> {
-    let Some(ipc) = state
+    let (mut handles, inheritable) = match state
         .dll_states
         .get::<crate::ipc::IpcState>(crate::state::DllId::Ipc)
-    else {
-        return Vec::new();
+    {
+        Some(ipc) => (
+            ipc.inherited_handles(&state.kernel.sync),
+            ipc.inheritable.clone(),
+        ),
+        None => (Vec::new(), ahash::HashSet::default()),
     };
-    ipc.inherited_handles(&state.kernel.sync)
+    handles.extend(state.os_floor().inheritable_pipe_ends(&inheritable));
+    handles.sort_by_key(crate::ipc::InheritedHandle::handle);
+    handles
 }
 
 /// `STARTF_USESTDHANDLES` — `STARTUPINFO` std handles are real handles.

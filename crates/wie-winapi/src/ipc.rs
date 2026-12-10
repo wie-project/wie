@@ -570,6 +570,26 @@ pub enum InheritedHandle {
         /// answers `DuplicateHandle` the way the parent's did.
         access: u32,
     },
+    /// One end of a named pipe.
+    ///
+    /// Named-pipe instances live in the process-wide namespace
+    /// ([`crate::kernel32::os_floor`]), so only the instance id travels: the
+    /// child's handle and the parent's reach one pipe because both resolve the
+    /// id in the same table, which is what makes a Mojo channel's two ends one
+    /// conversation across two sessions.
+    NamedPipe {
+        /// Handle value to preserve.
+        handle: u64,
+        /// Namespace-wide instance id.
+        instance: u64,
+        /// Whether this is the `CreateNamedPipeW` end (`false` = the
+        /// `CreateFileW` client end).
+        server_end: bool,
+        /// `PIPE_NOWAIT` as the parent had it.
+        nowait: bool,
+        /// `PIPE_READMODE_*` as the parent had it.
+        read_mode_byte: bool,
+    },
 }
 
 impl InheritedHandle {
@@ -580,7 +600,8 @@ impl InheritedHandle {
             Self::PipeEnd { handle, .. }
             | Self::Event { handle, .. }
             | Self::Semaphore { handle, .. }
-            | Self::Section { handle, .. } => *handle,
+            | Self::Section { handle, .. }
+            | Self::NamedPipe { handle, .. } => *handle,
         }
     }
 }
@@ -825,6 +846,11 @@ impl IpcState {
                     );
                     self.inheritable.insert(*handle);
                 }
+                // Named-pipe ends belong to the other IPC table: the instance
+                // is in the process-wide pipe namespace, so
+                // `OsFloorState::apply_inherited_pipe_ends` re-registers them
+                // (both are called from `port::apply_inherited_spawn`).
+                InheritedHandle::NamedPipe { .. } => {}
             }
         }
     }
