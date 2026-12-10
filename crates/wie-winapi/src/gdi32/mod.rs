@@ -5,9 +5,11 @@
 mod blit;
 pub(crate) mod blit_stages;
 mod d3dkmt;
+mod dc;
 mod dib;
 pub mod enumerate;
 mod font_system;
+mod metafile;
 mod palette;
 mod pixel;
 mod print;
@@ -18,9 +20,11 @@ mod text;
 // Re-export every public handler function from the submodules.
 pub use blit::*;
 pub use d3dkmt::*;
+pub use dc::*;
 pub use dib::*;
 pub use enumerate::*;
 pub use font_system::*;
+pub use metafile::*;
 pub use palette::*;
 pub use print::*;
 pub use regions::*;
@@ -64,10 +68,15 @@ pub(crate) fn finish_after_discarding(
 /// `getglyphoutline*` names, which are dispatched but deliberately not
 /// advertised.
 pub(crate) const EXPORTS: &[&str] = &[
+    "beginpath",
+    "canceldc",
     "choosepixelformat",
+    "closeenhmetafile",
+    "closefigure",
     "combinergn",
     "createbitmap",
     "createellipticrgn",
+    "createenhmetafilew",
     "createpalette",
     "createpatternbrush",
     "createpolygonrgn",
@@ -83,34 +92,79 @@ pub(crate) const EXPORTS: &[&str] = &[
     "d3dkmtopenadapterfromluid",
     "d3dkmtqueryvideomemoryinfo",
     "d3dkmtsetvidpnsourceowner",
+    "deleteenhmetafile",
     "describepixelformat",
+    "endpath",
+    "enumenhmetafile",
     "enumfontfamiliesexa",
     "enumfontfamiliesexw",
+    "equalrgn",
+    "extcreatepen",
     "extcreateregion",
+    "extescape",
+    "fillpath",
     "gdialphablend",
+    "gdicomment",
     "gdigetchardimensions",
     "gdigradientfill",
     "gditransparentblt",
+    "getcharwidthw",
+    "getclipbox",
+    "getcliprgn",
+    "getcurrentobject",
     "getdevicegammaramp",
     "getdcorgex",
     "getdibits",
+    "getenhmetafilebits",
+    "getenhmetafileheader",
+    "getfontdata",
     "geticmprofilew",
+    "getobjecttype",
+    "getoutlinetextmetricsw",
     "getpixelformat",
     "getrandomrgn",
     "getregiondata",
     "getrgnbox",
     "getsystempaletteentries",
+    "gettextfacea",
+    "getworldtransform",
+    "intersectcliprect",
+    "lineto",
+    "modifyworldtransform",
+    "movetoex",
     "offsetrgn",
+    "playenhmetafile",
+    "playenhmetafilerecord",
+    "polybezierto",
     "realizepalette",
+    "restoredc",
+    "savedc",
+    "selectclippath",
+    "selectcliprgn",
+    "setabortproc",
+    "setarcdirection",
+    "setbrushorgex",
+    "setdcbrushcolor",
+    "setdcpencolor",
     "setdevicegammaramp",
     "setdibcolortable",
     "setdibits",
     "setdibitstodevice",
+    "setenhmetafilebits",
+    "setgraphicsmode",
+    "setmiterlimit",
     "setpixel",
     "setpixelformat",
+    "setpolyfillmode",
     "setrectrgn",
+    "setrop2",
+    "setstretchbltmode",
+    "setworldtransform",
     "stretchdibits",
+    "strokeandfillpath",
+    "strokepath",
     "swapbuffers",
+    "widenpath",
 ];
 
 /// Soft dispatch for GDI32 exports beyond the dense table (DIB round-trips,
@@ -182,6 +236,63 @@ pub fn dispatch_gdi32_extra(
         "setdevicegammaramp" => Ok(Some(handle_set_device_gamma_ramp(ctx)?)),
         "getdevicegammaramp" => Ok(Some(handle_get_device_gamma_ramp(ctx)?)),
         "geticmprofilew" => Ok(Some(handle_get_icm_profile_w(ctx)?)),
+        // Chromium's delay-load helper resolves the whole `gdi32.dll` import
+        // directory before it paints anything, so the DC state, transform and
+        // path exports it names all have to answer — see `gdi32::dc` for what
+        // each one reports in place of the state WIE does not keep.
+        "savedc" => Ok(Some(dc::handle_save_dc(ctx)?)),
+        "restoredc" => Ok(Some(dc::handle_restore_dc(ctx)?)),
+        "canceldc" => Ok(Some(dc::handle_cancel_dc(ctx)?)),
+        "setstretchbltmode" => Ok(Some(dc::handle_set_stretch_blt_mode(ctx)?)),
+        "setpolyfillmode" => Ok(Some(dc::handle_set_poly_fill_mode(ctx)?)),
+        "setrop2" => Ok(Some(dc::handle_set_rop2(ctx)?)),
+        "setgraphicsmode" => Ok(Some(dc::handle_set_graphics_mode(ctx)?)),
+        "setarcdirection" => Ok(Some(dc::handle_set_arc_direction(ctx)?)),
+        "setmiterlimit" => Ok(Some(dc::handle_set_miter_limit(ctx)?)),
+        "setdcbrushcolor" => Ok(Some(dc::handle_set_dc_brush_color(ctx)?)),
+        "setdcpencolor" => Ok(Some(dc::handle_set_dc_pen_color(ctx)?)),
+        "setbrushorgex" => Ok(Some(dc::handle_set_brush_org_ex(ctx)?)),
+        "getcurrentobject" => Ok(Some(dc::handle_get_current_object(ctx)?)),
+        "getobjecttype" => Ok(Some(dc::handle_get_object_type(ctx)?)),
+        "getclipbox" => Ok(Some(dc::handle_get_clip_box(ctx)?)),
+        "getcliprgn" => Ok(Some(dc::handle_get_clip_rgn(ctx)?)),
+        "selectcliprgn" => Ok(Some(dc::handle_select_clip_rgn(ctx)?)),
+        "intersectcliprect" => Ok(Some(dc::handle_intersect_clip_rect(ctx)?)),
+        "equalrgn" => Ok(Some(dc::handle_equal_rgn(ctx)?)),
+        "getworldtransform" => Ok(Some(dc::handle_get_world_transform(ctx)?)),
+        "setworldtransform" => Ok(Some(dc::handle_set_world_transform(ctx)?)),
+        "modifyworldtransform" => Ok(Some(dc::handle_modify_world_transform(ctx)?)),
+        "movetoex" => Ok(Some(dc::handle_move_to_ex(ctx)?)),
+        "lineto" => Ok(Some(dc::handle_line_to(ctx)?)),
+        "polybezierto" => Ok(Some(dc::handle_poly_bezier_to(ctx)?)),
+        "beginpath" => Ok(Some(dc::handle_begin_path(ctx)?)),
+        "endpath" => Ok(Some(dc::handle_end_path(ctx)?)),
+        "closefigure" => Ok(Some(dc::handle_close_figure(ctx)?)),
+        "fillpath" => Ok(Some(dc::handle_fill_path(ctx)?)),
+        "strokepath" => Ok(Some(dc::handle_stroke_path(ctx)?)),
+        "strokeandfillpath" => Ok(Some(dc::handle_stroke_and_fill_path(ctx)?)),
+        "widenpath" => Ok(Some(dc::handle_widen_path(ctx)?)),
+        "selectclippath" => Ok(Some(dc::handle_select_clip_path(ctx)?)),
+        "extcreatepen" => Ok(Some(dc::handle_ext_create_pen(ctx)?)),
+        // The font queries the same directory resolves: no font-file data, no
+        // outline metrics, and one fixed advance per glyph.
+        "getcharwidthw" => Ok(Some(state::handle_get_char_width_w(ctx)?)),
+        "getfontdata" => Ok(Some(state::handle_get_font_data(ctx)?)),
+        "getoutlinetextmetricsw" => Ok(Some(state::handle_get_outline_text_metrics_w(ctx)?)),
+        "gettextfacea" => Ok(Some(state::handle_get_text_face_a(ctx)?)),
+        // Printing and enhanced-metafile stubs (no metafile device exists).
+        "extescape" => Ok(Some(metafile::handle_ext_escape(ctx)?)),
+        "gdicomment" => Ok(Some(metafile::handle_gdi_comment(ctx)?)),
+        "setabortproc" => Ok(Some(metafile::handle_set_abort_proc(ctx)?)),
+        "createenhmetafilew" => Ok(Some(metafile::handle_create_enh_meta_file_w(ctx)?)),
+        "closeenhmetafile" => Ok(Some(metafile::handle_close_enh_meta_file(ctx)?)),
+        "deleteenhmetafile" => Ok(Some(metafile::handle_delete_enh_meta_file(ctx)?)),
+        "enumenhmetafile" => Ok(Some(metafile::handle_enum_enh_meta_file(ctx)?)),
+        "getenhmetafilebits" => Ok(Some(metafile::handle_get_enh_meta_file_bits(ctx)?)),
+        "getenhmetafileheader" => Ok(Some(metafile::handle_get_enh_meta_file_header(ctx)?)),
+        "playenhmetafile" => Ok(Some(metafile::handle_play_enh_meta_file(ctx)?)),
+        "playenhmetafilerecord" => Ok(Some(metafile::handle_play_enh_meta_file_record(ctx)?)),
+        "setenhmetafilebits" => Ok(Some(metafile::handle_set_enh_meta_file_bits(ctx)?)),
         // The three MSIMG32 exports are GDI32's in real Windows, and Wine's
         // `msimg32.dll` is a forwarder to exactly these names: a guest that
         // loads it reaches the forward target, so the compositing that
@@ -274,4 +385,107 @@ pub fn handle_get_icm_profile_w(
     let _size = ctx.engine.read_rdx()?;
     let _name = ctx.engine.read_r8()?;
     ctx.finish(0)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    //! The delay-loaded export wave `VSCodium.exe` resolves at startup.
+
+    use super::*;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use wie_cpu::CpuEngine;
+
+    /// The `GDI32.dll` exports `VSCodium.exe`'s delay-import directory names.
+    ///
+    /// Chromium's `__delayLoadHelper2` resolves each one through
+    /// `GetProcAddress` before the first frame, so a miss is
+    /// `ERROR_PROC_NOT_FOUND` inside the delay-load helper rather than a
+    /// missing-stub stop in WIE's own dispatch.
+    const VSCODIUM_DELAY_IMPORTS: &[&str] = &[
+        "savedc",
+        "restoredc",
+        "canceldc",
+        "getclipbox",
+        "getcliprgn",
+        "selectcliprgn",
+        "intersectcliprect",
+        "equalrgn",
+        "getcurrentobject",
+        "getobjecttype",
+        "setstretchbltmode",
+        "setpolyfillmode",
+        "setrop2",
+        "setgraphicsmode",
+        "setarcdirection",
+        "setmiterlimit",
+        "setdcbrushcolor",
+        "setdcpencolor",
+        "setbrushorgex",
+        "getworldtransform",
+        "setworldtransform",
+        "modifyworldtransform",
+        "movetoex",
+        "lineto",
+        "polybezierto",
+        "beginpath",
+        "endpath",
+        "closefigure",
+        "fillpath",
+        "strokepath",
+        "strokeandfillpath",
+        "widenpath",
+        "selectclippath",
+        "extcreatepen",
+        "getcharwidthw",
+        "getfontdata",
+        "getoutlinetextmetricsw",
+        "gettextfacea",
+        "extescape",
+        "gdicomment",
+        "setabortproc",
+        "createenhmetafilew",
+        "closeenhmetafile",
+        "deleteenhmetafile",
+        "enumenhmetafile",
+        "getenhmetafilebits",
+        "getenhmetafileheader",
+        "playenhmetafile",
+        "playenhmetafilerecord",
+        "setenhmetafilebits",
+    ];
+
+    const STACK_TOP: u64 = 0x100_FF00;
+
+    /// Every delay-loaded export both resolves through the `GetProcAddress`
+    /// oracle and reaches a dispatch arm.
+    ///
+    /// The two halves fail independently: `is_winapi_implemented` is what
+    /// `GetProcAddress` on the `gdi32.dll` fake handle consults (so a gap is
+    /// `ERROR_PROC_NOT_FOUND` for Chromium), while a missing arm would only
+    /// surface once the guest called the resolved stub.
+    #[test]
+    fn delay_loaded_exports_resolve_and_dispatch() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        for name in VSCODIUM_DELAY_IMPORTS {
+            assert!(
+                crate::is_winapi_implemented("gdi32.dll", name),
+                "gdi32.dll!{name} must be reported implemented, or GetProcAddress misses it"
+            );
+            // A zero-register probe: `return_from_win64_api` pops the return
+            // address, so the stack pointer is reset before every call.
+            engine.write_rsp(STACK_TOP).expect("rsp");
+            engine.write_rcx(0).expect("rcx");
+            engine.write_rdx(0).expect("rdx");
+            engine.write_r8(0).expect("r8");
+            engine.write_r9(0).expect("r9");
+            let outcome = dispatch_gdi32_extra(
+                &mut crate::HandlerContext::new(&mut engine, test_environment(), &mut state),
+                name,
+            )
+            .expect("dispatch must not fail on a zero-register probe");
+            assert!(outcome.is_some(), "gdi32.dll!{name} has no dispatch arm");
+        }
+    }
 }
