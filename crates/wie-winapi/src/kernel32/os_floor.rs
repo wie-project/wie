@@ -74,6 +74,7 @@ const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_NO_DATA: u32 = 232;
 const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
+const ERROR_PIPE_LISTENING: u32 = 536;
 const ERROR_MORE_DATA: u32 = 234;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const WAIT_TIMEOUT: u32 = 258;
@@ -323,6 +324,24 @@ impl PipeRing {
     }
 }
 
+/// Where an instance sits in the server's connect lifecycle.
+///
+/// Windows keeps three states and the difference is observable: `DisconnectNamedPipe`
+/// on a *listening* instance succeeds (there is no client to drop, and the
+/// instance stops accepting new ones), while a second `DisconnectNamedPipe` on
+/// the *disconnected* instance it left behind fails with
+/// `ERROR_PIPE_NOT_CONNECTED`, and no client can attach until the server calls
+/// `ConnectNamedPipe` again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipeState {
+    /// Created, no client has ever attached.
+    Listening,
+    /// A client end is attached.
+    Connected,
+    /// A client was detached and `ConnectNamedPipe` has not re-listened yet.
+    Disconnected,
+}
+
 /// One pipe instance: a server end and (once connected) one client end.
 #[derive(Debug)]
 struct PipeInstance {
@@ -331,8 +350,8 @@ struct PipeInstance {
     to_server: PipeRing,
     /// Server → client bytes.
     to_client: PipeRing,
-    /// A client end is attached and has not disconnected.
-    connected: bool,
+    /// Connect state; see [`PipeState`].
+    state: PipeState,
     /// The server end was closed; clients see `ERROR_BROKEN_PIPE`.
     server_closed: bool,
     /// Message mode, from `PIPE_TYPE_MESSAGE`.
@@ -855,12 +874,14 @@ impl OsFloorState {
         self.pipe_handles.contains_key(&handle)
     }
 
-    /// First instance of `name` with no client attached.
+    /// First instance of `name` still listening for a client.
     fn free_instance(&self, name: &str) -> Option<u64> {
         self.pipes_by_name.get(name).and_then(|ids| {
-            ids.iter()
-                .copied()
-                .find(|id| self.pipes.get(id).is_some_and(|p| !p.connected))
+            ids.iter().copied().find(|id| {
+                self.pipes
+                    .get(id)
+                    .is_some_and(|p| p.state == PipeState::Listening)
+            })
         })
     }
 
@@ -1450,7 +1471,7 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
             name: name.clone(),
             to_server: PipeRing::new(capacity(in_buffer)),
             to_client: PipeRing::new(capacity(out_buffer)),
-            connected: false,
+            state: PipeState::Listening,
             server_closed: false,
             byte_mode,
             max_instances,
@@ -1482,17 +1503,24 @@ pub(crate) fn handle_connect_named_pipe(
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     }
-    let connected = ctx
+    let state = ctx
         .state
         .os_floor()
         .pipes
         .get(&record.instance)
-        .is_some_and(|pipe| pipe.connected);
-    if connected {
+        .map(|pipe| pipe.state);
+    if state == Some(PipeState::Connected) {
         // Already attached: Windows reports failure with ERROR_PIPE_CONNECTED,
         // which callers treat as success.
         ctx.state.set_last_error(ERROR_PIPE_CONNECTED);
         return ctx.finish(0);
+    }
+    if state == Some(PipeState::Disconnected) {
+        // A disconnected instance accepts no client; the connect is what puts
+        // it back into the listening state it left after DisconnectNamedPipe.
+        if let Some(pipe) = ctx.state.os_floor().pipes.get_mut(&record.instance) {
+            pipe.state = PipeState::Listening;
+        }
     }
     // Block until a client opens the name, then re-enter and observe it.
     park_for_retry()
@@ -1506,11 +1534,19 @@ pub(crate) fn handle_disconnect_named_pipe(
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    if record.end != PipeEnd::Server || !pipe.connected {
+    if record.end != PipeEnd::Server {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    }
+    if pipe.state == PipeState::Disconnected {
+        // Nothing left to disconnect: Windows fails the second call.
         ctx.state.set_last_error(ERROR_PIPE_NOT_CONNECTED);
         return ctx.finish(0);
     }
-    pipe.connected = false;
+    // A listening instance succeeds too — it has no client to drop, and the
+    // call still takes it out of the listening state, so a client cannot attach
+    // until ConnectNamedPipe re-listens.
+    pipe.state = PipeState::Disconnected;
     // Undelivered data belongs to the dropped connection.
     pipe.to_server = PipeRing::new(pipe.to_server.capacity);
     pipe.to_client = PipeRing::new(pipe.to_client.capacity);
@@ -1729,7 +1765,11 @@ fn peer_read_failure(end: PipeEnd, pipe: &PipeInstance) -> Option<u32> {
             ERROR_BROKEN_PIPE
         });
     }
-    if !pipe.connected {
+    if pipe.state == PipeState::Listening {
+        // STATUS_PIPE_LISTENING: the server end is waiting for a client.
+        return Some(ERROR_PIPE_LISTENING);
+    }
+    if pipe.state != PipeState::Connected {
         return Some(ERROR_PIPE_NOT_CONNECTED);
     }
     None
@@ -1744,7 +1784,11 @@ fn peer_write_failure(end: PipeEnd, pipe: &PipeInstance) -> Option<u32> {
             ERROR_NO_DATA
         });
     }
-    if !pipe.connected {
+    if pipe.state == PipeState::Listening {
+        // STATUS_PIPE_LISTENING: the server end is waiting for a client.
+        return Some(ERROR_PIPE_LISTENING);
+    }
+    if pipe.state != PipeState::Connected {
         return Some(ERROR_PIPE_NOT_CONNECTED);
     }
     None
@@ -1787,7 +1831,7 @@ fn open_pipe_client(state: &mut crate::WinApiState, raw_name: &str) -> Option<u6
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return None;
     };
-    pipe.connected = true;
+    pipe.state = PipeState::Connected;
     let read_mode_byte = pipe.byte_mode;
     os.pipe_handles.insert(
         handle,
@@ -1973,13 +2017,13 @@ pub(crate) fn handle_pipe_close(
     };
     match record.end {
         PipeEnd::Client => {
-            pipe.connected = false;
+            pipe.state = PipeState::Disconnected;
             pipe.to_server = PipeRing::new(pipe.to_server.capacity);
             pipe.to_client = PipeRing::new(pipe.to_client.capacity);
         }
         PipeEnd::Server => {
             pipe.server_closed = true;
-            pipe.connected = false;
+            pipe.state = PipeState::Disconnected;
             // The name frees the moment the server closes its last end.
             let name = pipe.name.clone();
             if let Some(ids) = os.pipes_by_name.get_mut(&name) {
@@ -2097,7 +2141,7 @@ fn close_client_end(state: &mut crate::WinApiState, handle: u64) {
         return;
     };
     if let Some(pipe) = os.pipes.get_mut(&record.instance) {
-        pipe.connected = false;
+        pipe.state = PipeState::Disconnected;
         pipe.to_server = PipeRing::new(pipe.to_server.capacity);
         pipe.to_client = PipeRing::new(pipe.to_client.capacity);
     }
@@ -3367,6 +3411,36 @@ mod tests {
     }
 
     // ── Pipes: lifecycle ────────────────────────────────────────────────────
+
+    #[test]
+    fn named_pipe_disconnect_of_a_listening_instance_succeeds_once() {
+        let mut h = Harness::new();
+        let server = h.create_server(0);
+
+        // No client ever attached, so there is nothing to drop — Windows still
+        // reports success and takes the instance out of the listening state.
+        h.set_regs(server, 0, 0, 0);
+        assert_eq!(h.call_ok(handle_disconnect_named_pipe), 1);
+        h.set_regs(server, 0, 0, 0);
+        assert_eq!(h.call_ok(handle_disconnect_named_pipe), 0);
+        assert_eq!(h.state.process.last_error, ERROR_PIPE_NOT_CONNECTED);
+
+        // A disconnected instance accepts nobody until ConnectNamedPipe
+        // re-listens, so the client open fails and the name is still taken.
+        assert_eq!(h.open_client(), INVALID_HANDLE_VALUE);
+        assert_eq!(h.state.process.last_error, ERROR_PIPE_BUSY);
+
+        h.set_regs(server, 0, 0, 0);
+        assert!(
+            h.call(handle_connect_named_pipe).is_err(),
+            "ConnectNamedPipe must re-listen and park"
+        );
+        let client = h.open_client();
+        assert!(client >= FIRST_OS_FLOOR_HANDLE, "client handle {client:#x}");
+        h.set_regs(server, 0, 0, 0);
+        assert_eq!(h.call_ok(handle_connect_named_pipe), 0);
+        assert_eq!(h.state.process.last_error, ERROR_PIPE_CONNECTED);
+    }
 
     #[test]
     fn named_pipe_connect_reports_an_attached_client_and_disconnect_breaks_both_ends() {
