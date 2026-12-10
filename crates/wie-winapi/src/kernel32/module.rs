@@ -99,8 +99,18 @@ pub(crate) fn resolve_loaded_module_handle(
         "gdi32.dll" => FAKE_GDI32_MODULE,
         "advapi32.dll" => FAKE_ADVAPI32_MODULE,
         "winmm.dll" => FAKE_WINMM_MODULE,
-        // Not pre-loaded: GetModuleHandle must return NULL (LoadLibrary is separate).
-        _ => 0,
+        _ => {
+            // A host-served DLL the guest has LOADED: it has no image, so it is
+            // not in `loaded_modules`, and the load count above is the only
+            // record that this process has the module. Not pre-loaded modules
+            // stay absent, because `GetModuleHandle` answers a module only
+            // after `LoadLibrary` put it there.
+            let handle = builtin_fake_handle_for_name(name).unwrap_or(0);
+            if handle == 0 || state.module_state.lifecycle.builtin_load_count(handle) == 0 {
+                return 0;
+            }
+            handle
+        }
     }
 }
 /// Fake module handles for `BuiltinOnly` host DLLs loaded via `LoadLibrary`.
@@ -279,15 +289,18 @@ pub(crate) fn resolve_or_load_dll(
     // 2. For host-pinned (`BuiltinOnly` / `BuiltinThenNative`) DLLs, check
     // fake/well-known modules before probing disk.
     if !policy.prefers_native() {
+        let builtin = builtin_fake_handle_for_name(name).unwrap_or(0);
         let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
             let h = resolve_loaded_module_handle(name, environment.image_base, state);
-            if h != 0 {
-                h
-            } else {
-                builtin_fake_handle_for_name(name).unwrap_or(0)
-            }
+            if h != 0 { h } else { builtin }
         });
         if fake_handle != 0 {
+            // A host-served builtin has no image, so `loaded_modules` cannot
+            // record that this process now holds it — the load count is that
+            // record, and `GetModuleHandle` reads it back.
+            if fake_handle == builtin {
+                state.module_state.lifecycle.note_builtin_load(builtin);
+            }
             return fake_handle;
         }
         if matches!(policy, crate::dispatch_table::DllLoadPolicy::BuiltinOnly) {
@@ -2505,6 +2518,84 @@ mod tests {
             "the four bytes after cbNeeded are the caller's, not ours"
         );
         assert_eq!(state.process.last_error, 122, "ERROR_INSUFFICIENT_BUFFER");
+    }
+
+    /// A host-served DLL the guest loaded by name is a module of the process:
+    /// `GetModuleHandle` answers the handle `LoadLibrary` handed out, and stops
+    /// answering it once `FreeLibrary` has given every reference back.
+    ///
+    /// This is how Chromium's GPU process reaches `dxgi.dll`: ANGLE loads it,
+    /// and `InitializeDirectComposition` (`ui/gl/direct_composition_support.cc`)
+    /// asks for it with `GetModuleHandle` and reads NULL as "this Windows
+    /// predates DXGI" — the skip costs the window its DirectComposition surface.
+    #[test]
+    fn get_module_handle_answers_a_builtin_the_guest_loaded() {
+        const NAME_VA: u64 = 0x1000;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let dxgi = super::builtin_fake_handle_for_name("dxgi.dll").expect("dxgi is host-served");
+        let name: Vec<u8> = "dxgi.dll"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .chain([0, 0])
+            .collect();
+        engine.mem_write(NAME_VA, &name).expect("write the name");
+
+        let mut get = |engine: &mut IcedCpu, state: &mut crate::WinApiState| {
+            engine.write_rcx(NAME_VA).ok();
+            crate::kernel32::handle_get_module_handle_w(&mut crate::HandlerContext::new(
+                engine,
+                test_environment(),
+                state,
+            ))
+            .expect("GetModuleHandleW")
+            .return_value
+        };
+
+        // Not loaded yet: NULL, because the module is not in the process.
+        assert_eq!(get(&mut engine, &mut state), 0);
+        assert_eq!(state.process.last_error, 126, "ERROR_MOD_NOT_FOUND");
+
+        // `LoadLibraryExW("dxgi.dll", NULL, 0)` — the path ANGLE takes.
+        let mut mains = Vec::new();
+        let loaded = super::resolve_or_load_dll(
+            "dxgi.dll",
+            &mut engine,
+            test_environment(),
+            &mut state,
+            &mut mains,
+        );
+        assert_eq!(loaded, dxgi);
+        assert_eq!(get(&mut engine, &mut state), dxgi);
+        assert_eq!(state.process.last_error, 0);
+
+        // A second load needs a second free: Windows counts references.
+        let loaded_again = super::resolve_or_load_dll(
+            "dxgi.dll",
+            &mut engine,
+            test_environment(),
+            &mut state,
+            &mut mains,
+        );
+        assert_eq!(loaded_again, dxgi);
+        let free = |state: &mut crate::WinApiState, engine: &mut IcedCpu| {
+            engine.write_rcx(dxgi).ok();
+            crate::dll_lifecycle::free_library(
+                &mut crate::HandlerContext::new(engine, test_environment(), state),
+                dxgi,
+            )
+            .expect("FreeLibrary")
+            .return_value
+        };
+        let mut engine2 = test_engine();
+        assert_eq!(free(&mut state, &mut engine2), 1);
+        assert_eq!(
+            get(&mut engine, &mut state),
+            dxgi,
+            "one reference is still outstanding"
+        );
+        assert_eq!(free(&mut state, &mut engine2), 1);
+        assert_eq!(get(&mut engine, &mut state), 0, "every reference is gone");
     }
 
     #[test]

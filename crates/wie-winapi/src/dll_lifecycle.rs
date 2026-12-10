@@ -90,6 +90,44 @@ pub struct DllLifecycle {
     next_token: u64,
     /// Threads whose `ExitProcess` was already sent through the routine.
     exit_requests: ahash::HashSet<u32>,
+    /// Outstanding `LoadLibrary` count of every host-served (`BuiltinOnly`) DLL
+    /// a guest loaded by name, keyed by the fake module handle the loader
+    /// answered.
+    ///
+    /// A builtin has no image to map, so it never becomes an entry in
+    /// `loaded_modules` — but `LoadLibrary` answered with a handle the guest
+    /// holds, and Windows resolves that handle back to a module. Chromium's GPU
+    /// process reaches `dxgi.dll` exactly this way: ANGLE loads it, then
+    /// `InitializeDirectComposition` asks for it with `GetModuleHandle` and
+    /// reads NULL as "this Windows predates DXGI", silently skipping
+    /// DirectComposition. The count is what tells the two apart, and it is keyed
+    /// by handle rather than by name because `FreeLibrary` is given the handle,
+    /// and because several names alias one handle (`kernelbase`/`kernel32`,
+    /// `d3dcompiler_33`/…/`_47`, `winspool.dll`/`winspool.drv`).
+    builtin_loads: ahash::HashMap<u64, u32>,
+}
+
+impl DllLifecycle {
+    /// Record one `LoadLibrary` of a host-served DLL whose handle is `handle`.
+    pub(crate) fn note_builtin_load(&mut self, handle: u64) {
+        *self.builtin_loads.entry(handle).or_default() += 1;
+    }
+
+    /// Record one `FreeLibrary` of a host-served DLL.
+    pub(crate) fn drop_builtin_load(&mut self, handle: u64) {
+        let Some(count) = self.builtin_loads.get_mut(&handle) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.builtin_loads.remove(&handle);
+        }
+    }
+
+    /// How many `LoadLibrary` calls this process still owes `handle`.
+    pub(crate) fn builtin_load_count(&self, handle: u64) -> u32 {
+        self.builtin_loads.get(&handle).copied().unwrap_or(0)
+    }
 }
 
 /// A `LoadLibrary` between its first attach call and its last.
@@ -436,6 +474,10 @@ pub(crate) fn free_library(
     value: u64,
 ) -> Result<WinApiHandlerResult> {
     let Some(name) = key_of_handle(ctx.state, value) else {
+        // A host-served builtin is not in `loaded_modules`, so its handle is no
+        // key here; its load count is still `FreeLibrary`'s to drop, or a module
+        // the guest freed would keep answering `GetModuleHandle`.
+        ctx.state.module_state.lifecycle.drop_builtin_load(value);
         return ctx.finish(1);
     };
     acquire_loader_lock(ctx)?;
@@ -452,7 +494,10 @@ pub(crate) fn free_library_and_exit_thread(
     acquire_loader_lock(ctx)?;
     let mut calls = match key_of_handle(ctx.state, value) {
         Some(name) => release_module(ctx, &name)?,
-        None => Vec::new(),
+        None => {
+            ctx.state.module_state.lifecycle.drop_builtin_load(value);
+            Vec::new()
+        }
     };
     calls.push(leave_loader_lock_call(ctx.engine, ctx.state)?);
     calls.push(Call::new(
