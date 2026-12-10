@@ -83,6 +83,15 @@ pub struct Unit {
     pub code: Vec<u32>,
     /// Guest address and cache word offset of every instruction.
     pub entries: Vec<(u64, usize)>,
+    /// The guest bytes the instructions were decoded from, `[first, end)`.
+    ///
+    /// Not the entries widened: an instruction's bytes begin at its address and
+    /// run past it, so a unit whose last instruction sits at the end of a page
+    /// was also compiled from the page after it. That page has to be treated as
+    /// code — write-protected while these words are live, and dropped with them
+    /// when a store to it is what changed — so the range that says what this
+    /// unit is made of is the bytes, not the addresses the host jumps to.
+    pub span: (u64, u64),
     /// `(target_guest_ip, cache word)` for every direct branch this unit
     /// compiled into a translation that already existed: the word holds the
     /// branch itself, so the engine can point it somewhere else when those
@@ -892,6 +901,10 @@ fn emit_unit(
         ip: spec.entry,
     };
     let mut bodies: AHashMap<u64, usize> = AHashMap::with_capacity(insns.len());
+    // The bytes of the instructions emitted so far: wider than `bodies`' keys,
+    // because an address's instruction runs past it, and a fused pair emits one
+    // branch from two instructions' bytes.
+    let mut span = (spec.entry, spec.entry);
     // The entry is the word the host jumps to, so its block is emitted first and
     // the rest follow in address order: a unit that runs out of its word budget
     // leaves later blocks to lookups, never the one it was asked to translate.
@@ -936,6 +949,7 @@ fn emit_unit(
             break;
         }
         bodies.insert(ip, e.code.len());
+        span = (span.0.min(ip), span.1.max(instr.next_ip()));
         // Peephole: fuse `cmp r, 0` / `test r, r` / `test r, #(1<<k)` + `je`/`jne`
         // into a single `cbz`/`cbnz`/`tbz`/`tbnz` when all flags are dead after `jcc`.
         if !force_shadow
@@ -947,6 +961,7 @@ fn emit_unit(
         {
             ordered.next();
             let jcc = &insns[next_idx].1;
+            span.1 = span.1.max(jcc.next_ip());
             e.branch(fused, jcc.near_branch_target());
             let next = jcc.next_ip();
             if ordered
@@ -1124,6 +1139,7 @@ fn emit_unit(
     Ok((
         Unit {
             entries,
+            span,
             code: e.code,
             cross_sites,
             patch_sites,
@@ -1406,6 +1422,29 @@ mod tests {
         code.push(0xc3);
         let unit = translate(&code, 0, 0x800, 0, 0, 0, &|_| None).expect("translates");
         assert!(unit.entries.iter().any(|&(ip, _)| ip == 0x800));
+    }
+
+    /// A unit's span is the bytes its instructions were decoded from, not the
+    /// addresses it holds: an instruction at the very end of a page is compiled
+    /// from bytes on the next one, and a patch to those bytes reaches the same
+    /// words. `entries` cannot say that — the instruction's address is on the
+    /// first page, so the page the words came from has no entry at all.
+    #[test]
+    fn a_straddling_instruction_widens_the_span_past_the_entries() {
+        const PAGE: u64 = 0x1000;
+        // `mov eax, 0` at `0xffe`: its last byte is the first of the next page,
+        // and the instruction after it is translated already, so this unit ends
+        // with the straddle.
+        let mut code = vec![0xcc_u8; 0x1010];
+        code[0xffe..0x1003].copy_from_slice(&[0xb8, 0, 0, 0, 0]);
+        let unit = translate(&code, 0, 0xffe, 0, 0, 0, &|ip| (ip == 0x1003).then_some(0))
+            .expect("translates");
+        assert_eq!(unit.entries.len(), 1, "the straddle is the whole unit");
+        assert_eq!(unit.span, (0xffe, 0x1003));
+        assert!(
+            unit.span.1 > PAGE && unit.entries.iter().all(|&(ip, _)| ip < PAGE),
+            "the unit read bytes on a page no entry of it names"
+        );
     }
 
     #[test]

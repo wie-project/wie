@@ -23,12 +23,13 @@
 //! and stops with [`crate::a64::EXIT_LOOKUP`]. Re-entering the target costs one
 //! extra branch, and the caller keeps working.
 
-use std::collections::BTreeSet;
-
 use ahash::AHashMap;
 use smallvec::{SmallVec, smallvec};
 
 use crate::a64::{Unit, branch_word, lookup_trampoline};
+
+/// The guest page an address is on.
+const PAGE: u64 = 0x1000;
 
 /// Words in one cache segment, at most: the cache is recycled this much at a
 /// time, so the cost of an overflow is one segment's translations, not all of
@@ -68,6 +69,22 @@ impl Write {
 /// bytes the guest has since replaced.
 struct Placed {
     ips: Vec<u64>,
+    /// The guest bytes it was translated from, `[first, end)` — wider than
+    /// `ips`, because an instruction's bytes run past its address.
+    span: (u64, u64),
+}
+
+/// The pages `[first, end)` touches, as page-aligned addresses.
+fn page_span(first: u64, end: u64) -> impl Iterator<Item = u64> {
+    let first = first / PAGE;
+    let last = end.saturating_sub(1) / PAGE;
+    (first..=last).map(|page| page * PAGE)
+}
+
+/// Whether a unit's bytes `[from, to)` and a range `[start, end)` share a byte.
+/// Both half-open, and a unit that only *abuts* the range does not overlap it.
+fn overlaps(span: (u64, u64), start: u64, end: u64) -> bool {
+    span.0 < end && start < span.1
 }
 
 /// A target whose words have gone while units still branch into them.
@@ -82,11 +99,20 @@ struct Tramp {
 pub(super) struct CodeMap {
     /// Guest address → `(first word of its translation, instructions)`.
     translated: AHashMap<u64, (usize, usize)>,
-    /// The same guest addresses, sorted, so a range drop is a tree range
-    /// instead of one pass over every translation the cache holds.
-    ips: BTreeSet<u64>,
-    /// The units the cache holds, by id, each with every address it translated:
-    /// what makes a drop take a unit whole.
+    /// Guest page → the ids of the units whose span touches it: what makes a
+    /// range drop take every unit that translated a byte of it.
+    ///
+    /// Keyed by page rather than by entry address, because a unit is reachable
+    /// from every page its bytes cover and not only from the page it was
+    /// entered on. A block that starts near the end of one page and continues
+    /// into the next translated the bytes of both, and a patch to either has to
+    /// drop it; the entry alone says only where it starts. Each page lists the
+    /// units whose bytes are on it, so a drop visits the units of the pages its
+    /// range names instead of every unit the cache holds.
+    pages: AHashMap<u64, SmallVec<[u64; 4]>>,
+    /// The units the cache holds, by id, each with every address it translated
+    /// and the bytes those translations were read from: what makes a drop take
+    /// a unit whole.
     placed: AHashMap<u64, Placed>,
     /// Guest address → the id of the placement that owns it now. A later
     /// placement of one address owns it, so the unit that translated it first
@@ -146,7 +172,7 @@ impl CodeMap {
     fn with_parts(segment_words: usize, segments: usize, tramp: usize) -> Self {
         Self {
             translated: AHashMap::new(),
-            ips: BTreeSet::new(),
+            pages: AHashMap::new(),
             placed: AHashMap::new(),
             owner: AHashMap::new(),
             next_unit: 0,
@@ -222,6 +248,7 @@ impl CodeMap {
     /// was waiting for one of its addresses.
     pub(super) fn place(&mut self, at: usize, unit: Unit) -> Vec<Write> {
         let len = unit.entries.len();
+        let span = unit.span;
         let seg = (at / self.segment_words).min(self.segment_units.len() - 1);
         let id = self.next_unit;
         self.next_unit = self.next_unit.saturating_add(1);
@@ -241,7 +268,6 @@ impl CodeMap {
         let mut unit_ips: Vec<u64> = Vec::with_capacity(len);
         for (ip, word) in unit.entries {
             self.translated.insert(ip, (word, len));
-            self.ips.insert(ip);
             self.owner.insert(ip, id);
             unit_ips.push(ip);
             unit_origins.push((word, ip));
@@ -278,13 +304,22 @@ impl CodeMap {
                 seg_origins.push((word, ip));
             }
         }
-        self.placed.insert(id, Placed { ips: unit_ips });
+        self.placed.insert(
+            id,
+            Placed {
+                ips: unit_ips,
+                span,
+            },
+        );
         self.segment_units[seg].push(id);
+        for page in page_span(span.0, span.1) {
+            self.pages.entry(page).or_default().push(id);
+        }
         writes
     }
 
-    /// Take every unit holding a guest address in `[addr, end)` out of the maps,
-    /// pointing every surviving branch into them at a trampoline.
+    /// Take every unit that translated one of the bytes of `[addr, end)` out of
+    /// the maps, pointing every surviving branch into them at a trampoline.
     ///
     /// `None` when the trampoline region is full: the engine falls back to
     /// [`Self::evict`], which cannot be wrong, only expensive.
@@ -297,30 +332,57 @@ impl CodeMap {
         Some((dropped, writes))
     }
 
-    /// Take every unit that translated a guest address in `[start, end)` out of
-    /// the maps, and return the addresses whose translation went.
+    /// Take every unit that translated one of the bytes of `[start, end)` out
+    /// of the maps, and return the addresses whose translation went.
     ///
-    /// The units go whole. A unit is keyed by the address it was entered at but
-    /// holds the words of its entire body, so dropping only the addresses the
-    /// range names leaves the rest of that body reachable at its other entries —
-    /// and that is exactly a pre-patch instruction the guest can still execute.
-    /// V8 rewrites a function's bytes, flushes the range of the new bytes, and
-    /// every address outside the flush but inside a unit it shared keeps running
-    /// the old ones.
+    /// Overlap, not the address in the range: a unit is keyed by the address it
+    /// was entered at but holds the words of its entire body, and its body was
+    /// read from bytes that begin before its entries and end after them. So a
+    /// unit that starts on an earlier page and continues into `[start, end)`
+    /// goes too — otherwise the addresses outside the range keep running the
+    /// words compiled from bytes the guest has replaced. V8 rewrites a
+    /// function's bytes, flushes the range of the new bytes, and every address
+    /// outside the flush but inside a unit it shared keeps running the old ones.
     ///
-    /// The words stay in the cache, and so do their `origins` entries: only
+    /// The units go whole, and the words stay in the cache: only
     /// [`Self::recycle_segment`] and [`Self::evict`] hand words back, so until
     /// then a fault in a word of a dropped unit must still name the guest
-    /// instruction it formed.
+    /// instruction it formed — which is why the `origins` entries stay too.
     pub(super) fn drop_translations(&mut self, start: u64, end: u64) -> Vec<u64> {
-        // The sorted index is the whole point: the addresses in the range are
-        // found in `log n` and only the units that own them are visited, where
-        // filtering the map's keys walked every translation on every flush.
-        let units: BTreeSet<u64> = self
-            .ips
-            .range(start..end)
-            .filter_map(|ip| self.owner.get(ip).copied())
-            .collect();
+        if start >= end {
+            return Vec::new();
+        }
+        let mut units: SmallVec<[u64; 8]> = SmallVec::new();
+        let first = start / PAGE;
+        let last = end.saturating_sub(1) / PAGE;
+        // Two ways to find what overlaps, and the cheaper one wins: the units of
+        // the pages the range names, or a pass over every unit the cache holds.
+        // A `FlushInstructionCache(0, 0)`-shaped range names more pages than any
+        // cache has units.
+        if last.saturating_sub(first) >= self.placed.len() as u64 {
+            units.extend(
+                self.placed
+                    .iter()
+                    .filter(|(_, placed)| overlaps(placed.span, start, end))
+                    .map(|(&id, _)| id),
+            );
+        } else {
+            for page in page_span(start, end) {
+                let Some(ids) = self.pages.get(&page) else {
+                    continue;
+                };
+                // A page's list is a superset: a unit registered on it may have
+                // no bytes inside the range at all, and dropping it would be a
+                // re-translation nobody asked for.
+                units.extend(ids.iter().copied().filter(|id| {
+                    self.placed
+                        .get(id)
+                        .is_some_and(|placed| overlaps(placed.span, start, end))
+                }));
+            }
+        }
+        units.sort_unstable();
+        units.dedup();
         let mut dropped = Vec::new();
         for id in units {
             dropped.extend(self.drop_unit(id));
@@ -329,7 +391,8 @@ impl CodeMap {
         dropped
     }
 
-    /// Take every address the placement `id` still owns out of the maps.
+    /// Take every address the placement `id` still owns out of the maps, and the
+    /// placement out of the page index with them.
     ///
     /// An address a later placement owns is left to it: the unit whose words
     /// went may not take down the translation that replaced it.
@@ -337,6 +400,18 @@ impl CodeMap {
         let Some(placed) = self.placed.remove(&id) else {
             return Vec::new();
         };
+        for page in page_span(placed.span.0, placed.span.1) {
+            let empty = match self.pages.get_mut(&page) {
+                Some(ids) => {
+                    ids.retain(|&mut unit| unit != id);
+                    ids.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                self.pages.remove(&page);
+            }
+        }
         let mut dropped = Vec::with_capacity(placed.ips.len());
         for ip in placed.ips {
             if self.owner.get(&ip) != Some(&id) {
@@ -344,7 +419,6 @@ impl CodeMap {
             }
             self.owner.remove(&ip);
             self.translated.remove(&ip);
-            self.ips.remove(&ip);
             dropped.push(ip);
         }
         dropped
@@ -396,7 +470,7 @@ impl CodeMap {
     /// Drop every translation and rewind the cache.
     pub(super) fn evict(&mut self) {
         self.translated.clear();
-        self.ips.clear();
+        self.pages.clear();
         self.placed.clear();
         self.owner.clear();
         self.next_unit = 0;
@@ -458,8 +532,8 @@ impl CodeMap {
     }
 }
 
-/// Drop every translation whose guest address is in `[start, end)` and return
-/// those addresses, so the caller can clear their lookup slots.
+/// A range drop returns the addresses whose translation went, so the caller can
+/// clear their lookup slots.
 ///
 /// The words the translations occupy stay in the cache (they are named by
 /// `origins` and by the shadow stack, and the code cache only ever grows until
@@ -477,18 +551,33 @@ mod tests {
 
     /// A unit of `words` words holding `entries`, branching straight into
     /// `sites`, with a lookup stub waiting for `stubs`.
+    ///
+    /// Its span is its entries widened by a byte each, which is the shape of a
+    /// unit whose instructions are one byte long; [`spanning`] says otherwise.
     fn unit(
         words: usize,
         entries: &[(u64, usize)],
         sites: &[(u64, usize)],
         stubs: &[(u64, usize)],
     ) -> Unit {
+        let span = match (entries.first(), entries.last()) {
+            (Some(&(first, _)), Some(&(last, _))) => (first, last + 1),
+            _ => (0, 0),
+        };
         Unit {
             code: vec![0; words],
             entries: entries.to_vec(),
+            span,
             cross_sites: sites.iter().copied().collect(),
             patch_sites: stubs.iter().copied().collect(),
         }
+    }
+
+    /// The same unit, translated from a different span of guest bytes: what an
+    /// instruction longer than a byte, or one that straddles a page, looks like.
+    fn spanning(mut unit: Unit, span: (u64, u64)) -> Unit {
+        unit.span = span;
+        unit
     }
 
     /// A cache with one translation in each segment, and a caller in the
@@ -537,10 +626,18 @@ mod tests {
         assert_eq!(map.resident(), 2);
         assert_eq!(map.word_of(0x1000), Some(0));
         assert_eq!(map.word_of(0x2000), Some(12));
-        // The range index is a mirror of the map, not a hint: a stale address
-        // left in it would make a later drop remove nothing and report a
-        // translation that is gone.
-        assert_eq!(map.ips.iter().copied().collect::<Vec<u64>>(), [0x1000, 0x2000]);
+        // The page index is a mirror of the map, not a hint: a stale unit left
+        // in it would make a later drop drop a translation that is already gone.
+        assert_eq!(
+            map.pages[&0x1000].as_slice(),
+            [0],
+            "the two units the range named left the page, the survivor stayed"
+        );
+        assert_eq!(
+            map.pages[&0x2000].as_slice(),
+            [3],
+            "the other page is its own"
+        );
         // The words themselves stay in the cache, so their `origins` entries
         // are the only route back from a fault address: a fault in a dropped
         // unit's words must still name the instruction that formed them, or it
@@ -586,6 +683,70 @@ mod tests {
         assert_eq!(map.origin(3), Some(0x1003));
     }
 
+    /// A unit that starts near the end of one page and continues onto the next
+    /// is dropped by a change to either page.
+    ///
+    /// Its entry is on the first page, so an index of entry addresses finds
+    /// nothing on the second — and the words compiled from the second page's
+    /// bytes stay reachable at the entry, running bytes the guest has replaced.
+    #[test]
+    fn a_range_drop_takes_a_unit_that_spans_into_it() {
+        let mut map = cache(8, 2);
+        // One entry, at `0x1ff8`, whose instruction runs into page `0x2000`.
+        map.place(
+            0,
+            spanning(unit(4, &[(0x1ff8, 0)], &[], &[]), (0x1ff8, 0x2003)),
+        );
+        // A neighbour wholly on the second page, and one on the first.
+        map.place(4, unit(4, &[(0x2010, 4)], &[], &[]));
+        map.place(8, unit(4, &[(0x1000, 8)], &[], &[]));
+
+        let (dropped, _) = map
+            .drop_range(0x2001, 0x2002)
+            .expect("nothing branches into the range");
+        assert_eq!(
+            dropped,
+            [0x1ff8],
+            "the straddling unit goes, though no entry of it was in the range"
+        );
+        assert_eq!(
+            map.word_of(0x2010),
+            Some(4),
+            "the page's other unit does not overlap the range"
+        );
+        assert_eq!(
+            map.word_of(0x1000),
+            Some(8),
+            "the earlier page is untouched"
+        );
+        assert_eq!(
+            map.pages[&0x1000].as_slice(),
+            [2],
+            "the span left the first page"
+        );
+        assert_eq!(map.pages[&0x2000].as_slice(), [1], "and the second");
+    }
+
+    /// Every page a unit spans reaches it, not just the first and the last: a
+    /// unit long enough to cover three pages is one drop away from the middle.
+    #[test]
+    fn a_unit_is_reachable_from_every_page_it_spans() {
+        let mut map = cache(8, 2);
+        map.place(
+            0,
+            spanning(unit(4, &[(0x1ff0, 0)], &[], &[]), (0x1ff0, 0x3010)),
+        );
+        assert_eq!(map.pages[&0x1000].as_slice(), [0]);
+        assert_eq!(map.pages[&0x2000].as_slice(), [0]);
+        assert_eq!(map.pages[&0x3000].as_slice(), [0]);
+
+        let (dropped, _) = map
+            .drop_range(0x2800, 0x2801)
+            .expect("nothing branches into the range");
+        assert_eq!(dropped, [0x1ff0], "the middle page reaches the unit");
+        assert!(map.pages.is_empty(), "and all three pages forget it");
+    }
+
     /// Dropping an address and translating it again elsewhere must not let the
     /// old segment's recycle take the new translation with it: the words being
     /// reused are the old ones, not the ones the new placement named.
@@ -613,7 +774,7 @@ mod tests {
         assert_eq!(map.resident(), 1);
     }
 
-    /// The sorted index must mirror the map through a drop that names nothing, a
+    /// The page index must mirror the map through a drop that names nothing, a
     /// drop that names everything, and a re-translation of a dropped address.
     /// `evict` and `recycle` shift the same containers, so a divergence here is
     /// a translation that survives a flush — or a live one the index forgets,
@@ -625,19 +786,27 @@ mod tests {
         for (index, ip) in [0x1000, 0x1010, 0x1020, 0x2000].into_iter().enumerate() {
             map.place(index * 4, unit(4, &[(ip, index * 4)], &[], &[]));
         }
-        assert_eq!(map.ips.len(), map.translated.len());
+        assert_eq!(map.pages[&0x1000].len(), 3);
+        assert_eq!(map.pages[&0x2000].len(), 1);
 
         // A drop that names nothing changes nothing.
         let none = map.drop_translations(0x5000, 0x6000);
         assert!(none.is_empty());
-        assert_eq!(map.ips.len(), map.translated.len());
+        assert_eq!(map.pages[&0x1000].len(), 3);
 
-        // Re-translating a dropped address puts it back in both, at its new word.
+        // Re-translating a dropped address puts it back in both, and the index
+        // names the placement that owns it now.
         map.drop_translations(0x1000, 0x1010);
+        assert_eq!(
+            map.pages[&0x1000].as_slice(),
+            [1, 2],
+            "id 0 went with the drop"
+        );
         map.place(16, unit(4, &[(0x1000, 16)], &[], &[]));
         assert_eq!(
-            map.ips.iter().copied().collect::<Vec<u64>>(),
-            [0x1000, 0x1010, 0x1020, 0x2000]
+            map.pages[&0x1000].as_slice(),
+            [1, 2, 4],
+            "a fresh id, at the new word"
         );
         assert_eq!(map.translated.len(), 4);
 
@@ -647,7 +816,7 @@ mod tests {
         let all = map.drop_translations(0, u64::MAX);
         assert_eq!(all.len(), 4);
         assert!(map.translated.is_empty());
-        assert!(map.ips.is_empty());
+        assert!(map.pages.is_empty());
         assert!(map.owner.is_empty());
         assert!(map.placed.is_empty());
         assert_eq!(
