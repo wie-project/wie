@@ -10,10 +10,10 @@ use crate::user32::{
     COLOR_BACKGROUND, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_CAPTIONTEXT,
     COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_INACTIVEBORDER,
     COLOR_INACTIVECAPTION, COLOR_INFOBK, COLOR_MENUTEXT, COLOR_SCROLLBAR, COLOR_WINDOW,
-    COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, Context, FAKE_DESKTOP_WINDOW_HANDLE, FAKE_PROCESS_ID,
-    FAKE_SYSTEM_COLOR_BRUSH_BASE, FAKE_THREAD_ID, FAKE_WINDOW_HANDLE, HandlerContext, Result,
-    WinApiHandlerResult, WinApiState, WindowPlacement, is_known_window, low_i32, read_u32,
-    window_client_size, with_typed_read, with_typed_write, write_guest_u32,
+    COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, Context, FAKE_DESKTOP_WINDOW_HANDLE,
+    FAKE_SYSTEM_COLOR_BRUSH_BASE, FAKE_WINDOW_HANDLE, HandlerContext, Result, WinApiHandlerResult,
+    WinApiState, WindowPlacement, is_known_window, low_i32, read_u32, window_client_size,
+    with_typed_read, with_typed_write, write_guest_u32,
 };
 use crate::win64_args::{ArgReg, arg, read_arg};
 
@@ -53,32 +53,34 @@ pub fn handle_screen_to_client(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 
     let point_va = read_arg(engine, ArgReg::Rdx, "ScreenToClient")?;
 
-    let success = window_handle == FAKE_WINDOW_HANDLE && point_va != 0;
-
-    if success {
-        let (x, y) =
-            with_typed_read::<WinPoint, _, _>(engine, point_va, |point| Ok((point.x, point.y)))
-                .context("failed to read POINT for ScreenToClient")?;
-
-        let client_x = x
-            .checked_sub(state.window_state().window_x)
-            .context("ScreenToClient x coordinate overflow")?;
-
-        let client_y = y
-            .checked_sub(state.window_state().window_y)
-            .context("ScreenToClient y coordinate overflow")?;
-
-        with_typed_write::<WinPoint, _, _>(engine, point_va, |point| {
-            point.x = client_x;
-            point.y = client_y;
-            Ok(())
-        })
-        .context("failed to write POINT for ScreenToClient")?;
+    if point_va == 0 {
+        return ctx.finish(0);
     }
 
-    let return_value = u64::from(success);
+    let Some((origin_x, origin_y)) = window_screen_origin(state, window_handle) else {
+        return ctx.finish(0);
+    };
 
-    ctx.finish(return_value)
+    let (x, y) =
+        with_typed_read::<WinPoint, _, _>(engine, point_va, |point| Ok((point.x, point.y)))
+            .context("failed to read POINT for ScreenToClient")?;
+
+    let client_x = x
+        .checked_sub(origin_x)
+        .context("ScreenToClient x coordinate overflow")?;
+
+    let client_y = y
+        .checked_sub(origin_y)
+        .context("ScreenToClient y coordinate overflow")?;
+
+    with_typed_write::<WinPoint, _, _>(engine, point_va, |point| {
+        point.x = client_x;
+        point.y = client_y;
+        Ok(())
+    })
+    .context("failed to write POINT for ScreenToClient")?;
+
+    ctx.finish(1)
 }
 /// Handles `USER32.dll!ClientToScreen`.
 pub fn handle_client_to_screen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -88,32 +90,71 @@ pub fn handle_client_to_screen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 
     let point_va = read_arg(engine, ArgReg::Rdx, "ClientToScreen")?;
 
-    let success = window_handle == FAKE_WINDOW_HANDLE && point_va != 0;
-
-    if success {
-        let (x, y) =
-            with_typed_read::<WinPoint, _, _>(engine, point_va, |point| Ok((point.x, point.y)))
-                .context("failed to read POINT for ClientToScreen")?;
-
-        let screen_x = x
-            .checked_add(state.window_state().window_x)
-            .context("ClientToScreen x coordinate overflow")?;
-
-        let screen_y = y
-            .checked_add(state.window_state().window_y)
-            .context("ClientToScreen y coordinate overflow")?;
-
-        with_typed_write::<WinPoint, _, _>(engine, point_va, |point| {
-            point.x = screen_x;
-            point.y = screen_y;
-            Ok(())
-        })
-        .context("failed to write POINT for ClientToScreen")?;
+    if point_va == 0 {
+        return ctx.finish(0);
     }
 
-    let return_value = u64::from(success);
+    let Some((origin_x, origin_y)) = window_screen_origin(state, window_handle) else {
+        return ctx.finish(0);
+    };
 
-    ctx.finish(return_value)
+    let (x, y) =
+        with_typed_read::<WinPoint, _, _>(engine, point_va, |point| Ok((point.x, point.y)))
+            .context("failed to read POINT for ClientToScreen")?;
+
+    let screen_x = x
+        .checked_add(origin_x)
+        .context("ClientToScreen x coordinate overflow")?;
+
+    let screen_y = y
+        .checked_add(origin_y)
+        .context("ClientToScreen y coordinate overflow")?;
+
+    with_typed_write::<WinPoint, _, _>(engine, point_va, |point| {
+        point.x = screen_x;
+        point.y = screen_y;
+        Ok(())
+    })
+    .context("failed to write POINT for ClientToScreen")?;
+
+    ctx.finish(1)
+}
+
+/// The screen-space origin of `window_handle`'s client area, or `None` when
+/// the handle names no window.
+///
+/// `WindowRecord::x`/`y` are parent-relative, so a window's screen origin is
+/// the sum of those offsets up the `parent_handle` chain. `FAKE_WINDOW_HANDLE`
+/// has no record: the host window's own placement is its origin.
+fn window_screen_origin(state: &mut WinApiState, window_handle: u64) -> Option<(i32, i32)> {
+    if window_handle == FAKE_WINDOW_HANDLE {
+        let window_state = state.window_state();
+        return Some((window_state.window_x, window_state.window_y));
+    }
+
+    let (own_x, own_y, mut parent) = {
+        let window = find_window(state, window_handle)?;
+        (window.x, window.y, window.parent_handle)
+    };
+
+    let (mut origin_x, mut origin_y) = (own_x, own_y);
+
+    // Bounded so a corrupt parent chain cannot spin; real nesting is a
+    // shallow tree, and `0`/self terminates the walk legitimately.
+    for _ in 0..64 {
+        let parent_handle = parent.as_u64();
+        if parent_handle == 0 || parent_handle == window_handle {
+            break;
+        }
+        let Some(ancestor) = find_window(state, parent_handle) else {
+            break;
+        };
+        origin_x = origin_x.saturating_add(ancestor.x);
+        origin_y = origin_y.saturating_add(ancestor.y);
+        parent = ancestor.parent_handle;
+    }
+
+    Some((origin_x, origin_y))
 }
 /// Handles `USER32.dll!GetDesktopWindow`.
 pub fn handle_get_desktop_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -240,20 +281,40 @@ pub fn handle_get_window_thread_process_id(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
     let window_handle = read_arg(engine, ArgReg::Rcx, "GetWindowThreadProcessId")?;
 
     let process_id_va = read_arg(engine, ArgReg::Rdx, "GetWindowThreadProcessId")?;
 
     let valid_window =
-        window_handle == FAKE_WINDOW_HANDLE || window_handle == FAKE_DESKTOP_WINDOW_HANDLE;
+        is_known_window(state, window_handle) || window_handle == FAKE_DESKTOP_WINDOW_HANDLE;
 
-    if valid_window && process_id_va != 0 {
-        write_guest_u32(engine, process_id_va, FAKE_PROCESS_ID)?;
+    if !valid_window {
+        return ctx.finish(0);
     }
 
-    let return_value = if valid_window { FAKE_THREAD_ID } else { 0 };
+    // One guest process: the PID is the same one `KERNEL32!GetCurrentProcessId`
+    // reports, so a guest that asserts `pid == GetCurrentProcessId()` holds.
+    if process_id_va != 0 {
+        let process_id =
+            u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID & 0xffff_ffff).unwrap_or(0);
 
-    ctx.finish(return_value)
+        write_guest_u32(engine, process_id_va, process_id)?;
+    }
+
+    // The owning thread created the window, so it is the queue that receives
+    // its messages. A handle with no record (the fake window and the desktop)
+    // belongs to the only running thread.
+    let owner_tid = find_window(state, window_handle)
+        .map(|window| window.owner_tid)
+        .filter(|owner_tid| *owner_tid != 0);
+
+    let thread_id = match owner_tid {
+        Some(owner_tid) => u64::from(owner_tid),
+        None => u64::from(state.kernel.threads.current_tid()),
+    };
+
+    ctx.finish(thread_id)
 }
 /// Handles `USER32.dll!GetDlgCtrlID`.
 pub fn handle_get_dlg_ctrl_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -644,8 +705,10 @@ pub fn handle_set_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        COLOR_INFOBK, FAKE_WINDOW_HANDLE, find_window_mut, handle_adjust_window_rect,
-        handle_get_client_rect, sys_color, window_client_size,
+        COLOR_INFOBK, FAKE_DESKTOP_WINDOW_HANDLE, FAKE_WINDOW_HANDLE, find_window_mut,
+        handle_adjust_window_rect, handle_client_to_screen, handle_get_client_rect,
+        handle_get_window_thread_process_id, handle_screen_to_client, sys_color,
+        window_client_size,
     };
 
     use crate::user32::read_i32;
@@ -664,6 +727,10 @@ mod tests {
     const STACK_TOP: u64 = 0x100_FF00;
     /// A writable buffer address inside the mapped test memory (RECT writes).
     const RECT_BUF: u64 = 0x3000;
+    /// The `GetWindowThreadProcessId` out-pointer (one `DWORD`).
+    const PID_BUF: u64 = 0x3010;
+    /// The `ScreenToClient`/`ClientToScreen` POINT (8 bytes).
+    const POINT_BUF: u64 = 0x3020;
     /// Built-in EDIT control class (resolves to `ControlClassKind::Edit`).
     const EDIT_CLASS: &str = "Edit";
 
@@ -786,23 +853,43 @@ mod tests {
 
     /// Seed `SetWindowPos`'s register + stack args (rcx=hwnd, rdx=insertAfter,
     /// r8=X, r9=Y, then cx/cy/uFlags in the first three stack slots).
-    fn write_set_window_pos_args(cpu: &mut IcedCpu, hwnd: u64, insert_after: u64, flags: u32) {
+    fn write_set_window_pos_rect(
+        cpu: &mut IcedCpu,
+        hwnd: u64,
+        insert_after: u64,
+        rect: (u64, u64, u64, u64),
+        flags: u32,
+    ) {
+        let (x, y, cx, cy) = rect;
         cpu.write_rcx(hwnd).ok();
         cpu.write_rdx(insert_after).ok();
-        cpu.write_r8(0).ok();
-        cpu.write_r9(0).ok();
+        cpu.write_r8(x).ok();
+        cpu.write_r9(y).ok();
         cpu.write_rsp(STACK_TOP).ok();
-        for (offset, value) in [
-            (0x28, 200_u64), // cx
-            (0x30, 100_u64), // cy
-            (0x38, u64::from(flags)),
-        ] {
+        for (offset, value) in [(0x28, cx), (0x30, cy), (0x38, u64::from(flags))] {
             cpu.mem_write(STACK_TOP + offset, &value.to_le_bytes())
                 .expect("write SetWindowPos stack arg");
         }
     }
 
-    /// Drive `SetWindowPos` end to end and return its return value.
+    /// Drive `SetWindowPos` end to end with an explicit rect and return its
+    /// return value.
+    fn run_set_window_pos_at(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        hwnd: u64,
+        insert_after: u64,
+        rect: (u64, u64, u64, u64),
+        flags: u32,
+    ) -> u64 {
+        write_set_window_pos_rect(engine, hwnd, insert_after, rect, flags);
+        handle_set_window_pos(&mut HandlerContext::new(engine, test_environment(), state))
+            .expect("SetWindowPos handler")
+            .return_value
+    }
+
+    /// Drive `SetWindowPos` end to end and return its return value (the z-order
+    /// tests' fixed 0, 0, 200, 100 rect).
     fn run_set_window_pos(
         engine: &mut IcedCpu,
         state: &mut WinApiState,
@@ -810,10 +897,7 @@ mod tests {
         insert_after: u64,
         flags: u32,
     ) -> u64 {
-        write_set_window_pos_args(engine, hwnd, insert_after, flags);
-        handle_set_window_pos(&mut HandlerContext::new(engine, test_environment(), state))
-            .expect("SetWindowPos handler")
-            .return_value
+        run_set_window_pos_at(engine, state, hwnd, insert_after, (0, 0, 200, 100), flags)
     }
 
     /// The current guest z-order (back-to-front) as raw u64s.
@@ -1257,5 +1341,519 @@ mod tests {
             vec![third, first, second],
             "HWND_NOTOPMOST reads as bottom"
         );
+    }
+
+    /// `SetWindowPos` applies the geometry part of the request to the window
+    /// record. This is the comctl32 `TaskDialogIndirect` layout path: the
+    /// dialog and its controls are created at 0x0 and then positioned with
+    /// `SetWindowPos`, so ignoring x/y/cx/cy left every control at 0x0 (blank).
+    #[test]
+    fn set_window_pos_resizes_and_moves_the_window_record() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let hwnd = push_child_window(&mut state, "SetWindowPosChild", 100, 100);
+
+        assert_eq!(
+            run_set_window_pos_at(&mut engine, &mut state, hwnd, 0, (20, 30, 200, 50), 0),
+            1,
+            "SetWindowPos on a known window returns TRUE"
+        );
+
+        let window = record(&state, hwnd);
+        assert_eq!((window.x, window.y), (20, 30), "x/y move onto the record");
+        assert_eq!(
+            (window.width, window.height),
+            (200, 50),
+            "cx/cy land on the record"
+        );
+        assert_eq!(
+            window.client_rect,
+            (0, 0, 200, 50),
+            "the client rect tracks the new size"
+        );
+        assert!(
+            window.invalidated,
+            "a resized window is invalidated for the paint cycle"
+        );
+        assert!(
+            window
+                .flags
+                .contains(crate::state::WindowFlags::ERASE_BACKGROUND),
+            "a resize erases the class-brush background first"
+        );
+        assert_eq!(
+            window_client_size(&mut state, hwnd),
+            (200, 50),
+            "the paint path sizes the client from the record"
+        );
+    }
+
+    /// `SWP_NOSIZE` / `SWP_NOMOVE` keep the component they name and apply the
+    /// other one.
+    #[test]
+    fn set_window_pos_honors_nosize_and_nomove() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let hwnd = push_child_window(&mut state, "SetWindowPosFlags", 100, 100);
+
+        // SWP_NOSIZE (0x0001): the size arguments are ignored.
+        run_set_window_pos_at(&mut engine, &mut state, hwnd, 0, (20, 30, 999, 888), 0x0001);
+        let window = record(&state, hwnd);
+        assert_eq!(
+            (window.x, window.y),
+            (20, 30),
+            "SWP_NOSIZE still applies the move"
+        );
+        assert_eq!(
+            (window.width, window.height),
+            (100, 100),
+            "SWP_NOSIZE keeps the current size"
+        );
+
+        // SWP_NOMOVE (0x0002): the position arguments are ignored.
+        run_set_window_pos_at(
+            &mut engine,
+            &mut state,
+            hwnd,
+            0,
+            (999, 888, 200, 50),
+            0x0002,
+        );
+        let window = record(&state, hwnd);
+        assert_eq!(
+            (window.x, window.y),
+            (20, 30),
+            "SWP_NOMOVE keeps the current position"
+        );
+        assert_eq!(
+            (window.width, window.height),
+            (200, 50),
+            "SWP_NOMOVE still applies the resize"
+        );
+    }
+
+    /// `SWP_SHOWWINDOW` / `SWP_HIDEWINDOW` are the visibility inputs: a child
+    /// created without `WS_VISIBLE` starts hidden, and show/hide flip the
+    /// record plus invalidate it for the paint cycle.
+    #[test]
+    fn set_window_pos_honors_the_show_and_hide_flags() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let hwnd = push_child_window(&mut state, "SetWindowPosVisible", 100, 100);
+        assert!(
+            !record(&state, hwnd).visible,
+            "a WS_CHILD record without WS_VISIBLE starts hidden"
+        );
+
+        // SWP_SHOWWINDOW (0x0040).
+        run_set_window_pos_at(&mut engine, &mut state, hwnd, 0, (0, 0, 100, 100), 0x0040);
+        let window = record(&state, hwnd);
+        assert!(window.visible, "SWP_SHOWWINDOW shows the window");
+        assert!(
+            window.invalidated
+                && window
+                    .flags
+                    .contains(crate::state::WindowFlags::ERASE_BACKGROUND),
+            "showing invalidates with erase (mirrors ShowWindow)"
+        );
+
+        // SWP_HIDEWINDOW (0x0080).
+        run_set_window_pos_at(&mut engine, &mut state, hwnd, 0, (0, 0, 100, 100), 0x0080);
+        assert!(
+            !record(&state, hwnd).visible,
+            "SWP_HIDEWINDOW hides the window"
+        );
+    }
+
+    /// `SWP_NOREDRAW` (0x0008) suppresses the invalidation a geometry change
+    /// asks for, while the geometry itself still lands on the record.
+    #[test]
+    fn set_window_pos_noredraw_skips_the_invalidation() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let hwnd = push_child_window(&mut state, "SetWindowPosNoRedraw", 100, 100);
+
+        run_set_window_pos_at(&mut engine, &mut state, hwnd, 0, (0, 0, 320, 240), 0x0008);
+
+        let window = record(&state, hwnd);
+        assert_eq!(
+            (window.width, window.height),
+            (320, 240),
+            "SWP_NOREDRAW still applies the geometry"
+        );
+        assert!(
+            !window.invalidated,
+            "SWP_NOREDRAW suppresses the invalidation"
+        );
+    }
+
+    /// A moved/resized TOP-LEVEL window forwards its new rect to the host
+    /// presenter (the winit window follows); a CHILD composites into its
+    /// parent's surface and owns no host window, so nothing is forwarded.
+    #[test]
+    fn set_window_pos_forwards_host_geometry_for_top_level_only() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let wake_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&wake_flag);
+        state.present().wake = Some(Box::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let top = create_window_via_handler(&mut engine, &mut state, 0);
+        let child = create_window_via_handler(&mut engine, &mut state, top);
+
+        // SWP_NOZORDER: the z-order stays out of it, geometry still applies.
+        run_set_window_pos_at(&mut engine, &mut state, child, 0, (10, 20, 60, 20), 0x0004);
+        assert_eq!(
+            state.window_state().host_geometry_request,
+            None,
+            "a child never moves a host window"
+        );
+
+        run_set_window_pos_at(
+            &mut engine,
+            &mut state,
+            top,
+            0,
+            (100, 120, 400, 300),
+            0x0004,
+        );
+        assert_eq!(
+            state.window_state().host_geometry_request,
+            Some((100, 120, 400, 300)),
+            "a top-level geometry change is forwarded to the host window"
+        );
+        assert_eq!(state.window_state().host_geometry_hwnd, Some(top));
+        assert!(
+            wake_flag.load(std::sync::atomic::Ordering::SeqCst),
+            "a forwarded move wakes the host presenter"
+        );
+    }
+
+    /// An unknown handle fails the call and touches nothing (real Windows
+    /// returns FALSE from `SetWindowPos` for a window it does not know).
+    #[test]
+    fn set_window_pos_unknown_handle_fails() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let hwnd = push_child_window(&mut state, "SetWindowPosUnknown", 100, 100);
+
+        assert_eq!(
+            run_set_window_pos_at(
+                &mut engine,
+                &mut state,
+                0x0000_0011_2200_0000,
+                0,
+                (10, 20, 60, 20),
+                0
+            ),
+            0,
+            "an unknown handle must return FALSE"
+        );
+        let window = record(&state, hwnd);
+        assert_eq!(
+            (window.x, window.y, window.width, window.height),
+            (0, 0, 100, 100),
+            "the failed call leaves the known window untouched"
+        );
+    }
+
+    /// `MoveWindow` forwards the new geometry of a TOP-LEVEL window to the host
+    /// presenter (the same seam `SetWindowPlacement` / `SetWindowPos` use) and
+    /// skips the forwarding for a child, which owns no host window.
+    #[test]
+    fn move_window_forwards_host_geometry_for_a_top_level_window() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let top = create_window_via_handler(&mut engine, &mut state, 0);
+        let child = create_window_via_handler(&mut engine, &mut state, top);
+
+        assert_eq!(
+            run_move_window(&mut engine, &mut state, (child, 0, 0, 60, 20, 1)),
+            1
+        );
+        assert_eq!(
+            state.window_state().host_geometry_request,
+            None,
+            "a child never moves a host window"
+        );
+
+        assert_eq!(
+            run_move_window(&mut engine, &mut state, (top, 100, 120, 400, 300, 1)),
+            1
+        );
+        assert_eq!(
+            state.window_state().host_geometry_request,
+            Some((100, 120, 400, 300)),
+            "a top-level move is forwarded to the host window"
+        );
+        assert_eq!(state.window_state().host_geometry_hwnd, Some(top));
+
+        // The same rect again: no host move for an unchanged geometry. The
+        // pending request is cleared first (the runtime consumes it), so an
+        // unchanged call is observable as "no new request".
+        state.window_state().host_geometry_request = None;
+        run_move_window(&mut engine, &mut state, (top, 100, 120, 400, 300, 1));
+        assert_eq!(
+            state.window_state().host_geometry_request,
+            None,
+            "an unchanged rect must not move the host window again"
+        );
+    }
+
+    /// What a test window record starts as: top-level, at the origin, 100x50,
+    /// with a class no registration resolves (`create_window_record` then
+    /// records no guest WndProc). Callers override the field under test.
+    fn request(class: &str) -> CreateWindowRequest {
+        CreateWindowRequest {
+            class_identifier: WindowClassIdentifier::Name(class.to_owned()),
+            title: String::new(),
+            style: 0,
+            extended_style: 0,
+            parent_handle: 0,
+            menu_handle: 0,
+            instance_handle: 0,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 50,
+        }
+    }
+
+    /// Create the record `request` describes and return its handle.
+    fn push_window(state: &mut WinApiState, request: CreateWindowRequest) -> u64 {
+        let (hwnd, _, _) =
+            create_window_record(state, request, true).expect("create window record");
+        assert_ne!(hwnd, 0, "create_window_record must allocate a handle");
+        hwnd
+    }
+
+    /// The PID a guest compares against: `KERNEL32!GetCurrentProcessId`.
+    fn current_process_id(engine: &mut IcedCpu, state: &mut WinApiState) -> u64 {
+        crate::kernel32::handle_get_current_process_id(&mut HandlerContext::new(
+            engine,
+            test_environment(),
+            state,
+        ))
+        .expect("GetCurrentProcessId handler")
+        .return_value
+    }
+
+    /// Run `GetWindowThreadProcessId(hwnd, pid_va)` and return the tid.
+    fn run_get_window_thread_process_id(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        hwnd: u64,
+        pid_va: u64,
+    ) -> u64 {
+        engine.write_rcx(hwnd).ok();
+        engine.write_rdx(pid_va).ok();
+        handle_get_window_thread_process_id(&mut HandlerContext::new(
+            engine,
+            test_environment(),
+            state,
+        ))
+        .expect("GetWindowThreadProcessId handler")
+        .return_value
+    }
+
+    fn read_pid(engine: &mut IcedCpu, pid_va: u64) -> u32 {
+        let mut bytes = [0_u8; 4];
+        engine.mem_read(pid_va, &mut bytes).expect("read PID");
+        u32::from_le_bytes(bytes)
+    }
+
+    /// Run `ClientToScreen(hwnd, &point)` and return its BOOL.
+    fn run_client_to_screen(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        hwnd: u64,
+        point_va: u64,
+    ) -> u64 {
+        engine.write_rcx(hwnd).ok();
+        engine.write_rdx(point_va).ok();
+        handle_client_to_screen(&mut HandlerContext::new(engine, test_environment(), state))
+            .expect("ClientToScreen handler")
+            .return_value
+    }
+
+    /// Run `ScreenToClient(hwnd, &point)` and return its BOOL.
+    fn run_screen_to_client(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        hwnd: u64,
+        point_va: u64,
+    ) -> u64 {
+        engine.write_rcx(hwnd).ok();
+        engine.write_rdx(point_va).ok();
+        handle_screen_to_client(&mut HandlerContext::new(engine, test_environment(), state))
+            .expect("ScreenToClient handler")
+            .return_value
+    }
+
+    fn write_point(engine: &mut IcedCpu, x: i32, y: i32) {
+        engine
+            .mem_write(POINT_BUF, &x.to_le_bytes())
+            .expect("write POINT.x");
+        engine
+            .mem_write(POINT_BUF + 4, &y.to_le_bytes())
+            .expect("write POINT.y");
+    }
+
+    fn read_point(engine: &mut IcedCpu) -> (i32, i32) {
+        let mut x_bytes = [0_u8; 4];
+        let mut y_bytes = [0_u8; 4];
+        engine
+            .mem_read(POINT_BUF, &mut x_bytes)
+            .expect("read POINT.x");
+        engine
+            .mem_read(POINT_BUF + 4, &mut y_bytes)
+            .expect("read POINT.y");
+        (i32::from_le_bytes(x_bytes), i32::from_le_bytes(y_bytes))
+    }
+
+    /// Chromium's `WindowImpl::Init` asserts `pid == GetCurrentProcessId()`
+    /// right after `CreateWindowExW`, and stores the tid for later
+    /// `PostMessage` routing: a real window record must answer both.
+    #[test]
+    fn get_window_thread_process_id_matches_the_current_process_and_owner_thread() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let hwnd = push_window(&mut state, request("OwnerClass"));
+
+        let expected_pid = current_process_id(&mut engine, &mut state);
+        let owner_tid = u64::from(record(&state, hwnd).owner_tid);
+        assert_ne!(owner_tid, 0, "the creating thread is recorded as owner");
+
+        let tid = run_get_window_thread_process_id(&mut engine, &mut state, hwnd, PID_BUF);
+        assert_eq!(tid, owner_tid, "the window reports its owner thread");
+        assert_eq!(tid, u64::from(state.kernel.threads.current_tid()));
+
+        assert_eq!(
+            u64::from(read_pid(&mut engine, PID_BUF)),
+            expected_pid & 0xffff_ffff,
+            "the PID is the same one GetCurrentProcessId reports"
+        );
+    }
+
+    /// The desktop window reports the running thread, an unknown handle
+    /// reports nothing at all (tid 0, `*pid` untouched), and a NULL out-pointer
+    /// is legal.
+    #[test]
+    fn get_window_thread_process_id_answers_the_desktop_and_no_unknown_window() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let expected_pid = current_process_id(&mut engine, &mut state);
+
+        const SENTINEL: u32 = 0xAAAA_AAAA;
+        engine
+            .mem_write(PID_BUF, &SENTINEL.to_le_bytes())
+            .expect("seed PID");
+
+        assert_eq!(
+            run_get_window_thread_process_id(&mut engine, &mut state, 0xDEAD_0000, PID_BUF),
+            0,
+            "an unknown handle has no thread"
+        );
+        assert_eq!(
+            read_pid(&mut engine, PID_BUF),
+            SENTINEL,
+            "an unknown handle must not write *pid"
+        );
+
+        let tid = run_get_window_thread_process_id(
+            &mut engine,
+            &mut state,
+            FAKE_DESKTOP_WINDOW_HANDLE,
+            PID_BUF,
+        );
+        assert_eq!(tid, u64::from(state.kernel.threads.current_tid()));
+        assert_eq!(
+            u64::from(read_pid(&mut engine, PID_BUF)),
+            expected_pid & 0xffff_ffff
+        );
+
+        assert_eq!(
+            run_get_window_thread_process_id(
+                &mut engine,
+                &mut state,
+                FAKE_DESKTOP_WINDOW_HANDLE,
+                0
+            ),
+            tid,
+            "a NULL pid out-pointer still answers the tid"
+        );
+    }
+
+    /// A child's screen origin is the sum of every `(x, y)` on its
+    /// `parent_handle` chain, so the two conversions are exact inverses.
+    #[test]
+    fn client_and_screen_coordinates_translate_through_the_parent_chain() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let parent = push_window(
+            &mut state,
+            CreateWindowRequest {
+                x: 30,
+                y: 40,
+                ..request("ParentClass")
+            },
+        );
+        let child = push_window(
+            &mut state,
+            CreateWindowRequest {
+                style: WS_CHILD,
+                parent_handle: parent,
+                x: 5,
+                y: 7,
+                ..request("ChildClass")
+            },
+        );
+
+        // Child client (1, 2) is screen (1+5+30, 2+7+40): both hops count.
+        write_point(&mut engine, 1, 2);
+        assert_eq!(
+            run_client_to_screen(&mut engine, &mut state, child, POINT_BUF),
+            1
+        );
+        assert_eq!(read_point(&mut engine), (36, 49));
+        assert_eq!(
+            run_screen_to_client(&mut engine, &mut state, child, POINT_BUF),
+            1
+        );
+        assert_eq!(read_point(&mut engine), (1, 2));
+
+        // A top-level window contributes only its own placement.
+        write_point(&mut engine, 1, 2);
+        assert_eq!(
+            run_client_to_screen(&mut engine, &mut state, parent, POINT_BUF),
+            1
+        );
+        assert_eq!(read_point(&mut engine), (31, 42));
+
+        // An unknown handle fails and leaves the POINT alone.
+        write_point(&mut engine, 1, 2);
+        assert_eq!(
+            run_client_to_screen(&mut engine, &mut state, 0xDEAD_0000, POINT_BUF),
+            0
+        );
+        assert_eq!(read_point(&mut engine), (1, 2));
+
+        // A NULL POINT fails.
+        assert_eq!(run_screen_to_client(&mut engine, &mut state, child, 0), 0);
+
+        // The legacy fake handle keeps translating through the host window's
+        // own placement.
+        {
+            let window = state.window_state();
+            window.window_x = 10;
+            window.window_y = 20;
+        }
+        write_point(&mut engine, 1, 2);
+        assert_eq!(
+            run_client_to_screen(&mut engine, &mut state, FAKE_WINDOW_HANDLE, POINT_BUF),
+            1
+        );
+        assert_eq!(read_point(&mut engine), (11, 22));
     }
 }

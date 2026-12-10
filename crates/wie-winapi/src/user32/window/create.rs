@@ -6,7 +6,7 @@ use crate::OuterReturn;
 use crate::capability::PresentAccess;
 use crate::guest_layout::CreateStruct;
 use crate::user32::{
-    CreateWindowRequest, GuestCallbackRequest, HandlerContext, Result, WM_CREATE,
+    CreateWindowRequest, GuestCallbackRequest, HandlerContext, Result, WM_NCCREATE,
     WinApiControlSignal, WinApiHandlerResult, create_window_record, low_i32, read_guest_ansi_lossy,
     read_guest_utf16_lossy, read_window_class_identifier_a, read_window_class_identifier_w,
     with_typed_write,
@@ -40,7 +40,8 @@ pub fn handle_create_window_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 /// Win64 ABI: `rcx` = dwExStyle, `rdx` = class, `r8` = window title,
 /// `r9` = style; the remaining eight arguments are on the stack. Builds the
 /// window record, registers top-level windows with the presenter, and queues
-/// the guest `WM_CREATE` callback with an in-guest `CREATESTRUCT`.
+/// the guest `WM_NCCREATE` callback with an in-guest `CREATESTRUCT`; the
+/// runtime chains `WM_CREATE` after it.
 fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -183,7 +184,10 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
         window.client_rect = (0, 0, width, height);
     }
 
-    // If there is a window procedure, send WM_CREATE via guest callback
+    // If there is a window procedure, send WM_NCCREATE via guest callback. The
+    // follow-up WM_CREATE is chained by the runtime once WM_NCCREATE returns
+    // TRUE: Chromium's `gfx::WindowImpl::Init` stores its `hwnd_` in
+    // WM_NCCREATE, and a window that never got one stalls it immediately.
     if window_proc != 0 {
         // Allocate CREATESTRUCT in guest memory (0x50 bytes)
         let cs_va = state
@@ -193,7 +197,7 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
             .unwrap_or_else(|e| e.into_inner())
             .alloc_coherent(engine, 0x50);
         if cs_va == 0 {
-            // Allocation failed — return HWND without WM_CREATE
+            // Allocation failed — return HWND without WM_NCCREATE
             return ctx.finish(hwnd);
         }
 
@@ -223,11 +227,16 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
             request: GuestCallbackRequest {
                 callback_address: window_proc,
                 window_handle: hwnd,
-                message: WM_CREATE,
+                message: WM_NCCREATE,
                 word_parameter: 0,
                 long_parameter: cs_va,
                 unicode: class_unicode,
-                outer_return: OuterReturn::CreateWindow(hwnd),
+                outer_return: OuterReturn::NcCreateThenCreate {
+                    hwnd,
+                    callback_address: window_proc,
+                    cs_va,
+                    unicode: class_unicode,
+                },
             },
         }
         .into());

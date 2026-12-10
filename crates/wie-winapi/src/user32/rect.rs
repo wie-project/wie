@@ -85,6 +85,96 @@ pub fn handle_union_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     ctx.finish(u64::from(non_empty))
 }
 
+/// Handles `USER32.dll!EqualRect` — TRUE when both RECTs have the same edges.
+///
+/// A NULL pointer anywhere is FALSE with `ERROR_INVALID_PARAMETER`, as on
+/// Windows: the two rects are a precondition, not a value to compare.
+pub fn handle_equal_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let first_va = read_arg(engine, ArgReg::Rcx, "EqualRect")?;
+    let second_va = read_arg(engine, ArgReg::Rdx, "EqualRect")?;
+
+    if first_va == 0 || second_va == 0 {
+        ctx.state.process.last_error = super::raw_input::ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+
+    let equal = read_rect(engine, first_va)? == read_rect(engine, second_va)?;
+
+    ctx.finish(u64::from(equal))
+}
+
+/// Handles `USER32.dll!IsRectEmpty` — TRUE when the RECT encloses no area.
+///
+/// The Win32 rule is `left >= right || top >= bottom`: an inverted rect is
+/// empty too, and the `right`/`bottom` edges are exclusive.
+pub fn handle_is_rect_empty(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let rect_va = read_arg(engine, ArgReg::Rcx, "IsRectEmpty")?;
+
+    if rect_va == 0 {
+        ctx.state.process.last_error = super::raw_input::ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+
+    let (left, top, right, bottom) = read_rect(engine, rect_va)?;
+
+    ctx.finish(u64::from(left >= right || top >= bottom))
+}
+
+/// Handles `USER32.dll!OffsetRect` — move a RECT in place by `(dx, dy)`.
+pub fn handle_offset_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let rect_va = read_arg(engine, ArgReg::Rcx, "OffsetRect")?;
+    let dx = low_i32(
+        read_arg(engine, ArgReg::Rdx, "OffsetRect")?,
+        "OffsetRect dx",
+    )?;
+    let dy = low_i32(read_arg(engine, ArgReg::R8, "OffsetRect")?, "OffsetRect dy")?;
+
+    if rect_va == 0 {
+        ctx.state.process.last_error = super::raw_input::ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+
+    // Read-all → write-all: the typed write zero-fills the view first.
+    let (left, top, right, bottom) = read_rect(engine, rect_va)?;
+
+    with_typed_write::<WinRect, _, _>(engine, rect_va, |rect| {
+        rect.left = left.saturating_add(dx);
+        rect.top = top.saturating_add(dy);
+        rect.right = right.saturating_add(dx);
+        rect.bottom = bottom.saturating_add(dy);
+        Ok(())
+    })
+    .context("failed to write RECT for OffsetRect")?;
+
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!SetRectEmpty` — zero every edge of a RECT.
+pub fn handle_set_rect_empty(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let rect_va = read_arg(engine, ArgReg::Rcx, "SetRectEmpty")?;
+
+    if rect_va == 0 {
+        ctx.state.process.last_error = super::raw_input::ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+
+    // The typed write zero-fills the view, which is the whole of the call.
+    with_typed_write::<WinRect, _, _>(engine, rect_va, |rect| {
+        rect.left = 0;
+        rect.top = 0;
+        rect.right = 0;
+        rect.bottom = 0;
+        Ok(())
+    })
+    .context("failed to write RECT for SetRectEmpty")?;
+
+    ctx.finish(1)
+}
+
 /// Read one RECT as `(left, top, right, bottom)`.
 fn read_rect(engine: &mut dyn wie_cpu::CpuEngine, rect_va: u64) -> Result<(i32, i32, i32, i32)> {
     with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| {
@@ -96,7 +186,10 @@ fn read_rect(engine: &mut dyn wie_cpu::CpuEngine, rect_va: u64) -> Result<(i32, 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::handle_union_rect;
+    use super::{
+        handle_equal_rect, handle_is_rect_empty, handle_offset_rect, handle_set_rect_empty,
+        handle_union_rect,
+    };
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use crate::{HandlerContext, WinApiHandlerResult};
     use wie_cpu::{CpuEngine, IcedCpu};
@@ -181,5 +274,95 @@ mod tests {
         write_rect(&mut engine, SRC1, [0, 0, 10, 10]);
         assert_eq!(union_rect(&mut engine, [0, SRC1, SRC1]), 0);
         assert_eq!(union_rect(&mut engine, [DST, 0, SRC1]), 0);
+    }
+
+    /// Run one rect handler with the three register arguments in `args`.
+    fn run(
+        engine: &mut IcedCpu,
+        args: [u64; 3],
+        handler: fn(&mut HandlerContext<'_>) -> anyhow::Result<WinApiHandlerResult>,
+    ) -> u64 {
+        let mut state = test_state_with_bump_heap();
+        engine.write_rcx(args[0]).expect("rcx");
+        engine.write_rdx(args[1]).expect("rdx");
+        engine.write_r8(args[2]).expect("r8");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        handler(&mut HandlerContext::new(
+            engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("handler should succeed")
+        .return_value
+    }
+
+    #[test]
+    fn equal_rect_compares_every_edge() {
+        let mut engine = test_engine();
+        write_rect(&mut engine, SRC1, [1, 2, 3, 4]);
+        write_rect(&mut engine, SRC2, [1, 2, 3, 4]);
+        assert_eq!(run(&mut engine, [SRC1, SRC2, 0], handle_equal_rect), 1);
+        write_rect(&mut engine, SRC2, [1, 2, 3, 5]);
+        assert_eq!(
+            run(&mut engine, [SRC1, SRC2, 0], handle_equal_rect),
+            0,
+            "one differing edge is not equal"
+        );
+        assert_eq!(
+            run(&mut engine, [SRC1, 0, 0], handle_equal_rect),
+            0,
+            "a NULL rect fails"
+        );
+    }
+
+    #[test]
+    fn is_rect_empty_follows_the_win32_rule() {
+        let mut engine = test_engine();
+        write_rect(&mut engine, SRC1, [0, 0, 10, 10]);
+        assert_eq!(
+            run(&mut engine, [SRC1, 0, 0], handle_is_rect_empty),
+            0,
+            "a rect with area is not empty"
+        );
+        write_rect(&mut engine, SRC1, [5, 5, 5, 5]);
+        assert_eq!(
+            run(&mut engine, [SRC1, 0, 0], handle_is_rect_empty),
+            1,
+            "a zero-width rect is empty"
+        );
+        write_rect(&mut engine, SRC1, [10, 0, 5, 10]);
+        assert_eq!(
+            run(&mut engine, [SRC1, 0, 0], handle_is_rect_empty),
+            1,
+            "an inverted rect is empty"
+        );
+    }
+
+    #[test]
+    fn offset_rect_moves_both_corners() {
+        let mut engine = test_engine();
+        write_rect(&mut engine, SRC1, [10, 20, 30, 40]);
+        assert_eq!(run(&mut engine, [SRC1, 5, 7], handle_offset_rect), 1);
+        assert_eq!(read_rect(&mut engine, SRC1), [15, 27, 35, 47]);
+        // A negative delta (a zero-extended -1) moves the rect back.
+        assert_eq!(
+            run(&mut engine, [SRC1, 0xFFFF_FFFF, 0], handle_offset_rect),
+            1
+        );
+        assert_eq!(read_rect(&mut engine, SRC1), [14, 27, 34, 47]);
+        assert_eq!(
+            run(&mut engine, [0, 5, 7], handle_offset_rect),
+            0,
+            "a NULL rect fails"
+        );
+    }
+
+    #[test]
+    fn set_rect_empty_zeroes_every_edge() {
+        let mut engine = test_engine();
+        write_rect(&mut engine, SRC1, [1, 2, 3, 4]);
+        assert_eq!(run(&mut engine, [SRC1, 0, 0], handle_set_rect_empty), 1);
+        assert_eq!(read_rect(&mut engine, SRC1), [0, 0, 0, 0]);
+        assert_eq!(run(&mut engine, [0, 0, 0], handle_set_rect_empty), 0);
     }
 }
