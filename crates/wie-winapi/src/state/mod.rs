@@ -1322,6 +1322,15 @@ impl WinApiState {
 // escape hatch. That is the shape that produced the problem. If a new need
 // does not fit one of these verbs, add a verb — see `crate::port`'s table.
 impl WinApiState {
+    /// Adopt the main image's `SizeOfStackReserve` as the default worker stack
+    /// size — what Windows gives a `CreateThread` whose `dwStackSize` is 0.
+    ///
+    /// Called once during session start, before the guest runs: a stack
+    /// allocated earlier keeps the size it was granted.
+    pub fn set_default_stack_size(&mut self, bytes: u64) {
+        self.kernel.sync.stacks.set_default_size(bytes);
+    }
+
     /// The session heap shard, cloned out of the state.
     ///
     /// The heap lives behind its own mutex so lock ordering is
