@@ -730,3 +730,4 @@ mod user32_tests;
 mod version;
 mod window_placement;
 mod winmm_tests;
+mod xproc;

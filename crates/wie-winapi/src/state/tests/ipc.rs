@@ -258,8 +258,17 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
         "the child's stdout reached the parent"
     );
 
-    // Closing the last write end turns the parent's read into EOF (0 bytes).
+    // Closing the LAST write end turns the parent's read into EOF (0 bytes).
+    // Every copy is a reference — the child's inherited end and the
+    // `DuplicateHandle` copy made above keep the write side open on their own,
+    // which is what makes a guest's `DuplicateHandle` + `CloseHandle` sequence
+    // (Chromium's channel hand-off) leave the peer's copy working.
+    // Four write-side references exist by now: the parent's original, the copy
+    // `DuplicateHandle` made here, and the same two inherited into the child.
     assert!(crate::kernel32::ipc::close_anonymous_pipe(&mut child, write_handle).is_some());
+    assert!(crate::kernel32::ipc::close_anonymous_pipe(&mut child, duplicate_handle).is_some());
+    assert!(crate::kernel32::ipc::close_anonymous_pipe(&mut parent, duplicate_handle).is_some());
+    assert!(crate::kernel32::ipc::close_anonymous_pipe(&mut parent, write_handle).is_some());
     write_regs(
         &mut engine,
         read_handle,
