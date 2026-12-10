@@ -1,11 +1,11 @@
 use super::{
     CREATE_SUSPENDED, Context, DEFAULT_MT_MAX_THREADS, DEFAULT_WORKER_STACK, ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
-    EXTENDED_STARTUPINFO_PRESENT, FAKE_CURRENT_PROCESS_ID, FIXED_SYSTEM_FILETIME, HandlerContext,
-    MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET,
-    WORKER_STACK_REGION_BASE, WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState,
-    allocate_fake_heap_block, checked_address, low_u32, read_guest_utf16_lossy,
-    startup_info_handle_list, write_guest_u16, write_guest_u32, write_guest_u64,
+    EXTENDED_STARTUPINFO_PRESENT, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
+    PAGE_READWRITE, Result, THREAD_ENTRY_HOME_AND_RET, WORKER_STACK_REGION_BASE,
+    WORKER_STACK_STRIDE, WinApiHandlerResult, WinApiState, allocate_fake_heap_block,
+    checked_address, low_u32, read_guest_utf16_lossy, startup_info_handle_list, write_guest_u16,
+    write_guest_u32, write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
@@ -90,8 +90,14 @@ pub fn handle_get_system_time_as_file_time(
     ctx.finish(0)
 }
 /// Handles `KERNEL32.dll!GetCurrentProcessId`.
+///
+/// This SESSION's pid, not a constant: a guest child runs as its own in-process
+/// `RuntimeSession`, and Chromium/Electron compare the child's
+/// `GetCurrentProcessId()` against the parent's
+/// `PROCESS_INFORMATION.dwProcessId` before either side will talk over the mojo
+/// channel it just named.
 pub fn handle_get_current_process_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(FAKE_CURRENT_PROCESS_ID)
+    ctx.finish(u64::from(ctx.state.process.process_id))
 }
 /// Handles `KERNEL32.dll!GetCurrentThreadId`.
 pub fn handle_get_current_thread_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -634,6 +640,34 @@ pub(crate) fn create_guest_callback_thread(
     spawn_guest_thread(engine, state, 0, callback, args, 0, 0)
 }
 
+/// Guest VA of worker stack slot `slot`.
+fn stack_base_for_slot(slot: u32) -> u64 {
+    WORKER_STACK_REGION_BASE.saturating_add(u64::from(slot).saturating_mul(WORKER_STACK_STRIDE))
+}
+
+/// How many slots a stack of `stack_size` bytes spans.
+///
+/// Slots are one [`WORKER_STACK_STRIDE`] apart, so a stack *larger* than the
+/// stride runs into the next slot and the two threads end up sharing frames:
+/// one thread's spills become the other's locals, which is how a live pointer
+/// turns into a small integer. A request is therefore charged every slot it
+/// touches, so two stacks never overlap.
+fn stack_slots_for(stack_size: usize) -> u32 {
+    let slots = u64::try_from(stack_size)
+        .unwrap_or(u64::MAX)
+        .div_ceil(WORKER_STACK_STRIDE)
+        .max(1);
+    let slots = u32::try_from(slots).unwrap_or(u32::MAX);
+    if slots > 1 {
+        tracing::warn!(
+            stack_size,
+            slots,
+            "worker stack exceeds one slot stride; reserving extra slots"
+        );
+    }
+    slots
+}
+
 fn spawn_guest_thread(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
@@ -679,9 +713,8 @@ fn spawn_guest_thread(
     let stack_size = stack_size.max(0x1000);
 
     let slot = state.kernel.sync.next_stack_slot;
-    state.kernel.sync.next_stack_slot = slot.saturating_add(1);
-    let stack_base = WORKER_STACK_REGION_BASE
-        .saturating_add(u64::from(slot).saturating_mul(WORKER_STACK_STRIDE));
+    state.kernel.sync.next_stack_slot = slot.saturating_add(stack_slots_for(stack_size));
+    let stack_base = stack_base_for_slot(slot);
 
     let alloc = engine.virtual_alloc(
         stack_base,
@@ -1287,12 +1320,14 @@ pub fn handle_open_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let _inherit_handle = engine.read_rdx()?;
     let pid_raw = engine.read_r8()?;
     let pid = u32::try_from(pid_raw & 0xffff_ffff).unwrap_or(u32::MAX);
-    if u64::from(pid) == FAKE_CURRENT_PROCESS_ID {
+    if pid == state.process.process_id {
         // The current process's own pid → the (HANDLE)-1 pseudohandle.
         state.process.last_error = 0;
         return ctx.finish(u64::MAX);
     }
-    if let Some(handle) = state.kernel.sync.pid_to_handle(pid) {
+    // A handle of the opener's own, not the creator's: see
+    // `SyncState::open_process` for why one close must not drop the other.
+    if let Some(handle) = state.kernel.sync.open_process(pid) {
         state.process.last_error = 0;
         return ctx.finish(handle);
     }
@@ -1495,5 +1530,34 @@ mod tests {
         ))
         .expect("GetThreadDescription on a bad handle");
         assert_eq!(missing.return_value, THREAD_DESCRIPTION_E_HANDLE);
+    }
+
+    /// Chromium asks for 8 MiB worker stacks, four at a time in the browser
+    /// process. A request that spans several slot strides must consume every
+    /// slot it touches, or the neighbouring threads' stacks overlap and their
+    /// frames alias — one thread's spill becomes the other's local.
+    #[test]
+    fn a_stack_larger_than_one_stride_keeps_the_next_threads_stack_clear() {
+        const EIGHT_MIB: usize = 0x80_0000;
+        let requests = [
+            EIGHT_MIB, EIGHT_MIB, EIGHT_MIB, EIGHT_MIB, 0x10_0000, 0x1000,
+        ];
+        let mut slot = 1_u32;
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        for size in requests {
+            let base = stack_base_for_slot(slot);
+            let size_u64 = u64::try_from(size).unwrap_or(u64::MAX);
+            taken.push((base, base.saturating_add(size_u64)));
+            slot = slot.saturating_add(stack_slots_for(size));
+        }
+        for (i, a) in taken.iter().enumerate() {
+            for b in taken.iter().skip(i + 1) {
+                assert!(a.1 <= b.0 || b.1 <= a.0, "{a:?} overlaps {b:?}");
+            }
+        }
+        // A request that fits one stride still costs one slot, so the default
+        // worker stack does not inflate the region.
+        assert_eq!(stack_slots_for(DEFAULT_WORKER_STACK), 1);
+        assert_eq!(stack_slots_for(EIGHT_MIB), 4);
     }
 }
