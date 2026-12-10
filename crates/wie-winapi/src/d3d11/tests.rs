@@ -292,8 +292,11 @@ fn update_subresource_writes_the_mirror() {
         .mem_write(source, &[9_u8; 8])
         .expect("write the update source");
     let context = fixture.read_u64(SCRATCH + 16);
-    // UpdateSubresource(resource, 0, data, row_pitch, depth_pitch).
-    let status = fixture.call("ID3D11_0101::Slot048", &[context, buffer, 0, source, 8, 8]);
+    // UpdateSubresource(resource, 0, pDstBox, data, row_pitch, depth_pitch).
+    let status = fixture.call(
+        "ID3D11_0101::Slot048",
+        &[context, buffer, 0, 0, source, 8, 8],
+    );
     assert_eq!(status, S_OK);
     let bytes = fixture
         .state
@@ -302,6 +305,39 @@ fn update_subresource_writes_the_mirror() {
         .map(|record| record.bytes.clone())
         .expect("the buffer record");
     assert_eq!(bytes, [9_u8; 8]);
+}
+
+#[test]
+fn update_subresource_reads_its_arguments_past_the_box() {
+    let mut fixture = Fixture::new();
+    fixture.create_device();
+    let buffer = fixture.create_buffer(8, 0, None);
+    let source = SCRATCH + 0x700;
+    fixture
+        .engine
+        .mem_write(source, &[9_u8; 8])
+        .expect("write the update source");
+    let context = fixture.read_u64(SCRATCH + 16);
+
+    // `pDstBox` is the fourth argument, so a decode that skipped it would read
+    // the box pointer as the source and the source as the row pitch. A boxed
+    // update names a sub-rectangle the whole-subresource copy would overwrite,
+    // so it is refused and the mirror keeps what it held.
+    let box_ptr = SCRATCH + 0x7C0;
+    let status = fixture.call(
+        "ID3D11_0101::Slot048",
+        &[context, buffer, 0, box_ptr, source, 8, 8],
+    );
+    assert_eq!(status, E_NOTIMPL, "a boxed UpdateSubresource is refused");
+    assert_eq!(
+        fixture
+            .state
+            .d3d11()
+            .resource(buffer)
+            .map(|record| record.bytes.clone()),
+        Some(vec![0_u8; 8]),
+        "the refused update left the mirror alone"
+    );
 }
 
 #[test]
@@ -933,6 +969,128 @@ fn the_export_census_and_the_slot_table_agree() {
 }
 
 #[test]
+fn an_object_answers_its_own_interface_id() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let iid = SCRATCH + 0x80;
+
+    // COM requires it, and ANGLE validates a device pointer with it: a refusal
+    // is reported as "Invalid D3D device passed into EGLDeviceEXT".
+    fixture
+        .engine
+        .mem_write(iid, &IID_ID3D11_DEVICE)
+        .expect("write IID_ID3D11Device");
+    let status = fixture.call("ID3D11_0100::Slot000", &[device, iid, SCRATCH + 0x88]);
+    assert_eq!(status, S_OK, "a device answers IID_ID3D11Device");
+    assert_eq!(fixture.read_u64(SCRATCH + 0x88), device);
+
+    fixture
+        .engine
+        .mem_write(iid, &IID_ID3D11_DEVICE_CONTEXT)
+        .expect("write IID_ID3D11DeviceContext");
+    let status = fixture.call("ID3D11_0101::Slot000", &[context, iid, SCRATCH + 0x90]);
+    assert_eq!(status, S_OK, "a context answers IID_ID3D11DeviceContext");
+    assert_eq!(fixture.read_u64(SCRATCH + 0x90), context);
+
+    // `…Context1` is answered because the vtable covers the methods it adds; a
+    // version whose vtable WIE does not size stays refused.
+    fixture
+        .engine
+        .mem_write(iid, &IID_ID3D11_DEVICE_CONTEXT1)
+        .expect("write IID_ID3D11DeviceContext1");
+    let status = fixture.call("ID3D11_0101::Slot000", &[context, iid, SCRATCH + 0x98]);
+    assert_eq!(status, S_OK, "a context answers IID_ID3D11DeviceContext1");
+    fixture
+        .engine
+        .mem_write(iid, &[0x5A_u8; 16])
+        .expect("write an unknown IID");
+    let status = fixture.call("ID3D11_0101::Slot000", &[context, iid, SCRATCH + 0xA0]);
+    assert_eq!(
+        status, E_NOINTERFACE,
+        "an interface WIE cannot name is refused"
+    );
+}
+
+#[test]
+fn the_context_answers_the_whole_device_context1_vtable() {
+    use super::state::ResourceKind;
+
+    let mut fixture = Fixture::new();
+    let (_, context) = fixture.create_device();
+    assert!(
+        super::iface_slots(IFACE_DEVICE_CONTEXT).unwrap_or(0) >= 122,
+        "the context vtable must reach the last ID3D11DeviceContext1 method"
+    );
+
+    // ANGLE's device-context1 upload path calls UpdateSubresource1 (110) before
+    // `eglInitialize` returns, and DiscardResource (111) right after it.
+    let buffer = fixture.create_buffer(64, 0x08, None);
+    let source = SCRATCH + 0x1400;
+    for index in 0..16 {
+        fixture.write_u32(source + index * 4, 0x0102_0304 * (index as u32 + 1));
+    }
+    let status = fixture.call(
+        "ID3D11_0101::Slot110",
+        &[context, buffer, 0, 0, source, 0, 0, 0],
+    );
+    assert_eq!(
+        status, S_OK,
+        "UpdateSubresource1 is answered, not E_NOTIMPL"
+    );
+    let bytes = fixture
+        .state
+        .d3d11()
+        .resource(buffer)
+        .map(|record| record.bytes.clone())
+        .expect("the buffer record");
+    assert_eq!(bytes.len(), 64);
+    assert_eq!(
+        &bytes[..4],
+        &0x0102_0304_u32.to_le_bytes(),
+        "UpdateSubresource1 wrote through to the CPU mirror"
+    );
+
+    let status = fixture.call("ID3D11_0101::Slot111", &[context, buffer]);
+    assert_eq!(status, S_OK, "DiscardResource is a hint, not an error");
+    assert_eq!(
+        fixture
+            .state
+            .d3d11()
+            .resource(buffer)
+            .map(|record| record.kind),
+        Some(ResourceKind::Buffer),
+        "a discard keeps the resource and its contents"
+    );
+}
+
+#[test]
+fn a_context_clear_view_clears_the_whole_view_only() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let target = fixture.create_render_target_texture(4, 4);
+    let status = fixture.call(
+        "ID3D11_0100::Slot009",
+        &[device, target, 0, SCRATCH + 0x200],
+    );
+    assert_eq!(status, S_OK, "CreateRenderTargetView");
+    let view = fixture.read_u64(SCRATCH + 0x200);
+
+    let color = SCRATCH + 0x300;
+    for (index, value) in [0.25_f32, 0.5, 0.75, 1.0].iter().enumerate() {
+        fixture.write_u32(color + (index as u64) * 4, value.to_bits());
+    }
+    // A rectangle request is refused rather than widened: clearing the whole
+    // view would destroy pixels the guest asked to keep.
+    let status = fixture.call(
+        "ID3D11_0101::Slot120",
+        &[context, view, color, SCRATCH + 0x380, 1],
+    );
+    assert_eq!(status, E_NOTIMPL, "a partial ClearView is refused");
+    let status = fixture.call("ID3D11_0101::Slot120", &[context, view, color, 0, 0]);
+    assert_eq!(status, S_OK, "ClearView clears the whole view");
+}
+
+#[test]
 fn a_device_query_interfaces_idxgidevice() {
     let mut fixture = Fixture::new();
     let (device, _) = fixture.create_device();
@@ -1045,10 +1203,10 @@ fn a_multisample_texture_keeps_every_sample_and_resolves_by_averaging() {
         .engine
         .mem_write(block, &samples)
         .expect("write the samples");
-    // UpdateSubresource(source, 0, block, row pitch, 0).
+    // UpdateSubresource(source, 0, pDstBox, block, row pitch, 0).
     let status = fixture.call(
         "ID3D11_0101::Slot048",
-        &[context, source, 0, block, (2 * 4 * 4) as u64, 0],
+        &[context, source, 0, 0, block, (2 * 4 * 4) as u64, 0],
     );
     assert_eq!(status, S_OK, "UpdateSubresource");
     assert_eq!(

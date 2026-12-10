@@ -30,7 +30,7 @@ use super::commands::{
     finish_command_list, get_data, handle_map, handle_unmap, resolve_subresource,
     update_subresource,
 };
-use super::state::{Bindings, Command, DrawArgs, Scissor, Viewport};
+use super::state::{Bindings, Command, DrawArgs, Scissor, ViewKind, Viewport};
 use super::{E_INVALIDARG, E_NOTIMPL, E_POINTER, IFACE_COMMAND_LIST, dispatch_child_slots};
 use crate::guest_memory::{read_u32, read_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -194,8 +194,8 @@ pub(crate) fn dispatch_context(
         46 => copy_subresource_region(ctx),
         // 47: CopyResource(this, pDstResource, pSrcResource)
         47 => copy_resource(ctx),
-        // 48: UpdateSubresource(this, pDstResource, DstSubresource, pSrcData,
-        //     SrcRowPitch, SrcDepthPitch)
+        // 48: UpdateSubresource(this, pDstResource, DstSubresource, pDstBox,
+        //     pSrcData, SrcRowPitch, SrcDepthPitch)
         48 => update_subresource(ctx),
         // 49: CopyStructureCount
         49 => Ok(ctx.finish(0)?),
@@ -242,7 +242,98 @@ pub(crate) fn dispatch_context(
         // 106: FinishCommandList(this, RestoreDeferredContextState,
         //      ppCommandList)
         106 => finish_command_list(ctx),
+        // The fourteen `ID3D11DeviceContext1` slots. A guest that
+        // `QueryInterface`s for `…Context1` gets this same object, so the
+        // methods it adds have to exist: ANGLE's device-context1 upload path
+        // calls `UpdateSubresource1` (110) and `DiscardResource` (111) before
+        // `eglInitialize` returns, and a vtable that stopped at `…Context` made
+        // those a call through NULL.
+        //
+        // 108: CopySubresourceRegion1 — the eight leading arguments are
+        //      `CopySubresourceRegion`'s; `CopyFlags` only selects a faster
+        //      copy for a region the caller promises to overwrite whole, which
+        //      the plain copy already produces.
+        108 => copy_subresource_region(ctx),
+        // 109: CopyResource1(this, pDstResource, pSrcResource)
+        109 => copy_resource(ctx),
+        // 110: UpdateSubresource1(this, pDstResource, DstSubresource,
+        //      pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags)
+        110 => update_subresource(ctx),
+        // 111: DiscardResource(this, pResource), 112: DiscardView(this, pView),
+        // 121: DiscardView1(this, pView, pRects, NumRects)
+        //
+        // A discard is a promise that the previous contents are unwanted, not a
+        // request to erase them: keeping the CPU mirror is one of the two
+        // outcomes D3D11 allows, and the only one a later read can act on.
+        111 | 112 | 121 => ctx.finish(0),
+        // 113–118: `{VS,HS,DS,GS,PS,CS}SetConstantBuffers1(this, StartSlot,
+        //      NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants)`
+        //
+        // The same first four arguments as the `…SetConstantBuffers` slot, so
+        // the handler forwards unchanged. The two trailing arrays describe a
+        // *sub-range* of each buffer; `first_constant`'s only effect is on the
+        // shader's view of a buffer that WIE binds whole, which is what the
+        // base slot does and what a guest reading the range from offset 0 sees.
+        113 => set_buffers(ctx, Stage::Of(0), BindKind::ConstantBuffer),
+        114 => set_buffers(ctx, Stage::Hull, BindKind::ConstantBuffer),
+        115 => set_buffers(ctx, Stage::Domain, BindKind::ConstantBuffer),
+        116 => set_buffers(ctx, Stage::Geometry, BindKind::ConstantBuffer),
+        117 => set_buffers(ctx, Stage::Of(1), BindKind::ConstantBuffer),
+        118 => set_buffers(ctx, Stage::Of(2), BindKind::ConstantBuffer),
+        // 119: SwapDeviceContextState — there are no `ID3DDeviceContextState`
+        // objects because `CreateDeviceContextState` has no handler, so a guest
+        // never holds one to swap in.
+        119 => ctx.finish(E_NOTIMPL),
+        // 120: ClearView(this, pView, ColorRGBA[4], pRects, NumRects)
+        120 => clear_view(ctx),
         _ => Ok(ctx.finish(E_NOTIMPL)?),
+    }
+}
+
+/// `ClearView` — the rect-aware clear `ID3D11DeviceContext1` replaces
+/// `ClearRenderTargetView`/`ClearUnorderedAccessView*` with.
+///
+/// The view's kind picks what the `ColorRGBA` argument means, exactly as the
+/// three older clear slots do; a depth-stencil view clears to `Depth = 1.0` and
+/// `Stencil = 0`, which is what `ClearView`'s color argument leaves implicit.
+/// `NumRects == 0` clears the whole view. A partial clear is refused rather than
+/// widened: a full clear of a view the guest asked to clear in one rectangle
+/// would destroy pixels the guest expects to keep, and the recorded command
+/// model has no rectangle.
+fn clear_view(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
+    let view = ctx.engine.read_rdx()?;
+    let rects = ctx.engine.read_r9()?;
+    let count = low(super::argument(ctx, 4)?);
+    if view == 0 {
+        return ctx.finish(E_INVALIDARG);
+    }
+    if count != 0 || rects != 0 {
+        return ctx.finish(E_NOTIMPL);
+    }
+    // `pColorRGBA` sits in R8 for `ClearView`, which is the register the three
+    // older clear slots read — the color array for a render target, the four
+    // words for a UAV — so those two forward unchanged.
+    let Some(kind) = ctx.state.d3d11().view(view).map(|record| record.kind) else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    match kind {
+        ViewKind::RenderTarget => clear_render_target(ctx),
+        ViewKind::UnorderedAccess => clear_unordered_access(ctx),
+        ViewKind::DepthStencil => {
+            let color = ctx.engine.read_r8()?;
+            let depth = f32::from_bits(read_u32(&mut *ctx.engine, color)?);
+            record(
+                ctx,
+                this,
+                Command::ClearDepthStencil {
+                    view,
+                    depth: Some(depth),
+                    stencil: Some(0),
+                },
+            )
+        }
+        ViewKind::ShaderResource => ctx.finish(E_INVALIDARG),
     }
 }
 
