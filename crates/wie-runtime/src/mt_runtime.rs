@@ -1018,6 +1018,17 @@ impl ProcessResources {
         Arc::clone(&self.shared_winapi)
     }
 
+    /// Clone of the session's guest-memory handle — its whole address space.
+    ///
+    /// `None` when the backend keeps its memory to itself, which no current
+    /// backend does. The cross-process registry publishes this so a peer
+    /// session can run `VirtualAllocEx` / `WriteProcessMemory` against THIS
+    /// address space: an allocation in the wrong `GuestMemory` is an address the
+    /// target cannot read.
+    pub(crate) fn guest_mem_arc(&self) -> Option<Arc<RwLock<GuestMemory>>> {
+        self.guest_mem.as_ref().map(Arc::clone)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn heap_arc(&self) -> Arc<Mutex<wie_winapi::port::GuestHeap>> {
         Arc::clone(&self.shared_heap)

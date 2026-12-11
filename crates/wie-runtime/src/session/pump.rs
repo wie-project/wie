@@ -1356,6 +1356,21 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             },
                         ))
                     }
+                    Ok(WinApiControlSignal::CrossProcessMemoryRequested { target_pid, op }) => {
+                        // `VirtualAllocEx` / `WriteProcessMemory` / … naming
+                        // another session: the operation needs the TARGET's
+                        // `GuestMemory`, and this handler holds THIS session's
+                        // state lock, so `session/xproc.rs` runs it after the
+                        // guard is dropped (the caller's engine for the
+                        // caller's half, the target's memory for the other).
+                        let caller_tid = guard.active_tid();
+                        Ok(super::xproc::complete_memory(
+                            core,
+                            guard,
+                            caller_tid,
+                            super::xproc::CrossMemory { target_pid, op },
+                        ))
+                    }
                     Ok(WinApiControlSignal::HostPark { reason }) => {
                         // Per-thread engine: primary regs are already in
                         // `engine`; only persist thread bookkeeping for TLS
