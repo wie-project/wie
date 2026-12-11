@@ -33,6 +33,11 @@
 //!   result chain is one guest-heap block so `freeaddrinfo` frees one chunk.
 //! * `getnameinfo`/`GetNameInfoW` are numeric-only: the reverse-DNS name is
 //!   never looked up, so `NI_NAMEREQD` fails with `WSAHOST_NOT_FOUND`.
+//! * the NLA namespace provider answers from one host probe instead of a
+//!   location database: a single record naming a wired network, present only
+//!   while the host has a default route, and `WSANSPIoctl`
+//!   (`SIO_NSP_NOTIFY_CHANGE`) never completes on its own because WIE observes
+//!   no provider change.
 //! * `setsockopt` stores every option and applies the four `std` can express
 //!   (`TCP_NODELAY`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, broadcast); the rest are
 //!   accepted and reported back verbatim because their effects are not
@@ -81,6 +86,8 @@ const INVALID_SOCKET: u64 = u64::MAX;
 const SOCKET_ERROR: u64 = u64::MAX;
 /// Fake `SOCKET` handle base — clear of every other handle namespace.
 const SOCKET_HANDLE_BASE: u64 = 0x5000_0000;
+/// Fake namespace-lookup handle base — clear of the `SOCKET` range.
+const LOOKUP_HANDLE_BASE: u64 = 0x5A00_0001;
 /// Guest `sockaddr_in` size (16 bytes).
 const SOCKADDR_IN_SIZE: u64 = 16;
 /// Guest `sockaddr_in6` size (28 bytes).
@@ -186,8 +193,24 @@ pub struct Ws2State {
     transfers: ahash::HashMap<u64, u32>,
     /// Monotonic fake-`SOCKET` allocator.
     next_handle: u64,
+    /// Open `WSALookupServiceBegin` queries, keyed by their fake handle.
+    lookups: ahash::HashMap<u64, NlaLookup>,
+    /// Monotonic fake lookup-handle allocator.
+    next_lookup: u64,
     /// The `inet_ntoa` static buffer (16 bytes, allocated on first use).
     ntoa_buf: u64,
+}
+
+/// One open `WSALookupServiceBegin` query against the NLA provider.
+#[derive(Debug)]
+struct NlaLookup {
+    /// Whether `WSALookupServiceNext` already handed out the query's single
+    /// record. The call after that reports `WSA_E_NO_MORE`, the same as the
+    /// second `Next` on a Windows lookup with one network.
+    delivered: bool,
+    /// `WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE)` requests still pending on this
+    /// query, as the `OVERLAPPED` each one completes.
+    notifications: Vec<u64>,
 }
 
 impl Default for Ws2State {
@@ -199,6 +222,8 @@ impl Default for Ws2State {
             options: ahash::HashMap::new(),
             transfers: ahash::HashMap::new(),
             next_handle: SOCKET_HANDLE_BASE,
+            lookups: ahash::HashMap::new(),
+            next_lookup: LOOKUP_HANDLE_BASE,
             ntoa_buf: 0,
         }
     }
@@ -211,6 +236,55 @@ impl Ws2State {
         self.next_handle = handle.wrapping_add(1);
         self.sockets.insert(handle, sock);
         handle
+    }
+
+    /// Open a namespace lookup and hand back its fake handle.
+    fn open_lookup(&mut self) -> u64 {
+        let handle = self.next_lookup;
+        self.next_lookup = handle.wrapping_add(1);
+        self.lookups.insert(
+            handle,
+            NlaLookup {
+                delivered: false,
+                notifications: Vec::new(),
+            },
+        );
+        handle
+    }
+
+    /// Whether `handle` names an open lookup.
+    fn has_lookup(&self, handle: u64) -> bool {
+        self.lookups.contains_key(&handle)
+    }
+
+    /// Whether `handle` already handed its record out.
+    fn lookup_delivered(&self, handle: u64) -> bool {
+        self.lookups
+            .get(&handle)
+            .is_some_and(|lookup| lookup.delivered)
+    }
+
+    /// Record that `handle` handed its one record out.
+    fn mark_lookup_delivered(&mut self, handle: u64) {
+        if let Some(lookup) = self.lookups.get_mut(&handle) {
+            lookup.delivered = true;
+        }
+    }
+
+    /// Park a `WSANSPIoctl` notification on `handle`, to complete when the
+    /// provider's state changes (never, in this lane: no host change is
+    /// observed, so `WSALookupServiceEnd` is what completes it).
+    fn arm_lookup_notification(&mut self, handle: u64, overlapped: u64) {
+        if let Some(lookup) = self.lookups.get_mut(&handle) {
+            lookup.notifications.push(overlapped);
+        }
+    }
+
+    /// Close `handle`, handing back the notifications still pending on it.
+    fn close_lookup(&mut self, handle: u64) -> Option<Vec<u64>> {
+        self.lookups
+            .remove(&handle)
+            .map(|lookup| lookup.notifications)
     }
 
     /// Record the byte count of the socket's last `WSASend*`/`WSARecv*`
@@ -817,9 +891,10 @@ crate::soft_dispatch::soft_exports! {
     ("wsaioctl", handle_wsa_ioctl),
     ("wsalookupservicebeginw", handle_wsa_lookup_service_begin),
     ("wsalookupservicebegina", handle_wsa_lookup_service_begin),
-    ("wsalookupservicenextw", handle_wsa_lookup_service_next),
-    ("wsalookupservicenexta", handle_wsa_lookup_service_next),
+    ("wsalookupservicenextw", handle_wsa_lookup_service_next_w),
+    ("wsalookupservicenexta", handle_wsa_lookup_service_next_a),
     ("wsalookupserviceend", handle_wsa_lookup_service_end),
+    ("wsanspioctl", handle_wsa_nsp_ioctl),
     ("wsapoll", handle_wsa_poll),
     ("wsarecv", handle_wsa_recv),
     ("wsarecvfrom", handle_wsa_recv_from),
@@ -2911,26 +2986,387 @@ fn handle_wsa_create_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     finish(&mut *ctx.engine, handle)
 }
 
+// ── Namespace providers (NLA) ───────────────────────────────────────────────
+
 /// `WSASERVICE_NOT_FOUND` — no namespace provider answers the query.
 const WSASERVICE_NOT_FOUND: u32 = 10108;
 /// `WSA_E_NO_MORE` — the lookup has no further results.
 const WSA_E_NO_MORE: u32 = 10110;
+/// `WSA_INVALID_HANDLE` — the lookup handle names no open query
+/// (`winsock2.h`; the same number as `ERROR_INVALID_HANDLE`).
+const WSA_INVALID_HANDLE: u32 = 6;
+/// `WSA_IO_PENDING` — `WSANSPIoctl` queued the notification on the guest's
+/// `OVERLAPPED` instead of answering in the call.
+const WSA_IO_PENDING: u32 = 997;
 
-/// `WSALookupServiceBeginA/W`: WIE has no namespace providers (NLA, DNS
-/// service classes), so every query reports `WSASERVICE_NOT_FOUND`;
-/// Chromium's network-change notifier reads that as "connection unknown".
+/// `STATUS_PENDING` / `STATUS_CANCELLED` — the `OVERLAPPED.Internal` a queued
+/// namespace notification carries while in flight, and after its lookup closes.
+const STATUS_PENDING: u64 = 0x0000_0103;
+const STATUS_CANCELLED: u64 = 0xC000_0120;
+
+/// `WSAQUERYSETW`/`WSAQUERYSETA` size on x64 (`ws2def.h`). Every member but the
+/// two strings is a fixed-width value or a pointer, so the ANSI and wide forms
+/// share every offset.
+const WSAQUERYSET_SIZE: u64 = 120;
+const WSAQUERYSET_DW_SIZE: u64 = 0;
+const WSAQUERYSET_SERVICE_INSTANCE_NAME: u64 = 8;
+const WSAQUERYSET_NAME_SPACE: u64 = 40;
+const WSAQUERYSET_BLOB: u64 = 112;
+
+/// `NS_NLA` (`ws2def.h`) — the Network Location Awareness provider, which is
+/// how a Windows app asks "is this machine on a network, and is it the
+/// internet?" without touching an adapter table.
+const NS_NLA: u32 = 15;
+/// `LUP_RETURN_NAME` (`ws2def.h`): the caller wants
+/// `lpszServiceInstanceName`.
+const LUP_RETURN_NAME: u32 = 0x0010;
+/// `LUP_RETURN_BLOB`: the caller wants the provider data — the `NLA_BLOB`
+/// chain a connected network reports.
+const LUP_RETURN_BLOB: u32 = 0x0200;
+
+/// `NLA_BLOB` (`nlaapi.h`): `{type, dwSize, nextOffset}` is a 12-byte header,
+/// then the type-specific data. `nextOffset` is measured from the start of the
+/// blob that carries it, and 0 ends the chain.
+const NLA_BLOB_HEADER: u64 = 12;
+const NLA_BLOB_TYPE: u64 = 0;
+const NLA_BLOB_DW_SIZE: u64 = 4;
+const NLA_BLOB_NEXT_OFFSET: u64 = 8;
+/// `NLA_BLOB_DATA_TYPE` values WIE reports.
+const NLA_INTERFACE: u32 = 1;
+const NLA_CONNECTIVITY: u32 = 3;
+/// Offset of the blob's `union` — the type-specific data — from the start of
+/// the blob.
+const NLA_BLOB_DATA: u64 = NLA_BLOB_HEADER;
+/// `NLA_INTERFACE` data: `{dwType, dwSpeed, adapterName[128]}`, the name being
+/// `MAX_ADAPTER_NAME` UTF-16 characters.
+const NLA_INTERFACE_TYPE: u64 = 0;
+const NLA_INTERFACE_SPEED: u64 = 4;
+const NLA_INTERFACE_ADAPTER_NAME: u64 = 8;
+const NLA_INTERFACE_DATA: u64 = NLA_INTERFACE_ADAPTER_NAME + 128 * 2;
+/// `IF_TYPE_ETHERNET_CSMACD` (`ipifcons.h`) — the interface kind reported.
+const NLA_INTERFACE_ETHERNET: u32 = 6;
+/// `NLA_CONNECTIVITY` data: `{type, internet}`.
+const NLA_CONNECTIVITY_DATA: u64 = 8;
+/// `NLA_CONNECTIVITY_TYPE.NLA_NETWORK_MANAGED` — a network with a default
+/// route, which is the only kind WIE can vouch for.
+const NLA_NETWORK_MANAGED: u32 = 1;
+/// `NLA_INTERNET.NLA_INTERNET_YES` — the only connectivity WIE can vouch for.
+const NLA_INTERNET_YES: u32 = 2;
+/// Service instance name of the record: the friendly name of the routed
+/// adapter `GetAdaptersAddresses` reports.
+const NLA_NETWORK_NAME: &str = "Ethernet";
+/// Link speed reported for the interface, in bits per second (1 Gb/s — what a
+/// wired adapter of the kind [`NLA_NETWORK_NAME`] names reports).
+const NLA_INTERFACE_BITS_PER_SECOND: u32 = 1_000_000_000;
+
+/// `SIO_NSP_NOTIFY_CHANGE` (`nspapi.h`) — "tell me when this provider's state
+/// changes", completed through the `WSACOMPLETION` the caller passes.
+const SIO_NSP_NOTIFY_CHANGE: u32 = 0x4800_0019;
+/// `WSACOMPLETION` (`ws2def.h`): the completion type at +0, the union at +8,
+/// whose first member is always the `OVERLAPPED` that completes.
+const WSACOMPLETION_TYPE: u64 = 0;
+const WSACOMPLETION_OVERLAPPED: u64 = 8;
+/// `WSACOMPLETIONTYPE`: 0 answers in the call, 1-3 all carry an `OVERLAPPED`.
+const NSP_NOTIFY_IMMEDIATELY: u32 = 0;
+const NSP_NOTIFY_EVENT: u32 = 1;
+const NSP_NOTIFY_PORT: u32 = 2;
+const NSP_NOTIFY_APC: u32 = 3;
+
+/// Bytes the `NLA_BLOB` chain needs, given whether a default route exists.
+///
+/// An interface blob then a connectivity blob. Each blob carries its own offset
+/// to the next, so a consumer walks the chain rather than relying on the order.
+fn nla_blob_chain_bytes(connected: bool) -> u64 {
+    if !connected {
+        return 0;
+    }
+    (NLA_BLOB_HEADER + NLA_INTERFACE_DATA) + (NLA_BLOB_HEADER + NLA_CONNECTIVITY_DATA)
+}
+
+/// Write the `NLA_BLOB` chain at `base`: an interface blob, then the
+/// connectivity blob its offset names.
+fn write_nla_blob_chain(engine: &mut dyn wie_cpu::CpuEngine, base: u64, connected: bool) {
+    let interface_size = NLA_BLOB_HEADER + NLA_INTERFACE_DATA;
+    let total = usize::try_from(nla_blob_chain_bytes(connected)).unwrap_or(0);
+    if total == 0 {
+        return;
+    }
+    let zeros = vec![0_u8; total];
+    if let Err(error) = engine.mem_write(base, &zeros) {
+        tracing::warn!(%error, "NLA blob write failed");
+        return;
+    }
+    let data = base + NLA_BLOB_DATA;
+    let connectivity = base + interface_size;
+    // NLA_INTERFACE: which adapter, how fast, and what it is called.
+    drop(write_u32(engine, base + NLA_BLOB_TYPE, NLA_INTERFACE));
+    drop(write_u32(
+        engine,
+        base + NLA_BLOB_DW_SIZE,
+        u32::try_from(interface_size).unwrap_or(0),
+    ));
+    drop(write_u32(
+        engine,
+        base + NLA_BLOB_NEXT_OFFSET,
+        u32::try_from(interface_size).unwrap_or(0),
+    ));
+    drop(write_u32(
+        engine,
+        data + NLA_INTERFACE_TYPE,
+        NLA_INTERFACE_ETHERNET,
+    ));
+    drop(write_u32(
+        engine,
+        data + NLA_INTERFACE_SPEED,
+        NLA_INTERFACE_BITS_PER_SECOND,
+    ));
+    let name = NameEncoding::Wide.encode(NLA_NETWORK_NAME);
+    drop(engine.mem_write(data + NLA_INTERFACE_ADAPTER_NAME, &name));
+    // NLA_CONNECTIVITY: a managed network, with internet connectivity.
+    drop(write_u32(
+        engine,
+        connectivity + NLA_BLOB_TYPE,
+        NLA_CONNECTIVITY,
+    ));
+    drop(write_u32(
+        engine,
+        connectivity + NLA_BLOB_DW_SIZE,
+        u32::try_from(NLA_BLOB_HEADER + NLA_CONNECTIVITY_DATA).unwrap_or(0),
+    ));
+    drop(write_u32(engine, connectivity + NLA_BLOB_NEXT_OFFSET, 0));
+    drop(write_u32(
+        engine,
+        connectivity + NLA_BLOB_DATA,
+        NLA_NETWORK_MANAGED,
+    ));
+    drop(write_u32(
+        engine,
+        connectivity + NLA_BLOB_DATA + 4,
+        NLA_INTERNET_YES,
+    ));
+}
+
+/// `INT WSALookupServiceBeginA/W(LPWSAQUERYSET lpqsRestrictions,
+///                               DWORD dwControlFlags, LPHANDLE lphLookup)`
+///
+/// WIE runs no namespace providers except NLA, so a query in another namespace
+/// still reports `WSASERVICE_NOT_FOUND` — the honest "nothing answers that" a
+/// guest gets on a Windows box with the provider unregistered. The restrictions
+/// record carries only strings, so the ANSI and wide forms take the same path.
 fn handle_wsa_lookup_service_begin(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSASERVICE_NOT_FOUND)
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let restrictions = engine.read_rcx()?;
+    let _flags = engine.read_rdx()?;
+    let lookup_out = engine.read_r8()?;
+    if restrictions == 0 || lookup_out == 0 {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    let name_space = read_u32(engine, restrictions + WSAQUERYSET_NAME_SPACE)?;
+    if name_space != NS_NLA {
+        return finish_wsa_error(engine, state, WSASERVICE_NOT_FOUND);
+    }
+    let lookup = state.ws2().open_lookup();
+    write_u64(engine, lookup_out, lookup)?;
+    finish(engine, 0)
 }
 
-/// `WSALookupServiceNextA/W`: no lookup can be open, so nothing more.
-fn handle_wsa_lookup_service_next(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSA_E_NO_MORE)
+/// Shared body of `WSALookupServiceNextA`/`W`.
+///
+/// One record, then `WSA_E_NO_MORE`: this host has one connected network at
+/// most, and a host with no default route has none — the answer a Windows NLA
+/// provider gives on a disconnected machine, which Chromium reads as
+/// `CONNECTION_NONE`. The record lands inside the caller's own buffer (the
+/// `WSAQUERYSET` first, then the name, then the `NLA_BLOB` chain), which is
+/// where Windows puts it; a buffer too small for it reports the size needed and
+/// `WSAEFAULT` with nothing consumed.
+fn lookup_service_next_common(
+    ctx: &mut HandlerContext<'_>,
+    encoding: NameEncoding,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let lookup = engine.read_rcx()?;
+    let flags = low_u32(engine.read_rdx()?, "WSALookupServiceNext flags")?;
+    let length_out = engine.read_r8()?;
+    let result_va = engine.read_r9()?;
+    if length_out == 0 || result_va == 0 {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    if !state.ws2().has_lookup(lookup) {
+        return finish_wsa_error(engine, state, WSA_INVALID_HANDLE);
+    }
+    let connected = crate::iphlpapi::host_has_routed_interface();
+    if !connected || state.ws2().lookup_delivered(lookup) {
+        return finish_wsa_error(engine, state, WSA_E_NO_MORE);
+    }
+    let supplied = u64::from(read_u32(engine, length_out)?);
+    match write_nla_record(engine, result_va, supplied, flags, encoding, connected)? {
+        NlaRecord::Written(used) => {
+            write_u32(engine, length_out, u32::try_from(used).unwrap_or(u32::MAX))?;
+            state.ws2().mark_lookup_delivered(lookup);
+            finish(engine, 0)
+        }
+        NlaRecord::TooSmall(needed) => {
+            write_u32(
+                engine,
+                length_out,
+                u32::try_from(needed).unwrap_or(u32::MAX),
+            )?;
+            finish_wsa_error(engine, state, WSAEFAULT)
+        }
+    }
 }
 
-/// `WSALookupServiceEnd`: closing is always accepted.
+/// What [`write_nla_record`] did with the caller's buffer.
+enum NlaRecord {
+    /// The number of bytes the record occupies — what `*lpdwBufferLength`
+    /// reports back.
+    Written(u64),
+    /// The buffer could not hold the record; the value is the size it needs.
+    TooSmall(u64),
+}
+
+/// Write the record a `WSALookupServiceNext` on NLA returns into the caller's
+/// buffer at `result_va`: the `WSAQUERYSET`, then the name when the caller
+/// asked for it, then the `NLA_BLOB` chain when it asked for the provider data.
+///
+/// Windows writes the whole record into that one buffer and reports how much of
+/// it is used, which is why a caller that sizes it for the `WSAQUERYSET` alone
+/// gets `WSAEFAULT` with the size it needs — Chromium's network-change notifier
+/// reads exactly that, so the record is never silently truncated.
+fn write_nla_record(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    result_va: u64,
+    supplied: u64,
+    flags: u32,
+    encoding: NameEncoding,
+    connected: bool,
+) -> Result<NlaRecord> {
+    let name = if flags & LUP_RETURN_NAME != 0 {
+        encoding.encode(NLA_NETWORK_NAME)
+    } else {
+        Vec::new()
+    };
+    let blob_bytes = if flags & LUP_RETURN_BLOB != 0 {
+        nla_blob_chain_bytes(connected)
+    } else {
+        0
+    };
+    let name_bytes = u64::try_from(name.len()).unwrap_or(0);
+    let needed = WSAQUERYSET_SIZE
+        .saturating_add(name_bytes)
+        .saturating_add(blob_bytes);
+    let guest_dw_size = u64::from(read_u32(engine, result_va + WSAQUERYSET_DW_SIZE)?);
+    if supplied < needed || guest_dw_size < WSAQUERYSET_SIZE {
+        return Ok(NlaRecord::TooSmall(needed));
+    }
+    // Zero the span the record occupies, so a member the caller did not ask for
+    // reads NULL rather than whatever its buffer held.
+    let zeros = vec![0_u8; usize::try_from(needed).unwrap_or(0)];
+    engine.mem_write(result_va, &zeros)?;
+    write_u32(
+        engine,
+        result_va + WSAQUERYSET_DW_SIZE,
+        u32::try_from(WSAQUERYSET_SIZE).unwrap_or(0),
+    )?;
+    write_u32(engine, result_va + WSAQUERYSET_NAME_SPACE, NS_NLA)?;
+    let name_va = result_va + WSAQUERYSET_SIZE;
+    if !name.is_empty() {
+        engine.mem_write(name_va, &name)?;
+        write_u64(
+            engine,
+            result_va + WSAQUERYSET_SERVICE_INSTANCE_NAME,
+            name_va,
+        )?;
+    }
+    if blob_bytes != 0 {
+        let blob_va = name_va + name_bytes;
+        write_nla_blob_chain(engine, blob_va, connected);
+        write_u64(engine, result_va + WSAQUERYSET_BLOB, blob_va)?;
+    }
+    Ok(NlaRecord::Written(needed))
+}
+
+/// `INT WSALookupServiceNextW(HANDLE hLookup, DWORD dwControlFlags,
+///                            LPDWORD lpdwBufferLength,
+///                            LPWSAQUERYSETW lpqsResults)`
+fn handle_wsa_lookup_service_next_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    lookup_service_next_common(ctx, NameEncoding::Wide)
+}
+
+/// `INT WSALookupServiceNextA(...)` — the ANSI form.
+fn handle_wsa_lookup_service_next_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    lookup_service_next_common(ctx, NameEncoding::Ansi)
+}
+
+/// `INT WSALookupServiceEnd(HANDLE hLookup)`
+///
+/// Closing also completes the notifications the query left pending with
+/// `STATUS_CANCELLED`, which is what wakes a thread parked on one instead of
+/// leaving it waiting for a change that will never be reported.
 fn handle_wsa_lookup_service_end(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish(&mut *ctx.engine, 0)
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let lookup = engine.read_rcx()?;
+    let Some(notifications) = state.ws2().close_lookup(lookup) else {
+        return finish_wsa_error(engine, state, WSA_INVALID_HANDLE);
+    };
+    for overlapped in notifications {
+        crate::kernel32::os_floor::write_overlapped(engine, overlapped, STATUS_CANCELLED, 0);
+        crate::kernel32::os_floor::signal_overlapped_event(engine, state, overlapped);
+    }
+    finish(engine, 0)
+}
+
+/// `INT WSANSPIoctl(HANDLE hLookup, DWORD dwControlCode, LPVOID lpvInBuffer,
+///                  DWORD cbInBuffer, LPVOID lpvOutBuffer, DWORD cbOutBuffer,
+///                  LPDWORD lpcbBytesReturned, LPWSACOMPLETION lpCompletion)`
+///
+/// Only `SIO_NSP_NOTIFY_CHANGE` is answered, and the way Windows answers it:
+/// with `NSP_NOTIFY_IMMEDIATELY` the call reports "no change pending"; with an
+/// `OVERLAPPED` completion it returns `SOCKET_ERROR` and `WSA_IO_PENDING` and
+/// stays pending until the notification fires. WIE observes no provider state
+/// change, so it stays pending until `WSALookupServiceEnd` cancels it — the
+/// same "nothing has changed, so keep waiting" a machine on a stable network
+/// produces.
+fn handle_wsa_nsp_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let lookup = engine.read_rcx()?;
+    let control_code = low_u32(engine.read_rdx()?, "WSANSPIoctl control code")?;
+    let _in_buffer = engine.read_r8()?;
+    let _in_size = engine.read_r9()?;
+    let _out_buffer = arg(engine, 4)?;
+    let _out_size = arg(engine, 5)?;
+    let returned_out = arg(engine, 6)?;
+    let completion = arg(engine, 7)?;
+    if !state.ws2().has_lookup(lookup) {
+        return finish_wsa_error(engine, state, WSA_INVALID_HANDLE);
+    }
+    if control_code != SIO_NSP_NOTIFY_CHANGE {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    if returned_out != 0 {
+        write_u32(engine, returned_out, 0)?;
+    }
+    if completion == 0 {
+        return finish(engine, 0);
+    }
+    let kind = read_u32(engine, completion + WSACOMPLETION_TYPE)?;
+    if kind == NSP_NOTIFY_IMMEDIATELY {
+        return finish(engine, 0);
+    }
+    if !matches!(kind, NSP_NOTIFY_EVENT | NSP_NOTIFY_PORT | NSP_NOTIFY_APC) {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    let overlapped = read_u64(engine, completion + WSACOMPLETION_OVERLAPPED)?;
+    if overlapped == 0 {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    crate::kernel32::os_floor::write_overlapped(engine, overlapped, STATUS_PENDING, 0);
+    state.ws2().arm_lookup_notification(lookup, overlapped);
+    finish_wsa_error(engine, state, WSA_IO_PENDING)
 }
 
 fn handle_wsa_close_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -4166,5 +4602,359 @@ mod tests {
             SOCKET_ERROR
         );
         assert_eq!(state.process.last_error, WSAENOTSOCK);
+    }
+
+    // --- namespace provider (NLA) ---
+
+    /// Chromium's shape: a `WSAQUERYSET` whose only relevant member is
+    /// `dwNameSpace = NS_NLA`, a lookup handle out-parameter, and `LUP_RETURN_ALL`.
+    fn begin_nla_lookup(engine: &mut IcedCpu, state: &mut WinApiState) -> (u64, u64) {
+        const RESTRICTIONS: u64 = SCRATCH;
+        const LOOKUP_OUT: u64 = SCRATCH + 0x100;
+        drop(write_u32(engine, RESTRICTIONS, 120)); // dwSize
+        drop(write_u32(engine, RESTRICTIONS + 40, NS_NLA));
+        let mut zero = [0_u8; 8];
+        engine
+            .mem_write(LOOKUP_OUT, &mut zero)
+            .expect("clear the lookup handle cell");
+        write_args(engine, [RESTRICTIONS, 0x0FF0, LOOKUP_OUT, 0]);
+        let ret = dispatch(engine, state, "wsalookupservicebeginw");
+        assert_eq!(ret, 0, "an NLA query has a provider");
+        let lookup = read_u64(engine, LOOKUP_OUT).expect("lookup handle");
+        assert_ne!(lookup, 0, "Begin writes its handle");
+        (lookup, LOOKUP_OUT)
+    }
+
+    /// The record itself: the `WSAQUERYSET` at the head of the caller's buffer,
+    /// the service instance name right after it, `lpServiceClassId` NULL because
+    /// this provider has no registration table, and the `NLA_BLOB` chain the
+    /// caller asked for by passing `LUP_RETURN_ALL`.
+    #[test]
+    fn test_nla_record_carries_the_name_and_connectivity_blobs() {
+        let mut engine = test_engine();
+        const BUF: u64 = SCRATCH_ALT;
+        for byte in 0..64_u64 {
+            drop(write_u32(&mut engine, BUF + byte * 4, 0xdead_beef));
+        }
+        drop(write_u32(&mut engine, BUF, 120)); // the caller's dwSize
+        let written = write_nla_record(
+            &mut engine,
+            BUF,
+            1024,
+            LUP_RETURN_NAME | LUP_RETURN_BLOB,
+            NameEncoding::Wide,
+            true,
+        )
+        .expect("record write");
+        let NlaRecord::Written(used) = written else {
+            panic!("a 1 KiB buffer holds the record");
+        };
+        assert_eq!(
+            read_u32(&mut engine, BUF).expect("dwSize"),
+            120,
+            "the record keeps the caller's WSAQUERYSET size"
+        );
+        assert_eq!(
+            read_u32(&mut engine, BUF + WSAQUERYSET_NAME_SPACE).expect("dwNameSpace"),
+            NS_NLA
+        );
+        // lpServiceClassId is the third member; NULL because this provider has
+        // no registration table to name one from.
+        assert_eq!(
+            read_u64(&mut engine, BUF + 16).expect("lpServiceClassId"),
+            0
+        );
+
+        // The name: 8 UTF-16 characters plus a terminator, straight after the
+        // WSAQUERYSET.
+        let name_va = read_u64(&mut engine, BUF + WSAQUERYSET_SERVICE_INSTANCE_NAME)
+            .expect("lpszServiceInstanceName");
+        assert_eq!(name_va, BUF + WSAQUERYSET_SIZE);
+        let name = crate::kernel32::read_wide_string_from_cpu(&mut engine, name_va, 128)
+            .expect("read the service instance name");
+        assert_eq!(name, NLA_NETWORK_NAME);
+
+        // The blob chain: an interface blob whose nextOffset names a
+        // connectivity blob reporting internet connectivity.
+        let blob_va = read_u64(&mut engine, BUF + WSAQUERYSET_BLOB).expect("lpBlob");
+        assert_ne!(blob_va, 0, "LUP_RETURN_BLOB was asked for");
+        let interface_size = u32::try_from(NLA_BLOB_HEADER + NLA_INTERFACE_DATA).expect("size");
+        assert_eq!(
+            read_u32(&mut engine, blob_va + NLA_BLOB_TYPE).expect("blob type"),
+            NLA_INTERFACE
+        );
+        assert_eq!(
+            read_u32(&mut engine, blob_va + NLA_BLOB_DW_SIZE).expect("blob dwSize"),
+            interface_size
+        );
+        assert_eq!(
+            read_u32(&mut engine, blob_va + NLA_BLOB_NEXT_OFFSET).expect("nextOffset"),
+            interface_size,
+            "nextOffset is relative to the blob that carries it"
+        );
+        let adapter_va = blob_va + NLA_BLOB_DATA + NLA_INTERFACE_ADAPTER_NAME;
+        let adapter = crate::kernel32::read_wide_string_from_cpu(&mut engine, adapter_va, 128)
+            .expect("read the adapter name");
+        assert_eq!(adapter, NLA_NETWORK_NAME);
+        assert_eq!(
+            read_u32(&mut engine, blob_va + NLA_BLOB_DATA + NLA_INTERFACE_TYPE).expect("ifType"),
+            NLA_INTERFACE_ETHERNET
+        );
+
+        let connectivity_va = blob_va + u64::from(interface_size);
+        assert_eq!(
+            read_u32(&mut engine, connectivity_va + NLA_BLOB_TYPE).expect("blob type"),
+            NLA_CONNECTIVITY
+        );
+        assert_eq!(
+            read_u32(&mut engine, connectivity_va + NLA_BLOB_NEXT_OFFSET).expect("nextOffset"),
+            0,
+            "the connectivity blob ends the chain"
+        );
+        assert_eq!(
+            read_u32(&mut engine, connectivity_va + NLA_BLOB_DATA).expect("connectivity type"),
+            NLA_NETWORK_MANAGED
+        );
+        assert_eq!(
+            read_u32(&mut engine, connectivity_va + NLA_BLOB_DATA + 4).expect("internet"),
+            NLA_INTERNET_YES
+        );
+        assert_eq!(
+            used,
+            WSAQUERYSET_SIZE
+                + u64::try_from(NameEncoding::Wide.encode(NLA_NETWORK_NAME).len()).expect("len")
+                + u64::from(interface_size)
+                + NLA_BLOB_HEADER
+                + NLA_CONNECTIVITY_DATA,
+            "the reported length is the bytes the record occupies"
+        );
+    }
+
+    /// A buffer sized for the `WSAQUERYSET` alone cannot hold the blob chain:
+    /// nothing is written and the needed size comes back, which is the
+    /// `WSAEFAULT` Chromium treats as "there is a connection".
+    #[test]
+    fn test_nla_record_reports_the_size_a_small_buffer_needs() {
+        let mut engine = test_engine();
+        const BUF: u64 = SCRATCH_ALT;
+        drop(write_u32(&mut engine, BUF, 120));
+        let outcome = write_nla_record(
+            &mut engine,
+            BUF,
+            376,
+            LUP_RETURN_NAME | LUP_RETURN_BLOB,
+            NameEncoding::Wide,
+            true,
+        )
+        .expect("record write");
+        let NlaRecord::TooSmall(needed) = outcome else {
+            panic!("376 bytes cannot hold the blob chain");
+        };
+        assert_eq!(
+            needed,
+            WSAQUERYSET_SIZE
+                + 18 // "Ethernet" plus its terminator, UTF-16
+                + NLA_BLOB_HEADER
+                + NLA_INTERFACE_DATA
+                + NLA_BLOB_HEADER
+                + NLA_CONNECTIVITY_DATA
+        );
+        assert_eq!(
+            read_u32(&mut engine, BUF).expect("dwSize"),
+            120,
+            "a buffer that cannot hold the record is left untouched"
+        );
+    }
+
+    /// The lifetime the namespace API promises: one record per lookup, then
+    /// `WSA_E_NO_MORE`, and `End` frees the handle.
+    #[test]
+    fn test_nla_lookup_yields_one_record_then_no_more() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (lookup, _) = begin_nla_lookup(&mut engine, &mut state);
+
+        // Chromium's buffer: sizeof(WSAQUERYSET) + 256, asking for the name.
+        const LENGTH: u64 = SCRATCH_ALT;
+        const RESULT: u64 = SCRATCH_ALT + 0x100;
+        drop(write_u32(&mut engine, LENGTH, 376));
+        drop(write_u32(&mut engine, RESULT, 120));
+        write_args(
+            &mut engine,
+            [lookup, u64::from(LUP_RETURN_NAME), LENGTH, RESULT],
+        );
+        let first = dispatch(&mut engine, &mut state, "wsalookupservicenextw");
+        let connected = first == 0;
+        if connected {
+            assert_eq!(
+                read_u32(&mut engine, RESULT + WSAQUERYSET_NAME_SPACE).expect("dwNameSpace"),
+                NS_NLA
+            );
+            let name_va = read_u64(&mut engine, RESULT + WSAQUERYSET_SERVICE_INSTANCE_NAME)
+                .expect("lpszServiceInstanceName");
+            let name = crate::kernel32::read_wide_string_from_cpu(&mut engine, name_va, 128)
+                .expect("read the name");
+            assert_eq!(name, NLA_NETWORK_NAME);
+            assert_eq!(
+                read_u32(&mut engine, LENGTH).expect("length"),
+                120 + 18,
+                "the caller is told how much of its buffer is used"
+            );
+        } else {
+            assert_eq!(first, SOCKET_ERROR);
+            assert_eq!(
+                state.process.last_error, WSA_E_NO_MORE,
+                "a host with no default route has no connected network to report"
+            );
+        }
+
+        // A second call has nothing left either way.
+        write_args(
+            &mut engine,
+            [lookup, u64::from(LUP_RETURN_NAME), LENGTH, RESULT],
+        );
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsalookupservicenextw"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSA_E_NO_MORE);
+
+        // End frees the handle; a second End names nothing.
+        drop(engine.write_rcx(lookup));
+        assert_eq!(dispatch(&mut engine, &mut state, "wsalookupserviceend"), 0);
+        drop(engine.write_rcx(lookup));
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsalookupserviceend"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSA_INVALID_HANDLE);
+    }
+
+    /// A namespace with no provider still reports `WSASERVICE_NOT_FOUND` — the
+    /// honest answer, not a fabricated record.
+    #[test]
+    fn test_nla_query_in_another_namespace_finds_no_provider() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        const RESTRICTIONS: u64 = SCRATCH;
+        const LOOKUP_OUT: u64 = SCRATCH + 0x100;
+        drop(write_u32(&mut engine, RESTRICTIONS, 120));
+        drop(write_u32(&mut engine, RESTRICTIONS + 40, 12)); // NS_DNS
+        write_args(&mut engine, [RESTRICTIONS, 0x0FF0, LOOKUP_OUT, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsalookupservicebeginw"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSASERVICE_NOT_FOUND);
+        assert_eq!(
+            read_u64(&mut engine, LOOKUP_OUT).expect("lookup cell"),
+            0,
+            "a failed Begin writes no handle"
+        );
+    }
+
+    /// `WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE)` with an event completion stays
+    /// pending — the `OVERLAPPED` is armed and its event stays clear — and
+    /// `WSALookupServiceEnd` completes it as cancelled, which is what wakes a
+    /// thread parked on a provider that never changes.
+    #[test]
+    fn test_nsp_notify_change_stays_pending_until_the_lookup_ends() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (lookup, _) = begin_nla_lookup(&mut engine, &mut state);
+        let (event, event_object) = state.kernel.sync.register_event(true, false);
+
+        // Guest layout: a 40-byte OVERLAPPED with hEvent set, a WSACOMPLETION
+        // (type at +0, the OVERLAPPED pointer at +8) and the returned-size cell.
+        const OVERLAPPED_VA: u64 = SCRATCH_ALT;
+        const COMPLETION_VA: u64 = SCRATCH_ALT + 0x40;
+        const RETURNED_VA: u64 = SCRATCH_ALT + 0x80;
+        let mut overlapped = [0_u8; 40];
+        overlapped[0x18..0x20].copy_from_slice(&event.to_le_bytes());
+        engine
+            .mem_write(OVERLAPPED_VA, &overlapped)
+            .expect("write the OVERLAPPED");
+        drop(write_u32(&mut engine, COMPLETION_VA, NSP_NOTIFY_EVENT));
+        drop(write_u64(
+            &mut engine,
+            COMPLETION_VA + WSACOMPLETION_OVERLAPPED,
+            OVERLAPPED_VA,
+        ));
+
+        write_args(
+            &mut engine,
+            [lookup, u64::from(SIO_NSP_NOTIFY_CHANGE), 0, 0],
+        );
+        write_stack_args(&mut engine, &[0, 0, RETURNED_VA, COMPLETION_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsanspioctl"),
+            SOCKET_ERROR,
+            "a queued notification reports SOCKET_ERROR"
+        );
+        assert_eq!(state.process.last_error, WSA_IO_PENDING);
+        assert_eq!(
+            read_u64(&mut engine, OVERLAPPED_VA).expect("Internal"),
+            STATUS_PENDING
+        );
+        assert!(
+            !event_object.is_signaled(),
+            "nothing has changed on this host, so the event stays clear"
+        );
+
+        drop(engine.write_rcx(lookup));
+        assert_eq!(dispatch(&mut engine, &mut state, "wsalookupserviceend"), 0);
+        assert_eq!(
+            read_u64(&mut engine, OVERLAPPED_VA).expect("Internal"),
+            STATUS_CANCELLED,
+            "closing the lookup completes the pending notification"
+        );
+        assert!(
+            event_object.is_signaled(),
+            "the parked waiter wakes instead of hanging"
+        );
+    }
+
+    /// The immediate completion type answers in the call, and an unknown
+    /// control code or a stale handle is rejected rather than queued.
+    #[test]
+    fn test_nsp_ioctl_rejects_what_it_cannot_queue() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (lookup, _) = begin_nla_lookup(&mut engine, &mut state);
+        const COMPLETION_VA: u64 = SCRATCH_ALT;
+        drop(write_u32(
+            &mut engine,
+            COMPLETION_VA,
+            NSP_NOTIFY_IMMEDIATELY,
+        ));
+
+        // NSP_NOTIFY_IMMEDIATELY: "no change is pending", answered in the call.
+        write_args(
+            &mut engine,
+            [lookup, u64::from(SIO_NSP_NOTIFY_CHANGE), 0, 0],
+        );
+        write_stack_args(&mut engine, &[0, 0, 0, COMPLETION_VA]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsanspioctl"), 0);
+
+        // An unsupported control code.
+        write_args(&mut engine, [lookup, 0x1234_5678, 0, 0]);
+        write_stack_args(&mut engine, &[0, 0, 0, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsanspioctl"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSAEINVAL);
+
+        // A handle that names no lookup.
+        write_args(
+            &mut engine,
+            [lookup + 0x1000, u64::from(SIO_NSP_NOTIFY_CHANGE), 0, 0],
+        );
+        write_stack_args(&mut engine, &[0, 0, 0, COMPLETION_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsanspioctl"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSA_INVALID_HANDLE);
     }
 }
