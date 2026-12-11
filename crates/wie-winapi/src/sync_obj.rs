@@ -1340,6 +1340,15 @@ impl SemaphoreObject {
         }
     }
 
+    /// Non-consuming readiness: whether a unit is available right now.
+    ///
+    /// The threadpool's poll needs to know a wait *would* succeed without taking
+    /// the unit, because it produces no guest acquisition until it dispatches.
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.state.lock().is_ok_and(|g| g.count > 0)
+    }
+
     /// Wait until a unit is available (decrements). Returns false on timeout.
     pub fn wait(&self, timeout_ms: u32) -> bool {
         let Ok(mut guard) = self.state.lock() else {
@@ -2247,6 +2256,42 @@ impl WaitTarget {
         }
     }
 
+    /// Non-consuming readiness: whether a wait would succeed right now.
+    ///
+    /// The threadpool polls its armed waits on every park, so its probe must not
+    /// acquire: [`Self::try_wait`] takes the signal (an auto-reset event, a
+    /// semaphore unit), and a poll is not an acquisition — a consuming probe
+    /// here would steal the wakeup from the guest thread the signal belongs to
+    /// and, for a semaphore, drain one unit per poll.
+    pub fn is_signaled(&self) -> bool {
+        match self {
+            Self::Thread(t) => t.is_finished(),
+            Self::Event(e) => e.is_signaled(),
+            Self::Semaphore(s) => s.is_available(),
+            Self::DirectoryWatch(d) => d.try_wait(),
+            Self::Process(p) => p.is_finished(),
+        }
+    }
+
+    /// Take the signal one satisfied wait performs, the acquisition a fired
+    /// threadpool wait does on the guest's behalf.
+    ///
+    /// Only the acquiring object types consume: an auto-reset event is reset and
+    /// a semaphore unit is taken, exactly as if a guest thread had won the wait.
+    /// A manual-reset event, a thread, a process and a directory watch have
+    /// nothing to take — their readiness is not consumed by being observed.
+    pub fn consume_signal(&self) {
+        match self {
+            Self::Event(e) => {
+                let _acquired = e.wait(0);
+            }
+            Self::Semaphore(s) => {
+                let _acquired = s.try_acquire();
+            }
+            Self::Thread(_) | Self::DirectoryWatch(_) | Self::Process(_) => {}
+        }
+    }
+
     /// Register an inbox-parked waiter on this object (wait-enter).
     ///
     /// Call BEFORE the first readiness check: a signal landing between the
@@ -2488,6 +2533,61 @@ mod wait_registry_tests {
                 .signaled,
             "auto-reset consume cleared the signal"
         );
+    }
+
+    /// The threadpool's readiness probe must not acquire.
+    ///
+    /// `poll_threadpool` runs on every park, so its probe is not an acquisition:
+    /// it must leave an auto-reset event signalled and a semaphore's count
+    /// untouched. A consuming probe would drain one semaphore unit per poll and
+    /// steal an auto-reset wakeup from the guest thread it belongs to.
+    #[test]
+    fn readiness_probe_does_not_consume_an_auto_reset_signal() {
+        let event = Arc::new(EventObject::new(false, true));
+        let target = WaitTarget::Event(Arc::clone(&event));
+        for _ in 0..5 {
+            assert!(target.is_signaled(), "an auto-reset signal stays readable");
+        }
+        assert!(
+            event.is_signaled(),
+            "five probes must not have taken the signal"
+        );
+
+        let semaphore = Arc::new(SemaphoreObject::new(2, 4));
+        let target = WaitTarget::Semaphore(Arc::clone(&semaphore));
+        for _ in 0..5 {
+            assert!(target.is_signaled(), "a unit is available");
+        }
+        assert_eq!(
+            semaphore.state.lock().expect("count").count,
+            2,
+            "probing must not drain units"
+        );
+    }
+
+    /// A fired wait is the acquisition: `consume_signal` takes exactly one unit,
+    /// and leaves a manual-reset event signalled for the other waiters.
+    #[test]
+    fn consume_signal_takes_one_acquisition() {
+        let auto_reset = WaitTarget::Event(Arc::new(EventObject::new(false, true)));
+        auto_reset.consume_signal();
+        assert!(
+            !auto_reset.is_signaled(),
+            "an auto-reset fire clears the signal"
+        );
+
+        let manual = WaitTarget::Event(Arc::new(EventObject::new(true, true)));
+        manual.consume_signal();
+        assert!(
+            manual.is_signaled(),
+            "a manual-reset fire leaves the signal set for the rest"
+        );
+
+        let semaphore = Arc::new(SemaphoreObject::new(1, 4));
+        let target = WaitTarget::Semaphore(Arc::clone(&semaphore));
+        target.consume_signal();
+        assert_eq!(semaphore.state.lock().expect("count").count, 0);
+        assert!(!target.is_signaled(), "the last unit is gone");
     }
 
     /// A finite timeout returns `false` at its deadline, and not before it: a
