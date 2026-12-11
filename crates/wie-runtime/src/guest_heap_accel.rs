@@ -48,23 +48,16 @@ use crate::hooks::RuntimeFakeApiEntry;
 use crate::memory::RuntimeMemoryLayout;
 use anyhow::{Context, Result};
 use wie_cpu::guest_layout::{
-    HEAP_CTRL_BUMP_OFFSET, HEAP_CTRL_HEAD_BASE, HEAP_CTRL_SIZE, HEAP_TCACHE_BLOCK_SIZE,
-    HEAP_TCACHE_CAP, HEAP_TCACHE_COUNT_OFFSET, HEAP_TCACHE_ENTRY_STRIDE, HEAP_TCACHE_HEAD_OFFSET,
-    HEAP_TCACHE_REFILL, HEAP_TCACHE_SLOT_COUNT, HEAP_TCACHE_SLOT_STRIDE, HEAP_TCACHE_TAIL_OFFSET,
-    TEB_HEAP_TCACHE_OFFSET,
+    HEAP_ACCEL_CODE_BASE, HEAP_ACCEL_CODE_SIZE, HEAP_ACCEL_CODE_STRIDE, HEAP_ARENA_WINDOW_BASE,
+    HEAP_ARENA_WINDOW_SIZE, HEAP_CTL_FLAGS_OFFSET, HEAP_CTL_LIMIT_OFFSET, HEAP_CTL_LO_OFFSET,
+    HEAP_CTL_MAGIC, HEAP_CTL_MAGIC_OFFSET, HEAP_CTL_WINDOW_BASE, HEAP_CTL_WINDOW_END_OFFSET,
+    HEAP_CTL_WINDOW_SIZE, HEAP_CTRL_BUMP_OFFSET, HEAP_CTRL_HEAD_BASE, HEAP_STUB_MAX_BYTES,
+    HEAP_TCACHE_BLOCK_SIZE, HEAP_TCACHE_CAP, HEAP_TCACHE_COUNT_OFFSET, HEAP_TCACHE_ENTRY_STRIDE,
+    HEAP_TCACHE_HEAD_OFFSET, HEAP_TCACHE_REFILL, HEAP_TCACHE_SLOT_COUNT, HEAP_TCACHE_SLOT_STRIDE,
+    HEAP_TCACHE_TAIL_OFFSET, TEB_HEAP_TCACHE_OFFSET,
 };
 use wie_winapi::port::{HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD, SIZE_CLASSES};
 
-/// Bytes reserved for each helper inside the `guest_heap_code` page.
-///
-/// Half the page each: the class table dominates both bodies (24 compare/branch
-/// pairs for the rounding ladder, plus the free path's exact-match table), and
-/// the lock-free loops add a few hundred more. The size is a compile-checked
-/// budget rather than a guess — [`emit_heap_alloc_stub`] and
-/// [`emit_heap_free_stub`] fail the session when a body outgrows it, and a
-/// helper that silently ran into the next one would be an unexplainable guest
-/// fault.
-const HEAP_STUB_MAX_BYTES: u64 = 0x800;
 use wie_winapi::port::{WinApiId, encode_alias};
 
 /// Layout of the in-guest heap control block and helper code region.
@@ -91,7 +84,6 @@ pub(crate) struct GuestHeapAccelConfig {
 impl GuestHeapAccelConfig {
     #[must_use]
     pub(crate) fn from_layout(layout: &RuntimeMemoryLayout) -> Self {
-        let code = layout.guest_heap_code.base;
         let heap_end = layout
             .process_heap
             .base
@@ -101,8 +93,8 @@ impl GuestHeapAccelConfig {
             heap_base: layout.process_heap.base,
             heap_end,
             process_heap_handle: layout.process_heap_handle,
-            alloc_impl_va: code,
-            free_impl_va: code + HEAP_STUB_MAX_BYTES,
+            alloc_impl_va: HEAP_ACCEL_CODE_BASE,
+            free_impl_va: HEAP_ACCEL_CODE_BASE + HEAP_ACCEL_CODE_STRIDE,
             alloc_fallback_va: encode_alias(WinApiId::Kernel32Heapalloc),
             free_fallback_va: encode_alias(WinApiId::Kernel32Heapfree),
         }
@@ -118,12 +110,57 @@ pub(crate) fn install_guest_heap_accel(
 ) -> Result<GuestHeapAccelConfig> {
     let config = GuestHeapAccelConfig::from_layout(layout);
 
-    // Zero the control block (bump cursor, padding, every `{ head, tag }` cell)
-    // and start the bump cursor at the arena base.
-    let mut ctrl = vec![0_u8; HEAP_CTRL_SIZE];
-    ctrl[..8].copy_from_slice(&config.heap_base.to_le_bytes());
+    // A created heap's handle is its control block's guest VA, so the window
+    // those blocks live in has to be mapped before the guest can hold one — and
+    // mapping it here also reserves it from the guest's own `VirtualAlloc`.
     engine
-        .mem_write(config.ctrl_va, &ctrl)
+        .mem_map(
+            HEAP_CTL_WINDOW_BASE,
+            usize::try_from(HEAP_CTL_WINDOW_SIZE).context("heap control window size")?,
+            wie_cpu::RwxPerms::READ_WRITE,
+        )
+        .context("failed to map the created-heap control window")?;
+    engine
+        .mem_map(
+            HEAP_ACCEL_CODE_BASE,
+            usize::try_from(HEAP_ACCEL_CODE_SIZE).context("heap accel code size")?,
+            wie_cpu::RwxPerms::ALL,
+        )
+        .context("failed to map the heap helper code window")?;
+    // The created heaps' arenas come out of this reservation, never out of the
+    // general `VirtualAlloc` space: an arena taken from there can land in a
+    // range another subsystem owns (the worker-stack window is the one that
+    // bit), and the symptom is an unrelated thread-creation failure under load.
+    engine
+        .virtual_alloc(
+            HEAP_ARENA_WINDOW_BASE,
+            usize::try_from(HEAP_ARENA_WINDOW_SIZE).context("heap arena window size")?,
+            wie_cpu::MEM_RESERVE,
+            wie_cpu::protect::PAGE_READWRITE,
+        )
+        .context("failed to reserve the created-heap arena window")?;
+
+    // Zero the process heap's control block and plant the constants the stubs
+    // read through the same displacements a created heap uses: the bump cursor,
+    // the bump limit (this arena's end), the "not a created heap" magic, no
+    // default flags, and the arena's bounds. The block's own layout is
+    // otherwise unchanged.
+    let mut ctrl = vec![0_u8; 0x1000];
+    let mut plant = |offset: u64, value: u64| {
+        if let Some(at) = usize::try_from(offset)
+            .ok()
+            .and_then(|at| ctrl.get_mut(at..at + 8))
+        {
+            at.copy_from_slice(&value.to_le_bytes());
+        }
+    };
+    plant(HEAP_CTRL_BUMP_OFFSET, config.heap_base);
+    plant(HEAP_CTL_LIMIT_OFFSET, config.heap_end);
+    plant(HEAP_CTL_LO_OFFSET, config.heap_base);
+    plant(HEAP_CTL_WINDOW_END_OFFSET, config.heap_end);
+    let ctrl_len = usize::try_from(HEAP_CTL_WINDOW_END_OFFSET).unwrap_or(0) + 8;
+    engine
+        .mem_write(config.ctrl_va, ctrl.get(..ctrl_len).unwrap_or(&ctrl))
         .context("failed to init guest heap control block")?;
 
     emit_heap_alloc_stub(engine, &config)?;
@@ -246,18 +283,28 @@ const R9: u8 = 9;
 const R10: u8 = 10;
 const R11: u8 = 11;
 const R12: u8 = 12;
+const R13: u8 = 13;
+const R14: u8 = 14;
+const R15: u8 = 15;
 
-/// `push rbx; push rbp; push rsi; push rdi; push r12`.
+/// `push rbx; push rbp; push rsi; push rdi; push r12; push r13; push r14;
+/// push r15`.
 ///
-/// Every non-volatile register the helpers mutate, plus `r12`, which keeps the
-/// caller's requested size across the `cmpxchg16b`s that own `rbx`.
+/// Every non-volatile register the helpers mutate, plus the four keepers a
+/// handle dispatch needs: `r12` holds the caller's requested size across the
+/// `cmpxchg16b`s that own `rbx`, `r13` the heap's control block, and `r14`/`r15`
+/// its arena bounds.
 fn emit_push(code: &mut Vec<u8>) {
-    code.extend_from_slice(&[0x53, 0x55, 0x56, 0x57, 0x41, 0x54]);
+    code.extend_from_slice(&[
+        0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+    ]);
 }
 
 /// The matching pops, in reverse order.
 fn emit_pop(code: &mut Vec<u8>) {
-    code.extend_from_slice(&[0x41, 0x5c, 0x5f, 0x5e, 0x5d, 0x5b]);
+    code.extend_from_slice(&[
+        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B,
+    ]);
 }
 
 /// `mov reg, imm64`.
@@ -319,22 +366,136 @@ fn emit_jmp32(code: &mut Vec<u8>) -> usize {
     code.len() - 4
 }
 
-/// `mov reg, ctrl + HEAP_CTRL_HEAD_BASE + class * 16` — the `{ head, tag }` cell
+/// `mov reg, core + HEAP_CTRL_HEAD_BASE + class * 16` — the `{ head, tag }` cell
 /// of the class in `ebp`. Clobbers `rcx`, which every call site has finished
 /// with.
-fn emit_shared_cell(code: &mut Vec<u8>, reg: u8, ctrl_va: u64) {
-    emit_mov_imm64(code, reg, ctrl_va + HEAP_CTRL_HEAD_BASE);
+fn emit_shared_cell(code: &mut Vec<u8>, reg: u8, core: u8) {
     emit_mov_reg(code, RCX, RBP);
     code.extend_from_slice(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4 (16-byte cells)
+    emit_mov_reg(code, reg, core);
     emit_add_reg(code, reg, RCX);
+    emit_add_imm8(code, reg, HEAP_CTRL_HEAD_BASE as u8);
 }
 
-/// `cmp rax, imm64; jcc rel32` — the arena bounds check on a free-list head.
+/// `cmp rax, reg; jcc rel32` — the arena bounds check on a free-list head.
 /// Returns the displacement offset.
-fn emit_cmp_rax_imm64_jcc(code: &mut Vec<u8>, value: u64, condition: u8) -> usize {
-    emit_mov_imm64(code, RCX, value);
-    code.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+fn emit_cmp_rax_reg_jcc(code: &mut Vec<u8>, reg: u8, condition: u8) -> usize {
+    emit_cmp(code, RAX, reg);
     emit_jcc32(code, condition)
+}
+
+// ── A small 64-bit encoder for the fields a heap handle leads to ──────
+
+/// REX prefix for an instruction whose memory operand is based at `base` and
+/// whose register operand is `reg`.
+fn rex_w(reg: u8, base: u8) -> u8 {
+    0x48 | (u8::from(reg >= 8) << 2) | u8::from(base >= 8)
+}
+
+/// `disp32` operand of a `mod=10` memory reference.
+///
+/// Every heap field is reached this way on purpose: `mod=00` with `rm = 101`
+/// would be RIP-relative, and a `rsp`/`r12` base would need a SIB byte. No
+/// emitter below passes either.
+fn push_disp32(code: &mut Vec<u8>, disp: u64) {
+    code.extend_from_slice(&u32::try_from(disp).unwrap_or(0).to_le_bytes());
+}
+
+/// `mov dst, [base + disp32]` (64-bit).
+fn emit_mov_reg_mem(code: &mut Vec<u8>, dst: u8, base: u8, disp: u64) {
+    code.push(rex_w(dst, base));
+    code.push(0x8B);
+    code.push(0x80 | ((dst & 7) << 3) | (base & 7));
+    push_disp32(code, disp);
+}
+
+/// `cmp a, b` — the flags are those of `a - b`.
+fn emit_cmp(code: &mut Vec<u8>, a: u8, b: u8) {
+    code.push(0x48 | (u8::from(b >= 8) << 2) | u8::from(a >= 8));
+    code.push(0x39);
+    code.push(0xC0 | ((b & 7) << 3) | (a & 7));
+}
+
+/// `sub dst, src`.
+fn emit_sub(code: &mut Vec<u8>, dst: u8, src: u8) {
+    code.push(0x48 | (u8::from(src >= 8) << 2) | u8::from(dst >= 8));
+    code.push(0x29);
+    code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+}
+
+/// `or dst, [base + disp32]` — how a heap's default flags reach the call flags.
+fn emit_or_reg_mem(code: &mut Vec<u8>, dst: u8, base: u8, disp: u64) {
+    code.push(rex_w(dst, base));
+    code.push(0x0B);
+    code.push(0x80 | ((dst & 7) << 3) | (base & 7));
+    push_disp32(code, disp);
+}
+
+/// `lock cmpxchg [base + 0], rcx` — 64-bit compare-and-swap with the expected
+/// value in `rax` and the replacement in `rcx`.
+fn emit_lock_cmpxchg_mem(code: &mut Vec<u8>, base: u8) {
+    code.push(0xF0);
+    code.push(rex_w(RCX, base));
+    code.push(0x0F);
+    code.push(0xB1);
+    code.push(0x80 | ((RCX & 7) << 3) | (base & 7));
+    push_disp32(code, 0);
+}
+
+/// `lock cmpxchg16b [base + 0]` — the 128-bit swap on a `{ head, tag }` cell,
+/// `rdx:rax` expected and `rcx:rbx` replacement.
+fn emit_lock_cmpxchg16b_mem(code: &mut Vec<u8>, base: u8) {
+    code.push(0xF0);
+    code.push(rex_w(RCX, base));
+    code.push(0x0F);
+    code.push(0xC7);
+    code.push(0x80 | (0x08) | (base & 7));
+    push_disp32(code, 0);
+}
+
+/// Handle dispatch shared by the two helpers: `r13` ends up holding the control
+/// block of the heap passed in `r10`, `r14`/`r15` that heap's arena bounds, `rsi`
+/// this thread's cache block (the process heap only), and `r11` the caller's
+/// flags widened with the heap's own defaults.
+///
+/// Returns the displacement offsets of the branches that give up and hand the
+/// call to the host: anything that is not the process heap and not a live
+/// created heap (out of the control-block window, or the magic was cleared by
+/// `HeapDestroy`).
+fn emit_heap_dispatch(code: &mut Vec<u8>, config: &GuestHeapAccelConfig) -> Vec<usize> {
+    let mut to_fallback = Vec::new();
+
+    emit_mov_imm64(code, RAX, config.process_heap_handle);
+    emit_cmp(code, RAX, R10);
+    let je_process = emit_jcc32(code, 0x84);
+
+    // A created heap's handle is its control block's VA: in-window, then magic.
+    emit_mov_reg(code, RAX, R10);
+    emit_mov_imm64(code, RCX, HEAP_CTL_WINDOW_BASE);
+    emit_sub(code, RAX, RCX);
+    emit_mov_imm64(code, RCX, HEAP_CTL_WINDOW_SIZE);
+    emit_cmp(code, RAX, RCX);
+    to_fallback.push(emit_jcc32(code, 0x83)); // jae: outside the window
+    emit_mov_reg_mem(code, RAX, R10, HEAP_CTL_MAGIC_OFFSET);
+    emit_mov_imm64(code, RCX, HEAP_CTL_MAGIC);
+    emit_cmp(code, RAX, RCX);
+    to_fallback.push(emit_jcc32(code, 0x85)); // jne: not a live created heap
+    emit_mov_reg(code, R13, R10);
+    code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi — no cache for created heaps
+    let jmp_have_core = emit_jmp32(code);
+
+    let process = code.len();
+    patch_rel32(code, je_process, je_process + 4, process);
+    emit_mov_imm64(code, R13, config.ctrl_va);
+    emit_load_tcache(code, RSI);
+    let have_core = code.len();
+    patch_rel32(code, jmp_have_core, jmp_have_core + 4, have_core);
+
+    // Both heaps keep the same fields at the same displacements.
+    emit_mov_reg_mem(code, R14, R13, HEAP_CTL_LO_OFFSET);
+    emit_mov_reg_mem(code, R15, R13, HEAP_CTL_LIMIT_OFFSET);
+    emit_or_reg_mem(code, R11, R13, HEAP_CTL_FLAGS_OFFSET);
+    to_fallback
 }
 
 // Compile-time gates: the emitted immediates are single bytes, and the entry
@@ -346,6 +507,11 @@ const _: () = assert!(HEAP_TCACHE_COUNT_OFFSET == 16);
 const _: () = assert!(HEAP_CTRL_HEAD_BASE == 16);
 const _: () = assert!(HEAP_TCACHE_CAP <= 127);
 const _: () = assert!(HEAP_TCACHE_REFILL <= 127);
+// The stubs' block bounds and cell offsets are `disp32` immediates, and the
+// free path stores the class size into an 8-byte header.
+const _: () = assert!(HEAP_CTL_MAGIC_OFFSET < 0x1000);
+const _: () = assert!(HEAP_CTRL_HEAD_BASE + (HEAP_SIZE_CLASS_COUNT as u64) * 16 <= 0x1000);
+const _: () = assert!(HEAP_STUB_MAX_BYTES == HEAP_ACCEL_CODE_STRIDE);
 
 // ── HeapAlloc guest implementation ────────────────────────────────────
 
@@ -367,10 +533,10 @@ fn emit_heap_alloc_stub(
     // a 0x5b0 request reached the arena as a garbage size.
     emit_mov_reg(&mut code_bytes, R12, R8); // r12 = size (survives the CASes)
 
-    // if hHeap != process_heap_handle → fallback
-    emit_mov_imm64(&mut code_bytes, RAX, config.process_heap_handle);
-    code_bytes.extend_from_slice(&[0x4C, 0x39, 0xD0]); // cmp rax, r10
-    let jne_fb1 = emit_jcc32(&mut code_bytes, 0x85);
+    // Which heap: the process heap, a live created heap, or the host's problem.
+    // Both kinds of heap then run the same body, off the bounds and control
+    // block the dispatch left in `r14`/`r15`/`r13`.
+    let to_fallback = emit_heap_dispatch(&mut code_bytes, config);
 
     // size == 0 → allocate the minimum block. `HeapAlloc(h, 0, 0)` returns a
     // freeable pointer on Windows, and the host `GuestHeap` does the same, so a
@@ -425,7 +591,8 @@ fn emit_heap_alloc_stub(
     emit_mov_reg(&mut code_bytes, R9, RBX);
 
     // ── fast path: this thread's cache, no atomics at all ──────────
-    emit_load_tcache(&mut code_bytes, RSI); // rsi = cache block (0 = none)
+    // `rsi` is the cache block the dispatch loaded — zero for a created heap,
+    // which has no per-thread cache and goes straight to its shared lists.
     code_bytes.extend_from_slice(&[0x48, 0x85, 0xF6]); // test rsi, rsi
     let jz_shared_pop = emit_jcc32(&mut code_bytes, 0x84);
 
@@ -455,7 +622,7 @@ fn emit_heap_alloc_stub(
     let refill = code_bytes.len();
     emit_mov_reg(&mut code_bytes, RDI, RSI);
     emit_add_reg(&mut code_bytes, RDI, RAX); // rdi = this class's cache entry
-    emit_shared_cell(&mut code_bytes, R8, config.ctrl_va); // r8 = shared cell
+    emit_shared_cell(&mut code_bytes, R8, R13); // r8 = shared cell
     let refill_loop = code_bytes.len();
     code_bytes.extend_from_slice(&[0x48, 0x83, 0x7F, 0x10, HEAP_TCACHE_REFILL as u8]); // cmp qword [rdi+16], REFILL
     let jae_refill_done = emit_jcc8(&mut code_bytes, 0x73);
@@ -464,14 +631,14 @@ fn emit_heap_alloc_stub(
     code_bytes.extend_from_slice(&[0x49, 0x8B, 0x50, 0x08]); // mov rdx, [r8+8]  tag
     code_bytes.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
     let jz_refill_done = emit_jcc32(&mut code_bytes, 0x84);
-    let refill_bad_lo = emit_cmp_rax_imm64_jcc(&mut code_bytes, config.heap_base, 0x82);
-    let refill_bad_hi = emit_cmp_rax_imm64_jcc(&mut code_bytes, config.heap_end, 0x83);
+    let refill_bad_lo = emit_cmp_rax_reg_jcc(&mut code_bytes, R14, 0x82);
+    let refill_bad_hi = emit_cmp_rax_reg_jcc(&mut code_bytes, R15, 0x83);
     // `cmpxchg16b` takes the replacement as RCX:RBX = high:low, and the low
     // half is the pointer: new head in RBX, bumped tag in RCX.
     code_bytes.extend_from_slice(&[0x48, 0x8B, 0x18]); // mov rbx, [rax]  new low = next
     emit_mov_reg(&mut code_bytes, RCX, RDX); // rcx = tag
     code_bytes.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx -> new high = tag + 1
-    code_bytes.extend_from_slice(&[0xF0, 0x49, 0x0F, 0xC7, 0x08]); // lock cmpxchg16b [r8]
+    emit_lock_cmpxchg16b_mem(&mut code_bytes, R8);
     let jne_refill = emit_jcc32(&mut code_bytes, 0x85);
     code_bytes.extend_from_slice(&[0x48, 0x8B, 0x0F]); // mov rcx, [rdi]  cache head
     code_bytes.extend_from_slice(&[0x48, 0x89, 0x08]); // mov [rax], rcx  block.next
@@ -519,18 +686,18 @@ fn emit_heap_alloc_stub(
 
     // ── shared list: pop one block, no cache involved ──────────────
     let shared_pop = code_bytes.len();
-    emit_shared_cell(&mut code_bytes, R8, config.ctrl_va); // r8 = cell
+    emit_shared_cell(&mut code_bytes, R8, R13); // r8 = cell
     let sp_retry = code_bytes.len();
     code_bytes.extend_from_slice(&[0x49, 0x8B, 0x00]); // mov rax, [r8]
     code_bytes.extend_from_slice(&[0x49, 0x8B, 0x50, 0x08]); // mov rdx, [r8+8]
     code_bytes.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
     let jz_bump = emit_jcc32(&mut code_bytes, 0x84);
-    let sp_bad_lo = emit_cmp_rax_imm64_jcc(&mut code_bytes, config.heap_base, 0x82);
-    let sp_bad_hi = emit_cmp_rax_imm64_jcc(&mut code_bytes, config.heap_end, 0x83);
+    let sp_bad_lo = emit_cmp_rax_reg_jcc(&mut code_bytes, R14, 0x82);
+    let sp_bad_hi = emit_cmp_rax_reg_jcc(&mut code_bytes, R15, 0x83);
     code_bytes.extend_from_slice(&[0x48, 0x8B, 0x18]); // mov rbx, [rax]  new low = next
     emit_mov_reg(&mut code_bytes, RCX, RDX); // rcx = tag
     code_bytes.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx -> new high = tag + 1
-    code_bytes.extend_from_slice(&[0xF0, 0x49, 0x0F, 0xC7, 0x08]); // lock cmpxchg16b [r8]
+    emit_lock_cmpxchg16b_mem(&mut code_bytes, R8);
     let jne_sp = emit_jcc32(&mut code_bytes, 0x85);
     code_bytes.extend_from_slice(&[0x4C, 0x89, 0x48, 0xF8]); // mov [rax-8], r9
     emit_mov_reg(&mut code_bytes, RDI, RAX); // rdi = block
@@ -540,7 +707,7 @@ fn emit_heap_alloc_stub(
     // A `lock cmpxchg` loop rather than `lock xadd`: the arena-end check and
     // the reservation must be one step, and `xadd` would have to be undone.
     let bump = code_bytes.len();
-    emit_mov_imm64(&mut code_bytes, R8, config.ctrl_va + HEAP_CTRL_BUMP_OFFSET);
+    emit_mov_reg(&mut code_bytes, R8, R13); // r8 = &bump (ctrl + 0)
     let bump_retry = code_bytes.len();
     code_bytes.extend_from_slice(&[0x49, 0x8B, 0x00]); // mov rax, [r8]  cursor
     emit_mov_reg(&mut code_bytes, RDI, RAX); // rdi = cursor
@@ -548,10 +715,9 @@ fn emit_heap_alloc_stub(
     code_bytes.extend_from_slice(&[0x48, 0x83, 0xE7, 0xF0]); // and rdi, ~15 -> payload
     emit_mov_reg(&mut code_bytes, RCX, RDI); // rcx = payload
     emit_add_reg(&mut code_bytes, RCX, R9); // rcx += class size -> new cursor
-    emit_mov_imm64(&mut code_bytes, RBX, config.heap_end);
-    code_bytes.extend_from_slice(&[0x48, 0x39, 0xD9]); // cmp rcx, rbx
+    emit_cmp(&mut code_bytes, RCX, R15); // past the committed top?
     let ja_oom = emit_jcc32(&mut code_bytes, 0x87);
-    code_bytes.extend_from_slice(&[0xF0, 0x49, 0x0F, 0xB1, 0x08]); // lock cmpxchg [r8], rcx
+    emit_lock_cmpxchg_mem(&mut code_bytes, R8); // lock cmpxchg [r8], rcx
     let jne_bump = emit_jcc32(&mut code_bytes, 0x85);
     code_bytes.extend_from_slice(&[0x4C, 0x89, 0x4F, 0xF8]); // mov [rdi-8], r9
     let jmp_ret4 = emit_jmp32(&mut code_bytes);
@@ -583,7 +749,9 @@ fn emit_heap_alloc_stub(
     emit_mov_imm64(&mut code_bytes, RAX, config.alloc_fallback_va);
     code_bytes.extend_from_slice(&[0xFF, 0xE0]); // jmp rax
 
-    patch_rel32(&mut code_bytes, jne_fb1, jne_fb1 + 4, fallback);
+    for site in to_fallback {
+        patch_rel32(&mut code_bytes, site, site + 4, fallback);
+    }
     patch_rel32(&mut code_bytes, jnz_sized, jnz_sized + 4, sized);
     patch_rel32(&mut code_bytes, ja_large, ja_large + 4, fallback);
     patch_rel32(&mut code_bytes, ja_no_class, ja_no_class + 4, fallback);
@@ -639,7 +807,7 @@ fn emit_heap_alloc_stub(
     engine
         .mem_write(config.alloc_impl_va, &code_bytes)
         .context("failed to write guest HeapAlloc impl")?;
-    if code_bytes.len() >= usize::try_from(HEAP_STUB_MAX_BYTES).unwrap_or(0x800) {
+    if code_bytes.len() >= usize::try_from(HEAP_STUB_MAX_BYTES).unwrap_or(0x1000) {
         anyhow::bail!("HeapAlloc guest impl too large: {} bytes", code_bytes.len());
     }
     Ok(())
@@ -662,17 +830,15 @@ fn emit_heap_free_stub(
     code_bytes.extend_from_slice(&[0x48, 0x85, 0xFF]); // test rdi, rdi
     let jz_ok = emit_jcc32(&mut code_bytes, 0x84);
 
-    emit_mov_imm64(&mut code_bytes, RAX, config.process_heap_handle);
-    code_bytes.extend_from_slice(&[0x4C, 0x39, 0xD0]); // cmp rax, r10
-    let jne_fb = emit_jcc32(&mut code_bytes, 0x85);
+    // Which heap: the process heap, a live created heap, or the host's problem.
+    // `r14`/`r15` are that heap's bounds, so a block that belongs to a
+    // different heap falls through to the host, which reports it.
+    let mut to_fallback = emit_heap_dispatch(&mut code_bytes, config);
 
-    emit_mov_imm64(&mut code_bytes, RAX, config.heap_base);
-    code_bytes.extend_from_slice(&[0x48, 0x39, 0xC7]); // cmp rdi, base
-    let jb_fb = emit_jcc32(&mut code_bytes, 0x82);
-
-    emit_mov_imm64(&mut code_bytes, RAX, config.heap_end);
-    code_bytes.extend_from_slice(&[0x48, 0x39, 0xC7]); // cmp rdi, end
-    let jae_fb = emit_jcc32(&mut code_bytes, 0x83);
+    emit_cmp(&mut code_bytes, RDI, R14); // cmp mem, lo
+    to_fallback.push(emit_jcc32(&mut code_bytes, 0x82));
+    emit_cmp(&mut code_bytes, RDI, R15); // cmp mem, hi
+    to_fallback.push(emit_jcc32(&mut code_bytes, 0x83));
 
     code_bytes.extend_from_slice(&[0x48, 0x8B, 0x5F, 0xF8]); // rbx = [rdi-8] size
     code_bytes.extend_from_slice(&[0x48, 0x85, 0xDB]); // test rbx, rbx
@@ -712,7 +878,8 @@ fn emit_heap_free_stub(
     }
 
     // ── fast path: push onto this thread's cache ───────────────────
-    emit_load_tcache(&mut code_bytes, RSI); // rsi = cache block (0 = none)
+    // `rsi` came from the dispatch: the TEB's cache block for the process heap,
+    // zero for a created heap (only the process heap keeps caches).
     code_bytes.extend_from_slice(&[0x48, 0x85, 0xF6]); // test rsi, rsi
     let jz_shared_push = emit_jcc32(&mut code_bytes, 0x84);
 
@@ -737,7 +904,7 @@ fn emit_heap_free_stub(
 
     // ── flush: the whole cached chain in one CAS ───────────────────
     let flush = code_bytes.len();
-    emit_shared_cell(&mut code_bytes, R9, config.ctrl_va); // r9 = shared cell
+    emit_shared_cell(&mut code_bytes, R9, R13); // r9 = shared cell
     // The chain is `rdi` (the block just cached) down to the cached tail, and
     // the tail's link is the only one that has to be spliced onto the shared
     // head.
@@ -749,7 +916,7 @@ fn emit_heap_free_stub(
     emit_mov_reg(&mut code_bytes, RBX, RDI); // rbx = chain head (new low half)
     emit_mov_reg(&mut code_bytes, RCX, RDX); // rcx = tag
     code_bytes.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx -> tag + 1
-    code_bytes.extend_from_slice(&[0xF0, 0x49, 0x0F, 0xC7, 0x09]); // lock cmpxchg16b [r9]
+    emit_lock_cmpxchg16b_mem(&mut code_bytes, R9);
     let jne_flush = emit_jcc32(&mut code_bytes, 0x85);
     // The cache entry is empty again: head, tail and count all clear.
     emit_mov_reg(&mut code_bytes, RAX, RBP);
@@ -765,7 +932,7 @@ fn emit_heap_free_stub(
     // a pop that allocates it in between would otherwise have the header wiped
     // under it, and the block's next free would read as a double free.
     code_bytes.extend_from_slice(&[0x48, 0xC7, 0x47, 0xF8, 0, 0, 0, 0]); // mov qword [rdi-8], 0
-    emit_shared_cell(&mut code_bytes, R9, config.ctrl_va); // r9 = shared cell
+    emit_shared_cell(&mut code_bytes, R9, R13); // r9 = shared cell
     let sp_retry = code_bytes.len();
     code_bytes.extend_from_slice(&[0x49, 0x8B, 0x01]); // mov rax, [r9]
     code_bytes.extend_from_slice(&[0x49, 0x8B, 0x51, 0x08]); // mov rdx, [r9+8]
@@ -773,7 +940,7 @@ fn emit_heap_free_stub(
     emit_mov_reg(&mut code_bytes, RBX, RDI); // rbx = block
     emit_mov_reg(&mut code_bytes, RCX, RDX); // rcx = tag
     code_bytes.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx
-    code_bytes.extend_from_slice(&[0xF0, 0x49, 0x0F, 0xC7, 0x09]); // lock cmpxchg16b [r9]
+    emit_lock_cmpxchg16b_mem(&mut code_bytes, R9);
     let jne_sp = emit_jcc32(&mut code_bytes, 0x85);
 
     let success = code_bytes.len();
@@ -782,13 +949,13 @@ fn emit_heap_free_stub(
     code_bytes.push(0xC3); // ret
 
     // A zeroed size header is this block's freed marker, so a second free of
-    // the same pointer lands here. Windows reports that as
-    // ERROR_INVALID_HANDLE and returns FALSE, and the host handler this stub
-    // stands in for does the same — it cannot be left to the fallback, because
-    // the fallback heap has no record of a block this stub allocated.
+    // the same pointer lands here. Windows reports a double free as FALSE with
+    // ERROR_INVALID_PARAMETER, and so does the host handler this stub stands in
+    // for — it cannot be left to the fallback, because the host heap has no
+    // record of a block this stub allocated on a created heap.
     let double_free = code_bytes.len();
     code_bytes.extend_from_slice(&[0xB8]);
-    code_bytes.extend_from_slice(&wie_winapi::port::ERROR_INVALID_HANDLE.to_le_bytes()); // mov eax, err
+    code_bytes.extend_from_slice(&wie_winapi::port::ERROR_INVALID_PARAMETER.to_le_bytes()); // mov eax, err
     code_bytes.extend_from_slice(&[0x65, 0x89, 0x04, 0x25]); // mov [gs:disp32], eax
     code_bytes.extend_from_slice(
         &u32::try_from(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET)
@@ -809,9 +976,9 @@ fn emit_heap_free_stub(
     code_bytes.extend_from_slice(&[0xFF, 0xE0]); // jmp rax
 
     patch_rel32(&mut code_bytes, jz_ok, jz_ok + 4, success);
-    patch_rel32(&mut code_bytes, jne_fb, jne_fb + 4, fallback);
-    patch_rel32(&mut code_bytes, jb_fb, jb_fb + 4, fallback);
-    patch_rel32(&mut code_bytes, jae_fb, jae_fb + 4, fallback);
+    for site in to_fallback {
+        patch_rel32(&mut code_bytes, site, site + 4, fallback);
+    }
     patch_rel32(&mut code_bytes, jz_fb, jz_fb + 4, double_free);
     patch_rel32(&mut code_bytes, ja_fb, ja_fb + 4, fallback);
     patch_rel32(&mut code_bytes, jmp_fb2, jmp_fb2 + 4, fallback);
@@ -830,7 +997,7 @@ fn emit_heap_free_stub(
     engine
         .mem_write(config.free_impl_va, &code_bytes)
         .context("failed to write guest HeapFree impl")?;
-    if code_bytes.len() >= usize::try_from(HEAP_STUB_MAX_BYTES).unwrap_or(0x800) {
+    if code_bytes.len() >= usize::try_from(HEAP_STUB_MAX_BYTES).unwrap_or(0x1000) {
         anyhow::bail!("HeapFree guest impl too large: {} bytes", code_bytes.len());
     }
     Ok(())
@@ -840,11 +1007,11 @@ fn emit_heap_free_stub(
 #[allow(clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Register};
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
     use wie_cpu::CpuEngine;
 
-    const ALLOC_VA: u64 = 0x7000_0040_7000;
-    const FREE_VA: u64 = 0x7000_0040_7800;
+    const ALLOC_VA: u64 = HEAP_ACCEL_CODE_BASE;
+    const FREE_VA: u64 = HEAP_ACCEL_CODE_BASE + HEAP_ACCEL_CODE_STRIDE;
 
     /// A config with the real class ladder and recognisable addresses, so a
     /// wrong displacement shows up in a listing.
@@ -863,19 +1030,20 @@ mod tests {
 
     /// Emit one helper and read its body back.
     ///
-    /// The two helpers share one `guest_heap_code` page in a session, so the
-    /// test maps both halves: a body that outgrew its half would otherwise be
-    /// read back truncated.
+    /// Each helper owns one page of the code window in a session, and the page
+    /// after it is the next helper's: the test maps both, so a body that
+    /// outgrew its own page would be read back truncated instead of running
+    /// into the neighbour.
     fn emit_bytes(
         emit: fn(&mut dyn wie_cpu::CpuEngine, &GuestHeapAccelConfig) -> anyhow::Result<()>,
         va: u64,
     ) -> Vec<u8> {
         let mut engine = wie_cpu::IcedCpu::open_x86_64();
         engine
-            .mem_map(ALLOC_VA & !0xFFF, 0x2000, wie_cpu::RwxPerms::ALL)
+            .mem_map(HEAP_ACCEL_CODE_BASE, 0x2000, wie_cpu::RwxPerms::ALL)
             .expect("map stub page");
         emit(&mut engine, &test_config()).expect("emit helper");
-        let mut bytes = vec![0_u8; 0x800];
+        let mut bytes = vec![0_u8; 0x1000];
         engine.mem_read(va, &mut bytes).expect("read back helper");
         bytes
     }
@@ -1180,5 +1348,107 @@ mod tests {
             1,
             "one atomic 8-byte compare-and-swap advances the bump cursor"
         );
+    }
+
+    /// Both helpers validate a `HeapCreate` handle in guest code: a range check
+    /// against the control-block window, then the magic word — no host lookup,
+    /// no handle table under a lock.
+    #[test]
+    fn emitted_helpers_dispatch_on_a_created_heap_handle() {
+        for (name, va, emit) in [
+            (
+                "HeapAlloc",
+                ALLOC_VA,
+                emit_heap_alloc_stub
+                    as fn(&mut dyn wie_cpu::CpuEngine, &GuestHeapAccelConfig) -> anyhow::Result<()>,
+            ),
+            ("HeapFree", FREE_VA, emit_heap_free_stub),
+        ] {
+            let listing = disassemble(&emit_bytes(emit, va), va);
+            let immediates: Vec<u64> = listing
+                .iter()
+                .filter(|i| {
+                    format!("{:?}", i.mnemonic()) == "Mov" && i.op1_kind() == OpKind::Immediate64
+                })
+                .map(|i| i.immediate64())
+                .collect();
+            assert!(
+                immediates.contains(&HEAP_CTL_MAGIC),
+                "{name}: the handle's magic word is never compared"
+            );
+            assert!(
+                immediates.contains(&HEAP_CTL_WINDOW_BASE),
+                "{name}: the handle is not range-checked against the control-block window"
+            );
+            assert!(
+                immediates.contains(&HEAP_CTL_WINDOW_SIZE),
+                "{name}: the control-block window's span is not compared"
+            );
+            // A memory operand on the handle itself: the magic check reads the
+            // block, and the bounds come from its tail.
+            let handle_reads: Vec<u64> = listing
+                .iter()
+                .filter(|i| {
+                    let mnemonic = format!("{:?}", i.mnemonic());
+                    (mnemonic == "Mov" || mnemonic == "Or") && i.memory_displacement64() != 0
+                })
+                .map(|i| i.memory_displacement64())
+                .collect();
+            for (field, what) in [
+                (HEAP_CTL_MAGIC_OFFSET, "the magic word"),
+                (HEAP_CTL_LO_OFFSET, "the arena's low bound"),
+                (HEAP_CTL_LIMIT_OFFSET, "the arena's committed top"),
+                (HEAP_CTL_FLAGS_OFFSET, "the heap's default flags"),
+            ] {
+                assert!(
+                    handle_reads.contains(&field),
+                    "{name}: {what} at +{field:#x} is never read off the handle"
+                );
+            }
+        }
+    }
+
+    /// The stubs no longer bake the process heap's arena into the instruction
+    /// stream: the bounds arrive in `r14`/`r15` from the control block, which is
+    /// what lets one body serve every heap.
+    #[test]
+    fn emitted_helpers_take_the_arena_bounds_from_the_control_block() {
+        let config = test_config();
+        for (name, va, emit) in [
+            (
+                "HeapAlloc",
+                ALLOC_VA,
+                emit_heap_alloc_stub
+                    as fn(&mut dyn wie_cpu::CpuEngine, &GuestHeapAccelConfig) -> anyhow::Result<()>,
+            ),
+            ("HeapFree", FREE_VA, emit_heap_free_stub),
+        ] {
+            let listing = disassemble(&emit_bytes(emit, va), va);
+            let immediates: Vec<u64> = listing
+                .iter()
+                .filter(|i| {
+                    format!("{:?}", i.mnemonic()) == "Mov" && i.op1_kind() == OpKind::Immediate64
+                })
+                .map(|i| i.immediate64())
+                .collect();
+            assert!(
+                !immediates.contains(&config.heap_base),
+                "{name}: the process heap's base is still an immediate"
+            );
+            assert!(
+                !immediates.contains(&config.heap_end),
+                "{name}: the process heap's end is still an immediate"
+            );
+            // The bounds land in r14/r15 once, in the dispatch.
+            let bounds_loads = listing
+                .iter()
+                .filter(|i| format!("{:?}", i.mnemonic()) == "Mov")
+                .filter(|i| {
+                    let dst = i.op0_register();
+                    dst == Register::R14 || dst == Register::R15
+                })
+                .count();
+            assert_eq!(bounds_loads, 2, "{name}: one load per arena bound");
+        }
     }
 }
