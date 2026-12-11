@@ -971,6 +971,8 @@ pub fn handle_release_semaphore(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
             let prev_u = u32::from_ne_bytes(prev.to_ne_bytes());
             write_guest_u32(engine, prev_out, prev_u)?;
         }
+        // Releasing units is a signal: fire any registered threadpool wait.
+        crate::kernel32::os_floor::poll_threadpool_for_signal(engine, state, handle);
         state.process.last_error = 0;
         ret_u64(engine, 1, "ReleaseSemaphore")
     } else {
@@ -1478,6 +1480,9 @@ pub(crate) fn handle_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         _ => false,
     };
     if is_event {
+        // A signal is what queues a registered threadpool wait's callback, which
+        // is host work: fire it here, before the guest thread returns.
+        crate::kernel32::os_floor::poll_threadpool_for_signal(engine, state, handle);
         state.process.last_error = 0;
         ctx.finish(1)
     } else {

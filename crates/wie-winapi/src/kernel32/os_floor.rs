@@ -529,6 +529,10 @@ struct TpDispatch {
     /// The object handle.
     object: u64,
     callback: u64,
+    /// For a wait, the kernel handle it watches; `0` for every other kind. The
+    /// signal is taken from it once the callback thread exists — a fire is the
+    /// acquisition, so a poll that produced no dispatch must not take it.
+    target: u64,
     /// The Win64 argument registers for this ABI.
     args: [u64; 4],
 }
@@ -690,6 +694,17 @@ impl TpRuntime {
             .collect()
     }
 
+    /// Whether any armed wait is watching `target`.
+    ///
+    /// The signal path calls this before polling: most signals satisfy no
+    /// threadpool wait, and a full poll is a kernel-handle resolve plus a spawn
+    /// attempt per armed wait.
+    fn waits_armed_on(&self, target: u64) -> bool {
+        self.waits
+            .values()
+            .any(|wait| wait.armed && wait.target == target)
+    }
+
     /// Callbacks that are due now, up to the concurrency cap.
     ///
     /// `signaled` holds the wait targets the caller already observed as
@@ -712,6 +727,7 @@ impl TpRuntime {
                 kind: TpKind::Work,
                 object: handle,
                 callback: work.callback,
+                target: 0,
                 args: [TP_CALLBACK_INSTANCE, work.parameter, handle, 0],
             });
             budget = budget.saturating_sub(1);
@@ -735,6 +751,7 @@ impl TpRuntime {
                 kind: TpKind::Simple,
                 object: handle,
                 callback: simple.callback,
+                target: 0,
                 args,
             });
             budget = budget.saturating_sub(1);
@@ -763,6 +780,7 @@ impl TpRuntime {
                 kind: TpKind::Timer,
                 object: handle,
                 callback: timer.callback,
+                target: 0,
                 args: [TP_CALLBACK_INSTANCE, timer.parameter, handle, 0],
             });
             budget = budget.saturating_sub(1);
@@ -810,6 +828,7 @@ impl TpRuntime {
                 },
                 object: handle,
                 callback: wait.callback,
+                target: wait.target,
                 args,
             });
             budget = budget.saturating_sub(1);
@@ -2977,7 +2996,7 @@ pub fn poll_threadpool(engine: &mut dyn CpuEngine, state: &mut crate::WinApiStat
         let mut set = HashSet::new();
         for target in targets {
             if crate::kernel32::sync::resolve_wait_target(state, target)
-                .is_some_and(|object| object.try_wait())
+                .is_some_and(|object| object.is_signaled())
             {
                 let _ = set.insert(target);
             }
@@ -2994,10 +3013,46 @@ pub fn poll_threadpool(engine: &mut dyn CpuEngine, state: &mut crate::WinApiStat
             dispatch.entry_args(),
         );
         match outcome {
-            Ok((handle, tid)) if handle != 0 => tp_lock(&runtime).note_started(tid, dispatch),
+            Ok((handle, tid)) if handle != 0 => {
+                tp_lock(&runtime).note_started(tid, dispatch);
+                // The fire is the acquisition: a wait on an auto-reset event or
+                // a semaphore takes its signal now, once, on the guest's behalf.
+                if dispatch.target != 0
+                    && let Some(target) =
+                        crate::kernel32::sync::resolve_wait_target(state, dispatch.target)
+                {
+                    target.consume_signal();
+                }
+            }
             _ => tp_lock(&runtime).requeue(dispatch),
         }
     }
+}
+
+/// Fire the threadpool wait that `handle`'s signal just satisfied.
+///
+/// Windows queues a registered wait's callback *inside* `SetEvent` /
+/// `ReleaseSemaphore`: the threadpool owns its own threads, so no other guest
+/// thread has to be doing anything for the callback to run. WIE dispatches a
+/// callback by spawning a guest thread, which needs the engine and the state, so
+/// the signalling handler runs the poll itself. Without this a signal that lands
+/// while every other guest thread is parked — a message pump inside
+/// `GetQueuedCompletionStatus`, a bounded `WaitForSingleObject` — is seen only at
+/// the next park boundary that happens to drain, which for an idle guest is
+/// never, and the callback the guest is waiting on never runs.
+///
+/// Cheap when nothing is registered: the armed-wait scan runs before any handle
+/// resolution.
+pub fn poll_threadpool_for_signal(
+    engine: &mut dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    handle: u64,
+) {
+    let runtime = Arc::clone(state.os_floor().threadpool());
+    if !tp_lock(&runtime).waits_armed_on(handle) {
+        return;
+    }
+    poll_threadpool(engine, state);
 }
 
 /// Drop the per-thread bookkeeping of callback threads that have returned.
@@ -4548,6 +4603,93 @@ mod tests {
         h.set_regs(wait, 0, 0, 0);
         assert_eq!(h.call_ok(handle_unregister_wait), 0);
         assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
+    }
+
+    /// A signal that lands *after* the registration fires the callback from the
+    /// signal itself, with no other thread having to park.
+    ///
+    /// This is the Chromium `ObjectWatcher` shape: `WSAEventSelect` associates an
+    /// event, `connect` pends, `RegisterWaitForSingleObject` arms it, and the
+    /// FD_CONNECT signal arrives later on the network thread. Before the signal
+    /// hook existed the callback ran only when some other guest thread happened to
+    /// drain the spawn queue, so a guest whose other threads were all parked (a
+    /// message pump in `GetQueuedCompletionStatus`, a bounded
+    /// `WaitForSingleObject`) never saw it.
+    #[test]
+    fn threadpool_signal_fires_an_armed_wait_without_another_park() {
+        let mut h = Harness::new();
+        let (event, _object) = h.state.kernel.sync.register_event(true, false);
+        let out_va = 0xC058;
+        h.set_regs(out_va, event, CALLBACK, PARAMETER);
+        h.stack_args(&[u64::from(crate::INFINITE), 0x0000_0008]);
+        assert_eq!(h.call_ok(handle_register_wait_for_single_object), 1);
+        let wait = read_u64(&mut h.engine, out_va).expect("wait handle");
+
+        // Nothing for a signal nobody sent, and nothing for a handle no wait
+        // watches: the hook is a poll only when a registration is interested.
+        let (other, _other_object) = h.state.kernel.sync.register_event(true, true);
+        poll_threadpool_for_signal(&mut h.engine, &mut h.state, other);
+        assert!(
+            h.state.kernel.sync.pending_spawns.is_empty(),
+            "an unrelated signal spawns nothing"
+        );
+
+        // The event's own signal is the dispatch.
+        assert!(h.state.kernel.sync.signal_event(event));
+        poll_threadpool_for_signal(&mut h.engine, &mut h.state, event);
+        assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
+        let spawn = h.state.kernel.sync.pending_spawns[0].clone();
+        assert_eq!(spawn.start_address, CALLBACK);
+        let context = h
+            .state
+            .saved_thread_context(spawn.tid)
+            .expect("wait context");
+        assert_eq!(context.gpr[1], PARAMETER, "RCX = lpParameter");
+        assert_eq!(context.gpr[2], 0, "RDX = FALSE: the wait fired");
+
+        // WT_EXECUTEONLYONCE: the registration is spent, so a second signal
+        // must not manufacture a second callback thread.
+        h.state.kernel.sync.pending_spawns.clear();
+        assert!(h.state.kernel.sync.signal_event(event));
+        poll_threadpool_for_signal(&mut h.engine, &mut h.state, event);
+        assert!(
+            h.state.kernel.sync.pending_spawns.is_empty(),
+            "an only-once wait does not re-fire"
+        );
+        let armed = {
+            let tp = h.threadpool();
+            tp.waits.get(&wait).is_some_and(|w| w.armed)
+        };
+        assert!(!armed, "the fired registration is disarmed");
+    }
+
+    /// A fired wait takes the signal it consumed, and a semaphore's unit is
+    /// taken exactly once — by the fire, not by the readiness probe.
+    #[test]
+    fn threadpool_fire_takes_exactly_one_acquisition() {
+        let mut h = Harness::new();
+        let (semaphore, _object) = h.state.kernel.sync.register_semaphore(2, 4);
+        let out_va = 0xC060;
+        h.set_regs(out_va, semaphore, CALLBACK, PARAMETER);
+        h.stack_args(&[u64::from(crate::INFINITE), 0x0000_0008]);
+        assert_eq!(h.call_ok(handle_register_wait_for_single_object), 1);
+
+        // Three polls see the signalled target and produce one fire; the two
+        // units a consuming probe would have drained stay in the semaphore.
+        poll_threadpool(&mut h.engine, &mut h.state);
+        poll_threadpool(&mut h.engine, &mut h.state);
+        assert_eq!(
+            h.state.kernel.sync.pending_spawns.len(),
+            1,
+            "one fire, and the only-once registration is spent"
+        );
+        let count = match h.state.kernel.sync.object(semaphore) {
+            Some(crate::KernelObject::Semaphore(sem)) => {
+                sem.state.lock().map(|g| g.count).unwrap_or(-1)
+            }
+            _ => -1,
+        };
+        assert_eq!(count, 1, "the fire took one unit, not one per poll");
     }
 
     #[test]

@@ -1404,6 +1404,10 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     if let Some(outcome) = settled {
         if let Some(event) = state.ws2().record_connect_outcome(socket, outcome) {
             state.kernel.sync.signal_event(event);
+            // FD_CONNECT is the signal `base::win::ObjectWatcher` registers its
+            // callback on, so the callback has to be queued by this signal —
+            // not by whichever guest thread next happens to poll.
+            crate::kernel32::os_floor::poll_threadpool_for_signal(engine, state, event);
         }
     }
     if err != 0 {
@@ -3595,6 +3599,15 @@ fn handle_wsa_close_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 fn handle_wsa_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let ok = ctx.state.kernel.sync.signal_event(handle);
+    if ok {
+        // Same rule as `SetEvent`: the signal queues a registered threadpool
+        // wait's callback, so it fires before the guest thread returns.
+        crate::kernel32::os_floor::poll_threadpool_for_signal(
+            &mut *ctx.engine,
+            &mut *ctx.state,
+            handle,
+        );
+    }
     finish(&mut *ctx.engine, u64::from(ok))
 }
 
