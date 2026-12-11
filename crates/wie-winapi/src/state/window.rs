@@ -1337,6 +1337,17 @@ pub enum WinApiControlSignal {
         /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError` when
         /// `STARTF_USESTDHANDLES` was requested — the child's std handles.
         std_handles: Option<[u64; 3]>,
+        /// `CREATE_SUSPENDED`: build the child session, then hold its primary
+        /// thread at suspend count 1 instead of running it.
+        ///
+        /// The child's image, PEB/TEB, handles and address space exist and
+        /// `PROCESS_INFORMATION` is returned, so the parent can set the child up
+        /// (`VirtualAllocEx`/`WriteProcessMemory`, a job object) and then
+        /// `ResumeThread` it — or `TerminateProcess` it, in which case it must
+        /// never run at all. Chromium's sandbox creates every child this way, and
+        /// a child that started on its own was the orphan a failed launch left
+        /// behind.
+        create_suspended: bool,
     },
 
     /// `DuplicateHandle` names a source or target process that is not the
