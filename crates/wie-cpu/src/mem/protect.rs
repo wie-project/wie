@@ -39,6 +39,22 @@ pub const PAGE_EXECUTE: u32 = 0x10;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 /// Execute + read + write.
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+/// Read, and a write takes a private copy of the page.
+///
+/// WIE maps no page as a shared file view — every guest page is a private
+/// anonymous page — so "write-fault into a copy" and "write" are the same
+/// answer, and a copy-on-write page is a writable one. Chromium's sandbox
+/// protects its child's `ntdll` stub with exactly this value before patching
+/// it, which is the launch that fails if it is refused.
+pub const PAGE_WRITECOPY: u32 = 0x08;
+/// The same, for code: execute + read, private on write.
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+/// `PAGE_NOCACHE | PAGE_WRITECOMBINE`: cache hints a guest may OR into a
+/// protection.
+///
+/// Windows treats them as hints on top of a protection rather than as
+/// protections of their own, so they are masked off before the value is parsed.
+pub const PAGE_CACHE_HINTS: u32 = 0x200 | 0x400;
 
 /// Kind of guest memory access for software permission checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,13 +118,13 @@ impl PageProtect {
     /// which callers surface as `ERROR_INVALID_PARAMETER`.
     #[must_use]
     pub fn from_win32(value: u32) -> Option<Self> {
-        match value {
+        match value & !PAGE_CACHE_HINTS {
             PAGE_NOACCESS => Some(Self::NoAccess),
             PAGE_READONLY => Some(Self::ReadOnly),
-            PAGE_READWRITE => Some(Self::ReadWrite),
+            PAGE_READWRITE | PAGE_WRITECOPY => Some(Self::ReadWrite),
             PAGE_EXECUTE => Some(Self::Execute),
             PAGE_EXECUTE_READ => Some(Self::ExecuteRead),
-            PAGE_EXECUTE_READWRITE => Some(Self::ExecuteReadWrite),
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => Some(Self::ExecuteReadWrite),
             _ => None,
         }
     }
