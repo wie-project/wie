@@ -3597,6 +3597,36 @@ pub(crate) fn handle_tp_noop_true(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 
 // ── Job Objects ─────────────────────────────────────────────────────────────
 
+/// Create a job object: allocate its handle, then record it in this table.
+///
+/// The record is what `SetInformationJobObject`, `QueryInformationJobObject`
+/// and `IsProcessInJob` look the handle up in, so a handle without one answers
+/// `ERROR_INVALID_HANDLE` — which Chromium's sandbox broker reports as
+/// `SBOX_ERROR_CANNOT_INIT_JOB` and the guest prints as
+/// `GPU process launch failed: error_code=47`. A named job is also entered in
+/// `jobs_by_name`, where `OpenJobObjectW/A` resolves it.
+pub(crate) fn create_job_object(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut crate::WinApiState,
+    name_va: u64,
+    wide: bool,
+) -> Result<u64> {
+    let name = if name_va == 0 {
+        None
+    } else if wide {
+        Some(read_wide_string_from_cpu(engine, name_va, 256)?.to_ascii_lowercase())
+    } else {
+        Some(read_ansi_string_from_cpu(engine, name_va, 256)?.to_ascii_lowercase())
+    };
+    let handle = state.kernel.sync.next_handle.as_u64();
+    state.kernel.sync.next_handle = crate::KernelHandle::from(handle.wrapping_add(4));
+    state.os_floor().jobs.insert(handle, JobObject::default());
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        state.os_floor().jobs_by_name.insert(name, handle);
+    }
+    Ok(handle)
+}
+
 pub(crate) fn handle_open_job_object_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -5251,5 +5281,34 @@ mod tests {
         let count_va = 0xA320;
         assert_eq!(h.pipe_read(server, 32, count_va).expect("read"), 1);
         assert_eq!(h.read_bytes(DATA_SCRATCH, 8), b"still-ok");
+    }
+
+    /// `DuplicateHandle` on the process token: WIE keeps one token handle, so
+    /// the copy is that same handle. Chromium's sandbox duplicates the token it
+    /// just created before spawning the target, and a `FALSE` here reaches the
+    /// guest as `SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN` — the GPU process
+    /// launch failure `error_code=49`.
+    #[test]
+    fn duplicate_handle_of_the_process_token_is_the_same_handle() {
+        let mut h = Harness::new();
+        let out_va = 0xA400;
+        h.write_bytes(out_va, &[0_u8; 8]);
+        h.set_regs(
+            u64::MAX - 1,
+            crate::advapi32::FAKE_PROCESS_TOKEN,
+            u64::MAX - 1,
+            out_va,
+        );
+        h.stack_args(&[0, 0, 0]);
+        assert_eq!(
+            h.call_ok(crate::kernel32::file_io::handle_duplicate_handle),
+            1,
+            "DuplicateHandle on the process token must succeed"
+        );
+        assert_eq!(
+            read_u64(&mut h.engine, out_va).expect("copy"),
+            crate::advapi32::FAKE_PROCESS_TOKEN,
+            "one token means one handle value"
+        );
     }
 }
