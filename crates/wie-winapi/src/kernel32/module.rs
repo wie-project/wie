@@ -400,6 +400,120 @@ const BUILTIN_IMAGE_TIMESTAMP: u32 = 0x5F00_0000;
 /// ordinal 0, which no real image has.
 const BUILTIN_EXPORT_BASE: u32 = 1;
 
+/// Bytes of one `ntdll` service stub, and the stride of `ntdll`'s thunk slots.
+///
+/// `ntdll`'s service stubs are the Windows 10 1511+ shape, and they are 24
+/// bytes long — longer than the 16-byte slot a `jmp` thunk needs — so that one
+/// module gets wider slots. A resolver reads 32 bytes from the export, so the
+/// stride is the read size.
+///
+/// 32 rather than 24 also keeps the slot 16-byte aligned, which is what lets a
+/// guest patch one in place without straddling two.
+const BUILTIN_SERVICE_STUB_SIZE: usize = 32;
+
+/// Slot size of one export thunk in `module_name`'s image.
+///
+/// `ntdll` publishes service stubs (26 bytes, and a resolver reads 32), so that
+/// one module gets the wider slot; everything else keeps the 16-byte jump.
+fn builtin_thunk_stride(module_name: &str) -> usize {
+    if module_name.eq_ignore_ascii_case("ntdll.dll") {
+        BUILTIN_SERVICE_STUB_SIZE
+    } else {
+        BUILTIN_EXPORT_THUNK_SIZE
+    }
+}
+
+/// Bytes of one `ntdll` service stub: `mov r10, rcx; mov eax, ssn;
+/// test byte ptr [7ffe0308h], 1; jne +3; syscall; ret; int 2eh; ret`.
+///
+/// The pattern is not an imitation, it is the thing a sandbox resolver
+/// *recognises*: `sandbox/win/src/service_resolver_64.cc` (Chromium, and so
+/// Electron and VSCodium) accepts exactly three shapes, and
+/// `IsServiceWithInt2E` compares these bytes field by field —
+/// `4c 8b d1 b8 <ssn>` , `f6 04`, `25`, `75 03`, `0f 05`, `c3`, `cd 2e` and a
+/// final `c3`. It ignores the `[7ffe0308]` operand and the SSN's value, so the
+/// only thing the *runtime* has to get right is that
+/// `KUSER_SHARED_DATA.SystemCall` (guest `0x7ffe0308`) reads 0: the `jne`
+/// then falls through to the `syscall` instead of the `int 2eh` fallback.
+///
+/// The tail is `int3`, so a guest that disassembles past the stub stops at a
+/// breakpoint rather than in the next export's `mov`.
+fn builtin_service_stub(ssn: u16) -> [u8; BUILTIN_SERVICE_STUB_SIZE] {
+    let mut stub = [0xCC_u8; BUILTIN_SERVICE_STUB_SIZE];
+    let mut at: usize = 0;
+    let mut put = |bytes: &[u8]| {
+        if let Some(slot) = stub.get_mut(at..at.saturating_add(bytes.len())) {
+            slot.copy_from_slice(bytes);
+        }
+        at = at.saturating_add(bytes.len());
+    };
+    put(&[0x4C, 0x8B, 0xD1]); // mov r10, rcx
+    put(&[0xB8]); // mov eax, imm32
+    put(&u32::from(ssn).to_le_bytes());
+    // test byte ptr [KUSER_SHARED_DATA.SystemCall], 1
+    put(&[0xF6, 0x04, 0x25]);
+    let system_call =
+        u32::try_from(wie_cpu::guest_layout::KUSER_SHARED_DATA_SYSTEM_CALL).unwrap_or(u32::MAX);
+    put(&system_call.to_le_bytes());
+    put(&[0x01]);
+    put(&[0x75, 0x03]); // jne  int 2eh
+    put(&[0x0F, 0x05]); // syscall
+    put(&[0xC3]); // ret
+    put(&[0xCD, 0x2E]); // int 2eh
+    put(&[0xC3]); // ret
+    stub
+}
+
+/// The `ntdll` exports that publish a real service stub, with their SSN.
+///
+/// One sorted list of the `Nt*` names the synthetic image publishes, so an SSN
+/// is a property of the name rather than of a session: the image writer and the
+/// session's dispatch table are handed the same rows, and a guest that reads an
+/// SSN out of a stub lands on the export that stub belongs to.
+///
+/// SSNs up to [`wie_cpu::syscall::SYSCALL_SLOT_COUNT`] are addressable by the
+/// slot encoding; `ntdll` publishes tens of `Nt*` names, so the bound cannot
+/// bite, but a name past it keeps its `jmp` thunk rather than getting an SSN
+/// that would truncate onto someone else's slot.
+#[must_use]
+pub fn ntdll_syscall_exports() -> Vec<(&'static str, u16)> {
+    let mut names: Vec<&'static str> = crate::dispatch_table::builtin_export_names("ntdll.dll")
+        .into_iter()
+        .filter(|name| name.starts_with("Nt"))
+        .collect();
+    names.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    names.dedup();
+    names
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, name)| {
+            let ssn = u16::try_from(index).ok()?;
+            (ssn < wie_cpu::syscall::SYSCALL_SLOT_COUNT).then_some((name, ssn))
+        })
+        .collect()
+}
+
+/// The `ntdll` export SSN `ssn` names, as `(library, export)`.
+///
+/// A guest `syscall` names its service by number, so the session turns the
+/// number back into the export whose stub carried it and dispatches the handler
+/// that export's own fake VA resolves to.
+#[must_use]
+pub fn ntdll_syscall_export(ssn: u16) -> Option<(&'static str, &'static str)> {
+    ntdll_syscall_exports()
+        .into_iter()
+        .find(|(_, row)| *row == ssn)
+        .map(|(name, _)| ("ntdll.dll", name))
+}
+
+/// The SSN `name` publishes in `ntdll`'s image, or `None` when it is not one of
+/// the syscall exports (every `Rtl*`, `Ldr*` …).
+fn ntdll_syscall_ssn(rows: &[(&'static str, u16)], name: &str) -> Option<u16> {
+    rows.iter()
+        .find(|(export, _)| *export == name)
+        .map(|(_, ssn)| *ssn)
+}
+
 /// Write `bytes` at `offset` in `page`.
 ///
 /// An out-of-range offset is dropped rather than panicking (this crate denies
@@ -463,6 +577,9 @@ pub(crate) struct BuiltinExportLayout {
 
 /// Lay out the export data of an image carrying `exports`.
 ///
+/// `stride` is the size of one thunk slot: [`BUILTIN_EXPORT_THUNK_SIZE`] for a
+/// `jmp` thunk, [`BUILTIN_SERVICE_STUB_SIZE`] for `ntdll`'s service stubs.
+///
 /// `None` when the result does not fit inside [`BUILTIN_IMAGE_SIZE`]: a module
 /// with more exports than the handle's image can hold has to be noticed at
 /// session init (where the caller can name it) rather than by a guest reading
@@ -470,6 +587,7 @@ pub(crate) struct BuiltinExportLayout {
 pub(crate) fn builtin_export_layout(
     exports: &[(&str, u64)],
     module_name: &str,
+    stride: usize,
 ) -> Option<BuiltinExportLayout> {
     let count = exports.len();
     let functions = BUILTIN_EXPORT_DIRECTORY.saturating_add(BUILTIN_EXPORT_DIRECTORY_SIZE);
@@ -483,8 +601,7 @@ pub(crate) fn builtin_export_layout(
     cursor = cursor.saturating_add(module_name.len().saturating_add(1));
     let rdata_end = align_section(cursor);
     let thunks = rdata_end;
-    let text_end =
-        align_section(thunks.saturating_add(count.saturating_mul(BUILTIN_EXPORT_THUNK_SIZE)));
+    let text_end = align_section(thunks.saturating_add(count.saturating_mul(stride)));
     if text_end > BUILTIN_IMAGE_SIZE {
         return None;
     }
@@ -507,12 +624,25 @@ pub(crate) fn builtin_export_layout(
 /// fake API VA the thunk jumps to. The caller sorts and dedupes; the writer
 /// takes the order as the image's name order, which must be ascending by byte
 /// for a guest's binary search to find anything.
+///
+/// `ntdll`'s `Nt*` exports are the exception: each one is a real service stub
+/// carrying its SSN (see [`builtin_service_stub`]) instead of a jump to the
+/// fake VA, because a sandbox resolver has to read a service stub out of the
+/// child to hook it. Every other export, and every non-syscall `ntdll` export,
+/// keeps the `jmp [rip]` thunk onto the fake API, so calling one still stops at
+/// its handler.
 pub(crate) fn builtin_image_page(
     image_base: u64,
     module_name: &str,
     exports: &[(&str, u64)],
 ) -> Option<Vec<u8>> {
-    let layout = builtin_export_layout(exports, module_name)?;
+    let stride = builtin_thunk_stride(module_name);
+    let layout = builtin_export_layout(exports, module_name, stride)?;
+    let ssns = if module_name.eq_ignore_ascii_case("ntdll.dll") {
+        ntdll_syscall_exports()
+    } else {
+        Vec::new()
+    };
     let mut page = vec![0_u8; BUILTIN_IMAGE_SIZE];
 
     put_bytes(&mut page, 0, b"MZ");
@@ -666,17 +796,25 @@ pub(crate) fn builtin_image_page(
         put_u32(
             &mut page,
             layout.functions as usize + index.saturating_mul(4),
-            layout.thunks.saturating_add(
-                u32::try_from(index.saturating_mul(BUILTIN_EXPORT_THUNK_SIZE)).unwrap_or(0),
-            ),
+            layout
+                .thunks
+                .saturating_add(u32::try_from(index.saturating_mul(stride)).unwrap_or(0)),
         );
-        let thunk = layout.thunks as usize + index.saturating_mul(BUILTIN_EXPORT_THUNK_SIZE);
-        put_bytes(&mut page, thunk, &BUILTIN_EXPORT_JUMP);
-        put_u64(&mut page, thunk + BUILTIN_EXPORT_JUMP.len(), *target);
-        // Pad the tail of the slot with `int3` so a guest that disassembles the
-        // thunk stops at a breakpoint rather than in the next export's jump.
-        put_u8(&mut page, thunk + 14, 0xCC);
-        put_u8(&mut page, thunk + 15, 0xCC);
+        let thunk = layout.thunks as usize + index.saturating_mul(stride);
+        match ntdll_syscall_ssn(&ssns, name) {
+            // A real service stub: what a sandbox resolver reads, and what its
+            // copied original executes.
+            Some(ssn) => put_bytes(&mut page, thunk, &builtin_service_stub(ssn)),
+            None => {
+                put_bytes(&mut page, thunk, &BUILTIN_EXPORT_JUMP);
+                put_u64(&mut page, thunk + BUILTIN_EXPORT_JUMP.len(), *target);
+                // Pad the tail of the slot with `int3` so a guest that
+                // disassembles the thunk stops at a breakpoint rather than in
+                // the next export's jump.
+                put_u8(&mut page, thunk + 14, 0xCC);
+                put_u8(&mut page, thunk + 15, 0xCC);
+            }
+        }
     }
     put_bytes(&mut page, string_at, module_name.as_bytes());
     Some(page)
@@ -2876,10 +3014,11 @@ mod tests {
     use super::{
         BUILTIN_EXPORT_THUNK_SIZE, BUILTIN_FAKE_HANDLES, BUILTIN_HANDLE_STRIDE,
         BUILTIN_IMAGE_HEADERS, BUILTIN_IMAGE_SIZE, BUILTIN_NT_HEADERS, BUILTIN_SECTIONS,
-        FAKE_NTDLL_MODULE, builtin_export_layout, builtin_fake_handle_for_name, builtin_image_page,
-        builtin_module_exports, builtin_module_images, handle_rtl_add_function_table,
+        BUILTIN_SERVICE_STUB_SIZE, FAKE_NTDLL_MODULE, builtin_export_layout,
+        builtin_fake_handle_for_name, builtin_image_page, builtin_module_exports,
+        builtin_module_images, builtin_thunk_stride, handle_rtl_add_function_table,
         handle_rtl_delete_function_table, handle_rtl_lookup_function_entry,
-        map_builtin_module_images,
+        map_builtin_module_images, ntdll_syscall_exports,
     };
     use crate::WinApiEnvironment;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
@@ -3705,6 +3844,7 @@ mod tests {
             .mem_read(FAKE_NTDLL_MODULE, &mut image)
             .expect("ntdll's synthetic image is readable");
 
+        let ssns = ntdll_syscall_exports();
         for name in crate::ntdll::NTDL_EXPORTS
             .iter()
             .chain(crate::ntdll::NTDLL_UNIMPLEMENTED_EXPORTS.iter())
@@ -3715,6 +3855,26 @@ mod tests {
                 thunk as usize >= 0x400,
                 "{name}: the thunk is not in the image"
             );
+            if let Some(ssn) = ssns
+                .iter()
+                .find(|(export, _)| export == name)
+                .map(|(_, ssn)| *ssn)
+            {
+                // A syscall export is a service stub, not a jump onto the fake
+                // VA: `mov r10, rcx; mov eax, ssn`.
+                let at = thunk as usize;
+                assert_eq!(
+                    &image[at..at + 4],
+                    &[0x4C, 0x8B, 0xD1, 0xB8],
+                    "{name}: the service stub does not start with `mov r10, rcx; mov eax`"
+                );
+                assert_eq!(
+                    u32::from_le_bytes(image[at + 4..at + 8].try_into().unwrap_or([0; 4])),
+                    u32::from(ssn),
+                    "{name}: the stub carries the wrong SSN"
+                );
+                continue;
+            }
             assert_eq!(
                 target,
                 test_export_va("ntdll.dll", name).expect("a fake VA"),
@@ -3746,7 +3906,8 @@ mod tests {
     fn builtin_export_thunks_are_six_plus_eight_jumps() {
         let exports = [("AAA", 0x7000_0000_0000_0010_u64)];
         let image = builtin_image_page(0x6100_0000, "test.dll", &exports).expect("the image fits");
-        let layout = builtin_export_layout(&exports, "test.dll").expect("the layout fits");
+        let layout = builtin_export_layout(&exports, "test.dll", BUILTIN_EXPORT_THUNK_SIZE)
+            .expect("the layout fits");
         let thunk = layout.thunks as usize;
         assert_eq!(&image[thunk..thunk + 6], &[0xFF, 0x25, 0, 0, 0, 0]);
         assert_eq!(
@@ -3756,15 +3917,134 @@ mod tests {
         assert_eq!(&image[thunk + 14..thunk + 16], &[0xCC, 0xCC]);
         // The next slot starts on the stride, not at the end of the jump.
         let two = [("AAA", 1_u64), ("BBB", 2_u64)];
-        let layout = builtin_export_layout(&two, "test.dll").expect("the layout fits");
+        let layout = builtin_export_layout(&two, "test.dll", BUILTIN_EXPORT_THUNK_SIZE)
+            .expect("the layout fits");
         assert_eq!(
             layout.thunks as usize + BUILTIN_EXPORT_THUNK_SIZE,
-            builtin_export_layout(&two, "test.dll")
+            builtin_export_layout(&two, "test.dll", BUILTIN_EXPORT_THUNK_SIZE)
                 .map(|l| l.thunks as usize)
                 .unwrap_or(0)
                 + BUILTIN_EXPORT_THUNK_SIZE
         );
         assert_eq!(layout.text_end as usize % 0x200, 0, "`.text` is aligned");
+    }
+
+    /// `ntdll`'s `Nt*` exports are service stubs a sandbox resolver recognises.
+    ///
+    /// The bytes are not a plausible-looking imitation: Chromium's
+    /// `sandbox/win/src/service_resolver_64.cc` reads 32 bytes at the child's
+    /// export and accepts exactly three shapes, one of which
+    /// (`IsServiceWithInt2E`, the Windows 10 1511+ one) is compared field by
+    /// field against these very bytes. Emitting anything else is
+    /// `SBOX_ERROR_CANNOT_SETUP_INTERCEPTION_THUNK` — the launch failure this
+    /// exists to fix — so the comparison is re-implemented here byte for byte.
+    #[test]
+    fn ntdll_syscall_stubs_are_the_pattern_a_resolver_accepts() {
+        let exports = builtin_module_exports(FAKE_NTDLL_MODULE, test_export_va)
+            .expect("ntdll's export table builds");
+        let image = builtin_image_page(FAKE_NTDLL_MODULE, "ntdll.dll", &exports)
+            .expect("ntdll's image fits");
+        let ssns = ntdll_syscall_exports();
+        assert!(
+            ssns.len() >= 20,
+            "ntdll publishes tens of Nt* names, got {}",
+            ssns.len()
+        );
+
+        // `ServiceEntryWithInt2E`'s fields, as Chromium compares them.
+        const MOV_R10_RCX_MOV_EAX: [u8; 4] = [0x4C, 0x8B, 0xD1, 0xB8];
+        const TEST_BYTE: [u8; 2] = [0xF6, 0x04];
+        const PTR: u8 = 0x25;
+        const JNE_OVER_SYSCALL: [u8; 2] = [0x75, 0x03];
+        const SYSCALL: [u8; 2] = [0x0F, 0x05];
+        const RET: u8 = 0xC3;
+        const INT_2E: [u8; 2] = [0xCD, 0x2E];
+
+        for (name, ssn) in &ssns {
+            let (_, thunk, _) = walk_export(&image, name)
+                .unwrap_or_else(|| panic!("{name} does not resolve from the image"));
+            let stub = &image[thunk as usize..];
+            assert_eq!(
+                stub[..4],
+                MOV_R10_RCX_MOV_EAX,
+                "{name}: `mov r10, rcx; mov eax, imm32`"
+            );
+            assert_eq!(
+                u32::from_le_bytes([stub[4], stub[5], stub[6], stub[7]]),
+                u32::from(*ssn),
+                "{name}: the stub's SSN"
+            );
+            assert_eq!(stub[8..10], TEST_BYTE, "{name}: `test byte ptr […], 1`");
+            assert_eq!(stub[10], PTR, "{name}: the SIB byte of the absolute test");
+            // `[7ffe0308]`, the KUSER_SHARED_DATA byte the runtime must read 0.
+            assert_eq!(
+                u64::from(u32::from_le_bytes([stub[11], stub[12], stub[13], stub[14]])),
+                wie_cpu::guest_layout::KUSER_SHARED_DATA_SYSTEM_CALL,
+                "{name}: the test reads KUSER_SHARED_DATA.SystemCall"
+            );
+            assert_eq!(stub[15], 0x01, "{name}: `…, 1`");
+            assert_eq!(stub[16..18], JNE_OVER_SYSCALL, "{name}: `jne` over syscall");
+            assert_eq!(stub[18..20], SYSCALL, "{name}: `syscall`");
+            assert_eq!(stub[20], RET, "{name}: `ret`");
+            assert_eq!(stub[21..23], INT_2E, "{name}: `int 2eh` fallback");
+            assert_eq!(stub[23], RET, "{name}: the fallback's `ret`");
+            // A resolver copies 32 bytes, so the six past the stub belong to
+            // this slot and not to the next export.
+            assert_eq!(
+                &stub[24..BUILTIN_SERVICE_STUB_SIZE],
+                &[0xCC; BUILTIN_SERVICE_STUB_SIZE - 24],
+                "{name}: the tail is `int3` padding inside the slot"
+            );
+        }
+
+        // Every `Nt*` name the image publishes is a stub, and nothing else is:
+        // an `Rtl*` export keeps its jump onto the fake VA.
+        for (name, _) in &exports {
+            let is_stub = ssns.iter().any(|(export, _)| export == name);
+            assert_eq!(
+                is_stub,
+                name.starts_with("Nt"),
+                "{name}: only the `Nt*` exports are service stubs"
+            );
+        }
+    }
+
+    /// The SSN of an export is a property of its name, not of a session.
+    ///
+    /// The image writer and the session's dispatch table are handed the same
+    /// rows, and a guest that reads an SSN out of a stub has to land on the
+    /// export that stub belongs to — so the list is sorted, unique, dense from
+    /// zero, and inside the slot encoding's range.
+    #[test]
+    fn syscall_ssns_are_dense_unique_and_inside_the_slot_window() {
+        let rows = ntdll_syscall_exports();
+        assert_eq!(rows, ntdll_syscall_exports(), "the table is deterministic");
+        for (index, (name, ssn)) in rows.iter().enumerate() {
+            assert_eq!(
+                usize::from(*ssn),
+                index,
+                "{name}: SSNs start at 0 and have no holes"
+            );
+            assert!(
+                *ssn < wie_cpu::syscall::SYSCALL_SLOT_COUNT,
+                "{name}: the SSN must fit the slot encoding"
+            );
+        }
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0].0.as_bytes() < pair[1].0.as_bytes()),
+            "the list is sorted by name bytes"
+        );
+        // The exports behind the failures that named this work.
+        for name in ["NtMapViewOfSection", "NtOpenThread", "NtDuplicateObject"] {
+            assert!(
+                rows.iter().any(|(export, _)| *export == name),
+                "{name} is a syscall export a sandbox hooks"
+            );
+        }
+        // A non-syscall export has no SSN.
+        assert!(!rows.iter().any(|(name, _)| *name == "RtlZeroMemory"));
+        assert!(!rows.iter().any(|(name, _)| *name == "longjmp"));
     }
 
     /// An export table that does not fit the image is refused where the caller
@@ -3781,7 +4061,7 @@ mod tests {
             .map(|(name, va)| (name.as_str(), *va))
             .collect();
         assert!(
-            builtin_export_layout(&refs, "big.dll").is_none(),
+            builtin_export_layout(&refs, "big.dll", BUILTIN_EXPORT_THUNK_SIZE).is_none(),
             "an image bigger than the handle stride must be refused"
         );
         assert!(builtin_image_page(0x6100_0000, "big.dll", &refs).is_none());
@@ -3826,7 +4106,7 @@ mod tests {
             let exports =
                 builtin_module_exports(handle, test_export_va).expect("the export table builds");
             assert!(
-                builtin_export_layout(&exports, name).is_some(),
+                builtin_export_layout(&exports, name, builtin_thunk_stride(name)).is_some(),
                 "{name}: {} exports do not fit the image",
                 exports.len()
             );

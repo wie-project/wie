@@ -36,6 +36,11 @@ const STATUS_INVALID_HANDLE: u64 = 0xC000_0008;
 const STATUS_INVALID_INFO_CLASS: u64 = 0xC000_0003;
 const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xC000_0004;
 const STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
+/// `STATUS_INVALID_SYSTEM_SERVICE` — a `syscall` whose SSN names no export.
+///
+/// Public because the session answers an out-of-range SSN with it, from the
+/// CPU layer rather than from a handler.
+pub const STATUS_INVALID_SYSTEM_SERVICE: u64 = 0xC000_001C;
 const STATUS_NO_MEMORY: u64 = 0xC000_0017;
 /// `STATUS_BUFFER_TOO_SMALL` — an out buffer the caller under-sized.
 const STATUS_BUFFER_TOO_SMALL: u64 = 0xC000_0023;
