@@ -64,11 +64,22 @@ pub(crate) fn reset_worker_faults() {
 /// `wie_cpu` encodes these Unicorn-style (`exec::AccessType::as_i32`): 0 = read,
 /// 1 = write, 16 = fetch. An unknown code is reported verbatim rather than
 /// guessed, so a new encoding shows up in the log instead of being mislabelled.
+/// `InvalidMemoryAccess::access_type` of an instruction fetch.
+const ACCESS_FETCH: i32 = 16;
+
+/// Whether a worker's invalid access is its ThreadProc returning into the
+/// planted 0 return address: a *fetch* at 0. A data read or write at 0 is a
+/// null-pointer fault, and taking it for a return exited the thread silently —
+/// still holding whatever locks it had, which hung every peer waiting on them.
+fn returned_into_zero(access: &wie_cpu::InvalidMemoryAccess) -> bool {
+    access.hit && access.address == 0 && access.access_type == ACCESS_FETCH
+}
+
 fn access_direction(access_type: i32) -> String {
     match access_type {
         0 => "read".to_string(),
         1 => "write".to_string(),
-        16 => "fetch".to_string(),
+        ACCESS_FETCH => "fetch".to_string(),
         other => format!("type={other}"),
     }
 }
@@ -1520,7 +1531,8 @@ impl QuantumHooks for WorkerHooks {
         // fault is recognised as a normal thread completion.
         // A start routine that returned may owe DLL thread detaches first.
         let returned_to = if run.invalid_memory.hit {
-            Some(run.invalid_memory.address)
+            let address = run.invalid_memory.address;
+            (address != 0 || returned_into_zero(&run.invalid_memory)).then_some(address)
         } else {
             (core.engine().read_rip().unwrap_or(1) == 0).then_some(0)
         };
@@ -1563,9 +1575,9 @@ impl QuantumHooks for WorkerHooks {
         }
         // ThreadProc that `ret`s to the planted 0 return address: RIP becomes
         // 0, or the next fetch faults at VA 0. Both mean normal exit (code in
-        // RAX).
+        // RAX). A null *data* access falls through to the fault arm below.
         let rip_now = core.engine().read_rip().unwrap_or(0);
-        if rip_now == 0 || (run.invalid_memory.hit && run.invalid_memory.address == 0) {
+        if rip_now == 0 || returned_into_zero(&run.invalid_memory) {
             let code = u32::try_from(core.engine().read_rax().unwrap_or(0) & u64::from(u32::MAX))
                 .unwrap_or(0);
             if crate::knobs::mt_debug() {
@@ -1884,6 +1896,16 @@ fn run_worker(
                 // still alive when the session finalizes its profile is not
                 // invisible to the coverage numbers.
                 cpu_stats.publish(core.engine());
+                // A thread spinning in guest code makes no API call, so this
+                // is the only place it can see the process exit (or its own
+                // termination): without it, `join_workers` waits on it forever.
+                {
+                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                    if winapi_state.is_process_dying() || winapi_state.is_thread_stopping(tid) {
+                        finish_tid(&winapi_state, tid, 1);
+                        return engine;
+                    }
+                }
                 std::thread::yield_now();
             }
             Step::Park(reason) => {

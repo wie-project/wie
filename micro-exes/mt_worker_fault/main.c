@@ -15,6 +15,11 @@
  * catches (no SEH frame is installed) nor checks afterwards. The primary must not
  * notice — it waits on the thread handle, then exits 0.
  *
+ * With the guest argument `null` the store goes to address 0 instead. A worker
+ * returning from its ThreadProc also faults at 0 — as a *fetch* — and the runtime
+ * once took any access at 0 for that return, so a null store ended the thread as
+ * if it had finished: no fault recorded, locks it held never released.
+ *
  * Exit codes (the guest's own verdict, which must be *masked* by the fault):
  *   0 — the primary did its whole job
  *   1 — CreateThread failed
@@ -31,11 +36,23 @@
 
 static volatile LONG g_ready = 0;
 
+/* Whether the command line carries the word `null` (no CRT: scan it by hand). */
+static int wants_null_store(void) {
+    const char *p = GetCommandLineA();
+    for (; *p; p++) {
+        if (p[0] == 'n' && p[1] == 'u' && p[2] == 'l' && p[3] == 'l') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static DWORD WINAPI worker(LPVOID param) {
-    (void)param;
+    volatile unsigned long long *target =
+        param ? (volatile unsigned long long *)0 : BAD_ADDR;
     g_ready = 1;
     /* The whole point: an access the guest cannot survive and does not trap. */
-    *BAD_ADDR = 0xDEADBEEFCAFEF00DULL;
+    *target = 0xDEADBEEFCAFEF00DULL;
     /* Unreachable when the fault is delivered. */
     ExitThread(0);
     return 0;
@@ -47,7 +64,7 @@ void entry(void) {
     DWORD wait;
     DWORD code = 0;
 
-    h = CreateThread(NULL, 0, worker, NULL, 0, &tid);
+    h = CreateThread(NULL, 0, worker, (LPVOID)(ULONG_PTR)wants_null_store(), 0, &tid);
     if (h == NULL || h == INVALID_HANDLE_VALUE) {
         ExitProcess(1);
     }
