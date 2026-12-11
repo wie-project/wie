@@ -12,7 +12,8 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use super::asm::{self, Bitfield, Logic, Size, ZR};
 use super::int::Address;
-use super::translate::{Emitter, TranslateError, unsupported};
+use super::translate::{ADDR, Emitter, RAX, RCX, TranslateError, VALUE, unsupported};
+use crate::syscall::{SYSCALL_SSN_MASK, syscall_slot_va};
 
 /// `st(0)`; `st(i)` is `ST + i`.
 pub(super) const ST: u32 = 24;
@@ -81,6 +82,7 @@ impl Emitter {
             // The interpreter keeps the reset state through these.
             M::Fninit | M::Finit | M::Fnclex | M::Wait => {}
             M::Cpuid => self.cpuid(instr)?,
+            M::Syscall => self.syscall(instr)?,
             M::Rdtsc => {
                 self.op(MRS_CNTVCT | A);
                 self.op(asm::mov(false, 0, A));
@@ -617,6 +619,41 @@ impl Emitter {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// `syscall`: land on the fake-API slot for the SSN in `eax`.
+    ///
+    /// The slot VA carries the SSN into the session's existing host-stop
+    /// channel (see [`crate::syscall`]), so translated code does not need an
+    /// exit kind of its own: computing the slot and leaving with
+    /// [`super::EXIT_LOOKUP`] is the same path `call <fake api>` already takes.
+    ///
+    /// `eax` pays for the address, and the handler writes the NTSTATUS back
+    /// into `rax` before anything resumes. `rcx` receives the address after the
+    /// `syscall` — what the instruction does — and the session reads it back as
+    /// the point to resume at, so the stub's `ret` needs no help.
+    fn syscall(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+        // x17 = (eax & 0xfff) << 4: the SSN's offset inside the slot window.
+        // `mov w17, w0` zero-extends, so a guest that leaves junk in the upper
+        // half of RAX cannot address outside the window.
+        self.op(asm::mov(false, VALUE, RAX));
+        self.op(
+            asm::logic_imm(true, asm::Logic::And, VALUE, VALUE, SYSCALL_SSN_MASK)
+                .ok_or_else(|| unsupported(instr))?,
+        );
+        self.op(asm::bitfield(
+            true,
+            Bitfield::Unsigned,
+            VALUE,
+            VALUE,
+            64 - 4,
+            64 - 4 - 1,
+        ));
+        asm::mov_imm(&mut self.code, ADDR, syscall_slot_va(0));
+        self.op(asm::add_sub(true, false, false, ADDR, ADDR, VALUE, 0));
+        asm::mov_imm(&mut self.code, RCX, instr.next_ip());
+        self.op(super::trap(super::EXIT_LOOKUP));
         Ok(())
     }
 

@@ -21,6 +21,10 @@ use super::{
 };
 
 pub(super) const RSP: u32 = 4;
+/// Guest `rax` (the Win64 return-value register, and the syscall's SSN).
+pub(super) const RAX: u32 = 0;
+/// Guest `rcx` (the Win64 first argument, and the syscall stub's resume rip).
+pub(super) const RCX: u32 = 1;
 /// Scratch: effective address, and the operand of every exit.
 pub(super) const ADDR: u32 = 16;
 /// Scratch: value loaded from memory.
@@ -1172,10 +1176,34 @@ mod tests {
 
     #[test]
     fn unsupported_instructions_become_exits() {
-        // `syscall; ret`: nothing in user mode on Windows reaches it this way,
+        // `sysenter; ret`: nothing in user mode on Windows reaches it this way,
         // and no backend runs it.
-        let code = unit(&[0x0f, 0x05, 0xc3]);
+        let code = unit(&[0x0f, 0x34, 0xc3]);
         assert!(code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+    }
+
+    /// `syscall` leaves for the host, on the fake-API slot the SSN in `eax`
+    /// names, and records the following address in `rcx` on the way.
+    #[test]
+    fn syscall_exits_on_the_ssn_slot() {
+        let code = unit(&[0x0f, 0x05]);
+        assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+        assert!(code.contains(&crate::a64::trap(EXIT_LOOKUP)));
+        // `mov x16, slot(0)` then `add x16, x16, x17`: the slot window's base.
+        let mut base = Vec::new();
+        asm::mov_imm(&mut base, ADDR, crate::syscall::syscall_slot_va(0));
+        assert!(
+            code.windows(base.len()).any(|w| w == base.as_slice()),
+            "the slot window base is materialised in x16"
+        );
+        // `mov rcx, 2`: the next instruction, which is where the session
+        // resumes (the stub's `ret` then returns to the caller).
+        let mut resume = Vec::new();
+        asm::mov_imm(&mut resume, RCX, 2);
+        assert!(
+            code.windows(resume.len()).any(|w| w == resume.as_slice()),
+            "rcx carries the post-syscall address"
+        );
     }
 
     #[test]
