@@ -20,19 +20,21 @@
 use anyhow::{Context, Result};
 
 use crate::guest_memory::{
-    read_bytes, read_u32, write_u32 as write_guest_u32, write_u64 as write_guest_u64,
+    read_bytes, read_u32, read_u64, write_u32 as write_guest_u32, write_u64 as write_guest_u64,
 };
 use crate::kernel32::{allocate_fake_heap_block, low_u32};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::{
-    EMPTY_SD_BYTES, EXPLICIT_ACCESS_W_BYTES, FAKE_PROCESS_TOKEN, SE_SELF_RELATIVE,
-    SID_HEADER_BYTES, SID_MAX_SUB_AUTHORITIES, TOKEN_GROUP_SIDS, TRUSTEE_IS_UNKNOWN, return_bool,
-    return_status, sid_sub_authority_count,
+    EMPTY_SD_BYTES, EXPLICIT_ACCESS_W_BYTES, FAKE_PROCESS_TOKEN, FAKE_THREAD_TOKEN,
+    SE_SELF_RELATIVE, SID_HEADER_BYTES, SID_MAX_SUB_AUTHORITIES, TOKEN_GROUP_SIDS,
+    TRUSTEE_IS_UNKNOWN, return_bool, return_status, sid_sub_authority_count,
 };
 
 const ERROR_SUCCESS: u64 = 0;
+/// `ERROR_INVALID_HANDLE` — the handle names no object this session holds.
+const ERROR_INVALID_HANDLE: u64 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
 const ERROR_INVALID_PARAMETER: u64 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
@@ -940,35 +942,128 @@ pub(crate) fn handle_access_check(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     return_bool(engine, true)
 }
 
-/// `BOOL OpenThreadToken(HANDLE, DWORD, BOOL, PHANDLE)`.
+/// The guest TID a thread handle names.
 ///
-/// A thread that is not impersonating has no token, and that is every thread in
-/// WIE: `ERROR_NO_TOKEN` is the documented answer, not a stub failure.
+/// `NULL` and `GetCurrentThread()`'s pseudo-handle (`-2`) both mean the calling
+/// thread — `SetThreadToken(NULL, …)` is the documented way to impersonate on
+/// the current thread. Anything else has to be a live `KernelObject::Thread` in
+/// this session's handle table.
+fn thread_handle_tid(state: &WinApiState, handle: u64) -> Option<u32> {
+    if handle == 0 || handle == u64::MAX - 1 {
+        return Some(state.kernel.threads.current_tid());
+    }
+    state
+        .kernel
+        .sync
+        .thread_by_handle(handle)
+        .map(|thread| thread.tid)
+}
+
+/// The guest TID `SetThreadToken`'s thread argument names.
+///
+/// That argument is a `PHANDLE` — a *pointer* to the thread handle, which is
+/// what Chromium's broker hands over when it passes a `base::win::ScopedHandle`
+/// by address — so the handle is the value read at that guest address. A caller
+/// that passes the handle itself (or the pseudo-handle, which no pointer can
+/// hold) is answered the same way: the value is resolved directly when the
+/// dereference names no thread.
+fn set_thread_token_tid(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &WinApiState,
+    thread: u64,
+) -> Option<u32> {
+    if thread == 0 {
+        return Some(state.kernel.threads.current_tid());
+    }
+    if let Ok(handle) = read_u64(engine, thread) {
+        if let Some(tid) = thread_handle_tid(state, handle) {
+            return Some(tid);
+        }
+    }
+    thread_handle_tid(state, thread)
+}
+
+/// Whether the calling thread is impersonating through `token`.
+///
+/// A handle that is *currently* applied to the thread answers as an
+/// impersonation token even when it is the process token: `AccessToken::FromToken`
+/// classifies a token by `TokenType` / `ImpersonationLevel`, and a sandbox that
+/// applied a token and then asked about that same handle has to see the
+/// impersonation it set up.
+pub(crate) fn current_thread_impersonates(state: &WinApiState, token: u64) -> bool {
+    let tid = state.kernel.threads.current_tid();
+    state.kernel.threads.impersonation_token(tid) == Some(token)
+}
+
+/// Record `token` (`None` clears) as the calling thread's impersonation token.
+fn set_current_thread_impersonation(state: &mut WinApiState, token: Option<u64>) {
+    let tid = state.kernel.threads.current_tid();
+    state.kernel.threads.set_impersonation_token(tid, token);
+}
+
+/// `BOOL OpenThreadToken(HANDLE ThreadHandle, DWORD DesiredAccess,
+/// BOOL OpenAsSelf, PHANDLE TokenHandle)`.
+///
+/// Answers the thread's impersonation token as [`FAKE_THREAD_TOKEN`] — the
+/// handle every token API classifies as an impersonation token — and
+/// `ERROR_NO_TOKEN` for a thread that runs as itself, which is the documented
+/// answer and not a stub failure.
+///
+/// `DesiredAccess` and `OpenAsSelf` narrow nothing: WIE enforces no access mask,
+/// and its one token is readable from any thread.
 pub(crate) fn handle_open_thread_token(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    for index in 0..4 {
-        let _ = arg(engine, index).context("failed to read OpenThreadToken argument")?;
+    let (thread, out_va) = {
+        let engine = &mut *ctx.engine;
+        let thread = arg(engine, 0).context("OpenThreadToken thread")?;
+        let _access = arg(engine, 1).context("OpenThreadToken access")?;
+        let _open_as_self = arg(engine, 2).context("OpenThreadToken OpenAsSelf")?;
+        let out_va = arg(engine, 3).context("OpenThreadToken token out")?;
+        (thread, out_va)
+    };
+    let Some(tid) = thread_handle_tid(ctx.state, thread) else {
+        return fail_bool(&mut *ctx.engine, &mut *ctx.state, ERROR_INVALID_HANDLE);
+    };
+    if ctx.state.kernel.threads.impersonation_token(tid).is_none() {
+        ctx.state.process.last_error = ERROR_NO_TOKEN;
+        return return_bool(&mut *ctx.engine, false);
     }
-    ctx.state.process.last_error = ERROR_NO_TOKEN;
-    return_bool(engine, false)
+    if out_va != 0 {
+        write_guest_u64(&mut *ctx.engine, out_va, FAKE_THREAD_TOKEN)?;
+    }
+    ctx.state.process.last_error = 0;
+    return_bool(&mut *ctx.engine, true)
 }
 
-/// `BOOL DuplicateTokenEx(...)` — hands out the one fake token handle
-/// `OpenProcessToken` does, so every token-taking call agrees on its identity.
+/// `BOOL DuplicateTokenEx(...)` — hands out one of the two fake token handles.
+///
+/// The requested `TokenType` decides which: a caller that duplicates
+/// `TokenImpersonation` (what the sandbox broker does before it applies the
+/// token to a thread) gets [`FAKE_THREAD_TOKEN`], so the token it queries
+/// afterwards reports the impersonation type it asked for. Everything else is
+/// the process token, so every token-taking call agrees on one identity.
 pub(crate) fn handle_duplicate_token_ex(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    /// `TokenImpersonation` (winnt.h `TOKEN_TYPE`).
+    const TOKEN_IMPERSONATION: u64 = 2;
+
     let engine = &mut *ctx.engine;
-    for index in 0..5 {
+    for index in 0..4 {
         let _ = arg(engine, index).context("failed to read DuplicateTokenEx argument")?;
     }
+    let token_type = arg(engine, 4).context("DuplicateTokenEx token type")?;
     let out_va = arg(engine, 5).context("DuplicateTokenEx new token")?;
     if out_va == 0 {
         return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
     }
-    write_guest_u64(engine, out_va, FAKE_PROCESS_TOKEN)?;
+    let handle = if token_type == TOKEN_IMPERSONATION {
+        FAKE_THREAD_TOKEN
+    } else {
+        FAKE_PROCESS_TOKEN
+    };
+    write_guest_u64(engine, out_va, handle)?;
     return_bool(engine, true)
 }
 
@@ -999,29 +1094,83 @@ pub(crate) fn handle_set_token_information(
     return_bool(engine, true)
 }
 
-/// `BOOL SetThreadToken(PHANDLE, HANDLE)` — accepted and not tracked: WIE has no
-/// per-thread token, so there is no impersonation to set up or undo.
+/// `BOOL SetThreadToken(PHANDLE Thread, HANDLE Token)`.
+///
+/// Records the token on that thread (Windows keeps it in the TEB) or clears it
+/// for `Token == NULL`; `OpenThreadToken` reads the slot back. A thread handle
+/// this session does not hold is `ERROR_INVALID_HANDLE`, the documented answer
+/// for a bogus handle.
 pub(crate) fn handle_set_thread_token(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    for index in 0..2 {
-        let _ = arg(engine, index).context("failed to read SetThreadToken argument")?;
-    }
-    return_bool(engine, true)
+    let (thread, token) = {
+        let engine = &mut *ctx.engine;
+        let thread = arg(engine, 0).context("SetThreadToken thread")?;
+        let token = arg(engine, 1).context("SetThreadToken token")?;
+        (thread, token)
+    };
+    let resolved = set_thread_token_tid(&mut *ctx.engine, ctx.state, thread);
+    let Some(tid) = resolved else {
+        return fail_bool(&mut *ctx.engine, &mut *ctx.state, ERROR_INVALID_HANDLE);
+    };
+    // The recorded value is only ever consulted as "impersonating through this
+    // handle", never dereferenced, so whatever token handle the caller holds is
+    // the right thing to remember.
+    ctx.state
+        .kernel
+        .threads
+        .set_impersonation_token(tid, (token != 0).then_some(token));
+    ctx.state.process.last_error = 0;
+    return_bool(&mut *ctx.engine, true)
 }
 
-/// `BOOL RevertToSelf()` — there is no impersonation to leave.
+/// `BOOL RevertToSelf()` — the calling thread stops impersonating.
 pub(crate) fn handle_revert_to_self(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    return_bool(engine, true)
+    set_current_thread_impersonation(&mut *ctx.state, None);
+    ctx.state.process.last_error = 0;
+    return_bool(&mut *ctx.engine, true)
 }
 
-/// `BOOL ImpersonateAnonymousToken(HANDLE)` — accepted.
+/// `BOOL ImpersonateLoggedOnUser(HANDLE Token)` — the calling thread starts
+/// impersonating `Token`, exactly as `SetThreadToken(NULL, Token)` would.
+pub(crate) fn handle_impersonate_logged_on_user(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let token = arg(&mut *ctx.engine, 0).context("ImpersonateLoggedOnUser token")?;
+    if token == 0 {
+        return fail_bool(&mut *ctx.engine, &mut *ctx.state, ERROR_INVALID_HANDLE);
+    }
+    set_current_thread_impersonation(&mut *ctx.state, Some(token));
+    ctx.state.process.last_error = 0;
+    return_bool(&mut *ctx.engine, true)
+}
+
+/// `BOOL ImpersonateSelf(SECURITY_IMPERSONATION_LEVEL)` — the calling thread
+/// impersonates its own process, at [`FAKE_THREAD_TOKEN`] because the token it
+/// gets back has to classify as an impersonation token.
+///
+/// The level argument narrows nothing: WIE's token is the same whatever level is
+/// asked for.
+pub(crate) fn handle_impersonate_self(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _level = arg(&mut *ctx.engine, 0).context("ImpersonateSelf level")?;
+    set_current_thread_impersonation(&mut *ctx.state, Some(FAKE_THREAD_TOKEN));
+    ctx.state.process.last_error = 0;
+    return_bool(&mut *ctx.engine, true)
+}
+
+/// `BOOL ImpersonateAnonymousToken(HANDLE Thread)` — that thread starts
+/// impersonating an anonymous token, i.e. the same slot `SetThreadToken` writes.
 pub(crate) fn handle_impersonate_anonymous_token(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _thread = arg(engine, 0).context("ImpersonateAnonymousToken thread")?;
-    return_bool(engine, true)
+    let thread = arg(&mut *ctx.engine, 0).context("ImpersonateAnonymousToken thread")?;
+    let Some(tid) = thread_handle_tid(ctx.state, thread) else {
+        return fail_bool(&mut *ctx.engine, &mut *ctx.state, ERROR_INVALID_HANDLE);
+    };
+    ctx.state
+        .kernel
+        .threads
+        .set_impersonation_token(tid, Some(FAKE_THREAD_TOKEN));
+    ctx.state.process.last_error = 0;
+    return_bool(&mut *ctx.engine, true)
 }
 
 /// `BOOL ImpersonateNamedPipeClient(HANDLE)` — accepted.

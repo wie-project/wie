@@ -315,7 +315,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getace",
     "getnamedsecurityinfow",
     "impersonateanonymoustoken",
+    "impersonateloggedonuser",
     "impersonatenamedpipeclient",
+    "impersonateself",
     "initializeacl",
     "isvalidacl",
     "mapgenericmask",
@@ -484,6 +486,8 @@ pub fn dispatch_advapi32_extra(
         "setthreadtoken" => Ok(Some(security::handle_set_thread_token(ctx)?)),
         "reverttoself" => Ok(Some(security::handle_revert_to_self(ctx)?)),
         "impersonateanonymoustoken" => Ok(Some(security::handle_impersonate_anonymous_token(ctx)?)),
+        "impersonateloggedonuser" => Ok(Some(security::handle_impersonate_logged_on_user(ctx)?)),
+        "impersonateself" => Ok(Some(security::handle_impersonate_self(ctx)?)),
         "impersonatenamedpipeclient" => {
             Ok(Some(security::handle_impersonate_named_pipe_client(ctx)?))
         }
@@ -559,6 +563,18 @@ pub fn handle_istextunicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 /// `OpenProcessToken`, `CreateRestrictedToken` or `DuplicateTokenEx` — is this
 /// value, so the token APIs cannot disagree about which token they were given.
 pub(crate) const FAKE_PROCESS_TOKEN: u64 = 0x0000_0000_7000_0001;
+
+/// The one fake *impersonation* token handle: what `OpenThreadToken` hands back
+/// for a thread that is impersonating.
+///
+/// Distinct from [`FAKE_PROCESS_TOKEN`] because the two answer different
+/// `GetTokenInformation` classes: a primary token reports `TokenPrimary` and
+/// `SecurityAnonymous`, an impersonation token `TokenImpersonation` and
+/// `SecurityImpersonation`. Chromium's `base::win::AccessToken::FromThread`
+/// reads exactly that difference, and the sandbox broker treats a thread token
+/// it cannot classify as a launch failure (`SBOX_ERROR_SET_THREAD_TOKEN`, which
+/// the guest reports as `GPU process launch failed: error_code=21`).
+pub(crate) const FAKE_THREAD_TOKEN: u64 = 0x0000_0000_7000_0002;
 
 /// `sizeof(TOKEN_MANDATORY_LABEL)`: an 8-byte `Label.Sid` and the 4-byte
 /// `Label.Attributes`, padded to the pointer alignment.
@@ -681,6 +697,8 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     const GROUP_ENTRY: usize = 16;
     /// `TokenType`.
     const TOKEN_TYPE_INFORMATION: u32 = 8;
+    /// `TokenImpersonationLevel`.
+    const TOKEN_IMPERSONATION_LEVEL_INFORMATION: u32 = 9;
     /// `TokenStatistics`.
     const TOKEN_STATISTICS_INFORMATION: u32 = 10;
     /// `TokenSessionId`.
@@ -699,6 +717,15 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     const TOKEN_LOGON_SID: u32 = 28;
     /// `TokenPrimary` (winnt.h `TOKEN_TYPE`).
     const TOKEN_PRIMARY: u32 = 1;
+    /// `TokenImpersonation` (winnt.h `TOKEN_TYPE`).
+    const TOKEN_IMPERSONATION: u32 = 2;
+    /// `SecurityAnonymous` (winnt.h `SECURITY_IMPERSONATION_LEVEL`) — what a
+    /// primary token reports: it is nobody's impersonation.
+    const SECURITY_ANONYMOUS: u32 = 0;
+    /// `SecurityImpersonation`: the level every impersonation token WIE hands
+    /// out claims, and the one level a probe insists on. `SecurityDelegation`
+    /// would claim remote impersonation rights this process does not have.
+    const SECURITY_IMPERSONATION: u32 = 3;
     /// `TokenElevationTypeDefault` (winnt.h `TOKEN_ELEVATION_TYPE`).
     const TOKEN_ELEVATION_TYPE_DEFAULT: u32 = 1;
     /// The one interactive session WIE reports.
@@ -708,8 +735,9 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     enum Payload {
         /// One `DWORD` at offset 0.
         Scalar(u32),
-        /// `TOKEN_STATISTICS`, all zero but the token type.
-        Statistics,
+        /// `TOKEN_STATISTICS`, all zero but the token type and the impersonation
+        /// level, which follow the token the caller asked about.
+        Statistics { impersonation: bool },
         /// `TOKEN_MANDATORY_LABEL` plus the label SID right behind it.
         MandatoryLabel,
         /// `TOKEN_DEFAULT_DACL` plus the ACL right behind it.
@@ -734,8 +762,15 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         u32::try_from(size).unwrap_or(u32::MAX)
     }
 
+    let token = ctx.engine.read_rcx().context("GetTokenInformation RCX")?;
+    // A token answers as an impersonation token when it *is* the handle
+    // `OpenThreadToken` hands out, or while the calling thread is impersonating
+    // through that very handle (`ImpersonateLoggedOnUser` on the process token).
+    // That is the only difference between the two: everything else about WIE's
+    // token is one fixed answer.
+    let impersonation =
+        token == FAKE_THREAD_TOKEN || security::current_thread_impersonates(ctx.state, token);
     let engine = &mut *ctx.engine;
-    let _token = engine.read_rcx().context("GetTokenInformation RCX")?;
     let class =
         u32::try_from(engine.read_rdx().context("GetTokenInformation RDX")? & u64::from(u32::MAX))
             .unwrap_or(0);
@@ -779,7 +814,22 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
                 .unwrap_or(u32::MAX),
             Payload::Privileges,
         ),
-        TOKEN_TYPE_INFORMATION => (4, Payload::Scalar(TOKEN_PRIMARY)),
+        TOKEN_TYPE_INFORMATION => (
+            4,
+            Payload::Scalar(if impersonation {
+                TOKEN_IMPERSONATION
+            } else {
+                TOKEN_PRIMARY
+            }),
+        ),
+        TOKEN_IMPERSONATION_LEVEL_INFORMATION => (
+            4,
+            Payload::Scalar(if impersonation {
+                SECURITY_IMPERSONATION
+            } else {
+                SECURITY_ANONYMOUS
+            }),
+        ),
         TOKEN_SESSION_ID => (4, Payload::Scalar(SESSION_ID)),
         TOKEN_ELEVATION_TYPE_INFORMATION => (4, Payload::Scalar(TOKEN_ELEVATION_TYPE_DEFAULT)),
         // Not elevated, so not restricted either, and not an app container.
@@ -789,7 +839,7 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         // `TOKEN_STATISTICS`: two LUIDs, expiration, type, impersonation level,
         // the dynamic charge/available pair, group and privilege counts, and a
         // modified LUID. All zero except a primary token type.
-        TOKEN_STATISTICS_INFORMATION => (56, Payload::Statistics),
+        TOKEN_STATISTICS_INFORMATION => (56, Payload::Statistics { impersonation }),
         // `TOKEN_MANDATORY_LABEL`: the label struct, then the SID it points at
         // in the same buffer (`Label.Sid` is a fixed-up VA, so the two cannot
         // be written apart).
@@ -822,10 +872,16 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let mut payload = vec![0_u8; usize::try_from(needed).unwrap_or(0)];
     match shape {
         Payload::Scalar(value) => payload[0..4].copy_from_slice(&value.to_le_bytes()),
-        Payload::Statistics => {
-            // TOKEN_STATISTICS.TokenType sits after the two 8-byte LUIDs and the
-            // 8-byte expiration time.
-            payload[24..28].copy_from_slice(&TOKEN_PRIMARY.to_le_bytes());
+        Payload::Statistics { impersonation } => {
+            // `TOKEN_STATISTICS.TokenType` and `.ImpersonationLevel` sit after
+            // the two 8-byte `LUID`s and the 8-byte expiration time.
+            let (token_type, level) = if impersonation {
+                (TOKEN_IMPERSONATION, SECURITY_IMPERSONATION)
+            } else {
+                (TOKEN_PRIMARY, SECURITY_ANONYMOUS)
+            };
+            payload[24..28].copy_from_slice(&token_type.to_le_bytes());
+            payload[28..32].copy_from_slice(&level.to_le_bytes());
         }
         Payload::MandatoryLabel => {
             let sid_va = info_va
