@@ -79,6 +79,28 @@ pub(crate) fn is_main_module_path(state: &WinApiState, path: &str) -> bool {
     paths_match_guest(path, &state.process.main_module_path)
         || guest_basename(path).eq_ignore_ascii_case(&state.process.main_module_file_name)
 }
+/// Whether `path` names an image this process has mapped: the main module or a
+/// loaded guest DLL.
+///
+/// Windows keeps every mapped image's file open for read and execute only
+/// (`FILE_SHARE_READ`), which is why opening a running `.exe`/`.dll` for write
+/// fails with `ERROR_SHARING_VIOLATION` instead of truncating it, and why the
+/// loader's file cannot be resized at all. WIE loads images into guest memory
+/// and never opens the file, so nothing else carries that rule — without this
+/// predicate a truncating `CreateFileW` / `SetEndOfFile` from the guest reaches
+/// the real host file and zeroes a running binary on disk.
+///
+/// DLLs match on the guest path they were loaded from, not on the file name: a
+/// program that installs or rewrites some *other* `version.dll` must not be
+/// refused because one is loaded from `C:\Windows\System32`.
+pub(crate) fn is_loaded_image_path(state: &WinApiState, path: &str) -> bool {
+    is_main_module_path(state, path)
+        || state
+            .module_state
+            .loaded_modules
+            .values()
+            .any(|module| paths_match_guest(path, &module.guest_path))
+}
 pub(crate) fn resolve_loaded_module_handle(
     name: &str,
     main_image_base: u64,

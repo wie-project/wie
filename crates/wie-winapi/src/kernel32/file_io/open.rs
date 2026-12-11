@@ -1,9 +1,9 @@
 use super::{
     CREATE_ALWAYS, CREATE_NEW, Context, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, FILE_ATTRIBUTE_DIRECTORY,
-    INVALID_FILE_ATTRIBUTES, OPEN_ALWAYS, OPEN_EXISTING, OpenGuestFile, Path, Result,
-    TRUNCATE_EXISTING, WinApiState, file_attributes_for_path, is_main_module_path,
-    resolve_full_windows_path,
+    ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES, OPEN_ALWAYS, OPEN_EXISTING, OpenGuestFile,
+    Path, Result, TRUNCATE_EXISTING, WinApiState, file_attributes_for_path, is_loaded_image_path,
+    is_main_module_path, resolve_full_windows_path,
 };
 use crate::vfs::is_null_device;
 
@@ -43,7 +43,7 @@ pub fn open_guest_path(state: &mut WinApiState, guest_path: &str) -> Result<u64>
 pub(crate) fn open_or_create_guest_path(
     state: &mut WinApiState,
     guest_path: &str,
-    _desired_access: u64,
+    desired_access: u64,
     creation_disposition: u64,
 ) -> std::result::Result<OpenFileOutcome, u32> {
     if guest_path.is_empty() {
@@ -72,6 +72,17 @@ pub(crate) fn open_or_create_guest_path(
         crate::vfs::guest_path_to_host(&state.file_io.volumes, &full_path).map(|m| m.host);
 
     let existed = guest_path_exists(state, &full_path);
+
+    // Windows maps every loaded image as a section whose file the loader holds
+    // open with `FILE_SHARE_READ` only, so a write-access open of the running
+    // image fails with `ERROR_SHARING_VIOLATION`. WIE loads images into guest
+    // memory instead of mapping them, so nothing else stops a truncating open
+    // (CREATE_ALWAYS / TRUNCATE_EXISTING) from landing on the real host file —
+    // which zeroes a running binary on disk while the guest keeps reading it
+    // from memory and never notices.
+    if wants_write_access(desired_access) && is_loaded_image_path(state, &full_path) {
+        return Err(ERROR_SHARING_VIOLATION);
+    }
 
     match creation_disposition {
         CREATE_NEW => {
@@ -122,6 +133,16 @@ pub(crate) fn open_or_create_guest_path(
             Err(ERROR_INVALID_PARAMETER)
         }
     }
+}
+/// Whether `desired_access` asks for write access to the file's data. Both the
+/// generic rights and their file-specific aliases count; `0` (WIE's own
+/// internal opens) and read/execute-only masks do not.
+fn wants_write_access(desired_access: u64) -> bool {
+    const GENERIC_ALL: u64 = 0x1000_0000;
+    const GENERIC_WRITE: u64 = 0x4000_0000;
+    const FILE_WRITE_DATA: u64 = 0x2;
+    const FILE_APPEND_DATA: u64 = 0x4;
+    desired_access & (GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0
 }
 /// Open the `NUL` device: a real handle over nothing.
 fn open_null_device(state: &mut WinApiState, guest_path: &str) -> std::result::Result<u64, u32> {

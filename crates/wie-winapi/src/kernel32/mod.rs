@@ -143,6 +143,10 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 /// Win32 `ERROR_ACCESS_DENIED` — the operation is not permitted.
 const ERROR_ACCESS_DENIED: u32 = 5;
+/// Win32 `ERROR_SHARING_VIOLATION` — the file is in use by another open. A
+/// mapped image's file is held with `FILE_SHARE_READ` only, so every
+/// write-access open of a running `.exe`/`.dll` fails with this code.
+const ERROR_SHARING_VIOLATION: u32 = 32;
 /// Win32 `ERROR_INVALID_DRIVE` — SetCurrentDirectory on an unmapped drive.
 const ERROR_INVALID_DRIVE: u32 = 15;
 /// CreateFile CREATE_NEW when the file already exists (Microsoft Learn).
