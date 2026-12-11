@@ -1459,6 +1459,24 @@ impl CpuEngine for VmCpu {
         Ok(base)
     }
 
+    fn map_shared(
+        &mut self,
+        pages: &Arc<crate::SharedPages>,
+        offset: u64,
+        len: usize,
+        protect: u32,
+    ) -> Result<u64, CpuError> {
+        let base = {
+            let mem = Arc::clone(&self.mem);
+            lock_wr(&mem).map_shared(pages, offset, len, protect)?
+        };
+        // Nothing is attached in stage 1 yet: the first guest touch of a view
+        // faults, and the mirror attaches the arena's own host pages — the same
+        // bytes every other view of the section maps.
+        self.sync_usize(base, len)?;
+        Ok(base)
+    }
+
     fn virtual_free(&mut self, addr: u64, size: usize, free_type: u32) -> Result<(), CpuError> {
         // `MEM_RELEASE` is `size = 0` and has to stay 0: the range comes from the
         // VAD, and `GuestMemory` rejects a release that names a size (win32 87).

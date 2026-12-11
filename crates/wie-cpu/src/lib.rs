@@ -64,10 +64,10 @@ pub use mem::protect;
 pub use mem::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
     GUEST_ALLOC_GRANULARITY, GuestMemBackend, GuestMemory, GuestRegion, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MemType, MemoryBasicInformation,
-    MmapArenaBackend, PAGE_SIZE, PAGE_SIZE_USIZE, PageMap, PageRun, PageState, RegionKind,
-    RegionTable, VaEvent, VaOp, VadNode, VadTable, align_down, align_up, va_history_recent,
-    va_records_for_page, win32_from_cpu_error,
+    MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MemType,
+    MemoryBasicInformation, MmapArenaBackend, PAGE_SIZE, PAGE_SIZE_USIZE, PageMap, PageRun,
+    PageState, RegionKind, RegionTable, SharedPages, VaEvent, VaOp, VadNode, VadTable, align_down,
+    align_up, va_history_recent, va_records_for_page, win32_from_cpu_error,
 };
 pub use regs::{RegFile, Rflags, ThreadContext};
 /// SIMD pixel helpers for the GUI present path (NEON on aarch64).
@@ -542,6 +542,32 @@ pub trait CpuEngine: Send {
         }
     }
 
+    /// Map pages of a section's host backing as a live view of a shared section,
+    /// and return the guest base.
+    ///
+    /// Unlike [`Self::virtual_alloc`], the bytes are not this address space's: the
+    /// view borrows the section's host pages ([`SharedPages`]), so a store through
+    /// one view is what every other view of the same section — in this session or
+    /// another — reads back, live. Released with `UnmapViewOfFile`, which is
+    /// `VirtualFree(MEM_RELEASE)` on the returned base.
+    ///
+    /// `offset` must be host-page aligned; `len` is rounded up to whole host
+    /// pages, and the caller checks the range fits the section.
+    ///
+    /// # Errors
+    /// Unsupported protect, unaligned or out-of-section range, no free guest VA.
+    ///
+    /// Default: not implemented (a backend that cannot share memory).
+    fn map_shared(
+        &mut self,
+        _pages: &Arc<SharedPages>,
+        _offset: u64,
+        _len: usize,
+        _protect: u32,
+    ) -> Result<u64, CpuError> {
+        Err(CpuError::Win32(120, "map_shared not implemented"))
+    }
+
     /// `FlushInstructionCache` — drop cached translations for `[addr, addr+size)`.
     ///
     /// Microsoft Learn: after software patches code, flush so the CPU fetches
@@ -753,6 +779,15 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
     fn virtual_query(&self, addr: u64) -> MemoryBasicInformation {
         (**self).virtual_query(addr)
+    }
+    fn map_shared(
+        &mut self,
+        pages: &Arc<SharedPages>,
+        offset: u64,
+        len: usize,
+        protect: u32,
+    ) -> Result<u64, CpuError> {
+        (**self).map_shared(pages, offset, len, protect)
     }
     fn flush_instruction_cache(&mut self, addr: u64, size: usize) -> Result<(), CpuError> {
         (**self).flush_instruction_cache(addr, size)
