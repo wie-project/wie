@@ -546,6 +546,24 @@ pub(crate) fn dispatch_worker_policy(
                     },
                 ));
             }
+            if let Some(WinApiControlSignal::CrossProcessMemoryRequested { target_pid, op }) =
+                e.downcast_ref()
+            {
+                // Chromium's sandbox broker runs on a worker thread: the
+                // operation needs the target session's memory, so the guard goes
+                // back to `session/xproc.rs` to be dropped before the peer's
+                // address space is touched.
+                let caller_tid = winapi_state.active_tid();
+                return Ok(crate::session::xproc::complete_memory(
+                    core,
+                    guard,
+                    caller_tid,
+                    crate::session::xproc::CrossMemory {
+                        target_pid: *target_pid,
+                        op: *op,
+                    },
+                ));
+            }
             if let Some(WinApiControlSignal::CrossProcessDuplicateRequested {
                 source_pid,
                 source_handle,
