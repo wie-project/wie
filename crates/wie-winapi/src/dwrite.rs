@@ -2303,14 +2303,18 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
             ctx.finish(u64::from(kind))
         }
         // 4: GetFiles(numberOfFiles, fontFiles) — a face WIE loaded from the
-        // system database has no `IDWriteFontFile` behind it.
+        // system database has no `IDWriteFontFile` behind it. A real face
+        // always has at least one, so S_OK with a count of 0 is a lie a caller
+        // acts on: Skia's `FindByDWriteFont` then fetches "the" file and calls
+        // its `GetLoader` through a null pointer. Unsupported, like every
+        // other font-file path here.
         4 => {
             let count_out = arg(&mut *ctx.engine, 1)?;
             if count_out == 0 {
                 return ctx.finish(E_POINTER);
             }
             write_u32(&mut *ctx.engine, count_out, 0)?;
-            ctx.finish(S_OK)
+            not_implemented(ctx, 2)
         }
         // 5: GetIndex()
         5 => {

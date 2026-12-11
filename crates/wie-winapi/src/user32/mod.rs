@@ -999,6 +999,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getcaretpos",
     "getclassinfoexw",
     "getclassinfow",
+    "realgetwindowclassa",
+    "realgetwindowclassw",
     "getclipboardsequencenumber",
     "getdisplayconfigbuffersizes",
     "getdpiforsystem",
@@ -1006,6 +1008,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getprocessdpiawarenessinternal",
     "getdoubleclicktime",
     "getkeyboardlayout",
+    "activatekeyboardlayout",
     "getkeyboardlayoutlist",
     "getmessageextrainfo",
     "getmessagetime",
@@ -1109,6 +1112,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getguiresources",
     "geticoninfo",
     "getkeyboardlayoutnamew",
+    "getkeyboardlayoutnamea",
     "getlastinputinfo",
     "getlayeredwindowattributes",
     "getmessagepos",
@@ -1196,6 +1200,18 @@ pub fn dispatch_user32_extra(
         "getancestor" => Ok(Some(window::handle_get_ancestor(ctx)?)),
         "getclassinfoexw" => Ok(Some(stubs::handle_get_class_info_ex_w(ctx)?)),
         "getclassinfow" => Ok(Some(stubs::handle_get_class_info_w(ctx)?)),
+        // The class a superclassed system control derives from; WIE models no
+        // superclassing, so a window's own class is the answer.
+        "realgetwindowclassa" => Ok(Some(window::handle_get_class_name(
+            ctx,
+            "RealGetWindowClassA",
+            false,
+        )?)),
+        "realgetwindowclassw" => Ok(Some(window::handle_get_class_name(
+            ctx,
+            "RealGetWindowClassW",
+            true,
+        )?)),
         "getclipboardsequencenumber" => Ok(Some(stubs::handle_get_clipboard_sequence_number(ctx)?)),
         "getdoubleclicktime" => Ok(Some(stubs::handle_get_double_click_time(ctx)?)),
         "getdisplayconfigbuffersizes" => {
@@ -1220,6 +1236,7 @@ pub fn dispatch_user32_extra(
             Ok(Some(stubs::handle_set_thread_dpi_awareness_context(ctx)?))
         }
         "getkeyboardlayout" => Ok(Some(stubs::handle_get_keyboard_layout(ctx)?)),
+        "activatekeyboardlayout" => Ok(Some(stubs::handle_activate_keyboard_layout(ctx)?)),
         "getthreaddpiawarenesscontext" => {
             Ok(Some(stubs::handle_get_thread_dpi_awareness_context(ctx)?))
         }
@@ -1324,6 +1341,7 @@ pub fn dispatch_user32_extra(
         "getguiresources" => Ok(Some(stubs::handle_get_gui_resources(ctx)?)),
         "geticoninfo" => Ok(Some(stubs::handle_get_icon_info(ctx)?)),
         "getkeyboardlayoutnamew" => Ok(Some(stubs::handle_get_keyboard_layout_name_w(ctx)?)),
+        "getkeyboardlayoutnamea" => Ok(Some(stubs::handle_get_keyboard_layout_name_a(ctx)?)),
         "getlastinputinfo" => Ok(Some(stubs::handle_get_last_input_info(ctx)?)),
         "getlayeredwindowattributes" => Ok(Some(stubs::handle_get_layered_window_attributes(ctx)?)),
         "getmessagepos" => Ok(Some(stubs::handle_get_message_pos(ctx)?)),
