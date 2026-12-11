@@ -731,3 +731,4 @@ mod version;
 mod window_placement;
 mod winmm_tests;
 mod xproc;
+mod xproc_mem;
