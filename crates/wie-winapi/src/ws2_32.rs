@@ -1000,6 +1000,31 @@ fn handle_gethostname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     finish(engine, 0)
 }
 
+/// `int GetHostNameW(PWSTR name, int namelen)`: [`handle_gethostname`] in
+/// UTF-16, `namelen` counted in characters.
+///
+/// libuv resolves it at startup for `uv_os_gethostname` (node's
+/// `os.hostname()`) and answers `ENOSYS` when the lookup comes back empty.
+fn handle_gethostname_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let name_va = engine.read_rcx()?;
+    let cap = low_u32(engine.read_rdx()?, "GetHostNameW namelen")?;
+    let units: Vec<u16> = crate::kernel32::dns_hostname().encode_utf16().collect();
+    // The whole name and its NUL must fit; Windows writes nothing otherwise.
+    if name_va == 0 || usize::try_from(cap).unwrap_or(0) <= units.len() {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    engine.mem_write(name_va, &bytes)?;
+    state.process.last_error = 0;
+    finish(engine, 0)
+}
+
 crate::soft_dispatch::soft_exports! {
     ("accept", handle_accept),
     ("bind", handle_bind),
@@ -1011,6 +1036,7 @@ crate::soft_dispatch::soft_exports! {
     ("getaddrinfow", handle_getaddrinfow),
     ("gethostbyname", handle_gethostbyname),
     ("gethostname", handle_gethostname),
+    ("gethostnamew", handle_gethostname_w),
     ("getnameinfo", handle_getnameinfo),
     ("getnameinfow", handle_getnameinfo_w),
     ("getpeername", handle_getpeername),
