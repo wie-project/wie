@@ -335,6 +335,15 @@ pub struct WindowState {
     /// duplicate at once, and the first-arriving result would otherwise be
     /// handed to the second call.
     pub(crate) pending_cross_duplicate: ahash::HashMap<u32, PendingCrossDuplicate>,
+    /// In-flight cross-process memory operations (`VirtualAllocEx`,
+    /// `WriteProcessMemory`, …), keyed by the guest TID of the calling thread.
+    /// See [`PendingCrossMemory`].
+    ///
+    /// Per-thread for the same reason the two slots above are: Chromium's
+    /// sandbox broker writes into a child from whichever worker thread owns the
+    /// sandbox IPC, and two threads writing at once must not read each other's
+    /// write-back.
+    pub(crate) pending_cross_memory: ahash::HashMap<u32, PendingCrossMemory>,
 }
 
 impl WindowState {
@@ -463,6 +472,40 @@ impl WindowState {
         true
     }
 
+    /// Record the write-back slot for an in-flight cross-process memory
+    /// operation on `tid`.
+    ///
+    /// Returns false when one is already pending on this thread, in which case
+    /// the handler fails closed instead of overwriting a slot the re-entry is
+    /// about to read.
+    #[must_use]
+    pub fn begin_cross_memory(&mut self, tid: u32) -> bool {
+        if self.pending_cross_memory.contains_key(&tid) {
+            return false;
+        }
+        self.pending_cross_memory
+            .insert(tid, PendingCrossMemory { result: None });
+        true
+    }
+
+    /// Take the pending cross-process memory operation of `tid`, if any (the
+    /// handler's re-entry).
+    #[must_use]
+    pub(crate) fn take_cross_memory(&mut self, tid: u32) -> Option<PendingCrossMemory> {
+        self.pending_cross_memory.remove(&tid)
+    }
+
+    /// Record the runtime's outcome for the re-entering memory handler on
+    /// `tid`. Returns false when nothing is pending for that thread.
+    #[must_use]
+    pub fn set_cross_memory_result(&mut self, tid: u32, result: Result<u64, u32>) -> bool {
+        let Some(pending) = self.pending_cross_memory.get_mut(&tid) else {
+            return false;
+        };
+        pending.result = Some(result);
+        true
+    }
+
     /// The EDIT control's caret/selection for `hwnd`, when its control state
     /// has been seeded: `(caret, sel_start, sel_end)` in character indices.
     ///
@@ -580,6 +623,7 @@ impl Default for WindowState {
             resource_menus: Vec::new(),
             pending_child_process_spawn: ahash::HashMap::new(),
             pending_cross_duplicate: ahash::HashMap::new(),
+            pending_cross_memory: ahash::HashMap::new(),
         }
     }
 }
@@ -1103,6 +1147,23 @@ pub(crate) struct PendingCrossDuplicate {
     pub(crate) result: Option<Result<u64, u32>>,
 }
 
+/// One in-flight cross-process memory operation.
+///
+/// The shape is `PendingCrossDuplicate`'s with the out-parameters removed: a
+/// memory operation's out-parameters are part of the operation itself
+/// ([`crate::xproc_mem::RemoteMemoryOp`] carries the caller-side VAs), so the
+/// slot only has to carry the outcome — the Win32 return value, or the
+/// `GetLastError` the call fails with. The handler's first entry records it and
+/// returns
+/// [`WinApiControlSignal::CrossProcessMemoryRequested`]; the runtime drops the
+/// caller's lock, runs the operation against the target session's memory with
+/// the caller's engine for the caller's half, and stores the result here.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingCrossMemory {
+    /// The runtime's outcome. `None` = never answered (fail closed).
+    pub(crate) result: Option<Result<u64, u32>>,
+}
+
 /// Non-error control signal emitted by a WinAPI handler.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum WinApiControlSignal {
@@ -1307,6 +1368,28 @@ pub enum WinApiControlSignal {
         /// `DUPLICATE_CLOSE_SOURCE` — close the source handle afterwards (even
         /// when the copy failed, as Windows does).
         close_source: bool,
+    },
+
+    /// A `…ProcessMemory` / `…VirtualMemory…Ex` call names a process that is
+    /// not the caller.
+    ///
+    /// Same reason as [`Self::CrossProcessDuplicateRequested`]: the operation
+    /// needs the TARGET session's memory, and this handler holds the caller's
+    /// `WinApiState` lock. The runtime resolves the target session's memory
+    /// (never holding two session locks), runs
+    /// [`crate::xproc_mem::execute`] with the caller's own engine for the
+    /// caller's half, and stores the outcome through
+    /// [`WindowState::set_cross_memory_result`]; the handler's re-entry then
+    /// returns it and sets the last error.
+    ///
+    /// `target_pid` is never the calling process: that path is local, and the
+    /// handler takes it with the one engine it has.
+    #[error("cross-process memory access requested")]
+    CrossProcessMemoryRequested {
+        /// The target process's guest pid, from the `hProcess` argument.
+        target_pid: u32,
+        /// The operation, with every caller-side VA already resolved.
+        op: crate::xproc_mem::RemoteMemoryOp,
     },
 }
 
