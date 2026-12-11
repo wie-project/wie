@@ -1843,20 +1843,18 @@ impl super::RuntimeSession {
                                         // hold every armed threadpool wait in
                                         // the process for its whole timeout.
                                         let mut remaining = timeout_ms;
-                                        let mut bounded = wie_winapi::port::WAIT_TIMEOUT;
                                         loop {
                                             let slice = remaining.min(50);
-                                            bounded = target.wait(slice);
+                                            let bounded = target.wait(slice);
                                             if bounded != wie_winapi::port::WAIT_TIMEOUT {
-                                                break;
+                                                break bounded;
                                             }
                                             drop(self.process.drain_spawns());
                                             remaining = remaining.saturating_sub(slice);
                                             if remaining == 0 {
-                                                break;
+                                                break bounded;
                                             }
                                         }
-                                        bounded
                                     }
                                 }
                                 None => wie_winapi::port::WAIT_FAILED,
