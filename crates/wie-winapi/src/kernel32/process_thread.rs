@@ -864,6 +864,22 @@ pub(crate) fn handle_get_exit_code_thread(
     state.process.last_error = 0;
     ctx.finish(1)
 }
+/// Handles `KERNEL32.dll!GetThreadId`: the tid behind a thread handle; the
+/// `(HANDLE)-2` pseudohandle is the caller's own thread.
+pub(crate) fn handle_get_thread_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine.read_rcx()?;
+    let tid = if handle == u64::MAX - 1 {
+        state.kernel.threads.current_tid()
+    } else if let Some(t) = state.kernel.sync.thread_by_handle(handle) {
+        t.tid
+    } else {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    };
+    ctx.finish(u64::from(tid))
+}
 pub(crate) fn handle_get_thread_priority(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {

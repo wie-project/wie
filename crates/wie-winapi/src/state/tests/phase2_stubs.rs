@@ -460,6 +460,21 @@ fn test_spi_get_icon_title_log_font_a() {
 }
 
 #[test]
+fn test_get_thread_id_pseudohandle_and_bad_handle() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let current = u64::from(state.kernel.threads.current_tid());
+    write_regs(&mut engine, u64::MAX - 1, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "GetThreadId"),
+        current
+    );
+    write_regs(&mut engine, 0xDEAD_0000, 0, 0, 0, 0);
+    assert_eq!(dispatch_kernel32(&mut engine, &mut state, "GetThreadId"), 0);
+    assert_eq!(state.process.last_error, 6, "ERROR_INVALID_HANDLE");
+}
+
+#[test]
 fn test_get_process_id_pseudohandle_returns_current_pid() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
