@@ -1836,7 +1836,27 @@ impl super::RuntimeSession {
                                         target.exit_wait(&inbox);
                                         result
                                     } else {
-                                        target.wait(timeout_ms)
+                                        // A bounded park is sliced for the same
+                                        // reason the infinite one is: the drain
+                                        // is where the session polls the
+                                        // threadpool, so one blocking wait would
+                                        // hold every armed threadpool wait in
+                                        // the process for its whole timeout.
+                                        let mut remaining = timeout_ms;
+                                        let mut bounded = wie_winapi::port::WAIT_TIMEOUT;
+                                        loop {
+                                            let slice = remaining.min(50);
+                                            bounded = target.wait(slice);
+                                            if bounded != wie_winapi::port::WAIT_TIMEOUT {
+                                                break;
+                                            }
+                                            drop(self.process.drain_spawns());
+                                            remaining = remaining.saturating_sub(slice);
+                                            if remaining == 0 {
+                                                break;
+                                            }
+                                        }
+                                        bounded
                                     }
                                 }
                                 None => wie_winapi::port::WAIT_FAILED,
@@ -2025,9 +2045,21 @@ impl super::RuntimeSession {
 
         mask_a_silent_worker_fault(&mut termination);
 
+        let (final_rip, final_rsp, pid) = self.process.with_mut(|eng, state| {
+            Ok::<_, anyhow::Error>((
+                eng.read_rip().context("failed to read final runtime RIP")?,
+                eng.read_rsp().context("failed to read final runtime RSP")?,
+                state.process.process_id,
+            ))
+        })?;
+
         match &termination {
             EntryTraceTermination::ExitProcess { code } => {
-                tracing::info!(target: "wiegui", code = *code, "guest exited");
+                // The pid, because `run_until_stop` drives child sessions too:
+                // without it a child's exit is indistinguishable from the
+                // process the run was asked to start, and a Chromium child that
+                // ends itself reads as "the app exited 0".
+                tracing::info!(target: "wiegui", pid, code = *code, "guest exited");
             }
             EntryTraceTermination::ApiLimit => {
                 tracing::warn!(target: "wiegui", "API stop limit hit");
@@ -2045,13 +2077,6 @@ impl super::RuntimeSession {
                 self.was_waiting_for_message = false;
             }
         }
-
-        let (final_rip, final_rsp) = self.process.with_mut(|eng, _| {
-            Ok::<_, anyhow::Error>((
-                eng.read_rip().context("failed to read final runtime RIP")?,
-                eng.read_rsp().context("failed to read final runtime RSP")?,
-            ))
-        })?;
 
         Ok(RuntimeRunSummary {
             events,

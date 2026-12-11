@@ -1639,8 +1639,14 @@ impl<'a> QuantumCore<'a> {
         }
     }
 
-    /// Slice an infinite `WaitForSingleObject` so the caller can drain spawns
-    /// and observe `process_dying`; finite timeouts wait once.
+    /// Slice a `WaitForSingleObject` so the caller can drain spawns and observe
+    /// `process_dying` — for a finite timeout too.
+    ///
+    /// The drain is where the session polls the threadpool (timers and
+    /// wait-handle callbacks), so a park that blocks for its whole timeout with
+    /// no drain would stop every armed threadpool wait in the process from
+    /// firing until some other thread happened to park. Windows needs no drain
+    /// here: the pool runs its callbacks on its own threads.
     fn wait_with_dying(
         target: Option<wie_winapi::port::WaitTarget>,
         timeout_ms: u32,
@@ -1664,8 +1670,19 @@ impl<'a> QuantumCore<'a> {
                     return wie_winapi::port::WAIT_FAILED;
                 }
             }
-        } else {
-            target.wait(timeout_ms)
+        }
+        let mut remaining = timeout_ms;
+        loop {
+            let slice = remaining.min(50);
+            let wait_result = target.wait(slice);
+            if wait_result != wie_winapi::port::WAIT_TIMEOUT {
+                return wait_result;
+            }
+            drain();
+            remaining = remaining.saturating_sub(slice);
+            if remaining == 0 {
+                return wie_winapi::port::WAIT_TIMEOUT;
+            }
         }
     }
 
