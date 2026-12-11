@@ -32,6 +32,10 @@ pub use cpu_engine::VmCpu;
 pub use hot::{HotUnits, LegEnd, Legs};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use hv::{Exit, Parked, Registers, Vm, VmShared};
+/// The VM's vCPU budget, process-wide: what a guest thread needs one of, and
+/// what a fallback to the interpreter is explained by.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use hv::{live_vcpus, max_vcpus, vcpu_budget};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use mirror::Mirror;
 /// Whether the process has a Hypervisor.framework VM at all — what the backend

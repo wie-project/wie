@@ -204,9 +204,9 @@ pub use crate::state::{
 pub use crate::state::pthread_return_trampoline_va;
 pub use crate::sync_obj::{
     INFINITE, KernelHandle, KernelObject, MultiWaitRequest, PendingSpawn, ProcessObject,
-    SrwWaitersHandle, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget,
-    release_srw_exclusive_fast, release_srw_shared_fast, try_acquire_srw_exclusive_fast,
-    try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
+    SrwWaitersHandle, StartGate, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WaitTarget, release_srw_exclusive_fast, release_srw_shared_fast,
+    try_acquire_srw_exclusive_fast, try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
 };
 pub use crate::thread::{
     GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, session_primary_tid,
@@ -439,9 +439,30 @@ impl<'a> Scheduler<'a> {
         self.inner.register_process(pid)
     }
 
+    /// Register a `CREATE_SUSPENDED` child's kernel object, sharing `gate` with
+    /// its primary-thread object: `TerminateProcess` on this handle has to be
+    /// able to end the wait `ResumeThread` releases.
+    pub fn register_suspended_process(
+        &mut self,
+        pid: u32,
+        gate: std::sync::Arc<StartGate>,
+    ) -> (u64, std::sync::Arc<ProcessObject>) {
+        self.inner.register_process_with_gate(pid, gate)
+    }
+
     /// Register the kernel thread object for a child process's main thread.
     pub fn register_detached_thread(&mut self, tid: u32) -> (u64, std::sync::Arc<ThreadObject>) {
         self.inner.register_detached_thread(tid)
+    }
+
+    /// Register the kernel thread object for a `CREATE_SUSPENDED` child's main
+    /// thread, on the gate its process object shares.
+    pub fn register_suspended_detached_thread(
+        &mut self,
+        tid: u32,
+        gate: std::sync::Arc<StartGate>,
+    ) -> (u64, std::sync::Arc<ThreadObject>) {
+        self.inner.register_detached_thread_with_gate(tid, gate)
     }
 
     /// Forget a child process's pid → handle entry.

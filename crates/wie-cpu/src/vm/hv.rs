@@ -26,8 +26,9 @@
 #![allow(unsafe_code)] // Hypervisor.framework and `mmap` FFI, like `mem/`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use super::mirror::Mirror;
 use super::space;
@@ -239,6 +240,7 @@ unsafe extern "C" {
     fn hv_vcpu_set_vtimer_mask(vcpu: u64, vtimer_is_masked: bool) -> i32;
     fn hv_vcpu_get_vtimer_offset(vcpu: u64, vtimer_offset: *mut u64) -> i32;
     fn hv_vcpu_destroy(vcpu: u64) -> i32;
+    fn hv_vm_get_max_vcpu_count(max_vcpu_count: *mut u32) -> i32;
 }
 
 /// `CNTV_CTL_EL0` and its compare, in Hypervisor.framework's sysreg encoding
@@ -292,6 +294,66 @@ fn check(code: i32, what: &str) -> Result<(), String> {
         Err(format!("{what} failed: {code:#x}"))
     }
 }
+
+/// vCPUs the framework says one VM may hold (`hv_vm_get_max_vcpu_count`), or 0
+/// before the VM exists. Read once, at [`create_vm`].
+static MAX_VCPUS: AtomicU32 = AtomicU32::new(0);
+
+/// Live vCPUs in this process, across every session.
+///
+/// The only resource a guest thread needs and cannot share: one per guest
+/// thread, on the thread that runs it. When this reaches [`max_vcpus`] every
+/// further engine falls back to the interpreter, so it is the number that
+/// explains `HV_NO_RESOURCES` (`0xfae94005`) and the number the reuse policies
+/// are judged by.
+static LIVE_VCPUS: AtomicU32 = AtomicU32::new(0);
+
+/// How many vCPUs one VM may hold, or 0 when that is still unknown (no VM has
+/// been created, or the framework refused to say).
+#[must_use]
+pub fn max_vcpus() -> u32 {
+    MAX_VCPUS.load(Ordering::Acquire)
+}
+
+/// How many vCPUs are live in this process right now, across every session.
+#[must_use]
+pub fn live_vcpus() -> u32 {
+    LIVE_VCPUS.load(Ordering::Acquire)
+}
+
+/// The vCPU budget as one line, for a log that has to explain a fallback.
+#[must_use]
+pub fn vcpu_budget() -> String {
+    format!("{}/{} vCPUs", live_vcpus(), max_vcpus())
+}
+
+/// `hv_vcpu_create`'s answer (`0xfae94005`) when the VM has no vCPU left to give
+/// this process.
+const HV_NO_RESOURCES: i32 = -85_377_019;
+
+/// How long a thread the framework refused waits for a peer to give a vCPU back
+/// before it settles for the interpreter.
+///
+/// A vCPU is the one per-guest-thread resource Hypervisor.framework will not
+/// share, and the limit is real: `hv_vm_get_max_vcpu_count` reports 64 on this
+/// host, while one Chromium browser process and its children hold ~47 between
+/// them (measured, see `child_spawn`'s `vcpus=` lines). So a refusal is usually
+/// TRANSIENT — a guest thread that just ran `ExitThread` has not destroyed its
+/// vCPU yet, and the caller is a `CreateThread` (or a guest child) that only
+/// needs the slot that thread is about to release. Waiting a moment for it is
+/// strictly better than the alternative: the interpreter, which runs a Chromium
+/// child's boot in seconds instead of milliseconds and never recovers for the
+/// life of that thread.
+///
+/// It is deliberately a wait, not a pool: a vCPU cannot be handed between host
+/// threads (the framework binds one to the thread that created it), so the only
+/// reuse available is "the thread that owned it destroyed it".
+const VCPU_WAIT: Duration = Duration::from_millis(2_000);
+
+/// Bumped whenever a vCPU is destroyed, so a refused thread can wait for one
+/// instead of polling.
+static VCPU_FREED: Mutex<u64> = Mutex::new(0);
+static VCPU_FREED_CV: Condvar = Condvar::new();
 
 /// What `hv_vm_create` is reported as when it refuses, including the code a
 /// missing entitlement produces, which the tests and the CLI both key on.
@@ -397,7 +459,21 @@ pub(super) fn create_vm() -> Result<(), String> {
         if sized && code != 0 {
             tracing::debug!(bits, code = %format!("{code:#x}"), "sized IPA space refused");
         }
-        check(code, CREATE_FAILED)
+        check(code, CREATE_FAILED)?;
+        // The one number that bounds how many guest threads can run translated:
+        // a guest child that cannot get a vCPU falls back to the interpreter,
+        // which is 100x slower, so the budget is recorded once and logged with
+        // every failure it explains.
+        let mut max = 0_u32;
+        if hv_vm_get_max_vcpu_count(&mut max) == 0 {
+            MAX_VCPUS.store(max, Ordering::Release);
+            tracing::info!(
+                max_vcpus = max,
+                slots = SLOTS,
+                "hypervisor VM created: vCPU budget"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -627,6 +703,88 @@ impl VmShared {
         pa - ipa_base - MEM_SIZE
     }
 
+    /// Publish a translation drop and kick `kick_mask`'s vCPUs out of their run.
+    ///
+    /// The event joins the log before the generation bump, both under the log
+    /// lock, so a peer that observes the bump also observes the event the bump
+    /// is about. Release on the bump pairs with the Acquire in
+    /// [`Vm::code_generation`]: a thread that observes it must also observe the
+    /// bytes the event is about.
+    fn publish_drop(&self, drop: CodeDrop, kick_mask: u64) -> u64 {
+        let generation = {
+            let mut log = crate::lock::lock_unpoisoned(&self.drops);
+            let generation = self.code.load(Ordering::Relaxed) + 1;
+            log.push((generation, drop));
+            let stale = log.len().saturating_sub(CODE_DROP_LOG);
+            log.drain(..stale);
+            self.code.fetch_add(1, Ordering::Release);
+            generation
+        };
+        // A peer inside one run of translated code would otherwise keep running
+        // what this drop names until the run ends, which is a slice deadline
+        // away — or never, on a host whose timer registers are missing.
+        self.kick_slots(kick_mask);
+        generation
+    }
+
+    /// Publish that the guest bytes of `[start, end)` may have changed, from a
+    /// thread that owns no vCPU of this session.
+    ///
+    /// A cross-process `WriteProcessMemory`/`VirtualProtectEx` runs on the
+    /// caller's thread against the target's [`crate::GuestMemory`], so the
+    /// target's own engines never see the write go past them: without this the
+    /// page's translations keep running the bytes that were replaced, which for
+    /// a sandbox patching its child's `ntdll` stub means the interceptor is
+    /// never entered. The caller cannot drop a translation — that is each
+    /// vCPU's own thread — so it publishes the range and kicks every live vCPU,
+    /// and each of them applies the drop through its own `catch_up` before it
+    /// runs another unit.
+    ///
+    /// A writer that names an empty range has nothing to invalidate.
+    pub fn publish_code_written(&self, start: u64, end: u64) -> u64 {
+        if end <= start {
+            return self.code.load(Ordering::Acquire);
+        }
+        self.publish_drop(CodeDrop::Ranges(vec![(start, end)]), !0)
+    }
+
+    /// Stop every vCPU whose slot bit is set in `kick_mask` at its next
+    /// instruction boundary, so its owner applies a translation drop before it
+    /// runs any more of what the drop names ([`Exit::Kicked`]).
+    ///
+    /// An unresponsive handle (the vCPU went away under us) is not an error:
+    /// the slot bit is what says it was alive, and the translation drop is
+    /// correct without it.
+    fn kick_slots(&self, kick_mask: u64) {
+        let mut handles = [0_u64; KICK_BATCH];
+        let mut count = 0_usize;
+        let live = self.slots.load(Ordering::Acquire) & kick_mask;
+        for (slot, handle) in self.vcpus.iter().enumerate() {
+            if live & (1 << slot) == 0 {
+                continue;
+            }
+            let handle = handle.load(Ordering::Acquire);
+            if handle != 0 {
+                handles[count] = handle;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        // SAFETY: `handles` is `count` handles this machine published, and one
+        // that a peer released under us is answered with an error, not a fault.
+        if let Err(e) = check(
+            unsafe { hv_vcpus_exit(handles.as_mut_ptr(), count) },
+            "hv_vcpus_exit",
+        ) {
+            // A vCPU that went away under us is not this drop's problem: its
+            // translations went with its slot.
+            tracing::debug!(error = %e, "hv_vcpus_exit on a dead vCPU");
+        }
+    }
+
     /// What stage 1 currently points at, for an engine about to sync it.
     pub(crate) fn mirror(&self) -> std::sync::MutexGuard<'_, Mirror> {
         crate::lock::lock_unpoisoned(&self.mirror)
@@ -839,11 +997,23 @@ impl Vm {
     }
 
     fn bring_up(&mut self) -> Result<(), String> {
-        // SAFETY: out-pointers are fields of `self`.
-        check(
-            unsafe { hv_vcpu_create(&mut self.vcpu, &mut self.exit, std::ptr::null()) },
-            "hv_vcpu_create",
-        )?;
+        let created = create_vcpu(&mut self.vcpu, &mut self.exit);
+        if created != 0 {
+            // The failure that sends a whole guest session — or one guest
+            // thread of one — to the interpreter, so it carries the budget that
+            // explains it: this process's live vCPUs against the VM's limit.
+            tracing::warn!(
+                code = %format!("{created:#x}"),
+                budget = %vcpu_budget(),
+                session_vcpus = self.shared.vcpus.iter().filter(|h| h.load(Ordering::Acquire) != 0).count(),
+                "the framework refused a vCPU for this guest thread"
+            );
+            return Err(format!(
+                "hv_vcpu_create failed: {created:#x} ({})",
+                vcpu_budget()
+            ));
+        }
+        LIVE_VCPUS.fetch_add(1, Ordering::AcqRel);
         // Published last, before any code runs on it: see [`Vm::kick_peers`].
         self.shared
             .vcpus
@@ -1480,33 +1650,7 @@ impl Vm {
     /// away under us) is not an error: the slot bit is what says it was alive,
     /// and the translation drop is correct without it.
     pub fn kick_peers(&self) {
-        let mut handles = [0_u64; KICK_BATCH];
-        let mut count = 0_usize;
-        let live = self.shared.slots.load(Ordering::Acquire) & !(1 << self.slot);
-        for (slot, handle) in self.shared.vcpus.iter().enumerate() {
-            if live & (1 << slot) == 0 {
-                continue;
-            }
-            let handle = handle.load(Ordering::Acquire);
-            if handle != 0 {
-                handles[count] = handle;
-                count += 1;
-            }
-        }
-        if count == 0 {
-            return;
-        }
-        let count = u32::try_from(count).unwrap_or(u32::MAX);
-        // SAFETY: `handles` is `count` handles this machine published, and one
-        // that a peer released under us is answered with an error, not a fault.
-        if let Err(e) = check(
-            unsafe { hv_vcpus_exit(handles.as_mut_ptr(), count) },
-            "hv_vcpus_exit",
-        ) {
-            // A vCPU that went away under us is not this drop's problem: its
-            // translations went with its slot.
-            tracing::debug!(error = %e, "hv_vcpus_exit on a dead vCPU");
-        }
+        self.shared.kick_slots(!(1 << self.slot));
     }
 
     /// The generation of translation drops, for an engine that keeps its own
@@ -1524,20 +1668,7 @@ impl Vm {
     /// [`Vm::code_generation`]: a thread that observes it must also observe
     /// the bytes the event is about.
     pub(crate) fn publish_code_drop(&self, drop: CodeDrop) -> u64 {
-        let generation = {
-            let mut log = crate::lock::lock_unpoisoned(&self.shared.drops);
-            let generation = self.shared.code.load(Ordering::Relaxed) + 1;
-            log.push((generation, drop));
-            let stale = log.len().saturating_sub(CODE_DROP_LOG);
-            log.drain(..stale);
-            self.shared.code.fetch_add(1, Ordering::Release);
-            generation
-        };
-        // A peer inside one run of translated code would otherwise keep running
-        // what this drop names until the run ends, which is a slice deadline
-        // away — or never, on a host whose timer registers are missing.
-        self.kick_peers();
-        generation
+        self.shared.publish_drop(drop, !(1 << self.slot))
     }
 
     /// The invalidation events a peer that last saw generation `seen` has
@@ -2057,12 +2188,88 @@ impl Vm {
     }
 }
 
+/// `hv_vcpu_create`, waiting out a transient `HV_NO_RESOURCES`.
+///
+/// The wait is bounded ([`VCPU_WAIT`]) and ends the moment a peer destroys a
+/// vCPU, because that is the only way the framework ever has one to give: a
+/// vCPU belongs to the host thread that created it, so no other thread can hand
+/// this one over. A host with no guest threads exiting in that window answers
+/// non-zero, exactly as before — the caller falls back to the interpreter and
+/// reports the budget it was refused against.
+fn create_vcpu(vcpu: *mut u64, exit: *mut *const ExitInfo) -> i32 {
+    // SAFETY: out-pointers are the caller's own fields.
+    let created = unsafe { hv_vcpu_create(vcpu, exit, std::ptr::null()) };
+    if created != HV_NO_RESOURCES {
+        return created;
+    }
+    let deadline = Instant::now() + VCPU_WAIT;
+    let mut seen = vcpu_generation();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            tracing::warn!(
+                budget = %vcpu_budget(),
+                waited_ms = VCPU_WAIT.as_millis(),
+                "no vCPU was released while this guest thread waited"
+            );
+            return created;
+        }
+        wait_for_release(&mut seen, deadline.saturating_duration_since(now));
+        // SAFETY: the same out-pointers, retried after a possible release.
+        let retried = unsafe { hv_vcpu_create(vcpu, exit, std::ptr::null()) };
+        if retried != HV_NO_RESOURCES {
+            if retried == 0 {
+                tracing::info!(
+                    budget = %vcpu_budget(),
+                    "a waiting guest thread got the vCPU a peer released"
+                );
+            }
+            return retried;
+        }
+    }
+}
+
+/// The release generation every refused thread waits on.
+fn vcpu_generation() -> u64 {
+    match VCPU_FREED.lock() {
+        Ok(generation) => *generation,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
+}
+
+/// Park until a vCPU is destroyed (the generation moves) or `timeout` expires.
+fn wait_for_release(seen: &mut u64, timeout: Duration) {
+    let Ok(generation) = VCPU_FREED.lock() else {
+        std::thread::sleep(timeout);
+        return;
+    };
+    if *generation != *seen {
+        *seen = *generation;
+        return;
+    }
+    match VCPU_FREED_CV.wait_timeout(generation, timeout) {
+        Ok((generation, _)) => *seen = *generation,
+        Err(poisoned) => *seen = *poisoned.into_inner().0,
+    }
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         // SAFETY: the vCPU was created by `bring_up` on this thread, and this
         // is its only destroy. The slot goes back so that a later vCPU can
         // reuse the cache, table and shadow stack that came with it.
         unsafe { hv_vcpu_destroy(self.vcpu) };
+        LIVE_VCPUS.fetch_sub(1, Ordering::AcqRel);
+        // Wake every thread the framework refused: this vCPU is the one they
+        // were waiting for.
+        match VCPU_FREED.lock() {
+            Ok(mut generation) => *generation = generation.wrapping_add(1),
+            Err(poisoned) => {
+                let mut generation = poisoned.into_inner();
+                *generation = generation.wrapping_add(1);
+            }
+        }
+        VCPU_FREED_CV.notify_all();
         if let Some(handle) = self.shared.vcpus.get(self.slot as usize) {
             handle.store(0, Ordering::Release);
         }
@@ -2074,6 +2281,15 @@ impl Drop for Vm {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The one code the vCPU wait keys on, spelled as the framework does: a
+    /// wrong sign or a stale literal would turn the retry into dead code and
+    /// leave every `HV_NO_RESOURCES` a silent fallback to the interpreter.
+    #[test]
+    fn the_refusal_code_is_hv_no_resources() {
+        assert_eq!(HV_NO_RESOURCES, 0xfae9_4005_u32 as i32);
+        assert!(HV_NO_RESOURCES < 0, "the framework returns a signed error");
+    }
 
     /// Open one guest session and keep it open until the returned channel says
     /// so, reporting the span it got. Threads, not the test's own: a vCPU
