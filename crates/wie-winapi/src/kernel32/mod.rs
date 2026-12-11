@@ -188,9 +188,9 @@ pub(crate) fn low_u32(value: u64, context_name: &str) -> Result<u32> {
 }
 
 // Guest OS identity shared by `GetVersion` / `GetVersionEx*`.
-const GUEST_OS_MAJOR: u32 = 10;
-const GUEST_OS_MINOR: u32 = 0;
-const GUEST_OS_BUILD: u32 = 19045;
+pub(crate) const GUEST_OS_MAJOR: u32 = 10;
+pub(crate) const GUEST_OS_MINOR: u32 = 0;
+pub(crate) const GUEST_OS_BUILD: u32 = 19045;
 const GUEST_OS_PLATFORM_NT: u32 = 2;
 
 // `GetVersion` packs the build into the high word, and a build of 0x8000 or
@@ -656,6 +656,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setevent",
     "setfileapistooem",
     "setfileattributesw",
+    "getfileinformationbyhandleex",
     "setfileinformationbyhandle",
     "setfiletime",
     "setfilevaliddata",
@@ -727,6 +728,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getpriorityclass",
     "getprocessmitigationpolicy",
     "getprocesshandlecount",
+    "getprocessinformation",
     "getproductinfo",
     "getsystemtimeadjustment",
     "setpriorityclass",
@@ -901,6 +903,7 @@ pub fn dispatch_kernel32_extra(
         "getpriorityclass" => Ok(Some(handle_get_priority_class(ctx)?)),
         "setpriorityclass" => Ok(Some(handle_set_priority_class(ctx)?)),
         "getprocesshandlecount" => Ok(Some(handle_get_process_handle_count(ctx)?)),
+        "getprocessinformation" => Ok(Some(handle_get_process_information(ctx)?)),
         "getprocessmitigationpolicy" => Ok(Some(handle_get_process_mitigation_policy(ctx)?)),
         // Package identity: WIE runs unpackaged binaries, so the honest answer
         // is APPMODEL_ERROR_NO_PACKAGE. Chromium and Electron probe these to
@@ -1084,6 +1087,7 @@ pub fn dispatch_kernel32_extra(
         "getdiskfreespacew" => Ok(Some(handle_get_disk_free_space_w(ctx)?)),
         "getlogicaldrivestringsw" => Ok(Some(handle_get_logical_drive_strings_w(ctx)?)),
         "setfileattributesw" => Ok(Some(handle_set_file_attributes_w(ctx)?)),
+        "getfileinformationbyhandleex" => Ok(Some(handle_get_file_information_by_handle_ex(ctx)?)),
         "setfileinformationbyhandle" => Ok(Some(handle_set_file_information_by_handle(ctx)?)),
         "setfiletime" => Ok(Some(handle_set_file_time(ctx)?)),
         "formatmessagea" => Ok(Some(handle_format_message_a(ctx)?)),
@@ -1359,7 +1363,8 @@ pub fn dispatch_kernel32_extra(
         "registerwaitforsingleobject" => {
             Ok(Some(os_floor::handle_register_wait_for_single_object(ctx)?))
         }
-        "unregisterwait" | "unregisterwaitex" => Ok(Some(os_floor::handle_unregister_wait(ctx)?)),
+        "unregisterwait" => Ok(Some(os_floor::handle_unregister_wait(ctx, false)?)),
+        "unregisterwaitex" => Ok(Some(os_floor::handle_unregister_wait(ctx, true)?)),
         "createthreadpool" | "createthreadpoolcleanupgroup" => {
             Ok(Some(os_floor::handle_tp_create_pool(ctx)?))
         }

@@ -169,14 +169,6 @@ impl IocpPort {
         self.wake.wake();
     }
 
-    /// Put a packet back at the head (a batched getter that must not consume
-    /// it after all).
-    fn push_front(&self, packet: CompletionPacket) {
-        if let Ok(mut packets) = self.packets.lock() {
-            packets.push_front(packet);
-        }
-    }
-
     fn pop(&self) -> Option<CompletionPacket> {
         let mut packets = self.packets.lock().ok()?;
         packets.pop_front()
@@ -206,6 +198,26 @@ struct PendingDirRead {
     object: Arc<DirectoryWatchObject>,
     /// `CancelIo` / `CancelIoEx` / `CloseHandle` asked for it: finish with
     /// `ERROR_OPERATION_ABORTED` even when records are pending.
+    cancelled: bool,
+}
+
+/// One overlapped `ConnectNamedPipe` in flight on a server end.
+///
+/// libuv's pipe server (node's `net.Server` on `\\.\pipe\…`, which is how
+/// VS Code's main process takes its single-instance socket) arms the accept
+/// this way and returns to its loop; the client attaches from another session,
+/// so the connect is polled from the port getter like [`PendingPipeRead`].
+#[derive(Debug)]
+struct PendingPipeConnect {
+    /// Completion port the connect completes on.
+    port: u64,
+    /// Completion key from the handle's `CreateIoCompletionPort` association.
+    key: u64,
+    /// Guest `OVERLAPPED*`.
+    overlapped: u64,
+    /// Which shared instance the handle names (namespace-wide id).
+    instance: u64,
+    /// `CancelIo` / `CloseHandle` asked for it.
     cancelled: bool,
 }
 
@@ -903,6 +915,8 @@ pub struct OsFloorState {
     pending_dir_reads: HashMap<u64, PendingDirRead>,
     /// Pipe handle → its in-flight overlapped `ReadFile`.
     pending_pipe_reads: HashMap<u64, PendingPipeRead>,
+    /// Server pipe handle → its in-flight overlapped `ConnectNamedPipe`.
+    pending_pipe_connects: HashMap<u64, PendingPipeConnect>,
     /// Guest TID → `(port, deadline)` of a parked `GetQueuedCompletionStatus`.
     ///
     /// A park re-enters the handler with its original arguments, so only state
@@ -929,6 +943,7 @@ impl Default for OsFloorState {
             iocp_associations: HashMap::new(),
             pending_dir_reads: HashMap::new(),
             pending_pipe_reads: HashMap::new(),
+            pending_pipe_connects: HashMap::new(),
             gqcs_waits: HashMap::new(),
             pipe_handles: HashMap::new(),
             pending_transacts: HashMap::new(),
@@ -1310,25 +1325,15 @@ pub(crate) fn handle_get_queued_completion_status_ex(
             ctx.state.set_last_error(WAIT_TIMEOUT);
             return ctx.finish(0);
         }
-        PacketWait::Packet(packet) => {
-            // A failed operation ends the batch: the guest gets `FALSE` with
-            // that error and nothing removed, exactly like the single form.
-            if packet.status != 0 {
-                write_u32(&mut *ctx.engine, removed_out, 0)?;
-                ctx.state.set_last_error(packet.status);
-                return ctx.finish(0);
-            }
-            popped.push(packet);
-        }
+        // Unlike the single form, the Ex form succeeds whenever it removes
+        // entries, failed operations included: each entry carries its own
+        // status, and libuv's poll loop aborts the process on a `FALSE` here.
+        PacketWait::Packet(packet) => popped.push(packet),
     }
     while popped.len() < max_count {
         let Some(next) = port.pop() else {
             break;
         };
-        if next.status != 0 {
-            port.push_front(next);
-            break;
-        }
         popped.push(next);
     }
     let engine = &mut *ctx.engine;
@@ -1338,7 +1343,7 @@ pub(crate) fn handle_get_queued_completion_status_ex(
         let entry = entries_va + (idx as u64) * 32;
         write_u64(engine, entry, pkt.key)?;
         write_u64(engine, entry + 8, pkt.overlapped)?;
-        write_u64(engine, entry + 16, 0)?;
+        write_u64(engine, entry + 16, packet_ntstatus(pkt.status))?;
         write_u32(engine, entry + 24, pkt.bytes)?;
         write_u32(engine, entry + 28, 0)?;
     }
@@ -1349,6 +1354,18 @@ pub(crate) fn handle_get_queued_completion_status_ex(
     )?;
     ctx.state.set_last_error(0);
     ctx.finish(1)
+}
+
+/// The NTSTATUS an `OVERLAPPED_ENTRY.Internal` carries for a packet that
+/// completed with Win32 error `status`.
+fn packet_ntstatus(status: u32) -> u64 {
+    match status {
+        0 => 0,
+        ERROR_OPERATION_ABORTED => STATUS_CANCELLED,
+        ERROR_BROKEN_PIPE => 0xC000_014B, // STATUS_PIPE_BROKEN
+        ERROR_MORE_DATA => 0x8000_0005,   // STATUS_BUFFER_OVERFLOW
+        _ => 0xC000_0001,                 // STATUS_UNSUCCESSFUL
+    }
 }
 
 /// `BOOL CancelIo(HANDLE hFile)` / `BOOL CancelIoEx(HANDLE hFile, LPOVERLAPPED)`
@@ -1483,6 +1500,70 @@ fn service_port_reads(engine: &mut dyn CpuEngine, state: &mut WinApiState, port_
     for handle in ready_pipes {
         complete_pending_pipe_read(engine, state, handle);
     }
+    let ready_connects: Vec<u64> = state
+        .os_floor()
+        .pending_pipe_connects
+        .iter()
+        .filter(|(_, connect)| connect.port == port_handle)
+        .filter(|(_, connect)| {
+            connect.cancelled || pending_connect_state(connect.instance).is_some()
+        })
+        .map(|(handle, _)| *handle)
+        .collect();
+    for handle in ready_connects {
+        complete_pending_pipe_connect(engine, state, handle);
+    }
+}
+
+/// How an armed connect on `instance` finishes, once it can: `0` when a client
+/// has attached, `ERROR_BROKEN_PIPE` when the instance is gone. `None` while it
+/// is still listening.
+fn pending_connect_state(instance: u64) -> Option<u32> {
+    let Some(shared) = lock_pipes().pipes.get(&instance).cloned() else {
+        return Some(ERROR_BROKEN_PIPE);
+    };
+    let pipe = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (pipe.state == PipeState::Connected).then_some(0)
+}
+
+/// Complete one armed overlapped connect: record the outcome in the
+/// `OVERLAPPED`, signal its event, and post the packet to its port.
+fn complete_pending_pipe_connect(engine: &mut dyn CpuEngine, state: &mut WinApiState, handle: u64) {
+    let Some(connect) = state.os_floor().pending_pipe_connects.remove(&handle) else {
+        return;
+    };
+    let (status, internal) = if connect.cancelled {
+        (ERROR_OPERATION_ABORTED, STATUS_CANCELLED)
+    } else {
+        match pending_connect_state(connect.instance) {
+            Some(status) => (status, 0),
+            None => {
+                state
+                    .os_floor()
+                    .pending_pipe_connects
+                    .insert(handle, connect);
+                return;
+            }
+        }
+    };
+    tracing::debug!(
+        handle,
+        instance = connect.instance,
+        status,
+        "overlapped pipe connect completed"
+    );
+    write_overlapped(engine, connect.overlapped, internal, 0);
+    signal_overlapped_event(engine, state, connect.overlapped);
+    if let Some(port) = state.os_floor().iocps.get(&connect.port).cloned() {
+        port.push(CompletionPacket {
+            bytes: 0,
+            key: connect.key,
+            overlapped: connect.overlapped,
+            status,
+        });
+    }
 }
 
 /// Whether an armed pipe read can finish: cancelled, peer gone, or bytes
@@ -1614,12 +1695,16 @@ fn push_pipe_packet(state: &mut WinApiState, read: &PendingPipeRead, packet: Com
 }
 
 /// `CancelIo` / `CloseHandle` on a pipe end: abort its in-flight overlapped
-/// read with `ERROR_OPERATION_ABORTED`.
+/// read, and its in-flight overlapped connect, with `ERROR_OPERATION_ABORTED`.
 pub(crate) fn abort_pending_pipe_read(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
     handle: u64,
 ) {
+    if let Some(connect) = state.os_floor().pending_pipe_connects.get_mut(&handle) {
+        connect.cancelled = true;
+        complete_pending_pipe_connect(engine, state, handle);
+    }
     {
         let Some(read) = state.os_floor().pending_pipe_reads.get_mut(&handle) else {
             return;
@@ -1924,6 +2009,7 @@ pub(crate) fn handle_connect_named_pipe(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
+    let overlapped = ctx.engine.read_rdx()?;
     let state = ctx
         .state
         .os_floor()
@@ -1949,6 +2035,30 @@ pub(crate) fn handle_connect_named_pipe(
         // Already attached: Windows reports failure with ERROR_PIPE_CONNECTED,
         // which callers treat as success.
         ctx.state.set_last_error(ERROR_PIPE_CONNECTED);
+        return ctx.finish(0);
+    }
+    // An overlapped connect on a port-associated handle returns at once and
+    // completes through the port when a client attaches.
+    if overlapped != 0
+        && let Some((port, key)) = ctx.state.os_floor().iocp_associations.get(&handle).copied()
+        && let Some(instance) = ctx
+            .state
+            .os_floor()
+            .pipe_handle(handle)
+            .map(|record| record.instance)
+    {
+        write_overlapped(&mut *ctx.engine, overlapped, STATUS_PENDING, 0);
+        let _replaced = ctx.state.os_floor().pending_pipe_connects.insert(
+            handle,
+            PendingPipeConnect {
+                port,
+                key,
+                overlapped,
+                instance,
+                cancelled: false,
+            },
+        );
+        ctx.state.set_last_error(ERROR_IO_PENDING);
         return ctx.finish(0);
     }
     // Block until a client opens the name, then re-enter and observe it.
@@ -3621,16 +3731,49 @@ pub(crate) fn handle_register_wait_for_single_object(
 }
 
 /// `BOOL UnregisterWait(HANDLE WaitHandle)` / `BOOL UnregisterWaitEx(HANDLE, HANDLE CompletionEvent)`
-pub(crate) fn handle_unregister_wait(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+///
+/// `ex` selects the second form, whose `CompletionEvent` is an event to signal
+/// once no callback of the wait is running, or `INVALID_HANDLE_VALUE` to block
+/// until then. Chromium's `ObjectWatcher::StopWatching` passes an event and
+/// waits on it with no timeout, on the browser UI thread, so an event left
+/// unsignalled hangs the browser.
+pub(crate) fn handle_unregister_wait(
+    ctx: &mut HandlerContext<'_>,
+    ex: bool,
+) -> Result<WinApiHandlerResult> {
+    const INVALID_HANDLE_VALUE: u64 = u64::MAX;
     let handle = ctx.engine.read_rcx()?;
+    let completion = if ex { ctx.engine.read_rdx()? } else { 0 };
+    let tid = ctx.state.kernel.threads.current_tid();
     let runtime = Arc::clone(ctx.state.os_floor().threadpool());
-    // Windows invalidates the wait handle: a second unregister fails with
-    // ERROR_INVALID_HANDLE, and any callback still running simply finds no
-    // object to account itself against.
-    let found = tp_lock(&runtime).waits.remove(&handle).is_some();
-    if !found {
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
+    {
+        let mut tp = tp_lock(&runtime);
+        // A callback unregistering its own wait does not wait for itself.
+        let own = tp
+            .running
+            .get(&tid)
+            .is_some_and(|running| running.object == handle);
+        let Some(wait) = tp.waits.get_mut(&handle) else {
+            // Windows invalidates the wait handle: a second unregister fails
+            // with ERROR_INVALID_HANDLE.
+            drop(tp);
+            ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+            return ctx.finish(0);
+        };
+        wait.armed = false;
+        wait.rearm = false;
+        let others = wait.running.saturating_sub(u32::from(own));
+        if others > 0 && completion != 0 {
+            // Park (the handler re-runs on wake) until those callbacks return;
+            // the event is signalled on the run that finds them done.
+            drop(tp);
+            return park_for_retry();
+        }
+        let _removed = tp.waits.remove(&handle);
+    }
+    if completion != 0 && completion != INVALID_HANDLE_VALUE {
+        let _signalled = ctx.state.kernel.sync.signal_event(completion);
+        poll_threadpool_for_signal(&mut *ctx.engine, ctx.state, completion);
     }
     ctx.state.process.last_error = 0;
     ctx.finish(1)
@@ -4599,9 +4742,9 @@ mod tests {
 
         // UnregisterWait disarms it.
         h.set_regs(wait, 0, 0, 0);
-        assert_eq!(h.call_ok(handle_unregister_wait), 1);
+        assert_eq!(h.call_ok(|ctx| handle_unregister_wait(ctx, false)), 1);
         h.set_regs(wait, 0, 0, 0);
-        assert_eq!(h.call_ok(handle_unregister_wait), 0);
+        assert_eq!(h.call_ok(|ctx| handle_unregister_wait(ctx, false)), 0);
         assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
     }
 

@@ -1225,10 +1225,10 @@ pub fn handle_set_std_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     ctx.state.ipc().set_std_handle(std_id, redirect);
     ctx.finish(1)
 }
-/// Handles `KERNEL32.dll!CancelIo` — no overlapped I/O is in flight.
+/// Handles `KERNEL32.dll!CancelIo`: aborts the handle's in-flight overlapped
+/// operation, the same one `CancelIoEx` aborts.
 pub fn handle_cancel_io(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _handle = ctx.engine.read_rcx()?;
-    ctx.finish(1)
+    super::os_floor::handle_cancel_io(ctx)
 }
 /// Handles `KERNEL32.dll!GetLocaleInfoA`.
 ///
