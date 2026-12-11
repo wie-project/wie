@@ -1674,7 +1674,17 @@ pub(crate) fn abort_pending_read(engine: &mut dyn CpuEngine, state: &mut WinApiS
 
 /// Record a completed (or started) operation in the guest `OVERLAPPED`:
 /// `Internal` is the NTSTATUS, `InternalHigh` the bytes transferred.
-fn write_overlapped(engine: &mut dyn CpuEngine, overlapped: u64, status: u64, bytes: u32) {
+///
+/// The one place the guest `OVERLAPPED` layout lives, shared with the
+/// completions outside this lane that also finish an `OVERLAPPED` the guest
+/// supplied (`iphlpapi`'s pending `NotifyAddrChange`, `ws2_32`'s NLA
+/// notifications).
+pub(crate) fn write_overlapped(
+    engine: &mut dyn CpuEngine,
+    overlapped: u64,
+    status: u64,
+    bytes: u32,
+) {
     if overlapped == 0 {
         return;
     }
@@ -1691,14 +1701,23 @@ fn write_overlapped(engine: &mut dyn CpuEngine, overlapped: u64, status: u64, by
     }
 }
 
-/// Set `OVERLAPPED.hEvent`, when the guest supplied a real handle (a
-/// low-bit-set value is the documented "no event" marker).
-fn signal_overlapped_event(engine: &mut dyn CpuEngine, state: &mut WinApiState, overlapped: u64) {
+/// Set `OVERLAPPED.hEvent`, if the value names an event object.
+///
+/// Bit 0 of `hEvent` is reserved on Windows and a set bit is the "no event"
+/// marker, but WIE's kernel handles are allocated from `0x8000_0001` upwards
+/// one at a time, so half of them carry that bit and a bit test would drop
+/// those completions silently. The handle table is the real oracle: a marker
+/// value names no object and is left alone, and a live event is signalled.
+pub(crate) fn signal_overlapped_event(
+    engine: &mut dyn CpuEngine,
+    state: &mut WinApiState,
+    overlapped: u64,
+) {
     if overlapped == 0 {
         return;
     }
     let event = read_u64(engine, overlapped + OVERLAPPED_EVENT).unwrap_or(0);
-    if event == 0 || event & 1 != 0 {
+    if event == 0 {
         return;
     }
     if let Some(crate::KernelObject::Event(object)) = state.kernel.sync.object(event) {
