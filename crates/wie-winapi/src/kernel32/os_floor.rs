@@ -1547,6 +1547,15 @@ fn complete_pending_pipe_read(engine: &mut dyn CpuEngine, state: &mut WinApiStat
         }
     };
     let bytes = u32::try_from(data.len()).unwrap_or(0);
+    tracing::debug!(
+        handle,
+        instance = read.instance,
+        end = ?read.end,
+        bytes,
+        status,
+        armed_port = read.port,
+        "overlapped pipe read completed"
+    );
     if !data.is_empty() {
         if let Err(error) = engine.mem_write(read.buffer_va, &data) {
             tracing::warn!(handle, %error, "overlapped pipe read buffer write failed");
@@ -1777,6 +1786,7 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(INVALID_HANDLE_VALUE);
     };
+    let name_disp = name.clone();
     // PIPE_ACCESS_* asks for a direction. WIE models every instance as duplex:
     // the guest-visible difference is which calls fail, and a half-duplex pipe
     // still rejects the unrequested direction by having no peer for it.
@@ -1861,6 +1871,13 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
     if inherit {
         state.ipc().set_inheritable(handle, true);
     }
+    tracing::debug!(
+        name = %name_disp,
+        instance = instance_id,
+        handle,
+        inherit,
+        "named pipe created"
+    );
     state.process.last_error = 0;
     ctx.finish(handle)
 }
@@ -1889,6 +1906,7 @@ pub(crate) fn handle_connect_named_pipe(
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     }
+    tracing::debug!(handle, ?state, "ConnectNamedPipe");
     if state == Some(PipeState::Connected) {
         // Already attached: Windows reports failure with ERROR_PIPE_CONNECTED,
         // which callers treat as success.
@@ -2373,6 +2391,17 @@ pub(crate) fn handle_pipe_read(
     overlapped: u64,
 ) -> Result<WinApiHandlerResult> {
     let requested = usize::try_from(to_read).unwrap_or(0);
+    tracing::debug!(
+        handle,
+        requested,
+        overlapped,
+        end = ?ctx
+            .state
+            .os_floor()
+            .pipe_handle(handle)
+            .map(|record| (record.instance, record.end)),
+        "pipe read"
+    );
     if requested == 0 || buffer_va == 0 {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
@@ -2408,19 +2437,26 @@ pub(crate) fn handle_pipe_read(
     let (data, truncated) = match outcome {
         Err(error) => {
             match error {
-                Some(error) => ctx.state.set_last_error(error),
+                Some(error) => {
+                    tracing::debug!(handle, error, "pipe read: peer failure");
+                    ctx.state.set_last_error(error);
+                }
                 // Nothing queued and no failure: `PIPE_NOWAIT` reports zero
                 // bytes as success, a blocking read parks and re-enters.
                 None if record_nowait(ctx.state, handle) => {
                     ctx.state.process.last_error = 0;
                     return ctx.finish(1);
                 }
-                None => return park_for_retry(),
+                None => {
+                    tracing::debug!(handle, "pipe read: empty, parking");
+                    return park_for_retry();
+                }
             }
             return ctx.finish(0);
         }
         Ok(taken) => taken,
     };
+    tracing::debug!(handle, bytes = data.len(), "pipe read: satisfied");
     ctx.engine.mem_write(buffer_va, &data)?;
     if read_out != 0 {
         write_u32(
@@ -2558,11 +2594,16 @@ pub(crate) fn handle_pipe_write(
     let written = match written {
         Ok(written) => written,
         Err(Some(error)) => {
+            tracing::debug!(handle, error, "pipe write: peer failure");
             ctx.state.set_last_error(error);
             return ctx.finish(0);
         }
-        Err(None) => return park_for_retry(),
+        Err(None) => {
+            tracing::debug!(handle, length, "pipe write: ring full, parking");
+            return park_for_retry();
+        }
     };
+    tracing::debug!(handle, length, written, "pipe write: queued");
     let written = u32::try_from(written).unwrap_or(0);
     if written_out != 0 {
         write_u32(&mut *ctx.engine, written_out, written)?;
