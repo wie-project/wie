@@ -1184,6 +1184,12 @@ impl super::RuntimeSession {
         // passes `dwStackSize == 0` gets, exactly as on Windows — read here,
         // once, while the image is in hand.
         winapi_state.set_default_stack_size(identity.size_of_stack_reserve);
+        // The host-served DLLs the image imports are in the process from the
+        // start, so `GetModuleHandle` must find them without a `LoadLibrary`.
+        wie_winapi::port::note_static_builtin_imports(
+            &mut winapi_state,
+            iat_entries.iter().map(|entry| &*entry.library),
+        );
         // The state owns the process-wide stop request (the exit raises it); the
         // engines poll it to leave guest code at their interrupt checkpoint.
         engine.install_stop_signal(winapi_state.stop_signal());

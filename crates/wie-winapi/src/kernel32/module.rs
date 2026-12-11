@@ -282,6 +282,30 @@ fn builtin_fake_handle_for_name(name: &str) -> Option<u64> {
     })
 }
 
+/// Record the main image's static imports of host-served DLLs as loads.
+///
+/// On Windows a statically imported DLL is in the process from the start, so
+/// `GetModuleHandle` finds it without a `LoadLibrary`. A host-served DLL has no
+/// image in `loaded_modules`, so the load count is its only record: libuv reads
+/// `GetModuleHandle("ws2_32.dll")` to find `GetHostNameW`, and a NULL there
+/// turns node's `os.hostname()` into `ENOSYS`. One reference per DLL, held for
+/// the life of the process like the image that imports it.
+pub fn note_static_builtin_imports<'a>(
+    state: &mut WinApiState,
+    libraries: impl IntoIterator<Item = &'a str>,
+) {
+    let mut noted = Vec::new();
+    for library in libraries {
+        let Some(handle) = builtin_fake_handle_for_name(library) else {
+            continue;
+        };
+        if !noted.contains(&handle) {
+            noted.push(handle);
+            state.module_state.lifecycle.note_builtin_load(handle);
+        }
+    }
+}
+
 /// True when `name` is an API set that forwards to a host-served builtin.
 ///
 /// [`builtin_fake_handle_for_name`] answers such a name through its alias, so
@@ -945,6 +969,9 @@ pub(crate) fn resolve_or_load_dll(
     state: &mut WinApiState,
     mains: &mut Vec<crate::dll_loader::StaticDllMain>,
 ) -> u64 {
+    // `\\?\C:\…` names the same file as `C:\…`; node's `dlopen` passes every
+    // native addon that way, so the search below must never see the prefix.
+    let name = crate::vfs::strip_extended_prefix(name);
     let clean = name.trim().trim_matches('"');
     if clean.is_empty() {
         state.process.last_error = ERROR_MOD_NOT_FOUND;
@@ -1285,7 +1312,15 @@ pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         )
     };
 
-    let address = lookup_export(engine, state, module_handle, &proc_name, ordinal)?;
+    let main_image_base = ctx.environment.image_base;
+    let address = lookup_export(
+        engine,
+        state,
+        main_image_base,
+        module_handle,
+        &proc_name,
+        ordinal,
+    )?;
     if address == 0 {
         // A miss is either a guest probing the surface (normal) or the first
         // sign of a feature that will abort: name it at `debug` so a run that
@@ -1318,10 +1353,18 @@ pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 fn lookup_export(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
+    main_image_base: u64,
     module_handle: u64,
     proc_name: &str,
     ordinal: Option<u16>,
 ) -> Result<u64> {
+    // The main image is mapped but never enters `loaded_modules`, yet an exe
+    // can export too: node addons delay-load `node.exe` and resolve every
+    // `napi_*` with `GetProcAddress(GetModuleHandle(NULL), …)`.
+    if module_handle == main_image_base && main_image_base != 0 {
+        return Ok(mapped_image_export(engine, main_image_base, proc_name, ordinal)?.unwrap_or(0));
+    }
+
     // A hosted DLL may publish an export only at an ordinal (the Winsock 1.1
     // entry points in `ws2_32`); WIE's dispatch is name-keyed, so translate
     // before the name lookups rather than reporting `ORDINAL n` as missing.
@@ -1433,6 +1476,80 @@ fn lookup_export(
 
     Ok(0)
 }
+/// Resolve an export of an image already mapped at `base` by walking its
+/// export directory in guest memory. Names are matched case-sensitively (as
+/// `GetProcAddress` does) by binary search: the PE format requires the name
+/// pointer table to be sorted. A forwarder answers `None`.
+fn mapped_image_export(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    base: u64,
+    proc_name: &str,
+    ordinal: Option<u16>,
+) -> Result<Option<u64>> {
+    use crate::guest_memory::{read_u16, read_u32};
+    let e_lfanew = read_u32(engine, base.saturating_add(0x3c))?;
+    // PE32+ optional header: export data directory at +0x70 from its start,
+    // which sits 0x18 past the `PE\0\0` signature.
+    let dir = base
+        .saturating_add(u64::from(e_lfanew))
+        .saturating_add(0x18 + 0x70);
+    let dir_rva = read_u32(engine, dir)?;
+    let dir_size = read_u32(engine, dir.saturating_add(4))?;
+    if dir_rva == 0 || dir_size == 0 {
+        return Ok(None);
+    }
+    let export_dir = base.saturating_add(u64::from(dir_rva));
+    let ordinal_base = read_u32(engine, export_dir.saturating_add(0x10))?;
+    let function_count = read_u32(engine, export_dir.saturating_add(0x14))?;
+    let name_count = read_u32(engine, export_dir.saturating_add(0x18))?;
+    let functions = base.saturating_add(u64::from(read_u32(
+        engine,
+        export_dir.saturating_add(0x1c),
+    )?));
+    let names = base.saturating_add(u64::from(read_u32(
+        engine,
+        export_dir.saturating_add(0x20),
+    )?));
+    let ordinals = base.saturating_add(u64::from(read_u32(
+        engine,
+        export_dir.saturating_add(0x24),
+    )?));
+
+    let index = match ordinal {
+        Some(ordinal) => u32::from(ordinal).checked_sub(ordinal_base),
+        None => {
+            let (mut lo, mut hi) = (0_u32, name_count);
+            let mut found = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let name_rva = read_u32(engine, names.saturating_add(u64::from(mid) * 4))?;
+                let name =
+                    read_guest_ansi_lossy(engine, base.saturating_add(u64::from(name_rva)), 512)?;
+                match name.as_bytes().cmp(proc_name.as_bytes()) {
+                    std::cmp::Ordering::Equal => {
+                        found = Some(u32::from(read_u16(
+                            engine,
+                            ordinals.saturating_add(u64::from(mid) * 2),
+                        )?));
+                        break;
+                    }
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                }
+            }
+            found
+        }
+    };
+    let Some(index) = index.filter(|&index| index < function_count) else {
+        return Ok(None);
+    };
+    let rva = read_u32(engine, functions.saturating_add(u64::from(index) * 4))?;
+    let forwarder = rva >= dir_rva && rva < dir_rva.saturating_add(dir_size);
+    if rva == 0 || forwarder {
+        return Ok(None);
+    }
+    Ok(Some(base.saturating_add(u64::from(rva))))
+}
 /// Handles `KERNEL32.dll!ResolveDelayLoadedAPI` — the runtime half of the
 /// delay-load protocol Wine's PE DLLs reach through `__delayLoadHelper2`.
 ///
@@ -1524,7 +1641,14 @@ pub fn handle_resolve_delay_loaded_api(
     let address = if handle == 0 {
         0
     } else {
-        lookup_export(engine, state, handle, &proc_name, ordinal)?
+        lookup_export(
+            engine,
+            state,
+            environment.image_base,
+            handle,
+            &proc_name,
+            ordinal,
+        )?
     };
     tracing::debug!(
         target: "wie_modules",

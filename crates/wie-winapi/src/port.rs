@@ -284,7 +284,8 @@ pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tic
 pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
 pub use crate::kernel32::{
-    mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
+    mount_host_file, note_static_builtin_imports, open_guest_path, resolve_cs_queue,
+    resolve_wait_target,
 };
 pub use crate::pthread::{PtPark, WakeQueue, take_park};
 pub use crate::seh::guest_backtrace;
