@@ -40,6 +40,13 @@ fn get_module_handle(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiH
             read_ansi_string_from_cpu(engine, module_name_va, MAX_PATH)?
         };
         let handle = resolve_loaded_module_handle(&module_name, environment.image_base, state);
+        tracing::debug!(
+            target: "wie_modules",
+            library = %module_name,
+            handle = format_args!("{handle:#x}"),
+            ok = handle != 0,
+            "GetModuleHandle"
+        );
         if handle == 0 {
             state.process.last_error = ERROR_MOD_NOT_FOUND;
         } else {
@@ -287,6 +294,198 @@ fn builtin_library_for_fake_handle(handle: u64) -> Option<&'static str> {
         .find(|(_, h)| *h == handle)
         .map(|(lib, _)| *lib)
 }
+
+// ── Synthetic PE images for host-served modules ────────────────────────
+//
+// A host-served DLL has no image in guest memory, but its fake handle is a
+// guest `HMODULE`, and Windows guarantees that every `HMODULE` is the base of a
+// *mapped, readable* image. Guests lean on that: Chromium reads `[h+0x3c]` for
+// `e_lfanew` and a header field off it for every module it enumerates
+// (kernel32, ntdll, user32 …) to find data directories, `/GUARD:CF` flags and
+// section geometry. A fake handle pointing into unmapped VA turns that walk into
+// an access violation — VSCodium died 10/10 runs at `[0x6100_3000+0x3c]`,
+// `0x6100_3000` being `FAKE_NTDLL_MODULE`.
+//
+// Each builtin handle therefore gets one page holding a minimal but well-formed
+// PE32+ image: DOS header, NT headers with 16 data directories, and one
+// low-alignment `.rdata` section covering the rest of the page. The sizes are
+// pinned by the gates at the end of this block, and
+// `builtin_module_images_are_readable_pe_headers` walks every handle.
+
+/// Size of one synthetic builtin module image.
+///
+/// One page: `BUILTIN_FAKE_HANDLES` spaces handles `0x1000` apart, so a larger
+/// image would overlap its neighbour, and `SectionAlignment == FileAlignment ==
+/// 0x200` keeps a whole image legal inside that page.
+const BUILTIN_IMAGE_SIZE: usize = 0x1000;
+
+/// `e_lfanew` — the offset of the NT headers, and the first field of a PE walk.
+const BUILTIN_NT_HEADERS: usize = 0x80;
+
+/// `IMAGE_FILE_HEADER.SizeOfOptionalHeader` for a PE32+ image.
+const BUILTIN_OPTIONAL_HEADER_SIZE: usize = 0xF0;
+
+/// First byte of the section table: NT headers + signature + file header +
+/// optional header.
+const BUILTIN_SECTION_TABLE: usize = BUILTIN_NT_HEADERS + 4 + 20 + BUILTIN_OPTIONAL_HEADER_SIZE;
+
+/// Bytes of the image the section table calls headers (`SizeOfHeaders`).
+const BUILTIN_IMAGE_HEADERS: u32 = 0x400;
+
+/// `TimeDateStamp` of every synthetic image.
+///
+/// Fixed, because WIE freezes the guest clock and two runs of the same program
+/// should produce the same crash report, and a plausible 2020 build time because
+/// guests print this value and some treat the DOS epoch as "not a real image".
+const BUILTIN_IMAGE_TIMESTAMP: u32 = 0x5F00_0000;
+
+/// Write `bytes` at `offset` in `page`.
+///
+/// An out-of-range offset is dropped rather than panicking (this crate denies
+/// `unwrap`/`expect`/`panic` outside tests); every call site is a fixed offset
+/// the `const _: ()` gates below keep inside the page.
+fn put_bytes(page: &mut [u8], offset: usize, bytes: &[u8]) {
+    let Some(end) = offset.checked_add(bytes.len()) else {
+        return;
+    };
+    if let Some(slot) = page.get_mut(offset..end) {
+        slot.copy_from_slice(bytes);
+    }
+}
+
+fn put_u8(page: &mut [u8], offset: usize, value: u8) {
+    put_bytes(page, offset, &[value]);
+}
+
+fn put_u16(page: &mut [u8], offset: usize, value: u16) {
+    put_bytes(page, offset, &value.to_le_bytes());
+}
+
+fn put_u32(page: &mut [u8], offset: usize, value: u32) {
+    put_bytes(page, offset, &value.to_le_bytes());
+}
+
+fn put_u64(page: &mut [u8], offset: usize, value: u64) {
+    put_bytes(page, offset, &value.to_le_bytes());
+}
+
+/// One page holding the synthetic PE32+ image of a module at `image_base`.
+///
+/// The data directories are all zero: a host-served module has no image of its
+/// own, WIE answers its exports through the API dispatch, and a directory that
+/// claimed otherwise would send a guest looking for an export table, a load
+/// config or a relocation block that does not exist.
+fn builtin_image_page(image_base: u64) -> Vec<u8> {
+    let mut page = vec![0_u8; BUILTIN_IMAGE_SIZE];
+
+    put_bytes(&mut page, 0, b"MZ");
+    put_u32(&mut page, 0x3c, 0x80); // e_lfanew == BUILTIN_NT_HEADERS
+    put_bytes(&mut page, BUILTIN_NT_HEADERS, b"PE\0\0");
+
+    // IMAGE_FILE_HEADER
+    let file = BUILTIN_NT_HEADERS + 4;
+    put_u16(&mut page, file, 0x8664); // IMAGE_FILE_MACHINE_AMD64
+    put_u16(&mut page, file + 2, 1); // NumberOfSections
+    put_u32(&mut page, file + 4, BUILTIN_IMAGE_TIMESTAMP);
+    put_u16(
+        &mut page,
+        file + 16,
+        u16::try_from(BUILTIN_OPTIONAL_HEADER_SIZE).unwrap_or(0),
+    );
+    // IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE | IMAGE_FILE_DLL
+    put_u16(&mut page, file + 18, 0x2022);
+
+    // IMAGE_OPTIONAL_HEADER64
+    let opt = file + 20;
+    put_u16(&mut page, opt, 0x020B); // PE32+ magic
+    put_u8(&mut page, opt + 2, 14); // MajorLinkerVersion
+    put_u32(&mut page, opt + 8, 0x0C00); // SizeOfInitializedData
+    put_u32(&mut page, opt + 20, BUILTIN_IMAGE_HEADERS); // BaseOfCode
+    put_u64(&mut page, opt + 24, image_base); // ImageBase == the handle
+    put_u32(&mut page, opt + 32, 0x200); // SectionAlignment
+    put_u32(&mut page, opt + 36, 0x200); // FileAlignment
+    put_u16(&mut page, opt + 40, 10); // MajorOperatingSystemVersion
+    put_u16(&mut page, opt + 48, 10); // MajorSubsystemVersion
+    put_u32(&mut page, opt + 56, 0x1000); // SizeOfImage (one page)
+    put_u32(&mut page, opt + 60, BUILTIN_IMAGE_HEADERS); // SizeOfHeaders
+    put_u16(&mut page, opt + 68, 3); // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE.
+    // IMAGE_DLLCHARACTERISTICS_GUARD_CF stays clear: declaring CFG would make a
+    // guest read the load config that a header-only image cannot carry.
+    put_u16(&mut page, opt + 70, 0x8160);
+    put_u64(&mut page, opt + 72, 0x10_0000); // SizeOfStackReserve
+    put_u64(&mut page, opt + 80, 0x1000); // SizeOfStackCommit
+    put_u64(&mut page, opt + 88, 0x10_0000); // SizeOfHeapReserve
+    put_u64(&mut page, opt + 96, 0x1000); // SizeOfHeapCommit
+    put_u32(&mut page, opt + 108, 16); // NumberOfRvaAndSizes
+
+    // One section row describing the rest of the page as read-only data, so a
+    // section-table walk finds geometry consistent with `SizeOfImage`.
+    put_bytes(&mut page, BUILTIN_SECTION_TABLE, b".rdata\0\0");
+    let section = BUILTIN_SECTION_TABLE;
+    put_u32(&mut page, section + 8, 0x0C00); // VirtualSize
+    put_u32(&mut page, section + 12, BUILTIN_IMAGE_HEADERS); // VirtualAddress
+    put_u32(&mut page, section + 16, 0x0C00); // SizeOfRawData
+    put_u32(&mut page, section + 20, BUILTIN_IMAGE_HEADERS); // PointerToRawData
+    // IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+    put_u32(&mut page, section + 36, 0x4000_0040);
+
+    page
+}
+
+/// Every distinct host-served module handle, with the first name the table gives
+/// it.
+///
+/// Aliases share a handle by construction (`kernelbase.dll` is `kernel32.dll`,
+/// every `d3dcompiler_4x.dll` is one handle), so the first row wins and each
+/// page is written once. The scan is quadratic over a ~110-row table, run once
+/// per session.
+fn builtin_module_images() -> impl Iterator<Item = (u64, &'static str)> {
+    BUILTIN_FAKE_HANDLES
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (name, handle))| {
+            let seen = BUILTIN_FAKE_HANDLES
+                .iter()
+                .take(index)
+                .any(|(_, earlier)| earlier == handle);
+            (!seen).then_some((*handle, *name))
+        })
+}
+
+/// Map a synthetic PE image at every host-served module handle.
+///
+/// Session init calls this once, before any guest code runs: the handles are
+/// only handed out later — `GetModuleHandle`, `LoadLibrary` — and the guest that
+/// receives one may read its headers immediately. The pages are `MEM_IMAGE` and
+/// one allocation each, so `VirtualQuery(handle)` answers what Windows answers
+/// for a module base: `MEM_IMAGE`, `AllocationBase == handle`.
+pub fn map_builtin_module_images(engine: &mut dyn wie_cpu::CpuEngine) -> Result<()> {
+    for (handle, name) in builtin_module_images() {
+        engine
+            .mem_map_image(handle, BUILTIN_IMAGE_SIZE, wie_cpu::RwxPerms::READ_WRITE)
+            .with_context(|| format!("failed to map the synthetic image of {name}"))?;
+        engine
+            .mem_write(handle, &builtin_image_page(handle))
+            .with_context(|| format!("failed to write the synthetic image of {name}"))?;
+        engine.register_region(wie_cpu::GuestRegion::new(
+            format!("builtin_image.{name}"),
+            wie_cpu::RegionKind::Image,
+            handle,
+            BUILTIN_IMAGE_SIZE,
+            wie_cpu::RwxPerms::READ_WRITE,
+        ));
+    }
+    Ok(())
+}
+
+// The NT headers and the section table must fit inside `SizeOfHeaders`, and the
+// headers inside the page, or a guest walking the image would read past the
+// mapped range.
+const _: () = assert!(BUILTIN_SECTION_TABLE + 40 <= BUILTIN_IMAGE_HEADERS as usize);
+const _: () = assert!(BUILTIN_IMAGE_HEADERS as usize <= BUILTIN_IMAGE_SIZE);
+const _: () =
+    assert!(BUILTIN_NT_HEADERS + 4 + 20 + BUILTIN_OPTIONAL_HEADER_SIZE == BUILTIN_SECTION_TABLE);
 
 pub(crate) fn resolve_or_load_dll(
     name: &str,
@@ -2362,8 +2561,10 @@ pub fn handle_enum_resource_names_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
 mod tests {
     use super::resolve_windows_dll_path;
     use super::{
+        BUILTIN_FAKE_HANDLES, BUILTIN_IMAGE_HEADERS, BUILTIN_IMAGE_SIZE, BUILTIN_NT_HEADERS,
+        FAKE_NTDLL_MODULE, builtin_fake_handle_for_name, builtin_module_images,
         handle_rtl_add_function_table, handle_rtl_delete_function_table,
-        handle_rtl_lookup_function_entry,
+        handle_rtl_lookup_function_entry, map_builtin_module_images,
     };
     use crate::WinApiEnvironment;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
@@ -2944,5 +3145,105 @@ mod tests {
         assert_eq!(result.return_value, 0);
         assert_eq!(state.process.last_error, 87, "ERROR_INVALID_PARAMETER");
         assert!(state.kernel.sync.function_tables.is_empty());
+    }
+
+    /// Every handle the loader can return for a host-served DLL is the base of a
+    /// readable, well-formed PE32+ image.
+    ///
+    /// This is the Windows contract the crash broke: VSCodium asked
+    /// `GetModuleHandleW` for ntdll, got `0x6100_3000`, read `[handle+0x3c]` for
+    /// `e_lfanew` and then `[handle+e_lfanew+0x84]`, and took 0xC0000005 on the
+    /// first read because no image was mapped at the handle — 10/10 runs.
+    #[test]
+    fn builtin_module_images_are_readable_pe_headers() {
+        let mut engine = test_engine();
+        map_builtin_module_images(&mut engine).expect("map the synthetic module images");
+
+        // Little-endian field readers over the page a guest would walk.
+        let u16_at = |page: &[u8], at: usize| u16::from_le_bytes([page[at], page[at + 1]]);
+        let u32_at = |page: &[u8], at: usize| {
+            u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
+        };
+        let u64_at = |page: &[u8], at: usize| {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(&page[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+
+        let mut mapped = std::collections::BTreeSet::new();
+        for (handle, name) in builtin_module_images() {
+            assert!(
+                mapped.insert(handle),
+                "{name}: handle {handle:#x} is mapped twice"
+            );
+            assert_eq!(handle % 0x1000, 0, "{name}: handle is not page-aligned");
+
+            let mut page = [0_u8; BUILTIN_IMAGE_SIZE];
+            engine
+                .mem_read(handle, &mut page)
+                .unwrap_or_else(|err| panic!("{name}: {handle:#x} is not readable: {err}"));
+
+            assert_eq!(&page[0..2], b"MZ", "{name}: DOS signature");
+            let nt = u32_at(&page, 0x3c) as usize;
+            assert_eq!(nt, BUILTIN_NT_HEADERS, "{name}: e_lfanew");
+            assert_eq!(&page[nt..nt + 4], b"PE\0\0", "{name}: NT signature");
+            assert_eq!(u16_at(&page, nt + 4), 0x8664, "{name}: machine");
+            assert_eq!(u16_at(&page, nt + 6), 1, "{name}: one section");
+            assert_eq!(
+                u16_at(&page, nt + 20),
+                0xF0,
+                "{name}: PE32+ optional header size"
+            );
+
+            let opt = nt + 4 + 20;
+            assert_eq!(u16_at(&page, opt), 0x020B, "{name}: PE32+ magic");
+            assert_eq!(u64_at(&page, opt + 24), handle, "{name}: ImageBase");
+            assert_eq!(u32_at(&page, opt + 32), 0x200, "{name}: SectionAlignment");
+            assert_eq!(u32_at(&page, opt + 36), 0x200, "{name}: FileAlignment");
+            assert_eq!(u32_at(&page, opt + 56), 0x1000, "{name}: SizeOfImage");
+            assert_eq!(
+                u32_at(&page, opt + 60),
+                BUILTIN_IMAGE_HEADERS,
+                "{name}: SizeOfHeaders"
+            );
+            assert_eq!(
+                u32_at(&page, opt + 108),
+                16,
+                "{name}: the header a data-directory walk branches on must be nonzero"
+            );
+
+            // ...and the section row has to fit inside the page the module hides
+            // its image in.
+            let section = opt + 0xF0;
+            assert_eq!(
+                &page[section..section + 6],
+                b".rdata",
+                "{name}: section name"
+            );
+            let section_va = u32_at(&page, section + 12);
+            let section_size = u32_at(&page, section + 8);
+            assert!(
+                section_va + section_size <= BUILTIN_IMAGE_SIZE as u32,
+                "{name}: the .rdata range leaves the mapped page"
+            );
+        }
+
+        // The set is the resolver's: every name the tables answer must have an
+        // image, or a guest reaches a handle this test never checked.
+        for (name, handle) in BUILTIN_FAKE_HANDLES {
+            assert_eq!(
+                builtin_fake_handle_for_name(name),
+                Some(*handle),
+                "{name}: resolver disagrees with the table"
+            );
+            assert!(
+                mapped.contains(&builtin_fake_handle_for_name(name).unwrap_or(0)),
+                "{name}: resolves to an unmapped handle"
+            );
+        }
+        assert!(
+            mapped.contains(&FAKE_NTDLL_MODULE),
+            "ntdll.dll is the handle VSCodium walked"
+        );
     }
 }

@@ -1107,6 +1107,15 @@ impl super::RuntimeSession {
             .context("failed to map fake resource memory")?;
         t_phase = phase("resource-map", t_phase);
 
+        // Every host-served DLL's fake `HMODULE` has to be the base of a
+        // readable PE image: Windows guarantees it for every module handle, and
+        // Chromium reads the headers of each module it enumerates (e_lfanew,
+        // data directories, DllCharacteristics). Mapped before the guest runs,
+        // because a handle is handed out later and walked immediately.
+        wie_winapi::kernel32::module::map_builtin_module_images(engine.as_mut())
+            .context("failed to map the synthetic images of host-served modules")?;
+        t_phase = phase("builtin-module-images", t_phase);
+
         // Register named layout and PE section ranges.
         register_layout_regions(
             engine.as_mut(),
