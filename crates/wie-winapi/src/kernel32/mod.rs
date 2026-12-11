@@ -685,11 +685,16 @@ pub(crate) const EXPORTS: &[&str] = &[
     "unmapviewoffile",
     "versetconditionmask",
     "verifyversioninfow",
+    "prefetchvirtualmemory",
     "virtualalloc",
+    "virtualallocex",
     "virtualfree",
+    "virtualfreeex",
     "virtualprotect",
+    "virtualprotectex",
     "virtualquery",
     "virtualqueryex",
+    "writeprocessmemory",
     "waitformultipleobjects",
     "waitforsingleobject",
     "waitforsingleobjectex",
@@ -825,6 +830,19 @@ pub fn dispatch_kernel32_extra(
         "virtualquery" => Ok(Some(handle_virtual_query(ctx)?)),
         "virtualqueryex" => Ok(Some(handle_virtual_query_ex(ctx)?)),
         "readprocessmemory" => Ok(Some(handle_read_process_memory(ctx)?)),
+        // The `Ex` family and `WriteProcessMemory`: each names a process, and a
+        // process that is not this session runs against the TARGET's address
+        // space through the cross-process path (`crate::xproc_mem`). Chromium's
+        // sandbox broker is the caller that matters: it allocates its child's
+        // interception buffer with `VirtualAllocEx` and fills it with
+        // `WriteProcessMemory` before the child executes an instruction.
+        "virtualallocex" => Ok(Some(handle_virtual_alloc_ex(ctx)?)),
+        "virtualfreeex" => Ok(Some(handle_virtual_free_ex(ctx)?)),
+        "virtualprotectex" => Ok(Some(handle_virtual_protect_ex(ctx)?)),
+        "writeprocessmemory" => Ok(Some(handle_write_process_memory(ctx)?)),
+        // Advisory: TRUE means "the request was understood", and the ranges
+        // fault in like any other guest page.
+        "prefetchvirtualmemory" => Ok(Some(handle_prefetch_virtual_memory(ctx)?)),
         // The psapi module surface: Wine's `dbghelp` enumerates the process
         // modules through the `K32*` spellings on `kernelbase.dll`, which
         // `builtin_export_library` routes to the same handlers.

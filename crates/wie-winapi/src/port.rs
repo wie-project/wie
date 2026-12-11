@@ -307,6 +307,11 @@ pub use crate::vfs::{
 };
 pub use crate::winmm::{DueTimer, DueTimerKind, WOM_DONE, WaveOutCallbackKind};
 pub use crate::xproc::{self, Duplicable};
+// Cross-process memory: the operation description and the one function the
+// runtime runs against a peer session's memory. Everything caller-side (the
+// out-parameters, the buffer, the last error) stays in `wie-winapi`, so the
+// runtime only has to resolve a pid to a `GuestMemory` and answer the slot.
+pub use crate::xproc_mem::{self, RemoteMemoryOp};
 
 // ── §8 PE loading internals ────────────────────────────────────────────────
 //

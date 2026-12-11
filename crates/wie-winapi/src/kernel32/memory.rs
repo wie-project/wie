@@ -3,6 +3,7 @@ use super::{
     WinApiHandlerResult, ret_bool_true, ret_u64, write_guest_u32, write_guest_u64,
 };
 use crate::win64_args::arg;
+use crate::xproc_mem::{self, RemoteMemoryOp};
 
 use anyhow::Context;
 
@@ -16,6 +17,61 @@ const MEM_RELEASE: u32 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
 /// Byte size of `MEMORY_BASIC_INFORMATION` (winnt.h, Win64).
 const MEMORY_BASIC_INFORMATION_SIZE: u64 = 48;
+
+/// Answer an in-flight cross-process memory operation, if this dispatch is its
+/// re-entry.
+///
+/// `None` means this is the handler's first entry and the call still has to be
+/// validated and routed. `Some(result)` means the runtime already ran the
+/// operation against the target session (the engine re-executes the fake-API
+/// stop after a control signal, so this is the second pass): the outcome becomes
+/// the return value and the last error, and the out-parameters are already
+/// written — they belong to the operation, which is why
+/// [`RemoteMemoryOp`] carries their VAs.
+fn cross_memory_reentry(ctx: &mut HandlerContext<'_>) -> Result<Option<WinApiHandlerResult>> {
+    let caller_tid = ctx.state.active_tid();
+    let Some(pending) = ctx.state.window_state().take_cross_memory(caller_tid) else {
+        return Ok(None);
+    };
+    let outcome = match pending.result {
+        Some(Ok(value)) => {
+            ctx.last_error().set_process_last_error(0);
+            value
+        }
+        Some(Err(code)) => {
+            ctx.last_error().set_process_last_error(code);
+            0
+        }
+        // The runtime never answered (a teardown raced the request): fail closed
+        // rather than report an address no process backs.
+        None => {
+            ctx.last_error()
+                .set_process_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    };
+    Ok(Some(ctx.finish(outcome)?))
+}
+
+/// Hand `op` to the runtime, which alone can reach the target session's memory.
+///
+/// Records this thread's write-back slot and returns the control signal; the
+/// engine re-executes the fake API and [`cross_memory_reentry`] answers it.
+fn defer_cross_memory(
+    ctx: &mut HandlerContext<'_>,
+    target_pid: u32,
+    op: RemoteMemoryOp,
+) -> Result<WinApiHandlerResult> {
+    let caller_tid = ctx.state.active_tid();
+    if !ctx.state.window_state().begin_cross_memory(caller_tid) {
+        // A second request on the same thread would collide with a slot the
+        // first re-entry is about to read.
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    Err(crate::WinApiControlSignal::CrossProcessMemoryRequested { target_pid, op }.into())
+}
 
 /// Handles `KERNEL32.dll!CreateFileMappingW`.
 ///
@@ -235,6 +291,68 @@ pub(crate) fn handle_virtual_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let size = ctx.engine.read_rdx()?;
     let alloc_type = u32::try_from(ctx.engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
     let protect = u32::try_from(ctx.engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
+    virtual_alloc_local(ctx, addr, size, alloc_type, protect)
+}
+
+/// Handles `KERNEL32.dll!VirtualAllocEx` — `VirtualAlloc` in `hProcess`.
+///
+/// The sandbox broker of a multi-process guest allocates in its child to write
+/// the interception data the child reads before it executes a byte: the child
+/// must see the allocation in ITS address space, so a same-process shortcut
+/// would hand it an address it cannot read. `hProcess` therefore decides the
+/// path: the caller (pseudo-handle, own pid, own handle) is the local body
+/// below, any other live session is deferred to the runtime
+/// ([`crate::xproc_mem::RemoteMemoryOp::Alloc`]), a dead or unknown one is
+/// `ERROR_INVALID_HANDLE`.
+pub(crate) fn handle_virtual_alloc_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if let Some(reentry) = cross_memory_reentry(ctx)? {
+        return Ok(reentry);
+    }
+    let engine = &mut *ctx.engine;
+    let process = engine.read_rcx()?;
+    let addr = engine.read_rdx()?;
+    let size = engine.read_r8()?;
+    let alloc_type = u32::try_from(engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
+    let protect = u32::try_from(arg(engine, 4)? & 0xffff_ffff).unwrap_or(0);
+
+    let own_pid = ctx.state.process.process_id;
+    let target = match xproc_mem::process_pid(ctx.state, process) {
+        Ok(pid) => pid,
+        Err(code) => {
+            ctx.last_error().set_process_last_error(code);
+            return ctx.finish(0);
+        }
+    };
+    if target != own_pid {
+        let op = match usize::try_from(size) {
+            Ok(size) => RemoteMemoryOp::Alloc {
+                addr,
+                size,
+                alloc_type,
+                protect,
+            },
+            Err(_) => {
+                ctx.last_error()
+                    .set_process_last_error(ERROR_INVALID_PARAMETER);
+                return ctx.finish(0);
+            }
+        };
+        return defer_cross_memory(ctx, target, op);
+    }
+    virtual_alloc_local(ctx, addr, size, alloc_type, protect)
+}
+
+/// `VirtualAlloc`'s body in THIS address space.
+///
+/// Shared with `VirtualAllocEx`'s own-process path — `VirtualAllocEx
+/// (GetCurrentProcess(), …)` is documented to be the same call.
+fn virtual_alloc_local(
+    ctx: &mut HandlerContext<'_>,
+    addr: u64,
+    size: u64,
+    alloc_type: u32,
+    protect: u32,
+) -> Result<WinApiHandlerResult> {
     let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
     if size_usize == usize::MAX {
         ctx.last_error()
@@ -272,6 +390,60 @@ pub(crate) fn handle_virtual_free(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let addr = ctx.engine.read_rcx()?;
     let size = ctx.engine.read_rdx()?;
     let free_type = u32::try_from(ctx.engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
+    virtual_free_local(ctx, addr, size, free_type)
+}
+
+/// Handles `KERNEL32.dll!VirtualFreeEx` — `VirtualFree` in `hProcess`.
+///
+/// The mirror of `VirtualAllocEx`: the range was reserved in the target's
+/// address space, so releasing it in the caller's would leave the target's
+/// region allocated forever (and the caller's allocator confused by a base it
+/// never handed out).
+pub(crate) fn handle_virtual_free_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if let Some(reentry) = cross_memory_reentry(ctx)? {
+        return Ok(reentry);
+    }
+    let engine = &mut *ctx.engine;
+    let process = engine.read_rcx()?;
+    let addr = engine.read_rdx()?;
+    let size = engine.read_r8()?;
+    let free_type = u32::try_from(engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
+
+    let own_pid = ctx.state.process.process_id;
+    let target = match xproc_mem::process_pid(ctx.state, process) {
+        Ok(pid) => pid,
+        Err(code) => {
+            ctx.last_error().set_process_last_error(code);
+            return ctx.finish(0);
+        }
+    };
+    if target != own_pid {
+        // `MEM_RELEASE` requires `dwSize == 0`; the target's allocator is the
+        // one that enforces it, so the size goes over as the guest stated it.
+        let op = match usize::try_from(size) {
+            Ok(size) => RemoteMemoryOp::Free {
+                addr,
+                size,
+                free_type,
+            },
+            Err(_) => {
+                ctx.last_error()
+                    .set_process_last_error(ERROR_INVALID_PARAMETER);
+                return ctx.finish(0);
+            }
+        };
+        return defer_cross_memory(ctx, target, op);
+    }
+    virtual_free_local(ctx, addr, size, free_type)
+}
+
+/// `VirtualFree`'s body in THIS address space.
+fn virtual_free_local(
+    ctx: &mut HandlerContext<'_>,
+    addr: u64,
+    size: u64,
+    free_type: u32,
+) -> Result<WinApiHandlerResult> {
     let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
     if size_usize == usize::MAX {
         ctx.last_error()
@@ -302,6 +474,74 @@ pub(crate) fn handle_virtual_protect(ctx: &mut HandlerContext<'_>) -> Result<Win
             .set_process_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
+    virtual_protect_local(ctx, addr, size, new_protect, old_prot)
+}
+
+/// Handles `KERNEL32.dll!VirtualProtectEx` — `VirtualProtect` in `hProcess`.
+///
+/// `lpflOldProtect` is an out-pointer in the CALLER while the range is the
+/// TARGET's, which is exactly why the operation type carries both: the
+/// cross-process path writes the old protection into this process's buffer
+/// after the target's pages changed.
+pub(crate) fn handle_virtual_protect_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    if let Some(reentry) = cross_memory_reentry(ctx)? {
+        return Ok(reentry);
+    }
+    let engine = &mut *ctx.engine;
+    let process = engine.read_rcx()?;
+    let addr = engine.read_rdx()?;
+    let size = engine.read_r8()?;
+    let new_protect = u32::try_from(engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
+    let old_prot = arg(engine, 4)?;
+
+    // Microsoft Learn: if lpflOldProtect is NULL or invalid, the function
+    // fails — either process.
+    if old_prot == 0 {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let own_pid = ctx.state.process.process_id;
+    let target = match xproc_mem::process_pid(ctx.state, process) {
+        Ok(pid) => pid,
+        Err(code) => {
+            ctx.last_error().set_process_last_error(code);
+            return ctx.finish(0);
+        }
+    };
+    if target != own_pid {
+        let op = match usize::try_from(size) {
+            Ok(size) => RemoteMemoryOp::Protect {
+                addr,
+                size,
+                new_protect,
+                old_protect_va: old_prot,
+            },
+            Err(_) => {
+                ctx.last_error()
+                    .set_process_last_error(ERROR_INVALID_PARAMETER);
+                return ctx.finish(0);
+            }
+        };
+        return defer_cross_memory(ctx, target, op);
+    }
+    virtual_protect_local(ctx, addr, size, new_protect, old_prot)
+}
+
+/// `VirtualProtect`'s body in THIS address space.
+///
+/// Both callers validate `lpflOldProtect` first: Microsoft Learn says a NULL
+/// or invalid `lpflOldProtect` fails the call, and that refusal has to come
+/// before the cross-process path hands the range to another session.
+fn virtual_protect_local(
+    ctx: &mut HandlerContext<'_>,
+    addr: u64,
+    size: u64,
+    new_protect: u32,
+    old_prot: u64,
+) -> Result<WinApiHandlerResult> {
     let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
     if size_usize == 0 || size_usize == usize::MAX {
         ctx.last_error()
@@ -326,7 +566,21 @@ pub(crate) fn handle_virtual_query(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let address = ctx.engine.read_rcx()?;
     let buffer = ctx.engine.read_rdx()?;
     let length = ctx.engine.read_r8()?;
+    virtual_query_local(ctx, address, buffer, length)
+}
 
+/// `VirtualQuery`'s body: describe one page into `buffer`, in THIS address
+/// space.
+///
+/// Shared with `VirtualQueryEx`'s own-process path. Note which side each
+/// address is on for the cross-process caller: the QUERY is the target's, the
+/// BUFFER is always the caller's.
+fn virtual_query_local(
+    ctx: &mut HandlerContext<'_>,
+    address: u64,
+    buffer: u64,
+    length: u64,
+) -> Result<WinApiHandlerResult> {
     if buffer == 0 || length < MEMORY_BASIC_INFORMATION_SIZE {
         ctx.last_error()
             .set_process_last_error(ERROR_INVALID_PARAMETER);
@@ -340,23 +594,28 @@ pub(crate) fn handle_virtual_query(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     ctx.finish(MEMORY_BASIC_INFORMATION_SIZE)
 }
 
-/// `ERROR_PARTIAL_COPY` — `ReadProcessMemory` stopped at an unmapped page.
+/// `ERROR_PARTIAL_COPY` — `ReadProcessMemory`/`WriteProcessMemory` stopped at
+/// an unmapped page.
 const ERROR_PARTIAL_COPY: u32 = 299;
-/// `HANDLE` the guest gets from `GetCurrentProcess()`; the one process WIE has.
-const CURRENT_PROCESS_PSEUDO_HANDLE: u64 = u64::MAX;
-/// `GetCurrentProcessId()`'s value — also accepted as "this process".
-const CURRENT_PROCESS_ID: u64 = 0x1234;
 
 /// Handles `KERNEL32.dll!ReadProcessMemory`.
 ///
-/// WIE runs one address space, so reading "process memory" is reading guest
-/// memory: copy `n_size` bytes from `base` to `buffer` one page at a time, so a
-/// read that walks off a mapping reports the bytes it did copy and fails with
-/// `ERROR_PARTIAL_COPY` — the same partial-copy contract Windows gives a
-/// debugger. Wine's `dbghelp` reads the PEB, the process parameters and each
-/// module's headers this way (the PEB read is fatal, the environment and
-/// header reads are best-effort), so the count must be honest.
+/// Reading "process memory" is reading guest memory: copy `n_size` bytes from
+/// `base` to `buffer` one page at a time, so a read that walks off a mapping
+/// reports the bytes it did copy and fails with `ERROR_PARTIAL_COPY` — the same
+/// partial-copy contract Windows gives a debugger. Wine's `dbghelp` reads the
+/// PEB, the process parameters and each module's headers this way (the PEB read
+/// is fatal, the environment and header reads are best-effort), so the count
+/// must be honest.
+///
+/// `hProcess` selects the address space: this process (pseudo-handle, own pid,
+/// own handle) is the local copy below, another live session is deferred to the
+/// runtime — a sandbox broker reading its child's interception buffer needs the
+/// CHILD's bytes, which a local read would never produce.
 pub fn handle_read_process_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if let Some(reentry) = cross_memory_reentry(ctx)? {
+        return Ok(reentry);
+    }
     let engine = &mut *ctx.engine;
     let process = engine.read_rcx()?;
     let base = engine.read_rdx()?;
@@ -364,11 +623,38 @@ pub fn handle_read_process_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let size = engine.read_r9()?;
     let read_out = arg(engine, 4)?;
 
-    if process != CURRENT_PROCESS_PSEUDO_HANDLE && process != CURRENT_PROCESS_ID {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
+    let own_pid = ctx.state.process.process_id;
+    let target = match xproc_mem::process_pid(ctx.state, process) {
+        Ok(pid) => pid,
+        Err(code) => {
+            ctx.last_error().set_process_last_error(code);
+            return ctx.finish(0);
+        }
+    };
+    if target != own_pid {
+        return defer_cross_memory(
+            ctx,
+            target,
+            RemoteMemoryOp::Read {
+                base,
+                buffer,
+                size,
+                read_va: read_out,
+            },
+        );
     }
+    read_process_memory_local(ctx, base, buffer, size, read_out)
+}
+
+/// `ReadProcessMemory`'s body in THIS address space.
+fn read_process_memory_local(
+    ctx: &mut HandlerContext<'_>,
+    base: u64,
+    buffer: u64,
+    size: u64,
+    read_out: u64,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
     if base == 0 || buffer == 0 || size == 0 {
         if read_out != 0 {
             write_guest_u64(engine, read_out, 0)?;
@@ -420,29 +706,192 @@ pub fn handle_read_process_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.finish(u64::from(complete))
 }
 
+/// Handles `KERNEL32.dll!WriteProcessMemory`.
+///
+/// `ReadProcessMemory`'s mirror, and the one that matters most for a sandboxed
+/// guest: the broker writes the child's interception data (and later its
+/// patched return values) into the CHILD's address space, and a local write
+/// would land in the broker's own pages — the child would then read zeroes
+/// where a jump table should be.
+pub fn handle_write_process_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if let Some(reentry) = cross_memory_reentry(ctx)? {
+        return Ok(reentry);
+    }
+    let engine = &mut *ctx.engine;
+    let process = engine.read_rcx()?;
+    let base = engine.read_rdx()?;
+    let buffer = engine.read_r8()?;
+    let size = engine.read_r9()?;
+    let written_out = arg(engine, 4)?;
+
+    let own_pid = ctx.state.process.process_id;
+    let target = match xproc_mem::process_pid(ctx.state, process) {
+        Ok(pid) => pid,
+        Err(code) => {
+            ctx.last_error().set_process_last_error(code);
+            return ctx.finish(0);
+        }
+    };
+    if target != own_pid {
+        return defer_cross_memory(
+            ctx,
+            target,
+            RemoteMemoryOp::Write {
+                base,
+                buffer,
+                size,
+                written_va: written_out,
+            },
+        );
+    }
+    write_process_memory_local(ctx, base, buffer, size, written_out)
+}
+
+/// `WriteProcessMemory`'s body in THIS address space.
+fn write_process_memory_local(
+    ctx: &mut HandlerContext<'_>,
+    base: u64,
+    buffer: u64,
+    size: u64,
+    written_out: u64,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    // An unreadable source is what the guest asked to write; Windows reports it
+    // as a partial copy after writing what it could, never as a crash.
+    if base == 0 || buffer == 0 {
+        if written_out != 0 {
+            write_guest_u64(engine, written_out, 0)?;
+        }
+        ctx.last_error().set_process_last_error(ERROR_PARTIAL_COPY);
+        return ctx.finish(0);
+    }
+    if size == 0 {
+        if written_out != 0 {
+            write_guest_u64(engine, written_out, 0)?;
+        }
+        ctx.last_error().set_process_last_error(0);
+        return ctx.finish(1);
+    }
+
+    let mut page = [0_u8; 0x1000];
+    let mut copied = 0_u64;
+    let mut complete = true;
+    while copied < size {
+        let source = buffer.wrapping_add(copied);
+        // Same one-page-at-a-time rule as the read: a write that walks off a
+        // mapping has already committed the pages before the hole.
+        let page_room = 0x1000_u64.saturating_sub(source & 0xfff);
+        let take = usize::try_from((size - copied).min(page_room)).unwrap_or(0);
+        if take == 0 {
+            complete = false;
+            break;
+        }
+        let Some(chunk) = page.get_mut(..take) else {
+            complete = false;
+            break;
+        };
+        if engine.mem_read(source, chunk).is_err() {
+            complete = false;
+            break;
+        }
+        if engine.mem_write(base.wrapping_add(copied), chunk).is_err() {
+            complete = false;
+            break;
+        }
+        copied = copied.saturating_add(u64::try_from(take).unwrap_or(0));
+    }
+    if written_out != 0 {
+        write_guest_u64(engine, written_out, copied)?;
+    }
+    ctx.last_error()
+        .set_process_last_error(if complete { 0 } else { ERROR_PARTIAL_COPY });
+    ctx.finish(u64::from(complete))
+}
+
+/// Handles `KERNEL32.dll!PrefetchVirtualMemory`.
+///
+/// Advisory on Windows: it asks the memory manager to pull a list of ranges
+/// into the process's working set, and a `TRUE` means "the request was
+/// understood", not "the pages are resident". So the honest model is a no-op —
+/// WIE's guest pages are host pages that fault in the same way — with the
+/// argument checks Windows performs:
+///
+/// * `NumberOfEntries == 0` is a failure (`ERROR_INVALID_PARAMETER`);
+/// * a non-`NULL` `NumberOfEntries` needs a `VirtualAddresses` array, and the
+///   array's byte size must not overflow;
+/// * `Flags` must be `0` (no flag is defined).
+///
+/// `hProcess` is validated against the live sessions (a dead one is
+/// `ERROR_INVALID_HANDLE`) but never reached into: prefetching another
+/// process's pages is a hint the target does not observe.
+pub(crate) fn handle_prefetch_virtual_memory(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let process = engine.read_rcx()?;
+    let entries = engine.read_rdx()?;
+    let addresses = engine.read_r8()?;
+    let flags = u32::try_from(engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
+
+    if xproc_mem::process_pid(ctx.state, process).is_err() {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    }
+    // `WIN32_MEMORY_RANGE_ENTRY` is (PVOID VirtualAddress, SIZE_T NumberOfBytes)
+    // — 16 bytes on x64. The array has to exist and its size has to fit.
+    if entries == 0
+        || addresses == 0
+        || flags != 0
+        || entries.checked_mul(WIN32_MEMORY_RANGE_ENTRY_SIZE).is_none()
+    {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(1)
+}
+
+/// Byte size of `WIN32_MEMORY_RANGE_ENTRY` (winnt.h, Win64).
+const WIN32_MEMORY_RANGE_ENTRY_SIZE: u64 = 16;
+
 /// Handles `KERNEL32.dll!VirtualQueryEx` — `VirtualQuery` against the one
 /// process WIE runs, so the process handle is validated and otherwise ignored.
 pub(crate) fn handle_virtual_query_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if let Some(reentry) = cross_memory_reentry(ctx)? {
+        return Ok(reentry);
+    }
     let engine = &mut *ctx.engine;
     let process = engine.read_rcx()?;
     let address = engine.read_rdx()?;
     let buffer = engine.read_r8()?;
     let length = engine.read_r9()?;
 
-    if process != CURRENT_PROCESS_PSEUDO_HANDLE && process != CURRENT_PROCESS_ID {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
-    }
     if buffer == 0 || length < MEMORY_BASIC_INFORMATION_SIZE {
         ctx.last_error()
             .set_process_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    let bytes = engine.virtual_query(address).to_bytes();
-    engine.mem_write(buffer, &bytes)?;
-    ctx.last_error().set_process_last_error(0);
-    ctx.finish(MEMORY_BASIC_INFORMATION_SIZE)
+    let own_pid = ctx.state.process.process_id;
+    let target = match xproc_mem::process_pid(ctx.state, process) {
+        Ok(pid) => pid,
+        Err(code) => {
+            ctx.last_error().set_process_last_error(code);
+            return ctx.finish(0);
+        }
+    };
+    if target != own_pid {
+        return defer_cross_memory(
+            ctx,
+            target,
+            RemoteMemoryOp::Query {
+                addr: address,
+                info_va: buffer,
+            },
+        );
+    }
+    virtual_query_local(ctx, address, buffer, length)
 }
 
 /// Byte size of the zero-fill chunk `DiscardVirtualMemory` writes, so a large
