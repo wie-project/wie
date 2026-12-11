@@ -82,17 +82,17 @@ const PF_RDWRFSGSBASE_AVAILABLE: u32 = 22;
 const PF_FASTFAIL_AVAILABLE: u32 = 23;
 
 const FAKE_KERNEL32_MODULE: u64 = 0x0000_0000_6100_0000;
-const FAKE_USER32_MODULE: u64 = 0x0000_0000_6100_1000;
-const FAKE_GDI32_MODULE: u64 = 0x0000_0000_6100_2000;
+const FAKE_USER32_MODULE: u64 = 0x0000_0000_6101_0000;
+const FAKE_GDI32_MODULE: u64 = 0x0000_0000_6102_0000;
 /// `ntdll.dll` is always loaded on Windows, and Wine's PE modules look it up by
 /// name to bootstrap their Unix library (`LdrGetDllHandle`), so it needs a
 /// handle even though WIE serves its exports from the host.
-const FAKE_NTDLL_MODULE: u64 = 0x0000_0000_6100_3000;
-const FAKE_ADVAPI32_MODULE: u64 = 0x0000_0000_6100_4000;
-const FAKE_WINMM_MODULE: u64 = 0x0000_0000_6100_7000;
+const FAKE_NTDLL_MODULE: u64 = 0x0000_0000_6103_0000;
+const FAKE_ADVAPI32_MODULE: u64 = 0x0000_0000_6104_0000;
+const FAKE_WINMM_MODULE: u64 = 0x0000_0000_6107_0000;
 /// `combase.dll`, the Windows Runtime activation host, and the handle its API
 /// sets (`api-ms-win-core-winrt-*` → `combase.dll`) resolve to.
-const FAKE_COMBASE_MODULE: u64 = 0x0000_0000_6103_E000;
+const FAKE_COMBASE_MODULE: u64 = 0x0000_0000_613E_0000;
 
 const INVALID_FILE_ATTRIBUTES: u64 = 0xffff_ffff;
 /// `FILE_ATTRIBUTE_DIRECTORY` (winnt.h) — the entry is a directory.

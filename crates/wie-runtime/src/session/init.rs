@@ -1112,7 +1112,18 @@ impl super::RuntimeSession {
         // Chromium reads the headers of each module it enumerates (e_lfanew,
         // data directories, DllCharacteristics). Mapped before the guest runs,
         // because a handle is handed out later and walked immediately.
-        wie_winapi::kernel32::module::map_builtin_module_images(engine.as_mut())
+        // Every export a synthetic image publishes needs the fake API VA its
+        // thunk jumps to: a dense name encodes statically, everything else is
+        // interned in the soft table, so a guest that *calls* a resolved export
+        // lands on the same stop an import would.
+        let mut export_va = |library: &str, name: &str| -> anyhow::Result<u64> {
+            if let Some(id) = wie_winapi::port::resolve_winapi_id(library, name) {
+                return Ok(wie_winapi::port::encode_export(id));
+            }
+            let (va, _entry) = soft_apis.intern(library, name, 0)?;
+            Ok(va)
+        };
+        wie_winapi::kernel32::module::map_builtin_module_images(engine.as_mut(), &mut export_va)
             .context("failed to map the synthetic images of host-served modules")?;
         t_phase = phase("builtin-module-images", t_phase);
 
