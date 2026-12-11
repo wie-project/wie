@@ -233,6 +233,10 @@ impl SyncState {
             description: Mutex::new(Vec::new()),
             created_at: Instant::now(),
             exit_filetime: AtomicU64::new(0),
+            // A `CreateThread` thread runs on its own: `CREATE_SUSPENDED` for a
+            // guest thread is a pending spawn (`suspended_spawns`), released by
+            // `ResumeThread` before the worker side ever sees it.
+            start_gate: Arc::new(StartGate::running()),
         });
         self.thread_cpu.insert(tid, ctx);
         self.objects
@@ -357,6 +361,18 @@ impl SyncState {
     /// body). The object starts with `STILL_ACTIVE`; the child-session
     /// wrapper calls [`ProcessObject::finish`] when the child terminates.
     pub fn register_process(&mut self, pid: u32) -> (u64, Arc<ProcessObject>) {
+        self.register_process_with_gate(pid, Arc::new(StartGate::running()))
+    }
+
+    /// [`Self::register_process`] for a `CREATE_SUSPENDED` child: the object
+    /// shares `gate` with the child's primary-thread object, so
+    /// `TerminateProcess` on this handle ends the wait `ResumeThread` would
+    /// otherwise release. The gate starts at suspend count 1.
+    pub fn register_process_with_gate(
+        &mut self,
+        pid: u32,
+        gate: Arc<StartGate>,
+    ) -> (u64, Arc<ProcessObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
         let object = Arc::new(ProcessObject {
@@ -366,6 +382,7 @@ impl SyncState {
             finished: Mutex::new(false),
             finished_cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
+            start_gate: gate,
         });
         self.process_by_pid.insert(pid, handle_u64);
         self.objects
@@ -400,9 +417,20 @@ impl SyncState {
     /// its OWN session, so the parent-side object is only a closeable /
     /// waitable handle — inserting a `thread_cpu` entry under the real
     /// `PRIMARY_THREAD_ID` would clobber the parent's own primary context.
-    /// `tid` is purely informational (callers pass the child's pid, which
-    /// never collides with a live guest tid).
+    /// `tid` is the child's primary tid (`session_primary_tid(child_pid)`), so
+    /// `OpenThread(dwThreadId)` from `PROCESS_INFORMATION` resolves here.
     pub fn register_detached_thread(&mut self, tid: u32) -> (u64, Arc<ThreadObject>) {
+        self.register_detached_thread_with_gate(tid, Arc::new(StartGate::running()))
+    }
+
+    /// [`Self::register_detached_thread`] with the start gate the caller
+    /// already holds — the `CREATE_SUSPENDED` child case, where the same gate
+    /// is in the child's [`ProcessObject`] too.
+    pub fn register_detached_thread_with_gate(
+        &mut self,
+        tid: u32,
+        gate: Arc<StartGate>,
+    ) -> (u64, Arc<ThreadObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
         let object = Arc::new(ThreadObject {
@@ -415,6 +443,7 @@ impl SyncState {
             description: Mutex::new(Vec::new()),
             created_at: Instant::now(),
             exit_filetime: AtomicU64::new(0),
+            start_gate: gate,
         });
         self.objects
             .insert(handle, KernelObject::Thread(Arc::clone(&object)));
@@ -793,6 +822,138 @@ pub enum KernelObject {
     Process(Arc<ProcessObject>),
 }
 
+/// The start gate of a thread that has not run guest code yet, and its kernel
+/// suspend count once it has.
+///
+/// `CREATE_SUSPENDED` is a real Windows contract and Chromium's sandbox depends
+/// on it: every child is created suspended, set up from the outside
+/// (`VirtualAllocEx`/`WriteProcessMemory` into its address space, a job object,
+/// a thread token) and only then resumed with `ResumeThread(pi.hThread)` — or
+/// killed with `TerminateProcess` when the setup failed. A child that starts on
+/// its own cannot be set up that way, and one that was never resumed runs anyway
+/// (the orphan GPU processes a failed launch used to leave behind, each still
+/// holding a vCPU while it initialized).
+///
+/// One gate is shared by a suspended child's [`ProcessObject`] and its primary
+/// [`ThreadObject`] because either handle ends the wait: `ResumeThread` names the
+/// thread, `TerminateProcess` the process. The waiting side is the child's own
+/// host thread, which parks here between building its session (image mapped,
+/// PEB/TEB, handles in `PROCESS_INFORMATION`) and running its first instruction
+/// — see `wie-runtime`'s `session/child_spawn.rs`.
+///
+/// A thread created running has a gate that is already open, so every count
+/// operation on it answers the zero Windows would.
+#[derive(Debug)]
+pub struct StartGate {
+    state: Mutex<StartGateState>,
+    cv: Condvar,
+}
+
+/// Interior of a [`StartGate`].
+#[derive(Debug)]
+struct StartGateState {
+    /// Kernel suspend count; the gate is open at zero.
+    suspend_count: u32,
+    /// Set by `TerminateProcess` on a child that had not started: the parked
+    /// thread reports this as its exit code and runs nothing.
+    abort_code: Option<u32>,
+}
+
+impl StartGate {
+    /// A gate that is already open — a thread that runs from creation.
+    #[must_use]
+    pub fn running() -> Self {
+        Self::with_count(0)
+    }
+
+    /// A gate held at suspend count 1: `CREATE_SUSPENDED`.
+    #[must_use]
+    pub fn suspended() -> Self {
+        Self::with_count(1)
+    }
+
+    fn with_count(suspend_count: u32) -> Self {
+        Self {
+            state: Mutex::new(StartGateState {
+                suspend_count,
+                abort_code: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// `SuspendThread` — one more suspension; returns the previous count.
+    pub fn suspend(&self) -> u32 {
+        let mut state = self.lock();
+        let previous = state.suspend_count;
+        state.suspend_count = previous.saturating_add(1);
+        previous
+    }
+
+    /// `ResumeThread` — one less suspension; returns the previous count, and the
+    /// count reaching zero is what releases a parked start.
+    pub fn resume(&self) -> u32 {
+        let previous = {
+            let mut state = self.lock();
+            let previous = state.suspend_count;
+            state.suspend_count = previous.saturating_sub(1);
+            previous
+        };
+        if previous <= 1 {
+            self.cv.notify_all();
+        }
+        previous
+    }
+
+    /// The process this gate belongs to ended: a thread still waiting here must
+    /// never run. A thread that already started is unaffected (its gate is open,
+    /// and `TerminateProcess` has never pre-empted a running child in WIE).
+    pub fn abort(&self, code: u32) {
+        {
+            let mut state = self.lock();
+            if state.suspend_count > 0 && state.abort_code.is_none() {
+                state.abort_code = Some(code);
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    /// The current kernel suspend count.
+    #[must_use]
+    pub fn suspend_count(&self) -> u32 {
+        self.lock().suspend_count
+    }
+
+    /// Wait until the gate opens. `None` means "run": the count reached zero.
+    /// `Some(code)` means the owning process was terminated first, and `code` is
+    /// the exit code it must report instead of running.
+    ///
+    /// Called on the child's own host thread before its first instruction, so a
+    /// blocking wait is the whole point; nothing else ever calls it.
+    pub fn wait_for_start(&self) -> Option<u32> {
+        let mut state = self.lock();
+        loop {
+            if let Some(code) = state.abort_code {
+                return Some(code);
+            }
+            if state.suspend_count == 0 {
+                return None;
+            }
+            state = match self.cv.wait(state) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StartGateState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
 /// Guest thread waitable + exit state.
 #[derive(Debug)]
 pub struct ThreadObject {
@@ -824,6 +985,11 @@ pub struct ThreadObject {
     /// Wall-clock `FILETIME` the thread finished at, `0` while it runs
     /// (`GetThreadTimes`' `lpExitTime`).
     pub exit_filetime: AtomicU64,
+    /// Start gate and suspend count (see [`StartGate`]).
+    ///
+    /// Shared with the [`ProcessObject`] of a `CREATE_SUSPENDED` child, so that
+    /// `TerminateProcess` on the process can end the wait the thread is in.
+    pub start_gate: Arc<StartGate>,
 }
 
 impl ThreadObject {
@@ -914,11 +1080,25 @@ pub struct ProcessObject {
     pub finished_cv: Condvar,
     /// Inbox-parked waiters (Painpoint 1): `finish` wakes ALL of them.
     pub waiters: WaiterRegistry,
+    /// Start gate and suspend count of the child's primary thread (see
+    /// [`StartGate`]).
+    ///
+    /// Shared with that thread's [`ThreadObject`]: a `CREATE_SUSPENDED` child is
+    /// held here until `ResumeThread` opens the gate, and `finish` — which is
+    /// what `TerminateProcess` on this handle calls — aborts a gate that is
+    /// still closed, so the child never runs.
+    pub start_gate: Arc<StartGate>,
 }
 
 impl ProcessObject {
     /// Mark finished with `code` and wake waiters.
+    ///
+    /// A child that had not started yet must not start: the gate carries the
+    /// exit code to the parked host thread, which drops its session without
+    /// running an instruction. A child that started long ago has an open gate,
+    /// which `abort` leaves alone.
     pub fn finish(&self, code: u32) {
+        self.start_gate.abort(code);
         self.exit_code
             .store(code, std::sync::atomic::Ordering::Release);
         if let Ok(mut g) = self.finished.lock() {
@@ -2533,6 +2713,7 @@ mod directory_watch_tests {
             finished: Mutex::new(false),
             finished_cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
+            start_gate: Arc::new(StartGate::running()),
         });
         assert!(!obj.is_finished(), "a fresh child is running");
         assert_eq!(
@@ -2568,6 +2749,7 @@ mod directory_watch_tests {
             finished: Mutex::new(false),
             finished_cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
+            start_gate: Arc::new(StartGate::running()),
         });
         let waiter_clone = Arc::clone(&waiter_obj);
         let waiter = std::thread::spawn(move || waiter_clone.wait_until_finished(5_000));
