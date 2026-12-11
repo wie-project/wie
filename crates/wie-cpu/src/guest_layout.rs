@@ -233,6 +233,31 @@ pub const CRT_ARGV_STRINGS: u64 = CRT_GUEST_BASE + 0x500;
 /// One past the last byte of the CRT data page.
 pub const CRT_PAGE_END: u64 = CRT_GUEST_BASE + 0x1000;
 
+// ── KUSER_SHARED_DATA ────────────────────────────────────────────────
+
+/// Guest base of `KUSER_SHARED_DATA`, the read-only page Windows maps at the
+/// same address in every process.
+///
+/// Only one field is load-bearing: [`KUSER_SHARED_DATA_SYSTEM_CALL`], which
+/// `ntdll`'s service stubs test to choose between `syscall` and `int 2eh`. The
+/// rest reads as zero — `TickCount` included, which is honest for an emulator
+/// whose clock is fixed (see the VFS's `FIXED_SYSTEM_FILETIME`).
+pub const KUSER_SHARED_DATA_BASE: u64 = 0x0000_0000_7FFE_0000;
+
+/// Size of the mapped page: Windows' `KUSER_SHARED_DATA` is one page.
+pub const KUSER_SHARED_DATA_SIZE: usize = 0x1000;
+
+/// Guest address of `KUSER_SHARED_DATA.SystemCall` — the byte an `ntdll`
+/// service stub tests.
+///
+/// 0 means "use `syscall`", which is the path WIE answers; a non-zero value
+/// sends the stub down the `int 2eh` fallback instead, which WIE does not
+/// model. The page is mapped zeroed, so every stub takes the `syscall`.
+pub const KUSER_SHARED_DATA_SYSTEM_CALL: u64 = KUSER_SHARED_DATA_BASE + 0x308;
+
+// The one field WIE reads has to be inside the mapped page.
+const _: () = assert!(KUSER_SHARED_DATA_SYSTEM_CALL < KUSER_SHARED_DATA_BASE + 0x1000);
+
 // ── process heap ─────────────────────────────────────────────────────
 
 /// Number of fixed size classes (powers-of-two-ish ladder).

@@ -23,6 +23,7 @@ mod lock;
 mod mem;
 mod regs;
 mod simd;
+pub mod syscall;
 mod teb;
 /// The Hypervisor.framework backend: see [`vm::hv`] and [`vm::Mirror`].
 /// Declared everywhere because [`VmStats`] is part of [`CpuEngine`]; the
@@ -78,6 +79,26 @@ pub use simd::{
 /// Per-thread TEB ownership, allocation, and initialization.
 pub use teb::{PerThreadTeb, TebInit, TebPool};
 pub use vm::VmStats;
+
+/// How many vCPUs this process holds against the VM's limit, as one loggable
+/// line: `"12/64 vCPUs"`.
+///
+/// A guest thread needs one, on the thread that runs it, and the framework
+/// refuses the sixty-fifth — which is the fallback to the interpreter a guest
+/// child reports as `backend=iced`. Reported per child spawn and per refusal,
+/// so a run says which of the two it hit. Off the VM backend there is no budget
+/// and nothing to report.
+#[must_use]
+pub fn vcpu_budget() -> String {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        vm::vcpu_budget()
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        "no VM".to_owned()
+    }
+}
 
 /// Guest GS segment base — points to the Thread Environment Block (TEB).
 /// Shared with `wie_runtime::DEFAULT_LAYOUT.teb_low.base`.
