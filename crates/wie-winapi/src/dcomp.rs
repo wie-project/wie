@@ -562,9 +562,8 @@ impl DCompState {
             // `QueryInterface` from a surviving sibling re-allocates rather than
             // handing back an object that no longer exists.
             self.family_roots.remove(&obj);
-            self.device_views.retain(|(root, _), object| {
-                *root != obj && *object != obj
-            });
+            self.device_views
+                .retain(|(root, _), object| *root != obj && *object != obj);
         }
         left
     }
@@ -1276,12 +1275,7 @@ fn create_device(
 
 /// Allocate a device view object and register it as a reference.
 fn alloc_device_view(ctx: &mut HandlerContext<'_>, view: DeviceView) -> Result<u64> {
-    let object = alloc_host_com_object(
-        &mut *ctx.engine,
-        ctx.state,
-        view.iface(),
-        view.slots(),
-    )?;
+    let object = alloc_host_com_object(&mut *ctx.engine, ctx.state, view.iface(), view.slots())?;
     if object != 0 {
         let dcomp = ctx.state.dcomp();
         dcomp.refcounts.insert(object, 1);
@@ -1296,11 +1290,7 @@ fn alloc_device_view(ctx: &mut HandlerContext<'_>, view: DeviceView) -> Result<u
 /// the first `QueryInterface` for a view allocates it and later ones hand the
 /// same object back — a guest that queries `IDCompositionDevice3` once per frame
 /// does not leak an object per frame.
-fn device_view_object(
-    ctx: &mut HandlerContext<'_>,
-    from: u64,
-    view: DeviceView,
-) -> Result<u64> {
+fn device_view_object(ctx: &mut HandlerContext<'_>, from: u64, view: DeviceView) -> Result<u64> {
     let root = ctx
         .state
         .dcomp()
@@ -1319,7 +1309,6 @@ fn device_view_object(
     }
     Ok(object)
 }
-
 
 /// `HRESULT DCompositionCreateSurfaceHandle([in] DWORD desiredAccess,
 /// [in] SECURITY_ATTRIBUTES *securityAttributes, [out] HANDLE *surfaceHandle)`
@@ -1552,9 +1541,7 @@ fn dispatch_device(
         // A factory WIE has no object for: the out pointer is nulled, which is
         // what a guest that clears a property with a null transform or clip
         // needs, and `S_OK` is legal with it.
-        DeviceMethod::UnmodelledObject(out_index) => {
-            null_object_out(ctx, usize::from(out_index))
-        }
+        DeviceMethod::UnmodelledObject(out_index) => null_object_out(ctx, usize::from(out_index)),
         // The thirteen effect factories need a Direct2D effect behind them. The
         // out pointer is left untouched — their `E_NOTIMPL` is the answer the
         // SDK documents for a failure, and no caller in the modelled path
@@ -1740,10 +1727,7 @@ fn create_transform(
 /// that wants surfaces from a rendering device it owns reaches them here. Slots
 /// 3 and 4 take the same `(width, height, DXGI_FORMAT, DXGI_ALPHA_MODE, out)`
 /// arguments the device's own factories take.
-fn dispatch_surface_factory(
-    ctx: &mut HandlerContext<'_>,
-    slot: u8,
-) -> Result<WinApiHandlerResult> {
+fn dispatch_surface_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     if let Some(r) = dispatch_iunknown(ctx, this, slot, &IID_IDCOMPOSITION_SURFACE_FACTORY)? {
         return Ok(r);
@@ -2402,7 +2386,8 @@ mod tests {
 
     /// Dispatch one `dcomp.dll` export or COM slot and return its value.
     fn dispatch(engine: &mut IcedCpu, state: &mut crate::WinApiState, name: &str) -> u64 {
-        let mut ctx = crate::HandlerContext::new(engine, crate::test_support::test_environment(), state);
+        let mut ctx =
+            crate::HandlerContext::new(engine, crate::test_support::test_environment(), state);
         dispatch_dcomp(&mut ctx, name)
             .expect("dispatch must succeed")
             .expect("the name must be handled")
@@ -2481,7 +2466,10 @@ mod tests {
 
         // `IDCompositionDevice3`: the `IDCompositionDevice2` methods, then the
         // thirteen effect factories.
-        assert_eq!(DeviceView::Device3.method(6), Some(DeviceMethod::CreateVisual));
+        assert_eq!(
+            DeviceView::Device3.method(6),
+            Some(DeviceMethod::CreateVisual)
+        );
         assert_eq!(
             DeviceView::Device3.method(7),
             Some(DeviceMethod::CreateSurfaceFactory)
@@ -2498,7 +2486,10 @@ mod tests {
             DeviceView::Device3.method(21),
             Some(DeviceMethod::CreateEffectGroup)
         );
-        assert_eq!(DeviceView::Device3.method(23), Some(DeviceMethod::UnmodelledObject(1)));
+        assert_eq!(
+            DeviceView::Device3.method(23),
+            Some(DeviceMethod::UnmodelledObject(1))
+        );
         for slot in 24..=36 {
             assert_eq!(
                 DeviceView::Device3.method(slot),
@@ -2523,15 +2514,26 @@ mod tests {
             DeviceView::Desktop.method(26),
             Some(DeviceMethod::CreateSurfaceFromHwnd)
         );
-        assert_eq!(DeviceView::Desktop.method(6), Some(DeviceMethod::CreateVisual));
+        assert_eq!(
+            DeviceView::Desktop.method(6),
+            Some(DeviceMethod::CreateVisual)
+        );
         assert_eq!(DeviceView::Desktop.method(27), None);
 
         // Only the first three slots are shared by every view.
-        for view in [DeviceView::Device1, DeviceView::Device3, DeviceView::Desktop] {
+        for view in [
+            DeviceView::Device1,
+            DeviceView::Device3,
+            DeviceView::Desktop,
+        ] {
             assert_eq!(view.method(3), Some(DeviceMethod::Commit));
             assert_eq!(view.method(4), Some(DeviceMethod::WaitForCommitCompletion));
             assert_eq!(view.method(5), Some(DeviceMethod::GetFrameStatistics));
-            assert_eq!(view.method(0), None, "the IUnknown trio is not a device method");
+            assert_eq!(
+                view.method(0),
+                None,
+                "the IUnknown trio is not a device method"
+            );
         }
     }
 
@@ -2651,7 +2653,10 @@ mod tests {
         );
         let device3 = read_u64(&mut engine, OUT_VA).expect("read the queried pointer");
         assert_ne!(device3, 0, "QueryInterface for a supported view succeeds");
-        assert_ne!(device3, desktop, "the two interfaces have different vtables");
+        assert_ne!(
+            device3, desktop,
+            "the two interfaces have different vtables"
+        );
         assert_eq!(
             vtable_slot(&mut engine, device3, 24),
             crate::fake_va::encode_com_host(HostComIface::DCompDevice3, 24)
@@ -2762,5 +2767,4 @@ mod tests {
         );
         assert_eq!(state.dcomp().offset_x.get(&VISUAL).copied(), Some(4.5));
     }
-
 }
