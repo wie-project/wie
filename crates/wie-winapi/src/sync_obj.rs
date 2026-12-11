@@ -735,12 +735,21 @@ impl SyncState {
     /// creates and joins threads in a loop — a Chromium thread pool — would
     /// otherwise trip the cap on the sixty-fifth thread it ever created and
     /// never recover.
+    ///
+    /// Counted by TID, not by object-table entry: every handle to a thread —
+    /// `DuplicateHandle` of the current-thread pseudohandle, `OpenThread` — is
+    /// an entry of its own, and Chromium holds several per thread, so a count of
+    /// entries ran into the cap with about half that many threads alive.
     #[must_use]
     pub fn live_thread_count(&self) -> usize {
         self.objects
             .values()
-            .filter(|object| matches!(object, KernelObject::Thread(t) if !t.is_finished()))
-            .count()
+            .filter_map(|object| match object {
+                KernelObject::Thread(t) if !t.is_finished() => Some(t.tid),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<u32>>()
+            .len()
     }
 
     /// Take the spawns queued by `CreateThread` since the last call.
@@ -1887,9 +1896,9 @@ impl SrwWaitersHandle {
 // ── SRWLOCK words ──────────────────────────────────────────────────────────
 //
 // A guest `SRWLOCK` is one pointer-sized word. Every read-modify-write of it is
-// a host atomic over the mapped span (`CpuEngine::host_span`) so two guest
-// threads on two host threads cannot both win the word; only a backend with no
-// single 8-byte-aligned host span falls back to a plain read/write pair.
+// a compare-and-swap (`CpuEngine::mem_atomic_cas_u64`, see [`srw_rmw`]) so two
+// guest threads on two host threads cannot both win the word; only a backend
+// that cannot make the access atomic falls back to a plain read/write pair.
 //
 // The four `*_fast` functions are the detached form: no `shared_winapi`, no
 // `HandlerContext` — the runtime calls them around a guest quantum and parks the
@@ -1926,28 +1935,34 @@ fn set_srw_word(
     crate::guest_memory::write_u64(engine, lock_va, word)
 }
 
-/// Run `f` on the host atomic behind the guest `SRWLOCK` word at `lock_va`.
+/// Read-modify-write the guest `SRWLOCK` word at `lock_va` as one atomic step.
 ///
-/// `None` when the word has no 8-byte-aligned writable host span (a multi-arena
-/// page, or a backend that cannot soft-translate); the caller then falls back to
-/// the read/write pair.
-fn with_srw_atomic<R>(
+/// `decide` sees the current word and answers the word to store (`None`: leave
+/// it) and the caller's result. The store is a compare-and-swap through
+/// [`wie_cpu::CpuEngine::mem_atomic_cas_u64`]; a lost race re-runs `decide` on
+/// the word a peer left, so two guest threads on two host threads can never
+/// both win the lock. Only a backend that cannot make the access atomic at all
+/// (`Err` from the CAS) falls back to a plain write.
+fn srw_rmw<R>(
     engine: &mut dyn wie_cpu::CpuEngine,
     lock_va: u64,
-    f: impl FnOnce(&AtomicU64) -> R,
-) -> Option<R> {
-    if !lock_va.is_multiple_of(8) {
-        return None;
+    mut decide: impl FnMut(u64) -> (Option<u64>, R),
+) -> anyhow::Result<R> {
+    let mut current = srw_word(engine, lock_va)?;
+    loop {
+        let (next, result) = decide(current);
+        let Some(next) = next else {
+            return Ok(result);
+        };
+        match engine.mem_atomic_cas_u64(lock_va, current, next) {
+            Ok((true, _)) => return Ok(result),
+            Ok((false, seen)) => current = seen,
+            Err(_) => {
+                set_srw_word(engine, lock_va, next)?;
+                return Ok(result);
+            }
+        }
     }
-    let host = engine.host_span(lock_va, 8, true)?;
-    // SAFETY: `host_span` validated 8 writable bytes at an 8-byte-aligned guest
-    // address, and soft-translate preserves the offset, so `host` is aligned for
-    // `AtomicU64`. It stays valid while the engine is borrowed exclusively here
-    // (the same contract `Interlocked*` relies on), and `f` never sees the
-    // engine, so it cannot remap the arena underneath the atomic.
-    #[expect(unsafe_code)]
-    let atom = unsafe { &*host.cast::<AtomicU64>() };
-    Some(f(atom))
 }
 
 /// What one shared acquisition attempt does to the word it observed.
@@ -2003,23 +2018,13 @@ pub(crate) fn srw_try_acquire_exclusive(
     if lock_va == 0 {
         return Ok(true);
     }
-    if let Some(acquired) = with_srw_atomic(engine, lock_va, |atom| {
-        let current = atom.load(Ordering::Acquire);
+    srw_rmw(engine, lock_va, |current| {
         if current == 0 {
-            atom.compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+            (Some(owner), true)
         } else {
-            current == owner
+            (None, current == owner)
         }
-    }) {
-        return Ok(acquired);
-    }
-    let current = srw_word(engine, lock_va)?;
-    if current == 0 {
-        set_srw_word(engine, lock_va, owner)?;
-        return Ok(true);
-    }
-    Ok(current == owner)
+    })
 }
 
 /// Take the SRW word at `lock_va` shared for `owner`.
@@ -2036,36 +2041,16 @@ pub(crate) fn srw_try_acquire_shared(
     if lock_va == 0 {
         return Ok(true);
     }
-    if let Some(acquired) = with_srw_atomic(engine, lock_va, |atom| {
-        let mut current = atom.load(Ordering::Acquire);
-        loop {
-            match shared_acquire_step(current, owner) {
-                SharedStep::Held => return true,
-                SharedStep::Blocked => return false,
-                SharedStep::Write(next) => {
-                    match atom.compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
-                    {
-                        Ok(_) => return true,
-                        // A peer moved the word: re-classify what it became
-                        // instead of writing over it (a reader count that
-                        // dropped to zero, or an exclusive taker that now
-                        // blocks us).
-                        Err(actual) => current = actual,
-                    }
-                }
-            }
+    // A lost race re-classifies what the word became instead of writing over
+    // it (a reader count that dropped to zero, or an exclusive taker that now
+    // blocks us).
+    srw_rmw(engine, lock_va, |current| {
+        match shared_acquire_step(current, owner) {
+            SharedStep::Held => (None, true),
+            SharedStep::Blocked => (None, false),
+            SharedStep::Write(next) => (Some(next), true),
         }
-    }) {
-        return Ok(acquired);
-    }
-    match shared_acquire_step(srw_word(engine, lock_va)?, owner) {
-        SharedStep::Held => Ok(true),
-        SharedStep::Blocked => Ok(false),
-        SharedStep::Write(next) => {
-            set_srw_word(engine, lock_va, next)?;
-            Ok(true)
-        }
-    }
+    })
 }
 
 /// Release the SRW word at `lock_va` if `owner` holds it.
@@ -2082,17 +2067,13 @@ pub(crate) fn srw_release_exclusive(
     if lock_va == 0 {
         return Ok(false);
     }
-    if let Some(freed) = with_srw_atomic(engine, lock_va, |atom| {
-        atom.compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }) {
-        return Ok(freed);
-    }
-    if srw_word(engine, lock_va)? != owner {
-        return Ok(false);
-    }
-    set_srw_word(engine, lock_va, 0)?;
-    Ok(true)
+    srw_rmw(engine, lock_va, |current| {
+        if current == owner {
+            (Some(0), true)
+        } else {
+            (None, false)
+        }
+    })
 }
 
 /// Drop one shared hold on the SRW word at `lock_va`; the word goes free when
@@ -2111,51 +2092,30 @@ pub(crate) fn srw_release_shared(
     if lock_va == 0 {
         return Ok(false);
     }
-    if let Some(freed) = with_srw_atomic(engine, lock_va, |atom| {
-        let mut current = atom.load(Ordering::Acquire);
-        loop {
-            if current & SRW_SHARED_BIT == 0 {
-                // An exclusive hold is not a shared hold: releasing shares from
-                // the owner clears nothing, so nothing went free and nobody may
-                // be woken. Reporting the ownership as a "release" only handed a
-                // parked peer a spurious token — it wakes, re-reads the word,
-                // finds it still exclusively held, and parks again.
-                return false;
-            }
-            let readers = current >> 1;
-            let next = if readers <= 1 {
-                0
-            } else {
-                SRW_SHARED_BIT | ((readers - 1) << 1)
-            };
-            match atom.compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire) {
-                // Freeing the word is what wakes a waiter; a remaining reader
-                // keeps it shared and wakes nobody.
-                Ok(_) => return next == 0,
-                Err(actual) => current = actual,
-            }
-        }
-    }) {
-        return Ok(freed);
-    }
     // A shared release has always tolerated an unreadable word (it reports
-    // "nothing went free" rather than failing the guest call); keep that here so
-    // the fallback path stays the same shape as the handler it replaced.
-    let Ok(current) = srw_word(engine, lock_va) else {
-        return Ok(false);
-    };
-    if current & SRW_SHARED_BIT == 0 {
-        // Same rule as the atomic path: an exclusive hold is not a shared hold,
-        // so nothing went free — not even when the caller is that holder.
+    // "nothing went free" rather than failing the guest call).
+    if srw_word(engine, lock_va).is_err() {
         return Ok(false);
     }
-    let readers = current >> 1;
-    if readers <= 1 {
-        set_srw_word(engine, lock_va, 0)?;
-        return Ok(true);
-    }
-    set_srw_word(engine, lock_va, SRW_SHARED_BIT | ((readers - 1) << 1))?;
-    Ok(false)
+    srw_rmw(engine, lock_va, |current| {
+        if current & SRW_SHARED_BIT == 0 {
+            // An exclusive hold is not a shared hold: releasing shares from the
+            // owner clears nothing, so nothing went free and nobody may be
+            // woken. Reporting the ownership as a "release" only handed a
+            // parked peer a spurious token — it wakes, re-reads the word, finds
+            // it still exclusively held, and parks again.
+            return (None, false);
+        }
+        let readers = current >> 1;
+        let next = if readers <= 1 {
+            0
+        } else {
+            SRW_SHARED_BIT | ((readers - 1) << 1)
+        };
+        // Freeing the word is what wakes a waiter; a remaining reader keeps it
+        // shared and wakes nobody.
+        (Some(next), next == 0)
+    })
 }
 
 /// Acquire the SRW word at `lock_va` exclusively for guest thread `tid`, without
@@ -3349,5 +3309,22 @@ mod srw_lock_tests {
             &waiters
         )));
         assert_eq!(read_word(&mut engine), SRW_SHARED_BIT | (1_u64 << 1));
+    }
+}
+
+#[cfg(test)]
+mod live_thread_tests {
+    use super::*;
+
+    /// A thread with several handles is one live thread: the `CreateThread`
+    /// cap refused Chromium's 65th entry with 36 threads alive.
+    #[test]
+    fn a_thread_counts_once_however_many_handles_name_it() {
+        let mut sync = SyncState::new();
+        let (_, first) = sync.register_detached_thread(101);
+        sync.register_thread_object(Arc::clone(&first));
+        sync.register_thread_object(first);
+        sync.register_detached_thread(102);
+        assert_eq!(sync.live_thread_count(), 2);
     }
 }
