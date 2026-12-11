@@ -229,11 +229,30 @@ fn describe(engine: &mut dyn CpuEngine, state: &WinApiState) -> String {
     line
 }
 
-/// `module +0xoffset` for a guest VA the module table claims, else the main
-/// image's preferred-base offset, else the raw VA.
+/// `module +0xoffset` for a guest VA the module table claims, `library!name`
+/// for a fake-API VA, else the main image's preferred-base offset, else the raw
+/// VA.
+///
+/// The fake window is checked **before** the main-image fallback because its
+/// base (`0x7000_0000_0000`) is far above the executable's (`0x1_4000_0000`), so
+/// the numeric fallback would claim every API stop and name it
+/// `<main_exe> +0x6ffec…` — a "which API is this thread blocked in" report that
+/// answers nothing. A soft slot has no dense id to name without the session's
+/// soft table, so it is labelled as what it is rather than given a false name.
 pub(crate) fn va_symbol(state: &WinApiState, va: u64) -> String {
     if let Some((module, offset)) = state.module_for_va(va) {
         return format!("{module} +0x{offset:x}");
+    }
+    match wie_winapi::port::decode_fake_va(va) {
+        Some(wie_winapi::port::FakeVa::Export(id) | wie_winapi::port::FakeVa::Alias(id)) => {
+            if let Some((library, export)) = wie_winapi::port::winapi_id_export(id) {
+                return format!("{library}!{export}");
+            }
+        }
+        Some(wie_winapi::port::FakeVa::Unresolved(index)) => {
+            return format!("<soft-api import #{index}>");
+        }
+        Some(wie_winapi::port::FakeVa::Com { .. } | wie_winapi::port::FakeVa::Special(_)) | None => {}
     }
     if va >= MAIN_EXE_PREFERRED_BASE {
         return format!("<main_exe> +0x{:x}", va - MAIN_EXE_PREFERRED_BASE);
@@ -284,6 +303,29 @@ mod tests {
         )
         .expect("winapi state");
         (engine, state)
+    }
+
+    /// A fake-API VA names the API. The fake window sits far above the
+    /// executable's preferred base, so the numeric fallback would claim every
+    /// API stop and print `<main_exe> +0x6ffec…` — a parked-thread sample that
+    /// says nothing about which API the thread is parked in.
+    #[test]
+    fn a_fake_api_va_names_the_api_not_a_main_image_offset() {
+        let (_, state) = engine_in_code();
+        let export = va_symbol(
+            &state,
+            wie_winapi::port::encode_export(wie_winapi::port::WinApiId::Kernel32Getlasterror),
+        );
+        assert!(
+            export.contains("getlasterror"),
+            "expected the export's name, got {export:?}"
+        );
+        // A soft slot carries an index into the session's table, which this
+        // function does not have; it must say so rather than invent a module.
+        assert_eq!(
+            va_symbol(&state, wie_winapi::port::encode_unresolved(0x17d)),
+            format!("<soft-api import #{}>", 0x17d)
+        );
     }
 
     /// The report names the thread and the address the engine stands on, which
