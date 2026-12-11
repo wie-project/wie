@@ -1267,9 +1267,9 @@ pub fn dispatch_user32_extra(
         "registerpowersettingnotification" => Ok(Some(
             stubs::handle_register_power_setting_notification(ctx)?,
         )),
-        "registersuspendresumenotification" => {
-            Ok(Some(stubs::handle_register_suspend_resume_notification(ctx)?))
-        }
+        "registersuspendresumenotification" => Ok(Some(
+            stubs::handle_register_suspend_resume_notification(ctx)?,
+        )),
         "removeclipboardformatlistener" => {
             Ok(Some(stubs::handle_remove_clipboard_format_listener(ctx)?))
         }
