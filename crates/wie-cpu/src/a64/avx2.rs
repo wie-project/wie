@@ -1,5 +1,7 @@
-//! The AVX2 and AVX forms DOOM Retro's libraries use that have no legacy
-//! twin: variable shifts and blends picked by a fourth register.
+//! The AVX2 and AVX forms no legacy twin covers as it stands: variable shifts
+//! and blends picked by a fourth register, the widenings (`vpmov*`, whose two
+//! destination lanes come from one narrower source) and the 128-bit lane
+//! permutes (`vperm2i128`/`vperm2f128`).
 //!
 //! The memory operand is loaded before anything is written, so a fault leaves
 //! the instruction undone.
@@ -8,7 +10,7 @@ use iced_x86::{Instruction, Mnemonic, OpKind};
 
 use super::asm::{self, Size};
 use super::translate::{AUX, Emitter, TranslateError, unsupported};
-use super::vex::{HI_DST, WORK};
+use super::vex::{HI_DST, HI_SRC, WORK};
 
 /// Further scratch registers.
 const S0: u32 = 16;
@@ -16,6 +18,16 @@ const S1: u32 = 17;
 const S2: u32 = 18;
 /// Scratch GPR holding the memory operand's effective address (as in `general.rs`).
 const PTR: u32 = 29;
+
+/// `ushll v0.8h, v0.8b, #0`: widen each element of the *low* half of `rn` to
+/// twice its width, filling a whole vector. The `immh` bit moves up one place
+/// per element width (b→h, h→s, s→d), bit 30 makes it `ushll2` (the upper half
+/// of the source instead), and clearing bit 29 makes it `sshll`/`sshll2`.
+const WIDEN: u32 = 0x2F00_A400;
+/// `immh` for a byte-wide source, doubling per step: 1, 2 and 4.
+const WIDEN_WIDTH: u32 = 1 << 19;
+const WIDEN_UPPER: u32 = 1 << 30;
+const WIDEN_SIGNED: u32 = 1 << 29;
 
 const AND: u32 = 0x4E20_1C00;
 const BSL: u32 = 0x6E60_1C00;
@@ -32,6 +44,35 @@ fn three(base: u32, rd: u32, rn: u32, rm: u32) -> u32 {
 
 fn two(base: u32, rd: u32, rn: u32) -> u32 {
     base | (rn << 5) | rd
+}
+
+/// `ushll`/`ushll2`/`sshll`/`sshll2` from a source `from_log2` bytes wide to
+/// twice that, on the low or the upper half of `rn`.
+fn widen(from_log2: u32, upper: bool, signed: bool) -> u32 {
+    let word = WIDEN | (WIDEN_WIDTH << from_log2);
+    let word = if upper { word | WIDEN_UPPER } else { word };
+    if signed { word & !WIDEN_SIGNED } else { word }
+}
+
+/// The `vpmovzx*`/`vpmovsx*` element widths in log2 bytes — the one it reads
+/// and the one it writes — and whether it sign-extends.
+fn pmov_widths(mnemonic: Mnemonic) -> Option<(u32, u32, bool)> {
+    use Mnemonic as M;
+    Some(match mnemonic {
+        M::Vpmovzxbw => (0, 1, false),
+        M::Vpmovsxbw => (0, 1, true),
+        M::Vpmovzxbd => (0, 2, false),
+        M::Vpmovsxbd => (0, 2, true),
+        M::Vpmovzxbq => (0, 3, false),
+        M::Vpmovsxbq => (0, 3, true),
+        M::Vpmovzxwd => (1, 2, false),
+        M::Vpmovsxwd => (1, 2, true),
+        M::Vpmovzxwq => (1, 3, false),
+        M::Vpmovsxwq => (1, 3, true),
+        M::Vpmovzxdq => (2, 3, false),
+        M::Vpmovsxdq => (2, 3, true),
+        _ => return None,
+    })
 }
 
 fn vector_register(instr: &Instruction, operand: u32) -> Result<u32, TranslateError> {
@@ -99,8 +140,109 @@ impl Emitter {
             }
             M::Vblendvps | M::Vblendvpd | M::Vpblendvb => self.blend_by_register(instr, wide),
             M::Vpmaskmovd | M::Vpmaskmovq => self.masked_load(instr, wide),
+            M::Vperm2i128 | M::Vperm2f128 => self.permute_lanes(instr),
+            M::Vpmovzxbw
+            | M::Vpmovsxbw
+            | M::Vpmovzxbd
+            | M::Vpmovsxbd
+            | M::Vpmovzxbq
+            | M::Vpmovsxbq
+            | M::Vpmovzxwd
+            | M::Vpmovsxwd
+            | M::Vpmovzxwq
+            | M::Vpmovsxwq
+            | M::Vpmovzxdq
+            | M::Vpmovsxdq => self.widen_elements(instr, wide),
             _ => Err(unsupported(instr)),
         }
+    }
+
+    /// `vpmovzx*`/`vpmovsx*`: widen the elements of the source into the
+    /// destination's lanes.
+    ///
+    /// The source is *narrower* than the destination, so a 256-bit form takes
+    /// both of its lanes from the source's low 128 bits — the opposite of what
+    /// [`super::vex::per_lane`] assumes, which is why the twin pass cannot do
+    /// this one. Each widening step halves the elements available, so the first
+    /// `steps - 1` of them serve both lanes out of one scratch register and only
+    /// the last is done twice, once per half of it.
+    fn widen_elements(&mut self, instr: &Instruction, wide: bool) -> Result<(), TranslateError> {
+        let (from_log2, to_log2, signed) =
+            pmov_widths(instr.mnemonic()).ok_or_else(|| unsupported(instr))?;
+        let dest = vector_register(instr, 0)?;
+        // The operand is one register or 2, 4, 8 or 16 bytes of memory: the read
+        // is exactly that wide, so a fault on it leaves the destination alone.
+        let elements = (if wide { 256 } else { 128 }) >> (to_log2 + 3);
+        let bytes = elements << from_log2;
+        let source = if instr.op1_kind() == OpKind::Memory {
+            self.vector_access(instr, bytes, true, S1)?;
+            S1
+        } else {
+            vector_register(instr, 1)?
+        };
+        let mut shared = source;
+        for step in 0..to_log2 - from_log2 - 1 {
+            self.op(two(widen(from_log2 + step, false, signed), S0, shared));
+            shared = S0;
+        }
+        // The last step gives the low lane from the low half of `shared` and,
+        // in a 256-bit form, the high lane from its upper half.
+        self.op(two(widen(to_log2 - 1, false, signed), WORK, shared));
+        if wide {
+            self.op(two(widen(to_log2 - 1, true, signed), HI_DST, shared));
+        }
+        self.commit(dest, WORK, wide.then_some(HI_DST));
+        Ok(())
+    }
+
+    /// `vperm2i128` and `vperm2f128`: the destination's two lanes are two
+    /// 128-bit halves of the two sources, picked by `imm8` — bits 1:0 and 5:4
+    /// select (0 and 1 from the first source, 2 and 3 from the second), and bits
+    /// 3 and 7 zero the lane instead. The two only differ in what the lanes are
+    /// taken to hold, which no 128-bit move cares about.
+    fn permute_lanes(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+        if instr.op_count() < 4 || instr.op1_kind() != OpKind::Register {
+            return Err(unsupported(instr));
+        }
+        let dest = vector_register(instr, 0)?;
+        let first = vector_register(instr, 1)?;
+        // Both halves of a memory operand are read before anything is written:
+        // hardware reads the whole 32 bytes whatever `imm8` selects.
+        let (second_low, second_high) = if instr.op2_kind() == OpKind::Memory {
+            let mut upper = *instr;
+            super::vex::next_sixteen(&mut upper);
+            self.vector_access(instr, 16, true, S0)?;
+            self.vector_access(&upper, 16, true, S1)?;
+            (S0, S1)
+        } else {
+            let second = vector_register(instr, 2)?;
+            self.ymm_page();
+            self.ymm_slot(true, S2, second);
+            (second, S2)
+        };
+        self.ymm_page();
+        self.ymm_slot(true, HI_SRC, first);
+        let imm = instr.immediate8();
+        let pick = |selector: u8| match selector {
+            0 => first,
+            1 => HI_SRC,
+            2 => second_low,
+            _ => second_high,
+        };
+        // The high lane first: its result waits in `HI_DST` while the low one is
+        // built, which is what makes `dest == first` (or the second source) safe.
+        if imm & 0x80 != 0 {
+            self.op(asm::vector_movi(HI_DST, 0));
+        } else {
+            self.op(asm::vector_mov(HI_DST, pick((imm >> 4) & 3)));
+        }
+        if imm & 0x08 != 0 {
+            self.op(asm::vector_movi(WORK, 0));
+        } else {
+            self.op(asm::vector_mov(WORK, pick(imm & 3)));
+        }
+        self.commit(dest, WORK, Some(HI_DST));
+        Ok(())
     }
 
     fn variable_shift(&mut self, instr: &Instruction, wide: bool) -> Result<(), TranslateError> {
