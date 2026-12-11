@@ -1271,16 +1271,17 @@ mod tests {
     fn pop_to_memory_is_translated() {
         let code = unit(&[0x8f, 0x84, 0x24, 0xa0, 0x00, 0x00, 0x00, 0xc3]);
         assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
-        // The pop itself is the post-indexed stack load, and the store follows
-        // it, which is what makes the address the popped one.
-        assert!(code.contains(&asm::mem_post(Size::X, true, VALUE, RSP, 8)));
-        let pop = code
-            .iter()
-            .position(|w| *w == asm::mem_post(Size::X, true, VALUE, RSP, 8));
-        let store = code
-            .iter()
-            .position(|w| *w == asm::mem_scaled(Size::X, false, VALUE, RSP, 20));
-        assert!(matches!((pop, store), (Some(pop), Some(store)) if pop < store));
+        // Load, store at the popped `rsp` (0xa0 + 8), and only then move `rsp`:
+        // a faulting store is replayed from the load, so `rsp` must still be
+        // where the instruction found it.
+        let at = |w: u32| code.iter().position(|c| *c == w);
+        let load = at(asm::mem_unscaled(Size::X, true, VALUE, RSP, 0));
+        let store = at(asm::mem_scaled(Size::X, false, VALUE, RSP, 21));
+        let bump = at(asm::add_sub_imm(true, false, false, RSP, RSP, 8));
+        assert!(
+            matches!((load, store, bump), (Some(l), Some(s), Some(b)) if l < s && s < b),
+            "{load:?} {store:?} {bump:?}"
+        );
     }
 
     /// A 16-bit `pop` has no lowering yet, so it still takes the interpreter:

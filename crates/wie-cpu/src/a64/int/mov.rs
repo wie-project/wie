@@ -317,15 +317,21 @@ impl Emitter {
                 }
                 _ => return Err(unsupported(instr)),
             },
-            // `pop qword [mem]` (`8f /0`). The value leaves the stack first: x86
-            // computes a destination addressed off `rsp` *after* the pop, so
-            // `pop [rsp+0xa0]` writes to `old_rsp + 8 + 0xa0`. Reading the
-            // stack before forming the address is what keeps the two in step.
+            // `pop qword [mem]` (`8f /0`). x86 computes a destination addressed
+            // off `rsp` *after* the pop, so `pop [rsp+0xa0]` writes to
+            // `old_rsp + 8 + 0xa0`. `rsp` itself moves only once the store has
+            // committed: a store that faults (a code page, a demand fault) is
+            // replayed from the start of the instruction, and an `rsp` already
+            // advanced would pop twice.
             OpKind::Memory if access_size(instr)? == Size::X => {
-                let a = address(instr)?;
+                let mut a = address(instr)?;
+                if a.base == Some(RSP) {
+                    a.disp += 8;
+                }
                 self.guard(Some(RSP), 8, true);
-                self.op(asm::mem_post(Size::X, true, VALUE, RSP, 8));
+                self.op(asm::mem_unscaled(Size::X, true, VALUE, RSP, 0));
                 self.access(&a, Size::X, false, VALUE);
+                self.op(asm::add_sub_imm(true, false, false, RSP, RSP, 8));
             }
             _ => return Err(unsupported(instr)),
         }
