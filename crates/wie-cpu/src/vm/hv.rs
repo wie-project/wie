@@ -174,6 +174,16 @@ struct ExitInfo {
 const EXIT_REASON_EXCEPTION: u32 = 1;
 /// The vtimer armed by [`Vm::arm_slice`] became pending; the exit masks it.
 const EXIT_REASON_VTIMER: u32 = 2;
+/// An empty [`VmShared`] vCPU slot; see its `vcpus` field.
+const NO_VCPU: u64 = u64::MAX;
+/// A [`VmShared`] `running` word for a vCPU outside a guest run.
+const NOT_RUNNING: u64 = u64::MAX;
+/// How long [`Vm::shoot_down_peers`] waits for peers before it gives up, and
+/// how often it kicks the ones it is still waiting for. Long, because giving up
+/// is a correctness hole, not a slowdown: a kicked peer answers as soon as its
+/// host thread is scheduled, which a loaded host can delay by many slices.
+const SHOOT_DOWN_WAIT: Duration = Duration::from_secs(1);
+const SHOOT_DOWN_REKICK: Duration = Duration::from_micros(200);
 /// A peer thread called `hv_vcpus_exit` on this vCPU: it stopped at an
 /// instruction boundary, mid-unit, so its owner can apply the invalidation the
 /// kick is about ([`Vm::kick_peers`]).
@@ -570,12 +580,26 @@ pub struct VmShared {
     /// and nothing else can make that thread notice a peer's invalidation
     /// before the end of the run it is in. A kick stays inside the session: a
     /// child guest's code never translates into its parent's caches.
+    ///
+    /// [`NO_VCPU`] marks an empty slot, not 0: the framework numbers vCPUs from
+    /// 0, so the first one created — the main guest thread's — is handle 0, and
+    /// a 0 sentinel left it the one vCPU no peer's code drop ever kicked.
     vcpus: [AtomicU64; SLOTS as usize],
     /// Bumped whenever a stage-1 descriptor changes. The TLB is per-vCPU and
     /// only its own thread may flush it, so the vCPU that moved a page cannot
     /// shoot down its peers: each of them compares this against what it last
     /// flushed and does its own flush at its next resume.
     stage1: AtomicU64,
+    /// Slot `n`'s vCPU, while it runs guest code: the `stage1` generation its
+    /// TLB was last flushed for. [`NOT_RUNNING`] outside a run — such a vCPU
+    /// flushes at its next [`Vm::resume`] before running anything, so only
+    /// the running ones hold a stale entry a shoot-down has to wait out.
+    running: [AtomicU64; SLOTS as usize],
+    /// Slot `n`'s vCPU, while it runs guest code: the code generation it had
+    /// caught up with when it entered the run, or `u64::MAX` for a stub run,
+    /// which executes no guest code. Read beside `running` by
+    /// [`Vm::wait_code_drop`].
+    code_entered: [AtomicU64; SLOTS as usize],
     /// Bumped whenever a vCPU drops the translations of a guest address range.
     ///
     /// Translated code is per-vCPU and only its own thread may touch it, so a
@@ -675,8 +699,10 @@ impl VmShared {
             mapped: Mutex::new(Vec::new()),
             mirror: Mutex::new(Mirror::new()),
             slots: AtomicU64::new(0),
-            vcpus: std::array::from_fn(|_| AtomicU64::new(0)),
+            vcpus: std::array::from_fn(|_| AtomicU64::new(NO_VCPU)),
             stage1: AtomicU64::new(0),
+            running: std::array::from_fn(|_| AtomicU64::new(NOT_RUNNING)),
+            code_entered: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             code: AtomicU64::new(0),
             drops: Mutex::new(Vec::new()),
         })
@@ -717,7 +743,9 @@ impl VmShared {
             log.push((generation, drop));
             let stale = log.len().saturating_sub(CODE_DROP_LOG);
             log.drain(..stale);
-            self.code.fetch_add(1, Ordering::Release);
+            // SeqCst: the store half of the pair `Vm::resume` loads after it
+            // publishes `running` ([`Vm::wait_code_drop`]).
+            self.code.fetch_add(1, Ordering::SeqCst);
             generation
         };
         // A peer inside one run of translated code would otherwise keep running
@@ -764,7 +792,7 @@ impl VmShared {
                 continue;
             }
             let handle = handle.load(Ordering::Acquire);
-            if handle != 0 {
+            if handle != NO_VCPU {
                 handles[count] = handle;
                 count += 1;
             }
@@ -882,6 +910,28 @@ pub struct Vm {
     /// `CNTV_CVAL`/`CNTV_CTL` and unmasking on every short WinAPI leg; cleared
     /// when `EXIT_REASON_VTIMER` fires (which auto-masks the timer).
     slice_armed: bool,
+    /// A slice expired inside a stub run, which absorbed it. Reported by the
+    /// next [`Vm::resume`] of guest code: the timer stays masked until the
+    /// runtime's next leg re-arms it, and a guest thread spinning without an
+    /// API call has no next leg — dropping the expiry left it in the guest for
+    /// good, past `ExitProcess` and every termination check.
+    slice_pending: bool,
+    /// A peer's kick landed in a stub run, which restarts on it instead of
+    /// reporting it. Reported by the next [`Vm::resume`] of guest code: the
+    /// flush stub `resume` runs when stage 1 moved is exactly where a code
+    /// drop's kick arrives (the store fault that published the drop moved
+    /// stage 1 first), and absorbing it there let the vCPU run on into the
+    /// translation the drop named.
+    kick_pending: bool,
+    /// Set by [`Vm::enter_stub`]: the next [`Vm::resume`] runs a stub, not
+    /// guest code, and reports no pending kick or slice into it.
+    stub_run: bool,
+    /// The code generation the engine's translations are up to date with
+    /// ([`Vm::set_code_seen`]). A guest run never starts behind it.
+    code_seen: u64,
+    /// The last [`Exit::Kicked`] came from [`Vm::resume`] itself, before any
+    /// guest code ran ([`Vm::take_unentered_kick`]).
+    unentered_kick: bool,
     /// `CNTVCT_EL0`'s origin on this vCPU (`CNTVCT = mach_absolute_time -
     /// vtimer_offset`), so a slice deadline can be armed from the host clock.
     vtimer_offset: u64,
@@ -971,6 +1021,11 @@ impl Vm {
             stage1_seen: shared.stage1.load(Ordering::Acquire),
             slice_reports: false,
             slice_armed: false,
+            slice_pending: false,
+            kick_pending: false,
+            stub_run: false,
+            code_seen: shared.code.load(Ordering::Acquire),
+            unentered_kick: false,
             vtimer_offset: 0,
             cost: Cost::default(),
             timed: false,
@@ -1005,7 +1060,7 @@ impl Vm {
             tracing::warn!(
                 code = %format!("{created:#x}"),
                 budget = %vcpu_budget(),
-                session_vcpus = self.shared.vcpus.iter().filter(|h| h.load(Ordering::Acquire) != 0).count(),
+                session_vcpus = self.shared.vcpus.iter().filter(|h| h.load(Ordering::Acquire) != NO_VCPU).count(),
                 "the framework refused a vCPU for this guest thread"
             );
             return Err(format!(
@@ -1634,7 +1689,90 @@ impl Vm {
     /// what a change made by a peer thread looks like from here. Every vCPU,
     /// this one included, then flushes at its next [`Vm::resume`].
     pub fn publish_stage1(&self) {
-        self.shared.stage1.fetch_add(1, Ordering::AcqRel);
+        // SeqCst: one side of the store-then-load pair with `resume`'s
+        // `running` publication ([`Vm::shoot_down_peers`]).
+        self.shared.stage1.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Wait until no peer vCPU can still use a TLB entry from before this
+    /// vCPU's last [`Vm::invalidate_stage1`].
+    ///
+    /// A peer flushes only at its own next [`Vm::resume`], so one that stays
+    /// inside guest code keeps a page writable after it was made read-only —
+    /// which for a page just protected so its bytes can be translated means a
+    /// store lands after the read without faulting, and the translation is
+    /// stale with nothing left to drop it. Each peer is kicked and waited for
+    /// until it is out of the guest or re-entered with the new generation.
+    ///
+    /// Bounded: a peer that does not answer within [`SHOOT_DOWN_WAIT`] is left
+    /// to flush at its next exit — what every stage-1 change outside this path
+    /// settles for — with a warning, because that reopens the race.
+    pub fn shoot_down_peers(&self) {
+        let generation = self.stage1_seen;
+        self.wait_for_peers("stage-1 shoot-down", |slot| {
+            // SeqCst: the load half of the pair `publish_stage1` stores.
+            let at = self.running_word(slot);
+            at != NOT_RUNNING && at < generation
+        });
+    }
+
+    /// Wait until no peer vCPU can still run a translation the code drop
+    /// `generation` named.
+    ///
+    /// A drop's kick is asynchronous, and the writer that published it goes on
+    /// running: a JIT that patches code and then publishes "ready" through
+    /// ordinary memory lets a peer still inside the guest read the flag and
+    /// enter its stale translation of the address before the kick lands. So
+    /// the publisher waits, as for [`Vm::shoot_down_peers`], until each peer is
+    /// out of the guest or has entered it again having applied the drop.
+    /// Bounded by [`SHOOT_DOWN_WAIT`] the same way.
+    pub fn wait_code_drop(&self, generation: u64) {
+        self.wait_for_peers("code drop", |slot| {
+            self.running_word(slot) != NOT_RUNNING
+                && self
+                    .shared
+                    .code_entered
+                    .get(slot)
+                    .is_some_and(|entered| entered.load(Ordering::SeqCst) < generation)
+        });
+    }
+
+    fn running_word(&self, slot: usize) -> u64 {
+        self.shared
+            .running
+            .get(slot)
+            .map_or(NOT_RUNNING, |running| running.load(Ordering::SeqCst))
+    }
+
+    /// Kick and wait out every other live slot `pending` holds for, re-kicking
+    /// every [`SHOOT_DOWN_REKICK`] and giving up after [`SHOOT_DOWN_WAIT`].
+    fn wait_for_peers(&self, what: &str, pending: impl Fn(usize) -> bool) {
+        let others = !(1_u64 << self.slot);
+        let waiting = || {
+            let live = self.shared.slots.load(Ordering::Acquire) & others;
+            (0..SLOTS as usize)
+                .filter(|&slot| live & (1 << slot) != 0 && pending(slot))
+                .fold(0_u64, |mask, slot| mask | (1 << slot))
+        };
+        let begun = Instant::now();
+        let mut kicked_at: Option<Instant> = None;
+        loop {
+            let mask = waiting();
+            if mask == 0 {
+                return;
+            }
+            let now = Instant::now();
+            if now.duration_since(begun) >= SHOOT_DOWN_WAIT {
+                tracing::warn!(mask = %format!("{mask:#x}"), "vm: {what} timed out");
+                return;
+            }
+            if kicked_at.is_none_or(|at| now.duration_since(at) >= SHOOT_DOWN_REKICK) {
+                self.shared.kick_slots(mask);
+                kicked_at = Some(now);
+            }
+            // The peer needs a core to take the kick on.
+            std::thread::yield_now();
+        }
     }
 
     /// Stop every other vCPU of the machine at its next instruction boundary,
@@ -1717,8 +1855,12 @@ impl Vm {
                 Exit::Call(TLBI_HVC, _) => break Ok(()),
                 // A peer's invalidation landed on this vCPU between the stub's
                 // entry and its trap: the flush did not run, so run it again
-                // rather than leave the TLB holding what the caller changed.
-                Exit::Kicked => continue,
+                // rather than leave the TLB holding what the caller changed —
+                // and keep the kick for the guest run that follows.
+                Exit::Kicked => {
+                    self.kick_pending = true;
+                    continue;
+                }
                 Exit::Call(code, _) => break Err(format!("TLB flush: unexpected exit {code}")),
                 Exit::Fault { syndrome, pc, far } => {
                     break Err(format!(
@@ -1891,7 +2033,10 @@ impl Vm {
             self.enter_stub(at)?;
             match self.resume()? {
                 Exit::Call(code, _) if code == expect => return Ok(true),
-                Exit::Kicked => continue,
+                Exit::Kicked => {
+                    self.kick_pending = true;
+                    continue;
+                }
                 _ => return Ok(false),
             }
         }
@@ -1909,6 +2054,7 @@ impl Vm {
     /// restores it after the stub's `resume`.
     fn enter_stub(&mut self, at: u64) -> Result<(), String> {
         self.slice_reports = false;
+        self.stub_run = true;
         let nzcv = self.get(REG_CPSR)? & 0xF000_0000;
         self.set(REG_CPSR, 0x3c5 | (1 << 12) | nzcv)?;
         self.set(REG_PC, UPPER + at)
@@ -2108,16 +2254,94 @@ impl Vm {
     /// Run until the next exit. After [`Exit::Call`] the next `resume`
     /// continues behind the `hvc`.
     pub fn resume(&mut self) -> Result<Exit, String> {
-        // A peer thread moved a page since our last flush. One relaxed load per
-        // exit buys the shootdown; the alternative is a stale writable
-        // translation outliving a `VirtualProtect` by an unbounded time.
-        let stage1 = self.shared.stage1.load(Ordering::Acquire);
-        if stage1 != self.stage1_seen {
-            // Record first: the flush resumes this vCPU, and a resume that had
-            // not recorded the generation yet would flush forever.
-            self.stage1_seen = stage1;
-            self.flush_tlb_here()?;
+        let stub = std::mem::take(&mut self.stub_run);
+        self.unentered_kick = false;
+        if self.slice_reports && self.slice_pending {
+            // Nothing has run yet, so the slice ends at the instruction the
+            // caller was about to enter — a cut like any other.
+            self.slice_pending = false;
+            return Ok(Exit::Slice);
         }
+        // A peer thread moved a page since our last flush. One load per exit
+        // buys the shootdown; the alternative is a stale writable translation
+        // outliving a `VirtualProtect` by an unbounded time.
+        loop {
+            let stage1 = self.shared.stage1.load(Ordering::SeqCst);
+            if stage1 != self.stage1_seen {
+                // Record first: the flush resumes this vCPU, and a resume that
+                // had not recorded the generation yet would flush forever.
+                self.stage1_seen = stage1;
+                self.flush_tlb_here()?;
+                continue;
+            }
+            // Say what this run's TLB holds, then check nothing moved since:
+            // with `shoot_down_peers` bumping `stage1` before it reads this
+            // word, one of the two always sees the other (both SeqCst).
+            self.set_running(stage1);
+            if self.shared.stage1.load(Ordering::SeqCst) == stage1 {
+                break;
+            }
+        }
+        if stub {
+            self.set_code_entered(u64::MAX);
+        } else {
+            // A drop published after the engine's last catch-up: report it as
+            // the kick it came with, before any guest code runs. Loaded after
+            // `running` is published, so a peer waiting on the drop either sees
+            // this run or this load sees the drop (both SeqCst).
+            let code = self.shared.code.load(Ordering::SeqCst);
+            self.set_code_entered(code);
+            if code != self.code_seen {
+                self.set_running(NOT_RUNNING);
+                self.unentered_kick = true;
+                return Ok(Exit::Kicked);
+            }
+        }
+        if !stub && self.kick_pending {
+            // Nothing has run yet: the caller applies the drop and resumes
+            // here, as for a kick that stopped the guest at this instruction.
+            self.set_running(NOT_RUNNING);
+            self.kick_pending = false;
+            return Ok(Exit::Kicked);
+        }
+        let ran = self.run_vcpu();
+        self.set_running(NOT_RUNNING);
+        let (syndrome, kicked) = ran?;
+        let Some(syndrome) = syndrome else {
+            return Ok(if kicked { Exit::Kicked } else { Exit::Slice });
+        };
+        self.decode_exit(syndrome)
+    }
+
+    fn set_code_entered(&self, value: u64) {
+        if let Some(entered) = self.shared.code_entered.get(self.slot as usize) {
+            entered.store(value, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the last [`Exit::Kicked`] stopped the run before it started.
+    pub fn take_unentered_kick(&mut self) -> bool {
+        std::mem::take(&mut self.unentered_kick)
+    }
+
+    /// Record the code generation the engine has applied every drop up to,
+    /// which [`Vm::resume`] holds each guest run to.
+    pub fn set_code_seen(&mut self, generation: u64) {
+        self.code_seen = generation;
+    }
+
+    /// Publish this vCPU's [`VmShared`] `running` word. SeqCst on every
+    /// store, entering or leaving: entering is the store half of the pair
+    /// [`Vm::shoot_down_peers`] relies on, and a slot is checked at bring-up.
+    fn set_running(&self, value: u64) {
+        if let Some(running) = self.shared.running.get(self.slot as usize) {
+            running.store(value, Ordering::SeqCst);
+        }
+    }
+
+    /// `hv_vcpu_run` until an exit [`Vm::resume`] reports: the `hvc`/fault
+    /// syndrome, or `None` for a slice or a kick (the flag says which).
+    fn run_vcpu(&mut self) -> Result<(Option<u64>, bool), String> {
         let begun = self.timed.then(std::time::Instant::now);
         let mut kicked = false;
         let syndrome = loop {
@@ -2134,6 +2358,7 @@ impl Vm {
                 if self.slice_reports {
                     break None;
                 }
+                self.slice_pending = true;
                 continue;
             }
             if info.reason == EXIT_REASON_CANCELED {
@@ -2159,9 +2384,11 @@ impl Vm {
         if let Some(begun) = begun {
             self.cost.run_ns += u64::try_from(begun.elapsed().as_nanos()).unwrap_or(0);
         }
-        let Some(syndrome) = syndrome else {
-            return Ok(if kicked { Exit::Kicked } else { Exit::Slice });
-        };
+        Ok((syndrome, kicked))
+    }
+
+    /// What an exception exit with `syndrome` means to [`Vm::resume`]'s caller.
+    fn decode_exit(&mut self, syndrome: u64) -> Result<Exit, String> {
         if syndrome == FAULT_HVC {
             let esr = self.sys(ESR_EL1)?;
             // At EL0 the guest's exit is an `svc`, relayed through the vector
@@ -2271,7 +2498,7 @@ impl Drop for Vm {
         }
         VCPU_FREED_CV.notify_all();
         if let Some(handle) = self.shared.vcpus.get(self.slot as usize) {
-            handle.store(0, Ordering::Release);
+            handle.store(NO_VCPU, Ordering::Release);
         }
         release_slot(&self.shared.slots, self.slot);
     }

@@ -212,9 +212,14 @@ impl Mirror {
     /// which is what makes this affordable on a path that runs at every
     /// translation.
     ///
+    /// Returns whether a mapped page lost its write permission: only this
+    /// vCPU's TLB has been flushed then, and a peer running guest code may
+    /// still store through its own cached writable entry
+    /// ([`Vm::shoot_down_peers`]).
+    ///
     /// # Errors
     /// Flushing the TLB of a page whose write permission was just removed.
-    pub fn mark_code(&mut self, vm: &mut Vm, va: u64, len: u64) -> Result<(), String> {
+    pub fn mark_code(&mut self, vm: &mut Vm, va: u64, len: u64) -> Result<bool, String> {
         let (first, end) = pages_of(va, len);
         let mut changed = false;
         for at in (first..end).step_by(PAGE as usize) {
@@ -234,7 +239,31 @@ impl Mirror {
         if changed {
             vm.invalidate_stage1()?;
         }
-        Ok(())
+        Ok(changed)
+    }
+
+    /// Undo a [`Self::mark_code`] a peer made of `page` while this vCPU was
+    /// storing to it from the host, outside stage 1.
+    ///
+    /// A store that faulted with [`Fault::CodeWritten`] and is then run by the
+    /// interpreter writes the page directly, so it never meets a protection
+    /// the page regained between the fault and the write — and a peer that
+    /// re-marked the page in that window has translated the bytes from before
+    /// the store. Returns whether that happened, in which case the page is
+    /// writable again and the caller drops its translations a second time.
+    ///
+    /// # Errors
+    /// Flushing the TLB of the page whose write permission came back.
+    pub fn reclaim_code(&mut self, vm: &mut Vm, page: u64) -> Result<bool, String> {
+        if !self.code_pages.remove(&page) {
+            return Ok(false);
+        }
+        if let Some(entry) = self.pages.get_mut(&page) {
+            entry.read_only = false;
+            vm.set_page_pa(page, Some(entry.pa), false);
+        }
+        vm.invalidate_stage1()?;
+        Ok(true)
     }
 
     /// Handle a data abort at `va`. What stage 1 makes of it, which is
