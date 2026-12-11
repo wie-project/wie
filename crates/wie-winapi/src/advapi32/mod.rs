@@ -555,7 +555,10 @@ pub fn handle_istextunicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     return_bool(engine, flags != 0)
 }
 
-const FAKE_PROCESS_TOKEN: u64 = 0x0000_0000_7000_0001;
+/// The one fake process token handle: every token the guest can hold — from
+/// `OpenProcessToken`, `CreateRestrictedToken` or `DuplicateTokenEx` — is this
+/// value, so the token APIs cannot disagree about which token they were given.
+pub(crate) const FAKE_PROCESS_TOKEN: u64 = 0x0000_0000_7000_0001;
 
 /// `sizeof(TOKEN_MANDATORY_LABEL)`: an 8-byte `Label.Sid` and the 4-byte
 /// `Label.Attributes`, padded to the pointer alignment.
@@ -666,6 +669,12 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     const TOKEN_OWNER_INFORMATION: u32 = 4;
     /// `TokenPrimaryGroup`.
     const TOKEN_PRIMARY_GROUP_INFORMATION: u32 = 5;
+    /// `TokenDefaultDacl`.
+    const TOKEN_DEFAULT_DACL_INFORMATION: u32 = 6;
+    /// The `PACL` a `TOKEN_DEFAULT_DACL` starts with, on x64.
+    const DACL_POINTER: u32 = 8;
+    /// An empty ACL: revision 2, no ACEs. `ACL` is an 8-byte header on x64.
+    const EMPTY_ACL: [u8; 8] = [2, 0, 8, 0, 0, 0, 0, 0];
     /// `TOKEN_GROUPS` header: `GroupCount` padded to the 8-byte array.
     const GROUPS_HEADER: usize = 8;
     /// One `SID_AND_ATTRIBUTES` entry on x64.
@@ -703,6 +712,8 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         Statistics,
         /// `TOKEN_MANDATORY_LABEL` plus the label SID right behind it.
         MandatoryLabel,
+        /// `TOKEN_DEFAULT_DACL` plus the ACL right behind it.
+        DefaultDacl,
         /// `TOKEN_USER` (`SID_AND_ATTRIBUTES`) plus the user SID right behind it.
         /// `TOKEN_OWNER` / `TOKEN_PRIMARY_GROUP` share the shape: a SID pointer
         /// first, the SID in the same buffer.
@@ -744,6 +755,14 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         TOKEN_OWNER_INFORMATION | TOKEN_PRIMARY_GROUP_INFORMATION => (
             MANDATORY_LABEL_SIZE.saturating_add(u32::try_from(DEFAULT_USER_SID.len()).unwrap_or(0)),
             Payload::User,
+        ),
+        // `TOKEN_DEFAULT_DACL`: the `DefaultDacl` pointer, then the ACL it
+        // names, in the same buffer. The DACL is empty because every object a
+        // guest creates here gets `WIE`'s own security descriptor, and a caller
+        // that wants entries (`SetTokenInformation`) rebuilds the ACL itself.
+        TOKEN_DEFAULT_DACL_INFORMATION => (
+            DACL_POINTER.saturating_add(u32::try_from(EMPTY_ACL.len()).unwrap_or(0)),
+            Payload::DefaultDacl,
         ),
         TOKEN_GROUPS_INFORMATION => (
             groups_payload_size(&TOKEN_GROUP_SIDS),
@@ -817,6 +836,15 @@ fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
             payload[0..8].copy_from_slice(&sid_va.to_le_bytes());
             payload[8..12].copy_from_slice(&MANDATORY_LABEL_ATTRIBUTES.to_le_bytes());
             payload[sid_offset..sid_end].copy_from_slice(&MEDIUM_MANDATORY_SID);
+        }
+        Payload::DefaultDacl => {
+            let acl_va = info_va
+                .checked_add(u64::from(DACL_POINTER))
+                .context("token default DACL VA overflow")?;
+            let acl_offset = usize::try_from(DACL_POINTER).unwrap_or(0);
+            let acl_end = acl_offset.saturating_add(EMPTY_ACL.len());
+            payload[0..8].copy_from_slice(&acl_va.to_le_bytes());
+            payload[acl_offset..acl_end].copy_from_slice(&EMPTY_ACL);
         }
         Payload::User => {
             let sid_va = info_va
