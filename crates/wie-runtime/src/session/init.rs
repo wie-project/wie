@@ -706,6 +706,29 @@ impl super::RuntimeSession {
             )
             .context("failed to map fake API memory")?;
 
+        // `KUSER_SHARED_DATA`, the read-only page Windows maps at the same
+        // address in every process. `ntdll`'s service stubs test
+        // `SystemCall` (`0x7ffe0308`) to choose between `syscall` and the
+        // `int 2eh` fallback, and WIE answers the `syscall`: the page is mapped
+        // zeroed, so that byte reads 0. Guests also read the clock and the
+        // processor features from here; zero is the honest value for an
+        // emulator whose guest clock is fixed.
+        engine
+            .mem_map(
+                wie_cpu::guest_layout::KUSER_SHARED_DATA_BASE,
+                wie_cpu::guest_layout::KUSER_SHARED_DATA_SIZE,
+                wie_cpu::RwxPerms::READ,
+            )
+            .context("failed to map KUSER_SHARED_DATA")?;
+        engine.register_region(wie_cpu::GuestRegion::new(
+            "kuser_shared_data",
+            wie_cpu::RegionKind::Other,
+            wie_cpu::guest_layout::KUSER_SHARED_DATA_BASE,
+            wie_cpu::guest_layout::KUSER_SHARED_DATA_SIZE,
+            wie_cpu::RwxPerms::READ,
+        ));
+        t_phase = phase("kuser-shared-data", t_phase);
+
         let fake_api_size_u64 =
             u64::try_from(layout.fake_api.size).context("fake API size does not fit u64")?;
         let fake_api_end = layout

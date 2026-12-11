@@ -1367,9 +1367,78 @@ impl<'a> QuantumCore<'a> {
         }
     }
 
-    /// Hook-hit processing: delegate-owned hooks (DllMain), the guest-callback
-    /// trampoline, the shared SEH continuation, resolution, and dispatch.
+    /// Hook-hit processing: the guest `syscall` slot, delegate-owned hooks
+    /// (DllMain), the guest-callback trampoline, the shared SEH continuation,
+    /// resolution, and dispatch.
     fn handle_hook<H: QuantumHooks>(
+        &mut self,
+        hooks: &mut H,
+        guard: OrderedState<'_>,
+        address: u64,
+        api_index: usize,
+    ) -> Result<Step> {
+        // A guest `syscall` stops on a per-SSN slot; the export behind it is the
+        // one its stub belongs to, so the stop continues as that export's own
+        // fake VA.
+        if let Some(ssn) = wie_cpu::syscall::syscall_slot_ssn(address) {
+            return self.handle_syscall(hooks, guard, ssn, api_index);
+        }
+        self.dispatch_hook(hooks, guard, address, api_index)
+    }
+
+    /// A guest `syscall`, answered by the handler of the export its SSN names.
+    ///
+    /// The Win64 syscall ABI puts the first argument in `r10` where the Win64
+    /// *call* ABI puts it in `rcx` — an `ntdll` stub copies one to the other, a
+    /// hand-written `syscall` need not — so the argument is moved back before
+    /// dispatch, and every handler below reads it the same way it always has.
+    ///
+    /// `rsp` needs no help: at the `syscall` of a service stub it points at the
+    /// stub caller's return address with the stack arguments above it, which is
+    /// exactly the frame the handler ABI reads, and
+    /// [`wie_cpu::CpuEngine::return_from_win64_api`] then pops what the stub's
+    /// trailing `ret` would have popped.
+    fn handle_syscall<H: QuantumHooks>(
+        &mut self,
+        hooks: &mut H,
+        guard: OrderedState<'_>,
+        ssn: u16,
+        api_index: usize,
+    ) -> Result<Step> {
+        // `gpr[10]` is the raw index of `r10` in both backends' register file.
+        let arg0 = self.engine.snapshot_thread_context().gpr[10];
+        self.engine.write_rcx(arg0)?;
+        match self.syscall_target(ssn) {
+            Some(target) => self.dispatch_hook(hooks, guard, target, api_index),
+            None => {
+                // An SSN this `ntdll` publishes no export for. Windows answers
+                // `STATUS_INVALID_SYSTEM_SERVICE` and the stub returns it, which
+                // is `return_from_win64_api` with that status and nothing else.
+                self.engine
+                    .return_from_win64_api(wie_winapi::ntdll::STATUS_INVALID_SYSTEM_SERVICE)?;
+                Ok(Step::Next)
+            }
+        }
+    }
+
+    /// The fake VA the `ntdll` export `ssn` names resolves to, if this session
+    /// has it.
+    ///
+    /// The same choice session init makes for a module's export thunks —
+    /// a dense `WinApiId` where one exists, the interned soft slot otherwise —
+    /// which is why a `syscall` and a `call` to the same export land on one
+    /// handler.
+    fn syscall_target(&self, ssn: u16) -> Option<u64> {
+        let (library, name) = wie_winapi::kernel32::module::ntdll_syscall_export(ssn)?;
+        if let Some(id) = wie_winapi::port::resolve_winapi_id(library, name) {
+            return Some(wie_winapi::port::encode_export(id));
+        }
+        self.soft_apis().va_for(library, name)
+    }
+
+    /// The hook-hit half of [`Self::handle_hook`], once the stop is known to
+    /// name an API rather than a syscall.
+    fn dispatch_hook<H: QuantumHooks>(
         &mut self,
         hooks: &mut H,
         mut guard: OrderedState<'_>,

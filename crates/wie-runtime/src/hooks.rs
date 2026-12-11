@@ -73,6 +73,23 @@ impl SoftApiTable {
         rows.entries.clone()
     }
 
+    /// The VA `(library, name)` already occupies, without interning it.
+    ///
+    /// A `syscall` stop names its export by SSN, so the session resolves the
+    /// name back to the VA the module's synthetic image was built against.
+    /// Read-only on purpose: every name such a stub covers was interned when
+    /// that image was written, so a miss means the name is not part of this
+    /// session rather than something to mint a slot for.
+    #[must_use]
+    pub(crate) fn va_for(&self, library: &str, name: &str) -> Option<u64> {
+        let key = SoftApiKey::new(library, name);
+        let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
+        let index = *rows.lookup.get(&key)?;
+        rows.entries
+            .get(usize::from(index))
+            .map(|entry| entry.fake_target_va)
+    }
+
     /// Intern `(library, name)` → encoded VA (stable across duplicates).
     pub(crate) fn intern(
         &mut self,
