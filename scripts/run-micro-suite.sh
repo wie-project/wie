@@ -227,6 +227,15 @@ run_suite() {
     "mojo_child.exe" "mojo_child_fs.exe"
     # Cross-process DuplicateHandle child half, driven by xproc_dup_fs.
     "xproc_dup_child_fs.exe"
+    # Live-shared-section child half, driven by xproc_share_fs.
+    "xproc_share_child_fs.exe"
+    # Live shared memory across processes: FAILS today by design (exit 12/43).
+    # `MapViewOfFile` copies a section into per-session guest memory, so two
+    # sessions never see each other's live writes — which is why Chromium's ipcz
+    # `NodeLinkMemory` blocks go silent and the GPU child kills itself after its
+    # 15 s Ping timeout. Run it by name once section views are shared pages:
+    # `run-micro-suite.sh exe xproc_share_fs`.
+    "xproc_share_fs.exe"
     # Instruction-gap targets: forms the backends do not run yet, each check
     # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
     # drop its entry here once it exits 0.
@@ -358,6 +367,19 @@ run_suite() {
         local xproc_rc=$?
         rm -rf "$XPROC_ROOT"
         return "$xproc_rc"
+        ;;
+      xproc_share_fs.exe)
+        # Live shared memory: both sides hold their view of one anonymous
+        # section open, so each has to see the other's writes without either
+        # unmapping. The child half is staged at drive_c's root for the same
+        # compile-time spawn path as xproc_dup.
+        SHARE_ROOT="$(mktemp -d)"
+        mkdir -p "$SHARE_ROOT/drive_c"
+        cp "$OUT/xproc_share_child_fs.exe" "$SHARE_ROOT/drive_c/xproc_share_child_fs.exe"
+        run_bottle_n2 "$exe" "$SHARE_ROOT" </dev/null
+        local share_rc=$?
+        rm -rf "$SHARE_ROOT"
+        return "$share_rc"
         ;;
       msvcrt_gaps.exe)
         # fgetwc/getc consume injected console stdin ("AB"); without it the
@@ -590,6 +612,18 @@ run_suite() {
       local xproc_rc=$?
       rm -rf "$xproc_root"
       return "$xproc_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "xproc_share_fs" ]]; then
+      local share_root
+      make -C "$ROOT/micro-exes" xproc_share >/dev/null
+      share_root="$(mktemp -d)"
+      mkdir -p "$share_root/drive_c"
+      cp "$OUT/xproc_share_child_fs.exe" "$share_root/drive_c/xproc_share_child_fs.exe"
+      run_one "$target" --root "$share_root" "${args[@]+"${args[@]}"}"
+      local share_rc=$?
+      rm -rf "$share_root"
+      return "$share_rc"
     fi
 
     if [[ "${ONLY_EXE}" == "spawn_child" || "${ONLY_EXE}" == "worker_spawn" ]]; then
