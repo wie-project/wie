@@ -206,8 +206,12 @@ fn load_version_block(state: &mut WinApiState, full_path: &str) -> Result<Versio
         return Ok(outcome);
     }
 
+    let not_found = || {
+        builtin_version_block(full_path)
+            .map_or(VersionFileOutcome::NotFound, VersionFileOutcome::Block)
+    };
     let host = match locate_target(state, full_path) {
-        None => return Ok(VersionFileOutcome::NotFound),
+        None => return Ok(not_found()),
         // Not cached: the guest can rewrite a virtual file, and there is no
         // stamp to detect it.
         Some(Target::Memory(bytes)) => {
@@ -220,7 +224,7 @@ fn load_version_block(state: &mut WinApiState, full_path: &str) -> Result<Versio
     };
     // Stamp before reading: a cache hit must cost one `stat`, not a file read.
     let Some((len, modified)) = file_stamp(&host) else {
-        return Ok(VersionFileOutcome::NotFound);
+        return Ok(not_found());
     };
     let key = full_path.to_ascii_lowercase();
     if let Some(entry) = state.file_io.version_blocks.get(&key)
@@ -613,10 +617,147 @@ impl StringEncoding {
     }
 }
 
-/// Resolve a guest-relative `path` against the current directory.
+/// Resolve the `path` a version call was given to a full guest path.
+///
+/// The real API loads the file with `LoadLibraryEx(…, LOAD_LIBRARY_AS_DATAFILE)`,
+/// so a bare file name is looked up the way a DLL is — application directory,
+/// System32, Windows directory, then the current directory — rather than only
+/// in the current directory. Chromium asks for `kernelbase.dll` by bare name
+/// and `CHECK`s that it has a version. A bare name found nowhere but
+/// implemented by WIE resolves to System32, where [`load_version_block`] gives
+/// it the guest OS version.
 fn resolve_guest_path(state: &WinApiState, path: &str) -> String {
     let cwd = String::from_utf16_lossy(&state.file_io.current_directory_wide);
+    if path.is_empty() || path.contains(['\\', '/', ':']) {
+        return kernel32::resolve_full_windows_path(&cwd, path);
+    }
+    let mut dirs = Vec::with_capacity(4);
+    if !state.process.main_module_path.is_empty() {
+        dirs.push(crate::vfs::guest_parent(&state.process.main_module_path));
+    }
+    dirs.push(crate::vfs::GUEST_SYSTEM_DIR.to_owned());
+    dirs.push(crate::vfs::GUEST_WINDOWS_DIR.to_owned());
+    dirs.push(cwd.clone());
+    for dir in &dirs {
+        let candidate = join_guest_path(dir, path);
+        if read_target_bytes(state, &candidate).is_some() {
+            return candidate;
+        }
+    }
+    if crate::dispatch_table::is_winapi_library(path) {
+        return join_guest_path(crate::vfs::GUEST_SYSTEM_DIR, path);
+    }
     kernel32::resolve_full_windows_path(&cwd, path)
+}
+
+/// The version block of a System32 DLL WIE implements on the host, which
+/// has no file to read one from: `None` for any other path.
+///
+/// Carries the guest OS version (`GetVersionEx`'s 10.0.19045) as both file
+/// and product version, and a US-English Unicode translation, which is what
+/// a caller reading `\\` and `\\VarFileInfo\\Translation` needs.
+fn builtin_version_block(full_path: &str) -> Option<std::sync::Arc<[u8]>> {
+    let parent = crate::vfs::guest_parent(full_path);
+    let parent = parent.trim_end_matches('\\');
+    if !crate::vfs::paths_equal_ci(parent, crate::vfs::GUEST_SYSTEM_DIR) {
+        return None;
+    }
+    let name = full_path.rsplit('\\').next()?;
+    if !crate::dispatch_table::is_winapi_library(name) {
+        return None;
+    }
+    let (major, minor, build) = (
+        kernel32::GUEST_OS_MAJOR,
+        kernel32::GUEST_OS_MINOR,
+        kernel32::GUEST_OS_BUILD,
+    );
+    let version_ms = (major << 16) | minor;
+    let version_ls = build << 16;
+    let mut fixed = Vec::with_capacity(52);
+    for word in [
+        0xFEEF_04BD_u32, // dwSignature
+        0x0001_0000,     // dwStrucVersion
+        version_ms,      // dwFileVersionMS
+        version_ls,      // dwFileVersionLS
+        version_ms,      // dwProductVersionMS
+        version_ls,      // dwProductVersionLS
+        0x3F,            // dwFileFlagsMask
+        0,               // dwFileFlags
+        0x0004_0004,     // dwFileOS: VOS_NT_WINDOWS32
+        2,               // dwFileType: VFT_DLL
+        0,               // dwFileSubtype
+        0,               // dwFileDateMS
+        0,               // dwFileDateLS
+    ] {
+        fixed.extend_from_slice(&word.to_le_bytes());
+    }
+    let text = format!("{major}.{minor}.{build}.0");
+    let strings = version_node(
+        "040904B0",
+        &[],
+        false,
+        &[
+            version_text_node("FileVersion", &text),
+            version_text_node("ProductVersion", &text),
+            version_text_node("OriginalFilename", name),
+        ],
+    );
+    let string_info = version_node("StringFileInfo", &[], true, &[strings]);
+    // LANG_ENGLISH/SUBLANG_ENGLISH_US, code page 1200 (UTF-16).
+    let translation = version_node("Translation", &[0x09, 0x04, 0xB0, 0x04], false, &[]);
+    let var_info = version_node("VarFileInfo", &[], true, &[translation]);
+    Some(std::sync::Arc::from(version_node(
+        "VS_VERSION_INFO",
+        &fixed,
+        false,
+        &[string_info, var_info],
+    )))
+}
+
+/// One `String` node: its value is NUL-terminated UTF-16 text, measured in
+/// characters.
+fn version_text_node(key: &str, value: &str) -> Vec<u8> {
+    let value: Vec<u8> = value
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut node = version_node(key, &value, true, &[]);
+    // `wValueLength` of a text node counts characters, not bytes.
+    let chars = u16::try_from(value.len() / 2).unwrap_or(u16::MAX);
+    if let Some(slot) = node.get_mut(2..4) {
+        slot.copy_from_slice(&chars.to_le_bytes());
+    }
+    node
+}
+
+/// One version-resource node: `wLength`, `wValueLength`, `wType`, the
+/// NUL-terminated UTF-16 key, the value and the children, each of the last
+/// three starting on a 32-bit boundary.
+fn version_node(key: &str, value: &[u8], text: bool, children: &[Vec<u8>]) -> Vec<u8> {
+    fn align(node: &mut Vec<u8>) {
+        while !node.len().is_multiple_of(4) {
+            node.push(0);
+        }
+    }
+    let mut node = vec![0_u8; 4];
+    node.extend_from_slice(&u16::from(text).to_le_bytes());
+    for unit in key.encode_utf16().chain(std::iter::once(0)) {
+        node.extend_from_slice(&unit.to_le_bytes());
+    }
+    align(&mut node);
+    node.extend_from_slice(value);
+    for child in children {
+        align(&mut node);
+        node.extend_from_slice(child);
+    }
+    let length = u16::try_from(node.len()).unwrap_or(u16::MAX);
+    let value_length = u16::try_from(value.len()).unwrap_or(u16::MAX);
+    if let Some(slot) = node.get_mut(0..4) {
+        slot[..2].copy_from_slice(&length.to_le_bytes());
+        slot[2..].copy_from_slice(&value_length.to_le_bytes());
+    }
+    node
 }
 
 /// Shared `GetFileVersionInfoSize*` body (`api` names the variant for errors).
@@ -1092,6 +1233,33 @@ mod tests {
         // An unknown bit is rejected with ERROR_INVALID_PARAMETER.
         assert!(!validate_ver_get_flags(0x8000_0000, &mut state));
         assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+    }
+
+    /// A System32 DLL WIE implements has no file, and still answers the
+    /// queries Chromium's `CHECK`ed `kernelbase.dll` lookup makes.
+    #[test]
+    fn builtin_dll_version_block_answers_the_standard_queries() {
+        let block = builtin_version_block(r"C:\Windows\System32\kernelbase.dll")
+            .expect("kernelbase is built in");
+        let fixed = wie_pe::resources::query_version_value(&block, "\\").expect("fixed info");
+        let fixed = &block[fixed.offset..fixed.offset + fixed.len];
+        let word = |at: usize| u32::from_le_bytes(fixed[at..at + 4].try_into().expect("word"));
+        assert_eq!(word(0), 0xFEEF_04BD);
+        assert_eq!(word(8), 10 << 16);
+        assert_eq!(word(12), 19045 << 16);
+        let translation =
+            wie_pe::resources::query_version_value(&block, r"\VarFileInfo\Translation")
+                .expect("translation");
+        assert_eq!(
+            &block[translation.offset..translation.offset + translation.len],
+            &[0x09, 0x04, 0xB0, 0x04]
+        );
+        assert!(
+            wie_pe::resources::query_version_value(&block, r"\StringFileInfo\040904B0\FileVersion")
+                .is_some()
+        );
+        assert!(builtin_version_block(r"C:\Program Files\App\kernelbase.dll").is_none());
+        assert!(builtin_version_block(r"C:\Windows\System32\notbuiltin.dll").is_none());
     }
 
     #[test]

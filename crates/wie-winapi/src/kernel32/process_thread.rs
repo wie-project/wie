@@ -710,6 +710,13 @@ fn spawn_guest_thread(
     let live_workers = state.kernel.sync.live_thread_count();
     let max_workers = usize::try_from(max_worker_threads()).unwrap_or(64);
     if live_workers >= max_workers {
+        // Chromium turns this error into a fatal out-of-memory exception
+        // (0xE0000008), so the refusal is worth a line of its own.
+        tracing::warn!(
+            live_workers,
+            max_workers,
+            "CreateThread refused: live thread cap"
+        );
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
         return Ok((0, 0));
     }
@@ -725,6 +732,11 @@ fn spawn_guest_thread(
         .stacks
         .reserve(stack_size_raw, is_reservation)
     else {
+        tracing::warn!(
+            stack_size_raw,
+            is_reservation,
+            "CreateThread refused: stack window exhausted"
+        );
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
         return Ok((0, 0));
     };
@@ -737,7 +749,14 @@ fn spawn_guest_thread(
     let commit_result = reserve_result.and_then(|_reserved| {
         engine.virtual_alloc(allocation.stack_limit(), commit, MEM_COMMIT, PAGE_READWRITE)
     });
-    if commit_result.is_err() {
+    if let Err(error) = commit_result {
+        tracing::warn!(
+            base = format_args!("{:#x}", allocation.base()),
+            span,
+            commit,
+            %error,
+            "CreateThread refused: stack allocation failed"
+        );
         // Give the range back so a failed spawn does not eat the window.
         drop(engine.virtual_free(allocation.base(), 0, wie_cpu::MEM_RELEASE));
         state.kernel.sync.stacks.release(allocation);
@@ -955,6 +974,49 @@ pub(crate) fn handle_set_thread_information(
         return ctx.finish(0);
     }
     state.process.last_error = 0;
+    ctx.finish(1)
+}
+/// `PROCESS_INFORMATION_CLASS` values (processthreadsapi.h).
+const PROCESS_MEMORY_PRIORITY: u32 = 0;
+const PROCESS_POWER_THROTTLING: u32 = 4;
+/// `MEMORY_PRIORITY_NORMAL`.
+const MEMORY_PRIORITY_NORMAL: u32 = 5;
+
+/// Handles `KERNEL32.dll!GetProcessInformation`.
+///
+/// Chromium reads its processes' memory priority and EcoQoS state back. WIE
+/// applies neither policy, so it reports what an unconfigured process has:
+/// normal memory priority, and a `PROCESS_POWER_THROTTLING_STATE` (version 1)
+/// whose control and state masks are empty. Other classes are refused as
+/// documented for a class the system does not support.
+pub(crate) fn handle_get_process_information(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "GetProcessInformation";
+    let engine = &mut *ctx.engine;
+    let info_class = low_u32(engine.read_rdx()?, API)?;
+    let info_va = engine.read_r8()?;
+    let info_size = low_u32(engine.read_r9()?, API)?;
+    let expected_size = match info_class {
+        PROCESS_MEMORY_PRIORITY => 4,
+        PROCESS_POWER_THROTTLING => 12,
+        _ => {
+            ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+            return ctx.finish(0);
+        }
+    };
+    if info_va == 0 || info_size != expected_size {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    if info_class == PROCESS_MEMORY_PRIORITY {
+        write_guest_u32(engine, info_va, MEMORY_PRIORITY_NORMAL)?;
+    } else {
+        write_guest_u32(engine, info_va, 1)?;
+        write_guest_u32(engine, info_va + 4, 0)?;
+        write_guest_u32(engine, info_va + 8, 0)?;
+    }
+    ctx.state.process.last_error = 0;
     ctx.finish(1)
 }
 pub(crate) fn handle_get_current_thread(
