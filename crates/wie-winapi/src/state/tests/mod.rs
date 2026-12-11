@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::guest_heap::GuestHeap;
 use crate::sync_obj::SyncState;
-use crate::test_support::{test_engine, test_environment};
+use crate::test_support::{test_engine, test_environment, test_environment_with_process_heap};
 use crate::thread::{PRIMARY_THREAD_ID, ThreadState};
 use crate::vfs::VolumeConfig;
 use crate::{
