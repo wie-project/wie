@@ -107,6 +107,12 @@ impl RegistryState {
             seed_system_metadata(&mut self.values);
             self.persist(Some(root));
         }
+        // Bottles created before the network parameters existed get them the
+        // same way: one check, not a version number in the file.
+        if !self.values.contains_key(TCPIP_PARAMETERS) {
+            seed_network_parameters(&mut self.values);
+            self.persist(Some(root));
+        }
     }
 
     /// Create or overwrite one value under `path`.
@@ -554,6 +560,35 @@ fn reg_dword(name: &str, value: u32) -> RegistryValue {
     RegistryValue::new(name.to_owned(), REG_DWORD, value.to_le_bytes().to_vec())
 }
 
+/// The `Tcpip\Parameters` subtree a Windows network stack always has.
+const TCPIP_PARAMETERS: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
+/// The IPv6 twin of [`TCPIP_PARAMETERS`]: present on every Windows 7+ machine,
+/// usually with no values at all.
+const TCPIP6_PARAMETERS: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
+/// The resolver service's own parameter key, watched for policy changes.
+const DNSCACHE_PARAMETERS: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters";
+
+/// Seed the network configuration keys every Windows machine has.
+///
+/// Chromium's `DnsConfigServiceWin` opens all three and calls
+/// `RegNotifyChangeKeyValue` on them; a missing key makes it log
+/// "DNS registry watch failed to start" and leaves the guest with no DNS
+/// configuration source other than `GetAdaptersAddresses`. The values are the
+/// ones a DHCP machine shows: no static `NameServer` override, and the resolver
+/// the host actually hands out as `DhcpNameServer` — the same address
+/// [`crate::iphlpapi`] reports per adapter, so the two views cannot disagree.
+fn seed_network_parameters(values: &mut HashMap<String, Vec<RegistryValue>>) {
+    let tcpip = values.entry(TCPIP_PARAMETERS.to_owned()).or_default();
+    tcpip.push(reg_sz("NameServer", ""));
+    tcpip.push(reg_sz(
+        "DhcpNameServer",
+        &crate::iphlpapi::host_dns_server().to_string(),
+    ));
+
+    values.entry(TCPIP6_PARAMETERS.to_owned()).or_default();
+    values.entry(DNSCACHE_PARAMETERS.to_owned()).or_default();
+}
+
 /// Seed baseline `HKLM` OS version and CPU description keys for installers and WMI.
 fn seed_system_metadata(values: &mut HashMap<String, Vec<RegistryValue>>) {
     let cv = values.entry(NT_CURRENT_VERSION.to_owned()).or_default();
@@ -812,6 +847,9 @@ mod tests {
             NT_CURRENT_VERSION,
             CPU_DESCRIPTION_KEY,
             CLIENTS_MAIL,
+            TCPIP_PARAMETERS,
+            TCPIP6_PARAMETERS,
+            DNSCACHE_PARAMETERS,
         ];
         expected.sort_unstable();
         assert_eq!(keys, expected);
@@ -838,6 +876,37 @@ mod tests {
             .collect();
         let text = units.split(|unit| *unit == 0).next().unwrap_or(&[]);
         String::from_utf16_lossy(text)
+    }
+
+    #[test]
+    fn the_network_parameter_keys_exist_with_the_dhcp_resolver() {
+        let root = std::env::temp_dir().join("wie_registry_test_network_params");
+        std::fs::remove_dir_all(&root).ok();
+        let mut store = RegistryState::default();
+        store.ensure_loaded(Some(&root));
+
+        // Chromium's DNS config service opens all three before it watches them;
+        // a missing key is what makes it log "DNS registry watch failed to
+        // start" and give up on the registry as a config source.
+        for key in [TCPIP_PARAMETERS, TCPIP6_PARAMETERS, DNSCACHE_PARAMETERS] {
+            assert!(store.has_key(key), "{key} exists");
+        }
+        // A DHCP machine has no static override.
+        let static_name_server = store
+            .get_value(TCPIP_PARAMETERS, "NameServer")
+            .expect("NameServer is present and empty");
+        assert_eq!(reg_sz_text(static_name_server), "");
+        // …and names the same resolver GetAdaptersAddresses reports per
+        // adapter, so the two views of the host's DNS cannot disagree.
+        let dhcp = store
+            .get_value(TCPIP_PARAMETERS, "DhcpNameServer")
+            .expect("DhcpNameServer is present");
+        assert_eq!(
+            reg_sz_text(dhcp),
+            crate::iphlpapi::host_dns_server().to_string()
+        );
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
