@@ -583,6 +583,90 @@ impl super::GuestMemory {
         }
     }
 
+    /// Map pages of a section's host backing into this address space as a
+    /// **borrowed** view, and return its guest base.
+    ///
+    /// The view is an ordinary `MEM_MAPPED` allocation as far as the guest is
+    /// concerned — `VirtualQuery` describes it, the software page map enforces
+    /// its protection, `UnmapViewOfFile` releases it — but the bytes are the
+    /// section's own host pages, not a copy: every view of one section, in every
+    /// session, reads back what every other view wrote. That is what Windows
+    /// does and what Chromium's ipcz `NodeLinkMemory` needs (a Mojo memory block
+    /// is an anonymous pagefile-backed section). See [`SharedPages`].
+    ///
+    /// `offset` must be at the 64 KiB allocation granularity (Windows' own rule
+    /// for a view offset), and `len` is rounded up to one so the whole view is
+    /// one guest allocation of the section's pages.
+    ///
+    /// # Errors
+    /// Unsupported `protect`, an unaligned or out-of-section range, no free
+    /// guest VA, or the backend refusing the mapping.
+    pub(crate) fn map_shared(
+        &mut self,
+        pages: &std::sync::Arc<super::SharedPages>,
+        offset: u64,
+        len: usize,
+        protect: u32,
+    ) -> Result<u64, crate::CpuError> {
+        let protect = protect::PageProtect::from_win32(protect)
+            .ok_or_else(|| va_error(ERROR_INVALID_PARAMETER, "map_shared unsupported protect"))?;
+        if len == 0 {
+            return Err(va_error(ERROR_INVALID_PARAMETER, "map_shared size 0"));
+        }
+        // A view is one guest allocation: Windows keeps its offset at the 64 KiB
+        // allocation granularity, and rounding its length up to one too keeps
+        // every guest page of the view inside the section's own pages (and the
+        // VAD node, the page map and the arena describing the same span).
+        let granule = usize::try_from(GUEST_ALLOC_GRANULARITY).unwrap_or(0x1_0000);
+        let offset_usize = usize::try_from(offset)
+            .map_err(|_| va_error(ERROR_INVALID_PARAMETER, "view offset does not fit usize"))?;
+        if !offset_usize.is_multiple_of(granule) {
+            return Err(va_error(
+                ERROR_INVALID_PARAMETER,
+                "view offset is not at the allocation granularity",
+            ));
+        }
+        let mapped_len = len
+            .checked_add(granule.saturating_sub(1))
+            .map(|padded| padded & !(granule - 1))
+            .ok_or_else(|| va_error(ERROR_NOT_ENOUGH_MEMORY, "view length overflow"))?;
+        if offset_usize.saturating_add(mapped_len) > pages.len() {
+            return Err(va_error(
+                ERROR_INVALID_PARAMETER,
+                "view runs past the end of the section",
+            ));
+        }
+        let size_u64 = u64::try_from(mapped_len)
+            .map_err(|_| va_error(ERROR_NOT_ENOUGH_MEMORY, "view size does not fit u64"))?;
+        let base = self
+            .vad
+            .find_free_region(size_u64, &|start_page, end_page| {
+                self.pages.first_run_in(start_page, end_page)
+            })
+            .ok_or_else(|| {
+                va_error(
+                    ERROR_NOT_ENOUGH_MEMORY,
+                    "no free guest VA for a section view",
+                )
+            })?;
+        self.backend
+            .map_shared(base, mapped_len, pages, offset_usize)?;
+        self.pages
+            .set_range(base, mapped_len, PageState::Committed, protect)?;
+        self.vad.insert(VadNode {
+            allocation_base: base,
+            size: size_u64,
+            allocation_protect: protect,
+            mem_type: MemType::Mapped,
+            owns_host: false,
+        })?;
+        self.bump_generation();
+        // No `sync_host_protect`: the host pages belong to every view of the
+        // section, so narrowing them here would narrow them under the others.
+        // Guest rights are the page map's and the mirror's business.
+        Ok(base)
+    }
+
     /// `VirtualAlloc` — reserve and/or commit private pages.
     ///
     /// Returns the allocation base (reserve) or the committed region base.

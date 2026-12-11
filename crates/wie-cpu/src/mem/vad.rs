@@ -26,6 +26,8 @@ pub const MEM_RELEASE: u32 = 0x8000;
 pub const MEM_FREE: u32 = 0x1_0000;
 /// `MEM_PRIVATE`
 pub const MEM_PRIVATE: u32 = 0x2_0000;
+/// `MEM_MAPPED` — a view of a section (`MapViewOfFile`).
+pub const MEM_MAPPED: u32 = 0x4_0000;
 /// `MEM_IMAGE`
 pub const MEM_IMAGE: u32 = 0x100_0000;
 
@@ -34,6 +36,9 @@ pub const MEM_IMAGE: u32 = 0x100_0000;
 pub enum MemType {
     /// Private committed/reserved region.
     Private,
+    /// A view of a section: pages borrowed from the section's own host backing
+    /// (see [`super::SharedPages`]) rather than owned by this address space.
+    Mapped,
     /// PE image mapping.
     Image,
 }
@@ -44,6 +49,7 @@ impl MemType {
     pub fn win32(self) -> u32 {
         match self {
             Self::Private => MEM_PRIVATE,
+            Self::Mapped => MEM_MAPPED,
             Self::Image => MEM_IMAGE,
         }
     }
