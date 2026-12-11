@@ -229,13 +229,6 @@ run_suite() {
     "xproc_dup_child_fs.exe"
     # Live-shared-section child half, driven by xproc_share_fs.
     "xproc_share_child_fs.exe"
-    # Live shared memory across processes: FAILS today by design (exit 12/43).
-    # `MapViewOfFile` copies a section into per-session guest memory, so two
-    # sessions never see each other's live writes — which is why Chromium's ipcz
-    # `NodeLinkMemory` blocks go silent and the GPU child kills itself after its
-    # 15 s Ping timeout. Run it by name once section views are shared pages:
-    # `run-micro-suite.sh exe xproc_share_fs`.
-    "xproc_share_fs.exe"
     # Instruction-gap targets: forms the backends do not run yet, each check
     # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
     # drop its entry here once it exits 0.

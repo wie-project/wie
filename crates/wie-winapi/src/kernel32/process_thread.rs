@@ -427,28 +427,31 @@ pub fn handle_open_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     state.process.last_error = 0;
     ctx.finish(handle)
 }
-/// Handles `KERNEL32.dll!CreateJobObjectW` — return handle tracked in sync state.
+/// Handles `KERNEL32.dll!CreateJobObjectW` — the record lives in the OS floor's
+/// job table, where every other job API looks the handle up.
 pub fn handle_create_job_object_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let _sec = engine.read_rcx()?;
-    let _name = engine.read_rdx()?;
-    let handle = state.kernel.sync.next_handle.as_u64();
-    state.kernel.sync.next_handle =
-        crate::KernelHandle::from(state.kernel.sync.next_handle.as_u64().wrapping_add(4));
-    state.process.last_error = 0;
+    let _sec = ctx.engine.read_rcx()?;
+    let name_va = ctx.engine.read_rdx()?;
+    let handle = crate::kernel32::os_floor::create_job_object(
+        &mut *ctx.engine,
+        &mut *ctx.state,
+        name_va,
+        true,
+    )?;
+    ctx.state.process.last_error = 0;
     ctx.finish(handle)
 }
-/// Handles `KERNEL32.dll!CreateJobObjectA` — return handle tracked in sync state.
+/// Handles `KERNEL32.dll!CreateJobObjectA` — the ANSI name of the same create.
 pub fn handle_create_job_object_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let _sec = engine.read_rcx()?;
-    let _name = engine.read_rdx()?;
-    let handle = state.kernel.sync.next_handle.as_u64();
-    state.kernel.sync.next_handle =
-        crate::KernelHandle::from(state.kernel.sync.next_handle.as_u64().wrapping_add(4));
-    state.process.last_error = 0;
+    let _sec = ctx.engine.read_rcx()?;
+    let name_va = ctx.engine.read_rdx()?;
+    let handle = crate::kernel32::os_floor::create_job_object(
+        &mut *ctx.engine,
+        &mut *ctx.state,
+        name_va,
+        false,
+    )?;
+    ctx.state.process.last_error = 0;
     ctx.finish(handle)
 }
 /// Handles `KERNEL32.dll!AssignProcessToJobObject` — return TRUE (tracked in state).
@@ -1193,13 +1196,6 @@ pub(crate) fn create_process(
         startup_info_va,
         inherit_handle_list.as_deref(),
     )?;
-    // A section's content lives in the parent's *view* until it is unmapped, and
-    // a child copies the section when it maps it: publish the parent's live
-    // views of what it is handing over, or the child reads a zero-filled
-    // section (Chromium's FieldTrialAllocator calls that corruption and kills
-    // the GPU process).
-    crate::kernel32::ipc::flush_section_views(engine, state, &inherited.handles);
-
     if !state
         .window_state()
         .begin_child_spawn(caller_tid, process_information_va)
