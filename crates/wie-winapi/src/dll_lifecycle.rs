@@ -557,10 +557,18 @@ pub fn thread_started(engine: &mut dyn CpuEngine, state: &mut WinApiState, tid: 
     }
     let mut calls = thread_notification(engine, state, THREAD_ATTACH_OP)?;
     let start = engine.read_rip()?;
-    let parameter = engine.read_rcx()?;
+    // All four argument registers, not just RCX: a threadpool callback thread
+    // starts at a routine that takes (instance, context, object, result), and
+    // dropping RDX would hand it a NULL context.
+    let args = [
+        engine.read_rcx()?,
+        engine.read_rdx()?,
+        engine.read_r8()?,
+        engine.read_r9()?,
+    ];
     calls.push(Call {
         flags: KEEP_RESULT,
-        ..Call::new(start, [parameter, 0, 0, 0])
+        ..Call::new(start, args)
     });
     let stack = engine.read_rsp()?;
     enter_call_table(engine, state, stack, &calls, 0, OnFailure::default())
