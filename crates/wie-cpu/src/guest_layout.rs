@@ -280,6 +280,162 @@ pub const HEAP_BLOCK_HEADER_SIZE: u64 = 8;
 /// Payload alignment (16 bytes) applied by bump allocation.
 pub const HEAP_PAYLOAD_ALIGN: u64 = 16;
 
+// ── `HeapCreate` heaps (one control block per heap, handle == its VA) ──
+
+/// Guest VA window holding the control blocks of `HeapCreate` heaps.
+///
+/// One 4 KiB page per heap, and the **handle value is the block's guest VA**,
+/// as on Windows (where a heap `HANDLE` is the heap base too). That is what
+/// lets the in-guest `HeapAlloc`/`HeapFree` stubs reach a heap's metadata from
+/// `rcx` alone: a range check plus the magic word at
+/// [`HEAP_CTL_MAGIC_OFFSET`] replaces a host handle-table lookup under a lock.
+///
+/// Placement: above the static-TLS arena (ends `0x7000_0091_0000`), the
+/// per-thread heap caches (end `0x7000_00A1_1000`) and the per-thread stack
+/// slots, and clear of the hook window that ends at `0x7000_0014_0000`. The
+/// window is mapped (and so reserved from the guest's `VirtualAlloc`) at heap
+/// accelerator install, before any guest code runs.
+pub const HEAP_CTL_WINDOW_BASE: u64 = 0x0000_7000_00B0_0000;
+
+/// Bytes per control block: one page, page-aligned so `VirtualQuery` and the
+/// guest's own heap arithmetic see a sane object.
+pub const HEAP_CTL_BLOCK_SIZE: u64 = 0x1000;
+
+/// Control blocks in [`HEAP_CTL_WINDOW_BASE`] — the most `HeapCreate` heaps a
+/// process may hold live at once.
+///
+/// Generous against the observed population (UCRT's private heap, a handful of
+/// COM/CRT scratch heaps, Chromium's IPC arenas) and refused cleanly with
+/// `NULL` + `ERROR_NOT_ENOUGH_MEMORY` beyond it, rather than reaching for a
+/// region that has to grow behind the stubs' backs.
+pub const HEAP_CTL_BLOCK_COUNT: usize = 128;
+
+/// Size of the control-block window in bytes.
+pub const HEAP_CTL_WINDOW_SIZE: u64 = HEAP_CTL_BLOCK_COUNT as u64 * HEAP_CTL_BLOCK_SIZE;
+
+/// Magic written at [`HEAP_CTL_MAGIC_OFFSET`] of a live created heap.
+///
+/// The value a stub compares against to answer "is this handle one of ours and
+/// still alive" in O(1). `HeapDestroy` clears it *before* releasing the arena,
+/// so a stale handle falls back to the host and fails there instead of being
+/// dereferenced.
+pub const HEAP_CTL_MAGIC: u64 = 0x5749_4548_5F43_544C;
+
+/// Offset of the bump limit (the end of the committed part of the arena).
+///
+/// Also planted in the **process heap's** control block, which is what lets the
+/// stubs load it with one instruction for either kind of heap. It doubles as
+/// the upper bound of the "is this block mine" check the stubs make on a
+/// free-list head: every block of a heap lives below its committed top.
+pub const HEAP_CTL_LIMIT_OFFSET: u64 = 0x1F0;
+
+/// Offset of [`HEAP_CTL_MAGIC`]. Zero in the process heap's block — the process
+/// heap's handle never has to be validated against a magic.
+pub const HEAP_CTL_MAGIC_OFFSET: u64 = 0x1F8;
+
+/// Offset of the heap's creation flags (`HEAP_NO_SERIALIZE`,
+/// `HEAP_GENERATE_EXCEPTIONS`, `HEAP_ZERO_MEMORY`, `HEAP_CREATE_ENABLE_EXECUTE`).
+///
+/// The stubs OR this word into the per-call flags, so a heap created with
+/// `HEAP_ZERO_MEMORY` zeroes every block without the caller asking. Zero in the
+/// process heap's block, which has no default flags.
+pub const HEAP_CTL_FLAGS_OFFSET: u64 = 0x200;
+
+/// Offset of the arena's lowest address (the stubs' lower block bound).
+pub const HEAP_CTL_LO_OFFSET: u64 = 0x208;
+
+/// Offset of the arena reservation's exclusive top.
+///
+/// A growable heap reserves [`HEAP_GROWABLE_WINDOW`] and commits it in
+/// [`HEAP_SEGMENT_GROW`] chunks; growth past this is refused.
+pub const HEAP_CTL_WINDOW_END_OFFSET: u64 = 0x210;
+
+/// Offset of `dwMaximumSize` (`0` = growable).
+pub const HEAP_CTL_MAX_OFFSET: u64 = 0x218;
+
+/// Offset of the heap's creation sequence number (host-side bookkeeping order).
+pub const HEAP_CTL_SEQ_OFFSET: u64 = 0x228;
+
+/// `HEAP_NO_SERIALIZE` (heapapi.h).
+pub const HEAP_NO_SERIALIZE: u64 = 0x0000_0001;
+/// `HEAP_GENERATE_EXCEPTIONS` (heapapi.h).
+pub const HEAP_GENERATE_EXCEPTIONS: u64 = 0x0000_0002;
+/// `HEAP_ZERO_MEMORY` (heapapi.h).
+pub const HEAP_ZERO_MEMORY: u64 = 0x0000_0008;
+/// `HEAP_CREATE_ENABLE_EXECUTE` (heapapi.h).
+pub const HEAP_CREATE_ENABLE_EXECUTE: u64 = 0x0004_0000;
+
+/// Every flag `HeapCreate` accepts; anything else is `ERROR_INVALID_PARAMETER`.
+pub const HEAP_CREATE_FLAGS: u64 =
+    HEAP_NO_SERIALIZE | HEAP_GENERATE_EXCEPTIONS | HEAP_ZERO_MEMORY | HEAP_CREATE_ENABLE_EXECUTE;
+
+/// Bytes of guest VA the created heaps' arenas are carved out of.
+///
+/// One reservation for every private heap, sub-allocated on the host, for the
+/// same reason the worker stacks have their own window: an arena taken from the
+/// general `VirtualAlloc` address space can land in a range another subsystem
+/// owns (the stack window is the one that bit) and the failure then looks like
+/// an unrelated thread-creation error.
+///
+/// Placement: directly above the default shadow heap, which ends at
+/// `0x2_8000_0000` (the process heap's base, plus its 1 GiB shadow delta, plus
+/// the 512 MiB arena), so a private heap's blocks stay in the same
+/// neighbourhood as the process heap's — guests that truncate heap addresses
+/// are why the shadow heap exists at all. Reserved, not committed: this costs
+/// address space and no RSS.
+pub const HEAP_ARENA_WINDOW_BASE: u64 = 0x0000_0002_8000_0000;
+
+/// Size of [`HEAP_ARENA_WINDOW_BASE`]: 2 GiB, sixteen growable heaps.
+pub const HEAP_ARENA_WINDOW_SIZE: u64 = 0x0000_0000_8000_0000;
+
+/// Bytes a growable heap reserves up front (never committed wholesale).
+///
+/// Reserved, not committed: the host arena is demand-zero, so this costs
+/// address space and no RSS. It bounds how far one `HeapCreate(0, …)` heap can
+/// grow; Windows' own heaps grow without a documented cap, so this is a stated
+/// deviation — 128 MiB is above what any guest in the suite asks a private heap
+/// for, sixteen of them fit the arena window, and an exhaustion is reported the
+/// way Windows reports a full heap (`NULL` + `ERROR_NOT_ENOUGH_MEMORY`).
+pub const HEAP_GROWABLE_WINDOW: u64 = 0x0800_0000;
+
+/// Smallest arena a fixed-size heap reserves (Windows rounds small heaps up to
+/// a page; a `HeapCreate(0, 0, 1)` is legal and must not divide by zero).
+pub const HEAP_FIXED_WINDOW_MIN: u64 = 0x1_0000;
+
+/// Bytes committed when a heap first grows, and on each subsequent growth.
+///
+/// One host stop per chunk: at 1 MiB a chunk serves thousands of class-sized
+/// allocations, so growth is invisible next to the per-allocation cost it
+/// replaces.
+pub const HEAP_SEGMENT_GROW: u64 = 0x10_0000;
+
+/// Largest block a fixed-size heap will ever hand out (Windows:
+/// `0x7FFF8` on a `dwMaximumSize` heap).
+pub const HEAP_FIXED_MAX_BLOCK: u64 = 0x7_FFF8;
+
+/// Guest VA of the page holding the in-guest heap helper bodies.
+///
+/// The layout's own `guest_heap_code` page (`wie-runtime::memory`) predates the
+/// created-heap dispatch: one 4 KiB page split in half no longer holds two
+/// bodies that each validate a handle, so the helpers moved to their own
+/// window, one page each, mapped at install. Defined here because the constants
+/// are guest-visible addresses shared by the runtime's emitter and the layout
+/// docs.
+pub const HEAP_ACCEL_CODE_BASE: u64 = 0x0000_7000_00E0_0000;
+
+/// Bytes reserved for one heap helper body (its own page).
+///
+/// A compile-checked budget rather than a guess: the emitter fails the session
+/// when a body outgrows it, and a helper that silently ran into the next page
+/// would be an unexplainable guest fault.
+pub const HEAP_STUB_MAX_BYTES: u64 = 0x1000;
+
+/// Page stride between the helper bodies.
+pub const HEAP_ACCEL_CODE_STRIDE: u64 = 0x1000;
+
+/// Size of the helper code window: `HeapAlloc`, `HeapFree`, two spare pages.
+pub const HEAP_ACCEL_CODE_SIZE: u64 = 4 * HEAP_ACCEL_CODE_STRIDE;
+
 // ── per-thread heap cache (thread-local freelists) ────────────────────
 
 /// Number of heap cache blocks: one per TEB slot (the primary thread plus one
@@ -395,6 +551,50 @@ const _: () = assert!(HEAP_CTRL_HEAD_STRIDE % 16 == 0);
 const _: () = assert!(HEAP_CTRL_SIZE <= 0x1000);
 const _: () = assert!(HEAP_BLOCK_HEADER_SIZE == 8);
 const _: () = assert!(HEAP_PAYLOAD_ALIGN == 16);
+// Created-heap metadata: the stubs reach every field with a `disp32` off the
+// handle, so the offsets are pinned here.
+const _: () = assert!(HEAP_CTL_LIMIT_OFFSET == 0x1F0);
+const _: () = assert!(HEAP_CTL_MAGIC_OFFSET == 0x1F8);
+const _: () = assert!(HEAP_CTL_FLAGS_OFFSET == 0x200);
+const _: () = assert!(HEAP_CTL_LO_OFFSET == 0x208);
+const _: () = assert!(HEAP_CTL_WINDOW_END_OFFSET == 0x210);
+const _: () = assert!(HEAP_CTL_MAX_OFFSET == 0x218);
+const _: () = assert!(HEAP_CTL_SEQ_OFFSET == 0x228);
+// The metadata tail starts above the allocator core (heads end at
+// `HEAP_CTRL_SIZE`) and the whole block stays inside one page, which is what
+// makes a handle through `+0x228` readable without a fault on any in-window
+// value.
+const _: () = assert!(HEAP_CTL_LIMIT_OFFSET >= HEAP_CTRL_SIZE as u64);
+const _: () = assert!(HEAP_CTL_SEQ_OFFSET + 8 <= HEAP_CTL_BLOCK_SIZE);
+// `cmpxchg16b` on a head cell requires a 16-byte-aligned operand, and the
+// block base is the only thing that decides a cell's alignment.
+const _: () = assert!(HEAP_CTL_BLOCK_SIZE % HEAP_CTRL_HEAD_STRIDE == 0);
+const _: () = assert!(HEAP_CTL_BLOCK_SIZE % 16 == 0);
+const _: () = assert!(HEAP_CTL_WINDOW_BASE % 0x1000 == 0);
+const _: () = assert!(HEAP_CTL_WINDOW_SIZE == 0x8_0000);
+const _: () = assert!(HEAP_CTL_WINDOW_BASE + HEAP_CTL_WINDOW_SIZE <= HEAP_ACCEL_CODE_BASE);
+const _: () = assert!(HEAP_ACCEL_CODE_BASE % 0x1000 == 0);
+const _: () = assert!(HEAP_STUB_MAX_BYTES == HEAP_ACCEL_CODE_STRIDE);
+const _: () = assert!(HEAP_ACCEL_CODE_SIZE == 4 * HEAP_ACCEL_CODE_STRIDE);
+const _: () = assert!(HEAP_GROWABLE_WINDOW % HEAP_SEGMENT_GROW == 0);
+// The arena window starts exactly where the default shadow heap ends and does
+// not reach into the 0x7000_… area WIE's hook window and stub tables live in.
+const _: () = assert!(HEAP_ARENA_WINDOW_BASE == 0x2_8000_0000);
+const _: () = assert!(HEAP_ARENA_WINDOW_BASE + HEAP_ARENA_WINDOW_SIZE < 0x7000_0000_0000);
+const _: () = assert!(HEAP_ARENA_WINDOW_BASE % 0x1_0000 == 0);
+const _: () = assert!(HEAP_ARENA_WINDOW_SIZE % HEAP_GROWABLE_WINDOW == 0);
+const _: () = assert!(HEAP_SEGMENT_GROW % 0x1000 == 0);
+const _: () = assert!(HEAP_FIXED_WINDOW_MIN % 0x1000 == 0);
+const _: () = assert!(HEAP_FIXED_WINDOW_MIN >= HEAP_SEGMENT_GROW / 16);
+const _: () = assert!(HEAP_FIXED_MAX_BLOCK > LARGE_THRESHOLD);
+const _: () = assert!(
+    HEAP_CREATE_FLAGS
+        == HEAP_NO_SERIALIZE
+            | HEAP_GENERATE_EXCEPTIONS
+            | HEAP_ZERO_MEMORY
+            | HEAP_CREATE_ENABLE_EXECUTE
+);
+const _: () = assert!(HEAP_CTL_MAGIC == 0x5749_4548_5F43_544C);
 const _: () = assert!(matches!(
     SIZE_CLASSES,
     [
@@ -497,6 +697,55 @@ mod tests {
         assert_eq!(HEAP_CTRL_SIZE, 16 + 24 * 16);
         assert_eq!(HEAP_BLOCK_HEADER_SIZE, 8);
         assert_eq!(HEAP_PAYLOAD_ALIGN, 16);
+    }
+
+    /// A created heap's control block: the same allocator core as the process
+    /// heap (bump cursor at +0, 24 `{ head, tag }` cells from +0x10), with the
+    /// per-heap metadata in the page's tail so one instruction per field can be
+    /// emitted for either kind of heap.
+    #[test]
+    fn created_heap_control_block_matches_the_stub_layout() {
+        assert_eq!(HEAP_CTL_WINDOW_BASE, 0x0000_7000_00B0_0000);
+        assert_eq!(HEAP_CTL_BLOCK_SIZE, 0x1000);
+        assert_eq!(HEAP_CTL_BLOCK_COUNT, 128);
+        assert_eq!(HEAP_CTL_WINDOW_SIZE, 0x8_0000);
+        // The core is the process heap's, unchanged: a stub that has an address
+        // in `r13` uses the same displacements for both heaps.
+        assert_eq!(HEAP_CTRL_BUMP_OFFSET, 0);
+        assert_eq!(HEAP_CTRL_HEAD_BASE, 16);
+        assert_eq!(HEAP_CTRL_SIZE, 400);
+        assert!(HEAP_CTL_LIMIT_OFFSET >= HEAP_CTRL_SIZE as u64);
+        // Field offsets the emitters hard-code as displacements.
+        assert_eq!(HEAP_CTL_LIMIT_OFFSET, 0x1F0);
+        assert_eq!(HEAP_CTL_MAGIC_OFFSET, 0x1F8);
+        assert_eq!(HEAP_CTL_FLAGS_OFFSET, 0x200);
+        assert_eq!(HEAP_CTL_LO_OFFSET, 0x208);
+        assert_eq!(HEAP_CTL_WINDOW_END_OFFSET, 0x210);
+        assert_eq!(HEAP_CTL_MAX_OFFSET, 0x218);
+        assert_eq!(HEAP_CTL_SEQ_OFFSET, 0x228);
+        assert!(HEAP_CTL_SEQ_OFFSET + 8 <= HEAP_CTL_BLOCK_SIZE);
+        // Arena growth granularity: a growable window that is a whole number of
+        // growth chunks, and chunks that are page multiples.
+        assert_eq!(HEAP_GROWABLE_WINDOW, 0x0800_0000);
+        assert_eq!(HEAP_ARENA_WINDOW_BASE, 0x0000_0002_8000_0000);
+        assert_eq!(HEAP_ARENA_WINDOW_SIZE, 0x8000_0000);
+        // Sixteen growable heaps fit, and the window sits above the shadow heap.
+        assert_eq!(HEAP_ARENA_WINDOW_SIZE / HEAP_GROWABLE_WINDOW, 16);
+        assert!(HEAP_ARENA_WINDOW_BASE + HEAP_ARENA_WINDOW_SIZE < 0x7000_0000_0000);
+        assert_eq!(HEAP_SEGMENT_GROW, 0x10_0000);
+        assert!(HEAP_GROWABLE_WINDOW.is_multiple_of(HEAP_SEGMENT_GROW));
+        assert!(HEAP_SEGMENT_GROW.is_multiple_of(0x1000));
+        assert!(HEAP_FIXED_WINDOW_MIN.is_multiple_of(0x1000));
+        assert_eq!(HEAP_FIXED_MAX_BLOCK, 0x7_FFF8);
+        // The helper bodies own one page each, and the code window is clear of
+        // the control-block window.
+        assert_eq!(HEAP_ACCEL_CODE_BASE, 0x0000_7000_00E0_0000);
+        assert!(HEAP_CTL_WINDOW_BASE + HEAP_CTL_WINDOW_SIZE <= HEAP_ACCEL_CODE_BASE);
+        assert_eq!(HEAP_STUB_MAX_BYTES, HEAP_ACCEL_CODE_STRIDE);
+        assert!(HEAP_ACCEL_CODE_SIZE >= 2 * HEAP_ACCEL_CODE_STRIDE);
+        assert_eq!(HEAP_CTL_MAGIC, 0x5749_4548_5F43_544C);
+        assert_eq!(HEAP_CREATE_FLAGS, 0x0004_000B);
+        assert_eq!(HEAP_ZERO_MEMORY, 0x8);
     }
 
     /// Per-thread cache geometry, and the TEB slot that points at it: the
